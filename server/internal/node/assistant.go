@@ -35,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
@@ -113,14 +114,11 @@ type assistantProc struct {
 	reaped atomic.Bool
 	// pidStart is procStartMark of its pid when it started ("" where the system does not tell): a pid whose mark has
 	// changed since belongs to another process (localAssistantRoots).
-	pidStart string
-	born     time.Time
-	// personaMCPOnly is fixed at a Claude or Codex process start. A warm spare must still match
-	// the hub's current capability before it becomes a new conversation.
-	personaMCPOnly bool
-	mcpStartup     mcpcatalog.ClaudeStartup
-	startNotice    mcpcatalog.TurnNotice
-	codexRoutine   string // immutable read-only routine tool scope of this app-server
+	pidStart     string
+	born         time.Time
+	mcpStartup   mcpcatalog.ClaudeStartup
+	startNotice  mcpcatalog.TurnNotice
+	codexRoutine string // immutable read-only routine tool scope of this app-server
 	// writeLaunchPolicy is immutable for the process, like its registered hooks and sandbox.
 	writeLaunchPolicy proto.AssistantWriteBoundary
 	// categories is the (PERSONA_CATEGORIES value, known) state its commands start with (categories_env.go): from the immutable
@@ -188,12 +186,12 @@ type assistantProc struct {
 	deltaSent    string // the partial text last sent (appendDeltaLocked, flushPartial)
 	deltaArmed   bool   // a trailing send of the partial text is on its way (flushPartial)
 
-	tasks           []string                  // running background tasks and monitors (descriptions), from background_tasks_changed / task lifecycle
-	taskDetails     []assistantBackgroundTask // live metadata (id, kind, description, startedAt) parallel to tasks
-	taskTracker     subagentlife.Tracker      // reconciles background_tasks_changed with task_started/updated/notification
-	tasksObserved   bool                      // an explicit background list was received; nil alone is not empty evidence
-	tasksRevision   uint64                    // changes to background evidence, including invalidation
-	tasksCleaning   int                       // outstanding Codex clean requests
+	tasks           []string               // running background tasks and monitors (descriptions), from background_tasks_changed / task lifecycle
+	taskDetails     []proto.BackgroundTask // live metadata (id, kind, description, startedAt) parallel to tasks
+	taskTracker     subagentlife.Tracker   // reconciles background_tasks_changed with task_started/updated/notification
+	tasksObserved   bool                   // an explicit background list was received; nil alone is not empty evidence
+	tasksRevision   uint64                 // changes to background evidence, including invalidation
+	tasksCleaning   int                    // outstanding Codex clean requests
 	tasksSyncDone   chan struct{}
 	tasksSyncAgain  bool
 	taskStopPending atomic.Bool
@@ -394,7 +392,7 @@ func (n *Node) assistantSessionRoute(id string, pass *codexListPass) (assistant 
 	}
 	n.mu.Lock()
 	ok := n.processes.Has(id)
-	a := n.agents[id]
+	a := n.panes.Agent(id)
 	knownPath := n.paths[id]
 	n.mu.Unlock()
 	if ok || n.externalStarts.has(id) || n.isRoundFork(id) {
@@ -746,7 +744,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 					return "", errAssistantRecoveryTasks
 				}
 			} else if p.agent == "claude" {
-				p.syncClaudeTasks(ctx)
+				nodeassistant.SyncClaudeTasks(w12ProcDeps(p), ctx)
 			}
 			p.mu.Lock()
 			safe := p.tasksEmptyLocked()
@@ -1399,7 +1397,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if !isolated && execution.IsMain && execution.Origin != originInbox && execution.External == nil && !n.preparedPrompt(prepCwd).direct {
 			sup = nodekit.GuidedMainPolicy(prepCwd, n.preparedPrompt(prepCwd).guidedReference, execution.SupervisionRole, sup)
 		}
-		eff, next, frozen := nodeassistant.ResolveExecutionOpening(resume, st.Opening, isolated, nodeassistant.NewOpeningInputs(
+		eff, next, frozen := nodeassistant.ResolveExecutionOpening(resume, st.Opening, isolated, record.NewOpeningInputs(
 			fixed, sup, execution.SupervisionRole, execution.StyleInstructions, execution.SystemPrompt,
 		))
 		execution.FixedInstructions, execution.SupervisionInstructions, execution.SupervisionRole, execution.StyleInstructions, execution.SystemPrompt = eff.Parts()
@@ -2557,7 +2555,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				p.mu.Unlock()
 				p.started()          // a round's process's start; any other's started with its first line
 				if ev.Tools != nil { // an interactive Claude Code's bridge names none (assistant_tui.go)
-					p.startNotice.Set(n.toolsAtStart(p.id, ev.Tools, !p.guest && p.personaMCPOnly && !toolsDisabled, mcpcatalog.RequiresSpaceTools(identity.InSpace(p.cwd), p.origin == originInbox, p.guest || p.visitor, p.model.Source.Routine, p.toolSet)))
+					p.startNotice.Set(n.toolsAtStart(p.id, ev.Tools, !p.guest && !toolsDisabled, mcpcatalog.RequiresSpaceTools(identity.InSpace(p.cwd), p.origin == originInbox, p.guest || p.visitor, p.model.Source.Routine, p.toolSet)))
 				}
 				if resumed {
 					n.ttft.arm(p.id, time.Now(), "")
@@ -2994,21 +2992,9 @@ func (n *Node) recoverAssistantTaskBatch(ctx context.Context, send func(id, text
 			n.logger.Printf("assistant %s: tell it about lost background tasks (kept for the next connection): %v", short(id), err)
 			continue
 		}
-		n.forgetLostTasks(id, tasks)
+		n.state.forgetToldTasks(id, tasks)
 		n.logger.Printf("assistant %s: %d background tasks lost in the restart, told the conversation", short(id), len(tasks))
 	}
-}
-
-// forgetLostTasks clears the lost tasks the conversation was just told about (recoverAssistantTasks), only while the
-// record still holds them: what the woken conversation re-armed in the meantime is its new list and stays.
-func (n *Node) forgetLostTasks(id string, told []string) {
-	n.state.update(id, func(v *sessionState) bool {
-		if !slices.Equal(v.Tasks, told) {
-			return false
-		}
-		v.Tasks = nil
-		return true
-	})
 }
 
 func (p *assistantProc) noAskStale() bool {
@@ -3026,7 +3012,7 @@ func (n *Node) persistAssistantSendMetadata(id, launcher, cwd string, execution 
 		modelChanged := !fromRecovery && (st.Model != execution.Model || st.ModelFingerprint != execution.Fingerprint ||
 			st.ModelEffort != execution.Effort || st.ModelFromRecovery && !execution.PersistedModel)
 		awaitingInput := !resume && !hasInput && !st.AwaitingFirstMessage
-		mergedOpening := nodeassistant.PersistOpening(st.Opening, opening, st.Guest != nil || execution.Visitor || st.Visitor)
+		mergedOpening := record.PersistOpening(st.Opening, opening, st.Guest != nil || execution.Visitor || st.Visitor)
 		if !launcherChanged && !modelChanged && !awaitingInput && st.Cwd == cwd && st.Opening.Equal(mergedOpening) &&
 			st.Origin == execution.Origin && st.OriginKnown == execution.OriginKnown && (st.Visitor || !execution.Visitor) && st.ModelSource == execution.Source &&
 			st.IsMain == execution.IsMain && st.IsLeader == execution.IsLeader && st.MainCompactWindow == execution.MainCompactWindow &&
@@ -3153,7 +3139,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			}
 		}
 		if len(liveTasks) > 0 {
-			mergeLiveBackgroundTasks(&s, liveTasks)
+			nodeassistant.MergeLiveBackgroundTasks(&s, liveTasks)
 		}
 		n.setBackgroundWait(&s) // bgwait.go: a background wait keeps a finished turn "waiting" in the lists (#29846)
 		// Publish persisted/acknowledged modes even before the first turn writes a transcript file

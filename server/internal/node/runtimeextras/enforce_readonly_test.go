@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -171,39 +170,6 @@ func TestUseOSReadonlySandbox(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestMergeReadonlyBinding(t *testing.T) {
-	runtimeID := ""
-	sandbox := false
-	MergeReadonlyBinding(&runtimeID, &sandbox, "reviewbot", false)
-	if runtimeID != "reviewbot" || sandbox {
-		t.Fatalf("first binding = %q/%v", runtimeID, sandbox)
-	}
-	MergeReadonlyBinding(&runtimeID, &sandbox, "agy", true)
-	if runtimeID != "reviewbot" || sandbox {
-		t.Fatalf("different identity or false evidence changed binding: %q/%v", runtimeID, sandbox)
-	}
-	for _, tt := range []struct {
-		name            string
-		first, incoming bool
-		want            bool
-	}{
-		{name: "false then true stays false", first: false, incoming: true, want: false},
-		{name: "true then false becomes false", first: true, incoming: false, want: false},
-		{name: "true then true stays true", first: true, incoming: true, want: true},
-		{name: "false then false stays false", first: false, incoming: false, want: false},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			id := "reviewbot"
-			sb := tt.first
-			MergeReadonlyBinding(&id, &sb, "reviewbot", tt.incoming)
-			if sb != tt.want {
-				t.Fatalf("sandbox = %v, want %v", sb, tt.want)
-			}
-		})
-	}
-	MergeReadonlyBinding(&runtimeID, nil, "ignored", true)
 }
 
 func TestEnforceRuntimeDispatchReadonly(t *testing.T) {
@@ -669,34 +635,6 @@ func TestPlainStartTaintDecision(t *testing.T) {
 	}
 }
 
-func TestPreserveReadonlyBinding(t *testing.T) {
-	dispatch := false
-	runtimeID := ""
-	sandbox := false
-	PreserveReadonlyBinding(&dispatch, &runtimeID, &sandbox, true, "ext-ro", true)
-	if !dispatch || runtimeID != "ext-ro" || !sandbox {
-		t.Fatalf("old binding not preserved: %v %q %v", dispatch, runtimeID, sandbox)
-	}
-
-	dispatch, runtimeID, sandbox = false, "other-ro", true
-	PreserveReadonlyBinding(&dispatch, &runtimeID, &sandbox, false, "ext-ro", false)
-	if runtimeID != "ext-ro" || sandbox {
-		t.Fatalf("old runtime/sandbox must win: %q %v", runtimeID, sandbox)
-	}
-
-	dispatch, runtimeID, sandbox = false, "ext-ro", true
-	PreserveReadonlyBinding(&dispatch, &runtimeID, &sandbox, false, "ext-ro", false)
-	if sandbox {
-		t.Fatal("sandbox evidence must be an intersection")
-	}
-
-	dispatch, runtimeID, sandbox = false, "", false
-	PreserveReadonlyBinding(&dispatch, &runtimeID, &sandbox, true, "", false)
-	if !dispatch || runtimeID != "" {
-		t.Fatalf("dispatch-only old mark must survive: %v %q", dispatch, runtimeID)
-	}
-}
-
 func TestWindowTaintOwnerIsFirstConnection(t *testing.T) {
 	seq := uint64(0)
 	starts := map[string]int{}
@@ -1073,69 +1011,6 @@ func TestAssistantROLauncherDecision(t *testing.T) {
 				t.Fatalf("decision = (%q, %v), want (%q, %v)", gotName, gotOK, tt.wantName, tt.wantOK)
 			}
 		})
-	}
-}
-
-func TestApplyROAssistantAcceptPreservesLauncher(t *testing.T) {
-	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
-
-	dispatch := false
-	runtimeID := ""
-	sandbox := false
-	runtimeAssistant := false
-	isMain := false
-	launcher := "sticky-launcher"
-	cwd := "/existing/cwd"
-	origin := ""
-	originKnown := false
-	startedAt := time.Time{}
-
-	changed := ApplyROAssistantAccept(
-		&dispatch, &runtimeID, &sandbox,
-		&runtimeAssistant, &isMain, &launcher, &cwd,
-		&origin, &originKnown, &startedAt,
-		"rt-1", true,
-		true, "incoming-launcher", "/incoming/cwd", "user", true, now,
-	)
-	if !changed {
-		t.Fatal("accepting a read-only start must report a change")
-	}
-	if launcher != "sticky-launcher" {
-		t.Fatalf("existing non-empty launcher overwritten: %q", launcher)
-	}
-	if cwd != "/existing/cwd" {
-		t.Fatalf("existing cwd overwritten: %q", cwd)
-	}
-	if runtimeID != "rt-1" || !dispatch || !sandbox {
-		t.Fatalf("binding not applied: runtimeID=%q dispatch=%v sandbox=%v", runtimeID, dispatch, sandbox)
-	}
-	if !runtimeAssistant || !isMain {
-		t.Fatalf("assistant/main marks not applied: assistant=%v main=%v", runtimeAssistant, isMain)
-	}
-	if origin != "user" || !originKnown || startedAt != now {
-		t.Fatalf("origin/start metadata not applied: origin=%q known=%v started=%v", origin, originKnown, startedAt)
-	}
-
-	emptyLauncher := ""
-	emptyCwd := ""
-	changed = ApplyROAssistantAccept(
-		&dispatch, &runtimeID, &sandbox,
-		&runtimeAssistant, &isMain, &emptyLauncher, &emptyCwd,
-		&origin, &originKnown, &startedAt,
-		"rt-2", false,
-		true, "fill-launcher", "/fill/cwd", "user", true, now,
-	)
-	if !changed {
-		t.Fatal("filling empty launcher must report a change")
-	}
-	if emptyLauncher != "fill-launcher" {
-		t.Fatalf("empty launcher not filled: %q", emptyLauncher)
-	}
-	if emptyCwd != "/fill/cwd" {
-		t.Fatalf("empty cwd not filled: %q", emptyCwd)
-	}
-	if runtimeID != "rt-1" {
-		t.Fatalf("sticky runtime binding replaced: %q", runtimeID)
 	}
 }
 

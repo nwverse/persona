@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hubhealth"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -515,7 +516,7 @@ var smallRelayBodies = sync.Pool{New: func() any { return new([4096]byte) }}
 
 func relayHTTPTimeout(pattern string) time.Duration {
 	switch pattern {
-	case assistantwire.RouteBackendWorkspacePrepare, assistantwire.RouteTaskBackendWorkspacePrepare:
+	case assistantwire.RouteTaskBackendWorkspacePrepare:
 		return assistantwire.BackendWorkspacePrepareTimeout(nodeproto.TaskWorkspaceMaxRepositories)
 	case assistantwire.RouteRepoMirrorSync:
 		return nodeproto.RepoMirrorEnsureSeconds*time.Second + time.Minute
@@ -526,7 +527,7 @@ func relayHTTPTimeout(pattern string) time.Duration {
 
 // readsBusReply covers in-place body handling and the writers that capture replies for a merge or a receipt.
 func readsBusReply(w http.ResponseWriter, r *http.Request) bool {
-	if bus.ReadsReplyBody(r.Method, r.URL.Path) {
+	if r.Pattern == assistantwire.CardMetadataRoute || bus.ReadsReplyBody(r.Method, r.URL.Path) {
 		return true
 	}
 	for {
@@ -556,6 +557,10 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 			return
 		}
 		defer turnDone()
+		if !send && !h.slot.AwaitManagerRead(r, id, func() bool { return h.busConnOf(id) != nil }) {
+			writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
+			return
+		}
 		r = r.WithContext(rpc.WithAfterDispatched(r.Context(), turnDone))
 	}
 	large := r.Body != nil && r.Body != http.NoBody && r.ContentLength >= bodyStreamMin && r.ContentLength <= relayLimit(r) && r.Method != http.MethodDelete
@@ -726,6 +731,11 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 			writeErr(w, http.StatusBadGateway, fmt.Errorf("decode manager gzip response: %w", err))
 			return
 		}
+	}
+	if r.Pattern == assistantwire.CardMetadataRoute {
+		store, _ := h.store.(pushapp.CardStore)
+		pushapp.WriteCardMetadata(ctx, w, store, id, res)
+		return
 	}
 	if err := h.acceptConversationDeletionReply(id, r, body, res); err != nil {
 		bus.LogInvalidReply(ctx, h.logf, started)

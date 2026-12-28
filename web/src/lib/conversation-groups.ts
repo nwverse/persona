@@ -74,8 +74,8 @@ export function tagGroupFoldKey(tag: string): string {
   return `tag-group:${encodeURIComponent(tag)}`;
 }
 
-/** Reserved drop target for the sidebar's top Pinned quick group (hold-arrange.ts / dropChat). */
-export const PINNED_DROP_GROUP = "__pinned__";
+/** Collision-free `data-arrange-group*` token for the sidebar's top Pinned quick group (outside trimmed tag space). */
+export const PINNED_DROP_TARGET = " pinned";
 
 // Display only. Neither an in-flight write nor its cleanup patches the assistant body used by ETag/304 and offline caches.
 export interface GroupPreview {
@@ -112,6 +112,11 @@ function keepGroupSnapshot(profile: AssistantInfo, next: AssistantInfo): Assista
 /** The hub pushed the sidebar's chat count (`assistant_settings` with `sidebar`): the groups and the chats are untouched. */
 export function withSidebarCount(profile: AssistantInfo, sidebar: AssistantInfo["sidebar"]): AssistantInfo {
   return keepGroupSnapshot(profile, { ...profile, sidebar });
+}
+
+/** Background-seen timestamps do not affect conversation groups or groupable chats. */
+export function withBackgroundSeen(profile: AssistantInfo, background_seen: AssistantInfo["background_seen"]): AssistantInfo {
+  return keepGroupSnapshot(profile, { ...profile, background_seen });
 }
 
 export function withRuntimeConversations(profile: AssistantInfo, conversations: Session[]): AssistantInfo {

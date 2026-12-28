@@ -426,11 +426,16 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	var collect curate.Collector
 	var src kbsrc.Source = a.source
 	if src == nil {
-		withConversations := convsrc.With(kbsrc.Hub{H: hub, Ext: info.ID}, convsrc.Hub{H: hub}, loc)
+		conversations := convsrc.Hub{H: hub}
+		withConversations := convsrc.With(kbsrc.Hub{H: hub, Ext: info.ID}, conversations, loc)
 		withConversations.Logf = func(f string, args ...any) { log.Printf("enkeep-memory: "+f, args...) }
 		var h hubapi.Hub = hubapi.None{}
 		if hh := hubapi.FromInit(in); hh != nil {
-			hh.Call = hub.Call // assistant.memory is an RPC, not a route
+			hh.Call = hub.Call
+			if a.hubSupportsSessionPlaces() {
+				hh.LookupRoots = conversations.SessionRoots
+			}
+			hh.ItemsBackoff = hubapi.OpenItemsBackoff(dir, withConversations.Logf)
 			h = hh
 		}
 		a.hubAPI = h
@@ -1351,6 +1356,8 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		cf.PeoplePortraitDualChannel = cfg.PeoplePortraitDualChannel
 		cf.AllowS6CorroboratedFourFacets = nextS6
 		cf.PauseBackground = cfg.PauseBackground
+		cf.ReviewArchiveDays = cfg.ReviewArchiveDays
+		cf.ReviewArchiveThrough = cfg.ReviewArchiveThrough
 		cf.DailyAt = cfg.DailyAt
 		cf.WeeklyAt = cfg.WeeklyAt
 		cf.CurationConcurrency = cfg.CurationConcurrency

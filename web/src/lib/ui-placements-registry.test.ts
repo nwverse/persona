@@ -180,6 +180,7 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/schedules.automation-toolbar:web/src/views/settings-v2/AutomationPage.tsx": schedulesAutomationToolbarPlacementBinding,
   "core/schedules.automation-toolbar:web/src/views/subscriptions/SourcesGraph.tsx": schedulesAutomationToolbarPlacementBinding,
   "core/schedules.automation-toolbar:web/src/views/subscriptions/SubscriptionsPage.tsx": schedulesAutomationToolbarPlacementBinding,
+  "core/conversation.task-tray:web/src/views/assistant/DecisionReply.tsx": conversationTaskTrayPlacementBinding,
   "core/usage.popover:web/src/views/UsagePopover.tsx": usagePopoverPlacementBinding,
   "core/usage.task-outcomes:web/src/views/assistant/TaskOutcomesSection.tsx": taskOutcomesPlacementBinding,
   "core/usage.task-outcomes:web/src/views/assistant/TaskDetailDialog.tsx": taskOutcomesPlacementBinding,
@@ -219,6 +220,23 @@ describe("Web placement composition root", () => {
       verify(region.id, regionIDPattern);
       if ("entries" in region) region.entries.forEach((entry) => verify(entryID(entry), entryIDPattern));
       if ("pendingEntries" in region) region.pendingEntries.forEach((entry) => verify(entryID(entry), entryIDPattern));
+    }
+  });
+
+  it("does not reserve health intake IDs owned by the extension UI", () => {
+    const ids = new Set<string>();
+    for (const region of regions) {
+      if ("entries" in region) for (const entry of region.entries) ids.add(entryID(entry));
+      if ("pendingEntries" in region) for (const entry of region.pendingEntries) ids.add(entryID(entry));
+    }
+    // These controls live in the health extension UI, not in Web placement bindings.
+    for (const id of [
+      "core/media.health-refresh",
+      "core/media.health-edit-items",
+      "core/media.health-chat-history",
+      "core/media.health-new-chat",
+    ]) {
+      expect(ids.has(id), `${id} should not be reserved in the Web registry`).toBe(false);
     }
   });
 

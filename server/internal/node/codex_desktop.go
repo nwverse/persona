@@ -721,6 +721,7 @@ func (h *codexDesktopHost) NotifyEcho(sessionID, clientID string, rec codexdeskt
 		ClientMsgID: clientID,
 		Line:        rec.Line(),
 		Withdrawn:   rec.Withdrawn(),
+		Consumed:    rec.Consumed(),
 	})
 }
 
@@ -1141,7 +1142,7 @@ func (a *cdxWithdrawals) ObserveSnapshot(sessionID, home, threadID string, clien
 func (a *cdxWithdrawals) VerifyDeparture(cand codexdesktop.Candidate, looks []time.Duration,
 	checkTranscript func(string, string) (bool, bool, bool),
 	checkQueue func(codexdesktop.Candidate) (bool, bool),
-	matchedLine func(string, string) bool, onWithdraw func(string, string)) {
+	matchedLine func(string, string) bool, onWithdraw func(string, string, func(time.Time) bool)) {
 	nc, _ := cand.(codexqueue.Candidate)
 	a.w.VerifyDeparture(nc, looks, checkTranscript,
 		func(c codexqueue.Candidate) (bool, bool) { return checkQueue(c) },
@@ -1158,12 +1159,12 @@ type cdxEchoLog struct{ l *echoLog }
 
 func (a *cdxEchoLog) Record(sessionID, clientID string) (codexdesktop.EchoRecord, bool) {
 	r, ok := a.l.record(sessionID, clientID)
-	return codexdesktop.NewEchoRecord(r.Line, r.Withdrawn), ok
+	return codexdesktop.NewEchoRecord(r.Line, r.Withdrawn, r.Consumed), ok
 }
 func (a *cdxEchoLog) Forget(sessionID, clientID string) { a.l.forget(sessionID, clientID) }
-func (a *cdxEchoLog) MarkQueuedWithdrawn(sessionID, clientID string, now time.Time) (codexdesktop.EchoRecord, bool, bool) {
-	r, marked, matched := a.l.markQueuedWithdrawn(sessionID, clientID, now)
-	return codexdesktop.NewEchoRecord(r.Line, r.Withdrawn), marked, matched
+func (a *cdxEchoLog) MarkQueuedStatus(sessionID, clientID string, consumed bool, now time.Time) (codexdesktop.EchoRecord, bool, bool) {
+	r, changed, matched := a.l.markQueuedStatus(sessionID, clientID, consumed, now)
+	return codexdesktop.NewEchoRecord(r.Line, r.Withdrawn, r.Consumed), changed, matched
 }
 func (a *cdxEchoLog) HasExpected(sessionID, clientID string) bool {
 	return a.l.hasExpected(sessionID, clientID)
@@ -1270,17 +1271,12 @@ func (a *cdxState) Get(id string) (codexdesktop.DesktopPending, bool) {
 	return codexdesktop.NewDesktopPending(v.DesktopPendingModel, v.DesktopPendingEffort), true
 }
 
-func (a *cdxState) Update(id string, fn func(*codexdesktop.DesktopPending) bool) {
+// ConfirmSettings clears the pending model/effort pair after the window read
+// it back, only while the record still holds the pair the driver read before
+// applying the settings; a newer selection wins over a late confirmation.
+func (a *cdxState) ConfirmSettings(id, model, effort string) {
 	if a.s == nil {
 		return
 	}
-	a.s.update(id, func(v *sessionState) bool {
-		p := codexdesktop.NewDesktopPending(v.DesktopPendingModel, v.DesktopPendingEffort)
-		if !fn(&p) {
-			return false
-		}
-		v.DesktopPendingModel = p.DesktopPendingModel()
-		v.DesktopPendingEffort = p.DesktopPendingEffort()
-		return true
-	})
+	a.s.confirmDesktopPending(id, model, effort)
 }

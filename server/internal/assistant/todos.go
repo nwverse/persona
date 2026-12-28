@@ -98,6 +98,7 @@ type historicalTodo struct {
 }
 
 type Todo struct {
+	terminal                             *db.TodoTerminalHeader
 	historyHeader                        bool
 	historical                           *historicalTodo
 	assistantwire.TodoCategoryAssignment // legacy To-dos read metadata, filled in only for the owner
@@ -1010,6 +1011,7 @@ func (s *Service) putNewTodo(ctx context.Context, row db.TodoRow, bindings ...*r
 func todoFromRow(tr db.TodoRow) *Todo {
 	images, imageData := todoImageMetadata(tr.ID, tr.Images)
 	t := &Todo{
+		terminal:    tr.Terminal,
 		ID:          tr.ID,
 		Title:       tr.Title,
 		Notes:       tr.Notes,
@@ -1478,7 +1480,6 @@ func (s *Service) todoRoutes() {
 	s.todoThreadRoutes()
 	s.todoSeenRoutes()
 	s.todoMarkRoutes()
-	s.todoRetitleRoute()
 	s.todoReorganizeRoute()
 	s.todoDecisionsBatchRoute()
 	s.todoAcceptVerificationsRoute()
@@ -1486,7 +1487,6 @@ func (s *Service) todoRoutes() {
 	projecttodo.Routes(projectTodoHost{s}, s.handle)      // the integration's routes (assistant/todo/projecttodo)
 	projecttodo.AdminRoutes(projectTodoHost{s}, s.handle) // the owner's admin commands
 	s.todoMergeTrainRoutes()
-	s.todoTopologyOpsRoutes()
 	s.todoImportRoutes()
 	s.todoViewRoutes()
 	s.todoHandoffRoutes()
@@ -1938,6 +1938,12 @@ func (s *Service) todoRoutes() {
 						apierr.WriteCode(w, http.StatusNotFound, "machine_not_found", i18n.Err("assistant-todos.machine_not_found"))
 						return
 					}
+				case standingListUnknown:
+					if extension {
+						w.Header().Set("Retry-After", strconv.Itoa(todoTakeRetrySeconds))
+						apierr.WriteCode(w, http.StatusServiceUnavailable, "status_unavailable", i18n.Err("http-status.unavailable"))
+						return
+					}
 				case standingComputerOffline:
 					if extension {
 						w.Header().Set("Retry-After", strconv.Itoa(todoTakeOfflineRetrySeconds))
@@ -2107,7 +2113,8 @@ func (s *Service) linkTodoSpace(ctx context.Context, todoID, mid, space string) 
 	s.todos.unlockMutated(todoID)
 	s.todos.writing.Unlock()
 
-	// Link all online agents currently in this space
+	// Link all online agents currently in this space. This is an explicit user action, so soft_binding's protection
+	// for free external sessions applies only to background automatic linking, not here.
 	linkedCount := 0
 	list, _ := s.sessions(ctx, mid)
 	for _, c := range list {
@@ -2215,7 +2222,7 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 	}
 	return out, doneKeys, func() {
 		if becameDone {
-			s.markAgentSendReplyTodoDone(id, time.Now())
+			s.tasks.replyWaits.CloseTodo(id, time.Now())
 		}
 		if becameDone || cancelled {
 			s.autonomyEngine().RetireTodo(s.store(), id)
@@ -2240,7 +2247,7 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 // todoRowSet tells everyone what setTodoRow changed: the hub and the herdr marks, the apps, and the done agents'
 // pending work withdrawn.
 func (s *Service) todoRowSet(ctx context.Context, doneKeys [][2]string) {
-	s.flushPendingAgentSendReplyTodoRetractions()
+	s.tasks.replyWaits.DrainClosedTodos(s.retractPendingAgentSendRepliesForTodo)
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
 	if len(doneKeys) > 0 {

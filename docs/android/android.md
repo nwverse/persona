@@ -119,13 +119,22 @@ The latter is not a home-layout toggle and is not a reason to remove Android's I
 
 ### Sidebar presentation (#6378)
 
-**Ordinary pins (#31269).** The drawer and wide sidebar place **Pinned** after **Directions**. `AssistantData.kt`
-resolves pins in manager order before applying Recent filters and limits. The sidebar skips duplicate filed rows;
-Forward lists eligible directions and pins separately. These are Assistant profile pins, not Agent session pins
-(`preferences.pins.sessions`). `RealAssistantRepository` refreshes them on `assistant_settings` for that manager.
+**Unified pins and sidebar tag groups (#31269, #44826, #45539, #45586, #45601).** **Pinned** and custom sidebar tag
+groups (`conversation_groups`) form one single-slot resident grouping model: the drawer and wide sidebar place
+**Pinned** (and **Directions** only on pre-orthogonal hubs) at the top, followed by custom sidebar tag groups and
+Recent. `AssistantData.kt` and `OrthogonalPinsProjection.kt` resolve pins in manager order before applying Recent
+filters and limits, and retain `effectiveGroups` and `groupedIds` even while a search query hides empty group sections
+so row menus and active-group delete protection stay consistent during search. Forward lists eligible directions and
+pins separately. These are Assistant profile pins, not Agent session pins (`preferences.pins.sessions`).
+`RealAssistantRepository` refreshes them on `assistant_settings` for that manager.
 
-With `conversation_pins_supported: true`, Pin and Unpin act immediately. Making or ending a direction and converting
-one to a pinned chat require confirmation. Without support, only the existing direction actions remain.
+With `conversation_pins_supported: true` and `conversation_groups_conditional: true`, **Pin** / **Unpin** and direct
+**Pinned ↔ custom group** moves (**New group…**, **Move to group**, **Remove from group**) act immediately with no
+unpin-first hold or direction-membership modal: pinning a grouped chat optimistically clears its sidebar group tags
+(keeping ordinary filter tags), and moving a pinned chat into a custom group via `SidebarConversationGroupController`
+verifies pin removal in the refreshed profile (performing one bounded authoritative re-read before converging on older
+hubs that do not atomically unpin). Active (unarchived) pinned and sidebar-grouped conversations are protected from
+deletion (archived chats remain exempt). Without support, pin/group writes stay disabled.
 
 **Settings › Appearance › Sidebar** shows the current device choice and applies **Separate** or **Merged** immediately.
 An explicit choice wins at every window width; with no choice saved, compact windows default to Separate and regular
@@ -153,6 +162,41 @@ keeps a beside column open. The selected row follows the visible root while dril
 Back closes the drawer or overlay first, pops drill-downs, returns from a Persona place root to the conversation,
 and returns from a directly opened Agent to the Agents list. Deep links, shortcuts, widgets and notifications use the
 existing route and session identities and their return paths. Assistant and Agents remain the two logical home destinations.
+
+### Sidebar compatibility on upgrade (#48458)
+
+For people using the Android drawer while a server upgrade is pending, a server that advertises only
+`navigation_sidebar_visibility_v1` still uses the original omission-based layout. Overview, Inbox, Tasks and
+Personal To-dos stay in the main list when available. The other existing destinations start under More.
+Explicit placement, groups, omissions and local visibility choices still apply. Published pages retain their opt-in.
+The drawer and organizer share the same display inputs. Inferred defaults never enter a page order or a write.
+
+A read-only connection uses the same display rules as a writable one. Disconnecting keeps the last confirmed
+mode for that session. On a v2 server the enabled list remains authoritative, including an empty list.
+Without a confirmed v1-only handshake, no legacy entries are added.
+
+### Morning Overview and Agents Highlights (#47544)
+
+Overview serves people checking their day. Computers uses the live machine roster for online status and fresh samples
+for CPU (weighted by cores) and memory (used bytes over capacity). Tokens uses the last of the server's seven daily
+buckets for today's total, including cache reads and writes. Knowledge uses the selected assistant's completed entry
+counts, with a separate counting state. It appears only when the knowledge page is available. Its document and project
+figures are subsets of the total. The calendar prioritizes a meeting in progress, then the next meeting or scheduled item.
+
+Today lists the selected main chat's cached Today meetings, dated open tasks, the optional personal calendar and enabled
+routines. A personal item present in both sources has one row. The schedule uses the server's occurrence times, omits
+the pending skip and labels the latest run with its reported phase. Personal To-dos opens in Day from the calendar tile.
+Without that module the tile opens Tasks, or Scheduled tasks when Tasks is unavailable. The sidebar keeps its usual
+list default. Pull to refresh retries independent reads. Failed reads retain the last good values within the same day
+and assistant. Switching assistants clears them. The existing arrangement and folds still govern Needs you, Unread,
+In progress and extensions.
+
+People using Agents can enable Highlights in Settings › Labs and select it from the grouping menu. That selection is
+local to this phone, pairing and assistant. It never overwrites the shared grouping. The visible page reads
+`GET /api/v1/agents/highlights` only while selected. It keeps the manager's group and row order, preferring live sessions
+to the previews for unloaded pages. A row already answering a request stays in Needs you once. Search opens matching
+groups, and the focused group initially previews ten sessions. Turning the feature off or a missing endpoint restores
+the ordinary grouping. A temporary read failure offers Retry.
 
 ### Assistant token calendar (#9507)
 
@@ -1262,6 +1306,15 @@ and it waits while an older page or a fold's range is on its way. The continuity
 transcript changes; duration metadata and realtime display rows also reuse unchanged inputs instead of rebuilding per
 session-list event. Item aliases and live overlays invalidate the display projection whenever they change.
 
+Assistant conversation feeds (`TasksStore`): an open conversation keeps every card it loaded. When its page closes, the feed is
+cut to its newest 2,000 cards and 4,000,000 characters at once, not with its next card, which may never come. Feeds nobody
+reads share those 4,000,000 characters and number at most 24; the least recently used are forgotten first. The main chat
+widget (what it reads of the main conversation also serves the Overview) and the assist overlay read a feed with no page open:
+they collect `feedsFor`, and the feed is cut like a closed one's but not forgotten until they stop. A cut or forgotten feed is
+read whole again when its conversation is opened; until the hub answers, or offline, a forgotten one shows no cards. A
+reconnect reads the feeds still held, except those that were cut and that nobody reads. Tests: `FeedRetentionTest`,
+`StoreMainChatTrayTest`.
+
 An inbox with a hub connection refreshes on inbox invalidations and reconnect, plus explicit page reads. Snapshot subscribers
 include the shell and capsule, so their count only starts a slow five-minute poll that backs up missed events. Transports
 without a hub event stream keep the 15-second polling fallback.
@@ -1273,6 +1326,10 @@ snapshots are trimmed from their oldest messages to stay under 512 KiB when save
 cached whole histories) are skipped before reading or decoding; such files are preserved but cannot provide offline first
 paint. The latest page and older-history cursors remain available online. Rolling back this change restores the previous
 cache-restore policy without a cache migration or data deletion.
+
+In memory, `LarkInboxRepository` keeps the windows on screen and the last four closed ones. `RealInboxRepository` has a copy of
+the messages of the last eight chats opened (`acceptLarkWindow`, `trimWindows`), for Hand to AI and for the manager a chat was
+opened as. A reply to a chat records that manager in the outbox as it is queued, so its retry does not need the copy.
 
 Inbox/assistant JSON requests stream into the decoder on `Dispatchers.IO`, without first retaining a complete byte array and string. A process-wide permit covers request through decoding, so simultaneous repositories and pairing scopes cannot accumulate buffered responses while waiting to parse. Waiting callers are cancellable; decoding checks both coroutine cancellation and the current pairing before reading chunks and before returning a result.
 
@@ -2065,7 +2122,7 @@ Regression coverage: `AppUpdateStateTest`, `AppUpdateNoticeShotsTest` (including
 - Storage (Settings › This device › Storage, `StorageScreen.kt`, aligned with iOS `StorageView`): measures `cacheDir` and the App's directories as **Pictures in conversations / Lark pictures and files / Web pages / Other caches / App data**, with per-category or clear-all actions. The active `items.db`, unsent attachments (`chat-uploads`, `chat-captures`) and files open elsewhere (update APK being installed, `persona-update-*.apk`; open PDFs, `files-pdf`; shared files, `shared` / `files-share`) count as App data and are not deleted. Files are removed through data-layer `CacheClearing`, holding the cache lock, skipping active readers (`readPinned`) and in-progress `.part` / `.tmp` downloads, so deletion does not race `BudgetFileCache` writes. Web cache is cleared only through `WebView.clearCache`, not direct file deletion.
 - Signed-in Macs and muting the phone (aligned with iOS `DesktopPresenceRow` / `DesktopPresenceSheet`): the hub's `desktops` event (`DesktopsEvent`) is stored separately per hub group (`GroupDesktops`; the event itself carries no group); Settings shows only the current group's, clears it when that group disconnects, and sends sign-out to the current group's hub (`GroupDesktopsTest`). When a desktop is online, the Settings home's **This device** group gains **Persona is signed in on a Mac** (iOS places it above the Agents list; Android's Agents page is unchanged here). Notifications gains **When a computer is online › Mute phone** (`NotifyPrefs.mute_while_desktop`, hidden if an old hub lacks the field). **Signed-in Macs** lists login time and sign-out per Mac (revoking that device's credentials).
 - Quiet hours (#1863, aligned with iOS `NotificationSettingsView`): Settings › Notifications has **Quiet hours** after **When an agent finishes** (a switch, then **From** / **Until** on a 24-hour time picker), only when the prefs answer has `quiet`. Each change sends `quiet` alone with this phone's time zone (`DeviceSettings.saveQuietHours`, optimistic, put back if the hub says no); hours set in another zone: the footer names that zone until they are changed here. Inside the window the hub sends no "agent finished" and marks cards and reply reminders `quiet: true`; the phone posts those without a sound (`NotifyEvent.quiet`, `setSilent`).
-- Push grading (#8157, aligned with iOS `NotificationSettingsView`): the last row of Settings › Notifications, after this phone's own rows, is the hub's push grading switch (`DeviceSettings.lowDistraction` / `saveLowDistraction`, `GET` / `PUT /api/v1/push/ln-mode`, the legacy wire route), with a caption that it holds for every device and says what still notifies and what waits for the briefing. It is read after the prefs; a hub without the route shows no row. A change shows at once and goes back with a message when the hub refuses it (`DeviceSettingsState.saveLowDistraction`). `docs/server/server.md` "Push grading (push urgency filtering, `hub/push_grading.go`)".
+- Push grading (#8157, aligned with iOS `NotificationSettingsView`): the last row of Settings › Notifications, after this phone's own rows, is the hub's push grading switch (`DeviceSettings.lowDistraction` / `saveLowDistraction`, `GET` / `PUT /api/v1/push/grading`; `/api/v1/push/ln-mode` remains a legacy alias), with a caption that it holds for every device and says what still notifies and what waits for the briefing. It is read after the prefs; a hub without the route shows no row. A change shows at once and goes back with a message when the hub refuses it (`DeviceSettingsState.saveLowDistraction`). `docs/server/server.md` "Push grading (push urgency filtering, `hub/push_grading.go`)".
 - Notification page details (aligned with iOS `NotificationSettingsView`): if the system disables notifications, the page starts with **Notifications are off** and **System notification settings**; **When you are needed** has a subtitle and explains that notifications allow direct allow / deny; the footer says "Change sound, lock-screen display and Do Not Disturb in system settings".
 - Claude Code settings › Blocked config directories (`ClaudeDirs.kt`, aligned with iOS `ClaudeDirsSection`): `GET /api/v1/machines/{id}/claude-dirs` lists the current computer's configuration directories, block / unblock (unblocking removes the rule that blocks it); rules matching no directory are listed separately and can be deleted; manual paths or wildcards use iOS's validation; `PUT …/claude-dirs/blocked` sends the complete rules.
 - Assistant settings › Task notifications › Notify only in the main chat (`main_tasks_quiet`, hidden if the old hub lacks it).
@@ -2736,7 +2793,7 @@ A reply can show HTML pages: from Codex's visualize plugin ([codex.md](../integr
 
 Ported from old main-line App chat code (d2d484ef, 4588285d) on 2026-11-02, redrawn with the new design system; behavior aligned with iOS. Image viewing/markup is above; files below in "Files and Git in chat".
 
-- Sent photos: paths in `<attached_images>` (and older trailing "相关图片：…", "Related images: …", or "（我从手机发来了图片，请用 Read 查看：…）", "I sent images from my phone; use Read: …") render as square thumbnails inside bubbles (one large, multiple small, wrapping). These annotations and Claude Code `[Image #N]` are stripped from visible text; photo-only bubbles contain only photos. `AttachedPhotos` reads from the session computer (`GET /api/v1/machines/{mid}/file`, 40 encoded images and 40 thumbnails cached in memory), spinner while loading, Load failed on missing/non-image/>2 MB truncation, tap retry; viewer pages through this message's photos. Previously `cleanText` replaced whole tags with "[图片]" ("[image]"), so history lost photos; now only one-line previews (`cleanText`) still do. Persona chats also show them (`ChatAppBindings.files`); no session directory uses `~` because paths are absolute.
+- Sent photos: paths in `<attached_images>` (and older trailing "相关图片：…", "Related images: …", or "（我从手机发来了图片，请用 Read 查看：…）", "I sent images from my phone; use Read: …") render as square thumbnails inside bubbles (one large, multiple small, wrapping). These annotations and Claude Code `[Image #N]` are stripped from visible text; photo-only bubbles contain only photos. `AttachedPhotos` reads from the session computer (`GET /api/v1/machines/{mid}/file`, up to 8 MiB of encoded images and 16 MiB of thumbnails cached in memory), spinner while loading, Load failed on missing/non-image/>2 MB truncation, tap retry; viewer pages through this message's photos. Previously `cleanText` replaced whole tags with "[图片]" ("[image]"), so history lost photos; now only one-line previews (`cleanText`) still do. Persona chats also show them (`ChatAppBindings.files`); no session directory uses `~` because paths are absolute.
 - Sent video / audio / files (#2981, #8527, iOS `AttachedFileCards`, web `FileCards`): `<persona-file kind path name size duration/>` parsed by `parseAttachedFiles` in `core/domain`, stripped from bubble text, shown above as design-system `FileAttachmentCard` (play / waveform / file icon, name, size · duration). Tap opens file page (video/audio playback there), long-press copies path (TalkBack Copy path); no empty bubble for file-only message. Duration rounds to seconds like iOS. An outgoing list of five or more starts with three cards and a one-line **N more files** row (localized plurals), which opens all in place and then says **Show less**; answer-derived cards stay unfolded. Copy, Share and Quote use the tag-free plain words. Edit/resend restores ordinary files and videos as uploaded attachments (and keeps other kinds' tags), retaining paths, names, sizes and video durations.
 - Documents mentioned in answers (#2981, iOS `DocumentCards` #1543): Word / Excel / PowerPoint / iWork / RTF / PDF that really exist (`PathPresence`), max 6, horizontal cards below answer: hub `file/thumb` first-page thumbnail (`DocumentCardThumbnail`) left, name/type (Word document…) right; tap file page, long-press copy path; other files remain chips. Screenshots `ChatFileCardsShotsTest`, three styles × light / dark, `build/file-card-shots/`.
 - Code blocks, inline code and quotes in replies (#2984, as Telegram draws them; `feature/chat/ReplyBlocks.kt`, iOS and web the same): a fence is one block whose title bar (the language, none when the fence names none, and Copy) is inside its box in every style (`JCodeBlock`'s `header`); Copy copies the whole block and says "Copied" with the success haptic (tool output's Copy says so too now). Inline code uses the system monospaced face at 0.94 em without a well, with quieter ink on ordinary text and a thin space only on a side that meets a CJK letter. A tap copies the code (`copyingCode`, a `LinkAnnotation.Clickable` through the renderer's annotator); inside a link (a path that opens) it stays the link's. A quote is the accent bar on an `accentSoft` card with a quote mark at its top end (`ReplyQuote`; the renderer's own bar is off); one longer than about four lines folds with its end faded, a tap opens it and its chevron folds it again, and a reply still being written (`LocalReplyStreaming`) never folds. Shots: `ReplyBlocksShotsTest` (`build/reply-block-shots/`).

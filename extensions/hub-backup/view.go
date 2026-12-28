@@ -18,17 +18,56 @@ const (
 
 	ActionRefresh   = "refresh"
 	ActionRunBackup = "run_backup"
+
+	maxViewComponents   = 300
+	maxViewListRows     = 30
+	maxViewSnapshotRows = 10
 )
 
-func renderView(params wire.UIParams, report BackupReport, cfg Config, logLines []string, logErr error) *wire.View {
+func renderView(params wire.UIParams, report BackupReport, cfg Config, runSnap RunSnapshot, logLines []string, logErr error, snapshots SnapshotList) *wire.View {
 	words := wordsFor(params.Locale)
 	if params.Contribution == OverviewID {
-		return renderSummaryCard(words, report)
+		return renderSummaryCard(words, report, runSnap, params.UIVersion)
 	}
-	return renderDetailPage(words, report, cfg, logLines, logErr)
+	return renderDetailPage(words, report, cfg, runSnap, logLines, logErr, snapshots, params.UIVersion)
 }
 
-func renderSummaryCard(words copyTable, report BackupReport) *wire.View {
+func renderSummaryCard(words copyTable, report BackupReport, runSnap RunSnapshot, uiVersion int) *wire.View {
+	if runSnap.Running {
+		elapsed := report.EvaluatedAt.Sub(runSnap.StartedAt).Seconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		refreshAfter := 10
+		if uiVersion == 1 {
+			refreshAfter = 0
+		}
+		return &wire.View{
+			Title:        words.text("overview_title"),
+			NoCache:      true,
+			RefreshAfter: refreshAfter,
+			Sections: []wire.Section{{
+				Items: []wire.Component{
+					{
+						Type:  wire.ComponentMetric,
+						Label: words.text("status_label"),
+						Value: words.text("health_running"),
+						Tone:  wire.ToneCaution,
+					},
+					{
+						Type:  wire.ComponentText,
+						Style: wire.TextStyleSecondary,
+						Text: words.format(
+							"card_running",
+							"{phase}", phaseLabel(words, runSnap.Phase),
+							"{elapsed}", formatDuration(elapsed),
+						),
+					},
+				},
+			}},
+		}
+	}
+
 	tone := healthTone(report.Health)
 	metric := wire.Component{
 		Type:  wire.ComponentMetric,
@@ -56,26 +95,50 @@ func renderSummaryCard(words copyTable, report BackupReport) *wire.View {
 		{Type: wire.ComponentText, Style: wire.TextStyleSecondary, Text: detail},
 	}
 
+	refreshAfter := 60
+	if uiVersion == 1 {
+		refreshAfter = 0
+	}
 	return &wire.View{
 		Title:        words.text("overview_title"),
 		NoCache:      true,
-		RefreshAfter: 60,
+		RefreshAfter: refreshAfter,
 		Sections:     []wire.Section{{Items: items}},
 	}
 }
 
-func renderDetailPage(words copyTable, report BackupReport, cfg Config, logLines []string, logErr error) *wire.View {
+func renderDetailPage(words copyTable, report BackupReport, cfg Config, runSnap RunSnapshot, logLines []string, logErr error, snapshots SnapshotList, uiVersion int) *wire.View {
 	tone := healthTone(report.Health)
 	lastAge := formatAge(words, report.LastSuccess, report.EvaluatedAt)
 	lastSubtitle := formatTimestamp(report.LastSuccess)
+
+	metricValue := healthLabel(words, report.Health)
+	metricDetail := lastAge
+	metricTone := tone
+	refreshAfter := 60
+	if runSnap.Running {
+		elapsed := report.EvaluatedAt.Sub(runSnap.StartedAt).Seconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		metricValue = words.text("health_running")
+		metricDetail = words.format("running_detail", "{phase}", phaseLabel(words, runSnap.Phase), "{elapsed}", formatDuration(elapsed))
+		metricTone = wire.ToneCaution
+		refreshAfter = 10
+	}
 
 	summaryItems := []wire.Component{
 		{
 			Type:   wire.ComponentMetric,
 			Label:  words.text("status_label"),
-			Value:  healthLabel(words, report.Health),
-			Detail: lastAge,
-			Tone:   tone,
+			Value:  metricValue,
+			Detail: metricDetail,
+			Tone:   metricTone,
+		},
+		{
+			Type:     wire.ComponentRow,
+			Title:    words.text("mode_label"),
+			Subtitle: formatModeSubtitle(words, cfg),
 		},
 		{
 			Type:     wire.ComponentRow,
@@ -88,7 +151,7 @@ func renderDetailPage(words copyTable, report BackupReport, cfg Config, logLines
 		summaryItems = append(summaryItems, wire.Component{
 			Type:     wire.ComponentRow,
 			Title:    words.text("snapshot"),
-			Subtitle: report.SnapshotID,
+			Subtitle: truncateRunes(RedactToolTextForConfig(report.SnapshotID, cfg), 80),
 		})
 	}
 	if report.DurationSec > 0 {
@@ -103,8 +166,16 @@ func renderDetailPage(words copyTable, report BackupReport, cfg Config, logLines
 
 	// Problems / guidance section.
 	if len(report.Problems) > 0 || report.Health == HealthUnconfigured {
-		probItems := make([]wire.Component, 0, len(report.Problems)+2)
-		for _, p := range report.Problems {
+		probItems := make([]wire.Component, 0, min(len(report.Problems), maxViewListRows)+3)
+		for i, p := range report.Problems {
+			if i >= maxViewListRows {
+				probItems = append(probItems, wire.Component{
+					Type:  wire.ComponentText,
+					Style: wire.TextStyleSecondary,
+					Text:  words.format("tool_items_more", "{n}", strconv.Itoa(len(report.Problems)-i)),
+				})
+				break
+			}
 			title := problemTitle(words, p)
 			badgeTone := wire.ToneDanger
 			if p.Code == ProblemMissingFile || p.Code == ProblemNeverSucceeded {
@@ -115,8 +186,8 @@ func renderDetailPage(words copyTable, report BackupReport, cfg Config, logLines
 			}
 			probItems = append(probItems, wire.Component{
 				Type:     wire.ComponentRow,
-				Title:    title,
-				Subtitle: truncateRunes(p.Detail, 240),
+				Title:    truncateRunes(RedactToolTextForConfig(title, cfg), 80),
+				Subtitle: truncateRunes(RedactToolTextForConfig(p.Detail, cfg), 240),
 				Badge:    &wire.Badge{Text: string(p.Code), Tone: badgeTone},
 			})
 		}
@@ -128,10 +199,14 @@ func renderDetailPage(words copyTable, report BackupReport, cfg Config, logLines
 			})
 		}
 		if report.Health == HealthUnconfigured {
+			hintKey := "setup_hint"
+			if cfg.Mode == ModeBuiltin {
+				hintKey = "setup_hint_builtin"
+			}
 			probItems = append(probItems, wire.Component{
 				Type:  wire.ComponentText,
 				Style: wire.TextStyleSecondary,
-				Text:  words.text("setup_hint"),
+				Text:  words.text(hintKey),
 			})
 		}
 		sections = append(sections, wire.Section{
@@ -146,7 +221,7 @@ func renderDetailPage(words copyTable, report BackupReport, cfg Config, logLines
 		if report.LocalState != ReplicationNotConfigured || report.LocalCounts != nil {
 			sub := ""
 			if report.LocalCounts != nil {
-				sub = formatCounts(words, *report.LocalCounts)
+				sub = formatCountsSanitized(words, *report.LocalCounts, cfg)
 			}
 			storageItems = append(storageItems, wire.Component{
 				Type:     wire.ComponentRow,
@@ -158,9 +233,9 @@ func renderDetailPage(words copyTable, report BackupReport, cfg Config, logLines
 		if report.RemoteState != ReplicationNotConfigured || report.RemoteCounts != nil {
 			sub := ""
 			if report.RemoteCounts != nil {
-				sub = formatCounts(words, *report.RemoteCounts)
+				sub = formatCountsSanitized(words, *report.RemoteCounts, cfg)
 				if report.RemoteSec > 0 {
-					sub += " · " + formatDuration(report.RemoteSec)
+					sub += words.text("list_sep") + formatDuration(report.RemoteSec)
 				}
 			}
 			storageItems = append(storageItems, wire.Component{
@@ -180,11 +255,19 @@ func renderDetailPage(words copyTable, report BackupReport, cfg Config, logLines
 
 	// Databases section (single-snapshot schema).
 	if len(report.Databases) > 0 {
-		dbItems := make([]wire.Component, 0, len(report.Databases))
-		for _, d := range report.Databases {
+		dbItems := make([]wire.Component, 0, min(len(report.Databases), maxViewListRows)+1)
+		for i, d := range report.Databases {
+			if i >= maxViewListRows {
+				dbItems = append(dbItems, wire.Component{
+					Type:  wire.ComponentText,
+					Style: wire.TextStyleSecondary,
+					Text:  words.format("tool_items_more", "{n}", strconv.Itoa(len(report.Databases)-i)),
+				})
+				break
+			}
 			dbItems = append(dbItems, wire.Component{
 				Type:  wire.ComponentRow,
-				Title: d.Name,
+				Title: truncateRunes(RedactToolTextForConfig(d.Name, cfg), 64),
 				Subtitle: words.format(
 					"db_row_detail",
 					"{size}", formatBytes(d.SizeBytes),
@@ -201,8 +284,16 @@ func renderDetailPage(words copyTable, report BackupReport, cfg Config, logLines
 
 	// Scheduled jobs section (upstream persona_backup.py schema).
 	if len(report.Commands) > 0 {
-		cmdItems := make([]wire.Component, 0, len(report.Commands))
-		for _, c := range report.Commands {
+		cmdItems := make([]wire.Component, 0, min(len(report.Commands), maxViewListRows)+1)
+		for i, c := range report.Commands {
+			if i >= maxViewListRows {
+				cmdItems = append(cmdItems, wire.Component{
+					Type:  wire.ComponentText,
+					Style: wire.TextStyleSecondary,
+					Text:  words.format("tool_items_more", "{n}", strconv.Itoa(len(report.Commands)-i)),
+				})
+				break
+			}
 			parts := make([]string, 0, 3)
 			if c.LastSuccess != nil {
 				parts = append(parts, formatAge(words, c.LastSuccess, report.EvaluatedAt))
@@ -214,12 +305,12 @@ func renderDetailPage(words copyTable, report BackupReport, cfg Config, logLines
 				parts = append(parts, words.format("cmd_failures", "{n}", strconv.Itoa(c.ConsecutiveFailures)))
 			}
 			if c.LastError != "" && c.Outcome == OutcomeFailed {
-				parts = append(parts, truncateRunes(c.LastError, 120))
+				parts = append(parts, truncateRunes(RedactToolTextForConfig(c.LastError, cfg), 120))
 			}
 			cmdItems = append(cmdItems, wire.Component{
 				Type:     wire.ComponentRow,
-				Title:    c.Name,
-				Subtitle: strings.Join(parts, " · "),
+				Title:    truncateRunes(RedactToolTextForConfig(c.Name, cfg), 64),
+				Subtitle: strings.Join(parts, words.text("list_sep")),
 				Badge:    commandBadge(words, c.Outcome),
 			})
 		}
@@ -229,6 +320,9 @@ func renderDetailPage(words copyTable, report BackupReport, cfg Config, logLines
 		})
 	}
 
+	// Bounded recent snapshots section.
+	sections = append(sections, snapshotSection(words, snapshots, cfg))
+
 	// Actions section.
 	actionItems := []wire.Component{
 		{
@@ -237,16 +331,31 @@ func renderDetailPage(words copyTable, report BackupReport, cfg Config, logLines
 			Action: &wire.Action{ID: ActionRefresh},
 		},
 	}
-	if cfg.SystemdUnit.Enabled() {
-		actionItems = append(actionItems, wire.Component{
-			Type:  wire.ComponentButton,
-			Title: words.text("btn_run_now"),
-			Tone:  wire.TonePositive,
-			Action: &wire.Action{
-				ID:      ActionRunBackup,
-				Confirm: words.format("confirm_run", "{unit}", cfg.SystemdUnit.String()),
-			},
-		})
+	if !runSnap.Running {
+		switch cfg.Mode {
+		case ModeBuiltin:
+			actionItems = append(actionItems, wire.Component{
+				Type:  wire.ComponentButton,
+				Title: words.text("btn_run_now"),
+				Tone:  wire.TonePositive,
+				Action: &wire.Action{
+					ID:      ActionRunBackup,
+					Confirm: words.text("confirm_run_builtin"),
+				},
+			})
+		case ModeExternal:
+			if cfg.SystemdUnit.Enabled() {
+				actionItems = append(actionItems, wire.Component{
+					Type:  wire.ComponentButton,
+					Title: words.text("btn_run_now"),
+					Tone:  wire.TonePositive,
+					Action: &wire.Action{
+						ID:      ActionRunBackup,
+						Confirm: words.format("confirm_run", "{unit}", cfg.SystemdUnit.String()),
+					},
+				})
+			}
+		}
 	}
 	sections = append(sections, wire.Section{
 		Title: words.text("sec_actions"),
@@ -261,7 +370,7 @@ func renderDetailPage(words copyTable, report BackupReport, cfg Config, logLines
 			logComp = wire.Component{
 				Type:  wire.ComponentText,
 				Style: wire.TextStyleSecondary,
-				Text:  words.format("log_unreadable", "{detail}", truncateRunes(RedactSensitive(logErr.Error()), 200)),
+				Text:  words.format("log_unreadable", "{detail}", truncateRunes(RedactToolTextForConfig(logErr.Error(), cfg), 200)),
 			}
 		case len(logLines) == 0:
 			logComp = wire.Component{
@@ -270,7 +379,7 @@ func renderDetailPage(words copyTable, report BackupReport, cfg Config, logLines
 				Text:  words.text("log_empty"),
 			}
 		default:
-			joined := truncateRunes(strings.Join(logLines, "\n"), maxLogRenderRunes)
+			joined := truncateRunes(RedactToolTextForConfig(strings.Join(logLines, "\n"), cfg), maxLogRenderRunes)
 			logComp = wire.Component{
 				Type:  wire.ComponentText,
 				Style: wire.TextStyleCode,
@@ -283,11 +392,130 @@ func renderDetailPage(words copyTable, report BackupReport, cfg Config, logLines
 		})
 	}
 
-	return &wire.View{
+	if uiVersion == 1 {
+		refreshAfter = 0
+	}
+	view := &wire.View{
 		Title:        words.text("title"),
 		NoCache:      true,
-		RefreshAfter: 60,
+		RefreshAfter: refreshAfter,
 		Sections:     sections,
+	}
+	capViewComponents(view, maxViewComponents)
+	return view
+}
+
+func snapshotSection(words copyTable, snapshots SnapshotList, cfg Config) wire.Section {
+	sec := wire.Section{Title: words.text("sec_snapshots")}
+	if snapshots.State != SnapshotStateOK {
+		sec.Items = []wire.Component{{
+			Type:  wire.ComponentText,
+			Style: wire.TextStyleSecondary,
+			Text:  words.text(snapshotStateMessageKey(snapshots.State)),
+		}}
+		return sec
+	}
+	if len(snapshots.Entries) == 0 {
+		text := words.text("tool_snapshots_empty")
+		if snapshots.ScanTruncated {
+			text = words.format("tool_snapshots_scan_capped", "{n}", strconv.Itoa(maxSnapshotScanEntries))
+		}
+		sec.Items = []wire.Component{{
+			Type:  wire.ComponentText,
+			Style: wire.TextStyleSecondary,
+			Text:  text,
+		}}
+		return sec
+	}
+	sep := words.text("list_sep")
+	items := make([]wire.Component, 0, min(len(snapshots.Entries), maxViewSnapshotRows)+2)
+	for i, e := range snapshots.Entries {
+		if i >= maxViewSnapshotRows {
+			break
+		}
+		subtitle := snapshotKindLabel(words, e.Kind) + sep +
+			e.CreatedAt.UTC().Format(time.RFC3339) + sep + snapshotSizeText(words, e)
+		tone := wire.TonePositive
+		if !e.Verified {
+			tone = wire.ToneCaution
+		}
+		items = append(items, wire.Component{
+			Type:     wire.ComponentRow,
+			Title:    truncateRunes(RedactToolTextForConfig(e.ID, cfg), 80),
+			Subtitle: truncateRunes(subtitle, 240),
+			Badge:    &wire.Badge{Text: snapshotMarkersText(words, e), Tone: tone},
+		})
+	}
+	if snapshots.Truncated || snapshots.ScanTruncated || snapshots.Total > len(snapshots.Entries) {
+		note := words.format(
+			"tool_snapshots_summary",
+			"{shown}", strconv.Itoa(len(items)),
+			"{total}", strconv.Itoa(max(snapshots.Total, len(items))),
+		)
+		if snapshots.ScanTruncated {
+			note += sep + words.format("tool_snapshots_scan_capped", "{n}", strconv.Itoa(maxSnapshotScanEntries))
+		}
+		items = append(items, wire.Component{
+			Type:  wire.ComponentText,
+			Style: wire.TextStyleSecondary,
+			Text:  note,
+		})
+	}
+	sec.Items = items
+	return sec
+}
+
+func capViewComponents(v *wire.View, limit int) {
+	if v == nil || limit <= 0 {
+		return
+	}
+	total := 0
+	for _, s := range v.Sections {
+		total += len(s.Items)
+	}
+	if total <= limit {
+		return
+	}
+	for i := len(v.Sections) - 1; i >= 0 && total > limit; i-- {
+		items := v.Sections[i].Items
+		if len(items) <= 1 {
+			continue
+		}
+		drop := min(len(items)-1, total-limit)
+		v.Sections[i].Items = items[:len(items)-drop]
+		total -= drop
+	}
+}
+
+func formatModeSubtitle(words copyTable, cfg Config) string {
+	switch cfg.Mode {
+	case ModeBuiltin:
+		if cfg.Builtin.Remote.Enabled() {
+			return words.text("mode_builtin_remote")
+		}
+		return words.text("mode_builtin_local")
+	default:
+		if cfg.SystemdUnit.Enabled() {
+			return words.format("mode_external_unit", "{unit}", cfg.SystemdUnit.String())
+		}
+		return words.text("mode_external_readonly")
+	}
+}
+
+func phaseLabel(words copyTable, phase BackupPhase) string {
+	switch phase {
+	case PhasePreflight:
+		return words.text("phase_preflight")
+	case PhasePostgres:
+		return words.text("phase_postgres")
+	case PhaseFiles:
+		return words.text("phase_files")
+	case PhasePrune:
+		return words.text("phase_prune")
+	case PhaseRemote:
+		return words.text("phase_remote")
+	default:
+		return words.text("health_running")
 	}
 }
 
@@ -401,46 +629,42 @@ func formatTimestamp(ts *time.Time) string {
 }
 
 func formatDuration(sec float64) string {
+	if sec < 0 {
+		sec = 0
+	}
 	if sec < 60 {
 		return fmt.Sprintf("%.1fs", sec)
 	}
-	mins := int(sec) / 60
-	rem := sec - float64(mins*60)
-	return fmt.Sprintf("%dm%.0fs", mins, rem)
+	m := int(sec) / 60
+	rem := int(sec) % 60
+	return fmt.Sprintf("%dm%02ds", m, rem)
 }
 
-func formatBytes(b int64) string {
+func formatBytes(n int64) string {
+	if n < 0 {
+		return "0 B"
+	}
 	const (
-		kib = 1024.0
-		mib = 1024.0 * 1024.0
-		gib = 1024.0 * 1024.0 * 1024.0
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
 	)
-	f := float64(b)
 	switch {
-	case f >= gib:
-		return fmt.Sprintf("%.2f GiB", f/gib)
-	case f >= mib:
-		return fmt.Sprintf("%.2f MiB", f/mib)
-	case f >= kib:
-		return fmt.Sprintf("%.1f KiB", f/kib)
+	case n >= gib:
+		return fmt.Sprintf("%.2f GiB", float64(n)/gib)
+	case n >= mib:
+		return fmt.Sprintf("%.2f MiB", float64(n)/mib)
+	case n >= kib:
+		return fmt.Sprintf("%.1f KiB", float64(n)/kib)
 	default:
-		return fmt.Sprintf("%d B", b)
+		return fmt.Sprintf("%d B", n)
 	}
 }
 
-func truncateRunes(s string, limit int) string {
-	if limit <= 0 || utf8.RuneCountInString(s) <= limit {
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}
-	if limit == 1 {
-		return "…"
-	}
-	n := 0
-	for i := range s {
-		if n == limit-1 {
-			return s[:i] + "…"
-		}
-		n++
-	}
-	return s
+	r := []rune(s)
+	return string(r[:maxRunes-1]) + "…"
 }

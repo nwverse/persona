@@ -5,7 +5,8 @@ import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import remarkMath from "remark-math";
 import type { Pluggable, PluggableList } from "unified";
 import { linkRoute, type LinkRoute } from "../lib/links";
-import { clickLink, linkHref, prefetchLink } from "../lib/link-more";
+import { activatePendingLink, auxClickLink, clickLink, linkHref, parseConversationScheme, prefetchLink, resolveConversationMatch } from "../lib/link-more";
+import { useResolvedLink } from "../lib/use-link";
 import { isMachineRef, isWindowsDrivePath, resolveRef, windowsFilePath } from "../lib/machine-refs";
 import { linkLine } from "../lib/file-links";
 import { sameManager, useLinkManager } from "../lib/manager-choice";
@@ -34,15 +35,15 @@ import { AssistantCard, CARD_LANGUAGES, CardItem } from "./AssistantCard";
 import { assistantBlocks, cardTooLarge, type AssistantBlock } from "../lib/assistant-card-text";
 import { MachinePathLink, openPathRef, pathHref, prefixGlyph, textPaths, useFileLabel, writtenText } from "./PathLinks";
 import { bareSessionLabel, conversationPrefix, sessionTarget, type SessionTarget } from "./session-links";
-import { linkify, normalizeMath, hasMath } from "./markdown-syntax";
+import { hasMath } from "./markdown-syntax";
 import { usePathLinks } from "../lib/path-presence";
 import { StreamChunk } from "./stream/Chunk";
-import { longMarkdownBlocks, splitChunks, type LongMarkdownBlock } from "./stream/chunks";
+import { longMarkdownBlocks, type LongMarkdownBlock } from "./stream/chunks";
 import { codeHighlight, hasLanguageFence, HighlightWanted, useAskHighlight, useBlockHighlight, useHighlight } from "./stream/highlight";
 import { useKatexStyle, useMath } from "./stream/math";
 import { useReplyMotion } from "./stream/reply-motion";
-import { repairStreamingMarkdown } from "./stream/repair";
-import { remarkSoftBreaks, replyBreaks } from "./reply-breaks";
+import { createStreamingMarkdownCache, prepareChunkMarkdown } from "./stream/prefix-cache";
+import { remarkSoftBreaks } from "./reply-breaks";
 import { useThrottledText } from "./stream/throttled-text";
 import { whenIdle } from "./stream/idle";
 import { createWordFadeState, rememberShown, remainingMs, shownBefore, type WordFadeState } from "./stream/wordFade";
@@ -74,6 +75,7 @@ const VirtualReplyMarkdown = lazy(() => import("./VirtualReplyMarkdown"));
 // everything else as react-markdown decides (javascript:, file:, data: and other apps' schemes are dropped).
 export function markdownUrl(url: string): string {
   if (isWindowsDrivePath(url)) return url;
+  if (parseConversationScheme(url)) return url;
   const kind = linkRoute(url).kind;
   return kind === "session" || kind === "app" ? url : defaultUrlTransform(url);
 }
@@ -144,7 +146,8 @@ function Link({ href, children, mid, cwd, line, title: hover, detected, readOnly
     );
   }
   const activeAssistantSid = sourceCtx.assistant ? sourceCtx.sid : undefined;
-  const route = href ? linkRoute(href) : undefined;
+  const convRef = href ? parseConversationScheme(href) : null;
+  const route = href ? (convRef ? { kind: "conversation", ...convRef } as const : linkRoute(href)) : undefined;
   // a conversation, an Agent, or one message of either (?at=): never a file on the chat's computer
   const sessionLink = !detected ? sessionTarget(route) : undefined;
   const path = mid && href && !sessionLink && (!draft || route?.kind === "none") ? resolveRef(cwd ?? "", href) : "";
@@ -179,10 +182,109 @@ type InlineLinkProps = {
   children?: React.ReactNode;
 };
 
+const todoByIdCache = new WeakMap<State["todos"], Map<string, State["todos"][number][]>>();
+function todosById(todos: State["todos"]): Map<string, State["todos"][number][]> {
+  let map = todoByIdCache.get(todos);
+  if (!map) {
+    map = new Map();
+    for (const todo of todos) {
+      const bucket = map.get(todo.id);
+      if (bucket) bucket.push(todo);
+      else map.set(todo.id, [todo]);
+    }
+    todoByIdCache.set(todos, map);
+  }
+  return map;
+}
+
+const machineNameCache = new WeakMap<State["machines"], Map<string, string>>();
+function machineNameById(machines: State["machines"], mid: string): string {
+  let map = machineNameCache.get(machines);
+  if (!map) {
+    map = new Map();
+    for (const m of machines) {
+      if (!map.has(m.id)) map.set(m.id, m.name);
+    }
+    machineNameCache.set(machines, map);
+  }
+  return map.get(mid) || mid;
+}
+
+const sessionBySidCache = new WeakMap<Session[], Map<string, Session>>();
+function sessionBySid(rows: Session[], sid: string): Session | undefined {
+  let map = sessionBySidCache.get(rows);
+  if (!map) {
+    map = new Map();
+    for (const row of rows) {
+      if (!map.has(row.session_id)) map.set(row.session_id, row);
+    }
+    sessionBySidCache.set(rows, map);
+  }
+  return map.get(sid);
+}
+
+const summaryByMidSidCache = new WeakMap<Session[], Map<string, Session>>();
+function summaryByMidSid(rows: Session[], mid: string, sid: string): Session | undefined {
+  let map = summaryByMidSidCache.get(rows);
+  if (!map) {
+    map = new Map();
+    for (const row of rows) {
+      const key = `${row.machine_id}\u001f${row.session_id}`;
+      if (!map.has(key)) map.set(key, row);
+    }
+    summaryByMidSidCache.set(rows, map);
+  }
+  return map.get(`${mid}\u001f${sid}`);
+}
+
+type ConvEntry = { row: Session; owner: string | undefined; sourceMid?: string };
+type ConvIndex = {
+  sessions: State["sessions"];
+  assistant: State["assistant"];
+  sessionSummaries: State["sessionSummaries"];
+  exactBySid: Map<string, ConvEntry[]>;
+  prefix8: Map<string, ConvEntry[]>;
+};
+let lastConvIndex: ConvIndex | null = null;
+
+function pushConvEntry(map: Map<string, ConvEntry[]>, key: string, entry: ConvEntry): void {
+  const bucket = map.get(key);
+  if (bucket) bucket.push(entry);
+  else map.set(key, [entry]);
+}
+
+function conversationIndex(sessions: State["sessions"], assistant: State["assistant"], sessionSummaries: State["sessionSummaries"]): ConvIndex {
+  if (lastConvIndex && lastConvIndex.sessions === sessions && lastConvIndex.assistant === assistant && lastConvIndex.sessionSummaries === sessionSummaries) {
+    return lastConvIndex;
+  }
+  const exactBySid = new Map<string, ConvEntry[]>();
+  const prefix8 = new Map<string, ConvEntry[]>();
+  const add = (row: Session, fromProfile: boolean, sourceMid?: string) => {
+    if (row.deleted || (!fromProfile && !row.assistant)) return;
+    const entry: ConvEntry = { row, owner: row.manager ?? (fromProfile ? assistant?.manager : undefined), sourceMid };
+    pushConvEntry(exactBySid, row.session_id, entry);
+    if (row.session_id.length >= 8) pushConvEntry(prefix8, row.session_id.slice(0, 8), entry);
+  };
+  for (const [m, rows] of Object.entries(sessions)) {
+    for (const row of rows) add(row, false, m);
+  }
+  if (assistant?.conversations) {
+    for (const row of assistant.conversations) add(row, true);
+  }
+  for (const row of sessionSummaries) add(row, false);
+  lastConvIndex = { sessions, assistant, sessionSummaries, exactBySid, prefix8 };
+  return lastConvIndex;
+}
+
 // A bare to-do label can follow a cached row even after the surrounding Markdown tree has been kept. Without a title in
 // the cache it says what it opens, never the id (#36373).
 function CachedTodoLink({ id, manager, ...link }: InlineLinkProps & { id: string }) {
-  const title = useStore((s) => s.todos.find((todo) => todo.id === id && (!manager || sameManager(todo.manager, manager)))?.title?.trim());
+  const title = useStore((s) => {
+    const matches = todosById(s.todos).get(id);
+    if (!matches) return undefined;
+    const row = manager ? matches.find((todo) => sameManager(todo.manager, manager)) : matches[0];
+    return row?.title?.trim();
+  });
   return <InlineLink {...link} manager={manager} hover={id}>{title || t("ui-markdown.link_todo")}</InlineLink>;
 }
 
@@ -190,72 +292,97 @@ function sessionsOn(sessions: State["sessions"], mid: string): Session[] {
   return Object.hasOwn(sessions, mid) ? sessions[mid] : [];
 }
 
-function cachedConversation({ sessions, assistant, sessionSummaries }: State, { sid, mid }: { sid: string; mid?: string }, manager?: string): Session | undefined {
-  const profile = assistant?.conversations;
-  const lists = [...(mid ? [sessionsOn(sessions, mid)] : Object.values(sessions)), profile, sessionSummaries];
+function resolveConvBucket(entries: readonly ConvEntry[] | undefined, sid: string, mid: string | undefined, manager: string | undefined, exactOnly: boolean): Session | null | undefined {
+  if (!entries) return undefined;
   let match: Session | undefined;
   let owner: string | undefined;
-  let exact = false;
   let ambiguous = false;
-  for (const rows of lists) {
-    if (!rows) continue;
-    const fromProfile = rows === profile;
-    for (const row of rows) {
-      if (row.deleted || (!fromProfile && !row.assistant) || (mid && row.machine_id !== mid)) continue;
-      const rowExact = row.session_id === sid;
-      if (!rowExact && (exact || !conversationPrefix(sid, row.session_id))) continue;
-      const rowOwner = row.manager ?? (fromProfile ? assistant?.manager : undefined);
-      if (manager && !sameManager(rowOwner, manager)) continue;
-      if (!match || (rowExact && !exact)) {
-        match = row;
-        owner = rowOwner;
-        exact = rowExact;
-        ambiguous = false;
-      } else if (match.session_id !== row.session_id || match.machine_id !== row.machine_id || !sameManager(owner, rowOwner)) {
-        // The same row can be in several caches. Only distinct destinations make a prefix ambiguous.
-        ambiguous = true;
-      } else if ((row.rev ?? 0) > (match.rev ?? 0)) {
-        match = row;
-      }
+  for (const { row, owner: rowOwner, sourceMid } of entries) {
+    if (mid && (row.machine_id !== mid || (sourceMid !== undefined && sourceMid !== mid))) continue;
+    if (!exactOnly && !conversationPrefix(sid, row.session_id)) continue;
+    if (manager && !sameManager(rowOwner, manager)) continue;
+    if (!match) {
+      match = row;
+      owner = rowOwner;
+    } else if (match.session_id !== row.session_id || match.machine_id !== row.machine_id || !sameManager(owner, rowOwner)) {
+      // The same row can be in several caches. Only distinct destinations make a prefix ambiguous.
+      ambiguous = true;
+    } else if ((row.rev ?? 0) > (match.rev ?? 0)) {
+      match = row;
     }
   }
-  return ambiguous ? undefined : match;
+  if (!match) return undefined;
+  return ambiguous ? null : match;
+}
+
+function cachedConversation({ sessions, assistant, sessionSummaries }: State, { sid, mid }: { sid: string; mid?: string }, manager?: string): Session | undefined {
+  const index = conversationIndex(sessions, assistant, sessionSummaries);
+  const exact = resolveConvBucket(index.exactBySid.get(sid), sid, mid, manager, true);
+  if (exact !== undefined) return exact ?? undefined;
+  if (sid.length < 8) return undefined;
+  const prefixed = resolveConvBucket(index.prefix8.get(sid.slice(0, 8)), sid, mid, manager, false);
+  return prefixed ?? undefined;
 }
 
 // Without a title in the cache it says what it opens, never the id: a Persona chat, or a session on that computer
 // (#36373). A link to one message of either says so after the name.
 function CachedSessionLink({ route, ...link }: InlineLinkProps & { route: SessionTarget }) {
-  const name = useStore((s) => {
+  const convRef = link.href ? parseConversationScheme(link.href) : null;
+  const view = useStore((s) => {
+    if (convRef) {
+      const match = resolveConversationMatch(convRef, link.manager, s);
+      if (match.target.kind === "conversation") {
+        const row = match.row ?? cachedConversation(s, match.target, match.target.manager ?? link.manager);
+        const title = row && conversationTitle(row);
+        const name = title && title !== t("assistant-conversations.untitled") && title !== row.session_id ? title : t("ui-markdown.link_conversation");
+        return { kind: match.target.kind, name };
+      }
+      const { mid } = match.target;
+      const name = match.row && !match.row.deleted ? sessionTitle(match.row) : t("ui-markdown.link_session", { machine: machineNameById(s.machines, mid) });
+      return { kind: match.target.kind, name };
+    }
     if (route.kind === "conversation") {
       const row = cachedConversation(s, route, route.manager ?? link.manager);
       const title = row && conversationTitle(row);
-      return title && title !== t("assistant-conversations.untitled") && title !== row.session_id ? title : t("ui-markdown.link_conversation");
+      const name = title && title !== t("assistant-conversations.untitled") && title !== row.session_id ? title : t("ui-markdown.link_conversation");
+      return { kind: route.kind, name };
     }
     const { mid, sid } = route;
-    const detail = sessionsOn(s.sessions, mid).find((row) => row.session_id === sid);
-    const listed = s.sessionSummaries.find((row) => row.machine_id === mid && row.session_id === sid);
+    const detail = sessionBySid(sessionsOn(s.sessions, mid), sid);
+    const listed = summaryByMidSid(s.sessionSummaries, mid, sid);
     // The paged list can update while an already opened chat still holds an older complete row.
     const row = detail && (detail.rev ?? 0) >= (listed?.rev ?? 0) ? detail : listed;
-    if (row && !row.deleted) return sessionTitle(row);
-    return t("ui-markdown.link_session", { machine: s.machines.find((m) => m.id === mid)?.name || mid });
+    const name = row && !row.deleted ? sessionTitle(row) : t("ui-markdown.link_session", { machine: machineNameById(s.machines, mid) });
+    return { kind: route.kind, name };
   });
-  const glyph = route.kind === "agent" ? "agent" : "chat";
-  return <InlineLink {...link} glyph={glyph} hover={route.sid}>{route.at ? t("ui-markdown.link_message", { name }) : name}</InlineLink>;
+  const glyph = view.kind === "agent" ? "agent" : "chat";
+  return <InlineLink {...link} glyph={glyph} hover={route.sid}>{route.at ? t("ui-markdown.link_message", { name: view.name }) : view.name}</InlineLink>;
 }
 
 function InlineLink({ href, hover, glyph, manager, children, draft }: InlineLinkProps) {
+  const resolved = useResolvedLink(href, manager);
+  const resolvedHref = resolved?.href;
+  const pending = Boolean(resolved?.pending);
+  const kind = resolved?.kind;
+  const effectiveGlyph = draft ? glyph : kind ? (kind === "agent" ? "agent" : "chat") : glyph;
   const title = textOf(children).trim();
+  const label = title && title !== href ? title : undefined;
   return (
     <a
-      href={href ? linkHref(href) : undefined}
+      href={resolvedHref}
+      role={pending ? "link" : undefined}
+      tabIndex={pending ? 0 : undefined}
       title={hover}
-      className={glyph ? "entity-link" : undefined}
+      className={effectiveGlyph ? "entity-link" : undefined}
       target="_blank"
       rel="noreferrer noopener"
-      onClick={(e) => clickLink(e, href, title && title !== href ? title : undefined, manager)}
+      onClick={(e) => clickLink(e, href, label, manager)}
+      onAuxClick={pending ? (e) => auxClickLink(e, href, label, manager) : undefined}
+      onKeyDown={pending ? (e) => activatePendingLink(e, href, label, manager) : undefined}
       onPointerEnter={draft ? undefined : () => prefetchLink(href, manager)}
+      onFocus={draft || !pending ? undefined : () => prefetchLink(href, manager)}
     >
-      {glyph ? prefixGlyph(children, <Icon name={glyph} className="path-link-glyph" />) : children}
+      {effectiveGlyph ? prefixGlyph(children, <Icon name={effectiveGlyph} className="path-link-glyph" />) : children}
     </a>
   );
 }
@@ -1058,11 +1185,7 @@ function LongMarkdown({ text, ...props }: RenderProps) {
   );
 }
 
-function prepareChunkMarkdown(text: string, streaming: boolean, lineBreaks: boolean, sharePreview: boolean): string {
-  if (sharePreview) return linkify(text, { math: false });
-  const lines = lineBreaks ? replyBreaks(text) : text;
-  return linkify(normalizeMath(streaming ? repairStreamingMarkdown(lines) : lines), { math: true });
-}
+
 
 function RichMarkdown({ text, pictureText, small, compact, mid, cwd, streaming, fade, skipFade, lineBreaks, askImages, readOnly, replyItem, outward, sharePreview, over }: RenderProps) {
   const inheritedReadOnly = useReadOnlyFile();
@@ -1094,10 +1217,27 @@ function RichMarkdown({ text, pictureText, small, compact, mid, cwd, streaming, 
   // Streaming, fading (including the handoff to the finished block) and the rollback switch (markdownCache.on = false)
   // still parse on the main thread; other finished blocks compile in the Markdown worker and only render here.
   const mainThreadMarkdown = needsChunks || !cacheOn || fadeFallback;
-  const md = useMemo(
-    () => (mainThreadMarkdown ? prepareChunkMarkdown(text, Boolean(streaming), Boolean(lineBreaks), Boolean(sharePreview)) : ""),
-    [mainThreadMarkdown, text, streaming, lineBreaks, sharePreview],
-  );
+  const streamPrepCacheRef = useRef<ReturnType<typeof createStreamingMarkdownCache> | null>(null);
+  const prepared = useMemo(() => {
+    if (!mainThreadMarkdown) {
+      streamPrepCacheRef.current?.reset();
+      return { md: "", chunks: null };
+    }
+    const split = Boolean(needsChunks && keepChunks && !over);
+    if (!split) {
+      streamPrepCacheRef.current?.reset();
+      const md = prepareChunkMarkdown(text, Boolean(streaming), Boolean(lineBreaks), Boolean(sharePreview));
+      return { md, chunks: needsChunks ? [{ start: 0, content: md }] : null };
+    }
+    streamPrepCacheRef.current ??= createStreamingMarkdownCache();
+    return streamPrepCacheRef.current.prepareAndSplit(text, {
+      streaming: Boolean(streaming),
+      lineBreaks: Boolean(lineBreaks),
+      sharePreview: Boolean(sharePreview),
+      split: true,
+    });
+  }, [mainThreadMarkdown, needsChunks, keepChunks, over, text, streaming, lineBreaks, sharePreview]);
+  const md = prepared.md;
   const settled = streaming ? writtenText(text) : text;
   const paths = useMemo(() => mainThreadMarkdown && !sharePreview && mid
     ? textPaths(settled).filter((path) => !path.startsWith("/") || !sessionTarget(linkRoute(path)))
@@ -1134,11 +1274,7 @@ function RichMarkdown({ text, pictureText, small, compact, mid, cwd, streaming, 
     [key, highlight, katex, images, wantsAgentEmbed, Boolean(mid), compactFileLinks, over, sharePreview],
   );
   const urlTransform = sharePreview ? sharePreviewUrl : !outward && (mid || openFile) ? machineMarkdownUrl : markdownUrl;
-  const chunks = useMemo(() => {
-    if (!needsChunks) return null;
-    if (keepChunks && !over) return splitChunks(md);
-    return [{ start: 0, content: md }];
-  }, [md, keepChunks, needsChunks, over]);
+  const chunks = prepared.chunks;
   const fallback = fadeFallback && cacheOn
     ? <ReactMarkdown remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={components} urlTransform={urlTransform}>{md}</ReactMarkdown>
     : undefined;

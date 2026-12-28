@@ -33,8 +33,9 @@ type messageReceipts struct {
 }
 
 type messageReceiptLine struct {
-	Hash string `json:"hash"`
-	Mine bool   `json:"mine"`
+	Hash       string                  `json:"hash"`
+	Mine       bool                    `json:"mine"`
+	AuthorType kbwire.SourceAuthorType `json:"author_type,omitempty"`
 }
 
 type messageReceiptEntries struct {
@@ -411,6 +412,7 @@ func (s *Store) commitIngest(c *Chat, lines []ingestLine, receipts archiveDelta[
 	zone := s.zoneLocked()
 	keys := map[string]map[string]bool{} // the line keys of each day, for the ledger
 	var notes []ledgerNote
+	var late = map[string][]Line{}
 	for _, l := range lines {
 		d := l.At.In(zone).Format("2006-01-02")
 		if _, ok := in.Days[d]; !ok {
@@ -431,8 +433,7 @@ func (s *Store) commitIngest(c *Chat, lines []ingestLine, receipts archiveDelta[
 			}
 		}
 		if l.late {
-			out, _ := mergeDayLines(string(in.Days[d]), []Line{l.Line}, zone, false)
-			in.Days[d] = []byte(out)
+			late[d] = append(late[d], l.Line)
 		} else {
 			in.Days[d] = append(in.Days[d], l.Format(zone)...)
 		}
@@ -441,6 +442,10 @@ func (s *Store) commitIngest(c *Chat, lines []ingestLine, receipts archiveDelta[
 			notes = append(notes, ledgerNote{day: d, key: key, rule: l.rule, existed: keys[d][key]})
 			keys[d][key] = true
 		}
+	}
+	for d, ll := range late {
+		out, _ := mergeDayLines(string(in.Days[d]), ll, zone, false)
+		in.Days[d] = []byte(out)
 	}
 	if selected {
 		if update := s.applyLedger(c.ID, usual, notes); update != nil {
