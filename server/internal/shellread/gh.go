@@ -218,6 +218,46 @@ func safeReadonlyGHStatus(args []string) bool {
 	return true
 }
 
+func ghJqBracketCanYieldBlockedIdent(expr string, openIndex int) bool {
+	relativeClose := strings.IndexByte(expr[openIndex+1:], ']')
+	if relativeClose < 0 {
+		return false
+	}
+	closeIndex := openIndex + 1 + relativeClose
+	start := openIndex
+	for start > 0 {
+		previous := expr[start-1]
+		if !isJqIdentPart(previous) && previous != '.' && previous != '$' {
+			break
+		}
+		start--
+	}
+	end := closeIndex + 1
+	for end < len(expr) && isJqIdentPart(expr[end]) {
+		end++
+	}
+	candidate := expr[start:end]
+	for blocked := range jqBlockedIdents {
+		if matched, err := path.Match(candidate, blocked); err == nil && matched {
+			return true
+		}
+	}
+	matched, err := path.Match(candidate, "$ENV")
+	return err == nil && matched
+}
+
+func isSafeGHSubcommandJqFilterExpr(expr string) bool {
+	if !isSafeJqFilterExpr(expr) || strings.ContainsAny(expr, "*?") {
+		return false
+	}
+	for index := 0; index < len(expr); index++ {
+		if expr[index] == '[' && ghJqBracketCanYieldBlockedIdent(expr, index) {
+			return false
+		}
+	}
+	return true
+}
+
 // GitHubQuery validates the GitHub CLI subcommand and any value-consuming flags.
 func GitHubQuery(args []string) bool {
 	if len(args) == 0 {
@@ -308,7 +348,7 @@ func GitHubQuery(args []string) bool {
 					j++
 					val = args[j]
 				}
-				if !isSafeJqFilterExpr(val) {
+				if !isSafeGHSubcommandJqFilterExpr(val) {
 					return false
 				}
 				continue
@@ -345,7 +385,7 @@ func GitHubQuery(args []string) bool {
 						// Inline short-flag value spans the rest of the token, including any '=' inside the expression.
 						val = a[1+k+1:]
 					}
-					if ch == 'q' && !isSafeJqFilterExpr(val) {
+					if ch == 'q' && !isSafeGHSubcommandJqFilterExpr(val) {
 						return false
 					}
 					break

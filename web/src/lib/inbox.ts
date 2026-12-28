@@ -18,7 +18,7 @@ import { api, credentialOwner, enc, errorText } from "./api";
 import { ListReadRetry } from "./read-backoff";
 import type { AgentMutes } from "./agent-groups";
 import { agentName } from "./agent-kind";
-import { afterFirstMessages, isMainFirstScreenPending } from "./first-screen-gate";
+import { afterStartupSidebar, isMainFirstScreenPending } from "./first-screen-gate";
 import type { Route } from "./router";
 import { isResumed } from "./reconnect";
 import { sameValue } from "./stable-lines";
@@ -806,7 +806,9 @@ function start() {
     };
   });
   deferredRead = { promise, launch };
-  void afterFirstMessages().then(launch);
+  // A badge can yield to the other first-page listeners. Opening the Inbox
+  // explicitly still takes the deferred read immediately.
+  void afterStartupSidebar().then(launch);
 }
 
 /** The route announces demand before the lazy view mounts, even on a direct cold open. A search still asks
