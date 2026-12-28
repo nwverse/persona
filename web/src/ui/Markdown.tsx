@@ -1,14 +1,14 @@
-import { cloneElement, isValidElement, lazy, memo, startTransition, Suspense, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement } from "react";
+import { cloneElement, isValidElement, lazy, memo, startTransition, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from "react-markdown";
 import remarkGfm from "./remark-gfm-parse";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import remarkMath from "remark-math";
 import type { Pluggable, PluggableList } from "unified";
 import { linkRoute, type LinkRoute } from "../lib/links";
-import { clickLink, conversationLookupEpoch, conversationMatchPath, linkHref, parseConversationScheme, prefetchLink, resolveConversationMatch, subscribeConversationLookup } from "../lib/link-more";
+import { activatePendingLink, auxClickLink, clickLink, linkHref, parseConversationScheme, prefetchLink, resolveConversationMatch } from "../lib/link-more";
+import { useResolvedLink } from "../lib/use-link";
 import { isMachineRef, isWindowsDrivePath, resolveRef, windowsFilePath } from "../lib/machine-refs";
 import { linkLine } from "../lib/file-links";
-import { BASE } from "../lib/base";
 import { sameManager, useLinkManager } from "../lib/manager-choice";
 import { useReadOnlyFile } from "../lib/panel";
 import { useStore, type State } from "../lib/store";
@@ -259,37 +259,28 @@ function CachedSessionLink({ route, ...link }: InlineLinkProps & { route: Sessio
   return <InlineLink {...link} glyph={glyph} hover={route.sid}>{route.at ? t("ui-markdown.link_message", { name: view.name }) : view.name}</InlineLink>;
 }
 
-const noopSubscribe = () => () => {};
-const zeroSnapshot = () => 0;
-
 function InlineLink({ href, hover, glyph, manager, children, draft }: InlineLinkProps) {
-  const convRef = href ? parseConversationScheme(href) : null;
-  useSyncExternalStore(
-    convRef ? subscribeConversationLookup : noopSubscribe,
-    convRef ? conversationLookupEpoch : zeroSnapshot,
-    convRef ? conversationLookupEpoch : zeroSnapshot,
-  );
-  const resolved = useStore((s) => {
-    if (!convRef) return null;
-    const match = resolveConversationMatch(convRef, manager, s);
-    const path = conversationMatchPath(convRef, match, manager, s);
-    return {
-      kind: match.target.kind,
-      href: path ? `${BASE}${path}` : "",
-    };
-  });
-  const effectiveGlyph = draft ? glyph : resolved ? (resolved.kind === "agent" ? "agent" : "chat") : glyph;
-  const resolvedHref = convRef ? (resolved?.href || undefined) : (href ? linkHref(href, manager) : undefined);
+  const resolved = useResolvedLink(href, manager);
+  const resolvedHref = resolved?.href;
+  const pending = Boolean(resolved?.pending);
+  const kind = resolved?.kind;
+  const effectiveGlyph = draft ? glyph : kind ? (kind === "agent" ? "agent" : "chat") : glyph;
   const title = textOf(children).trim();
+  const label = title && title !== href ? title : undefined;
   return (
     <a
       href={resolvedHref}
+      role={pending ? "link" : undefined}
+      tabIndex={pending ? 0 : undefined}
       title={hover}
       className={effectiveGlyph ? "entity-link" : undefined}
       target="_blank"
       rel="noreferrer noopener"
-      onClick={(e) => clickLink(e, href, title && title !== href ? title : undefined, manager)}
+      onClick={(e) => clickLink(e, href, label, manager)}
+      onAuxClick={pending ? (e) => auxClickLink(e, href, label, manager) : undefined}
+      onKeyDown={pending ? (e) => activatePendingLink(e, href, label, manager) : undefined}
       onPointerEnter={draft ? undefined : () => prefetchLink(href, manager)}
+      onFocus={draft || !pending ? undefined : () => prefetchLink(href, manager)}
     >
       {effectiveGlyph ? prefixGlyph(children, <Icon name={effectiveGlyph} className="path-link-glyph" />) : children}
     </a>

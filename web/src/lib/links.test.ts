@@ -11,6 +11,8 @@ vi.mock("./router", async (importOriginal) => {
   const router = await importOriginal<typeof import("./router")>();
   return { parse: router.parse, routePath: router.routePath, navigate: vi.fn(), routeAt: () => null };
 });
+const toastMock = vi.hoisted(() => vi.fn());
+vi.mock("../ui/atoms", () => ({ toast: (...args: unknown[]) => toastMock(...args) }));
 vi.mock("./api", () => ({ api: vi.fn(), enc: encodeURIComponent, onCredentialChange: () => () => {}, onClientCompatRefusal: () => () => {}, credentialOwner: () => "test-owner", getToken: () => "tok", isTemporaryViewSession: () => false, isWriteBlockedByCompat: () => false, ApiError: class extends Error { status: number; body: Record<string, unknown>; code?: string; constructor(status: number, m: string, body: Record<string, unknown> = {}) { super(m); this.status = status; this.body = body; this.code = typeof body.code === "string" ? body.code : undefined; } } }));
 
 import { api, ApiError } from "./api";
@@ -21,8 +23,11 @@ import { navigate } from "./router";
 import { lookupConversationScheme, resetConversationLookupRuntime } from "./conversation-lookup";
 import { NARROW } from "./viewport";
 import {
+  activatePendingLink,
   activeComposer,
+  auxClickLink,
   clickLink,
+  isPendingConversationLink,
   contextTextLabel,
   conversationSchemePath,
   editMessage,
@@ -1103,5 +1108,202 @@ describe("conversation:// and persona://conversation/ links", () => {
     resolveConversationMatch({ sid: "sess-1" }, undefined, { ...baseState, sessionSummaries: nextSummaries });
     expect(scans).toBe(2);
     resetConversationLookupCache();
+  });
+
+  it("fences late exact-lookup responses against account reset (rev) and surfaces a retryable toast on failure", async () => {
+    const prev = {
+      assistant: getState().assistant,
+      sessions: getState().sessions,
+      sessionSummaries: getState().sessionSummaries,
+      agentSummaries: getState().agentSummaries,
+      taskRows: getState().taskRows,
+      cardRowVersion: getState().cardRowVersion,
+      conn: getState().conn,
+      loaded: getState().loaded,
+      rev: getState().rev,
+      features: getState().features,
+      machines: getState().machines,
+    };
+    const exactPage = (sessions: unknown[]) => ({ sessions, remove: [], has_more: false, revision: "r1", total: sessions.length });
+    resetConversationLookupCache();
+    resetConversationLookupRuntime();
+    clearConversationDeletions();
+    rowHints.clear();
+    vi.mocked(api).mockReset();
+    vi.mocked(navigate).mockReset();
+    toastMock.mockReset();
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: q === NARROW, addEventListener() {}, removeEventListener() {} }));
+    try {
+      getState().conn = "online";
+      getState().loaded = true;
+      getState().rev = 10;
+      getState().features = ["sessions_list", "sessions_lookup"];
+      getState().machines = [{ id: "worker-box", name: "Worker", online: true }];
+
+      // 1. Account reset while exact lookup is in flight must discard late hit and cancel navigation
+      const resetUuid = "a1a1a1a1-2222-3333-4444-555555555555";
+      const resetSid = `agy-${resetUuid}`;
+      let resolveOld!: (v: ReturnType<typeof exactPage>) => void;
+      vi.mocked(api).mockImplementation((path: string) => {
+        if (path.includes(`session_id=${resetUuid}`)) {
+          return new Promise((res) => { resolveOld = res; });
+        }
+        return Promise.resolve(exactPage([]));
+      });
+      const makeEv = (extra: Record<string, unknown> = {}) => {
+        const ev = {
+          defaultPrevented: false,
+          button: 0,
+          metaKey: false,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+          preventDefault() { ev.defaultPrevented = true; },
+          ...extra,
+        };
+        return ev as unknown as React.MouseEvent;
+      };
+      expect(isPendingConversationLink(`conversation://${resetUuid}`)).toBe(true);
+      const lookupPromise = lookupConversationScheme({ sid: resetUuid }, undefined, "click");
+      clickLink(makeEv(), `conversation://${resetUuid}`);
+      await vi.waitFor(() => expect(typeof resolveOld).toBe("function"));
+
+      // Simulate account reset (clears rowHints and increments rev)
+      rowHints.clear();
+      getState().rev = 11;
+      resolveOld(exactPage([{ machine_id: "worker-box", session_id: resetSid, title: "Old Account", cwd: "", status: "idle" }]));
+      expect(await lookupPromise).toBe("stale");
+      await new Promise((r) => setTimeout(r, 15));
+      expect(rowHints.size).toBe(0);
+      expect(navigate).not.toHaveBeenCalled();
+
+      // 2. Transient lookup error surfaces an error toast, and clicking again immediately retries (bypassing error cooldown) and navigates
+      const retryUuid = "b2b2b2b2-2222-3333-4444-555555555555";
+      const retrySid = `agy-${retryUuid}`;
+      let fail = true;
+      vi.mocked(api).mockImplementation((path: string) => {
+        if (fail) return Promise.reject(new Error("hub down"));
+        if (path.includes(`session_id=${retrySid}`)) {
+          return Promise.resolve(exactPage([{ machine_id: "worker-box", session_id: retrySid, title: "Recovered", cwd: "", status: "idle" }]));
+        }
+        return Promise.resolve(exactPage([]));
+      });
+      clickLink(makeEv(), `conversation://${retryUuid}`);
+      await vi.waitFor(() => expect(toastMock).toHaveBeenCalledTimes(1));
+      const [, tone] = toastMock.mock.calls[0] as [string, string];
+      expect(tone).toBe("error");
+
+      fail = false;
+      clickLink(makeEv(), `conversation://${retryUuid}`);
+      await vi.waitFor(() => {
+        expect(vi.mocked(navigate).mock.calls.at(-1)).toEqual([{ name: "session", mid: "worker-box", sid: retrySid }, false, null]);
+      });
+
+      // 3. Pending modifier-click, middle-click (auxClickLink), and keyboard Enter (activatePendingLink) open resolved target
+      const modUuid = "c3c3c3c3-2222-3333-4444-555555555555";
+      const modSid = `agy-${modUuid}`;
+      vi.mocked(api).mockImplementation((path: string) => {
+        if (path.includes(`session_id=${modSid}`)) {
+          return Promise.resolve(exactPage([{ machine_id: "worker-box", session_id: modSid, title: "Tab Agent", cwd: "", status: "idle" }]));
+        }
+        return Promise.resolve(exactPage([]));
+      });
+      const fakeTab = { opener: {} as unknown, closed: false, location: { href: "" }, close: vi.fn() };
+      vi.stubGlobal("window", { open: vi.fn(() => fakeTab) });
+      const modEv = makeEv({ metaKey: true });
+      clickLink(modEv, `conversation://${modUuid}`);
+      expect(modEv.defaultPrevented).toBe(true);
+      expect(fakeTab.opener).toBeNull();
+      await vi.waitFor(() => expect(fakeTab.location.href).toBe(`/s/worker-box/${modSid}`));
+
+      // Middle-click on another pending link opens in new tab
+      const midUuid = "d4d4d4d4-2222-3333-4444-555555555555";
+      const midSid = `agy-${midUuid}`;
+      vi.mocked(api).mockImplementation((path: string) => {
+        if (path.includes(`session_id=${midSid}`)) {
+          return Promise.resolve(exactPage([{ machine_id: "worker-box", session_id: midSid, title: "Mid Agent", cwd: "", status: "idle" }]));
+        }
+        return Promise.resolve(exactPage([]));
+      });
+      const fakeMidTab = { opener: {} as unknown, closed: false, location: { href: "" }, close: vi.fn() };
+      vi.stubGlobal("window", { open: vi.fn(() => fakeMidTab) });
+      const midEv = makeEv({ button: 1 });
+      auxClickLink(midEv, `conversation://${midUuid}`);
+      expect(midEv.defaultPrevented).toBe(true);
+      await vi.waitFor(() => expect(fakeMidTab.location.href).toBe(`/s/worker-box/${midSid}`));
+
+      // Keyboard Enter on a pending link resolves and navigates
+      const keyUuid = "e5e5e5e5-2222-3333-4444-555555555555";
+      const keySid = `agy-${keyUuid}`;
+      vi.mocked(api).mockImplementation((path: string) => {
+        if (path.includes(`session_id=${keySid}`)) {
+          return Promise.resolve(exactPage([{ machine_id: "worker-box", session_id: keySid, title: "Key Agent", cwd: "", status: "idle" }]));
+        }
+        return Promise.resolve(exactPage([]));
+      });
+      const keyEv = {
+        key: "Enter",
+        defaultPrevented: false,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        preventDefault() { keyEv.defaultPrevented = true; },
+      };
+      activatePendingLink(keyEv as unknown as React.KeyboardEvent, `conversation://${keyUuid}`);
+      expect(keyEv.defaultPrevented).toBe(true);
+      await vi.waitFor(() => {
+        expect(vi.mocked(navigate).mock.calls.at(-1)).toEqual([{ name: "session", mid: "worker-box", sid: keySid }, false, null]);
+      });
+
+      // 4. Rapid Cmd-clicks on two pending links resolve both tabs independently, and closing a pre-opened tab does not hijack the current tab
+      const tab1Uuid = "f6f6f6f6-2222-3333-4444-555555555555";
+      const tab1Sid = `agy-${tab1Uuid}`;
+      const tab2Uuid = "17171717-2222-3333-4444-555555555555";
+      const tab2Sid = `agy-${tab2Uuid}`;
+      const closedUuid = "28282828-2222-3333-4444-555555555555";
+      const closedSid = `agy-${closedUuid}`;
+      const navCallsBefore = vi.mocked(navigate).mock.calls.length;
+      const fakeTab1 = { opener: {} as unknown, closed: false, location: { href: "" }, close: vi.fn() };
+      const fakeTab2 = { opener: {} as unknown, closed: false, location: { href: "" }, close: vi.fn() };
+      const fakeClosedTab = { opener: {} as unknown, closed: false, location: { href: "" }, close: vi.fn() };
+      let resolveClosed!: (v: ReturnType<typeof exactPage>) => void;
+      vi.mocked(api).mockImplementation((path: string) => {
+        if (path.includes(`session_id=${tab1Sid}`)) {
+          return Promise.resolve(exactPage([{ machine_id: "worker-box", session_id: tab1Sid, title: "Tab 1", cwd: "", status: "idle" }]));
+        }
+        if (path.includes(`session_id=${tab2Sid}`)) {
+          return Promise.resolve(exactPage([{ machine_id: "worker-box", session_id: tab2Sid, title: "Tab 2", cwd: "", status: "idle" }]));
+        }
+        if (path.includes(`session_id=${closedSid}`)) {
+          return new Promise((r) => { resolveClosed = r; });
+        }
+        return Promise.resolve(exactPage([]));
+      });
+      const tabQueue = [fakeTab1, fakeTab2, fakeClosedTab];
+      vi.stubGlobal("window", { open: vi.fn(() => tabQueue.shift() ?? null) });
+      clickLink(makeEv({ metaKey: true }), `conversation://${tab1Uuid}`);
+      clickLink(makeEv({ metaKey: true }), `conversation://${tab2Uuid}`);
+      await vi.waitFor(() => {
+        expect(fakeTab1.location.href).toBe(`/s/worker-box/${tab1Sid}`);
+        expect(fakeTab2.location.href).toBe(`/s/worker-box/${tab2Sid}`);
+      });
+      expect(fakeTab1.close).not.toHaveBeenCalled();
+
+      clickLink(makeEv({ metaKey: true }), `conversation://${closedUuid}`);
+      await vi.waitFor(() => expect(typeof resolveClosed).toBe("function"));
+      fakeClosedTab.closed = true;
+      resolveClosed(exactPage([{ machine_id: "worker-box", session_id: closedSid, title: "Closed Tab", cwd: "", status: "idle" }]));
+      await new Promise((r) => setTimeout(r, 15));
+      expect(fakeClosedTab.location.href).toBe("");
+      expect(vi.mocked(navigate).mock.calls.length).toBe(navCallsBefore);
+    } finally {
+      rowHints.clear();
+      clearConversationDeletions();
+      Object.assign(getState(), prev);
+      resetConversationLookupCache();
+      resetConversationLookupRuntime();
+      vi.unstubAllGlobals();
+    }
   });
 });

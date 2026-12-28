@@ -467,40 +467,142 @@ export function linkHref(url: string, manager?: string): string | undefined {
   return safeWebURL(raw);
 }
 
+/** True when `url` is a valid conversation:// or persona://conversation/ link whose destination is still pending
+ *  startup hydration or exact lookup (so callers keep rendering an operable link instead of hiding it). */
+export function isPendingConversationLink(
+  url: string | undefined,
+  manager?: string,
+  state: ConversationLookupState = getState(),
+): boolean {
+  if (!url) return false;
+  const ref = parseConversationScheme(url);
+  if (!ref) return false;
+  const match = resolveConversationMatch(ref, manager, state);
+  return conversationMatchPath(ref, match, manager, state) === null;
+}
+
+function needsManualTabOpen(e: React.SyntheticEvent): boolean {
+  return typeof HTMLAnchorElement !== "undefined" && e.currentTarget instanceof HTMLAnchorElement && !e.currentTarget.hasAttribute("href");
+}
+
+function openReadyConversationInTab(readyPath: string, title: string | undefined, manager: string | undefined) {
+  const targetUrl = `${BASE}${readyPath}`;
+  if (typeof window !== "undefined" && typeof window.open === "function") {
+    const opened = window.open(targetUrl, "_blank", "noopener,noreferrer");
+    if (opened) return;
+  }
+  openLink(targetUrl, title, manager);
+}
+
+/** Starts fenced async resolution + navigation (or new-tab open) for a pending conversation:// link. */
+export function startPendingConversationActivation(
+  convRef: ConversationSchemeRef,
+  title: string | undefined,
+  manager: string | undefined,
+  openInTab: boolean,
+) {
+  const startRev = getState().rev;
+  let tab: Window | null = null;
+  if (openInTab && typeof window !== "undefined" && typeof window.open === "function") {
+    tab = window.open("", "_blank");
+    if (tab) tab.opener = null;
+  }
+  const stillCurrent =
+    openInTab && tab
+      ? () => getState().rev === startRev && !tab.closed
+      : (() => {
+          const seq = ++clickSequence;
+          const startHref = typeof location !== "undefined" ? location.href : "";
+          return () => seq === clickSequence && getState().rev === startRev && (typeof location === "undefined" || location.href === startHref);
+        })();
+  void import("./conversation-lookup")
+    .then((m) => m.resolveAndOpenConversationLink(convRef, title, manager, stillCurrent, openInTab, tab))
+    .catch(() => {
+      if (tab && !tab.closed) tab.close();
+    });
+}
+
 /**
  * Click handler for an <a> that stays in the app when opensInApp(url) is true, without hijacking ⌘-click, middle-click
- * or shift-click (which still open in a new tab using the href above). Unmatched conversation:// links wait for startup
- * hydration and/or exact lookup before falling back to Persona so paged-out Agents open on `/s/<machine>/<session>`.
+ * or shift-click on resolved links (which still open in a new tab using the href above). Unmatched conversation://
+ * links wait for startup hydration and/or exact lookup before falling back to Persona so paged-out Agents open on
+ * `/s/<machine>/<session>` for both plain and modifier clicks.
  */
 export function clickLink(e: React.MouseEvent, url: string | undefined, title?: string, manager?: string) {
-  if (!url || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  if (!url || e.defaultPrevented || e.button !== 0 || e.altKey) return;
+  const openInTab = e.metaKey || e.ctrlKey || e.shiftKey;
   const convRef = parseConversationScheme(url);
   if (convRef) {
-    e.preventDefault();
-    const seq = ++clickSequence;
     const state = getState();
     const match = resolveConversationMatch(convRef, manager, state);
     const readyPath = conversationMatchPath(convRef, match, manager, state);
     if (readyPath) {
+      if (openInTab) {
+        if (needsManualTabOpen(e)) {
+          e.preventDefault();
+          openReadyConversationInTab(readyPath, title, manager);
+        }
+        return;
+      }
+      e.preventDefault();
+      clickSequence += 1;
       openLink(`${BASE}${readyPath}`, title, manager);
       return;
     }
-    const startHref = typeof location !== "undefined" ? location.href : "";
-    void import("./conversation-lookup").then((m) =>
-      m.resolveAndOpenConversationLink(
-        convRef,
-        title,
-        manager,
-        () => seq === clickSequence && (typeof location === "undefined" || location.href === startHref),
-      ),
-    );
+    e.preventDefault();
+    startPendingConversationActivation(convRef, title, manager, openInTab);
     return;
   }
-  if (!opensInApp(url)) return;
+  if (openInTab || !opensInApp(url)) return;
   // Cancel any earlier pending conversation:// click even when this link opens in the side panel without changing location.href.
   clickSequence += 1;
   e.preventDefault();
   openLink(url, title, manager);
+}
+
+/** Middle-click handler for a pending conversation:// link that has no href yet. */
+export function auxClickLink(e: React.MouseEvent, url: string | undefined, title?: string, manager?: string) {
+  if (!url || e.defaultPrevented || e.button !== 1) return;
+  const convRef = parseConversationScheme(url);
+  if (!convRef) return;
+  const state = getState();
+  const match = resolveConversationMatch(convRef, manager, state);
+  const readyPath = conversationMatchPath(convRef, match, manager, state);
+  if (readyPath) {
+    if (needsManualTabOpen(e)) {
+      e.preventDefault();
+      openReadyConversationInTab(readyPath, title, manager);
+    }
+    return;
+  }
+  e.preventDefault();
+  startPendingConversationActivation(convRef, title, manager, true);
+}
+
+/** Keyboard Enter activation for a pending conversation:// link (rendered with role="link" tabIndex={0} while href is pending). */
+export function activatePendingLink(e: React.KeyboardEvent, url: string | undefined, title?: string, manager?: string) {
+  if (!url || e.defaultPrevented || e.key !== "Enter" || e.repeat || e.altKey) return;
+  const convRef = parseConversationScheme(url);
+  if (!convRef) return;
+  const state = getState();
+  const match = resolveConversationMatch(convRef, manager, state);
+  const readyPath = conversationMatchPath(convRef, match, manager, state);
+  const openInTab = e.metaKey || e.ctrlKey || e.shiftKey;
+  if (readyPath) {
+    if (openInTab) {
+      if (needsManualTabOpen(e)) {
+        e.preventDefault();
+        openReadyConversationInTab(readyPath, title, manager);
+      }
+      return;
+    }
+    e.preventDefault();
+    clickSequence += 1;
+    openLink(`${BASE}${readyPath}`, title, manager);
+    return;
+  }
+  e.preventDefault();
+  startPendingConversationActivation(convRef, title, manager, openInTab);
 }
 
 // Registered by views/link/feishu-doc.ts once it loads, so prefetching a Feishu link does not pull that module onto

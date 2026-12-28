@@ -521,15 +521,19 @@ describe("inline Markdown links", () => {
         ].join(" "));
         expect(fromSummary.getAttribute("href")).toBe(`/s/computer/${agSummarySid}`);
         expect(fromSummary.textContent).toBe("Scoped Agent");
-        // Off-page target starts pending until hover/click resolves it
+        // Off-page target starts pending and keyboard-operable until hover/focus/click resolves it
         expect(fromLookup.getAttribute("href")).toBeNull();
+        expect(fromLookup.getAttribute("role")).toBe("link");
+        expect(fromLookup.getAttribute("tabindex")).toBe("0");
 
         await act(async () => {
-          fromLookup.dispatchEvent(new MouseEvent("pointerover", { bubbles: true }));
+          fromLookup.focus();
           await Promise.resolve();
         });
         await vi.waitFor(() => {
           expect(fromLookup.getAttribute("href")).toBe(`/s/computer/${pagedSid}`);
+          expect(fromLookup.getAttribute("role")).toBeNull();
+          expect(fromLookup.getAttribute("tabindex")).toBeNull();
           expect(fromLookup.textContent).toBe("Paged Worker");
         });
 

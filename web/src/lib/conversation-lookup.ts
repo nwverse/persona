@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import { api, ApiError } from "./api";
 import { BASE } from "./base";
 import { availableConversation } from "./conversation-deleted";
@@ -25,7 +26,7 @@ const MAX_ERROR_COOLDOWNS = 64;
 const HYDRATE_WAIT_MS = 1_500;
 const ARCHIVES_FEATURE = "agent_session_archives";
 
-export type ConversationLookupOutcome = "hit" | "miss" | "truncated" | "unsupported" | "error";
+export type ConversationLookupOutcome = "hit" | "miss" | "truncated" | "unsupported" | "error" | "stale";
 
 const inFlightLookups = new Map<string, Promise<ConversationLookupOutcome>>();
 const recentErrors = new Map<string, number>();
@@ -123,7 +124,7 @@ function candidateMachines(
 }
 
 /** Bounded, deduplicated exact lookup for an unmatched conversation:// link. Populates `rowHints` via
- *  `rememberSessionRow` on hit, or caches a bounded negative result on confirmed miss. */
+ *  `rememberSessionRow` on hit, or caches a bounded negative result on confirmed miss; fenced against account reset. */
 export function lookupConversationScheme(
   ref: ConversationSchemeRef & { manager?: string },
   manager?: string,
@@ -145,6 +146,7 @@ export function lookupConversationScheme(
     recordConversationLookupMiss(ref, manager, state);
     return Promise.resolve("miss");
   }
+  const startRev = state.rev;
   const candidates = ref.sid.startsWith("agy-") ? [ref.sid] : [ref.sid, `agy-${ref.sid}`];
   const includeArchived = state.features.includes(ARCHIVES_FEATURE);
   const headers = headerManager ? { [MANAGER_HEADER]: headerManager } : undefined;
@@ -182,6 +184,7 @@ export function lookupConversationScheme(
             }
           }),
         );
+        if (getState().rev !== startRev) return "stale";
         if (hits.length) {
           for (const found of hits) rememberSessionRow(found);
           recentErrors.delete(key);
@@ -189,6 +192,7 @@ export function lookupConversationScheme(
         }
         if (unsupported) return "unsupported";
       }
+      if (getState().rev !== startRev) return "stale";
       if (anyError) {
         recordRecentError(key);
         return "error";
@@ -206,9 +210,9 @@ export function lookupConversationScheme(
   return run;
 }
 
-function waitForHydration(ref: ConversationSchemeRef, manager?: string): Promise<void> {
+function waitForHydration(ref: ConversationSchemeRef, manager: string | undefined, startRev: number): Promise<void> {
   const state = getState();
-  if (!isConversationHydrating(state) || resolveConversationMatch(ref, manager, state).matched) {
+  if (state.rev !== startRev || !isConversationHydrating(state) || resolveConversationMatch(ref, manager, state).matched) {
     return Promise.resolve();
   }
   return new Promise((resolve) => {
@@ -222,7 +226,7 @@ function waitForHydration(ref: ConversationSchemeRef, manager?: string): Promise
     };
     const off = subscribe(() => {
       const next = getState();
-      if (!isConversationHydrating(next) || resolveConversationMatch(ref, manager, next).matched) {
+      if (next.rev !== startRev || !isConversationHydrating(next) || resolveConversationMatch(ref, manager, next).matched) {
         finish();
       }
     });
@@ -230,30 +234,86 @@ function waitForHydration(ref: ConversationSchemeRef, manager?: string): Promise
   });
 }
 
-/** Resolves a pending conversation:// click after startup hydration and/or exact lookup, only navigating while `stillCurrent()` holds. */
+function closeBlankTab(tab: Window | null | undefined) {
+  if (tab && !tab.closed) tab.close();
+}
+
+function openResolvedTarget(
+  targetUrl: string,
+  title: string | undefined,
+  manager: string | undefined,
+  openInTab: boolean,
+  tab: Window | null | undefined,
+) {
+  if (openInTab) {
+    if (tab != null) {
+      if (!tab.closed) tab.location.href = targetUrl;
+      return;
+    }
+    if (typeof window !== "undefined" && typeof window.open === "function") {
+      const opened = window.open(targetUrl, "_blank", "noopener,noreferrer");
+      if (opened) return;
+    }
+  }
+  openLink(targetUrl, title, manager);
+}
+
+async function notifyResolutionFailed(startRev: number, stillCurrent: () => boolean) {
+  try {
+    const { toast } = await import("../ui/atoms");
+    if (getState().rev !== startRev || !stillCurrent()) return;
+    toast(t("spaces.load_failed"), "error");
+  } catch {
+    // Non-DOM test environments without toast UI.
+  }
+}
+
+/** Resolves a pending conversation:// click after startup hydration and/or exact lookup, only navigating while
+ *  `stillCurrent()` holds, and surfacing an error toast instead of silently swallowing failed activations. */
 export async function resolveAndOpenConversationLink(
   ref: ConversationSchemeRef,
   title: string | undefined,
   manager: string | undefined,
   stillCurrent: () => boolean,
+  openInTab = false,
+  tab?: Window | null,
 ): Promise<void> {
-  await waitForHydration(ref, manager);
-  if (!stillCurrent()) return;
+  const startRev = getState().rev;
+  if (!stillCurrent()) {
+    closeBlankTab(tab);
+    return;
+  }
+  await waitForHydration(ref, manager, startRev);
+  if (!stillCurrent()) {
+    closeBlankTab(tab);
+    return;
+  }
   let next = resolveConversationMatch(ref, manager);
   if (next.matched) {
-    openLink(`${BASE}${conversationTargetPath(next.target)}`, title, manager);
+    openResolvedTarget(`${BASE}${conversationTargetPath(next.target)}`, title, manager, openInTab, tab);
     return;
   }
   const afterState = getState();
   if (canExactLookup(ref, afterState)) {
     const outcome = await lookupConversationScheme(ref, manager, "click");
-    if (!stillCurrent()) return;
+    if (!stillCurrent() || outcome === "stale") {
+      closeBlankTab(tab);
+      return;
+    }
     next = resolveConversationMatch(ref, manager);
     if (next.matched || outcome === "miss" || outcome === "truncated" || outcome === "unsupported") {
-      openLink(`${BASE}${conversationTargetPath(next.target)}`, title, manager);
+      openResolvedTarget(`${BASE}${conversationTargetPath(next.target)}`, title, manager, openInTab, tab);
+      return;
     }
+    closeBlankTab(tab);
+    await notifyResolutionFailed(startRev, stillCurrent);
     return;
   }
   const ready = conversationMatchPath(ref, next, manager, afterState);
-  if (ready) openLink(`${BASE}${ready}`, title, manager);
+  if (ready) {
+    openResolvedTarget(`${BASE}${ready}`, title, manager, openInTab, tab);
+    return;
+  }
+  closeBlankTab(tab);
+  await notifyResolutionFailed(startRev, stillCurrent);
 }
