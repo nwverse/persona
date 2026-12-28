@@ -5,7 +5,7 @@ import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import remarkMath from "remark-math";
 import type { Pluggable, PluggableList } from "unified";
 import { linkRoute, type LinkRoute } from "../lib/links";
-import { clickLink, linkHref, prefetchLink } from "../lib/link-more";
+import { clickLink, linkHref, parseConversationScheme, prefetchLink, resolveConversationTarget, type ConversationSchemeRef } from "../lib/link-more";
 import { isMachineRef, isWindowsDrivePath, resolveRef, windowsFilePath } from "../lib/machine-refs";
 import { linkLine } from "../lib/file-links";
 import { sameManager, useLinkManager } from "../lib/manager-choice";
@@ -74,6 +74,7 @@ const VirtualReplyMarkdown = lazy(() => import("./VirtualReplyMarkdown"));
 // everything else as react-markdown decides (javascript:, file:, data: and other apps' schemes are dropped).
 export function markdownUrl(url: string): string {
   if (isWindowsDrivePath(url)) return url;
+  if (parseConversationScheme(url)) return url;
   const kind = linkRoute(url).kind;
   return kind === "session" || kind === "app" ? url : defaultUrlTransform(url);
 }
@@ -144,7 +145,8 @@ function Link({ href, children, mid, cwd, line, title: hover, detected, readOnly
     );
   }
   const activeAssistantSid = sourceCtx.assistant ? sourceCtx.sid : undefined;
-  const route = href ? linkRoute(href) : undefined;
+  const convRef = href ? parseConversationScheme(href) : null;
+  const route = href ? (convRef ? { kind: "conversation", ...convRef } as const : linkRoute(href)) : undefined;
   // a conversation, an Agent, or one message of either (?at=): never a file on the chat's computer
   const sessionLink = !detected ? sessionTarget(route) : undefined;
   const path = mid && href && !sessionLink && (!draft || route?.kind === "none") ? resolveRef(cwd ?? "", href) : "";
@@ -163,6 +165,10 @@ function Link({ href, children, mid, cwd, line, title: hover, detected, readOnly
   if (route?.kind === "task" && route.id.startsWith("todo_") && label &&
       (label === route.id || label === href || label === `/todos/${route.id}`)) {
     return <CachedTodoLink {...link} id={route.id} manager={route.manager ?? manager} />;
+  }
+  if (convRef && href) {
+    const bare = Boolean(sessionLink && label && bareSessionLabel(label, href, sessionLink));
+    return <ConversationSchemeLink {...link} refTarget={convRef} bare={bare} />;
   }
   if (sessionLink && href && label && bareSessionLabel(label, href, sessionLink)) {
     return <CachedSessionLink {...link} route={sessionLink} />;
@@ -202,7 +208,7 @@ function cachedConversation({ sessions, assistant, sessionSummaries }: State, { 
     const fromProfile = rows === profile;
     for (const row of rows) {
       if (row.deleted || (!fromProfile && !row.assistant) || (mid && row.machine_id !== mid)) continue;
-      const rowExact = row.session_id === sid;
+      const rowExact = row.session_id === sid || (!sid.startsWith("agy-") && row.session_id === `agy-${sid}`);
       if (!rowExact && (exact || !conversationPrefix(sid, row.session_id))) continue;
       const rowOwner = row.manager ?? (fromProfile ? assistant?.manager : undefined);
       if (manager && !sameManager(rowOwner, manager)) continue;
@@ -243,11 +249,41 @@ function CachedSessionLink({ route, ...link }: InlineLinkProps & { route: Sessio
   return <InlineLink {...link} glyph={glyph} hover={route.sid}>{route.at ? t("ui-markdown.link_message", { name }) : name}</InlineLink>;
 }
 
+// Reactive wrapper for conversation:// / persona://conversation/ links so href, glyph, and bare labels follow the
+// cached session (including bare Antigravity UUIDs matching `agy-<uuid>` and non-assistant Agent sessions).
+function ConversationSchemeLink({ refTarget, bare, ...link }: InlineLinkProps & { refTarget: ConversationSchemeRef; bare: boolean }) {
+  const view = useStore((s) => {
+    const target = resolveConversationTarget(refTarget, link.manager, s);
+    let label = "";
+    if (bare) {
+      if (target.kind === "agent") {
+        const detail = sessionsOn(s.sessions, target.mid).find((row) => row.session_id === target.sid);
+        const listed = s.sessionSummaries.find((row) => row.machine_id === target.mid && row.session_id === target.sid);
+        const row = detail && (detail.rev ?? 0) >= (listed?.rev ?? 0) ? detail : listed;
+        label = row && !row.deleted ? sessionTitle(row) : t("ui-markdown.link_session", { machine: s.machines.find((m) => m.id === target.mid)?.name || target.mid });
+      } else {
+        const row = cachedConversation(s, target, target.manager ?? link.manager);
+        const title = row && conversationTitle(row);
+        label = title && title !== t("assistant-conversations.untitled") && title !== row.session_id ? title : t("ui-markdown.link_conversation");
+      }
+    }
+    return {
+      kind: target.kind,
+      sid: target.sid,
+      mid: target.kind === "agent" ? target.mid : (target.mid ?? ""),
+      manager: target.kind === "conversation" ? (target.manager ?? "") : "",
+      label,
+    };
+  });
+  const glyph = link.draft ? undefined : view.kind === "agent" ? "agent" : "chat";
+  return <InlineLink {...link} glyph={glyph} hover={bare ? refTarget.sid : link.hover}>{bare ? view.label : link.children}</InlineLink>;
+}
+
 function InlineLink({ href, hover, glyph, manager, children, draft }: InlineLinkProps) {
   const title = textOf(children).trim();
   return (
     <a
-      href={href ? linkHref(href) : undefined}
+      href={href ? linkHref(href, manager) : undefined}
       title={hover}
       className={glyph ? "entity-link" : undefined}
       target="_blank"
