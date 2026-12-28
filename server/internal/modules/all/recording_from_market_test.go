@@ -289,7 +289,8 @@ func (m *marketRecording) restart() {
 		t.Fatal("the manager did not start")
 	}
 	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/v1/assistant") || strings.HasPrefix(r.URL.Path, "/api/v1/kb/") {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/assistant") || strings.HasPrefix(r.URL.Path, "/api/v1/kb/") ||
+			assistantwire.CoreReservedRecordingRoute(r.Method, r.URL.Path) { // the assistant's own, as the hub relays them
 			svc.ServeHTTP(w, r)
 			return
 		}
@@ -358,6 +359,7 @@ func (m *marketRecording) answers(when string) {
 	for deadline := time.After(30 * time.Second); ; {
 		if code, out = m.upload(); code == http.StatusOK {
 			m.stored(when, "")
+			m.resident(when, http.StatusOK)
 			return
 		}
 		select {
@@ -378,8 +380,29 @@ func (m *marketRecording) stored(when, paused string) {
 	}
 }
 
+// resident checks the phone's sync routes, which the assistant serves itself.
+func (m *marketRecording) resident(when string, want int) {
+	m.t.Helper()
+	for _, route := range []string{"GET /api/v1/recordings", "GET /api/v1/recordings/", "PUT /api/v1/recordings/day-audio-upload",
+		"DELETE /api/v1/recordings/99999999-9999-4999-8999-999999999999"} {
+		method, path, _ := strings.Cut(route, " ")
+		if code, out := m.call(method, path, `{"enabled":false}`); code != want {
+			m.t.Fatalf("%s: %s: %d %v, want %d", when, route, code, out, want)
+		}
+	}
+}
+
 func (m *marketRecording) absent(when string) {
 	m.t.Helper()
+	m.resident(when, http.StatusNotFound)
+	for _, route := range []string{"PUT /api/v1/recordings/" + marketMeeting, "GET /api/v1/recordings/day-audio-upload", "POST /api/v1/recordings"} {
+		method, path, _ := strings.Cut(route, " ")
+		w := httptest.NewRecorder()
+		m.svc.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(`{}`)))
+		if w.Code != http.StatusNotFound { // not 405: nothing of recording is there
+			m.t.Fatalf("%s: the assistant answered %s with %d, want 404", when, route, w.Code)
+		}
+	}
 	for _, route := range []string{"PUT /api/v1/recordings/" + marketMeeting, "GET /api/v1/recordings/" + marketMeeting + "/live"} {
 		method, path, _ := strings.Cut(route, " ")
 		if code, out := m.call(method, path, `{}`); code != http.StatusNotFound {
