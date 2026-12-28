@@ -86,12 +86,20 @@ class WebSwapTests(unittest.TestCase):
 
     def test_rejects_missing_empty_relative_or_root_persona_home(self):
         base_env = {k: v for k, v in os.environ.items() if k != 'PERSONA_HOME'}
+        root_link = self.home / 'link-to-root'
+        root_link.symlink_to('/')
         for label, value in (
             ('unset', None),
             ('empty', ''),
             ('relative', 'relative/state'),
             ('root', '/'),
             ('slashes', '///'),
+            ('root-dot', '/.'),
+            ('root-dot-slash', '/./.'),
+            ('root-dotdot', '/..'),
+            ('parent-to-root', '/a/..'),
+            ('nested-parent-to-root', '/a/b/../..'),
+            ('symlink-to-root', str(root_link)),
         ):
             with self.subTest(case=label):
                 env = dict(base_env) if value is None else {**base_env, 'PERSONA_HOME': value}
@@ -129,20 +137,42 @@ class WebSwapTests(unittest.TestCase):
         self.assertEqual((self.home / 'web/index.html').read_text(), 'build 1')
         self.assertFalse((self.home / 'web.new').exists())
 
-    def test_assets_own_ignores_symlinks_and_paths_outside_assets(self):
-        self.deploy(build(1))
-        secret = self.home / 'hub.json'
-        secret.write_text('{"secret": true}\n', encoding='utf-8')
-        link = self.home / 'web/assets/link.js'
-        link.symlink_to(secret)
+    def test_assets_own_ignores_symlinks_parent_symlinks_and_paths_outside_assets(self):
+        # Include a nested regular asset to ensure legitimate subdirectories are still carried over.
+        first = {**build(1), 'assets/nested/chunk-1.js': 'nested 1'}
+        self.deploy(first)
+        outside_dir = self.home / 'outside'
+        outside_dir.mkdir()
+        outside_file = outside_dir / 'leaked.js'
+        outside_file.write_text('outside secret', encoding='utf-8')
+        # Non-vacuous traversal target: exists in web/ but NOT in web.new/.
+        (self.home / 'web/stale.html').write_text('stale page', encoding='utf-8')
+        # Direct file symlink and symlinked parent directory under web/assets/.
+        (self.home / 'web/assets/link.js').symlink_to(outside_file)
+        (self.home / 'web/assets/chunks').symlink_to(outside_dir)
         (self.home / 'web/.assets-own').write_text(
-            '../hub.json\nassets/../../hub.json\nassets/link.js\nassets/main-1.js\n',
+            'stale.html\n'
+            'assets/../stale.html\n'
+            'assets/link.js\n'
+            'assets/chunks/leaked.js\n'
+            'assets/nested/chunk-1.js\n'
+            'assets/main-1.js\n',
             encoding='utf-8',
         )
         self.deploy(build(2))
-        self.assertIn('assets/main-1.js', self.served())
-        self.assertNotIn('assets/link.js', self.served())
-        self.assertFalse((self.home / 'web/hub.json').exists())
+        served = self.served()
+        self.assertIn('assets/main-1.js', served)
+        self.assertIn('assets/nested/chunk-1.js', served)
+        self.assertNotIn('stale.html', served)
+        self.assertNotIn('assets/link.js', served)
+        self.assertNotIn('assets/chunks/leaked.js', served)
+
+        # Also reject when web/assets itself is a symlink to an outside directory.
+        shutil.rmtree(self.home / 'web/assets')
+        (self.home / 'web/assets').symlink_to(outside_dir)
+        (self.home / 'web/.assets-own').write_text('assets/leaked.js\n', encoding='utf-8')
+        self.deploy(build(3))
+        self.assertNotIn('assets/leaked.js', self.served())
 
 
 if __name__ == '__main__':

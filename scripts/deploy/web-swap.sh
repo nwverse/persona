@@ -12,22 +12,47 @@ case "$root" in
   /*) ;;
   *) echo "web-swap: PERSONA_HOME must be an absolute path" >&2; exit 2 ;;
 esac
-while [ "${root%/}" != "$root" ]; do
-  root=${root%/}
+# Lexically normalize to reject root-equivalent paths (/, ///, /., /a/.., etc.).
+rem="$root"
+norm=""
+while [ -n "$rem" ]; do
+  rem=${rem#/}
+  [ -n "$rem" ] || break
+  case "$rem" in
+    */*) part=${rem%%/*}; rem=${rem#*/} ;;
+    *) part=$rem; rem="" ;;
+  esac
+  case "$part" in
+    ""|".") ;;
+    "..") norm=${norm%/*} ;;
+    *) norm="$norm/$part" ;;
+  esac
 done
-if [ -z "$root" ]; then
+if [ -z "$norm" ]; then
   echo "web-swap: PERSONA_HOME must not be /" >&2
   exit 2
 fi
+for check_dir in "$root" "$norm"; do
+  if [ -d "$check_dir" ]; then
+    phys=$(cd -P -- "$check_dir" 2>/dev/null && pwd -P) || phys=""
+    if [ "$phys" = "/" ]; then
+      echo "web-swap: PERSONA_HOME must not be /" >&2
+      exit 2
+    fi
+  fi
+done
+while [ "${root%/}" != "$root" ]; do
+  root=${root%/}
+done
 trap 'rm -rf "$root/web.new"' EXIT
 rm -rf "$root/web.new"
 mkdir -p "$root/web.new"
 tar -xzf - -C "$root/web.new"
 (cd "$root/web.new" && if [ -d assets ]; then find assets -type f > .assets-own; else : > .assets-own; fi)
-if [ -d "$root/web/assets" ]; then
+if [ -d "$root/web/assets" ] && [ ! -L "$root/web/assets" ]; then
   # a build deployed before the lists existed: all of its assets, once
   own="$root/web/.assets-own"
-  if [ ! -f "$own" ]; then
+  if [ ! -f "$own" ] || [ -L "$own" ]; then
     own="$root/web.new/.assets-previous"
     (cd "$root/web" && find assets -type f > "$own")
   fi
@@ -37,9 +62,22 @@ if [ -d "$root/web/assets" ]; then
       *) continue ;;
     esac
     case "/$f/" in
-      */../*|*/./*) continue ;;
+      */../*|*/./*|*//*) continue ;;
     esac
-    [ -f "$f" ] && [ ! -L "$f" ] && [ ! -e "$root/web.new/$f" ] || continue
+    [ -f "$f" ] && [ ! -e "$root/web.new/$f" ] && [ ! -L "$root/web.new/$f" ] || continue
+    check="$f"
+    safe=1
+    while :; do
+      if [ -L "$check" ] || [ -L "$root/web.new/$check" ]; then
+        safe=0
+        break
+      fi
+      case "$check" in
+        */*) check=${check%/*} ;;
+        *) break ;;
+      esac
+    done
+    [ "$safe" = 1 ] || continue
     mkdir -p "$root/web.new/$(dirname "$f")"
     cp -p -- "$f" "$root/web.new/$f"
   done < "$own")
