@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // network is how the extension reaches Discord: through the proxy the user set (the secret proxy: http://,
@@ -19,7 +20,16 @@ type network struct {
 
 // parseProxy reads the proxy secret. Its errors never repeat the value, which can carry a password.
 func parseProxy(raw string) (*url.URL, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !utf8.ValidString(trimmed) || strings.Contains(trimmed, "\\") {
+		return nil, errors.New("not a URL")
+	}
+	for _, r := range trimmed {
+		if r <= 0x20 || r == 0x7f {
+			return nil, errors.New("not a URL")
+		}
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil {
 		return nil, errors.New("not a URL")
 	}
@@ -46,13 +56,21 @@ func (n network) proxySecrets() []string {
 	if n.proxy == nil || n.proxy.User == nil {
 		return nil
 	}
-	pw, ok := n.proxy.User.Password()
-	if !ok || pw == "" {
-		return nil
+	var out []string
+	add := func(s string) {
+		if s == "" {
+			return
+		}
+		out = append(out, s)
+		if esc := url.QueryEscape(s); esc != s {
+			out = append(out, esc)
+		}
 	}
-	out := []string{pw}
-	if esc := url.QueryEscape(pw); esc != pw {
-		out = append(out, esc)
+	if pw, ok := n.proxy.User.Password(); ok {
+		add(pw)
+	}
+	if user := n.proxy.User.Username(); user != "" {
+		add(user)
 	}
 	return out
 }
