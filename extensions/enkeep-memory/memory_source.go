@@ -375,9 +375,8 @@ func (a *app) logLedgerChangedEvent(statusClass string, rulebookEmpty bool) {
 	)
 }
 
-// servedChanged is the only entry for served-input revisions. Immediate invalidation
-// clears every projection before dropping the published set; a background
-// refresh keeps that set readable until a newer candidate is installed.
+// servedChanged is the only served-input revision entry. Immediate invalidation
+// clears projections before dropping the published set; refresh keeps it readable.
 func (a *app) servedChanged(invalidate bool, reason string) uint64 {
 	if a == nil {
 		return 0
@@ -439,11 +438,10 @@ func (a *app) invalidateMemoryCaches(reason ...string) {
 	if len(reason) > 0 {
 		why = reason[0]
 	}
-	version := a.servedChanged(true, why)
+	a.servedChanged(true, why)
 	// All local caches are invalidated before the hub event is queued. The notifier never calls
 	// Hub.Notify synchronously and never propagates a delivery failure.
 	a.notifyMemoryChanged(why)
-	a.noteServedNotification(version, a.serviceAsOfDay())
 }
 
 func (a *app) setPrePoolDiag(p *memsrc.Params, eff *store.State, start time.Time, ev0, ms0 int64) {
@@ -1634,9 +1632,11 @@ func (a *app) memoryPage(p memsrc.Params) (memsrc.Result, memsrc.Counts, error) 
 // servedInputs is the immutable input set shared by reads and background builds.
 type servedInputs struct {
 	version uint64
+	memGen  uint64
 	snap    *curate.Snapshot
 	st      *store.State
 	sum     *profile.Summary
+	snaps   carrierSnapshots
 	claims  sharedClaimsInput
 	extras  []memsrc.Extra
 	params  memsrc.Params
@@ -1698,21 +1698,11 @@ func (a *app) buildServedInputs(snap *curate.Snapshot, asOfDay string) *servedIn
 		extrasGen = a.memCache.memExtrasGen
 	}
 	a.memCacheMu.RUnlock()
-	var selfCard *memsrc.SelfCardSurface
-	if a.selfcardAtlasEnabled() && a.c != nil && a.c.St != nil && strings.TrimSpace(a.c.St.Dir) != "" {
-		surface, err := a.frozenSelfCardSurfaceWithSnapshots(eff, asOfDay, extras, memGen, claimsIn, active, snaps)
-		if err != nil {
-			log.Printf("enkeep-memory: selfcard_atlas surface build failed; serving the standard standing set: %v", err)
-		} else {
-			selfCard = surface
-		}
-	}
 	cleanup()
 	wp := memsrc.Params{
 		Contribution: memorySourceID, AsOfDay: asOfDay, StandingProfile: profileName,
 		ResidentBytes: room, ExtrasGen: extrasGen, UnifiedLine: unified, Views: memsrc.NewViewSet(),
-		SelfCardSurface: selfCard,
-		ActiveSources:   snap.RetiredSources, WireApplicability: active,
+		ActiveSources: snap.RetiredSources, WireApplicability: active,
 		WireHubReincluded: reincluded, ExitQuarantine: a.currentExitQuarantine(),
 	}
 	if profileName == memsrc.StandingProfileNucleus4K {
@@ -1733,6 +1723,7 @@ func (a *app) buildServedInputs(snap *curate.Snapshot, asOfDay string) *servedIn
 		}
 	}
 	return &servedInputs{
+		memGen: memGen, snaps: snaps,
 		snap: snap, st: eff, sum: a.c.ProfileForSnapshot(snap),
 		claims: claimsIn, extras: extras, params: wp,
 	}
@@ -1780,11 +1771,22 @@ func (a *app) loadServedForRead(ctx context.Context, requestedDay string) (*serv
 			return nil, b.inputErr
 		}
 		if b.s != nil && b.version >= readFloor {
-			// Later invalidations do not retroactively invalidate this read's
-			// floor. The candidate's own ViewSet merges the requested view build.
+			// Later invalidations do not change this read's floor; its ViewSet merges the requested view.
 			return b.s, nil
 		}
 	}
+}
+
+func (a *app) servedSelfCard(s *servedInputs, claimsIn sharedClaimsInput) *memsrc.SelfCardSurface {
+	if !a.selfcardAtlasEnabled() {
+		return nil
+	}
+	surface, err := a.frozenSelfCardSurfaceWithSnapshots(s.st, s.params.AsOfDay, s.extras, s.memGen, claimsIn, s.params.WireApplicability, s.snaps)
+	if err != nil {
+		log.Printf("enkeep-memory: selfcard_atlas surface build failed; serving the standard standing set: %v", err)
+		return nil
+	}
+	return surface
 }
 
 // servedParams starts from the published common inputs and restores exactly
@@ -1857,6 +1859,9 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 		}
 	}
 	p = a.servedParams(s, p, claimsIn)
+	if p.SelfCardSurface == nil {
+		p.SelfCardSurface = a.servedSelfCard(s, claimsIn)
+	}
 	a.rememberServedView(p.ResidentBytes, p.NonMainEntityRecallVerified)
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {

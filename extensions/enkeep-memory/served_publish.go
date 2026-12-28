@@ -48,18 +48,12 @@ func (a *app) noteServedChange(invalidate bool, reason string) uint64 {
 		p.published = nil
 		p.retryAt = time.Time{}
 		p.retryDelay = 0
+		if reason != "local" {
+			p.notifiedVersion, p.notifiedDay = version, a.serviceAsOfDay()
+		}
 	}
 	a.pubMu.Unlock()
 	return version
-}
-
-func (a *app) noteServedNotification(version uint64, day string) {
-	a.pubMu.Lock()
-	p := &a.servedPub
-	if servedNewer(version, day, p.notifiedVersion, p.notifiedDay) {
-		p.notifiedVersion, p.notifiedDay = version, day
-	}
-	a.pubMu.Unlock()
 }
 
 func (a *app) publishedServed(requestedDay string) *servedInputs {
@@ -75,7 +69,7 @@ func (a *app) publishedServed(requestedDay string) *servedInputs {
 	staleDay := s != nil && requestedDay == "" && s.params.AsOfDay != a.serviceAsOfDay()
 	a.pubMu.Unlock()
 	if staleDay {
-		// The old day remains readable. Its stale date only makes a rebuild due.
+		// The old day remains readable; only its background rebuild is due.
 		a.resumeServedWorker()
 	}
 	return s
@@ -162,10 +156,11 @@ func (a *app) runServedBuild(b *servedBuild) {
 	if hook := a.onServedCheckpoint; hook != nil {
 		hook("snapshot")
 	}
-	snap := a.c.Live.Snapshot()
 	var inputErr error
 	var s *servedInputs
-	if snap == nil || snap.State == nil {
+	if a.c == nil || a.c.Live == nil {
+		inputErr = &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
+	} else if snap := a.c.Live.Snapshot(); snap == nil || snap.State == nil {
 		inputErr = &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
 	} else {
 		s = a.buildServedInputs(snap, b.day)
@@ -226,7 +221,7 @@ func (a *app) runServedBuild(b *servedBuild) {
 	}
 	if s != nil && s.params.WireApplicability && counts.WireAudit != nil &&
 		!(a.selfcardAtlasEnabled() && a.c.St != nil && a.c.St.Dir != "") {
-		a.recordWireApplicabilityAudit(a.wireAuditEpoch.Load(), snap.Seq, auditKey, counts.WireAudit)
+		a.recordWireApplicabilityAudit(a.wireAuditEpoch.Load(), s.snap.Seq, auditKey, counts.WireAudit)
 	}
 }
 
