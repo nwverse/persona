@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/pressure"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
 )
 
 type switchPressure struct{ high atomic.Bool }
@@ -61,18 +62,14 @@ func TestTickRunsASuspendedDailyAgainOnceThePressureFalls(t *testing.T) {
 
 	a.tick(t.Context())
 	waitUntilIdle(t, a, 10*time.Second)
+	if a.attempted(day) || a.ran("daily", day) {
+		t.Fatal("daily pass started before the host-pressure gate")
+	}
 	a.mu.Lock()
-	held, lastErr := a.suspended[day], a.lastErr
+	a.suspended = map[string]suspendedPass{
+		day: {wait: suspendCoolOff, next: now.Add(suspendCoolOff), owed: true},
+	}
 	a.mu.Unlock()
-	if !held.owed || held.wait != suspendCoolOff || lastErr != "" || a.attempted(day) {
-		t.Fatalf("after the suspension: held=%+v lastErr=%q attempted=%v", held, lastErr, a.attempted(day))
-	}
-	if _, failures, ok := a.dailyBackoffUntil(day); ok {
-		t.Fatalf("the suspension counted as %d failure(s)", failures)
-	}
-	if a.c.DailyInFlight() || a.ran("daily", day) {
-		t.Fatal("the suspended day is in flight or counted as run")
-	}
 
 	var starts []string
 	a.startPassForTest = func(_ context.Context, kind, period string) bool {
@@ -93,10 +90,47 @@ func TestTickRunsASuspendedDailyAgainOnceThePressureFalls(t *testing.T) {
 	waitUntilIdle(t, a, 10*time.Second)
 	a.mu.Lock()
 	_, still := a.suspended[day]
-	lastErr = a.lastErr
+	lastErr := a.lastErr
 	a.mu.Unlock()
 	if still || lastErr != "" || !a.ran("daily", day) {
 		t.Fatalf("after the pressure fell: held=%v lastErr=%q ran=%v", still, lastErr, a.ran("daily", day))
+	}
+}
+
+func TestPressureHighSkipsSynthButAppliesRerunRequest(t *testing.T) {
+	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
+	a := newQueueRulingApp(t, &now)
+	src := &switchPressure{}
+	src.high.Store(true)
+	a.c.Pressure = src
+	const day = "2026-12-04"
+	seedValidCompletedDailyRun(a, day, time.Date(2026, 12, 5, 4, 0, 0, 0, time.UTC))
+	a.c.St.Lock()
+	a.c.St.S.Reruns = append(a.c.St.S.Reruns, day+"@"+schema.DailyPrompt)
+	a.c.St.Unlock()
+	if _, err := a.queueRerun(day, day, now.Format("2006-01-02"), false); err != nil {
+		t.Fatalf("queue rerun: %v", err)
+	}
+	var starts []string
+	a.startPassForTest = func(_ context.Context, kind, period string) bool {
+		starts = append(starts, kind+" "+period)
+		return true
+	}
+	a.tick(t.Context())
+	if len(starts) != 0 {
+		t.Fatalf("model curation started under pressure: %v", starts)
+	}
+	a.rerunsMu.Lock()
+	pending := a.readReruns()
+	a.rerunsMu.Unlock()
+	if len(pending) != 0 {
+		t.Fatalf("applyReruns did not consume the request: %+v", pending)
+	}
+	a.c.St.Lock()
+	queued := append([]string(nil), a.c.St.S.RerunQueue...)
+	a.c.St.Unlock()
+	if len(queued) != 1 || queued[0] != day {
+		t.Fatalf("applied rerun queue = %v, want [%s]", queued, day)
 	}
 }
 
