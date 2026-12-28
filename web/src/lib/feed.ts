@@ -2919,6 +2919,16 @@ function feedCardAnchorId(card: FeedItem): string | null {
   return typeof card.after_item_id === "string" && card.after_item_id.length > 0 ? card.after_item_id : null;
 }
 
+/** Whether a missing-anchor card belongs before the loaded transcript window. Feed causal sequences are an
+ *  independent coordinate from transcript sequences, so the window boundary is the oldest loaded item time
+ *  (`from`), the same floor unanchored cards are clipped by. Unknown times fail open (not older) so the fallback
+ *  keeps the card visible. */
+function cardIsOlderThanWindow(card: FeedItem, from: number | undefined): boolean {
+  if (from === undefined) return false;
+  const at = Date.parse(card.at);
+  return Number.isFinite(at) && at < from;
+}
+
 function weaveChronologicalFeedRows(rows: DisplayLine[], cards: readonly FeedItem[]): DisplayLine[] {
   if (!cards.length) return rows;
   const sorted = [...cards].sort(compareFeedTime);
@@ -3050,11 +3060,17 @@ function causalDisplayLines(
   const priorSettled = settledFallbacks.get(scope);
   const resolved = new Set<string>();
   const settled = new Set<string>();
-  // Older history pages can still load while the current turn fails or is interrupted: a card whose anchor is not
-  // loaded yet must keep waiting for that page instead of settling against the newest user turn, which stacks every
-  // old interrupted turn's notice in one place. The deterministic fallback applies only once history is complete.
+  // While older transcript pages remain (`hasMore`), only a card proven to belong before the loaded window waits for
+  // its anchor page: settling every missing anchor against the newest user turn stacks all old interrupted-turn notices
+  // in one place. A card at or after the window (e.g. the current turn whose owner echo has not arrived yet) keeps the
+  // deterministic error/settled fallback, so a failed current turn and its retry entry never disappear.
+  //
+  // Feed `causal_seq`/`causal_epoch` are an independent counter from transcript causal sequences (protocol "Chat
+  // feed causal anchors"), so they cannot be compared with the oldest loaded turn. The loaded window's oldest time is
+  // the same boundary unanchored cards already use (`from`); when that boundary or the card time is unavailable the
+  // card's age is unknown and the fallback fails open instead of hiding it.
   const historyPending = Boolean(options?.hasMore);
-  const settleMissingAnchor = !historyPending && (Boolean(options?.settled) || Boolean(options?.error));
+  const fallbackEnabled = Boolean(options?.settled) || Boolean(options?.error);
   for (const card of activeAnchored) {
     const anchorId = feedCardAnchorId(card)!;
     const persisted = Boolean(priorSettled?.has(card.id) && !replacementIds.has(card.id));
@@ -3062,9 +3078,9 @@ function causalDisplayLines(
       resolved.add(card.id);
       continue;
     }
-    if (!allAnchorIndex.has(anchorId) && historyPending) continue;
+    if (!allAnchorIndex.has(anchorId) && historyPending && cardIsOlderThanWindow(card, from)) continue;
     if (persisted) settled.add(card.id);
-    else if (!allAnchorIndex.has(anchorId) && settleMissingAnchor) settled.add(card.id);
+    else if (!allAnchorIndex.has(anchorId) && fallbackEnabled) settled.add(card.id);
   }
   // Persist each missing-anchor card's settled fallback state across later turns, scoped by conversation. Resolved,
   // clipped, fenced, retired, unanchored or replaced cards drop any old state; a replacement card starts fresh.

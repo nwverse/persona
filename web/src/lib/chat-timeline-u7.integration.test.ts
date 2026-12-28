@@ -188,7 +188,9 @@ describe("U7 displayLines convergence integration", () => {
   it("resolves a held missing-anchor card when a history page prepends its anchor", () => {
     const u2 = causalItem({ id: "u2", seq: 2, text: "Second question", ts: "2026-12-20T10:00:05Z", causal_seq: 2 });
     const card = causalCard("f1", "u1", 1, "2026-12-20T10:00:01.500Z");
-    const tailOnly = displayLines(chatLines([u2]), [card], undefined, { items: [u2], settled: true, hasMore: true });
+    // The card predates the loaded window; the real ChatView passes the oldest loaded time as `from` while more
+    // history remains, so it waits for the page containing u1.
+    const tailOnly = displayLines(chatLines([u2]), [card], Date.parse(u2.ts!), { items: [u2], settled: true, hasMore: true });
     expect(feedRows(tailOnly)).toEqual([]);
     const u1 = causalItem();
     const a1 = assistantItem();
@@ -207,55 +209,72 @@ describe("U7 displayLines convergence integration", () => {
       items: [u2], settled: false, hasMore: true,
     }));
     expect(feedRows(liveWithFrom)).toEqual([]);
-    // Without `from`, an unanchored card is never held during an active turn and stays before u2 by its timestamp;
-    // the explicit missing-anchor card stays held while live or while older pages remain.
+    // Without a loaded-window boundary (`from`), the explicit missing-anchor card's age is unknown: while live the
+    // non-error fallback does not settle it, so it stays held; an unanchored card still keeps its timestamp placement.
     const liveHeld = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, {
       items: [u2], settled: false, hasMore: true,
     }));
     expect(liveHeld.map((row) => row.kind)).toEqual(["feed", "chat"]);
     expect(feedRows(liveHeld)).toEqual(["feed-f-free"]);
+    // `settled:true` with no `from` and history pending cannot prove the card is older than the window, so the
+    // fallback shows it (fail open) rather than hiding a current-turn card. Real ChatView passes `from` here.
     const partialHistory = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, {
       items: [u2], settled: true, hasMore: true,
     }));
-    expect(partialHistory.map((row) => row.kind)).toEqual(["feed", "chat"]);
-    expect(feedRows(partialHistory)).toEqual(["feed-f-free"]);
+    expect(partialHistory.map((row) => row.kind)).toEqual(["feed", "chat", "feed"]);
+    expect(feedRows(partialHistory)).toEqual(["feed-f-free", "feed-f-missing"]);
     const settled = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, {
       items: [u2], settled: true, hasMore: false,
     }));
     expect(settled.map((row) => row.kind)).toEqual(["feed", "chat", "feed"]);
     expect(feedRows(settled)).toEqual(["feed-f-free", "feed-f-missing"]);
-    // A failed current turn with older pages still unloaded keeps waiting for the missing anchor; the failure must not
-    // settle old cards against the newest turn.
+    // Without a loaded-window boundary (`from`), card age cannot be determined: the error fallback stays visible
+    // (fail-closed, never hide). `from` is only passed while older transcript pages remain.
     const erroredPending = nonDay(displayLines(chatLines([u2]), [missingAnchor], undefined, {
       items: [u2], error: true, hasMore: true,
     }));
-    expect(erroredPending.map((row) => row.kind)).toEqual(["chat"]);
-    expect(feedRows(erroredPending)).toEqual([]);
+    expect(erroredPending.map((row) => row.kind)).toEqual(["chat", "feed"]);
     // Once history is complete, an error still releases the card at the newest user turn as the fallback.
     const erroredComplete = nonDay(displayLines(chatLines([u2]), [missingAnchor], undefined, {
       items: [u2], error: true, hasMore: false,
     }));
     expect(erroredComplete.map((row) => row.kind)).toEqual(["chat", "feed"]);
+    // With the loaded window's oldest time, a card older than that boundary waits for its own history page even
+    // though the current turn errored.
+    const erroredOldPending = nonDay(displayLines(chatLines([u2]), [missingAnchor], Date.parse(u2.ts!), {
+      items: [u2], error: true, hasMore: true,
+    }));
+    expect(erroredOldPending.map((row) => row.kind)).toEqual(["chat"]);
+    expect(feedRows(erroredOldPending)).toEqual([]);
   });
 
-  it("keeps older restart notices held while their anchor turns are unloaded, even when the current turn errored", () => {
-    // The newest page holds only the latest user turn u6; the five older user turns that own the restart notices
-    // are still unloaded. The current turn failed (turnFailureActive passes error:true), but older history still
-    // has more pages, so the old notices must wait for their own anchors instead of stacking after u6.
+  it("keeps older restart notices held while their anchor turns are unloaded, but shows the current-turn failure card", () => {
+    // The newest page holds only user turn u6. The five older user turns that own the old restart notices are still
+    // unloaded. The current turn failed (turnFailureActive passes error:true); its owner item u7 is not in the loaded
+    // page yet (its echo arrives with the turn's completion), but the card is newer than the loaded window and must
+    // stay visible so its retry entry is not swallowed.
     const u6 = causalItem({ id: "u6", seq: 6, text: "Sixth question", ts: "2026-12-28T10:00:05Z", causal_seq: 6 });
     const oldNotices = [1, 2, 3, 4, 5].map((n) => causalCard(`f-restart-${n}`, `u${n}`, n, `2026-12-2${n === 1 ? 6 : 7}T10:0${n}:00Z`));
     const currentNotice = causalCard("f-restart-6", "u6", 6, "2026-12-28T10:00:06Z");
-    const rows = nonDay(displayLines(chatLines([u6]), [...oldNotices, currentNotice], Date.parse(u6.ts!), {
+    const currentTurnCard = causalCard("f-current", "u7", 7, "2026-12-28T10:00:10Z");
+    const cards = [...oldNotices, currentNotice, currentTurnCard];
+    const options = {
       items: [u6], conversation: "restart-anchor-fallback", settled: false, error: true, hasMore: true,
-    }));
-    // The five older notices wait for their anchors; the current turn's own notice stays visible.
-    expect(rows.map((row) => (row.kind === "feed" ? row.item.id : row.kind))).toEqual(["chat", "f-restart-6"]);
-    expect(feedRows(rows)).toEqual(["feed-f-restart-6"]);
-    // The current turn's own notice is anchored to the loaded u6 and stays visible with the retry entry.
-    const anchored = nonDay(displayLines(chatLines([u6]), [currentNotice], Date.parse(u6.ts!), {
+    } as const;
+    const rows = nonDay(displayLines(chatLines([u6]), cards, Date.parse(u6.ts!), options));
+    // Older notices wait for their own history pages; the loaded u6 notice and the newer current-turn card both show.
+    expect(feedRows(rows)).toEqual(["feed-f-restart-6", "feed-f-current"]);
+    expect(rows.map((row) => (row.kind === "feed" ? row.item.id : row.kind))).toEqual(["chat", "f-restart-6", "f-current"]);
+    // A current-turn card newer than the window still shows without `from` (age unknown -> fail open).
+    const withoutFrom = nonDay(displayLines(chatLines([u6]), [currentTurnCard], undefined, {
       items: [u6], conversation: "restart-anchor-fallback-current", settled: false, error: true, hasMore: true,
     }));
-    expect(anchored.map((row) => (row.kind === "feed" ? row.item.id : row.kind))).toEqual(["chat", "f-restart-6"]);
+    expect(feedRows(withoutFrom)).toEqual(["feed-f-current"]);
+    // An older notice without `from` cannot be proven older, so the error fallback shows it (fail open).
+    const oldWithoutFrom = nonDay(displayLines(chatLines([u6]), [oldNotices[0]!], undefined, {
+      items: [u6], conversation: "restart-anchor-fallback-old-nofrom", settled: false, error: true, hasMore: true,
+    }));
+    expect(feedRows(oldWithoutFrom)).toEqual(["feed-f-restart-1"]);
     // After the older pages load, every notice resolves at its own turn, none lost or duplicated.
     const allItems = [1, 2, 3, 4, 5, 6].map((n) => causalItem({
       id: `u${n}`, seq: n, text: `Question ${n}`, ts: `2026-12-2${n === 6 ? 8 : 6 + Math.floor((n - 1) / 2)}T10:0${n}:00Z`, causal_seq: n,
@@ -266,6 +285,41 @@ describe("U7 displayLines convergence integration", () => {
     const feedIds = feedRows(loaded);
     expect(feedIds).toEqual([...oldNotices.map((c) => `feed-${c.id}`), "feed-f-restart-6"]);
     expect(new Set(feedIds).size).toBe(feedIds.length);
+  });
+
+  it("keeps persisted fallback state bounded by card age while older history loads, without hiding a current-turn card", () => {
+    const conversation = "restart-persisted-age";
+    const u6 = causalItem({ id: "u6", seq: 6, text: "Sixth question", ts: "2026-12-28T10:00:05Z", causal_seq: 6 });
+    const oldCard = causalCard("f-old", "u1", 1, "2026-12-26T10:00:00Z");
+    const currentCard = causalCard("f-current", "u7", 7, "2026-12-28T10:00:10Z");
+    const cards = [oldCard, currentCard];
+    // History complete, idle: both missing-anchor cards settle at the newest user turn and persist.
+    const settled = nonDay(displayLines(chatLines([u6]), cards, undefined, {
+      items: [u6], conversation, settled: true, hasMore: false,
+    }));
+    expect(feedRows(settled)).toEqual(["feed-f-old", "feed-f-current"]);
+    expect([...feedSettledFallbackIds(conversation)].sort()).toEqual(["f-current", "f-old"]);
+    // The current turn fails while older pages still load and the window boundary is known: the old persisted card
+    // waits for its history page, while the current-turn persisted card stays visible (no disappearance on paging).
+    const pending = nonDay(displayLines(chatLines([u6]), cards, Date.parse(u6.ts!), {
+      items: [u6], conversation, settled: false, error: true, hasMore: true,
+    }));
+    expect(feedRows(pending)).toEqual(["feed-f-current"]);
+    // The old card's fallback id is retained while it waits (the pre-existing state is not dropped), and the
+    // current-turn card stays settled so paging never makes it disappear.
+    expect([...feedSettledFallbackIds(conversation)].sort()).toEqual(["f-current", "f-old"]);
+    // Without a boundary, age is unknown: both persisted cards keep the fallback (fail open).
+    const noFrom = nonDay(displayLines(chatLines([u6]), cards, undefined, {
+      items: [u6], conversation, settled: false, error: true, hasMore: true,
+    }));
+    expect(feedRows(noFrom)).toEqual(["feed-f-old", "feed-f-current"]);
+    // Once u1's page loads, the old card resolves at its own turn and leaves the fallback set.
+    const u1 = causalItem({ id: "u1", seq: 1, text: "First question", ts: "2026-12-26T09:00:00Z", causal_seq: 1 });
+    const loaded = nonDay(displayLines(chatLines([u1, u6]), cards, undefined, {
+      items: [u1, u6], conversation, settled: true, hasMore: false,
+    }));
+    expect(feedRows(loaded)).toEqual(["feed-f-old", "feed-f-current"]);
+    expect(feedSettledFallbackIds(conversation)).toEqual(new Set(["f-current"]));
   });
 
   it("clips transcript lines and cards by effective causal sequence at the inclusive clear floor", () => {
