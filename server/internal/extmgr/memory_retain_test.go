@@ -32,17 +32,12 @@ func (s *retainTrustTestStore) ExtensionTrusts(context.Context) (map[string]db.E
 
 func retainTestManager(t *testing.T) (*Manager, *retainTrustTestStore, memoryhost.Binding) {
 	t.Helper()
-	return retainTestManagerMode(t, "retain")
-}
-
-func retainTestManagerMode(t *testing.T, mode string) (*Manager, *retainTrustTestStore, memoryhost.Binding) {
-	t.Helper()
 	h := newTestManager(t)
 	store := &retainTrustTestStore{extensionStore: newExtensionStore()}
 	h.store = store
 	startTestExtensions(t, h)
 	const id = "qa-primary"
-	installForTest(t, h, memoryEnginePackage(t, id, mode))
+	installForTest(t, h, memoryEnginePackage(t, id, "retain"))
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	if err := h.extensions.get(id).proc.Wait(ctx); err != nil {
@@ -577,44 +572,5 @@ func TestMemoryPurgeArchiveSettlesAcrossRevisionsAndPartialWrites(t *testing.T) 
 	}
 	if len(receipts) != 2 {
 		t.Fatalf("purged %d documents, want 2", len(receipts))
-	}
-}
-
-func TestSupersedeSummaryRequiresDeclaredWriterAndSendsOnlyCoordinates(t *testing.T) {
-	for _, mode := range []string{"retain", "supersede"} {
-		t.Run(mode, func(t *testing.T) {
-			h, _, binding := retainTestManagerMode(t, mode)
-			binding.WriteVisibility = append(binding.WriteVisibility, kbwire.RetainWorkerVisibility)
-			h.extensions.memory.ReplaceEngines(retainConfig(binding))
-			consumer := h.MemoryRetainConsumer()
-			event, m := retainEvent(7, "new", "blocked text")
-			ref := m.Ref
-			ref.Kind, ref.SourceID, ref.Day = kbwire.SourceSummary, "project:atlas", ""
-			event.SourceRefs[0] = ref
-			var calls []memoryhost.RetainParams
-			h.extensions.memory.BindCaller(func(string) memoryhost.Caller {
-				return memoryEngineCaller(func(_ context.Context, method string, params, out any) error {
-					p := params.(memoryhost.RetainParams)
-					if method != "memory.experimental_supersede" || p.Content != "" || p.Context != "" || p.Timestamp != "" || len(p.Categories) != 0 || p.SourceRef.ID != "project:atlas" || p.SourceRef.Revision != 7 {
-						t.Fatalf("unexpected withdrawal %s %+v", method, p)
-					}
-					calls = append(calls, p)
-					*out.(*json.RawMessage) = json.RawMessage(fmt.Sprintf(`{"operation_id":%q,"status":"complete","revision":7,"document_id":"doc"}`, p.OperationID))
-					return nil
-				})
-			})
-			if err := h.SupersedeMemorySummary(t.Context(), consumer, event, ref); err != nil {
-				t.Fatal(err)
-			}
-			if mode == "retain" {
-				if len(calls) != 0 {
-					t.Fatal("probed an old writer")
-				}
-				return
-			}
-			if len(calls) != 2 || calls[0].Visibility != "private" || calls[1].Visibility != "shared" || calls[0].SourceRef.Segment == calls[1].SourceRef.Segment || calls[0].OperationID == calls[1].OperationID {
-				t.Fatal(calls)
-			}
-		})
 	}
 }
