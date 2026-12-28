@@ -98,8 +98,11 @@ func (e *Engine) RepublishProjectSummary(id string) (SummaryRepublishResult, err
 	defer s.metaMu.Unlock()
 	// Re-read under the lock: the object from name resolution may already be stale after a concurrent rewrite.
 	current, ok, err := s.ProjectStrict(slug)
-	if err != nil || !ok {
+	if err != nil {
 		return SummaryRepublishResult{Slug: slug}, err
+	}
+	if !ok {
+		return SummaryRepublishResult{Slug: slug}, ErrNotFound
 	}
 	if !current.Live() || current.Status == "ignored" || current.referenceOnly() || current.LocalOnly ||
 		len(current.SensitiveCategories) != 0 {
