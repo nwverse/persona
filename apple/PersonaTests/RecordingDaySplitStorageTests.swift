@@ -248,4 +248,113 @@ struct RecordingDaySplitStorageTests {
         // Explicit empty `[]` on `audioUploadedParts` must survive overlay round-trip without collapsing to `nil`.
         #expect(loaded.chunks[1]?.audioUploadedParts == [])
     }
+
+    @Test func crashRecoveryMergesSidecarChunkBeforeOverlaysAndReplaysEraseAfter() async throws {
+        let fx = makeFixture()
+        defer { try? FileManager.default.removeItem(at: fx.root) }
+
+        let store = makeStore(root: fx.root)
+        // Base `day.json` holds chunks 0...10 and part 1 (`needsRepair = false`).
+        try await seedLargeDay(store: store, id: fx.id, chunkCount: 11)
+        await store.update(fx.id) { record in
+            var part = RecordingDayPart(hubID: fx.id, part: 1, startedAt: splitAnchor)
+            part.created = true
+            part.next = 11
+            part.count = 11
+            part.needsRepair = false
+            record.parts = [part]
+        }
+        await store.flush(fx.id)
+
+        // Chunk 11 arrives (`seg-011.json` sidecar + audio) within the 60s arrival window before `day.json` compacts.
+        let chunk11Start = splitAnchor.addingTimeInterval(Double(11 * 60))
+        let header11 = RecordingDayHeader(
+            recording: fx.id,
+            recordingStartedAt: splitAnchor,
+            tz: "UTC",
+            day: "2027-01-15",
+            seq: 11,
+            startedAt: chunk11Start,
+            duration: 60,
+            level: nil
+        )
+        _ = try store.store(header: header11, audio: Data([0xAA, 0xBB, 0xCC]))
+
+        // Chunk 11 gets transcribed & uploaded via hot overlays matching the existing `day.json` hash
+        // (simulating hot overlay writes before `day.json` compaction completes).
+        let dayData = try Data(contentsOf: fx.folder.appendingPathComponent("day.json"))
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in dayData {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        let delta = RecordingDayTranscriptDelta(
+            baseHash: hash,
+            chunks: [
+                .init(
+                    seq: 11,
+                    state: .transcribed,
+                    attempts: 1,
+                    sentences: [
+                        RecordingSentence(start: 5, end: 15, text: "Chunk 11 erased"),
+                        RecordingSentence(start: 20, end: 30, text: "Chunk 11 kept"),
+                    ],
+                    positions: [
+                        RecordingDayPosition(part: 1, pos: 11),
+                        RecordingDayPosition(part: 1, pos: 12),
+                    ]
+                ),
+            ]
+        )
+        let encoder = JSONEncoder()
+        let deltaLine = try encoder.encode(delta) + Data([UInt8(ascii: "\n")])
+        try deltaLine.write(to: fx.folder.appendingPathComponent("transcripts.jsonl"), options: .atomic)
+
+        var overlayPart = RecordingDayPart(hubID: fx.id, part: 1, startedAt: splitAnchor)
+        overlayPart.created = true
+        overlayPart.next = 13
+        overlayPart.count = 13
+        overlayPart.needsRepair = false
+        let syncOverlay = RecordingDaySyncOverlay(
+            baseHash: hash,
+            parts: [overlayPart],
+            problem: nil,
+            unsupportedUntilHello: false,
+            audioUploadedParts: [11: [1]]
+        )
+        try encoder.encode(syncOverlay).write(to: fx.folder.appendingPathComponent("sync-state.json"), options: .atomic)
+
+        // An `.erase` event targeting chunk 11's first sentence arrives in `events.log` before crash.
+        let eraseEnvelope = RecordingDayEventEnvelope(
+            recording: fx.id,
+            recordingStartedAt: splitAnchor,
+            tz: "UTC",
+            day: "2027-01-15",
+            event: RecordingDayEvent.erase(
+                0,
+                id: UUID(),
+                from: chunk11Start.addingTimeInterval(5),
+                to: chunk11Start.addingTimeInterval(15),
+                seqs: []
+            )
+        )
+        _ = try store.store(event: eraseEnvelope)
+
+        // Cold restart: reconcile must (1) load `seg-011.json`, (2) apply hot overlays to chunk 11,
+        // and (3) replay the erase event so chunk 11 keeps its non-erased transcript, positions,
+        // and `audioUploadedParts == [1]`, while `parts[0].needsRepair == true`.
+        let fresh = makeStore(root: fx.root, now: splitAnchor.addingTimeInterval(6500))
+        let loaded = try #require(await fresh.record(fx.id))
+        let chunk11 = try #require(loaded.chunks[11])
+        #expect(chunk11.state == .transcribed)
+        #expect(chunk11.positions == [
+            RecordingDayPosition(part: 1, pos: 11),
+            RecordingDayPosition(part: 1, pos: 12),
+        ])
+        #expect(chunk11.audioUploadedParts == [1])
+        let texts11 = chunk11.sentences?.map(\.text) ?? []
+        #expect(!texts11.contains("Chunk 11 erased"))
+        #expect(texts11.contains("Chunk 11 kept"))
+        #expect(loaded.parts.first?.needsRepair == true)
+    }
 }

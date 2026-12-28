@@ -1861,6 +1861,13 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
     /// `unsaved` names them, then brings the audio flags to the files on disk. Merging what the record already holds
     /// changes nothing: a held seq is never stored twice, an event never applied twice, an erase never repeated.
     private func merge(_ listing: Listing, _ unsaved: Unsaved, allSidecars: Bool, into record: inout RecordingDayRecord?, _ id: UUID) {
+        mergeSidecars(listing, unsaved, allSidecars: allSidecars, into: &record, id)
+        mergeEventsAndErases(listing, unsaved, into: &record, id)
+    }
+
+    /// Loads unsaved (or all) `seg-*.json` sidecars into `record.chunks` so newly arrived chunks exist before
+    /// hot overlays (`transcripts.jsonl` / `sync-state.json`) and events/erases are applied.
+    private func mergeSidecars(_ listing: Listing, _ unsaved: Unsaved, allSidecars: Bool, into record: inout RecordingDayRecord?, _ id: UUID) {
         for (seq, file) in listing.sidecars.sorted(by: { $0.key < $1.key }) where allSidecars || unsaved.seqs.contains(seq) {
             // A sidecar names its own recording and seq; one that doesn't is not this day's.
             guard let sidecar = readSidecar(file.url), sidecar.header.recording == id, sidecar.header.seq == seq else { continue }
@@ -1872,6 +1879,10 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
             }
             record = current
         }
+    }
+
+    /// Replays `events.log` and `erases.json` against post-overlay chunks and reconciles audio files on disk.
+    private func mergeEventsAndErases(_ listing: Listing, _ unsaved: Unsaved, into record: inout RecordingDayRecord?, _ id: UUID) {
         if unsaved.events {
             for envelope in readEvents(id) where envelope.recording == id {
                 var current = record ?? RecordingDayRecord(envelope: envelope)
@@ -1958,11 +1969,15 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
         let current = read?.record
         let dayHash = read?.hash
         // Without a readable record everything counts; with one, only what it may not hold.
-        // Apply hot overlays (`transcripts.jsonl`, `sync-state.json`) onto `day.json` BEFORE replaying
-        // `events.log` and `erases.json` so erasures operate on post-overlay sentences and set `needsRepair = true`
-        // without being overwritten by an older `sync-state.json`.
+        // Strict 3-phase order:
+        // 1) `mergeSidecars` first so newly arrived `seg-*.json` chunks exist in `merged.chunks`;
+        // 2) apply hot overlays (`transcripts.jsonl`, `sync-state.json`) onto those chunks;
+        // 3) `mergeEventsAndErases` last so erasures operate on post-overlay sentences and set `needsRepair = true`
+        //    after `applySyncState`.
         var merged = current
         let all = current == nil
+        let effectiveUnsaved = all ? Unsaved(events: true, erases: true) : unsaved
+        mergeSidecars(listing, effectiveUnsaved, allSidecars: all, into: &merged, id)
         if let dayHash, var record = merged {
             if unsaved.transcripts {
                 let deltas = Self.readTranscriptDeltas(at: transcriptsURL(id))
@@ -1973,7 +1988,7 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
             }
             merged = record
         }
-        merge(listing, all ? Unsaved(events: true, erases: true) : unsaved, allSidecars: all, into: &merged, id)
+        mergeEventsAndErases(listing, effectiveUnsaved, into: &merged, id)
         // Asked again and on disk, with nothing else new: the journal has nothing left to say (no write of the day
         // follows to remove it), so later launches don't ask again.
         if unsaved.asks, merged == current, !unasked.contains(id) { try? FileManager.default.removeItem(at: journalURL(id)) }

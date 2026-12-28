@@ -411,4 +411,68 @@ struct CacheAndForegroundPerfTests {
         #expect(persisted.items.last?.seq == 81)
         #expect(!persisted.hasMore)
     }
+
+    @Test func tailSliceHydrationCancelledByReplaceNativeNeverStitchesSeqGap() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("chat-tail-replace-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let key = SessionKey(machineID: "m1", sessionID: "large-chat-replace")
+        ChatPrewarmCache.shared.invalidate(key, in: dir)
+
+        let body = String(repeating: "abcdefghij", count: 400)
+        let cachedItems = (1...120).map { makeItem($0, text: "cached-\($0) \(body)") }
+        ChatCache.save(key, items: cachedItems, hasMore: false, history: "h1", covered: 120, in: dir)
+
+        // Open ChatStore: immediately paints tail 91...120 while full-history load (`1...120`) runs asynchronously.
+        let store = ChatStore(key: key, cacheFolder: dir)
+        #expect(store.loadingCachedHistory)
+        #expect(store.items.first?.seq == 91)
+
+        // Authoritative replacement page (`151...200`, same `history: "h1"`) arrives while full load is in flight.
+        let newerPage = (151...200).map { makeItem($0, text: "live-\($0)") }
+        store.replaceNative(with: newerPage, hasMore: true, span: ItemSpan(history: "h1", from: 151, to: 200))
+        #expect(!store.loadingCachedHistory)
+
+        // Let any background task settle; stale cached items `1...120` MUST NOT be stitched below `151`!
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(store.items.count == 50)
+        #expect(store.items.first?.seq == 151)
+        #expect(store.items.last?.seq == 200)
+        #expect(store.hasMore)
+    }
+
+    @Test func tailSliceHydrationCancelledByHistoryResetDoesNotResurrectOldItems() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("chat-tail-reset-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let key = SessionKey(machineID: "m1", sessionID: "large-chat-reset")
+        ChatPrewarmCache.shared.invalidate(key, in: dir)
+
+        let body = String(repeating: "abcdefghij", count: 400)
+        let cachedItems = (1...80).map { makeItem($0, text: "cached-\($0) \(body)") }
+        ChatCache.save(key, items: cachedItems, hasMore: false, history: "h1", covered: 80, in: dir)
+
+        let store = ChatStore(key: key, cacheFolder: dir)
+        #expect(store.loadingCachedHistory)
+        #expect(store.items.count == ChatCache.tailItemLimit)
+
+        // A new history generation (`h2`, `from > 0`) triggers `reset()` while full load is in flight.
+        let freshItems = [makeItem(1, text: "fresh-1"), makeItem(2, text: "fresh-2")]
+        _ = store.apply(.batch(.pushed, items: freshItems, span: ItemSpan(history: "h2", from: 1, to: 2), hasMore: false))
+        #expect(!store.loadingCachedHistory)
+        #expect(store.items.isEmpty)
+
+        // Wait past background full-history decode: old `h1` items must NEVER be resurrected.
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(store.history == "h2")
+        #expect(store.items.isEmpty)
+        #expect(!store.hasMore)
+
+        // Subsequent reload for `h2` populates only the new history cleanly.
+        store.replaceNative(with: freshItems, hasMore: false, span: ItemSpan(history: "h2", from: 0, to: 2))
+        #expect(store.items.map(\.text) == ["fresh-1", "fresh-2"])
+        #expect(!store.hasMore)
+    }
 }

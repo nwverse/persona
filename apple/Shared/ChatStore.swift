@@ -1051,6 +1051,7 @@ final class ChatStore {
             loadingCachedHistory = true
             let expectedHistory = tail.history
             let expectedClearFloor = tail.clearFloorSeq
+            let expectedResets = resets
             fullHistoryLoadTask = Task { [weak self] in
                 let full = await Task.detached(priority: .userInitiated) {
                     ChatCache.load(key, in: cacheFolder).map { loaded in
@@ -1063,7 +1064,13 @@ final class ChatStore {
                         )
                     }
                 }.value
-                self?.mergeCachedFullHistory(full, expectedHistory: expectedHistory, expectedClearFloor: expectedClearFloor)
+                guard !Task.isCancelled else { return }
+                self?.mergeCachedFullHistory(
+                    full,
+                    expectedHistory: expectedHistory,
+                    expectedClearFloor: expectedClearFloor,
+                    expectedResets: expectedResets
+                )
             }
         } else if let cached = ChatCache.load(key, in: cacheFolder) {
             applyCachedPayload(cached)
@@ -1090,11 +1097,21 @@ final class ChatStore {
         version += 1
     }
 
+    private func cancelCachedFullHistoryLoad() {
+        fullHistoryLoadTask?.cancel()
+        fullHistoryLoadTask = nil
+        loadingCachedHistory = false
+        pendingSaveAfterFullHistory = false
+        pendingFlushAfterFullHistory = false
+    }
+
     private func mergeCachedFullHistory(
         _ full: (items: [Item], hasMore: Bool, history: String?, covered: Int?, clearFloorSeq: Int?)?,
         expectedHistory: String?,
-        expectedClearFloor: Int?
+        expectedClearFloor: Int?,
+        expectedResets: Int
     ) {
+        guard !Task.isCancelled, resets == expectedResets else { return }
         loadingCachedHistory = false
         fullHistoryLoadTask = nil
         let shouldSave = pendingSaveAfterFullHistory
@@ -1622,6 +1639,8 @@ final class ChatStore {
     }
 
     private func reset() {
+        cancelCachedFullHistoryLoad()
+        hasAuthoritativeStart = false
         clearPendingReload()
         prefixReplay = nil
         resets += 1
@@ -2381,6 +2400,7 @@ final class ChatStore {
             let through = $0.fold?.planSnapshot != nil ? $0.fold?.throughSeq ?? $0.seq : $0.seq
             return through > (span.to ?? .max)
         } : []
+        cancelCachedFullHistoryLoad()
         resets += 1
         invalidateSettled()
         items = []
