@@ -242,9 +242,6 @@ func (c *conversation) avatarQuietHidden() {
 	} else {
 		c.logf("avatar: session %d ended: the app does not show the avatar; voice from now on", a.session)
 	}
-	if a.cancel != nil {
-		a.cancel()
-	}
 	c.avatarStopLocked("", true)
 	c.avatarState(avatarStarting, "")
 }
@@ -454,14 +451,15 @@ func (c *conversation) avatarStopLocked(reason string, flush bool) {
 	// Nothing would show a listener's motions (avatar_listen.go).
 	c.listenCloseLocked("the avatar's session ended")
 	a.session++ // its callbacks are stale from now
+	if a.cancel != nil {
+		a.cancel()
+	}
 	a.dialing, a.video1, a.cancel = false, false, nil
 	if a.first != nil {
 		a.first.Stop()
 		a.first = nil
 	}
-	now := time.Now()
-	turns := a.turns
-	cur := a.cur
+	now, turns, cur := time.Now(), a.turns, a.cur
 	a.turns, a.cur, a.up, a.upRoute = nil, nil, nil, ""
 	// What the clear and the video waited for was this session's.
 	if a.clearTimer != nil {
@@ -781,12 +779,14 @@ func (c *conversation) speakDirectLocked(tt *ttsCallTurn, pcm []byte, now time.T
 			tt.opened = true
 			c.openReply(firstNonZero(tt.startedAt, now))
 		}
-		tt.voiced = true
-		c.ttsCutAt = time.Time{}
+		tt.voiced, c.ttsCutAt = true, time.Time{}
 	} else if !c.replyOpen && (c.tts != nil || c.turnsEnd) {
 		c.openReply(now) // an upstream that marks no replies gets no reply frames for its audio, as before
 	}
 	c.speakOut(now, len(pcm), !now.Before(c.pace.playEnd))
+	if tt != nil {
+		tt.sent, tt.playEnd = tt.sent+pcmDuration(len(pcm), c.outRate), c.pace.playEnd
+	}
 	select {
 	case c.out <- outFrame{audio: pcm}:
 	default:
