@@ -91,21 +91,19 @@ function DueWord({ row }: { row: FollowRow }) {
       ? formatDate(row.waitUntil, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
       : undefined;
     const original = row.dueDay ? formatDate(row.dueDay, { month: "short", day: "numeric" }) : undefined;
-    const label = recheck
-      ? t("overview-morning.wait_recheck_short", { time: recheck })
-      : original ?? (row.wait ? waitName(row.wait) : t("overview-morning.waiting"));
-    const title = recheck
-      ? t("overview-morning.wait_recheck", { time: recheck })
-      : original
-        ? t("overview-morning.due_original", { when: original })
-        : undefined;
+    const waitLabel = row.wait ? waitName(row.wait) : t("overview-morning.waiting");
+    const title = [
+      original ? t("overview-morning.due_original", { when: original }) : undefined,
+      recheck ? t("overview-morning.wait_recheck", { time: recheck }) : undefined,
+    ].filter(Boolean).join(" · ") || undefined;
     return (
       <span
         data-follow-wait={recheck ? "scheduled" : "open"}
         title={title}
-        className="shrink-0 text-label font-medium whitespace-nowrap text-ink-3"
+        className="flex shrink-0 flex-col items-end gap-0.5 text-label font-medium whitespace-nowrap text-ink-3"
       >
-        {label}
+        {original && <span data-follow-original>{t("overview-morning.due_original", { when: original })}</span>}
+        <span>{recheck ? t("overview-morning.wait_recheck_short", { time: recheck }) : waitLabel}</span>
       </span>
     );
   }
