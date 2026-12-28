@@ -442,26 +442,47 @@ describe("a file the page asks for later", () => {
     vi.useRealTimers();
   });
 
-  it("waits for the page's own copy of every file of a shell kept on a page load before fetching it", async () => {
+  it("takes the page's own copies while it brings them, and fetches the rest once it has gone quiet", async () => {
     vi.useFakeTimers();
     const kept = new Map<string, Response>();
     const fetched: string[] = [];
-    const get = pageFirst(cacheOf(kept), 15_000, async (u) => (fetched.push(u), new Response(u)));
+    const get = pageFirst(cacheOf(kept), 15_000, async (u) => (fetched.push(u), new Response(u)), ["/assets/all.css"]);
     // the page brings its own first files (app-first, 2 MB); another language's catalog it never asks for
     const own = get("/assets/app-first-1.js");
     const other = get("/assets/client-early-ja-2.js");
+    const sheet = get("/assets/all.css");
     await vi.advanceTimersByTimeAsync(1_200);
     const file = new Response("app");
     kept.set("/assets/app-first-1.js", file);
     await vi.advanceTimersByTimeAsync(500);
     await expect(own).resolves.toBe(file);
     expect(fetched).toEqual([]); // nothing beside the page's first files
-    await vi.advanceTimersByTimeAsync(15_000);
+    // 2 s without another file: the rest is fetched, long before 15 s, so a short visit keeps the shell
+    await vi.advanceTimersByTimeAsync(2_000);
     await other;
+    expect(fetched).toEqual(["/assets/client-early-ja-2.js"]);
+    // the whole stylesheet, which the page asks for after its first messages, still gets the full wait
+    await vi.advanceTimersByTimeAsync(5_000);
+    const whole = new Response("css");
+    kept.set("/assets/all.css", whole);
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(sheet).resolves.toBe(whole);
     expect(fetched).toEqual(["/assets/client-early-ja-2.js"]);
     // installing, or a page asking to keep the shell: at once
     await pageFirst(cacheOf(new Map()), 0, async (u) => (fetched.push(u), new Response(u)))("/assets/main-3.js");
     expect(fetched).toEqual(["/assets/client-early-ja-2.js", "/assets/main-3.js"]);
+    vi.useRealTimers();
+  });
+
+  it("fetches a file the page never brings after 2 s even when the page brought nothing", async () => {
+    vi.useFakeTimers();
+    const fetched: string[] = [];
+    const got = pageFirst(cacheOf(new Map()), 15_000, async (u) => (fetched.push(u), new Response(u)))("/assets/standalone-4.js");
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(fetched).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await got;
+    expect(fetched).toEqual(["/assets/standalone-4.js"]);
     vi.useRealTimers();
   });
 

@@ -7,7 +7,7 @@
 // lib/sw-push.ts).
 import { clickNotification, type ClickClients } from "./lib/sw-click";
 import { pushedNotification } from "./lib/sw-push";
-import { ASSET_CACHE, ASSET_LIMIT, assetsIn, SHELL_CACHE, SHELL_TIMEOUT_MS, strategy } from "./lib/sw-routes";
+import { ASSET_CACHE, ASSET_LIMIT, assetsIn, laterIn, SHELL_CACHE, SHELL_TIMEOUT_MS, strategy } from "./lib/sw-routes";
 import { dropShellIfMissingAsset, isCacheableAsset, isShell, keepCompleteShell, onKeepShellMessage, pageFirst, shellKeeper, shellResponse, trimAssetCache, verifiedCachedShell } from "./lib/sw-shell";
 
 // The tsconfig has the DOM's types, not the worker's: the few this file uses.
@@ -45,7 +45,8 @@ const LATER_MS = 15_000;
 // Keeps a fresh shell only after all startup assets it references are cached in ASSET_CACHE.
 async function keepShell(res: Response, patience = 0) {
   const [shells, assets] = await Promise.all([caches.open(SHELL_CACHE), caches.open(ASSET_CACHE)]);
-  return keepCompleteShell(res, shells, assets, pageFirst(assets, patience, (u) => fetch(u)), ASSET_LIMIT, assetsIn);
+  const later = patience ? laterIn(await res.clone().text()) : [];
+  return keepCompleteShell(res, shells, assets, pageFirst(assets, patience, (u) => fetch(u), later), ASSET_LIMIT, assetsIn);
 }
 
 // Give the hub the same response budget as a navigation so a stalled fetch cannot block later messages.

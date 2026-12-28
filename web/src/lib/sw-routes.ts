@@ -57,3 +57,9 @@ export function bootIn(html: string): string[] {
   const names = /<meta name="persona-boot" content="([^"]*)">/.exec(html)?.[1] ?? "";
   return names.split(" ").filter((name) => /^[A-Za-z0-9_.-]+\.js$/.test(name)).map((name) => `/assets/${name}`);
 }
+
+/** The files of a shell its page asks for only after the first screen: the whole stylesheet that takes the place of the
+ *  first screen's part (lib/rest-styles.ts). */
+export function laterIn(html: string): string[] {
+  return [...html.matchAll(/data-whole-href="(?:\.)?(\/assets\/[^"?#]+)"/g)].map((m) => m[1]);
+}
