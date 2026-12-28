@@ -24,6 +24,7 @@ type stepRequest struct {
 
 type stepSource struct {
 	Ref         string                  `json:"ref"`
+	ApprovedAt  time.Time               `json:"approved_at"` // fixed across waits and restarts
 	State       string                  `json:"state,omitempty"`
 	Requeue     bool                    `json:"requeue,omitempty"`
 	ModeChanged bool                    `json:"mode_changed,omitempty"`
@@ -81,7 +82,11 @@ type stepMessage struct {
 // A positional read carries the exact query that issued this page, including
 // position zero. Before and after use exclusive boundaries. Around names the
 // requested center, even when it is missing. Both fields are absent on opaque
-// reads and source searches. They are never accepted on commit, wait or done.
+// reads and source searches. A before page ends when an empty page has
+// no older cursor or a nonempty page has no more results. An after page
+// ends when there is no newer cursor. Otherwise Edge carries only a numeric
+// boundary strictly on the requested side. Around omits End and Edge.
+// A response cannot supply its own page evidence.
 type stepPage struct {
 	Ref          string        `json:"ref"`
 	Chat         string        `json:"chat,omitempty"`   // read
@@ -89,6 +94,8 @@ type stepPage struct {
 	Op           string        `json:"op"`
 	Direction    string        `json:"direction,omitempty"` // before, after or around
 	Position     *int64        `json:"position,omitempty"`
+	End          bool          `json:"end,omitempty"`
+	Edge         *int64        `json:"edge,omitempty"`
 	Messages     []stepMessage `json:"messages,omitempty"` // oldest first for read, connector order for anchors
 	More         bool          `json:"more,omitempty"`
 	Next         string        `json:"next,omitempty"` // opaque boundary ref, never a cursor
@@ -136,11 +143,10 @@ type stepResponse struct {
 	// only exclusions. A reacted message can be kept on its own.
 	// For anchors send only page and optionally partial. The host merges
 	// actual hits by chat and position and advances the search boundary.
-	// Partial abandons that range for backward reading. Cover is an
-	// optional inclusive positional interval proved
-	// by this read. Finish requires complete coverage or a terminal backward
-	// page, never a search result, stall, wait or retry. Only the host
-	// derives cursors, counts, identity and body from the original page.
+	// Partial abandons that range for backward reading. Positional commits
+	// require an inclusive Cover proved by this page and forbid Finish.
+	// The Finish flag is required only on a terminal backward commit.
+	// Only the host derives cursors, counts, identity and body.
 	Page    string    `json:"page,omitempty"`
 	Keep    []string  `json:"keep,omitempty"`
 	Context []string  `json:"context,omitempty"`
@@ -150,6 +156,11 @@ type stepResponse struct {
 	Finish  bool      `json:"finish,omitempty"`
 	Partial bool      `json:"partial,omitempty"`
 
+	// finish takes only Chat. With no page pending, it closes one positional
+	// personal chat (no whole-chat plan or buffered ring) without a read.
+	// Completed searches must span Cutoff through ApprovedAt and every
+	// in-scope window must be covered. Zero hits require no window.
+	//
 	// wait ends the round without advancing. wake_at must be in the future.
 	// Echo Page if pending (retry that checkpoint), otherwise omit Page.
 	// done ends a round with no pending page and changes no chat state.
@@ -158,7 +169,7 @@ type stepResponse struct {
 
 // One page (sources shortened to the fields needed for this example):
 //
-//	{"version":1,"round":"r","now":"2026-01-01T00:00:00Z","sources":[{"ref":"s","limit":20,"settings":{},"chats":[{"ref":"c","kind":"dm","estimate":0,"read":0,"plan":{"read":true,"whole":true}}]}]}
+//	{"version":1,"round":"r","now":"2026-01-01T00:00:00Z","sources":[{"ref":"s","approved_at":"2026-01-01T00:00:00Z","limit":20,"settings":{},"chats":[{"ref":"c","kind":"dm","estimate":0,"read":0,"plan":{"read":true,"whole":true}}]}]}
 //	{"version":1,"round":"r","op":"read","chat":"c","limit":20}
 //
 // The next request carries the same facts plus this page:
@@ -173,6 +184,12 @@ type stepResponse struct {
 //  {"version":1,"round":"r","op":"read","chat":"c","direction":"around","position":100}
 //  {"ref":"p","op":"read","chat":"c","direction":"around","position":100,"deferred":true,"reason":"history_around_incomplete","proven_lo":98,"proven_hi":102}
 //  {"version":1,"round":"r","op":"commit","page":"p","cover":[98,102]}
+//
+// Directional evidence and the separate completion instruction:
+//
+//  {"ref":"p","op":"read","chat":"c","direction":"before","position":43,"more":true,"edge":39}
+//  {"ref":"q","op":"read","chat":"c","direction":"after","position":42,"end":true}
+//  {"version":1,"round":"r","op":"finish","chat":"c"}
 //
 // A source search, its page, and the commit that saves both chats' hits:
 //
