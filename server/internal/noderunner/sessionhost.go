@@ -162,3 +162,52 @@ func writePrivate(path string, data []byte) error {
 	}
 	return err
 }
+
+// RuntimeInventory enumerates matching metadata under the caller's socket
+// ownership lock. Unlike List it includes unreachable runners, since a dead
+// runner can leave a live child. It never connects to unrelated sessions.
+func RuntimeInventory(dataDir, prefix, runtime string) ([]sessionhost.Hosted, error) {
+	var entries []sessionhost.Hosted
+	seen := map[string]bool{}
+	for _, root := range runnerRoots(dataDir) {
+		if seen[root] {
+			continue
+		}
+		seen[root] = true
+		files, err := os.ReadDir(root)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, file := range files {
+			conv, ok := strings.CutSuffix(file.Name(), ".json")
+			if !ok || !strings.HasPrefix(conv, prefix) || !validID.MatchString(conv) {
+				continue
+			}
+			socket, path, err := paths(dataDir, conv)
+			if err != nil {
+				return nil, err
+			}
+			if path != filepath.Join(root, file.Name()) {
+				continue
+			}
+			m, err := ReadMetadata(path)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if m.Runtime != runtime {
+				continue
+			}
+			if m.Conv != conv || m.Socket != socket {
+				return nil, ErrRunnerReplaced
+			}
+			entries = append(entries, sessionhost.Hosted{Conv: sessionhost.ConvID(conv), Runtime: m.Runtime, HostImpl: sessionhost.ImplNodeRunner, HostPID: m.PID, HostStart: m.StartTime, ChildPID: m.ChildPID, ChildStart: m.ChildStartTime})
+		}
+	}
+	return entries, nil
+}

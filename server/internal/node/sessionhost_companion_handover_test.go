@@ -16,8 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/noderunner"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/runtimepkg"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 	"github.com/nwverse/persona/server/internal/sessionhost/handover"
 )
@@ -36,24 +39,27 @@ type hostedAgyCompanion struct {
 // startHostedAgyCompanion launches the built-in companion (a shell loop standing for companion.mjs) through the
 // bridge of a first node process, and waits until that process supervises it.
 func startHostedAgyCompanion(t *testing.T) *hostedAgyCompanion {
+	return startHostedAgy(t, "/opt/agent/bin/agy", nil, nil)
+}
+
+func startHostedAgy(t *testing.T, bin string, ctx context.Context, release func() bool) *hostedAgyCompanion {
 	t.Helper()
 	dir := t.TempDir()
 	co := &hostedAgyCompanion{data: agyCompanionTestDir(t), socket: filepath.Join(dir, "runtime.sock"), marks: filepath.Join(dir, "marks")}
 	oldFind, oldCmd, oldProbe := findAgyExecutable, agyBridgeCommand, agyBridgeProbeEvery
 	t.Cleanup(func() { findAgyExecutable, agyBridgeCommand, agyBridgeProbeEvery = oldFind, oldCmd, oldProbe })
 	agyBridgeProbeEvery = 10 * time.Millisecond
-	findAgyExecutable = func() string { return "/opt/agent/bin/agy" }
+	findAgyExecutable = func() string { return bin }
 	agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
 		return markedUntilTerm(co.marks, "start"), nil
 	}
 	co.host = NewRuntimeHost("test", co.data, co.socket)
+	co.host.ctx, co.host.slotRelease = ctx, release
 	co.host.setAgyBridge(true)
 	t.Cleanup(func() { co.host.setAgyBridge(false) })
 	waitFor(t, "the companion started", func() bool { return slices.Equal(starts(co.marks), []string{"start"}) })
 	waitFor(t, "the companion supervised", func() bool {
-		co.host.agy().mu.Lock()
-		pid := co.host.agy().pid
-		co.host.agy().mu.Unlock()
+		pid := co.host.builtinAgyPID()
 		liveCompanions.Range(func(k, v any) bool {
 			if c := v.(*hostedCompanion); c.runner.runtime == agyCompanionRuntime && c.runner.childPID == pid && pid > 0 {
 				co.conv, co.childPID = k.(string), pid
@@ -283,7 +289,7 @@ func TestAgyCompanionSurvivesANodeKilledOutright(t *testing.T) {
 		b, err := os.ReadFile(path)
 		return err == nil && json.Unmarshal(b, &rec) == nil
 	})
-	state, err := decodeAgyCompanionState(rec.State)
+	state, err := agy.DecodeCompanionState(rec.State)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +379,7 @@ func TestCompanionRecordsWithoutTheirRunnerAreDropped(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	state, _ := agyCompanionState{Instance: "builtin-agy-1"}.encode()
+	state, _ := agy.CompanionState{Instance: "builtin-agy-1"}.Encode()
 	write("agyc-dead0001", companionRecord{Conv: "agyc-dead0001", Runtime: agyCompanionRuntime, RunnerPID: 999999, RunnerStart: "x", State: state})
 	write("agyc-dead0002", companionRecord{Conv: "agyc-other", Runtime: agyCompanionRuntime, State: state})
 	write("agyc-dead0003", companionRecord{Conv: "agyc-dead0003", Runtime: runnerRuntimeClaude, State: state})
@@ -387,5 +393,112 @@ func TestCompanionRecordsWithoutTheirRunnerAreDropped(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(companionRecordDir(data)); len(entries) != 0 {
 		t.Fatalf("records left: %v (%s)", entries, strings.Join(logs, "; "))
+	}
+}
+
+func TestLocalAgySlotSwitch(t *testing.T) {
+	for _, mode := range []string{"twice", "disable", "stop", "corrupt", "upgrade", "binary", "crash", "oldFormat", "missing", "rollback"} {
+		t.Run(mode, func(t *testing.T) {
+			resetRunnerHandover(t)
+			dir := t.TempDir()
+			pkg, bin := filepath.Join(dir, agyPackage, "antigravity", "package.json"), filepath.Join(dir, "agy")
+			writeAgy(t, pkg, `{"type":"module","version":"0.1.0"}`)
+			writeAgy(t, bin, "one")
+			t.Setenv(runtimepkg.OverrideEnv, dir)
+			ctx, end := context.WithCancel(t.Context())
+			defer end()
+			release := func() bool { return mode != "stop" && mode != "crash" }
+			co := startHostedAgy(t, bin, ctx, release)
+			stopped := func() bool { return slices.Equal(starts(co.marks), []string{"start", "stopped"}) }
+			if mode != "disable" {
+				end()
+			}
+			co.host.setAgyBridge(false)
+			if mode == "disable" || !release() {
+				waitFor(t, "stopped without transfer", stopped)
+				return
+			}
+			if len(starts(co.marks)) != 1 {
+				t.Fatalf("switch stopped the active companion: %v", starts(co.marks))
+			}
+			path := companionRecordPath(co.data, co.conv)
+			switch mode {
+			case "binary":
+				writeAgy(t, bin, "replacement")
+			case "upgrade":
+				writeAgy(t, pkg, `{"type":"module","version":"0.2.0"}`)
+			case "missing":
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			case "oldFormat", "corrupt":
+				rec := readCompanionRecords(co.data, t.Logf)[co.conv]
+				if mode == "oldFormat" {
+					rec.Slot.Version++
+				} else {
+					rec.State = json.RawMessage(`{"schema":"unknown"}`)
+				}
+				data, err := json.Marshal(rec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := resident.WritePrivateFile(path, data); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := range 2 {
+				version := fmt.Sprint(i)
+				if mode == "rollback" {
+					version = co.host.version
+				}
+				next := NewRuntimeHost(version, co.data, co.socket)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				next.ctx, next.slotRelease, next.autoCompanions = ctx, release, true
+				next.setAgyBridge(true)
+				defer next.setAgyBridge(false)
+				switch mode {
+				case "twice":
+					co.takenOverBy(t, next)
+					if i == 0 {
+						cancel()
+					}
+					next.setAgyBridge(false)
+					if i == 1 {
+						waitFor(t, "final stop", stopped)
+					}
+					continue
+				case "rollback":
+					if next.builtinAgyPID() != co.childPID {
+						t.Fatal("rollback missed the old child")
+					}
+					next.setAgyBridge(false)
+					waitFor(t, "rollback companion stopped", stopped)
+					return
+				case "upgrade", "binary":
+					co.takenOverBy(t, next)
+					client, hello := startAgyHello(t, ctx, next, co.instance)
+					if err := <-hello; err != nil {
+						t.Fatal(err)
+					}
+					builtin, _ := next.agyPeers(co.instance)
+					builtin.mu.Lock()
+					builtin.sessionsListed = true
+					builtin.sessions = []proto.Session{{SessionID: "turn", Status: proto.StatusWorking}}
+					builtin.mu.Unlock()
+					time.Sleep(5 * agyBridgeProbeEvery) // sleep-ok: observe upgrade probes during the active turn
+					if len(starts(co.marks)) != 1 {
+						t.Fatal("upgrade interrupted a busy turn")
+					}
+					builtin.mu.Lock()
+					builtin.sessions[0].Status = proto.StatusIdle
+					builtin.mu.Unlock()
+					waitFor(t, "upgrade after idle", stopped)
+					_ = client.Close()
+				}
+				waitFor(t, "old exits before new starts", func() bool { return slices.Equal(starts(co.marks), []string{"start", "stopped", "start"}) })
+				return
+			}
+		})
 	}
 }
