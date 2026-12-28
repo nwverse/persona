@@ -1035,8 +1035,10 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 	}
 	if tp := telemetry.Traceparent(ctx); tp != "" {
 		ctx = rpc.WithTraceIfUnset(ctx, tp)
-		if m.d != nil {
-			m.d.handedTrace(m.cfg.ID, tp)
+	}
+	if m.d != nil && emitsNodeSpanMethod(method) {
+		if wireTP := rpc.Trace(ctx); wireTP != "" {
+			m.d.handedTrace(m.cfg.ID, wireTP)
 		}
 	}
 	err := p.Call(ctx, method, params, out)
@@ -1044,6 +1046,21 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		return reconnectingNotSent(err)
 	}
 	return err
+}
+
+// emitsNodeSpanMethod reports whether method produces a relayed telemetry span on the node, so only calls that can
+// actually relay a span consume a slot in nodeSpans' bounded handed-trace table.
+func emitsNodeSpanMethod(method string) bool {
+	switch method {
+	case "session.send", proto.MethodSessionSendUnseen, nodeproto.SourceSend,
+		assistantwire.DeviceSessionSendOnce,
+		"assistant.send", assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn,
+		"session.items", "session.info",
+		"herdr.server.status", "herdr.server.start", "herdr.sessions.list":
+		return true
+	default:
+		return false
+	}
 }
 
 func isReadOnlyDeviceMethod(method string) bool {

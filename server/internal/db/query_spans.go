@@ -179,26 +179,30 @@ func queryShape(sql string) (string, string) {
 		}
 	}
 	if first == "create" || first == "alter" || first == "drop" {
+		// Only step across table-DDL header modifiers so CREATE VIEW/INDEX/FUNCTION/POLICY never misreads a
+		// later "table" column or parameter name as CREATE TABLE.
 		for i := opIdx + 1; i+1 < len(words); i++ {
-			if words[i] != "table" {
+			switch words[i] {
+			case "or", "replace", "global", "local", "temp", "temporary", "unlogged", "foreign":
 				continue
-			}
-			j := i + 1
-			if j < len(words) && words[j] == "if" {
-				j++
-				if j < len(words) && words[j] == "not" {
+			case "table":
+				j := i + 1
+				if j < len(words) && words[j] == "if" {
+					j++
+					if j < len(words) && words[j] == "not" {
+						j++
+					}
+					if j < len(words) && words[j] == "exists" {
+						j++
+					}
+				}
+				if j < len(words) && words[j] == "only" {
 					j++
 				}
-				if j < len(words) && words[j] == "exists" {
-					j++
-				}
-			}
-			if j < len(words) && words[j] == "only" {
-				j++
-			}
-			if j < len(words) {
-				if table, ok := plainTable(words[j]); ok {
-					return operation, table
+				if j < len(words) {
+					if table, ok := plainTable(words[j]); ok {
+						return operation, table
+					}
 				}
 			}
 			break
@@ -238,9 +242,13 @@ func queryShape(sql string) (string, string) {
 			if i != opIdx {
 				continue
 			}
+			if words[i+1] == "(" {
+				continue // COPY (SELECT ... FROM t) TO STDOUT
+			}
 			if table, ok := plainTable(words[i+1]); ok {
 				return operation, table
 			}
+			return operation, "unknown" // do not fall through to FROM STDIN / FROM PROGRAM
 		}
 	}
 	return operation, "unknown"
@@ -366,7 +374,12 @@ func plainTable(word string) (string, bool) {
 	if i := strings.LastIndexByte(word, '.'); i >= 0 {
 		word = word[i+1:]
 	}
-	word = strings.Trim(word, `"`)
+	if strings.HasPrefix(word, `"`) || strings.HasSuffix(word, `"`) {
+		if len(word) < 2 || !strings.HasPrefix(word, `"`) || !strings.HasSuffix(word, `"`) {
+			return "", false
+		}
+		word = word[1 : len(word)-1]
+	}
 	if word == "" || len(word) > 63 || word[0] < 'a' || word[0] > 'z' {
 		return "", false
 	}

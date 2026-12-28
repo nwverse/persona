@@ -232,6 +232,15 @@ func TestQueryShapeExtendedSQL(t *testing.T) {
 		{"/* outer /* unclosed */ SELECT 1 FROM secret_t", "other", "unknown"},
 		{"\r\n\t  SELECT\r\n 1\r\n FROM\r\n \"public\".\"Items\"", "select", "items"},
 		{"SELECT EXTRACT(EPOCH FROM 'from secret_table') FROM real_table", "select", "real_table"},
+		{"CREATE VIEW v AS SELECT table FROM notes", "other", "notes"},
+		{"CREATE INDEX idx_t ON todos (table)", "other", "unknown"},
+		{"CREATE FUNCTION f(table text) RETURNS int AS $$ SELECT 1 $$", "other", "unknown"},
+		{"CREATE POLICY p ON todos USING (table = 1)", "other", "unknown"},
+		{"DROP INDEX IF EXISTS idx_table", "other", "unknown"},
+		{"CREATE UNLOGGED TABLE IF NOT EXISTS tmp_events (id int)", "other", "tmp_events"},
+		{`COPY "my-table" FROM STDIN`, "copy", "unknown"},
+		{"COPY _hidden FROM STDIN", "copy", "unknown"},
+		{`COPY "bad name" FROM PROGRAM 'cat'`, "copy", "unknown"},
 	} {
 		if operation, table := queryShape(c.sql); operation != c.operation || table != c.table {
 			t.Errorf("%q: %s %s, want %s %s", c.sql, operation, table, c.operation, c.table)

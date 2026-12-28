@@ -12,6 +12,7 @@ import (
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	gproto "google.golang.org/protobuf/proto"
 
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
@@ -114,5 +115,69 @@ func TestDevicesHandlerNamesRelayedRoutesAndPropagatesTrace(t *testing.T) {
 	d.nodeSpans.mu.Unlock()
 	if !handed {
 		t.Errorf("manager did not record handed trace %s for secret-mid-123", spansTrace)
+	}
+}
+
+func TestCallOnceHandedTraceAllowlistAndWireTrace(t *testing.T) {
+	tracesOn(t)
+	d := newTestDevices(t)
+	n := &testNode{}
+	m := connectedMachine(t, d, "box-allow", n)
+
+	// 1. Non-span methods must NOT consume handedTrace slots even under a sampled Relayed span.
+	const nonSpanTrace = "11111111111111111111111111111111"
+	ctx1, done1 := telemetry.Relayed(t.Context(), "00-"+nonSpanTrace+"-"+spansParent+"-01")
+	for _, method := range []string{"fs.list", "agy.profiles.list", "usage.windows"} {
+		var out any
+		if err := m.call(ctx1, method, map[string]any{}, &out); err != nil {
+			t.Fatalf("%s failed: %v", method, err)
+		}
+	}
+	done1(http.StatusOK)
+
+	d.nodeSpans.mu.Lock()
+	_, nonSpanHanded := d.nodeSpans.traces["box-allow"][nonSpanTrace]
+	d.nodeSpans.mu.Unlock()
+	if nonSpanHanded {
+		t.Fatalf("non-span methods should not register handedTrace for %s", nonSpanTrace)
+	}
+
+	// 2. Allowlisted span-emitting method registers the ACTUAL wire traceparent: when caller explicitly set
+	// rpc.WithTrace(ctx, explicitTP), handedTrace records explicitTP rather than the unapplied Relayed span trace.
+	const relayedTrace = "22222222222222222222222222222222"
+	const explicitTrace = "33333333333333333333333333333333"
+	explicitTP := "00-" + explicitTrace + "-" + spansParent + "-01"
+	ctx2, done2 := telemetry.Relayed(t.Context(), "00-"+relayedTrace+"-"+spansParent+"-01")
+	ctx2 = rpc.WithTrace(ctx2, explicitTP)
+	var out any
+	if err := m.call(ctx2, "session.items", map[string]any{}, &out); err != nil {
+		t.Fatalf("session.items failed: %v", err)
+	}
+	done2(http.StatusOK)
+
+	d.nodeSpans.mu.Lock()
+	_, gotExplicit := d.nodeSpans.traces["box-allow"][explicitTrace]
+	_, gotRelayed := d.nodeSpans.traces["box-allow"][relayedTrace]
+	d.nodeSpans.mu.Unlock()
+	if !gotExplicit {
+		t.Errorf("expected handedTrace to record actual wire trace %s", explicitTrace)
+	}
+	if gotRelayed {
+		t.Errorf("handedTrace should not record unapplied Relayed trace %s when rpc.WithTrace was set", relayedTrace)
+	}
+
+	// 3. Allowlisted method without explicit rpc.WithTrace registers telemetry.Traceparent(ctx).
+	const herdrTrace = "44444444444444444444444444444444"
+	ctx3, done3 := telemetry.Relayed(t.Context(), "00-"+herdrTrace+"-"+spansParent+"-01")
+	if err := m.call(ctx3, "herdr.server.status", map[string]any{}, &out); err != nil {
+		t.Fatalf("herdr.server.status failed: %v", err)
+	}
+	done3(http.StatusOK)
+
+	d.nodeSpans.mu.Lock()
+	_, gotHerdr := d.nodeSpans.traces["box-allow"][herdrTrace]
+	d.nodeSpans.mu.Unlock()
+	if !gotHerdr {
+		t.Errorf("expected handedTrace to record herdr trace %s", herdrTrace)
 	}
 }
