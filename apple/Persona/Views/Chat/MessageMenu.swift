@@ -745,7 +745,7 @@ struct StarredMenuAction {
 }
 
 extension QuestionOutlineChatContext {
-    /// The lifted message's Add to Question Outline row (#45454); nil for a message still on its way or without words.
+    /// The lifted message's Add to Question Outline action (#45454); nil for a message still on its way or without words.
     func addAction(for bar: MessageBarInfo) -> StarredMenuAction? {
         guard !bar.pending, !bar.id.isEmpty, !bar.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return StarredMenuAction(title: String(localized: "Add to Question Outline [Question Outline]"),
@@ -763,8 +763,6 @@ struct MessageActionBar: View {
     let selects: Bool
     /// The rest of the message is on its way, or could not be read.
     var reading: MessageLift.Reading? = nil
-    /// Add to Question Outline (#45454): a row of its own, only while the Labs switch is on in a chat that has one.
-    var outlineAction: StarredMenuAction? = nil
 
     static let height: CGFloat = 62
     static let item: CGFloat = 58
@@ -843,8 +841,8 @@ struct MessageActionBar: View {
     }
 
     /// The action grid is one section. Each full-width row adds a section, with dividers only between sections.
-    static func height(selects: Bool, stars: Bool = false, reading: Bool = false, rows: Int = 1, outlines: Bool = false) -> CGFloat {
-        let extras = (selects ? 1 : 0) + (stars ? 1 : 0) + (reading ? 1 : 0) + (outlines ? 1 : 0)
+    static func height(selects: Bool, stars: Bool = false, reading: Bool = false, rows: Int = 1) -> CGFloat {
+        let extras = (selects ? 1 : 0) + (stars ? 1 : 0) + (reading ? 1 : 0)
         let sections = (rows > 0 ? 1 : 0) + extras
         return CGFloat(rows) * height + CGFloat(extras) * selectRow + CGFloat(max(sections - 1, 0)) * Theme.Size.hairline
     }
@@ -872,7 +870,7 @@ struct MessageActionBar: View {
 
     static func actions(for bar: MessageBarInfo, menu: MessageMenu, placement: UIPlacementProjection?,
                         memoScope: String = "", pinned: Bool = false, translate: (() -> Void)? = nil,
-                        usage: ReplyUsageView? = nil, star: StarredMenuAction? = nil,
+                        usage: ReplyUsageView? = nil, star: StarredMenuAction? = nil, outline: StarredMenuAction? = nil,
                         pasteboard: UIPasteboard = .general) -> [Action] {
         func choice(_ action: MessageFooterPlacement) -> UIPlacementVisibility? { placement?.deviceVisibility(of: action.id) }
         func shows(_ action: MessageFooterPlacement) -> Bool {
@@ -973,6 +971,11 @@ struct MessageActionBar: View {
         if pinned, shows(.star), let star {
             all.append(Action(placement: .star, title: star.title, symbol: star.symbol, perform: star.perform))
         }
+        // Add to Question Outline (#45454): only while its Labs switch is on in a chat that has an outline, and only once
+        // the person places it in Conversation Layout (hidden by default).
+        if shows(.addToOutline), let outline {
+            all.append(Action(placement: .addToOutline, title: outline.title, symbol: outline.symbol, perform: outline.perform))
+        }
         if shows(.delete), let delete = bar.delete {
             all.append(Action(placement: .delete, title: delete.title, symbol: Theme.Icon.delete, tint: Theme.danger, perform: delete.run))
         }
@@ -1022,7 +1025,7 @@ struct MessageActionBar: View {
         VStack(spacing: Theme.Space.flush) {
             if let reading {
                 readingRow(reading)
-                if !actions.isEmpty || starredAction != nil || selects || outlineAction != nil { Divider().frame(width: width) }
+                if !actions.isEmpty || starredAction != nil || selects { Divider().frame(width: width) }
             }
             ForEach(Array(stride(from: 0, to: actions.count, by: columns)), id: \.self) { start in
                 HStack(spacing: Theme.Space.flush) {
@@ -1050,29 +1053,8 @@ struct MessageActionBar: View {
                 .accessibilityLabel(star.title)
                 .accessibilityIdentifier("chat.starMessage")
             }
-            if let outline = outlineAction {
-                if !actions.isEmpty || starredAction != nil { Divider().frame(width: width) }
-                Button {
-                    outline.perform()
-                    menu.close()
-                } label: {
-                    HStack(spacing: Theme.Space.s) {
-                        ThemedIcon(outline.symbol).font(Theme.Font.heading).scaledFrame(height: Theme.Size.iconS)
-                        Text(outline.title).font(Theme.Font.secondary).lineLimit(1).minimumScaleFactor(0.8)
-                        Spacer(minLength: Theme.Space.flush)
-                    }
-                    .padding(.horizontal, Theme.Space.l)
-                    .frame(width: width, height: Self.selectRow)
-                    .foregroundStyle(.primary)
-                    .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(outline.title)
-                .accessibilityShowsLargeContentViewer { ThemedIcon(outline.symbol); Text(outline.title) }
-                .accessibilityIdentifier("chat.addToQuestionOutline")
-            }
             if selects {
-                if !actions.isEmpty || starredAction != nil || outlineAction != nil { Divider().frame(width: width) }
+                if !actions.isEmpty || starredAction != nil { Divider().frame(width: width) }
                 selectRow(width: width)
             }
         }

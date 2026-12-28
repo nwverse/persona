@@ -176,6 +176,7 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/message.delete", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/message.select-messages", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/message.react", visibility: .hidden),
+                    UIPlacementReleasedEntry(id: "core/message.add-to-outline", visibility: .hidden),
                 ]
             ),
             "ios:regular": UIPlacementReleasedRegion(
@@ -198,6 +199,7 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/message.delete", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/message.select-messages", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/message.react", visibility: .hidden),
+                    UIPlacementReleasedEntry(id: "core/message.add-to-outline", visibility: .hidden),
                 ]
             ),
         ],

@@ -5137,7 +5137,8 @@
               "core/message.star",
               "core/message.delete",
               "core/message.select-messages",
-              "core/message.react"
+              "core/message.react",
+              "core/message.add-to-outline"
             ]
           },
           "recommended": {
@@ -5155,6 +5156,7 @@
               "core/message.select-text",
               "core/message.rewind-conversation",
               "core/message.rewind-code",
+              "core/message.add-to-outline",
               "core/message.react",
               "core/message.delete",
               "core/message.select-messages"
@@ -5179,7 +5181,8 @@
               "core/message.star",
               "core/message.delete",
               "core/message.select-messages",
-              "core/message.react"
+              "core/message.react",
+              "core/message.add-to-outline"
             ]
           },
           "recommended": {
@@ -5197,6 +5200,7 @@
               "core/message.select-text",
               "core/message.rewind-conversation",
               "core/message.rewind-code",
+              "core/message.add-to-outline",
               "core/message.react",
               "core/message.delete",
               "core/message.select-messages"
@@ -6265,6 +6269,22 @@
         {
           "id": "core/message.add-to-outline",
           "scopes": {
+            "ios:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "ios:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
             "web:compact": {
               "released": {
                 "visibility": "hidden"

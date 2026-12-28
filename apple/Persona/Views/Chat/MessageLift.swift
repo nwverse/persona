@@ -54,21 +54,18 @@ struct MessageLiftCards {
     let stars: Bool
     let selects: Bool
     var reading: MessageLift.Reading? = nil
-    /// Add to Question Outline's row (#45454).
-    var outlines = false
 
     var readingRow: MessageLift.Reading? { reading?.shows == true ? reading : nil }
-    var showsActions: Bool { rows > 0 || stars || selects || outlines || readingRow != nil }
+    var showsActions: Bool { rows > 0 || stars || selects || readingRow != nil }
     // Full-width rows still need room when every action icon is hidden.
     var minimumColumns: Int {
         if pickerHeight > 0 { return 6 }
         if readingRow != nil { return 4 }
-        return selects || stars || outlines ? 3 : 1
+        return selects || stars ? 3 : 1
     }
     var spacing: CGFloat { showsActions && pickerHeight > 0 ? Theme.Space.s : Theme.Space.flush }
     var height: CGFloat {
-        pickerHeight + spacing + MessageActionBar.height(selects: selects, stars: stars, reading: readingRow != nil, rows: rows,
-                                                         outlines: outlines)
+        pickerHeight + spacing + MessageActionBar.height(selects: selects, stars: stars, reading: readingRow != nil, rows: rows)
     }
 }
 
@@ -897,9 +894,9 @@ private struct LiftedMessage: View {
             includesFooter: placement?.deviceVisibility(of: MessageFooterPlacement.translate.id) == .more)
         let actions = MessageActionBar.actions(for: lift.bar, menu: menu, placement: placement,
                                                memoScope: lift.environment?.rowMemoScope ?? "", translate: translate,
-                                               usage: lift.environment?.replyUsage[lift.bar.id])
+                                               usage: lift.environment?.replyUsage[lift.bar.id],
+                                               outline: lift.environment?.questionOutlineChat?.addAction(for: lift.bar))
         let selects = MessageActionBar.selects(id: lift.bar.id, menu: menu, pending: lift.bar.pending, placement: placement)
-        let outlineAdd = lift.environment?.questionOutlineChat?.addAction(for: lift.bar)
         let customized = placement?.entries.contains { $0.deviceVisibility != nil } == true
         let columns = if customized {
             min(max(actions.count, 1), max(1, Int(bounds.width / Theme.Size.tapTarget)))
@@ -910,7 +907,7 @@ private struct LiftedMessage: View {
         let rows = actions.isEmpty ? 0 : (actions.count + columns - 1) / columns
         // Read from the menu: it changes while the lifted message stays as it is.
         let cards = MessageLiftCards(pickerHeight: pickerHeight, rows: rows, stars: menuStar != nil, selects: selects,
-                                     reading: menu.lift?.reading, outlines: outlineAdd != nil)
+                                     reading: menu.lift?.reading)
         let barWidth = min(MessageActionBar.width(count: max(columns, cards.minimumColumns)), bounds.width - 2 * Theme.Space.s)
         let bar = CGSize(width: barWidth, height: cards.height)
         let p = LiftLayout.place(message: message, press: lift.press.y + pad.top + above, bar: bar, bounds: bounds,
@@ -939,8 +936,7 @@ private struct LiftedMessage: View {
                     #endif
                     if cards.showsActions {
                         MessageActionBar(id: lift.bar.id, menu: menu, width: barWidth, columns: columns,
-                                         actions: actions, starredAction: menuStar, selects: selects, reading: cards.readingRow,
-                                         outlineAction: outlineAdd)
+                                         actions: actions, starredAction: menuStar, selects: selects, reading: cards.readingRow)
                     }
                 }
                     .position(x: p.bar.midX, y: p.bar.midY)

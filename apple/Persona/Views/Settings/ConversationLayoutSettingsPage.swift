@@ -752,6 +752,7 @@ extension MessageFooterPlacement {
         case .rewindCode: "Rewind Code and Chat"
         case .delete: "Delete"
         case .selectMessages: "Select Messages [Message Menu]"
+        case .addToOutline: "Add to Question Outline [Question Outline]"
         }
     }
 }

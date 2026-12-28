@@ -15,6 +15,8 @@ public enum MessageFooterPlacement: String, CaseIterable, Sendable {
     case selectText = "core/message.select-text"
     case rewindConversation = "core/message.rewind-conversation"
     case rewindCode = "core/message.rewind-code"
+    /// Add to Question Outline (#45454): hidden by default and drawn only while Settings › Labs › Question outline is on.
+    case addToOutline = "core/message.add-to-outline"
     case delete = "core/message.delete"
     case selectMessages = "core/message.select-messages"
 

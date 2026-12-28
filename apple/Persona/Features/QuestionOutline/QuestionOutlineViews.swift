@@ -1,7 +1,7 @@
 import SwiftUI
 
 // The question outline on iPhone and iPad (#45454), drawn only while Settings › Labs › Question outline is on
-// (`AppModel.directionOutlineEnabled`, shared with the web through `ui_labs.direction_outline`). Off, ChatView sets no
+// (`AppModel.directionOutlineEnabled`, shared with the web through `ui_labs.direction_outline`). Off, the chat view sets no
 // `questionOutlineChat`, so no bar, mark, menu row or read of the outline exists; Overview draws no section.
 //
 // - A slim bar floats under the header of the main conversation and of each direction's: a status dot, "Question
@@ -34,7 +34,7 @@ struct QuestionOutlineChatContext: Equatable {
 }
 
 extension EnvironmentValues {
-    /// Set by ChatView on the main and direction conversations while the Labs switch is on; nil draws nothing.
+    /// Set by the chat view on the main and direction conversations while the Labs switch is on; nil draws nothing.
     @Entry var questionOutlineChat: QuestionOutlineChatContext?
 }
 
