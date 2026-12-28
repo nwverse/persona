@@ -81,32 +81,47 @@ export function applyKnownHubEntries(params: {
   }
 
   let recent = [...params.recentHubs];
-  const removed = new Set<string>();
-  const removedAddresses: string[] = [];
+  const removedAt = new Map<string, number>();
+  const addedAt = new Map<string, number>();
+  const updateTime = (times: Map<string, number>, key: string | undefined, value: number) => {
+    if (key) times.set(key, Math.max(times.get(key) ?? 0, value));
+  };
+  const removedAddresses: { address: string; raw: string }[] = [];
   for (const entry of params.entries) {
-    if (!("removed" in entry)) continue;
-    const address = parseHubAddress(entry.removed).url.href;
-    const removedKey = normalize(entry.removed);
-    const primaryKey = primaryKeyOf(entry.removed);
-    removed.add(entry.removed);
-    if (removedKey) removed.add(removedKey);
-    if (primaryKey) removed.add(primaryKey);
-    removedAddresses.push(address);
+    if ("removed" in entry) {
+      const address = parseHubAddress(entry.removed).url.href;
+      const removedKey = normalize(entry.removed);
+      const primaryKey = primaryKeyOf(entry.removed);
+      updateTime(removedAt, entry.removed, entry.at);
+      updateTime(removedAt, removedKey, entry.at);
+      updateTime(removedAt, primaryKey, entry.at);
+      removedAddresses.push({ address, raw: entry.removed });
+    } else {
+      const normalized = normalize(entry.url);
+      const added = entry.added ?? 0;
+      updateTime(addedAt, normalized, added);
+      updateTime(addedAt, primaryKeyOf(entry.url), added);
+    }
   }
+  const latestTime = (times: Map<string, number>, raw: string | undefined): number => {
+    const key = normalize(raw);
+    const primary = primaryKeyOf(raw);
+    return Math.max(raw ? times.get(raw) ?? -1 : -1, key ? times.get(key) ?? -1 : -1,
+      primary ? times.get(primary) ?? -1 : -1);
+  };
   const isRemoved = (raw: string | undefined): boolean => {
     if (!raw) return false;
-    if (removed.has(raw)) return true;
-    const key = normalize(raw);
-    if (key && removed.has(key)) return true;
-    const primary = primaryKeyOf(raw);
-    return Boolean(primary && removed.has(primary));
+    const removal = latestTime(removedAt, raw);
+    return removal >= 0 && removal >= latestTime(addedAt, raw);
   };
-  if (removed.size > 0) {
+  if (removedAt.size > 0) {
     recent = recent.filter(key => !isRemoved(key));
     for (const key of [...params.hubLabels.keys()]) {
       if (isRemoved(key)) params.hubLabels.delete(key);
     }
-    for (const address of removedAddresses) params.onRemoved(address);
+    for (const removed of removedAddresses) {
+      if (isRemoved(removed.raw)) params.onRemoved(removed.address);
+    }
   }
   const activeKey = normalize(params.activeKey);
   if (activeKey && !isRemoved(params.activeKey)) {
