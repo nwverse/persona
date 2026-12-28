@@ -380,6 +380,11 @@ export struct IntegrationsV2Page {
     this.loadedManager = manager;
     this.loadedCapabilitiesMode = useCaps;
     this.usingCapabilities = useCaps;
+    if (useCaps) {
+      this.catalog = undefined;
+    } else {
+      this.capabilityCatalog = undefined;
+    }
 
     const seq = ++this.listSeq;
     if (!owner.connected && !owner.demo) {
@@ -520,9 +525,35 @@ export struct IntegrationsV2Page {
     }
   }
 
-  private async openDetail(item: HarmonyIntegrationItem): Promise<void> {
+  private openSettings(legacy: boolean): void {
+    if (legacy) {
+      const targetItem = this.detail?.item || this.selectedItem;
+      if (!targetItem) return;
+      const target = integrationLegacyTargetForRef(targetItem.ref);
+      if (target.page) {
+        Haptics.tap();
+        this.onOpenLegacyTarget(target.page, target.id, targetItem.name);
+      }
+      return;
+    }
+    const targetItem = this.activeCapabilityItem();
+    if (!targetItem) return;
+    const target = capabilityLegacyTargetForRef(targetItem.ref);
+    if (target.page) {
+      Haptics.tap();
+      this.onOpenLegacyTarget(target.page, target.id, this.capabilityDisplayTitle(targetItem));
+    }
+  }
+
+  private async openDetail(item?: HarmonyIntegrationItem): Promise<void> {
+    if (!item) {
+      if (this.selectedCapability) await this.openCapabilityDetail(this.selectedCapability);
+      return;
+    }
     this.releaseTextFocus();
     Haptics.selection();
+    this.selectedCapability = undefined;
+    this.capabilityDetail = undefined;
     this.selectedItem = item;
     this.detail = undefined;
     this.detailError = '';
@@ -565,6 +596,8 @@ export struct IntegrationsV2Page {
     if (!silent) {
       this.releaseTextFocus();
       Haptics.selection();
+      this.selectedItem = undefined;
+      this.detail = undefined;
       this.selectedCapability = item;
       this.capabilityDetail = undefined;
       this.contributionsExpanded = false;
@@ -1327,6 +1360,39 @@ export struct IntegrationsV2Page {
     .id('integrations.v2.refresh')
   }
 
+  @Builder private detailRefreshButton() {
+    Button({ type: ButtonType.Circle }) {
+      SymbolGlyph(Symbols.refresh).fontSize('16vp').fontColor([Colors.ink]).accessibilityLevel('no')
+    }
+    .attributeModifier(ButtonStyles.icon)
+    .width(Tokens.touch)
+    .height(Tokens.touch)
+    .accessibilityText(tr('retry'))
+    .enabled(!this.detailLoading)
+    .onClick(() => {
+      if (this.selectedCapability || this.selectedItem) void this.openDetail(this.selectedItem);
+    })
+    .id('integrations.v2.detail.refresh')
+  }
+
+  @Builder private catalogRetryButton() {
+    // Callers enforce their own active-catalog guard and loadCatalog() clears the inactive catalog on mode switches;
+    // keep the outer lexical guard aligned with the Core UI Governance baseline and gate enabled() on the active mode.
+    if (this.loadError && !this.capabilityCatalog) {
+      Button(tr('retry'), { type: ButtonType.Capsule })
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+        .backgroundColor(Colors.control)
+        .fontColor(Colors.link)
+        .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .enabled(!(this.usingCapabilities ? this.capabilityCatalog : this.catalog))
+        .onClick(() => { void this.loadCatalog(); })
+        .id('integrations.v2.retry')
+    }
+  }
+
   @Builder capabilityDetailView() {
     List({ space: Tokens.spaceM }) {
       ListItem() {
@@ -1335,18 +1401,7 @@ export struct IntegrationsV2Page {
 
           Blank()
 
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph(Symbols.refresh).fontSize('16vp').fontColor([Colors.ink]).accessibilityLevel('no')
-          }
-          .attributeModifier(ButtonStyles.icon)
-          .width(Tokens.touch)
-          .height(Tokens.touch)
-          .accessibilityText(tr('retry'))
-          .enabled(!this.detailLoading)
-          .onClick(() => {
-            if (this.selectedCapability) void this.openCapabilityDetail(this.selectedCapability);
-          })
-          .id('integrations.v2.detail.refresh')
+          this.detailRefreshButton()
         }
         .width('100%')
       }
@@ -1422,15 +1477,7 @@ export struct IntegrationsV2Page {
                 .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
-                .onClick(() => {
-                  const targetItem = this.activeCapabilityItem();
-                  if (!targetItem) return;
-                  const target = capabilityLegacyTargetForRef(targetItem.ref);
-                  if (target.page) {
-                    Haptics.tap();
-                    this.onOpenLegacyTarget(target.page, target.id, this.capabilityDisplayTitle(targetItem));
-                  }
-                })
+                .onClick(() => this.openSettings(false))
                 .id('integrations.v2.detail.open_settings')
             }
           }
@@ -1574,18 +1621,7 @@ export struct IntegrationsV2Page {
 
           Blank()
 
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph(Symbols.refresh).fontSize('16vp').fontColor([Colors.ink]).accessibilityLevel('no')
-          }
-          .attributeModifier(ButtonStyles.icon)
-          .width(Tokens.touch)
-          .height(Tokens.touch)
-          .accessibilityText(tr('retry'))
-          .enabled(!this.detailLoading)
-          .onClick(() => {
-            if (this.selectedItem) void this.openDetail(this.selectedItem);
-          })
-          .id('integrations.v2.detail.refresh')
+          this.detailRefreshButton()
         }
         .width('100%')
       }
@@ -1648,16 +1684,8 @@ export struct IntegrationsV2Page {
                 .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
-                .onClick(() => {
-                  const targetItem = this.detail?.item || this.selectedItem;
-                  if (!targetItem) return;
-                  const target = integrationLegacyTargetForRef(targetItem.ref);
-                  if (target.page) {
-                    Haptics.tap();
-                    this.onOpenLegacyTarget(target.page, target.id, targetItem.name);
-                  }
-                })
-                .id('integrations.v2.detail.open_settings')
+                .onClick(() => this.openSettings(true))
+                .id('integrations.v2.legacy.detail.open_settings')
             }
           }
           .width('100%')
@@ -2054,16 +2082,7 @@ export struct IntegrationsV2Page {
               .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.danger)
               .layoutWeight(1)
-            Button(tr('retry'), { type: ButtonType.Capsule })
-              .constraintSize({ minHeight: Tokens.controlBar })
-              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-              .backgroundColor(Colors.control)
-              .fontColor(Colors.link)
-              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .onClick(() => { void this.loadCatalog(); })
-              .id('integrations.v2.retry')
+            this.catalogRetryButton()
           }
           .width('100%')
           .padding(Tokens.spaceL)
@@ -2260,16 +2279,7 @@ export struct IntegrationsV2Page {
               .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.danger)
               .layoutWeight(1)
-            Button(tr('retry'), { type: ButtonType.Capsule })
-              .constraintSize({ minHeight: Tokens.controlBar })
-              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-              .backgroundColor(Colors.control)
-              .fontColor(Colors.link)
-              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .onClick(() => { void this.loadCatalog(); })
-              .id('integrations.v2.retry')
+            this.catalogRetryButton()
           }
           .width('100%')
           .padding(Tokens.spaceL)

@@ -13,6 +13,8 @@ import (
 )
 
 func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string) assembled {
+	trace := kbtools.BeginWorkerHandoff()
+	defer trace.Log(t.TodoID, s.logf)
 	if s.memoryEntrySrc() == nil && s.memoryExtension == nil && !s.workerMemoryEnabled(ctx) || s.visitorTodo(ctx, t.TodoID) != "" { // a visitor's Agent gets none
 		return assembled{}
 	}
@@ -61,12 +63,12 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	local := a.Entries
 	var recheck func(context.Context) bool
 	if personal && !f.Scene.InSpace() && s.workerMemoryEnabled(ctx) {
+		initial, found := s.todoNow(t.TodoID)
+		explicit := cmp.Or(t.Origin, t.Supervisor)
+		origin := cmp.Or(explicit, initial.Origin)
 		authorize := func(ctx context.Context) bool {
-			origin := cmp.Or(t.Origin, t.Supervisor)
-			if origin == "" || t.InboxItem != "" || !s.workerMemoryEnabled(ctx) || !s.agentKnowledgeDestination(ctx, machine) || !s.canReadPersonalMemory(ctx, machine, origin) || s.visitorTodo(ctx, t.TodoID) != "" {
-				return false
-			}
-			if denied, known := s.notOwnerSession(ctx, machine, origin); !known || denied {
+			if !trace.Access(origin, t.InboxItem, s.workerMemoryEnabled(ctx), s.agentKnowledgeDestination(ctx, machine), s.visitorTodo(ctx, t.TodoID)) ||
+				!trace.Personal(s.canReadPersonalMemory(ctx, machine, origin)) {
 				return false
 			}
 			if t.TodoID != "" {
@@ -74,13 +76,17 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 				if !ok || todo.CancelledAt != nil || todo.DoneAt != nil || todo.InboxItem != "" || !memoryapp.HandoffTodoProjectAllowed(todo.Project, t.Project) {
 					return false
 				}
+				if !found || todo.Origin != origin || todo.Project != initial.Project || explicit == "" && todo.Project == "" {
+					return trace.Deny("binding_changed")
+				}
 			}
-			space, known := s.conversationSpace(ctx, origin)
-			return known && space == "" && (t.OwnerStarted || s.isMain(ctx, origin) || s.isLeader(ctx, origin))
+			o, known := s.originOf(ctx, origin)
+			owner := o == nil && s.isMain(ctx, origin) || o != nil && o.MachineID == machine &&
+				(o.Origin == OriginUser || o.Origin == OriginChannel && !s.isLarkAgentChannelRef(ctx, o.Ref))
+			return trace.Source(known && owner) && trace.Owner(s.notOwnerSession(ctx, machine, origin)) &&
+				trace.Space(s.conversationSpace(ctx, origin)) && trace.Role(t.OwnerStarted && explicit != "" || s.isMain(ctx, origin) || s.isLeader(ctx, origin))
 		}
-		var shared []proto.AssistantEntry
-		shared, recheck = kbtools.NewWithSync(kbToolsHost{s}, s.ext).PrepareHandoff(ctx, f.Query, t.Project, f.MemoryLang, authorize)
-		a.Entries = memoryapp.MergeHandoff(a.Entries, shared)
+		a.Entries, recheck = kbtools.NewWithSync(kbToolsHost{s}, s.ext).PrepareTaskHandoff(ctx, trace, local, t.Title, t.Prompt, t.Project, f.MemoryLang, authorize)
 	}
 	a.dispatch = memoryapp.NewDispatch(a.Entries, local, answerLanguage(s.hello(ctx).Locale), recheck)
 	a.project = t.Project

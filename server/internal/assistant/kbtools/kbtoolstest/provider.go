@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extmgr"
@@ -87,6 +88,94 @@ func (reader *WorkerReader) Load(t *testing.T, ctx context.Context, k *knowledge
 		reader.entries = append(reader.entries, wire.MemoryEntry{ID: string(ref.DocID), Text: string(raw), SourceRef: string(ref.SourceID), Status: "active", Layer: "fact"})
 	}
 
+}
+
+// CheckPublishedNotes exercises linked and unlinked workers with background search enabled.
+func CheckPublishedNotes(t *testing.T, archive string, agentKnowledgeToolNames []string, enable func(), names func(string, string) []string, call func(*testing.T, string, string, string, map[string]string) proto.ToolResult) {
+	write := platformtest.ArchiveWriter(archive)
+	const query = "synthesis"
+	const project = "projects/other-project/agent-notes.md"
+	const topic = "topics/release-practices/agent-notes.md"
+	find := func(t *testing.T, args map[string]string) proto.ToolResult {
+		return call(t, "mac", "worker", assistantwire.KBAgentSearch, args)
+	}
+	read := func(t *testing.T, path string) proto.ToolResult {
+		return call(t, "mac", "worker", assistantwire.KBAgentRead, map[string]string{"path": path})
+	}
+
+	write(t, project, "# Project synthesis\n- Timeline: shipped a bounded rollout.")
+	write(t, topic, "# Topic synthesis\n- Use a dry run before a rollout.")
+	platformtest.AssertToolText(t, find(t, map[string]string{"query": "SYNTHESIS"}), `{"paths":["`+project+`","`+topic+`"],"truncated":false}`)
+	platformtest.AssertToolText(t, find(t, map[string]string{"query": query, "scope": "topics"}), `{"paths":["`+topic+`"],"truncated":false}`)
+	platformtest.AssertToolText(t, read(t, project), "# Project synthesis\n- Timeline: shipped a bounded rollout.")
+	platformtest.AssertToolText(t, read(t, topic), "# Topic synthesis\n- Use a dry run before a rollout.")
+
+	for _, caller := range [][2]string{{"mac", ""}, {"mac", "unlinked"}, {"mac", "worker-guest"}} {
+		machine, session := caller[0], caller[1]
+		for _, tool := range names(machine, session) {
+			if slices.Contains(agentKnowledgeToolNames, tool) {
+				t.Errorf("%v discovered %s", caller, tool)
+			}
+		}
+		if !call(t, machine, session, assistantwire.KBAgentRead, map[string]string{"path": project}).IsError ||
+			!call(t, machine, session, assistantwire.KBAgentSearch, map[string]string{"query": query}).IsError {
+			t.Errorf("%v used a private knowledge tool", caller)
+		}
+	}
+	enable()
+	if !call(t, "mac", "unlinked", assistantwire.KBAgentSearch, map[string]string{"query": query}).IsError {
+		t.Fatal("background search accepted an unlinked agent")
+	}
+	// A computer carrying legacy work metadata gets the same agent knowledge tools as a personal computer.
+	for _, name := range agentKnowledgeToolNames {
+		if !slices.Contains(names("work", "worker"), name) {
+			t.Errorf("legacy work computer did not discover %s", name)
+		}
+	}
+	platformtest.AssertToolText(t, call(t, "work", "worker", assistantwire.KBAgentRead, map[string]string{"path": project}), "# Project synthesis\n- Timeline: shipped a bounded rollout.")
+	platformtest.AssertToolText(t, call(t, "work", "worker", assistantwire.KBAgentSearch, map[string]string{"query": query, "scope": "topics"}), `{"paths":["`+topic+`"],"truncated":false}`)
+}
+
+type OpeningCase struct {
+	Source, Kind, Space, Project, Inbox, Explicit string
+	Visitor, Outward, Revoke, Allow               bool
+}
+
+func (r *WorkerReader) CheckBoundOpenings(t *testing.T, archive string, k *knowledge.Component, prepare func(OpeningCase) *memoryapp.Dispatch) {
+	t.Helper()
+	platformtest.ArchiveWriter(archive)(t, "projects/restricted/meta.json", `{"slug":"restricted","sensitive_categories":["health"]}`)
+	e, err := k.Get(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const fact = "Project synthesis"
+	if err := e.Store.PutSummary(kb.KindProject, "example", fact); err != nil {
+		t.Fatal(err)
+	}
+	before := r.entries
+	defer func() { r.entries = before }()
+	r.entries = append(r.entries, wire.MemoryEntry{ID: "example", Layer: "fact", Status: "active", SourceRef: "project:example", Text: fact,
+		Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "example"}}}})
+	for _, tc := range []OpeningCase{
+		{Source: "main", Kind: "user", Allow: true},
+		{Source: "worker-guest", Kind: "user"}, {Kind: "user", Visitor: true}, {Kind: "meeting"}, {Kind: "inbox"}, {Kind: "user", Inbox: "item"},
+		{Kind: "user", Outward: true}, {Source: "scoped", Kind: "user", Space: "health"}, {Kind: "user", Project: "restricted"},
+		{}, {Source: "ordinary", Kind: "user"}, {Kind: "user", Explicit: "assistant-session", Allow: true}, {Kind: "user", Explicit: "main"}, {Kind: "user", Revoke: true}, {Kind: "user", Allow: true},
+	} {
+		if tc.Source == "" {
+			tc.Source = "assistant-session"
+		}
+		if tc.Project == "" {
+			tc.Project = "example"
+		}
+		r.Read.Store(false)
+		d := prepare(tc)
+		wire := memoryapp.ResolveDispatch(d.Bind(t.Context()), map[string]any{"prompt": d.Slot()}).(map[string]any)
+		text := wire["prompt"].(string)
+		if r.Read.Load() != (tc.Allow || tc.Revoke) || strings.Contains(text, fact) != tc.Allow || strings.Contains(text, "Private synthesis") || (len(d.Delivered()) > 0) != tc.Allow {
+			t.Errorf("opening %+v read=%t delivered=%d project=%t", tc, r.Read.Load(), len(d.Delivered()), strings.Contains(text, fact))
+		}
+	}
 }
 
 type SceneReader struct {
