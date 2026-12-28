@@ -6,6 +6,12 @@ import { HttpFailure } from '../platform/HubTransport';
 import { Wire } from './Wire';
 import { canonicalMutationPath, mutationIntentKey } from './TaskRouteCompat';
 
+function queryEscape(value: string): string {
+  return encodeURIComponent(value)
+    .replace(/[!'()*]/g, (ch: string): string => '%' + ch.charCodeAt(0).toString(16).toUpperCase())
+    .replace(/%20/g, '+');
+}
+
 export class MutationRecord {
   id: string = '';
   path: string = '';
@@ -71,17 +77,32 @@ export class MutationStore {
   get scopeRetired(): boolean {
     return this.journal.retired || (this.journal.session !== undefined && this.journal.session !== this.local.storageSession?.());
   }
-  private assertActive(): void {
+  private activeLocal(allowPeer: boolean = false): LocalStore | undefined {
+    if (typeof this.local.storageSession !== 'function') return this.local;
+    if (this.local.storageSession(true)) return this.local;
+    if (allowPeer && typeof this.local.activeHandle === 'function') {
+      const peer = this.local.activeHandle();
+      if (peer && peer.storageSession(true) && (this.journal.session === undefined || this.journal.session === peer.storageSession())) {
+        return peer;
+      }
+    }
+    return undefined;
+  }
+  private assertActive(allowPeer: boolean = false): LocalStore {
     if (this.scopeRetired) throw new HttpFailure(0, 'scope_retired', true);
     // A repository can be constructed before open(). Bind at first use in that case.
     if (typeof this.local.storageSession === 'function') {
-      const active = this.local.storageSession(true);
+      const target = this.activeLocal(allowPeer);
+      if (!target) throw new HttpFailure(0, 'storage_unavailable', true);
+      const active = target.storageSession(true);
       if (!active) throw new HttpFailure(0, 'storage_unavailable', true);
       this.journal.session = active;
+      return target;
     }
+    return this.local;
   }
-  private transaction<T>(action: () => Promise<T>): Promise<T> {
-    const result = this.journal.writing.then(() => { this.assertActive(); return action(); });
+  private transaction<T>(action: () => Promise<T>, allowPeer: boolean = false): Promise<T> {
+    const result = this.journal.writing.then(() => { this.assertActive(allowPeer); return action(); });
     this.journal.writing = result.then(() => {}, () => {});
     return result;
   }
@@ -158,19 +179,22 @@ export class MutationStore {
     }
     await this.saveIndex(); this.journal.loaded = true;
   }
-  private async persist(record: MutationRecord): Promise<void> { this.assertActive(); await this.local.put(this.key + ':' + record.id, JSON.stringify(record)); }
-  private async saveIndex(recent?: MutationRecord): Promise<void> {
-    this.assertActive();
+  private async persist(record: MutationRecord, allowPeer: boolean = false): Promise<void> {
+    const target = this.assertActive(allowPeer);
+    await target.put(this.key + ':' + record.id, JSON.stringify(record));
+  }
+  private async saveIndex(recent?: MutationRecord, allowPeer: boolean = false): Promise<void> {
+    const target = this.assertActive(allowPeer);
     const ordered = recent ? this.records.filter((item: MutationRecord) => item !== recent).concat([recent]) : this.records;
     const terminal = ordered.filter((item: MutationRecord) => !['pending', 'unknown'].includes(item.state));
     const removed = terminal.slice(0, Math.max(0, terminal.length - 100));
     const retained = ordered.filter((item: MutationRecord) => !removed.includes(item));
-    await this.local.put(this.key, JSON.stringify(Wire.payload(['ids'], [retained.map((item: MutationRecord) => item.id)])));
-    this.assertActive();
+    await target.put(this.key, JSON.stringify(Wire.payload(['ids'], [retained.map((item: MutationRecord) => item.id)])));
+    this.assertActive(allowPeer);
     this.records = retained;
     for (const record of removed) {
-      this.assertActive();
-      try { await this.local.remove(this.key + ':' + record.id); }
+      const cleanup = this.assertActive(allowPeer);
+      try { await cleanup.remove(this.key + ':' + record.id); }
       catch (_) { /* Orphaned terminal rows are safe to clean on a later maintenance pass. */ }
     }
   }
@@ -180,7 +204,7 @@ export class MutationStore {
   // stores the path and the encoded query separately, including the original manager.
   ownsReceipt(id: string, path: string, receipt: Record<string, Object>): boolean {
     const target = Wire.object(receipt, 'target');
-    const query = this.scopeManager ? 'manager=' + encodeURIComponent(this.scopeManager).replace(/%20/g, '+') : '';
+    const query = this.scopeManager ? 'manager=' + queryEscape(this.scopeManager) : '';
     return !this.scopeRetired && !!id && Wire.text(receipt, 'id') === id.toLowerCase() && Wire.text(target, 'path') === path &&
       Wire.text(target, 'query') === query;
   }
@@ -206,7 +230,14 @@ export class MutationStore {
     const listeners = this.journal.terminalObservers.get(record);
     if (!listeners) return;
     this.journal.terminalObservers.delete(record);
-    listeners.forEach((receive: (row: MutationRecord) => void): void => receive(record));
+    for (const receive of Array.from(listeners)) {
+      try {
+        receive(record);
+      } catch (_) {
+        // One listener failure must not block peer observers.
+        console.warn('mutation:terminal_observer_failed', record.state);
+      }
+    }
   }
   async begin(path: string, method: string, payload: string, id: string = '', manager: string = ''): Promise<MutationRecord> {
     await this.load();
@@ -244,11 +275,11 @@ export class MutationStore {
   }
   async finish(record: MutationRecord, state: string, admit?: () => boolean): Promise<void> {
     await this.transaction(async () => {
-      if (!admit || admit()) await this.settle(record, state);
-    });
+      if (!admit || admit()) await this.settle(record, state, true);
+    }, true);
     this.notifyTerminal(record);
   }
-  private async settle(record: MutationRecord, state: string): Promise<void> {
+  private async settle(record: MutationRecord, state: string, allowPeer: boolean = false): Promise<void> {
     if (record.state === 'done' || this.record(record.id) !== record) return;
     if (state === 'checked' && (record.state !== 'unknown' || record.requiresReceipt)) return;
     const updated = this.decode(Wire.record(JSON.parse(JSON.stringify(record)) as Object)); updated.state = state; updated.confirmedPending = state === 'pending';
@@ -256,22 +287,22 @@ export class MutationStore {
     if (!['pending', 'unknown'].includes(state)) updated.payload = '';
     if (state === 'done') { record.state = 'done'; record.confirmedPending = false; record.requiresReceipt = true; record.payload = ''; }
     try {
-      await this.persist(updated);
+      await this.persist(updated, allowPeer);
       record.state = updated.state; record.confirmedPending = updated.confirmedPending; record.requiresReceipt = updated.requiresReceipt; record.payload = updated.payload;
       // The existing index already references this durable row. Index pruning may be retried later.
-      try { await this.saveIndex(); } catch (_) {}
+      try { await this.saveIndex(undefined, allowPeer); } catch (_) {}
     } catch (_) {
       if (state === 'done') {
         // Delivery is already proved. Keep that fact even if its first canonical write failed.
         record.state = 'done'; record.confirmedPending = false; record.requiresReceipt = true; record.payload = '';
-        try { await this.persist(record); } catch (_) {}
+        try { await this.persist(record, allowPeer); } catch (_) {}
         return;
       }
       // Preserve the original operation as a blocker when completion cannot be durably recorded.
       const pending = state === 'pending' || record.confirmedPending;
       record.state = pending ? 'pending' : 'unknown'; record.confirmedPending = pending;
       if (pending) record.requiresReceipt = true;
-      try { await this.persist(record); } catch (_) {}
+      try { await this.persist(record, allowPeer); } catch (_) {}
       throw new HttpFailure(0, 'receipt_storage_failed', true);
     }
   }
@@ -317,11 +348,11 @@ export class MutationStore {
       if (admit && this.records[this.records.length-1] !== record) {
         // Persist the review order while it is still unknown. Restoring a checked row
         // can then finish an interrupted view cleanup even with a full terminal history.
-        await this.saveIndex(record);
+        await this.saveIndex(record, true);
         if (!allowed()) return;
       }
-      await this.settle(record, 'checked');
-    });
+      await this.settle(record, 'checked', true);
+    }, true);
     this.notifyTerminal(record);
   }
 }

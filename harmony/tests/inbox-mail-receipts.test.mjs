@@ -85,7 +85,7 @@ async function setup(t) {
     if (edits.length) assert.equal(staged.submitted?.text, firstText, 'the immutable handoff distinguishes ABA successors');
     return posted[0].op;
   };
-  return { ...active, pane, posted, queried, pending, remote };
+  return { ...active, pane, posted, queried, pending, remote, started, outcome };
 }
 
 for (const state of ['done', 'failed']) {
@@ -330,4 +330,40 @@ test('B04 server-normalized UUID casing still belongs to the same confirmed send
   assert.equal(w.mailComposeBlocked, false);
   assert.equal((await f.saved()).text, secondText);
   assert.equal(f.posted.length, 1);
+});
+
+test('P2 failed post-send draft clear surfaces draft_save_failed and retries clearing persisted sending row on reopen', async t => {
+  const f = await setup(t), w = f.workspace;
+  w.setMailComposeField('to', 'recipient@example.test');
+  w.setMailComposeField('subject', 'Subject');
+  w.setMailComposeField('text', firstText);
+  await w.composeWrite;
+
+  // Fail only the post-send clear write (state === 'sent'), leaving state === 'sending' on disk.
+  const origUpdate = f.local.updateRecords.bind(f.local);
+  let failSentClear = true;
+  f.local.updateRecords = async (mainKey, epoch, values, deletions, current, expected, unique, selection) => {
+    const payload = values.get(mainKey) || '';
+    if (failSentClear && payload.includes('"state":"sent"')) throw new Error('disk_full');
+    return origUpdate(mainKey, epoch, values, deletions, current, expected, unique, selection);
+  };
+
+  const delivery = f.send();
+  await waitForRequest(f.started.promise, delivery);
+  f.outcome.resolve({ ok: true, state: 'sent' });
+  assert.equal(await delivery, true);
+  assert.equal(w.mailComposeOpen, true, 'sheet stays open so draft_save_failed is not silently masked');
+  assert.equal(w.mailComposeError, 'draft_save_failed');
+  assert.equal((await f.saved()).state, 'sending', 'persisted sending row still exists until clear succeeds');
+
+  // Closing and reopening while storage is healthy retries clearing the persisted sending row.
+  w.closeMailCompose();
+  failSentClear = false;
+  await w.openMailCompose();
+  await w.composeWrite;
+  assert.equal(w.mailComposeError, '');
+  assert.equal(w.mailComposeState, 'draft');
+  assert.equal(w.mailComposeText, '');
+  assert.equal((await f.saved()).state, 'sent');
+  assert.equal((await f.saved()).text, '');
 });

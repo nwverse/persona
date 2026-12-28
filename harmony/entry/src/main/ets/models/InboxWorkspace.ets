@@ -1242,7 +1242,7 @@ export class InboxWorkspace {
     this.generatedDraftSeq++;
     this.draftCommitSeq++;
     this.replyMentions = sanitizeOutboundMentions(mentions);
-    this.saveReplyEdit();
+    void this.saveReplyEdit();
   }
 
   clearReplyMentions(): void { this.setReplyMentions([]); }
@@ -1372,7 +1372,7 @@ export class InboxWorkspace {
     this.draftCommitSeq++;
     this.pendingReplyChanges = changes.slice();
     this.replyChangesTarget = changes.length ? this.replyTargetSnapshot() : '';
-    this.saveReplyEdit();
+    void this.saveReplyEdit();
   }
   replyConfirmationSnapshot(text: string): string {
     const client = this.client;
@@ -2045,22 +2045,22 @@ export class InboxWorkspace {
 
   setReplyDraft(value: string): void {
     this.generatedDraftSeq++;
-    this.writeReplyDraft(value);
+    void this.writeReplyDraft(value);
   }
 
-  private writeReplyDraft(value: string): void {
-    if (!this.draftReady || !this.selectedKey) return;
+  private writeReplyDraft(value: string): Promise<string> {
+    if (!this.draftReady || !this.selectedKey) return Promise.resolve('');
     this.draftCommitSeq++;
     this.replyDraft = value;
     this.replyTargetChanged = this.replyChangesStale();
-    this.saveReplyEdit();
+    return this.saveReplyEdit();
   }
 
-  private saveReplyEdit(): void {
-    if (!this.draftReady || !this.selectedKey || !this.replyStore) return;
+  private saveReplyEdit(): Promise<string> {
+    if (!this.draftReady || !this.selectedKey || !this.replyStore) return Promise.resolve('');
     let owner: OwnerSnapshot;
-    try { owner = this.capture(); } catch (_) { this.error = 'request_updated'; return; }
-    void this.persistDraft(owner, this.selected, this.replyDraft, true);
+    try { owner = this.capture(); } catch (_) { this.error = 'request_updated'; return Promise.resolve('request_updated'); }
+    return this.persistDraft(owner, this.selected, this.replyDraft, true);
   }
 
   private replyConflictChanged(store: InboxDraftStore): void {
@@ -2102,14 +2102,14 @@ export class InboxWorkspace {
 
   private ownsReplyDraft(owner: OwnerSnapshot, row: ResourceRow): boolean {
     const store = this.replyStore;
-    return !!store && store.valid() && store.key === this.draftStorageKey(owner, row) &&
+    return !!store && store.valid() && store.hasBaseline() && store.key === this.draftStorageKey(owner, row) &&
       !this.replyDraftChoices.length && store.edits.current(this.replyRevision);
   }
 
-  private async persistDraft(owner: OwnerSnapshot, row: ResourceRow, text: string, editing: boolean = false): Promise<void> {
+  private async persistDraft(owner: OwnerSnapshot, row: ResourceRow, text: string, editing: boolean = false): Promise<string> {
     const store = this.replyStore;
-    if (!store || !store.valid() || store.key !== this.draftStorageKey(owner, row) || !this.ownsScope(owner)) return;
-    if (!editing && !this.ownsReplyDraft(owner, row)) return;
+    if (!store || !store.valid() || store.key !== this.draftStorageKey(owner, row) || !this.ownsScope(owner)) return '';
+    if (!editing && !this.ownsReplyDraft(owner, row)) return '';
     const target = targetRevision(row, this.detail), threadRoot = this.referenceMode ? this.threadRoot : '';
     const payload = buildInboxReplyDraftPayload({
       text,
@@ -2124,20 +2124,24 @@ export class InboxWorkspace {
       payload['changes_target'] = this.replyChangesTarget;
     }
     const raw = JSON.stringify(payload);
+    const hadBaseline = store.hasBaseline();
     const saving = editing ? store.editReply(this.replyRevision, this.replyEditorId, raw) : store.saveReplyState(raw);
-    if (editing) this.replyRevision = store.edits.capture();
+    if (editing && hadBaseline) this.replyRevision = store.edits.capture();
     const revision = this.replyRevision;
     const current = (): boolean => this.owns(owner) && this.replyStore === store && this.replyRevision === revision;
-    const write = saving.then((): void => {
+    const write = saving.then((): string => {
       if (current()) {
         this.detailTargetRevision = target;
         if (this.error === 'draft_save_failed') this.error = '';
       }
-    }, (failure: Error): void => {
-      if (current()) this.error = failure.message === 'request_updated' ? 'request_updated' : 'draft_save_failed';
+      return '';
+    }, (failure: Error): string => {
+      const code = failure.message === 'request_updated' ? 'request_updated' : 'draft_save_failed';
+      if (current()) this.error = code;
+      return code;
     });
     this.draftWrite = Promise.all([this.draftWrite, write]).then((): void => undefined);
-    await write;
+    return await write;
   }
 
   async applyGeneratedDraft(
@@ -2147,13 +2151,13 @@ export class InboxWorkspace {
     changes: InboxDocChange[],
     stillCurrent?: () => boolean,
     preview?: InboxReplyPreview
-  ): Promise<void> {
-    if (!this.active || !row || !row.id) return;
-    if (preview && (!preview.current() || this.selected.key() !== row.key())) return;
-    if (expectedItemId && row.id !== expectedItemId) return;
-    if (stillCurrent && !stillCurrent()) return;
+  ): Promise<string> {
+    if (!this.active || !row || !row.id) return '';
+    if (preview && (!preview.current() || this.selected.key() !== row.key())) return '';
+    if (expectedItemId && row.id !== expectedItemId) return '';
+    if (stillCurrent && !stillCurrent()) return '';
     const alreadySelected = !!this.selectedKey && this.selected.key() === row.key() && this.selected.id === row.id;
-    if (alreadySelected && !this.draftReady) return;
+    if (alreadySelected && !this.draftReady) return '';
     const startClient = this.client;
     const startScope = startClient ? startClient.scope() : '';
     const startGen = startClient ? startClient.connectionGeneration() : 0;
@@ -2176,12 +2180,12 @@ export class InboxWorkspace {
       this.selected.id !== row.id ||
       (expectedItemId && this.selected.id !== expectedItemId) ||
       !this.draftReady) {
-      return;
+      return '';
     }
     if (preview) this.replyMentions = preview.mentions.slice();
     this.pendingReplyChanges = changes.slice();
     this.replyChangesTarget = changes.length ? this.replyTargetSnapshot() : '';
-    this.writeReplyDraft(text);
+    return await this.writeReplyDraft(text);
   }
 
   private async loadDetail(parent: OwnerSnapshot, row: ResourceRow): Promise<void> {
@@ -2213,8 +2217,8 @@ export class InboxWorkspace {
       const conversation = genericConversation(data, updated);
       const deferredAccount = !!Wire.text(conversation, 'id') && !Wire.text(data, 'account') &&
         !Wire.text(conversation, 'account');
-      if (!deferredAccount && this.replyStore?.key !== this.draftStorageKey(owner, updated)) {
-        await this.restoreDraft(parent, updated);
+      if (!deferredAccount && (!this.draftReady || this.replyStore?.key !== this.draftStorageKey(owner, updated))) {
+        await this.restoreDraft(owner, updated);
         if (!this.owns(owner)) return;
       }
       if (source === 'mail') {
@@ -2223,7 +2227,7 @@ export class InboxWorkspace {
       }
       else if (Object.keys(genericConversation(data, updated)).length || Object.keys(Wire.object(data, 'lark')).length) await this.loadConversation(owner, updated, data);
       if (this.owns(owner) && deferredAccount && this.currentAccount &&
-        this.replyStore?.key !== this.draftStorageKey(owner, updated)) await this.restoreDraft(parent, updated);
+        (!this.draftReady || this.replyStore?.key !== this.draftStorageKey(owner, updated))) await this.restoreDraft(owner, updated);
       if (this.owns(owner)) await this.syncOutboundSenders();
     } catch (error) { if (this.owns(owner)) this.error = this.errorCode(error as Error); }
     finally { if (owner.detailRequest === this.detailRequest && this.owns(parent)) this.detailLoading = false; }
@@ -3571,8 +3575,11 @@ export class InboxWorkspace {
       return false;
     }
     // Delivery belongs to the captured editor. Only its original presentation can close.
-    await editor.finish(snapshot, 'sent', '');
-    if (current() && editor.state === 'sent') this.closeMailCompose();
+    const saved = await editor.finish(snapshot, 'sent', '');
+    if (current() && editor.state === 'sent') {
+      if (saved) this.closeMailCompose();
+      else this.mailError = editor.error || 'draft_save_failed';
+    }
     return true;
   }
 

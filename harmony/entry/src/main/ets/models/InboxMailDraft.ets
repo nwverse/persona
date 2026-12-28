@@ -52,6 +52,7 @@ export class InboxMailDraft {
   private submitted: InboxMailComposeSnapshot | undefined = undefined;
   private writes: Promise<void> = Promise.resolve();
   private readers: number = 0;
+  private clearPending: boolean = false;
   private stopObserving?: () => void;
   @Trace ready: boolean = false;
   @Trace busy: boolean = false;
@@ -115,6 +116,9 @@ export class InboxMailDraft {
   // The local journal is scoped to the captured Hub and manager. Only an exact terminal
   // receipt can consume an uncertain delivery. Missing, pending and unknown all stay blocked.
   async reconcile(repo: HubRepository, manager: string, clientOps: boolean = false, current?: () => boolean): Promise<void> {
+    if (this.readers && this.ready && !this.busy && this.clearPending && this.store.valid() && (!current || current())) {
+      if (await this.persist() && this.state === 'sent' && !this.text) this.state = 'draft';
+    }
     const sent = this.submitted, journal = repo.mutations;
     if (!this.readers || !sent || !journal || this.busy || !this.ready || !this.blocked()) return;
     const valid = (): boolean => this.readers > 0 && (!current || current()) && this.submitted === sent &&
@@ -149,7 +153,9 @@ export class InboxMailDraft {
     this.stopWatching();
     this.error = '';
     this.complete(sent, state === 'done');
-    void this.persist();
+    void this.persist().then((saved: boolean): void => {
+      if (!saved) this.clearPending = true;
+    });
   }
 
   private complete(sent: InboxMailComposeSnapshot, delivered: boolean): void {
@@ -200,6 +206,7 @@ export class InboxMailDraft {
       record['submitted'] = this.submitted.fields();
     }
     const write = this.store.save(JSON.stringify(record)).then((): boolean => {
+      this.clearPending = false;
       if (this.error === 'draft_save_failed') this.error = '';
       return true;
     }, (): boolean => {
@@ -222,16 +229,19 @@ export class InboxMailDraft {
     return false;
   }
 
-  async finish(snapshot: InboxMailComposeSnapshot, outcome: string, error: string): Promise<void> {
-    if (this.submitted !== snapshot) return;
+  async finish(snapshot: InboxMailComposeSnapshot, outcome: string, error: string): Promise<boolean> {
+    if (this.submitted !== snapshot) return false;
     this.error = error;
     this.state = outcome;
     if (outcome === 'sent' || outcome === 'draft') this.complete(snapshot, outcome === 'sent');
+    let saved = false;
     try {
-      await this.persist();
+      saved = await this.persist();
+      if (!saved && outcome === 'sent') this.clearPending = true;
     } finally {
       this.busy = false;
       this.store.release();
     }
+    return saved;
   }
 }

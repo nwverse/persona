@@ -3407,12 +3407,21 @@ export struct InboxWorkspacePage {
     boundReq: number
   ): (text: string, changes: InboxDocChange[], preview: InboxReplyPreview) => boolean {
     const editor = this.draftReplyEditor || this.workspace;
+    const scope = this.model.scope(), generation = this.model.connectionGeneration();
     return (text: string, changes: InboxDocChange[], preview: InboxReplyPreview): boolean => {
       const current = (): boolean => this.active && !!boundId && boundReq === this.draftReplyRequest &&
         boundId === this.draftReplyItemId;
       if (!current() || !boundRow || boundRow.id !== boundId ||
         editor.selected.key() !== boundRow.key() || !preview.current()) return false;
-      void editor.applyGeneratedDraft(boundRow, boundId, text, changes, current, preview);
+      void editor.applyGeneratedDraft(boundRow, boundId, text, changes, current, preview).then((error: string): void => {
+        if (error && this.active && this.model.scope() === scope && this.model.connectionGeneration() === generation) {
+          this.workspace.error = error;
+        }
+      }).catch((): void => {
+        if (this.active && this.model.scope() === scope && this.model.connectionGeneration() === generation) {
+          this.workspace.error = 'draft_save_failed';
+        }
+      });
       return true;
     };
   }

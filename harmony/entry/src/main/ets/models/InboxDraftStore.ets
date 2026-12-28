@@ -128,16 +128,17 @@ export class InboxDraftStore {
 
   async load(): Promise<void> {
     if (!this.valid()) throw new Error('request_updated');
-    if (this.latest !== undefined) return;
+    if (this.saved !== undefined && this.latest !== undefined) return;
     const version = this.edits.capture();
     const raw = await this.readLease();
     if (!this.valid()) throw new Error('request_updated');
-    if (this.edits.current(version) && this.latest === undefined) {
+    if (this.edits.current(version) && (this.saved === undefined || this.latest === undefined)) {
       this.saved = raw;
       this.latest = raw;
     }
   }
 
+  hasBaseline(): boolean { return this.saved !== undefined; }
   value(): string { return this.latest || ''; }
   failed(): boolean { return this.unsaved; }
 
@@ -203,6 +204,11 @@ export class InboxDraftStore {
 
   // Capture the writer's displayed revision before advancing the shared clock.
   editReply(displayed: number, editor: string, payload: string): Promise<void> {
+    if (this.saved === undefined) {
+      return this.ordered(async (): Promise<void> => {
+        throw new Error('request_updated');
+      });
+    }
     const edit = new InboxReplyEdit(editor, payload);
     const conflict = !this.edits.current(displayed) || this.replyChoices().length > 0;
     const next = conflict ? edit.branch(this.value()) : payload;
@@ -257,6 +263,11 @@ export class InboxDraftStore {
 
   private persist(raw: string, edit?: InboxReplyEdit, predecessor?: string): Promise<void> {
     const epoch = this.conflictEpoch;
+    if (this.saved === undefined) {
+      return this.ordered(async (): Promise<void> => {
+        throw new Error('request_updated');
+      });
+    }
     this.latest = raw;
     return this.ordered(async (): Promise<void> => {
       try {
@@ -296,12 +307,26 @@ export class InboxDraftStore {
         // errors retain the unsaved value across the last reader detaching.
         if (epoch !== this.conflictEpoch) throw failure as Error;
         const conflict = (failure as Error).message === 'request_updated';
-        this.unsaved = (!conflict || !!edit) && this.valid();
+        this.unsaved = this.saved !== undefined && (!conflict || !!edit) && this.valid();
         if (conflict && !edit) {
           this.conflictEpoch++;
           this.saved = undefined;
           this.latest = undefined;
           this.edits.reset();
+          if (this.valid()) {
+            try {
+              const external = await this.readLease();
+              if (this.valid() && this.saved === undefined) {
+                this.saved = external;
+                this.latest = external;
+                this.edits.reset();
+              }
+            } catch (_) {
+              // Keep saved/latest undefined and unsaved=false so reopen or next load recovers cleanly.
+              this.unsaved = false;
+            }
+          }
+          this.publishConflict();
         }
         throw failure as Error;
       }

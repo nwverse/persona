@@ -3208,3 +3208,158 @@ test('Queued reply delivery cannot erase a competing durable version while an ea
   assert.equal(JSON.parse(f.state.views.get(key)).text, 'Other process');
   assert.equal(workspace.replyDraft, 'Other process');
 });
+
+test('P1 non-edit reconnect conflict reloads baseline and never wedges edits across close and reopen', async () => {
+  const data = mailDetail(), row = rowFor(data);
+  const f = makeHarness({ rows: [data] });
+  let failRead = false;
+  let capturedKey = '';
+  const capture = f.client.captureView.bind(f.client);
+  f.client.captureView = key => {
+    const lease = capture(key);
+    capturedKey = lease.storageKey;
+    return {
+      ...lease,
+      read: async () => {
+        if (failRead) throw new Error('io_read_failed');
+        return lease.read();
+      }
+    };
+  };
+
+  // Case A: readable external conflict during finishReconnectDraft -> next edit branches cleanly, close+reopen recovers.
+  const ws = createInboxWorkspace();
+  await ws.open(f.client, row);
+  ws.setReplyDraft('Local before reconnect');
+  await ws.draftWrite;
+  ws.onDisconnected();
+  f.state.generation++;
+  f.state.views.set(capturedKey, JSON.stringify({ text: 'External peer draft' }));
+  await ws.reconnect();
+  await ws.draftWrite;
+  assert.equal(ws.error, 'request_updated');
+  ws.setReplyDraft('Local edit after conflict');
+  await ws.draftWrite;
+  assert.equal(ws.replyDraftChoices.length, 2, 'next edit branches against reloaded external baseline instead of wedging');
+  await ws.close();
+
+  const reopenedA = createInboxWorkspace();
+  await reopenedA.open(f.client, row);
+  assert.equal(reopenedA.draftReady, true);
+  assert.equal(reopenedA.replyDraftChoices.length, 2);
+  assert.equal(await reopenedA.chooseReplyDraft(reopenedA.replyDraftChoices[0]), true);
+  assert.equal(reopenedA.replyDraft, 'External peer draft');
+
+  // Case B: external conflict when reload read ALSO transiently fails (saved stays undefined) -> edit must not poison latest/unsaved, close+reopen recovers cleanly.
+  reopenedA.onDisconnected();
+  f.state.generation++;
+  f.state.views.set(capturedKey, JSON.stringify({ text: 'Fresh after read failure' }));
+  failRead = true;
+  await reopenedA.reconnect();
+  await reopenedA.draftWrite;
+  assert.equal(reopenedA.error, 'request_updated');
+  reopenedA.setReplyDraft('Attempt while baseline missing');
+  await reopenedA.draftWrite;
+  assert.equal(reopenedA.error, 'request_updated');
+  await reopenedA.close();
+
+  failRead = false;
+  const reopenedB = createInboxWorkspace();
+  await reopenedB.open(f.client, row);
+  assert.equal(reopenedB.draftReady, true);
+  assert.equal(reopenedB.error, '');
+  assert.equal(reopenedB.replyDraft, 'Fresh after read failure');
+  reopenedB.setReplyDraft('Recovered edit');
+  await reopenedB.draftWrite;
+  assert.equal(reopenedB.error, '');
+  assert.equal(JSON.parse(f.state.views.get(capturedKey)).text, 'Recovered edit');
+});
+
+test('P2 list draft apply surfaces draft_save_failed after sheet dismissal unless scope or generation changed', async () => {
+  const data = docInboxItem();
+  const f = await inboxListFixture([data]);
+  const writeGate = Promise.withResolvers();
+  let failSave = true;
+  const capture = f.client.captureView.bind(f.client);
+  f.client.captureView = key => {
+    const lease = capture(key);
+    return {
+      ...lease,
+      compareAndWrite: async (expected, value) => {
+        await writeGate.promise;
+        if (failSave) throw new Error('disk_full');
+        await lease.compareAndWrite(expected, value);
+      }
+    };
+  };
+  f.page.openDraftReplyFor(f.workspace.items[0]);
+  await drainInboxTasks();
+  const binding = f.draftBinding(), editor = binding.inbox || binding.workspace;
+  const proposal = editor.savedReplyPreview(data.id);
+  assert.equal(binding.onApplyDraft('Generated draft', proposal.changes, proposal), true);
+  binding.onClose();
+  writeGate.resolve();
+  await editor.draftWrite;
+  await drainInboxTasks();
+  assert.equal(f.workspace.error, 'draft_save_failed');
+
+  // Scope/generation change fences stale error propagation.
+  f.workspace.error = '';
+  const staleGate = Promise.withResolvers();
+  f.client.captureView = key => {
+    const lease = capture(key);
+    return {
+      ...lease,
+      compareAndWrite: async () => {
+        await staleGate.promise;
+        throw new Error('disk_full');
+      }
+    };
+  };
+  f.page.openDraftReplyFor(f.workspace.items[0]);
+  await drainInboxTasks();
+  const binding2 = f.draftBinding(), editor2 = binding2.inbox || binding2.workspace;
+  const proposal2 = editor2.savedReplyPreview(data.id);
+  assert.equal(binding2.onApplyDraft('Second draft', proposal2.changes, proposal2), true);
+  binding2.onClose();
+  f.state.generation++;
+  staleGate.resolve();
+  await editor2.draftWrite;
+  await drainInboxTasks();
+  assert.equal(f.workspace.error, '');
+});
+
+test('P2 superseded loadDetail fences stale restoreDraft using owner detailRequest and detailEntry', async () => {
+  const data = mailDetail('fence-1'), row = rowFor(data);
+  const f = makeHarness({ rows: [data] });
+  const firstRead = Promise.withResolvers();
+  let reads = 0;
+  const capture = f.client.captureView.bind(f.client);
+  f.client.captureView = key => {
+    const lease = capture(key);
+    return {
+      ...lease,
+      read: async () => {
+        reads++;
+        if (reads === 1) {
+          await firstRead.promise;
+          throw new Error('stale_read_error');
+        }
+        return JSON.stringify({ text: 'Newer detail draft' });
+      }
+    };
+  };
+  const ws = createInboxWorkspace();
+  const initial = ws.open(f.client, row);
+  await waitFor(() => reads === 1);
+  const refreshed = ws.refreshDetail();
+  await refreshed;
+  assert.equal(ws.draftReady, true);
+  assert.equal(ws.replyDraft, 'Newer detail draft');
+  assert.equal(ws.error, '');
+  firstRead.resolve();
+  await initial;
+  assert.equal(ws.draftReady, true, 'superseded loadDetail must not clear newer draftReady');
+  assert.equal(ws.replyDraft, 'Newer detail draft');
+  assert.equal(ws.error, '', 'superseded loadDetail must not overwrite error with draft_restore_failed');
+});
