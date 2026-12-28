@@ -6,14 +6,13 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 )
 
 // Persona's report-only hooks and scoped Agent MCP server orchestration for
@@ -52,9 +51,8 @@ type hooksOrchDeps struct {
 	LiveProbe        func(ctx context.Context, liveCheck func(context.Context) bool) bool
 	Probe            func(ctx context.Context, pane string) bool
 
-	// Cleared-conversation chain (n.mu held on entry; Lock/Unlock are the same mutex).
-	IsCleared         func(pane, conversation string) bool
-	ClearedParents    func(pane string) map[string]bool
+	// Cleared is a copy of the conversations left behind in pane.
+	Cleared           func(pane string) map[string]bool
 	SubagentOfCleared func(conversation string, unchecked map[string]bool) bool
 
 	// Hooks file/plugin reconciliation.
@@ -211,132 +209,23 @@ func HooksOrchProbePane(d HooksOrchDeps, ctx context.Context, pane string) bool 
 	})
 }
 
-// HooksOrchClearLocked walks unchecked cleared parents with n.mu dropped only
-// around the subagent probe; on return the caller's lock is held again.
-func HooksOrchClearLocked(d HooksOrchDeps, pane, conversation, extraParent string, checked *map[string]bool) bool {
+// HooksOrchCleared says whether conversation, or extraParent, was left behind in pane, itself or as a subagent of one that
+// was, which is looked up on disk. checked keeps the conversations left behind there that were looked at.
+func HooksOrchCleared(d HooksOrchDeps, pane, conversation, extraParent string, checked map[string]bool) bool {
 	for {
-		if d.IsCleared(pane, conversation) || (extraParent != "" && d.IsCleared(pane, extraParent)) {
+		cleared := d.Cleared(pane)
+		if cleared[conversation] || extraParent != "" && cleared[extraParent] {
 			return true
 		}
-		var unchecked map[string]bool
-		for parent := range d.ClearedParents(pane) {
-			if !(*checked)[parent] {
-				if unchecked == nil {
-					unchecked = map[string]bool{}
-				}
-				unchecked[parent] = true
-			}
-		}
-		if len(unchecked) == 0 {
+		maps.DeleteFunc(cleared, func(parent string, _ bool) bool { return checked[parent] })
+		if len(cleared) == 0 {
 			return false
 		}
-		d.Unlock()
-		sub := d.SubagentOfCleared(conversation, unchecked)
-		if sub {
-			d.Lock()
+		if d.SubagentOfCleared(conversation, cleared) {
 			return true
 		}
-		if *checked == nil {
-			*checked = map[string]bool{}
-		}
-		for parent := range unchecked {
-			(*checked)[parent] = true
-		}
-		d.Lock()
+		maps.Copy(checked, cleared)
 	}
-}
-
-// HooksOrchReport is the alias shape of one pane's last agy hook report.
-type HooksOrchReport = hooksOrchReport
-
-type hooksOrchReport struct {
-	Conversation    string
-	Path            string
-	Event           string
-	At              time.Time
-	PromptDigest    string
-	InvocationSteps int
-	Settled         bool
-	ToolReports     int
-	LoopbackAddr    string
-	PID             int
-}
-
-// HooksOrchReportInput is the normalized report fields the node parses and
-// validates before calling the transition.
-type HooksOrchReportInput = hooksOrchReportInput
-
-type hooksOrchReportInput struct {
-	Conversation    string
-	TranscriptPath  string
-	Event           string
-	PromptDigest    string
-	LoopbackAddr    string
-	PID             int
-	InvocationSteps int
-	Settled         bool
-}
-
-// HooksOrchApplyReport runs the subagent decision and builds the next report.
-// It returns the action and, for non-drop actions, the report to store.
-// changed reports whether the stored report's activity fields differ.
-func HooksOrchApplyReport(prev HooksOrchReport, in HooksOrchReportInput, prevAtProbe string, probe panebind.HookProbe, now time.Time) (act panebind.HookAction, parent string, next HooksOrchReport, changed bool) {
-	act, parent = panebind.DecideSubagentHook(probe, in.Conversation, prev.Conversation, prevAtProbe)
-	switch act {
-	case panebind.HookDrop:
-		return act, "", HooksOrchReport{}, false
-	case panebind.HookSeedParent:
-		next = HooksOrchReport{
-			Conversation: parent, Event: "PostToolUse", At: now,
-			LoopbackAddr: prev.LoopbackAddr, PID: prev.PID,
-		}
-		if in.LoopbackAddr != "" {
-			next.LoopbackAddr = in.LoopbackAddr
-		}
-		if in.PID > 0 {
-			next.PID = in.PID
-		}
-		return act, parent, next, false
-	}
-	next = HooksOrchReport{
-		Conversation: in.Conversation, Path: in.TranscriptPath, Event: in.Event, At: now,
-		PromptDigest: in.PromptDigest,
-	}
-	if next.Conversation == prev.Conversation {
-		next.LoopbackAddr, next.PID = prev.LoopbackAddr, prev.PID
-	}
-	if in.LoopbackAddr != "" {
-		next.LoopbackAddr = in.LoopbackAddr
-	}
-	if in.PID > 0 {
-		next.PID = in.PID
-	}
-	if next.Event == "PostToolUse" && next.Conversation == prev.Conversation {
-		next.Path, next.Event, next.PromptDigest = prev.Path, prev.Event, prev.PromptDigest
-		next.InvocationSteps, next.Settled = prev.InvocationSteps, prev.Settled
-		next.ToolReports = prev.ToolReports + 1
-	} else if next.Event == "PreInvocation" {
-		next.InvocationSteps = in.InvocationSteps
-	} else if next.Conversation == prev.Conversation && next.PromptDigest != "" && next.PromptDigest == prev.PromptDigest {
-		// Stop carries no step count. Keep the current invocation's position so a later repetition of the same
-		// prompt cannot inherit this completion.
-		next.InvocationSteps, next.Settled = prev.InvocationSteps, in.Settled
-		next.ToolReports = prev.ToolReports
-	}
-	changed = prev.Conversation != next.Conversation || prev.Event != next.Event ||
-		prev.PromptDigest != next.PromptDigest || prev.InvocationSteps != next.InvocationSteps ||
-		prev.Settled != next.Settled || prev.ToolReports != next.ToolReports
-	return act, "", next, changed
-}
-
-// HooksOrchRowOfPane returns the agent row whose PaneID matches pane.
-func HooksOrchRowOfPane(m map[string]host.Agent, pane string) (host.Agent, bool) {
-	for _, a := range m {
-		if a.PaneID == pane {
-			return a, true
-		}
-	}
-	return host.Agent{}, false
 }
 
 // HooksOrchDoctorOptions is the narrow subset of doctor options the hooks check reads.

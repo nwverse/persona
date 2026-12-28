@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
@@ -446,10 +447,8 @@ func TestOrcaSendsToForegroundAgy(t *testing.T) {
 	if r := n.hookReport(paneID, "PreInvocation", agyTestID); r["ok"] != true {
 		t.Fatalf("hook report refused: %v", r)
 	}
-	n.mu.Lock() // older than agyReportGrace: only a pane listed as running agy keeps it
-	r := n.agyReports[paneID]
-	r.at = time.Now().Add(-time.Minute)
-	n.agyReports[paneID] = r
+	n.mu.Lock() // older than panes.AgyReportGrace: only a pane listed as running agy keeps it
+	seedAgyReportLocked(n, paneID, panes.NewAgyReport(agyTestID, "", "PreInvocation", time.Now().Add(-time.Minute)))
 	n.mu.Unlock()
 
 	paneRow := otherSession(host.Agent{Agent: agyAgent, PaneID: paneID})

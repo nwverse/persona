@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -62,7 +63,7 @@ func TestHerdrCoreAgyTerminal(t *testing.T) {
 	byStatus := herdrcore.Terminal{Address: "t51", Cwd: "/w", Status: &herdrcore.Status{App: "antigravity", State: "done"},
 		Foreground: &herdrcore.Foreground{Pid: 42, Name: "agy", Argv: []string{"agy"}}}
 	a := fromTerminal(byStatus)
-	if a.Agent != agyAgent || a.AgentStatus != proto.StatusDone || reportedAgyConversation(a) != agyTestID {
+	if a.Agent != agyAgent || a.AgentStatus != proto.StatusDone || panes.AgyConversation(a) != agyTestID {
 		t.Fatalf("status antigravity: %+v session %+v", a, a.AgentSession)
 	}
 	byProgram := herdrcore.Terminal{Address: "t52", Cwd: "/w", Foreground: &herdrcore.Foreground{Pid: 7, Argv: []string{"/usr/local/bin/agy"}}}

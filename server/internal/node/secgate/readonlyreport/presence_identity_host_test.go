@@ -45,12 +45,12 @@ func TestPresenceNormalizesIdentityAndWaitingRows(t *testing.T) {
 		}
 		return a.SessionID()
 	}
-	p := BuildPresence(panes, nil, map[string]host.Agent{public: agent}, nil, true).WithCodexIdentity(resolve)
+	p := resolvedBy(BuildPresence(panes, nil, map[string]host.Agent{public: agent}, nil, true), resolve)
 	if !SessionLive(public, pane, p) {
 		t.Fatal("normalized non-default Codex home identity was treated as another session")
 	}
 	other := codexAgent(pane, otherUUID)
-	if SessionLive(public, pane, BuildPresence(panes, nil, map[string]host.Agent{otherUUID: other}, nil, true).WithCodexIdentity(resolve)) {
+	if SessionLive(public, pane, resolvedBy(BuildPresence(panes, nil, map[string]host.Agent{otherUUID: other}, nil, true), resolve)) {
 		t.Fatal("true session switch kept the old grant live")
 	}
 	waiting := BuildPresence(map[string]string{pane: waitIDVal}, nil,
@@ -161,4 +161,10 @@ func TestNodeReadinessPerHostPartialSnapshot(t *testing.T) {
 	if !removed.ReadyFor(orcaPane) {
 		t.Fatal("removed host should be judged rather than left pending")
 	}
+}
+
+// resolvedBy is p with every Codex row resolved by resolve.
+func resolvedBy(p Presence, resolve func(id string, a host.Agent) string) Presence {
+	p.codexIdentity = func(id string, a host.Agent) (string, bool) { return resolve(id, a), true }
+	return p
 }

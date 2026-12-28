@@ -1087,7 +1087,7 @@ func (o agyWorkAgentStartOwner) resumeCommand(pane, resumeConv, rawCmd string) s
 		return rawCmd
 	}
 	o.n.mu.Lock()
-	o.n.removeAgyClearedLocked(pane, resumeConv)
+	o.n.panes.UnclearAgy(pane, resumeConv)
 	o.n.mu.Unlock()
 	return workAgentResume(agyAgent, rawCmd, resumeConv)
 }

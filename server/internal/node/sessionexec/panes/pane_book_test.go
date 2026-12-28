@@ -169,6 +169,6 @@ func TestPaneBookReturnsThePreviousSession(t *testing.T) {
 
 func relabelForTest(b *PaneBook, g PaneGrants, pane, id string) string {
 	prev := b.Session(pane)
-	b.CommitScan(g, ScanPlan{agents: b.agents, onList: b.onList, relabels: []CommitRelabel{{pane: pane, newID: id}}})
+	b.CommitScan(g, &HostBook{}, ScanPlan{agents: b.agents, onList: b.onList, relabels: []CommitRelabel{{pane: pane, newID: id}}})
 	return prev
 }

@@ -39,14 +39,7 @@ func (p Presence) WithHostReadiness(fn func(pane string) bool) Presence {
 	return p
 }
 
-// WithCodexIdentity supplies Node-side normalization from a host-reported
-// native Codex thread ID to the Persona public session ID.
-func (p Presence) WithCodexIdentity(fn func(id string, a host.Agent) string) Presence {
-	p.codexIdentity = func(id string, a host.Agent) (string, bool) { return fn(id, a), true }
-	return p
-}
-
-// WithCodexSessions supplies what the Codex rows were resolved to beforehand, for a sweep.
+// WithCodexSessions supplies the Persona session each Codex row was resolved to beforehand.
 func (p Presence) WithCodexSessions(resolved CodexSessions) Presence {
 	p.codexIdentity = resolved.session
 	return p

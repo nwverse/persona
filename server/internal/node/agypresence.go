@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -132,7 +133,7 @@ func agyPresenceSession(pid int) *host.AgentSession {
 	ctx, cancel := context.WithTimeout(context.Background(), panebind.ProbeTimeout)
 	defer cancel()
 	if id := agyPresenceOf(ctx, pid); id != "" {
-		return &host.AgentSession{Source: panebind.PresenceSource, Agent: agyAgent, Kind: "id", Value: id}
+		return &host.AgentSession{Source: panes.AgyPresenceSource, Agent: agyAgent, Kind: "id", Value: id}
 	}
 	return nil
 }
@@ -158,7 +159,7 @@ func agyPresenceForPane(ctx context.Context, h host.Host, pane string) *host.Age
 	if found == "" {
 		return nil
 	}
-	return &host.AgentSession{Source: panebind.PresenceSource, Agent: agyAgent, Kind: "id", Value: found}
+	return &host.AgentSession{Source: panes.AgyPresenceSource, Agent: agyAgent, Kind: "id", Value: found}
 }
 
 // agyPresenceHostSupported reports the engines whose agy panes enrichAgyPresence names from the presence lock: their
@@ -171,7 +172,7 @@ func agyPresenceHostSupported(kind string) bool {
 // herdr's antigravity_cli integration nor Persona's own agy hook has reported a conversation for the pane (e.g.
 // integration missing, agent_session replaced by custom:persona, hooks opted out, or after a node restart). Without
 // it an Orca pane's conversation stayed unknown, so a message to it met the lock with no pane and was refused (#16531).
-// Returns the pre-enrichment host-reported conversation per pane so n.agyCleared eviction still observes stale host
+// Returns the pre-enrichment host-reported conversation per pane so the scan that ends a cleared conversation still observes stale host
 // reports after AgentSession is replaced with the fresh presence lock.
 func (n *Node) enrichAgyPresence(ctx context.Context, h host.Host, agents []host.Agent) map[string]string {
 	if h == nil || !agyPresenceHostSupported(h.Kind()) || !agyPresenceScanSupported() {
@@ -183,21 +184,21 @@ func (n *Node) enrichAgyPresence(ctx context.Context, h host.Host, agents []host
 		if a.Agent != agyAgent || a.PaneID == "" {
 			continue
 		}
-		if raw := reportedAgyConversation(a); raw != "" {
+		if raw := panes.AgyConversation(a); raw != "" {
 			if rawByPane == nil {
 				rawByPane = map[string]string{}
 			}
 			rawByPane[a.PaneID] = raw
 		}
 		n.mu.Lock()
-		hasReport := n.agyHerdrReportedLocked(a) != "" || n.agyHookReportedLocked(a.PaneID) != ""
+		hasReport := n.panes.AgyReported(a) != (panes.AgyPair{})
 		n.mu.Unlock()
 		if hasReport {
 			continue
 		}
 		if sess := agyPresenceForPane(ctx, h, a.PaneID); sess != nil {
 			n.mu.Lock()
-			cleared := n.agyIsClearedLocked(a.PaneID, sess.Value)
+			cleared := n.panes.AgyCleared(a.PaneID, sess.Value)
 			n.mu.Unlock()
 			if !cleared {
 				agents[i].AgentSession = sess

@@ -69,14 +69,14 @@ func (n *Node) applyAgyTurnEvidence(s *proto.Session, conversation string, turn 
 		return
 	}
 	n.mu.Lock()
-	r := n.agyReports[s.PaneID]
+	r := n.panes.AgyReport(s.PaneID)
 	n.mu.Unlock()
 	agytranscript.ApplyTurnEvidence(s, conversation, turn, n.live.agyOff.Load(), agytranscript.TurnReport{
-		Conversation:    r.conversation,
-		Event:           r.event,
-		PromptDigest:    r.promptDigest,
-		InvocationSteps: r.invocationSteps,
-		Settled:         r.settled,
-		At:              r.at,
+		Conversation:    r.Conversation(),
+		Event:           r.Event(),
+		PromptDigest:    r.PromptDigest(),
+		InvocationSteps: r.InvocationSteps(),
+		Settled:         r.Settled(),
+		At:              r.At(),
 	})
 }

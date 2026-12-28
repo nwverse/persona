@@ -41,6 +41,10 @@ type PaneBook struct {
 	onList    map[string]bool       // parked sessions shown on Claude's agents list
 	lastPanes map[string]string     // session id → last pane it was seen in
 	aliases   map[string]Alias      // fallback row id → the session its pane turned out to run
+
+	agyReports map[string]AgyReport       // pane → what its Antigravity hook said last
+	agyBound   map[string]AgyBinding      // pane → the conversation last accepted for it
+	agyCleared map[string]map[string]bool // pane → the conversations a clear of its session left behind
 }
 
 // Start is one Codex start's hold on the pane it opens. Two starts can be in one pane, and each ends only its own.

@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -125,11 +125,11 @@ func TestRuntimeForMarksConfirmedMissingAndVetoesLocalAgyHold(t *testing.T) {
 	n.mu.Lock()
 	seedLiveAgentLocked(n, "agy-w1-p1", host.Agent{
 		Agent: agyAgent, PaneID: "w1:p1", AgentStatus: proto.StatusWorking,
-		AgentSession: &host.AgentSession{Source: panebind.PresenceSource, Agent: agyAgent, Kind: "id", Value: paneUUID},
+		AgentSession: &host.AgentSession{Source: panes.AgyPresenceSource, Agent: agyAgent, Kind: "id", Value: paneUUID},
 	})
 	seedLiveAgentLocked(n, "agy-w2-p2", host.Agent{
 		Agent: agyAgent, PaneID: "w2:p2", AgentStatus: proto.StatusWorking,
-		AgentSession: &host.AgentSession{Source: panebind.PresenceSource, Agent: agyAgent, Kind: "id", Value: paneUUID},
+		AgentSession: &host.AgentSession{Source: panes.AgyPresenceSource, Agent: agyAgent, Kind: "id", Value: paneUUID},
 	})
 	n.mu.Unlock()
 

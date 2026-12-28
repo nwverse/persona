@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -155,9 +156,7 @@ func TestAgyCompanionStopHeldPresenceStaysHard(t *testing.T) {
 // snapshot can simply lag the hook.
 func TestAgyCompanionStopFreshHookReportStaysHard(t *testing.T) {
 	n, _, _ := herdrNode(t)
-	n.agyReports = map[string]agyHookReport{
-		"w1:p9": {conversation: agyTestID, at: time.Now()},
-	}
+	seedAgyReportLocked(n, "w1:p9", panes.NewAgyReport(agyTestID, "", "", time.Now()))
 
 	_, err := request(t, n, "session.stop", map[string]any{"session_id": agyCompanionStopID})
 	if code, _ := refusalOf(t, err); code != codeAgyInTerminal {
@@ -165,7 +164,7 @@ func TestAgyCompanionStopFreshHookReportStaysHard(t *testing.T) {
 	}
 
 	// Past the grace window the stale report no longer vetoes: authoritative not_found again.
-	n.agyReports["w1:p9"] = agyHookReport{conversation: agyTestID, at: time.Now().Add(-agyReportGrace - time.Second)}
+	seedAgyReportLocked(n, "w1:p9", panes.NewAgyReport(agyTestID, "", "", time.Now().Add(-panes.AgyReportGrace-time.Second)))
 	_, err = request(t, n, "session.stop", map[string]any{"session_id": agyCompanionStopID})
 	if code, _ := refusalOf(t, err); code != codeNotFound {
 		t.Fatalf("stale hook code = %q, want %s: %v", code, codeNotFound, err)

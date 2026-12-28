@@ -147,7 +147,8 @@ func (n *Node) agyScanRoots() bool {
 			if a.Agent != agyAgent || a.PaneID == "" {
 				continue
 			}
-			herdr, hook := n.agyHerdrReportedLocked(a), n.agyHookReportedLocked(a.PaneID)
+			pair := n.panes.AgyReported(a)
+			herdr, hook := pair.Herdr(), pair.Hook()
 			if validID(herdr) {
 				reported = append(reported, agy.NewReportedPane(a.PaneID, herdr))
 			}

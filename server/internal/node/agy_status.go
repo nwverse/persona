@@ -24,8 +24,7 @@ func (n *Node) agyStatus(id string, a host.Agent, now time.Time) string {
 func (n *Node) agySelfHealBlocked(id string, a host.Agent, now time.Time) string {
 	since := n.noteBlockedAt(id, true, now)
 	n.mu.Lock()
-	report := n.agyReports[a.PaneID]
-	conversation := n.agyReportedLocked(a)
+	report, conversation := n.panes.AgyReport(a.PaneID), n.panes.AgyReported(a).Agreed()
 	n.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -33,7 +32,7 @@ func (n *Node) agySelfHealBlocked(id string, a host.Agent, now time.Time) string
 		ctx,
 		a.PaneID,
 		conversation,
-		agy.NewHookStatusReport(report.conversation, report.event, report.settled, report.invocationSteps, report.at),
+		agy.NewHookStatusReport(report.Conversation(), report.Event(), report.Settled(), report.InvocationSteps(), report.At()),
 		since,
 		func(ctx context.Context, conv string) bool {
 			return agySummaryIdle(ctx, n.agyRootKnownFor(conv), conv)
@@ -42,7 +41,7 @@ func (n *Node) agySelfHealBlocked(id string, a host.Agent, now time.Time) string
 		func() bool {
 			n.mu.Lock()
 			defer n.mu.Unlock()
-			return n.agyReports[a.PaneID] == report && n.agyReportedLocked(a) == conversation
+			return n.panes.AgyReport(a.PaneID) == report && n.panes.AgyReported(a).Agreed() == conversation
 		},
 	)
 }

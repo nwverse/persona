@@ -24,6 +24,9 @@ const (
 	StatusLive    = "live"
 	StatusPending = "pending"
 	StatusDead    = "dead"
+	// StatusUnresolved: it depends on a Codex row that was not resolved for this check, so nothing is known of the grant
+	// and nothing ended. The caller resolves the rows again and asks again.
+	StatusUnresolved = "unresolved"
 )
 
 type grant struct {
@@ -431,7 +434,7 @@ func (r *Registry) pruneLocked(p Presence) bool {
 // Check looks up token and verifies its bound session against p. A dead or
 // expired grant is revoked; an unbound grant is live for discovery and waits
 // on ready for calls; a pending registry (state still loading or no host
-// snapshot yet) is not revoked.
+// snapshot yet) and an unresolved row do not revoke.
 func (r *Registry) Check(token string, p Presence) (GrantView, string) {
 	if r == nil {
 		return GrantView{}, StatusMissing
@@ -455,7 +458,11 @@ func (r *Registry) Check(token string, p Presence) (GrantView, string) {
 	if !p.ReadyFor(g.pane) {
 		return view, StatusPending
 	}
-	if live, _ := r.grantLive(g, p, now); !live {
+	live, known := r.grantLive(g, p, now)
+	if !known {
+		return view, StatusUnresolved
+	}
+	if !live {
 		r.revokeLocked(token)
 		r.persistLocked()
 		return view, StatusDead

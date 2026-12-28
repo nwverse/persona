@@ -987,7 +987,7 @@ func (a *planHostAdapter) AgyPresence(dir, conversation string) (gone, held bool
 	}
 	root.Close()
 	a.n.mu.Lock()
-	claimed := a.n.agyConversationClaimedElsewhereLocked("", conversation)
+	claimed := a.n.panes.AgyClaimedElsewhere(&a.n.hostBook, "", conversation)
 	a.n.mu.Unlock()
 	return false, claimed || agyPresenceHeld(dir, conversation)
 }

@@ -29,9 +29,6 @@ const (
 	LockUnprobed                  // Windows sees the file but relies on the process table
 )
 
-// PresenceSource is the herdr-core agy-presence session source name.
-const PresenceSource = "herdr-core:agy-presence"
-
 // PresenceActiveWindow is how long a recent transcript write by another
 // process treats a presence-file conversation as open when the probe cannot
 // determine the lock state.

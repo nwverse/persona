@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -628,6 +629,14 @@ func TestAttachReplacementPreservesSessionOwnership(t *testing.T) {
 	}
 	if old.setAgents(scan); !next.readonlyReports.Has(tok) {
 		t.Fatal("a late scan of the replaced connection ended its successor's grant")
+	}
+	old.mu.Lock() // a Codex of the user's that the late scan finds gone
+	w := panes.NewWait(codexWaitID(), "w1:p2", "/", time.Now(), true, "")
+	old.panes.AddManualWait(w)
+	attached := old.panes.Promote(old.scanGrantsLocked(), w, sidA, "", time.Now())
+	old.mu.Unlock()
+	if old.setAgents(scan); !attached || !next.readonlyReports.Has(tok) {
+		t.Fatalf("attached %v: a late scan that ended a manual thread ended its successor's grant", attached)
 	}
 	if err := next.execution().Deliveries().Once("accepted", func() error { t.Fatal("resent accepted input"); return nil }); err != nil {
 		t.Fatal(err)

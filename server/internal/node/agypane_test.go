@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -1174,7 +1175,7 @@ func TestAgySubagentColdBindResolvesParent(t *testing.T) {
 	agyTestFile(t, root, cycleA, fmt.Sprintf(`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"[Message] sender=%s"}`+"\n", cycleB))
 	agyTestFile(t, root, cycleB, fmt.Sprintf(`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"[Message] sender=%s"}`+"\n", cycleA))
 
-	resetBound := func() { n.mu.Lock(); delete(n.agyBound, agyTestPane); n.mu.Unlock() }
+	resetBound := func() { n.mu.Lock(); n.panes.LookAgy(&n.hostBook, "", agyTestPane); n.mu.Unlock() }
 	for _, id := range []string{childID, grandchildID} {
 		resetBound()
 		seedAgents(t, n, f, agyTestAgent(agyTestPane, home, id))
@@ -1643,7 +1644,7 @@ func TestAgySubagentHookAndHerdrDisagreementKeepsPaneBound(t *testing.T) {
 	}
 	setHook := func(conv, ev string) {
 		n.mu.Lock()
-		n.agyReports[agyTestPane] = agyHookReport{conversation: conv, event: ev, at: time.Now()}
+		seedAgyReportLocked(n, agyTestPane, panes.NewAgyReport(conv, "", ev, time.Now()))
 		n.mu.Unlock()
 	}
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, parentID))
@@ -1668,7 +1669,7 @@ func TestAgySubagentHookAndHerdrDisagreementKeepsPaneBound(t *testing.T) {
 		t.Fatalf("herdr=subA, hook=subB failed: spans=%+v", hub.spans())
 	}
 	n.mu.Lock()
-	delete(n.agyBound, agyTestPane)
+	n.panes.LookAgy(&n.hostBook, "", agyTestPane) // no row speaks for the pane: its binding ends
 	n.mu.Unlock()
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, subA), agyTestAgent("w1:p2", home, parentID))
 	if got := n.agyConversation(agyTestRow, agyTestPane); got != "" {
@@ -1680,7 +1681,7 @@ func TestAgySubagentHookAndHerdrDisagreementKeepsPaneBound(t *testing.T) {
 		t.Fatalf("genuine disagreement = %q, want empty", got)
 	}
 	n.mu.Lock()
-	n.addAgyClearedLocked(agyTestPane, clearedOld)
+	seedAgyClearedLocked(n, agyTestPane, clearedOld)
 	n.mu.Unlock()
 	setHook(freshParent, "PreInvocation")
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, clearedSub))

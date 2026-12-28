@@ -100,11 +100,13 @@ type ScanPlan struct {
 	relabels        []CommitRelabel
 	aliases         []CommitAlias
 	dropManualPanes []string
+	agy             AgyScan
 }
 
-// NewScanPlan starts a commit that replaces the active rows and agents-list markers whole.
-func NewScanPlan(agents map[string]host.Agent, onList map[string]bool) ScanPlan {
-	return ScanPlan{agents: agents, onList: onList}
+// NewScanPlan starts a commit that replaces the active rows and agents-list markers whole, and ends what agy and the rows
+// do not bear out of the Antigravity panes.
+func NewScanPlan(agents map[string]host.Agent, onList map[string]bool, agy AgyScan) ScanPlan {
+	return ScanPlan{agents: agents, onList: onList, agy: agy}
 }
 
 // WithRelabel adds a binding rename to the plan.
@@ -126,8 +128,10 @@ func (p ScanPlan) WithDropManual(pane string) ScanPlan {
 }
 
 // CommitScan applies the scan's identity changes and replaces the active rows in one critical section: binding
-// renames, alias registration and cleanup, stale manual rows, the active rows, the agents-list markers and last panes.
-func (b *PaneBook) CommitScan(grants PaneGrants, plan ScanPlan) {
+// renames, alias registration and cleanup, stale manual rows, the Antigravity panes, the active rows, the agents-list
+// markers and last panes.
+func (b *PaneBook) CommitScan(grants PaneGrants, hosts *HostBook, plan ScanPlan) {
+	b.sweepAgy(hosts, plan.agents, plan.agy)
 	for _, r := range plan.relabels {
 		b.set(r.pane, r.newID)
 	}
@@ -203,11 +207,12 @@ func (b *PaneBook) RemoveKindAgents(kinds []string) {
 	}
 }
 
-// ClearRows resets the active rows, list markers and last panes on a whole-engine switch.
+// ClearRows resets the active rows, list markers, last panes and the Antigravity state on a whole-engine switch.
 func (b *PaneBook) ClearRows() {
 	b.agents = map[string]host.Agent{}
 	b.onList = nil
 	b.lastPanes = nil
+	b.agyReports, b.agyBound, b.agyCleared = nil, nil, nil
 }
 
 // RemoveAgentIfPane deletes session's row only while it is bound to pane, and reports whether it did. It touches only

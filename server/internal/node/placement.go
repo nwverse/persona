@@ -867,7 +867,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 	}
 	// A pane first listed by its fallback id (omp-w1-p2), then by its session: a client holding the fallback row keeps
 	// working (pifamily.go).
-	plan := panes.NewScanPlan(m, onList)
+	plan := panes.NewScanPlan(m, onList, n.agyScanLocked(m, heard))
 	for id, a := range m {
 		if a.PaneID == "" {
 			continue
@@ -935,56 +935,6 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			plan = plan.WithDropManual(pane)
 		}
 	}
-	for pane := range n.agyBound {
-		a, ok := m[otherSession(host.Agent{Agent: agyAgent, PaneID: pane})]
-		if !ok || a.Agent != agyAgent || a.PaneID != pane {
-			delete(n.agyBound, pane)
-		}
-	}
-	for pane, r := range n.agyReports { // a pane whose agent is gone, or that no engine lists any more
-		row, listed := agyRowOfPane(m, pane)
-		if listed && row.Agent != agyAgent || !listed && time.Since(r.at) > agyReportGrace {
-			delete(n.agyReports, pane)
-		}
-	}
-	for pane, cleared := range n.agyCleared {
-		if len(cleared) == 0 {
-			delete(n.agyCleared, pane)
-			continue
-		}
-		kind := host.ParsePane(pane).Kind
-		if heard != nil && !heard[kind] {
-			continue
-		}
-		row, listed := agyRowOfPane(m, pane)
-		switch {
-		case listed && row.Agent != agyAgent:
-			delete(n.agyCleared, pane)
-		case listed && row.Agent == agyAgent:
-			if b := n.agyBound[pane]; b.conversation != "" && !cleared[b.conversation] {
-				for old := range cleared {
-					if reportedAgyConversation(row) != old && !n.agyPaneHasRawLocked(pane, old) {
-						delete(cleared, old)
-					}
-				}
-				if len(cleared) == 0 {
-					delete(n.agyCleared, pane)
-				}
-			}
-		case !listed:
-			if n.restarting(otherSession(host.Agent{Agent: agyAgent, PaneID: pane})) {
-				continue
-			}
-			for old := range cleared {
-				if !n.agyPaneHasRawLocked(pane, old) {
-					delete(cleared, old)
-				}
-			}
-			if len(cleared) == 0 {
-				delete(n.agyCleared, pane)
-			}
-		}
-	}
 	// herdr's omp integration reports the session file: what resuming a stopped one needs (ompresume.go).
 	if n.ompFiles == nil {
 		n.ompFiles = map[string]string{}
@@ -1011,9 +961,24 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			}
 		}
 	}
-	n.panes.CommitScan(n.paneGrantsLocked(), plan)
+	n.panes.CommitScan(n.scanGrantsLocked(), &n.hostBook, plan)
 	n.revokeExitedReadonlyReportsLocked(resolved)
 	return true, false
+}
+
+// agyScanLocked is what the scan that found m knows of its Antigravity panes besides the rows. heard is as setAgentsAt
+// has it.
+func (n *Node) agyScanLocked(m map[string]host.Agent, heard map[string]bool) panes.AgyScan {
+	own, restarting := map[string]bool{}, map[string]bool{}
+	for id, a := range m {
+		if a.Agent == agyAgent && id == otherSession(a) {
+			own[a.PaneID] = true
+		}
+	}
+	for pane := range n.panes.AgyClearedPanes() {
+		restarting[pane] = n.restarting(otherSession(host.Agent{Agent: agyAgent, PaneID: pane}))
+	}
+	return panes.NewAgyScan(own, heard, restarting, time.Now())
 }
 
 // liveTaken: a running agent already has session id in m. An offline one (a parked botmux session) gives way to the

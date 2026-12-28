@@ -330,12 +330,7 @@ func (n *Node) detachHostViews(kinds []string) map[string]*termStream {
 			delete(n.terms, id)
 		}
 	}
-	for pane := range n.agyCleared {
-		if gone(pane) {
-			delete(n.agyCleared, pane)
-		}
-	}
-	n.panes.RemoveKindAgents(kinds)
+	n.panes.RemoveHostPanes(kinds)
 	n.revokeExitedReadonlyReportsLocked(resolved)
 	return terms
 }
@@ -398,7 +393,7 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	n.panePIDs = map[string]panePID{}
 	n.codexPanePIDs, n.lastList = nil, ""
 	n.revokeExitedReadonlyReportsLocked(readonlyreport.CodexSessions{}) // no row is left to resolve
-	n.processSessions, n.agyBound, n.agyReports, n.agyCleared = nil, nil, nil, nil
+	n.processSessions = nil
 	n.sessionProbeList, n.sessionProbeAt = nil, time.Time{}
 	terms := n.terms
 	n.terms = nil

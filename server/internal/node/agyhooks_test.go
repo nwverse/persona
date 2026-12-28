@@ -47,6 +47,12 @@ func agyNode(t *testing.T, rows map[string][]host.Agent) *Node {
 	return n
 }
 
+// agyReportedIn is the one conversation the pane of row id is reported in, "" when that is contested.
+func agyReportedIn(n *Node, id, pane string) string {
+	pair, _ := n.panes.AgyReportsOf(&n.hostBook, id, pane)
+	return pair.Agreed()
+}
+
 func TestAgyHookReportBindsEveryEngine(t *testing.T) {
 	panes := []struct{ kind, pane string }{
 		{host.Herdr, "w1:p1"},
@@ -58,13 +64,13 @@ func TestAgyHookReportBindsEveryEngine(t *testing.T) {
 		row := agyRow(p.pane, "")
 		n := agyNode(t, map[string][]host.Agent{p.kind: {row}})
 		id := otherSession(row)
-		if got := n.rawAgyConversationLocked(id, p.pane); got != "" {
+		if got := agyReportedIn(n, id, p.pane); got != "" {
 			t.Fatalf("%s: conversation before any report: %q", p.pane, got)
 		}
 		if r := n.hookReport(p.pane, "PreInvocation", hookConvA); r["ok"] != true {
 			t.Fatalf("%s: report refused", p.pane)
 		}
-		if got := n.rawAgyConversationLocked(id, p.pane); got != hookConvA {
+		if got := agyReportedIn(n, id, p.pane); got != hookConvA {
 			t.Errorf("%s: conversation = %q", p.pane, got)
 		}
 	}
@@ -76,15 +82,15 @@ func TestAgyHookReportConflicts(t *testing.T) {
 	n.hookReport("w1:p1", "PreInvocation", hookConvA)
 	n.hookReport("w1:p2", "PreInvocation", hookConvA)
 	for _, row := range []host.Agent{a, b} {
-		if got := n.rawAgyConversationLocked(otherSession(row), row.PaneID); got != "" {
+		if got := agyReportedIn(n, otherSession(row), row.PaneID); got != "" {
 			t.Errorf("two panes in one conversation: %s reads %q", row.PaneID, got)
 		}
 	}
 	n.hookReport("w1:p2", "PreInvocation", hookConvB) // the second pane moves on: the first is alone again
-	if got := n.rawAgyConversationLocked(otherSession(a), "w1:p1"); got != hookConvA {
+	if got := agyReportedIn(n, otherSession(a), "w1:p1"); got != hookConvA {
 		t.Errorf("after the other pane moved: %q", got)
 	}
-	if !n.agyConversationClaimedElsewhereLocked("w1:p1", hookConvB) {
+	if !n.panes.AgyClaimedElsewhere(&n.hostBook, "w1:p1", hookConvB) {
 		t.Error("the conversation of pane 2 is not claimed against pane 1")
 	}
 }
@@ -93,15 +99,15 @@ func TestAgyHookAndHerdrReportsMustAgree(t *testing.T) {
 	row := agyRow("w1:p1", hookConvA)
 	n := agyNode(t, map[string][]host.Agent{host.Herdr: {row}})
 	id := otherSession(row)
-	if got := n.rawAgyConversationLocked(id, "w1:p1"); got != hookConvA {
+	if got := agyReportedIn(n, id, "w1:p1"); got != hookConvA {
 		t.Fatalf("herdr alone: %q", got)
 	}
 	n.hookReport("w1:p1", "PreInvocation", hookConvA)
-	if got := n.rawAgyConversationLocked(id, "w1:p1"); got != hookConvA {
+	if got := agyReportedIn(n, id, "w1:p1"); got != hookConvA {
 		t.Errorf("both agree: %q", got)
 	}
 	n.hookReport("w1:p1", "PreInvocation", hookConvB)
-	if got := n.rawAgyConversationLocked(id, "w1:p1"); got != "" {
+	if got := agyReportedIn(n, id, "w1:p1"); got != "" {
 		t.Errorf("both disagree: %q", got)
 	}
 }
@@ -113,12 +119,12 @@ func TestAgyConflictingPaneStillBlocksOtherClaims(t *testing.T) {
 	n := agyNode(t, map[string][]host.Agent{host.Herdr: {a, b, c}})
 	n.hookReport(b.PaneID, "PreInvocation", hookConvB)
 	for _, row := range []host.Agent{a, b, c} {
-		if got := n.rawAgyConversationLocked(otherSession(row), row.PaneID); got != "" {
+		if got := agyReportedIn(n, otherSession(row), row.PaneID); got != "" {
 			t.Errorf("pane %s read a contested conversation", row.PaneID)
 		}
 	}
 	n.hookReport(b.PaneID, "PreInvocation", hookConvA)
-	if got := n.rawAgyConversationLocked(otherSession(c), c.PaneID); got != hookConvB {
+	if got := agyReportedIn(n, otherSession(c), c.PaneID); got != hookConvB {
 		t.Error("the unique report should read again")
 	}
 }
@@ -380,31 +386,25 @@ func TestAgyHooksStableBinary(t *testing.T) {
 func TestAgyPostToolUsePreservesLifecycle(t *testing.T) {
 	n := agyNode(t, nil)
 	for _, event := range []string{"PreInvocation", "Stop"} {
-		prev := agyHookReport{conversation: hookConvA, path: filepath.Join(n.agyDataRoot(), "original"), event: event, promptDigest: "turn", invocationSteps: 7, settled: event == "Stop"}
-		n.agyReports = map[string]agyHookReport{"w1:p1": prev}
+		settled := event == "Stop"
+		seedAgyReportLocked(n, "w1:p1", panes.NewAgyReport(hookConvB, "", "", time.Time{})) // another conversation: nothing carries over
+		seedAgyReportLocked(n, "w1:p1", panes.NewAgyReport(hookConvA, "original", "PreInvocation", time.Time{}).WithTurn("turn", 7, false))
+		seedAgyReportLocked(n, "w1:p1", panes.NewAgyReport(hookConvA, "original", event, time.Time{}).WithTurn("turn", 7, settled))
 		in, _ := json.Marshal(nodeclient.AgyReport{Event: "PostToolUse", Conversation: hookConvA, TranscriptPath: filepath.Join(n.agyDataRoot(), "tool"), PromptDigest: "tool", InvocationSteps: 99,
-			Settled: !prev.settled, LoopbackAddr: "127.0.0.1:12345", PID: 42})
+			Settled: !settled, LoopbackAddr: "127.0.0.1:12345", PID: 42})
 		n.agyHookKind(sockRequest{Pane: "w1:p1", Input: in})
-		got := n.agyReports["w1:p1"]
-		if !got.at.After(prev.at) || got.loopbackAddr != "127.0.0.1:12345" || got.pid != 42 {
+		n.hookReport("w1:p1", "PostToolUse", hookConvA) // says no endpoint: the one before stays
+		got := n.panes.AgyReport("w1:p1")
+		if addr, pid := got.Process(); got.At().IsZero() || addr != "127.0.0.1:12345" || pid != 42 {
 			t.Fatalf("tool observation metadata: %+v", got)
 		}
-		// Each landed step bumps toolReports, so the list follows it (#26900); the lifecycle fields stay.
-		if got.toolReports != prev.toolReports+1 {
-			t.Fatalf("tool reports %d, want %d", got.toolReports, prev.toolReports+1)
-		}
-		got.toolReports = prev.toolReports
-		n.hookReport("w1:p1", "PostToolUse", hookConvA)
-		if later := n.agyReports["w1:p1"]; later.loopbackAddr != got.loopbackAddr || later.pid != got.pid {
-			t.Fatalf("tool observation lost endpoint metadata: %+v", later)
-		}
-		got.at, got.loopbackAddr, got.pid = prev.at, prev.loopbackAddr, prev.pid
-		if got != prev {
+		if got.Event() != event || got.PromptDigest() != "turn" || got.InvocationSteps() != 7 || got.Settled() != settled {
 			t.Fatalf("tool observation erased %s lifecycle: %+v", event, got)
 		}
 	}
 	n.hookReport("w1:p1", "PostToolUse", hookConvB)
-	if got := n.agyReports["w1:p1"]; got.event != "PostToolUse" || got.promptDigest != "" || got.invocationSteps != 0 || got.settled || got.loopbackAddr != "" || got.pid != 0 {
+	got := n.panes.AgyReport("w1:p1")
+	if addr, pid := got.Process(); got.Event() != "PostToolUse" || got.PromptDigest() != "" || got.InvocationSteps() != 0 || got.Settled() || addr != "" || pid != 0 {
 		t.Fatalf("new conversation inherited lifecycle or endpoint metadata: %+v", got)
 	}
 }
@@ -628,9 +628,9 @@ func TestAgyHookOverTheSocket(t *testing.T) {
 			return env[k]
 		})
 		n.mu.Lock()
-		report := n.agyReports[row.PaneID]
+		report := n.panes.AgyReport(row.PaneID)
 		n.mu.Unlock()
-		if report.event != "SessionStart" || report.loopbackAddr != "[::1]:12345" || report.pid != os.Getppid() {
+		if addr, pid := report.Process(); report.Event() != "SessionStart" || addr != "[::1]:12345" || pid != os.Getppid() {
 			t.Fatalf("%s metadata: %+v", event, report)
 		}
 		delete(env, "ANTIGRAVITY_LS_ADDRESS") // later hooks preserve SessionStart's endpoint
@@ -643,31 +643,31 @@ func TestAgyHookSubagentPreservesParentReport(t *testing.T) {
 	root := n.agyDataRoot()
 	agyTestFile(t, root, parentID, `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Main"}`+"\n")
 	agyTestFile(t, root, subA, `{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"[Message] sender=`+parentID+`"}`+"\n")
-	send := func(rep nodeclient.AgyReport) agyHookReport {
+	send := func(rep nodeclient.AgyReport) panes.AgyReport {
 		in, _ := json.Marshal(rep)
 		if r := n.agyHookKind(sockRequest{Pane: "w1:p1", Input: in}); r["ok"] != true {
 			t.Fatalf("hook %s refused: %+v", rep.Event, r)
 		}
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		return n.agyReports["w1:p1"]
+		return n.panes.AgyReport("w1:p1")
 	}
-	clearReport := func() { n.mu.Lock(); delete(n.agyReports, "w1:p1"); n.mu.Unlock() }
+	clearReport := func() { n.panes.UnclearAgy("w1:p1", n.panes.ClearAgyPane(&panes.HostBook{}, "w1:p1")...) }
 	send(nodeclient.AgyReport{Event: "PreInvocation", Conversation: parentID, PromptDigest: "d-main", InvocationSteps: 12, LoopbackAddr: "127.0.0.1:43210", PID: 1001})
 	for _, ev := range []string{"PreInvocation", "PostToolUse", "Stop"} {
 		got := send(nodeclient.AgyReport{Event: ev, Conversation: subA, PromptDigest: "d-sub", Settled: true, LoopbackAddr: "127.0.0.1:54321", PID: 2002})
-		if got.conversation != parentID || got.event != "PreInvocation" || got.promptDigest != "d-main" || got.invocationSteps != 12 || got.settled || got.pid != 1001 {
+		if _, pid := got.Process(); got.Conversation() != parentID || got.Event() != "PreInvocation" || got.PromptDigest() != "d-main" || got.InvocationSteps() != 12 || got.Settled() || pid != 1001 {
 			t.Fatalf("subagent %s clobbered parent report: %+v", ev, got)
 		}
 	}
 	clearReport()
-	if seeded := send(nodeclient.AgyReport{Event: "Stop", Conversation: subA, PromptDigest: "d-sub", Settled: true}); seeded.conversation != parentID || seeded.event != "PostToolUse" || seeded.settled || seeded.promptDigest != "" {
+	if seeded := send(nodeclient.AgyReport{Event: "Stop", Conversation: subA, PromptDigest: "d-sub", Settled: true}); seeded.Conversation() != parentID || seeded.Event() != "PostToolUse" || seeded.Settled() || seeded.PromptDigest() != "" {
 		t.Fatalf("cold subagent seed = %+v", seeded)
 	}
 	clearReport()
 	n.hookReport("w1:p1", "PreInvocation", subB)
 	agyTestFile(t, root, subB, `{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"[Message] sender=`+parentID+`"}`+"\n")
-	if upgraded := send(nodeclient.AgyReport{Event: "PostToolUse", Conversation: subB}); upgraded.conversation != parentID || upgraded.settled {
+	if upgraded := send(nodeclient.AgyReport{Event: "PostToolUse", Conversation: subB}); upgraded.Conversation() != parentID || upgraded.Settled() {
 		t.Fatalf("launch-race subB did not upgrade: %+v", upgraded)
 	}
 }

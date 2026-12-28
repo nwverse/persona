@@ -37,6 +37,15 @@ type paneGrants func() *readonlyreport.Registry
 
 func (n *Node) paneGrantsLocked() paneGrants { return n.readonlyRegistryLocked }
 
+// scanGrantsLocked is paneGrantsLocked for a scan, whose view is old once the connection has ended: its successor shares
+// the grants (carry.go), so a late scan ends none.
+func (n *Node) scanGrantsLocked() paneGrants {
+	if n.serveCtx != nil && n.serveCtx.Err() != nil {
+		return func() *readonlyreport.Registry { return nil }
+	}
+	return n.readonlyRegistryLocked
+}
+
 func (g paneGrants) Bind(token, pane, session string, waiting bool) bool {
 	return g().Bind(token, pane, session, waiting)
 }
@@ -64,7 +73,7 @@ func (n *Node) codexSessionOf(id string, a host.Agent) string {
 	return readonlyreport.ResolveCodexSession(id, a, func(pub, raw string) bool { src, ok := n.codexSource(pub); return ok && src.thread == raw }, n.codexPublicForPane)
 }
 
-// resolveCodexRows resolves the rows a sweep is about to judge grants by, before the sweep's caller takes n.mu. rows nil
+// resolveCodexRows resolves the rows a sweep or a check is about to judge grants by, before its caller takes n.mu. rows nil
 // is the live ones.
 func (n *Node) resolveCodexRows(rows map[string]host.Agent) readonlyreport.CodexSessions {
 	n.mu.Lock()
@@ -128,6 +137,25 @@ func (n *Node) revokeExitedReadonlyReportsLocked(resolved readonlyreport.CodexSe
 	}
 }
 
+// checkReadonlyGrant looks token up for an RPC of kind. A Codex row that changed after it was resolved says nothing of the
+// grant, so the rows are resolved again, until the check meets the rows it was given.
+func (n *Node) checkReadonlyGrant(token, kind string) (view readonlyreport.GrantView, status, refusal string) {
+	for {
+		resolved := n.resolveCodexRows(nil)
+		n.mu.Lock()
+		reg := n.readonlyReports
+		if reg == nil {
+			n.mu.Unlock()
+			return readonlyreport.GrantView{}, readonlyreport.StatusMissing, "invalid read-only report grant"
+		}
+		view, status, refusal = reg.Access(token, n.readonlyPresenceLocked().WithCodexSessions(resolved), kind)
+		n.mu.Unlock()
+		if status != readonlyreport.StatusUnresolved {
+			return view, status, refusal
+		}
+	}
+}
+
 func (n *Node) readonlyReportSocketRPC(ctx context.Context, req sockRequest, peerPID int) any {
 	n.mu.Lock()
 	reg, bin := n.readonlyReports, n.bin
@@ -142,14 +170,7 @@ func (n *Node) readonlyReportRPC(ctx context.Context, req sockRequest) any {
 	return readonlyreport.HandleRPC(ctx,
 		readonlyreport.NewRPCRequest(req.Kind, req.Name, req.ReadonlyReportToken, req.Args, req.Input, req.Guest, req.OpID),
 		readonlyreport.NewHost(
-			func(token, kind string) (readonlyreport.GrantView, string, string) {
-				n.mu.Lock()
-				defer n.mu.Unlock()
-				if n.readonlyReports == nil {
-					return readonlyreport.GrantView{}, readonlyreport.StatusMissing, "invalid read-only report grant"
-				}
-				return n.readonlyReports.Access(token, n.readonlyPresenceLocked().WithCodexIdentity(n.codexSessionOf), kind)
-			},
+			n.checkReadonlyGrant,
 			func(token string) { n.readonlyRegistry().MarkVerified(token) },
 			func(ctx context.Context, input json.RawMessage, session string, guest bool) (assistantwire.MCPToolsReply, error) {
 				params := localext.Query(input, session, false, guest)

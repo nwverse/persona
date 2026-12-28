@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
@@ -21,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -475,22 +477,22 @@ func (n *Node) agyHasRawPaneAttribution(conversation string) bool {
 		if a.PaneID == "" {
 			continue
 		}
-		if n.agyHerdrReportedLocked(a) == conversation || n.agyHookReportedLocked(a.PaneID) == conversation {
+		if n.panes.AgyReported(a).Names(conversation) {
 			return true
 		}
-		if b := n.agyBound[a.PaneID]; b.verified && b.conversation == conversation && !n.agyIsClearedLocked(a.PaneID, conversation) {
+		if b := n.panes.AgyBound(a.PaneID); b.Verified() && b.Conversation() == conversation && !n.panes.AgyCleared(a.PaneID, conversation) {
 			return true
 		}
 	}
 	for _, agents := range n.hostBook.AllAgents() {
 		for _, a := range agents {
-			if a.PaneID != "" && n.agyHerdrReportedLocked(a) == conversation {
+			if a.PaneID != "" && n.panes.AgyReported(a).Herdr() == conversation {
 				return true
 			}
 		}
 	}
-	for pane, rep := range n.agyReports {
-		if n.agyHookReportedLocked(pane) == conversation && time.Since(rep.at) <= agyReportGrace {
+	for pane, rep := range n.panes.AgyReports() {
+		if n.panes.AgyReported(host.Agent{PaneID: pane}).Hook() == conversation && time.Since(rep.At()) <= panes.AgyReportGrace {
 			return true
 		}
 	}

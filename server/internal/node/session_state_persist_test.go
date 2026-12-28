@@ -531,11 +531,8 @@ func TestStartWritesFollowTheScan(t *testing.T) {
 			n.mu.Lock()
 			defer n.mu.Unlock()
 			left := n.panes.Session(pane)
-			plan := panes.NewScanPlan(
-				map[string]host.Agent{real: {PaneID: pane}},
-				map[string]bool{},
-			).WithRelabel(pane, real).WithAlias(fallback, panes.NewAlias(real, pane))
-			n.panes.CommitScan(nil, plan)
+			plan := seedPlanLocked(n, map[string]host.Agent{real: {PaneID: pane}}, map[string]bool{}).WithRelabel(pane, real).WithAlias(fallback, panes.NewAlias(real, pane))
+			n.panes.CommitScan(nil, &n.hostBook, plan)
 			var found *sessionState
 			if st, ok := n.state.get(fallback); ok {
 				found = &st

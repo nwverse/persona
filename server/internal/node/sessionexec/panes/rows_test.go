@@ -28,7 +28,7 @@ func TestCommitScanRenameDoesNotRevokeGrant(t *testing.T) {
 	g := &rowGrants{}
 	b.Bind(g, "p1", "old")
 	g.revoked = nil
-	b.CommitScan(g, ScanPlan{
+	b.CommitScan(g, &HostBook{}, ScanPlan{
 		agents:   map[string]host.Agent{"new": agentRow("p1", "new")},
 		onList:   map[string]bool{},
 		relabels: []CommitRelabel{{pane: "p1", newID: "new"}},
@@ -49,7 +49,7 @@ func TestCommitScanReplacesListTableWithoutMutatingOldMap(t *testing.T) {
 	var b PaneBook
 	held := map[string]bool{"old": true}
 	b.onList = held
-	b.CommitScan(&rowGrants{}, ScanPlan{
+	b.CommitScan(&rowGrants{}, &HostBook{}, ScanPlan{
 		agents: map[string]host.Agent{"new": agentRow("p1", "new")},
 		onList: map[string]bool{"new": true},
 	})

@@ -370,18 +370,33 @@ func TestPanesListSaysWhatEachHostCanDo(t *testing.T) {
 	}
 }
 
+// seedPlanLocked is the plan of a scan no host has answered: what was cleared in an Antigravity pane stays.
+func seedPlanLocked(n *Node, agents map[string]host.Agent, onList map[string]bool) panes.ScanPlan {
+	return panes.NewScanPlan(agents, onList, n.agyScanLocked(agents, map[string]bool{}))
+}
+
+// seedAgyReportLocked has the hook of pane report r, whatever it said before.
+func seedAgyReportLocked(n *Node, pane string, r panes.AgyReport) {
+	n.panes.NoteAgyReport(pane, panes.NewAgyJudged(n.panes.AgyReport(pane).Conversation(), n.panes.AgyClearedSet(pane)), r)
+}
+
+// seedAgyClearedLocked leaves conversation behind in pane, as a clear does; what the hook said before goes with it.
+func seedAgyClearedLocked(n *Node, pane, conversation string) {
+	n.panes.ClearAgyPane(&panes.HostBook{}, pane, conversation)
+}
+
 func seedLiveAgentsLocked(n *Node, agents map[string]host.Agent) {
-	n.panes.CommitScan(n.paneGrantsLocked(), panes.NewScanPlan(agents, n.panes.OnAgentsListSnapshot()))
+	n.panes.CommitScan(n.paneGrantsLocked(), &n.hostBook, seedPlanLocked(n, agents, n.panes.OnAgentsListSnapshot()))
 }
 func seedLiveAgentLocked(n *Node, id string, a host.Agent) {
 	rows := n.panes.AgentsSnapshot()
 	rows[id] = a
-	n.panes.CommitScan(n.paneGrantsLocked(), panes.NewScanPlan(rows, n.panes.OnAgentsListSnapshot()))
+	n.panes.CommitScan(n.paneGrantsLocked(), &n.hostBook, seedPlanLocked(n, rows, n.panes.OnAgentsListSnapshot()))
 }
 func deleteLiveAgentLocked(n *Node, id string) {
 	rows := n.panes.AgentsSnapshot()
 	delete(rows, id)
-	n.panes.CommitScan(n.paneGrantsLocked(), panes.NewScanPlan(rows, n.panes.OnAgentsListSnapshot()))
+	n.panes.CommitScan(n.paneGrantsLocked(), &n.hostBook, seedPlanLocked(n, rows, n.panes.OnAgentsListSnapshot()))
 }
 func setAgentsListMarkerLocked(n *Node, id string, on bool) {
 	m := n.panes.OnAgentsListSnapshot()
@@ -393,19 +408,19 @@ func setAgentsListMarkerLocked(n *Node, id string, on bool) {
 	} else {
 		delete(m, id)
 	}
-	n.panes.CommitScan(n.paneGrantsLocked(), panes.NewScanPlan(n.panes.AgentsSnapshot(), m))
+	n.panes.CommitScan(n.paneGrantsLocked(), &n.hostBook, seedPlanLocked(n, n.panes.AgentsSnapshot(), m))
 }
 
 // relabelPaneLocked simulates a scan binding rename through the commit; the caller holds n.mu.
 func relabelPaneLocked(n *Node, pane, id string) string {
 	prev := n.panes.Session(pane)
-	plan := panes.NewScanPlan(n.panes.AgentsSnapshot(), n.panes.OnAgentsListSnapshot()).WithRelabel(pane, id)
-	n.panes.CommitScan(n.paneGrantsLocked(), plan)
+	plan := seedPlanLocked(n, n.panes.AgentsSnapshot(), n.panes.OnAgentsListSnapshot()).WithRelabel(pane, id)
+	n.panes.CommitScan(n.paneGrantsLocked(), &n.hostBook, plan)
 	return prev
 }
 
 func seedOnAgentsListLocked(n *Node, markers map[string]bool) {
-	n.panes.CommitScan(n.paneGrantsLocked(), panes.NewScanPlan(n.panes.AgentsSnapshot(), maps.Clone(markers)))
+	n.panes.CommitScan(n.paneGrantsLocked(), &n.hostBook, seedPlanLocked(n, n.panes.AgentsSnapshot(), maps.Clone(markers)))
 }
 
 func seedAliasLocked(n *Node, old, id, pane string) {
