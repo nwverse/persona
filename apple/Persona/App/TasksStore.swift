@@ -505,7 +505,8 @@ final class TasksStore {
         feedGroups[conversation] = group
         ChatTimelineU7Store.shared.applyBranchRewind(
             conversation: conversation, items: items, cards: feeds[conversation] ?? [],
-            toTurn: evidence?.toTurn ?? toTurn, hasMore: hasMore, evidence: evidence
+            toTurn: evidence?.toTurn ?? toTurn, hasMore: hasMore,
+            liveCardIDs: liveOnlyFeedCardIDs[conversation] ?? [], evidence: evidence
         )
         loading[conversation]?.cancel()
         loading[conversation] = nil
@@ -647,9 +648,14 @@ final class TasksStore {
         // An authoritative push or write receipt wins over a snapshot already in flight, including a no-op Undo.
         if item.kind == .message { messageWrites[item.id, default: 0] &+= 1 }
         if !awaitingFeedFloor.contains(item.conversation) {
-            if item.at > (feedFloors[item.conversation] ?? .distantPast) {
-                let survivesFence = !item.hasCausalFields
-                    || ChatTimelineU7Store.shared.cardSurvivesClearFence(item.conversation, item)
+            let survivesFence = !item.hasCausalFields
+                || ChatTimelineU7Store.shared.cardSurvivesClearFence(item.conversation, item)
+            let afterFloor = item.at > (feedFloors[item.conversation] ?? .distantPast)
+            if let index = earlierFeeds[item.conversation]?.firstIndex(where: { $0.id == item.id }) {
+                earlierFeeds[item.conversation]?[index] = item
+                viewStore.receive(item, group: group)
+            } else if afterFloor || (survivesFence && (item.causalEpoch ?? 0) > 0 && (item.causalSeq ?? 0) > 0
+                && ChatTimelineU7Store.shared.timeline(for: item.conversation).hasConfirmedFeedClearFence) {
                 let retiredByRewind = ChatTimelineU7Store.shared.cardIsRetiredByActiveRewind(
                     item.conversation, card: item
                 )
@@ -657,9 +663,6 @@ final class TasksStore {
                     viewStore.receive(item, group: group)
                     merge([item], into: item.conversation, group: group, live: true)
                 }
-            } else if let index = earlierFeeds[item.conversation]?.firstIndex(where: { $0.id == item.id }) {
-                earlierFeeds[item.conversation]?[index] = item
-                viewStore.receive(item, group: group)
             }
         }
         // As a `todos` push: spaced, and only when the hub's revision moved (`TodoStore.pushed`). A plan waiting for the
@@ -729,12 +732,15 @@ final class TasksStore {
             list.sort { ($0.at, $0.id) < ($1.at, $1.id) }
             feeds[conversation] = list
         }
-        // Track per-card provenance: only a genuinely new live card is live-only, while an authoritative load
+        // Track per-card provenance: only a genuinely new causal live card is live-only, while an authoritative load
         // confirms the cards it returned and returns them to loaded provenance.
         var liveOnly = liveOnlyFeedCardIDs[conversation] ?? []
         let confirmedLoaded: Set<String>
         if live {
-            for item in accepted where !existingIDs.contains(item.id) { liveOnly.insert(item.id) }
+            for item in accepted where !existingIDs.contains(item.id)
+                && ((item.causalEpoch ?? 0) > 0 || (item.causalSeq ?? 0) > 0) {
+                liveOnly.insert(item.id)
+            }
             confirmedLoaded = []
         } else {
             confirmedLoaded = Set(accepted.map(\.id))
@@ -747,6 +753,12 @@ final class TasksStore {
     }
 
     // MARK: What a conversation shows
+
+    /// Card ids of one conversation first observed through a live WebSocket push and not yet confirmed by an
+    /// authoritative HTTP feed load; callers projecting the cached feed pass them as per-card live provenance.
+    func liveOnlyCardIDs(for conversation: String) -> Set<String> {
+        liveOnlyFeedCardIDs[conversation] ?? []
+    }
 
     func feed(_ conversation: String, includeBeforeClear: Bool = false) -> [FeedItem] {
         let current = feeds[conversation] ?? []
