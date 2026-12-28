@@ -95,11 +95,12 @@ export function AutoFreshSegmentControl({ value, manager, disabled, onSaved }: A
     if (busyRef.current || controlsDisabled || saveOwner !== owner) return;
     const saveEpoch = scopeEpochRef.current;
     const saveManager = manager;
+    const saveChosen = chosenManager();
     busyRef.current = true;
     const sameScope = () =>
       scopeEpochRef.current === saveEpoch
       && credentialOwner() === saveOwner
-      && (!chosenManager() || chosenManager() === saveManager);
+      && chosenManager() === saveChosen;
     const stillMountedInScope = () => mountedRef.current && sameScope();
     setResult(undefined);
     setSaving(next);
