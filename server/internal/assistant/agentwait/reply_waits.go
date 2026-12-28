@@ -188,14 +188,14 @@ func (b *replyBatch) completedSignal(key batchKey, nextEpoch func() uint64) (Rep
 		return ReplyNotice{}, ReplyWakeDecision{}, false
 	}
 	detail, incomplete, at, sorted := FormatReplyWakeTargets(targets)
-	urgent := incomplete || b.wakeKey != "" && b.replyWake.Deadline().IsZero()
-	decision := b.replyWake.Decide(at, urgent)
 	if !b.replyWake.Admit(b.wakeKey, len(b.targets), len(targets), newSettled, incomplete) {
 		if key.mode == ReplyWakeNone && newSettled && len(targets) > 0 {
-			return ReplyNotice{}, decision, false
+			return ReplyNotice{}, b.replyWake.Decide(at, incomplete), false
 		}
 		return ReplyNotice{}, ReplyWakeDecision{}, false
 	}
+	urgent := incomplete || b.wakeKey != "" && b.replyWake.Deadline().IsZero()
+	decision := b.replyWake.Decide(at, urgent)
 	if key.mode == ReplyWakeDeferred && b.wakeKey != "" {
 		b.epoch = nextEpoch()
 	}
@@ -216,12 +216,29 @@ func (b *replyBatch) completedSignal(key batchKey, nextEpoch func() uint64) (Rep
 func (w *ReplyWaits) RetireMerged(other, merged ReplyNotice) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if otherBatch := w.batches[other.batch()]; ShouldRetireMergedReplyWake(other.mode, merged.mode, other.key, merged.key) && otherBatch != nil {
-		maps.DeleteFunc(otherBatch.targets, func(_ assistantwire.SessionRef, target *replyTarget) bool { return target.settled })
-		if len(otherBatch.targets) == 0 {
-			delete(w.batches, other.batch())
-		}
-		w.handled.MarkRetracted(other.id(), other.key, time.Now())
+	if !ShouldRetireMergedReplyWake(other.mode, merged.mode, other.key, merged.key) {
+		return
+	}
+	w.handled.MarkRetracted(other.id(), other.key, time.Now())
+	key := other.batch()
+	otherBatch := w.batches[key]
+	if otherBatch == nil {
+		return
+	}
+	if len(other.targets) > 0 {
+		otherBatch.removeDelivered(other)
+	} else {
+		maps.DeleteFunc(otherBatch.targets, func(_ assistantwire.SessionRef, target *replyTarget) bool {
+			return target.settled && target.wakeKey == other.key
+		})
+	}
+	if len(otherBatch.targets) == 0 {
+		delete(w.batches, key)
+		return
+	}
+	if otherBatch.wakeKey == other.key {
+		otherBatch.replyWake.Reset()
+		otherBatch.epoch, otherBatch.wakeKey = w.handled.NextEpoch(), ""
 	}
 }
 
