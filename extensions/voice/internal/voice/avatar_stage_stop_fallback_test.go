@@ -2,6 +2,7 @@ package voice
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -92,6 +93,241 @@ func TestAvatarFallbackSpeakDirectUpdatesTTSSentAndPlayEnd(t *testing.T) {
 		}
 		if heard[0]["id"] != "pipe-fb-1" || heard[0]["text"] != "First half." {
 			t.Fatalf("pipeline.heard = %v, want id=pipe-fb-1 text=%q", heard[0], "First half.")
+		}
+	})
+}
+
+func TestAvatarFallbackAfterOnTTSDoneReportsHeard(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, up, _ := heardConversation(t, pipelineWire{})
+		link := &fakeAvatarSession{ops: make(chan fakeOp, 64)}
+		send := newAvatarSender(link, avatarEvents{}, func(string, ...any) {})
+		c.av = &avatarStage{state: avatarLive, send: send, link: link}
+		defer func() {
+			c.mu.Lock()
+			c.avatarStopLocked("", false)
+			c.mu.Unlock()
+			<-send.done
+		}()
+
+		now := time.Now()
+		halfSec := make([]byte, 24000)
+		tt := &ttsCallTurn{
+			gen:       1,
+			replyID:   "pipe-short-1",
+			startedAt: now,
+			routed:    true,
+			avatar:    true,
+			pieces: []ttsPieceEnd{
+				{text: "First half.", end: 500 * time.Millisecond},
+				{text: "Second half.", end: time.Second},
+			},
+		}
+
+		c.mu.Lock()
+		c.ttsTurns = []*ttsCallTurn{tt}
+		if !c.avatarPush(1, halfSec, now) || !c.avatarPush(1, halfSec, now) {
+			c.mu.Unlock()
+			t.Fatal("avatarPush returned false on live avatar")
+		}
+		c.mu.Unlock()
+
+		// Synthesis finishes before the avatar answers or times out.
+		c.onTTSDone(1, false, nil)
+
+		c.mu.Lock()
+		if len(c.ttsTurns) != 0 {
+			c.mu.Unlock()
+			t.Fatalf("ttsTurns len = %d after onTTSDone, want 0", len(c.ttsTurns))
+		}
+		c.avatarClear(now, true)
+		gotAvatar, gotSent, gotPlayEnd, replyOpen := tt.avatar, tt.sent, tt.playEnd, c.replyOpen
+		c.mu.Unlock()
+
+		if gotAvatar {
+			t.Fatal("tt.avatar = true after fallback, want false")
+		}
+		if gotSent != time.Second {
+			t.Fatalf("tt.sent = %v, want 1s", gotSent)
+		}
+		if !gotPlayEnd.Equal(now.Add(time.Second)) {
+			t.Fatalf("tt.playEnd = %v, want %v", gotPlayEnd, now.Add(time.Second))
+		}
+		if replyOpen {
+			t.Fatal("replyOpen = true after completed turn fallback, want false")
+		}
+
+		<-time.After(600 * time.Millisecond)
+		c.mu.Lock()
+		c.tellHeardLocked(time.Now())
+		c.mu.Unlock()
+
+		heard := up.ofType("pipeline.heard")
+		if len(heard) != 1 {
+			t.Fatalf("pipeline.heard frames = %d, want 1 (%v)", len(heard), heard)
+		}
+		if heard[0]["id"] != "pipe-short-1" || heard[0]["text"] != "First half." {
+			t.Fatalf("pipeline.heard = %v, want id=pipe-short-1 text=%q", heard[0], "First half.")
+		}
+	})
+}
+
+func TestAvatarFallbackAfterMultipleOnTTSDoneReportsAllTurns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, up, buf := heardConversation(t, pipelineWire{})
+		link := &fakeAvatarSession{ops: make(chan fakeOp, 64)}
+		send := newAvatarSender(link, avatarEvents{}, func(string, ...any) {})
+		c.av = &avatarStage{state: avatarLive, send: send, link: link}
+		defer func() {
+			c.mu.Lock()
+			c.avatarStopLocked("", false)
+			c.mu.Unlock()
+			<-send.done
+		}()
+
+		now := time.Now()
+		halfSec := make([]byte, 24000)
+		tt1 := &ttsCallTurn{
+			gen:       1,
+			replyID:   "pipe-m1",
+			startedAt: now,
+			routed:    true,
+			avatar:    true,
+			pieces: []ttsPieceEnd{
+				{text: "One A.", end: 500 * time.Millisecond},
+				{text: "One B.", end: time.Second},
+			},
+		}
+		tt2 := &ttsCallTurn{
+			gen:       2,
+			replyID:   "pipe-m2",
+			startedAt: now,
+			routed:    true,
+			avatar:    true,
+			pieces: []ttsPieceEnd{
+				{text: "Two A.", end: 500 * time.Millisecond},
+				{text: "Two B.", end: time.Second},
+			},
+		}
+
+		c.mu.Lock()
+		c.ttsTurns = []*ttsCallTurn{tt1, tt2}
+		if !c.avatarPush(1, halfSec, now) || !c.avatarPush(1, halfSec, now) {
+			c.mu.Unlock()
+			t.Fatal("avatarPush turn 1 returned false")
+		}
+		if !c.avatarPush(2, halfSec, now) || !c.avatarPush(2, halfSec, now) {
+			c.mu.Unlock()
+			t.Fatal("avatarPush turn 2 returned false")
+		}
+		c.mu.Unlock()
+
+		// Both turns finish synthesis before fallback; c.ttsDone retains only turn 2.
+		c.onTTSDone(1, false, nil)
+		c.onTTSDone(2, false, nil)
+
+		c.mu.Lock()
+		c.avatarClear(now, true)
+		c.mu.Unlock()
+
+		<-time.After(600 * time.Millisecond)
+		c.mu.Lock()
+		c.tellHeardLocked(time.Now())
+		c.mu.Unlock()
+
+		heard := up.ofType("pipeline.heard")
+		if len(heard) != 2 {
+			t.Fatalf("pipeline.heard frames = %d, want 2 (%v)", len(heard), heard)
+		}
+		if heard[0]["id"] != "pipe-m1" || heard[0]["text"] != "One A." {
+			t.Fatalf("heard[0] = %v, want id=pipe-m1 text=%q", heard[0], "One A.")
+		}
+		if heard[1]["id"] != "pipe-m2" || heard[1]["text"] != "" {
+			t.Fatalf("heard[1] = %v, want id=pipe-m2 text=%q", heard[1], "")
+		}
+		if strings.Contains(buf.String(), "cut after -") {
+			t.Fatalf("log reported negative played duration: %s", buf.String())
+		}
+	})
+}
+
+func TestAvatarCompletedTurnCutAndCancelCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, up, buf := heardConversation(t, pipelineWire{})
+		b := newTTSBridge(ttsBridgeConfig{})
+		defer b.Close()
+		c.tts = b
+
+		link := &fakeAvatarSession{ops: make(chan fakeOp, 64)}
+		send := newAvatarSender(link, avatarEvents{}, func(string, ...any) {})
+		c.av = &avatarStage{state: avatarLive, send: send, link: link}
+		defer func() {
+			c.mu.Lock()
+			c.avatarStopLocked("", false)
+			c.mu.Unlock()
+			<-send.done
+		}()
+
+		now := time.Now()
+		halfSec := make([]byte, 24000)
+
+		// Case 1: completed turn cut while still queued at the avatar (no fallback).
+		tt1 := &ttsCallTurn{
+			gen:       1,
+			replyID:   "pipe-av-cut",
+			startedAt: now,
+			routed:    true,
+			avatar:    true,
+			pieces:    []ttsPieceEnd{{text: "Avatar line.", end: 500 * time.Millisecond}},
+		}
+		c.mu.Lock()
+		c.ttsTurns = []*ttsCallTurn{tt1}
+		if !c.avatarPush(1, halfSec, now) {
+			c.mu.Unlock()
+			t.Fatal("avatarPush turn 1 returned false")
+		}
+		c.mu.Unlock()
+		c.onTTSDone(1, false, nil)
+
+		c.mu.Lock()
+		c.tellHeardLocked(now)
+		c.cancelTTSLocked(true)
+		c.mu.Unlock()
+
+		if heard := up.ofType("pipeline.heard"); len(heard) != 0 {
+			t.Fatalf("avatar-cut turn emitted pipeline.heard: %v", heard)
+		}
+		if !strings.Contains(buf.String(), "reply pipe-av-cut cut: what of it was heard cannot be told to the service") {
+			t.Fatalf("missing avatar-cut log: %q", buf.String())
+		}
+
+		// Case 2: completed turn falls back, then cancelTTSLocked(false) clears pending fallback turns.
+		tt2 := &ttsCallTurn{
+			gen:       2,
+			replyID:   "pipe-fb-stale",
+			startedAt: now,
+			routed:    true,
+			avatar:    true,
+			pieces:    []ttsPieceEnd{{text: "Stale fallback.", end: 500 * time.Millisecond}},
+		}
+		c.mu.Lock()
+		c.av.clearing = 0 // allow immediate push on the fake session
+		c.ttsTurns = []*ttsCallTurn{tt2}
+		if !c.avatarPush(2, halfSec, now) {
+			c.mu.Unlock()
+			t.Fatal("avatarPush turn 2 returned false")
+		}
+		c.mu.Unlock()
+		c.onTTSDone(2, false, nil)
+
+		c.mu.Lock()
+		c.avatarClear(now, true)
+		c.cancelTTSLocked(false)
+		c.tellHeardLocked(now.Add(200 * time.Millisecond))
+		c.mu.Unlock()
+
+		if heard := up.ofType("pipeline.heard"); len(heard) != 0 {
+			t.Fatalf("stale fallback turn survived cancelTTSLocked: %v", heard)
 		}
 	})
 }

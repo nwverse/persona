@@ -402,7 +402,13 @@ func (c *conversation) cancelTTSLocked(sendClear bool) {
 			close(t.cancelCh)
 		}
 	}
-	c.ttsTurns = nil
+	c.ttsTurns, c.ttsDone = nil, nil
+	if c.av != nil {
+		c.av.fallbackDone = nil
+		for _, at := range c.av.turns {
+			at.ttsTurn = nil
+		}
+	}
 	if c.meeting != nil {
 		c.meeting.holdingGen = 0
 	}
@@ -450,18 +456,58 @@ func (c *conversation) ttsCutLocked(now time.Time, sendClear bool) {
 // reply as generated, and the log says so.
 func (c *conversation) tellHeardLocked(now time.Time) {
 	hw, ok := c.w.(heardWire)
-	turns := c.ttsTurns
+	var done []*ttsCallTurn
+	seen := make(map[*ttsCallTurn]struct{})
+	addDone := func(t *ttsCallTurn) {
+		if t == nil {
+			return
+		}
+		if _, dup := seen[t]; dup {
+			return
+		}
+		seen[t] = struct{}{}
+		done = append(done, t)
+	}
+	if c.av != nil {
+		for _, d := range c.av.fallbackDone {
+			if d != nil && now.Before(d.playEnd) {
+				addDone(d)
+			}
+		}
+		c.av.fallbackDone = nil
+		for _, at := range c.av.turns {
+			if at.ttsTurn != nil {
+				addDone(at.ttsTurn)
+			}
+		}
+	}
 	if d := c.ttsDone; d != nil && now.Before(d.playEnd) {
-		turns = append([]*ttsCallTurn{d}, turns...)
+		addDone(d)
 	}
 	c.ttsDone = nil
+	slices.SortStableFunc(done, func(a, b *ttsCallTurn) int {
+		if a.gen < b.gen {
+			return -1
+		}
+		if a.gen > b.gen {
+			return 1
+		}
+		return 0
+	})
+	turns := done
+	for _, t := range c.ttsTurns {
+		if _, dup := seen[t]; !dup {
+			seen[t] = struct{}{}
+			turns = append(turns, t)
+		}
+	}
 	for _, t := range turns {
 		switch {
 		case t.replyID == "":
 		case !ok || t.avatar:
 			c.logf("reply %s cut: what of it was heard cannot be told to the service, so its history keeps it whole", t.replyID)
 		default:
-			played, heard := t.sent-max(0, t.playEnd.Sub(now)), ""
+			played, heard := max(0, t.sent-max(0, t.playEnd.Sub(now))), ""
 			for _, p := range t.pieces {
 				if p.end > played {
 					break

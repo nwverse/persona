@@ -97,5 +97,119 @@ func TestAvatarStopAndFallbackHeardProperty(t *testing.T) {
 		if len(frames) != 1 || frames[0]["text"] != wantText {
 			rt.Fatalf("cutMs=%d total=%v: pipeline.heard=%v, want text=%q", cutMs, totalDur, frames, wantText)
 		}
+
+		// Property 3: completed TTS turns (onTTSDone before avatarFallBack) stay reachable across single or
+		// multiple queued turns and emit exact heard prefixes for every turn still playing at cut time.
+		nTurns := rapid.IntRange(1, 3).Draw(rt, "nCompletedTurns")
+		c3, up3, buf3 := heardConversation(t, pipelineWire{})
+		link3 := &fakeAvatarSession{ops: make(chan fakeOp, 256)}
+		send3 := newAvatarSender(link3, avatarEvents{}, func(string, ...any) {})
+		c3.av = &avatarStage{state: avatarLive, send: send3, link: link3}
+		defer func() {
+			c3.mu.Lock()
+			c3.avatarStopLocked("", false)
+			c3.mu.Unlock()
+			<-send3.done
+		}()
+
+		type turnSpec struct {
+			id     string
+			dur    time.Duration
+			endAt  time.Duration
+			pieces []ttsPieceEnd
+		}
+		specs := make([]turnSpec, nTurns)
+		turns := make([]*ttsCallTurn, nTurns)
+		var cumDur time.Duration
+		for k := range nTurns {
+			m := rapid.IntRange(1, 3).Draw(rt, fmt.Sprintf("t%d_chunks", k))
+			var dur time.Duration
+			pcs := make([]ttsPieceEnd, m)
+			chunks := make([][]byte, m)
+			for j := range m {
+				ms := rapid.IntRange(2, 6).Draw(rt, fmt.Sprintf("t%d_c%d", k, j)) * 20
+				chunks[j] = make([]byte, ms*48)
+				dur += time.Duration(ms) * time.Millisecond
+				pcs[j] = ttsPieceEnd{text: fmt.Sprintf("t%dp%d", k, j), end: dur}
+			}
+			cumDur += dur
+			id := fmt.Sprintf("pipe-done-%d", k+1)
+			specs[k] = turnSpec{id: id, dur: dur, endAt: cumDur, pieces: pcs}
+			ttK := &ttsCallTurn{
+				gen:       uint64(k + 1),
+				replyID:   id,
+				startedAt: base,
+				routed:    true,
+				avatar:    true,
+				pieces:    pcs,
+			}
+			turns[k] = ttK
+			c3.mu.Lock()
+			c3.ttsTurns = append(c3.ttsTurns, ttK)
+			for _, ch := range chunks {
+				if !c3.avatarPush(ttK.gen, ch, base) {
+					c3.mu.Unlock()
+					rt.Fatalf("avatarPush gen=%d returned false", ttK.gen)
+				}
+			}
+			c3.mu.Unlock()
+		}
+		for k := range nTurns {
+			c3.onTTSDone(uint64(k+1), false, nil)
+		}
+
+		cut3Ms := rapid.IntRange(0, int(cumDur/time.Millisecond)+40).Draw(rt, "cut3Ms")
+		cut3 := time.Duration(cut3Ms) * time.Millisecond
+
+		c3.mu.Lock()
+		c3.avatarClear(base, true)
+		replyOpen3 := c3.replyOpen
+		c3.tellHeardLocked(base.Add(cut3))
+		c3.mu.Unlock()
+
+		if replyOpen3 {
+			rt.Fatalf("replyOpen remained true after completed turns fell back")
+		}
+		for k, sp := range specs {
+			if turns[k].avatar {
+				rt.Fatalf("turn %d still marked avatar=true after fallback", k)
+			}
+			if turns[k].sent != sp.dur {
+				rt.Fatalf("turn %d sent=%v, want %v", k, turns[k].sent, sp.dur)
+			}
+			if !turns[k].playEnd.Equal(base.Add(sp.endAt)) {
+				rt.Fatalf("turn %d playEnd=%v, want %v", k, turns[k].playEnd, base.Add(sp.endAt))
+			}
+		}
+
+		type wantFrame struct{ id, text string }
+		var want3 []wantFrame
+		var prevEnd time.Duration
+		for _, sp := range specs {
+			if cut3 < sp.endAt {
+				playedK := max(0, min(sp.dur, cut3-prevEnd))
+				var parts []string
+				for _, p := range sp.pieces {
+					if p.end > playedK {
+						break
+					}
+					parts = append(parts, p.text)
+				}
+				want3 = append(want3, wantFrame{id: sp.id, text: strings.Join(parts, " ")})
+			}
+			prevEnd = sp.endAt
+		}
+		got3 := up3.ofType("pipeline.heard")
+		if len(got3) != len(want3) {
+			rt.Fatalf("cut3=%v cum=%v: got %d frames (%v), want %d (%v)", cut3, cumDur, len(got3), got3, len(want3), want3)
+		}
+		for i, w := range want3 {
+			if got3[i]["id"] != w.id || got3[i]["text"] != w.text {
+				rt.Fatalf("frame[%d] = %v, want id=%q text=%q", i, got3[i], w.id, w.text)
+			}
+		}
+		if strings.Contains(buf3.String(), "cut after -") {
+			rt.Fatalf("negative played duration logged: %s", buf3.String())
+		}
 	})
 }

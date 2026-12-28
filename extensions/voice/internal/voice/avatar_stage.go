@@ -130,14 +130,18 @@ type avatarStage struct {
 	// expression (avatar_expression.go); upLeadDone: enough of it came.
 	upLead, upTag string
 	upLeadDone    bool
+	// fallbackDone retains completed TTS turns whose held PCM was replayed directly by avatarFallBack so
+	// tellHeardLocked still accounts for them if the user interrupts while that audio plays out.
+	fallbackDone []*ttsCallTurn
 }
 
 // avatarTurn is one reply pushed to the avatar.
 type avatarTurn struct {
-	gen   uint32
-	tts   uint64 // its TTS bridge turn; 0: the upstream's own audio
-	rate  int
-	first time.Time // its first push
+	gen     uint32
+	tts     uint64       // its TTS bridge turn; 0: the upstream's own audio
+	ttsTurn *ttsCallTurn // retained across onTTSDone until fallback or cut handling
+	rate    int
+	first   time.Time // its first push
 	// pushed is how many bytes went to the avatar; held is what of it the call keeps until its first audio comes back,
 	// to play it as PCM if it does not.
 	pushed   int
@@ -461,6 +465,9 @@ func (c *conversation) avatarStopLocked(reason string, flush bool) {
 	}
 	now, turns, cur := time.Now(), a.turns, a.cur
 	a.turns, a.cur, a.up, a.upRoute = nil, nil, nil, ""
+	if !flush {
+		a.fallbackDone = nil
+	}
 	// What the clear and the video waited for was this session's.
 	if a.clearTimer != nil {
 		a.clearTimer.Stop()
@@ -551,7 +558,11 @@ func (c *conversation) avatarPush(tts uint64, pcm []byte, now time.Time) bool {
 	}
 	if t == nil {
 		a.gen++
-		t = &avatarTurn{gen: a.gen, tts: tts, rate: c.outRate, first: now, waiting: a.clearing != 0}
+		var tt *ttsCallTurn
+		if tts != 0 {
+			tt = c.ttsTurnLocked(tts)
+		}
+		t = &avatarTurn{gen: a.gen, tts: tts, ttsTurn: tt, rate: c.outRate, first: now, waiting: a.clearing != 0}
 		a.turns = append(a.turns, t)
 		if tts == 0 {
 			a.up = t
@@ -745,12 +756,21 @@ func (c *conversation) avatarCleared(s int, k uint64, answered bool) {
 // whose window opened (its lk.playback_started came, no audio after it) goes on as PCM inside the reply already begun.
 func (c *conversation) avatarFallBack(now time.Time, t *avatarTurn, why string) {
 	var tt *ttsCallTurn
+	active := false
 	inWindow := !t.window.IsZero() && c.replyOpen // its reply{start} went: it goes on as PCM in that reply
 	if inWindow {
 		c.av.relaying = false
 	}
 	if t.tts != 0 {
 		if tt = c.ttsTurnLocked(t.tts); tt != nil {
+			active = true
+		} else if t.ttsTurn != nil {
+			tt = t.ttsTurn
+		} else if c.ttsDone != nil && c.ttsDone.gen == t.tts {
+			tt = c.ttsDone
+		}
+		t.ttsTurn = nil
+		if tt != nil {
 			tt.avatar = false // its next frames are spoken as before
 			if inWindow {
 				tt.opened = true
@@ -763,12 +783,25 @@ func (c *conversation) avatarFallBack(now time.Time, t *avatarTurn, why string) 
 		c.speakDirectLocked(tt, pcm, now)
 	}
 	t.held = nil
-	if (t.tts != 0 && tt == nil) || (t.tts == 0 && (t.done || !c.turnsEnd)) {
+	if (t.tts != 0 && !active) || (t.tts == 0 && (t.done || !c.turnsEnd)) {
 		// The reply had all its audio: its end is now. So is one begun on an upstream that marks no turn ends: the rest
 		// of it comes as PCM without reply frames, and nothing else would end it.
 		c.closeReply(false)
 	}
+	if t.tts != 0 && !active && tt != nil && now.Before(tt.playEnd) {
+		c.avatarKeepFallbackTurnLocked(now, tt)
+	}
 	c.avatarTurnLog(t, now, why)
+}
+
+func (c *conversation) avatarKeepFallbackTurnLocked(now time.Time, tt *ttsCallTurn) {
+	if c.av == nil || tt == nil || !now.Before(tt.playEnd) {
+		return
+	}
+	c.av.fallbackDone = slices.DeleteFunc(c.av.fallbackDone, func(d *ttsCallTurn) bool {
+		return d == tt || !now.Before(d.playEnd)
+	})
+	c.av.fallbackDone = append(c.av.fallbackDone, tt)
 }
 
 // speakDirectLocked plays one piece of PCM of a reply the avatar did not speak (mu held), as a TTS frame or the
