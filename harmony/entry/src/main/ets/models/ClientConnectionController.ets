@@ -64,9 +64,10 @@ import {
   isValidSpkiPin,
   normalizeAltCandidateUrl,
   normalizePinSet,
+  reconcileMeshRelayPins,
   resolveHelloHubIdentity
 } from '../core/MeshPairing';
-import type { MeshRouteCandidate, SpkiPinSet } from '../core/MeshPairing';
+import type { MeshHubPinAnnouncement, MeshRouteCandidate, SpkiPinSet } from '../core/MeshPairing';
 import { HubRoutePreferences } from '../core/HubRoutePreferences';
 import type { HubRouteTransport } from '../core/HubRoutePreferences';
 import type { RouteMeasurement, RouteSelection } from '../core/HubRouteSelection';
@@ -288,6 +289,7 @@ export class ClientConnectionController {
   helloFeaturesList(includeNotify: boolean = !this.model.isDetached() && this.model.alerts): string[] {
     const features = nativeNotifications.features(includeNotify).slice();
     const extra: string[] = [
+      'endpoints',
       COUNTS_VIEW_FEATURE,
       CLIENT_CLOSEOUT_MARKDOWN_FEATURE,
       'sessions_side_fold',
@@ -1469,13 +1471,19 @@ export class ClientConnectionController {
     this.model.profiles = this.model.profiles.map((item: HubProfile): HubProfile => item.id === profile.id ? profile : item);
     await this.model.selectProfile(profile);
   }
-  private applyHelloPinRotation(data: Record<string, Object>): boolean {
-    if (this.model.profile.debugMock || this.model.demo || !this.model.connected || !this.model.profile.pin) return true;
-    if (this.model.activeRouteVia) return true;
+  private hasAuthenticatedPinTransport(): string {
+    if (this.model.profile.debugMock || this.model.demo || !this.model.connected) return '';
     if (!this.helloHub || this.helloHub !== this.model.profile.hubId ||
-      this.helloGeneration !== this.model.connectionGeneration() || this.helloScope !== this.model.scope()) return true;
+      this.helloGeneration !== this.model.connectionGeneration() || this.helloScope !== this.model.scope()) return '';
     const activeUrl = (this.model.activeRouteUrl() || '').trim();
-    if (!activeUrl.toLowerCase().startsWith('https://')) return true;
+    if (!activeUrl.toLowerCase().startsWith('https://')) return '';
+    return activeUrl;
+  }
+
+  private applyPinRotationAnnouncement(data: Record<string, Object>): boolean {
+    if (!this.model.profile.pin || this.model.activeRouteVia) return true;
+    const activeUrl = this.hasAuthenticatedPinTransport();
+    if (!activeUrl) return true;
     if (!Wire.has(data, 'fp')) return true;
     const rawFp = data['fp'];
     if (typeof rawFp !== 'string') return true;
@@ -1517,6 +1525,78 @@ export class ClientConnectionController {
       return false;
     }
     return true;
+  }
+
+  private clonePinMap(source: Record<string, string>): Record<string, string> {
+    const copy: Record<string, string> = {};
+    const keys = Object.keys(source);
+    for (let i = 0; i < keys.length; i++) {
+      copy[keys[i]] = source[keys[i]];
+    }
+    return copy;
+  }
+
+  private applyMeshRelayPinRotation(data: Record<string, Object>): void {
+    const activeUrl = this.hasAuthenticatedPinTransport();
+    if (!activeUrl) return;
+    const existingViaPins = this.model.profile.viaPins || {};
+    if (Object.keys(existingViaPins).length === 0) return;
+    const mesh = Wire.object(data, 'mesh');
+    const rows = Wire.rows(mesh, 'hubs');
+    if (rows.length === 0) return;
+    const announcements: MeshHubPinAnnouncement[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const hasFp = Wire.has(row, 'fp') && typeof row['fp'] === 'string';
+      const fp = hasFp ? (row['fp'] as string) : '';
+      let hasValidFpNext = true;
+      let fpNext = '';
+      if (Wire.has(row, 'fp_next')) {
+        const rawNext = row['fp_next'];
+        if (rawNext !== null && rawNext !== undefined) {
+          if (typeof rawNext === 'string') {
+            fpNext = rawNext;
+          } else {
+            hasValidFpNext = false;
+          }
+        }
+      }
+      const announcement: MeshHubPinAnnouncement = {
+        hubId: Wire.text(row, 'hub_id'),
+        center: Wire.bool(row, 'center'),
+        endpoints: Wire.strings(row, 'endpoints'),
+        tlsPort: Wire.number(row, 'tls_port', 0),
+        hasFp,
+        fp,
+        hasValidFpNext,
+        fpNext
+      };
+      announcements.push(announcement);
+    }
+    const reconciled = reconcileMeshRelayPins(
+      this.model.profile.hubId,
+      existingViaPins,
+      this.model.profile.viaPinNexts || {},
+      announcements
+    );
+    if (!reconciled.changed) return;
+    const profileId = this.model.profile.id;
+    this.model.profile.viaPins = this.clonePinMap(reconciled.viaPins);
+    this.model.profile.viaPinNexts = this.clonePinMap(reconciled.viaPinNexts);
+    for (const item of this.model.profiles) {
+      if (item.id === profileId && item !== this.model.profile) {
+        item.viaPins = this.clonePinMap(reconciled.viaPins);
+        item.viaPinNexts = this.clonePinMap(reconciled.viaPinNexts);
+      }
+    }
+    const transport = this.repository?.transport;
+    if (this.model.activeRouteVia && transport && typeof transport.updatePinSet === 'function') {
+      const activeKey = canonicalUrlKey(activeUrl);
+      if (reconciled.updatedKeys.includes(activeKey) && reconciled.viaPins[activeKey]) {
+        transport.updatePinSet(reconciled.viaPins[activeKey], reconciled.viaPinNexts[activeKey] || '');
+      }
+    }
+    this.host.saveProfiles().catch((): void => {});
   }
 
   resetDisconnectedState(forDemo: boolean = false): void {
@@ -1838,7 +1918,8 @@ export class ClientConnectionController {
         this.model.connected = true; this.model.error = '';
         this.model.hubCompat = compat;
         if (compat === 'ok') this.model.hubCompatDetail = '';
-        if (!this.applyHelloPinRotation(data)) return;
+        if (!this.applyPinRotationAnnouncement(data)) return;
+        this.applyMeshRelayPinRotation(data);
         conversationTopicsStore.reconnect(this.model);
         this.repository?.transport.hello(this.model.helloFeaturesList());
         const generation = this.model.connectionGeneration(), scope = this.model.scope();
@@ -1852,6 +1933,9 @@ export class ClientConnectionController {
         this.model.reconcileWrites().then(async (): Promise<void> => {
           if (helloCurrent()) await this.host.hydrateSessionListAfterHello(generation, scope);
         }).then(async (): Promise<void> => { if (helloCurrent()) await this.host.flushNotification(); }).then((): void => { if (helloCurrent()) void this.model.drainAutoSendOfflineQueue(); }).catch((error: Error): void => { if (helloCurrent()) this.failure(error); });
+      } else if (type === 'endpoints') {
+        if (!this.applyPinRotationAnnouncement(data)) return;
+        this.applyMeshRelayPinRotation(data);
       } else if (type === FEATURES_CHANGED) {
         // The socket stayed up: only what follows from the features changes, nothing else a hello starts.
         if (!this.model.connected) return;

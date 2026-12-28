@@ -920,3 +920,91 @@ export function buildMeshRouteCandidates(
 
   return candidates;
 }
+
+export interface MeshHubPinAnnouncement {
+  readonly hubId: string;
+  readonly center: boolean;
+  readonly endpoints: readonly string[];
+  readonly tlsPort: number;
+  readonly hasFp: boolean;
+  readonly fp: string;
+  readonly hasValidFpNext: boolean;
+  readonly fpNext: string;
+}
+
+export interface RelayPinReconcileResult {
+  readonly changed: boolean;
+  readonly viaPins: Record<string, string>;
+  readonly viaPinNexts: Record<string, string>;
+  readonly updatedKeys: string[];
+}
+
+/**
+ * Reconcile authenticated `hello.mesh.hubs[]` (or `endpoints.mesh.hubs[]`) relay TLS pin
+ * announcements into stored `viaPins`/`viaPinNexts` maps.
+ *
+ * Security invariants:
+ * - Ignores entries without a non-empty `hubId`, center entries, and entries matching `centerHubId`.
+ * - Never invents pins for unpinned/reverse-proxied relay URLs (updates only existing `viaPins` keys).
+ * - Enforces `applyPinAnnouncement` rotation continuity: promotes `via_fp_next -> via_fp` only when
+ *   announced `fp` matches stored `via_fp` or `via_fp_next`, refuses unknown MITM pins, and preserves
+ *   staged pins on malformed `fp_next`.
+ */
+export function reconcileMeshRelayPins(
+  centerHubId: string,
+  currentViaPins: Readonly<Record<string, string>>,
+  currentViaPinNexts: Readonly<Record<string, string>>,
+  hubs: readonly MeshHubPinAnnouncement[]
+): RelayPinReconcileResult {
+  const nextViaPins: Record<string, string> = {};
+  const nextViaPinNexts: Record<string, string> = {};
+  const pinKeys = Object.keys(currentViaPins);
+  for (let i = 0; i < pinKeys.length; i++) {
+    const k = pinKeys[i];
+    nextViaPins[k] = currentViaPins[k];
+  }
+  const nextKeys = Object.keys(currentViaPinNexts);
+  for (let i = 0; i < nextKeys.length; i++) {
+    const k = nextKeys[i];
+    nextViaPinNexts[k] = currentViaPinNexts[k];
+  }
+  const updatedKeys: string[] = [];
+  if (pinKeys.length === 0 || hubs.length === 0) {
+    return { changed: false, viaPins: nextViaPins, viaPinNexts: nextViaPinNexts, updatedKeys };
+  }
+  const cleanCenter = (centerHubId || '').trim();
+  let changed = false;
+  for (let i = 0; i < hubs.length; i++) {
+    const hub = hubs[i];
+    const hubId = (hub.hubId || '').trim();
+    if (!hubId || hub.center || (cleanCenter && hubId === cleanCenter)) continue;
+    if (!hub.hasFp || !hub.hasValidFpNext) continue;
+    for (let j = 0; j < hub.endpoints.length; j++) {
+      const rawEndpoint = hub.endpoints[j];
+      if (!rawEndpoint || !rawEndpoint.trim()) continue;
+      let normalizedUrl = '';
+      try {
+        normalizedUrl = normalizeViaHttpsUrl(rawEndpoint);
+      } catch (_) {
+        continue;
+      }
+      if (hub.tlsPort > 0 && !pinAppliesToUrl(normalizedUrl, hub.tlsPort, false)) continue;
+      const key = canonicalUrlKey(normalizedUrl);
+      const existingPrimary = nextViaPins[key] || '';
+      if (!existingPrimary) continue;
+      const existingNext = nextViaPinNexts[key] || '';
+      const currentSet = normalizePinSet(existingPrimary, existingNext);
+      const rotated = applyPinAnnouncement(currentSet.primary, currentSet.next, hub.fp, hub.fpNext);
+      if (rotated.primary === currentSet.primary && rotated.next === currentSet.next) continue;
+      nextViaPins[key] = rotated.primary;
+      if (rotated.next) {
+        nextViaPinNexts[key] = rotated.next;
+      } else {
+        delete nextViaPinNexts[key];
+      }
+      changed = true;
+      if (!updatedKeys.includes(key)) updatedKeys.push(key);
+    }
+  }
+  return { changed, viaPins: nextViaPins, viaPinNexts: nextViaPinNexts, updatedKeys };
+}

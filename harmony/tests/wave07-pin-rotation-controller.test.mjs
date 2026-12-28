@@ -284,12 +284,12 @@ test('P1 #1: plaintext LAN http:// hello and stale scope/demo hellos never mutat
   assert.equal(pinUpdates.length, 0);
   model.demo = false;
 
-  // Stale helloScope guard: directly invoking applyHelloPinRotation with mismatched helloScope refuses mutation.
+  // Stale helloScope guard: directly invoking applyPinRotationAnnouncement with mismatched helloScope refuses mutation.
   model.connected = true;
   model.connection.helloHub = HUB_ID;
   model.connection.helloGeneration = model.connectionGeneration();
   model.connection.helloScope = 'stale-other-scope';
-  model.connection.applyHelloPinRotation({ fp: PIN_A, fp_next: PIN_B });
+  model.connection.applyPinRotationAnnouncement({ fp: PIN_A, fp_next: PIN_B });
   assert.equal(model.profile.pinNext, '');
   assert.equal(pinUpdates.length, 0);
 });
@@ -603,4 +603,270 @@ test('P1 #5 & #6: HeadlessHubService normalizes reloaded pins, propagates relay 
     HubTransport.created = undefined;
     HubTransport.requests = undefined;
   }
+});
+
+test('ma-review P1: helloFeaturesList advertises endpoints and live endpoints events rotate TLS pins safely', async t => {
+  const { model, pinUpdates } = createModel(t);
+  await model.saveProfiles();
+
+  // 1. client_hello features list MUST advertise 'endpoints' (with or without notify).
+  assert.equal(model.helloFeaturesList(true).includes('endpoints'), true);
+  assert.equal(model.helloFeaturesList(false).includes('endpoints'), true);
+
+  let advertisedFeatures = [];
+  model.repository.transport.hello = (features) => {
+    advertisedFeatures = features.slice();
+    return true;
+  };
+
+  // 2. endpoints event BEFORE authenticated hello MUST be ignored (no mutation, no persist).
+  model.event(JSON.stringify({
+    type: 'endpoints',
+    endpoints: [{ url: 'https://192.0.2.10:18662', kind: 'ipv4', port: 18662, scheme: 'https' }],
+    fp: PIN_A,
+    fp_next: PIN_B
+  }));
+  assert.equal(model.profile.pin, PIN_A);
+  assert.equal(model.profile.pinNext, '');
+  assert.equal(pinUpdates.length, 0);
+
+  // 3. Authenticate the long-lived HTTPS session with initial hello (no rotation staged yet).
+  model.event(JSON.stringify({ type: 'hello', hub_id: HUB_ID, fp: PIN_A }));
+  await new Promise(r => setImmediate(r));
+  assert.equal(advertisedFeatures.includes('endpoints'), true);
+  assert.equal(model.profile.pin, PIN_A);
+  assert.equal(model.profile.pinNext, '');
+
+  // 4. Live prepare via `endpoints` event: stages PIN_B on profile, live transport, route candidates, and persisted storage.
+  model.event(JSON.stringify({
+    type: 'endpoints',
+    endpoints: [{ url: 'https://192.0.2.10:18662', kind: 'ipv4', port: 18662, scheme: 'https' }],
+    fp: PIN_A,
+    fp_next: PIN_B
+  }));
+  await new Promise(r => setImmediate(r));
+  assert.equal(model.profile.pin, PIN_A);
+  assert.equal(model.profile.pinNext, PIN_B);
+  assert.deepEqual(pinUpdates.at(-1), { p: PIN_A, pn: PIN_B });
+  const persistedPrepared = JSON.parse(await model.local.get('profiles'));
+  assert.equal(persistedPrepared.profiles[0].pin, PIN_A);
+  assert.equal(persistedPrepared.profiles[0].pinNext, PIN_B);
+
+  // 5. Malformed / unknown MITM `endpoints` frames must leave staged PIN_B intact.
+  const updatesBeforeBad = pinUpdates.length;
+  model.event(JSON.stringify({ type: 'endpoints', endpoints: [], fp: PIN_C, fp_next: '' }));
+  model.event(JSON.stringify({ type: 'endpoints', endpoints: [], fp: PIN_A, fp_next: 'not-valid' }));
+  model.event(JSON.stringify({ type: 'endpoints', endpoints: [], fp: PIN_A, fp_next: 99 }));
+  assert.equal(model.profile.pin, PIN_A);
+  assert.equal(model.profile.pinNext, PIN_B);
+  assert.equal(pinUpdates.length, updatesBeforeBad);
+
+  // 6. Live commit via `endpoints` event (`fp_next` omitted): promotes PIN_B -> pin, clears pinNext, reconciles SSH & transport.
+  const adopted = [];
+  model.connection.activeRouteProxied = true;
+  model.ssh = {
+    adoptRotatedPin(prev, next) { adopted.push({ prev, next }); return true; },
+    stop() {}
+  };
+  model.event(JSON.stringify({
+    type: 'endpoints',
+    endpoints: [{ url: 'https://192.0.2.10:18662', kind: 'ipv4', port: 18662, scheme: 'https' }],
+    fp: PIN_B
+  }));
+  await new Promise(r => setImmediate(r));
+  assert.equal(model.profile.pin, PIN_B);
+  assert.equal(model.profile.pinNext, '');
+  assert.deepEqual(adopted, [{ prev: PIN_A, next: PIN_B }]);
+  assert.deepEqual(pinUpdates.at(-1), { p: PIN_B, pn: '' });
+  const directCandidate = model.connection.routeCandidates(model.profile)[0];
+  assert.equal(directCandidate.pin, PIN_B);
+  assert.equal(directCandidate.pinNext, '');
+  const persistedCommitted = JSON.parse(await model.local.get('profiles'));
+  assert.equal(persistedCommitted.profiles[0].pin, PIN_B);
+  assert.equal(persistedCommitted.profiles[0].pinNext, '');
+
+  // 7. Live abort via `endpoints` event: stage PIN_C then abort (fp_next omitted) clears pinNext.
+  model.connection.activeRouteProxied = false;
+  model.event(JSON.stringify({ type: 'endpoints', endpoints: [], fp: PIN_B, fp_next: PIN_C }));
+  assert.equal(model.profile.pinNext, PIN_C);
+  model.event(JSON.stringify({ type: 'endpoints', endpoints: [], fp: PIN_B }));
+  await new Promise(r => setImmediate(r));
+  assert.equal(model.profile.pin, PIN_B);
+  assert.equal(model.profile.pinNext, '');
+  assert.deepEqual(pinUpdates.at(-1), { p: PIN_B, pn: '' });
+
+  // 8. Plaintext LAN `http://`, demo mode, and `activeRouteVia` MUST reject center pin rotation via `endpoints`.
+  const updatesBeforeBlocked = pinUpdates.length;
+  model.activeUrl = 'http://192.168.1.10:18660/';
+  model.event(JSON.stringify({ type: 'endpoints', endpoints: [], fp: PIN_B, fp_next: PIN_C }));
+  assert.equal(model.profile.pinNext, '');
+
+  model.activeUrl = 'https://192.0.2.10:18662/';
+  model.demo = true;
+  model.event(JSON.stringify({ type: 'endpoints', endpoints: [], fp: PIN_B, fp_next: PIN_C }));
+  assert.equal(model.profile.pinNext, '');
+  model.demo = false;
+
+  model.activeRouteVia = true;
+  model.event(JSON.stringify({ type: 'endpoints', endpoints: [], fp: PIN_B, fp_next: PIN_C }));
+  assert.equal(model.profile.pinNext, '');
+  assert.equal(pinUpdates.length, updatesBeforeBlocked);
+
+  // 9. Unadoptable SSH promotion on `endpoints` triggers controlled reconnect('route').
+  const { model: sshFallbackModel } = createModel(t);
+  sshFallbackModel.profile.pin = PIN_A;
+  sshFallbackModel.profile.pinNext = PIN_B;
+  sshFallbackModel.connection.activeRouteProxied = true;
+  sshFallbackModel.ssh = { adoptRotatedPin: () => false, stop() {} };
+  const reasons = [];
+  sshFallbackModel.connection.reconnectNow = reason => reasons.push(reason);
+  sshFallbackModel.event(JSON.stringify({ type: 'hello', hub_id: HUB_ID, fp: PIN_A, fp_next: PIN_B }));
+  sshFallbackModel.event(JSON.stringify({ type: 'endpoints', endpoints: [], fp: PIN_B }));
+  assert.equal(sshFallbackModel.profile.pin, PIN_B);
+  assert.equal(sshFallbackModel.profile.pinNext, '');
+  assert.deepEqual(reasons, ['route']);
+});
+
+test('ma-review P2: hello.mesh.hubs[] and endpoints.mesh.hubs[] advance relay viaPins/viaPinNexts across A->B->C cutover safely', async t => {
+  const relay1Url = 'https://relay-1.example.com:18662/';
+  const relay1IpUrl = 'https://203.0.113.10:18662/';
+  const relay2Url = 'https://relay-2.example.com:18662/';
+  const relayProxyUrl = 'https://relay-proxy.example.com/';
+
+  const { model, pinUpdates } = createModel(t);
+  model.profile.viaAddresses = [relay1Url, relay1IpUrl, relay2Url, relayProxyUrl];
+  model.profile.viaPins = {
+    [relay1Url]: VIA_PIN_1,
+    [relay1IpUrl]: VIA_PIN_1,
+    [relay2Url]: VIA_PIN_2
+  };
+  model.profile.viaPinNexts = {
+    [relay1Url]: VIA_PIN_1_NEXT,
+    [relay1IpUrl]: VIA_PIN_1_NEXT
+  };
+  await model.saveProfiles();
+
+  // 1. Plaintext LAN http:// hello MUST NOT advance relay pins.
+  model.activeUrl = 'http://192.168.1.10:18660/';
+  model.event(JSON.stringify({
+    type: 'hello',
+    hub_id: HUB_ID,
+    mesh: {
+      hubs: [{
+        hub_id: 'relay-hub-1',
+        center: false,
+        online: true,
+        endpoints: ['https://relay-1.example.com:18662'],
+        tls_port: 18662,
+        fp: VIA_PIN_1_NEXT,
+        fp_next: VIA_PIN_3
+      }]
+    }
+  }));
+  assert.equal(model.profile.viaPins[relay1Url], VIA_PIN_1);
+  assert.equal(model.profile.viaPinNexts[relay1Url], VIA_PIN_1_NEXT);
+
+  // 2. Authenticated relay session (`activeRouteVia = true` on relay-1 after A->B cutover):
+  //    `hello.mesh.hubs[]` promotes relay-1 A/B -> B/C on BOTH endpoints, updates live relay transport,
+  //    ignores center/empty-hub-id/MITM/malformed entries, and never pins reverse-proxied relayProxyUrl.
+  model.activeUrl = relay1Url;
+  model.activeRouteVia = true;
+  model.event(JSON.stringify({
+    type: 'hello',
+    hub_id: HUB_ID,
+    fp: PIN_A,
+    mesh: {
+      hubs: [
+        // Center hub entry must be ignored even if endpoints overlap
+        { hub_id: HUB_ID, center: true, self: true, endpoints: ['https://relay-1.example.com:18662'], tls_port: 18662, fp: PIN_C },
+        // Missing hub_id must be ignored
+        { hub_id: '', center: false, endpoints: ['https://relay-2.example.com:18662'], tls_port: 18662, fp: VIA_PIN_2, fp_next: VIA_PIN_3 },
+        // Legitimate relay-1 rotation: promotes VIA_PIN_1_NEXT (B) and stages VIA_PIN_3 (C), skipping plain http & reverse-proxy URLs
+        {
+          hub_id: 'relay-hub-1',
+          center: false,
+          online: true,
+          endpoints: [
+            'http://192.168.1.50:18660',
+            'https://relay-proxy.example.com',
+            'https://relay-1.example.com:18662',
+            'https://203.0.113.10:18662'
+          ],
+          tls_port: 18662,
+          fp: VIA_PIN_1_NEXT,
+          fp_next: VIA_PIN_3
+        },
+        // Relay-2 with unknown MITM fp must be rejected
+        {
+          hub_id: 'relay-hub-2',
+          center: false,
+          online: true,
+          endpoints: ['https://relay-2.example.com:18662'],
+          tls_port: 18662,
+          fp: PIN_C,
+          fp_next: ''
+        }
+      ]
+    }
+  }));
+  await new Promise(r => setImmediate(r));
+  assert.equal(model.profile.viaPins[relay1Url], VIA_PIN_1_NEXT);
+  assert.equal(model.profile.viaPinNexts[relay1Url], VIA_PIN_3);
+  assert.equal(model.profile.viaPins[relay1IpUrl], VIA_PIN_1_NEXT);
+  assert.equal(model.profile.viaPinNexts[relay1IpUrl], VIA_PIN_3);
+  assert.equal(model.profile.viaPins[relay2Url], VIA_PIN_2);
+  assert.equal(model.profile.viaPinNexts[relay2Url], undefined);
+  assert.equal(model.profile.viaPins[relayProxyUrl], undefined, 'reverse-proxied relay must never gain a pin');
+  assert.deepEqual(pinUpdates.at(-1), { p: VIA_PIN_1_NEXT, pn: VIA_PIN_3 });
+
+  // Verify persisted profile carries promoted B and staged C for relay-1.
+  const storedAfterStep1 = JSON.parse(await model.local.get('profiles'));
+  assert.equal(storedAfterStep1.profiles[0].viaPins[relay1Url], VIA_PIN_1_NEXT);
+  assert.equal(storedAfterStep1.profiles[0].viaPinNexts[relay1Url], VIA_PIN_3);
+
+  // 3. Malformed / non-string fp_next for relay-1 preserves staged C while relay-2 still stages PIN_C cleanly.
+  model.event(JSON.stringify({
+    type: 'endpoints',
+    endpoints: [],
+    mesh: {
+      hubs: [
+        { hub_id: 'relay-hub-1', center: false, endpoints: [relay1Url], tls_port: 18662, fp: VIA_PIN_1_NEXT, fp_next: 12345 },
+        { hub_id: 'relay-hub-2', center: false, endpoints: [relay2Url], tls_port: 18662, fp: VIA_PIN_2, fp_next: PIN_C }
+      ]
+    }
+  }));
+  await new Promise(r => setImmediate(r));
+  assert.equal(model.profile.viaPins[relay1Url], VIA_PIN_1_NEXT);
+  assert.equal(model.profile.viaPinNexts[relay1Url], VIA_PIN_3);
+  assert.equal(model.profile.viaPins[relay2Url], VIA_PIN_2);
+  assert.equal(model.profile.viaPinNexts[relay2Url], PIN_C);
+
+  // 4. Second relay cutover (B -> C): promotes C into viaPins, clears viaPinNexts, updates live transport & routeCandidates.
+  model.event(JSON.stringify({
+    type: 'hello',
+    hub_id: HUB_ID,
+    fp: PIN_A,
+    mesh: {
+      hubs: [{
+        hub_id: 'relay-hub-1',
+        center: false,
+        online: true,
+        endpoints: ['https://relay-1.example.com:18662', 'https://203.0.113.10:18662'],
+        tls_port: 18662,
+        fp: VIA_PIN_3
+      }]
+    }
+  }));
+  await new Promise(r => setImmediate(r));
+  assert.equal(model.profile.viaPins[relay1Url], VIA_PIN_3);
+  assert.equal(model.profile.viaPinNexts[relay1Url], undefined);
+  assert.equal(model.profile.viaPins[relay1IpUrl], VIA_PIN_3);
+  assert.equal(model.profile.viaPinNexts[relay1IpUrl], undefined);
+  assert.deepEqual(pinUpdates.at(-1), { p: VIA_PIN_3, pn: '' });
+
+  const candidates = model.connection.routeCandidates(model.profile);
+  const relay1Candidate = candidates.find(c => c.url === relay1Url);
+  assert.equal(relay1Candidate.isVia, true);
+  assert.equal(relay1Candidate.pin, VIA_PIN_3);
+  assert.equal(relay1Candidate.pinNext, '');
 });

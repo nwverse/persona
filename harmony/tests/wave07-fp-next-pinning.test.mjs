@@ -207,7 +207,8 @@ const {
   isValidSpkiPin,
   normalizePinSet,
   parsePairingLink,
-  pinSetMatches
+  pinSetMatches,
+  reconcileMeshRelayPins
 } = await import('../entry/src/main/ets/core/MeshPairing.ts');
 
 const { EndpointConfig, HubTransport } = await import('../entry/src/main/ets/platform/HubTransport.ets');
@@ -401,4 +402,58 @@ test('HubTransport accepts primary or fp_next, rejects unknown third pin, and in
     { 'https://relay-1.example.com:18662/': 'B'.repeat(43) }
   ), /invalid_pin/);
   transport.close();
+});
+
+test('reconcileMeshRelayPins enforces hub isolation, tlsPort scoping, rotation continuity, and multi-endpoint lockstep', () => {
+  const r1 = 'https://relay-1.example.com:18662/';
+  const r1Ip = 'https://203.0.113.10:18662/';
+  const rProxy = 'https://relay-1.example.com/';
+  const basePins = { [r1]: VIA_PIN_1, [r1Ip]: VIA_PIN_1 };
+  const baseNexts = { [r1]: VIA_PIN_1_NEXT, [r1Ip]: VIA_PIN_1_NEXT };
+
+  // 1. Center hub, empty hubId, unknown MITM pin, and off-tlsPort reverse-proxy URL are all ignored.
+  const ignored = reconcileMeshRelayPins(HUB_ID, basePins, baseNexts, [
+    { hubId: HUB_ID, center: false, endpoints: [r1], tlsPort: 18662, hasFp: true, fp: VIA_PIN_1_NEXT, hasValidFpNext: true, fpNext: VIA_PIN_2 },
+    { hubId: 'center-2', center: true, endpoints: [r1], tlsPort: 18662, hasFp: true, fp: VIA_PIN_1_NEXT, hasValidFpNext: true, fpNext: VIA_PIN_2 },
+    { hubId: '', center: false, endpoints: [r1], tlsPort: 18662, hasFp: true, fp: VIA_PIN_1_NEXT, hasValidFpNext: true, fpNext: VIA_PIN_2 },
+    { hubId: 'relay-1', center: false, endpoints: [r1], tlsPort: 18662, hasFp: true, fp: PIN_C, hasValidFpNext: true, fpNext: '' },
+    { hubId: 'relay-1', center: false, endpoints: [rProxy, 'http://192.168.1.9:18660'], tlsPort: 18662, hasFp: true, fp: VIA_PIN_1_NEXT, hasValidFpNext: true, fpNext: VIA_PIN_2 }
+  ]);
+  assert.equal(ignored.changed, false);
+  assert.deepEqual(ignored.updatedKeys, []);
+  assert.deepEqual(ignored.viaPins, basePins);
+  assert.deepEqual(ignored.viaPinNexts, baseNexts);
+
+  // 2. Non-center relay rotates both endpoints in lockstep across A/B -> B/C while skipping off-tlsPort reverse proxy.
+  const promoted = reconcileMeshRelayPins(HUB_ID, basePins, baseNexts, [
+    {
+      hubId: 'relay-1',
+      center: false,
+      endpoints: [rProxy, 'https://RELAY-1.EXAMPLE.COM:18662', r1Ip],
+      tlsPort: 18662,
+      hasFp: true,
+      fp: VIA_PIN_1_NEXT,
+      hasValidFpNext: true,
+      fpNext: VIA_PIN_2
+    }
+  ]);
+  assert.equal(promoted.changed, true);
+  assert.deepEqual(promoted.updatedKeys, [r1, r1Ip]);
+  assert.deepEqual(promoted.viaPins, { [r1]: VIA_PIN_1_NEXT, [r1Ip]: VIA_PIN_1_NEXT });
+  assert.deepEqual(promoted.viaPinNexts, { [r1]: VIA_PIN_2, [r1Ip]: VIA_PIN_2 });
+
+  // 3. Invalid fp_next flag preserves existing staged pins without mutating.
+  const invalidNext = reconcileMeshRelayPins(HUB_ID, promoted.viaPins, promoted.viaPinNexts, [
+    { hubId: 'relay-1', center: false, endpoints: [r1], tlsPort: 18662, hasFp: true, fp: VIA_PIN_1_NEXT, hasValidFpNext: false, fpNext: '' }
+  ]);
+  assert.equal(invalidNext.changed, false);
+  assert.deepEqual(invalidNext.viaPinNexts, { [r1]: VIA_PIN_2, [r1Ip]: VIA_PIN_2 });
+
+  // 4. Cutover B/C -> C clears staged viaPinNexts even when tlsPort is omitted (0, e.g., offline paired peer record).
+  const cutover = reconcileMeshRelayPins(HUB_ID, promoted.viaPins, promoted.viaPinNexts, [
+    { hubId: 'relay-1', center: false, endpoints: [r1, r1Ip], tlsPort: 0, hasFp: true, fp: VIA_PIN_2, hasValidFpNext: true, fpNext: '' }
+  ]);
+  assert.equal(cutover.changed, true);
+  assert.deepEqual(cutover.viaPins, { [r1]: VIA_PIN_2, [r1Ip]: VIA_PIN_2 });
+  assert.deepEqual(cutover.viaPinNexts, {});
 });
