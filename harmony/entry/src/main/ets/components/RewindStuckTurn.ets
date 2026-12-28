@@ -9,10 +9,12 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 @ComponentV2
 export struct RewindStuckTurn {
   @Require @Param itemId: string;
+  @Param enabledState: boolean = true;
   @Event onRecover: (itemId: string) => void = (_itemId: string): void => {};
   @Local private env: NativeEnvironment = nativeEnvironment;
 
   private recover(): void {
+    if (!this.enabledState) return;
     Haptics.tap();
     this.onRecover(this.itemId);
   }
@@ -43,6 +45,7 @@ export struct RewindStuckTurn {
       .borderRadius(Tokens.radiusCapsule)
       .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.divider, radius: Tokens.radiusCapsule })
       .accessibilityText(tr('rewind_point_stuck_turn'))
+      .enabled(this.enabledState)
       .onClick(() => this.recover())
       .id('chat.rewind_stuck_turn')
     }

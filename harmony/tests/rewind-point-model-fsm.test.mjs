@@ -519,13 +519,20 @@ function runBoundedSeededFsmSuite(ModelCtor, HostCtor, opts = {}) {
 
         if (action === 'start_check') {
           const dispatchesBefore = previewDispatches.length;
+          const hasInFlightForCurKey = pendingPreviews.some(
+            (flight) =>
+              flight.model === ref.modelRef &&
+              flight.seq === ref.holder.previewSeq &&
+              `${flight.targetItemId}|${flight.markAtStart}|${flight.attemptAtStart}` === view.curKey,
+          );
           const shouldDispatch =
             ref.point !== null &&
             view.curKey.length > 0 &&
             !ref.running &&
             !ref.done &&
             !view.checkedValid &&
-            ref.checkedErrorKey !== view.curKey;
+            ref.checkedErrorKey !== view.curKey &&
+            !hasInFlightForCurKey;
           m.runCheck().catch(() => {});
           await Promise.resolve();
           assert.equal(

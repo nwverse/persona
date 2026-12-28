@@ -5,8 +5,10 @@ import { stripTypeScriptTypes } from 'node:module';
 import {
   buildRewindPointFactSpecs,
   buildRewindPointMark,
+  canonicalRewindPointTarget,
   containingRewindTurn,
   listRewindTurns,
+  primaryRewindTurnItemId,
   rewindPointBlockStringKey,
   rewindTurnLine,
   rewindTurnOneLine,
@@ -14,22 +16,32 @@ import {
   stuckRewindTurn,
 } from '../entry/src/main/ets/core/RewindPoints.ts';
 import { evaluateRewindPoint } from '../entry/src/main/ets/core/RewindPoints.ts';
+import {
+  restoreAcknowledgedSessionDraft,
+  sessionRevisionDraftStillCaptured,
+} from '../entry/src/main/ets/core/ConversationRevisionLease.ts';
+import {
+  sessionRevisionEntry,
+  sessionRevisionPrompts,
+} from '../entry/src/main/ets/core/SessionRevision.ts';
 
 const readEts = (rel) => readFileSync(new URL(`../entry/src/main/ets/${rel}`, import.meta.url), 'utf8');
 const resRoot = new URL('../entry/src/main/resources/', import.meta.url);
 const LOCALES = ['base', 'en_US', 'zh_CN', 'ja_JP'];
 
-// Load actual RewindPointModel & RewindPointSheetHost from models/RewindPointModel.ets without ArkUI runtime.
+// Load actual RewindPointModel, RewindPointSheetHost, and createConversationRewindPointHub without ArkUI runtime.
 const sheetSrc = readEts('components/rewind/RewindPointSheet.ets');
 const stuckSrc = readEts('components/RewindStuckTurn.ets');
 const modelSrc = readEts('models/RewindPointModel.ets');
 const modelSection = modelSrc
-  .slice(modelSrc.indexOf('export interface RewindPointPageResult'), modelSrc.indexOf('export interface ConversationRewindPointHost'))
+  .slice(modelSrc.indexOf('export interface RewindPointPageResult'))
   .replace(/@ObservedV2\s*/g, '')
   .replace(/@Trace\s+/g, '')
   .replace(/^export /gm, '');
 
-const { RewindPointModel, RewindPointSheetHost } = new Function(
+const { RewindPointModel, RewindPointSheetHost, createConversationRewindPointHub } = new Function(
+  'restoreAcknowledgedSessionDraft',
+  'sessionRevisionDraftStillCaptured',
   'buildRewindPointFactSpecs',
   'buildRewindPointMark',
   'containingRewindTurn',
@@ -39,9 +51,12 @@ const { RewindPointModel, RewindPointSheetHost } = new Function(
   'rewindTurnOneLine',
   'rewindTurnSourceStringKey',
   'parseTimeMs',
+  'tr',
   'Haptics',
-  stripTypeScriptTypes(modelSection) + '\nreturn { RewindPointModel, RewindPointSheetHost };',
+  stripTypeScriptTypes(modelSection) + '\nreturn { RewindPointModel, RewindPointSheetHost, createConversationRewindPointHub };',
 )(
+  restoreAcknowledgedSessionDraft,
+  sessionRevisionDraftStillCaptured,
   buildRewindPointFactSpecs,
   buildRewindPointMark,
   containingRewindTurn,
@@ -51,6 +66,7 @@ const { RewindPointModel, RewindPointSheetHost } = new Function(
   rewindTurnOneLine,
   rewindTurnSourceStringKey,
   (v) => (typeof v === 'number' ? v : Date.parse(v)),
+  (k) => k,
   { error() {}, tap() {} },
 );
 
@@ -509,17 +525,41 @@ test('RewindPointSheet & RewindStuckTurn ArkUI V2 hygiene, governance placement,
   assert.match(convSrc, /this\.messages\.supportsRewindAnyPoint\(\)/);
   assert.match(convSrc, /visibilityRevision:\s*\(\):\s*number\s*=>\s*this\.messages\.revisionVisibilityRevision/);
   assert.match(convSrc, /stuckRewindItemId:\s*this\.messages\.stuckRewindTurnItemId\(\)/);
-  assert.match(convSrc, /onWillDismiss:[\s\S]*?!this\.rewindPoint\.model\?\.running/);
-  assert.match(convSrc, /@Monitor\('active',\s*'messages\.viewingHistory',\s*'model',\s*'model\.profile',\s*'model\.connected',\s*'model\.selected',\s*'model\.sessions',\s*'model\.conversations',\s*'model\.revisionItemsVersion'\)\s*\n\s*private syncRewindPoint\(\)/);
+  // Scope dismissal assertions strictly to the rewindPoint bindSheet statement (never an earlier unrelated bindSheet).
+  const rewindSheetMatch = convSrc.match(/\.bindSheet\(\$\$this\.rewindPoint\.open,[^\n]+/);
+  assert.ok(rewindSheetMatch, 'missing rewindPoint.open bindSheet');
+  const rewindSheetStmt = rewindSheetMatch[0];
+  assert.match(rewindSheetStmt, /this\.branchHistorySheetContent\(true\)/);
+  assert.match(rewindSheetStmt, /onWillAppear:\s*\(\):\s*void\s*=>\s*\{\s*this\.rewindPoint\.beginPresentation\(\);\s*\}/);
+  assert.match(rewindSheetStmt, /onWillDismiss:\s*\(action:\s*DismissSheetAction\):\s*void\s*=>\s*\{\s*if\s*\(this\.rewindPoint\.canDismiss\(\)\)\s*action\.dismiss\(\);\s*\}/);
+  assert.match(rewindSheetStmt, /onDisappear:\s*\(\):\s*void\s*=>\s*\{\s*this\.rewindPoint\.endPresentation\(\);\s*\}/);
+  const branchSheetMatch = convSrc.match(/\.bindSheet\(\$\$this\.branchPickerOpen,[^\n]+/);
+  assert.ok(branchSheetMatch, 'missing branchPickerOpen bindSheet');
+  assert.match(branchSheetMatch[0], /this\.branchHistorySheetContent\(false\)/);
+
+  assert.match(convSrc, /@Monitor\('active',\s*'messages\.viewingHistory',\s*'model',\s*'model\.profile',\s*'model\.connected',\s*'model\.selected',\s*'model\.sessions',\s*'model\.conversations',\s*'model\.decision',\s*'model\.revisionItemsVersion',\s*'revisions\.branchRevision',\s*'revisions\.branchLoading',\s*'revisions\.editState'\)\s*\n\s*private syncRewindPoint\(\)/);
   assert.doesNotMatch(convSrc, /@Monitor\([^)]*'model\.transcriptVersion'/);
   assert.ok(convSrc.trimEnd().split('\n').length < 3500, `Conversation.ets must stay < 3500 lines`);
+
+  // ArkUI V2 reactivity & P2 UI details in RewindPointModel / RewindPointSheet / NormalizedPrimitives.
+  assert.match(modelSrc, /@Trace private checkedKey: string = '';/);
+  assert.match(modelSrc, /@Trace private checkedPoint: string \| null = null;/);
+  assert.match(modelSrc, /@Trace private checkedAttempt: number = -1;/);
+  assert.match(modelSrc, /@Trace private retryStopKey: string = '';/);
+  assert.match(sheetSrc, /closeEnabled:\s*!this\.model\.running/);
+  assert.match(sheetSrc, /void this\.model\.retryList\(\)/);
+  assert.match(sheetSrc, /primaryRewindTurnItemId\(row\.turn\.entry\)/);
+  assert.match(sheetSrc, /primaryRewindTurnItemId\(this\.model\.cut\.turn\.entry\)/);
+  assert.match(sheetSrc, /row\.turn\.preview/);
+  assert.match(readEts('design/NormalizedPrimitives.ets'), /@Param closeEnabled: boolean = true;/);
 
   assert.match(readEts('components/ConversationTranscriptList.ets'), /stuckRewindItemId:\s*this\.stuckRewindItemId/);
   const branchViews = readEts('components/BranchHistoryViews.ets');
   assert.match(branchViews, /import \{ RewindPointSheet \} from '\.\/rewind\/RewindPointSheet';/);
   assert.match(branchViews, /import \{ RewindStuckTurn \} from '\.\/RewindStuckTurn';/);
-  assert.match(branchViews, /RewindStuckTurn\(\{/);
+  assert.match(branchViews, /RewindStuckTurn\(\{[\s\S]*?enabledState:\s*this\.enabledState/);
   assert.doesNotMatch(branchViews, /RewindStuckTurnButton/);
+  assert.match(branchViews, /@Param rewindOnly: boolean = false;/);
   assert.match(branchViews, /RewindPointSheet\(\{/);
 
   assert.match(modelSrc, /createConversationRewindPointHub/);
@@ -607,4 +647,539 @@ test('Conversation messageAction and runMessageAction gate subagents and route r
   const legacy = makeHost({ rewindAnyPoint: false });
   legacy.host.runMessageAction(msg, 'core/message.rewind-conversation');
   assert.deepEqual(legacy.calls, [['legacy', 'item-1#0', 'conversation']]);
+});
+
+test('P1 #1: multipart image-first target (m#0 -> m#1) canonicalizes cleanly and rejects cross-line mismatch', async () => {
+  const multipartItems = [
+    { id: 'm#0', seq: 1, role: 'user', kind: 'image', text: '' },
+    { id: 'm#1', seq: 2, role: 'user', kind: 'text', text: '<persona-context kind="note">meta</persona-context>\nThis one' },
+    { id: 'a#0', seq: 3, role: 'assistant', kind: 'text', text: 'Reply' },
+  ];
+  assert.equal(primaryRewindTurnItemId(multipartItems.slice(0, 2)), 'm#1');
+  assert.equal(canonicalRewindPointTarget('m#0', multipartItems), 'm#1');
+  assert.equal(canonicalRewindPointTarget('m#1', multipartItems), 'm#1');
+  assert.equal(canonicalRewindPointTarget('a#0', multipartItems), 'a#0');
+  assert.equal(primaryRewindTurnItemId([{ id: 'img#0', seq: 1, role: 'user', kind: 'image', text: '' }]), 'img#0');
+
+  // Server canonicalizes requested m#0 -> m#1 on the same line without moved: true.
+  const w = makeWorld('m#0', {
+    items: multipartItems,
+    preview: { targetItemId: 'm#1', turns: 1, boundary: 'a' },
+    rewindResult: { done: true, prompt: 'This one', inputCleared: true, draftUnchanged: true },
+  });
+  const m = new RewindPointModel('m#0', w.hub);
+  await m.runCheck();
+  assert.equal(m.ready, true, 'same-line canonicalization m#0 -> m#1 must succeed without moved: true');
+  assert.equal(m.error, '');
+  assert.equal(m.cut?.source, 'you');
+  assert.equal(m.cut?.words, 'This one');
+  assert.equal(await m.confirm(), true);
+  assert.deepEqual(w.state.sent, [{ id: 'm#1', stop: undefined, expectedHistory: 'h1', expectedBoundary: 'a' }]);
+  assert.deepEqual(w.state.composed, ['This one']);
+
+  // Cross-line mismatch without moved: true must still be rejected.
+  const mismatch = makeWorld('m#0', {
+    items: multipartItems,
+    preview: { targetItemId: 'other#0', turns: 1, boundary: 'a' },
+  });
+  const mm = new RewindPointModel('m#0', mismatch.hub);
+  await mm.runCheck();
+  assert.equal(mm.ready, false);
+  assert.equal(mm.error, 'session_revision_failed');
+});
+
+test('P1 #2, P1 #3, P2 #1, P2 #3: RewindPointSheet.syncContent() dedupes in-flight checks, tracks first error, retries failed refresh, and refreshes on listSignature change', async () => {
+  const syncStart = sheetSrc.indexOf('  private syncContent(): void {');
+  assert.ok(syncStart >= 0, 'missing syncContent');
+  const syncBody = sheetSrc.slice(syncStart, sheetSrc.indexOf('\n  }', syncStart) + 4);
+  const SheetHarness = new Function(
+    stripTypeScriptTypes(
+      'class SheetHarness {\n' +
+        '  model: any;\n' +
+        '  lastListModel: any = undefined;\n' +
+        '  lastListMark: string = "";\n' +
+        '  lastListPointNull: boolean = false;\n' +
+        syncBody +
+        '\n}',
+    ) + '\nreturn SheetHarness;',
+  )();
+
+  // 1) Streaming markVersion bumps while preview is in flight MUST NOT starve or duplicate preview.
+  let resolvePreview;
+  let previewCalls = 0;
+  let listSig = 'h1|1|0|0|0|0|1|full|0|1';
+  const items = sampleConversation();
+  let pageCalls = [];
+  let pageResponses = [];
+  const hub = {
+    chat: () => ({ history: 'h1', running: true, queuedCount: 0, items, listSignature: listSig }),
+    evaluate: (id, item) => makeWorld(id, { items }).hub.evaluate(id, item),
+    page: async (beforeSeq) => {
+      pageCalls.push(beforeSeq);
+      return pageResponses.shift();
+    },
+    pageError: () => 'offline',
+    item: async () => undefined,
+    preview: (id) => {
+      previewCalls++;
+      return new Promise((resolve) => { resolvePreview = () => resolve({ preview: { targetItemId: id, turns: 1, working: true, boundary: 'b1' } }); });
+    },
+    rewind: async () => ({ done: true, prompt: '' }),
+    compose: () => {},
+  };
+  const model = new RewindPointModel('ask#0', hub);
+  const sheet = new SheetHarness();
+  sheet.model = model;
+  sheet.syncContent();
+  assert.equal(previewCalls, 1);
+  // Rapid streaming updates bump markVersion and invoke syncContent repeatedly.
+  for (let i = 0; i < 5; i++) {
+    items.push({ id: `tok#${i}`, seq: 100 + i, role: 'assistant', kind: 'text', text: 'streaming' });
+    model.noteChatChanged();
+    sheet.syncContent();
+  }
+  assert.equal(previewCalls, 1, 'streaming updates on same checkKey must not cancel or duplicate in-flight preview');
+  resolvePreview();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(model.ready, true, 'single in-flight preview must complete despite streaming updates');
+
+  // 2) First preview failure reads both @Trace checkedKey and @Trace checkError on initial render so UI subscribes.
+  const failWorld = makeWorld('ask#0', { previewAnswers: [{ errorKey: 'session_revision_timeout', failureKey: 'timeout' }] });
+  const failModel = new RewindPointModel('ask#0', failWorld.hub);
+  let checkedKeyReads = 0;
+  let checkErrorReads = 0;
+  let checkedKeyVal = failModel.checkedKey;
+  let checkErrorVal = failModel.checkError;
+  Object.defineProperty(failModel, 'checkedKey', {
+    get() { checkedKeyReads++; return checkedKeyVal; },
+    set(v) { checkedKeyVal = v; },
+    configurable: true,
+  });
+  Object.defineProperty(failModel, 'checkError', {
+    get() { checkErrorReads++; return checkErrorVal; },
+    set(v) { checkErrorVal = v; },
+    configurable: true,
+  });
+  assert.equal(failModel.error, '');
+  assert.ok(checkedKeyReads >= 1, 'initial error read must subscribe to @Trace checkedKey');
+  assert.ok(checkErrorReads >= 1, 'initial error read must subscribe to @Trace checkError without short-circuiting');
+  await failModel.runCheck();
+  assert.equal(failModel.error, 'session_revision_timeout');
+  assert.equal(failModel.ready, false);
+
+  // 3) listMark dedupe refreshes when listSignature (pendingInteractions/revision) changes under identical mark,
+  //    and skips redundant refresh when unrelated session state does not change listSignature.
+  pageResponses = [
+    { items: sampleConversation(), hasMore: false, history: 'h1' },
+    undefined, // simulated failed refresh on an already-exhausted list (more === false)
+    { items: sampleConversation(), hasMore: false, history: 'h1' },
+  ];
+  model.choose(null);
+  sheet.syncContent();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(pageCalls.length, 1);
+  assert.equal(model.more, false);
+
+  // Unrelated session update: markVersion bumps, listMark unchanged -> NO refresh spam.
+  model.noteChatChanged();
+  sheet.syncContent();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(pageCalls.length, 1, 'unchanged listMark must not spam refresh()');
+
+  // pendingInteractions changes while [history, running, queuedCount, endId] stays identical -> triggers refresh (which fails).
+  listSig = 'h1|1|0|1|1|0|1|full|0|1';
+  model.noteChatChanged();
+  sheet.syncContent();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(pageCalls.length, 2, 'pendingInteractions/listSignature change must trigger refresh()');
+  assert.equal(model.listError, 'offline');
+  assert.equal(model.more, false);
+
+  // Failed refresh on exhausted list (more === false) MUST retry refresh via retryList().
+  await model.retryList();
+  assert.equal(pageCalls.length, 3, 'retryList() must retry failed refresh even when more === false');
+  assert.equal(pageCalls[2], undefined, 'retryList() after failed refresh must pass beforeSeq=undefined');
+  assert.equal(model.listError, '');
+});
+
+test('P1 #4 & P1 #5: RewindStuckTurn.recover(), openRewindPointSheet() double-tap & guards, stale onDisappear, and history transition revocation', async () => {
+  // 1) Executable RewindStuckTurn.recover() honors enabledState.
+  const recStart = stuckSrc.indexOf('  private recover(): void {');
+  assert.ok(recStart >= 0);
+  const recBody = stuckSrc.slice(recStart, stuckSrc.indexOf('\n  }', recStart) + 4);
+  const StuckHarness = new Function(
+    'Haptics',
+    stripTypeScriptTypes(
+      'class StuckHarness {\n  itemId: string = "ask#0";\n  enabledState: boolean = true;\n  onRecover: (id: string) => void = () => {};\n' +
+        recBody +
+        '\n}',
+    ) + '\nreturn StuckHarness;',
+  )({ tap() {} });
+  const recovered = [];
+  const stuckComp = new StuckHarness();
+  stuckComp.onRecover = (id) => recovered.push(id);
+  stuckComp.enabledState = false;
+  stuckComp.recover();
+  assert.deepEqual(recovered, [], 'disabled RewindStuckTurn must not fire onRecover');
+  stuckComp.enabledState = true;
+  stuckComp.recover();
+  assert.deepEqual(recovered, ['ask#0']);
+
+  // 2) Executable Conversation.openRewindPointSheet(): branchPickerOpen transition, double-tap dedupe, branchLoading/editState/stuck revalidation.
+  const convSrc = readEts('components/Conversation.ets');
+  const openStart = convSrc.indexOf('  private openRewindPointSheet(');
+  assert.ok(openStart >= 0);
+  const openBody = convSrc.slice(openStart, convSrc.indexOf('\n  }', openStart) + 4);
+  const OpenHarness = new Function(
+    'rewindTurnLine',
+    'createConversationRewindPointHub',
+    stripTypeScriptTypes('class OpenHarness {\n' + openBody + '\n}') + '\nreturn OpenHarness;',
+  )(rewindTurnLine, () => makeWorld('m#1').hub);
+
+  const conv = new OpenHarness();
+  Object.assign(conv, {
+    active: true,
+    viewingHistory: false,
+    branchPickerOpen: true,
+    branchPickerGroup: { group_id: 'g1' },
+    rewindPoint: new RewindPointSheetHost(),
+    model: {
+      connected: true,
+      selected: { key: () => 'k1' },
+      connectionGeneration: () => 1,
+      scope: () => 's1',
+      target: () => 't1',
+      loadChat: async () => {},
+    },
+    revisions: {
+      branchLoading: false,
+      editState: 'idle',
+      rewindPointEligibility: () => ({ canRewind: true }),
+    },
+    messages: {
+      supportsRewindAnyPoint: () => true,
+      canonicalRewindItemId: (id) => (id === 'm#0' ? 'm#1' : id),
+      stuckRewindTurnItemId: () => 'm#1',
+      rewindPointChatSnapshot: () => ({ history: 'h1', running: false, queuedCount: 0, items: [] }),
+      revisionVisibilityRevision: 1,
+      revisionCacheError: '',
+    },
+    getUIContext: () => ({ showAlertDialog() {} }),
+  });
+
+  // Blocked during branchLoading or in-place edit.
+  conv.revisions.branchLoading = true;
+  conv.openRewindPointSheet('m#0', true);
+  assert.equal(conv.rewindPoint.open, false);
+  conv.revisions.branchLoading = false;
+  conv.revisions.editState = 'editing';
+  conv.openRewindPointSheet('m#0', true);
+  assert.equal(conv.rewindPoint.open, false);
+  conv.revisions.editState = 'idle';
+
+  // Stuck revalidation rejects stale stuck item ID.
+  conv.messages.stuckRewindTurnItemId = () => '';
+  conv.openRewindPointSheet('m#0', true);
+  assert.equal(conv.rewindPoint.open, false);
+  conv.messages.stuckRewindTurnItemId = () => 'm#1';
+
+  // Opening from branchPickerOpen closes branchPickerOpen and canonicalizes m#0 -> m#1.
+  conv.openRewindPointSheet('m#0', true);
+  assert.equal(conv.branchPickerOpen, false);
+  assert.equal(conv.branchPickerGroup, undefined);
+  assert.equal(conv.rewindPoint.open, true);
+  const firstModel = conv.rewindPoint.model;
+  assert.equal(firstModel.point, 'm#1');
+
+  // Rapid double-tap with m#0 or m#1 does NOT replace the active model.
+  conv.openRewindPointSheet('m#0', true);
+  conv.openRewindPointSheet('m#1', false);
+  assert.equal(conv.rewindPoint.model, firstModel, 'double-tap must reuse active model without replacing it');
+
+  // 3) Stale native onDisappear from sheet A must NOT close replacement sheet B (before OR after B's onWillAppear).
+  const host = new RewindPointSheetHost();
+  host.present('owner-a', 'ask#0', makeWorld('ask#0').hub);
+  const sheetA = host.model;
+  host.beginPresentation(); // A appears
+  host.close(true);
+  host.present('owner-a', 'sup#0', makeWorld('sup#0').hub);
+  const sheetB = host.model;
+  // A's late onDisappear BEFORE B's onWillAppear:
+  host.endPresentation();
+  assert.equal(host.open, true, 'stale A onDisappear before B onWillAppear must not close B');
+  assert.equal(host.model, sheetB);
+  // Now test A's late onDisappear AFTER C's onWillAppear:
+  host.beginPresentation(); // B appears -> queue [B]
+  host.close(true);
+  host.present('owner-a', 'news#0', makeWorld('news#0').hub);
+  const sheetC = host.model;
+  host.beginPresentation(); // C appears -> queue [B, C]
+  host.endPresentation(); // B's late onDisappear shifts B -> C stays open!
+  assert.equal(host.open, true, 'stale B onDisappear after C onWillAppear must not close C');
+  assert.equal(host.model, sheetC);
+  sheetC.running = true;
+  assert.equal(host.canDismiss(), false, 'canDismiss must reject while active sheet is running');
+  host.endPresentation(); // C cannot close while running
+  assert.equal(host.open, true);
+  sheetC.running = false;
+  host.beginPresentation();
+  assert.equal(host.canDismiss(), true);
+  host.endPresentation();
+  assert.equal(host.open, false);
+  assert.notEqual(sheetA, sheetB);
+
+  // 4) Entering history in ConversationMessages advances revisionVisibilityRevision and revokes in-flight rewind ACK.
+  const msgsSrc = readEts('models/ConversationMessages.ets');
+  assert.match(msgsSrc, /this\.syncHistoryRevisionVisibility\(view\.viewing_history \|\| keepBranchWhileLoading, this\.revisions\.branchLoading\)/);
+  const extractPriv = (name) => {
+    const start = msgsSrc.indexOf('  private ' + name + '(');
+    assert.ok(start >= 0, `missing ${name}`);
+    const firstLine = msgsSrc.slice(start, msgsSrc.indexOf('\n', start));
+    return firstLine.endsWith('}') ? firstLine : msgsSrc.slice(start, msgsSrc.indexOf('\n  }', start) + 4);
+  };
+  const VisHarness = new Function(
+    stripTypeScriptTypes(
+      'class VisHarness {\n' +
+        '  viewingHistory: boolean = false;\n' +
+        '  wasBranchLoading: boolean = false;\n' +
+        '  revisionVisibilityRevision: number = 10;\n' +
+        '  revisionMenuLease: any = { id: "lease" };\n' +
+        extractPriv('syncHistoryRevisionVisibility') + '\n' +
+        extractPriv('invalidateRevisionMenuContext') + '\n' +
+        '}',
+    ) + '\nreturn VisHarness;',
+  )();
+  const visState = new VisHarness();
+  let resolveRewind;
+  let reloaded = 0;
+  let dialogs = 0;
+  let draft = 'keep draft';
+  const row = { key: () => 'r1', machine: 'm1', session: 's1', id: 's1', data: () => ({ can_fork: true }) };
+  const client = {
+    selected: row,
+    connected: true,
+    draft,
+    draftRevision: 'd1',
+    connectionGeneration: () => 1,
+    scope: () => 'sc',
+    target: () => 'tg',
+    owns: () => true,
+    updateDraft: (w) => { draft = w; client.draft = w; },
+    persistDraft: async () => {},
+  };
+  const rev = {
+    isCurrent: () => true,
+    currentEpoch: () => 1,
+    rewindPointEligibility: () => ({ canRewind: true, needsStop: false, blockReason: null, alternative: null, restoresText: true }),
+    canFork: () => false,
+    fingerprint: () => '',
+    previewRewindPoint: async () => ({ targetItemId: 'ask#0', turns: 1, boundary: 'b1' }),
+    rewindToPoint: () => new Promise((resolve) => { resolveRewind = resolve; }),
+  };
+  const hub = createConversationRewindPointHub({
+    uiContext: { showAlertDialog: () => { dialogs++; } },
+    model: client,
+    revisions: rev,
+    snapshot: () => ({ history: 'h1', running: false, queuedCount: 0, items: sampleConversation() }),
+    visibilityRevision: () => visState.revisionVisibilityRevision,
+    onCacheError: () => {},
+    onReloadOriginal: (still) => { if (still()) reloaded++; },
+  });
+  const inflightModel = new RewindPointModel('ask#0', hub);
+  await inflightModel.runCheck();
+  const confirmP = inflightModel.confirm();
+  await Promise.resolve();
+  // User enters history while rewind is in flight -> real syncHistoryRevisionVisibility increments revisionVisibilityRevision!
+  visState.syncHistoryRevisionVisibility(true, false);
+  assert.equal(visState.revisionVisibilityRevision, 11);
+  assert.equal(visState.revisionMenuLease, undefined);
+  resolveRewind({
+    state: 'done',
+    prompt: 'Rewound words',
+    inputCleared: true,
+    capturedDraft: 'keep draft',
+    capturedDraftRevision: 'd1',
+    draftUnchanged: true,
+    canFillDraft: false,
+  });
+  assert.equal(await confirmP, false, 'history transition must revoke in-flight rewind ACK');
+  assert.equal(reloaded, 0, 'revoked rewind ACK must not reload conversation');
+  assert.equal(dialogs, 0, 'revoked rewind ACK must not show draft replacement dialog');
+  assert.equal(draft, 'keep draft', 'revoked rewind ACK must not modify draft');
+  // Branch loading start (false -> true) also bumps revisionVisibilityRevision even before viewingHistory flips.
+  visState.syncHistoryRevisionVisibility(false, false);
+  const beforeLoad = visState.revisionVisibilityRevision;
+  visState.syncHistoryRevisionVisibility(false, true);
+  assert.equal(visState.revisionVisibilityRevision, beforeLoad + 1);
+});
+
+test('P1 #6: unloaded before_compact reply withholds row.branch so UI never offers a dead-end Branch button', async () => {
+  const conv = sampleConversation();
+  const row = { key: () => 'r1', machine: 'm1', session: 's1', id: 's1', data: () => ({ can_fork: true }) };
+  const client = {
+    selected: row,
+    connected: true,
+    draft: '',
+    draftRevision: 'd1',
+    connectionGeneration: () => 1,
+    scope: () => 'sc',
+    target: () => 'tg',
+    owns: () => true,
+  };
+  let loadedReplies = new Set(); // tripA#0 is NOT loaded in live SessionRevision.items
+  const rev = {
+    isCurrent: () => true,
+    currentEpoch: () => 1,
+    rewindPointEligibility: (id, item) => makeWorld(id, { items: conv, canFork: true }).hub.evaluate(id, item),
+    canFork: (replyId) => loadedReplies.has(replyId),
+    fingerprint: (replyId) => (loadedReplies.has(replyId) ? 'fp-' + replyId : ''),
+    loadTurnPickerPage: async () => ({ items: conv, hasMore: false, history: 'h1' }),
+    rewindPointError: '',
+  };
+  const hub = createConversationRewindPointHub({
+    uiContext: { showAlertDialog: () => {} },
+    model: client,
+    revisions: rev,
+    snapshot: () => ({ history: 'h1', running: false, queuedCount: 0, items: conv.slice(4) }),
+    visibilityRevision: () => 1,
+    onCacheError: () => {},
+    onReloadOriginal: () => {},
+  });
+
+  // Unloaded replyBefore ('tripA#0') -> row.branch withheld, copy switches to no-branch variant.
+  const m1 = new RewindPointModel('ask#0', hub);
+  m1.choose(null);
+  await m1.refresh();
+  const oldRowUnloaded = m1.rows.find((r) => r.id === 'old#0');
+  assert.equal(oldRowUnloaded?.point.blockReason, 'before_compact');
+  assert.equal(oldRowUnloaded?.branch, undefined, 'unloaded reply must withhold Branch button');
+  assert.equal(oldRowUnloaded?.blockedKey, 'rewind_point_blocked_before_compact_no_branch');
+
+  // Once replyBefore ('tripA#0') IS loaded in live SessionRevision.items -> row.branch offered cleanly.
+  loadedReplies = new Set(['tripA#0']);
+  const m2 = new RewindPointModel('ask#0', hub);
+  m2.choose(null);
+  await m2.refresh();
+  const oldRowLoaded = m2.rows.find((r) => r.id === 'old#0');
+  assert.equal(oldRowLoaded?.branch, 'tripA#0');
+  assert.equal(oldRowLoaded?.blockedKey, 'rewind_point_blocked_before_compact');
+});
+
+test('P1 #7: stuckRewindTurnItemId() caches across renders without copying transcriptItems and SessionRevision indexes prompts once per snapshot', () => {
+  const msgsSrc = readEts('models/ConversationMessages.ets');
+  const extractMsg = (name) => {
+    const start = msgsSrc.indexOf('  ' + name + '(');
+    assert.ok(start >= 0, `missing ConversationMessages.${name}`);
+    const firstLine = msgsSrc.slice(start, msgsSrc.indexOf('\n', start));
+    return firstLine.endsWith('}') ? firstLine : msgsSrc.slice(start, msgsSrc.indexOf('\n  }', start) + 4);
+  };
+  const WireStub = {
+    text: (obj, key) => (obj && typeof obj[key] === 'string' ? obj[key] : ''),
+    bool: (obj, key) => obj?.[key] === true,
+  };
+  const MsgHarness = new Function(
+    'Wire',
+    'stuckRewindTurn',
+    'canonicalRewindPointTarget',
+    stripTypeScriptTypes(
+      'class MsgHarness {\n' +
+        '  viewingHistory: boolean = false;\n' +
+        '  stuckRewindCacheKey: string = "";\n' +
+        '  stuckRewindCacheSelRaw: string = "";\n' +
+        '  stuckRewindCacheSessRaw: string = "";\n' +
+        '  stuckRewindCacheConvRaw: string = "";\n' +
+        '  stuckRewindCacheValue: string = "";\n' +
+        extractMsg('stuckRewindTurnItemId') +
+        '\n}',
+    ) + '\nreturn MsgHarness;',
+  )(WireStub, stuckRewindTurn, canonicalRewindPointTarget);
+
+  let transcriptCopies = 0;
+  let items = [
+    { id: 'm#0', seq: 1, role: 'user', kind: 'image', text: '' },
+    { id: 'm#1', seq: 2, role: 'user', kind: 'text', text: 'Failed prompt' },
+    { id: 'e#0', seq: 3, role: 'assistant', kind: 'provider_error', text: 'boom' },
+  ];
+  const selRow = {
+    key: () => 'row-1',
+    state: 'idle',
+    raw: '{"capabilities":{"rewind_any_point":true}}',
+    data: () => ({ capabilities: { rewind_any_point: true } }),
+  };
+  const m = new MsgHarness();
+  Object.assign(m, {
+    supportsRewindAnyPoint: () => true,
+    model: {
+      connected: true,
+      isChat: () => true,
+      selected: selRow,
+      target: () => 't1',
+      revisionItemsVersion: 1,
+      viewerRole: 'full',
+      decision: undefined,
+      revisionSessionRow: () => selRow,
+      revisionConversationRow: () => undefined,
+      hasLocalSendInFlight: () => false,
+      hasCompactionInFlight: () => false,
+      transcriptItems: () => {
+        transcriptCopies++;
+        return items.slice();
+      },
+    },
+    revisions: {
+      rewindState: 'idle',
+      branchLoading: false,
+      editState: 'idle',
+      branchRevision: 0,
+      currentEpoch: () => 1,
+      isCurrent: () => true,
+      rewindPointEligibility: () => ({ canRewind: true }),
+    },
+  });
+
+  // First call computes & canonicalizes multipart m#0 -> m#1.
+  assert.equal(m.stuckRewindTurnItemId(), 'm#1');
+  assert.equal(transcriptCopies, 1);
+  // Repeated renders hit O(1) cache without copying transcriptItems().
+  assert.equal(m.stuckRewindTurnItemId(), 'm#1');
+  assert.equal(m.stuckRewindTurnItemId(), 'm#1');
+  assert.equal(transcriptCopies, 1, 'repeated renders must not copy transcriptItems() on cache hit');
+  // Bumping revisionItemsVersion invalidates cache and recomputes.
+  m.model.revisionItemsVersion = 2;
+  items = [...items, { id: 'ok#0', seq: 4, role: 'assistant', kind: 'text', text: 'Recovered' }];
+  assert.equal(m.stuckRewindTurnItemId(), '');
+  assert.equal(transcriptCopies, 2);
+
+  // SessionRevision promptForItem builds the prompt map ONCE per items snapshot.
+  const revSrc = readEts('models/SessionRevision.ets');
+  const pStart = revSrc.indexOf('  private promptForItem(');
+  assert.ok(pStart >= 0, 'missing SessionRevision.promptForItem');
+  const pBody = revSrc.slice(pStart, revSrc.indexOf('\n  }', pStart) + 4);
+  let promptScans = 0;
+  const RevPromptHarness = new Function(
+    'sessionRevisionEntry',
+    'sessionRevisionPrompts',
+    stripTypeScriptTypes(
+      'class RevPromptHarness {\n' +
+        '  items: any[] = [];\n' +
+        '  promptIndexSnapshot: any = undefined;\n' +
+        '  promptByEntry: Map<string, any> = new Map();\n' +
+        pBody +
+        '\n}',
+    ) + '\nreturn RevPromptHarness;',
+  )(sessionRevisionEntry, (list) => {
+    promptScans++;
+    return sessionRevisionPrompts(list);
+  });
+  const rh = new RevPromptHarness();
+  rh.items = sampleConversation();
+  assert.ok(rh.promptForItem('ask#0'));
+  assert.ok(rh.promptForItem('trip#0'));
+  assert.ok(rh.promptForItem('old#0'));
+  assert.equal(rh.promptForItem('sup#0'), undefined);
+  assert.equal(promptScans, 1, 'prompt index must scan snapshot only once across multiple turn lookups');
+  // Replacing snapshot rebuilds index once.
+  rh.items = sampleConversation();
+  assert.ok(rh.promptForItem('ask#0'));
+  assert.equal(promptScans, 2);
 });

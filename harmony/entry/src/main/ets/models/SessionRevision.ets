@@ -4,11 +4,12 @@ import {
   sessionRevisionEntry,
   sessionRevisionFingerprint,
   sessionRevisionHydrationMatches,
-  sessionRevisionPromptForItem,
+  sessionRevisionPrompts,
   sessionRevisionSnapshot,
   sessionRevisionTarget,
 } from '../core/SessionRevision';
 import type {
+  SessionRevisionPrompt,
   SessionRevisionReason,
   SessionRevisionRestore,
   SessionRevisionTarget as RevisionTarget,
@@ -232,6 +233,8 @@ export class SessionRevision {
   private ownerMachine: string = '';
   private ownerSession: string = '';
   private items: TranscriptItem[] = [];
+  private promptIndexSnapshot: readonly TranscriptItem[] | undefined = undefined;
+  private promptByEntry: Map<string, SessionRevisionPrompt> = new Map<string, SessionRevisionPrompt>();
   private currentHistory: string = '';
   private currentTailBranches: TailBranchSummary[] = [];
   private visible: boolean = false;
@@ -283,6 +286,8 @@ export class SessionRevision {
     this.ownerMachine = row.machine;
     this.ownerSession = sessionId(row);
     this.items = sessionRevisionSnapshot(items);
+    this.promptIndexSnapshot = undefined;
+    this.promptByEntry.clear();
     this.currentHistory = history;
     this.currentTailBranches = tailBranches.slice();
     this.visible = visible;
@@ -307,6 +312,8 @@ export class SessionRevision {
   ): void {
     if (!this.visible) return;
     this.items = sessionRevisionSnapshot(items);
+    this.promptIndexSnapshot = undefined;
+    this.promptByEntry.clear();
     if (history !== undefined) this.currentHistory = history;
     if (tailBranches !== undefined) this.currentTailBranches = tailBranches.slice();
     if (this.editState === 'editing' && this.editItemId) {
@@ -325,6 +332,8 @@ export class SessionRevision {
     this.visible = false;
     this.epoch++;
     this.items = [];
+    this.promptIndexSnapshot = undefined;
+    this.promptByEntry.clear();
     this.currentHistory = '';
     this.currentTailBranches = [];
     this.model = undefined;
@@ -897,7 +906,7 @@ export class SessionRevision {
     if (!elig.canEditInPlace || this.rewindGate(itemId, true) !== '') return false;
     const model = this.model, row = model?.selected;
     if (!model || !row) return false;
-    const prompt = sessionRevisionPromptForItem(this.items, itemId);
+    const prompt = this.promptForItem(itemId);
     const item = this.items.find((candidate: TranscriptItem) => candidate.id === itemId);
     if (!prompt || !item) return false;
     const rawText = prompt.raw;
@@ -1365,8 +1374,23 @@ export class SessionRevision {
     };
   }
 
+  private promptForItem(itemId: string): SessionRevisionPrompt | undefined {
+    const entry = sessionRevisionEntry(itemId);
+    if (entry === undefined) return undefined;
+    if (this.promptIndexSnapshot !== this.items) {
+      this.promptIndexSnapshot = this.items;
+      const next = new Map<string, SessionRevisionPrompt>();
+      const prompts = sessionRevisionPrompts(this.items);
+      for (let i = 0; i < prompts.length; i++) {
+        next.set(prompts[i].entry, prompts[i]);
+      }
+      this.promptByEntry = next;
+    }
+    return this.promptByEntry.get(entry);
+  }
+
   private buildEligibilityItem(item: TranscriptItem): RewindEligibilityItem {
-    const prompt = sessionRevisionPromptForItem(this.items, item.id);
+    const prompt = this.promptForItem(item.id);
     const hasImages = prompt ? prompt.hasImages : (item.kind === 'image' && !imageHasToolUse(item));
     const imageOnly = prompt ? prompt.imageOnly : (item.kind === 'image' && !imageHasToolUse(item));
     const from = typeof item['from'] === 'string' ? item['from'] as string : '';

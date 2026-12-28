@@ -61,6 +61,7 @@ export interface RewindPointExecuteResult {
 export interface RewindPointHub {
   readonly chat: () => RewindPointChatSnapshot;
   readonly evaluate: (itemId: string, item?: TranscriptItem) => RewindPointEligibility;
+  readonly canBranch?: (replyItemId: string) => boolean;
   readonly page: (beforeSeq: number | undefined) => Promise<RewindPointPageResult | undefined>;
   readonly pageError: () => string;
   readonly item: (itemId: string) => Promise<TranscriptItem | undefined>;
@@ -103,6 +104,13 @@ function readPromptDisplayWords(raw: string): string {
   return raw.trim();
 }
 
+function rewindPointTargetsMatch(requested: string, resolved: string, moved: boolean | undefined): boolean {
+  if (moved === true || resolved === requested) return true;
+  if (!requested.includes('#') || !resolved.includes('#')) return false;
+  const requestedLine = rewindTurnLine(requested);
+  return requestedLine.length > 0 && requestedLine === rewindTurnLine(resolved);
+}
+
 @ObservedV2
 export class RewindPointModel {
   @Trace point: string | null = null;
@@ -122,11 +130,13 @@ export class RewindPointModel {
   @Trace markVersion: number = 0;
 
   private readonly hub: RewindPointHub;
-  private chosenMark: string = '';
-  private checkedKey: string = '';
-  private checkedPoint: string | null = null;
-  private checkedAttempt: number = -1;
-  private retryStopKey: string = '';
+  @Trace private chosenMark: string = '';
+  @Trace private checkedKey: string = '';
+  @Trace private checkedPoint: string | null = null;
+  @Trace private checkedAttempt: number = -1;
+  @Trace private retryStopKey: string = '';
+  private checkingKey: string = '';
+  private failedOlder: boolean = false;
   private history: string = '';
   private heldMark: string = '';
   private items: TranscriptItem[] = [];
@@ -148,6 +158,7 @@ export class RewindPointModel {
     this.checkedPoint = null;
     this.checkedAttempt = -1;
     this.retryStopKey = '';
+    this.checkingKey = '';
     this.history = '';
   }
 
@@ -160,6 +171,7 @@ export class RewindPointModel {
     this.more = true;
     this.loading = false;
     this.listError = '';
+    this.failedOlder = false;
   }
 
   private listHistoryMatches(chatHistory: string): boolean {
@@ -174,7 +186,7 @@ export class RewindPointModel {
       this.point !== null &&
       this.checkedPoint === this.point &&
       this.checkedAttempt === this.attempt &&
-      (this.preview.targetItemId === this.point || this.preview.moved === true) &&
+      rewindPointTargetsMatch(this.point, this.preview.targetItemId, this.preview.moved) &&
       key.length > 0 &&
       this.checkedKey === key
     );
@@ -185,6 +197,12 @@ export class RewindPointModel {
     if (this.running || this.done) return this.heldMark;
     const chat = this.hub.chat();
     return version >= 0 ? buildRewindPointMark(chat.history, chat.running, chat.queuedCount, chat.items) : '';
+  }
+
+  get listMark(): string {
+    const mark = this.currentMark();
+    const signature = this.hub.chat().listSignature ?? '';
+    return signature.length > 0 ? mark + '|' + signature : mark;
   }
 
   /** Called when the host chat snapshot changes so stale previews automatically re-check. */
@@ -221,9 +239,10 @@ export class RewindPointModel {
   }
 
   get error(): string {
+    const checkErr = this.checkError;
     if (this.failure.length > 0) return this.failure;
     const key = this.checkKey;
-    return key.length > 0 && this.checkedKey === key ? this.checkError : '';
+    return key.length > 0 && this.checkedKey === key ? checkErr : '';
   }
 
   get canRetryStop(): boolean {
@@ -266,30 +285,37 @@ export class RewindPointModel {
     const target = this.point;
     const attempt = this.attempt;
     const key = this.checkKey;
-    if (target === null || key.length === 0 || this.running || this.done || this.checkedKey === key) return;
+    if (target === null || key.length === 0 || this.running || this.done || this.checkedKey === key || this.checkingKey === key) return;
     const seq = ++this.checkSeq;
+    this.checkingKey = key;
     const chat = this.hub.chat();
-    const res = await this.hub.preview(target);
-    if (seq !== this.checkSeq || this.running || this.done || this.point !== target || this.attempt !== attempt || key !== this.checkKey) return;
-    if (!res.preview || (res.preview.targetItemId !== target && res.preview.moved !== true)) {
-      this.clearCheckedPreview();
-      this.failureKey = res.failureKey ?? 'failed';
-      this.checkError = res.errorKey ?? 'session_revision_failed';
+    try {
+      const res = await this.hub.preview(target);
+      if (seq !== this.checkSeq || this.running || this.done || this.point !== target || this.attempt !== attempt || key !== this.checkKey) return;
+      if (!res.preview || !rewindPointTargetsMatch(target, res.preview.targetItemId, res.preview.moved)) {
+        this.clearCheckedPreview();
+        this.failureKey = res.failureKey ?? 'failed';
+        this.checkError = res.errorKey ?? 'session_revision_failed';
+        this.checkedKey = key;
+        return;
+      }
+      const nextCut = await this.resolveCut(res.preview, chat);
+      if (seq !== this.checkSeq || this.running || this.done || this.point !== target || this.attempt !== attempt || key !== this.checkKey) return;
+      this.preview = res.preview;
+      this.cut = nextCut;
+      this.checkError = '';
+      this.failure = '';
+      this.failureKey = '';
+      this.retryStopKey = '';
+      this.history = chat.history;
+      this.checkedPoint = target;
+      this.checkedAttempt = attempt;
       this.checkedKey = key;
-      return;
+    } finally {
+      if (seq === this.checkSeq && this.checkingKey === key) {
+        this.checkingKey = '';
+      }
     }
-    const nextCut = await this.resolveCut(res.preview, chat);
-    if (seq !== this.checkSeq || this.running || this.done || this.point !== target || this.attempt !== attempt || key !== this.checkKey) return;
-    this.preview = res.preview;
-    this.cut = nextCut;
-    this.checkError = '';
-    this.failure = '';
-    this.failureKey = '';
-    this.retryStopKey = '';
-    this.history = chat.history;
-    this.checkedPoint = target;
-    this.checkedAttempt = attempt;
-    this.checkedKey = key;
   }
 
   private async resolveCut(answer: RewindPointPreview, chat: RewindPointChatSnapshot): Promise<RewindPointCut | undefined> {
@@ -446,6 +472,15 @@ export class RewindPointModel {
     await this.read(this.beforeSeq !== undefined);
   }
 
+  async retryList(): Promise<void> {
+    if (this.loading) return;
+    if (this.failedOlder && this.beforeSeq !== undefined) {
+      await this.read(true);
+    } else {
+      await this.read(false);
+    }
+  }
+
   private async read(older: boolean): Promise<void> {
     const expectedHistory = this.listHistory;
     const liveBefore = this.hub.chat().history;
@@ -453,11 +488,13 @@ export class RewindPointModel {
     const mine = this.reads;
     this.loading = true;
     this.listError = '';
+    this.failedOlder = false;
     const page = await this.hub.page(older ? this.beforeSeq : undefined);
     if (mine !== this.reads) return;
     const liveNow = this.hub.chat().history;
     if (!page) {
       this.loading = false;
+      this.failedOlder = older;
       this.listError = this.hub.pageError() || 'session_revision_failed';
       return;
     }
@@ -512,7 +549,10 @@ export class RewindPointModel {
     const turns = listRewindTurns(this.items).reverse();
     this.rows = turns.map((turn: RewindTurn): RewindPointRow => {
       const point = this.hub.evaluate(turn.item.id, turn.item);
-      const branch = point.alternative === 'branch' ? turn.replyBefore : undefined;
+      const candidateBranch = point.alternative === 'branch' ? turn.replyBefore : undefined;
+      const branch = candidateBranch !== undefined && (!this.hub.canBranch || this.hub.canBranch(candidateBranch))
+        ? candidateBranch
+        : undefined;
       const blockedKey = point.blockReason !== null
         ? rewindPointBlockStringKey(point.blockReason, branch !== undefined)
         : '';
@@ -526,11 +566,52 @@ export class RewindPointSheetHost {
   @Trace open: boolean = false;
   @Trace model: RewindPointModel | undefined = undefined;
   private ownerKey: string = '';
+  private presentations: RewindPointModel[] = [];
+
+  isShowing(ownerKey: string, itemId: string): boolean {
+    const active = this.model;
+    if (!this.open || !active || this.ownerKey !== ownerKey || active.point === null) return false;
+    return rewindPointTargetsMatch(active.point, itemId, false);
+  }
 
   present(ownerKey: string, startItemId: string, hub: RewindPointHub): void {
+    const wasOpen = this.open;
     this.ownerKey = ownerKey;
-    this.model = new RewindPointModel(startItemId, hub);
+    const next = new RewindPointModel(startItemId, hub);
+    this.model = next;
     this.open = true;
+    if (wasOpen && this.presentations.length > 0) {
+      this.presentations[this.presentations.length - 1] = next;
+    }
+  }
+
+  beginPresentation(): RewindPointModel | undefined {
+    const active = this.model;
+    if (active) {
+      this.presentations.push(active);
+    }
+    return active;
+  }
+
+  canDismiss(captured?: RewindPointModel): boolean {
+    const target = captured ?? this.model;
+    if (!target || this.model !== target) return true;
+    return !target.running;
+  }
+
+  endPresentation(captured?: RewindPointModel): void {
+    let target: RewindPointModel | undefined = captured;
+    if (target !== undefined) {
+      const idx = this.presentations.indexOf(target);
+      if (idx >= 0) this.presentations.splice(idx, 1);
+    } else if (this.presentations.length > 0) {
+      target = this.presentations.shift();
+    } else if (!this.open) {
+      target = this.model;
+    }
+    if (target && this.model === target && !target.running) {
+      this.close(true);
+    }
   }
 
   sync(currentOwnerKey: string, eligible: boolean): void {
@@ -602,6 +683,11 @@ export function createConversationRewindPointHub(host: ConversationRewindPointHo
       stillOriginal()
         ? host.revisions.rewindPointEligibility(itemId, item)
         : { canRewind: false, needsStop: false, blockReason: 'unsupported', alternative: null, restoresText: false },
+    canBranch: (replyItemId: string): boolean =>
+      stillOriginal() &&
+      replyItemId.length > 0 &&
+      host.revisions.canFork(replyItemId) &&
+      host.revisions.fingerprint(replyItemId).length > 0,
     page: async (beforeSeq: number | undefined): Promise<RewindPointPageResult | undefined> => {
       if (!stillOriginal()) return undefined;
       const result = await host.revisions.loadTurnPickerPage(beforeSeq);

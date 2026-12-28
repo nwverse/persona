@@ -1,6 +1,7 @@
 import { i18n } from '@kit.LocalizationKit';
 import {
   buildRewindPointFactSpecs,
+  primaryRewindTurnItemId,
   rewindTurnSourceStringKey,
 } from '../../core/RewindPoints';
 import type {
@@ -124,7 +125,7 @@ export struct RewindPointSheet {
       this.lastListMark = '';
     }
     if (this.model.point === null) {
-      const mark = this.model.currentMark();
+      const mark = this.model.listMark;
       if (!this.lastListPointNull || mark !== this.lastListMark) {
         this.lastListPointNull = true;
         this.lastListMark = mark;
@@ -291,7 +292,9 @@ export struct RewindPointSheet {
                 .enabled(!this.model.running)
                 .onClick(() => {
                   Haptics.tap();
-                  if (this.model.cut?.turn) this.model.choose(this.model.cut.turn.id);
+                  if (this.model.cut?.turn) {
+                    this.model.choose(primaryRewindTurnItemId(this.model.cut.turn.entry) || this.model.cut.turn.id);
+                  }
                 })
                 .id('chat.rewind_point.whole_turn')
               }
@@ -459,7 +462,7 @@ export struct RewindPointSheet {
               .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCard })
               .onClick(() => {
                 Haptics.tap();
-                this.model.choose(row.id);
+                this.model.choose(primaryRewindTurnItemId(row.turn.entry) || row.id);
               })
               .id('chat.rewind_point.turn.' + row.id)
             } else {
@@ -515,7 +518,15 @@ export struct RewindPointSheet {
             }
           }
         },
-        (row: RewindPointRow) => row.id + ':' + String(row.point.canRewind) + ':' + row.blockedKey + ':' + (row.branch ?? ''),
+        (row: RewindPointRow) => [
+          row.id,
+          String(row.point.canRewind),
+          row.blockedKey,
+          row.branch ?? '',
+          row.turn.source,
+          row.turn.preview,
+          String(parseItemTimestampMs(row.turn.item)),
+        ].join('|'),
       )
 
       ListItem() {
@@ -541,7 +552,7 @@ export struct RewindPointSheet {
               .backgroundColor(Colors.control)
               .onClick(() => {
                 Haptics.tap();
-                void this.model.loadOlder();
+                void this.model.retryList();
               })
               .id('chat.rewind_point.load_earlier')
             }
@@ -597,6 +608,7 @@ export struct RewindPointSheet {
       PersonaSheetHeader({
         title: tr(this.model.point === null ? 'rewind_point_list_title' : 'rewind_point_confirm_title'),
         closeIdentity: 'chat.rewind_point.close',
+        closeEnabled: !this.model.running,
         showDivider: true,
         onClose: () => this.handleClose(),
       })

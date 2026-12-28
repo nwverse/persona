@@ -342,6 +342,7 @@ export struct RewoundTailRow {
       if (this.stuckRewindItemId.length > 0) {
         RewindStuckTurn({
           itemId: this.stuckRewindItemId,
+          enabledState: this.enabledState,
           onRecover: (itemId: string): void => this.onRewindStuckTurn(itemId),
         })
       }
@@ -355,6 +356,7 @@ export struct BranchHistorySheet {
   @Require @Param revisions: SessionRevision;
   @Param group: BranchGroupMeta | undefined = undefined;
   @Param tailBranches: readonly TailBranchSummary[] = [];
+  @Param rewindOnly: boolean = false;
   @Param rewindPoint: RewindPointModel | undefined = undefined;
   @Param personaName: string = '';
   @Event onRewindDone: (finished: RewindPointModel) => void = (_finished: RewindPointModel): void => {};
@@ -379,14 +381,16 @@ export struct BranchHistorySheet {
   }
 
   build() {
-    if (this.rewindPoint) {
-      RewindPointSheet({
-        model: this.rewindPoint,
-        personaName: this.personaName,
-        onDone: (finished: RewindPointModel): void => this.onRewindDone(finished),
-        onBranch: (itemId: string): void => this.onRewindBranch(itemId),
-        onClose: (): void => this.onClose(),
-      })
+    if (this.rewindOnly) {
+      if (this.rewindPoint) {
+        RewindPointSheet({
+          model: this.rewindPoint,
+          personaName: this.personaName,
+          onDone: (finished: RewindPointModel): void => this.onRewindDone(finished),
+          onBranch: (itemId: string): void => this.onRewindBranch(itemId),
+          onClose: (): void => this.onClose(),
+        })
+      }
     } else {
       Column({ space: 0 }) {
       PersonaSheetHeader({
