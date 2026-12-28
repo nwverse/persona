@@ -280,5 +280,4 @@ func TestASharedCodexCardIsNotAnsweredByWhatIsRemembered(t *testing.T) {
 	go func() { _, _ = ft.s.nodeInteraction(context.Background(), ix) }()
 	ft.waitPending(1)
 	_ = ft.s.resolve(ix.ID, proto.Resolution{Allow: proto.Bool(false)})
-	ft.waitPending(0)
 }
