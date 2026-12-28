@@ -4424,21 +4424,27 @@ def _content(args):
 def _loaded(specs, private, args=None):
     try:
         relays = outbound.relay_roots(private)
-        items = [outbound.load(kind, path, private, relay_roots=relays) for kind, path in specs]
         # The hub relays a sandboxed file into its data directory and records the
         # host source path under __persona_media_relay. Show the source path on
         # the card and in fingerprints, not the internal staging path; the bytes
         # were read from the staging copy after the hub's host-side checks.
         meta = (args or {}).get("__persona_media_relay")
+        by_kind = {}
         if isinstance(meta, dict):
-            by_kind = {}
             for value in meta.values():
                 if isinstance(value, dict) and value.get("kind"):
                     by_kind.setdefault(value["kind"], value)
-            for item in items:
-                entry = by_kind.get(item["kind"])
-                if entry and isinstance(entry.get("source"), str) and entry["source"]:
-                    item["path"] = entry["source"]
+        items = [
+            outbound.load(
+                kind, path, private, relay_roots=relays,
+                source_path=(by_kind.get(kind) or {}).get("source"),
+            )
+            for kind, path in specs
+        ]
+        for item in items:
+            entry = by_kind.get(item["kind"])
+            if entry and isinstance(entry.get("source"), str) and entry["source"]:
+                item["path"] = entry["source"]
         return items
     except outbound.MediaError as e:
         raise RpcError(str(e), "invalid_params") from e

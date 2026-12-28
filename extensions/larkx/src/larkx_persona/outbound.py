@@ -80,7 +80,7 @@ def relay_roots(private):
                  for root in private if root)
 
 
-def load(kind, path, private=(), *, hook_image=False, hook_image_roots=(), relay_roots=()):
+def load(kind, path, private=(), *, hook_image=False, hook_image_roots=(), relay_roots=(), source_path=None):
     """The file at path as it will be sent: a dict with kind, path, name, size, mime, label, sha256, width/height for
     a picture, and data, its bytes. Read through one descriptor that refuses a symbolic link, so what is checked is
     what is read. private: directories (this program's data directory) nothing may be sent from."""
@@ -97,11 +97,15 @@ def load(kind, path, private=(), *, hook_image=False, hook_image_roots=(), relay
     )
     in_hub_relay = any(root and _inside(real, root) for root in relay_roots)
     if in_hub_relay:
-        # The hub validated the host path before copying into this exact
-        # hub-managed directory. The data directory itself lives under the
-        # hub's .persona tree, so ancestor secret-directory rules do not apply
-        # here; keep only the file-name credential checks as defense in depth.
+        # The hub validated the frozen host source before copying into this
+        # exact hub-managed directory. Re-run the extension's own source-path
+        # policy as defense in depth; the staging directory itself lives under
+        # the hub's .persona tree, so only the frozen source ancestors apply.
         _refuse_secret_name(os.path.basename(real))
+        if source_path:
+            source_real = os.path.realpath(source_path)
+            _refuse_secret(source_path)
+            _refuse_secret(source_real)
     elif not in_hook_dir:
         _refuse_secret(full)
         _refuse_secret(real)

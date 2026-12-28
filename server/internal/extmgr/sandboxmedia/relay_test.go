@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 var pngHeader = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
@@ -175,6 +176,34 @@ func TestRefusesSystemDirAndOtherSecretNames(t *testing.T) {
 		if _, err := Prepare(context.Background(), data, args, map[string]bool{"file": true}); err == nil {
 			t.Fatalf("%s must be refused", name)
 		}
+	}
+	// Credential stores can be several ordinary-looking path components below
+	// the home directory; the component run must still be recognized.
+	for _, rel := range []string{
+		filepath.Join(".config", "gh", "hosts.yml"),
+		filepath.Join(".config", "gcloud", "application_default_credentials.json"),
+		filepath.Join(".local", "share", "keyrings", "login.keyring"),
+	} {
+		p := writeFile(t, filepath.Join(host, rel), []byte("x"), 0o600)
+		args := json.RawMessage(`{"file":"` + p + `"}`)
+		if _, err := Prepare(context.Background(), data, args, map[string]bool{"file": true}); err == nil {
+			t.Fatalf("%s must be refused", rel)
+		}
+	}
+}
+
+func TestSafeNameKeepsMultibyteRuneBoundary(t *testing.T) {
+	name := strings.Repeat("é", 101) + ".png" // 202 bytes in the stem alone
+	got := safeName("/tmp/" + name)
+	if !utf8.ValidString(got) {
+		t.Fatalf("safe name is not valid UTF-8: %q", got)
+	}
+	if len(got) > 200 {
+		t.Fatalf("safe name length %d exceeds 200 bytes", len(got))
+	}
+	want := strings.Repeat("é", 98) + ".png" // 196 stem bytes + 4-byte extension = 200
+	if got != want {
+		t.Fatalf("unexpected truncated name: got %d bytes %q, want %q", len(got), got, want)
 	}
 }
 

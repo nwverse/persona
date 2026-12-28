@@ -20,10 +20,10 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -40,8 +40,19 @@ const (
 
 var secretDirs = map[string]bool{
 	".ssh": true, ".gnupg": true, ".aws": true, ".azure": true, ".kube": true,
-	".docker": true, ".password-store": true, ".persona": true, ".larkx": true,
-	".lark-cli": true, ".claude": true, ".codex": true,
+	".docker": true, ".password-store": true, ".persona": true,
+	".claude": true, ".codex": true,
+}
+
+// secretDirRuns match consecutive path components that hold credentials or
+// keychains inside an otherwise ordinary config/library directory. Keep this
+// policy generic; an extension with its own data directories applies its own
+// rules to the frozen source path as well.
+var secretDirRuns = [][]string{
+	{".config", "gcloud"}, {".config", "gh"}, {".config", "op"},
+	{".config", "shared-agent-config"},
+	{".local", "share", "keyrings"},
+	{"library", "keychains"}, {"library", "cookies"},
 }
 
 var systemRoots = []string{
@@ -54,7 +65,7 @@ var secretNames = map[string]bool{
 	".dockercfg": true, "credentials": true, "credentials.json": true,
 	"hub.json": true, "secrets.env": true, "authorized_keys": true, "known_hosts": true,
 	"shadow": true, "id_rsa": true, "id_dsa": true, "id_ecdsa": true,
-	"id_ed25519": true, "larkx.db": true,
+	"id_ed25519": true,
 }
 
 var secretSuffixes = []string{
@@ -376,7 +387,7 @@ func inspectHostFile(path, kind string) (fileMeta, error) {
 	if code := refuseSecret(real); code != "" {
 		return fileMeta{}, refused(code)
 	}
-	fd, err := unix.Open(full, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	f, err := openHostFile(full)
 	if err != nil {
 		if errorsIsNotExist(err) {
 			return fileMeta{}, refused(codeNotFound)
@@ -386,7 +397,6 @@ func inspectHostFile(path, kind string) (fileMeta, error) {
 		}
 		return fileMeta{}, refused(codeUnreadable)
 	}
-	f := os.NewFile(uintptr(fd), full)
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
@@ -441,9 +451,17 @@ func refuseSecret(full string) string {
 	}
 	parts := strings.Split(strings.Trim(low, "/"), "/")
 	name := parts[len(parts)-1]
-	for _, part := range parts[:len(parts)-1] {
+	dirs := parts[:len(parts)-1]
+	for _, part := range dirs {
 		if secretDirs[part] {
 			return codeSecret
+		}
+	}
+	for _, run := range secretDirRuns {
+		for i := 0; i+len(run) <= len(dirs); i++ {
+			if equalParts(dirs[i:i+len(run)], run) {
+				return codeSecret
+			}
 		}
 	}
 	if secretNames[name] || strings.HasPrefix(name, ".env") || strings.HasSuffix(name, ".env") ||
@@ -477,21 +495,47 @@ func safeName(path string) string {
 	}
 	if len(name) > 200 {
 		ext := filepath.Ext(name)
-		stem := strings.TrimSuffix(name, ext)
-		if len(stem) > 180 {
-			stem = stem[:180]
+		if len(ext) < 200 {
+			stem := truncateUTF8(strings.TrimSuffix(name, ext), 200-len(ext))
+			name = stem + ext
+		} else {
+			name = truncateUTF8(name, 200)
 		}
-		name = stem + ext
 	}
 	return name
 }
 
+// truncateUTF8 keeps at most n bytes without splitting a multibyte rune.
+func truncateUTF8(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && n < len(s) && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func equalParts(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func copyFile(src, dst string, size int64) error {
-	in, err := unix.Open(src, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	inFile, err := openHostFile(src)
 	if err != nil {
 		return refused(codeUnreadable)
 	}
-	inFile := os.NewFile(uintptr(in), src)
 	defer inFile.Close()
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -511,7 +555,7 @@ func copyFile(src, dst string, size int64) error {
 }
 
 func verifyCopy(path string, m fileMeta) error {
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	f, err := openStagedFile(path)
 	if err != nil {
 		// The copy may have been removed by a previous cleanup after an unknown
 		// outcome; do not silently recreate it: the do call would then read a
@@ -534,7 +578,7 @@ func verifyCopy(path string, m fileMeta) error {
 }
 
 func imageMagicAt(path string) bool {
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	f, err := openHostFile(path)
 	if err != nil {
 		return false
 	}

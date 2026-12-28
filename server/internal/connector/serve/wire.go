@@ -332,7 +332,7 @@ const (
 // ItemOf is a connector's manifest as a contribution to the connectors extension point.
 func ItemOf(m Manifest) extension.ConnectorItem {
 	return extension.ConnectorItem{ID: m.ID, Name: m.Name, Capabilities: m.Capabilities, Hosts: m.Hosts, AgentTools: m.AgentTools,
-		Unlisted: m.Unlisted, ConfirmAlways: m.ConfirmAlways, WritePolicies: m.WritePolicies,
+		Unlisted: m.Unlisted, ConfirmAlways: m.ConfirmAlways, LocalFileArgs: m.LocalFileArgs, WritePolicies: m.WritePolicies,
 		VisibleWrites: m.VisibleWrites, HandlePrefixes: m.HandlePrefixes, Autolinks: m.Autolinks,
 		PollSeconds: m.PollSeconds, Kinds: m.Kinds, ArchiveSources: m.ArchiveSources,
 		HistoryPageLimit: m.HistoryPageLimit, MetaDescription: m.MetaDescription, CLI: m.CLI}
@@ -342,7 +342,7 @@ func ItemOf(m Manifest) extension.ConnectorItem {
 func ManifestOf(c connector.Connector) Manifest {
 	cm := c.Manifest()
 	m := Manifest{Protocol: Protocol, ID: c.ID(), Name: c.Name(), Capabilities: []string{}, Hosts: cm.Hosts, AgentTools: cm.AgentTools,
-		Unlisted: cm.Unlisted, ConfirmAlways: cm.ConfirmAlways, WritePolicies: cm.WritePolicies,
+		Unlisted: cm.Unlisted, ConfirmAlways: cm.ConfirmAlways, LocalFileArgs: cm.LocalFileArgs, WritePolicies: cm.WritePolicies,
 		VisibleWrites: cm.VisibleWrites, HandlePrefixes: cm.HandlePrefixes, Autolinks: cm.Autolinks,
 		PollSeconds: int(cm.Poll / time.Second), Kinds: cm.Kinds,
 		ArchiveSources: cm.ArchiveSources, HistoryFill: cm.HistoryFill, HistoryPageLimit: min(max(cm.HistoryPageLimit, 0), connectorwire.HistoryMost), MetaDescription: cm.MetaDescription, CLI: cm.CLI}

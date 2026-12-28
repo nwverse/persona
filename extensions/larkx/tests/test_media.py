@@ -245,6 +245,24 @@ class OutboundTest(Files):
         with self.assertRaises(outbound.MediaError):
             outbound.load("image", link, private=(data_dir,), relay_roots=roots)
 
+    def test_relay_copy_still_checks_the_frozen_host_source_policy(self):
+        data_dir = os.path.join(self.root, "data")
+        relay_dir = os.path.join(data_dir, outbound.RELAY_DIR, "call-1")
+        roots = outbound.relay_roots((data_dir,))
+        for rel_source in (
+            os.path.join(".config", "gh", "hosts.yml"),
+            os.path.join(".lark-cli", "notes.txt"),
+        ):
+            with self.subTest(rel_source=rel_source):
+                staging = self.write(
+                    os.path.relpath(os.path.join(relay_dir, os.path.basename(rel_source)), self.root),
+                    b"credential",
+                )
+                source = os.path.join(self.root, rel_source)
+                self.write(os.path.relpath(source, self.root), b"credential")
+                with self.assertRaises(outbound.MediaError):
+                    outbound.load("file", staging, private=(data_dir,), relay_roots=roots, source_path=source)
+
     def test_card_shows_host_source_path_not_staging_path(self):
         from larkx_persona import connector as connector_mod
 
