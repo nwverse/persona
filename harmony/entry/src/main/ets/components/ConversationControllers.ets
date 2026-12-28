@@ -324,7 +324,7 @@ export async function runConversationCreateTodoFromSelection(
     toastCenter.success(dueShown ? tr('todo_created_with_due_toast').replace('{value}', dueShown) : tr('todo_created_toast'));
   } else {
     Haptics.error();
-    toastCenter.error(tr('failed'));
+    toastCenter.error(tr(model.error === 'personal_todos_module_off' ? model.error : 'failed'));
   }
 }
 

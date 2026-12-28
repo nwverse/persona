@@ -800,7 +800,7 @@ export class ClientConnectionController {
         error.status === 403 ? 'permission_denied' : error.status === 409 || error.status === 410 ? 'request_updated' : 'failed';
     } else {
       const localErr = outboundSenderErrorKey(0, '', '', error.message);
-      this.model.error = localErr ? localErr : ['offline', 'pending_action'].includes(error.message) ? error.message : 'failed';
+      this.model.error = localErr ? localErr : ['offline', 'pending_action', 'personal_todos_module_off'].includes(error.message) ? error.message : 'failed';
     }
   }
   async saveProfiles(): Promise<void> {
