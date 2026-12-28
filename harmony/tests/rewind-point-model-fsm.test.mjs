@@ -763,6 +763,7 @@ function runBoundedSeededFsmSuite(ModelCtor, HostCtor, opts = {}) {
           host.sync(world.ownerKey, true);
           const liveHist = `h${world.historyNum}`;
           if (ref.listHistory && ref.listHistory !== liveHist) {
+            ref.holder.pageReadSeq++;
             ref.items = [];
             ref.listHistory = '';
             ref.beforeSeq = undefined;
@@ -1102,6 +1103,69 @@ test('Regression #2 (P1): cross-history older page is discarded and live transcr
   await m.runCheck();
   assert.equal(m.ready, true);
   assert.equal(m.cut?.words, 'LIVE H2 text', 'resolveCut must prefer live h2 transcript over stale h1 picker cache');
+});
+
+test('Regression #2b (P1, Astra r2) & P2 (Helium r2): chronological merge preserves whole-turn identity and resetPagination fences late page errors', async () => {
+  const u1 = { id: 'u1#0', seq: 10, role: 'user', kind: 'text', text: 'Earlier turn U1' };
+  const u2Cached = { id: 'u2#0', seq: 20, role: 'user', kind: 'text', text: 'Second turn U2 cached' };
+  const u2Live = { id: 'u2#0', seq: 20, role: 'user', kind: 'text', text: 'Second turn U2 live' };
+  const a2 = { id: 'a2#0', seq: 21, role: 'assistant', kind: 'text', text: 'Reply A2 to U2' };
+
+  // Case A: cached picker has [U2@20, A2@21], live transcript has [U1@10, U2@20, A2@21].
+  const worldA = { history: 'h1', items: [u1, u2Live, a2] };
+  const hubA = {
+    chat: () => ({ history: worldA.history, running: false, queuedCount: 0, items: worldA.items }),
+    evaluate: (_id, item) => refEvaluateItem({ isSubagent: false, running: false, canFork: true }, item),
+    page: async () => ({ items: [u2Cached, a2], hasMore: true, history: 'h1' }),
+    pageError: () => 'session_revision_timeout',
+    item: async (id) => [u1, u2Live, a2].find((x) => x.id === id),
+    preview: async (id) => ({ preview: { targetItemId: id, turns: 1, boundary: 'b-a2' } }),
+    rewind: async () => ({ done: true, prompt: '' }),
+    compose: () => {},
+  };
+  const mA = new RewindPointModel('a2#0', hubA);
+  await mA.refresh();
+  await mA.runCheck();
+  assert.equal(mA.ready, true);
+  assert.equal(mA.cut?.reply, true);
+  assert.equal(mA.cut?.turn?.id, 'u2#0', 'chronological merge must identify U2 (not older U1) as containing whole turn for A2');
+  assert.equal(mA.cut?.turn?.preview, 'Second turn U2 live', 'live item content must override same-ID cached item');
+
+  // Case B: cached picker has [U2@20, A2@21], live transcript only has older [U1@10].
+  const worldB = { history: 'h1', items: [u1] };
+  let resolveStaleRead;
+  let readNum = 0;
+  const hubB = {
+    chat: () => ({ history: worldB.history, running: false, queuedCount: 0, items: worldB.items }),
+    evaluate: (_id, item) => refEvaluateItem({ isSubagent: false, running: false, canFork: true }, item),
+    page: () => {
+      readNum++;
+      if (readNum === 1) return Promise.resolve({ items: [u2Cached, a2], hasMore: true, history: 'h1' });
+      return new Promise((resolve) => { resolveStaleRead = resolve; });
+    },
+    pageError: () => 'session_revision_timeout',
+    item: async (id) => [u1, u2Cached, a2].find((x) => x.id === id),
+    preview: async (id) => ({ preview: { targetItemId: id, turns: 1, boundary: 'b-a2' } }),
+    rewind: async () => ({ done: true, prompt: '' }),
+    compose: () => {},
+  };
+  const mB = new RewindPointModel('a2#0', hubB);
+  await mB.refresh();
+  await mB.runCheck();
+  assert.equal(mB.ready, true);
+  assert.equal(mB.cut?.reply, true);
+  assert.equal(mB.cut?.turn?.id, 'u2#0', 'chronological merge with live=[U1@10] and cache=[U2@20,A2@21] must still pick U2 for A2');
+
+  // Case C (Helium P2): in-flight read() failing with undefined after history-change resetPagination() must NOT write stale listError.
+  const inflightOlder = mB.loadOlder();
+  await Promise.resolve();
+  worldB.history = 'h2';
+  mB.noteChatChanged(); // triggers resetPagination() -> increments this.reads
+  assert.equal(mB.listError, '');
+  resolveStaleRead(undefined);
+  await inflightOlder;
+  assert.equal(mB.listError, '', 'resetPagination() must fence late in-flight read() errors from writing stale listError');
+  assert.deepEqual(mB.rows, []);
 });
 
 test('Regression #3 (P1) & #8 (P2): SessionRevision & createConversationRewindPointHub enforce ownership, leave/return epoch, draft lease, and stale-owner isolation', async () => {

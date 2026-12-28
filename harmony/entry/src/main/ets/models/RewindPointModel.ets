@@ -94,6 +94,11 @@ export function parseItemTimestampMs(item: TranscriptItem): number {
   return 0;
 }
 
+interface IndexedTranscriptItem {
+  readonly item: TranscriptItem;
+  readonly order: number;
+}
+
 function readPromptDisplayWords(raw: string): string {
   return raw.trim();
 }
@@ -147,12 +152,14 @@ export class RewindPointModel {
   }
 
   private resetPagination(): void {
+    this.reads += 1;
     this.items = [];
     this.rows = [];
     this.beforeSeq = undefined;
     this.listHistory = '';
     this.more = true;
     this.loading = false;
+    this.listError = '';
   }
 
   private listHistoryMatches(chatHistory: string): boolean {
@@ -310,20 +317,22 @@ export class RewindPointModel {
     if (!found) return undefined;
     let turnSource: readonly TranscriptItem[] = chat.items;
     if (cacheUsable) {
-      const liveById = new Map<string, TranscriptItem>();
-      for (let i = 0; i < chat.items.length; i++) liveById.set(chat.items[i].id, chat.items[i]);
-      const merged: TranscriptItem[] = [];
+      const merged: IndexedTranscriptItem[] = [];
       const seen = new Set<string>();
+      for (let i = 0; i < chat.items.length; i++) {
+        merged.push({ item: chat.items[i], order: i });
+        seen.add(chat.items[i].id);
+      }
       for (let i = 0; i < this.items.length; i++) {
         const entry = this.items[i];
-        const live = liveById.get(entry.id);
-        merged.push(live ?? entry);
+        if (seen.has(entry.id)) continue;
+        merged.push({ item: entry, order: chat.items.length + i });
         seen.add(entry.id);
       }
-      for (let i = 0; i < chat.items.length; i++) {
-        if (!seen.has(chat.items[i].id)) merged.push(chat.items[i]);
-      }
-      turnSource = merged;
+      merged.sort((a: IndexedTranscriptItem, b: IndexedTranscriptItem): number =>
+        a.item.seq !== b.item.seq ? a.item.seq - b.item.seq : a.order - b.order
+      );
+      turnSource = merged.map((entry: IndexedTranscriptItem): TranscriptItem => entry.item);
     }
     const turn =
       containingRewindTurn(id, found.seq, listRewindTurns(turnSource)) ??
