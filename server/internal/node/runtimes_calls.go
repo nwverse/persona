@@ -25,7 +25,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/telemetry"
-	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -533,11 +532,8 @@ func (n *Node) runtimeAway(ctx context.Context, label string) error {
 	return runtimeextras.Away(i18n.From(ctx), label, coming)
 }
 
-// errRuntimeUnsupported: a session.* call the session's runtime has nothing for (no terminal, no TUI modes, a cap it
-// did not declare). Like a terminal host lacking a capability (host.ErrUnsupported), the text starts with
-// "unsupported": the hub reads that prefix (a terminal stream it cannot open falls back to reading the screen).
 func errRuntimeUnsupported(label, what string) error {
-	return &rpc.Error{Message: fmt.Sprintf("unsupported: %s 的会话不支持%s", label, what), Code: "unsupported"}
+	return runtimeextras.ErrRuntimeUnsupported(label, what)
 }
 func runtimeModesUnsupported(ctx context.Context) error {
 	return refusal(proto.CodeModesUnsupported, i18n.T(i18n.From(ctx), "rpc-errors.session_modes_unavailable"), map[string]any{"delivered": "none", "reason": "session_modes_unavailable"})
@@ -807,8 +803,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 	case "session.send", proto.MethodSessionSendUnseen:
 		var opts sendOpts
 		_ = json.Unmarshal(params, &opts)
-		timing := telemetry.NodeSendIn(ctx, n.logf, proto.SendTraceID(opts.ClientMsgID), rpc.CallerTrace(ctx)).Via("runtime")
-		ctx = telemetry.WithNodeSend(ctx, timing)
+		ctx, timing := runtimeextras.BeginNodeSend(ctx, n.logf, opts.ClientMsgID, "runtime")
 		defer func() { timing.End(err) }()
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return nil, err, true
@@ -1530,11 +1525,9 @@ func isRPCError(err error) bool               { return runtimeextras.IsRPCError(
 func unexpectedRuntimeSendErr(err error) bool { return runtimeextras.UnexpectedRuntimeSendErr(err) }
 
 func (n *Node) logRuntimeSendErr(h *runtimeConn, method, sessionID string, err error) {
-	if h == nil || !unexpectedRuntimeSendErr(err) {
-		return
+	if h != nil {
+		runtimeextras.LogRuntimeSendErr(n.logf, h.id(), method, sessionID, err, redactSecrets)
 	}
-	msg := textfmt.Clip(textfmt.OneLine(redactSecrets(err.Error())), 400)
-	n.logf("runtime %s %s failed (session=%s): %s", h.id(), method, sessionID, msg)
 }
 
 type runtimeItemsFlightKey struct {

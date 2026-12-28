@@ -1241,19 +1241,6 @@ func (n *Node) recoveryExecution(ctx context.Context, id string) (string, modelE
 	return launcher, execution, nil
 }
 
-func nodeRPCSpanName(method string) string {
-	switch method {
-	case "session.items":
-		return telemetry.SpanNodeSessionItems
-	case "session.info":
-		return telemetry.SpanNodeSessionInfo
-	case "herdr.server.status", "herdr.server.start", "herdr.sessions.list":
-		return telemetry.SpanNodeMachineHerdr
-	default:
-		return ""
-	}
-}
-
 func (n *Node) handle(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
 	if resident.NeedsSwitchAdmission(method) {
 		done, err := n.switching.Enter()
@@ -1264,10 +1251,6 @@ func (n *Node) handle(ctx context.Context, method string, params json.RawMessage
 	}
 	ctx, endSpan := runtimeextras.StartNodeSpan(ctx, method)
 	defer func() { endSpan(resultErr) }()
-	if spanName := nodeRPCSpanName(method); spanName != "" {
-		endNodeRPC := telemetry.StartNodeRPC(spanName, rpc.CallerTrace(ctx))
-		defer func() { endNodeRPC(resultErr) }()
-	}
 	if method == assistantwire.MethodManagerHandover {
 		return n.resident.HandoverHold().HandleMethod(ctx, n.resident.ManagerEpochs(), &n.mgrEpoch, n.peer, params)
 	}
