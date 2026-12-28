@@ -365,6 +365,76 @@ func (book *ActionBook) ProposalOutcome(ctx context.Context, batchID, itemID str
 	return false, false, ErrOwnerActionProof
 }
 
+// DecisionOutcome reads the effective settled outcome after a decision and
+// whether eventID is the durable event that settled it. For a batch card
+// (itemID empty), the event wins when it is recorded on any item of the batch.
+// Another event that settled the item first leaves won false, even when this
+// event's own Decide call had no new effect.
+func (book *ActionBook) DecisionOutcome(ctx context.Context, batchID, itemID, eventID string) (allow, settled, won bool, err error) {
+	doc, err := book.Read(ctx)
+	if err != nil {
+		return false, false, false, err
+	}
+	for _, batch := range doc.Batches {
+		if batch.ID != batchID {
+			continue
+		}
+		if itemID != "" {
+			for _, item := range batch.Items {
+				if item.ID != itemID {
+					continue
+				}
+				switch item.State {
+				case ActionPending:
+					return false, false, false, nil
+				case ActionGranted, ActionConsumed, ActionStopped:
+					return true, true, item.DecisionEvent == eventID, nil
+				case ActionDenied, ownerActionCancelled:
+					return false, true, item.DecisionEvent == eventID, nil
+				default:
+					return false, false, false, fmt.Errorf("owner-action item %s has unknown state %q", item.ID, item.State)
+				}
+			}
+			return false, false, false, ErrOwnerActionProof
+		}
+		var result ActionDecisionResult
+		batch.FillResult(&result)
+		if !result.Complete {
+			return false, false, false, nil
+		}
+		if strings.TrimSpace(eventID) != "" {
+			for _, item := range batch.Items {
+				if item.DecisionEvent == eventID {
+					won = true
+					break
+				}
+			}
+		}
+		return result.Allow, true, won, nil
+	}
+	return false, false, false, ErrOwnerActionProof
+}
+
+// DenyMessage returns the owner's reason for a settled denial only when
+// eventID is the decision that won; an allow, a losing event or an empty
+// reason yields "".
+func DenyMessage(allow, won bool, message string) string {
+	if allow || !won {
+		return ""
+	}
+	return strings.TrimSpace(message)
+}
+
+// DenyInstruction is the tool result text for a denied owner-action batch,
+// appending the owner's reason when the decision carried one.
+func DenyInstruction(reason string) string {
+	text := "The owner denied this exact batch. Do not execute any of its items."
+	if reason = strings.TrimSpace(reason); reason != "" {
+		text += " Reason: " + reason
+	}
+	return text
+}
+
 func (batch ActionBatch) FillResult(result *ActionDecisionResult) {
 	result.BatchID = batch.ID
 	result.Complete = true
