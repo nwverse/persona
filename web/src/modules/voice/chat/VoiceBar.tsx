@@ -2,8 +2,9 @@
 // composer's own shape. Its top row: Mute, the orb (a click while the voice speaks interrupts it: never the agent),
 // what the voice does, ⋯ and End. Under it the line about the bound conversation (../bar-line.ts) with its buttons,
 // Stop <agent> among them. Every button is one line; the line's buttons wrap under its words when they do not fit.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../../i18n";
+import { credentialOwner, onCredentialChange, subscribeCredentialOwner } from "../../../lib/api";
 import { BUSY_MOTION, spinStyle } from "../../../lib/busy-motion";
 import { announced, barLine, barStatus, sinceText, type BarAction, type BarLine, type OrbPhase } from "../bar-line";
 import { voiceCalls, useVoiceSnapshot } from "../calls";
@@ -20,6 +21,9 @@ import { AvatarModeGlyph, avatarModeLabel, AvatarModeSwitch } from "./AvatarMode
 import { useAvatarView } from "./avatar-view";
 import { VoiceAvatarStage } from "./VoiceAvatarStage";
 
+const subscribeAuthOwner = (listener: () => void): (() => void) =>
+  typeof window !== "undefined" ? subscribeCredentialOwner(listener) : onCredentialChange(listener);
+
 export function VoiceBar({ call, session, cards, label, persona, onStopAgent }: {
   call: VoiceConversation;
   session: Session | undefined;
@@ -30,18 +34,41 @@ export function VoiceBar({ call, session, cards, label, persona, onStopAgent }: 
   persona: string;
   onStopAgent: () => void;
 }) {
+  const authOwner = useSyncExternalStore(subscribeAuthOwner, credentialOwner, credentialOwner);
   const snap = useVoiceSnapshot(call);
   const avatar = useAvatarView(call, snap);
-  const [typing, setTyping] = useState(false);
-  const [captions, setCaptions] = useState(false);
+  const [typingScope, setTypingScope] = useState<{ owner: string; call: VoiceConversation } | null>(null);
+  const [captionsScope, setCaptionsScope] = useState<{ owner: string; call: VoiceConversation } | null>(null);
+  const typing = typingScope !== null && typingScope.owner === authOwner && typingScope.call === call;
+  const captions = captionsScope !== null && captionsScope.owner === authOwner && captionsScope.call === call;
   const more = useMenu();
+  const moreCloseRef = useRef(more.close);
+  moreCloseRef.current = more.close;
+  const mountedRef = useRef(true);
+  const activeCallRef = useRef(call);
+  activeCallRef.current = call;
+  const activeOwnerRef = useRef(authOwner);
+  activeOwnerRef.current = authOwner;
+  const [resetEpoch, setResetEpoch] = useState(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    setTypingScope(null);
+    setCaptionsScope(null);
+    setResetEpoch((n) => n + 1);
+    moreCloseRef.current();
+  }, [authOwner, call]);
   // a new card asks for the user: a cue, as the phone plays (docs/assistant/voice.md 1.2 I)
-  const seen = useRef<Set<string> | null>(null);
+  const seen = useRef<{ call: VoiceConversation; ids: Set<string> } | null>(null);
   const ids = cards.map((c) => c.id).join(",");
   useEffect(() => {
     const now = new Set(ids ? ids.split(",") : []);
-    if (seen.current && [...now].some((id) => !seen.current!.has(id))) call.cue("attention");
-    seen.current = now;
+    if (seen.current?.call === call && [...now].some((id) => !seen.current!.ids.has(id))) call.cue("attention");
+    seen.current = { call, ids: now };
   }, [ids, call]);
   if (!snap) return null;
   const line = barLine({
@@ -51,6 +78,7 @@ export function VoiceBar({ call, session, cards, label, persona, onStopAgent }: 
   const working = line.kind === "working" || line.kind === "paused" || line.kind === "waiting";
   const status = barStatus({ phase: snap.phase, link: snap.link, muted: snap.muted, working, tool: snap.tools.at(-1)?.label });
   const perform = (a: BarAction) => {
+    if (credentialOwner() !== authOwner || call.over) return;
     switch (a.kind) {
       case "stopAgent":
         return onStopAgent();
@@ -73,20 +101,31 @@ export function VoiceBar({ call, session, cards, label, persona, onStopAgent }: 
     }
   };
   const voiceItems = async (): Promise<MenuItem[]> => {
-    const list = await listVoices(call.extensionID, snap.model, call.manager);
+    const requestOwner = authOwner;
+    const targetCall = call;
+    const isCurrent = () =>
+      mountedRef.current
+      && activeCallRef.current === targetCall
+      && activeOwnerRef.current === requestOwner
+      && credentialOwner() === requestOwner
+      && !targetCall.over;
+    if (!isCurrent()) return [];
+    const list = await listVoices(targetCall.extensionID, snap.model, targetCall.manager);
+    if (!isCurrent()) return [];
     if (!list.voices.length) return [{ key: "none", label: t("voice.voice_none"), note: true, onSelect: () => {} }];
-    const picked = snap.voice ?? list.default;
+    const picked = targetCall.getSnapshot().voice ?? list.default;
     return list.voices.map((v) => ({
       key: v.id, label: v.name || v.id, radio: true, checked: v.id === picked,
       onSelect: () => {
-        chooseVoice(call.extensionID, v.id, call.manager);
-        call.changeVoice(v.id);
+        if (!isCurrent()) return;
+        chooseVoice(targetCall.extensionID, v.id, targetCall.manager);
+        targetCall.changeVoice(v.id);
       },
     }));
   };
   const menu: MenuItem[] = [
-    { key: "type", label: t("voice.type_line"), icon: "keyboard", onSelect: () => setTyping(true) },
-    { key: "captions", label: t("voice.all_captions"), icon: "list", onSelect: () => setCaptions(true) },
+    { key: "type", label: t("voice.type_line"), icon: "keyboard", onSelect: () => { if (credentialOwner() === authOwner && !call.over) setTypingScope({ owner: authOwner, call }); } },
+    { key: "captions", label: t("voice.all_captions"), icon: "list", onSelect: () => { if (credentialOwner() === authOwner) setCaptionsScope({ owner: authOwner, call }); } },
     { key: "voice", label: t("voice.voice_menu"), icon: "volume", onSelect: () => {}, children: voiceItems },
     // the bar's three-way switch, in words (Full screen / Side by side / Voice only)
     ...(snap.avatarNegotiated ? [{
@@ -166,8 +205,8 @@ export function VoiceBar({ call, session, cards, label, persona, onStopAgent }: 
         </div>
       )}
       <Announce line={line} ended={snap.phase.kind === "ended"} />
-      <TypeLine open={typing} onClose={() => setTyping(false)} onSend={(text) => call.say(text)} />
-      <CaptionsDialog open={captions} onClose={() => setCaptions(false)} call={call} persona={persona} />
+      <TypeLine key={resetEpoch} open={typing} onClose={() => setTypingScope(null)} onSend={(text) => { if (credentialOwner() === authOwner && !call.over) call.say(text); }} />
+      <CaptionsDialog open={captions} onClose={() => setCaptionsScope(null)} call={call} persona={persona} />
     </div>
     </>
   );
