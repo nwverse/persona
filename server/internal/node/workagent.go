@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -701,22 +702,33 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 	case "session.watch", "session.unwatch":
 		return okResult(nil), nil, true
 	case "session.send":
+		var opts sendOpts
+		_ = json.Unmarshal(params, &opts)
+		owner, hasOwner := n.workAgentPaneOwner(a)
+		var timing telemetry.NodeSendTiming
+		var sendErr error
+		if hasOwner {
+			timing = telemetry.NodeSendIn(ctx, n.logf, proto.SendTraceID(opts.ClientMsgID), rpc.CallerTrace(ctx)).Via("terminal")
+			ctx = telemetry.WithNodeSend(ctx, timing)
+			defer func() { timing.End(sendErr) }()
+		}
 		// After the check of a start's first message (workAgentFirst): a message typed meanwhile could meet the first
 		// one typed again.
 		unlock := n.execution().Writes().Take(id)
 		defer unlock()
-		var opts sendOpts
-		_ = json.Unmarshal(params, &opts)
+		timing.Mark("typing_locked", true)
 		if err := opts.checkTerminalCompact(ctx); err != nil {
+			sendErr = err
 			return nil, err, true
 		}
-		owner, ok := n.workAgentPaneOwner(a)
-		if !ok {
+		if !hasOwner {
 			return nil, nil, false
 		}
 		if sw, isSwitcher := owner.(workAgentSwitchOwner); isSwitcher && opts.ApplySwitch {
 			handled, err := sw.ApplySwitch(ctx, id, opts, msg)
 			if handled {
+				sendErr = err
+				timing.Handed(err)
 				return okResult(nil), err, true
 			}
 		}
@@ -732,8 +744,10 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 			Source:      msg.Source,
 		})
 		if err != nil {
+			sendErr = err
 			return nil, err, true
 		}
+		timing.Handed(nil)
 		n.finishWorkAgentSend(id, a.PaneID, opts, answer.Queued())
 		res := map[string]any{"ok": true}
 		if answer.Queued() {
@@ -830,7 +844,9 @@ func (o agyPaneOwner) Send(ctx context.Context, b agentexec.Binding, req agentex
 		if err := n.promptWorkAgent(ctx, id, a.PaneID, text, beforeScreen); err != nil {
 			return err
 		}
+		telemetry.NodeSendOf(ctx).Wrote(true)
 		queued, err = n.confirmAgySend(ctx, id, a.PaneID, text, typedAt, delivery, beforeQueued)
+		telemetry.NodeSendOf(ctx).Confirmed(err == nil, err)
 		return err
 	}
 	clientMsgID := string(req.ClientMsgID)

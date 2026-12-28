@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -804,6 +805,11 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		_, err := call("session.unwatch", map[string]any{"session_id": p.SessionID})
 		return okResult(err), err, true
 	case "session.send", proto.MethodSessionSendUnseen:
+		var opts sendOpts
+		_ = json.Unmarshal(params, &opts)
+		timing := telemetry.NodeSendIn(ctx, n.logf, proto.SendTraceID(opts.ClientMsgID), rpc.CallerTrace(ctx)).Via("runtime")
+		ctx = telemetry.WithNodeSend(ctx, timing)
+		defer func() { timing.End(err) }()
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return nil, err, true
 		}
@@ -833,8 +839,6 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			return res, err, true
 		}
 		orch := p.Orchestrator.Normalized()
-		var opts sendOpts
-		_ = json.Unmarshal(params, &opts)
 		var retry *echoRecord
 		var previous *sessionexec.Receipt
 		if method == proto.MethodSessionSendUnseen {
@@ -983,9 +987,12 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				sentAt := time.Now()
 				n.ttft.armOwned(scopeKey, h.serial, expectGen, sentAt, "")
 				finishAgy := n.runtimes.agyWorkBegin(h, method, p.SessionID)
-				err = reach(runtimeSendCallTimeout(h), func(ctx context.Context) (err error) {
-					said, err = h.sender().Send(ctx, agentexec.SessionBinding(p.SessionID), input)
-					return err
+				err = reach(runtimeSendCallTimeout(h), func(ctx context.Context) error {
+					return telemetry.NodeSendOf(ctx).Runtime(func() (map[string]float64, error) {
+						var serr error
+						said, serr = h.sender().Send(ctx, agentexec.SessionBinding(p.SessionID), input)
+						return said.Timing, serr
+					})
 				})
 				if sendPendingGuest != nil {
 					n.runtimes.releaseGuestStartRecForCall(sendPendingGuest, err == nil && said.Queued(), err)
@@ -1046,6 +1053,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			res, err := n.handOver(ctx, h, p.SessionID, params)
 			return res, err, true
 		}
+		timing.Handed(err)
 		runtimeextras.QueuedAnswer(n.peer, p.SessionID, runtimeextras.InputNamed(opts.ClientMsgID, opts.OnceID), said.Queued(), err) // autonomy/taint
 		if err == nil && compactGeneration != "" && !said.Queued() {
 			return map[string]any{"ok": true, "compacted": true}, nil, true

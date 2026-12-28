@@ -62,8 +62,8 @@ var (
 	keyListCache = listed(key{name: "persona.list.cache", kind: kindEnum, values: []string{LookupBuilt, LookupCancelled, LookupHit}})
 	// a query's operation and its first table as the caller parsed them from the statement ("unknown" when it could
 	// not), never the statement; the rows it returned or changed
-	keyDBOperation = listed(key{name: "db.operation.name", kind: kindEnum, values: []string{"delete", "insert", "other",
-		"select", "update", "with"}})
+	keyDBOperation = listed(key{name: "db.operation.name", kind: kindEnum, values: []string{"begin", "commit", "copy",
+		"delete", "insert", "lock", "other", "pragma", "rollback", "savepoint", "select", "set", "truncate", "update", "with"}})
 	keyDBTable = listed(key{name: "db.collection.name", kind: kindToken})
 	keyDBRows  = listed(key{name: "db.response.returned_rows", kind: kindInt})
 )

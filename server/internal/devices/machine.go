@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/tunnel"
 	"github.com/nwverse/persona/server/internal/update"
@@ -1031,6 +1032,12 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 	invoked = true
 	if dial, ok := params.(devicewire.PortDial); method == devicewire.MethodPortDial && ok && dial.ID != "" {
 		return m.callPortDial(ctx, p, dial, out)
+	}
+	if tp := telemetry.Traceparent(ctx); tp != "" {
+		ctx = rpc.WithTraceIfUnset(ctx, tp)
+		if m.d != nil {
+			m.d.handedTrace(m.cfg.ID, tp)
+		}
 	}
 	err := p.Call(ctx, method, params, out)
 	if err != nil && errors.Is(err, rpc.ErrNotSent) && !errors.Is(err, context.Canceled) && (p.Lost() || m.expectedReload()) {
