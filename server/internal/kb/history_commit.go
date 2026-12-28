@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -88,8 +89,8 @@ func (a historyAssets) CommitPage(ctx context.Context, page assistantwire.KBHist
 	if page.Fence == nil || page.Window.Download != nil && !page.Media {
 		return ErrHistoryNotApproved
 	}
-	if page.SaveSearch != nil {
-		return a.publishPage(ctx, page, page.SaveSearch)
+	if page.SaveSource != nil {
+		return a.publishPage(ctx, page, page.SaveSource)
 	}
 	facts := HistoryChatFacts(page.Read.Source, page.Read.Chat)
 	id := ChatID(facts.Source, facts.ID)
@@ -107,6 +108,12 @@ func (a historyAssets) CommitPage(ctx context.Context, page assistantwire.KBHist
 			if err != nil {
 				return err
 			}
+			// Positional completion writes gap markers separately. Its
+			// written count already includes all the surviving messages.
+			if page.Next.Positions != nil && page.Next.Positions.WindowsDone && page.Next.State == HistoryDone &&
+				!slices.ContainsFunc(page.Messages, func(m SourceMessage) bool { return m.Type != TypeOmitted }) {
+				n = 0
+			}
 			page.Next.Written = previous.Written + n
 			return a.PutHistoryState(id, page.Next)
 		})
@@ -121,7 +128,7 @@ func (a historyAssets) publishPage(ctx context.Context, page assistantwire.KBHis
 	if ok, err := a.Handoff(ctx, page.Read.Source, page.Owner, page.Media, nil); err != nil || !ok {
 		return ErrHistoryNotApproved
 	}
-	if page.SaveSearch == nil {
+	if page.SaveSource == nil {
 		if _, err := a.Authorize(ctx, page.Read); err != nil {
 			return err
 		}

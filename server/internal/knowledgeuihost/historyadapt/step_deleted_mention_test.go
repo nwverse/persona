@@ -162,14 +162,14 @@ func TestStepDeletedMentionInvalidProof(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := mentionStep(t, "97", "103")
-			before := copyPositions(f.c.view.Positions)
+			before := copyPositions(f.c.view.Positions.saved())
 			op := f.positionRead(t, tc.dir, tc.center, tc.page, tc.live...)
 			op.Cover = &[2]int64{100, 100}
 			if f.send(t.Context(), op) == nil {
 				t.Fatal("invalid evidence accepted")
 			}
 			st, _, err := f.h.assets.HistoryState(f.c.id)
-			if err != nil || !reflect.DeepEqual(before, st.Positions) || !reflect.DeepEqual(before, f.c.view.Positions) || st.Written != 0 {
+			if err != nil || !reflect.DeepEqual(before, st.Positions) || !reflect.DeepEqual(before, f.c.view.Positions.saved()) || st.Written != 0 {
 				t.Fatal("rejection changed the checkpoint", err)
 			}
 		})
@@ -178,7 +178,7 @@ func TestStepDeletedMentionInvalidProof(t *testing.T) {
 		f := mentionStep(t)
 		f.h.answer, f.h.readErr = empty, errors.New("read failed")
 		err := f.send(t.Context(), stepResponse{Op: "read", Chat: f.c.view.Ref, Direction: "around", Position: new(int64(100))})
-		if !errors.Is(err, f.h.readErr) || f.r.pending != nil || f.c.view.Positions.Anchors[0].MentionChecked {
+		if err != nil || f.r.pending == nil || f.r.pending.view.Reason != "error" || f.r.pending.view.ProvenLo != nil || f.c.view.Positions.Anchors[0].MentionChecked {
 			t.Fatal("failed source read issued a proof", err)
 		}
 	})
@@ -207,7 +207,7 @@ func TestStepDeletedMentionProofProperty(t *testing.T) {
 				ps.Anchors = append(ps.Anchors, history.PositionAnchor{Pos: pos, At: at, Mine: pos == 20 || rapid.Bool().Draw(rt, "mine")})
 			}
 		}
-		c := &boundChat{view: stepChat{Cutoff: at, Plan: history.ReadPlan{Mine: true, Context: 20, Mentions: true, MentionContext: 5}, Positions: ps}}
+		c := &boundChat{view: stepChat{Cutoff: at, Plan: history.ReadPlan{Mine: true, Context: 20, Mentions: true, MentionContext: 5}, Positions: positionsOf(ps)}}
 		c.rules.Excluded = func(history.SourceMessage) bool { return false }
 		p := issuedPage{chat: c, view: stepPage{Direction: "around", Position: new(int64(20))}}
 		cover := int64(20)
@@ -221,7 +221,7 @@ func TestStepDeletedMentionProofProperty(t *testing.T) {
 			p.view.Messages = append(p.view.Messages, stepMessage{Position: &pos, At: at})
 			p.body = append(p.body, history.SourceMessage{Position: strconv.FormatInt(pos, 10), At: at})
 		}
-		got, ok := p.covered([2]int64{cover, cover})
+		got, ok := p.covered(&[2]int64{cover, cover})
 		if !ok {
 			rt.Fatal("valid page rejected")
 		}

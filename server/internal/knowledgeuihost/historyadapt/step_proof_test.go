@@ -77,7 +77,7 @@ func TestStepPositionProof(t *testing.T) {
 		gap := rapid.IntRange(1, n-2).Draw(rt, "gap")
 		hi := lo + int64(n) - 1
 		at := time.Unix(100, 0)
-		c := &boundChat{view: stepChat{Plan: history.ReadPlan{Read: true, Personal: true, Mine: true, Context: n}, Cutoff: at, Positions: &history.PositionState{Anchors: []history.PositionAnchor{{Pos: lo, Mine: true, At: at}}}}}
+		c := &boundChat{view: stepChat{Plan: history.ReadPlan{Read: true, Personal: true, Mine: true, Context: n}, Cutoff: at, Positions: positionsOf(&history.PositionState{Anchors: []history.PositionAnchor{{Pos: lo, Mine: true, At: at}}})}}
 		p := &issuedPage{chat: c, view: stepPage{Ref: "p", Op: "read", Direction: "around", Position: &lo}}
 		op := stepResponse{Page: "p", Cover: &[2]int64{lo, hi}}
 		for i := range n {
@@ -167,7 +167,7 @@ func TestStepContextProof(t *testing.T) {
 
 func TestStepCertifiedDeletion(t *testing.T) {
 	at := time.Unix(777, 0)
-	c := &boundChat{view: stepChat{Plan: history.ReadPlan{Read: true, Personal: true, Mine: true, Context: 1}, Cutoff: at, Positions: &history.PositionState{Anchors: []history.PositionAnchor{{Pos: 5, Mine: true, At: at}}}}}
+	c := &boundChat{view: stepChat{Plan: history.ReadPlan{Read: true, Personal: true, Mine: true, Context: 1}, Cutoff: at, Positions: positionsOf(&history.PositionState{Anchors: []history.PositionAnchor{{Pos: 5, Mine: true, At: at}}})}}
 
 	lo, hi := int64(4), int64(6)
 	p := issuedPage{chat: c, view: stepPage{Direction: "around", Position: new(int64(5)), Op: "read", Ref: "p", Deferred: true, Reason: "history_around_incomplete", ProvenLo: &lo, ProvenHi: &hi}}

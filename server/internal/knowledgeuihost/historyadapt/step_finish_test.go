@@ -137,11 +137,11 @@ func TestStepFinishChecks(t *testing.T) {
 			case "pending":
 				f.issue(t)
 			case "unfinished":
-				f.c.view.Positions = &history.PositionState{Anchors: []history.PositionAnchor{{Mine: true, At: f.now, Pos: 12}}}
+				f.c.view.Positions = positionsOf(&history.PositionState{Anchors: []history.PositionAnchor{{Mine: true, At: f.now, Pos: 12}}})
 			case "unavailable":
 				f.c.source.view.Anchors = false
 			case "year":
-				f.c.view.Positions = &history.PositionState{Year: 2025}
+				f.c.view.Positions = positionsOf(&history.PositionState{Year: 2025})
 			}
 			if f.finish(t) == nil || f.c.previous.Finished() {
 				t.Fatal("premature completion")
@@ -170,7 +170,7 @@ func TestStepSeparateFinish(t *testing.T) {
 func TestStepSinglePosition(t *testing.T) {
 	t.Run("unchecked mention", func(t *testing.T) {
 		f := mentionStep(t)
-		lo, hi, ok := anchorBounds(f.c.view, f.c.view.Positions.Anchors[0])
+		lo, hi, ok := anchorBounds(f.c.view, f.c.view.Positions.Anchors[0].PositionAnchor)
 		if !ok || lo != 100 || hi != 100 || allowsPosition(f.c.view, "around", 99) {
 			t.Fatal("unchecked mention needs exactly one position")
 		}
@@ -197,12 +197,12 @@ func TestStepSinglePosition(t *testing.T) {
 
 func TestStepExpiredWindow(t *testing.T) {
 	f := mentionStep(t, "40")
-	ps := copyPositions(f.c.view.Positions)
+	ps := copyPositions(f.c.view.Positions.saved())
 	ps.Anchors[0].At = f.c.view.Cutoff.Add(-time.Second)
 	ps.Anchors[1].At = f.c.view.Cutoff
 	ps.Anchors[1].MentionChecked = true
 	ps.Have = [][2]int64{{95, 105}}
-	f.c.view.Positions = ps
+	f.c.view.Positions = positionsOf(ps)
 	if !allCovered(f.c.view, ps) || allowsPosition(f.c.view, "around", 40) {
 		t.Fatal("expired window blocked completion or authorized a read")
 	}

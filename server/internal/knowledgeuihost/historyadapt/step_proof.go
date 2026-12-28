@@ -12,7 +12,7 @@ import (
 // A receipt exists only for the outstanding response. Body, cursor and
 // checkpoint never cross the process boundary.
 type issuedPage struct {
-	fill   string
+	cached bool
 	chat   *boundChat
 	view   stepPage
 	body   []history.SourceMessage
@@ -27,17 +27,32 @@ type boundChat struct {
 	previous history.HistoryState
 	view     stepChat
 	rules    history.KBHistoryAnchors
+	hits     map[int64]history.HistoryAnchor
 }
 
-func (c *boundChat) checkpoint() assistantwire.KBHistoryCommit {
+func (c *boundChat) state() history.HistoryState {
 	next := c.previous
 	next.Source, next.SourceID, next.Connector = cmp.Or(c.read.Chat.Source, c.read.Source), history.HistoryChatID(c.read.Chat.ID), c.read.Source
 	plan := c.view.Plan
 	next.Plan = &plan
-	next.Positions = c.view.Positions
+	next.Positions = c.view.Positions.saved()
 	next.Mode = history.HistoryAnchorMode
 	if plan.Whole {
 		next.Mode = history.HistoryFull
+	}
+	if next.State == "" {
+		next.State = history.HistoryRunning
+	}
+	return next
+}
+
+// Only a chat result acknowledges a release. A shared search may update
+// positions in many chats before any of those chats has been read.
+func (c *boundChat) checkpoint() assistantwire.KBHistoryCommit {
+	next := c.state()
+	if c.view.ModeChanged || c.view.Requeue {
+		clearStepRetry(&next)
+		next.DeferredFill, next.DeferredReason = "", ""
 	}
 	next.State = history.HistoryRunning
 	return assistantwire.KBHistoryCommit{Read: c.read, Previous: c.previous, Next: next}
@@ -52,10 +67,13 @@ func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, erro
 	c := p.chat
 	page := c.checkpoint()
 	v := p.view
-	if op.Partial || op.Page == "" || op.Page != v.Ref || v.Stop || v.RetryAfterMS > 0 || v.Stuck || v.Unreadable || v.Retry {
+	if op.Partial || op.Page == "" || op.Page != v.Ref || v.failed() || v.Stop || v.RetryAfterMS > 0 || v.Stuck || v.Unreadable || v.Retry {
 		return page, errStep
 	}
 	clearStepRetry(&page.Next)
+	if !op.Finish && len(v.Messages) == 0 && !c.view.ModeChanged && !c.view.Requeue {
+		page.Next.ZeroYieldRetries = c.previous.ZeroYieldRetries
+	}
 	groups := [][]string{op.Keep, op.Context, op.Buffer, op.Drop}
 	class := make(map[string]int)
 	for group, refs := range groups {
@@ -72,10 +90,10 @@ func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, erro
 	terminal := !v.More || len(v.Messages) > 0 && v.Messages[0].At.Before(c.view.Cutoff)
 	positional := v.Position != nil
 	if positional {
-		if op.Finish || len(c.view.Ring) > 0 || op.Cover == nil || len(op.Buffer) != 0 {
+		if op.Finish || len(c.view.Ring) > 0 || len(op.Buffer) != 0 {
 			return page, errStep
 		}
-		ps, ok := p.covered(*op.Cover)
+		ps, ok := p.covered(op.Cover)
 		if !ok {
 			return page, errStep
 		}
@@ -114,7 +132,19 @@ func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, erro
 	}
 	key := func(m history.SourceMessage) messageKey { return messageKey{m.ID, m.Position, m.At} }
 	mine, mention := map[messageKey]bool{}, map[messageKey]bool{}
-	for i, m := range rows {
+	verified := c.view
+	verified.Positions = c.projectPositions(page.Next.Positions)
+	// Resolve the older side last so an open gap carries into
+	// the next backward page with its oldest omitted timestamp.
+	gaps := !positional && !plan.Whole
+	closeGap := func(mark bool) {
+		if filter.Omitted > 0 && mark {
+			page.Messages = append(page.Messages, history.OmissionLine(filter.OmittedAt, filter.Omitted))
+		}
+		filter.Omitted, filter.OmittedAt = 0, time.Time{}
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		m := rows[i]
 		group := class[m.Ref]
 		delete(class, m.Ref)
 		if group == 0 {
@@ -127,8 +157,6 @@ func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, erro
 			if m.Position == nil {
 				return page, errStep
 			}
-			verified := c.view
-			verified.Positions = page.Next.Positions
 			nearMine, nearMention = windowAt(verified, *m.Position)
 			direct = direct && (nearMine || nearMention)
 		} else if !plan.Whole {
@@ -166,6 +194,10 @@ func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, erro
 			if (group == 1) != direct || !direct && !nearMine && !nearMention {
 				return page, errStep
 			}
+			if gaps {
+				closeGap(true)
+				filter.Kept++
+			}
 			page.Messages = append(page.Messages, body[i])
 			k := key(body[i])
 			mine[k], mention[k] = nearMine, nearMention
@@ -178,6 +210,11 @@ func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, erro
 			if direct || nearMine || nearMention || unresolved {
 				return page, errStep
 			}
+			if gaps && !m.At.Before(c.view.Cutoff) {
+				filter.Omitted++
+				filter.OmittedAt = m.At
+				filter.Dropped++
+			}
 		}
 	}
 	if len(class) != 0 {
@@ -185,12 +222,13 @@ func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, erro
 	}
 	page.Window.NearMine = func(m history.SourceMessage) bool { return mine[key(m)] }
 	page.Window.NearMention = func(m history.SourceMessage) bool { return mention[key(m)] }
-	if !positional && !plan.Whole {
-		slices.Reverse(filter.Ring)
+	if gaps {
+		if terminal {
+			closeGap(filter.Kept > 0 || filter.Windows > 0)
+		}
 		filter.Read += len(v.Messages)
-		filter.Kept += len(page.Messages)
-		filter.Dropped += len(op.Drop)
 		page.Next.Filter = &filter
 	}
+	slices.Reverse(page.Messages)
 	return page, nil
 }

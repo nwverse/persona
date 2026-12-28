@@ -37,7 +37,10 @@ func (s *stepReview) tool(ctx context.Context, h knowledgeuihost.Host, slot extm
 func (s *stepReview) review(ctx context.Context, h knowledgeuihost.Host, tools knowledgeuihost.Controls, name string, args json.RawMessage, bind func(context.Context, string) (string, func(func() error) error, error)) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var req struct{ Source string }
+	var req struct {
+		Source  string
+		Requeue bool `json:"requeue_deferred"`
+	}
 	if len(args) > 0 {
 		if err := json.Unmarshal(args, &req); err != nil {
 			return "", err
@@ -98,7 +101,26 @@ func (s *stepReview) review(ctx context.Context, h knowledgeuihost.Host, tools k
 		}
 		if allowed {
 			if resume {
-				return tools.Call(ctx, name, args)
+				text, err := tools.Call(ctx, name, args)
+				if err != nil || !req.Requeue {
+					return text, err
+				}
+				// Approval drains any older page. Use its new revision
+				// and checkpoint to distinguish a later requeue.
+				r := &stepRound{host: h, assets: a, revision: a.HistoryRevision(), chats: map[string]*boundChat{}}
+				p, ok, err := a.LoadPlan(src.ID)
+				if err != nil || !ok || p.ApprovedAt() == nil {
+					return blocked, err
+				}
+				if err := r.offer(ctx, src, settings, p, owner, fence); err != nil {
+					return "", err
+				}
+				if len(r.sources) > 0 {
+					if err := r.requeue(ctx, r.sources[0]); err != nil {
+						return "", err
+					}
+				}
+				return text, nil
 			}
 			continue
 		}

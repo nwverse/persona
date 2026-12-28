@@ -44,15 +44,15 @@ type searchYear struct {
 }
 
 type searchRecord struct {
-	Format    int             `json:"format,omitempty"`
-	V         int             `json:"v,omitempty"`
-	Source    string          `json:"source,omitempty"`
-	Years     []searchYear    `json:"years,omitempty"`
-	LocalSeed *searchPeriod   `json:"local_seed,omitempty"`
-	Since     time.Time       `json:"since,omitzero"`
-	Done      bool            `json:"done,omitempty"`
-	UpdatedAt time.Time       `json:"updated_at"`
-	Anchors   json.RawMessage `json:"anchors,omitempty"`
+	Format    int                     `json:"format,omitempty"`
+	V         int                     `json:"v,omitempty"`
+	Source    string                  `json:"source,omitempty"`
+	Years     []searchYear            `json:"years,omitempty"`
+	LocalSeed *searchPeriod           `json:"local_seed,omitempty"`
+	Since     time.Time               `json:"since,omitzero"`
+	Done      bool                    `json:"done,omitempty"`
+	UpdatedAt time.Time               `json:"updated_at"`
+	Anchors   []history.HistoryAnchor `json:"anchors,omitempty"`
 }
 
 type searchProgress struct {
@@ -61,7 +61,7 @@ type searchProgress struct {
 	years  map[int]searchYear
 	seed   *searchPeriod
 	since  time.Time
-	legacy *json.RawMessage
+	legacy *[]history.HistoryAnchor
 	valid  int64
 }
 
@@ -119,24 +119,15 @@ func (s *boundSource) loadSearch(data string) error {
 		}
 		// Older drivers could persist a hit before updating that chat's
 		// positions. Project it through the current listing before use.
-		if len(record.Anchors) > 0 {
-			dec := json.NewDecoder(bytes.NewReader(record.Anchors))
-			if _, err := dec.Token(); err != nil {
+		for _, hit := range record.Anchors {
+			if _, err := old.observe(hit); err != nil {
 				return err
-			}
-			for dec.More() {
-				var hit history.HistoryAnchor
-				if err := dec.Decode(&hit); err != nil {
-					return err
-				}
-				if _, err := old.observe(hit); err != nil {
-					return err
-				}
 			}
 		}
 	}
+	old.remember()
 	for c, ps := range old.positions {
-		c.view.Positions = ps
+		c.view.Positions = c.projectPositions(ps)
 	}
 	s.projectSearch()
 	return nil
@@ -209,7 +200,7 @@ func (j *searchProgress) check() error {
 	return nil
 }
 
-func (s *boundSource) saveSearch(w searchPeriod, ref string, now time.Time, zone *time.Location) error {
+func (s *boundSource) saveSearch(w searchPeriod, ref string, now time.Time, hits []history.HistoryAnchor) error {
 	j := &s.progress
 	w.ref = ref
 	w.Descending = w.Order == "desc"
@@ -219,7 +210,7 @@ func (s *boundSource) saveSearch(w searchPeriod, ref string, now time.Time, zone
 	} else {
 		n, old := j.find(w.Since, w.Until, w.Local)
 		if old == nil {
-			n = w.Since.In(zone).Year()
+			n = w.Since.In(s.zone).Year()
 		}
 		y := j.years[n]
 		y.Year = n
@@ -228,6 +219,7 @@ func (s *boundSource) saveSearch(w searchPeriod, ref string, now time.Time, zone
 		} else {
 			old.Cursor, old.ref, old.Done, old.Partial = w.Cursor, w.ref, w.Done, w.Partial
 			old.Order, old.Descending = w.Order, w.Descending
+			old.Pages += w.Pages
 		}
 		if y.Since.IsZero() || w.Since.Before(y.Since) {
 			y.Since = w.Since
@@ -257,6 +249,7 @@ func (s *boundSource) saveSearch(w searchPeriod, ref string, now time.Time, zone
 			record.Anchors = *j.legacy
 		}
 	}
+	record.Anchors = append(record.Anchors, hits...)
 	if err := j.write(record); err != nil {
 		return err
 	}

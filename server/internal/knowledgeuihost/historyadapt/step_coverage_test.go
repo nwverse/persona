@@ -112,7 +112,7 @@ func TestStepSparsePositionCompletion(t *testing.T) {
 		center := rapid.Int64Range(30, 500).Draw(rt, "owner")
 		lo, hi := center-int64(width), center+int64(width)
 		ps := &history.PositionState{}
-		c := &boundChat{view: stepChat{Cutoff: at, Plan: history.ReadPlan{Read: true, Personal: true, Mine: true, Context: width, Mentions: true, MentionContext: 1}, Positions: ps}}
+		c := &boundChat{view: stepChat{Cutoff: at, Plan: history.ReadPlan{Read: true, Personal: true, Mine: true, Context: width, Mentions: true, MentionContext: 1}, Positions: positionsOf(ps)}}
 
 		p := issuedPage{chat: c, view: stepPage{Ref: "p", Direction: "around", Position: &center}}
 		op := stepResponse{Page: "p", Cover: &[2]int64{lo, hi}}
@@ -135,6 +135,7 @@ func TestStepSparsePositionCompletion(t *testing.T) {
 				op.Context = append(op.Context, ref)
 			}
 		}
+		c.view.Positions = positionsOf(ps)
 		result, err := p.prove(op)
 		if err != nil || result.Next.Finished() || !allCovered(c.view, result.Next.Positions) || len(result.Messages) != len(p.body) || !slices.Equal(result.Next.Positions.Have, [][2]int64{{lo, hi}}) {
 			rt.Fatal("sparse window did not finish", err)
@@ -150,7 +151,7 @@ func TestStepSparsePositionCompletion(t *testing.T) {
 		} else {
 			p.view.Messages = p.view.Messages[:len(p.view.Messages)-1]
 		}
-		if _, ok := p.covered(*op.Cover); ok {
+		if _, ok := p.covered(op.Cover); ok {
 			rt.Fatal("missing edge was credited")
 		}
 	})
@@ -187,7 +188,7 @@ func TestStepCoverageExamples(t *testing.T) {
 			f := positionStep(t, chat.Plan.Context, chat.Plan.MentionContext)
 			st := f.c.checkpoint().Next
 			st.UpdatedAt = req.Now
-			st.Positions, st.Read, st.State = chat.Positions, chat.Read, chat.State
+			st.Positions, st.Read, st.State = chat.Positions.saved(), chat.Read, chat.State
 			if err := f.h.assets.PutHistoryState(f.c.id, st); err != nil {
 				t.Fatal(err)
 			}

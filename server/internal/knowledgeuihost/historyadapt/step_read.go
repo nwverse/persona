@@ -3,11 +3,14 @@ package historyadapt
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/sdk/go/history"
+	"github.com/nwverse/persona/server/extensions/knowledge-history"
 )
 
 func number(s string) *int64 {
@@ -63,6 +66,25 @@ func (p *issuedPage) pace(pace *history.Pace) {
 	p.view.Stuck = true
 }
 
+// A failed call has no message or cursor evidence. Only structured
+// connector data may accompany its normalized code.
+func (v *stepPage) failure(err error) {
+	_, err = result(false, err)
+	v.Reason = kbhistory.ErrCode(err)
+	var wire interface {
+		WireError() (string, json.RawMessage)
+	}
+	if errors.As(err, &wire) {
+		_, data := wire.WireError()
+		var pace history.Pace
+		if json.Unmarshal(data, &pace) == nil && pace.RetryAfterMS > 0 {
+			v.RetryAfterMS = pace.RetryAfterMS
+		}
+	}
+}
+
+func (v stepPage) failed() bool { return v.Reason != "" && !v.Deferred && !v.Unreadable }
+
 func (r *stepRound) read(ctx context.Context, c *boundChat, op stepResponse) (*issuedPage, error) {
 	if op.Limit < 0 || op.Limit > c.source.view.Limit {
 		return nil, errStep
@@ -81,16 +103,35 @@ func (r *stepRound) read(ctx context.Context, c *boundChat, op stepResponse) (*i
 	if err := r.beforeRead(c.source); err != nil {
 		return nil, err
 	}
-	out, err := r.host.HistoryPage(ctx, src, q)
-	if err != nil {
+	out, callErr := r.host.HistoryPage(ctx, src, q)
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	p.body, p.fill = out.Messages, out.Fill
+	if err := r.authorized(ctx, c); err != nil {
+		return nil, err
+	}
+	if err := c.source.checkGeneration(); err != nil {
+		return nil, err
+	}
+	if callErr != nil {
+		v.failure(callErr)
+		return p, nil
+	}
+	if out.Deferred && out.Advances(q) {
+		out.Deferred, out.DeferredReason = false, ""
+	}
+	if out.Fill != "" {
+		c.source.fill = out.Fill
+	}
+	p.cached = out.CachedAnchorsAllowed
+	p.body = out.Messages
 	v.More, v.Unreadable, v.LocalOnly = out.More, out.Unreadable, out.LocalOnly
 	v.Deferred, v.Retry, v.Remaining = out.Deferred, out.Retry, out.Remaining
-	switch out.DeferredReason {
-	case "history_around_incomplete", "history_cursor_unknown", "local_gap", "excluded", "unavailable":
-		v.Reason = out.DeferredReason
+	if out.Deferred {
+		switch out.DeferredReason {
+		case "history_around_incomplete", "history_cursor_unknown", "local_gap", "excluded", "visibility_excluded", "unavailable":
+			v.Reason = out.DeferredReason
+		}
 	}
 	switch v.Direction {
 	case "before":
@@ -119,24 +160,15 @@ func (r *stepRound) read(ctx context.Context, c *boundChat, op stepResponse) (*i
 			return nil, errStep
 		}
 		row := c.message(m)
-		if v.Position != nil && row.Position != nil && c.view.Plan.Mentions {
-			// A full message can omit the search hit's mention flags.
-			// Explicit exclusions still win. The page alone says who sent it.
-			if c.read.Chat.Bot && c.view.Plan.IgnoreBotSenders {
-				row.Mention = false
-			} else if !row.Mine && !row.Mention && !row.Reacted && !c.rules.Excluded(m) {
-				ps := c.view.Positions
-				j, hit := anchorIndex(ps, *row.Position)
-				row.Mention = hit && !ps.Anchors[j].Mine
-			}
+		row.Excluded = c.read.Chat.Bot && c.view.Plan.IgnoreBotSenders || c.rules.Excluded(m)
+		if row.Excluded {
+			row.Mention = false
+		} else if v.Position != nil && row.Position != nil && c.view.Plan.Mentions && !row.Mine && !row.Mention {
+			// A missing flag cannot erase an accepted mention. A reaction
+			// alone cannot supply mention context.
+			row.Mention = c.view.Positions.kind(*row.Position) == "mention"
 		}
 		v.Messages = append(v.Messages, row)
-	}
-	if err := r.authorized(ctx, c); err != nil {
-		return nil, err
-	}
-	if err := c.source.checkGeneration(); err != nil {
-		return nil, err
 	}
 	return p, nil
 }

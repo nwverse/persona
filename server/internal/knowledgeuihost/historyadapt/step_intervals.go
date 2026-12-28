@@ -2,12 +2,63 @@ package historyadapt
 
 import (
 	"cmp"
+	"maps"
 	"math"
 	"slices"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/history"
 )
+
+func positionsOf(ps *history.PositionState) *stepPositions {
+	if ps == nil {
+		return nil
+	}
+	v := &stepPositions{PositionState: *ps}
+	v.PositionState.Anchors = nil
+	for _, a := range ps.Anchors {
+		kind := "mention"
+		if a.Mine {
+			kind = "mine"
+		}
+		v.Anchors = append(v.Anchors, stepAnchor{PositionAnchor: a, Kind: kind})
+	}
+	return v
+}
+
+func (v *stepPositions) kind(pos int64) string {
+	i, ok := slices.BinarySearchFunc(v.Anchors, pos, func(a stepAnchor, p int64) int { return cmp.Compare(a.Pos, p) })
+	if !ok {
+		return ""
+	}
+	return v.Anchors[i].Kind
+}
+
+// Reactions are distinguished by the original search hit in the existing
+// source cache. A position alone cannot establish one.
+func (c *boundChat) projectPositions(ps *history.PositionState) *stepPositions {
+	v := positionsOf(ps)
+	if v != nil {
+		for i, a := range v.Anchors {
+			hit := c.hits[a.Pos]
+			if !a.Mine && !a.MentionChecked && !hit.Mention && hit.Message != nil && c.reacted(*hit.Message) {
+				v.Anchors[i].Kind = "reaction"
+			}
+		}
+	}
+	return v
+}
+
+func (v *stepPositions) saved() *history.PositionState {
+	if v == nil {
+		return nil
+	}
+	ps := v.PositionState
+	for _, a := range v.Anchors {
+		ps.Anchors = append(ps.Anchors, a.PositionAnchor)
+	}
+	return &ps
+}
 
 func copyPositions(ps *history.PositionState) *history.PositionState {
 	if ps == nil {
@@ -17,6 +68,7 @@ func copyPositions(ps *history.PositionState) *history.PositionState {
 	out.Anchors = slices.Clone(ps.Anchors)
 	out.Dropped = slices.Clone(ps.Dropped)
 	out.Have = slices.Clone(ps.Have)
+	out.Edges = maps.Clone(ps.Edges)
 	return &out
 }
 
@@ -42,7 +94,7 @@ func mergeAnchor(ps *history.PositionState, hit history.PositionAnchor) {
 
 func windowAt(chat stepChat, pos int64) (mine, mention bool) {
 	for _, a := range chat.Positions.Anchors {
-		lo, hi, ok := anchorBounds(chat, a)
+		lo, hi, ok := anchorBounds(chat, a.PositionAnchor)
 		if !ok || pos < lo || pos > hi {
 			continue
 		}
@@ -57,7 +109,7 @@ func allowsPosition(chat stepChat, dir string, pos int64) bool {
 		return false
 	}
 	for _, a := range chat.Positions.Anchors {
-		lo, hi, ok := anchorBounds(chat, a)
+		lo, hi, ok := anchorBounds(chat, a.PositionAnchor)
 		if ok && (lo <= pos && pos <= hi || dir == "before" && pos == hi+1 || dir == "after" && pos == lo-1) {
 			return true
 		}
@@ -67,111 +119,149 @@ func allowsPosition(chat stepChat, dir string, pos int64) bool {
 
 // A positional page is continuous between surviving rows. A directional
 // cursor also proves the gap next to it, but that gap cannot verify a mention.
-func (p *issuedPage) provesRange(first, last, lo, hi int64) bool {
-	v := p.view
+func (v stepPage) evidence(first, last int64) [][2]int64 {
 	center := *v.Position
 	empty := len(v.Messages) == 0
 	if v.Deferred && !(empty && v.Direction == "around" && v.Reason == "history_around_incomplete") {
-		return false
+		return nil
 	}
 	switch v.Direction {
 	case "before":
-		return last < center && hi < center && (v.End || first <= lo || empty && v.Edge != nil && *v.Edge <= lo)
+		if last >= center {
+			return nil
+		}
+		if v.End {
+			first = 0
+		} else if empty && v.Edge != nil {
+			first = *v.Edge
+		}
+		if first < center {
+			return [][2]int64{{first, center - 1}}
+		}
 	case "after":
-		return center < first && center < lo && (v.End || hi <= last || empty && v.Edge != nil && hi <= *v.Edge)
+		if first <= center {
+			return nil
+		}
+		if v.End {
+			last = math.MaxInt64 - 1
+		} else if empty && v.Edge != nil {
+			last = *v.Edge
+		}
+		if last > center {
+			return [][2]int64{{center + 1, last}}
+		}
 	case "around":
-		// An empty certified deletion is the only committable deferred page.
 		if empty && !v.Deferred {
-			return false
+			return nil
+		}
+		var spans [][2]int64
+		if !empty {
+			spans = append(spans, [2]int64{first, last})
 		}
 		if v.ProvenLo == nil && v.ProvenHi == nil {
-			return first <= lo && hi <= last
+			return spans
 		}
 		if v.ProvenLo == nil || v.ProvenHi == nil || *v.ProvenLo < 0 || *v.ProvenLo > center || *v.ProvenHi < center {
-			return false
+			return nil
 		}
-		ranges := [][2]int64{{*v.ProvenLo, *v.ProvenHi}}
-		if !empty {
-			ranges = append(ranges, [2]int64{first, last})
-		}
-		return containsRange(mergeRanges(ranges), lo, hi)
+		return mergeRanges(append(spans, [2]int64{*v.ProvenLo, *v.ProvenHi}))
 	}
-	return false
+	return nil
 }
 
-func (p *issuedPage) covered(interval [2]int64) (*history.PositionState, bool) {
+// Both commit and put-down use the same evidence, independent of the
+// range claimed by the program.
+type positionProof struct {
+	state                     *history.PositionState
+	ranges                    [][2]int64
+	windows                   [][2]int64
+	changed, removed, advance bool
+}
+
+func (p *issuedPage) inspectPositions() positionProof {
 	v, chat := p.view, p.chat.view
-	lo, hi := interval[0], interval[1]
-	if v.Position == nil || lo < 0 || hi < lo || hi == math.MaxInt64 || chat.Positions == nil {
-		return nil, false
-	}
-	live := make(map[int64]int, len(v.Messages))
+	live := make(map[int64]stepMessage, len(v.Messages))
 	first, last := int64(math.MaxInt64), int64(-1)
-	for i, m := range v.Messages {
+	for _, m := range v.Messages {
 		if m.Position == nil || *m.Position < 0 {
-			return nil, false
+			return positionProof{}
 		}
 		pos := *m.Position
 		if _, duplicate := live[pos]; duplicate {
-			return nil, false
+			return positionProof{}
 		}
 		first, last = min(first, pos), max(last, pos)
-		live[pos] = i
+		live[pos] = m
 	}
-	if !p.provesRange(first, last, lo, hi) {
-		return nil, false
+	proof := positionProof{ranges: v.evidence(first, last)}
+	if len(proof.ranges) == 0 {
+		return proof
 	}
-
-	ps := copyPositions(chat.Positions)
+	prior := chat.Positions.saved()
+	ps := copyPositions(prior)
 	for _, m := range v.Messages {
+		pos := *m.Position
 		mine := chat.Plan.Mine && m.Mine
 		mention := chat.Plan.Mentions && m.Mention
 		if (!mine && !mention) || m.At.Before(chat.Cutoff) {
 			continue
 		}
-		mergeAnchor(ps, history.PositionAnchor{Pos: *m.Position, At: m.At, Mine: mine, MentionChecked: !mine && mention})
+		mergeAnchor(ps, history.PositionAnchor{Pos: pos, At: m.At, Mine: mine, MentionChecked: !mine && mention})
 	}
-
-	// Verify the entire page before testing its coverage or classifying
-	// any neighbor. A dropped center retires the hit without opening a window.
-	checked, droppedCenter := false, false
 	kept := ps.Anchors[:0]
 	for _, a := range ps.Anchors {
-		if a.Mine || !chat.Plan.Mentions || a.At.Before(chat.Cutoff) {
-			kept = append(kept, a)
-			continue
-		}
-		if i, found := live[a.Pos]; found {
-			// A reaction can keep a row that has no eligible mention.
-			// Neither it nor an excluded sender can open mention context.
-			if !v.Messages[i].Mention && (p.chat.reacted(p.body[i]) || p.chat.rules.Excluded(p.body[i])) {
+		if !a.Mine && chat.Plan.Mentions && !a.At.Before(chat.Cutoff) && chat.Positions.kind(a.Pos) != "reaction" {
+			m, found := live[a.Pos]
+			if found && m.Excluded {
 				ps.Dropped = append(ps.Dropped, a.Pos)
-				droppedCenter = droppedCenter || lo == hi && lo == a.Pos
+				proof.removed = true
 				continue
 			}
-		} else if !a.MentionChecked {
-			certified := v.Direction == "around" && v.ProvenLo != nil && *v.ProvenLo <= a.Pos && a.Pos <= *v.ProvenHi
-			if certified || first < a.Pos && a.Pos < last {
-				a.MentionChecked = true
-				checked = true
+			if !found && !a.MentionChecked {
+				certified := v.Direction == "around" && v.ProvenLo != nil && *v.ProvenLo <= a.Pos && a.Pos <= *v.ProvenHi
+				a.MentionChecked = certified || first < a.Pos && a.Pos < last
 			}
 		}
 		kept = append(kept, a)
 	}
 	ps.Anchors = kept
-	if len(ps.Dropped) > len(chat.Positions.Dropped) {
+	if proof.removed {
 		slices.Sort(ps.Dropped)
 		ps.Dropped = slices.Compact(ps.Dropped)
 	}
-	chat.Positions = ps
-	if !withinWindows(chat, interval) {
-		// Checking the excluded center is progress. It credits no range.
-		return ps, droppedCenter
+	proof.state = ps
+	proof.changed = proof.removed || !slices.Equal(ps.Anchors, prior.Anchors)
+	proof.windows = windowsFor(chat, ps)
+	for _, w := range proof.windows {
+		for _, span := range proof.ranges {
+			lo, hi := max(w[0], span[0]), min(w[1], span[1])
+			if lo <= hi && !containsRange(ps.Have, lo, hi) {
+				proof.advance = true
+			}
+		}
+		for _, edge := range w {
+			if m, ok := live[edge]; ok {
+				if ps.Edges == nil {
+					ps.Edges = map[int64]time.Time{}
+				}
+				ps.Edges[edge] = m.At
+			}
+		}
 	}
-	if v.Deferred && !checked && containsRange(ps.Have, lo, hi) {
+	return proof
+}
+
+func (p *issuedPage) covered(interval *[2]int64) (*history.PositionState, bool) {
+	proof := p.inspectPositions()
+	ps := proof.state
+	if interval == nil {
+		return ps, proof.removed && !proof.advance
+	}
+	lo, hi := interval[0], interval[1]
+	if lo < 0 || hi < lo || !containsRange(proof.ranges, lo, hi) || !containsRange(proof.windows, lo, hi) || !proof.changed && containsRange(ps.Have, lo, hi) {
 		return nil, false
 	}
-	ps.Have = mergeRanges(append(ps.Have, interval))
+	ps.Have = mergeRanges(append(ps.Have, *interval))
 	return ps, true
 }
 
@@ -208,15 +298,14 @@ func anchorBounds(chat stepChat, a history.PositionAnchor) (int64, int64, bool) 
 	return max(0, a.Pos-int64(width)), a.Pos + int64(width), true
 }
 
-func withinWindows(chat stepChat, interval [2]int64) bool {
-	lo := interval[0]
-	for _, a := range chat.Positions.Anchors {
-		left, right, ok := anchorBounds(chat, a)
-		if ok && left <= lo {
-			lo = max(lo, right+1)
+func windowsFor(chat stepChat, ps *history.PositionState) [][2]int64 {
+	var windows [][2]int64
+	for _, a := range ps.Anchors {
+		if lo, hi, ok := anchorBounds(chat, a); ok {
+			windows = append(windows, [2]int64{lo, hi})
 		}
 	}
-	return lo > interval[1]
+	return mergeRanges(windows)
 }
 
 func allCovered(chat stepChat, ps *history.PositionState) bool {
@@ -230,7 +319,7 @@ func allCovered(chat stepChat, ps *history.PositionState) bool {
 		if a.At.Before(chat.Cutoff) {
 			continue
 		}
-		if !a.Mine && chat.Plan.Mentions && chat.Plan.MentionContext > 0 && !a.MentionChecked {
+		if !a.Mine && chat.Plan.Mentions && chat.Plan.MentionContext > 0 && !a.MentionChecked && chat.Positions.kind(a.Pos) != "reaction" {
 			return false
 		}
 		lo, hi, ok := anchorBounds(chat, a)
@@ -260,4 +349,34 @@ func (c *boundChat) complete() bool {
 		}
 	}
 	return false
+}
+
+// Existing positional checkpoints save the timestamps at window edges.
+// Where a boundary was deleted, use the outermost hit as the old writer did.
+func positionGaps(chat stepChat, ps *history.PositionState) []history.SourceMessage {
+	windows := windowsFor(chat, ps)
+	var lines []history.SourceMessage
+	// Both lists are ordered. Visit each anchor at most once.
+	remaining := ps.Anchors
+	for i, w := range windows {
+		var low, high time.Time
+		for len(remaining) > 0 && remaining[0].Pos <= w[1] {
+			a := remaining[0]
+			remaining = remaining[1:]
+			if w[0] <= a.Pos && !a.At.Before(chat.Cutoff) {
+				if low.IsZero() {
+					low = a.At
+				}
+				high = a.At
+			}
+		}
+		if i == 0 && w[0] > 0 {
+			at := cmp.Or(ps.Edges[w[0]], low)
+			lines = append(lines, history.OmissionLine(at.Truncate(time.Minute).Add(-time.Second), int(w[0])))
+		}
+		if i+1 < len(windows) {
+			lines = append(lines, history.OmissionLine(cmp.Or(ps.Edges[w[1]], high), int(windows[i+1][0]-w[1]-1)))
+		}
+	}
+	return lines
 }

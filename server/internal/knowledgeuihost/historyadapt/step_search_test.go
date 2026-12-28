@@ -23,7 +23,7 @@ func (f *stepFixture) reopen(t *testing.T) {
 		t.Fatal("listing", err)
 	}
 	r := &stepRound{host: f.h, assets: f.h.assets, id: "new-round", revision: f.h.assets.HistoryRevision(), chats: map[string]*boundChat{}}
-	if err := r.offer(t.Context(), history.ArchiveSource{ID: cfg.Name, History: true, HistoryAnchors: true, HistoryLocalAnchors: true, HistoryPageLimit: 10}, cfg, p, f.owner, f.bind()); err != nil {
+	if err := r.offer(t.Context(), history.ArchiveSource{ID: cfg.Name, HistoryFill: f.h.fill, History: true, HistoryAnchors: true, HistoryLocalAnchors: true, HistoryPageLimit: 10}, cfg, p, f.owner, f.bind()); err != nil {
 		t.Fatal(err)
 	}
 	f.r, f.c = r, r.sources[0].chats[0]
@@ -238,8 +238,12 @@ func TestStepReactionKeep(t *testing.T) {
 		t.Fatal("reaction opened a context window")
 	}
 	op.Drop, op.Context = op.Context, nil
-	if err := f.send(t.Context(), op); err != nil || f.c.previous.Written != 1 {
-		t.Fatal("reaction was not kept", err)
+	if err := f.send(t.Context(), op); err != nil {
+		t.Fatal(err)
+	}
+	day := f.day(t)
+	if f.c.previous.Written != 2 || !strings.Contains(day, "reaction only") || !strings.Contains(day, history.OmissionLine(f.now, 1).Text) || strings.Contains(day, "unrelated") {
+		t.Fatal("expected one reaction and the gap marker", day)
 	}
 }
 
@@ -399,7 +403,7 @@ func TestStepSearchReplay(t *testing.T) {
 
 func TestStepReactionOutsidePosition(t *testing.T) {
 	at := time.Unix(22, 0)
-	c := boundChat{view: stepChat{Plan: history.ReadPlan{Read: true, Personal: true, Mine: true}, Cutoff: at, Positions: &history.PositionState{Anchors: []history.PositionAnchor{{Pos: 6, Mine: true, At: at}}}}, rules: history.KBHistoryAnchors{Mention: func(history.SourceMessage) bool { return false }}}
+	c := boundChat{view: stepChat{Plan: history.ReadPlan{Read: true, Personal: true, Mine: true}, Cutoff: at, Positions: positionsOf(&history.PositionState{Anchors: []history.PositionAnchor{{Pos: 6, Mine: true, At: at}}})}, rules: history.KBHistoryAnchors{Mention: func(history.SourceMessage) bool { return false }}}
 	rows := []history.SourceMessage{{Position: "5", At: at, Reactions: []history.SourceReaction{{Key: "heart", Mine: true}}}, {Position: "6", At: at, Mine: true}}
 	a, b := c.message(rows[0]), c.message(rows[1])
 	p := issuedPage{chat: &c, body: rows, view: stepPage{Direction: "around", Position: new(int64(6)), Ref: "p", Messages: []stepMessage{a, b}}}

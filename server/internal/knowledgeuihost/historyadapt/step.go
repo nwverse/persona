@@ -50,7 +50,7 @@ type stepSearch struct {
 // Step positions project the existing checkpoint. Kind gives the
 // evidence for a center. A reaction never opens a context window.
 type stepPositions struct {
-	*history.PositionState
+	history.PositionState
 	Anchors []stepAnchor `json:"anchors,omitempty"`
 }
 

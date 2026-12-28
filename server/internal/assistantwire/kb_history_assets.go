@@ -45,9 +45,9 @@ type KBHistoryCommit struct {
 	Owner          string
 	Media          bool
 	Fence          func(func() error) error
-	// A source search publishes only verified positions and its boundary
-	// under the same grant and installation lock as a message page.
-	SaveSearch func() error
+	// Source-wide boundaries and pauses use the same grant and
+	// installation lock as a message page.
+	SaveSource func() error
 }
 
 // KBHistoryPlan holds a host-owned listing. A missing listing starts empty.

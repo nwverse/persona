@@ -23,6 +23,11 @@ type pageHost struct {
 	assets       assistantwire.KBHistoryAssets
 	answer       history.HistoryPage
 	readErr      error
+	searchErr    error
+	zone         *time.Location
+	logs         int
+	waiting      int64
+	fill         string
 	hits         history.HistoryAnchors
 	raw          history.HistoryQuery
 	search       history.HistoryAnchorsQuery
@@ -45,7 +50,7 @@ func (h *pageHost) HistoryAnchors(_ context.Context, _ string, q history.History
 	if h.beforeReturn != nil {
 		h.beforeReturn()
 	}
-	return h.hits, nil
+	return h.hits, h.searchErr
 }
 
 type stepFixture struct {
@@ -100,7 +105,7 @@ func newStepWithSelection(t *testing.T, selection func() *kb.Selection, kind str
 }
 
 func newPageHost(s *kb.Store, config *history.KBHistory, selection func() *kb.Selection) *pageHost {
-	h := &pageHost{config: config}
+	h := &pageHost{config: config, zone: time.UTC}
 	h.assets = (&kb.Engine{Store: s, ConsentSelection: selection}).HistoryAssets(func(_ context.Context, _ string, media bool) bool {
 		return h.config.Enabled && (!media || h.config.Sources[0].Media.Allows())
 	})

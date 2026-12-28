@@ -32,6 +32,7 @@ type stepRound struct {
 	chats    map[string]*boundChat
 	pending  *issuedPage
 	closed   bool
+	pressure pressureTracker
 }
 type boundSource struct {
 	view     stepSource
@@ -43,6 +44,9 @@ type boundSource struct {
 	cutoff   time.Time
 	personal map[string]*boundChat
 	progress searchProgress
+	zone     *time.Location
+	fill     string
+	until    time.Time
 }
 
 func openSteps(ctx context.Context, h knowledgeuihost.Host, slot extmgr.Installation, previous *stepRound) (*stepRound, error) {
@@ -160,9 +164,22 @@ func (r *stepRound) offer(ctx context.Context, archive history.ArchiveSource, cf
 			limit = min(limit, v)
 		}
 	}
-	s := &boundSource{personal: make(map[string]*boundChat), config: cfg, owner: owner, media: archive.Media && cfg.Media.Allows(), fence: fence,
-		view: stepSource{Ref: rand.Text(), ApprovedAt: p.ApprovedAt().UTC(), Limit: limit, Anchors: archive.HistoryAnchors, Local: archive.HistoryLocalAnchors, Settings: cfg}}
+	zone := r.host.Location(ctx)
+	if zone == nil || zone.String() == "" || zone.String() == "Local" {
+		r.host.Logf("history source %q has no named time zone", cfg.Name)
+		return nil
+	}
+	location, err := time.LoadLocation(zone.String())
+	if err != nil {
+		r.host.Logf("history source %q has an unknown time zone", cfg.Name)
+		return nil
+	}
+	s := &boundSource{zone: location, fill: archive.HistoryFill, personal: make(map[string]*boundChat), config: cfg, owner: owner, media: archive.Media && cfg.Media.Allows(), fence: fence,
+		view: stepSource{Zone: location.String(), Ref: rand.Text(), ApprovedAt: p.ApprovedAt().UTC(), Limit: limit, Anchors: archive.HistoryAnchors, Local: archive.HistoryLocalAnchors, Settings: cfg}}
 	if err := r.current(ctx, s); err != nil {
+		return err
+	}
+	if err := s.loadPause(r.assets.DataDir()); err != nil {
 		return err
 	}
 	rules := r.assets.Selection()
@@ -188,7 +205,7 @@ func (r *stepRound) offer(ctx context.Context, archive history.ArchiveSource, cf
 		if err := r.load(c, ""); err != nil {
 			return err
 		}
-		s.view.ModeChanged = s.view.ModeChanged || c.previous.DeferredFill != "" && c.previous.DeferredFill != archive.HistoryFill
+
 		refs[chat.ID] = c.view.Ref
 		r.chats[c.view.Ref] = c
 		s.chats = append(s.chats, c)
@@ -255,9 +272,15 @@ func (r *stepRound) load(c *boundChat, before string) error {
 		}
 		v.Before = before
 	}
-	v.State, v.Positions, v.Read = st.State, st.Positions, st.Read
+	v.State, v.Positions, v.Read = st.State, c.projectPositions(st.Positions), st.Read
 	v.Interrupted = st.State == history.HistoryPaused && (st.LastError == "stopped" || st.LastError == "source_stop")
 	v.RetryAt, v.Retries, v.Stalls, v.ZeroYield, v.RetryLast = st.RetryAt.UTC(), st.Retries, st.Stalls, st.ZeroYieldRetries, st.RetryLast
+	v.Requeue = st.State == history.HistoryRunning && st.DeferredReason == "requeued"
+	v.ModeChanged = st.State == history.HistoryDeferred && st.DeferredFill != "" && c.source.fill != "" && c.source.fill != st.DeferredFill
+	if v.ModeChanged {
+		v.State = history.HistoryRunning
+		v.RetryAt, v.Retries, v.Stalls, v.ZeroYield, v.RetryLast = time.Time{}, 0, 0, 0, 0
+	}
 	v.Ring, v.Older, v.OlderMention = nil, 0, 0
 	if f := st.Filter; f != nil {
 		v.Older, v.OlderMention = min(v.Plan.Context, f.Older), min(v.Plan.MentionContext, f.OlderMention)
@@ -317,12 +340,19 @@ func (r *stepRound) request(ctx context.Context, now time.Time) (stepRequest, er
 	if r.closed {
 		return req, errStep
 	}
+	waiting, util, saturated, _, _, _ := (source{Host: r.host, pressure: &r.pressure}).HostPressureReadings(ctx)
+	if waiting > 0 || util >= 85 || util >= 75 && saturated > 0 {
+		return req, nil
+	}
 	for _, s := range r.sources {
 		if err := r.current(ctx, s); err != nil {
 			return req, err
 		}
 		if err := s.checkGeneration(); err != nil {
 			return req, err
+		}
+		if s.paused(now) {
+			continue
 		}
 		v := s.view
 		for _, c := range s.chats {
@@ -346,6 +376,10 @@ func (r *stepRound) exchange(ctx context.Context, now time.Time) (wake time.Time
 	req, err := r.request(ctx, now)
 	if err != nil {
 		return wake, err
+	}
+	if len(req.Sources) == 0 {
+		r.closed = true
+		return wake, nil
 	}
 	data, err := json.Marshal(req)
 	if err != nil {
@@ -382,7 +416,7 @@ func (r *stepRound) accept(ctx context.Context, raw json.RawMessage, now time.Ti
 			return wake, errStep
 		}
 		for _, s := range r.sources {
-			if s.view.Ref == op.Source {
+			if s.view.Ref == op.Source && !s.paused(now) {
 				r.pending, err = r.anchors(ctx, s, op, now)
 				return wake, err
 			}
@@ -390,19 +424,24 @@ func (r *stepRound) accept(ctx context.Context, raw json.RawMessage, now time.Ti
 		return wake, errStep
 	case "read", "finish":
 		c := r.chats[op.Chat]
-		if c == nil || r.pending != nil || c.previous.Finished() || slices.Contains(c.source.view.Settings.DeferChats, c.view.Ref) {
+		if c == nil || r.pending != nil || c.previous.Finished() || c.source.paused(now) ||
+			c.view.State == history.HistoryDeferred || c.view.RetryAt.After(now) || slices.Contains(c.source.view.Settings.DeferChats, c.view.Ref) {
 			return wake, errStep
 		}
 		if err := r.authorized(ctx, c); err != nil {
 			return wake, err
 		}
 		if op.Op == "finish" {
+			ps := c.view.Positions.saved()
 			if !c.source.view.Anchors || !c.view.Plan.Personal || c.view.Plan.Whole || len(c.view.Ring) > 0 ||
-				!c.complete() || !allCovered(c.view, c.view.Positions) {
+				!c.complete() || !allCovered(c.view, ps) {
 				return wake, errStep
 			}
 			page := c.checkpoint()
-			page.Next.Positions = copyPositions(c.view.Positions)
+			page.Next.Positions = copyPositions(ps)
+			if !page.Next.Positions.WindowsDone && r.assets.HasArchive(c.id) {
+				page.Messages = positionGaps(c.view, page.Next.Positions)
+			}
 			page.Next.Positions.WindowsDone = true
 			page.Next.State = history.HistoryDone
 			clearStepRetry(&page.Next)
@@ -411,56 +450,37 @@ func (r *stepRound) accept(ctx context.Context, raw json.RawMessage, now time.Ti
 		r.pending, err = r.read(ctx, c, op)
 		return wake, err
 	case "wait":
-		if !op.UntilWait.After(now) {
+		if !op.UntilWait.IsZero() && !op.UntilWait.After(now) {
 			return wake, errStep
 		}
-		wake = op.UntilWait
-		r.closed = true
 		if r.pending == nil {
-			if op.Page != "" {
-				return time.Time{}, errStep
+			if op.Page != "" || op.UntilWait.IsZero() {
+				return wake, errStep
 			}
-			return wake, nil
+			r.closed = true
+			return op.UntilWait, nil
 		}
 	}
 	p := r.pending
 	if p == nil || p.view.Ref != op.Page {
-		return time.Time{}, errStep
+		return wake, errStep
+	}
+	if op.Op == "wait" {
+		return op.UntilWait, r.wait(ctx, p, op.UntilWait, now)
 	}
 	if p.search != nil {
-		if op.Op == "wait" {
-			return wake, nil
-		}
 		return wake, r.commitSearch(ctx, p, op, now)
 	}
 	c := p.chat
 	if err := r.authorized(ctx, c); err != nil {
-		return time.Time{}, err
+		return wake, err
 	}
-	page := c.checkpoint()
-	if op.Op == "wait" {
-		page.Next.State = history.HistoryPaused
-		page.Next.RetryAt = wake
-		if p.view.Deferred {
-			page.Next.Deferred++
-			page.Next.DeferredReason = p.view.Reason
-			page.Next.DeferredFill = p.fill
-		}
-		if p.view.Retry {
-			if p.view.Remaining <= 0 || page.Next.RetryLast > 0 && p.view.Remaining >= page.Next.RetryLast {
-				page.Next.Stalls++
-			} else {
-				page.Next.Stalls = 0
-			}
-			page.Next.Retries++
-			page.Next.ZeroYieldRetries++
-			page.Next.RetryLast = p.view.Remaining
-		}
-	} else if page, err = p.prove(op); err != nil {
-		return time.Time{}, err
+	page, err := p.prove(op)
+	if err != nil {
+		return wake, err
 	}
 	before := c.view.Before
-	if p.view.Position == nil && op.Op == "commit" {
+	if p.view.Position == nil {
 		before = p.view.Next
 	}
 	return wake, r.publish(ctx, c, page, before, now)

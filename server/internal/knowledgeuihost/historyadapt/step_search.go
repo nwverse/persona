@@ -9,13 +9,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/history"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 type issuedSearch struct {
-	source    *boundSource
-	period    searchPeriod
-	positions map[*boundChat]*history.PositionState
+	source       *boundSource
+	period       searchPeriod
+	positions    map[*boundChat]*history.PositionState
+	hits         []history.HistoryAnchor
+	continuation bool
 }
 
 // A source page also owns references to the approved chats it matched.
@@ -87,8 +88,8 @@ func (r *stepRound) anchors(ctx context.Context, s *boundSource, op stepResponse
 	if err := r.beforeRead(s); err != nil {
 		return nil, err
 	}
-	out, err := r.host.HistoryAnchors(ctx, s.config.Name, q)
-	if err != nil {
+	out, callErr := r.host.HistoryAnchors(ctx, s.config.Name, q)
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := r.current(ctx, s); err != nil {
@@ -97,17 +98,22 @@ func (r *stepRound) anchors(ctx context.Context, s *boundSource, op stepResponse
 	if err := s.checkGeneration(); err != nil {
 		return nil, err
 	}
-	page := &issuedPage{view: stepPage{Ref: rand.Text(), Op: "anchors", Source: s.view.Ref, LocalOnly: out.Fill == "local", More: out.More}}
+	page := &issuedPage{view: stepPage{Ref: rand.Text(), Op: "anchors", Source: s.view.Ref}}
+	search := &issuedSearch{source: s, positions: make(map[*boundChat]*history.PositionState), continuation: q.Cursor != "",
+		period: searchPeriod{Since: q.Since, Until: q.Until, Local: op.Local, Pages: 1}}
+	page.search = search
+	if callErr != nil {
+		page.view.failure(callErr)
+		return page, nil
+	}
+	page.view.LocalOnly, page.view.More = out.Fill == "local", out.More
 	v := &page.view
 	if out.MonotonicOrder == "asc" || out.MonotonicOrder == "desc" {
 		v.Order = out.MonotonicOrder
 	}
 	v.Stuck = out.More && (out.Next == "" || out.Next == q.Cursor)
 	page.pace(out.Pace)
-	search := &issuedSearch{
-		source: s, positions: make(map[*boundChat]*history.PositionState),
-		period: searchPeriod{Since: q.Since, Until: q.Until, Local: op.Local, Done: !out.More, Order: v.Order},
-	}
+	search.period.Done, search.period.Order = !out.More, v.Order
 	if out.More && !v.Stuck {
 		v.Next = rand.Text()
 		search.period.Cursor = out.Next
@@ -122,7 +128,6 @@ func (r *stepRound) anchors(ctx context.Context, s *boundSource, op stepResponse
 			v.Messages = append(v.Messages, m)
 		}
 	}
-	page.search = search
 	return page, nil
 }
 
@@ -154,7 +159,7 @@ func (s *issuedSearch) observe(a history.HistoryAnchor) (stepMessage, error) {
 	// An unclassified search hit uses the owner window. It never
 	// attributes a page message to the owner.
 	m.Mine = c.view.Plan.Mine && (a.Mine || !a.Mention && !m.Reacted)
-	if !m.Mine && c.view.Positions != nil {
+	if !m.Mine && !m.Reacted && c.view.Positions != nil {
 		if _, dropped := slices.BinarySearch(c.view.Positions.Dropped, *pos); dropped {
 			return stepMessage{}, nil
 		}
@@ -162,18 +167,69 @@ func (s *issuedSearch) observe(a history.HistoryAnchor) (stepMessage, error) {
 	if !m.Mine && !m.Mention && !m.Reacted {
 		return stepMessage{}, nil
 	}
+	switch {
+	case m.Mine:
+		m.Kind = "mine"
+	case m.Mention:
+		m.Kind = "mention"
+	default:
+		m.Kind = "reaction"
+	}
+	if a.Message != nil {
+		// The checkpoint already stores numeric positions. Save the
+		// eligible body in the source's existing search cache only.
+		body := *a.Message
+		body.SenderHandles = nil
+		a.Message = &body
+		a.Mention = m.Mention
+		s.hits = append(s.hits, a)
+	}
 	ps := s.positions[c]
 	if ps == nil {
-		ps = copyPositions(c.view.Positions)
+		ps = copyPositions(c.view.Positions.saved())
 		s.positions[c] = ps
 	}
 	mergeAnchor(ps, history.PositionAnchor{Pos: *pos, At: m.At, Mine: m.Mine, MentionChecked: !m.Mine && m.Mention && a.Message != nil})
 	return m, nil
 }
 
+func (s *issuedSearch) remember() {
+	for _, a := range s.hits {
+		c := s.source.personal[a.Chat]
+		pos := *number(a.Position)
+		if c.hits == nil {
+			c.hits = make(map[int64]history.HistoryAnchor)
+		}
+		prev := c.hits[pos]
+		if prev.Mine || prev.Mention && !a.Mine {
+			a.Mine, a.Mention = prev.Mine, prev.Mention
+		}
+		c.hits[pos] = a
+	}
+}
+
+func (p *issuedPage) refused() bool {
+	switch p.view.Reason {
+	case "bad_request", "cursor_expired", "cursor_invalid", "cursor_too_large", "cursor_too_long",
+		"invalid_argument", "invalid_cursor", "invalid_input", "invalid_parameter", "invalid_request", "invalid_window",
+		"range_too_large", "window_too_large", "history_anchors_refused", "anchors_refused", "search_refused":
+		return true
+	case "error":
+		return p.search.continuation
+	}
+	return connectorScope(p.view.Reason) != history.HistoryPaused
+}
+
 func (r *stepRound) commitSearch(ctx context.Context, p *issuedPage, op stepResponse, now time.Time) error {
 	v := p.view
-	if v.Stop || v.RetryAfterMS > 0 || v.Stuck && !op.Partial || op.Cover != nil || op.Finish || op.Keep != nil || op.Context != nil || op.Buffer != nil || op.Drop != nil {
+	if op.Cover != nil || op.Finish || op.Keep != nil || op.Context != nil || op.Buffer != nil || op.Drop != nil {
+		return errStep
+	}
+	if v.failed() {
+		if !p.refused() {
+			return errStep
+		}
+	} else if v.Stop || v.RetryAfterMS > 0 || op.Partial != v.Stuck {
 		return errStep
 	}
 	issued := p.search
@@ -185,8 +241,8 @@ func (r *stepRound) commitSearch(ctx context.Context, p *issuedPage, op stepResp
 	if op.Partial {
 		period.Done, period.Partial, period.Cursor = true, true, ""
 	}
-	page := assistantwire.KBHistoryCommit{Read: history.KBHistoryRead{Source: s.config.Name}, Revision: r.revision, Owner: s.owner, Media: s.media, Fence: s.fence}
-	page.SaveSearch = func() error {
+	page := s.sourceCommit(r.revision)
+	page.SaveSource = func() error {
 		if err := s.progress.check(); err != nil {
 			return err
 		}
@@ -202,21 +258,19 @@ func (r *stepRound) commitSearch(ctx context.Context, p *issuedPage, op stepResp
 			if reflect.DeepEqual(ps, c.previous.Positions) {
 				continue
 			}
-			next := c.checkpoint().Next
-			if c.previous.State != "" {
-				next.State = c.previous.State
-			}
+			next := c.state()
 			next.Positions, next.UpdatedAt = ps, now.UTC()
 			if err := r.assets.PutHistoryState(c.id, next); err != nil {
 				return err
 			}
 		}
-		return s.saveSearch(period, v.Next, now.UTC(), r.assets.Zone())
+		return s.saveSearch(period, v.Next, now.UTC(), issued.hits)
 	}
 	if err := r.assets.CommitPage(ctx, page); err != nil {
 		return err
 	}
 	r.pending = nil
+	issued.remember()
 	for c := range issued.positions {
 		if err := r.load(c, c.view.Before); err != nil {
 			return err
