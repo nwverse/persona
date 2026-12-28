@@ -91,6 +91,24 @@ func UnavailableHit(online, timedOut bool) string {
 	return "offline"
 }
 
+// StatusTimedOut uses legacy text only when the card lacks a specific failure code.
+func StatusTimedOut(d assistantwire.Device, card *proto.Machine) bool {
+	if d.Reachable {
+		return false
+	}
+	if card == nil {
+		return d.StatusTimedOut
+	}
+	switch card.ErrorCode {
+	case "timeout":
+		return true
+	case "", "link_offline", "never_connected":
+		return d.StatusTimedOut || proto.MachineStatusTimedOut(card.Error)
+	default:
+		return false
+	}
+}
+
 // RecordConnection keeps freshness and availability distinct from a confirmed disconnection.
 // The compatibility bit still describes eligibility for work.
 func RecordConnection(row *MachineFacts, sum *assistantwire.MachineResourceSummary, d assistantwire.Device, m *proto.Machine, stale bool, silent time.Duration) {
@@ -100,7 +118,7 @@ func RecordConnection(row *MachineFacts, sum *assistantwire.MachineResourceSumma
 			"detail": fmt.Sprintf("the link is up but the node has reported nothing for %s", silent.Round(time.Second))}))
 	case d.Reachable:
 		row.SetState("online", UnknownFact("not_applicable"))
-	case d.StatusTimedOut || m != nil && (m.ErrorCode == "timeout" || proto.MachineStatusTimedOut(m.Error)):
+	case StatusTimedOut(d, m):
 		row.SetState("unresponsive", KnownFact(map[string]string{"category": "timeout"}))
 	case m == nil:
 		row.SetState("pending", UnknownFact("manager_snapshot_unavailable"))

@@ -12,7 +12,7 @@ import { bytesBin, level, memPercent, percent, type Level } from "./machine-deta
 import { classifyConnection, connectionTimedOut } from "./connection-failure";
 import type { Machine, MachineMetrics, MachineProblem } from "./types";
 
-export type AlertKind = "offline" | "deploy_failed" | "processes" | "open_files" | "memory" | "disk" | "cpu" | "load" | "launcher" | "mismatch";
+export type AlertKind = "offline" | "timeout" | "deploy_failed" | "processes" | "open_files" | "memory" | "disk" | "cpu" | "load" | "launcher" | "mismatch";
 export type Severity = "critical" | "warning" | "info";
 
 /** Why a computer is offline, in the words the sheet has a checklist for. */
@@ -139,7 +139,7 @@ export interface AlertInput {
 }
 
 const SEVERITY_RANK: Record<Severity, number> = { critical: 0, warning: 1, info: 2 };
-const KIND_RANK: Record<AlertKind, number> = { offline: 0, deploy_failed: 1, processes: 2, open_files: 3, memory: 4, disk: 5, cpu: 6, load: 7, launcher: 8, mismatch: 9 };
+const KIND_RANK: Record<AlertKind, number> = { offline: 0, timeout: 0, deploy_failed: 1, processes: 2, open_files: 3, memory: 4, disk: 5, cpu: 6, load: 7, launcher: 8, mismatch: 9 };
 const CODES: OfflineReason[] = ["node_service_down", "link_offline", "never_connected", "node_outdated"];
 
 const finite = (v: number | undefined): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
@@ -199,14 +199,17 @@ function worse(a: MachineAlert, b: MachineAlert): MachineAlert {
  *  (its own floor, per disk) takes the place of the percentage of all disks, which hides one full disk among large
  *  empty ones. */
 export function machineAlerts({ machine: m, metrics, launchers = 0, managerOffline }: AlertInput): MachineAlert[] {
-  if (isPending(m) || neverConnected(m) || managerOffline) return [];
+  if (isPending(m) || (neverConnected(m) && !connectionTimedOut(m)) || managerOffline) return [];
   // lib/machine-deploy.ts's busy and expectedDisconnect, read here without machineDeployment: the page orders its cards by
   // these alerts on every push, and a card counts its deployment reads (MachinesCardMemo.test.tsx)
   const busy = !!(m.deploying || m.deploy_phase);
   const expectedDisconnect = disconnectExpected(m);
   const out: MachineAlert[] = [];
   const online = m.online && metrics?.online !== false;
-  if (!m.online && !expectedDisconnect) out.push({ kind: "offline", severity: "critical", reason: offlineReason(m) });
+  if (!m.online && !expectedDisconnect) {
+    const reason = offlineReason(m);
+    out.push(reason === "timeout" ? { kind: "timeout", severity: "warning", reason } : { kind: "offline", severity: "critical", reason });
+  }
   if (m.deploy_error && !busy) out.push({ kind: "deploy_failed", severity: "warning" });
   if (online) {
     const r = readings(m, metrics);
@@ -254,6 +257,8 @@ export const ofLimitLabel = (used: number, limit: number): string => t("lib-mach
 /** The alert's name alone ("Memory used"). */
 export function alertTitle(a: Pick<MachineAlert, "kind" | "busy" | "draining" | "reason">): string {
   switch (a.kind) {
+    case "timeout":
+      return t("node-health.timeout_title");
     case "offline":
       return t(a.reason === "timeout" ? "node-health.timeout_title" : "lib-machine-alerts.offline");
     case "deploy_failed":
@@ -300,7 +305,7 @@ const CONCERN_RANK: Record<Concern, number> = { pending: 0, offline: 1, critical
 /** The native MachineConcern of a computer: what puts its card first; null for none. */
 export function concernOf(m: Machine, alerts: readonly MachineAlert[], needsYou: number): Concern | null {
   if (isPending(m)) return "pending";
-  if (!m.online) return "offline";
+  if (!m.online) return connectionTimedOut(m) ? "warning" : "offline";
   const metric = worst(alerts.filter((a) => a.kind !== "offline" && a.kind !== "mismatch"));
   if (metric === "critical") return "critical";
   if (metric === "warning") return "warning";

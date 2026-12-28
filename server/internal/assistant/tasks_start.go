@@ -1867,13 +1867,7 @@ func (s *Service) taskDevice(ctx context.Context, id string) (Device, error) {
 }
 
 func machineUnavailable(d Device) error {
-	if d.StatusTimedOut {
-		return startfailure.BeforeDispatch(context.DeadlineExceeded)
-	}
-	if d.Online {
-		return apierr.ErrReconnecting
-	}
-	return machineOffline(firstNonEmpty(d.Name, d.ID))
+	return startfailure.Unavailable(d, machineOffline)
 }
 
 // machineOffline is errMachineOffline for machine name, said in the request's language.

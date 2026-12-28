@@ -18,6 +18,9 @@ func TestResourceConnectionEvidence(t *testing.T) {
 	}{
 		{"inventory timeout", assistantwire.Device{StatusTimedOut: true}, nil, false, "unresponsive"},
 		{"legacy timeout", assistantwire.Device{}, &proto.Machine{Error: "read: i/o timeout"}, false, "unresponsive"},
+		{"service down", assistantwire.Device{StatusTimedOut: true}, &proto.Machine{ErrorCode: "node_service_down", Error: "node-attach: timeout"}, false, "offline"},
+		{"legacy link", assistantwire.Device{}, &proto.Machine{ErrorCode: "link_offline", Error: "deadline exceeded"}, false, "unresponsive"},
+		{"legacy pending", assistantwire.Device{}, &proto.Machine{ErrorCode: "never_connected", Error: "timeout"}, false, "unresponsive"},
 		{"silent", assistantwire.Device{Reachable: true}, nil, true, "unresponsive"},
 		{"missing snapshot", assistantwire.Device{}, nil, false, "pending"},
 		{"reconnecting", assistantwire.Device{Online: true}, &proto.Machine{}, false, "pending"},

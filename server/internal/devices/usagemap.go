@@ -215,19 +215,7 @@ func usageMapRoleOK(w http.ResponseWriter, r *http.Request) bool {
 // usageMapReady answers the request itself, and false, when the node cannot be asked: offline (503), or too old to
 // have the methods (409). A node reconnecting (warm) is waited for by the call.
 func usageMapReady(w http.ResponseWriter, m *Machine) bool {
-	m.mu.Lock()
-	reachable := m.online || m.warmLocked(time.Now())
-	info := m.info
-	m.mu.Unlock()
-	if !reachable {
-		writeErrCode(w, http.StatusServiceUnavailable, devicewire.CodeMachineOffline, i18n.Err("devices-usagemap.offline", i18n.Args{"name": m.name()}))
-		return false
-	}
-	if !nodeHas(info, nodeproto.MachineStorageUsage) {
-		writeErrCode(w, http.StatusConflict, proto.CodeNodeOutdated, i18n.Err("devices-usagemap.node_outdated"))
-		return false
-	}
-	return true
+	return machineReadReady(w, m, nodeproto.MachineStorageUsage, "devices-usagemap.deadline", "devices-usagemap.offline", "devices-usagemap.node_outdated")
 }
 
 // writeUsageMapErr answers a failed call by what went wrong; the node's own words are logged, not shown.

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const reconcileClockSkew = 5 * time.Second
@@ -181,6 +182,17 @@ func BeforeDispatch(err error) error {
 			Data: json.RawMessage(`{"delivered":"none","retryable":true}`)})
 	}
 	return rpc.NotSent(err)
+}
+
+// Unavailable classifies an unreachable target before dispatch.
+func Unavailable(d assistantwire.Device, offline func(string) error) error {
+	if d.StatusTimedOut {
+		return BeforeDispatch(context.DeadlineExceeded)
+	}
+	if d.Online {
+		return apierr.ErrReconnecting
+	}
+	return offline(textfmt.FirstNonEmpty(d.Name, d.ID))
 }
 
 // PlacementTarget preserves inventory failures instead of reporting an unknown machine.

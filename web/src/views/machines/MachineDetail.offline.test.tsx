@@ -62,9 +62,21 @@ describe("MachineDetail offline box", () => {
     fake.machines = [{ id: "box", name: "Example", kind: "link", online: false, error_code, error } as Machine];
     act(() => root.render(<MachineDetail mid="box" onToggleSidebar={() => {}} />));
     await flush();
+    expect(host.querySelector('[data-machine-status="timeout"]')?.classList.contains("text-orange")).toBe(true);
     expect(box()?.querySelector('[data-failure="timeout"]')?.textContent).toContain(t("node-health.timeout_next"));
     expect(box()?.querySelector("[data-error-code]")).toBeNull();
     expect(box()?.querySelector("[data-raw-error]")?.textContent).toBe(error);
+  });
+
+  it("does not describe an empty monitoring range as offline after a timeout", async () => {
+    fake.machines = [{ id: "box", name: "Example", online: false, error_code: "timeout" }];
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input).includes("/metrics?")
+      ? new Response(JSON.stringify({ metrics: { machine_id: "box", online: false, points: [] } }), { headers: { "Content-Type": "application/json" } })
+      : new Response("{}", { status: 404 })));
+    act(() => root.render(<MachineDetail mid="box" subview="monitoring" onToggleSidebar={() => {}} />));
+    await flush();
+    expect(host.querySelector("[data-monitor-empty]")?.textContent).toBe(t("node-health.timeout_title"));
   });
 
   it("keeps the raw text first when it does not say why", async () => {

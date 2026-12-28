@@ -269,8 +269,7 @@ export function FleetOverview({ machines, metrics, onMachine }: { machines: Mach
                 ) : (
                   <span role="cell" className="fl-offline">{t(r.state === "offline" ? "machines.res_offline" :
                     r.state === "pending" ? "machines-machinedetail.connecting" :
-                    r.state === "timeout" ? "node-health.timeout_title" :
-                    r.state === "unresponsive" ? "lib-machine-diagnosis.deadline" : "chat-swarmboard.state_unknown")}</span>
+                    r.state === "timeout" || r.state === "unresponsive" ? "node-health.timeout_title" : "chat-swarmboard.state_unknown")}</span>
                 )}
               </button>
             );

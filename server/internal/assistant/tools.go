@@ -54,6 +54,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
+	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
@@ -2710,7 +2711,7 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 		list, muted, listErr := s.sessionsMuted(ctx, m.ID)
 		if stale, silent := s.silentNode(m, sample, now); stale {
 			unresponsive = append(unresponsive, fmt.Sprintf("%s (nothing reported for %s)", m.Name, silent.Round(time.Second)))
-		} else if !m.Reachable && (m.StatusTimedOut || card != nil && (card.ErrorCode == "timeout" || proto.MachineStatusTimedOut(card.Error))) {
+		} else if placementrank.StatusTimedOut(m, card) {
 			unresponsive = append(unresponsive, m.Name+" (status timed out)")
 		} else if !m.Online && !m.Reachable {
 			offline = append(offline, m.Name)

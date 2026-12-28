@@ -41,7 +41,7 @@ func TestMachinesListFacts(t *testing.T) {
 	}
 	f := newFakeHub()
 	f.devices = []Device{{ID: "active", Name: "Active", Online: true, Reachable: true}, {ID: "stale", Name: "Stale", Online: true, Reachable: true}, {ID: "slow", Name: "Slow"},
-		{ID: "pending", Name: "Pending", Online: true},
+		{ID: "pending", Name: "Pending", Online: true}, {ID: "offline", Name: "Offline"},
 	}
 	f.devicesFull = true
 	f.devicesOther = []string{"excluded"}
@@ -49,7 +49,7 @@ func TestMachinesListFacts(t *testing.T) {
 	f.sessions["stale"] = nil
 	cpu, load, outdated := 0.0, 1.5, false
 	d := &resourceDevs{fleetDevs: newFleetDevs(), machines: map[string]*proto.Machine{"active": {System: &proto.System{Name: "Example OS", Cores: 8}},
-		"stale": {}, "slow": {Error: "connection timed out"}, "pending": {},
+		"stale": {}, "slow": {Error: "connection timed out"}, "pending": {}, "offline": {Error: "connection closed"},
 	}, samples: map[string]*proto.MetricSample{"active": {T: time.Now().Unix(), CPU: &cpu, Load: &load, MemTotal: 100, MemUsed: 40, SwapTotal: 50, SwapUsed: 10, DiskTotal: 200, DiskUsed: 150},
 		"stale": {T: time.Now().Add(-31 * time.Second).Unix(), CPU: &cpu, MemTotal: 100, MemUsed: 40},
 	}, versions: map[string]*bool{"active": &outdated}}
@@ -63,7 +63,7 @@ func TestMachinesListFacts(t *testing.T) {
 		"active/old": {Machine: "active", Launcher: "old", State: models.HealthFailing, CheckedAt: time.Now().Add(-24 * time.Hour)},
 	}
 	text, out := readMachineListResult(t, s)
-	if !out.Complete || out.Excluded != 1 || len(out.Machines) != 4 {
+	if !out.Complete || out.Excluded != 1 || len(out.Machines) != 5 {
 		t.Fatalf("list: %s", text)
 	}
 	a, b, c, p := out.Machines[0], out.Machines[1], out.Machines[2], out.Machines[3]
@@ -83,6 +83,9 @@ func TestMachinesListFacts(t *testing.T) {
 	reason, ok := c.StateReason().Value().(map[string]any)
 	if !ok || reason["category"] != "timeout" {
 		t.Fatalf("timeout reason: %s", text)
+	}
+	if off := out.Machines[4]; off.State() != "offline" || off.WorkingAgents().Value() != nil {
+		t.Fatalf("disconnected: %s", text)
 	}
 	if p.State() != "pending" || p.StateReason().Reason() != "connection_pending" {
 		t.Fatalf("pending: %s", text)

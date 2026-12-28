@@ -5,6 +5,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../../i18n";
 import type { Machine, MachineMetrics } from "../../lib/types";
 
 const hub = vi.hoisted(() => ({
@@ -75,6 +76,7 @@ describe("the load overview", () => {
     await show();
     const rows = [...host.querySelectorAll<HTMLElement>("[data-fleet-row]")];
     expect(rows.map((r) => r.dataset.offline)).toEqual([undefined, undefined, "true"]);
+    expect(host.querySelector('[data-state="unresponsive"] .fl-offline')?.textContent).toBe(t("node-health.timeout_title"));
     expect(new Set(rows.map((r) => r.querySelector(".fl-offline")?.textContent)).size).toBe(3);
   });
 

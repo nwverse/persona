@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -130,6 +131,23 @@ func TestStandingDoesNotInferDisconnectFromDeadline(t *testing.T) {
 		got, _, _, _ := lookup.Standing(context.Background(), "box", "session", func(string) (string, bool) { return state, false })
 		if got != sidebar.ListUnknown && state == "" || state != "" && got != state {
 			t.Fatalf("computer state %q produced %q", state, got)
+		}
+	}
+}
+
+func TestInventoryStandingAfterSessionMiss(t *testing.T) {
+	for _, tc := range []struct {
+		device assistantwire.Device
+		err    error
+		want   string
+	}{
+		{assistantwire.Device{}, context.DeadlineExceeded, sidebar.ListUnknown},
+		{assistantwire.Device{StatusTimedOut: true}, nil, sidebar.ListUnknown},
+		{assistantwire.Device{}, nil, sidebar.ComputerOffline},
+		{assistantwire.Device{Reachable: true}, nil, ""},
+	} {
+		if got := sidebar.InventoryStanding(tc.device, true, tc.err); got != tc.want {
+			t.Errorf("got %q, want %q", got, tc.want)
 		}
 	}
 }

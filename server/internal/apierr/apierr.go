@@ -513,6 +513,20 @@ func NodeSendError(w http.ResponseWriter, err error) (int, map[string]any) {
 	}
 }
 
+// WriteStartUnavailable handles a reconnect or a timeout proven to precede dispatch.
+// An unanswered in-flight start must keep its own delivery outcome.
+func WriteStartUnavailable(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, ErrReconnecting) && !(errors.Is(err, rpc.ErrNotSent) && NodeCode(err) == "timeout") {
+		return false
+	}
+	if HasInDoubtEvidence(err) {
+		return false
+	}
+	status, body := NodeSendError(w, err)
+	WriteBody(w, status, body)
+	return true
+}
+
 // CallStatus writes err, a node call's error, as Call does but with status: for a route whose clients already read
 // Call's status as something else (a to-do's accept, where every app takes a 409 for "already handled", #7343).
 func CallStatus(w http.ResponseWriter, status int, err error) {

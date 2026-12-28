@@ -58,6 +58,8 @@ describe("machineAlerts", () => {
       const m = machine({ online: false, error_code, error: "context deadline exceeded" });
       expect(offlineReason(m)).toBe("timeout");
       const alert = machineAlerts({ machine: m })[0];
+      expect(alert).toMatchObject({ kind: "timeout", severity: "warning" });
+      expect(concernOf(m, [alert], 0)).toBe("warning");
       expect(alertLabel(alert)).not.toBe(disconnected);
       expect(alertLabel(alert, true)).toBe(alertTitle(alert));
     }
@@ -66,7 +68,7 @@ describe("machineAlerts", () => {
   it("gives an offline computer its reason and no metric alerts", () => {
     const m = machine({ online: false, error: "ssh: connect to host nas port 22: Operation timed out" });
     const a = machineAlerts({ machine: m, metrics: metrics({ t: 1, cpu: 99 }, { online: false }) });
-    expect(a).toEqual([{ kind: "offline", severity: "critical", reason: "timeout" }]);
+    expect(a).toEqual([{ kind: "timeout", severity: "warning", reason: "timeout" }]);
     expect(offlineReason(machine({ online: false, error_code: "node_service_down", error: "timed out" }))).toBe("node_service_down");
     expect(offlineReason(machine({ online: false, error: "something else" }))).toBe("unknown");
   });
