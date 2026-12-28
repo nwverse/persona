@@ -124,7 +124,7 @@ describe("streaming markdown prefix cache", () => {
     cache.reset();
   });
 
-  it("matches uncached prepareChunkMarkdown + splitChunks on all 9 cross-boundary adversarial repros", () => {
+  it("matches uncached prepareChunkMarkdown + splitChunks on all cross-boundary adversarial repros", () => {
     const repros = [
       // 1. Fenced * changes whole-string repairStreamingMarkdown single-* parity
       "```js\nconst a = 2 * 3;\n```\n\nNext paragraph with *unclosed italic",
@@ -144,6 +144,18 @@ describe("streaming markdown prefix cache", () => {
       "First settled paragraph.\n\n![-",
       // 9. Half-written "[  indented](" stripped to indented line by repairStreamingMarkdown
       "First settled paragraph.\n\n[  indented](",
+      // 10. Unclosed single backtick before and after a fence (even across fence, unclosed in each splitCode part)
+      "before `open\n```\ncode\n```\nafter `close\n\nTail with ` and $x$ math",
+      // 11. Unclosed 2-tick run before and after a fence
+      "before ``open\n```\ncode\n```\nafter ``close\n\nTail with `` and $x$ math",
+      // 12. Backtick inside 4-space indented code + prose backtick (repair.ts counts both, splitCode isolates indented)
+      "    indented `tick\n\nprose `tick\n\nTail with ` and $x$ math",
+      // 13. $$ before and after an inline code span (even if joined, odd per splitCode non-code part)
+      "Before $$a `code` b$$ after.\n\nTail $$x + y$$ end",
+      // 14. 4-space ~~~js fence inside a paragraph (ignored by fenceRun, opened and left unclosed by splitCode)
+      "Paragraph line\n    ~~~js\nbody\n\nTail with $x$ and https://example.com",
+      // 15. Single backtick inside 4-space indented code flips repairStreamingMarkdown outside-tick parity
+      "    indented `tick\n\nSettled paragraph.\n\nTail with *unclosed italic",
     ];
     for (const doc of repros) {
       assertStreamsIdentically(doc, { lineBreaks: false, sharePreview: false }, 1);

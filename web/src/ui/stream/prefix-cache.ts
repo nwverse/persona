@@ -54,49 +54,6 @@ function bullet(text: string, i: number): boolean {
   return true;
 }
 
-/** Verifies every backtick run in `outside` closes with an equal-length run (matching `splitCode` in markdown-syntax.ts)
- *  and rejects escaped backticks (where `repairStreamingMarkdown` and `splitCode` intentionally diverge). */
-function hasBalancedBacktickRuns(outside: string): boolean {
-  if (!outside.includes("`")) return true;
-  let totalTicks = 0;
-  for (let i = 0; i < outside.length; ) {
-    const ch = outside[i];
-    if (ch !== "`") {
-      i++;
-      continue;
-    }
-    if (escaped(outside, i)) return false;
-    let end = i;
-    while (outside[end] === "`") end++;
-    const n = end - i;
-    totalTicks += n;
-    // Find matching closing run of exact length `n` (same rule as markdown-syntax.ts splitCode).
-    let pos = end;
-    let matched = -1;
-    while (pos < outside.length) {
-      const next = outside.indexOf("`", pos);
-      if (next < 0) break;
-      let runEnd = next;
-      while (outside[runEnd] === "`") runEnd++;
-      if (runEnd - next === n) {
-        matched = runEnd;
-        break;
-      }
-      pos = runEnd;
-    }
-    if (matched < 0) return false;
-    // Also reject escaped backticks inside the span or closing run so repair.ts tick parity stays exact.
-    for (let k = end; k < matched; k++) {
-      if (outside[k] === "`") {
-        if (escaped(outside, k)) return false;
-        totalTicks++;
-      }
-    }
-    i = matched;
-  }
-  return totalTicks % 2 === 0;
-}
-
 /** True when `segment` ends cleanly at a top-level blank line with no cross-boundary state that could change how
  *  replyBreaks, repairStreamingMarkdown, normalizeMath, linkify, or splitChunks process a following block. */
 function isSafePrefixSegment(segment: string): boolean {
@@ -104,7 +61,7 @@ function isSafePrefixSegment(segment: string): boolean {
   if (hasWholeDocumentConstruct(segment)) return false;
 
   // 1. No open code fence at end, no backtick-in-info-string fence (where fenceRun and replyBreaks/splitCode diverge),
-  //    and collect text outside top-level fences.
+  //    and verify unescaped backtick parity outside top-level fences (matching repair.ts:96-98).
   let fence: Fence | null = null;
   const outsideLines: string[] = [];
   for (const line of segment.split(/\r?\n/)) {
@@ -122,11 +79,13 @@ function isSafePrefixSegment(segment: string): boolean {
   }
   if (fence) return false;
   const outside = outsideLines.join("\n");
+  let outsideTicks = 0;
+  for (let i = 0; i < outside.length; i++) {
+    if (outside[i] === "`" && !escaped(outside, i)) outsideTicks++;
+  }
+  if (outsideTicks % 2 !== 0) return false;
 
-  // 2. Exact backtick-run balance & no escaped backticks outside fences (sound for both repair.ts and splitCode).
-  if (!hasBalancedBacktickRuns(outside)) return false;
-
-  // 3. Scan `*` across the ENTIRE `segment` (including fences!), because repairStreamingMarkdown runs
+  // 2. Scan `*` across the ENTIRE `segment` (including fences!), because repairStreamingMarkdown runs
   //    `balance(balance(t, "**"), "*")` on the whole string `t`. Any `***` or odd `**`/`*` anywhere in
   //    `segment` would change whether an unclosed delimiter in the tail gets repaired.
   if (segment.includes("*")) {
@@ -148,30 +107,39 @@ function isSafePrefixSegment(segment: string): boolean {
     if (doubleCount % 2 !== 0 || singleCount % 2 !== 0) return false;
   }
 
-  // 4. Balanced math delimiters ($$, \[...\], \(...\)) outside code blocks/spans.
-  const nonCode = splitCode(segment).filter((_, i) => i % 2 === 0).join("\n");
-  if (nonCode.includes("$") || nonCode.includes("\\[") || nonCode.includes("\\(")) {
-    // escapeLoneDollars splits on /(\$\$[\s\S]*?\$\$)/g without skipping \$; reject \$$ or $$ near held URLs/\(\)/\[\].
-    if (nonCode.includes("\\$$")) return false;
-    if (nonCode.includes("$$")) {
-      if (nonCode.includes("://") && /https?:\/\/\S*\$\$/.test(nonCode)) return false;
-      if (nonCode.includes("\\(") || nonCode.includes("\\[")) return false;
-      let dollars = 0;
-      for (let i = 0; i < nonCode.length - 1; ) {
-        if (nonCode[i] === "$" && nonCode[i + 1] === "$") {
-          dollars++;
-          i += 2;
-        } else {
-          i++;
+  // 3. Validate splitCode(segment) directly:
+  //    - Odd parts.length proves `segment` ends outside any splitCode fence or indented/tilde code block.
+  //    - Every even (non-code) part must be checked individually (never joined across code boundaries):
+  //      * No remaining backtick (every matched code span moved to an odd part; any backtick left is unclosed).
+  //      * Balanced math delimiters ($$, \[...\], \(...\)) within that part.
+  const parts = splitCode(segment);
+  if (parts.length % 2 !== 1) return false;
+  for (let i = 0; i < parts.length; i += 2) {
+    const part = parts[i];
+    if (part.includes("`")) return false;
+    if (part.includes("$") || part.includes("\\[") || part.includes("\\(")) {
+      // escapeLoneDollars splits on /(\$\$[\s\S]*?\$\$)/g without skipping \$; reject \$$ or $$ near held URLs/\(\)/\[\].
+      if (part.includes("\\$$")) return false;
+      if (part.includes("$$")) {
+        if (part.includes("://") && /https?:\/\/\S*\$\$/.test(part)) return false;
+        if (part.includes("\\(") || part.includes("\\[")) return false;
+        let dollars = 0;
+        for (let j = 0; j < part.length - 1; ) {
+          if (part[j] === "$" && part[j + 1] === "$") {
+            dollars++;
+            j += 2;
+          } else {
+            j++;
+          }
         }
+        if (dollars % 2 !== 0) return false;
       }
-      if (dollars % 2 !== 0) return false;
+      // Strip matched \[...\] and \(...\); any leftover unescaped opener could pair with a closer in the tail.
+      const stripped = part
+        .replace(/(?<!\\)\\\[[\s\S]+?\\\]/g, "")
+        .replace(/(?<!\\)\\\([\s\S]+?\\\)/g, "");
+      if (/(?<!\\)\\\[/.test(stripped) || /(?<!\\)\\\(/.test(stripped)) return false;
     }
-    // Strip matched \[...\] and \(...\); any leftover unescaped opener could pair with a closer in the tail.
-    const stripped = nonCode
-      .replace(/(?<!\\)\\\[[\s\S]+?\\\]/g, "")
-      .replace(/(?<!\\)\\\([\s\S]+?\\\)/g, "");
-    if (/(?<!\\)\\\[/.test(stripped) || /(?<!\\)\\\(/.test(stripped)) return false;
   }
 
   return true;

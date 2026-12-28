@@ -181,7 +181,7 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
       uiProfiler.stopProfiler();
       stopReplay?.();
       stopScrubWorker();
-      void close(2_000).catch(() => {}).finally(() => stopScrubWorker());
+      void close(2_000).catch(() => {});
     };
     init({
       dsn: PLACEHOLDER_DSN,
