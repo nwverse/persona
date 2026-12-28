@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/localpath"
 )
 
 // ArbitraryReadResult is one owner-gated local image read outside a fixed artifact root.
@@ -61,7 +62,7 @@ func SensitivePath(cleanAbs, home string, allowedPrefixes ...string) bool {
 	// resolved physical path so symlinked home aliases cannot bypass home-relative checks.
 	if home != "" {
 		homes := []string{filepath.Clean(home)}
-		if realHome, err := filepath.EvalSymlinks(home); err == nil && realHome != "" {
+		if realHome, err := localpath.EvalPathLinks(home); err == nil && realHome != "" {
 			realClean := filepath.Clean(realHome)
 			if realClean != homes[0] {
 				homes = append(homes, realClean)
@@ -174,7 +175,7 @@ func ReadArbitrary(abs string, home string, allowedPrefixes []string) (string, [
 	}
 	// Resolve existing links and check the real target against the same policy. A missing file has
 	// no real path; the open/stat below reports not_found.
-	if real, err := filepath.EvalSymlinks(clean); err == nil && real != clean {
+	if real, err := localpath.EvalPathLinks(clean); err == nil && real != clean {
 		if SensitivePath(real, home, allowedPrefixes...) {
 			return "", nil, CodeSensitivePath, errors.New("image path resolves to a credential location")
 		}
@@ -208,6 +209,20 @@ func ReadArbitrary(abs string, home string, allowedPrefixes []string) (string, [
 		return "", nil, localReadCode(err), err
 	}
 	if !os.SameFile(lst, fi) {
+		return "", nil, CodeInvalidPath, errors.New("image path changed while opening")
+	}
+	real, err := localpath.EvalPathLinks(clean)
+	if err != nil {
+		return "", nil, CodeInvalidPath, errors.New("image path could not be resolved after opening")
+	}
+	if SensitivePath(real, home, allowedPrefixes...) {
+		return "", nil, CodeSensitivePath, errors.New("image path resolves to a credential location")
+	}
+	resolved, err := os.Stat(real)
+	if err != nil {
+		return "", nil, localReadCode(err), err
+	}
+	if !os.SameFile(fi, resolved) {
 		return "", nil, CodeInvalidPath, errors.New("image path changed while opening")
 	}
 	if !fi.Mode().IsRegular() {
@@ -246,7 +261,7 @@ func ReadArbitraryHub(cleanPath, scratchRoot, artifactRoot string) (string, []by
 			continue
 		}
 		allowed = append(allowed, root)
-		if real, err := filepath.EvalSymlinks(root); err == nil && real != "" && real != root {
+		if real, err := localpath.EvalPathLinks(root); err == nil && real != "" && real != root {
 			allowed = append(allowed, real)
 		}
 	}
