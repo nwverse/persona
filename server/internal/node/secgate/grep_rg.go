@@ -335,7 +335,7 @@ func CheckRG(
 				case 'f':
 					var val string
 					if j+1 < len(arg) {
-						val = arg[j+1:]
+						val = strings.TrimPrefix(arg[j+1:], "=")
 					} else {
 						if i+1 >= len(args) {
 							return false
