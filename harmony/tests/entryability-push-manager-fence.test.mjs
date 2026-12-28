@@ -45,6 +45,7 @@ registerHooks({
         shortCircuit: true,
         source: `const s = globalThis.__entryPushFenceTest;
           export const phoneTextSize = { attach() {}, refresh() {}, detach() {} };
+          export const NavigationContext = { flushPendingSaves() {} };
           export const nativeTemplateStore = { load() {}, openPendingLink() {} };
           export const parseDebugMockHubLaunch = () => undefined;
           export const phonePasswordLogin = { receive() { return false; } };
