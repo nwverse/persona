@@ -976,12 +976,20 @@ export struct InboxWorkspacePage {
       const uris = await new picker.DocumentViewPicker(this.uiContext()).select(options);
       if (!uris.length) return;
       if (scope !== this.model.scope() || target !== this.workspace.selected.key()) throw new Error('request_updated');
-      const uri = uris[0], info = fileIo.statSync(uri);
-      if (!info.size || info.size > MAX_UPLOAD_BYTES) throw new Error('attachment_limit');
-      const file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+      const uri = uris[0];
+      const file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
       let data = new ArrayBuffer(0);
-      try { data = new ArrayBuffer(info.size); if (fileIo.readSync(file.fd, data) !== info.size) throw new Error('file_read_failed'); }
-      finally { fileIo.closeSync(file.fd); }
+      try {
+        const info = await fileIo.stat(file.fd);
+        if (!info.size || info.size > MAX_UPLOAD_BYTES) throw new Error('attachment_limit');
+        data = new ArrayBuffer(info.size);
+        if ((await fileIo.read(file.fd, data)) !== info.size) throw new Error('file_read_failed');
+      } finally {
+        try { await fileIo.close(file.fd); } catch (err) {
+          const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
+          console.warn('cleanup:inbox_read_close', typeof code === 'number' ? code : 0);
+        }
+      }
       const leaf = uri.substring(uri.lastIndexOf('/') + 1);
       const picked = new PickedInboxFile();
       try { picked.name = decodeURIComponent(leaf); } catch (_) { picked.name = leaf; }
@@ -1010,9 +1018,9 @@ export struct InboxWorkspacePage {
       const uris = await new picker.DocumentViewPicker(this.uiContext()).save(options);
       if (!uris.length) return;
       if (scope !== this.model.scope() || target !== this.workspace.selected.key()) throw new Error('request_updated');
-      const output = fileIo.openSync(uris[0], fileIo.OpenMode.READ_WRITE);
-      try { if (fileIo.writeSync(output.fd, downloaded.data) !== downloaded.data.byteLength) throw new Error('file_write_failed'); }
-      finally { fileIo.closeSync(output.fd); }
+      const output = await fileIo.open(uris[0], fileIo.OpenMode.READ_WRITE);
+      try { if ((await fileIo.write(output.fd, downloaded.data)) !== downloaded.data.byteLength) throw new Error('file_write_failed'); }
+      finally { try { await fileIo.close(output.fd); } catch (err) { const code = err ? (err as Object as Record<string, Object>)['code'] : undefined; console.warn('cleanup:inbox_save_close', typeof code === 'number' ? code : 0); } }
     } catch (failure) { this.error = (failure as Error).message || 'failed'; }
     finally { this.mediaBusy = false; }
   }
@@ -1027,9 +1035,9 @@ export struct InboxWorkspacePage {
       const uris = await new picker.DocumentViewPicker(this.uiContext()).save(options);
       if (!uris.length) return;
       if (scope !== this.model.scope() || target !== this.workspace.selected.key()) throw new Error('request_updated');
-      const output = fileIo.openSync(uris[0], fileIo.OpenMode.READ_WRITE);
-      try { if (fileIo.writeSync(output.fd, downloaded.data) !== downloaded.data.byteLength) throw new Error('file_write_failed'); }
-      finally { fileIo.closeSync(output.fd); }
+      const output = await fileIo.open(uris[0], fileIo.OpenMode.READ_WRITE);
+      try { if ((await fileIo.write(output.fd, downloaded.data)) !== downloaded.data.byteLength) throw new Error('file_write_failed'); }
+      finally { try { await fileIo.close(output.fd); } catch (err) { const code = err ? (err as Object as Record<string, Object>)['code'] : undefined; console.warn('cleanup:inbox_save_close', typeof code === 'number' ? code : 0); } }
     } catch (failure) { this.error = (failure as Error).message || 'failed'; }
     finally { this.mediaBusy = false; }
   }

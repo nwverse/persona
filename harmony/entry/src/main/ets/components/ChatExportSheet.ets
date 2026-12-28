@@ -132,12 +132,15 @@ export struct ChatExportSheet {
       pixelMap = await this.getUIContext().getComponentSnapshot().get('chat.export.card.canvas');
       packer = image.createImagePacker();
       const pngBuffer = await packer.packToData(pixelMap, { format: 'image/png', quality: 100 });
-      const filePath = this.prepareExportDir(context, '.png');
-      const file = fileIo.openSync(filePath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      const filePath = await this.prepareExportDir(context, '.png');
+      const file = await fileIo.open(filePath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
       try {
-        fileIo.writeSync(file.fd, pngBuffer);
+        await fileIo.write(file.fd, pngBuffer);
       } finally {
-        fileIo.closeSync(file);
+        try { await fileIo.close(file); } catch (err) {
+          const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
+          console.warn('cleanup:export_preview_close', typeof code === 'number' ? code : 0);
+        }
       }
       return fileUri.getUriFromPath(filePath);
     } catch (_) {
@@ -311,12 +314,12 @@ export struct ChatExportSheet {
     if (this.traceCurrent()) chatTrace.setEnabled(this.capturedTraceKey, enabled);
   }
 
-  private prepareExportDir(context: common.UIAbilityContext, extension: string): string {
+  private async prepareExportDir(context: common.UIAbilityContext, extension: string): Promise<string> {
     const dir = context.cacheDir + '/chat-export';
     let names: string[];
     try {
-      if (!fileIo.accessSync(dir)) fileIo.mkdirSync(dir, true);
-      names = fileIo.listFileSync(dir);
+      if (!(await fileIo.access(dir))) await fileIo.mkdir(dir, true);
+      names = await fileIo.listFile(dir);
     } catch (_) {
       throw new Error('cache_unavailable');
     }
@@ -324,7 +327,7 @@ export struct ChatExportSheet {
       if (!name.endsWith(extension)) continue;
       const oldPath = dir + '/' + name;
       try {
-        if (Date.now() - fileIo.statSync(oldPath).mtime * 1000 > 86400000) fileIo.unlinkSync(oldPath);
+        if (Date.now() - (await fileIo.stat(oldPath)).mtime * 1000 > 86400000) await fileIo.unlink(oldPath);
       } catch (_) {}
     }
     const safeBase = (this.chatTitle.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '-').replace(/^-+|-+$/g, '') || 'chat-export').slice(0, 48);
@@ -339,13 +342,16 @@ export struct ChatExportSheet {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
       if (context && context.cacheDir) {
-        filePath = this.prepareExportDir(context, '.md');
+        filePath = await this.prepareExportDir(context, '.md');
         const encoded = new util.TextEncoder().encodeInto(this.exported.markdown);
-        const file = fileIo.openSync(filePath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+        const file = await fileIo.open(filePath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
         try {
-          fileIo.writeSync(file.fd, encoded.buffer as ArrayBuffer);
+          await fileIo.write(file.fd, encoded.buffer as ArrayBuffer);
         } finally {
-          fileIo.closeSync(file);
+          try { await fileIo.close(file); } catch (err) {
+            const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
+            console.warn('cleanup:export_md_close', typeof code === 'number' ? code : 0);
+          }
         }
         const record: systemShare.SharedRecord = {
           utd: uniformTypeDescriptor.UniformDataType.PLAIN_TEXT,
@@ -359,7 +365,7 @@ export struct ChatExportSheet {
       }
     } catch (_) {
       if (filePath && !shared) {
-        try { fileIo.unlinkSync(filePath); } catch (_) {}
+        try { await fileIo.unlink(filePath); } catch (_) {}
       }
     } finally {
       if (this.mounted) this.sharing = false;
@@ -386,13 +392,16 @@ export struct ChatExportSheet {
       const pngBuffer = await packer.packToData(pixelMap, { format: 'image/png', quality: 100 });
       if (!this.mounted) return;
       if (context && context.cacheDir) {
-        filePath = this.prepareExportDir(context, '.png');
-        const file = fileIo.openSync(filePath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+        filePath = await this.prepareExportDir(context, '.png');
+        const file = await fileIo.open(filePath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
         try {
-          fileIo.writeSync(file.fd, pngBuffer);
+          await fileIo.write(file.fd, pngBuffer);
           fileWritten = true;
         } finally {
-          fileIo.closeSync(file);
+          try { await fileIo.close(file); } catch (err) {
+            const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
+            console.warn('cleanup:export_png_close', typeof code === 'number' ? code : 0);
+          }
         }
         const record: systemShare.SharedRecord = {
           utd: uniformTypeDescriptor.UniformDataType.PNG,

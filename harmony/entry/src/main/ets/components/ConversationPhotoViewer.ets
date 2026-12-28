@@ -57,12 +57,12 @@ export struct ConversationPhotoViewer {
   @Monitor('model.connected') connectionChanged(): void {
     if (this.owns() && this.model.connected && !this.full) void this.load();
   }
-  private cached(entry: MessageImageGalleryEntry): ArrayBuffer | undefined {
+  private async cached(entry: MessageImageGalleryEntry): Promise<ArrayBuffer | undefined> {
     if (this.index === this.request.gallery.selectedIndex && this.request.thumbnail) return this.request.thumbnail;
     const host = this.getUIContext().getHostContext();
     if (!host) return undefined;
     try {
-      return readThumbnail(thumbnailCachePath(host as common.UIAbilityContext, this.request.hub,
+      return await readThumbnail(thumbnailCachePath(host as common.UIAbilityContext, this.request.hub,
         JSON.stringify([this.request.scope, entry.target, entry.key, entry.itemId, entry.remotePath])));
     } catch (_) { return undefined; }
   }
@@ -93,7 +93,8 @@ export struct ConversationPhotoViewer {
         await this.renderBytes(original.data, 3072, valid, original.mime);
         if (valid()) { this.loadedOriginal = original.data; this.loadedMime = original.mime || 'image/png'; }
       } else {
-        const saved = this.cached(entry);
+        const saved = await this.cached(entry);
+        if (!valid()) return;
         if (saved) { try { await this.renderBytes(saved, 480, valid); } catch (_) {} }
         if (!valid()) return;
         if (!this.model.connected) { this.failed = !this.pixels; return; }

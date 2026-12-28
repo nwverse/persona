@@ -60,13 +60,13 @@ interface ArchivePayload {
   tooLarge: boolean;
 }
 
-function readArchiveBase64(uri: string, maxBytes: number): ArchivePayload {
+async function readArchiveBase64(uri: string, maxBytes: number): Promise<ArchivePayload> {
   const decoded = decodeURIComponent(uri);
   const parts = decoded.split(/[\\/]/);
   const name = parts[parts.length - 1] || 'skill.zip';
-  const file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+  const file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
   try {
-    const stat = fileIo.statSync(file.fd);
+    const stat = await fileIo.stat(file.fd);
     if (stat.size <= 0) {
       throw new Error('chat_attachment_file_read_failed');
     }
@@ -74,13 +74,13 @@ function readArchiveBase64(uri: string, maxBytes: number): ArchivePayload {
       return { base64: '', name, tooLarge: true };
     }
     const buf = new ArrayBuffer(stat.size);
-    const read = fileIo.readSync(file.fd, buf);
+    const read = await fileIo.read(file.fd, buf);
     const slice = read === stat.size ? buf : buf.slice(0, read);
     const base64 = new util.Base64Helper().encodeToStringSync(new Uint8Array(slice));
     return { base64, name, tooLarge: false };
   } finally {
     try {
-      fileIo.closeSync(file);
+      await fileIo.close(file);
     } catch (_) {}
   }
 }
@@ -1108,11 +1108,13 @@ export struct SkillsSettingsPage {
     if (!uris || uris.length === 0) return;
     let payload: ArchivePayload;
     try {
-      payload = readArchiveBase64(uris[0], MAX_SKILL_IMPORT_ZIP_BYTES);
+      payload = await readArchiveBase64(uris[0], MAX_SKILL_IMPORT_ZIP_BYTES);
     } catch (err) {
+      if (!this.mounted) return;
       this.importError = trError(err instanceof Error ? err.message : String(err));
       return;
     }
+    if (!this.mounted) return;
     if (payload.tooLarge) {
       this.importError = tr('skills_import_too_large');
       return;

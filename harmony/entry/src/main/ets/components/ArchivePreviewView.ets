@@ -399,12 +399,15 @@ export struct ArchivePreviewView {
       const uris = await viewPicker.save(options);
       if (!uris || uris.length === 0) return;
       if (!this.visible || !this.active || this.filePath !== targetPath || !this.model.owns(generation, scope)) return;
-      const output = fileIo.openSync(uris[0], fileIo.OpenMode.READ_WRITE);
+      const output = await fileIo.open(uris[0], fileIo.OpenMode.READ_WRITE);
       try {
-        const written = fileIo.writeSync(output.fd, data);
+        const written = await fileIo.write(output.fd, data);
         if (written !== data.byteLength) throw new Error('file_write_failed');
       } finally {
-        fileIo.closeSync(output.fd);
+        try { await fileIo.close(output.fd); } catch (err) {
+          const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
+          console.warn('cleanup:archive_save_close', typeof code === 'number' ? code : 0);
+        }
       }
       Haptics.success();
       toastCenter.success(tr('archive_preview_entry_saved'));
