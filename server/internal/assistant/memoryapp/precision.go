@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -188,9 +190,34 @@ func HasFactSubject(query string) bool { return len(sceneTerms(query)) >= releva
 // the question word and the object cannot count as independent evidence.
 var mainQuestions = strings.NewReplacer("哪个", " ", "哪种", " ", "哪款", " ", "哪些", " ") // i18n-ignore: query vocabulary
 
+// Match a whole turn made of pointing gestures and UI feedback. Any
+// additional subject (including a short name or number) keeps recall enabled.
+// i18n-ignore: conversational fragments in the original query.
+var interfaceFeedback = lazyre.New(`^(?:你|我|自己|请|帮我|再|仔细|一下|这[个里儿边]?|那[个里儿边]?|上面|下面|如图|图[中上里]?|截图|图片|下图|界面|页面|按钮|入口|点开|点击|打开|看|看下|怎么回事|怎么|为什么|是什么|还是|根本|完全|就|都|也|没有?|看不[见到]|找不到|不对|不是|不显示|在哪[里儿]?|在哪个位置|呢|啊|呀|吧|了)+$`)
+
+// i18n-ignore: a bare noun can be a useful search topic.
+var interfaceAction = lazyre.New(`点开|点击|打开|看|如图|没|找不到|不对|不是|不显示|[这那][个里儿边]?(?:在哪|是什么)|(?:按钮|入口)在哪|图.*(?:怎么|为什么|是什么|呢)|怎么回事`)
+
+// InterfaceFeedbackOnly identifies turns that refer only to the current view.
+func InterfaceFeedbackOnly(query string) bool {
+	if utf8.RuneCountInString(query) > 32 {
+		return false
+	}
+	compact := strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			return r
+		}
+		return -1
+	}, query)
+	return interfaceFeedback.MatchString(compact) && interfaceAction.MatchString(compact)
+}
+
 // FuseMainFacts ranks direct, authorized evidence together. Require stronger
 // overlap for local text than for a provider's semantic shortlist.
 func FuseMainFacts(query string, local, semantic []Entry, binding ...string) []Entry {
+	if InterfaceFeedbackOnly(query) {
+		return nil
+	}
 	requested := evidenceFor(query)
 	diagnosis := incidentQuestion.MatchString(query)
 	answers := map[string]bool{}

@@ -154,3 +154,19 @@ func TestWorkerProjectNameIsNotTaskEvidence(t *testing.T) {
 		t.Fatal("empty handoff lost fallback")
 	}
 }
+
+func TestFuseMainFactsInterfaceFeedback(t *testing.T) {
+	row, ok, _ := FromWire(wire.MemoryEntry{ID: "a", Layer: "fact", Status: "active", SourceRef: "projects/alpha/summary.md", Text: "Orchard irrigation schedule"})
+	if !ok {
+		t.Fatal("invalid fixture")
+	}
+	semantic := []Entry{row.AtSource("hindsight-memory", true, true)}
+	for _, query := range []string{"看下图", "这里不对", "你自己点开看看 根本没有？？"} {
+		if got := FuseMainFacts(query, nil, semantic); len(got) != 0 {
+			t.Errorf("%q admitted unrelated facts", query)
+		}
+	}
+	if got := FuseMainFacts("Watering", nil, semantic); len(got) != 1 || got[0].source != "hindsight-memory" {
+		t.Fatalf("lost semantic match or provider: %+v", got)
+	}
+}
