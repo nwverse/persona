@@ -67,8 +67,9 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho 
     if (unavailable.has(id) || !inputs.every(validInput)) throw new Error('Invalid queue')
     const state = { inputs, receipts: receipts.slice(-MAX_RECEIPTS) }
     // Never serialize the whole RPC, environment or authorization.
-    const safe = inputs.map(({ text, images, clientMsgId, onceId, resumeKey, dispatch }) => ({
+    const safe = inputs.map(({ text, images, clientMsgId, onceId, resumeKey, dispatch, beforeDispatch }) => ({
       text, images: images.map(({ mime, data }) => ({ mime, data })), clientMsgId, onceId, resumeKey, dispatch,
+      ...(onceId && beforeDispatch === true && !dispatch ? { beforeDispatch: true } : {}),
     }))
     // Older v1 readers reject the entire queue if any receipt lacks a string clientMsgId.
     const disk = { version: 1, owner, id, inputs: safe, receipts: [] }
@@ -90,7 +91,11 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho 
     const receipts = sessions.get(id)?.receipts.slice() ?? []
     for (const input of before) {
       const key = receiptKey(input)
-      if (key && !kept.has(input)) receipts.push(key)
+      if (!key || kept.has(input)) continue
+      // Removal can also clear a dispatched input whose echo is still pending.
+      // Only the original waiting entry can attest that no handoff occurred.
+      if (key.onceId && input.beforeDispatch === true && !input.dispatch) key.delivered = 'none'
+      receipts.push(key)
     }
     save(id, [...held, ...after], receipts)
   }
