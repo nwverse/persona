@@ -361,6 +361,102 @@ func TestRouteLeaseOwnerPinAndUnavailablePin(t *testing.T) {
 	tn.mu.Unlock()
 }
 
+func TestSetSessionRoutePinClearsStalePinUnavailableLease(t *testing.T) {
+	caps := []string{nodeproto.SessionRoutes, nodeproto.SessionRouteLeases}
+
+	t.Run("re-pinning single-route session to active route clears PinUnavailable and broadcasts", func(t *testing.T) {
+		d, m, host, _, _, _ := startRouteLeaseFixture(t, caps)
+		as1 := proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: "as-1"}
+		as2 := proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: "as-2"}
+
+		singleRow := proto.Session{
+			SessionID:        "s-single-repin",
+			Agent:            "codex",
+			SourceKind:       "codex_app_server",
+			SourceInstanceID: "as-1",
+			Status:           proto.StatusIdle,
+			Capabilities:     &proto.SessionCapabilities{Read: true, Send: true},
+		}
+		pushSessions(t, m, singleRow)
+
+		// Pin to offline/absent route as-2 -> PinUnavailable banner attached.
+		if err := d.SetSessionRoutePin(context.Background(), "box", "s-single-repin", &as2); err != nil {
+			t.Fatalf("SetSessionRoutePin(as-2): %v", err)
+		}
+		row, ok := d.Session("box", "s-single-repin")
+		if !ok {
+			t.Fatal("session missing after pin")
+		}
+		if l := row.RouteLease(); l == nil || !l.PinUnavailable || l.Pinned == nil || *l.Pinned != as2 {
+			t.Fatalf("expected PinUnavailable for as-2, got %+v", l)
+		}
+
+		beforeEvents := len(host.eventsOf("box", "sessions.changed"))
+
+		// Re-pin to the active single route as-1 -> stale PinUnavailable must clear and broadcast.
+		if err := d.SetSessionRoutePin(context.Background(), "box", "s-single-repin", &as1); err != nil {
+			t.Fatalf("SetSessionRoutePin(as-1): %v", err)
+		}
+		row, _ = d.Session("box", "s-single-repin")
+		if l := row.RouteLease(); l != nil {
+			t.Fatalf("stale route lease remained after re-pinning to active single route: %+v", l)
+		}
+		evs := host.eventsOf("box", "sessions.changed")
+		if len(evs) <= beforeEvents {
+			t.Fatalf("expected sessions.changed broadcast after clearing PinUnavailable (before=%d after=%d)", beforeEvents, len(evs))
+		}
+		var forwarded struct {
+			Sessions []proto.Session `json:"sessions"`
+		}
+		if err := json.Unmarshal(evs[len(evs)-1], &forwarded); err != nil {
+			t.Fatal(err)
+		}
+		if len(forwarded.Sessions) != 1 || forwarded.Sessions[0].RouteLease() != nil {
+			t.Fatalf("forwarded session still carries stale route lease: %+v", forwarded.Sessions)
+		}
+	})
+
+	t.Run("unpinning multi-route session with all routes unavailable clears PinUnavailable and broadcasts", func(t *testing.T) {
+		d, m, host, _, _, _ := startRouteLeaseFixture(t, caps)
+		r1 := proto.SessionRoute{Kind: proto.SessionRouteAppServer, ID: "as-1", Live: false, Loaded: false}
+		r2 := proto.SessionRoute{Kind: proto.SessionRouteAppServer, ID: "as-2", Live: false, Loaded: false}
+		pushSessions(t, m, makeMultiAppServerRow("s-all-offline", r1, r2))
+
+		pin := r1.Ref()
+		if err := d.SetSessionRoutePin(context.Background(), "box", "s-all-offline", &pin); err != nil {
+			t.Fatalf("SetSessionRoutePin(as-1): %v", err)
+		}
+		row, _ := d.Session("box", "s-all-offline")
+		if l := row.RouteLease(); l == nil || !l.PinUnavailable || l.Pinned == nil || *l.Pinned != pin {
+			t.Fatalf("expected PinUnavailable for as-1, got %+v", l)
+		}
+
+		beforeEvents := len(host.eventsOf("box", "sessions.changed"))
+
+		// Clear the pin while all routes remain unavailable -> stale PinUnavailable must clear and broadcast.
+		if err := d.SetSessionRoutePin(context.Background(), "box", "s-all-offline", nil); err != nil {
+			t.Fatalf("SetSessionRoutePin(nil): %v", err)
+		}
+		row, _ = d.Session("box", "s-all-offline")
+		if l := row.RouteLease(); l != nil {
+			t.Fatalf("stale route lease remained after unpinning all-offline multi-route session: %+v", l)
+		}
+		evs := host.eventsOf("box", "sessions.changed")
+		if len(evs) <= beforeEvents {
+			t.Fatalf("expected sessions.changed broadcast after unpinning all-offline session (before=%d after=%d)", beforeEvents, len(evs))
+		}
+		var forwarded struct {
+			Sessions []proto.Session `json:"sessions"`
+		}
+		if err := json.Unmarshal(evs[len(evs)-1], &forwarded); err != nil {
+			t.Fatal(err)
+		}
+		if len(forwarded.Sessions) != 1 || forwarded.Sessions[0].RouteLease() != nil {
+			t.Fatalf("forwarded all-offline session still carries stale route lease: %+v", forwarded.Sessions)
+		}
+	})
+}
+
 func TestRouteLeaseOlderNodeUntouchedAndDoctorAnnotated(t *testing.T) {
 	// Pre-handshake node (Protocol == 0) must not claim session_routes_v1 or session_route_leases_v1.
 	legacy := proto.NodeInfo{Hostname: "legacy", Version: "old"}
