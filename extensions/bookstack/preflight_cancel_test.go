@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 )
 
 type preflightCancelHub struct {
@@ -242,4 +245,122 @@ func TestDoActionUpdatePageWaiterSurvivesLeaderPreflightCancel(t *testing.T) {
 	if got := hub.calls.Load(); got != 1 {
 		t.Fatalf("hub invalidations = %d, want 1", got)
 	}
+}
+
+func TestWriteStorePreflightCancellationRapid(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		dir := t.TempDir()
+		store, err := openWriteStore(dir)
+		if err != nil {
+			rt.Fatal(err)
+		}
+
+		canceledCount := rapid.IntRange(1, 4).Draw(rt, "canceled")
+		liveCount := rapid.IntRange(1, 4).Draw(rt, "live")
+		preflightReject := rapid.Bool().Draw(rt, "preflight_reject")
+
+		var mutateCalls atomic.Int32
+		var executedCount atomic.Int32
+		total := canceledCount + liveCount
+		reqID := fmt.Sprintf("rapid-bs-%d-%d", canceledCount, liveCount)
+
+		type outcome struct {
+			live     bool
+			text     string
+			executed bool
+			err      error
+		}
+		outcomes := make([]outcome, total)
+
+		firstEntered := make(chan struct{})
+		var firstOnce sync.Once
+		joined := make(chan struct{}, total*4)
+		store.onWait = func(string) {
+			select {
+			case joined <- struct{}{}:
+			default:
+			}
+		}
+
+		var wg sync.WaitGroup
+		ctxs := make([]context.Context, total)
+		cancels := make([]context.CancelFunc, total)
+		for i := range total {
+			ctxs[i], cancels[i] = context.WithCancel(t.Context())
+			defer cancels[i]()
+		}
+
+		runCaller := func(idx int, isLive bool) {
+			defer wg.Done()
+			preflight := func(ctx context.Context) error {
+				if idx < canceledCount {
+					firstOnce.Do(func() { close(firstEntered) })
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				if preflightReject {
+					return errors.New("business preflight rejected")
+				}
+				return nil
+			}
+			mutate := func(context.Context) (string, error) {
+				mutateCalls.Add(1)
+				return "done-" + reqID, nil
+			}
+			text, executed, err := store.commit(ctxs[idx], reqID, "k-"+reqID, "", preflight, mutate)
+			if executed {
+				executedCount.Add(1)
+			}
+			outcomes[idx] = outcome{live: isLive, text: text, executed: executed, err: err}
+		}
+
+		wg.Add(1)
+		go runCaller(0, false)
+		<-firstEntered
+
+		for i := 1; i < total; i++ {
+			wg.Add(1)
+			go runCaller(i, i >= canceledCount)
+		}
+		for range total - 1 {
+			<-joined
+		}
+		// Cancel non-leader waiters before canceling leader 0 so their contexts are
+		// already canceled before leader 0 wakes the singleflight cohort.
+		for i := canceledCount - 1; i >= 0; i-- {
+			cancels[i]()
+		}
+		wg.Wait()
+
+		for i, out := range outcomes {
+			if !out.live {
+				if !errors.Is(out.err, context.Canceled) {
+					rt.Fatalf("canceled caller %d got err=%v, want context.Canceled", i, out.err)
+				}
+				continue
+			}
+			if preflightReject {
+				if out.err == nil || errors.Is(out.err, context.Canceled) {
+					rt.Fatalf("live caller %d under business rejection got err=%v", i, out.err)
+				}
+			} else {
+				if out.err != nil || out.text != "done-"+reqID {
+					rt.Fatalf("live caller %d got (%q, %v), want (%q, nil)", i, out.text, out.err, "done-"+reqID)
+				}
+			}
+		}
+
+		if preflightReject {
+			if mutateCalls.Load() != 0 || executedCount.Load() != 0 {
+				rt.Fatalf("rejected preflight mutated=%d executed=%d", mutateCalls.Load(), executedCount.Load())
+			}
+		} else {
+			if mutateCalls.Load() != 1 || executedCount.Load() != 1 {
+				rt.Fatalf("live success mutated=%d executed=%d, want 1 and 1", mutateCalls.Load(), executedCount.Load())
+			}
+		}
+		if len(store.inflight) != 0 {
+			rt.Fatalf("leaked inflight entries: %d", len(store.inflight))
+		}
+	})
 }
