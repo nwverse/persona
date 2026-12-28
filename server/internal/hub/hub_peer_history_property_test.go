@@ -208,7 +208,8 @@ func TestPeerHistory(t *testing.T) {
 				called = true
 				origin, ok := forwardedOf(r)
 				if !ok || origin.ip != netip.MustParseAddr(host) || !origin.tls || (origin.src == sourcePublic) != public || r.Header.Get("Authorization") != "Bearer example" ||
-					compat.Header(r.Header, hdrPeerNode) != "" || compat.Header(r.Header, hdrPeerFrom) != "" {
+					r.Header.Get(hdrPeerNode) != "" || r.Header.Get(hdrPeerFrom) != "" ||
+					r.Header.Get(compat.HeaderName(hdrPeerNode)) != "" || r.Header.Get(compat.HeaderName(hdrPeerFrom)) != "" || r.Header.Get(compat.HeaderName(hdrPeerSource)) != "" {
 					t.Errorf("incorrect origin or caller metadata: %+v", origin)
 				}
 				w.WriteHeader(http.StatusNoContent)
@@ -217,7 +218,8 @@ func TestPeerHistory(t *testing.T) {
 			r.RemoteAddr = net.JoinHostPort(host, "12345")
 			r.Header.Set("Authorization", "Bearer example")
 			for _, hdr := range []string{hdrPeerNode, hdrPeerFrom, hdrPeerSource} {
-				compat.SetHeader(r.Header, hdr, "caller value")
+				r.Header.Set(hdr, "caller value")
+				r.Header.Set(compat.HeaderName(hdr), "caller value")
 			}
 			before := r.Header.Clone()
 			w := httptest.NewRecorder()

@@ -9,31 +9,61 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 )
 
-func TestLegacyHeaderAdmissionAndConflict(t *testing.T) {
-	calls := 0
-	h := compatibilityRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		if r.Header.Get("X-Persona-Op-Id") != "same" {
-			t.Fatal("legacy receipt header was lost")
-		}
-		w.WriteHeader(204)
-	}))
-	r := httptest.NewRequest("POST", "/api/v1/sessions", nil)
-	r.Header.Set("X-Jarvis-Op-Id", "same")
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != 204 || calls != 1 {
-		t.Fatal(w.Code, calls)
-	}
-	r = httptest.NewRequest("POST", "/api/v1/sessions", nil)
-	r.Header.Set("X-Jarvis-Op-Id", "old")
-	r.Header.Set("X-Persona-Op-Id", "new")
-	w = httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != 400 || calls != 1 {
-		t.Fatal("conflicting identities reached the operation", w.Code, calls)
+func TestContractHeaderAdmissionAndConflict(t *testing.T) {
+	for _, name := range contractHeaders {
+		t.Run(name, func(t *testing.T) {
+			old := compat.HeaderName(name)
+			for _, tc := range []struct {
+				current, legacy string
+				status          int
+			}{
+				{"same", "", http.StatusNoContent},
+				{"same", "same", http.StatusNoContent},
+				{"", "old", http.StatusNoContent},
+				{"new", "old", http.StatusBadRequest},
+			} {
+				calls := 0
+				h := compatibilityRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls++
+					if r.Header.Get(name) != tc.current || r.Header.Get(old) != "" {
+						t.Fatalf("unexpected forwarded headers %v", r.Header)
+					}
+					w.WriteHeader(http.StatusNoContent)
+				}))
+				r := httptest.NewRequest("POST", "/api/v1/sessions", nil)
+				if tc.current != "" {
+					r.Header.Set(name, tc.current)
+				}
+				if tc.legacy != "" {
+					r.Header.Set(old, tc.legacy)
+				}
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, r)
+				if w.Code != tc.status || (tc.status == http.StatusNoContent && calls != 1) || (tc.status == http.StatusBadRequest && calls != 0) {
+					t.Fatalf("%+v: status %d, calls %d", tc, w.Code, calls)
+				}
+				if tc.status == http.StatusBadRequest {
+					w = httptest.NewRecorder()
+					(&Hub{}).servePeerHTTP(w, r)
+					if w.Code != http.StatusBadRequest {
+						t.Fatalf("peer accepted conflicting %s: %d", name, w.Code)
+					}
+				}
+			}
+		})
 	}
 }
+
+func TestPeerRejectsLegacyTTL(t *testing.T) {
+	r := httptest.NewRequest("GET", "/api/v1/example", nil)
+	r.Header.Set(compat.HeaderName(hdrPeerTTL), "1")
+	w := httptest.NewRecorder()
+	(&Hub{}).servePeerHTTP(w, r)
+	if w.Code != http.StatusLoopDetected {
+		t.Fatalf("legacy TTL accepted: %d", w.Code)
+	}
+}
+
 func TestPushStartUsesPersistedDeviceCapability(t *testing.T) {
 	p := startPayload(FleetState{NeedsYou: 1}, time.Unix(1, 0), false)
 	old := compatibleStartPayload(Device{}, p)
