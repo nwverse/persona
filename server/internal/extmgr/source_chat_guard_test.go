@@ -3,6 +3,7 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -174,5 +175,40 @@ func TestMediaRelayTextIsLocalizedForEveryCode(t *testing.T) {
 			text == "connector-gate.media_unknown-code" {
 			t.Fatalf("%s: unknown code must fall back to generic text", lang)
 		}
+	}
+}
+
+func TestRelayCommitmentSurvivesDurableApprovalRoundTrip(t *testing.T) {
+	dataDir := t.TempDir()
+	source := filepath.Join(t.TempDir(), "does-not-exist.png")
+	id := strings.Repeat("a", 24)
+	args, _ := json.Marshal(map[string]any{
+		"chat":  "c",
+		"image": filepath.Join(dataDir, ".persona-media-relay", id, "shot.png"),
+		"__persona_media_relay": map[string]any{
+			"image": map[string]any{
+				"source": source, "sha256": "deadbeef", "size": 108, "kind": "image",
+				"data_dir": dataDir, "dir": filepath.Join(dataDir, ".persona-media-relay", id),
+			},
+		},
+	})
+	d, err := approval.NewDurable(approval.FamilyExtConnector, "larkx_send", args)
+	if err != nil {
+		t.Fatalf("relay args must pass the credential scan and persist: %v", err)
+	}
+	canonical := d.CanonicalArgs()
+	var fields map[string]any
+	if err := json.Unmarshal(canonical, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["__persona_media_relay"]; !ok {
+		t.Fatalf("commitment lost after durable canonicalization: %s", canonical)
+	}
+	// Verification must still accept the structurally valid commitment; the
+	// host source does not exist here, so expect a refusal code (not a parse or
+	// commitment error), proving the field decoded intact.
+	err = verifyMediaRelay(i18n.En, canonical)
+	if err == nil || !strings.Contains(err.Error(), "hub machine") {
+		t.Fatalf("expected host-not-found refusal for missing source, got %v", err)
 	}
 }
