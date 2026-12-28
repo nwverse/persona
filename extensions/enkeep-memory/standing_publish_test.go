@@ -194,10 +194,12 @@ func TestServedPublishInstallsBuiltSnapshotWhileBackgroundMoves(t *testing.T) {
 	publishServedState(a, c, servedPublishState(6, "built"))
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var once sync.Once
+	var buildCalls atomic.Int32
 	restore := memsrc.SetStandingBuildHooksForTest(func() {
-		once.Do(func() { close(entered) })
-		<-release
+		if buildCalls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
 	}, nil)
 	defer restore()
 	a.servedChanged(false, "curate")
@@ -395,10 +397,12 @@ func TestServedPublishContinuousChangesInstallLatestAndNotifyOnce(t *testing.T) 
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var once sync.Once
+	var buildCalls atomic.Int32
 	restore := memsrc.SetStandingBuildHooksForTest(func() {
-		once.Do(func() { close(entered) })
-		<-release
+		if buildCalls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
 	}, nil)
 	defer restore()
 
@@ -688,7 +692,14 @@ func TestRecallCatalogBuildsOnlyForItsOwnInputChanges(t *testing.T) {
 	waitForRecall(false)
 	waitForRecall(false)
 	if done := a.triggerRecallIndexBuild(nil); done != nil {
-		t.Fatal("unchanged recall inputs scheduled another build")
+		_, _, gen1, _ := a.currentRecallBuildVersion()
+		_, _, gen2, _ := a.currentRecallBuildVersion()
+		a.memCacheMu.RLock()
+		storedGen, storedSnap, storedDelta := a.recallIndexBuildGen, a.recallIndexSnapSeq, a.recallIndexDeltaGen
+		a.memCacheMu.RUnlock()
+		snap, delta, _, _ := a.currentRecallBuildVersion()
+		t.Fatalf("unchanged recall inputs scheduled another build: snap=%d/%d delta=%d/%d input=%d,%d stored=%d",
+			snap, storedSnap, delta, storedDelta, gen1, gen2, storedGen)
 	}
 	builds.Store(0)
 	for i := 0; i < 3; i++ {
