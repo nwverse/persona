@@ -1,7 +1,7 @@
 {
   "plan_permission_native": "Managed by the Agent",
   "retry_permission_changed": "Retry paused because the confirmed permissions can’t be verified. Review the launch settings before retrying.",
-  "recovering": "Reconnecting — keeping the tasks shown before the restart.",
+  "recovering": "Reconnecting — keeping the previous tasks.",
   "plan_permission_apply": "Apply changes",
   "plan_permission_edit_hint": "Choose a permission mode for this task, or pick a different device.",
   "plan_permission_remaining_one": "{count} task still needs attention",

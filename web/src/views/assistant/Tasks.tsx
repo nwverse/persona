@@ -12,6 +12,7 @@ import { tellHubOfKeptRestores } from "../../lib/todo-restore";
 import type { TaskCardMetadata } from "../../lib/task-cards";
 import { directUserInteraction, directUserWaiting, projectDirectWaiting, takeDirectWaitingRequest } from "../../lib/direct-waiting";
 import { useRestoredTodos } from "../../lib/todo-restore";
+import { runtimeSessions } from "../../lib/runtime-list";
 import { parkedTaskRoots } from "../../lib/parked-task-roots";
 import { useClearedFinished } from "../../lib/finished-cleared";
 import { reviewReportLab, subscribeReviewReportLab } from "../../lib/labs";
@@ -729,7 +730,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   }, [own, hubTray]);
   const listReady = useStore((s) => s.todosLoaded);
   const todosRecovering = useStore((s) => s.todosRecovering);
-  const sessionsRecovering = useStore((s) => s.sessionsRecovering);
+  const sessionsRecovering = useSyncExternalStore(runtimeSessions.subscribe, () => runtimeSessions.getSnapshot().recovering, () => false);
   const recovering = todosRecovering || sessionsRecovering;
   const finishedOpen = !plain && tray === "finished" && trayAllowed("finished");
   const pendingFinished = useMemo(() => {

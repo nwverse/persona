@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   appTooOldCoordinator, CHECK_GAP_MS, hasDraft, hasOverlay, hasVerifiedSavedDraft, holdReload, isNewBuild,
-  KEEP_SHELL_MESSAGE, mayReload, newVersionChecker, PREPARE_MAX_MS, prepareShell, QUIET_MS, READY_MAX_MS,
+  KEEP_SHELL_MESSAGE, mayReload, newVersionChecker, PREPARE_MAX_MS, prepareShell, QUIET_MS,
   reloadHeld, runningEntry, shellEntry, shellFingerprint, type Calm,
 } from "./new-version";
 import { KEEP_SHELL_MESSAGE as WORKER_KEEP_SHELL_MESSAGE } from "./sw-shell";
@@ -86,14 +86,13 @@ describe("the checker", () => {
     served?: string | Error;
     calm?: Partial<Calm>;
     prepare?: () => Promise<unknown>;
-    ready?: () => Promise<boolean>;
+    gate?: (calm: Calm, reload: () => void) => void;
   } = {}) {
     const log: string[] = [];
     let now = 1_000_000;
     let served: string | Error = o.served ?? shell("index-A.js");
     let calm: Calm = { hidden: false, draft: false, overlay: false, quietMs: QUIET_MS, ...o.calm };
-    let readyAnswer = true;
-    const ready = o.ready ?? vi.fn(async () => readyAnswer);
+    const gate = o.gate;
     const c = newVersionChecker({
       running: () => "/assets/index-A.js",
       fetchShell: async () => {
@@ -102,7 +101,7 @@ describe("the checker", () => {
         return served;
       },
       prepare: o.prepare,
-      ready,
+      gate,
       calm: () => calm,
       reload: () => log.push("reload"),
       notify: (reloadNow, held) => {
@@ -114,8 +113,7 @@ describe("the checker", () => {
     let reloadLater: (() => void) | undefined;
     return {
       c,
-      ready,
-      setReady: (v: boolean) => (readyAnswer = v),
+      gate,
       log,
       serve: (s: string | Error) => (served = s),
       setCalm: (x: Partial<Calm>) => (calm = { ...calm, ...x }),
@@ -127,95 +125,41 @@ describe("the checker", () => {
   const flush = () => new Promise((r) => setTimeout(r, 0));
 
   describe("waiting for the hub's lists to recover before an automatic reload", () => {
-    it("does not reload while the list endpoints still answer the restart gap", async () => {
-      const t = setup({ served: shell("index-B.js") });
-      t.setReady(false);
+    it("passes the reload action to the gate while calm and does not reload itself", async () => {
+      const gate = vi.fn();
+      const t = setup({ served: shell("index-B.js"), gate });
       await t.c.check(true);
-      await flush();
-      t.c.tick();
-      await flush();
-      expect(t.ready).toHaveBeenCalled();
+      expect(gate).toHaveBeenCalled();
+      const [calm, reload] = gate.mock.calls[0];
+      expect(calm).toMatchObject({ hidden: false, draft: false });
+      expect(typeof reload).toBe("function");
       expect(t.log).toEqual(["fetch"]);
     });
 
-    it("reloads once after the lists recover", async () => {
-      const t = setup({ served: shell("index-B.js") });
-      t.setReady(false);
+    it("does not call the gate while busy and notifies once", async () => {
+      const gate = vi.fn();
+      const t = setup({ served: shell("index-B.js"), calm: { draft: true }, gate });
       await t.c.check(true);
-      await flush();
-      expect(t.log).toEqual(["fetch"]);
-      t.setReady(true);
       t.c.tick();
-      await flush();
-      expect(t.log).toEqual(["fetch", "reload"]);
-      t.c.tick();
-      await flush();
-      expect(t.log).toEqual(["fetch", "reload"]);
-    });
-
-    it("reloads at the readiness deadline even if the lists never recover", async () => {
-      const t = setup({ served: shell("index-B.js") });
-      t.setReady(false);
-      await t.c.check(true);
-      await flush();
-      expect(t.log).toEqual(["fetch"]);
-      t.wait(READY_MAX_MS - 1);
-      t.c.tick();
-      await flush();
-      expect(t.log).toEqual(["fetch"]);
-      t.wait(1);
-      t.c.tick();
-      await flush();
-      expect(t.log).toEqual(["fetch", "reload"]);
-    });
-
-    it("the notice's reload button reloads immediately without waiting for readiness", async () => {
-      const t = setup({ served: shell("index-B.js"), calm: { overlay: true } });
-      t.setReady(false);
-      await t.c.check(true);
-      await flush();
+      expect(gate).toHaveBeenCalled();
       expect(t.log).toEqual(["fetch", "notify"]);
+    });
+
+    it("the notice button reloads immediately even though the busy tick consulted the gate", async () => {
+      const gate = vi.fn();
+      const t = setup({ served: shell("index-B.js"), calm: { overlay: true }, gate });
+      await t.c.check(true);
+      expect(t.log).toEqual(["fetch", "notify"]);
+      const callsBeforeClick = gate.mock.calls.length;
       t.click();
       expect(t.log).toEqual(["fetch", "notify", "reload"]);
+      expect(gate.mock.calls.length).toBe(callsBeforeClick);
     });
 
-    it("does not reload if the page becomes busy while the probe is in flight", async () => {
-      let resolveReady!: (ok: boolean) => void;
-      const ready = vi.fn(() => new Promise<boolean>((resolve) => { resolveReady = resolve; }));
-      const t = setup({ served: shell("index-B.js"), ready });
-      await t.c.check(true); // its own final tick starts the one pending probe
-      expect(t.ready).toHaveBeenCalledTimes(1);
-      t.setCalm({ draft: true });
-      resolveReady(true);
-      await flush();
-      expect(t.log).toEqual(["fetch"]);
-      // once quiet again, the next tick probes anew (the previous answer is stale) and reloads on success
-      ready.mockImplementation(async () => true);
-      t.setCalm({ draft: false, quietMs: QUIET_MS });
-      t.c.tick();
-      await flush();
-      expect(t.log).toEqual(["fetch", "reload"]);
-    });
-
-    it("restarts the readiness deadline after a long busy spell instead of expiring it while busy", async () => {
+    it("reloads directly when no gate is supplied", async () => {
       const t = setup({ served: shell("index-B.js") });
-      t.setReady(false);
-      await t.c.check(true); // first probe
-      await flush();
-      t.c.tick(); // second probe
-      await flush();
-      expect(t.log).toEqual(["fetch"]);
-      t.setCalm({ draft: true });
-      t.wait(READY_MAX_MS + 1);
-      t.c.tick(); // busy: resets the deadline and notifies, no probe
-      await flush();
-      expect(t.ready).toHaveBeenCalledTimes(2);
-      expect(t.log).toEqual(["fetch", "notify"]);
-      t.setCalm({ draft: false, quietMs: QUIET_MS });
-      t.c.tick(); // quiet again: a fresh window starts, so the third probe runs instead of a cap reload
-      await flush();
-      expect(t.ready).toHaveBeenCalledTimes(3);
-      expect(t.log).toEqual(["fetch", "notify"]);
+      await t.c.check(true);
+      expect(t.log).toEqual(["fetch", "reload"]);
     });
   });
 

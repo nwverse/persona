@@ -29,7 +29,7 @@ import { isCompleteSessionRow, markCompleteSessionRow } from "./complete-session
 import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
 import { clearEdgeAuthReloadLock, probeEdge } from "./edge-auth";
-import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, enc, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, jitteredDelay, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
+import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, enc, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
 import { isRestartGapError, ListBackoff } from "./read-backoff";
 import { takeEarlyAssistant } from "./early-reads";
 import { clientInstance, helloDeviceId } from "./device-id";
@@ -144,8 +144,6 @@ export interface State {
   sessions: Record<string, Session[]>;
   /** Compact list rows never overwrite a chat's complete details in sessions. */
   sessionSummaries: Session[];
-  /** The paged sessions list is holding its last rows while a restart-gap refresh recovers. */
-  sessionsRecovering: boolean;
   /** Scoped Agents-only list rows (`runtimeAgents`), included in task agent linking and lookup. */
   agentSummaries: Session[];
   sessionCounts: ListCounts | null;
@@ -274,7 +272,6 @@ let state: State = {
   machines: [],
   sessions: {},
   sessionSummaries: [],
-  sessionsRecovering: false,
   agentSummaries: [],
   sessionCounts: null,
   countsViews: readCountsViews(),
@@ -428,7 +425,7 @@ let listedFull = new Map<string, Session>();
 const rowHints = new Map<string, Session>();
 const ROW_HINT_LIMIT = 100;
 runtimeSessions.subscribe(() => {
-  const { rows, counts, recovering } = runtimeSessions.getSnapshot();
+  const { rows, counts } = runtimeSessions.getSnapshot();
   const rowsChanged = rows !== state.sessionSummaries;
   if (rowsChanged && !runtimeSessions.isSummary()) {
     const next = new Map(rows.map((row) => [runtimeIdentity(row), row]));
@@ -436,8 +433,8 @@ runtimeSessions.subscribe(() => {
     listedFull = next;
   }
   const sessions = rowsChanged ? evictUnlistedSessions(rows) : undefined;
-  if (rowsChanged || counts !== state.sessionCounts || sessions || recovering !== state.sessionsRecovering) {
-    set({ sessionSummaries: rows, sessionCounts: counts, sessionsRecovering: recovering, ...(sessions && { sessions }) });
+  if (rowsChanged || counts !== state.sessionCounts || sessions) {
+    set({ sessionSummaries: rows, sessionCounts: counts, ...(sessions && { sessions }) });
   }
 });
 function evictUnlistedSessions(rows: Session[]): Record<string, Session[]> | undefined {
@@ -2903,34 +2900,29 @@ const todosAsked = numbered("/todos");
 const assistantAsked = numbered("/assistant");
 export const assistantReadRevision = () => assistantAsked.revision;
 const readBackoff = new ListBackoff();
-/** Bounded automatic recovery after a restart gap while the last list stays on screen; after the cap the error is
- *  shown and the push/hello loop or a manual retry starts the read again. */
-const TODOS_RECOVERY_MAX_ATTEMPTS = 5;
-let todosRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
-let todosRecoveryAttempts = 0;
-function clearTodosRecoveryTimer() {
-  if (todosRecoveryTimer !== undefined) {
-    clearTimeout(todosRecoveryTimer);
-    todosRecoveryTimer = undefined;
-  }
+/** Timer/cap lives in a lazy module so the scheduler stays out of the first screen's code. */
+const todosRecovery = () => import("./todos-recovery");
+// Bumped synchronously on every reset so a timer whose lazy module has not loaded yet cannot fire after a success,
+// invalidation or logout. The lazy module keeps its own timer/cap; the epoch guards the callback.
+let todosRecoveryEpoch = 0;
+function resetTodosRecovery() {
+  todosRecoveryEpoch += 1;
+  void todosRecovery().then((m) => m.resetTodosRecovery());
 }
 function scheduleTodosRecovery(reason: unknown) {
-  if (todosRecoveryTimer !== undefined) return;
-  if (todosRecoveryAttempts >= TODOS_RECOVERY_MAX_ATTEMPTS) {
-    todosRecoveryAttempts = 0;
-    set({ todosRecovering: false, todosError: errorText(reason) });
-    todoReadsChanged();
-    return;
-  }
-  // The coded restart gap is not recorded by the generic transient backoff, so use a small own exponential jitter.
-  const delay = jitteredDelay(Math.min(10_000, 1_000 * 2 ** todosRecoveryAttempts));
-  todosRecoveryAttempts += 1;
-  todosRecoveryTimer = setTimeout(() => {
-    todosRecoveryTimer = undefined;
-    if (state.todos.length > 0) void refreshTodos({ coalesce: true });
-  }, delay);
+  const epoch = todosRecoveryEpoch;
+  void todosRecovery().then((m) => m.scheduleTodosRecovery({
+    retry: () => {
+      if (epoch !== todosRecoveryEpoch) return;
+      if (state.todos.length > 0) void refreshTodos({ coalesce: true });
+    },
+    onCap: () => {
+      if (epoch !== todosRecoveryEpoch) return;
+      set({ todosRecovering: false, todosError: errorText(reason) });
+      todoReadsChanged();
+    },
+  }));
 }
-
 // The unmodified 200 body and its validator, partitioned by credential and route ("" for the default).
 type KeptAssistant = { owner: string; manager: string; etag: string; body: AssistantInfo; view?: AssistantInfo };
 const keptAssistants = new Map<string, KeptAssistant>();
@@ -3098,8 +3090,7 @@ function keepDecisionClears(previous: Todo | undefined, next: Todo): Todo {
 function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boardReady, completeConversationFields }: TodosRead) {
   if (notModified) {
     if (revision && keptTodos && keptTodos.etag === etag) keptTodos.revision = revision;
-    clearTodosRecoveryTimer();
-    todosRecoveryAttempts = 0;
+    resetTodosRecovery();
     set({ todosLoaded: true, todosSupported: true, todosRecovering: false, todosError: null, ...(writeSeq ? { todoWriteSeq: writeSeq } : {}) });
     return;
   }
@@ -3127,8 +3118,7 @@ function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boar
   }
   // A fresh row replaces its history copy. Rows outside the bounded window stay until an explicit write.
   const older = olderClosedTodos.filter(({ id }) => !listed.has(id));
-  clearTodosRecoveryTimer();
-  todosRecoveryAttempts = 0;
+  resetTodosRecovery();
   const rows = list.map((t) => keepDecisionClears(previousById.get(t.id), t));
   publishTodoCache({
     todos: [...rows, ...older],
@@ -3356,8 +3346,7 @@ async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boo
     readBackoff.reset("/todos");
     todosAsked.forget();
     keptTodos = null;
-    clearTodosRecoveryTimer();
-    todosRecoveryAttempts = 0;
+    resetTodosRecovery();
   }
   // Push-triggered or explicit invalidating reads may follow writes to projections that do not move `updated_at`
   // (decision_later/decision_review); drop the enriched detail cache so the read refetches them (#38691 P2).
@@ -3988,8 +3977,7 @@ function resendSeen() {
 export function reset() {
   invalidateInFlightGets();
   clearMissingReadTimer();
-  clearTodosRecoveryTimer();
-  todosRecoveryAttempts = 0;
+  resetTodosRecovery();
   readBackoff.reset();
   resetAgentsDisplay();
   resetClientCompatRefusal();
@@ -4048,7 +4036,6 @@ export function reset() {
     machines: [],
     sessions: {},
   sessionSummaries: [],
-  sessionsRecovering: false,
   agentSummaries: [],
   sessionCounts: null,
     countsViews: {},
