@@ -809,8 +809,8 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	sid := r.PathValue("sid")
 	key, session := m.cacheSession(sid)
 	if userInputs {
-		var index proto.UserInputIndex
-		if err := m.call(ctx, "session.items", params, &index); err != nil {
+		index, err := m.readInputIndex(ctx, params, metaOnly && !strict)
+		if err != nil {
 			callErr(w, r, err)
 			return
 		}
