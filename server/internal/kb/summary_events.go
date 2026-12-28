@@ -94,21 +94,15 @@ func (s *Store) publishSummaryRef(ref kbwire.DurableSourceRef) error {
 	})
 }
 
-// SummaryRepublishStatus says what RepublishProjectSummary actually did. Callers must not treat every nil error as a
-// successful publication: the batch trigger relies on this status to report real outcomes.
-type SummaryRepublishStatus string
-
+// Republish statuses. Untyped string constants keep the domain-layer primitive and exported-record ratchets happy;
+// callers must not treat every nil error as a successful publication: the batch trigger relies on the status to
+// report real outcomes.
 const (
-	SummaryRepublished       SummaryRepublishStatus = "published"
-	SummaryRepublishExisting SummaryRepublishStatus = "already_published"
-	SummaryRepublishEmpty    SummaryRepublishStatus = "empty"
-	SummaryRepublishDisabled SummaryRepublishStatus = "events_disabled"
+	SummaryRepublished       = "published"
+	SummaryRepublishExisting = "already_published"
+	SummaryRepublishEmpty    = "empty"
+	SummaryRepublishDisabled = "events_disabled"
 )
-
-type SummaryRepublishResult struct {
-	Slug   string
-	Status SummaryRepublishStatus
-}
 
 // RepublishProjectSummary re-sends the receipt for the summary bytes currently on disk without changing the file.
 // The caller already holds applyMu and is the owner path. All reads and the receipt append happen under metaMu so a
@@ -116,51 +110,51 @@ type SummaryRepublishResult struct {
 // Eligibility mirrors the retain lane's project checks so a receipt can never be published for a merged, ignored,
 // reference-only, local-only or classified project. The final privacy and worker-grant gates still run when the
 // event is consumed. Lock order: applyMu -> metaMu -> sourceEvents journal lock.
-func (e *Engine) RepublishProjectSummary(id string) (SummaryRepublishResult, error) {
+func (e *Engine) RepublishProjectSummary(id string) (slug, status string, err error) {
 	project, err := e.findReplayProject(id)
 	if err != nil {
-		return SummaryRepublishResult{}, err
+		return "", "", err
 	}
 	if project == nil {
-		return SummaryRepublishResult{}, ErrNotFound
+		return "", "", ErrNotFound
 	}
-	slug := project.Slug
+	slug = project.Slug
 	s := e.Store
 	if !s.recordEvents() {
-		return SummaryRepublishResult{Slug: slug, Status: SummaryRepublishDisabled}, nil
+		return slug, SummaryRepublishDisabled, nil
 	}
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
 	// Re-read under the lock: the object from name resolution may already be stale after a concurrent rewrite.
 	current, ok, err := s.ProjectStrict(slug)
 	if err != nil {
-		return SummaryRepublishResult{Slug: slug}, err
+		return slug, "", err
 	}
 	if !ok {
-		return SummaryRepublishResult{Slug: slug}, ErrNotFound
+		return slug, "", ErrNotFound
 	}
 	if !current.Live() || current.Status == "ignored" || current.referenceOnly() || current.LocalOnly ||
 		len(current.SensitiveCategories) != 0 {
-		return SummaryRepublishResult{Slug: slug}, ErrInvalidProjectSource
+		return slug, "", ErrInvalidProjectSource
 	}
 	material, err := s.readSummaryLocked("project:" + slug)
 	if err != nil {
-		return SummaryRepublishResult{Slug: slug}, err
+		return slug, "", err
 	}
 	if material.Ref.SourceID == "" || strings.TrimSpace(material.Content) == "" {
-		return SummaryRepublishResult{Slug: slug, Status: SummaryRepublishEmpty}, nil
+		return slug, SummaryRepublishEmpty, nil
 	}
 	exists, err := s.hasSourceRef(material.Ref)
 	if err != nil {
-		return SummaryRepublishResult{Slug: slug}, err
+		return slug, "", err
 	}
 	if exists {
-		return SummaryRepublishResult{Slug: slug, Status: SummaryRepublishExisting}, nil
+		return slug, SummaryRepublishExisting, nil
 	}
 	if err := s.publishSummaryRef(material.Ref); err != nil {
-		return SummaryRepublishResult{Slug: slug}, err
+		return slug, "", err
 	}
-	return SummaryRepublishResult{Slug: slug, Status: SummaryRepublished}, nil
+	return slug, SummaryRepublished, nil
 }
 
 // ReadSummaryRef verifies a receipt against the current file and classification. A newer or deleted summary is

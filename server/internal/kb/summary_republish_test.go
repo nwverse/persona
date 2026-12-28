@@ -39,9 +39,9 @@ func TestRepublishProjectSummaryReusesCurrentBytesAndIsIdempotent(t *testing.T) 
 	e := republishEngine(t, true)
 	putRepublishProject(t, e, "atlas", "Engineering summary stays byte-identical.\n", nil)
 
-	result, err := e.RepublishProjectSummary("atlas")
-	if err != nil || result.Status != SummaryRepublished || result.Slug != "atlas" {
-		t.Fatalf("first republish: %+v err=%v", result, err)
+	slug, status, err := e.RepublishProjectSummary("atlas")
+	if err != nil || status != SummaryRepublished || slug != "atlas" {
+		t.Fatalf("first republish: slug=%q status=%q err=%v", slug, status, err)
 	}
 	events, err := e.Store.SourceEventReceipts(0, 10)
 	if err != nil || len(events) != 1 {
@@ -51,9 +51,9 @@ func TestRepublishProjectSummaryReusesCurrentBytesAndIsIdempotent(t *testing.T) 
 		t.Fatalf("source id = %q", got)
 	}
 
-	again, err := e.RepublishProjectSummary("atlas")
-	if err != nil || again.Status != SummaryRepublishExisting {
-		t.Fatalf("repeat: %+v err=%v", again, err)
+	_, status, err = e.RepublishProjectSummary("atlas")
+	if err != nil || status != SummaryRepublishExisting {
+		t.Fatalf("repeat: status=%q err=%v", status, err)
 	}
 	events, _ = e.Store.SourceEventReceipts(0, 10)
 	if len(events) != 1 {
@@ -126,9 +126,9 @@ func TestRepublishProjectSummaryEmptyAndDisabledAreNotPublished(t *testing.T) {
 	t.Run("empty summary", func(t *testing.T) {
 		e := republishEngine(t, true)
 		putRepublishProject(t, e, "empty", "   \n", nil)
-		result, err := e.RepublishProjectSummary("empty")
-		if err != nil || result.Status != SummaryRepublishEmpty {
-			t.Fatalf("result=%+v err=%v", result, err)
+		_, status, err := e.RepublishProjectSummary("empty")
+		if err != nil || status != SummaryRepublishEmpty {
+			t.Fatalf("status=%q err=%v", status, err)
 		}
 		if _, head, _ := e.Store.SourceEventHead(); head != 0 {
 			t.Fatalf("empty summary published at %d", head)
@@ -137,9 +137,9 @@ func TestRepublishProjectSummaryEmptyAndDisabledAreNotPublished(t *testing.T) {
 	t.Run("events disabled", func(t *testing.T) {
 		e := republishEngine(t, false)
 		putRepublishProject(t, e, "off", "Notes.\n", nil)
-		result, err := e.RepublishProjectSummary("off")
-		if err != nil || result.Status != SummaryRepublishDisabled {
-			t.Fatalf("result=%+v err=%v", result, err)
+		_, status, err := e.RepublishProjectSummary("off")
+		if err != nil || status != SummaryRepublishDisabled {
+			t.Fatalf("status=%q err=%v", status, err)
 		}
 		if _, head, _ := e.Store.SourceEventHead(); head != 0 {
 			t.Fatalf("disabled events published at %d", head)
@@ -162,7 +162,7 @@ func TestRepublishProjectSummaryRechecksClassificationUnderLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = e.RepublishProjectSummary("atlas")
+	_, _, err = e.RepublishProjectSummary("atlas")
 	if !errors.Is(err, ErrInvalidProjectSource) {
 		t.Fatalf("err=%v, want ErrInvalidProjectSource", err)
 	}

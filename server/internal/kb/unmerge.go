@@ -121,11 +121,11 @@ func (e *Engine) applyUser(kind, id string, u UserUpdate, ownerRetain bool) (str
 		if !ownerRetain {
 			return "", ErrNotOwner
 		}
-		result, err := e.RepublishProjectSummary(id)
+		slug, status, err := e.RepublishProjectSummary(id)
 		if err != nil {
-			return result.Slug, err
+			return slug, err
 		}
-		return result.Slug + ":" + string(result.Status), nil
+		return slug + ":" + status, nil
 	}
 	var saved string
 	var err error
