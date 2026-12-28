@@ -335,6 +335,34 @@ class ConnectorMediaTest(Files):
         self.assertEqual(self.backend.uploads[0][4], png())
         self.assertEqual(self.backend.sent, [])
 
+    def test_relayed_file_describe_then_do_sends_and_card_matches(self):
+        # Mirrors the hub rewrite: the image path is inside the extension's own
+        # data relay directory; the card shows the host source, and the same
+        # rewritten args at do time must pass the card fingerprint.
+        data_dir = os.path.join(self.root, "data")
+        staging = self.write("data/%s/call-1/shot.png" % outbound.RELAY_DIR, png())
+        host_source = "/hub-machine/pictures/shot.png"
+        args = {
+            "chat": "c1",
+            "image": staging,
+            "__persona_media_relay": {
+                "image": {
+                    "source": host_source,
+                    "sha256": hashlib.sha256(png()).hexdigest(),
+                    "size": len(png()),
+                    "kind": "image",
+                },
+            },
+        }
+        self.c.private_dirs = (data_dir,)
+        summary = self.describe(args)["summary"]
+        self.assertIn("  位置：%s" % host_source, summary)
+        self.assertNotIn(staging, summary)
+        out = self.do(args)
+        self.assertEqual(out, {"text": "已发出（m_image_1）。", "message_ref": "m_image_1"})
+        self.assertEqual(self.backend.media_sent[0][0], "c1")
+        self.assertEqual(self.backend.uploads[0][4], png())
+
     def test_a_refused_or_expired_confirmation_never_uploads(self):
         # The hub calls actions.do only after the user approves; refused or timed out, it never comes.
         for args in ({"chat": "c1", "image": self.image}, {"chat": "c1", "text": "附件", "file": self.file}):
