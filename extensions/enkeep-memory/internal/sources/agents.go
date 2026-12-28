@@ -667,7 +667,10 @@ func (s *Source) itemLine(it hubapi.Item, byPersona bool) string {
 		if n > 0 {
 			own += " " + relay.PasteMark(n)
 		}
-		return at + " " + SpeakerUser + ": " + oneLine(own)
+		// The agent-items payload has no per-message sender origin. An unmarked user-role item
+		// can be a typed owner turn, a supervisor instruction, or a script, so keep it unresolved
+		// for this row instead of inferring ownership from the session.
+		return at + " " + SpeakerUnverified + ": " + oneLine(own)
 	case hubapi.KindAgent:
 		return at + " " + SpeakerAgent + ": " + oneLine(headTail(it.Text, agentHead, agentTail))
 	case hubapi.KindFold:

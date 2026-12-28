@@ -387,7 +387,7 @@ func TestManagedSessionTurn2PlusNotOwner(t *testing.T) {
 }
 
 // A session the user started: a test prompt, a relay marked as such and a pasted block are not the user's words;
-// what the user typed beside a paste is.
+// an unmarked line beside a paste stays unresolved because agent items carry no per-message sender origin.
 func TestUserSessionNotTheUsersWords(t *testing.T) {
 	h := &hub{
 		sessions: []hubapi.Session{{Machine: "m1", ID: "s-own", Started: at(3, 8), Updated: at(3, 12)}},
@@ -408,7 +408,7 @@ func TestUserSessionNotTheUsersWords(t *testing.T) {
 	if len(lines) != 4 {
 		t.Fatalf("lines: %v", lines)
 	}
-	for i, want := range []string{SpeakerTest + ": 部署验证", SpeakerPersona + ": （占位主管经主对话转）", SpeakerPaste + ": ", SpeakerUser + ": 照这个做 [粘贴材料"} {
+	for i, want := range []string{SpeakerTest + ": 部署验证", SpeakerPersona + ": （占位主管经主对话转）", SpeakerPaste + ": ", SpeakerUnverified + ": 照这个做 [粘贴材料"} {
 		if !strings.Contains(lines[i], want) {
 			t.Errorf("line %d: %q, want %q", i, lines[i], want)
 		}

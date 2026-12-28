@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/hubapi"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
@@ -60,6 +61,8 @@ const (
 	SpeakerTest    = "测试提示" // a probe sent to check a deployment: never the user's words (internal/relay)
 	SpeakerOther   = "其他会话"
 	SpeakerWork    = "工作"
+	// SpeakerUnverified is a user-role agent item with no per-message sender origin.
+	SpeakerUnverified = norm.UnverifiedSpeaker
 	SpeakerCard    = "卡片"
 	SpeakerEnd     = "结局"
 	SpeakerTodo    = "待办"

@@ -12,6 +12,13 @@ import (
 
 const CurrentProvenanceCacheVersion = 1
 
+// ProvenanceChange records before/after JSON snapshots of one modified entry or rule.
+type ProvenanceChange struct {
+	ID     string          `json:"id"`
+	Before json.RawMessage `json:"before"`
+	After  json.RawMessage `json:"after"`
+}
+
 type ProvenanceCacheReport struct {
 	Skipped                  bool                   `json:"skipped,omitempty"`
 	VersionFrom              int                    `json:"version_from"`
@@ -40,7 +47,12 @@ func RecomputeProvenanceCache(st *State) ProvenanceCacheReport {
 // RecomputeProvenanceCacheForSessions selectively recomputes ONLY entries touching changedSessions
 // (and aggregate ancestors), rolling up members and preserving unresolvable entries.
 func RecomputeProvenanceCacheForSessions(st *State, changedSessions map[string]bool) (ProvenanceCacheReport, []ProvenanceChange, map[string]bool) {
-	return ensureProvenanceCacheWithMutator(st, true, nil, changedSessions)
+	return ensureProvenanceCacheWithMutator(st, true, nil, changedSessions, nil)
+}
+
+// RecomputeProvenanceCacheForEntries selectively recomputes the supplied entries and their ancestors.
+func RecomputeProvenanceCacheForEntries(st *State, affectedEntries map[string]bool) (ProvenanceCacheReport, []ProvenanceChange, map[string]bool) {
+	return ensureProvenanceCacheWithMutator(st, true, nil, nil, affectedEntries)
 }
 
 func (s *Store) EnsureProvenanceCacheLocked() ProvenanceCacheReport {
@@ -124,14 +136,16 @@ func resolveMemberEntry(lookup func(string) *entry.Entry, id string) *entry.Entr
 	return e
 }
 
-func ensureProvenanceCacheWithMutator(st *State, force bool, mutate func(id string) *entry.Entry, changedSessions map[string]bool) (ProvenanceCacheReport, []ProvenanceChange, map[string]bool) {
+func ensureProvenanceCacheWithMutator(st *State, force bool, mutate func(id string) *entry.Entry, changedSessions, affectedEntries map[string]bool) (ProvenanceCacheReport, []ProvenanceChange, map[string]bool) {
 	var rep ProvenanceCacheReport
 	if st == nil {
 		rep.Skipped = true
 		return rep, nil, nil
 	}
 	rep.VersionFrom, rep.VersionTo = st.ProvenanceCacheVersion, st.ProvenanceCacheVersion
-	if (!force && st.ProvenanceCacheVersion >= CurrentProvenanceCacheVersion) || (changedSessions != nil && len(changedSessions) == 0) {
+	if (!force && st.ProvenanceCacheVersion >= CurrentProvenanceCacheVersion) ||
+		(changedSessions != nil && len(changedSessions) == 0) ||
+		(affectedEntries != nil && len(affectedEntries) == 0) {
 		rep.Skipped = true
 		return rep, nil, nil
 	}
@@ -139,6 +153,8 @@ func ensureProvenanceCacheWithMutator(st *State, force bool, mutate func(id stri
 	var affected map[string]bool
 	if changedSessions != nil {
 		affected = AffectedEntriesForSessions(st, changedSessions)
+	} else if affectedEntries != nil {
+		affected = affectedEntries
 	}
 	hints := st.QuoteHintLookup()
 	ids := make([]string, 0, len(st.Entries))
