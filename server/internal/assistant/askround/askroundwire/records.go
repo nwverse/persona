@@ -25,6 +25,7 @@ type AskRecheck struct {
 	At       time.Time         `json:"at"`
 	Outcome  RecheckOutcome    `json:"outcome"`
 	Basis    string            `json:"basis"`
+	RunID    string            `json:"run_id,omitempty"`
 	Reporter wireids.SessionID `json:"reporter,omitempty"`
 	// Older unknown reports included both uncertainty and supersession.
 	SupersessionConsidered bool `json:"supersession_considered,omitempty"`
