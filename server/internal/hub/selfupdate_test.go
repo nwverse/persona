@@ -21,8 +21,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hubedge"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -314,7 +319,7 @@ func TestUpdateStartPrunesOldDownloads(t *testing.T) {
 	}
 }
 
-// The new version confirms once the machines are back; when one does not come back it goes back to the old binary,
+// The new version confirms once the machines are back; when the only one stays away it goes back to the old binary,
 // which records it, and that build is not installed automatically again.
 func TestUpdateConfirmOrRollBack(t *testing.T) {
 	p := newPublisher(t, "v2-202611021700", 202611021700)
@@ -374,6 +379,159 @@ func TestUpdateConfirmOrRollBack(t *testing.T) {
 	}
 	if !old.upd.View().Latest.Bad {
 		t.Fatal("the app is not told this build went back")
+	}
+}
+
+func TestUpdateConfirmUsesTheReportedConnectionKind(t *testing.T) {
+	h := newTestHub(t)
+	h.cfg.Machines = []MachineConfig{{ID: "switching", Kind: kindLink}, {ID: "late", Kind: kindLink}}
+	h.startDevices(t.Context())
+	ids := []string{"switching", "late"}
+	a := hubActivity{h}
+	if missing, blocked := a.Reconnections(ids); !slices.Equal(missing, ids) || !slices.Equal(blocked, ids) {
+		t.Fatalf("before the first report: missing %v, blocked %v", missing, blocked)
+	}
+
+	// The Hub has changed the entry to Link. The manager's last SSH report can still arrive.
+	report := func(kind string) {
+		h.applyDeviceStates(devicewire.States{Machines: []devicewire.State{
+			{Machine: proto.Machine{ID: "switching", Kind: kind}, Connected: true},
+			{Machine: proto.Machine{ID: "late", Kind: kindLink}},
+		}})
+	}
+	report(kindSSH)
+	if _, blocked := a.Reconnections(ids); !slices.Equal(blocked, []string{"late"}) {
+		t.Fatalf("an SSH connection counted for Link: %v", blocked)
+	}
+	report(kindLink)
+	if missing, blocked := a.Reconnections(ids); !slices.Equal(missing, []string{"late"}) || len(blocked) != 0 {
+		t.Fatalf("after the switch: missing %v, blocked %v", missing, blocked)
+	}
+}
+
+func TestUpdateConfirmConnectionKinds(t *testing.T) {
+	const deadline = 2 * time.Minute
+	for _, tc := range []struct {
+		name                                    string
+		online                                  []string
+		wait                                    time.Duration
+		late, blocked                           []string
+		development, databaseDown, childPending bool
+	}{
+		{name: "all back", online: []string{"desk", "link"}, wait: 0},
+		{name: "removed", online: []string{"desk", "removed"}, wait: 0},
+		{name: "late SSH peer", online: []string{"remote", "ssh"}, wait: deadline, late: []string{"remote"}},
+		{name: "late peers in two groups", online: []string{"warm", "remote", "link", "ssh"}, wait: deadline,
+			late: []string{"warm", "remote"}, development: true},
+		{name: "none back", online: []string{"remote", "away"}, wait: deadline, blocked: []string{"remote", "away"}},
+		{name: "only computer is warm", online: []string{"warm"}, wait: deadline, blocked: []string{"warm"}},
+		{name: "no Link peer from before the update", online: []string{"desk", "ssh", "remote", "warm", "away"}, wait: deadline,
+			blocked: []string{"warm", "away"}, development: true},
+		{name: "database unavailable", online: []string{"link", "away"}, wait: deadline, databaseDown: true},
+		{name: "built-in manager unavailable", online: []string{"link", "away"}, wait: hubedge.DefaultChildHandoverConfirmWait, childPending: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newTestHub(t)
+				u := h.upd
+				var logs syncLog
+				h.logger.SetOutput(&logs)
+				add := func(id, kind string, online bool) {
+					m := newMachine(h, MachineConfig{ID: id, Kind: kind})
+					m.online = online
+					h.machines, h.byID[id] = append(h.machines, m), m
+				}
+				add("desk", "local", true)
+				add("ssh", kindSSH, true)
+				add("remote", "", false) // empty kind also means SSH
+				add("link", kindLink, true)
+				add("warm", kindLink, true)
+				h.byID["warm"].warmUntil = time.Now().Add(time.Minute)
+				add("away", kindLink, false)
+				if tc.databaseDown {
+					h.store = &updateSettingsErrorStore{readErr: errors.New("database down")}
+				}
+				if tc.childPending {
+					t.Setenv(assistantwire.EnvHotHandover, "on")
+					t.Setenv(assistantwire.EnvManagerHandover, "7")
+					h.slot = &hubedge.Slot{}
+				}
+				h.build = update.Build{Number: 202612281200, Version: "new", Channel: update.Release}
+				target := filepath.Join(t.TempDir(), "personad")
+				p := update.Pending{FromBuild: 1, FromVersion: "old", ToBuild: h.build.Number, Target: target, Prev: target + ".prev",
+					Started: time.Now(), Online: tc.online, InstallComplete: true}
+				if tc.development {
+					h.build.Commit = strings.Repeat("a", 40)
+					h.build.Version = fmt.Sprintf("web-dev-%s-%d", h.build.Commit[:12], h.build.Number)
+					p.Development = &update.DevelopmentCandidate{Commit: h.build.Commit}
+				}
+				h.version, p.ToVersion = h.build.Version, h.build.Version
+				requireNoError(t, os.WriteFile(target, []byte("new"), 0o700))
+				requireNoError(t, os.WriteFile(p.Prev, []byte("old"), 0o700))
+				requireNoError(t, update.Save(update.PendingPath(u.Dir), p))
+				u.SetConfirmed(false)
+				var execs []string
+				u.Exec = func(path string) error { execs = append(execs, path); return nil }
+				start := time.Now()
+				u.Confirm(t.Context(), p)
+				if elapsed := time.Since(start); elapsed != tc.wait {
+					t.Fatalf("confirmation took %v, want %v", elapsed, tc.wait)
+				}
+				if update.HasPendingRecovery(u.Dir) || u.AdoptionUnresolved() {
+					t.Fatal("confirmation left pending recovery work")
+				}
+				if len(tc.blocked) == 0 && !tc.databaseDown && !tc.childPending {
+					s := u.Settings
+					if !u.IsConfirmed() || len(execs) != 0 || len(s.History) != 1 || s.History[0].Result != "updated" ||
+						s.History[0].Reason != "" || len(s.Bad) != 0 || len(s.DevelopmentBad) != 0 {
+						t.Fatalf("expected a clean confirmation, got %+v, execs %v", s, execs)
+					}
+					if _, err := os.Stat(update.RolledBackPath(u.Dir)); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("unexpected rollback marker: %v", err)
+					}
+					if len(tc.late) > 0 && logs.about(strings.Join(tc.late, ", ")) != 1 {
+						t.Fatalf("missing log of late computers %v", tc.late)
+					}
+					if tc.development {
+						if offered, held := u.ConfirmedDevelopment(); offered == nil || held || offered.Commit != h.build.Commit {
+							t.Fatal("late computers lost the confirmed development target")
+						}
+					}
+					return
+				}
+
+				data, err := os.ReadFile(target)
+				requireNoError(t, err)
+				if u.IsConfirmed() || string(data) != "old" || !slices.Equal(execs, []string{target}) {
+					t.Fatalf("expected rollback, got %q, execs %v", data, execs)
+				}
+				old := newTestHub(t).upd
+				old.Dir = u.Dir
+				old.RecordRolledBack(t.Context())
+				s := old.Settings
+				if len(s.History) != 1 || s.History[0].Result != "rolled_back" || !slices.Contains(s.Bad, p.ToBuild) ||
+					tc.development && !slices.Contains(s.DevelopmentBad, h.build.Commit) {
+					t.Fatalf("restored build did not record the rollback: %+v", s)
+				}
+				reason := s.History[0].Reason
+				l := h.userLang()
+				switch {
+				case tc.databaseDown:
+					if reason != su(l, "reason_no_database") {
+						t.Fatalf("lost database failure: %q", reason)
+					}
+				case tc.childPending:
+					if !strings.Contains(reason, "child manager") {
+						t.Fatalf("lost manager failure: %q", reason)
+					}
+				default:
+					want := su(l, "reason_machines_missing", i18n.Args{"machines": strings.Join(tc.blocked, su(l, "list_sep"))})
+					if reason != want {
+						t.Fatalf("rollback reason %q, want only the missing kinds: %q", reason, want)
+					}
+				}
+			})
+		})
 	}
 }
 

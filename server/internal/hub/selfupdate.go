@@ -17,7 +17,7 @@ import (
 )
 
 // The hub updating itself to the publisher's release (docs/operations/hub-update.md"Updating"): check the manifest every hour, download and verify, wait until the assistant and every agent are idle, swap the binary (keeping the old
-// one), restart into the new one, and count it a success only once the machines that were connected are back;
+// one), restart into the new one, and check that computers can reconnect with each connection kind in use;
 // otherwise go back to the old binary, by the new process itself or by the old one's watchdog. A build that went
 // back is not tried again automatically. Then the nodes follow, through deploy.go.
 
@@ -181,22 +181,31 @@ func BootRecoveryForTest(dir string, build int64) (bool, error) {
 	}).Recover()
 }
 
-// Offline lists which of ids are not connected; a manager still waiting for a node reports it online, with a WarmUntil.
+// Offline keeps the full list for controlled cutover diagnostics.
 func (a hubActivity) Offline(ids []string) []string {
-	var out []string
+	missing, _ := a.Reconnections(ids)
+	return missing
+}
+
+func (a hubActivity) Reconnections(ids []string) (missing, blocked []string) {
+	nodes := make([]updateprogram.NodeConnection, 0, len(ids))
 	for _, id := range ids {
 		m := a.h.localMachine(id)
 		if m == nil {
 			continue // gone from the config: nothing to wait for
 		}
 		m.mu.Lock()
+		kind := m.kind()
+		if m.snap != nil {
+			// During a Link switch the Hub's entry can change before the manager starts using it.
+			kind = m.snap.Kind
+		}
+		// A manager waiting for a node during warm start reports it online with a WarmUntil.
 		on := m.online && m.warmUntil.IsZero()
 		m.mu.Unlock()
-		if !on {
-			out = append(out, id)
-		}
+		nodes = append(nodes, updateprogram.NewNodeConnection(id, kindName(kind), on))
 	}
-	return out
+	return updateprogram.MissingNodes(nodes)
 }
 
 // su is a hub-selfupdate text in l.

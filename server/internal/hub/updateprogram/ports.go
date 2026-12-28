@@ -27,6 +27,8 @@ type Activity interface {
 	OnlineNodes() []string
 	// Offline lists which of ids are not connected, without those no longer in the configuration.
 	Offline(ids []string) []string
+	// Reconnections also identifies the computers whose entire connection kind is still offline.
+	Reconnections(ids []string) (missing, blocked []string)
 }
 
 // Writers are what writes to the hub's data. Nothing here is called with the updater's lock held.
