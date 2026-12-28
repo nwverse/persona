@@ -918,7 +918,6 @@ export function ExecutionPoolsCard({ onMissing, onConnections }: { onMissing?: (
                                 size="sm"
                                 tone="quiet"
                                 onClick={() => {
-                                  abortRouteFetch(routeKey);
                                   setDraft({ ...draft, routes: draft.routes.filter((r) => r.key !== routeKey) });
                                   setFetchingRoute((prev) => {
                                     const next = { ...prev };
