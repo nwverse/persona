@@ -1297,6 +1297,61 @@ describe("conversation:// and persona://conversation/ links", () => {
       await new Promise((r) => setTimeout(r, 15));
       expect(fakeClosedTab.location.href).toBe("");
       expect(vi.mocked(navigate).mock.calls.length).toBe(navCallsBefore);
+
+      // 5. Machine roster change mid-request without bumping rev does not accept a stale miss or fall back to Persona;
+      //    instead it returns "rescope", retries on the updated machine scope, and finds the target on the new machine.
+      const rescopeUuid = "39393939-2222-3333-4444-555555555555";
+      const rescopeSid = `agy-${rescopeUuid}`;
+      let releaseFirst: (() => void) | undefined;
+      let holdFirst = true;
+      vi.mocked(api).mockImplementation((path: string) => {
+        if (path.includes("machine_id=extra-box") && path.includes(`session_id=${rescopeSid}`)) {
+          return Promise.resolve(exactPage([{ machine_id: "extra-box", session_id: rescopeSid, title: "New Machine Agent", cwd: "", status: "idle" }]));
+        }
+        if (holdFirst && path.includes("machine_id=worker-box") && path.includes(rescopeUuid)) {
+          holdFirst = false;
+          return new Promise((resolve) => {
+            releaseFirst = () => resolve(exactPage([]));
+          });
+        }
+        return Promise.resolve(exactPage([]));
+      });
+      clickLink(makeEv(), `conversation://${rescopeUuid}`);
+      await vi.waitFor(() => expect(typeof releaseFirst).toBe("function"));
+      const joinedRescope = lookupConversationScheme({ sid: rescopeUuid }, undefined, "click");
+      // Replace machines array (simulating a machines push) while keeping rev unchanged
+      getState().machines = [
+        ...getState().machines,
+        { id: "extra-box", name: "extra-box", online: true, os: "linux", arch: "amd64", hostname: "extra-box", cwd: "", tools: [] },
+      ];
+      releaseFirst!();
+      expect(await joinedRescope).toBe("rescope");
+      await vi.waitFor(() => {
+        expect(vi.mocked(navigate).mock.calls.at(-1)).toEqual([{ name: "session", mid: "extra-box", sid: rescopeSid }, false, null]);
+      });
+
+      // 6. Failed modifier-click lookup notifies with an error toast BEFORE closing the pre-opened blank tab
+      const failTabUuid = "4a4a4a4a-2222-3333-4444-555555555555";
+      vi.mocked(api).mockRejectedValue(new Error("hub offline"));
+      const events: string[] = [];
+      toastMock.mockClear();
+      toastMock.mockImplementation(() => {
+        events.push("toast");
+      });
+      const fakeFailTab = {
+        opener: {} as unknown,
+        closed: false,
+        location: { href: "" },
+        close: vi.fn(() => {
+          fakeFailTab.closed = true;
+          events.push("close");
+        }),
+      };
+      vi.stubGlobal("window", { open: vi.fn(() => fakeFailTab) });
+      clickLink(makeEv({ metaKey: true }), `conversation://${failTabUuid}`);
+      await vi.waitFor(() => expect(fakeFailTab.close).toHaveBeenCalledTimes(1));
+      expect(toastMock).toHaveBeenCalledTimes(1);
+      expect(events).toEqual(["toast", "close"]);
     } finally {
       rowHints.clear();
       clearConversationDeletions();

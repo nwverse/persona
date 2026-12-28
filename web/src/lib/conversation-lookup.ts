@@ -24,9 +24,10 @@ const MAX_PREFETCH_INFLIGHT = 3;
 const ERROR_COOLDOWN_MS = 5_000;
 const MAX_ERROR_COOLDOWNS = 64;
 const HYDRATE_WAIT_MS = 1_500;
+const MAX_SCOPE_RETRIES = 2;
 const ARCHIVES_FEATURE = "agent_session_archives";
 
-export type ConversationLookupOutcome = "hit" | "miss" | "truncated" | "unsupported" | "error" | "stale";
+export type ConversationLookupOutcome = "hit" | "miss" | "truncated" | "unsupported" | "error" | "stale" | "rescope";
 
 const inFlightLookups = new Map<string, Promise<ConversationLookupOutcome>>();
 const recentErrors = new Map<string, number>();
@@ -147,6 +148,7 @@ export function lookupConversationScheme(
     return Promise.resolve("miss");
   }
   const startRev = state.rev;
+  const startScope = lookupScopeKey(state);
   const candidates = ref.sid.startsWith("agy-") ? [ref.sid] : [ref.sid, `agy-${ref.sid}`];
   const includeArchived = state.features.includes(ARCHIVES_FEATURE);
   const headers = headerManager ? { [MANAGER_HEADER]: headerManager } : undefined;
@@ -191,14 +193,17 @@ export function lookupConversationScheme(
           if (resolveConversationMatch(ref, manager).matched) return "hit";
         }
         if (unsupported) return "unsupported";
+        if (lookupScopeKey(getState()) !== startScope) return "rescope";
       }
-      if (getState().rev !== startRev) return "stale";
+      const latest = getState();
+      if (latest.rev !== startRev) return "stale";
+      if (lookupScopeKey(latest) !== startScope) return "rescope";
       if (anyError) {
         recordRecentError(key);
         return "error";
       }
       if (truncated) return "truncated";
-      recordConversationLookupMiss(ref, manager, state);
+      recordConversationLookupMiss(ref, manager, latest);
       return "miss";
     } finally {
       inFlightLookups.delete(key);
@@ -295,18 +300,21 @@ export async function resolveAndOpenConversationLink(
   }
   const afterState = getState();
   if (canExactLookup(ref, afterState)) {
-    const outcome = await lookupConversationScheme(ref, manager, "click");
-    if (!stillCurrent() || outcome === "stale") {
-      closeBlankTab(tab);
-      return;
+    for (let attempt = 0; attempt <= MAX_SCOPE_RETRIES; attempt += 1) {
+      const outcome = await lookupConversationScheme(ref, manager, "click");
+      if (!stillCurrent() || outcome === "stale") {
+        closeBlankTab(tab);
+        return;
+      }
+      next = resolveConversationMatch(ref, manager);
+      if (next.matched || outcome === "miss" || outcome === "truncated" || outcome === "unsupported") {
+        openResolvedTarget(`${BASE}${conversationTargetPath(next.target)}`, title, manager, openInTab, tab);
+        return;
+      }
+      if (outcome !== "rescope" || !canExactLookup(ref, getState())) break;
     }
-    next = resolveConversationMatch(ref, manager);
-    if (next.matched || outcome === "miss" || outcome === "truncated" || outcome === "unsupported") {
-      openResolvedTarget(`${BASE}${conversationTargetPath(next.target)}`, title, manager, openInTab, tab);
-      return;
-    }
-    closeBlankTab(tab);
     await notifyResolutionFailed(startRev, stillCurrent);
+    closeBlankTab(tab);
     return;
   }
   const ready = conversationMatchPath(ref, next, manager, afterState);
@@ -314,6 +322,6 @@ export async function resolveAndOpenConversationLink(
     openResolvedTarget(`${BASE}${ready}`, title, manager, openInTab, tab);
     return;
   }
-  closeBlankTab(tab);
   await notifyResolutionFailed(startRev, stillCurrent);
+  closeBlankTab(tab);
 }
