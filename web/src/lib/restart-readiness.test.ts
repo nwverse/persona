@@ -46,12 +46,19 @@ describe("createReadinessGate", () => {
     expect(probeStillStarting({ status: 404 })).toBe(false);
   });
 
-  it("probes the real task and session first pages, not just revision", async () => {
+  it("probes the exact first-screen list reads, including assistant tasks and the federated session query", async () => {
     const calls: string[] = [];
     const fetchMock = vi.fn(async (url: string) => {
       calls.push(url);
-      if (url.includes("/tasks?limit=1")) {
-        return new Response(JSON.stringify({ code: "tasks_contracts_unavailable" }), {
+      // Live restart test 2026-12-29: a bare limit=1 probe answered 200 while the real cross-machine session query
+      // still answered 409 and /assistant/tasks took ~10 s. Those must keep the old page.
+      if (url.includes("/sessions?") && url.includes("cross_machine_hierarchy=1")) {
+        return new Response(JSON.stringify({ code: "revision_expired" }), {
+          status: 409, headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/assistant/tasks")) {
+        return new Response(JSON.stringify({ code: "assistant_offline" }), {
           status: 503, headers: { "content-type": "application/json" },
         });
       }
@@ -61,14 +68,27 @@ describe("createReadinessGate", () => {
     expect(await listsRecovered()).toBe(false);
     expect(calls.some((u) => u.includes("/tasks/revision"))).toBe(false);
     expect(calls.some((u) => u.includes("/tasks?limit=1"))).toBe(true);
-    expect(calls.some((u) => u.includes("/sessions?limit=1"))).toBe(true);
+    expect(calls.some((u) => u.includes("cross_machine_hierarchy=1"))).toBe(true);
+    expect(calls.some((u) => u.includes("/assistant/tasks"))).toBe(true);
 
-    // both first pages answer 200: ready to reload
+    // every real first-screen read answers 200: ready to reload
     fetchMock.mockImplementation(async (url: string) => {
       calls.push(url);
       return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
     });
     expect(await listsRecovered()).toBe(true);
+    vi.unstubAllGlobals();
+  });
+
+  it("does not release while /assistant/tasks is still starting even if the other lists answer", async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes("/assistant/tasks")) {
+        return new Response("slow", { status: 503, headers: { "content-type": "application/json" } });
+      }
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await listsRecovered()).toBe(false);
     vi.unstubAllGlobals();
   });
 

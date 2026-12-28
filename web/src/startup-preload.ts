@@ -862,11 +862,12 @@ export function earlyCatalogBytes(dir: string, catalogs: [string, string][]): Pr
 // 487,580 B (+330 B ja); timers, probes and i18n stay in lazy/prefetched
 // modules. Move the ceiling to measured ja + the standard 10 B room:
 // 488,583 -> 488,788 (+205). Accounting only; the counting rule is unchanged.
-// 2026-12-28 gate fix after the live restart test (#45541): reload-reason ring
-// and the gate-module failure path add +129 B on each locale (en 487,093 /
-// ja 488,907 / zh-Hans 487,709). Ceiling moves to measured ja + 10 B room:
-// 488,788 -> 488,917 (+129).
-export const FIRST_SCREEN_BUDGET = 488_917;
+// 2026-12-29 readiness probe convergence (live test showed the bare limit=1
+// probes answering 200 before the federated session query and assistant tasks):
+// the probe module grows slightly and hash/alias normalization shifts the
+// first screen +21 B (en 487,114 / ja 488,928 / zh-Hans 487,730). Ceiling moves
+// to measured ja + 10 B room: 488,917 -> 488,938 (+21).
+export const FIRST_SCREEN_BUDGET = 488_938;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;

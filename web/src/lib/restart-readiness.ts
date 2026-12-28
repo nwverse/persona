@@ -70,14 +70,23 @@ async function probe(path: string): Promise<{ status: number; code?: string }> {
   }
 }
 
-/** Probe the exact first-page reads the held lists will need after reload: a one-row task page and a one-row session
- *  page. A revision endpoint answering 200 while the list federation is still cold (observed ~3–11 s after the new
- *  slot serves) must not release the reload (#45542 live test 2026-12-28). */
+/**
+ * Probe the exact first-screen reads the held lists will need after reload.
+ *
+ * The bare `/sessions?limit=1` and `/tasks/revision` probes answered 200 while the real federation queries were still
+ * cold: the sidebar reads sessions with cross-machine hierarchy/roots/counts, the task page reads its filtered list,
+ * and the Assistant task bar reads `/assistant/tasks` (observed ~10 s after the new slot served). Use the same
+ * aggregation flags with one row so the probe exercises the manager fan-out without pulling the full pages, and
+ * include the Assistant task bar endpoint (#45542 live test 2026-12-29).
+ */
+const READINESS_PATHS = [
+  "/tasks?limit=1",
+  "/sessions?limit=1&cross_machine_hierarchy=1&roots=1&summary=1&with_counts=1",
+  "/assistant/tasks",
+] as const;
+
 export async function listsRecovered(): Promise<boolean> {
-  const results = await Promise.allSettled([
-    probe("/tasks?limit=1"),
-    probe("/sessions?limit=1"),
-  ]);
+  const results = await Promise.allSettled(READINESS_PATHS.map((path) => probe(path)));
   return results.every((r) =>
     r.status === "fulfilled" ? !probeStillStarting(r.value) : !probeStillStarting(r.reason));
 }
