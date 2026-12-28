@@ -384,6 +384,7 @@ type recordedSend struct {
 }
 
 type backlogHub struct {
+	readPage   func(json.RawMessage) (json.RawMessage, error)
 	mu         sync.Mutex
 	sessions   []proto.Session
 	sends      []recordedSend
@@ -418,6 +419,9 @@ func (h *backlogHub) DeviceCall(_ context.Context, call assistant.DeviceCall) (j
 		}
 		return json.Marshal(map[string]any{"ok": false})
 	case assistant.DeviceSessionItems:
+		if h.readPage != nil {
+			return h.readPage(call.Params)
+		}
 		var in struct {
 			SessionID string `json:"session_id"`
 		}

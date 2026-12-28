@@ -17,6 +17,14 @@ func RelayWords(s string) string {
 	return strings.TrimSpace(compat.StripContextBlocks(s, "", true))
 }
 
+// RelayMatchWords matches approval results against the original answer without its wrapper.
+func RelayMatchWords(rendered, original string, approvalResult bool) string {
+	if approvalResult {
+		return RelayWords(original)
+	}
+	return RelayWords(rendered)
+}
+
 // RelayTranscriptPageParams starts at the latest turns and uses an exclusive sequence cursor for older items.
 func RelayTranscriptPageParams(sessionID string, beforeSeq int) map[string]any {
 	if beforeSeq == 0 {

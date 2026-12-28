@@ -485,23 +485,14 @@ func TestDirectSupervisionSendUnreadableTranscriptPreservesStateForRetry(t *test
 				return
 			}
 
-			// Look 2 still cannot read transcript.
-			advanceRelayLook(t, s, "conv2", 0)
-			drainRelayTest(t, s, conv2)
-			stopRelayTimer(s, "conv2")
-			if got := triesOf(f, tries); len(got) != 1 || s.queuedFor("conv2") != 1 {
-				t.Fatalf("retried before bounded unreadable checks completed: tries=%q queued=%d", got, s.queuedFor("conv2"))
-			}
-
-			// The third failure still does not permit a retry. Only complete misses count.
-			advanceRelayLook(t, s, "conv2", 0)
-			drainRelayTest(t, s, conv2)
-			for look := 0; look < relayLookLimit-1; look++ {
-				advanceRelayLook(t, s, "conv2", look)
+			// Two more failed reads, then two complete misses. None permits a retry.
+			for _, misses := range []int{0, 0, 0, 1} {
+				advanceRelayLook(t, s, "conv2", misses)
 				drainRelayTest(t, s, conv2)
-			}
-			if len(triesOf(f, tries)) != 1 {
-				t.Fatal("retried without three complete misses")
+				stopRelayTimer(s, "conv2")
+				if len(triesOf(f, tries)) != 1 || s.queuedFor("conv2") != 1 {
+					t.Fatal("retried or retired without three complete misses")
+				}
 			}
 			f.mu.Lock()
 			f.omitSentItems = false
