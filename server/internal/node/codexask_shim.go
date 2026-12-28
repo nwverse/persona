@@ -822,30 +822,27 @@ func (n *Node) codexType(ctx context.Context, pane, text string, shows func(draf
 		Paste:         func(s string) string { return pasteStart + s + pasteEnd },
 		InertControls: inertControls,
 		Screen:        n.codexScreen,
-		OnError: func(pane string, err error) {
-			if errors.Is(err, errTerminalFinished) {
-				n.refreshFinishedHerdrPane(pane)
-			}
-		},
-		Uncertain: uncertain,
+		OnError:       n.codexComposerError,
+		Uncertain:     uncertain,
 		PasteUnseen: func(view string) error {
 			return fmt.Errorf("粘贴进 Codex 的输入框后没看到它（%s），没有按回车：在电脑上看看输入框", view)
 		},
-		Timeout: 2 * time.Second,
-		Step:    codexStep,
+		Step: codexStep,
 	})
+}
+
+func (n *Node) codexComposerError(pane string, err error) {
+	if errors.Is(err, errTerminalFinished) {
+		n.refreshFinishedHerdrPane(pane)
+	}
 }
 
 // codexSubmitted confirms that a terminal send left the composer, not just that the host accepted Enter.
 // The confirmation loop lives in codexstart.ConfirmSubmitted.
 func (n *Node) codexSubmitted(ctx context.Context, pane string) error {
 	return codexstart.ConfirmSubmitted(ctx, pane, codexstart.ConfirmSubmittedPorts{
-		Screen: n.codexScreen,
-		OnError: func(pane string, err error) {
-			if errors.Is(err, errTerminalFinished) {
-				n.refreshFinishedHerdrPane(pane)
-			}
-		},
+		Screen:         n.codexScreen,
+		OnError:        n.codexComposerError,
 		Uncertain:      uncertain,
 		Wait:           sleepCtx,
 		ConfirmTimeout: codexConfirm,
@@ -861,17 +858,8 @@ func codexReplyText(card *codexCard, r proto.Resolution) (string, error) {
 	return codexask.ReplyText(ask, r)
 }
 
-// The caller has checked the composer. Herdr Core only supports submitting
-// a complete prompt. Never retry a possibly delivered answer with keystrokes.
 func (n *Node) submitCodexQuestionReply(ctx context.Context, pane, msg string) error {
-	if host.ParsePane(pane).Kind != host.HerdrCore {
-		return n.codexType(ctx, pane, msg, codexstart.BoxShows)
-	}
-	err := n.hostPrompt(ctx, pane, msg)
-	if refused := deliveryRefusal(err); refused != nil {
-		return refused
-	}
-	return uncertain(err)
+	return codexstart.SubmitQuestionReply(ctx, pane, msg, n.codexType, n.hostPrompt, deliveryRefusal, uncertain)
 }
 
 // codexReply answers an async question: the reply envelope Codex's own clients send, as a message.
