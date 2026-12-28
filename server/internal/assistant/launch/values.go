@@ -301,6 +301,9 @@ func EffortMax() Effort { return Effort{effort: 8} }
 // EffortUltra is ultra reasoning effort.
 func EffortUltra() Effort { return Effort{effort: 9} }
 
+// EffortPersistent keeps a Codex task running until it finishes or is stopped.
+func EffortPersistent() Effort { return Effort{effort: 10} }
+
 // ParseEffort parses a thinking effort word (case-insensitive).
 func ParseEffort(raw string) (out outcome.Of[Effort, Fail]) {
 	e, ok := parseEffortWord(raw)
@@ -321,6 +324,7 @@ type EffortVisitor interface {
 	VisitEffortXHigh()
 	VisitEffortMax()
 	VisitEffortUltra()
+	VisitEffortPersistent()
 }
 
 // Accept tells v which effort level e holds; the zero Effort is a defect.
@@ -344,6 +348,8 @@ func (e Effort) Accept(v EffortVisitor) {
 		v.VisitEffortMax()
 	case 9:
 		v.VisitEffortUltra()
+	case 10:
+		v.VisitEffortPersistent()
 	default:
 		defect.Raise("launch.Effort.Accept", "the zero Effort")
 	}
@@ -369,6 +375,8 @@ func (e Effort) word() string {
 		return "max"
 	case 9:
 		return "ultra"
+	case 10:
+		return "persistent"
 	default:
 		return ""
 	}
@@ -394,6 +402,8 @@ func parseEffortWord(raw string) (Effort, bool) {
 		return EffortMax(), true
 	case "ultra":
 		return EffortUltra(), true
+	case "persistent":
+		return EffortPersistent(), true
 	default:
 		return Effort{}, false
 	}

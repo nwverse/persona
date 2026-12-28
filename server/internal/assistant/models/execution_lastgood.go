@@ -5,7 +5,6 @@ import (
 	"errors"
 	"maps"
 	"net/http"
-	"slices"
 	"sync"
 	"time"
 
@@ -171,7 +170,7 @@ func (c *Component) LastGoodRoutes() {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		in := proto.ModelPick{Model: g.Spec.Model, Effort: g.Spec.Effort, Runtime: g.Spec.Runtime, Channel: g.Spec.Channel}
-		if !slices.Contains(pickEfforts, in.Effort) {
+		if !ValidPickEffort(in.Effort) {
 			in.Effort = "" // one a pick can't carry: the launcher's own
 		}
 		p, err := c.PickModelWithSource(ctx, id, g.Machine, in, c.host.RequestLang(r), assistantwire.ModelPickSourceLastGood)

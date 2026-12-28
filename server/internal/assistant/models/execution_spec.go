@@ -519,6 +519,12 @@ func (d ExecDecl) judgeOn(in proto.ExecutionSpec, machine, launcher string, read
 			v.Spec.Effort = suffixEffort
 		}
 	}
+	// Persistent is a distinct mode. Never clamp it to an ordinary effort or
+	// infer support from the runtime when the chosen model has no catalog.
+	if v.Spec.Effort == proto.CodexPersistentEffort && (s.Runtime != "codex" || s.Channel != proto.NativeChannel("codex") || !listed || !slices.Contains(m.Efforts, v.Spec.Effort)) {
+		v.add(proto.ReasonEffortUnsupported, "effort", i18n.Args{"model": cmp.Or(v.Spec.Model, label), "effort": v.Spec.Effort})
+		return v
+	}
 	if s.Model != "" && !listed && proto.EffectiveModelPolicy(ch.ModelPolicy, ch.Models) == proto.ModelPolicyFixed {
 		v.Spec.Model = s.Model
 		v.add(proto.ReasonModelNotOffered, "model", i18n.Args{"channel": label, "model": s.Model})

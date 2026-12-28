@@ -12,6 +12,7 @@
   "reason_channel_out_of_scope": "チャネル「{channel}」は {machine} に共有されていません。",
   "reason_bridged_experimental": "チャネル「{channel}」経由は互換ブリッジ（実験的）です。既知の問題があり得るため、既定のおすすめにはしません。",
   "reason_bridge_warning": "互換ブリッジの注意：{warning}",
+  "reason_effort_unsupported": "{model} は {effort} モードを提供していません。利用可能なモードを選んでください。",
   "reason_effort_clamped": "{model} は思考レベル {effort} に対応していないため、{clamped} で動きます。",
   "reason_effort_ignored": "「{runtime}」は思考レベルを受け付けないため、{effort} は効きません。",
   "reason_model_unlisted": "チャネル「{channel}」の一覧に {model} はありません。そのまま渡すため、使えるかは実行時まで分かりません。",

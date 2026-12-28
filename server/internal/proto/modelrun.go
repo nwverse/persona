@@ -61,10 +61,17 @@ func ModelRunEffortVocabulary(agent string) ModelRunEffortVocab {
 	return ModelRunEffortVocab{Levels: typedEffortLevels(EffortLevels), AllowAuto: true}
 }
 
+// CodexPersistentEffort is an opt-in mode advertised per model. Keep it out of
+// the ordered effort ladder, unknown-model defaults and other CLI families.
+const CodexPersistentEffort = "persistent"
+
 // ValidModelRunEffort is the node's vocabulary for a local model selection.
 // It is the retained compatibility predicate; new callers resolve the family's
 // DriverDescriptor and call its effort capability query instead.
 func ValidModelRunEffort(agent, effort string) bool {
+	if effort == CodexPersistentEffort {
+		return agent == "codex"
+	}
 	if effort == "" {
 		return true
 	}

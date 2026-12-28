@@ -89,6 +89,9 @@ func (d ExecDecl) ProjectSpec(launcher string, spec proto.ExecutionSpec, machine
 	spec = spec.Trimmed()
 	if spec.Runtime == "" && spec.Channel == "" {
 		got, ok := d.specOfLauncher(launcher, spec.Model, spec.Effort)
+		if spec.Effort == proto.CodexPersistentEffort && (!ok || got.Model == "") {
+			return projected{}, i18n.Err("assistant-models.err_effort_unsupported")
+		}
 		if !ok {
 			if spec.Model == "default" {
 				spec.Model = ""
@@ -97,6 +100,9 @@ func (d ExecDecl) ProjectSpec(launcher string, spec proto.ExecutionSpec, machine
 		}
 		if got.Model != "" {
 			v := d.judgeOn(got, machine, launcher, false)
+			if got.Effort == proto.CodexPersistentEffort && v.Blocked() {
+				return projected{}, v.Err()
+			}
 			if got.Runtime == "claude" && claudePickAlias(got.Model) != "" && len(v.Reasons) != 0 && v.Reasons[0].Code == proto.ReasonModelNotOffered {
 				return projected{}, v.Err()
 			}

@@ -12,6 +12,7 @@
   "reason_channel_out_of_scope": "渠道「{channel}」没有共享给 {machine}。",
   "reason_bridged_experimental": "通过渠道「{channel}」走的是兼容桥接（实验），可能有已知问题，不作为默认推荐。",
   "reason_bridge_warning": "兼容桥接提示：{warning}",
+  "reason_effort_unsupported": "{model} 未提供 {effort} 模式。请选择该模型支持的模式。",
   "reason_effort_clamped": "{model} 不支持思考等级 {effort}，会按 {clamped} 运行。",
   "reason_effort_ignored": "「{runtime}」不接受思考等级，{effort} 不会生效。",
   "reason_model_unlisted": "渠道「{channel}」的清单里没有 {model}，会原样透传，能否使用要到运行时才知道。",

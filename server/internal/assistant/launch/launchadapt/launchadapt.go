@@ -908,6 +908,8 @@ func (w *effortWord) VisitEffortMax() { w.s = "max" }
 
 func (w *effortWord) VisitEffortUltra() { w.s = "ultra" }
 
+func (w *effortWord) VisitEffortPersistent() { w.s = "persistent" }
+
 func readEffort(e launch.Effort) string {
 	var w effortWord
 	e.Accept(&w)

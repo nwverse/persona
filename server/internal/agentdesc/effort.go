@@ -23,6 +23,10 @@ func EffortLevelFromWire(e proto.DriverEffortLevel) EffortLevel {
 // for the per-family effort switch: the lists and the auto bit are the single
 // fact the node and control plane query.
 func (d DriverDescriptor) AcceptsEffort(effort string) bool {
+	// Per-model modes have no rank in the descriptor's fallback vocabulary.
+	if effort == proto.CodexPersistentEffort {
+		return d.Identity.Family == FamilyCodex
+	}
 	if effort == "" {
 		return true
 	}

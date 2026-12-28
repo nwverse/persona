@@ -241,6 +241,20 @@ describe("思考强度", () => {
     expect(startPicks({ agent: "codex", list: codexRich, model: "unlisted-codex", effort: "high" })).toEqual({ model: "unlisted-codex" });
   });
 
+  it("keeps a native Codex model's advertised persistent mode without adding it to fallback choices", () => {
+    const list: LauncherModels = { agent: "codex", models: [
+      { id: "long-work", name: "Long work", efforts: ["medium", "ultra", "persistent"],
+        effort_options: [{ id: "medium" }, { id: "ultra" }, { id: "persistent" }] },
+      { id: "standard", name: "Standard", efforts: ["medium", "ultra"] },
+    ] };
+    expect(effortChoices(list, "long-work")).toEqual(["medium", "ultra", "persistent"]);
+    expect(startPicks({ agent: "codex", list, model: "long-work", effort: "persistent" }))
+      .toEqual({ model: "long-work", effort: "persistent" });
+    for (const id of ["standard", "unknown"]) {
+      expect(effortChoices(list, id)).not.toContain("persistent");
+    }
+  });
+
   it("renders server-supplied effort_rule and effort_options directly without agent-specific derivation", () => {
     const cursorCatalog: LauncherModels = {
       agent: "cursor",

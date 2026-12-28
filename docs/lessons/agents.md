@@ -1,5 +1,11 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Test model-specific Codex efforts beyond discovery (#43147)
+
+A model can advertise a mode that the execution preview accepts while the typed launch parser drops it.
+Exercise the same catalog row through a saved chat pick, the launch catalog and the next turn. Keep a second
+model without that mode in the fixture to catch accidental fallback or escalation.
+
 ## A partial Cursor login line can follow a ready composer (#39457)
 
 Cursor can leave its composer text in the PTY output before drawing a login prompt. A quiet period can end after
