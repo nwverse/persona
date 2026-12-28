@@ -949,7 +949,7 @@ function PaletteView({
   useEffect(() => {
     if (open && !managing) {
       input.current?.focus({ preventScroll: true });
-      try { performance.clearMarks("persona.palette.open"); performance.mark("persona.palette.open"); } catch {}
+      try { performance.mark("persona.palette.open"); } catch {}
     }
   }, [open, managing]);
 

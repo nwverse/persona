@@ -6,7 +6,7 @@
 
 // The words of the hub's API paths (lib/error-reports.ts API_WORDS); any other segment becomes `:id`.
 export const DEV_API_WORDS = new Set(
-  (" accept accounts agents agy-profiles ai-search archive assistant attach auth auto-upgrade before bind binding blob blocked " +
+  ("accept accounts agents agy-profiles ai-search archive assistant attach auth auto-upgrade before bind binding blob blocked " +
     "board bookings botmux bots browser bulk catalog channels chats check claude-dirs close code comments computer config " +
     "connectors contributions conversations convert create current data days decisions deliverables deploy diff directions dirs " +
     "discover dismiss display-settings doc doctor documents done draft enabled engine error-reports events extensions feed file " +

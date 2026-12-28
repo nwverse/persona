@@ -185,12 +185,12 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   const isInitialLoading = !cachedList && !listError && (loading || settledScope !== requestScope);
   const markedReady = useRef(false);
   useEffect(() => {
-    try { performance.clearMarks("persona.tasks.mounted"); performance.mark("persona.tasks.mounted"); } catch {}
+    try { performance.mark("persona.tasks.mounted"); } catch {}
   }, []);
   useEffect(() => {
     if (!isInitialLoading && !markedReady.current) {
       markedReady.current = true;
-      try { performance.clearMarks("persona.tasks.ready"); performance.mark("persona.tasks.ready"); } catch {}
+      try { performance.mark("persona.tasks.ready"); } catch {}
     }
   }, [isInitialLoading]);
 

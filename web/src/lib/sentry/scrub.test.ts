@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ErrorEvent } from "@sentry/react";
 import { pathPattern, scrubText } from "../error-reports";
 import { regionOf, testidOp } from "../rum/names";
-import { FOREIGN_USER_TIMING, frameFile, scrubBreadcrumb, scrubEnvelope, scrubEvent, scrubProfile, scrubRecordingEvent, scrubReplayEvent, scrubSpan, scrubUrls, urlTemplate, type Scrubbers, type StreamedSpan } from "./scrub";
+import { FOREIGN_USER_TIMING, frameFile, scrubBreadcrumb, scrubEnvelope, scrubEvent, scrubMetric, scrubProfile, scrubRecordingEvent, scrubReplayEvent, scrubSpan, scrubUrls, urlTemplate, type Scrubbers, type SentryMetric, type StreamedSpan } from "./scrub";
 
 const s: Scrubbers = {
   pathPattern,
@@ -55,6 +55,38 @@ describe("scrubBreadcrumb", () => {
   it("names navigations by page type and scrubs any other message", () => {
     expect(scrubBreadcrumb({ category: "navigation", data: { from: "/", to: "/sessions/m/s" } }, undefined, s)?.data).toEqual({ from: "assistant", to: "session.chat" });
     expect(scrubBreadcrumb({ category: "custom", message: "mail me@example.com at https://hub.example.com/x?y=1" }, undefined, s)?.message).toBe("mail <email> at /x");
+  });
+
+  it("preserves allowlisted persona.health breadcrumb detail and drops non-allowlisted fields", () => {
+    const out = scrubBreadcrumb({
+      category: "persona.health",
+      level: "warning",
+      message: "persona.health.anr",
+      data: {
+        mechanism: "long-animation-frame",
+        reason: "decoder_failed",
+        duration_ms: 5234.6,
+        stall_ms: 1500,
+        path: "/Users/alice/secret",
+        email: "me@example.com",
+        extra: "drop-me",
+      },
+    }, undefined, s);
+    expect(out?.message).toBe("persona.health.anr");
+    expect(out?.data).toEqual({
+      mechanism: "long-animation-frame",
+      reason: "decoder_failed",
+      duration_ms: 5235,
+      stall_ms: 1500,
+    });
+    const bad = scrubBreadcrumb({
+      category: "persona.health",
+      level: "warning",
+      message: "secret message me@example.com",
+      data: { reason: "/etc/passwd", extra: "x" },
+    }, undefined, s);
+    expect(bad?.message).toBe("persona.health");
+    expect(bad?.data).toBeUndefined();
   });
 });
 
@@ -131,8 +163,12 @@ describe("scrubSpan", () => {
     expect(scrubSpan(span("https://hub.example.com/assets/Activity-D1YQdz-X.js", { "sentry.op": "resource.script" }), s).name).toBe("/assets/Activity.js");
     expect(scrubSpan(span("https://hub.example.com/assets/AgentRow-BSbxXTI-.js", { "sentry.op": "resource.script" }), s).name).toBe("/assets/AgentRow.js");
     expect(scrubSpan(span("https://hub.example.com/assets/client-rest-C54yDCMy.js", { "sentry.op": "resource.script" }), s).name).toBe("/assets/client-rest.js");
+    expect(scrubSpan(span("https://hub.example.com/assets/tool-questions-ofqaob-l.js", { "sentry.op": "resource.script" }), s).name).toBe("/assets/tool-questions.js");
     expect(scrubSpan(span("https://hub.example.com/assets/index-Ab12Cd34.css", { "sentry.op": "resource.css" }), s).name).toBe("/assets/index.css");
     expect(scrubSpan(span("https://hub.example.com/assets/vendor.js", { "sentry.op": "resource.script" }), s).name).toBe("/assets/vendor.js");
+    // Pure lowercase 8-letter English suffixes are not Vite content hashes and must stay intact
+    expect(scrubSpan(span("https://hub.example.com/assets/icon-settings.svg", { "sentry.op": "resource.img" }), s).name).toBe("/assets/icon-settings.svg");
+    expect(scrubSpan(span("https://hub.example.com/assets/logo-darkmode.png", { "sentry.op": "resource.img" }), s).name).toBe("/assets/logo-darkmode.png");
     // LoAF script source URLs keep the hash for source-map resolution
     const loaf = scrubSpan(span("Long Animation Frame", {
       "sentry.op": "ui.long-animation-frame",
@@ -274,5 +310,60 @@ describe("FOREIGN_USER_TIMING", () => {
   it("leaves out every mark and measure but the app's own", () => {
     for (const name of ["Wappalyzer: getDom", "ext:content-script", "persona", "personal.x", ""]) expect(FOREIGN_USER_TIMING.test(name)).toBe(true);
     for (const name of ["persona.inbox.rows", "persona.inbox.complete"]) expect(FOREIGN_USER_TIMING.test(name)).toBe(false);
+  });
+});
+
+
+describe("scrubMetric", () => {
+  it("drops replay_id, user fields, DOM ids and unknown attributes, templates ui.element.url, and keeps safe dimensions", () => {
+    const metric: SentryMetric = {
+      name: "ui.element.render_time",
+      type: "distribution",
+      value: 142,
+      unit: "millisecond",
+      attributes: {
+        "sentry.release": "persona-web@abc12345",
+        "sentry.environment": "production",
+        "sentry.origin": "auto.ui.browser.element_timing",
+        "sentry.replay_id": "replay-secret-123",
+        "user.id": "user-42",
+        "user.email": "me@example.com",
+        "ui.element.identifier": "persona-overview-headline",
+        "ui.element.paint_type": "text-paint",
+        "ui.element.type": "h1",
+        "ui.element.id": "chat-row-secret-id",
+        "ui.element.url": "https://hub.example.com/assets/hero-P3jYeJwi.png?token=secret",
+        "ui.element.width": 320,
+        "ui.element.height": 180,
+        "mechanism": "long-animation-frame",
+        "reason": "decoder_failed",
+        "persona.view": "overview",
+        "persona.bad": "/Users/alice/secret",
+        "duration_ms": 5123,
+        "custom_secret": "drop-me",
+      },
+    };
+    const out = scrubMetric(metric, s);
+    expect(out?.attributes).toEqual({
+      "sentry.release": "persona-web@abc12345",
+      "sentry.environment": "production",
+      "sentry.origin": "auto.ui.browser.element_timing",
+      "ui.element.identifier": "persona-overview-headline",
+      "ui.element.paint_type": "text-paint",
+      "ui.element.type": "h1",
+      "ui.element.url": "/assets/hero.png",
+      "ui.element.width": 320,
+      "ui.element.height": 180,
+      "mechanism": "long-animation-frame",
+      "reason": "decoder_failed",
+      "persona.view": "overview",
+    });
+    const foreign = scrubMetric({
+      name: "ui.element.load_time",
+      type: "distribution",
+      value: 55,
+      attributes: { "ui.element.url": "https://other.example.org/private/avatar.png" },
+    }, s);
+    expect(foreign?.attributes).toEqual({ "ui.element.url": "other" });
   });
 });

@@ -391,9 +391,7 @@ export function startRum(deps: RumDeps): () => void {
 
   function markChatSwitch(step: "start" | "ready") {
     try {
-      const name = `persona.chat.switch.${step}`;
-      performance.clearMarks(name);
-      performance.mark(name);
+      performance.mark(`persona.chat.switch.${step}`);
     } catch {
       // timing marks must never break RUM
     }

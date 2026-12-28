@@ -55,7 +55,7 @@ export function OfficeView({ mid, cwd, file, onDownload }: ModuleFilePreviewProp
   const state = scopedState.key === loadKey ? scopedState.value : loadingState();
 
   useEffect(() => {
-    try { performance.clearMarks("persona.office.start"); performance.mark("persona.office.start"); } catch {}
+    try { performance.mark("persona.office.start"); } catch {}
     const ac = new AbortController();
     const requestOwner = owner;
     const isCurrent = () => !ac.signal.aborted && credentialOwner() === requestOwner;
@@ -112,7 +112,7 @@ export function OfficeView({ mid, cwd, file, onDownload }: ModuleFilePreviewProp
 
   useEffect(() => {
     if (state.kind === "preview" || state.kind === "rendered" || state.kind === "pdf") {
-      try { performance.clearMarks("persona.office.ready"); performance.mark("persona.office.ready"); } catch {}
+      try { performance.mark("persona.office.ready"); } catch {}
     }
   }, [state.kind, loadKey]);
 

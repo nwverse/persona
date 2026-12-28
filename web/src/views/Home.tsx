@@ -66,9 +66,7 @@ const DecisionRevalidationGroup = lazyPage(() => import("./OverviewNeedsYouDecis
 
 function markOverview(step: "mounted" | "ready") {
   try {
-    const name = `persona.overview.${step}`;
-    performance.clearMarks(name);
-    performance.mark(name);
+    performance.mark(`persona.overview.${step}`);
   } catch {
     // timing marks must never break rendering
   }
@@ -336,6 +334,7 @@ function Headline({ link, greeting, date, done, meetings, follow, failed, needs,
   ].filter((x) => x !== false);
   return (
     <OverviewHeadlineAtom
+      elementTiming="persona-overview-headline"
       eyebrow={<>{greeting} · {formatDate(date, { month: "long", day: "numeric", weekday: "long" })}</>}
       headline={
         parts.length

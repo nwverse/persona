@@ -77,7 +77,7 @@ export function ListPane({
   useEffect(() => {
     if (list && !markedReady.current) {
       markedReady.current = true;
-      try { performance.clearMarks("persona.kb.ready"); performance.mark("persona.kb.ready"); } catch {}
+      try { performance.mark("persona.kb.ready"); } catch {}
     }
   }, [list]);
   const [error, setError] = useState("");

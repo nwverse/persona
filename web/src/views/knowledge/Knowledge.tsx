@@ -22,7 +22,7 @@ export function Knowledge({ kind, id, onToggleSidebar }: { kind?: string; id?: s
   // The list keeps its kind while an entry of another kind is open (a related person from a project).
   const [listKind, setListKind] = useState(() => kindOf(kind));
   useEffect(() => {
-    try { performance.clearMarks("persona.kb.mounted"); performance.mark("persona.kb.mounted"); } catch {}
+    try { performance.mark("persona.kb.mounted"); } catch {}
   }, []);
   useEffect(() => {
     if (!id) setListKind(kindOf(kind));

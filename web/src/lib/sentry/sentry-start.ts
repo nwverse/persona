@@ -55,7 +55,8 @@ import { entryBuild, pageType, regionOf, testidOp } from "../rum/names";
 import { pageLife } from "../rum/page-life";
 import { newTraceId } from "../rum/trace";
 import { awayAttributes, connectionAttributes, loadAttributes, ResourceSizes, responseHeaderAttributes } from "./net";
-import { FOREIGN_USER_TIMING, REQUEST_HEADERS, RESPONSE_HEADERS, scrubBreadcrumb, scrubEnvelope, scrubEvent, scrubSpan, type Scrubbers } from "./scrub";
+import { FOREIGN_USER_TIMING, HEALTH_MARK_PREFIX, REQUEST_HEADERS, RESPONSE_HEADERS, safeHealthDetail, safeHealthEnum, scrubBreadcrumb, scrubEnvelope, scrubEvent, scrubMetric, scrubSpan, type Scrubbers } from "./scrub";
+export { HEALTH_MARK_PREFIX, safeHealthDetail };
 
 export const SDK_FEATURE = "telemetry_sdk";
 /** The forwarding route, under the API (api() adds /api/v1). */
@@ -131,6 +132,7 @@ export function backgroundTraceRollover(opts?: {
   const now = opts?.now ?? (() => Date.now());
   const traceId = opts?.traceId ?? newTraceId;
   const sampleRand = opts?.sampleRand ?? Math.random;
+  let activeRouteTraceId: string | null = null;
   let sealedTraceId: string | null = null;
   let bucket: { id: string; startedAt: number; spans: number; sampleRand: number } | null = null;
 
@@ -138,13 +140,31 @@ export function backgroundTraceRollover(opts?: {
     name: "PersonaBackgroundTraceRollover",
     setup(client: NonNullable<ReturnType<typeof getClient>>) {
       const clearRoute = () => {
+        activeRouteTraceId = null;
         sealedTraceId = null;
         bucket = null;
       };
       client.on("startPageLoadSpan", clearRoute);
-      client.on("startNavigationSpan", clearRoute);
+      client.on("startNavigationSpan", (_startOpts, navOpts) => {
+        if (navOpts?.isRedirect) return;
+        clearRoute();
+      });
+      client.on("spanStart", (span) => {
+        const j = spanToJSON(span);
+        const op = j.attributes?.["sentry.op"];
+        if ((op === "pageload" || op === "navigation") && getRootSpan(span) === span) {
+          activeRouteTraceId = j.trace_id || null;
+          sealedTraceId = null;
+          bucket = null;
+        }
+      });
       client.on("beforeIdleSpanEnd", (span) => {
-        sealedTraceId = spanToJSON(span).trace_id || null;
+        const j = spanToJSON(span);
+        const op = j.attributes?.["sentry.op"];
+        if (op !== "pageload" && op !== "navigation") return;
+        if (!j.trace_id || j.trace_id !== activeRouteTraceId) return;
+        sealedTraceId = j.trace_id;
+        activeRouteTraceId = null;
         bucket = null;
       });
       client.on("prepareSpanScope", ({ scope, parentSpan }) => {
@@ -163,51 +183,62 @@ export function backgroundTraceRollover(opts?: {
   };
 }
 
-/** Prefix for runtime health anomaly marks bridged from local monitors (freeze-watch, worker, avatar, screen-share). */
-export const HEALTH_MARK_PREFIX = "persona.health.";
-const HEALTH_TOKEN = /^[a-z0-9_-]{1,32}$/i;
-const HEALTH_STRING_KEYS = new Set(["mechanism", "reason"]);
-const HEALTH_NUMBER_KEYS = new Set(["duration_ms", "stall_ms"]);
+/** Monotonic watermark of the highest `PerformanceMark.startTime` already bridged on this page, preventing duplicate
+ *  re-emission of buffered historical health marks if `telemetry_sdk` is toggled off and on again within one tab. */
+let lastHealthMarkAt = -1;
 
-/** Strict allowlist filter for `performance.mark("persona.health.*", { detail })` payloads: no paths, IDs, or free text. */
-export function safeHealthDetail(raw: unknown): Record<string, string | number> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const out: Record<string, string | number> = {};
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (HEALTH_STRING_KEYS.has(k) && typeof v === "string" && HEALTH_TOKEN.test(v)) out[k] = v;
-    else if (HEALTH_NUMBER_KEYS.has(k) && typeof v === "number" && Number.isFinite(v)) out[k] = Math.round(v);
-  }
-  return out;
+/** Test hook to reset the module-level health mark watermark between test cases. */
+export function resetHealthWatermarkForTest(): void {
+  lastHealthMarkAt = -1;
 }
 
 /**
  * Observes `performance.mark("persona.health.*")` entries (including buffered ones emitted before this chunk loaded)
- * and bridges them to Luxray as breadcrumbs + trace_metric counters. Zero coupling from monitor modules back to Sentry.
+ * and bridges them to Luxray as breadcrumbs + low-cardinality counter/distribution metrics. Zero coupling from monitor
+ * modules back to Sentry.
  */
 export function watchHealthMarks(opts?: {
   Observer?: typeof PerformanceObserver;
   onBreadcrumb?: (crumb: { category: string; message: string; level: SeverityLevel; data: Record<string, string | number> }) => void;
-  onMetric?: (name: string, attributes: Record<string, string | number>) => void;
+  onMetric?: (name: string, attributes: Record<string, string>) => void;
+  onDistribution?: (name: string, value: number, attributes: Record<string, string>) => void;
 }): () => void {
   const Obs = opts?.Observer ?? (typeof PerformanceObserver === "function" ? PerformanceObserver : undefined);
   if (!Obs) return () => {};
   const onBreadcrumb = opts?.onBreadcrumb ?? ((crumb) => addBreadcrumb(crumb));
   const onMetric = opts?.onMetric ?? ((name, attributes) => metrics.count(name, 1, { attributes }));
+  const onDistribution = opts?.onDistribution ?? ((name, value, attributes) => metrics.distribution(name, value, { unit: "millisecond", attributes }));
+  // Entries at or before `floor` were already bridged by a prior SDK run on this page.
+  const floor = lastHealthMarkAt;
   let observer: PerformanceObserver | null = null;
   try {
     observer = new Obs((list) => {
       for (const entry of list.getEntries()) {
         if (!entry.name.startsWith(HEALTH_MARK_PREFIX)) continue;
+        const at = typeof entry.startTime === "number" && Number.isFinite(entry.startTime) ? entry.startTime : -1;
+        if (at >= 0 && at <= floor) continue;
+        if (at > lastHealthMarkAt) lastHealthMarkAt = at;
         const data = safeHealthDetail((entry as PerformanceMark).detail);
+        const enumAttrs = safeHealthEnum(data);
         try {
           onBreadcrumb({ category: "persona.health", message: entry.name, level: "warning", data });
         } catch {
           // health telemetry must never throw
         }
         try {
-          onMetric(entry.name, data);
+          onMetric(entry.name, enumAttrs);
         } catch {
           // health telemetry must never throw
+        }
+        for (const key of ["duration_ms", "stall_ms"] as const) {
+          const val = data[key];
+          if (typeof val === "number") {
+            try {
+              onDistribution(`${entry.name}.${key}`, val, enumAttrs);
+            } catch {
+              // health telemetry must never throw
+            }
+          }
         }
       }
     });
@@ -397,6 +428,7 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
       maxBreadcrumbs: 50,
       beforeBreadcrumb: (crumb, hint) => scrubBreadcrumb(crumb, hint, scrubbers),
       beforeSend: (event) => scrubEvent(event, scrubbers),
+      beforeSendMetric: (metric) => scrubMetric(metric, scrubbers),
       beforeSendSpan: (span) => {
         sizes.fill(span.attributes as Record<string, unknown>, span.start_timestamp, location.origin);
         // whether the page loaded visible, and when it was first shown (net.ts loadAttributes)

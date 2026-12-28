@@ -302,17 +302,14 @@ export class ScreenVideoLink {
     this.opened = null;
     this.show(false);
     if (this.closed || !this.wanted || !this.ready) return;
-    this.say(why === "busy" ? "busy" : "lost"); // busy: tried again as a lost stream is, and video comes once one leaves
     if (why === "undecodable" && !this.everShown) {
       this.decoderFailed = true; // no picture ever decoded here: not tried again on this page
-      try {
-        performance.mark("persona.health.vnc_fallback", { detail: { reason: "decoder_failed" } });
-      } catch {
-        try { performance.mark("persona.health.vnc_fallback"); } catch {}
-      }
+      this.markFallback("decoder_failed");
+      this.say("lost", false);
       this.onChange();
       return;
     }
+    this.say(why === "busy" ? "busy" : "lost"); // busy: tried again as a lost stream is, and video comes once one leaves
     const wait = this.wait;
     this.wait = Math.min(this.wait * 2, this.opts.longestWaitMs ?? LONGEST_WAIT_MS);
     this.retryAt = this.now() + wait;
@@ -329,16 +326,18 @@ export class ScreenVideoLink {
     this.retryAt = null;
   }
 
-  private say(f: Fallback | null) {
+  private markFallback(reason: string) {
+    try {
+      performance.mark("persona.health.vnc_fallback", { detail: { reason } });
+    } catch {
+      try { performance.mark("persona.health.vnc_fallback"); } catch {}
+    }
+  }
+
+  private say(f: Fallback | null, mark = true) {
     if (f === this.fallback) return;
     this.fallback = f;
-    if (f !== null) {
-      try {
-        performance.mark("persona.health.vnc_fallback", { detail: { reason: f } });
-      } catch {
-        try { performance.mark("persona.health.vnc_fallback"); } catch {}
-      }
-    }
+    if (f !== null && mark) this.markFallback(f);
     this.onFallback(f);
     this.onChange();
   }

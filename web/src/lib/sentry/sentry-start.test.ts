@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { close, createTransport, getClient, getCurrentScope, init, spanStreamingIntegration, startInactiveSpan } from "@sentry/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { backgroundTraceRollover, safeHealthDetail, spanStreaming, watchHealthMarks } from "./sentry-start";
+import { backgroundTraceRollover, resetHealthWatermarkForTest, safeHealthDetail, spanStreaming, watchHealthMarks } from "./sentry-start";
 
 /** The span envelopes the SDK sends for three requests made outside a page load, each its own segment of one trace. */
 async function spanEnvelopes(integration: ReturnType<typeof spanStreamingIntegration>, hide = false): Promise<string[]> {
@@ -124,13 +124,31 @@ describe("backgroundTraceRollover", () => {
     bg4.end();
     expect(bg4.spanContext().traceId).toBe("0".repeat(31) + "3");
 
-    // Navigation clears sealed trace so navigation span keeps its own fresh trace
+    // Non-route idle span ending does not overwrite sealed trace
+    const otherIdle = startInactiveSpan({ name: "custom", op: "ui.action" });
+    client.emit("beforeIdleSpanEnd", otherIdle);
+    otherIdle.end();
+
+    // Navigation interrupts active route: cancelling an older route span via beforeIdleSpanEnd must not seal the new nav
     const navTrace = "b".repeat(32);
     client.emit("startNavigationSpan", { name: "tasks" });
+    client.emit("beforeIdleSpanEnd", pageload);
     getCurrentScope().setPropagationContext({ traceId: navTrace, sampleRand: 0.1 });
     const nav = startInactiveSpan({ name: "tasks", op: "navigation" });
+    const duringNav = startInactiveSpan({ name: "GET /api/v1/tasks", op: "http.client" });
+    duringNav.end();
+    expect(duringNav.spanContext().traceId).toBe(navTrace);
+
+    // Redirect navigation does not clear activeRouteTraceId
+    client.emit("startNavigationSpan", { name: "tasks-redirect" }, { isRedirect: true });
+    client.emit("beforeIdleSpanEnd", nav);
     nav.end();
-    expect(nav.spanContext().traceId).toBe(navTrace);
+    getCurrentScope().setPropagationContext({ traceId: navTrace, sampleRand: 0.1 });
+
+    // Standalone request after nav ends rotates to a new background bucket
+    const afterNav = startInactiveSpan({ name: "GET /api/v1/tasks/revision", op: "http.client" });
+    afterNav.end();
+    expect(afterNav.spanContext().traceId).toBe("0".repeat(31) + "4");
 
     await vi.advanceTimersByTimeAsync(6000);
     expect(sent.some((body) => body.includes('"type":"span"'))).toBe(true);
@@ -138,6 +156,9 @@ describe("backgroundTraceRollover", () => {
 });
 
 describe("health mark bridge", () => {
+  beforeEach(() => resetHealthWatermarkForTest());
+  afterEach(() => resetHealthWatermarkForTest());
+
   it("allows only safe structured health detail fields and rejects paths or PII", () => {
     expect(safeHealthDetail({
       mechanism: "long-animation-frame",
@@ -157,41 +178,72 @@ describe("health mark bridge", () => {
     expect(safeHealthDetail(null)).toEqual({});
   });
 
-  it("bridges persona.health.* marks to breadcrumbs and metrics and ignores other marks", () => {
+  it("bridges persona.health.* marks with low-cardinality counter tags, distribution metrics, and monotonic watermark", () => {
     let cb: ((list: PerformanceObserverEntryList) => void) | null = null;
-    let disconnected = false;
+    let disconnected = 0;
     class FakeObserver {
       constructor(fn: (list: PerformanceObserverEntryList) => void) {
         cb = fn;
       }
       observe() {}
       disconnect() {
-        disconnected = true;
+        disconnected += 1;
       }
     }
     const crumbs: Array<{ category: string; message: string; level: string; data: Record<string, string | number> }> = [];
-    const counts: Array<{ name: string; attributes: Record<string, string | number> }> = [];
-    const stop = watchHealthMarks({
+    const counts: Array<{ name: string; attributes: Record<string, string> }> = [];
+    const dists: Array<{ name: string; value: number; attributes: Record<string, string> }> = [];
+    const stop1 = watchHealthMarks({
       Observer: FakeObserver as unknown as typeof PerformanceObserver,
       onBreadcrumb: (c) => crumbs.push(c),
       onMetric: (name, attributes) => counts.push({ name, attributes }),
+      onDistribution: (name, value, attributes) => dists.push({ name, value, attributes }),
     });
-    cb!({
-      getEntries: () => [
-        { name: "persona.inbox.ready", entryType: "mark", startTime: 10, duration: 0, detail: null },
-        { name: "persona.health.anr", entryType: "mark", startTime: 20, duration: 0, detail: { mechanism: "longtask", duration_ms: 6120, secret: "drop" } },
-        { name: "persona.health.vnc_fallback", entryType: "mark", startTime: 30, duration: 0, detail: { reason: "lost" } },
-      ],
-    } as unknown as PerformanceObserverEntryList);
+    const historicalEntries = [
+      { name: "persona.inbox.ready", entryType: "mark", startTime: 10, duration: 0, detail: null },
+      { name: "persona.health.anr", entryType: "mark", startTime: 20, duration: 0, detail: { mechanism: "longtask", duration_ms: 6120, secret: "drop" } },
+      { name: "persona.health.vnc_fallback", entryType: "mark", startTime: 30, duration: 0, detail: { reason: "lost" } },
+    ];
+    cb!({ getEntries: () => historicalEntries } as unknown as PerformanceObserverEntryList);
     expect(crumbs).toEqual([
       { category: "persona.health", message: "persona.health.anr", level: "warning", data: { mechanism: "longtask", duration_ms: 6120 } },
       { category: "persona.health", message: "persona.health.vnc_fallback", level: "warning", data: { reason: "lost" } },
     ]);
+    // Counters carry only low-cardinality enum dimensions; numeric durations go to distribution metrics
     expect(counts).toEqual([
-      { name: "persona.health.anr", attributes: { mechanism: "longtask", duration_ms: 6120 } },
+      { name: "persona.health.anr", attributes: { mechanism: "longtask" } },
       { name: "persona.health.vnc_fallback", attributes: { reason: "lost" } },
     ]);
-    stop();
-    expect(disconnected).toBe(true);
+    expect(dists).toEqual([
+      { name: "persona.health.anr.duration_ms", value: 6120, attributes: { mechanism: "longtask" } },
+    ]);
+    stop1();
+    expect(disconnected).toBe(1);
+
+    // Restarting telemetry_sdk replays buffered entries; monotonic watermark skips <= 30 and emits only > 30
+    const stop2 = watchHealthMarks({
+      Observer: FakeObserver as unknown as typeof PerformanceObserver,
+      onBreadcrumb: (c) => crumbs.push(c),
+      onMetric: (name, attributes) => counts.push({ name, attributes }),
+      onDistribution: (name, value, attributes) => dists.push({ name, value, attributes }),
+    });
+    cb!({
+      getEntries: () => [
+        ...historicalEntries,
+        { name: "persona.health.avatar_stall", entryType: "mark", startTime: 45, duration: 0, detail: { stall_ms: 1500 } },
+      ],
+    } as unknown as PerformanceObserverEntryList);
+    expect(crumbs).toHaveLength(3);
+    expect(counts).toEqual([
+      { name: "persona.health.anr", attributes: { mechanism: "longtask" } },
+      { name: "persona.health.vnc_fallback", attributes: { reason: "lost" } },
+      { name: "persona.health.avatar_stall", attributes: {} },
+    ]);
+    expect(dists).toEqual([
+      { name: "persona.health.anr.duration_ms", value: 6120, attributes: { mechanism: "longtask" } },
+      { name: "persona.health.avatar_stall.stall_ms", value: 1500, attributes: {} },
+    ]);
+    stop2();
+    expect(disconnected).toBe(2);
   });
 });
