@@ -216,7 +216,7 @@ func TestAgentsReadFoldedIncrementally(t *testing.T) {
 	}
 	lines := dayLines(t, s, "agents/m1/s1", "2026-11-03")
 	text := strings.Join(lines, "\n")
-	for _, want := range []string{"我: build project-x", "工作: 2 次工具调用，报错数未知", "Agent: fixed", "卡片: 问「which port?」", "我: 选了：9090", "改了 project-x/a.go", "[seq 2-5]"} {
+	for _, want := range []string{SpeakerUnverified + ": build project-x", "工作: 2 次工具调用，报错数未知", "Agent: fixed", "卡片: 问「which port?」", "我: 选了：9090", "改了 project-x/a.go", "[seq 2-5]"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("day 3 lacks %q:\n%s", want, text)
 		}
