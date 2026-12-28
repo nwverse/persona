@@ -42,6 +42,7 @@ func TestStartNodeSpanInEmitsRelayedReadRPCSpans(t *testing.T) {
 	if run == nil {
 		t.Fatal("node relay telemetry did not start")
 	}
+	t.Cleanup(run.Stop)
 	if _, err := telemetry.TakeRelayed(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -107,6 +108,7 @@ func TestBeginNodeSendEmitsRelayedRuntimeAndTerminalSpans(t *testing.T) {
 	if run == nil {
 		t.Fatal("node relay telemetry did not start")
 	}
+	t.Cleanup(run.Stop)
 	if _, err := telemetry.TakeRelayed(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
