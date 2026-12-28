@@ -631,4 +631,80 @@ class HealthEntryRouteAndOffStateScreenTest {
         rule.onAllNodesWithTag("health-extension-home-card").assertCountEquals(0)
         rule.onAllNodesWithTag("health-readonly-banner").assertCountEquals(0)
     }
+
+    @Test fun pendingExportDatasetSurvivesRecreationAndExportsChosenDataset() {
+        // The SAF CreateDocument picker can survive an Activity recreation while the user chooses a
+        // destination. The pending dataset must be saved state; after restoration the result callback
+        // must export the dataset the user actually picked (Strength), not the controller's reset
+        // default (Intake).
+        val api = FakeHistoryApi()
+        val outFile = java.io.File.createTempFile("health-history-export-restore-", ".ndjson").apply { deleteOnExit() }
+        var pendingRequestCode: Int? = null
+        var launchedName: String? = null
+        val registry = object : androidx.activity.result.ActivityResultRegistry() {
+            override fun <I, O> onLaunch(
+                requestCode: Int,
+                contract: androidx.activity.result.contract.ActivityResultContract<I, O>,
+                input: I,
+                options: androidx.core.app.ActivityOptionsCompat?,
+            ) {
+                pendingRequestCode = requestCode
+                launchedName = input as? String
+            }
+        }
+        val owner = object : androidx.activity.result.ActivityResultRegistryOwner {
+            override val activityResultRegistry = registry
+        }
+        val restorationTester = androidx.compose.ui.test.junit4.StateRestorationTester(rule)
+
+        restorationTester.setContent {
+            PersonaTheme(reduceMotion = true) {
+                CompositionLocalProvider(androidx.activity.compose.LocalActivityResultRegistryOwner provides owner) {
+                    val bindings = rememberHealthReadOnlyHistoryBindings(
+                        api = api,
+                        hubScope = "hub-restore",
+                        defaultManager = "assistant",
+                    )
+                    androidx.compose.foundation.lazy.LazyColumn {
+                        if (bindings != null) healthReadOnlyHistoryItems(bindings)
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.waitUntil(5_000) {
+            rule.onAllNodesWithText("Morning glass").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // Choose Strength so the pending export dataset differs from the controller default Intake.
+        rule.onNodeWithText("Strength").performClick()
+        rule.waitUntil(5_000) {
+            rule.onAllNodesWithText("Bench Press").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // Open the SAF picker; the result has not returned yet.
+        rule.onNodeWithTag("health-records-export").performClick()
+        rule.waitForIdle()
+        val requestCode = requireNotNull(pendingRequestCode)
+        assertTrue("export file name should target strength", launchedName.orEmpty().contains("strength"))
+
+        // Emulate Activity recreation while the picker is open: wipes plain remember state
+        // (including the old pendingExportDataset) but retains rememberSaveable state.
+        restorationTester.emulateSavedInstanceStateRestore()
+        rule.waitForIdle()
+        rule.waitUntil(5_000) {
+            rule.onAllNodesWithText("Morning glass").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // User confirms the destination after recreation.
+        rule.runOnUiThread {
+            registry.dispatchResult(requestCode, android.net.Uri.fromFile(outFile))
+        }
+
+        rule.waitUntil(5_000) { api.exportQueries.isNotEmpty() }
+        val (exportedDataset, _) = api.exportQueries.single()
+        assertEquals(HealthHistoryDataset.Strength, exportedDataset)
+        val written = outFile.readText(Charsets.UTF_8)
+        assertTrue("exported document must contain the strength dataset payload", written.contains("\"dataset\":\"strength\""))
+    }
 }
