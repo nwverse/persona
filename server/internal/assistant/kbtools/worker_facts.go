@@ -56,15 +56,18 @@ func (c *Component) WorkerSearch(store any, authorize func(context.Context) (str
 			return nil, "", false
 		}
 		var ids []proto.AssistantEntryID
+		var counts workerRecallCounts
 		defer func() {
-			logf("worker memory at=%s task=%q ids=%q elapsed=%s", start.UTC().Format(time.RFC3339Nano), task, ids, time.Since(start))
+			logf("worker memory at=%s task=%q ids=%q elapsed=%s merged=%d screened=%d project_denied=%d verified=%d relevant=%d ranked=%d",
+				start.UTC().Format(time.RFC3339Nano), task, ids, time.Since(start),
+				counts.merged, counts.screened, counts.projectDenied, counts.verified, counts.relevant, counts.ranked)
 		}()
 		source, versioned := c.memorySource.(interface{ MemorySourcesGeneration() uint64 })
 		var generation uint64
 		if versioned {
 			generation = source.MemorySourcesGeneration()
 		}
-		entries, ok := c.sharedFacts(ctx, e, strings.TrimSpace(query), project)
+		entries, ok := c.readSharedFacts(ctx, e, strings.TrimSpace(query), project, &counts)
 		if !ok {
 			return nil, "unavailable", false
 		}
@@ -134,21 +137,33 @@ func (checks projectChecks) verify(e *kb.Engine, ref, text string) (time.Time, b
 	return checks[id](text)
 }
 
-func (checks projectChecks) worker(e *kb.Engine, entry memoryapp.Entry, project string) (memoryapp.Entry, bool) {
+func (checks projectChecks) worker(e *kb.Engine, entry memoryapp.Entry, project string, counts *workerRecallCounts) (memoryapp.Entry, bool) {
 	text := entry.Assistant("").Text
 	ok := entry.AllSources(func(ref string) bool {
 		if !workerSource(e, ref, project) {
 			return false
 		}
 		stamp, valid := checks.verify(e, ref, text)
+		if !valid && counts != nil {
+			counts.projectDenied++
+		}
 		entry = entry.AtObservation(stamp)
 		return valid
 	})
 	return entry, ok
 }
 
+// Only aggregate counts reach the journal. Never log queries or rejected text.
+type workerRecallCounts struct {
+	merged, screened, projectDenied, verified, relevant, ranked int
+}
+
 // Search and handoff use the same authenticated project and live source checks.
 func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, project string) ([]memoryapp.Entry, bool) {
+	return c.readSharedFacts(ctx, e, query, project, &workerRecallCounts{})
+}
+
+func (c *Component) readSharedFacts(ctx context.Context, e *kb.Engine, query, project string, counts *workerRecallCounts) ([]memoryapp.Entry, bool) {
 	reader, ok := c.memorySource.(memorySearchReader)
 	if !ok || !reader.PrimaryMemoryConfigured() {
 		return nil, false
@@ -164,19 +179,25 @@ func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, projec
 	scene := memoryapp.NewScene("", "", params.Projects, "").ForTask()
 	checks := projectChecks{}
 	var allowed []memoryapp.Entry
+	counts.merged = len(merged.Entries())
 	for _, entry := range merged.Entries() {
 		if !scene.Includes(entry) {
 			continue
 		}
 		text := entry.Assistant("").Text
 		if entry.WorkerFact(project) && !credentialText(text) && !privateFactText(text) && !kb.AutomatedStatus(text) {
-			if checked, ok := checks.worker(e, entry, project); ok {
+			counts.screened++
+			if checked, ok := checks.worker(e, entry, project, counts); ok {
 				allowed = append(allowed, checked)
 			}
 		}
 	}
+	counts.verified = len(allowed)
 	allowed = memoryapp.ProjectWorkerCandidates(query, allowed)
-	return memoryapp.RankedWorkerFacts(query, allowed), ctx.Err() == nil
+	counts.relevant = len(allowed)
+	ranked := memoryapp.RankedWorkerFacts(query, allowed)
+	counts.ranked = len(ranked)
+	return ranked, ctx.Err() == nil
 }
 
 func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, entries []memoryapp.Entry, project string) ([]assistantwire.KBAgentMatch, string, bool) {
@@ -192,7 +213,7 @@ func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, entries []mem
 		}
 		text := memoryapp.FactLine(entry.Assistant("").Text)
 		key := normalizeSearchText(text)
-		if _, ok := checks.worker(e, entry, project); seen[key] || !ok {
+		if _, ok := checks.worker(e, entry, project, nil); seen[key] || !ok {
 			continue
 		}
 		row := assistantwire.KBAgentMatch{Kind: "memory", ID: proto.AssistantEntryID(entry.ID()), Text: text, Note: note}
@@ -260,7 +281,7 @@ func (c *Component) PrepareHandoff(ctx context.Context, query, project, lang str
 		}
 		checks := projectChecks{}
 		for _, fact := range selectedFacts {
-			if _, ok := checks.worker(e, fact, project); !ok {
+			if _, ok := checks.worker(e, fact, project, nil); !ok {
 				return false
 			}
 		}
