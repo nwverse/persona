@@ -564,9 +564,6 @@ func (a *app) recallInputVersion(st *store.State, in RecallProjectionInputs, sta
 		stancesLen: len(in.Stances), stancesGen: stancesGen,
 		tombstonesHash: tombstonesDigest(in.Tombstones),
 	}
-	if len(in.Stances) > 0 {
-		key.stancesPtr = &in.Stances[0]
-	}
 	a.memCacheMu.Lock()
 	if key != a.recallInputKey {
 		a.recallInputSeq++
