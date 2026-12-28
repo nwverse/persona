@@ -347,26 +347,40 @@ export class InboxDraftStore {
       this.pendingEdit = edit;
       this.latest = raw;
       return this.ordered(async (): Promise<void> => {
+        let branched = false;
+        let sawConflict = false;
+        let resolvedExpected: string | undefined = undefined;
+        let branchedSnapshot = raw;
         try {
           if (!this.valid()) throw new Error('request_updated');
           const rebasedFromConflict = epoch !== this.conflictEpoch;
+          if (rebasedFromConflict) sawConflict = true;
           if (this.saved === undefined) {
             this.saved = await this.readLease();
             if (!this.valid()) throw new Error('request_updated');
           }
           let expected = this.saved;
+          resolvedExpected = expected;
           // An external writer or preceding non-edit reload may have advanced the
           // baseline while this user edit waited in the queue. Preserve both branches.
           let next = rebasedFromConflict || (expected.includes('"reply_variants"') && replyVersions(expected).size > 1) ?
             edit.branch(expected) : raw;
+          if (next !== raw) {
+            branched = true;
+            branchedSnapshot = next;
+          }
           for (let attempt = 0; ; attempt++) {
             try {
               await this.write(expected, next);
               break;
             } catch (failure) {
               if ((failure as Error).message !== 'request_updated' || !this.valid() || attempt >= 2) throw failure as Error;
+              sawConflict = true;
               expected = await this.readLease();
+              resolvedExpected = expected;
               next = edit.branch(expected);
+              branched = true;
+              branchedSnapshot = next;
             }
           }
           this.saved = next;
@@ -378,6 +392,20 @@ export class InboxDraftStore {
             this.publishConflict();
           }
         } catch (failure) {
+          const conflict = (failure as Error).message === 'request_updated';
+          // On a failed rebase (or missing baseline), never leave an unbranched
+          // latest paired with a plain external saved baseline: force future edits
+          // and reopens to keep both the external draft and this local branch.
+          if (branched || sawConflict || resolvedExpected === undefined || conflict) {
+            this.conflictEpoch++;
+            if (conflict || (sawConflict && !branched)) this.saved = undefined;
+            else if (resolvedExpected !== undefined) this.saved = resolvedExpected;
+            if (branched && this.latest === raw) {
+              this.latest = branchedSnapshot;
+              this.edits.edit();
+              this.publishConflict();
+            }
+          }
           this.unsaved = this.valid();
           throw failure as Error;
         } finally {
@@ -391,6 +419,7 @@ export class InboxDraftStore {
         throw new Error('request_updated');
       });
     }
+    const writeRevision = this.edits.capture();
     if (this.pendingEdits === 0) this.latest = raw;
     return this.ordered(async (): Promise<void> => {
       try {
@@ -406,7 +435,11 @@ export class InboxDraftStore {
         }
         await this.write(expected, raw);
         this.saved = raw;
-        if (this.pendingEdits === 0) this.unsaved = false;
+        if (this.pendingEdits === 0 && this.edits.current(writeRevision)) {
+          this.latest = raw;
+          this.unsaved = false;
+          this.pendingEdit = undefined;
+        }
       } catch (failure) {
         // ACKs and previews cannot rebase on an external edit. Transient I/O
         // errors retain the unsaved value across the last reader detaching.
@@ -438,6 +471,10 @@ export class InboxDraftStore {
           }
           if (this.pendingEdits === 0) this.publishConflict();
         } else {
+          if (this.pendingEdits === 0 && this.edits.current(writeRevision)) {
+            this.latest = raw;
+            this.pendingEdit = undefined;
+          }
           this.unsaved = (this.saved !== undefined || this.pendingEdits > 0) && this.valid();
         }
         throw failure as Error;

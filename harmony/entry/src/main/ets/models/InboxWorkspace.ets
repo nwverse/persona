@@ -1541,6 +1541,7 @@ export class InboxWorkspace {
     let owner: OwnerSnapshot;
     try { owner = this.capture(rowSnapshot); }
     catch (error) { this.error = error instanceof Error ? error.message : 'offline'; return; }
+    const priorDraftKey = draftWasReady ? (this.replyStore?.key || this.draftStorageKey(owner, rowSnapshot)) : '';
     this.detailLoading = true; this.draftLoading = true;
     if (this.referenceMode) {
       const previousThreadRoot = this.isThreadReference() ? '' : this.threadRoot;
@@ -1568,19 +1569,20 @@ export class InboxWorkspace {
       }
       if (!this.owns(owner)) return;
       await this.syncOutboundSenders();
-      await this.finishReconnectDraft(owner, draft, draftWasReady, previousTarget, previousDraftTarget, commitStartSeq, replyTargetChangedDuringRestore);
+      await this.finishReconnectDraft(owner, priorDraftKey, draft, draftWasReady, previousTarget, previousDraftTarget, commitStartSeq, replyTargetChangedDuringRestore);
     } else {
       const completed = await this.loadDetail(owner, rowSnapshot);
       if (!completed || !this.owns(owner)) return;
       if (this.draftCommitSeq === commitStartSeq && (!this.draftReady || this.replyStore?.key !== this.draftStorageKey(owner, this.selected))) {
         await this.restoreDraft(owner, this.selected);
       }
-      await this.finishReconnectDraft(owner, draft, draftWasReady, previousTarget, previousDraftTarget, commitStartSeq, false);
+      await this.finishReconnectDraft(owner, priorDraftKey, draft, draftWasReady, previousTarget, previousDraftTarget, commitStartSeq, false);
     }
   }
 
   private async finishReconnectDraft(
     owner: OwnerSnapshot,
+    priorDraftKey: string,
     draft: string,
     draftWasReady: boolean,
     previousTarget: string,
@@ -1590,10 +1592,22 @@ export class InboxWorkspace {
   ): Promise<void> {
     if (!this.owns(owner)) return;
     const activeRow = this.selected;
+    const resolvedKey = this.draftStorageKey(owner, activeRow);
+    const sameDraftKey = !!priorDraftKey && priorDraftKey === resolvedKey;
     const currentTarget = targetRevision(activeRow, this.detail);
     const expectedTarget = this.detailTargetRevision || previousDraftTarget || (draftWasReady ? previousTarget : '');
     this.detailTargetRevision = expectedTarget || currentTarget;
     const draftMutatedDuringReconnect = this.draftCommitSeq !== commitStartSeq;
+    if (!draftMutatedDuringReconnect && draftWasReady && !sameDraftKey) {
+      // Default account or resolved mailbox key changed across reconnect.
+      // Never overwrite the new account's restored draft with the old account's text.
+      if (this.writeState === 'unknown') { this.draftLoading = false; return; }
+      if (!this.draftReady || this.replyStore?.key !== resolvedKey) {
+        await this.restoreDraft(owner, activeRow);
+      }
+      this.draftLoading = false;
+      return;
+    }
     if (!draftMutatedDuringReconnect && draftWasReady && !this.ownsReplyDraft(owner, activeRow)) {
       // A disconnected screen keeps its read-only uncertain-send context.
       // Never persist that presentation over the captured delivery's receipt.
@@ -1601,11 +1615,11 @@ export class InboxWorkspace {
       await this.restoreDraft(owner, activeRow);
       return;
     }
-    if (!draftMutatedDuringReconnect && draftWasReady) this.replyDraft = draft;
+    if (!draftMutatedDuringReconnect && draftWasReady && sameDraftKey) this.replyDraft = draft;
     this.replyTargetChanged = this.replyTargetChanged || replyTargetChangedDuringRestore ||
       (!draftMutatedDuringReconnect && !!expectedTarget && expectedTarget !== currentTarget);
     this.draftLoading = false;
-    if (!draftMutatedDuringReconnect && this.draftReady && this.replyDraft && !this.replyTargetChanged) {
+    if (!draftMutatedDuringReconnect && draftWasReady && sameDraftKey && this.draftReady && this.replyDraft && !this.replyTargetChanged) {
       await this.persistDraft(owner, activeRow, this.replyDraft);
     }
   }
@@ -2005,6 +2019,7 @@ export class InboxWorkspace {
   }
 
   private async loadReference(owner: OwnerSnapshot, row: ResourceRow): Promise<void> {
+    this.draftRestoreRequest++;
     const detail = this.detail, data = row.data();
     const conversation = Wire.object(detail, 'conversation'), source = Wire.text(conversation, 'source');
     const conversationId = Wire.text(conversation, 'id');
@@ -2222,6 +2237,7 @@ export class InboxWorkspace {
     if (!this.owns(parent)) return false;
     const owner = this.capture(row);
     owner.detailRequest = ++this.detailRequest;
+    this.draftRestoreRequest++;
     owner.detailEntry = this.selected;
     try {
       const result = await owner.repo.call(this.targetPath(row));
@@ -3987,6 +4003,7 @@ export class InboxWorkspace {
   }
 
   itemTargetFor(row: ResourceRow): InboxItemTarget {
+    if (!this.isLocalInboxRow(row)) return { id: '' };
     const data = row.data();
     return {
       id: row.id,
@@ -4166,7 +4183,10 @@ export class InboxWorkspace {
   }
 
   async addTodos(targets: InboxItemTarget[], dueKind: InboxDueKind, pickedAt?: Date): Promise<InboxTodoReply | null> {
-    if (!targets.length) return null;
+    if (!targets.length || targets.some((target: InboxItemTarget) => !target.id.trim() || !target.version?.trim())) {
+      if (targets.length) this.error = 'request_updated';
+      return null;
+    }
     return this.runInboxAction<InboxTodoReply | null>('inbox', null,
       async (owner: OwnerSnapshot, current: () => boolean): Promise<InboxTodoReply | null> => {
         const body = buildInboxTodoBody(targets, dueKind, pickedAt);

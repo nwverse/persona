@@ -1591,7 +1591,7 @@ export struct InboxWorkspacePage {
 
   private openTodoDueFor(targets: InboxItemTarget[]): void {
     if (!targets.length) return;
-    if (targets.some((target: InboxItemTarget) => !target.version?.trim())) {
+    if (targets.some((target: InboxItemTarget) => !target.id.trim() || !target.version?.trim())) {
       this.workspace.error = 'request_updated';
       return;
     }
@@ -1686,7 +1686,7 @@ export struct InboxWorkspacePage {
 
   // The gesture may finish after selection mode or another write began.
   private canSwipeInboxRow(row: ResourceRow): boolean {
-    return !this.workspace.selecting && row.kind === 'inbox' && this.model.connected &&
+    return !this.workspace.selecting && this.workspace.isLocalInboxRow(row) && this.model.connected &&
       !this.workspace.actionBusy && this.workspace.canWrite();
   }
 
@@ -1802,13 +1802,18 @@ export struct InboxWorkspacePage {
           .onClick(() => { this.openDraftReplyFor(row); })
           .id('inbox.ctx.draft')
         if (this.inboxDetailPlacement.visibility.get('core/inbox.create-todo') !== 'hidden') MenuItem({ content: tr('inbox_add_to_todos') })
+          .enabled(this.workspace.isLocalInboxRow(row))
           .onClick(() => { this.openTodoDueFor([this.workspace.itemTargetFor(row)]); })
           .id('inbox.ctx.todo')
         MenuItem({ content: tr('inbox_same_matter') })
           .onClick(() => { this.openSameMatterFor(row.data()); })
           .id('inbox.ctx.same_matter')
         MenuItem({ content: tr('inbox_folder_move_action') })
-          .onClick(() => { this.openMoveFolderFor(row.id, row.data()); })
+          .enabled(this.workspace.isLocalInboxRow(row))
+          .onClick(() => {
+            if (this.workspace.isLocalInboxRow(row)) this.openMoveFolderFor(row.id, row.data());
+            else this.workspace.error = 'request_updated';
+          })
           .id('inbox.ctx.move_folder')
         MenuItem({ content: tr('inbox_rules_title') })
           .onClick(() => { Haptics.tap(); this.rulesInitialTab = 'rules'; this.rulesSeedItem = row.data(); this.rulesOpen = true; })
@@ -1817,9 +1822,11 @@ export struct InboxWorkspacePage {
           .onClick(() => { Haptics.tap(); this.rulesInitialTab = 'mutes'; this.rulesSeedItem = row.data(); this.rulesOpen = true; })
           .id('inbox.ctx.mutes')
         MenuItem({ content: tr(this.workspace.isHandled(row) ? 'inbox_bulk_reopen' : 'inbox_bulk_done') })
+          .enabled(this.workspace.isLocalInboxRow(row))
           .onClick(() => { void this.runDoneBatchForRow(row); })
           .id('inbox.ctx.done')
         if (this.inboxListPlacement.visibility.get('core/inbox.selection-actions') !== 'hidden') MenuItem({ content: tr('batch_select_row') })
+          .enabled(this.workspace.isLocalInboxRow(row))
           .onClick(() => {
             Haptics.tap();
             if (!this.workspace.isLocalInboxRow(row)) return;
@@ -2536,7 +2543,7 @@ export struct InboxWorkspacePage {
           .fontColor(Colors.link)
           .onClick(() => {
             if (!this.workspace.isReference() && this.workspace.selected.id) {
-              this.openMoveFolderFor(this.workspace.selected.id, this.workspace.detail);
+              this.openMoveFolderFor(this.workspace.selected.id, this.workspace.detail, this.workspace.selected);
             }
           })
           .id('inbox.detail.folder_badge')
@@ -2551,7 +2558,7 @@ export struct InboxWorkspacePage {
           .minFontScale(Tokens.typeMinScale('caption'))
           .maxFontScale(Tokens.typeMaxScale('caption'))
           .onClick(() => {
-            this.openMoveFolderFor(this.workspace.selected.id, this.workspace.detail);
+            this.openMoveFolderFor(this.workspace.selected.id, this.workspace.detail, this.workspace.selected);
           })
           .id('inbox.detail.move_folder')
       }
@@ -3522,8 +3529,12 @@ export struct InboxWorkspacePage {
     }.width('100%').padding(Tokens.page).alignItems(HorizontalAlign.Start)
   }
 
-  private openMoveFolderFor(itemId: string, data: Record<string, Object>): void {
+  private openMoveFolderFor(itemId: string, data: Record<string, Object>, row?: ResourceRow): void {
     if (!itemId) return;
+    if (row && !this.workspace.isLocalInboxRow(row)) {
+      this.workspace.error = 'request_updated';
+      return;
+    }
     Haptics.tap();
     this.moveFolderItemId = itemId;
     this.moveFolderCurrentPath = itemFolderPath(data);

@@ -3568,3 +3568,232 @@ test('P2 Clear Tier submits only the rendered tier snapshot and excludes unseen 
     items: [{ id: 'seen-1', version: 'v1' }]
   });
 });
+
+test('P1 failed rebase of a queued edit never lets the next edit overwrite the external draft, even across close/reopen', async () => {
+  const data = mailDetail('rebase-fail-1'), row = rowFor(data);
+  const f = makeHarness({ rows: [data] });
+  const nonEditGate = Promise.withResolvers(), nonEditStarted = Promise.withResolvers();
+  let capturedKey = '';
+  let holdNonEdit = false;
+  let failNextRebaseWrite = false;
+  const capture = f.client.captureView.bind(f.client);
+  f.client.captureView = key => {
+    const lease = capture(key);
+    capturedKey = lease.storageKey;
+    return {
+      ...lease,
+      compareAndWrite: async (expected, value) => {
+        if (holdNonEdit) {
+          holdNonEdit = false;
+          nonEditStarted.resolve();
+          await nonEditGate.promise;
+        }
+        if (failNextRebaseWrite && value.includes('"reply_variants"')) {
+          failNextRebaseWrite = false;
+          throw new Error('disk_full');
+        }
+        await lease.compareAndWrite(expected, value);
+      }
+    };
+  };
+
+  const ws = createInboxWorkspace();
+  await ws.open(f.client, row);
+  ws.setReplyDraft('Before reconnect');
+  await ws.draftWrite;
+
+  // Trigger reconnect non-edit write, suspend it, write external draft, queue edit 1 whose rebase write fails once.
+  ws.onDisconnected();
+  f.state.generation++;
+  holdNonEdit = true;
+  failNextRebaseWrite = true;
+  const reconnecting = ws.reconnect();
+  await nonEditStarted.promise;
+  f.state.views.set(capturedKey, JSON.stringify({ text: 'External peer draft' }));
+  ws.setReplyDraft('Queued edit 1');
+  nonEditGate.resolve();
+  await reconnecting;
+  await ws.draftWrite;
+  assert.equal(ws.error, 'draft_save_failed');
+  assert.equal(ws.replyDraftChoices.length, 2, 'failed rebase must surface conflict choices rather than leaving unbranched latest');
+
+  // Close and reopen after failed rebase: external draft MUST still be visible as a choice, and next edit must NOT overwrite it.
+  await ws.close();
+  const reopened = createInboxWorkspace();
+  await reopened.open(f.client, row);
+  assert.equal(reopened.replyDraftChoices.length, 2);
+  assert.equal(reopened.replyDraftChoices[0].text, 'External peer draft');
+
+  // Next edit in the reopened window must branch alongside External peer draft, NEVER overwrite it.
+  reopened.setReplyDraft('Next edit after reopen');
+  await reopened.draftWrite;
+  const stored = JSON.parse(f.state.views.get(capturedKey));
+  assert.equal(stored.text, 'External peer draft', 'external draft must remain preserved on disk');
+  assert.ok(reopened.replyDraftChoices.some(c => c.text === 'External peer draft'));
+  assert.ok(reopened.replyDraftChoices.some(c => c.text === 'Next edit after reopen'));
+  assert.equal(reopened.replyDraftChoices.length, 3);
+});
+
+test('P1 ACK arriving before pending edit finishes clears both storage and in-memory draft to prevent duplicate send', async () => {
+  const data = mailDetail('ack-race-1'), row = rowFor(data);
+  const f = makeHarness({ rows: [data], handle: async call => {
+    if (pathOnly(call.path).endsWith('/reply')) return { item: data };
+  } });
+  const editGate = Promise.withResolvers(), editStarted = Promise.withResolvers();
+  let capturedKey = '';
+  const capture = f.client.captureView.bind(f.client);
+  f.client.captureView = key => {
+    const lease = capture(key);
+    capturedKey = lease.storageKey;
+    return {
+      ...lease,
+      compareAndWrite: async (expected, value) => {
+        if (JSON.parse(value).text === 'Submit once') {
+          editStarted.resolve();
+          await editGate.promise;
+        }
+        await lease.compareAndWrite(expected, value);
+      }
+    };
+  };
+
+  const ws = createInboxWorkspace();
+  await ws.open(f.client, row);
+  ws.setReplyDraft('Submit once');
+  await editStarted.promise;
+
+  // Send completes (200 OK) while the initial edit write is still suspended.
+  const sending = ws.replyInbox('Submit once', ws.replyConfirmationSnapshot('Submit once'));
+  await waitFor(() => f.calls.some(call => pathOnly(call.path).endsWith('/reply')));
+  editGate.resolve();
+  assert.equal(await sending, true);
+  await ws.draftWrite;
+
+  // Both durable storage and live in-memory editor must be cleared (never retaining 'Submit once').
+  assert.equal(JSON.parse(f.state.views.get(capturedKey)).text, '');
+  assert.equal(ws.replyDraft, '', 'in-memory draft must be cleared after ACK so duplicate submission cannot occur');
+});
+
+test('P1 reconnecting after a default-account change preserves account B restored draft instead of overwriting with account A text', async () => {
+  let defaultAccount = 'acct-a';
+  const convItem = {
+    id: 'chat-default-switch', source: 'lark', kind: 'dm', title: 'Account-deferred chat', manager: 'work',
+    conversation: { source: 'lark', id: 'oc_default_switch' }
+  };
+  const f = makeHarness({
+    rows: [convItem],
+    features: ['messaging'],
+    handle: async call => {
+      const path = pathOnly(call.path);
+      if (path === '/api/v1/messaging') {
+        return { sources: [{ id: 'lark', name: 'Feishu', capabilities: ['accounts', 'messages', 'reply'] }] };
+      }
+      if (path === '/api/v1/messaging/lark/accounts') {
+        return {
+          default: defaultAccount,
+          accounts: [
+            { id: 'acct-a', name: 'Account A' },
+            { id: 'acct-b', name: 'Account B' }
+          ]
+        };
+      }
+      if (path === '/api/v1/messaging/lark/status') return { connected: true, name: defaultAccount };
+      if (path === '/api/v1/messaging/lark/me') return { id: 'me', account: queryValue(call.path, 'account') || defaultAccount };
+      if (path.endsWith('/messages')) return { messages: [], account: queryValue(call.path, 'account') || defaultAccount };
+    }
+  });
+
+  // Pre-seed Account B's saved draft before connecting.
+  const row = rowFor(convItem);
+  const wsSeed = createInboxWorkspace();
+  defaultAccount = 'acct-b';
+  await wsSeed.open(f.client, row);
+  assert.equal(wsSeed.currentAccount, 'acct-b');
+  wsSeed.setReplyDraft('Account B saved draft');
+  await wsSeed.draftWrite;
+  await wsSeed.close();
+
+  // Open on Account A and edit Account A's draft.
+  defaultAccount = 'acct-a';
+  const ws = createInboxWorkspace();
+  await ws.open(f.client, row);
+  assert.equal(ws.currentAccount, 'acct-a');
+  ws.setReplyDraft('Account A draft');
+  await ws.draftWrite;
+
+  // Disconnect, Hub changes default account A -> B, then reconnect.
+  ws.onDisconnected();
+  f.state.generation++;
+  defaultAccount = 'acct-b';
+  await ws.reconnect();
+  await ws.draftWrite;
+
+  assert.equal(ws.currentAccount, 'acct-b');
+  assert.equal(ws.replyDraft, 'Account B saved draft', 'account B restored draft must not be overwritten with account A text');
+
+  // Verify both Account B and Account A drafts remain intact on disk.
+  await ws.close();
+  const checkB = createInboxWorkspace();
+  await checkB.open(f.client, row);
+  assert.equal(checkB.replyDraft, 'Account B saved draft');
+  await checkB.close();
+
+  defaultAccount = 'acct-a';
+  const checkA = createInboxWorkspace();
+  await checkA.open(f.client, row);
+  assert.equal(checkA.replyDraft, 'Account A draft');
+});
+
+test('P2 superseded initial restore cannot seed a stale baseline before the newer detail network response arrives', async () => {
+  const data = mailDetail('early-fence-1'), row = rowFor(data);
+  const detailGate = Promise.withResolvers(), detailStarted = Promise.withResolvers();
+  let detailCalls = 0;
+  const f = makeHarness({ rows: [data], handle: async call => {
+    if (pathOnly(call.path) === '/api/v1/inbox/early-fence-1') {
+      detailCalls++;
+      if (detailCalls === 1) {
+        detailStarted.resolve();
+        await detailGate.promise;
+      }
+      return { item: data };
+    }
+  } });
+
+  const read1 = Promise.withResolvers(), read2 = Promise.withResolvers();
+  let reads = 0;
+  const capture = f.client.captureView.bind(f.client);
+  f.client.captureView = key => {
+    const lease = capture(key);
+    return {
+      ...lease,
+      read: async () => {
+        reads++;
+        if (reads === 1) return read1.promise;
+        return read2.promise;
+      }
+    };
+  };
+
+  const ws = createInboxWorkspace();
+  const firstOpen = ws.open(f.client, row);
+  await waitFor(() => reads === 1);
+
+  // Start a newer detail load while read 1 is STILL in flight; hold the newer detail GET on detailGate.
+  const secondRefresh = ws.refreshDetail();
+  await detailStarted.promise;
+
+  // Read 1 resolves BEFORE the newer detail response arrives: it must already be fenced out!
+  read1.resolve(JSON.stringify({ text: 'Stale baseline before detail response' }));
+  await firstOpen;
+  assert.equal(ws.error, '');
+
+  // Now let the newer detail response arrive and complete read 2.
+  detailGate.resolve();
+  await waitFor(() => reads === 2);
+  read2.resolve(JSON.stringify({ text: 'Fresh baseline after detail response' }));
+  await secondRefresh;
+
+  assert.equal(ws.draftReady, true);
+  assert.equal(ws.replyDraft, 'Fresh baseline after detail response');
+  assert.equal(ws.error, '');
+});

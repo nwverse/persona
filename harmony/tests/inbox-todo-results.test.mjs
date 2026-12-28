@@ -172,3 +172,29 @@ test('R10 merge Undo must confirm the surviving ID before reporting restoration'
   assert.equal(f.workspace.lastMergeUndoId, 'A');
   assert.equal(f.workspace.error, 'request_updated');
 });
+
+test('P1 foreign-manager row To-do action never targets the local manager when IDs and versions coincide', async t => {
+  const f = await fixture(t, ['same'], () => ({ todos: [{ id: 'todo-1', source_item_id: 'same' }] }));
+  const localRow = f.workspace.items[0];
+  const foreignRow = localRow.copy();
+  foreignRow.manager = 'other';
+
+  // Exact repro: foreign row shares id='same' and version with local row.
+  const target = f.workspace.itemTargetFor(foreignRow);
+  assert.equal(target.id, '');
+  f.page.openTodoDueFor([target]);
+  assert.equal(f.page.todoDueOpen, false);
+  assert.equal(f.workspace.error, 'request_updated');
+  assert.equal(f.posts().length, 0);
+
+  // Direct addTodos also refuses the empty/foreign target with zero HTTP dispatch.
+  assert.equal(await f.workspace.addTodos([target], 'today'), null);
+  assert.equal(f.posts().length, 0);
+
+  // Local row with the same ID still opens and dispatches cleanly.
+  f.workspace.error = '';
+  const localTarget = f.workspace.itemTargetFor(localRow);
+  assert.equal(localTarget.id, 'same');
+  f.page.openTodoDueFor([localTarget]);
+  assert.equal(f.page.todoDueOpen, true);
+});
