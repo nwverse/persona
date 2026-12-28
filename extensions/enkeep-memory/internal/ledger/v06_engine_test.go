@@ -757,7 +757,10 @@ func TestColdStart_ZeroS6HotSlotImmediate(t *testing.T) {
 	}
 
 	st := &store.State{Entries: map[string]*entry.Entry{}}
-	for _, spec := range []struct{ id, day, src, ref string; class entry.SessionClass }{
+	for _, spec := range []struct {
+		id, day, src, ref string
+		class             entry.SessionClass
+	}{
 		{"e-cold-1", "2026-10-05", entry.SrcAssistant, "chats/persona-1", ""},
 		{"e-cold-2", "2026-10-14", entry.SrcAsk, "asks/card-1", ""},
 		{"e-cold-3", "2026-10-22", entry.SrcAgent, "agents/h1", entry.SessionDirectHuman},

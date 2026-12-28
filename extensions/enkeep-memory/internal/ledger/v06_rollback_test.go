@@ -44,7 +44,7 @@ func buildRollbackFixture() *State {
 			ISOWeeks: 3, SceneTypes: []string{entry.SceneAssistantChat, entry.SceneHumanSession},
 			QuoteIDs: []string{"i-h"},
 		},
-		ViolationCount:     2, ViolationDays: []string{"2026-10-20", "2026-10-22"},
+		ViolationCount: 2, ViolationDays: []string{"2026-10-20", "2026-10-22"},
 		ViolationEvents: []SightingEvent{{ID: "vh1", Day: "2026-10-20"}, {ID: "vh2", Day: "2026-10-22"}},
 		RecentViol14d:   2, FirstSeen: "2026-10-05", LastEvidenceAt: "2026-10-22", LastViolationAt: "2026-10-22",
 	}
