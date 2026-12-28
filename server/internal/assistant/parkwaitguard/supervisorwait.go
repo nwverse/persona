@@ -139,26 +139,13 @@ func clauseIsBareDecisionWait(text string) bool {
 	return false
 }
 
-// containsMarker matches CJK markers by substring. Latin markers of at least four letters and
-// multi-word phrases match as substrings so dotted hosts ("github.com") and phrases work; short
-// Latin tokens ("ci", "pr", "mr", "cd") match on token boundaries so "ci" does not hit "decision".
-// guard.go's containsAny is substring-only and unsuitable for these tables.
+// containsMarker matches CJK markers by substring and Latin markers/phrases on ASCII alphanumeric token boundaries
+// so dotted hosts ("github.com") and ticket keys ("JIRA-7") match while substrings inside unrelated words
+// ("card" in "discard", "ci" in "decision") never match.
 func containsMarker(text string, markers []string) bool {
-	tokens := latinTokens(text)
 	for _, marker := range markers {
-		switch {
-		case isCJK(marker):
-			if strings.Contains(text, marker) {
-				return true
-			}
-		case strings.ContainsAny(marker, " "), len(marker) >= 4:
-			if strings.Contains(text, marker) {
-				return true
-			}
-		default:
-			if tokens[marker] {
-				return true
-			}
+		if containsPhrase(text, marker) {
+			return true
 		}
 	}
 	return false

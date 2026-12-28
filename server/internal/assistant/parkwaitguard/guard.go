@@ -72,7 +72,7 @@ func ExternalJobText(parts ...string) bool {
 		return false
 	}
 	for _, phrase := range strongSystems {
-		if strings.Contains(text, phrase) {
+		if containsPhrase(text, phrase) {
 			return true
 		}
 	}
@@ -118,9 +118,43 @@ func clauseHasJobWait(clause string) bool {
 
 func containsAny(s string, words []string) bool {
 	for _, w := range words {
-		if strings.Contains(s, w) {
+		if containsPhrase(s, w) {
 			return true
 		}
+	}
+	return false
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+// containsPhrase matches CJK phrases by substring and Latin words/phrases on ASCII alphanumeric boundaries
+// so tokens like "hive", "pending", or "card" do not falsely match inside "archive", "depending", or "discard".
+func containsPhrase(text, phrase string) bool {
+	if phrase == "" {
+		return false
+	}
+	if isCJK(phrase) {
+		return strings.Contains(text, phrase)
+	}
+	phrase = strings.TrimSpace(phrase)
+	if phrase == "" {
+		return false
+	}
+	for off := 0; off <= len(text)-len(phrase); {
+		idx := strings.Index(text[off:], phrase)
+		if idx < 0 {
+			return false
+		}
+		start := off + idx
+		end := start + len(phrase)
+		leftOK := start == 0 || !isASCIIAlphaNum(text[start-1])
+		rightOK := end == len(text) || !isASCIIAlphaNum(text[end])
+		if leftOK && rightOK {
+			return true
+		}
+		off = start + 1
 	}
 	return false
 }
