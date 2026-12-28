@@ -127,13 +127,6 @@ function startupPreload(idle: Set<string>): Plugin {
       logger = config.logger;
     },
     async transform(code, id) {
-      if (building && id.endsWith(AFTER_PAINT)) {
-        for (const [, spec] of code.matchAll(/\bimport\(\s*"([^"]+)"\s*\)/g)) {
-          const target = await this.resolve(spec, id);
-          if (!target) this.error(`startup-preload: ${id} loads ${spec} after the first render, which does not resolve`);
-          afterPaint.add(target.id);
-        }
-      }
       if (!building || !id.includes("/src/") || !code.includes("lazyPage(")) return;
       let specs: string[];
       try {
@@ -149,6 +142,11 @@ function startupPreload(idle: Set<string>): Plugin {
     },
     buildEnd(error) {
       if (!building || error) return;
+      // read from the module graph, so it holds however the imports are written, and anew on every build
+      afterPaint.clear();
+      for (const id of this.getModuleIds()) {
+        if (id.endsWith(AFTER_PAINT)) for (const target of this.getModuleInfo(id)?.dynamicallyImportedIds ?? []) afterPaint.add(target);
+      }
       for (const id of earlyEntryIds) {
         if (!this.getModuleInfo(id)?.dynamicImporters.length) {
           this.error(`startup-preload: ${id} is no longer a lazy entry; remove it from src/i18n/early-entries.json`);

@@ -39,7 +39,9 @@ const worker = self as unknown as {
 };
 
 // How long a navigation leaves a file its page asks for later to the page: the ten seconds the main conversation may take
-// for its first messages (lib/first-screen-gate.ts), and the download.
+// for its first messages (lib/first-screen-gate.ts), and the download. The after-paint files (afterPaintIn) the page
+// asks for right after its first render, so it brings them sooner; with Data Saver on it does not, and the worker
+// fetches them all the same (a few KB): a shell kept after a deploy has to open offline before a page of it ever ran.
 const LATER_MS = 15_000;
 
 // Keeps a fresh shell only after all startup assets it references are cached in ASSET_CACHE, and with it, when they can
