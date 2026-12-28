@@ -111,7 +111,7 @@ func TaskStatePrompt(task Task) string {
 	var text string
 	if task.StateNote != nil && task.StateNote.Text != "" {
 		encoded, _ := json.Marshal(task.StateNote.Text)
-		text = "\n" + prompts.RenderTaskSavedState(string(encoded), task.StateRunKey != "")
+		text = "\n（" + prompts.RenderTaskSavedState(string(encoded), task.StateRunKey != "") + "）" // i18n-ignore: scheduled prompt delimiters
 	}
 	if task.StateRunKey != "" {
 		text += "\n" + taskStateRunHead + task.StateRunKey + taskStateRunTail

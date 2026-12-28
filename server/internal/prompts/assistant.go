@@ -677,14 +677,6 @@ type TaskRun struct {
 
 func RenderTaskRun(t TaskRun) string { return render("assistant/task_run", t) }
 
-// RenderTaskSavedState keeps the quoted cursor separate from instructions and the run key.
-func RenderTaskSavedState(encoded string, canStage bool) string {
-	return render("assistant/task_saved_state", struct {
-		Encoded  string
-		CanStage bool
-	}{encoded, canStage})
-}
-
 // BriefFacts and the briefing prompt types are defined in the pure contract package internal/modapi and aliased here
 // so both prompts and the briefing adapter share them without importing each other.
 type (
