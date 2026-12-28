@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
 // Archive clocks have minute precision. Allow two minutes of send/collection clock
@@ -265,6 +266,7 @@ func (c kbSentChat) mark(lines []kbSentLine, rows []connectorwire.SentAsUser) {
 				m := lines[i].message
 				m.SentBy, m.SentLedgerID, m.RecalledAt = "assistant", row.ID, row.RecalledAt
 				m.Authored, m.ToneCard, m.ToneCardVersion = authored, row.ToneCard, row.ToneCardVersion
+				m.AuthorType = kbwire.SourceAuthorAgentOnBehalf
 			}
 		}
 	}

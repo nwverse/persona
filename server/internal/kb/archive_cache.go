@@ -179,7 +179,7 @@ func receiptPayloadBytes(ids map[string]time.Time, lines map[string]messageRecei
 	if lines != nil {
 		n += receiptMapBytes(len(lines))
 		for id, line := range lines {
-			n += receiptStringBytes(id) + receiptStringBytes(line.Hash)
+			n += receiptStringBytes(id) + receiptStringBytes(line.Hash) + receiptStringBytes(string(line.AuthorType))
 		}
 	}
 	return n

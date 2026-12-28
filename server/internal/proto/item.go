@@ -395,7 +395,12 @@ type Item struct {
 	// Source is the author of an automated input, independent of its model role.
 	// Unknown nonempty kinds are still not user-authored input.
 	Source *MessageSource `json:"source,omitempty"`
-	Fold   *Fold          `json:"fold,omitempty"`
+	// Origin is the verified message origin recorded by the hub when accepted (human_direct, channel_human,
+	// channel_bot, assistant_event, alert, a2a_relay, system_snapshot, cron). Empty means unknown.
+	Origin MessageOrigin `json:"origin,omitempty"`
+	// SenderKind is the verified sender category recorded by the hub (human, bot, agent, system). Empty means unknown.
+	SenderKind MessageSenderKind `json:"sender_kind,omitempty"`
+	Fold       *Fold             `json:"fold,omitempty"`
 	// SupervisionUser is a user's visible action folded into this work item. Ordinary items retain it across pages
 	// and cache restores, matching the iOS model; old items without the field stay unmarked.
 	SupervisionUser bool `json:"supervision_user,omitempty"`
@@ -734,6 +739,55 @@ type MessageSource struct {
 	// sending conversation (conversation_send / conversation_new quote). It says nothing about other sources: absent,
 	// the relay quoted nobody. Read-only, and absent on messages written before the field, which read as false.
 	OwnerQuoted bool `json:"owner_quoted,omitempty"`
+	// Origin refines the structured message origin when a single MessageSource.Kind spans multiple origins
+	// (for example, daemon alerts carry Kind=SourceExtension with Origin=MessageOriginAlert).
+	Origin MessageOrigin `json:"origin,omitempty"`
+}
+
+// MessageOrigin classifies where a conversation message actually came from as recorded by the hub at acceptance time.
+// Empty means unknown; readers must never default an empty value to MessageOriginHumanDirect.
+type MessageOrigin string
+
+const (
+	MessageOriginHumanDirect    MessageOrigin = "human_direct"
+	MessageOriginChannelHuman   MessageOrigin = "channel_human"
+	MessageOriginChannelBot     MessageOrigin = "channel_bot"
+	MessageOriginAssistantEvent MessageOrigin = "assistant_event"
+	MessageOriginAlert          MessageOrigin = "alert"
+	MessageOriginA2ARelay       MessageOrigin = "a2a_relay"
+	MessageOriginSystemSnapshot MessageOrigin = "system_snapshot"
+	MessageOriginCron           MessageOrigin = "cron"
+)
+
+// Known reports whether o is one of the known MessageOrigin values.
+func (o MessageOrigin) Known() bool {
+	switch o {
+	case MessageOriginHumanDirect, MessageOriginChannelHuman, MessageOriginChannelBot,
+		MessageOriginAssistantEvent, MessageOriginAlert, MessageOriginA2ARelay,
+		MessageOriginSystemSnapshot, MessageOriginCron:
+		return true
+	}
+	return false
+}
+
+// MessageSenderKind classifies who produced a conversation message as recorded by the hub.
+// Empty means unknown; readers must never default an empty value to MessageSenderHuman.
+type MessageSenderKind string
+
+const (
+	MessageSenderHuman  MessageSenderKind = "human"
+	MessageSenderBot    MessageSenderKind = "bot"
+	MessageSenderAgent  MessageSenderKind = "agent"
+	MessageSenderSystem MessageSenderKind = "system"
+)
+
+// Known reports whether k is one of the known MessageSenderKind values.
+func (k MessageSenderKind) Known() bool {
+	switch k {
+	case MessageSenderHuman, MessageSenderBot, MessageSenderAgent, MessageSenderSystem:
+		return true
+	}
+	return false
 }
 
 const (

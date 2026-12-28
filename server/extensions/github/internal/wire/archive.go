@@ -12,6 +12,16 @@ type ChatID string
 type ArchiveMessageID string
 type SenderID string
 
+// ArchiveAuthorType is the verified author class reported from GitHub's structured account/app metadata:
+// "human", "bot", or "app". Empty means unknown; never default empty to human.
+type ArchiveAuthorType string
+
+const (
+	ArchiveAuthorHuman ArchiveAuthorType = "human"
+	ArchiveAuthorBot   ArchiveAuthorType = "bot"
+	ArchiveAuthorApp   ArchiveAuthorType = "app"
+)
+
 type ArchiveChat struct {
 	ID                 ChatID
 	Name               string
@@ -25,6 +35,7 @@ type ArchiveMessage struct {
 	ID         ArchiveMessageID
 	SenderID   SenderID
 	SenderName string
+	AuthorType ArchiveAuthorType
 	Type       ArchiveMessageType
 	Text       string
 	Mine       bool

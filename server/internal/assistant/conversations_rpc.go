@@ -289,7 +289,7 @@ func (s *Service) extensionMessages(ctx context.Context, p assistantwire.Assista
 			if !since.IsZero() && it.TS.Before(since) {
 				continue
 			}
-			msg, ok := extensionMessage(it)
+			msg, ok := conversationhistory.MessageWithHints(it, c.SessionID, s.humanSentHas)
 			if !ok {
 				continue
 			}
