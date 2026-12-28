@@ -274,12 +274,11 @@ func TestRememberedReconnectDoesNotClaimReplacementAfterHistoryCheck(t *testing.
 
 // The node of a shared Codex passes on what the owner said now, nothing that is remembered: its card waits for them.
 func TestASharedCodexCardIsNotAnsweredByWhatIsRemembered(t *testing.T) {
-	ft, no := newFleetTest(t), false
-	ix := alwaysIx("codex-shared", "agent", "example:write")
+	ft, ix := newFleetTest(t), alwaysIx("codex-shared", "agent", "example:write")
 	ix.Agent, ix.ToolName = "codex", "mcp__example__write"
 	mustDo(t, ft.st.AllowAlways(t.Context(), ix.SessionID, ix.ToolName, ix.AlwaysKeys))
 	go func() { _, _ = ft.s.nodeInteraction(context.Background(), ix) }()
 	ft.waitPending(1)
-	_ = ft.s.resolve(ix.ID, proto.Resolution{Allow: &no})
+	_ = ft.s.resolve(ix.ID, proto.Resolution{Allow: proto.Bool(false)})
 	ft.waitPending(0)
 }
