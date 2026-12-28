@@ -327,8 +327,28 @@ func extractLCU(dir string, archive []byte) (string, error) {
 	var root string
 	var links []lcuArchiveLink
 	seen := make(map[string]bool)
+	countedDirs := make(map[string]bool)
 	entries := 0
 	var totalBytes int64
+	countEntry := func() error {
+		entries++
+		if entries > lcuArchiveMaxEntries {
+			return errors.New("LCU archive exceeds the entry limit")
+		}
+		return nil
+	}
+	countParents := func(name string) error {
+		for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
+			if countedDirs[parent] {
+				break
+			}
+			countedDirs[parent] = true
+			if err := countEntry(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	for {
 		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -337,9 +357,10 @@ func extractLCU(dir string, archive []byte) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		entries++
-		if entries > lcuArchiveMaxEntries {
-			return "", errors.New("LCU archive exceeds the entry limit")
+		if h.Typeflag != tar.TypeDir {
+			if err := countEntry(); err != nil {
+				return "", err
+			}
 		}
 		name := pathClean(h.Name)
 		if name == "" || strings.HasPrefix(name, "..") || filepath.IsAbs(h.Name) || strings.Contains(h.Name, `\`) {
@@ -353,8 +374,17 @@ func extractLCU(dir string, archive []byte) (string, error) {
 			return "", errors.New("LCU archive contains privileged permission bits")
 		}
 		dest := filepath.FromSlash(name)
+		if err := countParents(name); err != nil {
+			return "", err
+		}
 		switch h.Typeflag {
 		case tar.TypeDir:
+			if !countedDirs[name] {
+				countedDirs[name] = true
+				if err := countEntry(); err != nil {
+					return "", err
+				}
+			}
 			if err := stage.MkdirAll(dest, 0o755); err != nil {
 				return "", err
 			}

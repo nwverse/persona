@@ -1,4 +1,5 @@
 import {
+  interactionCreatedAt,
   interactionHasEditableText,
   interactionHasSenderOptions,
   interactionHasVoiceLintHardBlocks,
@@ -677,21 +678,15 @@ export class HubRepository {
     next.id = row.id; return next;
   }
   async save(row: ResourceRow, title: string, content: string, done?: boolean): Promise<void> {
-    if (row.kind !== 'todo') throw new Error('unsupported');
-    const body = Wire.payload(['title'], [title]);
-    body[row.kind === 'todo' ? 'notes' : 'content'] = content;
+    // Edits only: ClientResourceController owns creation, because the target manager's modules
+    // decide where a personal to-do goes.
+    if (row.kind !== 'todo' || !row.id) throw new Error('unsupported');
+    const body = Wire.payload(['title', 'notes'], [title, content]);
     if (done !== undefined) body['done'] = done;
-    const managerQuery = '?manager=' + segment(row.manager);
-    if (row.id) {
-      // Existing-item edit shares the identical handler at /tasks/{id} (Core write API); the
-      // caller ignores the ack and re-reads the wide list. The ack envelope difference
-      // ({task} vs {todo}) is harmless here; the repo retries /todos on an N-1 route absence.
-      await this.call('/api/v1/tasks/' + segment(row.id) + managerQuery, 'PATCH', body);
-      return;
-    }
-    // Creation stays on /todos: POST /tasks forces item_type=task, while ResourcePage can create
-    // personal-classified to-dos whose classification the wide create preserves until PR-2.
-    await this.call('/api/v1/todos' + managerQuery, 'POST', body);
+    // Existing-item edit shares the identical handler at /tasks/{id} (Core write API); the
+    // caller ignores the ack and re-reads the wide list. The ack envelope difference
+    // ({task} vs {todo}) is harmless here; the repo retries /todos on an N-1 route absence.
+    await this.call('/api/v1/tasks/' + segment(row.id) + '?manager=' + segment(row.manager), 'PATCH', body);
   }
   async remove(row: ResourceRow): Promise<void> {
     if (row.kind !== 'todo') throw new Error('unsupported');
@@ -870,9 +865,12 @@ export class HubRepository {
       throw new HttpFailure(403, 'outbound_card_only');
     }
     const feature = secretResolveFeaturesHeader(request.kind, tool, toolInput, allow, fromCard);
+    const createdAt = interactionCreatedAt(request).trim();
     let extraHeaders: Record<string, string> | undefined = undefined;
-    if (feature) {
-      extraHeaders = { 'X-Persona-Features': feature };
+    if (feature || createdAt) {
+      extraHeaders = {};
+      if (feature) extraHeaders['X-Persona-Features'] = feature;
+      if (createdAt) extraHeaders['X-Persona-Interaction-Created-At'] = createdAt;
     }
     return this.call('/api/v1/interactions/' + segment(request.id) + '/resolve', 'POST', body, op, admit,
       false, undefined, false, undefined, extraHeaders);
@@ -909,6 +907,22 @@ export class HubRepository {
   async processInbox(row: ResourceRow): Promise<ResourceRow> {
     const result = await this.call('/api/v1/inbox/' + segment(row.id) + '/done?manager=' + segment(row.manager), 'POST', Wire.payload(['done'], [!row.isDone()]));
     const item = Wire.object(result, 'item'); const next = ResourceRow.from(Object.keys(item).length ? item : result, 'inbox'); next.manager = row.manager; return next;
+  }
+  async retryFailedInbox(
+    ids: readonly string[],
+    manager: string = '',
+    admit?: () => boolean,
+    defaultOwner: string = this.defaultOwner
+  ): Promise<Record<string, Object>> {
+    const cleanIds = ids.map((id: string): string => (id || '').trim()).filter((id: string): boolean => !!id);
+    if (!cleanIds.length) throw new Error('invalid_path');
+    const cleanManager = (manager || '').trim();
+    const path = '/api/v1/inbox/bulk' + (cleanManager ? '?manager=' + segment(cleanManager) : '');
+    const headers: Record<string, string> = cleanManager
+      ? (this.taskInboxHeaders(cleanManager, defaultOwner) || { 'X-Persona-Manager': cleanManager })
+      : { 'X-Persona-Manager': '' };
+    const body: Record<string, Object> = Wire.payload(['action', 'ids'], ['retry', cleanIds]);
+    return this.call(path, 'POST', body, util.generateRandomUUID(), admit, false, undefined, false, undefined, headers);
   }
   private taskInboxHeaders(manager: string = '', defaultOwner: string = this.defaultOwner): Record<string, string> | undefined {
     const clean = (manager || '').trim();
