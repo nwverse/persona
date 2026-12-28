@@ -365,5 +365,43 @@ describe("scrubMetric", () => {
       attributes: { "ui.element.url": "https://other.example.org/private/avatar.png" },
     }, s);
     expect(foreign?.attributes).toEqual({ "ui.element.url": "other" });
+
+    // bfcacheMetricsIntegration attributes are preserved and raw pathname fallback in sentry.segment.name is reduced to pageType
+    const bfcacheRaw = scrubMetric({
+      name: "browser.bfcache.not_restored",
+      type: "counter",
+      value: 1,
+      attributes: {
+        "sentry.origin": "auto.browser.bfcache",
+        "sentry.replay_id": "drop-me",
+        "browser.bfcache.outcome": "miss",
+        "browser.bfcache.reason": "unload-handler",
+        "browser.bfcache.frame": "top",
+        "browser.bfcache.not_restored_reason_count": 2,
+        "sentry.segment.name": "/sessions/my-mac/secret-session-id",
+      },
+    }, s);
+    expect(bfcacheRaw?.attributes).toEqual({
+      "sentry.origin": "auto.browser.bfcache",
+      "browser.bfcache.outcome": "miss",
+      "browser.bfcache.reason": "unload-handler",
+      "browser.bfcache.frame": "top",
+      "browser.bfcache.not_restored_reason_count": 2,
+      "sentry.segment.name": "session.chat",
+    });
+
+    const bfcacheTyped = scrubMetric({
+      name: "browser.bfcache.navigation",
+      type: "counter",
+      value: 1,
+      attributes: {
+        "browser.bfcache.outcome": "hit",
+        "sentry.segment.name": "settings/labs",
+      },
+    }, s);
+    expect(bfcacheTyped?.attributes).toEqual({
+      "browser.bfcache.outcome": "hit",
+      "sentry.segment.name": "settings/labs",
+    });
   });
 });

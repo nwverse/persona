@@ -251,10 +251,17 @@ const KEPT_METRIC_ENUM = new Set([
   "ui.element.identifier",
   "ui.element.paint_type",
   "ui.element.type",
+  "browser.bfcache.outcome",
+  "browser.bfcache.reason",
+  "browser.bfcache.frame",
   "mechanism",
   "reason",
 ]);
-const KEPT_METRIC_NUMBER = new Set(["ui.element.width", "ui.element.height"]);
+const KEPT_METRIC_NUMBER = new Set([
+  "ui.element.width",
+  "ui.element.height",
+  "browser.bfcache.not_restored_reason_count",
+]);
 
 /** A metric as it may leave (beforeSendMetric): drops `sentry.replay_id`, `user.*`, DOM ids (`ui.element.id`) and any
  *  unlisted dynamic attributes; templates `ui.element.url`; keeps only safe low-cardinality dimensions and metadata. */
@@ -266,6 +273,10 @@ export function scrubMetric(metric: SentryMetric, s: Scrubbers): SentryMetric | 
     if (DROPPED_ATTRIBUTE.test(k)) continue;
     if (k === "ui.element.url") {
       if (typeof v === "string") clean[k] = assetTemplate(urlTemplate(v, s));
+      continue;
+    }
+    if (k === "sentry.segment.name") {
+      if (typeof v === "string") clean[k] = PAGE.test(v) ? v : s.page(v);
       continue;
     }
     if (KEPT_METRIC_META.has(k)) {
