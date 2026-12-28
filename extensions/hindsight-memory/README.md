@@ -2,6 +2,10 @@
 
 Hindsight Memory connects Persona to a self-managed [Hindsight](https://github.com/hindsightai/hindsight) service. The adapter is an opt-in memory source. It uses the Go extension runtime and Hindsight's HTTP API (verified against 1.3.3).
 
+## Reverting cross-day consolidation
+
+After 0.1.22 writes its ledger, keep the same package and switch on `document_only_observations` to revert the grouping policy. Older binaries discard generation and scope information when saving. Pause new submissions, drain outstanding receipts and intents, and take a matched backup of the ledger and provider before switching. Keep the endpoint, identity, grants and checkpoints unchanged. Verify the active setting, a single-document write and the visibility of its parents before resuming. The switch does not undo provider history or reprocess earlier documents. To resume grouping across days, follow the same procedure and switch the option off. Writes made in single-document mode retain their document boundary until replaced by a new revision.
+
 ## Configuration
 
 Install the extension and configure it in the host settings form.
@@ -11,6 +15,7 @@ Install the extension and configure it in the host settings form.
 - **API key** is a host-managed secret. It is passed only as a bearer header to the configured origin. Supply it when the service requires authentication.
 - **Owner namespace** is an opaque, stable installation-specific identifier. Choose a distinct value for each owner. The bank prefix defaults to `persona` and the legacy dataset defaults to `default`.
 - **Enable experimental writes** permits the host-only mutation RPCs. It defaults to off. For automatic archive delivery, the Persona manager must pin this installation as the primary writer, set `write: true`, grant the main archive space (`""`) and `private` write visibility, and use the same `owner_id` as the extension.
+- **Limit observations to one document** (`document_only_observations`, off by default) limits new consolidation to individual documents and filters multi-document observations on read. Existing document permissions, epoch fences and verified receipts still apply.
 - **Filter irrelevant memories** (`recall_rerank_prune`, on by default) asks a configured decision model to prune unhelpful hits. Without reranking, scored hits require a positive keyword score or a literal match for the full query of at least two characters. Older responses without scores retain their original order and eligibility.
 - **Minimum recall score** (`recall_min_score`, optional) sets the inclusive Hindsight `min_scores.final` floor. Leave it unset unless you have measured your model. A high floor can discard relevant memories.
 - **Operation timeout** bounds each operation attempt (120 seconds by default). A timed-out write has a pending receipt and can be resumed. Interactive `memory.entries` reads have a separate 1.5 s adapter ceiling; the host may impose a shorter deadline.
@@ -37,6 +42,10 @@ Version `0.1.18` separates project membership from topic labels. The trusted hos
 | `visibility` | New writes use `persona-visibility:private` or `persona-visibility:shared`. The host grants `private` to the owner for both kinds of records. A `shared` grant excludes private and categorized records. |
 
 The digest is the lowercase SHA-256 hex of the JSON-encoded slug. Native strict tag groups filter before ranking. The adapter then verifies each fact and every observation parent against the current bank ledger, including document tags, metadata and project membership. Mixed-project observations are excluded.
+
+New writes set an explicit observation scope with the managed tag, visibility, scope, any project tag and a hash of the source ID and epoch. Different days can consolidate only within the same source and generation. Document and topic tags stay on the source facts. Each parent must independently pass the requested topic and authorization checks. A valid provider `mentioned_at` supplies the entry update time.
+
+For chat replacements the host sends an optional `epoch` and a full list of opaque day segments in `epoch_segments`. The ledger waits for a verified document in that epoch for every listed segment before superseding older epochs of the same source. Missing or skipped days keep the old documents available. Untagged legacy epochs require a separate migration. Recall excludes superseded document tags before ranking. Observations without document tags still require a post-recall check of every parent.
 
 Old ledgers stay in place. Reads verify original tags and interpret `assistant_only` and `owner_only` as private and `shared_with_workers` as shared. Legacy project scopes, project source IDs and overloaded topic slugs supply missing project coordinates. Authorized document tags select older records and global shares without a native project tag.
 

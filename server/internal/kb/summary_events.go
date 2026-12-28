@@ -88,6 +88,7 @@ func (s *Store) withdrawSummaryLocked(kind, id string, reason string) error {
 }
 
 func (s *Store) publishSummaryRef(ref kbwire.DurableSourceRef) error {
+	ref.ObservedAt = ref.ObservedAt.In(s.Zone())
 	return s.publishSourceEvent(kbwire.DurableEvent{
 		EventID: sourceEventID(ref), Kind: kbwire.SourceUpdated, ObservedAt: ref.ObservedAt,
 		SourceRefs: []kbwire.DurableSourceRef{ref},
@@ -178,6 +179,7 @@ func (s *Store) ReadSummaryRef(ref kbwire.DurableSourceRef) (kbwire.RetainMateri
 	if !material.Ref.Equal(ref) {
 		return kbwire.RetainMaterial{}, kbwire.SourceSuperseded, nil
 	}
+	material.Ref.ObservedAt = ref.ObservedAt
 	return material, kbwire.SourceAvailable, nil
 }
 

@@ -1294,6 +1294,15 @@ and it waits while an older page or a fold's range is on its way. The continuity
 transcript changes; duration metadata and realtime display rows also reuse unchanged inputs instead of rebuilding per
 session-list event. Item aliases and live overlays invalidate the display projection whenever they change.
 
+Assistant conversation feeds (`TasksStore`): an open conversation keeps every card it loaded. When its page closes, the feed is
+cut to its newest 2,000 cards and 4,000,000 characters at once, not with its next card, which may never come. Feeds nobody
+reads share those 4,000,000 characters and number at most 24; the least recently used are forgotten first. The main chat
+widget (what it reads of the main conversation also serves the Overview) and the assist overlay read a feed with no page open:
+they collect `feedsFor`, and the feed is cut like a closed one's but not forgotten until they stop. A cut or forgotten feed is
+read whole again when its conversation is opened; until the hub answers, or offline, a forgotten one shows no cards. A
+reconnect reads the feeds still held, except those that were cut and that nobody reads. Tests: `FeedRetentionTest`,
+`StoreMainChatTrayTest`.
+
 An inbox with a hub connection refreshes on inbox invalidations and reconnect, plus explicit page reads. Snapshot subscribers
 include the shell and capsule, so their count only starts a slow five-minute poll that backs up missed events. Transports
 without a hub event stream keep the 15-second polling fallback.
@@ -1305,6 +1314,11 @@ snapshots are trimmed from their oldest messages to stay under 512 KiB when save
 cached whole histories) are skipped before reading or decoding; such files are preserved but cannot provide offline first
 paint. The latest page and older-history cursors remain available online. Rolling back this change restores the previous
 cache-restore policy without a cache migration or data deletion.
+
+In memory, `LarkInboxRepository` keeps the windows on screen and the last four closed ones. `RealInboxRepository` has a copy of
+the messages of the last eight chats opened (`acceptLarkWindow`, `trimWindows`), for Hand to AI and for the manager a chat was
+opened as; a chat with a reply still to send keeps its copy until the reply is out, and one with a refused reply for as long
+as the outbox holds it.
 
 Inbox/assistant JSON requests stream into the decoder on `Dispatchers.IO`, without first retaining a complete byte array and string. A process-wide permit covers request through decoding, so simultaneous repositories and pairing scopes cannot accumulate buffered responses while waiting to parse. Waiting callers are cancellable; decoding checks both coroutine cancellation and the current pairing before reading chunks and before returning a result.
 

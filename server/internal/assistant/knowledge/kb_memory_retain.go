@@ -75,8 +75,11 @@ func (c *Component) memoryRetainLane() *Lane {
 		var n int
 		if err == nil {
 			n, err = c.consumeSourceEvents(round, e, consumer, memoryRetainBatch, func(ctx context.Context, event kbwire.DurableEvent) error {
-				return c.settleMemoryRetainEvent(ctx, e, store, consumer, event, time.Now)
+				return c.scheduleRetainEvent(ctx, e, store, consumer, event)
 			})
+			if round.Err() == nil {
+				err = errors.Join(err, c.drainChatWindows(round, e, consumer, time.Now()))
+			}
 		}
 		if err != nil || n < memoryRetainBatch {
 			due = time.Now().Add(time.Minute)
@@ -185,6 +188,10 @@ func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer k
 	case kbwire.SourceSummary:
 		return c.retainSummaryMaterial(ctx, e, consumer, ref, pending, event)
 	}
+	return c.retainChatMaterial(ctx, e, consumer, ref, pending, position)
+}
+
+func (c *Component) retainChatMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending, position kbwire.EventPosition) (*kbwire.RetainMaterial, error) {
 	chat, raw, status, err := e.Store.ReadSourceRef(ref)
 	if err != nil {
 		return nil, err
@@ -246,7 +253,8 @@ func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer k
 	if strings.TrimSpace(string(raw)) == "" {
 		return nil, nil
 	}
-	return &kbwire.RetainMaterial{Ref: ref, Context: kbwire.RetainContext("Conversation", chat.Name), ArchiveSource: chat.Source, Connector: chat.Connector, Categories: cats, Content: string(raw)}, nil
+	sourceContext := kbwire.RetainContext("Conversation", chat.Name) + "\nThe speaker label \"我\" identifies the local user, not the assistant." // i18n-ignore: literal archive speaker label
+	return &kbwire.RetainMaterial{Ref: ref, Context: sourceContext, ArchiveSource: chat.Source, Connector: chat.Connector, Categories: cats, Content: string(raw)}, nil
 }
 
 func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending) (*kbwire.RetainMaterial, error) {

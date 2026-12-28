@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps/phonefallback"
@@ -452,6 +453,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	}
 	h.push = newPusher(cfg.dir, h.store, h.logf)
 	h.push.quiesce = &h.quiesce
+	h.push.cardWrites = pushapp.NewCardWriter(database, h.push.writeGate(), h.logf)
 	h.push.revoked = h.isDeviceRevoked
 	h.push.web = newWebPusher(h.store, h.logf) // browsers' subscriptions and the VAPID key, in the hub's settings (#7459)
 	h.push.web.quiesce = &h.quiesce
@@ -538,6 +540,9 @@ func (h *Hub) closeDatabaseAfterWorkers(cancel context.CancelFunc, closeDatabase
 		}
 		return h.push.mirrorSent(ctx)
 	})
+	if h.push != nil && h.push.cardWrites != nil {
+		_ = h.shutdown.step(h, "card delivery attempts", h.push.cardWrites.Close)
+	}
 	closed := h.shutdown.step(h, "close database", closeDatabase)
 	return errors.Join(hello, nodes, handover, push, closed)
 }
@@ -687,7 +692,7 @@ func (h *Hub) writePhoneTools(registration db.PhoneToolRegistration) {
 // first for every conversation and agent (app.call phone, fleet_link.go).
 func (h *Hub) phoneToolList() []proto.Tool {
 	hints := h.phoneDeviceHints()
-	access := h.phoneToolAccess()
+	access := h.defaultModuleState()
 	h.mu.Lock()
 	ids := make([]string, 0, len(h.phoneTools))
 	for id := range h.phoneTools {
@@ -789,7 +794,7 @@ func (h *Hub) callPhoneWithWaitAutonomous(ctx context.Context, name string, args
 }
 
 func (h *Hub) callPhoneWithWaitAutonomousV2(ctx context.Context, name string, args json.RawMessage, report func(proto.MCPWaitKind), autonomous bool) assistantwire.PhoneCallResponse {
-	if policy, declared := taskcaps.PhoneToolPolicyFor(name); declared && !h.phoneToolAccess().Allowed(policy) {
+	if policy, declared := taskcaps.PhoneToolPolicyFor(name); declared && !h.defaultModuleState().Allowed(policy) {
 		return phonefallback.DisabledResponse(policy.DisabledReply())
 	}
 	if result, handled := h.phoneWriteTool(ctx, name, args); handled {
