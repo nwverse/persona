@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskfiles"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -104,7 +105,7 @@ func (e extensionSink) typing(ctx context.Context, on bool) {
 // action is the owner's action the hub handed over with it: what it answers, it answers with that.
 func (s *Service) receiveChannelMessage(ctx context.Context, binding threadBindingRef, m channel.Message, action string, delivery *channelDelivery) (*channel.Run, error) {
 	hooks := s.channelReceiveHooks(ctx, &binding, m.ID, delivery)
-	run, _, err := channelpace.Receive(ctx, channelPorts{s}, bindingToChannelpace(binding), m, action, hooks)
+	run, _, err := channelpace.Receive(ctx, channelPorts{s}, channelData{s}, bindingToChannelpace(binding), m, action, hooks)
 	if errors.Is(err, channelpace.ErrAdmissionChanged) {
 		return nil, errChannelAdmissionChanged
 	}
@@ -132,14 +133,14 @@ func (s *Service) channelReceiveHooks(ctx context.Context, binding *threadBindin
 			}
 		}
 	}
-	applyRoute := func(target string) (channelpace.Binding, error) {
+	applyRoute := func(target channel.Target) (channelpace.Binding, error) {
 		var err error
 		if delivery != nil {
 			err = s.applyChannelRouteCommand(ctx, binding, delivery, target)
-		} else if target == channel.TargetNew && binding.isThread() {
+		} else if target.Kind == channel.TargetNew && binding.isThread() {
 			err = s.resetThreadBinding(binding)
 		} else {
-			err = s.setChannelTarget(ctx, *binding, channel.Target{Kind: target})
+			err = s.setChannelTarget(ctx, *binding, target)
 		}
 		// The route op refreshes the root ref's generation in place; hand the refreshed value back so channelpace's
 		// snapshot matches the pointer HEAD's post-command currency check read.
@@ -167,21 +168,6 @@ func (s *Service) channelReceiveHooks(ctx context.Context, binding *threadBindin
 	return channelpace.NewReceiveHooks(delivery != nil, reply, commandReply, applyRoute, singleUseCheckpoint, commandCheckpoint, forward)
 }
 
-// handleChannelCommand runs one of the commands every channel has; false (and the text to send on) for one it does not
-// know: it may be the conversation's own (/compact).
-func (s *Service) handleChannelCommand(ctx context.Context, binding *threadBindingRef, messageID, text string, plugin func() channel.View, delivery *channelDelivery) (bool, string, error) {
-	h := s.channelReceiveHooks(ctx, binding, messageID, delivery)
-	applyRoute := func(target string) error {
-		_, err := h.ApplyRouteHook()(target)
-		return err
-	}
-	handled, rest, err := channelpace.HandleCommand(ctx, channelPorts{s}, bindingToChannelpace(*binding), messageID, text, plugin,
-		delivery != nil, h.CommandReplyHook(), applyRoute, h.CommandCheckpointHook())
-	if errors.Is(err, channelpace.ErrAdmissionChanged) {
-		return handled, rest, errChannelAdmissionChanged
-	}
-	return handled, rest, err
-}
 func (s *Service) channelTarget(ctx context.Context, id string) (resolvedTarget, error) {
 	v, _ := s.pluginChannel(ctx, id)
 	return s.channelTargetFor(ctx, id, v, channel.Message{})
@@ -693,6 +679,69 @@ func (p channelPorts) LastBase(ctx context.Context, machine, session string) (in
 }
 func (p channelPorts) UserSpoke(ctx context.Context, machine, session string) {
 	p.s.UserSpoke(ctx, SessionRef{MachineID: machine, SessionID: session})
+}
+// channelData is the core as every channel's commands read it (botcard.CommandData): the Lark module's host has it too.
+type channelData struct{ s *Service }
+
+func (d channelData) Conversations(ctx context.Context) ([]proto.Session, string) {
+	return d.s.conversations(ctx, false, "")
+}
+
+func (d channelData) ConversationName(sess proto.Session, main string) string {
+	return conversationName(sess, main)
+}
+
+func (d channelData) Devices(ctx context.Context) []Device { return d.s.devices(ctx) }
+
+func (d channelData) Device(ctx context.Context, id string) (Device, bool) {
+	return d.s.device(ctx, id)
+}
+
+func (d channelData) Sessions(ctx context.Context, machine string) ([]proto.Session, error) {
+	return d.s.sessions(ctx, machine)
+}
+
+func (d channelData) UseHerdrTabName(ctx context.Context) bool { return d.s.useHerdrTabName(ctx) }
+
+func (d channelData) SessionNamesAs(sess proto.Session, preferTab bool) (string, string) {
+	return feishuSessionNames(sess, preferTab)
+}
+
+func (d channelData) MainChat(ctx context.Context) (string, string) {
+	cfg := d.s.settings(ctx)
+	return cfg.Main, cfg.mainRouteMachine()
+}
+
+func (d channelData) SessionModelCatalog(ctx context.Context, q assistantwire.ChatModelQuery) (assistantwire.ChatModelCatalog, error) {
+	return d.s.models().SessionExecutionView(ctx, q, d.s.spaceConversationDispatch(ctx, q.Target.Space), d.s.sendModel)
+}
+
+func (d channelData) SwitchSessionModel(ctx context.Context, q assistantwire.ChatModelSwitchReq) (assistantwire.ChatModelSwitchResult, error) {
+	// The chat journal and launcher inventory use the live computer. The
+	// switch resolves the registered root separately for its durable operation.
+	if d := d.s.logicalHistory().PhysicalDevices(); d != nil {
+		q.Target.MachineID = d.Canonical(q.Target.MachineID)
+	}
+	return d.s.convswitch().ChatSwitch(ctx, q)
+}
+
+func (d channelData) ApplyModel(ctx context.Context, kind string, params map[string]any) error {
+	return d.s.models().ApplyModel(ctx, kind, params)
+}
+
+func (d channelData) StartAgent(ctx context.Context, machine string, params map[string]any) (proto.Session, error) {
+	prompt, _ := params["prompt"].(string)
+	params["tab_name"] = localTabName(prompt)
+	return d.s.startChatAgent(ctx, machine, params)
+}
+
+func (d channelData) TasksOverview(ctx context.Context) ([]*botcard.Card, []string) {
+	var cards []*botcard.Card
+	var fallbacks []string
+	for _, oc := range d.s.tasksOverview(ctx) {
+		cards, fallbacks = append(cards, oc.card), append(fallbacks, oc.fallback)
+	}
+	return cards, fallbacks
 }
 func targetToChannelpace(t resolvedTarget) channelpace.Target {
 	return channelpace.NewTarget(t.machine, t.machineName, t.label, t.session, t.main, t.isNew)

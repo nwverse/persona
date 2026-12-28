@@ -183,6 +183,21 @@ func ended(t *testing.T, s *assistant.Service, h *conversationHub, cond func(ask
 	}
 }
 
+// eventually looks every few milliseconds until cond holds, and reports whether it did within d.
+func eventually(t *testing.T, d time.Duration, cond func() bool) bool {
+	t.Helper()
+	tick, end := time.NewTicker(10*time.Millisecond), time.After(d)
+	defer tick.Stop()
+	for !cond() {
+		select {
+		case <-tick.C:
+		case <-end:
+			return cond()
+		}
+	}
+	return true
+}
+
 func asked(n int) func([]map[string]any, map[string][]string) bool {
 	return func(asks []map[string]any, _ map[string][]string) bool { return len(asks) >= n }
 }
