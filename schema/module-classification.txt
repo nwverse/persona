@@ -1038,6 +1038,7 @@ go server/internal/node/hooks/readonlyguard core
 go server/internal/node/hooks/reportindex core
 go server/internal/node/hubwatch core
 go server/internal/node/imessageport core
+go server/internal/node/integration/policyrefresh core
 go server/internal/node/integration/runtime core
 go server/internal/node/integration/sessionops core
 go server/internal/node/iphoneport core
@@ -1141,6 +1142,7 @@ go server/internal/quotacli core
 go server/internal/readonlycmd core
 go server/internal/readonlycmd/readonlywire core
 go server/internal/recordingcli core
+go server/internal/recordinghost recording
 go server/internal/recordingwire core
 go server/internal/recordingspeakers core
 go server/internal/recordingspeakers/recordingspeakersadapt core
