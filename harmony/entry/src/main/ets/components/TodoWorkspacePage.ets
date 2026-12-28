@@ -110,6 +110,14 @@ class BoundTodoSection {
   }
 }
 
+class PhoneFilterButtonModifier implements AttributeModifier<ButtonAttribute> {
+  private readonly side: number;
+  constructor(side: number) { this.side = side; }
+  applyNormalAttribute(button: ButtonAttribute): void {
+    button.width(this.side).aspectRatio(1).padding(0).backgroundColor(Color.Transparent);
+  }
+}
+
 @ComponentV2
 export struct TodoWorkspacePage {
   @Require @Param model: ClientModel;
@@ -3523,20 +3531,18 @@ export struct TodoWorkspacePage {
         SymbolGlyph(Symbols.filter).fontSize(Tokens.symbolFont).fontColor([Colors.link])
       }
     }
-    .buttonStyle(ButtonStyleMode.TEXTUAL)
-    .width(phone ? this.phoneMeasure(44, 57.7) : Tokens.chrome)
-    .height(phone ? this.phoneMeasure(44, 57.7) : Tokens.chrome)
-    .padding(0)
-    .backgroundColor(Color.Transparent)
-    .fontColor(Colors.ink)
-    .responseRegion(phone
-      ? { x: 0, y: 0, width: '100%', height: '100%' }
-      : { x: -Tokens.fine, y: -Tokens.fine, width: Tokens.touch, height: Tokens.touch })
+    .attributeModifier(phone ? new PhoneFilterButtonModifier(this.phoneMeasure(44, 57.7)) : ButtonStyles.chrome)
     .accessibilityText(phone
       ? tr('phone_todo_filter_sort') + ' · ' + this.dueFilterLabel(this.workspace.dueFilter) + ' · ' + tr('flow_todo_' + this.workspace.order)
       : tr('todo_filter_status') + ' · ' + this.statusOptions()[this.statusIndex()].value + ' · ' + this.groupOptions()[Math.max(0, this.groupIndex())].value)
     .bindMenu(this.todoFiltersMenu)
     .id('todos.filters')
+  }
+
+  private dueShowAllPadding(phone: boolean): Padding | Length {
+    if (phone) return 0;
+    const pad: Padding = { left: 6, right: 6 };
+    return pad;
   }
 
   @Builder private dueShowAllButton(phone: boolean) {
@@ -3550,7 +3556,7 @@ export struct TodoWorkspacePage {
           : Tokens.typeLineHeightVp('secondary', nativeEnvironment.fontScale, this.listCompact()))
         .fontColor(Colors.link)
     }
-    .padding(phone ? { left: 0, right: 0 } : { left: 6, right: 6 })
+    .padding(this.dueShowAllPadding(phone))
     .constraintSize(phone
       ? { minHeight: 0 }
       : { minHeight: Math.max(36, Math.ceil(22 * Math.min(nativeEnvironment.fontScale, Tokens.interfaceScaleFor(17))) + 8) })

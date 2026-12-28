@@ -3063,7 +3063,7 @@ export class NativeLiveView {
         abilityParameters: spec.customAbilityParams
       };
       primary.layoutData = customLayout;
-    } else if (spec.layoutKind === 'progress') {
+    } else if (spec.layoutKind === 'progress' && liveViewManager.LayoutType?.LAYOUT_TYPE_PROGRESS !== undefined) {
       const progressLayout: liveViewManager.ProgressLayout = {
         layoutType: liveViewManager.LayoutType.LAYOUT_TYPE_PROGRESS,
         progress: spec.progressPercent,
@@ -3072,7 +3072,8 @@ export class NativeLiveView {
         indicatorType: liveViewManager.IndicatorType.INDICATOR_TYPE_UNDISPLAYED
       };
       primary.layoutData = progressLayout;
-    } else if (spec.layoutKind === 'pickup' && spec.pickupTitle && spec.pickupContent) {
+    } else if (spec.layoutKind === 'pickup' && spec.pickupTitle && spec.pickupContent &&
+      liveViewManager.LayoutType?.LAYOUT_TYPE_PICKUP !== undefined) {
       const pickupLayout: liveViewManager.PickupLayout = {
         layoutType: liveViewManager.LayoutType.LAYOUT_TYPE_PICKUP,
         title: spec.pickupTitle,

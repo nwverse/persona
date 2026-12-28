@@ -76,6 +76,7 @@ const ALLOWED_DEMO_REPO_IMPORTERS = new Set([
 
 const CONTROL_KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'new', 'typeof', 'throw']);
 const METHOD_DECL_RE = /^  (?:(?:public|private|protected|static|readonly|async|override|get|set)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>{}()]*>)?\s*\(/;
+const MULTILINE_TRANSPORT_MEMBER_RE = /\bthis\s*\.\s*transport\s*(?:\?\.|\.)/;
 
 function stripCommentsPreservingLines(source) {
   let out = '';
@@ -142,6 +143,36 @@ function stripCommentsPreservingLines(source) {
   return out;
 }
 
+function stripStringLiterals(cleanedSource) {
+  let out = '';
+  let i = 0;
+  let inStr = '';
+  while (i < cleanedSource.length) {
+    const ch = cleanedSource[i];
+    if (inStr) {
+      if (ch === '\\' && i + 1 < cleanedSource.length) {
+        out += cleanedSource[i + 1] === '\n' ? ' \n' : '  ';
+        i += 2;
+      } else if (ch === inStr) {
+        out += ' ';
+        inStr = '';
+        i += 1;
+      } else {
+        out += ch === '\n' ? '\n' : ' ';
+        i += 1;
+      }
+    } else if (ch === "'" || ch === '"' || ch === '`') {
+      out += ' ';
+      inStr = ch;
+      i += 1;
+    } else {
+      out += ch;
+      i += 1;
+    }
+  }
+  return out;
+}
+
 function lineCount(source) {
   if (!source.length) return 0;
   return source.replace(/\r?\n$/, '').split(/\r?\n/).length;
@@ -195,9 +226,13 @@ function extractCallBody(source) {
   const callIdx = lines.findIndex((line) => /^  async\s+call\s*\(/.test(line));
   assert.ok(callIdx >= 0, 'Could not locate DemoRepository.call()');
 
+  let seenOpenParen = false;
+  let parenDepth = 0;
+  let paramsClosed = false;
   let depth = 0;
   let bodyStarted = false;
   const bodyLines = [];
+
   for (let i = callIdx; i < lines.length; i += 1) {
     const line = lines[i];
     bodyLines.push(line);
@@ -212,6 +247,16 @@ function extractCallBody(source) {
         }
       } else if (c === "'" || c === '"' || c === '`') {
         inStr = c;
+      } else if (!paramsClosed) {
+        if (c === '(') {
+          parenDepth += 1;
+          seenOpenParen = true;
+        } else if (c === ')') {
+          parenDepth -= 1;
+          if (seenOpenParen && parenDepth === 0) {
+            paramsClosed = true;
+          }
+        }
       } else if (c === '{') {
         depth += 1;
         bodyStarted = true;
@@ -245,6 +290,55 @@ function extractRestPrefixes(callBody) {
   return prefixes;
 }
 
+function findHubTransportBypassMethods(source) {
+  const cleaned = stripCommentsPreservingLines(source);
+  const codeOnly = stripStringLiterals(cleaned);
+  const lines = codeOnly.split(/\r?\n/);
+  const classStart = lines.findIndex((line) => /^export\s+class\s+HubRepository\b/.test(line));
+  assert.ok(classStart >= 0, 'Could not locate class HubRepository');
+
+  let depth = 0;
+  let started = false;
+  let currentMethod = '<class>';
+  const methodBodies = new Map();
+
+  for (let i = classStart; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (started && depth === 1) {
+      const m = line.match(METHOD_DECL_RE);
+      if (m && !CONTROL_KEYWORDS.has(m[1])) {
+        currentMethod = m[1];
+      }
+    }
+    if (!methodBodies.has(currentMethod)) {
+      methodBodies.set(currentMethod, []);
+    }
+    methodBodies.get(currentMethod).push(line);
+
+    for (let j = 0; j < line.length; j += 1) {
+      const c = line[j];
+      if (c === '{') {
+        depth += 1;
+        started = true;
+      } else if (c === '}') {
+        depth -= 1;
+      }
+    }
+    if (started && depth === 0) {
+      break;
+    }
+  }
+
+  const transportMethods = new Set();
+  for (const [name, bodyLines] of methodBodies.entries()) {
+    const body = bodyLines.join('\n');
+    if (MULTILINE_TRANSPORT_MEMBER_RE.test(body)) {
+      transportMethods.add(name);
+    }
+  }
+  return [...transportMethods].filter((name) => !CORE_TRANSPORT_METHODS.has(name)).sort();
+}
+
 function walkSourceFiles(dir) {
   const results = [];
   for (const entry of readdirSync(dir)) {
@@ -273,67 +367,65 @@ test('Wave 30: DemoRepository.ets line count, method count, and REST resource pr
     `DemoRepository.ets method count grew to ${methods.length} (frozen ceiling: ${MAX_DEMO_REPO_METHODS})`
   );
 
-  const prefixes = extractRestPrefixes(extractCallBody(source));
+  const callBody = extractCallBody(source);
+  const prefixes = extractRestPrefixes(callBody);
+  assert.ok(prefixes.size > 0, 'DemoRepository.call() prefix extractor returned 0 prefixes');
   assert.equal(FROZEN_REST_PREFIXES.size, MAX_REST_PREFIXES);
-  assert.ok(
-    prefixes.size <= MAX_REST_PREFIXES,
-    `DemoRepository.call() dispatches ${prefixes.size} top-level REST prefixes (frozen ceiling: ${MAX_REST_PREFIXES})`
+  assert.equal(
+    prefixes.size,
+    MAX_REST_PREFIXES,
+    `DemoRepository.call() extracted ${prefixes.size} top-level REST prefixes (expected ${MAX_REST_PREFIXES})`
   );
-  const addedPrefixes = [...prefixes].filter((p) => !FROZEN_REST_PREFIXES.has(p)).sort();
   assert.deepEqual(
-    addedPrefixes,
-    [],
-    `DemoRepository.call() added new top-level REST prefix(es): ${addedPrefixes.join(', ')}`
+    [...prefixes].sort(),
+    [...FROZEN_REST_PREFIXES].sort(),
+    'DemoRepository.call() top-level REST prefixes drifted from the frozen 37-prefix set'
+  );
+});
+
+test('Wave 30: ratchet extractors handle default object params and multiline transport bypasses', () => {
+  const source = readFileSync(DEMO_REPO_PATH, 'utf8');
+  const mutatedDemo = source.replace(
+    "if (resource === 'workspaces') return this.workspacesRoute(parts, verb);",
+    "if (resource === 'workspaces') return this.workspacesRoute(parts, verb);\n    if (resource === 'rogue-new-route') return {};"
+  );
+  assert.notEqual(mutatedDemo, source, 'mutation anchor in DemoRepository.call() must match');
+  const mutatedPrefixes = extractRestPrefixes(extractCallBody(mutatedDemo));
+  assert.equal(mutatedPrefixes.size, MAX_REST_PREFIXES + 1);
+  assert.ok(mutatedPrefixes.has('rogue-new-route'));
+
+  const syntheticHub = `
+export class HubRepository {
+  async requestDirect(): Promise<void> {
+    return this.transport.request('/ok');
+  }
+  async patchUIPlacements(): Promise<void> {
+    return this.transport.request('/placements');
+  }
+  async multilineBypass(): Promise<void> {
+    return this.transport
+      /* comment across lines */
+      .request('/sneaky');
+  }
+  async optionalMultilineBypass(): Promise<void> {
+    return this
+      .transport
+      ?.upload('/sneaky-upload');
+  }
+  async stringOnlyNotBypass(): Promise<string> {
+    return 'this.transport.request()';
+  }
+}
+`;
+  assert.deepEqual(
+    findHubTransportBypassMethods(syntheticHub),
+    ['multilineBypass', 'optionalMultilineBypass', 'patchUIPlacements']
   );
 });
 
 test('Wave 30: HubRepository non-core this.transport.* bypasses match the exact 3-method allowlist', () => {
   const source = readFileSync(HUB_REPO_PATH, 'utf8');
-  const cleaned = stripCommentsPreservingLines(source);
-  const lines = cleaned.split(/\r?\n/);
-  const classStart = lines.findIndex((line) => /^export\s+class\s+HubRepository\b/.test(line));
-  assert.ok(classStart >= 0, 'Could not locate class HubRepository');
-
-  let depth = 0;
-  let started = false;
-  let currentMethod = '<class>';
-  const transportMethods = new Set();
-
-  for (let i = classStart; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (started && depth === 1) {
-      const m = line.match(METHOD_DECL_RE);
-      if (m && !CONTROL_KEYWORDS.has(m[1])) {
-        currentMethod = m[1];
-      }
-    }
-    if (/\bthis\.transport\./.test(line)) {
-      transportMethods.add(currentMethod);
-    }
-    let inStr = '';
-    for (let j = 0; j < line.length; j += 1) {
-      const c = line[j];
-      if (inStr) {
-        if (c === '\\') {
-          j += 1;
-        } else if (c === inStr) {
-          inStr = '';
-        }
-      } else if (c === "'" || c === '"' || c === '`') {
-        inStr = c;
-      } else if (c === '{') {
-        depth += 1;
-        started = true;
-      } else if (c === '}') {
-        depth -= 1;
-      }
-    }
-    if (started && depth === 0) {
-      break;
-    }
-  }
-
-  const nonCore = [...transportMethods].filter((name) => !CORE_TRANSPORT_METHODS.has(name)).sort();
+  const nonCore = findHubTransportBypassMethods(source);
   const unexpected = nonCore.filter((name) => !ALLOWED_NON_CORE_TRANSPORT_BYPASSES.has(name));
   assert.deepEqual(
     unexpected,

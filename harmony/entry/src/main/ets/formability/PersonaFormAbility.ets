@@ -228,11 +228,17 @@ export default class PersonaFormAbility extends FormExtensionAbility {
         const formName = committed.names[targetId] ||
           (targetId === formId ? 'TodosInteractiveWidget' : 'PersonaWidgetCard');
         const binding = this.buildBindingForForm(formName, dim, committed.legacy, committed.cards);
-        formProvider.updateForm(targetId, binding).catch((err: Object) => {
-          if (isPermanentFormUpdateError(err)) {
+        try {
+          formProvider.updateForm(targetId, binding).catch((err: Object) => {
+            if (isPermanentFormUpdateError(err)) {
+              void this.forgetForm(targetId);
+            }
+          });
+        } catch (err) {
+          if (isPermanentFormUpdateError(err as Object)) {
             void this.forgetForm(targetId);
           }
-        });
+        }
       }
     } catch (_) {
       await this.pushFormUpdate(formId);

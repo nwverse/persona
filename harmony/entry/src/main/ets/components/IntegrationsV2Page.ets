@@ -1327,21 +1327,6 @@ export struct IntegrationsV2Page {
     .id('integrations.v2.refresh')
   }
 
-  @Builder private catalogRetryButton() {
-    if (this.loadError && !this.capabilityCatalog) {
-      Button(tr('retry'), { type: ButtonType.Capsule })
-        .constraintSize({ minHeight: Tokens.controlBar })
-        .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-        .backgroundColor(Colors.control)
-        .fontColor(Colors.link)
-        .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('caption'))
-        .maxFontScale(Tokens.typeMaxScale('caption'))
-        .onClick(() => { void this.loadCatalog(); })
-        .id('integrations.v2.retry')
-    }
-  }
-
   @Builder capabilityDetailView() {
     List({ space: Tokens.spaceM }) {
       ListItem() {
@@ -2069,7 +2054,16 @@ export struct IntegrationsV2Page {
               .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.danger)
               .layoutWeight(1)
-            this.catalogRetryButton()
+            Button(tr('retry'), { type: ButtonType.Capsule })
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .backgroundColor(Colors.control)
+              .fontColor(Colors.link)
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .onClick(() => { void this.loadCatalog(); })
+              .id('integrations.v2.retry')
           }
           .width('100%')
           .padding(Tokens.spaceL)
@@ -2266,7 +2260,16 @@ export struct IntegrationsV2Page {
               .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.danger)
               .layoutWeight(1)
-            this.catalogRetryButton()
+            Button(tr('retry'), { type: ButtonType.Capsule })
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .backgroundColor(Colors.control)
+              .fontColor(Colors.link)
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .onClick(() => { void this.loadCatalog(); })
+              .id('integrations.v2.retry')
           }
           .width('100%')
           .padding(Tokens.spaceL)
