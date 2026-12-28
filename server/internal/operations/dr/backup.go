@@ -116,6 +116,9 @@ func createBackup(ctx context.Context, opts backupOpts) (backupResult, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return backupResult{}, err
 	}
+	if opts.databaseURL != "" && !opts.homeExplicit && opts.home == identity.HomeDir() {
+		opts.home = ""
+	}
 	if opts.timeout <= 0 {
 		opts.timeout = defaultDRTimeout
 	}
