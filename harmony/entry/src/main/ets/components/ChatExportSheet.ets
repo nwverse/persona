@@ -60,6 +60,7 @@ export struct ChatExportSheet {
   private traceCurrent: () => boolean = (): boolean => false;
   private stopTraceObserver: (() => void) | undefined;
   private harmonyShareId: string = 'chat-export:' + util.generateRandomUUID();
+  private capturedCardPaths: Map<string, string> = new Map();
 
   aboutToAppear(): void {
     this.mounted = true;
@@ -108,13 +109,27 @@ export struct ChatExportSheet {
             return { clarifyMessage: tr('harmony_share_empty') };
           }
           const pngUri = await this.captureCardPngUri();
+          const capturedPath = pngUri ? (this.capturedCardPaths.get(pngUri) || '') : '';
+          if (pngUri) this.capturedCardPaths.delete(pngUri);
           if (!shareCurrent()) {
+            if (capturedPath) {
+              try { await fileIo.unlink(capturedPath); } catch (err) {
+                const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
+                console.warn('cleanup:export_share_stale_unlink', typeof code === 'number' ? code : 0);
+              }
+            }
             return { clarifyMessage: tr('harmony_share_empty') };
           }
           const fileData = pngUri
             ? buildFileSharedData(uniformTypeDescriptor.UniformDataType.PNG, pngUri, snapshotTitle, '', appBundleName)
             : undefined;
           if (fileData) return { data: fileData };
+          if (capturedPath) {
+            try { await fileIo.unlink(capturedPath); } catch (err) {
+              const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
+              console.warn('cleanup:export_share_unused_unlink', typeof code === 'number' ? code : 0);
+            }
+          }
         }
         if (!shareCurrent()) {
           return { clarifyMessage: tr('harmony_share_empty') };
@@ -140,6 +155,7 @@ export struct ChatExportSheet {
     let pixelMap: image.PixelMap | undefined = undefined;
     let packer: image.ImagePacker | undefined = undefined;
     let filePath = '';
+    let resultUri = '';
     let completed = false;
     const owner = this.model;
     const target = owner.target();
@@ -175,13 +191,16 @@ export struct ChatExportSheet {
       }
       if (!current()) return '';
       completed = true;
-      return fileUri.getUriFromPath(filePath);
+      resultUri = fileUri.getUriFromPath(filePath);
+      this.capturedCardPaths.set(resultUri, filePath);
+      return resultUri;
     } catch (_) {
       return '';
     } finally {
       try { await packer?.release(); } catch (_) {}
       try { await pixelMap?.release(); } catch (_) {}
       if (filePath && (!completed || !current())) {
+        if (resultUri) this.capturedCardPaths.delete(resultUri);
         try { await fileIo.unlink(filePath); } catch (err) {
           const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
           console.warn('cleanup:export_preview_unlink', typeof code === 'number' ? code : 0);

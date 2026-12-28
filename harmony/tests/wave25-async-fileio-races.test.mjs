@@ -1075,6 +1075,8 @@ test('P1 #5a/#5b/#5d: RemoteDocumentPage, ArchivePreviewView, and HealthReadOnly
     const method = extractMethod(src, '  private async exportCurrent(');
     let openGate = null;
     let openHit = null;
+    let truncGate = null;
+    let truncHit = null;
     let writes = 0;
     let truncates = 0;
     let toasts = 0;
@@ -1097,6 +1099,12 @@ test('P1 #5a/#5b/#5d: RemoteDocumentPage, ArchivePreviewView, and HealthReadOnly
       },
       async truncate(_fd, len) {
         truncates++;
+        if (truncGate) {
+          const g = truncGate; const h = truncHit;
+          truncGate = null; truncHit = null;
+          h?.resolve();
+          await g.promise;
+        }
         diskBytes = diskBytes.slice(0, len);
       },
       async write(_fd, buf) {
@@ -1110,7 +1118,8 @@ test('P1 #5a/#5b/#5d: RemoteDocumentPage, ArchivePreviewView, and HealthReadOnly
     const util = { TextEncoder: class { encodeInto(s) { return new globalThis.TextEncoder().encode(s); } } };
     const js = stripTypeScriptTypes(`class H {
       active = true; saveRevision = 0; savingExport = false;
-      model = { demo: false, scope: () => 's1' };
+      _scope = 's1';
+      model = { demo: false, scope: () => this._scope };
       history = { exporting: false, dataset: 'daily', exportError: '', exportDataset: async () => ({ filename: 'h.ndjson', ndjson: '{"ok":1}' }) };
       getUIContext() { return { getHostContext: () => ({}) }; }
       showToast() { this._toast(); }
@@ -1134,10 +1143,28 @@ test('P1 #5a/#5b/#5d: RemoteDocumentPage, ArchivePreviewView, and HealthReadOnly
     assert.deepEqual(closed, [73]);
     assert.equal(toasts, 0);
 
-    // Active happy path must truncate and write the new NDJSON payload cleanly
+    // P1 #5d r4: Scope switch during awaited fileIo.truncate() must abort before write()!
     h.active = true;
+    h._scope = 'acct-A';
     h.savingExport = false;
     closed.length = 0;
+    const tg = deferred(); const thit = deferred();
+    truncGate = tg; truncHit = thit;
+    const pTrunc = h.exportCurrent();
+    await thit.promise;
+    h._scope = 'acct-B';
+    tg.resolve();
+    await pTrunc;
+    assert.equal(writes, 0, 'HealthReadOnlyHistorySection must NOT write Account A payload when scope switches during truncate()');
+    assert.deepEqual(closed, [73]);
+    assert.equal(toasts, 0);
+
+    // Active happy path must truncate and write the new NDJSON payload cleanly
+    h.active = true;
+    h._scope = 'acct-B';
+    h.savingExport = false;
+    closed.length = 0;
+    truncates = 0;
     await h.exportCurrent();
     assert.equal(truncates, 1);
     assert.equal(writes, 1);
@@ -1398,6 +1425,7 @@ test('P1 #8: ChatExportSheet snapshots Markdown before awaits, guards native sha
 
   const js = stripTypeScriptTypes(`class ExportHarness {
     mounted = true; sharing = false; mode = 'card'; harmonyShareId = 'exp-1';
+    capturedCardPaths = new Map();
     capturedTraceKey = ''; traceCurrent = () => false; stopTraceObserver = undefined;
     traceCaptureEnabled = false; traceEntryCount = 0;
     _gen = 1;
@@ -1596,6 +1624,39 @@ test('P1 #8: ChatExportSheet snapshots Markdown before awaits, guards native sha
     showReject = false;
 
     assert.equal(unlinked.length, 1, 'temp PNG must be unlinked when dismissal overlaps packer.release() after rejected show()');
+  }
+
+  // Case F (P1 #8 r4): Dismissal in the microtask between captureCardPngUri() resolving and provider continuation -> must unlink PNG!
+  {
+    shows.length = 0; unlinked.length = 0; toasts.length = 0; registeredProvider = null;
+    const h = new ExportHarness();
+    h.getUIContext = () => ({
+      getHostContext: () => ({ cacheDir: '/cache', applicationInfo: { name: 'app.test', debug: false } }),
+      getComponentSnapshot: () => ({ get: async () => ({ async release() { pixelReleases++; } }) })
+    });
+    const origCapture = h.captureCardPngUri.bind(h);
+    let capturedUri = '';
+    h.captureCardPngUri = () => {
+      const p = origCapture();
+      // Registered BEFORE provider's `await this.captureCardPngUri()`: fires strictly after
+      // captureCardPngUri() finishes its finally block (still mounted!) and strictly before
+      // the provider resumes!
+      p.then((uri) => {
+        capturedUri = uri;
+        if (uri) h.mounted = false;
+      });
+      return p;
+    };
+    h.aboutToAppear();
+    assert.equal(typeof registeredProvider, 'function');
+
+    const reply = await registeredProvider();
+    assert.ok(capturedUri.endsWith('.png'), 'captureCardPngUri must have resolved with a written PNG URI');
+    assert.equal(reply.data, undefined, 'dismissed provider must return no share data');
+    assert.equal(reply.clarifyMessage, 'harmony_share_empty');
+    assert.equal(unlinked.length, 1, 'provider must unlink PNG when dismissed between captureCardPngUri() resolution and continuation');
+    assert.ok(unlinked[0].endsWith('.png'), 'unlinked path must be the captured PNG');
+    assert.equal(h.capturedCardPaths.size, 0, 'capturedCardPaths map must be cleaned up with no leak');
   }
 });
 

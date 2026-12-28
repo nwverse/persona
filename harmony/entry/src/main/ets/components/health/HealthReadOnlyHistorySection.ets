@@ -160,6 +160,7 @@ export struct HealthReadOnlyHistorySection {
       try {
         if (!this.active || rev !== this.saveRevision || scope !== this.model.scope()) return;
         await fileIo.truncate(file.fd, 0);
+        if (!this.active || rev !== this.saveRevision || scope !== this.model.scope()) return;
         await fileIo.write(file.fd, bytes.buffer as ArrayBuffer);
         wrote = true;
       } finally {
