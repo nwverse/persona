@@ -500,4 +500,125 @@ describe("the admin page's markets", () => {
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain("签名公钥 · private-two");
     expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain("m1-key-boom");
   });
+
+  it("reconciles parent markets when AddMarketDialog, TokenDialog, or KeysDialog closes before a same-scope mutation succeeds", async () => {
+    const deferred = <T,>() => {
+      let resolve!: (v: T) => void;
+      const promise = new Promise<T>((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+    const addMarketGate = deferred<Response>();
+    const tokenSaveGate = deferred<Response>();
+    const addKeyGate = deferred<Response>();
+    const reply = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
+
+    let serverMarkets: Market[] = [github("team-a"), github("team-b")];
+    setTransport(async (url, init) => {
+      const path = url.replace("/api/v1/admin", "").replace(/\?.*$/, "");
+      if (path === "/extensions") {
+        if (new Headers(init?.headers).get("X-Persona-Manager") === "!") return reply({ code: "invalid_manager" }, 400);
+        return reply({ extensions: [] });
+      }
+      if (path === "/extensions/-/markets" && (init?.method ?? "GET") === "GET") {
+        return reply({ markets: serverMarkets });
+      }
+      if (path === "/extensions/-/markets" && init?.method === "POST") {
+        return addMarketGate.promise;
+      }
+      if (path === "/extensions/-/markets/team-a/token" && init?.method === "PUT") {
+        return tokenSaveGate.promise;
+      }
+      if (path === "/extensions/-/markets/team-a/keys" && init?.method === "POST") {
+        return addKeyGate.promise;
+      }
+      if (path === "/extensions/-/catalog") return reply({ extensions: [] });
+      return reply({}, 404);
+    });
+
+    const settle = async () => {
+      for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
+    };
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+
+    act(() => root.render(<ExtensionMarkets onChanged={() => {}} />));
+    await settle();
+    expect(text()).toContain("team-a");
+    expect(text()).not.toContain("team-new");
+
+    // 1. AddMarketDialog: submit then close before response arrives on same assistant.
+    act(() => button("添加市场")!.click());
+    await settle();
+    const specInput = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
+    act(() => {
+      setter.call(specInput, "github:example/team-new");
+      specInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const addSubmit = [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === "添加") as HTMLButtonElement;
+    act(() => addSubmit.click());
+    await settle();
+    const cancelAdd = [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === "取消") as HTMLButtonElement;
+    act(() => cancelAdd.click());
+    await settle();
+
+    const addedMarket = github("team-new");
+    serverMarkets = [...serverMarkets, addedMarket];
+    act(() => addMarketGate.resolve(reply(addedMarket)));
+    await settle();
+    expect(text()).toContain("team-new");
+
+    // 2. TokenDialog: submit for team-a, then switch dialog to team-b before team-a resolves.
+    const tokenBtns = [...host.querySelectorAll("button")].filter((b) => b.textContent?.includes("添加 token"));
+    act(() => tokenBtns[0].click());
+    await settle();
+    const tokInput = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
+    act(() => {
+      setter.call(tokInput, "ghp_team_a");
+      tokInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const saveTokBtn = [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === "保存") as HTMLButtonElement;
+    act(() => saveTokBtn.click());
+    await settle();
+    const cancelTokBtn = [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === "取消") as HTMLButtonElement;
+    act(() => cancelTokBtn.click());
+    await settle();
+    act(() => tokenBtns[1].click());
+    await settle();
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("「team-b」的 token");
+
+    const updatedTokenA = { ...serverMarkets[0], has_token: true };
+    serverMarkets = [updatedTokenA, ...serverMarkets.slice(1)];
+    act(() => tokenSaveGate.resolve(reply(updatedTokenA)));
+    await settle();
+    expect(text()).toContain("token");
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("「team-b」的 token");
+    const closeTokB = [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === "取消") as HTMLButtonElement;
+    act(() => closeTokB.click());
+    await settle();
+
+    // 3. KeysDialog: submit for team-a, close and open team-b's KeysDialog before team-a resolves.
+    const keyBtns = [...host.querySelectorAll("button")].filter((b) => b.textContent?.includes("签名公钥"));
+    act(() => keyBtns[0].click());
+    await settle();
+    const keyInput = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
+    act(() => {
+      setter.call(keyInput, "ed25519:" + "E".repeat(43) + "=");
+      keyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const addKeyBtn = [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === "添加") as HTMLButtonElement;
+    act(() => addKeyBtn.click());
+    await settle();
+    const doneKeyBtn = [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === "完成") as HTMLButtonElement;
+    act(() => doneKeyBtn.click());
+    await settle();
+    act(() => keyBtns[1].click());
+    await settle();
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("签名公钥 · team-b");
+
+    const updatedKeysA = { ...serverMarkets[0], trusted_keys: { "3333333333333333": "ed25519:" + "E".repeat(43) + "=" } };
+    serverMarkets = [updatedKeysA, ...serverMarkets.slice(1)];
+    act(() => addKeyGate.resolve(reply(updatedKeysA)));
+    await settle();
+    expect(text()).toContain("1 把公钥");
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("签名公钥 · team-b");
+  });
 });
