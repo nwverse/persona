@@ -94,8 +94,9 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 		}
 		setSettings(t, s, func(v *Settings) { v.MachineID = "mac"; v.AgentMemorySearch = new(true) })
 		write(t, "projects/example/meta.json", `{"slug":"example"}`)
-		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "mac", SessionID: task.Origin}})
-		setSettings(t, s, func(v *Settings) { v.Main, v.Leaders = "main", []string{task.Origin, "scoped", "worker-guest"} })
+		setSettings(t, s, func(v *Settings) { v.Main = "main" })
+		env := todoEventEnv{todoEnv: &todoEnv{t: t, s: s, f: hub}}
+		env.leaders(task.Origin, "scoped", "worker-guest")
 		reader.CheckBoundOpenings(t, archive, s.knowledge, func(tc kbtoolstest.OpeningCase) *memoryapp.Dispatch {
 			s.origins.mu.Lock()
 			s.origins.m[tc.Source] = &convOrigin{Origin: tc.Kind, MachineID: "mac", Visitor: tc.Visitor}
