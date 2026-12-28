@@ -11,11 +11,7 @@ import (
 // phoneToolAccess reads the default manager's live hello once for the tool module gates.
 func (h *Hub) phoneToolAccess() taskcaps.ModuleState {
 	manager, online, _ := h.defaultManagerFeaturesState(h.defaultOwner(context.Background()))
-	return taskcaps.ModuleState{
-		Connected:      online,
-		Capabilities:   manager.Capabilities,
-		ModuleFeatures: h.managerModuleFeatures(manager),
-	}
+	return taskcaps.NewModuleState(online, manager.Capabilities, h.managerModuleFeatures(manager))
 }
 
 // phoneIPadOnlyAnswer is the declared immediate answer for an iPad-skipping tool when only an iPad is connected and

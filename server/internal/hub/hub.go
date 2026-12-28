@@ -701,7 +701,7 @@ func (h *Hub) phoneToolList() []proto.Tool {
 		isIPad := h.isRegIPadLocked(reg, hints)
 		for _, tool := range reg.Tools {
 			if policy, declared := taskcaps.PhoneToolPolicyFor(tool.Name); declared {
-				if isIPad && policy.SkipIPad || !access.Allowed(policy) {
+				if isIPad && policy.SkipIPad() || !access.Allowed(policy) {
 					continue
 				}
 			}
@@ -790,7 +790,7 @@ func (h *Hub) callPhoneWithWaitAutonomous(ctx context.Context, name string, args
 
 func (h *Hub) callPhoneWithWaitAutonomousV2(ctx context.Context, name string, args json.RawMessage, report func(proto.MCPWaitKind), autonomous bool) assistantwire.PhoneCallResponse {
 	if policy, declared := taskcaps.PhoneToolPolicyFor(name); declared && !h.phoneToolAccess().Allowed(policy) {
-		return phonefallback.DisabledResponse(policy.DisabledReply)
+		return phonefallback.DisabledResponse(policy.DisabledReply())
 	}
 	if result, handled := h.phoneWriteTool(ctx, name, args); handled {
 		return phonefallback.Response(result, nil)

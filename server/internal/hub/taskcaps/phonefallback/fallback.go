@@ -211,10 +211,10 @@ func NoIOSDeviceResponse(text string) assistantwire.PhoneCallResponse {
 // IPadOnlyResponse builds the tool family's declared iPad-only hint. handled is false when the policy does not skip
 // iPad, names no hint template, or another phone exists.
 func IPadOnlyResponse(policy taskcaps.PhoneToolPolicy, tool, ipad string, onlyIPad bool) (assistantwire.PhoneCallResponse, bool) {
-	if !onlyIPad || !policy.SkipIPad || policy.IPadOnlyHintTemplate == "" {
+	if !onlyIPad || !policy.SkipIPad() || policy.IPadOnlyHintTemplate() == "" {
 		return assistantwire.PhoneCallResponse{}, false
 	}
-	return NoIOSDeviceResponse(prompts.RenderPhoneToolNoIOSDevice(policy.IPadOnlyHintTemplate, ipad, tool)), true
+	return NoIOSDeviceResponse(prompts.RenderPhoneToolNoIOSDevice(policy.IPadOnlyHintTemplate(), ipad, tool)), true
 }
 
 // PrimaryOfflineResponse builds the PhoneCallResponse when the configured primary device is unreachable.

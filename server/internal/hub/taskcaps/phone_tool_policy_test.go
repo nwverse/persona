@@ -13,7 +13,7 @@ func TestPhoneToolPolicyDeclaresHealthFamily(t *testing.T) {
 		if !ok {
 			t.Fatalf("no declaration for %q", name)
 		}
-		if policy.Module != "health" || policy.SwitchCapability != "phone_health" || !policy.SkipIPad {
+		if policy.Module() != "health" || policy.SwitchCapability() != "phone_health" || !policy.SkipIPad() {
 			t.Fatalf("%s policy = %+v, want health gate and iPad skip", name, policy)
 		}
 	}
@@ -31,16 +31,16 @@ func TestPhoneToolPolicyGenericForDeclaredFamilies(t *testing.T) {
 		prefixes: []string{"phone_fictional_"},
 		names:    []string{"phone_fictional_exact"},
 		policy: PhoneToolPolicy{
-			Module:               "fictional",
-			SwitchCapability:     "fictional_switch",
-			SkipIPad:             true,
-			DisabledReply:        "fictional disabled",
-			IPadOnlyHintTemplate: "tools/fictional_no_ios",
+			module:               "fictional",
+			switchCapability:     "fictional_switch",
+			skipIPad:             true,
+			disabledReply:        "fictional disabled",
+			iPadOnlyHintTemplate: "tools/fictional_no_ios",
 		},
 	}}
 	for _, name := range []string{"phone_fictional_read", "phone_fictional_exact"} {
 		policy, ok := phoneToolPolicyFor(name, families)
-		if !ok || policy.Module != "fictional" || !policy.SkipIPad {
+		if !ok || policy.Module() != "fictional" || !policy.SkipIPad() {
 			t.Fatalf("declared fictional tool %q: %+v ok=%v", name, policy, ok)
 		}
 	}
