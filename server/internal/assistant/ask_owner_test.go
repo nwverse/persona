@@ -324,13 +324,19 @@ func TestQuietTaskPushesOnlyASharedCodexPlan(t *testing.T) {
 	rang := func(id string) []Notification {
 		return slices.DeleteFunc(e.f.pushed(), func(p Notification) bool { return p.CardID != id && (p.Interaction == nil || p.Interaction.ID != id) })
 	}
-	e.raise(question)
-	e.raise(plan)
+	e.raise(plan) // one card at a time: the supervisor hears of a task's cards of one second once
 	waitFor(t, "the plan is pushed", func() bool { return len(rang(plan.ID)) == 1 })
+	told := e.noticeWith("lead1", "Read the notes")
 	setMutes(e.s, Pins{Sessions: []string{"mac/worker-1"}})
 	muted := card("ix_1a1b2c3d4e5f6071", proto.IxPlan, "ExitPlanMode", "1. Sort the pages")
+	e.raise(question)
 	e.raise(muted)
-	if got := rang(plan.ID); !strings.Contains(e.noticeWith("lead1", "Sort the pages"), "a push of your own") || len(got) != 1 || len(rang(question.ID))+len(rang(muted.ID)) != 0 || got[0].Interaction != nil || got[0].DeviceID != "server" || got[0].SessionID != "conv1" ||
+	waitFor(t, "the supervisor has the muted plan", func() bool {
+		e.s.supervise.mu.Lock()
+		defer e.s.supervise.mu.Unlock()
+		return strings.Contains(e.s.supervise.asks[e.todo.ID], "Sort the pages")
+	})
+	if got := rang(plan.ID); !strings.Contains(told, "a push of your own") || len(got) != 1 || len(rang(question.ID))+len(rang(muted.ID)) != 0 || got[0].Interaction != nil || got[0].DeviceID != "server" || got[0].SessionID != "conv1" ||
 		!strings.Contains(got[0].Body, e.todo.Title) || strings.Contains(string(mustJSON(got)), "Read the notes") {
 		t.Fatalf("pushed for the plan %+v, for the question %+v, for the muted plan %+v", got, rang(question.ID), rang(muted.ID))
 	}
