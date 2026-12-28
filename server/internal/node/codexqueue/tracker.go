@@ -131,6 +131,12 @@ func (w *Withdrawals) MarkConsumed(sessionID, clientID string, now time.Time) {
 			delete(w.tracked, sessionID)
 		}
 	}
+	if bySession := w.withdrawn[sessionID]; bySession != nil {
+		delete(bySession, clientID)
+		if len(bySession) == 0 {
+			delete(w.withdrawn, sessionID)
+		}
+	}
 	w.consumed[key] = now
 	for k, at := range w.consumed {
 		if !withinWindow(at, now, consumedKeep) {
@@ -155,6 +161,14 @@ func (w *Withdrawals) MarkWithdrawn(sessionID, clientID string, now time.Time) b
 		if len(bySession) == 0 {
 			delete(w.tracked, sessionID)
 		}
+	}
+	for k, at := range w.consumed {
+		if !withinWindow(at, now, consumedKeep) {
+			delete(w.consumed, k)
+		}
+	}
+	if _, consumed := w.consumed[key]; consumed {
+		return false
 	}
 	bySession := w.withdrawn[sessionID]
 	if bySession == nil {
@@ -351,6 +365,31 @@ func (w *Withdrawals) clearPending(key withdrawKey, token uint64) {
 	}
 }
 
+func (w *Withdrawals) claimPending(key withdrawKey, token uint64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.pending[key] != token {
+		return false
+	}
+	delete(w.pending, key)
+	return true
+}
+
+func (w *Withdrawals) dropTrackingIfPending(key withdrawKey, token uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.pending[key] != token {
+		return
+	}
+	delete(w.pending, key)
+	if bySession := w.tracked[key.sessionID]; bySession != nil {
+		delete(bySession, key.clientMsgID)
+		if len(bySession) == 0 {
+			delete(w.tracked, key.sessionID)
+		}
+	}
+}
+
 // VerifyDeparture waits across looks, refreshes the rollout transcript, and confirms the
 // candidate is absent from both transcript and queue before calling onWithdraw.
 func (w *Withdrawals) VerifyDeparture(
@@ -378,7 +417,7 @@ func (w *Withdrawals) VerifyDeparture(
 		}
 		inTranscript, alreadyWithdrawn, transcriptReadable := checkTranscript(cand.sessionID, cand.clientMsgID)
 		if inTranscript || alreadyWithdrawn {
-			w.DropTracking(cand.sessionID, cand.clientMsgID)
+			w.dropTrackingIfPending(key, cand.token)
 			return
 		}
 		if i < len(looks)-1 {
@@ -395,7 +434,10 @@ func (w *Withdrawals) VerifyDeparture(
 			return
 		}
 		if hasMatchedLine != nil && hasMatchedLine(cand.sessionID, cand.clientMsgID) {
-			w.DropTracking(cand.sessionID, cand.clientMsgID)
+			w.dropTrackingIfPending(key, cand.token)
+			return
+		}
+		if !w.claimPending(key, cand.token) {
 			return
 		}
 		onWithdraw(cand.sessionID, cand.clientMsgID)
@@ -426,9 +468,23 @@ func (w *Withdrawals) MergeWithdrawn(
 	}
 	w.init()
 	w.mu.Lock()
+	for k, at := range w.consumed {
+		if !withinWindow(at, now, consumedKeep) {
+			delete(w.consumed, k)
+		}
+	}
+	for cid := range merged {
+		if _, consumed := w.consumed[withdrawKey{sessionID: sessionID, clientMsgID: cid}]; consumed {
+			delete(merged, cid)
+		}
+	}
 	if bySession := w.withdrawn[sessionID]; len(bySession) > 0 {
 		pruneWithdrawnMap(bySession, now)
 		for cid, at := range bySession {
+			if _, consumed := w.consumed[withdrawKey{sessionID: sessionID, clientMsgID: cid}]; consumed {
+				delete(bySession, cid)
+				continue
+			}
 			if hasMatchedLine != nil && hasMatchedLine(sessionID, cid) {
 				delete(bySession, cid)
 				continue
