@@ -29,6 +29,8 @@ import { tr, trError } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { InboxWorkspace } from '../models/InboxWorkspace';
+import { InboxReplyEditor } from '../models/InboxReplyEditor';
+import type { InboxReplyPreview } from '../models/InboxWorkspace';
 import { toastCenter } from '../models/ToastCenter';
 import { ResourceRow, Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
@@ -154,7 +156,7 @@ export struct InboxTodoDueSheet {
           DatePicker({ selected: this.pickedDate })
             .onDateChange((val: Date) => { this.pickedDate = val; })
           Button(tr('continue')).attributeModifier(ButtonStyles.primary).width('100%')
-            .onClick(() => { Haptics.success(); this.onPick('at', this.pickedDate); })
+            .onClick(() => { Haptics.tap(); this.onPick('at', this.pickedDate); })
             .id('inbox.todo_due.pick_confirm')
         }
       }.width('100%').padding(Tokens.spaceL)
@@ -590,30 +592,23 @@ export struct InboxRulesSheet {
  */
 @ComponentV2
 export struct InboxDraftReplySheet {
-  @Require @Param workspace: InboxWorkspace;
+  @Require @Param inbox: InboxWorkspace;
   @Param itemId: string = '';
-  @Event onApplyDraft: (text: string, changes: InboxDocChange[]) => void = (_text: string, _changes: InboxDocChange[]) => {};
+  @Event onApplyDraft: (text: string, changes: InboxDocChange[], preview: InboxReplyPreview) => boolean = () => false;
   @Event onClose: () => void = () => {};
   @Local private instruction: string = '';
-  @Local private draftText: string = '';
+  @Local private workspace: InboxReplyEditor = new InboxReplyEditor();
   @Local private applyChanges: boolean = true;
   @Local private env: NativeEnvironment = nativeEnvironment;
 
-  aboutToAppear(): void {
-    const existing = Wire.text(this.workspace.draftReplyAgent, 'draft');
-    if (existing) {
-      this.draftText = existing;
-    } else if (this.itemId) {
-      void this.generate('');
-    }
-  }
+  aboutToAppear(): void { this.workspace.open(this.inbox, this.itemId); }
+  aboutToDisappear(): void { this.workspace.close(); }
 
-  private async generate(prompt: string): Promise<void> {
-    if (!this.itemId || this.workspace.draftReplyLoading) return;
-    const res = await this.workspace.fetchDraftReply(this.itemId, prompt);
-    if (res && res.draft) {
-      this.draftText = res.draft;
-    }
+  @Monitor('itemId', 'inbox')
+  private resetProposal(): void {
+    this.instruction = '';
+    this.applyChanges = true;
+    this.workspace.open(this.inbox, this.itemId);
   }
 
   build() {
@@ -626,16 +621,12 @@ export struct InboxDraftReplySheet {
         showDivider: true,
         onClose: () => this.onClose(),
         onTrailing: () => {
-          const selectedChanges = this.applyChanges ? this.workspace.draftReplyChanges.slice() : [];
-          if (this.draftText.trim() || selectedChanges.length > 0) {
-            this.onApplyDraft(this.draftText, selectedChanges);
-            this.onClose();
-          }
+          if (this.workspace.apply(this.applyChanges, this.onApplyDraft)) this.onClose();
         }
       })
       Scroll() {
         Column({ space: Tokens.spaceM }) {
-          if (this.workspace.draftReplyLoading) {
+          if (this.workspace.generating) {
             Row({ space: Tokens.spaceS }) {
               LoadingProgress().width(Tokens.controlCompact).height(Tokens.controlCompact)
               Text(tr('inbox_ai_drafting'))
@@ -645,26 +636,26 @@ export struct InboxDraftReplySheet {
                 .fontColor(Colors.secondary)
             }
           }
-          if (this.workspace.draftReplyError) {
-            Text(trError(this.workspace.draftReplyError))
+          if (this.workspace.generationError) {
+            Text(trError(this.workspace.generationError))
               .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('secondary'))
               .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.danger)
           }
-          if (this.workspace.outboundSenderState().hasOptions || this.workspace.outboundSenderState().loading || this.workspace.outboundSenderState().loadFailed) {
+          if (this.inbox.outboundSenderState().hasOptions || this.inbox.outboundSenderState().loading || this.inbox.outboundSenderState().loadFailed) {
             OutboundSenderPicker({
-              state: this.workspace.outboundSenderState(),
+              state: this.inbox.outboundSenderState(),
               forApproval: false,
-              disabled: !this.workspace.canWrite(),
+              disabled: !this.inbox.canWrite(),
               compact: this.env.isCompactSlab,
               canRetry: true,
               identityPrefix: 'inbox.draft.sender',
-              onSelect: (key: string) => this.workspace.selectOutboundSender(key),
-              onRetry: () => { void this.workspace.syncOutboundSenders(true); }
+              onSelect: (key: string) => this.inbox.selectOutboundSender(key),
+              onRetry: () => { void this.inbox.syncOutboundSenders(true); }
             })
           }
-          TextArea({ text: this.draftText })
+          TextArea({ text: this.workspace.draftText })
             .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('bodyReading'))
             .maxFontScale(Tokens.typeMaxScale('bodyReading'))
@@ -674,7 +665,7 @@ export struct InboxDraftReplySheet {
             .padding(Tokens.spaceM)
             .width('100%')
             .constraintSize({ minHeight: 160 })
-            .onChange((val: string) => { this.draftText = val; })
+            .onChange((val: string) => { this.workspace.edit(val); })
             .id('inbox.draft.text')
           Row({ space: Tokens.spaceS }) {
             TextInput({ text: this.instruction, placeholder: tr('inbox_ai_rewrite_hint') })
@@ -689,8 +680,8 @@ export struct InboxDraftReplySheet {
               .onChange((val: string) => { this.instruction = val; })
               .id('inbox.draft.instruction')
             Button(tr('inbox_ai_rewrite')).attributeModifier(ButtonStyles.secondary)
-              .enabled(!this.workspace.draftReplyLoading)
-              .onClick(() => { void this.generate(this.instruction); })
+              .enabled(!this.workspace.generating)
+              .onClick(() => { void this.workspace.generate(this.instruction); })
               .id('inbox.draft.rewrite')
           }.width('100%')
 

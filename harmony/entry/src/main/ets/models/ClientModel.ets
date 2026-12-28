@@ -4945,6 +4945,7 @@ export class ClientModel {
       try {
         const result = await repo.call('/api/v1/ops/' + segment(record.id));
         if (!current()) return;
+        if (record.path === '/api/v1/mail/send' && !repo.mutations?.ownsReceipt(record.id, record.path, result)) continue;
         const state = Wire.text(result, 'state');
         if (['done', 'failed', 'unknown', 'pending'].includes(state)) {
           const journal = repo.mutations;
@@ -4979,6 +4980,7 @@ export class ClientModel {
       try {
         const result = await repo.call('/api/v1/ops/' + segment(id)); if (!current()) return;
         const state = Wire.text(result, 'state'), record = repo.mutations?.blocked().find((item: MutationRecord): boolean => item.id === id);
+        if (record?.path === '/api/v1/mail/send' && !repo.mutations?.ownsReceipt(id, record.path, result)) return;
         if (state !== 'unknown') {
           if (record && ['done', 'failed', 'pending'].includes(state)) await repo.mutations?.finish(record, state);
           if (current() && (state === 'done' || state === 'failed')) await this.reconcileForwardReceipts(new Set<string>(), record ? [record] : []);
