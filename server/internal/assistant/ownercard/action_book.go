@@ -328,41 +328,12 @@ func (book *ActionBook) Decide(ctx context.Context, proof ReplyProof, allow bool
 	return result, ErrOwnerActionConflict
 }
 
+// ProposalOutcome reads the effective settled outcome without identifying
+// which event decided it. DecisionOutcome is the single state table; the event
+// check is ignored here.
 func (book *ActionBook) ProposalOutcome(ctx context.Context, batchID, itemID string) (allow, settled bool, err error) {
-	doc, err := book.Read(ctx)
-	if err != nil {
-		return false, false, err
-	}
-	for _, batch := range doc.Batches {
-		if batch.ID != batchID {
-			continue
-		}
-		if itemID != "" {
-			for _, item := range batch.Items {
-				if item.ID != itemID {
-					continue
-				}
-				switch item.State {
-				case ActionPending:
-					return false, false, nil
-				case ActionGranted, ActionConsumed, ActionStopped:
-					return true, true, nil
-				case ActionDenied, ownerActionCancelled:
-					return false, true, nil
-				default:
-					return false, false, fmt.Errorf("owner-action item %s has unknown state %q", item.ID, item.State)
-				}
-			}
-			return false, false, ErrOwnerActionProof
-		}
-		var result ActionDecisionResult
-		batch.FillResult(&result)
-		if !result.Complete {
-			return false, false, nil
-		}
-		return result.Allow, true, nil
-	}
-	return false, false, ErrOwnerActionProof
+	allow, settled, _, err = book.DecisionOutcome(ctx, batchID, itemID, "")
+	return
 }
 
 // DecisionOutcome reads the effective settled outcome after a decision and
