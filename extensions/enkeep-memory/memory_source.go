@@ -1891,7 +1891,7 @@ func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 		return
 	}
 	s := a.buildServedInputs(memGen, epoch, snap, "")
-	if s == nil || a.isClosed() {
+	if s == nil || a.isClosed() || memsrc.PagePoolGeneration() != epoch {
 		return
 	}
 	if a.onWarmBuildError != nil {
