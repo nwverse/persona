@@ -1,4 +1,5 @@
 import {
+  interactionCreatedAt,
   interactionHasEditableText,
   interactionHasSenderOptions,
   interactionHasVoiceLintHardBlocks,
@@ -870,9 +871,12 @@ export class HubRepository {
       throw new HttpFailure(403, 'outbound_card_only');
     }
     const feature = secretResolveFeaturesHeader(request.kind, tool, toolInput, allow, fromCard);
+    const createdAt = interactionCreatedAt(request).trim();
     let extraHeaders: Record<string, string> | undefined = undefined;
-    if (feature) {
-      extraHeaders = { 'X-Persona-Features': feature };
+    if (feature || createdAt) {
+      extraHeaders = {};
+      if (feature) extraHeaders['X-Persona-Features'] = feature;
+      if (createdAt) extraHeaders['X-Persona-Interaction-Created-At'] = createdAt;
     }
     return this.call('/api/v1/interactions/' + segment(request.id) + '/resolve', 'POST', body, op, admit,
       false, undefined, false, undefined, extraHeaders);
@@ -909,6 +913,22 @@ export class HubRepository {
   async processInbox(row: ResourceRow): Promise<ResourceRow> {
     const result = await this.call('/api/v1/inbox/' + segment(row.id) + '/done?manager=' + segment(row.manager), 'POST', Wire.payload(['done'], [!row.isDone()]));
     const item = Wire.object(result, 'item'); const next = ResourceRow.from(Object.keys(item).length ? item : result, 'inbox'); next.manager = row.manager; return next;
+  }
+  async retryFailedInbox(
+    ids: readonly string[],
+    manager: string = '',
+    admit?: () => boolean,
+    defaultOwner: string = this.defaultOwner
+  ): Promise<Record<string, Object>> {
+    const cleanIds = ids.map((id: string): string => (id || '').trim()).filter((id: string): boolean => !!id);
+    if (!cleanIds.length) throw new Error('invalid_path');
+    const cleanManager = (manager || '').trim();
+    const path = '/api/v1/inbox/bulk' + (cleanManager ? '?manager=' + segment(cleanManager) : '');
+    const headers: Record<string, string> = cleanManager
+      ? (this.taskInboxHeaders(cleanManager, defaultOwner) || { 'X-Persona-Manager': cleanManager })
+      : { 'X-Persona-Manager': '' };
+    const body: Record<string, Object> = Wire.payload(['action', 'ids'], ['retry', cleanIds]);
+    return this.call(path, 'POST', body, util.generateRandomUUID(), admit, false, undefined, false, undefined, headers);
   }
   private taskInboxHeaders(manager: string = '', defaultOwner: string = this.defaultOwner): Record<string, string> | undefined {
     const clean = (manager || '').trim();
