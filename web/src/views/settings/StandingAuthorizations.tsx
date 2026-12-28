@@ -78,7 +78,7 @@ export function StandingAuthorizations({ manager, context, compact }: { manager:
   const [renderedScope, setRenderedScope] = useState(scopeKey);
   const [renderedLoad, setRenderedLoad] = useState(loadKey);
   const [managing, setManaging] = useState(false);
-  const [list, setList] = useState<ListState>({ kind: "loading" });
+  const [listState, setList] = useState<ListState>({ kind: "loading" });
   const [revocation, setRevocation] = useState<Revocation>(null);
 
   if (renderedScope !== scopeKey) {
@@ -93,7 +93,7 @@ export function StandingAuthorizations({ manager, context, compact }: { manager:
   }
 
   const activeManaging = renderedScope === scopeKey ? managing : false;
-  const activeList: ListState = renderedLoad === loadKey ? list : { kind: "loading" };
+  const list: ListState = renderedLoad === loadKey ? listState : { kind: "loading" };
   const activeRevocation: Revocation = renderedScope === scopeKey && renderedLoad === loadKey ? revocation : null;
 
   const mountedRef = useRef(false);
@@ -201,10 +201,10 @@ export function StandingAuthorizations({ manager, context, compact }: { manager:
   }) : [];
   const content = <>
     <Group anchor="standing-authorizations" title={t(context ? "settings-outbound.agent_communication" : "settings-standing.title")} footer={t("settings-standing.footer")}
-      right={<Button className="min-h-11" icon="retry" disabled={activeList.kind === "loading" || !!activeRevocation} onClick={() => setReload(n => n + 1)}>{t("settings-standing.refresh")}</Button>}>
+      right={<Button className="min-h-11" icon="retry" disabled={list.kind === "loading" || !!activeRevocation} onClick={() => setReload(n => n + 1)}>{t("settings-standing.refresh")}</Button>}>
       <SettingsHint>{t(context ? "settings-standing.delegation_description" : "settings-standing.description")}</SettingsHint>
-      {activeList.kind === "loading" ? <div className="p-4"><Loading /></div>
-        : activeList.kind === "failed" ? <SettingsHint alert>{t(activeList.forbidden ? "settings-standing.forbidden" : "settings-standing.load_failed")}</SettingsHint>
+      {list.kind === "loading" ? <div className="p-4"><Loading /></div>
+        : list.kind === "failed" ? <SettingsHint alert>{t(list.forbidden ? "settings-standing.forbidden" : "settings-standing.load_failed")}</SettingsHint>
         : grants.length === 0 ? <SettingsHint>{t(context ? "settings-standing.delegation_empty" : "settings-standing.empty")}</SettingsHint>
         : grants.map(grant => <article key={grant.id} aria-label={grant.messages?.delegation?.topic || grant.messages?.target || grant.directory} className="space-y-3 p-4">
           <div className="flex flex-wrap items-start justify-between gap-3">

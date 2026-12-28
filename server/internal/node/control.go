@@ -16,12 +16,15 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	codexcli "github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -490,9 +493,9 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		}
 	}
 	// No tier alias on the command line for a gateway provider (#10365): its model for that tier, else its default.
-	var mcpPolicy *agentMCPPolicy
+	var mcpPolicy *recordwire.MCPPolicy
 	if visitor {
-		mcpPolicy = &agentMCPPolicy{Mode: agentMCPPersonaOnly}
+		mcpPolicy = &recordwire.MCPPolicy{Mode: agentMCPPersonaOnly}
 	} else {
 		mcpPolicy = n.agentMCPolicyForStart(id, resume, launcher, cwd)
 		mcpPolicy = n.withResolvedConfigFile(ctx, mcpPolicy, launcher, execution.ConfigDir)
@@ -572,7 +575,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 
 	n.notePaneStart(launcher) // not in the agent sandbox unless a managed launcher (agentsandbox.go)
-	st := sessionState{ModelSource: execution.Source, Pane: pane, Launcher: launcher, ConfigDir: execution.ConfigDir, Cwd: cwd, MCPPolicy: cloneAgentMCPPolicy(mcpPolicy), StartedAt: time.Now().UTC(), Model: execution.Model, ModelEffort: effort, ModelFingerprint: execution.Fingerprint,
+	st := sessionState{ModelSource: execution.Source, Pane: pane, Launcher: launcher, ConfigDir: execution.ConfigDir, Cwd: cwd, MCPPolicy: recordwire.CloneMCPPolicy(mcpPolicy), StartedAt: time.Now().UTC(), Model: execution.Model, ModelEffort: effort, ModelFingerprint: execution.Fingerprint,
 		PlanThen: planThen, DispatchReadonly: enforceReadonly, Visitor: visitor, AppMode: storedMode, AppModeExplicit: explicitMode, TaskInstructions: execution.TaskInstructions, TaskInstructionFile: instructionFile, TaskInstructionChannel: instructionChannel}
 	st.ExternalResume = resume != "" && !n.state.ownsLaunch(id)
 	if hasPrev && resume != "" {
@@ -1082,9 +1085,13 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 		}
 		return failure("close_not_in_terminal", i18n.T(i18n.From(ctx), "rpc-errors.close_not_in_terminal"), nil)
 	}
-	org, ref, err := paneCap[host.Organizer](n, a.PaneID) // a host that cannot close it is not interrupted first
+	h, ref, err := n.paneHost(a.PaneID) // a host that cannot close it is not interrupted first
 	if err != nil {
 		return err
+	}
+	org, ok := h.(host.Organizer)
+	if !ok {
+		return unsupported(h)
 	}
 	confirmGone := func() error {
 		paneGone = true
@@ -1107,30 +1114,8 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 			return err
 		}
 	}
-	if before != nil {
-		if err := before(); err != nil {
-			return err
-		}
-	}
-	if err := n.sendKeys(ctx, a.PaneID, "ctrl+c"); herdr.IsPaneNotFound(err) {
-		return confirmGone()
-	}
-	time.Sleep(200 * time.Millisecond)
-	if before != nil {
-		if err := before(); err != nil {
-			return err
-		}
-	}
-	if err := n.sendKeys(ctx, a.PaneID, "ctrl+c"); herdr.IsPaneNotFound(err) {
-		return confirmGone()
-	}
-	time.Sleep(500 * time.Millisecond)
-	if before != nil {
-		if err := before(); err != nil {
-			return err
-		}
-	}
-	err = org.Close(ctx, ref, a.WorkspaceID, a.TabID)
+	_, err = termhost.NewPaneCloseDriver(h, org, ref, a.WorkspaceID, a.TabID, before).
+		Close(ctx, agentexec.SessionBinding(id), agentexec.CloseRequest{})
 	if herdr.IsPaneNotFound(err) {
 		return confirmGone()
 	}
