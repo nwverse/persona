@@ -70,6 +70,7 @@ type config struct {
 
 	httpClient *http.Client
 	records    recordsClient
+	renderCard func(text string, ask *wire.ChannelAsk) (string, error)
 	lang       string
 }
 
@@ -169,6 +170,9 @@ func newService(cfg config) *Service {
 	}
 	if cfg.httpClient == nil {
 		cfg.httpClient = http.DefaultClient
+	}
+	if cfg.renderCard == nil {
+		cfg.renderCard = renderCard
 	}
 	if cfg.records == nil {
 		if rc, ok := cfg.host.(recordsClient); ok {

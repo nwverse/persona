@@ -29,21 +29,26 @@ type plannedSegment struct {
 }
 
 // planSegments fixes the deterministic order and per-segment uuid before any platform call. The index
-// and type make the uuid stable across retries and distinct for text, images and files.
-func planSegments(p wire.ChannelSendParams) []plannedSegment {
+// and type make the uuid stable across retries and distinct for text, images and files. A card or content
+// encoding failure is returned before any receipt is occupied or platform request is made.
+func (s *Service) planSegments(p wire.ChannelSendParams) ([]plannedSegment, error) {
 	var segs []plannedSegment
 	add := func(kind, msgType, content string, blob *wire.ChannelBlob) {
 		uuid := formats.FeishuHashedKey("cs", p.Ref, strconv.Itoa(len(segs)), kind)
 		segs = append(segs, plannedSegment{kind: kind, uuid: uuid, msgType: msgType, content: content, blob: blob})
 	}
 	if p.Ask != nil {
-		if card, err := renderCard(p.Text, p.Ask); err == nil {
-			add("card", "interactive", card, nil)
+		card, err := s.cfg.renderCard(p.Text, p.Ask)
+		if err != nil {
+			return nil, err
 		}
+		add("card", "interactive", card, nil)
 	} else if strings.TrimSpace(p.Text) != "" {
-		if b, err := json.Marshal(map[string]string{"text": p.Text}); err == nil {
-			add("text", "text", string(b), nil)
+		b, err := json.Marshal(map[string]string{"text": p.Text})
+		if err != nil {
+			return nil, err
 		}
+		add("text", "text", string(b), nil)
 	}
 	for i := range p.Images {
 		blob := p.Images[i]
@@ -53,7 +58,7 @@ func planSegments(p wire.ChannelSendParams) []plannedSegment {
 			add("file", "file", "", &blob)
 		}
 	}
-	return segs
+	return segs, nil
 }
 
 func newSegmentDocs(plans []plannedSegment) []segmentDoc {
@@ -95,11 +100,18 @@ func (s *Service) send(ctx context.Context, p wire.ChannelSendParams) (wire.Chan
 }
 
 func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key string) (wire.ChannelSendResult, error) {
-	plans := planSegments(p)
+	// Plan and encode before touching storage or the platform: an encoding failure leaves no receipt.
+	plans, err := s.planSegments(p)
+	if err != nil {
+		return wire.ChannelSendResult{}, err
+	}
 	if len(plans) == 0 {
 		return wire.ChannelSendResult{}, errors.New("channel.send carried nothing to send")
 	}
-	fp := fingerprintOf(p)
+	fp, err := fingerprintOf(p)
+	if err != nil {
+		return wire.ChannelSendResult{}, err
+	}
 
 	doc, rev, found, err := s.loadReceipt(ctx, key)
 	if err != nil {

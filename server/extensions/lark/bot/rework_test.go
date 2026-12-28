@@ -293,3 +293,68 @@ func TestPressHasTimeout(t *testing.T) {
 		t.Fatal("press host was not called")
 	}
 }
+
+func TestCardRenderFailureSendsNothingLeavesNoReceiptAndRetries(t *testing.T) {
+	feishu := newFeishuFake(t)
+	recs := newFakeRecords()
+	s := buildService(t, feishu, recs, &fakeHost{})
+	s.cfg.renderCard = func(string, *wire.ChannelAsk) (string, error) {
+		return "", errors.New("card render failed")
+	}
+
+	p := mediaParams("ref-render-fail")
+	p.Kind = "ask"
+	p.Ask = &wire.ChannelAsk{Token: "tok", Actions: []wire.MessagingAction{{ID: "ok", Title: "OK"}}}
+
+	if _, err := s.send(context.Background(), p); err == nil {
+		t.Fatal("render failure must fail the send")
+	}
+	if sends, _, _, _, _ := feishu.counts(); sends != 0 {
+		t.Fatalf("platform requests = %d, want 0", sends)
+	}
+	if raw := recs.get(receiptCollection, receiptKeyOf("ref-render-fail")); len(raw) != 0 {
+		t.Fatalf("no receipt may be occupied after render failure: %s", raw)
+	}
+
+	// Same ref is retryable once rendering works.
+	s.cfg.renderCard = renderCard
+	res, err := s.send(context.Background(), p)
+	if err != nil {
+		t.Fatalf("retry after render failure: %v", err)
+	}
+	if res.MessageID == "" {
+		t.Fatal("retry should return the sent message id")
+	}
+	if sends, _, _, _, _ := feishu.counts(); sends != 3 {
+		t.Fatalf("requests after retry = %d, want card+image+file (3)", sends)
+	}
+}
+
+func TestFingerprintEncodeFailureReturnsErrorWithoutReceipt(t *testing.T) {
+	old := fingerprintMarshal
+	fingerprintMarshal = func(any) ([]byte, error) { return nil, errors.New("cannot encode") }
+	t.Cleanup(func() { fingerprintMarshal = old })
+
+	feishu := newFeishuFake(t)
+	recs := newFakeRecords()
+	s := buildService(t, feishu, recs, &fakeHost{})
+	_, err := s.send(context.Background(), sendParams("ref-fp-fail", "hi", ""))
+	if err == nil {
+		t.Fatal("fingerprint encode failure must be returned")
+	}
+	if sends, _, _, _, _ := feishu.counts(); sends != 0 {
+		t.Fatalf("platform requests = %d, want 0", sends)
+	}
+	if raw := recs.get(receiptCollection, receiptKeyOf("ref-fp-fail")); len(raw) != 0 {
+		t.Fatalf("no receipt may be occupied after fingerprint failure: %s", raw)
+	}
+}
+
+func mustFingerprint(t *testing.T, p wire.ChannelSendParams) string {
+	t.Helper()
+	fp, err := fingerprintOf(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fp
+}

@@ -71,15 +71,18 @@ func messageIndexKey(messageID string) string {
 	return "mid/" + hex.EncodeToString(sum[:])
 }
 
+// fingerprintMarshal is the JSON encoder the fingerprint hashes. It is a test seam for the encode-error path.
+var fingerprintMarshal = json.Marshal
+
 // fingerprintOf hashes the structured params, so field boundaries cannot collide the way concatenation can.
-func fingerprintOf(p wire.ChannelSendParams) string {
-	raw, err := json.Marshal(p)
+// A payload that cannot be encoded is an error, never a fallback fingerprint that could merge two contents.
+func fingerprintOf(p wire.ChannelSendParams) (string, error) {
+	raw, err := fingerprintMarshal(p)
 	if err != nil {
-		sum := sha256.Sum256([]byte(p.Ref))
-		return hex.EncodeToString(sum[:16])
+		return "", err
 	}
 	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:16])
+	return hex.EncodeToString(sum[:16]), nil
 }
 
 func (s *Service) loadReceipt(ctx context.Context, key string) (*receiptDoc, int64, bool, error) {

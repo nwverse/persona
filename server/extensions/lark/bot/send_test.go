@@ -178,7 +178,7 @@ func TestCrashAfterClaimBlocksResend(t *testing.T) {
 	recs := newFakeRecords()
 	// Simulate a process that crashed after persisting "sending" but before any response.
 	recs.seed(receiptCollection, receiptKeyOf("ref-crash"), mustJSON(receiptDoc{
-		Ref: "ref-crash", Fingerprint: fingerprintOf(sendParams("ref-crash", "hi", "")),
+		Ref: "ref-crash", Fingerprint: mustFingerprint(t, sendParams("ref-crash", "hi", "")),
 		State: segSending, At: time.Now(),
 	}))
 	s := buildService(t, feishu, recs, &fakeHost{})
