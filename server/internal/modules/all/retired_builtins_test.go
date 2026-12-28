@@ -1,9 +1,13 @@
 package all
 
 import (
+	"bytes"
+	"encoding/json"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
 // TestRetiredBuiltinListIsWellFormed checks the composition-provided data
@@ -44,6 +48,24 @@ func TestRetiredBuiltinListIsWellFormed(t *testing.T) {
 	for _, id := range []string{"briefing", "second-opinion", "web-publishing", "knowledge-history"} {
 		if !known[id] {
 			t.Fatalf("retired list missing %s", id)
+		}
+	}
+}
+
+// While a built-in is still compiled its manifest may change, and the frozen copy must follow: the restored row grants
+// exactly what the copy asks for. The entry stops being compared once the built-in's program is gone.
+func TestRetiredBuiltinListMatchesTheCompiledManifests(t *testing.T) {
+	compact := func(raw []byte) []byte {
+		var out bytes.Buffer
+		if err := json.Compact(&out, raw); err != nil {
+			t.Fatal(err)
+		}
+		return out.Bytes()
+	}
+	for _, desc := range builtinext.StandardExtensions(moduleswitch.Set{}) {
+		frozen, ok := extension.RetiredBuiltinManifest(desc.Subcommand)
+		if ok && !bytes.Equal(compact(frozen), compact(desc.Manifest)) {
+			t.Errorf("retired_manifests/%s.json differs from the compiled manifest: copy the current one", desc.Subcommand)
 		}
 	}
 }
