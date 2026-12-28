@@ -1384,7 +1384,13 @@ export class SessionWorkspace {
     lineEnding: 'lf' | 'crlf' = 'lf',
     hasBom: boolean = false
   ): Promise<MachineFileSaveOutcome> {
-    if (!this.canWriteTextFiles() || !path.trim()) {
+    const trimmedPath = path.trim();
+    const resolved: ResolvedMachineFilePath = trimmedPath
+      ? (root ? { path: trimmedPath, root: root.trim() } : resolveMachineFilePath(path, this.cwd))
+      : { path: '', root: '' };
+    const isSelected = !!trimmedPath && (path === this.selectedFile || trimmedPath === this.selectedFile ||
+      (!!this.selectedFile && resolved.path === this.selectedFile));
+    if (!this.canWriteTextFiles() || !trimmedPath || (isSelected && !this.fileEditEligibility().editable)) {
       return {
         ok: false, status: 0, sensitiveConfirmationRequired: false, sensitiveReason: '',
         revision: '', mtime: '', sha256: '', error: 'write_unavailable'
@@ -1398,7 +1404,6 @@ export class SessionWorkspace {
     }
     const rev = this.revision, target = this.ownerTarget, generation = this.ownerGeneration;
     const url = this.requestPath('/files/content');
-    const resolved: ResolvedMachineFilePath = root ? { path: path.trim(), root: root.trim() } : resolveMachineFilePath(path, this.cwd);
     const wireText = restoreEditText(text, { body: text, crlf: lineEnding === 'crlf', bom: hasBom });
     const body = Wire.payload(
       ['path', 'text', 'expected_mtime', 'expected_sha256'],
@@ -1422,7 +1427,7 @@ export class SessionWorkspace {
       const nextSize = Wire.number(res, 'size', wireText.length);
       this.fileWriteState = 'acknowledged';
       this.fileWriteError = '';
-      if (this.selectedFile === path) {
+      if (isSelected) {
         this.selectedFileText = wireText;
         this.selectedFileIsText = true;
         this.selectedFileSize = nextSize;
