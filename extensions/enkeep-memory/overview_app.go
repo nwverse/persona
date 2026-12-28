@@ -106,8 +106,17 @@ func (a *app) onPublish(st *store.State) {
 		a.syncWirePlaceIndexProjectsSync(st)
 	}
 	// Publish runs after the primary state save; this also covers daily/weekly checkpoints and
-	// people/contact writes that change the memory projection.
-	a.invalidateMemoryCaches("curate")
+	// people/contact writes that change the memory projection. Only an explicitly marked pure
+	// background curation commit may keep serving the old input set while the new one is built.
+	background := false
+	if snap := a.c.Live.Snapshot(); snap != nil && snap.State == st {
+		background = snap.Background
+	}
+	if background {
+		a.markServedRefresh("curate")
+	} else {
+		a.invalidateMemoryCaches("curate")
+	}
 	if a == nil || st == nil {
 		return
 	}
@@ -342,7 +351,7 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 	// immutable snapshot pointers so the first memory.entries RPC and warmMemoryPoolForSnapshot
 	// coalesce in extrasSF and poolViewSF instead of racing a double build.
 	if !startupInitial || ledChanged || ovDiskChanged || ptDiskChanged {
-		a.overviewRefreshCore(st, false)
+		a.overviewRefreshCore(st, false, true)
 		if a.isClosed() {
 			return
 		}
@@ -463,8 +472,8 @@ func (a *app) drainPublishContext(ctx context.Context) bool {
 }
 
 // overviewRefresh is L3 on a published snapshot.
-func (a *app) overviewRefresh(st *store.State) {
-	a.overviewRefreshCore(st, true)
+func (a *app) overviewRefresh(st *store.State, background ...bool) {
+	a.overviewRefreshCore(st, true, background...)
 }
 
 // correctionLogStatForRefresh returns (size, modTimeUnixNano) of
@@ -478,7 +487,8 @@ func (a *app) correctionLogStatForRefresh(claimsRead string) (int64, int64) {
 	return statCorrectionsFile(a.stateDir(), a.statCorrectionLog)
 }
 
-func (a *app) overviewRefreshCore(st *store.State, checkDisk bool) {
+func (a *app) overviewRefreshCore(st *store.State, checkDisk bool, background ...bool) {
+	bg := len(background) > 0 && background[0]
 	if a.readOnly || a.ov == nil || st == nil {
 		return
 	}
@@ -526,7 +536,11 @@ func (a *app) overviewRefreshCore(st *store.State, checkDisk bool) {
 		a.ovRefreshMu.Lock()
 		a.ovRefreshValid = false
 		a.ovRefreshMu.Unlock()
-		a.invalidateMemoryCaches("curate")
+		if bg {
+			a.markServedRefresh("curate")
+		} else {
+			a.invalidateMemoryCaches("curate")
+		}
 		return
 	}
 	if st.IsProjection() && a.ov.Snapshot() == key.ov {
@@ -601,7 +615,15 @@ func (a *app) monthDue(monday time.Time, lastWeek string) string {
 	return month
 }
 
-// runOverview runs one overview pass of kind for period on the last snapshot.
+type backgroundCurationCtxKey struct{}
+
+func withBackgroundCuration(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundCurationCtxKey{}, true)
+}
+
+func isBackgroundCuration(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(backgroundCurationCtxKey{}) == true
+} // runOverview runs one overview pass of kind for period on the last snapshot.
 func (a *app) runOverview(ctx context.Context, kind, period string) error {
 	if a.ov == nil {
 		return errors.New("the overview is off (its state could not be read)")
@@ -644,10 +666,15 @@ func (a *app) commit(ctx context.Context, n *overview.State) error {
 	}
 	// Holder.Update has durably persisted the overview state. Notify even when legacy refresh/portrait work
 	// below reports "unchanged" or skips, because the explicit patterns themselves feed memory.entries.
-	a.invalidateMemoryCaches("curate")
+	background := isBackgroundCuration(ctx)
+	if background {
+		a.markServedRefresh("curate")
+	} else {
+		a.invalidateMemoryCaches("curate")
+	}
 	if st, err := a.snapshotState(); err == nil {
-		a.syncOverviewSingleSource(st) // v0.7 single mode: new patterns reach the standing set through the ledger
-		a.overviewRefresh(st)
+		a.syncOverviewSingleSource(st, background) // v0.7 single mode: new patterns reach the standing set through the ledger
+		a.overviewRefresh(st, background)
 		a.overviewProfile(ctx, st)
 		a.overviewPortrait(ctx, st)
 	}
@@ -674,7 +701,7 @@ func (a *app) overviewPortrait(ctx context.Context, st *store.State) {
 		return
 	}
 	if pt != nil {
-		a.commitRefreshedPortrait(a.c.St.Dir, pt, fp, saved, true)
+		a.commitRefreshedPortrait(a.c.St.Dir, pt, fp, saved, true, isBackgroundCuration(ctx))
 		a.warmMemoryPoolAsync()
 	}
 }

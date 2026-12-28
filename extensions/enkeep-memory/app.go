@@ -90,11 +90,14 @@ type app struct {
 	portraitDir    string                // directory for which portraitDiskFP was recorded
 	portraitRefOK  bool                  // true when portraitRefKey already ran on an immutable projection
 	portraitRefKey portraitLightRefreshKey
-	memCacheMu     sync.RWMutex          // protects snapshot-keyed PersonPortraits, extras, and ExitTrace caches
-	memCache       memorySourceCache     // immutable snapshot-keyed cache (memory_source.go)
-	memoryNotify   memoryChangedNotifier // coalesced, non-blocking memory.changed delivery (memory_changed_notify.go)
-	ppSF           personPortraitsSF     // singleflight guard for cold PersonPortraits rebuilds
-	extrasSF       extrasBuildSF         // singleflight guard for cold buildExtras rebuilds
+	memCacheMu     sync.RWMutex                 // protects snapshot-keyed PersonPortraits, extras, and ExitTrace caches
+	served         atomic.Pointer[servedInputs] // latest fully built memory inputs published for reads
+	viewMu         sync.Mutex                   // protects recentServedViews
+	recentViews    []servedView                 // recently read room/verification views to prebuild before a swap
+	memCache       memorySourceCache            // immutable snapshot-keyed cache (memory_source.go)
+	memoryNotify   memoryChangedNotifier        // coalesced, non-blocking memory.changed delivery (memory_changed_notify.go)
+	ppSF           personPortraitsSF            // singleflight guard for cold PersonPortraits rebuilds
+	extrasSF       extrasBuildSF                // singleflight guard for cold buildExtras rebuilds
 	// Frozen self-card/atlas surface: selfCardFreezeMu serializes compilation and the
 	// freeze sidecar writes so concurrent memory.entries pages (the hub pages
 	// the pool) cannot race the ledger or rebuild the surface per page.
@@ -158,12 +161,16 @@ type app struct {
 	pubGenDone             uint64                // highest queued generation completed by runPublishWorker
 	pubWG                  sync.WaitGroup        // tracks active runPublishWorker goroutine
 	warmPending            *store.State          // latest snapshot queued for standalone warmMemoryPoolAsync
+	warmReason             string                // Hub notification reason to use after the next successful publish
+	warmRetryDelay         time.Duration         // exponential retry delay after a failed background build
+	warmFirstFailure       time.Time             // start of the current failure stretch
 	warmRunning            bool                  // singleflight guard for standalone warmMemoryPoolAsync
 	warmWG                 sync.WaitGroup        // tracks standalone warmMemoryPoolAsync worker
 	onPublishRefreshHook   func(st *store.State) // optional test observer invoked inside runPublishWorker
 	onPublishWorkerStart   func()                // optional test hook invoked when runPublishWorker starts
 	onCfgPublishSnap       func()                // optional test observer invoked under pubMu before config refresh reads Live.Snapshot
 	onWarmMemoryPoolDone   func()                // optional test hook invoked when warmMemoryPoolForSnapshot returns
+	onWarmBuildError       func() error          // optional test hook simulating a background build failure
 	idleReclaimMu          sync.Mutex            // protects one-shot idle memguard.Reclaim timer & shutdown flag
 	idleReclaimTimer       *time.Timer           // single-shot timer fired once after idleReclaimDelay of inactivity
 	idleReclaimClosed      bool                  // set by Close() under idleReclaimMu before waiting on idleReclaimWG
@@ -1822,10 +1829,12 @@ func (a *app) tick(ctx context.Context) {
 	}
 	slices.Sort(dailyDays)
 	for _, day := range dailyDays {
-		// A day that is temporarily waiting never blocks another date. The
-		// queue is revisited on the next tick, and yesterday's due slot keeps
-		// its old priority for weekly work only while it remains runnable.
-		if a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
+		// Host pressure is machine-wide: wait instead of jumping to a later day.
+		// Per-day error backoff is day-local: other days keep running.
+		if a.pressureHeld(tickCtx, day, nowFn()) {
+			return
+		}
+		if a.dailyInBackoff(day, nowFn()) {
 			continue
 		}
 		a.startPass(ctx, "daily", day)
@@ -1849,12 +1858,12 @@ func (a *app) tick(ctx context.Context) {
 	// The periodic overview (overview_app.go): the week's cross-event synthesis once the week's pass has run, and on
 	// the first Monday of a month the month's consolidation; before the report, which carries them, and the reruns.
 	if weeklyDue && weeklyDone && a.overviewDue(lastWeek) {
-		a.startPass(ctx, kindOverview, lastWeek)
+		a.startPass(withBackgroundCuration(ctx), kindOverview, lastWeek)
 		return
 	}
 	if weeklyDue {
 		if month := a.monthDue(monday, lastWeek); month != "" {
-			a.startPass(ctx, kindOverviewMonth, month)
+			a.startPass(withBackgroundCuration(ctx), kindOverviewMonth, month)
 			return
 		}
 	}
@@ -1896,8 +1905,11 @@ func (a *app) tick(ctx context.Context) {
 	}
 	// Days queued with force (enkeep_rerun force) run first, although they carry the current prompt's marker.
 	for _, day := range forced {
-		if day >= today || a.attempted(day) || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
+		if day >= today || a.attempted(day) || a.dailyInBackoff(day, nowFn()) {
 			continue
+		}
+		if a.pressureHeld(tickCtx, day, nowFn()) {
+			return
 		}
 		a.startPass(ctx, "daily", day)
 		return
@@ -1907,7 +1919,7 @@ func (a *app) tick(ctx context.Context) {
 			continue
 		}
 		if a.pressureHeld(tickCtx, day, nowFn()) {
-			continue
+			return
 		}
 		a.startPass(ctx, "daily", day)
 		return
@@ -3405,7 +3417,7 @@ func (a *app) seedPortraitAtStart(st *store.State, dir string) {
 // saveAndSetPortrait serializes saving portrait.json via SaveBytes with building its verified
 // post-rename FileFingerprint and swapping portraitSnap under portraitIOMu so concurrent reloads
 // cannot clobber a newer write or bind a mismatched fingerprint.
-func (a *app) saveAndSetPortrait(dir string, pt *portrait.Portrait, notify bool) error {
+func (a *app) saveAndSetPortrait(dir string, pt *portrait.Portrait, notify bool, background ...bool) error {
 	if a == nil || pt == nil {
 		return nil
 	}
@@ -3426,18 +3438,24 @@ func (a *app) saveAndSetPortrait(dir string, pt *portrait.Portrait, notify bool)
 	}
 	a.swapPortraitLocked(pt, dir, fp, hasFP)
 	a.portraitIOMu.Unlock()
-	if notify {
-		a.invalidateMemoryCaches("portrait")
-		return nil
-	}
-	a.invalidateLocalMemoryCaches()
+	a.notePortraitMemoryChange(notify, len(background) > 0 && background[0])
 	return nil
+}
+
+func (a *app) notePortraitMemoryChange(notify, background bool) {
+	if background {
+		a.markServedRefresh("portrait")
+	} else if notify {
+		a.invalidateMemoryCaches("portrait")
+	} else {
+		a.invalidateLocalMemoryCaches()
+	}
 }
 
 // commitRefreshedPortrait commits the result of an out-of-lock portrait.RefreshWithFingerprint
 // (such as a model-assisted refresh) under portraitIOMu, verifying that a saved file was not
 // already superseded on disk by a newer concurrent edit before swapping portraitSnap.
-func (a *app) commitRefreshedPortrait(dir string, pt *portrait.Portrait, fp store.FileFingerprint, saved bool, notify bool) {
+func (a *app) commitRefreshedPortrait(dir string, pt *portrait.Portrait, fp store.FileFingerprint, saved bool, notify bool, background ...bool) {
 	if a == nil || pt == nil {
 		return
 	}
@@ -3478,11 +3496,7 @@ func (a *app) commitRefreshedPortrait(dir string, pt *portrait.Portrait, fp stor
 	if !swapped {
 		return
 	}
-	if notify {
-		a.invalidateMemoryCaches("portrait")
-		return
-	}
-	a.invalidateLocalMemoryCaches()
+	a.notePortraitMemoryChange(notify, len(background) > 0 && background[0])
 }
 
 // openPortrait loads portrait.json beside state.json if it exists and records its disk fingerprint.
@@ -3884,6 +3898,13 @@ func (a *app) portraitRefreshLightCore(st *store.State, checkDisk bool) {
 	}
 
 	notify := reloaded
+	notifyMemory := func() {
+		if !reloaded && !checkDisk {
+			a.markServedRefresh("portrait")
+		} else {
+			a.invalidateMemoryCaches("portrait")
+		}
+	}
 	if pt != nil {
 		if saved {
 			if a.commitPortraitIfSeqLocked(startSeq, pt, dir, nextFP, nextFP.Exists) {
@@ -3891,7 +3912,7 @@ func (a *app) portraitRefreshLightCore(st *store.State, checkDisk bool) {
 			}
 			a.portraitIOMu.Unlock()
 			if notify {
-				a.invalidateMemoryCaches("portrait")
+				notifyMemory()
 			}
 			return
 		}
@@ -3901,7 +3922,7 @@ func (a *app) portraitRefreshLightCore(st *store.State, checkDisk bool) {
 			}
 			a.portraitIOMu.Unlock()
 			if notify {
-				a.invalidateMemoryCaches("portrait")
+				notifyMemory()
 			}
 			return
 		}
@@ -3925,7 +3946,7 @@ func (a *app) portraitRefreshLightCore(st *store.State, checkDisk bool) {
 	}
 	a.portraitIOMu.Unlock()
 	if notify {
-		a.invalidateMemoryCaches("portrait")
+		notifyMemory()
 	}
 }
 

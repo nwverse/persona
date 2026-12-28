@@ -1,0 +1,405 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
+)
+
+func servedPublishState(n int, marker string) *store.State {
+	st := &store.State{
+		Entries:    make(map[string]*entry.Entry, n+3),
+		ActiveDays: []string{"2026-12-23", "2026-12-24"},
+	}
+	facets := []entry.Facet{entry.Interaction, entry.Workflow, entry.Judgement}
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("synth-garden-%02d", i)
+		st.Entries[id] = &entry.Entry{
+			ID: id, Facet: facets[i%len(facets)], Grain: entry.Class,
+			Text:   fmt.Sprintf("%s synthetic garden rule %d: label seed jars before winter storage", marker, i),
+			Status: entry.Stable, Count: 3 + n - i, Origin: entry.Behavior,
+			First: "2026-12-23", Last: "2026-12-24",
+			Leverage: &entry.Leverage{Reach: entry.ReachCrossProject, Horizon: entry.HorizonLasting},
+		}
+	}
+	st.Entries["synth-library-basic"] = &entry.Entry{
+		ID: "synth-library-basic", Facet: entry.Persona, Type: "role", Status: entry.Stable, Origin: entry.SelfReport,
+		Text: "Maintains a synthetic public library archive", Count: 2,
+		First: "2026-12-01", Last: "2026-12-24",
+		Evidence: []entry.Evidence{{Source: entry.SrcAbout, Ref: "about/library", Day: "2026-12-01", Role: "user", Who: entry.WhoSelf, Quote: "Maintains a synthetic public library archive"}},
+	}
+	st.Entries["synth-library-detail"] = &entry.Entry{
+		ID: "synth-library-detail", Facet: entry.Persona, Type: "habit", Status: entry.Stable, Origin: entry.SelfReport,
+		Text: "Prefers sketching library reading-room chairs in charcoal on Sunday mornings", Count: 2,
+		First: "2026-12-01", Last: "2026-12-24",
+		Evidence: []entry.Evidence{{Source: entry.SrcAbout, Ref: "about/chairs", Day: "2026-12-01", Role: "user", Who: entry.WhoSelf, Quote: "Prefers sketching library reading-room chairs in charcoal"}},
+	}
+	return st
+}
+
+func newServedPublishApp(t *testing.T, n int) (*app, *curate.Curator, *time.Time) {
+	t.Helper()
+	memsrc.ClearPagePoolCache()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	a, _, c, _ := newWithdrawalTestApp(t, servedPublishState(n, "old"))
+	c.Now = func() time.Time { return now }
+	c.Cfg.StandingProfile = memsrc.StandingProfileApplicability
+	c.Cfg.ResidentBytes = memsrc.ApplicabilityMaxResidentBytes
+	t.Cleanup(memsrc.ClearPagePoolCache)
+	return a, c, &now
+}
+
+func publishServedState(a *app, c *curate.Curator, st *store.State) {
+	c.St.Lock()
+	defer c.St.Unlock()
+	c.St.Replace(st)
+	c.Publish()
+}
+
+func readServedPage(t *testing.T, a *app, p memsrc.Params) memsrc.Result {
+	t.Helper()
+	if p.Contribution == "" {
+		p.Contribution = memorySourceID
+	}
+	if p.Limit == 0 {
+		p.Limit = 50
+	}
+	res, _, err := a.memoryPageCtx(context.Background(), p)
+	if err != nil {
+		t.Fatalf("memoryPageCtx: %v", err)
+	}
+	return res
+}
+
+func resultIDs(res memsrc.Result) map[string]bool {
+	out := make(map[string]bool, len(res.Entries))
+	for _, e := range res.Entries {
+		out[e.ID] = true
+	}
+	return out
+}
+
+type servedScene struct {
+	name string
+	p    memsrc.Params
+}
+
+func servedScenes() []servedScene {
+	return []servedScene{
+		{name: "main", p: memsrc.Params{ResidentBytes: 32768, NonMainEntityRecallVerified: false}},
+		{name: "supervisor", p: memsrc.Params{ResidentBytes: 16384, NonMainEntityRecallVerified: false, Space: "library"}},
+		{name: "space", p: memsrc.Params{ResidentBytes: 32768, NonMainEntityRecallVerified: true, Space: "orchard"}},
+		{name: "topic", p: memsrc.Params{ResidentBytes: 32768, NonMainEntityRecallVerified: true, Space: "orchard", TaskType: "research"}},
+	}
+}
+
+func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
+	a, c, _ := newServedPublishApp(t, 8)
+	for _, scene := range servedScenes() {
+		res := readServedPage(t, a, scene.p)
+		if len(res.Entries) == 0 {
+			t.Fatalf("baseline %s view is empty", scene.name)
+		}
+	}
+	if ids := resultIDs(readServedPage(t, a, servedScenes()[0].p)); !ids["synth-library-detail"] {
+		t.Fatal("main baseline should contain the synthetic personal detail")
+	}
+	for _, scene := range servedScenes()[2:] {
+		res := readServedPage(t, a, scene.p)
+		for _, e := range res.Entries {
+			if e.ID == "synth-library-detail" && e.Standing {
+				t.Fatalf("%s view leaked the personal detail in its standing prefix", scene.name)
+			}
+		}
+		if ids := resultIDs(res); !ids["synth-library-basic"] {
+			t.Fatalf("%s view lost the basic identity entry", scene.name)
+		}
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var builds atomic.Int32
+	restore := memsrc.SetStandingBuildHooksForTest(func() {
+		builds.Add(1)
+		once.Do(func() { close(entered) })
+		<-release
+	}, nil)
+	defer restore()
+
+	publishServedState(a, c, servedPublishState(9, "new"))
+	a.requestServedRefresh("wire_places")
+	select {
+	case <-entered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("background build did not start")
+	}
+	_, _, baseBefore := memsrc.PagePoolCacheStats()
+	for i := 0; i < 4; i++ {
+		for _, scene := range servedScenes() {
+			res := readServedPage(t, a, scene.p)
+			if len(res.Entries) == 0 {
+				t.Fatalf("%s view empty during rebuild", scene.name)
+			}
+		}
+	}
+	_, _, baseAfter := memsrc.PagePoolCacheStats()
+	if baseAfter != baseBefore {
+		t.Fatalf("foreground rebuilt the pool during background refresh: %d -> %d", baseBefore, baseAfter)
+	}
+	close(release)
+	a.warmWG.Wait()
+	if got := a.served.Load(); got == nil || got.snap.State == nil || len(got.st.Entries) != 11 {
+		t.Fatalf("new served set was not installed: %+v", got)
+	}
+	builtAtSwap := builds.Load()
+	for _, scene := range servedScenes() {
+		if res := readServedPage(t, a, scene.p); len(res.Entries) == 0 {
+			t.Fatalf("%s view empty after swap", scene.name)
+		}
+	}
+	if builds.Load() != builtAtSwap {
+		t.Fatal("a recently read view was not prebuilt before the swap")
+	}
+}
+
+func TestServedPublishBuildAbortsWhenSnapshotMoves(t *testing.T) {
+	a, c, _ := newServedPublishApp(t, 5)
+	readServedPage(t, a, memsrc.Params{})
+	old := a.served.Load()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	restore := memsrc.SetStandingBuildHooksForTest(func() {
+		once.Do(func() { close(entered) })
+		<-release
+	}, nil)
+	defer restore()
+	a.requestServedRefresh("curate")
+	<-entered
+	publishServedState(a, c, servedPublishState(6, "newer-without-worker"))
+	close(release)
+	a.warmWG.Wait()
+	if got := a.served.Load(); got != old {
+		t.Fatal("build for an older published snapshot was installed")
+	}
+}
+
+func TestServedPublishInvalidationAfterSnapshotBlocksInstall(t *testing.T) {
+	a, c, _ := newServedPublishApp(t, 6)
+	readServedPage(t, a, memsrc.Params{})
+
+	next := servedPublishState(6, "removed")
+	delete(next.Entries, "synth-garden-00")
+	publishServedState(a, c, next)
+	var fired atomic.Bool
+	a.onAfterClaimsSnapshot = func() {
+		if fired.CompareAndSwap(false, true) {
+			a.invalidateMemoryCaches("mark_wrong")
+		}
+	}
+	_ = readServedPage(t, a, memsrc.Params{}) // the read that started before invalidation may finish old
+	a.onAfterClaimsSnapshot = nil
+
+	ids := resultIDs(readServedPage(t, a, memsrc.Params{}))
+	if ids["synth-garden-00"] {
+		t.Fatal("read started after invalidation returned the removed entry")
+	}
+	if a.served.Load() == nil {
+		t.Fatal("post-invalidation read did not publish a fresh served set")
+	}
+}
+
+func TestServedPublishInvalidationDuringBackgroundBuildNotInstalled(t *testing.T) {
+	a, c, _ := newServedPublishApp(t, 6)
+	readServedPage(t, a, memsrc.Params{})
+	next := servedPublishState(6, "withdraw-during-build")
+	delete(next.Entries, "synth-garden-01")
+	publishServedState(a, c, next)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	restore := memsrc.SetStandingBuildHooksForTest(func() {
+		once.Do(func() { close(entered) })
+		<-release
+	}, nil)
+	defer restore()
+	a.requestServedRefresh("curate")
+	<-entered
+	a.invalidateMemoryCaches("mark_wrong")
+	close(release)
+	a.warmWG.Wait()
+	if got := a.served.Load(); got != nil {
+		t.Fatal("invalidated background build installed its served inputs")
+	}
+	ids := resultIDs(readServedPage(t, a, memsrc.Params{}))
+	if ids["synth-garden-01"] {
+		t.Fatal("post-invalidation read returned the entry removed from the new snapshot")
+	}
+}
+
+func TestServedPublishContinuousChangesInstallLatestAndNotifyOnce(t *testing.T) {
+	a, c, _ := newServedPublishApp(t, 4)
+	readServedPage(t, a, memsrc.Params{})
+	var mu sync.Mutex
+	var reasons []string
+	a.memoryNotify.setSender(func(p memoryChangedParams) error {
+		mu.Lock()
+		reasons = append(reasons, p.Reason)
+		mu.Unlock()
+		return nil
+	})
+	a.memoryNotify.debounce = 5 * time.Millisecond
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	restore := memsrc.SetStandingBuildHooksForTest(func() {
+		once.Do(func() { close(entered) })
+		<-release
+	}, nil)
+	defer restore()
+
+	publishServedState(a, c, servedPublishState(5, "middle"))
+	a.requestServedRefresh("curate")
+	<-entered
+	publishServedState(a, c, servedPublishState(6, "latest"))
+	a.requestServedRefresh("curate")
+	close(release)
+	a.warmWG.Wait()
+
+	s := a.served.Load()
+	if s == nil || len(s.st.Entries) != 8 {
+		t.Fatalf("latest snapshot not installed: %+v", s)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !a.memoryNotify.waitIdle(ctx) {
+		t.Fatal("Hub notification did not finish")
+	}
+	mu.Lock()
+	got := append([]string(nil), reasons...)
+	mu.Unlock()
+	if len(got) == 0 || got[len(got)-1] != "curate" {
+		t.Fatalf("last background change did not notify Hub: %v", got)
+	}
+}
+
+func TestServedPublishDayRolloverAndColdStart(t *testing.T) {
+	a, _, now := newServedPublishApp(t, 5)
+	a.served.Store(nil)
+	if res := readServedPage(t, a, memsrc.Params{}); len(res.Entries) == 0 {
+		t.Fatal("cold start returned an empty page")
+	}
+	first := a.served.Load()
+	if first == nil || first.params.AsOfDay != "2026-12-25" {
+		t.Fatalf("cold-start served day = %+v", first)
+	}
+	*now = now.Add(24 * time.Hour)
+	res := readServedPage(t, a, memsrc.Params{})
+	if len(res.Entries) == 0 {
+		t.Fatal("day rollover read was empty")
+	}
+	if got := a.served.Load(); got != first || got.params.AsOfDay != "2026-12-25" {
+		t.Fatal("day rollover swapped before the background build completed")
+	}
+	a.warmWG.Wait()
+	if got := a.served.Load(); got == nil || got.params.AsOfDay != "2026-12-26" {
+		t.Fatalf("day rollover did not publish the new day: %+v", got)
+	}
+}
+
+func TestServedPublishRetriesAfterBuildFailure(t *testing.T) {
+	a, c, _ := newServedPublishApp(t, 4)
+	readServedPage(t, a, memsrc.Params{})
+	old := a.served.Load()
+	a.onWarmBuildError = func() error { return fmt.Errorf("synthetic build failure") }
+	publishServedState(a, c, servedPublishState(5, "retry"))
+	a.warmMemoryPoolForSnapshot(a.c.Live.Snapshot().State)
+	if got := a.served.Load(); got != old {
+		t.Fatal("failed build replaced the published set")
+	}
+	a.pubMu.Lock()
+	delay := a.warmRetryDelay
+	a.pubMu.Unlock()
+	if delay < 30*time.Second {
+		t.Fatalf("failure retry delay = %s, want at least 30s", delay)
+	}
+	a.onWarmBuildError = nil
+	a.warmRetryDelay = 0
+	a.warmFirstFailure = time.Time{}
+}
+
+func TestServedPublishOldSetAnswersAfterColdSegmentsDeleted(t *testing.T) {
+	t.Setenv("ENKEEP_COLD_TIER", "on")
+	a, c, _ := newServedPublishApp(t, 6)
+	st := c.St
+	st.Lock()
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("synth-cold-%d", i)
+		st.S.Entries[id] = &entry.Entry{
+			ID: id, Facet: entry.Judgement, Grain: entry.Action, Status: entry.Dormant,
+			Text: "Synthetic library archive note " + id, Origin: entry.Behavior,
+			First: "2026-09-01", Last: "2026-09-01", Updated: "2026-09-01T00:00:00Z",
+			Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/synthetic-library", Day: "2026-09-01", N: 1, Who: entry.WhoSelf, Quote: "synthetic garden quote"}},
+		}
+	}
+	if err := st.Save(); err != nil {
+		st.Unlock()
+		t.Fatalf("save before retier: %v", err)
+	}
+	if err := st.Retier("2026-12-24"); err != nil {
+		st.Unlock()
+		t.Fatalf("retier: %v", err)
+	}
+	c.Publish()
+	man := st.ColdManifest()
+	st.Unlock()
+	if man == nil || len(man.Segments) == 0 {
+		t.Fatal("synthetic state did not produce cold segments")
+	}
+	readServedPage(t, a, memsrc.Params{Limit: 200})
+	old := a.served.Load()
+	if old == nil {
+		t.Fatal("no served set before cold deletion")
+	}
+	for _, seg := range man.Segments {
+		if err := os.Remove(filepath.Join(st.Dir, store.ColdDirName, seg.File)); err != nil && !os.IsNotExist(err) {
+			t.Fatalf("remove old cold segment: %v", err)
+		}
+	}
+	// A failed on-demand cold lookup degrades to nil; it must not turn into a
+	// whole-page error or invalidate the already published pool.
+	_ = old.st.ColdEntryByID("synth-cold-0")
+	res := readServedPage(t, a, memsrc.Params{Limit: 200})
+	if len(res.Entries) == 0 {
+		t.Fatal("old served set returned an empty page after cold segments were deleted")
+	}
+	if a.served.Load() != old {
+		t.Fatal("cold deletion unexpectedly replaced the published set")
+	}
+}
+
+func TestServedPublishNewInvalidationEntryDefaultsToImmediate(t *testing.T) {
+	a, _, _ := newServedPublishApp(t, 4)
+	a.served.Store(&servedInputs{})
+	a.invalidateMemoryCaches("future_entry_kind")
+	if a.served.Load() != nil {
+		t.Fatal("a new invalidation reason was not treated as immediate withdrawal")
+	}
+	if !strings.Contains(a.memCache.lastReason, "future") {
+		t.Fatalf("invalidation reason was not retained: %q", a.memCache.lastReason)
+	}
+}

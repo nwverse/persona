@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/people"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/portrait"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/profile"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -388,6 +389,7 @@ func (a *app) invalidateLocalMemoryCaches() {
 func (a *app) invalidateLocalMemoryCachesCore(reason string) {
 	a.memCacheMu.Lock()
 	a.memCache.gen++
+	a.served.Store(nil)
 	a.memCache.lastReason = normalizeInvalidationReason(reason)
 	a.memCache.ppKey = personPortraitsCacheKey{}
 	a.memCache.ppValid = false
@@ -1271,24 +1273,6 @@ func (a *app) buildExtrasWithSnapshots(st *store.State, includeAllLedger bool, a
 }
 
 // memoryExtras returns the extras passed into memsrc.HubPageWith for live memory.entries RPCs.
-func (a *app) memoryExtras(st *store.State, asOfDay string) []memsrc.Extra {
-	return a.buildExtras(st, false, asOfDay)
-}
-
-// memoryExtrasWithGen returns the cached immutable extras slice along with its monotonic generation
-// so memsrc.HubPageWithContext can take the O(1) pointer/gen fast path even on page 1.
-func (a *app) memoryExtrasWithGen(st *store.State, asOfDay string) ([]memsrc.Extra, uint64) {
-	gen := a.memCacheGeneration()
-	profile := a.standingProfile()
-	isApp := isUnifiedStandingProfile(profile)
-	snaps := a.captureCarrierSnapshots()
-	claimsIn := a.claimsInputForStateWithSnapshots(st, gen, snaps, isApp)
-	if isApp {
-		attachActivePairs(a.stateDir(), &claimsIn)
-	}
-	return a.memoryExtrasWithGenAndSnapshots(st, asOfDay, profile, gen, claimsIn, snaps)
-}
-
 func (a *app) memoryExtrasWithGenAndSnapshots(st *store.State, asOfDay string, profile string, memGen uint64, claimsIn sharedClaimsInput, snaps carrierSnapshots) ([]memsrc.Extra, uint64) {
 	isApp := isUnifiedStandingProfile(profile)
 	extras := a.buildExtrasWithSnapshots(st, false, asOfDay, isApp, isApp, memGen, claimsIn, snaps)
@@ -1634,122 +1618,265 @@ func (a *app) memoryPage(p memsrc.Params) (memsrc.Result, memsrc.Counts, error) 
 	return a.memoryPageCtx(context.Background(), p)
 }
 
-func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result, memsrc.Counts, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return memsrc.Result{}, memsrc.Counts{}, err
+// servedInputs is the immutable input set shared by reads and background builds.
+type servedInputs struct {
+	epoch  uint64
+	snap   *curate.Snapshot
+	st     *store.State
+	sum    *profile.Summary
+	snaps  carrierSnapshots
+	claims sharedClaimsInput
+	extras []memsrc.Extra
+	params memsrc.Params
+}
+type servedView struct {
+	room     int
+	verified bool
+}
+
+func (a *app) rememberServedView(room int, verified bool) {
+	if a == nil || room <= 0 {
+		return
+	}
+	v := servedView{room: room, verified: verified}
+	a.viewMu.Lock()
+	defer a.viewMu.Unlock()
+	for _, old := range a.recentViews {
+		if old == v {
+			return
 		}
 	}
-	// Order matters: load auditEpoch and memGen before Snapshot() and claims/wire
-	// flags so concurrent Publish/UpdateConfig invalidations strictly outrank
-	// in-flight reads and never allow a stale request to poison any cache.
-	auditEpoch := a.wireAuditEpoch.Load()
-	memGen := a.memCacheGeneration()
-	snap := a.c.Live.Snapshot()
-	if snap == nil || snap.State == nil {
-		return memsrc.Result{}, memsrc.Counts{}, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
+	if len(a.recentViews) < 8 {
+		a.recentViews = append(a.recentViews, v)
+	}
+}
+func (a *app) recentServedViews(fallback int) []servedView {
+	a.viewMu.Lock()
+	views := slices.Clone(a.recentViews)
+	a.viewMu.Unlock()
+	if len(views) == 0 {
+		views = []servedView{{room: fallback}}
+	}
+	return views
+}
+
+// buildServedInputs is the only place that assembles the state, carriers,
+// claims, extras and applicability inputs used by both reads and warm-up.
+func (a *app) buildServedInputs(memGen, epoch uint64, snap *curate.Snapshot, asOfDay string) *servedInputs {
+	if a == nil || a.c == nil || snap == nil || snap.State == nil {
+		return nil
 	}
 	eff := a.effectiveState(snap.State)
-	preStart, preEv0, preMS0 := time.Now(), eff.EvidenceDiskReads(), eff.MemberSummaryDiskReads()
-	asOfDay := p.AsOfDay
 	if asOfDay == "" {
 		asOfDay = a.serviceAsOfDay()
 	}
-	p.AsOfDay = asOfDay
-	profile := a.standingProfile()
-	p.StandingProfile = profile
-	if p.ResidentBytes == 0 && a.c != nil {
-		if profile == memsrc.StandingProfileNucleus4K && a.cfg().ResidentBytes <= memsrc.ResidentBytes {
-			p.ResidentBytes = memsrc.Nucleus4KContentBudgetBytes
-		} else {
-			p.ResidentBytes = a.cfg().ResidentBytes
-		}
+	profileName := a.standingProfile()
+	room := a.cfg().ResidentBytes
+	if profileName == memsrc.StandingProfileNucleus4K && room <= memsrc.ResidentBytes {
+		room = memsrc.Nucleus4KContentBudgetBytes
 	}
-	isUnified := isUnifiedStandingProfile(profile)
-	if isUnified {
-		p.UnifiedLine = true
-	}
-	// Seg 4 RecallCatalog: attach the value-free catalog summary for the
-	// nucleus4k standing prefix. The hot index is rebuilt after Publish; build
-	// it once lazily if the first read races startup.
-	if profile == memsrc.StandingProfileNucleus4K {
-		if cat := a.recallCatalogDataForState(eff); cat != nil {
-			p.RecallCatalog = cat
-		}
-	}
-	// Capture carrier snapshots (overview + ledger) and claims_read input ONCE
-	// at request entry so aliases, extras, and self-card/atlas read one consistent pair.
+	unified := isUnifiedStandingProfile(profileName)
 	snaps := a.captureCarrierSnapshots()
-	claimsIn := a.claimsInputForStateWithSnapshots(eff, memGen, snaps, isUnified)
-	a.logApplicabilityProfileWarnings(profile, a.cfg(), &claimsIn)
-	if isUnified {
+	claimsIn := a.claimsInputForStateWithSnapshots(eff, memGen, snaps, unified)
+	a.logApplicabilityProfileWarnings(profileName, a.cfg(), &claimsIn)
+	if unified {
 		attachActivePairs(a.stateDir(), &claimsIn)
 	}
 	if hook := a.onAfterClaimsSnapshot; hook != nil {
 		hook()
 	}
 	active, reincluded := a.wireApplicabilityFlags()
-	defer attachScopedClaimsCachesForMode(eff, &claimsIn, p.UnifiedLine || active)()
-	p.ClaimsSource = claimsIn.Source
-	if p.ActiveSources == nil {
-		p.ActiveSources = snap.RetiredSources
+	cleanup := attachScopedClaimsCachesForMode(eff, &claimsIn, unified || active)
+	extras, extrasGen := a.memoryExtrasWithGenAndSnapshots(eff, asOfDay, profileName, memGen, claimsIn, snaps)
+	cleanup()
+	wp := memsrc.Params{
+		Contribution: memorySourceID, AsOfDay: asOfDay, StandingProfile: profileName,
+		ResidentBytes: room, ExtrasGen: extrasGen, UnifiedLine: unified,
+		ActiveSources: snap.RetiredSources, WireApplicability: active,
+		WireHubReincluded: reincluded, ExitQuarantine: a.currentExitQuarantine(),
 	}
-	p.WireApplicability = active
-	p.WireHubReincluded = reincluded
+	if profileName == memsrc.StandingProfileNucleus4K {
+		wp.RecallCatalog = a.recallCatalogDataForState(eff)
+	}
 	if active {
-		if p.WirePlaceIndex == nil {
-			p.WirePlaceIndex = a.wirePlaceIndexSnapshot()
+		wp.WirePlaceIndex = a.wirePlaceIndexSnapshot()
+		wp.WireBase = memsrc.WireReadingBase{
+			KnownProjects: claimsIn.Base.KnownProjects, KnownProjectSet: claimsIn.Base.KnownProjectSet,
+			MainSpaceNames: claimsIn.Base.MainSpaceNames, MainSpaceNameSet: claimsIn.Base.MainSpaceNameSet,
+			TodoClosed: claimsIn.Base.TodoClosed,
 		}
-		if len(p.WireBase.KnownProjects) == 0 && len(p.WireBase.MainSpaceNames) == 0 && len(p.WireBase.TodoClosed) == 0 {
-			p.WireBase = memsrc.WireReadingBase{
-				KnownProjects:    claimsIn.Base.KnownProjects,
-				KnownProjectSet:  claimsIn.Base.KnownProjectSet,
-				MainSpaceNames:   claimsIn.Base.MainSpaceNames,
-				MainSpaceNameSet: claimsIn.Base.MainSpaceNameSet,
-				TodoClosed:       claimsIn.Base.TodoClosed,
-			}
-		}
-		if p.WireSource == nil {
-			p.WireSource = claimsIn.Source
-		}
-		if p.WireReader == nil && a.wireReader != nil {
-			p.WireReader = a.wireReader
-			p.WireReaderKey = a.wireReaderKey
-		} else if p.WireReader == nil && p.WireReaderKey == "" && p.WireSource != nil {
-			p.WireReaderKey = claimsIn.Mode + "|" + claimsIn.CorrectionsVersion
+		wp.WireSource = claimsIn.Source
+		if a.wireReader != nil {
+			wp.WireReader, wp.WireReaderKey = a.wireReader, a.wireReaderKey
+		} else {
+			wp.WireReaderKey = claimsIn.Mode + "|" + claimsIn.CorrectionsVersion
 		}
 	}
-	extras, extrasGen := a.memoryExtrasWithGenAndSnapshots(eff, asOfDay, profile, memGen, claimsIn, snaps)
-	p.ExtrasGen = extrasGen
+	return &servedInputs{
+		epoch: epoch, snap: snap, st: eff, sum: a.c.ProfileForSnapshot(snap),
+		snaps: snaps, claims: claimsIn, extras: extras, params: wp,
+	}
+}
+
+func (a *app) loadServedForRead(memGen, epoch uint64, requestedDay string) (*servedInputs, error) {
+	if s := a.served.Load(); s != nil && s.epoch == epoch && (requestedDay == "" || s.params.AsOfDay == requestedDay) {
+		return s, nil
+	}
+	if a.c == nil || a.c.Live == nil {
+		return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
+	}
+	snap := a.c.Live.Snapshot()
+	if snap == nil || snap.State == nil {
+		return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
+	}
+	day := requestedDay
+	if day == "" {
+		day = a.serviceAsOfDay()
+	}
+	s := a.buildServedInputs(memGen, epoch, snap, day)
+	if s == nil {
+		return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
+	}
+	// Publish a foreground build only for the default day and a live generation.
+	if requestedDay == "" && memsrc.PagePoolGeneration() == epoch && a.c.Live.Snapshot() == snap {
+		a.served.CompareAndSwap(nil, s)
+	}
+	return s, nil
+}
+
+// servedParams starts from the published common inputs and restores exactly
+// the fields owned by this particular request.
+func (a *app) servedParams(s *servedInputs, req memsrc.Params, claimsIn sharedClaimsInput) memsrc.Params {
+	p := s.params
+	p.Limit, p.After = req.Limit, req.After
+	p.Space, p.Domain, p.Query = req.Space, req.Domain, req.Query
+	p.Projects, p.Layers = req.Projects, req.Layers
+	p.TaskType, p.ToolScopes, p.ErrorSig, p.Kinds = req.TaskType, req.ToolScopes, req.ErrorSig, req.Kinds
+	p.WireSystemID, p.WireAudit = req.WireSystemID, req.WireAudit
+	p.NonMainEntityRecallVerified, p.SkipUnifiedMeta = req.NonMainEntityRecallVerified, req.SkipUnifiedMeta
+	p.UnifiedLineSession, p.SceneScanCap = req.UnifiedLineSession, req.SceneScanCap
+	p.SelfCardSurface = req.SelfCardSurface
+	p.InvalidationReason, p.PrePoolDiag = req.InvalidationReason, req.PrePoolDiag
+	if req.ResidentBytes > 0 {
+		p.ResidentBytes = req.ResidentBytes
+	}
+	p.UnifiedLine = p.UnifiedLine || req.UnifiedLine
+	if req.ActiveSources != nil {
+		p.ActiveSources = req.ActiveSources
+	}
+	if req.ExitQuarantine != nil {
+		p.ExitQuarantine = req.ExitQuarantine
+	}
+	if req.RecallCatalog != nil && p.RecallCatalog == nil {
+		p.RecallCatalog = req.RecallCatalog
+	}
+	if len(req.WireBase.KnownProjects) > 0 || len(req.WireBase.MainSpaceNames) > 0 || len(req.WireBase.TodoClosed) > 0 {
+		p.WireBase = req.WireBase
+	}
+	if req.WirePlaceIndex != nil {
+		p.WirePlaceIndex = req.WirePlaceIndex
+	}
+	if req.WireReader != nil {
+		p.WireReader, p.WireReaderKey = req.WireReader, req.WireReaderKey
+	}
+	if p.WireApplicability {
+		if idx := a.wirePlaceIndexSnapshot(); idx != nil {
+			p.WirePlaceIndex = idx
+		}
+		if a.wireReader != nil && req.WireReader == nil {
+			p.WireReader, p.WireReaderKey = a.wireReader, a.wireReaderKey
+		}
+		p.WireSource = claimsIn.Source
+		if req.WireSource != nil {
+			p.WireSource = req.WireSource
+		}
+	}
+	p.ClaimsSource = claimsIn.Source
+	return p
+}
+
+func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result, memsrc.Counts, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return memsrc.Result{}, memsrc.Counts{}, err
 		}
 	}
-	// Self-card/atlas consumption surface (self card + value-free atlas + core
-	// nucleus), frozen per day with C0/C1 correction break. Off by default;
-	// when disabled the self-card surface field stays nil and the standard path runs unchanged.
+	auditEpoch := a.wireAuditEpoch.Load()
+	memGen := a.memCacheGeneration()
+	epoch := memsrc.PagePoolGeneration()
+	requestedDay := p.AsOfDay
+	if requestedDay == "" {
+		if cur := a.served.Load(); cur != nil && cur.epoch == epoch && cur.params.AsOfDay != a.serviceAsOfDay() {
+			// Date rollover is a background refresh. Keep answering the published
+			// day until the new set is ready instead of rebuilding in this request.
+			a.requestServedRefresh("day_change")
+		}
+	}
+	cached := false
+	if cur := a.served.Load(); cur != nil && cur.epoch == epoch && (requestedDay == "" || cur.params.AsOfDay == requestedDay) {
+		cached = true
+	}
+	s, err := a.loadServedForRead(memGen, epoch, requestedDay)
+	if err != nil {
+		return memsrc.Result{}, memsrc.Counts{}, err
+	}
+	eff := s.st
+	claimsIn := s.claims
+	cleanup := attachScopedClaimsCachesForMode(eff, &claimsIn, s.params.UnifiedLine || s.params.WireApplicability)
+	defer cleanup()
+	if cached {
+		if hook := a.onAfterClaimsSnapshot; hook != nil {
+			hook()
+		}
+	}
+	p = a.servedParams(s, p, claimsIn)
+	a.rememberServedView(p.ResidentBytes, p.NonMainEntityRecallVerified)
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return memsrc.Result{}, memsrc.Counts{}, err
+		}
+	}
 	if a.selfcardAtlasEnabled() && a.c != nil && a.c.St != nil && strings.TrimSpace(a.c.St.Dir) != "" {
-		surface, err := a.frozenSelfCardSurfaceWithSnapshots(eff, asOfDay, extras, memGen, claimsIn, active, snaps)
+		surface, err := a.frozenSelfCardSurfaceWithSnapshots(eff, p.AsOfDay, s.extras, memGen, claimsIn, s.params.WireApplicability, s.snaps)
 		if err != nil {
 			log.Printf("enkeep-memory: selfcard_atlas surface build failed; serving the standard standing set: %v", err)
 		} else {
 			p.SelfCardSurface = surface
 		}
 	}
-	if p.ExitQuarantine == nil {
-		p.ExitQuarantine = a.currentExitQuarantine()
-	}
+	preStart, preEv0, preMS0 := time.Now(), eff.EvidenceDiskReads(), eff.MemberSummaryDiskReads()
 	a.setPrePoolDiag(&p, eff, preStart, preEv0, preMS0)
-	res, counts, err := memsrc.HubPageWithContext(ctx, eff, a.c.ProfileForSnapshot(snap), extras, p)
-	if err == nil && active && counts.WireAudit != nil {
-		a.recordWireApplicabilityAudit(auditEpoch, snap.Seq, wireApplicabilityPoolKey(p), counts.WireAudit)
+	res, counts, err := memsrc.HubPageWithContext(ctx, eff, s.sum, s.extras, p)
+	if err == nil && s.params.WireApplicability && counts.WireAudit != nil {
+		a.recordWireApplicabilityAudit(auditEpoch, s.snap.Seq, wireApplicabilityPoolKey(p), counts.WireAudit)
 	}
 	return res, counts, err
 }
 
-// warmMemoryPoolForSnapshot builds the sorted memory.entries pool synchronously for snap if snap is still
-// the active published snapshot and the app is not closing. Called by the singleflight async workers.
+func (a *app) warmServedViews(s *servedInputs) (memsrc.Counts, string, error) {
+	var first memsrc.Counts
+	var firstKey string
+	for i, v := range a.recentServedViews(s.params.ResidentBytes) {
+		claimsIn := s.claims
+		cleanup := attachScopedClaimsCachesForMode(s.st, &claimsIn, s.params.UnifiedLine || s.params.WireApplicability)
+		wp := a.servedParams(s, memsrc.Params{
+			Contribution: memorySourceID, Limit: 1,
+			ResidentBytes: v.room, NonMainEntityRecallVerified: v.verified,
+		}, claimsIn)
+		_, counts, err := memsrc.HubPageWithContext(context.Background(), s.st, s.sum, s.extras, wp)
+		cleanup()
+		if err != nil {
+			return counts, "", err
+		}
+		if i == 0 {
+			first, firstKey = counts, wireApplicabilityPoolKey(wp)
+		}
+	}
+	return first, firstKey, nil
+}
+
+// warmMemoryPoolForSnapshot builds every recently read view for st before
+// publishing the new served inputs. The old set remains readable throughout.
 func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 	if a == nil || st == nil || a.c == nil || a.c.Live == nil || a.isClosed() {
 		return
@@ -1757,91 +1884,70 @@ func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 	if hook := a.onWarmMemoryPoolDone; hook != nil {
 		defer hook()
 	}
-	// Order matters: load auditEpoch and memGen before Snapshot() and claims/wire flags.
-	auditEpoch := a.wireAuditEpoch.Load()
 	memGen := a.memCacheGeneration()
+	epoch := memsrc.PagePoolGeneration()
 	snap := a.c.Live.Snapshot()
 	if snap == nil || snap.State != st {
 		return
 	}
-	residentBytes := a.cfg().ResidentBytes
-	eff := a.effectiveState(snap.State)
-	preStart, preEv0, preMS0 := time.Now(), eff.EvidenceDiskReads(), eff.MemberSummaryDiskReads()
-	asOfDay := a.serviceAsOfDay()
-	profile := a.standingProfile()
-	isUnified := isUnifiedStandingProfile(profile)
-	if profile == memsrc.StandingProfileNucleus4K && residentBytes <= memsrc.ResidentBytes {
-		residentBytes = memsrc.Nucleus4KContentBudgetBytes
-	}
-	// Capture carrier snapshots (overview + ledger) and claims_read input ONCE at entry.
-	snaps := a.captureCarrierSnapshots()
-	claimsIn := a.claimsInputForStateWithSnapshots(eff, memGen, snaps, isUnified)
-	a.logApplicabilityProfileWarnings(profile, a.cfg(), &claimsIn)
-	if isUnified {
-		attachActivePairs(a.stateDir(), &claimsIn)
-	}
-	if hook := a.onAfterClaimsSnapshot; hook != nil {
-		hook()
-	}
-	active, reincluded := a.wireApplicabilityFlags()
-	// Sidecar reads are served on demand by the shared byte-bounded read cache;
-	// no whole-file stream lease is taken during pool warm-up.
-	defer attachScopedClaimsCachesForMode(eff, &claimsIn, isUnified || active)()
-	extras, extrasGen := a.memoryExtrasWithGenAndSnapshots(eff, asOfDay, profile, memGen, claimsIn, snaps)
-	if a.isClosed() || a.c.Live.Snapshot() != snap || a.memCacheGeneration() != memGen {
+	s := a.buildServedInputs(memGen, epoch, snap, "")
+	if s == nil || a.isClosed() {
 		return
 	}
-	// Keep WireApplicability intact so warm builds the wireBacking=true poolBase
-	// reused by the first self-card surface read; only gate audit board publication when
-	// selfcard_atlas is active so status lists only Hub-serving pools.
-	selfCardServing := a.selfcardAtlasEnabled() && a.c.St != nil && strings.TrimSpace(a.c.St.Dir) != ""
-	wp := memsrc.Params{
-		Contribution:      memorySourceID,
-		Limit:             1,
-		ResidentBytes:     residentBytes,
-		AsOfDay:           asOfDay,
-		ExtrasGen:         extrasGen,
-		StandingProfile:   profile,
-		UnifiedLine:       isUnified,
-		ClaimsSource:      claimsIn.Source,
-		ActiveSources:     snap.RetiredSources,
-		WireApplicability: active,
-		WireHubReincluded: reincluded,
-		ExitQuarantine:    a.currentExitQuarantine(),
-	}
-	// Inject the Seg 4 value-free catalog for the nucleus4k warm build so the
-	// cached room view carries it and the catalog cache fingerprint varies
-	// with the projection version.
-	if profile == memsrc.StandingProfileNucleus4K {
-		if cat := a.recallCatalogDataForState(eff); cat != nil {
-			wp.RecallCatalog = cat
+	if a.onWarmBuildError != nil {
+		if err := a.onWarmBuildError(); err != nil {
+			a.scheduleWarmRetry(st)
+			return
 		}
 	}
-	if active {
-		wp.WirePlaceIndex = a.wirePlaceIndexSnapshot()
-		wp.WireBase = memsrc.WireReadingBase{
-			KnownProjects:    claimsIn.Base.KnownProjects,
-			KnownProjectSet:  claimsIn.Base.KnownProjectSet,
-			MainSpaceNames:   claimsIn.Base.MainSpaceNames,
-			MainSpaceNameSet: claimsIn.Base.MainSpaceNameSet,
-			TodoClosed:       claimsIn.Base.TodoClosed,
-		}
-		wp.WireSource = claimsIn.Source
-		if a.wireReader != nil {
-			wp.WireReader = a.wireReader
-			wp.WireReaderKey = a.wireReaderKey
-		} else {
-			wp.WireReaderKey = claimsIn.Mode + "|" + claimsIn.CorrectionsVersion
-		}
-	}
-	if a.isClosed() || a.c.Live.Snapshot() != snap || a.memCacheGeneration() != memGen {
+	counts, auditKey, err := a.warmServedViews(s)
+	if err != nil {
+		log.Printf("enkeep-memory: background memory build failed; keeping the published set: %v", err)
+		a.scheduleWarmRetry(st)
 		return
 	}
-	a.setPrePoolDiag(&wp, eff, preStart, preEv0, preMS0)
-	_, counts, err := memsrc.HubPageWith(eff, a.c.ProfileForSnapshot(snap), extras, wp)
-	if err == nil && active && !selfCardServing && counts.WireAudit != nil {
-		a.recordWireApplicabilityAudit(auditEpoch, snap.Seq, wireApplicabilityPoolKey(wp), counts.WireAudit)
+	if a.isClosed() || memsrc.PagePoolGeneration() != epoch || a.c.Live.Snapshot() != snap {
+		return
 	}
+	if s.params.WireApplicability && counts.WireAudit != nil && !(a.selfcardAtlasEnabled() && a.c.St != nil && strings.TrimSpace(a.c.St.Dir) != "") {
+		a.recordWireApplicabilityAudit(a.wireAuditEpoch.Load(), snap.Seq, auditKey, counts.WireAudit)
+	}
+	a.served.Store(s)
+	if reason := a.finishWarmSuccess(); reason != "" {
+		a.notifyMemoryChanged(reason)
+	}
+}
+
+func (a *app) finishWarmSuccess() string {
+	a.pubMu.Lock()
+	a.warmRetryDelay = 0
+	a.warmFirstFailure = time.Time{}
+	reason := a.warmReason
+	if a.warmPending == nil {
+		a.warmReason = ""
+	}
+	a.pubMu.Unlock()
+	return reason
+}
+
+func (a *app) scheduleWarmRetry(st *store.State) {
+	a.pubMu.Lock()
+	now := time.Now()
+	if a.warmFirstFailure.IsZero() {
+		a.warmFirstFailure = now
+	}
+	warn := now.Sub(a.warmFirstFailure) > 10*time.Minute
+	if a.warmRetryDelay <= 0 {
+		a.warmRetryDelay = 30 * time.Second
+	}
+	delay := a.warmRetryDelay
+	a.warmRetryDelay = min(delay*2, 5*time.Minute)
+	a.warmPending = st
+	a.pubMu.Unlock()
+	if warn {
+		log.Printf("enkeep-memory: background memory build has not swapped for over 10 minutes")
+	}
+	time.AfterFunc(delay, a.warmMemoryPoolAsync)
 }
 
 // warmMemoryPoolAsync schedules a singleflight background warm of the sorted memory.entries pool for the
@@ -2696,6 +2802,32 @@ func (a *app) memCacheGeneration() uint64 {
 	return a.memCache.gen
 }
 
+// markServedRefresh records a background change without dropping the published set.
+func (a *app) markServedRefresh(reason string) {
+	if a == nil {
+		return
+	}
+	a.logMemoryInvalidation("memory", reason)
+	a.memCacheMu.Lock()
+	a.memCache.gen++
+	a.memCache.lastReason = normalizeInvalidationReason(reason)
+	a.memCacheMu.Unlock()
+	a.pubMu.Lock()
+	if reason != "" {
+		a.warmReason = reason
+	}
+	a.pubMu.Unlock()
+}
+
+// requestServedRefresh builds the replacement in the single background worker.
+func (a *app) requestServedRefresh(reason string) {
+	if a == nil {
+		return
+	}
+	a.markServedRefresh(reason)
+	a.warmMemoryPoolAsync()
+}
+
 // frozenSelfCardSurface compiles the self-card/atlas surface for the current state and applies the
 // once-per-day freeze gate. Concurrent memory.entries pages serialize on
 // selfCardFreezeMu and reuse the process-local cache for the same freeze key, so a
@@ -2729,7 +2861,7 @@ func (a *app) frozenSelfCardSurfaceWithSnapshots(st *store.State, day string, ex
 			wireTag = "|w1|" + wfKey
 		}
 	}
-	cacheKey := day + "|" + strconv.Itoa(corrSeq) + "|" + strconv.FormatUint(memGen, 10) + "|" + crMode + "|" + strconv.FormatInt(corrSize, 10) + "|" + strconv.FormatInt(corrMod, 10) + "|" + corrVer + wireTag
+	cacheKey := fmt.Sprintf("%p", st) + "|" + day + "|" + strconv.Itoa(corrSeq) + "|" + strconv.FormatUint(memGen, 10) + "|" + crMode + "|" + strconv.FormatInt(corrSize, 10) + "|" + strconv.FormatInt(corrMod, 10) + "|" + corrVer + wireTag
 
 	a.selfCardFreezeMu.Lock()
 	defer a.selfCardFreezeMu.Unlock()
