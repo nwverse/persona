@@ -4,11 +4,6 @@
   Keep updates that bypass insertion separate, and test duplicate and failed inserts as well as POST and PATCH.
   A callback at individual routes misses internal writers; retaining those callbacks after adding the hook doubles sends.
 
-- Test history replay with the live archive on both sides of the crash (#45673). Replaying a page twice hides
-  two failures. A daily batch can repeat its rows, and two different IDs can render as one line in a minute.
-  Check the receipt again after a download under the chat lock. Keep source identity separate from its display
-  name and account selector, which can be empty for a signed-in single-account source.
-
 - How one task runs belongs on that task, not in the conversation (#44328). The Codex terminal notice came back
   twice because each fix exempted the reported permission mode and deduplicated per to-do, while every new review is a
   new to-do. When a line repeats per task, move it to the task's card and stop writing the row. Check that its text is
@@ -599,6 +594,11 @@ Pitfalls, unusual behavior, and decisions at the time (formerly `CLAUDE.md`; ind
 - **A fail-closed rule must not read only what is live** (#10941): the health space's verdict told a conversation by its computer's list, and a computer lists a quiet assistant conversation for a week and only its 100 newest, and nothing until it reconnects after a restart. Every ordinary task of a quiet chat, every task a quiet direction supervised and, in the restart window, the main conversation's own vanished from extensions, their events were dropped for good, and the owner's own project timeline lost its outcome line. Note what the verdict needs when it is true (a conversation's space when it starts and whenever it is listed, `assistant_conversation_spaces`, `conversation_space.go`) and read that before failing closed, and backfill what was there before the note: every record the verdict reads, done ones and history included, not only the open ones (`conversation_space_backfill.go` has the computers list each never noted chat a to-do names until it is noted). Such a backfill reads the whole store, so run it on its own goroutine, never inside the snapshot that every owner's write waits behind; and "not noted" is not "not there": give a chat up only once every computer that may hold it was on for the whole wait, and never one a computer listed while its note could not be written. Keep "known to be the space's" apart from "cannot be told" (`todoVerdicts`): hide both from the outsider, and hold, rather than drop or send, what would tell of the second, including the owner's own records that an outsider can read (the outcome line on a project's timeline, which `kb.read` serves). Test with the conversation unlisted, the list empty and the manager restarted on the same store, not only with everything listed.
 
 - **`confirmOutbound` is not a general confirmation**: it asks on the phone only in the health space and returns true at once everywhere else (`assistant/health.go`). A tool that must always ask the user (closing an Agent with `agent_archive` and `close`, changing an assistant setting) builds its own permission card through `s.ask`, as `ownSettingAction` and `archiveAndCloseTool` do. A dismissed, expired or unanswered card changes nothing, but it is no decline: only the user's own answer counts (`Resolution.UserAllowed` / `UserDenied`; one with `AnsweredBy` set was given for them), and the tool says nobody answered. Reporting an expired card as "the user declined" made a leader conversation tell its supervisor the user had refused a change they never saw (#3722).
+
+- Test history replay with the live archive on both sides of the crash (#45673). Replaying a page twice hides
+  two failures. A daily batch can repeat its rows, and two different IDs can render as one line in a minute.
+  Check the receipt again after a download under the chat lock. Keep source identity separate from its display
+  name and account selector, which can be empty for a signed-in single-account source.
 
 - **A selection that does not read is not the defaults** (#1523): the knowledge base's default selection stops writing plain group messages, so falling back
   to it while the settings table is unavailable would silently drop what chats send (the connectors' cursors move on regardless). `kbSelectionNow` keeps
