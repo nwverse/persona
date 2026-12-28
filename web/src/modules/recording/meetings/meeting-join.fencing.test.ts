@@ -1,7 +1,15 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, setToken } from "../../../lib/api";
-import type { MeetingBooking, MeetingJoin, MeetingOccurrence } from "../../../lib/meetings-wire";
+import { ApiError, setPairedToken, setToken } from "../../../lib/api";
+import { CREDENTIAL_EPOCH_KEY } from "../../../lib/credential-epoch";
+import {
+  meetingBookingID,
+  meetingEventID,
+  meetingProviderID,
+  type MeetingBooking,
+  type MeetingJoin,
+  type MeetingOccurrence,
+} from "../../../lib/meetings-wire";
 import { runMbtAsync, type AsyncMbtModel, type Prng } from "../../../test/mbt-engine";
 
 const apiMock = vi.hoisted(() => vi.fn());
@@ -237,9 +245,12 @@ describe("meeting-join credential-owner isolation and busy-lock fencing", () => 
     await readBookings();
     await joinNow({ input: "999 888" }, "A Join", "feishu");
 
-    const pBook = book({ provider: "feishu", event_id: "ev-a" }, bookKey({ provider: "feishu", event_id: "ev-a" }));
-    const pCancel = cancelBooking("bk-1", "once");
-    const pSkip = skipBooking("bk-2", "ev-2");
+    const pBook = book(
+      { provider: meetingProviderID("feishu"), event_id: meetingEventID("ev-a") },
+      bookKey({ provider: meetingProviderID("feishu"), event_id: meetingEventID("ev-a") }),
+    );
+    const pCancel = cancelBooking(meetingBookingID("bk-1"), "once");
+    const pSkip = skipBooking(meetingBookingID("bk-2"), meetingEventID("ev-2"));
     const pPoll = pollJoin();
 
     setToken("tok-b");
@@ -260,6 +271,216 @@ describe("meeting-join credential-owner isolation and busy-lock fencing", () => 
     expect(apiMock.mock.calls.length).toBe(callsAfterSwitch);
   });
 
+  it("preserves a persisted waiting join on initial owner publication in a fresh module realm", async () => {
+    vi.resetModules();
+    vi.doUnmock("../../../lib/api");
+    localStorage.clear();
+    localStorage.setItem("persona.token", "tok-fresh-reload");
+    localStorage.setItem(
+      "persona.meetings.join",
+      JSON.stringify({
+        request: { input: "123 456" },
+        title: "Reloaded Standup",
+        provider: "feishu",
+        join_id: "join-restored-1",
+      }),
+    );
+
+    const fetchMock = vi.fn(async (_input?: RequestInfo | URL) =>
+      Response.json({
+        state: "waiting",
+        join_id: "join-restored-1",
+        provider: "feishu",
+        message: "Still waiting",
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      // Import meeting-join first so it is the realm's initial credentialOwner() consumer.
+      const freshMod = await import("./meeting-join");
+      const freshApi = await import("../../../lib/api");
+
+      expect(freshApi.credentialOwner()).toBe("credential-1");
+      expect(freshMod.meetingsState().join?.joinId).toBe("join-restored-1");
+      expect(localStorage.getItem("persona.meetings.join")).toContain("join-restored-1");
+
+      await freshMod.pollJoin();
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/meetings/joins/join-restored-1");
+      expect(freshMod.meetingsState().join?.joinId).toBe("join-restored-1");
+      expect(freshMod.meetingsState().join?.phase).toBe("waiting");
+      expect(localStorage.getItem("persona.meetings.join")).toContain("join-restored-1");
+
+      // A genuine subsequent credential switch still clears the restored join and storage.
+      freshApi.setToken("tok-fresh-next");
+      expect(freshMod.meetingsState().join).toBeNull();
+      expect(localStorage.getItem("persona.meetings.join")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("resets waiting join and busy locks on forced same-token setPairedToken() when epoch storage is blocked", async () => {
+    setToken("tok-same-owner");
+    resetMeetingsForTest();
+
+    const grantA = deferred<{ link: string }>();
+    const grantB = deferred<{ link: string }>();
+    const bookA = deferred<MeetingBooking>();
+    const bookB = deferred<MeetingBooking>();
+    const cancelA = deferred<{ bookings: MeetingBooking[] }>();
+    const cancelB = deferred<{ bookings: MeetingBooking[] }>();
+    const skipA = deferred<MeetingBooking>();
+    const skipB = deferred<MeetingBooking>();
+    let grantCalls = 0;
+    let bookCalls = 0;
+    let cancelCalls = 0;
+    let skipCalls = 0;
+
+    apiMock.mockImplementation((path: string, init?: { method?: string }) => {
+      if (path === "/meetings/join" && init?.method === "POST") {
+        return Promise.resolve({ state: "waiting", join_id: "join-same-1", provider: "feishu", message: "Waiting" });
+      }
+      if (path === "/meetings/calendar-grant") {
+        grantCalls += 1;
+        return grantCalls === 1 ? grantA.promise : grantB.promise;
+      }
+      if (path === "/meetings/bookings" && init?.method === "POST") {
+        bookCalls += 1;
+        return bookCalls === 1 ? bookA.promise : bookB.promise;
+      }
+      if (path.startsWith("/meetings/bookings/bk-1?") && init?.method === "DELETE") {
+        cancelCalls += 1;
+        return cancelCalls === 1 ? cancelA.promise : cancelB.promise;
+      }
+      if (path === "/meetings/bookings/bk-2/skip" && init?.method === "POST") {
+        skipCalls += 1;
+        return skipCalls === 1 ? skipA.promise : skipB.promise;
+      }
+      if (path.startsWith("/meetings/upcoming")) {
+        return Promise.resolve({ providers: [], events: [], until: "2030-03-24T00:00:00Z" });
+      }
+      if (path === "/meetings/bookings" && !init?.method) {
+        return Promise.resolve({ bookings: [booking("bk-1"), booking("bk-2")] });
+      }
+      return Promise.resolve({});
+    });
+
+    await joinNow({ input: "111 222 333" }, "Same-Token Standup", "feishu");
+    const feishuProvider = meetingProviderID("feishu");
+    const sameEvent = meetingEventID("ev-same");
+    const evKey = bookKey({ provider: feishuProvider, event_id: sameEvent });
+    const pGrantA = askCalendarGrant("zoom");
+    const pBookA = book({ provider: feishuProvider, event_id: sameEvent }, evKey);
+    const pCancelA = cancelBooking(meetingBookingID("bk-1"), "once");
+    const pSkipA = skipBooking(meetingBookingID("bk-2"), meetingEventID("ev-2"));
+
+    expect(meetingsState().join?.joinId).toBe("join-same-1");
+    expect(meetingsState().busy).toEqual({
+      [grantKey("zoom")]: true,
+      [evKey]: true,
+      "bk-1": true,
+      "bk-2": true,
+    });
+
+    // Block epoch persistence so renewCredentialEpoch() returns false and setPairedToken() takes the fallback publish path.
+    const origSetItem = Storage.prototype.setItem;
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k: string, v: string) {
+      if (k === CREDENTIAL_EPOCH_KEY) throw new DOMException("blocked", "SecurityError");
+      return origSetItem.call(this, k, v);
+    });
+    try {
+      setPairedToken("tok-same-owner");
+    } finally {
+      setItemSpy.mockRestore();
+    }
+
+    // State and busy map MUST reset immediately even though token and persisted epoch did not change.
+    expect(meetingsState().join).toBeNull();
+    expect(meetingsState().busy).toEqual({});
+    expect(localStorage.getItem("persona.meetings.join")).toBeNull();
+
+    // New owner can immediately re-acquire all controls without being permanently stuck.
+    const pGrantB = askCalendarGrant("zoom");
+    const pBookB = book({ provider: feishuProvider, event_id: sameEvent }, evKey);
+    const pCancelB = cancelBooking(meetingBookingID("bk-1"), "once");
+    const pSkipB = skipBooking(meetingBookingID("bk-2"), meetingEventID("ev-2"));
+    expect(meetingsState().busy).toEqual({
+      [grantKey("zoom")]: true,
+      [evKey]: true,
+      "bk-1": true,
+      "bk-2": true,
+    });
+
+    // Settling the retired owner's writes must NOT release the new owner's busy locks.
+    grantA.resolve({ link: "https://example.com/stale-same" });
+    bookA.resolve(booking("stale-same"));
+    cancelA.resolve({ bookings: [] });
+    skipA.resolve(booking("stale-skip"));
+    await Promise.all([pGrantA, pBookA, pCancelA, pSkipA]);
+    expect(meetingsState().busy).toEqual({
+      [grantKey("zoom")]: true,
+      [evKey]: true,
+      "bk-1": true,
+      "bk-2": true,
+    });
+
+    // Settling the new owner's writes releases every busy lock cleanly.
+    grantB.resolve({ link: "https://example.com/fresh-same" });
+    bookB.resolve(booking("fresh-same"));
+    cancelB.resolve({ bookings: [] });
+    skipB.resolve(booking("fresh-skip"));
+    expect(await pGrantB).toBe("https://example.com/fresh-same");
+    expect((await pBookB)?.ok).toBe(true);
+    expect(await pCancelB).toBe("ok");
+    expect(await pSkipB).toBe(true);
+    expect(meetingsState().busy).toEqual({});
+  });
+
+  it("resets busy locks on cookie-mode setPairedToken('') when all storage writes throw", async () => {
+    setToken("");
+    resetMeetingsForTest();
+
+    const grantA = deferred<{ link: string }>();
+    const grantB = deferred<{ link: string }>();
+    let calls = 0;
+    apiMock.mockImplementation((path: string) => {
+      if (path === "/meetings/calendar-grant") {
+        calls += 1;
+        return calls === 1 ? grantA.promise : grantB.promise;
+      }
+      return Promise.resolve({});
+    });
+
+    const pGrantA = askCalendarGrant("zoom");
+    expect(meetingsState().busy[grantKey("zoom")]).toBe(true);
+
+    const setSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("blocked", "SecurityError");
+    });
+    const rmSpy = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
+      throw new DOMException("blocked", "SecurityError");
+    });
+    try {
+      setPairedToken("");
+    } finally {
+      setSpy.mockRestore();
+      rmSpy.mockRestore();
+    }
+
+    expect(meetingsState().busy).toEqual({});
+    const pGrantB = askCalendarGrant("zoom");
+    expect(meetingsState().busy[grantKey("zoom")]).toBe(true);
+
+    grantA.resolve({ link: "https://example.com/stale-cookie" });
+    await pGrantA;
+    expect(meetingsState().busy[grantKey("zoom")]).toBe(true);
+
+    grantB.resolve({ link: "https://example.com/fresh-cookie" });
+    expect(await pGrantB).toBe("https://example.com/fresh-cookie");
+    expect(meetingsState().busy).toEqual({});
+  });
+
   it("maintains cross-owner isolation and busy-lock ownership across seeded MBT interleavings", async () => {
     type Owner = "owner-a" | "owner-b";
     interface PendingReq {
@@ -272,16 +493,19 @@ describe("meeting-join credential-owner isolation and busy-lock fencing", () => 
     }
     interface State {
       owner: Owner;
+      ownerToken: string;
       ownerSeq: number;
       nextId: number;
       pending: PendingReq[];
       ownerSwitches: number;
+      sameTokenRepairs: number;
       staleDropped: number;
       grantCompletions: number;
       cancelPolicyOffs: number;
     }
     type Action =
       | { kind: "switchOwner" }
+      | { kind: "repairSameTokenBlockedEpoch" }
       | { kind: "startUpcoming" }
       | { kind: "startMore" }
       | { kind: "startBookings" }
@@ -290,8 +514,9 @@ describe("meeting-join credential-owner isolation and busy-lock fencing", () => 
       | { kind: "startJoinAndCancel" }
       | { kind: "settle"; reqIndex: number; mode: "ok" | "forbidden" | "err" };
 
-    const seeds = [11, 29, 47, 83];
+    const seeds = [11, 29, 47, 83, 101, 137];
     let totalSwitches = 0;
+    let totalSameTokenRepairs = 0;
     let totalStaleDropped = 0;
     let totalGrantCompletions = 0;
     let totalCancelJoins = 0;
@@ -321,17 +546,21 @@ describe("meeting-join credential-owner isolation and busy-lock fencing", () => 
           resetMeetingsForTest();
           return {
             owner: "owner-a",
+            ownerToken: "tok-owner-a-0",
             ownerSeq: 0,
             nextId: 1,
             pending: [],
             ownerSwitches: 0,
+            sameTokenRepairs: 0,
             staleDropped: 0,
             grantCompletions: 0,
             cancelPolicyOffs: 0,
           };
         },
         actions(s: State, rng: Prng) {
-          const out: Action[] = [{ kind: "switchOwner" }];
+          const out: Action[] = [
+            s.ownerSeq % 2 === 0 ? { kind: "switchOwner" } : { kind: "repairSameTokenBlockedEpoch" },
+          ];
           if (s.pending.length < 6) {
             out.push(
               { kind: "startUpcoming" },
@@ -355,8 +584,22 @@ describe("meeting-join credential-owner isolation and busy-lock fencing", () => 
             const nextOwner: Owner = s.owner === "owner-a" ? "owner-b" : "owner-a";
             next.owner = nextOwner;
             next.ownerSeq = s.ownerSeq + 1;
+            next.ownerToken = `tok-${nextOwner}-${next.ownerSeq}`;
             next.ownerSwitches += 1;
-            setToken(`tok-${nextOwner}-${next.ownerSeq}`);
+            setToken(next.ownerToken);
+          } else if (action.kind === "repairSameTokenBlockedEpoch") {
+            next.ownerSeq = s.ownerSeq + 1;
+            next.sameTokenRepairs += 1;
+            const origSetItem = Storage.prototype.setItem;
+            const spy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k: string, v: string) {
+              if (k === CREDENTIAL_EPOCH_KEY) throw new DOMException("blocked", "SecurityError");
+              return origSetItem.call(this, k, v);
+            });
+            try {
+              setPairedToken(s.ownerToken);
+            } finally {
+              spy.mockRestore();
+            }
           } else if (action.kind === "startUpcoming") {
             const d = deferred<unknown>();
             currentDeferred = d;
@@ -386,7 +629,10 @@ describe("meeting-join credential-owner isolation and busy-lock fencing", () => 
           } else if (action.kind === "startBook") {
             const d = deferred<unknown>();
             currentDeferred = d;
-            const done = book({ provider: "zoom", event_id: "ev-1" }, bookKey({ provider: "zoom", event_id: "ev-1" }));
+            const done = book(
+              { provider: meetingProviderID("zoom"), event_id: meetingEventID("ev-1") },
+              bookKey({ provider: meetingProviderID("zoom"), event_id: meetingEventID("ev-1") }),
+            );
             if (currentDeferred === null) {
               next.pending.push({ id: next.nextId++, owner: s.owner, ownerSeq: s.ownerSeq, kind: "book", d, done });
             }
@@ -457,20 +703,27 @@ describe("meeting-join credential-owner isolation and busy-lock fencing", () => 
               }
             }
           }
-          // Active current-owner grant/book requests MUST retain their busy locks.
+          // Active current-owner grant/book requests MUST retain their busy locks; inactive ones MUST NOT stay stuck.
           const activeGrant = stateAfter.pending.some((p) => p.ownerSeq === stateAfter.ownerSeq && p.kind === "grant");
           if (activeGrant && !snap.busy[grantKey("zoom")]) {
             errors.push(`active current-owner grant lost busy lock under ${currentPrefix}`);
           }
+          if (!activeGrant && snap.busy[grantKey("zoom")]) {
+            errors.push(`stale grant busy lock remained stuck under ${currentPrefix}`);
+          }
           const activeBook = stateAfter.pending.some((p) => p.ownerSeq === stateAfter.ownerSeq && p.kind === "book");
-          if (activeBook && !snap.busy[bookKey({ provider: "zoom", event_id: "ev-1" })]) {
+          const zoomBookKey = bookKey({ provider: meetingProviderID("zoom"), event_id: meetingEventID("ev-1") });
+          if (activeBook && !snap.busy[zoomBookKey]) {
             errors.push(`active current-owner book lost busy lock under ${currentPrefix}`);
+          }
+          if (!activeBook && snap.busy[zoomBookKey]) {
+            errors.push(`stale book busy lock remained stuck under ${currentPrefix}`);
           }
           return errors;
         },
       };
 
-      const result = await runMbtAsync(model, seed, { steps: 45 });
+      const result = await runMbtAsync(model, seed, { steps: 60 });
       expect(result.ok, result.violation?.message).toBe(true);
       const last = result.steps.at(-1)!.stateAfter;
       // Drain remaining pending promises cleanly.
@@ -479,6 +732,7 @@ describe("meeting-join credential-owner isolation and busy-lock fencing", () => 
         await req.done;
       }
       totalSwitches += last.ownerSwitches;
+      totalSameTokenRepairs += last.sameTokenRepairs;
       totalStaleDropped += last.staleDropped;
       totalGrantCompletions += last.grantCompletions;
       totalCancelJoins += last.cancelPolicyOffs;
@@ -486,6 +740,7 @@ describe("meeting-join credential-owner isolation and busy-lock fencing", () => 
 
     // Anti-vacuity assertions: ensure every key interleaving path actually executed.
     expect(totalSwitches).toBeGreaterThan(0);
+    expect(totalSameTokenRepairs).toBeGreaterThan(0);
     expect(totalStaleDropped).toBeGreaterThan(0);
     expect(totalGrantCompletions).toBeGreaterThan(0);
     expect(totalCancelJoins).toBeGreaterThan(0);
