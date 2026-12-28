@@ -36,6 +36,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/focusbox"
@@ -352,7 +353,7 @@ type Node struct {
 	fulls            map[string]*fullClient     // client id -> a full herdr client running for the web (fullclient.go)
 	focus            focusState                 // focus sync for the full views (focus.go)
 	suggests         map[string]*suggestState   // session id -> Claude's suggested next message (suggestion.go)
-	boxDrafts        boxDraftMemory             // pane -> the draft the box probe last found there (boxprobe.go)
+	boxDrafts        inputbox.DraftMemory       // pane -> the draft the box probe last found there (boxprobe.go)
 	checkpoints      checkpointTracker          // per-turn working-tree snapshots (checkpoint.go)
 	driving          map[string]bool            // session id -> Persona is working its TUI (a picker it opened is not "blocked")
 	blockedAt        map[string]time.Time       // session id -> when host status first became blocked without clearing
@@ -2569,8 +2570,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// The node no longer refuses an update while conversations are busy — every session is held by a
 		// detached session host and handed over at the exit. The legacy Hub deployment path still decodes
 		// update_busy from older nodes; the current session_host_v1 flow does not read it.
-		// An explicitly empty list is a successful read. Missing or null
-		// inventories cannot authorize a planned restart.
+		// An empty list goes as [], not null: hubs from v0.25.0 can read
+		// null here as a list not given, and hold a planned restart.
 		if visible == nil {
 			visible = []proto.Session{}
 		}
@@ -4275,7 +4276,7 @@ func (n *Node) hasSessionBoundaryConstraints(id string) bool {
 func (n *Node) applySessionBoundaryConstraints(id string, bc *proto.BoundaryConstraints) {
 	if n != nil && n.state != nil && bc.Active() {
 		if sid := n.canonicalAssistantSession(id); sid != "" {
-			n.state.setBoundaryConstraints(sid, bc)
+			panes.WriteCurrent(sid, n.resolveAlias, func(id string) { n.state.setBoundaryConstraints(id, bc) })
 		}
 	}
 }
@@ -4297,8 +4298,10 @@ func (n *Node) applySessionContentTaint(id string, ct *proto.ContentTaint, clear
 	if sid == "" {
 		return
 	}
-	n.state.setContentTaint(sid, ct, clear && !ct.Active())
-	if clear && !ct.Active() {
+	if ct.Active() {
+		panes.WriteCurrent(sid, n.resolveAlias, func(id string) { n.state.setContentTaint(id, ct, false) })
+	} else if clear { // ends only what is under the id it names
+		n.state.setContentTaint(sid, ct, true)
 		if ev, ok := n.policy.TaintPivot().ClearSession(sid); ok && n.peer != nil {
 			_ = n.peer.Notify(proto.EventTaintPivot, ev)
 		}
