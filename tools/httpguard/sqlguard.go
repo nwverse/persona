@@ -77,6 +77,10 @@ type sqlGuardBinding struct {
 	sliceAllStatic bool
 	sliceTainted   bool
 	sliceValues    []string
+
+	// pkgLevel marks a package-scope variable, which is globally mutable and
+	// must never be treated as provably static dataflow.
+	pkgLevel bool
 }
 
 // sqlGuardCopy is a restorable snapshot of a binding's dataflow fields.
@@ -94,6 +98,29 @@ type sqlGuardCopy struct {
 type sqlGuardScope struct {
 	parent *sqlGuardScope
 	vars   map[string]*sqlGuardBinding
+}
+
+// sqlGuardFlow describes how a statement list leaves its block.
+type sqlGuardFlow uint8
+
+const (
+	sqlGuardFlowFallthrough sqlGuardFlow = iota
+	sqlGuardFlowBreak
+	sqlGuardFlowContinue
+	sqlGuardFlowReturn
+	// sqlGuardFlowTerminated means every path left the statement, but the
+	// concrete jump target differs between branches (e.g. break in one arm,
+	// continue in the other).
+	sqlGuardFlowTerminated
+)
+
+// sqlGuardJumpTarget tracks break/continue exits collected while walking a
+// loop or switch so their states can be merged after the construct.
+type sqlGuardJumpTarget struct {
+	kind      string // "loop", "switch", "select"
+	label     string
+	breaks    []map[*sqlGuardBinding]sqlGuardCopy
+	continues []map[*sqlGuardBinding]sqlGuardCopy
 }
 
 // sqlGuardFieldInfo is a resolved struct field or function result type.
@@ -137,8 +164,10 @@ type sqlGuardAnalyzer struct {
 	dotSQL  map[string]bool
 	idx     *sqlGuardPkgIndex
 
-	scopes   []*sqlGuardScope
-	findings []Finding
+	scopes       []*sqlGuardScope
+	jumps        []*sqlGuardJumpTarget
+	pendingLabel string
+	findings     []Finding
 }
 
 // sqlGuardSQLTypePaths lists import paths that expose SQL DB/Tx/Stmt/Conn
@@ -659,7 +688,7 @@ func (r *sqlGuardTypeResolver) resolveFieldType(expr ast.Expr) sqlGuardFieldInfo
 	case *ast.Ident:
 		for path := range r.dotSQL {
 			if kind, ok := sqlGuardSQLTypeName(path, t.Name); ok {
-				return sqlGuardFieldInfo{kind: kind}
+				return sqlGuardFieldInfo{kind: kind, pkgPath: path}
 			}
 		}
 		if t.Name == "" || t.Name == "string" {
@@ -733,6 +762,7 @@ func sqlGuardAnalyzeFile(fset *token.FileSet, relPath string, file *ast.File, al
 		b := a.newBinding(token.NoPos, info)
 		// Package globals are mutable from any function, so their string/slice
 		// content is never treated as static; only receiver/type info is kept.
+		b.pkgLevel = true
 		b.state = sqlGuardUnknown
 		a.root().vars[name] = b
 	}
@@ -756,6 +786,7 @@ func sqlGuardAnalyzeFile(fset *token.FileSet, relPath string, file *ast.File, al
 					info = (&sqlGuardTypeResolver{aliases: aliases, dotSQL: dotSQL}).resolveFieldType(vs.Type)
 				}
 				b := a.newBinding(name.Pos(), info)
+				b.pkgLevel = true
 				if vs.Type != nil && a.isBuilderType(vs.Type) {
 					b.builder = true
 					b.builderPtr = a.isBuilderPointerType(vs.Type)
@@ -888,7 +919,37 @@ func (a *sqlGuardAnalyzer) analyzeFunc(recv *ast.FieldList, params, results *ast
 	a.declareFieldList(params, false)
 	a.declareFieldList(results, false)
 	a.walkStmt(body)
+	// Package-level variables are globally mutable across functions; a
+	// static value observed inside this function must not leak into the next
+	// function analyzed in the same file. Receiver/type classification is
+	// retained because it comes from the declaration, not dataflow.
+	a.invalidatePackageBindings()
 	a.pop()
+}
+
+// invalidatePackageBindings drops proven string/slice state from every
+// package-scope binding.
+func (a *sqlGuardAnalyzer) invalidatePackageBindings() {
+	for _, b := range a.root().vars {
+		a.invalidatePackageDataflow(b)
+	}
+}
+
+// invalidatePackageDataflow keeps a package-level variable unprovable even
+// when an assignment or branch merge inside a function appears static.
+// Type/receiver classification is retained.
+func (a *sqlGuardAnalyzer) invalidatePackageDataflow(b *sqlGuardBinding) {
+	if b == nil || !b.pkgLevel {
+		return
+	}
+	b.state = sqlGuardUnknown
+	b.value = ""
+	// Keep the declared slice shape (isSlice/recv/structName/pkgPath), but
+	// discard any proof about its elements.
+	b.sliceLocal = false
+	b.sliceAllStatic = false
+	b.sliceTainted = true
+	b.sliceValues = nil
 }
 
 func (a *sqlGuardAnalyzer) declareFieldList(list *ast.FieldList, isReceiver bool) {
@@ -918,21 +979,24 @@ func (a *sqlGuardAnalyzer) declareFieldList(list *ast.FieldList, isReceiver bool
 }
 
 // walkStmt traverses statements in source order, maintaining lexical scopes.
-func (a *sqlGuardAnalyzer) walkStmt(s ast.Stmt) {
+// It returns the flow that leaves the statement (break/continue/return when
+// the statement unconditionally transfers control).
+func (a *sqlGuardAnalyzer) walkStmt(s ast.Stmt) sqlGuardFlow {
 	if s == nil {
-		return
+		return sqlGuardFlowFallthrough
 	}
 	switch x := s.(type) {
 	case *ast.BlockStmt:
 		a.push()
-		a.walkStmtList(x.List)
+		flow := a.walkStmtList(x.List)
 		a.pop()
+		return flow
 	case *ast.DeclStmt:
 		a.handleDecl(x.Decl)
 	case *ast.AssignStmt:
 		a.handleAssign(x)
 	case *ast.IfStmt:
-		a.handleIf(x)
+		return a.handleIf(x)
 	case *ast.ForStmt:
 		a.handleFor(x)
 	case *ast.RangeStmt:
@@ -948,23 +1012,29 @@ func (a *sqlGuardAnalyzer) walkStmt(s ast.Stmt) {
 		for _, e := range x.List {
 			a.walkExpr(e)
 		}
-		a.walkStmtList(x.Body)
+		flow := a.walkStmtList(x.Body)
 		a.pop()
+		return flow
 	case *ast.CommClause:
 		a.push()
 		if x.Comm != nil {
 			a.walkStmt(x.Comm)
 		}
-		a.walkStmtList(x.Body)
+		flow := a.walkStmtList(x.Body)
 		a.pop()
+		return flow
 	case *ast.LabeledStmt:
-		a.walkStmt(x.Stmt)
+		a.pendingLabel = x.Label.Name
+		flow := a.walkStmt(x.Stmt)
+		a.pendingLabel = ""
+		return flow
 	case *ast.ExprStmt:
 		a.walkExpr(x.X)
 	case *ast.ReturnStmt:
 		for _, e := range x.Results {
 			a.walkExpr(e)
 		}
+		return sqlGuardFlowReturn
 	case *ast.GoStmt:
 		a.walkExpr(x.Call)
 	case *ast.DeferStmt:
@@ -979,7 +1049,9 @@ func (a *sqlGuardAnalyzer) walkStmt(s ast.Stmt) {
 				a.markUnknown(b)
 			}
 		}
-	case *ast.EmptyStmt, *ast.BranchStmt:
+	case *ast.BranchStmt:
+		return a.handleBranch(x)
+	case *ast.EmptyStmt:
 		// nothing
 	default:
 		// Fallback: traverse any nested expressions/blocks without
@@ -996,12 +1068,77 @@ func (a *sqlGuardAnalyzer) walkStmt(s ast.Stmt) {
 			return true
 		})
 	}
+	return sqlGuardFlowFallthrough
 }
 
-func (a *sqlGuardAnalyzer) walkStmtList(list []ast.Stmt) {
-	for _, st := range list {
-		a.walkStmt(st)
+// handleBranch records a break/continue exit against its enclosing target
+// and reports the flow so the caller stops walking unreachable statements.
+func (a *sqlGuardAnalyzer) handleBranch(x *ast.BranchStmt) sqlGuardFlow {
+	switch x.Tok {
+	case token.BREAK:
+		a.recordJump(x, sqlGuardFlowBreak)
+		return sqlGuardFlowBreak
+	case token.CONTINUE:
+		a.recordJump(x, sqlGuardFlowContinue)
+		return sqlGuardFlowContinue
+	case token.FALLTHROUGH:
+		// Explicit fallthrough enters the next case; the switch walker models
+		// cases independently and conservatively.
+		return sqlGuardFlowFallthrough
 	}
+	return sqlGuardFlowFallthrough
+}
+
+// recordJump stores a snapshot at a break/continue targeting the nearest
+// compatible loop/switch/select.
+func (a *sqlGuardAnalyzer) recordJump(x *ast.BranchStmt, flow sqlGuardFlow) {
+	for i := len(a.jumps) - 1; i >= 0; i-- {
+		t := a.jumps[i]
+		if x.Label != nil {
+			if t.label != x.Label.Name {
+				continue
+			}
+		} else if flow == sqlGuardFlowContinue && t.kind != "loop" {
+			continue
+		}
+		snap := a.snapshot()
+		if flow == sqlGuardFlowBreak {
+			t.breaks = append(t.breaks, snap)
+		} else {
+			t.continues = append(t.continues, snap)
+		}
+		return
+	}
+}
+
+// pushJumpTarget registers the loop/switch that the next labeled statement
+// (or current construct) may jump out of.
+func (a *sqlGuardAnalyzer) pushJumpTarget(kind string) *sqlGuardJumpTarget {
+	label := a.pendingLabel
+	a.pendingLabel = ""
+	target := &sqlGuardJumpTarget{kind: kind, label: label}
+	a.jumps = append(a.jumps, target)
+	return target
+}
+
+func (a *sqlGuardAnalyzer) popJumpTarget() {
+	a.jumps = a.jumps[:len(a.jumps)-1]
+}
+
+func (a *sqlGuardAnalyzer) walkStmtList(list []ast.Stmt) sqlGuardFlow {
+	// When the list contains a goto, a terminator such as return may be
+	// followed by a label the goto jumps to; keep walking so that label's
+	// break/continue is recorded.
+	hasGoto := sqlGuardListContainsGoto(list)
+	last := sqlGuardFlowFallthrough
+	for _, st := range list {
+		flow := a.walkStmt(st)
+		last = flow
+		if flow != sqlGuardFlowFallthrough && !hasGoto {
+			return flow
+		}
+	}
+	return last
 }
 
 func (a *sqlGuardAnalyzer) handleDecl(decl ast.Decl) {
@@ -1080,6 +1217,7 @@ func (a *sqlGuardAnalyzer) handleAssign(stmt *ast.AssignStmt) {
 				} else {
 					a.markUnknown(b)
 				}
+				a.invalidatePackageDataflow(b)
 			}
 			return
 		}
@@ -1169,6 +1307,9 @@ func (a *sqlGuardAnalyzer) writeLHS(lhs ast.Expr, tok token.Token, pos token.Pos
 				} else if !b.sliceTainted {
 					b.sliceAllStatic = true
 				}
+				// Element writes into a package-level slice cannot be proven
+				// across functions.
+				a.invalidatePackageDataflow(b)
 			}
 		}
 	case *ast.SelectorExpr:
@@ -1204,6 +1345,9 @@ func (a *sqlGuardAnalyzer) applyVal(b *sqlGuardBinding, v sqlGuardVal) {
 		b.structName = v.structName
 		b.pkgPath = v.pkgPath
 	}
+	// A package-level variable is always globally mutable, even when this
+	// assignment's RHS looks static.
+	a.invalidatePackageDataflow(b)
 }
 
 func (a *sqlGuardAnalyzer) markUnknown(b *sqlGuardBinding) {
@@ -1279,47 +1423,286 @@ func (a *sqlGuardAnalyzer) outerBindings() map[*sqlGuardBinding]bool {
 // value written on the previous iteration; without this pre-taint that
 // back-edge could hide a dynamic query string. Static element writes (such as
 // ph[i] = "?") are left to the precise element tracker.
-func (a *sqlGuardAnalyzer) taintLoopCarried(body *ast.BlockStmt, outer map[*sqlGuardBinding]bool) {
+//
+// It returns whether the body unconditionally terminates, whether an
+// unlabeled continue targets the loop owning the body list, the labels of
+// reachable labeled continues, and whether the body contains a goto. The
+// caller matches its own label against labeledContinues and the owning loop
+// consumes (deletes) its label so it does not leak to an enclosing loop.
+func (a *sqlGuardAnalyzer) taintLoopCarried(body *ast.BlockStmt, outer map[*sqlGuardBinding]bool) (terminated, selfContinue bool, labeledContinues map[string]bool, sawGoto bool) {
 	if body == nil {
-		return
+		return false, false, map[string]bool{}, false
 	}
-	ast.Inspect(body, func(n ast.Node) bool {
-		switch st := n.(type) {
-		case *ast.AssignStmt:
-			for i, lhs := range st.Lhs {
-				name := sqlGuardRootName(lhs)
-				if name == "" {
-					continue
-				}
-				b := a.lookup(name, st.Pos())
-				if b == nil || !outer[b] {
-					continue
-				}
-				// Evaluate the matching RHS when aligned; otherwise assume
-				// non-static for a multi-return assignment.
-				dynamic := len(st.Rhs) != len(st.Lhs)
-				if !dynamic && i < len(st.Rhs) {
-					dynamic = a.evalExpr(st.Rhs[i]).state != sqlGuardStatic
-				}
-				if dynamic {
-					if b.isSlice {
-						b.sliceTainted = true
-						b.sliceAllStatic = false
-						b.sliceValues = nil
-					} else {
-						a.markUnknown(b)
+	return a.taintCarriedList(body.List, outer)
+}
+
+// sqlGuardListContainsGoto reports whether the list contains a goto outside
+// function literals. A goto can jump to a label after a return/break, so a
+// list containing one is analyzed conservatively without early truncation.
+func sqlGuardListContainsGoto(list []ast.Stmt) bool {
+	for _, st := range list {
+		found := false
+		ast.Inspect(st, func(n ast.Node) bool {
+			if _, ok := n.(*ast.FuncLit); ok {
+				return false
+			}
+			if b, ok := n.(*ast.BranchStmt); ok && b.Tok == token.GOTO {
+				found = true
+			}
+			return true
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+// taintCarriedList inspects statements in order. It returns:
+//   - terminated: whether the list unconditionally terminates;
+//   - selfContinue: whether an unlabeled continue targets the loop owning
+//     this list;
+//   - labeledContinues: labels of reachable labeled continues;
+//   - sawGoto: whether the subtree contains a goto.
+func (a *sqlGuardAnalyzer) taintCarriedList(list []ast.Stmt, outer map[*sqlGuardBinding]bool) (terminated, selfContinue bool, labeledContinues map[string]bool, sawGoto bool) {
+	listHasGoto := sqlGuardListContainsGoto(list)
+	labeledContinues = map[string]bool{}
+	for _, st := range list {
+		t, sc, lc, g := a.taintCarriedStmt(st, outer, "")
+		if sc {
+			selfContinue = true
+		}
+		for label := range lc {
+			labeledContinues[label] = true
+		}
+		if g {
+			sawGoto = true
+		}
+		terminated = t
+		// With a goto in this list, a terminator may be followed by a label
+		// the goto jumps to; keep scanning instead of stopping.
+		if t && !listHasGoto {
+			return true, selfContinue, labeledContinues, sawGoto
+		}
+	}
+	return terminated, selfContinue, labeledContinues, sawGoto
+}
+
+// mergeCarriedLabels unions two labeled-continue sets.
+func mergeCarriedLabels(maps ...map[string]bool) map[string]bool {
+	merged := map[string]bool{}
+	for _, m := range maps {
+		for label := range m {
+			merged[label] = true
+		}
+	}
+	return merged
+}
+
+// taintCarriedStmt inspects one statement. label is the name of the label
+// directly wrapping this statement when it is a loop (so a labeled continue
+// targeting that loop can be matched).
+func (a *sqlGuardAnalyzer) taintCarriedStmt(st ast.Stmt, outer map[*sqlGuardBinding]bool, label string) (terminated, selfContinue bool, labeledContinues map[string]bool, sawGoto bool) {
+	switch s := st.(type) {
+	case *ast.BlockStmt:
+		return a.taintCarriedList(s.List, outer)
+	case *ast.IfStmt:
+		if s.Init != nil {
+			_, _, _, g := a.taintCarriedStmt(s.Init, outer, "")
+			if g {
+				sawGoto = true
+			}
+		}
+		thenT, thenSC, thenLC, thenG := a.taintCarriedList(s.Body.List, outer)
+		if s.Else == nil {
+			return false, thenSC, thenLC, sawGoto || thenG
+		}
+		var elseT, elseSC, elseG bool
+		var elseLC map[string]bool
+		switch e := s.Else.(type) {
+		case *ast.BlockStmt:
+			elseT, elseSC, elseLC, elseG = a.taintCarriedList(e.List, outer)
+		case *ast.IfStmt:
+			elseT, elseSC, elseLC, elseG = a.taintCarriedStmt(e, outer, "")
+		}
+		return thenT && elseT, thenSC || elseSC, mergeCarriedLabels(thenLC, elseLC), sawGoto || thenG || elseG
+	case *ast.ForStmt:
+		var initGoto bool
+		if s.Init != nil {
+			_, _, _, g := a.taintCarriedStmt(s.Init, outer, "")
+			initGoto = g
+		}
+		var innerT, innerSC, innerG bool
+		innerLC := map[string]bool{}
+		if s.Body != nil {
+			innerT, innerSC, innerLC, innerG = a.taintCarriedList(s.Body.List, outer)
+		}
+		// The Post runs after normal completion, on a continue targeting this
+		// loop (unlabeled or with this loop's label), or on goto.
+		ownContinue := innerSC || innerLC[label]
+		postGoto := false
+		postLC := map[string]bool{}
+		// Gate the nested Post on its own exit paths; an unconditional
+		// break/return with no self continue and no goto means it never runs.
+		if s.Post != nil && (!innerT || ownContinue || innerG) {
+			_, _, postLC, postGoto = a.taintCarriedStmt(s.Post, outer, "")
+		}
+		// Consume the label of this loop: a continue targeting it (labeled or
+		// unlabeled) must not propagate to an enclosing loop.
+		delete(innerLC, label)
+		for target := range postLC {
+			innerLC[target] = true
+		}
+		return false, false, innerLC, initGoto || innerG || postGoto
+	case *ast.RangeStmt:
+		// An ASSIGN range writes existing outer targets before its body runs;
+		// pre-taint them for back-edge analysis.
+		if s.Tok == token.ASSIGN {
+			a.applyRangeAssignment(s)
+		}
+		innerLC := map[string]bool{}
+		var innerG bool
+		if s.Body != nil {
+			_, _, innerLC, innerG = a.taintCarriedList(s.Body.List, outer)
+		}
+		// Consume this range's label so its own labeled continues do not leak.
+		delete(innerLC, label)
+		return false, false, innerLC, innerG
+	case *ast.SwitchStmt:
+		sc, lc, g := a.taintCarriedClauses(s.Body, outer)
+		return false, sc, lc, g
+	case *ast.TypeSwitchStmt:
+		sc, lc, g := a.taintCarriedClauses(s.Body, outer)
+		return false, sc, lc, g
+	case *ast.SelectStmt:
+		var sc, g bool
+		lc := map[string]bool{}
+		if s.Body != nil {
+			for _, cc := range s.Body.List {
+				if clause, ok := cc.(*ast.CommClause); ok {
+					_, csc, clc, cg := a.taintCarriedList(clause.Body, outer)
+					if csc {
+						sc = true
+					}
+					for target := range clc {
+						lc[target] = true
+					}
+					if cg {
+						g = true
 					}
 				}
 			}
-		case *ast.IncDecStmt:
-			if name := sqlGuardRootName(st.X); name != "" {
-				if b := a.lookup(name, st.Pos()); b != nil && outer[b] && !b.isSlice {
-					a.markUnknown(b)
-				}
+		}
+		return false, sc, lc, g
+	case *ast.LabeledStmt:
+		return a.taintCarriedStmt(s.Stmt, outer, s.Label.Name)
+	case *ast.AssignStmt:
+		a.taintCarriedAssign(s, outer)
+		return false, false, map[string]bool{}, false
+	case *ast.IncDecStmt:
+		if name := sqlGuardRootName(s.X); name != "" {
+			if b := a.lookup(name, s.Pos()); b != nil && outer[b] && !b.isSlice {
+				a.markUnknown(b)
 			}
 		}
-		return true
-	})
+		return false, false, map[string]bool{}, false
+	case *ast.ReturnStmt:
+		return true, false, map[string]bool{}, false
+	case *ast.BranchStmt:
+		switch s.Tok {
+		case token.CONTINUE:
+			if s.Label != nil {
+				// A labeled continue only targets the loop carrying that
+				// label; the owning loop consumes it by name.
+				return true, false, map[string]bool{s.Label.Name: true}, false
+			}
+			// An unlabeled continue always targets the innermost loop owning
+			// this statement list; the consuming loop discards it.
+			return true, true, map[string]bool{}, false
+		case token.BREAK:
+			// A break leaves its own list unconditionally, so statements
+			// after it are dead code. The enclosing For/Range discards this
+			// flag when the break targets a nested loop.
+			return true, false, map[string]bool{}, false
+		case token.GOTO:
+			// Goto can jump to a later label; mark the subtree and avoid
+			// early truncation at the list level.
+			return false, false, map[string]bool{}, true
+		default:
+			// fallthrough does not terminate the surrounding list for the
+			// conservative scan.
+			return false, false, map[string]bool{}, false
+		}
+	default:
+		// Conservatively inspect nested expressions/statements in other
+		// forms, but not function literals, which are walked on their own.
+		var sawGoto bool
+		ast.Inspect(st, func(n ast.Node) bool {
+			if _, ok := n.(*ast.FuncLit); ok {
+				return false
+			}
+			if b, ok := n.(*ast.BranchStmt); ok && b.Tok == token.GOTO {
+				sawGoto = true
+			}
+			if as, ok := n.(*ast.AssignStmt); ok {
+				a.taintCarriedAssign(as, outer)
+			}
+			return true
+		})
+		return false, false, map[string]bool{}, sawGoto
+	}
+}
+
+// taintCarriedClauses inspects each case body independently; a break only
+// terminates its own clause, not the enclosing list.
+func (a *sqlGuardAnalyzer) taintCarriedClauses(body *ast.BlockStmt, outer map[*sqlGuardBinding]bool) (selfContinue bool, labeledContinues map[string]bool, sawGoto bool) {
+	labeledContinues = map[string]bool{}
+	if body == nil {
+		return false, labeledContinues, false
+	}
+	for _, stmt := range body.List {
+		if cc, ok := stmt.(*ast.CaseClause); ok {
+			_, sc, lc, g := a.taintCarriedList(cc.Body, outer)
+			if sc {
+				selfContinue = true
+			}
+			for label := range lc {
+				labeledContinues[label] = true
+			}
+			if g {
+				sawGoto = true
+			}
+		}
+	}
+	return selfContinue, labeledContinues, sawGoto
+}
+
+func (a *sqlGuardAnalyzer) taintCarriedAssign(st *ast.AssignStmt, outer map[*sqlGuardBinding]bool) {
+	for i, lhs := range st.Lhs {
+		name := sqlGuardRootName(lhs)
+		if name == "" {
+			continue
+		}
+		b := a.lookup(name, st.Pos())
+		if b == nil || !outer[b] {
+			continue
+		}
+		// Evaluate the matching RHS when aligned; otherwise assume non-static
+		// for a multi-return assignment.
+		dynamic := len(st.Rhs) != len(st.Lhs)
+		if !dynamic && i < len(st.Rhs) {
+			dynamic = a.evalExpr(st.Rhs[i]).state != sqlGuardStatic
+		}
+		if dynamic {
+			if b.isSlice {
+				b.sliceTainted = true
+				b.sliceAllStatic = false
+				b.sliceValues = nil
+			} else {
+				a.markUnknown(b)
+			}
+		}
+	}
 }
 
 // sqlGuardRootName returns the root identifier of an LHS expression, unwrapping
@@ -1426,10 +1809,13 @@ func (a *sqlGuardAnalyzer) mergeBranches(before map[*sqlGuardBinding]sqlGuardCop
 				b.sliceValues = nil
 			}
 		}
+		// Package-scope variables are globally mutable and never become
+		// provably static through branch merging.
+		a.invalidatePackageDataflow(b)
 	}
 }
 
-func (a *sqlGuardAnalyzer) handleIf(x *ast.IfStmt) {
+func (a *sqlGuardAnalyzer) handleIf(x *ast.IfStmt) sqlGuardFlow {
 	a.push() // if-init scope shared by then and else
 	if x.Init != nil {
 		a.walkStmt(x.Init)
@@ -1437,13 +1823,14 @@ func (a *sqlGuardAnalyzer) handleIf(x *ast.IfStmt) {
 	a.walkExpr(x.Cond)
 	afterInit := a.snapshot()
 
-	a.walkStmt(x.Body)
+	thenFlow := a.walkStmt(x.Body)
 	thenChanged := a.changedSince(afterInit)
 	a.restore(afterInit)
 
 	var elseChanged map[*sqlGuardBinding]sqlGuardCopy
+	elseFlow := sqlGuardFlowFallthrough
 	if x.Else != nil {
-		a.walkStmt(x.Else)
+		elseFlow = a.walkStmt(x.Else)
 		elseChanged = a.changedSince(afterInit)
 	}
 	a.pop()
@@ -1457,10 +1844,25 @@ func (a *sqlGuardAnalyzer) handleIf(x *ast.IfStmt) {
 	// The baseline is the state after the if-init/condition; without else it
 	// is also the implicit path when the condition is false.
 	a.mergeBranches(afterInit, branches, x.Else != nil)
+
+	// Both arms unconditionally transfer control. Same target keeps its
+	// concrete flow (break/continue/return); different targets (e.g. break in
+	// one arm and continue in the other) report a generic termination so the
+	// enclosing construct still runs paths such as a for-loop Post.
+	if x.Else != nil &&
+		thenFlow != sqlGuardFlowFallthrough &&
+		elseFlow != sqlGuardFlowFallthrough {
+		if thenFlow == elseFlow {
+			return thenFlow
+		}
+		return sqlGuardFlowTerminated
+	}
+	return sqlGuardFlowFallthrough
 }
 
 func (a *sqlGuardAnalyzer) handleFor(x *ast.ForStmt) {
 	outer := a.outerBindings()
+	loopLabel := a.pendingLabel
 	a.push()
 	if x.Init != nil {
 		a.walkStmt(x.Init)
@@ -1469,19 +1871,155 @@ func (a *sqlGuardAnalyzer) handleFor(x *ast.ForStmt) {
 		a.walkExpr(x.Cond)
 	}
 	beforeBody := a.snapshot()
-	a.taintLoopCarried(x.Body, outer)
-	a.walkStmt(x.Body)
-	if x.Post != nil {
+	bodyTerminated, bodySelfContinue, bodyLabeled, bodyGoto := a.taintLoopCarried(x.Body, outer)
+	// An unlabeled continue targets this loop; a labeled continue only does
+	// when its label matches this loop's own label.
+	bodyOwnContinue := bodySelfContinue || bodyLabeled[loopLabel]
+	// Pre-taint Post only when it can actually run: either the body completes
+	// normally, a continue targeting this loop is reachable, or a goto may
+	// jump to a later label that reaches Post.
+	if x.Post != nil && (!bodyTerminated || bodyOwnContinue || bodyGoto) {
+		a.taintCarriedStmt(x.Post, outer, "")
+	}
+	target := a.pushJumpTarget("loop")
+	bodyFlow := a.walkStmt(x.Body)
+	// Post runs after normal completion, on continue and conservatively when
+	// the body contains a goto; it does not run after an unconditional
+	// break/return with no reachable continue/goto.
+	if x.Post != nil &&
+		(bodyFlow == sqlGuardFlowFallthrough ||
+			len(target.continues) > 0 || bodyGoto) {
 		a.walkStmt(x.Post)
 	}
-	changed := a.changedSince(beforeBody)
+	normalExit := a.snapshot()
+	a.popJumpTarget()
+	a.mergeLoopExits(outer, beforeBody, target, normalExit)
 	a.pop()
-	for b := range changed {
-		// Slice element writes keep their own static-element tracking;
-		// whole-value strings may be assigned zero/many times and become
-		// unprovable after the loop.
-		if outer[b] && !b.isSlice {
+}
+
+// mergeLoopExits combines the states reachable on loop exit paths (normal
+// completion, break and continue+post) for outer bindings changed by the
+// body. A binding stays static only when every exit path is static.
+func (a *sqlGuardAnalyzer) mergeLoopExits(
+	outer map[*sqlGuardBinding]bool,
+	before map[*sqlGuardBinding]sqlGuardCopy,
+	target *sqlGuardJumpTarget,
+	normal map[*sqlGuardBinding]sqlGuardCopy,
+) {
+	// Every outer binding is a candidate: the loop may execute zero times,
+	// leaving the before state in effect, and a break/continue exit can carry
+	// a value different from the body-end state. Iterate the before snapshot so
+	// a binding whose final state equals the baseline is still checked.
+	for b := range before {
+		if !outer[b] {
+			continue
+		}
+		var candidates []sqlGuardCopy
+		if c, ok := before[b]; ok {
+			candidates = append(candidates, c)
+		}
+		if c, ok := normal[b]; ok {
+			candidates = append(candidates, c)
+		}
+		for _, ex := range target.breaks {
+			if c, ok := ex[b]; ok {
+				candidates = append(candidates, c)
+			}
+		}
+		for _, ex := range target.continues {
+			if c, ok := ex[b]; ok {
+				candidates = append(candidates, c)
+			}
+		}
+		if len(candidates) == 0 {
+			continue
+		}
+
+		allStringStatic := true
+		anySlice := false
+		allSliceStatic := true
+		allLocal := true
+		for _, c := range candidates {
+			if c.state != sqlGuardStatic {
+				allStringStatic = false
+			}
+			if c.isSlice {
+				anySlice = true
+				if !c.sliceLocal {
+					allLocal = false
+				}
+				if c.sliceTainted || !c.sliceAllStatic {
+					allSliceStatic = false
+				}
+			} else if b.isSlice {
+				// A path that leaves the binding without a slice shape cannot
+				// prove slice elements either.
+				allSliceStatic = false
+			}
+		}
+
+		if anySlice {
+			b.isSlice = true
+			b.sliceLocal = allLocal
+			b.sliceAllStatic = allSliceStatic && allLocal
+			b.sliceTainted = !(allSliceStatic && allLocal)
+			if !(allSliceStatic && allLocal) {
+				b.sliceValues = nil
+			}
+			b.state = sqlGuardUnknown
+			b.value = ""
+		} else if allStringStatic {
+			b.state = sqlGuardStatic
+			b.value = candidates[0].value
+		} else {
 			a.markUnknown(b)
+		}
+		a.invalidatePackageDataflow(b)
+	}
+}
+
+// applyRangeAssignment updates existing targets of a range using assignment
+// (=) rather than redeclaration (:=). The key is an integer index; only a
+// value target that already held a static proof and comes from a fully static
+// ranged slice may stay static, since zero iterations leave the prior value
+// in effect. Index targets such as ph[0] receive either an index or a value
+// and are only provable for the value position over a static slice.
+func (a *sqlGuardAnalyzer) applyRangeAssignment(x *ast.RangeStmt) {
+	valueStatic := a.evalExpr(x.X).sliceAllStatic
+	for _, tgt := range []ast.Expr{x.Key, x.Value} {
+		switch t := tgt.(type) {
+		case *ast.Ident:
+			if t.Name == "" || t.Name == "_" {
+				continue
+			}
+			b := a.lookup(t.Name, x.Pos())
+			if b == nil {
+				continue
+			}
+			if tgt == x.Value && b.state == sqlGuardStatic && valueStatic {
+				b.state = sqlGuardStatic
+			} else {
+				a.markUnknown(b)
+			}
+			a.invalidatePackageDataflow(b)
+		case *ast.IndexExpr:
+			name := sqlGuardRootName(t)
+			if name == "" {
+				continue
+			}
+			b := a.lookup(name, x.Pos())
+			if b == nil {
+				continue
+			}
+			b.isSlice = true
+			if tgt == x.Value && valueStatic && b.sliceAllStatic {
+				// Static element assignment from a fully static range.
+			} else {
+				b.sliceTainted = true
+				b.sliceAllStatic = false
+				b.sliceValues = nil
+			}
+			a.invalidatePackageDataflow(b)
 		}
 	}
 }
@@ -1492,30 +2030,31 @@ func (a *sqlGuardAnalyzer) handleRange(x *ast.RangeStmt) {
 	a.walkExpr(x.X)
 	beforeBody := a.snapshot()
 	a.push()
-	if key, ok := x.Key.(*ast.Ident); ok && key.Name != "" {
-		b := a.newBinding(key.Pos(), sqlGuardFieldInfo{})
-		b.state = sqlGuardUnknown
-		a.current().vars[key.Name] = b
-	}
-	if val, ok := x.Value.(*ast.Ident); ok && val.Name != "" {
-		b := a.newBinding(val.Pos(), sqlGuardFieldInfo{})
-		if rangeVal.sliceAllStatic {
-			b.state = sqlGuardStatic
+
+	if x.Tok == token.ASSIGN {
+		a.applyRangeAssignment(x)
+	} else {
+		if key, ok := x.Key.(*ast.Ident); ok && key.Name != "" {
+			b := a.newBinding(key.Pos(), sqlGuardFieldInfo{})
+			b.state = sqlGuardUnknown
+			a.current().vars[key.Name] = b
 		}
-		a.current().vars[val.Name] = b
+		if val, ok := x.Value.(*ast.Ident); ok && val.Name != "" {
+			b := a.newBinding(val.Pos(), sqlGuardFieldInfo{})
+			if rangeVal.sliceAllStatic {
+				b.state = sqlGuardStatic
+			}
+			a.current().vars[val.Name] = b
+		}
 	}
+
 	a.taintLoopCarried(x.Body, outer)
+	target := a.pushJumpTarget("loop")
 	a.walkStmt(x.Body)
-	changed := a.changedSince(beforeBody)
+	normalExit := a.snapshot()
+	a.popJumpTarget()
+	a.mergeLoopExits(outer, beforeBody, target, normalExit)
 	a.pop()
-	for b := range changed {
-		// Slice element writes keep their own static-element tracking;
-		// whole-value strings may be assigned zero/many times and become
-		// unprovable after the loop.
-		if outer[b] && !b.isSlice {
-			a.markUnknown(b)
-		}
-	}
 }
 
 func (a *sqlGuardAnalyzer) handleSwitch(x *ast.SwitchStmt) {
@@ -1529,6 +2068,7 @@ func (a *sqlGuardAnalyzer) handleSwitch(x *ast.SwitchStmt) {
 	afterInit := a.snapshot()
 	var branches []map[*sqlGuardBinding]sqlGuardCopy
 	hasDefault := false
+	target := a.pushJumpTarget("switch")
 	for _, stmt := range x.Body.List {
 		cc, ok := stmt.(*ast.CaseClause)
 		if !ok {
@@ -1547,6 +2087,10 @@ func (a *sqlGuardAnalyzer) handleSwitch(x *ast.SwitchStmt) {
 		a.pop()
 		branches = append(branches, a.changedSince(afterInit))
 	}
+	// break inside a case exits with the state at the break, which may differ
+	// from the case end state when statements follow the break.
+	branches = append(branches, target.breaks...)
+	a.popJumpTarget()
 	a.pop()
 	a.mergeBranches(afterInit, branches, hasDefault)
 }
@@ -1560,6 +2104,7 @@ func (a *sqlGuardAnalyzer) handleTypeSwitch(x *ast.TypeSwitchStmt) {
 	afterInit := a.snapshot()
 	var branches []map[*sqlGuardBinding]sqlGuardCopy
 	hasDefault := false
+	target := a.pushJumpTarget("switch")
 	if body := x.Body; body != nil {
 		for _, stmt := range body.List {
 			cc, ok := stmt.(*ast.CaseClause)
@@ -1579,6 +2124,8 @@ func (a *sqlGuardAnalyzer) handleTypeSwitch(x *ast.TypeSwitchStmt) {
 			branches = append(branches, a.changedSince(afterInit))
 		}
 	}
+	branches = append(branches, target.breaks...)
+	a.popJumpTarget()
 	a.pop()
 	a.mergeBranches(afterInit, branches, hasDefault)
 }
@@ -1587,6 +2134,7 @@ func (a *sqlGuardAnalyzer) handleSelect(x *ast.SelectStmt) {
 	before := a.snapshot()
 	var branches []map[*sqlGuardBinding]sqlGuardCopy
 	hasDefault := false
+	target := a.pushJumpTarget("select")
 	for _, stmt := range x.Body.List {
 		cc, ok := stmt.(*ast.CommClause)
 		if !ok {
@@ -1604,6 +2152,8 @@ func (a *sqlGuardAnalyzer) handleSelect(x *ast.SelectStmt) {
 		a.pop()
 		branches = append(branches, a.changedSince(before))
 	}
+	branches = append(branches, target.breaks...)
+	a.popJumpTarget()
 	a.mergeBranches(before, branches, hasDefault)
 }
 
@@ -1611,6 +2161,10 @@ func (a *sqlGuardAnalyzer) handleSelect(x *ast.SelectStmt) {
 // captured outer bindings mutate the source bindings, so a closure that
 // reassigns an outer query string invalidates its static value.
 func (a *sqlGuardAnalyzer) analyzeFuncLit(lit *ast.FuncLit) {
+	// Branches cannot cross a function boundary; isolate any enclosing loop
+	// targets while walking the literal body.
+	savedJumps := a.jumps
+	a.jumps = nil
 	a.push()
 	if lit.Type != nil && lit.Type.Params != nil {
 		a.declareFieldList(lit.Type.Params, false)
@@ -1620,6 +2174,7 @@ func (a *sqlGuardAnalyzer) analyzeFuncLit(lit *ast.FuncLit) {
 	}
 	a.walkStmt(lit.Body)
 	a.pop()
+	a.jumps = savedJumps
 }
 
 // sqlGuardVal is the evaluated shape of an expression.
@@ -1652,6 +2207,7 @@ func (a *sqlGuardAnalyzer) walkExpr(e ast.Expr) {
 		a.handleCallSideEffects(x)
 		safeWriter := a.handleBuilderWriters(x)
 		a.handleBuilderEscape(x, safeWriter)
+		a.handleSliceEscape(x)
 		a.checkSink(x)
 	case *ast.FuncLit:
 		a.analyzeFuncLit(x)
@@ -1709,14 +2265,29 @@ func (a *sqlGuardAnalyzer) handleCallSideEffects(call *ast.CallExpr) {
 	switch sel.Sel.Name {
 	case "WriteString", "WriteRune", "WriteByte", "Write":
 		for _, arg := range call.Args {
-			v := a.evalExpr(arg)
-			if v.state != sqlGuardStatic {
+			if !sqlGuardStaticContentArg(a, arg) {
 				b.state = sqlGuardUnknown
 			}
 		}
 	case "Reset":
 		b.state = sqlGuardStatic
 	}
+	// A package-level builder is globally mutable and never provably static.
+	a.invalidatePackageDataflow(b)
+}
+
+// sqlGuardStaticContentArg reports whether a writer argument is literal
+// content: string/rune/byte/integer literals or an expression already proven
+// static. Char and integer literals (e.g. 'x', 65) are fixed text for
+// WriteRune/WriteByte even though evalExpr only classifies strings.
+func sqlGuardStaticContentArg(a *sqlGuardAnalyzer, e ast.Expr) bool {
+	if lit, ok := e.(*ast.BasicLit); ok {
+		switch lit.Kind {
+		case token.STRING, token.CHAR, token.INT:
+			return true
+		}
+	}
+	return a.evalExpr(e).state == sqlGuardStatic
 }
 
 func (a *sqlGuardAnalyzer) builderReceiver(e ast.Expr) *sqlGuardBinding {
@@ -1760,6 +2331,85 @@ func (a *sqlGuardAnalyzer) handleBuilderEscape(call *ast.CallExpr, safeWriter bo
 	}
 }
 
+// handleSliceEscape invalidates a locally constructed placeholder slice when
+// it is passed to a callee not known to be read-only. The callee may overwrite
+// elements, so a later strings.Join can no longer be proven static.
+func (a *sqlGuardAnalyzer) handleSliceEscape(call *ast.CallExpr) {
+	if a.sqlGuardSliceCalleeSafe(call) {
+		return
+	}
+	for _, arg := range call.Args {
+		name := sqlGuardSliceRootIdent(arg)
+		if name == "" || name == "_" {
+			continue
+		}
+		b := a.lookup(name, call.Pos())
+		if b == nil || !b.isSlice || !b.sliceLocal {
+			continue
+		}
+		b.sliceLocal = false
+		b.sliceAllStatic = false
+		b.sliceTainted = true
+		b.sliceValues = nil
+		if b.state == sqlGuardStatic {
+			b.state = sqlGuardUnknown
+		}
+		a.invalidatePackageDataflow(b)
+	}
+}
+
+// sqlGuardSliceRootIdent unwraps address and full-slice expressions such as
+// &ph and ph[:] to the root slice identifier. It deliberately does not
+// unwrap index expressions, which denote a single element.
+func sqlGuardSliceRootIdent(e ast.Expr) string {
+	switch x := e.(type) {
+	case *ast.Ident:
+		return x.Name
+	case *ast.ParenExpr:
+		return sqlGuardSliceRootIdent(x.X)
+	case *ast.UnaryExpr:
+		if x.Op == token.AND {
+			return sqlGuardSliceRootIdent(x.X)
+		}
+	case *ast.SliceExpr:
+		return sqlGuardSliceRootIdent(x.X)
+	}
+	return ""
+}
+
+// sqlGuardSliceCalleeSafe reports calls that cannot mutate a passed slice's
+// elements and therefore do not invalidate its static-element proof.
+func (a *sqlGuardAnalyzer) sqlGuardSliceCalleeSafe(call *ast.CallExpr) bool {
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		// append grows the slice without changing existing elements;
+		// len/cap only read. copy is intentionally excluded because it
+		// writes into the destination. A local/package shadow of the builtin
+		// name is an unknown callee.
+		switch fun.Name {
+		case "append", "len", "cap":
+			if a.lookup(fun.Name, fun.Pos()) != nil || a.hasPackageFunc(fun.Name) {
+				return false
+			}
+			return true
+		}
+	case *ast.SelectorExpr:
+		pkg, ok := fun.X.(*ast.Ident)
+		if !ok || a.lookup(pkg.Name, pkg.Pos()) != nil {
+			return false
+		}
+		switch a.aliases[pkg.Name] {
+		case "strings":
+			return fun.Sel.Name == "Join"
+		case "fmt":
+			return fun.Sel.Name == "Sprint" || fun.Sel.Name == "Sprintf" ||
+				fun.Sel.Name == "Fprint" || fun.Sel.Name == "Fprintln" ||
+				fun.Sel.Name == "Fprintf"
+		}
+	}
+	return false
+}
+
 // handleBuilderWriters tracks writes through common package-level writer
 // functions: fmt.Fprint/Fprintln/Fprintf and io.WriteString. It returns true
 // when the call is a recognized writer whose content is all static; the caller
@@ -1788,7 +2438,7 @@ func (a *sqlGuardAnalyzer) handleBuilderWriters(call *ast.CallExpr) bool {
 		switch fun.Sel.Name {
 		case "Fprint", "Fprintln":
 			for _, arg := range call.Args[1:] {
-				if a.evalExpr(arg).state != sqlGuardStatic {
+				if !sqlGuardStaticContentArg(a, arg) {
 					allStatic = false
 				}
 			}
@@ -1803,7 +2453,7 @@ func (a *sqlGuardAnalyzer) handleBuilderWriters(call *ast.CallExpr) bool {
 		if fun.Sel.Name != "WriteString" || len(call.Args) < 2 {
 			return false
 		}
-		if a.evalExpr(call.Args[1]).state != sqlGuardStatic {
+		if !sqlGuardStaticContentArg(a, call.Args[1]) {
 			allStatic = false
 		}
 	default:
@@ -1812,6 +2462,7 @@ func (a *sqlGuardAnalyzer) handleBuilderWriters(call *ast.CallExpr) bool {
 	if !allStatic {
 		b.state = sqlGuardUnknown
 	}
+	a.invalidatePackageDataflow(b)
 	return allStatic
 }
 
@@ -1970,6 +2621,15 @@ func (a *sqlGuardAnalyzer) inferCallResults(call *ast.CallExpr) []sqlGuardFieldI
 	case *ast.Ident:
 		if results, ok := a.idx.funcs[fun.Name]; ok {
 			return results
+		}
+		// A dot-imported SQL package exposes constructors as bare names,
+		// e.g. Connect(...) after . "github.com/jackc/pgx/v5".
+		if a.lookup(fun.Name, call.Pos()) == nil {
+			for path := range a.dotSQL {
+				if kind, ok := sqlGuardConstructorResult(path, fun.Name); ok {
+					return []sqlGuardFieldInfo{{kind: kind, pkgPath: path}}
+				}
+			}
 		}
 	}
 	return nil
@@ -2210,10 +2870,17 @@ func (a *sqlGuardAnalyzer) evalCall(call *ast.CallExpr) sqlGuardVal {
 				base := a.evalExpr(call.Args[0])
 				allStatic := base.isSlice && base.sliceLocal && base.sliceAllStatic
 				if call.Ellipsis.IsValid() {
-					// append(s, more...) validates the whole spread slice.
+					// append(s, x, more...): the middle arguments are appended
+					// as individual elements and the last one is the spread
+					// slice. Both must be static/proven.
 					if len(call.Args) < 2 {
 						allStatic = false
 					} else {
+						for _, arg := range call.Args[1 : len(call.Args)-1] {
+							if a.evalExpr(arg).state != sqlGuardStatic {
+								allStatic = false
+							}
+						}
 						spread := a.evalExpr(call.Args[len(call.Args)-1])
 						if !(spread.isSlice && spread.sliceLocal && spread.sliceAllStatic) {
 							allStatic = false
@@ -2270,7 +2937,7 @@ func (a *sqlGuardAnalyzer) evalFmtSprintf(name string, args []ast.Expr) sqlGuard
 		return sqlGuardVal{}
 	}
 	for _, arg := range args[1:] {
-		if a.evalExpr(arg).state != sqlGuardStatic {
+		if !sqlGuardStaticContentArg(a, arg) {
 			return sqlGuardVal{}
 		}
 	}
@@ -2302,8 +2969,31 @@ func (a *sqlGuardAnalyzer) evalStrings(name string, args []ast.Expr) sqlGuardVal
 			return sqlGuardVal{state: sqlGuardStatic}
 		}
 		return sqlGuardVal{}
+	case "Replace":
+		// Replace(s, old, new, n): the trailing count only bounds how many
+		// replacements are made and never injects text, so it is not part of
+		// the static-content check.
+		if len(args) < 3 {
+			return sqlGuardVal{}
+		}
+		for _, arg := range args[:3] {
+			if a.evalExpr(arg).state != sqlGuardStatic {
+				return sqlGuardVal{}
+			}
+		}
+		return sqlGuardVal{state: sqlGuardStatic}
+	case "ReplaceAll":
+		if len(args) < 3 {
+			return sqlGuardVal{}
+		}
+		for _, arg := range args[:3] {
+			if a.evalExpr(arg).state != sqlGuardStatic {
+				return sqlGuardVal{}
+			}
+		}
+		return sqlGuardVal{state: sqlGuardStatic}
 	case "TrimSpace", "Trim", "TrimPrefix", "TrimSuffix", "ToLower", "ToUpper",
-		"Replace", "ReplaceAll", "TrimLeft", "TrimRight", "Title":
+		"TrimLeft", "TrimRight", "Title":
 		// These transforms preserve staticness only when every input is static.
 		for _, arg := range args {
 			if a.evalExpr(arg).state != sqlGuardStatic {

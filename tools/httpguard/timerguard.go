@@ -81,6 +81,7 @@ type timerGuardAlloc struct {
 type timerGuardBinding struct {
 	timers         []int
 	slots          map[string][]int // composite host field/index path -> owned timer ids
+	group          int              // shared host alias group id; 0 = not a tracked host
 	ownerDepth     int              // closure nesting depth of the scope declaring this name
 	stopped        bool
 	escaped        bool
@@ -93,6 +94,7 @@ type timerGuardBinding struct {
 type timerGuardBindingState struct {
 	timers         []int
 	slots          map[string][]int
+	group          int
 	ownerDepth     int
 	stopped        bool
 	escaped        bool
@@ -104,6 +106,7 @@ func (b *timerGuardBinding) timerGuardState() timerGuardBindingState {
 	return timerGuardBindingState{
 		timers:         append([]int(nil), b.timers...),
 		slots:          timerGuardCopySlots(b.slots),
+		group:          b.group,
 		ownerDepth:     b.ownerDepth,
 		stopped:        b.stopped,
 		escaped:        b.escaped,
@@ -118,6 +121,7 @@ func (b *timerGuardBinding) timerGuardRestore(st timerGuardBindingState) {
 	// (parameter/receiver/package variable) while an empty non-nil map marks a
 	// tracked local composite literal.
 	b.slots = timerGuardCopySlots(st.slots)
+	b.group = st.group
 	b.ownerDepth = st.ownerDepth
 	b.stopped = st.stopped
 	b.escaped = st.escaped
@@ -125,12 +129,21 @@ func (b *timerGuardBinding) timerGuardRestore(st timerGuardBindingState) {
 	b.closureEscaped = st.closureEscaped
 }
 
+// timerGuardLocalType records a local type declaration at its source position.
+// The position lets alias chains resolve at the declaration site, so a later
+// same-named type cannot retroactively change an earlier alias.
+type timerGuardLocalType struct {
+	expr ast.Expr
+	pos  token.Pos
+}
+
 // timerGuardScope is one lexical scope (function, block, if/for/switch/select
 // clause). A nil parent is the function scope.
 type timerGuardScope struct {
 	parent       *timerGuardScope
 	vars         map[string]*timerGuardBinding
-	closureDepth int // nesting depth of the function literal owning this scope (0 = ordinary function)
+	types        map[string]timerGuardLocalType // local TypeSpecs shadow package names
+	closureDepth int                            // nesting depth of the function literal owning this scope (0 = ordinary function)
 }
 
 func timerGuardNewScope(parent *timerGuardScope) *timerGuardScope {
@@ -138,7 +151,12 @@ func timerGuardNewScope(parent *timerGuardScope) *timerGuardScope {
 	if parent != nil {
 		depth = parent.closureDepth
 	}
-	return &timerGuardScope{parent: parent, vars: map[string]*timerGuardBinding{}, closureDepth: depth}
+	return &timerGuardScope{
+		parent:       parent,
+		vars:         map[string]*timerGuardBinding{},
+		types:        map[string]timerGuardLocalType{},
+		closureDepth: depth,
+	}
 }
 
 func (s *timerGuardScope) lookup(name string) *timerGuardBinding {
@@ -148,6 +166,22 @@ func (s *timerGuardScope) lookup(name string) *timerGuardBinding {
 		}
 	}
 	return nil
+}
+
+// lookupType walks local scopes for a type declaration visible before
+// beforePos (NoPos matches any). It returns the declaration, its owning scope
+// and its position so alias chains resolve at their declaration site.
+func (s *timerGuardScope) lookupType(name string, beforePos token.Pos) (timerGuardLocalType, *timerGuardScope, bool) {
+	for sc := s; sc != nil; sc = sc.parent {
+		if lt, ok := sc.types[name]; ok && (beforePos == token.NoPos || lt.pos < beforePos) {
+			return lt, sc, true
+		}
+	}
+	return timerGuardLocalType{}, nil, false
+}
+
+func (s *timerGuardScope) declareType(name string, typ ast.Expr, pos token.Pos) {
+	s.types[name] = timerGuardLocalType{expr: typ, pos: pos}
 }
 
 func (s *timerGuardScope) declare(name string) *timerGuardBinding {
@@ -168,6 +202,17 @@ type timerGuardAnalyzer struct {
 	allocList []*timerGuardAlloc
 	nextID    int
 
+	// hostGroups ties pointer/value aliases of one composite host so field
+	// writes and escapes through any alias are seen by every alias.
+	nextHostGroup int
+	hostGroups    map[int][]*timerGuardBinding
+
+	// typeDefs maps locally declared named types to their underlying type
+	// expression, so named slice/map/pointer composite literals are recognized
+	// as reference hosts. pkgTypes covers sibling files in the same package.
+	typeDefs map[string]ast.Expr
+	pkgTypes map[string]ast.Expr
+
 	// closureDepth is >0 while walking a function-literal body, so stops and
 	// escapes inside it are attributed to captured-variable closure semantics.
 	closureDepth int
@@ -177,11 +222,13 @@ type timerGuardAnalyzer struct {
 
 func timerGuardNewAnalyzer(fset *token.FileSet, relPath string, file *ast.File) *timerGuardAnalyzer {
 	a := &timerGuardAnalyzer{
-		fset:     fset,
-		relPath:  relPath,
-		aliases:  map[string]bool{},
-		pkgDecls: map[string]bool{},
-		allocs:   map[*ast.CallExpr]int{},
+		fset:       fset,
+		relPath:    relPath,
+		aliases:    map[string]bool{},
+		pkgDecls:   map[string]bool{},
+		allocs:     map[*ast.CallExpr]int{},
+		hostGroups: map[int][]*timerGuardBinding{},
+		typeDefs:   map[string]ast.Expr{},
 	}
 	for _, spec := range file.Imports {
 		importPath, err := strconv.Unquote(spec.Path.Value)
@@ -206,12 +253,13 @@ func timerGuardNewAnalyzer(fset *token.FileSet, relPath string, file *ast.File) 
 			a.pkgDecls[d.Name.Name] = true
 		case *ast.GenDecl:
 			for _, spec := range d.Specs {
-				vs, ok := spec.(*ast.ValueSpec)
-				if !ok {
-					continue
-				}
-				for _, name := range vs.Names {
-					a.pkgDecls[name.Name] = true
+				switch sp := spec.(type) {
+				case *ast.ValueSpec:
+					for _, name := range sp.Names {
+						a.pkgDecls[name.Name] = true
+					}
+				case *ast.TypeSpec:
+					a.typeDefs[sp.Name.Name] = sp.Type
 				}
 			}
 		}
@@ -222,6 +270,13 @@ func timerGuardNewAnalyzer(fset *token.FileSet, relPath string, file *ast.File) 
 // ScanTimerGuardFile parses a single Go source buffer and returns every timer
 // lifecycle finding it contains.
 func ScanTimerGuardFile(relPath string, src []byte) ([]Finding, error) {
+	return scanTimerGuardFile(relPath, src, nil)
+}
+
+// scanTimerGuardFile parses one file. pkgTypes optionally supplies type
+// declarations from sibling files of the same package for named-type
+// resolution; nil restricts resolution to types declared in this file.
+func scanTimerGuardFile(relPath string, src []byte, pkgTypes map[string]ast.Expr) ([]Finding, error) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, relPath, src, parser.ParseComments)
 	if err != nil {
@@ -231,6 +286,7 @@ func ScanTimerGuardFile(relPath string, src []byte) ([]Finding, error) {
 		return nil, nil
 	}
 	a := timerGuardNewAnalyzer(fset, relPath, file)
+	a.pkgTypes = pkgTypes
 	for _, decl := range file.Decls {
 		fd, ok := decl.(*ast.FuncDecl)
 		if !ok || fd.Body == nil {
@@ -239,6 +295,44 @@ func ScanTimerGuardFile(relPath string, src []byte) ([]Finding, error) {
 		a.walkFunc(fd)
 	}
 	return a.timerGuardFindings(), nil
+}
+
+// timerGuardPackageTypes parses the non-test Go files in dir and returns the
+// merged named-type declarations for same-package resolution.
+func timerGuardPackageTypes(dir string) map[string]ast.Expr {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	types := map[string]ast.Expr{}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, 0)
+		if err != nil || file.Name == nil {
+			continue
+		}
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name != nil {
+					if _, exists := types[ts.Name.Name]; !exists {
+						types[ts.Name.Name] = ts.Type
+					}
+				}
+			}
+		}
+	}
+	if len(types) == 0 {
+		return nil
+	}
+	return types
 }
 
 // timerGuardFileUsesTime reports whether the file imports the standard "time"
@@ -258,6 +352,7 @@ func ScanTimerGuardExtensionsDir(repoRoot string) ([]Finding, int, error) {
 	extRoot := filepath.Join(repoRoot, "extensions")
 	var findings []Finding
 	checked := 0
+	pkgCache := map[string]map[string]ast.Expr{}
 	err := filepath.WalkDir(extRoot, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -282,7 +377,13 @@ func ScanTimerGuardExtensionsDir(repoRoot string) ([]Finding, int, error) {
 			return err
 		}
 		checked++
-		fileFindings, err := ScanTimerGuardFile(rel, src)
+		dir := filepath.Dir(p)
+		pkgTypes, ok := pkgCache[dir]
+		if !ok {
+			pkgTypes = timerGuardPackageTypes(dir)
+			pkgCache[dir] = pkgTypes
+		}
+		fileFindings, err := scanTimerGuardFile(rel, src, pkgTypes)
 		if err != nil {
 			return err
 		}
@@ -504,14 +605,17 @@ func (a *timerGuardAnalyzer) walkStmt(stmt ast.Stmt, scope *timerGuardScope, loo
 		// after init/cond, and their resulting timer sets are unioned so a
 		// branch assignment is not wiped by the other branch.
 		snap := a.snapshotVisible(child)
+		groupSnap := a.snapshotGroups()
 		var branches []map[*timerGuardBinding]timerGuardBindingState
 
 		a.restoreSnapshot(snap)
+		a.restoreGroups(groupSnap)
 		a.walkBlock(s.Body, child, loopDepth)
 		branches = append(branches, a.collectSnapshot(child, snap))
 
 		if s.Else != nil {
 			a.restoreSnapshot(snap)
+			a.restoreGroups(groupSnap)
 			switch elseStmt := s.Else.(type) {
 			case *ast.BlockStmt:
 				a.walkBlock(elseStmt, child, loopDepth)
@@ -524,6 +628,10 @@ func (a *timerGuardAnalyzer) walkStmt(stmt ast.Stmt, scope *timerGuardScope, loo
 			branches = append(branches, snap)
 		}
 		a.mergeBranches(snap, branches)
+		a.restoreGroups(groupSnap)
+		for b := range snap {
+			a.ensureGroupMember(b)
+		}
 
 	case *ast.ForStmt:
 		child := timerGuardNewScope(scope)
@@ -578,6 +686,7 @@ func (a *timerGuardAnalyzer) walkStmt(stmt ast.Stmt, scope *timerGuardScope, loo
 			// Select cases are mutually exclusive: isolate each from the
 			// pre-select state and union their timer sets afterwards.
 			snap := a.snapshotVisible(scope)
+			groupSnap := a.snapshotGroups()
 			var branches []map[*timerGuardBinding]timerGuardBindingState
 			hasDefault := false
 			for _, comm := range s.Body.List {
@@ -589,6 +698,7 @@ func (a *timerGuardAnalyzer) walkStmt(stmt ast.Stmt, scope *timerGuardScope, loo
 					hasDefault = true
 				}
 				a.restoreSnapshot(snap)
+				a.restoreGroups(groupSnap)
 				child := timerGuardNewScope(scope)
 				if clause.Comm != nil {
 					a.walkStmt(clause.Comm, child, loopDepth)
@@ -601,6 +711,10 @@ func (a *timerGuardAnalyzer) walkStmt(stmt ast.Stmt, scope *timerGuardScope, loo
 				branches = append(branches, snap)
 			}
 			a.mergeBranches(snap, branches)
+			a.restoreGroups(groupSnap)
+			for b := range snap {
+				a.ensureGroupMember(b)
+			}
 		}
 	}
 }
@@ -618,6 +732,7 @@ func (a *timerGuardAnalyzer) walkCaseClauses(body *ast.BlockStmt, parent *timerG
 	// Cases are mutually exclusive: isolate each from the pre-switch state and
 	// union the results back afterwards.
 	snap := a.snapshotVisible(parent)
+	groupSnap := a.snapshotGroups()
 	var branches []map[*timerGuardBinding]timerGuardBindingState
 	hasDefault := false
 	for _, stmt := range body.List {
@@ -629,6 +744,7 @@ func (a *timerGuardAnalyzer) walkCaseClauses(body *ast.BlockStmt, parent *timerG
 			hasDefault = true
 		}
 		a.restoreSnapshot(snap)
+		a.restoreGroups(groupSnap)
 		scope := timerGuardNewScope(parent)
 		for _, expr := range clause.List {
 			a.walkExpr(expr, scope, loopDepth)
@@ -641,10 +757,19 @@ func (a *timerGuardAnalyzer) walkCaseClauses(body *ast.BlockStmt, parent *timerG
 		branches = append(branches, snap)
 	}
 	a.mergeBranches(snap, branches)
+	a.restoreGroups(groupSnap)
+	for b := range snap {
+		a.ensureGroupMember(b)
+	}
 }
 
 func (a *timerGuardAnalyzer) walkGenDecl(gen *ast.GenDecl, scope *timerGuardScope, loopDepth int) {
 	for _, spec := range gen.Specs {
+		if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name != nil {
+			// Record local type shadowing in the current lexical scope.
+			scope.declareType(ts.Name.Name, ts.Type, ts.Pos())
+			continue
+		}
 		vs, ok := spec.(*ast.ValueSpec)
 		if !ok {
 			continue
@@ -667,16 +792,27 @@ func (a *timerGuardAnalyzer) walkGenDecl(gen *ast.GenDecl, scope *timerGuardScop
 	}
 }
 
-// bindValue associates a freshly declared name with the timer allocation (or
-// alias) produced by its initializer expression. Composite-literal hosts also
-// record the field/index slot each nested timer owns so later slot overwrites
-// can invalidate the old timer precisely.
-func (a *timerGuardAnalyzer) bindValue(expr ast.Expr, binding *timerGuardBinding, scope *timerGuardScope) {
-	slots := a.timerSlotMap(expr, "", scope)
-	if slots != nil {
-		binding.slots = slots
+// applyRHS installs an RHS host shape on a target binding, joining an alias
+// group when the RHS is an alias or creating one for a fresh composite host.
+func (a *timerGuardAnalyzer) applyRHS(b *timerGuardBinding, st timerGuardRHSState) {
+	b.slots = timerGuardCopySlots(st.slots)
+	if st.group != 0 {
+		a.joinHostGroup(b, st.group)
+	} else if b.slots != nil && st.hostRef {
+		// Only reference-typed hosts (pointer, slice, map) share identity; a
+		// bare value struct/array copy keeps an independent slot map.
+		a.newHostGroup(b)
+	} else {
+		b.group = 0
 	}
-	for _, id := range a.timerIDsInExpr(expr, scope) {
+}
+
+// bindValue associates a freshly declared name (including var declarations)
+// with the timer ids and host shape of its initializer.
+func (a *timerGuardAnalyzer) bindValue(expr ast.Expr, binding *timerGuardBinding, scope *timerGuardScope) {
+	st := a.timerGuardRHSState(expr, scope)
+	a.applyRHS(binding, st)
+	for _, id := range st.ids {
 		a.bindAlloc(binding, id)
 	}
 }
@@ -830,8 +966,10 @@ func timerGuardRootPath(lhs ast.Expr) (root string, path string, ok bool) {
 // timerGuardRHSState is the pre-assignment snapshot of one RHS value: its
 // flat timer ids and, for a composite/alias host, its relative slot map.
 type timerGuardRHSState struct {
-	ids   []int
-	slots map[string][]int
+	ids     []int
+	slots   map[string][]int
+	group   int
+	hostRef bool // the host is reference-typed (pointer/slice/map), so aliases share it
 }
 
 // timerGuardRHSState captures ids and slots of an RHS expression before any
@@ -840,18 +978,207 @@ type timerGuardRHSState struct {
 func (a *timerGuardAnalyzer) timerGuardRHSState(expr ast.Expr, scope *timerGuardScope) timerGuardRHSState {
 	st := timerGuardRHSState{ids: a.timerIDsInExpr(expr, scope)}
 	var slots map[string][]int
-	if _, ok := timerGuardUnwrap(expr).(*ast.CompositeLit); ok {
+	group := 0
+	hostRef := false
+	// Peel parentheses and &/* operators while tracking pointer depth so
+	// (&H{}) and *(&H{}) resolve to the underlying composite literal.
+	core, ptrDepth := timerGuardPeelHost(expr)
+	if lit, ok := core.(*ast.CompositeLit); ok && ptrDepth >= 0 {
 		slots = a.timerSlotMap(expr, "", scope)
+		if ptrDepth > 0 {
+			hostRef = true
+		} else {
+			hostRef = a.timerGuardTypeIsReference(lit.Type, scope, lit.Pos(), map[string]bool{})
+		}
 	} else if id, ok := timerGuardUnwrap(expr).(*ast.Ident); ok {
 		// Copy the nil-versus-empty sentinel too: an empty local composite
 		// host has a non-nil zero-length map and must stay tracked through an
 		// alias, whereas an external host keeps a nil map and escapes.
-		if b := scope.lookup(id.Name); b != nil && b.slots != nil {
-			slots = timerGuardCopySlots(b.slots)
+		if b := scope.lookup(id.Name); b != nil {
+			if b.slots != nil {
+				slots = timerGuardCopySlots(b.slots)
+			}
+			group = b.group
+			hostRef = group != 0
 		}
 	}
 	st.slots = timerGuardCopySlots(slots)
+	st.group = group
+	st.hostRef = hostRef
 	return st
+}
+
+// timerGuardPeelHost strips parentheses and "&"/"*" operators from a host
+// expression, returning the underlying expression and the net pointer depth
+// (& adds one, * subtracts one). Other unary operators stop the peel.
+func timerGuardPeelHost(expr ast.Expr) (ast.Expr, int) {
+	cur := expr
+	depth := 0
+	for {
+		switch e := cur.(type) {
+		case *ast.ParenExpr:
+			cur = e.X
+		case *ast.UnaryExpr:
+			switch e.Op {
+			case token.AND:
+				depth++
+				cur = e.X
+			case token.MUL:
+				depth--
+				cur = e.X
+			default:
+				return cur, depth
+			}
+		case *ast.StarExpr:
+			// Dereference in expression position (also represented by StarExpr).
+			depth--
+			cur = e.X
+		default:
+			return cur, depth
+		}
+	}
+}
+
+// timerGuardTypeIsReference reports whether a composite literal type is
+// reference-typed (slice, map or pointer). Named types are resolved through
+// local/package aliases and definition chains. Local aliases are resolved at
+// their declaration site (declaration scope and position), so a later or inner
+// same-named type cannot retroactively change them. Once a name resolves at
+// package level, recursive resolution drops the local scope. A struct or fixed
+// array returns false.
+func (a *timerGuardAnalyzer) timerGuardTypeIsReference(t ast.Expr, scope *timerGuardScope, beforePos token.Pos, seen map[string]bool) bool {
+	switch typ := timerGuardUnparen(t).(type) {
+	case *ast.MapType:
+		return true
+	case *ast.ArrayType:
+		return typ.Len == nil // slice (no length) vs fixed array
+	case *ast.StarExpr:
+		return true
+	case *ast.Ident:
+		name := typ.Name
+		if seen[name] {
+			return false
+		}
+		seen[name] = true
+		if lt, declScope, ok := scope.lookupType(name, beforePos); ok {
+			return a.timerGuardTypeIsReference(lt.expr, declScope, lt.pos, seen)
+		}
+		if def := a.typeDefs[name]; def != nil {
+			return a.timerGuardTypeIsReference(def, nil, token.NoPos, seen)
+		}
+		if def := a.pkgTypes[name]; def != nil {
+			return a.timerGuardTypeIsReference(def, nil, token.NoPos, seen)
+		}
+		return false // external or unknown named type: conservative value copy
+	default:
+		return false
+	}
+}
+
+// timerGuardUnparen strips only parentheses, preserving an outer "&" so the
+// address-of detection can still see it.
+func timerGuardUnparen(expr ast.Expr) ast.Expr {
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			return expr
+		}
+		expr = p.X
+	}
+}
+
+// newHostGroup assigns a fresh alias-group id to a tracked composite host.
+func (a *timerGuardAnalyzer) newHostGroup(b *timerGuardBinding) int {
+	a.nextHostGroup++
+	id := a.nextHostGroup
+	b.group = id
+	a.hostGroups[id] = []*timerGuardBinding{b}
+	return id
+}
+
+// joinHostGroup links an alias binding to the referenced host group.
+func (a *timerGuardAnalyzer) joinHostGroup(b *timerGuardBinding, id int) {
+	if id == 0 {
+		b.group = 0
+		return
+	}
+	b.group = id
+	for _, m := range a.hostGroups[id] {
+		if m == b {
+			return
+		}
+	}
+	a.hostGroups[id] = append(a.hostGroups[id], b)
+}
+
+// syncHostGroup propagates the host's current slots and timer set to every
+// live alias in the same group, so a field write through one pointer alias is
+// visible through the others (including the variable later returned).
+func (a *timerGuardAnalyzer) syncHostGroup(src *timerGuardBinding) {
+	id := src.group
+	if id == 0 {
+		return
+	}
+	for _, member := range a.hostGroups[id] {
+		if member == nil || member.group != id {
+			continue
+		}
+		member.slots = timerGuardCopySlots(src.slots)
+		member.timers = append([]int(nil), src.timers...)
+	}
+}
+
+// propagateGroupState applies an existing stop/escape state on any live group
+// alias to timers newly written into a shared slot. A closure or earlier
+// transfer covers the value present when it runs, including later writes.
+func (a *timerGuardAnalyzer) propagateGroupState(b *timerGuardBinding, ids []int) {
+	if len(ids) == 0 {
+		return
+	}
+	escaped := b.escaped || b.closureEscaped
+	stopped := b.stopped || b.closureStopped
+	if b.group != 0 {
+		for _, m := range a.hostGroups[b.group] {
+			if m == nil || m.group != b.group {
+				continue
+			}
+			escaped = escaped || m.escaped || m.closureEscaped
+			stopped = stopped || m.stopped || m.closureStopped
+		}
+	}
+	if escaped {
+		for _, id := range ids {
+			a.markAllocEscaped(id)
+		}
+	}
+	if stopped {
+		for _, id := range ids {
+			a.markAllocStopped(id)
+		}
+	}
+}
+
+// groupTimerIDs unions timer ids currently reachable through any live alias.
+func (a *timerGuardAnalyzer) groupTimerIDs(b *timerGuardBinding) []int {
+	seen := map[int]bool{}
+	var ids []int
+	add := func(xs []int) {
+		for _, id := range xs {
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+	}
+	add(b.timers)
+	if b.group != 0 {
+		for _, member := range a.hostGroups[b.group] {
+			if member != nil && member.group == b.group {
+				add(member.timers)
+			}
+		}
+	}
+	return ids
 }
 
 func timerGuardCopySlots(in map[string][]int) map[string][]int {
@@ -946,6 +1273,10 @@ func (a *timerGuardAnalyzer) assignHostSlot(lhs ast.Expr, st timerGuardRHSState,
 		b.slots[path] = timerGuardUniqueIDs(st.ids)
 	}
 	timerGuardRecomputeTimers(b, oldSlotUnion)
+	// Newly written timers inherit stop/escape state already held by an alias.
+	a.propagateGroupState(b, st.ids)
+	// Keep every pointer alias of the same host in sync with this write.
+	a.syncHostGroup(b)
 }
 
 // bindAlloc links an allocation id to a binding and propagates any state the
@@ -987,7 +1318,9 @@ func (a *timerGuardAnalyzer) escapeBinding(b *timerGuardBinding) {
 	} else {
 		b.escaped = true
 	}
-	for _, id := range b.timers {
+	// Escape through any alias of the shared host exempts every timer
+	// currently reachable through the alias group.
+	for _, id := range a.groupTimerIDs(b) {
 		a.markAllocEscaped(id)
 	}
 }
@@ -1023,6 +1356,37 @@ func (a *timerGuardAnalyzer) collectSnapshot(scope *timerGuardScope, snap map[*t
 		}
 	}
 	return out
+}
+
+// snapshotGroups copies alias-group membership so a branch-local alias cannot
+// leak into the registry used by a mutually exclusive branch.
+func (a *timerGuardAnalyzer) snapshotGroups() map[int][]*timerGuardBinding {
+	snap := make(map[int][]*timerGuardBinding, len(a.hostGroups))
+	for id, members := range a.hostGroups {
+		snap[id] = append([]*timerGuardBinding(nil), members...)
+	}
+	return snap
+}
+
+func (a *timerGuardAnalyzer) restoreGroups(snap map[int][]*timerGuardBinding) {
+	a.hostGroups = make(map[int][]*timerGuardBinding, len(snap))
+	for id, members := range snap {
+		a.hostGroups[id] = append([]*timerGuardBinding(nil), members...)
+	}
+}
+
+// ensureGroupMember registers a merged binding under its current group so
+// post-branch alias synchronization still finds it.
+func (a *timerGuardAnalyzer) ensureGroupMember(b *timerGuardBinding) {
+	if b == nil || b.group == 0 {
+		return
+	}
+	for _, m := range a.hostGroups[b.group] {
+		if m == b {
+			return
+		}
+	}
+	a.hostGroups[b.group] = append(a.hostGroups[b.group], b)
 }
 
 // mergeBranches unions the per-branch states into the pre-branch bindings. A
@@ -1099,11 +1463,37 @@ func (a *timerGuardAnalyzer) mergeBranches(snap map[*timerGuardBinding]timerGuar
 			ids = append(ids, id)
 		}
 		sort.Ints(ids)
+		mergedGroup := 0
+		if len(branches) == 0 {
+			mergedGroup = before.group
+		} else {
+			common := -1
+			consistent := true
+			for _, branch := range branches {
+				st, ok := branch[b]
+				if !ok {
+					continue
+				}
+				if common == -1 {
+					common = st.group
+				} else if st.group != common {
+					consistent = false
+					break
+				}
+			}
+			// Keep a group only when every covered path agrees on it; a branch
+			// that reassigns a host to a different group (or to an external
+			// host) must not let an old alias scan the other branch's timers.
+			if consistent && common > 0 {
+				mergedGroup = common
+			}
+		}
 		b.timers = ids
 		if !hasSlots {
 			// No branch ever tracked this host as a local composite literal;
 			// keep the nil sentinel so field/index writes escape.
 			b.slots = nil
+			b.group = 0
 		} else {
 			b.slots = map[string][]int{}
 			for path, set := range slotSet {
@@ -1114,6 +1504,7 @@ func (a *timerGuardAnalyzer) mergeBranches(snap map[*timerGuardBinding]timerGuar
 				sort.Ints(slotIDs)
 				b.slots[path] = slotIDs
 			}
+			b.group = mergedGroup
 		}
 		b.stopped = stopped
 		b.escaped = escaped
@@ -1154,13 +1545,14 @@ func (a *timerGuardAnalyzer) walkAssign(s *ast.AssignStmt, scope *timerGuardScop
 				// discard its previous value state (closure flags persist).
 				binding.timers = nil
 				binding.slots = nil
+				binding.group = 0
 				binding.stopped = false
 				binding.escaped = false
 			} else {
 				binding = scope.declare(id.Name)
 			}
 			if i < len(rhsStates) {
-				binding.slots = timerGuardCopySlots(rhsStates[i].slots)
+				a.applyRHS(binding, rhsStates[i])
 				for _, timerID := range rhsStates[i].ids {
 					a.bindAlloc(binding, timerID)
 				}
@@ -1192,7 +1584,7 @@ func (a *timerGuardAnalyzer) walkAssign(s *ast.AssignStmt, scope *timerGuardScop
 				existing.timers = nil
 				existing.stopped = false
 				existing.escaped = false
-				existing.slots = timerGuardCopySlots(st.slots)
+				a.applyRHS(existing, st)
 				for _, timerID := range st.ids {
 					a.bindAlloc(existing, timerID)
 				}

@@ -65,6 +65,7 @@ internal class SpatialParityCoordinator(
     private val isCurrentLiveConnection: (Long, OkHttpHubConnection) -> Boolean,
     private val onSelectAssistantSession: (SessionKey, Long?, SessionKey?) -> Unit,
     private val onInvalidateMetricsHistoryLocked: () -> Unit = {},
+    private val onDefaultManagerModulesLocked: (features: Set<String>) -> Unit = {},
     private val onNextTelemetryOrderSeqLocked: () -> Long = { 0L },
     private val onBeginDashboardTelemetryLocked: (dashboardOrderSeq: Long) -> Unit = {},
     private val onFinishDashboardTelemetryLocked: (dashboardOrderSeq: Long) -> Unit = {},
@@ -278,6 +279,8 @@ internal class SpatialParityCoordinator(
         val onlineSinceById: Map<String, String> = emptyMap(),
         val segmentsByManager: Map<String, Boolean> = emptyMap(),
         val legacyUnsupported: Boolean = false,
+        /** The module flags the default manager runs with; null when the roster does not say. */
+        val defaultManagerModules: Set<String>? = null,
     )
 
     private data class ExtensionsListingOutcome(
@@ -315,6 +318,7 @@ internal class SpatialParityCoordinator(
         var defaultCount = 0
         var defaultOnline = false
         var resolvedDefaultId = defaultId
+        var defaultModules: Set<String>? = null
         for (el in managersArr) {
             val mObj = el as? JsonObject ?: return unconfirmed
             val id = (mObj["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf(String::isNotBlank)
@@ -352,6 +356,8 @@ internal class SpatialParityCoordinator(
                 defaultCount++
                 if (defaultCount > 1) return unconfirmed
                 defaultOnline = online && since != null
+                defaultModules = (mObj["module_features"] as? JsonArray)
+                    ?.mapNotNullTo(HashSet()) { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content }
                 if (resolvedDefaultId == null) resolvedDefaultId = id
             }
         }
@@ -363,6 +369,7 @@ internal class SpatialParityCoordinator(
             liveManagerIds = if (confirmed) onlineIds else null,
             onlineSinceById = if (confirmed) onlineSince else emptyMap(),
             segmentsByManager = if (confirmed) segmentsByManager else emptyMap(),
+            defaultManagerModules = defaultModules.takeIf { confirmed },
         )
     }
 
@@ -650,6 +657,7 @@ internal class SpatialParityCoordinator(
                         // probes and require the exact same live connection `since` identity across the entire fetch!
                         val probeOverride = liveManagersProbeOverrideForTest
                         if (!isCurrentLiveConnection(hubGen, connection)) return@async null
+                        val probeSocketGen = connection.currentHello.value?.generation
                         val preProbe = probeOverride?.invoke() ?: fetchLiveManagersProbeSync(connection, baseUrl, token)
                         // R53-P2-3: Allocate `listingObsSeq` immediately BEFORE `extMgmt.listing()` (AFTER `/managers`
                         // pre-probe completes!) so a listing started after a delayed pack-probe 404 + reinstall carries
@@ -662,6 +670,10 @@ internal class SpatialParityCoordinator(
                             ) {
                                 -1L
                             } else {
+                                // A hello that came while the roster was read is newer than the roster.
+                                if (connection.currentHello.value?.generation == probeSocketGen) {
+                                    preProbe.defaultManagerModules?.let(onDefaultManagerModulesLocked)
+                                }
                                 onNextLiveObservationSeqLocked(hubGen)
                             }
                         }
@@ -1302,6 +1314,9 @@ internal class SpatialParityCoordinator(
                     machineLoads = mergedLoads,
                     machineMetrics = mergedMetrics,
                     loading = false,
+                    overviewData = if (todos != null && inboxItems != null && usage != null) {
+                        OverviewData.Current
+                    } else OverviewData.Incomplete,
                 ),
                 todosWorkbench = if (nextHistoryTodos !== current.todosWorkbench.historyTodos) {
                     current.todosWorkbench.copy(historyTodos = nextHistoryTodos)
@@ -1654,7 +1669,7 @@ internal class SpatialParityCoordinator(
     }
 
     /** Starts a fresh Assistant conversation via the Hub (or DemoHub) and switches straight into it. */
-    fun createNewAssistantChat() {
+    fun createNewAssistantChat(expectedHubGen: Long? = null) {
         val hubGen: Long
         val inbox: InboxAssistantTransport?
         val demo: DemoHub?
@@ -1663,6 +1678,7 @@ internal class SpatialParityCoordinator(
         synchronized(hubStorageLock) {
             if (state.value.creatingAssistantChat) return
             hubGen = currentGenLocked()
+            if (expectedHubGen != null && hubGen != expectedHubGen) return
             inbox = activeInboxTransportLocked()
             demo = activeDemoHubLocked()
             chatTransport = activeChatTransportLocked()
@@ -1807,7 +1823,7 @@ internal class SpatialParityCoordinator(
     }
 
     /** Loads recent messages and checked mail reply metadata for an expanded Inbox item, fenced by per-item sequence. */
-    fun loadInboxThread(itemId: String, feedId: String? = null) {
+    fun loadInboxThread(itemId: String, feedId: String? = null, expectedHubGen: Long? = null) {
         if (itemId.isBlank()) return
         val hubGen: Long
         val transport: InboxAssistantTransport?
@@ -1817,6 +1833,7 @@ internal class SpatialParityCoordinator(
         val seq: Long
         synchronized(hubStorageLock) {
             hubGen = currentGenLocked()
+            if (expectedHubGen != null && hubGen != expectedHubGen) return
             transport = activeInboxTransportLocked()
             isDemo = activeDemoHubLocked() != null && activeLiveConnectionLocked() == null
             activeScope = activeScopeLocked() ?: defaultScope

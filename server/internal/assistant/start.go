@@ -89,7 +89,7 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: assistantsettings.VisualAnswersDensityMode(settings.VisualAnswersDensity),
 		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentcall().Prompt(ctx),
 		CollaborationRoles: settings.collaborationRolesOn(), SOTAToolSurface: s.sotaToolSurfaceOn(ctx), WriteBoundary: !s.commandGate.Features().Boundary().IsZero(),
-		PromptRuntimeSlim: settings.promptRuntimeSlimOn(), Direct: settings.directPromptOn(), AutoMemoryOff: hello.Assistant.AutoMemoryOff, CompactMode: compact.Mode, CompactCustom: compact.Custom}
+		PromptRuntimeSlim: settings.promptRuntimeSlimOn(), Direct: settings.directPromptOn(), AutoMemoryOff: hello.Assistant.AutoMemoryOff, PrimaryMemoryWriter: s.knowledge.MemoryRetainConfigured(), CompactMode: compact.Mode, CompactCustom: compact.Custom}
 	phoneTools := s.phoneTools(ctx)
 	phoneNames := make([]string, len(phoneTools))
 	for i, tool := range phoneTools {
@@ -401,7 +401,7 @@ func (s *Service) refreshInstructions(ctx context.Context) {
 		spaces = append(spaces, s.spaceTracks(ctx)...) // a node that keeps no track directory gets none (prepareSpaceIf)
 	}
 	targets := map[string][]string{machine: spaces}
-	archived, known := s.archivedSet()
+	archived, known := s.archive().Machines()
 	for _, m := range s.strictFleetMachines() {
 		if open, _ := s.nodeSessionsWhere(m.ID, func(c *proto.Session) bool {
 			return sessionauth.OpenInAssistantDir(c, m.assistantCwd(), m.manager, archived)
@@ -1229,7 +1229,9 @@ func (s *Service) startRoutes() {
 			launch := p
 			launch.Start.StartOpID = opID
 			execCtx, attempt := startops.Track(execCtx, store)
+			started := time.Now()
 			result, err := s.launchAppConversation(execCtx, launch)
+			attempt.LogFailure(execCtx, s.logf, started, err)
 			if launch.Start.Task && result.Session.SessionID != "" && err != nil {
 				return taskapp.ConversationFailure(lang, result.Session, err)
 			}

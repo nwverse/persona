@@ -1,11 +1,13 @@
 package memoryapp
 
 import (
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -29,7 +31,13 @@ func standingLine(e proto.AssistantEntry) string {
 // Standing charges the localized heading and stable row IDs before delivery
 // accounting. Skipped rows remain available to dynamic recall.
 func Standing(entries []proto.AssistantEntry, lang string, limit int) (string, []proto.AssistantEntry) {
-	d := prompts.StandingMemory{Language: lang, Entries: []prompts.MemoryEntry{{Text: "x"}}}
+	return StandingWithActiveRecall(entries, lang, limit, memrecall.ActiveRecallEnabled(os.Getenv))
+}
+
+// StandingWithActiveRecall renders standing memory with an explicit active-recall
+// toggle so callers and tests share the same budget accounting and template path.
+func StandingWithActiveRecall(entries []proto.AssistantEntry, lang string, limit int, activeRecall bool) (string, []proto.AssistantEntry) {
+	d := prompts.StandingMemory{Language: lang, Entries: []prompts.MemoryEntry{{Text: "x"}}, ActiveRecall: activeRecall}
 	left := limit - len(prompts.RenderStandingMemory(d)) + len("x") + len("\n  - ")
 	var kept []proto.AssistantEntry
 	for i := len(entries) - 1; i >= 0; i-- {
@@ -121,7 +129,7 @@ func (v *Version) Select(entries []Entry) []Entry {
 	}
 	current := make([]Entry, len(version))
 	for _, e := range entries {
-		if i, ok := wanted[e.record.ID]; ok {
+		if i, ok := wanted[e.ID()]; ok {
 			current[i] = e
 		}
 	}
@@ -149,8 +157,8 @@ func (version *Version) Remember(entries []Entry, selected []proto.AssistantEntr
 	}
 	var v []pinned
 	for _, e := range entries {
-		if chosen[e.record.ID] {
-			v = append(v, pinned{id: e.record.ID, source: e.source, text: e.record.Text, domain: e.domain(), unverified: e.record.SpeakerVerified != nil && !*e.record.SpeakerVerified})
+		if chosen[e.ID()] {
+			v = append(v, pinned{id: e.ID(), source: e.source, text: e.record.Text, domain: e.domain(), unverified: e.record.SpeakerVerified != nil && !*e.record.SpeakerVerified})
 		}
 	}
 	version.rows.CompareAndSwap(nil, &v)

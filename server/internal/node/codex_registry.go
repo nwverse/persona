@@ -73,7 +73,7 @@ type codexRegistry struct {
 	unknownDesktopAsks map[string]bool
 	remotes            map[string]*codexRemote
 	retryBook          *codexdaemon.RetryBook // server id -> attempts that did not connect (codex_backoff.go)
-	rejectLog          *codexdaemon.RejectLog // endpoint -> refused handshakes not yet logged (codex_reject_log.go)
+	rejectLog          *codexdaemon.RejectLog // endpoint -> refused handshakes not yet logged (codex_windows_send.go)
 	daemonRestarts     map[string]time.Time   // canonical home -> last idle restart attempt, under mu
 	report             func(proto.CodexConfig)
 	// kept: answers of owners that Codex has not confirmed yet (codex_remote_asks_shim.go); a resident's outlast this Node.

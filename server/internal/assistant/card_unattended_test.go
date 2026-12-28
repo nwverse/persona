@@ -288,7 +288,7 @@ func TestUnattendedPermissionPreservesOwnerBoundaries(t *testing.T) {
 			case "spending":
 				ix.DecisionClass = proto.DecisionMoney
 			case "delete":
-				ix.Summary = "delete user records permanently"
+				ix.ToolInput, _ = json.Marshal(map[string]string{"command": "delete user records permanently"}) // #38030: structured command, not Summary
 			case "private":
 				ix.Private = true
 			}
@@ -1256,6 +1256,9 @@ func ownGuardPerm(id, sess string) proto.Interaction {
 }
 func ownGuardSeedRoute(e *routeEnv, ix proto.Interaction, rung, todo string, at time.Time) {
 	e.s.fleet.mu.Lock()
+	if e.s.fleet.interactions == nil { // made by the first card or read, which may still be on its way
+		e.s.fleet.interactions = map[string]*pending{}
+	}
 	e.s.fleet.interactions[ix.ID] = &pending{ix: ix, route: &askRoute{todo: todo, ladder: []string{rung}, machine: "server", machines: []string{"server"}, routedAt: at, held: at, standaloneUntil: at.Add(time.Hour)}}
 	e.s.fleet.mu.Unlock()
 }

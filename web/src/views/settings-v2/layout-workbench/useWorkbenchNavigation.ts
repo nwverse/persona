@@ -58,7 +58,7 @@ export interface LocateTargetOptions {
   isHidden?: boolean;
 }
 
-type ToolbarMenu = "locate" | "scene" | "previewHost" | "scope" | "tools" | "copy" | "history" | "restore" | "notices";
+type ToolbarMenu = "locate" | "scene" | "previewHost" | "scope" | "tools" | "copy" | "history" | "notices";
 
 function escapeAttrValue(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
@@ -106,12 +106,6 @@ export function computeScopeMismatch(
   if (scene !== "timeline") {
     if (activeRegionId === "core/navigation.mobile-tab-bar" && editingViewport === "regular") {
       return { reason: "region", suggestedScope: scopeForPreview(previewHost, "compact") };
-    }
-    if (
-      (activeRegionId.startsWith("core/navigation.sidebar") || activeRegionId === "core/usage.popover") &&
-      editingViewport === "compact"
-    ) {
-      return { reason: "region", suggestedScope: scopeForPreview(previewHost, "regular") };
     }
     if (focusedItemId) {
       const found = getWorkbenchItem(focusedItemId);
@@ -177,7 +171,6 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
   const [advancedOptions, setAdvancedOptionsState] = useState(rememberedAdvancedOptions);
   const [historyAlignRight, setHistoryAlignRight] = useState(false);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
-  const [restoreAlignRight, setRestoreAlignRight] = useState(false);
   const [, setHistoryClockTick] = useState(0);
   const [openInfoRegionId, setOpenInfoRegionId] = useState<string | null>(null);
   // Single unified selection state (regionId + itemId + scope + surface) shared across canvas, Feed, Inspector & overlays (#28869 Phase 12-3).
@@ -195,7 +188,6 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
   const noticesRef = useRef<HTMLDivElement>(null);
   const copyRef = useRef<HTMLDivElement>(null);
   const historyRef = useRef<HTMLDivElement>(null);
-  const restoreRef = useRef<HTMLDivElement>(null);
   const floatBarRef = useRef<HTMLDivElement>(null);
   const regionPopoverRef = useRef<HTMLDivElement>(null);
   const feedCardRefs = useRef<Map<string, HTMLElement | null>>(new Map());
@@ -273,17 +265,13 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
 
   const toggleMenu = useCallback((name: ToolbarMenu) => {
     setConfirmClearHistory(false);
-    if (name === "history" || name === "restore") {
+    if (name === "history") {
       setFloatBar(null);
       setRegionPopover(null);
       const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1280;
-      const anchorEl = toolsRef.current ?? (name === "history" ? historyRef.current : restoreRef.current);
+      const anchorEl = toolsRef.current ?? historyRef.current;
       const rect = anchorEl?.getBoundingClientRect();
-      if (name === "history") {
-        setHistoryAlignRight(toolsRef.current ? true : Boolean(rect && rect.left + 372 > viewportWidth - 12));
-      } else {
-        setRestoreAlignRight(toolsRef.current ? true : Boolean(rect && rect.left + 360 > viewportWidth - 12));
-      }
+      setHistoryAlignRight(toolsRef.current ? true : Boolean(rect && rect.left + 372 > viewportWidth - 12));
     }
     setMenu((current) => (current === name ? null : name));
   }, []);
@@ -332,7 +320,6 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
   }, []);
 
   useEffect(() => {
-    closeMenu("restore");
     setConfirmClearHistory(false);
     setPendingCopyTarget(null);
   }, [closeMenu, effectiveScope]);
@@ -406,7 +393,6 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
         tools: toolsRef,
         copy: toolsRef,
         history: toolsRef,
-        restore: toolsRef,
         notices: noticesRef,
       };
       const menuRef = menu && menuRefs[menu];
@@ -452,7 +438,7 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
   }, [fullscreen]);
 
   const syncCanvasToRegion = useCallback(
-    (regionId: string, opts?: { preserveItem?: boolean; surface?: WorkbenchSelectionSurface }) => {
+    (regionId: string, opts?: { preserveItem?: boolean; surface?: WorkbenchSelectionSurface; revealOnCanvas?: boolean }) => {
       const updateSelection = (targetRegionId: string) => {
         setRawSelection((cur) =>
           opts?.preserveItem && cur.regionId === targetRegionId
@@ -481,7 +467,7 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
       } else if (region.id === "core/navigation.sidebar-conversation-menu") {
         setScene("chat");
       } else if (region.id.startsWith("core/navigation.sidebar") || region.id === "core/usage.popover") {
-        setPreviewViewport("regular");
+        if (opts?.revealOnCanvas) setPreviewViewport("regular");
         setScene("chat");
       } else {
         setScene(region.scene);
@@ -516,7 +502,7 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
 
   const focusRegion = useCallback(
     (regionId: string, opts?: { scrollFeed?: boolean; scrollCanvas?: boolean }) => {
-      syncCanvasToRegion(regionId, { surface: opts?.scrollCanvas ? "feed" : "inspector" });
+      syncCanvasToRegion(regionId, { surface: opts?.scrollCanvas ? "feed" : "inspector", revealOnCanvas: true });
       setOverlayAnchor(null);
       if (!fullscreen && opts?.scrollCanvas) {
         requestAnimationFrame(() => {
@@ -600,7 +586,7 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
   const locateTarget = useCallback(
     ({ regionId, itemId, isHidden }: LocateTargetOptions) => {
       locateCancelRef.current?.();
-      syncCanvasToRegion(regionId);
+      syncCanvasToRegion(regionId, { revealOnCanvas: true });
       if (isHidden) setShowHidden(true);
       if (itemId) {
         const catalogHit = getWorkbenchItem(itemId);
@@ -758,7 +744,6 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
       noticesOpen: menu === "notices",
       copyRef,
       historyRef,
-      restoreRef,
       locateOpen: menu === "locate",
       sceneMenuOpen: menu === "scene",
       previewHostOpen: menu === "previewHost",
@@ -769,8 +754,6 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
       historyAlignRight,
       confirmClearHistory,
       setConfirmClearHistory,
-      restoreOpen: menu === "restore",
-      restoreAlignRight,
     },
   };
 }

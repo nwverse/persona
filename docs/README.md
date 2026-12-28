@@ -28,13 +28,14 @@ Read the local `CLAUDE.md` when present. For reviews, apply [review guidance](..
 | [`integrations/`](../integrations/) | Runtime adapters and runtime SDKs | [Agents and runtimes](#agents-and-runtimes) |
 | [`apple/`](../apple/) | iOS, Apple Watch, visionOS, widgets and shared packages | [Apple](#apple) |
 | ↳ [`apple/Mac/`](../apple/Mac/), [`PersonaLink/`](../apple/PersonaLink/) | Native Loom client and the separate Mac connector | [Desktop](#desktop) |
-| [`android/`](../android/), [`pico/`](../pico/) | Android, Space Pro and the standalone Spatial Cockpit prototype | [Android and PICO](#android-and-pico) |
+| [`android/`](../android/) | Android and PICO Space Pro clients | [Android and PICO](#android-and-pico) |
 | [`harmony/`](../harmony/) | HarmonyOS phone and foldable client | [HarmonyOS](#harmonyos) |
 | [`native/app-core/`](../native/app-core/) | Shared Rust client core | [Build and bindings](../native/app-core/README.md) |
 | [`native/iphone-bridge/`](../native/iphone-bridge/) | Optional Rust bridge on the node | [Device control](#device-control) |
 | [`native/persona-screen/`](../native/persona-screen/) | Capture and encode live video | [Screen helper](../native/persona-screen/README.md) |
+| [`native/pico-spatial-cockpit/`](../native/pico-spatial-cockpit/) | Standalone PICO OS 6 Spatial Cockpit prototype | [Prototype guide](../native/pico-spatial-cockpit/README.md) |
 | [`native/terminal-vt/`](../native/terminal-vt/) | Parse terminal data and produce viewport snapshots | [Terminal library](../native/terminal-vt/README.md) |
-| [`skills/`](../skills/) | Reusable Agent instructions | [Space Pro setup](../skills/persona-spacepro/SKILL.md) |
+| [`.claude/skills/`](../.claude/skills/), [`.agents/skills`](../.agents/skills) | Reusable Agent instructions (symlinked via `.agents/skills`) | [Space Pro setup](../.claude/skills/persona-spacepro/SKILL.md) |
 | [`web/`](../web/), [`browser-extension/`](../browser-extension/) | Hub web app and browser extension | [Web](#web) |
 | [`desktop/`](../desktop/) | Electron shell for the hub web app on macOS and Windows | [Desktop](#desktop) |
 | [`scripts/`](../scripts/), [`tools/`](../tools/) | Builds, generators, tests, deployment and checks | [Development](#development) |
@@ -60,8 +61,8 @@ For implementation details, use the module guide and linked source. [Plans](#pla
 
 ### Installation
 
-- [`docs/operations/getting-started.md`](operations/getting-started.md) Set up Persona without a terminal
-- [`docs/operations/config.md`](operations/config.md) Build settings in `config.json` and runtime settings in `hub.json`
+- [`docs/operations/getting-started.md`](operations/getting-started.md) Install a hub and pair your phone
+- [`docs/operations/config.md`](operations/config.md) Find build and runtime settings and see which values take precedence
 - [`docs/operations/core-install.md`](operations/core-install.md) Install and update Persona Core alone
 - [`docs/operations/docker.md`](operations/docker.md) Run the hub on Docker or a NAS
 - [`docs/operations/link.md`](operations/link.md) Connect your computers with Persona Link
@@ -244,6 +245,7 @@ see [Extensions](#extensions).
 - [`docs/extensions/disklessly.md`](extensions/disklessly.md) Cache cleanup and session offload
 - [`docs/extensions/github.md`](extensions/github.md) Pull requests outside the Inbox
 - [`docs/extensions/magpie-usage.md`](extensions/magpie-usage.md) Sidebar allowances
+- [`docs/extensions/model-vitals.md`](extensions/model-vitals.md) Local model speed, reasoning and tool telemetry
 - [`docs/extensions/sentry.md`](extensions/sentry.md) Log collection
 
 #### Organize conversations and knowledge
@@ -345,15 +347,16 @@ See the [Apple project](../apple/project.yml), [Apple guidance](../apple/CLAUDE.
 
 ### Android and PICO
 
-See [Android guidance](../android/CLAUDE.md), [Space Pro guidance](../android/spacepro/CLAUDE.md) and the [Spatial Cockpit prototype](../pico/spatial-cockpit/README.md).
+See [Android guidance](../android/CLAUDE.md), [Space Pro guidance](../android/spacepro/CLAUDE.md) and the [Spatial Cockpit prototype](../native/pico-spatial-cockpit/README.md).
 
 - [`docs/android/android.md`](android/android.md) Android app, build and verification
 - [`docs/android/android-design.md`](android/android-design.md) Interface styles and design system
+- [`docs/android/agents-session-lists.md`](android/agents-session-lists.md) Android bounded Agents lists, revision recovery and status/grouping capsule
 - [`docs/android/pico-space-pro.md`](android/pico-space-pro.md) PICO Space Pro APK, WebSpatial and publishing
 
 ### HarmonyOS
 
-See the [build guide](../harmony/README.md) and [historical design preview](harmony/prototype.html).
+See the [build guide](../harmony/README.md) and [historical design preview](archive/harmony/prototype.html).
 
 - [`docs/harmony/harmony.md`](harmony/harmony.md) Native app, architecture and verification
 - [`docs/harmony/device-validation.md`](harmony/device-validation.md) Device setup and physical validation

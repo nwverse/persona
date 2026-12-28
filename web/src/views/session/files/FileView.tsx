@@ -6,7 +6,8 @@ import { api, ApiError, enc, errorText, fileDownloadURL, fileThumbURL, isAbort }
 import { downloadHubFile, isHubApiURL, useSignedURL } from "../../../lib/url-sign";
 import { moduleOn, useModuleStates } from "../../../core/module-host";
 import { ModuleFilePreview } from "../../../core/ModuleFilePreview";
-import { dirName, extOf, fileName, isMachineRef, joinPath, resolveRef, type FileContent } from "../../../lib/files";
+import { dirName, extOf, fileName, joinPath, type FileContent } from "../../../lib/files";
+import { isMachineRef, resolveRef } from "../../../lib/machine-refs";
 import { linkLine } from "../../../lib/file-links";
 import { markdownChunks, simplifyHTML } from "../../../lib/markdown-doc";
 import {
@@ -981,7 +982,7 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source, keep }: 
             {n}
           </span>
         ))}
-        {/* toggles wrapping within the current code preview */}
+        {/* Code previews share this wrapping preference in browser storage. */}
         <button
           type="button"
           aria-label={t("ui-markdown.toggle_wrap")}
@@ -1345,7 +1346,6 @@ export function ImageView({ file, src: original, fallback }: { file: FileContent
         style={{ backgroundImage: "conic-gradient(var(--field) 25%, var(--inset) 0 50%, var(--field) 0 75%, var(--inset) 0)", backgroundSize: "20px 20px" }}
         {...pinch.handlers}
       >
-        {/* opens the currently previewed image at full size */}
         <button
           type="button"
           // zoomed, a click ends a drag; at fit it opens the full-screen viewer as before

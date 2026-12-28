@@ -18,6 +18,11 @@ var (
 	ErrSourceTodoStoreUnavailable = errors.New("source to-do store unavailable")
 )
 
+// sourceTodoStore is shared with tasks: a replayed source key finds the first to-do, which may have become one.
+type sourceTodoStore interface {
+	CreateSourceTodo(ctx context.Context, scope, source, key string, row db.TodoRow) (db.TodoRow, bool, error)
+}
+
 // StoreSourceTodo validates and performs the authenticated-scope source-key insert. A deleted original returns
 // db.ErrTodoNotFound so every HTTP or module caller can preserve the same Gone response.
 func StoreSourceTodo(ctx context.Context, store SettingsReader, scope string, in assistantwire.SourceTodoRequest) (db.TodoRow, bool, error) {
@@ -33,7 +38,7 @@ func StoreSourceTodo(ctx context.Context, store SettingsReader, scope string, in
 		return db.TodoRow{}, false, err
 	}
 	row := PlannedTodo("todo_"+hex.EncodeToString(id[:]), in.Title, in.Notes, db.TodoEdit{}, time.Now().UTC())
-	row = CreationDefaults(ctx, st, row, false)
+	row = CreationDefaults(ctx, store, row, false)
 	row, created, err := st.CreateSourceTodo(ctx, scope, in.Source, in.SourceKey, row)
 	if err == nil && created {
 		taskview.Judge(ctx, row.ID, true) // the reply to its creator says which it is

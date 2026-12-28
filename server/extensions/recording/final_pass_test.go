@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/extensions/recording/capturelive"
 	"github.com/nwverse/persona/server/extensions/recording/docwriter"
+	"github.com/nwverse/persona/server/extensions/recording/livealgo"
 	"github.com/nwverse/persona/server/extensions/recording/transcribeport"
 )
 
@@ -41,6 +42,8 @@ type replayEnd struct {
 	fatal  string
 	window float64 // seconds of the job's audio it finished as a window before the fatal error (0: none, nothing billed)
 	hang   bool    // answers ready, then nothing until the client leaves
+	kept   bool    // its window keeps the live text: the job has nothing better
+	silent bool    // it heard no words
 }
 
 func (h *replayHost) paid() []float64 {
@@ -131,8 +134,10 @@ func (h *replayHost) serve(w http.ResponseWriter, r *http.Request) {
 			if to > at {
 				start, stop, text := at, at+0.5, "paid text"
 				send(wire.TranscriptionFrame{Type: wire.TFUsage, Seconds: to - at})
-				send(wire.TranscriptionFrame{Type: wire.TFSentence, Start: &start, End: &stop, Text: &text})
-				send(wire.TranscriptionFrame{Type: wire.TFWindow, From: &start, To: &to})
+				if !end.kept && !end.silent {
+					send(wire.TranscriptionFrame{Type: wire.TFSentence, Start: &start, End: &stop, Text: &text})
+				}
+				send(wire.TranscriptionFrame{Type: wire.TFWindow, From: &start, To: &to, Kept: end.kept})
 			}
 			if end.fatal != "" {
 				send(wire.TranscriptionFrame{Type: wire.TFError, Code: end.fatal, Fatal: true})
@@ -150,13 +155,34 @@ type finalDocs struct {
 	meta docwriter.Meta
 	tr   docwriter.TranscriptionInfo
 	hub  docwriter.HubTranscript
+
+	failed          int  // the most tries that were stored as failed
+	unread, unsaved bool // the hub's transcript cannot be read, or its failed tries not be stored
+
+	capture json.RawMessage                       // meeting.json's capture block
+	record  []docwriter.Segment                   // the transcript of record
+	cleared bool                                  // the owner deleted the speakers
+	imports []docwriter.SpeakerTurnsImportRequest // the speaker timelines stored
+	stateAt []string                              // and the transcription's state when each was
+}
+
+func (d *finalDocs) TranscriptOfRecord(context.Context, string) ([]docwriter.Segment, error) {
+	return d.record, nil
+}
+
+func (d *finalDocs) ImportSpeakerTurns(_ context.Context, _ string, req docwriter.SpeakerTurnsImportRequest) (bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.imports, d.stateAt = append(d.imports, req), append(d.stateAt, d.tr.State+" "+d.hub.Pass)
+	return true, docwriter.ValidateSpeakerImportRequest(req)
 }
 
 func (d *finalDocs) ReadRecordingState(context.Context, string) (*docwriter.RecordingState, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	meta, tr := d.meta, d.tr
-	return &docwriter.RecordingState{Meta: &meta, Transcription: &tr, HubTranscribed: true, Stopped: meta.Stopped()}, nil
+	return &docwriter.RecordingState{Meta: &meta, Transcription: &tr, Capture: d.capture, HubTranscribed: true, Stopped: meta.Stopped(),
+		SpeakerSupported: true, SpeakersCleared: d.cleared}, nil
 }
 
 func (d *finalDocs) ReadLiveContext(context.Context, string) (*docwriter.LiveContext, error) {
@@ -171,6 +197,7 @@ func (d *finalDocs) UpdateTranscription(_ context.Context, _ string, fn func(*do
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	_, err := fn(&d.tr)
+	d.tr = asCoreKeeps(d.tr)
 	return err
 }
 
@@ -178,6 +205,7 @@ func (d *finalDocs) FinishTranscription(_ context.Context, _ string, end func(*d
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	end(&d.tr)
+	d.tr = asCoreKeeps(d.tr)
 	return nil
 }
 
@@ -202,6 +230,9 @@ func (d *finalDocs) SetTranscriptionGaps(_ context.Context, _ string, gaps [][2]
 func (d *finalDocs) ReadHubTranscript(context.Context, string) (docwriter.HubTranscript, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.unread {
+		return docwriter.HubTranscript{}, docwriter.ErrReadOnly
+	}
 	return d.hub, nil
 }
 
@@ -215,7 +246,25 @@ func (d *finalDocs) WriteHubTranscriptFinal(_ context.Context, _, timing string,
 func (d *finalDocs) SaveHubReplay(_ context.Context, _ string, replay docwriter.HubReplay) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.hub.Replay != nil {
+		replay.Failed = d.hub.Replay.Failed
+	}
 	d.hub.Replay = &replay
+	return nil
+}
+
+func (d *finalDocs) SaveHubFailures(_ context.Context, _ string, failed int) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.unsaved {
+		return docwriter.ErrReadOnly
+	}
+	replay := docwriter.HubReplay{Windows: []docwriter.HubReplayWindow{}}
+	if d.hub.Replay != nil {
+		replay = *d.hub.Replay
+	}
+	replay.Failed = max(replay.Failed, failed)
+	d.hub.Replay, d.failed = &replay, replay.Failed
 	return nil
 }
 
@@ -254,7 +303,11 @@ func newFinalRig(t *testing.T, seconds float64, ago time.Duration, held ...[2]fl
 		tr:   docwriter.TranscriptionInfo{Mode: "hub", State: "live", End: seconds, CompleteAt: now.Add(-ago)},
 	}}
 	rig.start = func() {
-		capture, err := capturelive.New(capturelive.WithToken("t"), capturelive.WithAudioClient(audioClient))
+		capture, err := capturelive.New(capturelive.WithToken("t"), capturelive.WithAudioClient(audioClient),
+			capturelive.WithHubSegments(func(ctx context.Context, id string) ([]livealgo.TranscriptSegment, livealgo.TranscriptTiming, error) {
+				h, err := rig.docs.ReadHubTranscript(ctx, id)
+				return algoSegments(h.Segments), livealgo.TranscriptTiming(h.Timing), err
+			}))
 		if err != nil {
 			t.Fatal(err)
 		}

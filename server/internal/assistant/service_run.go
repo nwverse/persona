@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/inboxrun"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
@@ -27,6 +28,9 @@ func (s *Service) Run(ctx context.Context) {
 	ctx = db.Background(ctx)
 	go s.reactions().Run(ctx)
 	go placementusage.Retain(ctx, s.managerIdentity(), func() any { return s.store() })
+	if p := s.backgroundComponents.memoryProvenance; p != nil {
+		go p.RunPurges(ctx)
+	}
 	migration, cancelMigration := context.WithTimeout(ctx, 30*time.Second)
 	s.migrateSupervisors(migration)
 	s.MigrateRoutineRelayPushQuiet(migration)
@@ -95,6 +99,9 @@ func (s *Service) Run(ctx context.Context) {
 	go s.schedule().FailureNoticeLoop(ctx) // retrying scheduled failure/recovery notices (schedule_failure_notices.go)
 	go s.schedule().WakeOnLoop(ctx)        // follow-ups that wait for a reply in a chat (schedule_wake_on.go)
 	go s.commandGate.Run(ctx)
+	go healthtell.TellToClaim(ctx, s.store(), s.lang(ctx), func(ctx context.Context, title, body string) error {
+		return s.ownerNotice(ctx, cardHealthClaim, healthtell.ClaimNoticeID, title, body, cardHealthClaim, healthtell.ClaimNoticeLink())
+	}, s.logf)
 	go inboxrun.NewRunner(inboxRunHost{s}).LoopWithStore(ctx, s.Store()) // opt-in command sources + run-script rules (#32702, off until configured)
 	s.kernel.StartLoops(ctx)                                             // the loops the modules registered through the kernel (kernel/seam: knowledge, capture sort, rulebook views)
 	s.schedule().ScheduleLoop(ctx)

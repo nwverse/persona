@@ -318,6 +318,8 @@ def require_private(path: Path, what: str) -> None:
         info = path.lstat()
     except FileNotFoundError:
         raise BackupError(f"{what} {path} does not exist") from None
+    except OSError as exc:
+        raise BackupError(f"cannot inspect {what} {path}: {exc}") from None
     if not stat.S_ISREG(info.st_mode):
         raise BackupError(f"{what} {path} is not a regular file")
     if info.st_mode & 0o077:
@@ -696,9 +698,12 @@ class Runner:
 
     def run(self, *rest: str, extra_env: dict[str, str] | None = None, capture: bool = True,
             ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
-        proc = subprocess.run(self.args(*rest), env=self.env(extra_env), text=True,
-                              stdout=subprocess.PIPE if capture else None,
-                              stderr=subprocess.PIPE if capture else None)
+        try:
+            proc = subprocess.run(self.args(*rest), env=self.env(extra_env), text=True,
+                                  stdout=subprocess.PIPE if capture else None,
+                                  stderr=subprocess.PIPE if capture else None)
+        except OSError as exc:
+            raise BackupError(f"cannot run restic ({self.cfg.restic}): {exc}") from None
         if proc.returncode not in ok:
             detail = self.redact((proc.stderr or "").strip())[-800:]
             raise BackupError(f"restic {rest[0]} exited {proc.returncode}" + (f": {detail}" if detail else ""))
@@ -781,13 +786,24 @@ def read_status(cfg: Config) -> dict:
         return {}
 
 
+def _non_negative_int(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
 def write_status(cfg: Config, status: dict) -> None:
     cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp = tempfile.mkstemp(dir=cfg.state_dir, prefix=".status-")
-    with os.fdopen(fd, "w") as handle:
-        json.dump(status, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-    os.replace(tmp, cfg.state_dir / "status.json")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(status, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(tmp, cfg.state_dir / "status.json")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def record(cfg: Config, command: str, started: float, error: str | None, details: dict | None = None,
@@ -803,7 +819,7 @@ def record(cfg: Config, command: str, started: float, error: str | None, details
         entry["last_result"] = "failed"
         entry["last_failure"] = now
         entry["last_error"] = error[-800:]
-        entry["consecutive_failures"] = int(entry.get("consecutive_failures") or 0) + 1
+        entry["consecutive_failures"] = _non_negative_int(entry.get("consecutive_failures")) + 1
     else:
         entry["last_result"] = "ok"
         entry["last_success"] = now
@@ -937,13 +953,19 @@ def cmd_dr_daily(cfg: Config, args: argparse.Namespace) -> dict:
     staging.mkdir(mode=0o700)
     try:
         archive = staging / DR_ARCHIVE_NAME
-        proc = subprocess.run(
-            wrap_low_priority([cfg.personad, "dr", "backup", "--home", str(cfg.persona_home), "--output", str(archive),
-                               "--key-file", str(cfg.dr_key_file), "--json"]),
-            text=True, capture_output=True)
+        try:
+            proc = subprocess.run(
+                wrap_low_priority([cfg.personad, "dr", "backup", "--home", str(cfg.persona_home), "--output", str(archive),
+                                   "--key-file", str(cfg.dr_key_file), "--json"]),
+                text=True, capture_output=True)
+        except OSError as exc:
+            raise BackupError(f"cannot run personad ({cfg.personad}): {exc}") from None
         if proc.returncode != 0:
             raise BackupError(f"personad dr backup exited {proc.returncode}: {(proc.stderr or '').strip()[-800:]}")
-        size = archive.stat().st_size
+        try:
+            size = archive.stat().st_size
+        except OSError as exc:
+            raise BackupError(f"personad dr backup did not produce a readable archive: {exc}") from None
         result = Runner(cfg).run("backup", "--json", "--host", cfg.host, "--tag", DR_TAG, "--retry-lock", "30m",
                                  "--stdin-from-command", "--stdin-filename", DR_ARCHIVE_NAME, "--", "cat", str(archive))
         details = summary_of(result.stdout)
@@ -1065,17 +1087,23 @@ def cmd_drill(cfg: Config, args: argparse.Namespace) -> dict:
                 raise BackupError("dr_key_file is not configured")
             require_private(cfg.dr_key_file, "the DR key file")
             archive = scratch / DR_ARCHIVE_NAME
-            with open(os.open(archive, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
-                proc = subprocess.run(runner.args("dump", "latest", "--host", cfg.host, "--tag", DR_TAG,
-                                                  "/" + DR_ARCHIVE_NAME), env=runner.env(), stdout=out,
-                                      stderr=subprocess.PIPE, text=False)
+            try:
+                with open(os.open(archive, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+                    proc = subprocess.run(runner.args("dump", "latest", "--host", cfg.host, "--tag", DR_TAG,
+                                                      "/" + DR_ARCHIVE_NAME), env=runner.env(), stdout=out,
+                                          stderr=subprocess.PIPE, text=False)
+            except OSError as exc:
+                raise BackupError(f"cannot run restic dump for the DR archive ({cfg.restic}): {exc}") from None
             if proc.returncode != 0:
                 raise BackupError(f"restic dump of the DR archive exited {proc.returncode}")
             verify = [cfg.personad, "dr", "verify", "--home", str(cfg.persona_home), "--archive", str(archive),
                       "--key-file", str(cfg.dr_key_file), "--json"]
             if args.record_drill:
                 verify += ["--record-drill", "--operator", "persona-backup"]
-            result = subprocess.run(wrap_low_priority(verify), text=True, capture_output=True)
+            try:
+                result = subprocess.run(wrap_low_priority(verify), text=True, capture_output=True)
+            except OSError as exc:
+                raise BackupError(f"cannot run personad ({cfg.personad}): {exc}") from None
             if result.returncode != 0:
                 raise BackupError(f"personad dr verify exited {result.returncode}: {(result.stderr or '').strip()[-800:]}")
             details["dr_verify"] = "ok"
@@ -1085,30 +1113,65 @@ def cmd_drill(cfg: Config, args: argparse.Namespace) -> dict:
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def _stop_process(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(OSError):
+                proc.wait(timeout=5)
+
+
 def check_dump(cfg: Config, runner: Runner, part: str) -> int:
     """Stream the latest dump of one database through pg_restore into nothing: every byte is read and decoded."""
     total = 0
     with tempfile.TemporaryFile() as dump_log, tempfile.TemporaryFile() as restore_log:
-        dump = subprocess.Popen(runner.args("dump", "latest", "--host", cfg.host, "--tag", f"{DB_TAG},{part}",
-                                            f"/{part}.pgdump"), env=runner.env(), stdout=subprocess.PIPE,
-                                stderr=dump_log)
-        restore = subprocess.Popen(wrap_low_priority([cfg.pg_restore, "--file=/dev/null"]),
-                                   stdin=subprocess.PIPE, stderr=restore_log)
-        assert dump.stdout is not None and restore.stdin is not None
+        dump: subprocess.Popen | None = None
+        restore: subprocess.Popen | None = None
         try:
-            while True:
-                chunk = dump.stdout.read(1 << 20)
-                if not chunk:
-                    break
-                total += len(chunk)
-                restore.stdin.write(chunk)
-        except BrokenPipeError:
-            pass
-        finally:
-            with contextlib.suppress(BrokenPipeError):
-                restore.stdin.close()
-            dump.stdout.close()
-        dump_rc, restore_rc = dump.wait(), restore.wait()
+            try:
+                dump = subprocess.Popen(runner.args("dump", "latest", "--host", cfg.host, "--tag", f"{DB_TAG},{part}",
+                                                    f"/{part}.pgdump"), env=runner.env(), stdout=subprocess.PIPE,
+                                        stderr=dump_log)
+            except OSError as exc:
+                raise BackupError(f"cannot start restic dump for the {part} database: {exc}") from None
+            try:
+                restore = subprocess.Popen(wrap_low_priority([cfg.pg_restore, "--file=/dev/null"]),
+                                           stdin=subprocess.PIPE, stderr=restore_log)
+            except OSError as exc:
+                raise BackupError(f"cannot run pg_restore ({cfg.pg_restore}): {exc}") from None
+            assert dump.stdout is not None and restore.stdin is not None
+            try:
+                while True:
+                    chunk = dump.stdout.read(1 << 20)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    restore.stdin.write(chunk)
+            except BrokenPipeError:
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    restore.stdin.close()
+                with contextlib.suppress(OSError):
+                    dump.stdout.close()
+            dump_rc, restore_rc = dump.wait(), restore.wait()
+        except BaseException:
+            if restore is not None and restore.stdin is not None:
+                with contextlib.suppress(OSError):
+                    restore.stdin.close()
+            if dump is not None and dump.stdout is not None:
+                with contextlib.suppress(OSError):
+                    dump.stdout.close()
+            _stop_process(restore)
+            _stop_process(dump)
+            raise
         dump_log.seek(0)
         restore_log.seek(0)
         dump_err = dump_log.read().decode(errors="replace")
@@ -1138,12 +1201,14 @@ def cmd_status(cfg: Config, args: argparse.Namespace) -> int:
         print(json.dumps({"commands": status, "problems": problems}, indent=2, sort_keys=True))
     else:
         for name in ("run", "dr-daily", "prune", "copy-offsite", "check", "check-offsite", "drill"):
-            entry = status.get(name) or {}
-            line = f"{name}: {entry.get('last_result', 'never run')}"
+            raw_entry = status.get(name)
+            entry = raw_entry if isinstance(raw_entry, dict) else {}
+            line = f"{name}: {entry.get('last_result') or 'never run'}"
             if entry.get("last_success"):
                 line += f", last success {entry['last_success']}"
-            if entry.get("consecutive_failures"):
-                line += f", {entry['consecutive_failures']} failures in a row"
+            failures = _non_negative_int(entry.get("consecutive_failures"))
+            if failures:
+                line += f", {failures} failures in a row"
             print(line)
         for problem in problems:
             print(f"problem: {problem}")
@@ -1155,19 +1220,26 @@ VERIFYING_COMMANDS = ("check", "check-offsite", "drill")
 
 def status_problems(status: dict, stale_after_hours: float, now: datetime.datetime) -> list[str]:
     problems = []
-    run = status.get("run") or {}
+    raw_run = status.get("run")
+    run = raw_run if isinstance(raw_run, dict) else {}
     last = run.get("last_success")
     if not last:
         problems.append("the hourly backup has never succeeded")
+    elif not isinstance(last, str):
+        problems.append("the hourly backup has an invalid last_success timestamp")
     else:
-        when = datetime.datetime.strptime(last, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-        hours = (now - when).total_seconds() / 3600
-        if hours > stale_after_hours:
-            problems.append(f"the last successful hourly backup was {hours:.1f} hours ago")
+        try:
+            when = datetime.datetime.strptime(last, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+        except ValueError:
+            problems.append("the hourly backup has an invalid last_success timestamp")
+        else:
+            hours = (now - when).total_seconds() / 3600
+            if hours > stale_after_hours:
+                problems.append(f"the last successful hourly backup was {hours:.1f} hours ago")
     for name, entry in status.items():
         if not isinstance(entry, dict):
             continue
-        failures = int(entry.get("consecutive_failures") or 0)
+        failures = _non_negative_int(entry.get("consecutive_failures"))
         if failures >= 2:
             problems.append(f"{name} failed {failures} times in a row")
         elif name in VERIFYING_COMMANDS and entry.get("last_result") == "failed":

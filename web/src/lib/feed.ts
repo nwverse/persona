@@ -22,6 +22,7 @@ import { currentRoster, initialRosterRead, managerOf } from "./managers";
 import { readPersonaToolCall } from "./persona-tool-call";
 import { stripToolResultTimestampHeaders, type ChatLine } from "./turns";
 import { sameValue } from "./stable-lines";
+import type { TimelineEntryMeta } from "./assistant-timeline-wire";
 import type { Item } from "./types";
 import { upsertTaskCards, type TaskCardMetadata } from "./task-cards";
 import { newerTray } from "./conversation-tray";
@@ -226,6 +227,8 @@ export interface FeedItem {
   causal_seq?: number;
   causal_epoch?: number;
   body?: Record<string, unknown>;
+  /** The hub's class and lock for this body; absent on a live push and from an older manager. */
+  timeline?: TimelineEntryMeta;
 }
 
 /** A task a Today card lists. */
@@ -288,20 +291,6 @@ export interface BriefFailed {
   skipped?: boolean;
 }
 
-/** How one thing that did not go through ended, in the brief and on the "Today" card: did not start, run failed, skipped. */
-export function failedKey(x: BriefFailed): string {
-  if (x.kind === "routine") return x.skipped ? "assistant-brief.failed_skipped_how" : "assistant-brief.failed_run_how";
-  return "assistant-brief.failed_task_how";
-}
-
-/** "did not start — rpc: connection closed": how it ended, and why when the hub said. When it ended is the row's own
- *  time column (the Today card's and a brief's failed rows, S16). */
-export function failedLine(x: BriefFailed): string {
-  const how = t(failedKey(x));
-  const why = x.why?.trim();
-  return why ? `${how} — ${why}` : how;
-}
-
 export interface BriefContribution {
   extension_id: string;
   contribution_id: string;
@@ -339,14 +328,6 @@ export interface BriefSetup {
   id: string;
   count: number;
   text: string;
-}
-
-/** The settings page a recommended mechanism is turned on at, for those that have one in this app: Session triage, the
- *  standing authorizations and the remembered kinds of task are on the assistant's own page; a lower tier for the
- *  background supervisor (#5805) is its purpose's page of Model settings. */
-export function briefSetupPage(id: string): string | undefined {
-  if (id === "supervisor_tier") return "/settings?tab=models&purpose=assistant.supervise";
-  return ["triage_decide", "triage_auto_continue", "triage_wake", "standing_authorizations", "task_trust"].includes(id) ? "/settings?tab=persona" : undefined;
 }
 
 /** A string field of an item's body. */
@@ -1112,7 +1093,7 @@ export function compareFeedTime(a: FeedItem, b: FeedItem): number {
  *  card sent) takes the new body. */
 export function mergeInto(list: FeedItem[], items: FeedItem[]): FeedItem[] {
   const have = new Map(list.map((i) => [i.id, i]));
-  const changed = new Map(items.filter((i) => have.has(i.id) && (!sameValue(i.body, have.get(i.id)!.body) || !sameFeedCausal(i, have.get(i.id)!))).map((i) => [i.id, i]));
+  const changed = new Map(items.filter((i) => have.has(i.id) && (!sameValue(i.body, have.get(i.id)!.body) || !sameFeedCausal(i, have.get(i.id)!) || i.timeline && !sameValue(i.timeline, have.get(i.id)!.timeline))).map((i) => [i.id, i]));
   const fresh = items.filter((i) => !have.has(i.id));
   if (!fresh.length && !changed.size) return list;
   const kept = changed.size ? list.map((i) => changed.get(i.id) ?? i) : list;
@@ -2118,17 +2099,42 @@ export interface FeedPage {
   pending_items?: FeedItem[];
   pending_cursor?: string;
   watermark?: string;
+  /** Each item's class and lock, when asked for with `timeline_meta=1`. */
+  timeline_entries?: TimelineEntryMeta[];
 }
+
+/** Cards whose lock follows a live to-do or plan rather than their own body: the chat reads that state itself. */
+const LIVE_STATE_FEED: ReadonlySet<FeedKind> = new Set(["plan", "task", "routed"]);
+export const lockedByBody = (item: FeedItem) => !LIVE_STATE_FEED.has(item.kind);
+
+/** Asks a manager that has them for the items' class and lock (docs/protocol/protocol.md, `timeline_meta`). */
+export const feedMetaQuery = (manager: string | undefined) =>
+  manager !== undefined && managerOf(currentRoster(), manager)?.assistant_timeline_v1 === true ? "&timeline_meta=1" : "";
 
 const feedEndpoint = (conversation: string) => `/assistant/conversations/${enc(conversation)}/feed`;
 const canApplyFeed = (conversation: string, scope: number, epoch: number) => epoch === feedEpoch && scope === conversationDeletionScope() && !deletedConversationID(conversation);
 
+/** A start point requested while another read is in flight, kept per conversation and merged with the next run:
+ *  a verdict read for a card dated before the watermark (the Today briefing at local midnight) must keep that early
+ *  bound even if the queued read's own start is newer. */
+const earlierFeedSince = new Map<string, string>();
+
+function earliestFeedSince(...values: (string | undefined)[]): string | undefined {
+  return values.filter((v): v is string => Boolean(v)).sort((a, b) => Date.parse(a) - Date.parse(b))[0];
+}
+
 /** A conversation's feed: its initial window or the changes since it was last read. A read asked for while one is out runs once more
- *  after it (a reconnect's hello during the first read on open was dropped, and what was pushed meanwhile stayed missing). */
-export async function loadFeed(conversation: string, { main = false } = {}) {
+ *  after it (a reconnect's hello during the first read on open was dropped, and what was pushed meanwhile stayed missing).
+ *  `beforeAt` lowers the read's start for cards the caller already holds but that predate the watermark and still lack a
+ *  verdict; it does not replace the watermark, and draining the wider window advances it as usual. */
+export async function loadFeed(conversation: string, { main = false, beforeAt }: { main?: boolean; beforeAt?: string } = {}) {
   if (deletedConversationID(conversation)) return;
   const epoch = feedGeneration();
   if (loading.has(conversation)) {
+    if (beforeAt) {
+      const queued = earlierFeedSince.get(conversation);
+      if (!queued || Date.parse(beforeAt) < Date.parse(queued)) earlierFeedSince.set(conversation, beforeAt);
+    }
     again.add(conversation);
     return;
   }
@@ -2137,14 +2143,16 @@ export async function loadFeed(conversation: string, { main = false } = {}) {
     do {
       again.delete(conversation);
       const floor = feedClearFloor(conversation);
+      const early = earliestFeedSince(beforeAt, earlierFeedSince.get(conversation));
       try {
-        await readFeedPages(conversation, { main });
+        await readFeedPages(conversation, { main, beforeAt: early });
       } catch {
         // A clear can invalidate an in-flight cursor. Only a newer boundary needs the queued refresh.
         if (floor === feedClearFloor(conversation)) break;
       }
     } while (epoch === feedEpoch && again.has(conversation));
   } finally {
+    earlierFeedSince.delete(conversation);
     if (epoch === feedEpoch) {
       again.delete(conversation);
       loading.delete(conversation);
@@ -2152,14 +2160,13 @@ export async function loadFeed(conversation: string, { main = false } = {}) {
     }
   }
 }
-
-/** One bounded feed traversal. New hubs return a snapshot cursor; older hubs retain the timestamp fallback. */
 export async function loadBeforeClearFeed(conversation: string, signal: AbortSignal) {
   await readFeedPages(conversation, { beforeClear: true, signal });
 }
 
-async function readFeedPages(conversation: string, { beforeClear = false, signal, main = false }: {
-  beforeClear?: boolean; signal?: AbortSignal; main?: boolean;
+/** One bounded feed traversal. New hubs return a snapshot cursor; older hubs retain the timestamp fallback. */
+async function readFeedPages(conversation: string, { beforeClear = false, signal, main = false, beforeAt }: {
+  beforeClear?: boolean; signal?: AbortSignal; main?: boolean; beforeAt?: string;
 } = {}) {
   const scope = conversationDeletionScope(), epoch = feedGeneration();
   let floor = feedClearFloor(conversation);
@@ -2185,13 +2192,16 @@ async function readFeedPages(conversation: string, { beforeClear = false, signal
     if (manager && managerOf(roster, manager)?.feed_tail === true && await readFeedTail(conversation, manager, tailSize, epoch)) return;
   }
   const headers = tail ? stampedHeaders(tail.manager) : itemHeaders(owner);
-  let last = beforeClear ? undefined : tail?.watermark ?? st.feeds[conversation]?.at(-1)?.at;
+  // A verdict read for an older card starts before its own timestamp even when the watermark is newer.
+  let last = beforeClear
+    ? undefined
+    : earliestFeedSince(tail?.watermark ?? st.feeds[conversation]?.at(-1)?.at, beforeAt);
   let cursor: string | undefined;
   let watermark = tail?.watermark;
   for (let n = 0; tail || n < FEED_PAGES; n++) {
     const readingAt = feedRevision;
     const query = cursor ? `?cursor=${enc(cursor)}&snapshot=0` : `?paginate=1${last ? `&since=${enc(last)}` : ""}`;
-    const res = await api<FeedPage>(endpoint + query + (beforeClear ? "&before_clear=1" : ""), { headers, signal });
+    const res = await api<FeedPage>(endpoint + query + (beforeClear ? "&before_clear=1" : "") + feedMetaQuery(tail?.manager ?? owner), { headers, signal });
     if (signal?.aborted || !canApplyFeed(conversation, scope, epoch)) return;
     if (res.clear_floor_at || res.clear_floor_seq !== undefined) {
       setFeedClearBoundary(conversation, { at: res.clear_floor_at, seq: res.clear_floor_seq });
@@ -2200,7 +2210,7 @@ async function readFeedPages(conversation: string, { beforeClear = false, signal
     if (currentFloor !== undefined && timeNs(res.clear_floor_at) !== currentFloor) return;
     if (cursor && floor !== currentFloor) return;
     if (tail && floor !== currentFloor) {
-      await readFeedPages(conversation, { main });
+      await readFeedPages(conversation, { main, beforeAt });
       return;
     }
     floor = currentFloor;
@@ -2246,7 +2256,9 @@ function applyFeedPage(conversation: string, res: FeedPage, readingAt: number, o
     }
     set({ plans });
   }
-  const items = (res.items ?? []).filter((it) => (itemRevisions.get(feedKey(it)) ?? 0) <= readingAt);
+  const timeline = new Map<string, TimelineEntryMeta>((res.timeline_entries ?? []).map((entry) => [entry.anchor.item_id ?? "", entry]));
+  const items = (res.items ?? []).filter((it) => (itemRevisions.get(feedKey(it)) ?? 0) <= readingAt)
+    .map((it) => timeline.has(it.id) ? { ...it, timeline: timeline.get(it.id) } : it);
   if (history && items.length) {
     const tail = feedReads.get(conversation);
     if (tail) tail.historyLoaded = true;
@@ -2272,7 +2284,7 @@ async function readFeedTail(conversation: string, manager: string, tailSize: num
   const readingAt = feedRevision;
   const endpoint = feedEndpoint(conversation);
   const headers = stampedHeaders(manager);
-  const first = await api<FeedPage>(`${endpoint}?tail=${tailSize}&plans=ref`, { headers });
+  const first = await api<FeedPage>(`${endpoint}?tail=${tailSize}&plans=ref${feedMetaQuery(manager)}`, { headers });
   if (!canApplyFeed(conversation, scope, epoch)) return true;
   if (!first.watermark) return false; // the manager may have rolled back since the roster was read
   if (first.clear_floor_at || first.clear_floor_seq !== undefined) {
@@ -2284,13 +2296,14 @@ async function readFeedTail(conversation: string, manager: string, tailSize: num
   const items = [...(first.items ?? []), ...(first.pending_items ?? [])];
   const plans = { ...first.plans };
   const taskCards = [...(first.task_cards ?? [])];
+  const timeline = [...(first.timeline_entries ?? [])];
   const pendingIDs = new Set(first.pending_plan_ids);
   const seen = new Set<string>();
   let hasPendingIDs = Array.isArray(first.pending_plan_ids);
   for (let cursor = first.pending_cursor; cursor;) {
     if (seen.has(cursor)) throw new Error("Pending feed cursor did not advance");
     seen.add(cursor);
-    const page = await api<FeedPage>(`${endpoint}?pending_cursor=${enc(cursor)}&plans=ref`, { headers });
+    const page = await api<FeedPage>(`${endpoint}?pending_cursor=${enc(cursor)}&plans=ref${feedMetaQuery(manager)}`, { headers });
     if (!canApplyFeed(conversation, scope, epoch)) return true;
     if (page.clear_floor_at || page.clear_floor_seq !== undefined) {
       setFeedClearBoundary(conversation, { at: page.clear_floor_at, seq: page.clear_floor_seq });
@@ -2299,6 +2312,7 @@ async function readFeedTail(conversation: string, manager: string, tailSize: num
     items.push(...(page.pending_items ?? []));
     Object.assign(plans, page.plans);
     taskCards.push(...(page.task_cards ?? []));
+    timeline.push(...(page.timeline_entries ?? []));
     if (page.pending_plan_ids) {
       hasPendingIDs = true;
       for (const id of page.pending_plan_ids) pendingIDs.add(id);
@@ -2307,7 +2321,7 @@ async function readFeedTail(conversation: string, manager: string, tailSize: num
   }
   const oldest = first.items?.[0]?.at;
   feedReads.set(conversation, { manager, watermark: first.watermark, older: first.older_cursor, oldest: oldest ? Date.parse(oldest) : undefined });
-  applyFeedPage(conversation, { ...first, items, plans, task_cards: taskCards, pending_plan_ids: hasPendingIDs ? [...pendingIDs] : undefined }, readingAt, manager);
+  applyFeedPage(conversation, { ...first, items, plans, task_cards: taskCards, timeline_entries: timeline, pending_plan_ids: hasPendingIDs ? [...pendingIDs] : undefined }, readingAt, manager);
   return true;
 }
 
@@ -2773,9 +2787,26 @@ function feedCardEntry(card: FeedItem): U7ProjectedCard {
   };
 }
 
-function weaveLegacyFeedRows(rows: DisplayLine[], legacyCards: readonly FeedItem[]): DisplayLine[] {
-  if (!legacyCards.length) return rows;
-  const sorted = [...legacyCards].sort(compareFeedTime);
+function feedCardAnchorId(card: FeedItem): string | null {
+  return typeof card.after_item_id === "string" && card.after_item_id.length > 0 ? card.after_item_id : null;
+}
+
+function weaveChronologicalFeedRows(rows: DisplayLine[], cards: readonly FeedItem[]): DisplayLine[] {
+  if (!cards.length) return rows;
+  const sorted = [...cards].sort(compareFeedTime);
+  const cardKeys = sorted.map((item) => u7TimeKey({ at: item.at }));
+  // Bound chronological interleaving against anchored/settled feed rows by the next chat line's input time so a
+  // clock-skewed anchored row never pulls an unanchored card ahead of a later turn.
+  const nextChatAt: (bigint | undefined)[] = new Array(rows.length);
+  let upcoming: bigint | undefined;
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index]!;
+    if (row.kind === "chat") {
+      const at = timeKey(inputTimestamp(row.line));
+      if (at !== undefined) upcoming = at;
+    }
+    nextChatAt[index] = upcoming;
+  }
   const merged: DisplayLine[] = [];
   let next = 0;
   for (let index = 0; index < rows.length; index++) {
@@ -2787,16 +2818,26 @@ function weaveLegacyFeedRows(rows: DisplayLine[], legacyCards: readonly FeedItem
         const tiesBeforeFold = row.line.kind === "background_fold"
           && previous?.kind === "chat" && previous.line.kind === "background_fold";
         while (next < sorted.length) {
-          const key = u7TimeKey({ at: sorted[next].at });
+          const key = cardKeys[next]!;
           if (key.bucket !== 0 || !(key.valueNs < at || (tiesBeforeFold && key.valueNs === at))) break;
-          merged.push({ kind: "feed", id: "feed-" + sorted[next].id, item: sorted[next] });
+          merged.push({ kind: "feed", id: "feed-" + sorted[next]!.id, item: sorted[next]! });
           next++;
         }
+      }
+    } else if (row.kind === "feed") {
+      const upperBound = nextChatAt[index];
+      while (next < sorted.length) {
+        const key = cardKeys[next]!;
+        if (key.bucket !== 0) break;
+        if (upperBound !== undefined && !(key.valueNs < upperBound)) break;
+        if (u7CompareTime({ id: sorted[next]!.id, at: sorted[next]!.at }, { id: row.item.id, at: row.item.at }) >= 0) break;
+        merged.push({ kind: "feed", id: "feed-" + sorted[next]!.id, item: sorted[next]! });
+        next++;
       }
     }
     merged.push(row);
   }
-  for (; next < sorted.length; next++) merged.push({ kind: "feed", id: "feed-" + sorted[next].id, item: sorted[next] });
+  for (; next < sorted.length; next++) merged.push({ kind: "feed", id: "feed-" + sorted[next]!.id, item: sorted[next]! });
   return merged;
 }
 
@@ -2837,8 +2878,9 @@ function legacyDisplayLines(lines: ChatLine[], feed: readonly FeedItem[]): Displ
 
 function causalDisplayLines(
   lines: ChatLine[],
-  causalCards: readonly FeedItem[],
-  legacyCards: readonly FeedItem[],
+  anchoredCards: readonly FeedItem[],
+  unanchoredCards: readonly FeedItem[],
+  from: number | undefined,
   options: DisplayLinesOptions | undefined,
 ): DisplayLine[] {
   const lineEntries = buildCausalLineEntries(lines, options?.items);
@@ -2847,52 +2889,59 @@ function causalDisplayLines(
   const visibleLineEntries = lineEntries.filter((entry) => u7EffectiveCausalSeq(entry.entry) >= clearFloor);
   const allAnchorIndex = u7BuildAnchorIndex(lineEntries.map((entry) => entry.entry));
   const anchorIndex = u7BuildAnchorIndex(visibleLineEntries.map((entry) => entry.entry));
-  const scope = options?.conversation ?? causalCards.find((card) => typeof card.conversation === "string" && card.conversation.length > 0)?.conversation ?? "";
+  const scope = options?.conversation
+    ?? anchoredCards.find((card) => typeof card.conversation === "string" && card.conversation.length > 0)?.conversation
+    ?? unanchoredCards.find((card) => typeof card.conversation === "string" && card.conversation.length > 0)?.conversation
+    ?? "";
   const fence = options?.feedClearFence === null
     ? undefined
     : options?.feedClearFence ?? (scope ? feedClearFence(scope) : undefined);
   const floorAtNs = options?.feedClearFloorAtNs !== undefined
     ? options.feedClearFloorAtNs
     : (scope ? feedClearFloorAtNs(scope) : undefined);
-  const activeCards = causalCards.filter((card) => {
+  const activeAnchored = anchoredCards.filter((card) => {
     if (!feedCardSurvivesClearFence(card, fence, floorAtNs)) return false;
-    const anchorId = typeof card.after_item_id === "string" && card.after_item_id.length > 0 ? card.after_item_id : null;
-    const anchorTarget = anchorId !== null ? allAnchorIndex.get(anchorId) : undefined;
+    const anchorId = feedCardAnchorId(card)!;
+    const anchorTarget = allAnchorIndex.get(anchorId);
     if (anchorTarget !== undefined) return clearFloor <= 0 || anchorTarget.causalSeq >= clearFloor;
-    // Unanchored or missing-anchor feed rows use the feed clear fence, never the transcript clear_floor_seq coordinate.
+    // Missing-anchor feed rows use the feed clear fence, never the transcript clear_floor_seq coordinate.
     return true;
   });
-  const cards = activeCards.map(feedCardEntry);
-  const cardById = new Map(activeCards.map((card) => [card.id, card]));
-  const activeCardIds = new Set(activeCards.map((card) => card.id));
+  // Cards without an explicit after_item_id (including hub-stamped task, plan, view, routed and notice cards carrying
+  // causal_seq/causal_epoch) keep their chronological placement bounded by the loaded history window `from`, while
+  // still honoring the feed clear fence and branch-rewind retirement (#44369, #42523). They are never held during
+  // active turns and never persisted into settledFallbacks.
+  const activeUnanchored = unanchoredCards.filter((card) =>
+    feedCardSurvivesClearFence(card, fence, floorAtNs)
+    && (from === undefined || !(Date.parse(card.at) < from)),
+  );
+  const cards = activeAnchored.map(feedCardEntry);
+  const cardById = new Map(activeAnchored.map((card) => [card.id, card]));
+  const activeAnchoredIds = new Set(activeAnchored.map((card) => card.id));
   const replacementIds = new Set((options?.branchRewind?.replacementCards ?? []).map((card) => card.id));
   const priorSettled = settledFallbacks.get(scope);
   const resolved = new Set<string>();
   const settled = new Set<string>();
-  const settleEnabled = Boolean(options?.settled || options?.error);
   const settleMissingAnchor = Boolean(options?.error || (options?.settled && !options?.hasMore));
-  for (const card of activeCards) {
-    const anchorId = typeof card.after_item_id === "string" && card.after_item_id.length > 0 ? card.after_item_id : null;
+  for (const card of activeAnchored) {
+    const anchorId = feedCardAnchorId(card)!;
     const persisted = Boolean(priorSettled?.has(card.id) && !replacementIds.has(card.id));
-    if (anchorId !== null) {
-      if (anchorIndex.has(anchorId)) {
-        resolved.add(card.id);
-        continue;
-      }
-      if (persisted) settled.add(card.id);
-      else if (!allAnchorIndex.has(anchorId) && settleMissingAnchor) settled.add(card.id);
-    } else if (persisted || settleEnabled) {
-      settled.add(card.id);
+    if (anchorIndex.has(anchorId)) {
+      resolved.add(card.id);
+      continue;
     }
+    if (persisted) settled.add(card.id);
+    else if (!allAnchorIndex.has(anchorId) && settleMissingAnchor) settled.add(card.id);
   }
-  // Persist each card's settled fallback state across later turns, scoped by conversation. Resolved, clipped, fenced,
-  // retired or replaced cards drop their old state; a replacement card starts fresh.
-  const presentCards = new Set(causalCards.map((card) => card.id));
-  const nextSettled = new Set([...(priorSettled ?? [])].filter((id) => !options?.branchRewind || presentCards.has(id)));
+  // Persist each missing-anchor card's settled fallback state across later turns, scoped by conversation. Resolved,
+  // clipped, fenced, retired, unanchored or replaced cards drop any old state; a replacement card starts fresh.
+  const presentAnchored = new Set(anchoredCards.map((card) => card.id));
+  const nextSettled = new Set([...(priorSettled ?? [])].filter((id) => !options?.branchRewind || presentAnchored.has(id)));
   for (const id of replacementIds) nextSettled.delete(id);
   for (const id of options?.branchRewind?.retiredCardIds ?? []) nextSettled.delete(id);
-  for (const card of causalCards) {
-    if (!activeCardIds.has(card.id) || resolved.has(card.id)) nextSettled.delete(card.id);
+  for (const card of unanchoredCards) nextSettled.delete(card.id);
+  for (const card of anchoredCards) {
+    if (!activeAnchoredIds.has(card.id) || resolved.has(card.id)) nextSettled.delete(card.id);
   }
   for (const id of settled) nextSettled.add(id);
   if (nextSettled.size) settledFallbacks.set(scope, nextSettled);
@@ -2916,14 +2965,16 @@ function causalDisplayLines(
     const card = cardById.get(id);
     if (card !== undefined) result.push({ kind: "feed", id: "feed-" + card.id, item: card });
   }
-  return weaveLegacyFeedRows(result, legacyCards);
+  return weaveChronologicalFeedRows(result, activeUnanchored);
 }
 
 /** The chat's lines with the feed among them (each item at the end of the exchange it happened in), each exchange's
  *  quick results after it, and a day line over the first line of each day. `from`: while older transcript pages are
  *  not loaded yet, the time of the oldest loaded item. Older feed items wait for the transcript page that covers them.
- *  With U7 causal fields active the same projection resolves anchors, holds unanchored/missing-anchor cards and orders
- *  one causal timeline; older hubs keep the wall-clock merge without fabricated anchors. */
+ *  With U7 causal fields active, cards with an explicit `after_item_id` resolve against their transcript anchor (or
+ *  wait while that anchor is outside the loaded window), while unanchored cards without `after_item_id` keep their
+ *  chronological placement bounded by `from` while still honoring the feed clear fence and branch-rewind retirement;
+ *  older hubs keep the wall-clock merge without fabricated anchors. */
 export function displayLines(lines: ChatLine[], all: FeedItem[], from?: number, options?: DisplayLinesOptions): DisplayLine[] {
   // the hand-offs the task cards take in are drawn there, not among the lines (#1542); how a task goes on is its row (#8237)
   const rewind = options?.branchRewind;
@@ -2935,9 +2986,9 @@ export function displayLines(lines: ChatLine[], all: FeedItem[], from?: number, 
     const feed = drawn.filter((item) => from === undefined || !(Date.parse(item.at) < from));
     return withDays(legacyDisplayLines(lines, feed));
   }
-  const causalCards = drawn.filter((item) => u7HasCausalFields(item));
-  const legacyCards = drawn.filter((item) => !u7HasCausalFields(item) && (from === undefined || !(Date.parse(item.at) < from)));
-  return withDays(causalDisplayLines(lines, causalCards, legacyCards, options));
+  const anchoredCards = drawn.filter((item) => feedCardAnchorId(item) !== null);
+  const unanchoredCards = drawn.filter((item) => feedCardAnchorId(item) === null);
+  return withDays(causalDisplayLines(lines, anchoredCards, unanchoredCards, from, options));
 }
 
 /** The local day of a time, as a day line takes it (`withDays`). */

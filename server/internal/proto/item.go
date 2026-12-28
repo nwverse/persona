@@ -8,10 +8,12 @@ import (
 	_ "image/gif" // image sizes for lazy placeholders
 	_ "image/jpeg"
 	_ "image/png"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Item kinds.
@@ -235,6 +237,10 @@ type FoldTask struct {
 type Image struct {
 	Mime string `json:"mime"`
 	Data string `json:"data"`
+	// OriginalPath is the absolute path of the preserved full-resolution original image on the conversation's
+	// machine (under ~/.persona/uploads/<YYYY-MM-DD>/), when the inline/transcript image is a model-sized copy
+	// or slice. Absent for older peers, un-compressed small images, or when no original was saved.
+	OriginalPath string `json:"original_path,omitempty"`
 	// Lazy: the hub left Data out (clients that asked for lazy_images); fetch it from
 	// GET /api/v1/sessions/{mid}/{sid}/items/{item id}/image when the image is shown. Size is the byte count.
 	// Width / Height (pixels) let the app reserve the image's space before the bytes arrive.
@@ -258,7 +264,7 @@ func (img *Image) Placeholder() *Image {
 	if img.Data == "" {
 		return img
 	}
-	lazy := &Image{Mime: img.Mime, Lazy: true, Size: len(img.Data) * 3 / 4, SourceMachine: img.SourceMachine, Version: img.ContentVersion()}
+	lazy := &Image{Mime: img.Mime, OriginalPath: img.OriginalPath, Lazy: true, Size: len(img.Data) * 3 / 4, SourceMachine: img.SourceMachine, Version: img.ContentVersion()}
 	// Only the header is read: the decoder stops once it knows the size.
 	if c, _, err := image.DecodeConfig(base64.NewDecoder(base64.StdEncoding, strings.NewReader(img.Data))); err == nil {
 		lazy.Width, lazy.Height = c.Width, c.Height
@@ -464,6 +470,42 @@ type Item struct {
 	// (e.g. BotMux structured turn anchors). Never serialized over the wire.
 	RawTextSHA256        string `json:"-"`
 	RawTextTrimmedSHA256 string `json:"-"`
+	// MemoryInjections lists the sanitized reference memories automatically injected into this turn's model context
+	// (main and direction conversations). Absent when zero memories matched, gated off, or disabled.
+	MemoryInjections TurnMemoryInjections `json:"memory_injections,omitempty"`
+}
+
+// MemoryInjectionSource classifies where a per-turn recalled reference memory came from.
+type MemoryInjectionSource string
+
+const (
+	MemoryInjectionSourceLocalKB       MemoryInjectionSource = "local_kb"
+	MemoryInjectionSourceHindsight     MemoryInjectionSource = "hindsight"
+	MemoryInjectionSourceProjectShared MemoryInjectionSource = "project_shared"
+)
+
+// TurnMemoryInjection is one sanitized reference memory injected into a turn's model context.
+// It carries only user-safe summary prose and a closed source label (never raw credentials, internal entry IDs, or machine IDs).
+type TurnMemoryInjection struct {
+	Summary string                `json:"summary"`
+	Source  MemoryInjectionSource `json:"source"`
+}
+
+// TurnMemoryInjections is the ordered, sanitized memory snapshot for a single send.
+type TurnMemoryInjections []TurnMemoryInjection
+
+// Clone isolates a retained snapshot from changes to the original answer.
+func (m TurnMemoryInjections) Clone() TurnMemoryInjections { return slices.Clone(m) }
+
+// TurnMemoryRecord is one persisted turn's injected reference memories for a conversation.
+type TurnMemoryRecord struct {
+	ConversationID wireids.ConversationID
+	MachineID      wireids.MachineID
+	SessionID      wireids.SessionID
+	ClientMsgID    wireids.ClientMsgID
+	QueryHash      string
+	DeliveredAt    time.Time
+	Items          TurnMemoryInjections
 }
 
 type StoredItem struct {

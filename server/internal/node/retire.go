@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
@@ -277,19 +276,20 @@ func (n *Node) runtimeClose(ctx context.Context, h *runtimeConn, id string, extr
 }
 
 func (n *Node) closeRuntimeWithCauseToken(ctx context.Context, h *runtimeConn, id string, cause proto.StopCause, extra ...map[string]any) (closed bool, token string, err error) {
+	prev, _ := h.stopCause(id)
 	if cause == proto.StopUser {
 		if err := n.runtimeStopCause(ctx, h, id, proto.StopUser, true); err != nil {
 			return false, "", err
 		}
-		defer func() { _ = n.runtimeStopCause(ctx, h, id, proto.StopUser, false) }()
 	} else {
 		_ = n.runtimeStopCause(ctx, h, id, proto.StopUnknown, false)
-		defer func() {
-			if closed {
-				_ = n.runtimeStopCause(ctx, h, id, cause, false)
-			}
-		}()
 	}
+	defer func() {
+		if !closed {
+			cause = prev // it still runs
+		}
+		_ = n.runtimeStopCause(ctx, h, id, cause, false)
+	}()
 	return n.runtimeClose(ctx, h, id, extra...)
 }
 
@@ -1056,7 +1056,7 @@ func (n *Node) resumeOtherWith(ctx context.Context, id string, st sessionState, 
 		return err
 	}
 	if len(paths) > 0 {
-		text = strings.TrimSpace(text) + "\n\n<attached_images>\n" + strings.Join(paths, "\n") + "\n</attached_images>"
+		text = n.attachSavedImages(text, paths, images)
 	}
 	ws, err := n.tabSpace(ctx, launch, st.Cwd, "")
 	if err != nil {
@@ -1081,13 +1081,13 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 	}
 	var reportToken string
 	keepReports := false
-	if !st.Visitor && n.readonlyReportsReasonOn(runtime.GOOS, st.Launcher, argv, st.AppMode) == "" {
+	if !st.Visitor && n.readonlyReportsReasonOn(runtime.GOOS, st.Launcher, argv, st.AppMode, st.DispatchReadonly) == "" {
 		var err error
 		reportToken, err = n.issueReadonlyReports()
 		if err != nil {
 			return err
 		}
-		argv = append(argv, readonlyReportArgs(n.bin)...)
+		argv = insertBeforeDashDash(argv, readonlyReportArgs(n.bin))
 		defer func() {
 			if !keepReports {
 				n.readonlyRegistry().Revoke(reportToken)
@@ -1126,12 +1126,9 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 	}
 	pane := created.Pane.String()
 	n.mu.Lock()
-	if n.codexStarting == nil {
-		n.codexStarting = map[string]bool{}
-	}
-	n.codexStarting[pane] = true // keep the resumed reporting grant live until Codex is observed
+	opening := n.panes.MarkStarting(pane) // keep the resumed reporting grant live until Codex is observed
 	n.mu.Unlock()
-	defer func() { n.mu.Lock(); delete(n.codexStarting, pane); n.mu.Unlock() }()
+	defer func() { n.mu.Lock(); n.panes.EndStarting(opening); n.mu.Unlock() }()
 	if err := n.settleShell(ctx, pane); err != nil {
 		if adoptedPane(ctx) != nil {
 			return err
@@ -1147,7 +1144,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		return err // the tab is closed: no pane to bind
 	}
 	defer typed.done()
-	n.bindPane(pane, id) // the pane runs this thread (kept in its state): no guessing another rollout for it
+	n.bindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane runs this thread (kept in its state): no guessing another rollout for it
 	n.bindReadonlyReports(reportToken, pane, id)
 	if src, ok := n.codexSource(id); ok && src.home != "" && n.codices != nil {
 		n.codices.mu.Lock()

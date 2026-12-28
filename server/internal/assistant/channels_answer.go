@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
+	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/suggestnext"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -35,10 +36,8 @@ func (s *Service) heldBy(ctx context.Context, machine, session string) *proto.In
 }
 
 func (s *Service) releasedCard(ix proto.Interaction) bool {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	p := s.fleet.interactions[ix.ID]
-	return ix.Kind == proto.IxPermission && p != nil && p.prepared != nil && (p.prepared.Waiting || p.prepared.Terminal)
+	v, _ := s.fleet.cardView(ix.ID)
+	return ix.Kind == proto.IxPermission && (v.PreparedWaiting() || v.PreparedTerminal())
 }
 
 // pendingIDs maps each waiting card's ID to its occurrence timestamp (nil when the hub could not be asked).
@@ -170,7 +169,7 @@ func (s *Service) checkChannelRun(id string) (mayMirror bool) {
 		return
 	}
 	if rd.Stopped == "" && !look.Working {
-		rd.Stopped = channel.StopReason(sess.TurnError) // a Codex turn the model service failed writes no line of it
+		rd.Stopped = channel.StopReason(fleetview.TurnErrorText(look.Lang, sess.TurnError)) // a Codex turn the model service failed writes no line of it
 	}
 	if rd.InFlight && !look.Working && !prog.inFlightNoted { // the row contradicts the transcript: say which, once (#31323)
 		prog.inFlightNoted = true

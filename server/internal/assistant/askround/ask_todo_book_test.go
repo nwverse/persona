@@ -2,6 +2,7 @@ package askround
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -122,7 +123,7 @@ func TestSourceCheckPersistsButNeverAgesOutOfRotation(t *testing.T) {
 	h := &askBookHost{store: &platformtest.MemStore{}}
 	b := &AskTodoBook{loaded: true, list: []AskTodo{rec}}
 	changed := false
-	if _, err := RecordCheck(t.Context(), h, b, "m", "s", string(rec.TodoID), []byte(`{"id":"todo_ask_wait","ask_valid":"source still asks"}`), now, func() { changed = true }); err != nil || !changed {
+	if _, err := RecordCheck(t.Context(), h, b, "m", "s", string(rec.TodoID), []byte(`{"id":"todo_ask_wait","ask_valid":"source still asks"}`), now, func() { changed = true }, nil); err != nil || !changed {
 		t.Fatalf("save: %v, changed=%v", err, changed)
 	}
 	b = &AskTodoBook{}
@@ -134,7 +135,43 @@ func TestSourceCheckPersistsButNeverAgesOutOfRotation(t *testing.T) {
 		t.Fatalf("reloaded check: %+v", a.Recheck)
 	}
 	b.list[0].AskerClosedAt = now
-	if _, err := RecordCheck(t.Context(), h, b, "m", "s", string(rec.TodoID), []byte(`{"id":"todo_ask_wait","ask_unknown":"not reachable"}`), now.Add(25*time.Hour), func() {}); err == nil {
+	if _, err := RecordCheck(t.Context(), h, b, "m", "s", string(rec.TodoID), []byte(`{"id":"todo_ask_wait","ask_unknown":"not reachable"}`), now.Add(25*time.Hour), func() {}, nil); err == nil {
 		t.Fatal("recorded a check on an owner-reopened ask")
+	}
+}
+
+func TestRoutineReportBoundToOriginalAsk(t *testing.T) {
+	now := time.Now()
+	row := AskTodo{TodoID: "todo_ask_old", MachineID: "m", SessionID: "old", AskedAt: now.Add(-8 * 24 * time.Hour)}
+	h := &askBookHost{store: &platformtest.MemStore{}}
+	b := &AskTodoBook{loaded: true, list: []AskTodo{row}}
+	_, err := RecordCheck(t.Context(), h, b, "m", "old", string(row.TodoID), []byte(`{"id":"todo_ask_old","ask_valid":"first report"}`), now.Add(-25*time.Hour), func() {}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := func(prior *AskTodo) error {
+		_, err := RecordCheck(t.Context(), h, b, "m", "next", string(row.TodoID), []byte(`{"id":"todo_ask_old","ask_unknown":"source unavailable"}`), now, func() {}, prior)
+		return err
+	}
+	reused := row
+	reused.AskedAt = now.Add(-time.Hour)
+	if report(nil) == nil || report(&reused) == nil {
+		t.Fatal("unrelated or stale report accepted")
+	}
+	if err := report(&row); err != nil {
+		t.Fatal(err)
+	}
+	if report(&row) == nil {
+		t.Fatal("stale report overwrote a fresh result")
+	}
+	after, ok := FindAskTodoRecord(t.Context(), h, &AskTodoBook{}, string(row.TodoID))
+	if !ok || after.Recheck == nil || after.Recheck.Basis != "first report" || after.SessionID != row.SessionID || !after.AnsweredAt.IsZero() || !after.AskerClosedAt.IsZero() ||
+		!after.SourceCheck(nil).At.Equal(now) || after.CheckNote("other", "next", false) != "" || after.CheckNote("m", "next", true) != "" || after.CheckNote("m", "third", false) != "" {
+		t.Fatal("handoff changed ownership, exposed a note, or lost the result")
+	}
+	old, next := after.CheckNote("m", "old", false), after.CheckNote("m", "next", false)
+	if !strings.Contains(old, "first report") || strings.Contains(old, "source unavailable") ||
+		!strings.Contains(next, "source unavailable") || strings.Contains(next, "first report") {
+		t.Fatal("private notes crossed reporter boundaries")
 	}
 }

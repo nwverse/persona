@@ -232,7 +232,8 @@ func (s *Service) devicePassesPlacementHardConstraints(ctx context.Context, pt P
 	// Resolve the effective launcher on this computer even when the task names no launcher: a default- or
 	// tier-launcher task otherwise skips both checks here and gets rejected by assignPendingPlacement on every
 	// retry, livelocking until the 30m deadline (#15953). The model is the one the start runs: a tier task's preset's.
-	resolved, model, err := s.models().TaskStartCompatibilityModel(checkCtx, s.planTaskLaunchReq(checkCtx, &pt), d.ID)
+	req := s.planTaskLaunchReq(checkCtx, &pt)
+	resolved, model, err := s.models().TaskStartCompatibilityModel(checkCtx, req, d.ID)
 	if err != nil {
 		var line *i18n.Message
 		if errors.As(err, &line) {
@@ -242,8 +243,12 @@ func (s *Service) devicePassesPlacementHardConstraints(ctx context.Context, pt P
 		}
 		return false, false
 	}
-	if checkPresence && !s.models().LauncherOn(checkCtx, d.ID, resolved) {
-		pl.hit(d.ID, "launcher_missing", i18n.Args{"launcher": resolved})
+	checkedLauncher, checkedModel, missing := s.models().PlacementLauncherTarget(checkCtx, req, d.ID, resolved, model, checkPresence)
+	if missing {
+		pl.hit(d.ID, "launcher_missing", i18n.Args{"launcher": checkedLauncher})
+		return false, false
+	}
+	if err := s.checkRolePipelineMachine(checkCtx, pt, d.ID, checkPresence, false); err != nil {
 		return false, false
 	}
 	if dir != "" && !pt.backendWorkspace() && !pt.scratchWorkspace() && !s.taskDirectoryExists(checkCtx, d.ID, dir) {
@@ -251,8 +256,8 @@ func (s *Service) devicePassesPlacementHardConstraints(ctx context.Context, pt P
 	}
 	// The same on-the-spot probe assignPendingPlacement runs: a stale failing record clears here too instead
 	// of requeuing a task a healthy computer could start.
-	if h, bad := s.models().LauncherUnusableNowFor(checkCtx, d.ID, resolved, model); bad {
-		pl.hit(d.ID, "launcher_unhealthy", i18n.Args{"launcher": resolved, "kind": cmp.Or(h.Kind, "unhealthy")})
+	if h, bad := s.models().LauncherUnusableNowFor(checkCtx, d.ID, checkedLauncher, checkedModel); bad {
+		pl.hit(d.ID, "launcher_unhealthy", i18n.Args{"launcher": checkedLauncher, "kind": cmp.Or(h.Kind, "unhealthy")})
 		return false, true
 	}
 	return true, true
@@ -649,33 +654,14 @@ type placementHTTPError struct {
 func (e *placementHTTPError) Error() string { return e.err.Error() }
 func (e *placementHTTPError) Unwrap() error { return e.err }
 
-type placementAssignBudgetKey struct{}
-
-type placementAssignBudgetState struct {
-	parent context.Context
-	budget time.Duration
-}
-
 func (s *Service) placementAssignBudgetContext(ctx context.Context) (context.Context, context.CancelFunc, time.Duration) {
-	if state, ok := ctx.Value(placementAssignBudgetKey{}).(placementAssignBudgetState); ok {
-		return ctx, func() {}, state.budget
-	}
 	budget := placementAssignRPCBudgetDefault
 	s.placementSched.mu.Lock()
 	if s.placementSched.assignRPCBudget > 0 {
 		budget = s.placementSched.assignRPCBudget
 	}
 	s.placementSched.mu.Unlock()
-	bounded, cancel := context.WithTimeout(ctx, budget)
-	state := placementAssignBudgetState{parent: ctx, budget: budget}
-	return context.WithValue(bounded, placementAssignBudgetKey{}, state), cancel, budget
-}
-
-func placementAssignRequestContext(ctx context.Context) context.Context {
-	if state, ok := ctx.Value(placementAssignBudgetKey{}).(placementAssignBudgetState); ok {
-		return state.parent
-	}
-	return ctx
+	return placementrank.AssignBudgetContext(ctx, budget)
 }
 
 func placementNodeRPCTimeout(machine string, budget time.Duration) *placementHTTPError {
@@ -716,7 +702,7 @@ func (s *Service) assignPendingPlacement(
 ) (*placementAssignResult, error) {
 	ctx, cancel, budget := s.placementAssignBudgetContext(s.withVisitorOrigin(ctx, conversation))
 	defer cancel()
-	requestCtx := placementAssignRequestContext(ctx)
+	requestCtx := placementrank.AssignRequestContext(ctx)
 	if timeout := placementAssignRPCError(ctx, targetMachine, budget, nil); timeout != nil {
 		return nil, timeout
 	}
@@ -783,6 +769,12 @@ func (s *Service) assignPendingPlacement(
 		}
 		return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "launcher_unavailable", err: err}
 	}
+	if err := s.checkRolePipelineMachine(ctx, candidate, m.ID, false, false); err != nil {
+		if timeout := placementAssignRPCError(ctx, m.ID, budget, err); timeout != nil {
+			return nil, timeout
+		}
+		return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "launcher_unavailable", err: err}
+	}
 	resolvedLauncher := cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
 	if mode := dispatchcap.TaskWorkspaceMode(candidate.Capability, resolved, candidate.CallerPermission, candidate.Readonly); mode != "" && !candidate.preservePermission {
 		candidate.Permission, candidate.preservePermission = mode, true
@@ -812,14 +804,9 @@ func (s *Service) assignPendingPlacement(
 	}
 	// Name the resolved launcher and model, not the task's possibly empty fields: a default-launcher task must never
 	// format a blank launcher in fixed_launcher_unhealthy, nor a tier task's model_route gate judge no model.
-	checkedLauncher, checkedModel := s.models().StartLauncher(ctx, cmp.Or(candidate.Launcher, resolvedLauncher)), resolved.EffectiveModel()
-	if candidate.Launcher == "" && candidate.Tier == "" && candidate.Runtime == "" && candidate.Channel == "" {
-		if def := s.models().StartLauncher(ctx, ""); def != "" && def != checkedLauncher {
-			if _, bad := s.models().LauncherUnusable(ctx, m.ID, def); bad {
-				checkedLauncher, checkedModel = def, candidate.Model
-			}
-		}
-	}
+	// The candidate filter judges the same target, so it never selects a computer this gate then refuses (#45309).
+	checkedLauncher, checkedModel, _ := s.models().PlacementLauncherTarget(ctx, s.planTaskLaunchReq(ctx, &candidate), m.ID,
+		s.models().StartLauncher(ctx, cmp.Or(candidate.Launcher, resolvedLauncher)), resolved.EffectiveModel(), false)
 	r, bad := s.models().LauncherUnusableNowFor(ctx, m.ID, checkedLauncher, checkedModel)
 	if timeout := placementAssignRPCError(ctx, m.ID, budget, nil); timeout != nil {
 		return nil, timeout
@@ -1052,17 +1039,7 @@ func (s *Service) findPendingPlacementTask(ctx context.Context, todoID string) (
 
 func (s *Service) deferPendingPlacement(ctx context.Context, planID string, idx int, todoID, reason string, nextAt time.Time, expectedVersion int) (int, time.Time, error) {
 	now := s.placementNow()
-	if nextAt.IsZero() {
-		nextAt = now.Add(placementDeferDefault)
-	} else {
-		nextAt = nextAt.UTC()
-		if minAt := now.Add(placementDeferMin); nextAt.Before(minAt) {
-			nextAt = minAt
-		}
-		if maxAt := now.Add(placementDeferMax); nextAt.After(maxAt) {
-			nextAt = maxAt
-		}
-	}
+	nextAt = placementrank.ClampDeferTime(now, nextAt, placementDeferMin, placementDeferMax, placementDeferDefault)
 	reason = clip(oneLine(reason), placementMaxReasonRunes)
 	fallbackAt := nextAt.Add(pendingPlacementFallbackWait)
 	casResult := "not_pending"
@@ -1210,33 +1187,15 @@ func (s *Service) placementRoutes() {
 			}
 			q := item.pt.Queue
 			pw := q.Placement
-			ver, batchID, batchSize, batchIdx := 1, item.planID, 1, 0
-			fallbackAt := q.NextAt
-			lastReason := ""
+			var ver, batchSize, batchIdx int
+			var batchID, lastReason string
+			var fallbackAt time.Time
 			if pw != nil {
-				if pw.Version > 0 {
-					ver = pw.Version
-				}
-				if pw.BatchID != "" {
-					batchID = pw.BatchID
-				}
-				if pw.BatchSize > 0 {
-					batchSize = pw.BatchSize
-				}
-				batchIdx = pw.BatchIndex
-				if !pw.FallbackAt.IsZero() {
-					fallbackAt = pw.FallbackAt
-				}
-				lastReason = pw.LastReason
+				ver, batchID, batchSize, batchIdx, fallbackAt, lastReason = placementrank.ResolvePendingBatchMetadata(item.planID, q.NextAt, pw.Version, pw.BatchID, pw.BatchSize, pw.BatchIndex, pw.FallbackAt, pw.LastReason, true)
+			} else {
+				ver, batchID, batchSize, batchIdx, fallbackAt, lastReason = placementrank.ResolvePendingBatchMetadata(item.planID, q.NextAt, 0, "", 0, 0, time.Time{}, "", false)
 			}
-			var constraints *assistantwire.PlacementConstraints
-			if item.pt.PlacementConstraints != nil {
-				cp := *item.pt.PlacementConstraints
-				cp.Capabilities = slices.Clone(cp.Capabilities)
-				cp.CandidateMachines = slices.Clone(cp.CandidateMachines)
-				cp.RequiredCLIs = slices.Clone(cp.RequiredCLIs)
-				constraints = &cp
-			}
+			constraints := placementrank.CloneConstraints(item.pt.PlacementConstraints)
 			tasks = append(tasks, assistantwire.PlacementPendingTask{
 				PlanID:               assistantwire.PlanID(item.planID),
 				TodoID:               wireids.TodoID(item.pt.TodoID),

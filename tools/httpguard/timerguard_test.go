@@ -1190,6 +1190,468 @@ func f(n int, ch chan struct{}, cond bool) {
 	}
 }
 
+// TestTimerGuardVarAliasPreservesHostSentinel ensures a var declaration alias
+// (var h = original) copies the tracked host slots and alias group, so a later
+// field write is visible to the original and returning it transfers ownership.
+func TestTimerGuardVarAliasPreservesHostSentinel(t *testing.T) {
+	src := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() *H {
+	original := &H{}
+	var h = original
+	h.timer = time.NewTimer(time.Second)
+	return original
+}
+`
+	if findings := timerGuardScan(t, src); len(findings) != 0 {
+		t.Fatalf("var alias field write must escape through the original: %v", findings)
+	}
+
+	// A fresh composite in a var declaration remains a tracked local host.
+	tracked := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() {
+	var h = &H{}
+	h.timer = time.NewTimer(time.Second)
+}
+`
+	if findings := timerGuardScan(t, tracked); timerGuardCountKind(findings, TimerGuardKindTimerUnstopped) != 1 {
+		t.Fatalf("var composite host field timer must be reported when it does not escape: %v", findings)
+	}
+}
+
+// TestTimerGuardPointerAliasGroupSync ensures pointer aliases share host slot
+// state in both directions: a write through one alias is visible to the other,
+// and escaping either alias covers the current shared timers; overwriting a
+// slot through one alias detaches that timer for the whole group.
+func TestTimerGuardPointerAliasGroupSync(t *testing.T) {
+	writeAliasReturnOriginal := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() *H {
+	original := &H{}
+	h := original
+	h.timer = time.NewTimer(time.Second)
+	return original
+}
+`
+	if findings := timerGuardScan(t, writeAliasReturnOriginal); len(findings) != 0 {
+		t.Fatalf("write through alias must be visible when returning the original: %v", findings)
+	}
+
+	writeOriginalReturnAlias := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() *H {
+	original := &H{}
+	h := original
+	original.timer = time.NewTimer(time.Second)
+	return h
+}
+`
+	if findings := timerGuardScan(t, writeOriginalReturnAlias); len(findings) != 0 {
+		t.Fatalf("write through original must be visible when returning the alias: %v", findings)
+	}
+
+	overwriteDetaches := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() *H {
+	original := &H{timer: time.NewTimer(time.Second)}
+	h := original
+	h.timer = nil
+	return original
+}
+`
+	findings := timerGuardScan(t, overwriteDetaches)
+	if len(findings) != 1 {
+		t.Fatalf("overwritten timer must be detached from the shared host and reported, got %v", findings)
+	}
+}
+
+// TestTimerGuardBranchAliasGroupIsolation ensures a branch-local alias added
+// to a host group is removed when the mutually exclusive branch is analyzed,
+// so the other branch's escape cannot see a timer leaked in the first branch.
+func TestTimerGuardBranchAliasGroupIsolation(t *testing.T) {
+	leak := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f(cond bool) *H {
+	original := &H{}
+	if cond {
+		h := original
+		h.timer = time.NewTimer(time.Second)
+		return nil
+	} else {
+		return original
+	}
+}
+`
+	findings := timerGuardScan(t, leak)
+	if len(findings) != 1 {
+		t.Fatalf("the then-branch timer must not be escaped through the else-branch alias: %v", findings)
+	}
+
+	safe := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f(cond bool) *H {
+	original := &H{}
+	if cond {
+		h := original
+		h.timer = time.NewTimer(time.Second)
+		return h
+	} else {
+		return original
+	}
+}
+`
+	if findings := timerGuardScan(t, safe); len(findings) != 0 {
+		t.Fatalf("both branches escape their own host, so no finding: %v", findings)
+	}
+}
+
+// TestTimerGuardValueCopyDoesNotShareGroup ensures a bare value struct/array
+// copy owns an independent slot map; only pointer/slice/map hosts share groups.
+func TestTimerGuardValueCopyDoesNotShareGroup(t *testing.T) {
+	src := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() H {
+	original := H{}
+	h := original
+	h.timer = time.NewTimer(time.Second)
+	return original
+}
+`
+	findings := timerGuardScan(t, src)
+	if len(findings) != 1 {
+		t.Fatalf("a value-copy field write must not escape through the original value: %v", findings)
+	}
+}
+
+// TestTimerGuardGroupStatePropagation ensures a stop/escape state held by any
+// group member applies to timers newly written into the shared host.
+func TestTimerGuardGroupStatePropagation(t *testing.T) {
+	escaped := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func sink(*H) {}
+func f() {
+	original := &H{}
+	h := original
+	sink(original)
+	h.timer = time.NewTimer(time.Second)
+}
+`
+	if findings := timerGuardScan(t, escaped); len(findings) != 0 {
+		t.Fatalf("a timer written after the host escaped must be covered: %v", findings)
+	}
+
+	stopped := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() {
+	original := &H{}
+	h := original
+	h.Stop()
+	h.timer = time.NewTimer(time.Second)
+}
+`
+	if findings := timerGuardScan(t, stopped); len(findings) != 0 {
+		t.Fatalf("a timer written after the shared host was stopped must be covered: %v", findings)
+	}
+}
+
+// TestTimerGuardMergeGroupConsistency ensures an old alias group is retained
+// after merge only when every covered branch keeps the same group. A branch
+// that reassigns the host to a different group must not let returning the old
+// alias scan the other branch's newly created host timers.
+func TestTimerGuardMergeGroupConsistency(t *testing.T) {
+	inconsistent := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f(cond bool) *H {
+	original := &H{}
+	h := original
+	if cond {
+		h.timer = time.NewTimer(time.Second)
+	} else {
+		h = &H{}
+		h.timer = time.NewTimer(time.Second)
+	}
+	return original
+}
+`
+	findings := timerGuardScan(t, inconsistent)
+	if len(findings) != 1 {
+		t.Fatalf("the other branch's new-host timer must not escape via the old alias: %v", findings)
+	}
+
+	consistent := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f(cond bool) *H {
+	original := &H{}
+	h := original
+	if cond {
+		h.timer = time.NewTimer(time.Second)
+	} else {
+		h.timer = time.NewTimer(time.Second)
+	}
+	return original
+}
+`
+	if findings := timerGuardScan(t, consistent); len(findings) != 0 {
+		t.Fatalf("same group on every branch should remain shared and escape via original: %v", findings)
+	}
+}
+
+// TestTimerGuardReferenceHostTypeDetection covers parenthesized address-of
+// composites and named slice/map/pointer types, ensuring only reference hosts
+// share an alias group while value structs/arrays do not.
+func TestTimerGuardReferenceHostTypeDetection(t *testing.T) {
+	shared := []struct {
+		name string
+		src  string
+		want int
+	}{
+		{
+			name: "parenthesized pointer composite",
+			src: `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() *H {
+	original := (&H{})
+	h := original
+	h.timer = time.NewTimer(time.Second)
+	return original
+}
+`,
+		},
+		{
+			name: "parenthesized pointer stays tracked without return",
+			src: `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() {
+	original := (&H{})
+	h := original
+	h.timer = time.NewTimer(time.Second)
+	_ = original
+}
+`,
+			want: 1,
+		},
+		{
+			name: "named slice",
+			src: `package p
+import "time"
+type T []*time.Timer
+func f() []*time.Timer {
+	original := T{}
+	h := original
+	h[0] = time.NewTimer(time.Second)
+	return original
+}
+`,
+		},
+		{
+			name: "named map",
+			src: `package p
+import "time"
+type M map[string]*time.Timer
+func f() map[string]*time.Timer {
+	original := M{}
+	h := original
+	h["k"] = time.NewTimer(time.Second)
+	return original
+}
+`,
+		},
+		{
+			name: "named slice alias chain",
+			src: `package p
+import "time"
+type T = []*time.Timer
+type A T
+func f() []*time.Timer {
+	original := A{}
+	h := original
+	h[0] = time.NewTimer(time.Second)
+	return original
+}
+`,
+		},
+	}
+	for _, tc := range shared {
+		t.Run("shared/"+tc.name, func(t *testing.T) {
+			findings := timerGuardScan(t, tc.src)
+			if len(findings) != tc.want {
+				t.Fatalf("want %d finding(s), got %d: %v", tc.want, len(findings), findings)
+			}
+		})
+	}
+
+	value := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "parenthesized value struct",
+			src: `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() H {
+	original := (H{})
+	h := original
+	h.timer = time.NewTimer(time.Second)
+	return original
+}
+`,
+		},
+		{
+			name: "named struct value",
+			src: `package p
+import "time"
+type S struct{ timer *time.Timer }
+func f() S {
+	original := S{}
+	h := original
+	h.timer = time.NewTimer(time.Second)
+	return original
+}
+`,
+		},
+	}
+	for _, tc := range value {
+		t.Run("value/"+tc.name, func(t *testing.T) {
+			findings := timerGuardScan(t, tc.src)
+			if len(findings) != 1 {
+				t.Fatalf("value-copy field write must not escape through original: %v", findings)
+			}
+		})
+	}
+}
+
+// TestTimerGuardLocalTypeShadowAndDeref covers lexical type shadowing and
+// dereferenced composite literals.
+func TestTimerGuardLocalTypeShadowAndDeref(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want int
+	}{
+		{
+			name: "local struct shadows package slice",
+			src: `package p
+import "time"
+type T []*time.Timer
+func f() T {
+	type T struct{ timer *time.Timer }
+	original := T{}
+	h := original
+	h.timer = time.NewTimer(time.Second)
+	return original
+}
+`,
+			want: 1,
+		},
+		{
+			name: "dereferenced struct copy is tracked but does not escape",
+			src: `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() {
+	original := *(&H{})
+	h := original
+	h.timer = time.NewTimer(time.Second)
+	_ = original
+}
+`,
+			want: 1,
+		},
+		{
+			name: "dereferenced named slice stays a shared reference host",
+			src: `package p
+import "time"
+type MySlice []*time.Timer
+func f() []*time.Timer {
+	original := *(&MySlice{})
+	h := original
+	h[0] = time.NewTimer(time.Second)
+	return original
+}
+`,
+			want: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			findings := timerGuardScan(t, tc.src)
+			if len(findings) != tc.want {
+				t.Fatalf("want %d finding(s), got %d: %v", tc.want, len(findings), findings)
+			}
+		})
+	}
+}
+
+// TestTimerGuardLocalTypeChainResolvedAtDeclarationSite ensures a local alias
+// chain (type A H) keeps the H visible when A was declared, so a later or inner
+// same-named local type cannot retroactively change A's underlying kind.
+func TestTimerGuardLocalTypeChainResolvedAtDeclarationSite(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want int
+	}{
+		{
+			name: "outer alias meets inner shadowed type",
+			src: `package p
+import "time"
+type H []*time.Timer
+func f() []*time.Timer {
+	type A H
+	{
+		type H struct{ timer *time.Timer }
+		original := A{}
+		h := original
+		h[0] = time.NewTimer(time.Second)
+		return original
+	}
+}
+`,
+			want: 0,
+		},
+		{
+			name: "same-block alias declared before shadowing type",
+			src: `package p
+import "time"
+type H []*time.Timer
+func f() []*time.Timer {
+	type A H
+	type H struct{ timer *time.Timer }
+	original := A{}
+	h := original
+	h[0] = time.NewTimer(time.Second)
+	return original
+}
+`,
+			want: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			findings := timerGuardScan(t, tc.src)
+			if len(findings) != tc.want {
+				t.Fatalf("want %d finding(s), got %d: %v", tc.want, len(findings), findings)
+			}
+		})
+	}
+}
+
 // TestExtensionsNoNewTimerLeaks scans the real extensions/ tree and enforces
 // the shrink-only timer_leak_baseline.json. Set UPDATE_TIMERGUARD_BASELINE=1 to
 // regenerate it; new files and raised counts are refused.

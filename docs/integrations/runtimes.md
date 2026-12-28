@@ -515,8 +515,8 @@ To avoid going to the computer and clicking every time, the plugin is split into
   `integrations/` would fall back that way. The package hash is computed over the packed files, which is what a loader hashes after unpacking. A runtime started straight from an
   `integrations/` checkout hashes its own files, so node offers it its own package once ("Which wins" below).
   The TypeScript of the Claude Code plugin (`Assets`) loses only its comments (#43046, `server/internal/runtimepkg/tscomments.go`): nothing there parses types, so its spaces and
-  line breaks stay and every other token stays on its line. A file is packed as it is when it does not lex, or when it has a `/` that only a parser could read (a division or the start of a
-  regular expression, as in `a! / b`); `TestAssetsStripCleanly` fails then. The plugin's `version` does not change for
+  line breaks stay and every other token stays on its line. A file is packed as it is when it does not lex, when a line in it does not end in a line feed alone, or when it has a `/` that only a parser
+  could read (a division or the start of a regular expression, as in `a! / b`); `TestAssetsStripCleanly` fails then. The plugin's `version` does not change for
   this: node writes the files of the same version over the old ones.
 - **A stack trace of a packed script** names lines that `integrations/` does not have. Token for token the two files are the same, so the place can be found again. From `server/`, with the
   package's hash (it is in the path of the file, `runtime-packages/<package>/<hash>/`, and in hello) and one or more places:
@@ -1143,7 +1143,7 @@ conversation. Any process of the same user can read that agy's environment, as i
 commands inherit the token, and they already get a token for the same language server.
 
 The companion lists every conversation in the assistant's directory, whatever its age or number, and the node bounds
-them as it bounds the assistant's own transcripts (`server/internal/node/agyassistants_bound.go`): an assistant
+them as it bounds the assistant's own transcripts (`server/internal/node/agy_desktop_pids.go`): an assistant
 conversation that is quiet (not working or blocked, not starting, no unseen result, pending interaction, background
 work, queued or undelivered message) and that the manager does not keep (`node.configure keep_sessions`, which takes
 `agy-<uuid>` ids, with logical conversations resolved to their active physical segments by
@@ -1254,6 +1254,40 @@ response, tool result or error has been exported). Any non-empty unrecognized su
 as a sanitized enum token (`agy unrecognized summary status: …`). A failed summary read is logged when it starts or its cause changes,
 with SQLite's result-code text only, and once more when reads recover, with the number of failures. The lines carry no
 session IDs, message text or paths; under `personad node` they appear in the node log after `agy runtime:`.
+
+Antigravity does not correct a status when the process that worked on the conversation is killed, so the companion does
+(`withoutStaleWorking`). The list, a parent's row and an update that waits for idle all read its answer:
+
+- **A turn the companion drives** has the companion and its `agy` on record (`.persona-stale-working`, `p:<pid>:<pid>`).
+  A companion that stops settles what it cut at the last step count, once its `agy` is gone. When it cannot, the record
+  stays, and the next companion settles the turn when both processes are gone, or when the record is older than the
+  computer's or container's start, since process numbers are given out again. A later step makes the row work again.
+- **Any other conversation** (a subagent's, a terminal's) has no owner on record (`src/dead-conversations.ts`). Whoever
+  wrote to it last was there then, so it is dead when every `agy` that lives now, whoever runs it, started more than five
+  seconds later (nearer than that, the clocks of files and processes cannot tell). That takes two looks ten seconds apart
+  with nothing written between them or in the minute before, and nobody taking the conversation up. An older `agy` that
+  still runs, or processes that cannot be read, leave the row as it is. Open files are no evidence: `agy` closes a
+  conversation's database while a command runs. A subagent runs in its parent's `agy`, so with a parent that was cut it is
+  settled once it was quiet for a minute, unless something was written to it since (`settleSubagents`). An `agy` on
+  another computer or in another container that writes to the same data directory is not seen. So a conversation without an
+  owner is judged only when its data is on this system's own disk, links followed (`onOwnDisk`): in a container on its own
+  file system, on a Linux host on one of the file systems that one computer has alone (`LOCAL_DISK`), on a Mac on the disk
+  with the homes. With the data on a network disk, in a volume of a container, or where that cannot be read, one that died goes on showing that it works. A folder of
+  this disk that is lent to a container, or over the network, is not noticed. Subagents of a cut turn are settled on any
+  disk. What runs is read by
+  Persona's node program (`node agy-processes`, `agentexec/agy/agyprocs`), which the companion starts only when a
+  conversation has been at work without a write for a minute, or when a turn is found cut. It asks once a minute at most
+  for each conversation, and for ten minutes not again while the `agy` that runs longest lives. No answer within five
+  seconds counts as not known. After each time without an answer it waits twice as long, up to an hour, since some
+  systems can never tell (`askSparingly`).
+- **A background command that a cut turn waited for** has nobody left to report to. The row then carries a turn error
+  (`foreground_unconfirmed`) that says that the session stopped, and whether the command still runs, is gone, or may still
+  run (`cutCommandText`; the list says it in the reader's language, `fleetview.LocalizeSession`). On Linux it is found by
+  the conversation ID in its environment and its start time; a process that started with it and whose environment cannot
+  be read leaves that open. A service (`IsDaemon`) does not count, and an error of the turn's own stays. A command whose
+  record does not say whether it was one may be what the last turn waited for: the row says so, as open, until it is gone.
+  A task's supervisor gets these words, so that it does not start the command twice. `.persona-cut-turn` tells the next companion
+  that the turn was cut there.
 
 A settled Persona-owned ACP reply writes `.persona-turn-completion` beside the conversation's history-epoch file (mode
 0600). It stores SHA-256 fingerprints of the branch and actual settled reply index: one for the full reply and one for

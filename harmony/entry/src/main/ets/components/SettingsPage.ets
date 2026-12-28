@@ -1,4 +1,11 @@
 import { SelectiveBackgroundUnreadRow } from './PhoneAgentSettingsPage';
+import {
+  finalizeConnectorDetailLoad,
+  findOfficialMarketInstallEntry,
+  hasExtensionManagerFeature,
+  resolveConnectorDetailOutcome,
+  resolveModuleOffConnectorPresentation
+} from '../core/HubModules';
 import { pendingModelNote } from '../core/QueuedModelChange';
 import { DeviceMark } from '../design/DeviceMark';
 import type { MachinePlatform } from '../models/DeviceIdentity';
@@ -191,6 +198,9 @@ export struct SettingsPage {
   @Event onDemo: () => void = () => {};
   @Event onExitDemo: () => void = () => {};
   @Local management: ManagementModel = new ManagementModel();
+  @Local missingConnectorCatalogFor: string = '';
+  @Local missingConnectorReadOnlyNotice: boolean = false;
+  @Local connectorsListLoaded: boolean = false;
   @Local extensionConfigFieldsBindings: BoundRow<ManagementInput>[] = [];
   @Local extensionSecretFieldsBindings: BoundRow<ManagementInput>[] = [];
   @Local authFieldsBindings: BoundRow<ManagementInput>[] = [];
@@ -332,9 +342,16 @@ export struct SettingsPage {
     const sessionTarget = owner.target(target);
     const current = (): boolean => this.mounted && this.active && this.page === page && this.model === owner && revision === this.machineRevision && owner.owns(generation, scope);
     this.management.setAdmission(current);
+    this.missingConnectorCatalogFor = '';
+    this.missingConnectorReadOnlyNotice = false;
+    this.connectorsListLoaded = false;
     const row = new ManagementRow(target.id, target.title, target.detail, target.data());
     if (page === 'channel_detail' && !this.channelAllowed(row.id) ||
         page === 'connector_detail' && !this.connectorAllowed(row.id)) {
+      if (page === 'connector_detail') {
+        await this.loadModuleOffConnectorPage(owner, row.id, current);
+        return;
+      }
       this.management.selectedId = row.id;
       this.management.channelDetail = {};
       this.management.error = '';
@@ -352,16 +369,32 @@ export struct SettingsPage {
       }
     }
     else if (page === 'connector_detail') {
-      this.management.openConnector(row);
-      const norm = row.id.trim().toLowerCase();
-      if (norm === 'mail' || norm.startsWith('mail:')) {
-        void this.loadMailSettings(owner);
-      } else if (['feishu', 'feishu_bot', 'feishu-bot', 'lark_bot', 'larksync'].includes(norm)) {
-        void this.loadFeishuConnectorSettings(owner);
+      const result = finalizeConnectorDetailLoad(
+        this.management.error,
+        () => this.management.openConnector(row),
+        (err: string) => { this.management.error = err; },
+        this.connectorAllowed(row.id),
+        this.management.loading,
+        () => !!this.selectedConnector()
+      );
+      this.connectorsListLoaded = result.loaded;
+      if (result.outcome === 'not_installed' && hasExtensionManagerFeature(owner.features)) {
+        await this.openMissingConnectorCatalogInPlace(owner, row.id, current);
+        return;
+      }
+      if (result.outcome === 'ready') {
+        const norm = row.id.trim().toLowerCase();
+        if (norm === 'mail' || norm.startsWith('mail:')) {
+          void this.loadMailSettings(owner);
+        } else if (['feishu', 'feishu_bot', 'feishu-bot', 'lark_bot', 'larksync'].includes(norm)) {
+          void this.loadFeishuConnectorSettings(owner);
+        }
       }
     }
     else if (page === 'channel_detail') await this.management.openChannel(owner, row);
-    else if (page === 'extension_catalog') await this.management.loadExtensionCatalog(owner);
+    else if (page === 'extension_catalog') {
+      await this.loadCatalogAndAutoPreview(owner, row.detail.trim(), current);
+    }
     if (!current()) return;
     this.purposeIndex = Math.max(0, this.management.catalogPurposes.findIndex((item: Record<string, Object>) => Wire.text(item, 'id') === this.management.selectedId));
     if (['session_permissions', 'session_effort', 'session_model', 'session_speed'].includes(page) && owner.target() !== sessionTarget) return;
@@ -763,6 +796,60 @@ export struct SettingsPage {
     if (row) this.management.setChannelTarget(this.model, id, 'conversation', row.machine, row.session || row.id).then((ok: boolean) => {
       if (ok && this.management.selectedId === id) this.channelTargetDraft = '';
     });
+  }
+  private async loadCatalogAndAutoPreview(owner: ClientModel, targetId: string, current: () => boolean): Promise<void> {
+    await this.management.loadExtensionCatalog(owner, targetId);
+    if (!current() || !targetId) return;
+    const match = findOfficialMarketInstallEntry(
+      this.management.catalogMarkets,
+      this.management.catalogRows.map((item: ManagementRow) => item.raw),
+      targetId
+    );
+    if (!match) return;
+    const matchedRow = this.management.catalogRows.find(
+      (item: ManagementRow) => item.id === match.id && Wire.text(item.raw, 'market') === match.market
+    );
+    if (matchedRow) this.previewCatalogRow(matchedRow);
+  }
+  private async openMissingConnectorCatalogInPlace(owner: ClientModel, extensionId: string, current: () => boolean): Promise<void> {
+    const targetId = extensionId.trim();
+    this.missingConnectorCatalogFor = targetId || 'catalog';
+    await this.management.load('extensions', owner, '');
+    if (!current()) return;
+    await this.loadCatalogAndAutoPreview(owner, targetId, current);
+  }
+  private async loadModuleOffConnectorPage(owner: ClientModel, connectorId: string, current: () => boolean): Promise<void> {
+    this.missingConnectorReadOnlyNotice = true;
+    this.management.selectedId = connectorId;
+    this.management.channelDetail = {};
+    this.management.error = '';
+    this.management.loading = false;
+    if (!hasExtensionManagerFeature(owner.features)) return;
+    const targetId = connectorId.trim();
+    if (!targetId) return;
+    await this.management.load('extensions', owner, '');
+    if (!current()) return;
+    const catalogLoaded = this.management.error.trim().length === 0
+      ? await this.management.loadExtensionCatalog(owner, targetId)
+      : false;
+    if (!current()) return;
+    const decision = resolveModuleOffConnectorPresentation({
+      features: owner.features,
+      catalogLoaded,
+      markets: this.management.catalogMarkets,
+      extensions: this.management.catalogRows.map((item: ManagementRow) => item.raw),
+      extensionId: targetId
+    });
+    if (decision.showInstallCatalog && decision.match) {
+      this.missingConnectorReadOnlyNotice = decision.showNotice;
+      this.missingConnectorCatalogFor = decision.match.id;
+    } else {
+      this.missingConnectorReadOnlyNotice = decision.showNotice;
+      this.missingConnectorCatalogFor = '';
+      this.management.selectedId = connectorId;
+      this.management.error = '';
+      this.management.loading = false;
+    }
   }
   private async openCatalog(): Promise<void> {
     this.openDetail('extension_catalog');
@@ -2386,6 +2473,15 @@ export struct SettingsPage {
 
   @Builder extensionCatalogPage() {
     List() {
+      if (this.page === 'connector_detail' && this.missingConnectorReadOnlyNotice) {
+        ListItem() {
+          Text(tr('read_only'))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor($r('sys.color.font_secondary')).padding(Tokens.inset)
+        }
+      }
       ListItem() {
         Row() {
           TextInput({ text: this.management.catalogQuery, placeholder: tr('search') })
@@ -3377,13 +3473,34 @@ export struct SettingsPage {
   }
   @Builder connectorDetailPage() {
     List() {
-      if (!this.connectorAllowed(this.management.selectedId)) {
+      if (this.missingConnectorReadOnlyNotice || !this.connectorAllowed(this.management.selectedId)) {
         ListItem() {
           Text(tr('read_only'))
             .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor($r('sys.color.font_secondary')).padding(Tokens.inset)
+        }
+      } else if (resolveConnectorDetailOutcome({
+        allowed: true,
+        loading: this.management.loading,
+        error: this.management.error,
+        loaded: this.connectorsListLoaded,
+        found: !!this.selectedConnector()
+      }) === 'not_installed') {
+        ListItem() {
+          Column({ space: Tokens.spaceM }) {
+            Text(tr('connector_not_installed_hint'))
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor($r('sys.color.font_secondary'))
+              .width('100%')
+              .id('connector.missing.hint')
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+          .padding(Tokens.inset)
         }
       } else {
       if (Wire.text(this.selectedConnector()?.raw || {}, 'status')) ListItem() {
@@ -5195,7 +5312,7 @@ export struct SettingsPage {
       else if (this.page === 'schedules') this.schedulesPage()
       else if (this.page === 'triage') this.triagePage()
       else if (this.page === 'extension_detail') this.extensionDetailPage()
-      else if (this.page === 'connector_detail') this.connectorDetailPage()
+      else if (this.page === 'connector_detail') { if (this.missingConnectorCatalogFor) this.extensionCatalogPage(); else this.connectorDetailPage(); }
       else if (this.page === 'channel_detail') this.channelDetailPage()
       else if (this.page === 'extension_catalog') this.extensionCatalogPage()
       else if (this.page === 'extensions' || this.page === 'connectors') this.extensionConnectorPage(this.page)

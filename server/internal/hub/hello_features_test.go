@@ -67,8 +67,8 @@ func TestHealthAnswersWhileTheDatabaseHangs(t *testing.T) {
 	ask()
 	store.settings.mu.Lock() // no setting is read while it is held
 	defer store.settings.mu.Unlock()
-	h.upd.mu.Lock()
-	defer h.upd.mu.Unlock()
+	h.upd.Mu.Lock()
+	defer h.upd.Mu.Unlock()
 	h.ownersChanged()
 	time.AfterFunc(time.Second, func() { answer <- "nothing within a second" })
 	go ask()
@@ -77,32 +77,34 @@ func TestHealthAnswersWhileTheDatabaseHangs(t *testing.T) {
 }
 
 func TestSidebarVisibilityFollowsDefaultManagerCapability(t *testing.T) {
-	const feature = "navigation_sidebar_visibility_v1"
-	hub := newTestHub(t)
-	hub.keepExtReport("extension", &extwire.Report{Features: []string{feature}})
-	primary := &busConn{presence: busPresence{ID: assistantwire.AssistantID, Features: []string{feature}}}
-	hub.bus.current = map[string]*busConn{
-		assistantwire.AssistantID: primary,
-		"other":                   {presence: busPresence{ID: "other", Capabilities: []string{feature}}},
-	}
-	if slices.Contains(hub.hello().Features, feature) {
-		t.Fatal("a report, unnegotiated feature or non-default Manager enabled sidebar edits")
-	}
-	primary.presence.Capabilities = []string{feature}
-	if !slices.Contains(hub.hello().Features, feature) {
-		t.Fatal("the default Manager's sidebar capability is missing from hello")
-	}
-	primary.presence.Capabilities = nil
-	if slices.Contains(hub.hello().Features, feature) {
-		t.Fatal("a Manager downgrade retained sidebar edits")
+	for _, feature := range []string{"navigation_sidebar_visibility_v1", "navigation_sidebar_visibility_v2"} {
+		hub := newTestHub(t)
+		hub.keepExtReport("extension", &extwire.Report{Features: []string{feature}})
+		primary := &busConn{presence: busPresence{ID: assistantwire.AssistantID, Features: []string{feature}}}
+		hub.bus.current = map[string]*busConn{
+			assistantwire.AssistantID: primary,
+			"other":                   {presence: busPresence{ID: "other", Capabilities: []string{feature}}},
+		}
+		if slices.Contains(hub.hello().Features, feature) {
+			t.Fatalf("a report, unnegotiated feature or non-default Manager enabled %s", feature)
+		}
+		primary.presence.Capabilities = []string{feature}
+		if !slices.Contains(hub.hello().Features, feature) {
+			t.Fatalf("the default Manager's %s capability is missing from hello", feature)
+		}
+		primary.presence.Capabilities = nil
+		if slices.Contains(hub.hello().Features, feature) {
+			t.Fatalf("a Manager downgrade retained %s", feature)
+		}
 	}
 }
 
 func TestSidebarVisibilityManagerRelay(t *testing.T) {
 	hub := newTestHub(t)
 	connectAssistant(t, hub, &platformtest.MemStore{})
-	if !slices.Contains(hub.hello().Features, "navigation_sidebar_visibility_v1") {
-		t.Fatal("the connected Manager did not offer sidebar edits")
+	if !slices.Contains(hub.hello().Features, "navigation_sidebar_visibility_v1") ||
+		!slices.Contains(hub.hello().Features, "navigation_sidebar_visibility_v2") {
+		t.Fatal("the connected Manager did not offer sidebar visibility v1 & v2")
 	}
 	mux := hub.routes()
 	const path = "/api/v1/navigation"
@@ -114,6 +116,22 @@ func TestSidebarVisibilityManagerRelay(t *testing.T) {
 		code, out := call(t, mux, step.method, path, hub.cfg.Token, step.body)
 		if keys, _ := out["sidebar_omitted"].([]any); code != http.StatusOK || len(keys) != 1 || keys[0] != "inbox" {
 			t.Fatalf("relayed %s: %d %v", step.method, code, out)
+		}
+	}
+	// Settings is on by default (#45073), so turning it off is the choice that must survive the relay.
+	for _, step := range []struct {
+		method, body string
+		shown        bool
+	}{
+		{"PATCH", `{"op":"disable_page","page":"settings"}`, false},
+		{"GET", "", false},
+		{"PATCH", `{"op":"enable_page","page":"settings"}`, true},
+		{"GET", "", true},
+	} {
+		code, out := call(t, mux, step.method, path, hub.cfg.Token, step.body)
+		keys, _ := out["sidebar_enabled"].([]any)
+		if code != http.StatusOK || !slices.Contains(keys, any("home")) || slices.Contains(keys, any("settings")) != step.shown {
+			t.Fatalf("relayed %s %s: %d %v", step.method, step.body, code, out)
 		}
 	}
 }

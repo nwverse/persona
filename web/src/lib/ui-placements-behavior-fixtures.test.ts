@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { normalizeComposerSlot, resolveComposerLayout, type ComposerEntry } from "../views/chat/composer-layout/resolve";
+import { COMPOSER_VOICE_CALL, normalizeComposerSlot, resolveComposerLayout, type ComposerEntry } from "../views/chat/composer-layout/resolve";
+import {
+  COMPOSER_QUOTA_RING,
+  projectComposerQuotaRing,
+} from "../views/chat/composer-quota-ring-placements";
 import {
   CONVERSATION_HEADER_REGION, isHeaderPlacementID, projectConversationHeaderPlacements, resolveConversationHeaderPlacements,
 } from "../views/chat/conversation-header-placements";
@@ -9,7 +13,7 @@ import {
   NAV_FULLSCREEN, NAV_OPEN_SPLIT, NAV_SEARCH_CHATS, NAV_SIDEBAR_SPACES, NAV_SIDEBAR_USAGE, NAV_THEME,
   projectSidebarFooter, projectSidebarHeader, SIDEBAR_FOOTER_REGION, SIDEBAR_HEADER_REGION,
 } from "../views/sidebar-placements";
-import { arrangeSections, readPrefs, readSidebarOmitted, type SidebarPrefs } from "./sidebar-pages";
+import { arrangeSections, readPrefs, readSidebarEnabled, readSidebarOmitted, type SidebarPrefs } from "./sidebar-pages";
 import type { PublicPlacements } from "./ui-placements-client";
 import { effectiveUIPlacements } from "./ui-placements-effective";
 import { projectUIPlacements, type UIPlacementFormFactor } from "./ui-placements-projection";
@@ -47,14 +51,53 @@ const fixture: {
     previous: UIPlacementBucket; override: UIPlacementBucket; addition: UIPlacementBucket;
     expected: { pinned: string[]; old_hub_pinned: string[]; more: string[]; hidden: string[] };
   };
-  sidebar: { expected: { pages: SidebarPrefs; sidebar_omitted: string[] }; protected: string; shown: string[]; more: string[] };
+  sidebar: {
+    expected: { pages: SidebarPrefs; sidebar_omitted: string[]; sidebar_enabled?: string[] };
+    settings_omittable?: boolean;
+    shown: string[];
+    more: string[];
+  };
 } = JSON.parse(readFileSync(new URL("../../../spec/fixtures/ui-placements/behavior.json", import.meta.url), "utf8"));
+
+const defaultHiddenFixture: {
+  version: number;
+  capability: string;
+  cases: {
+    name: string;
+    description: string;
+    source: string;
+    input: {
+      catalog: { k: string; group?: { id: string; title: string } }[];
+      record: { pages?: SidebarPrefs; sidebar_omitted?: string[]; sidebar_enabled?: string[] };
+    };
+    expected: { shown: string[]; more: string[]; visible_keys: string[] };
+  }[];
+} = JSON.parse(readFileSync(new URL("../../../spec/fixtures/navigation/sidebar-default-hidden.json", import.meta.url), "utf8"));
 
 const globalScope = uIPlacementScope("global");
 const actions = uIPlacementRegionID("core/composer.actions");
 const status = uIPlacementRegionID("core/composer.status-bar");
 const webEntry = (id: UIPlacementID): UIPlacementEntry => ({ id, binding: { hosts: ["web"] }, visibility: "pinned" });
 const webCatalog = fixture.web.choices.map(({ id }) => webEntry(id));
+// The fixture lists every dock and form of the first Web catalog. What Web releases of them since the Standard template
+// (#44011) is here: the branch after the permission, the context ring by the model, no source and no quota.
+const releasedVariant = (id: string, variants: readonly UIPlacementEntryVariantID[]) =>
+  id === "core/message.turn-usage" ? variants.at(-1) : variants[0];
+const inputRow: Record<string, { left: string[]; right: string[] }> = {
+  neither: {
+    left: ["core/composer.open-attachments", "core/composer.permission-mode", "core/composer.status-workspace"],
+    right: ["core/composer.model", "core/composer.context-meter", "module/voice/dictation"],
+  },
+  actions: {
+    left: ["core/composer.open-attachments", "core/composer.permission-mode", "core/composer.status-workspace"],
+    right: ["core/composer.context-meter", "core/composer.model", "module/voice/dictation"],
+  },
+};
+inputRow.status = inputRow.neither!;
+inputRow.both = {
+  left: ["core/composer.open-attachments", "core/composer.status-workspace", "core/composer.permission-mode"],
+  right: inputRow.actions!.right,
+};
 const ids = (entries: readonly ComposerEntry[]) => entries.map(({ id }) => id);
 
 function snapshot(baseline: UIPlacementBucket[], overrides: UIPlacementBucket[] = []): PublicPlacements {
@@ -86,10 +129,10 @@ describe.each(fixture.web.scopes)("%s Web entry presentation", (scope) => {
       for (const variant of [...variants, undefined]) {
         const edit = variant === undefined ? { id, visibility } : { id, visibility, variant };
         const source = snapshot(baseline, [{ scope, region_id, entries: [edit] }]);
-        source.recommendation.baseline = [...baseline, { scope, region_id, entries: [{ id, variant: variants[0] }] }];
+        source.recommendation.baseline = [...baseline, { scope, region_id, entries: [{ id, variant: releasedVariant(id, variants) }] }];
         source.recommendation.entry_choices = [{ ...choice, scope }];
         const saved = negotiated(source, scope, [{ ...webEntry(id), ...edit }], region_id);
-        const expected = variant ?? variants[0];
+        const expected = variant ?? releasedVariant(id, variants);
         if (region_id === MESSAGE_FOOTER_REGION) {
           const footer = resolveMessageFooterPlacements(saved, factor);
           expect(footer.turnUsageVariant).toBe(expected);
@@ -116,6 +159,20 @@ describe.each(fixture.web.scopes)("%s Web entry presentation", (scope) => {
           expect(projectSidebarFooter(saved, factor)).toMatchObject({ spacesVariant: expected, showSpaces: visibility === "pinned" });
         } else if (region_id === SIDEBAR_FOOTER_REGION && id === NAV_SIDEBAR_USAGE) {
           expect(projectSidebarFooter(saved, factor)).toMatchObject({ usageVariant: expected, showUsage: visibility === "pinned" });
+        } else if (region_id === uIPlacementRegionID("core/composer.trailing-actions")) {
+          if (id === COMPOSER_QUOTA_RING) {
+            expect(projectComposerQuotaRing(saved, factor).showRing).toBe(visibility !== "hidden");
+          } else {
+            const plan = resolveComposerLayout(saved, factor);
+            expect(plan.visibility[id as ComposerEntry["id"]]).toBe(visibility);
+            if (visibility === "pinned") {
+              expect(plan.inComposerRight.some((entry) => entry.id === id)).toBe(true);
+              expect(plan.hidden.some((entry) => entry.id === id)).toBe(false);
+            } else {
+              expect(plan.inComposerRight.some((entry) => entry.id === id)).toBe(false);
+              expect(plan.hidden.some((entry) => entry.id === id)).toBe(true);
+            }
+          }
         } else {
           throw new Error(`No Web projection for ${region_id}: ${id}`);
         }
@@ -165,13 +222,23 @@ describe.each(fixture.web.scopes)("%s Composer behavior", (scope) => {
       const original = resolveComposerLayout(legacy, factor, scene);
       expect(resolveComposerLayout(before, factor, scene)).toEqual(original);
       const saved = resolveComposerLayout(after, factor, scene);
-      // The dock inventory includes the hidden tail. It must not shift any visible controls.
-      expect(ids(saved.inComposer)).toEqual(sample.inComposer.filter((id) => !fixture.web.hidden.includes(id)));
-      expect(ids(saved.bottomBar)).toEqual(scene === "agent" ? sample.bottomBar : ["core/composer.status-source", fixture.edit.id]);
+      const row = inputRow[sample.name]!;
+      const inScene = (id: string) => scene === "agent" || id !== "core/composer.status-workspace";
+      expect(ids(saved.inComposerLeft)).toEqual(row.left.filter(inScene));
+      expect(ids(saved.inComposerRight).filter((id) => id !== COMPOSER_VOICE_CALL)).toEqual(row.right);
+      const statusChosen = sample.baseline.some((bucket) => bucket.region_id === status);
+      expect(ids(saved.bottomBar)).toEqual(!statusChosen ? [] : scene === "agent"
+        ? ["core/composer.status-quota", "core/composer.status-source"] : ["core/composer.status-source"]);
       expect(ids(saved.overflow)).toEqual(fixture.web.overflow);
-      expect(ids(saved.hidden)).toEqual(fixture.web.hidden);
-      expect(ids(original.hidden)).toEqual(fixture.web.hidden);
-      expect(saved.variants).toEqual({ [fixture.edit.id]: fixture.edit.variant });
+      const untouched = scene === "agent" ? ["core/composer.status-source", "core/composer.status-quota"] : ["core/composer.status-source"];
+      const byID = (list: string[]) => [...list].sort();
+      const hidden = byID([...fixture.web.hidden, ...(statusChosen ? [] : untouched)]);
+      expect(byID(ids(saved.hidden))).toEqual(hidden);
+      expect(byID(ids(original.hidden))).toEqual(hidden);
+      expect(saved.variants).toEqual({
+        [fixture.edit.id]: fixture.edit.variant, "core/composer.model": "model",
+        ...(scene === "agent" ? { "core/composer.status-workspace": "branch" } : {}),
+      });
       expect(ids(saved.bottomBar)).toEqual(ids(original.bottomBar));
       expect(saved.inComposer).toEqual(original.inComposer);
     }
@@ -261,14 +328,36 @@ it.each(fixture.mobile.scopes)("projects model variants only in the edited scope
   }
 });
 
-it("keeps omitted pages out of both lists without losing More or Settings after a V1 reorder", () => {
-  const { expected, protected: settings, shown, more } = fixture.sidebar;
+it("keeps omitted pages out of both lists and supports opt-in settings visibility after a V1 reorder", () => {
+  const { expected, settings_omittable: settingsOmittable, shown, more } = fixture.sidebar;
+  expect(settingsOmittable).toBe(true);
   const prefs = readPrefs(expected.pages);
-  const omitted = readSidebarOmitted([...expected.sidebar_omitted, settings]);
+  const omitted = readSidebarOmitted(expected.sidebar_omitted);
+  const enabled = readSidebarEnabled(expected.sidebar_enabled);
   expect([...omitted]).toEqual(expected.sidebar_omitted);
   const pages = prefs.order.map((k) => ({ k }));
-  const plan = arrangeSections(pages, prefs, omitted);
+  const plan = arrangeSections(pages, prefs, omitted, enabled);
   expect(plan.sections.flatMap((section) => section.pages.map((page) => page.k))).toEqual(shown);
   expect(plan.more.map((page) => page.k)).toEqual(more);
   expect(arrangeSections(pages, prefs).keys).toEqual(expected.pages.order);
+
+  // Settings is no longer locked in the sidebar/More list once omitted or not enabled.
+  const omittedWithSettings = readSidebarOmitted([...expected.sidebar_omitted, "settings"]);
+  expect(omittedWithSettings.has("settings")).toBe(true);
+  const planWithoutSettings = arrangeSections(pages, prefs, omittedWithSettings, enabled);
+  expect(planWithoutSettings.more.map((page) => page.k)).not.toContain("settings");
+});
+
+it.each(defaultHiddenFixture.cases)("replays shared default-hidden sidebar fixture: $name", ({ description, source, input, expected }) => {
+  expect(defaultHiddenFixture.version).toBe(1);
+  expect(description.length).toBeGreaterThan(0);
+  expect(source.length).toBeGreaterThan(0);
+  const { catalog, record } = input;
+  const prefs = readPrefs(record.pages);
+  const omitted = readSidebarOmitted(record.sidebar_omitted);
+  const enabled = readSidebarEnabled(record.sidebar_enabled);
+  const plan = arrangeSections(catalog, prefs, omitted, enabled);
+  expect(plan.sections.flatMap((s) => s.pages.map((p) => p.k))).toEqual(expected.shown);
+  expect(plan.more.map((p) => p.k)).toEqual(expected.more);
+  expect(plan.keys).toEqual(expected.visible_keys);
 });

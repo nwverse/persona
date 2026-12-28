@@ -272,6 +272,9 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			if !s.placeTask(ctx, &p.Tasks[i]) {
 				return nil, i18n.Err("assistant-tasks.task_no_machine", i18n.Args{"task": p.Tasks[i].Title, "machine": strconv.Quote(p.Tasks[i].Machine)})
 			}
+			if err := s.checkRolePipelineMachine(ctx, p.Tasks[i], p.Tasks[i].Machine, false, true); err != nil {
+				return nil, planInvalid{fmt.Errorf("task %d: %w", i+1, err)}
+			}
 			needPreResolve := proto.FasterSpeed(strings.TrimSpace(task.Speed)) || strings.TrimSpace(task.Tier) != "" || task.Continues != ""
 			if (needPreResolve || ownerStarts(ctx) || preview.Resolved == nil) && (task.TodoID == "" || !s.taskStartOnWay(task.TodoID)) {
 				resolved, _, _, _, rerr := s.resolvePlanTask(ctx, &preview, launchadapt.DraftFromTaskPlan, s.taskKeep(ctx, &preview))
@@ -837,7 +840,7 @@ func (s *Service) supervisePlanTask(ctx context.Context, id, supervisor string, 
 		}
 		if t.MultiIssueReport {
 			v.Investigation = cmp.Or(v.Investigation, &investigationFindings{})
-			v.Investigation.Required = true
+			v.Investigation.Required, v.Investigation.Items = true, append([]recordedFinding{}, v.Investigation.Items...)
 		}
 		if t.Continues == "" {
 			v.Supervisor, v.DoneWhen, v.ExpectMinutes = supervisor, cleanDoneWhen(t.DoneWhen), t.ExpectMinutes
@@ -1369,7 +1372,13 @@ func (s *Service) activateDeferredTaskStart(ctx context.Context, t *PlanTask, mi
 	if d == nil {
 		return nil
 	}
-	return taskapp.ActivateCompanion(ctx, mid, sid, d.text, d.clientMsgID, d.permissionMode, d.images, t.Readonly, taskStartTimeout, s.call)
+	if err := taskapp.ActivateCompanion(d.carried.dispatch.Bind(ctx), mid, sid, d.text, d.clientMsgID, d.permissionMode, d.images, t.Readonly, taskStartTimeout, s.call); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskStartTimeout)
+	defer cancel()
+	s.noteHandOffMemory(ctx, t.Supervisor, t.TodoID, d.carried)
+	return nil
 }
 
 // deferBlockedTaskStart returns a known-unsent start to a retryable queue.
@@ -2295,7 +2304,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 			return nil, false, err
 		}
 	} else if t.startAttempt == nil || expired {
-		if view, reconciled, rerr := s.reconcileBeforeManualRetry(ctx, p.ID, i, cur, t, m, with); rerr != nil {
+		if view, reconciled, rerr := s.reconcileBeforeManualRetry(ctx, p.ID, i, cur, &t, m, with); rerr != nil {
 			return nil, false, rerr
 		} else if reconciled {
 			return view, false, nil
@@ -2366,11 +2375,11 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	return view, true, nil
 }
 
-// reconcileBeforeManualRetry checks whether a previous timed-out start for cur
-// is still running or already created a live unlinked session in its dedicated
-// workspace, adopting it back onto the original to-do instead of spawning a
-// duplicate concurrent Agent in the same worktree (#21106).
-func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string, index int, cur Todo, t PlanTask, m Device, with retryWith) (json.RawMessage, bool, error) {
+// reconcileBeforeManualRetry checks whether a previous timed-out start for cur is still running or already created a
+// live unlinked session in its dedicated workspace, adopting it back onto the original to-do instead of spawning a
+// duplicate concurrent Agent in the same worktree (#21106). When that start's session is confirmed stopped, it takes
+// the start's op id off t and the retry starts anew.
+func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string, index int, cur Todo, t *PlanTask, m Device, with retryWith) (json.RawMessage, bool, error) {
 	opID := cmp.Or(t.StartOpID, t.HandoffID)
 	unresolved := t.startAttempt == nil && opID != "" && t.Placement != nil && t.Placement.isPending()
 	unresolvedRefusal := func() (json.RawMessage, bool, error) {
@@ -2396,11 +2405,11 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 		err = s.linkTodoAgentMembership(ctx, t.TodoID, m.ID, sid, t.Title, cmp.Or(row.Cwd, t.Cwd), row.Agent, "", source, via,
 			mode, t.run)
 		if err == nil {
-			s.estimateAdmitted(ctx, t, m.ID, sid)
-			s.recordPlannedHandoff(ctx, &t, m.ID, sid, handoffDeliveryAccepted, "")
+			s.estimateAdmitted(ctx, *t, m.ID, sid)
+			s.recordPlannedHandoff(ctx, t, m.ID, sid, handoffDeliveryAccepted, "")
 		} else if mode.replacement.ReleaseFailed() {
 			// The recovered session already owns the task. A release failure must not make it retryable.
-			s.recordPlannedHandoff(ctx, &t, m.ID, sid, handoffDeliveryUnknown, err.Error())
+			s.recordPlannedHandoff(ctx, t, m.ID, sid, handoffDeliveryUnknown, err.Error())
 			return nil, true, err
 		}
 		if err != nil {
@@ -2438,7 +2447,7 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 	}
 
 	if t.startAttempt != nil {
-		row, err := s.expiredStartSession(ctx, t, m)
+		row, err := s.expiredStartSession(ctx, *t, m)
 		if err != nil {
 			return nil, false, err
 		}
@@ -2450,22 +2459,18 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 		}
 	} else if opID != "" {
 		if st, ok := s.queryStartOpStatus(ctx, m.ID, opID); ok {
-			switch st.State {
-			case proto.StartStatusPending:
-				return nil, false, retryRefused{fmt.Errorf("a previous start for this task is still running on %s; wait for it to settle instead of starting a duplicate", m.Name)}
-			case proto.StartStatusStarted:
-				if sid := strings.TrimSpace(st.SessionID.String()); sid != "" {
-					if linked, lok := s.knownTodoSessionIDs(ctx, m.ID); lok {
-						sess, _ := s.session(ctx, m.ID, sid)
-						sess.SessionID = sid
-						if !startfailure.SessionBelongsToOtherTodo(sess, cur.ID, linked) {
-							if with.launcher != "" {
-								return nil, false, retryRefused{fmt.Errorf("a previous start already created session %s on %s; inspect or stop it before starting on %s", sid, m.Name, with.launcher)}
-							}
-							return attachExisting(sess)
-						}
-					}
-				}
+			row, stopped, err := startfailure.UnkeyedStartOutcome(st, cur.ID, m.Name, with.launcher,
+				func() (map[string]bool, bool) { return s.knownTodoSessionIDs(ctx, m.ID) },
+				func(sid string) proto.Session { row, _ := s.session(ctx, m.ID, sid); return row },
+				func(sid string) bool { _, stopped := s.startedSession(ctx, m.ID, sid); return stopped })
+			if err != nil {
+				return nil, false, retryRefused{err}
+			}
+			if row.SessionID != "" {
+				return attachExisting(row)
+			}
+			if stopped { // the node answers this op id with the stopped session again: the new start needs its own
+				t.StartOpID, t.dispatchActionKey, unresolved = "", "", false
 			}
 		}
 	}
@@ -2758,7 +2763,7 @@ func (s *Service) prepareRolePlanStart(ctx context.Context, t *PlanTask, stage a
 	t.Tier, t.Launcher, t.Channel, t.Model, t.Effort, t.Speed = strings.TrimPrefix(string(stage.Role), "@"), "", "", "", "", ""
 	t.callerPick, t.Resolved = nil, nil
 	if stage.ReadOnly {
-		t.Readonly, t.Permission, t.Capability = true, "plan", "readonly"
+		t.Readonly, t.Permission, t.Capability, t.CallerPermission = true, "plan", "readonly", nil
 	}
 	if stage.Worktree && !t.usesPreparedWorkspace() && (t.Workspace == nil || t.Workspace.Mode != workspaceNew) {
 		t.Workspace = &TaskWorkspace{Mode: workspaceNew}

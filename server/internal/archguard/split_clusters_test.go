@@ -203,7 +203,8 @@ var movedClusters = []struct {
 	// Goal-pause coordination (#33849/#33940) extracted from the retained codex_goal_sync.go. W8-2c (#33387) folded
 	// node/goalpause into sessionexec/goalpause; W10-2g moved it to node/sessionexec/goalpause.
 	{"node", "node/sessionexec/goalpause", nil, nil},
-	// The pane bindings (#33387) were a map field of the root's Node; the root keeps the calls, made under its lock.
+	// The pane bindings and the state of a Codex without a known thread (#33387) were map fields of the root's Node; the
+	// root keeps the calls, made under its lock.
 	{"node", "node/sessionexec/panes", nil, nil},
 	// Hub watch stdio-silence / transcript rendering (#30709); stdio_stop.go and node.go stay root.
 	{"node", "node/hubwatch", nil, nil},
@@ -580,6 +581,22 @@ var movedClusters = []struct {
 		"mainExecutionBook", "mainExecutionView", "mainHandoffKey", "mainExecutionKey", "maxFormerMains", "markMainAway",
 		"idleMainRotation", "mainRotationHistory", "rotationAgeReached", "externalMainStart", "externalMainStartKey",
 		"queuedMainVersion", "sameLocation"}},
+	// What may leave a conversation (#43445): the gate that decides it and asks the owner once, and the custody boundary
+	// it asks. info_use.go keeps their one construction and the adapter of the root's providers; the to-dos' answers are
+	// in todo_scope.go and the spaces' in track_registry.go. The rows list the top-level names that left; the methods are
+	// read by TestOutboundRulesStayWithTheirOwners.
+	{"assistant", "assistant/outboundonce", []string{"outbound_confirm", "outbound_gate"}, []string{"outboundNotDone",
+		"ownerConfirmed", "ownerConfirmedKey", "liveAssistant", "privacyDecide", "confirmOutbound", "outboundVerdict"}},
+	{"assistant", "assistant/custody/delegation", []string{"custody_boundary"}, []string{"custodyBoundaryInside"}},
+	// The walk back to a visitor's root and what a row says it came from (#43445): guest.go steps through the root's
+	// records, larkx_dm.go tells what larkx's books keep.
+	{"assistant", "assistant/requestrole", []string{"outward_reader"}, []string{"visitorTree", "cameFrom"}},
+	// The archived conversations (#43445): the book with its lock and loading, its stored row, and archiving, bringing back
+	// and what follows. conversations.go keeps the accessor and one adapter of the root's providers. The row lists the
+	// set's own top-level names that left; the rest were Service methods, which the check does not read:
+	// TestConversationArchiveHasOneOwner holds the row and the commits that archive.
+	{"assistant", "assistant/conversation/archive", nil, []string{"convArchived", "archiveBook", "archivedKey",
+		"errArchiveMain", "errArchiveBackground"}},
 	// The independent session review (#7891, #1808): the book, its two routes, the tick, the reviewer's turn end and
 	// the result card's Send and Dismiss. sessionreview_wire.go (the accessor whose routes service.go binds, the Host,
 	// the two reads of the fleet's book that hold its locks, and the forwarders supervise_autoreview.go,
@@ -1085,7 +1102,7 @@ var movedClusters = []struct {
 	// stays, with the interaction and inbox tools and the root's side of the kb tools (toolKB, the Host adapter and
 	// kbListRank, whose Chinese label the i18n baseline counts there); the kb part left it through kbtools.go, which
 	// the move's preparation split off, so that name, by its full name, is the row's prefix. It lists the set's own
-	// top-level names that left, prefix and outward_reader.go's profileSkip; the rest were Service methods, which the
+	// top-level names that left, prefix and profileSkip (then outward_reader.go's); the rest were Service methods, which the
 	// check does not read.
 	{"assistant", "assistant/kbtools", []string{"kbtools.go"}, []string{"prefix", "profileSkip"}},
 	// The memory ledger's sources (#7891): the owner's answers to question cards written into the ledger as decisions,
@@ -1406,8 +1423,9 @@ var movedClusters = []struct {
 	// Hub Stage 2 U1 (#34788): the self-update service discovery, systemd/launchd and process topology, update
 	// admission/Edge fences, development-backup browse shapes, database generation inspection, standalone upgrade
 	// check, status projection and candidate preflight converged from the eight flat selfupdate_*.go files into the
-	// existing hub/updateprogram application package beside its candidate staging and macOS signing. The root keeps
-	// the *updater/*Hub state, locks, orchestration and HTTP/CLI wiring and thin lowercase adapters/aliases; those
+	// existing hub/updateprogram application package beside its candidate staging and macOS signing. Its
+	// coordinator owns the updates' state, lock and work (#42316). The root keeps the updater that embeds it, the ports it
+	// reaches the Hub through, how this process stops for a controlled update, and thin lowercase adapters/aliases; those
 	// unexported seam names are not exports and so are not listed. With names left nil the automatic exported-name
 	// cross-check locks every updateprogram export from being redeclared as an exported root symbol. The one
 	// coexistence is the public hub.AdmitDirectSwitch CLI entry hubcli calls; it delegates to the package and is
@@ -1767,6 +1785,7 @@ var autoScanNameSkip = map[string]map[string]bool{
 }
 
 func TestMovedClustersStayOut(t *testing.T) {
+	t.Parallel()
 	// Many clusters came from the same large package. Parse its sources once per run.
 	type sourceIndex struct {
 		files    []string

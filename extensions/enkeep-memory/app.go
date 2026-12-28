@@ -257,6 +257,7 @@ type app struct {
 	recallBuildCancel     context.CancelFunc // cancels active background builder on Close
 	recallBuildDone       chan struct{}      // closed when the active background builder exits
 	recallBuildFallback   *store.State       // optional state for publish callers when Live snapshot is absent
+	recallBuildWarmPool   *store.State       // snapshot to warm after recall index/catalog update completes
 	recallBuildReclaimFn  func(phase string) bool
 	recallDerived         atomic.Pointer[recallSnapshotDerived]
 	recallRestoredToolMu  sync.Mutex
@@ -434,6 +435,7 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 		a.hubAPI = h
 		more := sources.With(withConversations, h, loc)
 		more.Logf = withConversations.Logf
+		more.ProvenanceRules = entry.NewSessionProvenanceRulesLoader(dir, more.Logf)
 		src, collect = more, more
 	}
 	// The model route (docs/model-routes.md): each call names its model and falls back by length; its counts are kept
@@ -1370,6 +1372,10 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		cf.ModelLongAbove = cfg.ModelLongAbove
 		cf.ModelTimeout = cfg.ModelTimeout
 		cf.ModelEffort = cfg.ModelEffort
+		cf.Sources = cfg.Sources
+		cf.FastIncludeAgents = cfg.FastIncludeAgents
+		cf.IncludeMachines = cfg.IncludeMachines
+		cf.ExcludeMachines = cfg.ExcludeMachines
 	})
 	if timezoneChanged {
 		a.readLoc.Store(readLoc)
@@ -2198,7 +2204,7 @@ func (a *app) dailyBackoffStatus(now time.Time) string {
 	}
 	var days []string
 	for d, st := range a.dailyBackoff {
-		if now.Before(st.nextTry) {
+		if now.Before(st.nextTry) || st.failures > 0 {
 			days = append(days, d)
 		}
 	}
@@ -2209,7 +2215,11 @@ func (a *app) dailyBackoffStatus(now time.Time) string {
 	parts := make([]string, 0, len(days))
 	for _, d := range days {
 		st := a.dailyBackoff[d]
-		parts = append(parts, fmt.Sprintf("%s (failures=%d, next_try=%s)", d, st.failures, st.nextTry.UTC().Format(time.RFC3339)))
+		if now.Before(st.nextTry) {
+			parts = append(parts, fmt.Sprintf("%s (failures=%d, next_try=%s)", d, st.failures, st.nextTry.UTC().Format(time.RFC3339)))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s (failures=%d, retry_due)", d, st.failures))
+		}
 	}
 	return "Daily failure backoff: " + strings.Join(parts, "; ") + "."
 }

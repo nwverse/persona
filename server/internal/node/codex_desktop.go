@@ -43,10 +43,6 @@ func codexDesktopUnavailable(ctx context.Context) error {
 	return refusal("codex_read_only", i18n.T(i18n.From(ctx), codexDesktopUnavailableKey), nil)
 }
 
-func codexDesktopQueuePausedError(ctx context.Context) error {
-	return refusal("codex_read_only", i18n.T(i18n.From(ctx), codexDesktopQueuePausedKey), nil)
-}
-
 // codexDesktopLoadWait: how long a thread the App has not loaded (one a thread just created, one not opened since the
 // App started) is given to load after the App is asked to open it.
 var codexDesktopLoadWait = 30 * time.Second
@@ -102,6 +98,7 @@ func (n *Node) sendCodexDesktop(ctx context.Context, src codexSource, text strin
 	if err != nil {
 		return refusal("bad_image", err.Error(), nil)
 	}
+	text = n.attachOriginalImageNotes(text, images)
 	clientID, _ := ctx.Value(sendTraceKey{}).(string)
 	if clientID == "" {
 		clientID = newUUID()
