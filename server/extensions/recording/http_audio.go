@@ -30,9 +30,13 @@ const (
 	maxAudioBody    = 10 << 20
 	audioRate       = 16000
 	maxAudioSeconds = 24 * 3600
-	audioSilentMost = 60 * time.Second
 	audioStartWait  = 10 * time.Second
+)
+
+var (
+	audioSilentMost = 60 * time.Second
 	audioPingEvery  = 30 * time.Second
+	audioPingWait   = 10 * time.Second
 )
 
 func (a *recordingAPI) registerAudioRoutes() {
@@ -914,7 +918,7 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 				p.closeNow()
 				return
 			}
-			pingCtx, pingCancel := context.WithTimeout(p.ctx, 10*time.Second)
+			pingCtx, pingCancel := context.WithTimeout(p.ctx, audioPingWait)
 			err := conn.Ping(pingCtx)
 			pingCancel()
 			if err != nil {
