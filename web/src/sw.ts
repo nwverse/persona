@@ -42,11 +42,17 @@ const worker = self as unknown as {
 // for its first messages (lib/first-screen-gate.ts), and the download.
 const LATER_MS = 15_000;
 
+// The page's requests for hashed files while they download (asset below), for keepShell to wait on rather than fetch
+// the same file beside the page (lib/sw-shell.ts pageFirst).
+const downloading = new Map<string, Promise<unknown>>();
+let askedAt = 0;
+const pageRequests = { pending: (url: string) => downloading.get(url), lastAsked: () => askedAt };
+
 // Keeps a fresh shell only after all startup assets it references are cached in ASSET_CACHE.
 async function keepShell(res: Response, patience = 0) {
   const [shells, assets] = await Promise.all([caches.open(SHELL_CACHE), caches.open(ASSET_CACHE)]);
   const later = patience ? laterIn(await res.clone().text()) : [];
-  return keepCompleteShell(res, shells, assets, pageFirst(assets, patience, (u) => fetch(u), later), ASSET_LIMIT, assetsIn);
+  return keepCompleteShell(res, shells, assets, pageFirst(assets, patience, (u) => fetch(u), later, pageRequests), ASSET_LIMIT, assetsIn);
 }
 
 // Give the hub the same response budget as a navigation so a stalled fetch cannot block later messages.
@@ -165,12 +171,21 @@ async function asset(req: Request): Promise<Response> {
   // Never serve cached /assets/ when a custom web_shell response arrives.
   const hit = await cache.match(req, { ignoreVary: true });
   if (hit) return hit;
-  const r = await fetch(req);
-  if (isCacheableAsset(r)) await cache.put(req, r.clone()).then(() => trim(cache)).catch(() => {});
-  else if (r.status === 404) {
-    await caches.open(SHELL_CACHE).then((shells) => dropShellIfMissingAsset(shells, new URL(req.url).pathname, assetsIn)).catch(() => {});
-  }
-  return r;
+  const path = new URL(req.url).pathname;
+  askedAt = Date.now();
+  const got = (async () => {
+    const r = await fetch(req);
+    if (isCacheableAsset(r)) await cache.put(req, r.clone()).then(() => trim(cache)).catch(() => {});
+    else if (r.status === 404) {
+      await caches.open(SHELL_CACHE).then((shells) => dropShellIfMissingAsset(shells, path, assetsIn)).catch(() => {});
+    }
+    return r;
+  })();
+  const settled = got.then(() => {}, () => {}).finally(() => {
+    if (downloading.get(path) === settled) downloading.delete(path);
+  });
+  downloading.set(path, settled);
+  return got;
 }
 
 // The icons and the manifest: the hub's, kept with the shell; the kept copy when the hub can't be reached.
