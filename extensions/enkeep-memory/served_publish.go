@@ -186,7 +186,8 @@ func (a *app) runServedBuild(b *servedBuild) {
 			log.Printf("enkeep-memory: background memory build failed; keeping the published set: %v", err)
 		}
 	}
-	if err == nil && a.isClosed() {
+	closed := a.isClosed()
+	if err == nil && closed {
 		err = errServedStale
 	}
 	notify, reason := false, ""
@@ -203,7 +204,7 @@ func (a *app) runServedBuild(b *servedBuild) {
 			}
 		}
 		p.retryAt, p.retryDelay = time.Time{}, 0
-	} else if !errors.Is(err, errServedStale) && b.version >= p.floor && !a.isClosed() {
+	} else if !errors.Is(err, errServedStale) && b.version >= p.floor && !closed {
 		now := time.Now()
 		if p.retryDelay <= 0 {
 			p.retryDelay = 30 * time.Second

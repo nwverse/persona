@@ -436,6 +436,28 @@ func TestServedPublishDayRolloverAndColdStart(t *testing.T) {
 	}
 }
 
+func TestServedPublishDrainResumeRebuildsPendingWant(t *testing.T) {
+	a, c, _ := newServedPublishApp(t, 5)
+	readServedPage(t, a, memsrc.Params{})
+	a.drain.phase.Store(int32(drainDraining))
+	publishServedState(a, c, servedPublishState(8, "after-drain"))
+	a.pubMu.Lock()
+	pending := a.servedPub.published == nil && a.servedPub.want > 0
+	a.pubMu.Unlock()
+	if !pending {
+		t.Fatal("drain did not retain the pending invalidation version")
+	}
+	a.drain.phase.Store(int32(drainActive))
+	a.resumePublishAfterDrain()
+	a.DrainPublish()
+	a.pubMu.Lock()
+	s, want := a.servedPub.published, a.servedPub.want
+	a.pubMu.Unlock()
+	if s == nil || s.version != want || len(s.st.Entries) != 11 {
+		t.Fatalf("resume did not build pending want: served=%+v want=%d", s, want)
+	}
+}
+
 func TestServedPublishRetriesAfterBuildFailure(t *testing.T) {
 	a, c, _ := newServedPublishApp(t, 4)
 	readServedPage(t, a, memsrc.Params{})
