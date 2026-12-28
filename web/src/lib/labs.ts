@@ -154,7 +154,8 @@ export function useWorkspaceLab(): boolean {
 // shared with the manager's other devices, including the iPhone app (#45454). A manager that predates the shared field
 // omits it, and so does an unset one until someone chooses: this browser's earlier persona.labs.direction_outline still
 // applies then. lib/labs-direction-outline.ts draws the switch.
-export const DIRECTION_OUTLINE_LAB_KEY = uiLabStorageKey("direction_outline");
+// A literal (uiLabStorageKey("direction_outline")), so the first screen keeps no call to build it.
+export const DIRECTION_OUTLINE_LAB_KEY = "persona.labs.direction_outline";
 const directionOutlinePreference = uiLabPreference("direction_outline");
 /** Whether the outline is on: the manager's choice, else this browser's, else off. Unreadable storage reads as unset. */
 export const directionOutlineLab = directionOutlinePreference.read;
