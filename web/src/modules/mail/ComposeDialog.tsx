@@ -2,7 +2,7 @@
 // with Re:, the thread ids and the start of the mail quoted (replyDraft). Sent by the hub (POST /mail/send).
 // "Cancel" drops the mail; closing it any other way (Esc, a click outside, the page under it going away) keeps it for the
 // next "New email" in this page.
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { credentialOwner, errorText, onCredentialChange, subscribeCredentialOwner } from "../../lib/api";
 import type { MailAccount } from "../../lib/inbox";
 import { badAddresses, newDraft, parseAddresses, sendMail, type ComposeDraft } from "./mail";
@@ -35,14 +35,20 @@ export function NewMail(props: Pick<ComposeDialogProps, "accounts" | "onClose">)
 export function ComposeDialog(props: ComposeDialogProps) {
   // Both retained drafts and live form state belong to the credential and manager owner, including an explicitly
   // stamped default manager. Keep the item context unchanged for sends; resolve the default only for draft identity.
+  // A cross-tab or in-tab credential switch retires an open dialog rather than remounting it with the prior owner's
+  // parent-supplied `initial` recipients, quoted body, reply headers, or account id.
+  const { onClose } = props;
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const [openedOwner] = useState(owner);
+  const retired = owner !== openedOwner;
+  const retiredClosedRef = useRef(false);
+  useEffect(() => {
+    if (!retired || retiredClosedRef.current) return;
+    retiredClosedRef.current = true;
+    onClose();
+  }, [retired, onClose]);
   const manager = useItemManager();
-  const previousOwner = useRef(owner);
-  useLayoutEffect(() => {
-    if (previousOwner.current === owner) return;
-    previousOwner.current = owner;
-    if (props.draftKey.startsWith("reply:") || props.draftKey.startsWith("reply-all:")) props.onClose();
-  }, [owner, props.draftKey, props.onClose]);
+  if (retired) return null;
   const key = JSON.stringify([owner, manager || defaultManager(), props.draftKey]);
   return <OwnedComposeDialog key={key} {...props} draftKey={key} owner={owner} manager={manager} />;
 }

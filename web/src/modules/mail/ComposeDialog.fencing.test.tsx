@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import "./test-register";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -22,6 +23,10 @@ vi.mock("../../lib/api", async (orig) => ({
   ...(await orig<typeof import("../../lib/api")>()),
   api: (path: string, init?: unknown) => transport(path, init),
 }));
+vi.mock("../../lib/translate", async (orig) => ({
+  ...(await orig<typeof import("../../lib/translate")>()),
+  useTranslatePrefs: () => ({ enabled: false, target: "zh-Hans" }),
+}));
 vi.mock("../../ui/atoms", async (orig) => ({
   ...(await orig<typeof import("../../ui/atoms")>()),
   toast,
@@ -29,10 +34,13 @@ vi.mock("../../ui/atoms", async (orig) => ({
 
 import { initI18n, t } from "../../i18n";
 import { setToken } from "../../lib/api";
-import { ItemManager, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
+import type { InboxItem } from "../../lib/inbox";
+import { resetMailForTests } from "../../lib/mail";
+import { ItemManager, MANAGER_HEADER, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import { runMbtAsync, type AsyncMbtModel, type Prng } from "../../test/mbt-engine";
 import { ComposeDialog } from "./ComposeDialog";
-import { newDraft, type ComposeDraft } from "./mail";
+import { FullMailBody } from "./FullMailBody";
+import { newDraft, replyDraft, type ComposeDraft, type MailMessage } from "./mail";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -52,13 +60,28 @@ function deferred(): Deferred {
   return { promise, resolve, reject };
 }
 
-const accounts = [{ id: "acc-1", name: "Primary", email: "sender@example.com" }];
+const accounts = [
+  { id: "acc-1", name: "Primary", email: "sender@example.com" },
+  { id: "acc-a", name: "Owner A", email: "owner-a@example.com" },
+  { id: "acc-b", name: "Owner B", email: "owner-b@example.com" },
+];
 
-const makeInitial = (body = ""): ComposeDraft => ({
-  ...newDraft("acc-1"),
+const makeInitial = (body = "", accountID = "acc-1"): ComposeDraft => ({
+  ...newDraft(accountID),
   to: "recipient@example.com",
   subject: "Initial subject",
   body,
+});
+
+const makeMailMessage = (tag: string): MailMessage => ({
+  uid: 1,
+  from: { name: `Sender ${tag}`, email: `sender-${tag}@example.com` },
+  to: [{ email: `owner-${tag}@example.com` }],
+  subject: `Confidential ${tag}`,
+  text: `Private body ${tag}`,
+  message_id: `<msg-${tag}@example.com>`,
+  references: [`<root-${tag}@example.com>`],
+  seen: true,
 });
 
 async function flush(): Promise<void> {
@@ -69,12 +92,28 @@ async function flush(): Promise<void> {
   }
 }
 
+function switchCredentialFromAnotherTab(nextToken: string): void {
+  const prev = localStorage.getItem("persona.token");
+  localStorage.setItem("persona.token", nextToken);
+  localStorage.setItem("jarvis.token", nextToken);
+  window.dispatchEvent(new StorageEvent("storage", {
+    key: "persona.token",
+    oldValue: prev,
+    newValue: nextToken,
+    storageArea: localStorage,
+  }));
+}
+
 let host: HTMLDivElement;
 let root: Root;
 let seq = 0;
 
 const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
 const bodyField = () => dialog()!.querySelector<HTMLTextAreaElement>("textarea")!;
+const field = (name: "from" | "to" | "cc" | "bcc" | "subject" | "body") =>
+  dialog()!.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(
+    `[aria-label="${t(`inbox-composedialog.${name}`)}"]`,
+  )!;
 const button = (label: string) => [...dialog()!.querySelectorAll("button")].find((b) => b.textContent === label)!;
 const sendButton = () => button(t("inbox-composedialog.send"));
 const cancelButton = () => button(t("common.cancel"));
@@ -92,6 +131,7 @@ beforeEach(async () => {
   localStorage.clear();
   resetManagerChoice();
   setRosterDefault("mgr-default");
+  resetMailForTests();
   setToken(`compose-owner-a-${++seq}`);
   transport.mockReset();
   toast.mockClear();
@@ -103,13 +143,97 @@ beforeEach(async () => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  resetMailForTests();
   resetManagerChoice();
 });
 
 describe("ComposeDialog credential owner fencing", () => {
-  it("purges retained drafts and resets live form state when the credential owner changes", async () => {
+  it("closes FullMailBody reply composer and clears hidden reply state on cross-tab credential switch", async () => {
+    const itemId = `mail:shared:cross-tab-${++seq}`;
+    const msgA = makeMailMessage("owner-a");
+    const msgB = makeMailMessage("owner-b");
+    transport.mockImplementation((path, init) => {
+      if (path === "/mail/accounts") return Promise.resolve({ accounts });
+      if (path.startsWith("/mail/messages/")) {
+        const hdrs = new Headers((init as { headers?: HeadersInit } | undefined)?.headers);
+        const mgr = hdrs.get(MANAGER_HEADER) ?? "mgr-a";
+        return Promise.resolve({ message: mgr === "mgr-a" ? msgA : msgB });
+      }
+      if (path === "/mail/send") return Promise.resolve({});
+      throw new Error(`unexpected path: ${path}`);
+    });
+
+    const showMail = async (manager: string, accountId: string) => {
+      await act(async () => {
+        root.render(
+          <ItemManager.Provider value={manager}>
+            <FullMailBody
+              item={{
+                id: itemId,
+                manager,
+                source: "mail",
+                read: true,
+                mail: { account_id: accountId, uids: [1] },
+              } as InboxItem}
+            />
+          </ItemManager.Provider>,
+        );
+      });
+      await flush();
+    };
+
+    // 1. Open Reply under Owner A and verify Owner A's recipients, quoted body, and account are populated.
+    await showMail("mgr-a", "acc-a");
+    const replyBtn = [...document.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === t("inbox-inboxbodies.reply"),
+    )!;
+    expect(replyBtn).toBeDefined();
+    act(() => replyBtn.click());
+    expect(dialog()).not.toBeNull();
+    expect(field("from").value).toBe("acc-a");
+    expect(field("to").value).toContain("sender-owner-a@example.com");
+    expect(field("subject").value).toBe("Re: Confidential owner-a");
+    expect(bodyField().value).toContain("Private body owner-a");
+    typeBody("Owner A private reply draft");
+
+    // 2. Another tab replaces the credential via localStorage + storage event.
+    // FullMailBody must immediately close and clear replying so none of Owner A's recipients, quoted body,
+    // reply headers, or sendable accountID survive into the new session.
+    await act(async () => {
+      switchCredentialFromAnotherTab(`cross-tab-owner-b-${++seq}`);
+    });
+    await flush();
+    expect(dialog()).toBeNull();
+    expect(transport.mock.calls.filter(([p]) => p === "/mail/send")).toHaveLength(0);
+
+    // 3. Hidden reply path: Owner B opens Reply on mgr-a, switches to mgr-b (hiding ComposeDialog),
+    // then another tab switches credentials to Owner C, and Owner C returns to mgr-a.
+    // Owner B's hidden replying state must NOT resurrect under Owner C.
+    await showMail("mgr-a", "acc-b");
+    const replyBtnB = [...document.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === t("inbox-inboxbodies.reply"),
+    )!;
+    act(() => replyBtnB.click());
+    expect(dialog()).not.toBeNull();
+    typeBody("Owner B hidden reply draft");
+
+    await showMail("mgr-b", "acc-b");
+    expect(dialog()).toBeNull();
+
+    await act(async () => {
+      switchCredentialFromAnotherTab(`cross-tab-owner-c-${++seq}`);
+    });
+    await flush();
+
+    await showMail("mgr-a", "acc-b");
+    expect(dialog()).toBeNull();
+    expect(transport.mock.calls.filter(([p]) => p === "/mail/send")).toHaveLength(0);
+  });
+
+  it("purges retained drafts and retires an open ComposeDialog without exposing stale initial across credential switches", async () => {
     const draftKey = `cred-leak-${++seq}`;
     const onClose = vi.fn();
+    const staleReplyInitial = replyDraft("acc-a", makeMailMessage("owner-a"));
     const render = (initial = makeInitial()) =>
       act(() => {
         root.render(
@@ -131,44 +255,73 @@ describe("ComposeDialog credential owner fencing", () => {
     await act(async () => {
       setToken(`compose-owner-b-${++seq}`);
     });
-    render();
-    expect(bodyField().value).toBe("");
-
-    // Edit while open under Owner B, then switch to Owner C without unmounting the parent.
+    onClose.mockClear();
+    render(staleReplyInitial);
+    expect(field("to").value).toContain("sender-owner-a@example.com");
     typeBody("Owner B unsent draft");
+
+    // Cross-tab credential switch while ComposeDialog remains mounted: it must retire (render null) and
+    // call onClose once instead of remounting with the prior owner's stale `initial` recipients/body/accountID.
     await act(async () => {
-      setToken(`compose-owner-c-${++seq}`);
+      switchCredentialFromAnotherTab(`compose-owner-c-${++seq}`);
     });
     await flush();
+    expect(dialog()).toBeNull();
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Unmount and open fresh under Owner C: no leaked draft from Owner B.
+    act(() => root.render(null));
+    onClose.mockClear();
+    render(makeInitial("", "acc-1"));
+    expect(dialog()).not.toBeNull();
     expect(bodyField().value).toBe("");
+
+    // Even before a storage event arrives, clicking Send after another tab wrote a new token must not send.
+    const nextToken = `compose-owner-d-${++seq}`;
+    localStorage.setItem("persona.token", nextToken);
+    localStorage.setItem("jarvis.token", nextToken);
+    await act(async () => {
+      sendButton().click();
+    });
+    await flush();
+    expect(transport).not.toHaveBeenCalled();
+    expect(dialog()).toBeNull();
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("suppresses toast, onClose, error display, and failed draft restore from an in-flight send after credential switch", async () => {
     const draftKey = `cred-inflight-${++seq}`;
     const onClose = vi.fn();
     const sendA = deferred();
-    const sendFailA = deferred();
-    transport.mockReturnValueOnce(sendA.promise).mockReturnValueOnce(sendFailA.promise);
+    const sendFailB = deferred();
+    transport.mockReturnValueOnce(sendA.promise).mockReturnValueOnce(sendFailB.promise);
 
-    const render = () =>
+    const render = (initial = makeInitial()) =>
       act(() => {
         root.render(
           <ItemManager.Provider value="mgr-default">
-            <ComposeDialog draftKey={draftKey} initial={makeInitial()} accounts={accounts} onClose={onClose} />
+            <ComposeDialog draftKey={draftKey} initial={initial} accounts={accounts} onClose={onClose} />
           </ItemManager.Provider>,
         );
       });
 
-    // Scenario 1: Owner A sends, switches to Owner B while in flight, Owner A's send succeeds.
+    // Scenario 1: Owner A sends, another tab switches to Owner B while in flight, Owner A's send succeeds.
     render();
     typeBody("Owner A message 1");
     act(() => sendButton().click());
     expect(transport).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      setToken(`compose-owner-b-${++seq}`);
+      switchCredentialFromAnotherTab(`compose-owner-b-${++seq}`);
     });
     await flush();
+    expect(dialog()).toBeNull();
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Owner B opens a fresh composer.
+    act(() => root.render(null));
+    onClose.mockClear();
+    render(makeInitial("", "acc-b"));
     typeBody("Owner B draft in progress");
 
     await act(async () => sendA.resolve());
@@ -184,18 +337,25 @@ describe("ComposeDialog credential owner fencing", () => {
       setToken(`compose-owner-c-${++seq}`);
     });
     await flush();
+    expect(dialog()).toBeNull();
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    act(() => root.render(null));
+    onClose.mockClear();
+    render(makeInitial("", "acc-1"));
     expect(bodyField().value).toBe("");
 
-    await act(async () => sendFailA.reject(new Error("Owner B transport failure")));
+    await act(async () => sendFailB.reject(new Error("Owner B transport failure")));
     await flush();
     expect(dialog()!.querySelector('[role="alert"]')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
     // Unmount and reopen under Owner C: Owner B's failed draft must NOT have been restored into Owner C.
     act(() => root.render(null));
-    render();
+    render(makeInitial("", "acc-1"));
     expect(bodyField().value).toBe("");
   });
 
-  it("isolates drafts, live edits, and in-flight send settlements across bounded seeded owner/manager interleavings", async () => {
+  it("isolates drafts, retirement, and in-flight send settlements across bounded seeded owner/manager interleavings", async () => {
     interface PendingSend {
       id: number;
       ownerSeq: number;
@@ -210,7 +370,7 @@ describe("ComposeDialog credential owner fencing", () => {
       | { kind: "dismiss" }
       | { kind: "cancel" }
       | { kind: "send" }
-      | { kind: "switchOwner" }
+      | { kind: "switchOwner"; crossTab: boolean }
       | { kind: "settle"; sendId: number; ok: boolean };
 
     interface ModelState {
@@ -230,6 +390,7 @@ describe("ComposeDialog credential owner fencing", () => {
     const cov = {
       ownerSwitchesWithKeptDraft: 0,
       ownerSwitchesWithOpenDirtyDraft: 0,
+      crossTabOwnerSwitches: 0,
       ownerSwitchesDuringInFlightSend: 0,
       staleSendOkDropped: 0,
       staleSendFailDropped: 0,
@@ -334,7 +495,7 @@ describe("ComposeDialog credential owner fencing", () => {
             const otherMgr = s.manager === "m1" ? "m2" : "m1";
             list.push({ kind: "open", manager: otherMgr });
           }
-          list.push({ kind: "switchOwner" });
+          list.push({ kind: "switchOwner", crossTab: rng.bool() });
           if (s.pendingSends.length > 0) {
             const p = rng.pick(s.pendingSends);
             list.push({ kind: "settle", sendId: p.id, ok: rng.bool() });
@@ -415,9 +576,12 @@ describe("ComposeDialog credential owner fencing", () => {
               if (s.keptByManager.m1 !== null || s.keptByManager.m2 !== null) cov.ownerSwitchesWithKeptDraft += 1;
               if (s.open && s.liveBody !== "") cov.ownerSwitchesWithOpenDirtyDraft += 1;
               if (s.pendingSends.some((p) => p.ownerSeq === s.ownerSeq)) cov.ownerSwitchesDuringInFlightSend += 1;
+              if (action.crossTab) cov.crossTabOwnerSwitches += 1;
               ownerCounter += 1;
+              const nextToken = `mbt-owner-${seed}-${ownerCounter}`;
               await act(async () => {
-                setToken(`mbt-owner-${seed}-${ownerCounter}`);
+                if (action.crossTab) switchCredentialFromAnotherTab(nextToken);
+                else setToken(nextToken);
               });
               await flush();
               next.ownerSeq = ownerCounter;
@@ -425,7 +589,11 @@ describe("ComposeDialog credential owner fencing", () => {
               next.pendingRestoreByManager = { m1: null, m2: null };
               next.sendingId = null;
               next.errorVisible = false;
-              if (next.open) next.liveBody = "";
+              if (s.open) {
+                next.open = false;
+                next.liveBody = "";
+                next.closeCalls += 1;
+              }
               break;
             }
             case "settle": {
@@ -511,11 +679,206 @@ describe("ComposeDialog credential owner fencing", () => {
 
     expect(cov.ownerSwitchesWithKeptDraft).toBeGreaterThan(0);
     expect(cov.ownerSwitchesWithOpenDirtyDraft).toBeGreaterThan(0);
+    expect(cov.crossTabOwnerSwitches).toBeGreaterThan(0);
     expect(cov.ownerSwitchesDuringInFlightSend).toBeGreaterThan(0);
     expect(cov.staleSendOkDropped).toBeGreaterThan(0);
     expect(cov.staleSendFailDropped).toBeGreaterThan(0);
     expect(cov.sameOwnerFailRestoredOffscreen).toBeGreaterThan(0);
     expect(cov.sameOwnerSendSucceeded).toBeGreaterThan(0);
     expect(cov.managerIsolationChecked).toBeGreaterThan(0);
+  });
+
+  it("retires open and hidden FullMailBody reply composers across bounded seeded cross-tab credential switches", async () => {
+    type Mgr = "mgr-a" | "mgr-b";
+    type Action =
+      | { kind: "openReply" }
+      | { kind: "switchManager"; manager: Mgr }
+      | { kind: "switchOwner"; crossTab: boolean }
+      | { kind: "dismiss" };
+
+    interface ModelState {
+      ownerSeq: number;
+      manager: Mgr;
+      replyOwnerSeq: number | null;
+      replyManager: Mgr | null;
+      replyAccountId: string | null;
+    }
+
+    const cov = {
+      openReplyCrossTabRetired: 0,
+      hiddenReplyCrossTabCleared: 0,
+      returnedToPriorManagerAfterSwitch: 0,
+      sameOwnerHiddenReplyRestored: 0,
+    };
+
+    const runSeed = async (seed: number, steps: number) => {
+      const itemId = `mbt-full-mail-${++seq}`;
+      let ownerCounter = 1;
+      let activeMgr: Mgr = "mgr-a";
+
+      transport.mockReset();
+      toast.mockClear();
+      resetMailForTests();
+
+      transport.mockImplementation((path, init) => {
+        if (path === "/mail/accounts") return Promise.resolve({ accounts });
+        if (path.startsWith("/mail/messages/")) {
+          const hdrs = new Headers((init as { headers?: HeadersInit } | undefined)?.headers);
+          const mgr = hdrs.get(MANAGER_HEADER) ?? "mgr-a";
+          return Promise.resolve({ message: makeMailMessage(`${mgr}-o${ownerCounter}`) });
+        }
+        throw new Error(`unexpected path: ${path}`);
+      });
+
+      const renderMail = async (manager: Mgr) => {
+        activeMgr = manager;
+        const accountId = manager === "mgr-a" ? "acc-a" : "acc-b";
+        await act(async () => {
+          root.render(
+            <ItemManager.Provider value={manager}>
+              <FullMailBody
+                item={{
+                  id: itemId,
+                  manager,
+                  source: "mail",
+                  read: true,
+                  mail: { account_id: accountId, uids: [1] },
+                } as InboxItem}
+              />
+            </ItemManager.Provider>,
+          );
+        });
+        await flush();
+      };
+
+      const model: AsyncMbtModel<
+        ModelState,
+        Action,
+        { dialogOpen: boolean; dialogAccount: string | null }
+      > = {
+        name: "full-mail-body-reply-credential-fencing",
+        async initial() {
+          ownerCounter = 1;
+          await act(async () => root.unmount());
+          root = createRoot(host);
+          resetMailForTests();
+          await act(async () => {
+            setToken(`mbt-fullmail-owner-${seed}-${ownerCounter}`);
+          });
+          await renderMail("mgr-a");
+          return {
+            ownerSeq: ownerCounter,
+            manager: "mgr-a",
+            replyOwnerSeq: null,
+            replyManager: null,
+            replyAccountId: null,
+          };
+        },
+        actions(s: ModelState, rng: Prng): readonly Action[] {
+          const list: Action[] = [];
+          const visible = s.replyOwnerSeq === s.ownerSeq && s.replyManager === s.manager;
+          if (!visible) {
+            list.push({ kind: "openReply" });
+          } else {
+            list.push({ kind: "dismiss" });
+          }
+          const otherMgr: Mgr = s.manager === "mgr-a" ? "mgr-b" : "mgr-a";
+          list.push({ kind: "switchManager", manager: otherMgr });
+          list.push({ kind: "switchOwner", crossTab: rng.bool() });
+          return list;
+        },
+        async step(s: ModelState, action: Action) {
+          const next: ModelState = { ...s };
+          switch (action.kind) {
+            case "openReply": {
+              const btn = [...document.querySelectorAll("button")].find(
+                (b) => b.textContent?.trim() === t("inbox-inboxbodies.reply"),
+              )!;
+              expect(btn).toBeDefined();
+              act(() => btn.click());
+              next.replyOwnerSeq = s.ownerSeq;
+              next.replyManager = s.manager;
+              next.replyAccountId = s.manager === "mgr-a" ? "acc-a" : "acc-b";
+              break;
+            }
+            case "switchManager": {
+              const wasClearedFromEarlierOwner = s.replyOwnerSeq === null && s.replyManager === null;
+              await renderMail(action.manager);
+              next.manager = action.manager;
+              if (s.replyOwnerSeq === s.ownerSeq && s.replyManager === action.manager) {
+                cov.sameOwnerHiddenReplyRestored += 1;
+              } else if (wasClearedFromEarlierOwner && activeMgr === action.manager) {
+                cov.returnedToPriorManagerAfterSwitch += 1;
+              }
+              break;
+            }
+            case "switchOwner": {
+              if (s.replyOwnerSeq === s.ownerSeq) {
+                if (s.replyManager === s.manager) {
+                  if (action.crossTab) cov.openReplyCrossTabRetired += 1;
+                } else if (action.crossTab) {
+                  cov.hiddenReplyCrossTabCleared += 1;
+                }
+              }
+              ownerCounter += 1;
+              const nextToken = `mbt-fullmail-owner-${seed}-${ownerCounter}`;
+              await act(async () => {
+                if (action.crossTab) switchCredentialFromAnotherTab(nextToken);
+                else setToken(nextToken);
+              });
+              await flush();
+              next.ownerSeq = ownerCounter;
+              next.replyOwnerSeq = null;
+              next.replyManager = null;
+              next.replyAccountId = null;
+              break;
+            }
+            case "dismiss": {
+              act(() => {
+                document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+              });
+              next.replyOwnerSeq = null;
+              next.replyManager = null;
+              next.replyAccountId = null;
+              break;
+            }
+          }
+
+          const dlg = dialog();
+          return {
+            state: next,
+            observed: {
+              dialogOpen: dlg !== null,
+              dialogAccount: dlg ? field("from").value : null,
+            },
+          };
+        },
+        invariants({ stateAfter, observed }) {
+          const errs: string[] = [];
+          const expectedOpen =
+            stateAfter.replyOwnerSeq === stateAfter.ownerSeq &&
+            stateAfter.replyManager === stateAfter.manager;
+          if (observed.dialogOpen !== expectedOpen) {
+            errs.push(`dialogOpen=${String(observed.dialogOpen)} expected=${String(expectedOpen)}`);
+          }
+          if (expectedOpen && observed.dialogAccount !== stateAfter.replyAccountId) {
+            errs.push(`dialogAccount=${String(observed.dialogAccount)} expected=${String(stateAfter.replyAccountId)}`);
+          }
+          return errs;
+        },
+      };
+
+      const res = await runMbtAsync(model, seed, { steps });
+      expect(res.ok, res.violation ? JSON.stringify(res.violation) : undefined).toBe(true);
+    };
+
+    for (let seed = 1; seed <= 30; seed++) {
+      await runSeed(seed, 20);
+    }
+
+    expect(cov.openReplyCrossTabRetired).toBeGreaterThan(0);
+    expect(cov.hiddenReplyCrossTabCleared).toBeGreaterThan(0);
+    expect(cov.returnedToPriorManagerAfterSwitch).toBeGreaterThan(0);
+    expect(cov.sameOwnerHiddenReplyRestored).toBeGreaterThan(0);
   });
 });
