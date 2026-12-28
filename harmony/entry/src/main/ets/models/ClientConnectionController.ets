@@ -825,11 +825,17 @@ export class ClientConnectionController {
       if (error.code === 'cloudflare_access_required' || error.code === 'cloudflare_access_rejected') {
         this.host.stopReconnect(); this.model.error = error.resultUnknown ? 'result_unknown' : error.code; return;
       }
+      if (error.code === 'credentials_require_https') {
+        this.reconnectPaused = true; this.host.stopReconnect(); this.model.error = 'credentials_require_https'; return;
+      }
       if (error.status === 401 || error.status === 403) this.host.stopReconnect();
       if (error.status === 401) { this.pairingRequired = true; this.reconnectPaused = true; }
       this.model.error = error.resultPending ? 'pending' : error.userMessage ? error.userMessage : error.resultUnknown ? 'result_unknown' : error.code === 'response_too_large' ? 'hub_sync_too_large' : error.status === 401 ? 'welcome' :
         error.status === 403 ? 'permission_denied' : error.status === 409 || error.status === 410 ? 'request_updated' : 'failed';
     } else {
+      if (error.message === 'credentials_require_https') {
+        this.reconnectPaused = true; this.host.stopReconnect(); this.model.error = 'credentials_require_https'; return;
+      }
       const localErr = outboundSenderErrorKey(0, '', '', error.message);
       this.model.error = localErr ? localErr : ['offline', 'pending_action'].includes(error.message) ? error.message : 'failed';
     }
@@ -890,14 +896,19 @@ export class ClientConnectionController {
     const profile = new HubProfile(config.hubId, name, config.baseUrl);
     profile.addresses = config.alternateUrls?.slice() || []; profile.viaAddresses = config.viaUrls?.slice() || [];
     const savedViaPins: Record<string, string> = {};
-    if (config.viaPins) { for (const k of Object.keys(config.viaPins)) savedViaPins[k] = config.viaPins[k]; }
+    if (config.viaPins) {
+      for (const k of Object.keys(config.viaPins)) {
+        const vp = config.viaPins[k];
+        if (vp && isValidSpkiPin(vp)) savedViaPins[k] = vp;
+      }
+    }
     profile.viaPins = savedViaPins;
     const savedViaPinNexts: Record<string, string> = {};
     if (config.viaPinNexts) {
       for (const k of Object.keys(config.viaPinNexts)) {
         const vp = savedViaPins[k] || '';
         const vn = config.viaPinNexts[k];
-        if (vp && vn && !constantTimePinEqual(vp, vn)) savedViaPinNexts[k] = vn;
+        if (vp && vn && isValidSpkiPin(vn) && !constantTimePinEqual(vp, vn)) savedViaPinNexts[k] = vn;
       }
     }
     profile.viaPinNexts = savedViaPinNexts;
@@ -1202,8 +1213,9 @@ export class ClientConnectionController {
     };
     let defaultOwner = '';
     this.host.setSessionToken(token);
-    const probe = new HubTransport(new EndpointConfig(activeAddress, profile.hubId, token, activePin, '', [], proxy, access, [], '', false, '', 0, undefined, activePinNext));
+    let probe: HubTransport | undefined;
     try {
+      probe = new HubTransport(new EndpointConfig(activeAddress, profile.hubId, token, activePin, '', [], proxy, access, [], '', false, '', 0, undefined, activePinNext));
       const roster = Wire.parse(await probe.request('/api/v1/managers'));
       if (!current()) return;
       requireManagerList(roster['managers']);
@@ -1220,11 +1232,17 @@ export class ClientConnectionController {
       if (!current()) return;
       // A hub without manager support has one legacy scope. Never downgrade a named manager.
       if (!(error instanceof HttpFailure && error.status === 404 && !profile.manager)) { dialFailure(error as Error); return; }
-    } finally { probe.close(); }
+    } finally { probe?.close(); }
     if (!profile.manager && restore) await this.host.restoreSnapshot(generation, scope);
     if (!current()) return;
-    const config = new EndpointConfig(activeAddress, profile.hubId, token, activePin, profile.manager, [], proxy, access, [], '', false, '', 0, undefined, activePinNext);
-    const repository = new HubRepository(config, this.host.local(), (): void => { if (this.model.owns(generation, scope)) this.model.unresolvedWrites = this.repository?.mutations?.blocked() || []; }, defaultOwner);
+    let repository: HubRepository;
+    try {
+      const config = new EndpointConfig(activeAddress, profile.hubId, token, activePin, profile.manager, [], proxy, access, [], '', false, '', 0, undefined, activePinNext);
+      repository = new HubRepository(config, this.host.local(), (): void => { if (this.model.owns(generation, scope)) this.model.unresolvedWrites = this.repository?.mutations?.blocked() || []; }, defaultOwner);
+    } catch (error) {
+      if (current()) dialFailure(error as Error);
+      return;
+    }
     // Keep the generic todo list domain-consistent with the write path: merge the personal module page only when
     // this manager/Hub advertises it (roster module_features authoritative, hello features fallback).
     repository.setPersonalModuleProbe((): boolean => {
@@ -1447,24 +1465,29 @@ export class ClientConnectionController {
     this.model.profiles = this.model.profiles.map((item: HubProfile): HubProfile => item.id === profile.id ? profile : item);
     await this.model.selectProfile(profile);
   }
-  private applyHelloPinRotation(data: Record<string, Object>): void {
-    if (this.model.profile.debugMock || !this.model.profile.pin) return;
-    if (!this.helloHub || this.helloHub !== this.model.profile.hubId || this.helloGeneration !== this.model.connectionGeneration()) return;
-    if (!Wire.has(data, 'fp')) return;
+  private applyHelloPinRotation(data: Record<string, Object>): boolean {
+    if (this.model.profile.debugMock || this.model.demo || !this.model.connected || !this.model.profile.pin) return true;
+    if (this.model.activeRouteVia) return true;
+    if (!this.helloHub || this.helloHub !== this.model.profile.hubId ||
+      this.helloGeneration !== this.model.connectionGeneration() || this.helloScope !== this.model.scope()) return true;
+    const activeUrl = (this.model.activeRouteUrl() || '').trim();
+    if (!activeUrl.toLowerCase().startsWith('https://')) return true;
+    if (!Wire.has(data, 'fp')) return true;
     const rawFp = data['fp'];
-    if (typeof rawFp !== 'string') return;
+    if (typeof rawFp !== 'string') return true;
     let announcedFpNext = '';
     if (Wire.has(data, 'fp_next')) {
       const rawNext = data['fp_next'];
       if (rawNext !== null && rawNext !== undefined) {
-        if (typeof rawNext !== 'string') return;
+        if (typeof rawNext !== 'string') return true;
         announcedFpNext = rawNext;
       }
     }
     const current = normalizePinSet(this.model.profile.pin, this.model.profile.pinNext || '');
     const rotated = applyPinAnnouncement(current.primary, current.next, rawFp, announcedFpNext);
-    if (rotated.primary === current.primary && rotated.next === current.next) return;
+    if (rotated.primary === current.primary && rotated.next === current.next) return true;
     const profileId = this.model.profile.id;
+    const primaryPromoted = rotated.primary !== current.primary;
     this.model.profile.pin = rotated.primary;
     this.model.profile.pinNext = rotated.next;
     for (const item of this.model.profiles) {
@@ -1473,12 +1496,23 @@ export class ClientConnectionController {
         item.pinNext = rotated.next;
       }
     }
+    let sshReconciled = true;
+    if (primaryPromoted && typeof this.model.ssh?.adoptRotatedPin === 'function') {
+      sshReconciled = this.model.ssh.adoptRotatedPin(current.primary, rotated.primary);
+    } else if (primaryPromoted && this.activeRouteProxied) {
+      sshReconciled = false;
+    }
     const transport = this.repository?.transport;
-    if (!this.model.activeRouteVia && transport && typeof transport.updatePinSet === 'function' &&
-      candidateTlsPin(rotated.primary, false, this.model.activeRouteUrl(), this.model.profile.tlsPort || 0)) {
+    if (transport && typeof transport.updatePinSet === 'function' &&
+      (this.activeRouteProxied || !!candidateTlsPin(rotated.primary, false, activeUrl, this.model.profile.tlsPort || 0))) {
       transport.updatePinSet(rotated.primary, rotated.next);
     }
     this.host.saveProfiles().catch((): void => {});
+    if (primaryPromoted && this.activeRouteProxied && !sshReconciled) {
+      this.reconnectNow('route');
+      return false;
+    }
+    return true;
   }
 
   resetDisconnectedState(forDemo: boolean = false): void {
@@ -1800,7 +1834,7 @@ export class ClientConnectionController {
         this.model.connected = true; this.model.error = '';
         this.model.hubCompat = compat;
         if (compat === 'ok') this.model.hubCompatDetail = '';
-        this.applyHelloPinRotation(data);
+        if (!this.applyHelloPinRotation(data)) return;
         conversationTopicsStore.reconnect(this.model);
         this.repository?.transport.hello(this.model.helloFeaturesList());
         const generation = this.model.connectionGeneration(), scope = this.model.scope();

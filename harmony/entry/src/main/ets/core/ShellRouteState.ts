@@ -136,6 +136,8 @@ export interface WidePairingStateSnapshot {
   readonly pairSshConfigured: boolean;
   readonly verifyingTrust: boolean;
   readonly confirmingScan: boolean;
+  readonly compactScanActive?: boolean;
+  readonly scanAllowWide?: boolean;
 }
 
 export interface WidePairingReconciliationPlan {
@@ -143,21 +145,24 @@ export interface WidePairingReconciliationPlan {
   readonly bumpPairingRevision: boolean;
   readonly clearTransport: boolean;
   readonly cancelPasswordLogin: boolean;
+  readonly retireCompactScan: boolean;
 }
 
 /**
  * Reconcile compact-only pairing state when the connect sheet runs in wide mode
- * (`!isCompactPairingSheet`), where password login, Cloudflare Access, and SSH
- * tunnel controls are not rendered and would otherwise leak invisibly into connects.
+ * (`!isCompactPairingSheet`), where password login, Cloudflare Access, SSH
+ * tunnel controls, and compact-only QR scan/confirmation flows are incompatible
+ * and would otherwise leak invisibly or wedge wide buttons.
  */
 export function planWidePairingReconciliation(state: WidePairingStateSnapshot): WidePairingReconciliationPlan {
   if (!state.isWideConnect) {
-    return { reconcile: false, bumpPairingRevision: false, clearTransport: false, cancelPasswordLogin: false };
+    return { reconcile: false, bumpPairingRevision: false, clearTransport: false, cancelPasswordLogin: false, retireCompactScan: false };
   }
+  const hasCompactOnlyScan = Boolean(state.compactScanActive) || (state.confirmingScan && !state.scanAllowWide);
   const hasInvisibleAuth = state.pairByPassword || state.passwordAuthorizing || state.editingPairSsh ||
     !!state.pairAccessID || !!state.pairAccessSecret || state.pairAccessExpanded || state.pairSshConfigured;
-  if (!hasInvisibleAuth) {
-    return { reconcile: false, bumpPairingRevision: false, clearTransport: false, cancelPasswordLogin: false };
+  if (!hasInvisibleAuth && !hasCompactOnlyScan) {
+    return { reconcile: false, bumpPairingRevision: false, clearTransport: false, cancelPasswordLogin: false, retireCompactScan: false };
   }
   const hasInFlightOrCreds = state.passwordAuthorizing || state.pairSshConfigured || state.editingPairSsh ||
     !!state.pairAccessID || !!state.pairAccessSecret ||
@@ -166,7 +171,8 @@ export function planWidePairingReconciliation(state: WidePairingStateSnapshot): 
     reconcile: true,
     bumpPairingRevision: hasInFlightOrCreds,
     clearTransport: hasInFlightOrCreds,
-    cancelPasswordLogin: state.pairByPassword || state.passwordAuthorizing
+    cancelPasswordLogin: state.pairByPassword || state.passwordAuthorizing,
+    retireCompactScan: hasCompactOnlyScan
   };
 }
 

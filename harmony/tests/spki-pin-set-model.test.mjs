@@ -15,7 +15,6 @@ registerHooks({
 const {
   applyPinAnnouncement,
   buildMeshRouteCandidates,
-  canonicalUrlKey,
   isValidSpkiPin,
   normalizePinSet,
   parsePairingLink,
@@ -127,10 +126,21 @@ function refPinAppliesDirect(urlText, tlsPort) {
   return true;
 }
 
+/** Independent canonical URL key oracle (does not reuse production canonicalUrlKey). */
+function refCanonicalUrlKey(rawUrl) {
+  const u = new URL(rawUrl.trim());
+  const scheme = u.protocol.toLowerCase();
+  const host = u.hostname.toLowerCase();
+  const defaultPort = scheme === 'https:' ? '443' : '80';
+  const port = u.port && u.port !== defaultPort ? `:${u.port}` : '';
+  const path = u.pathname.replace(/\/+$/, '');
+  return `${scheme}//${host}${port}${path}/`;
+}
+
 /** Independent reference oracle for candidate pin/pinNext assignment & relay isolation. */
-function refExpectedCandidatePins(candidateUrl, isVia, primaryPin, primaryPinNext, tlsPort, viaPins, viaPinNexts) {
-  const key = canonicalUrlKey(candidateUrl);
-  if (isVia) {
+function refExpectedCandidatePins(candidateUrl, expectedIsVia, primaryPin, primaryPinNext, tlsPort, viaPins, viaPinNexts) {
+  const key = refCanonicalUrlKey(candidateUrl);
+  if (expectedIsVia) {
     const parsed = new URL(candidateUrl);
     if (parsed.protocol !== 'https:') return { pin: '', pinNext: '' };
     const vp = (viaPins && viaPins[key]) ? viaPins[key] : '';
@@ -425,10 +435,11 @@ test('bounded seeded mesh route & relay-isolation model across 550 randomized to
     const vias = [];
     const viaPins = {};
     const viaPinNexts = {};
+    const orphanViaKeys = new Set();
     for (let v = 0; v < viaCount; v++) {
       const viaUrl = rng.pick(viaPool);
       vias.push(viaUrl);
-      const key = canonicalUrlKey(viaUrl);
+      const key = refCanonicalUrlKey(viaUrl);
       if (Object.hasOwn(viaPins, key) || Object.hasOwn(viaPinNexts, key)) continue;
       const viaMode = rng.int(5);
       if (viaMode === 0) {
@@ -448,8 +459,17 @@ test('bounded seeded mesh route & relay-isolation model across 550 randomized to
       } else {
         // Orphan via_fp_next without via_fp -> must be dropped cleanly.
         viaPinNexts[key] = rng.pin();
-        orphanViaNextDropped++;
+        orphanViaKeys.add(key);
       }
+    }
+
+    // Independently derive expected direct vs via route classification from inputs (not from c.isVia).
+    const expectedDirectKeys = new Set([refCanonicalUrlKey(primaryUrl)]);
+    for (const alt of alts) expectedDirectKeys.add(refCanonicalUrlKey(alt));
+    const expectedViaKeys = new Set();
+    for (const via of vias) {
+      const key = refCanonicalUrlKey(via);
+      if (!expectedDirectKeys.has(key)) expectedViaKeys.add(key);
     }
 
     const candidates = buildMeshRouteCandidates(
@@ -459,18 +479,25 @@ test('bounded seeded mesh route & relay-isolation model across 550 randomized to
     const seenKeys = new Set();
     let sawVia = false;
     for (const c of candidates) {
-      const key = canonicalUrlKey(c.url);
+      const key = refCanonicalUrlKey(c.url);
       assert.equal(seenKeys.has(key), false, `topology ${i}: duplicate candidate ${key}`);
       seenKeys.add(key);
 
-      if (c.isVia) sawVia = true;
+      const expectedIsVia = expectedViaKeys.has(key);
+      assert.ok(
+        expectedDirectKeys.has(key) || expectedIsVia,
+        `topology ${i}: unexpected candidate URL ${key}`
+      );
+      assert.equal(c.isVia, expectedIsVia, `topology ${i} url=${c.url}: isVia classification mismatch`);
+
+      if (expectedIsVia) sawVia = true;
       else assert.equal(sawVia, false, `topology ${i}: direct/alt candidate appeared after via candidate`);
 
       const expected = refExpectedCandidatePins(
-        c.url, c.isVia, primaryPin, primaryPinNext, tlsPort, viaPins, viaPinNexts
+        c.url, expectedIsVia, primaryPin, primaryPinNext, tlsPort, viaPins, viaPinNexts
       );
-      assert.equal(c.pin, expected.pin, `topology ${i} url=${c.url} isVia=${c.isVia}: pin mismatch`);
-      assert.equal(c.pinNext, expected.pinNext, `topology ${i} url=${c.url} isVia=${c.isVia}: pinNext mismatch`);
+      assert.equal(c.pin, expected.pin, `topology ${i} url=${c.url} isVia=${expectedIsVia}: pin mismatch`);
+      assert.equal(c.pinNext, expected.pinNext, `topology ${i} url=${c.url} isVia=${expectedIsVia}: pinNext mismatch`);
 
       // Universal invariants on every candidate.
       if (!c.pin) {
@@ -479,19 +506,29 @@ test('bounded seeded mesh route & relay-isolation model across 550 randomized to
         assert.notEqual(c.pinNext, c.pin, `topology ${i} url=${c.url}: pinNext must differ from pin`);
       }
 
+      // Count actually observed dropped orphan via_fp_next entries.
+      if (expectedIsVia && orphanViaKeys.has(key) && c.pin === '' && c.pinNext === '') {
+        orphanViaNextDropped++;
+      }
+
       // Strict relay isolation: primary pin/pinNext must NEVER leak onto a via relay.
-      if (c.isVia && primaryPin) {
+      if (expectedIsVia && primaryPin) {
         assert.notEqual(c.pin, primaryPin, `topology ${i}: primary pin leaked onto via relay ${c.url}`);
         if (primaryPinNext) {
           assert.notEqual(c.pinNext, primaryPinNext, `topology ${i}: primary pinNext leaked onto via relay ${c.url}`);
         }
         if (c.pin && c.pinNext) viaDualPinned++;
         if (!c.pin) viaUnpinnedIsolated++;
-      } else if (!c.isVia) {
+      } else if (!expectedIsVia) {
         if (primaryPin && !c.pin && c.url.startsWith('https://')) reverseProxyStripped++;
         if (c.pin && c.pinNext) directDualPinned++;
       }
     }
+    assert.equal(
+      seenKeys.size,
+      expectedDirectKeys.size + expectedViaKeys.size,
+      `topology ${i}: candidate count must match independent direct + via sets`
+    );
   }
 
   assert.ok(reverseProxyStripped >= 100, `anti-vacuity reverseProxyStripped=${reverseProxyStripped}`);
@@ -523,11 +560,11 @@ test('bounded seeded mesh route & relay-isolation model across 550 randomized to
     const parsed = parsePairingLink(link);
     assert.equal(parsed.pin, fp);
     assert.equal(parsed.pinNext, fpNext === fp ? '' : fpNext);
-    assert.equal(parsed.viaPins[canonicalUrlKey(relayA)], undefined);
-    assert.equal(parsed.viaPinNexts[canonicalUrlKey(relayA)], undefined);
-    assert.equal(parsed.viaPins[canonicalUrlKey(relayB)], viaFpB);
+    assert.equal(parsed.viaPins[refCanonicalUrlKey(relayA)], undefined);
+    assert.equal(parsed.viaPinNexts[refCanonicalUrlKey(relayA)], undefined);
+    assert.equal(parsed.viaPins[refCanonicalUrlKey(relayB)], viaFpB);
     assert.equal(
-      parsed.viaPinNexts[canonicalUrlKey(relayB)],
+      parsed.viaPinNexts[refCanonicalUrlKey(relayB)],
       (viaFpNextB && viaFpNextB !== viaFpB) ? viaFpNextB : undefined
     );
 

@@ -717,12 +717,16 @@ export class HeadlessHubService implements A2AReplayStore {
     return selection.selectionEpoch === owner.selectionEpoch && this.current(owner) && this.matchesProfile(owner, selection.registry);
   }
 
-  private async checkCurrent(conn: ActiveHubConnection): Promise<void> {
+  private async checkSnapshotOwner(owner: ActiveProfileSnapshot, host: string): Promise<void> {
     try {
-      const generation = await this.vault.pairingGeneration(conn.profile.id);
-      if (generation && generation === conn.pairingGeneration && this.ownsSelection(conn, this.local.profileSelectionSync())) return;
+      const generation = await this.vault.pairingGeneration(owner.profile.id);
+      if (generation && generation === owner.pairingGeneration && this.ownsSelection(owner, this.local.profileSelectionSync())) return;
     } catch (_) { /* Unreadable ownership cannot admit a request or its result. */ }
-    throw new HeadlessHubFailure('xiaoyi_auth_expired', conn.host);
+    throw new HeadlessHubFailure('xiaoyi_auth_expired', host);
+  }
+
+  private async checkCurrent(conn: ActiveHubConnection): Promise<void> {
+    await this.checkSnapshotOwner(conn, conn.host);
   }
 
   private async saveResult(owner: ActiveProfileSnapshot, key: string, value?: string): Promise<void> {
@@ -932,6 +936,7 @@ export class HeadlessHubService implements A2AReplayStore {
     let activePin = candidateTlsPin(profile.pin, false, profile.baseUrl, profile.tlsPort || 0);
     let activePinNext = candidateTlsPinNext(profile.pin, profile.pinNext || '', false, profile.baseUrl, profile.tlsPort || 0);
     let activeIsVia = false;
+    let routeCancelled = false;
     if (viaList.length > 0) {
       try {
         const route = await Pairing.reachableRoute(
@@ -955,13 +960,16 @@ export class HeadlessHubService implements A2AReplayStore {
         activePin = route.pin;
         activePinNext = route.pinNext || '';
         activeIsVia = route.isVia;
-      } catch (_) {
+      } catch (error) {
+        if ((error as Error).message === 'request_updated') routeCancelled = true;
         // Keep primary endpoint so requestJson maps offline / SSH fallback cleanly.
       }
     }
     // Older pairings may predate manager selection. Only a single authenticated owner (or a
     // legacy Hub without a roster) is unambiguous. Never silently adopt a multi-owner default.
     if (!root && !profile.manager) {
+      if (routeCancelled) throw new HeadlessHubFailure('xiaoyi_auth_expired', host);
+      await this.checkSnapshotOwner(owner, host);
       const probe = new HubTransport(new EndpointConfig(activeUrl, profile.hubId || profile.id, token, activePin,
         '', profile.addresses, undefined, access, viaList, activeUrl, activeIsVia, '', 0, undefined, activePinNext));
       try {

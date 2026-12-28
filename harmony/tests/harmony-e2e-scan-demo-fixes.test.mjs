@@ -430,7 +430,7 @@ test('Wave 6 wide-mode pairing fixes: photo QR allowWide try/finally, credential
   assert.ok(trustDialog);
   trustDialog.cancel();
 
-  // 4. planWidePairingReconciliation reconciles invisible compact-only auth fields on wide connect.
+  // 4. planWidePairingReconciliation reconciles invisible compact-only auth fields and compact scans on wide connect.
   const baseState = {
     isWideConnect: true,
     pairByPassword: false,
@@ -441,40 +441,94 @@ test('Wave 6 wide-mode pairing fixes: photo QR allowWide try/finally, credential
     pairAccessExpanded: false,
     pairSshConfigured: false,
     verifyingTrust: false,
-    confirmingScan: false
+    confirmingScan: false,
+    compactScanActive: false,
+    scanAllowWide: false
   };
   assert.equal(planWidePairingReconciliation(baseState).reconcile, false);
   assert.equal(planWidePairingReconciliation({ ...baseState, isWideConnect: false, pairByPassword: true, pairAccessID: 'id' }).reconcile, false);
 
   assert.deepEqual(
     planWidePairingReconciliation({ ...baseState, pairByPassword: true }),
-    { reconcile: true, bumpPairingRevision: false, clearTransport: false, cancelPasswordLogin: true }
+    { reconcile: true, bumpPairingRevision: false, clearTransport: false, cancelPasswordLogin: true, retireCompactScan: false }
   );
   assert.deepEqual(
     planWidePairingReconciliation({ ...baseState, pairByPassword: true, passwordAuthorizing: true }),
-    { reconcile: true, bumpPairingRevision: true, clearTransport: true, cancelPasswordLogin: true }
+    { reconcile: true, bumpPairingRevision: true, clearTransport: true, cancelPasswordLogin: true, retireCompactScan: false }
   );
   assert.deepEqual(
     planWidePairingReconciliation({ ...baseState, pairAccessID: 'cf-id', pairAccessSecret: 'cf-sec' }),
-    { reconcile: true, bumpPairingRevision: true, clearTransport: true, cancelPasswordLogin: false }
+    { reconcile: true, bumpPairingRevision: true, clearTransport: true, cancelPasswordLogin: false, retireCompactScan: false }
   );
   assert.deepEqual(
     planWidePairingReconciliation({ ...baseState, pairSshConfigured: true }),
-    { reconcile: true, bumpPairingRevision: true, clearTransport: true, cancelPasswordLogin: false }
+    { reconcile: true, bumpPairingRevision: true, clearTransport: true, cancelPasswordLogin: false, retireCompactScan: false }
   );
   assert.deepEqual(
     planWidePairingReconciliation({ ...baseState, editingPairSsh: true }),
-    { reconcile: true, bumpPairingRevision: true, clearTransport: true, cancelPasswordLogin: false }
+    { reconcile: true, bumpPairingRevision: true, clearTransport: true, cancelPasswordLogin: false, retireCompactScan: false }
   );
   assert.deepEqual(
     planWidePairingReconciliation({ ...baseState, pairAccessExpanded: true }),
-    { reconcile: true, bumpPairingRevision: false, clearTransport: false, cancelPasswordLogin: false }
+    { reconcile: true, bumpPairingRevision: false, clearTransport: false, cancelPasswordLogin: false, retireCompactScan: false }
   );
 
-  // 5. Index.ets wires wide-mode state reconciliation and strips compact-only auth from wide pairingHost.
+  // P1 #4: compact-to-wide fold mid-photo-scan or mid-confirmation retires compact scan without disturbing active wide scan.
+  assert.deepEqual(
+    planWidePairingReconciliation({ ...baseState, compactScanActive: true }),
+    { reconcile: true, bumpPairingRevision: false, clearTransport: false, cancelPasswordLogin: false, retireCompactScan: true }
+  );
+  assert.deepEqual(
+    planWidePairingReconciliation({ ...baseState, confirmingScan: true, scanAllowWide: false }),
+    { reconcile: true, bumpPairingRevision: false, clearTransport: false, cancelPasswordLogin: false, retireCompactScan: true }
+  );
+  assert.equal(
+    planWidePairingReconciliation({ ...baseState, confirmingScan: true, scanAllowWide: true }).reconcile,
+    false
+  );
+
+  // P1 #4 defense-in-depth: runIndexConfirmScannedPairing never wedges confirmingScan=true when isScanActive is false
+  // (either immediately after unfolding mid-photo-picker or when mode changes while dialog is open).
+  let wedgedDialog = null, confirmedCount = 0;
+  confirming = false;
+  const inactiveHost = {
+    ...photoHost(d => { wedgedDialog = d; }),
+    isScanActive: () => false,
+    onScannedConfirmed: () => { confirmedCount++; }
+  };
+  okFns.runIndexConfirmScannedPairing(inactiveHost, 'persona://pair?url=https://hub.example');
+  assert.equal(confirming, false, 'must immediately clear confirmingScan if isScanActive is false');
+  assert.equal(wedgedDialog, null, 'must not show confirmation dialog that cannot be confirmed or cancelled');
+
+  let scanActiveNow = true;
+  let staleDialog = null;
+  confirming = false;
+  const unfoldedHost = {
+    ...photoHost(d => { staleDialog = d; }),
+    isScanActive: () => scanActiveNow,
+    onScannedConfirmed: () => { confirmedCount++; }
+  };
+  okFns.runIndexConfirmScannedPairing(unfoldedHost, 'persona://pair?url=https://hub.example');
+  assert.equal(confirming, true);
+  assert.ok(staleDialog);
+  scanActiveNow = false;
+  staleDialog.secondaryButton.action();
+  assert.equal(confirming, false, 'Connect after unfold must clear confirmingScan instead of wedging busy');
+  assert.equal(confirmedCount, 0, 'stale unfolded Connect must not submit');
+  // Cancel after unfold also clears confirmingScan.
+  scanActiveNow = true;
+  okFns.runIndexConfirmScannedPairing(unfoldedHost, 'persona://pair?url=https://hub.example');
+  assert.equal(confirming, true);
+  scanActiveNow = false;
+  staleDialog.primaryButton.action();
+  assert.equal(confirming, false, 'Cancel after unfold must clear confirmingScan instead of wedging busy');
+
+  // 5. Index.ets wires wide-mode state reconciliation, compactScanActive retirement, and strips compact-only auth from wide pairingHost.
   const indexSrc = readFileSync(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
   assert.ok(indexSrc.includes("this.pairByPassword = !this.wide() && connectionStart === 'password';"));
   assert.ok(indexSrc.includes('this.reconcileWidePairingState();'));
+  assert.ok(indexSrc.includes('if (plan.retireCompactScan)'));
+  assert.ok(indexSrc.includes('if (!allowWide) this.compactScanActive = true;'));
   assert.ok(indexSrc.includes('pairSsh: wideMode ? undefined : this.pairSsh,'));
   assert.ok(indexSrc.includes("accessID: wideMode ? '' : this.pairAccessID,"));
   assert.ok(indexSrc.includes("accessSecret: wideMode ? '' : this.pairAccessSecret,"));

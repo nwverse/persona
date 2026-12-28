@@ -126,7 +126,8 @@ function createModel(t, local) {
     },
     hasSessionRevision() { return true; },
     async decisions() { return []; },
-    async call() { return {}; }
+    async call() { return {}; },
+    close() {}
   };
   t.after(() => stopClientTimers(model));
   return { model, pinUpdates };
@@ -158,6 +159,10 @@ test('Pairing preserves fp_next and via_fp_next across inspect/redeem and blocks
     /pairing_target_not_confirmed/
   );
 
+  // P2 hardening: setSshRoute rejects non-canonical 43-char SPKI pins
+  const manualSsh = Pairing.manual('https://192.0.2.10:18662/', 'jp_pair');
+  assert.throws(() => manualSsh.setSshRoute({ close() {} }, 'B'.repeat(43)), /ssh_invalid_config/);
+
   const cfg = await pairing.redeem(target);
   assert.equal(cfg.pin, PIN_A);
   assert.equal(cfg.pinNext, PIN_B);
@@ -169,7 +174,7 @@ test('Pairing preserves fp_next and via_fp_next across inspect/redeem and blocks
   assert.equal(relayHealthCall.config.pinNext, VIA_PIN_1_NEXT);
 });
 
-test('hello pin rotation stages, refuses MITM/malformed, promotes fp_next -> fp, and persists across reload', async t => {
+test('hello pin rotation stages, refuses MITM/malformed, promotes fp_next -> fp, and persists across real initialize() reload', async t => {
   const { model, pinUpdates } = createModel(t);
   await model.saveProfiles();
 
@@ -205,38 +210,153 @@ test('hello pin rotation stages, refuses MITM/malformed, promotes fp_next -> fp,
   assert.equal(stored.profiles[0].pinNext, '');
   assert.equal(stored.profiles[0].viaPinNexts['https://relay-1.example.com:18662/'], VIA_PIN_1_NEXT);
 
-  // 6. Verify reload via clone & initialize normalization logic retains rotated state and clears self-equal fp_next
+  // 6. Real reload via ClientModel.initialize() normalizes self-equal pinNext and drops orphan/malformed viaPinNexts
   const reloaded = new ClientModel(model.local);
   t.after(() => stopClientTimers(reloaded));
+  reloaded.local.open = async () => {};
+  reloaded.connection.foreground = false;
   await reloaded.local.put('profiles', JSON.stringify({
     active: HUB_ID,
     profiles: [{
       ...stored.profiles[0],
-      pinNext: PIN_B, // duplicate of pin -> must normalize to ''
+      pinNext: PIN_B, // duplicate of pin -> initialize() must clear to ''
       viaPinNexts: {
         'https://relay-1.example.com:18662/': VIA_PIN_1_NEXT,
-        'https://orphan.example.com/': PIN_C
+        'https://orphan.example.com/': PIN_C,
+        'https://malformed.example.com/': 'B'.repeat(43)
       }
     }]
   }));
-  const cloned = model.profile.clone('work');
-  assert.equal(cloned.pin, PIN_B);
-  assert.equal(cloned.pinNext, '');
-  assert.deepEqual(cloned.viaPinNexts, { 'https://relay-1.example.com:18662/': VIA_PIN_1_NEXT });
+  await reloaded.initialize({});
+  assert.equal(reloaded.profiles.length, 1);
+  assert.equal(reloaded.profile.pin, PIN_B);
+  assert.equal(reloaded.profile.pinNext, '');
+  assert.deepEqual(reloaded.profile.viaPins, { 'https://relay-1.example.com:18662/': VIA_PIN_1 });
+  assert.deepEqual(reloaded.profile.viaPinNexts, { 'https://relay-1.example.com:18662/': VIA_PIN_1_NEXT });
 
-  // 7. Via relay route: hello updates primary pin/pinNext without clobbering relay transport or viaPins/viaPinNexts
+  // 7. Via relay route: hello refuses primary pin mutation and never clobbers relay transport or viaPins/viaPinNexts
   const beforeViaUpdates = pinUpdates.length;
   model.activeRouteVia = true;
   model.event(JSON.stringify({ type: 'hello', hub_id: HUB_ID, fp: PIN_B, fp_next: PIN_C }));
   await new Promise(r => setImmediate(r));
   assert.equal(model.profile.pin, PIN_B);
-  assert.equal(model.profile.pinNext, PIN_C);
+  assert.equal(model.profile.pinNext, '');
   assert.equal(model.profile.viaPins['https://relay-1.example.com:18662/'], VIA_PIN_1);
   assert.equal(model.profile.viaPinNexts['https://relay-1.example.com:18662/'], VIA_PIN_1_NEXT);
   assert.equal(pinUpdates.length, beforeViaUpdates);
 });
 
-test('credentials_require_https pauses reconnect cleanly instead of swallowing into offline loop', t => {
+test('P1 #1: plaintext LAN http:// hello and stale scope/demo hellos never mutate or persist profile pins', async t => {
+  const { model, pinUpdates } = createModel(t);
+  model.activeUrl = 'http://192.168.1.10:18660/';
+  await model.saveProfiles();
+
+  // Plaintext LAN HTTP route MUST NOT accept fp_next staging or rotation.
+  model.event(JSON.stringify({ type: 'hello', hub_id: HUB_ID, fp: PIN_A, fp_next: PIN_B }));
+  await new Promise(r => setImmediate(r));
+  assert.equal(model.profile.pin, PIN_A);
+  assert.equal(model.profile.pinNext, '');
+  assert.equal(pinUpdates.length, 0);
+  const storedAfterHttp = JSON.parse(await model.local.get('profiles'));
+  assert.equal(storedAfterHttp.profiles[0].pin, PIN_A);
+  assert.equal(storedAfterHttp.profiles[0].pinNext, '');
+
+  // Demo mode MUST NOT accept pin rotation even on https://.
+  model.activeUrl = 'https://192.0.2.10:18662/';
+  model.demo = true;
+  model.event(JSON.stringify({ type: 'hello', hub_id: HUB_ID, fp: PIN_A, fp_next: PIN_B }));
+  assert.equal(model.profile.pinNext, '');
+  assert.equal(pinUpdates.length, 0);
+  model.demo = false;
+
+  // Stale helloScope guard: directly invoking applyHelloPinRotation with mismatched helloScope refuses mutation.
+  model.connected = true;
+  model.connection.helloHub = HUB_ID;
+  model.connection.helloGeneration = model.connectionGeneration();
+  model.connection.helloScope = 'stale-other-scope';
+  model.connection.applyHelloPinRotation({ fp: PIN_A, fp_next: PIN_B });
+  assert.equal(model.profile.pinNext, '');
+  assert.equal(pinUpdates.length, 0);
+});
+
+test('P1 #2: SSH lease owner pin adopts hello pin promotion cleanly, and falls back to controlled reconnect if unadoptable', async t => {
+  // Load real SshTunnel class (including SshOwner & adoptRotatedPin) without requiring native libpersona_ssh.so.
+  const sshSrc = readFileSync(new URL('../entry/src/main/ets/models/SshTunnel.ets', import.meta.url), 'utf8')
+    .replace(/^import [^;]+;\n/gm, '')
+    .replace(/^export /gm, '')
+    .replace(/@ObservedV2\s*|@Trace\s+/g, '');
+  const { SshTunnel, SshProxyLease } = new Function(
+    'nativeSsh', 'url', 'util', 'netConnection', 'SshCredentialVault', 'SshDeviceIdentity',
+    stripTypeScriptTypes(sshSrc, { mode: 'transform' }) + '\nreturn { SshTunnel, SshProxyLease };'
+  )(
+    { isOpen: () => true, close: async () => {} },
+    { URL: { parseURL: v => new URL(v) } },
+    { generateRandomUUID: () => 'ssh-id-1' },
+    {},
+    class { allow() {} },
+    {}
+  );
+
+  // Case A: Real SshTunnel + active SshProxyLease stays current across hello pin promotion and sends client hello.
+  const { model, pinUpdates } = createModel(t);
+  model.profile.pin = PIN_A;
+  model.profile.pinNext = PIN_B;
+  model.profile.baseUrl = 'https://hub.example.com/'; // reverse-proxy URL with SSH proxy -> activeRouteProxied=true
+  model.activeUrl = 'https://hub.example.com/';
+  model.connection.activeRouteProxied = true;
+
+  const tunnel = new SshTunnel();
+  tunnel.initialize({});
+  model.loadView = async () => '';
+  model.viewRevision = () => 1;
+  model.pairingRevision = () => 1;
+  await tunnel.bind(model, () => true);
+  const lease = new SshProxyLease({ id: 'lease-1', host: '127.0.0.1', port: 4444, username: 'u', password: 'p' }, () => tunnel.owner.current());
+  tunnel.lease = lease;
+  model.ssh = tunnel;
+
+  let clientHelloSent = 0;
+  let leaseAliveAtHello = false;
+  model.repository.transport.hello = () => {
+    leaseAliveAtHello = lease.isCurrent();
+    clientHelloSent++;
+    return leaseAliveAtHello;
+  };
+  assert.equal(lease.isCurrent(), true);
+
+  model.event(JSON.stringify({ type: 'hello', hub_id: HUB_ID, fp: PIN_B, fp_next: '' }));
+  await new Promise(r => setImmediate(r));
+  assert.equal(model.profile.pin, PIN_B);
+  assert.equal(model.profile.pinNext, '');
+  assert.equal(lease.isCurrent(), true, 'SSH lease must stay current after authenticated pin promotion');
+  assert.equal(leaseAliveAtHello, true, 'SSH lease must already be reconciled before transport.hello() sends');
+  assert.equal(clientHelloSent, 1);
+  assert.deepEqual(pinUpdates.at(-1), { p: PIN_B, pn: '' });
+
+  // Negative checks on adoptRotatedPin: rejects bad pin, wrong previousPin, or mismatched client pin.
+  assert.equal(tunnel.adoptRotatedPin(PIN_B, 'B'.repeat(43)), false);
+  assert.equal(tunnel.adoptRotatedPin(PIN_A, PIN_C), false);
+  assert.equal(tunnel.adoptRotatedPin(PIN_B, PIN_C), false);
+
+  // Case B: If SSH owner cannot adopt the promoted pin on an SSH-proxied route, trigger controlled reconnect instead of broken hello.
+  const { model: model2 } = createModel(t);
+  model2.profile.pin = PIN_A;
+  model2.profile.pinNext = PIN_B;
+  model2.connection.activeRouteProxied = true;
+  model2.ssh = { adoptRotatedPin: () => false, stop() {} };
+  const reconnectReasons = [];
+  model2.connection.reconnectNow = reason => reconnectReasons.push(reason);
+  let brokenHelloSent = 0;
+  model2.repository.transport.hello = () => { brokenHelloSent++; return true; };
+
+  model2.event(JSON.stringify({ type: 'hello', hub_id: HUB_ID, fp: PIN_B, fp_next: '' }));
+  await new Promise(r => setImmediate(r));
+  assert.equal(model2.profile.pin, PIN_B);
+  assert.deepEqual(reconnectReasons, ['route']);
+  assert.equal(brokenHelloSent, 0);
+});
+
+test('P1 #3: credentials_require_https pauses reconnect cleanly including synchronous roster transport construction and failure()', async t => {
   const { model } = createModel(t);
   model.connected = false;
   model.reconnectPaused = false;
@@ -251,4 +371,120 @@ test('credentials_require_https pauses reconnect cleanly instead of swallowing i
   model.handleNetworkResilienceEvent('available', true, true, false, 'wifi');
   assert.equal(model.reconnectTimer, -1);
   assert.equal(model.error, 'credentials_require_https');
+
+  // Reconnect rejection path failure(credentials_require_https) must preserve pause instead of collapsing to 'failed'
+  model.error = '';
+  model.reconnectPaused = false;
+  model.connection.failure(new Error('credentials_require_https'));
+  assert.equal(model.error, 'credentials_require_https');
+  assert.equal(model.reconnectPaused, true);
+  assert.equal(model.reconnectTimer, -1);
+
+  // Synchronous throw during roster HubTransport construction inside selectProfile/connectProfile must be caught & paused
+  const { model: dialModel } = createModel(t);
+  const httpProfile = new HubProfile(HUB_ID, 'PublicHTTP', 'http://hub.example.com/');
+  httpProfile.hubId = HUB_ID;
+  httpProfile.manager = 'work';
+  dialModel.profile = httpProfile;
+  dialModel.profiles = [httpProfile];
+  dialModel.vault = { get: async () => 'tok-non-lan' };
+  const prevTransports = globalThis.clientTestTransports;
+  globalThis.clientTestTransports = {
+    push(cfg) {
+      if (cfg.baseUrl.startsWith('http://') && cfg.token) throw new Error('credentials_require_https');
+    }
+  };
+  t.after(() => { globalThis.clientTestTransports = prevTransports; });
+  await dialModel.selectProfile(httpProfile, true);
+  assert.equal(dialModel.error, 'credentials_require_https');
+  assert.equal(dialModel.reconnectPaused, true);
+  assert.equal(dialModel.reconnectTimer, -1);
+});
+
+test('P1 #5 & #6: HeadlessHubService normalizes reloaded pins, propagates relay pin/pinNext, and aborts roster probe on lost ownership', async () => {
+  const { fixture, HeadlessHubService, HubTransport, Pairing } = await import('./xiaoyi-runtime-fixture.mjs');
+  const { hub, store } = fixture();
+  const relayUrl = 'https://relay-1.example.com:18662/';
+
+  store.set('profiles', JSON.stringify({
+    active: HUB_ID,
+    profiles: [{
+      id: HUB_ID,
+      hubId: HUB_ID,
+      name: 'Primary',
+      baseUrl: 'https://192.0.2.10:18662/',
+      manager: '',
+      pin: PIN_A,
+      pinNext: PIN_A, // duplicate -> parseProfiles must normalize to ''
+      tlsPort: 18662,
+      viaAddresses: [relayUrl],
+      viaPins: { [relayUrl]: VIA_PIN_1 },
+      viaPinNexts: {
+        [relayUrl]: VIA_PIN_1_NEXT,
+        'https://orphan.example.com/': PIN_C,
+        'https://bad.example.com/': 'B'.repeat(43)
+      }
+    }]
+  }));
+  Object.assign(hub.vault, { async get() { return 'headless-tok'; } });
+
+  // 1. Reload normalization & relay pin/pinNext propagation through Pairing.reachableRoute into roster probe and active transport.
+  const routeCalls = [];
+  HubTransport.created = [];
+  HubTransport.requests = [];
+  HubTransport.roster = { default: 'work', managers: [{ id: 'work' }] };
+  Pairing.onReachableRoute = async (baseUrl, alts, via, hubId, pin, admit, _access, _reqCheck, _manual, tlsPort, viaPins, pinNext, viaPinNexts) => {
+    routeCalls.push({ baseUrl, via, hubId, pin, tlsPort, viaPins, pinNext, viaPinNexts, admitted: admit() });
+    return { url: relayUrl, isVia: true, pin: VIA_PIN_1, pinNext: VIA_PIN_1_NEXT };
+  };
+
+  try {
+    const conn = await HeadlessHubService.prototype.openConnection.call(hub, HUB_ID);
+    assert.equal(conn.profile.pin, PIN_A);
+    assert.equal(conn.profile.pinNext, '');
+    assert.deepEqual(conn.profile.viaPinNexts, { [relayUrl]: VIA_PIN_1_NEXT });
+    assert.equal(routeCalls.length, 1);
+    assert.equal(routeCalls[0].admitted, true);
+    assert.equal(routeCalls[0].pin, PIN_A);
+    assert.equal(routeCalls[0].pinNext, '');
+    assert.deepEqual(routeCalls[0].viaPinNexts, { [relayUrl]: VIA_PIN_1_NEXT });
+    // Both roster probe and final HubTransport received the winning relay's pin & pinNext.
+    assert.equal(HubTransport.created.length, 2);
+    for (const cfg of HubTransport.created) {
+      assert.equal(cfg.baseUrl, relayUrl);
+      assert.equal(cfg.activeIsVia, true);
+      assert.equal(cfg.pin, VIA_PIN_1);
+      assert.equal(cfg.pinNext, VIA_PIN_1_NEXT);
+    }
+
+    // 2. P1 #5: Lost ownership during Pairing.reachableRoute (`request_updated`) MUST abort and NEVER probe /api/v1/managers on old primary.
+    HubTransport.created = [];
+    HubTransport.requests = [];
+    Pairing.onReachableRoute = async (_baseUrl, _alts, _via, _hubId, _pin, admit) => {
+      store.set('selection_epoch', '99');
+      assert.equal(admit(), false);
+      throw new Error('request_updated');
+    };
+    await assert.rejects(
+      HeadlessHubService.prototype.openConnection.call(hub, HUB_ID),
+      err => err.code === 'xiaoyi_auth_expired'
+    );
+    assert.equal(HubTransport.requests.length, 0, 'lost ownership must not issue authenticated /api/v1/managers roster probe');
+
+    // 3. P1 #5: Even when route selection throws a generic offline error after ownership switched, checkSnapshotOwner blocks fallback probe.
+    store.set('selection_epoch', '100');
+    Pairing.onReachableRoute = async () => {
+      store.set('selection_epoch', '101');
+      throw new Error('offline');
+    };
+    await assert.rejects(
+      HeadlessHubService.prototype.openConnection.call(hub, HUB_ID),
+      err => err.code === 'xiaoyi_auth_expired'
+    );
+    assert.equal(HubTransport.requests.length, 0, 'generic route error after lost ownership must not fall through to old primary roster probe');
+  } finally {
+    Pairing.onReachableRoute = undefined;
+    HubTransport.created = undefined;
+    HubTransport.requests = undefined;
+  }
 });

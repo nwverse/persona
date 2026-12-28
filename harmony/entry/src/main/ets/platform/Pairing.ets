@@ -10,6 +10,7 @@ import {
   canonicalUrlKey,
   isAllowedAltAddress,
   isPrivateOrLanHost,
+  isValidSpkiPin,
   normalizePinSet,
   parseAltCandidates,
   parsePairingLink,
@@ -146,7 +147,7 @@ export class Pairing {
     if (this.used || this.redeeming || this.inspectedKey || this.route) throw new Error('pairing_target_changed');
     if (this.pin && suppliedPin && this.pin !== suppliedPin) throw new Error('invalid_pin');
     const pin = this.pin || suppliedPin;
-    if (!/^[A-Za-z0-9_-]{43}$/.test(pin) || !this.baseUrl.startsWith('https://')) throw new Error('ssh_invalid_config');
+    if (!isValidSpkiPin(pin) || !this.baseUrl.startsWith('https://')) throw new Error('ssh_invalid_config');
     this.pin = pin;
     this.pinNext = normalizePinSet(pin, this.pinNext).next;
     this.selectedPin = pin;

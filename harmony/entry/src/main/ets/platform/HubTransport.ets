@@ -14,6 +14,7 @@ import {
   constantTimePinEqual,
   isAllowedAltAddress,
   isLanAltUrl,
+  isValidSpkiPin,
   normalizePinSet,
   normalizeViaHttpsUrl,
   pinSetMatches
@@ -188,7 +189,7 @@ export class EndpointConfig {
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
         const v = viaPins[k];
-        if (typeof v === 'string' && v.trim()) clonedViaPins[k] = v.trim();
+        if (typeof v === 'string' && v.trim()) clonedViaPins[k] = normalizePin(v);
       }
     }
     this.viaPins = clonedViaPins;
@@ -307,7 +308,7 @@ export interface HttpTextResponse {
 function normalizePin(pin: string): string {
   if (!pin) return '';
   const normalized = pin.trim();
-  if (!/^[A-Za-z0-9_-]{43}$/.test(normalized)) throw new Error('invalid_pin');
+  if (!isValidSpkiPin(normalized)) throw new Error('invalid_pin');
   return normalized;
 }
 
@@ -668,6 +669,7 @@ export class HubTransport {
       return;
     }
     const normalized = normalizePinSet(normalizePin(pin), normalizePin(pinNext));
+    if (this.pin && !normalized.primary) throw new Error('invalid_pin');
     this.pin = normalized.primary;
     this.pinNext = normalized.next;
   }

@@ -383,5 +383,22 @@ test('HubTransport accepts primary or fp_next, rejects unknown third pin, and in
   const child = transport.stream('/api/v1/ws');
   assert.deepEqual(child.getPinSet(), { primary: PIN_B, next: PIN_C });
   child.close();
+
+  // P2 hardenings: reject unpinning an already-pinned HTTPS transport and reject non-canonical pins in EndpointConfig
+  assert.throws(() => transport.updatePinSet('', ''), /invalid_pin/);
+  assert.deepEqual(transport.getPinSet(), { primary: PIN_B, next: PIN_C });
+  assert.throws(() => new EndpointConfig('https://192.0.2.10:18662/', HUB_ID, 'tok', 'B'.repeat(43)), /invalid_pin/);
+  assert.throws(() => new EndpointConfig(
+    'https://192.0.2.10:18662/', HUB_ID, 'tok', PIN_A, '', [], undefined, undefined,
+    ['https://relay-1.example.com:18662/'], '', false, 'Hub', 18662,
+    { 'https://relay-1.example.com:18662/': 'B'.repeat(43) }
+  ), /invalid_pin/);
+  assert.throws(() => new EndpointConfig(
+    'https://192.0.2.10:18662/', HUB_ID, 'tok', PIN_A, '', [], undefined, undefined,
+    ['https://relay-1.example.com:18662/'], '', false, 'Hub', 18662,
+    { 'https://relay-1.example.com:18662/': VIA_PIN_1 },
+    PIN_B,
+    { 'https://relay-1.example.com:18662/': 'B'.repeat(43) }
+  ), /invalid_pin/);
   transport.close();
 });

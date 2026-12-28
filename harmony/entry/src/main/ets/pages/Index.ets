@@ -460,7 +460,7 @@ struct Index {
   @Local confirmingScan: boolean = false;
   @Local verifyingTrust: boolean = false;
   private requestingCameraPermission: boolean = false;
-  private scanAllowWide: boolean = false;
+  private scanAllowWide: boolean = false; private compactScanActive: boolean = false;
   @Local directionPermissionRoutes:AllChatActions=new AllChatActions();
   @Local conversationGroupActions: ConversationGroupActions = new ConversationGroupActions();
   @Local private dismissSearchRevision: number = 0;
@@ -1709,7 +1709,7 @@ struct Index {
   }
   private extensionMenus(name: string, param: Object): NavigationMenuItem[] { return [{ value: tr('refresh'), symbolIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_clockwise')).fontColor([Colors.ink]), action: () => { if (this.activeChild === this.childKey(name, param)) this.extensionRefreshRevision++; } }]; }
   private clearPairTransport(): void {
-    this.confirmingScan = false; this.verifyingTrust = false; this.scanAllowWide = false;
+    this.confirmingScan = false; this.verifyingTrust = false; this.scanAllowWide = false; this.compactScanActive = false;
     this.pairSsh.clear(); this.editingPairSsh = false;
     this.pairAccessID = ''; this.pairAccessSecret = ''; this.pairAccessExpanded = false;
   }
@@ -1718,11 +1718,13 @@ struct Index {
       isWideConnect: this.showSheet && this.sheetKind === 'connect' && this.wide(),
       pairByPassword: this.pairByPassword, passwordAuthorizing: this.passwordAuthorizing, editingPairSsh: this.editingPairSsh,
       pairAccessID: this.pairAccessID, pairAccessSecret: this.pairAccessSecret, pairAccessExpanded: this.pairAccessExpanded,
-      pairSshConfigured: this.pairSsh.configured, verifyingTrust: this.verifyingTrust, confirmingScan: this.confirmingScan
+      pairSshConfigured: this.pairSsh.configured, verifyingTrust: this.verifyingTrust, confirmingScan: this.confirmingScan,
+      compactScanActive: this.compactScanActive, scanAllowWide: this.scanAllowWide
     });
     if (!plan.reconcile) return false;
     if (plan.bumpPairingRevision) this.pairingRevision++;
     if (plan.cancelPasswordLogin) phonePasswordLogin.cancel();
+    if (plan.retireCompactScan) { this.scanRevision++; this.scanning = false; this.confirmingScan = false; this.compactScanActive = false; this.scanAllowWide = false; }
     this.pairByPassword = false; this.passwordAuthorizing = false;
     if (plan.clearTransport) this.clearPairTransport();
     else { this.editingPairSsh = false; this.pairAccessExpanded = false; }
@@ -1799,7 +1801,11 @@ struct Index {
 
   private confirmScannedPairing(value: string): void { runIndexConfirmScannedPairing(this.pairingHost(), value); }
 
-  private async choosePairingPhoto(useSystemScan: boolean = false, allowWide: boolean = false): Promise<void> { await runIndexChoosePairingPhoto(this.pairingHost(), useSystemScan, allowWide); }
+  private async choosePairingPhoto(useSystemScan: boolean = false, allowWide: boolean = false): Promise<void> {
+    if (!allowWide) this.compactScanActive = true;
+    try { await runIndexChoosePairingPhoto(this.pairingHost(), useSystemScan, allowWide); }
+    finally { if (!allowWide) this.compactScanActive = false; }
+  }
 
   private async connect(): Promise<void> { this.reconcileWidePairingState(); await runIndexConnectPairing(this.pairingHost()); }
   private async redeem(pairing: Pairing, target: PairingTarget, admit: () => boolean): Promise<void> {

@@ -625,8 +625,14 @@ export function runIndexConfirmScannedPairing(host: IndexPairingHost, value: str
   const pairing = Pairing.parse(value);
   const revision = host.nextScanRevision();
   const active = (): boolean => host.isScanActive(revision);
-  const cancel = (): void => { if (active()) host.setConfirmingScan(false); };
+  const cancel = (): void => {
+    if (active() || (revision === host.getScanRevision() && host.getConfirmingScan())) host.setConfirmingScan(false);
+  };
   host.setConfirmingScan(true);
+  if (!active()) {
+    host.setConfirmingScan(false);
+    return;
+  }
   try {
     host.uiContext.showAlertDialog({
       title: tr('phone_pair_title'),
@@ -636,7 +642,10 @@ export function runIndexConfirmScannedPairing(host: IndexPairingHost, value: str
       secondaryButton: {
         value: tr('connect'),
         action: () => {
-          if (!active()) return;
+          if (!active()) {
+            if (revision === host.getScanRevision() && host.getConfirmingScan()) host.setConfirmingScan(false);
+            return;
+          }
           host.setConfirmingScan(false);
           host.onScannedConfirmed(value);
         }
