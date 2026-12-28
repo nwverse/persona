@@ -1,6 +1,8 @@
 package ledger
 
 import (
+	"fmt"
+
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
@@ -71,6 +73,25 @@ func S2DiagnoseRule(s *State, st *store.State, r *LedgerRule, asOf string) S2Rul
 	memW, memS := map[string]bool{}, map[string]bool{}
 	verW, verS := map[string]bool{}, map[string]bool{}
 	verifiedQuotes := 0
+	seenEvidence := map[string]bool{}
+	scanVerified := func(item *entry.Entry) {
+		if item == nil {
+			return
+		}
+		for i, ev := range st.EntryEvidence(item) {
+			key := fmt.Sprintf("%s#%d", item.ID, i)
+			if seenEvidence[key] {
+				continue
+			}
+			seenEvidence[key] = true
+			hint := st.QuoteHint(ev.Ref)
+			if entry.IsVerifiedOwnerEvidenceResolved(ev, hint, st.QuoteOf(ev), true) {
+				verifiedQuotes++
+				if wk := entry.ISOWeekOfDay(ev.Day); wk != "" { verW[wk] = true }
+				if sc := entry.SceneTypeOfEvidenceWithHint(ev, hint); sc != "" { verS[sc] = true }
+			}
+		}
+	}
 	batch := newIndexOnlyBatchCtx(s, st, asOf, pol)
 	for _, root := range batch.backingEntries(r, st) {
 		for _, item := range expandEntryForHydration(st, root) {
@@ -83,10 +104,17 @@ func S2DiagnoseRule(s *State, st *store.State, r *LedgerRule, asOf string) S2Rul
 					if wk := entry.ISOWeekOfDay(ev.Day); wk != "" { defW[wk] = true }
 				}
 				if sc := entry.SceneTypeOfEvidenceWithHint(ev, hint); sc != "" { allS[sc] = true }
-				if entry.IsVerifiedOwnerEvidenceResolved(ev, hint, st.QuoteOf(ev), true) {
-					verifiedQuotes++
-					if wk := entry.ISOWeekOfDay(ev.Day); wk != "" { verW[wk] = true }
-					if sc := entry.SceneTypeOfEvidenceWithHint(ev, hint); sc != "" { verS[sc] = true }
+			}
+			scanVerified(item)
+		}
+		if len(root.Members) > 0 && (root.Grain == entry.Class || root.Grain == entry.Abstract) {
+			for _, mid := range root.Members {
+				m := st.Entries[mid]
+				if m == nil && st.ColdStore() != nil {
+					m, _, _ = st.ColdStore().LookupEntry(mid)
+				}
+				if m != nil && m.Live() && m.Grain != entry.Abstract {
+					scanVerified(m)
 				}
 			}
 		}
