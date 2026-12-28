@@ -68,26 +68,17 @@ type answer struct {
 	result          assistantwire.ContextResult
 	standingSection string
 	standingScope   string
-	standingSeq     uint64
 	asked           time.Time
 }
 
-// standingState holds the last confirmed non-empty standing section independently of Book.last.
-// It does not expire on standInFor (5m); it is cleared only when a healthy read confirms an empty
-// standing list for that scope (or when an isolated caller is denied standing memory).
-type standingState struct {
-	section string
-	seq     uint64
-}
-
-// Book keeps each conversation's last answer, scope-shared independent last-good standing sections,
+// Book keeps each conversation's last answer, scope-shared independent last-good standing sections
+// (immune to standInFor; cleared only on a confirmed healthy empty read for that scope or isolated denial),
 // and reads that outlived their message. The zero value is ready.
 type Book struct {
-	mu          sync.Mutex
-	last        map[caller]answer
-	late        map[caller]*reading
-	standing    map[standingSlot]standingState
-	standingSeq uint64
+	mu       sync.Mutex
+	last     map[caller]answer
+	late     map[caller]*reading
+	standing map[standingSlot]string
 }
 
 // Answer runs read for one request of machine and answers within the budget. An ack, and the recovery a compaction hook
@@ -197,24 +188,18 @@ func (b *Book) finish(who caller, r *reading, work context.Context, logf func(st
 		res.Text = strings.ReplaceAll(res.Text, r.turnOnly, "")
 	}
 	slot := slotFor(who, standingScope)
-	var seq uint64
 	if standingSec != "" {
 		if b.standing == nil {
-			b.standing = map[standingSlot]standingState{}
+			b.standing = map[standingSlot]string{}
 		}
-		b.standingSeq++
-		seq = b.standingSeq
-		b.standing[slot] = standingState{section: standingSec, seq: seq}
+		b.standing[slot] = standingSec
 	} else if recorded && confirmedEmpty {
 		delete(b.standing, slot)
-	} else {
-		seq = b.standing[slot].seq
 	}
 	b.last[who] = answer{
 		result:          res,
 		standingSection: standingSec,
 		standingScope:   standingScope,
-		standingSeq:     seq,
 		asked:           r.asked,
 	}
 }
@@ -225,10 +210,11 @@ func (b *Book) lastLocked(who caller) (answer, bool) {
 }
 
 // buildStandIn prepares the stand-in context outside b.mu so any live standing resolver can run
-// without lock contention. It brings the snapshot's timestamp up to now, resolves the live-filtered
-// or same-scope shared standing section (replacing an older standing block or appending when missing),
-// and strips any entries that were revoked, disabled, marked wrong, or disallowed by privacy/scope rules.
-func (b *Book) buildStandIn(ctx context.Context, who caller, a answer, ok bool, cachedStanding standingState, resolver StandingResolverFunc, mayStandIn bool) assistantwire.ContextResult {
+// without lock contention. It brings the snapshot's timestamp up to now, prefers the live-filtered
+// standing section whenever available (falling back to the same visibility scope's last confirmed
+// standing list only when live resolution returns unconfirmed empty or times out), and strips any
+// entries that were revoked, disabled, marked wrong, or disallowed by privacy/scope rules.
+func (b *Book) buildStandIn(ctx context.Context, who caller, a answer, ok bool, cachedStanding string, resolver StandingResolverFunc, mayStandIn bool) assistantwire.ContextResult {
 	if !ok || !mayStandIn {
 		return assistantwire.ContextResult{}
 	}
@@ -236,7 +222,7 @@ func (b *Book) buildStandIn(ctx context.Context, who caller, a answer, ok bool, 
 	if !ok {
 		return assistantwire.ContextResult{}
 	}
-	desiredStanding := cachedStanding.section
+	desiredStanding := cachedStanding
 	if resolver != nil {
 		if liveSec, liveScope, confirmedEmpty, resolved := resolveStandingBounded(ctx, resolver); resolved {
 			scope := liveScope
@@ -248,18 +234,10 @@ func (b *Book) buildStandIn(ctx context.Context, who caller, a answer, ok bool, 
 			switch {
 			case liveSec != "":
 				if b.standing == nil {
-					b.standing = map[standingSlot]standingState{}
+					b.standing = map[standingSlot]string{}
 				}
-				shared := b.standing[slot]
-				// If this conversation's stale local pin returned the exact pre-upgrade snapshot standing block
-				// while the same visibility scope already recorded a newer shared list, upgrade to the shared list.
-				if scope != "" && a.standingSection != "" && liveSec == a.standingSection && shared.section != "" && shared.seq > a.standingSeq {
-					desiredStanding = shared.section
-				} else {
-					b.standingSeq++
-					b.standing[slot] = standingState{section: liveSec, seq: b.standingSeq}
-					desiredStanding = liveSec
-				}
+				b.standing[slot] = liveSec
+				desiredStanding = liveSec
 			case confirmedEmpty:
 				if scope != "" {
 					delete(b.standing, slot)
@@ -270,7 +248,7 @@ func (b *Book) buildStandIn(ctx context.Context, who caller, a answer, ok bool, 
 			default:
 				// Unconfirmed empty (e.g. extension timeout): use the same visibility scope's latest
 				// successful standing list (never borrowing from any other visibility scope).
-				desiredStanding = b.standing[slot].section
+				desiredStanding = b.standing[slot]
 			}
 			b.mu.Unlock()
 		}

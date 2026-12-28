@@ -546,32 +546,39 @@ func TestStandInPreservesBackgroundAndRefreshesStandingAcrossCompaction(t *testi
 			close(releaseA)
 			synctest.Wait()
 
-			// Step 4b: Even if a stale per-session pin returns the exact old 2 rules while same-scope shared
-			// cache already holds the newer 16 rules, stand-in automatically upgrades to the 16 rules.
-			ask(t, &b, "mac", "leader-old-2", func(ctx context.Context) (any, bool, error) {
+			// Step 4b: Deleted rule must never be resurrected from the same-scope shared cache:
+			// (1) Conversation A gets L; (2) rule e is added and Conversation B stores L+e in the shared slot;
+			// (3) user deletes e so live read returns L again; (4) Conversation A times out and stands in with
+			// live-resolved L — stand-in must emit L (never resurrecting e) and refresh the shared slot to L.
+			listL := standingBlock("keep rule #01", "keep rule #02")
+			listLPlusE := standingBlock("keep rule #01", "keep rule #02", "deleted rule e")
+			ask(t, &b, "mac", "leader-a", func(ctx context.Context) (any, bool, error) {
 				contextbudget.AuthorizedWithStanding(ctx, func(rctx context.Context) string {
-					return memrecall.ReportStandingScoped(rctx, old2, scopeLeader, false)
+					return memrecall.ReportStandingScoped(rctx, listL, scopeLeader, false)
 				})
-				sec := memrecall.ReportStandingScoped(ctx, old2, scopeLeader, false)
-				return assistantwire.ContextResult{Text: snapshotAt(time.Now().UTC(), "- Tasks: leader-old-2-bg\n"+sec)}, true, nil
+				sec := memrecall.ReportStandingScoped(ctx, listL, scopeLeader, false)
+				return assistantwire.ContextResult{Text: snapshotAt(time.Now().UTC(), "- Tasks: leader-a-bg\n"+sec)}, true, nil
 			})
-			ask(t, &b, "mac", "leader-sibling", func(ctx context.Context) (any, bool, error) {
+			ask(t, &b, "mac", "leader-b", func(ctx context.Context) (any, bool, error) {
 				contextbudget.AuthorizedWithStanding(ctx, func(rctx context.Context) string {
-					return memrecall.ReportStandingScoped(rctx, new16, scopeLeader, false)
+					return memrecall.ReportStandingScoped(rctx, listLPlusE, scopeLeader, false)
 				})
-				sec := memrecall.ReportStandingScoped(ctx, new16, scopeLeader, false)
-				return assistantwire.ContextResult{Text: snapshotAt(time.Now().UTC(), "- Tasks: sibling-bg-2\n"+sec)}, true, nil
+				sec := memrecall.ReportStandingScoped(ctx, listLPlusE, scopeLeader, false)
+				return assistantwire.ContextResult{Text: snapshotAt(time.Now().UTC(), "- Tasks: leader-b-bg\n"+sec)}, true, nil
 			})
 			releaseB := make(chan struct{})
-			resB, _ := ask(t, &b, "mac", "leader-old-2", func(ctx context.Context) (any, bool, error) {
+			resB, _ := ask(t, &b, "mac", "leader-a", func(ctx context.Context) (any, bool, error) {
 				contextbudget.AuthorizedWithStanding(ctx, func(rctx context.Context) string {
-					return memrecall.ReportStandingScoped(rctx, old2, scopeLeader, false)
+					return memrecall.ReportStandingScoped(rctx, listL, scopeLeader, false)
 				})
 				<-releaseB
 				return ready("")(ctx)
 			})
-			if strings.Contains(resB.Text, "legacy pre-hotfix rule #01") || !strings.Contains(resB.Text, "upgraded scope rule #16") {
-				t.Fatalf("stale 2-rule pin was not auto-upgraded to same-scope shared 16 rules:\n%s", resB.Text)
+			if strings.Contains(resB.Text, "deleted rule e") {
+				t.Fatalf("stand-in resurrected deleted rule e from shared cache:\n%s", resB.Text)
+			}
+			if !strings.Contains(resB.Text, "keep rule #01") || !strings.Contains(resB.Text, "keep rule #02") {
+				t.Fatalf("stand-in lost active rules in L:\n%s", resB.Text)
 			}
 			close(releaseB)
 			synctest.Wait()
