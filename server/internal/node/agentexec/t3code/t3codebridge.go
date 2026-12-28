@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"github.com/nwverse/persona/server/internal/agentjson"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agentutil"
+	"maps"
 	"net"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -255,6 +257,7 @@ type t3codeBridge struct {
 	threads   map[string]t3codeThreadListed        // T3 thread id -> last listed
 	asks      map[string]*t3codeAsk                // "<thread id>/<request id>" -> a question's card (t3codebridge_questions.go)
 	waiting   map[string]*t3codeWaiting            // Persona session_id -> a start with no first message (t3codebridge_waiting.go)
+	started   map[string]*t3codeStarted            // T3 thread id -> thread launched directly via startThread, kept until t3_thread_list includes it
 	efforts   map[string]*t3codeEffort             // T3 thread id -> the thinking effort Persona started it with (t3codebridge_modes.go)
 	worktrees map[string]*t3codeRememberedWorktree // T3 thread id -> worktree path Persona launched it in (t3codebridge_worktree.go)
 	queues    map[string]t3codeQueueSeen           // T3 thread id -> its queued messages as last read (t3codebridge_queue.go)
@@ -318,6 +321,14 @@ type t3codeThreadListed struct {
 	read bool
 }
 
+// t3codeStarted is a thread launched directly via startThread (with a prompt), kept until
+// t3_thread_list includes it (or session.close archives it) so a stale in-flight refresh or
+// projection lag cannot drop its session mapping or let checkIdle report idle early.
+type t3codeStarted struct {
+	thread  t3codeThreadListed
+	project t3codeProject
+}
+
 func newT3CodeBridge(mcp *t3codeMCP, conn net.Conn, logf func(string, ...any)) *t3codeBridge {
 	return &t3codeBridge{
 		mcp:         mcp,
@@ -329,6 +340,7 @@ func newT3CodeBridge(mcp *t3codeMCP, conn net.Conn, logf func(string, ...any)) *
 		threads:     map[string]t3codeThreadListed{},
 		asks:        map[string]*t3codeAsk{},
 		waiting:     map[string]*t3codeWaiting{},
+		started:     map[string]*t3codeStarted{},
 		efforts:     map[string]*t3codeEffort{},
 		worktrees:   map[string]*t3codeRememberedWorktree{},
 		queues:      map[string]t3codeQueueSeen{},
@@ -453,6 +465,7 @@ func (b *t3codeBridge) refresh(ctx context.Context) error {
 		byID[th.ThreadID] = th
 	}
 	out = append(out, b.waitingRowsLocked(threadOf, byID, complete)...)
+	out = append(out, b.startedRowsLocked(threadOf, byID, projects)...)
 	for tid, e := range b.efforts {
 		if _, ok := byID[tid]; !ok && e.listed && complete { // listed once and no more (archived, deleted)
 			delete(b.efforts, tid)
@@ -694,5 +707,44 @@ func (b *t3codeBridge) checkIdle(ctx context.Context) bool {
 			return false
 		}
 	}
+	for tid := range b.started {
+		if !seen[tid] {
+			return false
+		}
+	}
 	return len(b.asks) == 0
+}
+
+// startedRowsLocked keeps directly launched threads routable and visible across stale refreshes
+// until t3_thread_list includes them, then retires each entry so later archiving or deletion is
+// not resurrected. b.mu held.
+func (b *t3codeBridge) startedRowsLocked(threadOf map[string]string, byID map[string]t3codeThreadListed, projects map[string]t3codeProject) []agentjson.Object {
+	var out []agentjson.Object
+	for _, tid := range slices.Sorted(maps.Keys(b.started)) {
+		st := b.started[tid]
+		if _, listed := byID[tid]; listed {
+			delete(b.started, tid)
+			continue
+		}
+		th := st.thread
+		if e := b.efforts[tid]; e != nil {
+			th.effort = e.level
+		}
+		if rw := b.worktrees[tid]; rw != nil && th.worktreePath == "" {
+			th.worktreePath = rw.path
+		}
+		proj := st.project
+		if p, ok := projects[th.ProjectID]; ok {
+			proj = p
+		}
+		row, sid := mapT3CodeThread(th, proj)
+		if sid == "" {
+			delete(b.started, tid)
+			continue
+		}
+		out = append(out, row)
+		threadOf[sid] = tid
+		byID[tid] = th
+	}
+	return out
 }

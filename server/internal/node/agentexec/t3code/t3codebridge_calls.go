@@ -142,6 +142,9 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		if err != nil {
 			return nil, err
 		}
+		b.mu.Lock()
+		delete(b.started, threadID)
+		b.mu.Unlock()
 		b.wakeSoon()
 		return ok, nil
 	default:
@@ -369,6 +372,10 @@ func (b *t3codeBridge) startThread(ctx context.Context, cwd, prompt string, pics
 	b.mu.Lock()
 	b.threadOf[sid] = th.ThreadID
 	b.threads[th.ThreadID] = th
+	if b.started == nil {
+		b.started = map[string]*t3codeStarted{}
+	}
+	b.started[th.ThreadID] = &t3codeStarted{thread: th, project: p}
 	b.rememberEffortLocked(th)
 	b.rememberWorktreeLocked(th)
 	b.mu.Unlock()
