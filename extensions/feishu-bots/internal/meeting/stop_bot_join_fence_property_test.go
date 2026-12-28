@@ -16,9 +16,10 @@ import (
 )
 
 type joinGate struct {
-	entered chan struct{}
-	release chan struct{}
-	once    sync.Once
+	entered   chan struct{}
+	release   chan struct{}
+	cancelled chan struct{}
+	once      sync.Once
 }
 
 func TestMeetingJoinStopGenerationFenceProperty(t *testing.T) {
@@ -33,7 +34,6 @@ func TestMeetingJoinStopGenerationFenceProperty(t *testing.T) {
 				gatesMu     sync.Mutex
 				gates       = map[string]*joinGate{}
 				greetings   = map[string]int{}
-				cancelled   int
 				greetingsMu sync.Mutex
 			)
 			fakeFeishu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,9 +60,7 @@ func TestMeetingJoinStopGenerationFenceProperty(t *testing.T) {
 					case <-gate.release:
 						_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]string{"meeting_id": "vc_mt_" + no}})
 					case <-r.Context().Done():
-						gatesMu.Lock()
-						cancelled++
-						gatesMu.Unlock()
+						close(gate.cancelled)
 						return
 					}
 				case "/open-apis/vc/v1/bots/message":
@@ -108,7 +106,11 @@ func TestMeetingJoinStopGenerationFenceProperty(t *testing.T) {
 			for i := 0; i < joinsPerSeed; i++ {
 				no := fmt.Sprintf("%09d", 700000000+i)
 				meetingID := "vc_mt_" + no
-				gate := &joinGate{entered: make(chan struct{}), release: make(chan struct{})}
+				gate := &joinGate{
+					entered:   make(chan struct{}),
+					release:   make(chan struct{}),
+					cancelled: make(chan struct{}),
+				}
 				gatesMu.Lock()
 				gates[no] = gate
 				gatesMu.Unlock()
@@ -127,8 +129,15 @@ func TestMeetingJoinStopGenerationFenceProperty(t *testing.T) {
 				stopWhileJoining := i == 0 || (i >= 2 && rng.Intn(2) == 0)
 				if stopWhileJoining {
 					mgr.StopBot(bot.ID)
+					// The client can return before the server sees cancellation.
+					// Releasing the handler here would race its request context.
+					select {
+					case <-gate.cancelled:
+					case <-time.After(3 * time.Second):
+						close(gate.release)
+						t.Fatalf("seed %d join %d: server did not observe StopBot cancellation", seed, i)
+					}
 					res := <-done
-					close(gate.release)
 					if res.err == nil {
 						t.Fatalf("seed %d join %d: stopped in-flight join published %+v", seed, i, res.rec)
 					}
@@ -182,12 +191,6 @@ func TestMeetingJoinStopGenerationFenceProperty(t *testing.T) {
 			if fencedJoins == 0 || publishedJoins == 0 || stoppedPublished == 0 || greetingsSkipped == 0 {
 				t.Fatalf("seed %d: vacuous coverage fenced=%d published=%d stoppedPublished=%d greetingsSkipped=%d",
 					seed, fencedJoins, publishedJoins, stoppedPublished, greetingsSkipped)
-			}
-			gatesMu.Lock()
-			cancelledCount := cancelled
-			gatesMu.Unlock()
-			if cancelledCount == 0 {
-				t.Fatalf("seed %d: StopBot never cancelled an in-flight join RPC", seed)
 			}
 			if active := mgr.ActiveMeetings(bot.ID); len(active) != 0 {
 				t.Fatalf("seed %d: active sessions remained after StopBot: %+v", seed, active)
