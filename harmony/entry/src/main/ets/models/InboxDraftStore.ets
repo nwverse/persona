@@ -61,6 +61,24 @@ class InboxReplyEdit {
   }
 }
 
+class DraftLeaseBinding {
+  readonly valid: () => boolean;
+  readonly read: () => Promise<string>;
+  readonly write: (value: string) => Promise<void>;
+  readonly compareAndWrite?: (expected: string, value: string) => Promise<void>;
+  constructor(key: string, client: ClientModel, lease?: ClientViewLease) {
+    const scope = client.scope();
+    this.valid = lease ? lease.valid : (): boolean => client.scope() === scope;
+    this.read = lease ? lease.read : (): Promise<string> => client.loadView(key);
+    this.write = lease ? lease.write : (value: string): Promise<void> => client.saveView(key, value);
+    this.compareAndWrite = lease?.compareAndWrite;
+  }
+}
+
+function isClosedHandleError(failure: Error): boolean {
+  return failure.message === 'storage_unavailable' || failure.message === 'cache_unavailable';
+}
+
 // Windows on a draft share the edit clock and ordered writes. A closed sheet
 // releases its reader, but a pending delivery or unsaved edit retains the draft.
 export class InboxDraftStore {
@@ -82,6 +100,8 @@ export class InboxDraftStore {
     if (!draft || !draft.valid()) {
       draft = new InboxDraftStore(store, identity, key, client, lease);
       store.set(identity, draft);
+    } else {
+      draft.attachBinding(client, lease);
     }
     draft.retain();
     return draft;
@@ -91,10 +111,7 @@ export class InboxDraftStore {
   readonly edits: EditorRevision = new EditorRevision();
   private readonly store: Map<string, InboxDraftStore>;
   private readonly identity: string;
-  private readonly validLease: () => boolean;
-  private readonly readLease: () => Promise<string>;
-  private readonly writeLease: (value: string) => Promise<void>;
-  private readonly compareAndWrite?: (expected: string, value: string) => Promise<void>;
+  private readonly bindings: Map<ClientModel, DraftLeaseBinding> = new Map();
   private readonly listeners: Set<() => void> = new Set();
   private readonly deliveryListeners: Set<(state: string, clearedRevision: number) => Promise<void>> = new Set();
   private deliveryId: string = '';
@@ -104,20 +121,52 @@ export class InboxDraftStore {
   private latest: string | undefined = undefined;
   private writes: Promise<void> = Promise.resolve();
   private pending: number = 0;
+  private pendingEdits: number = 0;
+  private pendingEdit: InboxReplyEdit | undefined = undefined;
   private conflictEpoch: number = 0;
   private unsaved: boolean = false;
 
   private constructor(store: Map<string, InboxDraftStore>, identity: string, key: string, client: ClientModel,
     lease?: ClientViewLease) {
     this.store = store; this.identity = identity; this.key = key;
-    const scope = client.scope();
-    this.validLease = lease ? lease.valid : (): boolean => client.scope() === scope;
-    this.readLease = lease ? lease.read : (): Promise<string> => client.loadView(key);
-    this.writeLease = lease ? lease.write : (value: string): Promise<void> => client.saveView(key, value);
-    this.compareAndWrite = lease?.compareAndWrite;
+    this.attachBinding(client, lease);
   }
 
-  valid(): boolean { return this.validLease(); }
+  private attachBinding(client: ClientModel, lease?: ClientViewLease): void {
+    const next = new DraftLeaseBinding(this.key, client, lease);
+    this.bindings.set(client, next);
+    for (const pair of Array.from(this.bindings.entries())) {
+      if (pair[0] !== client && !pair[1].valid()) this.bindings.delete(pair[0]);
+    }
+  }
+
+  private liveBindings(): DraftLeaseBinding[] {
+    const out: DraftLeaseBinding[] = [];
+    for (const pair of Array.from(this.bindings.entries())) {
+      if (pair[1].valid()) out.push(pair[1]);
+      else this.bindings.delete(pair[0]);
+    }
+    return out;
+  }
+
+  private async readLease(): Promise<string> {
+    const candidates = this.liveBindings();
+    if (!candidates.length) throw new Error('request_updated');
+    let lastError: Error | undefined = undefined;
+    for (let i = 0; i < candidates.length; i++) {
+      try {
+        return await candidates[i].read();
+      } catch (failure) {
+        const err = failure as Error;
+        if (!isClosedHandleError(err) || i === candidates.length - 1) throw err;
+        lastError = err;
+      }
+    }
+    throw lastError || new Error('storage_unavailable');
+  }
+
+  valid(): boolean { return this.liveBindings().length > 0; }
+  epoch(): number { return this.conflictEpoch; }
   retain(): void { this.readers++; }
   release(): void { this.readers--; this.prune(); }
   private prune(): void {
@@ -126,15 +175,23 @@ export class InboxDraftStore {
     }
   }
 
-  async load(): Promise<void> {
+  async load(stillCurrent?: () => boolean): Promise<void> {
     if (!this.valid()) throw new Error('request_updated');
     if (this.saved !== undefined && this.latest !== undefined) return;
     const version = this.edits.capture();
     const raw = await this.readLease();
     if (!this.valid()) throw new Error('request_updated');
-    if (this.edits.current(version) && (this.saved === undefined || this.latest === undefined)) {
-      this.saved = raw;
-      this.latest = raw;
+    if (stillCurrent && !stillCurrent()) return;
+    if (this.saved === undefined) {
+      if (this.edits.current(version) && this.latest === undefined) {
+        this.saved = raw;
+        this.latest = raw;
+      } else if (this.unsaved && this.pendingEdit) {
+        this.saved = raw;
+        this.latest = this.pendingEdit.branch(raw);
+        this.edits.edit();
+        this.publishConflict();
+      }
     }
   }
 
@@ -204,7 +261,7 @@ export class InboxDraftStore {
 
   // Capture the writer's displayed revision before advancing the shared clock.
   editReply(displayed: number, editor: string, payload: string): Promise<void> {
-    if (this.saved === undefined) {
+    if (this.saved === undefined && this.pendingEdits === 0) {
       return this.ordered(async (): Promise<void> => {
         throw new Error('request_updated');
       });
@@ -251,82 +308,137 @@ export class InboxDraftStore {
 
   save(raw: string): Promise<void> { return this.persist(raw); }
 
+  saveAtEpoch(expectedEpoch: number, raw: string): Promise<void> {
+    return this.persist(raw, undefined, undefined, expectedEpoch);
+  }
+
   // Automatic writebacks may consume only the value known when admitted.
   // A queued edit can discover an external conflict before an ACK runs.
   saveReplyState(raw: string): Promise<void> { return this.persist(raw, undefined, this.value()); }
 
   private async write(expected: string, raw: string): Promise<void> {
-    if (!this.valid()) throw new Error('request_updated');
-    if (this.compareAndWrite) await this.compareAndWrite(expected, raw);
-    else await this.writeLease(raw);
+    const candidates = this.liveBindings();
+    if (!candidates.length) throw new Error('request_updated');
+    let lastError: Error | undefined = undefined;
+    for (let i = 0; i < candidates.length; i++) {
+      try {
+        const binding = candidates[i];
+        if (binding.compareAndWrite) await binding.compareAndWrite(expected, raw);
+        else await binding.write(raw);
+        return;
+      } catch (failure) {
+        const err = failure as Error;
+        if (!isClosedHandleError(err) || i === candidates.length - 1) throw err;
+        lastError = err;
+      }
+    }
+    throw lastError || new Error('storage_unavailable');
   }
 
-  private persist(raw: string, edit?: InboxReplyEdit, predecessor?: string): Promise<void> {
-    const epoch = this.conflictEpoch;
-    if (this.saved === undefined) {
+  private persist(raw: string, edit?: InboxReplyEdit, predecessor?: string, expectedEpoch?: number): Promise<void> {
+    const epoch = expectedEpoch !== undefined ? expectedEpoch : this.conflictEpoch;
+    if (edit) {
+      if (this.saved === undefined && this.pendingEdits === 0) {
+        return this.ordered(async (): Promise<void> => {
+          throw new Error('request_updated');
+        });
+      }
+      this.pendingEdits++;
+      this.pendingEdit = edit;
+      this.latest = raw;
+      return this.ordered(async (): Promise<void> => {
+        try {
+          if (!this.valid()) throw new Error('request_updated');
+          const rebasedFromConflict = epoch !== this.conflictEpoch;
+          if (this.saved === undefined) {
+            this.saved = await this.readLease();
+            if (!this.valid()) throw new Error('request_updated');
+          }
+          let expected = this.saved;
+          // An external writer or preceding non-edit reload may have advanced the
+          // baseline while this user edit waited in the queue. Preserve both branches.
+          let next = rebasedFromConflict || (expected.includes('"reply_variants"') && replyVersions(expected).size > 1) ?
+            edit.branch(expected) : raw;
+          for (let attempt = 0; ; attempt++) {
+            try {
+              await this.write(expected, next);
+              break;
+            } catch (failure) {
+              if ((failure as Error).message !== 'request_updated' || !this.valid() || attempt >= 2) throw failure as Error;
+              expected = await this.readLease();
+              next = edit.branch(expected);
+            }
+          }
+          this.saved = next;
+          this.unsaved = false;
+          if (this.pendingEdit === edit) this.pendingEdit = undefined;
+          if (this.latest === raw && next !== raw) {
+            this.latest = next;
+            this.edits.edit();
+            this.publishConflict();
+          }
+        } catch (failure) {
+          this.unsaved = this.valid();
+          throw failure as Error;
+        } finally {
+          this.pendingEdits--;
+        }
+      });
+    }
+
+    if (this.saved === undefined || epoch !== this.conflictEpoch) {
       return this.ordered(async (): Promise<void> => {
         throw new Error('request_updated');
       });
     }
-    this.latest = raw;
+    if (this.pendingEdits === 0) this.latest = raw;
     return this.ordered(async (): Promise<void> => {
       try {
         if (epoch !== this.conflictEpoch || this.saved === undefined) throw new Error('request_updated');
-        let expected = this.saved;
+        const expected = this.saved;
         if (predecessor !== undefined && predecessor !== expected && !this.unsaved) {
-          if (this.latest === raw) {
+          if (this.pendingEdits === 0 && this.latest === raw) {
             this.latest = expected;
             this.edits.reset();
             this.publishConflict();
           }
           return;
         }
-        // An external writer may already have created a conflict while this
-        // edit waited in the queue. Preserve the other branches on that path.
-        let next = edit && expected.includes('"reply_variants"') && replyVersions(expected).size > 1 ?
-          edit.branch(expected) : raw;
-        for (let attempt = 0; ; attempt++) {
-          try {
-            await this.write(expected, next);
-            break;
-          } catch (failure) {
-            if (!edit || (failure as Error).message !== 'request_updated' || !this.valid() || attempt >= 2) throw failure as Error;
-            expected = await this.readLease();
-            next = edit.branch(expected);
-          }
-        }
-        this.saved = next;
-        this.unsaved = false;
-        if (this.latest === raw && next !== raw) {
-          this.latest = next;
-          this.edits.edit();
-          this.publishConflict();
-        }
+        await this.write(expected, raw);
+        this.saved = raw;
+        if (this.pendingEdits === 0) this.unsaved = false;
       } catch (failure) {
         // ACKs and previews cannot rebase on an external edit. Transient I/O
         // errors retain the unsaved value across the last reader detaching.
         if (epoch !== this.conflictEpoch) throw failure as Error;
         const conflict = (failure as Error).message === 'request_updated';
-        this.unsaved = this.saved !== undefined && (!conflict || !!edit) && this.valid();
-        if (conflict && !edit) {
+        if (conflict) {
           this.conflictEpoch++;
           this.saved = undefined;
-          this.latest = undefined;
-          this.edits.reset();
+          if (this.pendingEdits === 0) {
+            this.latest = undefined;
+            this.edits.reset();
+            this.unsaved = false;
+          } else {
+            this.unsaved = this.valid();
+          }
           if (this.valid()) {
             try {
               const external = await this.readLease();
               if (this.valid() && this.saved === undefined) {
                 this.saved = external;
-                this.latest = external;
-                this.edits.reset();
+                if (this.pendingEdits === 0) {
+                  this.latest = external;
+                  this.edits.reset();
+                }
               }
             } catch (_) {
-              // Keep saved/latest undefined and unsaved=false so reopen or next load recovers cleanly.
-              this.unsaved = false;
+              if (this.pendingEdits === 0) this.unsaved = false;
             }
           }
-          this.publishConflict();
+          if (this.pendingEdits === 0) this.publishConflict();
+        } else {
+          this.unsaved = (this.saved !== undefined || this.pendingEdits > 0) && this.valid();
         }
         throw failure as Error;
       }

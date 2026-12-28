@@ -52,6 +52,7 @@ export class InboxMailDraft {
   private submitted: InboxMailComposeSnapshot | undefined = undefined;
   private writes: Promise<void> = Promise.resolve();
   private readers: number = 0;
+  private storeEpoch: number = 0;
   private clearPending: boolean = false;
   private stopObserving?: () => void;
   @Trace ready: boolean = false;
@@ -72,6 +73,7 @@ export class InboxMailDraft {
   private async restore(): Promise<void> {
     try {
       await this.store.load();
+      this.storeEpoch = this.store.epoch();
       const raw = this.store.value();
       if (raw) {
         const record = Wire.parse(raw);
@@ -116,8 +118,12 @@ export class InboxMailDraft {
   // The local journal is scoped to the captured Hub and manager. Only an exact terminal
   // receipt can consume an uncertain delivery. Missing, pending and unknown all stay blocked.
   async reconcile(repo: HubRepository, manager: string, clientOps: boolean = false, current?: () => boolean): Promise<void> {
-    if (this.readers && this.ready && !this.busy && this.clearPending && this.store.valid() && (!current || current())) {
-      if (await this.persist() && this.state === 'sent' && !this.text) this.state = 'draft';
+    if (this.clearPending && this.store.epoch() !== this.storeEpoch) {
+      this.clearPending = false;
+    }
+    if (this.readers && this.ready && !this.busy && this.clearPending && this.store.valid() &&
+      this.store.epoch() === this.storeEpoch && (!current || current())) {
+      if (await this.persist() === 'saved' && this.state === 'sent' && !this.text) this.state = 'draft';
     }
     const sent = this.submitted, journal = repo.mutations;
     if (!this.readers || !sent || !journal || this.busy || !this.ready || !this.blocked()) return;
@@ -153,8 +159,8 @@ export class InboxMailDraft {
     this.stopWatching();
     this.error = '';
     this.complete(sent, state === 'done');
-    void this.persist().then((saved: boolean): void => {
-      if (!saved) this.clearPending = true;
+    void this.persist().then((result: 'saved' | 'conflict' | 'failed'): void => {
+      if (result === 'failed') this.clearPending = true;
     });
   }
 
@@ -198,20 +204,22 @@ export class InboxMailDraft {
 
   // Persist both sides of the handoff together. Original keys stay readable by
   // older clients. A changed editor must never erase the pending receipt barrier.
-  private persist(): Promise<boolean> {
+  private persist(): Promise<'saved' | 'conflict' | 'failed'> {
     const record = this.snapshot(false).fields();
     record['state'] = this.state;
     record['operation_id'] = this.submitted?.operationId || '';
     if (this.submitted && !this.store.edits.current(this.submitted.revision) && this.state !== 'sent') {
       record['submitted'] = this.submitted.fields();
     }
-    const write = this.store.save(JSON.stringify(record)).then((): boolean => {
+    const write = this.store.saveAtEpoch(this.storeEpoch, JSON.stringify(record)).then((): 'saved' | 'conflict' | 'failed' => {
       this.clearPending = false;
-      if (this.error === 'draft_save_failed') this.error = '';
-      return true;
-    }, (): boolean => {
-      this.error = 'draft_save_failed';
-      return false;
+      if (this.error === 'draft_save_failed' || this.error === 'request_updated') this.error = '';
+      return 'saved';
+    }, (failure: Error): 'saved' | 'conflict' | 'failed' => {
+      const conflict = failure.message === 'request_updated';
+      if (conflict) this.clearPending = false;
+      this.error = conflict ? 'request_updated' : 'draft_save_failed';
+      return conflict ? 'conflict' : 'failed';
     });
     this.writes = write.then((): void => {});
     return write;
@@ -224,7 +232,18 @@ export class InboxMailDraft {
     this.error = '';
     this.submitted = snapshot;
     this.state = 'sending';
-    if (await this.persist()) return true;
+    const result = await this.persist();
+    if (result === 'saved') return true;
+    if (result === 'conflict') {
+      // External storage already advanced past this draft's baseline; roll back
+      // only local state without writing over the newer external draft.
+      this.clearPending = false;
+      this.error = 'request_updated';
+      this.complete(snapshot, false);
+      this.busy = false;
+      this.store.release();
+      return false;
+    }
     await this.finish(snapshot, 'draft', 'draft_save_failed');
     return false;
   }
@@ -234,14 +253,14 @@ export class InboxMailDraft {
     this.error = error;
     this.state = outcome;
     if (outcome === 'sent' || outcome === 'draft') this.complete(snapshot, outcome === 'sent');
-    let saved = false;
+    let result: 'saved' | 'conflict' | 'failed' = 'failed';
     try {
-      saved = await this.persist();
-      if (!saved && outcome === 'sent') this.clearPending = true;
+      result = await this.persist();
+      if (result === 'failed' && outcome === 'sent') this.clearPending = true;
     } finally {
       this.busy = false;
       this.store.release();
     }
-    return saved;
+    return result === 'saved';
   }
 }

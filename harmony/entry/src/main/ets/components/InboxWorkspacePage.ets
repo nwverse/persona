@@ -387,6 +387,7 @@ export struct InboxWorkspacePage {
   private foldLease:ClientViewLease|undefined;
   private rowBindingOwner: Object | undefined;
   private rowBindingScope: string = '';
+  private presentedTierScope: string = '';
   @Local detailOpen: boolean = false;
   @Local sheetOpen: boolean = false;
   @Local connectorThreadOpen: boolean = false;
@@ -779,6 +780,7 @@ export struct InboxWorkspacePage {
       }
     }
     this.sections = next;
+    this.presentedTierScope = this.clearTierScope();
     this.syncVisibleInboxRows();
     this.cachedChannelOptions = this.workspace.channelOptions;
     this.cachedLabelFilterOptions = this.workspace.labelFilterOptions;
@@ -791,7 +793,7 @@ export struct InboxWorkspacePage {
   // Selection shortcuts follow the rendered groups, including locally changed
   // folds. Explicit picks remain selected when hidden by a fold or filter.
   private syncVisibleInboxRows(): void {
-    const focused = this.focusedInboxId();
+    const focused = this.focusedInboxKey();
     const collapsed = new Set<string>(this.collapsedSources);
     const visible: ResourceRow[] = [];
     for (const section of this.sections) {
@@ -803,7 +805,7 @@ export struct InboxWorkspacePage {
     }
     this.cachedVisibleInboxRows = visible;
     if (this.focusedRowIndex >= 0) {
-      const index = visible.findIndex((row: ResourceRow) => row.id === focused);
+      const index = visible.findIndex((row: ResourceRow) => row.key() === focused);
       this.focusedRowIndex = index >= 0 ? index : Math.min(this.focusedRowIndex, visible.length - 1);
     }
   }
@@ -1286,6 +1288,14 @@ export struct InboxWorkspacePage {
     return this.cachedVisibleInboxRows;
   }
 
+  private selectableVisibleRows(): ResourceRow[] {
+    return this.cachedVisibleInboxRows.filter((r: ResourceRow) => this.workspace.isLocalInboxRow(r));
+  }
+
+  private selectableVisibleRowKeys(): string[] {
+    return this.selectableVisibleRows().map((r: ResourceRow) => r.key());
+  }
+
   private visibleInboxIds(): string[] {
     return this.cachedVisibleInboxRows.map((r: ResourceRow) => r.id);
   }
@@ -1293,12 +1303,17 @@ export struct InboxWorkspacePage {
   private inboxSelectionCountScope(): number {
     // The bar compares total and selected counts. Include hidden explicit
     // picks in both counts, without counting them as visible selections.
-    return new Set<string>(this.visibleInboxIds().concat(this.workspace.selectedIds)).size;
+    return new Set<string>(this.selectableVisibleRowKeys().concat(this.workspace.selectedRowKeys())).size;
   }
 
   private focusedInboxId(): string {
     if (this.focusedRowIndex < 0 || this.focusedRowIndex >= this.cachedVisibleInboxRows.length) return '';
     return this.cachedVisibleInboxRows[this.focusedRowIndex].id;
+  }
+
+  private focusedInboxKey(): string {
+    if (this.focusedRowIndex < 0 || this.focusedRowIndex >= this.cachedVisibleInboxRows.length) return '';
+    return this.cachedVisibleInboxRows[this.focusedRowIndex].key();
   }
 
   private shiftFromClick(event?: ClickEvent): boolean {
@@ -1311,23 +1326,39 @@ export struct InboxWorkspacePage {
     return fromClick || this.shiftHeld;
   }
 
-  private toggleInboxSelectionWithShift(id: string, event?: ClickEvent): void {
-    const ordered = this.visibleInboxIds();
+  private toggleInboxSelectionWithShift(target: ResourceRow | string, event?: ClickEvent): void {
+    let targetKey = '';
+    if (typeof target !== 'string') {
+      if (!this.workspace.isLocalInboxRow(target)) return;
+      targetKey = target.key();
+    } else {
+      const exact = this.cachedVisibleInboxRows.find((r: ResourceRow) => r.key() === target);
+      if (exact) {
+        if (!this.workspace.isLocalInboxRow(exact)) return;
+        targetKey = exact.key();
+      } else {
+        const localRow = this.selectableVisibleRows().find((r: ResourceRow) => r.id === target) ||
+          this.workspace.selectedInboxRows().find((r: ResourceRow) => r.id === target);
+        if (!localRow) return;
+        targetKey = localRow.key();
+      }
+    }
+    const ordered = this.selectableVisibleRowKeys();
     const next = toggleBatchItem(
-      { active: this.workspace.selecting, selectedIds: this.workspace.selectedIds, anchorId: this.batchAnchorId },
-      id,
+      { active: this.workspace.selecting, selectedIds: this.workspace.selectedRowKeys(), anchorId: this.batchAnchorId },
+      targetKey,
       ordered,
       this.shiftFromClick(event)
     );
     this.workspace.selecting = next.active;
-    this.workspace.selectAllIds(next.selectedIds, this.visibleInboxRows(), true);
+    this.workspace.selectRowKeys(next.selectedIds, this.visibleInboxRows(), true);
     this.batchAnchorId = next.anchorId;
   }
 
   private selectAllVisibleInbox(): void {
-    const next = selectAllBatchItems(this.visibleInboxIds());
+    const next = selectAllBatchItems(this.selectableVisibleRowKeys());
     this.workspace.selecting = true;
-    this.workspace.selectAllIds(next.selectedIds, this.visibleInboxRows());
+    this.workspace.selectRowKeys(next.selectedIds, this.visibleInboxRows());
     this.batchAnchorId = next.anchorId;
   }
 
@@ -1439,11 +1470,11 @@ export struct InboxWorkspacePage {
 
   private inboxSectionKey(section: BoundInboxSection): string {
     const selectedInSection = this.workspace.selecting
-      ? section.rows.filter((b: BoundRow<ResourceRow>) => this.workspace.hasPick(b.value.id)).length
+      ? section.rows.filter((b: BoundRow<ResourceRow>) => this.workspace.hasRowPick(b.value)).length
       : 0;
-    const focusId = this.focusedInboxId();
-    const hasFocus = !!focusId && section.rows.some((b: BoundRow<ResourceRow>) => b.value.id === focusId);
-    return section.key + ':' + (this.workspace.selecting ? 's' : 'n') + ':' + String(selectedInSection) + ':' + (hasFocus ? focusId : '0');
+    const focusKey = this.focusedInboxKey();
+    const hasFocus = !!focusKey && section.rows.some((b: BoundRow<ResourceRow>) => b.value.key() === focusKey);
+    return section.key + ':' + (this.workspace.selecting ? 's' : 'n') + ':' + String(selectedInSection) + ':' + (hasFocus ? focusKey : '0');
   }
 
   @Monitor('keyboardSeq')
@@ -1674,7 +1705,18 @@ export struct InboxWorkspacePage {
   private canClearTierInView(): boolean {
     const tier = this.resolvedClearTier();
     return tier !== null && this.sections.some((section: BoundInboxSection) => section.tier === tier &&
-      section.rows.some((binding: BoundRow<ResourceRow>) => binding.value.kind === 'inbox'));
+      section.rows.some((binding: BoundRow<ResourceRow>) => this.workspace.isLocalInboxRow(binding.value)));
+  }
+
+  private presentedTierRows(tier: string): ResourceRow[] {
+    const rows: ResourceRow[] = [];
+    for (const section of this.sections) {
+      if (section.tier !== tier) continue;
+      for (const binding of section.rows) {
+        if (binding.value.kind === 'inbox') rows.push(binding.value);
+      }
+    }
+    return rows;
   }
 
   private applySourceFilter(nextSource: string, nextAccount: string = this.workspace.accountFilter, forceReset: boolean = false): void {
@@ -1687,7 +1729,12 @@ export struct InboxWorkspacePage {
   }
 
   private clearableTargetsForTier(tier: string): InboxItemTarget[] {
-    const targets = this.workspace.clearableTargetsForTier(tier, tr('phone_inbox_mention'));
+    if (this.presentedTierScope && this.presentedTierScope !== this.clearTierScope()) {
+      this.workspace.error = 'request_updated';
+      return [];
+    }
+    const targets = this.workspace.clearableTargetsForTier(tier, tr('phone_inbox_mention'), new Date(),
+      this.presentedTierRows(tier));
     // An empty version gives the Hub permission to file an unseen revision.
     if (targets.some((target: InboxItemTarget) => !target.id || !target.version?.trim())) {
       this.workspace.error = 'request_updated';
@@ -1775,8 +1822,9 @@ export struct InboxWorkspacePage {
         if (this.inboxListPlacement.visibility.get('core/inbox.selection-actions') !== 'hidden') MenuItem({ content: tr('batch_select_row') })
           .onClick(() => {
             Haptics.tap();
+            if (!this.workspace.isLocalInboxRow(row)) return;
             if (!this.workspace.selecting) this.workspace.toggleSelecting();
-            this.toggleInboxSelectionWithShift(row.id);
+            this.toggleInboxSelectionWithShift(row);
           })
           .id('inbox.ctx.select')
       }
@@ -2247,10 +2295,10 @@ export struct InboxWorkspacePage {
                   Circle()
                     .width(22)
                     .height(22)
-                    .fill(this.workspace.hasPick(binding.value.id) ? Colors.action : Color.Transparent)
-                    .stroke(this.workspace.hasPick(binding.value.id) ? Colors.action : Colors.secondary)
+                    .fill(this.workspace.hasRowPick(binding.value) ? Colors.action : Color.Transparent)
+                    .stroke(this.workspace.hasRowPick(binding.value) ? Colors.action : Colors.secondary)
                     .strokeWidth(1.5)
-                  if (this.workspace.hasPick(binding.value.id)) {
+                  if (this.workspace.hasRowPick(binding.value)) {
                     SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.onAction])
                   }
                 }.width(24).height(24).flexShrink(0).id('inbox.row.check.' + binding.value.id)
@@ -2290,18 +2338,18 @@ export struct InboxWorkspacePage {
             }.width('100%').constraintSize({minHeight:PhoneStyle.formSize(76,96,this.environment.fontScale)}).alignItems(VerticalAlign.Top)
               .padding(Colors.styleID === 'beautiful' ? {left:14,right:14,top:12,bottom:12} : {left:this.inboxSidePadding(),right:12,top:12,bottom:12})
               .backgroundColor(
-                this.workspace.selecting && this.workspace.hasPick(binding.value.id)
+                this.workspace.selecting && this.workspace.hasRowPick(binding.value)
                   ? Colors.selection
-                  : this.focusedInboxId() === binding.value.id
+                  : this.focusedInboxKey() === binding.value.key()
                     ? Colors.needsWash
                     : Colors.styleID === 'beautiful' ? Colors.surface : Color.Transparent
               )
               .borderRadius(Colors.styleID === 'beautiful' ? PhoneStyle.cardRadius : 0)
               .border(Colors.styleID === 'beautiful' ? {
-                width: (this.workspace.selecting && this.workspace.hasPick(binding.value.id)) || this.focusedInboxId() === binding.value.id
+                width: (this.workspace.selecting && this.workspace.hasRowPick(binding.value)) || this.focusedInboxKey() === binding.value.key()
                   ? 1.5
                   : PhoneStyle.surfaceEdgeWidth(0.5),
-                color: (this.workspace.selecting && this.workspace.hasPick(binding.value.id)) || this.focusedInboxId() === binding.value.id
+                color: (this.workspace.selecting && this.workspace.hasRowPick(binding.value)) || this.focusedInboxKey() === binding.value.key()
                   ? Colors.link
                   : PhoneStyle.cardBorder(this.environment.dark),
                 radius: PhoneStyle.cardRadius
@@ -2334,13 +2382,13 @@ export struct InboxWorkspacePage {
             if (this.workspace.selecting) {
               if (binding.value.kind === 'inbox') {
                 Haptics.selection();
-                this.toggleInboxSelectionWithShift(binding.value.id, event);
+                this.toggleInboxSelectionWithShift(binding.value, event);
               }
               return;
             }
             this.openRow(binding.value);
           }).accessibilityGroup(true).id('inbox.' + inboxLineKey(binding.value))
-        }, (binding: BoundRow<ResourceRow>) => binding.key + ':' + (this.workspace.selecting ? 's' : 'n') + ':' + (this.workspace.hasPick(binding.value.id) ? '1' : '0') + ':' + (this.focusedInboxId() === binding.value.id ? 'f' : '0'))
+        }, (binding: BoundRow<ResourceRow>) => binding.key + ':' + (this.workspace.selecting ? 's' : 'n') + ':' + (this.workspace.hasRowPick(binding.value) ? '1' : '0') + ':' + (this.focusedInboxKey() === binding.value.key() ? 'f' : '0'))
             }
           }
           .divider(Colors.styleID === 'beautiful' || this.inboxColumns() > 1 ? null : {

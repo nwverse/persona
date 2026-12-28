@@ -367,3 +367,59 @@ test('P2 failed post-send draft clear surfaces draft_save_failed and retries cle
   assert.equal((await f.saved()).state, 'sent');
   assert.equal((await f.saved()).text, '');
 });
+
+test('P1 CAS conflict in mail begin rollback never overwrites a newer external draft', async t => {
+  const f1 = await setup(t), w1 = f1.workspace;
+  w1.setMailComposeField('to', 'recipient@example.test');
+  w1.setMailComposeField('subject', 'Local subject');
+  w1.setMailComposeField('text', 'Local text before begin');
+  await w1.composeWrite;
+  const externalA = JSON.stringify({
+    account_id: 'mail-a', to: 'external@example.test', cc: '', bcc: '',
+    subject: 'External subject', text: 'Newer external draft A', state: 'draft', operation_id: ''
+  });
+  await f1.local.put(f1.client.viewKey(draftKey('mail-a')), externalA);
+  assert.equal(await f1.send(), false);
+  assert.equal(w1.mailComposeError, 'request_updated');
+  assert.equal((await f1.saved()).text, 'Newer external draft A', 'begin() rollback must never clobber newer external draft');
+  assert.equal(f1.posted.length, 0);
+});
+
+test('P1 CAS conflict during post-send clearPending retry never overwrites a newer external draft', async t => {
+  const f2 = await setup(t), w2 = f2.workspace;
+  w2.setMailComposeField('to', 'recipient@example.test');
+  w2.setMailComposeField('subject', 'Subject');
+  w2.setMailComposeField('text', firstText);
+  await w2.composeWrite;
+  const origUpdate = f2.local.updateRecords.bind(f2.local);
+  let failSentClear = true;
+  f2.local.updateRecords = async (mainKey, epoch, values, deletions, current, expected, unique, selection) => {
+    const payload = values.get(mainKey) || '';
+    if (failSentClear && payload.includes('"state":"sent"')) throw new Error('disk_full');
+    return origUpdate(mainKey, epoch, values, deletions, current, expected, unique, selection);
+  };
+  const delivery = f2.send();
+  await waitForRequest(f2.started.promise, delivery);
+  f2.outcome.resolve({ ok: true, state: 'sent' });
+  assert.equal(await delivery, true);
+  assert.equal(w2.mailComposeError, 'draft_save_failed');
+
+  // External process writes a newer draft before the user reopens Mail Compose.
+  failSentClear = false;
+  const externalB = JSON.stringify({
+    account_id: 'mail-a', to: 'peer@example.test', cc: '', bcc: '',
+    subject: 'Peer subject', text: 'Newer external draft B', state: 'draft', operation_id: ''
+  });
+  await f2.local.put(f2.client.viewKey(draftKey('mail-a')), externalB);
+  w2.closeMailCompose();
+  await w2.openMailCompose();
+  await w2.composeWrite;
+  assert.equal((await f2.saved()).text, 'Newer external draft B', 'clearPending retry must never overwrite newer external draft');
+
+  // Reopening again cleanly loads the external draft without retrying clearPending.
+  w2.closeMailCompose();
+  await w2.openMailCompose();
+  await w2.composeWrite;
+  assert.equal((await f2.saved()).text, 'Newer external draft B');
+  assert.equal(w2.mailComposeText, 'Newer external draft B');
+});

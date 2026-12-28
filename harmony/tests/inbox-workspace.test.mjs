@@ -3363,3 +3363,208 @@ test('P2 superseded loadDetail fences stale restoreDraft using owner detailReque
   assert.equal(ws.replyDraft, 'Newer detail draft');
   assert.equal(ws.error, '', 'superseded loadDetail must not overwrite error with draft_restore_failed');
 });
+
+test('P1 non-edit request_updated during reconnect preserves queued user edits across close and reopen', async () => {
+  const data = mailDetail('queued-edit-1'), row = rowFor(data);
+  const f = makeHarness({ rows: [data] });
+  const nonEditGate = Promise.withResolvers(), nonEditStarted = Promise.withResolvers();
+  let capturedKey = '';
+  let holdNextWrite = false;
+  const capture = f.client.captureView.bind(f.client);
+  f.client.captureView = key => {
+    const lease = capture(key);
+    capturedKey = lease.storageKey;
+    return {
+      ...lease,
+      compareAndWrite: async (expected, value) => {
+        if (holdNextWrite) {
+          holdNextWrite = false;
+          nonEditStarted.resolve();
+          await nonEditGate.promise;
+        }
+        await lease.compareAndWrite(expected, value);
+      }
+    };
+  };
+
+  const ws = createInboxWorkspace();
+  await ws.open(f.client, row);
+  ws.setReplyDraft('Draft before disconnect');
+  await ws.draftWrite;
+
+  // Trigger reconnect non-edit persistDraft, suspend it, then queue a user edit while it waits.
+  ws.onDisconnected();
+  f.state.generation++;
+  holdNextWrite = true;
+  const reconnecting = ws.reconnect();
+  await nonEditStarted.promise;
+
+  // External peer writes while reconnect's non-edit write is suspended, AND user types a queued edit.
+  f.state.views.set(capturedKey, JSON.stringify({ text: 'External peer draft' }));
+  ws.setReplyDraft('User queued edit');
+
+  // Release the non-edit write (which hits request_updated); the queued user edit must survive and branch.
+  nonEditGate.resolve();
+  await reconnecting;
+  await ws.draftWrite;
+
+  // Close and reopen: both the external draft and the user's queued edit must be preserved!
+  await ws.close();
+  const reopened = createInboxWorkspace();
+  await reopened.open(f.client, row);
+  assert.equal(reopened.draftReady, true);
+  assert.equal(reopened.replyDraftChoices.length, 2, 'queued user edit must be preserved alongside external draft across close/reopen');
+  const texts = reopened.replyDraftChoices.map(c => c.text).sort();
+  assert.deepEqual(texts, ['External peer draft', 'User queued edit']);
+});
+
+test('P1 reconnect preserves resolved mailbox draft key instead of regressing to provisional ID-only key', async () => {
+  const full = mailDetail('prov-1');
+  const provisional = new ResourceRow('prov-1', 'Linked item', 'inbox');
+  provisional.manager = 'work';
+  provisional.raw = JSON.stringify({ id: 'prov-1' });
+  let failFirstDetail = true;
+  const f = makeHarness({ rows: [], details: { 'prov-1': full }, handle: async call => {
+    if (pathOnly(call.path) === '/api/v1/inbox/prov-1' && failFirstDetail) {
+      failFirstDetail = false;
+      throw new HttpFailure(503, 'offline');
+    }
+  } });
+
+  const ws = createInboxWorkspace();
+  await ws.open(f.client, provisional);
+  assert.equal(ws.draftReady, false, 'provisional ID-only row must not open editor before detail resolves');
+
+  // Reconnect resolves the full mailbox item and restores the resolved mailbox draft key.
+  ws.onDisconnected();
+  f.state.generation++;
+  await ws.reconnect();
+  assert.equal(ws.draftReady, true);
+
+  // Subsequent edits must persist under the resolved mailbox key, never silently skipped.
+  ws.setReplyDraft('Persisted after reconnect');
+  await ws.draftWrite;
+  await ws.close();
+
+  const reopened = createInboxWorkspace();
+  await reopened.open(f.client, rowFor(full));
+  assert.equal(reopened.replyDraft, 'Persisted after reconnect');
+});
+
+test('P1 selecting a foreign-manager row by ID never captures a local-manager row with the same ID', async () => {
+  const foreign = item('dup-1', { manager: 'other', version: 'v-foreign', title: 'Foreign item' });
+  const local = item('dup-1', { manager: 'work', version: 'v-local', title: 'Local item' });
+  const f = await inboxListFixture([foreign, local]);
+  const [foreignRow, localRow] = f.page.visibleInboxRows();
+  assert.equal(foreignRow.manager, 'other');
+  assert.equal(localRow.manager, 'work');
+
+  // Clicking the foreign-manager row in selection mode must NOT capture the local-manager row.
+  f.workspace.selecting = true;
+  f.page.toggleInboxSelectionWithShift(foreignRow);
+  assert.deepEqual(f.workspace.selectedIds, []);
+  assert.equal(f.workspace.hasRowPick(foreignRow), false);
+  assert.equal(f.workspace.hasRowPick(localRow), false);
+
+  // Clicking the local-manager row captures ONLY the local row, and foreign row still reports unselected.
+  f.page.toggleInboxSelectionWithShift(localRow);
+  assert.deepEqual(f.workspace.selectedIds, ['dup-1']);
+  assert.deepEqual(f.workspace.selectedItemTargets().map(t => [t.id, t.version]), [['dup-1', 'v-local']]);
+  assert.equal(f.workspace.hasRowPick(localRow), true);
+  assert.equal(f.workspace.hasRowPick(foreignRow), false);
+
+  // Clicking the foreign-manager row again must not deselect the local row either.
+  f.page.toggleInboxSelectionWithShift(foreignRow);
+  assert.equal(f.workspace.hasRowPick(localRow), true);
+  assert.deepEqual(f.workspace.selectedIds, ['dup-1']);
+});
+
+test('P2 superseded detail read neither seeds shared draft baseline nor leaves spurious draft_restore_failed', async () => {
+  const data = mailDetail('superseded-seed'), row = rowFor(data);
+  const f = makeHarness({ rows: [data] });
+  const read1 = Promise.withResolvers(), read2 = Promise.withResolvers();
+  let reads = 0;
+  const capture = f.client.captureView.bind(f.client);
+  f.client.captureView = key => {
+    const lease = capture(key);
+    return {
+      ...lease,
+      read: async () => {
+        reads++;
+        if (reads === 1) return read1.promise;
+        return read2.promise;
+      }
+    };
+  };
+
+  const ws = createInboxWorkspace();
+  const firstOpen = ws.open(f.client, row);
+  await waitFor(() => reads === 1);
+  const secondRefresh = ws.refreshDetail();
+  await waitFor(() => reads === 2);
+
+  // Superseded read 1 resolves FIRST with stale text while read 2 is still in flight.
+  read1.resolve(JSON.stringify({ text: 'Stale baseline from read 1' }));
+  await firstOpen;
+  assert.equal(ws.error, '', 'superseded openRow must not stamp draft_restore_failed while newer loadDetail is running');
+
+  // Newer read 2 resolves with fresh text; shared baseline must take read 2, not stale read 1.
+  read2.resolve(JSON.stringify({ text: 'Fresh baseline from read 2' }));
+  await secondRefresh;
+  assert.equal(ws.draftReady, true);
+  assert.equal(ws.replyDraft, 'Fresh baseline from read 2');
+  assert.equal(ws.error, '');
+});
+
+test('P2 accountless messaging source without accounts capability still restores draft and enables editor', async () => {
+  const convItem = {
+    id: 'sig-1', source: 'signal', kind: 'dm', title: 'Signal DM', manager: 'work',
+    conversation: { source: 'signal', id: 'conv-sig-1' }
+  };
+  const f = makeHarness({
+    rows: [convItem],
+    features: ['messaging'],
+    handle: async call => {
+      const path = pathOnly(call.path);
+      if (path === '/api/v1/messaging') {
+        return { sources: [{ id: 'signal', name: 'Signal', capabilities: ['messages', 'reply'] }] };
+      }
+      if (path === '/api/v1/messaging/signal/status') return { connected: true, name: 'Signal' };
+      if (path === '/api/v1/messaging/signal/me') return { id: 'me-1', name: 'Tony' };
+      if (path === '/api/v1/messaging/signal/conversations/conv-sig-1/messages') return { messages: [] };
+    }
+  });
+
+  const ws = createInboxWorkspace();
+  await ws.open(f.client, rowFor(convItem));
+  assert.equal(ws.error, '');
+  assert.equal(ws.draftReady, true, 'accountless messaging source must restore draft and enable editor');
+  ws.setReplyDraft('Draft on accountless source');
+  await ws.draftWrite;
+  await ws.close();
+
+  const reopened = createInboxWorkspace();
+  await reopened.open(f.client, rowFor(convItem));
+  assert.equal(reopened.draftReady, true);
+  assert.equal(reopened.replyDraft, 'Draft on accountless source');
+});
+
+test('P2 Clear Tier submits only the rendered tier snapshot and excludes unseen pushed items or revisions', async () => {
+  const initialRows = [item('seen-1', { version: 'v1' })];
+  const f = await inboxListFixture(initialRows);
+
+  // Simulate a Hub push updating live workspace.items BEFORE the render pass (syncItemRows) runs.
+  f.workspace.items = [
+    rowFor(item('seen-1', { version: 'v2-unseen' })),
+    rowFor(item('unseen-2', { version: 'v1-unseen' }))
+  ];
+
+  // Clear Tier invoked before syncItemRows must submit strictly the rendered snapshot (seen-1@v1).
+  await f.page.clearTierInView();
+  const posted = capturedInboxBulkCalls(f);
+  assert.equal(posted.length, 1);
+  assert.deepEqual(posted[0].body, {
+    action: 'done',
+    items: [{ id: 'seen-1', version: 'v1' }]
+  });
+});

@@ -476,9 +476,13 @@ export class InboxListView {
 class InboxPicks {
   readonly scope: string;
   readonly ids: string[];
+  readonly keys: string[] = [];
+  readonly keySet: Set<string> = new Set();
   readonly targets: InboxItemTarget[];
   readonly byId: Map<string, InboxItemTarget> = new Map();
+  readonly byKey: Map<string, InboxItemTarget> = new Map();
   readonly rows: Map<string, ResourceRow> = new Map();
+  readonly rowsByKey: Map<string, ResourceRow> = new Map();
 
   constructor(scope: string = '', targets: InboxItemTarget[] = [], snapshots?: Map<string, ResourceRow>) {
     this.scope = scope;
@@ -487,7 +491,14 @@ class InboxPicks {
     for (const target of targets) {
       this.byId.set(target.id, target);
       const row = snapshots?.get(target.id);
-      if (row) this.rows.set(target.id, row);
+      if (row) {
+        const key = row.key();
+        this.rows.set(target.id, row);
+        this.rowsByKey.set(key, row);
+        this.byKey.set(key, target);
+        this.keys.push(key);
+        this.keySet.add(key);
+      }
     }
   }
 }
@@ -701,6 +712,7 @@ export class InboxWorkspace {
   private messagePageRequest: number = 0;
   private threadScope: string = '';
   private detailRequest: number = 0;
+  private draftRestoreRequest: number = 0;
   private listRequest: number = 0;
   private activeListReads: Map<HubRepository, Map<string, number>> = new Map();
   private readonly listMetadata: InboxRefreshWindow = new InboxRefreshWindow(30000);
@@ -789,19 +801,27 @@ export class InboxWorkspace {
     });
   }
 
-  clearableTargetsForTier(tier: string, mentionLabel: string = '', now: Date = new Date()): InboxItemTarget[] {
+  isLocalInboxRow(row: ResourceRow): boolean {
+    if (row.kind !== 'inbox' || !row.id) return false;
+    const profile = this.client?.profile;
+    if (!profile) return true;
+    return (!row.manager || row.manager === profile.manager) && (!row.group || row.group === profile.id);
+  }
+
+  clearableTargetsForTier(tier: string, mentionLabel: string = '', now: Date = new Date(),
+    presented?: readonly ResourceRow[]): InboxItemTarget[] {
     const query = this.search.trim().toLocaleLowerCase();
     const nowMs = now.getTime();
     const out: InboxItemTarget[] = [];
     const seen = new Set<string>();
-    for (const row of this.items) {
+    const source = presented !== undefined ? presented : this.items;
+    for (const row of source) {
       if (row.kind !== 'inbox' || done(row) || seen.has(row.id)) continue;
       // /bulk is manager-scoped. The same item ID can appear in another
       // manager's projection and must not supply the local target's version.
-      if (this.client && ((row.manager && row.manager !== this.client.profile.manager) ||
-        (row.group && row.group !== this.client.profile.id))) continue;
+      if (!this.isLocalInboxRow(row)) continue;
       if (inboxTier(row.readData()) !== tier) continue;
-      if (!this.matchesRowFilters(row, query, mentionLabel, nowMs)) continue;
+      if (presented === undefined && !this.matchesRowFilters(row, query, mentionLabel, nowMs)) continue;
       seen.add(row.id);
       out.push(this.itemTargetFor(row));
     }
@@ -1543,21 +1563,24 @@ export class InboxWorkspace {
           } else { this.threadReplyTo = ''; this.threadReply = false; }
         } else { this.threadRoot = ''; this.threadReplyTo = ''; this.threadReply = false; replyTargetChangedDuringRestore = true; }
       }
-      if (!draftWasReady && this.draftCommitSeq === commitStartSeq) await this.restoreDraft(owner, rowSnapshot);
+      if (this.draftCommitSeq === commitStartSeq && (!this.draftReady || this.replyStore?.key !== this.draftStorageKey(owner, this.selected))) {
+        await this.restoreDraft(owner, this.selected);
+      }
       if (!this.owns(owner)) return;
       await this.syncOutboundSenders();
-      await this.finishReconnectDraft(owner, rowSnapshot, draft, draftWasReady, previousTarget, previousDraftTarget, commitStartSeq, replyTargetChangedDuringRestore);
+      await this.finishReconnectDraft(owner, draft, draftWasReady, previousTarget, previousDraftTarget, commitStartSeq, replyTargetChangedDuringRestore);
     } else {
-      await this.loadDetail(owner, rowSnapshot);
-      if (!this.owns(owner)) return;
-      if (!draftWasReady && this.draftCommitSeq === commitStartSeq) await this.restoreDraft(owner, rowSnapshot);
-      await this.finishReconnectDraft(owner, rowSnapshot, draft, draftWasReady, previousTarget, previousDraftTarget, commitStartSeq, false);
+      const completed = await this.loadDetail(owner, rowSnapshot);
+      if (!completed || !this.owns(owner)) return;
+      if (this.draftCommitSeq === commitStartSeq && (!this.draftReady || this.replyStore?.key !== this.draftStorageKey(owner, this.selected))) {
+        await this.restoreDraft(owner, this.selected);
+      }
+      await this.finishReconnectDraft(owner, draft, draftWasReady, previousTarget, previousDraftTarget, commitStartSeq, false);
     }
   }
 
   private async finishReconnectDraft(
     owner: OwnerSnapshot,
-    rowSnapshot: ResourceRow,
     draft: string,
     draftWasReady: boolean,
     previousTarget: string,
@@ -1566,15 +1589,16 @@ export class InboxWorkspace {
     replyTargetChangedDuringRestore: boolean
   ): Promise<void> {
     if (!this.owns(owner)) return;
-    const currentTarget = targetRevision(this.selected, this.detail);
+    const activeRow = this.selected;
+    const currentTarget = targetRevision(activeRow, this.detail);
     const expectedTarget = this.detailTargetRevision || previousDraftTarget || (draftWasReady ? previousTarget : '');
     this.detailTargetRevision = expectedTarget || currentTarget;
     const draftMutatedDuringReconnect = this.draftCommitSeq !== commitStartSeq;
-    if (!draftMutatedDuringReconnect && draftWasReady && !this.ownsReplyDraft(owner, rowSnapshot)) {
+    if (!draftMutatedDuringReconnect && draftWasReady && !this.ownsReplyDraft(owner, activeRow)) {
       // A disconnected screen keeps its read-only uncertain-send context.
       // Never persist that presentation over the captured delivery's receipt.
       if (this.writeState === 'unknown') { this.draftLoading = false; return; }
-      await this.restoreDraft(owner, this.selected);
+      await this.restoreDraft(owner, activeRow);
       return;
     }
     if (!draftMutatedDuringReconnect && draftWasReady) this.replyDraft = draft;
@@ -1582,11 +1606,12 @@ export class InboxWorkspace {
       (!draftMutatedDuringReconnect && !!expectedTarget && expectedTarget !== currentTarget);
     this.draftLoading = false;
     if (!draftMutatedDuringReconnect && this.draftReady && this.replyDraft && !this.replyTargetChanged) {
-      await this.persistDraft(owner, rowSnapshot, this.replyDraft);
+      await this.persistDraft(owner, activeRow, this.replyDraft);
     }
   }
 
   private clearDetailState(): void {
+    this.draftRestoreRequest++;
     this.stopReplyListener?.();
     this.stopReplyListener = undefined;
     this.replySending = false;
@@ -1840,17 +1865,18 @@ export class InboxWorkspace {
     // A linked route may carry only the item ID. A provisional empty-source
     // key must not open the editor before the detail resolves its account.
     const initial = next.readData();
+    const detailStart = this.detailRequest;
     if (this.referenceMode || (Wire.text(initial, 'source') && Wire.text(initial, 'account'))) {
       await this.restoreDraft(owner, next);
-      if (!this.owns(owner)) return;
+      if (!this.owns(owner) || this.detailRequest !== detailStart) return;
     }
     if (this.referenceMode) {
       await this.syncOutboundSenders();
       if (!this.owns(owner)) return;
     }
     if (!this.referenceMode) {
-      await this.loadDetail(owner, next);
-      if (!this.owns(owner)) return;
+      const completed = await this.loadDetail(owner, next);
+      if (!completed || !this.owns(owner)) return;
       if (this.draftReady && this.replyStore?.key !== this.draftStorageKey(owner, this.selected)) {
         await this.restoreDraft(owner, this.selected);
         if (!this.owns(owner)) return;
@@ -1876,6 +1902,7 @@ export class InboxWorkspace {
   }
 
   private async restoreDraft(owner: OwnerSnapshot, row: ResourceRow, clearedRevision: number = -1): Promise<void> {
+    const restoreSeq = ++this.draftRestoreRequest;
     this.draftLoading = true; this.draftReady = false;
     const key = this.draftStorageKey(owner, row);
     try {
@@ -1883,8 +1910,9 @@ export class InboxWorkspace {
       this.stopReplyListener?.();
       this.replyStore?.release();
       this.replyStore = store;
-      await store.load();
-      if (!this.owns(owner) || this.replyStore !== store) return;
+      const stillCurrent = (): boolean => restoreSeq === this.draftRestoreRequest && this.owns(owner) && this.replyStore === store;
+      await store.load(stillCurrent);
+      if (!stillCurrent()) return;
       this.replyRevision = store.edits.capture();
       this.replyEditorId = util.generateRandomUUID();
       this.replyDraftChoices = store.replyChoices();
@@ -1894,6 +1922,7 @@ export class InboxWorkspace {
         this.replyDeliveryChanged(store, state, cleared));
       this.stopReplyListener = (): void => { stopConflict(); stopDelivery(); };
       if (store.failed()) this.error = 'draft_save_failed';
+      else if (this.error === 'draft_restore_failed') this.error = '';
       const saved = store.value();
       this.replyDraft = '';
       this.replyMentions = [];
@@ -1935,8 +1964,8 @@ export class InboxWorkspace {
         }
       }
       this.draftReady = true;
-    } catch (_) { if (this.owns(owner)) { this.draftReady = false; this.error = 'draft_restore_failed'; } }
-    finally { if (this.owns(owner)) this.draftLoading = false; }
+    } catch (_) { if (restoreSeq === this.draftRestoreRequest && this.owns(owner)) { this.draftReady = false; this.error = 'draft_restore_failed'; } }
+    finally { if (restoreSeq === this.draftRestoreRequest && this.owns(owner)) this.draftLoading = false; }
   }
 
   private async openReferenceThread(owner: OwnerSnapshot, rootMessageId: string): Promise<boolean> {
@@ -2188,18 +2217,18 @@ export class InboxWorkspace {
     return await this.writeReplyDraft(text);
   }
 
-  private async loadDetail(parent: OwnerSnapshot, row: ResourceRow): Promise<void> {
-    if (isTodoReference(row)) { await this.loadReference(parent, row); return; }
-    if (!this.owns(parent)) return;
+  private async loadDetail(parent: OwnerSnapshot, row: ResourceRow): Promise<boolean> {
+    if (isTodoReference(row)) { await this.loadReference(parent, row); return this.owns(parent); }
+    if (!this.owns(parent)) return false;
     const owner = this.capture(row);
     owner.detailRequest = ++this.detailRequest;
     owner.detailEntry = this.selected;
     try {
       const result = await owner.repo.call(this.targetPath(row));
-      if (!this.owns(owner)) return;
+      if (!this.owns(owner)) return false;
       const item = Wire.object(result, 'item'); const data = Object.keys(item).length ? item : result;
       const updated = this.detailRow(data, row);
-      if (updated.id && updated.id !== row.id) { this.error = 'identity_changed'; return; }
+      if (updated.id && updated.id !== row.id) { this.error = 'identity_changed'; return true; }
       updated.id = row.id; this.selected = updated; this.selectedKey = updated.key(); this.detail = data;
       owner.detailEntry = this.selected;
       this.syncDetailProjection(data);
@@ -2219,17 +2248,22 @@ export class InboxWorkspace {
         !Wire.text(conversation, 'account');
       if (!deferredAccount && (!this.draftReady || this.replyStore?.key !== this.draftStorageKey(owner, updated))) {
         await this.restoreDraft(owner, updated);
-        if (!this.owns(owner)) return;
+        if (!this.owns(owner)) return false;
       }
       if (source === 'mail') {
         if (this.mailAllowed(owner.client)) await this.loadMail(owner, updated, data);
         else this.mailMessages = [];
       }
       else if (Object.keys(genericConversation(data, updated)).length || Object.keys(Wire.object(data, 'lark')).length) await this.loadConversation(owner, updated, data);
-      if (this.owns(owner) && deferredAccount && this.currentAccount &&
+      const accountResolved = !!this.currentAccount || (!this.error && !this.sourceCapabilities.includes('accounts'));
+      if (this.owns(owner) && deferredAccount && accountResolved &&
         (!this.draftReady || this.replyStore?.key !== this.draftStorageKey(owner, updated))) await this.restoreDraft(owner, updated);
       if (this.owns(owner)) await this.syncOutboundSenders();
-    } catch (error) { if (this.owns(owner)) this.error = this.errorCode(error as Error); }
+      return this.owns(owner);
+    } catch (error) {
+      if (this.owns(owner)) { this.error = this.errorCode(error as Error); return true; }
+      return false;
+    }
     finally { if (owner.detailRequest === this.detailRequest && this.owns(parent)) this.detailLoading = false; }
   }
 
@@ -3876,12 +3910,53 @@ export class InboxWorkspace {
     return client ? JSON.stringify([client.scope(), client.profile.id, client.profile.manager]) : '';
   }
 
-  hasPick(id: string): boolean { return this.picks.byId.has(id); }
+  hasPick(id: string): boolean { return this.picks.scope === this.pickScope() && this.picks.byId.has(id); }
+
+  hasRowPick(row: ResourceRow): boolean {
+    return this.isLocalInboxRow(row) && this.picks.scope === this.pickScope() && this.picks.keySet.has(row.key());
+  }
+
+  selectedRowKeys(): string[] {
+    if (this.picks.scope !== this.pickScope()) return [];
+    return this.picks.keys.slice();
+  }
 
   toggleSelectedId(id: string): void {
     if (!id) return;
     const ids = this.hasPick(id) ? this.selectedIds.filter((item: string) => item !== id) : this.selectedIds.concat([id]);
     this.selectAllIds(ids, this.items, true);
+  }
+
+  selectRowKeys(keys: readonly string[], presented: ResourceRow[] = this.items, extend: boolean = false): void {
+    const scope = this.pickScope();
+    const wanted = new Set<string>(keys);
+    const captured = new Map<string, InboxItemTarget>();
+    const snapshots = new Map<string, ResourceRow>();
+    const capturedIds = new Set<string>();
+    if (extend && this.picks.scope === scope) {
+      for (const key of this.picks.keys) {
+        const pick = this.picks.byKey.get(key);
+        const row = this.picks.rowsByKey.get(key);
+        if (!pick || !row || !wanted.has(key) || capturedIds.has(pick.id)) continue;
+        captured.set(key, pick);
+        snapshots.set(pick.id, row);
+        capturedIds.add(pick.id);
+      }
+    }
+    for (const row of presented) {
+      if (!wanted.size || captured.size === wanted.size) break;
+      const key = row.key();
+      if (!this.isLocalInboxRow(row) || !wanted.has(key) || captured.has(key) || capturedIds.has(row.id)) continue;
+      captured.set(key, this.itemTargetFor(row));
+      snapshots.set(row.id, row.copy());
+      capturedIds.add(row.id);
+    }
+    const targets: InboxItemTarget[] = [];
+    for (const key of wanted) {
+      const pick = captured.get(key);
+      if (pick) targets.push(pick);
+    }
+    this.picks = new InboxPicks(scope, targets, snapshots);
   }
 
   selectAllIds(ids: readonly string[], presented: ResourceRow[] = this.items, extend: boolean = false): void {
@@ -3897,11 +3972,9 @@ export class InboxWorkspace {
         snapshots.set(pick.id, row);
       }
     }
-    const profile = this.client?.profile;
     for (const row of presented) {
       if (!wanted.size || captured.size === wanted.size) break;
-      if (row.kind !== 'inbox' || !row.id || !wanted.has(row.id) || captured.has(row.id)) continue;
-      if (profile && ((row.manager && row.manager !== profile.manager) || (row.group && row.group !== profile.id))) continue;
+      if (!this.isLocalInboxRow(row) || !wanted.has(row.id) || captured.has(row.id)) continue;
       captured.set(row.id, this.itemTargetFor(row));
       snapshots.set(row.id, row.copy());
     }
