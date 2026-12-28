@@ -469,3 +469,32 @@ func TestCursorACPDetachedLoadFailureProcExitDoesNotClearBusy(t *testing.T) {
 		t.Fatalf("max concurrent session/prompt calls = %d, want 1", maxConc)
 	}
 }
+
+// Regression test: a delayed onProcExit callback from a replaced subprocess must
+// not clear the active replacement worker's proc handle, root PID, or busy state.
+func TestCursorACPStaleProcExitIgnoresReplacedWorker(t *testing.T) {
+	b := newCursorBridgeForTest(t.TempDir(), nil)
+	oldProc := &cursorACPProc{pid: 1001, done: make(chan struct{})}
+	liveProc := &cursorACPProc{pid: 1002, done: make(chan struct{})}
+	s := newCursorSessionForTest("cursor-cli-stale-proc-test", "stale-proc-test", proto.StatusWorking, false, liveProc)
+	s.assistantRootPID = liveProc.pid
+	s.acpMode = "agent"
+	s.busy = true
+
+	b.onProcExit(s, oldProc, io.EOF)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.proc != liveProc {
+		t.Fatalf("s.proc = %p, want liveProc %p", s.proc, liveProc)
+	}
+	if s.assistantRootPID != liveProc.pid {
+		t.Fatalf("s.assistantRootPID = %d, want %d", s.assistantRootPID, liveProc.pid)
+	}
+	if s.acpMode != "agent" {
+		t.Fatalf("s.acpMode = %q, want %q", s.acpMode, "agent")
+	}
+	if !s.busy || s.status != proto.StatusWorking {
+		t.Fatalf("s.busy=%v s.status=%q, want busy=true status=working", s.busy, s.status)
+	}
+}
