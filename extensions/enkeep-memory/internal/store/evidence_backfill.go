@@ -38,6 +38,7 @@ type EvidenceAttribution struct {
 type EvidenceBackfillRow struct {
 	EntryID   string              `json:"entry_id"`
 	QuoteRef  string              `json:"qr"`
+	Source    string              `json:"source"`
 	Ref       string              `json:"ref"`
 	Day       string              `json:"day"`
 	N         int                 `json:"n"`
@@ -51,6 +52,7 @@ type EvidenceChange struct {
 	EntryID   string              `json:"entry_id"`
 	Index     int                 `json:"index"`
 	QuoteRef  string              `json:"qr"`
+	Source    string              `json:"source"`
 	Ref       string              `json:"ref"`
 	Day       string              `json:"day"`
 	N         int                 `json:"n"`
@@ -104,14 +106,15 @@ func ParseEvidenceBackfillInput(raw []byte) ([]EvidenceBackfillRow, string, erro
 		}
 		row.EntryID = strings.TrimSpace(row.EntryID)
 		row.QuoteRef = strings.TrimSpace(row.QuoteRef)
+		row.Source = strings.TrimSpace(row.Source)
 		row.Ref = strings.TrimSpace(row.Ref)
 		row.Day = strings.TrimSpace(row.Day)
 		row.Reason = strings.TrimSpace(row.Reason)
 		switch {
-		case row.EntryID == "" || row.QuoteRef == "":
-			return nil, "", fmt.Errorf("evidence-backfill input line %d: entry_id and qr are required", lineNo)
-		case row.Ref == "" || row.Day == "":
-			return nil, "", fmt.Errorf("evidence-backfill input line %d: ref and day are required", lineNo)
+		case row.EntryID == "":
+			return nil, "", fmt.Errorf("evidence-backfill input line %d: entry_id is required", lineNo)
+		case row.Ref == "" || row.Day == "" || row.Source == "":
+			return nil, "", fmt.Errorf("evidence-backfill input line %d: source, ref and day are required", lineNo)
 		case !validEvidenceVerdict(row.Verdict):
 			return nil, "", fmt.Errorf("evidence-backfill input line %d: invalid verdict %q", lineNo, row.Verdict)
 		case row.Reason == "":
@@ -119,7 +122,7 @@ func ParseEvidenceBackfillInput(raw []byte) ([]EvidenceBackfillRow, string, erro
 		case row.Expect == nil:
 			return nil, "", fmt.Errorf("evidence-backfill input line %d: expect is required", lineNo)
 		}
-		key := fmt.Sprintf("%s\x00%s\x00%d\x00%s", row.EntryID, row.QuoteRef, row.N, row.Day)
+		key := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%d\x00%s", row.EntryID, row.QuoteRef, row.Source, row.Ref, row.N, row.Day)
 		if seen[key] {
 			return nil, "", fmt.Errorf("evidence-backfill input line %d: duplicate evidence key", lineNo)
 		}
@@ -222,7 +225,7 @@ func PlanEvidenceBackfill(st *State, rows []EvidenceBackfillRow, requireS1Covera
 			}
 			for _, ri := range indices {
 				row := rows[ri]
-				if ev.QuoteRef != row.QuoteRef || ev.Ref != row.Ref || day10(ev.Day) != day10(row.Day) {
+				if ev.Source != row.Source || ev.QuoteRef != row.QuoteRef || ev.Ref != row.Ref || day10(ev.Day) != day10(row.Day) {
 					continue
 				}
 				if row.N != 0 && ev.N != row.N {
@@ -255,7 +258,7 @@ func PlanEvidenceBackfill(st *State, rows []EvidenceBackfillRow, requireS1Covera
 				}
 				if before != target {
 					plan.Changes = append(plan.Changes, EvidenceChange{
-						EntryID: e.ID, Index: i, QuoteRef: row.QuoteRef, Ref: row.Ref,
+						EntryID: e.ID, Index: i, QuoteRef: row.QuoteRef, Source: row.Source, Ref: row.Ref,
 						Day: day10(ev.Day), N: ev.N, Verdict: row.Verdict, Reason: row.Reason,
 						Before: before, After: target,
 					})
