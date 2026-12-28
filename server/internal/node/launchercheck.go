@@ -496,32 +496,13 @@ func (n *Node) removeCursorCheckArtifacts(dir string) {
 	}
 }
 
-// agyNativeNotLoggedIn reports whether Antigravity's native local credentials (antigravity-oauth-token file and, on
-// macOS, login-keychain item, matching integrations/antigravity/lib/sign-in.js) are confirmed absent. On Linux and
-// Windows agy usually keeps its sign-in in the system keyring with no file, and this check does not read that
-// keyring, so a missing file there is unknown and the real probe decides (#19638).
+// agyNativeNotLoggedIn reports whether Antigravity's native local credentials are confirmed absent.
+// See agy.NativeNotLoggedIn for Linux/Windows (#19638) and macOS wrapper/shim (#45626) fail-open rules.
 func (n *Node) agyNativeNotLoggedIn() bool {
-	if os.Getenv("GEMINI_API_KEY") != "" || os.Getenv("GOOGLE_API_KEY") != "" {
-		return false
-	}
-	agyDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CLI_CONFIG_DIR"))
-	if agyDir == "" {
-		if n.home == "" {
-			return false
-		}
-		agyDir = filepath.Join(n.home, ".gemini", "antigravity-cli")
-	}
-	info, err := os.Stat(agy.ActiveTokenPath(agyDir))
-	if err == nil && info.Size() > 0 {
-		return false
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false
-	}
-	if agyRuntimeGOOS == "darwin" {
-		return agy.KeychainStampFn() == "keychain:none"
-	}
-	return false
+	launcherCache.Lock()
+	cachedBin, cachedScript := launcherCache.agyBin, launcherCache.scripts[agyAgent]
+	launcherCache.Unlock()
+	return agy.NativeNotLoggedIn(n.home, cachedBin, cachedScript, agyRuntimeGOOS, agy.KeychainStampFn)
 }
 
 // agyModelRunCheck probes an Antigravity launcher through the isolated model.run path (HOME=isoHome, strict zero-tool
