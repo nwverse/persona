@@ -273,3 +273,44 @@ it("uses the caller's auth context fence at dequeue", async () => {
   expect(await fenced).toHaveProperty("name", "AbortError");
   expect(hub.paths()).toEqual(["/background/first", "/background/second"]);
 });
+
+it("reserves main-screen connections for the live transcript and owner task windows", async () => {
+  const gate = await import("./first-screen-gate");
+  gate.openFirstScreenGateForRoute({ name: "persona" });
+  const hub = holdFetch();
+  const paths = [
+    "/agents/prefs", "/channels", "/assistant/directions/tree", "/launchers?same_name=1",
+    "/extensions/-/ui?pages_overview=1&platform=web", "/machines/box/launchers", "/plugins/-/ui?platform=web",
+  ];
+  const discovery = paths.map((path) => api(path, { dedupe: false }));
+  const send = api("/agents/prefs", { method: "PUT", json: {} });
+  const explicit = api("/launchers", { priority: "high" });
+  expect(hub.paths()).toEqual([paths[0], paths[1], "/agents/prefs", "/launchers"]);
+  const list = { filter: "active", include: "owner_rows", limit: "200" };
+  const live = [
+    api("/sessions/box/chat/items?turns=2&lazy_images=1"),
+    api("/sessions/box/chat/items?after_seq=42&lazy_images=1"),
+    api("/sessions/box/chat/items?user_inputs=1&meta_only=1"),
+    api("/tasks", { query: list }),
+    api("/tasks", { query: { ...list, filter: "closed" } }),
+  ];
+  gate.openFirstScreenGate();
+  const other = [
+    api("/tasks", { query: { ...list, cursor: "next" } }),
+    api("/sessions/box/chat/items?turns=2&before_seq=10"),
+    api("/sessions/box/chat/items?after_seq=10", { priority: "low" }),
+    api("/execution/channels"),
+  ];
+  expect(hub.calls.map((r) => r.init?.priority)).toEqual([
+    "low", "low", undefined, "high", "high", "high", "high", "high", "high", undefined, undefined, "low", undefined,
+  ]);
+  expect(hub.paths()).not.toContain("/assistant/directions/tree");
+  hub.calls.forEach((_, i) => hub.answer(i));
+  await Promise.all([...live, ...other, send, explicit, discovery[0], discovery[1]]);
+  for (let i = 2; i < discovery.length; i++) {
+    const index = hub.paths().indexOf(paths[i]!);
+    expect(hub.calls[index]?.init?.priority).toBe("low");
+    hub.answer(index);
+    await discovery[i];
+  }
+});
