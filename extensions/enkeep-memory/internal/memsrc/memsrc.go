@@ -7615,6 +7615,7 @@ type standingCacheEntry struct {
 
 type standingBuildKey struct {
 	gen      uint64
+	views    *ViewSet
 	st       *store.State
 	key      string
 	placeVer string
@@ -7721,7 +7722,7 @@ func standingSet(ctx context.Context, st *store.State, extras []Extra, room int,
 
 	retainReadCaches := buildBackgroundReadCacheRetainer(claimsSrc, wireOpts)
 	waitStart := time.Now()
-	res, err := standingSF.DoCtxRetained(ctx, standingBuildKey{gen: startGen, st: st, key: key, placeVer: wireFoldPlaceVersion(wireOpts)}, retainReadCaches, func() standingCacheEntry {
+	res, err := standingSF.DoCtxRetained(ctx, standingBuildKey{gen: startGen, views: views, st: st, key: key, placeVer: wireFoldPlaceVersion(wireOpts)}, retainReadCaches, func() standingCacheEntry {
 		standingCache.mu.RLock()
 		coldBuild := standingCache.st != st || len(standingCache.slots) == 0
 		if standingCache.gen == startGen {

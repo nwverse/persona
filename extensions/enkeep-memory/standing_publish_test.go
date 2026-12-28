@@ -666,6 +666,11 @@ func TestServedPublishOldSetAnswersAfterColdSegmentsDeleted(t *testing.T) {
 
 func TestRecallCatalogBuildsOnlyForItsOwnInputChanges(t *testing.T) {
 	a, c, _ := newServedPublishApp(t, 5)
+	seed := servedPublishState(5, "recall-capable")
+	seed.Entries["synth-garden-00"].TaskType = "garden_sow"
+	seed.Entries["synth-garden-00"].WorkflowKind = "action_flow"
+	seed.Entries["synth-garden-00"].Steps = []string{"inspect the label", "record the season"}
+	publishServedState(a, c, seed)
 	a.DrainPublish()
 	a.waitRecallIndexBuild()
 	a.pubMu.Lock()
