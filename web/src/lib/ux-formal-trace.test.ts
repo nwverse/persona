@@ -27,10 +27,10 @@ import {
   commandFromToolInput,
   interactionAwaitsCall,
   resolveAwaitingCall,
-  resultIsApprovalDenied,
   type AwaitingStepCandidate,
   type ToolStepLike,
 } from "./approval-wait";
+import { resultIsApprovalDenied } from "./approval-denied";
 import prefixesRaw from "./approval-denial-prefixes.json?raw";
 import type { Interaction, Item } from "./types";
 
