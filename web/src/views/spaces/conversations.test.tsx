@@ -94,6 +94,8 @@ function makeSession(owner: string, slug: string, seq: number): Session {
     session_id: `sid-${owner}-${slug}-${seq}`,
     title: `Chat ${owner}/${slug} #${seq}`,
     space: slug,
+    cwd: "/workspace",
+    status: "idle",
     updated_at: "2026-12-20T10:00:00Z",
   };
 }
@@ -307,7 +309,7 @@ describe("useSpaceConversations scope and credential fencing", () => {
             for (const h of mocks.helloHandlers) h({ type: "hello" });
           });
         } else if (openReqs.length > 0) {
-          const req = rng.pick(openReqs);
+          const req = rng.bool(0.45) ? openReqs[openReqs.length - 1]! : rng.pick(openReqs);
           const curOwner = credentialOwner();
           const isStale = req.slug !== activeSlug || req.owner !== curOwner || Boolean(req.signal?.aborted);
           if (rng.bool(0.75)) {
