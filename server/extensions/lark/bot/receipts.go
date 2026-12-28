@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -51,6 +52,7 @@ type recordsClient interface {
 	StorageRequest(ctx context.Context) (wire.StorageRequestResult, error)
 	RecordsGet(ctx context.Context, p wire.RecordsGetParams) (wire.RecordsGetResult, error)
 	RecordsCommit(ctx context.Context, batch ext.RecordBatch) (wire.RecordsCommitResult, error)
+	RecordsScan(ctx context.Context, p wire.RecordsScanParams) (wire.RecordsScanResult, error)
 }
 
 var (
@@ -179,4 +181,80 @@ func (s *Service) receiptForMessage(ctx context.Context, messageID string) (stri
 		}
 	}
 	return "", nil
+}
+
+// commitReceiptAndIndex writes the sent receipt and its message-id index in one atomic batch, so a crash
+// cannot leave an editable message without its kind.
+func (s *Service) commitReceiptAndIndex(ctx context.Context, key string, expected int64, doc *receiptDoc, messageID string) error {
+	data, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	receiptOp, err := ext.RecordPut(receiptCollection, key, expected, []byte(key), data)
+	if err != nil {
+		return err
+	}
+	indexKey := messageIndexKey(messageID)
+	indexOp, err := ext.RecordPut(receiptCollection, indexKey, 0, []byte(indexKey), []byte(key))
+	if err != nil {
+		return err
+	}
+	req, err := s.cfg.records.StorageRequest(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = s.cfg.records.RecordsCommit(ctx, ext.RecordBatch{
+		RequestID: req.RequestID, Ops: []wire.RecordOperation{receiptOp, indexOp},
+	})
+	return err
+}
+
+// segmentKindForMessage resolves the segment kind for an edit: first the message-id index, then a scan of
+// receipt records written before the atomic index existed. It reports found=false when no record matches;
+// callers must not assume text in that case.
+func (s *Service) segmentKindForMessage(ctx context.Context, messageID string) (kind string, found bool, err error) {
+	if ref, gerr := s.receiptForMessage(ctx, messageID); gerr == nil && ref != "" {
+		if doc, _, ok, lerr := s.loadReceipt(ctx, ref); lerr == nil && ok {
+			for _, seg := range doc.Segments {
+				if seg.MessageID == messageID {
+					return seg.Kind, true, nil
+				}
+			}
+		}
+	}
+	if s.cfg.records == nil {
+		return "", false, nil
+	}
+	cursor := ""
+	for page := 0; page < 100; page++ {
+		res, serr := s.cfg.records.RecordsScan(ctx, wire.RecordsScanParams{
+			Collection: receiptCollection, Order: "sort_asc", Limit: ext.RecordScanLimit, Cursor: cursor,
+		})
+		if serr != nil {
+			return "", false, serr
+		}
+		for _, rec := range res.Records {
+			if !strings.HasPrefix(rec.Key, receiptKeyPrefix) {
+				continue
+			}
+			raw, derr := ext.StorageValue(rec.DataB64)
+			if derr != nil {
+				continue
+			}
+			var doc receiptDoc
+			if json.Unmarshal(raw, &doc) != nil {
+				continue
+			}
+			for _, seg := range doc.Segments {
+				if seg.MessageID == messageID {
+					return seg.Kind, true, nil
+				}
+			}
+		}
+		if !res.HasMore || res.NextCursor == "" {
+			break
+		}
+		cursor = res.NextCursor
+	}
+	return "", false, nil
 }

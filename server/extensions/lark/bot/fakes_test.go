@@ -101,6 +101,19 @@ func (f *fakeRecords) RecordsCommit(_ context.Context, batch ext.RecordBatch) (w
 }
 
 // seed inserts a record directly (simulating a previous process that crashed).
+func (f *fakeRecords) RecordsScan(_ context.Context, p wire.RecordsScanParams) (wire.RecordsScanResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := wire.RecordsScanResult{}
+	for key, rec := range f.records[p.Collection] {
+		out.Records = append(out.Records, wire.StorageRecord{
+			Key: key, Revision: strconv.FormatInt(rec.revision, 10),
+			DataB64: base64.StdEncoding.EncodeToString(rec.data),
+		})
+	}
+	return out, nil
+}
+
 func (f *fakeRecords) seed(collection, key string, data []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -144,7 +157,9 @@ type feishuFake struct {
 
 	order         []string
 	failImageSend bool
+	failCardSend  bool
 	uploadFail    bool
+	threads       map[string]string
 }
 
 type sendCallRecord struct {
@@ -161,7 +176,7 @@ type updateCallRecord struct {
 
 func newFeishuFake(t *testing.T) *feishuFake {
 	t.Helper()
-	f := &feishuFake{t: t, sendMode: "ok", uuidSeen: map[string]string{}}
+	f := &feishuFake{t: t, sendMode: "ok", uuidSeen: map[string]string{}, threads: map[string]string{}}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/open-apis/auth/v3/tenant_access_token/internal", func(w http.ResponseWriter, r *http.Request) {
@@ -201,6 +216,12 @@ func newFeishuFake(t *testing.T) *feishuFake {
 			_, _ = io.WriteString(w, `{"code":230001,"msg":"image rejected"}`)
 			return
 		}
+		if f.failCardSend && msgType == "interactive" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(400)
+			_, _ = io.WriteString(w, `{"code":230001,"msg":"card rejected"}`)
+			return
+		}
 
 		w.Header().Set("Content-Type", "application/json")
 		switch mode {
@@ -224,6 +245,15 @@ func newFeishuFake(t *testing.T) *feishuFake {
 	}
 	mux.HandleFunc("/open-apis/im/v1/messages", handleSend)
 	mux.HandleFunc("/open-apis/im/v1/messages/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			id := strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/")
+			f.mu.Lock()
+			threadID := f.threads[id]
+			f.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"code":0,"data":{"items":[{"thread_id":"`+threadID+`"}]}}`)
+			return
+		}
 		if r.Method == http.MethodPatch || r.Method == http.MethodPut {
 			body, _ := io.ReadAll(r.Body)
 			var parsed map[string]any

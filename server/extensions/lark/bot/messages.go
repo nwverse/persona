@@ -7,6 +7,9 @@ var messages = map[string]map[string]string{
 		"owner_only":       "Only the paired owner can use these buttons.",
 		"invalid_callback": "This button is no longer valid.",
 		"press_failed":     "The action could not be delivered.",
+		"press_check_app":  "The result is taking longer; please check the Persona App for the outcome.",
+		"chat_not_allowed": "Buttons only work in your private chat or an enabled group.",
+		"card_ended":       "This question has ended.",
 	},
 	"zh-Hans": {
 		"owner_only":       "只有配对的主人可以使用这些按钮。",

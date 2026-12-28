@@ -27,6 +27,7 @@ type cardActionEvent struct {
 		Context struct {
 			OpenMessageID string `json:"open_message_id"`
 			OpenChatID    string `json:"open_chat_id"`
+			ChatType      string `json:"chat_type"` // p2p | group, when the platform includes it
 		} `json:"context"`
 	} `json:"event"`
 }
@@ -88,9 +89,15 @@ func (s *Service) handleCardAction(ctx context.Context, payload []byte) ([]byte,
 	}
 	operator := ev.Event.Operator.OpenID
 	ownerID := s.cfg.identity.OwnerOpenID()
-	if operator == "" || ownerID == "" || operator != ownerID {
-		// The clicker is not the paired owner: do not report a press at all.
+	chatID := ev.Event.Context.OpenChatID
+	if operator == "" || ownerID == "" || operator != ownerID || chatID == "" {
+		// The clicker is not the paired owner, or the card chat is missing: do not report a press.
 		return toast("warning", s.message("owner_only")), nil
+	}
+	if !s.chatAllowsPress(chatID, ev.Event.Context.ChatType) {
+		// Not the owner's private chat and not an enabled group. Missing host projection denies
+		// rather than guessing whether a group is allowed.
+		return toast("warning", s.message("chat_not_allowed")), nil
 	}
 
 	token := stringValue(ev.Event.Action.Value["token"])
@@ -113,8 +120,9 @@ func (s *Service) handleCardAction(ctx context.Context, payload []byte) ([]byte,
 		Confirmed:    confirmed,
 	})
 	if err != nil {
-		// The call failed: answering 500 lets the platform redeliver; the host's one-time action keeps it safe.
-		return nil, err
+		// A failed or timed-out press may already have counted. Ack normally so the platform does not
+		// redeliver the same click; tell the owner to check the App.
+		return toast("warning", s.message("press_check_app")), nil
 	}
 
 	text := strings.TrimSpace(res.Text)
@@ -130,12 +138,45 @@ func (s *Service) handleCardAction(ctx context.Context, payload []byte) ([]byte,
 		return toast("success", text), nil
 	case wire.ChannelPressStatusOver:
 		s.clearConfirm(key)
+		s.removeButtons(ctx, messageID, text)
 		return toast("info", text), nil
 	case wire.ChannelPressStatusRefused:
 		// Keep the armed confirmation and the buttons; the host says this press did not count.
 		return toast("warning", text), nil
 	default:
 		return toast("info", text), nil
+	}
+}
+
+// chatAllowsPress verifies the card's chat against the host projection. The owner DM is identified by
+// the host-provided chat id; every other chat is a group and must be enabled by the host policy. When the
+// host cannot project either, the plugin denies and never invents a private/group state.
+func (s *Service) chatAllowsPress(chatID, chatType string) bool {
+	if s.cfg.identity == nil {
+		return false
+	}
+	if ownerChat := s.cfg.identity.OwnerChatID(); ownerChat != "" && chatID == ownerChat {
+		return true
+	}
+	if chatType == "p2p" {
+		// The platform labels it a private chat; the owner open id was already verified above.
+		return true
+	}
+	return s.cfg.identity.GroupAllowed(chatID)
+}
+
+// removeButtons edits the card to plain text when the host says the question is over. Failure is logged:
+// the press was already decided and must not be redelivered.
+func (s *Service) removeButtons(ctx context.Context, messageID, text string) {
+	if strings.TrimSpace(text) == "" {
+		text = s.message("card_ended")
+	}
+	card, err := renderCard(text, nil)
+	if err != nil {
+		return
+	}
+	if err := s.api().updateCardMessage(ctx, messageID, card); err != nil {
+		s.cfg.logf("lark bot: remove finished card buttons: %v", err)
 	}
 }
 
