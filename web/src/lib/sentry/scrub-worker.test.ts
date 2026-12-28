@@ -266,12 +266,49 @@ describe("sentry scrub-worker", () => {
     expect(res?.size).toBe(2);
   });
 
+  it("recovers worker offloading when startScrubWorker runs while hidden or after a canceled beforeunload", async () => {
+    (globalThis as { Worker: unknown }).Worker = FakeWorker;
+    FakeWorker.handler = (w, req) => {
+      w.reply({ kind: "done", id: req.id, body: new TextEncoder().encode("ok").buffer, gzip: false });
+    };
+    await prepareEnvelope(recordingEnvelope(), scrubbers);
+    expect(FakeWorker.instances).toHaveLength(1);
+
+    // pagehide -> stopScrubWorker -> hidden -> startScrubWorker while hidden -> visibilitychange back to visible
+    window.dispatchEvent(new Event("pagehide"));
+    stopScrubWorker();
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    startScrubWorker();
+
+    // While hidden, stays on main thread (does not spawn worker #2 yet)
+    const hiddenRes = await prepareEnvelope(recordingEnvelope(), scrubbers);
+    expect(hiddenRes).not.toBeNull();
+    expect(FakeWorker.instances).toHaveLength(1);
+
+    // Switching back to visible must allow spawning worker #2
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+    document.dispatchEvent(new Event("visibilitychange"));
+    const visibleRes = await prepareEnvelope(recordingEnvelope(), scrubbers);
+    expect(FakeWorker.instances).toHaveLength(2);
+    expect(visibleRes?.size).toBe(2);
+
+    // Canceled beforeunload heals when visibilitychange fires on a visible page
+    const postedBefore = FakeWorker.instances[1]!.posted.length;
+    window.dispatchEvent(new Event("beforeunload"));
+    await prepareEnvelope(recordingEnvelope(), scrubbers);
+    expect(FakeWorker.instances[1]!.posted.length).toBe(postedBefore);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await prepareEnvelope(recordingEnvelope(), scrubbers);
+    expect(FakeWorker.instances[1]!.posted.length).toBe(postedBefore + 1);
+  });
+
   it("preserves FSM invariants across deterministic bounded seeded interleavings", async () => {
     vi.useFakeTimers();
     try {
       const SEEDS = 64;
       const STEPS = 50;
       const TIMEOUT_MS = 20;
+      const MAX_CONSECUTIVE_ERRORS = 2;
 
       for (let seed = 1; seed <= SEEDS; seed++) {
         resetScrubWorkerForTests();
@@ -303,12 +340,28 @@ describe("sentry scrub-worker", () => {
           receivedIds: number[];
         };
         const trackedWorkers: TrackedWorker[] = [];
+
+        // Independent shadow FSM model (never copies state from SUT properties like activeWorker.terminated).
         let activeWorker: FakeWorker | null = null;
         let modelStopped = false;
         let modelUnloading = false;
         let modelUnloadListening = false;
         let modelFailed = false;
         let modelErrors = 0;
+        const modelPending = new Map<number, { worker: FakeWorker; retries: number; expiresAtMs: number }>();
+
+        const modelFail = () => {
+          modelFailed = true;
+          modelUnloadListening = false;
+          activeWorker = null;
+          modelPending.clear();
+        };
+
+        const modelRecordError = (source: FakeWorker) => {
+          if (activeWorker !== source) return;
+          modelErrors++;
+          if (modelErrors >= MAX_CONSECUTIVE_ERRORS) modelFail();
+        };
 
         // Track every in-flight promise and verify zero hangs and valid outcomes.
         type TrackedPromise = {
@@ -344,19 +397,25 @@ describe("sentry scrub-worker", () => {
             activeWorker = w;
           }
           tw.receivedIds.push(req.id);
+          const existing = modelPending.get(req.id);
+          if (existing) {
+            existing.expiresAtMs = Date.now() + TIMEOUT_MS;
+          } else {
+            modelPending.set(req.id, {
+              worker: w,
+              retries: 0,
+              expiresAtMs: Date.now() + TIMEOUT_MS,
+            });
+          }
           if (syncCrashAndThrowOnNextPost) {
             syncCrashAndThrowOnNextPost = false;
             w.crash();
-            modelFailed = true;
-            modelUnloadListening = false;
-            activeWorker = null;
+            modelFail();
             throw new Error("postMessage boom after sync crash");
           }
           if (throwOnNextPost) {
             throwOnNextPost = false;
-            modelFailed = true;
-            modelUnloadListening = false;
-            activeWorker = null;
+            modelFail();
             throw new Error("postMessage boom");
           }
         };
@@ -383,14 +442,17 @@ describe("sentry scrub-worker", () => {
               expectNull = true;
             }
             const couldUseBefore = canUseWorker();
-            const shouldAttemptWorker =
-              typeof body === "string" && (kind <= 2) && couldUseBefore;
+            const hadActiveBefore = activeWorker !== null;
+            const shouldAttemptWorker = typeof body === "string" && kind <= 2 && couldUseBefore;
             if (shouldAttemptWorker && rng.next() < 0.08) throwOnNextPost = true;
             else if (shouldAttemptWorker && rng.next() < 0.05) syncCrashAndThrowOnNextPost = true;
             if (shouldAttemptWorker && kind <= 1 && rng.next() < 0.1) throwOnNextPage = true;
 
             const promise = prepareEnvelope(body, dynamicScrubbers);
             throwOnNextPage = false;
+            throwOnNextPost = false;
+            syncCrashAndThrowOnNextPost = false;
+
             const tracked: TrackedPromise = {
               promise,
               expectNull,
@@ -402,11 +464,10 @@ describe("sentry scrub-worker", () => {
             });
             allPromises.push(tracked);
 
-            if (!couldUseBefore) {
-              expect(FakeWorker.instances.length).toBe(beforeInstances);
-            }
-            if (FakeWorker.instances.length > beforeInstances) {
-              const newest = FakeWorker.instances[FakeWorker.instances.length - 1]!;
+            // Assert both positive worker spawning and negative non-spawning against the independent shadow model.
+            if (shouldAttemptWorker && !hadActiveBefore) {
+              expect(FakeWorker.instances.length).toBe(beforeInstances + 1);
+              const newest = FakeWorker.instances[beforeInstances]!;
               if (!trackedWorkers.some((t) => t.worker === newest)) {
                 trackedWorkers.push({
                   worker: newest,
@@ -416,66 +477,85 @@ describe("sentry scrub-worker", () => {
                   receivedIds: [],
                 });
               }
-              if (!newest.terminated) {
+              if (!modelFailed) {
                 activeWorker = newest;
                 modelUnloadListening = true;
               }
+            } else {
+              expect(FakeWorker.instances.length).toBe(beforeInstances);
             }
-          } else if (op === 4 && activeWorker && !activeWorker.terminated) {
+          } else if (op === 4 && activeWorker) {
             // Deliver a worker reply ("done", "need-pages", or "error") to a known id
-            const tw = trackedWorkers.find((t) => t.worker === activeWorker);
+            const live = activeWorker;
+            const tw = trackedWorkers.find((t) => t.worker === live);
             if (tw && tw.receivedIds.length > 0) {
               const id = tw.receivedIds[rng.int(tw.receivedIds.length)]!;
+              const pendingItem = modelPending.get(id);
+              const isLivePending = pendingItem !== undefined && pendingItem.worker === live;
               const replyKind = rng.int(4);
               if (replyKind === 0 || replyKind === 1) {
-                activeWorker.reply({ kind: "done", id, body: new TextEncoder().encode("scrubbed").buffer, gzip: false });
-                modelErrors = 0;
+                live.reply({ kind: "done", id, body: new TextEncoder().encode("scrubbed").buffer, gzip: false });
+                if (isLivePending) {
+                  modelPending.delete(id);
+                  modelErrors = 0;
+                }
               } else if (replyKind === 2) {
-                if (rng.next() < 0.2) throwOnNextPage = true;
-                activeWorker.reply({ kind: "need-pages", id, urls: [`https://hub.example.com/s/m/u-${step}`] });
+                const pageThrows = rng.next() < 0.2;
+                if (pageThrows) throwOnNextPage = true;
+                live.reply({ kind: "need-pages", id, urls: [`https://hub.example.com/s/m/u-${step}`] });
                 throwOnNextPage = false;
+                if (isLivePending) {
+                  if (pendingItem.retries >= 2 || pageThrows) {
+                    modelPending.delete(id);
+                  } else {
+                    pendingItem.retries++;
+                    pendingItem.expiresAtMs = Date.now() + TIMEOUT_MS;
+                  }
+                }
               } else {
-                activeWorker.reply({ kind: "error", id });
-                modelErrors++;
-                if (activeWorker.terminated) {
-                  modelFailed = true;
-                  modelUnloadListening = false;
-                  activeWorker = null;
+                live.reply({ kind: "error", id });
+                if (isLivePending) {
+                  modelPending.delete(id);
+                  modelRecordError(live);
                 }
               }
             }
           } else if (op === 5) {
-            // Advance fake timers to exercise per-request timeouts
+            // Advance fake timers to exercise per-request timeouts; predict expiration independently.
             vi.advanceTimersByTime(TIMEOUT_MS + 1);
-            if (activeWorker?.terminated) {
-              modelFailed = true;
-              modelUnloadListening = false;
-              activeWorker = null;
+            const now = Date.now();
+            for (const [id, item] of [...modelPending.entries()]) {
+              if (item.expiresAtMs <= now) {
+                modelPending.delete(id);
+                modelRecordError(item.worker);
+                if (modelFailed) break;
+              }
             }
-          } else if (op === 6 && activeWorker && !activeWorker.terminated) {
+          } else if (op === 6 && activeWorker) {
             // Crash active worker via onerror or onmessageerror
-            if (rng.next() < 0.5) activeWorker.crash();
-            else activeWorker.onmessageerror?.();
-            modelFailed = true;
-            modelUnloadListening = false;
-            activeWorker = null;
+            const victim = activeWorker;
+            if (rng.next() < 0.5) victim.crash();
+            else victim.onmessageerror?.();
+            modelFail();
           } else if (op === 7) {
             // Stop scrub worker (drains pending to main thread, terminates active worker)
             stopScrubWorker();
             modelStopped = true;
             modelUnloadListening = false;
             activeWorker = null;
+            modelPending.clear();
           } else if (op === 8) {
             // Restart scrub worker
             startScrubWorker();
             modelStopped = false;
-            if (visible) modelUnloading = false;
+            modelUnloading = false;
             if (!modelFailed) modelUnloadListening = true;
           } else if (op === 9) {
             // Fire pagehide / beforeunload (drains pending)
             window.dispatchEvent(new Event(rng.next() < 0.5 ? "pagehide" : "beforeunload"));
             if (modelUnloadListening) {
               modelUnloading = true;
+              modelPending.clear();
             }
           } else if (op === 10) {
             // Fire pageshow
@@ -487,25 +567,25 @@ describe("sentry scrub-worker", () => {
             // Toggle document visibilityState + visibilitychange
             setVisibility(!visible);
             document.dispatchEvent(new Event("visibilitychange"));
+            if (modelUnloadListening) {
+              if (!visible) modelPending.clear();
+              else modelUnloading = false;
+            }
           } else if (op === 12) {
             // Deliver a stale callback from an already-terminated worker; must NEVER kill current activeWorker
-            const dead = trackedWorkers.find((t) => t.worker.terminated);
+            const dead = trackedWorkers.find((t) => t.worker !== activeWorker);
             if (dead) {
-              const liveBefore = activeWorker;
               const kind = rng.int(3);
               if (kind === 0) dead.savedOnError?.(new Event("error"));
               else if (kind === 1) dead.savedOnMessageError?.();
               else dead.savedOnMessage?.({ data: { kind: "error", id: dead.receivedIds[0] ?? 999 } } as MessageEvent<ScrubWorkerReply>);
-              if (liveBefore) {
-                expect(liveBefore.terminated).toBe(false);
-              }
             }
           }
 
-          if (modelFailed) {
-            expect(activeWorker).toBeNull();
+          // Verify real SUT worker lifecycle matches the independent shadow FSM after every step.
+          for (const w of FakeWorker.instances) {
+            expect(w.terminated).toBe(w !== activeWorker);
           }
-          expect(modelErrors).toBeGreaterThanOrEqual(0);
         }
 
         // Drain any remaining in-flight worker requests

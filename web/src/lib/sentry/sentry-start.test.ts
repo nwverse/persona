@@ -323,7 +323,7 @@ describe("watchUserMeasures", () => {
     stop1();
     expect(disconnected).toBe(1);
 
-    // Restarting telemetry_sdk replays buffered measures; monotonic watermark skips <= 250 and emits only > 250.
+    // Restarting telemetry_sdk replays buffered measures; WeakSet + completion-time watermark skips <= 592.6 and emits only > 592.6.
     const stop2 = watchUserMeasures({
       Observer: FakeObserver as unknown as typeof PerformanceObserver,
       timeOriginMs: () => 1_700_000_000_000,
@@ -333,7 +333,7 @@ describe("watchUserMeasures", () => {
     cb!({
       getEntries: () => [
         ...historical,
-        { name: "persona.palette.open", entryType: "measure", startTime: 400, duration: 12 },
+        { name: "persona.palette.open", entryType: "measure", startTime: 650, duration: 12 },
       ],
     } as unknown as PerformanceObserverEntryList);
     expect(spans).toHaveLength(3);
@@ -345,6 +345,47 @@ describe("watchUserMeasures", () => {
     });
     stop2();
     expect(disconnected).toBe(2);
+  });
+
+  it("does not drop an overlapping ai_search measure that started before palette.open and finished after restart", () => {
+    let cb: ((list: PerformanceObserverEntryList) => void) | null = null;
+    class FakeObserver {
+      constructor(fn: (list: PerformanceObserverEntryList) => void) {
+        cb = fn;
+      }
+      observe() {}
+      disconnect() {}
+    }
+    const spans: Array<{ name: string; startSec: number; endSec: number }> = [];
+    const dists: Array<{ name: string; value: number }> = [];
+    const paletteOpen = { name: "persona.palette.open", entryType: "measure", startTime: 200, duration: 16 };
+    const overlappingAiSearch = { name: "persona.palette.ai_search", entryType: "measure", startTime: 100, duration: 1_100 };
+
+    // Run 1: palette.open (200..216) finishes while ai_search (started at 100) is still in flight.
+    const stop1 = watchUserMeasures({
+      Observer: FakeObserver as unknown as typeof PerformanceObserver,
+      timeOriginMs: () => 1_700_000_000_000,
+      onSpan: ({ name, startSec, endSec }) => spans.push({ name, startSec, endSec }),
+      onDistribution: (name, value) => dists.push({ name, value }),
+    });
+    cb!({ getEntries: () => [paletteOpen] } as unknown as PerformanceObserverEntryList);
+    expect(spans.map((s) => s.name)).toEqual(["persona.palette.open"]);
+    stop1();
+
+    // Run 2: telemetry_sdk restarts; buffered replay includes paletteOpen and newly completed ai_search (100..1200).
+    const stop2 = watchUserMeasures({
+      Observer: FakeObserver as unknown as typeof PerformanceObserver,
+      timeOriginMs: () => 1_700_000_000_000,
+      onSpan: ({ name, startSec, endSec }) => spans.push({ name, startSec, endSec }),
+      onDistribution: (name, value) => dists.push({ name, value }),
+    });
+    cb!({ getEntries: () => [paletteOpen, overlappingAiSearch] } as unknown as PerformanceObserverEntryList);
+    expect(spans.map((s) => s.name)).toEqual(["persona.palette.open", "persona.palette.ai_search"]);
+    expect(dists).toEqual([
+      { name: "persona.palette.open", value: 16 },
+      { name: "persona.palette.ai_search", value: 1_100 },
+    ]);
+    stop2();
   });
 
   it("emits post-idle palette spans and metrics to Sentry without dropping after route idle or duplicating on navigation", async () => {

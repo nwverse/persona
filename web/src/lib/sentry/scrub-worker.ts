@@ -89,8 +89,11 @@ const onPageShow = () => {
 };
 
 const onVisibilityChange = () => {
-  if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+  if (typeof document === "undefined") return;
+  if (document.visibilityState === "hidden") {
     drainPendingToMainThread();
+  } else if (document.visibilityState === "visible") {
+    unloading = false;
   }
 };
 
@@ -264,9 +267,7 @@ function spawnWorker(): Worker | null {
 /** Enables worker offloading when Sentry starts (re-enables after a previous stopScrubWorker). */
 export function startScrubWorker(): void {
   stopped = false;
-  if (typeof document === "undefined" || document.visibilityState !== "hidden") {
-    unloading = false;
-  }
+  unloading = false;
   if (!workerFailed) attachUnloadListeners();
 }
 

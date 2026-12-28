@@ -247,12 +247,17 @@ export const POST_IDLE_USER_MEASURE_PREFIX = "persona.palette.";
 /** Ignore pattern passed to `userTimingIntegration` so post-idle interaction marks/measures are never double-reported. */
 export const POST_IDLE_USER_TIMING = /^persona\.palette\./;
 
-/** Monotonic watermark of the highest `PerformanceMeasure.startTime` already bridged on this page. */
-let lastUserMeasureAt = -1;
+/** Exact object-identity set of `PerformanceEntry` instances already bridged on this page, so overlapping measures
+ *  or entries sharing a clamped timestamp are never dropped or duplicated across buffered replays. */
+let seenUserMeasures = new WeakSet<PerformanceEntry>();
+/** Monotonic watermark of the highest `PerformanceMeasure` completion time (`startTime + duration`) already bridged
+ *  on this page, used as a fallback if a replayed entry does not preserve object identity. */
+let lastUserMeasureEndAt = -1;
 
-/** Test hook to reset the module-level user measure watermark between test cases. */
+/** Test hook to reset the module-level user measure watermark and seen-entry set between test cases. */
 export function resetUserMeasureWatermarkForTest(): void {
-  lastUserMeasureAt = -1;
+  seenUserMeasures = new WeakSet<PerformanceEntry>();
+  lastUserMeasureEndAt = -1;
 }
 
 /**
@@ -281,16 +286,19 @@ export function watchUserMeasures(opts?: {
     });
   const onDistribution =
     opts?.onDistribution ?? ((name, value, attributes) => metrics.distribution(name, value, { unit: "millisecond", attributes }));
-  const floor = lastUserMeasureAt;
+  const floor = lastUserMeasureEndAt;
   let observer: PerformanceObserver | null = null;
   try {
     observer = new Obs((list) => {
       for (const entry of list.getEntries()) {
         if (!entry.name.startsWith(POST_IDLE_USER_MEASURE_PREFIX)) continue;
+        if (seenUserMeasures.has(entry)) continue;
         const at = typeof entry.startTime === "number" && Number.isFinite(entry.startTime) ? entry.startTime : -1;
-        if (at >= 0 && at <= floor) continue;
-        if (at > lastUserMeasureAt) lastUserMeasureAt = at;
         const durationMs = typeof entry.duration === "number" && Number.isFinite(entry.duration) && entry.duration >= 0 ? entry.duration : 0;
+        const endAt = at >= 0 ? at + durationMs : -1;
+        if (endAt >= 0 && endAt <= floor) continue;
+        seenUserMeasures.add(entry);
+        if (endAt > lastUserMeasureEndAt) lastUserMeasureEndAt = endAt;
         const originMs = timeOriginMs();
         const baseMs = Math.max(0, at);
         const startSec = (originMs + baseMs) / 1_000;
