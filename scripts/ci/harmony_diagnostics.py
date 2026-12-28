@@ -10,10 +10,6 @@ INVALID_MONITOR = b"The '@Monitor' decorator needs to monitor the state variable
 COLOR = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
-def _ignore_term(_signum, _frame):
-    pass
-
-
 def forward(stream):
     pending = b""
     invalid = 0
@@ -29,8 +25,18 @@ def forward(stream):
 def main():
     # scripts/ci/run.py cancels the process group via killpg, so build receives SIGTERM directly.
     # Catch (never SIG_IGN, which execve would inherit) so this wrapper stays alive to drain and reap build.
-    previous_term = signal.signal(signal.SIGTERM, _ignore_term)
+    cancelled = False
+    build = None
+
+    def _on_term(_signum, _frame):
+        nonlocal cancelled
+        if build is None:
+            cancelled = True
+
+    previous_term = signal.signal(signal.SIGTERM, _on_term)
     try:
+        if cancelled:
+            return 128 + int(signal.SIGTERM)
         try:
             build = subprocess.Popen(["hvigorw", *sys.argv[1:]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         except OSError as error:

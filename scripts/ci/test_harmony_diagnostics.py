@@ -203,6 +203,30 @@ class MainTests(unittest.TestCase):
         self.assertIn("could not start hvigorw", err)
         self.assertIs(signal.getsignal(signal.SIGTERM), before_handler)
 
+    def test_sigterm_before_popen_aborts_without_spawning_hvigorw(self):
+        before_handler = signal.getsignal(signal.SIGTERM)
+        real_signal = signal.signal
+        delivered = False
+
+        def signal_and_interrupt(signum, handler):
+            nonlocal delivered
+            previous = real_signal(signum, handler)
+            if signum == signal.SIGTERM and not delivered:
+                delivered = True
+                os.kill(os.getpid(), signal.SIGTERM)
+            return previous
+
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "argv", ["harmony_diagnostics.py", "assembleHap"]), \
+                mock.patch.object(sys, "stderr", stderr), \
+                mock.patch.object(diag.signal, "signal", side_effect=signal_and_interrupt), \
+                mock.patch.object(diag.subprocess, "Popen") as popen:
+            code = diag.main()
+        self.assertEqual(code, 128 + int(signal.SIGTERM))
+        self.assertEqual(stderr.getvalue(), "")
+        popen.assert_not_called()
+        self.assertIs(signal.getsignal(signal.SIGTERM), before_handler)
+
 
 if __name__ == "__main__":
     unittest.main()

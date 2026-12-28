@@ -882,6 +882,93 @@ def dock_wiring(source):
                     yield f'{CONVERSATION}: bind {name}.{slot} directly to this.{builder}'
 
 
+SIMPLE_JS_ESCAPES = {
+    'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', 'v': '\v',
+    "'": "'", '"': '"', '`': '`', '\\': '\\',
+}
+HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
+
+
+def unescape_js_literal(raw, quote):
+    """Decode JS/TS string or static template literal escapes; return None for dynamic or malformed forms."""
+    if '\\' not in raw and (quote != '`' or ('${' not in raw and '\r' not in raw)):
+        return raw
+    out = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if quote == '`':
+            if ch == '$' and i + 1 < n and raw[i + 1] == '{':
+                return None
+            if ch == '\r':
+                out.append('\n')
+                i += 2 if i + 1 < n and raw[i + 1] == '\n' else 1
+                continue
+        if ch != '\\':
+            out.append(ch)
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            return None
+        esc = raw[i]
+        if esc == '\r':
+            i += 2 if i + 1 < n and raw[i + 1] == '\n' else 1
+            continue
+        if esc in ('\n', '\u2028', '\u2029'):
+            i += 1
+            continue
+        if esc in SIMPLE_JS_ESCAPES:
+            out.append(SIMPLE_JS_ESCAPES[esc])
+            i += 1
+            continue
+        if esc in '01234567':
+            if esc == '0' and not (i + 1 < n and raw[i + 1].isdigit()):
+                out.append('\x00')
+                i += 1
+                continue
+            return None
+        if esc == 'x':
+            hex2 = raw[i + 1:i + 3]
+            if len(hex2) != 2 or any(c not in HEX_DIGITS for c in hex2):
+                return None
+            out.append(chr(int(hex2, 16)))
+            i += 3
+            continue
+        if esc == 'u':
+            if i + 1 < n and raw[i + 1] == '{':
+                close = raw.find('}', i + 2)
+                if close < 0:
+                    return None
+                digits = raw[i + 2:close]
+                if not digits or any(c not in HEX_DIGITS for c in digits):
+                    return None
+                codepoint = int(digits, 16)
+                if codepoint > 0x10FFFF:
+                    return None
+                out.append(chr(codepoint))
+                i = close + 1
+                continue
+            hex4 = raw[i + 1:i + 5]
+            if len(hex4) != 4 or any(c not in HEX_DIGITS for c in hex4):
+                return None
+            codepoint = int(hex4, 16)
+            i += 5
+            if 0xD800 <= codepoint <= 0xDBFF and raw[i:i + 2] == '\\u':
+                low_hex = raw[i + 2:i + 6]
+                if len(low_hex) == 4 and all(c in HEX_DIGITS for c in low_hex):
+                    low = int(low_hex, 16)
+                    if 0xDC00 <= low <= 0xDFFF:
+                        codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + (low - 0xDC00)
+                        i += 6
+            out.append(chr(codepoint))
+            continue
+        out.append(esc)
+        i += 1
+    return ''.join(out)
+
+
 def selector_id(source, start):
     args = list(source.arguments(start))
     if len(args) != 1:
@@ -890,8 +977,12 @@ def selector_id(source, start):
     while first + 1 < end and source.words[first] == '(' and source.ends[first] == end - 1:
         first += 1
         end -= 1
-    label = native.literal(source.words[first:end])
-    return label if label and '${' not in label else None
+    tokens = source.words[first:end]
+    label = native.literal(tokens)
+    if label is None:
+        return None
+    decoded = unescape_js_literal(label, tokens[0][0])
+    return decoded or None
 
 
 def runtime_inventory(source):
@@ -1034,8 +1125,14 @@ def main():
     args = parser.parse_args()
     repo = Repository(ROOT)
     base = comparison_base(repo, args.base)
-    paths = [path for path in repo.tree_entries(base, ETS) if path.endswith(('.ets', '.ts'))]
-    parent = repo.blobs(base, paths)
+    entries = repo.tree_entries(base, ETS)
+    paths = [path for path in entries if path.endswith(('.ets', '.ts'))]
+    # Coalesce any partial-clone promisor fetch once, then keep each git cat-file --batch
+    # stdin payload well below macOS's 16 KiB pipe buffer to avoid Python 3.9 communicate deadlocks.
+    repo.prefetch_blobs([entries[path][1] for path in paths])
+    parent = {}
+    for start in range(0, len(paths), 200):
+        parent.update(repo.blobs(base, paths[start:start + 200]))
     before = {path.removeprefix(ETS): data.decode() for path, data in parent.items()}
     root = ROOT / ETS
     files = {path.relative_to(root).as_posix(): path.read_text(encoding='utf-8')

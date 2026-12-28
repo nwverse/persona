@@ -971,3 +971,27 @@ test('R03 normalizes grouped and trailing-comma literal .id() selectors', () => 
   );
   assert.deepEqual(concat, []);
 });
+
+test('R03 unescapes JS/TS string escapes in literal .id() selectors', () => {
+  const first = 'components/First.ets';
+  const second = 'components/Second.ets';
+  const base = { [first]: "Row() {}.id('shared')" };
+  assertRejected([
+    [{ ...base, [second]: "Button().id('\\u0073hared')" }, base, /duplicate component id "shared"/],
+    [{ ...base, [second]: 'Button().id("\\u{73}hared")' }, base, /duplicate component id "shared"/],
+    [{ ...base, [second]: "Button().id('\\x73hared')" }, base, /duplicate component id "shared"/],
+    [{ ...base, [second]: "Button().id('sh\\ared')" }, base, /duplicate component id "shared"/],
+    [{ ...base, [second]: 'Button().id(`s\\u0068ared`)' }, base, /duplicate component id "shared"/],
+    [{ [first]: "Row() {}.id('a\\nb')", [second]: "Button().id('a\\u000ab')" }, { [first]: "Row() {}.id('a\\nb')" }, /duplicate component id/],
+    [{ [first]: "Row() {}.id('\\uD83D\\uDE00')", [second]: "Button().id('\\u{1F600}')" }, {}, /duplicate component id/],
+    [{ [first]: "Row() {}.id('notice.${key}')", [second]: 'Button().id(`notice.\\${key}`)' }, {}, /duplicate component id "notice\.\$\{key\}"/],
+  ]);
+  assert.deepEqual(checkTrees({
+    [first]: "Row() {}.id('a\\\\u0073')",
+    [second]: "Button().id('as')",
+  }, {}), []);
+  assert.deepEqual(checkTrees({
+    [first]: 'Row() {}.id(`notice.${key}`)',
+    [second]: 'Button().id(`notice.${key}`)',
+  }, {}), []);
+});
