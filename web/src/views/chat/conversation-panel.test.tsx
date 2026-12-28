@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { initI18n } from "../../i18n";
 import { loadPages } from "../../lib/lazy-page";
-import { closePanel, getPanel, openPanel, usePanel } from "../../lib/panel";
+import { closePanel, getPanel, openPanel, popPanel, usePanel } from "../../lib/panel";
 import type { UIPlace } from "../../lib/extension-ui-slots";
 import { uIConversationID, uIConversationMachineID, type UIConversation } from "../../lib/extension-wire";
 
@@ -30,7 +30,7 @@ const files: UIPlace = { extension: "example-files", id: "panel", placement: "si
 const A: UIConversation = { kind: "assistant", id: uIConversationID("a") };
 const B: UIConversation = { kind: "agent", id: uIConversationID("b"), machine_id: uIConversationMachineID("m1") };
 
-type Ask = { context: { conversation?: UIConversation }; answer: (title: string) => void };
+type Ask = { context: { conversation?: UIConversation }; answer: (title: string, open?: string, refresh_after?: number) => void; fail: (status: number, code: string) => void };
 let asked: Ask[] = [];
 let host: HTMLDivElement;
 let root: Root;
@@ -52,7 +52,7 @@ function Head({ at, width = 1000, shipped }: HeadProps) {
 }
 function PanelHost() {
   const panel = usePanel();
-  return panel?.kind === "extension" ? <aside><ExtensionSidePanel panel={panel} onClose={closePanel} /></aside> : null;
+  return panel?.kind === "extension" ? <aside data-side-panel><ExtensionSidePanel panel={panel} onClose={closePanel} /></aside> : null;
 }
 
 beforeAll(async () => {
@@ -67,7 +67,8 @@ beforeEach(() => {
     if (!String(url).includes("/example-files/-/ui/panel")) return Promise.resolve(new Response("{}"));
     return new Promise<Response>((resolve) => asked.push({
       ...JSON.parse(String(init?.body)),
-      answer: (title) => resolve(new Response(JSON.stringify({ view: { sections: [{ items: [{ type: "text", text: title }] }] } }))),
+      answer: (title, open, refresh_after) => resolve(new Response(JSON.stringify({ view: { refresh_after, sections: [{ items: [open ? { type: "row", title, action: { id: "open", open } } : { type: "text", text: title }] }] } }))),
+      fail: (status, code) => resolve(new Response(JSON.stringify({ error: "away", code }), { status, headers: { "Content-Type": "application/json" } })),
     }));
   });
   host = document.body.appendChild(document.createElement("div"));
@@ -79,6 +80,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 const show = async (at?: UIConversation | null, head?: Omit<HeadProps, "at">) => {
@@ -163,3 +165,37 @@ it("stands for the open one of several panels, else the first", async () => {
   expect(button()).toBeNull();
   expect(host.querySelector('header button[aria-label="Notes"]')?.getAttribute("aria-pressed")).toBe("true");
 });
+
+it("opens a row's file in the page's own viewer in the panel, and Back returns to the list", async () => {
+  await show(A);
+  await press();
+  await act(async () => { asked[0].answer("route.html", "persona://file/m1/%2Fwork%2Ftrip%2Froute.html"); await new Promise((r) => setTimeout(r, 0)); });
+  const row = [...host.querySelectorAll<HTMLElement>("aside button")].find((b) => b.textContent?.includes("route.html"))!;
+  await act(async () => row.click());
+  expect(getPanel()).toEqual({ kind: "file", mid: "m1", path: "/work/trip/route.html" });
+  expect(asked).toHaveLength(1);
+  await act(async () => { popPanel(); await new Promise((r) => setTimeout(r, 0)); });
+  expect(getPanel()).toEqual({ kind: "extension", extension: "example-files", ui: "panel" });
+  expect(asked[1].context.conversation).toEqual(A);
+});
+
+it("asks again by itself while the assistant is away, and keeps the list it has", async () => {
+  const away = (i: number) => act(async () => { asked[i].fail(503, "assistant_offline"); await new Promise((r) => setTimeout(r, 0)); });
+  const next = (n: number) => act(async () => { await vi.waitFor(() => expect(asked).toHaveLength(n), { timeout: 3000 }); });
+  await show(A);
+  await press();
+  await away(0);
+  expect(panelText()).not.toMatch(/away|Retry/);
+  await next(2);
+  await act(async () => { asked[1].answer("made in A", undefined, 30); await new Promise((r) => setTimeout(r, 0)); });
+  const later = Date.now() + 120_000;
+  vi.spyOn(Date, "now").mockReturnValue(later);
+  await act(async () => document.dispatchEvent(new Event("visibilitychange"))); // back on the page after a while
+  await next(3);
+  await away(2);
+  expect(panelText()).toContain("made in A");
+  expect(panelText()).not.toMatch(/away|Retry/);
+  await next(4);
+  await answer(3, "made in A since");
+  expect(panelText()).toContain("made in A since");
+}, 15_000);

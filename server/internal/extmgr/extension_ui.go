@@ -442,6 +442,7 @@ func (h *Manager) withUI(ctx context.Context, id, uiID string, in uiRequest, cal
 		params.Item = it
 	case "side_panel":
 		params.Conversation = item.Beside(in.Context.Conversation, p.Record.Granted.Hub)
+		slot.Beside = params.Conversation != nil
 	}
 	return call(p, hp, item, slot, params)
 }

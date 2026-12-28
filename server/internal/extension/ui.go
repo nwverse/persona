@@ -102,6 +102,8 @@ type UISlot struct {
 	Shown bool
 	// Since is the UI version that brought it.
 	Since int
+	// Beside: drawn beside a conversation the plugin is told about (UIItem.Beside), where an action may open a file.
+	Beside bool
 }
 
 // UISlots are the places this hub lets plugins draw, in the order the apps list them.

@@ -4646,7 +4646,7 @@ using validated targets and in-app routes: it sends no message, changes no desti
 content to the extension, and Back returns to the page with its state. Navigating to `persona://terminal/<machine_id>`
 or `persona://ext-terminal/<ext_id>/<target_id>` **always requires explicit owner confirmation** on the client (even
 when the action omits `confirm`), and native terminal streams or credentials never pass through the extension. Every
-other `open` target (https, knowledge files, machine files) and the other assistant-only action fields (`reply`, `pop`,
+other `open` target (https, knowledge files, and machine files except beside a conversation) and the other assistant-only action fields (`reply`, `pop`,
 a page `push`) stay unavailable to extensions; cards (`overview_card`, `capsule_card`), `inbox_item`, and `*_section`
 slots strip all `open` actions.
 
@@ -4996,9 +4996,16 @@ header of a conversation and tells the extension which conversation is shown.
   (the id `assistant.conversations` lists) or `{"kind": "agent", "id": "…", "machine_id": "…"}`. Only what names it:
   title and messages are read through the granted scope as ever. The hub drops it for a kind the extension may not
   read and for every other placement. It is absent when no conversation has been shown, so draw something without it.
+- **Opening a file.** Beside a conversation, an action's `open` may also be a file on a computer:
+  `persona://file/<machine>/<path>`, each part percent-encoded. The app shows it in its own file viewer in the same
+  panel, with everything that viewer has (a web page in its sandbox with scripts off, PDF, Office, tables, the wide
+  view), and Back returns to the extension's page. The user reads it with their own access: nothing of the file goes to
+  the extension, and it needs no more permission. An older hub leaves such an action out, so set `engines.persona` to the
+  first build that has it. Everywhere else a file target stays unavailable to extensions.
 - **Moving between conversations.** The panel stays open and is drawn anew, without the state it had, for the
   conversation now shown; an answer still on its way for the one before is dropped. A page without a conversation
-  leaves the panel as it was.
+  leaves the panel as it was. While the server or its assistant is out of reach the panel keeps what it shows and
+  asks again by itself; it says so when that takes longer than about 15 seconds.
 - **Consent and older hubs.** The install preview says the extension learns which conversation is open, and an upgrade that adds
   the field asks again. A hub from before reads manifests strictly and refuses the field: set `engines.persona` to the
   first build that has it. Clients that do not draw `side_panel` ignore it.

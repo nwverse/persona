@@ -83,3 +83,35 @@ func TestConversationPanelIsToldOnlyWhatItMayRead(t *testing.T) {
 		}
 	}
 }
+
+// Beside a conversation a panel's row may open a file in the app's own viewer. Nowhere else, and nothing more with it.
+func TestConversationPanelOpensFiles(t *testing.T) {
+	const file = "persona://file/m1/%2Fwork%2Ftrip%2Froute.html"
+	panel, _ := Slot("side_panel")
+	beside, page := panel, UISlot{Name: "nav_page", Size: SizeFull}
+	beside.Beside = true
+	for _, c := range []struct {
+		name string
+		slot UISlot
+		open string
+		kept bool
+	}{
+		{"beside a conversation", beside, file, true},
+		{"a panel without one", panel, file, false},
+		{"a page", page, file, false},
+		{"a session, as before", beside, "persona://session/m1/s1", true},
+		{"a website", beside, "https://example.com/route.html", false},
+		{"a relative path", beside, "persona://file/m1/route.html", false},
+		{"a path that climbs", beside, "persona://file/m1/%2Fwork%2F..%2Froute.html", false},
+		{"another extension's terminal", beside, "persona://ext-terminal/other/t1", false},
+	} {
+		v := &View{Sections: []Section{{Items: []UIElem{{Type: "row", Title: "route.html", Action: &UIAction{ID: "open", Open: c.open}}}}}}
+		_, err := FitForExtension(v, c.slot, UIVersion, "example-files", nil)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if kept := len(Actions(v)) == 1; kept != c.kept {
+			t.Errorf("%s: kept=%v, want %v", c.name, kept, c.kept)
+		}
+	}
+}

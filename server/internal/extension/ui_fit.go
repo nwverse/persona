@@ -44,7 +44,9 @@ func fit(v *View, slot UISlot, uiVersion int, extID string, unsupported []string
 	if v == nil {
 		return nil, errors.New("no view")
 	}
-	if StackPage(slot.Name) {
+	if slot.Beside {
+		dropped = wire.StripAssistantFieldsForConversationPanel(v, extID)
+	} else if StackPage(slot.Name) {
 		// A full page (or a side panel) may navigate to validated internal destinations: an existing Persona session or
 		// to-do, a computer's terminal, or its own extension terminal (#16741); compact cards and sections strip them all.
 		dropped = wire.StripAssistantFieldsForExtensionPage(v, extID)

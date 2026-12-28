@@ -7830,6 +7830,7 @@ export const Header = memo(function Header({
       icon: conversationPanel.glyph,
       pressed: conversationPanel.shown,
       checked: conversationPanel.shown,
+      onIntent: conversationPanel.preload,
       onSelect: conversationPanel.toggle,
     });
   }

@@ -4870,8 +4870,9 @@ type Action struct {
 	// client.
 	Reply string `json:"reply,omitempty"`
 	// Assistant only, except that a full extension page may open persona://session/<machine>/<session>,
-	// persona://task/<id>, persona://terminal/<machine_id>, or persona://ext-terminal/<ext_id>/<target_id>: an https URL
-	// or a validated persona session, task, terminal, ext-terminal, kb or file target, opened inside the app.
+	// persona://task/<id>, persona://terminal/<machine_id>, or persona://ext-terminal/<ext_id>/<target_id>, and a side
+	// panel drawn beside a conversation also persona://file/<machine>/<path>: an https URL or a validated persona
+	// session, task, terminal, ext-terminal, kb or file target, opened inside the app.
 	Open string `json:"open,omitempty"`
 	// Assistant only: return one page within the card.
 	Pop bool `json:"pop,omitempty"`
