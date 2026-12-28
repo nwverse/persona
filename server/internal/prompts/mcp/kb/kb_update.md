@@ -1,4 +1,4 @@
-dirs machine:path. Merge/unmerge alone. Tags win. remove_* unlinks. User-only: parent (""=root), milestones (omit id to add), sources, mode, summary_policy (off keeps summary/one_line), refresh (rewrite now), republish_summary (owner: resend current receipt). retire_memory: project memory IDs from kb_get (main/bound lead).{{template "shared/mcp_language" .}}
+dirs machine:path. Merge/unmerge. Tags win. remove_* unlinks. User-only: parent (""=root), milestones, sources, mode, summary_policy (off), refresh, republish_summary (owner). retire_memory: memory IDs from kb_get (main/bound lead).{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -46,8 +46,7 @@ dirs machine:path. Merge/unmerge alone. Tags win. remove_* unlinks. User-only: p
       "type": "boolean"
     },
     "republish_summary": {
-      "type": "boolean",
-      "description": "owner-only; resend the current summary's retain receipt without changing it"
+      "type": "boolean"
     },
     "parent": {
       "type": "string"
