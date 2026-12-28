@@ -90,7 +90,7 @@ func TestEvidenceBackfillRejectsDriftAndMixedBatch(t *testing.T) {
 		row := backfillRowFor(ev, "e-1", EvidenceUnverified)
 		drifted.Who = "person:other"
 		st.Entries["e-1"].Evidence[0] = drifted
-		if _, err := PlanEvidenceBackfill(st, []EvidenceBackfillRow{row}, false); err == nil || !strings.Contains(err.Error(), "mixed old/target") {
+		if _, err := PlanEvidenceBackfill(st, []EvidenceBackfillRow{row}); err == nil || !strings.Contains(err.Error(), "mixed old/target") {
 			t.Fatalf("expected drift rejection, got %v", err)
 		}
 	})
