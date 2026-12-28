@@ -235,6 +235,13 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "s2-conflict-audit" {
+		if err := s2ConflictAuditCmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "enkeep-memory s2-conflict-audit:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "backfill-cold-claims" {
 		if err := backfillColdClaimsCmd(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "enkeep-memory backfill-cold-claims:", err)
