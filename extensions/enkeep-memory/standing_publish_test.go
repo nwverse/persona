@@ -565,13 +565,16 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 	defer restore()
 
 	fingerprints := make(map[string]bool)
-	for i := 1; i <= 3; i++ {
+	storeVersion := func(i int) string {
 		idx := BuildRecallIndexFromState(servedPublishState(i+2, "catalog"), nil, memsrc.DefaultRecallIndexOptions())
 		cat := idx.Catalog()
 		fp := memsrc.RecallCatalogFingerprint(&cat)
 		fingerprints[fp] = true
 		a.storeRecallIndex(idx, &recallLiveInvertedIndex{}, uint64(i), 0, uint64(i))
+		return fp
 	}
+	storeVersion(1)
+	secondFP := storeVersion(2)
 	if a.served.Load() != old {
 		t.Fatal("catalog change dropped the published set before the background swap")
 	}
@@ -589,14 +592,18 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 	if a.served.Load() != before {
 		t.Fatal("served pointer changed before the new catalog was warmed")
 	}
+	thirdFP := storeVersion(3)
+	if thirdFP == secondFP {
+		t.Fatal("synthetic catalog versions 2 and 3 have the same fingerprint")
+	}
 	close(release)
 	a.warmWG.Wait()
 	latest := a.served.Load()
 	if latest == nil || latest.params.RecallCatalog == nil {
 		t.Fatal("latest catalog was not installed")
 	}
-	if fp := memsrc.RecallCatalogFingerprint(latest.params.RecallCatalog); !fingerprints[fp] {
-		t.Fatalf("installed catalog fingerprint %q is not one of the published versions", fp)
+	if fp := memsrc.RecallCatalogFingerprint(latest.params.RecallCatalog); fp != thirdFP {
+		t.Fatalf("installed catalog fingerprint %q, want the third version %q", fp, thirdFP)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -613,6 +620,9 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 		if !fingerprints[event] {
 			t.Fatalf("Hub notified before a catalog was installed: %q", event)
 		}
+	}
+	if events[len(events)-1] != thirdFP {
+		t.Fatalf("last Hub notification = %q, want third catalog %q", events[len(events)-1], thirdFP)
 	}
 
 	var warmDone atomic.Int32
