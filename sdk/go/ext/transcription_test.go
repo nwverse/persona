@@ -129,6 +129,9 @@ func TestTranscribeCancelsAFailedJob(t *testing.T) {
 }
 
 func TestTranscribeBoundsCancelWaitOnStalledHub(t *testing.T) {
+	defer func(d time.Duration) { transcriptionCancelTimeout = d }(transcriptionCancelTimeout)
+	transcriptionCancelTimeout = 50 * time.Millisecond
+
 	for _, stallMethod := range []string{"transcription.audio", "transcription.finish"} {
 		t.Run("stalled_"+stallMethod, func(t *testing.T) {
 			toHubR, toHubW := io.Pipe()
