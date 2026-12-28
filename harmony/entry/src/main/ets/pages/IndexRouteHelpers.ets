@@ -648,7 +648,8 @@ export async function runIndexChoosePairingPhoto(host: IndexPairingHost, useSyst
   host.model.error = '';
   try {
     if (useSystemScan) {
-      if (!canIUse('SystemCapability.Multimedia.Scan.ScanBarcode') || !scanCore.isDefaultScanSupported()) {
+      if (!canIUse('SystemCapability.Multimedia.Scan.ScanBarcode') ||
+        !canIUse('SystemCapability.Multimedia.Scan.Core') || !scanCore.isDefaultScanSupported()) {
         host.model.error = 'phone_pair_scan_unavailable';
         return;
       }
@@ -664,6 +665,7 @@ export async function runIndexChoosePairingPhoto(host: IndexPairingHost, useSyst
       }
       if (allowWide) host.setScanAllowWide?.(true);
       runIndexConfirmScannedPairing(host, raw);
+      if (allowWide && !host.getConfirmingScan()) host.setScanAllowWide?.(false);
       host.setScanning(false);
       return;
     }

@@ -1425,15 +1425,15 @@ struct Index {
         onPassword: (value: boolean) => {
           if (this.pairByPassword !== value) {
             this.pairingRevision++; this.scanRevision++; phonePasswordLogin.cancel();
-            this.pairByPassword = value; this.pairSsh.cancelAttempt(); this.model.error = ''; this.passwordAuthorizing = false; this.scanning = false; this.confirmingScan = false; this.verifyingTrust = false;
+            this.pairByPassword = value; this.pairSsh.cancelAttempt(); this.model.error = ''; this.passwordAuthorizing = false; this.scanning = false; this.confirmingScan = false; this.verifyingTrust = false; this.requestingCameraPermission = false;
           }
         },
-        onManual: () => { this.scanRevision++; this.confirmingScan = false; this.verifyingTrust = false; this.scanning = false; this.pairManually = true; },
+        onManual: () => { this.scanRevision++; this.confirmingScan = false; this.verifyingTrust = false; this.requestingCameraPermission = false; this.scanning = false; this.pairManually = true; },
         onSystemScan: () => { void this.choosePairingPhoto(true); },
         onPhoto: () => this.choosePairingPhoto(false), onScanned: (value: string) => this.confirmScannedPairing(value),
         onPermissionPrompt: (active: boolean) => { this.requestingCameraPermission = active; },
         onClose: () => {
-          this.verifyingTrust = false;
+          this.verifyingTrust = false; this.requestingCameraPermission = false;
           this.showSheet = false;
         },
         onConnect: () => { if (this.pairByPassword) this.passwordConnect(); else this.connect(); } })
@@ -1716,7 +1716,7 @@ struct Index {
   onPageHide(): void {
     this.dockHidden = true; this.sampleDockHeight();
     if (this.showSheet && this.sheetKind === 'connect') {
-      this.pairSsh.cancelAttempt();
+      if (!this.verifyingTrust) this.pairSsh.cancelAttempt();
       if (!this.scanning && !this.passwordAuthorizing && !this.requestingCameraPermission && !this.verifyingTrust) {
         this.pairingRevision++; this.clearPairTransport();
       }

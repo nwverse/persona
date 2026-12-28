@@ -62,7 +62,8 @@ export struct PhonePairPreview {
 
   private async checkCamera(lifetime: number): Promise<void> {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    if (!context || !canIUse('SystemCapability.Multimedia.Scan.ScanBarcode') || !scanCore.isCustomScanSupported()) {
+    if (!context || !canIUse('SystemCapability.Multimedia.Scan.ScanBarcode') ||
+      !canIUse('SystemCapability.Multimedia.Scan.Core') || !scanCore.isCustomScanSupported()) {
       if (this.lifetime === lifetime) {
         this.available = false;
         this.checked = true;
@@ -107,6 +108,7 @@ export struct PhonePairPreview {
   private async openCameraPermissionSettings(): Promise<void> {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     if (!context) return;
+    const lifetime = this.lifetime;
     const permission: Permissions = 'ohos.permission.CAMERA';
     const manager = abilityAccessCtrl.createAtManager();
     this.onPermissionPrompt(true);
@@ -118,6 +120,7 @@ export struct PhonePairPreview {
     } finally {
       this.onPermissionPrompt(false);
     }
+    if (this.lifetime !== lifetime) return;
     this.recheckCamera();
   }
 

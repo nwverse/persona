@@ -13,3 +13,8 @@ test('an incomplete roster cannot admit manager-owned work',()=>{
  assert.throws(()=>resolveManagerScope('', '', ['personal']));
  assert.throws(()=>resolveManagerScope('work', 'missing', ['work']));
 });
+test('an empty roster on a fresh or external-assistant Hub falls back to its advertised default',()=>{
+ assert.equal(resolveManagerScope('', 'assistant', []), 'assistant');
+ assert.equal(resolveManagerScope('assistant', 'assistant', []), 'assistant');
+ assert.throws(()=>resolveManagerScope('', '', []));
+});
