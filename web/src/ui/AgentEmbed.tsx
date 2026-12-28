@@ -90,8 +90,8 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
   const streaming = useContext(ReplyStreaming);
   const trusted = useMemo(() => isTrustedAgentEmbedPath(path), [path]);
   const targetKey = `${mid}\0${path}`;
-  const [approvedKey, setApprovedKey] = useState<string | null>(null);
-  const approved = trusted || approvedKey === targetKey;
+  const [approvedTarget, setApproved] = useState<string | null>(null);
+  const approved = trusted || approvedTarget === targetKey;
   const [reloadCount, setReloadCount] = useState(0);
   const [stateEntry, setStateEntry] = useState<{ key: string; state: LoadState }>({
     key: targetKey,
@@ -109,7 +109,7 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
 
   // Reset approval and cached fetch key when the target path or machine changes.
   useEffect(() => {
-    setApprovedKey((prev) => (prev === targetKey ? prev : null));
+    setApproved((prev) => (prev === targetKey ? prev : null));
     loadedKeyRef.current = "";
     setStateEntry((prev) => (prev.key === targetKey ? prev : { key: targetKey, state: { status: "idle" } }));
   }, [targetKey]);
@@ -254,7 +254,7 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
         </div>
         <button
           type="button"
-          onClick={() => setApprovedKey(targetKey)}
+          onClick={() => setApproved(targetKey)}
           className="touch-hit inline-flex h-7 shrink-0 items-center gap-1 rounded-control bg-accent px-2.5 text-label font-medium text-accent-ink transition-opacity hover:opacity-90"
           data-agent-embed-load
         >
