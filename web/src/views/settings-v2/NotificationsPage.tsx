@@ -8,7 +8,7 @@
 // 5. Message Sources (lazy-loaded Messages sidebar entry, discovered sources, AI assistants & coding Agents mix)
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { formatDate, t } from "../../i18n";
-import { api, errorText, isAbort, onCredentialChange } from "../../lib/api";
+import { api, isAbort, onCredentialChange } from "../../lib/api";
 import { setAttentionSoundEnabled, useAttentionSoundSetting } from "../../lib/attention";
 import { setIslandOn } from "../../lib/desktop-island";
 import type { DesktopIsland } from "../../lib/desktop-types";
@@ -55,6 +55,9 @@ import {
   Switch,
 } from "../settings/SettingsParts";
 import { WebPushSettings } from "../settings/WebPushSettings";
+import { plainErrorText } from "./plain-error-text";
+
+export { plainErrorText };
 
 const NotificationsMessagesCard = lazyPage(() =>
   import("./NotificationsMessagesCard").then((m) => m.NotificationsMessagesCard),
@@ -114,7 +117,7 @@ function pushFailure(e: unknown): string {
         : "settings-notifications.webpush_no_worker",
     );
   }
-  return t("settings-notifications.webpush_auto_failed", { error: errorText(e) });
+  return t("settings-notifications.webpush_auto_failed", { error: plainErrorText(e) });
 }
 
 export function NotificationsPage() {
@@ -142,7 +145,7 @@ export function NotificationsPage() {
       },
       (e) => {
         if (generation === notifyPrefsGeneration() && !isAbort(e)) {
-          setLoaded({ generation, state: { error: errorText(e) } });
+          setLoaded({ generation, state: { error: plainErrorText(e) } });
         }
       },
     );
@@ -169,7 +172,7 @@ export function NotificationsPage() {
     reconciled.current = true;
     if (!system.on && pushOptIn) {
       void setSystemNotify(true).catch((e) =>
-        toast(t("settings-notifications.system_toggle_failed", { error: errorText(e) }), "error"),
+        toast(t("settings-notifications.system_toggle_failed", { error: plainErrorText(e) }), "error"),
       );
     }
     if (pushSupport === "ok" && !push.hubMissing && !push.status?.subscribed) {
@@ -188,7 +191,7 @@ export function NotificationsPage() {
   const save = (patch: Parameters<typeof saveNotifyPrefs>[0]) =>
     saveNotifyPrefs(patch).catch((e) => {
       if (!isAbort(e)) {
-        toast(t("settings-notifications.save_failed", { error: errorText(e) }), "error");
+        toast(t("settings-notifications.save_failed", { error: plainErrorText(e) }), "error");
       }
     });
 
@@ -214,13 +217,13 @@ export function NotificationsPage() {
           await turnOffWebPush();
         } catch (e) {
           toast(
-            t("settings-notifications.webpush_toggle_failed", { error: errorText(e) }),
+            t("settings-notifications.webpush_toggle_failed", { error: plainErrorText(e) }),
             "error",
           );
         }
       }
     } catch (e) {
-      toast(t("settings-notifications.system_toggle_failed", { error: errorText(e) }), "error");
+      toast(t("settings-notifications.system_toggle_failed", { error: plainErrorText(e) }), "error");
     } finally {
       setAsking(false);
     }
@@ -548,7 +551,7 @@ function DesktopIslandRow() {
       setIsland(next);
       setIslandOn(next.enabled);
     } catch (e) {
-      toast(t("settings-notifications.island_failed", { error: errorText(e) }), "error");
+      toast(t("settings-notifications.island_failed", { error: plainErrorText(e) }), "error");
     } finally {
       setBusy(false);
     }
@@ -575,10 +578,15 @@ function DesktopIslandRow() {
 function UrgentCallRingRow({ onAvailable }: { onAvailable: () => void }) {
   const [urgent, setUrgent] = useState<UrgentSettings | null>(null);
   const [saving, setSaving] = useState(false);
+  const latest = useRef(0);
+  const putController = useRef<AbortController | null>(null);
 
   useEffect(() => {
     let live = true;
-    api<{ settings?: UrgentSettings; can_write?: boolean }>("/assistant/urgent-call").then(
+    const controller = new AbortController();
+    api<{ settings?: UrgentSettings; can_write?: boolean }>("/assistant/urgent-call", {
+      signal: controller.signal,
+    }).then(
       (r) => {
         if (
           !live ||
@@ -594,23 +602,37 @@ function UrgentCallRingRow({ onAvailable }: { onAvailable: () => void }) {
     );
     return () => {
       live = false;
+      latest.current++;
+      controller.abort();
+      putController.current?.abort();
     };
   }, [onAvailable]);
 
   if (!urgent) return null;
 
   const change = async (on: boolean) => {
+    const id = ++latest.current;
+    putController.current?.abort();
+    const controller = new AbortController();
+    putController.current = controller;
+    const previous = urgent;
     setSaving(true);
+    setUrgent({ ...previous, ring_computers: on });
     try {
       const r = await api<{ settings?: UrgentSettings }>("/assistant/urgent-call", {
         method: "PUT",
-        json: { ...urgent, ring_computers: on },
+        json: { ...previous, ring_computers: on },
+        signal: controller.signal,
       });
+      if (id !== latest.current) return;
       if (r.settings) setUrgent(r.settings);
-    } catch {
-      // Keep the saved state shown by the switch.
+    } catch (e) {
+      if (id !== latest.current || isAbort(e)) return;
+      // The hub rejected the change: move the switch back and say so instead of swallowing it.
+      setUrgent(previous);
+      toast(t("settings-notifications.save_failed", { error: plainErrorText(e) }), "error");
     } finally {
-      setSaving(false);
+      if (id === latest.current) setSaving(false);
     }
   };
 
@@ -647,7 +669,7 @@ function LowDistractionRows() {
     setBusy(false);
     setHeldOpen(false);
     setState("loading");
-    api<unknown>("/push/ln-mode", { signal: controller.signal }).then(
+    api<unknown>("/push/grading", { signal: controller.signal }).then(
       (r) => {
         if (id !== latest.current) return;
         const on = lnModeEnabled(r);
@@ -656,7 +678,7 @@ function LowDistractionRows() {
       },
       (e) => {
         if (id !== latest.current || isAbort(e)) return;
-        setState(missingRoute(e) ? "unsupported" : { error: errorText(e) });
+        setState(missingRoute(e) ? "unsupported" : { error: plainErrorText(e) });
       },
     );
   }, []);
@@ -678,7 +700,7 @@ function LowDistractionRows() {
     setState({ on });
     setPushGrading(on);
     try {
-      const r = await api<unknown>("/push/ln-mode", { method: "PUT", json: { enabled: on } });
+      const r = await api<unknown>("/push/grading", { method: "PUT", json: { enabled: on } });
       if (id === latest.current) {
         const next = lnModeEnabled(r);
         setState({ on: next });
@@ -689,7 +711,7 @@ function LowDistractionRows() {
       setState({ on: !on });
       setPushGrading(!on);
       if (!isAbort(e)) {
-        toast(t("settings-notifications.save_failed", { error: errorText(e) }), "error");
+        toast(t("settings-notifications.save_failed", { error: plainErrorText(e) }), "error");
       }
     } finally {
       if (id === latest.current) setBusy(false);

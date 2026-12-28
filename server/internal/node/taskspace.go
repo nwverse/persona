@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 )
 
@@ -90,8 +91,9 @@ func (ts *taskSpace) current() string {
 }
 
 // putAgentState persists task ownership with every kind of terminal Agent. An adopted or moved shell does not
-// transfer that ownership to its user workspace: only a tab this start actually created updates ts.got.
-func (n *Node) putAgentState(ctx context.Context, launch host.Launcher, id string, state sessionState) {
+// transfer that ownership to its user workspace: only a tab this start actually created updates ts.got. It returns
+// the id the session has by now.
+func (n *Node) putAgentState(ctx context.Context, launch host.Launcher, id string, state sessionState) string {
 	if ts := taskSpaceIn(ctx, launch); ts != nil {
 		state.TaskID = ts.task
 		if _, ok := launch.(*orcaHost); ok {
@@ -131,7 +133,7 @@ func (n *Node) putAgentState(ctx context.Context, launch host.Launcher, id strin
 		state.OrcaBackendWorkspace = localws.LaunchFrom(ctx) != nil
 	}
 	keepClearMetadata(ctx, &state)
-	n.state.put(id, state)
+	return panes.WriteCurrent(id, n.resolveAlias, func(id string) { n.state.put(id, state) })
 }
 
 // tabSpace keeps ordinary directory placement unless a classic herdr or Orca task supplies its placement. A recorded task workspace
@@ -240,16 +242,7 @@ func (n *Node) closeTaskSpace(ctx context.Context, task, id string) (map[string]
 	if session, _ := herdr.SplitID(id); !ok || session != "" {
 		return nil, refusal(notTaskSpace, "only a task workspace on this computer's own herdr is closed", nil)
 	}
-	n.state.mu.Lock()
-	owned := false
-	for _, state := range n.state.Sessions {
-		if state.WorkspaceHost == "" && state.TaskID == task && state.WorkspaceID == id {
-			owned = true
-			break
-		}
-	}
-	n.state.mu.Unlock()
-	if !owned {
+	if !n.state.ownsTaskSpace(task, id) {
 		return nil, refusal(notTaskSpace, "the workspace is not the one this node recorded for the task", nil)
 	}
 	layout, err := h.Snapshot(ctx)

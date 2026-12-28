@@ -353,8 +353,16 @@ func (f *AgyFold) addWithMode(raw []byte, metaOnly bool) {
 			} else if step.seq < last.seq && (updatesRunning || step.backgroundStart != "") {
 				// An earlier RUNNING step (such as a background tool call) finished after later Steps were logged.
 				// Update it in place without treating it as a Branch rewind or discarding later Steps.
+				// Ordinary live step completions keep rev.native unchanged so PanePollWatch delivers the
+				// update in place via StepHashes (#12692). Background task updates (which can complete outside
+				// a cold reconnect's trailing-turn replay window) and failures/cancellations that drop or
+				// replace projected item IDs still advance rev.native so watchers reconcile cleanly.
 				step.branch = Steps[floor].branch
 				step.key = Steps[floor].key
+				if !metaOnly && step.rendered != Steps[floor].rendered && (step.backgroundStart != "" || stepReplacesProjectedItems(step)) {
+					sum := sha256.Sum256(line)
+					rev.native = fmt.Sprintf("%x", sum[:10])
+				}
 				Steps[floor] = step
 				continue
 			} else {
@@ -409,6 +417,17 @@ func isAgyInterruptedStep(step AgyStep) bool {
 
 func isAgyCancelledErrorStep(step AgyStep) bool {
 	return promptnotice.CancelledErrorStep(step.typ, step.status)
+}
+
+func stepReplacesProjectedItems(step AgyStep) bool {
+	switch stepType(step.typ) {
+	case "PLANNER_RESPONSE":
+		return promptnotice.PlannerStepFailure(step.status, step.error, step.content, len(step.toolCalls) > 0).Kind() != ""
+	case "ERROR_MESSAGE":
+		return isAgyInterruptedStep(step) || isAgyCancelledErrorStep(step)
+	default:
+		return false
+	}
 }
 
 func isAgyCompactCommand(text string) bool { return agytext.IsCompactCommand(text) }
@@ -691,7 +710,7 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 		}
 		plannerWork := typ == "PLANNER_RESPONSE" && (plannerText != "" ||
 			strings.TrimSpace(step.thinking) != "" || len(step.toolCalls) != 0)
-		if plannerWork || typ == "GENERIC" || (typ == "ERROR_MESSAGE" && !isAgyInterruptedStep(step)) {
+		if plannerWork || typ == "GENERIC" || (typ == "ERROR_MESSAGE" && !isAgyInterruptedStep(step) && !isAgyCancelledErrorStep(step)) {
 			observed := false
 			if delivered != "" && len(receipts) > 0 {
 				link := priorWakeKey + " " + step.WakeKey()
@@ -727,6 +746,9 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 					flushPendingNotice(lastSeq)
 					silentFinish.reset(rawText, step.clientMsgID)
 				} else {
+					if step.promptNotice != nil {
+						flushPendingNotice(lastSeq)
+					}
 					silentFinish.noteSteeredInput()
 				}
 				delivered, notified = "", false
@@ -774,7 +796,7 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 				it.Compact = &proto.Compact{PreTokens: pre}
 			}
 		case "PLANNER_RESPONSE":
-			if failure := promptnotice.PlannerFailure(step.status, step.error, step.content); failure.Kind() != "" {
+			if failure := promptnotice.PlannerStepFailure(step.status, step.error, step.content, len(step.toolCalls) > 0); failure.Kind() != "" {
 				suppress := silentFinish.suppressFailure(failure.Kind(), failure.Text())
 				silentFinish.clearPending()
 				if suppress {
@@ -849,7 +871,7 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 			}
 			addMedia("assistant", callID, "", nil)
 		case "ERROR_MESSAGE":
-			if isAgyInterruptedStep(step) {
+			if isAgyInterruptedStep(step) || isAgyCancelledErrorStep(step) {
 				silentFinish.clearPending()
 				break
 			}

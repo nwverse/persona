@@ -10,6 +10,7 @@ import (
 	"io"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -70,9 +71,16 @@ var readTools = []tool{
 			"level":    map[string]any{"type": "integer", "minimum": 1, "maximum": maxHints},
 		})},
 	forecastDefinition(),
+	examPlanDefinition(),
+	examAnswerDefinition(),
+	sheetPreviewDefinition(),
+	deckReviewDefinition(),
+	historyDefinition(),
 }
 
 var actionTools = []tool{
+	sheetSaveDefinition(),
+	deckChangeDefinition(),
 	{Name: "study_grade", Description: "Record how well the user recalled a card after you quizzed them, which schedules its next review (FSRS). rating: again (forgot), hard (recalled with effort), good (recalled), easy (instant). Judge from the user's own answer against the card's answer; if unsure, ask them how it felt. Only changes this extension's own review records.",
 		InputSchema: obj([]string{"id", "rating"}, map[string]any{
 			"id":     map[string]any{"type": "string", "minLength": 1, "maxLength": 64},
@@ -190,6 +198,16 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		return "", err
 	}
 	switch name {
+	case historyTool:
+		return a.reviewHistory(ctx, raw)
+	case deckReviewTool:
+		return a.deckReview(ctx, raw)
+	case sheetPreviewTool:
+		return a.previewSheet(ctx, raw)
+	case examAnswerTool:
+		return a.examAnswer(ctx, raw)
+	case examPlanTool:
+		return a.examPlan(ctx, raw)
 	case forecastTool:
 		return a.forecast(ctx, raw)
 	case "study_practice":
@@ -467,6 +485,18 @@ func (r reinforceArgs) check() error {
 func (a *app) describeAction(name string, raw json.RawMessage) (map[string]any, error) {
 	var summary string
 	switch name {
+	case deckChangeAction:
+		message, err := a.describeDeckChange(raw)
+		if err != nil {
+			return nil, err
+		}
+		summary = message
+	case sheetSaveAction:
+		message, err := a.describeSheet(raw)
+		if err != nil {
+			return nil, err
+		}
+		summary = message
 	case "study_grade":
 		var in gradeArgs
 		if err := decode(raw, &in); err != nil {
@@ -569,6 +599,18 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	if name == deckChangeAction {
+		if _, err := readDeckSelection(raw); err != nil {
+			return "", err
+		}
+	}
+	if name == sheetSaveAction {
+		// Validate the original key sequence before a canonical receipt
+		// lookup can erase a repeated field or coerce a number.
+		if _, err := readSheetSelection(raw); err != nil {
+			return "", err
+		}
+	}
 	key := name + "\x00" + requestID + "\x00" + canonicalJSON(raw)
 	var flight *actionFlight
 	for {
@@ -642,15 +684,21 @@ func (a *app) rememberAction(key, text string) {
 	a.doneOrder = append(a.doneOrder, key)
 }
 
-// canonicalJSON re-encodes JSON with sorted keys and no spacing; what does not parse is kept as it is (decode will
-// refuse it anyway).
+// canonicalJSON re-encodes JSON with sorted, encoding/json-folded keys and no spacing; what does not parse is kept as
+// it is (decode will refuse it anyway). Folding keys keeps an equivalent retry replaying when the retry spells a
+// struct field with another ASCII or Unicode simple case fold.
 func canonicalJSON(raw json.RawMessage) string {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return "{}"
 	}
-	var v any
-	if json.Unmarshal(trimmed, &v) != nil {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	v, err := canonicalValue(dec, 0)
+	if err != nil {
+		return string(trimmed)
+	}
+	if _, err := dec.Token(); err != io.EOF {
 		return string(trimmed)
 	}
 	out, err := json.Marshal(v)
@@ -660,12 +708,99 @@ func canonicalJSON(raw json.RawMessage) string {
 	return string(out)
 }
 
+func canonicalValue(dec *json.Decoder, depth int) (any, error) {
+	if depth > 64 {
+		return nil, errors.New("JSON nesting too deep")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return tok, nil
+	}
+	switch delim {
+	case '{':
+		obj := map[string]any{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return nil, errors.New("invalid JSON object key")
+			}
+			folded := foldJSONKey(key)
+			if _, exists := obj[folded]; exists {
+				return nil, errors.New("duplicate JSON key after folding")
+			}
+			value, err := canonicalValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			obj[folded] = value
+		}
+		end, err := dec.Token()
+		if err != nil || end != json.Delim('}') {
+			return nil, errors.New("invalid JSON object")
+		}
+		return obj, nil
+	case '[':
+		arr := []any{}
+		for dec.More() {
+			value, err := canonicalValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, value)
+		}
+		end, err := dec.Token()
+		if err != nil || end != json.Delim(']') {
+			return nil, errors.New("invalid JSON array")
+		}
+		return arr, nil
+	}
+	return nil, errors.New("invalid JSON delimiter")
+}
+
+// foldJSONKey maps a key to one spelling shared by every key encoding/json would match to the same struct field:
+// ASCII upper case and the smallest rune of each Unicode simple case fold cycle.
+func foldJSONKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			if 'a' <= r && r <= 'z' {
+				r -= 'a' - 'A'
+			}
+			b.WriteByte(byte(r))
+			continue
+		}
+		for {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				r = next
+				break
+			}
+			r = next
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func (a *app) runAction(ctx context.Context, name string, raw json.RawMessage) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	var text string
 	switch name {
+	case deckChangeAction:
+		return a.applyDeckChange(ctx, raw)
+	case sheetSaveAction:
+		return a.saveSheet(ctx, raw)
 	case "study_grade":
 		var in gradeArgs
 		if err := decode(raw, &in); err != nil {

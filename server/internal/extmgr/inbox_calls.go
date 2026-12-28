@@ -212,7 +212,7 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 		}
 		if err = json.Unmarshal(p.Params, &a); err == nil {
 			in, ok := connector.As[connector.Inbox](h.connectorOf(a.Source))
-			if !ok && h.subs != nil {
+			if !ok && h.subs.Running() {
 				// A subscription's row (#6198): its connector answers, by the thread it knows the row's item by. A row it
 				// cannot answer is refused as such (inbox_cannot_reply), not as a source that is not here (#9194).
 				target, thread, err := h.subs.ReplyTarget(ctx, a.Source, a.Reply.Thread, a.Reply.Last)
@@ -228,7 +228,9 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 				return nil, true, inboxSendRefusal(errCannotReply) // its connector is not here (the plugin switched off)
 			}
 			var sent assistantwire.InboxSent
-			if a.SenderIdentity != "" && (a.Source != "larkcli" || a.SenderIdentity != "bot" && a.SenderIdentity != "user") {
+			// Check the actual reply target, including subscription redirects.
+			// A program proxy cannot inherit a host sender's identity on replacement.
+			if c, ok := in.(connector.Connector); a.SenderIdentity != "" && (!ok || c.Manifest().Proxy || !connectorwire.OutboundIdentity(a.SenderIdentity).Valid()) {
 				return nil, true, errors.New("this source does not support the selected sender identity")
 			}
 			var messageRef string
@@ -447,6 +449,7 @@ func (h *Manager) readInboxConfig(ctx context.Context, options assistantwire.Inb
 	}
 
 	out.Agent.Enabled = twin.Enabled
+	out.Agent.Machine = twin.Machine
 	out.Agent.AutoStartAgent = twin.AutoStartAgent
 	delay := twin.AutoStartDelayMinutes
 	out.Agent.AutoStartDelayMinutes = &delay

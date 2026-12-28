@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -18,9 +19,16 @@ import (
 	"github.com/nwverse/persona/sdk/go/ext"
 )
 
+// A projected read can consume a successful response incrementally.
+// Authentication, timeout, redirect and error handling stay in do.
+type responseReader interface {
+	readResponse(context.Context, io.Reader) error
+}
+
 const (
 	apiBase         = "https://api.todoist.com/api/v1"
 	maxResponseBody = 4 << 20
+	apiPageSize     = 50
 )
 
 var (
@@ -164,18 +172,21 @@ func redactURLUserinfo(text string) string {
 		authStart := i + idx + 3
 		out.WriteString(text[i:authStart])
 		rest := text[authStart:]
-		end := strings.IndexAny(rest, "/?# \t\r\n\"'<>()")
+		end := strings.IndexAny(rest, "/?#\\ \t\r\n\v\f\"<>")
 		if end < 0 {
 			end = len(rest)
+		}
+		if end > 0 && end < len(rest) && rest[end-1] == ':' && strings.HasPrefix(rest[end:], "//") {
+			end--
 		}
 		authority := rest[:end]
 		if at := strings.LastIndexByte(authority, '@'); at >= 0 {
 			out.WriteString("[redacted]@")
 			out.WriteString(authority[at+1:])
+			i = authStart + end
 		} else {
-			out.WriteString(authority)
+			i = authStart
 		}
-		i = authStart + end
 	}
 	return out.String()
 }
@@ -241,6 +252,9 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	res, err := c.http.Do(req)
 	if err != nil {
+		if res != nil && res.Body != nil {
+			_ = res.Body.Close()
+		}
 		if cerr := ctx.Err(); cerr != nil {
 			return fmt.Errorf("%w: %w", errUnavailable, cerr)
 		}
@@ -252,6 +266,10 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 	defer res.Body.Close()
 	if res.StatusCode >= 300 && res.StatusCode < 400 {
 		return errRedirect
+	}
+	if stream, ok := out.(responseReader); ok && method == http.MethodGet &&
+		(res.StatusCode == http.StatusOK || res.StatusCode == http.StatusCreated) {
+		return stream.readResponse(ctx, res.Body)
 	}
 	data, err := ext.ReadBounded(res.Body, maxResponseBody)
 	if err != nil {
@@ -290,8 +308,9 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 }
 
-// page decodes one current REST API response: results plus next_cursor. No second request per page.
-func (c *client) page(ctx context.Context, path, cursor string, query url.Values, out any) (string, error) {
+// requestPage keeps the page size, opaque cursor and endpoint handling
+// identical for simple lists and complete project reads.
+func (c *client) requestPage(ctx context.Context, path, cursor string, query url.Values, out any) error {
 	q := url.Values{}
 	for k, values := range query {
 		q[k] = values
@@ -299,12 +318,17 @@ func (c *client) page(ctx context.Context, path, cursor string, query url.Values
 	if cursor != "" {
 		q.Set("cursor", cursor)
 	}
-	q.Set("limit", "50")
+	q.Set("limit", strconv.Itoa(apiPageSize))
+	return c.do(ctx, http.MethodGet, path, q, nil, out)
+}
+
+// page decodes one current REST API response: results plus next_cursor. No second request per page.
+func (c *client) page(ctx context.Context, path, cursor string, query url.Values, out any) (string, error) {
 	var envelope struct {
 		Results    json.RawMessage `json:"results"`
 		NextCursor string          `json:"next_cursor"`
 	}
-	if err := c.do(ctx, http.MethodGet, path, q, nil, &envelope); err != nil {
+	if err := c.requestPage(ctx, path, cursor, query, &envelope); err != nil {
 		return "", err
 	}
 	if len(envelope.Results) == 0 {

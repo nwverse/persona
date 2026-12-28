@@ -692,3 +692,118 @@ test("concurrent Hub views keep all bridge channels isolated through cleanup", a
   assert.deepEqual(await handler({ sender: first.webContents, senderFrame: first.webContents.mainFrame }), { ok: false, error: "unavailable" });
   cleanupSecond();
 });
+
+test("throwing Notification.close() does not leak map entries, remaining notifications, or IPC handlers on teardown", async t => {
+  const { state, installDesktopIPC, DesktopNotifications } = await loadIPCWithStubs(t);
+  const hubUrl = "https://hub.example/";
+  const hub = parseHubAddress(hubUrl);
+  const win = createFakeWindow(hubUrl);
+  const notifications = new DesktopNotifications(() => {});
+  const cleanup = installDesktopIPC(win as unknown as BrowserWindow, makeDeps(hubUrl, notifications));
+
+  assert.equal(notifications.show({ title: "First", body: "a", tag: "t1", route: "/s/1" }, hub), true);
+  assert.equal(notifications.show({ title: "Second", body: "b", tag: "t2", route: "/s/2" }, hub), true);
+  assert.equal(state.notifications.length, 2);
+
+  // Replacing a tag whose old notification throws on close() must still succeed.
+  state.notifications[0]!.close = () => { throw new Error("native close failed"); };
+  assert.equal(notifications.show({ title: "First replaced", body: "a2", tag: "t1", route: "/s/1" }, hub), true);
+  assert.equal(state.notifications.length, 3);
+
+  // Make the replacement t1 throw on close() during IPC teardown; t2 must still close and all IPC listeners/handlers must unregister.
+  state.notifications[2]!.close = () => { throw new Error("teardown close failed"); };
+  assert.doesNotThrow(() => cleanup());
+  assert.equal(state.notifications[1]!.closed, true, "remaining notification must still be closed");
+  assert.equal(win.webContents.ipc.listeners.size, 0, "IPC listeners must be removed even when Notification.close() throws");
+  assert.equal(win.webContents.ipc.handlers.size, 0, "IPC handlers must be removed even when Notification.close() throws");
+
+  // Calling closeAll() again must not retry the already-deleted throwing entry.
+  let retried = 0;
+  state.notifications[2]!.close = () => { retried++; };
+  notifications.closeAll();
+  assert.equal(retried, 0, "throwing entry must have been removed from the map");
+
+  // If show() throws and the cleanup close() also throws, show() must still return false and clear the entry.
+  const origShow = FakeNotification.prototype.show;
+  const origClose = FakeNotification.prototype.close;
+  FakeNotification.prototype.show = () => { throw new Error("show failed"); };
+  FakeNotification.prototype.close = () => { throw new Error("cleanup close failed"); };
+  try {
+    assert.equal(notifications.show({ title: "Broken", body: "x", tag: "t3", route: "/s/3" }, hub), false);
+  } finally {
+    FakeNotification.prototype.show = origShow;
+    FakeNotification.prototype.close = origClose;
+  }
+  const broken = state.notifications.at(-1)!;
+  let brokenClosed = 0;
+  broken.close = () => { brokenClosed++; };
+  notifications.closeAll();
+  assert.equal(brokenClosed, 0, "failed show() entry must not remain tracked");
+});
+
+test("destroyed BrowserWindow and webContents.ipc do not abort cleanup before removing app listeners and closing notifications", async t => {
+  const { state, installDesktopIPC, DesktopNotifications } = await loadIPCWithStubs(t);
+  const hubUrl = "https://hub.example/";
+  const win = createFakeWindow(hubUrl);
+  const baseWinRemove = win.removeListener.bind(win);
+  win.removeListener = ((eventName: string | symbol, listener: (...args: unknown[]) => void) => {
+    if (win.destroyed) throw new TypeError("Object has been destroyed");
+    return baseWinRemove(eventName, listener);
+  }) as typeof win.removeListener;
+
+  const live: unknown[] = [];
+  const rings: unknown[] = [];
+  let sandboxClosed = 0;
+  const notifications = new DesktopNotifications(() => {});
+  const cleanup = installDesktopIPC(win as unknown as BrowserWindow, {
+    ...makeDeps(hubUrl, notifications, live, rings),
+    htmlSandbox: {
+      status: () => ({ mode: "electron-webrequest", verified: true, frameMarker: "m", partition: "persona-assistant-html" }),
+      openDetached: async () => ({ ok: true }),
+      updateDetached: async () => ({ ok: true }),
+      closeDetached: async () => {},
+      closeAll: () => { sandboxClosed++; },
+    },
+  });
+
+  assert.equal(sendSync(state, win, "desktop:notify", { title: "Alert", body: "body", tag: "t1", route: "/s/1" }), true);
+  assert.deepEqual(await invoke(state, win, "desktop:dictation-start", { lang: "en-US" }), { ok: true });
+  assert.deepEqual(await invoke(state, win, "desktop:meeting-transcribe-start", { lang: "en-US" }), { ok: true });
+  assert.equal(state.app.listenerCount("before-quit"), 1);
+
+  const notif = state.notifications[0]!;
+  const [dictationChild, meetingChild] = state.children;
+
+  // Simulate Electron tearing down both BrowserWindow and its WebContents IPC before cleanup runs (e.g., from "closed").
+  win.destroyed = true;
+  win.webContents.destroyed = true;
+  const origIpcRemoveListener = win.webContents.ipc.removeListener;
+  const origIpcRemoveHandler = win.webContents.ipc.removeHandler;
+  let firstListenerThrew = false;
+  let firstHandlerThrew = false;
+  win.webContents.ipc.removeListener = (channel, fn) => {
+    if (!firstListenerThrew) {
+      firstListenerThrew = true;
+      throw new TypeError("Object has been destroyed");
+    }
+    origIpcRemoveListener(channel, fn);
+  };
+  win.webContents.ipc.removeHandler = (channel) => {
+    if (!firstHandlerThrew) {
+      firstHandlerThrew = true;
+      throw new TypeError("Object has been destroyed");
+    }
+    origIpcRemoveHandler(channel);
+  };
+
+  assert.doesNotThrow(() => cleanup());
+  assert.equal(dictationChild!.killed, true, "dictation helper must be killed on destroyed-window cleanup");
+  assert.equal(meetingChild!.killed, true, "meeting helper must be killed on destroyed-window cleanup");
+  assert.equal(state.app.listenerCount("before-quit"), 0, "before-quit listener must be removed even when BrowserWindow is already destroyed");
+  assert.equal(notif.closed, true, "notifications must still be closed when BrowserWindow is already destroyed");
+  assert.equal(live.at(-1), "cleared");
+  assert.equal(rings.at(-1), "stop all");
+  assert.equal(sandboxClosed, 1);
+  assert.equal(win.webContents.ipc.listeners.size, 1, "remaining IPC listeners must still be removed after one throws");
+  assert.equal(win.webContents.ipc.handlers.size, 1, "remaining IPC handlers must still be removed after one throws");
+});

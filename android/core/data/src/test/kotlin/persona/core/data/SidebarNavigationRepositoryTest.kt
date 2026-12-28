@@ -48,10 +48,27 @@ class SidebarNavigationRepositoryTest {
     ) : NavigationPreferencesApi {
         val puts = mutableListOf<SidebarPrefs>()
         val patches = mutableListOf<Pair<String, Boolean>>()
+        val enabledPatches = mutableListOf<Pair<String, Boolean>>()
+        val visibilityPuts = mutableListOf<Pair<List<String>?, List<String>?>>()
         var patch: suspend () -> NavigationSaveResult = { error("Unexpected visibility change") }
+        var enabledPatch: suspend () -> NavigationSaveResult = { error("Unexpected enabled change") }
+        var visibilityPut: suspend (List<String>?, List<String>?) -> NavigationSaveResult = { enabled, omitted ->
+            NavigationSaveResult.Saved(null, omitted, enabled)
+        }
         override suspend fun patchSidebarVisibility(page: String, omitted: Boolean): NavigationSaveResult {
             patches += page to omitted
             return patch()
+        }
+        override suspend fun patchSidebarEnabled(page: String, enabled: Boolean): NavigationSaveResult {
+            enabledPatches += page to enabled
+            return enabledPatch()
+        }
+        override suspend fun putSidebarVisibility(
+            sidebarEnabled: List<String>?,
+            sidebarOmitted: List<String>?,
+        ): NavigationSaveResult {
+            visibilityPuts += sidebarEnabled to sidebarOmitted
+            return visibilityPut(sidebarEnabled, sidebarOmitted)
         }
         var reads = 0
         override suspend fun readNavigation(): NavigationFetchResult {
@@ -76,29 +93,33 @@ class SidebarNavigationRepositoryTest {
     @Test fun maskOnlyFetchPushAndClearSurvivePageEditsResetAndRestart() = withScope { scope ->
         val disk = ListSnapshotStore(temporary.newFolder())
         val conn = FakeConnection()
-        val api = FakeNavigationApi(fetch = { NavigationFetchResult.Loaded(null, listOf("inbox")) })
+        val api = FakeNavigationApi(fetch = { NavigationFetchResult.Loaded(null, listOf("inbox"), listOf("kb", "settings")) })
         val repo = SidebarNavigationRepository(api, conn, scope, disk)
         withTimeout(5000) { repo.state.first { it.syncStatus == NavigationSyncStatus.Synced } }
         assertEquals(listOf("inbox"), repo.state.value.sidebarOmitted)
+        assertEquals(listOf("kb", "settings"), repo.state.value.sidebarEnabled)
         assertTrue(api.puts.isEmpty())
         withTimeout(5000) { conn.events.subscriptionCount.first { it > 0 } }
         val pages = SidebarPrefs.parse("""{"shown":["inbox"],"future":true}""")
         conn.events.emit(NavigationEvent(pages = pages))
         withTimeout(5000) { repo.state.first { it.prefs == pages } }
         assertEquals(listOf("inbox"), repo.state.value.sidebarOmitted)
+        assertEquals(listOf("kb", "settings"), repo.state.value.sidebarEnabled)
         assertTrue(repo.reset())
         assertEquals(SidebarPrefs.parse("""{"future":true}"""), api.puts.single())
         assertEquals(listOf("inbox"), repo.state.value.sidebarOmitted)
+        assertEquals(listOf("kb", "settings"), repo.state.value.sidebarEnabled)
         val edited = pages.copy(hidden = listOf("kb"))
         assertTrue(repo.update(edited))
-        conn.events.emit(NavigationEvent(NavigationWire.decode("""{"sidebar_omitted":["settings","kb"]}""")))
-        withTimeout(5000) { repo.state.first { it.sidebarOmitted == listOf("kb") } }
+        conn.events.emit(NavigationEvent(NavigationWire.decode("""{"sidebar_omitted":["settings","kb"],"sidebar_enabled":["home","settings"]}""")))
+        withTimeout(5000) { repo.state.first { it.sidebarOmitted == listOf("settings", "kb") && it.sidebarEnabled == listOf("home", "settings") } }
         val offline = SidebarNavigationRepository(null, null, scope, disk)
         offline.refresh()
         assertEquals(edited, offline.state.value.prefs)
-        assertEquals(listOf("kb"), offline.state.value.sidebarOmitted)
-        conn.events.emit(NavigationEvent(NavigationWire.decode("""{"sidebar_omitted":[]}""")))
-        withTimeout(5000) { repo.state.first { it.sidebarOmitted.isEmpty() } }
+        assertEquals(listOf("settings", "kb"), offline.state.value.sidebarOmitted)
+        assertEquals(listOf("home", "settings"), offline.state.value.sidebarEnabled)
+        conn.events.emit(NavigationEvent(NavigationWire.decode("""{"sidebar_omitted":[],"sidebar_enabled":[]}""")))
+        withTimeout(5000) { repo.state.first { it.sidebarOmitted.isEmpty() && it.sidebarEnabled.isEmpty() } }
         assertEquals(edited, repo.state.value.prefs)
     }
 
@@ -109,31 +130,46 @@ class SidebarNavigationRepositoryTest {
         val connection = FakeConnection()
         val repo = SidebarNavigationRepository(api, connection, scope, disk)
         withTimeout(5000) { repo.state.first { it.syncStatus == NavigationSyncStatus.Synced } }
-        val hello = Hello(features = listOf("navigation_sidebar_visibility_v1"))
+        val hello = Hello(features = listOf("navigation_sidebar_visibility_v1", "navigation_sidebar_visibility_v2"))
         connection.currentHello.value = SocketHello(1, Hello())
         assertFalse(repo.setOmitted("kb", false))
         connection.currentHello.value = SocketHello(2, hello.copy(readOnly = true))
         assertFalse(repo.setOmitted("kb", false))
+        assertFalse(repo.setEnabled("settings", true))
         connection.currentHello.value = SocketHello(3, hello)
-        withTimeout(5000) { repo.state.first { it.canEditVisibility } }
-        assertFalse(repo.setOmitted("settings", true))
-        assertTrue(api.patches.isEmpty())
+        withTimeout(5000) { repo.state.first { it.canEditVisibility && it.canEditEnabled } }
+        api.patch = { NavigationSaveResult.Saved(null, listOf("settings")) }
+        assertTrue(repo.setOmitted("settings", true))
+        assertEquals(listOf("settings" to true), api.patches)
+        assertEquals(listOf("settings"), repo.state.value.sidebarOmitted)
         api.patch = { NavigationSaveResult.Saved(null, listOf("inbox")) }
         assertTrue(repo.setOmitted("knowledge", false))
-        assertEquals(listOf("kb" to false), api.patches)
+        assertEquals(listOf("settings" to true, "kb" to false), api.patches)
         assertEquals(listOf("inbox"), repo.state.value.sidebarOmitted)
         assertEquals(pages, repo.state.value.prefs)
+        api.enabledPatch = { NavigationSaveResult.Saved(null, null, listOf("kb", "settings")) }
+        assertTrue(repo.setEnabled("knowledge", true))
+        assertEquals(listOf("kb" to true), api.enabledPatches)
+        assertEquals(listOf("kb", "settings"), repo.state.value.sidebarEnabled)
+        assertTrue(repo.resetVisibility())
+        assertEquals(listOf(emptyList<String>() to emptyList<String>()), api.visibilityPuts)
+        assertTrue(repo.state.value.sidebarEnabled.isEmpty())
+        assertTrue(repo.state.value.sidebarOmitted.isEmpty())
         api.patch = { throw IOException() }
         assertFalse(repo.setOmitted("kb", true))
         assertEquals(NavigationSyncStatus.Synced, repo.state.value.syncStatus)
         val offline = SidebarNavigationRepository(null, null, scope, disk)
         offline.refresh()
         assertEquals(pages, offline.state.value.prefs)
-        assertEquals(listOf("inbox"), offline.state.value.sidebarOmitted)
+        assertTrue(offline.state.value.sidebarOmitted.isEmpty())
+        assertTrue(offline.state.value.sidebarEnabled.isEmpty())
         assertFalse(offline.state.value.canEditVisibility)
+        // Offline/local fallback still allows opting built-in pages in locally.
+        assertTrue(offline.setEnabled("settings", true))
+        assertEquals(listOf("settings"), offline.state.value.sidebarEnabled)
         connection.currentHello.value = null
         assertFalse(repo.setOmitted("inbox", false))
-        withTimeout(5000) { repo.state.first { !it.canEditVisibility } }
+        withTimeout(5000) { repo.state.first { !it.canEditVisibility && !it.canEditEnabled } }
         assertTrue(api.puts.isEmpty())
     }
 
@@ -357,5 +393,65 @@ class SidebarNavigationRepositoryTest {
         assertEquals(listOf("inbox"), repo.state.value.sidebarOmitted)
         assertEquals(NavigationSyncStatus.Synced, repo.state.value.syncStatus)
         assertEquals(2, api.puts.size)
+    }
+
+    @Test fun authoritativeV2ReadClearsStaleLocalOptInsWhilePreV2PreservesFallback() = withScope { scope ->
+        val disk = ListSnapshotStore(temporary.newFolder())
+        // 1. Pre-v2 (v1-only) hub: user opts in built-in pages locally via device fallback.
+        val v1Conn = FakeConnection().apply {
+            currentHello.value = SocketHello(1, Hello(features = listOf("navigation_sidebar_visibility_v1")))
+        }
+        val v1Api = FakeNavigationApi(fetch = { NavigationFetchResult.Loaded(SidebarPrefs.Empty, emptyList(), null) })
+        val v1Repo = SidebarNavigationRepository(v1Api, v1Conn, scope, disk)
+        withTimeout(5000) { v1Repo.state.first { it.syncStatus == NavigationSyncStatus.Synced && it.canEditVisibility } }
+        assertFalse(v1Repo.state.value.canEditEnabled)
+        assertTrue(v1Repo.setEnabled("inbox", true))
+        assertTrue(v1Repo.setEnabled("settings", true))
+        assertEquals(listOf("inbox", "settings"), v1Repo.state.value.sidebarEnabled)
+        assertTrue(v1Api.enabledPatches.isEmpty())
+
+        // Re-reading a pre-v2 hub whose GET omits sidebar_enabled retains the local fallback opt-ins.
+        v1Repo.refresh()
+        assertEquals(listOf("inbox", "settings"), v1Repo.state.value.sidebarEnabled)
+
+        // 2. Hub upgrades to advertise navigation_sidebar_visibility_v2 and returns sidebar_enabled absent (null).
+        val v2Conn = FakeConnection().apply {
+            currentHello.value = SocketHello(2, Hello(features = listOf("navigation_sidebar_visibility_v1", "navigation_sidebar_visibility_v2")))
+        }
+        val v2Api = FakeNavigationApi(fetch = { NavigationFetchResult.Loaded(SidebarPrefs.Empty, emptyList(), null) })
+        val v2Repo = SidebarNavigationRepository(v2Api, v2Conn, scope, disk)
+        withTimeout(5000) { v2Repo.state.first { it.syncStatus == NavigationSyncStatus.Synced && it.canEditEnabled } }
+        assertTrue("Authoritative v2 read with absent sidebar_enabled must clear stale local cache", v2Repo.state.value.sidebarEnabled.isEmpty())
+
+        // Cold restart after authoritative v2 clear also reads empty sidebarEnabled from disk.
+        val restarted = SidebarNavigationRepository(null, null, scope, disk)
+        restarted.refresh()
+        assertTrue(restarted.state.value.sidebarEnabled.isEmpty())
+    }
+
+    @Test fun localOnlyBuiltInRestoreClearsStaleCachedOmission() = withScope { scope ->
+        val disk = ListSnapshotStore(temporary.newFolder())
+        // Seed disk cache with an omission from a previous v1-capable hub.
+        val v1Api = FakeNavigationApi(fetch = { NavigationFetchResult.Loaded(SidebarPrefs.Empty, listOf("inbox", "kb"), emptyList()) })
+        val v1Repo = SidebarNavigationRepository(v1Api, FakeConnection(), scope, disk)
+        withTimeout(5000) { v1Repo.state.first { it.syncStatus == NavigationSyncStatus.Synced } }
+        assertEquals(listOf("inbox", "kb"), v1Repo.state.value.sidebarOmitted)
+
+        // Downgrade to LocalOnly (hub returns 404/405 or offline null api).
+        val localRepo = SidebarNavigationRepository(null, null, scope, disk)
+        localRepo.refresh()
+        assertEquals(NavigationSyncStatus.LocalOnly, localRepo.state.value.syncStatus)
+        assertEquals(listOf("inbox", "kb"), localRepo.state.value.sidebarOmitted)
+
+        // Restoring built-in "inbox" locally clears its cached omission while leaving unrelated "kb" intact.
+        assertTrue(localRepo.setEnabled("inbox", true))
+        assertEquals(listOf("inbox"), localRepo.state.value.sidebarEnabled)
+        assertEquals(listOf("kb"), localRepo.state.value.sidebarOmitted)
+
+        // Disabling locally does not re-add an omission and persists cleanly to disk.
+        val restarted = SidebarNavigationRepository(null, null, scope, disk)
+        restarted.refresh()
+        assertEquals(listOf("inbox"), restarted.state.value.sidebarEnabled)
+        assertEquals(listOf("kb"), restarted.state.value.sidebarOmitted)
     }
 }

@@ -23,11 +23,12 @@ const (
 )
 
 type routineRunEvidence struct {
-	latest      schedule.ScheduleRun
-	latestAt    time.Time
-	unresolved  bool
-	lastMissed  time.Time
-	missedCount int
+	latest       schedule.ScheduleRun
+	latestAt     time.Time
+	latestAutoAt time.Time
+	unresolved   bool
+	lastMissed   time.Time
+	missedCount  int
 }
 
 func scheduleRunAt(run schedule.ScheduleRun) time.Time {
@@ -72,6 +73,9 @@ func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, s
 		if at.After(e.latestAt) || at.Equal(e.latestAt) && run.ID > e.latest.ID {
 			e.latest, e.latestAt = run, at
 		}
+		if !run.Manual && at.After(e.latestAutoAt) {
+			e.latestAutoAt = at
+		}
 		if run.Phase.Unresolved() {
 			e.unresolved = true
 		}
@@ -115,8 +119,17 @@ func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, s
 			continue
 		}
 		latest := task.LastRun
-		if e != nil && e.latestAt.After(latest) {
-			latest = e.latestAt
+		if task.CalendarCursor != nil {
+			latest = *task.CalendarCursor
+		}
+		if e != nil {
+			runAt := e.latestAutoAt
+			if task.CalendarCursor == nil && (task.Facts || task.Report) {
+				runAt = e.latestAt
+			}
+			if runAt.After(latest) {
+				latest = runAt
+			}
 		}
 		cursor := latest
 		if cursor.IsZero() {
@@ -140,6 +153,9 @@ func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, s
 			cursor = maxTime(cursor, ack.AlertAt) // a silent miss has no run to advance the cursor
 		}
 		due := task.Next(cursor, now.Location())
+		if !due.IsZero() && !task.SkipNextAt.IsZero() && task.SkipNextAt.Unix() == due.Unix() {
+			due = task.Next(due, now.Location()) // the owner explicitly skipped this exact occurrence
+		}
 		if due.IsZero() || due.After(now.Add(-missedRoutineGrace(task))) || !task.Until.IsZero() && !due.Before(task.Until) {
 			// No overdue expected occurrence. A scheduler-recorded miss is still current until a later run starts.
 			if e == nil || !genericMissedSkip(e.latest) {
@@ -151,9 +167,6 @@ func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, s
 			}
 			out = append(out, missedFailure(task, owner(task), e.latest, latestAt, max(1, e.missedCount)))
 			continue
-		}
-		if !task.SkipNextAt.IsZero() && task.SkipNextAt.Unix() == due.Unix() {
-			continue // the owner explicitly skipped this exact occurrence
 		}
 		if radarview.Acknowledged(task.RadarMissedAck, due) {
 			continue
@@ -181,11 +194,22 @@ func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, s
 // StatusRun still names the previous outcome and no run history starts at LastRun. Active attempts are filtered by
 // sending/unresolved evidence before this helper. Replay the scheduler at the lost start, including first-run catch-up.
 func unrecordedStartDue(task schedule.Task, e *routineRunEvidence, now time.Time) (time.Time, bool) {
+	started := task.LastRun
+	if task.CalendarCursor != nil {
+		started = *task.CalendarCursor
+	}
 	baseline := maxTime(task.StatusRun, maxTime(task.ArmedAt, task.CreatedAt))
-	if baseline.IsZero() || !task.LastRun.After(baseline) || e != nil && !e.latestAt.Before(task.LastRun) {
+	recordedAt := time.Time{}
+	if e != nil {
+		recordedAt = e.latestAutoAt
+		if task.CalendarCursor == nil && (task.Facts || task.Report) {
+			recordedAt = e.latestAt
+		}
+	}
+	if baseline.IsZero() || !started.After(baseline) || !recordedAt.Before(started) {
 		return time.Time{}, false
 	}
-	started := task.LastRun
+	task.CalendarCursor = nil
 	task.LastRun = task.StatusRun
 	_, due := task.CalendarDue(started, now.Location())
 	if due.IsZero() || !due.After(baseline) || due.Before(task.FailureBackoffUntil) || due.Before(task.EmptyAnswerUntil) ||

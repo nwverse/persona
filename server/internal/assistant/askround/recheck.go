@@ -33,6 +33,8 @@ func (a AskTodo) SourceCheck(reopened *time.Time) assistantwire.DecisionCheck {
 	switch c.Outcome {
 	case askroundwire.RecheckValid:
 		return assistantwire.DecisionCheck{At: c.At, Outcome: assistantwire.DecisionCheckValid}
+	case askroundwire.RecheckSuperseded:
+		return assistantwire.DecisionCheck{At: c.At, Outcome: assistantwire.DecisionCheckSuperseded}
 	case askroundwire.RecheckUnknown:
 		return assistantwire.DecisionCheck{At: c.At, Outcome: assistantwire.DecisionCheckUnknown}
 	}
@@ -41,6 +43,11 @@ func (a AskTodo) SourceCheck(reopened *time.Time) assistantwire.DecisionCheck {
 
 func (a AskTodo) recheckDue(now time.Time) bool {
 	check := a.SourceCheck(nil)
+	// Revisit ambiguous legacy results once through the bounded, authorized
+	// rotation. Never infer supersession by matching words in private notes.
+	if check.Outcome == assistantwire.DecisionCheckUnknown && !a.latestCheck().SupersessionConsidered {
+		return true
+	}
 	return check.At.IsZero() || check.At.After(now) || now.Sub(check.At) >= assistantwire.DecisionCheckPeriod
 }
 
@@ -73,15 +80,19 @@ func parseCheck(raw json.RawMessage, now time.Time) (*askroundwire.AskRecheck, e
 		return nil, err
 	}
 	if len(fields) != 2 || strings.TrimSpace(fields["id"]) == "" {
-		return nil, errors.New("record a question check separately: id and either ask_valid or ask_unknown")
+		return nil, errors.New("record a question check separately: id and exactly one of ask_valid, ask_unknown or ask_superseded")
 	}
 	c := &askroundwire.AskRecheck{At: now.UTC()}
 	if value, ok := fields["ask_valid"]; ok {
 		c.Basis = value
 		c.Outcome = askroundwire.RecheckValid
+	} else if value, ok := fields["ask_superseded"]; ok {
+		c.Basis = value
+		c.Outcome = askroundwire.RecheckSuperseded
 	} else {
 		c.Basis = fields["ask_unknown"]
 		c.Outcome = askroundwire.RecheckUnknown
+		c.SupersessionConsidered = true
 	}
 	if strings.TrimSpace(c.Basis) == "" || utf8.RuneCountInString(c.Basis) > 500 || strings.ContainsRune(c.Basis, 0) {
 		return nil, errors.New("give the source checked or what prevented verification in 1 to 500 characters")
@@ -97,7 +108,7 @@ type checkHost interface {
 
 // RecordCheck saves an open question's latest source assessment, not a
 // decision. The ordinary owner-confirmation and answer paths are untouched.
-func RecordCheck(ctx context.Context, h checkHost, b *AskTodoBook, machine, self, id string, args json.RawMessage, now time.Time, stale func(), prior *AskTodo) (string, error) {
+func RecordCheck(ctx context.Context, h checkHost, b *AskTodoBook, machine, self, id string, args json.RawMessage, now time.Time, stale func(), prior *AskTodo, runID string) (string, error) {
 	check, err := parseCheck(args, now)
 	if err != nil {
 		return "", err
@@ -125,6 +136,7 @@ func RecordCheck(ctx context.Context, h checkHost, b *AskTodoBook, machine, self
 	if latest := a.latestCheck(); latest != nil && latest.At.After(check.At) {
 		return "", errors.New("the question has a newer check")
 	}
+	check.RunID = assistantwire.ScheduleRunID(runID)
 	previous := slices.Clone(b.list)
 	if a.asker(machine, self) {
 		b.list[i].Recheck = check

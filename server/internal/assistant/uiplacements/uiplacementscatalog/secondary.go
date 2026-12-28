@@ -64,7 +64,8 @@ func secondaryPageRegionDecls() []regionDecl {
 	}
 	harmonyTaskDetailOrder := []assistantwire.UIPlacementID{
 		"core/tasks.handoff", "core/tasks.done-check", "core/tasks.quiet",
-		"core/tasks.open-deliverables", "core/tasks.delete",
+		"core/tasks.open-deliverables", "core/tasks.external-run",
+		"core/tasks.add-gate", "core/tasks.mark-seen", "core/tasks.delete",
 	}
 	iosTaskDetailOrder := []assistantwire.UIPlacementID{
 		"core/tasks.quiet", "core/tasks.handoff", "core/tasks.delete",
@@ -81,7 +82,7 @@ func secondaryPageRegionDecls() []regionDecl {
 				"ios:regular":     iosInboxDetailOrder,
 			},
 			entries: []entryDecl{
-				webEntry("core/inbox.link-task", pinned).recAt("web:compact", more),
+				webEntry("core/inbox.link-task", pinned).recAt("web:compact", more).web("web:regular", more),
 				hostedEntry("core/inbox.create-todo", pinned, "web", "harmony", "ios").
 					recAt("web:compact", more).
 					recAtBoth("ios", more),
@@ -110,6 +111,14 @@ func secondaryPageRegionDecls() []regionDecl {
 				hostedEntry("core/tasks.board-find", pinned, "web", "android", "harmony", "ios"),
 				hostedEntry("core/tasks.open-detail", pinned, "web", "android", "harmony", "ios"),
 				hostedEntry("core/tasks.open-workspace", hidden, "android"),
+				hostedEntry("core/tasks.create", hidden).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", pinned),
+				hostedEntry("core/tasks.board-refresh", hidden).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", pinned),
 			},
 		},
 		{
@@ -133,15 +142,25 @@ func secondaryPageRegionDecls() []regionDecl {
 				webEntry("core/tasks.parent", hidden).webPreAdoptionMount(more),
 				webEntry("core/tasks.subtask", hidden).webPreAdoptionMount(more),
 				webEntry("core/tasks.trace", hidden).webPreAdoptionMount(more),
-				webEntry("core/tasks.add-gate", hidden).webPreAdoptionMount(more),
+				webEntry("core/tasks.add-gate", hidden).webPreAdoptionMount(more).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", more),
 				webEntry("core/tasks.add-decision", hidden).webPreAdoptionMount(more),
-				webEntry("core/tasks.external-run", hidden).webPreAdoptionMount(more),
+				webEntry("core/tasks.external-run", hidden).webPreAdoptionMount(more).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", more),
 				hostedEntry("core/tasks.done-check", more, "web", "android", "harmony").
 					recAtBoth("android", pinned).
 					recAtBoth("harmony", pinned),
 				hostedEntry("core/tasks.quiet", more, "web", "android", "harmony", "ios").
 					recAtBoth("harmony", pinned),
 				webEntry("core/tasks.refresh", more),
+				hostedEntry("core/tasks.mark-seen", hidden).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", pinned),
 				hostedEntry("core/tasks.delete", more, "web", "android", "harmony", "ios").
 					recAtBoth("harmony", pinned),
 				hostedEntry("core/tasks.open-deliverables", pinned, "web", "harmony"),
@@ -192,7 +211,7 @@ func secondaryPageRegionDecls() []regionDecl {
 			id: "core/devices.actions", domain: "secondary", countRule: CountRuleOverflow,
 			entries: []entryDecl{
 				webEntry("core/devices.view-mode", pinned),
-				webEntry("core/devices.load-definition", pinned),
+				webEntry("core/devices.load-definition", pinned).webBoth(hidden),
 				webEntry("core/devices.add-computer", pinned),
 				webEntry("core/devices.copy-setup", pinned),
 				webEntry("core/devices.share-setup", pinned),
@@ -205,11 +224,11 @@ func secondaryPageRegionDecls() []regionDecl {
 			entries: []entryDecl{
 				webEntry("core/projects.space-history", pinned),
 				webEntry("core/projects.space-new-chat", pinned),
-				webEntry("core/projects.space-refresh", pinned),
+				webEntry("core/projects.space-refresh", pinned).webBoth(more),
 				webEntry("core/projects.space-pin", more),
 				webEntry("core/projects.space-mute", more),
-				webEntry("core/projects.space-edit-readme", more),
-				webEntry("core/projects.space-archive", more),
+				hostedEntry("core/projects.space-edit-readme", more, "web", "android").recAtBoth("android", hidden).hostPreAdoption("android", more),
+				hostedEntry("core/projects.space-archive", more, "web", "android").recAtBoth("android", hidden).hostPreAdoption("android", more),
 				webEntry("core/projects.space-link-todo", pinned),
 				webEntry("core/projects.space-unlink-todo", more),
 			},
@@ -218,7 +237,7 @@ func secondaryPageRegionDecls() []regionDecl {
 			id: "core/messages.workspace-toolbar", domain: "secondary", countRule: CountRuleOverflow,
 			entries: []entryDecl{
 				webEntry("core/messages.pin", pinned),
-				webEntry("core/messages.refresh", pinned),
+				webEntry("core/messages.refresh", pinned).webBoth(more),
 				hostedEntry("core/messages.new-collaboration", pinned, "web", "android").recAtBoth("android", hidden),
 				webEntry("core/messages.settings", pinned),
 				hostedEntry("core/messages.collaboration-mentions", pinned, "web", "android").recAtBoth("android", hidden),

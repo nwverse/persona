@@ -6,10 +6,12 @@ import persona.core.contracts.AgentState
 import persona.core.contracts.ImagePayload
 import persona.core.contracts.InboxFolder
 import persona.core.contracts.InboxSuggestion
+import persona.core.contracts.Injected
 import persona.core.contracts.Interaction
 import persona.core.contracts.Item
 import persona.core.contracts.Machine
 import persona.core.contracts.MetricSample
+import persona.core.contracts.ProtocolCompatibility
 import persona.core.contracts.SecondOpinionResponse
 import persona.core.contracts.SecondOpinionStatus
 import persona.core.contracts.Session
@@ -578,6 +580,9 @@ sealed interface TranscriptRow {
         val deliveryUnconfirmed: Boolean = false,
     ) : TranscriptRow
 
+    /** Only the display line can reach the timeline, search and inspector, never the model input. */
+    data class SupervisionRow(override val stableId: String, val line: String) : TranscriptRow
+
     data class ToolGroupRow(
         override val stableId: String,
         val steps: List<ToolStepSummary>,
@@ -973,10 +978,20 @@ data class SpatialHistoryCursorProgress(
     val nextCursor: TodoHistoryCursor?,
 )
 
+/** Per-to-do on-demand detail read state so narrow Core task summaries never overwrite unknown notes. */
+data class SpatialTodoDetailEntry(
+    val loading: Boolean = false,
+    val loadedRevision: String? = null,
+    val error: String? = null,
+)
+
 /** State for Wave 35 Deep Todos Workbench (edit, priority, due, seen, delete, Done history, decisions, batch queue & watch controls). */
 data class SpatialTodosWorkbenchState(
     val mutatingTodoIds: Set<String> = emptySet(),
     val editSaveEpoch: Long = 0L,
+    val editSaveEpochsByTodoId: Map<String, Long> = emptyMap(),
+    val detailNeededTodoIds: Set<String> = emptySet(),
+    val detailByTodoId: Map<String, SpatialTodoDetailEntry> = emptyMap(),
     val historyTodos: List<Todo> = emptyList(),
     /** Client-side paging progress per manager key (`""` for default manager), bound to the server start cursor. */
     val historyCursorProgress: Map<String, SpatialHistoryCursorProgress> = emptyMap(),
@@ -1416,6 +1431,8 @@ data class SpatialUiState(
     val customDeskPresets: List<SpatialCustomDeskPreset> = emptyList(),
     val activeCustomDeskPresetId: String? = null,
     val hubFeatures: Set<String> = emptySet(),
+    /** The module flags last known for this hub ([HubModuleFlags]), from its hello or its managers roster. */
+    val hubModuleFlags: Set<String> = emptySet(),
     val sessionReviews: Map<SessionKey, SpatialSessionReviewState> = emptyMap(),
     val agentModes: SpatialAgentModesState = SpatialAgentModesState(),
     val swarmBoard: SpatialSwarmBoardState = SpatialSwarmBoardState(),
@@ -1447,6 +1464,9 @@ data class SpatialUiState(
      * across high-frequency `copy(...)` mutations (`terminalSnapshots`, `drafts`, `voiceState`, notices).
      */
     val projectionMemo: SpatialUiProjectionMemo = SpatialUiProjectionMemo(),
+    val preferMacDesktopWebShell: Boolean = true,
+    val webShellRoute: String = "/",
+    val webShellRouteEpoch: Long = 0L,
 ) {
     /** Clears strictly the top-most visible notice (`bannerNotice`, then `photoNotice`, then `approvalReceipt`). */
     fun withShownNoticeDismissed(): SpatialUiState = when {
@@ -1454,6 +1474,9 @@ data class SpatialUiState(
         photoNotice != null -> copy(photoNotice = null)
         else -> copy(approvalReceipt = null)
     }
+
+    /** Whether this hub's computers offer their live screens. Every entry and an open window ask this. */
+    val screenShareAllowed: Boolean get() = HubModuleFlags.offersLiveScreens(hubModuleFlags)
 
     val quickSwitcherAvailable: Boolean get() = workspaceMode != WorkspaceMode.Unpaired
 
@@ -2561,9 +2584,16 @@ fun projectTranscriptRows(
     val sorted = withoutFoldedCopies(inTranscriptOrder(visible))
     val attachedPhotosByTextIndex = HashMap<Int, AttachedUserPhotos>()
     val absorbedImageIndices = HashSet<Int>()
+    var legacySupervisionByIndex: HashMap<Int, Injected>? = null
     for (index in sorted.indices) {
         val item = sorted[index]
         if (item.role == "user" && item.kind == "text") {
+            if (item.isSpatialSupervisionNotice()) continue
+            val legacy = legacySupervisionNoticeOf(item)
+            if (legacy != null) {
+                (legacySupervisionByIndex ?: HashMap<Int, Injected>().also { legacySupervisionByIndex = it })[index] = legacy
+                continue
+            }
             val attached = collectAttachedUserPhotos(sorted, index, item.text.orEmpty())
             if (attached.count > 0 || attached.absorbedIndices.isNotEmpty()) {
                 attachedPhotosByTextIndex[index] = attached
@@ -2586,6 +2616,17 @@ fun projectTranscriptRows(
         when (item.kind) {
             "text", "notice", "recap" -> {
                 val isUser = item.role == "user"
+                val legacyNotice = legacySupervisionByIndex?.get(index)
+                if (item.isSpatialSupervisionNotice() || legacyNotice != null) {
+                    flushTools()
+                    val displayLine = if (legacyNotice != null) {
+                        ProtocolCompatibility.stripSupervisionTags(legacyNotice.line).trim()
+                    } else {
+                        item.spatialSupervisionDisplayLine()
+                    }
+                    rows += TranscriptRow.SupervisionRow(item.id, displayLine)
+                    continue
+                }
                 val raw = item.text.orEmpty()
                 val shown = if (isUser && item.kind == "text") PhotoMessage.shown(raw) else null
                 val body = (shown?.text ?: raw).trim()
@@ -2595,7 +2636,7 @@ fun projectTranscriptRows(
                 flushTools()
                 val starEligible = item.kind == "text" &&
                     item.role in setOf("user", "assistant") &&
-                    item.injected == null &&
+                    item.effectiveSpatialInjected() == null &&
                     item.wake != true &&
                     item.narration != true &&
                     !item.id.startsWith("realtime-")

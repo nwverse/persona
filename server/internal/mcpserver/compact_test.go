@@ -355,6 +355,98 @@ func TestSOTACatalogChargesAndAdvertisesOneDefinitionPerName(t *testing.T) {
 	}
 }
 
+// Exercise the lookup from the actual turn, not a separate example request.
+func reviewLookup(t *testing.T, mine bool) json.RawMessage {
+	t.Helper()
+	s := prompts.Snapshot{Asked: []prompts.SnapshotAsked{{TodoID: "todo_fixture", Mine: mine, NeedsRecheck: true}}}
+	var text string
+	if mine {
+		text = prompts.RenderSnapshot(s)
+	} else {
+		text = prompts.RenderSnapshotDirect(s, "English")
+	}
+	_, after, ok := strings.Cut(text, "persona_tools_search with ")
+	var query json.RawMessage
+	if !ok || !strings.Contains(after, "persona_tool_call") || json.NewDecoder(strings.NewReader(after)).Decode(&query) != nil {
+		t.Fatalf("missing question tool lookup in %q", text)
+	}
+	return query
+}
+
+func TestSOTAFoldedTodoReview(t *testing.T) {
+	t.Setenv("PERSONA_ASSISTANT", "1")
+	for _, scene := range []toolfold.Scene{toolfold.SceneMain, toolfold.SceneLeader} {
+		for _, restricted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/restricted=%t", scene.Name(), restricted), func(t *testing.T) {
+				names := []string{"task_get", "task_update", "todo_list", "todo_create", "todo_update"}
+				var denied []string
+				if restricted {
+					denied = []string{"todo_update"} // todo_get is absent from the authorized catalog.
+				} else {
+					names = append(names, "todo_get")
+				}
+				tools := foldadapt.Surface(scene, prompts.WireTools(names, true), "en", denied...)
+				body, err := json.Marshal(map[string]any{"folding": true, "sota_surface": true, "sota_scene": scene.Name(), "tools": tools})
+				if err != nil {
+					t.Fatal(err)
+				}
+				node := installFoldRecorder(t, body, nil)
+				ctx := context.WithValue(t.Context(), sotaConnectionKey{}, &sotaConnection{})
+				snap, err := listToolsOnce(ctx, toolSnapshot{})
+				if err != nil || snap.SOTA == nil || snap.Fold == nil {
+					t.Fatalf("compact catalog: %v", err)
+				}
+				for _, name := range []string{"todo_get", "todo_update", "todo_list", "todo_create"} {
+					if hasAdvertisedTool(snap.Tools, name) {
+						t.Fatalf("startup advertised %s", name)
+					}
+				}
+				for _, query := range []json.RawMessage{
+					json.RawMessage(`{"names":["todo_get","todo_update","todo_list","todo_create"]}`),
+					reviewLookup(t, true), reviewLookup(t, false),
+				} {
+					search := foldSearchRoute(ctx, query, false)
+					text, failed := foldResultText(t, search.answer)
+					var result struct{ Tools []foldNodeTool }
+					if failed || json.Unmarshal([]byte(text), &result) != nil {
+						t.Fatalf("review discovery: %s", text)
+					}
+					if restricted {
+						if len(result.Tools) != 0 {
+							t.Fatalf("unexpected tools: %s", text)
+						}
+					} else if len(result.Tools) != 2 || result.Tools[0].Name != "todo_get" || result.Tools[1].Name != "todo_update" ||
+						!strings.Contains(text, `"ask_valid"`) || !strings.Contains(text, `"ask_unknown"`) || !strings.Contains(text, `"ask_superseded"`) {
+						t.Errorf("missing review tools or arguments: %s", text)
+					}
+				}
+				for _, name := range []string{"todo_get", "todo_update"} {
+					args := map[string]string{"id": "todo_fixture"}
+					if name == "todo_update" {
+						args["ask_valid"] = "verified"
+					}
+					res, rpcErr := handle(ctx, "test", foldCallRequest(t, foldCallTool, map[string]any{"name": name, "arguments": args}))
+					if rpcErr != nil {
+						t.Fatalf("%s: %+v", name, rpcErr)
+					}
+					if text, failed := foldResultText(t, res); failed != restricted {
+						t.Errorf("%s: %s", name, text)
+					}
+				}
+				calls := node.callRequests()
+				if restricted {
+					if len(calls) != 0 {
+						t.Fatal("forwarded a withheld or denied operation")
+					}
+				} else if len(calls) != 2 || calls[0]["name"] != "todo_get" || calls[1]["name"] != "todo_update" ||
+					!strings.Contains(string(calls[1]["args"].(json.RawMessage)), `"ask_valid":"verified"`) {
+					t.Fatalf("review calls: %v", calls)
+				}
+			})
+		}
+	}
+}
+
 func TestSOTAFoldFallbackUsesTheDiscoveredCallShape(t *testing.T) {
 	t.Setenv("PERSONA_ASSISTANT", "1")
 	node := installFoldRecorder(t, []byte(`{"folding":true,"sota_surface":true,"tools":[{"name":"schedule_followup"}]}`),

@@ -9,6 +9,13 @@ struct HubPageLinkTests {
 
     func page(_ s: String, hubs: [URL] = Self.hubs) -> HubPage? { HubPageLink.page(URL(string: s)!, hubs: hubs) }
 
+    @Test func inboxTwinSettings() {
+        let settings = Self.hub.absoluteString + "/settings?tab=persona"
+        #expect(page(settings + "#inbox-twin") == .settings(tab: "inbox-twin", item: nil))
+        #expect(page(settings + "&manager=other#inbox-twin") == .settings(tab: "inbox-twin", item: "other"))
+        #expect(page(settings + "#other") == .settings(tab: "persona", item: nil))
+    }
+
     @Test func agentSessions() {
         #expect(page("http://hub.example.com:18660/s/box1/06f51a1a-88cf-41e6-8c84-13de3620fd4e")
             == .agent(machine: "box1", session: "06f51a1a-88cf-41e6-8c84-13de3620fd4e", item: nil))
@@ -96,6 +103,15 @@ struct HubPageLinkTests {
         #expect(page("http://hub.example.com:18660/kb/docs/a%2Fb") == .knowledgeEntry(kind: "docs", id: "a/b"))
         #expect(page("http://hub.example.com:18660/extension/w/today?state=s") == .extensionPage(extension: "w", ui: "today", state: "s"))
         #expect(page("http://user:pw@hub.example.com:18660/s/box1/abc") == nil) // a user name and password: never the hub
+    }
+
+    /// The older path of an extension in a market, which reminders already sent hold (#44786). Other paths under
+    /// Integrations, and an extension that names its assistant, have no page of their own here: they stay web pages.
+    @Test func marketExtensionPaths() {
+        #expect(page("http://hub.example.com:18660/settings/extensions/-market/4d009a497c/health")
+            == .settings(tab: "integrations", item: "-market/4d009a497c/health"))
+        #expect(page("http://hub.example.com:18660/settings/integrations/-market/4d009a497c/health@work") == nil)
+        #expect(page("http://hub.example.com:18660/settings/integrations/ext:health") == nil)
     }
 
     /// The Inbox's History tab and the former Notifications page's links (#22964).

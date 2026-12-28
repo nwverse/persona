@@ -87,7 +87,9 @@ type config struct {
 	eventSink       LiveEventSink
 	hubSegments     HubSegmentsLoader
 	liveHints       LiveHints
+	speechChanged   func(id string)
 	openCaptures    func(ctx context.Context) ([]string, error)
+	stopped         func(ctx context.Context, id string) bool
 	maxRequestBytes int64
 }
 
@@ -162,10 +164,21 @@ func WithLiveHints(hints LiveHints) Option {
 	return func(c *config) { c.liveHints = hints }
 }
 
+// WithSpeechChanged is told of a recording whose bot can speak in the meeting from now on, or cannot, or for another
+// reason.
+func WithSpeechChanged(changed func(id string)) Option {
+	return func(c *config) { c.speechChanged = changed }
+}
+
 // WithOpenCaptures supplies the ids of the recordings a bot had open when the
 // process started: the active list is read back from what is stored of them.
 func WithOpenCaptures(open func(ctx context.Context) ([]string, error)) Option {
 	return func(c *config) { c.openCaptures = open }
+}
+
+// WithStopped says whether a recording is stored as stopped by the hub: a bot that connects then is told to leave.
+func WithStopped(stopped func(ctx context.Context, id string) bool) Option {
+	return func(c *config) { c.stopped = stopped }
 }
 
 // WithMaxRequestBytes overrides the request body cap (tests).

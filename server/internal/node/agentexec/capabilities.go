@@ -16,6 +16,9 @@ type Binding struct {
 	Route     proto.SessionRouteRef
 }
 
+// SessionBinding is the binding of a call that needs the session alone: the driver it is made on is the owner's already.
+func SessionBinding(id string) Binding { return Binding{SessionID: wireids.SessionID(id)} }
+
 // Delivery identifies one input across retries, including a start's first message.
 type Delivery struct {
 	ClientMsgID wireids.ClientMsgID
@@ -35,8 +38,10 @@ type Starter interface {
 }
 
 type Sender interface {
-	// Send reports input delivery separately from completion of the turn.
-	Send(context.Context, Binding, Delivery) (proto.MessageSendStatus, error)
+	// Send puts one message to the session, once: it says how far the message got, not how the turn ended. The error is
+	// the owner's or the connection's own, unchanged; after it the message may have arrived, unless the error says not.
+	// An answer the request's Reading does not accept is an error too, beside what could be read of it.
+	Send(context.Context, Binding, SendRequest) (SendAnswer, error)
 }
 
 // InterruptOutcome is how far an accepted interrupt got. The zero value is no outcome: the interrupt failed.
@@ -65,10 +70,6 @@ type Interrupter interface {
 	Interrupt(context.Context, Binding, InterruptRequest) (InterruptOutcome, error)
 }
 
-type Stopper interface {
-	Stop(context.Context, Binding) error
-}
-
 type Discoverer interface {
 	Discover(context.Context) ([]proto.Session, error)
 }
@@ -83,6 +84,14 @@ type ModelCatalog interface {
 
 type UsageReader interface {
 	ReadUsage(context.Context, proto.Launcher) ([]proto.UsageNodeAccount, error)
+}
+
+// ProfileDirSource answers the profile directory that owns a local terminal session's usage-limit
+// quota. The source itself decides which reported agent names it accepts; the common quota flow
+// only iterates sources and never branches on an agent name. known is false for agents and
+// sessions the source does not own. The returned agent key and directory feed the opaque scope key.
+type ProfileDirSource interface {
+	ProfileDir(sessionID, agent string) (agentKey, dir string, known bool)
 }
 
 type HookInstaller interface {

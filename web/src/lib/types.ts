@@ -991,7 +991,7 @@ export interface Item {
   fold?: { items: number; tools: number; thoughts: number; errors?: number; tool_names?: string[]; until?: string; through_seq: number; through_id?: string; scope?: "work" | "background" | (string & {}); rounds?: number; categories?: FoldCategoryCount[]; images?: FoldImage[]; tasks?: FoldTaskSnapshot[]; plan_snapshot?: PlanSnapshot; latest_thinking?: Item; supervision_user?: boolean; owner_alert?: "none" | "attempt" | (string & {}); unrecovered_error?: "none" | "unrecovered" | (string & {}); changes?: FoldChange[] | null; usage?: TokenUsage[]; sources?: FoldSource[]; botmux?: Botmux[]; tool_views?: FoldToolView[] };
   /** Out-of-band declarative UI views returned by a tool call (#14730); never sent to model runtimes. */
   tool_views?: unknown[];
-  image?: { mime: string; data?: string; lazy?: boolean; size?: number; width?: number; height?: number; version?: string; source_machine?: string };
+  image?: { mime: string; data?: string; lazy?: boolean; size?: number; width?: number; height?: number; version?: string; source_machine?: string; original_path?: string };
   /** An HTML page the agent shows in its reply (kind "visualization"), fetched through the session visualization route:
    *  its path on the node, or the bare file name of an Orca chat's. `mode` is "wide" or absent; the bytes are never
    *  carried here. */
@@ -1055,6 +1055,15 @@ export interface Item {
   /** The wire field behind it (proto.Item.SupervisionUser, `supervision_user`): a user's visible action folded into this
    *  work item. Absent from older nodes; either spelling promotes a round. */
   supervision_user?: boolean;
+  /** Sanitized reference memories automatically injected into this turn's model context (main and direction chats). */
+  memory_injections?: TurnMemoryInjection[];
+}
+
+export type TurnMemorySource = "local_kb" | "extension" | "project_shared" | (string & {});
+
+export interface TurnMemoryInjection {
+  summary: string;
+  source: TurnMemorySource;
 }
 
 export type BranchKind = "edit" | "rewind";
@@ -1897,6 +1906,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   main_background_folded?: boolean;
   /** "Follow-up messages while replying" in effect. Off by default and absent from older managers. */
   interject_background?: boolean;
+  /** Show per-turn automatically injected reference memories above assistant replies (default true). */
+  memory_turn_display?: boolean;
   /** Opt-in to fold routine relay replies and skip their finished notification in the main conversation. */
   fold_routine_relay_replies?: boolean;
   /** Opt-in to detach routine background rounds and scheduled conclusions out of main chat (#24004); default off. */
@@ -1926,8 +1937,6 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** The background supervisor's conversation (#4927, lib/background-supervisor.ts): its session id once the hub made
    *  it; absent before that and from an older hub. Read-only. */
   background_supervisor?: string;
-  /** Task Kernel Labs toggle (#19908). On by default and absent from older hubs. */
-  tasks_kernel?: boolean;
   /** Auto-clear unseen badges for autonomously completed to-dos under todos_v2 (#16098, #16111); defaults to "all_autonomous". */
   todos_v2_auto_seen?: TodosV2AutoSeen;
   /** Quiet window in hours before pending_review escalates to needs_you under todos_v2 (#16098, #16111); defaults to 24. */

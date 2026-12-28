@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 // The sidebar's groups of Persona chats (#25940): assistant.conversation_groups, and the filter entries from an older hub.
+import { showFullSidebar } from "../test/placed-entries";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,7 +14,7 @@ vi.hoisted(() => {
 import { initI18n, t } from "../i18n";
 import { CODE_PROJECTS_LABS_KEY, CODE_PROJECTS_VIEW_KEY } from "../lib/code-projects-preferences";
 import { getToken, setPairedToken } from "../lib/api";
-import { conversationGroups, sameGroups, tagGroupFoldKey } from "../lib/conversation-groups";
+import { conversationGroups, PINNED_DROP_TARGET, sameGroups, tagGroupFoldKey } from "../lib/conversation-groups";
 import { movedTags } from "../lib/conversation-group-actions";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { writeAssistantSnapshot } from "../lib/assistant-snapshot";
@@ -57,6 +58,8 @@ let writes: unknown[];
 let failPut: boolean;
 let conflictGroupWrite: boolean;
 let lostListResponse: "drop" | "unknown" | undefined;
+let legacyNoAtomicUnpin: boolean;
+let failUnpin: boolean;
 
 const flush = async () => {
   await act(async () => { await vi.dynamicImportSettled(); });
@@ -77,6 +80,7 @@ const setInput = (input: HTMLInputElement, value: string) => {
 };
 
 beforeEach(async () => {
+  showFullSidebar();
   localStorage.clear();
   writeSidebarDerivedNav(false);
   setRecentCount(5);
@@ -85,6 +89,8 @@ beforeEach(async () => {
   failPut = false;
   conflictGroupWrite = false;
   lostListResponse = undefined;
+  legacyNoAtomicUnpin = false;
+  failUnpin = false;
   plansBody = {};
   directionTree = undefined;
   assistantBody = {
@@ -134,7 +140,8 @@ beforeEach(async () => {
       if (lostListResponse === "drop") return Promise.reject(new TypeError("Failed to fetch"));
       return Promise.resolve(Response.json({ ok: true, changed: true }));
     }
-    // the hub's group routes (convtags): a move changes the chat's group tags and adds a new group at the end
+    // the hub's group routes (convtags): a move changes the chat's group tags, adds a new group at the end,
+    // and atomically unpins when moving a pinned chat into a sidebar tag group (#45539)
     const moved = /^\/api\/v1\/assistant\/conversations\/([^/]+)\/group$/.exec(path);
     if (moved && init?.method === "PUT") {
       const body = JSON.parse(String(init.body ?? "{}")) as { group: string; color?: string; expected_conversation_groups?: AssistantInfo["conversation_groups"] };
@@ -145,9 +152,30 @@ beforeEach(async () => {
       assistantBody = {
         ...assistantBody,
         conversation_groups: body.group && !groups.some((g) => g.tag === body.group) ? [...groups, { tag: body.group, color: body.color as "blue" }] : assistantBody.conversation_groups,
+        pinned_conversations: body.group && !legacyNoAtomicUnpin
+          ? (assistantBody.pinned_conversations ?? []).filter((p) => p.conversation_id !== moved[1])
+          : assistantBody.pinned_conversations,
         conversations: assistantBody.conversations.map((c) => (c.session_id === moved[1] ? { ...c, tags: movedTags(c.tags, groups, body.group) } : c)),
       };
       return Promise.resolve(Response.json({ ok: true, changed: true }));
+    }
+    const pinRoute = /^\/api\/v1\/assistant\/conversations\/([^/]+)\/pin$/.exec(path);
+    if (pinRoute && (init?.method === "POST" || init?.method === "DELETE")) {
+      const id = pinRoute[1]!;
+      const pin = init.method === "POST";
+      writes.push({ pin: id, on: pin });
+      if (failPut || (!pin && failUnpin)) return Promise.resolve(new Response(JSON.stringify({ error: "offline" }), { status: 503, headers: { "Content-Type": "application/json" } }));
+      const groups = conversationGroups(assistantBody);
+      assistantBody = {
+        ...assistantBody,
+        pinned_conversations: pin
+          ? [{ conversation_id: id, machine_id: "hub" }, ...(assistantBody.pinned_conversations ?? []).filter((p) => p.conversation_id !== id)]
+          : (assistantBody.pinned_conversations ?? []).filter((p) => p.conversation_id !== id),
+        conversations: pin
+          ? assistantBody.conversations.map((c) => (c.session_id === id ? { ...c, tags: movedTags(c.tags, groups, "") } : c))
+          : assistantBody.conversations,
+      };
+      return Promise.resolve(Response.json({ conversation_id: id, pinned: pin, changed: true }));
     }
     if (path === "/api/v1/assistant/conversation-groups/rename" && init?.method === "POST") {
       const body = JSON.parse(String(init.body)) as { from: string; to: string; expected_conversation_groups?: AssistantInfo["conversation_groups"] };
@@ -165,7 +193,7 @@ beforeEach(async () => {
       return Promise.resolve(Response.json({ ok: true, changed: true }));
     }
     if (path === "/api/v1/assistant") return Promise.resolve(Response.json(assistantBody));
-    if (directionTree && url.endsWith("/assistant/directions/tree?conversation_homes=1")) return Promise.resolve(Response.json(directionTree));
+    if (directionTree && path === "/api/v1/assistant/directions/tree") return Promise.resolve(Response.json(directionTree));
     if (path === "/api/v1/assistant/conversations/main/feed") return Promise.resolve(Response.json({ items: [], plans: plansBody, task_cards: [] }));
     if (path === "/api/v1/machines") return Promise.resolve(Response.json({ machines: [{ id: "hub", name: "Hub", online: true }] }));
     return Promise.resolve(Response.json({}));
@@ -320,7 +348,7 @@ describe("Sidebar Recent keeps the open conversation in view", () => {
     const menu = document.querySelector('[role="menu"]');
     expect(menu?.textContent).toContain(t("conversation-menu.rename"));
     expect(menu?.textContent).toContain(t("conversation-menu.archive"));
-    expect(menu?.textContent).toContain(t("conversation-menu.make_leader"));
+    expect(menu?.textContent).toContain(t("conversation-menu.copy_id"));
     expect(menu?.textContent).not.toContain(t("conversation-order.menu_move_up"));
   });
 
@@ -714,6 +742,81 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
     expect(slot("c-plan")).toBeNull();
   });
 
+  it("reserves the disclosure slot across a tag group when an orthogonal leader chat has directionTree.directions children", async () => {
+    assistantBody.conversation_pins_orthogonal = true;
+    assistantBody.conversation_groups = [{ tag: "persona", color: "blue" }, { tag: "trip", color: "green" }];
+    assistantBody.leaders = ["lead-tasks", "lead-empty"];
+    assistantBody.conversations = [
+      conv("main", "Persona", { updated_at: "2026-12-01T10:10:00Z" }),
+      conv("lead-tasks", "Prototype direction", { tags: ["persona"], updated_at: "2026-12-01T10:09:00Z" }),
+      conv("lead-empty", "Quiet leader", { tags: ["persona"], updated_at: "2026-12-01T10:08:00Z" }),
+      conv("plain-member", "New chat", { tags: ["persona"], updated_at: "2026-12-01T10:07:00Z" }),
+      conv("trip-only", "Kyoto itinerary", { tags: ["trip"], updated_at: "2026-12-01T10:06:00Z" }),
+    ];
+    writeSidebarConversationTreeEnabled(false);
+    directionTree = {
+      directions: [
+        {
+          id: "lead-tasks",
+          name: "Prototype direction",
+          running: true,
+          counts: { working: 1, needs_you: 0, stuck: 0, review: 0 },
+          tasks: [{ id: "t-1", title: "Build prototype", state: "working", agents: [{ machine_id: "hub", session_id: "worker-1", title: "Worker", state: "working" }] }],
+        },
+        {
+          id: "lead-empty",
+          name: "Quiet leader",
+          running: false,
+          counts: { working: 0, needs_you: 0, stuck: 0, review: 0 },
+          tasks: [],
+        },
+      ],
+    };
+    await renderSidebar();
+
+    const rowContainer = (id: string) => row(id)?.closest<HTMLElement>("[data-row-key]");
+    const slot = (id: string) => rowContainer(id)?.querySelector<HTMLElement>("[data-conversation-slot]");
+    // Expandable leader renders a real disclosure button; siblings in the same group (both non-expandable leader
+    // and plain conversation) reserve the matching spacer slot; unrelated groups reserve nothing.
+    expect(groupEl("persona")?.querySelector('[data-direction="lead-tasks"] button[aria-expanded]')).not.toBeNull();
+    expect(rowContainer("lead-tasks")?.hasAttribute("data-conv-leading")).toBe(true);
+    expect(rowContainer("lead-empty")?.hasAttribute("data-conv-leading")).toBe(true);
+    expect(slot("lead-empty")?.dataset.conversationSlot).toBe("spacer");
+    expect(rowContainer("plain-member")?.hasAttribute("data-conv-leading")).toBe(true);
+    expect(slot("plain-member")?.dataset.conversationSlot).toBe("spacer");
+    expect(rowContainer("trip-only")?.hasAttribute("data-conv-leading")).toBe(false);
+    expect(slot("trip-only")).toBeNull();
+  });
+
+  it("does not reserve a tag-group disclosure slot when a leader only has filed sessions and direction_sessions is unavailable", async () => {
+    assistantBody.conversation_pins_orthogonal = true;
+    assistantBody.conversation_groups = [{ tag: "persona", color: "blue" }];
+    assistantBody.leaders = ["lead-filed"];
+    assistantBody.conversations = [
+      conv("main", "Persona", { updated_at: "2026-12-01T10:10:00Z" }),
+      conv("lead-filed", "Filed-only leader", { tags: ["persona"], updated_at: "2026-12-01T10:09:00Z" }),
+      conv("plain-member", "New chat", { tags: ["persona"], updated_at: "2026-12-01T10:08:00Z" }),
+    ];
+    directionTree = {
+      directions: [
+        {
+          id: "lead-filed",
+          name: "Filed-only leader",
+          running: false,
+          counts: { working: 0, needs_you: 0, stuck: 0, review: 0 },
+          tasks: [],
+          sessions: [{ machine_id: "hub", session_id: "filed-1", title: "Filed session", state: "working", source: "leader" }],
+        },
+      ],
+    };
+    await renderSidebar();
+
+    const rowContainer = (id: string) => row(id)?.closest<HTMLElement>("[data-row-key]");
+    expect(groupEl("persona")?.querySelector("button[aria-expanded]:not([data-arrange-group-head])")).toBeNull();
+    expect(rowContainer("lead-filed")?.hasAttribute("data-conv-leading")).toBe(false);
+    expect(rowContainer("plain-member")?.hasAttribute("data-conv-leading")).toBe(false);
+  });
+
   it("recolors, renames and ungroups a group from its capsule", async () => {
     assistantBody.conversation_groups = [{ tag: "planning", color: "blue" }, { tag: "trip", color: "green" }];
     await renderSidebar();
@@ -928,13 +1031,133 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       expect(writes).toEqual([{ rename: { from: "planning", to: "plans", expected_conversation_groups: twoGroups() } }]);
     });
 
-    it.each(["c-plain", "c-trip"])("retires an editor when tags change on %s", async id => {
+    it.each(["c-plain", "c-trip"])("keeps New group and its draft open when tags change on %s, and submits against the latest tags", async id => {
       await openMenu("c-plain");
       await choose(t("conversation-groups.new_group"));
       expect(editor("new")).toBeTruthy();
+      const field = editor("new")!.querySelector("input")!;
+      act(() => setInput(field, "reading"));
       await push(id, { tags: ["changed"] });
-      expect(editor("new")).toBeNull();
-      expect(writes).toEqual([]);
+      expect(editor("new")).toBeTruthy();
+      expect(editor("new")?.querySelector("input")?.value).toBe("reading");
+      await enter(editor("new")!.querySelector("input")!, "reading");
+      expect(writes).toEqual([{ move: "c-plain", group: "reading", color: "amber", expected_conversation_groups: twoGroups() }]);
+      expect(groupLinks("reading")).toContain("c-plain");
+    });
+
+    it("keeps New group and its draft open when a new conversation arrives and triggers refreshAssistant or assistant_settings advances settings_revision", async () => {
+      await openMenu("c-plain");
+      await choose(t("conversation-groups.new_group"));
+      const field = editor("new")!.querySelector("input")!;
+      act(() => setInput(field, "reading"));
+
+      // A new conversation arrives in the background, replacing state.assistant via refreshAssistant.
+      const incoming = conv("c-new", "Fresh chat", { tags: ["planning"] });
+      assistantBody = { ...assistantBody, settings_revision: "rev-b", conversations: [incoming, ...assistantBody.conversations] };
+      await act(async () => {
+        socket.onmessage!(new MessageEvent("message", { data: JSON.stringify({ type: "assistant_settings", manager: "assistant" }) }));
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      });
+      await flush();
+
+      expect(editor("new")).toBeTruthy();
+      expect(editor("new")?.querySelector("input")?.value).toBe("reading");
+      await enter(editor("new")!.querySelector("input")!, "reading");
+      expect(writes).toEqual([{ move: "c-plain", group: "reading", color: "amber", expected_conversation_groups: twoGroups() }]);
+      expect(groupLinks("reading")).toContain("c-plain");
+    });
+
+    it("keeps New group open across background_seen updates and rebinds cleanly on submit", async () => {
+      await openMenu("c-plain");
+      await choose(t("conversation-groups.new_group"));
+      const field = editor("new")!.querySelector("input")!;
+      act(() => setInput(field, "reading"));
+
+      const { applyBackgroundSeen } = await import("../lib/store");
+      act(() => applyBackgroundSeen("assistant", () => ({ main_seen_at: "2026-12-28T00:00:00Z", main_seen_by_session: { "c-trip": "2026-12-28T00:00:00Z" } })));
+      await flush();
+
+      expect(editor("new")).toBeTruthy();
+      expect(editor("new")?.querySelector("input")?.value).toBe("reading");
+      await enter(editor("new")!.querySelector("input")!, "reading");
+      expect(writes).toEqual([{ move: "c-plain", group: "reading", color: "amber", expected_conversation_groups: twoGroups() }]);
+    });
+
+    it("keeps New group open when the row anchor remounts during a sidebar reorder", async () => {
+      await openMenu("c-plain");
+      await choose(t("conversation-groups.new_group"));
+      const originalRow = host.querySelector<HTMLElement>('[data-row-key="j:c-plain"]');
+      expect(originalRow).toBeTruthy();
+      const field = editor("new")!.querySelector("input")!;
+      act(() => setInput(field, "reading"));
+
+      // Move c-plain into an existing group in the background so its DOM row remounts under that group.
+      await push("c-plain", { tags: ["trip"] });
+      await flush();
+
+      const remountedRow = host.querySelector<HTMLElement>('[data-row-key="j:c-plain"]');
+      expect(remountedRow).toBeTruthy();
+      expect(originalRow!.isConnected).toBe(false);
+      expect(remountedRow!.isConnected).toBe(true);
+      remountedRow!.getBoundingClientRect = () => new DOMRect(120, 240, 180, 32);
+
+      expect(editor("new")).toBeTruthy();
+      expect(editor("new")?.querySelector("input")?.value).toBe("reading");
+      // Trigger a resize measurement against the remounted anchor and verify the editor tracks its new rect.
+      act(() => { window.dispatchEvent(new Event("resize")); });
+      await flush();
+      expect(editor("new")).toBeTruthy();
+      expect(Number.parseFloat(editor("new")!.style.left)).toBeGreaterThan(0);
+    });
+
+    it("validates render-time availability from current render state without reading a lagging ref", async () => {
+      const ScopedGroupEditor = (await import("./ConversationGroupEditor")).default;
+      const { captureGroupWrite } = await import("../lib/conversation-groups-scope");
+      const currentProfile = getState().assistant!;
+      const targetChat = currentProfile.conversations.find((c) => c.session_id === "c-plain")!;
+      const initialAction = captureGroupWrite(currentProfile, twoGroups())!;
+      const anchorEl = document.createElement("button");
+      document.body.append(anchorEl);
+      const onClose = vi.fn();
+      const staleRead = vi.fn(() => ({
+        profile: currentProfile,
+        groups: twoGroups(),
+        // Simulate a lagging parent ref whose chats list no longer matches the freshly rendered profile.
+        chats: [] as Session[],
+      }));
+      const freshContainer = document.createElement("div");
+      document.body.append(freshContainer);
+      const freshRoot = createRoot(freshContainer);
+      try {
+        // Refresh with a new conversation arriving and settings_revision advancing.
+        const incoming = conv("c-brand-new", "Brand new chat");
+        assistantBody = { ...assistantBody, settings_revision: "rev-sync", conversations: [incoming, ...assistantBody.conversations] };
+        await act(async () => { await refreshAssistant(); });
+        const nextProfile = getState().assistant!;
+        const nextChat = nextProfile.conversations.find((c) => c.session_id === "c-plain")!;
+        await act(async () => {
+          freshRoot.render(
+            <ScopedGroupEditor
+              source={{
+                action: initialAction,
+                anchor: anchorEl,
+                chat: targetChat,
+                state: { profile: nextProfile, groups: twoGroups(), chats: [nextChat] },
+                read: staleRead,
+              }}
+              conversations={nextProfile.conversations}
+              onClose={onClose}
+            />,
+          );
+        });
+        expect(staleRead).not.toHaveBeenCalled();
+        expect(onClose).not.toHaveBeenCalled();
+        expect(document.querySelector('[data-conversation-group-editor="new"]')).toBeTruthy();
+      } finally {
+        act(() => freshRoot.unmount());
+        freshContainer.remove();
+        anchorEl.remove();
+      }
     });
   });
 
@@ -952,23 +1175,76 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
     expect(groupLinks("trip")).not.toContain("c-plain");
   });
 
-  it("does not recolor, rename, or create from an editor after an identical-looking profile replaced its source", async () => {
+  it("keeps edit and new-group editors open across same-scope profile refreshes and rebinds on submit, while closing on scope change or removed target", async () => {
     assistantBody.conversation_groups = twoGroups();
     await renderSidebar();
+
+    // 1) Edit editor survives patchAssistant({}) and refreshAssistant(), then submits against latest groups.
     await editCapsule("planning");
     const field = editor("edit")!.querySelector("input")!;
-    act(() => setInput(field, "retired edit"));
-    // Even a replacement that reuses every field (including the list references) retires the old editor.
+    act(() => setInput(field, "plans"));
     const before = getState().assistant;
     act(() => patchAssistant({}));
     expect(getState().assistant).not.toBe(before);
-    expect(getState().assistant).toEqual(before);
+    expect(editor("edit")).toBeTruthy();
+    expect(editor("edit")?.querySelector("input")?.value).toBe("plans");
+
+    const updatedGroups = [...twoGroups(), { tag: "extra", color: "purple" as const }];
+    assistantBody = { ...assistantBody, settings_revision: "rev-edit", conversation_groups: updatedGroups };
+    await act(async () => { await refreshAssistant(); });
+    await flush();
+    expect(editor("edit")).toBeTruthy();
+    expect(editor("edit")?.querySelector("input")?.value).toBe("plans");
+    await enter(editor("edit")!.querySelector("input")!, "plans");
+    expect(writes.at(-1)).toEqual({ rename: { from: "planning", to: "plans", expected_conversation_groups: updatedGroups } });
+
+    // 2) Edit editor closes immediately when the group being edited is deleted in the background.
+    await editCapsule("trip");
+    expect(editor("edit")).toBeTruthy();
+    assistantBody = { ...assistantBody, settings_revision: "rev-del-group", conversation_groups: [{ tag: "plans", color: "blue" }] };
+    await act(async () => { await refreshAssistant(); });
+    await flush();
     expect(editor("edit")).toBeNull();
+
+    // 3) New-group editor survives refreshAssistant() and submits against latest live groups with a fresh opId.
+    writes.length = 0;
     await openMenu("c-plain");
     await choose(t("conversation-groups.new_group"));
     const create = editor("new")!.querySelector("input")!;
-    act(() => setInput(create, "retired creation"));
+    act(() => setInput(create, "reading"));
+    assistantBody = { ...assistantBody, settings_revision: "rev-new", conversation_groups: [{ tag: "plans", color: "blue" }, { tag: "trip", color: "green" }] };
     await act(async () => { await refreshAssistant(); });
+    await flush();
+    expect(editor("new")).toBeTruthy();
+    expect(editor("new")?.querySelector("input")?.value).toBe("reading");
+    await enter(editor("new")!.querySelector("input")!, "reading");
+    expect(writes).toEqual([{ move: "c-plain", group: "reading", color: "green", expected_conversation_groups: [{ tag: "plans", color: "blue" }, { tag: "trip", color: "green" }] }]);
+
+    // 4) New-group editor closes when the target chat is deleted or archived in the background.
+    writes.length = 0;
+    await openMenu("c-plain");
+    await choose(t("conversation-groups.new_group"));
+    expect(editor("new")).toBeTruthy();
+    assistantBody = { ...assistantBody, settings_revision: "rev-del-chat", conversations: assistantBody.conversations.filter((c) => c.session_id !== "c-plain") };
+    await act(async () => { await refreshAssistant(); });
+    await flush();
+    expect(editor("new")).toBeNull();
+    expect(writes).toEqual([]);
+
+    // 5) Editor closes immediately on login / manager switch (scope retirement) and writes nothing.
+    await openMenu("c-trip");
+    await choose(t("conversation-groups.new_group"));
+    expect(editor("new")).toBeTruthy();
+    await act(async () => { chooseManager("other"); chooseManager(null); await refreshAssistant(); });
+    await flush();
+    expect(editor("new")).toBeNull();
+    expect(writes).toEqual([]);
+
+    await openMenu("c-trip");
+    await choose(t("conversation-groups.new_group"));
+    expect(editor("new")).toBeTruthy();
+    await act(async () => { setPairedToken(getToken()); await refreshAssistant(); });
+    await flush();
     expect(editor("new")).toBeNull();
     expect(writes).toEqual([]);
   });
@@ -1218,7 +1494,7 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       expect(row("c-task")!.hasAttribute("data-arrange-row")).toBe(false);
     });
 
-    it("6. for a pinned ordinary chat (tagged or untagged), until it is unpinned (#39427)", async () => {
+    it("6. allows a pinned chat to move directly into a group (atomically unpinning) and hides Remove from group (#45539)", async () => {
       assistantBody.conversations = assistantBody.conversations.map((c) =>
         c.session_id === "c-plain" ? { ...c, tags: ["pin-only-tag"] } : c,
       );
@@ -1229,23 +1505,13 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       await renderSidebar(undefined, true);
       expect(groupLinks("planning")).not.toContain("c-plan");
 
-      // Already-tagged pinned chat: group actions stay greyed with explanation, no misleading checkmark submenu or Remove from group.
+      // A pinned chat lives in Pinned rather than any tag group, so Remove from group stays hidden
+      // while New group… and Move to group are directly usable.
       await openMenu("c-plan");
-      expectGreyed(say("conversation-groups.hold_pinned"));
-      expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
-      act(() => menuItem(t("conversation-groups.new_group"))!.click());
-      act(() => menuItem(t("conversation-groups.move_to_group"))!.click());
-      await flush();
-      expect(editor("new")).toBeNull();
-      expect(menuItem("planning")).toBeUndefined();
-      expect(writes).toEqual([]);
-
-      // Untagged pinned chat: same consistent greyed state.
-      await openMenu("c-plain");
-      expectGreyed(say("conversation-groups.hold_pinned"));
+      expectReady();
       expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
 
-      // Creating a new group from an unpinned chat must not advertise or count pinned-only tags as joining.
+      // Creating a new group from an unpinned chat still excludes pinned-only chats from the count preview.
       await openMenu("c-trip");
       await choose(t("conversation-groups.new_group"));
       expect(editor("new")!.textContent).not.toContain("pin-only-tag");
@@ -1255,19 +1521,17 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       act(() => editor("new")!.querySelector<HTMLButtonElement>("button")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
       await flush();
 
-      // Once unpinned, group actions become usable again and moving immediately shows the chat in the target group.
-      assistantBody = { ...assistantBody, pinned_conversations: [] };
-      await act(async () => { await refreshAssistant(); });
-      await flush();
+      // Moving a pinned chat directly to "trip" atomically unpins it and places it in "trip" with no duplicate rendering.
       await openMenu("c-plain");
       expectReady();
       await choose(t("conversation-groups.move_to_group"));
       await choose("trip");
       expect(moved("c-plain")).toHaveLength(1);
       expect(groupLinks("trip")).toContain("c-plain");
+      expect(host.querySelectorAll('[data-pinned-conversations] a[href*="/persona/c-plain"]')).toHaveLength(0);
     });
 
-    it("7. for a pinned direction in orthogonal pin mode across en, zh-Hans, and ja (#39427, #40768)", async () => {
+    it("7. allows a pinned direction in orthogonal pin mode to move directly into a group across en, zh-Hans, and ja (#45539)", async () => {
       assistantBody.conversation_pins_supported = true;
       assistantBody.conversation_pins_orthogonal = true;
       assistantBody.pinned_conversations = [
@@ -1277,25 +1541,21 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       await renderSidebar(undefined, true);
       expect(groupLinks("planning")).not.toContain("lead-1");
 
-      for (const [lang, expectedHint] of [
-        ["en", "Unpin this chat first to put it in a group."],
-        ["zh-Hans", "先取消置顶，才能把对话放进分组。"],
-        ["ja", "グループに入れるには、先にピン留めを解除してください。"],
-      ] as const) {
+      for (const lang of ["en", "zh-Hans", "ja"] as const) {
         await initI18n(lang);
         await showSidebar(undefined, true);
         await openMenu("lead-1");
-        expectGreyed(expectedHint);
+        expectReady();
         expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
-        act(() => menuItem(t("conversation-groups.new_group"))!.click());
-        await flush();
-        expect(editor("new")).toBeNull();
       }
-      expect(writes).toEqual([]);
-      expect(groupLinks("planning")).not.toContain("lead-1");
+      await choose(t("conversation-groups.move_to_group"));
+      await choose("trip");
+      expect(moved("lead-1")).toHaveLength(1);
+      expect(groupLinks("trip")).toContain("lead-1");
+      expect(host.querySelectorAll('[data-pinned-conversations] a[href*="/persona/lead-1"]')).toHaveLength(0);
     });
 
-    it.runIf(!derived)("8. for a pinned scheduled task chat: task hold by default, pinned hold when recent_task_chats is on", async () => {
+    it.runIf(!derived)("8. for a pinned scheduled task chat: task hold by default, ready when recent_task_chats is on", async () => {
       assistantBody.conversations.push(conv("c-task-pin", "Pinned reminder", { origin: "task", tags: ["planning"] }));
       assistantBody.pinned_conversations = [{ conversation_id: "c-task-pin", machine_id: "hub" }];
       await renderSidebar(undefined, true);
@@ -1307,12 +1567,12 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       await act(async () => { await refreshAssistant(); });
       await flush();
       await openMenu("c-task-pin");
-      expectGreyed(say("conversation-groups.hold_pinned"));
+      expectReady();
       expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
     });
 
-    // The structural pinned reason must not replace a hold that applies to every row (#41146 review P2, #39427).
-    it("9. a pinned chat in a restored snapshot keeps the loading hold ahead of the pinned guidance", async () => {
+    // Global holds (loading / stale scope) still protect pinned rows while keeping Remove from group hidden.
+    it("9. a pinned chat in a restored snapshot keeps the loading hold without Remove from group", async () => {
       assistantBody.pinned_conversations = [{ conversation_id: "c-plan", machine_id: "hub" }];
       setPairedToken("fixture"); // a signed-out browser keeps no copy
       reset();
@@ -1321,44 +1581,39 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       const load = refreshAssistant();
       await showSidebar(undefined, true);
 
-      // The snapshot is display-only: no live profile, so the menu explains the not-loaded groups rather than
-      // telling the user to unpin when no Unpin action is available offline.
       await openMenu("c-plan");
       expectGreyed(say("conversation-groups.hold_loading"));
-      expect(document.body.textContent).not.toContain(say("conversation-groups.hold_pinned"));
-      // The pinned row is structurally outside every tag group even while the global loading hold is shown: a tagged
-      // pinned chat must not offer a greyed Remove from group item under that hold either.
       expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
 
-      // Once the real profile loads, the same pinned chat returns to the pinned guidance.
+      // Once the real profile loads, the pinned chat's group actions become directly usable.
       await release();
       await act(async () => { await load; });
       await flush();
       await openMenu("c-plan");
-      expectGreyed(say("conversation-groups.hold_pinned"));
+      expectReady();
+      expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
     });
 
     it("10. a pinned chat keeps the stale-scope hold after the login scope moves on", async () => {
       assistantBody.pinned_conversations = [{ conversation_id: "c-plan", machine_id: "hub" }];
       await renderSidebar(undefined, true);
       await openMenu("c-plan");
-      expectGreyed(say("conversation-groups.hold_pinned"));
+      expectReady();
 
       // The open menu was bound to the old credential scope; re-pairing retires that scope while the menu stays open.
       act(() => setPairedToken(getToken()));
       await act(async () => { await refreshAssistant(); });
       await flush();
       expectGreyed(say("conversation-groups.hold_changed"));
-      expect(document.body.textContent).not.toContain(say("conversation-groups.hold_pinned"));
       // The stale-scope hold replaces only the explanation; the pinned row still belongs to no tag group.
       expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
     });
 
-    it("11. a pinned chat on a live, current profile shows the pinned hold", async () => {
+    it("11. a pinned chat on a live, current profile offers direct group actions without Remove from group", async () => {
       assistantBody.pinned_conversations = [{ conversation_id: "c-plan", machine_id: "hub" }];
       await renderSidebar(undefined, true);
       await openMenu("c-plan");
-      expectGreyed(say("conversation-groups.hold_pinned"));
+      expectReady();
       expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
       expect(writes).toEqual([]);
     });
@@ -1368,7 +1623,7 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       assistantBody.pinned_conversations = [{ conversation_id: "c-plan", machine_id: "hub" }];
       await renderSidebar(undefined, true);
       await openMenu("c-plan");
-      expectGreyed(say("conversation-groups.hold_pinned"));
+      expectReady();
 
       const release = hold(reads);
       act(() => setPairedToken(getToken()));
@@ -1385,7 +1640,7 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       await act(async () => { await load; });
       await flush();
       await openMenu("c-plan");
-      expectGreyed(say("conversation-groups.hold_pinned"));
+      expectReady();
     });
 
     it.runIf(!derived)("13. a tagged scheduled task chat keeps the changed-scope hold without Remove from group", async () => {
@@ -1519,10 +1774,150 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       expect(row("c-task")!.matches("[data-arrange-row], [data-group-row]")).toBe(false);
     });
 
-    it("leaves pinned chats where they are", async () => {
+    it("drags between Pinned, custom tag groups, and Recent (#45539)", async () => {
+      assistantBody.conversation_pins_supported = true;
+      assistantBody.conversation_pins_orthogonal = true;
       assistantBody.pinned_conversations = [{ conversation_id: "c-more", machine_id: "hub" }];
       await renderSidebar();
-      expect(row("c-more")!.matches("[data-arrange-row], [data-group-row]")).toBe(false);
+      // Pinned row supports cross-group drag (data-group-row, not Recent order data-arrange-row).
+      expect(row("c-more")!.matches("[data-group-row]")).toBe(true);
+      expect(row("c-more")!.hasAttribute("data-arrange-row")).toBe(false);
+      // Drag Pinned -> custom tag group "trip" atomically moves into trip and unpins.
+      await drag("c-more", () => groupToggle("trip"), false);
+      expect(moves()).toEqual(["c-more→trip"]);
+      expect(groupLinks("trip")).toContain("c-more");
+      expect(host.querySelectorAll('[data-pinned-conversations] a[href*="/persona/c-more"]')).toHaveLength(0);
+      // Drag custom tag group -> Pinned quick group pins the chat and removes it from the tag group.
+      const pinnedHead = () => host.querySelector(`[data-arrange-group-head="${PINNED_DROP_TARGET}"]`);
+      assistantBody.pinned_conversations = [{ conversation_id: "c-plan", machine_id: "hub" }];
+      await act(async () => { await refreshAssistant(); });
+      await flush();
+      await drag("c-trip", pinnedHead, false);
+      expect(writes.some((w) => (w as { pin?: string; on?: boolean }).pin === "c-trip" && (w as { on?: boolean }).on === true)).toBe(true);
+      expect(groupLinks("trip")).not.toContain("c-trip");
+      // Drag Pinned -> Recent unpins to Recent.
+      await drag("c-plan", () => recentHead(), false);
+      expect(writes.some((w) => (w as { pin?: string; on?: boolean }).pin === "c-plan" && (w as { on?: boolean }).on === false)).toBe(true);
+    });
+
+    it("reorders multiple pinned chats via pointer drag without leaving opacity-50 stuck on any exit path", async () => {
+      assistantBody.conversation_pins_supported = true;
+      assistantBody.conversation_pins_orthogonal = true;
+      assistantBody.leaders = ["c-more", "c-plan", "c-trip"];
+      assistantBody.pinned_conversations = [
+        { conversation_id: "c-more", machine_id: "hub" },
+        { conversation_id: "c-plan", machine_id: "hub" },
+        { conversation_id: "c-trip", machine_id: "hub" },
+      ];
+      await renderSidebar();
+      const item = (id: string) => host.querySelector<HTMLElement>(`[data-direction-drag-item="${id}"]`)!;
+      const handle = (id: string) => host.querySelector<HTMLElement>(`[data-direction-drag-handle="${id}"]`)!;
+      vi.spyOn(item("c-more"), "getBoundingClientRect").mockReturnValue(DOMRect.fromRect({ x: 0, y: 0, width: 220, height: 32 }));
+      vi.spyOn(item("c-plan"), "getBoundingClientRect").mockReturnValue(DOMRect.fromRect({ x: 0, y: 32, width: 220, height: 32 }));
+      vi.spyOn(item("c-trip"), "getBoundingClientRect").mockReturnValue(DOMRect.fromRect({ x: 0, y: 64, width: 220, height: 32 }));
+
+      preloadHoldArrange();
+      await flush();
+
+      // Simulate real browser sequence: pointerdown -> pointermove -> native dragstart (which browser fires on draggable handle) -> pointerup.
+      vi.useFakeTimers();
+      try {
+        act(() => {
+          pointer(row("c-more")!, "pointerdown", 10, 16);
+          under.hit = row("c-trip");
+          pointer(window, "pointermove", 10, 90);
+          handle("c-more").dispatchEvent(new Event("dragstart", { bubbles: true, cancelable: true }));
+        });
+        expect(item("c-more").hasAttribute("data-direction-dragging")).toBe(false);
+        expect(row("c-more")!.hasAttribute("data-arrange-lifted")).toBe(true);
+        expect(item("c-trip").dataset.arrangeOver).toBe("after");
+        await act(async () => {
+          pointer(window, "pointerup", 10, 90);
+          await vi.advanceTimersByTimeAsync(0);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+      await flush();
+
+      const orderAfter = [...host.querySelectorAll<HTMLElement>("[data-direction-drag-item]")].map((el) => el.getAttribute("data-direction-drag-item"));
+      expect(orderAfter).toEqual(["c-plan", "c-trip", "c-more"]);
+      expect(host.querySelector("[data-direction-dragging]")).toBeNull();
+      expect(host.querySelector("[data-arrange-lifted]")).toBeNull();
+      expect(host.querySelector("[data-arrange-over]")).toBeNull();
+      expect(document.documentElement.hasAttribute("data-arranging")).toBe(false);
+
+      // Re-press, drag to self / outside / Escape: never leaves dragging or lifted state behind.
+      for (const mode of ["self", "outside", "escape"] as const) {
+        vi.useFakeTimers();
+        try {
+          act(() => {
+            pointer(row("c-plan")!, "pointerdown", 10, 16);
+            under.hit = mode === "self" ? row("c-plan") : mode === "outside" ? document.body : row("c-more");
+            pointer(window, "pointermove", 10, mode === "outside" ? 300 : 90);
+            handle("c-plan").dispatchEvent(new Event("dragstart", { bubbles: true, cancelable: true }));
+            if (mode === "escape") {
+              window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+            }
+          });
+          await act(async () => {
+            pointer(window, "pointerup", 10, mode === "outside" ? 300 : 90);
+            await vi.advanceTimersByTimeAsync(0);
+          });
+        } finally {
+          vi.useRealTimers();
+        }
+        await flush();
+        expect(host.querySelector("[data-direction-dragging]")).toBeNull();
+        expect(host.querySelector("[data-arrange-lifted]")).toBeNull();
+        expect(host.querySelector("[data-arrange-over]")).toBeNull();
+        expect(document.documentElement.hasAttribute("data-arranging")).toBe(false);
+      }
+      const orderUnchanged = [...host.querySelectorAll<HTMLElement>("[data-direction-drag-item]")].map((el) => el.getAttribute("data-direction-drag-item"));
+      expect(orderUnchanged).toEqual(["c-plan", "c-trip", "c-more"]);
+    });
+
+    it("keeps a custom group literally named __pinned__ distinct from the Pinned drop target (#45539)", async () => {
+      assistantBody.conversation_pins_supported = true;
+      assistantBody.conversation_pins_orthogonal = true;
+      assistantBody.pinned_conversations = [{ conversation_id: "c-plan", machine_id: "hub" }];
+      assistantBody.conversation_groups = [...twoGroups(), { tag: "__pinned__", color: "amber" }];
+      await renderSidebar();
+      await drag("c-more", () => groupToggle("__pinned__"), false);
+      expect(moves()).toEqual(["c-more→__pinned__"]);
+      expect(writes.some((w) => "pin" in (w as object))).toBe(false);
+      expect(groupLinks("__pinned__")).toContain("c-more");
+    });
+
+    it("falls back to explicit unpin on an older hub that does not atomically unpin during Pinned -> group move (#45539)", async () => {
+      assistantBody.conversation_pins_supported = true;
+      assistantBody.conversation_pins_orthogonal = true;
+      assistantBody.pinned_conversations = [{ conversation_id: "c-more", machine_id: "hub" }];
+      legacyNoAtomicUnpin = true;
+      await renderSidebar();
+      await drag("c-more", () => groupToggle("trip"), false);
+      await flush();
+      expect(writes.filter((w) => "move" in (w as object)).map((w) => {
+        const { move, group } = w as { move?: string; group?: string };
+        return `${move}→${group}`;
+      })).toEqual(["c-more→trip"]);
+      expect(writes.some((w) => (w as { pin?: string; on?: boolean }).pin === "c-more" && (w as { on?: boolean }).on === false)).toBe(true);
+      expect(groupLinks("trip")).toContain("c-more");
+      expect(host.querySelectorAll('[data-pinned-conversations] a[href*="/persona/c-more"]')).toHaveLength(0);
+    });
+
+    it("surfaces unconfirmed error and rolls back preview if older-hub fallback unpin fails (#45539)", async () => {
+      assistantBody.conversation_pins_supported = true;
+      assistantBody.conversation_pins_orthogonal = true;
+      assistantBody.pinned_conversations = [{ conversation_id: "c-more", machine_id: "hub" }];
+      legacyNoAtomicUnpin = true;
+      failUnpin = true;
+      await renderSidebar(undefined, true);
+      await drag("c-more", () => groupToggle("trip"), false);
+      await flush();
+      await flush();
+      expect(document.body.textContent).toContain(t("conversation-groups.unconfirmed"));
+      expect(host.querySelectorAll('[data-pinned-conversations] a[href*="/persona/c-more"]')).toHaveLength(1);
     });
   });
 
@@ -1634,7 +2029,7 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
           name: "Pinned direction",
           running: false,
           counts: { working: 0, needs_you: 0, stuck: 0, review: 0 },
-          tasks: [{ id: "todo-1", title: "Direction task", state: "working", agents: [] }],
+          tasks: [{ id: "todo-1", title: "Direction task", state: "working", agents: [{ machine_id: "mac", session_id: "s-dir-1", title: "Direction agent", state: "working" }] }],
           sessions: [],
         }],
         conversations: [],
@@ -1647,9 +2042,9 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       act(() => chevron.click());
       await flush();
       expect(chevron.getAttribute("aria-expanded")).toBe("true");
-      const taskLink = directionBox.querySelector<HTMLAnchorElement>('[data-direction-children] a')!;
-      expect(taskLink).not.toBeNull();
-      expect(taskLink.closest("[data-arrange-row], [data-group-row]")).toBeNull();
+      const childLink = directionBox.querySelector<HTMLAnchorElement>('[data-direction-children] [data-conversation-agent]')!;
+      expect(childLink).not.toBeNull();
+      expect(childLink.closest("[data-arrange-row], [data-group-row]")).toBeNull();
 
       preloadHoldArrange();
       await flush();
@@ -1663,7 +2058,7 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
         act(() => pointer(window, "pointerup"));
 
         act(() => {
-          pointer(taskLink, "pointerdown");
+          pointer(childLink, "pointerdown");
           vi.advanceTimersByTime(HOLD_MS);
         });
         expect(row("lead-1")?.hasAttribute("data-arrange-lifted")).toBe(false);
@@ -1677,7 +2072,7 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       expect(groupLinks("planning")).toEqual(["c-both", "c-plan", "lead-1"]);
     });
 
-    it("leaves pinned directions, legacy directions, and non-editable time-sorted rows off hold-arrange", async () => {
+    it("keeps pinned directions draggable to groups while leaving legacy directions and non-editable time-sorted rows off hold-arrange", async () => {
       assistantBody.leaders = ["lead-1", "lead-2"];
       assistantBody.conversations.push(conv("lead-2", "Second direction", { tags: ["planning"], updated_at: "2026-12-01T10:08:30Z" }));
       assistantBody.pinned_conversations = [
@@ -1685,8 +2080,9 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
         { conversation_id: "lead-2", machine_id: "hub" },
       ];
       await renderSidebar();
-      expect(row("lead-1")?.matches("[data-arrange-row], [data-group-row]")).toBe(false);
-      expect(row("lead-2")?.matches("[data-arrange-row], [data-group-row]")).toBe(false);
+      expect(row("lead-1")?.matches("[data-group-row]")).toBe(true);
+      expect(row("lead-1")?.hasAttribute("data-arrange-row")).toBe(false);
+      expect(row("lead-2")?.matches("[data-group-row]")).toBe(true);
       expect(host.querySelector('[data-direction-drag-item="lead-1"]')).not.toBeNull();
       expect(host.querySelector('[data-direction-drag-handle="lead-1"]')).not.toBeNull();
 
@@ -1697,8 +2093,9 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       expect(row("lead-1")?.matches("[data-arrange-row], [data-group-row]")).toBe(false);
       expect(host.querySelector('[data-direction-drag-item="lead-1"]')).not.toBeNull();
 
-      // Read-only hub + time sort: neither manual arrange nor group drag is enabled.
+      // Read-only hub + time sort (no pins): neither manual arrange nor group drag is enabled.
       assistantBody.conversation_pins_orthogonal = true;
+      assistantBody.conversation_pins_supported = false;
       delete assistantBody.conversation_groups_conditional;
       assistantBody.conversation_groups = null;
       assistantBody.conversation_tag_filters = ["planning"];
@@ -1821,7 +2218,7 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       expect(writes).toEqual([]);
       expect(document.body.textContent).toContain(t("conversation-groups.hold_changed"));
 
-      // 2) Direction pinned right before click resolves -> refuse with pinned hold, zero writes.
+      // 2) Direction pinned right before click resolves -> still moves atomically from Pinned into "trip" (#45539).
       assistantBody = { ...assistantBody, settings_revision: "rev-3", conversation_groups: twoGroups() };
       await act(async () => { await refreshAssistant(); });
       await flush();
@@ -1833,8 +2230,9 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
         tripBtn2.click();
       });
       await flush();
-      expect(writes).toEqual([]);
-      expect(document.body.textContent).toContain(t("conversation-groups.hold_pinned"));
+      expect(writes.filter((w) => (w as { move?: string }).move === "lead-1")).toHaveLength(1);
+      expect(groupLinks("trip")).toContain("lead-1");
+      writes.length = 0;
 
       // 3) Stale scope (re-pair / manager round trip) racing with click -> refuse with changed hold, zero writes.
       assistantBody = { ...assistantBody, settings_revision: "rev-5", pinned_conversations: [] };

@@ -26,6 +26,7 @@ export function Group({
   children,
   right,
   anchor,
+  id,
   toc = true,
   collapsible = false,
   reveal = false,
@@ -37,6 +38,8 @@ export function Group({
   children: React.ReactNode;
   right?: React.ReactNode;
   anchor?: string;
+  /** Optional legacy DOM id so older hash links land on and highlight this group alongside `anchor`. */
+  id?: string;
   /** Whether this top-level Group registers into SettingsToc when autoGroupToc is active (default: true). */
   toc?: boolean;
   /** Fold this low-frequency group behind its existing title. Search and hash links reveal it automatically. */
@@ -131,6 +134,7 @@ export function Group({
 
   return (
     <section
+      id={id}
       ref={sectionRef}
       className={cx("mb-6", autoGroupToc && toc && hasTocTitle && (mode === "pills" ? "scroll-mt-14" : "scroll-mt-6"))}
       data-group=""
@@ -328,11 +332,21 @@ export function Row({
 }
 
 /** A group's content that could not be read: what went wrong, and a button to read it again. */
-export function RowFailed({ text, retry, onRetry }: { text: React.ReactNode; retry: string; onRetry: () => void }) {
+export function RowFailed({
+  text,
+  retry,
+  onRetry,
+  busy = false,
+}: {
+  text: React.ReactNode;
+  retry: string;
+  onRetry: () => void;
+  busy?: boolean;
+}) {
   return (
     <div role="alert" className="flex items-center gap-3 px-4 py-3">
       <p className="min-w-0 flex-1 text-[12.5px] text-red">{text}</p>
-      <Button tone="secondary" icon="retry" onClick={onRetry}>
+      <Button tone="secondary" icon="retry" busy={busy} onClick={onRetry}>
         {retry}
       </Button>
     </div>

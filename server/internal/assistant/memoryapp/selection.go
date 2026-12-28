@@ -78,8 +78,9 @@ func SelectEntries(entries []proto.AssistantEntry, f Assembly, info func(proto.A
 		if !entryCarried(e, u, f, rule) {
 			continue
 		}
-		if ext && f.memoryCheck {
-			// The tail is appended before sizing; an over-budget entry is skipped whole, never truncated.
+		if ext && f.memoryCheck && f.role != RoleStanding {
+			// Dynamic and dispatch lines carry provenance before sizing; standing requirements stay clean. An
+			// over-budget entry is skipped whole, never truncated.
 			e.Text += ProvenanceTail(e.Where, f.memoryPlace, f.memoryMain, f.memoryLang)
 		}
 		size := len(e.Text)
@@ -282,4 +283,20 @@ func ClassifyEntry(e proto.AssistantEntry, toldSpace string, toldKnown, tagging,
 	}
 	cats, _ = normalCategories(append(cats, floor...))
 	return sceneuse.InfoUse{Categories: cats, Known: known, SourceTrack: track}
+}
+
+// SelectHandoff budgets standing rules and matched facts independently.
+func SelectHandoff(all []proto.AssistantEntry, f Assembly, info func(proto.AssistantEntry) sceneuse.InfoUse, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule, ext []Entry) ([]proto.AssistantEntry, []string) {
+	var ids []string
+	for _, e := range ext {
+		if e.IsStanding() {
+			ids = append(ids, ExtensionEntryIDPrefix+e.ID())
+		}
+	}
+	rules, facts := PartitionHandoff(all, ids)
+	rf := f
+	rf.role = RoleHandOffRules
+	r, rs := SelectEntries(rules, rf, info, rule)
+	a, as := SelectEntries(facts, f, info, rule)
+	return MergeHandoff(r, a), MergeIDs(rs, as)
 }

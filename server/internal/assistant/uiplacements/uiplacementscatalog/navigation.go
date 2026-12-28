@@ -44,8 +44,12 @@ func navigationRegionDecls() []regionDecl {
 			id: "core/navigation.sidebar-header", domain: "navigation", countRule: CountRuleOverflow,
 			entries: []entryDecl{
 				webEntry("core/navigation.search-chats", pinned).webVariant("icon"),
+				hostedEntry("core/navigation.quick-palette", hidden).
+					recAt("harmony:compact", hidden, "harmony").
+					recAt("harmony:regular", hidden, "harmony").
+					hostPreAdoption("harmony", pinned),
 				webEntry("core/navigation.open-split", pinned).webVariant("icon"),
-				webEntry("core/navigation.theme", pinned).webVariant("icon"),
+				webEntry("core/navigation.theme", pinned).webBoth(more).webVariant("icon"),
 				webEntry("core/navigation.fullscreen", hidden).webVariant("icon"),
 			},
 		},
@@ -75,7 +79,7 @@ func navigationRegionDecls() []regionDecl {
 			entries: []entryDecl{
 				webEntry("core/navigation.conversation-display", pinned),
 				webEntry("core/navigation.conversation-create", pinned),
-				webEntry("core/navigation.conversation-status-counts", pinned),
+				webEntry("core/navigation.conversation-status-counts", pinned).webBoth(hidden),
 				webEntry("core/navigation.conversation-hover-card", pinned),
 				webEntry("core/navigation.conversation-view-all", pinned),
 				webEntry("core/navigation.conversation-pinned-section", pinned),
@@ -86,11 +90,10 @@ func navigationRegionDecls() []regionDecl {
 				webEntry("core/navigation.conversation-direction-details", pinned),
 				webEntry("core/navigation.conversation-row-todo-tag", pinned),
 				webEntry("core/navigation.conversation-row-machine", hidden),
-				webEntry("core/navigation.conversation-row-origin", pinned),
+				webEntry("core/navigation.conversation-row-origin", pinned).webBoth(hidden),
 				webEntry("core/navigation.conversation-row-timestamp", pinned),
 				webEntry("core/navigation.conversation-row-secondary-hints", pinned),
-				hostedEntry("core/navigation.conversation-row-direction-badge", hidden, "web", "android", "harmony", "ios", "macos").
-					recAtBoth("web", pinned),
+				hostedEntry("core/navigation.conversation-row-direction-badge", hidden, "web", "android", "harmony", "ios", "macos"),
 				webEntry("core/navigation.conversation-create-direction", hidden),
 			},
 		},
@@ -109,7 +112,7 @@ func navigationRegionDecls() []regionDecl {
 			entries: []entryDecl{
 				webEntry("core/navigation.hover-preview", pinned),
 				webEntry("core/navigation.hover-chips", pinned),
-				webEntry("core/navigation.hover-activity", pinned),
+				webEntry("core/navigation.hover-activity", pinned).webBoth(hidden),
 				webEntry("core/navigation.hover-machine", pinned),
 				webEntry("core/navigation.hover-workspace", pinned),
 				webEntry("core/navigation.hover-branch", pinned),
@@ -119,6 +122,18 @@ func navigationRegionDecls() []regionDecl {
 		},
 		{
 			id: "core/navigation.sidebar-conversation-menu", domain: "navigation", countRule: CountRuleOverflow,
+			webOrder: []assistantwire.UIPlacementID{
+				"core/navigation.conversation-mark-read",
+				"core/navigation.conversation-rename",
+				"core/navigation.conversation-group",
+				"core/navigation.conversation-move-direction",
+				"core/navigation.conversation-compact",
+				"core/navigation.conversation-clear",
+				"core/navigation.conversation-new-main",
+				"core/navigation.conversation-copy-id",
+				"core/navigation.conversation-archive",
+				"core/navigation.conversation-delete",
+			},
 			entries: []entryDecl{
 				webEntry("core/navigation.conversation-group", more),
 				webEntry("core/navigation.conversation-mark-read", more),
@@ -141,10 +156,10 @@ func navigationRegionDecls() []regionDecl {
 			entries: []entryDecl{
 				webEntry("core/navigation.sidebar-agents-section", pinned),
 				webEntry("core/navigation.sidebar-agents-counts", pinned),
-				webEntry("core/navigation.sidebar-agents-pinned-chip", pinned),
+				webEntry("core/navigation.sidebar-agents-pinned-chip", pinned).webBoth(hidden),
 				webEntry("core/navigation.sidebar-agents-display", pinned),
 				webEntry("core/navigation.sidebar-agents-add", pinned),
-				webEntry("core/navigation.sidebar-history", pinned),
+				webEntry("core/navigation.sidebar-history", pinned).webBoth(hidden),
 				webEntry("core/navigation.sidebar-terminal", pinned),
 				webEntry("core/navigation.sidebar-agents-archives", hidden).webPreAdoptionMount(pinned),
 				webEntry("core/navigation.sidebar-agents-mark-all-seen", hidden).webPreAdoptionMount(pinned),

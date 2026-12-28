@@ -88,12 +88,17 @@ type Source struct {
 	Machine map[string]string
 	// Dump, when set, is given every unit day this package makes (replays keep them beside their reports).
 	Dump func(ref, day string, lines []string)
+	// ProvenanceRules hot-reloads optional local session-provenance-rules.json from stateDir.
+	ProvenanceRules *entry.SessionProvenanceRulesLoader
 
 	mu         sync.Mutex
 	day        string // the day the pass reads (Begin)
 	switches   map[string]entry.SwitchSetting
 	cursors    map[string]string // committed (State.Cursors)
 	pending    map[string]string // advanced by this pass, committed at End
+	rewritten  map[string]bool   // agent cursors reset by a transcript rewrite this pass (by cursorKey)
+	rewriteGen map[string]uint64 // ItemsCache rewrite generation per rewritten agent cursor (by cursorKey)
+	emptyAgent map[string]bool   // agent unit refs ("agents/<m>/<id>") read completely with 0 lines this pass
 	status     map[string]*entry.SourceStatus
 	counted    map[string]bool // "<code>|<ref>@<day>": a unit counted once per pass
 	sessions   map[string]hubapi.Session
@@ -121,6 +126,9 @@ type Source struct {
 	private    map[string]bool // recordings marked private
 	srcOf      map[string]string
 	days       map[string]wire.KBDayResult
+
+	agentAliases map[string]bool // physical refs superseded by a logical root
+	itemOrigins  map[string]hubapi.ItemsOrigin
 }
 
 type sessionDiag struct {
@@ -212,25 +220,14 @@ func MergeSessionClass(prev, next store.SeenSession, meta SessionMergeMeta) (sto
 		prev.SessionClass != entry.SessionDispatchedTask &&
 		prev.SessionClass != entry.SessionScheduled
 
-	if meta.FromStart && firstOrigin != "" {
-		// Full read from item seq 0: allow empty firstRelay to clear a stale
-		// historical relay tag (except on a protected non-automated correction
-		// that must not be re-tainted by automated signals).
-		if !prevProtectedHuman || meta.ExplicitOverride {
-			merged.FirstMsgOrigin = firstOrigin
-			merged.FirstMsgRelay = firstRelay
-		}
-	} else {
-		if firstOrigin != "" && merged.FirstMsgOrigin == "" && (!prevProtectedHuman || meta.ExplicitOverride || !strings.EqualFold(firstOrigin, "notice")) {
-			merged.FirstMsgOrigin = firstOrigin
-		}
-		if firstRelay != "" && merged.FirstMsgRelay == "" && (!prevProtectedHuman || meta.ExplicitOverride || (!strings.EqualFold(firstRelay, "persona_strong") && !strings.EqualFold(firstRelay, "persona"))) {
-			merged.FirstMsgRelay = firstRelay
-		}
-	}
-
 	// Correction exit 1: explicit user/supervisor override always wins.
 	if meta.ExplicitOverride {
+		if firstOrigin != "" {
+			merged.FirstMsgOrigin = firstOrigin
+		}
+		if firstRelay != "" || (meta.FromStart && firstOrigin != "") {
+			merged.FirstMsgRelay = firstRelay
+		}
 		reason := NormalizeExplicitOverrideReason(meta.ExplicitReason)
 		merged.SessionClass = next.SessionClass
 		merged.SessionClassReason = reason
@@ -311,45 +308,38 @@ func MergeSessionClass(prev, next store.SeenSession, meta SessionMergeMeta) (sto
 	// corrected session must not be reverted by a subsequent non-override sync
 	// carrying ByPersona=true or re-derived automated classifications.
 	if prevProtected {
+		if !prevProtectedHuman {
+			merged.FirstMsgOrigin = entry.StrongerFirstMsgOrigin(prev.FirstMsgOrigin, firstOrigin)
+			merged.FirstMsgRelay = entry.StrongerFirstMsgRelay(prev.FirstMsgRelay, firstRelay)
+		}
 		merged.ByPersona = prev.ByPersona
 		merged.SessionClass = prev.SessionClass
 		merged.SessionClassReason = prev.SessionClassReason
-		if prevProtectedHuman {
-			merged.FirstMsgOrigin = prev.FirstMsgOrigin
-			merged.FirstMsgRelay = prev.FirstMsgRelay
-		}
 		return merged, nil
 	}
 
-	// Normal sticky merge.
+	// Normal monotonic merge by evidence strength (independent of read order or rewrite).
+	merged.FirstMsgOrigin = entry.StrongerFirstMsgOrigin(prev.FirstMsgOrigin, firstOrigin)
+	merged.FirstMsgRelay = entry.StrongerFirstMsgRelay(prev.FirstMsgRelay, firstRelay)
 	merged.ByPersona = prev.ByPersona || next.ByPersona
-	prevStrong := prev.SessionClass.Valid() && IsStrongSessionReason(prev.SessionClassReason)
-	nextStrong := next.SessionClass.Valid() && IsStrongSessionReason(next.SessionClassReason)
-	nextWeak := IsWeakSessionReason(next.SessionClassReason)
+	if IsWeakSessionReason(next.SessionClassReason) {
+		// Weak signals never stick and never overwrite an existing class or revocation marker.
+		return merged, nil
+	}
 
+	prevRank, nextRank := entry.SessionClassStrength(prev.SessionClass), entry.SessionClassStrength(next.SessionClass)
 	switch {
-	case nextWeak:
-		// Weak signals never stick and never overwrite an existing class.
-		if !prev.SessionClass.Valid() {
-			merged.SessionClass = ""
-			merged.SessionClassReason = ""
-		}
-	case prevStrong && !nextStrong:
-		// Strong sticky prev is never overwritten by non-strong next.
-	case nextStrong:
-		if prevStrong && prev.SessionClass == entry.SessionScheduled && next.SessionClass != entry.SessionScheduled {
-			// Keep strong scheduled class over a secondary dispatched tag.
-		} else {
-			merged.SessionClass = next.SessionClass
-			merged.SessionClassReason = next.SessionClassReason
-		}
-	case next.SessionClass.Valid():
-		// Non-strong class (direct_human / coding_agent / meta_dev): adopt when
-		// reading from the start of the session or when prev had no valid class.
-		if meta.FromStart || !prev.SessionClass.Valid() {
-			merged.SessionClass = next.SessionClass
-			merged.SessionClassReason = next.SessionClassReason
-		}
+	case nextRank > prevRank:
+		merged.SessionClass = next.SessionClass
+		merged.SessionClassReason = next.SessionClassReason
+	case nextRank == prevRank && nextRank == 1 && meta.FromStart && (next.SessionClass != prev.SessionClass || strings.TrimSpace(next.SessionClassReason) != ""):
+		// Same-tier swap between direct_human and coding_agent only on full read from start.
+		merged.SessionClass = next.SessionClass
+		merged.SessionClassReason = next.SessionClassReason
+	case nextRank == prevRank && nextRank >= 2 && strings.TrimSpace(prev.SessionClassReason) == "" && strings.TrimSpace(next.SessionClassReason) != "":
+		merged.SessionClassReason = next.SessionClassReason
+	case prevRank == 0 && strings.TrimSpace(next.SessionClassReason) != "":
+		merged.SessionClassReason = next.SessionClassReason
 	}
 	return merged, nil
 }
@@ -375,12 +365,96 @@ func (s *Source) CloneForFast() *Source {
 	cp := With(s.Source, s.Hub, s.Loc)
 	cp.Logf = s.Logf
 	cp.Machine = maps.Clone(s.Machine)
+	cp.ProvenanceRules = s.ProvenanceRules
 	cp.items, cp.reader = s.items, ReadFast
 	return cp
 }
 
 // SessionItems is the cache the sessions' items are read through, for the signals to share what the pass read.
 func (s *Source) SessionItems() *ItemsCache { return s.items }
+
+// UnitRewritten reports whether an agent unit ("agents/<machine>/<session>") had its transcript rewritten this pass.
+func (s *Source) UnitRewritten(ref string) bool {
+	id, ok := strings.CutPrefix(ref, KindAgents+"/")
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rewritten[cursorKey(id)]
+}
+
+// RewrittenAgentRefs returns the agent unit refs ("agents/<machine>/<session>") whose transcript was rewritten this pass.
+func (s *Source) RewrittenAgentRefs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.rewritten) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.rewritten))
+	for k := range s.rewritten {
+		if id, ok := strings.CutPrefix(k, entry.SrcAgent+"/"); ok {
+			out = append(out, KindAgents+"/"+id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// UnitTruncated reports whether an agent unit ("agents/<machine>/<session>") was read with a truncated page this pass.
+func (s *Source) UnitTruncated(ref string) bool {
+	id, ok := strings.CutPrefix(ref, KindAgents+"/")
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.diag[id].truncated
+}
+
+// EmptyAgentRefs returns the agent unit refs ("agents/<machine>/<session>") read completely (not truncated)
+// with zero lines for this pass's day.
+func (s *Source) EmptyAgentRefs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.emptyAgent) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.emptyAgent))
+	for ref := range s.emptyAgent {
+		out = append(out, ref)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// CommitRewrites notifies the shared ItemsCache that this pass durably committed its post-rewrite
+// positions. When refs is nil, every rewritten agent unit from this pass is committed; otherwise only
+// the refs present in refs (each "agents/<machine>/<session>") are committed.
+func (s *Source) CommitRewrites(refs map[string]bool) {
+	if s == nil || s.items == nil {
+		return
+	}
+	s.mu.Lock()
+	gens := maps.Clone(s.rewriteGen)
+	reader := s.reader
+	s.mu.Unlock()
+	for k, gen := range gens {
+		if gen == 0 {
+			continue
+		}
+		id, ok := strings.CutPrefix(k, entry.SrcAgent+"/")
+		if !ok {
+			continue
+		}
+		if refs != nil && !refs[KindAgents+"/"+id] {
+			continue
+		}
+		if machine, session, ok := strings.Cut(id, "/"); ok {
+			s.items.CommitRewrite(reader, machine, session, gen, "")
+		}
+	}
+}
 
 // LogItemReads logs how much was read of the agent sessions' items since the last call.
 func (s *Source) LogItemReads(day string) {
@@ -393,6 +467,9 @@ func (s *Source) LogItemReads(day string) {
 
 func (s *Source) reset() {
 	s.pending = map[string]string{}
+	s.rewritten = map[string]bool{}
+	s.rewriteGen = map[string]uint64{}
+	s.emptyAgent = map[string]bool{}
 	s.counted = map[string]bool{}
 	s.sessions = map[string]hubapi.Session{}
 	s.seen = map[string]store.SeenSession{}
@@ -400,6 +477,8 @@ func (s *Source) reset() {
 	s.first = map[string]string{}
 	s.diag = map[string]sessionDiag{}
 	s.fromHist = map[string]bool{}
+	s.agentAliases = map[string]bool{}
+	s.itemOrigins = map[string]hubapi.ItemsOrigin{}
 	s.hist = nil
 	s.folds = map[string]*ItemsView{}
 	s.cards = map[string][]hubapi.Interaction{}
@@ -511,8 +590,17 @@ func (s *Source) End(st *store.State, day string, units int) {
 		st.Cursors = map[string]string{}
 	}
 	for k, v := range s.pending {
-		if later(v, st.Cursors[k]) {
+		if s.rewritten[k] || later(v, st.Cursors[k]) {
 			st.Cursors[k] = v
+		}
+	}
+	if s.items != nil && len(s.rewriteGen) > 0 {
+		for k, gen := range s.rewriteGen {
+			if id, ok := strings.CutPrefix(k, entry.SrcAgent+"/"); ok {
+				if machine, session, ok := strings.Cut(id, "/"); ok {
+					s.items.CommitRewrite(s.reader, machine, session, gen, st.Cursors[k])
+				}
+			}
 		}
 	}
 	if len(s.listed) > 0 && st.SeenSessions == nil {
@@ -610,6 +698,9 @@ func (s *Source) End(st *store.State, day string, units int) {
 		s.cursors[k] = v
 	}
 	s.pending = map[string]string{}
+	s.rewritten = map[string]bool{}
+	s.rewriteGen = map[string]uint64{}
+	s.emptyAgent = map[string]bool{}
 }
 
 // baseRows are the sources card's rows that are always there (S8 has a row per connected source as it is read).
@@ -721,6 +812,19 @@ func (s *Source) bounds(day string) (time.Time, time.Time, error) {
 // PerRPCBoundedRecent marks Source as bounding each source/RPC individually via kbsrc.ReadHooks.
 func (*Source) PerRPCBoundedRecent() {}
 
+// PerPageBoundedList marks Source as forwarding per-page bounded List calls.
+func (*Source) PerPageBoundedList() {}
+
+// PerPageBoundedDay marks Source as forwarding per-page bounded Day calls.
+func (*Source) PerPageBoundedDay() {}
+
+// ClearProbeCache releases any in-memory conversation probe cache held by the wrapped source.
+func (s *Source) ClearProbeCache() {
+	if c, ok := s.Source.(interface{ ClearProbeCache() }); ok {
+		c.ClearProbeCache()
+	}
+}
+
 // Recent adds, to what the knowledge base and the conversations list, the units of this package active in
 // [since, until): agent sessions, the day's cards, to-dos, and "about me" and memory files new or changed since
 // last read. Recordings follow K11 and their private mark. Nothing here fails the day.
@@ -794,8 +898,8 @@ func (s *Source) RecentForKinds(ctx context.Context, since, until time.Time, kin
 			return out, err
 		}
 		t0 := time.Now()
-		es, _ := kbsrc.RunRPC(ctx, opt.kind, false, func(c context.Context) ([]wire.KBEntry, error) { return opt.fn(c), c.Err() })
-		kbsrc.Logf(ctx, "source=%s count=%d elapsed=%.2fs", opt.kind, len(es), time.Since(t0).Seconds())
+		es, pages, _ := kbsrc.RunSource(ctx, opt.kind, false, func(c context.Context) ([]wire.KBEntry, error) { return opt.fn(c), c.Err() })
+		kbsrc.Logf(ctx, "source=%s count=%d pages=%d elapsed=%.2fs", opt.kind, len(es), pages, time.Since(t0).Seconds())
 		if err := kbsrc.CheckYield(ctx); err != nil {
 			return out, err
 		}
@@ -1072,12 +1176,15 @@ func workspaceShortName(project string) string {
 func (s *Source) Day(ctx context.Context, chat, day string) (wire.KBDayResult, error) {
 	kind, id, _ := strings.Cut(chat, "/")
 	if !DayKind(kind) {
-		r, err := s.Source.Day(ctx, chat, day)
+		r, err := kbsrc.DayCall(ctx, s.Source, chat, day)
 		if err == nil {
 			s.countDay(chat, day, r)
 			s.recordSent(chat, day, r)
 		}
 		return r, err
+	}
+	if kind == KindAgents && s.agentAlias(ctx, id) {
+		return wire.KBDayResult{}, kbsrc.ErrNotFound
 	}
 	s.mu.Lock()
 	r, ok := s.days[chat+"@"+day]

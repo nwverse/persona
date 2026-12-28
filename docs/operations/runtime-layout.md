@@ -53,7 +53,7 @@ older version can still use.
 | `plugins/` | [Extension Manager](../../server/internal/extmgr/extension_compat.go) | Yes | Yes | Former extension location. The Manager may migrate it or keep a compatibility link here. |
 | `skills/` | [Assistant skills](../../server/internal/assistantskills/embed.go) | Yes | Yes | User skills loaded into Assistant workspaces and referenced by their links. |
 | `plugin-skills/` | [Assistant skills](../../server/internal/assistantskills/plugins.go) | Yes | Yes | Deployed extension skills used by the Assistant at this version. |
-| `data/` | [Manager knowledge base](../../server/internal/managerconf/files.go) | Yes | Yes | The default knowledge base, including history and attachments referenced by the Manager. |
+| `data/` | [Manager knowledge base](../../server/internal/managerconf/files.go) | Yes | Yes | The default knowledge base, including history, attachments and committed source event receipts referenced by the Manager. |
 | `uploads/` | [Node upload service](../../server/internal/node/upload.go) | Yes | Yes | Persisted conversation and task files referenced by Hub or Manager state. |
 
 ## Exclusions within collected trees
@@ -111,6 +111,10 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | `outbound_compose.jsonl*` | [Manager outbound composer](../../server/internal/assistant/outboundcomposeadapt/telemetry.go) | No | No | Bounded rotating anonymous telemetry log (`outbound_compose.jsonl` and `.1`, up to 20 MiB each) is transient operational diagnostics. |
 | `outbound_doc_writes.jsonl*` | [Manager outbound doc write ledger](../../server/internal/assistant/outboundcomposeadapt/doc_ledger.go) | No | No | Bounded rotating anonymous local doc write ledger (`outbound_doc_writes.jsonl` and `.1`, up to 10 MiB each) is transient operational diagnostics for zero-RPC staleness checks. |
 
+The registered knowledge root (`data/` or the configured `kb_dir`) includes `.source-event-receipts/` in its
+version-coupled backup. These Manager-owned commit receipts are needed to reconcile the Postgres event stream after
+recovery, so the nested directory is covered by the existing knowledge-root inclusion.
+
 ## Runtime paths excluded by default
 
 These paths have their own lifecycle, can be rebuilt, or hold staging or past recovery points. The Node handles
@@ -133,7 +137,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `cache/` | [Hub, Manager, and Node](../../server/internal/identity/paths.go) | No | No | Derived images, media, downloads, package caches, and Hub What's New highlights can be fetched or rebuilt. |
 | `logs/` | [Local services](../../server/internal/node/machineops/probe/storage.go) | No | No | Local service diagnostics have their own lifecycle. |
 | `.heavy-disk-pressure.json*` | [Manager host pressure sampler](../../server/internal/extension/hostpressure/snapshot.go) | No | No | The live host pressure snapshot (`tier`, `reasons`, `retry_after_ms`, `sampled_at`, `sampled_at_unix`), replaced atomically about once a second while the built-in Manager runs, and its temporary files. Host jobs read it without credentials; an old timestamp means no signal ([extensions.md](../extensions/extensions.md#host-pressure-hostpressure)). `PERSONA_HEAVY_DISK_PRESSURE` moves it (an absolute path) or switches it off (`off`). |
-| `run/` | [Hub edge and local services](../../server/internal/hub/hub_edge.go) | No | No | Runtime sockets and live process coordination, including the atomic runner-root record and its temporary staging files. The record preserves a private runner directory across restarts; it is not portable backup state. |
+| `run/` | [Hub edge and local services](../../server/internal/hub/hub_edge.go) | No | No | Runtime sockets and live process coordination, including the atomic runner-root record, its temporary staging files and the transient `slot-active`, `slot-offer`, per-publication `slot-offer-*` proofs and `slot-release` process identities. The record preserves a private runner directory across restarts; it is not portable backup state. |
 | `update/` | [Hub updater](../../server/internal/update/install.go) | Yes | No | Hub updater staging, journals, and earlier development snapshots. This exclusion also covers the [Web development helper](../../server/internal/update/webdev.py)'s disposable `update/development/repo-cache.git/` and `update/development/repo-cache.lock`. Neither is needed for rollback. |
 | `controlled-upgrade/` | [Controlled upgrades](../../server/internal/upgrade/install_state.go) | Yes | No | The installation's live commit fence and private recovery checklist. These survive rollback in place. |
 | `controlled-upgrade/backups/` | [Controlled upgrades](../../server/internal/upgrade/cutover.go) | Yes | No | Three private cutover snapshots with selected database dumps, matching executables, configuration, keys, and the local restore manifest. They survive rollback in place. |

@@ -39,6 +39,7 @@ const (
 	PinnedSkillSummaryBytesKey     = "assistant.pinned_skill_summary_bytes"
 	PinnedSkillSummaryItemBytesKey = "assistant.pinned_skill_summary_item_bytes"
 	AgentBackgroundSearchKey       = "assistant.agent_background_search"
+	AgentMemorySearchKey           = "assistant.agent_memory_search"
 	// CrossSpaceBorrowKey lets the main conversation read a private space (spaceborrow.Key). Its on or off value shows on
 	// the approval card, and under Autonomous the card still waits for the owner (autonomy's settings gate).
 	CrossSpaceBorrowKey = "assistant.cross_space_borrow_enabled"
@@ -77,6 +78,9 @@ const (
 	UrgentCallOncallTrustedSendersKey = "assistant.urgent_call.oncall.trusted_senders"
 	UrgentCallOncallTrustedChatsKey   = "assistant.urgent_call.oncall.trusted_chats"
 	UrgentCallAutoTighteningsKey      = "assistant.urgent_call.auto_tightenings"
+	// MemoryTurnDisplayKey controls whether per-turn automatically injected reference memories are shown above
+	// assistant replies in chat UIs (default true). Turning it off hides the capsule immediately without affecting recall.
+	MemoryTurnDisplayKey = "assistant.memory_turn_display"
 )
 
 // promptSlimTierNote ends the catalog entry of each off-by-default prompt-slimming switch (autonomy.PromptSlimSetting).
@@ -180,6 +184,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		PinnedSkillSummaryBytesKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: PinnedSkillSummaryBytesKey}, i18n.En),
 		PinnedSkillSummaryItemBytesKey:    LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: PinnedSkillSummaryItemBytesKey}, i18n.En),
 		AgentBackgroundSearchKey:          LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentBackgroundSearchKey}, i18n.En),
+		AgentMemorySearchKey:              LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentMemorySearchKey}, i18n.En),
 		UrgentCallOncallEnabledKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallEnabledKey}, i18n.En),
 		UrgentCallOncallP0BreakQuietKey:   LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallP0BreakQuietKey}, i18n.En),
 		UrgentCallOncallPushWindowKey:     LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallPushWindowKey}, i18n.En),
@@ -209,12 +214,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		OutboundUserConfirmKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_outbound_user_confirm"),
-			About: "on (the default): under autonomous orchestration, every message a gated command sends as the owner waits for " +
-				"the owner's card. off: a command that is exactly one send or reply and whose whole text the card could show " +
-				"goes through the same autonomous checks as other command cards and leaves the same audit entry. Scripts, " +
-				"several calls in one command, text past the preview limit, mentions of everyone, comments, mail, reactions and " +
-				"every other outward write keep their card, and so does message_send as the owner. Only the owner can change this " +
-				"key: even in autonomous mode persona_settings asks for the owner's card",
+			About: "on (the default): under autonomous orchestration, every message sent as the owner (via gated commands or " +
+				"message_send) waits for the owner's card. off: a gated command that is exactly one send or reply whose whole " +
+				"text the card could show, or a message_send resolving to a unique enabled personal (user) sender, goes through " +
+				"the same autonomous checks and leaves the same audit and sent-as-user entries. Scripts, several calls in one " +
+				"command, text past the preview limit, mentions of everyone, bot_invite, ambiguous senders, comments, mail, " +
+				"reactions, privacy-reviewed sends, and every other outward write keep their card (and every message asks while " +
+				"assistant.approval_inline_preview is off). Only the owner can change this key: even in autonomous mode " +
+				"persona_settings asks for the owner's card",
 			Value: "true or false (default true)",
 		},
 		"assistant.outbound_voice_gate": {
@@ -924,6 +931,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"are only a source and are never written. Applies from the next idle check.",
 			Value: "true or false",
 		},
+		MemoryTurnDisplayKey: {
+			Title: "Show injected memories in chat",
+			About: "off (the default): hide the memory capsule in chat without changing memory recall. " +
+				"on: when a turn in the main or a direction conversation automatically injects reference memories, " +
+				"show a compact, collapsed capsule above the reply so you can expand and inspect the sanitized summaries and their sources. " +
+				"Takes effect immediately",
+			Value: "true or false (default false)",
+		},
 		"assistant.done_close_minutes": {
 			Title: "Stop completed Agents after",
 			About: "How many quiet minutes a done or idle Agent with explicit completed work evidence may wait before " +
@@ -1251,7 +1266,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"model_profiles.bindings": {
 			Title: "Model profile purpose and launcher bindings",
 			About: "one model profile's purpose bindings and managed-launcher model fields; set atomically patches the named profile at the revision read for its approval card, without applying current settings or changing tiers",
-			Value: `{"profile": id from model_profiles_list, "purposes": {purpose id (assistant, agent.new, kb, inbox.triage, agent.delegate, translate): {provider, model, effort, permission_mode} | null}, "launchers": {launcher name: {model field: string | null}}}; a purpose object replaces that whole binding, null or {} inherits on the next switch; omitted launcher fields stay unchanged, null or "" clears to the launcher default on the next switch (model cannot be cleared)`,
+			Value: `{"profile": id from model_profiles_list, "purposes": {purpose id (assistant, agent.new, kb, inbox.triage, agent.delegate, translate): {provider, model, effort, permission_mode} | null}, "launchers": {launcher name: {model field: string | null} | null}}; a purpose object replaces that whole binding, null or {} inherits on the next switch; a null launcher entry removes its saved override even for a deleted launcher; omitted fields stay unchanged, a field set to null or "" clears to the launcher default on the next switch (model cannot be cleared)`,
 		},
 		"model_profiles.tiers": {
 			Title: "Collaboration roles",
@@ -1284,6 +1299,10 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"only a positive value limits one direction. launcher_groups (none by default) caps " +
 				"running tasks across launchers that share one budget, on every computer: each {name, launchers (exact launcher names), " +
 				"cap}, a launcher in one group at most; a task held by a full group stays queued until it has room. " +
+				"slow_candidate_backoff (off by default) configures optional per-(task, machine) short cooldown and bounded read-only probe failover during automatic placement fallback: " +
+				"{enabled (default false), probe_timeout_ms (0 uses 2500, max 8000), cooldown_seconds (0 uses 45, max 600), max_candidates (0 uses 32, max 32)}; unknown fields inside slow_candidate_backoff are rejected. " +
+				"adaptive_placement (off by default) configures optional resource-driven adaptive workload matching across arbitrary heterogeneous clusters: " +
+				"{enabled (default false), heavy_min_total_bytes (0 disables fixed total RAM floor), heavy_preferred_total_bytes (0 derives large-memory tier relatively from eligible fleet, must be >= heavy_min_total_bytes when both set), heavy_min_headroom_bytes (0 scales proportional safety headroom from host physical RAM)}; unknown fields inside adaptive_placement are rejected. " +
 				"Get first and send the whole object",
 			Value: "the full AdmissionSettings JSON object from get; a nil pointer keeps the code default, direction_cap and min_free_disk_bytes accept 0 (disabled / per-computer opt-out) or a positive value, every other set line and time-window line must be positive",
 		},
@@ -1526,6 +1545,7 @@ var CardTitleKeys = map[string]string{
 	PinnedSkillSummaryBytesKey:                      "title_pinned_skill_summary_bytes",
 	PinnedSkillSummaryItemBytesKey:                  "title_pinned_skill_summary_item_bytes",
 	AgentBackgroundSearchKey:                        "title_agent_background_search",
+	AgentMemorySearchKey:                            "title_agent_memory_search",
 	"modules":                                       "title_modules",
 	"assistant.standing_authorizations":             "title_standing_authorizations",
 	"assistant.notes":                               "title_notes",
@@ -1603,6 +1623,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.handoff_requires_structure":          "title_handoff_requires_structure",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.memory_dreaming_leaders":             "title_memory_dreaming_leaders",
+	MemoryTurnDisplayKey:                            "title_memory_turn_display",
 	OutboundUserConfirmKey:                          "title_outbound_user_confirm",
 	HideDispatchedAgentsKey:                         "title_hide_dispatched_agents",
 	"assistant.outbound_voice_gate":                 "title_outbound_voice_gate",
@@ -1701,9 +1722,10 @@ func LocalizeAgentKnowledgeSetting(entry assistantwire.Setting, lang i18n.Lang) 
 		entry.About = i18n.T(lang, prefix+"about_"+suffix)
 		entry.Value = i18n.T(lang, prefix+"value_"+suffix)
 		return entry
-	case AgentBackgroundSearchKey:
-		entry.Title = i18n.T(lang, prefix+"title_agent_background_search")
-		entry.About = i18n.T(lang, prefix+"about_agent_background_search")
+	case AgentBackgroundSearchKey, AgentMemorySearchKey:
+		suffix := strings.TrimPrefix(entry.Key, "assistant.")
+		entry.Title = i18n.T(lang, prefix+"title_"+suffix)
+		entry.About = i18n.T(lang, prefix+"about_"+suffix)
 	case UrgentCallOncallEnabledKey, UrgentCallOncallP0BreakQuietKey, UrgentCallOncallPushWindowKey,
 		UrgentCallOncallMinSeverityKey, UrgentCallOncallTrustedSendersKey, UrgentCallOncallTrustedChatsKey,
 		UrgentCallAutoTighteningsKey:

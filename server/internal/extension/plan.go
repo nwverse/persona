@@ -177,6 +177,12 @@ func (r *Registry) AutoUpgradePlan(ctx context.Context, id, previewID, digest st
 	return r.applyPlan(ctx, id, previewID, digest, refs, actor, true, true)
 }
 
+// AutoAdoptPlan installs official package previewID over the row its built-in left behind on a build without it, with
+// nobody asked. adoptDormant refuses it for a row that is off or missing, or a package that asks for more.
+func (r *Registry) AutoAdoptPlan(ctx context.Context, previewID, digest, actor string) (*Extension, error) {
+	return r.applyPlan(ctx, "", previewID, digest, nil, actor, true, true)
+}
+
 func (r *Registry) applyPlan(ctx context.Context, id, previewID, digest string, refs []PreviewRef, actor string, complete, autoHandoff bool) (*Extension, error) {
 	tooled, err := r.planTools(ctx, id, previewID, digest, refs, complete, autoHandoff)
 	if err != nil {
@@ -496,7 +502,15 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		if pv == main {
 			requested = digest
 		}
-		row := Record{ID: m.ID, Source: SourceInstalled, Origin: pv.source.String(), Version: m.Version, Granted: m.Permissions, GrantedDigest: pv.Digest, Enabled: true, Config: json.RawMessage(`{}`), InstalledAt: r.now(), UpdatedAt: r.now()}
+		initialEnabled := true
+		if old == nil && !pv.Upgrade && r.InitialInstallEnabled != nil {
+			enabled, err := r.InitialInstallEnabled(ctx, m.ID)
+			if err != nil {
+				return nil, err
+			}
+			initialEnabled = enabled
+		}
+		row := Record{ID: m.ID, Source: SourceInstalled, Origin: pv.source.String(), Version: m.Version, Granted: m.Permissions, GrantedDigest: pv.Digest, Enabled: initialEnabled, Config: json.RawMessage(`{}`), InstalledAt: r.now(), UpdatedAt: r.now()}
 		if pv.Upgrade {
 			if old != nil && (pv.builtinHandoff || old.Record.BuiltinPredecessor) {
 				if autoHandoff && pv.builtinHandoff {
@@ -579,9 +593,11 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 			row.DisabledContributions = m.StartsOff(nil, nil)
 			row.NewInstallation = !r.yielding(old)
 			if held, ok := r.dormantFor(m.ID); ok { // a row Load set aside: adopted in place, or refused (dormant.go)
-				if err := r.adoptDormant(ctx, held, pv, m, requested, &row); err != nil {
+				if err := r.adoptDormant(ctx, held, pv, m, requested, &row, autoHandoff); err != nil {
 					return nil, err
 				}
+			} else if autoHandoff {
+				return nil, ErrIdentity // nothing to continue: a new installation is the owner's to make
 			}
 		}
 		// Overwrite on every install/upgrade, including a return to unsigned code.

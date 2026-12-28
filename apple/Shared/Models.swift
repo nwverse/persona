@@ -2727,9 +2727,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         ultracodeNote = (try? c.decodeIfPresent(String.self, forKey: .ultracodeNote)).flatMap { $0 }.flatMap { $0.isEmpty ? nil : $0 }
         ultracodePending = (try? c.decodeIfPresent(Bool.self, forKey: .ultracodePending)).flatMap { $0 } ?? false
         ultracodeLostAt = (try? c.decodeIfPresent(Date.self, forKey: .ultracodeLostAt)).flatMap { $0 }.flatMap { $0.isMeaningful ? $0 : nil }
-        let legacy = try decoder.container(keyedBy: HubNaming.Field.self)
-        startedByPersona = try c.decodeIfPresent(Bool.self, forKey: .startedByPersona)
-            ?? legacy.decodeIfPresent(Bool.self, forKey: HubNaming.Field(LegacyNames.startedByField)) ?? false
+        startedByPersona = try c.decodeIfPresent(Bool.self, forKey: .startedByPersona) ?? false
         assistant = try c.decodeIfPresent(Bool.self, forKey: .assistant) ?? false
         archived = try c.decodeIfPresent(Bool.self, forKey: .archived)
         archiveSource = try c.decodeIfPresent(AgentArchiveSource.self, forKey: .archiveSource)
@@ -4555,6 +4553,11 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var branchGroup: BranchGroup? = nil
     /// Present on `GET .../items/{iid}/full` when the requested item lives in an archived branch (`branch_ref`, #18238).
     var branchRef: BranchRef? = nil
+    /// Optional U7 transcript causal sequence (`causal_seq`): when present it replaces `seq` as the item's effective
+    /// causal sequence for chat timeline ordering; nil from older hubs.
+    var causalSeq: Int? = nil
+    /// Optional U7 transcript turn identity (`turn_id`) used by branch-rewind turn retirement; nil from older hubs.
+    var turnID: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model, botmux
@@ -4567,6 +4570,13 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
         case toolViews = "tool_views"
         case planSnapshot = "plan_snapshot"
         case beforeCompact = "before_compact", retiredSegment = "retired_segment", branchGroup = "branch_group", branchRef = "branch_ref"
+        case causalSeq = "causal_seq", turnID = "turn_id"
+    }
+
+    /// Effective U7 causal sequence of this transcript item: positive `causal_seq` when present, else positive `seq`, else 0.
+    var effectiveCausalSeq: Int {
+        if let causalSeq, causalSeq > 0 { return causalSeq }
+        return seq > 0 ? seq : 0
     }
 
     /// Claude Code took the message back unanswered (`withdrawn`); absent reads as false.
@@ -4664,9 +4674,39 @@ nonisolated enum InteractionKind: String, Codable, Sendable {
 nonisolated struct QuestionOption: Codable, Hashable, Sendable {
     var label: String
     var description: String?
+    /// Optional code / ASCII mockup / config preview attached to an individual option (`options[].preview`, aligned
+    /// with Web `lib/option-preview.ts`).
+    var preview: String?
     /// "defer" on a manager work card's put-off choices (#6753): picking one only clears the card on the hub and sends
     /// nothing to the Agent. Missing on every other option.
     var action: String?
+
+    /// Mirrors Web `lib/option-preview.ts` (`optionPreviewText`): strips only leading/trailing blank lines (preserving
+    /// first-line indentation) and removes a single enclosing Markdown fence (` ``` ` or `~~~`) only when the whole
+    /// preview is one fenced block whose body does not contain the same fence marker.
+    static func previewText(_ raw: String?) -> String? {
+        guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        var text = normalized
+        if let leading = text.range(of: #"^[ \t]*\n"#, options: .regularExpression) {
+            text.removeSubrange(leading)
+        }
+        if let trailing = text.range(of: #"\n[ \t]*$"#, options: .regularExpression) {
+            text.removeSubrange(trailing)
+        }
+        let fencePattern = #"^[ \t]*(`{3,}|~{3,})[^\n`]*\n([\s\S]*?)\n[ \t]*\1[ \t]*$"#
+        if let regex = try? NSRegularExpression(pattern: fencePattern),
+           let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let markerRange = Range(match.range(at: 1), in: text),
+           let bodyRange = Range(match.range(at: 2), in: text) {
+            let marker = String(text[markerRange])
+            let body = String(text[bodyRange])
+            if !body.contains(marker) {
+                return body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : body
+            }
+        }
+        return text
+    }
 
     /// "Take the longest one (Recommended)" → ("Take the longest one", true): the words to show and whether Claude recommends it.
     /// The answer sent back keeps the original label. Phone and watch draw 「推荐」 instead of the suffix.

@@ -522,7 +522,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	// start that cannot tell where its requests go gets nothing: Claude Code decides, as before #7371. A value the
 	// node inherited never reaches claude.
 	startEnv := []string{"PERSONA_ASSISTANT=1"}
-	if procOrigin == originInbox || visitor || (oneMemory(cwd) && n.assistantLark(context.Background()).AutoMemoryOff) {
+	if procOrigin == originInbox || visitor || n.localMemoryOff(context.Background(), cwd) {
 		startEnv = append(startEnv, "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1")
 	}
 	if toolSearch.env != "" {
@@ -658,7 +658,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	// Effort is deliberately unconfirmed here: --effort cannot express auto and
 	// launcher environment/policy can override a flag. syncAssistantModes must
 	// receive its ACK before the user's first input, just as for live changes.
-	p := &assistantProc{fixedEffort: fixedEffort, runner: runner, cacheProxy: cacheProxy, id: id, agent: "claude", launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), exitDone: make(chan struct{}), ready: make(chan struct{}),
+	p := &assistantProc{fixedEffort: fixedEffort, runner: runner, cacheProxy: cacheProxy, id: id, agent: "claude", launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), cleaned: make(chan struct{}), exitDone: make(chan struct{}), ready: make(chan struct{}),
 		stderrDone: make(chan struct{}), stdoutDone: nodekit.NewDoneOnce(), born: time.Now(), lastActive: time.Now(), mode: startMode, canBypass: startMode == proto.ModeBypass, model: processExecution, fingerprint: n.executionFingerprint(launcher, processExecution), procKey: procKey,
 		catalogDigest: catalog, noAskSkills: noAskSkills, noAsk: noAsk, personaMCPOnly: !legacyMCP, categories: categories, categoriesFile: categoriesFile, guest: guest, visitor: visitor, direct: compaction.direct, origin: procOrigin, compactIdleAt: compaction.idle(), declaredWindow: compaction.declared(),
 		writeLaunchPolicy: writePolicy,
@@ -743,8 +743,7 @@ func (n *Node) watchClaudeExit(p *assistantProc, cmd *exec.Cmd, cacheProxy assis
 	cleanupAdapter()
 	releaseGates()
 	nodeassistant.RemoveCategoriesFile(p.categoriesFile)
-	liveAssistants.Delete(p)
-	close(p.exited)
+	nodeassistant.ReportExit(p.exited, p.cleaned, p.runner.cleanupDone(), func() { liveAssistants.Delete(p) })
 	n.retireAuthority(true, p, false) // kept by a handover while its group was being swept
 	if wasSpare {
 		return
@@ -755,7 +754,7 @@ func (n *Node) watchClaudeExit(p *assistantProc, cmd *exec.Cmd, cacheProxy assis
 	}
 	o := p.ownerOr(owner)
 	o.recordAssistantExitError(id, p, waitErr)
-	o.emitDelta(id, "")
+	o.emitLive(p, "")
 	o.notifySessions()
 	p.mu.Lock()
 	pending := p.tui || p.round // a supervision round runs without the bridge that replays what waits
@@ -821,11 +820,6 @@ func (n *Node) awaitLocalLauncher(ctx context.Context, p *assistantProc, resume 
 
 // assistantStopWait bounds the wait for a stopped process to be reaped: stop gives a shell this long before SIGKILL.
 const assistantStopWait = 7 * time.Second
-
-// stderrLines are the last lines the process printed on stderr.
-func (p *assistantProc) stderrLines() []string {
-	return nodeassistant.StderrLines(w123StartProc{p})
-}
 
 // checkFirstTurn is the turn error of a local launcher's new conversation whose first turn, which ended well, left no
 // record in the chosen directory: its script sends Claude Code elsewhere, so Persona could neither show nor resume it.

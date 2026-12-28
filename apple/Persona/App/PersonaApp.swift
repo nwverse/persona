@@ -628,7 +628,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             AppModel.shared.withdrawResolved(ids, group: AppModel.shared.pushGroup(info)) { done(.newData) }
             return
         }
-        let wake = info["persona_wake"] ?? info[LegacyNames.wakeKey]
+        let wake = info["persona_wake"]
         guard wake != nil, AppModel.shared.isPaired, !AppModel.shared.isDemo else {
             completionHandler(.noData)
             return
@@ -836,8 +836,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                    NotificationActions.answerable(ixID, occurrence: ixCreatedAt, action: action, requiresReview: ixRequiresReview, among: pending) {
                     // A button on the notification: settle it in the background, the app stays where it is. A card its
                     // task's supervisor holds or one requiring in-app review is not settled from here: the tap opens its
-                    // session below, as a plain tap does.
-                    AppDelegate.resolveFromNotification(ixID, group: key?.group ?? ref?.group, resolution, occurrence: ixCreatedAt, action: action, loaded: pending, done: done)
+                    // session below, as a plain tap does. Only live-synced cards from this process skip revalidation;
+                    // disk-restored snapshot cards are re-fetched from the hub before Allow/ApprovePlan.
+                    AppDelegate.resolveFromNotification(
+                        ixID, group: key?.group ?? ref?.group, resolution, occurrence: ixCreatedAt,
+                        action: action, loaded: AppModel.shared.livePendingInteractions, done: done
+                    )
                     return
                 }
                 #if os(iOS)
@@ -850,11 +854,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     return
                 }
                 #endif
-                // A push that names its page (#19126): the module that claims it opens it; else, and from a hub that
-                // doesn't name one, the session the push names, as before.
+                // A push that names its page (#19126): the module that claims it opens it, else the app's own page
+                // (#44786); else, and from a hub that doesn't name one, the session the push names, as before.
                 if let pushedLink, ixID == nil, action != UNNotificationDismissActionIdentifier,
                    let origin = waterOrigin.group(AppModel.shared), origin == AppModel.shared.hub?.group,
-                   Modules.registry.handle(pushedLink) {
+                   AppModel.shared.openPushLink(pushedLink, modules: Modules.registry.handle) {
                     done()
                     return
                 }

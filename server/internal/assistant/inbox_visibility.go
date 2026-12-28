@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
@@ -128,7 +129,7 @@ func (s *Service) inboxVisibilityBatchAllowed(ctx context.Context, source string
 func inboxVisibilityWithMembersExcludedLocked(b *inboxBook, it *InboxItem, cfg *assistantwire.InboxVisibilityConfig) bool {
 	return inboxcontext.ExcludedWithMembers(it, nil, cfg,
 		func(cur *InboxItem) *InboxItem {
-			if stored := b.items[cur.ID]; stored != nil {
+			if stored := b.Held().Items()[cur.ID]; stored != nil {
 				return stored
 			}
 			return cur
@@ -137,7 +138,7 @@ func inboxVisibilityWithMembersExcludedLocked(b *inboxBook, it *InboxItem, cfg *
 		func(cur *InboxItem) []InboxMergeRef { return cur.MergedFrom },
 		func(cur *InboxItem) []InboxMergeRef { return cur.VisibilityContentRefs },
 		func(ref InboxMergeRef) (string, string) { return ref.ID, ref.Source },
-		func(id string) (*InboxItem, bool) { m := b.items[id]; return m, m != nil },
+		func(id string) (*InboxItem, bool) { m := b.Held().Items()[id]; return m, m != nil },
 		func(m, parent *InboxItem) bool { return m.MergedInto == parent.ID })
 }
 
@@ -163,15 +164,15 @@ func inboxVisGate(s *Service) inboxcontext.VisGate {
 	return inboxcontext.NewVisGate(s.inboxUp, loadCfg, s.inboxVisibilityProviders,
 		func(ctx context.Context, id string, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) (bool, error) {
 			b := &s.inbox
-			return inboxcontext.CheckStoredOrLiveItem(b.mu.Lock, b.mu.Unlock,
+			return inboxcontext.CheckStoredOrLiveItem(b.Hold, b.Release,
 				func() bool {
-					raw := b.items[id]
+					raw := b.Held().Items()[id]
 					return raw != nil && raw.MergedInto != "" && !inboxVisibilityAllowedLocked(b, raw, visCfg, allowed)
 				},
-				func() (InboxItem, bool) { return b.snapshotShownLocked(id) },
+				func() (InboxItem, bool) { return b.SnapshotShownLocked(id) },
 				func() (InboxItem, bool, error) { return s.storedInboxItem(ctx, id) },
 				func(it *InboxItem) bool { return inboxVisibilityAllowedLocked(b, it, visCfg, allowed) })
-		}, errInboxUnavailable, errNoInboxItem)
+		}, errInboxUnavailable, ledger.ErrNoItem)
 }
 
 func inboxItemUp(s *Service, w http.ResponseWriter, r *http.Request) bool {
@@ -184,7 +185,7 @@ func inboxVisibilityAllowedLocked(
 	if it == nil {
 		return false
 	}
-	if stored := b.items[it.ID]; stored != nil {
+	if stored := b.Held().Items()[it.ID]; stored != nil {
 		it = stored
 	}
 	if it.VisibilityExcluded || (providerAllowed != nil && !providerAllowed[it.Source]) {
@@ -199,19 +200,19 @@ func inboxVisibilityWithMembersAllowedLocked(
 	if !inboxVisibilityAllowedLocked(b, it, visCfg, providerAllowed) {
 		return false
 	}
-	if stored := b.items[it.ID]; stored != nil {
+	if stored := b.Held().Items()[it.ID]; stored != nil {
 		it = stored
 	}
 	return inboxcontext.MembersVisible(providerAllowed, it.MergedFrom, it.VisibilityContentRefs,
 		func(ref InboxMergeRef) (string, string) { return ref.ID, ref.Source },
 		func(id string) bool {
-			m := b.items[id]
+			m := b.Held().Items()[id]
 			return m == nil || inboxVisibilityAllowedLocked(b, m, visCfg, providerAllowed)
 		})
 }
 
 func inboxVisibleOnlyLocked(b *inboxBook, ctx context.Context) map[string]bool {
-	return inboxcontext.VisibleIDSet(ctx, b.items, func(it *InboxItem, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
+	return inboxcontext.VisibleIDSet(ctx, b.Held().Items(), func(it *InboxItem, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
 		return inboxVisibilityAllowedLocked(b, it, visCfg, allowed)
 	})
 }
@@ -236,32 +237,38 @@ func (b *inboxBook) visibleGroupChatsLocked(visCfg *assistantwire.InboxVisibilit
 	if visCfg == nil || !visCfg.DirectChats {
 		return nil
 	}
-	return inboxcontext.VisibleGroupChats(b.items, inboxChatTagOf, func(it *InboxItem) bool { return inboxVisibilityMatch(it, visCfg) })
+	return inboxcontext.VisibleGroupChats(b.Held().Items(), inboxChatTagOf, func(it *InboxItem) bool { return inboxVisibilityMatch(it, visCfg) })
 }
+
+// inboxHold is the ledger's hold as a sync.Locker, for the rule lists.
+type inboxHold struct{ b *inboxBook }
+
+func (h inboxHold) Lock()   { h.b.Hold() }
+func (h inboxHold) Unlock() { h.b.Release() }
 
 func inboxRuleVisibleLocked(b *inboxBook, source, tag, value string, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
 	return inboxcontext.ExtensionRuleVisible(source, tag, value, visCfg, allowed, b.visibleGroupChatsLocked(visCfg))
 }
 
 func inboxExtRuleAllowsLocked(b *inboxBook, it *InboxItem) bool {
-	return b.extRuleVis.Allows(func(cfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
+	return b.Held().RuleVisibility().Allows(func(cfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
 		return inboxVisibilityWithMembersAllowedLocked(b, it, cfg, allowed)
 	})
 }
 
 func syncExtRuleVis(ctx context.Context, s *Service) {
 	b := &s.inbox
-	b.mu.Lock()
-	hasExt := slices.ContainsFunc(b.mutes, func(m InboxMute) bool { return m.CreatedByExtension != "" }) ||
-		slices.ContainsFunc(b.policies, func(p InboxPolicy) bool { return p.CreatedByExtension != "" })
-	b.mu.Unlock()
+	b.Hold()
+	hasExt := slices.ContainsFunc(b.Held().Mutes(), func(m InboxMute) bool { return m.CreatedByExtension != "" }) ||
+		slices.ContainsFunc(b.Held().Policies(), func(p InboxPolicy) bool { return p.CreatedByExtension != "" })
+	b.Release()
 	if snap, ok := inboxcontext.ResolveRuleVis(ctx, hasExt, func(c context.Context) (*assistantwire.InboxVisibilityConfig, error) {
 		cfg, err := s.inboxConfigFresh(c)
 		return cfg.Visibility, err
 	}, s.inboxVisibilityProviders); ok {
-		b.mu.Lock()
-		b.extRuleVis = snap
-		b.mu.Unlock()
+		b.Hold()
+		b.Held().SetRuleVisibility(snap)
+		b.Release()
 	}
 }
 
@@ -282,12 +289,12 @@ func (s *Service) inboxVisibilityModelAllowed(ctx context.Context, it *InboxItem
 	if err != nil || it == nil {
 		return it == nil && err == nil, err
 	}
-	s.inbox.mu.Lock()
-	if stored := s.inbox.items[it.ID]; stored != nil {
+	s.inbox.Hold()
+	if stored := s.inbox.Held().Items()[it.ID]; stored != nil {
 		it = stored
 	}
 	source, allowed := it.Source, inboxVisibilityAllowedLocked(&s.inbox, it, cfg.Visibility, nil)
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 	if !s.inboxVisibilityProviderAllowed(cfg.Visibility, source) || !allowed {
 		s.quarantineInboxVisibility(ctx, cfg.Visibility)
 		return false, nil
@@ -300,10 +307,10 @@ func (s *Service) inboxVisibilityModelAllowed(ctx context.Context, it *InboxItem
 // redelivers the same stored item. A matched item's unfinished handling returns to the owner in the same pass.
 func (s *Service) quarantineInboxVisibility(ctx context.Context, cfg *assistantwire.InboxVisibilityConfig) {
 	b := &s.inbox
-	b.mu.Lock()
-	var writes []*inboxWrite
+	b.Hold()
+	var writes []*ledger.Write
 	now := time.Now()
-	for _, it := range b.items {
+	for _, it := range b.Held().Items() {
 		if !inboxVisibilityWithMembersExcludedLocked(b, it, cfg) {
 			continue
 		}
@@ -311,11 +318,11 @@ func (s *Service) quarantineInboxVisibility(ctx context.Context, cfg *assistantw
 		if it.VisibilityExcluded && !active && !pending {
 			continue
 		}
-		w := beginWrite(it)
+		w := ledger.BeginWrite(it)
 		it.VisibilityExcluded = true
 		if active {
-			b.setHandling(it, HandlingDone, "", now)
-			b.chainAdd(it, InboxChainEntry{Kind: ChainConcluded, At: now.UTC(), Text: i18n.T(b.userLang(), "assistant-inbox_agent.never")})
+			it.SetHandling(HandlingDone, "", now)
+			b.ChainAdd(it, InboxChainEntry{Kind: ChainConcluded, At: now.UTC(), Text: i18n.T(b.UserLang(), "assistant-inbox_agent.never")})
 		}
 		if a := it.Agent; a != nil {
 			a.Pending, a.Wake, a.Back, a.RetryAfter = nil, false, "", nil
@@ -327,10 +334,10 @@ func (s *Service) quarantineInboxVisibility(ctx context.Context, cfg *assistantw
 				it.Handling.MachineID, it.Handling.SessionID = "", ""
 			}
 		}
-		b.settle(w)
+		b.Settle(w)
 		writes = append(writes, w)
 	}
-	b.mu.Unlock()
+	b.Release()
 	s.saveWrites(ctx, writes, "the chat visibility quarantine")
 }
 
@@ -344,9 +351,9 @@ func outboundChannelFamily(channel string) string {
 // UpdatedAt descending, then ID ascending.
 func (s *Service) lookupInboxReplyPreview(channel, target, replyTo string, visCfg *assistantwire.InboxVisibilityConfig) string {
 	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return inboxreconcile.SelectInboxReplyPreview(b.items, outboundChannelFamily(channel), target, replyTo,
+	b.Hold()
+	defer b.Release()
+	return inboxreconcile.SelectInboxReplyPreview(b.Held().Items(), outboundChannelFamily(channel), target, replyTo,
 		func(it *InboxItem) (string, bool, string, bool, string, string, string, string, string, string, time.Time) {
 			if it == nil {
 				return "", false, "", true, "", "", "", "", "", "", time.Time{}
@@ -358,7 +365,7 @@ func (s *Service) lookupInboxReplyPreview(channel, target, replyTo string, visCf
 			if it.Connector != nil {
 				connThread = it.Connector.Thread
 			}
-			return it.ID, it.open(), outboundChannelFamily(it.Source), inboxVisibilityWithMembersExcludedLocked(b, it, visCfg), larkFeed, connThread, it.Last, larkReplyTo, it.Summary, it.Context, it.UpdatedAt
+			return it.ID, it.Open(), outboundChannelFamily(it.Source), inboxVisibilityWithMembersExcludedLocked(b, it, visCfg), larkFeed, connThread, it.Last, larkReplyTo, it.Summary, it.Context, it.UpdatedAt
 		}, messageTarget)
 }
 
@@ -428,18 +435,18 @@ func (s *Service) inboxConversationVisibilityExcluded(ctx context.Context, targe
 	sessions := map[ownerStyleSessionRef]bool{}
 
 	b := &s.inbox
-	b.mu.Lock()
+	b.Hold()
 	wantFamily := outboundChannelFamily(target.Source)
 	if ownerstyle.IsLarkFamilySource(target.Source) {
 		wantFamily = "lark"
 	}
 	var seeds []*InboxItem
 	if target.ItemID != "" {
-		if it := b.items[target.ItemID]; it != nil {
+		if it := b.Held().Items()[target.ItemID]; it != nil {
 			seeds = append(seeds, it)
 		}
 	}
-	for _, it := range b.items {
+	for _, it := range b.Held().Items() {
 		if it == nil {
 			continue
 		}
@@ -460,16 +467,16 @@ func (s *Service) inboxConversationVisibilityExcluded(ctx context.Context, targe
 			break
 		}
 	}
-	b.mu.Unlock()
+	b.Release()
 	if excluded {
 		return true
 	}
-	return s.ownerStyleComponentBlocked(ctx, todoIDs, sessions)
+	return s.ownerStyleComponentBlocked(ctx, todoIDs, sessions, false)
 }
 
-func (s *Service) ownerStyleComponentBlocked(ctx context.Context, todoIDs map[string]bool, sessions map[ownerStyleSessionRef]bool) bool {
+func (s *Service) ownerStyleComponentBlocked(ctx context.Context, todoIDs map[string]bool, sessions map[ownerStyleSessionRef]bool, requireKnown bool) bool {
 	for ref := range sessions {
-		if s.ownerStyleSessionBlocked(ctx, ref.machine, ref.session) {
+		if s.ownerStyleSessionBlocked(ctx, ref.machine, ref.session, requireKnown) {
 			return true
 		}
 	}
@@ -522,13 +529,13 @@ func collectOwnerStyleComponentLocked(
 			}
 			return false, neighbors
 		},
-		func(id string) *InboxItem { return b.items[id] },
+		func(id string) *InboxItem { return b.Held().Items()[id] },
 	)
 }
 
 // ownerStyleSessionBlocked reports whether session sid is in an active "Just me"
 // private turn or belongs to an isolated/redacting track (failing closed on store errors).
-func (s *Service) ownerStyleSessionBlocked(ctx context.Context, hintMachine, sid string) bool {
+func (s *Service) ownerStyleSessionBlocked(ctx context.Context, hintMachine, sid string, requireKnown ...bool) bool {
 	sid = strings.TrimSpace(sid)
 	if sid == "" {
 		return false
@@ -559,7 +566,10 @@ func (s *Service) ownerStyleSessionBlocked(ctx context.Context, hintMachine, sid
 	if err != nil {
 		return true
 	}
-	if sp := noted[sid]; sp != "" {
+	if sp, known := noted[sid]; !known && len(requireKnown) > 0 && requireKnown[0] {
+		session, ok := s.session(ctx, hintMachine, sid)
+		return !ok || s.trackPolicy(ctx, runSpace(session)).BlocksTaskTransfer()
+	} else if sp != "" {
 		if pol := s.trackPolicy(ctx, sp); pol.ConfirmsOutbound() || pol.Redacts() {
 			return true
 		}
@@ -640,9 +650,9 @@ func (s *Service) ownerStyleHasBotInboxItem(ctx context.Context, target ownersty
 		wantFamily = "lark"
 	}
 	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return inboxreconcile.HasMatchingBotItem(b.items, wantFamily, target.ContactID, targetIDs, func(it *InboxItem) (bool, bool, bool, string, bool, string, string) {
+	b.Hold()
+	defer b.Release()
+	return inboxreconcile.HasMatchingBotItem(b.Held().Items(), wantFamily, target.ContactID, targetIDs, func(it *InboxItem) (bool, bool, bool, string, bool, string, string) {
 		if it == nil || it.Kind != KindBot {
 			return false, false, false, "", false, "", ""
 		}
@@ -665,7 +675,7 @@ func (s *Service) ownerStyleHasBotInboxItem(ctx context.Context, target ownersty
 // ownerStyleInboxItemIDExcluded reports whether a specific inbox item (e.g. an OriginInbox
 // session's Ref) or any member of its merge component is visibility-excluded or linked to a
 // blocked session/todo. Fails closed if the inbox store cannot be loaded.
-func (s *Service) ownerStyleInboxItemIDExcluded(ctx context.Context, itemID string, visCfg *assistantwire.InboxVisibilityConfig) bool {
+func (s *Service) ownerStyleInboxItemIDExcluded(ctx context.Context, itemID string, visCfg *assistantwire.InboxVisibilityConfig, requireKnown ...bool) bool {
 	itemID = strings.TrimSpace(itemID)
 	if itemID == "" {
 		return false
@@ -675,9 +685,9 @@ func (s *Service) ownerStyleInboxItemIDExcluded(ctx context.Context, itemID stri
 	}
 	todoIDs, sessions, visited := map[string]bool{}, map[ownerStyleSessionRef]bool{}, map[string]bool{}
 	b := &s.inbox
-	b.mu.Lock()
-	seed := b.items[itemID]
+	b.Hold()
+	seed := b.Held().Items()[itemID]
 	excluded := seed != nil && collectOwnerStyleComponentLocked(b, seed, nil, visCfg, visited, todoIDs, sessions)
-	b.mu.Unlock()
-	return excluded || s.ownerStyleComponentBlocked(ctx, todoIDs, sessions)
+	b.Release()
+	return excluded || s.ownerStyleComponentBlocked(ctx, todoIDs, sessions, len(requireKnown) > 0 && requireKnown[0])
 }

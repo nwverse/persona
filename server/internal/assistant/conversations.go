@@ -9,7 +9,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
@@ -401,7 +403,7 @@ func (s *Service) writeRelayLocked(ctx context.Context) error {
 	if s.relayLaterStore() == nil {
 		s.pruneRelayLaterLocked(now)
 	}
-	maps.DeleteFunc(s.relays.st.CardWakes, func(_ string, wake cardWake) bool { return now.Sub(wake.Msg.At) >= cardWakeKeep })
+	maps.DeleteFunc(s.relays.st.CardWakes, func(_ string, wake cardWake) bool { return now.Sub(wake.Msg.At) >= cardpolicy.CardWakeKeep })
 	s.relays.st.Fanout = s.sendFanout.Snapshot(now)
 	ctx, cancel := context.WithTimeout(ctx, relayWriteTimeout)
 	defer cancel()
@@ -546,7 +548,7 @@ func (s *Service) relayAdmitLocked(r relayRoute, from, to string, now time.Time,
 				}
 			}
 			if waiting >= relayQueueMax {
-				return relayAdmission{}, fmt.Errorf("not sent: %d messages to that conversation already wait for the rate (at most %d). Wait for them to go in, or put what you have together in one message", waiting, relayQueueMax)
+				return relayAdmission{}, relay.BacklogFull(waiting, relayQueueMax)
 			}
 			a.due, a.what = due, what
 		}
@@ -707,55 +709,55 @@ func (p conversationPatrolSource) SendQueuedNow(ctx context.Context, machine, co
 func (p conversationPatrolSource) Logf(format string, args ...any) { p.s.logf(format, args...) }
 
 func (s *Service) admitRelay(to string, msg relayMsg, durable bool) (int, error) {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
-		return 0, errors.New("the relay queue cannot be read")
+	at := relayReceiver{s: s, to: to, now: time.Now().UTC()}
+	return relay.Enqueue(context.Background(), relay.NewReceiver(&s.relays.mu, at),
+		&relayStock{relayReceiver: at, from: msg.From, tool: msg.Tool}, relayEntry{at, msg}, durable)
+}
+
+// relayEntry is msg on its way into the queue (relay.Entry): a wake for the same reason as one that waits joins it, and
+// the signals of a supervision message are no longer pending.
+type relayEntry struct {
+	relayReceiver
+	msg relayMsg
+}
+
+func (e relayEntry) Message() relayMsg {
+	if e.msg.Tool == superviseTool && e.msg.DoubtedAt.IsZero() {
+		e.msg.DoubtedAt = e.s.relays.doubted[e.ID(e.msg)] // a direct send became doubtful before it was queued
 	}
-	if msg.Tool == superviseTool && msg.DoubtedAt.IsZero() {
-		msg.DoubtedAt = b.doubted[relayMsgID(to, msg)] // a direct send became doubtful before it was queued
+	return e.msg
+}
+
+func (e relayEntry) Join(queue []relayMsg, inc relayMsg, sending bool) (int, relayMsg, bool) {
+	at, _, ok := reconcile.CoalesceWakeIndex(queue, inc, sending, func(m relayMsg) reconcile.WakeMeta { return relayWakeMeta(e.to, m, e.s.relays.doubted) })
+	if !ok {
+		return at, inc, false
 	}
-	now := time.Now().UTC()
-	metaOf := func(m relayMsg) reconcile.WakeMeta { return relayWakeMeta(to, m, b.doubted) }
-	applyAdmit := func(rs *relayState) {
-		supervisequeue.Left(b.holdsLocked(rs), to, rs.Queue[to], b.sentByLocked(to), false) // however the earlier ones left
-		item := msg
-		item.QueuedAt, item.Depth = now, len(rs.Queue[to])+1
-		pinHead := b.draining[to] || len(rs.Queue[to]) > 0 && isRelayHeadPinned(rs.Queue[to][0])
-		queue := reconcile.AdmitWakeIntoQueue(rs.Queue[to], item, b.draining[to], metaOf,
-			func(cur, inc relayMsg) relayMsg {
-				if cur.OnceID == "" {
-					cur.OnceID = relayMsgID(to, cur)
-				}
-				cur.QueuedAt, cur.Depth, cur.Urgent, cur.DecisionAt, cur.At = reconcile.CoalescedTiming(cur.QueuedAt, inc.QueuedAt, cur.At, inc.At, cur.DecisionAt, inc.DecisionAt, now, cur.Depth, inc.Depth, cur.Urgent, inc.Urgent)
-				if oldSigs, okOld := decodeDigestSignals(cur.Signals); okOld && cur.Tool == superviseTool && inc.Tool == superviseTool {
-					if newSigs, okNew := decodeDigestSignals(inc.Signals); okNew {
-						merged, _ := supervisequeue.CompactSignals(append(slices.Clone(oldSigs), newSigs...), superviseSignalMeta, mergeTwoSignals)
-						cur.Signals = encodeDigestSignals(merged)
-					}
-				}
-				cur.Text, cur.FromTitle, cur.Title, cur.WakeReason = cmp.Or(inc.Text, cur.Text), cmp.Or(inc.FromTitle, cur.FromTitle), cmp.Or(inc.Title, cur.Title), cmp.Or(cur.WakeReason, inc.WakeReason)
-				cur.CoalescedCount += 1 + inc.CoalescedCount
-				return cur
-			},
-			func(q []relayMsg, inc relayMsg) relayMsg {
-				if inc.OnceID == "" {
-					if id := relayMsgID(to, inc); slices.ContainsFunc(q, func(e relayMsg) bool { return relayMsgID(to, e) == id }) {
-						inc.OnceID = fmt.Sprintf("%s-%d-%d", id, now.UnixNano(), len(q))
-					}
-				}
-				return inc
-			})
-		rs.Queue[to] = supervisequeue.OrderQueued(queue, pinHead, relayQueueTier)
-		if signals, structured := decodeDigestSignals(item.Signals); item.Tool == superviseTool && structured {
-			ackSupervisePendingLocked(rs.SupervisePending, signals)
-			if len(rs.SupervisePending) == 0 {
-				rs.SupervisePending = nil
-			}
+	cur := queue[at]
+	cur.OnceID = cmp.Or(cur.OnceID, e.ID(cur))
+	cur.QueuedAt, cur.Depth, cur.Urgent, cur.DecisionAt, cur.At = reconcile.CoalescedTiming(cur.QueuedAt, inc.QueuedAt, cur.At, inc.At, cur.DecisionAt, inc.DecisionAt, e.now, cur.Depth, inc.Depth, cur.Urgent, inc.Urgent)
+	if oldSigs, okOld := decodeDigestSignals(cur.Signals); okOld && cur.Tool == superviseTool && inc.Tool == superviseTool {
+		if newSigs, okNew := decodeDigestSignals(inc.Signals); okNew {
+			merged, _ := supervisequeue.CompactSignals(append(slices.Clone(oldSigs), newSigs...), superviseSignalMeta, mergeTwoSignals)
+			cur.Signals = encodeDigestSignals(merged)
 		}
 	}
-	return s.admitRelayLocked(to, msg.From, msg.Tool, durable, now, applyAdmit)
+	cur.Text, cur.FromTitle, cur.Title, cur.WakeReason = cmp.Or(inc.Text, cur.Text), cmp.Or(inc.FromTitle, cur.FromTitle), cmp.Or(inc.Title, cur.Title), cmp.Or(cur.WakeReason, inc.WakeReason)
+	cur.CoalescedCount += 1 + inc.CoalescedCount
+	return at, cur, true
+}
+
+func (e relayEntry) Apart(queue []relayMsg, inc relayMsg) relayMsg {
+	if id := e.ID(inc); inc.OnceID == "" && slices.ContainsFunc(queue, func(m relayMsg) bool { return e.ID(m) == id }) {
+		inc.OnceID = fmt.Sprintf("%s-%d-%d", id, e.now.UnixNano(), len(queue))
+	}
+	return inc
+}
+
+func (e relayEntry) Admitted(st *relayState, msg relayMsg) {
+	if signals, structured := decodeDigestSignals(msg.Signals); msg.Tool == superviseTool && structured {
+		ackSupervisePendingLocked(st.SupervisePending, signals)
+	}
 }
 
 // queueRelayDurable is the supervision delivery boundary. Unlike best-effort conversation relays, a supervision
@@ -778,12 +780,14 @@ func (s *Service) queueRelayDurable(to string, msg relayMsg) (int, error) {
 	return n, nil
 }
 
-// queuedRelays are the texts waiting for a conversation (shown above its composer, like typed-ahead input); false
 func (s *Service) queuedRelays() (map[string][]string, bool) {
+	return s.queuedRelaysWith(context.Background())
+}
+func (s *Service) queuedRelaysWith(ctx context.Context) (map[string][]string, bool) {
 	b := &s.relays
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
+	if !s.relayLocked(ctx) {
 		return nil, false
 	}
 	if len(b.st.Queue) == 0 && len(b.st.Later) == 0 {
@@ -850,7 +854,26 @@ func (msg relayMsg) source() *proto.MessageSource {
 	)
 }
 
-// sendRelay performs the assistant.send RPC for a relayed message without marking supervision delivery complete.
+// Both the node listing and the current metadata must identify an ordinary session.
+func (s *Service) ordinaryAnswerTarget(ctx context.Context, machine, to string) bool {
+	if cfg, known := s.savedSettings(ctx); !known || to == "" || to == cfg.Main || to == cfg.BackgroundSupervisor {
+		return false
+	}
+	row, listed := s.nodeSession(machine, to)
+	m, found := s.fleetMachine(machine)
+	if s.devs == nil {
+		list, _, complete, err := s.sessionsMutedWithCompleteness(ctx, machine)
+		row, listed, _ = matchListedSession(list, to)
+		listed = listed && complete && err == nil
+	}
+	c, ok := s.session(ctx, machine, to)
+	o, read := s.originOf(ctx, to)
+	_, guest, err := s.guestOf(ctx, machine, to)
+	return listed && (s.devs == nil || found && !m.isAssistant(row)) && ok && read && o == nil && err == nil && !guest &&
+		supervisequeue.OrdinaryAnswerRows(to, row, c, s.isAssistantRow)
+}
+
+// sendRelay chooses the transport on every attempt, including answers queued by older managers.
 func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMsg) (superviseRoundReply, bool, error) {
 	ctx, unfence := s.writerLease.Bind(ctx) // through the node call: it ends when the lease is no longer surely ours
 	defer unfence()
@@ -878,13 +901,21 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 		ctx = context.WithValue(ctx, agyRelayContextKey{}, agyRelayContext{machine: machine, session: to, onceID: onceID, block: block})
 	}
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)
-	params := map[string]any{"session_id": to, "text": text, "message_source": source, "resume_only": true, holdPushesParam: hold,
-		"once_id": onceID} // every try of it under one id: the node sends it once (relay_once.go)
+	method := DeviceAssistantSend
+	params := map[string]any{"session_id": to, "text": text, "message_source": source}
+	if err := s.accept.replyImages.LoadSignalImagesToParams(ctx, s.store(), params, msg.DecisionImageRefs); err != nil {
+		return superviseRoundReply{}, false, beforeNodeWrite(DeviceAssistantSend, err)
+	}
 	autonomy.PutContentTaint(params, msg.ContentTaint)
 	relaypriority.ApplyRelayInterject(params, msg.Interject, msg.Owner, relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, time.Now()),
 		msg.InterruptAttempted || relaypriority.DigestSignalsInterruptAttempted(msg.Signals))
-	if err := s.models().Relay(ctx, machine, to, s.conversationModelPurpose(ctx, machine, to), msg.holdsSupervisionTurn(), s.supervisionRoleOf(ctx, to).IsLeader() || s.isTaskConversation(ctx, machine, to) || s.startedByTask(to), params, s.resolveLogicalSendModel); err != nil {
-		return superviseRoundReply{}, false, err
+	if msg.Tool == askAnswerTool && s.ordinaryAnswerTarget(ctx, machine, to) {
+		method, params["client_msg_id"] = DeviceSessionSendOnce, onceID
+	} else {
+		params["resume_only"], params[holdPushesParam], params["once_id"] = true, hold, onceID
+		if err := s.models().Relay(ctx, machine, to, s.conversationModelPurpose(ctx, machine, to), msg.holdsSupervisionTurn(), s.supervisionRoleOf(ctx, to).IsLeader() || s.isTaskConversation(ctx, machine, to) || s.startedByTask(to), params, s.resolveLogicalSendModel); err != nil {
+			return superviseRoundReply{}, false, err
+		}
 	}
 	// Keep the attempt ID in the transcript even when the runtime has no logical input receipt.
 	if spilled || source != nil || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
@@ -902,11 +933,9 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	var res superviseRoundReply
 	if msg.holdsSupervisionTurn() && hold {
 		// Register only after admission, but before dispatch: a fast MCP call may precede assistant.send's answer.
-		var lease supervisionHoldLease
-		lease, err = s.holdPushesForLease(ctx, to, supervisionHold{
+		res.holdLease, err = s.holdPushesForLease(ctx, to, supervisionHold{
 			Machine: machine, RelayID: onceID, Stalled: stallRefsOf(msg)})
-		res.holdLease = lease
-		res.holdAt = lease.at
+		res.holdAt = res.holdLease.at
 		if err != nil {
 			return superviseRoundReply{}, false, beforeNodeWrite(DeviceAssistantSend, err)
 		}
@@ -942,7 +971,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if !msg.fromPerson() {
 		ctx = safetyrefusal.Automatic(ctx)
 	}
-	if err := s.call(ctx, machine, DeviceAssistantSend, params, &res); err != nil {
+	if err := s.call(ctx, machine, method, params, &res); err != nil {
 		if supervisequeue.IsSteerTimeout(err) {
 			go missingReplyOf(s).WatchSteerTimeout(s.runCtx(), machine, to, steerIssuedAt)
 		}
@@ -953,7 +982,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 			_ = s.rollbackSupervisionHold(ctx, to, res.holdLease)
 		}
 		handed(err)
-		return res, round, supervisequeue.WithWriterRefusal(err)
+		return res, round, supervisequeue.RelaySendError(err, method == DeviceSessionSendOnce, !msg.DoubtedAt.IsZero())
 	}
 	s.relays.setup.Unreachable().Clear(to) // it took a message: cards go to it again (#38697)
 	if s.isBackground(ctx, to) && res.SessionID != "" && res.SessionID != to {
@@ -1758,7 +1787,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return fmt.Sprintf("Queued for %q: %d %s in the last %d minutes already (at most %d). It goes in at about %s (in %d min), once, after what waits before it (%d waiting); no need to send it again.%s", name, adm.count, adm.what, int(relayWindow.Minutes()), adm.limit, at.Format("15:04"), int(math.Ceil(time.Until(msg.Due).Minutes())), n, back), nil
 	}
 	interject := effectiveInterject && c.Status == proto.StatusWorking && !c.Starting &&
-		!s.relayReplacing(c.SessionID) && !s.relayHasUnresolvedSupervision(c.SessionID) &&
+		!s.relayReplacing(c.SessionID) &&
 		!s.logicalHistory().DirectionClearInProgress(ctx, c.MachineID, c.SessionID) &&
 		relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(c.SessionID, time.Now()), quote != nil)
 	running := c.Status == proto.StatusWorking || c.Starting

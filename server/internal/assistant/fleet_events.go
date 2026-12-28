@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -79,7 +80,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 		// Reuse devices' decoded list instead of re-decoding the payload; nested slices are read-only.
 		if s.devs != nil {
 			if list, ok := s.devs.Sessions(machine); ok {
-				s.setSessionsFromNode(machine, list)
+				s.setSessionsFromNode(machine, list, logicalhistory.Projection{})
 				return false
 			}
 		}
@@ -202,6 +203,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 		ix := live.ix
 		prepared := live.prepared != nil
 		released := prepared && ix.Detachable && live.prepared.Waiting
+		live.inTerminal = live.inTerminal || !prepared && resolution != nil && resolution.AnsweredBy == proto.AnsweredByTerminal && (p.CreatedAt.IsZero() || p.CreatedAt.Equal(ix.CreatedAt))
 		s.fleet.mu.Unlock()
 		if released {
 			return // never wait for a clarification send on the node's event reader

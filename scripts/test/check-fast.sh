@@ -103,7 +103,7 @@
 # samples, route scopes and size budgets (#12842).
 # It also runs go vet, in a job of its own (job_go_vet, #12894): go vet -ldflags= ./... over the whole server module,
 # then GOOS=windows GOARCH=amd64 go vet -ldflags= on each changed package group, or on ./... for a change outside every
-# group (go.mod, a file directly in server/plugins/, sdk/go), as CI's server lane vets for Linux and Windows. A group
+# group (go.mod, sdk/go), as the server lane vets for the current Go target and windows/amd64. A group
 # with no package that builds for Windows (scripts/fleetsoak, cmd/password-wasm) is left out of the Windows step, as
 # CI's ./... passes over it, and the PASS line names it. Being its own job, a vet that runs past its timeout on a cold
 # build cache is that job's TIMEOUT and cannot hide a FAIL of the guard job's contract tests. A changed .go file under server/ or sdk/go/ runs scripts/ci/gofmt.py on the changed .go
@@ -118,6 +118,8 @@
 # variables below). The go test / go build / go vet and vitest commands first take a machine-wide slot of their kind
 # (scripts/heavy_slot.py; docs/operations/testing.md "Heavy build slots"), so parallel worktrees queue instead of
 # thrashing; the wait comes before the timeout, and a wait past PERSONA_HEAVY_SLOT_TIMEOUT is a TIMEOUT.
+# At most as many go checks run or queue at a time as there are go slots; the rest start as those end, so a change with
+# hundreds of packages does not put them all in line ahead of everyone else's next command.
 # While a step waits for a slot, the helper's "waiting for a <kind> slot" line, and the one when it gets the slot,
 # appear on stderr as they happen ("check-fast: <step>: waiting for a go slot (3 busy, up to 45m)").
 # Every check prints one PASS / FAIL / TIMEOUT / SKIP line with its duration, followed by a summary; a check that
@@ -437,15 +439,16 @@ record_step() {
 }
 
 # slot_lines <step> passes a slot step's output through. The helper's lines about a wait come before the command's
-# first output: "waiting for a go slot (…)", then "got a go slot after 1m5s" or "timed out after 45m waiting for a go
-# slot (…)" (that one alone when no wait was allowed). It also copies those live to fd 4 as "check-fast: <step>:
+# first output: "waiting for a go slot (…)", with ": <reason>" after it when the machine's load decides, then "got a go
+# slot after 1m5s" or "timed out after 45m waiting for a go slot (…)" (that one alone when no wait was allowed). It also
+# copies those live to fd 4 as "check-fast: <step>:
 # <line>", so a run waiting for a slot is not silent until the step ends, and appends each wait to the job's wait file
 # as "<kind> <seconds>" for the summary. A "got" line without a "waiting" line before it, or anything after the first
 # other line, is the command's and only passes through: a free slot runs the command without a word.
 # bash's read takes a pipe a byte at a time, so the waiting line is seen the moment it arrives; awk is no substitute,
 # since mawk (Debian and Ubuntu's awk) fills a 4 KiB buffer or reaches EOF before it handles a line read from a pipe,
 # which here is the whole wait. After the helper's lines cat copies the rest, with fd 4 closed.
-SLOT_WAITING='^heavy_slot: waiting for an? [a-z]+ slot \([0-9]+ busy, up to [0-9ms]+\)$'
+SLOT_WAITING='^heavy_slot: waiting for an? [a-z]+ slot \([0-9]+ busy, up to [0-9ms]+\)(: .+)?$'
 SLOT_GOT='^heavy_slot: got an? ([a-z]+) slot after ([0-9ms]+)$'
 SLOT_TIMED_OUT='^heavy_slot: timed out after ([0-9ms]+) waiting for an? ([a-z]+) slot '
 slot_lines() (
@@ -499,28 +502,60 @@ schedule() {  # schedule <name> <function> <arg>
   echo "  queued: $1"
 }
 
-launch_all() {
-  local _i
-  for _i in "${!JOB_NAME[@]}"; do
-    (
-      # A TERM or HUP to the whole process group must not end the subshell (or the tee its steps start) before
-      # on_signal has frozen the checks under it; on_signal KILLs them itself (see there).
-      trap '' TERM HUP
-      JOB_STATUS=${JOB_STATUS[$_i]}
-      JOB_I=$_i
-      SECONDS=0
-      set +e
-      "${JOB_FN[$_i]}" "${JOB_ARG[$_i]}"
-      _rc=$?
-      if [ ! -s "$JOB_STATUS" ]; then
-        if [ "$_rc" -eq 0 ]; then
-          printf 'PASS\t0\t%s\t%s\n' "$SECONDS" "${JOB_NOTE:-}" > "$JOB_STATUS"
-        else
-          printf 'FAIL\t%s\t%s\texit %s\n' "$_rc" "$SECONDS" "$_rc" > "$JOB_STATUS"
-        fi
+launch() {  # launch <job number>
+  local _i=$1
+  (
+    # A TERM or HUP to the whole process group must not end the subshell (or the tee its steps start) before
+    # on_signal has frozen the checks under it; on_signal KILLs them itself (see there).
+    trap '' TERM HUP
+    JOB_STATUS=${JOB_STATUS[$_i]}
+    JOB_I=$_i
+    SECONDS=0
+    set +e
+    "${JOB_FN[$_i]}" "${JOB_ARG[$_i]}"
+    _rc=$?
+    if [ ! -s "$JOB_STATUS" ]; then
+      if [ "$_rc" -eq 0 ]; then
+        printf 'PASS\t0\t%s\t%s\n' "$SECONDS" "${JOB_NOTE:-}" > "$JOB_STATUS"
+      else
+        printf 'FAIL\t%s\t%s\texit %s\n' "$_rc" "$SECONDS" "$_rc" > "$JOB_STATUS"
       fi
-    ) 4>&2 > "${JOB_LOG[$_i]}" 2>&1 &  # fd 4: this script's stderr, for slot_lines' live lines
-    JOB_PID+=($!)
+    fi
+  ) 4>&2 > "${JOB_LOG[$_i]}" 2>&1 &  # fd 4: this script's stderr, for slot_lines' live lines
+  JOB_PID+=($!)
+}
+
+# launch_all starts every job at once, except that no more jobs with go steps run at a time than there are go slots.
+# Each has one step at a time, so that is also the most go commands this run has in the machine's queue. Without slots,
+# or with no limit on them, there is no queue to keep short. A job that waits here has not started: the summary's times
+# leave the wait out. It asks the shell which jobs still run (bash 3.2 has no wait -n), so a killed one counts as ended.
+launch_all() {
+  local _i _pid _live _count=0 _most=0 _go=() _go_pids=()
+  for _i in "${!JOB_NAME[@]}"; do
+    case "${JOB_FN[$_i]}" in
+      job_go|job_go_guards|job_go_vet|job_go_build|job_sdk_go) _go+=("$_i") ;;
+      *) launch "$_i" ;;
+    esac
+  done
+  if [ "${#_go[@]}" -gt 0 ] && [ "${PERSONA_HEAVY_SLOTS:-}" != 0 ] && [ "$HAVE_PY" -eq 1 ] && [ -f "$HEAVY_SLOT" ]; then
+    # A setting it cannot read is reported by each step's own call.
+    _most=$(python3 "$HEAVY_SLOT" count --kind go 2>/dev/null) || _most=0
+  fi
+  if [ "$_most" -gt 0 ] && [ "${#_go[@]}" -gt "$_most" ]; then
+    echo "check-fast: ${#_go[@]} go checks, at most $_most at a time"
+  fi
+  for _i in ${_go[@]+"${_go[@]}"}; do
+    while [ "$_most" -gt 0 ]; do
+      _live=" $(jobs -rp | tr '\n' ' ')"
+      _count=0
+      for _pid in ${_go_pids[@]+"${_go_pids[@]}"}; do
+        case "$_live" in *" $_pid "*) _count=$((_count + 1)) ;; esac
+      done
+      [ "$_count" -lt "$_most" ] && break
+      sleep 0.2
+    done
+    launch "$_i"
+    _go_pids+=($!)
   done
   for _i in "${!JOB_PID[@]}"; do wait "${JOB_PID[$_i]}" 2>/dev/null || true; done
 }
@@ -584,7 +619,7 @@ job_sdk_ts() {
 # group it execs exactly as given (internal/node/... too: its TestMain splits it). Without python3 (an --all run,
 # already failing for it) go test runs directly.
 GO_RUNNER=../scripts/test/go_test_partitioned.py  # from server/
-job_go() {  # $1 = a package dir (internal/foo, cmd/bar, plugins/baz) or ALL for ./...
+job_go() {  # $1 = a package dir (internal/foo, cmd/bar, scripts/tool) or ALL for ./...
   [ "$HAVE_GO" -eq 1 ] || skip "go not found"
   JOB_SLOT=go
   local -x GOFLAGS="$GO_TEST_GOFLAGS"
@@ -599,7 +634,7 @@ job_go() {  # $1 = a package dir (internal/foo, cmd/bar, plugins/baz) or ALL for
 # that pin what other packages render, so a change anywhere under server/ or sdk/go/ can fail them while go test on the
 # touched packages passes (#1936 broke the lazyre guard on main that way). A server change tests only its own group's
 # subtree (./internal/<x>/...), so these run for every one of them (#12842, #10615):
-#   - lazyre, archguard, tzguard and plugins, and the hub's and the assistant's architecture tests, which read source,
+#   - lazyre, archguard and tzguard, and the hub's and the assistant's architecture tests, which read source,
 #     go list output, the migrations or sdk/go; archguard also holds the start paths contract (every start of an Agent
 #     is supervised or opted out), which #28601 moved there from the assistant root package;
 #   - internal/i18n (its tests walk the whole module for hard-coded text and for keys its call sites use) and
@@ -617,7 +652,7 @@ job_go() {  # $1 = a package dir (internal/foo, cmd/bar, plugins/baz) or ALL for
 # once a listed test is renamed, so scripts/test/test_check_fast_guards.py fails when an entry names no func Test... of
 # those packages, or a listed package directory is gone. A guard that moves into a GO_GUARD_PKGS package leaves
 # GO_GUARD_TESTS, since its package runs whole. Every test runs with -count=1, as the other go steps do.
-GO_GUARD_PKGS=(./internal/lazyre ./internal/archguard ./internal/tzguard ./plugins ./internal/i18n ./internal/prompts
+GO_GUARD_PKGS=(./internal/lazyre ./internal/archguard ./internal/tzguard ./internal/i18n ./internal/prompts
   ./internal/hub/storeguard)
 GO_GUARD_TEST_PKGS=(./internal/hub ./internal/assistant ./internal/assistant/models ./internal/update ./cmd/persona-hub
   ./cmd/persona-manager ./cmd/persona-node ./internal/upgrade ./internal/hubcli)
@@ -837,6 +872,53 @@ job_sleep_ratchet() {
     step "$TIMEOUT_OTHER" "python3 scripts/ci/sleep_ratchet.py --base $MB" \
       python3 scripts/ci/sleep_ratchet.py --base "$MB" || return $?
   fi
+}
+
+# job_extension_name_ratchet counts official extension ids named as string literals in non-test Core Go and holds
+# each id's total to the merge base (scripts/ci/extension_name_ratchet.py, #45033). It has no baseline file; with no
+# base it has nothing to compare and passes, so --all without a resolved base is a no-op here.
+job_extension_name_ratchet() {
+  [ "$HAVE_PY" -eq 1 ] || skip "python3 not found"
+  if [ -n "$MB" ]; then
+    step "$TIMEOUT_OTHER" "python3 scripts/ci/extension_name_ratchet.py --base $MB" \
+      python3 scripts/ci/extension_name_ratchet.py --base "$MB" || return $?
+  else
+    step "$TIMEOUT_OTHER" "python3 scripts/ci/extension_name_ratchet.py" \
+      python3 scripts/ci/extension_name_ratchet.py || return $?
+  fi
+}
+
+extension_name_path() {
+  case "$1" in
+    server/internal/*.go|server/internal/**/*.go) return 0 ;;
+    scripts/ci/extension_name_ratchet.py|extensions/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# extension_name_ratchet_wanted is true when Core Go code, the id source (extensions/) or the checker changed.
+extension_name_ratchet_wanted() {
+  [ "$ALL" -eq 1 ] && return 0
+  local f
+  while IFS= read -r f; do
+    extension_name_path "$f" && return 0
+  done <<< "$CHANGED"
+  [ -n "$CHANGED_FROM" ] && return 1
+  local status path newpath
+  while IFS= read -r -d '' status; do
+    IFS= read -r -d '' path || return 1
+    case "$status" in
+      R*|C*)
+        IFS= read -r -d '' newpath || return 1
+        extension_name_path "$path" && return 0
+        path=$newpath
+        ;;
+    esac
+    extension_name_path "$path" && return 0
+  done < <(git diff --name-status --find-renames -z "$MB" HEAD
+           git diff --name-status --find-renames -z
+           git diff --cached --name-status --find-renames -z)
+  return 1
 }
 
 migration_freeze_path() {
@@ -1741,6 +1823,16 @@ if [ -f scripts/ci/sleep_ratchet.py ] && sleep_ratchet_wanted; then
     core_missing "python3 not found; fixed sleep check skipped"
   else
     INFO+=("SKIP  fixed sleeps: python3 not found")
+  fi
+fi
+
+if [ -f scripts/ci/extension_name_ratchet.py ] && extension_name_ratchet_wanted; then
+  if [ "$HAVE_PY" -eq 1 ]; then
+    schedule "core extension names" job_extension_name_ratchet ""
+  elif [ "$ALL" -eq 1 ]; then
+    core_missing "python3 not found; core extension name check skipped"
+  else
+    INFO+=("SKIP  core extension names: python3 not found")
   fi
 fi
 

@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/aisearch"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
@@ -19,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/checkpointfork"
 	"github.com/nwverse/persona/server/internal/assistant/clubagentread"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/convattention"
@@ -51,6 +53,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/modruntime"
@@ -221,10 +225,11 @@ type Service struct {
 	moduleRuntime         modruntime.Runtime
 	moduleChanges         *settings.ModuleChanges
 	// moduleSwitch is the startup switch used by the provider seams (recording, Lark and others).
-	moduleSwitch    moduleswitch.Set
-	compactRecovery compactRecoveryCache
-	agyNodePush     agyNodeConfigPush
-	botmuxOwnerComp botmuxOwnerRef // the BotMux Owner Union ID, made on first use (agents_display.go)
+	moduleSwitch     moduleswitch.Set
+	compactRecovery  compactRecoveryCache
+	compactionCycles agentdelivery.CompactionCycleTracker
+	agyNodePush      agyNodeConfigPush
+	botmuxOwnerComp  botmuxOwnerRef // the BotMux Owner Union ID, made on first use (agents_display.go)
 	// nodeRecovery tracks node online/boot timestamps to run recovery sweeps after outages or reboots (#14781).
 	nodeRecovery nodeRecoveryBook
 	// sendFanout: whom each conversation woke with conversation_send lately (conversation_fanout.go).
@@ -312,9 +317,11 @@ type Service struct {
 		briefing         *briefingadapt.Runner
 		schedule         atomic.Pointer[schedule.Component]
 		memoryDream      atomic.Pointer[memorydream.Component]
+		memoryProvenance *provenance.Service
 		outboundCompose  atomic.Pointer[outboundcomposeadapt.Component]
 		meetingSession   atomic.Pointer[meetingsessionapp.Service]
 		recordingRuntime *meetingbook.RecordingRuntime
+		checkpointFork   *checkpointfork.Component // one for the routes and the tool (session_checkpoints.go)
 	}
 	// refs is the provider extensions' values for launcher keys that are references (launcher_secrets.go); nil: none.
 	refs models.LauncherSecrets
@@ -602,6 +609,8 @@ type Service struct {
 	todoItemCopyHook func(id string)
 	// acceptSweepHook, when set, runs in the acceptance sweeps' unlocked window, after a todo is read (tests).
 	acceptSweepHook func(id string)
+
+	dbridge decisionBridgeState // decision_bridge.go: optional external decision callback client
 	// deadlineDefaultHook, when set, runs in the deadline sweep after it found no owner choice on its way for decision
 	// id and before it takes the default or marks the reminder (tests: the choice arrives in between).
 	deadlineDefaultHook func(id string)
@@ -789,7 +798,6 @@ func New(o Options) *Service {
 	s.writerLease.SetFence(o.WriterLeaseFence)
 	s.tasks.turns.judging.Observe(s.observeStoreWriteErr) // a supervision write the writer lease refused stops the manager
 	s.tasks.turns.judging.Bind(s.writerLease.Bind)        // task supervision's model, node and card calls end with the writer lease
-	s.inbox.lang = func() i18n.Lang { return s.lang(context.Background()) }
 	s.remoteImages = remoteimage.New(remoteimage.Options{CacheDir: o.RemoteImageCache, Logf: o.Logf, DoH: func() string { return remoteimagehttp.DoH(s.repositoryConfig) }})
 	if _, ok := s.store().(logicalhistory.LogicalConversationStore); ok && s.devs != nil {
 		s.devs = logicalhistory.NewLogicalDevices(s.devs, s.logicalHistory())
@@ -930,7 +938,7 @@ func New(o Options) *Service {
 	s.lark.timings, s.lark.lists = maps.Clone(o.LarkTimings), maps.Clone(o.LarkTimingLists)
 	s.loadRecording()
 	s.knowledge.LoadUI() // the knowledge history import's module (knowledge/knowledge_ui.go)
-	reg.Register(bgjob.WithExtensions(s, s.knowledge, &s.extEvents.jobs))
+	reg.Register(bgjob.WithExtensions(s, &s.extEvents.jobs, s.knowledge))
 	reg.Register(knowledge.NewModule(s.knowledge)) // the knowledge base's entries, through its own Kernel
 	s.durableHistory().Routes()
 	reg.Register(newInboxModule(s)) // the Inbox's routes, bus methods, hooks and snapshot part (inbox_module.go)
@@ -1079,6 +1087,11 @@ func (s *Service) hello(ctx context.Context) Hello {
 		rejectTodoListCache(ctx)
 	}
 	return h
+}
+
+// todosConfig returns manager.json's optional todos section overlaid on the hub's hello (nil when unset: all off).
+func (s *Service) todosConfig(ctx context.Context) *assistantwire.TodosConfig {
+	return s.hello(ctx).Todos
 }
 
 // lang is the user's language (the hub's hello, docs/protocol/i18n.md "Protocol"): what the assistant's own texts for people are
@@ -1371,6 +1384,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		defer unlock()
 	}
 	assignmentAt := time.Now().UTC()
+	params = memoryapp.ResolveDispatch(ctx, params)
 	ctx, wireParams := agyRelayWireParams(ctx, device, method, params)
 	raw, err := json.Marshal(larkxComponent(s).PrepareVisitorStart(kept, wireParams))
 	if err != nil {
@@ -1653,7 +1667,7 @@ func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult,
 
 // callerRecordsNotification reports card sources whose pushResult caller writes its own richer notification record.
 func callerRecordsNotification(src string) bool {
-	return slices.Contains([]string{cardKBHistory, cardKBOutage, cardStaleTodoOwner, cardScheduleFailed, cardScheduleRecovered, cardScheduleSkipped, cardScheduleStreak, cardScheduleLimitRetry, cardOwnerAccepted}, src)
+	return slices.Contains([]string{cardKBHistory, cardKBOutage, cardHealthClaim, cardStaleTodoOwner, cardScheduleFailed, cardScheduleRecovered, cardScheduleSkipped, cardScheduleStreak, cardScheduleLimitRetry, cardOwnerAccepted}, src)
 }
 
 // event tells the apps what changed (ws.broadcast: the hub sends ev to them as it is).
@@ -1698,8 +1712,9 @@ func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
 		s.logf("assistant: snapshot: to-dos: %v", err)
 	}
 	s.loadWorkReport(ctx)
+	pre := s.prefs.profile.Preload(ctx, s.store, withProfileDigest, s.logf)
 	s.pubMu.build.Lock()
-	snap := s.snapshot(ctx)
+	snap := s.snapshotWith(ctx, pre)
 	s.pubMu.Lock()
 	snap = s.addSnapshotCards(ctx, snap)
 	s.seq++
@@ -1770,46 +1785,52 @@ func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[s
 	}
 	picks, ok := s.models().ModelPicksSet()
 	partial = partial || !ok
-	pinned := s.models().PinnedPicks(ctx, cfg.Main, s.supervisors(ctx).ActiveIDs(ctx), picks) // model_pick.pinned (models/model_pick_pins.go)
+	activeIDs := s.supervisors(ctx).ActiveIDs(ctx)
+	pinned := s.models().PinnedPicks(ctx, cfg.Main, activeIDs, picks)
 	for id, p := range picks {
 		pick := p.ProtoPick()
 		pick.Pinned = pinned[id]
 		view(id, p.MachineID).ModelPick = pick
 	}
-	convpins.ApplyPlacementViews(views, view, cfg.AgentConversations, cfg.Main, cfg.BackgroundSupervisor, s.supervisors(ctx).ActiveIDs(ctx), validSessionID)
+	convpins.ApplyPlacementViews(views, view, cfg.AgentConversations, cfg.Main, cfg.BackgroundSupervisor, activeIDs, validSessionID)
 	return views, view, titles, partial
 }
 
-// snapshot reads the non-card parts; unreadable parts are left out of a partial snapshot. The to-dos and the work
-// must be loaded already (publishSnapshot): it only reads them, and is partial while they are not.
 func (s *Service) snapshot(ctx context.Context) Snapshot {
-	cfg := s.settings(ctx)
+	return s.snapshotWith(ctx, s.prefs.profile.Preload(ctx, s.store, withProfileDigest, s.logf))
+}
+
+// Only the preloaded profile and in-memory updates are available under the build lock.
+func (s *Service) snapshotWith(ctx context.Context, pre settings.ProfileSnapshotLoad[storedSettings]) Snapshot {
+	_, savedOK, last, _ := s.prefs.profile.ResolveForSnapshot(pre)
+	if !savedOK {
+		rejectTodoListCache(ctx)
+	}
+	raw, _ := settings.ProfileValue(last)
+	cfg := s.effective(ctx, raw)
+	// Schedule location and cold relay and Inbox loads run through shared callbacks.
+	ctx = context.WithValue(ctx, &s.prefs.profile, &cfg)
 	views, view, titles, partial := s.seedBookSessionViews(ctx, cfg)
 	hosted := func(id string) *SessionView { // a missing row's computer is the one hosting id
 		return swarmboard.SessionViewOf(views, id, func() string { return s.directionMachine(ctx, cfg, id) })
 	}
-	snap := Snapshot{Partial: partial, TasksKernel: true}
 	directions, ok := s.directionViews(ctx)
-	snap.Partial = snap.Partial || !ok
+	snap := Snapshot{Partial: partial || !ok, TasksKernel: true}
 	for id, d := range directions {
 		hosted(id).Direction = d
 	}
-	// The same canonical name as the direction tree is the active conversation's
-	// identity on every client. Keep its stored ordinary title for when it ends.
+	// Show active names from the direction tree without changing the stored titles.
 	for id, name := range s.directionSessionNames(ctx, cfg, titles) {
 		if d := s.directionOf(id); name != "" && (d == nil || d.Outside == nil) {
 			hosted(id).Title = name
 		}
 	}
 	snap.Tasks = s.schedule().TaskViews(ctx)
-	snap.Partial = snap.Partial || snap.Tasks == nil
 	snap.Todos = s.loadedTodoReport()
-	snap.Partial = snap.Partial || snap.Todos == nil
-	snap.Profile = s.profile(ctx, snap.Tasks, snap.Todos)
-	snap.Partial = snap.Partial || snap.Profile == nil
+	snap.Profile = s.profileWith(ctx, cfg, savedOK, snap.Tasks, snap.Todos)
 	snap.Channels = s.channelsReport()
-	snap.Partial = snap.Partial || snap.Channels == nil
-	queued, ok := s.queuedRelays()
+	snap.Partial = snap.Partial || snap.Tasks == nil || snap.Todos == nil || snap.Profile == nil || snap.Channels == nil
+	queued, ok := s.queuedRelaysWith(context.WithoutCancel(ctx))
 	snap.Partial = snap.Partial || !ok
 	for id, q := range queued {
 		hosted(id).Queued = q
@@ -2025,6 +2046,9 @@ func (s *Service) InteractionResolved(ctx context.Context, r InteractionResolved
 	s.taskPlanApproval()
 	s.taskAnswered(ctx, r.Interaction, r.Resolution, r.Status)
 	s.cardDecisions(ctx, r.Interaction, r.Resolution, r.Status)
+	if r.Status != "failed" {
+		s.bridgeApproval(ctx, r)
+	}
 	s.escalatedResolved(ctx, r.Interaction, r.Resolution, r.Status) // an approval the user gave on an escalation (ask_route.go)
 	// A quiet task's waiting notice may still be in its delay window or queued behind a turn: drop it now unless the
 	// task still waits on another card. An agent machine the recheck cannot reach is not an answer, so the notice
@@ -2041,6 +2065,7 @@ func (s *Service) InteractionResolved(ctx context.Context, r InteractionResolved
 // SessionsChanged: messages from other conversations go to those no longer running; the todos follow the list
 // (todo_sessions.go).
 func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
+	ctx = bgDeletionReadCtx(ctx)
 	s.todoListResponses.sessions.Invalidate(d.MachineID)
 	if f := s.sessionsSeen; f != nil {
 		f(d)

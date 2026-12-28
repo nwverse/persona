@@ -26,6 +26,7 @@ import persona.core.domain.inbox.InboxInteraction
 import persona.core.domain.inbox.InboxItem
 import persona.core.domain.sort.AgentPreferences
 import persona.core.domain.sort.AgentSession
+import persona.core.domain.tasks.ownerPendingCards
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
@@ -368,7 +369,7 @@ class RealInboxRepository(
         }
         scope.launch {
             combine(sessions.sessions, interactions.pending, sessions.listStatus) { agents, waiting, status ->
-                Triple(agents.map { AgentSession(it) }, waiting.filterNot { it.isDisplayMirror }.map {
+                Triple(agents.map { AgentSession(it) }, waiting.ownerPendingCards().map {
                     val askLine = inboxInteractionAskLine(it)
                     InboxInteraction(it.id, it.machineId, it.sessionId, it.createdAt,
                         agents.firstOrNull { agent -> agent.key == it.sessionKey }?.displayTitle.orEmpty(), it.summary, it.headline.shown,
@@ -1949,8 +1950,10 @@ class RealInboxRepository(
 
     suspend fun acceptLarkWindow(feedId: String, raw: List<JsonObject>, manager: String? = null) {
         val transport = requireTransport()
+        // The page that read [raw] holds a window of its own: this copy has no reader whose leaving would trim it.
         val window = synchronized(windowsLock) {
-            windows[feedId]?.takeIf { it.manager == manager } ?: Window(transport, feedId, null, manager).also { windows[feedId] = it }
+            windows[feedId]?.takeIf { it.manager == manager }
+                ?: Window(transport, feedId, null, manager).also { windows[feedId] = it; trimWindows() }
         }
         window.raw = raw
         window.state.value = window.state.value.copy(messages = raw.map { message(it, window) })
@@ -1995,11 +1998,18 @@ class RealInboxRepository(
             }
         }
 
-    /** Retain at most eight idle windows, evicting least recently opened first; policy, unmeasured. */
+    /**
+     * Retain at most eight idle windows, evicting least recently opened first; policy, unmeasured. A chat with a reply still
+     * to send stays: its retry has no page to name a manager and goes to the one the chat was opened as ([openedManager]).
+     */
     private fun trimWindows(limit: Int = 8) {
-        val idle = windows.entries.filter { it.value.users == 0 }
+        val unsent = outbox.value.filter { it.state != "sent" }.mapNotNull { (it.target as? ReplyTarget.Lark)?.feedId }
+        val idle = windows.entries.filter { (_, window) -> window.users == 0 && unsent.none { window.holds(it) } }
         idle.take((idle.size - limit).coerceAtLeast(0)).forEach { windows.remove(it.key) }
     }
+
+    /** The chats whose messages are held here, least recently used first (tests). */
+    internal fun heldLarkWindows(): List<String> = synchronized(windowsLock) { windows.keys.toList() }
 
     private fun windowKey(window: Window) = "${window.source.scope}:lark:${window.feedId}:${window.around}"
     private suspend fun restoreWindow(window: Window) = window.lock.withLock {
@@ -2166,6 +2176,9 @@ class RealInboxRepository(
     private fun sendPath(target: String): List<String> =
         if (target.startsWith("thread:")) listOf("lark", "messages", target.removePrefix("thread:"), "replies")
         else listOf("lark", "conversations", target, "messages")
+
+    private fun Window.holds(target: String): Boolean =
+        if (target.startsWith("thread:")) raw.any { it.optional("id") == target.removePrefix("thread:") } else feedId == target
 
     /** The manager the chat [target] (a feed, or `thread:` and its root message) is open as here; null: none named. */
     private fun openedManager(target: String): String? = synchronized(windowsLock) {

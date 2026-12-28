@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { normalizeComposerSlot, resolveComposerLayout, type ComposerEntry } from "../views/chat/composer-layout/resolve";
+import { COMPOSER_VOICE_CALL, normalizeComposerSlot, resolveComposerLayout, type ComposerEntry } from "../views/chat/composer-layout/resolve";
+import {
+  COMPOSER_QUOTA_RING,
+  projectComposerQuotaRing,
+} from "../views/chat/composer-quota-ring-placements";
 import {
   CONVERSATION_HEADER_REGION, isHeaderPlacementID, projectConversationHeaderPlacements, resolveConversationHeaderPlacements,
 } from "../views/chat/conversation-header-placements";
@@ -75,6 +79,25 @@ const actions = uIPlacementRegionID("core/composer.actions");
 const status = uIPlacementRegionID("core/composer.status-bar");
 const webEntry = (id: UIPlacementID): UIPlacementEntry => ({ id, binding: { hosts: ["web"] }, visibility: "pinned" });
 const webCatalog = fixture.web.choices.map(({ id }) => webEntry(id));
+// The fixture lists every dock and form of the first Web catalog. What Web releases of them since the Standard template
+// (#44011) is here: the branch after the permission, the context ring by the model, no source and no quota.
+const releasedVariant = (id: string, variants: readonly UIPlacementEntryVariantID[]) =>
+  id === "core/message.turn-usage" ? variants.at(-1) : variants[0];
+const inputRow: Record<string, { left: string[]; right: string[] }> = {
+  neither: {
+    left: ["core/composer.open-attachments", "core/composer.permission-mode", "core/composer.status-workspace"],
+    right: ["core/composer.model", "core/composer.context-meter", "module/voice/dictation"],
+  },
+  actions: {
+    left: ["core/composer.open-attachments", "core/composer.permission-mode", "core/composer.status-workspace"],
+    right: ["core/composer.context-meter", "core/composer.model", "module/voice/dictation"],
+  },
+};
+inputRow.status = inputRow.neither!;
+inputRow.both = {
+  left: ["core/composer.open-attachments", "core/composer.status-workspace", "core/composer.permission-mode"],
+  right: inputRow.actions!.right,
+};
 const ids = (entries: readonly ComposerEntry[]) => entries.map(({ id }) => id);
 
 function snapshot(baseline: UIPlacementBucket[], overrides: UIPlacementBucket[] = []): PublicPlacements {
@@ -106,10 +129,10 @@ describe.each(fixture.web.scopes)("%s Web entry presentation", (scope) => {
       for (const variant of [...variants, undefined]) {
         const edit = variant === undefined ? { id, visibility } : { id, visibility, variant };
         const source = snapshot(baseline, [{ scope, region_id, entries: [edit] }]);
-        source.recommendation.baseline = [...baseline, { scope, region_id, entries: [{ id, variant: variants[0] }] }];
+        source.recommendation.baseline = [...baseline, { scope, region_id, entries: [{ id, variant: releasedVariant(id, variants) }] }];
         source.recommendation.entry_choices = [{ ...choice, scope }];
         const saved = negotiated(source, scope, [{ ...webEntry(id), ...edit }], region_id);
-        const expected = variant ?? variants[0];
+        const expected = variant ?? releasedVariant(id, variants);
         if (region_id === MESSAGE_FOOTER_REGION) {
           const footer = resolveMessageFooterPlacements(saved, factor);
           expect(footer.turnUsageVariant).toBe(expected);
@@ -136,6 +159,20 @@ describe.each(fixture.web.scopes)("%s Web entry presentation", (scope) => {
           expect(projectSidebarFooter(saved, factor)).toMatchObject({ spacesVariant: expected, showSpaces: visibility === "pinned" });
         } else if (region_id === SIDEBAR_FOOTER_REGION && id === NAV_SIDEBAR_USAGE) {
           expect(projectSidebarFooter(saved, factor)).toMatchObject({ usageVariant: expected, showUsage: visibility === "pinned" });
+        } else if (region_id === uIPlacementRegionID("core/composer.trailing-actions")) {
+          if (id === COMPOSER_QUOTA_RING) {
+            expect(projectComposerQuotaRing(saved, factor).showRing).toBe(visibility !== "hidden");
+          } else {
+            const plan = resolveComposerLayout(saved, factor);
+            expect(plan.visibility[id as ComposerEntry["id"]]).toBe(visibility);
+            if (visibility === "pinned") {
+              expect(plan.inComposerRight.some((entry) => entry.id === id)).toBe(true);
+              expect(plan.hidden.some((entry) => entry.id === id)).toBe(false);
+            } else {
+              expect(plan.inComposerRight.some((entry) => entry.id === id)).toBe(false);
+              expect(plan.hidden.some((entry) => entry.id === id)).toBe(true);
+            }
+          }
         } else {
           throw new Error(`No Web projection for ${region_id}: ${id}`);
         }
@@ -185,13 +222,23 @@ describe.each(fixture.web.scopes)("%s Composer behavior", (scope) => {
       const original = resolveComposerLayout(legacy, factor, scene);
       expect(resolveComposerLayout(before, factor, scene)).toEqual(original);
       const saved = resolveComposerLayout(after, factor, scene);
-      // The dock inventory includes the hidden tail. It must not shift any visible controls.
-      expect(ids(saved.inComposer)).toEqual(sample.inComposer.filter((id) => !fixture.web.hidden.includes(id)));
-      expect(ids(saved.bottomBar)).toEqual(scene === "agent" ? sample.bottomBar : ["core/composer.status-source", fixture.edit.id]);
+      const row = inputRow[sample.name]!;
+      const inScene = (id: string) => scene === "agent" || id !== "core/composer.status-workspace";
+      expect(ids(saved.inComposerLeft)).toEqual(row.left.filter(inScene));
+      expect(ids(saved.inComposerRight).filter((id) => id !== COMPOSER_VOICE_CALL)).toEqual(row.right);
+      const statusChosen = sample.baseline.some((bucket) => bucket.region_id === status);
+      expect(ids(saved.bottomBar)).toEqual(!statusChosen ? [] : scene === "agent"
+        ? ["core/composer.status-quota", "core/composer.status-source"] : ["core/composer.status-source"]);
       expect(ids(saved.overflow)).toEqual(fixture.web.overflow);
-      expect(ids(saved.hidden)).toEqual(fixture.web.hidden);
-      expect(ids(original.hidden)).toEqual(fixture.web.hidden);
-      expect(saved.variants).toEqual({ [fixture.edit.id]: fixture.edit.variant });
+      const untouched = scene === "agent" ? ["core/composer.status-source", "core/composer.status-quota"] : ["core/composer.status-source"];
+      const byID = (list: string[]) => [...list].sort();
+      const hidden = byID([...fixture.web.hidden, ...(statusChosen ? [] : untouched)]);
+      expect(byID(ids(saved.hidden))).toEqual(hidden);
+      expect(byID(ids(original.hidden))).toEqual(hidden);
+      expect(saved.variants).toEqual({
+        [fixture.edit.id]: fixture.edit.variant, "core/composer.model": "model",
+        ...(scene === "agent" ? { "core/composer.status-workspace": "branch" } : {}),
+      });
       expect(ids(saved.bottomBar)).toEqual(ids(original.bottomBar));
       expect(saved.inComposer).toEqual(original.inComposer);
     }

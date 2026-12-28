@@ -27,6 +27,12 @@ the closing reply and explicit receipts, not from what started the round, and co
 stands for. An app already installed cannot learn a new rule: give it a field it already obeys, on the display copy only.
 Such a field cannot be taken back, so set it only on a round that has ended, and never send it behind the app's cursor.
 
+The same gap hid failures twice (#45094). A page says why a round is locked, and the web first folded failed rounds by an
+older, looser rule of its own. Relying on the hub's verdict instead still hid them: the startup read, an `after_seq`
+catch-up and the last round of a `before_seq` page carry neither verdict nor mark. The raw items say on every path that a
+round failed, so the web now reads that from them, and shared cases hold both sides to one rule. The whole-page test had
+passed because its mock hub always sent a verdict. A mock must leave out what the real answer leaves out.
+
 ## Inline HTML is not one Markdown node (#9420)
 
 An inline script or style can have its tags in separate raw HTML nodes and its body in ordinary text, emphasis or code-span nodes. Track the hidden element across nodes when building searchable prose, but keep literal code examples and ordinary preview formatting. Render separate source fields independently so an unclosed tag in one cannot hide text from another; test the real search index, not only the text helper.
@@ -534,6 +540,11 @@ Codex can append a command completion after `task_complete`. It remains visible 
 advance `LastActivity` or `updated_at`: doing so makes a finished, seen turn look newly completed. If a bounded
 read starts after the turn closed, recover its state from the previous read or bounded lookback before using the
 command's timestamp.
+
+A command killed on shutdown ends behind `turn_aborted` too, with exit code -1. Restart recovery must not take that
+end for new work. Its recorded duration shows that it began before the interruption, and its outcome stays unknown.
+One continuation goes on with the turn and names the command, so the model checks its effect before repeating it.
+Judge how recent the turn is by the interruption. A command can run for longer than the idle limit with no other line.
 
 ## Antigravity background results can complete in place (#13594)
 

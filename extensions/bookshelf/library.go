@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // maxBookBytes: larger files are listed but not opened.
@@ -117,11 +119,16 @@ func (l *Library) List() ([]Entry, error) {
 			}
 			return nil
 		}
+		// Never follow a symbolic link: a link inside the books folder can
+		// point at any file the hub user can read outside it.
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
 		if strings.HasPrefix(name, ".") || formatOf(name) == "" || len(out) >= maxBooks {
 			return nil
 		}
-		info, err := os.Stat(p) // follows a symlink to a book
-		if err != nil || !info.Mode().IsRegular() {
+		info, err := os.Lstat(p) // re-check the entry after the walk, closing the swap race
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			return nil
 		}
 		rel, _ := filepath.Rel(l.Dir, p)
@@ -155,6 +162,69 @@ func fileTitle(e Entry) string {
 	return strings.TrimSuffix(filepath.Base(e.Path), filepath.Ext(e.Path))
 }
 
+// errBookOutside reports a book entry whose relative path escapes the library.
+var errBookOutside = errors.New("book path is outside the books folder")
+
+// errBookChanged reports that a book path was replaced by a different file
+// between Lstat and Open, or became a symlink.
+var errBookChanged = errors.New("book file changed while opening")
+
+// bookRel returns the cleaned relative path for an entry, deriving it from Path
+// when Rel is empty, and rejects absolute or traversing paths that leave Dir.
+func bookRel(l *Library, e Entry) (string, error) {
+	rel := e.Rel
+	if rel == "" {
+		r, err := filepath.Rel(l.Dir, e.Path)
+		if err != nil {
+			return "", err
+		}
+		rel = r
+	}
+	rel = filepath.Clean(filepath.FromSlash(rel))
+	if rel == "." || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", errBookOutside
+	}
+	return rel, nil
+}
+
+// openBookFile opens a book through the library root so every path component
+// (including intermediate directories) is confined to Dir. It Lstats the
+// relative path inside the root, opens it through the root, and requires the
+// opened descriptor to be the same regular, non-symlink inode, closing both
+// the middle-directory symlink escape and the Lstat-to-Open swap window.
+func openBookFile(l *Library, e Entry) (*os.File, os.FileInfo, error) {
+	rel, err := bookRel(l, e)
+	if err != nil {
+		return nil, nil, err
+	}
+	root, err := os.OpenRoot(l.Dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer root.Close()
+	linfo, err := root.Lstat(rel)
+	if err != nil {
+		return nil, nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("not a regular book file")
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, nil, err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		_ = f.Close()
+		return nil, nil, errBookChanged
+	}
+	return f, finfo, nil
+}
+
 // meta is a book's title and author, cheap: an epub's from its OPF, a txt's from its name (and an author line, 作者：…).
 func (l *Library) meta(e Entry) (string, string) {
 	l.mu.Lock()
@@ -167,26 +237,31 @@ func (l *Library) meta(e Entry) (string, string) {
 	switch e.Format {
 	case "epub":
 		if e.Size <= maxBookBytes {
-			if f, err := os.Open(e.Path); err == nil {
-				if t, a, err := EpubMeta(f, e.Size); err == nil {
-					if t != "" {
-						title = t
+			if f, info, err := openBookFile(l, e); err == nil {
+				if info.Size() <= maxBookBytes {
+					if t, a, err := EpubMeta(f, info.Size()); err == nil {
+						if t != "" {
+							title = t
+						}
+						author = a
 					}
-					author = a
 				}
-				f.Close()
+				_ = f.Close()
 			}
 		}
 	case "txt":
-		if f, err := os.Open(e.Path); err == nil {
-			head := make([]byte, 4096)
-			n, _ := f.Read(head)
-			f.Close()
-			if b, err := ParseTXT(e.Path, trimPartial(head[:n])); err == nil {
-				author = b.Author
+		if f, _, err := openBookFile(l, e); err == nil {
+			head, readErr := io.ReadAll(io.LimitReader(f, 4096))
+			_ = f.Close()
+			if readErr == nil {
+				if b, err := ParseTXT(e.Path, trimPartial(head)); err == nil {
+					author = b.Author
+				}
 			}
 		}
 	}
+	title = cleanTitle(title)
+	author = cleanTitle(author)
 	l.mu.Lock()
 	if l.metas == nil {
 		l.metas = map[string]metaCache{}
@@ -196,13 +271,38 @@ func (l *Library) meta(e Entry) (string, string) {
 	return title, author
 }
 
-// trimPartial drops a cut character at the end of a file's first bytes (so UTF-8 stays valid).
+// trimPartial drops an incomplete trailing character from a prefix read of a
+// text file so UTF-8 and UTF-16 encoding detection stays accurate.
 func trimPartial(b []byte) []byte {
-	for i := 0; i < 4 && len(b) > 0; i++ {
-		if b[len(b)-1] < 0x80 {
-			return b
+	if len(b) == 0 {
+		return b
+	}
+	if bytes.HasPrefix(b, []byte{0xFF, 0xFE}) || bytes.HasPrefix(b, []byte{0xFE, 0xFF}) {
+		if len(b)%2 != 0 {
+			b = b[:len(b)-1]
 		}
-		b = b[:len(b)-1]
+		if len(b) >= 4 {
+			var last uint16
+			if b[0] == 0xFF {
+				last = uint16(b[len(b)-2]) | uint16(b[len(b)-1])<<8
+			} else {
+				last = uint16(b[len(b)-2])<<8 | uint16(b[len(b)-1])
+			}
+			if last >= 0xD800 && last <= 0xDBFF {
+				b = b[:len(b)-2]
+			}
+		}
+		return b
+	}
+	if utf8.Valid(b) {
+		return b
+	}
+	for cut := 1; cut <= 3 && cut <= len(b); cut++ {
+		prefix := b[:len(b)-cut]
+		tail := b[len(b)-cut:]
+		if !utf8.FullRune(tail) && utf8.Valid(prefix) {
+			return prefix
+		}
 	}
 	return b
 }
@@ -218,15 +318,18 @@ func (l *Library) Open(e Entry) (*Book, error) {
 	if e.Size > maxBookBytes {
 		return nil, fmt.Errorf("file too large (%d MB); books up to %d MB open", e.Size>>20, maxBookBytes>>20)
 	}
-	f, err := os.Open(e.Path)
+	f, info, err := openBookFile(l, e)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if info.Size() > maxBookBytes {
+		return nil, fmt.Errorf("file too large (%d MB); books up to %d MB open", info.Size()>>20, maxBookBytes>>20)
+	}
 	var b *Book
 	switch e.Format {
 	case "epub":
-		b, err = ParseEPUB(f, e.Size)
+		b, err = ParseEPUB(f, info.Size())
 	case "txt":
 		var raw []byte
 		raw, err = io.ReadAll(io.LimitReader(f, maxBookBytes+1))
@@ -243,7 +346,7 @@ func (l *Library) Open(e Entry) (*Book, error) {
 		return nil, err
 	}
 	if b.Title == "" {
-		b.Title = fileTitle(e)
+		b.Title = cleanTitle(fileTitle(e))
 	}
 	l.mu.Lock()
 	if l.books == nil {

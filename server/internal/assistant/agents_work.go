@@ -240,6 +240,7 @@ type workBook struct {
 	testEvents []db.WorkEvent
 	// eventWrites are the work events and model counts still on their way to the store (the tests wait on them).
 	eventWrites sync.WaitGroup
+	events      agentdelivery.WorkEventQueue
 }
 
 func (b *workBook) init() {
@@ -274,11 +275,11 @@ type approval struct {
 
 func (a approval) covers(w *proto.WorkState) bool { return cardpolicy.ApprovalCovers(a.then, w) }
 
-// triedTurn is a turn a triage was attempted on: a failed one is tried again after workRetryTriage, not every tick.
-// read is what an attempt read of the turn (triageRead), which the attempts after it on the same turn use again.
+// triedTurn keeps the last attempt and its transcript for retries of the same turn.
 type triedTurn struct {
-	turn, at time.Time
-	read     *turnRead
+	turn, at    time.Time
+	read        *turnRead
+	modelFailed bool // a skipped turn also records an attempt, but never needs an idle retry
 }
 
 // turnRead is a session's latest turn as triage read it: what the user asked, its last reply and the exact items.
@@ -545,7 +546,7 @@ func (s *Service) loadWork(ctx context.Context) bool {
 			forgot = append(forgot, e)
 			continue
 		}
-		if c, ok := v.session(e.MachineID, e.SessionID); ok {
+		if c, ok := agentdelivery.RetrySession(e, v.session); ok {
 			if retired, recovered := retiredRetry(c, e); recovered {
 				rows[i] = retired
 				forgot = append(forgot, retired)
@@ -640,26 +641,14 @@ func (s *Service) saveWork(e db.SessionWork) {
 // startEventWrite serializes new event writes with fixture teardown. A stopped service starts no new write.
 func (s *Service) startEventWrite(write func()) {
 	s.work.mu.Lock()
-	if s.runCtx().Err() != nil {
-		s.work.mu.Unlock()
-		return
+	defer s.work.mu.Unlock()
+	if s.runCtx().Err() == nil {
+		s.work.eventWrites.Go(write)
 	}
-	s.work.eventWrites.Add(1)
-	s.work.mu.Unlock()
-	go func() {
-		defer s.work.eventWrites.Done()
-		write()
-	}()
 }
 
 func (s *Service) workEvent(machine, session, kind string, detail map[string]any) {
-	e := db.WorkEvent{At: time.Now().UTC(), MachineID: machine, SessionID: session, Kind: kind, Detail: detail}
-	st := s.workDB()
-	if st == nil {
-		s.rememberWorkEvent(e)
-		return
-	}
-	s.startEventWrite(func() { s.writeWorkEvent(context.Background(), st, e) })
+	s.workEventAt(machine, session, kind, time.Now(), detail)
 }
 
 // workEventAt is workEvent for something that happened at a time the caller knows (the hub's report of when it took
@@ -671,7 +660,9 @@ func (s *Service) workEventAt(machine, session, kind string, at time.Time, detai
 		s.rememberWorkEvent(e)
 		return
 	}
-	s.startEventWrite(func() { s.writeWorkEvent(context.Background(), st, e) })
+	s.work.mu.Lock()
+	defer s.work.mu.Unlock()
+	s.work.events.Enqueue(s.runCtx(), st, e, &s.work.eventWrites, s.logf)
 }
 
 // workEventNow writes on the caller's stack: a synchronous hub report is already bounded by its caller, while an

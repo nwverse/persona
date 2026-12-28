@@ -582,8 +582,11 @@ func TestAttachReplacementPreservesSessionOwnership(t *testing.T) {
 	if err := d.Deliveries().Once("accepted", func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
+	scan := []host.Agent{claudeIn("w1:p8", sidC, proto.StatusIdle)} // no Codex is left
+	left := bindReadonlyReport(t, old, "w1:p9", sidB)
+	waitFor(t, "a scan of the connection served to end a grant", func() bool { old.setAgents(scan); return !old.readonlyReports.Has(left) })
 	tok := bindReadonlyReport(t, old, "w1:p2", sidA)
-	old.agents = map[string]host.Agent{sidA: {Agent: "codex", PaneID: "w1:p2"}}
+	seedLiveAgentsLocked(old, map[string]host.Agent{sidA: {Agent: "codex", PaneID: "w1:p2"}})
 	m, c := net.Pipe()
 	defer m.Close()
 	r.extra <- c
@@ -606,11 +609,25 @@ func TestAttachReplacementPreservesSessionOwnership(t *testing.T) {
 		t.Fatal("replacement lost the resident session directory")
 	}
 	next.mu.Lock()
-	next.panes, next.agents = old.panes, old.agents
+	next.panes = old.panes
+	// The successor loads its session state and host inventory asynchronously. Until that settles its presence judges
+	// the carried grant pending even though the shared registry kept it: wait for the very condition Check uses, with
+	// waitFor, rather than a fixed delay or accepting pending.
+	ready := func() bool { return next.readonlyPresenceLocked().ReadyFor("w1:p2") }
+	next.mu.Unlock()
+	waitFor(t, "the replacement connection's presence to be ready for the carried pane", func() bool {
+		next.mu.Lock()
+		defer next.mu.Unlock()
+		return ready()
+	})
+	next.mu.Lock()
 	_, status := next.readonlyReports.Check(tok, next.readonlyPresenceLocked())
 	next.mu.Unlock()
 	if next.readonlyReports != old.readonlyReports || status != "live" {
 		t.Fatalf("replacement lost the carried reporting grant: status=%s", status)
+	}
+	if old.setAgents(scan); !next.readonlyReports.Has(tok) {
+		t.Fatal("a late scan of the replaced connection ended its successor's grant")
 	}
 	if err := next.execution().Deliveries().Once("accepted", func() error { t.Fatal("resent accepted input"); return nil }); err != nil {
 		t.Fatal(err)

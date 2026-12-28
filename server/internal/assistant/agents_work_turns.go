@@ -221,15 +221,16 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 		}
 		return
 	}
-	revisitSettle := false
+	var revisitSettle, modelFailed bool
 	defer func() {
 		s.work.mu.Lock()
 		delete(s.work.triaging, k)
 		delete(s.work.generation, k)
-		// A turn with its work state is not tried again: what was read of it goes (kept for the retries, triageRead).
-		if e, ok := s.work.entries[k]; ok && sameTurn(c, e.TurnAt) && s.work.tried[k].read != nil {
-			t := s.work.tried[k]
-			t.read = nil
+		if t, ok := s.work.tried[k]; ok && sameTurn(c, t.turn) {
+			t.modelFailed = modelFailed
+			if e := s.work.entries[k]; e != nil && sameTurn(c, e.TurnAt) {
+				t.read = nil // a settled turn no longer needs its cached transcript
+			}
 			s.work.tried[k] = t
 		}
 		s.work.mu.Unlock()
@@ -318,6 +319,7 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 		var err error
 		w, same, err = s.triageTurnModel(mctx, v, machine, c)
 		if err != nil {
+			modelFailed = true
 			s.logf("triage %s/%s: %v", machine, short(c.SessionID), err)
 			s.workEvent(machine, c.SessionID, "failed", map[string]any{"error": clip(err.Error(), 200)})
 			return
@@ -535,7 +537,7 @@ func (s *Service) stopOrphanTurn1Replacement(ctx context.Context, mid, sid strin
 	sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 	defer scancel()
 	if err := s.stopContinuedAgent(sctx, TodoAgent{MachineID: mid, SessionID: sid}, proto.Session{MachineID: mid, SessionID: sid, Status: proto.StatusWorking}, true, nil); err != nil &&
-		!stopErrSaysSessionGone(err, sid) && !taskapp.IsNoTerminalStopError(err) {
+		!taskapp.StopErrSaysSessionGone(err, sid) && !taskapp.IsNoTerminalStopError(err) {
 		s.logf("turn1 failover: stop orphan %s/%s: %v", mid, short(sid), err)
 	}
 }
@@ -605,7 +607,7 @@ func (s *Service) workTurn1FailoverPending(ctx context.Context, t Todo, c proto.
 	if _, _, ok := agentdelivery.WorkTurn1SessionEligible(c, s.isReviewer(c.MachineID, c.SessionID), s.meetingHooks().TurnNow(c.MachineID, c.SessionID)); !ok {
 		return false
 	}
-	if s.taskStartOnWay(t.ID) {
+	if s.tasks.starts.TaskStartOnWay(t.ID) {
 		return true
 	}
 	if !c.UpdatedAt.IsZero() && time.Since(c.UpdatedAt) > workBackfill {
@@ -655,14 +657,14 @@ func (s *Service) tryWorkTurn1Failover(ctx context.Context, machine string, c pr
 	if !ok || !s.workTurn1TodoEligible(todo, machine, c.SessionID) {
 		return false, false
 	}
-	claim, claimed := s.claimTaskStart(todo.ID)
+	claim, claimed := s.tasks.starts.Claim(todo.ID)
 	if !claimed {
 		return false, true
 	}
 	var started proto.Session
 	var settleAfterClaim bool
 	defer func() {
-		s.endTaskStart(todo.ID, claim, started)
+		s.tasks.starts.Finish(claim, started, false)
 		if settleAfterClaim {
 			s.scheduleTaskTurnSettle(context.WithoutCancel(ctx), machine, c.SessionID)
 		}
@@ -758,7 +760,7 @@ func (s *Service) tryWorkTurn1Failover(ctx context.Context, machine string, c pr
 		},
 		func(rec assistantwire.PlanTurn1Failover) bool {
 			if plan != nil {
-				if _, err := s.patchPlanTaskOptsChecked(linkCtx, plan.ID, idx, nil, func(pTask *PlanTask) error {
+				if _, err := s.editPlanTask(linkCtx, plan.ID, idx, nil, func(pTask *PlanTask) error {
 					if pTask.Turn1Failover != nil {
 						return errors.New("turn1 failover already recorded")
 					}
@@ -787,7 +789,7 @@ func (s *Service) tryWorkTurn1Failover(ctx context.Context, machine string, c pr
 			sctx, scancel := context.WithTimeout(linkCtx, 10*time.Second)
 			err := s.stopContinuedAgent(sctx, oldAgent, c, true, nil)
 			scancel()
-			if err != nil && !stopErrSaysSessionGone(err, oldAgent.SessionID) && !taskapp.IsNoTerminalStopError(err) {
+			if err != nil && !taskapp.StopErrSaysSessionGone(err, oldAgent.SessionID) && !taskapp.IsNoTerminalStopError(err) {
 				return fmt.Errorf("stop old session %s/%s: %w", machine, short(c.SessionID), err)
 			}
 			s.endSessionCards(machine, c.SessionID)

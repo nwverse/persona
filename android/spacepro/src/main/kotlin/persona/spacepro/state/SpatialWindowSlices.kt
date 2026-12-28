@@ -69,6 +69,7 @@ internal data class RemoteScreenWindowSlice(
     val hasCredentials: Boolean,
     val machinesEmpty: Boolean,
     val boundMachineOffline: Boolean = false,
+    val screenShareOff: Boolean = false,
     val selectedLanguageTag: String,
     val workspaceMode: WorkspaceMode = WorkspaceMode.Unpaired,
     val hubGeneration: Long = 0L,
@@ -83,15 +84,27 @@ internal fun SpatialUiState.toRemoteScreenWindowSlice(
     launchFocusEpoch: Long? = null,
 ): RemoteScreenWindowSlice {
     val demo = workspaceMode == WorkspaceMode.Demo || remoteScreenCredentials?.demoMode == true
-    val effectiveMachineId = boundMachineId ?: activeRemoteScreenMachineId
+    val effectiveMachineId = if (demo) {
+        DemoWindowTargets.resolveRemoteMachine(this, boundMachineId ?: activeRemoteScreenMachineId)?.id
+            ?: boundMachineId ?: activeRemoteScreenMachineId
+    } else {
+        boundMachineId ?: activeRemoteScreenMachineId
+    }
     val listedMachine = effectiveMachineId?.let { id -> machineById[id] }
     val offline = listedMachine != null && !demo && !listedMachine.online
     val excluded = launchFocusEpoch != null && launchFocusEpoch < remoteScreenFocusEpoch
     return RemoteScreenWindowSlice(
-        target = if (excluded) null else if (boundMachineId != null) remoteScreenTargetFor(boundMachineId) else remoteScreenTarget,
+        target = if (excluded) {
+            null
+        } else if (boundMachineId != null || demo) {
+            effectiveMachineId?.let(::remoteScreenTargetFor)
+        } else {
+            remoteScreenTarget
+        },
         hasCredentials = remoteScreenCredentials != null,
         machinesEmpty = machines.isEmpty(),
         boundMachineOffline = offline,
+        screenShareOff = !screenShareAllowed,
         selectedLanguageTag = selectedLanguageTag,
         workspaceMode = workspaceMode,
         hubGeneration = machineTelemetry.hubGeneration,
@@ -133,6 +146,7 @@ internal data class DetachedAgentWindowSlice(
     val workspaceMode: WorkspaceMode,
     val selectedLanguageTag: String,
     val hubFeatures: Set<String>,
+    val hubModuleFlags: Set<String> = emptySet(),
     val hubGeneration: Long = 0L,
     val demoSessionGens: Set<Long> = emptySet(),
     val detachedFocusEpoch: Long = 0L,
@@ -202,6 +216,7 @@ internal data class DetachedAgentWindowSlice(
             workspaceMode = workspaceMode,
             selectedLanguageTag = selectedLanguageTag,
             hubFeatures = hubFeatures,
+            hubModuleFlags = hubModuleFlags,
             machines = listOfNotNull(computer),
             sessions = listOfNotNull(session),
             pendingInteractions = scopedPending,
@@ -242,10 +257,19 @@ internal data class DetachedAgentWindowSlice(
 }
 
 internal fun SpatialUiState.toDetachedAgentWindowSlice(
-    targetKey: SessionKey?,
+    requestedTargetKey: SessionKey?,
     launchFocusEpoch: Long? = null,
 ): DetachedAgentWindowSlice {
     val excluded = launchFocusEpoch != null && launchFocusEpoch < detachedFocusEpoch
+    val targetKey = if (excluded) {
+        null
+    } else {
+        DemoWindowTargets.resolveAgentSession(
+            state = this,
+            requestedMachineId = requestedTargetKey?.machineId,
+            requestedSessionId = requestedTargetKey?.sessionId,
+        ) ?: requestedTargetKey
+    }
     val rawSession = if (excluded) {
         null
     } else {
@@ -273,6 +297,7 @@ internal fun SpatialUiState.toDetachedAgentWindowSlice(
         workspaceMode = workspaceMode,
         selectedLanguageTag = selectedLanguageTag,
         hubFeatures = hubFeatures,
+        hubModuleFlags = hubModuleFlags,
         hubGeneration = machineTelemetry.hubGeneration,
         demoSessionGens = demoSessionGens,
         detachedFocusEpoch = detachedFocusEpoch,

@@ -15,6 +15,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext/history"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -22,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -226,7 +228,7 @@ func checkMessageAuthorization(g StandingAuthorization) error {
 func validMessageChat(target string) bool { return outboundvoice.ValidMessageChat(target) }
 func messageTarget(thread string) string  { return outboundvoice.MessageTarget(thread) }
 
-// larkChatFeed is the chat a Lark thread names: "chat:<feed>", "chat:<account>:<feed>" (migratedThread).
+// larkChatFeed is the chat a Lark thread names: "chat:<feed>", "chat:<account>:<feed>" (record.MigratedThread).
 func larkChatFeed(thread string) (string, bool) { return outboundvoice.LarkChatFeed(thread) }
 
 func (s *Service) outboundIdentity(ctx context.Context) (string, error) {
@@ -408,8 +410,8 @@ func (s *Service) autoSendSuggestion(ctx context.Context, id string, version int
 	it, ok := s.inboxItemCopy(id)
 	var target, machine, session, text string
 	var hasHardBlocks bool
-	if ok && it.open() && it.Source == "larkcli" && it.Connector != nil && it.Connector.CanReply {
-		g := currentSuggestion(&it)
+	if ok && it.Open() && it.Source == "larkcli" && it.Connector != nil && it.Connector.CanReply {
+		g := record.CurrentSuggestion(&it)
 		if g != nil && g.Version == version && g.Kind == SuggestReply && g.Conversation == nil && !g.Handback && len(g.Changes) == 0 {
 			target = messageTarget(it.Connector.Thread)
 			text = g.Text
@@ -465,7 +467,7 @@ func (s *Service) lookupOutboundChatTitle(ctx context.Context, channel, target s
 // invalid chat IDs, and cross-chat mismatches all return false so standing-grant
 // sends fall back to manual owner approval.
 func (s *Service) verifyOutboundReplyTarget(ctx context.Context, channel, identity, target, replyTo string) bool {
-	if channel != "larkcli" || identity != "bot" || !validMessageChat(target) || !outboundvoice.ValidLarkReplyMessageID(replyTo) {
+	if identity != "bot" || target == "" || replyTo == "" {
 		return false
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, outboundReplyChatTimeout)
@@ -479,7 +481,7 @@ func (s *Service) verifyOutboundReplyTarget(ctx context.Context, channel, identi
 		}, &res); err != nil {
 		return false
 	}
-	return res.Found && validMessageChat(res.Target) && res.Target == target
+	return res.Found && res.Target == target
 }
 
 func (s *Service) outboundSendBlocked(ctx context.Context, machine, session string) bool {
@@ -502,7 +504,7 @@ func isOutboundPreTransportError(err error) bool {
 }
 
 func (s *Service) prepareOutboundRequest(ctx context.Context, params assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
-	prepCtx, cancel := context.WithTimeout(i18n.With(ctx, s.lang(ctx)), outboundPrepareWait)
+	prepCtx, cancel := context.WithTimeout(i18n.With(ctx, i18n.From(ctx).Or(s.lang(ctx))), outboundPrepareWait)
 	defer cancel()
 	var res assistantwire.InboxOutboundPrepareResult
 	if err := s.appCall(prepCtx, AppInbox, assistantwire.InboxOutboundPrepare, params, &res); err != nil {
@@ -657,24 +659,24 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 		if vErr != nil {
 			return "", i18n.Err("assistant-outbound.prepare_failed")
 		}
-		if outboundvoice.TargetExcludedByVisibility(visCfg, in.Channel, "larkcli", in.Target, in.Target, "", connectorwire.OutboundChatScopeGroup) {
+		if outboundvoice.TargetExcludedByVisibility(visCfg, in.Channel, in.Channel, in.Target, in.Target, "", connectorwire.OutboundChatScopeGroup) {
 			return "", i18n.Err("assistant-outbound.larkcli_chat_excluded")
 		}
 		// A standing probe never fans out to external senders. Only an
 		// exact group grant can select the paired bot in the CLI's absence.
 		probe := prepParams(identity)
-		probe.Connector = "larkcli"
+		probe.Connector = grant.Messages.Channel
 		botPrep, botPrepErr := s.prepareOutboundRequest(ctx, probe)
 		switch {
 		case botPrepErr != nil:
 			// Fail closed out of automatic standing send into manual approval.
 		case !botPrep.HasCapOutboundSend && len(botPrep.Options) == 0:
-			if in.Channel != "larkcli" || in.ReplyTo != "" || in.ReplyInThread {
+			if !plainBotGroupRequest {
 				// Legacy connectorReply cannot carry native reply_to/reply_in_thread
 				// or verify reply_to ownership; fail closed out of standing send.
 				break
 			}
-			if visCfg != nil && visCfg.DirectChats && visCfg.AppliesTo("larkcli") {
+			if visCfg != nil && visCfg.DirectChats && visCfg.AppliesTo(in.Channel) {
 				return "", i18n.Err("assistant-outbound.larkcli_chat_excluded")
 			}
 			s.standingMu.Lock()
@@ -840,7 +842,11 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 		replyPreview = ""
 	}
 
-	defaultSender := outboundvoice.ChooseMessageSendDefaultSender(prepOptions, in.Channel, in.Target, in.ReplyTo, in.SourceAccount, identity)
+	allowUserAuto := func(allowed bool) bool {
+		return !settings.OutboundUserConfirm(ctx, s.store()) && allowed && quietOn(s.settings(ctx).ApprovalInlinePreview) && !prepared.HasAllMention()
+	}
+	usedUserFallback := allowUserAuto(s.autonomousCaller(ctx, machine, session).Allowed())
+	defaultSender := outboundvoice.ChooseMessageSendDefaultSenderWithUserFallback(prepOptions, in.Channel, in.Target, in.ReplyTo, in.SourceAccount, identity, usedUserFallback)
 	protoOpts := outboundvoice.ToProtoSenderOptions(prepOptions, outboundtext.SanitizeDisplay)
 	var autoFixes []proto.VoiceAutoFixCode
 	if fixedRaw, fixes := outboundvoice.AutoFixMessageSendRaw(gateMode, in.Text, identity, protoOpts); fixedRaw != in.Text && len(fixes) > 0 {
@@ -858,8 +864,8 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 		replyPreview = s.lookupInboxReplyPreview(in.Channel, in.Target, in.ReplyTo, visCfg)
 	}
 	// A failed standing probe must not become autonomous delivery through another option.
-	autoSendEligible := grant == nil && !outboundvoice.IsGroupBotKey(defaultSender) &&
-		autonomy.MessageSendSenderAllowsAutonomous(identity, protoOpts, defaultSender) && s.autonomousCaller(ctx, machine, session).Allowed()
+	callerNowAllowed := s.autonomousCaller(ctx, machine, session).Allowed()
+	defaultSender, autoSendEligible := outboundvoice.ResolveMessageSendAutoSend(prepOptions, protoOpts, in.Channel, in.Target, in.ReplyTo, in.SourceAccount, identity, defaultSender, grant != nil, usedUserFallback, allowUserAuto(callerNowAllowed), callerNowAllowed, autonomy.MessageSendSenderAllowsAutonomousWithUser)
 	if !needsPrivacyReview && autoSendEligible && privacyScreenedText != prepared.WireText {
 		needsPrivacyReview, privacyScreenedText = s.outboundPrivacyNeedsOwner(ctx, outboundcomposeadapt.JoinPrivacyText(prepared.WireText, msgIntent)), prepared.WireText
 	}

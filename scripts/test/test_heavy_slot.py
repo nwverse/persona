@@ -62,6 +62,22 @@ TERM_IGNORER = TERM_CATCHER.replace("signal.signal(signal.SIGTERM, caught)",
                                     "assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN")
 
 
+# heavy_slot.py with the machine's readings taken from the JSON file $LOAD_READINGS: {"cpu": percent, "memory": GiB
+# available, of 100, "gap": seconds between admissions}.
+LOAD_DRIVER = f"""import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("heavy_slot", {str(HELPER)!r})
+heavy_slot = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(heavy_slot)
+def reading(name):
+    with open(os.environ["LOAD_READINGS"]) as source:
+        return json.load(source)[name]
+heavy_slot.cpu_percent = lambda: reading("cpu")
+heavy_slot.memory_gib = lambda: (100, reading("memory"))
+heavy_slot.ADMISSION_GAP_SECONDS = reading("gap")
+sys.exit(heavy_slot.main(sys.argv[1:]))
+"""
+
+
 def default_signals():
     """The test runner may have been started with TERM or HUP ignored (check-fast's job subshells are), and an ignored
     signal stays ignored in every child: give the helper the dispositions of a command started from a terminal."""
@@ -87,6 +103,7 @@ class HeavySlotTests(unittest.TestCase):
                     if not key.startswith(("PERSONA_HEAVY_SLOT", "PERSONA_GO_TEST_PARTITIONS_MAX"))}
         self.env.update(PERSONA_HEAVY_SLOT_DIR=str(self.slots), PERSONA_HEAVY_SLOTS_GO="1",
                         PERSONA_HEAVY_SLOTS_WEB="1", PERSONA_HEAVY_SLOT_TIMEOUT="20")
+        self.helper = HELPER
         self.procs = []
         self.addCleanup(self.stop_all)
 
@@ -103,7 +120,7 @@ class HeavySlotTests(unittest.TestCase):
             proc.communicate()
 
     def command(self, kind, *command):
-        return [sys.executable, str(HELPER), "run", "--kind", kind, "--", *command]
+        return [sys.executable, str(self.helper), "run", "--kind", kind, "--", *command]
 
     def holder(self, name, release="-"):
         return [sys.executable, str(self.tmp / "holder.py"), str(self.log), name, release]
@@ -162,6 +179,125 @@ class HeavySlotTests(unittest.TestCase):
         # Each command sees the marker that makes a nested call re-entrant: its kind and the holder's pid.
         self.assertIn(f"A start go:{first.pid}", self.log_text())
         self.assertIn(f"B start go:{second.pid}", self.log_text())
+
+    def start_waiter(self, kind, name):
+        """Start a command that finds every slot taken; return once it is in the queue."""
+        err = self.tmp / f"{name}.err"
+        with err.open("w") as stderr:
+            proc = self.spawn(kind, *self.holder(name), stderr=stderr)
+        self.wait_for(lambda: "waiting" in err.read_text(), f"{name} never waited")
+        return proc
+
+    def test_waiters_get_the_slot_in_the_order_they_came(self):
+        # Waiters that each retried on their own got it in a random order: 1 in 720 runs of these six was in order.
+        self.start_holder("go", "A")
+        waiters = [self.start_waiter("go", name) for name in "BCDEFG"]
+        self.release.touch()
+        for proc in waiters:
+            self.assertEqual(0, proc.wait(timeout=20))
+        self.assertEqual([f"{name} {event}" for name in "ABCDEFG" for event in ("start", "end")], self.events())
+        # Each waiter deleted the tickets before its own; they do not pile up.
+        self.assertEqual(1, len(heavy_slot.tickets(self.slots, "go")))
+
+    def test_a_killed_waiter_does_not_hold_up_the_ones_behind_it(self):
+        self.start_holder("go", "A")
+        waiters = {name: self.start_waiter("go", name) for name in "BCDE"}
+        for name in "BD":  # the first in line, and one in the middle
+            proc = waiters.pop(name)
+            proc.kill()
+            self.assertEqual(-signal.SIGKILL, proc.wait(timeout=20))
+            self.procs.remove(proc)
+            proc.stdout.close()
+        self.release.touch()
+        for proc in waiters.values():
+            self.assertEqual(0, proc.wait(timeout=20))
+        self.assertEqual(["A start", "A end", "C start", "C end", "E start", "E end"], self.events())
+
+    def waits_on(self, *waiters):
+        """The waiters are still in line after they looked at the slots again a few times."""
+        time.sleep(1)
+        self.assertEqual([None] * len(waiters), [proc.poll() for proc in waiters])
+
+    def test_a_count_raised_during_the_wait_lets_the_queue_go_in_order(self):
+        # The first in line kept the count it started to wait with, and held up everyone who came after the change.
+        for limit in ("total", "go"):
+            with self.subTest(limit=limit):
+                self.log.unlink(missing_ok=True)
+                self.release.unlink(missing_ok=True)
+                self.env.pop("PERSONA_HEAVY_SLOTS_GO", None)
+                self.configure({"go": 9, limit: 1})
+                holder = self.start_holder("go", "A")
+                waiters = [self.start_waiter("go", name) for name in "BC"]
+                self.configure("{")  # caught half-written: the last counts apply, and nobody gives up
+                self.waits_on(*waiters)
+                self.configure({"go": 9, limit: 2})
+                self.assertEqual([0, 0], [proc.wait(timeout=20) for proc in waiters])
+                self.assertEqual(["A start", "B start", "B end", "C start", "C end"], self.events())
+                self.release.touch()
+                self.assertEqual(0, holder.wait(timeout=20))
+
+    def test_a_count_lifted_during_the_wait_ends_it(self):
+        del self.env["PERSONA_HEAVY_SLOTS_GO"]
+        self.configure({"go": 1})
+        self.start_holder("go", "A")
+        waiter = self.start_waiter("go", "B")
+        self.configure({"go": 0})
+        self.assertEqual(0, waiter.wait(timeout=20))
+        self.assertEqual(["A start", "B start", "B end"], self.events())
+
+    def test_a_count_lowered_during_the_wait_applies_to_the_next_start(self):
+        del self.env["PERSONA_HEAVY_SLOTS_GO"]
+        self.configure({"go": 2})
+        self.start_holder("go", "A")
+        second_release = self.tmp / "second"
+        second = self.spawn("go", *self.holder("B", str(second_release)))
+        self.wait_for(lambda: "B start" in self.log_text(), "B never started")
+        waiter = self.start_waiter("go", "C")
+        self.configure({"go": 1})
+        self.waits_on(waiter)
+        second_release.touch()
+        self.assertEqual(0, second.wait(timeout=20))
+        self.waits_on(waiter)  # the slot B gave back is above the new count
+        self.release.touch()
+        self.assertEqual(0, waiter.wait(timeout=20))
+
+    def test_a_variable_still_wins_over_a_count_changed_during_the_wait(self):
+        self.configure({"go": 1})  # setUp's PERSONA_HEAVY_SLOTS_GO=1 is this waiter's count, whatever the file says
+        self.start_holder("go", "A")
+        waiter = self.start_waiter("go", "B")
+        self.configure({"go": 5})
+        self.waits_on(waiter)
+        self.release.touch()
+        self.assertEqual(0, waiter.wait(timeout=20))
+
+    def test_count_prints_the_slot_count_in_force(self):
+        self.configure({"web": 7, "gradle": 0})
+        del self.env["PERSONA_HEAVY_SLOTS_WEB"]
+        for kind, want in (("go", "1"), ("web", "7"), ("gradle", "0")):
+            done = subprocess.run([sys.executable, str(HELPER), "count", "--kind", kind], env=self.env,
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual((0, want + "\n", ""), (done.returncode, done.stdout, done.stderr))
+
+    def test_a_nested_call_does_not_queue(self):
+        # A web waiter is in line while the web slot is free: a new call stays behind it, a nested one takes it.
+        self.slots.mkdir()
+        _, ticket = heavy_slot.join_queue(self.slots, "web", ["waiter"])
+        self.addCleanup(os.close, ticket)
+        no_wait = {"PERSONA_HEAVY_SLOT_TIMEOUT": "0"}
+        self.assertEqual(124, self.run_helper("web", "true", env=no_wait)[0])
+        code, _, err = self.run_helper("go", *self.command("web", *self.holder("B")), env=no_wait)
+        self.assertEqual((0, ""), (code, err))
+        self.assertRegex(self.log_text(), r"^B start go:\d+,web:\d+\n")
+
+    def test_a_slot_taken_without_a_ticket_still_counts(self):
+        # As a version of the script from before the tickets takes it, in another worktree.
+        self.slots.mkdir()
+        with (self.slots / "go.0.lock").open("w") as slot:
+            self.assertTrue(heavy_slot.try_lock(slot.fileno()))
+            waiter = self.start_waiter("go", "B")
+            self.assertEqual([], self.events())
+        self.assertEqual(0, waiter.wait(timeout=20))
+        self.assertEqual(["B start", "B end"], self.events())
 
     def test_commands_of_different_kinds_do_not_wait_for_each_other(self):
         self.start_holder("go", "A")
@@ -414,6 +550,16 @@ class HeavySlotTests(unittest.TestCase):
         self.assertIn("web: 0 of 1 busy", done.stdout)
         self.assertNotIn("total", done.stdout)  # no total by default
 
+    def test_status_lists_the_waiters_in_order(self):
+        self.start_holder("go", "A")
+        first, second = self.start_waiter("go", "B"), self.start_waiter("go", "C")
+        done = subprocess.run([sys.executable, str(HELPER), "status"], env=self.env, capture_output=True, text=True,
+                              timeout=30)
+        self.assertEqual(0, done.returncode, done.stderr)
+        self.assertRegex(done.stdout, rf"go: 1 of 1 busy, 2 waiting\n  slot 0: .*\n"
+                                      rf"  waiting: pid {first.pid}, \d+s, .* B -\n"
+                                      rf"  waiting: pid {second.pid}, \d+s, .* C -\n")
+
     def test_status_shows_the_total_when_there_is_one(self):
         self.env["PERSONA_HEAVY_SLOTS_TOTAL"] = "2"
         holder = self.start_holder("go", "A")
@@ -433,6 +579,218 @@ class HeavySlotTests(unittest.TestCase):
                 self.assertEqual(125, code)
                 self.assertIn(name, err)
         self.assertEqual(125, self.run_helper("nope", "true")[0])
+
+
+    def by_load(self, **readings):
+        """Admit go and web by load from here on, with these readings; again to change them."""
+        self.readings = {"cpu": 10, "memory": 90, "gap": 0, **getattr(self, "readings", {}), **readings}
+        self.helper = self.tmp / "by_load.py"
+        self.helper.write_text(LOAD_DRIVER)
+        path = self.tmp / "readings.json"
+        (self.tmp / "readings.new").write_text(json.dumps(self.readings))
+        os.replace(self.tmp / "readings.new", path)
+        self.env.update(PERSONA_HEAVY_SLOTS_LOAD="1", LOAD_READINGS=str(path))
+
+    def waiting_line(self, name):
+        return (self.tmp / f"{name}.err").read_text().splitlines()[0]
+
+    def test_by_load_the_counts_do_not_limit_go_and_web(self):
+        self.by_load()
+        self.env["PERSONA_HEAVY_SLOTS_TOTAL"] = "1"
+        self.start_holder("go", "A")
+        for kind, name in (("go", "B"), ("web", "C")):
+            self.assertEqual((0, "", ""), self.run_helper(kind, *self.holder(name)))
+        self.assertEqual(["A start", "B start", "B end", "C start", "C end"], self.events())
+
+    def test_by_load_a_busy_cpu_holds_the_queue_and_lets_it_go_in_order(self):
+        self.by_load()
+        self.start_holder("go", "A")
+        self.by_load(cpu=90)
+        first = self.start_waiter("go", "B")
+        self.assertEqual("heavy_slot: waiting for a go slot (1 busy, up to 20s): CPU 90% busy, over the 75% ceiling",
+                         self.waiting_line("B"))
+        second = self.start_waiter("web", "C")  # one queue for both kinds
+        self.assertEqual("heavy_slot: waiting for a web slot (1 busy, up to 20s): earlier calls are in line",
+                         self.waiting_line("C"))
+        self.assertEqual(["A start"], self.events())
+        self.by_load(cpu=60)
+        self.assertEqual((0, 0), (first.wait(timeout=20), second.wait(timeout=20)))
+        self.assertEqual(["A start", "B start", "C start"], [e for e in self.events() if e.endswith("start")])
+
+    def test_by_load_one_command_starts_on_a_busy_cpu_when_none_runs(self):
+        self.by_load(cpu=99)
+        self.start_holder("go", "A")
+        code, _, err = self.run_helper("go", "true", env={"PERSONA_HEAVY_SLOT_TIMEOUT": "0"})
+        self.assertEqual(124, code)
+        self.assertIn("(1 busy; CPU 99% busy, over the 75% ceiling); did not run true", err)
+
+    def test_by_load_a_batch_is_no_slower_than_with_the_fixed_count(self):
+        # A gap after every start ran a batch of short commands almost one by one.
+        self.by_load(cpu=99, gap=60)
+        self.env["PERSONA_HEAVY_SLOTS_GO"] = "3"
+        for name in "ABC":
+            self.start_holder("go", name)
+        waiter = self.start_waiter("go", "D")
+        self.assertTrue(self.waiting_line("D").endswith(": a heavy build started less than 60s ago"))
+        self.assertEqual(["A start", "B start", "C start"], self.events())
+        self.release.touch()
+        self.assertEqual(0, waiter.wait(timeout=20))
+        # Memory still counts below the fixed count.
+        self.by_load(memory=20)
+        self.assertEqual(124, self.run_helper("go", "true", env={"PERSONA_HEAVY_SLOT_TIMEOUT": "0"})[0])
+
+    def test_by_load_low_memory_holds_even_the_first_command(self):
+        self.by_load(memory=20)
+        waiter = self.start_waiter("go", "A")
+        self.assertEqual("heavy_slot: waiting for a go slot (0 busy, up to 20s): "
+                         "20.0 GiB of memory available, under the 25.0 GiB floor", self.waiting_line("A"))
+        self.by_load(memory=30)
+        self.assertEqual(0, waiter.wait(timeout=20))
+        self.by_load(memory=20)
+        self.assertEqual(0, self.run_helper("go", "true", env={"PERSONA_HEAVY_SLOTS_LOAD_MEMORY": "15"})[0])
+
+    def test_by_load_the_next_command_waits_for_the_last_ones_load_to_show(self):
+        self.by_load(gap=2)
+        self.start_holder("go", "A")
+        waiter = self.start_waiter("go", "B")
+        self.assertTrue(self.waiting_line("B").endswith(": a heavy build started less than 2s ago"))
+        started = self.held_since()
+        self.assertEqual(0, waiter.wait(timeout=20))
+        self.assertGreaterEqual(time.time() - started, 2)
+        self.assertEqual(["A start", "B start", "B end"], self.events())
+
+    def held_since(self):
+        """When the only running command started, from its slot's record."""
+        (record,) = heavy_slot.running(self.slots)["go"]
+        return record["since"]
+
+    def test_by_load_a_nested_call_never_waits(self):
+        self.by_load()
+        inner = self.command("web", *self.holder("B"))
+        script = f"import json, os, subprocess, sys; p = os.environ['LOAD_READINGS']; r = json.load(open(p)); " \
+                 f"r['memory'] = 1; open(p, 'w').write(json.dumps(r)); sys.exit(subprocess.call({inner!r}))"
+        self.assertEqual((0, "", ""), self.run_helper("go", sys.executable, "-c", script))
+        self.assertEqual(["B start", "B end"], self.events())
+
+    def test_by_load_a_call_that_counts_slots_still_finds_them(self):
+        # Another worktree's older script, or a caller without the setting, looks only at its lowest slots.
+        self.by_load()
+        self.start_holder("go", "A")
+        no_load = {"PERSONA_HEAVY_SLOTS_LOAD": "0", "PERSONA_HEAVY_SLOT_TIMEOUT": "0"}
+        code, _, err = self.run_helper("go", "true", env=no_load)
+        self.assertEqual((0 if heavy_slot.cores() > 1 else 124), code, err)
+
+    def test_by_load_the_other_kinds_keep_their_counts(self):
+        self.by_load(cpu=99, memory=1)
+        self.env["PERSONA_HEAVY_SLOTS_GRADLE"] = "1"
+        self.start_holder("gradle", "A")
+        self.assertEqual(124, self.run_helper("gradle", "true", env={"PERSONA_HEAVY_SLOT_TIMEOUT": "0"})[0])
+
+    def test_status_shows_the_load_and_its_queue(self):
+        self.by_load()
+        holder = self.start_holder("go", "A")
+        self.by_load(cpu=90)
+        waiter = self.start_waiter("go", "B")
+        done = subprocess.run([sys.executable, str(self.helper), "status"], env=self.env, capture_output=True,
+                              text=True, timeout=30)
+        self.assertEqual(0, done.returncode, done.stderr)
+        lines = done.stdout.splitlines()
+        self.assertEqual("load: CPU 90% busy (ceiling 75%), 90.0 GiB of memory available (floor 25.0 GiB)", lines[1])
+        self.assertEqual("go and web by load: 1 waiting", lines[2])
+        self.assertRegex(lines[3], rf"^  waiting: pid {waiter.pid}, \d+s, .* B -$")
+        self.assertIn("go: 1 running", lines)
+        self.assertRegex(done.stdout, rf"\n  slot \d+: pid {holder.pid}, ")
+        self.assertIn("web: 0 running", lines)
+
+    def test_bad_load_settings_stop_with_a_message(self):
+        self.by_load()
+        for name, value in (("", "yes"), ("_CPU", "101"), ("_CPU", "high"), ("_MEMORY", "-1"), ("_MEMORY", "nan")):
+            with self.subTest(name=name, value=value):
+                code, _, err = self.run_helper("go", "true", env={f"PERSONA_HEAVY_SLOTS_LOAD{name}": value})
+                self.assertEqual(125, code, err)
+                self.assertIn(f"PERSONA_HEAVY_SLOTS_LOAD{name} must be", err)
+
+
+class MachineLoadTests(unittest.TestCase):
+    def setUp(self):
+        self.proc = Path(tempfile.mkdtemp(prefix="heavy-slot-proc-"))
+        self.addCleanup(shutil.rmtree, self.proc, True)
+        self.replace("PROC", str(self.proc))
+
+    def replace(self, name, value):
+        self.addCleanup(setattr, heavy_slot, name, getattr(heavy_slot, name))
+        setattr(heavy_slot, name, value)
+
+    def test_the_readings_come_from_proc(self):
+        (self.proc / "meminfo").write_text("MemTotal:  104857600 kB\nMemFree:  1024 kB\nMemAvailable:  52428800 kB\n")
+        self.assertEqual((100, 50), heavy_slot.memory_gib())
+        self.assertEqual((75, 25), heavy_slot.load_limits({"PERSONA_HEAVY_SLOTS_LOAD": "1"}))
+        self.assertIsNone(heavy_slot.load_limits({}))
+        # user nice system idle iowait irq softirq steal guest guest_nice: 60 of the 100 new ticks are busy, the guest
+        # ones being part of user.
+        (self.proc / "stat").write_text("cpu  100 0 100 1000 50 0 0 0 40 0\ncpu0 1 1 1 1 1 1 1 1 1 1\n")
+
+        class Clock:
+            @staticmethod
+            def sleep(_seconds):
+                (self.proc / "stat").write_text("cpu  130 10 115 1030 60 1 2 2 70 0\n")
+        self.replace("time", Clock)
+        self.assertAlmostEqual(60, heavy_slot.cpu_percent())
+
+    def test_without_proc_the_counts_apply(self):
+        on = {"PERSONA_HEAVY_SLOTS_LOAD": "1"}
+        self.assertIsNone(heavy_slot.load_limits(on))
+        (self.proc / "meminfo").write_text("MemTotal:  104857600 kB\n")  # a kernel before MemAvailable
+        self.assertIsNone(heavy_slot.load_limits(on))
+
+    def test_the_gap_counts_from_the_last_start_of_a_build_that_still_runs(self):
+        self.replace("memory_gib", lambda: (100, 90))
+        self.replace("cpu_percent", lambda: 10)
+        now = time.time()
+        for ages, waits in (((), False), ((300, 19), True), ((300, 21), False), ((-5,), False)):
+            with self.subTest(ages=ages):
+                self.replace("running", lambda _directory: {"go": [{"since": now - age} for age in ages]})
+                self.assertEqual(waits, bool(heavy_slot.no_room("unused", "go", {"go": 1, "total": 0}, (75, 25))))
+
+    def test_only_above_the_fixed_counts_do_the_gap_and_the_cpu_matter(self):
+        self.replace("memory_gib", lambda: (100, 90))
+        self.replace("cpu_percent", lambda: 99)
+        for go, web, counts, waits in ((2, 0, {"go": 3, "total": 0}, False), (3, 0, {"go": 3, "total": 0}, True),
+                                       (2, 3, {"go": 3, "total": 0}, False), (2, 3, {"go": 3, "total": 5}, True),
+                                       (2, 3, {"go": 3, "total": 6}, False), (9, 9, {"go": 0, "total": 0}, False)):
+            with self.subTest(go=go, web=web, counts=counts):
+                self.replace("running", lambda _directory: {"go": [{}] * go, "web": [{}] * web})
+                self.assertEqual(waits, bool(heavy_slot.no_room("unused", "go", counts, (75, 25))))
+
+    def test_no_room_and_status_handle_transiently_unreadable_meminfo(self):
+        self.replace("memory_gib", lambda: None)
+        reason = heavy_slot.no_room("unused", "go", {"go": 1, "total": 0}, (75, 25))
+        self.assertTrue(reason)
+
+        # status() can see load_limits succeed initially, then memory_gib() fail transiently on display.
+        calls = iter([(100.0, 80.0), None])
+        self.replace("memory_gib", lambda: next(calls))
+        self.replace("cpu_percent", lambda: 12.0)
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as slot_directory, contextlib.redirect_stdout(out):
+            code = heavy_slot.status({"PERSONA_HEAVY_SLOTS_LOAD": "1", "PERSONA_HEAVY_SLOT_DIR": slot_directory})
+        self.assertEqual(0, code)
+        self.assertIn("unreadable", out.getvalue())
+
+    def test_acquire_does_not_crash_when_limits_lifted_behind_earlier_ticket(self):
+        if heavy_slot.fcntl is None:
+            self.skipTest("requires fcntl")
+        with tempfile.TemporaryDirectory() as slot_directory:
+            (Path(slot_directory) / "config.json").write_text('{"go": 0, "total": 0}\n', encoding="utf-8")
+            _, earlier_ticket = heavy_slot.join_queue(slot_directory, "go", ["sleep", "1"])
+            try:
+                fds, _, busy = heavy_slot.acquire(
+                    slot_directory, "go", {}, 0.05, ["echo", "ok"], nested=False, load=None
+                )
+            finally:
+                os.close(earlier_ticket)
+        self.assertIsNone(fds)
+        self.assertTrue(busy)
 
 
 class HeavySlotDefaultsTests(unittest.TestCase):

@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 )
@@ -22,6 +20,7 @@ var readTools = []tool{
 		InputSchema: map[string]any{"type": "object", "required": []string{"task_id"}, "properties": map[string]any{"task_id": map[string]any{"type": "integer", "minimum": 1}}}},
 	{Name: "vikunja_projects", Description: "List accessible, non-archived Vikunja projects. Returns exact project IDs for confirmed task creation.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"page": map[string]any{"type": "integer", "minimum": 1}}}},
+	blockerTool(),
 }
 
 var actionTools = []tool{
@@ -34,21 +33,13 @@ var actionTools = []tool{
 }
 
 func decode(raw json.RawMessage, out any) error {
-	if len(raw) == 0 || string(raw) == "null" {
-		raw = json.RawMessage(`{}`)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
-		return fmt.Errorf("invalid arguments: %w", err)
-	}
-	if dec.More() {
-		return errors.New("invalid arguments: trailing JSON value")
-	}
-	return nil
+	return decodeStrictJSONObject(raw, maxArgsBytes, out)
 }
 
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
+	if name == "vikunja_blockers" {
+		return a.blockers(ctx, raw)
+	}
 	var in struct {
 		TaskID int64  `json:"task_id"`
 		Query  string `json:"query"`
@@ -60,14 +51,19 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 	if in.Page == 0 {
 		in.Page = 1
 	}
+	cl, _, _ := a.snapshot()
+	if cl == nil {
+		cl = newClient("", "")
+	}
 	switch name {
 	case "vikunja_tasks":
-		me, err := a.client.currentUser(ctx)
+		me, err := cl.currentUser(ctx)
 		if err != nil {
+			a.recordFor(cl, err)
 			return "", err
 		}
-		page, err := a.client.tasks(ctx, me.Username, in.Query, in.Page)
-		a.record(err)
+		page, err := cl.tasks(ctx, me.Username, in.Query, in.Page)
+		a.recordFor(cl, err)
 		if err != nil {
 			return "", err
 		}
@@ -84,10 +80,10 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		if page.HasMore {
 			fmt.Fprintf(&b, "Next page: %d\n", page.NextPage)
 		}
-		return clipText(b.String(), 90000), nil
+		return clipToolText(b.String()), nil
 	case "vikunja_task":
-		item, err := a.client.task(ctx, in.TaskID)
-		a.record(err)
+		item, err := cl.task(ctx, in.TaskID)
+		a.recordFor(cl, err)
 		if err != nil {
 			return "", err
 		}
@@ -103,21 +99,34 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 			}
 			b.WriteString("\nComment from " + clipText(name, 200) + ":\n" + clipText(c.Comment, 12000) + "\n")
 		}
-		return clipText(b.String(), 90000), nil
+		return clipToolText(b.String()), nil
 	case "vikunja_projects":
-		items, err := a.client.projects(ctx, in.Page)
-		a.record(err)
+		page, err := cl.projects(ctx, in.Page)
+		a.recordFor(cl, err)
 		if err != nil {
 			return "", err
 		}
 		var b strings.Builder
-		for _, item := range items {
+		for _, item := range page.Items {
 			if item.IsArchived || item.DeletedAt != "" {
 				continue
 			}
 			fmt.Fprintf(&b, "- Project #%d: %s (%s)\n", item.ID, clipText(item.Title, 500), item.Identifier)
 		}
-		return clipText(b.String(), 90000), nil
+		if page.HasMore {
+			fmt.Fprintf(&b, "Next page: %d\n", page.NextPage)
+		}
+		return clipToolText(b.String()), nil
 	}
 	return "", fmt.Errorf("no tool %s", name)
+}
+
+const maxToolTextRunes = 90000
+
+func clipToolText(text string) string {
+	note := "\n[output truncated]"
+	if len([]rune(text)) <= maxToolTextRunes {
+		return text
+	}
+	return clipText(text, maxToolTextRunes-len([]rune(note))) + note
 }

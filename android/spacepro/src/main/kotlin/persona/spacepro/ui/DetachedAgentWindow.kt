@@ -85,14 +85,15 @@ fun DetachedAgentWindow(
     val binding = remember(controller, bundleMachineId, bundleSessionId) {
         DetachedWindowBinding.resolve(bundleMachineId, bundleSessionId, controller.state.value.poppedAgentWindowKey)
     }
-    val targetKey = binding.key
-    val initialSlice = remember(controller, targetKey, bundleFocusEpoch) {
-        controller.state.value.toDetachedAgentWindowSlice(targetKey, bundleFocusEpoch)
+    val requestedTargetKey = binding.key
+    val initialSlice = remember(controller, requestedTargetKey, bundleFocusEpoch) {
+        controller.state.value.toDetachedAgentWindowSlice(requestedTargetKey, bundleFocusEpoch)
     }
-    val sliceFlow = remember(controller, targetKey, bundleFocusEpoch) {
-        controller.state.map { it.toDetachedAgentWindowSlice(targetKey, bundleFocusEpoch) }.distinctUntilChanged()
+    val sliceFlow = remember(controller, requestedTargetKey, bundleFocusEpoch) {
+        controller.state.map { it.toDetachedAgentWindowSlice(requestedTargetKey, bundleFocusEpoch) }.distinctUntilChanged()
     }
     val slice by sliceFlow.collectAsState(initial = initialSlice)
+    val targetKey = slice.targetKey ?: requestedTargetKey
     val state = remember(slice) { slice.toScopedUiState() }
     val answerDrafts = rememberSpatialAnswerDrafts(state)
     val palette = LocalSpatialPalette.current
@@ -480,7 +481,7 @@ fun DetachedAgentWindow(
                                 maxLines = 1,
                             )
                         }
-                        val machine = computer?.takeIf { !it.pending && AgentToolbar.Detached.remoteScreen }
+                        val machine = computer?.takeIf { !it.pending && AgentToolbar.Detached.remoteScreen && state.screenShareAllowed }
                         if (machine != null && machine.online) {
                             SpatialSecondaryIconButton(
                                 onClick = {

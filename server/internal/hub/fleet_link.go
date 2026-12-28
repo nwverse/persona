@@ -166,7 +166,7 @@ func init() {
 		}
 		if !h.cardAllowed(c.managerID(), p.Interaction) { // its machine moved meanwhile (dropCard)
 			h.dropCard(c.managerID(), p.Interaction.ID)
-		} else if h.isMember() && p.Interaction.Kind == proto.IxQuestion && p.Interaction.ToolName == assistantwire.ArtifactToolName {
+		} else if h.peerComponent().IsMember() && p.Interaction.Kind == proto.IxQuestion && p.Interaction.ToolName == assistantwire.ArtifactToolName {
 			h.relayMemberArtifactCardRaise(c.managerID(), p.Interaction)
 		}
 	})
@@ -214,7 +214,7 @@ func init() {
 			h.broadcastInteractionResolved(ix, event)
 		}
 		if exists && current.Kind == proto.IxQuestion && current.ToolName == assistantwire.ArtifactToolName {
-			if h.isMember() {
+			if h.peerComponent().IsMember() {
 				h.relayMemberArtifactCardResolve(c.managerID(), id, p.CreatedAt)
 			} else {
 				h.cancelPendingArtifactStateByInteraction(c.managerID(), id)
@@ -1181,24 +1181,15 @@ func (h *Hub) fleetAppCall(ctx context.Context, from string, p assistantwire.App
 
 // ---- the pushes the manager decided on ----
 
-// pushRecordingID is the recording id a manager's push names (assistantwire.Notification.RecordingID), lowercased, or
-// "" when it is not a recording id (a UUID): the push carries it as it is and an app opens it.
-func pushRecordingID(id string) string {
-	id = strings.ToLower(strings.TrimSpace(id))
-	if !clientOpUUID.MatchString(id) {
-		return ""
-	}
-	return id
+// errNoPendingCard refuses a push for a card that is not pending, or not the caller's.
+func errNoPendingCard() error {
+	return &rpc.Error{Code: devicewire.CodeNoDevice, Message: "an input push is for a pending card the manager reported"}
 }
 
 // deliverPush is deliverPushFrom the assistant the hub starts.
 func (h *Hub) deliverPush(n assistantwire.Notification) error {
 	_, err := h.deliverPushFrom(assistantwire.AssistantID, n)
 	return err
-}
-
-func relatedTodoID(key string, allowAsk bool) string {
-	return pushburst.RelatedTodoID(key, allowAsk)
 }
 
 // mutedPushRef applies the session and space mute rules to the same full or session-only references
@@ -1248,8 +1239,8 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 		}
 		ix, ok := h.pendingInteraction(n.Interaction.ID)
 		if !ok || cmp.Or(ix.Manager, assistantwire.AssistantID) != from ||
-			ix.Kind == proto.IxScreen && !n.Interaction.CreatedAt.IsZero() && !ix.CreatedAt.Equal(n.Interaction.CreatedAt) {
-			return nil, &rpc.Error{Code: devicewire.CodeNoDevice, Message: "an input push is for a pending card the manager reported"}
+			!n.Interaction.CreatedAt.IsZero() && !ix.CreatedAt.Equal(n.Interaction.CreatedAt) {
+			return nil, errNoPendingCard()
 		}
 		o := h.notifyInteractionFor(from, n.ID, ix, n.Subtitle, n.LinkCovered, n.Level, n.RelatedKey, n.Depth, n.Track, n.GateClass)
 		return &o, nil
@@ -1261,6 +1252,16 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 	}
 	switch n.Kind {
 	case assistantwire.NotifyPush: // one with an id shows once, sent again however late (a day recap's push)
+		wants := pushWants{}
+		if n.ForCard { // in the place of a card's own push, which the devices' settings for cards take, and nothing once it is over
+			ix, pending := h.pendingInteraction(n.CardID)
+			if !pending || cmp.Or(ix.Manager, assistantwire.AssistantID) != from ||
+				!n.CardCreatedAt.IsZero() && !ix.CreatedAt.Equal(n.CardCreatedAt) {
+				return nil, errNoPendingCard()
+			}
+			n.CardCreatedAt = ix.CreatedAt
+			wants.Kind = "input"
+		}
 		if n.SessionID != "" && h.mutedPushRef(from, n.DeviceID, n.SessionID) {
 			// Match POST /api/v1/notify's mute answer. This is not a grading intercept and spends
 			// no dedup reservation, so notify_user must not describe it as entering Held pushes.
@@ -1288,20 +1289,20 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 			allowed := err == nil && out != nil && out.held == "" && out.dropped == ""
 			h.push.settleTodoPush(todoReservation, allowed)
 		}()
-		policy := pushPolicy{kind: assistantwire.NotifyPush, level: levelFor(n.Kind, n.Level), relatedKey: n.RelatedKey, notificationID: n.ID, todoID: relatedTodoID(n.RelatedKey, !n.Asked),
+		policy := pushPolicy{cardLog: h.cardLog(from, n.CardOccurrence()), kind: assistantwire.NotifyPush, level: levelFor(n.Kind, n.Level), relatedKey: n.RelatedKey, notificationID: n.ID, todoID: pushburst.RelatedTodoID(n.RelatedKey, !n.Asked),
 			depth: n.Depth, track: n.Track, cardID: n.CardID, derivedLevel: n.Level == "", asked: n.Asked, mainConv: h.isMainForManager(from, n.DeviceID, n.SessionID), gateClass: n.GateClass,
 			scheduledBriefing: from == assistantwire.AssistantID && n.Asked && n.ScheduledBriefing && h.push.pushGradingOn(),
 			unverifiedP0:      n.UnverifiedP0}
 		if assistantwire.PushLinkOK(n.Link) {
 			policy.link = n.Link // anything else is dropped: the push opens what it would without one
 		}
-		o := h.notifyDoneUnder(from, "assistant", n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, pushWants{}, managerPushCollapseID(from, n.ID),
-			pushRecordingID(n.RecordingID), policy)
+		o := h.notifyDoneUnder(from, "assistant", n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, wants, managerPushCollapseID(from, n.ID),
+			pushburst.RecordingID(n.RecordingID), policy)
 		out = &o
 	case assistantwire.NotifyDone:
 		o := h.notifyDoneUnder(from, "done", n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body,
 			pushWants{Kind: "done", Took: time.Duration(n.TookMS) * time.Millisecond, Long: time.Duration(n.LongMS) * time.Millisecond},
-			"", "", pushPolicy{kind: assistantwire.NotifyDone, level: levelFor(n.Kind, n.Level), relatedKey: n.RelatedKey, notificationID: n.ID, todoID: relatedTodoID(n.RelatedKey, false),
+			"", "", pushPolicy{kind: assistantwire.NotifyDone, level: levelFor(n.Kind, n.Level), relatedKey: n.RelatedKey, notificationID: n.ID, todoID: pushburst.RelatedTodoID(n.RelatedKey, false),
 				done: true, track: n.Track, gateClass: n.GateClass, scheduledBriefing: from == assistantwire.AssistantID && n.ScheduledBriefing && h.push.pushGradingOn()})
 		out = &o
 	case assistantwire.NotifyReply:
@@ -1314,6 +1315,7 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 		o := h.notifyDecideFor(from, n.ID, n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, *n.Todo, n.RelatedKey)
 		out = &o
 	case assistantwire.NotifyHealthWater:
+		// Legacy manager notification (built-in Health through v0.27.0; producer removed in #42426): keep until the first stable containing #42426 plus the next N-1 stable (docs/operations/n1-compatibility.md).
 		return h.notifyHealthWater(from, n)
 	default:
 		return nil, fmt.Errorf("unknown notification kind %q", n.Kind)

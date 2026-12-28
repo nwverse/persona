@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
@@ -141,7 +142,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	resets := settings.UILabResets(raw, in.UILabs, in.ExpectedUILabs)
 	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.ConversationTopicsContext != nil || in.ConversationTopicsAuto != nil ||
 		in.AutoApproveReversibleSettings != nil || fields.Has(daemonalert.ProfileField) ||
-		in.UsageTaskOutcomes != nil || in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.AgentBackgroundSearch != nil || settings.ToolBudgetsTouched(in.ToolBudgets) ||
+		in.UsageTaskOutcomes != nil || in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.AgentBackgroundSearch != nil || in.AgentMemorySearch != nil || settings.ToolBudgetsTouched(in.ToolBudgets) ||
 		in.RestartAutoResume != nil || in.TasksKernel != nil || jsonHasKey(raw, "tasks_kernel") ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
@@ -149,7 +150,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		in.UILabs != (assistantwire.UILabs{}) || len(resets) != 0 || in.AgentsHighlights != nil || in.TimelineHighlights != nil || in.ReadableWorkRows != nil || in.WorkspaceCheckpointRewind != nil || in.CollaborationRoles != nil || in.MemoryExtensionStandingBytes != nil ||
 		settings.VisualAnswersTouched(in.VisualAnswersDensityRaw, in.IntelligentUIV1, in.VisualAnswersLane2B) ||
 		in.WorktreeBuildCache != nil || in.HealthStrengthAtlas != nil || in.SidebarDerivedNav != nil ||
-		in.MemoryDreaming != nil || in.OutboundVoiceGate != nil || in.OutboundComposeMode != nil || in.OutboundDocBriefMode != nil || in.MemoryEntityNonMain != nil || in.MemoryApplicability != nil || in.MemoryHandoffStanding != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil || in.WaitUntil != nil || in.FeatureChannel != nil || in.FeatureOverrides != nil) && !s.explicitSettingsTarget(w, r) {
+		in.MemoryDreaming != nil || in.MemoryTurnDisplay != nil || in.OutboundVoiceGate != nil || in.OutboundComposeMode != nil || in.OutboundDocBriefMode != nil || in.MemoryEntityNonMain != nil || in.MemoryApplicability != nil || in.MemoryHandoffStanding != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil || in.WaitUntil != nil || in.FeatureChannel != nil || in.FeatureOverrides != nil) && !s.explicitSettingsTarget(w, r) {
 		return
 	}
 	if in.HealthStrengthAtlas != nil && !s.healthOn() {
@@ -480,7 +481,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		settings.StringOption(in.AgentReplyWakeDefault, []string{"immediate", "deferred", "none"}, "agent_reply_wake_default must be immediate, deferred or none"),
 		settings.OptionalString(in.DeliveryGate, deliveryGates, "delivery_gate must be off, merged or live"),
 		settings.StringOption(in.AutoSupervisionMode, settings.SupervisionModes, "auto_supervision_mode must be all, outcomes or off"),
-		settings.StringOption(in.AgentCardSupervision, agentCardSupervisionScopes, "agent_card_supervision must be off, main_only, supervised or all"),
+		settings.StringOption(in.AgentCardSupervision, cardpolicy.SupervisionScopes(), "agent_card_supervision must be off, main_only, supervised or all"),
 		settings.StringOption(in.TodosV2AutoSeen, todosV2AutoSeenModes, "todos_v2_auto_seen must be off, subtasks or all_autonomous"),
 		settings.IntOption(in.TodosV2PendingReviewSLAHours, todosV2PendingReviewSLAOptions, "todos_v2_pending_review_sla_hours must be 0, 12, 24 or 48"),
 		settings.IntOption(in.TodosV2CanWaitSLAHours, todosV2CanWaitSLAOptions, "todos_v2_can_wait_sla_hours must be 0, 24, 48 or 72"),
@@ -602,6 +603,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	var labsSeenChanged, leadersReordered, notify bool
 	var beforeTodoSettings Settings
+	var residentTransition convtags.ResidentTransition
 	var publishFold func(context.Context)
 	var save profileSave
 	if in.TodosV2DigestWindowMinutes != nil && s.store() != nil {
@@ -826,6 +828,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			settings.CopyBool(&v.UsageTaskOutcomes, in.UsageTaskOutcomes),
 			settings.CopyBool(&v.AgentNotesDispatch, in.AgentNotesDispatch),
 			settings.CopyBool(&v.AgentBackgroundSearch, in.AgentBackgroundSearch),
+			settings.CopyBool(&v.AgentMemorySearch, in.AgentMemorySearch),
 		)
 		if in.AgentNotesDispatchBytes != nil {
 			v.AgentNotesDispatchBytes = in.AgentNotesDispatchBytes
@@ -865,8 +868,12 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.ConversationOrder != nil {
 			v.ConversationOrder = conversationOrder
 		}
-		if in.ConversationGroups != nil {
-			v.ConversationGroups = conversationGroups
+		if tr, err := convtags.ApplyProfileGroupFields(ctx, write, &v.ConversationGroups, &v.ConversationTagFilters, in.ConversationGroups != nil, conversationGroups, tagFiltersWritten, conversationTagFilters, func(prev, next []assistantwire.ConversationGroup, records convtags.Records) (convtags.ResidentTransition, error) {
+			return s.syncResidentsInMemory(ctx, v, prev, next, records, records, nil)
+		}); err != nil {
+			return err
+		} else {
+			residentTransition = tr
 		}
 		if in.LeaderOrder != nil {
 			reordered := convpins.ReorderLeaders(v.Leaders, leaderOrder)
@@ -874,9 +881,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 				v.Leaders = reordered
 				leadersReordered = true
 			}
-		}
-		if tagFiltersWritten {
-			v.ConversationTagFilters = conversationTagFilters
 		}
 		if in.MeetingAttendanceDefault != nil {
 			v.MeetingAttendanceDefault = in.MeetingAttendanceDefault
@@ -941,6 +945,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		v.AcceptUnlandedFollowupRequired = cmp.Or(in.AcceptUnlandedFollowupRequired, v.AcceptUnlandedFollowupRequired)
 		v.HandoffRequiresStructure = cmp.Or(in.HandoffRequiresStructure, v.HandoffRequiresStructure)
 		v.MemoryDreaming = cmp.Or(in.MemoryDreaming, v.MemoryDreaming)
+		v.MemoryTurnDisplay = cmp.Or(in.MemoryTurnDisplay, v.MemoryTurnDisplay)
 		v.OutboundVoiceGate = cmp.Or(in.OutboundVoiceGate, v.OutboundVoiceGate)
 		v.OutboundComposeMode = cmp.Or(in.OutboundComposeMode, v.OutboundComposeMode)
 		v.OutboundDocBriefMode = cmp.Or(in.OutboundDocBriefMode, v.OutboundDocBriefMode)
@@ -1053,6 +1058,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		writeSettingsSaveError(w, err)
 		return
 	}
+	s.finishProfileResidents(ctx, residentTransition)
 	if publishFold != nil {
 		publishFold(ctx)
 	}
@@ -1187,13 +1193,13 @@ func writeSettingsSaveError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, settings.ErrLabsConflict):
 		apierr.WriteCode(w, http.StatusConflict, "configuration_conflict", err)
-	case errors.Is(err, settings.ErrProfileConflict):
+	case errors.Is(err, settings.ErrProfileConflict), errors.Is(err, convtags.ErrResidentLimit):
 		apierr.Write(w, http.StatusConflict, err)
 	case errors.Is(err, settings.ErrFullAccessConfirmRequired):
 		apierr.WriteCode(w, http.StatusBadRequest, settings.CodeFullAccessConfirmRequired, err)
 	case errors.Is(err, settings.ErrLabsSeenLimit), errors.Is(err, segmentrotate.ErrAutoFreshSegmentPatch), errors.Is(err, settings.ErrInvalidEmptyTurnNudgeMax):
 		apierr.Write(w, http.StatusBadRequest, err)
-	case errors.Is(err, errAssistantSettingsUnread):
+	case errors.Is(err, errAssistantSettingsUnread), errors.Is(err, convtags.ErrResidentUnavailable):
 		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 	default:
 		apierr.Write(w, http.StatusInternalServerError, err)

@@ -94,6 +94,63 @@ class InboxRepositoryTest {
         } finally { directory.deleteRecursively() }
     }
 
+    @Test fun supervisorHeldCardsStayOutOfInboxUntilEscalated() = runTest {
+        val directory = Files.createTempDirectory("inbox-supervisor-held-test").toFile()
+        try {
+            val heldPermission = Interaction("held-perm", "box", "s1", kind = "permission", delegating = true)
+            val heldPlan = Interaction("held-plan", "box", "s1", kind = "plan", delegating = true)
+            val heldScreen = Interaction("held-screen", "box", "s1", kind = "screen", delegating = true)
+            val heldElicitation = Interaction("held-elicit", "box", "s1", kind = "elicitation", delegating = true)
+            val delegatingQuestion = Interaction("deleg-q", "box", "s2", kind = "question", delegating = true)
+            val userQuestion = Interaction("user-q", "box", "s2", kind = "question", delegating = false)
+            val mirror = userQuestion.copy(id = "mirror-q", sessionId = "main", mirrorOf = userQuestion.id)
+            val pendingFlow = MutableStateFlow(
+                listOf(heldPermission, heldPlan, heldScreen, heldElicitation, delegatingQuestion, userQuestion, mirror),
+            )
+            val repository = repository(FakeTransport(), directory, backgroundScope, FakeHub(), pendingFlow = pendingFlow)
+
+            val initial = repository.snapshot.first { it.targetsReady }.interactions
+            assertEquals(listOf("deleg-q", "user-q"), initial.map { it.id })
+
+            pendingFlow.value = listOf(
+                heldPermission.copy(delegating = false),
+                heldPlan.copy(delegating = false),
+                heldScreen.copy(delegating = false),
+                heldElicitation.copy(delegating = false),
+                delegatingQuestion,
+                userQuestion,
+                mirror,
+            )
+            val escalated = repository.snapshot.first { it.interactions.size == 6 }.interactions
+            assertEquals(
+                listOf("held-perm", "held-plan", "held-screen", "held-elicit", "deleg-q", "user-q"),
+                escalated.map { it.id },
+            )
+        } finally {
+            // The repository may still be writing its reply journal there.
+            backgroundScope.coroutineContext[Job]!!.cancelAndJoin()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun inboxInteractionsStayEmptyWhenOnlySupervisorHeldCardsExist() = runTest {
+        val directory = Files.createTempDirectory("inbox-supervisor-held-only-test").toFile()
+        try {
+            val heldPermission = Interaction("held-perm", "box", "s1", kind = "permission", delegating = true)
+            val heldPlan = Interaction("held-plan", "box", "s1", kind = "plan", delegating = true)
+            val heldScreen = Interaction("held-screen", "box", "s1", kind = "screen", delegating = true)
+            val pendingFlow = MutableStateFlow(listOf(heldPermission, heldPlan, heldScreen))
+            val repository = repository(FakeTransport(), directory, backgroundScope, FakeHub(), pendingFlow = pendingFlow)
+
+            val initial = repository.snapshot.first { it.targetsReady }.interactions
+            assertTrue(initial.isEmpty())
+
+            pendingFlow.value = listOf(heldPermission.copy(delegating = false), heldPlan, heldScreen)
+            val escalated = repository.snapshot.first { it.interactions.isNotEmpty() }.interactions
+            assertEquals(listOf("held-perm"), escalated.map { it.id })
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun persistentSnapshotSubscribersDoNotPollAHubButInboxEventsStillRefresh() = runTest {
         val directory = Files.createTempDirectory("inbox-no-poll-test").toFile()
         try {
@@ -392,6 +449,67 @@ class InboxRepositoryTest {
             assertEquals(emptyList<String>(), repository.larkOutbox("feed").first().map { it.id })
         } finally {
             backgroundScope.coroutineContext[Job]!!.cancelAndJoin()
+            directory.deleteRecursively()
+        }
+    }
+
+    /** The pages keep a window of their own; this copy only names a chat's manager and reads its messages for Hand to AI. */
+    @Test fun onlyTheLastOpenedLarkChatsKeepTheirMessages() = runTest {
+        val directory = Files.createTempDirectory("inbox-lark-windows-test").toFile()
+        try {
+            val repository = larkRepository(FakeTransport(), InboxReplyJournal(directory, "hub/generation"))
+            runCurrent()
+            for (n in 1..20) repository.acceptLarkWindow("f$n", listOf(row("m$n", 1, "hi")), "m-3")
+            assertEquals((13..20).map { "f$it" }, repository.heldLarkWindows())
+            // Opened again it is the newest, and a page of the same chat replaces its copy rather than adding one.
+            repository.acceptLarkWindow("f13", listOf(row("m13", 1, "hi"), row("m14", 2, "again")), "m-3")
+            repository.acceptLarkWindow("f21", listOf(row("m21", 1, "hi")), "m-3")
+            assertEquals((15..20).map { "f$it" } + listOf("f13", "f21"), repository.heldLarkWindows())
+        } finally {
+            backgroundScope.coroutineContext[Job]!!.cancelAndJoin()
+            directory.deleteRecursively()
+        }
+    }
+
+    // Two managers' copies of one chat: the outbox's retry has no page to name one, so the chat's window must still do it.
+    @Test fun aChatWithAReplyStillToSendKeepsTheManagerItWasOpenedAs() = runBlocking {
+        val directory = Files.createTempDirectory("inbox-lark-unsent-test").toFile()
+        val owner = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            AssistantManagerChoice.choose("hub", null, "assistant")
+            val named = MutableStateFlow(emptyMap<String, String?>())
+            val transport = FakeTransport().apply {
+                items = JsonArray(listOf("assistant", "m-3").map { manager -> buildJsonObject {
+                    put("id", "lark:f1"); put("source", "lark"); put("kind", "group"); put("title", "f1"); put("manager", manager)
+                    putJsonObject("lark") { put("feed_id", "f1") }
+                } })
+                onReply = { id ->
+                    val manager = currentCoroutineContext()[RequestManager]?.id
+                    named.update { it + (id to manager) }
+                    buildJsonObject { put("message_id", "om_$id") }
+                }
+            }
+            val hub = FakeHub()
+            val repository = repository(transport, directory, owner, hub)
+            withTimeout(5_000) { repository.snapshot.first { it.contentSource != null } }
+            repository.refresh()
+            hub.state.value = ConnectionState.WaitingForNetwork
+            repository.acceptLarkWindow("f1", listOf(row("m1", 10, "hi")), "m-3")
+            repository.acceptLarkWindow("f2", listOf(row("root", 10, "hi")), "m-3")
+            for ((target, id) in listOf("f1" to "chat", "thread:root" to "thread")) {
+                assertTrue(runCatching { repository.reply(ReplyTarget.Lark(target), ReplyRequest("later", id)) }.isFailure)
+            }
+            for (n in 3..20) repository.acceptLarkWindow("f$n", listOf(row("n$n", 10, "hi")), null)
+            assertEquals(listOf("f1", "f2") + (13..20).map { "f$it" }, repository.heldLarkWindows())
+            hub.state.value = ConnectionState.Online
+            repository.reply(ReplyTarget.Lark("f1"), ReplyRequest("later", "chat"))
+            assertEquals(mapOf("chat" to "m-3"), named.value)
+            // Sent, it no longer holds its window; the thread's reply still waits.
+            for (n in 21..28) repository.acceptLarkWindow("f$n", listOf(row("n$n", 10, "hi")), null)
+            assertEquals(listOf("f2") + (21..28).map { "f$it" }, repository.heldLarkWindows())
+        } finally {
+            AssistantManagerChoice.reset(); AssistantManagerChoice.forgetItems()
+            owner.coroutineContext[Job]!!.cancelAndJoin()
             directory.deleteRecursively()
         }
     }
@@ -2157,7 +2275,9 @@ class InboxRepositoryTest {
 
     private fun repository(transport: FakeTransport, directory: java.io.File, owner: CoroutineScope,
         hub: FakeHub, snapshots: ListSnapshotStore? = null, sender: MainConversationSender? = null,
-        pending: List<Interaction> = emptyList(), refreshWindowMillis: Long = 1_000): RealInboxRepository = RealInboxRepository(
+        pending: List<Interaction> = emptyList(),
+        pendingFlow: MutableStateFlow<List<Interaction>> = MutableStateFlow(pending),
+        refreshWindowMillis: Long = 1_000): RealInboxRepository = RealInboxRepository(
         object : InboxAssistantConnection { override val current = MutableStateFlow<InboxAssistantTransport?>(transport) },
         InboxReplyJournal(directory, "hub/generation"),
         object : SessionsRepository {
@@ -2166,7 +2286,7 @@ class InboxRepositoryTest {
             override suspend fun refresh() = Unit
         },
         object : InteractionCenter {
-            override val pending = MutableStateFlow(pending)
+            override val pending = pendingFlow
             override suspend fun refresh() = Unit
             override suspend fun resolve(id: String, resolution: Resolution) = Unit
         }, owner, snapshots = snapshots, hubConnection = hub, mainConversationSender = sender,

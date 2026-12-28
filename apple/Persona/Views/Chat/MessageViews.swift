@@ -202,7 +202,7 @@ struct MaxWidthLayout: Layout {
 /// leading gutter aligned to the single-line center or multi-line last line, keeping bubble width and height invariant.
 struct UserBubbleGutterLayout: Layout {
     /// The room a bubble leaves on its left at least; a message's pictures leave it too (`MessagePictureBlock`).
-    static let gutter: CGFloat = 48
+    static let gutter: CGFloat = 36
     var gutterMinWidth: CGFloat = UserBubbleGutterLayout.gutter
     var lastLineAnchor: CGFloat = Theme.Space.l + Theme.Space.s
 
@@ -1125,7 +1125,7 @@ struct AssistantText: View, Equatable {
     @Environment(\.assistantCardConversation) private var cardConversation
 
     /// In the new layout's box (not the words between an agent's steps).
-    private var boxed: Bool { layout.on && !quiet }
+    private var boxed: Bool { layout.on && !layout.reading && !quiet }
     /// Keep inline `persona-view` cards directly on the chat canvas instead of nesting them inside the prose box.
     private var splitsCardsOutOfBox: Bool {
         boxed && cardConversation != nil && !AssistantViewBlocks.parse(item.text ?? "").isEmpty

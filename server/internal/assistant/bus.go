@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/navprefs/navprefshttp"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
@@ -27,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projecttodo"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
@@ -38,6 +40,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/memtrim"
@@ -294,7 +297,7 @@ func NewBusHub(o BusOptions) *BusHub {
 		assistantwire.CapabilityMeetingAttendance, assistantwire.CapabilityMeetingConversation, assistantwire.CapabilityMeetingPhotos, assistantwire.CapabilityMeetingLiveView,
 		assistantwire.CapabilityMeetingHighlights, assistantwire.CapabilityMeetingNotes, assistantwire.CapabilityMeetingEcho, assistantwire.CapabilityMeetingTranscription, assistantwire.CapabilityMeetingSpeakers,
 		assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityExecutionPoolReserve, assistantwire.CapabilityAgentStartPlan,
-		assistantwire.CapabilityTaskInput, assistantwire.CapabilityRecordingDay, assistantwire.CapabilityAssistantSearch, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthTell, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityAssistantTimelineV1, assistantwire.CapabilityDirectionSessions, assistantwire.CapabilityExternalQuietMessages, assistantwire.CapabilityHTTPBodyStream, assistantwire.CapabilityAssistantStartServiceTier, assistantwire.CapabilityAssistantStartOpID,
+		assistantwire.CapabilityTaskInput, assistantwire.CapabilityRecordingDay, assistantwire.CapabilityAssistantSearch, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthTell, assistantwire.CapabilityPhoneHealth, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityAssistantTimelineV1, assistantwire.CapabilityDirectionSessions, assistantwire.CapabilityExternalQuietMessages, assistantwire.CapabilityHTTPBodyStream, assistantwire.CapabilityAssistantStartServiceTier, assistantwire.CapabilityAssistantStartOpID,
 		assistantwire.CapabilityMCPWait, assistantwire.CapabilitySessionsSideFold, assistantwire.CapabilitySessionsSpaceOrder, assistantwire.CapabilityCountsView, assistantwire.CapabilityRemoteImages, assistantwire.CapabilityTodoView,
 		assistantwire.CapabilityTodoRevision, assistantwire.CapabilityTodoPlaces, assistantwire.CapabilityTodoAsks, assistantwire.CapabilityTodoTimeline, assistantwire.CapabilityTodoImages, devicewire.SharingCapability, devicewire.DevelopmentPackagesCapability, devicewire.PublishedPackagesCapability,
 		assistantwire.CapabilityExtensionInfoAccessScoped, assistantwire.CapabilityQuickActions, assistantwire.CapabilityConversationTopics, assistantwire.CapabilityConversationOrganize, assistantwire.CapabilityManagerRestart, devicewire.SSHProbeCapability, assistantwire.CapabilityBusLanes, devicewire.ContentSearchCapability, assistantwire.CapabilityDaemonAlertWake}
@@ -306,19 +309,21 @@ func NewBusHub(o BusOptions) *BusHub {
 	capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1, assistantwire.CapabilityFeedTail,
 		assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes,
 		assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityModelOverrideWrites,
-		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAgentForks, assistantwire.CapabilityAssistantAsideImages)
+		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAgentForks, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages)
 	b.status = bus.NewManagerStatusReporter(b.client, func() ([]string, []string) {
 		svc := b.service()
-		caps := withHealth(withRecording(withPools(slices.Clone(capabilities), svc), svc), svc)
+		caps := withRecording(withPools(slices.Clone(capabilities), svc), svc)
 		if svc == nil {
-			return views.WithPages(caps, id, nil), nil
+			return views.WithPages(spacework.FilterHealthCapabilities(caps, false, false), id, nil), nil
 		}
+		modules := svc.moduleFeatures() // one reading of Health's ownership: its capabilities follow the flag in it
+		caps = spacework.FilterHealthCapabilities(caps, slices.Contains(modules, "module."+healthhost.ModuleID), svc.moduleRuntime.Current().Switch().On(healthhost.ModuleID))
 		if svc.fleetOn() {
 			caps = append(caps, assistantwire.CapabilitySessionHandoff, assistantwire.CapabilityAgentStartResults)
 		}
 		caps = navprefshttp.WithSidebarVisibility(caps, svc.store())
 		caps = uiplacementshttp.WithCapabilities(caps, svc.uiPlacementsStore(), uiPlacementsReleased())
-		return views.WithPages(caps, id, svc.viewsComp()), svc.moduleFeatures()
+		return views.WithPages(caps, id, svc.viewsComp()), modules
 	})
 	return b
 }
@@ -1283,6 +1288,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				}
 				if err == nil && p.Method == DeviceSessionItems {
 					out = s.logicalHistory().OverlayBranches(pre, machine, p.Params, out)
+					out = memoryapp.OverlayTurnMemoryInjections(pre, s.store(), settings.BoolOn(s.settings(pre).MemoryTurnDisplay), s.logicalSessionRoot(pre, memoryapp.SessionItemsID(p.Params)), p.Params, out)
 				}
 				return out, managerhost.DispatchError(pre, err)
 			}
@@ -1297,6 +1303,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				}
 				if err == nil && p.Method == DeviceSessionItems {
 					out = s.logicalHistory().OverlayBranches(pre, machine, p.Params, out)
+					out = memoryapp.OverlayTurnMemoryInjections(pre, s.store(), settings.BoolOn(s.settings(pre).MemoryTurnDisplay), s.logicalSessionRoot(pre, memoryapp.SessionItemsID(p.Params)), p.Params, out)
 				}
 				return out, entryDeadline(pre, err)
 			}
@@ -1335,7 +1342,8 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 						if hp, ok := views.ParseHighlightRequest(p.Params); ok {
 							raw = s.viewsComp().OverlayTimelineHighlights(ctx, d.Canonical(p.MachineID), hp.SessionID, raw)
 						}
-						out = s.logicalHistory().OverlayBranches(ctx, d.Canonical(p.MachineID), p.Params, raw)
+						raw = s.logicalHistory().OverlayBranches(ctx, d.Canonical(p.MachineID), p.Params, raw)
+						out = memoryapp.OverlayTurnMemoryInjections(ctx, s.store(), settings.BoolOn(s.settings(ctx).MemoryTurnDisplay), s.logicalSessionRoot(ctx, memoryapp.SessionItemsID(p.Params)), p.Params, raw)
 					}
 				}
 				out = s.logicalHistory().PlainRewindPreview(ctx, d.Canonical(p.MachineID), p, out)

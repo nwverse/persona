@@ -427,7 +427,7 @@ func TestMovedCardAnswerReleasesTheMainConversationsQuestion(t *testing.T) {
 }
 
 // The direct tries refused for good end the same way: a task's end is not queued and the owner is pushed once, a card
-// answer moves to the main conversation, an approval result is queued for its conversation, and a supervision
+// answer moves to the main conversation, an approval result stays queued for its conversation, and a supervision
 // message to a side conversation ends in the owner's push, neither queued nor moved.
 func TestDirectRefusalForGoodEndsByKind(t *testing.T) {
 	ctx := context.Background()
@@ -441,7 +441,7 @@ func TestDirectRefusalForGoodEndsByKind(t *testing.T) {
 	})
 	t.Run("card answer", func(t *testing.T) {
 		s, f, tries := relayRefusalEnv(t, refusal)
-		if err := s.relayToAsker(ctx, askTodo{TodoID: "todo_2", MachineID: "server", SessionID: "side1"}, "待办「y」", "the owner chose B", true); err != nil {
+		if err := s.tellAsker(ctx, askTodo{TodoID: "todo_2", MachineID: "server", SessionID: "side1"}, "y", "the owner chose B"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, "the answer in the main conversation", func() bool { return f.sentTo("conv1") == 1 })
@@ -455,7 +455,7 @@ func TestDirectRefusalForGoodEndsByKind(t *testing.T) {
 			Result: "Approval ix1 applied", UpdatedAt: time.Now().UTC()}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "the queue's try", func() bool { return len(triesOf(f, tries)) == 2 && !drainingNow(s, "side1") })
+		waitFor(t, "the queue's try", func() bool { return len(triesOf(f, tries)) == 1 && !drainingNow(s, "side1") })
 		if s.queuedFor("side1") != 1 || f.sentTo("conv1") != 0 || len(f.pushList()) != 0 {
 			t.Fatal("a refused approval result was not kept for its conversation")
 		}

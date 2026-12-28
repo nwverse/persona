@@ -2292,7 +2292,7 @@ func assertExistingInboxLink(t *testing.T, s *Service, id string, todo Todo) {
 			agentLinks++
 		}
 	}
-	if agentLinks != 1 || !item.open() {
+	if agentLinks != 1 || !item.Open() {
 		t.Fatalf("Inbox detail needs exactly one live Agent link and must remain open: %d, %+v", agentLinks, item)
 	}
 }
@@ -2304,10 +2304,10 @@ func taskInboxItem(t *testing.T, s *Service, id, machine, conversation string) *
 		t.Fatal(err)
 	}
 	it := &InboxItem{ID: id, Source: "example", Kind: KindDM, Title: "Investigate a report", Tier: TierAction, Last: "1"}
-	s.inbox.mu.Lock()
-	s.inbox.items[id] = it
+	s.inbox.Hold()
+	s.inbox.look().Items()[id] = it
 	s.inbox.noteHandoff(it, SessionRef{MachineID: machine, SessionID: conversation}, namedClientID(id), time.Now())
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 	if s.saveInbox(ctx, []*InboxItem{it})[id] {
 		t.Fatal("save handed item")
 	}

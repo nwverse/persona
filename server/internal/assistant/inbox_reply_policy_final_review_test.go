@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -21,14 +22,14 @@ import (
 
 // finalReviewInstallMirror gives an item the same durable AI mirror that suggestion publication creates.
 func finalReviewInstallMirror(h *inboxHub, it *InboxItem, text string) *InboxSuggestion {
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
 	if it.Agent == nil {
 		it.Agent = &InboxAgent{}
 	}
 	it.SuggestSeq++
 	g := &InboxSuggestion{Version: it.SuggestSeq, Kind: SuggestReply, Text: text, At: time.Now().UTC(),
-		SourceOf: suggestionReplyTarget(it), MailTarget: mailTarget(*it)}
+		SourceOf: record.SuggestionReplyTarget(it), MailTarget: mailTarget(*it)}
 	snapshotReplyPolicy(g, it, h.in.cfg.ReplyPolicy)
 	it.Suggestion = g
 	it.Agent.State, it.Agent.Draft = AgentDrafted, text
@@ -46,8 +47,8 @@ func TestInboxReplyPolicyCheckedMailMirrorDoesNotDeadlockLegacySchema(t *testing
 		StartedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute), Tier: TierAction, TriagedAt: "1",
 		Mail:          &InboxMail{AccountID: "synthetic-account", Mailbox: "INBOX", UIDs: []uint32{9}, Thread: "Synthetic thread"},
 		ReplyCategory: "ordinary_coordination", ReplyMode: "owner_draft", ReplyPolicyRev: "test-v1"}
-	it.ReplyClassifiedOf = replyPolicyContentVersion(it)
-	h.Service.inbox.items[it.ID] = it
+	it.ReplyClassifiedOf = record.ReplyPolicyContentVersion(it)
+	h.Service.inbox.look().Items()[it.ID] = it
 	text := "Synthetic checked-mail mirror"
 	finalReviewInstallMirror(h, it, text)
 	target := mailTarget(*it)
@@ -115,7 +116,7 @@ func TestInboxReplyPolicyWorkbenchOldCardCannotConfirmReplacementLegacySchema(t 
 	h.in.mu.Unlock()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 	it.ReplyCategory, it.ReplyMode = "ordinary_coordination", "owner_draft"
-	it.ReplyClassifiedOf, it.ReplyPolicyRev = replyPolicyContentVersion(it), "test-v1"
+	it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 	h.f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
 		return FeishuStatus{Ready: true, Enabled: true, Owner: "synthetic-owner", Features: workbenchOnFeatures}, nil
 	})
@@ -129,11 +130,11 @@ func TestInboxReplyPolicyWorkbenchOldCardCannotConfirmReplacementLegacySchema(t 
 	actionValue := finalReviewSendAction(t, h.Service.draftCard(context.Background(), *it, oldText, nil, "").JSON())
 
 	// Another device replaces both the draft and the source position after the old card was rendered.
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	it.Last = "new-source-position"
 	it.Lark.ReplyTo = "synthetic-new-recipient"
-	it.ReplyClassifiedOf = replyPolicyContentVersion(it)
-	h.Service.inbox.mu.Unlock()
+	it.ReplyClassifiedOf = record.ReplyPolicyContentVersion(it)
+	h.Service.inbox.Release()
 	finalReviewInstallMirror(h, it, "Replacement draft from another device")
 	h.in.model = fakeModel(t, `{"category":"ordinary_coordination"}`)
 	action := &botcard.CardAction{}
@@ -165,7 +166,7 @@ func TestInboxReplyPolicyMirrorReplyPreservesRoleAndSelectedChangesLegacySchema(
 			h.in.mu.Unlock()
 			h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 			it.ReplyCategory, it.ReplyMode = "ordinary_coordination", "owner_draft"
-			it.ReplyClassifiedOf, it.ReplyPolicyRev = replyPolicyContentVersion(it), "test-v1"
+			it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 			it.Doc = &InboxDoc{}
 			text := "Mirrored reply with a stored status move"
 			g := finalReviewInstallMirror(h, it, text)
@@ -198,7 +199,7 @@ func TestInboxReplyPolicyOnDemandDraftInheritsHandoffUncertaintyLegacySchema(t *
 	h.in.mu.Unlock()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 	it.ReplyCategory, it.ReplyMode = "ordinary_coordination", "owner_draft"
-	it.ReplyClassifiedOf, it.ReplyPolicyRev = replyPolicyContentVersion(it), "test-v1"
+	it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 	setSettings(t, h.Service, func(v *Settings) { v.Main = "m1" })
 	handOff(t, h, it)
 	text := "Same reply after a handed-off uncertain send"
@@ -230,18 +231,18 @@ func TestInboxReplyPolicyQueueRechecksLaterJobAuthorizationLegacySchema(t *testi
 		it.Source = "lark"
 		it.Agent = &InboxAgent{State: AgentQueued}
 		it.ReplyCategory, it.ReplyMode = "ordinary_coordination", "owner_draft"
-		it.ReplyClassifiedOf, it.ReplyPolicyRev = replyPolicyContentVersion(it), "test-v1"
-		h.Service.inbox.items[it.ID] = it
+		it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
+		h.Service.inbox.look().Items()[it.ID] = it
 	}
 	var once sync.Once
 	h.f.onAssistantSend = func(_ *fakeHub, _ map[string]any) {
 		once.Do(func() {
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			second.Context = "Synthetic newly arrived approval request"
 			second.Last = "restricted-new-content"
 			second.ReplyCategory, second.ReplyMode = "approval_permission", "owner_only"
-			second.ReplyClassifiedOf = replyPolicyContentVersion(second)
-			h.Service.inbox.mu.Unlock()
+			second.ReplyClassifiedOf = record.ReplyPolicyContentVersion(second)
+			h.Service.inbox.Release()
 		})
 	}
 	before := len(conversationStarts(h.f))
@@ -255,7 +256,7 @@ func TestInboxReplyPolicyQueueRechecksLaterJobAuthorizationLegacySchema(t *testi
 			t.Fatalf("later job started with its stale prompt and authorization: %+v", start)
 		}
 	}
-	checkPolicyReleased(t, second, h.Service.inbox.userLang())
+	checkPolicyReleased(t, second, h.Service.inbox.UserLang())
 }
 
 func TestInboxReplyPolicyCheckedMailMirrorDoesNotDeadlock(t *testing.T) {
@@ -269,9 +270,9 @@ func TestInboxReplyPolicyCheckedMailMirrorDoesNotDeadlock(t *testing.T) {
 		StartedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute), Tier: TierAction, TriagedAt: "1",
 		Mail: &InboxMail{AccountID: "synthetic-account", Mailbox: "INBOX", UIDs: []uint32{9}, Thread: "Synthetic thread"}, ReplyPolicy: &InboxReplyPolicySnapshot{Category: "ordinary_coordination", Route: "owner_draft", PolicyRevision: compileReplyPolicy(cfg).revision}}
 	{
-		replyPolicyTestSetContentVersion(it, replyPolicyContentVersion(it))
+		replyPolicyTestSetContentVersion(it, record.ReplyPolicyContentVersion(it))
 	}
-	h.Service.inbox.items[it.ID] = it
+	h.Service.inbox.look().Items()[it.ID] = it
 	text := "Synthetic checked-mail mirror"
 	finalReviewInstallMirror(h, it, text)
 	h.in.setModel(fakeModel(t, `{"category":"ordinary_coordination"}`))
@@ -319,13 +320,13 @@ func TestInboxReplyPolicyWorkbenchOldCardCannotConfirmReplacement(t *testing.T) 
 	actionValue := finalReviewSendAction(t, h.Service.draftCard(context.Background(), *it, oldText, nil, "").JSON())
 
 	// Another device replaces both the draft and the source position after the old card was rendered.
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	it.Last = "new-source-position"
 	it.Lark.ReplyTo = "synthetic-new-recipient"
 	{
-		replyPolicyTestSetContentVersion(it, replyPolicyContentVersion(it))
+		replyPolicyTestSetContentVersion(it, record.ReplyPolicyContentVersion(it))
 	}
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	finalReviewInstallMirror(h, it, "Replacement draft from another device")
 	h.in.model = fakeModel(t, `{"category":"ordinary_coordination"}`)
 	action := &botcard.CardAction{}
@@ -422,12 +423,12 @@ func TestInboxReplyPolicyQueueRechecksLaterJobAuthorization(t *testing.T) {
 		it.Source = "lark"
 		it.Agent = &InboxAgent{State: AgentQueued}
 		replyPolicyTestClassify(it, "ordinary_coordination", "owner_draft", "test-v1")
-		h.Service.inbox.items[it.ID] = it
+		h.Service.inbox.look().Items()[it.ID] = it
 	}
 	var once sync.Once
 	h.f.onAssistantSend = func(_ *fakeHub, _ map[string]any) {
 		once.Do(func() {
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			second.Context = "Synthetic newly arrived approval request"
 			second.Last = "restricted-new-content"
 			{
@@ -435,9 +436,9 @@ func TestInboxReplyPolicyQueueRechecksLaterJobAuthorization(t *testing.T) {
 				replyPolicyTestSetRoute(second, "owner_only")
 			}
 			{
-				replyPolicyTestSetContentVersion(second, replyPolicyContentVersion(second))
+				replyPolicyTestSetContentVersion(second, record.ReplyPolicyContentVersion(second))
 			}
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Release()
 		})
 	}
 	before := len(conversationStarts(h.f))
@@ -451,5 +452,5 @@ func TestInboxReplyPolicyQueueRechecksLaterJobAuthorization(t *testing.T) {
 			t.Fatalf("later job started with its stale prompt and authorization: %+v", start)
 		}
 	}
-	checkReplyPolicyReleased(t, second, h.Service.inbox.userLang())
+	checkReplyPolicyReleased(t, second, h.Service.inbox.UserLang())
 }

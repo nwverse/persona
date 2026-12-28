@@ -91,11 +91,10 @@ func (s *Service) stuckWakeDelivery(ctx context.Context, cfg Settings, escalatio
 	phase, reason := supervisequeue.WakeConfirming(), "assistant-conversations.stuck_wait_unconfirmed"
 	var msg relayMsg
 	var pos, total int
-	b := &s.relays
-	b.mu.Lock()
-	turn := b.ownerTurns[inc.Supervisor]
-	if s.relayLocked(ctx) {
-		q := b.st.Queue[inc.Supervisor]
+	var turn ownerTurn
+	s.superviseOutbox().Read(ctx, func(queues map[string][]relayMsg, pending map[string]superviseSignal) {
+		turn = s.relays.ownerTurns[inc.Supervisor]
+		q := queues[inc.Supervisor]
 		for i, m := range q {
 			signals, _ := decodeDigestSignals(m.Signals)
 			if slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.Todo == escalation.Todo && matchesWake(&inc, g) }) {
@@ -105,13 +104,12 @@ func (s *Service) stuckWakeDelivery(ctx context.Context, cfg Settings, escalatio
 		}
 		for _, kind := range []string{sigStuck, sigFailed} {
 			key := (superviseSignal{Todo: escalation.Todo, Kind: kind}).id()
-			if matchesWake(&inc, b.st.SupervisePending[key]) {
+			if matchesWake(&inc, pending[key]) {
 				phase, reason = supervisequeue.WakeQueued(), "assistant-conversations.stuck_wait_dispatch"
 				break
 			}
 		}
-	}
-	b.mu.Unlock()
+	})
 	// A receipt is recorded before a confirmed relay leaves the queue.
 	s.readStuckLedger(ctx, func(doc *stuckLedger) {
 		if current := doc.Incidents[escalation.Todo]; current != nil && current.Key == inc.Key && current.WokeAt.Equal(inc.WokeAt) {
@@ -300,7 +298,7 @@ func (s *Service) realProgressAt(agents []proto.Session) time.Time {
 // stuckStartQueued reports a start that is waiting or on its way. Its queue reports wait details independently.
 func (s *Service) stuckStartQueued(ctx context.Context, t Todo) bool {
 	if len(t.Agents) > 0 {
-		return s.taskStartOnWay(t.ID)
+		return s.taskStartInFlight(t.ID)
 	}
 	_, waiting := s.stuckStart(ctx, t, nil)
 	return waiting
@@ -309,7 +307,7 @@ func (s *Service) stuckStartQueued(ctx context.Context, t Todo) bool {
 // stuckStart checks a no-Agent to-do against the current execution binding. A reused to-do keeps its original
 // PlanID (possibly empty), and an open plan card has no execution binding.
 func (s *Service) stuckStart(ctx context.Context, t Todo, history func(context.Context) ([]*TaskPlan, error)) (dispatchedAt time.Time, waiting bool) {
-	if s.taskStartOnWay(t.ID) {
+	if s.taskStartInFlight(t.ID) {
 		return time.Time{}, true
 	}
 	p, i, err := s.currentPlanAssignmentIn(ctx, t, history)

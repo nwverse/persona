@@ -127,6 +127,7 @@ registerHooks({
           export class ConfidentialVault { probeCapability(){return {capability:'SystemCapability.Security.ConfidentialSpace',capabilitySupported:false,enclaveAppConfigured:false,assetStoreReady:false,mode:'asset_store_fallback',lastProbeError:''};} async remove(){} async redactForLocalInference(_h,t){return {redactedText:t,redactionCount:0,categories:[],mode:'asset_store_fallback',enclaveUsed:false,fallbackReason:''};} }
           export const nativePushKit = { diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
           export const hilog = { info() {}, error() {} };
+          export function getCachedVersionCode() { return 1000000; }
           export class HttpFailure extends Error {
             constructor(status = 0, code = 'request_failed', resultUnknown = false, resultPending = false, userMessage = '') {
               super(code || 'request_failed');
@@ -794,7 +795,14 @@ test('Sidebar-only pushes leave the active page, route gates and modules availab
     model, wide: () => true, applications: { visible: true }, openSpace: key => opened.push(key)
   });
   model.isExternalReviewModuleAllowed = () => true;
-  // Default-hidden built-in pages (including settings) stay out of sidebar/More lists while routes & modules stay available.
+  // Without navigation_sidebar_visibility_v2 (legacy hub), built-in pages remain visible and recoverable.
+  assert.ok(shell.arrangedSpaces('drawer').includes('overview'));
+  assert.ok(shell.arrangedSpaces('wide').includes('settings'));
+  shell.spaces = shell.arrangedSpaces('drawer');
+  assert.ok(shell.destinationKeys().includes('review_center'));
+
+  // With navigation_sidebar_visibility_v2, default-hidden built-in pages (including settings) stay out of sidebar/More lists while routes & modules stay available.
+  model.features = ['modules', 'module.mail', 'module.recording', 'navigation_sidebar_visibility_v1', 'navigation_sidebar_visibility_v2'];
   for (const layout of ['drawer', 'wide', 'rail']) {
     assert.deepEqual(shell.arrangedSpaces(layout), []);
   }
@@ -947,6 +955,51 @@ test('Navigation edits preserve sidebar_omitted and sidebar_enabled across assis
     sidebar_enabled: ['home', 'settings'],
     future: { compact: true }
   });
+});
+
+test('Offline or failed layout reset replays sidebar_enabled and sidebar_omitted clears on reconnect', async () => {
+  const writes = [];
+  let failOnce = true;
+  const model = makeMockClient((_path, method, body) => {
+    writes.push({ method, body });
+    if (method === 'PUT' && failOnce) {
+      failOnce = false;
+      throw new Error('network_down');
+    }
+    if (method === 'PUT') {
+      return { pages: body.pages ?? {}, sidebar_enabled: body.sidebar_enabled ?? [], sidebar_omitted: body.sidebar_omitted ?? [] };
+    }
+    return { pages: { order: ['kb'], shown: ['kb'], hidden: [] }, sidebar_enabled: ['home', 'settings'], sidebar_omitted: ['p:notes/index'] };
+  });
+  model.features = ['navigation_sidebar_visibility_v1', 'navigation_sidebar_visibility_v2'];
+  model.applyNavigationConfig({
+    pages: { order: ['kb'], shown: ['kb'], hidden: ['health'] },
+    sidebar_enabled: ['home', 'settings'],
+    sidebar_omitted: ['p:notes/index']
+  });
+
+  // Reset fails transiently -> pending upload must preserve empty visibility arrays against inbound WS and replay on refreshNavigation.
+  assert.equal(await model.saveNavigationPatch({ resetPages: true, sidebar_enabled: [], sidebar_omitted: [] }), false);
+  assert.equal(model.navPendingUpload, true);
+  assert.deepEqual(model.sidebarEnabled(), []);
+  assert.deepEqual(model.sidebarOmitted(), []);
+  // Stale WS navigation frame while reset is pending must not revert local cleared visibility masks.
+  model.event(JSON.stringify({ type: 'navigation', sidebar_enabled: ['home', 'settings'], sidebar_omitted: ['p:notes/index'] }));
+  assert.deepEqual(model.sidebarEnabled(), []);
+  assert.deepEqual(model.sidebarOmitted(), []);
+
+  await model.refreshNavigation(model.repository, model.connectionGeneration(), model.scope());
+  assert.equal(model.navPendingUpload, false);
+  assert.deepEqual(writes[1], {
+    method: 'PUT',
+    body: {
+      pages: { order: [], shown: [], hidden: [] },
+      sidebar_enabled: [],
+      sidebar_omitted: []
+    }
+  });
+  assert.deepEqual(model.sidebarEnabled(), []);
+  assert.deepEqual(model.sidebarOmitted(), []);
 });
 
 test('Track 7a: NativeFormSync hydrates todayTokens from ClientModel /usage/days, /metrics fallback, and today message replyUsage', async () => {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type createArgs struct {
@@ -28,11 +29,14 @@ const (
 )
 
 func validText(value string, limit int, multiline bool) error {
+	if !utf8.ValidString(value) {
+		return errors.New("task text must be valid UTF-8")
+	}
 	if len([]rune(value)) > limit {
 		return errors.New("task text exceeds the extension limit")
 	}
 	for _, r := range value {
-		if r == 0 || unicode.IsControl(r) && (!multiline || r != '\n' && r != '\t') {
+		if isUnsafeDisplayRune(r) || unicode.IsControl(r) && (!multiline || r != '\n' && r != '\t') {
 			return errors.New("task text contains unsupported control characters")
 		}
 	}
@@ -90,6 +94,8 @@ func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
 }
 
 func (a *app) doAction(ctx context.Context, requestID, name string, raw json.RawMessage) (map[string]any, error) {
+	c, hub, store := a.snapshot()
+	var preflight func(context.Context) error
 	var fn func() (string, error)
 	var keyArgs any
 	switch name {
@@ -102,22 +108,31 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 			return nil, err
 		}
 		keyArgs = in
-		me, err := a.client.user(ctx)
-		if err != nil {
-			return nil, err
-		}
-		list, err := a.client.list(ctx, in.ListID)
-		if err != nil {
-			return nil, err
-		}
-		if list.Archived {
-			return nil, errors.New("cannot create a task in an archived ClickUp list")
+		var assigneeID int64
+		preflight = func(pctx context.Context) error {
+			me, err := c.user(pctx)
+			if err != nil {
+				a.recordFor(c, err)
+				return err
+			}
+			list, err := c.list(pctx, in.ListID)
+			if err != nil {
+				a.recordFor(c, err)
+				return err
+			}
+			if list.Archived {
+				return errors.New("cannot create a task in an archived ClickUp list")
+			}
+			assigneeID = me.ID
+			return nil
 		}
 		fn = func() (string, error) {
-			item, err := a.client.createTask(ctx, in.ListID, me.ID, in.Name, in.Description)
+			item, err := c.createTask(ctx, in.ListID, assigneeID, in.Name, in.Description)
 			if err != nil {
+				a.recordFor(c, err)
 				return "", err
 			}
+			a.recordFor(c, nil)
 			return "Created ClickUp task " + item.ID + ": " + item.Name, nil
 		}
 	case "clickup_update_status":
@@ -130,22 +145,23 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 		}
 		keyArgs = in
 		fn = func() (string, error) {
-			if _, err := a.client.updateStatus(ctx, in.TaskID, in.Status); err != nil {
+			if _, err := c.updateStatus(ctx, in.TaskID, in.Status); err != nil {
+				a.recordFor(c, err)
 				return "", err
 			}
+			a.recordFor(c, nil)
 			return "Updated ClickUp task " + in.TaskID + " to status " + in.Status, nil
 		}
 	default:
 		return nil, fmt.Errorf("unknown action %q", name)
 	}
 	keyData, _ := json.Marshal(keyArgs)
-	text, err := a.receipts.commit(requestID, name+":"+string(keyData), fn)
+	text, replayed, err := store.commitWithPreflight(ctx, requestID, name+":"+string(keyData), preflight, fn)
 	if err != nil {
 		return nil, err
 	}
-	a.record(nil)
-	if a.hub != nil {
-		_ = a.hub.Invalidate(pageUI)
+	if !replayed && hub != nil {
+		_ = hub.Invalidate(pageUI)
 	}
 	return map[string]any{"text": text}, nil
 }

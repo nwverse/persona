@@ -12,6 +12,7 @@ import {
 import {
   buildUndoGroupedAdoptionEdit,
   chunkPlacementOperations,
+  MAX_UI_PLACEMENT_OPERATIONS,
   type UIPlacementEdit,
 } from "../../../lib/ui-placements-edits";
 import { effectiveUIPlacements } from "../../../lib/ui-placements-effective";
@@ -24,7 +25,6 @@ import {
   uIPlacementSlotID,
   uIPlacementVariantID,
   type UIPlacementID,
-  type UIPlacementPresetID,
   type UIPlacementRevision,
   type UIPlacementScope,
 } from "../../../lib/ui-placements-wire";
@@ -50,8 +50,9 @@ import { scopeLabelFor } from "./useWorkbenchNavigation";
 export interface PendingSingleEditUndo extends UndoToastItem {
   owner: LayoutHistoryOwner;
   changes?: readonly LayoutLeafChange[];
-  /** The edit also adopted the control. Only the server's protected undo of this revision takes that back. */
+  /** The edit also adopted the control or left a template. Only the server's protected undo of this revision takes that back. */
   adoptedRevision?: UIPlacementRevision;
+  replacedCustom?: boolean;
   localUndo?: () => void;
 }
 
@@ -115,7 +116,8 @@ export function extractLeafChangesFromOps(
       op.op === "adopt_timeline_baseline" ||
       op.op === "apply_plan" ||
       op.op === "take_over_timeline" ||
-      op.op === "switch_template"
+      op.op === "switch_template" ||
+      op.op === "swap_custom"
     ) {
       continue;
     }
@@ -446,7 +448,6 @@ export function useWorkbenchPersistence(
       operations: readonly UIPlacementEdit[],
       opts?: {
         scope?: "global" | UIPlacementFormFactor | UIPlacementScope;
-        presetId?: UIPlacementPresetID;
         successToast?: string;
         skipHistory?: boolean;
         skipUndo?: boolean;
@@ -510,7 +511,6 @@ export function useWorkbenchPersistence(
               base: patchBase,
               formFactor,
               scope: opts?.scope !== undefined ? opts.scope : explicitPatchScope,
-              presetId: opts?.presetId,
               operations: batches[batchIndex]!,
             });
             if (sent.status !== "saved") return sent;
@@ -527,18 +527,23 @@ export function useWorkbenchPersistence(
         if (result.status === "saved") {
           setPendingPreviews((list) => list.map((item) =>
             item === preview ? { scope: item.scope, operations: item.operations, savedOver: snapshotRef.current } : item));
-          if (opts?.singleEdit) setSingleEditRevisions((known) => new Set(known).add(result.revision));
+          // The first edit on a template made that arrangement the person's own. Clearing the leaf again would leave it
+          // so, and lose the one kept before: only the server can put the template and that one back.
+          const leftTemplate = result.undoable && !opts?.skipUndo && leafChanges.length > 0
+            && operations.length <= MAX_UI_PLACEMENT_OPERATIONS && Boolean(snapshot.web_template && snapshot.web_template.mode !== "custom");
+          if (opts?.singleEdit || leftTemplate) setSingleEditRevisions((known) => new Set(known).add(result.revision));
           clearLegacyDisplayPrefs(operations);
           if (!opts?.skipHistory) {
             layoutHistoryStore.recordEdit(targetScope, preTargetPayload);
           }
           if (!opts?.skipUndo && leafChanges.length > 0) {
-            const adoptedRevision = opts?.singleEdit && adopts(operations) ? result.revision : undefined;
+            const adoptedRevision = leftTemplate || (opts?.singleEdit && adopts(operations)) ? result.revision : undefined;
             const candidate = buildSingleEditUndo(targetScope, patchOwner, leafChanges);
             if (adoptedRevision || candidate.operations.length > 0) {
               undoSeqRef.current += 1;
               setPendingUndo({
                 id: `undo-pub-${undoSeqRef.current}`,
+                replacedCustom: leftTemplate && snapshot.web_template?.has_custom && targetScope.startsWith("web:"),
                 label: opts?.undoLabel ?? t("settings-ui-layout.undo_saved_generic"),
                 scope: targetScope,
                 showScopeBadge: targetScope !== effectiveScope,
@@ -746,7 +751,6 @@ export function useWorkbenchPersistence(
     if (!snapshot || readOnlyReason || protectedUndoing || saving) return null;
     const undoOp = buildUndoGroupedAdoptionEdit(snapshot);
     if (!undoOp) return null;
-    const isPresetUndo = Boolean(snapshot.protected_undo?.preset_id);
     setProtectedUndoing(true);
     setConflictNotice(null);
     setPendingPreviews([]);
@@ -759,17 +763,12 @@ export function useWorkbenchPersistence(
       });
       if (result.status === "saved") {
         setPendingUndo(null);
-        toast(
-          t(isPresetUndo ? "settings-ui-layout.protected_undo_preset_done" : "settings-ui-layout.protected_undo_done"),
-          "ok",
-        );
+        toast(t("settings-ui-layout.protected_undo_done"), "ok");
       } else if (result.status === "conflict") {
         const msg = t(
           result.reason === "outcome_unknown"
             ? "settings-ui-layout.save_failed_reverted"
-            : isPresetUndo
-              ? "settings-ui-layout.protected_undo_preset_conflict"
-              : "settings-ui-layout.protected_undo_conflict",
+            : "settings-ui-layout.protected_undo_conflict",
         );
         setConflictNotice(msg);
         toast(msg, result.reason === "outcome_unknown" ? "error" : "info");
@@ -799,10 +798,19 @@ export function useWorkbenchPersistence(
     toast(t("settings-ui-layout.history_cleared", { scope: scopeLabelFor(effectiveScope) }), "info");
   };
 
+  // Only the negotiated read for this save can confirm recovery. Older hubs also offer protected undo.
+  const toastItem = useMemo(() => {
+    if (pendingUndo?.replacedCustom && pendingUndo.adoptedRevision === snapshot?.layout.revision
+      && snapshot?.web_template?.has_previous_custom && snapshot.web_template.mode === "custom") {
+      return { ...pendingUndo, note: t("settings-ui-layout.template_custom_saved") };
+    }
+    return pendingUndo;
+  }, [pendingUndo, snapshot]);
+
   return {
     saving, privateSaving, isSaving, isPrivateSaving, singleEditRevisions, conflictNotice, setConflictNotice, privateConflictNotice, setPrivateConflictNotice,
     runPlacementPatch, runPrivatePlacementPatch, applyLocalEdit,
-    pendingUndo, undoing, executeSingleEditUndo, dismissUndo,
+    pendingUndo: toastItem, undoing, executeSingleEditUndo, dismissUndo,
     protectedUndoing, executeProtectedUndo,
     currentPayload, currentPayloadFingerprint, historyEntries, clearHistory,
     removeHistoryEntry: (entryId: string) => layoutHistoryStore.removeEntry(effectiveScope, entryId),

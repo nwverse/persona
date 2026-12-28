@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/s2"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/telemetry"
@@ -16,14 +17,22 @@ import (
 
 // Source checks both the process-local revisions and the committed store snapshot.
 type Source struct {
-	store  SourceStore
-	scoped bool
-	now    func() time.Time
-	local  func() Version
+	writes, moves uint64
+	store         SourceStore
+	scoped        bool
+	now           func() time.Time
+	local         func() Version
 }
 
 func NewSource(store SourceStore, scoped bool, now func() time.Time, local func() Version) Source {
-	return Source{store, scoped, now, local}
+	return Source{store: store, scoped: scoped, now: now, local: local}
+}
+
+// WithTaskChanges separates reads across a write or pending run change, even
+// before the materialized view generation advances.
+func (s Source) WithTaskChanges(writes, moves uint64) Source {
+	s.writes, s.moves = writes, moves
+	return s
 }
 
 func (s Source) version(ctx context.Context) (Version, error) {
@@ -210,13 +219,26 @@ func (s Source) Serve(w http.ResponseWriter, r *http.Request, role string, tag b
 // phones ask for it, as the pages without the owner-only rows do, and for one conversation at a time.
 const keptLists = 4
 
+// A page flight already coalesces equivalent filters. Allow one unrelated
+// scope or revision to make progress without fanning out unbounded scans.
+const pageSlots = 2
+
 // Projection keeps the lists of one view that were read last, each an immutable result for its query and language and
-// shared by every filter, search and cursor of it. A read waits for the one before it; history never waits behind a
-// live board read.
+// shared by every filter, search and cursor of it. Non-paged reads stay serial within their projection.
 type Projection[T any] struct {
-	mu      sync.Mutex
-	kept    []keptList[T] // the one read last is at the end
-	cursors *cursorSnapshotStore[T]
+	flights    InFlight[pageReadKey, T]
+	slots      *semaphore.Weighted
+	cursorOnce sync.Once
+	mu         sync.Mutex
+	kept       []keptList[T] // the one read last is at the end
+	cursors    *cursorSnapshotStore[T]
+}
+
+type pageReadKey struct {
+	query         string
+	language      i18n.Lang
+	version       Version
+	writes, moves uint64
 }
 
 type keptList[T any] struct {
@@ -233,27 +255,54 @@ func (cache *Projection[T]) Read(ctx context.Context, s Source, query string, bu
 // ReadMatching is Read with an optional predicate that a cached entry must satisfy to be reused
 // (for example, requiring prebuilt waiting cards only when the caller asked for them).
 func (cache *Projection[T]) ReadMatching(ctx context.Context, s Source, query string, match func(T) bool, build func(context.Context) (T, error)) (T, error) {
+	return cache.readMatching(ctx, s, query, match, build, pageSlots)
+}
+
+func (cache *Projection[T]) readMatching(ctx context.Context, s Source, query string, match func(T) bool, build func(context.Context) (T, error), weight int64) (T, error) {
 	if s.scoped || s.store == nil {
 		return build(ctx)
 	}
 	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if cache.slots == nil {
+		cache.slots = semaphore.NewWeighted(pageSlots)
+	}
+	slots := cache.slots
+	cache.mu.Unlock()
+	if err := slots.Acquire(ctx, weight); err != nil {
 		var zero T
 		return zero, err
 	}
+	defer slots.Release(weight)
 	ctx = s.withSharedWork(ctx)
-	// The counters of this process only go up, so a list from before a write never holds again and makes room at once.
-	now := s.local()
-	cache.kept = slices.DeleteFunc(cache.kept, func(k keptList[T]) bool { return CheapVersionReason(true, k.guard.version, now) != "" })
 	lang := i18n.From(ctx)
-	if i := slices.IndexFunc(cache.kept, func(k keptList[T]) bool { return k.query == query && k.language == lang }); i >= 0 {
-		list := cache.kept[i]
+	same := func(k keptList[T]) bool { return k.query == query && k.language == lang }
+	// Remove the entry before running its checks: a guard belongs to a
+	// single reader. No cache lock spans callbacks or database work.
+	now := s.local()
+	cache.mu.Lock()
+	cache.kept = slices.DeleteFunc(cache.kept, func(k keptList[T]) bool { return CheapVersionReason(true, k.guard.version, now) != "" })
+	i := slices.IndexFunc(cache.kept, same)
+	var list keptList[T]
+	if i >= 0 {
+		list = cache.kept[i]
 		cache.kept = slices.Delete(cache.kept, i, i+1)
-		if (match == nil || match(list.value)) && s.current(ctx, &list.guard) == LookupHit {
-			cache.kept = append(cache.kept, list)
-			return list.value, nil
+	}
+	cache.mu.Unlock()
+	keep := func(k keptList[T]) {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		// Do not displace another flight's result if it finished first.
+		if slices.ContainsFunc(cache.kept, same) {
+			return
 		}
+		if len(cache.kept) == keptLists {
+			cache.kept = slices.Delete(cache.kept, 0, 1)
+		}
+		cache.kept = append(cache.kept, k)
+	}
+	if i >= 0 && (match == nil || match(list.value)) && s.current(ctx, &list.guard) == LookupHit {
+		keep(list)
+		return list.value, nil
 	}
 	version, err := s.version(ctx)
 	if err != nil {
@@ -264,21 +313,17 @@ func (cache *Projection[T]) ReadMatching(ctx context.Context, s Source, query st
 	if err == nil && !inputs.Incomplete() && ctx.Err() == nil {
 		after, readErr := s.version(ctx)
 		if readErr == nil && version == after && inputs.CurrentAt(s.now()) {
-			if len(cache.kept) == keptLists {
-				cache.kept = slices.Delete(cache.kept, 0, 1)
-			}
-			cache.kept = append(cache.kept, keptList[T]{query, lang, validity{version: version, inputs: inputs}, value})
+			keep(keptList[T]{query, lang, validity{version: version, inputs: inputs}, value})
 		}
 	}
 	return value, err
 }
 
 func (cache *Projection[T]) cursorStore() *cursorSnapshotStore[T] {
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if cache.cursors == nil {
+	// The store guards its own entries. A continuation need not wait for a live rebuild.
+	cache.cursorOnce.Do(func() {
 		cache.cursors = newCursorSnapshotStore[T](CursorSnapshotMaxEntries, CursorSnapshotMaxBytes, CursorSnapshotTTL)
-	}
+	})
 	return cache.cursors
 }
 
@@ -319,18 +364,40 @@ func (cache *Projection[T]) ReadOrCursor(
 	if !s.scoped {
 		ctx = WithRunDeadline(ctx)
 	}
-	val, err := cache.ReadMatching(ctx, s, query, match, func(ctx context.Context) (T, error) {
-		value, err := build(ctx)
-		if err == nil && size(value) > CursorSnapshotMaxBytes {
-			RejectInput(ctx)
-		}
-		return value, err
-	})
+	read := func(ctx context.Context) (T, error) {
+		return cache.readMatching(ctx, s, query, match, func(ctx context.Context) (T, error) {
+			value, err := build(ctx)
+			if err == nil && size(value) > CursorSnapshotMaxBytes {
+				RejectInput(ctx)
+			}
+			return value, err
+		}, 1)
+	}
+	val, err := cache.readPage(ctx, s, query, match, read)
 	if err != nil {
 		return val, "", nil, err
 	}
 	pin := func(v T) string { return cache.PinCursor(ctx, s, query, dedup(v), v, size(v)) }
 	return val, "", pin, nil
+}
+
+// Share only overlapping reads of the same committed and local revisions. Even a
+// snapshot too large to keep can serve concurrent filters. A more demanding
+// reader (e.g. a search of archived notes) still checks the result before use.
+func (cache *Projection[T]) readPage(ctx context.Context, s Source, query string, match func(T) bool, read func(context.Context) (T, error)) (T, error) {
+	if s.scoped || s.store == nil {
+		return read(ctx)
+	}
+	version, err := s.version(ctx)
+	if err != nil {
+		return read(ctx)
+	}
+	key := pageReadKey{query, i18n.From(ctx), version, s.writes, s.moves}
+	value, shared, err := cache.flights.Do(ctx, key, read)
+	if shared && err == nil && match != nil && !match(value) {
+		return read(ctx)
+	}
+	return value, err
 }
 
 // tracedBuild is build as the list's build span (telemetry.ListPhase): the phases it reads its rows in go under it.

@@ -55,18 +55,16 @@ var setDirs = []struct {
 }{{HubSet, "hub"}, {ManagerSet, "manager"}}
 
 type DB struct {
+	renewals      backgroundRenewals
+	hubSettings   hubSettingCache
 	pool          *guardedPool // the pools and their guards (guardedpool.go)
 	sets          Sets
 	compatibility CompatibilityPolicy
 	stepCatalog   func(MigrationTrack) []ControlledMigration
 	todoStateOnce sync.Once
 	todoState     TodoStateMachine
-	// olderHub: the hub's database is shared with the default manager's settings table, which a hub build from before
-	// hub_settings reads (followOlderHub): the hub's keys are kept there too.
-	olderHub  atomic.Bool
-	olderMu   sync.Mutex // one syncOlderHub at a time
-	closeOnce sync.Once
-	closeDone chan struct{}
+	closeOnce     sync.Once
+	closeDone     chan struct{}
 	// pids are the server processes of this pool's connections (OtherManagers tells them from another process's).
 	pids *pidSet
 	// writerLease, when set on a manager pool, fences all setting writes against the active epoch (writer_lease.go).
@@ -182,12 +180,6 @@ func Open(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB, 
 		pool.Close()
 		return nil, err
 	}
-	if sets == HubSet {
-		if err := d.followOlderHub(ctx); err != nil {
-			pool.Close()
-			return nil, err
-		}
-	}
 	if sets&ManagerSet != 0 {
 		if err := d.repairDetachedHealthMigrationRuns(ctx); err != nil {
 			pool.Close()
@@ -197,7 +189,7 @@ func Open(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB, 
 	return d, nil
 }
 
-// Attach connects the way Open does for sets, migrating nothing and taking up nothing (a tool that looks at a database
+// Attach connects the way Open does for sets, without running migrations (a tool that looks at a database
 // another build owns: assistant drop-shared-tables).
 func Attach(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB, error) {
 	return attach(ctx, url, sets, opts)
@@ -809,6 +801,7 @@ func renumberMigration(ctx context.Context, conn migrationConn, relation, from, 
 
 // TruncateForTest clears business tables in a test database and preserves its migration ledger.
 func (d *DB) TruncateForTest(ctx context.Context) error {
+	defer d.hubSettings.invalidate()
 	tables, err := d.tablesToTruncateForTest(ctx, false)
 	if err != nil {
 		return fmt.Errorf("discover test tables: %w", err)

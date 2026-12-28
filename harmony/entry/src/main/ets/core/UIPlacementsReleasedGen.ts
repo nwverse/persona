@@ -36,6 +36,10 @@ export const HARMONY_UI_PLACEMENTS_RELEASED: readonly UIPlacementReleasedRegion[
       { id: 'core/conversation.topics', visibility: 'more' },
       { id: 'core/conversation.files', visibility: 'more' },
       { id: 'core/conversation.terminal', visibility: 'more' },
+      { id: 'core/conversation.pin', visibility: 'more' },
+      { id: 'core/conversation.delete', visibility: 'more' },
+      { id: 'core/conversation.background-activity', visibility: 'more' },
+      { id: 'core/conversation.developer-share', visibility: 'more' },
     ],
   },
   {
@@ -48,6 +52,44 @@ export const HARMONY_UI_PLACEMENTS_RELEASED: readonly UIPlacementReleasedRegion[
       { id: 'core/conversation.ask-on-side', visibility: 'more' },
       { id: 'core/conversation.export', visibility: 'more' },
       { id: 'core/conversation.topics', visibility: 'more' },
+      { id: 'core/conversation.pin', visibility: 'more' },
+      { id: 'core/conversation.delete', visibility: 'more' },
+      { id: 'core/conversation.background-activity', visibility: 'more' },
+      { id: 'core/conversation.developer-share', visibility: 'more' },
+    ],
+  },
+  {
+    regionId: 'core/conversation.header-actions',
+    scope: 'harmony:compact',
+    countRule: 'none',
+    entries: [
+      { id: 'core/conversation.screen', visibility: 'pinned' },
+    ],
+  },
+  {
+    regionId: 'core/conversation.header-actions',
+    scope: 'harmony:regular',
+    countRule: 'none',
+    entries: [
+      { id: 'core/conversation.screen', visibility: 'pinned' },
+    ],
+  },
+  {
+    regionId: 'core/conversation.header-overflow',
+    scope: 'harmony:compact',
+    countRule: 'none',
+    entries: [
+      { id: 'core/conversation.review-session', visibility: 'more' },
+      { id: 'core/conversation.review-session-with', visibility: 'more' },
+    ],
+  },
+  {
+    regionId: 'core/conversation.header-overflow',
+    scope: 'harmony:regular',
+    countRule: 'none',
+    entries: [
+      { id: 'core/conversation.review-session', visibility: 'more' },
+      { id: 'core/conversation.review-session-with', visibility: 'more' },
     ],
   },
   {
@@ -69,6 +111,7 @@ export const HARMONY_UI_PLACEMENTS_RELEASED: readonly UIPlacementReleasedRegion[
       { id: 'core/message.rewind-conversation', visibility: 'more' },
       { id: 'core/message.rewind-code', visibility: 'more' },
       { id: 'core/message.turn-usage', visibility: 'pinned' },
+      { id: 'core/message.react', visibility: 'more' },
     ],
   },
   {
@@ -90,6 +133,7 @@ export const HARMONY_UI_PLACEMENTS_RELEASED: readonly UIPlacementReleasedRegion[
       { id: 'core/message.rewind-conversation', visibility: 'more' },
       { id: 'core/message.rewind-code', visibility: 'more' },
       { id: 'core/message.turn-usage', visibility: 'pinned' },
+      { id: 'core/message.react', visibility: 'more' },
     ],
   },
   {
@@ -125,6 +169,7 @@ export const HARMONY_UI_PLACEMENTS_RELEASED: readonly UIPlacementReleasedRegion[
       { id: 'core/composer.model', visibility: 'pinned', variant: 'full' },
       { id: 'module/voice/dictation', visibility: 'pinned' },
       { id: 'core/composer.expand', visibility: 'pinned' },
+      { id: 'core/composer.pin-conversation-model', visibility: 'pinned' },
     ],
   },
   {
@@ -144,6 +189,7 @@ export const HARMONY_UI_PLACEMENTS_RELEASED: readonly UIPlacementReleasedRegion[
       { id: 'core/composer.model', visibility: 'pinned', variant: 'full' },
       { id: 'module/voice/dictation', visibility: 'pinned' },
       { id: 'core/composer.expand', visibility: 'pinned' },
+      { id: 'core/composer.pin-conversation-model', visibility: 'pinned' },
     ],
   },
   {
@@ -168,6 +214,22 @@ export const HARMONY_UI_PLACEMENTS_RELEASED: readonly UIPlacementReleasedRegion[
       { id: 'core/files.preview-port', visibility: 'pinned' },
       { id: 'core/files.archive-entry-download', visibility: 'pinned' },
       { id: 'core/files.archive-filter', visibility: 'pinned' },
+    ],
+  },
+  {
+    regionId: 'core/navigation.sidebar-header',
+    scope: 'harmony:compact',
+    countRule: 'overflow',
+    entries: [
+      { id: 'core/navigation.quick-palette', visibility: 'pinned' },
+    ],
+  },
+  {
+    regionId: 'core/navigation.sidebar-header',
+    scope: 'harmony:regular',
+    countRule: 'overflow',
+    entries: [
+      { id: 'core/navigation.quick-palette', visibility: 'pinned' },
     ],
   },
   {
@@ -428,6 +490,8 @@ export const HARMONY_UI_PLACEMENTS_RELEASED: readonly UIPlacementReleasedRegion[
     entries: [
       { id: 'core/tasks.board-find', visibility: 'pinned' },
       { id: 'core/tasks.open-detail', visibility: 'pinned' },
+      { id: 'core/tasks.create', visibility: 'pinned' },
+      { id: 'core/tasks.board-refresh', visibility: 'pinned' },
     ],
   },
   {
@@ -437,6 +501,8 @@ export const HARMONY_UI_PLACEMENTS_RELEASED: readonly UIPlacementReleasedRegion[
     entries: [
       { id: 'core/tasks.board-find', visibility: 'pinned' },
       { id: 'core/tasks.open-detail', visibility: 'pinned' },
+      { id: 'core/tasks.create', visibility: 'pinned' },
+      { id: 'core/tasks.board-refresh', visibility: 'pinned' },
     ],
   },
   {
@@ -448,6 +514,9 @@ export const HARMONY_UI_PLACEMENTS_RELEASED: readonly UIPlacementReleasedRegion[
       { id: 'core/tasks.done-check', visibility: 'pinned' },
       { id: 'core/tasks.quiet', visibility: 'pinned' },
       { id: 'core/tasks.open-deliverables', visibility: 'pinned' },
+      { id: 'core/tasks.external-run', visibility: 'more' },
+      { id: 'core/tasks.add-gate', visibility: 'more' },
+      { id: 'core/tasks.mark-seen', visibility: 'pinned' },
       { id: 'core/tasks.delete', visibility: 'pinned' },
     ],
   },
@@ -460,6 +529,9 @@ export const HARMONY_UI_PLACEMENTS_RELEASED: readonly UIPlacementReleasedRegion[
       { id: 'core/tasks.done-check', visibility: 'pinned' },
       { id: 'core/tasks.quiet', visibility: 'pinned' },
       { id: 'core/tasks.open-deliverables', visibility: 'pinned' },
+      { id: 'core/tasks.external-run', visibility: 'more' },
+      { id: 'core/tasks.add-gate', visibility: 'more' },
+      { id: 'core/tasks.mark-seen', visibility: 'pinned' },
       { id: 'core/tasks.delete', visibility: 'pinned' },
     ],
   },

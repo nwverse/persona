@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -21,33 +20,34 @@ import (
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
-// codexSkipBoot makes a store and returns how to start a manager on it; a later start restores its pending cards.
+type codexSkipStore struct{ *fleetOver } // a skip check's store (codexSkipBoot): it also keeps a queued answer
 func codexSkipBoot(t *testing.T) func(*codexqtest.Node) codexqtest.SkipFleet {
 	st := newFleetMem()
 	return func(node *codexqtest.Node) codexqtest.SkipFleet {
 		ft, _ := bubbleCardFleet(t)
-		fleet := codexqtest.NewSkipFleet(ft.s.fleetHandler(http.NotFoundHandler()), ft.event, ft.s.pendingIx, ft.s.pendingInteractions, st)
-		ft.s.setStore(func() Store { return &fleetOver{fleetMem: st, finishOccurrence: fleet.Finish} })
+		fleet := codexqtest.NewSkipFleet(ft.s.fleetHandler(http.NotFoundHandler()), ft.event, ft.s.pendingIx, ft.s.pendingInteractions, st, codexqtest.NewManager(ft.sessions, ft.s.noteAgentArchive, ft.s.NodeDetached, ft.s.pendingDisplayInteractions, ft.toldOf, ft.s.expireLoop, func(ctx context.Context) { ft.s.running.Store(&ctx) }))
+		over := &fleetOver{fleetMem: st, finishOccurrence: fleet.Finish, insertInteraction: fleet.Save(st.InsertInteraction)}
+		ft.s.setStore(func() Store { return codexSkipStore{over} })
 		ft.d.mu.Lock()
 		ft.d.machines["mac"].call = node.Call
 		ft.d.mu.Unlock()
-		ft.s.restoreStoredInteractions(t.Context(), &restoreMem{st})
+		fleet.Restore(node, func() { ft.s.restoreStoredInteractions(t.Context(), &restoreMem{st}) })
 		return fleet
 	}
 }
 func TestSkipNativeCodexQuestionSurvivesRelisting(t *testing.T) {
 	codexqtest.CheckSkipLifecycle(t, codexSkipBoot)
 }
-func TestQueuedCodexQuestionSkip(t *testing.T) { codexqtest.CheckQueuedSkip(t, codexSkipBoot) }
+func TestQueuedCodexQuestionSkip(t *testing.T)      { codexqtest.CheckQueuedSkip(t, codexSkipBoot) }
+func TestCodexQuestionEndsWithSession(t *testing.T) { codexqtest.CheckSessionOver(t, codexSkipBoot) }
 func (n *cardNode) sent() []map[string]any {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return slices.Clone(n.answers)
+	return append([]map[string]any(nil), n.answers...)
 }
-func (m *fleetMem) SaveCodexQuestionIntent(_ context.Context, ix proto.Interaction, intent *db.CodexQuestionIntent) error {
+func (m codexSkipStore) SaveCodexQuestionIntent(_ context.Context, ix proto.Interaction, intent *db.CodexQuestionIntent) error {
 	return codexqtest.SaveIntent(&m.fmu, m.recs, m.status, ix, intent)
 }
-
 func TestTerminalCodexAnswerQueue(t *testing.T) {
 	for _, finish := range []string{"confirmed", "session ended", "unconfirmed", "interrupt"} {
 		t.Run(finish, func(t *testing.T) {
@@ -204,7 +204,7 @@ func TestAttributedAnswerDelivery(t *testing.T) {
 						if tc.name == "terminal" {
 							by = db.EndedByTerminal
 						}
-						ft.s.settleNativeQuestion(nativeQuestionOutcome{p, codexq.Settled("resolved", by, &r)})
+						ft.s.settleNativeQuestion(p, codexq.Settled("resolved", by, &r))
 						ft.s.finishCodexAnswer(p, r, db.EndedByAssistant, "")
 					default:
 						if tc.name == "failed" {

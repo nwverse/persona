@@ -27,7 +27,7 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	n.mu.Lock()
-	machine, epoch := n.machineID, n.engEpoch
+	machine, epoch := n.machineID, n.hostBook.Epoch()
 	n.mu.Unlock()
 	if target.Manager == "" || target.Manager == "assistant" || !validID(target.Main) ||
 		target.Machine == "" || machine != target.Machine || n.uid == "" || target.MachineUID != n.uid || !doctor.ValidUpdateRevision(target.AuthorityRevision) {
@@ -155,7 +155,7 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 	}
 	_, finalStructure := n.updateAssistantSet()
 	n.mu.Lock()
-	unchanged := n.machineID == machine && n.engEpoch == epoch
+	unchanged := n.machineID == machine && n.hostBook.Epoch() == epoch
 	n.mu.Unlock()
 	r.mu.Lock()
 	finalConfig := cloneCodexConfig(r.config)
@@ -178,7 +178,7 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 }
 
 // Include processes not yet entered in procs, and residents kept across a Hub
-// reconnect. A detached/foreign owner is a coverage conflict, never omitted.
+// reconnect, not one there for its runner's cleanup alone. A detached/foreign owner is a coverage conflict, never omitted.
 func (n *Node) updateAssistantSet() ([]*assistantProc, string) {
 	set := map[*assistantProc]bool{}
 	n.mu.Lock()
@@ -192,11 +192,11 @@ func (n *Node) updateAssistantSet() ([]*assistantProc, string) {
 		set[n.spare] = true
 	}
 	n.mu.Unlock()
-	liveAssistants.Range(func(k, _ any) bool { set[k.(*assistantProc)] = true; return true })
+	liveAssistants.Range(func(k, _ any) bool { p := k.(*assistantProc); set[p] = set[p] || p.alive(); return true })
 	out := []*assistantProc{}
 	keys := []string{}
-	for p := range set {
-		if p == nil {
+	for p, counts := range set {
+		if p == nil || !counts {
 			continue
 		}
 		out = append(out, p)
@@ -238,7 +238,7 @@ func (n *Node) updateSourceCoverage(ctx context.Context, processes []*assistantP
 		return errors.New("runtime registry unavailable")
 	}
 	// The built-in Orca bridge's sessions are Orca's chats: Orca's own update read covers them (it refuses any,
-	// hostorca_update.go), so neither its connection nor the chats it once listed is a runtime of its own here.
+	// hostorca_launch.go), so neither its connection nor the chats it once listed is a runtime of its own here.
 	// Update-only external agy connections never register, own no sessions, and can only call runtime.package.
 	orcaBridge, orcaRead := n.runtimeHost.orcaBridgeInstance(), n.orcaUpdateRead()
 	n.runtimes.mu.Lock()

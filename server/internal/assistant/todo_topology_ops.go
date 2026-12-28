@@ -20,7 +20,6 @@ import (
 
 const (
 	maxTodoSplitChildren = 20
-	maxTodoTopologyBody  = 128 << 10
 )
 
 type topologyBadRequestError struct{ err error }
@@ -49,47 +48,7 @@ type todoMergeRequest struct {
 	ForceWithActiveAgent bool   `json:"force_with_active_agent,omitempty"`
 }
 
-// todoTopologyOpsRoutes registers atomic split and merge endpoints strictly gated under todos_v2=true (#16433).
-func (s *Service) todoTopologyOpsRoutes() {
-	s.handle("POST /api/v1/todos/{id}/split", func(w http.ResponseWriter, r *http.Request) {
-		if !fullRole(r) {
-			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
-			return
-		}
-		ctx := r.Context()
-		var in todoSplitRequest
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxTodoTopologyBody)).Decode(&in); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		res, err := s.splitTodo(ctx, strings.TrimSpace(r.PathValue("id")), in)
-		if err != nil {
-			writeTopologyError(w, err)
-			return
-		}
-		apierr.WriteJSON(w, res)
-	})
-
-	s.handle("POST /api/v1/todos/{id}/merge", func(w http.ResponseWriter, r *http.Request) {
-		if !fullRole(r) {
-			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
-			return
-		}
-		ctx := r.Context()
-		var in todoMergeRequest
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxTodoTopologyBody)).Decode(&in); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		res, err := s.mergeTodos(ctx, strings.TrimSpace(r.PathValue("id")), in)
-		if err != nil {
-			writeTopologyError(w, err)
-			return
-		}
-		apierr.WriteJSON(w, res)
-	})
-}
-
+// writeTopologyError answers a failed split, merge or blocker change.
 func writeTopologyError(w http.ResponseWriter, err error) {
 	var badReq topologyBadRequestError
 	var conflict topologyConflictError
@@ -132,9 +91,7 @@ func (s *Service) splitTodo(ctx context.Context, sourceID string, in todoSplitRe
 		return assistantwire.WorkspaceSplitResult{}, topologyBadRequestError{err: errors.New("source todo id is required")}
 	}
 	if len(in.Children) == 0 || len(in.Children) > maxTodoSplitChildren {
-		return assistantwire.WorkspaceSplitResult{}, topologyBadRequestError{
-			err: fmt.Errorf("children must contain between 1 and %d items", maxTodoSplitChildren),
-		}
+		return assistantwire.WorkspaceSplitResult{}, topologyBadRequestError{fmt.Errorf("children must contain between 1 and %d items", maxTodoSplitChildren)}
 	}
 	after := make([][]int, len(in.Children))
 	for i, child := range in.Children {
@@ -164,9 +121,7 @@ func (s *Service) splitTodo(ctx context.Context, sourceID string, in todoSplitRe
 		slices.Sort(c.MoveBlockerIDs)
 		for _, bid := range c.MoveBlockerIDs {
 			if prev, dup := blockerMoves[bid]; dup {
-				return assistantwire.WorkspaceSplitResult{}, topologyBadRequestError{
-					err: fmt.Errorf("blocker %q cannot be moved to both child %d and child %d", bid, prev, i),
-				}
+				return assistantwire.WorkspaceSplitResult{}, topologyBadRequestError{fmt.Errorf("blocker %q cannot be moved to both child %d and child %d", bid, prev, i)}
 			}
 			blockerMoves[bid] = i
 		}
@@ -177,20 +132,24 @@ func (s *Service) splitTodo(ctx context.Context, sourceID string, in todoSplitRe
 	if err != nil {
 		return assistantwire.WorkspaceSplitResult{}, err
 	}
+	reads := append([]string{sourceID}, childIDs...)
+	for _, c := range children {
+		reads = append(reads, c.After...)
+	}
 
 	result := assistantwire.WorkspaceSplitResult{
 		SourceID:      assistantwire.TaskID(sourceID),
 		Children:      make([]assistantwire.WorkspaceSplitChildResult, len(children)),
 		MovedBlockers: len(blockerMoves),
 	}
-	_, err = s.writeTodoTopology(ctx, nil, func(w *todoTopologyWrite) error {
-		source, ok := s.todoNow(sourceID)
+	_, err = s.writeTodoTopology(ctx, reads, nil, func(w *todoTopologyWrite) error {
+		source, ok := s.todos.resident(sourceID)
 		if !ok {
 			return db.ErrTodoNotFound
 		}
 		found := 0
 		for i, id := range childIDs {
-			if cur, ok := s.todoNow(id); ok {
+			if cur, ok := s.todos.resident(id); ok {
 				if cur.PartOf != sourceID || cur.SplitFrom != "" && cur.SplitFrom != sourceID {
 					return topology.NewConflict(i18n.Err("assistant-todos.split_children_changed"))
 				}
@@ -215,7 +174,7 @@ func (s *Service) splitTodo(ctx context.Context, sourceID string, in todoSplitRe
 		rows := make([]db.TodoRow, len(children))
 		for i, c := range children {
 			for _, depID := range c.After {
-				dep, exists := s.todoNow(depID)
+				dep, exists := s.todos.resident(depID)
 				if !exists || dep.PartOf != source.ID {
 					return topologyBadRequestError{err: fmt.Errorf("child %d: after todo %q must be a sibling child of %q", i, depID, source.ID)}
 				}
@@ -339,13 +298,10 @@ func (s *Service) mergeTodos(ctx context.Context, targetID string, in todoMergeR
 	result := empty
 	result.TargetID, result.SourceID = assistantwire.TaskID(targetID), assistantwire.TaskID(sourceID)
 	prepare := func() error {
-		var ok bool
-		source, ok = s.todoNow(sourceID)
-		if !ok {
-			return db.ErrTodoNotFound
-		}
-		target, ok = s.todoNow(targetID)
-		if !ok {
+		var haveSource, haveTarget bool
+		source, haveSource = s.todos.resident(sourceID)
+		target, haveTarget = s.todos.resident(targetID)
+		if !haveSource || !haveTarget {
 			return db.ErrTodoNotFound
 		}
 		replay = source.DoneAt != nil && source.MergedInto == targetID
@@ -369,7 +325,7 @@ func (s *Service) mergeTodos(ctx context.Context, targetID string, in todoMergeR
 		}
 		return s.reviewInvestigationCloseErrorLocked(ctx, source, true, cancelChecked, cancelGone, staleChecked, staleGone)
 	}
-	_, err := s.writeTodoTopology(ctx, prepare, func(w *todoTopologyWrite) error {
+	_, err := s.writeTodoTopology(ctx, []string{sourceID, targetID}, prepare, func(w *todoTopologyWrite) error {
 		if replay {
 			return nil
 		}
@@ -419,7 +375,7 @@ func (s *Service) mergeTodos(ctx context.Context, targetID string, in todoMergeR
 		var command topology.RelationCommand
 		command.Merge(sourceID, targetID)
 		for _, id := range children {
-			cur, _ := s.todoNow(id)
+			cur, _ := s.todos.resident(id)
 			command.Edit(todoRowOf(cur), db.TodoEdit{PartOf: &targetID})
 		}
 		result.TransferredBlockers, err = command.PlanMergeEdges(ctx, w.blockers(), incoming)
@@ -489,18 +445,11 @@ func (w *todoTopologyWrite) collectRepoLinks(ctx context.Context, todoID string,
 			} else if role == "" {
 				role = repository.LinkRoleDelivery
 			}
-			in := repository.LinkInput{
-				URL:   u,
-				Title: link.Title,
-				Role:  role,
-			}
+			in := repository.LinkInput{URL: u, Title: link.Title, Role: role}
 			if repository.IsCustomProvider(row.SourceSnapshot.Identity.Provider) {
 				linkCopy := link
 				linkCopy.Role = role
-				in.Resolved = &repository.ResolvedLink{
-					Source: row.SourceSnapshot,
-					Link:   linkCopy,
-				}
+				in.Resolved = &repository.ResolvedLink{Source: row.SourceSnapshot, Link: linkCopy}
 			}
 			out = append(out, in)
 		}
@@ -581,15 +530,13 @@ func (w *todoTopologyWrite) repoLinks(ctx context.Context, todoID string) (repos
 
 func (s *Service) toolTodoSplit(ctx context.Context, args json.RawMessage) (string, error) {
 	var a struct {
-		ID       string                `json:"id"`
-		Children []todoSplitChildInput `json:"children"`
+		ID string `json:"id"`
+		todoSplitRequest
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %w", err)
 	}
-	res, err := s.splitTodo(ctx, a.ID, todoSplitRequest{
-		Children: a.Children,
-	})
+	res, err := s.splitTodo(ctx, a.ID, a.todoSplitRequest)
 	if err != nil {
 		return "", err
 	}
@@ -599,17 +546,13 @@ func (s *Service) toolTodoSplit(ctx context.Context, args json.RawMessage) (stri
 
 func (s *Service) toolTodoMerge(ctx context.Context, args json.RawMessage) (string, error) {
 	var a struct {
-		TargetID             string `json:"target_id"`
-		SourceID             string `json:"source_id"`
-		ForceWithActiveAgent bool   `json:"force_with_active_agent,omitempty"`
+		TargetID string `json:"target_id"`
+		todoMergeRequest
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %w", err)
 	}
-	res, err := s.mergeTodos(ctx, a.TargetID, todoMergeRequest{
-		SourceID:             a.SourceID,
-		ForceWithActiveAgent: a.ForceWithActiveAgent,
-	})
+	res, err := s.mergeTodos(ctx, a.TargetID, a.todoMergeRequest)
 	if err != nil {
 		return "", err
 	}

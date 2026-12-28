@@ -43,7 +43,7 @@ func validMode(mode string) bool {
 
 func readState(r *ext.UIRequest) (pageState, error) {
 	var st pageState
-	if err := r.DecodeState(&st); err != nil || !validMode(st.Mode) || st.BoardID < 0 || st.ItemID < 0 || utf8.RuneCountInString(st.BoardName) > maxBoardNameChars || len(st.DraftID) > 128 || len([]rune(st.Name)) > maxNameChars || len(st.Cursor) > 2048 || len(st.Next) > 2048 || len(st.ColumnID) > 100 || len([]rune(st.Label)) > maxLabelChars {
+	if err := decodeStrictObject(json.RawMessage(r.State), maxStateBytes, &st, false); err != nil || !validMode(st.Mode) || st.BoardID < 0 || st.ItemID < 0 || utf8.RuneCountInString(st.BoardName) > maxBoardNameChars || len(st.DraftID) > 128 || len([]rune(st.Name)) > maxNameChars || len(st.Cursor) > 2048 || len(st.Next) > 2048 || len(st.ColumnID) > 100 || len([]rune(st.Label)) > maxLabelChars {
 		return pageState{}, errors.New("invalid page state")
 	}
 	return st, nil
@@ -62,6 +62,7 @@ func (a *app) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 	if err != nil {
 		return nil, err
 	}
+	t := textsFor(r.Locale)
 	switch r.Action {
 	case "board":
 		id, err := strconv.ParseInt(r.Values["id"], 10, 64)
@@ -109,12 +110,20 @@ func (a *app) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 		if columnID == "" {
 			columnID = st.ColumnID
 		}
-		if columnID == "" && st.BoardID > 0 {
-			board, err := a.client.board(ctx, st.BoardID)
+		if st.BoardID > 0 {
+			c, _, _ := a.snapshot()
+			if c == nil {
+				return nil, errors.New("monday personal API token is not configured")
+			}
+			board, err := c.board(ctx, st.BoardID)
+			a.record(c, err)
 			if err != nil {
 				return nil, err
 			}
-			columnID = statusColumnID(board, "")
+			columnID, err = resolveStatusColumn(board, columnID)
+			if err != nil {
+				return nil, statusColumnError(t, err)
+			}
 		}
 		in := statusArgs{BoardID: st.BoardID, ItemID: st.ItemID, ColumnID: columnID, Label: r.Values["label"]}
 		if err := in.validate(); err != nil {
@@ -153,18 +162,21 @@ func (a *app) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 
 func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.View, error) {
 	t := textsFor(r.Locale)
-	if a.client.token == "" {
+	c, _, _ := a.snapshot()
+	if c == nil || c.token == "" {
 		return &wire.View{Sections: []wire.Section{{Items: []wire.Component{{Type: wire.ComponentEmpty, Title: t.missingConfig}}}}}, nil
 	}
 	if st.Mode == "create" || st.Mode == "review-create" || st.Mode == "edit" || st.Mode == "review-edit" {
-		return a.editorView(ctx, r, st)
+		return a.editorViewWithClient(ctx, c, r, st)
 	}
 	if st.Mode == "detail" {
-		board, err := a.client.board(ctx, st.BoardID)
+		board, err := c.board(ctx, st.BoardID)
+		a.record(c, err)
 		if err != nil {
 			return nil, err
 		}
-		item, err := a.client.item(ctx, st.BoardID, st.ItemID)
+		item, err := c.item(ctx, st.BoardID, st.ItemID)
+		a.record(c, err)
 		if err != nil {
 			return nil, err
 		}
@@ -172,8 +184,8 @@ func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.V
 		return detailView(r, st, board, item), nil
 	}
 	if st.Mode == "items" {
-		page, err := a.client.items(ctx, st.BoardID, st.Cursor)
-		a.record(err)
+		page, err := c.items(ctx, st.BoardID, st.Cursor)
+		a.record(c, err)
 		if err != nil {
 			return nil, err
 		}
@@ -208,8 +220,8 @@ func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.V
 	if st.Mode != "" {
 		return nil, errors.New("invalid item view")
 	}
-	boards, err := a.client.boards(ctx)
-	a.record(err)
+	boards, err := c.boards(ctx)
+	a.record(c, err)
 	if err != nil {
 		return nil, err
 	}
@@ -228,10 +240,21 @@ func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.V
 	if len(section.Items) == 0 {
 		section.Items = append(section.Items, wire.Component{Type: wire.ComponentEmpty, Title: t.noBoards})
 	}
-	return &wire.View{Title: t.boards, State: ext.EncodeState(st), Sections: []wire.Section{section}}, nil
+	sections := []wire.Section{section}
+	if len(boards) >= maxBoards {
+		sections = append(sections, wire.Section{Items: []wire.Component{{
+			Type: wire.ComponentText, Text: fmt.Sprintf(t.boardsTruncated, maxBoards),
+		}}})
+	}
+	return &wire.View{Title: t.boards, State: ext.EncodeState(st), Sections: sections}, nil
 }
 
 func (a *app) editorView(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.View, error) {
+	c, _, _ := a.snapshot()
+	return a.editorViewWithClient(ctx, c, r, st)
+}
+
+func (a *app) editorViewWithClient(ctx context.Context, c *client, r *ext.UIRequest, st pageState) (*wire.View, error) {
 	t := textsFor(r.Locale)
 	if st.Mode == "review-create" || st.Mode == "review-edit" {
 		action, back, summary := "confirm-create", "create", st.Name
@@ -253,20 +276,29 @@ func (a *app) editorView(ctx context.Context, r *ext.UIRequest, st pageState) (*
 	action := "review-create"
 	if st.Mode == "edit" {
 		action = "review-edit"
-		board, err := a.client.board(ctx, st.BoardID)
+		if c == nil {
+			return nil, errors.New("monday personal API token is not configured")
+		}
+		board, err := c.board(ctx, st.BoardID)
+		a.record(c, err)
 		if err != nil {
 			return nil, err
 		}
-		if colID := statusColumnID(board, st.ColumnID); colID != "" {
-			st.ColumnID = colID
+		columnID, err := resolveStatusColumn(board, st.ColumnID)
+		if err != nil {
+			return nil, statusColumnError(t, err)
 		}
-		choices := statusChoices(board, st.ColumnID)
+		st.ColumnID = columnID
+		choices, labelsTruncated := statusChoicesWithLimit(board, st.ColumnID, st.Label)
 		if len(choices) > 0 {
 			selected := choices[0].Value
 			if st.Label != "" && slices.ContainsFunc(choices, func(c wire.Choice) bool { return c.Value == st.Label }) {
 				selected = st.Label
 			}
 			items = append(items, wire.Component{Type: wire.ComponentField, Kind: "choice", Name: "label", Label: t.label, Value: selected, Choices: choices})
+			if labelsTruncated {
+				items = append(items, wire.Component{Type: wire.ComponentText, Text: fmt.Sprintf(t.labelsTruncated, maxStatusChoices)})
+			}
 		} else {
 			items = append(items, wire.Component{Type: wire.ComponentField, Kind: "text", Name: "label", Label: t.label, Value: clipText(st.Label, wire.StringMost)})
 		}
@@ -308,6 +340,42 @@ func detailView(r *ext.UIRequest, st pageState, board board, item item) *wire.Vi
 	return &wire.View{Title: title, State: ext.EncodeState(st), Sections: []wire.Section{{Title: t.items, Items: items}}}
 }
 
+const maxStatusChoices = 50
+
+func statusColumnExists(board board, selected string) bool {
+	for _, column := range board.Columns {
+		if column.Type == "status" && selected != "" && column.ID == selected {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	errStatusColumnMissing = errors.New("selected status column is unavailable")
+	errNoStatusColumn      = errors.New("this board has no status column")
+)
+
+func resolveStatusColumn(board board, selected string) (string, error) {
+	if selected != "" {
+		if statusColumnExists(board, selected) {
+			return selected, nil
+		}
+		return "", errStatusColumnMissing
+	}
+	if columnID := statusColumnID(board, ""); columnID != "" {
+		return columnID, nil
+	}
+	return "", errNoStatusColumn
+}
+
+func statusColumnError(t *texts, err error) error {
+	if errors.Is(err, errStatusColumnMissing) {
+		return errors.New(t.columnUnavailable)
+	}
+	return errors.New(t.noStatusColumn)
+}
+
 func statusColumnID(board board, selected string) string {
 	for _, column := range board.Columns {
 		if column.Type != "status" || (selected != "" && column.ID != selected) {
@@ -320,9 +388,14 @@ func statusColumnID(board board, selected string) string {
 	return ""
 }
 
-func statusChoices(board board, selected string) []wire.Choice {
+func statusChoices(board board, columnID string) []wire.Choice {
+	choices, _ := statusChoicesWithLimit(board, columnID, "")
+	return choices
+}
+
+func statusChoicesWithLimit(board board, columnID, currentLabel string) ([]wire.Choice, bool) {
 	for _, column := range board.Columns {
-		if column.Type != "status" || (selected != "" && column.ID != selected) {
+		if column.Type != "status" || (columnID != "" && column.ID != columnID) {
 			continue
 		}
 		var settings struct {
@@ -347,20 +420,31 @@ func statusChoices(board board, selected string) []wire.Choice {
 		})
 		var out []wire.Choice
 		seen := map[string]bool{}
+		truncated := false
 		for _, k := range keys {
 			name := settings.Labels[k]
 			if name == "" || seen[name] || utf8.RuneCountInString(name) > wire.StringMost {
 				continue
 			}
 			seen[name] = true
+			if len(out) >= maxStatusChoices {
+				truncated = true
+				continue
+			}
 			out = append(out, wire.Choice{Value: name, Title: clipText(name, 200)})
-			if len(out) >= 50 {
-				break
+		}
+		if currentLabel != "" && !slices.ContainsFunc(out, func(c wire.Choice) bool { return c.Value == currentLabel }) &&
+			utf8.RuneCountInString(currentLabel) <= wire.StringMost {
+			choice := wire.Choice{Value: currentLabel, Title: clipText(currentLabel, 200)}
+			if len(out) < maxStatusChoices {
+				out = append(out, choice)
+			} else {
+				out[maxStatusChoices-1] = choice
 			}
 		}
-		return out
+		return out, truncated
 	}
-	return nil
+	return nil, false
 }
 
 func randomID() string {

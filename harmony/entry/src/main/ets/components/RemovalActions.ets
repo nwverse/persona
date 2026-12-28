@@ -10,17 +10,16 @@ import {
 } from '../core/RemovalRules';
 import { canOfferChatShare } from '../core/AgentSharing';
 import {
-  applyEndDirectionToSidebarConfig,
-  applyMakeDirectionToSidebarConfig,
   applyPinChangeToSidebarConfig,
-  conversationPinsOrthogonal,
   conversationPinsSupported,
   effectiveConversationPins,
+  isConversationGrouped,
   isConversationPinned,
-  isDirectionLeader,
   mapConversationPinErrorCode,
-  matchesConversationPin
+  matchesConversationPin,
+  stripConversationGroupTags
 } from '../core/ConversationPins';
+import { withConversationTags } from '../models/ConversationMembership';
 import type { ChatActionEntry } from './SessionReviewMenu';
 import { deviceLookInterfaceTint, deviceLookSelectedFilterInk, deviceLookSurface, usesSystemStyleColors } from '../core/DeviceLook';
 import { phoneInterfaceStyleID } from '../core/PhoneInterfaceStyle';
@@ -74,7 +73,12 @@ export function canDeleteConversationRecord(
   const isBgSupervisor = (!!bgSupervisor && sid === bgSupervisor) ||
     Wire.text(data, 'role') === 'background_supervisor' || Wire.bool(data, 'background_supervisor');
   const isDirLead = leaders.includes(sid) || Wire.bool(data, 'direction_lead') || Wire.text(data, 'role') === 'direction_lead';
-  const isPinned = matchesConversationPin(effectiveConversationPins(cfg), sid, row.machine);
+  const isArchived = Wire.bool(data, 'archived');
+  const rowTags = Wire.strings(data, 'tags');
+  // Archived chats keep their stored tags, so only unarchived chats belong to an active sidebar group.
+  const isGrouped = !isArchived && isConversationGrouped(cfg, rowTags);
+  const groupedIds = isGrouped ? new Set<string>([sid]) : undefined;
+  const isPinned = matchesConversationPin(effectiveConversationPins(cfg, groupedIds), sid, row.machine);
   const rawQueued = data['queued'];
   const hasQueued = (Array.isArray(rawQueued) && (rawQueued as Object[]).length > 0) ||
     Wire.number(data, 'queued', 0) > 0 || Wire.bool(data, 'queued');
@@ -88,6 +92,8 @@ export function canDeleteConversationRecord(
     isBackgroundSupervisor: isBgSupervisor,
     isDirectionLead: isDirLead,
     isPinned,
+    isGrouped,
+    archived: isArchived,
     state: row.state || Wire.text(data, 'state'),
     status: Wire.text(data, 'status'),
     busy: extraBusy,
@@ -132,7 +138,21 @@ function runSelectedConversationAction(
   if (!owner.owns(generation, scope)) return;
   execute().then(() => {
     if (!owner.owns(generation, scope)) return;
-    owner.sidebarConfig = JSON.stringify(applyLocal(Wire.parse(owner.sidebarConfig)));
+    const currentCfg = Wire.parse(owner.sidebarConfig);
+    const nextCfg = applyLocal(currentCfg);
+    owner.sidebarConfig = JSON.stringify(nextCfg);
+    const targetSid = (row.session || row.id || '').trim();
+    if (pinRoute && targetSid && isConversationPinned(nextCfg, targetSid)) {
+      let changed = false;
+      const updatedRows = owner.conversations.map((item: ResourceRow): ResourceRow => {
+        if ((item.session || item.id) !== targetSid || item.machine !== row.machine) return item;
+        const nextTags = stripConversationGroupTags(nextCfg, Wire.strings(item.readData(), 'tags'));
+        const updated = withConversationTags(item, nextTags);
+        if (updated !== item) changed = true;
+        return updated;
+      });
+      if (changed) owner.conversations = updatedRows;
+    }
     Haptics.success();
     toastCenter.success(tr(successKey));
     owner.refreshAssistantSettings().catch(() => {});
@@ -168,14 +188,11 @@ export function buildWave40ChatActions(
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
     const manager = (row.manager || owner.profile.manager || owner.rosterDefaultId || '').trim();
-    const isDir = isDirectionLeader(cfg, sid);
     const isExternal = Wire.bool(selectedData, 'external');
     const pinsOk = conversationPinsSupported(cfg);
-    const orthogonal = conversationPinsOrthogonal(cfg);
-    const isPin = isConversationPinned(cfg, sid);
-    const title = row.title || sid;
+    const isPin = isConversationPinned(cfg, sid, Wire.strings(selectedData, 'tags'));
     const admit = (): boolean => owner.owns(generation, scope);
-    if (pinsOk && (orthogonal || !isDir) && !isExternal) {
+    if (pinsOk && !isExternal) {
       sheets.push({
         title: tr(isPin ? 'phone_chat_unpin_ordinary' : 'phone_chat_pin_ordinary'),
         identity: isPin ? 'chat.actions.unpin_ordinary' : 'chat.actions.pin_ordinary',
@@ -189,130 +206,6 @@ export function buildWave40ChatActions(
             (current: Record<string, Object>) => applyPinChangeToSidebarConfig(current, sid, row.machine, !isPin),
             isPin ? 'phone_chat_unpinned_ordinary' : 'phone_chat_pinned_ordinary'
           );
-        }
-      });
-    }
-    const hasDirections = Wire.strings(cfg, 'leaders').some((id: string) => id && id !== sid && id !== owner.mainId);
-    if (!isDir) {
-      if (!orthogonal || hasDirections) {
-      sheets.push({
-        title: tr(orthogonal ? 'phone_chat_direction_settings' : 'phone_chat_make_direction'),
-        identity: 'chat.actions.make_direction',
-        group: 'chat',
-        symbol: $r('sys.symbol.compass'),
-        action: () => {
-          if (!valid()) return;
-          const confirmMake = (): void => {
-            ui.showAlertDialog({
-              title: tr('phone_chat_pin_title'),
-              message: tr(orthogonal ? 'phone_chat_direction_promote_confirm' : 'phone_chat_pin_message'),
-              primaryButton: { value: tr('cancel'), action: () => {} },
-              secondaryButton: {
-                value: tr('phone_chat_make_direction'),
-                action: () => runSelectedConversationAction(
-                  owner, row, generation, scope, false,
-                  () => owner.repo().makeDirection(sid, manager, admit),
-                  (current: Record<string, Object>) => applyMakeDirectionToSidebarConfig(current, sid, row.machine),
-                  'phone_chat_pinned'
-                )
-              }
-            });
-          };
-          if (!orthogonal) {
-            confirmMake();
-            return;
-          }
-          const choices: SheetInfo[] = [];
-          const filePath = '/api/v1/assistant/sessions/' + encodeURIComponent(row.machine) + '/' + encodeURIComponent(sid) + '/direction';
-          const hdrs: Record<string, string> | undefined = manager ? { 'X-Persona-Manager': manager } : undefined;
-          choices.push({
-            title: tr('phone_chat_direction_standalone'),
-            action: () => {
-              if (!valid() || !row.machine) return;
-              runSelectedConversationAction(
-                owner, row, generation, scope, false,
-                () => owner.repo().call(filePath, 'PUT', Wire.payload(['direction'], ['']), '', admit, false, undefined, false, undefined, hdrs),
-                (current: Record<string, Object>) => current,
-                'phone_chat_own_set'
-              );
-            }
-          });
-          for (const dirId of Wire.strings(cfg, 'leaders')) {
-            if (!dirId || dirId === sid || dirId === owner.mainId) continue;
-            const dirRow = owner.conversations.find((item: ResourceRow) => (item.session || item.id) === dirId);
-            const dirTitle = dirRow?.title || dirId;
-            choices.push({
-              title: dirTitle,
-              action: () => {
-                if (!valid() || !row.machine) return;
-                runSelectedConversationAction(
-                  owner, row, generation, scope, false,
-                  () => owner.repo().call(filePath, 'PUT', Wire.payload(['direction'], [dirId]), '', admit, false, undefined, false, undefined, hdrs),
-                  (current: Record<string, Object>) => current,
-                  'phone_chat_moved'
-                );
-              }
-            });
-          }
-          choices.push({
-            title: tr('phone_chat_direction_promote'),
-            action: () => confirmMake()
-          });
-          ui.showActionSheet({
-            title: tr('phone_chat_direction_title'),
-            message: title,
-            sheets: choices
-          });
-        }
-      });
-      }
-    } else {
-      if (pinsOk && !orthogonal && !isExternal) {
-        sheets.push({
-          title: tr('phone_chat_convert_to_pin'),
-          identity: 'chat.actions.convert_to_pin',
-          group: 'chat',
-          symbol: $r('sys.symbol.pin'),
-          action: () => {
-            if (!valid()) return;
-            ui.showAlertDialog({
-              title: tr('phone_chat_convert_to_pin_title'),
-              message: tr('phone_chat_convert_to_pin_message'),
-              primaryButton: { value: tr('cancel'), action: () => {} },
-              secondaryButton: {
-                value: tr('phone_chat_convert_to_pin_confirm'),
-                action: () => runSelectedConversationAction(
-                  owner, row, generation, scope, true,
-                  () => owner.repo().endDirectionAndPin(sid, manager, admit),
-                  (current: Record<string, Object>) => applyEndDirectionToSidebarConfig(current, sid, true, row.machine),
-                  'phone_chat_converted_to_pin'
-                )
-              }
-            });
-          }
-        });
-      }
-      sheets.push({
-        title: tr(orthogonal ? 'phone_chat_direction_settings' : 'phone_chat_end_direction'),
-        identity: 'chat.actions.end_direction',
-        group: 'chat',
-        symbol: $r('sys.symbol.compass'),
-        action: () => {
-          if (!valid()) return;
-          ui.showAlertDialog({
-            title: tr(orthogonal ? 'phone_chat_direction_active_title' : 'phone_chat_unpin_title'),
-            message: orthogonal ? tr('phone_chat_direction_end_confirm') : tr('phone_chat_unpin_message').replace('{name}', title),
-            primaryButton: { value: tr('cancel'), action: () => {} },
-            secondaryButton: {
-              value: tr('phone_chat_end_direction'),
-              action: () => runSelectedConversationAction(
-                owner, row, generation, scope, false,
-                () => owner.repo().endDirection(sid, manager, admit),
-                (current: Record<string, Object>) => applyEndDirectionToSidebarConfig(current, sid, false),
-                'phone_chat_unpinned'
-              )
-            }
-          });
         }
       });
     }
@@ -372,20 +265,31 @@ export function confirmAndDeleteAssistantConversation(
   const owner = model;
   const scope = owner.scope();
   const generation = owner.connectionGeneration();
+  const target = new ResourceRow(row.id, title, row.kind);
+  target.machine = row.machine;
+  target.session = row.session;
+  target.manager = row.manager;
+  target.group = row.group;
+  const placement = owner.composerPlacementTarget();
+  const issuedForSelection = owner.target(row) === owner.target();
+  let consumed = false;
   ui.showAlertDialog({
     title: tr('removal_delete_conversation_title'),
     message: tr('removal_delete_conversation_body').replace('{name}', title),
-    primaryButton: { value: tr('cancel'), action: () => {} },
+    primaryButton: { value: tr('cancel'), action: () => { consumed = true; } },
     secondaryButton: {
       value: tr('removal_delete_conversation_action'),
       fontColor: Colors.danger,
       action: () => {
-        if (!owner.owns(generation, scope)) return;
+        if (consumed) return;
+        consumed = true;
+        if (!owner.owns(generation, scope) || row.key() !== target.key() || row.session !== target.session ||
+          (issuedForSelection && owner.composerPlacementTarget() !== placement)) return;
         callbacks?.onBusyChange?.(true);
-        const manager = (row.manager || owner.profile.manager || '').trim();
-        owner.repo().deleteAssistantConversation(convId, row.machine || '', manager).then((res: Record<string, Object>) => {
+        owner.deleteAssistantConversation(target).then((res: Record<string, Object> | undefined) => {
+          if (!res || !owner.owns(generation, scope)) return;
           const parsed = parseConversationDeleteResult(res);
-          if (!owner.owns(generation, scope)) return;
+          if (!parsed.deleted) return;
           Haptics.success();
           toastCenter.success(tr(parsed.alreadyDeleted ? 'conversation_deleted_notice' : 'conversation_deleted_toast'));
           callbacks?.onDeleted?.(convId, parsed.alreadyDeleted);
@@ -393,14 +297,8 @@ export function confirmAndDeleteAssistantConversation(
         }).catch((err: Object) => {
           if (!owner.owns(generation, scope)) return;
           const mapped = mapRemovalError(err, 'conversation');
-          if (mapped.isIdempotentSuccess) {
-            toastCenter.info(tr(mapped.messageKey));
-            callbacks?.onDeleted?.(convId, true);
-            owner.refresh().catch(() => {});
-          } else {
-            Haptics.error();
-            toastCenter.error(tr(mapped.messageKey));
-          }
+          Haptics.error();
+          toastCenter.error(tr(mapped.messageKey));
         }).finally(() => {
           if (owner.owns(generation, scope)) callbacks?.onBusyChange?.(false);
         });

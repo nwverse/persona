@@ -128,7 +128,16 @@ func (n *Node) collectClaudeCLIUsage(ctx context.Context, dirs []string, prevPro
 			// The directory's own settings, not the env's: a default ~/.claude probed with CLAUDE_CONFIG_DIR unset is
 			// still read from its own settings.json.
 			settings := claudeUsageSettings(t.dir, n.home)
-			acct, ok, modelTurn := orchestrator.ReadClaudeCLIUsage(n.claudeUsageDeps(), ctx, configDir, env, settings, !t.noPrintFallback)
+			acct, ok, modelTurn := orchestrator.ReadClaudeCLIUsage(
+				orchestrator.NewClaudeUsageDeps(
+					n.usageNow,
+					func(ctx context.Context, configDir string, env []string, args []string, withEndMarker bool) (*exec.Cmd, error) {
+						return claudeUsageCommand(ctx, configDir, env, args, withEndMarker)
+					},
+					writeTempFile,
+					killGroupOnCancel,
+					msysCmdLine,
+				), ctx, configDir, env, settings, !t.noPrintFallback)
 			if ctx.Err() != nil {
 				return nil // canceled by disable/shutdown; do not record a probe timestamp
 			}
@@ -254,20 +263,6 @@ func defaultClaudeUsageCommand(ctx context.Context, configDir string, env []stri
 	return cmd, nil
 }
 
-// claudeUsageDeps binds the orchestrator driver's narrow host ports to the node
-// clock and process seams.
-func (n *Node) claudeUsageDeps() orchestrator.ClaudeUsageDeps {
-	return orchestrator.NewClaudeUsageDeps(
-		n.usageNow,
-		func(ctx context.Context, configDir string, env []string, args []string, withEndMarker bool) (*exec.Cmd, error) {
-			return claudeUsageCommand(ctx, configDir, env, args, withEndMarker)
-		},
-		writeTempFile,
-		killGroupOnCancel,
-		msysCmdLine,
-	)
-}
-
 // claudeConfigPathForDir resolves the .claude.json path for a discovered Claude config directory dir when enriching
 // a single unnamed status-line drop. For non-default directories it always returns <dir>/.claude.json. For the
 // default ~/.claude directory, Claude Code uses ~/.claude.json when CLAUDE_CONFIG_DIR is unset and
@@ -337,14 +332,11 @@ func (n *Node) hasExplicitClaudeDefaultProfile(defaultUserDir string) bool {
 		return realPath(proto.ExpandHome(raw, n.home)) == defaultUserDir
 	}
 	if n.state != nil {
-		n.state.mu.Lock()
-		for _, s := range n.state.Sessions {
-			if matchesDefault(s.ConfigDir) {
-				n.state.mu.Unlock()
+		for _, dir := range n.state.configDirs() {
+			if matchesDefault(dir) {
 				return true
 			}
 		}
-		n.state.mu.Unlock()
 	}
 	if d := n.cdirs; d != nil {
 		d.mu.Lock()

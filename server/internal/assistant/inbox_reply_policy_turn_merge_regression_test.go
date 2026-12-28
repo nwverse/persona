@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -18,7 +19,7 @@ func TestInboxReplyPolicyOldTurnCannotPublishAfterNewContentClassificationLegacy
 	h, _, it := handledHub(t)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 	h.in.model = fakeModel(t, `{"category":"ordinary_coordination"}`)
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	oldTurn := it.Agent.ProcessingTurn
 	if oldTurn == "" {
 		oldTurn = "synthetic-old-processing-turn"
@@ -32,7 +33,7 @@ func TestInboxReplyPolicyOldTurnCannotPublishAfterNewContentClassificationLegacy
 	it.ReplyCategory, it.ReplyMode, it.ReplyClassifiedOf, it.ReplyPolicyRev = "", "", "", ""
 	it.Agent.Pending = []inboxNote{{Name: prompts.NoteNewMessages, Text: it.Context}}
 	it.Agent.Wake = true
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	var suggestErr error
 	h.Service.inbox.passHook = func() {
 		h.Service.inbox.passHook = nil
@@ -47,7 +48,7 @@ func TestInboxReplyPolicyOldTurnCannotPublishAfterNewContentClassificationLegacy
 	if !errors.Is(suggestErr, errStaleInboxTurn) {
 		t.Fatalf("old processing turn error = %v, want stale after new content was classified", suggestErr)
 	}
-	if g := currentSuggestion(it); g != nil {
+	if g := record.CurrentSuggestion(it); g != nil {
 		t.Fatalf("old processing turn published against the new target/classification: %+v", g)
 	}
 }
@@ -57,7 +58,7 @@ func TestInboxReplyPolicyInstructedReplacementClassifiesGeneratedTextLegacySchem
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 	it.Context = "Synthetic original conversation before an instructed replacement"
 	it.ReplyCategory, it.ReplyMode = "ordinary_coordination", "owner_draft"
-	it.ReplyClassifiedOf, it.ReplyPolicyRev = replyPolicyContentVersion(it), "test-v1"
+	it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"Original ordinary draft"}`); err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +72,7 @@ func TestInboxReplyPolicyInstructedReplacementClassifiesGeneratedTextLegacySchem
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"`+generated+`"}`); !errors.Is(err, errReplyPolicyDenied) {
 		t.Fatalf("restricted instructed replacement error = %v, want generated-text policy denial", err)
 	}
-	if g := currentSuggestion(it); g != nil {
+	if g := record.CurrentSuggestion(it); g != nil {
 		t.Fatalf("restricted instructed replacement was published with the old item classification: %+v", g)
 	}
 	got := calls()
@@ -102,16 +103,16 @@ func TestInboxReplyPolicyRemergeUndoPreUpgradeSurvivorKeepsMemberScopeLegacySche
 	newer := actionItem("lark:newer-remerge-survivor", old.UpdatedAt.Add(time.Second))
 	newer.Source = "lark"
 	newer.Context = "Synthetic newer survivor"
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[member.ID] = member
-	h.Service.inbox.items[newer.ID] = newer
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[member.ID] = member
+	h.Service.inbox.look().Items()[newer.ID] = newer
 	survivor, _ := h.Service.inbox.merge([]*InboxItem{old, newer}, time.Now())
 	if survivor != newer {
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Release()
 		t.Fatalf("remerge survivor = %+v, want newer row", survivor)
 	}
 	h.Service.inbox.unmerge(newer, time.Now())
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	if !strings.Contains(old.Context, member.Context) || old.MergedInto != "" {
 		t.Fatalf("test did not restore the pre-upgrade survivor with retained member text: %+v", old)
 	}
@@ -133,14 +134,14 @@ func TestInboxReplyPolicyCollectionFollowMergedAppliesBothMembersNewestFirst(t *
 		MergedInto: survivor.ID, Connector: &InboxConnector{Thread: "new-member"}}
 	older := &InboxItem{ID: "synthetic:old", Source: "synthetic", Last: "old-0", Count: 1, UpdatedAt: base, StartedAt: base,
 		MergedInto: survivor.ID, Connector: &InboxConnector{Thread: "old-member"}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[survivor.ID], h.Service.inbox.items[newer.ID], h.Service.inbox.items[older.ID] = survivor, newer, older
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[newer.ID], h.Service.inbox.look().Items()[older.ID] = survivor, newer, older
 	changed := h.Service.inbox.applyConnector("synthetic", "Synthetic", []connector.InboxThing{
 		{Thread: "new-member", Last: "new-1", At: base.Add(2 * time.Minute), Context: "Restricted newest member update"},
 		{Thread: "old-member", Last: "old-1", At: base.Add(time.Minute), Context: "Restricted older member update"},
 	}, time.Now())
 	h.Service.inbox.followMerged(changed, time.Now())
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	if survivor.Count != 3 || !survivor.UpdatedAt.Equal(base.Add(2*time.Minute)) {
 		t.Fatalf("newest-first member updates reached survivor count %d, want both updates (3) and the newest update last (UpdatedAt=%s)", survivor.Count, survivor.UpdatedAt)
 	}
@@ -158,7 +159,7 @@ func TestInboxReplyPolicyOldTurnCannotPublishAfterNewContentClassification(t *te
 	h, _, it := handledHub(t)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
 	h.in.model = fakeModel(t, `{"category":"ordinary_coordination"}`)
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	oldTurn := it.Agent.ProcessingTurn
 	if oldTurn == "" {
 		oldTurn = "synthetic-old-processing-turn"
@@ -178,12 +179,12 @@ func TestInboxReplyPolicyOldTurnCannotPublishAfterNewContentClassification(t *te
 	}
 	it.Agent.Pending = []inboxNote{{Name: prompts.NoteNewMessages, Text: it.Context}}
 	it.Agent.Wake = true
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	var suggestErr error
 	h.Service.inbox.passHook = func() {
 		h.Service.inbox.passHook = nil
 		h.Service.gateReplyPolicyQueue(context.Background(), compileReplyPolicy(replyPolicyTestConfig()), time.Time{})
-		if replyPolicyTestContentVersion(it) != replyPolicyContentVersion(it) {
+		if replyPolicyTestContentVersion(it) != record.ReplyPolicyContentVersion(it) {
 			t.Errorf("test did not reach the post-classification / pre-delivery window: %+v", it)
 			return
 		}
@@ -194,7 +195,7 @@ func TestInboxReplyPolicyOldTurnCannotPublishAfterNewContentClassification(t *te
 	if !errors.Is(suggestErr, errStaleInboxTurn) {
 		t.Fatalf("old processing turn error = %v, want stale after new content was classified", suggestErr)
 	}
-	if g := currentSuggestion(it); g != nil {
+	if g := record.CurrentSuggestion(it); g != nil {
 		t.Fatalf("old processing turn published against the new target/classification: %+v", g)
 	}
 }
@@ -217,7 +218,7 @@ func TestInboxReplyPolicyInstructedReplacementClassifiesGeneratedText(t *testing
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"`+generated+`"}`); !replyPolicyDenied(err) {
 		t.Fatalf("restricted instructed replacement error = %v, want generated-text policy denial", err)
 	}
-	if g := currentSuggestion(it); g != nil {
+	if g := record.CurrentSuggestion(it); g != nil {
 		t.Fatalf("restricted instructed replacement was published with the old item classification: %+v", g)
 	}
 	got := calls()
@@ -248,16 +249,16 @@ func TestInboxReplyPolicyRemergeUndoPreUpgradeSurvivorKeepsMemberScope(t *testin
 	newer := actionItem("lark:newer-remerge-survivor", old.UpdatedAt.Add(time.Second))
 	newer.Source = "lark"
 	newer.Context = "Synthetic newer survivor"
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[member.ID] = member
-	h.Service.inbox.items[newer.ID] = newer
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[member.ID] = member
+	h.Service.inbox.look().Items()[newer.ID] = newer
 	survivor, _ := h.Service.inbox.merge([]*InboxItem{old, newer}, time.Now())
 	if survivor != newer {
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Release()
 		t.Fatalf("remerge survivor = %+v, want newer row", survivor)
 	}
 	h.Service.inbox.unmerge(newer, time.Now())
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	if !strings.Contains(old.Context, member.Context) || old.MergedInto != "" {
 		t.Fatalf("test did not restore the pre-upgrade survivor with retained member text: %+v", old)
 	}

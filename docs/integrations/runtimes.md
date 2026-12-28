@@ -515,8 +515,8 @@ To avoid going to the computer and clicking every time, the plugin is split into
   `integrations/` would fall back that way. The package hash is computed over the packed files, which is what a loader hashes after unpacking. A runtime started straight from an
   `integrations/` checkout hashes its own files, so node offers it its own package once ("Which wins" below).
   The TypeScript of the Claude Code plugin (`Assets`) loses only its comments (#43046, `server/internal/runtimepkg/tscomments.go`): nothing there parses types, so its spaces and
-  line breaks stay and every other token stays on its line. A file is packed as it is when it does not lex, or when it has a `/` that only a parser could read (a division or the start of a
-  regular expression, as in `a! / b`); `TestAssetsStripCleanly` fails then. The plugin's `version` does not change for
+  line breaks stay and every other token stays on its line. A file is packed as it is when it does not lex, when a line in it does not end in a line feed alone, or when it has a `/` that only a parser
+  could read (a division or the start of a regular expression, as in `a! / b`); `TestAssetsStripCleanly` fails then. The plugin's `version` does not change for
   this: node writes the files of the same version over the old ones.
 - **A stack trace of a packed script** names lines that `integrations/` does not have. Token for token the two files are the same, so the place can be found again. From `server/`, with the
   package's hash (it is in the path of the file, `runtime-packages/<package>/<hash>/`, and in hello) and one or more places:
@@ -1143,7 +1143,7 @@ conversation. Any process of the same user can read that agy's environment, as i
 commands inherit the token, and they already get a token for the same language server.
 
 The companion lists every conversation in the assistant's directory, whatever its age or number, and the node bounds
-them as it bounds the assistant's own transcripts (`server/internal/node/agyassistants_bound.go`): an assistant
+them as it bounds the assistant's own transcripts (`server/internal/node/agy_desktop_pids.go`): an assistant
 conversation that is quiet (not working or blocked, not starting, no unseen result, pending interaction, background
 work, queued or undelivered message) and that the manager does not keep (`node.configure keep_sessions`, which takes
 `agy-<uuid>` ids, with logical conversations resolved to their active physical segments by
@@ -1266,8 +1266,14 @@ Antigravity does not correct a status when the process that worked on the conver
   wrote to it last was there then, so it is dead when every `agy` that lives now, whoever runs it, started more than five
   seconds later (nearer than that, the clocks of files and processes cannot tell). That takes two looks ten seconds apart
   with nothing written between them or in the minute before, and nobody taking the conversation up. An older `agy` that
-  still runs, or processes that cannot be read, leave the row as it is. Open files are no evidence: `agy` closes a
-  conversation's database while a command runs. A subagent runs in its parent's `agy`, so with a parent that was cut it is
+  still runs, or processes that cannot be read, leave the row as it is, with one exception: an `agy` in a terminal locks
+  `presence/<id>.lock` for the conversation it has open and leaves the file behind, so on Linux one that holds such a lock
+  does not count for a conversation when neither it nor a parent of it has that file (`hadTerminal`, `oldest_unplaced`).
+  Its parents are those that its row, its `raw_summary` or a parent's transcript name. When its root is not known, or no
+  parent is known though it is not its own root, a terminal may have had one, and every `agy` counts.
+  Otherwise one terminal left open for days would keep every conversation that died since at work. An open database is
+  no evidence: `agy` closes it while a command runs. An empty `-wal` is no write: SQLite makes one for whoever only
+  reads, and Persona reads all the time. A subagent runs in its parent's `agy`, so with a parent that was cut it is
   settled once it was quiet for a minute, unless something was written to it since (`settleSubagents`). An `agy` on
   another computer or in another container that writes to the same data directory is not seen. So a conversation without an
   owner is judged only when its data is on this system's own disk, links followed (`onOwnDisk`): in a container on its own

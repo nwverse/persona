@@ -237,6 +237,13 @@ type Registry struct {
 	// PlanCandidates gives the main preview the joint upgrade graph; PlanGuard keeps market trust unchanged while committing.
 	PlanCandidates func(context.Context, *Manifest, string) []*Manifest
 	PlanGuard      func(context.Context, []*Preview) (func(), error)
+	// HeldInstall says why package m may not be previewed for a new install while its module is switched off
+	// (HoldModule), nil when it may; the host then turns the module on before it commits. official: the official market
+	// signed the package. Nil refuses every one with ErrIdentity.
+	HeldInstall func(ctx context.Context, m *Manifest, official bool) error
+	// InitialInstallEnabled decides a genuinely new install record's Enabled
+	// value; nil keeps the default on. An error fails the install before write.
+	InitialInstallEnabled func(ctx context.Context, id string) (bool, error)
 	// BoundSecrets names the secrets of p that hold only for its configuration old, so changing it to next deletes
 	// them (a direct usage source's key goes with its HTTPS address, docs/extensions/extensions.md "Usage extensions").
 	// Both are the configurations with the schema's defaults. SetConfig deletes them before it saves next, in the same
@@ -305,12 +312,25 @@ type keptOff struct {
 	row bool // the row's switch; the default AddBuiltin was given while there is no row
 }
 
+// RegistryOption sets a host-owned hook on a new registry.
+type RegistryOption func(*Registry)
+
+// WithInitialInstallEnabled supplies InitialInstallEnabled for a host that
+// decides a fresh alias install's initial state from its saved module switch.
+func WithInitialInstallEnabled(enabled func(ctx context.Context, id string) (bool, error)) RegistryOption {
+	return func(r *Registry) { r.InitialInstallEnabled = enabled }
+}
+
 // NewRegistry is a registry for the hub of build, keeping packages under dir.
-func NewRegistry(dir string, store Store, seal Sealer, build int64) *Registry {
-	return &Registry{dir: dir, store: store, seal: seal, build: build, platform: runtime.GOOS + "-" + runtime.GOARCH,
+func NewRegistry(dir string, store Store, seal Sealer, build int64, options ...RegistryOption) *Registry {
+	r := &Registry{dir: dir, store: store, seal: seal, build: build, platform: runtime.GOOS + "-" + runtime.GOARCH,
 		extensions: map[string]*Extension{}, reserved: map[string]map[string]string{}, previews: map[string]*Preview{}, now: time.Now,
 		handoffs: map[string]bool{}, autoHandoffs: map[string]bool{}, yields: map[string]bool{}, yielded: map[string]*Extension{},
 		moduleHolds: map[string]moduleHold{}, dormant: map[string]Record{}}
+	for _, option := range options {
+		option(r)
+	}
+	return r
 }
 
 // Yields marks the built-in plugin id as one an installed plugin of the same id takes the place of, while it moves out
@@ -449,6 +469,12 @@ func (r *Registry) Load(ctx context.Context) error {
 	if r.store == nil {
 		return nil
 	}
+	// Before reading rows, restore the row a removed default-on built-in would
+	// have had on a server that really ran it; Load then sets it aside as the
+	// orphan the existing takeover adopts (#45504).
+	if backfill, ok := r.store.(RetiredBuiltinBackfillStore); ok {
+		r.backfillRetiredBuiltins(ctx, backfill)
+	}
 	rows, err := r.store.Extensions(ctx)
 	if err != nil {
 		return err
@@ -460,6 +486,7 @@ func (r *Registry) Load(ctx context.Context) error {
 	r.mu.Lock()
 	r.dropStalePreviews()
 	clear(r.dormant)
+	clear(r.refSchemes)
 	persisted := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		persisted[row.ID] = true
@@ -501,7 +528,9 @@ func (r *Registry) Load(ctx context.Context) error {
 		}
 	}
 	r.mu.Unlock()
-	return r.prepareStandardBuiltins(ctx, rows)
+	err = r.prepareStandardBuiltins(ctx, rows)
+	r.refreshAllReferences(ctx)
+	return err
 }
 
 // markMemoryOnlyLocked gives a rowless compiled standard built-in its stable runtime generation. Called with
@@ -651,7 +680,7 @@ func (r *Registry) fromRow(row Record) *Extension {
 	p := &Extension{Record: row}
 	// An attached program is not the signed package (Attach refuses one that holds a reserved host).
 	official := row.Remote == nil && row.hasOfficialMarketKey()
-	m, err := parseManifest(row.Manifest, restorePackage)
+	m, err := ParseStored(row.Manifest)
 	if err == nil {
 		err = checkReservedRepositoryHosts(m, official)
 	}

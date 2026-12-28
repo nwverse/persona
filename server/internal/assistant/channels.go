@@ -34,7 +34,12 @@ type channelPrefs struct {
 	Target          *channel.Target    `json:"target,omitempty"`
 	ThreadMode      channel.ThreadMode `json:"thread_mode,omitempty"`
 	ThreadIdleHours int                `json:"thread_idle_hours,omitempty"`
-	Features        map[string]bool    `json:"features,omitempty"`
+	// PrivatePolicy, GroupPolicy and GroupOverrides are the additive orthogonal routing config. When all are empty
+	// ThreadMode drives routing exactly as before; see channelroute.ForSaved.
+	PrivatePolicy  channel.PrivatePolicy   `json:"private_policy,omitzero"`
+	GroupPolicy    channel.GroupPolicy     `json:"group_policy,omitzero"`
+	GroupOverrides []channel.GroupOverride `json:"group_overrides,omitempty"`
+	Features       map[string]bool         `json:"features,omitempty"`
 	// RoutingVersion advances on every accepted settings PUT, including a no-op.
 	RoutingVersion uint64 `json:"routing_version,omitempty"`
 	// Recent are the conversations its messages went to lately (newest first, a few).
@@ -63,6 +68,7 @@ type channelsBook struct {
 	routingMu sync.Mutex
 	mu        sync.Mutex
 	bindings  channelpace.BindingQueue
+	recovery  channelpace.Recovery
 	// Load pending receipts before admitting new traffic so alias joins and pruning
 	// see the same queues after a restart.
 	admissionsLoaded bool

@@ -21,7 +21,8 @@ import {
   buildReorganizePayload,
   buildTaskWorkspaceBoardPath,
   KANBAN_UNASSIGNED_COLUMN_KEY,
-  kanbanStatusLabelKey
+  kanbanStatusLabelKey,
+  normalizeKanbanStatusKey
 } from '../entry/src/main/ets/core/TodoKanban.ts';
 
 import {
@@ -109,13 +110,13 @@ const mockFileIoState = {
 };
 globalThis.__w29dFileIo = {
   OpenMode: { CREATE: 1, WRITE_ONLY: 2, TRUNC: 4, READ_ONLY: 8, READ_WRITE: 16, APPEND: 32 },
-  statSync(path) {
+  async stat(path) {
     if (mockFileIoState.dirs.has(path)) return { size: 0 };
     if (mockFileIoState.files.has(path)) return { size: mockFileIoState.files.get(path) };
     throw new Error('ENOENT');
   },
-  mkdirSync(path) { mockFileIoState.dirs.add(path); },
-  openSync(path, flags) {
+  async mkdir(path) { mockFileIoState.dirs.add(path); },
+  async open(path, flags) {
     const fd = mockFileIoState.nextFd++;
     mockFileIoState.opened.push({ path, flags, fd });
     if ((flags & 4) !== 0 || !mockFileIoState.files.has(path)) {
@@ -128,16 +129,14 @@ globalThis.__w29dFileIo = {
     return buf.byteLength;
   },
   async fsync(fd) { mockFileIoState.synced.push(fd); },
-  fsyncSync(fd) { mockFileIoState.synced.push(fd); },
   async close(fd) { mockFileIoState.closed.push(fd); },
-  closeSync(fd) { mockFileIoState.closed.push(fd); },
-  unlinkSync(path) {
+  async unlink(path) {
     mockFileIoState.unlinked.push(path);
     mockFileIoState.files.delete(path);
   },
-  get truncateSync() {
+  get truncate() {
     if (!mockFileIoState.truncateAvailable) return undefined;
-    return (path, len) => {
+    return async (path, len) => {
       if (mockFileIoState.truncateShouldThrow) throw new Error('EIO');
       mockFileIoState.truncated.push({ path, len });
       mockFileIoState.files.set(path, len);
@@ -300,6 +299,7 @@ test('CronSchedule enforces strict 5-field server rules, rejects forbidden synta
   });
   assert.equal(payload.repeat, 'cron');
   assert.equal(payload.cron, '*/15 9-17 * * 1-5');
+  assert.equal('id' in payload, false, 'the Hub selects an edited task from the URL');
   assert.equal('schedule_kind' in payload, false, 'MUST NEVER emit schedule_kind');
   assert.equal('tz' in payload, false, 'MUST NEVER emit tz');
 });
@@ -345,6 +345,158 @@ test('CronSchedule matches server cronrule 7-7 Sunday range and DST wall-clock n
   // Non-finite count must not loop unboundedly
   assert.deepEqual(computeLocalNextRuns('0 9 * * *', Number.NaN, Date.UTC(2026, 0, 1)), []);
   assert.deepEqual(computeLocalNextRuns('0 9 * * *', Number.POSITIVE_INFINITY, Date.UTC(2026, 0, 1)), []);
+});
+
+test('CronSchedule preserves min-gap spacing across 30m, 1h, and 2h DST spring-forward transitions (parity with server cronrule)', () => {
+  const prevTz = process.env.TZ;
+  const withTz = (tz, fn) => {
+    process.env.TZ = tz;
+    try {
+      fn();
+    } finally {
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
+    }
+  };
+  const fmtUtc = (iso) => iso.slice(5, 16).replace('T', ' ') + 'Z';
+
+  // Mirror server/internal/cronrule/cronrule_test.go TestCronSpringForwardKeepsGap
+  const cases = [
+    {
+      name: '30m skipped and real interleave (Lord Howe)',
+      tz: 'Australia/Lord_Howe',
+      expr: '0,20,40 2 * * *',
+      gap: 20,
+      start: '2026-10-03T13:30:00Z',
+      transition: '2026-10-03T15:30:00Z',
+      want: ['10-03 15:30Z', '10-03 15:50Z', '10-04 15:00Z', '10-04 15:20Z']
+    },
+    {
+      name: '30m dense minutes keep minGap (Lord Howe)',
+      tz: 'Australia/Lord_Howe',
+      expr: '0,7,14,21,28,35,42,49,56 2 * * *',
+      gap: 7,
+      start: '2026-10-03T13:30:00Z',
+      transition: '2026-10-03T15:30:00Z',
+      want: ['10-03 15:30Z', '10-03 15:37Z', '10-03 15:44Z', '10-03 15:51Z', '10-03 15:58Z', '10-04 15:00Z']
+    },
+    {
+      name: '30m hourly skipped versus later real hour (Lord Howe)',
+      tz: 'Australia/Lord_Howe',
+      expr: '0 1,2,3 * * *',
+      gap: 60,
+      start: '2026-10-03T13:30:00Z',
+      transition: '2026-10-03T15:30:00Z',
+      want: ['10-03 14:30Z', '10-03 15:30Z', '10-04 14:00Z', '10-04 15:00Z']
+    },
+    {
+      name: '30m real runs compress across jump (Lord Howe)',
+      tz: 'Australia/Lord_Howe',
+      expr: '40 1,3 * * *',
+      gap: 120,
+      start: '2026-10-03T13:30:00Z',
+      transition: '2026-10-03T15:30:00Z',
+      want: ['10-03 15:10Z', '10-04 14:40Z', '10-04 16:40Z', '10-05 14:40Z']
+    },
+    {
+      name: '1h skipped and real interleave (New York)',
+      tz: 'America/New_York',
+      expr: '0,50 1,3 * * *',
+      gap: 50,
+      start: '2026-03-08T05:00:00Z',
+      transition: '2026-03-08T07:00:00Z',
+      want: ['03-08 06:00Z', '03-08 06:50Z', '03-08 07:50Z', '03-09 05:00Z']
+    },
+    {
+      name: '1h real runs compress across jump (New York)',
+      tz: 'America/New_York',
+      expr: '40 1,3 * * *',
+      gap: 120,
+      start: '2026-03-08T05:00:00Z',
+      transition: '2026-03-08T07:00:00Z',
+      want: ['03-08 06:40Z', '03-09 05:40Z', '03-09 07:40Z', '03-10 05:40Z']
+    },
+    {
+      name: '1h every 2 hours skips compressed 04:00 EDT (New York)',
+      tz: 'America/New_York',
+      expr: '0 */2 * * *',
+      gap: 120,
+      start: '2026-03-08T04:00:00Z',
+      transition: '2026-03-08T07:00:00Z',
+      want: ['03-08 05:00Z', '03-08 07:00Z', '03-08 10:00Z', '03-08 12:00Z']
+    },
+    {
+      name: '1h non-adjacent hours (New York)',
+      tz: 'America/New_York',
+      expr: '0 1,4 * * *',
+      gap: 180,
+      start: '2026-03-08T05:00:00Z',
+      transition: '2026-03-08T07:00:00Z',
+      want: ['03-08 06:00Z', '03-09 05:00Z', '03-09 08:00Z', '03-10 05:00Z']
+    },
+    {
+      name: '2h skipped and real interleave (Antarctica/Troll)',
+      tz: 'Antarctica/Troll',
+      expr: '0 1,2,3 * * *',
+      gap: 60,
+      start: '2026-03-29T00:00:00Z',
+      transition: '2026-03-29T01:00:00Z',
+      want: ['03-29 01:00Z', '03-29 02:00Z', '03-29 23:00Z', '03-30 00:00Z']
+    }
+  ];
+
+  const afterOffsetsMin = [-20, -7, 0, 3, 11, 19, 29, 31, 47, 59, 61, 73, 97, 119, 125, 179];
+
+  for (const tc of cases) {
+    withTz(tc.tz, () => {
+      assert.equal(validateCronExpression(tc.expr).minGapMinutes, tc.gap, tc.name);
+      const startMs = Date.parse(tc.start);
+      const transMs = Date.parse(tc.transition);
+      const got = computeLocalNextRuns(tc.expr, tc.want.length, startMs).map(fmtUtc);
+      assert.deepEqual(got, tc.want, tc.name);
+
+      const full = computeLocalNextRuns(tc.expr, 24, startMs);
+      assert.equal(full.length, 24, tc.name);
+      const wantGapMs = tc.gap * 60_000;
+      for (let i = 1; i < full.length; i++) {
+        const diff = Date.parse(full[i]) - Date.parse(full[i - 1]);
+        assert.ok(diff >= wantGapMs, `${tc.name}: gap ${diff}ms < ${wantGapMs}ms between ${full[i - 1]} and ${full[i]}`);
+      }
+
+      // Memoryless property: querying from any offset around the transition produces the exact same suffix.
+      for (let i = 0; i < afterOffsetsMin.length; i++) {
+        const afterMs = transMs + afterOffsetsMin[i] * 60_000 + (i % 4) * 17_000;
+        const idx = full.findIndex((iso) => Date.parse(iso) > afterMs);
+        assert.ok(idx >= 0 && idx + 3 <= full.length, `${tc.name}: suffix lookup at offset ${afterOffsetsMin[i]}m`);
+        const expectedSuffix = full.slice(idx, idx + 3);
+        assert.deepEqual(
+          computeLocalNextRuns(tc.expr, 3, afterMs),
+          expectedSuffix,
+          `${tc.name}: memoryless mismatch at offset ${afterOffsetsMin[i]}m`
+        );
+      }
+    });
+  }
+
+  // Daily rules (minGap === 1440) still run once per matched civil day even across shortened spring-forward days.
+  withTz('America/New_York', () => {
+    assert.deepEqual(
+      computeLocalNextRuns('0 9 * * *', 3, Date.parse('2026-03-07T12:00:00Z')).map(fmtUtc),
+      ['03-07 14:00Z', '03-08 13:00Z', '03-09 13:00Z']
+    );
+  });
+  withTz('Australia/Lord_Howe', () => {
+    assert.deepEqual(
+      computeLocalNextRuns('0 9 * * *', 3, Date.parse('2026-10-03T20:00:00Z')).map(fmtUtc),
+      ['10-03 22:00Z', '10-04 22:00Z', '10-05 22:00Z']
+    );
+  });
+  withTz('Antarctica/Troll', () => {
+    assert.deepEqual(
+      computeLocalNextRuns('0 9 * * *', 3, Date.parse('2026-03-28T08:00:00Z')).map(fmtUtc),
+      ['03-28 09:00Z', '03-29 07:00Z', '03-30 07:00Z']
+    );
+  });
 });
 
 // ============================================================================
@@ -433,9 +585,9 @@ test('TodoKanban enforces allowedTodoIds in local fallback, merges aliased statu
   assert.equal(fallbackScoped.fromServerBoard, false);
   assert.equal(fallbackScoped.counts.openTotal, 1);
   assert.equal(fallbackScoped.counts.done, 0);
-  const dirBCol = fallbackScoped.directionColumns.find((c) => c.directionId === 'dir_b');
-  assert.equal(dirBCol.cards.length, 0);
-  assert.equal(dirBCol.doneCount, 0);
+  // Taskless direction columns are omitted from directionColumns while remaining selectable in directionOptions.
+  assert.equal(fallbackScoped.directionColumns.find((c) => c.directionId === 'dir_b'), undefined);
+  assert.ok(fallbackScoped.directionOptions.some((o) => o.directionId === 'dir_b'));
   const inProgCard = fallbackScoped.statusColumns.find((c) => c.key === 'in_progress').cards[0];
   assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(inProgCard.notesPreview), false);
   assert.equal(inProgCard.notesPreview.includes('\r'), false);
@@ -461,6 +613,84 @@ test('TodoKanban enforces allowedTodoIds in local fallback, merges aliased statu
   assert.deepEqual(inProgCol.cards.map((c) => c.id), ['t1', 't2']);
   assert.equal(inProgCol.totalCount, 2);
   assert.equal(inProgCol.visibleCount, 2);
+});
+
+test('TodoKanban keeps cancelled and hidden done tasks out of open todo/direction columns and deduplicates repeated entries', () => {
+  const visibleOrder = TODO_BOARD_SECTION_KEYS.slice(0, 8); // omits "cancelled", matching TodoKanbanBoard.ets
+  const openOnlyOrder = TODO_BOARD_SECTION_KEYS.slice(0, 7); // omits "done" and "cancelled"
+  assert.equal(normalizeKanbanStatusKey('cancelled', visibleOrder), 'cancelled');
+  assert.equal(normalizeKanbanStatusKey('canceled', visibleOrder), 'cancelled');
+  assert.equal(normalizeKanbanStatusKey('done', openOnlyOrder), 'done');
+  assert.equal(normalizeKanbanStatusKey('completed', openOnlyOrder), 'done');
+
+  const lookups = [
+    { id: 't_open', title: 'Open task', notes: '', done: false, statusKey: 'todo', directionId: 'dir_a', directionName: 'Dir A', partOf: '', priority: '', dueLabel: '', updatedAt: '', hasPendingDecision: false },
+    { id: 't_cancel', title: 'Cancelled task', notes: '', done: false, statusKey: 'cancelled', directionId: 'dir_a', directionName: 'Dir A', partOf: '', priority: '', dueLabel: '', updatedAt: '', hasPendingDecision: false },
+    { id: 't_done', title: 'Done task', notes: '', done: true, statusKey: 'done', directionId: 'dir_a', directionName: 'Dir A', partOf: '', priority: '', dueLabel: '', updatedAt: '', hasPendingDecision: false }
+  ];
+
+  // 1. Server board with cancelled group + duplicate entries under standard 8-column visibleOrder
+  const serverBoard = {
+    status_groups: [
+      { key: 'todo', total_count: 1, visible_count: 1, entries: [{ todo_id: 't_open' }, { todo_id: 't_open' }] },
+      { key: 'cancelled', total_count: 1, visible_count: 1, entries: [{ todo_id: 't_cancel' }] },
+      { key: 'done', total_count: 1, visible_count: 1, entries: [{ todo_id: 't_done' }, { todo_id: 't_done' }] }
+    ],
+    direction_groups: [
+      { direction_id: 'dir_a', label: 'Dir A', counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 0, done: 1, total: 2 }, todo_ids: ['t_open', 't_cancel', 't_done'] }
+    ]
+  };
+  const board = buildKanbanBoardData(
+    serverBoard,
+    visibleOrder,
+    lookups,
+    new Map([['dir_a', 'Dir A']]),
+    {},
+    'Unassigned',
+    (k) => kanbanStatusLabelKey(k),
+    new Set(['t_open', 't_cancel', 't_done'])
+  );
+  const todoCol = board.statusColumns.find((c) => c.key === 'todo');
+  assert.deepEqual(todoCol.cards.map((c) => c.id), ['t_open'], 'cancelled task and duplicate open entry must not enter todo column');
+  assert.equal(todoCol.totalCount, 1);
+  assert.equal(todoCol.visibleCount, 1);
+  const doneCol = board.statusColumns.find((c) => c.key === 'done');
+  assert.deepEqual(doneCol.cards.map((c) => c.id), ['t_done'], 'duplicate done entry must be deduplicated');
+  const dirACol = board.directionColumns.find((c) => c.directionId === 'dir_a');
+  assert.deepEqual(dirACol.cards.map((c) => c.id), ['t_open'], 'cancelled task must not appear in Directions open cards');
+  assert.equal(dirACol.doneCount, 1, 'duplicate done entries must not double-count direction doneCount');
+  assert.equal(board.counts.openTotal, 1);
+  assert.equal(board.counts.done, 1);
+
+  // 2. Open-only visibleOrder omitting "done": done group must not fold into "todo" and counts.done stays accurate
+  const openOnlyBoard = buildKanbanBoardData(
+    serverBoard,
+    openOnlyOrder,
+    lookups,
+    new Map([['dir_a', 'Dir A']]),
+    {},
+    'Unassigned',
+    (k) => kanbanStatusLabelKey(k),
+    new Set(['t_open', 't_cancel', 't_done'])
+  );
+  assert.deepEqual(openOnlyBoard.statusColumns.find((c) => c.key === 'todo').cards.map((c) => c.id), ['t_open']);
+  assert.equal(openOnlyBoard.counts.openTotal, 1);
+  assert.equal(openOnlyBoard.counts.done, 1);
+
+  // 3. Local fallback (rawBoard = null) with a cancelled item must not place it into "todo" or Directions open cards
+  const localBoard = buildKanbanBoardData(
+    null,
+    visibleOrder,
+    lookups,
+    new Map([['dir_a', 'Dir A']]),
+    {},
+    'Unassigned',
+    (k) => kanbanStatusLabelKey(k)
+  );
+  assert.deepEqual(localBoard.statusColumns.find((c) => c.key === 'todo').cards.map((c) => c.id), ['t_open']);
+  assert.deepEqual(localBoard.directionColumns.find((c) => c.directionId === 'dir_a').cards.map((c) => c.id), ['t_open']);
+  assert.equal(localBoard.counts.openTotal, 1);
+  assert.equal(localBoard.counts.done, 1);
 });
 
 // ============================================================================
@@ -1160,8 +1390,8 @@ test('Blocking #6, #7, #8, #9 & Polish #2–#6: phone board tab, Kanban ForEach 
   // Polish #2 & #3: ManagementModel.setScheduleEnabled preserves cron; CronScheduleEditor removes dead branch; CronSchedule rejects impossible calendar dates
   const mgmtSrc = readEts('models/ManagementModel.ets');
   const setEnBlock = mgmtSrc.slice(mgmtSrc.indexOf('async setScheduleEnabled('), mgmtSrc.indexOf('beginSchedule('));
-  assert.match(setEnBlock, /buildScheduleTaskPayload\(/);
-  assert.match(setEnBlock, /cron:\s*draft\.cron/);
+  assert.match(setEnBlock, /Wire\.payload\(\['enabled'\], \[enabled\]\)/);
+  assert.doesNotMatch(setEnBlock, /buildScheduleTaskPayload\(|draft\.cron/);
   const cronEditorSrc = readEts('components/CronScheduleEditor.ets');
   assert.doesNotMatch(cronEditorSrc, /parseVisualCron\(this\.cron\) === null\)\s*\{[\s\S]{0,160}const parsed = parseVisualCron\(this\.cron\)/);
   assert.equal(validateCronExpression('0 9 31 2 *').errorCode, 'cron_err_never');

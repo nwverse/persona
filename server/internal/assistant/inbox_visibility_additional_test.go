@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -24,11 +25,11 @@ func (e *visibilityProviderExtensions) InboxVisibilityProvider(source string) bo
 }
 
 func linkVisibilityTestMerge(h *inboxHub, survivor, member *InboxItem) {
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
 	member.MergedInto = survivor.ID
 	survivor.MergedFrom = []InboxMergeRef{{ID: member.ID, Source: member.Source, Title: member.Title}}
-	h.Service.inbox.items[survivor.ID], h.Service.inbox.items[member.ID] = survivor, member
+	h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[member.ID] = survivor, member
 }
 
 func visibilityTestMergeMember(survivor *InboxItem) *InboxItem {
@@ -75,9 +76,9 @@ func TestInboxVisibilityInitialHandoffFailsClosedSynchronously(t *testing.T) {
 			if got := conversationStarts(h.f); len(got) != 0 {
 				t.Fatalf("the denied handoff started %d conversations", len(got))
 			}
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			handoffs := len(it.Handoffs)
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Release()
 			if handoffs != 0 {
 				t.Fatalf("the denied handoff recorded %d sends", handoffs)
 			}
@@ -92,8 +93,8 @@ func TestInboxVisibilityHistoricalMixedMergeBlocksSuggestionLifecycle(t *testing
 		if _, err := suggestTool(t, h, `{"kind":"reply","text":"Synthetic reply through a mixed merge"}`); err == nil {
 			t.Fatal("a survivor containing a quarantined member accepted a new suggestion")
 		}
-		if currentSuggestion(it) != nil || len(lark.got) != 0 {
-			t.Fatalf("denied creation changed suggestion or sender state: %+v, sends=%d", currentSuggestion(it), len(lark.got))
+		if record.CurrentSuggestion(it) != nil || len(lark.got) != 0 {
+			t.Fatalf("denied creation changed suggestion or sender state: %+v, sends=%d", record.CurrentSuggestion(it), len(lark.got))
 		}
 	})
 
@@ -194,9 +195,9 @@ func TestInboxVisibilityTaskNotificationsFailClosed(t *testing.T) {
 			if !persistent {
 				h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
 			}
-			h.Service.inbox.mu.Lock()
-			h.Service.inbox.items[it.ID] = it
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Hold()
+			h.Service.inbox.look().Items()[it.ID] = it
+			h.Service.inbox.Release()
 
 			s.superviseInbox(t.Context(), []*InboxItem{it}, map[*InboxItem]bool{it: true})
 			if g, ok := pendingInbox(s, todo.ID); ok {
@@ -225,9 +226,9 @@ func TestInboxVisibilityPendingDeliveryAfterQuarantineRollback(t *testing.T) {
 	it.Source = "lark"
 	it.Lark.FeedID = "synthetic-private"
 	h.Service.originSet(t.Context(), "server", "s1", OriginInbox, it.ID, "")
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	h.Service.inbox.tell(it, inboxNote{Name: prompts.NoteNewMessages, Context: "SECRET-ROLLED-BACK-PENDING-NOTE"}, true, time.Now())
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
 	h.st.imu.Lock()
 	h.st.down = errors.New("synthetic inbox write outage")
@@ -257,7 +258,7 @@ func TestInboxVisibilityOrdinaryTaskJudgeFailsClosed(t *testing.T) {
 			it.Context = "SECRET-ORDINARY-TASK-JUDGE-CONTEXT"
 			it.Agent = &InboxAgent{State: AgentQueued}
 			it.VisibilityExcluded = persistent
-			h.Service.inbox.items[it.ID] = it
+			h.Service.inbox.look().Items()[it.ID] = it
 			if !persistent {
 				h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
 			}
@@ -339,7 +340,7 @@ func TestInboxVisibilityFolderPathsAndCountsExcludeMergedMembers(t *testing.T) {
 	ordinary.Source = "lark"
 	ordinary.Lark.FeedID = "synthetic-allowed"
 	ordinary.Folder = "ordinary/folder"
-	h.Service.inbox.items[allowed.ID], h.Service.inbox.items[private.ID], h.Service.inbox.items[ordinary.ID] = allowed, private, ordinary
+	h.Service.inbox.look().Items()[allowed.ID], h.Service.inbox.look().Items()[private.ID], h.Service.inbox.look().Items()[ordinary.ID] = allowed, private, ordinary
 	linkVisibilityTestMerge(h, memberSurvivor, visibilityTestMergeMember(memberSurvivor))
 
 	out, err := h.Service.toolInboxFolders(t.Context(), json.RawMessage(`{}`))
@@ -377,12 +378,12 @@ func TestInboxVisibilityQuarantineRetainsAuditAcrossReload(t *testing.T) {
 	unsent.Lark.FeedID = "synthetic-private"
 	unsent.Context = "SECRET-UNSENT-BODY-RETAINED"
 	unsent.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "Synthetic unsent suggestion retained"}
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	sent.Source = "lark"
 	sent.Lark.FeedID = "synthetic-private"
 	sent.Context = "SECRET-SENT-BODY-RETAINED"
-	h.Service.inbox.items[unsent.ID] = unsent
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.look().Items()[unsent.ID] = unsent
+	h.Service.inbox.Release()
 	if failed := h.Service.saveInbox(t.Context(), []*InboxItem{sent, unsent}); len(failed) != 0 {
 		t.Fatalf("test setup could not save retained rows: %+v", failed)
 	}
@@ -395,19 +396,19 @@ func TestInboxVisibilityQuarantineRetainsAuditAcrossReload(t *testing.T) {
 	if err := next.Service.inboxReady(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	next.Service.inbox.mu.Lock()
-	loadedSent, loadedUnsent := next.Service.inbox.items[sent.ID], next.Service.inbox.items[unsent.ID]
-	next.Service.inbox.mu.Unlock()
+	next.Service.inbox.Hold()
+	loadedSent, loadedUnsent := next.Service.inbox.look().Items()[sent.ID], next.Service.inbox.look().Items()[unsent.ID]
+	next.Service.inbox.Release()
 	if loadedSent == nil || loadedUnsent == nil {
 		t.Fatalf("quarantine deleted rows before reload: sent=%v unsent=%v", loadedSent != nil, loadedUnsent != nil)
 	}
 	if !loadedSent.VisibilityExcluded || !loadedUnsent.VisibilityExcluded || loadedSent.Context != sent.Context || loadedUnsent.Context != unsent.Context {
 		t.Fatalf("reload lost quarantine or source bodies: sent=%+v unsent=%+v", loadedSent, loadedUnsent)
 	}
-	if currentSuggestion(loadedUnsent) == nil || currentSuggestion(loadedUnsent).Text != unsent.Suggestion.Text {
+	if record.CurrentSuggestion(loadedUnsent) == nil || record.CurrentSuggestion(loadedUnsent).Text != unsent.Suggestion.Text {
 		t.Fatalf("reload lost the unsent suggestion: %+v", loadedUnsent.Suggestion)
 	}
-	attempt := suggestionAttempt(loadedSent, 1)
+	attempt := record.SuggestionAttempt(loadedSent, 1)
 	if attempt == nil || attempt.Status != suggestionSent || attempt.Text != "Synthetic sent reply retained for audit" {
 		t.Fatalf("reload lost the sent-attempt audit: %+v", loadedSent.SuggestionAttempts)
 	}

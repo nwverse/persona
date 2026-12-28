@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math/big"
 	"slices"
 	"strings"
@@ -44,6 +45,9 @@ func randomCode() string {
 }
 
 func (b *Bot) LoginStep(ctx context.Context, step string, values map[string]string) (wire.ConnectorPrompt, error) {
+	b.mu.Lock()
+	authGen := b.authGen
+	b.mu.Unlock()
 	if err := b.load(ctx); err != nil {
 		return wire.ConnectorPrompt{}, err
 	}
@@ -53,6 +57,9 @@ func (b *Bot) LoginStep(ctx context.Context, step string, values map[string]stri
 		id, secret := strings.TrimSpace(values["bot_id"]), strings.TrimSpace(values["secret"])
 		if id == "" || secret == "" {
 			return credsPrompt(l, t(l, "login.creds_missing")), nil
+		}
+		if b.authChanged(authGen) {
+			return wire.ConnectorPrompt{}, errors.New(t(l, "login.canceled"))
 		}
 		// WeCom keeps one connection per robot: the check must not compete with the robot's own connection (it
 		// would close it), so that one is ended first and started again after the check
@@ -69,6 +76,9 @@ func (b *Bot) LoginStep(ctx context.Context, step string, values map[string]stri
 				b.kick()
 			}
 		}()
+		if b.authChanged(authGen) {
+			return wire.ConnectorPrompt{}, errors.New(t(l, "login.canceled"))
+		}
 		if err := ctx.Err(); err != nil {
 			return wire.ConnectorPrompt{}, err
 		}
@@ -77,6 +87,9 @@ func (b *Bot) LoginStep(ctx context.Context, step string, values map[string]stri
 			err = c.Subscribe(ctx)
 		}
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return wire.ConnectorPrompt{}, ctxErr
+			}
 			return credsPrompt(l, t(l, "login.creds_refused", "error", api.ErrText(err))), nil
 		}
 		b.secretsMu.Lock()
@@ -85,6 +98,10 @@ func (b *Bot) LoginStep(ctx context.Context, step string, values map[string]stri
 			return wire.ConnectorPrompt{}, err
 		}
 		b.mu.Lock()
+		if b.authGen != authGen {
+			b.mu.Unlock()
+			return wire.ConnectorPrompt{}, errors.New(t(l, "login.canceled"))
+		}
 		next := state{BotID: id, Secret: secret}
 		if b.st.BotID == id && !b.unreadable {
 			next.Seen = slices.Clone(b.st.Seen)
@@ -98,8 +115,11 @@ func (b *Bot) LoginStep(ctx context.Context, step string, values map[string]stri
 			return wire.ConnectorPrompt{}, err
 		}
 		b.mu.Lock()
-		b.unpauseLocked()
-		paused = false
+		merged := false
+		if b.st.BotID == id && !b.unreadable && !slices.Equal(next.Seen, b.st.Seen) {
+			next.Seen = mergeSeen(next.Seen, b.st.Seen)
+			merged = true
+		}
 		b.unreadable = false // binding again replaces a stored state that did not read
 		b.advanceGenLocked()
 		b.st = next
@@ -109,9 +129,38 @@ func (b *Bot) LoginStep(ctx context.Context, step string, values map[string]stri
 		b.hubErrorTold = map[string]bool{}
 		b.problem = ""
 		b.pairing = &pairing{code: b.opt.Code(), expires: b.opt.Now().Add(pairFor)}
-		b.reconnectLocked()
 		p := b.pairing.prompt(l)
+		var mergedData []byte
+		var marshalErr error
+		if merged {
+			mergedData, marshalErr = json.Marshal(b.st)
+		} else {
+			b.unpauseLocked()
+			paused = false
+			b.reconnectLocked()
+		}
 		b.mu.Unlock()
+		if merged {
+			saveCtx := ctx
+			if saveCtx.Err() != nil {
+				b.mu.Lock()
+				if b.genCtx != nil {
+					saveCtx = b.genCtx
+				}
+				b.mu.Unlock()
+			}
+			if marshalErr == nil {
+				marshalErr = b.secrets.Save(saveCtx, mergedData)
+			}
+			if marshalErr != nil {
+				log.Printf("wecom: saving the state: %s", api.Redact(marshalErr))
+			}
+			b.mu.Lock()
+			b.unpauseLocked()
+			paused = false
+			b.reconnectLocked()
+			b.mu.Unlock()
+		}
 		return p, nil
 	case stepPair:
 		b.mu.Lock()
@@ -126,6 +175,13 @@ func (b *Bot) LoginStep(ctx context.Context, step string, values map[string]stri
 		return b.pairing.prompt(l), nil
 	}
 	return credsPrompt(l, ""), nil
+}
+
+// authChanged reports whether a sign-out completed since authGen was captured.
+func (b *Bot) authChanged(authGen uint64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.authGen != authGen
 }
 
 // pause ends the robot's connection, if any, and holds Run back until unpauseLocked drops the refcount to zero.
@@ -156,6 +212,31 @@ func (b *Bot) unpauseLocked() bool {
 	}
 	b.paused = b.pauseCount > 0
 	return !b.paused
+}
+
+// mergeSeen preserves ids from snapshot plus any newer ids recorded in current,
+// deduplicated in chronological order and capped to the latest maxSeen entries.
+func mergeSeen(snapshot, current []string) []string {
+	out := make([]string, 0, min(len(snapshot)+len(current), maxSeen))
+	seen := make(map[string]struct{}, len(snapshot)+len(current))
+	appendUnique := func(ids []string) {
+		for _, id := range ids {
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	appendUnique(snapshot)
+	appendUnique(current)
+	if len(out) > maxSeen {
+		out = slices.Clone(out[len(out)-maxSeen:])
+	}
+	return out
 }
 
 func credsPrompt(l, errText string) wire.ConnectorPrompt {
@@ -242,6 +323,7 @@ func (b *Bot) Logout(ctx context.Context) error {
 	b.unpauseLocked()
 	paused = false
 	b.advanceGenLocked()
+	b.authGen++
 	b.st, b.pairing, b.problem, b.unreadable = state{}, nil, "", false
 	b.session = nil
 	b.last = time.Time{}

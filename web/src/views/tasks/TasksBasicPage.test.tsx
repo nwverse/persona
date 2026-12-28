@@ -1128,6 +1128,45 @@ describe("TasksBasicPage", () => {
     expect(getCachedTaskList(undefined, "active")?.counts.needs_you).toBe(0);
   });
 
+  it("keeps the source date distinct from age and a live approval distinct from a quiet decision", async () => {
+    const checked = "2026-12-02T12:30:00Z";
+    const row = { manager: "assistant", phase: "needs_you", needs: { kind: "decision" }, updated_at: "2026-12-01T11:00:00Z",
+      freshness_checked_at: checked, freshness: "recheck", freshness_reason: "source_unknown" };
+    vi.stubGlobal("fetch", vi.fn(() => json({ tasks: [
+      { ...row, id: "old", title: "Confirm booking" },
+      { ...row, id: "quiet", title: "Pick a date", quiet: true, freshness: "current", freshness_reason: "source_valid" },
+      { ...row, id: "live", title: "Approve the plan", needs: { kind: "plan" } },
+    ] })));
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    const result = (id: string) => host.querySelector('[data-task-row="' + id + '"]')!;
+    expect(result("old").textContent).toContain(t("assistant-decisionrow.could_not_verify"));
+    expect(result("old").querySelector("time")?.dateTime).toBe(checked);
+    expect(result("quiet").getAttribute("data-needs-you")).toBe("false");
+    expect(result("quiet").textContent).toContain(t("tasks-core.quiet_status"));
+    expect(result("quiet").textContent).toContain(t("assistant-decisionrow.still_needed"));
+    expect(result("live").getAttribute("data-needs-you")).toBe("true");
+    expect(result("live").querySelector("[data-task-decision-check]")).toBeNull();
+  });
+
+  it.each([false, true])("keeps an independent delivery approval visible alongside a later outcome (owner hold: %s)", async (held) => {
+    const manager = "team-mgr", checked = "2026-12-02T10:30:00Z";
+    const detail = makeRichDetail({ images: [], start_error: "", needs: { kind: "decision" }, freshness: "recheck",
+      delivery: { state: "pr", unblock: held ? "user" : "supervisor" },
+      freshness_reason: "source_superseded", freshness_checked_at: checked });
+    chooseManager(manager);
+    vi.stubGlobal("fetch", vi.fn((input: string) => json(/\/(timeline|rounds)/.test(String(input)) ? { events: [], rounds: [] } : detail)));
+    act(() => root.render(<TaskDetailView taskId={detail.task.id} manager={manager} />));
+    await flush();
+    expect(host.querySelector("[data-task-decision-check]")?.textContent).toContain(t("assistant-decisionrow.newer_outcome"));
+    expect(host.querySelector("[data-task-decision-check] time")?.getAttribute("datetime")).toBe(checked);
+    const glance = host.querySelector('[data-testid="task-glance-status"]')!;
+    expect(glance.textContent === t("tasks-core.recheck")).toBe(!held);
+    const question = host.querySelector('[data-testid="task-ask-card"]')!;
+    expect(question.getAttribute("data-emphasis")).toBe(held ? "attention" : null);
+    expect(question.textContent).toContain(t(held ? "tasks-core.section_ask" : "tasks-core.recheck"));
+  });
+
   it.each([undefined, 0, 2])("keeps the Requests total separate from the attention hint with a scoped count of %s", async (n) => {
     const roster = { default: "assistant", managers: [{ id: "assistant", name: "Assistant", online: true, counts_view: true, tasks_contracts_v1: true }] };
     setRoster(roster);
@@ -1501,7 +1540,10 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
   it.each([true, false])("shares the task tabs and hides only a matching latest wait (match %s)", async (match) => {
     const at = "2026-12-01T10:30:00Z";
     const reason = "Choose rollout scope";
-    const detail = makeRichDetail({ images: [], start_error: "", notes: "Read the plan.\n".repeat(15) });
+    const detail = makeRichDetail({
+      images: [], start_error: "", notes: "Read the plan.\n".repeat(15), stage: "review", stage_kind: "code",
+      pr_status: { url: "https://github.com/example/demo/pull/12", state: "merged" },
+    });
     const manager = "team-mgr";
     chooseManager(manager);
     applyCompleteSessions([{ machine_id: "mac-studio", session_id: "sess_abc", title: "Plan", cwd: "/", status: "working", state: "working", updated_at: at }], [], {
@@ -1532,6 +1574,10 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(host.querySelectorAll('[role="tablist"] > [role="tab"]')).toHaveLength(2);
     expect(host.querySelectorAll('[role="tabpanel"]:not([hidden])')).toHaveLength(1);
     expect(byId("task-notes-section")!.compareDocumentPosition(tab("overview")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const stage = byId("task-detail-stage-bar")!;
+    expect(stage.querySelector('[aria-current="step"]')?.getAttribute("data-stage")).toBe("review");
+    expect(stage.closest('[role="tabpanel"]')).toBeNull();
+    expect(stage.compareDocumentPosition(tab("overview")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(byId("task-ask-card")!.closest('[role="tabpanel"]')).toBeNull();
     expect(byId("task-links-section")!.querySelector<HTMLAnchorElement>("a[data-task-link-anchor]")?.href).toBe(detail.links[0].url);
     expect(byId("task-brief-section")!.closest("[data-task-story-scene]")).not.toBeNull();
@@ -1546,6 +1592,8 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(byId("task-notes-display")?.lastElementChild).toBe(byId("task-notes-toggle"));
     act(() => byId("task-notes-toggle")!.click());
     act(() => tab("progress").click());
+    expect(host.querySelectorAll('[data-testid="task-detail-stage-bar"]')).toHaveLength(1);
+    expect(byId("task-detail-stage-bar")).toBe(stage);
     expect(byId("task-notes-toggle")?.getAttribute("aria-expanded")).toBe("true");
     expect(byId("task-wait-info")?.textContent ?? "").toBe(match ? "" : reason);
     expect(byId("task-detail-wait-banner")).toBeNull();
@@ -1558,6 +1606,8 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     act(() => setTextarea(byId("task-notes-input") as HTMLTextAreaElement, "Draft in progress"));
     act(() => patchAssistant({ task_detail_tabs: false }));
     expect(host.querySelector('[role="tablist"]')).toBeNull();
+    expect(byId("task-detail-stage-bar")?.querySelector('[aria-current="step"]')?.getAttribute("data-stage")).toBe("review");
+    expect(byId("task-detail-stage-bar")!.compareDocumentPosition(byId("task-notes-section")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(byId("task-detail-wait-banner")?.textContent).toContain(reason);
     expect((byId("task-notes-input") as HTMLTextAreaElement).value).toBe("Draft in progress");
   });
@@ -1573,6 +1623,7 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     act(() => root.render(<TaskDetailView taskId={detail.task.id} manager={manager} />));
     await flush();
     expect(host.querySelector('[role="tablist"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-detail-stage-bar"]')).toBeNull();
     expect(host.querySelector('[data-testid="task-glance-status"]')?.textContent).toContain("Prepare the data");
     const link = host.querySelector<HTMLElement>(".task-hint a, .task-hint button");
     expect(link?.textContent).toContain("Prepare the data");

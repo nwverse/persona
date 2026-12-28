@@ -2,7 +2,8 @@
 // groups them (docs/assistant/knowledge.md "Pages"), and search results merged by entry.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { api, ApiError, enc, errorText, isAbort } from "../../lib/api";
+import { api, ApiError, enc, isAbort } from "../../lib/api";
+import { plainErrorText } from "./plain-error";
 import { ago } from "../../lib/format";
 import {
   groupEntries,
@@ -72,6 +73,13 @@ export function ListPane({
   // Recordings are existing knowledge data: the Meetings list and search keep them when the recording module is off.
   const key = listKey(kind, tag);
   const [list, setList] = useState<KBList | undefined>(() => lists.get(key));
+  const markedReady = useRef(false);
+  useEffect(() => {
+    if (list && !markedReady.current) {
+      markedReady.current = true;
+      try { performance.mark("persona.kb.ready"); } catch {}
+    }
+  }, [list]);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
   const [activeRecordingIds, setActiveRecordingIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -91,7 +99,7 @@ export function ListPane({
         remember(v.items);
         setList(v);
       })
-      .catch((e) => !isAbort(e) && setError(errorText(e)));
+      .catch((e) => !isAbort(e) && setError(plainErrorText(e)));
     return () => ac.abort();
   }, [key, kind, tag, reloadKey, retry]);
 
@@ -125,7 +133,7 @@ export function ListPane({
           remember(results.map((x) => x.entry));
           setFound({ q, results });
         })
-        .catch((e) => !isAbort(e) && !cached && setSearchError(errorText(e)))
+        .catch((e) => !isAbort(e) && !cached && setSearchError(plainErrorText(e)))
         .finally(() => !ac.signal.aborted && setSearching(false));
     }, 300); // typing
     return () => {
@@ -233,7 +241,7 @@ export function ListPane({
     try {
       trash = await api<{ id: string }>(`/kb/projects/${enc(e.id)}`, { method: "DELETE" });
     } catch (err) {
-      toast(t("knowledge-kblist.delete_failed", { error: errorText(err) }), "error");
+      toast(t("knowledge-kblist.delete_failed", { error: plainErrorText(err) }), "error");
       return;
     } finally {
       setDeleting(false);
@@ -250,7 +258,7 @@ export function ListPane({
     try {
       await api(`/kb-trash/${enc(trashId)}/restore`, { method: "POST" });
     } catch (err) {
-      toast(err instanceof ApiError && err.status === 409 ? t("knowledge-kblist.restore_conflict", { name: e.name }) : t("knowledge-kblist.restore_failed", { error: errorText(err) }), "error");
+      toast(err instanceof ApiError && err.status === 409 ? t("knowledge-kblist.restore_conflict", { name: e.name }) : t("knowledge-kblist.restore_failed", { error: plainErrorText(err) }), "error");
       return;
     }
     searches.clear();
@@ -272,7 +280,7 @@ export function ListPane({
     <section className={cx("min-h-0 min-w-0 flex-col @3xl:w-[400px] @3xl:shrink-0 @3xl:border-r @3xl:border-line", detailOpen ? "hidden @3xl:flex" : "flex w-full")}>
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         <IconButton icon="sidebar" label={t("knowledge-kblist.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
-        <h1 className="flex-1 truncate text-[14px] font-semibold text-ink">{t("knowledge-kblist.title")}</h1>
+        <h1 elementtiming="persona-kb-heading" className="flex-1 truncate text-[14px] font-semibold text-ink">{t("knowledge-kblist.title")}</h1>
         <Button tone="secondary" icon="branch" title={t("knowledge-kblist.map_title")} onClick={() => navigate({ name: "kb", kind: "map" })}>
           {t("knowledge-kblist.map")}
         </Button>

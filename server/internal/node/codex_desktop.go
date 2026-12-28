@@ -43,10 +43,6 @@ func codexDesktopUnavailable(ctx context.Context) error {
 	return refusal("codex_read_only", i18n.T(i18n.From(ctx), codexDesktopUnavailableKey), nil)
 }
 
-func codexDesktopQueuePausedError(ctx context.Context) error {
-	return refusal("codex_read_only", i18n.T(i18n.From(ctx), codexDesktopQueuePausedKey), nil)
-}
-
 // codexDesktopLoadWait: how long a thread the App has not loaded (one a thread just created, one not opened since the
 // App started) is given to load after the App is asked to open it.
 var codexDesktopLoadWait = 30 * time.Second
@@ -102,6 +98,7 @@ func (n *Node) sendCodexDesktop(ctx context.Context, src codexSource, text strin
 	if err != nil {
 		return refusal("bad_image", err.Error(), nil)
 	}
+	text = n.attachOriginalImageNotes(text, images)
 	clientID, _ := ctx.Value(sendTraceKey{}).(string)
 	if clientID == "" {
 		clientID = newUUID()
@@ -1273,17 +1270,12 @@ func (a *cdxState) Get(id string) (codexdesktop.DesktopPending, bool) {
 	return codexdesktop.NewDesktopPending(v.DesktopPendingModel, v.DesktopPendingEffort), true
 }
 
-func (a *cdxState) Update(id string, fn func(*codexdesktop.DesktopPending) bool) {
+// ConfirmSettings clears the pending model/effort pair after the window read
+// it back, only while the record still holds the pair the driver read before
+// applying the settings; a newer selection wins over a late confirmation.
+func (a *cdxState) ConfirmSettings(id, model, effort string) {
 	if a.s == nil {
 		return
 	}
-	a.s.update(id, func(v *sessionState) bool {
-		p := codexdesktop.NewDesktopPending(v.DesktopPendingModel, v.DesktopPendingEffort)
-		if !fn(&p) {
-			return false
-		}
-		v.DesktopPendingModel = p.DesktopPendingModel()
-		v.DesktopPendingEffort = p.DesktopPendingEffort()
-		return true
-	})
+	a.s.confirmDesktopPending(id, model, effort)
 }

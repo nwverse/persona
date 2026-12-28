@@ -1,6 +1,7 @@
 // Package larkext is the Lark extension that will take over from the built-in Lark module
-// (docs/extensions/lark-migration.md "Moving to a standalone extension"). It is a candidate: it reports that it is
-// not enabled, and does nothing else. The packages below it are the rules it shares with the module.
+// (docs/extensions/lark-migration.md "Moving to a standalone extension"). It is a candidate that no host registers: it
+// reports that it is not enabled, trades the app's tokens when the host asks (tokens.go), and reads the accounts the host
+// hands it (syncjob), of which there are none. The packages below it are the rules it shares with the module.
 //
 //persona:layer application
 package larkext
@@ -18,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/extensions/lark/syncjob"
 )
 
 const statusPage = "status"
@@ -28,8 +30,18 @@ var Manifest []byte
 //go:embed locales/messages
 var messages embed.FS
 
-func Program() ext.Program {
-	return ext.Program{ID: "lark", Version: "0.1.0", Manifest: Manifest, UI: map[string]ext.Page{
+func Program() ext.Program { return program(newTokenSource()) }
+
+func program(tokens *tokenSource) ext.Program {
+	sync := syncjob.New(tokens, tokens.now)
+	return ext.Program{ID: "lark", Version: "0.1.0", Manifest: Manifest, Init: func(ctx context.Context, init *ext.Init, hub *ext.Hub) (map[string]any, error) {
+		if err := tokens.start(ctx, init, hub); err != nil {
+			return nil, err
+		}
+		sync.Use(hub)
+		go sync.Loop(ctx)
+		return nil, nil
+	}, Namespaces: map[string]ext.Handler{tokensNamespace: tokens.handler(), ext.ConnectorNamespace: sync.Handler()}, UI: map[string]ext.Page{
 		statusPage: {Render: func(_ context.Context, request *ext.UIRequest) (*wire.View, error) {
 			return &wire.View{Title: "Lark", Sections: []wire.Section{{Items: []wire.Component{
 				{Type: wire.ComponentText, Text: status(request.Locale)},

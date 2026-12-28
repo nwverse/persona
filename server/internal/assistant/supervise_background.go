@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -134,10 +135,15 @@ func (s *Service) legacyBackgroundNotice(ctx context.Context, self, todoID strin
 	if granted {
 		return true
 	}
-	r := &s.relays
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return s.relayLocked(ctx) && legacyBackgroundGrant(r.st.LegacyBackground, self, todoID)
+	s.legacyBackgroundTold().Read(ctx, func(_ map[string][]relayMsg, told map[string]bool) {
+		granted = legacyBackgroundGrant(told, self, todoID)
+	})
+	return granted
+}
+
+// legacyBackgroundTold is the record of the old background notices, saved with the queue that holds them.
+func (s *Service) legacyBackgroundTold() relay.Outbox[relayMsg, bool] {
+	return relayOutbox(s, func(st *relayState) *map[string]bool { return &st.LegacyBackground })
 }
 
 // noMainOriginFallback identifies only the new delivery fallback that must not become closeout evidence. conversation
@@ -171,19 +177,12 @@ func (s *Service) rememberLegacyBackground(conversation string, list []supervise
 	if len(keys) == 0 {
 		return
 	}
-	r := &s.relays
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
-		return
-	}
-	if r.st.LegacyBackground == nil {
-		r.st.LegacyBackground = map[string]bool{}
-	}
-	for _, key := range keys {
-		r.st.LegacyBackground[key] = true
-	}
-	s.saveRelayBestEffortLocked()
+	s.legacyBackgroundTold().Settle(context.Background(), func(told map[string]bool) bool {
+		for _, key := range keys {
+			told[key] = true
+		}
+		return true
+	})
 }
 
 // followUpWords tells the caller who follows a newly handed-out task: the caller when it supervises the task itself
@@ -276,13 +275,10 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 	// The refcount hold blocks new-drain selection and held-relay prune; lazy init covers a failed relay read. The drain owns the head.
 	r.mu.Lock()
 	relayReady := s.relayLocked(ctx)
-	if r.replacing == nil {
-		r.replacing = map[string]int{}
-	}
 	var deferOcc goneCardOccurrence
 	var cardIDs []string
 	if relayReady {
-		r.replacing[old]++
+		r.replacingRefs().AddLocked(old)
 		for _, m := range r.st.Queue[old] {
 			if m.Card != "" {
 				cardIDs = append(cardIDs, m.Card)
@@ -312,11 +308,7 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 			}
 		}) {
 			r.mu.Lock()
-			if r.replacing[old] > 1 {
-				r.replacing[old]--
-			} else {
-				delete(r.replacing, old)
-			}
+			r.replacingRefs().ReleaseLocked(old)
 			r.mu.Unlock()
 			if len(lost) > 0 {
 				_ = s.forgetSupervision(ctx, lost, web)
@@ -387,12 +379,7 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 					}
 					if msg.Handover != "" {
 						handovers = append(handovers, msg.Handover)
-					}
-					if to != "" {
-						msg.OnceID = ""
-						msg.TriedAt, msg.Looks, msg.LookAfter = time.Time{}, 0, time.Time{}
-						moved++
-					} else if msg.Handover == "" {
+					} else if to == "" {
 						retained = append(retained, msg)
 					}
 				}
@@ -431,6 +418,11 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 							keptOld = append(keptOld, msg)
 							continue
 						}
+						if !msg.RetryStopped && !msg.Withdrawn { // Only live sends start a new attempt at the new destination.
+							msg.OnceID = ""
+							msg.clearAttemptState()
+						}
+						moved++
 						r.st.Queue[d.to] = append(r.st.Queue[d.to], msg)
 						if d.to != to {
 							extraDrain[d.to] = d.machine
@@ -477,10 +469,10 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 				s.saveRelayBestEffortLocked()
 			}
 			// Work moved => delete the whole key (retirement+migration); source stays => drop only this ref, keeping a retirement count.
-			if keepOld && r.replacing[old] > 1 {
-				r.replacing[old]--
+			if keepOld {
+				r.replacingRefs().ReleaseLocked(old)
 			} else {
-				delete(r.replacing, old)
+				r.replacingRefs().ClearLocked(old)
 			}
 			r.mu.Unlock()
 			h.Mu.Unlock()

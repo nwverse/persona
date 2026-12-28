@@ -28,7 +28,8 @@ import type { ForwardPick } from "../../../lib/forward";
 import type { Action } from "./MessageActions";
 import { footerIDs, indexFooterActions } from "./message-action-model";
 import { showsTurnUsage } from "./message-display-mode";
-import { messageMoreVisibility, type MessageFooterEntryID, type ResolvedMessageFooterPlacements } from "../../chat/message-footer-placements";
+import { MESSAGE_FOOTER_ENTRY_IDS, messageMoreVisibility, type MessageFooterEntryID, type ResolvedMessageFooterPlacements } from "../../chat/message-footer-placements";
+import { arrangeMessageMenu } from "../../chat/message-menu-sections";
 import { TurnUsage } from "../../chat/TurnUsage";
 import type { ReplyTranslation } from "../../../lib/reply-translation";
 import { ReplyTranslationButton } from "../../chat/ReplyTranslationButton";
@@ -60,6 +61,13 @@ const MESSAGE_MENU_KEY_TO_ID: Record<string, string> = {
 function messageMenuId(key: string): string | undefined {
   return MESSAGE_MENU_KEY_TO_ID[key];
 }
+
+/** The entries a row stands for: "Rewind to here" for the choices it opens. */
+const menuPlaces = (item: MenuItem) => item.key === "rewind"
+  ? Array.isArray(item.children) ? item.children.map((child) => messageMenuId(child.key)) : ["core/message.rewind-conversation"]
+  : [messageMenuId(item.key)];
+const inSections = (items: readonly MenuItem[], placements?: ResolvedMessageFooterPlacements) =>
+  arrangeMessageMenu(items, placements?.order ?? MESSAGE_FOOTER_ENTRY_IDS, menuPlaces);
 
 function wrapMessageMenuItem(item: MenuItem, surface: UIPlacementUsageSurface, copyFn?: (counted?: boolean) => Promise<void>): MenuItem {
   const id = item.key === "rewind" ? "core/message.rewind-conversation" : messageMenuId(item.key);
@@ -544,7 +552,7 @@ function messageOverflowActions(
   const reviewActions = !isUser && moduleOn("external-review") && messageMoreVisibility(placements, "core/message.publish-review", surface) !== "hidden"
     ? publishReviewActions(text, chat, load, itemId) : [];
   const pickActions: MenuItem[] = send && pick && !chat?.pick && select !== "hidden"
-    ? [{ key: "pick", label: t("chat-messageactions.pick"), icon: "check", divider: true, onSelect: () => send(pick, true) }]
+    ? [{ key: "pick", label: t("chat-messageactions.pick"), icon: "check", onSelect: () => send(pick, true) }]
     : [];
   return {
     sideActions,
@@ -658,7 +666,6 @@ export function MessageMenu({ reactionPicker, anchor, onClose, primary: actions,
     const rewindSubmenu: Action | undefined = rewindBase && rewindChildren.length > 0
       ? { ...rewindBase, children: rewindChildren }
       : rewind?.open && orderIndex.has("core/message.rewind-conversation") ? rewindBase : undefined;
-    const selectAdopted = placements.adopted.has("core/message.select-text");
     const managedOrdered: Action[] = [];
     let rewindEmitted = false;
     for (const id of orderIds) {
@@ -669,15 +676,10 @@ export function MessageMenu({ reactionPicker, anchor, onClose, primary: actions,
         }
         continue;
       }
-      if (id === "core/message.select-text" && !selectAdopted) continue;
       const found = managedById.get(id);
       if (found) managedOrdered.push(found);
     }
     primary = managedOrdered;
-    if (selectAction && !selectAdopted) {
-      const insertAt = primary[0]?.key === "copy" ? 1 : 0;
-      primary.splice(insertAt, 0, selectAction);
-    }
     extras = [
       ...sideActions,
       ...replyActions,
@@ -702,7 +704,7 @@ export function MessageMenu({ reactionPicker, anchor, onClose, primary: actions,
       ...delActions,
     ];
   }
-  const items: MenuItem[] = [...primary, ...extras].map((a, i) => ({ ...a, divider: i === primary.length && i > 0 }));
+  const items: MenuItem[] = [...primary, ...extras];
   items.push(...pickActions);
   if (!items.length) return null;
   wrapMessageMenuItemsInPlace(items, more ? "overflow" : "direct");
@@ -712,7 +714,7 @@ export function MessageMenu({ reactionPicker, anchor, onClose, primary: actions,
       anchor={anchor instanceof HTMLElement ? anchor : null}
       point={anchor instanceof HTMLElement ? undefined : anchor}
       onClose={onClose}
-      items={items}
+      items={inSections(items, placements)}
       side={more ? "top" : undefined}
       topSlot={reactionPicker}
       width={reactionPicker ? 328 : items.some((i) => i.hint) ? 200 : 168}
@@ -996,7 +998,7 @@ export function TouchReplyBar({ text = "", copy: rawCopy, menuOpen, onMore, ts, 
 
   if (!placements?.live) {
     return (
-      <div data-reply-touch-bar className="mt-1 flex h-6 items-center gap-5">
+      <div data-reply-touch-bar className="mt-1 flex h-6 items-center gap-5 select-none">
         {/* bundled rendering for the registered copy action */}
         <button type="button" aria-label={t("chat-messageactions.copy_reply")} title={t("chat-messageactions.copy")} onClick={copy} className={button}>
           <Icon name="copy" size={14} />
@@ -1121,7 +1123,7 @@ export function TouchReplyBar({ text = "", copy: rawCopy, menuOpen, onMore, ts, 
     }
   };
   return (
-    <div data-reply-touch-bar className="mt-1 flex h-6 items-center gap-5">
+    <div data-reply-touch-bar className="mt-1 flex h-6 items-center gap-5 select-none">
       {placements.pinned.map(renderPinnedTouch)}
       {/* opens overflow for the touch footer */}
       <button type="button" aria-label={t("chat-messageactions.more")} title={t("chat-messageactions.more")}
@@ -1205,7 +1207,7 @@ export function ReplyBar({ text, copy, plain, ts, itemId, isUser, pick, more: ac
         ...saveActions,
         ...starActions,
       ];
-  const more = wrapMessageMenuItems(rawMore, "overflow", runCopy);
+  const more = wrapMessageMenuItems(inSections(rawMore, placements), "overflow", runCopy);
 
   // the pointer over the reply: the element this bar is in
   useEffect(() => {
@@ -1347,7 +1349,7 @@ export function ReplyBar({ text, copy, plain, ts, itemId, isUser, pick, more: ac
       // hidden on touch screens, which have the copy + ⋯ row (MessageActions); the keyboard shows it (:focus-visible,
       // so a click does not keep it after the pointer leaves)
       className={cx(
-        "mt-1.5 hidden h-6 items-center gap-0.5 text-ink-3 [@media(hover:hover)]:flex",
+        "mt-1.5 hidden h-6 items-center gap-0.5 text-ink-3 select-none [@media(hover:hover)]:flex",
         pinned ? "transition-colors group-hover/msg:text-ink-2 has-[:focus-visible]:text-ink-2" : cx("transition-opacity", fade),
       )}
       style={pinned ? undefined : { transitionDuration: `${REPLY_BAR_FADE_MS}ms` }}

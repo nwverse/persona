@@ -3,6 +3,7 @@ package uiplacementsadapt
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements"
@@ -99,9 +100,39 @@ func dressed(current Record, row settingshape.Preserving[storedLayout], recommen
 	wire := layoutWire{value: assistantwire.UIPlacementLayout{Owner: stored.Owner.Value()}}
 	uiplacements.Dress(layout, rec, uiplacements.NewTemplate(host, released, sheet, kept)).Accept(&wire)
 	stored.WebTemplate = ""
-	stored.Baseline, stored.Overrides = withoutWeb(stored.Baseline), withoutWeb(stored.Overrides)
+	stored.Baseline, stored.Overrides = undeclaredWeb(stored.Baseline), undeclaredWeb(stored.Overrides)
 	current.Stored, err = json.Marshal(row.With(stored.mergeComposer(wire.value)))
 	return current, err
+}
+
+// undeclaredWeb empties the Web choices of a sheet and keeps what a newer build stored next to them (settingshape). A
+// binding with such members stays bound to no host, which shows the entry at its released place, as Dress does. The
+// template's own values are then merged over these.
+func undeclaredWeb(buckets []settingshape.Preserving[storedBucket]) []settingshape.Preserving[storedBucket] {
+	next := withoutWeb(buckets)
+	for _, bucket := range buckets {
+		old := bucket.Value()
+		if !isWebScope(old.Scope) {
+			continue
+		}
+		empty := storedBucket{Scope: old.Scope, RegionID: old.RegionID}
+		if old.Indent != nil && len(old.Indent.UnknownNames()) != 0 {
+			empty.Indent = new(old.Indent.With(assistantwire.UIPlacementIndent{}))
+		}
+		for _, entry := range old.Entries {
+			kept := storedEntry{ID: entry.Value().ID}
+			if binding := entry.Value().Binding; binding != nil && len(binding.UnknownNames()) != 0 {
+				kept.Binding = new(binding.With(assistantwire.UIPlacementBinding{Hosts: []string{}}))
+			}
+			if kept.Binding != nil || len(entry.UnknownNames()) != 0 {
+				empty.Entries = append(empty.Entries, entry.With(kept))
+			}
+		}
+		if empty.Indent != nil || len(empty.Entries) != 0 || len(bucket.UnknownNames()) != 0 {
+			next = append(next, bucket.With(empty))
+		}
+	}
+	return next
 }
 
 func withoutWeb(buckets []settingshape.Preserving[storedBucket]) []settingshape.Preserving[storedBucket] {
@@ -110,18 +141,83 @@ func withoutWeb(buckets []settingshape.Preserving[storedBucket]) []settingshape.
 	})
 }
 
-// keepTemplate undoes the dressing of a row that was written without touching a Web scope: the stored Web choices and
-// the template go back where they were.
+func onlyWeb(buckets []settingshape.Preserving[storedBucket]) []settingshape.Preserving[storedBucket] {
+	return slices.DeleteFunc(slices.Clone(buckets), func(bucket settingshape.Preserving[storedBucket]) bool {
+		return !isWebScope(bucket.Value().Scope)
+	})
+}
+
+// keepTemplate restores the Web choices after a write that did not change the arrangement.
 func (row storedLayout) keepTemplate(before storedLayout) storedLayout {
-	onlyWeb := func(buckets []settingshape.Preserving[storedBucket]) []settingshape.Preserving[storedBucket] {
-		return slices.DeleteFunc(slices.Clone(buckets), func(bucket settingshape.Preserving[storedBucket]) bool {
-			return !isWebScope(bucket.Value().Scope)
-		})
-	}
 	row.Baseline = append(withoutWeb(row.Baseline), onlyWeb(before.Baseline)...)
 	row.Overrides = append(withoutWeb(row.Overrides), onlyWeb(before.Overrides)...)
 	row.WebTemplate = before.WebTemplate
 	return row
+}
+
+// staysOnTemplate settles a write to a Web scope that was decided on the arrangement a template shows. When Web would
+// look exactly as it did, the person has not left the template: the template and the stored Web choices go back where
+// they were, and only what the write did to other scopes and settings remains. image is the stored row before the write,
+// and current is that row as the template shows it.
+func staysOnTemplate(current Record, image json.RawMessage, recommendation assistantwire.UIPlacementRecommendation, row settingshape.Preserving[storedLayout], next storedLayout) (storedLayout, bool, error) {
+	written := current
+	var err error
+	if written.Stored, err = json.Marshal(row.With(next)); err != nil {
+		return next, false, err
+	}
+	_, before, err := webView(current, recommendation)
+	if err != nil {
+		return next, false, err
+	}
+	_, after, err := webView(written, recommendation)
+	if err != nil {
+		return next, false, err
+	}
+	d := decoder{}
+	kept := read(&d, uiplacements.ParseKey(current.Templates.LegacyFoldTarget().ID.String()))
+	if d.err != nil {
+		return next, false, d.err
+	}
+	var stored settingshape.Preserving[storedLayout]
+	if err := json.Unmarshal(image, &stored); err != nil {
+		return next, false, err
+	}
+	// Putting the Web choices back would also undo a write to the fold at a Web scope.
+	if before.Matches(after, kept) && reflect.DeepEqual(webFold(row.Value()), webFold(next)) {
+		return next.keepTemplate(stored.Value()), true, nil
+	}
+	// Use the same test as the Custom segment. An automatic baseline can contain many Web
+	// entries even when the owner has never customized anything.
+	original := current
+	original.Stored = image
+	_, own, err := webView(original, recommendation)
+	if err != nil {
+		return next, false, err
+	}
+	// Recreating the same Custom must not displace a different saved arrangement.
+	if own.Matches(after, kept) {
+		return next, false, nil
+	}
+	state, err := templateState(original, stored, recommendation, own, false)
+	if err != nil {
+		return next, false, err
+	}
+	if state.HasCustom {
+		next.PreviousWebCustom = stored.Value().webCustom()
+	}
+	return next, false, nil
+}
+
+// webFold lists what a row stores for the background activity fold at the Web scopes.
+func webFold(row storedLayout) (entries []assistantwire.UIPlacementEntry) {
+	for _, bucket := range slices.Concat(bucketValues(row.Baseline), bucketValues(row.Overrides)) {
+		for _, entry := range bucket.Entries {
+			if isWebScope(bucket.Scope) && bucket.RegionID == legacyBackgroundRegion && entry.ID == legacyBackgroundEntry {
+				entries = append(entries, entry)
+			}
+		}
+	}
+	return entries
 }
 
 // shownReceipt projects a committed row for a receipt the way the next read will show it.
@@ -166,7 +262,7 @@ func webView(current Record, recommendation assistantwire.UIPlacementRecommendat
 // ReadTemplates tells which Web arrangement is in effect. The stored field wins. Without it, choices that show
 // exactly what a template shows are that template, so an automatic baseline never counts as a change. With layouts
 // set it also returns what each template shows.
-func ReadTemplates(current Record, recommendation assistantwire.UIPlacementRecommendation, layouts bool) (*assistantwire.UIPlacementTemplateState, error) {
+func ReadTemplates(current Record, recommendation assistantwire.UIPlacementRecommendation, layouts bool) (*assistantwire.UIPlacementWebTemplate, error) {
 	if current.Templates == nil {
 		return nil, errors.New("UI placements: Web templates unavailable")
 	}
@@ -174,24 +270,23 @@ func ReadTemplates(current Record, recommendation assistantwire.UIPlacementRecom
 	if err := json.Unmarshal(current.Stored, &row); err != nil {
 		return nil, err
 	}
-	stored := row.Value()
-	chosen := stored.WebTemplate
-	stored.WebTemplate = ""
-	own := current
-	var err error
-	if own.Stored, err = json.Marshal(row.With(stored)); err != nil {
-		return nil, err
-	}
-	_, ownView, err := webView(own, recommendation)
+	// webView resolves the row's own sheets. Only shown or dressed substitutes a template.
+	_, ownView, err := webView(current, recommendation)
 	if err != nil {
 		return nil, err
 	}
+	return templateState(current, row, recommendation, ownView, layouts)
+}
+
+func templateState(current Record, row settingshape.Preserving[storedLayout], recommendation assistantwire.UIPlacementRecommendation, ownView uiplacements.ResolvedView, layouts bool) (*assistantwire.UIPlacementWebTemplate, error) {
 	d := decoder{}
 	kept := read(&d, uiplacements.ParseKey(current.Templates.LegacyFoldTarget().ID.String()))
 	if d.err != nil {
 		return nil, d.err
 	}
-	state := &assistantwire.UIPlacementTemplateState{Mode: assistantwire.UIPlacementTemplateCustom}
+	state := &assistantwire.UIPlacementWebTemplate{}
+	state.Mode = assistantwire.UIPlacementTemplateCustom
+	state.HasPreviousCustom = row.Value().PreviousWebCustom != nil
 	for _, template := range []assistantwire.UIPlacementTemplate{assistantwire.UIPlacementTemplateStandard, assistantwire.UIPlacementTemplateCompact} {
 		if !layouts && state.Mode != assistantwire.UIPlacementTemplateCustom {
 			break // the choices match one template already, and nobody asked what the other one shows
@@ -220,21 +315,22 @@ func ReadTemplates(current Record, recommendation assistantwire.UIPlacementRecom
 		}
 	}
 	state.HasCustom = state.Mode == assistantwire.UIPlacementTemplateCustom
-	if chosen != "" {
+	if chosen := row.Value().WebTemplate; chosen != "" {
 		state.Mode = chosen
 	}
 	return state, nil
 }
 
-// switchTemplate recognizes the batch-exclusive choice of a Web arrangement.
-func switchTemplate(request assistantwire.UIPlacementPatch) (assistantwire.UIPlacementOp, bool) {
-	if len(request.Operations) != 1 || request.Operations[0].Op != assistantwire.UIPlacementOpSwitchTemplate {
+// templateOperation recognizes the batch-exclusive choices of a Web arrangement.
+func templateOperation(request assistantwire.UIPlacementPatch) (assistantwire.UIPlacementOp, bool) {
+	if len(request.Operations) != 1 {
 		return assistantwire.UIPlacementOp{}, false
 	}
-	return request.Operations[0], true
+	op := request.Operations[0]
+	return op, op.Op == assistantwire.UIPlacementOpSwitchTemplate || op.Op == assistantwire.UIPlacementOpSwapCustom
 }
 
-// patchTemplate records the chosen Web arrangement and leaves every stored choice in place.
+// patchTemplate selects or swaps an arrangement under the same revision check.
 func patchTemplate(current Record, row settingshape.Preserving[storedLayout], recommendation assistantwire.UIPlacementRecommendation, request assistantwire.UIPlacementPatch, op assistantwire.UIPlacementOp, next assistantwire.UIPlacementRevision) (Record, error) {
 	reject := func(code assistantwire.UIPlacementRejectCode, reread bool) (Record, error) {
 		return Record{Rejection: &assistantwire.UIPlacementRejection{Code: code, Reread: reread}}, nil
@@ -243,13 +339,25 @@ func patchTemplate(current Record, row settingshape.Preserving[storedLayout], re
 	switch {
 	case request.Owner != stored.Owner.Value():
 		return reject(assistantwire.UIPlacementRejectCodeOwnerMismatch, false)
-	case request.Owner.Kind != assistantwire.UIPlacementOwnerKindHubPublic, request.PresetID != "", !op.Template.Valid():
+	case request.Owner.Kind != assistantwire.UIPlacementOwnerKindHubPublic, request.PresetID != "":
+		return reject(assistantwire.UIPlacementRejectCodeInvalidOperation, false)
+	case op.Op == assistantwire.UIPlacementOpSwitchTemplate && !op.Template.Valid(),
+		op.Op == assistantwire.UIPlacementOpSwapCustom && (op.Template != "" || op.Target != nil || len(op.Confirmed) > 0):
 		return reject(assistantwire.UIPlacementRejectCodeInvalidOperation, false)
 	case request.Revision != stored.Revision, op.Revision != stored.Revision:
 		return reject(assistantwire.UIPlacementRejectCodeRevisionConflict, true)
 	}
-	stored.WebTemplate = op.Template
-	if op.Template == assistantwire.UIPlacementTemplateCustom {
+	switch {
+	case op.Op == assistantwire.UIPlacementOpSwapCustom:
+		if stored.PreviousWebCustom == nil {
+			return reject(assistantwire.UIPlacementRejectCodeInvalidOperation, false)
+		}
+		previous := stored.PreviousWebCustom
+		stored.PreviousWebCustom = stored.webCustom()
+		stored.Baseline = restoreWeb(stored.Baseline, previous.Baseline)
+		stored.Overrides = restoreWeb(stored.Overrides, previous.Overrides)
+		stored.WebTemplate = ""
+	case op.Template == assistantwire.UIPlacementTemplateCustom:
 		state, err := ReadTemplates(current, recommendation, false)
 		if err != nil {
 			return Record{}, err
@@ -258,6 +366,8 @@ func patchTemplate(current Record, row settingshape.Preserving[storedLayout], re
 			return reject(assistantwire.UIPlacementRejectCodeInvalidOperation, false)
 		}
 		stored.WebTemplate = ""
+	default:
+		stored.WebTemplate = op.Template
 	}
 	stored.Revision = next
 	stored.ProtectedUndo = nil

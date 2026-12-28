@@ -46,7 +46,7 @@
             attempt = prepared.attempt;
           }
           const result = await request({ type: "persona.submitComment", attempt, retry });
-          if (result?.ok || result && !retry && !result.preserveOpId) attempt = null;
+          if (result?.ok || (result && (result.preserveOpId === false || (!retry && !result.preserveOpId)))) attempt = null;
           return result || { ok: false, error: text("errorSendUncertain") };
         } finally { sending = false; }
       },
@@ -254,15 +254,24 @@
     notice = "";
     render();
     const submitter = sendBatch;
-    const result = await submitter.send(() => ({
-      title: document.title, url: location.href, batch: items.map((item) => item.data),
-      images: items.flatMap((item) => item.image?.() || []).slice(0, 4),
-    }), destination);
+    let result = null;
+    try {
+      result = await submitter.send(() => ({
+        title: document.title, url: location.href, batch: items.map((item) => item.data),
+        images: items.flatMap((item) => item.image?.() || []).slice(0, 4),
+      }), destination);
+    } catch {
+      result = null;
+    }
     if (version !== revision) return;
     busy = false;
     if (result?.ok) {
       model.reset();
-      globalThis.__personaAnnotationSent();
+      try {
+        globalThis.__personaAnnotationSent?.();
+      } catch {
+        // Post-send notification failure must not prevent hiding the cleared bar.
+      }
     } else notice = result?.error || text("errorSendUncertain");
     render();
   }

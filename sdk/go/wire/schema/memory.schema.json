@@ -64,6 +64,8 @@
         "layer": {"type": "string", "enum": ["interaction_rule", "domain_principle", "stance", "portrait", "fact"]},
         "domain": {"type": "string", "enum": ["work", "life", "health", "general"]},
         "source_ref": {"type": "string"},
+        "source_refs": {"type": "array", "maxItems": 32, "items": {"type": "string"}},
+        "observation": {"type": "boolean"},
         "updated_at": {"type": "string", "description": "RFC 3339 timestamp.", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T"},
         "speaker_verified": {"type": "boolean", "x-go-pointer": true},
         "topic": {"type": "string"},
@@ -108,7 +110,7 @@
       "required": ["mode"]
     },
     "MemoryWho": {
-      "description": "The who dimension of applicability: which kind of actor the entry is for. executors lists the roles the entry explicitly names when mode is limited: main (the owner's main conversation), leader (a direction or supervisor conversation), worker (an agent dispatched on a task), background (background processing). With the opt-in applicability assembly switch on, the hub maps the receiving conversation and dispatch path to these roles and applies a limited list; unknown roles fail open. Off or absent, the block never filters.",
+      "description": "The who dimension of applicability: which kind of actor the entry is for. executors lists the roles the entry explicitly names when mode is limited: main (the owner's main conversation), leader (a direction or supervisor conversation), worker (an agent dispatched on a task), background (background processing). With the opt-in applicability assembly switch on, the hub maps the receiving conversation and dispatch path to these roles and applies a limited list; when the list names roles, an empty or unknown receiving role fails closed, while an empty list still fails open. Off or absent, the block never filters.",
       "type": "object",
       "properties": {
         "mode": {"$ref": "#/$defs/MemoryApplicabilityMode"},
@@ -217,6 +219,7 @@
         "domain": {"$ref": "#/$defs/MemoryBriefDomain"},
         "space": {"type": "string", "maxLength": 128},
         "is_owner_private_space": {"type": "boolean"},
+        "caller_scene": {"$ref": "#/$defs/MemoryCallerScene", "description": "The authoritative platform caller scene controlling access to life and health memories."},
         "projects": {"type": "array", "maxItems": 8, "items": {"type": "string"}},
         "current_fork": {"type": "string", "minLength": 4, "description": "The current question or fork, not an entire conversation transcript."},
         "tension_poles": {"type": "array", "maxItems": 2, "items": {"type": "string"}},

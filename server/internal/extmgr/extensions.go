@@ -32,8 +32,9 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
-	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
+	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/githubwire"
@@ -107,7 +108,7 @@ type ExtensionView struct {
 	Upgrade           *ExtensionUpgrade     `json:"upgrade,omitempty"`
 	UpgradeNote       *ExtensionUpgradeNote `json:"upgrade_note,omitempty"`
 	// MarketHandoff, on a built-in, is where it stands on its way to the official market: the state of its newer version
-	// (Upgrade.State), or why there is none (handoffDisabled and the other reasons in extension_autohandoff_rules.go).
+	// (Upgrade.State), or why there is none (package autohandoff).
 	MarketHandoff string `json:"market_handoff,omitempty"`
 	// Nodes: its program on each computer it is switched on for (extension_nodes.go), for a plugin with one.
 	Nodes []ExtensionNodeView `json:"nodes,omitempty"`
@@ -168,17 +169,17 @@ var extensionIDPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 // hubExtension is one plugin as the hub runs it now.
 type hubExtension struct {
-	recordUpdatedAt        time.Time
-	settingsEpoch          *uint64
-	contributionsMu        sync.Mutex
-	contributions          map[string][]extension.ExportedContribution
-	invalid                invalidations
-	modelChannel           modelChannelDebouncer
-	memChangedWarned       atomic.Bool
-	legacyMemoryGeneration atomic.Pointer[uint64]
-	webBundleActions       checkLimiter
-	webBundleQueries       checkLimiter
-	reviewTickets          sync.Map
+	recordUpdatedAt  time.Time
+	started          *extension.Extension // as it was when proc was started
+	settingsEpoch    *uint64
+	contributionsMu  sync.Mutex
+	contributions    map[string][]extension.ExportedContribution
+	invalid          invalidations
+	modelChannel     modelChannelDebouncer
+	memorySignals    memoryhost.Signals
+	webBundleActions checkLimiter
+	webBundleQueries checkLimiter
+	reviewTickets    sync.Map
 
 	id     string
 	kind   string
@@ -187,11 +188,8 @@ type hubExtension struct {
 	client *http.Client
 	// proxyTransport is proxy's: closeIdle closes its idle connections.
 	proxyTransport *http.Transport
-
-	// recordingCaptureToken is the current run's shared credential injected only into trusted declared recording API
-	// requests after the caller's Authorization header has been removed. Generic page traffic never receives it.
-	recordingCaptureToken atomic.Pointer[string]
-	recordingRunID        atomic.Pointer[string]
+	// seams is the module-owned runtime the proxy uses for per-run credentials.
+	seams RuntimeSeams
 
 	pending bool         // made before the plugins start (newExtensions): startExtensions runs it
 	proc    *host.Proc   // nil while it does not run (disabled, needs setup, incompatible, nothing to run)
@@ -244,8 +242,19 @@ func (p *hubExtension) stopGeneration(gen uint64) bool {
 		}
 	}
 	p.closeIdle()
-	p.recordingCaptureToken.Store(nil)
-	p.recordingRunID.Store(nil)
+	// Revocation follows the stop mode:
+	//   - gen != 0 is a compare-and-stop (writer trial/package drain). The
+	//     package gate proves this proc is still the current run, so revoke only
+	//     that generation. Generations restart at 1 for every host.Proc and
+	//     cannot distinguish two hubExtension instances, so this branch must
+	//     not be used for an unconditional stop.
+	//   - gen == 0 is an unconditional stop: backup data copy, hub shutdown
+	//     (serve.stopExtensions), bots/imessage handoff and reconcile's old
+	//     process. Clear every grant and credential for the id, including an
+	//     unbound or restarted run; applyRuntime also revokes around old.stop.
+	if p.seams != nil {
+		p.seams.RevokeRun(p.id, gen)
+	}
 	return true
 }
 
@@ -306,7 +315,7 @@ type extensions struct {
 	// messaging coalesces the messaging sources' changes before they reach the apps (extension_messaging.go).
 	messaging messagingChanges
 	// memory tracks per-source memory.changed invalidations and targeted single-source refreshes (memory_sources.go).
-	memory memorySourcesTracker
+	memory memoryhost.Tracker
 	// dropLogs folds repeated contribution-mismatch drop lines per (extension, gate, target)
 	// (drop_log_ratelimit.go); it only aggregates log output, the drop gates themselves are unchanged.
 	dropLogs dropLogLimiter
@@ -429,6 +438,9 @@ func newExtensionsWith(dir string, cfgs []ExtensionConfig, logf func(string, ...
 		}
 		// Known before it runs: its socket (the model settings ask a voice plugin for its models through it).
 		hp := &hubExtension{id: c.ID, kind: kind, socket: socket, status: host.StateStarting, pending: true, stats: ps.stats.of(c.ID)}
+		if ps.h != nil {
+			hp.seams = ps.h.opts.Runtime
+		}
 		if c.Disabled {
 			hp.status = extensionDisabled
 		}
@@ -662,7 +674,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	if s, ok := h.store.(extension.Store); ok {
 		store = s
 	}
-	reg := extension.NewRegistry(ps.root, store, hubSealer{h}, h.build.Number)
+	reg := extension.NewRegistry(ps.root, store, hubSealer{h}, h.build.Number, extension.WithInitialInstallEnabled(extension.InstallEnabled(h.store, db.ModulesSettingKey, h.isModuleAlias, modapi.WithImpliedOff)))
 	for _, p := range ps.reg.List() { // hub.json's
 		_ = reg.AddHubJSON(p.Manifest, p.Legacy, p.Record.Enabled)
 	}
@@ -672,6 +684,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	reg.CanEnable = h.canEnableExtension // the inbox's rules (extension_inbox.go)
 	reg.PlanCandidates = h.extensionPlanCandidates
 	reg.PlanGuard = h.guardExtensionPlan
+	reg.HeldInstall = h.heldInstallRefusal
 	reg.VerifyContribution = h.verifyContribution
 	// A direct usage source's key goes with its HTTPS address (extension_usage_query.go). The voice extension's keys
 	// do not: they stay when its addresses change (#28946).
@@ -742,6 +755,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	h.addStandardBuiltins(reg)
 	reg.Bootstraps = h.opts.BuiltinBootstraps
 	loadErr := reg.Load(ctx)
+	h.tellRecordingPackaged(reg) // before anything asks whether recording is present
 	ps.loadFailed.Store(loadErr != nil)
 	if loadErr != nil {
 		h.logf("plugins: %v", loadErr)
@@ -754,7 +768,11 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	h.fixMachineSettings(ctx, reg) // machine names typed into settings become ids (extension_machines.go)
 	ps.mu.Lock()
 	ps.reg = reg
+	sandboxmedia.SweepAll(reg)
 	ps.mu.Unlock()
+	if h.cfg != nil && h.cfg.ExtensionMemoryEngines != nil {
+		ps.memory.ReplaceEngines(h.cfg.ExtensionMemoryEngines)
+	}
 	h.reconcileClaimedModuleEvidenceAfterLoad(ctx)
 	// Adopt the host and proxy before either program can ask for a credential.
 	h.migrateGitHubConfig(ctx)
@@ -901,15 +919,15 @@ func (ps *extensions) changed(c extension.Change) {
 	if ps.h != nil {
 		ps.h.scheduleRegistryChanged(ps.runtimeContext(nil), c)
 	}
+	ps.memoryHost().ConfigChanged(c)
 	if ps.h != nil {
-		ps.h.guestDM.CancelWorkspace(c.ID)
+		changedIDs := []string{c.ID}
 		if c.Old != nil && c.Old.Record.ID != c.ID {
-			ps.h.guestDM.CancelWorkspace(c.Old.Record.ID)
+			changedIDs = append(changedIDs, c.Old.Record.ID)
 		}
-		if c.ID == guestdm.Channel || c.ID == guestdm.WorkspaceProviderID ||
-			(c.Old != nil && (c.Old.Record.ID == guestdm.Channel || c.Old.Record.ID == guestdm.WorkspaceProviderID)) {
-			// Off the registry change path: the assistant rechecks revisions and stops native guest processes.
-			go ps.h.notifyLarkxWorkspaceRevoked()
+		ps.h.voiceModels.Invalidate(changedIDs...)
+		if ps.h.guestDM.CancelWorkspace(changedIDs...) {
+			go guestHost{h: ps.h}.NotifyWorkspaceRevoked(context.Background())
 		}
 		prune := c.Old != nil && c.Old.Full != nil && len(c.Old.Full.WebBundleItems()) != 0
 		if c.Kind == "enabled" && !prune {
@@ -922,7 +940,6 @@ func (ps *extensions) changed(c extension.Change) {
 		}
 		ps.h.webBundleInstallationChanged(ctx, c.ID, prune)
 	}
-	ps.memorySourcesConfigChanged(c)                                       // the memory sources are read again at the next assembly (memory_sources.go)
 	ps.startLeaseReadinessRefresh(ps.runtimeContext(context.Background())) // read the readiness again off the lease round's path
 	if ps.h != nil && ps.h.opts.TranscriptionChanged != nil {
 		defer ps.h.opts.TranscriptionChanged()
@@ -951,6 +968,9 @@ func (ps *extensions) changed(c extension.Change) {
 	var rollbackFrom *extension.Extension
 	if c.Kind == "rolled_back" && c.Old != nil {
 		rollbackFrom = c.Old
+	}
+	if c.Old == nil { // a change of settings; the others hold the package lock, and an upgrade drained the old program
+		ps.finishBeforeRestart(ctx, c.ID, nil)
 	}
 	p, hp := ps.reconcileRuntime(ctx, c.ID, rollbackFrom, nil)
 	if ps.h != nil && (hasUIPlaces(c.Old) || hasUIPlaces(p)) {
@@ -1101,10 +1121,15 @@ const (
 	watchSuperseded            // a newer upgrade or operator action owns the slot
 )
 
-// watchUpgrade rolls an upgraded plugin back when it does not come up (only one that runs by itself or for a
-// connector that is on: a plugin started by calls is not started for this, unless it declares upgrade.health_check),
-// or when its upgrade.health check fails, and says how it ended. The snapshot of its data taken before an automatic
-// upgrade goes back with the old version (extension_upgrade_backup.go).
+// upgradeWatchHolds starts a health-less call-started program once for the watch.
+func upgradeWatchHolds(onCall, checks bool) bool { return onCall && !checks }
+
+// upgradeWatchReady admits Running, or Stopped for a call-started program whose health check starts it.
+func upgradeWatchReady(state string, onCall, checks bool) bool {
+	return state == host.StateRunning || state == host.StateStopped && onCall && checks
+}
+
+// watchUpgrade confirms or rolls back an upgrade; it holds a health-less on-call program once and probes health checks.
 func (ps *extensions) watchUpgrade(ctx context.Context, p *extension.Extension, hp *hubExtension, backup *pendingBackup, auto bool) (int, string) {
 	if p == nil || hp == nil {
 		return watchSuperseded, ""
@@ -1113,11 +1138,8 @@ func (ps *extensions) watchUpgrade(ctx context.Context, p *extension.Extension, 
 		return watchSuperseded, ""
 	}
 	if hp.proc == nil {
-		// No process is not itself a failure: a declarations-only extension is
-		// already live, and a switched-off or setup-pending extension is
-		// intentionally not running. Only a real instance-creation failure
-		// (hp.status carries the error) must roll back instead of being
-		// reported as a successful upgrade.
+		// No process is not a failure: declarations-only is live, off and setup-pending stay stopped. Only a real
+		// instance-creation failure (hp.status) rolls the unattended path back; manual handoff keeps the row.
 		switch hp.status {
 		case host.StateRunning:
 			if p.Manifest != nil && p.Manifest.Runtime == nil {
@@ -1146,6 +1168,10 @@ func (ps *extensions) watchUpgrade(ctx context.Context, p *extension.Extension, 
 	wctx, cancel := context.WithTimeout(ctx, host.ReadyWithin+5*time.Second)
 	defer cancel()
 	onCall := hp.proc.Spec().OnCall
+	if upgradeWatchHolds(onCall, checks) {
+		// Released on return; with no other holder the process stops again.
+		defer hp.proc.Hold()()
+	}
 	for wctx.Err() == nil {
 		if ps.runtimeAt(id) != hp || !sameExtensionRevision(ps.reg.SnapshotExact(id), p) {
 			return watchSuperseded, ""
@@ -1153,14 +1179,7 @@ func (ps *extensions) watchUpgrade(ctx context.Context, p *extension.Extension, 
 		ch := hp.proc.Changes()
 		state, why := hp.proc.Status()
 		switch {
-		case state == host.StateRunning, state == host.StateStopped && onCall:
-			// A call-started (on-call) process rests in StateStopped until a call
-			// holds it; the committed upgrade is already installed and no process
-			// error occurred, so that quiet stop is the legitimate confirmed state.
-			// Without upgrade.health_check there is nothing to probe, so confirm
-			// immediately. A declared health check still has to pass below. A
-			// startup-type process (onCall=false) in StateStopped does not match
-			// here and keeps waiting for the honest timeout verdict.
+		case upgradeWatchReady(state, onCall, checks):
 			if !checks {
 				return watchConfirmed, ""
 			}
@@ -1224,6 +1243,7 @@ func (ps *extensions) apply(ctx context.Context, id string) { ps.applyOver(ctx, 
 // still id's runtime, or it would stop the one that a restart, a setting or an upgrade started meanwhile.
 func (ps *extensions) applyOver(ctx context.Context, id string, old *hubExtension) (*extension.Extension, *hubExtension) {
 	restart := id == imessageExtensionID && ps.h != nil && ps.h.imessageProvider.Load() != nil
+	ps.finishBeforeRestart(ctx, id, old)
 	p, hp := ps.reconcileRuntime(ctx, id, nil, old)
 	// Role and connector restarts have no registry change to resync the Mac.
 	if !restart {
@@ -1250,7 +1270,7 @@ func (ps *extensions) reconcileRuntime(ctx context.Context, id string, rollbackF
 		defer h.imessageSettingsMu.unlock()
 		if err := h.retireIMessage(ps.runtimeContext(ctx)); err != nil {
 			ps.logf("imessage: retiring reader: %v", err)
-			return nil, nil
+			return nil, nil // its program stays: it must not declare writer_drain (procdrain.BeforeRestart)
 		}
 		defer h.applyIMessageLocked()
 	}
@@ -1304,6 +1324,7 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	ps.mu.Unlock()
 	why := tokenStopReason(ps.reg.SnapshotExact(id))
 	if ps.h != nil {
+		ps.h.voiceModels.Invalidate(id)
 		ps.h.widgetsDropExtension(id)
 		// Wake after the replacement is published, so a catalog refresh sees the new contributions.
 		defer ps.h.widgetsWake(id, nil, true)
@@ -1312,9 +1333,9 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 		// Switched off, upgraded (maybe to fewer scopes), uninstalled or reconfigured: its token goes now, and a new
 		// one comes with its next start.
 		ps.h.extTokens.revoke(id, why)
-		ps.h.revokeTranscriptionBridge(id)
-		ps.h.revokeAudioBridge(id)
-		ps.h.revokeSessionBridge(id)
+		if ps.h.opts.Runtime != nil {
+			ps.h.opts.Runtime.RevokeRun(id, 0)
+		}
 	}
 	ps.forgetEgress(id) // the same for its proxy credential (extension_sandbox.go)
 	if ps.h != nil {
@@ -1332,14 +1353,17 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	if ps.h != nil {
 		// Stop waits for the old start/initialize callbacks too: a token minted during shutdown must not survive.
 		ps.h.extTokens.revoke(id, why)
-		ps.h.revokeTranscriptionBridge(id)
-		ps.h.revokeAudioBridge(id)
-		ps.h.revokeSessionBridge(id)
+		if ps.h.opts.Runtime != nil {
+			ps.h.opts.Runtime.RevokeRun(id, 0)
+		}
 	}
 	if restore != nil {
 		// The restore runs before the old program is constructed or started;
 		// its failure is recorded for watchUpgrade's honest verdict.
 		_ = ps.restoreUpgradeBackup(id, *restore)
+	}
+	if ps.h != nil && id == recordingExtensionID { // the old program has stopped; the slot may have changed
+		ps.h.tellRecordingPackaged(ps.reg)
 	}
 	p, epoch := ps.reg.SnapshotExactWithSettingsEpoch(id)
 	if (id == githubwire.ID || id == mailID) && ps.reg.ModuleHeld(id) {
@@ -1356,7 +1380,10 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	// transports but does not cut recording traffic over to the candidate. Other extensions keep their stored state.
 	candidateSelected := ps.h != nil && ps.h.recordingCandidateSelected()
 	p.Record.Enabled = recordingRuntimeEnabledFor(id, p.Record.Enabled, candidateSelected)
-	hp := &hubExtension{id: id, kind: p.Manifest.Kind(), stats: ps.stats.of(id), recordUpdatedAt: p.Record.UpdatedAt, settingsEpoch: &epoch}
+	hp := &hubExtension{id: id, kind: p.Manifest.Kind(), stats: ps.stats.of(id), recordUpdatedAt: p.Record.UpdatedAt, started: p, settingsEpoch: &epoch}
+	if ps.h != nil {
+		hp.seams = ps.h.opts.Runtime
+	}
 	hp.webBundleActions.most = 8
 	hp.webBundleActions.window = webBundleActionWindow
 	hp.webBundleQueries.most = 32
@@ -1411,13 +1438,9 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 		// environment and revoked when the run exits or is replaced. No-op for every other extension and until the
 		// bridge is started.
 		if ps.h != nil {
-			ps.h.bindTranscriptionBridge(id, &spec)
-			// Wave C2b: the same per-run grant pattern for the in-place audio range binary stream.
-			ps.h.bindAudioBridge(id, &spec)
-			// Wave C4a-1: meeting-session commands and reads reach the one resident Core book.
-			ps.h.bindSessionBridge(id, &spec)
-			// The declared recording API authenticates itself to the child with this run-scoped capture token.
-			ps.h.bindRecordingCaptureToken(hp, id, &spec)
+			if ps.h.opts.Runtime != nil {
+				ps.h.opts.Runtime.BindRun(id, &spec)
+			}
 		}
 		if ps.h != nil {
 			name := func(l i18n.Lang) string { return p.L10n.Name(l, p.Full.Name) }
@@ -1477,6 +1500,9 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	ps.mu.Lock()
 	ps.byID[id] = hp
 	ps.mu.Unlock()
+	if ps.h != nil {
+		ps.h.voiceModels.Invalidate(id)
+	}
 	if hp.sandboxRetry != nil {
 		go ps.retrySandboxed(ctx, id, hp)
 	}
@@ -1537,11 +1563,13 @@ func (hp *hubExtension) setProxy(id string) {
 			if id == recordingExtensionID && trustedRecordingProxyRequest(r.In) {
 				if run, ok := recordingProxyRunFrom(r.In); ok {
 					r.Out.Header.Set("Authorization", "Bearer "+run.token)
-				} else if hp.recordingRunID.Load() == nil {
-					// Older embedder/tests without C5d run binding retain the direct per-process credential. A C5d run
-					// admitted without its pinned context gets no credential rather than the newest token.
-					if token := hp.recordingCaptureToken.Load(); token != nil && *token != "" {
-						r.Out.Header.Set("Authorization", "Bearer "+*token)
+				} else if hp.seams != nil {
+					generation := uint64(0)
+					if hp.proc != nil {
+						generation = hp.proc.Generation()
+					}
+					if _, token, ok := hp.seams.RunCredential(id, generation); ok {
+						r.Out.Header.Set("Authorization", "Bearer "+token)
 					}
 				}
 			}
@@ -1698,8 +1726,11 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 				if prevUp != nil {
 					prevUp()
 				}
-				ps.memorySourceUp(hp, p)
+				ps.memoryHost().SourceUp(hp, p)
 			}
+		}
+		if hp.kind == "voice" {
+			s.OnUp = ps.h.voiceModels.ChainOnUp(s.OnUp, id)
 		}
 		s.Observe = &runtimeObserver{Observer: s.Observe, release: s.Release, onRun: onRun}
 	}
@@ -2109,7 +2140,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			return
 		}
 		if event == extwire.EventMemoryChanged {
-			ps.memoryChanged(hp, p, params)
+			ps.memoryHost().Changed(hp, p, params)
 			return
 		}
 		if event == "jobs.changed" && ps.h != nil {
@@ -2227,7 +2258,7 @@ func extensionSource(connectorID string) string {
 // connectorManifest is a contribution to connectors as the connector registry declares it.
 func connectorManifest(c extension.ConnectorItem) connector.Manifest {
 	m := serve.Manifest{ID: c.ID, Name: c.Name, Capabilities: slices.Clone(c.Capabilities), Hosts: c.Hosts, AgentTools: c.AgentTools,
-		Unlisted: c.Unlisted, ConfirmAlways: c.ConfirmAlways, WritePolicies: c.WritePolicies,
+		Unlisted: c.Unlisted, ConfirmAlways: c.ConfirmAlways, LocalFileArgs: c.LocalFileArgs, WritePolicies: c.WritePolicies,
 		VisibleWrites: c.VisibleWrites, HandlePrefixes: c.HandlePrefixes, Autolinks: c.Autolinks,
 		PollSeconds: c.PollSeconds, Kinds: c.Kinds, ArchiveSources: c.ArchiveSources,
 		HistoryPageLimit: c.HistoryPageLimit, MetaDescription: c.MetaDescription, CLI: c.CLI}.Of()

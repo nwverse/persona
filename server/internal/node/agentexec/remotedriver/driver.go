@@ -19,8 +19,9 @@ import (
 const (
 	methodStart      = "session.start"
 	methodSend       = "session.send"
+	methodSendUnseen = proto.MethodSessionSendUnseen
 	methodInterrupt  = "session.interrupt"
-	methodStop       = "session.close"
+	methodClose      = "session.close"
 	methodInvoke     = "driver.invoke"
 	methodUsage      = "driver.usage"
 	methodCheckpoint = "driver.checkpoint"
@@ -71,7 +72,7 @@ var (
 	_ agentexec.Starter      = (*Driver)(nil)
 	_ agentexec.Sender       = (*Driver)(nil)
 	_ agentexec.Interrupter  = (*Driver)(nil)
-	_ agentexec.Stopper      = (*Driver)(nil)
+	_ agentexec.Closer       = (*Driver)(nil)
 	_ agentexec.ModelInvoker = (*Driver)(nil)
 	_ agentexec.Discoverer   = (*Driver)(nil)
 	_ agentexec.UsageReader  = (*Driver)(nil)
@@ -115,30 +116,6 @@ func (d *Driver) Start(ctx context.Context, plan agentexec.LaunchPlan, p agentex
 	return bindingFromSession(out.Session, plan), nil
 }
 
-// Send implements agentexec.Sender.
-func (d *Driver) Send(ctx context.Context, b agentexec.Binding, delivery agentexec.Delivery) (proto.MessageSendStatus, error) {
-	var out sendResultWire
-	wire := sendWire{
-		SessionID:   string(b.SessionID),
-		Text:        delivery.Text,
-		Images:      delivery.Images,
-		ClientMsgID: string(delivery.ClientMsgID),
-	}
-	if err := d.call(ctx, CapSend, methodSend, wire, &out); err != nil {
-		return "", err
-	}
-	// A missing ok is a successful answer (older/simpler runtimes reply
-	// {queued:true} or another ok-less success object); only an explicit
-	// ok:false rejects the send.
-	if out.OK != nil && !*out.OK {
-		return proto.MessageSendFailed, newCallError(methodSend, fmt.Errorf("runtime rejected session.send"))
-	}
-	if out.Queued {
-		return proto.MessageSendProcessing, nil
-	}
-	return proto.MessageSendDelivered, nil
-}
-
 // Interrupt implements agentexec.Interrupter. Unlike the other calls it neither
 // checks the capability nor classifies the error: the node's callers each decide
 // what an undeclared interrupt means to them, and the manager reads the
@@ -150,11 +127,6 @@ func (d *Driver) Interrupt(ctx context.Context, b agentexec.Binding, req agentex
 		return 0, err
 	}
 	return interruptOutcome(answer), nil
-}
-
-// Stop implements agentexec.Stopper.
-func (d *Driver) Stop(ctx context.Context, b agentexec.Binding) error {
-	return d.call(ctx, CapStop, methodStop, sessionIDWire{SessionID: string(b.SessionID)}, &struct{}{})
 }
 
 // Invoke implements agentexec.ModelInvoker. The node-side ModelRunHost stays

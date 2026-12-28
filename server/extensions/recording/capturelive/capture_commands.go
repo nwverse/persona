@@ -38,7 +38,9 @@ type cardDocWriter interface {
 type liveLogDocWriter interface {
 	ReadLiveDoc(ctx context.Context, id string) (docwriter.Live, error)
 	UpdateLive(ctx context.Context, id string, fn func(*docwriter.Live) (bool, error)) (docwriter.Live, error)
-	AppendHubLive(ctx context.Context, id string, sg docwriter.LiveSegment, exact bool) (l docwriter.Live, at int, back bool, err error)
+	AppendHubLive(ctx context.Context, id string, sg docwriter.LiveSegment, exact bool, isBack func() bool, assumed ...docwriter.SpokenSpan) (l docwriter.Live, at int, back bool, err error)
+	FallbackTo(ctx context.Context, id string) (to float64, on bool, err error)
+	RoleAt(ctx context.Context, id string, at float64) (string, error)
 	SetLiveProblem(ctx context.Context, id, code string) error
 	StartLiveFallback(ctx context.Context, id string) (on bool, err error)
 	FillLiveFromDevice(ctx context.Context, id string) (l docwriter.Live, added int, err error)
@@ -186,6 +188,26 @@ func (s *Service) handleAttendance(w http.ResponseWriter, r *http.Request, id st
 	st.updatedAt = now
 	s.recMu.Unlock()
 	writeJSON(w, http.StatusOK, okResponse{OK: true})
+}
+
+// TellAttendance tells the meeting bot in recording id the role chosen elsewhere: its uploads say its own from then on.
+func (s *Service) TellAttendance(id, attendance string) {
+	s.recMu.Lock()
+	if st := s.recs[id]; st != nil {
+		st.attendance = attendance
+	}
+	s.recMu.Unlock()
+	s.feedMu.Lock()
+	var feeds []*feedConn
+	for f := range s.feeds {
+		if f.id == id {
+			feeds = append(feeds, f)
+		}
+	}
+	s.feedMu.Unlock()
+	for _, f := range feeds {
+		_ = f.writeJSONFrame(feedEvent{Type: "attendance", Attendance: attendance})
+	}
 }
 
 // handlePageToken implements PUT .../page-token.
