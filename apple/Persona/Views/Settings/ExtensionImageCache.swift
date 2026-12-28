@@ -1,5 +1,6 @@
 import Foundation
 import ImageIO
+import PersonaWire
 
 /// Public extension artwork never shares the hub's authenticated transport.
 /// Decoded thumbnails are bounded and requests for the same URL/pixel size are coalesced.
@@ -90,6 +91,11 @@ import ImageIO
             var clean = URLRequest(url: request.url!)
             clean.httpShouldHandleCookies = false
             completionHandler(clean)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+            HubRedirects.finished?(task, metrics)
+            HubRedirects.measured?(task, metrics)
         }
     }
 }

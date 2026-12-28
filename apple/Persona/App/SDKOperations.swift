@@ -20,7 +20,11 @@ nonisolated enum SDKOperations {
 
     /// Each name-like field's values; anything else is `other`.
     static let values: [String: Set<String>] = [
-        "page": ["assistant", "agents", "inbox", "settings", "messages", "other"],
+        "page": ["assistant", "agents", "inbox", "settings", "messages", "overview", "todos", "recording", "machines",
+                 "health", "feishu", "workspace", "extensions", "voice", "weekly_review", "knowledge", "vnc", "terminal",
+                 "chats", "chat", "other"],
+        "cache_source": ["pending", "disk", "other"],
+        "render_kind": ["inline_math", "display_math", "mermaid", "other"],
         "input": ["tap", "link", "restore", "other"],
         "kind": ["assistant", "agent", "other"],
         "menu": ["none", "slash", "mention", "other"],
@@ -30,7 +34,7 @@ nonisolated enum SDKOperations {
         "land": ["sessions", "todos", "inbox", "assistant_feed", "task_plan", "interaction", "hello", "counts", "items", "live",
                  "machines", "other"],
         "conv_bucket": buckets(conversationEdges), "lines_bucket": buckets(lineEdges), "rows_bucket": buckets(rowEdges),
-        "len_bucket": buckets(lengthEdges),
+        "len_bucket": buckets(lengthEdges), "chunks_bucket": buckets(rowEdges),
     ]
 
     /// The keys each operation may carry; numbers and flags take any finite value, the others one of `values`.
@@ -44,6 +48,9 @@ nonisolated enum SDKOperations {
         "push.land": Set(["source", "land", "kinds", "rows_bucket", "main_ms", "render_ms", "page", "bar", "in_op"]).union(storeFlags),
         "metrickit.daily": ["scroll_hitch_ms_per_s", "hangs", "hang_ms", "hangs_over_1s", "launch_ms_p50", "launch_ms_max",
                             "resume_ms_p50", "days"],
+        "cache.load": ["cache_source", "duration_ms", "bytes", "lines_bucket", "page"],
+        "recording.write": ["duration_ms", "bytes", "chunks_bucket", "ok"],
+        "markdown.render": ["render_kind", "duration_ms", "cold_load", "len_bucket", "ok", "page"],
     ]
 
     static let frameKeys: Set<String> = ["frames", "frame_p50", "frame_p95", "frame_max", "dropped"]
@@ -52,6 +59,87 @@ nonisolated enum SDKOperations {
     static let storeFlags: Set<String> = ["changed.sessions", "changed.todos", "changed.views", "changed.feed",
                                           "changed.interactions", "changed.inbox", "changed.counts"]
     static var landKinds: [String] { values["land"].map { Array($0).sorted() } ?? [] }
+
+    /// Maps a screen name (`DevMode.current` or route identifier) to the closed `page` allowlist.
+    static func normalizedPage(_ name: String) -> String {
+        switch name {
+        case "assistant", "assistant-chat": return "assistant"
+        case "recordings": return "recording"
+        case "weekly-review": return "weekly_review"
+        case "screen": return "vnc"
+        default: return closed("page", name) ?? "other"
+        }
+    }
+
+    /// A MetricKit histogram bucket (bounds in milliseconds, sample count).
+    struct MetricBucket: Sendable, Equatable {
+        var low: Double
+        var high: Double
+        var count: Int
+    }
+
+    /// Minimum window (seconds) a `metrickit.daily` payload must cover; zero-duration payloads (`days=0`, `dur_ms=0`)
+    /// are empty deliveries and skipped.
+    static let dailyMinDuration: TimeInterval = 60
+
+    /// Sanitizes MetricKit daily metrics and drops invalid empty payloads (zero/sub-minute duration or zero signal).
+    static func dailyMetrics(
+        begin: Date,
+        end: Date,
+        scrollHitchMSPerS: Double? = nil,
+        hangBuckets: [MetricBucket]? = nil,
+        launchBuckets: [MetricBucket]? = nil,
+        resumeBuckets: [MetricBucket]? = nil
+    ) -> [String: Any]? {
+        let duration = end.timeIntervalSince(begin)
+        guard duration.isFinite, duration >= dailyMinDuration else { return nil }
+        var d: [String: Any] = ["days": duration / 86_400]
+        var hasSignal = false
+        if let ratio = scrollHitchMSPerS, ratio.isFinite, ratio >= 0 {
+            d["scroll_hitch_ms_per_s"] = ratio
+            hasSignal = true
+        }
+        if let hangs = hangBuckets {
+            let total = hangs.reduce(0) { $0 + max(0, $1.count) }
+            d["hangs"] = total
+            d["hang_ms"] = hangs.reduce(0.0) { $0 + Double(max(0, $1.count)) * ($1.low + $1.high) / 2 }
+            d["hangs_over_1s"] = hangs.filter { $0.low >= 1000 }.reduce(0) { $0 + max(0, $1.count) }
+            if total > 0 { hasSignal = true }
+        }
+        if let launch = launchBuckets {
+            let sorted = launch.sorted { $0.low < $1.low }
+            if let p50 = bucketMedian(sorted) {
+                d["launch_ms_p50"] = p50
+                hasSignal = true
+            }
+            if let top = sorted.last(where: { $0.count > 0 })?.high {
+                d["launch_ms_max"] = top
+                hasSignal = true
+            }
+        }
+        if let resume = resumeBuckets {
+            let sorted = resume.sorted { $0.low < $1.low }
+            if let p50 = bucketMedian(sorted) {
+                d["resume_ms_p50"] = p50
+                hasSignal = true
+            }
+        }
+        guard hasSignal else { return nil }
+        let clean = sanitized("metrickit.daily", d)
+        guard clean.keys.contains(where: { $0 != "days" }) else { return nil }
+        return clean
+    }
+
+    static func bucketMedian(_ buckets: [MetricBucket]) -> Double? {
+        let total = buckets.reduce(0) { $0 + max(0, $1.count) }
+        guard total > 0 else { return nil }
+        var seen = 0
+        for x in buckets {
+            seen += max(0, x.count)
+            if seen * 2 >= total { return (x.low + x.high) / 2 }
+        }
+        return nil
+    }
 
     /// `value` as one of `key`'s set: itself when listed, else `other` (or nil for a key without `other`).
     static func closed(_ key: String, _ value: String) -> String? {

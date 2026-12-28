@@ -688,6 +688,176 @@ struct SDKTelemetryTests {
         #expect(SDKTelemetry.traceparent(trace: trace.uppercased(), span: span, sampled: true) == nil)
         #expect(SDKTelemetry.traceparent(trace: String(repeating: "0", count: 32), span: span, sampled: true) == nil)
         #expect(SDKTelemetry.traceparent(trace: trace, span: "b7ad", sampled: true) == nil)
+
+        #expect(SDKTelemetry.parseTraceparent("00-\(trace)-\(span)-01") == SDKTelemetry.TraceContext(traceID: trace, spanID: span, sampled: true))
+        #expect(SDKTelemetry.parseTraceparent("00-\(trace)-\(span)-00") == SDKTelemetry.TraceContext(traceID: trace, spanID: span, sampled: false))
+        #expect(SDKTelemetry.parseTraceparent("01-\(trace)-\(span)-01") == nil)
+        #expect(SDKTelemetry.parseTraceparent("00-\(String(repeating: "0", count: 32))-\(span)-01") == nil)
+        #expect(SDKTelemetry.parseTraceparent("not-a-header") == nil)
+
+        let randTrace = SDKTelemetry.randomHex(bytes: 16)
+        let randSpan = SDKTelemetry.randomHex(bytes: 8)
+        #expect(SDKTelemetry.traceparent(trace: randTrace, span: randSpan, sampled: true) != nil)
+    }
+
+    @Test func batchTraceIDSharesWindowRespectsSamplingAndRotates() throws {
+        SDKTelemetry.rotateBatchTrace()
+        defer { SDKTelemetry.rotateBatchTrace() }
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        // Zero sample rate never issues a trace ID.
+        #expect(SDKTelemetry.nextBatchTraceID(now: t0, sampleRate: 0) == nil)
+        // Sampled window reuses the same trace ID within flushAfter & batchMost.
+        let first = try #require(SDKTelemetry.nextBatchTraceID(now: t0, sampleRate: 1.0))
+        let second = try #require(SDKTelemetry.nextBatchTraceID(now: t0 + 1, sampleRate: 1.0))
+        #expect(first == second)
+        // Rotates after flushAfter elapses.
+        let rotated = try #require(SDKTelemetry.nextBatchTraceID(now: t0 + SDKRequests.flushAfter + 1, sampleRate: 1.0))
+        #expect(rotated != first)
+        // Explicit rotateBatchTrace opens a fresh trace ID immediately.
+        SDKTelemetry.rotateBatchTrace()
+        let fresh = try #require(SDKTelemetry.nextBatchTraceID(now: t0 + SDKRequests.flushAfter + 2, sampleRate: 1.0))
+        #expect(fresh != rotated)
+        // Fractional sampling honors the sampler roll.
+        SDKTelemetry.rotateBatchTrace()
+        #expect(SDKTelemetry.nextBatchTraceID(now: t0, sampleRate: 0.2, roll: { 0.5 }) == nil)
+    }
+
+    @Test func applyTraceparentSkipsTelemetryPathsAndPreservesExistingHeader() {
+        let previous = RequestClientMetadata.traceparent
+        defer { RequestClientMetadata.traceparent = previous }
+        let generated = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+        RequestClientMetadata.traceparent = { @Sendable in generated }
+        let metadata = RequestClientMetadata(version: "1.0.0+1")
+
+        var apiReq = URLRequest(url: URL(string: "https://hub.invalid/api/v1/health")!)
+        metadata.apply(to: &apiReq)
+        #expect(apiReq.value(forHTTPHeaderField: RequestClientMetadata.traceparentHeader) == generated)
+
+        var presetReq = URLRequest(url: URL(string: "https://hub.invalid/api/v1/sessions")!)
+        let custom = "00-11111111111111111111111111111111-2222222222222222-01"
+        presetReq.setValue(custom, forHTTPHeaderField: RequestClientMetadata.traceparentHeader)
+        metadata.apply(to: &presetReq)
+        #expect(presetReq.value(forHTTPHeaderField: RequestClientMetadata.traceparentHeader) == custom)
+
+        for skipped in ["/api/v1/telemetry/envelope", "/api/v1/error-reports"] {
+            var req = URLRequest(url: URL(string: "https://hub.invalid\(skipped)")!)
+            metadata.apply(to: &req)
+            #expect(req.value(forHTTPHeaderField: RequestClientMetadata.traceparentHeader) == nil, "\(skipped)")
+        }
+    }
+
+    @Test func healthTimeoutAndZeroStatusAreNeverMarkedOKAndTraceLinksCarryThrough() throws {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+        let healthTimeout = try #require(SDKRequests.request(
+            method: "GET",
+            url: URL(string: "https://h.example/api/v1/health")!,
+            status: nil,
+            error: URLError(.timedOut),
+            metrics: SDKRequests.Metrics(start: t0, end: t0 + 3.0),
+            traceparent: tp
+        ))
+        #expect(healthTimeout.failed)
+        #expect(healthTimeout.outcome == .deadlineExceeded)
+        #expect(healthTimeout.numbers["http.response.status_code"] == 0)
+        #expect(healthTimeout.numbers["http.error_code"] == Double(URLError.timedOut.rawValue))
+        #expect(healthTimeout.traceID == "0af7651916cd43dd8448eb211c80319c")
+        #expect(healthTimeout.spanID == "b7ad6b7169203331")
+
+        // Status 0 without error is never `.ok`.
+        let zeroStatus = try #require(SDKRequests.request(
+            method: "GET",
+            url: URL(string: "https://h.example/api/v1/health")!,
+            status: 0,
+            error: nil,
+            metrics: SDKRequests.Metrics(start: t0, end: t0 + 0.1),
+            traceparent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00"
+        ))
+        #expect(zeroStatus.failed && zeroStatus.outcome == .unknownError)
+        #expect(zeroStatus.traceID == nil && zeroStatus.spanID == nil, "unsampled traceparent is not linked")
+
+        #expect(SDKRequests.outcome(status: 200, error: nil) == .ok)
+        #expect(SDKRequests.outcome(status: 401, error: nil) == .unauthenticated)
+        #expect(SDKRequests.outcome(status: 403, error: nil) == .permissionDenied)
+        #expect(SDKRequests.outcome(status: 404, error: nil) == .notFound)
+        #expect(SDKRequests.outcome(status: 408, error: nil) == .deadlineExceeded)
+        #expect(SDKRequests.outcome(status: 429, error: nil) == .resourceExhausted)
+        #expect(SDKRequests.outcome(status: 503, error: nil) == .unavailable)
+        #expect(SDKRequests.outcome(status: 504, error: nil) == .deadlineExceeded)
+        #expect(SDKRequests.outcome(status: 500, error: nil) == .internalError)
+        #expect(SDKRequests.outcome(status: nil, error: URLError(.cancelled)) == .cancelled)
+        #expect(SDKRequests.outcome(status: nil, error: URLError(.notConnectedToInternet)) == .unavailable)
+
+        let secondSameTrace = try #require(SDKRequests.request(
+            method: "GET",
+            url: URL(string: "https://h.example/api/v1/sessions")!,
+            status: 200,
+            error: nil,
+            metrics: SDKRequests.Metrics(start: t0 + 3.1, end: t0 + 3.2),
+            traceparent: "00-0af7651916cd43dd8448eb211c80319c-1111222233334444-01"
+        ))
+        let groups = SDKRequests.groupedByTrace([healthTimeout, zeroStatus, secondSameTrace])
+        #expect(groups.count == 2)
+        #expect(groups[0].traceID == "0af7651916cd43dd8448eb211c80319c" && groups[0].requests.count == 2)
+        #expect(groups[1].traceID == nil && groups[1].requests.count == 1)
+    }
+
+    @Test func launchSpansDecomposeStartupMilestonesAndPassEnvelopeScrubbing() throws {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let marks = SDKTelemetry.LaunchMarks(
+            appModelInitStart: t0 + 0.10,
+            appModelInitEnd: t0 + 0.35,
+            snapshotRestoreStart: t0 + 0.15,
+            snapshotRestoreEnd: t0 + 0.28,
+            didFinishLaunchingStart: t0 + 0.36,
+            didFinishLaunchingEnd: t0 + 0.50
+        )
+        let spans = SDKTelemetry.launchSpans(processStart: t0, marks: marks, firstFrame: t0 + 0.72)
+        #expect(spans.map(\.op) == ["launch.app_model_init", "launch.snapshot_restore", "launch.did_finish_launching", "launch.first_frame"])
+        #expect(spans[3].start == t0 + 0.50 && spans[3].end == t0 + 0.72)
+
+        // Clamps out-of-range timestamps and handles missing marks gracefully.
+        let fallback = SDKTelemetry.launchSpans(processStart: t0, marks: SDKTelemetry.LaunchMarks(), firstFrame: t0 + 0.4)
+        #expect(fallback.map(\.op) == ["launch.first_frame"])
+        #expect(fallback[0].start == t0 && fallback[0].end == t0 + 0.4)
+
+        // Envelope scrubbing preserves launch.* spans and custom slow-op transactions while dropping PII & extra.
+        let launchTx: [String: Any] = [
+            "type": "transaction",
+            "transaction": "launch",
+            "contexts": ["trace": ["op": "app.start"]],
+            "spans": spans.map { ["op": $0.op, "description": $0.description] },
+        ]
+        let slowTx: [String: Any] = [
+            "type": "transaction",
+            "transaction": "markdown.render",
+            "extra": ["secret": "do-not-send"],
+            "contexts": ["trace": ["op": "render.markdown", "data": [
+                "render_kind": "mermaid",
+                "duration_ms": 42.4,
+                "cold_load": true,
+                "len_bucket": "51-200",
+                "ok": true,
+                "page": "chat",
+                "source_text": "graph TD; Secret-->Leak",
+            ]]],
+        ]
+        let raw = envelope(["event_id": "e"], [
+            (["type": "transaction"], json(launchTx), true),
+            (["type": "transaction"], json(slowTx), true),
+        ])
+        let scrubbed = try #require(SDKEnvelope.scrubbed(raw, bundleID: bundleID))
+        let items = try read(scrubbed).items
+        let outLaunch = try #require(items.first?.1)
+        let outLaunchSpans = try #require(outLaunch["spans"] as? [[String: Any]])
+        #expect(outLaunchSpans.compactMap { $0["op"] as? String } == spans.map(\.op))
+
+        let outSlow = try #require(items.dropFirst().first?.1)
+        #expect(outSlow["extra"] == nil)
+        let outData = try #require(((outSlow["contexts"] as? [String: Any])?["trace"] as? [String: Any])?["data"] as? [String: Any])
+        #expect(outData["render_kind"] as? String == "mermaid")
+        #expect(outData["page"] as? String == "chat")
+        #expect(outData["source_text"] == nil)
     }
 
     /// Every request to the hub reads `RequestClientMetadata.traceparent` while the SDK runs (#36196). As the bare

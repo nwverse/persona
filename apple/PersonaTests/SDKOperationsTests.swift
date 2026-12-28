@@ -101,4 +101,56 @@ struct SDKOperationsTests {
         #expect(d["changed.todos"] as? Bool == true && d["changed.views"] as? Bool == true && d["changed.sessions"] as? Bool == false)
         #expect(d["kinds"] as? Int == 3 && d["rows_bucket"] as? String == "2-10" && d["main_ms"] as? Double == 9)
     }
+
+    @Test func pageAllowlistCoversRealScreensAndCollapsesUnknownNamesToOther() {
+        let expected = ["assistant", "agents", "inbox", "settings", "messages", "overview", "todos", "recording",
+                        "machines", "health", "feishu", "workspace", "extensions", "voice", "weekly_review",
+                        "knowledge", "vnc", "terminal", "chats", "chat", "other"]
+        for page in expected {
+            #expect(SDKOperations.normalizedPage(page) == page, "\(page)")
+        }
+        #expect(SDKOperations.normalizedPage("assistant-chat") == "assistant")
+        #expect(SDKOperations.normalizedPage("recordings") == "recording")
+        #expect(SDKOperations.normalizedPage("weekly-review") == "weekly_review")
+        #expect(SDKOperations.normalizedPage("screen") == "vnc")
+        #expect(SDKOperations.normalizedPage("Session-12345-secret-title") == "other")
+    }
+
+    @Test func metricKitDailyDropsEmptyAndZeroDurationPayloads() throws {
+        // Zero-duration (`days=0`, `dur_ms=0`) payload is dropped even if fields exist.
+        #expect(SDKOperations.dailyMetrics(begin: t0, end: t0, scrollHitchMSPerS: 1.5) == nil)
+        #expect(SDKOperations.dailyMetrics(begin: t0, end: t0.addingTimeInterval(-10), scrollHitchMSPerS: 1.5) == nil)
+        #expect(SDKOperations.dailyMetrics(begin: t0, end: t0.addingTimeInterval(30), scrollHitchMSPerS: 1.5) == nil)
+
+        let dayEnd = t0.addingTimeInterval(86_400)
+        // Full 24h window with zero actual metrics (no scroll, no launch, no resume, no hangs) is dropped.
+        #expect(SDKOperations.dailyMetrics(begin: t0, end: dayEnd) == nil)
+        #expect(SDKOperations.dailyMetrics(begin: t0, end: dayEnd, hangBuckets: [], launchBuckets: [], resumeBuckets: []) == nil)
+
+        // Partial launch-only payload (missing scroll/hang) is kept with accurate p50/max.
+        let partial = try #require(SDKOperations.dailyMetrics(
+            begin: t0,
+            end: dayEnd,
+            launchBuckets: [
+                SDKOperations.MetricBucket(low: 400, high: 500, count: 2),
+                SDKOperations.MetricBucket(low: 500, high: 600, count: 1),
+            ]
+        ))
+        #expect(partial["days"] as? Double == 1.0)
+        #expect(partial["launch_ms_p50"] as? Double == 450.0)
+        #expect(partial["launch_ms_max"] as? Double == 600.0)
+        #expect(partial["scroll_hitch_ms_per_s"] == nil && partial["hangs"] == nil)
+
+        // Active day with scroll hitch + zero hangs keeps both scroll and 0-hang fields.
+        let full = try #require(SDKOperations.dailyMetrics(
+            begin: t0,
+            end: dayEnd,
+            scrollHitchMSPerS: 2.34,
+            hangBuckets: [],
+            resumeBuckets: [SDKOperations.MetricBucket(low: 100, high: 200, count: 3)]
+        ))
+        #expect(full["scroll_hitch_ms_per_s"] as? Double == 2.3)
+        #expect(full["hangs"] as? Int == 0 && full["hang_ms"] as? Double == 0)
+        #expect(full["resume_ms_p50"] as? Double == 150.0)
+    }
 }

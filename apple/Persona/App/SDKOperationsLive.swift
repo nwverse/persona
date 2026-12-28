@@ -25,11 +25,7 @@ nonisolated extension SDKOperations {
     private static let page = OSAllocatedUnfairLock<String>(initialState: "other")
 
     static func screen(_ name: String) {
-        let p = switch name {
-        case "assistant", "assistant-chat": "assistant"
-        case "agents", "chat": "agents"
-        default: closed("page", name) ?? "other"
-        }
+        let p = normalizedPage(name)
         page.withLock { $0 = p }
     }
 
@@ -454,55 +450,47 @@ extension SDKOperations {
         // MARK: MetricKit's daily metrics
 
         nonisolated func didReceive(_ payloads: [MXMetricPayload]) {
+            guard SentrySDK.isEnabled else { return }
             for p in payloads {
-                let d = SDKOperations.sanitized("metrickit.daily", Self.daily(p))
-                let tx = SentrySDK.startTransaction(name: "metrickit.daily", operation: "metrickit")
+                guard let d = Self.daily(p) else { continue }
+                let tx = SentrySDK.startTransaction(name: "metrickit.daily", operation: "metrickit", bindToScope: false)
                 tx.startTimestamp = p.timeStampBegin
                 for (k, v) in d { tx.setData(value: v, key: k) }
                 tx.timestamp = p.timeStampEnd
-                tx.finish()
+                tx.finish(status: .ok)
             }
         }
 
         /// A day's metrics as counts and durations: the scroll hitch ratio, the hangs (how many, how long, how many over a
-        /// second), the launch's time to first draw and the resume time.
-        nonisolated static func daily(_ p: MXMetricPayload) -> [String: Any] {
-            var d: [String: Any] = ["days": p.timeStampEnd.timeIntervalSince(p.timeStampBegin) / 86_400]
+        /// second), the launch's time to first draw and the resume time; nil when the payload has no real window or no
+        /// measured signal.
+        nonisolated static func daily(_ p: MXMetricPayload) -> [String: Any]? {
             // Already milliseconds a second: MetricKit's unit for it is "ms per s" (the header's "Dimensionless" only says
             // it cannot be converted). Do not multiply by 1000.
-            if let ratio = p.animationMetrics?.scrollHitchTimeRatio { d["scroll_hitch_ms_per_s"] = ratio.value }
-            if let hangs = p.applicationResponsivenessMetrics?.histogrammedApplicationHangTime {
-                let b = buckets(hangs)
-                d["hangs"] = b.reduce(0) { $0 + $1.count }
-                d["hang_ms"] = b.reduce(0.0) { $0 + Double($1.count) * ($1.low + $1.high) / 2 }
-                d["hangs_over_1s"] = b.filter { $0.low >= 1000 }.reduce(0) { $0 + $1.count }
-            }
-            if let launch = p.applicationLaunchMetrics?.histogrammedTimeToFirstDraw {
-                let b = buckets(launch)
-                if let p50 = median(b) { d["launch_ms_p50"] = p50 }
-                if let top = b.last(where: { $0.count > 0 })?.high { d["launch_ms_max"] = top }
-            }
-            if let resume = p.applicationLaunchMetrics?.histogrammedApplicationResumeTime, let p50 = median(buckets(resume)) {
-                d["resume_ms_p50"] = p50
-            }
-            return d
+            let scroll = p.animationMetrics?.scrollHitchTimeRatio.value
+            let hangs = p.applicationResponsivenessMetrics.map { buckets($0.histogrammedApplicationHangTime) }
+            let launch = p.applicationLaunchMetrics.map { buckets($0.histogrammedTimeToFirstDraw) }
+            let resume = p.applicationLaunchMetrics.map { buckets($0.histogrammedApplicationResumeTime) }
+            return SDKOperations.dailyMetrics(
+                begin: p.timeStampBegin,
+                end: p.timeStampEnd,
+                scrollHitchMSPerS: scroll,
+                hangBuckets: hangs,
+                launchBuckets: launch,
+                resumeBuckets: resume
+            )
         }
 
-        nonisolated private static func buckets(_ h: MXHistogram<UnitDuration>) -> [(low: Double, high: Double, count: Int)] {
-            var out: [(low: Double, high: Double, count: Int)] = []
+        nonisolated private static func buckets(_ h: MXHistogram<UnitDuration>) -> [SDKOperations.MetricBucket] {
+            var out: [SDKOperations.MetricBucket] = []
             for case let b as MXHistogramBucket<UnitDuration> in h.bucketEnumerator {
-                out.append((low: b.bucketStart.converted(to: .milliseconds).value, high: b.bucketEnd.converted(to: .milliseconds).value,
-                            count: b.bucketCount))
+                out.append(SDKOperations.MetricBucket(
+                    low: b.bucketStart.converted(to: .milliseconds).value,
+                    high: b.bucketEnd.converted(to: .milliseconds).value,
+                    count: b.bucketCount
+                ))
             }
             return out.sorted { $0.low < $1.low }
-        }
-
-        nonisolated private static func median(_ b: [(low: Double, high: Double, count: Int)]) -> Double? {
-            let total = b.reduce(0) { $0 + $1.count }
-            guard total > 0 else { return nil }
-            var seen = 0
-            for x in b { seen += x.count; if seen * 2 >= total { return (x.low + x.high) / 2 } }
-            return nil
         }
     }
 }

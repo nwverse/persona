@@ -211,6 +211,35 @@ final class MarkdownRenderer {
     }
 
     private func draw(_ kind: Kind, _ source: String, dark: Bool, points: CGFloat) async throws -> UIImage {
+        let renderStart = Date()
+        let coldLoad = !loaded
+        let kindLabel: String = switch kind {
+        case .inlineMath: "inline_math"
+        case .displayMath: "display_math"
+        case .mermaid: "mermaid"
+        }
+        var renderSucceeded = false
+        defer {
+            let renderEnd = Date()
+            let durationMS = renderEnd.timeIntervalSince(renderStart) * 1000
+            if durationMS >= SDKTelemetry.slowOperationFloorMS {
+                SDKTelemetry.recordSlowOperation(
+                    name: "markdown.render",
+                    op: "render.markdown",
+                    start: renderStart,
+                    end: renderEnd,
+                    data: [
+                        "render_kind": kindLabel,
+                        "duration_ms": durationMS,
+                        "cold_load": coldLoad,
+                        "len_bucket": SDKOperations.bucket(source.count, SDKOperations.lengthEdges),
+                        "ok": renderSucceeded,
+                        "page": SDKOperations.currentPage,
+                    ],
+                    failed: !renderSucceeded
+                )
+            }
+        }
         let page: any MarkdownRenderPage
         if let web {
             page = web
@@ -236,6 +265,7 @@ final class MarkdownRenderer {
                 page.snapshot(drawing.rect, completion: complete)
             }
             #if os(iOS) || os(visionOS)
+            renderSucceeded = true
             if kind == .mermaid { return image }
             if kind == .inlineMath, let line = drawing.line {
                 let rect = drawing.rect
@@ -244,6 +274,7 @@ final class MarkdownRenderer {
             }
             return image.withRenderingMode(.alwaysTemplate)
             #else
+            renderSucceeded = true
             let pixels = drawing.rect.size
             guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(pixels.width), pixelsHigh: Int(pixels.height),
                                              bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,

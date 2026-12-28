@@ -47,14 +47,223 @@ nonisolated enum SDKTelemetry {
         }
     }
 
+    /// Parsed W3C `traceparent` components.
+    struct TraceContext: Sendable, Equatable {
+        var traceID: String
+        var spanID: String
+        var sampled: Bool
+    }
+
+    static func isValidHex(_ id: String, count: Int) -> Bool {
+        id.utf8.count == count
+            && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+            && id.contains { $0 != "0" }
+    }
+
     /// A W3C `traceparent` (version 00) for a trace and span id; nil unless both are lowercase hex of the right
     /// length and not all zeros (the hub ignores anything else, docs/server/server.md "Operations", its Trace context).
     static func traceparent(trace: String, span: String, sampled: Bool) -> String? {
-        func valid(_ id: String, _ count: Int) -> Bool {
-            id.utf8.count == count && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } && id.contains { $0 != "0" }
-        }
-        guard valid(trace, 32), valid(span, 16) else { return nil }
+        guard isValidHex(trace, count: 32), isValidHex(span, count: 16) else { return nil }
         return "00-\(trace)-\(span)-\(sampled ? "01" : "00")"
+    }
+
+    /// Parses a W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`).
+    static func parseTraceparent(_ header: String) -> TraceContext? {
+        let parts = header.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 4, parts[0] == "00" else { return nil }
+        let trace = String(parts[1]), span = String(parts[2]), flags = String(parts[3])
+        guard isValidHex(trace, count: 32), isValidHex(span, count: 16),
+              flags.utf8.count == 2,
+              flags.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              let flagByte = UInt8(flags, radix: 16) else { return nil }
+        return TraceContext(traceID: trace, spanID: span, sampled: (flagByte & 0x01) != 0)
+    }
+
+    /// Generates `bytes` of random non-zero lowercase hex (`16` bytes -> 32-hex trace id, `8` bytes -> 16-hex span id).
+    static func randomHex(bytes: Int) -> String {
+        precondition(bytes > 0)
+        var rng = SystemRandomNumberGenerator()
+        let digits: [UInt8] = Array("0123456789abcdef".utf8)
+        var raw = [UInt8](repeating: 0, count: bytes)
+        repeat {
+            for i in raw.indices { raw[i] = UInt8.random(in: 0...255, using: &rng) }
+        } while !raw.contains(where: { $0 != 0 })
+        var out = [UInt8]()
+        out.reserveCapacity(bytes * 2)
+        for b in raw {
+            out.append(digits[Int(b >> 4)])
+            out.append(digits[Int(b & 0x0f)])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// Shared trace window for requests issued outside an active Sentry transaction (`SentrySDK.span == nil`),
+    /// rotated on `SDKRequests.flush()` or after `flushAfter` / `batchMost` requests so client `http.requests` batches
+    /// and Hub server spans share the exact same `trace_id` without per-request envelope amplification.
+    private struct BatchTraceState: Sendable {
+        var traceID: String?
+        var openedAt: Date?
+        var issued = 0
+        var sampled = false
+        var activeParents: [String: String] = [:]
+    }
+
+    private static let batchTrace = OSAllocatedUnfairLock(initialState: BatchTraceState())
+
+    /// Returns the sampled trace ID for the current request batch (opening a new window if expired or full),
+    /// or `nil` if the sampling rate drops this window.
+    static func nextBatchTraceID(
+        now: Date = .now,
+        sampleRate: Double = tracesSampleRate,
+        roll: @Sendable () -> Double = { Double.random(in: 0..<1) }
+    ) -> String? {
+        guard sampleRate > 0 else { return nil }
+        return batchTrace.withLock { state in
+            let expired = state.openedAt.map { now.timeIntervalSince($0) >= SDKRequests.flushAfter } ?? true
+            if state.openedAt == nil || expired || state.issued >= SDKRequests.batchMost {
+                let keep = sampleRate >= 1 || roll() < sampleRate
+                state.openedAt = now
+                state.issued = 0
+                state.sampled = keep
+                state.traceID = keep ? randomHex(bytes: 16) : nil
+            }
+            state.issued += 1
+            return state.sampled ? state.traceID : nil
+        }
+    }
+
+    /// Records the active Sentry span ID for an in-flight trace so `SDKRequests` can link its batch transaction.
+    static func noteActiveParent(traceID: String, parentSpanID: String) {
+        batchTrace.withLock { state in
+            if state.activeParents.count >= 32, state.activeParents[traceID] == nil {
+                state.activeParents.removeAll(keepingCapacity: true)
+            }
+            state.activeParents[traceID] = parentSpanID
+        }
+    }
+
+    /// Rotates the batch trace window and returns any recorded `traceID -> parentSpanID` links from the prior window.
+    @discardableResult
+    static func rotateBatchTrace() -> [String: String] {
+        batchTrace.withLock { state in
+            let parents = state.activeParents
+            state = BatchTraceState()
+            return parents
+        }
+    }
+
+    // MARK: Launch sub-stage marks
+
+    /// One child span inside the `launch` (`app.start`) transaction.
+    struct LaunchSpan: Sendable, Equatable {
+        var op: String
+        var description: String
+        var start: Date
+        var end: Date
+    }
+
+    /// Zero-overhead launch milestone timestamps recorded before the SDK starts.
+    struct LaunchMarks: Sendable, Equatable {
+        var appModelInitStart: Date?
+        var appModelInitEnd: Date?
+        var snapshotRestoreStart: Date?
+        var snapshotRestoreEnd: Date?
+        var didFinishLaunchingStart: Date?
+        var didFinishLaunchingEnd: Date?
+    }
+
+    private static let launchMarksLock = OSAllocatedUnfairLock(initialState: LaunchMarks())
+
+    static func noteAppModelInit(start: Date, end: Date) {
+        launchMarksLock.withLock {
+            guard $0.appModelInitStart == nil else { return }
+            $0.appModelInitStart = start
+            $0.appModelInitEnd = end
+        }
+    }
+
+    static func noteSnapshotRestore(start: Date, end: Date) {
+        launchMarksLock.withLock {
+            guard $0.snapshotRestoreStart == nil else { return }
+            $0.snapshotRestoreStart = start
+            $0.snapshotRestoreEnd = end
+        }
+    }
+
+    static func noteDidFinishLaunching(start: Date, end: Date) {
+        launchMarksLock.withLock {
+            guard $0.didFinishLaunchingStart == nil else { return }
+            $0.didFinishLaunchingStart = start
+            $0.didFinishLaunchingEnd = end
+        }
+    }
+
+    static func resetLaunchMarks() {
+        launchMarksLock.withLock { $0 = LaunchMarks() }
+    }
+
+    /// Builds clamped, ordered child spans decomposing the `launch` transaction into its key startup stages.
+    static func launchSpans(processStart: Date, marks: LaunchMarks, firstFrame: Date) -> [LaunchSpan] {
+        guard firstFrame > processStart else { return [] }
+        func clamped(_ d: Date) -> Date { min(max(d, processStart), firstFrame) }
+        var spans: [LaunchSpan] = []
+        var latestMilestoneEnd = processStart
+        func appendIfPresent(op: String, description: String, start: Date?, end: Date?) {
+            guard let start, let end else { return }
+            let s = clamped(start), e = clamped(end)
+            guard e >= s else { return }
+            spans.append(LaunchSpan(op: op, description: description, start: s, end: e))
+            if e > latestMilestoneEnd { latestMilestoneEnd = e }
+        }
+        appendIfPresent(op: "launch.app_model_init", description: "AppModel.init",
+                        start: marks.appModelInitStart, end: marks.appModelInitEnd)
+        appendIfPresent(op: "launch.snapshot_restore", description: "AppModel.restoreSnapshot",
+                        start: marks.snapshotRestoreStart, end: marks.snapshotRestoreEnd)
+        appendIfPresent(op: "launch.did_finish_launching", description: "UIApplicationDelegate.didFinishLaunching",
+                        start: marks.didFinishLaunchingStart, end: marks.didFinishLaunchingEnd)
+        let firstFrameStart = clamped(latestMilestoneEnd)
+        if firstFrame >= firstFrameStart {
+            spans.append(LaunchSpan(op: "launch.first_frame", description: "First frame shown",
+                                    start: firstFrameStart, end: firstFrame))
+        }
+        return spans
+    }
+
+    // MARK: Threshold-gated slow business operations
+
+    static let slowOperationFloorMS: Double = 16
+    static let recordingWriteByteFloor = 65_536
+
+    /// Emits a lightweight span (attaching to the active span if one exists, otherwise a detached transaction) for a
+    /// threshold-exceeding business operation. All attributes are sanitized against `SDKOperations.allowed`.
+    static func recordSlowOperation(
+        name: String,
+        op: String,
+        start: Date,
+        end: Date,
+        data: [String: Any],
+        failed: Bool = false
+    ) {
+        #if os(iOS) && canImport(Sentry)
+        guard SentrySDK.isEnabled, end >= start else { return }
+        let clean = SDKOperations.sanitized(name, data)
+        let status: SentrySpanStatus = failed ? .internalError : .ok
+        if let parent = SentrySDK.span {
+            let span = parent.startChild(operation: op, description: name)
+            span.startTimestamp = start
+            for (k, v) in clean { span.setData(value: v, key: k) }
+            span.timestamp = end
+            span.finish(status: status)
+        } else {
+            let tx = SentrySDK.startTransaction(name: name, operation: op, bindToScope: false)
+            tx.startTimestamp = start
+            for (k, v) in clean { tx.setData(value: v, key: k) }
+            tx.timestamp = end
+            tx.finish(status: status)
+        }
+        #else
+        _ = (name, op, start, end, data, failed)
+        #endif
     }
 
     /// The release the dSYMs are uploaded under: persona-ios@<version>+<build>.
@@ -169,6 +378,21 @@ nonisolated extension SDKTelemetry {
     @MainActor private static func start() {
         SentrySDK.start(options: options())
         RequestClientMetadata.traceparent = { currentTraceparent() }
+        ChatCache.onSlowLoad = { source, start, end, bytes, itemCount in
+            SDKTelemetry.recordSlowOperation(
+                name: "cache.load",
+                op: "cache.load",
+                start: start,
+                end: end,
+                data: [
+                    "cache_source": source,
+                    "duration_ms": end.timeIntervalSince(start) * 1000,
+                    "bytes": bytes,
+                    "lines_bucket": SDKOperations.bucket(itemCount, SDKOperations.lineEdges),
+                    "page": SDKOperations.currentPage,
+                ]
+            )
+        }
         ErrorReports.handOff.take = { report in capture(report) }
         lastScreen.withLock { $0 = nil }
         SDKLink.started()
@@ -186,14 +410,21 @@ nonisolated extension SDKTelemetry {
         #endif
     }
 
-    /// The launch, from the process's start to the first frame, as an `app.start` transaction: the SDK's own launch
-    /// measurement needs it to start before the first frame, which it does not.
+    /// The launch, from the process's start to the first frame, as an `app.start` transaction decomposed into its key
+    /// startup sub-stages: the SDK's own launch measurement needs it to start before the first frame, which it does not.
     @MainActor private static func recordLaunch() {
         guard let start = ProcessLaunch.date, let end = firstFrameAt, end > start, end.timeIntervalSince(start) < 180 else { return }
-        let launch = SentrySDK.startTransaction(name: "launch", operation: "app.start")
+        let launch = SentrySDK.startTransaction(name: "launch", operation: "app.start", bindToScope: false)
         launch.startTimestamp = start
+        let marks = launchMarksLock.withLock { $0 }
+        for child in launchSpans(processStart: start, marks: marks, firstFrame: end) {
+            let s = launch.startChild(operation: child.op, description: child.description)
+            s.startTimestamp = child.start
+            s.timestamp = child.end
+            s.finish(status: .ok)
+        }
         launch.timestamp = end // kept: the SDK sets the end only when it has none
-        launch.finish()
+        launch.finish(status: .ok)
     }
 
     /// The reports the app kept before the SDK started (an uncaught exception at launch, a crash MetricKit reported of a
@@ -214,8 +445,10 @@ nonisolated extension SDKTelemetry {
         SDKLink.stopped()
         SDKRequests.stopped()
         SDKOperations.stopped()
+        ChatCache.onSlowLoad = nil
         ErrorReports.handOff.take = nil
         RequestClientMetadata.traceparent = nil
+        rotateBatchTrace()
         SentrySDK.close()
         let kept = URL(fileURLWithPath: Options().cacheDirectoryPath).appending(path: "io.sentry", directoryHint: .isDirectory)
         Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: kept) }
@@ -356,10 +589,20 @@ nonisolated extension SDKTelemetry {
         return URLSession(configuration: c)
     }()
 
-    /// The trace the app is in now: the SDK's active span (a screen load, the launch), if any.
+    /// The W3C `traceparent` for an outgoing request: continues the active Sentry span when sampled, or issues a
+    /// request span under the current sampled batch trace so `SDKRequests` and the Hub share the same `trace_id`.
     static func currentTraceparent() -> String? {
-        guard let span = SentrySDK.span else { return nil }
-        return traceparent(trace: span.traceId.sentryIdString, span: span.spanId.sentrySpanIdString, sampled: span.sampled == .yes)
+        guard SentrySDK.isEnabled else { return nil }
+        if let span = SentrySDK.span {
+            guard span.sampled == .yes else { return nil }
+            let trace = span.traceId.sentryIdString
+            let parent = span.spanId.sentrySpanIdString
+            guard isValidHex(trace, count: 32), isValidHex(parent, count: 16) else { return nil }
+            noteActiveParent(traceID: trace, parentSpanID: parent)
+            return traceparent(trace: trace, span: randomHex(bytes: 8), sampled: true)
+        }
+        guard let trace = nextBatchTraceID() else { return nil }
+        return traceparent(trace: trace, span: randomHex(bytes: 8), sampled: true)
     }
 
     /// A report of the app's own while the SDK has its reports: a `log` line (the New Chat check's) as a message with its

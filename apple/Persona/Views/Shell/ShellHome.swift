@@ -674,7 +674,7 @@ struct ShellDestinations: ViewModifier {
     @ViewBuilder static func place(_ route: ShellRoute, path: Binding<NavigationPath>, accounts: InboxAccountState) -> some View {
         switch route {
         case .overview: OverviewView(onNavigate: { OverviewNavigation.perform($0, path: path) })
-        case .inbox: InboxPage(path: path, accountState: accounts, embedded: true)
+        case .inbox: InboxPage(path: path, accountState: accounts, embedded: true).devScreen("inbox")
         case .todos:
             #if os(iOS)
             TodosPlacePage(openDetail: { (route: TodoDetailRoute) in path.wrappedValue.append(route) }) // V1 (#10465), else TodosView
