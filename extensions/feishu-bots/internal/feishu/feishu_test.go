@@ -375,3 +375,94 @@ func TestBotMeetingReaction(t *testing.T) {
 		t.Fatal("expected error when emoji_key is empty")
 	}
 }
+
+func TestUpcomingMeetingsAsUserFollowsPaginationAndStopsOnRepeatedToken(t *testing.T) {
+	t.Run("follows page_token across multiple pages", func(t *testing.T) {
+		var tokens []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/open-apis/calendar/v4/calendars/cal_1/events/instance_view" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			pt := r.URL.Query().Get("page_token")
+			tokens = append(tokens, pt)
+			switch pt {
+			case "":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"has_more":   true,
+						"page_token": "tok_page_2",
+						"items": []any{
+							map[string]any{
+								"event_id":   "ev_p1",
+								"summary":    "Standup",
+								"status":     "confirmed",
+								"start_time": map[string]any{"timestamp": "1730000100"},
+								"end_time":   map[string]any{"timestamp": "1730001900"},
+								"vchat":      map[string]any{"vc_type": "vc", "meeting_url": "https://vc.feishu.cn/j/111222333"},
+							},
+						},
+					},
+				})
+			case "tok_page_2":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"has_more":   false,
+						"page_token": "",
+						"items": []any{
+							map[string]any{
+								"event_id":   "ev_p2",
+								"summary":    "Design Review",
+								"status":     "confirmed",
+								"start_time": map[string]any{"timestamp": "1730003600"},
+								"end_time":   map[string]any{"timestamp": "1730007200"},
+								"vchat":      map[string]any{"vc_type": "vc", "meeting_url": "https://vc.feishu.cn/j/444555666"},
+							},
+						},
+					},
+				})
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+		defer srv.Close()
+
+		c := NewClient("cli_1", "sec_1", "feishu").WithBaseURL(srv.URL)
+		got, err := c.UpcomingMeetingsAsUser(t.Context(), "u_tok_1", "cal_1", time.Unix(1730000000, 0), time.Unix(1730010000, 0))
+		if err != nil {
+			t.Fatalf("UpcomingMeetingsAsUser failed: %v", err)
+		}
+		if len(got) != 2 || got[0].MeetingNo != "111222333" || got[1].MeetingNo != "444555666" {
+			t.Fatalf("expected meetings from both pages, got %+v", got)
+		}
+		if len(tokens) != 2 || tokens[0] != "" || tokens[1] != "tok_page_2" {
+			t.Fatalf("unexpected page_token sequence: %v", tokens)
+		}
+	})
+
+	t.Run("stops cleanly on repeated page_token", func(t *testing.T) {
+		hits := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"has_more":   true,
+					"page_token": "stuck_tok",
+					"items":      []any{},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		c := NewClient("cli_1", "sec_1", "feishu").WithBaseURL(srv.URL)
+		if _, err := c.UpcomingMeetingsAsUser(t.Context(), "u_tok_1", "cal_1", time.Unix(1730000000, 0), time.Unix(1730010000, 0)); err != nil {
+			t.Fatalf("UpcomingMeetingsAsUser failed: %v", err)
+		}
+		if hits != 2 {
+			t.Fatalf("hits = %d, want 2 (initial page + one follow before detecting repeated token)", hits)
+		}
+	})
+}
