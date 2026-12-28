@@ -21,7 +21,7 @@ vi.mock("./PersonalTodosStarting", () => ({
 
 const ScopedTasksPage = lazyPage(() => import("./TodosLinkPages").then((m) => m.ScopedTasksPage), { listed: false });
 const current = { id: "current", name: "Current", online: true, tasks_contracts_v1: true, module_features: ["modules", "module.personal-todos"] };
-const legacy = { id: "older", name: "Older", online: true };
+const legacy = { id: "older", name: "Older", online: true, tasks_contracts_v1: false };
 const work = { id: "work", name: "Work", online: true, tasks_contracts_v1: true, module_features: ["modules"] };
 // A mixed-fleet manager that accepts related_conversation_id on Core /tasks even though the aggregate flag is off.
 const filtered = { id: "filtered", name: "Filtered", online: true, tasks_contracts_v1: true, tasks_conversation_filter_v1: true, module_features: ["modules"] };
@@ -147,7 +147,7 @@ describe("old To-dos links", () => {
     expect(host.textContent).not.toContain("Legacy copy");
     const reads = fetcher.mock.calls.map(([url, init]) => [url, init?.method ?? "GET", new Headers(init?.headers).get(MANAGER_HEADER)]);
     expect(reads.filter(([, , manager]) => manager !== work.id)).toEqual([
-      ["/api/v1/tasks/revision", "GET", legacy.id],
+      // The roster already explicitly denies the contract, so no revision probe is made for the legacy manager.
       ["/api/v1/todos/same", "GET", legacy.id],
       ["/api/v1/modules/personal-todos/items/same", "GET", current.id],
     ]);
@@ -169,13 +169,16 @@ describe("old To-dos links", () => {
   });
 
   it("moves from the transient contract-refusal state to Core Tasks once the roster publishes the contract", async () => {
+    // This manager is in the roster but its contract flag is omitted, unlike `work` which already advertises it.
+    const starting = { id: "starting", name: "Starting", online: true, module_features: ["modules"] };
+    setRoster({ ...managers, managers: [...managers.managers, starting] });
     let release: ((response: Response) => void) | undefined;
     const fetcher = fetchFor((path) => path === "/api/v1/tasks/revision"
       ? new Promise<Response>((resolve) => { release = resolve; })
       : Response.json({}));
-    const address = "/todos?id=same&manager=work";
+    const address = "/todos?id=same&manager=starting";
     await mount(address);
-    // `work` is present in the roster but its contract flag is omitted while its first probe is in flight.
+    // The omitted flag means the gate probes instead of resolving as supported on first render.
     expect(fetcher).toHaveBeenCalledWith("/api/v1/tasks/revision", expect.objectContaining({
       headers: expect.any(Headers),
     }));
@@ -183,14 +186,17 @@ describe("old To-dos links", () => {
     await settle();
     expect(host.textContent).toContain(t("todos-split.link_unknown"));
 
-    // The manager (re)connects and the roster publishes `tasks_contracts_v1`; the gate resolves from the roster and
-    // navigates without another profile read or a user retry.
+    // The manager (re)connects and the roster publishes `tasks_contracts_v1` for the same id; replace the entry in
+    // place (no duplicate id) and the gate navigates without another profile read or a user retry.
     await act(async () => setRoster({
       ...managers,
-      managers: [current, legacy, work, { ...work, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+      managers: [
+        ...managers.managers,
+        { ...starting, tasks_contracts_v1: true, tasks_write_routes_v1: true },
+      ],
     }));
     await settle();
-    expect(location.pathname + location.search).toBe("/tasks/same?manager=work");
+    expect(location.pathname + location.search).toBe("/tasks/same?manager=starting");
   });
 
   it("uses the target's optional module state and only offers setup for the calendar", async () => {

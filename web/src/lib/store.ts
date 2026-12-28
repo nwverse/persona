@@ -2861,13 +2861,26 @@ let finishTaskDiscovery: ((current: boolean) => void) | undefined;
 function beginTaskDiscovery() {
   taskDiscovery = new Promise((resolve) => {
     // An older hub without a working socket must still get its HTTP fallback.
-    // Allow one extra interval only for a live socket waiting for the manager relay.
+    // Allow one extra interval only for a live socket whose default manager's contract status is still pending:
+    // the roster entry has not arrived yet, or an online manager has not published its capability snapshot.
     const release = () => finishTaskDiscovery?.(true);
-    let timer = setTimeout(() => {
-      // The assistant profile arriving while the socket is live means this Hub is up and the manager hello may still
-      // be pending; give the contract feature one more interval before falling back to the legacy transport.
-      if (state.assistant && appSocketReady()) timer = setTimeout(release, 4_000);
-      else release();
+    // The extension is granted at most once, so an unadvertising legacy hub still releases after the first interval
+    // when its roster entry is already known, and after one bounded extra interval while registration is pending.
+    const contractStillPending = (): boolean => {
+      if (state.features.includes(TASK_CONTRACTS_FEATURE)) return false;
+      const roster = currentRoster();
+      const managerId = roster?.default || defaultManager();
+      if (!roster || !managerId) return true;
+      return !roster.managers.some((m) => m.id === managerId);
+    };
+    let extended = false;
+    let timer = setTimeout(function tick() {
+      if (!extended && contractStillPending() && appSocketReady()) {
+        extended = true;
+        timer = setTimeout(tick, 4_000);
+      } else {
+        release();
+      }
     }, 4_000);
     finishTaskDiscovery = (current) => {
       clearTimeout(timer);
