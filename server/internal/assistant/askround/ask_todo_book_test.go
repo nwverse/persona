@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -201,7 +202,7 @@ func TestScheduledQuestionChecksNeedPersistedReceipts(t *testing.T) {
 		t.Fatal("a question closed concurrently still needed a check")
 	}
 	h.stillOpen = nil
-	b.list[0].Recheck.RunID = run.ID
+	b.list[0].Recheck.RunID = assistantwire.ScheduleRunID(run.ID)
 	if checksConfirmed(ctx, h, run) {
 		t.Fatal("unpersisted change satisfied a scheduled run")
 	}

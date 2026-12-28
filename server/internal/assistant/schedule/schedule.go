@@ -3519,11 +3519,6 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		replayed      bool
 		missingChecks bool
 	)
-	defer func() {
-		if cancelVerify != nil {
-			cancelVerify()
-		}
-	}()
 	for {
 		ended, _ := c.waitRunTurn(window.ctx, m.ID, run.SessionID, nil, watch.rebuilt || replayed, watch.baseline, working, func() context.Context {
 			return window.extend(false)
@@ -3727,6 +3722,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		}
 		break
 	}
+	defer cancelVerify() // the failure handlers below still use the verification context
 	// Its turn failed: end the live round before any retry delay, so a later turn is not taken for this round.
 	run.Phase = assistantwire.ScheduleFailed
 	failureExit := "turn_error"

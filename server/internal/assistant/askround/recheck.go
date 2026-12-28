@@ -136,7 +136,7 @@ func RecordCheck(ctx context.Context, h checkHost, b *AskTodoBook, machine, self
 	if latest := a.latestCheck(); latest != nil && latest.At.After(check.At) {
 		return "", errors.New("the question has a newer check")
 	}
-	check.RunID = runID
+	check.RunID = assistantwire.ScheduleRunID(runID)
 	previous := slices.Clone(b.list)
 	if a.asker(machine, self) {
 		b.list[i].Recheck = check

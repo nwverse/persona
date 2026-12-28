@@ -79,7 +79,7 @@ func checksConfirmed(ctx context.Context, h checkHost, run schedule.ScheduleRun)
 					return false
 				}
 			}
-			ok = check != nil && check.RunID == run.ID && !check.At.Before(run.At)
+			ok = check != nil && string(check.RunID) == run.ID && !check.At.Before(run.At)
 			break
 		}
 		if !ok {
