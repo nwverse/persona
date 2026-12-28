@@ -267,7 +267,7 @@ type app struct {
 	recallBuildCancel     context.CancelFunc // cancels active background builder on Close
 	recallBuildDone       chan struct{}      // closed when the active background builder exits
 	recallBuildFallback   *store.State       // optional state for publish callers when Live snapshot is absent
-	recallBuildWarmPool   *store.State       // snapshot to warm after recall index/catalog update completes
+	recallBuildWarm       bool               // queue a served-pool warm after recall index/catalog update completes
 	recallBuildReclaimFn  func(phase string) bool
 	recallDerived         atomic.Pointer[recallSnapshotDerived]
 	recallRestoredToolMu  sync.Mutex

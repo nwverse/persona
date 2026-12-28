@@ -367,7 +367,7 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 	// Update RecallCatalog before warming the pool so the warmed room view matches
 	// the first real read; DrainPublish stays non-blocking while the worker runs.
 	if a.triggerRecallIndexBuild(st, true) == nil {
-		a.warmMemoryPoolForSnapshot(st)
+		a.warmMemoryPoolAsync()
 	}
 }
 

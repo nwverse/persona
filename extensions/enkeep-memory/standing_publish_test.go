@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -509,6 +512,39 @@ func TestServedPublishOldSetAnswersAfterColdSegmentsDeleted(t *testing.T) {
 	}
 }
 
+func TestWarmPoolHasSingleProductionCaller(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name.Name == "runWarmMemoryPoolWorker" {
+				continue
+			}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "warmMemoryPoolForSnapshot" {
+					t.Errorf("%s: %s calls warmMemoryPoolForSnapshot; only the background worker may do so", name, fn.Name.Name)
+				}
+				return true
+			})
+		}
+	}
+}
+
 func TestServedPublishForegroundReplacesStalePointer(t *testing.T) {
 	a, _, _ := newServedPublishApp(t, 5)
 	readServedPage(t, a, memsrc.Params{})
@@ -558,23 +594,39 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
-	restore := memsrc.SetStandingBuildHooksForTest(func() {
+	a.onWarmBuildError = func() error {
 		once.Do(func() { close(entered) })
 		<-release
-	}, nil)
-	defer restore()
+		return nil
+	}
+	defer func() { a.onWarmBuildError = nil }()
 
 	fingerprints := make(map[string]bool)
-	storeVersion := func(i int) string {
-		idx := BuildRecallIndexFromState(servedPublishState(i+2, "catalog"), nil, memsrc.DefaultRecallIndexOptions())
+	var indices []*memsrc.RecallIndex
+	var versionFPs []string
+	for _, task := range []string{"sow", "prune", "water"} {
+		src := memsrc.RecallSource{
+			ID: "synth-catalog-" + task, Facet: "workflow", Domain: "work", TaskType: "garden_" + task,
+			Entities:     []string{"project:garden_" + task},
+			WorkflowKind: "action_flow", Steps: []string{"inspect the shelf", "record the label"},
+			Durable: true, Count: 1, LastDay: "2026-12-24", ActiveDays: []string{"2026-12-24"},
+		}
+		idx := memsrc.BuildRecallIndex([]memsrc.RecallSource{src}, memsrc.DefaultRecallIndexOptions())
 		cat := idx.Catalog()
 		fp := memsrc.RecallCatalogFingerprint(&cat)
+		if fingerprints[fp] {
+			t.Fatalf("duplicate synthetic catalog fingerprint for %s", task)
+		}
 		fingerprints[fp] = true
-		a.storeRecallIndex(idx, &recallLiveInvertedIndex{}, uint64(i), 0, uint64(i))
-		return fp
+		indices = append(indices, idx)
+		versionFPs = append(versionFPs, fp)
 	}
-	storeVersion(1)
-	secondFP := storeVersion(2)
+	storeVersion := func(i int, seq uint64) {
+		a.storeRecallIndex(indices[i], &recallLiveInvertedIndex{}, seq, 0, seq)
+	}
+	storeVersion(0, 1)
+	storeVersion(1, 2)
+	a.warmMemoryPoolAsync()
 	if a.served.Load() != old {
 		t.Fatal("catalog change dropped the published set before the background swap")
 	}
@@ -592,10 +644,10 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 	if a.served.Load() != before {
 		t.Fatal("served pointer changed before the new catalog was warmed")
 	}
-	thirdFP := storeVersion(3)
-	if thirdFP == secondFP {
-		t.Fatal("synthetic catalog versions 2 and 3 have the same fingerprint")
-	}
+	thirdFP := versionFPs[2]
+	publishServedState(a, c, servedPublishState(7, "latest-state"))
+	storeVersion(2, 3)
+	a.warmMemoryPoolAsync()
 	close(release)
 	a.warmWG.Wait()
 	latest := a.served.Load()
@@ -604,6 +656,9 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 	}
 	if fp := memsrc.RecallCatalogFingerprint(latest.params.RecallCatalog); fp != thirdFP {
 		t.Fatalf("installed catalog fingerprint %q, want the third version %q", fp, thirdFP)
+	}
+	if len(latest.st.Entries) != 9 {
+		t.Fatalf("latest published state was not installed: entries=%d, want 9", len(latest.st.Entries))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -627,8 +682,7 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 
 	var warmDone atomic.Int32
 	a.onWarmMemoryPoolDone = func() { warmDone.Add(1) }
-	idx := BuildRecallIndexFromState(servedPublishState(5, "catalog"), nil, memsrc.DefaultRecallIndexOptions())
-	a.storeRecallIndex(idx, &recallLiveInvertedIndex{}, 4, 0, 4)
+	storeVersion(2, 4)
 	a.warmWG.Wait()
 	if warmDone.Load() != 0 {
 		t.Fatal("unchanged catalog triggered another background rebuild")

@@ -439,11 +439,12 @@ func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, liveIdx *recallLiveInver
 		if idx.IncludesSidecars() {
 			a.pruneRestoredToolErrorIDs(snapSeq)
 		}
-		// Single unified notification rule: emit memory.changed whenever the
-		// stored catalog fingerprint changes (including initial nil -> ready,
-		// where prevFP is "" and nextFP is non-empty).
+		// The warm worker emits Hub notification after the new served set is installed.
 		if prevFP != nextFP {
-			a.requestServedRefresh("recall_index_ready")
+			a.setWarmReason("recall_index_ready")
+			a.recallBuildMu.Lock()
+			a.recallBuildWarm = true
+			a.recallBuildMu.Unlock()
 		}
 	}
 	return shouldStore
@@ -660,7 +661,9 @@ func (a *app) recallIndexMatchesVersion(snapSeq, deltaGen, memGen uint64) bool {
 // flight, recallBuildPending triggers one follow-up pass. Request cancellation
 // never cancels the background worker; Close() cancels it cleanly.
 func (a *app) scheduleRecallIndexBuild() {
-	_ = a.triggerRecallIndexBuild(nil)
+	if a.triggerRecallIndexBuild(nil, true) == nil {
+		a.warmMemoryPoolAsync()
+	}
 }
 
 // triggerRecallIndexBuild starts or coalesces onto the single-flight background
@@ -671,10 +674,7 @@ func (a *app) triggerRecallIndexBuild(fallbackState *store.State, warmAfter ...b
 	if a == nil {
 		return nil
 	}
-	var warmState *store.State
-	if len(warmAfter) > 0 && warmAfter[0] {
-		warmState = fallbackState
-	}
+	warm := len(warmAfter) > 0 && warmAfter[0]
 	snapSeq, deltaGen, memGen, hasVer := a.currentRecallBuildVersion()
 	if !hasVer && fallbackState == nil {
 		return nil
@@ -692,8 +692,8 @@ func (a *app) triggerRecallIndexBuild(fallbackState *store.State, warmAfter ...b
 		if fallbackState != nil {
 			a.recallBuildFallback = fallbackState
 		}
-		if warmState != nil {
-			a.recallBuildWarmPool = warmState
+		if warm {
+			a.recallBuildWarm = true
 		}
 		if !hasVer || !a.recallBuildHasVer ||
 			snapSeq != a.recallBuildSnapSeq ||
@@ -714,7 +714,7 @@ func (a *app) triggerRecallIndexBuild(fallbackState *store.State, warmAfter ...b
 	a.recallBuildMemGen = memGen
 	a.recallBuildHasVer = hasVer
 	a.recallBuildFallback = fallbackState
-	a.recallBuildWarmPool = warmState
+	a.recallBuildWarm = warm
 	a.recallBuildCancel = buildCancel
 	a.recallBuildDone = done
 	a.recallBuildMu.Unlock()
@@ -739,7 +739,7 @@ func (a *app) clearRecallBuildLocked(done chan struct{}) {
 	a.recallBuildPending = false
 	a.recallBuildHasVer = false
 	a.recallBuildFallback = nil
-	a.recallBuildWarmPool = nil
+	a.recallBuildWarm = false
 	if a.recallBuildDone == done {
 		a.recallBuildCancel = nil
 		a.recallBuildDone = nil
@@ -817,11 +817,10 @@ func (a *app) runRecallIndexBuilder(ctx context.Context, cancel context.CancelFu
 				a.reclaimAfterRecallIndexBuild()
 				a.recallBuildMu.Lock()
 			}
-			if !a.recallBuildClosed && ctx.Err() == nil && !a.isClosed() && !draining && !a.recallBuildPending && a.recallBuildWarmPool != nil {
-				warmSt := a.recallBuildWarmPool
-				a.recallBuildWarmPool = nil
+			if !a.recallBuildClosed && ctx.Err() == nil && !a.isClosed() && !draining && !a.recallBuildPending && a.recallBuildWarm {
+				a.recallBuildWarm = false
 				a.recallBuildMu.Unlock()
-				a.warmMemoryPoolForSnapshot(warmSt)
+				a.warmMemoryPoolAsync()
 				a.recallBuildMu.Lock()
 			}
 			if !a.recallBuildClosed && ctx.Err() == nil && !a.isClosed() && a.recallBuildPending {
@@ -850,6 +849,7 @@ func (a *app) waitRecallIndexBuild() {
 		done := a.recallBuildDone
 		a.recallBuildMu.Unlock()
 		if done == nil {
+			a.warmWG.Wait()
 			return
 		}
 		<-done
