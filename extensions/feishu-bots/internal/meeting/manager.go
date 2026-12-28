@@ -828,9 +828,6 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 	m.mu.Unlock()
 
 	botStopped := func() bool {
-		if sctx.Err() != nil {
-			return true
-		}
 		m.mu.Lock()
 		generationChanged := m.botStopGeneration[bot.ID] != joinGeneration
 		m.mu.Unlock()
@@ -874,10 +871,7 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 	if botStopped() {
 		return abandonStopped()
 	}
-	if greeting != "" {
-		if sctx.Err() != nil {
-			return abandonStopped()
-		}
+	if greeting != "" && sctx.Err() == nil {
 		_ = client.BotMeetingMessage(sctx, meetingID, greeting, "greet-"+rec.ID)
 	}
 	if botStopped() {
