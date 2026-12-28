@@ -120,7 +120,7 @@ else
     exit 1
   fi
   umask 077
-  NEW_DATABASE_URL="postgres://persona:$PW@127.0.0.1:$PORT/persona?sslmode=disable" python3 - "$CFG" <<'PY'
+  if ! NEW_DATABASE_URL="postgres://persona:$PW@127.0.0.1:$PORT/persona?sslmode=disable" python3 - "$CFG" <<'PY'
 import json, os, sys, tempfile
 path = sys.argv[1]
 url = os.environ["NEW_DATABASE_URL"]
@@ -151,6 +151,12 @@ finally:
     if os.path.exists(temporary):
         os.unlink(temporary)
 PY
+  then
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    docker volume rm "$VOLUME" >/dev/null 2>&1 || true
+    echo "failed to write database_url to hub.json: $NAME and its volume were removed, so running this again starts clean" >&2
+    exit 1
+  fi
   chmod 600 "$CFG"
   echo "created $NAME"
 fi
