@@ -44,12 +44,22 @@ func program() ext.Program {
 	return ext.Program{
 		ID: spec.ID, Version: spec.Version, Manifest: manifest,
 		Init: func(_ context.Context, i *ext.Init, _ *ext.Hub) (map[string]any, error) {
+			if i == nil {
+				return nil, &ext.Error{Code: "invalid", Message: "init parameters required"}
+			}
+			a.mu.Lock()
 			a.store = store(i.Info().DataDir)
 			a.locale = i.Hub.Locale
+			a.mu.Unlock()
 			return nil, nil
 		},
-		UI:         map[string]ext.Page{"workspace": {Render: a.render}},
-		Namespaces: map[string]ext.Handler{ext.MCPToolsNamespace: ext.Methods{"call": a.call, "describe": a.describe, "do": a.do}.For()},
+		UI: map[string]ext.Page{"workspace": {Render: a.render}},
+		Namespaces: map[string]ext.Handler{
+			ext.MCPToolsNamespace: ext.Methods{
+				"call": a.call, "describe": a.describe, "do": a.do,
+				"experimental_project_context": a.projectContext,
+			}.For(),
+		},
 	}
 }
 
@@ -149,19 +159,24 @@ func (s store) run(args []string, in io.Reader) (any, error) {
 		case "handoff", "publish":
 			var r struct {
 				selection
-				Scope    string `json:"scope"`
-				Project  string `json:"project_id"`
-				Revision int    `json:"binding_revision"`
+				Scope       string `json:"scope"`
+				Project     string `json:"project_id"`
+				Revision    int    `json:"binding_revision"`
+				ShareWithKB bool   `json:"share_with_kb,omitempty"`
 			}
 			if err := decode(in, &r); err != nil {
 				return err
 			}
-			if op == "handoff" && (r.Scope == "" || r.Project != "" || r.Revision != 0) ||
+			if op == "handoff" && (r.ShareWithKB || r.Scope == "" || r.Project != "" || r.Revision != 0) ||
 				op == "publish" && (r.Scope != "" || r.Project != w.Project || r.Revision != w.Revision) {
 				return denied
 			}
 			var err error
 			result, err = w.authorize(r.Scope, r.selection)
+			if err == nil && r.ShareWithKB {
+				b := w.publicationBinding()
+				w.Projection.KB = &b
+			}
 			return err
 		case "revoke":
 			var r struct {

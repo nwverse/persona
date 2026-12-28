@@ -56,7 +56,6 @@ func (s *Component) routes() {
 		}
 		return hidden, false
 	}
-	s.host.RecordingRoutes(engine)
 	s.recordingResidentRoutes(engine)
 	s.kbSelectionRoutes()
 	s.kbOrganizingRoutes()
@@ -151,6 +150,11 @@ func (s *Component) routes() {
 		}
 		kb.FilterDetail(d, hidden)
 		var detailPayload any = d
+		if d.Kind == kb.KindProject && s.full(r) && r.Header.Get(assistantwire.ExtensionHeader) == "" {
+			if rows := projectContext(r.Context(), s.workspaces, d.ID); len(rows) > 0 {
+				detailPayload = kbwire.ProjectDetail{Detail: d, WorkspaceContext: rows}
+			}
+		}
 		if d.Kind == kb.KindRecording && s.full(r) {
 			explanations, privateAsks := e.Store.ReadPrivateLive(d.ID)
 			if len(explanations) > 0 || len(privateAsks) > 0 {

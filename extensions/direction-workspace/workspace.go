@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"regexp"
@@ -59,7 +60,8 @@ type selection struct {
 
 type grant struct {
 	selection
-	Digest string `json:"digest"`
+	Digest string              `json:"digest"`
+	KB     *publicationBinding `json:"kb,omitempty"`
 }
 
 type workspace struct {
@@ -171,7 +173,7 @@ func (w *workspace) authorize(scope string, s selection) (access, error) {
 		}
 	}
 	key := access{Workspace: w.ID, Scope: scope, Code: rand.Text()}
-	g := grant{s, digest(key.Code)}
+	g := grant{selection: s, Digest: digest(key.Code)}
 	if project {
 		key.Project, key.Revision = w.Project, w.Revision
 		w.Projection = &g
@@ -184,18 +186,25 @@ func (w *workspace) authorize(scope string, s selection) (access, error) {
 	return key, nil
 }
 
+func digestMatches(code, want string) bool {
+	if code == "" || want == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(digest(code)), []byte(want)) == 1
+}
+
 func (w *workspace) allowed(k access, project bool) (selection, error) {
 	if k.Workspace != w.ID || k.Code == "" {
 		return selection{}, denied
 	}
 	if project {
-		if k.Scope != "" || w.Projection == nil || k.Project == "" || k.Project != w.Project || k.Revision != w.Revision || digest(k.Code) != w.Projection.Digest {
+		if k.Scope != "" || w.Projection == nil || k.Project == "" || k.Project != w.Project || k.Revision != w.Revision || !digestMatches(k.Code, w.Projection.Digest) {
 			return selection{}, denied
 		}
 		return w.Projection.selection, nil
 	}
 	g, ok := w.Handoffs[k.Scope]
-	if !ok || k.Project != "" || k.Revision != 0 || digest(k.Code) != g.Digest {
+	if !ok || k.Project != "" || k.Revision != 0 || !digestMatches(k.Code, g.Digest) {
 		return selection{}, denied
 	}
 	return g.selection, nil
@@ -218,6 +227,10 @@ func (w *workspace) read(k access, project bool) (brief, error) {
 	if err != nil {
 		return brief{}, err
 	}
+	return w.selectedBrief(k, s, project), nil
+}
+
+func (w *workspace) selectedBrief(k access, s selection, project bool) brief {
 	out := brief{w.ID, k.Scope, k.Project, k.Revision, s.Brief, []decision{}, []string{}}
 	for _, d := range w.Decisions {
 		if d.Status == "confirmed" && slices.Contains(s.Decisions, d.ID) {
@@ -229,7 +242,7 @@ func (w *workspace) read(k access, project bool) (brief, error) {
 			out.Artifacts = append(out.Artifacts, a.Summary)
 		}
 	}
-	return out, nil
+	return out
 }
 
 func (w *workspace) submit(k access, c candidate) error {

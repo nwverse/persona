@@ -601,7 +601,7 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 				return fmt.Sprint(s.memoryDreamingOn(ctx, s.settings(ctx))), nil
 			},
 			set: s.setMemoryDreaming},
-		boolSettingWith(s, settings.MemoryTurnDisplayKey, "assistant-settings_tool.change_memory_turn_display", getSet, func(ctx context.Context) bool { return settings.DefaultOn(s.settings(ctx).MemoryTurnDisplay) }, func(v *Settings) **bool { return &v.MemoryTurnDisplay }),
+		s.offByDefaultBoolSetting(settings.MemoryTurnDisplayKey, "assistant-settings_tool.change_memory_turn_display", getSet, func(v *Settings) **bool { return &v.MemoryTurnDisplay }),
 		{Setting: settings.ManagerEntry("assistant.close_ended_terminals", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.closeEndedTerminals(ctx)), nil },
 			set: s.setCloseEndedTerminals},
@@ -1107,9 +1107,6 @@ func (s *Service) runBatchPersonaSettings(ctx context.Context, call ToolCall, re
 
 // managedSettingTool binds the settings tool to the manager's setters and exact owner grants.
 func (s *Service) managedSettingTool(ctx context.Context, call ToolCall, a personaSettingsInput) (proto.ToolResult, bool) {
-	if a.Key == settings.RetiredModelLedBundleKey { // retired with model_led: say so, store nothing
-		return proto.TextResult(settings.ErrModelLedBundleRetired.Error(), true), true
-	}
 	var execution *ownerActionExecution
 	if a.Action == "set" || a.Action == "add" || a.Action == "remove" || a.Action == "reset" {
 		var err error
