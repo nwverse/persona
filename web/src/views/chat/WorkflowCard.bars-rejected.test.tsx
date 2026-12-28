@@ -122,6 +122,7 @@ beforeEach(() => {
   });
 });
 afterEach(async () => {
+  vi.unstubAllGlobals();
   await act(async () => root.unmount());
   host.remove();
   reset();
@@ -235,5 +236,4 @@ it("control: the counter sees PageBoundary's own call, and a chunk error thrown 
   expect(errors.caught[0]).toBe(chunkError);
   expect({ uncaught: errors.uncaught, recoverable: errors.recoverable }).toEqual({ uncaught: [], recoverable: [] });
   expect(consoleError.mock.calls).toEqual([]);
-  vi.unstubAllGlobals();
 });
