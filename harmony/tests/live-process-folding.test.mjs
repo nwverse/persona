@@ -1,6 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+import { resolveArkTSImport } from './support/arkts-import.mjs';
 import { liveConversation as fixture, wire } from './support/live-conversation-host.mjs';
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (context.parentURL?.endsWith('/EngineStretches.ets') && specifier.startsWith('.')) {
+      return resolveArkTSImport(specifier, context.parentURL);
+    }
+    return next(specifier, context);
+  }
+});
 
 const user = (id = 'u') => ({ id, kind: 'text', role: 'user', text: 'Request ' + id });
 const narration = n => ({ id: 'n' + n, kind: 'text', role: 'assistant', text: 'Progress ' + n, narration: true });
@@ -219,4 +230,84 @@ test('B26 unchanged work keeps the same row across stream ticks and retains its 
   model.liveTranscriptText = '';
   const settled = render([...items, answer], false).find(l => l.processReply);
   assert.equal(view.hiddenProcessAnchors.get(before.readingId) ?? before.readingId, settled.readingId);
+});
+
+test('MA P2-1: process folding isolates TurnDisclosure headers, previews, failures, expansion and wire sources per engine leg', async t => {
+  const { EngineStretchesLoader } = await import('../entry/src/main/ets/models/EngineStretches.ets');
+  const { render, view, model } = fixture(t, 'session', 'claude');
+  const liveRow = model.selected;
+  const oldLeg = 'old-leg';
+  const liveLeg = liveRow.session || liveRow.id;
+  // Build real EngineStretchesLoader with two engine legs reusing identical raw IDs u, n1, t1, r1, n2, t2, r2, final.
+  liveRow.raw = JSON.stringify({
+    engine_history: [
+      { agent: 'codex', session_id: oldLeg, until: '2026-11-11T10:00:00Z' }
+    ]
+  });
+  const oldFailed = { ...receipt(1), is_error: true, text: 'Old EIO' };
+  const oldItems = [
+    { ...user('u'), seq: 1, ts: '2026-11-11T09:59:01Z' },
+    { id: 'n1', kind: 'text', role: 'assistant', text: 'Old durable prose', seq: 2, ts: '2026-11-11T09:59:02Z' }, // NOT narration in old leg!
+    { ...tool(1), seq: 3, ts: '2026-11-11T09:59:03Z' },
+    { ...oldFailed, seq: 4, ts: '2026-11-11T09:59:04Z' },
+    { id: 'n2', kind: 'text', role: 'assistant', text: 'Old progress', narration: true, seq: 5, ts: '2026-11-11T09:59:05Z' },
+    { ...tool(2), seq: 6, ts: '2026-11-11T09:59:06Z' },
+    { ...receipt(2), seq: 7, ts: '2026-11-11T09:59:07Z' }
+  ];
+  const loader = new EngineStretchesLoader();
+  loader.history = [
+    { agent: 'codex', sessionId: oldLeg, until: '2026-11-11T10:00:00Z' }
+  ];
+  loader.itemsBySession.set(oldLeg, oldItems);
+  view.host.engineStretches = () => loader;
+
+  // Live leg reuses the EXACT same raw IDs: n1 IS narration in live leg, n2 is durable prose (NOT narration), NO failures!
+  const liveItems = [
+    { ...user('u'), seq: 1, ts: '2026-11-11T10:01:01Z' },
+    { id: 'n1', kind: 'text', role: 'assistant', text: 'Live progress', narration: true, seq: 2, ts: '2026-11-11T10:01:02Z' },
+    { ...tool(1), seq: 3, ts: '2026-11-11T10:01:03Z' },
+    { ...receipt(1), seq: 4, ts: '2026-11-11T10:01:04Z' },
+    { id: 'n2', kind: 'text', role: 'assistant', text: 'Live durable prose', seq: 5, ts: '2026-11-11T10:01:05Z' },
+    { ...tool(2), seq: 6, ts: '2026-11-11T10:01:06Z' },
+    { ...receipt(2), seq: 7, ts: '2026-11-11T10:01:07Z' }
+  ];
+  const lines = render(liveItems, true);
+  const headers = lines.filter(l => !!l.processReply);
+  assert.equal(headers.length, 2, 'each engine leg must own its own distinct TurnDisclosure header');
+  assert.equal(headers[0].id, 'process:stretch:0:old-leg:turn-work:u');
+  assert.equal(headers[1].id, 'process:turn-work:u');
+  assert.notEqual(headers[0].processReply.itemId, headers[1].processReply.itemId);
+  // Failure count from old leg must NOT bleed onto live leg header.
+  assert.ok(view.processLabel(headers[0].processReply).includes('work_failure_count'));
+  assert.ok(!view.processLabel(headers[1].processReply).includes('work_failure_count'));
+  // Cross-leg wire source isolation: old leg n1 (durable prose) stays visible; live leg n2 (durable prose) stays visible;
+  // old leg n2 (narration) stays as old preview; live leg n1 (narration) was cleared when durable live n2 arrived.
+  const texts = prose(lines);
+  assert.ok(texts.includes('Old durable prose'), 'live narration n1 must not authorize folding old leg durable prose n1');
+  assert.ok(texts.includes('Live durable prose'), 'old narration n2 must not authorize folding live leg durable prose n2');
+  assert.ok(texts.includes('Old progress'), 'old leg keeps its own latest narration preview');
+  assert.ok(!texts.includes('Live progress'), 'live leg narration before durable prose stays folded');
+
+  // Toggling old leg header expands ONLY old leg steps without expanding live leg.
+  view.toggleProcess(headers[0].processReply);
+  assert.deepEqual(view.openProcesses, ['stretch:0:old-leg:turn-work:u']);
+  assert.equal(view.processOpen(headers[0].processReply.itemId), true);
+  assert.equal(view.processOpen(headers[1].processReply.itemId), false);
+  const openAfterOldToggle = view.lines.filter(l => l.message?.work);
+  assert.equal(openAfterOldToggle.every(l => l.message.historical === true), true, 'only earlier stretch work opens');
+
+  // Settled replies reusing the exact same raw reply.itemId='final' across both legs keep distinct process headers & toggles.
+  loader.itemsBySession.set(oldLeg, [...oldItems, { ...answer, id: 'final', text: 'Old Answer', seq: 8, ts: '2026-11-11T09:59:08Z' }]);
+  const settledLines = render([...liveItems, { ...answer, id: 'final', text: 'Live Answer', seq: 8, ts: '2026-11-11T10:01:08Z' }], false);
+  const settledHeaders = settledLines.filter(l => !!l.processReply);
+  assert.equal(settledHeaders.length, 2, 'both legs retain distinct settled process headers despite identical raw reply.itemId');
+  assert.equal(new Set(settledHeaders.map(h => h.id)).size, 2);
+  assert.equal(new Set(settledHeaders.map(h => h.processReply.itemId)).size, 2);
+  view.openProcesses = [];
+  view.syncTimeline();
+  const [oldSettled, liveSettled] = view.lines.filter(l => !!l.processReply);
+  view.toggleProcess(liveSettled.processReply);
+  assert.deepEqual(view.openProcesses, ['final']);
+  assert.equal(view.processOpen(oldSettled.processReply.itemId), false);
+  assert.equal(view.processOpen(liveSettled.processReply.itemId), true);
 });

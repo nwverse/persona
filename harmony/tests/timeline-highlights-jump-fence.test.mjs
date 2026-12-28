@@ -521,3 +521,76 @@ test('review P2-18: readingEpoch is @Trace observable and an epoch-only restore 
   assert.equal(overlay.active, false);
   assert.deepEqual(s.actions, [], 'stale gesture must not commit after readingEpoch advance');
 });
+
+test('MA P2-2: handleChatLink at= jumps preserve historical stretch and branch displayId while preferring live rows on raw ID collisions', async () => {
+  const handleSrc = conversationSource.slice(
+    conversationSource.indexOf('  private handleChatLink('),
+    conversationSource.indexOf('  @Event onRelated:')
+  );
+  const LinkSurface = new Function(
+    'buildEdgeScrubMarks', 'ConversationFrame', 'ScrollAlign', 'setTimeout', 'resolveChatEntityNavigation', 'tr',
+    'return ' + stripTypeScriptTypes('class LinkSurface {\n' + jumpMethods + '\n' + handleSrc + '\n}', { mode: 'transform' })
+  )(
+    buildEdgeScrubMarks,
+    class { constructor(action) { this.onFrame = action; } },
+    { START: 'start' },
+    () => -1,
+    (address) => {
+      const m = /[?&]at=([^&]+)/.exec(address);
+      return m ? { action: 'jump_message', itemId: decodeURIComponent(m[1]) } : { action: 'external' };
+    },
+    (k) => k
+  );
+
+  function linkHost(lines, viewingHistory = false) {
+    const s = scrubHost(lines, true);
+    const ui = Object.assign(new LinkSurface(), s.ui, {
+      viewingHistory,
+      usesSideSplitPane: false,
+      sideSheetOpen: false,
+      onOpenResource() {},
+      onLink() {}
+    });
+    let loadOlderCalls = 0;
+    s.model.hasMoreMessages = true;
+    s.h.setLoadOlder(async () => { loadOlderCalls++; return false; });
+    return { ...s, ui, getLoadOlderCalls: () => loadOlderCalls };
+  }
+
+  // 1) at= link targeting an already-loaded historical engine stretch row scrolls immediately without paging live history.
+  const s1 = linkHost([prompt('old-only', 'user', true), prompt('live-1')]);
+  s1.ui.handleChatLink('persona://session/m1/chat-1?at=old-only');
+  await new Promise(setImmediate);
+  s1.frame();
+  assert.equal(s1.getLoadOlderCalls(), 0, 'loaded historical stretch target must not trigger loadOlder paging');
+  assert.deepEqual(s1.actions, ['scroll message:stretch:0:previous:old-only']);
+
+  // 2) at= link targeting an already-loaded archived branch row scrolls immediately without paging live history.
+  const branchMsg = new ChatMessage('branch-u1', 'user', 'branch-u1');
+  branchMsg.itemId = 'branch-u1';
+  branchMsg.historical = true;
+  const s2 = linkHost([{ id: 'message:branch-u1', readingId: 'message:branch-u1', message: branchMsg }], true);
+  s2.ui.handleChatLink('persona://session/m1/chat-1?at=branch-u1');
+  await new Promise(setImmediate);
+  s2.frame();
+  assert.equal(s2.getLoadOlderCalls(), 0, 'loaded archived branch target must not trigger loadOlder paging');
+  assert.deepEqual(s2.actions, ['scroll message:branch-u1']);
+
+  // 3) Raw at= link prefers the live row when both stretch and live share raw itemId, while explicit stretch ID hits the stretch.
+  const s3 = linkHost([prompt('shared#0', 'user', true), prompt('shared#0')]);
+  s3.ui.handleChatLink('persona://session/m1/chat-1?at=shared%230');
+  await new Promise(setImmediate);
+  s3.frame();
+  assert.deepEqual(s3.actions, ['scroll message:shared#0', 'read shared']);
+  s3.actions.length = 0;
+  s3.ui.handleChatLink('persona://session/m1/chat-1?at=stretch%3A0%3Aprevious%3Ashared%230');
+  await new Promise(setImmediate);
+  s3.frame();
+  assert.deepEqual(s3.actions, ['scroll message:stretch:0:previous:shared#0']);
+
+  // 4) Unloaded older target still passes empty displayId and falls through to loadOlder pagination.
+  const s4 = linkHost([prompt('live-1')]);
+  s4.ui.handleChatLink('persona://session/m1/chat-1?at=unloaded-old');
+  await new Promise(setImmediate);
+  assert.equal(s4.getLoadOlderCalls(), 1, 'unloaded target must still page through older history');
+});

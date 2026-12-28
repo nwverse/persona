@@ -246,8 +246,14 @@ export struct Conversation {
     const nav = resolveChatEntityNavigation(address, this.model, manager, (kind: string): string => tr(kind === 'todo' ? 'todos' : kind === 'knowledge' ? 'knowledge' : kind === 'conversation' ? 'main_chat' : 'agents'));
     if (nav.action === 'jump_message' && nav.itemId) {
       if (!this.usesSideSplitPane && this.sideSheetOpen) this.sideSheetOpen = false;
-      const idx = this.messages.lineIndexCache.get(this.lines, this.messages.linesPosVersion, 'message', nav.itemId);
-      void this.highlightsStore.jumpToTurn(this.jumpHost(), nav.itemId, idx);
+      let idx = this.messages.lineIndexCache.get(this.lines, this.messages.linesPosVersion, 'message', nav.itemId);
+      if (idx >= 0 && !this.viewingHistory && this.lines[idx]?.message?.historical && this.lines[idx]?.message?.id !== nav.itemId) {
+        const liveIdx = this.lines.findIndex((line: ConversationLine): boolean =>
+          !!line.message && !line.message.historical && (line.message.itemId === nav.itemId || line.message.id === nav.itemId));
+        if (liveIdx >= 0) idx = liveIdx;
+      }
+      const displayId = idx >= 0 ? (this.lines[idx]?.id || '') : '';
+      void this.highlightsStore.jumpToTurn(this.jumpHost(), nav.itemId, idx, 0, displayId);
       return;
     }
     if (nav.action === 'open_resource' && nav.row) { this.onOpenResource(nav.row); return; }
