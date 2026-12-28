@@ -69,6 +69,7 @@ func TestEvaluateShellWrapperOptionsBeforeAndAfterDashC(t *testing.T) {
 		"bash -co pipefail 'git status'",
 		"env -iS 'git status'",
 		"env -S'git status'",
+		"env -uAWS_SECRET git status",
 	}
 	for _, cmd := range safe {
 		if dec := taskboundary.Evaluate(pushBC, home, cwd, cwd, "Bash", "", mustJSON(t, map[string]any{"command": cmd}), nil, nil); dec.Denied() {
