@@ -18,10 +18,11 @@ const (
 
 // DirtyRecord is one unconfirmed session-state snapshot retained across reconnects.
 type DirtyRecord struct {
-	session string
-	version uint64
-	payload []byte
-	resyncs uint8
+	session         string
+	version         uint64
+	payload         []byte
+	resyncs         uint8
+	readonlyAttempt time.Time
 }
 
 func (r DirtyRecord) Session() string { return r.session }
@@ -267,16 +268,21 @@ func (s *StateDirty) ReconcileRemote(remote map[string][]byte) []DirtyRecord {
 	return resend
 }
 
-// A hub that never echoes read-only fields gets one repair per version. Keep the dirty record
+const readonlyResyncInterval = time.Minute
+
+// A hub that never echoes read-only fields gets periodic repairs per version. Keep the dirty record
 // to seed the next connection until the hub actually returns the restriction.
-func (s *StateDirty) firstReadonlyResync(rec DirtyRecord) bool {
+func (s *StateDirty) readonlyResyncDue(rec DirtyRecord) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.entries[rec.session]
-	if !ok || cur.version != rec.version || cur.resyncs != 0 {
+	if !ok || cur.version != rec.version {
 		return false
 	}
-	cur.resyncs++
+	if !cur.readonlyAttempt.IsZero() && time.Since(cur.readonlyAttempt) < readonlyResyncInterval {
+		return false
+	}
+	cur.readonlyAttempt = time.Now()
 	s.entries[rec.session] = cur
 	return true
 }
@@ -359,7 +365,7 @@ func ReconcileMerged[T any](
 				s.ClearClean(id, it.rec.version)
 				continue
 			}
-			if missingReadonlyOnly && !s.firstReadonlyResync(it.rec) {
+			if missingReadonlyOnly && !s.readonlyResyncDue(it.rec) {
 				continue
 			}
 		}
