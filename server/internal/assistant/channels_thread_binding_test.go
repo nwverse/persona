@@ -156,7 +156,7 @@ func TestThreadBindingRefreshAndResetPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !s.refreshThreadBinding(structured, "server", "first") {
+	if s.routeChannel(ctx, &structured, channel.Target{Kind: channel.TargetConversation, MachineID: "server", SessionID: "first"}) != nil {
 		t.Fatal("current binding did not accept the first delivery")
 	}
 	legacy := s.storedThreadBindingForTest("examplechat", testLegacyThreadKey)
@@ -169,7 +169,7 @@ func TestThreadBindingRefreshAndResetPersistence(t *testing.T) {
 
 	clock.advance(time.Hour)
 	now := clock.Now()
-	if !s.refreshThreadBinding(legacy, "server", "second") {
+	if s.routeChannel(ctx, &legacy, channel.Target{Kind: channel.TargetConversation, MachineID: "server", SessionID: "second"}) != nil {
 		t.Fatal("current binding did not accept the second delivery")
 	}
 	var persisted map[string]channelPrefs
@@ -188,7 +188,7 @@ func TestThreadBindingRefreshAndResetPersistence(t *testing.T) {
 	before, _ := store.Raw(channelsKey)
 	failure := errors.New("synthetic binding write failure")
 	store.FailPuts(failure)
-	if err := s.resetThreadBinding(&legacy); !errors.Is(err, failure) || !errors.Is(err, errChannelSettingsWrite) {
+	if err := s.routeChannel(t.Context(), &legacy, channel.Target{Kind: channel.TargetNew}); !errors.Is(err, failure) || !errors.Is(err, errChannelSettingsWrite) {
 		t.Fatalf("reset error = %v, want channel settings write failure", err)
 	}
 	if got, _ := store.Raw(channelsKey); !bytes.Equal(got, before) {
@@ -200,13 +200,13 @@ func TestThreadBindingRefreshAndResetPersistence(t *testing.T) {
 		}
 	}
 	store.FailPuts(nil)
-	if err := s.resetThreadBinding(&legacy); err != nil {
+	if err := s.routeChannel(t.Context(), &legacy, channel.Target{Kind: channel.TargetNew}); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.lookupThreadBinding(structured); got != nil {
 		t.Fatalf("single-format reset left a live topic binding: %+v", got)
 	}
-	if s.refreshThreadBinding(structured, "server", "late") {
+	if s.routeChannel(ctx, &structured, channel.Target{Kind: channel.TargetConversation, MachineID: "server", SessionID: "late"}) == nil {
 		t.Fatal("a late delivery restored a reset binding")
 	}
 	reloaded := newServiceOn(t, f, store)
