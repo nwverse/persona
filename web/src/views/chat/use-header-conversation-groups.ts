@@ -1,13 +1,13 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { isConversationPinned } from "../../lib/assistant-conversation-pins";
 import { isBackgroundSupervisor } from "../../lib/background-supervisor";
 import { availableConversation } from "../../lib/conversation-deleted";
 import { conversationGroups, useGroupPreview } from "../../lib/conversation-groups";
-import { captureGroupWrite, groupProfileCurrent, groupWriteCurrent } from "../../lib/conversation-groups-scope";
+import { captureGroupWrite, groupProfileCurrent, groupWriteCurrent, sameGroupChat, scopeCurrent } from "../../lib/conversation-groups-scope";
 import { autoOrigin, isAside, rowBelongsToAssistant } from "../../lib/conversation-origin-reads";
 import { onDemand } from "../../lib/on-demand";
 import type { AssistantInfo, Session } from "../../lib/types";
-import type { GroupEditorSource } from "../use-sidebar-groups";
+import type { GroupEditorSource, GroupMenuState } from "../use-sidebar-groups";
 
 const picker = onDemand(() => import("./header-conversation-group-menu"));
 
@@ -34,6 +34,23 @@ export function useHeaderConversationGroups(profile: AssistantInfo | null, sessi
   const [editor, setEditor] = useState<GroupEditorSource>();
   const [source, setSource] = useState<GroupEditorSource & { chat: Session }>();
   const lastAnchor = useRef<HTMLElement | null>(null);
+  const editorState = useRef<GroupMenuState>({
+    profile,
+    groups: conversationGroups(profile),
+    chats: chat ? [chat] : [],
+  });
+  useLayoutEffect(() => {
+    editorState.current = {
+      profile,
+      groups: conversationGroups(profile),
+      chats: chat ? [chat] : [],
+    };
+  });
+  const readEditor = useCallback(() => editorState.current, []);
+  const openEditor = useCallback((next: GroupEditorSource) => {
+    setEditor(next.read ? next : { ...next, read: readEditor });
+  }, [readEditor]);
+  const closeEditor = useCallback(() => setEditor(undefined), []);
 
   // Bind once per opening, before loading the picker. A profile refresh must never rebind a visible menu.
   useLayoutEffect(() => {
@@ -44,16 +61,18 @@ export function useHeaderConversationGroups(profile: AssistantInfo | null, sessi
   });
   const current = (s?: GroupEditorSource) => available && s?.chat?.session_id === chat.session_id
     && s.chat.machine_id === chat.machine_id && groupWriteCurrent(s.action);
+  const editorCurrent = (s?: GroupEditorSource) => !!chat && groupProfileCurrent(profile)
+    && !!s?.chat && sameGroupChat(s.chat, chat, profile) && scopeCurrent(s.action.scope);
   const bound = source && source.anchor === anchor && current(source) ? source : undefined;
   const menu = picker.useModule(!!bound);
-  const children = bound && menu?.headerGroupItems({ action: bound.action, chat: bound.chat, edit: setEditor }, bound.anchor, pinnedNow);
+  const children = bound && menu?.headerGroupItems({ action: bound.action, chat: bound.chat, edit: openEditor }, bound.anchor, pinnedNow);
   useLayoutEffect(() => {
     if (pinned && (!available || !anchor.isConnected || (source?.anchor === anchor && !bound))) close();
-    if (editor && !current(editor)) setEditor(undefined);
+    if (editor && !editorCurrent(editor)) setEditor(undefined);
   });
   return {
     group, available, buttonRef, children, pinned,
-    editor, closeEditor: () => setEditor(undefined),
+    editor, closeEditor,
     conversations: editor && profile ? profile.conversations.filter(c => groupable(profile, c)) : [],
   };
 }

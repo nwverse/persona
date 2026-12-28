@@ -172,3 +172,36 @@ it("captures the profile loaded after mount and previews a move until the server
   await vi.waitFor(() => expect(getState().assistant?.conversations[0].tags).toEqual(["Second"]));
   expect(badge()?.title).toBe("Second");
 });
+
+it("keeps the header New group editor open across background profile refreshes and closes when the chat leaves the profile", async () => {
+  layout.visibility = "pinned";
+  await render();
+  const trigger = button(t("chat-chatview.tag_group"));
+  await press(trigger);
+  await press(await waitForRow(t("conversation-groups.new_group")));
+  await vi.waitFor(async () => { await act(async () => {}); expect(document.querySelector('input[aria-label="Group name"]')).toBeTruthy(); });
+
+  const input = document.querySelector<HTMLInputElement>('input[aria-label="Group name"]')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "HeaderDraft");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(input.value).toBe("HeaderDraft");
+
+  // Background profile refresh with a new chat and settings_revision bump keeps the editor and its draft.
+  profile = {
+    ...profile,
+    settings_revision: "rev-2",
+    conversations: [
+      ...profile.conversations,
+      { ...chat, session_id: "other-chat", title: "Other" },
+    ],
+  };
+  await act(async () => { await refreshAssistant(); });
+  expect(document.querySelector<HTMLInputElement>('input[aria-label="Group name"]')?.value).toBe("HeaderDraft");
+
+  // Removing the chat from the profile closes the editor immediately.
+  profile = { ...profile, settings_revision: "rev-3", conversations: [] };
+  await act(async () => { await refreshAssistant(); });
+  expect(document.querySelector('input[aria-label="Group name"]')).toBeNull();
+});
