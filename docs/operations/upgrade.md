@@ -203,7 +203,9 @@ launchctl kickstart -k gui/$(id -u)/com.persona.hub          # macOS
 
 ### Step 1: update to a build with the split
 
-Update as usual: the automatic update, **Update now** in the apps, the install command again with `--hub`, or a direct deploy. The hub's self-update swaps `personad`, `persona-hub` and `persona-manager` together, and rolls them back by itself when the new version doesn't start ([hub-update.md](hub-update.md)). The install command and a direct deploy install the three together too, on the computer that runs the hub. The install command also runs `hub setup` again, which keeps an existing install's mode and says how to switch. On Linux that rerun also moves the hub's service to `persona-hub run` and restarts it, and says so (on a Mac whose agents already run `personad`, they stay on it, and setup says that: Full Disk Access lists `personad`, and moving would need another program added there); the automatic update and a direct deploy leave the service on `personad` until setup runs ([server.md](../server/server.md) ("Programs")).
+Update as usual: the automatic update, **Update now** in the apps, the install command again with `--hub`, or a direct deploy. The hub's self-update swaps `personad`, `persona-hub` and `persona-manager` together (see [which programs roll back together](hub-update.md#programs-swapped-together-with-personad-2026-11-03-533)). The install command and a direct deploy install the three together too, on the computer that runs the hub. The install command also runs `hub setup` again, which keeps an existing install's mode and says how to switch.
+
+With split programs enabled, Linux setup can switch a `personad` systemd unit to `persona-hub run` and restart it when both programs report the same build (`version -v`). A unit under the former service name keeps its program. On a Mac, an existing agent running `personad` normally stays on it because Full Disk Access applies to that program. Replacing the program can still restart the service. Automatic updates and direct deploys keep the existing service target ([server.md](../server/server.md), “Programs”).
 
 **Check:**
 
@@ -217,7 +219,11 @@ expect '"online":true,"deploy":"child"'
 - `install --builtin --check` must print `ready`. It changes nothing. It fails on a build from before the split (`flag provided but not defined: -builtin`), and on Linux without a systemd user instance (`cannot install its service`); then follow [No service manager](#no-service-manager).
 - `hub.json` is unchanged: the same `token`, no `assistant.mode`.
 
-**Way back:** the update's own rollback is automatic. By hand, put `bin/` back and restart the hub's service. Replace each file by a rename, never by writing into it: the running hub's binary can't be written over (`Text file busy`). Put the links in `bin/` back as they were: `bin/` keeps the binary under its former name too, one of the two names a link to the other (which one depends on how the install began), and an update by the install command can turn that around.
+**Way back:** For a controlled switch, follow the [switch journal](hub-update.md#controlled-switch-journal) first. If it blocks rollback, keep the recovery records and do not start the previous programs. An ordinary self-update can roll back automatically.
+
+For a manual return to the pre-split build, first check the [service and backups](#in-place-upgrade-for-existing-installs). If setup moved the hub's service to `persona-hub`, switch it back **before** restoring `bin/`, while the split build is still installed (`PERSONA_SPLIT_PROGRAMS=0 "$PD" hub setup`). Otherwise the service would keep starting the newer program.
+
+Restore `bin/` and restart the hub's service. Replace files by rename to avoid `Text file busy`. Preserve the original links between `personad` and its former name. Either name can be the link, and reinstalling can reverse it.
 
 ```sh
 R="$BK/restore"; mkdir -p "$R" && tar xzf "$BK/data.tgz" -C "$R" "$(basename "$DATA")/bin"
@@ -228,7 +234,7 @@ for f in "$R/$(basename "$DATA")/bin/"*; do
 done
 ```
 
-When the update left `.prev` copies, `cp -p "$PD.prev" "$PD.new" && mv -f "$PD.new" "$PD"` does the same for `personad`; `persona-hub.prev` and `persona-manager.prev` beside it go back the same way. One of the two without a `.prev` came with this update: it stays, and nothing starts it while the services run `personad`. If setup moved the hub's service to `persona-hub` (the install command's rerun), move it back before you put `bin/` back, with this build still in place: `PERSONA_SPLIT_PROGRAMS=0 "$PD" hub setup`. A build from before has no `persona-hub`, and the unit would go on starting the newer one. If `$PD` is itself a link (some installs under the former name), do it on the file the link names.
+If you use `.prev` copies instead, resolve `$PD` to the file it names first if it is a link. `cp -p "$PD.prev" "$PD.new" && mv -f "$PD.new" "$PD"` restores `personad`. Restore `persona-hub.prev` and `persona-manager.prev` the same way when present. A program introduced by this update can stay in place while the services run `personad`.
 
 ### Step 2: switch with setup
 

@@ -1281,7 +1281,7 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
      (`scripts/release/publish.sh`), so "listed in the manifest but not uploaded yet" cannot happen;
    - Restart interrupted downloads, at most 3 attempts; rename the temporary file only after the download finishes.
    - Every file comes from where the release checked stays, its tag on GitHub, so a release published since the check cannot serve its files in its place; another source is read once more when a download does not match, to tell a newer release from a broken download ("Update source", #9263).
-   - The downloads live only as long as the update: `<build>/` is removed when the update fails (download, check, swap or restart), once it is confirmed and its node binaries are in place, and when it goes back. A hub start also removes every other `<build>/` (one that went back through the watchdog or the entry process, which run the old build, or one an older build left), keeping only the one it is confirming.
+   - The hub prunes stale downloads at startup. It can keep `<build>/` for recovery or to finish an update, even after confirmation (see “Finishing record” below).
 2. **Verify**:
    - Continue only if both sha256 values match the manifest; otherwise delete the download and report an error, leaving the current binary untouched;
    - After decompression, run `<new> version` once; it must report the manifest's version and the `release` channel.
@@ -1309,13 +1309,13 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
      Carry the socket passed by systemd along (`LISTEN_FDS`, `osproc.ExecKeepingListeners`; this step used to be missing, so the new process failed because the port was occupied);
      restart under the same process id, without relying on the service manager.
    - The local node is a child process of the hub and exits with it; the new hub starts it with the new binary. It runs as the `personad` beside the manager's program (or as that program when no `personad` of its build is there), and as `persona-node` only when one of the new build is beside it, which the update does not put there ([../server/server.md](../server/server.md) ("Programs")).
-7. **Confirm**: on startup the new hub sees `pending.json`; success requires all three conditions below (delete pending, write update history, broadcast "Updated to …"):
-   - HTTP is up;
-   - The database is connected;
-   - Every machine that was online before restart reconnects within 2 minutes (offline machines do not count).
+7. **Confirm**: once the hub is listening, an ordinary release update waits for the database to respond, previously online computers to reconnect and any required child manager check to pass.
+
+   After a [controlled switch](#controlled-switch-journal) commits, the database must respond and any built-in manager running as a child or bound service must connect with the target version.
+   If those checks still fail after two minutes, the hub logs the delay and keeps waiting. Once they pass, it logs any previously online computers still missing and proceeds with confirmation.
+
+   Ordinary release confirmation deletes `pending.json` before publishing node packages and writing history. Controlled and development updates use the finishing record below.
    After confirmation cleanup, a local slot checks every 30 seconds for idle before [refreshing the replaced edge](hub-restart.md#blue-green-switching-the-hubs-edge-internalhubedge).
-   An ordinary confirmation still deletes `pending.json` first and keeps no record of the work after it. This version already reads
-   such a record (below), so that a later one can start writing it.
    This separate handoff never uses the earlier **Update Now** override. The replacement edge advertises its own controlled cutover protocol.
 
    **Finishing record**: `update/development/adopting.json` with `install_complete: true` and either no `controlled_attempt` or one
@@ -1332,8 +1332,8 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
    - Until the file is gone, new updates, `hub switch`, `deploy.sh`, a Manager that follows the Hub's programs and the conversion of
      reused tools all wait, whatever the file says (`update.AdoptionUnresolved`). A file for another build is never finished or removed
      automatically.
-8. **Rollback**, two layers:
-   - **The new process itself**: if conditions are not met within 2 minutes, or startup count exceeds 3 (repeated crashes under a service manager), replace with `.prev` and `exec` it.
+8. **Rollback** for ordinary updates. For a controlled switch, the [journal](#controlled-switch-journal) determines whether rollback is allowed.
+   - **The new process itself** attempts rollback if the ordinary confirmation checks still fail after two minutes or the startup count exceeds 3 (repeated crashes under a service manager). On success it restores the previous programs and runs the previous hub.
      If the startup count cannot be written to `pending.json` (disk full, read-only, wrong directory owner), roll back immediately too: without a stored count, repeated crashes can never reach 3 (#2613).
      The count only replaces a marker that is still there. When the watchdog claimed it meanwhile, this start is not counted and the update stays unconfirmed until the watchdog replaces the program.
      If the directory remains unwritable (read-only, wrong owner), the rollback record cannot be written and `pending.json` cannot be deleted either: this rollback does not enter history, mark a bad version or send a push; after 3 minutes the watchdog restarts the already-rolled-back hub once more, and every later startup logs a deletion failure.

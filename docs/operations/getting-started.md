@@ -8,7 +8,7 @@ If you're comfortable with the command line and want to build and deploy it your
 ## Persona has three parts
 
 - **hub**: the home switchboard. It runs on a computer or NAS that stays on. Your messages, settings and memory are stored here, and only on your own machine. One per household is enough.
-- **Your computers**: where Persona does the work: reading files, running programs, writing code. If Claude Code was installed on the hub machine before you installed the hub, that machine counts as one automatically; if you add Claude Code only after installing the hub, it doesn't (see "Connect a computer").
+- **Your computers**: where Persona does the work, from reading files to running programs and writing code. The hub machine can be [your first computer](#connect-a-computer).
 - **Phone / web**: the remote control. See what it's doing and tap **Allow** before it acts. Scan a code once to connect; it reconnects automatically after that.
 
 You also need a **model**, Persona's brain: if you already use Claude Code, use that; if you have an API key, paste it in; if you have neither, the wizard tells you where to sign up.
@@ -34,7 +34,7 @@ The hub and the relay are both in the public repository (`server/internal/hub`, 
 
 | What you have | Where the hub goes | How far you can get now |
 | --- | --- | --- |
-| An always-on Linux computer (mini PC, old desktop) + a phone | That Linux machine | The smoothest path: paste one command to install the hub, scan with the phone, connect a model. Install Claude Code on that machine before the hub, and you don't need another computer |
+| An always-on Linux computer (mini PC, old desktop) + a phone | That Linux machine | Paste one command to install the hub, scan with the phone and connect a model. Install Claude Code first to use that machine as your computer too. |
 | Only a Mac + a phone | This Mac | Install Docker Desktop or OrbStack first (the hub's database runs on it), then paste one command. When you close the lid, Persona rests too |
 | A Mac laptop + an always-on Linux | Linux | Install the hub on Linux and connect the Mac as "your computer". Persona Link on the Mac currently has to be built yourself |
 | A NAS (Synology, QNAP, etc.) | The NAS's Docker | The hub installs, but no work can happen on the NAS, so you must add another computer. The install package currently needs a GitHub login to download; suited to people who know Docker, see [docker.md](docker.md) |
@@ -56,7 +56,7 @@ If you have an always-on computer, put the hub on it. A laptop works as the hub 
 
 ## Install the hub: paste one command
 
-This step uses the terminal, and you do it once, only on the hub machine. If you want the hub machine to do work too, install Claude Code on it before installing the hub: the hub installer checks whether this machine has Claude Code, counts it as a computer only if it does, and never checks again.
+Open a terminal on the hub machine for this step. If you want it to do work too, install Claude Code first (see [Connect a computer](#connect-a-computer)).
 The phone and web side never need the terminal; installing Claude Code on a computer and connecting a Linux computer will need it, and even then it's just pasting one line.
 
 1. Open **Terminal** on the computer that will be the hub. Mac: press Command + Space, type "Terminal", press Return. Linux: find "Terminal" in the app list.
@@ -77,7 +77,7 @@ The phone and web side never need the terminal; installing Claude Code on a comp
    - the admin page address, where you can set an admin password. You can do this later.
 
 When a step says something is wrong, the "Next step" line below it says what to do. The most common one is "this computer is missing a database": on a Mac install Docker Desktop or OrbStack, on Linux install Docker, then paste the same command again.
-Steps already done aren't redone, so rerunning is safe; if the QR code expires, get a new one as in "Pair again" below.
+Running the installer again can replace the hub programs and restart the service. If you just need a new QR code, see [Pair again](#pair-again).
 
 ## Connect your phone by scanning
 
@@ -104,13 +104,13 @@ A phone that's already connected can let other devices in, without going back to
 
 ## Pair again
 
-A pairing QR code is valid for 10 minutes and works once. To get a new one, open **Terminal** on the hub machine and run:
+A pairing QR code works once and expires after 10 minutes. For a hub in Docker, [get the code inside the container](docker.md#install). For a native installation, open **Terminal** on the hub machine as the user who runs the hub. Run this command to get a new code.
 
 ```sh
 personad hub pair
 ```
 
-It prints a new QR code and a pairing link, just like the end of the install. If the terminal answers `command not found`, run `~/.persona/bin/personad hub pair` instead. Pasting the install command again works too: it redoes nothing that's already done and ends with a new code. For a hub in Docker on a NAS, see [docker.md](docker.md).
+It prints a new QR code and a pairing link. If the terminal says `command not found`, the default install uses `~/.persona/bin/personad hub pair`. For an older name or a custom location, use [the installed program and data directory](upgrade.md#before-you-start).
 
 | What happened | What to do |
 | --- | --- |
@@ -122,8 +122,8 @@ It prints a new QR code and a pairing link, just like the end of the install. If
 
 ## Connect a computer
 
-If Claude Code was installed on the hub machine before the hub, that machine is already your first computer and you can skip this section.
-If you added Claude Code to it only after installing the hub, run the hub install command (`personad hub setup`) once more in a terminal and it adds that machine as your first computer; you can also add it by hand (see "Advanced").
+If your hub machine already appears in **Machines**, you can skip this step.
+If no computer is registered, running `personad hub setup` on the hub machine can add it as your first computer. This works on a Mac or Linux outside Docker with local work enabled and Claude Code or Herdr installed. Setup can restart the hub. You can also add the computer by hand (see “Advanced”).
 
 To add another computer (say, your Mac laptop), here is how on the web (the apps work the same; see below):
 
