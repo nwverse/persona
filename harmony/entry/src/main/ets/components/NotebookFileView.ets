@@ -203,11 +203,11 @@ struct NotebookHtmlOutput {
         .minFontScale(Tokens.typeMinScale('caption'))
         .maxFontScale(Tokens.typeMaxScale('caption'))
         .onClick((): void => {
-          if (this.showText) {
-            this.attached = false;
-            this.showText = false;
-          } else {
-            this.enterTextMode();
+          this.showText = !this.showText;
+          this.attached = false;
+          this.docPending = false;
+          if (!this.showText && this.attached) {
+            this.loadSnippet();
           }
         })
         .id('file.notebook.html.toggle.' + String(this.outputKey))
