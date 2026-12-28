@@ -1,0 +1,378 @@
+package historyadapt
+
+import (
+	"cmp"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/nwverse/persona/sdk/go/history"
+	"github.com/nwverse/persona/sdk/go/textfmt"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/knowledgeuihost"
+)
+
+// The switch owns the lifetime of a round. Exchange performs one instruction,
+// with no scheduling loop or alternative execution path.
+type stepRound struct {
+	slot     extmgr.Installation
+	host     knowledgeuihost.Host
+	assets   assistantwire.KBHistoryAssets
+	id       string
+	revision uint64
+	sources  []*boundSource
+	chats    map[string]*boundChat
+	pending  *issuedPage
+	closed   bool
+}
+type boundSource struct {
+	view   stepSource
+	config history.KBHistorySource
+	start  time.Time
+	owner  string
+	media  bool
+	fence  func(func() error) error
+	chats  []*boundChat
+}
+
+func openSteps(ctx context.Context, h knowledgeuihost.Host, slot extmgr.Installation, now time.Time) (*stepRound, error) {
+	a, err := h.HistoryAssets(ctx)
+	if err != nil {
+		return nil, stepNotice(ctx, h, err)
+	}
+	cfg := h.History(ctx)
+	if _, stop := a.ReadStop(); stop || !cfg.On() || a.ReadOnly() {
+		return nil, history.ErrHistoryNotApproved
+	}
+	r := &stepRound{slot: slot, host: h, assets: a, id: rand.Text(), revision: a.HistoryRevision(), chats: map[string]*boundChat{}}
+	list, err := h.Archives(ctx)
+	if err != nil {
+		return nil, stepNotice(ctx, h, err)
+	}
+	for _, archive := range list {
+		s, ok := cfg.Source(archive.ID)
+		if !archive.History || !ok {
+			continue
+		}
+		p, found, err := a.LoadPlan(s.Name)
+		if err != nil {
+			return nil, stepNotice(ctx, h, history.ErrHistoryNotApproved)
+		}
+		if !found || p.ApprovedAt() == nil {
+			continue
+		}
+		owner, fence, err := slot.BindMessaging(ctx, s.Name)
+		if err == nil {
+			err = r.offer(ctx, archive, s, p, owner, fence, now)
+		}
+		if err != nil {
+			return nil, stepNotice(ctx, h, err)
+		}
+	}
+	if len(r.sources) == 0 {
+		return nil, history.ErrHistoryNotApproved
+	}
+	return r, nil
+}
+
+func stepNotice(ctx context.Context, h knowledgeuihost.Host, err error) error {
+	key := "assistant-kb_history.step_access"
+	if errors.Is(err, errVersion) {
+		key = "assistant-kb_history.step_update"
+	}
+	l := h.Lang(ctx)
+	h.Notify(ctx, i18n.T(l, "assistant-kb_history.stopped_title"), i18n.T(l, key))
+	return err
+}
+
+func (r *stepRound) offer(ctx context.Context, archive history.ArchiveSource, cfg history.KBHistorySource, p assistantwire.KBHistoryPlan, owner string, fence func(func() error) error, now time.Time) error {
+	if cfg.SearchIndexNeeded() && !r.assets.Indexed() {
+		return history.ErrHistoryNotApproved
+	}
+	switch cfg.Profile {
+	case "", "careful", "standard", "local":
+	default:
+		return errStep
+	}
+	limit := history.HistoryMost
+	for _, v := range []int{cfg.PageLimit, archive.HistoryPageLimit} {
+		if v > 0 {
+			limit = min(limit, v)
+		}
+	}
+	s := &boundSource{config: cfg, owner: owner, start: now, media: archive.Media && cfg.Media.Allows(), fence: fence,
+		view: stepSource{Ref: rand.Text(), Limit: limit, Anchors: archive.HistoryAnchors, Local: archive.HistoryLocalAnchors, Settings: cfg}}
+	if err := r.current(ctx, s); err != nil {
+		return err
+	}
+	rules := r.assets.Selection()
+	if rules.Stopgap() {
+		return history.ErrHistorySelectionUnavailable
+	}
+	refs := map[string]string{}
+	for chat := range p.Chats() {
+		need := rules.Need(cfg.Name, chat)
+		if !need.Read {
+			continue
+		}
+		filing := cmp.Or(chat.Source, cfg.Name)
+		if filing != archive.ID && !slices.Contains(archive.Sources, filing) {
+			return history.ErrHistoryNotApproved
+		}
+		read := history.KBHistoryRead{Source: cfg.Name, Chat: chat, Need: need}
+		if _, err := r.assets.Authorize(ctx, read); err != nil {
+			return err
+		}
+		c := &boundChat{source: s, read: read, id: textfmt.SafeID(filing + "-" + chat.ID), rules: rules.Anchors(cfg.Name, filing),
+			view: stepChat{Ref: rand.Text(), Plan: need, Cutoff: r.assets.CutoffFor(need.Days).UTC()}}
+		if err := r.load(c, ""); err != nil {
+			return err
+		}
+		s.view.ModeChanged = s.view.ModeChanged || c.previous.DeferredFill != "" && c.previous.DeferredFill != archive.HistoryFill
+		refs[chat.ID] = c.view.Ref
+		r.chats[c.view.Ref] = c
+		s.chats = append(s.chats, c)
+	}
+	s.view.Settings.Name = ""
+	s.view.Settings.RunLast = chatRefs(cfg.RunLast, refs)
+	s.view.Settings.DeferChats = chatRefs(cfg.DeferChats, refs)
+	r.sources = append(r.sources, s)
+	return nil
+}
+
+func chatRefs(raw []string, refs map[string]string) []string {
+	var out []string
+	for _, name := range raw {
+		name = strings.TrimSpace(name)
+		for id, ref := range refs {
+			_, tail, ok := strings.Cut(id, "-")
+			if name != "" && (name == id || ok && name == tail) && !slices.Contains(out, ref) {
+				out = append(out, ref)
+			}
+		}
+	}
+	return out
+}
+
+func (r *stepRound) load(c *boundChat, before string) error {
+	st, exists, err := r.assets.HistoryState(c.id)
+	if err != nil {
+		return err
+	}
+	if exists {
+		if st.Source != cmp.Or(c.read.Chat.Source, c.read.Source) || st.SourceID != "" && string(st.SourceID) != c.read.Chat.ID || st.Connector != "" && st.Connector != c.read.Source ||
+			(st.Connector == "" || st.SourceID == "") && !r.assets.HasArchive(c.id) || st.Read < 0 || st.Written < 0 || st.Plan != nil && (c.view.Plan.Wider(*st.Plan) || st.Plan.IgnoreBotSenders != c.view.Plan.IgnoreBotSenders && (st.Positions != nil || st.Filter != nil)) {
+			return history.ErrHistoryNotApproved
+		}
+	}
+	switch st.State {
+	case "", history.HistoryRunning, history.HistoryPaused, history.HistoryDeferred, history.HistoryDone, history.HistoryError, history.HistoryUnreadable:
+	default:
+		return history.ErrHistoryNotApproved
+	}
+	c.previous = st
+	v := &c.view
+	v.Before = ""
+	if st.Cursor != "" {
+		if before == "" {
+			before = rand.Text()
+		}
+		v.Before = before
+	}
+	v.State, v.Positions = st.State, st.Positions
+	v.RetryAt, v.Retries, v.Stalls, v.ZeroYield, v.RetryLast = st.RetryAt.UTC(), st.Retries, st.Stalls, st.ZeroYieldRetries, st.RetryLast
+	v.Ring, v.Older, v.OlderMention = nil, 0, 0
+	if f := st.Filter; f != nil {
+		v.Older, v.OlderMention = min(v.Plan.Context, f.Older), min(v.Plan.MentionContext, f.OlderMention)
+		for _, m := range f.Ring {
+			v.Ring = append(v.Ring, c.message(m))
+		}
+	}
+	return nil
+}
+
+func (r *stepRound) current(ctx context.Context, s *boundSource) error {
+	cfg := r.host.History(ctx)
+	live, ok := cfg.Source(s.config.Name)
+	if !cfg.On() || !ok || !reflect.DeepEqual(live, s.config) || r.assets.HistoryRevision() != r.revision {
+		return history.ErrHistoryNotApproved
+	}
+	if _, stop := r.assets.ReadStop(); stop {
+		return history.ErrHistoryNotApproved
+	}
+	if err := s.fence(nil); err != nil {
+		return err
+	}
+	if ok, err := r.assets.Handoff(ctx, s.config.Name, s.owner, s.media, nil); err != nil || !ok {
+		return history.ErrHistoryNotApproved
+	}
+	return nil
+}
+
+func (r *stepRound) authorized(ctx context.Context, c *boundChat) error {
+	if err := r.current(ctx, c.source); err != nil {
+		return err
+	}
+	if _, err := r.assets.Authorize(ctx, c.read); err != nil {
+		return err
+	}
+	prev, _, err := r.assets.HistoryState(c.id)
+	if err != nil || !reflect.DeepEqual(prev, c.previous) {
+		return history.ErrHistoryNotApproved
+	}
+	return nil
+}
+
+func (r *stepRound) request(ctx context.Context, now time.Time) (stepRequest, error) {
+	req := stepRequest{Version: stepVersion, Round: r.id, Now: now.UTC()}
+	if r.closed {
+		return req, errStep
+	}
+	for _, s := range r.sources {
+		if err := r.current(ctx, s); err != nil {
+			return req, err
+		}
+		v := s.view
+		for _, c := range s.chats {
+			v.Chats = append(v.Chats, c.view)
+		}
+		req.Sources = append(req.Sources, v)
+	}
+	if r.pending != nil {
+		req.Page = &r.pending.view
+	}
+	return req, nil
+}
+
+func (r *stepRound) exchange(ctx context.Context, now time.Time) (wake time.Time, err error) {
+	defer func() {
+		if err != nil {
+			r.closed = true
+			stepNotice(ctx, r.host, err)
+		}
+	}()
+	req, err := r.request(ctx, now)
+	if err != nil {
+		return wake, err
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return wake, err
+	}
+	var response json.RawMessage
+	if _, err = r.slot.CallJSON(ctx, http.MethodPost, "/step", data, "", &response); err != nil {
+		if status, _ := extmgr.AnswerStatus(err); status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
+			return wake, errVersion
+		}
+		return wake, err
+	}
+	return r.accept(ctx, response, now)
+}
+
+func (r *stepRound) accept(ctx context.Context, raw json.RawMessage, now time.Time) (time.Time, error) {
+	var wake time.Time
+	if r.closed || ctx.Err() != nil {
+		return wake, errStep
+	}
+	op, err := decodeStep(raw, r.id)
+	if err != nil {
+		return wake, err
+	}
+	switch op.Op {
+	case "done":
+		if r.pending != nil {
+			return wake, errStep
+		}
+		r.closed = true
+		return wake, nil
+	case "read", "anchors":
+		c := r.chats[op.Chat]
+		if c == nil || r.pending != nil {
+			return wake, errStep
+		}
+		if err := r.authorized(ctx, c); err != nil {
+			return wake, err
+		}
+		p, err := r.read(ctx, c, op, now)
+		if err == nil {
+			r.pending = p
+		}
+		return wake, err
+	case "wait":
+		if !op.UntilWait.After(now) {
+			return wake, errStep
+		}
+		wake = op.UntilWait
+		r.closed = true
+		if r.pending == nil {
+			if op.Page != "" {
+				return time.Time{}, errStep
+			}
+			return wake, nil
+		}
+	}
+	p := r.pending
+	if p == nil || p.view.Ref != op.Page {
+		return time.Time{}, errStep
+	}
+	c := p.chat
+	if err := r.authorized(ctx, c); err != nil {
+		return time.Time{}, err
+	}
+	page := c.checkpoint()
+	if op.Op == "wait" {
+		page.Next.State = history.HistoryPaused
+		page.Next.RetryAt = wake
+		if p.view.Deferred {
+			page.Next.Deferred++
+			page.Next.DeferredReason = p.view.Reason
+			page.Next.DeferredFill = p.fill
+		}
+		if p.view.Retry {
+			if p.view.Remaining <= 0 || page.Next.RetryLast > 0 && p.view.Remaining >= page.Next.RetryLast {
+				page.Next.Stalls++
+			} else {
+				page.Next.Stalls = 0
+			}
+			page.Next.Retries++
+			page.Next.ZeroYieldRetries++
+			page.Next.RetryLast = p.view.Remaining
+		}
+	} else if page, err = p.prove(op); err != nil {
+		return time.Time{}, err
+	}
+	page.Revision, page.Owner, page.Media, page.Fence = r.revision, c.source.owner, c.source.media, c.source.fence
+	page.Next.UpdatedAt = now.UTC()
+	if page.Media && len(page.Messages) > 0 {
+		page.Window.Download = func(ctx context.Context, ref string) (history.Media, error) {
+			if err := r.authorized(ctx, c); err != nil {
+				return history.Media{}, history.ErrHistoryNotApproved
+			}
+			m, err := r.host.ArchiveMedia(ctx, c.read.Source, ref)
+			if r.authorized(ctx, c) != nil {
+				return history.Media{}, history.ErrHistoryNotApproved
+			}
+			return m, err
+		}
+	}
+	if err = r.assets.CommitPage(ctx, page); err != nil {
+		return time.Time{}, err
+	}
+	r.pending = nil
+	if p.search != nil && op.Op == "commit" {
+		c.recordSearch(p.search)
+	}
+	before := c.view.Before
+	if !p.positional && p.search == nil && op.Op == "commit" {
+		before = p.view.Next
+	}
+	return wake, r.load(c, before)
+}

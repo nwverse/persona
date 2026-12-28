@@ -4,6 +4,11 @@
   Keep updates that bypass insertion separate, and test duplicate and failed inserts as well as POST and PATCH.
   A callback at individual routes misses internal writers; retaining those callbacks after adding the hook doubles sends.
 
+- Test history replay with the live archive on both sides of the crash (#45673). Replaying a page twice hides
+  two failures. A daily batch can repeat its rows, and two different IDs can render as one line in a minute.
+  Check the receipt again after a download under the chat lock. Keep source identity separate from its display
+  name and account selector, which can be empty for a signed-in single-account source.
+
 - How one task runs belongs on that task, not in the conversation (#44328). The Codex terminal notice came back
   twice because each fix exempted the reported permission mode and deduplicated per to-do, while every new review is a
   new to-do. When a line repeats per task, move it to the task's card and stop writing the row. Check that its text is
