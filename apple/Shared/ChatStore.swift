@@ -1097,6 +1097,16 @@ final class ChatStore {
     ) {
         loadingCachedHistory = false
         fullHistoryLoadTask = nil
+        let shouldSave = pendingSaveAfterFullHistory
+        let shouldFlush = pendingFlushAfterFullHistory
+        pendingSaveAfterFullHistory = false
+        pendingFlushAfterFullHistory = false
+        defer {
+            if shouldSave {
+                scheduleSave()
+                if shouldFlush { cacheSaver.flush() }
+            }
+        }
         guard let full, history == expectedHistory, clearFloorSeq == expectedClearFloor else { return }
         let floor = clearFloorSeq ?? 0
         let earliestSeq = items.first?.seq
@@ -1105,7 +1115,7 @@ final class ChatStore {
             if let earliestSeq, item.seq >= earliestSeq { return false }
             return itemRevisions[item.id] == nil
         }
-        let nextHasMore = loadedOnce ? hasMore : full.hasMore
+        let nextHasMore = hasAuthoritativeStart ? hasMore : full.hasMore
         guard !older.isEmpty || nextHasMore != hasMore else { return }
         if !older.isEmpty {
             items = older + items
@@ -1805,6 +1815,9 @@ final class ChatStore {
                 self.hasMore = self.hasMore || hasMore
             } else {
                 self.hasMore = hasMore
+                if !hasMore && reachesStart && !loadingCachedHistory {
+                    hasAuthoritativeStart = true
+                }
             }
         }
         if backlog && !fallback { loadedOnce = true }
@@ -2278,18 +2291,34 @@ final class ChatStore {
     @ObservationIgnored private var keepsCache = true
     /// A continuation from a different history cannot replace the cached tail until a baseline arrives.
     @ObservationIgnored private var awaitsCacheBaseline = false
+    @ObservationIgnored private var pendingSaveAfterFullHistory = false
+    @ObservationIgnored private var pendingFlushAfterFullHistory = false
+    @ObservationIgnored private var hasAuthoritativeStart = false
 
-    func flushCache() { cacheSaver.flush() }
+    func flushCache() {
+        if loadingCachedHistory {
+            if pendingSaveAfterFullHistory { pendingFlushAfterFullHistory = true }
+            return
+        }
+        cacheSaver.flush()
+    }
 
     func stopCaching() {
         keepsCache = false
+        pendingSaveAfterFullHistory = false
+        pendingFlushAfterFullHistory = false
         cacheSaver.cancel()
     }
 
     private func scheduleSave() {
         guard keepsCache, !awaitsCacheBaseline, !partial, !hasFallbackItems else { return }
+        if loadingCachedHistory {
+            pendingSaveAfterFullHistory = true
+            return
+        }
         cacheSaver.run { [weak self] in
-            guard let self, self.keepsCache, !self.awaitsCacheBaseline, !self.partial, !self.hasFallbackItems else { return }
+            guard let self, self.keepsCache, !self.awaitsCacheBaseline, !self.partial, !self.hasFallbackItems,
+                  !self.loadingCachedHistory else { return }
             ChatCache.queueSave(key, items: items, hasMore: hasMore, history: history, covered: covered,
                                 committedToSeq: committedToSeq, clearFloorSeq: clearFloorSeq, in: cacheFolder)
         }
@@ -2386,6 +2415,7 @@ final class ChatStore {
             hasFallbackItems = false
             anchored = true
             self.hasMore = hasMore
+            hasAuthoritativeStart = true
             clearItemsLoadError()
         }
         if let h = span.history { history = h }
@@ -2440,6 +2470,7 @@ final class ChatStore {
     func prependNative(_ older: [Item], hasMore: Bool) {
         let changed = self.hasMore != hasMore
         self.hasMore = hasMore
+        hasAuthoritativeStart = true
         if older.isEmpty {
             if changed { scheduleSave() }
             return
@@ -3472,12 +3503,19 @@ nonisolated final class ChatPrewarmCache: Sendable {
         let root: URL?
     }
 
+    private struct GroupScope: Hashable, Sendable {
+        let group: String
+        let root: URL?
+    }
+
     private struct State: Sendable {
         var entries: [CacheKey: Prewarmed] = [:]
         var order: [CacheKey] = []
         var totalItems = 0
         var generation: UInt64 = 0
+        var lastClearGeneration: UInt64 = 0
         var invalidatedAt: [CacheKey: UInt64] = [:]
+        var groupInvalidatedAt: [GroupScope: UInt64] = [:]
     }
 
     let maxEntries: Int
@@ -3513,13 +3551,19 @@ nonisolated final class ChatPrewarmCache: Sendable {
         state.withLock { $0.totalItems }
     }
 
+    var currentGeneration: UInt64 {
+        state.withLock { $0.generation }
+    }
+
     func store(_ entry: Prewarmed, for key: SessionKey, in root: URL? = nil, expectedGeneration: UInt64? = nil) {
         guard entry.items.count <= maxTotalItems else { return }
         let cacheKey = CacheKey(key: key, root: root)
+        let groupScope = GroupScope(group: key.group, root: root)
         state.withLock { s in
             if let expectedGeneration {
-                if let inv = s.invalidatedAt[cacheKey], inv > expectedGeneration { return }
-                if s.generation > expectedGeneration && s.entries.isEmpty && s.order.isEmpty { return }
+                if expectedGeneration < s.lastClearGeneration { return }
+                if let groupInv = s.groupInvalidatedAt[groupScope], expectedGeneration < groupInv { return }
+                if let keyInv = s.invalidatedAt[cacheKey], expectedGeneration < keyInv { return }
             }
             if let existing = s.entries.removeValue(forKey: cacheKey) {
                 s.totalItems = max(0, s.totalItems - existing.items.count)
@@ -3577,15 +3621,26 @@ nonisolated final class ChatPrewarmCache: Sendable {
                 s.totalItems = max(0, s.totalItems - removed.items.count)
                 s.order.removeAll { $0 == cacheKey }
             }
-            if s.invalidatedAt.count > maxEntries * 4 {
-                s.invalidatedAt.removeAll(keepingCapacity: true)
+            let limit = maxEntries * 4
+            if s.invalidatedAt.count > limit {
+                // Prune oldest half while advancing `lastClearGeneration` so no older in-flight prewarm can ever slip past.
+                let sorted = s.invalidatedAt.sorted { $0.value < $1.value }
+                let dropCount = s.invalidatedAt.count - limit / 2
+                var prunedMax: UInt64 = 0
+                for (oldKey, gen) in sorted.prefix(dropCount) {
+                    s.invalidatedAt.removeValue(forKey: oldKey)
+                    prunedMax = max(prunedMax, gen)
+                }
+                s.lastClearGeneration = max(s.lastClearGeneration, prunedMax)
             }
         }
     }
 
     func invalidateGroup(_ group: String, in root: URL? = nil) {
+        let scope = GroupScope(group: group, root: root)
         state.withLock { s in
             s.generation &+= 1
+            s.groupInvalidatedAt[scope] = s.generation
             let matching = s.order.filter { $0.key.group == group && $0.root == root }
             for cacheKey in matching {
                 s.invalidatedAt[cacheKey] = s.generation
@@ -3594,16 +3649,29 @@ nonisolated final class ChatPrewarmCache: Sendable {
                 }
             }
             s.order.removeAll { $0.key.group == group && $0.root == root }
+            let limit = maxEntries * 4
+            if s.groupInvalidatedAt.count > limit {
+                let sorted = s.groupInvalidatedAt.sorted { $0.value < $1.value }
+                let dropCount = s.groupInvalidatedAt.count - limit / 2
+                var prunedMax: UInt64 = 0
+                for (oldScope, gen) in sorted.prefix(dropCount) {
+                    s.groupInvalidatedAt.removeValue(forKey: oldScope)
+                    prunedMax = max(prunedMax, gen)
+                }
+                s.lastClearGeneration = max(s.lastClearGeneration, prunedMax)
+            }
         }
     }
 
     func clear() {
         state.withLock { s in
             s.generation &+= 1
+            s.lastClearGeneration = s.generation
             s.entries.removeAll()
             s.order.removeAll()
             s.totalItems = 0
             s.invalidatedAt.removeAll()
+            s.groupInvalidatedAt.removeAll()
         }
     }
 }

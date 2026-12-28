@@ -23,7 +23,8 @@ final class ChatTrace {
     private let saver: Throttle
     private let folder: URL?
     private let clock: () -> Date
-    private var observers: [NSObjectProtocol] = []
+    private var dirty = false
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
     init(load: Bool = true, folder: URL? = nil, saveGap: Duration = .seconds(30),
          observeLifecycle: Bool = false, clock: @escaping () -> Date = { .now }) {
@@ -35,19 +36,30 @@ final class ChatTrace {
         self.clock = clock
         #if canImport(UIKit)
         if observeLifecycle {
-            let names: [Notification.Name] = [
+            let asyncNames: [Notification.Name] = [
                 UIApplication.willResignActiveNotification,
                 UIApplication.didEnterBackgroundNotification,
-                UIApplication.willTerminateNotification,
             ]
-            for name in names {
+            for name in asyncNames {
                 let token = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { @Sendable [weak self] _ in
                     MainActor.assumeIsolated { self?.flush() }
                 }
                 observers.append(token)
             }
+            let terminateToken = NotificationCenter.default.addObserver(
+                forName: UIApplication.willTerminateNotification, object: nil, queue: .main
+            ) { @Sendable [weak self] _ in
+                MainActor.assumeIsolated { self?.flushSync() }
+            }
+            observers.append(terminateToken)
         }
         #endif
+    }
+
+    deinit {
+        for token in observers {
+            NotificationCenter.default.removeObserver(token)
+        }
     }
 
     nonisolated private struct Saved: Codable, Sendable {
@@ -66,8 +78,10 @@ final class ChatTrace {
         order.removeAll { $0 == path }
         order.append(path)
         while order.count > Self.chats { trace[order.removeFirst()] = nil }
+        dirty = true
         saver.run { [weak self] in
             guard let self else { return }
+            self.dirty = false
             let saved = Saved(trace: self.trace, order: self.order)
             StateCache.saveIfChanged(Self.file, saved, in: self.folder)
         }
@@ -76,6 +90,15 @@ final class ChatTrace {
     /// Writes any pending throttled trace update to disk immediately (leaving identical JSON untouched).
     func flush() {
         saver.flush()
+    }
+
+    /// Synchronous last-chance flush on process termination when unpersisted trace edits exist.
+    func flushSync() {
+        saver.cancel()
+        guard dirty else { return }
+        dirty = false
+        let saved = Saved(trace: trace, order: order)
+        StateCache.saveNow(Self.file, saved, in: folder)
     }
 
     /// The trace of `key`'s chat, oldest first.

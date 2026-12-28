@@ -1789,6 +1789,7 @@ nonisolated struct IncrementalStreamChunks: Sendable {
     private var committedRawPrefix = ""
     private var committedDone: [String] = []
     private var committedHasFormula = false
+    private var hasDoubleNewline = false
     private var wholeDocument = false
 
     #if DEBUG
@@ -1825,6 +1826,7 @@ nonisolated struct IncrementalStreamChunks: Sendable {
         committedRawPrefix = ""
         committedDone = []
         committedHasFormula = false
+        hasDoubleNewline = false
         wholeDocument = false
 
         if let out = advanceIncrementally(fullText: text, suffixStart: text.startIndex) {
@@ -1843,24 +1845,40 @@ nonisolated struct IncrementalStreamChunks: Sendable {
     }
 
     /// Scans only `fullText[suffixStart...]`, advancing `committedRawPrefix` across verified blank-line split boundaries.
-    /// Returns `nil` when whole-document syntax (`[ref]: url`, HTML block, or complex card replacement) requires full fallback.
+    /// Returns `nil` when card blocks or whole-document syntax (`[ref]: url`, HTML block) require full fallback.
     private mutating func advanceIncrementally(fullText: String, suffixStart: String.Index) -> Output? {
         let rawSuffix = fullText[suffixStart...]
-        // Split `rawSuffix` on "\n" while tracking exact line start/end indices in `fullText`.
+        // Delegate any stream containing assistant card fences to `StreamChunks.split(AssistantCardText.replacingCards(_:))`
+        // so cards whose `fallback` begins with `- `, `> `, `1. `, etc. always split identically.
+        if Self.hasCardMarker(rawSuffix) { return nil }
+
+        // Enforce the exact `StreamChunks.split` fast-return gate before committing any chunk: without a literal
+        // `\n\n` or `\r\n\r\n`, whitespace-only blank lines (e.g. `\n \n`) never split the document.
+        if !hasDoubleNewline {
+            if fullText.contains("\n\n") || fullText.contains("\r\n\r\n") {
+                hasDoubleNewline = true
+            } else {
+                return Output(done: [], tail: fullText, hasFormula: Self.mayHaveFormula(fullText))
+            }
+        }
+
+        // Split `rawSuffix` strictly on UTF-8 byte `0x0A` (`\n`), matching `String.components(separatedBy: "\n")`
+        // so CRLF (`\r\n`) never hides a newline inside a Swift grapheme cluster.
+        let utf8 = fullText.utf8
         var lineStarts: [String.Index] = [suffixStart]
         var lineEnds: [String.Index] = []
         var cursor = suffixStart
-        while cursor < fullText.endIndex {
-            if fullText[cursor] == "\n" {
+        while cursor < utf8.endIndex {
+            if utf8[cursor] == 0x0A {
                 lineEnds.append(cursor)
-                let next = fullText.index(after: cursor)
+                let next = utf8.index(after: cursor)
                 lineStarts.append(next)
                 cursor = next
             } else {
-                cursor = fullText.index(after: cursor)
+                cursor = utf8.index(after: cursor)
             }
         }
-        lineEnds.append(fullText.endIndex)
+        lineEnds.append(utf8.endIndex)
         let lineCount = lineStarts.count
 
         var fence: MarkdownFence?
@@ -1869,8 +1887,7 @@ nonisolated struct IncrementalStreamChunks: Sendable {
         var newCommittedLine = 0
 
         for i in 0..<lineCount {
-            let rawLine = fullText[lineStarts[i]..<lineEnds[i]]
-            let b = Self.bare(rawLine)
+            let b = Self.bareLine(in: fullText, from: lineStarts[i], to: lineEnds[i])
             let t = b.trimmingCharacters(in: .whitespaces)
             if let f = fence {
                 if f.isClosed(by: t) { fence = nil }
@@ -1885,23 +1902,13 @@ nonisolated struct IncrementalStreamChunks: Sendable {
             if t == "\\]" { math = false; continue }
             if !math, Self.needsWholeDocument(b) { return nil }
             guard !math, t.isEmpty, i > blockStartLine, i + 1 < lineCount else { continue }
-            let next = Self.bare(fullText[lineStarts[i + 1]..<lineEnds[i + 1]])
+            let next = Self.bareLine(in: fullText, from: lineStarts[i + 1], to: lineEnds[i + 1])
             guard !next.isEmpty, !Self.continues(next),
                   !(i + 2 == lineCount && Self.mayBecomeListItem(next)) else { continue }
 
             // `fullText[lineStarts[blockStartLine]..<lineEnds[i - 1]]` is a finalized raw block before blank line `i`.
             let rawBlock = String(fullText[lineStarts[blockStartLine]..<lineEnds[i - 1]])
-            let hasCard = rawBlock.range(of: AssistantCardText.view, options: .caseInsensitive) != nil
-                || rawBlock.range(of: AssistantCardText.card, options: .caseInsensitive) != nil
-            if hasCard {
-                let replaced = AssistantCardText.replacingCards(rawBlock)
-                // If a card's replacement text introduces multi-paragraph breaks, fences, math, or whole-document
-                // syntax, fall back to full splitting for 100% parity.
-                guard !Self.hasComplexMarkdownState(replaced) else { return nil }
-                committedDone.append(replaced)
-            } else {
-                committedDone.append(rawBlock)
-            }
+            committedDone.append(rawBlock)
             if !committedHasFormula {
                 committedHasFormula = Self.mayHaveFormula(rawBlock)
             }
@@ -1918,19 +1925,29 @@ nonisolated struct IncrementalStreamChunks: Sendable {
         }
 
         let tailRaw = String(fullText[lineStarts[newCommittedLine]...])
-        let replacedTail = AssistantCardText.replacingCards(tailRaw)
-        if Self.containsWholeDocumentLine(replacedTail) { return nil }
-        let tailParts = StreamChunks.split(replacedTail)
         let hasFormula = committedHasFormula || Self.mayHaveFormula(tailRaw)
-        return Output(done: committedDone + tailParts.done, tail: tailParts.tail, hasFormula: hasFormula)
+        return Output(done: committedDone, tail: tailRaw, hasFormula: hasFormula)
+    }
+
+    private static func hasCardMarker(_ text: Substring) -> Bool {
+        text.range(of: AssistantCardText.view, options: .caseInsensitive) != nil
+            || text.range(of: AssistantCardText.card, options: .caseInsensitive) != nil
     }
 
     private static func mayHaveFormula(_ text: some StringProtocol) -> Bool {
         text.contains("$") || text.contains("\\(")
     }
 
-    private static func bare(_ line: Substring) -> Substring {
-        line.hasSuffix("\r") ? line.dropLast() : line
+    /// Slices `fullText[start..<end]` without a trailing `\r` (`0x0D`) byte, staying on scalar boundaries for CRLF.
+    private static func bareLine(in fullText: String, from start: String.Index, to end: String.Index) -> Substring {
+        let utf8 = fullText.utf8
+        if end > start {
+            let prev = utf8.index(before: end)
+            if utf8[prev] == 0x0D {
+                return fullText[start..<prev]
+            }
+        }
+        return fullText[start..<end]
     }
 
     private static func continues(_ line: Substring) -> Bool {
@@ -1968,46 +1985,6 @@ nonisolated struct IncrementalStreamChunks: Sendable {
         return pattern.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
     }
 
-    private static func containsWholeDocumentLine(_ text: String) -> Bool {
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        var fence: MarkdownFence?
-        var math = false
-        for line in lines {
-            let b = bare(line)
-            let t = b.trimmingCharacters(in: .whitespaces)
-            if let f = fence {
-                if f.isClosed(by: t) { fence = nil }
-                continue
-            }
-            if let f = MarkdownFence.opening(t) { fence = f; continue }
-            if t == "$$" { math.toggle(); continue }
-            if t == "\\[" { math = true; continue }
-            if t == "\\]" { math = false; continue }
-            if !math, needsWholeDocument(b) { return true }
-        }
-        return false
-    }
-
-    private static func hasComplexMarkdownState(_ text: String) -> Bool {
-        if text.contains("\n\n") || text.contains("\r\n\r\n") { return true }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        var fence: MarkdownFence?
-        var math = false
-        for line in lines {
-            let b = bare(line)
-            let t = b.trimmingCharacters(in: .whitespaces)
-            if let f = fence {
-                if f.isClosed(by: t) { fence = nil }
-                continue
-            }
-            if let f = MarkdownFence.opening(t) { fence = f; continue }
-            if t == "$$" { math.toggle(); continue }
-            if t == "\\[" { math = true; continue }
-            if t == "\\]" { math = false; continue }
-            if !math, needsWholeDocument(b) { return true }
-        }
-        return fence != nil || math
-    }
 }
 
 /// Non-observed per-view holder for `IncrementalStreamChunks` with trivial init (P3).

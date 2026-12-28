@@ -177,4 +177,75 @@ struct RecordingDaySplitStorageTests {
         let loaded = await reopened.record(fx.id)
         #expect(loaded == expected)
     }
+
+    @Test func crashRecoveryWithEraseEventPreservesNeedsRepairOverSyncOverlayAndEmptyUploadedParts() async throws {
+        let fx = makeFixture()
+        defer { try? FileManager.default.removeItem(at: fx.root) }
+
+        let store = makeStore(root: fx.root)
+        try await seedLargeDay(store: store, id: fx.id, chunkCount: 4)
+        // Base `day.json` has part with `needsRepair = false` and no sentences on chunk 0 yet.
+        await store.update(fx.id) { record in
+            var part = RecordingDayPart(hubID: fx.id, part: 1, startedAt: splitAnchor)
+            part.created = true
+            part.next = 4
+            part.count = 4
+            part.needsRepair = false
+            record.parts = [part]
+        }
+        await store.flush(fx.id)
+
+        // Write hot overlays (`transcripts.jsonl` + `sync-state.json` with matching `baseHash`):
+        // - chunk 0 gets an uploaded transcript sentence in the window that will be erased
+        // - chunk 1 gets an explicit empty `audioUploadedParts = []` (distinct from `nil`)
+        // - `sync-state.json` records `needsRepair = false`
+        let eraseTargetStart = splitAnchor.addingTimeInterval(5)
+        let eraseTargetEnd = splitAnchor.addingTimeInterval(15)
+        await store.update(fx.id) { record in
+            record.chunks[0]?.sentences = [
+                RecordingSentence(start: 5, end: 15, text: "Secret erased sentence"),
+                RecordingSentence(start: 20, end: 25, text: "Kept sentence"),
+            ]
+            record.chunks[0]?.positions = [
+                RecordingDayPosition(part: 1, pos: 0),
+                RecordingDayPosition(part: 1, pos: 1),
+            ]
+            record.chunks[1]?.audioUploadedParts = []
+            record.parts[0].next = 5
+            record.parts[0].count = 5
+            record.parts[0].needsRepair = false
+        }
+        await store.flushSyncState(fx.id)
+        #expect(FileManager.default.fileExists(atPath: fx.folder.appendingPathComponent("transcripts.jsonl").path))
+        #expect(FileManager.default.fileExists(atPath: fx.folder.appendingPathComponent("sync-state.json").path))
+
+        // Persist an `.erase` event directly via `store(event:)` (appends to `events.log` + `journal.log` without
+        // compacting `day.json`), simulating a crash immediately after receiving the erase event.
+        let eraseEvent = RecordingDayEvent.erase(
+            0,
+            id: UUID(),
+            from: eraseTargetStart,
+            to: eraseTargetEnd,
+            seqs: []
+        )
+        let envelope = RecordingDayEventEnvelope(
+            recording: fx.id,
+            recordingStartedAt: splitAnchor,
+            tz: "UTC",
+            day: "2027-01-15",
+            event: eraseEvent
+        )
+        _ = try store.store(event: envelope)
+
+        // Cold restart: reconcile must apply `transcripts.jsonl` + `sync-state.json` BEFORE `events.log`
+        // so the erasure drops the post-overlay sentence AND sets `needsRepair = true` without being clobbered.
+        let fresh = makeStore(root: fx.root, now: splitAnchor.addingTimeInterval(6400))
+        let loaded = try #require(await fresh.record(fx.id))
+        #expect(loaded.parts.first?.needsRepair == true)
+        let remainingTexts = loaded.chunks[0]?.sentences?.map(\.text) ?? []
+        #expect(!remainingTexts.contains("Secret erased sentence"))
+        #expect(remainingTexts.contains("Kept sentence"))
+        // Explicit empty `[]` on `audioUploadedParts` must survive overlay round-trip without collapsing to `nil`.
+        #expect(loaded.chunks[1]?.audioUploadedParts == [])
+    }
 }

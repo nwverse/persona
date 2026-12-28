@@ -217,6 +217,7 @@ struct PersonaApp: App {
 
     @MainActor
     private func runTier2Foreground() {
+        foregroundGate.markTier2Ran(at: .now)
         PushRegistrar.shared.foreground() // notifications allowed in Settings since a denial: register now (#1861)
         PortForwarder.shared.ensureReadyAll()
         model.refreshExtensionSurfaces()
@@ -270,26 +271,28 @@ nonisolated struct ForegroundRefreshGate: Equatable, Sendable {
     }
 
     var initialDelay: Duration = .milliseconds(800)
-    var tier2Cooldown: TimeInterval = 45
-    var shortBackgroundThreshold: TimeInterval = 20
+    var tier2Cooldown: Duration = .seconds(45)
+    var shortBackgroundThreshold: Duration = .seconds(20)
 
-    private(set) var lastBackgroundAt: Date?
-    private(set) var lastTier2RunAt: Date?
+    private(set) var lastBackgroundAt: ContinuousClock.Instant?
+    private(set) var lastTier2RunAt: ContinuousClock.Instant?
 
-    mutating func enteredBackground(at now: Date) {
+    mutating func enteredBackground(at now: ContinuousClock.Instant) {
         lastBackgroundAt = now
     }
 
-    mutating func becameActive(isInitial: Bool, at now: Date) -> Action {
+    mutating func markTier2Ran(at now: ContinuousClock.Instant) {
+        lastTier2RunAt = now
+    }
+
+    func becameActive(isInitial: Bool, at now: ContinuousClock.Instant) -> Action {
         if isInitial {
-            lastTier2RunAt = now
             return .deferBy(initialDelay)
         }
-        if let lastRun = lastTier2RunAt, now >= lastRun, now.timeIntervalSince(lastRun) < tier2Cooldown,
-           let bg = lastBackgroundAt, now >= bg, now.timeIntervalSince(bg) < shortBackgroundThreshold {
+        if let lastRun = lastTier2RunAt, now >= lastRun, lastRun.duration(to: now) < tier2Cooldown,
+           let bg = lastBackgroundAt, now >= bg, bg.duration(to: now) < shortBackgroundThreshold {
             return .skip
         }
-        lastTier2RunAt = now
         return .runNow
     }
 }
@@ -469,10 +472,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // read a copy by pasting it there; a long one left behind makes the box tall and moves the chat, #603; a forward
         // a failed run left over a box takes the place of the same message forwarded again, #3838).
         if d.bool(forKey: "openDraftsFresh") {
-            let model = AppModel.shared
-            model.drafts = [:]
-            model.composerContexts = [:]
-            model.composerComments = [:]
+            AppModel.shared.clearAllComposerDrafts()
         }
         // `-openScreenFresh` and `-openScreenDemo` belong to the screen-share module (its launch hook).
         // `-showLarkSendFresh YES`: no Feishu draft and no outbox (unsent, failed messages) from an earlier run:

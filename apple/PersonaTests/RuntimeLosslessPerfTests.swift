@@ -60,21 +60,6 @@ struct RuntimeLosslessPerfTests {
         #expect(result.ok)
     }
 
-    @Test func webViewPoolReleaseDispositionReusesCleanUnnavigatedView() throws {
-        let docs = try #require(URL(string: "https://example.com/docs?q=1"))
-        let docsUpper = try #require(URL(string: "HTTPS://EXAMPLE.COM/docs?q=1"))
-        let other = try #require(URL(string: "https://example.com/other"))
-        let loopback = try #require(URL(string: "http://127.0.0.1:3000/app"))
-
-        #expect(WebViewPool.releaseDisposition(requestedURL: docs, currentURL: docsUpper, canGoBack: false, canGoForward: false, hasLoadError: false) == .reuse)
-        #expect(WebViewPool.releaseDisposition(requestedURL: docs, currentURL: other, canGoBack: false, canGoForward: false, hasLoadError: false) == .drop)
-        #expect(WebViewPool.releaseDisposition(requestedURL: docs, currentURL: docs, canGoBack: true, canGoForward: false, hasLoadError: false) == .drop)
-        #expect(WebViewPool.releaseDisposition(requestedURL: docs, currentURL: docs, canGoBack: false, canGoForward: true, hasLoadError: false) == .drop)
-        #expect(WebViewPool.releaseDisposition(requestedURL: docs, currentURL: docs, canGoBack: false, canGoForward: false, hasLoadError: true) == .drop)
-        #expect(WebViewPool.releaseDisposition(requestedURL: docs, currentURL: nil, canGoBack: false, canGoForward: false, hasLoadError: false) == .drop)
-        #expect(WebViewPool.releaseDisposition(requestedURL: loopback, currentURL: loopback, canGoBack: false, canGoForward: false, hasLoadError: false) == .drop)
-    }
-
     @MainActor
     @Test func sessionsChangedFastPathMatchesFullRebuild() throws {
         let dir = FileManager.default.temporaryDirectory
@@ -122,6 +107,45 @@ struct RuntimeLosslessPerfTests {
     }
 
     @MainActor
+    @Test func sessionsChangedFastPathRefreshesChildFoldAndDropsSpentUltracodeAsk() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sessions-fastpath-child-ask-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let model = AppModel(stateFolder: dir)
+        model.forgetRestoredForTests()
+        let ref = MachineRef(group: "", id: "mac")
+        let parent = try JSON.decoder.decode(Session.self, from: Data(
+            #"{"machine_id":"mac","session_id":"p1","title":"Parent","cwd":"/tmp","status":"working","state":"working","last_text":"parent","updated_at":"2027-01-15T08:00:00Z"}"#.utf8
+        ))
+        let child = try JSON.decoder.decode(Session.self, from: Data(
+            #"{"machine_id":"mac","session_id":"c1","is_subagent":true,"parent_session_id":"p1","folded_under":"p1","title":"Child","cwd":"/tmp","status":"working","state":"working","last_text":"step 1","updated_at":"2027-01-15T08:00:00Z"}"#.utf8
+        ))
+        model.applySessions([ref: [parent, child]])
+
+        // Observe parent's child fold cell so `childFoldCells[parent.key]` is active.
+        let initialChildren = model.childRows(parent.key)
+        #expect(initialChildren.count == 1)
+        #expect(initialChildren.first?.lastText == "step 1")
+
+        // Set a non-sending ultracode ask answered at `child` so the next tick spends it.
+        model.setUltracodeAskForTests(Ultracode.Ask(on: true, sending: false, answered: child), for: child.key)
+        #expect(model.ultracodeAsks[child.key] != nil)
+
+        // Single-session lastText/rev tick on child takes the O(1) fast path AND refreshes childFoldCells + drops spent ask.
+        let beforeFast = model.sessionsChangedFastPathCount
+        var childTick = child
+        childTick.lastText = "step 2"
+        childTick.rev = (child.rev ?? 0) + 1
+        childTick.updatedAt = Date(timeIntervalSince1970: 1_800_000_200)
+        model.applySessions([ref: [parent, childTick]])
+
+        #expect(model.sessionsChangedFastPathCount == beforeFast + 1)
+        #expect(model.childRows(parent.key).first?.lastText == "step 2")
+        #expect(model.ultracodeAsks[child.key] == nil)
+    }
+
+    @MainActor
     @Test func incrementalStreamChunksMatchesFullSplitCharacterByCharacter() {
         let samples: [String] = [
             // Normal multi-paragraph streaming with headings, inline formulas, and code fences.
@@ -138,7 +162,15 @@ struct RuntimeLosslessPerfTests {
             "Paragraph one [link][ref]\n\nParagraph two\n\n[ref]: https://example.com\n\nTail.",
             "Paragraph one\n\n<div>\nblock\n</div>\n\nAfter HTML.",
             // CRLF line endings.
-            "Line one\r\n\r\nLine two\r\n\r\nLine three"
+            "Line one\r\n\r\nLine two\r\n\r\nLine three",
+            // Counterexample 1: whitespace-only blank line without literal `\n\n` or `\r\n\r\n`.
+            "Para 1\n \nPara 2",
+            // Counterexample 2: CRLF opening code fence with LF blank line inside.
+            "Intro\r\n```swift\r\nlet x = 1\n\nAfter",
+            // Counterexample 3: CRLF before reference definition mid-stream.
+            "See [a][ref]\n\nPara 2\r\n[ref]: https://example.com",
+            // Counterexample 4: card block whose `fallback` begins with a list continuation marker (`- `).
+            "Intro\n\n```persona-view\n{\"fallback\":\"- item\"}\n```"
         ]
 
         for sample in samples {

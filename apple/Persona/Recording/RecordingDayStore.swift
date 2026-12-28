@@ -1958,9 +1958,11 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
         let current = read?.record
         let dayHash = read?.hash
         // Without a readable record everything counts; with one, only what it may not hold.
+        // Apply hot overlays (`transcripts.jsonl`, `sync-state.json`) onto `day.json` BEFORE replaying
+        // `events.log` and `erases.json` so erasures operate on post-overlay sentences and set `needsRepair = true`
+        // without being overwritten by an older `sync-state.json`.
         var merged = current
         let all = current == nil
-        merge(listing, all ? Unsaved(events: true, erases: true) : unsaved, allSidecars: all, into: &merged, id)
         if let dayHash, var record = merged {
             if unsaved.transcripts {
                 let deltas = Self.readTranscriptDeltas(at: transcriptsURL(id))
@@ -1971,6 +1973,7 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
             }
             merged = record
         }
+        merge(listing, all ? Unsaved(events: true, erases: true) : unsaved, allSidecars: all, into: &merged, id)
         // Asked again and on disk, with nothing else new: the journal has nothing left to say (no write of the day
         // follows to remove it), so later launches don't ask again.
         if unsaved.asks, merged == current, !unasked.contains(id) { try? FileManager.default.removeItem(at: journalURL(id)) }
@@ -2228,7 +2231,7 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
     private static func makeSyncState(from record: RecordingDayRecord, baseHash: UInt64) -> RecordingDaySyncOverlay {
         var uploaded: [Int: [Int]] = [:]
         for (seq, chunk) in record.chunks {
-            if let parts = chunk.audioUploadedParts, !parts.isEmpty { uploaded[seq] = parts }
+            if let parts = chunk.audioUploadedParts { uploaded[seq] = parts }
         }
         return RecordingDaySyncOverlay(
             baseHash: baseHash,
@@ -2268,8 +2271,23 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
     }
 
     private static func applySyncState(_ state: RecordingDaySyncOverlay, into record: inout RecordingDayRecord) {
+        struct PartKey: Hashable {
+            let hubID: UUID
+            let part: Int
+        }
         let settled = record
-        record.parts = state.parts
+        let existingRepair = Dictionary(
+            record.parts.map { (PartKey(hubID: $0.hubID, part: $0.part), $0.needsRepair) },
+            uniquingKeysWith: { $0 || $1 }
+        )
+        // Defense-in-depth: never clear an already-true `needsRepair` flag when applying a sync overlay.
+        record.parts = state.parts.map { part in
+            var merged = part
+            if existingRepair[PartKey(hubID: part.hubID, part: part.part)] == true {
+                merged.needsRepair = true
+            }
+            return merged
+        }
         record.problem = state.problem
         record.unsupportedUntilHello = state.unsupportedUntilHello
         for seq in Array(record.chunks.keys) {

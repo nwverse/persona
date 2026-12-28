@@ -87,25 +87,44 @@ struct CacheAndForegroundPerfTests {
     @Test func foregroundRefreshGateDefersColdLaunchAndSkipsQuickSwitch() {
         var gate = ForegroundRefreshGate(
             initialDelay: .milliseconds(800),
-            tier2Cooldown: 45,
-            shortBackgroundThreshold: 20
+            tier2Cooldown: .seconds(45),
+            shortBackgroundThreshold: .seconds(20)
         )
-        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let t0 = ContinuousClock.Instant.now
 
-        // Initial cold launch defers Tier 2.
+        // Initial cold launch defers Tier 2 (does NOT stamp `lastTier2RunAt` until it actually runs).
         #expect(gate.becameActive(isInitial: true, at: t0) == .deferBy(.milliseconds(800)))
+        #expect(gate.lastTier2RunAt == nil)
+        gate.markTier2Ran(at: t0 + .milliseconds(800))
 
         // Background for 5s and return within 45s cooldown -> skip Tier 2.
-        gate.enteredBackground(at: t0.addingTimeInterval(10))
-        #expect(gate.becameActive(isInitial: false, at: t0.addingTimeInterval(15)) == .skip)
+        gate.enteredBackground(at: t0 + .seconds(10))
+        #expect(gate.becameActive(isInitial: false, at: t0 + .seconds(15)) == .skip)
 
         // Background for 25s (>= 20s threshold) -> run Tier 2 immediately.
-        gate.enteredBackground(at: t0.addingTimeInterval(16))
-        #expect(gate.becameActive(isInitial: false, at: t0.addingTimeInterval(41)) == .runNow)
+        gate.enteredBackground(at: t0 + .seconds(16))
+        #expect(gate.becameActive(isInitial: false, at: t0 + .seconds(41)) == .runNow)
+        gate.markTier2Ran(at: t0 + .seconds(41))
 
         // Background for 5s, but cooldown (45s since t0+41) has expired -> run Tier 2 immediately.
-        gate.enteredBackground(at: t0.addingTimeInterval(90))
-        #expect(gate.becameActive(isInitial: false, at: t0.addingTimeInterval(95)) == .runNow)
+        gate.enteredBackground(at: t0 + .seconds(90))
+        #expect(gate.becameActive(isInitial: false, at: t0 + .seconds(95)) == .runNow)
+    }
+
+    @Test func foregroundRefreshGateRunsTier2IfInitialDeferredRunWasCancelled() {
+        var gate = ForegroundRefreshGate(
+            initialDelay: .milliseconds(800),
+            tier2Cooldown: .seconds(45),
+            shortBackgroundThreshold: .seconds(20)
+        )
+        let t0 = ContinuousClock.Instant.now
+
+        // Launch defers Tier 2 by 800ms; user backgrounds at +300ms before Tier 2 ran (cancelling the task).
+        #expect(gate.becameActive(isInitial: true, at: t0) == .deferBy(.milliseconds(800)))
+        gate.enteredBackground(at: t0 + .milliseconds(300))
+
+        // Returning 5s later must run Tier 2 immediately because Tier 2 never actually executed!
+        #expect(gate.becameActive(isInitial: false, at: t0 + .seconds(5)) == .runNow)
     }
 
     @Test func chatStoreTailSliceRendersImmediatelyAndMergesFullHistory() async throws {
@@ -193,5 +212,203 @@ struct CacheAndForegroundPerfTests {
         #expect(taken?.items.count == 4)
         #expect(cache.count == 0)
         #expect(cache.totalItemCount == 0)
+    }
+
+    @Test func chatPrewarmCacheRejectsStaleInFlightStoresAcrossInvalidations() {
+        let cache = ChatPrewarmCache(maxEntries: 4, maxTotalItems: 40)
+        let groupAKey = SessionKey(group: "gA", machineID: "m", sessionID: "s1")
+        let groupBKey = SessionKey(group: "gB", machineID: "m", sessionID: "s1")
+
+        func entry(_ count: Int) -> ChatPrewarmCache.Prewarmed {
+            let items = (1...count).map { makeItem($0, text: "x\($0)") }
+            let rows = ChatStore.buildRows(items)
+            return ChatPrewarmCache.Prewarmed(
+                items: items, hasMore: false, history: nil, covered: count, clearFloorSeq: nil,
+                rows: rows, blocks: ChatBlock.build(rows), tasks: TaskIndex.build(items)
+            )
+        }
+
+        // 1) In-flight prewarm racing with `invalidateGroup` on a key not yet in `entries` must be rejected.
+        let genBeforeGroupInv = cache.currentGeneration
+        cache.invalidateGroup("gA")
+        cache.store(entry(2), for: groupAKey, expectedGeneration: genBeforeGroupInv)
+        #expect(!cache.contains(groupAKey))
+        // Unrelated group B at the older generation is still allowed.
+        cache.store(entry(2), for: groupBKey, expectedGeneration: genBeforeGroupInv)
+        #expect(cache.contains(groupBKey))
+
+        // 2) In-flight prewarm racing with `clear()` even after another entry is stored must be rejected.
+        let genBeforeClear = cache.currentGeneration
+        cache.clear()
+        let genAfterClear = cache.currentGeneration
+        cache.store(entry(2), for: groupBKey, expectedGeneration: genAfterClear)
+        #expect(cache.contains(groupBKey))
+        cache.store(entry(2), for: groupAKey, expectedGeneration: genBeforeClear)
+        #expect(!cache.contains(groupAKey))
+
+        // 3) In-flight prewarm racing with > 64 unrelated invalidations (triggering pruning) must still be rejected.
+        let target = SessionKey(group: "gC", machineID: "m", sessionID: "target")
+        let genBeforeTargetInv = cache.currentGeneration
+        cache.invalidate(target)
+        for i in 0..<80 {
+            cache.invalidate(SessionKey(group: "gOther", machineID: "m", sessionID: "other-\(i)"))
+        }
+        cache.store(entry(2), for: target, expectedGeneration: genBeforeTargetInv)
+        #expect(!cache.contains(target))
+        // Fresh generation after all invalidations succeeds.
+        cache.store(entry(2), for: target, expectedGeneration: cache.currentGeneration)
+        #expect(cache.contains(target))
+    }
+
+    @Test func asyncBootDraftLoadEarlyTypingPreservesUntouchedDiskDrafts() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("boot-draft-preserve-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let keyA = SessionKey(group: "g1", machineID: "m1", sessionID: "a")
+        let keyB = SessionKey(group: "g1", machineID: "m1", sessionID: "b")
+        let keyC = SessionKey(group: "g1", machineID: "m1", sessionID: "c")
+
+        // Seed disk with drafts A and B from a previous session.
+        let seeder = AppModel(stateFolder: dir)
+        seeder.setDraft("saved-a", for: keyA)
+        seeder.setDraft("saved-b", for: keyB)
+        seeder.flushDraftCaches()
+        await CacheWrites.drain()
+
+        // Boot with deferred async draft load (simulating production launch before CacheWrites finishes reading).
+        let model = AppModel(stateFolder: dir, deferBootDraftsLoad: true)
+        #expect(!model.bootDraftsLoaded)
+
+        // User types in chat C and app backgrounds before boot load finishes.
+        model.setDraft("early-c", for: keyC)
+        model.flushDraftCaches()
+        await CacheWrites.drain()
+
+        // Untouched drafts A and B MUST remain intact on disk (never overwritten by partial in-memory dict).
+        let diskBeforeMerge = AppModel.savedDrafts(in: dir)
+        #expect(diskBeforeMerge[keyA] == "saved-a")
+        #expect(diskBeforeMerge[keyB] == "saved-b")
+
+        // Now async boot load completes: merged state holds A, B, and C in memory AND flushes all 3 to disk.
+        model.loadComposerDraftsAsync()
+        for _ in 0..<100 where !model.bootDraftsLoaded {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await CacheWrites.drain()
+
+        #expect(model.drafts[keyA] == "saved-a")
+        #expect(model.drafts[keyB] == "saved-b")
+        #expect(model.drafts[keyC] == "early-c")
+        let diskAfterMerge = AppModel.savedDrafts(in: dir)
+        #expect(diskAfterMerge[keyA] == "saved-a")
+        #expect(diskAfterMerge[keyB] == "saved-b")
+        #expect(diskAfterMerge[keyC] == "early-c")
+    }
+
+    @Test func asyncBootDraftLoadRespectsEarlyClearsAndGroupRemovals() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("boot-draft-clears-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let keyA = SessionKey(group: "gA", machineID: "m1", sessionID: "a")
+        let keyB = SessionKey(group: "gB", machineID: "m1", sessionID: "b")
+        let keyKeep = SessionKey(group: "gKeep", machineID: "m1", sessionID: "k")
+        let sampleContext = ContextRef(kind: "context", title: "Doc", url: "https://example.com", text: "snippet")
+        let sampleComment = MessageComment(quoted: "line", note: "note")
+
+        // Seed disk with drafts, contexts, and comments across gA, gB, and gKeep.
+        let seeder = AppModel(stateFolder: dir)
+        seeder.setDraft("draft-a", for: keyA)
+        seeder.composerContexts[keyA] = [sampleContext]
+        seeder.composerComments[keyA] = [sampleComment]
+        seeder.setDraft("draft-b", for: keyB)
+        seeder.composerContexts[keyB] = [sampleContext]
+        seeder.composerComments[keyB] = [sampleComment]
+        seeder.setDraft("draft-keep", for: keyKeep)
+        seeder.flushDraftCaches()
+        await CacheWrites.drain()
+
+        // Boot with deferred async draft load.
+        let model = AppModel(stateFolder: dir, deferBootDraftsLoad: true)
+        #expect(!model.bootDraftsLoaded)
+
+        // Before boot load finishes: explicitly clear keyA's draft/context/comment and remove group gB.
+        model.setDraft("", for: keyA)
+        model.setComposerContexts([], for: keyA)
+        model.setComposerComments([], for: keyA)
+        _ = model.takePhoneInputs(in: "gB")
+
+        // Complete async boot load.
+        model.loadComposerDraftsAsync()
+        for _ in 0..<100 where !model.bootDraftsLoaded {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await CacheWrites.drain()
+
+        // Cleared keyA and removed group gB must NOT resurrect; untouched gKeep MUST load.
+        #expect(model.drafts[keyA] == nil)
+        #expect(model.composerContexts[keyA] == nil)
+        #expect(model.composerComments[keyA] == nil)
+        #expect(model.drafts[keyB] == nil)
+        #expect(model.composerContexts[keyB] == nil)
+        #expect(model.composerComments[keyB] == nil)
+        #expect(model.drafts[keyKeep] == "draft-keep")
+
+        let persistedDrafts = AppModel.savedDrafts(in: dir)
+        let persistedContexts = AppModel.savedContexts(in: dir)
+        let persistedComments = AppModel.savedComments(in: dir)
+        #expect(persistedDrafts[keyA] == nil)
+        #expect(persistedDrafts[keyB] == nil)
+        #expect(persistedDrafts[keyKeep] == "draft-keep")
+        #expect(persistedContexts[keyA] == nil)
+        #expect(persistedContexts[keyB] == nil)
+        #expect(persistedComments[keyA] == nil)
+        #expect(persistedComments[keyB] == nil)
+    }
+
+    @Test func tailSliceHydrationDefersSavesAndConvergesHasMoreAfterIncrementalCatchUp() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("chat-tail-race-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let key = SessionKey(machineID: "m1", sessionID: "large-chat-race")
+        ChatPrewarmCache.shared.invalidate(key, in: dir)
+
+        let body = String(repeating: "abcdefghij", count: 400)
+        let items = (1...80).map { makeItem($0, text: "msg-\($0) \(body)") }
+        ChatCache.save(key, items: items, hasMore: false, history: "h1", covered: 80, in: dir)
+
+        // Open ChatStore: immediately paints 30 tail items with `hasMore == true` while async full load runs.
+        let store = ChatStore(key: key, cacheFolder: dir)
+        #expect(store.loadingCachedHistory)
+        #expect(store.items.count == ChatCache.tailItemLimit)
+        #expect(store.hasMore)
+
+        // While `loadingCachedHistory` is true, deliver an incremental `since` catch-up (sets `loadedOnce = true`,
+        // `hasMore: false`, seq 81) and call `flushCache()`.
+        let liveItem = makeItem(81, text: "live-81")
+        store.merge([liveItem], backlog: true, hasMore: false)
+        store.flushCache()
+
+        // Wait for async full history hydration + deferred flush to finish.
+        for _ in 0..<100 where store.loadingCachedHistory {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        store.flushCache()
+        await CacheWrites.drain()
+
+        // 1) In-memory state has ALL 81 items and `hasMore` converged to `false` (not stuck `true`!).
+        #expect(store.items.count == 81)
+        #expect(store.items.first?.seq == 1)
+        #expect(store.items.last?.seq == 81)
+        #expect(!store.hasMore)
+
+        // 2) Full disk `.json` was NOT truncated to 31 items — all 81 items are persisted!
+        let persisted = try #require(ChatCache.load(key, in: dir))
+        #expect(persisted.items.count == 81)
+        #expect(persisted.items.first?.seq == 1)
+        #expect(persisted.items.last?.seq == 81)
+        #expect(!persisted.hasMore)
     }
 }

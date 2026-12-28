@@ -1172,49 +1172,12 @@ final class WebViewPool {
     /// The view for this url if the pool has one (nothing is loaded).
     func existing(for url: URL) -> SelectableWebView? { views[url.absoluteString] }
 
-    nonisolated enum ReleaseDisposition: Equatable, Sendable {
-        /// Keep the pooled WKWebView as-is (same URL, no back/forward navigation, no error/termination, non-loopback).
-        case reuse
-        /// Evict the WKWebView and let the next tap construct a fresh one on demand (no eager background reload).
-        case drop
-    }
-
-    nonisolated static func sameCanonicalURL(_ lhs: URL?, _ rhs: URL) -> Bool {
-        guard let lhs else { return false }
-        guard lhs.scheme?.lowercased() == rhs.scheme?.lowercased(),
-              lhs.host(percentEncoded: false)?.lowercased() == rhs.host(percentEncoded: false)?.lowercased(),
-              lhs.port == rhs.port,
-              lhs.path(percentEncoded: false) == rhs.path(percentEncoded: false),
-              lhs.query(percentEncoded: false) == rhs.query(percentEncoded: false) else {
-            return false
-        }
-        return true
-    }
-
-    nonisolated static func releaseDisposition(
-        requestedURL: URL,
-        currentURL: URL?,
-        canGoBack: Bool,
-        canGoForward: Bool,
-        hasLoadError: Bool
-    ) -> ReleaseDisposition {
-        guard !isLoopback(requestedURL),
-              !canGoBack,
-              !canGoForward,
-              !hasLoadError,
-              sameCanonicalURL(currentURL, requestedURL) else {
-            return .drop
-        }
-        return .reuse
-    }
-
-    /// The sheet that showed `v` for `url` has closed. If the user stayed on the requested non-loopback page with no
-    /// back/forward history or error, keep the live view pooled (pausing any media) so reopening is instant with zero
-    /// network or WebContent respawn. Otherwise drop `v` and let a future tap create a fresh view on demand without
-    /// eagerly reloading in the background (#4074).
+    /// The sheet that showed `v` for `url` has closed. The pool drops `v`, with the page the user browsed to and its
+    /// back/forward history, and starts a fresh view on the link, so tapping it again opens the link's own page at once
+    /// (#4074). A machine's dev server is asked only when its page is opened, as before. A view the pool no longer
+    /// holds (pushed out by newer links while it was shown) changes nothing.
     func release(_ v: WKWebView, for url: URL) {
-        let selectable = v as? SelectableWebView
-        if let selectable {
+        if let selectable = v as? SelectableWebView {
             selectable.pageState.isPresented = false
             selectable.pageState.dismissPendingPrompts()
         }
@@ -1223,22 +1186,9 @@ final class WebViewPool {
         // A sign-in done on a preloaded page is kept: its cookies go to the default store.
         let store = v.configuration.websiteDataStore
         if store === preloadConfig.websiteDataStore { Task { await Self.copyCookies(from: store, to: .default()) } }
-        let disposition = Self.releaseDisposition(
-            requestedURL: url,
-            currentURL: v.url,
-            canGoBack: v.canGoBack,
-            canGoForward: v.canGoForward,
-            hasLoadError: selectable?.pageState.loadError != nil
-        )
-        switch disposition {
-        case .reuse:
-            v.pauseAllMediaPlayback()
-        case .drop:
-            v.stopLoading()
-            v.removeFromSuperview()
-            views[key] = nil
-            order.removeAll { $0 == key }
-        }
+        views[key] = nil
+        order.removeAll { $0 == key }
+        if !Self.isLoopback(url) { _ = view(for: url) }
     }
 
     /// The sheet's Refresh: the page again from the server, not from the cache. A view that never got a page (its first
@@ -1269,7 +1219,7 @@ final class WebViewPool {
         return req
     }
 
-    nonisolated static func isLoopback(_ url: URL) -> Bool {
+    private static func isLoopback(_ url: URL) -> Bool {
         ["localhost", "127.0.0.1", "::1", "[::1]"].contains((url.host(percentEncoded: false) ?? "").lowercased())
     }
 

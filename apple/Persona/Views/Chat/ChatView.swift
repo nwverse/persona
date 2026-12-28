@@ -9664,11 +9664,11 @@ struct Composer: View, Equatable {
     }
 
     private var contexts: Binding<[ContextRef]> {
-        Binding(get: { model.composerContexts[key] ?? [] }, set: { model.composerContexts[key] = $0.isEmpty ? nil : $0 })
+        Binding(get: { model.composerContexts[key] ?? [] }, set: { model.setComposerContexts($0, for: key) })
     }
 
     private var comments: Binding<[MessageComment]> {
-        Binding(get: { model.composerComments[key] ?? [] }, set: { model.composerComments[key] = $0.isEmpty ? nil : $0 })
+        Binding(get: { model.composerComments[key] ?? [] }, set: { model.setComposerComments($0, for: key) })
     }
 
     /// The notes over the box, the attachments and the box itself (`body` adds what happens around them). In a voice

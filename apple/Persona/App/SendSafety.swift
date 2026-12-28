@@ -494,6 +494,10 @@ extension AppModel {
     }
 
     func saveDrafts() {
+        if !bootDraftsLoaded {
+            pendingBootDraftsSave = true
+            return
+        }
         draftWriter.run { [weak self] in
             guard let self else { return }
             let name = Self.draftsName
@@ -568,6 +572,10 @@ extension AppModel {
     }
 
     func saveContexts() {
+        if !bootDraftsLoaded {
+            pendingBootContextsSave = true
+            return
+        }
         contextWriter.run { [weak self] in
             guard let self else { return }
             let name = Self.contextsName
@@ -585,6 +593,10 @@ extension AppModel {
     }
 
     func saveComments() {
+        if !bootDraftsLoaded {
+            pendingBootCommentsSave = true
+            return
+        }
         commentWriter.run { [weak self] in
             guard let self else { return }
             let name = Self.commentsName
@@ -595,10 +607,12 @@ extension AppModel {
     }
 
     /// Flushes any coalesced draft, quote, or comment persistence before leaving the foreground or terminating.
+    /// Never overwrites disk with partial in-memory dictionaries before async boot draft load completes.
     func flushDraftCaches() {
         #if os(iOS)
         phoneChats.starterWriter.flush()
         #endif
+        guard bootDraftsLoaded else { return }
         draftWriter.flush()
         contextWriter.flush()
         commentWriter.flush()

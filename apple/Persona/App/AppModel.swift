@@ -336,6 +336,9 @@ final class AppModel {
         case .singleUpdate(let old, let new):
             let key = new.key
             guard sessionIndex[key] != nil else { return false }
+            let oldParent = ChildSessions.parentKey(old)
+            let newParent = ChildSessions.parentKey(new)
+            guard oldParent == newParent else { return false }
             sessionIndex[key] = new
             chats[key]?.updateSendFeedback(new, previous: old)
             if let listedIdx = allSessions.firstIndex(where: { $0.key == key }) {
@@ -343,6 +346,15 @@ final class AppModel {
                     allSessions[listedIdx] = new
                 }
                 sessionsNow = allSessions
+            }
+            if let parent = newParent, childFoldCells[parent] != nil {
+                refreshChildFold(parent)
+            }
+            if childFoldCells[key] != nil {
+                refreshChildFold(key)
+            }
+            if ultracodeAsks[key] != nil {
+                dropSpentUltracodeAsks()
             }
             #if os(iOS)
             if let replySpeech, replySpeech.key == key { replySpeech.sessionChanged(new) }
@@ -1234,12 +1246,14 @@ final class AppModel {
     /// `personas`: a store of its own (tests: a folder and defaults of their own); the app's otherwise.
     init(stateFolder: URL? = nil, personas store: PersonaStore? = nil,
          readHubRegistry: @escaping () -> HubStore.Loaded = { HubStore.read() }, hubSelectionDefaults: UserDefaults = .standard,
-         homeDefaults: UserDefaults? = AppModel.savedPlace) {
+         homeDefaults: UserDefaults? = AppModel.savedPlace,
+         deferBootDraftsLoad: Bool = false) {
         self.stateFolder = stateFolder
         // Composer saved state (drafts, quotes, comments): read once per launch (never twice via stored property
-        // initializers). Tests with an isolated `stateFolder` (#24231) load synchronously once; production app boot
-        // loads once off the main thread via `CacheWrites` and merges without overwriting any draft typed early.
-        if stateFolder != nil {
+        // initializers). Tests with an isolated `stateFolder` (#24231) load synchronously once unless exercising
+        // `deferBootDraftsLoad`; production app boot loads once off the main thread via `CacheWrites` and merges
+        // without overwriting any draft typed early.
+        if stateFolder != nil, !deferBootDraftsLoad {
             let saved = (Self.savedDrafts(in: stateFolder), Self.savedContexts(in: stateFolder), Self.savedComments(in: stateFolder))
             draftStorage = saved.0
             composerContexts = saved.1
@@ -5702,6 +5716,14 @@ final class AppModel {
         if openChat == key { openChat = nil }
         if Self.rememberedChat == key.path { Self.rememberChat(nil) }
         if composerFocus == key { composerFocus = nil }
+        if !bootDraftsLoaded {
+            bootDraftsTouched.insert(key)
+            bootContextsTouched.insert(key)
+            bootCommentsTouched.insert(key)
+            pendingBootDraftsSave = true
+            pendingBootContextsSave = true
+            pendingBootCommentsSave = true
+        }
         if drafts[key] != nil { drafts[key] = nil }
         if composerContexts[key] != nil { composerContexts[key] = nil }
         if composerComments[key] != nil { composerComments[key] = nil }
@@ -6916,10 +6938,16 @@ final class AppModel {
     @ObservationIgnored private var draftStorage: [SessionKey: String] = [:]
     @ObservationIgnored private var draftCells: [SessionKey: ComposerDraftState] = [:]
     /// Keys written in memory before the async boot draft read lands, so disk state never overwrites early typing.
+    @ObservationIgnored var bootDraftsLoaded = false
+    @ObservationIgnored var pendingBootDraftsSave = false
+    @ObservationIgnored var pendingBootContextsSave = false
+    @ObservationIgnored var pendingBootCommentsSave = false
+    @ObservationIgnored private var mergingBootDrafts = false
+    @ObservationIgnored private var bootResetAllDrafts = false
     @ObservationIgnored private var bootDraftsTouched: Set<SessionKey> = []
     @ObservationIgnored private var bootContextsTouched: Set<SessionKey> = []
     @ObservationIgnored private var bootCommentsTouched: Set<SessionKey> = []
-    @ObservationIgnored private var bootDraftsLoaded = false
+    @ObservationIgnored private var bootClearedGroups: Set<String> = []
     #if DEBUG
     @ObservationIgnored var fullDraftMarkScans = 0
     #endif
@@ -6948,6 +6976,12 @@ final class AppModel {
     #if os(iOS)
     /// Only on replacement of the account in a still-named group. The ordinary editing path stays per key.
     func takePhoneInputs(in group: String) -> PhoneChatResume.SavedInputs {
+        if !bootDraftsLoaded {
+            bootClearedGroups.insert(group)
+            pendingBootDraftsSave = true
+            pendingBootContextsSave = true
+            pendingBootCommentsSave = true
+        }
         let leaving = PhoneChatResume.SavedInputs(drafts: drafts.filter { $0.key.group == group },
                                                    contexts: composerContexts.filter { $0.key.group == group },
                                                    comments: composerComments.filter { $0.key.group == group })
@@ -6977,7 +7011,10 @@ final class AppModel {
     /// Hot-path single-key draft mutation: syncs only `key`'s cell, updates `draftMarks` in O(1),
     /// and coalesces disk persistence without scanning all drafts (#32101).
     func setDraft(_ text: String, for key: SessionKey) {
-        if !bootDraftsLoaded { bootDraftsTouched.insert(key) }
+        if !bootDraftsLoaded {
+            bootDraftsTouched.insert(key)
+            pendingBootDraftsSave = true
+        }
         #if os(iOS)
         phoneChats.noteTyping(in: key)
         #endif
@@ -6992,6 +7029,40 @@ final class AppModel {
         draftCells[key]?.sync(text)
         updateDraftMark(for: key)
         saveDrafts()
+    }
+
+    /// Updates composer contexts while recording explicit clears even before async boot draft load completes.
+    func setComposerContexts(_ refs: [ContextRef], for key: SessionKey) {
+        if !bootDraftsLoaded {
+            bootContextsTouched.insert(key)
+            pendingBootContextsSave = true
+        }
+        composerContexts[key] = refs.isEmpty ? nil : refs
+    }
+
+    /// Updates composer comments while recording explicit clears even before async boot draft load completes.
+    func setComposerComments(_ comments: [MessageComment], for key: SessionKey) {
+        if !bootDraftsLoaded {
+            bootCommentsTouched.insert(key)
+            pendingBootCommentsSave = true
+        }
+        composerComments[key] = comments.isEmpty ? nil : comments
+    }
+
+    /// Clears all persisted composer state immediately (e.g. `-openDraftsFresh`), superseding any pending async boot load.
+    func clearAllComposerDrafts() {
+        bootResetAllDrafts = true
+        bootDraftsLoaded = true
+        bootDraftsTouched.removeAll()
+        bootContextsTouched.removeAll()
+        bootCommentsTouched.removeAll()
+        bootClearedGroups.removeAll()
+        pendingBootDraftsSave = false
+        pendingBootContextsSave = false
+        pendingBootCommentsSave = false
+        drafts = [:]
+        composerContexts = [:]
+        composerComments = [:]
     }
 
     /// A child's unsent text belongs to the parent page. A parent that already has a draft keeps it.
@@ -7909,6 +7980,11 @@ final class AppModel {
 
     /// What this device asked of a session's ultracode switch (`Ultracode.Ask`), until the session moved past it.
     private(set) var ultracodeAsks: [SessionKey: Ultracode.Ask] = [:]
+    #if DEBUG
+    func setUltracodeAskForTests(_ ask: Ultracode.Ask?, for key: SessionKey) {
+        ultracodeAsks[key] = ask
+    }
+    #endif
 
     /// The ask still in force for the session as its page draws it (`session(_:)`); nil once it moved past it.
     func ultracodeAsk(_ key: SessionKey) -> Ultracode.Ask? {
@@ -8768,34 +8844,76 @@ final class AppModel {
         ChatPrewarmCache.shared.prewarm(Array(keys.prefix(12)), in: stateFolder)
     }
 
-    private func loadComposerDraftsAsync() {
+    /// Loads persisted drafts, contexts, and comments once off the main thread on production boot, merging into any
+    /// early edits/clears/group removals made before disk I/O finishes without overwriting untouched disk entries.
+    func loadComposerDraftsAsync() {
+        guard !bootDraftsLoaded else { return }
         let folder = stateFolder
         CacheWrites.enqueue { [weak self] in
             let drafts = AppModel.savedDrafts(in: folder)
             let contexts = AppModel.savedContexts(in: folder)
             let comments = AppModel.savedComments(in: folder)
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.bootDraftsLoaded = true
-                var changed = false
-                for (key, text) in drafts where !self.bootDraftsTouched.contains(key) && self.draftStorage[key] == nil && !text.isEmpty {
-                    self.draftStorage[key] = text
-                    self.draftCells[key]?.sync(text)
-                    changed = true
-                }
-                for (key, refs) in contexts where !self.bootContextsTouched.contains(key) && self.composerContexts[key] == nil && !refs.isEmpty {
-                    self.composerContexts[key] = refs
-                    changed = true
-                }
-                for (key, list) in comments where !self.bootCommentsTouched.contains(key) && self.composerComments[key] == nil && !list.isEmpty {
-                    self.composerComments[key] = list
-                    changed = true
-                }
-                self.bootDraftsTouched.removeAll()
-                self.bootContextsTouched.removeAll()
-                self.bootCommentsTouched.removeAll()
-                if changed { self.markDrafts() }
+                self?.applyLoadedComposerDrafts(drafts: drafts, contexts: contexts, comments: comments)
             }
+        }
+    }
+
+    func applyLoadedComposerDrafts(
+        drafts: [SessionKey: String],
+        contexts: [SessionKey: [ContextRef]],
+        comments: [SessionKey: [MessageComment]]
+    ) {
+        guard !bootDraftsLoaded, !bootResetAllDrafts else { return }
+        let touchedDrafts = bootDraftsTouched
+        let touchedContexts = bootContextsTouched
+        let touchedComments = bootCommentsTouched
+        let clearedGroups = bootClearedGroups
+        let needDraftSave = pendingBootDraftsSave
+        let needContextSave = pendingBootContextsSave
+        let needCommentSave = pendingBootCommentsSave
+
+        bootDraftsTouched.removeAll()
+        bootContextsTouched.removeAll()
+        bootCommentsTouched.removeAll()
+        bootClearedGroups.removeAll()
+        pendingBootDraftsSave = false
+        pendingBootContextsSave = false
+        pendingBootCommentsSave = false
+
+        mergingBootDrafts = true
+        var changed = false
+        for (key, text) in drafts
+        where !clearedGroups.contains(key.group) && !touchedDrafts.contains(key) && draftStorage[key] == nil && !text.isEmpty {
+            draftStorage[key] = text
+            draftCells[key]?.sync(text)
+            changed = true
+        }
+        for (key, refs) in contexts
+        where !clearedGroups.contains(key.group) && !touchedContexts.contains(key) && composerContexts[key] == nil && !refs.isEmpty {
+            composerContexts[key] = refs
+            changed = true
+        }
+        for (key, list) in comments
+        where !clearedGroups.contains(key.group) && !touchedComments.contains(key) && composerComments[key] == nil && !list.isEmpty {
+            composerComments[key] = list
+            changed = true
+        }
+        mergingBootDrafts = false
+        bootDraftsLoaded = true
+        if changed { markDrafts() }
+
+        if needDraftSave {
+            saveDrafts()
+            draftWriter.flush()
+        }
+        if needContextSave {
+            saveContexts()
+            contextWriter.flush()
+        }
+        if needCommentSave {
+            saveComments()
+            commentWriter.flush()
         }
     }
 
@@ -8863,7 +8981,15 @@ final class AppModel {
         }
         TasksStore.shared.forgetGroupTombstones(gone)
         for group in gone { ChatCache.queueRemoval(group: group, in: stateFolder) }
+        if !bootDraftsLoaded {
+            bootClearedGroups.formUnion(gone)
+            pendingBootDraftsSave = true
+            pendingBootContextsSave = true
+            pendingBootCommentsSave = true
+        }
         drafts = drafts.filter { !gone.contains($0.key.group) }
+        composerContexts = composerContexts.filter { !gone.contains($0.key.group) }
+        composerComments = composerComments.filter { !gone.contains($0.key.group) }
         heldAttachments = heldAttachments.filter { !gone.contains($0.key.group) }
         healthReports = healthReports.filter { !gone.contains($0.key) }
         TodosV1.shared.forget(gone)
@@ -9301,6 +9427,7 @@ final class AppModel {
     /// Kept across launches with the text (#4578): a quote is the larger part of a reply.
     var composerContexts: [SessionKey: [ContextRef]] = [:] {
         didSet {
+            guard !mergingBootDrafts else { return }
             if !bootDraftsLoaded { bootContextsTouched.formUnion(composerContexts.keys); bootContextsTouched.formUnion(oldValue.keys) }
             saveContexts()
             markDrafts()
@@ -9311,6 +9438,7 @@ final class AppModel {
     /// `MessageComments`, #151), kept across launches as the quotes are.
     var composerComments: [SessionKey: [MessageComment]] = [:] {
         didSet {
+            guard !mergingBootDrafts else { return }
             if !bootDraftsLoaded { bootCommentsTouched.formUnion(composerComments.keys); bootCommentsTouched.formUnion(oldValue.keys) }
             saveComments()
             markDrafts()

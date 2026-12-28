@@ -110,87 +110,98 @@ import SwiftUI
     /// Maximum concurrent photo decode/scale jobs off the main actor to cap peak memory.
     private nonisolated static let maxConcurrentDecodes = 3
 
-    /// Reads and decodes picked pictures off `@MainActor` with bounded concurrency, delivering them in original pick order.
+    /// Reads and decodes picked pictures off `@MainActor` with bounded, cancellable concurrency,
+    /// streaming each result in original pick order so decoded bitmaps are not buffered across the entire batch.
     static func load(_ items: [PhotosPickerItem], model: AppModel, add: (UIImage) -> Void) async {
         guard !items.isEmpty else { return }
-        let decoded: [UIImage?] = await Task.detached(priority: .userInitiated) {
-            var results = Array<UIImage?>(repeating: nil, count: items.count)
-            await withTaskGroup(of: (Int, UIImage?).self) { group in
-                var nextIndex = 0
-                let initial = min(maxConcurrentDecodes, items.count)
-                while nextIndex < initial {
-                    let index = nextIndex
-                    let item = items[index]
-                    nextIndex += 1
-                    group.addTask {
-                        guard let data = try? await item.loadTransferable(type: Data.self) else { return (index, nil) }
-                        return (index, decodeImage(data))
-                    }
+        var ready: [Int: UIImage?] = [:]
+        var nextToDeliver = 0
+        var failed = 0
+        await withTaskGroup(of: (Int, UIImage?).self) { group in
+            var nextIndex = 0
+            let initial = min(maxConcurrentDecodes, items.count)
+            while nextIndex < initial {
+                let index = nextIndex
+                let item = items[index]
+                nextIndex += 1
+                group.addTask(priority: .userInitiated) {
+                    guard !Task.isCancelled, let data = try? await item.loadTransferable(type: Data.self),
+                          !Task.isCancelled else { return (index, nil) }
+                    return (index, decodeImage(data))
                 }
-                while let (index, img) = await group.next() {
-                    results[index] = img
-                    if nextIndex < items.count {
-                        let idx = nextIndex
-                        let item = items[idx]
-                        nextIndex += 1
-                        group.addTask {
-                            guard let data = try? await item.loadTransferable(type: Data.self) else { return (idx, nil) }
-                            return (idx, decodeImage(data))
-                        }
+            }
+            while let (index, img) = await group.next() {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    return
+                }
+                ready[index] = img
+                while let slot = ready.removeValue(forKey: nextToDeliver) {
+                    if let slot { add(slot) } else { failed += 1 }
+                    nextToDeliver += 1
+                }
+                if nextIndex < items.count {
+                    let idx = nextIndex
+                    let item = items[idx]
+                    nextIndex += 1
+                    group.addTask(priority: .userInitiated) {
+                        guard !Task.isCancelled, let data = try? await item.loadTransferable(type: Data.self),
+                              !Task.isCancelled else { return (idx, nil) }
+                        return (idx, decodeImage(data))
                     }
                 }
             }
-            return results
-        }.value
-        var failed = 0
-        for img in decoded {
-            guard let img else { failed += 1; continue }
-            add(img)
         }
+        guard !Task.isCancelled else { return }
         if failed > 0 {
             model.toast = Toast(String(localized: "Couldn't read \(failed) photos (they may still be downloading from iCloud) [Chat View 5712c0]"), style: .error)
         }
     }
 
-    /// Reads, decodes, scales, and JPEG/Base64-encodes picked pictures off `@MainActor` with bounded concurrency,
-    /// delivering each in original pick order so the main thread only appends the ready payload.
+    /// Reads, decodes, scales, and JPEG/Base64-encodes picked pictures off `@MainActor` with bounded, cancellable
+    /// concurrency, delivering each in original pick order and immediately releasing `original` once consumed.
     static func loadEncoded(_ items: [PhotosPickerItem], maxSide: CGFloat = maxSide, model: AppModel,
                             add: (UIImage, (UIImage, ImagePayload)) -> Void) async {
         guard !items.isEmpty else { return }
-        let decoded: [(original: UIImage, encoded: (UIImage, ImagePayload))?] = await Task.detached(priority: .userInitiated) {
-            var results = Array<(original: UIImage, encoded: (UIImage, ImagePayload))?>(repeating: nil, count: items.count)
-            await withTaskGroup(of: (Int, (original: UIImage, encoded: (UIImage, ImagePayload))?).self) { group in
-                var nextIndex = 0
-                let initial = min(maxConcurrentDecodes, items.count)
-                while nextIndex < initial {
-                    let index = nextIndex
-                    let item = items[index]
-                    nextIndex += 1
-                    group.addTask {
-                        guard let data = try? await item.loadTransferable(type: Data.self) else { return (index, nil) }
-                        return (index, decodeAndPayload(data, maxSide: maxSide))
-                    }
+        var ready: [Int: (original: UIImage, encoded: (UIImage, ImagePayload))?] = [:]
+        var nextToDeliver = 0
+        var failed = 0
+        await withTaskGroup(of: (Int, (original: UIImage, encoded: (UIImage, ImagePayload))?).self) { group in
+            var nextIndex = 0
+            let initial = min(maxConcurrentDecodes, items.count)
+            while nextIndex < initial {
+                let index = nextIndex
+                let item = items[index]
+                nextIndex += 1
+                group.addTask(priority: .userInitiated) {
+                    guard !Task.isCancelled, let data = try? await item.loadTransferable(type: Data.self),
+                          !Task.isCancelled else { return (index, nil) }
+                    return (index, decodeAndPayload(data, maxSide: maxSide))
                 }
-                while let (index, pair) = await group.next() {
-                    results[index] = pair
-                    if nextIndex < items.count {
-                        let idx = nextIndex
-                        let item = items[idx]
-                        nextIndex += 1
-                        group.addTask {
-                            guard let data = try? await item.loadTransferable(type: Data.self) else { return (idx, nil) }
-                            return (idx, decodeAndPayload(data, maxSide: maxSide))
-                        }
+            }
+            while let (index, pair) = await group.next() {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    return
+                }
+                ready[index] = pair
+                while let slot = ready.removeValue(forKey: nextToDeliver) {
+                    if let slot { add(slot.original, slot.encoded) } else { failed += 1 }
+                    nextToDeliver += 1
+                }
+                if nextIndex < items.count {
+                    let idx = nextIndex
+                    let item = items[idx]
+                    nextIndex += 1
+                    group.addTask(priority: .userInitiated) {
+                        guard !Task.isCancelled, let data = try? await item.loadTransferable(type: Data.self),
+                              !Task.isCancelled else { return (idx, nil) }
+                        return (idx, decodeAndPayload(data, maxSide: maxSide))
                     }
                 }
             }
-            return results
-        }.value
-        var failed = 0
-        for item in decoded {
-            guard let item else { failed += 1; continue }
-            add(item.original, item.encoded)
         }
+        guard !Task.isCancelled else { return }
         if failed > 0 {
             model.toast = Toast(String(localized: "Couldn't read \(failed) photos (they may still be downloading from iCloud) [Chat View 5712c0]"), style: .error)
         }
