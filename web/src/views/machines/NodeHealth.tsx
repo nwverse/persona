@@ -5,6 +5,7 @@
 // same update action the deployment strip has. Reading and fixing are for a full device (the hub refuses the rest).
 import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
+import { connectionTimedOut } from "../../lib/connection-failure";
 import { api, ApiError, enc, errorText, isAbort, pastHub } from "../../lib/api";
 import {
   CHECK_STATUS_LABEL,
@@ -57,7 +58,7 @@ export function NodeHealth({ machine, heading }: { machine: Machine; heading: Re
         if (mine === seq.current) setLoad({ kind: "report", report: { ...report, checks: report.checks ?? [] } });
       } catch (e) {
         if (isAbort(e) || mine !== seq.current) return;
-        const why = doctorUnavailable(e instanceof ApiError ? { status: e.status, message: e.message, isJson: e.isJson } : { message: errorText(e) });
+        const why = doctorUnavailable(e instanceof ApiError ? { status: e.status, code: e.code, message: e.message, isJson: e.isJson } : { message: errorText(e) });
         setLoad(why ? { kind: "unavailable", why } : { kind: "error", text: errorText(e) });
       } finally {
         if (mine === seq.current) setBusy(false);
@@ -109,7 +110,7 @@ export function NodeHealth({ machine, heading }: { machine: Machine; heading: Re
       {heading}
       <div className="overflow-hidden rounded-card bg-surface shadow-card" style={{ animation: `fade-up 420ms ${EASE} both` }}>
         {!online ? (
-          <p className="px-4 py-3 text-tree-row text-ink-3">{t("node-health.offline")}</p>
+          <p className="px-4 py-3 text-tree-row text-ink-3">{t(connectionTimedOut(machine) ? "node-health.timeout_title" : "node-health.offline")}</p>
         ) : load.kind === "loading" ? (
           <p className="flex items-center gap-2 px-4 py-3 text-tree-row text-ink-2" role="status">
             <Spinner />

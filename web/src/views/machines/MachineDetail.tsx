@@ -91,6 +91,7 @@ import { isAgyAccount } from "../../lib/agy-account-group";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { MachineExtensionSections } from "../extensions/ExtensionPlaces";
 import { t } from "../../i18n";
+import { connectionTimedOut } from "../../lib/connection-failure";
 
 // MACHINE_RENAME_FEATURE: the hub renames computers (PUT /api/v1/machines/{id}/name, docs/server/machines.md
 // "Renaming a computer"); an older one keeps the name its hub.json has.
@@ -169,6 +170,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   const sessions = useMemo(() => full.sessions.filter((s) => s.machine_id === mid), [full.sessions, mid]);
   const m = machines.find((x) => x.id === mid);
   const online = m?.online ?? false;
+  const timedOut = m && connectionTimedOut(m);
   const cloudBound = !!bindingOf(useCloudStore(), mid);
   const [cloudShown, setCloudShown] = useState(0); // counts the presses that lead to its cloud panel
   const deployment = m ? machineDeployment(m) : null;
@@ -290,7 +292,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   const selfHub = useStore((s) => s.mesh.find((x) => x.self)?.hub_id);
   const ownHub = !m?.hub_id || !selfHub || m.hub_id === selfHub; // one of this hub's own computers
   const pending = Boolean(m && isPending(m));
-  const coded = m && !expectedDisconnect && !goneWith && !pending ? machineErrorText(m.error_code) : "";
+  const coded = m && !expectedDisconnect && !goneWith && !pending ? machineErrorText(m.error_code, m) : "";
   const connFailure = m && !expectedDisconnect && !goneWith && !coded ? classifyConnection(m) : null;
   const panesOn = useStore(s => s.features.includes("terminal_panes"));
   const homeShells = useHomeShells();
@@ -376,7 +378,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                 <h2 className="truncate text-[15px] font-semibold text-ink">{m.name}</h2>
                 <span className={cx("inline-flex h-5 items-center gap-1 whitespace-nowrap rounded-full px-1.5 text-[11px] font-medium", online ? "bg-green-tint text-green" : "bg-field text-ink-3")}>
                   <span className={cx("size-1.5 rounded-full", online ? "bg-green" : "bg-ink-3")} />
-                  {online ? t("machines-machinedetail.online") : t("machines-machinedetail.offline")}
+                  {online ? t("machines-machinedetail.online") : t(timedOut ? "node-health.timeout_title" : "machines-machinedetail.offline")}
                 </span>
                 {hub && (
                   <span className="inline-flex h-5 items-center gap-1 whitespace-nowrap rounded-full bg-inset px-1.5 text-[11px] font-medium text-ink-2 shadow-hairline" title={t("machines-machinedetail.belongs_to_hub", { hub })}>
@@ -450,7 +452,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
           <Heading title="Agent" count={online && full.loaded ? agentCount : undefined} />
           {groups.length === 0 ? (
             <p className="rounded-card bg-surface px-4 py-3 text-tree-row text-ink-3 shadow-card" data-agents={online ? (full.loaded ? "yes" : full.error ? "failed" : "loading") : undefined}>
-              {!online ? t("machines-machinedetail.agents_offline") : full.loaded ? t("machines-machinedetail.no_agents") : full.error ? t("machines-machinedetail.agents_failed_detail") : t("machines-machinedetail.agents_loading")}
+              {!online ? t(timedOut ? "node-health.timeout_title" : "machines-machinedetail.agents_offline") : full.loaded ? t("machines-machinedetail.no_agents") : full.error ? t("machines-machinedetail.agents_failed_detail") : t("machines-machinedetail.agents_loading")}
             </p>
           ) : (
             <div className="flex flex-col gap-2.5">
@@ -503,7 +505,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
               </div>;
             })}
             {(!online || discoveryFailed || catalog.failedMachines === undefined || !otherWorkspaces.length) &&
-              <p className="px-4 py-3 text-sm text-ink-3">{!online ? t("space-page.machine_offline") : discoveryFailed ? t("machines-machinedetail.workspaces_failed")
+              <p className="px-4 py-3 text-sm text-ink-3">{!online ? t(timedOut ? "node-health.timeout_title" : "space-page.machine_offline") : discoveryFailed ? t("machines-machinedetail.workspaces_failed")
                 : catalog.failedMachines === undefined ? t("machines-machinedetail.workspaces_loading") : t("machines-machinedetail.no_other_workspaces")}</p>}
           </div>
         </section>}
@@ -687,7 +689,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
           </div>
           <div className="overflow-hidden rounded-card bg-surface shadow-card">
             {!online ? (
-              <p className="px-4 py-3 text-tree-row text-ink-3">{t("machines-machinedetail.launchers_offline")}</p>
+              <p className="px-4 py-3 text-tree-row text-ink-3">{t(timedOut ? "node-health.timeout_title" : "machines-machinedetail.launchers_offline")}</p>
             ) : launcherError && !launchers ? (
               <p className="px-4 py-3 text-tree-row text-red">{t("machines-machinedetail.launchers_failed", { error: launcherError })}</p>
             ) : !launchers ? (

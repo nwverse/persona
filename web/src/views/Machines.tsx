@@ -57,6 +57,7 @@ import { Segmented } from "./assistant/parts";
 export { Spark } from "./machines/MachineMetricsSummary";
 import { useScopedMachines, useScopedTodos } from "../lib/current-assistant";
 import { t } from "../i18n";
+import { connectionTimedOut } from "../lib/connection-failure";
 import { ResourcesSummary, type ResourcesSection } from "./machines/ResourcesSummary";
 import { TokenSkeleton } from "./machines/TokenSkeleton";
 import { scrollBehavior } from "../ui/stream/motion";
@@ -243,7 +244,7 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
               <span className="block truncate font-medium text-ink">{m.name}</span>
               <span className="flex items-center gap-1.5 text-submeta text-ink-2">
                 <span aria-hidden className={cx("size-2 rounded-full", m.online ? "bg-green" : "bg-ink-3")} />
-                {t(m.online ? "machines.online" : "machines.offline")}
+                {t(m.online ? "machines.online" : connectionTimedOut(m) ? "node-health.timeout_title" : "machines.offline")}
               </span>
               {known === "yes" && !!counts?.needsYou && <span className="block text-submeta text-orange">{stateCount("needs_you", counts.needsYou)}</span>}
               {known === "yes" && !!counts?.working && <span className="block text-submeta text-ink-2">{stateCount("working", counts.working)}</span>}
@@ -475,7 +476,7 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
   const { expectedDisconnect } = deployment;
   const pending = isPending(m);
   // why it is offline: the hub's error_code in our words, else from the error text, and what to do
-  const coded = pending ? "" : machineErrorText(m.error_code);
+  const coded = pending ? "" : machineErrorText(m.error_code, m);
   const connFailure = expectedDisconnect || pending || coded || managerOffline ? null : classifyConnection(m);
   // what is wrong, as chips (#8037); the deployment strip below says the version's and a failed update's itself
   const alerts = machineAlerts({ machine: m, metrics: mm, launchers: launcherIssues, managerOffline: !!managerOffline }).filter((a) => a.kind !== "mismatch" && a.kind !== "deploy_failed");
@@ -498,7 +499,7 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
               )}
               <MachineStatusBadgeAtom
                 online={m.online}
-                label={m.online ? t("machines.online") : neverConnected(m) ? t("machines.not_connected_yet") : t("machines.offline")}
+                label={m.online ? t("machines.online") : connectionTimedOut(m) ? t("node-health.timeout_title") : neverConnected(m) ? t("machines.not_connected_yet") : t("machines.offline")}
               />
               {cloud && (
                 <span title={[cloud.provider_name, cloud.display_name || cloud.instance].filter(Boolean).join(" · ")} data-testid="cloud-badge" data-cloud-state={cloud.state}

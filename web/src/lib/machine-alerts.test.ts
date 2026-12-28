@@ -52,6 +52,17 @@ describe("machineAlerts", () => {
     expect(worst(a)).toBe("critical");
   });
 
+  it("uses timeout wording even with a legacy link code", () => {
+    const disconnected = alertLabel({ kind: "offline", severity: "critical" });
+    for (const error_code of ["timeout", "link_offline"]) {
+      const m = machine({ online: false, error_code, error: "context deadline exceeded" });
+      expect(offlineReason(m)).toBe("timeout");
+      const alert = machineAlerts({ machine: m })[0];
+      expect(alertLabel(alert)).not.toBe(disconnected);
+      expect(alertLabel(alert, true)).toBe(alertTitle(alert));
+    }
+  });
+
   it("gives an offline computer its reason and no metric alerts", () => {
     const m = machine({ online: false, error: "ssh: connect to host nas port 22: Operation timed out" });
     const a = machineAlerts({ machine: m, metrics: metrics({ t: 1, cpu: 99 }, { online: false }) });

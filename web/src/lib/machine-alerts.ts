@@ -9,7 +9,7 @@ import { isPending, neverConnected } from "./add-computer";
 import { stripAnsi } from "./ansi";
 import { disconnectExpected } from "./machine-deploy";
 import { bytesBin, level, memPercent, percent, type Level } from "./machine-detail";
-import { classifyConnection } from "./node-health";
+import { classifyConnection, connectionTimedOut } from "./connection-failure";
 import type { Machine, MachineMetrics, MachineProblem } from "./types";
 
 export type AlertKind = "offline" | "deploy_failed" | "processes" | "open_files" | "memory" | "disk" | "cpu" | "load" | "launcher" | "mismatch";
@@ -148,6 +148,7 @@ const severity = (l: Level): Severity | null => (l === "critical" ? "critical" :
 
 /** The hub's error_code when it has one of ours, else what the error text says (lib/node-health.ts). */
 export function offlineReason(m: Machine): OfflineReason {
+  if (connectionTimedOut(m)) return "timeout";
   const code = CODES.find((c) => c === m.error_code);
   if (code) return code;
   return classifyConnection({ ...m, online: false })?.kind ?? "unknown";
@@ -234,7 +235,7 @@ export function machineAlerts({ machine: m, metrics, launchers = 0, managerOffli
  *  (`card`), whose own notice already says why it is offline, the offline chip says what it opens: "Offline · What to
  *  check". */
 export function alertLabel(a: MachineAlert, card = false): string {
-  if (card && a.kind === "offline") return t("lib-machine-alerts.offline_check");
+  if (card && a.kind === "offline" && a.reason !== "timeout") return t("lib-machine-alerts.offline_check");
   const name = alertTitle(a);
   if (a.kind === "load" && a.value !== undefined) return t("lib-machine-alerts.with_value", { name, value: perCoreLabel(a.value) });
   if (a.kind === "disk" && a.limit !== undefined && a.used !== undefined) return t("lib-machine-alerts.with_value", { name, value: freeLabel(a.used, a.limit) });
@@ -251,10 +252,10 @@ export const freeLabel = (used: number, limit: number): string => t("lib-machine
 export const ofLimitLabel = (used: number, limit: number): string => t("lib-machine-alerts.of_limit", { used: formatNumber(used), limit: formatNumber(limit) });
 
 /** The alert's name alone ("Memory used"). */
-export function alertTitle(a: Pick<MachineAlert, "kind" | "busy" | "draining">): string {
+export function alertTitle(a: Pick<MachineAlert, "kind" | "busy" | "draining" | "reason">): string {
   switch (a.kind) {
     case "offline":
-      return t("lib-machine-alerts.offline");
+      return t(a.reason === "timeout" ? "node-health.timeout_title" : "lib-machine-alerts.offline");
     case "deploy_failed":
       return t("lib-machine-alerts.deploy_failed");
     case "processes":

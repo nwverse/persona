@@ -65,7 +65,7 @@ export function MachineAlertSheet(p: AlertSheetProps) {
             ))}
           </div>
         )}
-        {!handoff && tabs.length <= 1 && <p className="mb-1 text-meta font-medium text-ink">{alertTitle({ kind })}</p>}
+        {!handoff && tabs.length <= 1 && <p className="mb-1 text-meta font-medium text-ink">{alertTitle(tabs.find((a) => a.kind === kind) ?? { kind })}</p>}
         {handoff ? (
           <HandoffStep key={m.id} source={m} agents={handoffAgents} machines={p.machines} metrics={p.allMetrics} launcherIssues={p.launcherIssues} onBack={() => setHandoff(false)} onDone={p.onClose} />
         ) : kind === "memory" || kind === "cpu" || kind === "load" ? (
