@@ -1774,15 +1774,264 @@ struct StreamingText: View {
 /// characters a frame. Parsing and laying out all of it each time cost a long reply 10–20 ms on the simulator: the
 /// blocks already finished are their own Markdown views that stay as they are (`StreamChunks`), and only the block
 /// being written is parsed and laid out again.
+/// Incremental tail chunker for `StreamingMarkdown`: commits finished blocks once and scans only the active tail on
+/// monotonic appends, producing results identical to `StreamChunks.split(AssistantCardText.replacingCards(text))` and
+/// `Self.mayHaveFormula(text)`.
+nonisolated struct IncrementalStreamChunks: Sendable {
+    struct Output: Equatable, Sendable {
+        var done: [String]
+        var tail: String
+        var hasFormula: Bool
+    }
+
+    private var lastText = ""
+    private var lastOutput = Output(done: [], tail: "", hasFormula: false)
+    private var committedRawPrefix = ""
+    private var committedDone: [String] = []
+    private var committedHasFormula = false
+    private var wholeDocument = false
+
+    #if DEBUG
+    private(set) var incrementalUpdates = 0
+    private(set) var fullRebuilds = 0
+    #endif
+
+    mutating func update(_ text: String) -> Output {
+        if text == lastText { return lastOutput }
+        if !committedRawPrefix.isEmpty,
+           text.utf8.count >= committedRawPrefix.utf8.count,
+           text.utf8.starts(with: committedRawPrefix.utf8),
+           let suffixStart = text.utf8.index(text.startIndex, offsetBy: committedRawPrefix.utf8.count).samePosition(in: text) {
+            if wholeDocument {
+                return computeFull(text)
+            }
+            if let out = advanceIncrementally(fullText: text, suffixStart: suffixStart) {
+                #if DEBUG
+                incrementalUpdates += 1
+                #endif
+                lastText = text
+                lastOutput = out
+                return out
+            }
+            return computeFull(text)
+        }
+        return computeFull(text)
+    }
+
+    private mutating func computeFull(_ text: String) -> Output {
+        #if DEBUG
+        fullRebuilds += 1
+        #endif
+        committedRawPrefix = ""
+        committedDone = []
+        committedHasFormula = false
+        wholeDocument = false
+
+        if let out = advanceIncrementally(fullText: text, suffixStart: text.startIndex) {
+            lastText = text
+            lastOutput = out
+            return out
+        }
+
+        wholeDocument = true
+        let replaced = AssistantCardText.replacingCards(text)
+        let parts = StreamChunks.split(replaced)
+        let out = Output(done: parts.done, tail: parts.tail, hasFormula: Self.mayHaveFormula(text))
+        lastText = text
+        lastOutput = out
+        return out
+    }
+
+    /// Scans only `fullText[suffixStart...]`, advancing `committedRawPrefix` across verified blank-line split boundaries.
+    /// Returns `nil` when whole-document syntax (`[ref]: url`, HTML block, or complex card replacement) requires full fallback.
+    private mutating func advanceIncrementally(fullText: String, suffixStart: String.Index) -> Output? {
+        let rawSuffix = fullText[suffixStart...]
+        // Split `rawSuffix` on "\n" while tracking exact line start/end indices in `fullText`.
+        var lineStarts: [String.Index] = [suffixStart]
+        var lineEnds: [String.Index] = []
+        var cursor = suffixStart
+        while cursor < fullText.endIndex {
+            if fullText[cursor] == "\n" {
+                lineEnds.append(cursor)
+                let next = fullText.index(after: cursor)
+                lineStarts.append(next)
+                cursor = next
+            } else {
+                cursor = fullText.index(after: cursor)
+            }
+        }
+        lineEnds.append(fullText.endIndex)
+        let lineCount = lineStarts.count
+
+        var fence: MarkdownFence?
+        var math = false
+        var blockStartLine = 0
+        var newCommittedLine = 0
+
+        for i in 0..<lineCount {
+            let rawLine = fullText[lineStarts[i]..<lineEnds[i]]
+            let b = Self.bare(rawLine)
+            let t = b.trimmingCharacters(in: .whitespaces)
+            if let f = fence {
+                if f.isClosed(by: t) { fence = nil }
+                continue
+            }
+            if let f = MarkdownFence.opening(t) {
+                fence = f
+                continue
+            }
+            if t == "$$" { math.toggle(); continue }
+            if t == "\\[" { math = true; continue }
+            if t == "\\]" { math = false; continue }
+            if !math, Self.needsWholeDocument(b) { return nil }
+            guard !math, t.isEmpty, i > blockStartLine, i + 1 < lineCount else { continue }
+            let next = Self.bare(fullText[lineStarts[i + 1]..<lineEnds[i + 1]])
+            guard !next.isEmpty, !Self.continues(next),
+                  !(i + 2 == lineCount && Self.mayBecomeListItem(next)) else { continue }
+
+            // `fullText[lineStarts[blockStartLine]..<lineEnds[i - 1]]` is a finalized raw block before blank line `i`.
+            let rawBlock = String(fullText[lineStarts[blockStartLine]..<lineEnds[i - 1]])
+            let hasCard = rawBlock.range(of: AssistantCardText.view, options: .caseInsensitive) != nil
+                || rawBlock.range(of: AssistantCardText.card, options: .caseInsensitive) != nil
+            if hasCard {
+                let replaced = AssistantCardText.replacingCards(rawBlock)
+                // If a card's replacement text introduces multi-paragraph breaks, fences, math, or whole-document
+                // syntax, fall back to full splitting for 100% parity.
+                guard !Self.hasComplexMarkdownState(replaced) else { return nil }
+                committedDone.append(replaced)
+            } else {
+                committedDone.append(rawBlock)
+            }
+            if !committedHasFormula {
+                committedHasFormula = Self.mayHaveFormula(rawBlock)
+            }
+            blockStartLine = i + 1
+            newCommittedLine = i + 1
+        }
+
+        if newCommittedLine > 0 {
+            let commitEnd = lineStarts[newCommittedLine]
+            committedRawPrefix.append(contentsOf: fullText[suffixStart..<commitEnd])
+            if !committedHasFormula {
+                committedHasFormula = Self.mayHaveFormula(fullText[suffixStart..<commitEnd])
+            }
+        }
+
+        let tailRaw = String(fullText[lineStarts[newCommittedLine]...])
+        let replacedTail = AssistantCardText.replacingCards(tailRaw)
+        if Self.containsWholeDocumentLine(replacedTail) { return nil }
+        let tailParts = StreamChunks.split(replacedTail)
+        let hasFormula = committedHasFormula || Self.mayHaveFormula(tailRaw)
+        return Output(done: committedDone + tailParts.done, tail: tailParts.tail, hasFormula: hasFormula)
+    }
+
+    private static func mayHaveFormula(_ text: some StringProtocol) -> Bool {
+        text.contains("$") || text.contains("\\(")
+    }
+
+    private static func bare(_ line: Substring) -> Substring {
+        line.hasSuffix("\r") ? line.dropLast() : line
+    }
+
+    private static func continues(_ line: Substring) -> Bool {
+        guard let first = line.first else { return false }
+        if first == " " || first == "\t" || first == ">" { return true }
+        let rest: Substring
+        if "-+*".contains(first) {
+            rest = line.dropFirst()
+        } else {
+            let digits = line.prefix(while: isDigit)
+            guard (1...9).contains(digits.count), let mark = line.dropFirst(digits.count).first, mark == "." || mark == ")" else { return false }
+            rest = line.dropFirst(digits.count + 1)
+        }
+        return rest.first.map { $0 == " " || $0 == "\t" } ?? true
+    }
+
+    private static func mayBecomeListItem(_ line: Substring) -> Bool {
+        if line.count == 1, let c = line.first, "-+*".contains(c) { return true }
+        let digits = line.prefix(while: isDigit)
+        guard (1...9).contains(digits.count) else { return false }
+        let rest = line.dropFirst(digits.count)
+        return rest.isEmpty || rest == "." || rest == ")"
+    }
+
+    private static func isDigit(_ c: Character) -> Bool { ("0"..."9").contains(c) }
+
+    private static let referenceDefinition = try! NSRegularExpression(pattern: #"^\[(?:\\[^\r\n]|[^\]\\\r\n])+\]:"#)
+    private static let htmlBlock = try! NSRegularExpression(pattern: #"^<(?:!--|\?|!\[CDATA\[|![A-Za-z]|/?[A-Za-z][A-Za-z0-9-]*(?:[\t />]|$))"#)
+
+    private static func needsWholeDocument(_ line: Substring) -> Bool {
+        let spaces = line.prefix { $0 == " " }.count
+        guard spaces <= 3, let c = line.dropFirst(spaces).first, c == "<" || c == "[" else { return false }
+        let s = String(line.dropFirst(spaces))
+        let pattern = c == "<" ? htmlBlock : referenceDefinition
+        return pattern.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
+    }
+
+    private static func containsWholeDocumentLine(_ text: String) -> Bool {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        var fence: MarkdownFence?
+        var math = false
+        for line in lines {
+            let b = bare(line)
+            let t = b.trimmingCharacters(in: .whitespaces)
+            if let f = fence {
+                if f.isClosed(by: t) { fence = nil }
+                continue
+            }
+            if let f = MarkdownFence.opening(t) { fence = f; continue }
+            if t == "$$" { math.toggle(); continue }
+            if t == "\\[" { math = true; continue }
+            if t == "\\]" { math = false; continue }
+            if !math, needsWholeDocument(b) { return true }
+        }
+        return false
+    }
+
+    private static func hasComplexMarkdownState(_ text: String) -> Bool {
+        if text.contains("\n\n") || text.contains("\r\n\r\n") { return true }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        var fence: MarkdownFence?
+        var math = false
+        for line in lines {
+            let b = bare(line)
+            let t = b.trimmingCharacters(in: .whitespaces)
+            if let f = fence {
+                if f.isClosed(by: t) { fence = nil }
+                continue
+            }
+            if let f = MarkdownFence.opening(t) { fence = f; continue }
+            if t == "$$" { math.toggle(); continue }
+            if t == "\\[" { math = true; continue }
+            if t == "\\]" { math = false; continue }
+            if !math, needsWholeDocument(b) { return true }
+        }
+        return fence != nil || math
+    }
+}
+
+/// Non-observed per-view holder for `IncrementalStreamChunks` with trivial init (P3).
+@MainActor
+private final class StreamChunkCache {
+    var chunker: IncrementalStreamChunks?
+    func split(_ text: String) -> IncrementalStreamChunks.Output {
+        var current = chunker ?? IncrementalStreamChunks()
+        let out = current.update(text)
+        chunker = current
+        return out
+    }
+}
+
 private struct StreamingMarkdown: View {
     var text: String
     @Environment(\.rowMemoScope) private var memoScope
+    @State private var chunkCache = StreamChunkCache()
 
     var body: some View {
         #if DEBUG
         let _ = StreamCadence.shown = text.utf16.count
         #endif
-        let parts = StreamChunks.split(AssistantCardText.replacingCards(text))
+        let parts = chunkCache.split(text)
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(parts.done.enumerated()), id: \.offset) { i, chunk in
                 StreamChunk(text: chunk, scope: memoScope).equatable()
@@ -1794,7 +2043,7 @@ private struct StreamingMarkdown: View {
         }
         .markdownSoftBreakMode(.lineBreak) // as the finished reply (`AssistantText`)
         .environment(\.replyStreaming, true) // its quotes fold once it is done
-        .environment(\.drawsFormulas, InlineFormula.mayBeIn(text)) // formulas on the baseline (#36057)
+        .environment(\.drawsFormulas, parts.hasFormula) // formulas on the baseline (#36057)
         .readingContent()
         .frame(maxWidth: .infinity, alignment: .leading)
     }

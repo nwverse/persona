@@ -486,9 +486,9 @@ extension AppModel {
         retry(r.key, msg, clearDraft: r.clearable)
     }
 
-    private static let draftsName = "drafts"
+    nonisolated private static let draftsName = "drafts"
 
-    static func savedDrafts(in folder: URL? = nil) -> [SessionKey: String] {
+    nonisolated static func savedDrafts(in folder: URL? = nil) -> [SessionKey: String] {
         let list = StateCache.load(draftsName, as: [SavedDraft].self, in: folder) ?? []
         return Dictionary(list.map { ($0.key, $0.text) }, uniquingKeysWith: { a, _ in a })
     }
@@ -499,7 +499,7 @@ extension AppModel {
             let name = Self.draftsName
             let list = self.drafts.filter { !$0.value.isEmpty }.map { SavedDraft(key: $0.key, text: $0.value) }
             let folder = self.stateFolder
-            CacheWrites.enqueue { StateCache.saveNow(name, list, in: folder) }
+            StateCache.saveIfChanged(name, list, in: folder)
         }
     }
 }
@@ -560,9 +560,9 @@ extension AppModel {
 }
 
 extension AppModel {
-    private static let contextsName = "composer-contexts"
+    nonisolated private static let contextsName = "composer-contexts"
 
-    static func savedContexts(in folder: URL? = nil) -> [SessionKey: [ContextRef]] {
+    nonisolated static func savedContexts(in folder: URL? = nil) -> [SessionKey: [ContextRef]] {
         let list = StateCache.load(contextsName, as: [SavedContexts].self, in: folder) ?? []
         return Dictionary(list.map { ($0.key, $0.refs) }, uniquingKeysWith: { a, _ in a })
     }
@@ -573,13 +573,13 @@ extension AppModel {
             let name = Self.contextsName
             let list = self.composerContexts.filter { !$0.value.isEmpty }.map { SavedContexts(key: $0.key, refs: $0.value) }
             let folder = self.stateFolder
-            CacheWrites.enqueue { StateCache.saveNow(name, list, in: folder) }
+            StateCache.saveIfChanged(name, list, in: folder)
         }
     }
 
-    private static let commentsName = "composer-comments"
+    nonisolated private static let commentsName = "composer-comments"
 
-    static func savedComments(in folder: URL? = nil) -> [SessionKey: [MessageComment]] {
+    nonisolated static func savedComments(in folder: URL? = nil) -> [SessionKey: [MessageComment]] {
         let list = StateCache.load(commentsName, as: [SavedComments].self, in: folder) ?? []
         return Dictionary(list.map { ($0.key, $0.comments) }, uniquingKeysWith: { a, _ in a })
     }
@@ -590,7 +590,7 @@ extension AppModel {
             let name = Self.commentsName
             let list = self.composerComments.filter { !$0.value.isEmpty }.map { SavedComments(key: $0.key, comments: $0.value) }
             let folder = self.stateFolder
-            CacheWrites.enqueue { StateCache.saveNow(name, list, in: folder) }
+            StateCache.saveIfChanged(name, list, in: folder)
         }
     }
 

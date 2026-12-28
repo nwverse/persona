@@ -10524,7 +10524,11 @@ struct Composer: View, Equatable {
     private func load(_ items: [PhotosPickerItem]) async {
         let movies = items.filter(PickedMovie.isVideo) // sent as files (VideoAttach.swift)
         if !movies.isEmpty { videos.start(movies, machine: key.machineRef, model: model) }
-        await MessagePhotos.load(items.filter { !PickedMovie.isVideo($0) }, model: model) { add($0) }
+        let currentLimits = limits
+        await MessagePhotos.loadEncoded(items.filter { !PickedMovie.isVideo($0) }, maxSide: CGFloat(currentLimits.maxSide), model: model) { original, encoded in
+            MessagePhotos.addPreencoded(encoded, original: original, to: &images, model: model, limits: currentLimits,
+                                        spill: MessagePhotos.spill(into: files, machine: key.machineRef, model: model, dest: uploadDest))
+        }
         picks = []
     }
 

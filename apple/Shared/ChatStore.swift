@@ -850,6 +850,9 @@ final class ChatStore {
         if autoRetryPending != pending { autoRetryPending = pending }
     }
     var isLoadingOlder = false
+    /// True while a large chat opened from its `.tail.json` slice is loading its older cached items off the main actor.
+    private(set) var loadingCachedHistory = false
+    @ObservationIgnored private var fullHistoryLoadTask: Task<Void, Never>?
     /// This client's latest send survives replacement of its pending bubble by transcript echo.
     var sendFeedback: ChatSendFeedback?
     /// Messages sent from this phone that the transcript has not shown yet: drawn at the end right away, and a failed one
@@ -1025,26 +1028,99 @@ final class ChatStore {
     init(key: SessionKey, cacheFolder: URL? = nil) {
         self.key = key
         self.cacheFolder = cacheFolder
-        // Paint the last exchanges from the disk cache right away; the server's backlog merges in after.
-        if let cached = ChatCache.load(key, in: cacheFolder) {
-            clearFloorSeq = cached.clearFloorSeq
-            // Refs again: a cache written before they named a chat's group of hubs (#1555) sent its pictures to the
-            // current group's hub.
-            items = Self.withImageRefs(cached.items, key)
+        // Paint the last exchanges right away: O(1) from prewarm LRU, else a fast tail slice for large chats (loading
+        // the full cached history off the main actor), else the full disk cache for small/legacy chats.
+        if let prewarmed = ChatPrewarmCache.shared.take(key, in: cacheFolder) {
+            clearFloorSeq = prewarmed.clearFloorSeq
+            items = prewarmed.items
             reindexItems()
             for it in items {
                 if let bg = it.branchGroup { branchGroupsByItemID[it.id] = bg }
             }
-            hasMore = cached.hasMore
-            history = cached.history
-            covered = cached.covered ?? (cached.items.last?.seq ?? 0)
-            rows = ChatStore.buildRows(items)
-            blocks = ChatBlock.build(rows)
+            hasMore = prewarmed.hasMore
+            history = prewarmed.history
+            covered = prewarmed.covered
+            rows = prewarmed.rows
+            blocks = prewarmed.blocks
             blocksWindow = makeBlocksWindow(items: items, hasMore: hasMore, loadedOnce: loadedOnce, anchored: anchored, partial: partial)
-            tasks = TaskIndex.build(items)
+            tasks = prewarmed.tasks
             syncPromptMarkers()
             version += 1
+        } else if let tail = ChatCache.loadTail(key, in: cacheFolder) {
+            applyCachedPayload(tail)
+            loadingCachedHistory = true
+            let expectedHistory = tail.history
+            let expectedClearFloor = tail.clearFloorSeq
+            fullHistoryLoadTask = Task { [weak self] in
+                let full = await Task.detached(priority: .userInitiated) {
+                    ChatCache.load(key, in: cacheFolder).map { loaded in
+                        (
+                            items: ChatStore.withImageRefs(loaded.items, key),
+                            hasMore: loaded.hasMore,
+                            history: loaded.history,
+                            covered: loaded.covered,
+                            clearFloorSeq: loaded.clearFloorSeq
+                        )
+                    }
+                }.value
+                self?.mergeCachedFullHistory(full, expectedHistory: expectedHistory, expectedClearFloor: expectedClearFloor)
+            }
+        } else if let cached = ChatCache.load(key, in: cacheFolder) {
+            applyCachedPayload(cached)
         }
+    }
+
+    private func applyCachedPayload(_ cached: (items: [Item], hasMore: Bool, history: String?, covered: Int?, clearFloorSeq: Int?)) {
+        clearFloorSeq = cached.clearFloorSeq
+        // Refs again: a cache written before they named a chat's group of hubs (#1555) sent its pictures to the
+        // current group's hub.
+        items = Self.withImageRefs(cached.items, key)
+        reindexItems()
+        for it in items {
+            if let bg = it.branchGroup { branchGroupsByItemID[it.id] = bg }
+        }
+        hasMore = cached.hasMore
+        history = cached.history
+        covered = cached.covered ?? (cached.items.last?.seq ?? 0)
+        rows = ChatStore.buildRows(items)
+        blocks = ChatBlock.build(rows)
+        blocksWindow = makeBlocksWindow(items: items, hasMore: hasMore, loadedOnce: loadedOnce, anchored: anchored, partial: partial)
+        tasks = TaskIndex.build(items)
+        syncPromptMarkers()
+        version += 1
+    }
+
+    private func mergeCachedFullHistory(
+        _ full: (items: [Item], hasMore: Bool, history: String?, covered: Int?, clearFloorSeq: Int?)?,
+        expectedHistory: String?,
+        expectedClearFloor: Int?
+    ) {
+        loadingCachedHistory = false
+        fullHistoryLoadTask = nil
+        guard let full, history == expectedHistory, clearFloorSeq == expectedClearFloor else { return }
+        let floor = clearFloorSeq ?? 0
+        let earliestSeq = items.first?.seq
+        let older = full.items.filter { item in
+            guard item.seq > floor else { return false }
+            if let earliestSeq, item.seq >= earliestSeq { return false }
+            return itemRevisions[item.id] == nil
+        }
+        let nextHasMore = loadedOnce ? hasMore : full.hasMore
+        guard !older.isEmpty || nextHasMore != hasMore else { return }
+        if !older.isEmpty {
+            items = older + items
+            reindexItems()
+            for it in older {
+                if let bg = it.branchGroup { branchGroupsByItemID[it.id] = bg }
+            }
+        }
+        hasMore = nextHasMore
+        rows = ChatStore.buildRows(items)
+        blocks = ChatBlock.build(rows)
+        blocksWindow = makeBlocksWindow(items: items, hasMore: hasMore, loadedOnce: loadedOnce, anchored: anchored, partial: partial)
+        tasks = TaskIndex.build(items)
+        syncPromptMarkers()
+        version += 1
     }
 
     var lastSeq: Int { items.last?.seq ?? 0 }
@@ -2965,10 +3041,29 @@ nonisolated enum ChatCache {
 
     /// The default group's copies where they always were; another group's in a folder of its own (docs/protocol/multi-hub.md:
     /// the same machine and session ids can be in two groups).
+    /// Threshold above which `save` also maintains a compact `.tail.json` slice for instant first-frame restore.
+    static let tailThresholdBytes = 256 * 1024
+    /// Minimum recent items kept in `.tail.json` (expanded backward to whole `seq` lines so a line is never cut).
+    static let tailItemLimit = 30
+
     private static func url(_ key: SessionKey, in root: URL?) -> URL? {
         guard let dir = directory(key.group, in: root) else { return nil }
         let safe = "\(key.machineID)_\(key.sessionID)".map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "_" }
         return dir.appending(path: String(safe) + ".json")
+    }
+
+    static func tailURL(_ key: SessionKey, in root: URL? = nil) -> URL? {
+        guard let dir = directory(key.group, in: root) else { return nil }
+        let safe = "\(key.machineID)_\(key.sessionID)".map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "_" }
+        return dir.appending(path: String(safe) + ".tail.json")
+    }
+
+    /// The last `limit` items aligned to whole `seq` boundaries (never splitting a multi-part transcript line).
+    static func tailSlice(_ items: [Item], limit: Int = tailItemLimit) -> [Item] {
+        guard items.count > limit, limit > 0 else { return items }
+        var start = items.count - limit
+        while start > 0 && items[start].seq == items[start - 1].seq { start -= 1 }
+        return start > 0 ? Array(items[start...]) : items
     }
 
     private static func directory(_ group: String, in root: URL?) -> URL? {
@@ -2983,6 +3078,7 @@ nonisolated enum ChatCache {
 
     /// A group that is gone: its copies go too (the default group's: the files at the top, not the other groups' folders).
     static func removeGroup(_ group: String, in root: URL? = nil) {
+        ChatPrewarmCache.shared.invalidateGroup(group, in: root)
         guard let dir = directory(group, in: root) else { return }
         guard group.isEmpty else { try? FileManager.default.removeItem(at: dir); return }
         let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
@@ -3136,6 +3232,7 @@ nonisolated enum ChatCache {
     @MainActor
     static func queueSave(_ key: SessionKey, items: [Item], hasMore: Bool, history: String?, covered: Int?,
                           committedToSeq: Int? = nil, clearFloorSeq: Int? = nil, in root: URL?) {
+        ChatPrewarmCache.shared.invalidate(key, in: root)
         let location = CacheLocation(key: key, root: root)
         let id = UUID()
         let entry = Entry(items: items, hasMore: hasMore, history: history, covered: covered, clearFloorSeq: clearFloorSeq)
@@ -3158,6 +3255,11 @@ nonisolated enum ChatCache {
     /// Order deletions after submitted writes and hide the old file from a chat opened while deletion is queued.
     @MainActor
     static func queueRemoval(group: String, key: SessionKey? = nil, in root: URL?) {
+        if let key {
+            ChatPrewarmCache.shared.invalidate(key, in: root)
+        } else {
+            ChatPrewarmCache.shared.invalidateGroup(group, in: root)
+        }
         let id = UUID()
         let removal = Removal(root: root, group: group, key: key)
         pending.withLock {
@@ -3188,6 +3290,19 @@ nonisolated enum ChatCache {
         let (items, trimmed) = continuousWindow(current)
         return Entry(items: items, hasMore: entry.hasMore || trimmed,
                      history: entry.history, covered: entry.covered, clearFloorSeq: entry.clearFloorSeq)
+    }
+
+    /// Reads the compact `.tail.json` slice for a large chat when no fresher in-memory write is queued.
+    static func loadTail(_ key: SessionKey, in root: URL? = nil) -> (items: [Item], hasMore: Bool, history: String?, covered: Int?, clearFloorSeq: Int?)? {
+        let location = CacheLocation(key: key, root: root)
+        let (hasWrite, removing) = pending.withLock {
+            ($0.writes[location] != nil, $0.removals.values.contains { $0.matches(location) })
+        }
+        guard !hasWrite, !removing, let url = tailURL(key, in: root), let data = try? Data(contentsOf: url),
+              let entry = try? JSON.decoder.decode(Entry.self, from: data),
+              let clean = repaired(entry) else { return nil }
+        if clean.items.isEmpty, clean.clearFloorSeq == nil { return nil }
+        return (clean.items, clean.hasMore, clean.history, clean.covered, clean.clearFloorSeq)
     }
 
     /// Whether a cache file (or queued write not yet removed) exists on disk for `key`, even when `load` returns `nil`
@@ -3222,17 +3337,20 @@ nonisolated enum ChatCache {
 
     static func removeAll() {
         _ = dropOlder
+        ChatPrewarmCache.shared.clear()
         guard let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
         try? FileManager.default.removeItem(at: base.appending(path: folder))
     }
 
     static func remove(_ key: SessionKey, in root: URL? = nil) {
-        guard let url = url(key, in: root) else { return }
-        try? FileManager.default.removeItem(at: url)
+        ChatPrewarmCache.shared.invalidate(key, in: root)
+        if let url = url(key, in: root) { try? FileManager.default.removeItem(at: url) }
+        if let tail = tailURL(key, in: root) { try? FileManager.default.removeItem(at: tail) }
     }
 
     static func save(_ key: SessionKey, items: [Item], hasMore: Bool, history: String? = nil, covered: Int? = nil,
                      committedToSeq: Int? = nil, clearFloorSeq: Int? = nil, in root: URL? = nil) {
+        ChatPrewarmCache.shared.invalidate(key, in: root)
         let committed = committedSnapshot(
             items: items, hasMore: hasMore, history: history, covered: covered,
             committedToSeq: committedToSeq, clearFloorSeq: clearFloorSeq
@@ -3286,6 +3404,18 @@ nonisolated enum ChatCache {
             }
         }
         CacheWrites.writeIfChanged(data, to: url)
+        if let tailPath = tailURL(key, in: root) {
+            let tailItems = tailSlice(entry.items, limit: tailItemLimit)
+            if data.count > tailThresholdBytes, tailItems.count < entry.items.count {
+                let tailEntry = Entry(items: tailItems, hasMore: true, history: entry.history,
+                                      covered: entry.covered, clearFloorSeq: entry.clearFloorSeq)
+                if let tailData = try? CacheWrites.encoder.encode(tailEntry) {
+                    CacheWrites.writeIfChanged(tailData, to: tailPath)
+                }
+            } else {
+                try? FileManager.default.removeItem(at: tailPath)
+            }
+        }
     }
 
     /// Items from the `turns`-th last user question on; automatic prompts do not consume the budget (never half a transcript line: what a page before
@@ -3318,6 +3448,163 @@ nonisolated enum ChatCache {
         }
         while start > 0 && items[start - 1].seq == items[start].seq { start -= 1 }
         return Array(items[start...])
+    }
+}
+
+/// Bounded LRU cache of pre-decoded & pre-built chat payloads warmed off `@MainActor` so opening a recent
+/// conversation paints its first frame without synchronous disk I/O or row/block/task construction.
+nonisolated final class ChatPrewarmCache: Sendable {
+    static let shared = ChatPrewarmCache()
+
+    struct Prewarmed: Sendable {
+        let items: [Item]
+        let hasMore: Bool
+        let history: String?
+        let covered: Int
+        let clearFloorSeq: Int?
+        let rows: [ChatRow]
+        let blocks: [ChatBlock]
+        let tasks: TaskIndex
+    }
+
+    private struct CacheKey: Hashable, Sendable {
+        let key: SessionKey
+        let root: URL?
+    }
+
+    private struct State: Sendable {
+        var entries: [CacheKey: Prewarmed] = [:]
+        var order: [CacheKey] = []
+        var totalItems = 0
+        var generation: UInt64 = 0
+        var invalidatedAt: [CacheKey: UInt64] = [:]
+    }
+
+    let maxEntries: Int
+    let maxTotalItems: Int
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(maxEntries: Int = 16, maxTotalItems: Int = 12_000) {
+        self.maxEntries = max(1, maxEntries)
+        self.maxTotalItems = max(1, maxTotalItems)
+    }
+
+    /// Removes and returns a prewarmed entry if present.
+    func take(_ key: SessionKey, in root: URL? = nil) -> Prewarmed? {
+        let cacheKey = CacheKey(key: key, root: root)
+        return state.withLock { s in
+            guard let entry = s.entries.removeValue(forKey: cacheKey) else { return nil }
+            s.order.removeAll { $0 == cacheKey }
+            s.totalItems = max(0, s.totalItems - entry.items.count)
+            return entry
+        }
+    }
+
+    func contains(_ key: SessionKey, in root: URL? = nil) -> Bool {
+        let cacheKey = CacheKey(key: key, root: root)
+        return state.withLock { $0.entries[cacheKey] != nil }
+    }
+
+    var count: Int {
+        state.withLock { $0.entries.count }
+    }
+
+    var totalItemCount: Int {
+        state.withLock { $0.totalItems }
+    }
+
+    func store(_ entry: Prewarmed, for key: SessionKey, in root: URL? = nil, expectedGeneration: UInt64? = nil) {
+        guard entry.items.count <= maxTotalItems else { return }
+        let cacheKey = CacheKey(key: key, root: root)
+        state.withLock { s in
+            if let expectedGeneration {
+                if let inv = s.invalidatedAt[cacheKey], inv > expectedGeneration { return }
+                if s.generation > expectedGeneration && s.entries.isEmpty && s.order.isEmpty { return }
+            }
+            if let existing = s.entries.removeValue(forKey: cacheKey) {
+                s.totalItems = max(0, s.totalItems - existing.items.count)
+                s.order.removeAll { $0 == cacheKey }
+            }
+            s.entries[cacheKey] = entry
+            s.order.append(cacheKey)
+            s.totalItems += entry.items.count
+            while s.order.count > maxEntries || s.totalItems > maxTotalItems {
+                let oldest = s.order.removeFirst()
+                if let removed = s.entries.removeValue(forKey: oldest) {
+                    s.totalItems = max(0, s.totalItems - removed.items.count)
+                }
+            }
+        }
+    }
+
+    /// Decodes and prebuilds `keys` off the main actor on a `.utility` detached task.
+    func prewarm(_ keys: [SessionKey], in root: URL? = nil) {
+        guard !keys.isEmpty else { return }
+        var seen = Set<SessionKey>()
+        let unique = keys.filter { seen.insert($0).inserted }.prefix(maxEntries)
+        let startGen = state.withLock { $0.generation }
+        let keysToWarm = Array(unique)
+        Task.detached(priority: .utility) { [self] in
+            for key in keysToWarm {
+                guard !Task.isCancelled else { return }
+                if self.contains(key, in: root) { continue }
+                guard let loaded = ChatCache.load(key, in: root) else { continue }
+                let items = ChatStore.withImageRefs(loaded.items, key)
+                let rows = ChatStore.buildRows(items)
+                let blocks = ChatBlock.build(rows)
+                let tasks = TaskIndex.build(items)
+                let prewarmed = Prewarmed(
+                    items: items,
+                    hasMore: loaded.hasMore,
+                    history: loaded.history,
+                    covered: loaded.covered ?? (items.last?.seq ?? 0),
+                    clearFloorSeq: loaded.clearFloorSeq,
+                    rows: rows,
+                    blocks: blocks,
+                    tasks: tasks
+                )
+                self.store(prewarmed, for: key, in: root, expectedGeneration: startGen)
+            }
+        }
+    }
+
+    func invalidate(_ key: SessionKey, in root: URL? = nil) {
+        let cacheKey = CacheKey(key: key, root: root)
+        state.withLock { s in
+            s.generation &+= 1
+            s.invalidatedAt[cacheKey] = s.generation
+            if let removed = s.entries.removeValue(forKey: cacheKey) {
+                s.totalItems = max(0, s.totalItems - removed.items.count)
+                s.order.removeAll { $0 == cacheKey }
+            }
+            if s.invalidatedAt.count > maxEntries * 4 {
+                s.invalidatedAt.removeAll(keepingCapacity: true)
+            }
+        }
+    }
+
+    func invalidateGroup(_ group: String, in root: URL? = nil) {
+        state.withLock { s in
+            s.generation &+= 1
+            let matching = s.order.filter { $0.key.group == group && $0.root == root }
+            for cacheKey in matching {
+                s.invalidatedAt[cacheKey] = s.generation
+                if let removed = s.entries.removeValue(forKey: cacheKey) {
+                    s.totalItems = max(0, s.totalItems - removed.items.count)
+                }
+            }
+            s.order.removeAll { $0.key.group == group && $0.root == root }
+        }
+    }
+
+    func clear() {
+        state.withLock { s in
+            s.generation &+= 1
+            s.entries.removeAll()
+            s.order.removeAll()
+            s.totalItems = 0
+            s.invalidatedAt.removeAll()
+        }
     }
 }
 
