@@ -73,11 +73,8 @@ func newStepWithSelection(t *testing.T, selection func() *kb.Selection, kind str
 	}
 	no := false
 	cfg := history.KBHistorySource{Name: "private-source", NeedsSearchIndex: &no, Profile: "local", PageLimit: 12, RunLast: []string{"raw-thread", "private-name"}}
-	h := &pageHost{config: &history.KBHistory{Enabled: true, Sources: []history.KBHistorySource{cfg}}}
-	a := (&kb.Engine{Store: s, ConsentSelection: selection}).HistoryAssets(func(_ context.Context, _ string, media bool) bool {
-		return h.config.Enabled && (!media || h.config.Sources[0].Media.Allows())
-	})
-	h.assets = a
+	h := newPageHost(s, &history.KBHistory{Enabled: true, Sources: []history.KBHistorySource{cfg}}, selection)
+	a := h.assets
 	f := &stepFixture{h: h, store: s, owner: "private-account", generation: 1, now: time.Now().UTC().Truncate(time.Second)}
 	p, _, err := a.LoadPlan(cfg.Name)
 	if err != nil {
@@ -100,6 +97,14 @@ func newStepWithSelection(t *testing.T, selection func() *kb.Selection, kind str
 	f.r, f.c = r, r.sources[0].chats[0]
 	h.answer = history.HistoryPage{More: true, Older: "raw-cursor", Messages: []history.SourceMessage{{ID: "private-id", At: f.now.Add(-time.Minute), Text: "private-body", SenderName: "private-sender", Media: []string{"private-media"}}}}
 	return f
+}
+
+func newPageHost(s *kb.Store, config *history.KBHistory, selection func() *kb.Selection) *pageHost {
+	h := &pageHost{config: config}
+	h.assets = (&kb.Engine{Store: s, ConsentSelection: selection}).HistoryAssets(func(_ context.Context, _ string, media bool) bool {
+		return h.config.Enabled && (!media || h.config.Sources[0].Media.Allows())
+	})
+	return h
 }
 
 func (f *stepFixture) bind() func(func() error) error {

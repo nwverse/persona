@@ -26,7 +26,6 @@ func (f *stepFixture) reopen(t *testing.T) {
 	if err := r.offer(t.Context(), history.ArchiveSource{ID: cfg.Name, History: true, HistoryAnchors: true, HistoryLocalAnchors: true, HistoryPageLimit: 10}, cfg, p, f.owner, f.bind(), f.now); err != nil {
 		t.Fatal(err)
 	}
-	r.restorePending(f.r)
 	f.r, f.c = r, r.sources[0].chats[0]
 }
 

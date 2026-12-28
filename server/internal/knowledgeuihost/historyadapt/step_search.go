@@ -18,6 +18,34 @@ type issuedSearch struct {
 	positions map[*boundChat]*history.PositionState
 }
 
+// A source page also owns references to the approved chats it matched.
+// Retain its cursor only while the stored search boundary is unchanged.
+func (p *issuedSearch) rebind(sources []*boundSource, page *stepPage) bool {
+	for _, s := range sources {
+		if s.config.Name != p.source.config.Name || s.owner != p.source.owner {
+			continue
+		}
+		if !s.view.Anchors || p.period.Local && !s.view.Local || p.source.progress.check() != nil {
+			return false
+		}
+		positions := make(map[*boundChat]*history.PositionState, len(p.positions))
+		refs := make(map[string]string, len(p.positions))
+		for old, ps := range p.positions {
+			c := s.personal[old.read.Chat.ID]
+			if c == nil || c.read != old.read || !reflect.DeepEqual(c.previous, old.previous) {
+				return false
+			}
+			positions[c], refs[old.view.Ref] = ps, c.view.Ref
+		}
+		for i, m := range page.Messages {
+			page.Messages[i].Chat = refs[m.Chat]
+		}
+		p.source, p.positions, page.Source = s, positions, s.view.Ref
+		return true
+	}
+	return false
+}
+
 func (s *boundSource) searchQuery(op stepResponse, now time.Time) (history.HistoryAnchorsQuery, error) {
 	q := history.HistoryAnchorsQuery{Since: op.Since.UTC(), Until: op.Until.UTC(), Limit: op.Limit}
 	if !s.view.Anchors || len(s.personal) == 0 || op.Local && !s.view.Local || op.Limit < 0 || op.Limit > s.view.Limit {

@@ -6,10 +6,13 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/history"
+	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/kb"
 	"pgregory.net/rapid"
 )
 
@@ -255,6 +258,14 @@ func TestStepPageQueryZero(t *testing.T) {
 	}
 }
 
+func (f *stepFixture) restartProgram(t *testing.T) {
+	t.Helper()
+	pending, revision := f.r.retire()
+	f.generation++
+	f.reopen(t)
+	f.r.restorePending(pending, revision)
+}
+
 func TestStepPendingPageRestart(t *testing.T) {
 	for _, tc := range []struct {
 		dir   string
@@ -273,8 +284,7 @@ func TestStepPendingPageRestart(t *testing.T) {
 			op.Cover = &tc.cover
 			prev := f.r
 			f.h.beforeReturn = func() { t.Fatal("the host issued another source read") }
-			f.generation++
-			f.reopen(t)
+			f.restartProgram(t)
 			req, err := f.r.request(t.Context(), f.now)
 			if err != nil || req.Page == nil || req.Page.Direction != tc.dir || req.Page.Position == nil || *req.Page.Position != tc.pos {
 				t.Fatalf("lost issuing query: %+v, %v", req.Page, err)
@@ -300,14 +310,12 @@ func TestStepPendingPageRestart(t *testing.T) {
 	}
 }
 
-func TestStepPendingPageRequiresQuery(t *testing.T) {
-	for _, change := range []string{"missing query", "consent changed", "progress moved"} {
+func TestStepPendingPageRequiresCurrentGrant(t *testing.T) {
+	for _, change := range []string{"consent changed", "progress moved"} {
 		t.Run(change, func(t *testing.T) {
 			f := mentionStep(t)
 			f.positionRead(t, "around", 100, deletedPage(98, 102))
 			switch change {
-			case "missing query":
-				f.r.pending.view.Direction, f.r.pending.view.Position = "", nil
 			case "consent changed":
 				f.store.ChangeHistoryConsent()()
 			case "progress moved":
@@ -317,9 +325,8 @@ func TestStepPendingPageRequiresQuery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			f.generation++
 			f.h.raw = history.HistoryQuery{}
-			f.reopen(t)
+			f.restartProgram(t)
 			if f.r.pending != nil || f.h.raw.Chat != "" || f.c.view.Positions.Anchors[0].MentionChecked {
 				t.Fatal("restored an unbound page or reread without an instruction")
 			}
@@ -328,5 +335,136 @@ func TestStepPendingPageRequiresQuery(t *testing.T) {
 				t.Fatal("fresh read did not verify the deletion")
 			}
 		})
+	}
+}
+
+// A full host restart opens a new store and has no in-memory page to hand off.
+// A program restart rebinds the same outstanding read without another source call.
+func TestStepRestartCheckpoint(t *testing.T) {
+	for _, restart := range []string{"program", "host"} {
+		t.Run(restart, func(t *testing.T) {
+			f := newStepFixture(t, "group")
+			f.h.hits = history.HistoryAnchors{Anchors: []history.HistoryAnchor{{Chat: "raw-thread", Position: "40", At: f.now, Mine: true}}}
+			if err := f.send(t.Context(), f.anchors()); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.send(t.Context(), stepResponse{Op: "commit", Page: f.r.pending.view.Ref}); err != nil {
+				t.Fatal(err)
+			}
+			width := int64(f.c.view.Plan.Context)
+			lo, hi := max(0, 40-width), 40+width
+			f.cover(t, f.positionRead(t, "before", 41, history.HistoryPage{}, 38, 39, 40), lo, 40, false)
+			checkpoint := f.c.previous
+			if checkpoint.Read != 3 || checkpoint.Written != 3 || !slices.Equal(checkpoint.Positions.Have, [][2]int64{{lo, 40}}) {
+				t.Fatalf("bad initial checkpoint %+v", checkpoint)
+			}
+			old := f.positionRead(t, "after", 40, history.HistoryPage{}, 41, 42)
+			old.Cover, old.Finish = &[2]int64{41, hi}, true
+			if restart == "host" {
+				if err := f.store.CloseArchive(); err != nil {
+					t.Fatal(err)
+				}
+				store, err := kb.NewStore(f.store.Dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f = &stepFixture{store: store, h: newPageHost(store, f.h.config, nil), owner: f.owner, now: f.now}
+			}
+			reads := 0
+			f.h.beforeReturn = func() { reads++ }
+			if restart == "host" {
+				f.reopen(t)
+			} else {
+				f.restartProgram(t)
+			}
+			req, err := f.r.request(t.Context(), f.now)
+			if err != nil || reads != 0 || !reflect.DeepEqual(f.c.previous, checkpoint) || f.send(t.Context(), old) == nil {
+				t.Fatal("restart read automatically, moved progress or accepted an old reference", err)
+			}
+			var next stepResponse
+			if restart == "host" {
+				if req.Page != nil {
+					t.Fatal("restored an uncommitted page from disk")
+				}
+				next = f.positionRead(t, "after", 40, history.HistoryPage{}, 41, 42)
+				if reads != 1 || f.h.raw.After != "40" {
+					t.Fatal("missing requested reread")
+				}
+			} else {
+				if req.Page == nil || req.Page.Direction != "after" || req.Page.Position == nil || *req.Page.Position != 40 {
+					t.Fatal("lost the pending query")
+				}
+				next = stepResponse{Op: "commit", Page: req.Page.Ref}
+				for _, m := range req.Page.Messages {
+					next.Context = append(next.Context, m.Ref)
+				}
+			}
+			f.cover(t, next, 41, hi, true)
+			if f.send(t.Context(), stepResponse{Op: "commit", Page: next.Page, Cover: old.Cover, Finish: true, Context: next.Context}) == nil {
+				t.Fatal("replayed the same page")
+			}
+			got, ok, err := f.store.HistoryState(f.c.id)
+			if err != nil || !ok || !got.Finished() || got.Read != 5 || got.Written != 5 || !slices.Equal(got.Positions.Have, [][2]int64{{lo, hi}}) {
+				t.Fatalf("wrong final progress %+v, %v", got, err)
+			}
+			day := f.now.In(f.store.Zone()).Format("2006-01-02") + ".md"
+			body, err := os.ReadFile(f.store.Path(kb.KindChat, f.c.id, "messages", day))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for pos := 38; pos <= 42; pos++ {
+				if strings.Count(string(body), ": "+strconv.Itoa(pos)+"\n") != 1 {
+					t.Fatalf("missing or duplicate position %d: %s", pos, body)
+				}
+			}
+		})
+	}
+}
+
+func TestStepOpaquePageRestart(t *testing.T) {
+	f := newStepFixture(t, "dm")
+	old := f.issue(t)
+	prev := f.r.pending.view
+	f.restartProgram(t)
+	req, err := f.r.request(t.Context(), f.now)
+	if err != nil || req.Page == nil || req.Page.Direction != "" || req.Page.Position != nil || req.Page.Next == "" || req.Page.Next == prev.Next || f.send(t.Context(), old) == nil {
+		t.Fatal("opaque read lost its page or kept a stale reference", err)
+	}
+	if err := f.send(t.Context(), stepResponse{Op: "commit", Page: req.Page.Ref, Keep: []string{req.Page.Messages[0].Ref}}); err != nil || f.c.view.Before != req.Page.Next || f.c.previous.Written != 1 {
+		t.Fatal("could not commit the reissued cursor", err)
+	}
+}
+
+func TestStepRestartDeniedDiscardsPage(t *testing.T) {
+	f := mentionStep(t)
+	f.positionRead(t, "around", 100, deletedPage(98, 102))
+	f.h.config.Enabled = false
+	_, err := openSteps(t.Context(), f.h, extmgr.Installation{}, f.now, f.r)
+	if err == nil || f.r.pending != nil || !f.r.closed {
+		t.Fatal("failed reauthorization retained the page")
+	}
+}
+
+func TestStepPendingSearchRestart(t *testing.T) {
+	f := newStepFixture(t, "group")
+	f.h.hits = history.HistoryAnchors{More: true, Next: "private-cursor", Anchors: []history.HistoryAnchor{
+		{Chat: "raw-thread", At: f.now, Position: "40", Mine: true},
+	}}
+	if err := f.send(t.Context(), f.anchors()); err != nil {
+		t.Fatal(err)
+	}
+	old := f.r.pending.view
+	oldChat := old.Messages[0].Chat
+	f.restartProgram(t)
+	req, err := f.r.request(t.Context(), f.now)
+	page := req.Page
+	if err != nil || page == nil || page.Source != req.Sources[0].Ref || page.Next == old.Next || page.Direction != "" || page.Position != nil || page.Messages[0].Chat == oldChat || page.Messages[0].Chat != f.c.view.Ref {
+		t.Fatal("search page did not bind to the new round", err)
+	}
+	if f.send(t.Context(), stepResponse{Op: "commit", Page: old.Ref}) == nil {
+		t.Fatal("accepted stale search")
+	}
+	if err := f.send(t.Context(), stepResponse{Op: "commit", Page: page.Ref}); err != nil || len(f.c.view.Positions.Anchors) != 1 || f.c.source.view.Search[0].Next != page.Next {
+		t.Fatal("search did not publish the origin's positions and cursor", err)
 	}
 }

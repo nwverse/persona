@@ -47,6 +47,7 @@ type boundSource struct {
 }
 
 func openSteps(ctx context.Context, h knowledgeuihost.Host, slot extmgr.Installation, now time.Time, previous *stepRound) (*stepRound, error) {
+	pending, revision := previous.retire()
 	a, err := h.HistoryAssets(ctx)
 	if err != nil {
 		return nil, stepNotice(ctx, h, err)
@@ -83,41 +84,56 @@ func openSteps(ctx context.Context, h knowledgeuihost.Host, slot extmgr.Installa
 	if len(r.sources) == 0 {
 		return nil, history.ErrHistoryNotApproved
 	}
-	r.restorePending(previous)
+	r.restorePending(pending, revision)
 	return r, nil
 }
 
-// The host can keep one outstanding read while the program restarts. Transfer
-// it only to the same authorized checkpoint after binding the new process.
-// Without the issuing query the program must request a fresh read.
-func (r *stepRound) restorePending(previous *stepRound) {
-	if previous == nil || previous.pending == nil || previous.pending.chat == nil {
+// Retire the previous round before attempting to authorize its replacement.
+// A failed handoff therefore leaves no pending page with the old writer.
+func (r *stepRound) retire() (*issuedPage, uint64) {
+	if r == nil {
+		return nil, 0
+	}
+	p := r.pending
+	r.closed, r.pending = true, nil
+	return p, r.revision
+}
+
+// Only a program restart can transfer the host's in-memory page. A new host
+// has no pending read and waits for an instruction at the saved checkpoint.
+func (r *stepRound) restorePending(p *issuedPage, revision uint64) {
+	if p == nil || revision != r.revision {
 		return
 	}
-	p := previous.pending
-	previous.closed, previous.pending = true, nil
 	v := &p.view
-	if v.Position == nil || v.Direction == "" || previous.revision != r.revision {
-		return
-	}
-	for _, s := range r.sources {
-		if s.config.Name != p.chat.read.Source {
-			continue
-		}
-		c := s.personal[p.chat.read.Chat.ID]
-		if c == nil || s.owner != p.chat.source.owner || c.read != p.chat.read || !reflect.DeepEqual(c.previous, p.chat.previous) {
+	if p.search != nil {
+		if !p.search.rebind(r.sources, v) {
 			return
 		}
-		if _, err := c.query(stepResponse{Direction: v.Direction, Position: v.Position}); err != nil {
+	} else {
+		var current *boundChat
+		for _, c := range r.chats {
+			if c.read == p.chat.read && c.source.owner == p.chat.source.owner {
+				current = c
+				break
+			}
+		}
+		if current == nil || !reflect.DeepEqual(current.previous, p.chat.previous) || slices.Contains(current.source.view.Settings.DeferChats, current.view.Ref) {
 			return
 		}
-		v.Ref, v.Chat = rand.Text(), c.view.Ref
-		for i := range v.Messages {
-			v.Messages[i].Ref = rand.Text()
+		if v.Position != nil && !allowsPosition(current.view, v.Direction, *v.Position) {
+			return
 		}
-		p.chat, r.pending = c, p
-		return
+		p.chat, v.Chat = current, current.view.Ref
 	}
+	v.Ref = rand.Text()
+	if v.Next != "" {
+		v.Next = rand.Text()
+	}
+	for i := range v.Messages {
+		v.Messages[i].Ref = rand.Text()
+	}
+	r.pending = p
 }
 
 func stepNotice(ctx context.Context, h knowledgeuihost.Host, err error) error {
