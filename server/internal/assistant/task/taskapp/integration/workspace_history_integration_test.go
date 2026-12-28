@@ -268,7 +268,8 @@ func TestWorkspaceBoardColdHeadersMatchFullRead(t *testing.T) {
 		st.closed(t, fmt.Sprintf("todo_cold_%03d", i))
 	}
 	now := time.Now().UTC()
-	old := now.Add(-30 * 24 * time.Hour)
+	// This legacy completion is newer than the versioned cold rows but sorts behind them.
+	old := now.Add(-29 * 24 * time.Hour)
 	for _, row := range []db.TodoRow{
 		{ID: "todo_active", ItemType: db.ItemTypeTask},
 		{ID: "todo_recent", ItemType: db.ItemTypeTask, DoneAt: &now},
@@ -300,9 +301,14 @@ func TestWorkspaceBoardColdHeadersMatchFullRead(t *testing.T) {
 	if reads != 0 || briefs != 0 || coldStates != 0 || liveStates != 4 || details.Load() < cold || elapsed >= 3*time.Second {
 		t.Fatalf("unexpected board read cost for %d cold tasks", cold)
 	}
-	if full.Board == nil || board.Counts.Done != cold+2 || board.Counts.Cancelled != 1 || board.Counts.OpenTotal != 3 ||
-		!reflect.DeepEqual(board.StatusGroups, full.Board.StatusGroups) || !reflect.DeepEqual(board.SidebarTree, full.Board.SidebarTree) {
-		t.Fatalf("header projection differs from the full board: %+v", board.Counts)
+	if full.Board == nil || board.Counts.Done != cold+2 || board.Counts.Cancelled != 1 || board.Counts.OpenTotal != 3 {
+		t.Fatalf("incorrect board counts: %+v", board.Counts)
+	}
+	if !reflect.DeepEqual(board.SidebarTree, full.Board.SidebarTree) {
+		t.Fatal("header projection changed the sidebar")
+	}
+	if !reflect.DeepEqual(board.StatusGroups, full.Board.StatusGroups) {
+		t.Fatal("header projection changed status groups or their ordering")
 	}
 	for id, want := range map[wireids.TodoID]w.TodoBoardItemType{"todo_open_criteria": w.TodoBoardItemTypeTask, "todo_personal": w.TodoBoardItemTypePersonal} {
 		if !slices.ContainsFunc(board.SidebarTree, func(node w.TodoBoardSidebarNode) bool { return node.TodoID == id && node.ItemType == want }) {

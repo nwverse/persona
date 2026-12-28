@@ -52,7 +52,7 @@ func (port briefTodoPort) readWorkspaceRows(ctx context.Context) (workspaceRead,
 func applyWorkspaceTerminalSection(row *listedTodo, phase assistantwire.CoreTaskPhase) {
 	terminal := assistantwire.TodoBoardSectionKey(phase)
 	// Keep the v2 sort order for rows already in the correct terminal bucket.
-	if section, _ := classifyBoardSection(*row); section != terminal && workspace.ClosedSection(terminal) {
+	if section, _ := classifyBoardSection(*row); workspace.ClosedSection(terminal) && (section != terminal || row.StateRevision > 0) {
 		row.stateSection = string(terminal)
 	}
 }
