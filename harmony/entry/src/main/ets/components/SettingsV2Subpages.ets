@@ -994,6 +994,7 @@ export struct SkillsSettingsPage {
       this.importSeq++;
       this.importBusy = false;
       this.pendingImportArchiveBase64 = '';
+      this.pickedArchiveName = '';
       this.importResult = undefined;
       this.importError = '';
     }
@@ -1199,30 +1200,57 @@ export struct SkillsSettingsPage {
 
   private async runImportOp(op: 'install' | 'cancel' | 'undo'): Promise<void> {
     const res = this.importResult;
-    if (!res || !res.reference || this.importBusy || !this.model.connected || this.model.demo) return;
+    if (!this.mounted || !res || !res.reference || this.importBusy || !this.model.connected || this.model.demo) return;
     if (op === 'install' && !this.pendingImportArchiveBase64) {
       this.importError = trError('skill_import_changed');
       return;
     }
+    const owner = this.model;
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    const profileId = owner.profile.id;
+    const hubId = owner.profile.hubId;
+    const manager = this.activeManager();
+    const archiveBase64 = this.pendingImportArchiveBase64;
+    let repo: HubRepository;
+    try {
+      repo = owner.repo();
+    } catch (_) {
+      return;
+    }
+    const importToken = ++this.importSeq;
+    const current = (): boolean => {
+      if (!this.mounted || importToken !== this.importSeq || this.model !== owner || !owner.connected || owner.demo) {
+        return false;
+      }
+      if (!owner.owns(generation, scope)) return false;
+      if (owner.profile.id !== profileId || owner.profile.hubId !== hubId) return false;
+      if (this.activeManager() !== manager) return false;
+      try {
+        return owner.repo() === repo;
+      } catch (_) {
+        return false;
+      }
+    };
     this.importBusy = true;
     this.importError = '';
     try {
       const body = op === 'install'
-        ? buildSkillImportInstallPayload(res.reference, this.pendingImportArchiveBase64, res.environment)
+        ? buildSkillImportInstallPayload(res.reference, archiveBase64, res.environment)
         : buildSkillImportRefOpPayload(op, res.reference, res.environment);
-      const raw = await this.model.repo().call(
+      const raw = await repo.call(
         '/api/v1/skills/import',
         'POST',
         body,
         '',
-        undefined,
+        current,
         false,
         undefined,
         false,
         undefined,
-        managerHeader(this.activeManager())
+        managerHeader(manager)
       );
-      if (!this.mounted) return;
+      if (!current()) return;
       const parsed = parseSharedSkillImportResult(raw);
       if (op === 'cancel') {
         this.pendingImportArchiveBase64 = '';
@@ -1242,10 +1270,10 @@ export struct SkillsSettingsPage {
         await this.loadAll();
       }
     } catch (err) {
-      if (!this.mounted) return;
+      if (!current()) return;
       this.importError = trError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (this.mounted) this.importBusy = false;
+      if (this.mounted && importToken === this.importSeq) this.importBusy = false;
     }
   }
 

@@ -384,9 +384,19 @@ export struct ArchivePreviewView {
     const owner = this.model;
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
-    const targetPath = this.filePath;
+    const sourceKey = this.currentSourceKey();
+    const listingRevision = this.listing ? this.listing.revision : '';
+    const startListTicket = this.listTicket;
+    const startEntryTicket = this.entryTicket;
     const valid = (): boolean =>
-      this.visible && this.active && this.model === owner && this.filePath === targetPath && owner.owns(generation, scope);
+      this.visible &&
+      this.active &&
+      this.model === owner &&
+      this.currentSourceKey() === sourceKey &&
+      (this.listing ? this.listing.revision : '') === listingRevision &&
+      this.listTicket === startListTicket &&
+      this.entryTicket === startEntryTicket &&
+      owner.owns(generation, scope);
     this.actionBusy = true;
     this.actionError = '';
     try {

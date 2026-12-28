@@ -545,11 +545,10 @@ export class NativeRecording {
   async stop(): Promise<NativeRecordingStop> {
     this.stopRoomVoice();
     if (this.stopping) return this.stopping;
-    if (this.truncatingPromise) {
+    const pendingTruncate = this.truncatingPromise;
+    if (pendingTruncate) {
       this.stopping = (async (): Promise<NativeRecordingStop> => {
-        while (this.truncatingPromise) {
-          await this.truncatingPromise;
-        }
+        await pendingTruncate;
         const path = this.activePath, fd = this.fileDescriptor, bytes = this.activeBytes, activeId = this.activeId;
         const capturer = this.capturer, listener = this.readListener, speech = this.roomSpeech, writeQueue = this.writeQueue;
         const sourceChange = this.changingSource; this.echoActive = false; this.onCaptureFailure = undefined;
@@ -897,131 +896,132 @@ export class NativeRecording {
       if (!this.isSafeOwnedSegmentPath(segPath)) return -1;
     }
     if (id && !this.validId(id)) return -1;
-    if (this.stopping) {
-      await this.stopping.catch(() => undefined);
-    }
-    for (const segPath of segmentFiles) {
-      if (!segPath) continue;
-      try { await fileIo.unlink(segPath); } catch (_) {}
-    }
-    if (!id) return 0;
-    const path = this.audioPath(id);
-    const alignedDrop = Math.max(0, Math.trunc(dropBytes) - (Math.trunc(dropBytes) % 2));
+    const targetId = id ? id.toLowerCase() : '';
+    const initialActive = !!targetId && targetId === this.activeId && this.fileDescriptor >= 0;
+    if (initialActive && this.truncating) return -1;
 
-    const isActive = id.toLowerCase() === this.activeId && this.fileDescriptor >= 0;
-    if (isActive) {
-      if (this.truncating || this.stopping) return -1;
+    // Register the truncation promise synchronously BEFORE any await (including segment unlinks)
+    // so concurrent stop() calls serialize cleanly behind this entire erase operation.
+    const priorTruncate = this.truncatingPromise;
+    const priorStop = this.stopping;
+    let finishTruncate: () => void = (): void => {};
+    const currentTruncate = new Promise<void>((resolve) => { finishTruncate = resolve; });
+    this.truncatingPromise = currentTruncate;
+    let acquiredActive = false;
+    if (initialActive && !priorStop) {
       this.truncating = true;
-      let finishTruncate: () => void = (): void => {};
-      const activeTruncate = new Promise<void>((resolve) => { finishTruncate = resolve; });
-      this.truncatingPromise = activeTruncate;
-      const generation = this.generation;
-      const capturer = this.capturer;
-      const oldFd = this.fileDescriptor;
-      const oldQueue = this.writeQueue;
-      const onLimit = this.onCaptureFailure;
-      const onSamples = this.onSamplesCallback;
-      let pausedCapturer = false;
-      try {
-        if (capturer) {
-          await capturer.stop();
-          pausedCapturer = true;
-        }
-        if (oldQueue) {
-          this.activeBytes = await oldQueue.drain();
-        }
-        this.fileDescriptor = -1;
-        this.writeQueue = undefined;
-        await this.syncAndCloseFd(oldFd);
-        if (generation !== this.generation) return -1;
+      acquiredActive = true;
+    }
+    try {
+      if (priorTruncate) await priorTruncate;
+      if (priorStop) await priorStop.catch(() => undefined);
+      for (const segPath of segmentFiles) {
+        if (!segPath) continue;
+        try { await fileIo.unlink(segPath); } catch (_) {}
+      }
+      if (!id) return 0;
+      const path = this.audioPath(id);
+      const alignedDrop = Math.max(0, Math.trunc(dropBytes) - (Math.trunc(dropBytes) % 2));
 
-        let currentSize = 0;
-        try { currentSize = (await fileIo.stat(path)).size; } catch (_) { return -1; }
-        if (generation !== this.generation) return -1;
-        const keepBytes = Math.max(0, currentSize - alignedDrop);
-        const alignedKeep = keepBytes - (keepBytes % 2);
-        if (alignedKeep < currentSize) {
-          if (alignedKeep === 0) {
-            if (typeof fileIo.truncate === 'function') {
-              await fileIo.truncate(path, 0);
-            } else {
-              await fileIo.unlink(path);
-            }
-          } else {
-            if (typeof fileIo.truncate !== 'function') {
-              throw new Error('truncate_unavailable');
-            }
-            await fileIo.truncate(path, alignedKeep);
+      const isActive = targetId === this.activeId && this.fileDescriptor >= 0;
+      if (isActive) {
+        this.truncating = true;
+        acquiredActive = true;
+        const generation = this.generation;
+        const capturer = this.capturer;
+        const oldFd = this.fileDescriptor;
+        const oldQueue = this.writeQueue;
+        const onLimit = this.onCaptureFailure;
+        const onSamples = this.onSamplesCallback;
+        let pausedCapturer = false;
+        try {
+          if (capturer) {
+            await capturer.stop();
+            pausedCapturer = true;
           }
-        }
-        this.activeBytes = alignedKeep;
-        if (generation !== this.generation) return -1;
-        if (this.stopping) {
-          // stop() is awaiting this truncation: leave file closed and capturer stopped so stop() reports alignedKeep.
+          if (oldQueue) {
+            this.activeBytes = await oldQueue.drain();
+          }
+          this.fileDescriptor = -1;
+          this.writeQueue = undefined;
+          await this.syncAndCloseFd(oldFd);
+          if (generation !== this.generation) return -1;
+
+          let currentSize = 0;
+          try { currentSize = (await fileIo.stat(path)).size; } catch (_) { return -1; }
+          if (generation !== this.generation) return -1;
+          const keepBytes = Math.max(0, currentSize - alignedDrop);
+          const alignedKeep = keepBytes - (keepBytes % 2);
+          if (alignedKeep < currentSize) {
+            if (alignedKeep === 0) {
+              if (typeof fileIo.truncate === 'function') {
+                await fileIo.truncate(path, 0);
+              } else {
+                await fileIo.unlink(path);
+              }
+            } else {
+              if (typeof fileIo.truncate !== 'function') {
+                throw new Error('truncate_unavailable');
+              }
+              await fileIo.truncate(path, alignedKeep);
+            }
+          }
+          this.activeBytes = alignedKeep;
+          if (generation !== this.generation) return -1;
+          if (this.stopping) {
+            // stop() is awaiting this truncation: leave file closed and capturer stopped so stop() reports alignedKeep.
+            return alignedKeep;
+          }
+          const reopenFlags = alignedKeep === 0
+            ? (fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC)
+            : (fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.APPEND);
+          const reopened = await fileIo.open(path, reopenFlags);
+          if (generation !== this.generation || this.stopping) {
+            await this.syncAndCloseFd(reopened.fd);
+            return this.stopping ? alignedKeep : -1;
+          }
+          this.fileDescriptor = reopened.fd;
+          this.activeBytes = alignedKeep;
+          this.writeQueue = this.createWriteQueue(reopened.fd, generation, onLimit, onSamples, alignedKeep);
+          if (capturer && pausedCapturer) {
+            await capturer.start();
+            pausedCapturer = false;
+          }
           return alignedKeep;
-        }
-        const reopenFlags = alignedKeep === 0
-          ? (fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC)
-          : (fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.APPEND);
-        const reopened = await fileIo.open(path, reopenFlags);
-        if (generation !== this.generation || this.stopping) {
-          await this.syncAndCloseFd(reopened.fd);
-          return this.stopping ? alignedKeep : -1;
-        }
-        this.fileDescriptor = reopened.fd;
-        this.activeBytes = alignedKeep;
-        this.writeQueue = this.createWriteQueue(reopened.fd, generation, onLimit, onSamples, alignedKeep);
-        if (capturer && pausedCapturer) {
-          await capturer.start();
-          pausedCapturer = false;
-        }
-        return alignedKeep;
-      } catch (_) {
-        if (this.stopping) {
-          try { this.activeBytes = (await fileIo.stat(path)).size; } catch (statErr) {
-            const code = statErr ? (statErr as Object as Record<string, Object>)['code'] : undefined;
-            console.warn('cleanup:recording_stop_stat', typeof code === 'number' ? code : 0);
+        } catch (_) {
+          if (this.stopping) {
+            try { this.activeBytes = (await fileIo.stat(path)).size; } catch (statErr) {
+              const code = statErr ? (statErr as Object as Record<string, Object>)['code'] : undefined;
+              console.warn('cleanup:recording_stop_stat', typeof code === 'number' ? code : 0);
+            }
+            return -1;
+          }
+          // Recover active capture handle best-effort without reporting false erase success.
+          if (generation === this.generation && this.fileDescriptor < 0) {
+            try {
+              const recovered = await fileIo.open(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.APPEND);
+              if (generation !== this.generation || this.stopping) {
+                await this.syncAndCloseFd(recovered.fd);
+                return -1;
+              }
+              let recoveredSize = this.activeBytes;
+              try { recoveredSize = (await fileIo.stat(path)).size; } catch (_statErr) {}
+              if (generation !== this.generation || this.stopping) {
+                await this.syncAndCloseFd(recovered.fd);
+                return -1;
+              }
+              this.fileDescriptor = recovered.fd;
+              this.activeBytes = recoveredSize;
+              this.writeQueue = this.createWriteQueue(recovered.fd, generation, onLimit, onSamples, recoveredSize);
+            } catch (_reopenErr) {}
+          }
+          if (generation === this.generation && !this.stopping && capturer && pausedCapturer && this.fileDescriptor >= 0) {
+            try { await capturer.start(); } catch (_startErr) {}
           }
           return -1;
         }
-        // Recover active capture handle best-effort without reporting false erase success.
-        if (generation === this.generation && this.fileDescriptor < 0) {
-          try {
-            const recovered = await fileIo.open(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.APPEND);
-            if (generation !== this.generation || this.stopping) {
-              await this.syncAndCloseFd(recovered.fd);
-              return -1;
-            }
-            let recoveredSize = this.activeBytes;
-            try { recoveredSize = (await fileIo.stat(path)).size; } catch (_statErr) {}
-            if (generation !== this.generation || this.stopping) {
-              await this.syncAndCloseFd(recovered.fd);
-              return -1;
-            }
-            this.fileDescriptor = recovered.fd;
-            this.activeBytes = recoveredSize;
-            this.writeQueue = this.createWriteQueue(recovered.fd, generation, onLimit, onSamples, recoveredSize);
-          } catch (_reopenErr) {}
-        }
-        if (generation === this.generation && !this.stopping && capturer && pausedCapturer && this.fileDescriptor >= 0) {
-          try { await capturer.start(); } catch (_startErr) {}
-        }
-        return -1;
-      } finally {
-        this.truncating = false;
-        if (this.truncatingPromise === activeTruncate) this.truncatingPromise = undefined;
-        finishTruncate();
       }
-    }
 
-    while (this.truncatingPromise || this.stopping) {
-      if (this.truncatingPromise) await this.truncatingPromise;
-      if (this.stopping) await this.stopping.catch(() => undefined);
-    }
-    let finishInactiveTruncate: () => void = (): void => {};
-    const inactiveTruncate = new Promise<void>((resolve) => { finishInactiveTruncate = resolve; });
-    this.truncatingPromise = inactiveTruncate;
-    try {
       let currentSize = 0;
       try { currentSize = (await fileIo.stat(path)).size; } catch (_) { return -1; }
       const keepBytes = Math.max(0, currentSize - alignedDrop);
@@ -1040,13 +1040,17 @@ export class NativeRecording {
           return -1;
         }
         await fileIo.truncate(path, alignedKeep);
+        if (targetId === this.activeId) {
+          this.activeBytes = alignedKeep;
+        }
         return alignedKeep;
       } catch (_) {
         return -1;
       }
     } finally {
-      if (this.truncatingPromise === inactiveTruncate) this.truncatingPromise = undefined;
-      finishInactiveTruncate();
+      if (acquiredActive) this.truncating = false;
+      if (this.truncatingPromise === currentTruncate) this.truncatingPromise = undefined;
+      finishTruncate();
     }
   }
 

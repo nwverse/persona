@@ -622,19 +622,20 @@ export class DeviceLook {
       const nextNavigation = navigation || this.phoneNavigation;
       const nextRowStyle=!display||display==='list'?this.agentRowStyle:display;
       const nextList=display===undefined?this.agentCompactList:display==='list';
+      const epochValid = (): boolean => !avatar || avatar.isBuiltin() || (this.forgetEpochs.get(ownerKey) || 0) === epoch;
       const current = async (): Promise<boolean> => {
         if (!avatar || avatar.isBuiltin()) return true;
-        if ((this.forgetEpochs.get(ownerKey) || 0) !== epoch) return false;
+        if (!epochValid()) return false;
         const size = await this.cachedSize(avatar.imagePath);
-        return size > 0 && (this.forgetEpochs.get(ownerKey) || 0) === epoch;
+        return size > 0 && epochValid();
       };
-      if (!(await current())) return;
+      if (!(await current()) || !epochValid()) return;
       if (next.optionKey() === this.avatarKey && color === this.accentId && nextDensity === this.density && nextNavigation === this.phoneNavigation && nextRowStyle===this.agentRowStyle && nextList===this.agentCompactList) { committed = true; return; }
       if (color === 'avatar' && !next.packageInfo?.colors && this.accentId !== 'avatar') return;
       const previous = this.selectionJSON(this.selectedAvatar, this.accentId, this.density);
       try {
         await store.put(STORAGE_KEY, this.selectionJSON(next, color, nextDensity,nextNavigation,nextRowStyle,nextList));
-        if (!(await current())) { await store.put(STORAGE_KEY, previous); return; }
+        if (!(await current()) || !epochValid()) { await store.put(STORAGE_KEY, previous); return; }
         this.selectedAvatar = next; this.accentId = color; this.density = nextDensity; this.phoneNavigation = nextNavigation;
         this.agentRowStyle=nextRowStyle;this.agentCompactList=nextList;this.error = ''; committed = true;
         this.avatars = this.withSelected(this.avatars); this.changed();

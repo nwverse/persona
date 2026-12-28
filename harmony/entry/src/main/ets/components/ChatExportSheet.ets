@@ -81,9 +81,20 @@ export struct ChatExportSheet {
         if (this.model.demo) return { clarifyMessage: tr('harmony_share_demo_blocked') };
         const snapshotOwner = this.model;
         const snapshotKey = snapshotOwner.target();
+        const snapshotGeneration = snapshotOwner.connectionGeneration();
+        const snapshotScope = snapshotOwner.scope();
         const snapshotTitle = this.chatTitle;
+        const snapshotMarkdown = this.exported.markdown;
+        const snapshotMode = this.mode;
+        const shareCurrent = (): boolean =>
+          this.mounted &&
+          this.model === snapshotOwner &&
+          !snapshotOwner.demo &&
+          snapshotOwner.owns(snapshotGeneration, snapshotScope) &&
+          snapshotOwner.target() === snapshotKey &&
+          this.mode === snapshotMode;
         const appBundleName = host?.applicationInfo?.name || '';
-        if (this.mode === 'card') {
+        if (snapshotMode === 'card') {
           const snapshotCard = this.cardModel;
           const cardHasSensitive = containsSensitiveShareData(snapshotTitle) ||
             containsSensitiveShareData(snapshotCard.subtitle) ||
@@ -97,8 +108,7 @@ export struct ChatExportSheet {
             return { clarifyMessage: tr('harmony_share_empty') };
           }
           const pngUri = await this.captureCardPngUri();
-          if (!this.mounted || this.model !== snapshotOwner || this.model.demo ||
-            this.model.target() !== snapshotKey || this.mode !== 'card') {
+          if (!shareCurrent()) {
             return { clarifyMessage: tr('harmony_share_empty') };
           }
           const fileData = pngUri
@@ -106,7 +116,10 @@ export struct ChatExportSheet {
             : undefined;
           if (fileData) return { data: fileData };
         }
-        const textData = buildTextSharedData(snapshotTitle, this.exported.markdown);
+        if (!shareCurrent()) {
+          return { clarifyMessage: tr('harmony_share_empty') };
+        }
+        const textData = buildTextSharedData(snapshotTitle, snapshotMarkdown);
         if (!textData) return { clarifyMessage: tr('harmony_share_empty') };
         return { data: textData };
       });
@@ -134,7 +147,12 @@ export struct ChatExportSheet {
     const scope = owner.scope();
     const snapshotTitle = this.chatTitle;
     const current = (): boolean =>
-      this.mounted && this.model === owner && owner.owns(generation, scope) && owner.target() === target;
+      this.mounted &&
+      this.model === owner &&
+      !owner.demo &&
+      owner.owns(generation, scope) &&
+      owner.target() === target &&
+      this.mode === 'card';
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
       if (!context || !context.cacheDir || !current()) return '';
@@ -161,14 +179,14 @@ export struct ChatExportSheet {
     } catch (_) {
       return '';
     } finally {
-      if (filePath && !completed) {
+      try { await packer?.release(); } catch (_) {}
+      try { await pixelMap?.release(); } catch (_) {}
+      if (filePath && (!completed || !current())) {
         try { await fileIo.unlink(filePath); } catch (err) {
           const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
           console.warn('cleanup:export_preview_unlink', typeof code === 'number' ? code : 0);
         }
       }
-      try { await packer?.release(); } catch (_) {}
-      try { await pixelMap?.release(); } catch (_) {}
     }
   }
 
@@ -430,7 +448,7 @@ export struct ChatExportSheet {
     let filePath = '';
     let fileWritten = false;
     let shared = false;
-    let shareError = false;
+    let keptSavedFallback = false;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
       pixelMap = await this.getUIContext().getComponentSnapshot().get('chat.export.card.canvas');
@@ -464,19 +482,19 @@ export struct ChatExportSheet {
         Haptics.success();
       }
     } catch (_) {
-      shareError = true;
       if (current() && fileWritten && !shared) {
+        keptSavedFallback = true;
         toastCenter.show(tr('export_card_saved_fallback'));
       }
     } finally {
-      if (filePath && !shared && (!shareError || !fileWritten)) {
+      try { await packer?.release(); } catch (_) {}
+      try { await pixelMap?.release(); } catch (_) {}
+      if (filePath && !shared && (!keptSavedFallback || !current())) {
         try { await fileIo.unlink(filePath); } catch (err) {
           const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
           console.warn('cleanup:export_png_unlink', typeof code === 'number' ? code : 0);
         }
       }
-      try { await packer?.release(); } catch (_) {}
-      try { await pixelMap?.release(); } catch (_) {}
       if (this.mounted) this.sharing = false;
     }
     if (!current()) return;
