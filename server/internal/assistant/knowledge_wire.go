@@ -103,7 +103,7 @@ func (h knowledgeHost) MeetingRoomsSweep(ctx context.Context, e *kb.Engine) {
 func (h knowledgeHost) MinutesDaysNow() int        { return h.s.minutesDaysNow() }
 func (h knowledgeHost) RecordingAudioDaysNow() int { return h.s.recordingAudioDaysNow() }
 func (h knowledgeHost) RecordingHook(e *kb.Engine) {
-	if h.s.recordingModuleOn() && e != nil {
+	if h.s.RecordingRuntime().ModuleOn() && e != nil {
 		// Candidate mode owns minutes, titles, recaps and meeting events in its own process. The provider still keeps
 		// Core summary/audio capabilities and gives KB a non-nil module-present state for retention semantics.
 		runtime := h.s.RecordingRuntime()
