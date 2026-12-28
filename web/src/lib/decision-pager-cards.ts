@@ -1,9 +1,6 @@
-// The decision pager's card order and the cards whose dock this browser has shown. Only the pager
+// The cards whose decision dock this browser has shown, and where the pager stands in a run. Only the pager
 // (views/assistant/DecisionPager.tsx, decision-dock.tsx) reads them, so they load with it, after the first screen;
 // lib/decision-pager.ts keeps what the chat and the sidebar read.
-import { decisionKey, type DecisionCard } from "./decision-pager";
-import { byTime } from "./times";
-import type { Interaction } from "./types";
 
 // Cards whose dock was actually shown in this browser, newest first. Re-entering a conversation keeps a run whose
 // keys are all here folded instead of popping it open again. This is presentation memory, never decision state.
@@ -55,19 +52,6 @@ export function rememberDecisionShown(conversation: string, key: string, store?:
   } catch {
     // Private mode, a full quota or blocked storage only loses this convenience memory.
   }
-}
-
-/** Keep the conversation's blocking cards in their incoming order, then show the tasks' oldest cards. */
-export function decisionCards(own: readonly Interaction[], tasks: readonly DecisionCard[]): DecisionCard[] {
-  const seen = new Set<string>();
-  const cards = [...own.map((interaction) => ({ interaction })),
-    ...[...tasks].sort((a, b) => byTime(a.interaction.created_at, b.interaction.created_at))];
-  return cards.filter(({ interaction }) => {
-    const key = decisionKey(interaction);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
 }
 
 export function decisionPosition(keys: readonly string[], current: string | undefined, previous: number): number {

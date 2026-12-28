@@ -3,6 +3,7 @@ import { rowKey } from "./child-sessions";
 import { childCards } from "./folded-rows";
 import { sameManager } from "./manager-choice";
 import { taskCardSlots, taskInConversation } from "./task-cards";
+import { byTime } from "./times";
 import { ownerRequestElsewhere } from "./todo-triage";
 import type { Interaction } from "./types";
 import { heldForBriefing, type SessionLookup } from "./todos";
@@ -62,6 +63,19 @@ export function taskDecisionCards(input: TaskDecisionInput): (DecisionCard & { h
     if (!handedOff || directUserInteraction(interaction)) return [card];
     return input.includeHandoffs ? [{ ...card, handedOff: true }] : [];
   }));
+}
+
+/** Keep the conversation's blocking cards in their incoming order, then show the tasks' oldest cards. */
+export function decisionCards(own: readonly Interaction[], tasks: readonly DecisionCard[]): DecisionCard[] {
+  const seen = new Set<string>();
+  const cards = [...own.map((interaction) => ({ interaction })),
+    ...[...tasks].sort((a, b) => byTime(a.interaction.created_at, b.interaction.created_at))];
+  return cards.filter(({ interaction }) => {
+    const key = decisionKey(interaction);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 export function decisionDots(count: number, current: number): number[] {
