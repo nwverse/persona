@@ -38,7 +38,8 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 		"core/conversation.task-tray": `
 			core/conversation.task-tray-bar=pinned core/conversation.task-tray-needs=pinned core/conversation.task-tray-running=pinned
 			core/conversation.task-tray-verify=pinned core/conversation.task-tray-parked=hidden core/conversation.task-tray-review=pinned
-			core/conversation.task-tray-finished=hidden core/conversation.task-tray-wrapup=hidden core/conversation.task-tray-summary=hidden`,
+			core/conversation.task-tray-finished=hidden core/conversation.task-tray-wrapup=hidden core/conversation.task-tray-summary=hidden
+			core/conversation.decision-reply-images=hidden`,
 		"core/message.footer": `
 			core/message.copy=pinned core/message.fork=pinned core/message.quote=pinned core/message.translate=pinned core/message.turn-usage=pinned
 			core/message.edit=pinned core/message.scroll-to-top=pinned
@@ -104,7 +105,8 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 		{"core/conversation.task-tray", `
 			core/conversation.task-tray-bar=pinned core/conversation.task-tray-needs=pinned core/conversation.task-tray-running=pinned
 			core/conversation.task-tray-verify=pinned core/conversation.task-tray-parked=pinned core/conversation.task-tray-review=pinned
-			core/conversation.task-tray-finished=pinned core/conversation.task-tray-wrapup=pinned core/conversation.task-tray-summary=pinned`},
+			core/conversation.task-tray-finished=pinned core/conversation.task-tray-wrapup=pinned core/conversation.task-tray-summary=pinned
+			core/conversation.decision-reply-images=hidden`},
 		{"core/message.footer", `
 			core/message.copy=pinned core/message.fork=pinned core/message.quote=pinned core/message.translate=pinned core/message.turn-usage=pinned
 			core/message.pin=more core/message.forward=more core/message.share-image=more core/message.star=more core/message.save-as-prompt=more
@@ -348,7 +350,7 @@ func TestPublicRecommendationPreservesNativeFooterComposerAndTabDefaults(t *test
 			core/message.rewind-conversation=more core/message.rewind-code=more
             core/message.ask-on-side=hidden core/message.send-to-main=hidden`, composer + `
             core/composer.reference-knowledge=hidden core/composer.reference-todo=hidden core/composer.reference-inbox=hidden
-            core/composer.ask-on-side=hidden core/composer.mention=hidden`},
+            core/composer.ask-on-side=hidden core/composer.mention=hidden core/composer.pin-conversation-model=hidden`},
 		{"ios", []assistantwire.UIPlacementScope{"ios:compact", "ios:regular"}, `
 			core/message.copy=more core/message.fork=more core/message.quote=more core/message.translate=pinned core/message.turn-usage=pinned
 			core/message.forward=more core/message.share-image=more core/message.star=more core/message.edit=more core/message.select-text=more

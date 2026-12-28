@@ -173,9 +173,9 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 		return nil, st, code, err
 	}
 	if !req.Preview {
-		claimErr := s.claimTodoTakeover(todoID)
+		claim, claimErr := s.claimTodoTakeover(todoID)
 		if claimErr == nil {
-			defer s.releaseTakenTodo(todoID)
+			defer s.tasks.starts.Finish(claim, proto.Session{}, false)
 		}
 		if req.OperationID != "" {
 			existing, err := s.getTodoContextHandoffByOp(ctx, todoID, req.OperationID)
@@ -471,10 +471,13 @@ func (s *Service) stopPlannedPredecessor(ctx context.Context, conversation strin
 		return nil, err
 	}
 	if !task.startAllowOverlap && supersededContinuation(task.startPlanCreatedAt, todo) {
-		return nil, notReusable(task.ReuseTodo, "it is already done")
+		return nil, taskapp.NotReusable(task.ReuseTodo, "it is already done")
 	}
 	if s.planRequestGate(*task) != "" || s.requestStartPending(ctx, todo) {
 		return nil, i18n.Err("assistant-tasks.request_new_plan")
+	}
+	if err := s.heldByStart(ctx, todo, true); err != nil {
+		return nil, err
 	}
 	if task.Brief != nil {
 		if err := s.checkContinuationScope(task); err != nil {

@@ -17,24 +17,72 @@ const (
 )
 
 var (
-	reURLCreds   = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@`)
-	reBearer     = regexp.MustCompile(`(?i)\b(Bearer\s+)([A-Za-z0-9._~+/=-]+)`)
-	reKeyValue   = regexp.MustCompile(`(?i)\b(password|passwd|secret|token|api[_-]?key|authorization|cookie|private[_-]?key)(\s*[:=]\s*["']?)([^\s"',}\]]+)`)
-	reTokenPref  = regexp.MustCompile(`\b(jd_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{12,})\b`)
+	reAuthHeader = regexp.MustCompile(`(?i)\b(Bearer|Basic)(\s+)([A-Za-z0-9._~+/=-]+)`)
+	reQuotedKV   = regexp.MustCompile(`(?im)(["']?[A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization|cookie)[A-Za-z0-9_.-]*["']?\s*[:=]\s*)(?:"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"(?:[^"\\\r\n]|\\[^\r\n])*\\?\r?$|'(?:[^'\\\r\n]|\\[^\r\n])*\\?\r?$)`)
+	reUnquotedKV = regexp.MustCompile(`(?i)(["']?[A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization|cookie)[A-Za-z0-9_.-]*["']?\s*[:=]\s*)([^\s"',}\]]+)`)
+	reTokenPref  = regexp.MustCompile(`\b(jd_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16})\b`)
 	rePEMBlock   = regexp.MustCompile(`(?s)-----BEGIN [^-]+-----.*?-----END [^-]+-----`)
 	reCtrlUnsafe = regexp.MustCompile(`[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]`)
 )
 
-// RedactSensitive strips credentials, tokens, URL passwords, PEM blocks, and control characters
-// before any log line or error string reaches Persona UI or Inbox surfaces.
+// redactURLUserinfo scrubs userinfo (user:password@ or token@) from URLs up to the
+// last '@' before the authority terminator, so passwords containing '@' or ':' and
+// token-only userinfo never leak while adjacent URLs remain intact.
+func redactURLUserinfo(s string) string {
+	var out strings.Builder
+	for i := 0; i < len(s); {
+		idx := strings.Index(s[i:], "://")
+		if idx < 0 {
+			out.WriteString(s[i:])
+			break
+		}
+		authStart := i + idx + 3
+		out.WriteString(s[i:authStart])
+		rest := s[authStart:]
+		end := 0
+		for end < len(rest) {
+			b := rest[end]
+			if b == '/' || b == '?' || b == '#' || b == ' ' || b == '\t' || b == '\r' || b == '\n' ||
+				b == '"' || b == '\'' || b == ')' || b == ']' || b == '>' || b == ',' || b == ';' {
+				break
+			}
+			if b == ':' && strings.HasPrefix(rest[end:], "://") {
+				for end > 0 {
+					p := rest[end-1]
+					if (p >= 'a' && p <= 'z') || (p >= 'A' && p <= 'Z') || (p >= '0' && p <= '9') || p == '+' || p == '-' || p == '.' {
+						end--
+					} else {
+						break
+					}
+				}
+				break
+			}
+			end++
+		}
+		authority := rest[:end]
+		if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+			out.WriteString("[REDACTED]@")
+			out.WriteString(authority[at+1:])
+			i = authStart + end
+		} else {
+			i = authStart
+		}
+	}
+	return out.String()
+}
+
+// RedactSensitive strips credentials, tokens, URL passwords, JSON/quoted secrets with spaces,
+// prefixed secret env vars, PEM blocks, and control characters before any log line or error
+// string reaches Persona UI or Inbox surfaces.
 func RedactSensitive(s string) string {
 	if s == "" {
 		return ""
 	}
 	out := rePEMBlock.ReplaceAllString(s, "[REDACTED_PEM]")
-	out = reURLCreds.ReplaceAllString(out, "${1}[REDACTED]:[REDACTED]@")
-	out = reBearer.ReplaceAllString(out, "${1}[REDACTED]")
-	out = reKeyValue.ReplaceAllString(out, "${1}${2}[REDACTED]")
+	out = redactURLUserinfo(out)
+	out = reAuthHeader.ReplaceAllString(out, "${1}${2}[REDACTED]")
+	out = reQuotedKV.ReplaceAllString(out, `${1}"[REDACTED]"`)
+	out = reUnquotedKV.ReplaceAllString(out, "${1}[REDACTED]")
 	out = reTokenPref.ReplaceAllString(out, "[REDACTED]")
 	out = reCtrlUnsafe.ReplaceAllString(out, "")
 	return out
