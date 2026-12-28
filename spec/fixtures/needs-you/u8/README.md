@@ -2,8 +2,7 @@
 
 Shared cross-client fixtures pinning the U8 needs-you / owner-attention cross-surface conservation contract
 (`docs/review/ux-invariants.md`, `docs/operations/dual-track-verification.md`) for the hub, the Web,
-Apple, Android and HarmonyOS clients. They are machine-verifiable data only: this change adds no production
-Server or client code.
+Apple, Android and HarmonyOS clients. They are machine-verifiable data only.
 
 The existing Agents Needs-you fixtures in `spec/fixtures/needs-you/cases.json` stay untouched; this
 directory is a nested `u8/` subdirectory so the Android `FixtureReader` and the counts readers, which glob
@@ -146,7 +145,7 @@ model reports present ids in `expected.counts_view.available` and absent ids in
 
 | Scenario | Defect class / contract | Expected outcome |
 | --- | --- | --- |
-| `supervised_failed_start_suppressed` | P1-1, P1-3; suppressed-zero | A supervised failed start counts nowhere; the stale Web tree and Android supervised failed-start count are marked known differences (Apple and Harmony exclude supervised failed starts). |
+| `supervised_failed_start_suppressed` | P1-1, P1-3; suppressed-zero | A supervised failed start counts nowhere; Android's supervised failed-start count is marked as a known difference (Web, Apple and Harmony exclude supervised failed starts). |
 | `supervised_interruption_handoff_suppressed` | P1-3; convergence | A supervisor handoff suppresses the request and fences the non-active view. |
 | `unsupervised_failed_start_counted` | conservation | An unsupervised failed start counts once on its owning surface. |
 | `superseded_replacement_suppressed` | suppressed-zero | A superseded request counts nowhere; the active replacement counts once. |
@@ -174,8 +173,8 @@ model reports present ids in `expected.counts_view.available` and absent ids in
 ## Known differences
 
 Each `known_differences` entry marks today's drift for one client (`server`, `web`, `apple`, `android`,
-`harmony`). The corpus carries 36 marks across 17 of the 24 scenarios (server 3, web 4, apple 10,
-android 10, harmony 9):
+`harmony`). The corpus carries 29 marks across 16 of the 24 scenarios (apple 10, android 10,
+harmony 9); the server and Web carry none:
 
 - `decision`: the defect-class decision id (`U8-P1-1-STALE-TREE`, `U8-P1-2-*`, `U8-P1-3-*`, `U8-P1-4-*`,
   `U8-P1-5-*`, `U8-P2-1-*` ... `U8-P2-5-*`).

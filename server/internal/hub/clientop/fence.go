@@ -21,12 +21,18 @@ type forgetter interface {
 	ForgetClientOp(ctx context.Context, id string) error
 }
 
+var _ forgetter = (*db.DB)(nil)
+
 type reopener interface {
 	ReopenClientOp(ctx context.Context, id, state string) (bool, error)
 }
 
 type fencedReopener interface {
 	ReopenClientOpFenced(ctx context.Context, id, state string) (time.Time, bool, error)
+}
+
+type reclaimer interface {
+	ReclaimClientOp(ctx context.Context, id string) (bool, error)
 }
 
 type orphanClaimer interface {
@@ -79,6 +85,22 @@ func Reopen(ctx context.Context, store any, id, state string) (time.Time, bool) 
 		return time.Time{}, err == nil && taken
 	}
 	return time.Time{}, false
+}
+
+// Reclaim takes back an operation a restart left unknown, so that its call runs again. mayRerun is the caller's word
+// that a second run of op's kind makes nothing twice.
+func Reclaim(store any, op *db.ClientOp, mayRerun bool) bool {
+	if !mayRerun || op.State != "unknown" {
+		return false
+	}
+	re, ok := store.(reclaimer)
+	if !ok {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	taken, err := re.ReclaimClientOp(ctx, op.ID)
+	return err == nil && taken
 }
 
 // ClaimOrphan atomically claims an aged pending message receipt via PostgreSQL server clock, returning its new fencing token.

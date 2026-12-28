@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 // The sidebar's groups of Persona chats (#25940): assistant.conversation_groups, and the filter entries from an older hub.
+import { showFullSidebar } from "../test/placed-entries";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -77,6 +78,7 @@ const setInput = (input: HTMLInputElement, value: string) => {
 };
 
 beforeEach(async () => {
+  showFullSidebar();
   localStorage.clear();
   writeSidebarDerivedNav(false);
   setRecentCount(5);
@@ -320,7 +322,7 @@ describe("Sidebar Recent keeps the open conversation in view", () => {
     const menu = document.querySelector('[role="menu"]');
     expect(menu?.textContent).toContain(t("conversation-menu.rename"));
     expect(menu?.textContent).toContain(t("conversation-menu.archive"));
-    expect(menu?.textContent).toContain(t("conversation-menu.make_leader"));
+    expect(menu?.textContent).toContain(t("conversation-menu.copy_id"));
     expect(menu?.textContent).not.toContain(t("conversation-order.menu_move_up"));
   });
 
@@ -1634,7 +1636,7 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
           name: "Pinned direction",
           running: false,
           counts: { working: 0, needs_you: 0, stuck: 0, review: 0 },
-          tasks: [{ id: "todo-1", title: "Direction task", state: "working", agents: [] }],
+          tasks: [{ id: "todo-1", title: "Direction task", state: "working", agents: [{ machine_id: "mac", session_id: "s-dir-1", title: "Direction agent", state: "working" }] }],
           sessions: [],
         }],
         conversations: [],
@@ -1647,9 +1649,9 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       act(() => chevron.click());
       await flush();
       expect(chevron.getAttribute("aria-expanded")).toBe("true");
-      const taskLink = directionBox.querySelector<HTMLAnchorElement>('[data-direction-children] a')!;
-      expect(taskLink).not.toBeNull();
-      expect(taskLink.closest("[data-arrange-row], [data-group-row]")).toBeNull();
+      const childLink = directionBox.querySelector<HTMLAnchorElement>('[data-direction-children] [data-conversation-agent]')!;
+      expect(childLink).not.toBeNull();
+      expect(childLink.closest("[data-arrange-row], [data-group-row]")).toBeNull();
 
       preloadHoldArrange();
       await flush();
@@ -1663,7 +1665,7 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
         act(() => pointer(window, "pointerup"));
 
         act(() => {
-          pointer(taskLink, "pointerdown");
+          pointer(childLink, "pointerdown");
           vi.advanceTimersByTime(HOLD_MS);
         });
         expect(row("lead-1")?.hasAttribute("data-arrange-lifted")).toBe(false);

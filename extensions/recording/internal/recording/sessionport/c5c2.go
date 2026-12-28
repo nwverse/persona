@@ -185,6 +185,8 @@ type sendBoundRequest struct {
 	Text            string       `json:"text"`
 	Images          []imageInput `json:"images,omitempty"`
 	OwnerActionRef  string       `json:"owner_action_ref,omitempty"`
+	// Source is BoundSourceMeeting for what the meeting says to its room; "" is the owner's own words.
+	Source string `json:"source,omitempty"`
 }
 
 // SendBoundRequest sends into a bound conversation.
@@ -360,6 +362,9 @@ type roomTurnSource struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	When string `json:"when,omitempty"`
+	// Start and End are the earlier meeting's span, absent from an older host.
+	Start time.Time `json:"start,omitzero"`
+	End   time.Time `json:"end,omitzero"`
 }
 
 // RoomTurnSource is one answer source returned by the room turn result.

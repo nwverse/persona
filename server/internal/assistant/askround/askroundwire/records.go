@@ -18,19 +18,25 @@ type AskLater struct {
 	SpokeAt time.Time `json:"spoke_at,omitzero"`
 }
 
-// AskRecheck is the last source check reported by the asking conversation.
-// Neither outcome is a decision or permission to act.
+// AskRecheck is a private source check. Reporter identifies the successor
+// on the asker's machine; original reports keep their implicit author.
+// No outcome is a decision or permission to act.
 type AskRecheck struct {
-	At      time.Time      `json:"at"`
-	Outcome RecheckOutcome `json:"outcome"`
-	Basis   string         `json:"basis"`
+	At       time.Time                   `json:"at"`
+	Outcome  RecheckOutcome              `json:"outcome"`
+	Basis    string                      `json:"basis"`
+	RunID    assistantwire.ScheduleRunID `json:"run_id,omitempty"`
+	Reporter wireids.SessionID           `json:"reporter,omitempty"`
+	// Older unknown reports included both uncertainty and supersession.
+	SupersessionConsidered bool `json:"supersession_considered,omitempty"`
 }
 
 type RecheckOutcome string
 
 const (
-	RecheckValid   RecheckOutcome = "valid"
-	RecheckUnknown RecheckOutcome = "unknown"
+	RecheckValid      RecheckOutcome = "valid"
+	RecheckUnknown    RecheckOutcome = "unknown"
+	RecheckSuperseded RecheckOutcome = "superseded"
 )
 
 // AskTodo is the record of a question that became a to-do.
@@ -44,6 +50,8 @@ type AskTodo struct {
 	QuestionDetails []proto.Question `json:"question_details,omitempty"`
 	AskedAt         time.Time        `json:"asked_at"`
 	Recheck         *AskRecheck      `json:"recheck,omitempty"`
+	// Keep this out of Recheck: older readers give that note to the original asker.
+	RoutineCheck *AskRecheck `json:"routine_check,omitempty"`
 	// ClaimedAt is when the owner's call was claimed for the conversation and is being sent; AnsweredAt when it went,
 	// DroppedAt when closing the to-do without one was told: each is told once. Zero until then.
 	ClaimedAt  time.Time              `json:"claimed_at,omitzero"`

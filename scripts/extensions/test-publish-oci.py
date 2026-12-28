@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Publisher identity, cleaned archive provenance, saved-plan resume and public gates (synthetic only)."""
 import argparse
+import contextlib
 import copy
 import importlib.util
 import io
@@ -9,6 +10,7 @@ import pathlib
 import subprocess
 import sys
 import tarfile
+import tempfile
 import unittest
 from unittest import mock
 
@@ -1604,6 +1606,318 @@ class ToolchainHardeningRegressionTests(CatalogFixture, unittest.TestCase):
         bad_node = dict(MINIMAL_MANIFEST, node="not-a-dict")
         with self.assertRaisesRegex(ValueError, "node runtime must be a JSON object"):
             publisher.check_archive(archive(bad_node), bad_node)
+
+
+class PackageSetPreflightTests(unittest.TestCase):
+    """Small synthetic files with an in-memory registry. No keys or network are needed."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = pathlib.Path(temporary.name)
+        self.server = fake_oci.FakeRegistry()
+        self.registry = self.server.client()
+        self.platforms = ["darwin-arm64", "linux-amd64", "linux-arm64"]
+        self.manifest = dict(MINIMAL_MANIFEST, runtime={
+            "command": {platform: "bin/demo-" + platform for platform in self.platforms}})
+        self.builds = []
+        for platform in self.platforms:
+            payload = self.bundle(platform)
+            path = self.root / oci.filename("demo", "1.2.3", platform)
+            path.write_bytes(payload)
+            self.builds.append(publisher.BuiltPackage(platform, path, oci.digest(payload), len(payload)))
+
+    def bundle(self, platform, content=b"program"):
+        command = self.manifest["runtime"]["command"][platform]
+        return archive(self.manifest, [(command, content + platform.encode(), 0o755)])
+
+    def publish(self, previous=None):
+        if previous is None:
+            previous = [None] * len(self.builds)
+        return publisher.publish_package_set(self.registry, self.manifest, self.builds, previous)
+
+    def assert_read_only(self):
+        self.assertFalse(any(method not in ("GET", "HEAD") for method, _, _, _ in self.server.calls))
+
+    def test_fixture_header_and_member_times_are_independent_of_the_clock(self):
+        with mock.patch("time.time", return_value=1700000000):
+            first = self.bundle(self.platforms[0])
+        with mock.patch("time.time", return_value=1900000000):
+            second = self.bundle(self.platforms[0])
+        self.assertEqual(first, second)
+        self.assertEqual(first[:2], bytes.fromhex("1f8b"))
+        self.assertEqual(int.from_bytes(first[4:8], "little"), 0)
+        with tarfile.open(fileobj=io.BytesIO(first), mode="r:gz") as bundle:
+            self.assertEqual([(member.mode, member.mtime) for member in bundle], [(0o644, 0), (0o755, 0)])
+        self.assertNotEqual(first, self.bundle(self.platforms[0], b"other program"))
+
+    def test_rejects_incomplete_or_reordered_platforms_before_registry_access(self):
+        for builds in ([], self.builds[:-1], self.builds[::-1], self.builds[:1] * len(self.builds)):
+            with self.subTest(platforms=[build.platform for build in builds]):
+                with self.assertRaisesRegex(ValueError, "incomplete rebuilt"):
+                    publisher.publish_package_set(self.registry, self.manifest, builds, [None] * len(builds))
+        with self.assertRaisesRegex(ValueError, "incomplete rebuilt"):
+            self.publish([None])
+        self.assertEqual(self.server.calls, [])
+
+    def test_late_conflict_is_checked_before_publishing_an_earlier_platform(self):
+        last = self.builds[-1]
+        self.server.preload(self.bundle(last.platform, b"late change"), last.platform)
+        before = dict(self.server.manifests)
+        with self.assertRaisesRegex(ValueError, "bump version"):
+            self.publish()
+        self.assert_read_only()
+        self.assertEqual(self.server.manifests, before)
+
+    def test_previously_verified_tag_cannot_disappear_during_a_rebuild(self):
+        last = self.builds[-1]
+        previous = [None, None, publisher.package_descriptor(
+            "demo", "sha256:" + "1" * 64, last.digest[7:], last.size, last.platform)]
+        with self.assertRaisesRegex(ValueError, "changed during package build"):
+            self.publish(previous)
+        self.assert_read_only()
+
+    def test_matching_tag_that_appears_during_build_is_reused(self):
+        last = self.builds[-1]
+        self.server.preload(last.path.read_bytes(), last.platform)
+        result = self.publish()
+        self.assertEqual([row["platforms"][0] for row in result], self.platforms)
+        self.assertEqual([row["sha256"] for row in result], [b.digest[7:] for b in self.builds])
+        written = [url.rsplit("/", 1)[-1] for method, url, _, _ in self.server.calls
+                   if method == "PUT" and "/manifests/" in url]
+        self.assertEqual(written, [oci.version_tag("1.2.3", platform) for platform in self.platforms[:-1]])
+
+    def test_changed_local_bytes_with_the_same_size_are_not_uploaded(self):
+        first = self.builds[0]
+        original = first.path.read_bytes()
+        first.path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        with self.assertRaisesRegex(ValueError, "changed after verification"):
+            self.publish()
+        self.assert_read_only()
+        self.assertFalse(self.server.blobs)
+
+    def test_failure_after_first_upload_keeps_a_resumable_subset(self):
+        second = self.builds[1]
+        original = second.path.read_bytes()
+        second.path.write_bytes(b"new build")
+        with self.assertRaisesRegex(ValueError, "changed after verification"):
+            self.publish()
+        tags = [tag for tag in self.server.manifests if not tag.startswith("sha256:")]
+        self.assertEqual(tags, [oci.version_tag("1.2.3", self.platforms[0])])
+        self.assertNotIn(oci.digest(b"new build"), self.server.blobs)
+        second.path.write_bytes(original)
+        resumed = self.publish()
+        self.assertEqual([row["sha256"] for row in resumed], [b.digest[7:] for b in self.builds])
+
+    def test_local_read_guards_use_small_inputs(self):
+        sample = self.root / "small"
+        sample.write_bytes(b"five!")
+        with mock.patch.object(publisher, "PACKAGE_MOST", 4):
+            with self.assertRaisesRegex(ValueError, "compressed byte limit"):
+                publisher.local_package_bytes(sample)
+            sample.write_bytes(b"four")
+            self.assertEqual(publisher.local_package_bytes(sample), b"four")
+        sample.write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "compressed byte limit"):
+            publisher.local_package_bytes(sample)
+        link = self.root / "link"
+        link.symlink_to(sample)
+        for path in (link, self.root):
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                publisher.local_package_bytes(path)
+        with self.assertRaisesRegex(ValueError, "could not read"):
+            publisher.local_package_bytes(self.root / "absent")
+
+
+class PlatformPackageTests(CatalogFixture, unittest.TestCase):
+    """A server-only extension is published as one package per platform (nwverse/persona#44695)."""
+
+    COMMAND = {"linux-amd64": "bin/demo-linux-amd64", "linux-arm64": "bin/demo-linux-arm64",
+               "darwin-amd64": "bin/demo-darwin-amd64", "darwin-arm64": "bin/demo-darwin-arm64"}
+
+    def setUp(self):
+        super().setUp()
+        self.entry["packages"][0]["url"] = "oci:ghcr.io/" + oci.repository("demo") + "@sha256:" + "1" * 64
+        self.raw, _ = self.write_signed(self.body)
+        self.manifest = dict(self.entry["manifest"], version="2.0.0", runtime={"command": self.COMMAND})
+        self.server = fake_oci.FakeRegistry()
+        self.real_run = subprocess.run
+        self.builds = 0
+        self.program = b"program"
+        self.platform_programs = {}
+        self.build_archive = archive
+        self.output = 0
+
+    def run_or_package(self, command, *args, **kwargs):
+        if not str(command[0]).endswith("package.sh"):
+            return self.real_run(command, *args, **kwargs)
+        self.builds += 1
+        dist = self.directory / "dist"
+        dist.mkdir(exist_ok=True)
+        programs = {
+            platform: (path, self.platform_programs.get(platform, self.program) + platform.encode(), 0o755)
+            for platform, path in self.manifest["runtime"]["command"].items()
+        }
+        (dist / oci.filename("demo", "2.0.0")).write_bytes(self.build_archive(self.manifest, programs.values()))
+        for platform, program in programs.items():
+            (dist / oci.filename("demo", "2.0.0", platform)).write_bytes(self.build_archive(self.manifest, [program]))
+        return mock.Mock(returncode=0)
+
+    def push(self):
+        self.output += 1
+        output = self.directory / f"push-{self.output}"
+        args = argparse.Namespace(
+            repository=publisher.SOURCE_REPOSITORY, repository_id=publisher.SOURCE_REPOSITORY_ID,
+            ref="refs/heads/main", head_sha=SHA, confirm_cutover=True, mode="versions", output=str(output),
+            catalog=str(self.catalog_path), distribution_repository=publisher.DISTRIBUTION_REPOSITORY)
+        real_registry = oci.Registry
+        with self.source(), mock.patch.object(catalog, "ROOT", self.directory), \
+                mock.patch.object(publisher, "cutover_gate"), \
+                mock.patch.object(publisher.subprocess, "run", side_effect=self.run_or_package), \
+                mock.patch.object(publisher.oci, "Registry", side_effect=lambda path, token, username:
+                                  real_registry(path, token, username, transport=self.server)), \
+                mock.patch.dict(os.environ, isolated_environ(GHCR_TOKEN="synthetic", GITHUB_ACTOR="synthetic"), clear=True):
+            publisher.push(args)
+        return catalog.loads((output / "plan.json").read_bytes())
+
+    @contextlib.contextmanager
+    def source(self):
+        with mock.patch.object(publisher.manifests, "ids", return_value=["demo"]), \
+                mock.patch.object(publisher.manifests, "packaged", return_value=self.manifest), \
+                mock.patch.object(publisher.manifests, "tags", return_value=self.entry["tags"]), \
+                mock.patch.object(publisher.index, "effective_changed_ids", return_value=None), \
+                mock.patch.object(publisher.catalog_l10n, "load_registry", return_value={}), \
+                mock.patch.object(publisher.catalog_l10n, "catalog_diff_ids", return_value=[]):
+            yield
+
+    def test_only_server_programs_are_split(self):
+        everywhere = sorted(self.COMMAND)
+        for change, expected in (
+            ({}, everywhere),
+            ({"contributes": {"skills": [{"id": "s", "dir": "skills/s"}], "ui": [{"id": "page"}]}}, everywhere),
+            ({"runtime": {"command": "bin/launcher"}}, []),
+            ({"runtime": {"mode": "deno", "source": {}}}, []),
+            ({"runtime": {"command": {"linux-amd64": "bin/demo"}}}, []),
+            ({"runtime": None}, []),
+            ({"node": {"command": {"darwin-arm64": "bin/node"}}}, []),
+            ({"contributes": {"skills": [{"id": "s", "programs": {"tool": {"linux-amd64": "bin/tool"}}}]}}, []),
+            ({"contributes": {"ui": [{"id": "page"}, {"id": "web", "web_bundle": {"path": "web/static/page"}}]}}, []),
+            ({"contributes": {"web_shells": [{"id": "shell", "dir": "web/shell"}]}}, []),
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(catalog.package_platforms(dict(self.manifest, **change)), expected)
+
+    def test_publication_lists_one_package_per_platform(self):
+        plan = self.push()
+        self.assertEqual(plan["failed_extensions"], [])
+        self.assertEqual(self.builds, 1)
+        packages = plan["entries"][0]["packages"]
+        self.assertEqual([p["platforms"] for p in packages], [[p] for p in sorted(self.COMMAND)])
+        self.assertEqual(sorted(tag for tag in self.server.manifests if not tag.startswith("sha256:")),
+                         sorted(oci.version_tag("2.0.0", p) for p in self.COMMAND))
+        for package in packages:
+            platform = package["platforms"][0]
+            _, files, _ = publisher.scan_archive(self.server.blobs["sha256:" + package["sha256"]], "demo")
+            self.assertEqual([name for name in files if name.startswith("bin/")], [self.COMMAND[platform]])
+        with self.source():
+            body = catalog.loads(publisher.generate_payload(plan, self.catalog_path, SHA,
+                                                            lambda path: oci.Registry(path, transport=self.server)))
+        self.assertEqual(body["extensions"][0]["packages"], packages)
+
+    def test_a_complete_earlier_push_is_reused(self):
+        first = self.push()
+        self.program = b"later source"
+        second = self.push()
+        self.assertEqual(second["entries"], first["entries"])
+        self.assertEqual(self.builds, 1)
+
+    def test_a_partial_earlier_push_resumes_with_the_same_bytes_only(self):
+        first = self.push()
+        missing = oci.version_tag("2.0.0", "linux-arm64")
+        del self.server.manifests[missing]
+        resumed = self.push()
+        self.assertEqual(resumed["entries"], first["entries"])
+        self.assertIn(missing, self.server.manifests)
+
+        # One version never mixes programs built from different sources.
+        del self.server.manifests[missing]
+        self.program = b"later source"
+        mixed = self.push()
+        self.assertEqual(mixed["entries"], [])
+        self.assertIn("bump version", mixed["failed_extensions"][0]["error"])
+        self.assertNotIn(missing, self.server.manifests)
+
+    def test_completed_and_missing_platforms_are_checked_before_any_upload(self):
+        platforms = sorted(self.COMMAND)
+        for missing in platforms:
+            with self.subTest(missing=missing):
+                self.server = fake_oci.FakeRegistry()
+                self.platform_programs.clear()
+                first = self.push()
+                self.assertEqual(first["failed_extensions"], [])
+                del self.server.manifests[oci.version_tag("2.0.0", missing)]
+                # Only the last surviving platform has different bytes.
+                # Every earlier surviving package still matches.
+                changed = next(p for p in reversed(platforms) if p != missing)
+                self.platform_programs[changed] = b"different program"
+                self.assert_resume_refused_without_uploads("bump version")
+
+    def assert_resume_refused_without_uploads(self, reason):
+        before_tags = dict(self.server.manifests)
+        before_blobs = dict(self.server.blobs)
+        self.server.calls.clear()
+        result = self.push()
+        self.assertEqual(result["entries"], [])
+        self.assertEqual(len(result["failed_extensions"]), 1)
+        self.assertIn(reason, result["failed_extensions"][0]["error"])
+        self.assertEqual(self.server.manifests, before_tags)
+        self.assertEqual(self.server.blobs, before_blobs)
+        self.assertFalse(any(call[0] in ("POST", "PUT", "PATCH", "DELETE") for call in self.server.calls))
+
+    def test_partial_resume_across_build_times_writes_only_missing_tags(self):
+        first = self.push()
+        self.assertEqual(first["failed_extensions"], [])
+        missing = {oci.version_tag("2.0.0", p) for p in ("darwin-amd64", "linux-arm64")}
+        for tag in missing:
+            del self.server.manifests[tag]
+        self.server.calls.clear()
+        real_archive = archive
+
+        def later_archive(*args, **kwargs):
+            # Advance the synthetic fixture clock only, never a registry
+            # operation or the publisher's deadlines.
+            with mock.patch("time.time", return_value=1900000000):
+                return real_archive(*args, **kwargs)
+
+        with mock.patch.object(self, "build_archive", side_effect=later_archive):
+            resumed = self.push()
+        self.assertEqual(resumed["entries"], first["entries"])
+        self.assertEqual(resumed["failed_extensions"], [])
+        self.assertEqual(self.builds, 2)
+        updated = [url.rsplit("/", 1)[-1] for method, url, _, _ in self.server.calls
+                   if method == "PUT" and "/manifests/" in url]
+        self.assertEqual(sorted(updated), sorted(missing))
+
+    def test_a_plan_must_hold_exactly_the_platforms_of_the_manifest(self):
+        plan = self.push()
+        _, body = catalog.verified(self.catalog_path)
+        good = plan["entries"][0]["packages"]
+        whole = {key: value for key, value in good[0].items() if key != "platforms"}
+        with self.source():
+            publisher.validate_plan(plan, self.raw, body, SHA)
+            for packages in (good[1:], [whole], [*good, whole], [*good, good[0]], [dict(good[0], extra=1), *good[1:]]):
+                changed = copy.deepcopy(plan)
+                changed["entries"][0]["packages"] = packages
+                with self.subTest(packages=len(packages)), self.assertRaisesRegex(ValueError, "packages"):
+                    publisher.validate_plan(changed, self.raw, body, SHA)
+
+    def test_a_platform_package_holds_no_other_platforms_program(self):
+        own = (self.COMMAND["linux-amd64"], b"own", 0o755)
+        other = (self.COMMAND["darwin-arm64"], b"other", 0o755)
+        self.assertEqual(publisher.check_archive(archive(self.manifest, [own]), self.manifest, strict=True,
+                                                 platform="linux-amd64"), [])
+        with self.assertRaisesRegex(ValueError, "another platform"):
+            publisher.check_archive(archive(self.manifest, [own, other]), self.manifest, platform="linux-amd64")
 
 
 if __name__ == "__main__":

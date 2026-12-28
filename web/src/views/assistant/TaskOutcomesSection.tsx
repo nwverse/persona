@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { formatNumber } from "../../i18n";
 import { isAbort } from "../../lib/api";
+import { useShownManager } from "../../lib/manager-choice";
 import { useStore } from "../../lib/store";
 import { formatTokens } from "../../lib/tokens";
 import {
@@ -41,6 +42,7 @@ import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { useMedia } from "../../lib/viewport";
 import { SHEET_QUERY } from "../../ui/overlay";
 import { cx, Loading, Pill } from "../../ui/atoms";
+import { DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import { Segmented } from "./parts";
 import { EvidencePill } from "./TaskEvidencePill";
@@ -74,48 +76,68 @@ const TASK_LIST_PREVIEW = 10;
 // The header row and every OutcomeRow share this exact template so columns stay aligned.
 const DESKTOP_ROW_GRID = "grid grid-cols-[minmax(0,1.5fr)_minmax(0,1.2fr)_minmax(0,1fr)_72px_90px_14px] items-center gap-x-3";
 
-function useOutcomes(days: number, active: boolean) {
-  const [data, setData] = useState<TaskOutcomesResponse | null>(null);
-  const [gaps, setGaps] = useState<CoverageGapsResponse | null>(null);
-  const [failed, setFailed] = useState(false);
+interface OutcomesState {
+  manager: string;
+  days: number;
+  data: TaskOutcomesResponse | null;
+  gaps: CoverageGapsResponse | null;
+  failed: boolean;
   // 404 from the list route means the hub lacks the feature or the switch is off server-side: hide the entry.
   // 403 is an authorization refusal and stays visible as an error (never treated as "off" or fake data).
-  const [unavailable, setUnavailable] = useState(false);
-  const [loading, setLoading] = useState(false);
+  unavailable: boolean;
+  loading: boolean;
+}
+
+function emptyOutcomes(manager: string, days: number, loading: boolean): OutcomesState {
+  return { manager, days, data: null, gaps: null, failed: false, unavailable: false, loading };
+}
+
+function useOutcomes(days: number, active: boolean, manager: string) {
+  const [state, setState] = useState<OutcomesState>(() => emptyOutcomes(manager, days, false));
   const [tick, setTick] = useState(0);
-  // Monotonic request generation: a late response from an older window/retry must never fill the current view.
+  // Monotonic request generation: a late response from an older window/assistant/retry must never fill the current view.
   const generation = useRef(0);
   useEffect(() => {
     if (!active) return;
     const gen = ++generation.current;
     const c = new AbortController();
-    // A new window/retry starts from an empty view: stale tasks, metrics and gaps must not linger behind a failure.
-    setData(null);
-    setGaps(null);
-    setFailed(false);
-    setUnavailable(false);
-    setLoading(true);
+    // A new window/assistant/retry starts from an empty view: stale tasks, metrics and gaps must not linger behind a failure.
+    setState(emptyOutcomes(manager, days, true));
     fetchTaskOutcomes({ days: days as 1 | 3 | 7, signal: c.signal }).then(
       (d) => {
         if (c.signal.aborted || gen !== generation.current) return;
-        setLoading(false);
-        if (d === null) setUnavailable(true);
-        else setData(d);
+        setState((s) => (s.manager === manager && s.days === days
+          ? { ...s, loading: false, unavailable: d === null, data: d }
+          : { manager, days, data: d, gaps: null, failed: false, unavailable: d === null, loading: false }));
       },
       (e) => {
         if (c.signal.aborted || gen !== generation.current || isAbort(e)) return;
-        setLoading(false);
-        setFailed(true);
+        setState((s) => (s.manager === manager && s.days === days
+          ? { ...s, loading: false, failed: true }
+          : { manager, days, data: null, gaps: null, failed: true, unavailable: false, loading: false }));
       },
     );
     fetchCoverageGaps({ days: days as 1 | 3 | 7, signal: c.signal }).then(
-      (g) => { if (!c.signal.aborted && gen === generation.current && g) setGaps(g); },
+      (g) => {
+        if (c.signal.aborted || gen !== generation.current || !g) return;
+        setState((s) => (s.manager === manager && s.days === days
+          ? { ...s, gaps: g }
+          : { manager, days, data: null, gaps: g, failed: false, unavailable: false, loading: true }));
+      },
       () => {}, // coverage is supplementary; its absence must not break the section
     );
     return () => c.abort();
-  }, [days, active, tick]);
+  }, [days, active, manager, tick]);
   const retry = useCallback(() => setTick((n) => n + 1), []);
-  return { data, gaps, failed, unavailable, loading, retry };
+  const scoped = state.manager === manager && state.days === days ? state : emptyOutcomes(manager, days, active);
+  return {
+    data: scoped.data,
+    gaps: scoped.gaps,
+    failed: scoped.failed,
+    unavailable: scoped.unavailable,
+    loading: scoped.loading,
+    retry,
+  };
 }
 
 function pct(v: number | null | undefined): string {
@@ -148,6 +170,13 @@ const selectClass = "min-w-0 max-w-full rounded-control border border-line bg-fi
 const chip = (on: boolean) => cx("rounded-full px-2.5 py-1 text-label", on ? "bg-accent-tint text-accent-ink" : "bg-field text-ink-2 hover:bg-hover");
 const modelGrid = "grid grid-cols-[minmax(0,1.4fr)_minmax(0,1.9fr)_0.7fr_1.2fr_0.85fr_1fr] items-center gap-x-3 text-right";
 
+function reworkSummary(row: PrimaryModelSummary) {
+  const confirmed = t("dispatch.review.summary", { n: row.reworkTasks, times: row.reworkCount });
+  if (!row.missingRework) return confirmed;
+  const missing = t("dispatch.review.missing", { count: row.missingRework });
+  return row.reworkTasks ? `${confirmed} · ${missing}` : missing;
+}
+
 function ModelRow({ row, max, phone, selected, onPick, pending, showUsage }: {
   row: PrimaryModelSummary; max: number; phone: boolean; selected: boolean;
   onPick: (model: string) => void; pending: boolean; showUsage: boolean;
@@ -156,7 +185,7 @@ function ModelRow({ row, max, phone, selected, onPick, pending, showUsage }: {
   const projected = projectTaskOutcomes(publicPlacements, phone ? "compact" : "regular");
   const model = outcomeModelLabel(row.model);
   const net = (
-    <span className="flex min-w-0 items-center justify-end gap-2" title={showUsage ? t("dispatch.review.hot") + " · " + formatTokens(row.reworkTokens) : undefined}>
+    <span className="flex min-w-0 items-center justify-end gap-2" title={showUsage && (!row.missingRework || row.reworkTasks) ? t("dispatch.review.hot") + " · " + formatTokens(row.reworkTokens) : undefined}>
       {showUsage && max > 0 && (
         <span className="flex min-w-0 flex-1" aria-hidden="true">
           <span className="flex h-2 justify-end overflow-hidden rounded-full bg-accent" style={{ width: pctWidth(row.netTokens, max) }}>
@@ -175,8 +204,11 @@ function ModelRow({ row, max, phone, selected, onPick, pending, showUsage }: {
   );
   const rework = (
     <span className={cx(row.reworkTasks > 0 && "text-orange")} data-rework-cell
-      title={t("dispatch.review.summary", { n: row.reworkTasks, times: row.reworkCount })}>
-      {t("dispatch.compare.rework_task_full", { count: row.reworkTasks })}
+      title={reworkSummary(row)}>
+      {(!row.missingRework || row.reworkTasks > 0) && t("dispatch.compare.rework_task_full", { count: row.reworkTasks })}
+      {row.missingRework > 0 && <span className="block text-submeta text-ink-2">
+        {t("dispatch.review.missingShort", { count: row.missingRework })}
+      </span>}
     </span>
   );
   const name = <span className="wrap-anywhere text-left font-medium" title={row.technicalIds.join(" · ")}>{model}</span>;
@@ -210,7 +242,7 @@ function sortedModels(summaries: PrimaryModelSummary[], key: string) {
     switch (key) {
       case "first": return s.smallSample ? -1 : s.firstPass?.value ?? -1;
       case "tasks": return s.tasks;
-      case "rework": return s.reworkTasks;
+      case "rework": return s.reworkTasks || (s.missingRework ? -1 : 0);
       case "time": return s.p50Seconds ?? -1;
       default: return s.netTokens;
     }
@@ -222,18 +254,26 @@ function reviewSummary(groups: PrimaryModelSummary[], pending: boolean, showUsag
   const net = groups.reduce((sum, group) => sum + group.netTokens, 0);
   const reworked = groups.reduce((sum, group) => sum + group.reworkTokens, 0);
   const n = groups.reduce((sum, group) => sum + group.reworkTasks, 0);
+  const missing = groups.reduce((sum, group) => sum + group.missingRework, 0);
   const judged = groups.reduce((sum, group) => sum + group.judged, 0);
   const passed = groups.reduce((sum, group) => sum + (group.firstPass?.numerator ?? 0), 0);
   const small = judged < SMALL_SAMPLE_DENOMINATOR;
-  const lead = !pending && showUsage && !small && groups.length > 1
+  const canCompare = !pending && showUsage && !small && net > 0;
+  const lead = canCompare && groups.length > 1
     ? groups.filter(g => !g.smallSample && g.judged && g.reworkTokens > 0).sort((a, b) => b.reworkTokens - a.reworkTokens)[0]
     : undefined;
-  const headline = pending ? t("dispatch.review.waiting")
+  const headline = pending ? [t("dispatch.review.waiting"), missing ? t("dispatch.review.missing", { count: missing }) : ""].filter(Boolean).join(" ")
+    : missing && n && canCompare ? t("dispatch.review.partialShare", {
+      // Keep all delivered usage in the denominator and never round the minimum up.
+      n, count: missing, share: pct(Math.floor(reworked * 1000 / net) / 1000),
+    })
+    : missing && n ? t("dispatch.review.partial", { n, count: missing })
+    : missing ? t("dispatch.review.missing", { count: missing })
     : !n ? t("dispatch.review.zero")
     : small ? t("dispatch.review.few", { n })
     : showUsage && net ? t("dispatch.review.headline", { n, share: pct(reworked / net) })
     : t("dispatch.review.single", { n });
-  return { net, n, judged, passed, small, lead, headline };
+  return { net, n, missing, judged, passed, small, lead, headline };
 }
 
 function ReconcileStrip({ data }: { data: TaskOutcomesResponse }) {
@@ -456,31 +496,30 @@ function projectId(task: OutcomeTask) {
 }
 
 export function TaskOutcomesSection({ range }: { range: number }) {
+  const manager = useShownManager();
   const enabled = useStore((s) => s.assistant?.usage_task_outcomes === true);
   const phone = useMedia(SHEET_QUERY);
   const publicPlacements = usePublicUIPlacements();
   const projected = projectTaskOutcomes(publicPlacements, phone ? "compact" : "regular");
   const days = useMemo(() => ([1, 3, 7] as const)[range] ?? 7, [range]);
-  const { data, gaps, failed, unavailable, retry } = useOutcomes(days, enabled);
+  const { data, gaps, failed, unavailable, retry } = useOutcomes(days, enabled, manager);
   // The hub currently labels every task "unknown" until the drill classifier ships
   // (#33504 wire gap); default to all so the list is never empty on a real window.
   const [nature, setNature] = useState<NatureFilter>("all");
   const [filter, setFilter] = useState<TaskFilter | "rework">("all");
   const [typeFilter, setTypeFilter] = useState<string>("all");
-  const [openId, setOpenId] = useState<string | null>(null);
-  const [openTitle, setOpenTitle] = useState<string | null>(null);
+  const [openDetail, setOpenDetail] = useState<{ id: string; title: string | null; manager: string; days: number } | null>(null);
+  const activeDetail = openDetail && openDetail.manager === manager && openDetail.days === days ? openDetail : null;
 
   const openTask = useCallback((task: OutcomeTask) => {
-    setOpenId(task.todoId);
-    setOpenTitle(task.title || null);
-  }, []);
+    setOpenDetail({ id: task.todoId, title: task.title || null, manager, days });
+  }, [manager, days]);
   const closeDetail = useCallback(() => {
-    setOpenId(null);
-    setOpenTitle(null);
+    setOpenDetail(null);
   }, []);
 
-  // Switching window invalidates the open detail: its evidence belongs to the previous slice.
-  useEffect(() => { setOpenId(null); setOpenTitle(null); }, [days]);
+  // Switching window or assistant invalidates the open detail: its evidence belongs to the previous slice.
+  useEffect(() => { setOpenDetail(null); }, [days, manager]);
   useEffect(() => { if (!data) closeDetail(); }, [data, closeDetail]);
   const [project, setProject] = useState("");
   const [pending, setPending] = useState(false);
@@ -520,7 +559,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
     setTypeFilter("all");
     setNature("all");
     setPending(false);
-  }, [days, clearFilters]);
+  }, [days, manager, clearFilters]);
   useEffect(() => setLimit(TASK_LIST_PREVIEW), [filter, search, order]);
   const all = useMemo(() => data ? [...data.tasks, ...data.openTasks] : [], [data]);
   const projects = useMemo(() => {
@@ -551,10 +590,11 @@ export function TaskOutcomesSection({ range }: { range: number }) {
     const matches = cohort.filter(task => {
       if (selected && primaryModelOf(task).short !== selected.model) return false;
       if (term && ![task.title, task.projectName, task.projectKey].some(v => v?.toLocaleLowerCase().includes(term))) return false;
-      return filter === "rework" ? (task.outcome?.qualityReworks ?? 0) > 0 : matchesTaskFilter(task, filter);
+      const reworks = task.outcome?.qualityReworks;
+      return filter === "rework" ? reworks != null && reworks > 0 : matchesTaskFilter(task, filter);
     });
     if (activeOrder === "time") return matches.sort((a, b) => (b.durationSeconds ?? -1) - (a.durationSeconds ?? -1));
-    if (activeOrder === "rework") return matches.sort((a, b) => (b.outcome?.qualityReworks ?? 0) - (a.outcome?.qualityReworks ?? 0));
+    if (activeOrder === "rework") return matches.sort((a, b) => (b.outcome?.qualityReworks ?? -1) - (a.outcome?.qualityReworks ?? -1));
     return showUsage ? sortTasksByNet(matches) : matches;
   }, [cohort, selected, filter, activeOrder, search, showUsage]);
   const filteredGroup = useMemo(() => {
@@ -565,7 +605,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
   const modelOrder = !projected.sortVisible || (isOpen && sort === "first") || (!showUsage && sort === "net")
     ? (showUsage ? "net" : "tasks") : sort;
   const sorted = useMemo(() => sortedModels(groups, modelOrder), [groups, modelOrder]);
-  const { net, n, judged, passed, small, lead, headline } = reviewSummary(groups, isOpen, showUsage);
+  const { net, n, missing, judged, passed, small, lead, headline } = reviewSummary(groups, isOpen, showUsage);
   const rates = data?.rates;
   const route = rates?.routeFulfillmentRate;
   if (!enabled || unavailable) return null;
@@ -620,7 +660,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
             <div className="rounded-card bg-surface px-4 py-3 shadow-card">
               <h3 className="text-base font-semibold text-ink" aria-live="polite" data-outcome-headline>{headline}</h3>
               {!isOpen && n > 0 && showUsage && <p className="mt-1 text-meta text-ink-2">
-                {lead && t("dispatch.review.lead", { model: outcomeModelLabel(lead.model), n: lead.reworkTasks, net: formatTokens(lead.reworkTokens) })}
+                {lead && t(missing ? "dispatch.review.confirmedLead" : "dispatch.review.lead", { model: outcomeModelLabel(lead.model), n: lead.reworkTasks, net: formatTokens(lead.reworkTokens) })}
                 {" "}{t("dispatch.review.whole")}
               </p>}
               <p className="mt-1 text-label text-ink-2">{t("dispatch.review.caution")}</p>
@@ -638,7 +678,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
               <div className="flex flex-wrap items-center gap-2 px-3 pt-3">
                 <h3 className="mr-auto text-card-title font-semibold text-ink">{t("dispatch.review.group")}</h3>
                 {showUsage && <div className="flex flex-wrap items-center gap-x-3 text-submeta text-ink-2">
-                  <span><span className="mr-1 inline-block size-2 rounded-sm bg-accent" />{t("dispatch.review.plain")}</span>
+                  <span><span className="mr-1 inline-block size-2 rounded-sm bg-accent" />{missing ? t("dispatch.review.other") : t("dispatch.review.plain")}</span>
                   <span><span className="mr-1 inline-block size-2 rounded-sm bg-orange" />{t("dispatch.review.hot")}</span>
                 </div>}
                 {projected.sortVisible && (
@@ -669,7 +709,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
                 <h3 className="text-card-title font-semibold text-ink">{t("dispatch.review.tasks")} · {tasks.length}</h3>
                 {selected && <span className="text-label text-accent-ink">
                   {outcomeModelLabel(selected.model)}
-                  {filteredGroup && <> · {t("dispatch.review.summary", { n: filteredGroup.reworkTasks, times: filteredGroup.reworkCount })}</>}
+                  {filteredGroup && <> · {reworkSummary(filteredGroup)}</>}
                 </span>}
                 {projected.resetVisible && (selected || filter !== "all" || search) && (
                   <button type="button" data-ui-placement={TASK_OUTCOMES_RESET} className="ml-auto text-label text-accent-ink" onClick={clearFilters}>{t("dispatch.review.reset")}</button>
@@ -724,13 +764,13 @@ export function TaskOutcomesSection({ range }: { range: number }) {
             </div>
           </> : <p className="py-6 text-center text-meta text-ink-3">{t(all.length ? "dispatch.review.filtered" : "dispatch.review.empty")}</p>}
           {!projected.filterOpenVisible && open.length > 0 && (
-            <details className="rounded-card bg-surface px-3 py-2" data-open-section>
-              <summary className="cursor-pointer text-meta text-ink-2">{t("dispatch.review.pending", { n: open.length })}</summary>
+            <DisclosureSection className="rounded-card bg-surface px-3 py-2" data-open-section
+              headerClassName="touch-hit flex items-center gap-1.5 text-meta text-ink-2" header={t("dispatch.review.pending", { n: open.length })}>
               {open.map(task => <OutcomeRow key={task.todoId} task={task} phone={phone} onOpen={openTask} showUsage={showUsage} />)}
-            </details>
+            </DisclosureSection>
           )}
-          <details className="rounded-card bg-surface px-3 py-2 text-label text-ink-2">
-            <summary className="cursor-pointer py-1">{t("dispatch.review.help")}</summary>
+          <DisclosureSection className="rounded-card bg-surface px-3 py-2 text-label text-ink-2"
+            headerClassName="touch-hit flex items-center gap-1.5 py-1" header={t("dispatch.review.help")}>
             {showUsage && <ReconcileStrip data={data} />}
             <div className="my-2 flex flex-wrap gap-2">
               <RateMetric label={t("dispatch.metric.first_pass")} rate={rates?.firstPassRate} />
@@ -739,10 +779,10 @@ export function TaskOutcomesSection({ range }: { range: number }) {
               {route && route.denominator > 0 && route.value !== null && <RateMetric label={t("dispatch.metric.route_fulfillment")} rate={route} />}
             </div>
             {(data.reconciliation || gaps) && <UnattributedBreakdown reconciliation={data.reconciliation} gaps={gaps} />}
-          </details>
+          </DisclosureSection>
         </div>
       )}
-      <TaskDetailDialog taskId={openId} title={openTitle ?? undefined} days={days} cutoffAt={data?.cutoffAt} onClose={closeDetail} />
+      <TaskDetailDialog taskId={activeDetail?.id ?? null} title={activeDetail?.title ?? undefined} days={days} cutoffAt={data?.cutoffAt} onClose={closeDetail} />
     </section>
   );
 }

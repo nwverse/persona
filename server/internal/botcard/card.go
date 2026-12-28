@@ -348,7 +348,13 @@ func Select(name, placeholder string, options []Option, multi bool) map[string]a
 	for i, o := range options {
 		opts[i] = map[string]any{"text": text(o.Label), "value": o.Value}
 	}
-	return map[string]any{"tag": tag, "name": name, "placeholder": text(placeholder), "options": opts, "width": "fill"}
+	m := map[string]any{"tag": tag, "name": name, "placeholder": text(placeholder), "options": opts, "width": "fill"}
+	if multi {
+		// Feishu Card 2.0 defaults multi_select_static.required to true, blocking form submission when a user
+		// leaves the picker empty and provides a custom text answer instead.
+		m["required"] = false
+	}
+	return m
 }
 
 // MarkdownBlock is a Markdown block inside a form.
@@ -487,12 +493,13 @@ var (
 
 // CardMarkdown turns GitHub Markdown (a model's answer) into what a card shows as written: outside code, "<" is
 // escaped, since cards read <at>, <font>, <link>… as their own tags (and drop what they do not know); an autolink
-// (<https://…>, <mailto:…>) becomes a card link first; GitHub blockquote alerts become bold labels; CJK strong-emphasis
-// flanking failures are repaired and special bare/explicit HTTP(S) URLs are protected; and a list is nested the way
-// cards nest it (listIndent). The assistant's persona-card charts are written as numbers first (PersonaCards).
+// (<https://…>, <mailto:…>) becomes a card link first; GitHub blockquote alerts become bold labels; non-hosted
+// Markdown images are rewritten so Card 2.0 does not reject them with 230099; CJK strong-emphasis flanking failures
+// are repaired and special bare/explicit HTTP(S) URLs are protected; and a list is nested the way cards nest it
+// (listIndent). The assistant's persona-card charts are written as numbers first (PersonaCards).
 func CardMarkdown(s string) string {
-	s = listIndent(repairStrongPunctuation(protectMarkdownURLs(rewriteAlerts(PersonaCards(s)))))
-	return transformMarkdownLines(s, false, cardProse)
+	s = repairStrongPunctuation(protectMarkdownURLs(rewriteExternalMarkdownImages(rewriteAlerts(PersonaCards(s)))))
+	return listIndent(transformMarkdownLines(s, false, cardProse))
 }
 
 // listIndent rewrites a list's indentation for cards: one nesting level is four leading spaces there (Lark's Markdown
@@ -507,19 +514,12 @@ func CardMarkdown(s string) string {
 func listIndent(s string) string {
 	lines := strings.Split(s, "\n")
 	var levels []int // the indent width of each open nesting level, outermost first
-	fence := ""
+	tracker := newMarkdownBlockTracker()
 	for i, line := range lines {
+		if tracker.step(line) {
+			continue
+		}
 		t := strings.TrimSpace(line)
-		if fence != "" { // inside code: as written
-			if strings.HasPrefix(t, fence) && strings.Trim(t, fence[:1]) == "" {
-				fence = ""
-			}
-			continue
-		}
-		if f := fenceMarker(t); f != "" {
-			fence = f
-			continue
-		}
 		m := listItemRe.FindStringSubmatchIndex(line)
 		if m == nil {
 			if t != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
@@ -567,35 +567,25 @@ func alertTitle(kind string) string {
 	}
 }
 
-// rewriteAlerts converts GitHub Flavored Alert blockquote markers outside fenced code blocks into bold labels
-// that Feishu CardKit Markdown renders cleanly instead of showing raw `[!WARNING]` tokens.
+// rewriteAlerts converts GitHub Flavored Alert blockquote markers outside fenced and indented code blocks into bold
+// labels that Feishu CardKit Markdown renders cleanly instead of showing raw `[!WARNING]` tokens.
 func rewriteAlerts(s string) string {
-	lines := strings.Split(s, "\n")
-	fence := ""
-	for i, line := range lines {
-		t := strings.TrimSpace(line)
-		if fence != "" {
-			if strings.HasPrefix(t, fence) && strings.Trim(t, fence[:1]) == "" {
-				fence = ""
-			}
-			continue
-		}
-		if f := fenceMarker(t); f != "" {
-			fence = f
-			continue
-		}
-		m := alertLineRe.FindStringSubmatch(line)
-		if m == nil {
-			continue
-		}
-		label := m[1] + "**" + alertTitle(m[2]) + ":**"
-		if rest := strings.TrimSpace(m[3]); rest != "" {
-			lines[i] = label + " " + rest
-		} else {
-			lines[i] = label
-		}
+	if !strings.Contains(s, "[!") {
+		return s
 	}
-	return strings.Join(lines, "\n")
+	return transformMarkdownLines(s, false, rewriteAlertLine)
+}
+
+func rewriteAlertLine(line string) string {
+	m := alertLineRe.FindStringSubmatch(line)
+	if m == nil {
+		return line
+	}
+	label := m[1] + "**" + alertTitle(m[2]) + ":**"
+	if rest := strings.TrimSpace(m[3]); rest != "" {
+		return label + " " + rest
+	}
+	return label
 }
 
 func cardProse(s string) string {

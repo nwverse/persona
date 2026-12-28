@@ -30,13 +30,6 @@ func assistantCodexQueueListAll(ctx context.Context, c *codexConn, threadID stri
 	return entries, err
 }
 
-// assistantCodexTurnState resolves a running turn id and the paused-after-
-// interruption flag from the app-server's thread/read, mirroring
-// codexRemote.turnState for the assistant's private connection.
-func assistantCodexTurnState(ctx context.Context, c *codexConn, threadID string) (turnID string, interrupted bool, ok bool) {
-	return nodeassistant.CodexTurnState(ctx, w123QueueCall(c), threadID)
-}
-
 // w123QueueCall adapts the codexConn wire call to the raw-JSON seam the
 // assistant package's queue reads use: the request document is decoded back
 // to the legacy map at this boundary.
@@ -87,7 +80,11 @@ func (n *Node) assistantCodexSendNow(ctx context.Context, p *assistantProc) erro
 	if c == nil {
 		return refusal("queue_unsupported", "this conversation's agent takes messages as they come: nothing waits", nil)
 	}
-	return nodeassistant.CodexSendNow(ctx, w123QueueCall(c), w123SendNowDeps{n: n, c: c, p: p})
+	if err := nodeassistant.CodexSendNow(ctx, w123QueueCall(c), w123SendNowDeps{n: n, c: c, p: p}); err != nil {
+		return err
+	}
+	n.notifySessions()
+	return nil
 }
 
 // w123SendNowDeps adapts the node and its codex connection/proc to the Send-now
@@ -104,14 +101,11 @@ func (d w123SendNowDeps) ThreadSnapshot() (thread, turnID, endedTurn string) {
 	return d.c.threadID, d.c.turnID, d.c.endedTurnID
 }
 
-func (d w123SendNowDeps) SetTurn(id string) {
+func (d w123SendNowDeps) TurnStarted(id string) {
 	d.c.mu.Lock()
 	d.c.turnID = id
 	d.c.endedTurnID = ""
 	d.c.mu.Unlock()
-}
-
-func (d w123SendNowDeps) SetProcBusy() {
 	d.p.mu.Lock()
 	d.p.busy = true
 	d.p.turnInterrupted = false
@@ -136,6 +130,27 @@ func (d w123SendNowDeps) RefreshQueue(thread string) {
 }
 
 func (d w123SendNowDeps) NotifySessions() { d.n.notifySessions() }
+
+func (d w123SendNowDeps) SendNowDoubt(thread string) (submissionID, clientMsgID string, ok bool) {
+	d.c.mu.Lock()
+	defer d.c.mu.Unlock()
+	if doubt := d.c.sendNowDoubt; doubt != nil && d.c.threadID == thread {
+		return doubt.submissionID, doubt.clientMsgID, true
+	}
+	return "", "", false
+}
+
+func (d w123SendNowDeps) SetSendNowDoubt(thread, submissionID, clientMsgID string) {
+	d.c.mu.Lock()
+	defer d.c.mu.Unlock()
+	if d.c.threadID != thread {
+		return
+	}
+	d.c.sendNowDoubt = nil
+	if submissionID != "" {
+		d.c.sendNowDoubt = &codexSendNowDoubt{submissionID: submissionID, clientMsgID: clientMsgID}
+	}
+}
 
 // assistantCodexEditQueue applies the same keep-index contract as
 // assistantEditQueue against the Codex persistent queue: omitted entries are

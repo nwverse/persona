@@ -1,7 +1,7 @@
 # Subscription usage windows (#2432)
 
 Subscriptions like Codex and Claude Code have "5-hour" and "weekly" usage windows. This page explains how Persona collects, merges and draws them, and why some sources are not used.
-The assistant also reads them: its live snapshot carries one coarse line of every account's windows (`docs/assistant/assistant.md` ("Live snapshots and prefix caching"), #34143).
+The assistant also reads them: its live snapshot carries one coarse line of the accounts' windows, folded into the same rows as the panel (`docs/assistant/assistant.md` ("Live snapshots and prefix caching"), #34143).
 The UI is at the bottom of the web sidebar (`docs/web/web.md` ("Subscription usage")), on the iOS Machines page and at the bottom of the Mac section column ("UI (iOS / Mac)" below). The data comes from the node on each computer, and from account-pool gateways the manager queries (such as relay gateways, see "Account-pool gateways" below, #2595).
 Collection, merging and the gateways all belong to the **manager** (the one that connects computers, the assistant process `personad assistant`, see "Who owns this" below); the hub only forwards the API.
 
@@ -195,6 +195,7 @@ passes them to the manager on the node RPC only (`UsageNodeAccount.persona_accou
   - **Codex**: samples with the same upstream personal account ID form one row, with the newest sample's windows and the names of the computers that reported it. Without a personal account ID, each source gets its own row with its source label. A shared workspace ID does not identify a member's allowance. A reset time describes a window and plays no part in Codex account grouping.
   - **Antigravity** (#13964, #14585) uses the provider ID `antigravity` for both the companion's `agy` and external sources. The manager first pairs local and external rows by model scope, window length and exact reset second. Each side must match exactly one row on the other side within that scope.
     A local window without a reset can then fill a missing duration or combine with an external window that also lacks a reset. This requires a known scope whose comparable timed windows agree. A full window keeps its 100% remaining and has no countdown. Gemini and Claude/GPT match independently. Ambiguous seats and conflicting windows stay separate. The display keeps external row identity and window metadata, prefers fresh readings, and uses the external value on a tie. The gateway poll cache keeps its original windows.
+    This folding is for display only (`DisplayUsageAccounts`): the usage answer and the assistant's live snapshot share it, while scheduling (`Devices.UsageAccounts`, `CapacitySnapshot`) reads the unfolded rows (#44062).
   - **Local usage snapshots**: the machine and file ID identify the row, so it stays stable across quota resets.
   - **Other providers**: local samples carrying a matching hashed `account_key` merge directly; unkeyed samples for one provider can merge when their shared plan windows match within 60 seconds (covering sub-second or cross-second jitter between CLI and stream collectors) without conflicting identities or ambiguous named seats. Each window length takes the newest sample with that window.
   - **Prepaid balances** (#11825): an official DeepSeek launcher reports money left, not an allowance window. One row per launcher key carries `balance` instead of `windows` (below); it takes no place among the two fullest window bars, and the popover lists it beside them.
@@ -332,7 +333,14 @@ The values of each `kind` have not been checked against a real relay: the mappin
 
 The manager shows gateway accounts alongside each computer's samples using "Collection and merging" above.
 
-- Codex gateway entries stay separate from computer samples. The gateway-local account ID identifies a source entry and cannot identify the upstream Codex account across sources.
+- Codex gateway entries stay separate from computer samples in the manager's inventory. A gateway-local account ID identifies a source entry and cannot identify the upstream account across sources.
+- A generic feed can carry a public `account_label` alongside the account name. The label is for display only.
+  When one hub reads another hub's ordinary usage response, the display can show a forwarded local subscription once
+  (#45370). The source must report `local: true`, a sample time and the same opaque row ID as a unique keyed computer
+  account of the same provider. All active windows must agree on model, duration and reset, including a timed plan window.
+  The row keeps the computer's ID and launchers, lists both sources and uses the gateway title and freshest usable reading.
+  A tie keeps the computer's reading. Failed, ambiguous, partial or conflicting matches stay separate, as do two stale readings.
+  Older feeds can omit the label and forwarding metadata. Antigravity keeps its existing per-scope reconciliation.
 - For other providers, two different accounts in the same gateway stay separate even when their reset times match.
 - A merged account takes the newest sample's numbers and lists its sources: the computers that read it, by name (`machines`), and the gateway's name; the line under the popover title reads "MacBook · Relay"; with only one source, just that one. Never a word like "this computer": the clients run on phones and other computers, where it would point at the wrong device (#1907). Against an older hub that only sends `local`, every client says "Computer" (zh-Hans 电脑, ja コンピューター) instead.
 - When a gateway's **read fails, its last answer is kept and marked out of date**, so accounts do not disappear; dropped after 3 days. `problem` says why, from the source's error code, and the popover words it (the admin page's "Usage sources" gives the exact reason):

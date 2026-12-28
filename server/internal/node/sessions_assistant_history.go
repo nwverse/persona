@@ -72,7 +72,7 @@ func (n *Node) claudeAssistantHistory(q historywire.Query, ownedOnly bool) ([]se
 			continue // another Persona manager's assistant project on this computer (#22961)
 		}
 		st, err := os.Stat(p)
-		if err != nil {
+		if err != nil || (!q.Since.IsZero() && st.ModTime().Before(q.Since.Truncate(time.Millisecond))) {
 			continue
 		}
 		if ownedOnly && !n.state.ownsLaunch(id) {
@@ -121,14 +121,7 @@ func (n *Node) codexAssistantHistory(q historywire.Query, ownedOnly bool) ([]ses
 	if n.state == nil || n.codices == nil {
 		return nil, state
 	}
-	n.state.mu.Lock()
-	cwds := map[string]string{}
-	for id, st := range n.state.Sessions {
-		if validID(id) && (st.Cwd != "" || canRestoreCodexAssistant(st)) {
-			cwds[id] = st.Cwd
-		}
-	}
-	n.state.mu.Unlock()
+	cwds := n.state.codexAssistantCwds()
 	keep := n.keptSessions()
 	pass := newCodexListPass()
 	var out []sessionhistory.Item[historywire.Row]

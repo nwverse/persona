@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import changed_ratchets  # noqa: E402
 import docs_english_ratchet  # noqa: E402
 import everyday_copy_ratchet  # noqa: E402
+import prompt_english_ratchet  # noqa: E402
 import sleep_ratchet  # noqa: E402
 import ui_placement_ratchet as placement
 import web_font_ratchet  # noqa: E402
@@ -339,6 +340,32 @@ class CheckTests(RepositoryCase):
         self.write(doc, "Intro\n\u4e2d\u6587\n")
         self.commit("back to its baseline")
         self.assertEqual(self.check(), ([], []))
+
+    def test_a_prompt_or_built_in_skill_with_new_cjk_text_is_refused(self):
+        prompts, skills = prompt_english_ratchet.PROMPTS, prompt_english_ratchet.SKILLS
+        listed, clean = prompts + "/agents/listed.md", prompts + "/agents/clean.md"
+        new, skill = prompts + "/agents/new.md", skills + "/demo/SKILL.md"
+        baseline = {"agents": {"count": 1, "files": ["agents/listed.md"]}}
+        self.on_main(lambda: (self.write(prompt_english_ratchet.BASELINE, json.dumps(baseline)),
+                              self.write(listed, "\u4e2d\u6587\n"), self.write(clean, "English\n")))
+        self.git("merge", "-q", "--no-edit", "main")
+        self.write(listed, "\u4e2d\u6587\n\u53e6\u4e00\u884c\n")
+        self.write(new, "English\n")
+        self.write(skill, "English\n")
+        self.commit("a listed prompt changes; a new prompt and skill are English")
+        self.assertEqual(self.check(), ([], []))
+        for path in (clean, new, skill):
+            self.write(path, "\u4e2d\u6587\n")
+        self.commit("CJK text in three files the baseline does not list")
+        failures, notes = self.check()
+        self.assertEqual((failures, notes),
+                         (prompt_english_ratchet.violations({clean: 1, new: 1, skill: 1}, {listed: 1}), []))
+        self.assertEqual([line.split(":")[0] for line in failures], [skill, clean, new])
+        baseline["agents"] = {"count": 3, "files": ["agents/clean.md", "agents/listed.md", "agents/new.md"]}
+        self.write(prompt_english_ratchet.BASELINE, json.dumps(baseline))
+        self.write(skill, "English\n")
+        self.commit("attempt to list the new files instead")
+        self.assertTrue(any(prompt_english_ratchet.BASELINE in line for line in self.check()[0]))
 
     def test_font_sizes_that_move_to_a_new_file_with_the_baseline_pass(self):
         self.write(WEB, tsx(0))
@@ -1867,6 +1894,43 @@ class CoreUIGovernanceTests(CommandCase):
         self.assertIn("SidebarPeek:root loader", error)
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_moving_a_filter_line_for_line_into_a_new_file_is_still_reported_lost(self):
+        app = "web/src/App.tsx"
+        old = "web/src/lib/turns.ts"
+        new = "web/src/lib/tool-chips.ts"
+        kept = "export const humanize = (name) => name.replace(/_/g, \" \");\n"
+        # `.push(` is a parser signal (the real tool-chips.ts has one too), so the guard reads the new file as well
+        # and compares the filter it gained there with the one lost here.
+        moved = (
+            "export function chipPaths(pick) {\n"
+            "  const paths = [];\n"
+            "  if (pick(\"path\")) paths.push(pick(\"path\"));\n"
+            "  return paths;\n"
+            "}\n"
+            "export const CHIP = {\n"
+            "  RemoteTrigger: (_, pick) => [humanize(pick(\"action\")), pick(\"trigger_id\")].filter(Boolean).join(\" \"),\n"
+            "};\n"
+        )
+        app_before = (
+            'import { CHIP } from "./lib/turns";\n'
+            "export default function App() { return <p>{CHIP.RemoteTrigger(0, String)}</p>; }\n"
+        )
+
+        def seed():
+            self.write(app, app_before)
+            self.write(old, kept + moved)
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.write(old, kept)
+        self.write(new, 'import { humanize } from "./turns";\n' + moved)
+        self.write(app, app_before.replace('"./lib/turns"', '"./lib/tool-chips"'))
+        self.commit("Move the chip names line for line into a new file")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn(f"{old}: lost action visibility filter .filter:Boolean", error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_renaming_shell_source_into_a_trusted_page_root_is_still_smuggling(self):
         panel = "web/src/views/PlainWidget.tsx"
         destination = "web/src/views/smugglezone/PlainWidget.tsx"
@@ -2950,7 +3014,7 @@ class CoreUIGovernanceTests(CommandCase):
         self.assertEqual(run_check()[0], 0)
         self.write(catalog, set_recommended(catalog_source, "core/navigation.theme", "hidden"))
         self.write(registry.PROJECTIONS, (self.repo / registry.PROJECTIONS).read_text(encoding="utf-8").replace(
-            "core/navigation.theme=pinned", "core/navigation.theme=hidden"))
+            "core/navigation.theme=more", "core/navigation.theme=hidden"))
         self.commit("Remove an optional shortcut by default")
         self.assertEqual(run_check()[0], 0)
         self.write(catalog, set_recommended(catalog_source, "core/navigation.fullscreen", "more"))

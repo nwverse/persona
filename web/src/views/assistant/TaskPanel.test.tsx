@@ -487,7 +487,9 @@ describe("Agent panel new-window destination", () => {
     expect(labels.indexOf(t("chat-chatview.interrupt"))).toBeLessThan(labels.indexOf(t("chat-chatview.share")));
     expect(labels.indexOf(t("chat-chatview.share"))).toBeLessThan(labels.indexOf(t("chat-chatview.export")));
     expect(labels.indexOf(t("chat-chatview.export"))).toBeLessThan(labels.indexOf(t("chat-chatview.unlink_todo")));
-    expect(labels.indexOf(t("chat-chatview.copy_session_id"))).toBeGreaterThan(labels.indexOf(t("chat-chatview.mute")));
+    // Copy session ID starts hidden on a wide window (#44011); the session details have it.
+    expect(labels).not.toContain(t("chat-chatview.copy_session_id"));
+    expect(labels.indexOf(t("chat-chatview.session_info"))).toBeGreaterThan(labels.indexOf(t("chat-chatview.mute")));
     expect(headings).toEqual([t("agentmenus.section_conversation"), t("agentmenus.section_organize"), t("agentmenus.developer")]);
     expect(new Set(labels).size).toBe(labels.length);
   });
@@ -884,6 +886,30 @@ describe("under the right-hand workspace's tabs (#30419)", () => {
       expect(aside.querySelector("[data-workspace-subject]")?.getAttribute("data-workspace-subject")).toBe(`${first.machine_id}/${first.session_id}`);
       expect(aside.querySelector("[data-chat-header]")).toBeNull();
       expect(aside.querySelector(`header button[aria-label="${t("sidepanel.open_agent_page")}"]`)).not.toBeNull();
+    } finally {
+      localStorage.removeItem("persona.labs.side_workspace");
+      history.replaceState({}, "", before);
+    }
+  });
+
+  it("lets the embedded chat shrink under the compact header and banner, keeping its composer in the panel (#32531)", async () => {
+    const before = location.href;
+    localStorage.setItem("persona.labs.side_workspace", "1");
+    history.replaceState(null, "", "/persona/example-conversation");
+    try {
+      for (const panel of [{ kind: "task", todo: "example-task" } as Panel, { kind: "agent", mid: first.machine_id, sid: first.session_id } as Panel]) {
+        await open(panel);
+        const aside = host.querySelector("aside")!;
+        await vi.waitFor(() => expect(aside.querySelector('[data-panel-header="compact"]')).not.toBeNull());
+        const pane = aside.querySelector("[data-chat-pane]");
+        expect(pane, JSON.stringify(panel)).not.toBeNull();
+        const chat = pane!.closest('[class*="@container/session"]');
+        expect(chat, JSON.stringify(panel)).not.toBeNull();
+        const classes = chat!.className.split(/\s+/);
+        expect(classes, JSON.stringify(panel)).toContain("min-h-0");
+        expect(classes, JSON.stringify(panel)).toContain("flex-1");
+        expect(classes, JSON.stringify(panel)).not.toContain("h-full");
+      }
     } finally {
       localStorage.removeItem("persona.labs.side_workspace");
       history.replaceState({}, "", before);

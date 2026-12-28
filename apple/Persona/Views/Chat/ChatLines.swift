@@ -1641,6 +1641,29 @@ extension ChatLines {
         feed.map(\.id)
     }
 
+    /// U7 causal fields of the drawn feed for the cached lines key: an anchor, turn, sequence, epoch or timestamp change
+    /// rebuilds the lines even when the feed ids stay the same.
+    static func causalFeedKey(_ feed: [FeedItem]) -> [String] {
+        feed.map { item in
+            let seq = item.causalSeq.map(String.init) ?? ""
+            let epoch = item.causalEpoch.map(String.init) ?? ""
+            return "\(item.id)|\(item.afterItemID ?? "")|\(item.turnID ?? "")|\(seq)|\(epoch)|\(item.at.timeIntervalSince1970)"
+        }
+    }
+
+    /// Live U7 ordering inputs for `mergeFeed`: the loaded transcript items, the conversation's live timeline state and
+    /// the current settled, error, has-more, inclusive clear-floor and before-clear flags.
+    struct U7Context {
+        var items: [Item] = []
+        var timeline: U7.LiveTimeline? = nil
+        var settled = false
+        var error = false
+        var hasMore = false
+        var clearFloor: Int64? = nil
+        var beforeClear = false
+        var transcriptAuthoritative = true
+    }
+
     /// The feed items an assistant conversation draws (#8237, docs/assistant/unified-entry.md "Receipts"): a task's card
     /// comes once, when it is handed out, and updates in place; how it goes on (a receipt for each stretch of work, its
     /// Agent's reports, its reviews) is its row in Needs You / In Progress, never another card. The hub keeps writing
@@ -1721,7 +1744,128 @@ extension ChatLines {
     /// (`loadedFrom`); older historical feed cards wait for the page that covers them instead of piling up above the
     /// newest window.
     static func mergeFeed(_ lines: [ChatLine], _ feed: [FeedItem], earliest: Date? = nil,
-                          compactBackgroundSources: Bool = false) -> [ChatLine] {
+                          compactBackgroundSources: Bool = false, u7: U7Context? = nil) -> [ChatLine] {
+        guard let u7, let timeline = u7.timeline else {
+            return mergeFeedLegacy(lines, feed, earliest: earliest, compactBackgroundSources: compactBackgroundSources)
+        }
+        let shown = compactBackgroundSources ? withoutDuplicateInboxForwards(feed, in: lines) : feed
+        var causalCards: [U7.FeedCard] = []
+        var feedByID: [String: FeedItem] = [:]
+        var legacyCards: [FeedItem] = []
+        for item in shown {
+            if item.u7HasCausalFields {
+                causalCards.append(item.u7Card)
+                feedByID[item.id] = item
+            } else {
+                legacyCards.append(item)
+            }
+        }
+        let lineEntries = causalLineEntries(lines, rawItems: u7.items)
+        let projection = timeline.project(U7.LiveProjectInput(
+            entries: lineEntries.map(\.entry),
+            cards: causalCards,
+            transcriptItems: u7.items.u7Items(),
+            settled: u7.settled,
+            error: u7.error,
+            hasMore: u7.hasMore,
+            clearFloorOverride: u7.clearFloor,
+            beforeClear: u7.beforeClear,
+            earlierHistoryPending: u7.hasMore,
+            transcriptAuthoritative: u7.transcriptAuthoritative
+        ))
+        guard projection.causalActive else {
+            return mergeFeedLegacy(lines, feed, earliest: earliest, compactBackgroundSources: compactBackgroundSources)
+        }
+        let lineByID = Dictionary(lineEntries.map { ($0.entry.id, $0.line) }, uniquingKeysWith: { first, _ in first })
+        var out: [ChatLine] = []
+        out.reserveCapacity(projection.order.count + legacyCards.count)
+        for id in projection.order {
+            if let line = lineByID[id] {
+                out.append(line)
+            } else if let item = feedByID[id] {
+                out.append(.feed(item))
+            }
+        }
+        let legacyWindow = earliest.map { cutoff in legacyCards.filter { $0.at >= cutoff } } ?? legacyCards
+        return weaveLegacyFeedCards(out, legacyWindow)
+    }
+
+    /// Places feed cards without U7 causal fields by the wall-clock rule among already causally ordered rows.
+    private static func weaveLegacyFeedCards(_ rows: [ChatLine], _ cards: [FeedItem]) -> [ChatLine] {
+        guard !cards.isEmpty else { return rows }
+        let shown = cards.sorted { ($0.at, $0.id) < ($1.at, $1.id) }
+        var out: [ChatLine] = []
+        out.reserveCapacity(rows.count + shown.count)
+        var next = 0
+        for line in rows {
+            if let at = inputTime(line) {
+                while next < shown.count, shown[next].at < at {
+                    out.append(.feed(shown[next]))
+                    next += 1
+                }
+            }
+            out.append(line)
+        }
+        while next < shown.count {
+            out.append(.feed(shown[next]))
+            next += 1
+        }
+        return out
+    }
+
+    /// Maps each rendered chat line to its U7 effective causal sequence and covered transcript item anchors: a line
+    /// containing a user input opens the next 1-based turn; each transcript item uses its positive effective causal
+    /// sequence (`causal_seq` else `seq`), falling back to the turn when it has none; the line takes the minimum.
+    private static func causalLineEntries(
+        _ lines: [ChatLine], rawItems: [Item]
+    ) -> [(line: ChatLine, entry: U7.ProjectedEntry)] {
+        let rawByID = Dictionary(rawItems.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
+        let coordinates = rawItems.u7CausalSequences()
+        var out: [(line: ChatLine, entry: U7.ProjectedEntry)] = []
+        out.reserveCapacity(lines.count)
+        var turn: Int64 = 0
+        for line in lines {
+            let items = lineItems(line)
+            let hasUser = items.contains { $0.role == "user" && $0.isUserInput }
+            if hasUser { turn += 1 }
+            var anchors: [U7.Anchor] = []
+            anchors.reserveCapacity(items.count)
+            var effective: Int64 = Int64.max
+            for item in items {
+                let raw = rawByID[item.id] ?? item
+                let mapped = coordinates[item.id].map(Int64.init) ?? Int64(raw.effectiveCausalSeq)
+                let seq = mapped > 0 ? mapped : (turn > 0 ? turn : 1)
+                anchors.append(U7.Anchor(id: item.id, causalSeq: seq))
+                if seq < effective { effective = seq }
+            }
+            let causalSeq = effective != Int64.max ? effective : (turn > 0 ? turn : 1)
+            let stamp = U7.Timestamp(date: lineTimestamp(line))
+            out.append((line, U7.ProjectedEntry(
+                id: line.id, role: hasUser ? .user : .assistant,
+                turn: turn > 0 ? turn : 1, causalSeq: causalSeq,
+                atNs: stamp.atNs, atMs: stamp.atMs, anchors: anchors
+            )))
+        }
+        return out
+    }
+
+    private static func lineTimestamp(_ line: ChatLine) -> Date? {
+        switch line.content {
+        case .feed(let item):
+            return item.at.isMeaningful ? item.at : nil
+        case .day(let date):
+            return date.isMeaningful ? date : nil
+        default:
+            let items = lineItems(line)
+            if let input = items.first(where: { $0.role == "user" && $0.isUserInput })?.ts, input.isMeaningful {
+                return input
+            }
+            return items.lazy.compactMap(\.ts).first(where: \.isMeaningful)
+        }
+    }
+
+    private static func mergeFeedLegacy(_ lines: [ChatLine], _ feed: [FeedItem], earliest: Date?,
+                                        compactBackgroundSources: Bool) -> [ChatLine] {
         let window = earliest.map { cutoff in feed.filter { $0.at >= cutoff } } ?? feed
         let shown = compactBackgroundSources ? withoutDuplicateInboxForwards(window, in: lines) : window
         guard !shown.isEmpty else { return lines }
@@ -2262,7 +2406,27 @@ extension ChatLines {
 
     /// Minimum distance from the newest end above which `rebuildListPreservingPosition` restores by row anchor
     /// instead of direct pixel offset.
-    nonisolated static let directOffsetRestoreFloor: CGFloat = 400
+    nonisolated static let directOffsetRestoreFloor: CGFloat = ChatListRebuildRestore.directOffsetRestoreFloor
+
+    /// Selects a visible non-newest row in the current viewport (falling back to drawn non-newest rows) to anchor
+    /// position restoration if direct pixel restoration cannot reach `savedGap` on a freshly rebuilt list.
+    nonisolated static func visibleReadingAnchorID(
+        stackRowIDs: [String],
+        visibleLines: [String],
+        drawnLines: [String],
+        newestID: String
+    ) -> String? {
+        func pick(from candidates: [String]) -> String? {
+            let set = Set(candidates)
+            guard !set.isEmpty else { return nil }
+            let ordered = stackRowIDs.filter { set.contains($0) && $0 != newestID }
+            if !ordered.isEmpty {
+                return ordered[ordered.count / 2]
+            }
+            return candidates.first { $0 != newestID }
+        }
+        return pick(from: visibleLines) ?? pick(from: drawnLines)
+    }
 
     /// Selects the row ID to re-anchor on if `rebuildListPreservingPosition` restores via `position.scrollTo(id:anchor:)`.
     /// When the user is already scrolled far away from the newest end, anchoring on `newestID` yanks the list back
@@ -2278,16 +2442,12 @@ extension ChatLines {
         newestID: String
     ) -> String {
         guard savedGap > max(viewportHeight, directOffsetRestoreFloor) else { return newestID }
-        func pick(from candidates: [String]) -> String? {
-            let set = Set(candidates)
-            guard !set.isEmpty else { return nil }
-            let ordered = stackRowIDs.filter { set.contains($0) && $0 != newestID }
-            if !ordered.isEmpty {
-                return ordered[ordered.count / 2]
-            }
-            return candidates.first { $0 != newestID }
-        }
-        return pick(from: visibleLines) ?? pick(from: drawnLines) ?? newestID
+        return visibleReadingAnchorID(
+            stackRowIDs: stackRowIDs,
+            visibleLines: visibleLines,
+            drawnLines: drawnLines,
+            newestID: newestID
+        ) ?? newestID
     }
 }
 
@@ -2348,8 +2508,10 @@ enum ChatStackRow: Identifiable {
             case .work, .workStep, .workEnd, .agentOut, .agents, .toolRun, .collaboration,
                  .day, .modeChange, .apiError, .recaps, .quick, .placeMap,
                  .supervision, .backgroundGroup, .backgroundFold, .backgroundFoldStatus,
-                 .supervisionInput, .viewed, .turnChanges, .toolViews:
+                 .supervisionInput, .viewed, .turnChanges:
                 return true
+            case .toolViews(_, let views):
+                return views.contains(where: ToolViews.hasDrawableContent)
             case .modelChange:
                 return line.modelNames != nil
             #if canImport(PersonaAgentSwitch)

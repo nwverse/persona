@@ -95,10 +95,9 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		case assistantwire.RouteHealthCatalogMedia:
 			api.HandleFunc(pattern, h.forwardHealthCatalogMedia)
 			continue
-		case assistantwire.RouteCapabilityInspect:
+		case assistantwire.RouteCapabilityInspect, assistantwire.RouteWorkspaceReclaimSummary, assistantwire.RouteWorkspaceReclaimRun:
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-				if !isFullCredential(principalOf(r.Context())) {
-					writeErr(w, http.StatusForbidden, i18n.Err("assistant-capabilities.owner_only"))
+				if !h.requireStorageFullRole(w, r) {
 					return
 				}
 				h.forwardOwned(w, r, h.byRequest)
@@ -282,8 +281,8 @@ func (h *Hub) startConversationOnce() http.HandlerFunc {
 		if !ok {
 			return
 		}
-		defer turnDone()
-		r = r.WithContext(rpc.WithAfterDispatched(r.Context(), turnDone))
+		r, finish := clientop.WithStartTurn(r, turnDone)
+		defer finish()
 		h.bus.mu.Lock()
 		c := h.bus.current[id]
 		if c == nil || c.replaced {

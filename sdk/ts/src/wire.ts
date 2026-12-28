@@ -11124,10 +11124,11 @@ export interface SupervisorProjectionTrackSupervisor {
  * (the manager is away: try again); model_unavailable (nothing to call for this extension: the user picks a model for
  * it in Settings › Model configuration); model_paused (the connection is held for quota or load, nothing was sent;
  * data ModelPause: try again after until); model_failed (the upstream failed the request: an error status or a
- * dropped connection); model_refused (the model declined to answer this input, a refusal or a content filter: sending
- * it again unchanged gets the same answer, so split it, drop a part or report it; data ModelRefusal); timeout (past
- * timeout_seconds); invalid_output (with json_schema, the reply was still not JSON matching it after one more try;
- * data ModelInvalidOutput); image_input_unsupported (the selected model or launcher does not accept image input; data
+ * dropped connection; data ModelFailed when the failure carried an upstream HTTP status code); model_refused (the
+ * model declined to answer this input, a refusal or a content filter: sending it again unchanged gets the same
+ * answer, so split it, drop a part or report it; data ModelRefusal); timeout (past timeout_seconds); invalid_output
+ * (with json_schema, the reply was still not JSON matching it after one more try; data ModelInvalidOutput);
+ * image_input_unsupported (the selected model or launcher does not accept image input; data
  * ModelImageInputUnsupported: retry without images or pick a vision-capable model); model_candidates_failed (with two
  * or more candidates, every one failed; data ModelCandidatesFailed names how each did; a single candidate that fails
  * answers with its own code and data).
@@ -11328,6 +11329,11 @@ export interface ModelAttempt {
   message: string;
   /** model_paused: when its connection lets go, an RFC 3339 time. */
   until?: string;
+  /**
+   * Upstream provider HTTP status code (e.g. 400, 413, 422, 429, 503) when the failure carried one; omitted
+   * otherwise.
+   */
+  http_status?: number;
   seconds: number;
   usage: ModelUsage;
 }
@@ -11337,6 +11343,14 @@ export interface ModelAttempt {
  */
 export interface ModelNotOffered {
   model: string;
+}
+
+/**
+ * Optional data of model_failed when the upstream failure carried an HTTP status code.
+ */
+export interface ModelFailed {
+  /** Upstream provider HTTP status code (e.g. 400, 413, 422, 429, 503). */
+  http_status?: number;
 }
 
 /**
@@ -11554,6 +11568,12 @@ export interface AssistantConversation {
    */
   space?: string;
   /**
+   * The explicitly configured memory domain of space (work, life, health, or general), or health for the built-in
+   * health space; omitted when space has no explicit domain, for the main conversation, for direction-leader
+   * conversations, or on older hubs.
+   */
+  space_domain?: string;
+  /**
    * The bound knowledge-base project slug of a direction-leader conversation; omitted for the main conversation and
    * ordinary conversations without that binding.
    */
@@ -11608,6 +11628,11 @@ export interface AssistantSessionPlace {
    * empty.
    */
   space?: string;
+  /**
+   * The explicitly configured memory domain of space (work, life, health, or general), or health for the built-in
+   * health space; omitted when space is empty, unset, not found, or on older hubs.
+   */
+  space_domain?: string;
   /** The bound knowledge-base project slug of a direction-leader conversation. */
   project?: string;
 }
@@ -13977,6 +14002,8 @@ export interface MemoryEntry {
   layer?: string;
   domain?: string;
   source_ref?: string;
+  source_refs?: string[];
+  observation?: boolean;
   /** RFC 3339 timestamp. */
   updated_at?: string;
   speaker_verified?: boolean;
@@ -14394,6 +14421,8 @@ export interface MemoryTensionBriefParams {
   domain: MemoryBriefDomain;
   space?: string;
   is_owner_private_space?: boolean;
+  /** The authoritative platform caller scene controlling access to life and health memories. */
+  caller_scene?: MemoryCallerScene;
   projects?: string[];
   /** The current question or fork, not an entire conversation transcript. */
   current_fork: string;

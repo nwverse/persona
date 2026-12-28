@@ -104,7 +104,7 @@ final class HostLibraries {
                   let kind = args[0].asString, let id = args[1].asString, let value = args[2].asString else {
                 return call.fail(.string("http"))
             }
-            let keepInactive = args[3].asBool ?? true
+            let keepInactive = if case .bool(let value) = args[3] { value } else { true }
             Task { @MainActor in
                 let outcome = await controller.editTimeline(kind: kind, id: id, value: value, keepInactive: keepInactive)
                 call.reply(outcome)
@@ -126,6 +126,9 @@ final class HostLibraries {
         }
         libs.implementAction("app.ignoreRecommendation") { [weak self] _, _ in
             self?.controller?.ignoreRecommendation()
+        }
+        libs.implementAction("app.retryRecommendationPlan") { [weak self] _, _ in
+            self?.controller?.retryRecommendationPlan()
         }
         libs.implementAsync("app.applyRecommendationSelection") { [weak self] _, call in
             guard let controller = self?.controller else { return call.reply(.bool(false)) }

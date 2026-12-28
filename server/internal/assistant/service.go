@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/aisearch"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
@@ -19,9 +20,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/checkpointfork"
 	"github.com/nwverse/persona/server/internal/assistant/clubagentread"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/convattention"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/mainchat"
 	"github.com/nwverse/persona/server/internal/assistant/convorganize"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
@@ -50,6 +53,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/modruntime"
@@ -221,8 +226,9 @@ type Service struct {
 	moduleChanges         *settings.ModuleChanges
 	// moduleSwitch is the startup switch used by the provider seams (recording, Lark and others).
 	moduleSwitch    moduleswitch.Set
-	compactRecovery compactRecoveryCache
-	agyNodePush     agyNodeConfigPush
+	compactRecovery  compactRecoveryCache
+	compactionCycles agentdelivery.CompactionCycleTracker
+	agyNodePush      agyNodeConfigPush
 	botmuxOwnerComp botmuxOwnerRef // the BotMux Owner Union ID, made on first use (agents_display.go)
 	// nodeRecovery tracks node online/boot timestamps to run recovery sweeps after outages or reboots (#14781).
 	nodeRecovery nodeRecoveryBook
@@ -311,9 +317,11 @@ type Service struct {
 		briefing         *briefingadapt.Runner
 		schedule         atomic.Pointer[schedule.Component]
 		memoryDream      atomic.Pointer[memorydream.Component]
+		memoryProvenance *provenance.Service
 		outboundCompose  atomic.Pointer[outboundcomposeadapt.Component]
 		meetingSession   atomic.Pointer[meetingsessionapp.Service]
 		recordingRuntime *meetingbook.RecordingRuntime
+		checkpointFork   *checkpointfork.Component // one for the routes and the tool (session_checkpoints.go)
 	}
 	// refs is the provider extensions' values for launcher keys that are references (launcher_secrets.go); nil: none.
 	refs models.LauncherSecrets
@@ -442,7 +450,7 @@ type Service struct {
 	guard            dispatchGuardBook                     // dispatch_guard.go
 	main             atomic.Pointer[mainchat.Chat]         // main_chat.go, made at first use
 	mainAutoCompact  maincompact.Book                      // main_auto_compact.go
-	archived         archiveBook                           // conversations.go
+	archived         atomic.Pointer[archive.Archive]       // conversations.go, made at first use
 	tags             convtags.Book[storedSettings]         // conversation_tags.go
 	directionFilings directionSessionsBook                 // direction_sessions.go
 	origins          originBook                            // origins.go
@@ -768,12 +776,7 @@ func New(o Options) *Service {
 	}
 	s.ownerQuestions = cardburst.NewOwnerQuestionGate(time.Now, func(ix proto.Interaction) bool {
 		return s.inputCardSource(ix, false) == cardOwnerTurnQuestion
-	}, func(id string) bool {
-		s.fleet.mu.Lock()
-		defer s.fleet.mu.Unlock()
-		_, pending := s.fleet.interactions[id]
-		return pending
-	})
+	}, s.fleet.hasCard)
 	s.knowledge = newKnowledge(s, o.KB) // the knowledge base (knowledge_wire.go); it opens when first needed
 	s.relays.now = o.RelayNow
 	if o.SpeakerTurnsImport {
@@ -793,7 +796,6 @@ func New(o Options) *Service {
 	s.writerLease.SetFence(o.WriterLeaseFence)
 	s.tasks.turns.judging.Observe(s.observeStoreWriteErr) // a supervision write the writer lease refused stops the manager
 	s.tasks.turns.judging.Bind(s.writerLease.Bind)        // task supervision's model, node and card calls end with the writer lease
-	s.inbox.lang = func() i18n.Lang { return s.lang(context.Background()) }
 	s.remoteImages = remoteimage.New(remoteimage.Options{CacheDir: o.RemoteImageCache, Logf: o.Logf, DoH: func() string { return remoteimagehttp.DoH(s.repositoryConfig) }})
 	if _, ok := s.store().(logicalhistory.LogicalConversationStore); ok && s.devs != nil {
 		s.devs = logicalhistory.NewLogicalDevices(s.devs, s.logicalHistory())
@@ -807,10 +809,13 @@ func New(o Options) *Service {
 	s.expireSupervisionHolds(context.Background(), time.Now())
 	// The kept old keys too while a rotation keeps them (keyrotate.go).
 	s.models().SetModelsSecret(secretkey.NewWithFallback(o.SecretKey))
-	s.archiveRoutes()
+	convpins.ArchiveRoutes(s.handle, validSessionID, func(ctx context.Context, id string, on bool) error {
+		_, err := s.archive().Set(ctx, s.directionMachine(ctx, s.settings(ctx), id), id, on, titleByUser)
+		return err
+	})
 	convtags.Routes(s.handle, s.tagEditor())
 	convorganize.Routes(s.handle, tagsHost{s, s})
-	convproject.Routes(s.handle, &s.archived.projects, convProjectHost{s})
+	convproject.Routes(s.handle, &s.directions.projects, convProjectHost{s})
 	s.topics().Routes()
 	s.conversationDeleteRoutes()
 	s.logicalSwitchRoutes()
@@ -1372,6 +1377,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		defer unlock()
 	}
 	assignmentAt := time.Now().UTC()
+	params = memoryapp.ResolveDispatch(ctx, params)
 	ctx, wireParams := agyRelayWireParams(ctx, device, method, params)
 	raw, err := json.Marshal(larkxComponent(s).PrepareVisitorStart(kept, wireParams))
 	if err != nil {
@@ -1654,7 +1660,7 @@ func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult,
 
 // callerRecordsNotification reports card sources whose pushResult caller writes its own richer notification record.
 func callerRecordsNotification(src string) bool {
-	return slices.Contains([]string{cardKBHistory, cardKBOutage, cardStaleTodoOwner, cardScheduleFailed, cardScheduleRecovered, cardScheduleSkipped, cardScheduleStreak, cardScheduleLimitRetry, cardOwnerAccepted}, src)
+	return slices.Contains([]string{cardKBHistory, cardKBOutage, cardHealthClaim, cardStaleTodoOwner, cardScheduleFailed, cardScheduleRecovered, cardScheduleSkipped, cardScheduleStreak, cardScheduleLimitRetry, cardOwnerAccepted}, src)
 }
 
 // event tells the apps what changed (ws.broadcast: the hub sends ev to them as it is).
@@ -1699,8 +1705,9 @@ func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
 		s.logf("assistant: snapshot: to-dos: %v", err)
 	}
 	s.loadWorkReport(ctx)
+	pre := s.prefs.profile.Preload(ctx, s.store, withProfileDigest, s.logf)
 	s.pubMu.build.Lock()
-	snap := s.snapshot(ctx)
+	snap := s.snapshotWith(ctx, pre)
 	s.pubMu.Lock()
 	snap = s.addSnapshotCards(ctx, snap)
 	s.seq++
@@ -1745,7 +1752,7 @@ func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[s
 	for id, t := range titles {
 		view(id, t.machine).Title = t.title
 	}
-	archived, ok := s.archivedSet()
+	archived, ok := s.archive().Machines()
 	partial = partial || !ok
 	origins, ok := s.conversationOrigins()
 	partial = partial || !ok
@@ -1771,46 +1778,52 @@ func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[s
 	}
 	picks, ok := s.models().ModelPicksSet()
 	partial = partial || !ok
-	pinned := s.models().PinnedPicks(ctx, cfg.Main, s.supervisors(ctx).ActiveIDs(ctx), picks) // model_pick.pinned (models/model_pick_pins.go)
+	activeIDs := s.supervisors(ctx).ActiveIDs(ctx)
+	pinned := s.models().PinnedPicks(ctx, cfg.Main, activeIDs, picks)
 	for id, p := range picks {
 		pick := p.ProtoPick()
 		pick.Pinned = pinned[id]
 		view(id, p.MachineID).ModelPick = pick
 	}
-	convpins.ApplyPlacementViews(views, view, cfg.AgentConversations, cfg.Main, cfg.BackgroundSupervisor, s.supervisors(ctx).ActiveIDs(ctx), validSessionID)
+	convpins.ApplyPlacementViews(views, view, cfg.AgentConversations, cfg.Main, cfg.BackgroundSupervisor, activeIDs, validSessionID)
 	return views, view, titles, partial
 }
 
-// snapshot reads the non-card parts; unreadable parts are left out of a partial snapshot. The to-dos and the work
-// must be loaded already (publishSnapshot): it only reads them, and is partial while they are not.
 func (s *Service) snapshot(ctx context.Context) Snapshot {
-	cfg := s.settings(ctx)
+	return s.snapshotWith(ctx, s.prefs.profile.Preload(ctx, s.store, withProfileDigest, s.logf))
+}
+
+// Only the preloaded profile and in-memory updates are available under the build lock.
+func (s *Service) snapshotWith(ctx context.Context, pre settings.ProfileSnapshotLoad[storedSettings]) Snapshot {
+	_, savedOK, last, _ := s.prefs.profile.ResolveForSnapshot(pre)
+	if !savedOK {
+		rejectTodoListCache(ctx)
+	}
+	raw, _ := settings.ProfileValue(last)
+	cfg := s.effective(ctx, raw)
+	// Schedule location and cold relay and Inbox loads run through shared callbacks.
+	ctx = context.WithValue(ctx, &s.prefs.profile, &cfg)
 	views, view, titles, partial := s.seedBookSessionViews(ctx, cfg)
 	hosted := func(id string) *SessionView { // a missing row's computer is the one hosting id
 		return swarmboard.SessionViewOf(views, id, func() string { return s.directionMachine(ctx, cfg, id) })
 	}
-	snap := Snapshot{Partial: partial, TasksKernel: true}
 	directions, ok := s.directionViews(ctx)
-	snap.Partial = snap.Partial || !ok
+	snap := Snapshot{Partial: partial || !ok, TasksKernel: true}
 	for id, d := range directions {
 		hosted(id).Direction = d
 	}
-	// The same canonical name as the direction tree is the active conversation's
-	// identity on every client. Keep its stored ordinary title for when it ends.
+	// Show active names from the direction tree without changing the stored titles.
 	for id, name := range s.directionSessionNames(ctx, cfg, titles) {
 		if d := s.directionOf(id); name != "" && (d == nil || d.Outside == nil) {
 			hosted(id).Title = name
 		}
 	}
 	snap.Tasks = s.schedule().TaskViews(ctx)
-	snap.Partial = snap.Partial || snap.Tasks == nil
 	snap.Todos = s.loadedTodoReport()
-	snap.Partial = snap.Partial || snap.Todos == nil
-	snap.Profile = s.profile(ctx, snap.Tasks, snap.Todos)
-	snap.Partial = snap.Partial || snap.Profile == nil
+	snap.Profile = s.profileWith(ctx, cfg, savedOK, snap.Tasks, snap.Todos)
 	snap.Channels = s.channelsReport()
-	snap.Partial = snap.Partial || snap.Channels == nil
-	queued, ok := s.queuedRelays()
+	snap.Partial = snap.Partial || snap.Tasks == nil || snap.Todos == nil || snap.Profile == nil || snap.Channels == nil
+	queued, ok := s.queuedRelaysWith(context.WithoutCancel(ctx))
 	snap.Partial = snap.Partial || !ok
 	for id, q := range queued {
 		hosted(id).Queued = q
@@ -1905,9 +1918,10 @@ func (s *Service) UserSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.releasePushes(ctx, r.SessionID) // the new input may still be queued behind the supervision round
 	s.withdrawWaitingCards(r.SessionID)
 	s.askLaterSpoke(ctx, r.SessionID) // one asked without waiting stays up; that they wrote is kept (ask_later.go)
-	s.unarchiveOnSend(r.MachineID, r.SessionID)
+	s.archive().ReopenForMessage(r.MachineID, r.SessionID)
+	unsnoozed, _ := s.agentPrefs().ClearSnooze(ctx, r.MachineID, r.SessionID, nil, false)
 	dropped, promoted := s.suggestNext().Drop(r.MachineID, r.SessionID), s.agentPrefs().PromoteCaptured(ctx, r.MachineID, r.SessionID, wasFolded)
-	if dropped || promoted || s.supervisedQuietUnreadEnabled() || s.agentPrefs().UnreadQuietPolicy().Any() { // a message went in: its suggestion is spent (suggest_next.go) and quiet-unread surfaces
+	if unsnoozed || dropped || promoted || s.supervisedQuietUnreadEnabled() || s.agentPrefs().UnreadQuietPolicy().Any() { // a message went in: its suggestion is spent (suggest_next.go) and quiet-unread surfaces
 		s.publishSessions(r.MachineID)
 	}
 	s.userSpoke(r.SessionID, clientMsgID)
@@ -2041,6 +2055,7 @@ func (s *Service) InteractionResolved(ctx context.Context, r InteractionResolved
 // SessionsChanged: messages from other conversations go to those no longer running; the todos follow the list
 // (todo_sessions.go).
 func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
+	ctx = bgDeletionReadCtx(ctx)
 	s.todoListResponses.sessions.Invalidate(d.MachineID)
 	if f := s.sessionsSeen; f != nil {
 		f(d)

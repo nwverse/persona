@@ -280,6 +280,8 @@ type Page struct {
 	Fallback bool `json:"fallback,omitempty"`
 	// TimelineEntries is present only for a negotiated timeline read and is computed before any display folding.
 	TimelineEntries []timelinewire.TimelineEntryMeta `json:"timeline_entries,omitempty"`
+	// TurnOrigin is the authoritative latest-turn user-input summary emitted by newer nodes on latest turns>0 reads.
+	TurnOrigin *proto.TurnOrigin `json:"turn_origin,omitempty"`
 }
 
 func (p Page) endSeq() int {
@@ -582,6 +584,9 @@ func FinalizePage(page Page, p Params) Page {
 		opts := backgroundFoldOptions(page.Items, p).WithPageTailTruncated(tailTruncated)
 		page.TimelineEntries = transcript.TimelineEntries(page.Items, opts)
 	}
+	if p.LazyImages && page.TurnOrigin != nil {
+		page.TurnOrigin = withoutTurnOriginImageData(page.TurnOrigin)
+	}
 	page.Items = finalizeItems(page.Items, p, tailTruncated)
 	return page
 }
@@ -634,13 +639,14 @@ func finalizeItems(items []proto.Item, p Params, tailTruncated bool) []proto.Ite
 	latest := p.Before == nil || *p.Before <= 0
 	if (p.FoldBackground || p.FoldClasses != "") && p.After == nil && p.Through == nil && !p.Strict {
 		opts := backgroundFoldOptions(items, p).WithPageTailTruncated(tailTruncated)
+		// A round still running, or cut off by the page's end, may yet finish silently: its latest words stay unmarked.
+		settled := !tailTruncated && !transcript.TailRoundLive(items)
 		if p.FoldClasses != "" {
 			items = transcript.FoldBackgroundSelected(items, opts, selectedFoldClasses(p.FoldClasses))
 		} else {
-			// A round still running, or cut off by the page's end, may yet finish silently: its latest words stay unmarked.
-			settled := !tailTruncated && !transcript.TailRoundLive(items)
-			items = transcript.MarkFormalReplies(transcript.FoldBackground(items, opts), settled)
+			items = transcript.FoldBackground(items, opts)
 		}
+		items = transcript.MarkFormalReplies(items, settled)
 	}
 	if p.FoldWork && p.After == nil && p.Through == nil {
 		if latest {
@@ -678,6 +684,7 @@ func (c *Component) SharedRead(ctx context.Context, machine string, params map[s
 		return read, err
 	}, func(shared Page) Page {
 		shared.Items = slices.Clone(shared.Items) // folded and stripped per request afterwards
+		shared.TurnOrigin = shared.TurnOrigin.Clone()
 		return shared
 	})
 }
@@ -760,6 +767,7 @@ func (c *Component) MarkChanged(machine, sid string) {
 func partialHistoryPage(page Page) Page {
 	page.Partial = true
 	page.Fallback = true
+	page.TurnOrigin = nil
 	return page
 }
 
@@ -916,6 +924,9 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 	coveragePartial = unknownTail || !logread.Covers(h.Coverage, 0, *h.TailSeq)
 	answer := Page{Items: items, History: h.History, ToSeq: &pageTo,
 		Partial: coveragePartial}
+	if p.Turns > 0 && newest && (p.Before == nil || *p.Before <= 0) && !coveragePartial {
+		answer.TurnOrigin = c.durableTurnOrigin(ctx, st, h, items, from, requestedFrom, len(rows), limit)
+	}
 	if newest {
 		answer.HasMore = &hasMore
 	} else {

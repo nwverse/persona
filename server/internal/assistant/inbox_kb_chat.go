@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -34,16 +35,16 @@ func (s *Service) inboxOfKBChat(ctx context.Context, c *kb.Chat) []knowledge.Cha
 		return nil
 	}
 	b := &s.inbox
-	b.mu.Lock()
-	cutoff := time.Now().Add(-inboxKeepDone)
-	cut := b.listedDoneCut(cutoff, true)
+	b.Hold()
+	cutoff := time.Now().Add(-ledger.KeepDone)
+	cut := b.ListedDoneCut(cutoff, true)
 	byID := map[string]*assistantwire.KBChatInboxItem{}
 	said := map[string][]knowledge.InboxSaid{}
 	var out []*assistantwire.KBChatInboxItem
-	for _, it := range b.items {
+	for _, it := range b.Held().Items() {
 		shown := it
 		if it.MergedInto != "" { // its survivor shows, as a link naming it opens that one
-			if shown = b.items[it.MergedInto]; shown == nil {
+			if shown = b.Held().Items()[it.MergedInto]; shown == nil {
 				continue
 			}
 		}
@@ -57,7 +58,7 @@ func (s *Service) inboxOfKBChat(ctx context.Context, c *kb.Chat) []knowledge.Cha
 		x := byID[shown.ID]
 		if x == nil {
 			x = &assistantwire.KBChatInboxItem{ID: assistantwire.KBChatInboxItemID(shown.ID), Title: shown.Title, Tier: shown.Tier,
-				Status: assistantwire.KBChatInboxStatus(shown.status()), Summary: shown.Summary,
+				Status: assistantwire.KBChatInboxStatus(shown.Section()), Summary: shown.Summary,
 				Preview: clip(oneLine(shown.Preview), chainMessageText), UpdatedAt: shown.UpdatedAt,
 				DoneAt: doneAtOf(shown)}
 			byID[shown.ID] = x
@@ -65,7 +66,7 @@ func (s *Service) inboxOfKBChat(ctx context.Context, c *kb.Chat) []knowledge.Cha
 		}
 		said[shown.ID] = append(said[shown.ID], inboxSaidOf(it)...)
 	}
-	b.mu.Unlock()
+	b.Release()
 	if len(out) == 0 {
 		return nil
 	}

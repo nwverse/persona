@@ -840,15 +840,25 @@ and explicitly claimed by the owner (X5-A).
 - **Unclaimed / disabled / core-only**: when no claimed `extensions/health/` provider is active (or in
   `persona_without_health` / `persona_core_only` builds), all legacy writable Health routes return 404, `module.health`
   and Health capabilities are not announced, Health tools are absent, and no Health reminders run
-  (`server/internal/assistant/health_module_test.go`). Existing data stays untouched in PostgreSQL and remains
+  (`server/internal/assistant/health_module_test.go`). The phone's own health and workout tools are not part of the
+  extension: they follow the owner's Health switch alone, which the manager reports to the hub as the `phone_health`
+  capability, claimed or not (`server/internal/hub/taskcaps/phone_health.go`). Existing data stays untouched in PostgreSQL and remains
   permanently readable and exportable through the host-owned history routes below; owners can install
   `extensions/health/` and run the X5-A explicit claim migration at any time.
+- **Claiming turns Health on**: a committed claim switches the `health` module on and reports `module.health` and the
+  four Health capabilities in one status, without a restart (`Commit` in
+  `server/internal/extmgr/healthclaim`). The module is hot-reloadable. A claim that fails or is given up
+  leaves the switch as it was.
 - **History stays host-owned** (#38977). The assistant mounts `/api/v1/assistant/health/history/{intake,strength,samples}`
   and each dataset's `/export` unconditionally (`server/internal/healthhost/history`). The pages use the existing
   change-sequence cursor and include undo tombstones; export streams the same records as NDJSON. Intake and strength
   require a full credential; only the two sample routes are in `health.archive.read`'s scope map.
   `server/internal/db/health_record_history.go` routes reads by persisted `health_authority` (`LEGACY`/`FROZEN` from
   legacy tables, `CLAIMED` directly from the claimed RecordStore space) without starting an extension runtime.
+- **An upgraded owner is told once** (`TellToClaim` in `server/internal/assistant/healthtell`): when the manager starts, nobody has
+  claimed Health or started to, the owner did not switch it off, and either its switch is on or a legacy table has a row.
+  The push opens the extension's page in the official market, where it can be installed and then set up. A new
+  installation has neither sign of use and hears nothing. Nothing is installed or claimed for the owner.
 
 ### Knowledge history import
 

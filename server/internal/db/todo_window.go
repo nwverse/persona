@@ -17,7 +17,7 @@ const todoEdges = `WITH RECURSIVE links(a,b) AS (
  '$.items[*].disposition.follow_up_todo_ids[*]')) FROM todo_supervision WHERE investigation_findings IS NOT NULL
  UNION ALL SELECT todo_id, jsonb_array_elements_text(jsonb_path_query_array(investigation_findings,
  '$.items[*].disposition.follow_up_todo_id')) FROM todo_supervision WHERE investigation_findings IS NOT NULL
-), edges(a,b) AS (
+), edges(a,b) AS MATERIALIZED (
  SELECT a,b FROM links WHERE b <> '' UNION ALL SELECT b,a FROM links WHERE b <> ''
 ), reachable(id) AS (`
 
@@ -59,8 +59,20 @@ var todoWindow = todoEdges + `
 ` + todoReach
 
 func (d *DB) todoIDs(ctx context.Context, sql string, args ...any) ([]string, error) {
+	return d.queryTodoIDs(ctx, false, sql, args...)
+}
+
+// PostgreSQL overestimates recursive fan-out (161M estimated vs 2391
+// returned on one inventory). Compiling that plan can cost more than the
+// traversal. Limit the setting to the graph read's own transaction.
+func (d *DB) queryTodoIDs(ctx context.Context, graph bool, sql string, args ...any) ([]string, error) {
 	ids := []string{}
 	err := d.Transaction(ctx, func(tx pgx.Tx) error {
+		if graph {
+			if _, err := tx.Exec(ctx, "SET LOCAL jit = off"); err != nil {
+				return err
+			}
+		}
 		rows, err := tx.Query(ctx, sql, args...)
 		if err != nil {
 			return err
@@ -79,23 +91,24 @@ func (d *DB) todoIDs(ctx context.Context, sql string, args ...any) ([]string, er
 }
 
 func (d *DB) ResidentTodoIDs(ctx context.Context, cutoff time.Time) ([]string, error) {
-	return d.todoIDs(ctx, todoWindow+`SELECT t.id FROM `+todosTable+` t JOIN reachable r ON t.id=r.id`, cutoff)
+	return d.queryTodoIDs(ctx, true, todoWindow+`SELECT t.id FROM `+todosTable+` t JOIN reachable r ON t.id=r.id`, cutoff)
 }
 
 func (d *DB) TodoGroup(ctx context.Context, id string) ([]string, error) {
-	return d.todoIDs(ctx, todoEdges+`SELECT id FROM `+todosTable+` WHERE id=$1`+todoReach+`SELECT t.id FROM `+todosTable+` t JOIN reachable r ON t.id=r.id`, id)
+	return d.queryTodoIDs(ctx, true, todoEdges+`SELECT id FROM `+todosTable+` WHERE id=$1`+todoReach+`SELECT t.id FROM `+todosTable+` t JOIN reachable r ON t.id=r.id`, id)
 }
 
 // History pages exclude the resident snapshot, including any promoted rows.
-// Never keep a second index of every closed identifier in the manager.
+// Unnest lets PostgreSQL hash the exclusion set even in a generic prepared
+// plan. An array comparison there scans every resident ID for each cold row.
 func (d *DB) TodoHistoryPage(ctx context.Context, after string, resident []string, limit int) ([]string, error) {
-	return d.todoIDs(ctx, `SELECT id FROM `+todosTable+` WHERE id>$1 AND done_at IS NOT NULL AND NOT (id=ANY($2)) ORDER BY id LIMIT $3`, after, resident, limit)
+	return d.todoIDs(ctx, `SELECT id FROM `+todosTable+` WHERE id>$1 AND done_at IS NOT NULL AND id NOT IN (SELECT unnest($2::text[])) ORDER BY id LIMIT $3`, after, resident, limit)
 }
 
 func (d *DB) ColdTodoCount(ctx context.Context, resident []string) (int, error) {
 	var n int
 	err := d.Transaction(ctx, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT count(*) FROM `+todosTable+` WHERE done_at IS NOT NULL AND NOT (id=ANY($1))`, resident).Scan(&n)
+		return tx.QueryRow(ctx, `SELECT count(*) FROM `+todosTable+` WHERE done_at IS NOT NULL AND id NOT IN (SELECT unnest($1::text[]))`, resident).Scan(&n)
 	})
 	return n, err
 }

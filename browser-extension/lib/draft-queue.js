@@ -84,7 +84,7 @@
 
   const model = queue();
   let sendBatch = sender(), host, shadow, bar, markerBox, targetControl;
-  let busy = false, editing = null, notice = "", revision = 0;
+  let busy = false, editing = null, notice = "", revision = 0, captureHideDepth = 0;
 
   const style = `
     :host { all: initial; position: fixed; inset: 0; z-index: 2147483647; pointer-events: none;
@@ -254,15 +254,24 @@
     notice = "";
     render();
     const submitter = sendBatch;
-    const result = await submitter.send(() => ({
-      title: document.title, url: location.href, batch: items.map((item) => item.data),
-      images: items.flatMap((item) => item.image?.() || []).slice(0, 4),
-    }), destination);
+    let result = null;
+    try {
+      result = await submitter.send(() => ({
+        title: document.title, url: location.href, batch: items.map((item) => item.data),
+        images: items.flatMap((item) => item.image?.() || []).slice(0, 4),
+      }), destination);
+    } catch {
+      result = null;
+    }
     if (version !== revision) return;
     busy = false;
     if (result?.ok) {
       model.reset();
-      globalThis.__personaAnnotationSent();
+      try {
+        globalThis.__personaAnnotationSent?.();
+      } catch {
+        // Post-send notification failure must not prevent hiding the cleared bar.
+      }
     } else notice = result?.error || text("errorSendUncertain");
     render();
   }
@@ -311,8 +320,15 @@
     hideForCapture() {
       if (!host) return () => {};
       const current = host;
+      captureHideDepth += 1;
       current.style.setProperty("visibility", "hidden", "important");
-      return () => current.style.removeProperty("visibility");
+      let restored = false;
+      return () => {
+        if (restored) return;
+        restored = true;
+        captureHideDepth = Math.max(0, captureHideDepth - 1);
+        if (captureHideDepth === 0) current.style.removeProperty("visibility");
+      };
     },
   };
   if (globalThis.chrome?.runtime?.onMessage && globalThis.document) install();

@@ -10,9 +10,11 @@ import { currentCountsHub, todosNeedsYouCount } from "../../lib/counts-view";
 import { ago } from "../../lib/format";
 import { defaultManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { multiManager, useRoster } from "../../lib/managers";
+import { ListReadRetry } from "../../lib/read-backoff";
 import { navigate } from "../../lib/router";
 import { composing } from "../../lib/send-history";
 import { useStore } from "../../lib/store";
+import { onTodoReadsChanged } from "../../lib/todo-read-changes";
 import { recheckDecision } from "../../lib/todo-triage";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { ONE_PANE, useMedia } from "../../lib/viewport";
@@ -57,6 +59,7 @@ import {
   type TaskCreateRetry,
   type TaskSummary,
 } from "../../features/tasks";
+import { taskDecisionCue } from "./task-decision-cue";
 import { TaskDetailView } from "./TaskDetailView";
 import { TasksRailToggle } from "./TasksRailToggle";
 import { useTasksRailCollapsed, useTasksSplitWidth } from "./tasks-split-layout";
@@ -198,6 +201,8 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   const scrollRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
   const loadingMoreRef = useRef(false);
+  const refreshPending = useRef<() => void>(undefined);
+  const readingList = useRef(false);
   const loadMoreAbortRef = useRef<AbortController | null>(null);
   const listPaneId = useId();
 
@@ -248,32 +253,61 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
     }
 
     const ac = new AbortController();
-    const prev = getCachedTaskList(listManager, filter, search, includeOwnerRows);
-    setLoading(!prev);
     setScopedListError(null);
 
+    // An active page slot also shows the owner list's Requests total.
+    const followChanges = showBasic || includeOwnerRows;
+    const retry = new ListReadRetry();
+    let dirty = false;
+    const flush = () => {
+      if (!dirty || readingList.current || loadingMoreRef.current || retry.waiting ||
+        document.visibilityState === "hidden" || ac.signal.aborted || credentialOwner() !== owner) return;
+      void load();
+    };
+    const changed = () => {
+      dirty = true;
+      queueMicrotask(flush);
+    };
     const load = async () => {
+      const coveringHint = dirty;
+      dirty = false;
+      readingList.current = true;
+      setLoading(true);
       try {
-        const res = await listTasks({
+        const prev = getCachedTaskList(listManager, filter, search, includeOwnerRows);
+        const options = {
           manager: listManager,
           filter: apiFilter,
           includeOwnerRows,
           limit: LIST_PAGE_LIMIT,
           search,
-          etag: prev?.etag,
           signal: ac.signal,
           owner,
-        });
+        };
+        const res = await listTasks({ ...options, etag: prev?.etag });
         if (ac.signal.aborted || credentialOwner() !== owner) return;
         if (!res.notModified) {
+          // Rebuild the loaded window from fresh cursors before publishing any rows. Old cursors can pin an
+          // older snapshot. Only the first page is needed for a list that has not been scrolled.
+          let pages = 1;
+          let nextCursor = res.data.next_cursor;
+          const tasks = new Map(res.data.tasks.map((row) => [taskCompositeKey(row.manager, row.id), row]));
+          while (nextCursor && pages < (prev?.pages ?? 1)) {
+            const page = await listTasks({ ...options, cursor: nextCursor });
+            if (ac.signal.aborted || credentialOwner() !== owner || page.notModified) return;
+            for (const row of page.data.tasks) tasks.set(taskCompositeKey(row.manager, row.id), row);
+            pages++;
+            nextCursor = page.data.next_cursor === nextCursor ? undefined : page.data.next_cursor;
+          }
           setCachedTaskList(
             listManager,
             {
               includeOwnerRows,
-              tasks: res.data.tasks,
+              tasks: [...tasks.values()],
+              pages,
               counts: res.data.counts,
-              nextCursor: res.data.next_cursor,
-              etag: res.etag,
+              nextCursor,
+              etag: pages === 1 ? res.etag : undefined,
               revision: res.revision,
               fetchedAt: Date.now(),
             },
@@ -290,33 +324,51 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
             search,
           );
         }
+        retry.reset();
+        setScopedListError(null);
         setSettledScope(requestScope);
-        setLoading(false);
       } catch (err) {
         if (ac.signal.aborted || credentialOwner() !== owner) return;
         if (search && isTaskSearchUnavailableError(err)) {
           // A manager that cannot search joined after the roster was read: search the loaded rows until the words clear.
           setSearchRefused(true);
-          setLoading(false);
           return;
         }
         setScopedListError({ scope: requestScope, error: err });
+        // A failed read did not cover this hint. Revalidate once on return, even for a non-retryable response.
+        if (coveringHint && document.visibilityState === "hidden") dirty = true;
+        else if (followChanges) retry.failed(err, changed);
         setSettledScope(requestScope);
-        setLoading(false);
+      } finally {
+        if (!ac.signal.aborted) {
+          readingList.current = false;
+          setLoading(false);
+          flush();
+        }
       }
     };
+    refreshPending.current = flush;
+    const unsubscribe = followChanges && onTodoReadsChanged((change) => {
+      if (change === undefined || (typeof change === "object" && (!change.manager || !listManager || change.manager === listManager))) changed();
+    });
+    document.addEventListener("visibilitychange", flush);
     void load();
     return () => {
+      if (unsubscribe) unsubscribe();
+      document.removeEventListener("visibilitychange", flush);
+      refreshPending.current = undefined;
+      readingList.current = false;
+      retry.reset();
       ac.abort();
       loadMoreAbortRef.current?.abort();
       loadMoreAbortRef.current = null;
       loadingMoreRef.current = false;
     };
-  }, [isStandaloneDetail, listManager, filter, apiFilter, includeOwnerRows, search, owner, refreshTick, requestScope]);
+  }, [isStandaloneDetail, showBasic, listManager, filter, apiFilter, includeOwnerRows, search, owner, refreshTick, requestScope]);
 
   const loadMore = useCallback(async () => {
     const current = getCachedTaskList(listManager, filter, search, includeOwnerRows);
-    if (!current?.nextCursor || loadingMoreRef.current) return;
+    if (!current?.nextCursor || loadingMoreRef.current || readingList.current) return;
     loadingMoreRef.current = true;
     setLoadingMore(true);
     setLoadMoreError(null);
@@ -375,6 +427,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
         loadMoreAbortRef.current = null;
         loadingMoreRef.current = false;
         setLoadingMore(false);
+        refreshPending.current?.();
       }
     }
   }, [listManager, filter, apiFilter, includeOwnerRows, search, owner]);
@@ -461,7 +514,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   // or immediately continue when a filtered page returned no matching rows so unchanged list height
   // cannot stall pagination (bounded by MAX_EMPTY_AUTO_PAGES).
   useEffect(() => {
-    if (isStandaloneDetail || !canLoadMore || isInitialLoading || loadingMore || loadMoreError) return;
+    if (isStandaloneDetail || !canLoadMore || loading || loadingMore || loadMoreError) return;
     if (localWords && visible.length === 0) return;
 
     if ((visible.length === 0 && !localWords) || continueEmptyPaging) {
@@ -488,7 +541,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
     canLoadMore,
     showBasic,
     continueEmptyPaging,
-    isInitialLoading,
+    loading,
     loadingMore,
     loadMoreError,
     cachedList?.nextCursor,
@@ -869,11 +922,12 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
                         const key = taskCompositeKey(task.manager, task.id);
                         const isSelected = selectedKey === key;
                         const parsedPhase = parseCoreTaskPhase(task.phase);
-                        const recheck = parsedPhase === "needs_you" && recheckDecision(task);
-                        const isNeedsYou = parsedPhase === "needs_you" && !recheck;
+                        const cue = taskDecisionCue(task);
+                        const isNeedsYou = parsedPhase === "needs_you" && !cue?.muted;
                         const isTerminal = isTerminalTaskPhase(task.phase);
-                        const statusTone = isTerminal || recheck ? "muted" : taskPhaseTone(task.phase);
-                        const statusText = recheck ? t("tasks-core.recheck") : taskStatusLabel(task);
+                        const statusTone = isTerminal || cue?.muted ? "muted" : taskPhaseTone(task.phase);
+                        const statusText = cue?.recheck ? t("tasks-core.recheck") : taskStatusLabel(task);
+                        const showQuiet = cue?.quiet && (cue.recheck || !cue.check);
                         const scopeLabel = taskScopeLabel(task);
                         const activityTime = taskActivityTime(task);
                         const rawWaitText = waitSummary(task);
@@ -903,7 +957,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
                               <TaskListRowContent
                                 title={task.title}
                                 timeText={ago(activityTime) || formatDate(activityTime)}
-                                statusText={statusText}
+                                statusText={cue?.quiet && !showQuiet ? t("tasks-core.quiet_status") : statusText}
                                 statusTone={statusTone}
                                 phase={typeof parsedPhase === "string" ? parsedPhase : "unknown"}
                                 scopeLabel={scopeLabel}
@@ -912,6 +966,13 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
                                 managerLabel={managerLabel || undefined}
                                 terminal={isTerminal}
                               />
+                              {(cue?.check || showQuiet) && (
+                                <span className="text-submeta text-ink-2 [overflow-wrap:anywhere]" data-task-decision-check>
+                                  {showQuiet && t("tasks-core.quiet_status")}
+                                  {showQuiet && cue?.check && " · "}
+                                  {cue?.check}
+                                </span>
+                              )}
                             </button>
                             {rolesOn && task.role_pipeline && (
                               <div className="px-3" onClick={(e) => e.stopPropagation()}>
@@ -1017,6 +1078,16 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
             refreshTick={refreshTick}
             onSelectTask={selectTaskById}
             onSwitchToBasic={() => chooseViewMode("basic")}
+            requests={includeOwnerRows ? {
+              count: cachedList?.counts.needs_you,
+              open: () => {
+                setQuery("");
+                setHubWords("");
+                setFilter("needs_you");
+                if (isRailCollapsed) rail.setCollapsed(false);
+                setViewMode("basic");
+              },
+            } : undefined}
             onRefresh={refreshList}
             onNewTask={canWriteList ? toggleComposer : undefined}
             onToggleSidebar={onToggleSidebar}

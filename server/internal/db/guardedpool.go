@@ -323,6 +323,35 @@ const (
 	hubMaxSendConns        int32 = 16
 )
 
+// ManagerPoolLimitsFromLookup reads the same limits for Manager startup and Hub update preflight.
+// The caller supplies the Manager's environment lookup, including compatibility names.
+func ManagerPoolLimitsFromLookup(getenv func(string) string) (map[PoolRole]int32, error) {
+	limits := make(map[PoolRole]int32)
+	for _, setting := range []struct {
+		name     string
+		role     PoolRole
+		fallback int32
+	}{
+		{"PERSONA_MANAGER_DB_FOREGROUND_CONNS", PoolForeground, 12},
+		{"PERSONA_MANAGER_DB_BACKGROUND_CONNS", PoolBackground, 6},
+		{"PERSONA_MANAGER_DB_CONTROL_CONNS", PoolControl, 2},
+		{"PERSONA_MANAGER_DB_LEASE_CONNS", PoolLease, 1},
+		{"PERSONA_MANAGER_DB_EXTENSION_CONNS", PoolExtension, 4},
+		{"PERSONA_MANAGER_DB_SEND_CONNS", PoolSend, 4},
+	} {
+		limit := setting.fallback
+		if value := strings.TrimSpace(getenv(setting.name)); value != "" {
+			size, err := strconv.ParseInt(value, 10, 32)
+			if err != nil || size < 1 {
+				return nil, fmt.Errorf("%s must be a positive integer", setting.name)
+			}
+			limit = int32(size)
+		}
+		limits[setting.role] = limit
+	}
+	return limits, nil
+}
+
 // HubPoolLimitsFromEnv parses and clamps the hub's primary and control connection pool limits from
 // PERSONA_HUB_DB_MAX_CONNS (default 8, ceiling 64) and PERSONA_HUB_DB_CONTROL_CONNS (default 2, ceiling 16).
 // Empty, unparseable, or non-positive values keep the defaults; values above the ceiling are clamped.
@@ -1070,6 +1099,8 @@ func (g *guardedPool) txFunc(ctx context.Context, opts pgx.TxOptions, fn func(co
 
 // guardedTx releases its connection when the transaction ends.
 type guardedTx struct {
+	settings    *hubSettingCache
+	settingKeys []string
 	pgx.Tx
 	c    *pgxpool.Conn
 	once sync.Once
@@ -1080,6 +1111,9 @@ func (t *guardedTx) release() { t.once.Do(t.c.Release) }
 // Commit and Rollback end the transaction either way (as pgxpool's Tx does), so both release.
 func (t *guardedTx) Commit(ctx context.Context) error {
 	defer t.release()
+	if t.settings != nil {
+		defer t.settings.invalidate(t.settingKeys...)
+	}
 	return t.Tx.Commit(ctx)
 }
 

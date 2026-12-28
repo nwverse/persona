@@ -525,6 +525,45 @@
         "minimum": 0,
         "maximum": 120
       },
+      "fast_include_agents": {
+        "type": "boolean",
+        "title": "纠正快通道也看 Agent 会话",
+        "description": "关掉后快通道只看和助手的对话，其他 Agent 的会话留给每天的整理。 / When off, the fast path looks only at the assistant's conversations; other agents' sessions wait for the daily pass.",
+        "default": true
+      },
+      "sources": {
+        "type": "object",
+        "title": "读哪些来源 / Sources to read",
+        "description": "按来源开关整理时读的内容。 / Turns what the curation reads on or off by source.",
+        "properties": {
+          "agents": {
+            "type": "boolean",
+            "title": "Agent 会话 / Agent sessions",
+            "description": "关掉后不再读其他 Agent 的会话；和助手的对话不受影响。 / When off, other agents' sessions are not read; the assistant's conversations are unaffected.",
+            "default": true
+          }
+        }
+      },
+      "include_machines": {
+        "type": "array",
+        "title": "只读这些电脑的 Agent 会话",
+        "description": "都不选时读所有电脑；打开一台或多台后，只读选中的电脑。 / When none are selected, every computer is read; selecting one or more restricts reading to those computers.",
+        "items": {
+          "type": "string",
+          "format": "machine"
+        },
+        "default": []
+      },
+      "exclude_machines": {
+        "type": "array",
+        "title": "不读这些电脑的 Agent 会话",
+        "description": "选中的电脑永不读取；同时选在两边时以不读为准。 / Selected computers are never read, even when also selected above.",
+        "items": {
+          "type": "string",
+          "format": "machine"
+        },
+        "default": []
+      },
       "model_route": {
         "type": "string",
         "title": "模型路线",

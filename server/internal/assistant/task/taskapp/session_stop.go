@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -157,6 +159,23 @@ func StopPresenceRow(list []proto.Session, id string, stoppedRow func(proto.Sess
 	return row, !live, true
 }
 
+// StartedRow is the row of session id, which an earlier start opened (zero: list, the machine's sessions, does not name
+// it, or is not current: unreadable, or not from the connection the machine has now). A new start may replace the
+// session only on proof that it stopped: every row naming id is a stop its node confirmed, with the capabilities it
+// left, or no row does and the machine confirms id missing. An offline row alone is no proof, since a node also lists
+// the rows of a disconnected runtime offline while their Agents run on, nor is an archived one.
+func StartedRow(list []proto.Session, current bool, id string, stoppedAgent func(proto.Session) bool, confirmedMissing func() bool) (row proto.Session, stopped bool) {
+	if !current {
+		return proto.Session{}, false
+	}
+	confirmed := func(c proto.Session) bool { return stoppedAgent(c) && c.Capabilities != nil }
+	row, _, listed := StopPresenceRow(list, id, confirmed)
+	if !listed {
+		return row, confirmedMissing()
+	}
+	return row, !slices.ContainsFunc(list, func(c proto.Session) bool { return proto.SessionNamesID(c, id) && !confirmed(c) })
+}
+
 // WithStoppedHistory supplements only the settlement view, after supersession
 // was computed from real rows. Never publish the candidates as live inventory,
 // reuse them for dispatch, or mark their turns closed here.
@@ -225,6 +244,26 @@ func SessionNames(list []proto.Session, id string) map[string]struct{} {
 		}
 	}
 	return ids
+}
+
+// AgyCompanionIDRe is the Antigravity companion row id agy-<conversation-uuid> shape the node's
+// agyConversationID recognizes. For this id the node's plain "invalid session id" stop answer is not
+// proof the conversation is gone: a live pane normally carries it only as an alias, and when two panes
+// report one conversation the node leaves that alias off both rows. Pane/worker-derived agy ids (the
+// form a task links, e.g. the short agy-<8hex> worker id) are instead checked by the node's agyPaneRow,
+// so the same text is an id-specific "no such live pane" answer for them.
+var AgyCompanionIDRe = lazyre.New(`^agy-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// Only session.stop can give a legacy, pane-specific absence answer.
+func StopErrSaysSessionGone(err error, sessionID string) bool {
+	return StopConfirmsGone(err, sessionID, LegacyAgyPaneID)
+}
+
+// LegacyAgyPaneID reports whether id is an Antigravity pane/worker-derived row id: agy-prefixed but not
+// the companion agy-<conversation-uuid> shape. Only this form may use the node's legacy empty-code
+// invalid-id text as an authoritative gone signal.
+func LegacyAgyPaneID(id string) bool {
+	return strings.HasPrefix(id, "agy-") && !AgyCompanionIDRe.MatchString(id)
 }
 
 // StopConfirmsGone applies only to session.stop. A pre-code node can prove

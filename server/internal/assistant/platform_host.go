@@ -12,6 +12,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/devicelist/machinetools"
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
@@ -20,6 +21,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/modruntime"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistant/repository/catalogtools"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -313,6 +316,55 @@ func wireCoreComponents(s *Service) {
 	_, _, _, _, _ = s.autoFresh(), s.externalSources(), s.extTranscribe(), feedOf(s), infoTagOf(s)
 	_, _, _, _, _ = s.larkAgentModel(), s.machineHandoff(), s.notifyGate(), s.pageRoutine(), s.secretCards()
 	_ = s.skillImport()
+	registerModuleTools(s)
+}
+
+// registerModuleTools registers the tools whose rules live in their own packages, on the questions only the Service answers.
+func registerModuleTools(s *Service) {
+	assembly.RegisterTools(s.kernel, assembly.ToolComponents{Schedule: s.schedule(), Models: s.models(), Views: s.viewsComp()},
+		schedule.ToolPorts{
+			Limited: s.dispatchScheduleGuard,
+			Compact: func(ctx context.Context, machine, self string) bool {
+				return s.sotaToolSurfaceOn(ctx) && s.toolFoldingScene(ctx, machine, self, true, s.isGuest(ctx, machine, self), nil).SupportsSOTASurface()
+			},
+			FollowupAllowed: func(ctx context.Context, machine, self string) bool {
+				return s.toolVisibilityDecision(ctx, machine, self, false).Allows("schedule_followup")
+			},
+			ListScope:   s.resolveListScopeJSON,
+			CallerSpace: func(ctx context.Context, self string) string { space, _ := s.knownSpace(ctx, self); return space },
+		},
+		machinetools.Ports{
+			Snapshots: func(ctx context.Context) ([]machineResourceSnapshot, bool, int, error) {
+				return s.collectMachineSnapshots(ctx, false)
+			},
+			Recommend: func(ctx context.Context, snaps []machineResourceSnapshot) []assistantwire.MachinePlacementRecommendation {
+				return s.machinePlacementRecommendations(ctx, snaps, false)
+			},
+			Devices: func(ctx context.Context) ([]Device, bool, error) {
+				var listed struct {
+					Devices  []Device `json:"devices"`
+					Complete bool     `json:"complete"`
+				}
+				err := s.call(ctx, DeviceAll, DeviceDevicesList, map[string]any{}, &listed)
+				return listed.Devices, listed.Complete, err
+			},
+			Redeployer: func() machinetools.Redeployer {
+				d, _ := s.logicalHistory().PhysicalDevices().(machinetools.Redeployer)
+				return d
+			},
+			Redeployed: s.invalidateDevicesList,
+		},
+		models.ToolPorts{
+			Approval: s.consumeModelProfileApproval, Capture: s.captureModelProfile, Remove: s.toolModelProfileRemoval,
+			ImportLauncher:   s.toolLauncherImport,
+			AssistantMachine: func(ctx context.Context) string { return s.settings(ctx).MachineID },
+			WithDevices:      withRequestDeviceMemo,
+		},
+		catalogtools.Ports{
+			Saved: s.savedRepositoryEntries, Propose: s.proposeRepository, CheckNew: s.checkNewRepository, Explain: s.repositoryToolError,
+			Lang: s.lang, NewCardID: func() string { return "ix_" + randomHex(6) },
+			CardWait: func() time.Duration { return settingCardWait }, Confirm: s.waitPreparedCard,
+		})
 }
 
 // viewsComp returns the views component, lazily initialized for zero-value Service literals in tests.
@@ -425,12 +477,16 @@ func (s *Service) models() *models.Component {
 		OrcaChatStarts: func(ctx context.Context, machine string) bool {
 			return s.orcaChats != nil && s.orcaChats.OrcaChatStarts(ctx, machine)
 		},
-		PhysicalDeviceLayer:    func() models.DeviceLayer { return s.logicalHistory().PhysicalDevices() },
-		PlacementCandidate:     s.placementCandidate,
-		PlacementHit:           s.placementHit,
-		PlacementReason:        s.placementReason,
-		ProfileChanged:         s.ProfileChanged,
-		ModelPickChanged:       func(ctx context.Context, sid string) { s.resumeSetupRelays(ctx, "", sid) },
+		PhysicalDeviceLayer: func() models.DeviceLayer { return s.logicalHistory().PhysicalDevices() },
+		PlacementCandidate:  s.placementCandidate,
+		PlacementHit:        s.placementHit, PlacementReason: s.placementReason,
+		ProfileChanged:   s.ProfileChanged,
+		ModelPickChanged: func(ctx context.Context, sid string) { s.resumeSetupRelays(ctx, "", sid) },
+		ReportedModelsChanged: func(context.Context, string) {
+			for _, m := range s.fleetMachines() {
+				s.publishSessions(m.ID)
+			}
+		},
 		SameMachine:            s.sameMachine,
 		SavedEffectiveLauncher: s.savedEffectiveLauncher,
 		SavedLauncher:          s.savedLauncher,
@@ -468,13 +524,9 @@ func (s *Service) models() *models.Component {
 		WithRequestDeviceMemo:    withRequestDeviceMemo,
 		WithoutRequestDeviceMemo: withoutRequestDeviceMemo,
 		WithRequestDevices:       withRequestDevices,
-		InRequestDeviceMemo: func(ctx context.Context) bool {
-			return requestDevicesMemo(ctx) != nil
-		},
+		InRequestDeviceMemo:      func(ctx context.Context) bool { return requestDevicesMemo(ctx) != nil },
 		WorkflowBudgetController: func() *workflowbudget.Controller { return budgetCtrl(s) },
-		OnWorkflowBudgetResumed: func(ctx context.Context, wf assistantwire.WorkflowID) {
-			wakeBudgetPausedTasks(s, ctx, wf)
-		},
+		OnWorkflowBudgetResumed:  func(ctx context.Context, wf assistantwire.WorkflowID) { wakeBudgetPausedTasks(s, ctx, wf) },
 	}))
 	return s.modelsComponent.Load()
 }
@@ -573,7 +625,7 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 		},
 		PresentFeed: func(ctx context.Context, items []FeedItem) {
 			for i, item := range items {
-				items[i] = s.presentFeedItem(ctx, readTaskNotice(item), nil)
+				items[i] = s.presentFeedItem(ctx, item, nil)
 			}
 			s.settleCards(ctx, items)
 			s.fileCards(ctx, items)
@@ -631,20 +683,10 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 			return s.probeUnlistedSession(ctx, machine, session, matchPrefix) == sessionPresenceMissing
 		},
 		FleetInteraction: func(id string) (live proto.Interaction, local bool, graceEnded bool, exists bool) {
-			s.fleet.mu.Lock()
-			p := s.fleet.interactions[id]
-			s.fleet.mu.Unlock()
-			if p == nil {
-				return proto.Interaction{}, false, false, false
-			}
-			return p.ix, p.local != nil, p.graceEnded, true
+			v, ok := s.fleet.cardView(id)
+			return v.Ix(), v.Local(), v.GraceEnded(), ok
 		},
-		FleetInteractionLive: func(id string) bool {
-			s.fleet.mu.Lock()
-			_, ok := s.fleet.interactions[id]
-			s.fleet.mu.Unlock()
-			return ok
-		},
+		FleetInteractionLive:    s.fleet.hasCard,
 		PersistentOwnerProposal: persistentOwnerProposal,
 		ReservedCardError: func(ix proto.Interaction) error {
 			if reservedCard(ix) {

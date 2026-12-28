@@ -862,23 +862,20 @@ export class ClientModel {
   conversationPinsSupported(): boolean { return this.sessionStore.conversationPinsSupported(); }
   conversationPinsOrthogonal(): boolean { return this.sessionStore.conversationPinsOrthogonal(); }
   pinnedConversationIds(): string[] { return this.sessionStore.pinnedConversationIds(); }
-  applyNavigationConfig(data: Record<string, Object>, fromServer: boolean = true): void {
-    this.sessionStore.applyNavigationConfig(data, fromServer);
-  }
+  applyNavigationConfig(data: Record<string, Object>, fromServer: boolean = true): void { this.sessionStore.applyNavigationConfig(data, fromServer); }
   sidebarPagesConfig(): SidebarPagesConfig { return this.sessionStore.sidebarPagesConfig(); }
   sidebarOmitted(): string[] { return this.sessionStore.sidebarOmitted(); }
+  sidebarEnabled(): string[] { return this.sessionStore.sidebarEnabled(); }
   supportsSidebarVisibility(): boolean { return this.sessionStore.supportsSidebarVisibility(); }
+  supportsSidebarVisibilityV2(): boolean { return this.sessionStore.supportsSidebarVisibilityV2(); }
   canEditSidebarVisibility(): boolean { return this.sessionStore.canEditSidebarVisibility(); }
-  setSidebarOmitted(key: string, omitted: boolean): Promise<boolean> {
-    return this.sessionStore.setSidebarOmitted(key, omitted);
-  }
-  arrangedSidebarSpaces(available: string[]): string[] {
-    return this.sessionStore.arrangedSidebarSpaces(available);
-  }
+  canEditSidebarVisibilityV2(): boolean { return this.sessionStore.canEditSidebarVisibilityV2(); }
+  setSidebarOmitted(key: string, omitted: boolean): Promise<boolean> { return this.sessionStore.setSidebarOmitted(key, omitted); }
+  setSidebarEnabled(key: string, enabled: boolean): Promise<boolean> { return this.sessionStore.setSidebarEnabled(key, enabled); }
+  resetSidebarVisibility(): Promise<boolean> { return this.sessionStore.resetSidebarVisibility(); }
+  arrangedSidebarSpaces(available: string[]): string[] { return this.sessionStore.arrangedSidebarSpaces(available); }
   isDirectoryChildOf(parent: ClientModel): boolean { return this.sessionStore.isDirectoryChildOf(parent); }
-  saveNavigationPatch(options: NavigationPatchOptions): Promise<boolean> {
-    return this.sessionStore.saveNavigationPatch(options);
-  }
+  saveNavigationPatch(options: NavigationPatchOptions): Promise<boolean> { return this.sessionStore.saveNavigationPatch(options); }
   private preferenceTask: Promise<void> = Promise.resolve();
   private async changePreferences(action: () => Promise<void>): Promise<void> { const task = this.preferenceTask.then(action, action); this.preferenceTask = task.catch((): void => {}); await task; }
   @Trace language: string = 'default';
@@ -2004,7 +2001,7 @@ export class ClientModel {
     return !!row && Wire.bool(row.data(), UI_PLACEMENTS_FEATURE);
   }
 
-  private connectPrivatePlacements(hello: Record<string, Object>, repo: HubRepository, connectionCurrent: () => boolean): void {
+  private connectPrivatePlacements(hello: Record<string, Object>, repo: HubRepository, connectionCurrent: () => boolean, reconnected: boolean): void {
     // Directory views can have live connections to other assistants. Only the selected assistant owns shortcuts.
     if (this.detached) return;
     const owner = this.privatePlacementOwner();
@@ -2019,7 +2016,7 @@ export class ClientModel {
     }, async (patch: UIPlacementPatch): Promise<Record<string, Object> | undefined> => {
       const value = current() ? await repo.patchPrivateUIPlacements(manager, patch) : undefined;
       return current() ? value : undefined;
-    });
+    }, undefined, reconnected);
   }
 
   private updatePrivatePlacementAvailability(): void {
@@ -2650,6 +2647,7 @@ export class ClientModel {
     if (manager && resultManager && resultManager !== manager) return {};
     if (Wire.has(result, 'main') || Wire.has(result, 'leaders') || Wire.has(result, 'pinned_conversations') ||
       Wire.has(result, 'conversation_pins_supported') || Wire.has(result, 'conversation_pins_orthogonal') ||
+      Wire.has(result, 'conversation_groups') ||
       Wire.has(result, 'background_supervisor') ||
       Wire.has(result, 'recent_task_chats') || Wire.has(result, 'conversations')) {
       this.acceptSidebarConfig(result);
@@ -5880,7 +5878,7 @@ export class ClientModel {
       dispatchCallEvent: (type: string, data: Record<string, Object>): void => this.callEvent?.(type, data),
       eventListeners: (): Set<(payload: string, type: string) => void> => this.eventListeners,
       peerSessionStore: (view: ClientModel): ClientSessionStore => view.sessionStore,
-      connectPrivatePlacements: (hello: Record<string, Object>, repo: HubRepository, connectionCurrent: () => boolean): void => this.connectPrivatePlacements(hello, repo, connectionCurrent),
+      connectPrivatePlacements: (hello: Record<string, Object>, repo: HubRepository, connectionCurrent: () => boolean, reconnected: boolean): void => this.connectPrivatePlacements(hello, repo, connectionCurrent, reconnected),
       hydrateSessionListAfterHello: (generation: number, scope: string): Promise<void> => this.hydrateSessionListAfterHello(generation, scope),
       privatePlacementOwner: (): UIPlacementOwnerRef => this.privatePlacementOwner(),
       refreshLoadedCollaborationRoles: (view?: ClientModel): void => (view || this).refreshLoadedCollaborationRoles(),

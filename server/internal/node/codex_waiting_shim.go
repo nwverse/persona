@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/codexrewrite"
@@ -112,6 +113,9 @@ func (n *Node) waitCodexBox(ctx context.Context, pane string, maxWait time.Durat
 		if codexstart.SignInScreen(text) { // no input box comes before someone signs in (codex_start.go)
 			return codexNotLoggedIn()
 		}
+		if screen.CodexHooksReview(text) {
+			return codexHooksReview(ctx)
+		}
 		if n.answerCodexStartDialog(ctx, pane, text) {
 			continue
 		}
@@ -157,7 +161,7 @@ func (n *Node) openCodexWait(ctx context.Context, pane, cwd, launcher, mode stri
 		excluded = p.id
 	}
 	w := panes.NewWait(id, pane, cwd, began, false, excluded)
-	st := sessionState{Pane: pane, Launcher: launcher, Cwd: cwd, StartedAt: began.UTC(), Model: execution.Model, ModelEffort: execution.Effort, CodexStartTier: execution.ServiceTier}
+	st := sessionState{Pane: pane, Launcher: launcher, Cwd: cwd, StartedAt: began.UTC(), Model: execution.Model, ModelEffort: execution.Effort, CodexStartTier: execution.ServiceTier, DispatchReadonly: execution.EnforceReadonly}
 	st.OrcaBackendWorkspace = localws.LaunchFrom(ctx) != nil && host.ParsePane(pane).Kind == host.Orca
 	if mode == proto.ModeBypass { // as a start with a message keeps it (codex_start.go), for the thread to take
 		st.AppMode = mode
@@ -201,15 +205,6 @@ func (n *Node) watchManualCodexLocked(a host.Agent) *panes.Wait {
 	n.panes.AddManualWait(w)
 	n.lookForWaitsLocked()
 	return w
-}
-
-// saveManualCodexWait records the temporary binding for a restart, after the snapshot releases n.mu. If the thread
-// was identified or its pane disappeared during this write, leave the temporary record unbound.
-func (n *Node) saveManualCodexWait(w *panes.Wait) {
-	n.state.put(w.ID(), sessionState{Pane: w.Pane(), Cwd: w.Cwd(), StartedAt: w.Began()})
-	if n.codexWaitByID(w.ID()) != w {
-		n.state.setPane(w.ID(), "")
-	}
 }
 
 // lookForWaitsLocked starts looking for the threads of the waiting rows, one just added; the caller holds n.mu.
@@ -363,7 +358,7 @@ func (n *Node) newCodexThreads(w *panes.Wait, held codexHeld) []newThread {
 				return a.PaneID, true
 			}
 			return "", false
-		})
+		}, localpath.SameDir)
 	var lazy []codexask.LazyThread
 	scanBy := time.Now().Add(n.codexHomeListBudget())
 	for _, home := range n.codexRolloutHomes(w.Pane()) {
@@ -546,11 +541,18 @@ func (n *Node) codexWaitGone(ctx context.Context, w *panes.Wait) bool {
 	dropped := n.panes.DropWait(n.paneGrantsLocked(), w)
 	n.mu.Unlock()
 	if dropped { // else it went before, and the record under its id may be another row's now
+		n.codexWaitEnded(w)
+	}
+	return true
+}
+
+// codexWaitEnded finishes what the book began by ending w (nil: no row ended), once the caller has let go of n.mu.
+func (n *Node) codexWaitEnded(w *panes.Wait) {
+	if w != nil {
 		n.state.setPane(w.ID(), "")
 		n.logf("codex %s: left its pane before it had a thread; row %s goes", w.Pane(), w.ID())
 		n.notifySessions()
 	}
-	return true
 }
 
 // attachCodexByScreen is rule 4, for the rows whose codex process holds no rollout (the TUI of a shared app-server):
@@ -585,9 +587,6 @@ func (n *Node) attachCodexByScreen(ctx context.Context, waits []*panes.Wait, hel
 			continue
 		}
 		t := threads[0]
-		if time.Since(t.began) < 2*time.Second {
-			continue
-		}
 		var on []string
 		for _, o := range all {
 			if codexMessageShown(screenOf(o.Pane()), t.first) {

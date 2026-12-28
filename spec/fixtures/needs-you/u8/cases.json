@@ -67,22 +67,6 @@
       ],
       "known_differences": [
         {
-          "client": "web",
-          "decision": "U8-P1-1-STALE-TREE",
-          "why": "Web keeps a supervised closed failed start from the stale direction tree because suppression only removes named rows while the tree count still includes the anonymous remainder.",
-          "source": [
-            "web/src/lib/conversation-subtask-status.ts:488",
-            "web/src/lib/conversation-subtask-status.ts:787",
-            "web/src/lib/conversation-subtask-status.ts:792",
-            "web/src/lib/conversation-subtask-status.ts:928",
-            "server/internal/assistant/todo/projection/view.go:362"
-          ],
-          "replace": {
-            "requests.r1.total_count": 1,
-            "surface_totals.section_header": 2
-          }
-        },
-        {
           "client": "android",
           "decision": "U8-P1-3-NATIVE-SUPERVISED",
           "why": "Android counts supervised failures and interruptions because waits does not check supervision.",
@@ -695,35 +679,6 @@
       ],
       "known_differences": [
         {
-          "client": "server",
-          "decision": "U8-P1-2-DIRECTION-TREE",
-          "why": "The server folds cardless role_pipeline owner_action_required into Core TaskSummary but the direction tree reads only the todo view's NeedsYou section.",
-          "source": [
-            "server/internal/assistant/task/projection/summary.go:362",
-            "server/internal/assistant/todo_projection.go:143",
-            "server/internal/assistant/todo_v2_projection_adapters.go:19",
-            "server/internal/assistant/direction_tree.go:1281"
-          ],
-          "replace": {
-            "surface_totals.section_header": 1
-          }
-        },
-        {
-          "client": "web",
-          "decision": "U8-P1-2-WEB-DOCK-ONLY",
-          "why": "Web counts the cardless pipeline only in the pipeline dock, not in the needs-you tray surface.",
-          "source": [
-            "web/src/views/assistant/Tasks.tsx:746",
-            "web/src/views/assistant/Tasks.tsx:772",
-            "web/src/views/assistant/Tasks.tsx:793",
-            "web/src/views/assistant/role-pipeline-open.ts:43"
-          ],
-          "replace": {
-            "requests.r1.counts.main_tray": 0,
-            "requests.r1.counts.dock": 1
-          }
-        },
-        {
           "client": "apple",
           "decision": "U8-P1-2-APPLE-IGNORES-PIPELINE",
           "why": "Apple's Needs You counting ignores role_pipeline owner_action_required.",
@@ -904,19 +859,6 @@
         "server/internal/assistant/task/projection/summary.go:372"
       ],
       "known_differences": [
-        {
-          "client": "server",
-          "decision": "U8-P1-2-DIRECTION-TREE",
-          "why": "The server direction tree does not count the cardless role_pipeline owner action.",
-          "source": [
-            "server/internal/assistant/direction_tree.go:1281",
-            "server/internal/assistant/todo_v2_projection_adapters.go:19",
-            "server/internal/assistant/task/projection/summary.go:362"
-          ],
-          "replace": {
-            "surface_totals.section_header": 1
-          }
-        },
         {
           "client": "apple",
           "decision": "U8-P1-2-APPLE-IGNORES-PIPELINE",
@@ -1629,25 +1571,6 @@
       ],
       "known_differences": [
         {
-          "client": "server",
-          "decision": "U8-P1-4-SERVER-COUNTS-CAN-WAIT",
-          "why": "The to-do projection places a Can wait decision in the NeedsYou section and Counts adds every NeedsYou row as counted, while docs/design/DESIGN_SYSTEM.md and docs/protocol/counts.md keep it listed-not-counted and left out of the count.",
-          "source": [
-            "server/internal/assistant/todo/projection/view.go:716",
-            "server/internal/assistant/todo/projection/view.go:717",
-            "server/internal/assistant/todo/projection/list.go:364",
-            "server/internal/assistant/todo/projection/list.go:365",
-            "docs/protocol/counts.md:190"
-          ],
-          "replace": {
-            "requests.r1.total_count": 1,
-            "surface_totals.main_tray": 1,
-            "surface_totals.section_header": 2,
-            "requests.r1.listed_not_counted": false,
-            "totals.listed_not_counted": 0
-          }
-        },
-        {
           "client": "apple",
           "decision": "U8-P1-4-APPLE-RAW-TREE",
           "why": "The Apple sidebar keeps the raw direction-tree count for Can wait decisions instead of the listed-not-counted rule.",
@@ -2263,23 +2186,6 @@
       "source": [
         "web/src/views/shell/navigation/Sidebar.tsx:607",
         "web/src/lib/direction-names.ts:141"
-      ],
-      "known_differences": [
-        {
-          "client": "web",
-          "decision": "U8-P2-2-SIDEBAR-HEADER-OVERFLOW",
-          "why": "The Web sidebar passes every direction id, including overflow-hidden ones, to visibleSectionCounts, so the section header counts overflow-hidden directions.",
-          "source": [
-            "web/src/views/shell/navigation/Sidebar.tsx:607",
-            "web/src/views/shell/navigation/Sidebar.tsx:608",
-            "web/src/lib/direction-names.ts:141",
-            "web/src/lib/direction-names.ts:148",
-            "web/src/lib/direction-names.ts:154"
-          ],
-          "replace": {
-            "surface_totals.section_header": 2
-          }
-        }
       ],
       "expected": {
         "converged": true,
@@ -2908,22 +2814,6 @@
         "apple/Persona/Views/Assistant/AssistantSidebarDirections.swift:428"
       ],
       "known_differences": [
-        {
-          "client": "web",
-          "decision": "U8-P2-1-WEB-SCOPE-AMBIGUITY",
-          "why": "Web mainDirectionCounts merges the main tray and sidebar tree counts, so both main-scope requests draw on the main tray.",
-          "source": [
-            "web/src/views/assistant/use-main-waiting.ts:113",
-            "web/src/views/assistant/use-main-waiting.ts:165",
-            "web/src/views/assistant/use-main-waiting.ts:166",
-            "web/src/views/shell/navigation/Sidebar.tsx:607",
-            "web/src/views/shell/navigation/Sidebar.tsx:610"
-          ],
-          "replace": {
-            "surface_totals.main_tray": 2,
-            "surface_totals.main_badge": 0
-          }
-        },
         {
           "client": "apple",
           "decision": "U8-P2-1-APPLE-SCOPE-AMBIGUITY",

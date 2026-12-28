@@ -263,8 +263,8 @@ func (s *Service) moduleSettingGet(key string) func(context.Context) (string, er
 	return func(ctx context.Context) (string, error) { return moduleValues(s, ctx).Get(ctx, key) }
 }
 
-func bindModuleSetting(service *Service, key string) ownSetting {
-	return ownSetting{Setting: settings.ManagerEntry(key, []string{"get", "set"}), get: service.moduleSettingGet(key),
+func bindModuleSetting(service *Service, ctx context.Context, key string) ownSetting {
+	return ownSetting{Setting: settings.EntryFor(service.moduleKernel(ctx), key, []string{"get", "set"}), cardTitle: settings.CardTitleFunc(service.moduleKernel(ctx), key), get: service.moduleSettingGet(key),
 		set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 			proposal, summary, err := moduleValues(service, ctx).Prepare(ctx, key, raw)
 			if err != nil {
@@ -364,6 +364,8 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 			}},
 		s.offByDefaultBoolSetting(settings.AgentBackgroundSearchKey, "assistant-settings_tool.change_agent_background_search", getSet,
 			func(v *Settings) **bool { return &v.AgentBackgroundSearch }),
+		s.offByDefaultBoolSetting(settings.AgentMemorySearchKey, "assistant-settings_tool.change_agent_memory_search", getSet,
+			func(v *Settings) **bool { return &v.AgentMemorySearch }),
 		s.offByDefaultBoolSetting(spacereview.SettingKey, "assistant-settings_tool.change_space_local_review", getSet,
 			func(v *Settings) **bool { return &v.SpaceLocalReview }),
 		s.promptSlimSetting(settings.PromptRuntimeSlimKey, "assistant-settings_tool.change_prompt_runtime_slim", getSet,
@@ -599,6 +601,7 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 				return fmt.Sprint(s.memoryDreamingOn(ctx, s.settings(ctx))), nil
 			},
 			set: s.setMemoryDreaming},
+		s.offByDefaultBoolSetting(settings.MemoryTurnDisplayKey, "assistant-settings_tool.change_memory_turn_display", getSet, func(v *Settings) **bool { return &v.MemoryTurnDisplay }),
 		{Setting: settings.ManagerEntry("assistant.close_ended_terminals", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.closeEndedTerminals(ctx)), nil },
 			set: s.setCloseEndedTerminals},
@@ -771,7 +774,10 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		s.trustSetting(),
 	}
 	for _, key := range settings.ModuleSettingKeys {
-		own = append(own, bindModuleSetting(s, key))
+		own = append(own, bindModuleSetting(s, ctx, key))
+	}
+	for _, key := range settings.RegisteredSettingKeys(s.moduleKernel(ctx)) {
+		own = append(own, bindModuleSetting(s, ctx, key))
 	}
 	own = append(own, ownSetting{Setting: settings.ManagerEntry(settings.RecordingDayAudioUploadKey, getSet), get: settings.RecordingDayAudioUploadGet(s.Store), set: settings.RecordingDayAudioUploadSet(s.Store, adaptSettingsChange, s.settingsChanged)}, ownSetting{Setting: settings.ManagerEntry(settings.MemoryDreamLeadersKey, getSet), get: settings.MemoryDreamLeadersGet(s.Store), set: settings.MemoryDreamLeadersSet(s.Store, adaptSettingsChange, s.settingsChanged)})
 	for _, key := range settings.MeetingCompanionSettingKeys() {
@@ -867,13 +873,13 @@ func (s *Service) labsOwnSettings() []ownSetting {
 	return settings.BindAllLabsAndExtra(settings.NewLabCatalog(s.settingsLastGood, s.savedSettings, s.autoApproveReversibleSettings, s.prepareLabsChange, errAssistantSettingsUnread),
 		func(v *Settings) *assistantwire.UILabs { return &v.UILabs },
 		func(k string, v *Settings) **bool {
-			return map[string]**bool{"timeline_highlights": &v.TimelineHighlights, "agents_highlights": &v.AgentsHighlights, "intelligent_ui_v1": &v.IntelligentUIV1, "visual_answers_lane2b": &v.VisualAnswersLane2B, "workspace_checkpoint_rewind": &v.WorkspaceCheckpointRewind, "collaboration_roles": &v.CollaborationRoles, "worktree_build_cache": &v.WorktreeBuildCache, "readable_work_rows": &v.ReadableWorkRows, "covered_by_task": &v.CoveredByTask, "health_strength_atlas": &v.HealthStrengthAtlas, "auto_approve_reversible_settings": &v.AutoApproveReversibleSettings, "timezone_picked": &v.TimezonePicked, "next_suggestions": &v.NextSuggestions, "work_guide": &v.WorkGuide, "restart_auto_resume": &v.RestartAutoResume, "approval_inline_preview": &v.ApprovalInlinePreview, "agent_auto_naming": &v.AgentAutoNaming, "inbox_triage_enabled": &v.InboxTriageEnabled, "inbox_translate_enabled": &v.InboxTranslateEnabled, "schedules_paused": &v.SchedulesPaused, "rule_suggestions_enabled": &v.RuleSuggestionsEnabled, "supervision_digest_enabled": &v.SupervisionDigestEnabled, "supervision_direction_denoise": &v.SupervisionDirectionDenoise}[k]
+			return map[string]**bool{"timeline_highlights": &v.TimelineHighlights, "agents_highlights": &v.AgentsHighlights, "intelligent_ui_v1": &v.IntelligentUIV1, "visual_answers_lane2b": &v.VisualAnswersLane2B, "workspace_checkpoint_rewind": &v.WorkspaceCheckpointRewind, "collaboration_roles": &v.CollaborationRoles, "worktree_build_cache": &v.WorktreeBuildCache, "readable_work_rows": &v.ReadableWorkRows, "covered_by_task": &v.CoveredByTask, "health_strength_atlas": &v.HealthStrengthAtlas, "auto_approve_reversible_settings": &v.AutoApproveReversibleSettings, "timezone_picked": &v.TimezonePicked, "next_suggestions": &v.NextSuggestions, "work_guide": &v.WorkGuide, "restart_auto_resume": &v.RestartAutoResume, "keep_open_pr_sessions": &v.KeepOpenPRSessions, "approval_inline_preview": &v.ApprovalInlinePreview, "agent_auto_naming": &v.AgentAutoNaming, "inbox_triage_enabled": &v.InboxTriageEnabled, "inbox_translate_enabled": &v.InboxTranslateEnabled, "schedules_paused": &v.SchedulesPaused, "rule_suggestions_enabled": &v.RuleSuggestionsEnabled, "supervision_digest_enabled": &v.SupervisionDigestEnabled, "supervision_direction_denoise": &v.SupervisionDirectionDenoise}[k]
 		},
 		func(k string, v *Settings) *string {
 			return map[string]*string{"visual_answers_density": &v.VisualAnswersDensity, "feature_channel": &v.FeatureChannel, "timezone": &v.Timezone}[k]
 		},
 		func(k string, v *Settings) **int {
-			return map[string]**int{"idle_close_hours": &v.IdleCloseHours, "archive_closed_days": &v.ArchiveClosedDays, "stale_todo_unstarted_after_minutes": &v.StaleTodoUnstartedAfterMinutes, "approval_inline_preview_max_chars": &v.ApprovalInlinePreviewMaxChars}[k]
+			return map[string]**int{"idle_close_hours": &v.IdleCloseHours, "archive_closed_days": &v.ArchiveClosedDays, "archive_merged_pr_hours": &v.ArchiveMergedPRHours, "stale_todo_unstarted_after_minutes": &v.StaleTodoUnstartedAfterMinutes, "approval_inline_preview_max_chars": &v.ApprovalInlinePreviewMaxChars}[k]
 		},
 		s.Store, func() *workflowbudget.Controller { return budgetCtrl(s) }, adaptSettingsChange,
 		func(spec assistantwire.Setting, title func(i18n.Lang) string, value func(Settings) string, get func(context.Context) (string, error), set func(context.Context, json.RawMessage) (*ownChange, error)) ownSetting {
@@ -1031,20 +1037,13 @@ func (s *Service) guardBatchWrite(values map[string]any, write func() error) err
 	return nil
 }
 
-func missingManagedSettingErr(key string) error {
-	if key == settings.UIPlacementsUsageKey {
-		return uiplacementshttp.ErrUnavailable
-	}
-	return settings.MissingManagedSettingError(key, uiplacementshttp.ErrUnavailable, errNoDirection)
-}
-
 func (s *Service) prepareManagedSettingForBatch(ctx context.Context, action, key string, value json.RawMessage, l i18n.Lang) (settings.PreparedSetting, error) {
 	o, found, err := s.lookupManagedOwnSetting(ctx, key)
 	if err != nil {
 		return settings.PreparedSetting{}, err
 	}
 	if !found {
-		if err := missingManagedSettingErr(key); err != nil {
+		if err := settings.MissingManagedSettingError(s.moduleKernel(ctx), key, uiplacementshttp.ErrUnavailable, errNoDirection); err != nil {
 			return settings.PreparedSetting{}, err
 		}
 		return settings.PreparedSetting{}, errors.New("not a managed built-in setting; use a single persona_settings call")
@@ -1146,7 +1145,7 @@ func (s *Service) managedSettingTool(ctx context.Context, call ToolCall, a perso
 	if execution != nil {
 		return fail(fmt.Errorf("%s is no longer a managed built-in setting", a.Key))
 	}
-	if err := missingManagedSettingErr(a.Key); err != nil {
+	if err := settings.MissingManagedSettingError(s.moduleKernel(ctx), a.Key, uiplacementshttp.ErrUnavailable, errNoDirection); err != nil {
 		return proto.TextResult(err.Error(), true), true
 	}
 	return proto.ToolResult{}, false
@@ -1157,11 +1156,11 @@ var settingCardWait = 15 * time.Minute
 
 // prepareOwnSettingAction runs a setter's validation without publishing a card or writing anything.
 func (s *Service) prepareOwnSettingAction(ctx context.Context, o ownSetting, action string, value json.RawMessage) (*ownChange, error) {
-	switch {
+	switch v := approvalops.ExecutionJSON(value); {
 	case action == "set" && o.set != nil:
-		return o.set(ctx, value)
+		return o.set(ctx, v)
 	case o.change != nil && slices.Contains(o.Actions, action):
-		return o.change(ctx, action, value)
+		return o.change(ctx, action, v)
 	default:
 		return nil, fmt.Errorf("%s does not take %q (it takes %s)", o.Key, action, strings.Join(o.Actions, ", "))
 	}
@@ -2257,7 +2256,7 @@ func (s *Service) setAgentCardsToOwner(ctx context.Context, v json.RawMessage) (
 // The older switch is kept in step (scope == off) for older readers and downgrades.
 func (s *Service) setAgentCardSupervision(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	var scope string
-	if err := json.Unmarshal(v, &scope); err != nil || !slices.Contains(agentCardSupervisionScopes, scope) {
+	if err := json.Unmarshal(v, &scope); err != nil || !slices.Contains(cardpolicy.SupervisionScopes(), scope) {
 		return nil, errors.New("value must be off, main_only, supervised or all")
 	}
 	before := s.agentCardSupervision(ctx)

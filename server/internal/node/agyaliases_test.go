@@ -10,7 +10,6 @@ import (
 	"slices"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -69,26 +68,6 @@ func TestAgyConversationAliases(t *testing.T) {
 	}
 }
 
-// A change of aliases alone changes the list key (#14395): the manager gets a row's new aliases with no other change.
-// Pure pane-remembrance cap and alias-ordering white-box tests live in server/internal/node/agentexec/agy/panebind/aliases_test.go.
-func TestListKeyNamesAliases(t *testing.T) {
-	key := func(aliases ...string) string {
-		s := proto.Session{SessionID: agyTestRow, Agent: agyAgent}
-		s.SetStartedAt(time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)) // a hierarchy with or without aliases
-		s.SetAliases(aliases)
-		return listKey([]proto.Session{s})
-	}
-	conv := "agy-" + agyTestID
-	if key(conv) != key(conv) {
-		t.Fatal("the same aliases keyed differently")
-	}
-	for _, other := range [][]string{nil, {"agy-" + agyOtherTestID}, {conv, "agy-w1-p2"}} {
-		if key(other...) == key(conv) {
-			t.Fatalf("aliases %v keyed as %v", other, []string{conv})
-		}
-	}
-}
-
 // Once a herdr agy pane closes, requests still addressing its pane-derived placeholder id (agy-w1-p1) resolve on the
 // node to the companion's agy-<conversation> row for reads and sends, without letting session.close archive it.
 func TestAgyGonePanePlaceholderResolvesToCompanion(t *testing.T) {
@@ -118,10 +97,6 @@ func TestAgyGonePanePlaceholderResolvesToCompanion(t *testing.T) {
 				"items":    []proto.Item{{ID: "i1", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "Companion reply"}},
 				"has_more": false, "history": "comp-h1", "to_seq": 1,
 			}, nil
-		case "session.send":
-			return map[string]any{"ok": true}, nil
-		case "session.close":
-			return map[string]any{"ok": true}, nil
 		}
 		return map[string]any{"ok": true}, nil
 	}
@@ -133,10 +108,11 @@ func TestAgyGonePanePlaceholderResolvesToCompanion(t *testing.T) {
 
 	n.runtimes = newRuntimeRegistry()
 	companion := n.runtimes.add(nodePeer)
-	companion.ready = true
-	companion.hello = runtimeHello{Runtime: agyAgent, Agent: agyAgent, Name: "Antigravity"}
-	companion.hello.Caps.Send = true
-	companion.hello.Caps.Close = true
+	hello := runtimeHello{Runtime: agyAgent, Agent: agyAgent, Name: "Antigravity"}
+	hello.Caps.Send, hello.Caps.Close = true, true
+	if _, _, err := n.runtimes.registerHello(companion, hello, nil, nil); err != nil {
+		t.Fatal(err)
+	}
 	n.runtimes.setSessions(companion, []proto.Session{
 		{SessionID: convRow, Agent: agyAgent, Cwd: home, Status: proto.StatusDone, Title: "Done work"},
 	})

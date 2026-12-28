@@ -255,6 +255,11 @@ func CandidatePreflight(ctx context.Context, r *update.Published, bin string, d 
 	// A floor-only web-dev resolve preview has no built feed or declaration yet: database/contract
 	// verdicts wait for the compiled binary's export; this preview evaluates clients only.
 	if activeHub != nil && !update.DevelopmentResolveFloorPreview(r) {
+		// Only the live Hub has the real pool budget. Leave the mandatory checks
+		// the full deadline and let them release any temporary Manager connection.
+		if d.ActiveHub != nil && d.Logf != nil {
+			defer warnPoolCapacity(ctx, d.Config, d.ActiveHub.CheckPoolCapacity, logf)
+		}
 		databases, err := InspectHubDatabases(ctx, d.Config, activeHub, policy)
 		if err != nil {
 			logf("update: cannot select active databases: %v", err)
@@ -324,7 +329,7 @@ func CandidatePreflight(ctx context.Context, r *update.Published, bin string, d 
 
 func stageHubPreflight(ctx context.Context, r *update.Published, dir string, d preflightDeps) (string, error) {
 	self, err := d.Self()
-	return StageCandidate(ctx, d.Client, r, err == nil && IsProgram(self, "persona-hub"), dir, updateDownloadLimit,
+	return StageCandidate(ctx, d.Client, r, err == nil && IsProgram(self, "persona-hub"), dir, UpdateDownloadLimit,
 		func() (string, error) { return d.InstallSource(r.Manifest) },
 		func(stage Stage) { d.SetCheckStage(ctx, stage, r.Manifest.Version) }, d.Logf)
 }
@@ -501,8 +506,8 @@ func IsProgram(p, name string) bool {
 	return strings.TrimSuffix(filepath.Base(p), filepath.Ext(p)) == name
 }
 
-// updateDownloadLimit is the candidate staging download bound (mirrors the root constant).
-const updateDownloadLimit = 10 * time.Minute
+// UpdateDownloadLimit bounds each download of a release.
+const UpdateDownloadLimit = 10 * time.Minute
 
 // Exported aliases to the unexported port/inventory shapes.
 type (

@@ -171,10 +171,12 @@ extension AppModel {
     /// No roster or no installed current assistant keeps the old Persona header.
     var showsAssistantHeader: Bool { managerRoster != nil && currentAssistant != nil }
 
-    /// Whether that header opens the assistant list. One installed assistant is a static title; a second installed one
-    /// reveals the switcher. Adding another stays in Settings › Assistants. Behavior gates (filtering, badges, extra
-    /// requests, and manager request parameters) also remain controlled by `ManagerRoster.isMulti`.
-    var showsAssistantSwitcher: Bool { showsAssistantHeader && managerRoster?.isMulti == true }
+    /// Whether that header opens the assistant list. On a single hub, one installed assistant stays a static title and a
+    /// second installed one reveals the switcher (adding another stays in Settings › Assistants). With several hubs, the
+    /// switcher always opens so the user can jump straight to any hub's assistants in one step. Behavior gates
+    /// (filtering, badges on a single hub, extra requests, manager request parameters, and default-chip marking) remain
+    /// controlled by `ManagerRoster.isMulti`.
+    var showsAssistantSwitcher: Bool { showsAssistantHeader && (managerRoster?.isMulti == true || isMultiHub) }
 
     /// `assistantManagerID` for group's Persona page.
     func assistantPick(in group: String) -> String? {
@@ -225,6 +227,27 @@ extension AppModel {
     var assistantShown: AssistantLists.Shown? {
         guard let roster = managerRoster, roster.isMulti else { return nil }
         return AssistantLists.Shown(roster: roster, manager: roster.owner(assistantManagerID))
+    }
+
+    /// The manager whose lists and trays `key` (nil: the Persona page's current assistant) shows; nil with one manager.
+    /// Another assistant's conversation opened from a notification, link or inbox keeps its own manager; spaces keep
+    /// the default manager.
+    func assistantShown(for key: SessionKey?, itemManager: String? = nil) -> AssistantLists.Shown? {
+        let group = key?.group ?? hub?.group ?? ""
+        guard let roster = managerRosters[group], roster.isMulti else { return nil }
+        if let key {
+            if let s = session(key) {
+                if s.inSpace {
+                    return AssistantLists.Shown(roster: roster, manager: roster.defaultID)
+                }
+                if s.assistant {
+                    return AssistantLists.Shown(roster: roster, manager: roster.owner(s.manager))
+                }
+            } else if let opened = itemManager.flatMap({ $0.isEmpty ? nil : $0 }) ?? assistantItemManagers[key] ?? itemManager {
+                return AssistantLists.Shown(roster: roster, manager: roster.owner(opened))
+            }
+        }
+        return AssistantLists.Shown(roster: roster, manager: roster.owner(assistantPick(in: group)))
     }
 
     /// Manager `id` is the current assistant from now on, on this device (nil: the hub's default again, whichever that
@@ -408,6 +431,55 @@ nonisolated enum AssistantPickStore {
             UserDefaults.standard.removeObject(forKey: key)
         } else {
             UserDefaults.standard.set(picks, forKey: key)
+        }
+    }
+}
+
+/// Each hub group's assistant roster as last read, persisted the moment `managerRosters` changes rather than waiting for
+/// the minute-throttled full snapshot (#42652). A launch killed right after the first connection still resolves the picked
+/// assistant and its assistant-scoped caches offline. One file holds every group, so a hub is isolated by its group key;
+/// the write is synchronous for the same reason as `AssistantPickStore` (a test reads it back at once).
+nonisolated enum ManagerRosterStore {
+    private static let key = "assistant.managers"
+    /// The file's name in a test's state folder, one `StateCache` keeps as it is.
+    private static let fileName = "assistant-roster"
+
+    struct Record: Codable, Equatable, Sendable {
+        var managers: [HubManager]
+        var defaultID: String?
+    }
+
+    private static func file(_ folder: URL) -> URL { folder.appending(path: fileName + ".json") }
+
+    static func load(folder: URL?) -> [String: Record] {
+        if let folder {
+            return StateCache.load(fileName, as: [String: Record].self, in: folder) ?? [:]
+        }
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let records = try? JSON.decoder.decode([String: Record].self, from: data) else { return [:] }
+        return records
+    }
+
+    static func save(_ rosters: [String: ManagerRoster], folder: URL?) {
+        let records = rosters.mapValues { Record(managers: $0.managers, defaultID: $0.defaultID) }
+        let data = try? CacheWrites.encoder.encode(records)
+        if let folder {
+            guard let data else { return }
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try? data.write(to: file(folder), options: .atomic)
+        } else if let data {
+            UserDefaults.standard.set(data, forKey: key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    /// Drops every group's roster (Disconnect and Forget Hub): no old hub's assistant list may return at the next launch.
+    static func removeAll(folder: URL?) {
+        if let folder {
+            try? FileManager.default.removeItem(at: file(folder))
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
         }
     }
 }

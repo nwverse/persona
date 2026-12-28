@@ -459,6 +459,16 @@ def ui_placements():
         yield "UIPlacementLayout", f"{case['name']}.input.layout", case["input"]["layout"]
         yield "UIPlacementPatch", f"{case['name']}.input.patch", case["input"]["patch"]
         yield "UIPlacementRejection", f"{case['name']}.expected.already_adopted_rejection", case["expected"]["already_adopted_rejection"]
+    for case in cases("ui-placements/templates.json"):
+        yield "UIPlacementPatch", f"{case['name']}.input.patch", case["input"]["patch"]
+        yield "UIPlacementTemplateState", f"{case['name']}.expected.web_template", case["expected"]["web_template"]
+        yield "UIPlacementRejection", f"{case['name']}.expected.rejection", case["expected"]["rejection"]
+
+
+def ui_placement_recovery():
+    for case in cases("ui-placements/recovery.json"):
+        yield "UIPlacementSwapCustom", f"{case['name']}.input", case["input"]
+        yield "UIPlacementCustomRecovery", f"{case['name']}.expected", case["expected"]
 
 
 def ui_placement_usage():
@@ -469,6 +479,13 @@ def ui_placement_usage():
             ("batch", "UIPlacementUsageBatch"),
         ):
             yield definition, f"{c['name']}.input.{key}", c["input"][key]
+
+
+def project_groups():
+    for where, case in domain_cases("project-groups"):
+        yield "ProjectGroupsRequest", f"{where}.input", case["input"]
+        if "expected" in case:
+            yield "ProjectGroupsResult", f"{where}.expected", case["expected"]
 
 
 SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
@@ -490,6 +507,7 @@ SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
            "memory-quality.schema.json": memory_quality_values,
            "model-inheritance.schema.json": model_inheritance,
            "model-switch-all.schema.json": model_switch_all,
+           "project-groups.schema.json": project_groups,
            "recents.schema.json": recent_setups, "session-clear-support.schema.json": session_clear_support,
            "speech-setup.schema.json": speech_setups,
            "urgent-call.schema.json": urgent_call_values,
@@ -501,6 +519,7 @@ SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
            "todo-external-run.schema.json": todo_external_runs,
            "todo-view.schema.json": todo_views, "todo-wait.schema.json": todo_waits,
            "ui-placements.schema.json": ui_placements,
+           "ui-placement-recovery.schema.json": ui_placement_recovery,
            "ui-placement-usage.schema.json": ui_placement_usage,
            "voice-lint.schema.json": voice_lint_values,
            "weekly-review.schema.json": weekly_reviews}

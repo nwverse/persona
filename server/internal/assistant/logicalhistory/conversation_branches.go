@@ -34,6 +34,7 @@ import (
 const (
 	nodeBranchPrefix        = "node:"
 	pendingEditGroupTTL     = 5 * time.Minute
+	pendingEditGroupMax     = 1024
 	branchSnapshotPageLimit = 2000
 	branchSnapshotMaxPages  = 4
 	logicalSnapshotLimit    = 500 // the most a page of a logical conversation has (histguard.LogicalPageLimit)
@@ -171,15 +172,35 @@ func (c *Component) NoteSendEditGroup(machine string, raw json.RawMessage) {
 	if json.Unmarshal(raw, &p) != nil || p.SessionID == "" || p.EditGroupID == "" {
 		return
 	}
+	now := time.Now().UTC()
+	key := [2]string{machine, string(p.SessionID)}
 	b := &c.branches
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.pendingEdit == nil {
 		b.pendingEdit = map[[2]string]pendingEditGroup{}
 	}
-	b.pendingEdit[[2]string{machine, string(p.SessionID)}] = pendingEditGroup{
+	for k, entry := range b.pendingEdit {
+		if now.Sub(entry.at) > pendingEditGroupTTL {
+			delete(b.pendingEdit, k)
+		}
+	}
+	if _, exists := b.pendingEdit[key]; !exists && len(b.pendingEdit) >= pendingEditGroupMax {
+		var oldestKey [2]string
+		var oldestAt time.Time
+		first := true
+		for k, entry := range b.pendingEdit {
+			if first || entry.at.Before(oldestAt) || (entry.at.Equal(oldestAt) && (k[0] < oldestKey[0] || k[0] == oldestKey[0] && k[1] < oldestKey[1])) {
+				oldestKey, oldestAt, first = k, entry.at, false
+			}
+		}
+		if !first {
+			delete(b.pendingEdit, oldestKey)
+		}
+	}
+	b.pendingEdit[key] = pendingEditGroup{
 		groupID: p.EditGroupID,
-		at:      time.Now().UTC(),
+		at:      now,
 	}
 }
 
@@ -586,9 +607,12 @@ func readCutReport(out json.RawMessage, conv *db.LogicalConversation) (r cutRepo
 
 // editObject is the JSON object raw as edit leaves it.
 func editObject(raw json.RawMessage, edit func(doc map[string]json.RawMessage)) (json.RawMessage, error) {
-	doc := map[string]json.RawMessage{}
+	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, err
+	}
+	if doc == nil {
+		return nil, errors.New("expected JSON object")
 	}
 	edit(doc)
 	return json.Marshal(doc)
@@ -599,7 +623,7 @@ func editObject(raw json.RawMessage, edit func(doc map[string]json.RawMessage)) 
 // queue. It also says whether what goes is told again (SettleRewinds). An answer to any other method is left as it is.
 func (s *Component) PublicRewindPreview(ctx context.Context, method, machine, session string, active logwire.Segment, raw json.RawMessage) json.RawMessage {
 	var doc map[string]json.RawMessage
-	if method != assistantwire.DeviceSessionRewindPreview || json.Unmarshal(raw, &doc) != nil {
+	if method != assistantwire.DeviceSessionRewindPreview || json.Unmarshal(raw, &doc) != nil || doc == nil {
 		return raw
 	}
 	var preview assistantwire.RewindPreview
@@ -669,7 +693,7 @@ func (c *Component) dispatchSessionRewind(ctx context.Context, machine string, c
 func attachBranchReplyFields(raw json.RawMessage, branchID proto.BranchID, groupID proto.BranchGroupID) json.RawMessage {
 	doc := map[string]json.RawMessage{}
 	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &doc); err != nil {
+		if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
 			return raw
 		}
 	}
@@ -743,23 +767,42 @@ func (c *Component) readBack(ctx context.Context, machine, sid string, logicalCo
 		if enough(combined, page.Partial) || !hasMore {
 			return combined, history, !hasMore
 		}
-		if len(page.Items) == 0 {
-			break
-		}
-		firstSeq := page.Items[0].Seq
-		if page.FromSeq != nil && *page.FromSeq > 0 {
-			firstSeq = *page.FromSeq
-		}
-		if firstSeq <= 1 {
+		nextBefore, reachedStart, ok := nextBackwardBeforeSeq(page)
+		if reachedStart {
 			return combined, history, true
 		}
-		if beforeSeq != nil && firstSeq >= *beforeSeq {
+		if !ok || (beforeSeq != nil && nextBefore >= *beforeSeq) {
 			break
 		}
-		nextBefore := firstSeq
 		beforeSeq = &nextBefore
 	}
 	return combined, history, false
+}
+
+// nextBackwardBeforeSeq derives the next exclusive before_seq cursor from a backward page.
+// Page.FromSeq is an exclusive lower bound covering (FromSeq, ToSeq], so the next unread line
+// is *Page.FromSeq and the next exclusive upper bound is *Page.FromSeq + 1.
+func nextBackwardBeforeSeq(page durablehistory.Page) (next int, reachedStart bool, ok bool) {
+	if page.FromSeq != nil {
+		if *page.FromSeq <= 0 {
+			return 0, true, true
+		}
+		next = *page.FromSeq + 1
+		if len(page.Items) > 0 && page.Items[0].Seq > 0 && page.Items[0].Seq < next {
+			next = page.Items[0].Seq
+		}
+		if next <= 1 {
+			return 0, true, true
+		}
+		return next, false, true
+	}
+	if len(page.Items) == 0 {
+		return 0, false, false
+	}
+	if page.Items[0].Seq <= 1 {
+		return 0, true, true
+	}
+	return page.Items[0].Seq, false, true
 }
 
 func isRewindSnapshotUserItem(it proto.Item) bool {
@@ -861,7 +904,7 @@ func (c *Component) OverlayBranches(ctx context.Context, machine string, reqRaw,
 		return respRaw
 	}
 	var doc map[string]json.RawMessage
-	if json.Unmarshal(respRaw, &doc) != nil {
+	if json.Unmarshal(respRaw, &doc) != nil || doc == nil {
 		return respRaw
 	}
 	var history string
@@ -889,15 +932,35 @@ func (c *Component) OverlayBranches(ctx context.Context, machine string, reqRaw,
 			return respRaw
 		}
 	}
-	var moreAfter bool
+	var hasMore, moreAfter bool
+	var fromSeq, clearFloorSeq int
+	if rawMore, ok := doc["has_more"]; ok {
+		_ = json.Unmarshal(rawMore, &hasMore)
+	}
 	if rawMore, ok := doc["more_after"]; ok {
 		_ = json.Unmarshal(rawMore, &moreAfter)
 	}
+	if rawFrom, ok := doc["from_seq"]; ok {
+		_ = json.Unmarshal(rawFrom, &fromSeq)
+	}
+	if rawFloor, ok := doc["clear_floor_seq"]; ok {
+		_ = json.Unmarshal(rawFloor, &clearFloorSeq)
+	}
+	originFloor := 0
+	if !hp.IncludeBeforeClear && clearFloorSeq > 0 {
+		originFloor = clearFloorSeq
+	}
 	isLatestPage := (hp.Before == nil || *hp.Before <= 0) && hp.Through == nil && !moreAfter
+	startsAtOrigin := !hasMore &&
+		(hp.After == nil || *hp.After <= originFloor) &&
+		(hp.From == nil || *hp.From <= originFloor+1) &&
+		fromSeq <= originFloor
 
 	// Auto-bind unbound committed Hub branches when their replacement user item is now active.
 	if isLatestPage && len(hubBranches) > 0 {
 		preferredGroup := c.peekEditGroup(machine, hp.SessionID)
+		groupReplaced := branchGroupReplacedLines(hubBranches)
+		nodeReplaced := visibleNodeBranchLines(nodePoints, logicalSegID)
 		bindOrder := make([]int, 0, len(hubBranches))
 		for i, b := range hubBranches {
 			if b.ItemCount > 0 && b.SupersededByItemID == "" && b.GroupID == preferredGroup {
@@ -916,7 +979,10 @@ func (c *Component) OverlayBranches(ctx context.Context, machine string, reqRaw,
 				hubBranches[idx].SupersededByItemID = existing
 				continue
 			}
-			if repl := findReplacementUserItem(items, b.AnchorItemID, b.ReplacedItemID); repl != "" {
+			if b.AnchorItemID == "" && !startsAtOrigin {
+				continue
+			}
+			if repl := findReplacementUserItem(items, b.AnchorItemID, b.ReplacedItemID); repl != "" && !isSuppressedBranchReplacement(b.GroupID, repl, groupReplaced, nodeReplaced) {
 				if _, bindErr := c.bindBranchReplacement(ctx, machine, hp.SessionID, b.GroupID, repl); bindErr == nil {
 					hubBranches[idx].SupersededByItemID = repl
 					boundGroups[b.GroupID] = repl
@@ -950,7 +1016,7 @@ func (c *Component) OverlayBranches(ctx context.Context, machine string, reqRaw,
 			}
 			continue
 		}
-		if isLatestPage && anchorMatchesActiveTail(items, latest.AnchorItemID) {
+		if isLatestPage && (latest.AnchorItemID != "" || startsAtOrigin) && anchorMatchesActiveTail(items, latest.AnchorItemID) {
 			for _, e := range entries {
 				if e.branch.SupersededByItemID != "" {
 					continue
@@ -1181,6 +1247,67 @@ func mergeConversationBranchGroups(
 		out = append(out, mergedBranchGroup{groupID: gid, entries: entries})
 	}
 	return out
+}
+
+func branchGroupReplacedLines(branches []db.ConversationBranch) map[proto.BranchGroupID]map[string]bool {
+	out := map[proto.BranchGroupID]map[string]bool{}
+	for _, b := range branches {
+		line := itemLineKey(b.ReplacedItemID)
+		if b.GroupID == "" || line == "" {
+			continue
+		}
+		if out[b.GroupID] == nil {
+			out[b.GroupID] = map[string]bool{}
+		}
+		out[b.GroupID][line] = true
+	}
+	return out
+}
+
+func visibleNodeBranchLines(nodePoints []proto.BranchPoint, logicalSegID string) map[string]bool {
+	var out map[string]bool
+	add := func(line string) {
+		if line == "" {
+			return
+		}
+		if out == nil {
+			out = map[string]bool{}
+		}
+		out[line] = true
+	}
+	for _, bp := range nodePoints {
+		if !isVisibleNodeBranch(bp) {
+			continue
+		}
+		if bp.ReplacedItemID != "" {
+			id := bp.ReplacedItemID
+			if logicalSegID != "" {
+				id = proto.ItemID(publicBranchID(logicalSegID, string(id)))
+			}
+			add(itemLineKey(id))
+		}
+		if bp.RootUUID != "" {
+			root := string(bp.RootUUID)
+			if logicalSegID != "" {
+				root = publicBranchID(logicalSegID, root)
+			}
+			add(itemLineKey(proto.ItemID(root)))
+		}
+	}
+	return out
+}
+
+func isSuppressedBranchReplacement(
+	groupID proto.BranchGroupID,
+	repl proto.ItemID,
+	groupReplaced map[proto.BranchGroupID]map[string]bool,
+	nodeReplaced map[string]bool,
+) bool {
+	line := itemLineKey(repl)
+	if line == "" {
+		return false
+	}
+	return groupReplaced[groupID][line] || nodeReplaced[line]
 }
 
 // isVisibleNodeBranch requires a recorded rewind. Inferred siblings also arise when a
@@ -1515,6 +1642,9 @@ func (c *Component) branchFeedItems(ctx context.Context, conversation string, id
 		items = c.host.CachedFeed(conversation, ids)
 		slices.SortFunc(items, func(a, b assistantwire.FeedItem) int { return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.ID, b.ID)) })
 	}
+	items = slices.DeleteFunc(items, func(it assistantwire.FeedItem) bool {
+		return feedwindow.IsCodexRouteFeed(it.ID, it.Kind, it.Ref, it.Body)
+	})
 	c.host.PresentFeed(ctx, items)
 	if items == nil {
 		return []assistantwire.FeedItem{}
@@ -1645,9 +1775,9 @@ func (c *Component) overlayNestedBranchGroups(items []proto.Item, all []db.Conve
 	}
 }
 
-func (c *Component) readActiveItemsForBranchMeta(ctx context.Context, machine, sid string, logicalConv *db.LogicalConversation, wantUUIDs map[proto.LineUUID]bool, logicalSegID string) []proto.Item {
+func (c *Component) readActiveItemsForBranchMeta(ctx context.Context, machine, sid string, logicalConv *db.LogicalConversation, wantUUIDs map[proto.LineUUID]bool, logicalSegID string) ([]proto.Item, bool) {
 	if len(wantUUIDs) == 0 {
-		return nil
+		return nil, false
 	}
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -1663,13 +1793,13 @@ func (c *Component) readActiveItemsForBranchMeta(ctx context.Context, machine, s
 			BeforeSeq:  beforeSeq,
 		})
 		if err != nil {
-			return combined
+			return combined, false
 		}
 		var pageData json.RawMessage
 		if logicalConv != nil {
 			st, ok := c.host.Store().(ports.LogicalConversationStore)
 			if !ok {
-				return combined
+				return combined, false
 			}
 			pageData, err = c.Call(snapCtx, st, logicalConv, assistantwire.DeviceSessionItems, rawParams)
 		} else if d := c.host.PhysicalDevices(); d != nil {
@@ -1677,17 +1807,21 @@ func (c *Component) readActiveItemsForBranchMeta(ctx context.Context, machine, s
 		} else if c.host.Hub() != nil {
 			pageData, err = c.host.Hub().DeviceCall(snapCtx, assistantwire.DeviceCall{Device: machine, Method: assistantwire.DeviceSessionItems, Params: rawParams})
 		} else {
-			return combined
+			return combined, false
 		}
 		if err != nil {
-			return combined
+			return combined, false
 		}
 		var page durablehistory.Page
 		if json.Unmarshal(pageData, &page) != nil {
-			return combined
+			return combined, false
 		}
 		if len(page.Items) > 0 {
 			combined = append(slices.Clone(page.Items), combined...)
+		}
+		hasMore := page.HasMore != nil && *page.HasMore
+		if !hasMore {
+			return combined, true
 		}
 		allFound := true
 		for u := range wantUUIDs {
@@ -1697,22 +1831,18 @@ func (c *Component) readActiveItemsForBranchMeta(ctx context.Context, machine, s
 			}
 		}
 		if allFound {
-			return combined
+			return combined, false
 		}
-		hasMore := page.HasMore != nil && *page.HasMore
-		if !hasMore || len(page.Items) == 0 {
+		nextBefore, reachedStart, ok := nextBackwardBeforeSeq(page)
+		if reachedStart {
+			return combined, true
+		}
+		if !ok || (beforeSeq > 0 && nextBefore >= beforeSeq) {
 			break
 		}
-		firstSeq := page.Items[0].Seq
-		if page.FromSeq != nil && *page.FromSeq > 0 {
-			firstSeq = *page.FromSeq
-		}
-		if firstSeq <= 1 || (beforeSeq > 0 && firstSeq >= beforeSeq) {
-			break
-		}
-		beforeSeq = firstSeq
+		beforeSeq = nextBefore
 	}
-	return combined
+	return combined, false
 }
 
 // nodeSubtree is a branch as the node reads it from the transcript, by the ids the conversation shows. segment is the logical segment
@@ -1892,11 +2022,18 @@ func (c *Component) readBranchGroupsForPayload(ctx context.Context, mid, sid str
 			logical, _ = c.host.LogicalConversation(ctx, st, mid, sid)
 		}
 	}
-	activeItems := c.readActiveItemsForBranchMeta(ctx, mid, sid, logical, wantUUIDs, segID)
+	activeItems, activeWhole := c.readActiveItemsForBranchMeta(ctx, mid, sid, logical, wantUUIDs, segID)
+	groupReplaced := branchGroupReplacedLines(hubBranches)
+	nodeReplaced := visibleNodeBranchLines(nodePoints, segID)
 	for i := range hubBranches {
 		b := &hubBranches[i]
 		if b.ItemCount > 0 && b.SupersededByItemID == "" {
-			b.SupersededByItemID = findReplacementUserItem(activeItems, b.AnchorItemID, b.ReplacedItemID)
+			if b.AnchorItemID == "" && !activeWhole {
+				continue
+			}
+			if repl := findReplacementUserItem(activeItems, b.AnchorItemID, b.ReplacedItemID); repl != "" && !isSuppressedBranchReplacement(b.GroupID, repl, groupReplaced, nodeReplaced) {
+				b.SupersededByItemID = repl
+			}
 		}
 	}
 	return mergeConversationBranchGroups(mid, sid, activeItems, hubBranches, nodePoints, segID)

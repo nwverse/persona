@@ -139,20 +139,43 @@ export class HubSwitcher {
     if (!d.confirm()) return { ok: false, cancelled: true };
     d.active(true);
     let replaced = false;
+    let persisted = false;
+    let next: HubConnection | undefined;
     try {
-      const next = await d.resolve(target.hub);
+      next = await d.resolve(target.hub);
       if (!d.available()) return { ok: false, error: d.error("unavailable") };
       // Rebase the sanitized fragment when a saved route picks a member rather than its primary address.
       const initialURL = target.initialURL ? next.hub.url.href + new URL(target.initialURL).hash : undefined;
       replaced = true;
       await d.open(next, initialURL);
+      if (!d.available()) {
+        if (d.rollback) {
+          try { d.rollback(); } catch { /* Best-effort teardown while unavailable. */ }
+        }
+        return { ok: false, error: d.error("unavailable") };
+      }
       await d.persist(next, previous);
+      persisted = true;
+      if (!d.available()) {
+        await d.persist(previous, next).catch(() => {});
+        if (d.rollback) {
+          try { d.rollback(); } catch { /* Best-effort teardown while unavailable. */ }
+        }
+        return { ok: false, error: d.error("unavailable") };
+      }
       d.commit?.();
       return { ok: true };
     } catch {
+      if (persisted && next) await d.persist(previous, next).catch(() => {});
       let restored = !replaced;
-      if (replaced && d.rollback) { d.rollback(); restored = true; }
-      else if (replaced) {
+      if (replaced && d.rollback) {
+        try {
+          d.rollback();
+          restored = true;
+        } catch {
+          await d.recovery().catch(() => {});
+        }
+      } else if (replaced) {
         try { await d.open(previous); restored = true; }
         catch { await d.recovery().catch(() => {}); }
       }

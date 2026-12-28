@@ -34,18 +34,20 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 			core/agents.directory-terminal-history=pinned core/agents.directory-new-in-group=pinned
 			core/agents.directory-group-actions=more`, `
 			core/agents.directory-search=pinned core/agents.directory-filters=pinned core/agents.directory-grouping=pinned
-			core/agents.directory-sort=pinned core/agents.directory-style=more core/agents.directory-new-agent=more
+			core/agents.directory-sort=more core/agents.directory-style=more core/agents.directory-new-agent=more
 			core/agents.directory-new-terminal=more core/agents.directory-shell=more
 			core/agents.directory-terminal-history=pinned core/agents.directory-new-in-group=pinned
 			core/agents.directory-group-actions=more`},
 		{"core/agents.row-menu", `
 			core/agents.row-seen=more core/agents.row-promote-unread=hidden core/agents.row-attach=more core/agents.row-open-spatial=more
 			core/agents.row-open-split=more core/agents.row-pin=more core/agents.row-select=hidden core/agents.row-rename=more core/agents.row-mute=more
+			core/agents.row-snooze=hidden
 			core/agents.row-hand-off=more core/agents.row-link-todo=more core/agents.row-unlink-todo=more
 			core/agents.row-move-direction=more core/agents.row-copy-folder=more core/agents.row-copy-resume=more
 			core/agents.row-archive=more core/agents.row-close=more core/agents.row-delete=more`, ""},
 		{"core/agents.worktree-actions", `
 			core/agents.worktree-open=more core/agents.worktree-new-agent=more core/agents.worktree-new-child=more
+			core/agents.worktree-project-groups=hidden
 			core/agents.worktree-rename=more core/agents.worktree-copy-name=more core/agents.worktree-copy-path=more
 			core/agents.worktree-parent=more core/agents.worktree-close=more core/agents.worktree-delete=more
 			core/agents.worktree-close-space=more`, ""},
@@ -106,16 +108,26 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 		{"core/devices.actions", `
 			core/devices.view-mode=pinned core/devices.load-definition=pinned core/devices.add-computer=pinned
 			core/devices.copy-setup=pinned core/devices.share-setup=pinned core/devices.connection-details=pinned
-			core/devices.paired-devices=pinned`, ""},
+			core/devices.paired-devices=pinned`, `
+			core/devices.view-mode=pinned core/devices.load-definition=hidden core/devices.add-computer=pinned
+			core/devices.copy-setup=pinned core/devices.share-setup=pinned core/devices.connection-details=pinned
+			core/devices.paired-devices=pinned`},
 		{"core/projects.spaces-actions", `
 			core/projects.space-history=pinned core/projects.space-new-chat=pinned core/projects.space-refresh=pinned
 			core/projects.space-pin=more core/projects.space-mute=more core/projects.space-edit-readme=more
-			core/projects.space-archive=more core/projects.space-link-todo=pinned core/projects.space-unlink-todo=more`, ""},
+			core/projects.space-archive=more core/projects.space-link-todo=pinned core/projects.space-unlink-todo=more`, `
+			core/projects.space-history=pinned core/projects.space-new-chat=pinned core/projects.space-refresh=more
+			core/projects.space-pin=more core/projects.space-mute=more core/projects.space-edit-readme=more
+			core/projects.space-archive=more core/projects.space-link-todo=pinned core/projects.space-unlink-todo=more`},
 		{"core/messages.workspace-toolbar", `
 			core/messages.pin=pinned core/messages.refresh=pinned core/messages.new-collaboration=pinned
 			core/messages.settings=pinned core/messages.collaboration-mentions=pinned
 			core/messages.collaboration-quarantine=pinned core/messages.collaboration-next-round=hidden
-			core/messages.collaboration-chair-advice=hidden core/messages.collaboration-result-links=hidden`, ""},
+			core/messages.collaboration-chair-advice=hidden core/messages.collaboration-result-links=hidden`, `
+			core/messages.pin=pinned core/messages.refresh=more core/messages.new-collaboration=pinned
+			core/messages.settings=pinned core/messages.collaboration-mentions=pinned
+			core/messages.collaboration-quarantine=pinned core/messages.collaboration-next-round=hidden
+			core/messages.collaboration-chair-advice=hidden core/messages.collaboration-result-links=hidden`},
 		{"core/web-and-document-preview.toolbar", "core/web-and-document-preview.copy-link=more core/web-and-document-preview.open-tab=pinned", ""},
 	} {
 		t.Run(tc.region.String(), func(t *testing.T) {
@@ -215,7 +227,7 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 		{
 			region: "core/agents.worktree-actions",
 			android: `
-				worktree-new-child=more worktree-rename=more worktree-copy-name=more worktree-copy-path=more
+				worktree-new-child=more worktree-project-groups=hidden worktree-rename=more worktree-copy-name=more worktree-copy-path=more
 				worktree-delete=more`,
 			harmony: `
 				worktree-open=more worktree-new-agent=more worktree-new-child=more worktree-rename=more

@@ -20,7 +20,7 @@ func pendingManualNudge(p *assistantwire.RolePipeline) bool {
 }
 
 func manualNudgeStage(p *assistantwire.RolePipeline) bool {
-	if !currentBoundStage(p) || p.Delivery != nil || p.HandedOffToSupervisor || !p.ArchivedAt.IsZero() || parallelStageOf(p) {
+	if !currentBoundStage(p) || p.Delivery != nil || p.HandedOffToSupervisor || !p.ArchivedAt.IsZero() || parallelStageOf(p) || needsStageHandoff(p) {
 		return false
 	}
 	if p.State == assistantwire.RolePipelineRunning || p.State == assistantwire.RolePipelineStateRework {
@@ -56,7 +56,7 @@ func (facts *taskFacts) observeReceipt(p *assistantwire.RolePipeline, sessions [
 }
 
 func manualNudgeAllowed(p *assistantwire.RolePipeline, facts TaskFacts) bool {
-	return manualNudgeStage(p) && !pendingAutomaticNudge(p) && !factsBlockAuto(facts) && !facts.SessionActive && facts.ReceiptMissing
+	return manualNudgeStage(p) && !pendingAutomaticNudge(p) && !factsBlockReminder(facts) && !facts.SessionActive && facts.ReceiptMissing
 }
 
 func manualNudgeAwaitingReceipt(op *assistantwire.RolePipelineRecoveryOp) bool {
@@ -120,7 +120,7 @@ func prepareManualNudge(p *assistantwire.RolePipeline, op *assistantwire.RolePip
 		if manualNudgeAllowed(p, facts) {
 			return nil
 		}
-		if (facts.ReadFailed || facts.receiptUnknown && !factsBlockAuto(facts)) && op.NudgeChecks < receiptNudgeAttemptsMax {
+		if (facts.ReadFailed || facts.receiptUnknown && !factsBlockReminder(facts)) && op.NudgeChecks < receiptNudgeAttemptsMax {
 			return ErrTaskFactsUnavailable
 		}
 	}

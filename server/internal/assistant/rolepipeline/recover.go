@@ -171,6 +171,7 @@ func activeStateOf(p *assistantwire.RolePipeline) assistantwire.RolePipelineStat
 func clearBlocked(p *assistantwire.RolePipeline) {
 	endHandoff(p)
 	p.ReceiptNudge = nil
+	p.HandoffPending = false
 }
 
 func taskFactsClosed(f TaskFacts) bool {
@@ -370,6 +371,7 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 			retainSeats(p, p.Stages[p.Current].VerifySeats)
 		}
 		p.ReceiptNudge = nil
+		p.HandoffPending = false
 		endHandoff(p)
 		if FinalPassed(p) {
 			p.PersonalTurn = nil
@@ -399,6 +401,7 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		p.HandoffNote = textfmt.Clip(textfmt.OneLine(in.Note), 300)
 		p.HandoffNotifiedAt = time.Time{}
 		p.ReceiptNudge = nil
+		p.HandoffPending = false
 		if p.State == assistantwire.RolePipelineNeedsUser || p.State == assistantwire.RolePipelineReady {
 			p.State = p.HandoffPriorState
 		}
@@ -916,7 +919,7 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 		}
 		return nil
 	case assistantwire.RolePipelineRecoveryActionNudgeReceipt:
-		if facts.receiptUnknown && !factsBlockAuto(facts) {
+		if facts.receiptUnknown && !factsBlockReminder(facts) {
 			return ErrTaskFactsUnavailable
 		}
 		if !manualNudgeAllowed(p, facts) {
@@ -931,7 +934,7 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 			if taskFactsClosed(facts) || host.Supervisor(ctx, todoID) != op.Supervisor {
 				return errRecoveryStale // handOverNotStarted looks who has it now
 			}
-			if factsBlockAuto(facts) {
+			if factsBlockReminder(facts) {
 				return ErrConflict // something of the owner's came up before the message went out
 			}
 		}

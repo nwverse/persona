@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { t } from "../../i18n";
 import { isAbort } from "../../lib/api";
+import { useShownManager } from "../../lib/manager-choice";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { useMedia } from "../../lib/viewport";
 import { SHEET_QUERY } from "../../ui/overlay";
@@ -32,9 +33,11 @@ import {
   taskTypeLabel,
 } from "../../lib/dispatch-usage-view";
 import { Button, cx, Dialog, Loading } from "../../ui/atoms";
+import { DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import { EvidencePill } from "./TaskEvidencePill";
 
+const FOLD = "touch-hit flex items-center gap-1.5 text-meta text-ink-2";
 const KINDS: UsageKind[] = ["cache_read", "cache_write", "out", "in"];
 
 // Legend order matches the four USAGE_COLOR swatches and the product's Chinese token names.
@@ -362,7 +365,7 @@ export function TaskDetailBody({ todoId, showPath = true, days, cutoffAt, onReso
     setDetail(null);
     fetchTaskOutcomeDetail(todoId, { days: days as 1 | 3 | 7, cutoffAt: cutoffAt ?? undefined, signal: c.signal })
       .then((d) => { if (!c.signal.aborted) setDetail(d); })
-      .catch((e) => { if (!isAbort(e)) setFailed(true); });
+      .catch((e) => { if (!c.signal.aborted && !isAbort(e)) setFailed(true); });
     return () => c.abort();
   }, [todoId, days, cutoffAt, tick]);
   // The backend detail title is the authoritative fallback when the list title is absent.
@@ -427,18 +430,16 @@ export function TaskDetailBody({ todoId, showPath = true, days, cutoffAt, onReso
           <p className="text-meta text-ink-3">{t("dispatch.detail.no_events")}</p>
         )}
       </section>
-      <details className="tu-dsec">
-        <summary className="cursor-pointer text-meta text-ink-2">{t("dispatch.detail.runs_title", { count: detail.attempts.length })}</summary>
+      <DisclosureSection className="tu-dsec" headerClassName={FOLD} header={t("dispatch.detail.runs_title", { count: detail.attempts.length })}>
         <AdviceSection advice={detail.advice} />
         {detail.attempts.length ? (
           <div className="flex flex-col gap-2">{detail.attempts.map((a) => <AttemptCard key={a.attemptId} attempt={a} task={task} />)}</div>
         ) : (
           <p className="text-meta text-ink-3">{t("dispatch.detail.no_attempts")}</p>
         )}
-      </details>
+      </DisclosureSection>
 
-      <details className="tu-dsec">
-        <summary className="cursor-pointer text-meta text-ink-2">{t("dispatch.detail.requests_title", { count: detail.requests.length })}</summary>
+      <DisclosureSection className="tu-dsec" headerClassName={FOLD} header={t("dispatch.detail.requests_title", { count: detail.requests.length })}>
         {detail.requests.length ? (
           <>
             <div data-request-list>{visibleRequests.map((r) => <RequestRow key={r.requestId} r={r} />)}</div>
@@ -460,7 +461,7 @@ export function TaskDetailBody({ todoId, showPath = true, days, cutoffAt, onReso
         ) : (
           <p className="text-meta text-ink-3">{t("dispatch.detail.no_requests")}</p>
         )}
-      </details>
+      </DisclosureSection>
 
 
     </div>
@@ -480,17 +481,18 @@ export function TaskDetailDialog({
   cutoffAt?: string | null;
   onClose: () => void;
 }) {
+  const manager = useShownManager();
   // The list may pass the row title immediately; once the detail loads its authoritative
   // task.title fills any missing/empty title. Reset per task so a previous title never leaks.
   const [resolvedTitle, setResolvedTitle] = useState<string | null>(null);
-  useEffect(() => { setResolvedTitle(null); }, [taskId]);
+  useEffect(() => { setResolvedTitle(null); }, [taskId, manager]);
   const handleTitle = useCallback((next: string) => setResolvedTitle((prev) => prev ?? next), []);
   const publicPlacements = usePublicUIPlacements();
   const phone = useMedia(SHEET_QUERY);
   const projected = projectTaskOutcomes(publicPlacements, phone ? "compact" : "regular");
   const dialogTitle = title || resolvedTitle || t("dispatch.detail.title");
   return (
-    <Dialog open={!!taskId} onClose={onClose} width={760} closeOnBack title={dialogTitle}>
+    <Dialog key={manager} open={!!taskId} onClose={onClose} width={760} closeOnBack title={dialogTitle}>
       {taskId && projected.originalVisible && (
         <a data-ui-placement={TASK_OUTCOMES_ORIGINAL} className="mx-4 mb-2 inline-flex text-meta text-accent-ink hover:underline"
           href={`${BASE}/todos/${encodeURIComponent(taskId)}`} target="_blank" rel="noopener noreferrer">

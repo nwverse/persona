@@ -512,10 +512,13 @@ func TestContextUnifiedRecallNoLegacyBackfill(t *testing.T) {
 			if got1 != got2 {
 				t.Fatalf("switch-off golden mismatch:\ngot1:\n%s\ngot2:\n%s", got1, got2)
 			}
-			for _, want := range []string{standingMarker, entityMarker, styleMarker} {
+			for _, want := range []string{standingMarker, styleMarker} {
 				if !strings.Contains(got1, want) {
 					t.Fatalf("switch-off main context missing %q:\n%s", want, got1)
 				}
+			}
+			if strings.Contains(got1, entityMarker) {
+				t.Fatalf("switch-off main context unexpectedly included legacy entity entry:\n%s", got1)
 			}
 			if len(f1.ext.snapshotCalls()) != 0 {
 				t.Fatalf("expected 0 recall calls when switch off, got %d", len(f1.ext.snapshotCalls()))
@@ -564,15 +567,18 @@ func TestContextUnifiedRecallNoLegacyBackfill(t *testing.T) {
 			{name: "unsupported undeclared", handle: recallUndeclared},
 			{name: "unsupported unknown", handle: recallUnknown},
 		} {
-			t.Run(tc.name+" falls back to legacy entity and styles", func(t *testing.T) {
+			t.Run(tc.name+" keeps standing and styles without legacy entity", func(t *testing.T) {
 				f := newBackfillFixture(t, false)
 				f.ext.handle = tc.handle
 				t.Setenv(memrecall.EnvMemoryRecall, "1")
 				got := f.svc.Context(ctx, assistant.ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Query: queryWithStyle}).Text
-				for _, want := range []string{standingMarker, entityMarker, styleMarker} {
+				for _, want := range []string{standingMarker, styleMarker} {
 					if !strings.Contains(got, want) {
 						t.Fatalf("main context %s fallback missing %q:\n%s", tc.name, want, got)
 					}
+				}
+				if strings.Contains(got, entityMarker) {
+					t.Fatalf("main context %s fallback unexpectedly included legacy entity entry:\n%s", tc.name, got)
 				}
 			})
 		}
@@ -775,4 +781,40 @@ func TestContextUnifiedRecallNoLegacyBackfill(t *testing.T) {
 			}
 		})
 	})
+}
+
+// Restrict the provider's method set to entries when recall is absent.
+type entriesOnly interface {
+	assistant.ExtensionTools
+	MemorySourceReads(context.Context, extmgr.MemoryReadBounds) []extmgr.MemorySourceRead
+	MemorySourcesGeneration() uint64
+}
+
+func TestUnifiedRecallQueryPrivacy(t *testing.T) {
+	for _, tc := range []struct {
+		name, query, flag string
+		entriesOnly       bool
+		want              int
+	}{
+		{"credential", "my API key", "1", false, 0},
+		{"credential with local match", "service-alpha my API key", "1", false, 0},
+		{"ordinary", "service-alpha deployment", "1", false, 1},
+		{"disabled", "service-alpha deployment", "", false, 0},
+		{"undeclared", "service-alpha deployment", "1", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBackfillFixture(t, false)
+			if tc.entriesOnly {
+				f.svc.SetExtensions(struct{ entriesOnly }{f.ext})
+			}
+			t.Setenv(memrecall.EnvMemoryRecall, tc.flag)
+			got := f.svc.Context(t.Context(), assistant.ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Query: tc.query}).Text
+			if calls := f.ext.snapshotCalls(); len(calls) != tc.want || tc.want == 1 && calls[0].Query != tc.query {
+				t.Errorf("MemoryRecall calls = %d, want %d with original query", len(calls), tc.want)
+			}
+			if strings.Contains(got, "service-alpha listens on port 9090") {
+				t.Error("non-space conversation included a legacy entity")
+			}
+		})
+	}
 }
