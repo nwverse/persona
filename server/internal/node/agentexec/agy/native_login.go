@@ -50,8 +50,8 @@ func IsNativeDarwinExecutable(bin string) bool {
 	return false
 }
 
-func darwinBinaryIsNative(cachedBin, cachedScript string) bool {
-	if strings.TrimSpace(cachedScript) != "" {
+func darwinBinaryIsNative(home, cachedBin string, snapshotVerified bool) bool {
+	if !snapshotVerified || ShellRCOverridesAgyAccount(home) {
 		return false
 	}
 	cachedBin = strings.TrimSpace(cachedBin)
@@ -72,10 +72,10 @@ func darwinBinaryIsNative(cachedBin, cachedScript string) bool {
 // on macOS, the login-keychain item, matching integrations/antigravity/lib/sign-in.js) are confirmed absent.
 // Unknown or ambiguous states fail open (return false) so the real probe decides:
 //   - On Linux and Windows, agy usually keeps sign-in in the system keyring with no file (#19638).
-//   - On macOS, a wrapper/shim script (or an unresolved/unreadable executable) may authenticate via an
-//     external gateway/proxy with no local OAuth file or login-keychain entry (#45626), so only a confirmed
-//     native Mach-O agy binary short-circuits on keychain:none.
-func NativeNotLoggedIn(home, cachedBin, cachedScript, goos string, keychainStamp func() string) bool {
+//   - On macOS, a wrapper/shim script, a shell function/alias override, an RC account override, or an
+//     unresolved/unreadable executable may authenticate via an external gateway/proxy with no local OAuth file
+//     or login-keychain entry (#45626), so only a verified native Mach-O agy binary short-circuits on keychain:none.
+func NativeNotLoggedIn(home, cachedBin string, snapshotVerified bool, goos string, keychainStamp func() string) bool {
 	if os.Getenv("GEMINI_API_KEY") != "" || os.Getenv("GOOGLE_API_KEY") != "" {
 		return false
 	}
@@ -94,7 +94,7 @@ func NativeNotLoggedIn(home, cachedBin, cachedScript, goos string, keychainStamp
 		return false
 	}
 	if goos == "darwin" {
-		if !darwinBinaryIsNative(cachedBin, cachedScript) || keychainStamp == nil {
+		if !darwinBinaryIsNative(home, cachedBin, snapshotVerified) || keychainStamp == nil {
 			return false
 		}
 		return keychainStamp() == "keychain:none"

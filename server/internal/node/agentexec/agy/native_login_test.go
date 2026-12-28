@@ -197,7 +197,7 @@ func TestNativeNotLoggedInDarwinShimAndBinary(t *testing.T) {
 			}
 		})
 		t.Setenv("PATH", binDir)
-		if NativeNotLoggedIn(home, "", "", "darwin", keychainNone) {
+		if NativeNotLoggedIn(home, "", true, "darwin", keychainNone) {
 			t.Fatal("macOS shebang shim must fail open (return false)")
 		}
 	})
@@ -213,7 +213,7 @@ func TestNativeNotLoggedInDarwinShimAndBinary(t *testing.T) {
 			}
 		})
 		t.Setenv("PATH", binDir)
-		if NativeNotLoggedIn(home, "", "", "darwin", keychainNone) {
+		if NativeNotLoggedIn(home, "", true, "darwin", keychainNone) {
 			t.Fatal("macOS symlink to shim script must fail open (return false)")
 		}
 	})
@@ -225,17 +225,37 @@ func TestNativeNotLoggedInDarwinShimAndBinary(t *testing.T) {
 			}
 		})
 		t.Setenv("PATH", binDir)
-		if !NativeNotLoggedIn(home, "", "", "darwin", keychainNone) {
+		if !NativeNotLoggedIn(home, "", true, "darwin", keychainNone) {
 			t.Fatal("macOS native Mach-O binary with no token and keychain:none must short-circuit (return true)")
 		}
-		if NativeNotLoggedIn(home, "", "", "darwin", keychainValid) {
+		if NativeNotLoggedIn(home, "", false, "darwin", keychainNone) {
+			t.Fatal("unverified launcher snapshot (e.g. shell function/alias override) must fail open")
+		}
+		if NativeNotLoggedIn(home, "", true, "darwin", keychainValid) {
 			t.Fatal("macOS native Mach-O binary with valid keychain item must return false")
 		}
-		if NativeNotLoggedIn(home, "", "", "darwin", nil) {
+		if NativeNotLoggedIn(home, "", true, "darwin", nil) {
 			t.Fatal("nil keychain callback must fail open (return false)")
 		}
-		if NativeNotLoggedIn(home, "", "", "linux", keychainNone) || NativeNotLoggedIn(home, "", "", "windows", keychainNone) {
+		if NativeNotLoggedIn(home, "", true, "linux", keychainNone) || NativeNotLoggedIn(home, "", true, "windows", keychainNone) {
 			t.Fatal("Linux and Windows must continue to fail open (#19638)")
+		}
+	})
+
+	t.Run("shell_rc_override_fails_open", func(t *testing.T) {
+		rcHome := t.TempDir()
+		t.Setenv("ZDOTDIR", "")
+		if err := os.WriteFile(filepath.Join(rcHome, ".zshrc"), []byte("export AGY_ACCOUNT=gateway\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		binDir := makeBinDir(t, func(d string) {
+			if err := os.WriteFile(filepath.Join(d, "agy"), machoBytes, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		})
+		t.Setenv("PATH", binDir)
+		if NativeNotLoggedIn(rcHome, "", true, "darwin", keychainNone) {
+			t.Fatal("shell RC overriding AGY account must fail open")
 		}
 	})
 
@@ -255,19 +275,19 @@ func TestNativeNotLoggedInDarwinShimAndBinary(t *testing.T) {
 			}
 		})
 		t.Setenv("PATH", binDir)
-		if !NativeNotLoggedIn(home, "", "", "darwin", keychainNone) {
+		if !NativeNotLoggedIn(home, "", true, "darwin", keychainNone) {
 			t.Fatal("macOS symlink chain to native Mach-O binary must short-circuit (return true)")
 		}
 	})
 
 	t.Run("missing_from_path_fails_open", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
-		if NativeNotLoggedIn(home, "", "", "darwin", keychainNone) {
+		if NativeNotLoggedIn(home, "", true, "darwin", keychainNone) {
 			t.Fatal("unresolved agy on PATH must fail open (return false)")
 		}
 	})
 
-	t.Run("cached_bin_and_script_precedence", func(t *testing.T) {
+	t.Run("cached_bin_and_snapshot_precedence", func(t *testing.T) {
 		machoPath := filepath.Join(t.TempDir(), "agy-native")
 		if err := os.WriteFile(machoPath, machoBytes, 0o755); err != nil {
 			t.Fatal(err)
@@ -279,7 +299,7 @@ func TestNativeNotLoggedInDarwinShimAndBinary(t *testing.T) {
 
 		// LaunchAgent case: empty PATH, but login-shell cachedBin is native Mach-O -> still short-circuits.
 		t.Setenv("PATH", t.TempDir())
-		if !NativeNotLoggedIn(home, machoPath, "", "darwin", keychainNone) {
+		if !NativeNotLoggedIn(home, machoPath, true, "darwin", keychainNone) {
 			t.Fatal("cached native Mach-O binary with empty PATH should short-circuit")
 		}
 
@@ -290,11 +310,11 @@ func TestNativeNotLoggedInDarwinShimAndBinary(t *testing.T) {
 			}
 		})
 		t.Setenv("PATH", machoBinDir)
-		if NativeNotLoggedIn(home, shimPath, "", "darwin", keychainNone) {
+		if NativeNotLoggedIn(home, shimPath, true, "darwin", keychainNone) {
 			t.Fatal("cached shim binary must fail open even when process PATH has native Mach-O")
 		}
-		if NativeNotLoggedIn(home, machoPath, shimPath, "darwin", keychainNone) {
-			t.Fatal("cached wrapper script must fail open")
+		if NativeNotLoggedIn(home, machoPath, false, "darwin", keychainNone) {
+			t.Fatal("shell function/alias override must fail open even when cachedBin and PATH are native Mach-O")
 		}
 	})
 
@@ -308,33 +328,33 @@ func TestNativeNotLoggedInDarwinShimAndBinary(t *testing.T) {
 
 		t.Run("gemini_api_key", func(t *testing.T) {
 			t.Setenv("GEMINI_API_KEY", "k")
-			if NativeNotLoggedIn(home, "", "", "darwin", keychainNone) {
+			if NativeNotLoggedIn(home, "", true, "darwin", keychainNone) {
 				t.Fatal("GEMINI_API_KEY must prevent short-circuit")
 			}
 		})
 		t.Run("google_api_key", func(t *testing.T) {
 			t.Setenv("GOOGLE_API_KEY", "k")
-			if NativeNotLoggedIn(home, "", "", "darwin", keychainNone) {
+			if NativeNotLoggedIn(home, "", true, "darwin", keychainNone) {
 				t.Fatal("GOOGLE_API_KEY must prevent short-circuit")
 			}
 		})
 		t.Run("legacy_and_unified_token_files", func(t *testing.T) {
 			cfgDir := t.TempDir()
 			t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", cfgDir)
-			if !NativeNotLoggedIn(home, "", "", "darwin", keychainNone) {
+			if !NativeNotLoggedIn(home, "", true, "darwin", keychainNone) {
 				t.Fatal("empty config dir + native Mach-O + keychain:none must short-circuit")
 			}
 			legacyPath := filepath.Join(cfgDir, LegacyTokenFile)
 			if err := os.WriteFile(legacyPath, nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if !NativeNotLoggedIn(home, "", "", "darwin", keychainNone) {
+			if !NativeNotLoggedIn(home, "", true, "darwin", keychainNone) {
 				t.Fatal("zero-byte legacy token file + keychain:none must still short-circuit")
 			}
 			if err := os.WriteFile(legacyPath, []byte("token"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if NativeNotLoggedIn(home, "", "", "darwin", keychainNone) {
+			if NativeNotLoggedIn(home, "", true, "darwin", keychainNone) {
 				t.Fatal("non-empty legacy token file must allow probe")
 			}
 			_ = os.Remove(legacyPath)
@@ -344,7 +364,7 @@ func TestNativeNotLoggedInDarwinShimAndBinary(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(cfgDir, UnifiedTokenFile), []byte("unified"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if NativeNotLoggedIn(home, "", "", "darwin", keychainNone) {
+			if NativeNotLoggedIn(home, "", true, "darwin", keychainNone) {
 				t.Fatal("non-empty unified token file pair must allow probe")
 			}
 		})

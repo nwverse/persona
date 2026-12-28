@@ -367,7 +367,7 @@ func (n *Node) nativeLoginPrecheck(ctx context.Context, name string, o launcherC
 			return proto.LauncherCheck{OK: false, Agent: "codex", NotLoggedIn: true, Error: "not logged in"}, true
 		}
 	case agyAgent:
-		if n.agyNativeNotLoggedIn() {
+		if n.agyNativeNotLoggedIn(ctx) {
 			return proto.LauncherCheck{OK: false, Agent: agyAgent, NotLoggedIn: true, Error: "not logged in"}, true
 		}
 	case cursorAgent:
@@ -498,11 +498,17 @@ func (n *Node) removeCursorCheckArtifacts(dir string) {
 
 // agyNativeNotLoggedIn reports whether Antigravity's native local credentials are confirmed absent.
 // See agy.NativeNotLoggedIn for Linux/Windows (#19638) and macOS wrapper/shim (#45626) fail-open rules.
-func (n *Node) agyNativeNotLoggedIn() bool {
+func (n *Node) agyNativeNotLoggedIn(ctx context.Context) bool {
+	if _, managed := n.managedCatalog(agyAgent); managed {
+		return false
+	}
+	n.ensureLaunchersLoaded(ctx)
 	launcherCache.Lock()
-	cachedBin, cachedScript := launcherCache.agyBin, launcherCache.scripts[agyAgent]
+	cachedBin := launcherCache.agyBin
+	snapshotOK := !launcherCache.at.IsZero() && !launcherCache.failed &&
+		agy.NativeLauncherSnapshotVerified(launcherCache.list, launcherCache.scripts, launcherCache.agyEnvs)
 	launcherCache.Unlock()
-	return agy.NativeNotLoggedIn(n.home, cachedBin, cachedScript, agyRuntimeGOOS, agy.KeychainStampFn)
+	return agy.NativeNotLoggedIn(n.home, cachedBin, snapshotOK, agyRuntimeGOOS, agy.KeychainStampFn)
 }
 
 // agyModelRunCheck probes an Antigravity launcher through the isolated model.run path (HOME=isoHome, strict zero-tool
