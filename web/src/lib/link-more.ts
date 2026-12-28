@@ -419,15 +419,15 @@ export function conversationSchemePath(url: string, manager?: string, state: Con
 
 /** The href to put on an <a>: persona://session, conversation://, persona://conversation/, and links to this hub's
  *  own pages become in-app relative paths under BASE, so ⌘-click and long-press "Open in New Tab" stay on the current
- *  browser origin (never a loopback public_url when browsing remotely); disallowed schemes, unsafe URLs, and unresolved
- *  conversation links pending exact lookup resolve to undefined. */
+ *  browser origin (never a loopback public_url when browsing remotely). Direct non-reactive callers always receive an
+ *  operable fallback href for valid conversation:// URLs so links stay rendered and clickable (clickLink still runs
+ *  hydration/exact lookup before navigating), while reactive callers use `useResolvedLink` / `conversationMatchPath`. */
 export function linkHref(url: string, manager?: string): string | undefined {
   const raw = url.trim();
   const convRef = parseConversationScheme(raw);
   if (convRef) {
     const match = resolveConversationMatch(convRef, manager);
-    const path = conversationMatchPath(convRef, match, manager);
-    return path ? `${BASE}${path}` : undefined;
+    return `${BASE}${conversationTargetPath(match.target)}`;
   }
   const r = linkRoute(raw);
   if (r.kind === "session") return `${BASE}/s/${encodeURIComponent(r.mid)}/${encodeURIComponent(r.sid)}`;
@@ -470,8 +470,9 @@ export function isPendingConversationLink(
   return conversationMatchPath(ref, match, manager, state) === null;
 }
 
-function needsManualTabOpen(e: React.SyntheticEvent): boolean {
-  return typeof HTMLAnchorElement !== "undefined" && e.currentTarget instanceof HTMLAnchorElement && !e.currentTarget.hasAttribute("href");
+function needsManualTabOpen(e: React.SyntheticEvent, readyPath: string): boolean {
+  if (typeof HTMLAnchorElement === "undefined" || !(e.currentTarget instanceof HTMLAnchorElement)) return false;
+  return e.currentTarget.getAttribute("href") !== `${BASE}${readyPath}`;
 }
 
 function openReadyConversationInTab(readyPath: string, title: string | undefined, manager: string | undefined) {
@@ -527,7 +528,7 @@ export function clickLink(e: React.MouseEvent, url: string | undefined, title?: 
     const readyPath = conversationMatchPath(convRef, match, manager, state);
     if (readyPath) {
       if (openInTab) {
-        if (needsManualTabOpen(e)) {
+        if (needsManualTabOpen(e, readyPath)) {
           e.preventDefault();
           openReadyConversationInTab(readyPath, title, manager);
         }
@@ -558,7 +559,7 @@ export function auxClickLink(e: React.MouseEvent, url: string | undefined, title
   const match = resolveConversationMatch(convRef, manager, state);
   const readyPath = conversationMatchPath(convRef, match, manager, state);
   if (readyPath) {
-    if (needsManualTabOpen(e)) {
+    if (needsManualTabOpen(e, readyPath)) {
       e.preventDefault();
       openReadyConversationInTab(readyPath, title, manager);
     }
@@ -579,7 +580,7 @@ export function activatePendingLink(e: React.KeyboardEvent, url: string | undefi
   const openInTab = e.metaKey || e.ctrlKey || e.shiftKey;
   if (readyPath) {
     if (openInTab) {
-      if (needsManualTabOpen(e)) {
+      if (needsManualTabOpen(e, readyPath)) {
         e.preventDefault();
         openReadyConversationInTab(readyPath, title, manager);
       }

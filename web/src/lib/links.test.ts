@@ -790,7 +790,8 @@ describe("conversation:// and persona://conversation/ links", () => {
       ];
 
       // Unmatched link on a paging hub stays pending instead of emitting /persona/<id>
-      expect(linkHref(`conversation://${offpageUuid}`)).toBeUndefined();
+      expect(conversationSchemePath(`conversation://${offpageUuid}`)).toBeNull();
+      expect(linkHref(`conversation://${offpageUuid}`)).toBe(`/persona/${offpageUuid}`);
 
       let resolveWorker!: (v: ReturnType<typeof exactPage>) => void;
       vi.mocked(api).mockImplementation((path: string) => {
@@ -863,7 +864,8 @@ describe("conversation:// and persona://conversation/ links", () => {
 
       // Adding a new machine invalidates the previous negative lookup cleanly (pure scope key)
       getState().machines = [...getState().machines, { id: "worker-box-2", name: "Worker 2", online: true }];
-      expect(linkHref(`conversation://${missingUuid}`)).toBeUndefined();
+      expect(conversationSchemePath(`conversation://${missingUuid}`)).toBeNull();
+      expect(linkHref(`conversation://${missingUuid}`)).toBe(`/persona/${missingUuid}`);
       getState().machines = getState().machines.slice(0, 2);
 
       // Old hub returning invalid lookup shape treats lookup as unsupported and falls back cleanly on click
@@ -878,7 +880,8 @@ describe("conversation:// and persona://conversation/ links", () => {
       clickLink(makeEv(), `conversation://${errUuid}`);
       await new Promise((r) => setTimeout(r, 15));
       expect(navigate).not.toHaveBeenCalled();
-      expect(linkHref(`conversation://${errUuid}`)).toBeUndefined();
+      expect(conversationSchemePath(`conversation://${errUuid}`)).toBeNull();
+      expect(linkHref(`conversation://${errUuid}`)).toBe(`/persona/${errUuid}`);
 
       // Stale click is canceled when a newer click (including a side-panel link) happens first
       vi.mocked(navigate).mockClear();
@@ -968,7 +971,8 @@ describe("conversation:// and persona://conversation/ links", () => {
       getState().machines = Array.from({ length: 10 }, (_, i) => ({ id: `box-${i}`, name: `Box ${i}`, online: true }));
       const trunc = await lookupConversationScheme({ sid: "many-machines-sid" });
       expect(trunc).toBe("truncated");
-      expect(linkHref("conversation://many-machines-sid")).toBeUndefined();
+      expect(conversationSchemePath("conversation://many-machines-sid")).toBeNull();
+      expect(linkHref("conversation://many-machines-sid")).toBe("/persona/many-machines-sid");
       // Clicking a truncated (>8 machines) lookup must NOT fall back to /persona/<sid>; it surfaces failure feedback instead.
       vi.mocked(navigate).mockClear();
       toastMock.mockClear();
@@ -1042,12 +1046,14 @@ describe("conversation:// and persona://conversation/ links", () => {
       expect(linkHref("conversation://restored-chat")).toBe("/persona/agy-restored-chat");
       // Unmatched target stays pending during conn === "connecting" AND during conn === "online", loaded === false,
       // even after runtimeSessions.load() publishes unrelated sessionSummaries before /machines settles.
-      expect(linkHref(`conversation://${coldUuid}`)).toBeUndefined();
+      expect(conversationSchemePath(`conversation://${coldUuid}`)).toBeNull();
+      expect(linkHref(`conversation://${coldUuid}`)).toBe(`/persona/${coldUuid}`);
       getState().conn = "online";
       getState().sessionSummaries = [
         { machine_id: "other-box", session_id: "unrelated-sess", title: "Other", cwd: "", status: "idle" },
       ];
-      expect(linkHref(`conversation://${coldUuid}`)).toBeUndefined();
+      expect(conversationSchemePath(`conversation://${coldUuid}`)).toBeNull();
+      expect(linkHref(`conversation://${coldUuid}`)).toBe(`/persona/${coldUuid}`);
 
       const ev = {
         defaultPrevented: false,
@@ -1373,6 +1379,31 @@ describe("conversation:// and persona://conversation/ links", () => {
       await vi.waitFor(() => expect(fakeFailTab.close).toHaveBeenCalledTimes(1));
       expect(toastMock).toHaveBeenCalledTimes(1);
       expect(events).toEqual(["toast", "close"]);
+
+      // 7. Non-reactive direct linkHref() caller renders operable fallback href="/persona/<id>", and Cmd-clicking it
+      //    after prefetch resolves opens the resolved /s/<mid>/<sid> URL rather than the stale fallback href.
+      const staleDomUuid = "5b5b5b5b-2222-3333-4444-555555555555";
+      const staleDomSid = `agy-${staleDomUuid}`;
+      expect(linkHref(`conversation://${staleDomUuid}`)).toBe(`/persona/${staleDomUuid}`);
+      expect(conversationSchemePath(`conversation://${staleDomUuid}`)).toBeNull();
+      rememberSessionRow({ machine_id: "worker-box", session_id: staleDomSid, title: "Resolved Agent", cwd: "", status: "idle" });
+      const openedUrls: string[] = [];
+      vi.stubGlobal("window", {
+        open: vi.fn((u: string) => {
+          openedUrls.push(u);
+          return { closed: false };
+        }),
+      });
+      class FakeAnchor {
+        getAttribute(name: string) {
+          return name === "href" ? `/persona/${staleDomUuid}` : null;
+        }
+      }
+      vi.stubGlobal("HTMLAnchorElement", FakeAnchor);
+      const staleModEv = makeEv({ metaKey: true, currentTarget: new FakeAnchor() });
+      clickLink(staleModEv, `conversation://${staleDomUuid}`);
+      expect(staleModEv.defaultPrevented).toBe(true);
+      expect(openedUrls).toEqual([`/s/worker-box/${staleDomSid}`]);
     } finally {
       rowHints.clear();
       clearConversationDeletions();
