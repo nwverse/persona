@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -239,7 +240,7 @@ type sessionState struct {
 	EngineHistory []proto.EngineLeg `json:"engine_history,omitempty"`
 	// PendingHandoff: the handoff of a switch to this session whose first message a dialog held back (engine_switch.go
 	// startEngine): put in front of the next message sent to the session, then cleared (send.go).
-	PendingHandoff *pendingHandoff `json:"pending_handoff,omitempty"`
+	PendingHandoff *recordwire.Handoff `json:"pending_handoff,omitempty"`
 	// EngineRuntime: the engine runtime (Paseo, Cindy) whose new start wrote this record (recordRuntimeStart). The
 	// runtime keeps the Agent and none of its resumes writes the record again, so Cwd is where the Agent started; a
 	// terminal start or resume writes a whole new record without it, and a launcher switch carries the switch's. An
@@ -437,20 +438,6 @@ func (v *sessionState) keepLaunchMetadata(previous sessionState) {
 	record.PreserveRouterState(&v.SessionProfile, &v.SystemPrompt, &v.RouterPreassignedID, &v.StartOpID, previous.SessionProfile, previous.SystemPrompt, previous.RouterPreassignedID, previous.StartOpID)
 }
 
-func (s *stateFile) mutateOrPend(id string, onMissing func(), onPresent func(*sessionState)) {
-	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
-	s.mu.Lock()
-	v, ok := s.Sessions[id]
-	if !ok {
-		onMissing()
-		s.mu.Unlock()
-		return
-	}
-	onPresent(&v)
-	s.storeAndUnlock(id, v)
-}
-
 func (s *stateFile) boundaryConstraints(id string) *proto.BoundaryConstraints {
 	if s == nil || id == "" {
 		return nil
@@ -463,14 +450,23 @@ func (s *stateFile) boundaryConstraints(id string) *proto.BoundaryConstraints {
 	return s.pendingBoundary.Get(id)
 }
 
+// setBoundaryConstraints adds bc to what session id is held to: on its record, else pending until it has one.
 func (s *stateFile) setBoundaryConstraints(id string, bc *proto.BoundaryConstraints) {
 	if s == nil || id == "" || !bc.Active() {
 		return
 	}
-	s.mutateOrPend(id, func() { s.pendingBoundary.Record(id, bc) }, func(v *sessionState) {
-		s.pendingBoundary.Delete(id)
-		v.BoundaryConstraints = bc.Clone() // storeLocked adds the record's own
-	})
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.Lock()
+	v, ok := s.Sessions[id]
+	if !ok {
+		s.pendingBoundary.Record(id, bc)
+		s.mu.Unlock()
+		return
+	}
+	s.pendingBoundary.Delete(id)
+	v.BoundaryConstraints = bc.Clone() // storeLocked adds the record's own
+	s.storeAndUnlock(id, v)
 }
 
 func (s *stateFile) contentTaint(id string) *proto.ContentTaint {
@@ -485,17 +481,107 @@ func (s *stateFile) contentTaint(id string) *proto.ContentTaint {
 	return s.pendingTaint.Get(id)
 }
 
+// setContentTaint adds ct to session id's taint or, without one, clears it: on its record, else pending until it has one.
 func (s *stateFile) setContentTaint(id string, ct *proto.ContentTaint, clear bool) {
 	if s == nil || id == "" || (!ct.Active() && !clear) {
 		return
 	}
-	s.mutateOrPend(id, func() { s.pendingTaint.Record(id, ct, clear) }, func(v *sessionState) {
-		s.pendingTaint.Delete(id)
-		if ct.Active() {
-			v.ContentTaint, v.contentTaintCleared = proto.MergeContentTaint(v.ContentTaint, ct), false
-		} else if clear {
-			v.ContentTaint, v.contentTaintCleared = nil, true
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.Lock()
+	v, ok := s.Sessions[id]
+	if !ok {
+		s.pendingTaint.Record(id, ct, clear)
+		s.mu.Unlock()
+		return
+	}
+	s.pendingTaint.Delete(id)
+	if ct.Active() {
+		v.ContentTaint, v.contentTaintCleared = proto.MergeContentTaint(v.ContentTaint, ct), false
+	} else {
+		v.ContentTaint, v.contentTaintCleared = nil, true
+	}
+	s.storeAndUnlock(id, v)
+}
+
+// adoptPending makes s, which nothing uses yet, the newest connection's store, with what the one before still holds for
+// sessions without a record: no hub was sent it. s stays locked until it is filled: the next connection may ask at once.
+func (s *stateFile) adoptPending(newest *atomic.Pointer[stateFile]) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if last := newest.Swap(s); last != nil {
+		last.mu.Lock()
+		defer last.mu.Unlock()
+		recorded := func(id string) bool { _, ok := last.Sessions[id]; return ok }
+		s.pendingTaint, s.pendingBoundary = last.pendingTaint.ForNext(recorded), last.pendingBoundary.ForNext(recorded)
+	}
+}
+
+// acceptedStart is what a runtime's accepted start says of its session; runtime is the one that enforces read-only, if any.
+type acceptedStart struct {
+	launcher, cwd, model, effort, runtime string
+	dispatch, sandbox, remote             bool
+}
+
+// admit tightens v by what an accepted start proves and fills in the launcher and directory v lacks. The accept
+// operations below run while the runtime registry is locked: no connection has the session before its record is limited.
+func (v *sessionState) admit(st acceptedStart) bool {
+	runtime, sandbox := v.EnforceReadonlyRuntime, v.EnforceReadonlyOSSandbox
+	record.MergeReadonlyBinding(&runtime, &sandbox, st.runtime, st.sandbox)
+	return cmp.Or(record.SetIf(&v.EnforceReadonlyRuntime, runtime, true), record.SetIf(&v.EnforceReadonlyOSSandbox, sandbox, true), record.SetIf(&v.DispatchReadonly, true, st.dispatch),
+		record.SetIf(&v.RemoteAgent, true, st.remote), record.SetIf(&v.Launcher, st.launcher, v.Launcher == ""), record.SetIf(&v.Cwd, st.cwd, v.Cwd == ""))
+}
+
+// acceptStart records a runtime's new session: the first transcript it names stays, and engine is for a record made here.
+func (s *stateFile) acceptStart(id string, st acceptedStart, transcript, engine string) {
+	if s.update(id, func(v *sessionState) bool {
+		first := v.LaunchTranscript == ""
+		if first {
+			s.indexStartAlias(id, transcript)
 		}
+		return cmp.Or(v.admit(st), record.SetIf(&v.Model, st.model, st.model != ""), record.SetIf(&v.ModelEffort, st.effort, st.effort != ""), record.SetIf(&v.LaunchTranscript, transcript, first))
+	}) {
+		return
+	}
+	v := sessionState{StartedAt: time.Now().UTC(), Model: st.model, ModelEffort: st.effort, EngineRuntime: engine, LaunchTranscript: transcript}
+	v.admit(st)
+	s.put(id, v)
+}
+
+// acceptRemote marks a branch of a remote agent's session, which is one too.
+func (s *stateFile) acceptRemote(id string) {
+	s.update(id, func(v *sessionState) bool { return record.SetIf(&v.RemoteAgent, true, true) })
+}
+
+// acceptAgyStart records a new Antigravity session. A managed launcher replaces the record's unless a runtime is bound.
+func (s *stateFile) acceptAgyStart(id string, st acceptedStart, mode string, asked, degraded bool, src modelhttp.Source, managed bool) {
+	if s.update(id, func(v *sessionState) bool {
+		changed := v.admit(st)
+		return cmp.Or(changed, record.SetIf(&v.AppMode, mode, mode != ""), record.SetIf(&v.AutoDegraded, degraded, asked),
+			record.SetIf(&v.Launcher, st.launcher, managed && v.EnforceReadonlyRuntime == ""), record.SetIf(&v.ModelSource, src, src.Role != ""))
+	}) {
+		return
+	}
+	v := sessionState{ModelSource: src, Model: st.model, ModelEffort: st.effort, AppMode: mode, AutoDegraded: degraded, StartedAt: time.Now().UTC()}
+	v.admit(st)
+	s.put(id, v)
+}
+
+// acceptAgyResume records what a resumed Antigravity session proved; one that proved nothing gets no record.
+func (s *stateFile) acceptAgyResume(id string, st acceptedStart, src modelhttp.Source) {
+	now := time.Now().UTC()
+	s.updateOrCreate(id, sessionState{ModelSource: src, Launcher: st.launcher, Cwd: st.cwd, StartedAt: now}, func(v *sessionState) bool {
+		return cmp.Or(v.admit(st), record.SetIf(&v.ModelSource, src, src.Role != ""), record.SetIf(&v.StartedAt, now, v.StartedAt.IsZero()))
+	})
+}
+
+// acceptReadonlyAssistant records a read-only assistant's start. An origin the record knows stays.
+func (s *stateFile) acceptReadonlyAssistant(id string, st acceptedStart, main bool, origin string, originKnown bool) {
+	now := time.Now().UTC()
+	s.updateOrCreate(id, sessionState{Origin: origin}, func(v *sessionState) bool {
+		learned := originKnown && !v.OriginKnown
+		return cmp.Or(v.admit(st), record.SetIf(&v.RuntimeAssistant, true, true), record.SetIf(&v.IsMain, main, true), record.SetIf(&v.Origin, origin, learned),
+			record.SetIf(&v.OriginKnown, true, learned), record.SetIf(&v.StartedAt, now, v.StartedAt.IsZero()))
 	})
 }
 
@@ -895,13 +981,102 @@ func (s *stateFile) putBack(id string, prev sessionState, had bool) {
 	})
 }
 
-// setEngineHistory sets the conversation's earlier stretches on session id's record (nil: none), when it has one.
-func (s *stateFile) setEngineHistory(id string, legs []proto.EngineLeg) {
+// transferEngineHistory records the stretches a switch hands to a session starting under it (nil withdraws them
+// after a certainly failed start); unchanged stretches are skipped.
+func (s *stateFile) transferEngineHistory(id string, legs []proto.EngineLeg) {
 	s.update(id, func(v *sessionState) bool {
 		if proto.SameEngineHistory(v.EngineHistory, legs) {
 			return false
 		}
 		v.EngineHistory = slices.Clone(legs)
+		return true
+	})
+}
+
+// settleEngineSwitchTarget writes the switch outcome onto an existing target row and reports whether it existed.
+func (s *stateFile) settleEngineSwitchTarget(c *engineCarry, id string) bool {
+	p := c.plan
+	return s.update(id, func(v *sessionState) bool {
+		v.EngineHistory, v.PendingSwitch = slices.Clone(c.legs), nil
+		v.DispatchReadonly = v.DispatchReadonly || c.prev.DispatchReadonly
+		v.BoundaryConstraints = proto.MergeBoundaryConstraints(v.BoundaryConstraints, c.prev.BoundaryConstraints)
+		if p.to == "codex" {
+			if c.ps.Model != "" && v.Model == "" {
+				v.Model = c.ps.Model // what a Resume of it runs (resumeOtherWith)
+			}
+			if v.ModelEffort == "" {
+				v.ModelEffort = p.fresh.Effort
+			}
+		}
+		return true
+	})
+}
+
+// recordSwitchStart stores the switch-start row: directory/time, observed model pair/mode, and a parked resume's instructions/start time.
+func (s *stateFile) recordSwitchStart(c *engineCarry, id, cwd, model, effort, mode string, boundaries *proto.BoundaryConstraints, prev sessionState, hadPrev bool) {
+	p := c.plan
+	st := sessionState{Pane: p.a.PaneID, Launcher: c.ps.Launcher, Cwd: cwd, StartedAt: time.Now().UTC(), Model: model, ModelEffort: effort, EngineHistory: slices.Clone(c.legs), DispatchReadonly: c.prev.DispatchReadonly || prev.DispatchReadonly, BoundaryConstraints: boundaries, TaskInstructions: prev.TaskInstructions, TaskInstructionChannel: prev.TaskInstructionChannel}
+	if hadPrev && !prev.StartedAt.IsZero() {
+		st.StartedAt = prev.StartedAt
+	}
+	if mode == proto.ModePlan || mode == proto.ModeBypass {
+		st.AppMode = mode
+	}
+	s.put(id, st)
+}
+
+// releaseEngineSession clears the history, switch and handoff of the session switched away from, and its pane only
+// while it still names the switch pane; the caller decides the session is still being yielded.
+func (s *stateFile) releaseEngineSession(id, pane string) {
+	s.update(id, func(v *sessionState) bool {
+		v.EngineHistory, v.PendingSwitch, v.PendingHandoff = nil, nil, nil
+		if v.Pane == pane {
+			v.Pane = "" // the pane is the new session's: a reload binds it to that one only
+		}
+		return true
+	})
+}
+
+// rememberAgySwitchLeg stores the start facts of the durable agy conversation leg a switch came from.
+func (s *stateFile) rememberAgySwitchLeg(c *engineCarry, id string) {
+	s.put(id, sessionState{Launcher: c.plan.own, Cwd: c.plan.cwd, Model: c.prev.Model, ModelEffort: c.prev.ModelEffort, AppMode: c.prev.AppMode, DispatchReadonly: c.prev.DispatchReadonly, BoundaryConstraints: c.prev.BoundaryConstraints.Clone(), StartedAt: c.prev.StartedAt})
+}
+
+// handoffClaim is the private stored-instance identity only pendingHandoff issues.
+type handoffClaim struct{ h *recordwire.Handoff }
+
+// pendingHandoff returns a content copy of id's held handoff with a claim on the stored instance.
+func (s *stateFile) pendingHandoff(id string) (recordwire.Handoff, handoffClaim, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.Sessions[id]
+	if !ok || v.PendingHandoff == nil {
+		return recordwire.Handoff{}, handoffClaim{}, false
+	}
+	h := v.PendingHandoff
+	return *h, handoffClaim{h: h}, true
+}
+
+// holdHandoff stores the content as a new instance; a missing record is left unchanged.
+func (s *stateFile) holdHandoff(id string, h recordwire.Handoff) {
+	s.update(id, func(v *sessionState) bool {
+		v.PendingHandoff = &h
+		return true
+	})
+}
+
+// consumeHandoff clears the exact instance the claim names (a late receipt cannot clear a newer same-text handoff);
+// a nil claim clears whichever handoff is current. The pointer is the one stored at read time, so a record restored
+// from storage keeps the same identity within the loaded state.
+func (s *stateFile) consumeHandoff(id string, claim *handoffClaim) bool {
+	return s.update(id, func(v *sessionState) bool {
+		if v.PendingHandoff == nil {
+			return false
+		}
+		if claim != nil && v.PendingHandoff != claim.h {
+			return false
+		}
+		v.PendingHandoff = nil
 		return true
 	})
 }

@@ -33,6 +33,7 @@ type toldBy struct {
 	manager string
 	conn    *byte
 	seq     uint64
+	seen    bool
 }
 
 // cardTitles are a card's titles and whose they are, as its manager said of the occurrence of the card created at.
@@ -68,6 +69,10 @@ type ToldHost interface {
 func (b *ToldBook) Of(h ToldHost, machine string) sessioncache.Told {
 	b.mu.Lock()
 	said, ok := b.said[machine]
+	if ok && !said.seen {
+		said.seen = true
+		b.said[machine] = said
+	}
 	b.mu.Unlock()
 	if owner, listed := h.Owner(machine); !ok || !listed || owner != said.manager {
 		return sessioncache.Told{}
@@ -115,9 +120,10 @@ func (b *ToldBook) Take(h ToldHost, machine, manager string, conn *byte, ids []w
 	if !b.valid(h, machine, manager, conn) { // replaced, ended, or handed over while its list was on the way
 		if hadWas && (was.manager != manager || was.conn != conn) {
 			wasValid := b.valid(h, machine, was.manager, was.conn)
-			restored, cleared := false, false
+			restored, cleared, seen := false, false, false
 			b.mu.Lock()
 			if cur, ok := b.said[machine]; ok && cur.seq == now.seq {
+				seen = cur.seen
 				if wasValid {
 					b.said[machine] = was
 					restored = true
@@ -135,20 +141,25 @@ func (b *ToldBook) Take(h ToldHost, machine, manager string, conn *byte, ids []w
 				}
 				b.mu.Unlock()
 			}
-			if cleared && b.ownedBy(h, machine, was.manager) {
-				b.gone(h, machine, was.Told)
+			if restored && !cleared {
+				if seen {
+					b.undoSeen(h, machine, now.Told, was.Told)
+				}
+			} else if cleared {
+				b.goneWithRead(h, machine, was.Told, b.ownedBy(h, machine, was.manager), now.Told, seen)
 			}
 			return func() {}
 		}
-		cleared := false
+		cleared, seen := false, false
 		b.mu.Lock()
 		if cur, ok := b.said[machine]; ok && cur.seq == now.seq {
+			seen = cur.seen
 			delete(b.said, machine)
 			cleared = true
 		}
 		b.mu.Unlock()
-		if cleared && hadWas && b.ownedBy(h, machine, was.manager) {
-			b.gone(h, machine, was.Told) // which it may have taken back
+		if cleared {
+			b.goneWithRead(h, machine, was.Told, hadWas && b.ownedBy(h, machine, was.manager), now.Told, seen)
 		}
 		return func() {}
 	}
@@ -217,12 +228,35 @@ func (b *ToldBook) forget(h ToldHost, which func(machine string, said toldBy) bo
 
 // gone sends the extensions what read otherwise while was was said of machine, of which nothing is said now.
 func (b *ToldBook) gone(h ToldHost, machine string, was sessioncache.Told) {
-	if !was.Alike(sessioncache.Told{}, h.Rows(machine)) {
+	b.goneWithRead(h, machine, was, true, sessioncache.Told{}, false)
+}
+
+func (b *ToldBook) goneWithRead(h ToldHost, machine string, was sessioncache.Told, wasOwned bool, read sessioncache.Told, readObserved bool) {
+	hidden := sessioncache.Told{}
+	rows := h.Rows(machine)
+	sendSessions := wasOwned && !was.Alike(hidden, rows)
+	endCursors := wasOwned && !was.Same(hidden)
+	if readObserved {
+		sendSessions = sendSessions || !read.Alike(hidden, rows)
+		endCursors = endCursors || !hidden.Has(read)
+	}
+	if sendSessions {
 		h.SendSessions(machine)
 	}
-	if !was.Same(sessioncache.Told{}) {
+	if endCursors {
 		h.EndCursors()
+	}
+	if wasOwned && !was.Same(hidden) {
 		b.sendCards(h, machine, was, sessioncache.Told{})
+	}
+}
+
+func (b *ToldBook) undoSeen(h ToldHost, machine string, said, kept sessioncache.Told) {
+	if !said.Alike(kept, h.Rows(machine)) {
+		h.SendSessions(machine)
+	}
+	if !kept.Has(said) {
+		h.EndCursors()
 	}
 }
 

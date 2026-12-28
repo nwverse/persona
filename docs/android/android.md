@@ -163,6 +163,18 @@ Back closes the drawer or overlay first, pops drill-downs, returns from a Person
 and returns from a directly opened Agent to the Agents list. Deep links, shortcuts, widgets and notifications use the
 existing route and session identities and their return paths. Assistant and Agents remain the two logical home destinations.
 
+### Sidebar compatibility on upgrade (#48458)
+
+For people using the Android drawer while a server upgrade is pending, a server that advertises only
+`navigation_sidebar_visibility_v1` still uses the original omission-based layout. Overview, Inbox, Tasks and
+Personal To-dos stay in the main list when available. The other existing destinations start under More.
+Explicit placement, groups, omissions and local visibility choices still apply. Published pages retain their opt-in.
+The drawer and organizer share the same display inputs. Inferred defaults never enter a page order or a write.
+
+A read-only connection uses the same display rules as a writable one. Disconnecting keeps the last confirmed
+mode for that session. On a v2 server the enabled list remains authoritative, including an empty list.
+Without a confirmed v1-only handshake, no legacy entries are added.
+
 ### Morning Overview and Agents Highlights (#47544)
 
 Overview serves people checking their day. Computers uses the live machine roster for online status and fresh samples
@@ -1294,6 +1306,15 @@ and it waits while an older page or a fold's range is on its way. The continuity
 transcript changes; duration metadata and realtime display rows also reuse unchanged inputs instead of rebuilding per
 session-list event. Item aliases and live overlays invalidate the display projection whenever they change.
 
+Assistant conversation feeds (`TasksStore`): an open conversation keeps every card it loaded. When its page closes, the feed is
+cut to its newest 2,000 cards and 4,000,000 characters at once, not with its next card, which may never come. Feeds nobody
+reads share those 4,000,000 characters and number at most 24; the least recently used are forgotten first. The main chat
+widget (what it reads of the main conversation also serves the Overview) and the assist overlay read a feed with no page open:
+they collect `feedsFor`, and the feed is cut like a closed one's but not forgotten until they stop. A cut or forgotten feed is
+read whole again when its conversation is opened; until the hub answers, or offline, a forgotten one shows no cards. A
+reconnect reads the feeds still held, except those that were cut and that nobody reads. Tests: `FeedRetentionTest`,
+`StoreMainChatTrayTest`.
+
 An inbox with a hub connection refreshes on inbox invalidations and reconnect, plus explicit page reads. Snapshot subscribers
 include the shell and capsule, so their count only starts a slow five-minute poll that backs up missed events. Transports
 without a hub event stream keep the 15-second polling fallback.
@@ -1305,6 +1326,11 @@ snapshots are trimmed from their oldest messages to stay under 512 KiB when save
 cached whole histories) are skipped before reading or decoding; such files are preserved but cannot provide offline first
 paint. The latest page and older-history cursors remain available online. Rolling back this change restores the previous
 cache-restore policy without a cache migration or data deletion.
+
+In memory, `LarkInboxRepository` keeps the windows on screen and the last four closed ones. `RealInboxRepository` has a copy of
+the messages of the last eight chats opened (`acceptLarkWindow`, `trimWindows`), for Hand to AI and for the manager a chat was
+opened as; a chat with a reply still to send keeps its copy until the reply is out, and one with a refused reply for as long
+as the outbox holds it.
 
 Inbox/assistant JSON requests stream into the decoder on `Dispatchers.IO`, without first retaining a complete byte array and string. A process-wide permit covers request through decoding, so simultaneous repositories and pairing scopes cannot accumulate buffered responses while waiting to parse. Waiting callers are cancellable; decoding checks both coroutine cancellation and the current pairing before reading chunks and before returning a result.
 
