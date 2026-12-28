@@ -29,7 +29,7 @@ func collectRuleComparison(st *store.State, ls *ledger.State, lookup entry.Priva
 		}
 		tier, reason := ledger.ComputeRulePrivacyTier(r, lookup, st.DomainRelabelVersion, map[string]string{})
 		out[id] = ruleComparisonRow{
-			Status: r.Status, ConfirmedBy: r.ConfirmedBy, Privacy: tier, PrivacyReason: reason,
+			Status: string(r.Status), ConfirmedBy: r.ConfirmedBy, Privacy: tier, PrivacyReason: reason,
 			Hard: r.Status == entry.LedgerStatusHard, ConfirmedHard: ledger.IsConfirmedHardRule(r),
 		}
 	}

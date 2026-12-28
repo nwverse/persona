@@ -126,9 +126,7 @@ func RunEvidenceBackfillCLI(opts EvidenceBackfillCLIOptions) (EvidenceBackfillCL
 		defer stStore.Close()
 		stStore.NoEvents = true
 		stStore.SetColdKeep(tierColdKeep(opts.StateDir))
-		if pending, perr := stStore.LiveDelta().PendingUpTo(); perr != nil {
-			return rep, fmt.Errorf("read live delta: %w", perr)
-		} else if len(pending) > 0 {
+		if pending, _ := stStore.LiveDelta().PendingUpTo(); len(pending) > 0 {
 			return rep, fmt.Errorf("live delta has %d pending event(s); drain before backfill", len(pending))
 		}
 		if err := stStore.EnsureColdFor(); err != nil {
@@ -354,7 +352,7 @@ func writeTreeSHA256(root, manifest string) error {
 		if err != nil {
 			return err
 		}
-		sum, err := fileSHA256(path)
+		sum, err := evidenceFileSHA256(path)
 		if err != nil {
 			return err
 		}
@@ -381,7 +379,7 @@ func verifyTreeSHA256(root, manifest string) error {
 		if !ok {
 			return errors.New("invalid backup hash manifest")
 		}
-		got, err := fileSHA256(filepath.Join(root, filepath.FromSlash(rel)))
+		got, err := evidenceFileSHA256(filepath.Join(root, filepath.FromSlash(rel)))
 		if err != nil {
 			return err
 		}
@@ -392,7 +390,7 @@ func verifyTreeSHA256(root, manifest string) error {
 	return nil
 }
 
-func fileSHA256(path string) (string, error) {
+func evidenceFileSHA256(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
