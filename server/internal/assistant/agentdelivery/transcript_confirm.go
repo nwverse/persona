@@ -2,6 +2,7 @@ package agentdelivery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -24,6 +25,9 @@ func RelayTranscriptPageParams(sessionID string, beforeSeq int) map[string]any {
 	return map[string]any{"session_id": sessionID, "before_seq": beforeSeq, "limit": 200, "lazy_images": true}
 }
 
+// ErrRelayScanPending means a bounded pass made progress but needs another batch.
+var ErrRelayScanPending = errors.New("transcript verification truncated")
+
 // ConfirmRelayTranscript reads backward until it finds the relay or covers the attempt window.
 // It returns an error when a read fails or the scan cannot cover that window.
 func ConfirmRelayTranscript(
@@ -35,11 +39,28 @@ func ConfirmRelayTranscript(
 	maxPages int,
 	fetch func(ctx context.Context, page, beforeSeq int) (items []proto.Item, hasMore bool, err error),
 ) (bool, error) {
+	var start, end int
+	return ScanRelayTranscript(ctx, onceID, from, text, want, todoDeliveryID, triedAt, clockSlack,
+		approvalResult, fromConversation, maxPages, &start, &end, fetch)
+}
+
+// ScanRelayTranscript resumes a pass over append-only history. Read the tail
+// first on every batch so an item appended between checks cannot be skipped.
+func ScanRelayTranscript(
+	ctx context.Context,
+	onceID, from, text, want, todoDeliveryID string,
+	triedAt time.Time,
+	clockSlack time.Duration,
+	approvalResult, fromConversation bool,
+	maxPages int,
+	start, end *int,
+	fetch func(ctx context.Context, page, beforeSeq int) (items []proto.Item, hasMore bool, err error),
+) (bool, error) {
 	if maxPages <= 0 {
 		maxPages = 5
 	}
 	cutoff := triedAt.Add(-clockSlack)
-	var beforeSeq int
+	var beforeSeq, newest int
 	for page := range maxPages {
 		if page > 0 {
 			if err := ctx.Err(); err != nil {
@@ -49,6 +70,9 @@ func ConfirmRelayTranscript(
 		items, hasMore, err := fetch(ctx, page, beforeSeq)
 		if err != nil {
 			return false, err
+		}
+		if page == 0 && len(items) > 0 {
+			newest = items[len(items)-1].Seq
 		}
 		sawOlder := false
 		for _, it := range items {
@@ -116,6 +140,11 @@ func ConfirmRelayTranscript(
 			return false, fmt.Errorf("transcript verification cursor stalled before %s (seq=%d)", triedAt.Format(time.RFC3339), oldestSeq)
 		}
 		beforeSeq = oldestSeq
+		// Skip only a contiguous range already covered by this pass.
+		if *start > 1 && *start < oldestSeq && oldestSeq <= *end && *end <= newest {
+			beforeSeq = *start
+		}
 	}
-	return false, fmt.Errorf("transcript verification truncated before %s (has_more)", triedAt.Format(time.RFC3339))
+	*start, *end = beforeSeq, newest
+	return false, fmt.Errorf("%w before %s (has_more)", ErrRelayScanPending, triedAt.Format(time.RFC3339))
 }

@@ -548,13 +548,13 @@ func TestRelayFailedReadWaitsForLateTranscript(t *testing.T) {
 	if got := triesOf(f, tries); len(got) != 1 || reads != 1 {
 		t.Fatalf("before the scheduled check: tries %v, transcript reads %d, want one of each", got, reads)
 	}
-	advanceRelayLook(t, s, "conv1", 1)
+	advanceRelayLook(t, s, "conv1", 0)
 	drainRelayTest(t, s, idle) // readable now, but the line has not been written yet
 	if got := triesOf(f, tries); len(got) != 1 {
 		t.Fatalf("retried after an early transcript miss: %v", got)
 	}
 	f.setItems([]proto.Item{{Role: "user", Kind: proto.KindText, Text: relayDeliveryText(msg, quoteWords{}), TS: time.Now()}}...)
-	advanceRelayLook(t, s, "conv1", 2)
+	advanceRelayLook(t, s, "conv1", 1)
 	drainRelayTest(t, s, idle)
 	if got := triesOf(f, tries); len(got) != 1 || s.queuedFor("conv1") != 0 {
 		t.Fatalf("late line did not settle the relay: tries %v, queue depth %d", got, s.queuedFor("conv1"))
@@ -578,6 +578,13 @@ func TestRelayRetriesAfterBoundedUnreadableTranscript(t *testing.T) {
 	for look := 1; look < relayLookLimit; look++ {
 		if got := triesOf(f, tries); len(got) != 1 {
 			t.Fatalf("retried before the look budget expired: %v", got)
+		}
+		advanceRelayLook(t, s, "conv1", 0)
+		drainRelayTest(t, s, idle)
+	}
+	for look := range relayLookLimit {
+		if len(triesOf(f, tries)) != 1 {
+			t.Fatal("unreadable transcript counted as a miss")
 		}
 		advanceRelayLook(t, s, "conv1", look)
 		drainRelayTest(t, s, idle)
@@ -962,5 +969,91 @@ func TestStopDoubtfulMixedDigestDoesNotResendStoppedTask(t *testing.T) {
 	}
 	if got := storedSupervisePending(t, s)[other.id()]; got.Key != other.Key {
 		t.Fatalf("the other mixed signal was not replayed after the doubtful head failed: %+v", got)
+	}
+}
+
+func TestRelayScanAcrossRestart(t *testing.T) {
+	for _, scenario := range []string{"found", "missing", "late", "read failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			store := &memStore{}
+			at := time.Now().UTC()
+			idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+			msg := relayMsg{From: "conv2", Tool: "conversation_send", Text: "first", At: at, TriedAt: at, Looks: relayLookLimit - 1}
+			items := make([]proto.Item, 13)
+			for i := range items {
+				items[i] = proto.Item{Seq: i + 1, TS: at, Role: "user", Kind: proto.KindText, Text: "other"}
+			}
+			if scenario == "found" {
+				items[1].Text = relayDeliveryText(msg, quoteWords{})
+			}
+			s, f := newQuietServiceOn(t, store)
+			s.queueRelay("conv1", msg)
+			f.relayPageSize = 1
+			f.setItems(items...)
+			drainRelayTest(t, s, idle)
+			stopRelayTimer(s, "conv1")
+			if f.sentTo("conv1") != 0 || s.queuedFor("conv1") != 1 {
+				t.Fatal("partial verification retired or resent the relay")
+			}
+			restarted, node := newQuietServiceOn(t, store)
+			t.Cleanup(func() { stopRelayTimer(restarted, "conv1") })
+			node.relayPageSize = 1
+			if scenario == "late" {
+				items = append(items, proto.Item{Seq: 14, TS: at, Role: "user", Kind: proto.KindText, Text: relayDeliveryText(msg, quoteWords{})})
+			}
+			node.setItems(items...)
+			if scenario == "read failure" {
+				node.itemsFail = 1
+			}
+			drainRelayTest(t, restarted, idle)
+			advanceRelayLook(t, restarted, "conv1", relayLookLimit-1)
+			drainRelayTest(t, restarted, idle)
+			wantSent, wantQueued := 0, 0
+			if scenario == "missing" {
+				wantSent = 1
+			}
+			if scenario == "read failure" {
+				wantQueued = 1
+			}
+			if node.sentTo("conv1") != wantSent || restarted.queuedFor("conv1") != wantQueued {
+				t.Fatalf("sent %d, queued %d", node.sentTo("conv1"), restarted.queuedFor("conv1"))
+			}
+		})
+	}
+}
+
+func TestRelayUnknownDoesNotResend(t *testing.T) {
+	s, f := newQuietService(t)
+	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
+	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+	at := time.Now().UTC()
+	s.queueRelay("conv1", relayMsg{From: "conv2", Tool: "conversation_send", Text: "first", At: at, TriedAt: at, Looks: relayLookLimit - 1})
+	f.itemsFail = 4
+	drainRelayTest(t, s, idle)
+	if f.sentTo("conv1") != 0 || s.queuedFor("conv1") != 1 {
+		t.Fatal("read failure authorized a retry")
+	}
+	s.queueRelay("conv1", relayMsg{From: "conv2", Tool: "conversation_send", Text: "second", At: at.Add(time.Second)})
+	s.queueRelay("conv1", relayMsg{From: "conv3", Tool: "conversation_send", Text: "independent", At: at.Add(2 * time.Second)})
+	drainRelayTest(t, s, idle)
+	if got := f.notices(); len(got) != 1 || !strings.Contains(got[0], "independent") {
+		t.Fatalf("unexpected delivery order %q", got)
+	}
+}
+
+func TestRelayScanOrderingExpires(t *testing.T) {
+	s, _ := newQuietService(t)
+	now := time.Now().UTC()
+	head := relayMsg{Tool: "conversation_send", From: "source", TriedAt: now, QueuedAt: now, LookAfter: now.Add(time.Hour), ScanFrom: 3, ScanThrough: 30}
+	next := relayMsg{Tool: "conversation_send", From: "source", QueuedAt: now.Add(time.Second)}
+	b := &s.relays
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.st.Queue = map[string][]relayMsg{"conv1": {head, next}}
+	if i, _ := b.pickLocked("conv1", false, now.Add(time.Second), false); i != -1 {
+		t.Fatalf("same sender passed the pending scan at index %d", i)
+	}
+	if i, _ := b.pickLocked("conv1", false, now.Add(relayRankMaxWait), false); i != 1 {
+		t.Fatalf("aged scan blocked queued work, selected %d", i)
 	}
 }

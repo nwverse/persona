@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -20,7 +21,7 @@ import (
 
 // Every try carries the same once_id. The node caches the receipt until expiry or restart.
 // The queue also saves the start of a try before sending and checks the transcript when the outcome is in doubt.
-// A line can appear late even after a successful read, so both a miss and a read error get another look.
+// A line can appear late even after a successful read, so only complete misses count toward a retry.
 const (
 	relayCheckWait = 15 * time.Second
 	relayLookGap   = 10 * time.Second
@@ -88,7 +89,12 @@ func relayWords(s string) string { return agentdelivery.RelayWords(s) }
 // It bypasses the manager's database history cache on the active source so freshly written turns are visible before
 // debounced session revision updates arrive. An incomplete scan returns an error. A miss can still be a late write.
 func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
-	text := strings.TrimSpace(relayDeliveryText(msg, s.quoteWords(context.Background(), msg.Quote)))
+	msg.ScanFrom, msg.ScanThrough = 0, 0
+	return scanRelay(s, machine, to, &msg)
+}
+
+func scanRelay(s *Service, machine, to string, msg *relayMsg) (bool, error) {
+	text := strings.TrimSpace(relayDeliveryText(*msg, s.quoteWords(context.Background(), msg.Quote)))
 	want := relayWords(text)
 	approvalResult := msg.Tool == askAnswerTool && strings.HasPrefix(msg.From, approvalResultFrom)
 	if approvalResult {
@@ -96,9 +102,9 @@ func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 	}
 	ctx, cancel := context.WithTimeout(withLiveHistoryRead(context.Background()), relayCheckWait)
 	defer cancel()
-	return agentdelivery.ConfirmRelayTranscript(ctx, relayMsgID(to, msg), msg.From, text, want, msg.TodoDeliveryID,
+	return agentdelivery.ScanRelayTranscript(ctx, relayMsgID(to, *msg), msg.From, text, want, msg.TodoDeliveryID,
 		supervisequeue.TranscriptCutoffSince(msg.TriedAt, msg.DoubtedAt), relayClockSlack, approvalResult,
-		msg.Tool == "conversation_send" || msg.Tool == "conversation_new", 10,
+		msg.Tool == "conversation_send" || msg.Tool == "conversation_new", 10, &msg.ScanFrom, &msg.ScanThrough,
 		func(ctx context.Context, _, beforeSeq int) ([]proto.Item, bool, error) {
 			var page historyPage
 			err := s.call(ctx, machine, DeviceSessionItems, agentdelivery.RelayTranscriptPageParams(to, beforeSeq), &page)
@@ -155,16 +161,35 @@ func (s *Service) releaseStaleQueuedOwnerTurn(machine, to string, tried time.Tim
 // lookForRelay notes a match as delivered. Otherwise it advances the relay's look schedule and returns the wait
 // before the next transcript check.
 func (s *Service) lookForRelay(machine, to string, msg *relayMsg) (bool, time.Duration) {
-	landed, err := s.relayArrived(machine, to, *msg)
-	if landed && s.confirmTodoRelay(context.Background(), *msg) {
+	landed, err := scanRelay(s, machine, to, msg)
+	if err != nil {
+		return false, deferRelayScan(s, to, msg, err)
+	}
+	msg.ScanFrom, msg.ScanThrough, msg.ReadFailures = 0, 0, 0
+	if landed {
+		if !s.confirmTodoRelay(context.Background(), *msg) {
+			return false, deferRelayScan(s, to, msg, errors.New("pending to-do acknowledgment"))
+		}
 		s.logf("relay to %s: transcript confirmed a try in doubt; queue retirement pending", short(to))
 		s.relayDelivered(context.Background(), to, *msg)
 		return true, 0
 	}
-	if err != nil {
+	return false, s.advanceRelayLookFor(machine, to, msg)
+}
+
+// An incomplete read cannot authorize another send, even on the last look.
+func deferRelayScan(s *Service, to string, msg *relayMsg, err error) time.Duration {
+	wait := relayLookGap
+	msg.Looks = min(msg.Looks, relayLookLimit-1)
+	if errors.Is(err, agentdelivery.ErrRelayScanPending) {
+		msg.ReadFailures = 0
+	} else {
+		msg.ReadFailures = min(msg.ReadFailures+1, relayLookLimit)
+		wait *= 1 << msg.ReadFailures
 		s.logf("relay to %s: message %s: transcript check failed: %v", short(to), relayMsgID(to, *msg), err)
 	}
-	return false, s.advanceRelayLookFor(machine, to, msg)
+	msg.LookAfter = s.relays.clock().UTC().Add(wait)
+	return wait
 }
 
 func (s *Service) advanceRelayLook(to string, msg *relayMsg) time.Duration {
@@ -223,10 +248,14 @@ func (s *Service) confirmSupervisionRelay(ctx context.Context, machine, to strin
 		s.relayDelivered(ctx, to, *msg)
 		return true, 0
 	}
-	if err != nil {
-		s.logf("relay to %s: transcript check failed: %v", short(to), err)
-	}
 	msg.DeliveryQueued = res.Queued || msg.DeliveryQueued
+	if err != nil || landed {
+		if err == nil {
+			err = errors.New("pending to-do acknowledgment")
+		}
+		// A direct check has no saved cursor. The queued pass starts at the tail.
+		return false, deferRelayScan(s, to, msg, fmt.Errorf("initial confirmation: %v", err))
+	}
 	return false, s.advanceRelayLookFor(machine, to, msg)
 }
 
@@ -269,6 +298,7 @@ func (s *Service) recordQueuedDoubt(to string, msg *relayMsg) {
 			}
 			q[i].Looks, q[i].LookAfter, q[i].ConfirmFails = msg.Looks, msg.LookAfter, msg.ConfirmFails
 			q[i].DeliveryQueued = msg.DeliveryQueued
+			q[i].ScanFrom, q[i].ScanThrough, q[i].ReadFailures = msg.ScanFrom, msg.ScanThrough, msg.ReadFailures
 			b.st.Queue[to] = q
 			s.saveRelayBestEffortLocked()
 			break
@@ -346,6 +376,7 @@ func (s *Service) tryQueuedRelay(ctx context.Context, machine, to string, head *
 func (msg *relayMsg) clearAttemptState() {
 	msg.TriedAt, msg.DoubtedAt, msg.LookAfter = time.Time{}, time.Time{}, time.Time{}
 	msg.Looks, msg.ConfirmFails, msg.DeliveryQueued = 0, 0, false
+	msg.ScanFrom, msg.ScanThrough, msg.ReadFailures = 0, 0, 0
 }
 
 // tryQueuedRelayText separates the durable queue identity from the exact text
@@ -361,6 +392,7 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 		s.handovers.Retried(msg.Handover)
 	}
 	msg.Looks, msg.LookAfter, msg.DeliveryQueued = 0, time.Time{}, false
+	msg.ScanFrom, msg.ScanThrough, msg.ReadFailures = 0, 0, 0
 
 	// The draining head is reserved for this try. A manager stopped during the send must find the mark on restart.
 	b := &s.relays
@@ -425,10 +457,10 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	if confirmed {
 		return msg, 0, nil
 	}
-	if !msg.DeliveryQueued && (!previous.TriedAt.IsZero() || !previous.DoubtedAt.IsZero()) {
+	if msg.ReadFailures == 0 && !msg.DeliveryQueued && (!previous.TriedAt.IsZero() || !previous.DoubtedAt.IsZero()) {
 		msg.ConfirmFails++
 	}
-	if !msg.DeliveryQueued && msg.ConfirmFails >= supervisionConfirmRetryLimit {
+	if msg.ReadFailures == 0 && !msg.DeliveryQueued && msg.ConfirmFails >= supervisionConfirmRetryLimit {
 		_ = s.rollbackSupervisionHold(context.Background(), to, res.holdLease)
 		s.dropPendingSupervisionHold(context.Background(), to, relayMsgID(to, msg))
 		return msg, 0, errSupervisionConfirmExhausted

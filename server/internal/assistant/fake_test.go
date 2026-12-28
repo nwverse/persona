@@ -96,7 +96,8 @@ type fakeHub struct {
 	omitSentItems        bool                         // suppress sentItems writes to simulate RPC success without a transcript item
 	page                 func(turns int) []proto.Item // when set, session.items answers with this instead (a real transcript's PageTurns)
 	pageTurns            bool                         // and only the last n turns of it to "turns": n, as the node does (else all of it)
-	itemsPage            int                          // > 0: session.items with after_seq pages them by seq, this many a page
+	relayPageSize        int
+	itemsPage            int // > 0: session.items with after_seq pages them by seq, this many a page
 	calls                []DeviceCall
 	known                map[string]bool  // conversations the nodes have
 	made                 int              // conversations started, for the next id
@@ -578,6 +579,16 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		exists := slices.ContainsFunc(list, func(s proto.Session) bool { return sessionNamesID(s, sid) })
 		return json.Marshal(map[string]any{"exists": exists})
 	case DeviceSessionItems:
+		if f.relayPageSize > 0 {
+			end := len(f.items)
+			if before, ok := a["before_seq"].(float64); ok {
+				for end > 0 && f.items[end-1].Seq >= int(before) {
+					end--
+				}
+			}
+			start := max(0, end-f.relayPageSize)
+			return json.Marshal(map[string]any{"items": f.items[start:end], "has_more": start > 0})
+		}
 		if after, ok := a["after_seq"].(float64); ok && f.itemsPage > 0 {
 			page := []proto.Item{}
 			for _, it := range f.items {

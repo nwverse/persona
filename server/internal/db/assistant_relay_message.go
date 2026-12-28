@@ -77,6 +77,10 @@ type RelayMessage[Request, Reply any] struct {
 	ConfirmFails int       `json:"confirm_fails,omitempty"`
 	// DeliveryQueued records that the logical input queue or runtime accepted this exact send for later execution.
 	DeliveryQueued bool `json:"delivery_queued,omitempty"`
+	// Inclusive sequence range checked during the current transcript pass.
+	ScanFrom     int `json:"scan_from,omitempty"`
+	ScanThrough  int `json:"scan_through,omitempty"`
+	ReadFailures int `json:"read_failures,omitempty"`
 	// ReviewRefusal retains a terminal refusal while its task receipt cannot
 	// be written. A drain retries only the ledger write, never the send.
 	ReviewRefusal assistantwire.TaskResultState `json:"review_refusal,omitempty"`

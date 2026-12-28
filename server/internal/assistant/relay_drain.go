@@ -188,9 +188,24 @@ func (b *relayBook) msgBackoffLocked(to string, msg relayMsg, now time.Time) tim
 func (b *relayBook) pickLocked(to string, lead bool, now time.Time, urgentRelay bool, closed ...bool) (i int, wait time.Duration) {
 	q := b.st.Queue[to]
 	last, hasStuck := b.stuck[to]
+	// Keep routine messages from the same sender ordered during verification.
+	// A persistent read outage must not indefinitely fence the rest of the queue.
+	pending := make(map[string]time.Time)
+	for _, m := range q {
+		if m.Tool == "conversation_send" && !m.Withdrawn && m.From != "" && m.ReadFailures < relayLookLimit &&
+			now.Sub(m.queuedSince()) < relayRankMaxWait && (m.ScanFrom > 0 || m.ReadFailures > 0 || m.Looks > 0) {
+			if at := pending[m.From]; at.IsZero() || m.queuedSince().Before(at) {
+				pending[m.From] = m.queuedSince()
+			}
+		}
+	}
 	items := make([]supervisequeue.RelayCandidate, len(q))
 	for j, m := range q {
 		lookAfter, backoff := m.LookAfter.Sub(now), b.msgBackoffLocked(to, m, now)
+		if at := pending[m.From]; !at.IsZero() && m.Tool == "conversation_send" && m.queuedSince().After(at) &&
+			!m.Owner && !relaypriority.RelaySkipsPresence(urgentRelay, m.Priority) {
+			backoff = max(backoff, relayLookGap)
+		}
 		if m.Withdrawn {
 			lookAfter, backoff = 0, 0
 		}
