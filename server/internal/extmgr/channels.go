@@ -276,37 +276,42 @@ func (h *Manager) feishuChannelFromBotView(ctx context.Context, v feishuBotView)
 	return out
 }
 
-// voiceChannel is the first voice plugin, a switched-on one first, as a channel (it talks with its own model, so it
-// does not use the hub's pipeline: listed, set up on its plugin's page).
+// The registry admits at most one active owner. A disabled channel
+// remains visible for setup when there is no active owner.
+func (ps *extensions) voiceProvider() *extension.Extension {
+	if ps == nil {
+		return nil
+	}
+	var provider *extension.Extension
+	for _, p := range ps.reg.Snapshots() {
+		if p.Problem == "" && len(p.Manifest.Items("voice")) > 0 && (provider == nil || p.Record.Enabled) {
+			provider = p
+		}
+	}
+	return provider
+}
+
 func (h *Manager) voiceChannel(ctx context.Context) (channel.View, bool) {
-	if h.extensions == nil {
+	p := h.extensions.voiceProvider()
+	if p == nil {
 		return channel.View{}, false
 	}
-	list := h.extensions.reg.Snapshots()
-	// The built-in voice is there, off, on every hub: one that is on goes first.
-	on := slices.DeleteFunc(slices.Clone(list), func(p *extension.Extension) bool { return !p.Record.Enabled })
-	for _, p := range append(on, list...) {
-		v := h.extensions.view(ctx, p)
-		if v.Kind != "voice" {
-			continue
-		}
-		l := h.botLang(ctx)
-		out := channel.View{ID: "voice", Name: i18n.T(l, "hub-channels.voice_name"), Kind: channel.KindVoice, Source: channel.SourcePlugin, Plugin: p.Record.ID, Installed: true,
-			Enabled: p.Record.Enabled, Bind: channel.BindNone, ReadOnly: true, Description: i18n.T(l, "hub-channels.voice_description"),
-			Capabilities: channel.Capabilities{VoiceIn: true, Format: channel.FormatPlain, Asks: channel.AsksNone}}
-		switch v.Status {
-		case extensionDisabled:
-			out.State = channel.StateDisabled
-		case extensionNeedsSetup: // no realtime service set up yet (voice_extension.go)
-			out.State = channel.StateNotConnected
-		case host.StateRunning, host.StateStopped, host.StateStarting:
-			out.State = channel.StateConnected
-		default:
-			out.State, out.Error = channel.StateError, v.Error
-		}
-		return out, true
+	v := h.extensions.view(ctx, p)
+	l := h.botLang(ctx)
+	out := channel.View{ID: "voice", Name: i18n.T(l, "hub-channels.voice_name"), Kind: channel.KindVoice, Source: channel.SourcePlugin, Plugin: p.Record.ID, Installed: true,
+		Enabled: p.Record.Enabled, Bind: channel.BindNone, ReadOnly: true, Description: i18n.T(l, "hub-channels.voice_description"),
+		Capabilities: channel.Capabilities{VoiceIn: true, Format: channel.FormatPlain, Asks: channel.AsksNone}}
+	switch v.Status {
+	case extensionDisabled:
+		out.State = channel.StateDisabled
+	case extensionNeedsSetup: // no realtime service set up yet (voice_extension.go)
+		out.State = channel.StateNotConnected
+	case host.StateRunning, host.StateStopped, host.StateStarting:
+		out.State = channel.StateConnected
+	default:
+		out.State, out.Error = channel.StateError, v.Error
 	}
-	return channel.View{}, false
+	return out, true
 }
 
 func (h *Manager) extensionChannelView(ctx context.Context, pc extensionChannel) channel.View {
