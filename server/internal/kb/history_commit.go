@@ -35,13 +35,7 @@ func historyDigest(v any) string {
 // Handoff binds a verified account to the existing approval. This operation
 // cannot approve a plan, clear STOP, or reset an old checkpoint.
 func (a historyAssets) Handoff(ctx context.Context, source, owner string, media bool, confirmed *time.Time) (bool, error) {
-	s := a.e.Store
-	s.historyMu.Lock()
-	defer s.historyMu.Unlock()
-	return a.handoff(ctx, source, owner, media, confirmed)
-}
-
-func (a historyAssets) handoff(ctx context.Context, source, owner string, media bool, confirmed *time.Time) (bool, error) {
+	revision := a.HistoryRevision()
 	if owner == "" || ctx.Err() != nil || a.ReadOnly() || !a.active(ctx, source, media) {
 		return false, ErrHistoryNotApproved
 	}
@@ -73,14 +67,17 @@ func (a historyAssets) handoff(ctx context.Context, source, owner string, media 
 	if confirmed == nil {
 		return false, nil
 	}
-	if !p.ApprovedAt().Equal(*confirmed) {
+	s := a.e.Store
+	s.historyMu.Lock()
+	defer s.historyMu.Unlock()
+	if ctx.Err() != nil || s.historyRevision != revision || !p.ApprovedAt().Equal(*confirmed) {
 		return false, ErrHistoryNotApproved
 	}
 	p.record.OwnerDigest, p.record.HandoffDigest = account, digest
 	if err := p.save(a.DataDir()); err != nil {
 		return false, err
 	}
-	a.e.Store.historyRevision++
+	s.historyRevision++
 	return true, nil
 }
 
@@ -97,20 +94,22 @@ func (a historyAssets) CommitPage(ctx context.Context, page assistantwire.KBHist
 		return ErrHistoryNotApproved
 	}
 	_, err := a.writeHistory(ctx, page.Read, page.Messages, page.Window, func(publish func() (int, error)) (int, error) {
+		// Recheck the account after the last potentially slow consent read.
+		// Once locked, only the revision and local publication checks remain.
+		if ok, err := a.Handoff(ctx, page.Read.Source, page.Owner, page.Media, nil); err != nil || !ok {
+			return 0, ErrHistoryNotApproved
+		}
+		if _, err := a.Authorize(ctx, page.Read); err != nil {
+			return 0, err
+		}
 		if err := page.Fence(nil); err != nil {
 			return 0, err
 		}
 		s := a.e.Store
 		s.historyMu.Lock()
 		defer s.historyMu.Unlock()
-		if page.Revision != s.historyRevision {
+		if page.Revision != s.historyRevision || !a.active(ctx, page.Read.Source, page.Media) {
 			return 0, ErrHistoryNotApproved
-		}
-		if ok, err := a.handoff(ctx, page.Read.Source, page.Owner, page.Media, nil); err != nil || !ok {
-			return 0, ErrHistoryNotApproved
-		}
-		if _, err := a.Authorize(ctx, page.Read); err != nil {
-			return 0, err
 		}
 		previous, _, err := s.HistoryState(id)
 		if err != nil || !reflect.DeepEqual(previous, page.Previous) {

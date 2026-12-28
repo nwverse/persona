@@ -88,12 +88,12 @@ func (s *stepReview) review(ctx context.Context, h knowledgeuihost.Host, tools k
 			continue
 		}
 		owner, fence, err := bind(ctx, src.ID)
-		if err != nil || owner == "" || fence(nil) != nil {
+		if err != nil || owner == "" {
 			return blocked, nil
 		}
 		key := disclosure{owner: owner, media: settings.Media.Allows() && src.Media, generated: p.GeneratedAt(), revision: a.HistoryRevision()}
 		allowed, err := a.Handoff(ctx, src.ID, owner, key.media, nil)
-		if err != nil {
+		if err != nil || fence(nil) != nil || key.revision != a.HistoryRevision() {
 			return blocked, nil
 		}
 		if allowed {

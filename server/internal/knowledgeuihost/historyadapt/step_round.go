@@ -208,19 +208,19 @@ func (r *stepRound) current(ctx context.Context, s *boundSource) error {
 	if _, stop := r.assets.ReadStop(); stop {
 		return history.ErrHistoryNotApproved
 	}
+	if ok, err := r.assets.Handoff(ctx, s.config.Name, s.owner, s.media, nil); err != nil || !ok {
+		return history.ErrHistoryNotApproved
+	}
 	if err := s.fence(nil); err != nil {
 		return err
 	}
-	if ok, err := r.assets.Handoff(ctx, s.config.Name, s.owner, s.media, nil); err != nil || !ok {
+	if r.assets.HistoryRevision() != r.revision {
 		return history.ErrHistoryNotApproved
 	}
 	return nil
 }
 
 func (r *stepRound) authorized(ctx context.Context, c *boundChat) error {
-	if err := r.current(ctx, c.source); err != nil {
-		return err
-	}
 	if _, err := r.assets.Authorize(ctx, c.read); err != nil {
 		return err
 	}
@@ -228,7 +228,7 @@ func (r *stepRound) authorized(ctx context.Context, c *boundChat) error {
 	if err != nil || !reflect.DeepEqual(prev, c.previous) {
 		return history.ErrHistoryNotApproved
 	}
-	return nil
+	return r.current(ctx, c.source)
 }
 
 func (r *stepRound) request(ctx context.Context, now time.Time) (stepRequest, error) {

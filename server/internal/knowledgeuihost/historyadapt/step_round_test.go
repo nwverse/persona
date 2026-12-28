@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -88,7 +89,9 @@ func newStepFixture(t *testing.T, kind string) *stepFixture {
 		if fn != nil && f.final != nil {
 			f.final()
 		}
-		if f.owner != owner || f.generation != 1 {
+		// As in Installation.BindMessaging, only preflight can call GET me.
+		// The publication callback holds the local generation locks.
+		if fn == nil && f.owner != owner || f.generation != 1 {
 			return errors.New("no longer active")
 		}
 		if fn == nil {
@@ -219,6 +222,114 @@ func TestStepRetiredPage(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStepAccountDuringGrantRead(t *testing.T) {
+	for _, action := range []string{"read", "commit"} {
+		t.Run(action, func(t *testing.T) {
+			f := newStepFixture(t, "dm")
+			ctx := t.Context()
+			reads := 0
+			e := &kb.Engine{Store: f.store, ConsentSelection: func() *kb.Selection {
+				reads++
+				// Commit first evaluates the messages, then checks the grant
+				// again after any downloads. Switch during the latter check.
+				if action == "read" || reads > 1 {
+					f.owner = "replacement"
+				}
+				sel := kb.Defaults()
+				return &sel
+			}}
+			a := e.HistoryAssets(func(context.Context, string, bool) bool { return true })
+			if action == "read" {
+				f.r.assets = a
+				err := f.send(ctx, stepResponse{Op: "read", Chat: f.c.view.Ref})
+				if err == nil || f.h.raw.Chat != "" {
+					t.Fatal("source was read from a changed account")
+				}
+				return
+			}
+			op := f.issue(t)
+			page, err := f.r.pending.prove(op)
+			if err != nil {
+				t.Fatal(err)
+			}
+			page.Owner, page.Revision, page.Fence = f.owner, f.r.revision, f.c.source.fence
+			if err := a.CommitPage(ctx, page); err == nil {
+				t.Fatal("accepted an account retired during authorization")
+			}
+			if _, ok, err := a.HistoryState(f.c.id); ok || err != nil || a.HasArchive(f.c.id) {
+				t.Fatal("account switch wrote a body or checkpoint", err)
+			}
+		})
+	}
+}
+
+func TestStepCompetingPublications(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		transition := rapid.SampledFrom([]string{"none", "stop and resume", "account", "generation", "selection"}).Draw(rt, "during identity lookup")
+		replay := rapid.Bool().Draw(rt, "body already durable")
+		f := newStepFixture(t, "dm")
+		ctx, a := t.Context(), f.h.assets
+		op := f.issue(t)
+		page, err := f.r.pending.prove(op)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		page.Owner, page.Revision = f.owner, f.r.revision
+		if replay {
+			if n, err := a.WriteHistory(ctx, page.Read, page.Messages, page.Window); err != nil || n != 1 {
+				rt.Fatal("archive before checkpoint", n, err)
+			}
+		}
+		change := sync.OnceValue(func() error {
+			switch transition {
+			case "stop and resume":
+				if err := a.WriteStop(assistantwire.KBHistoryStop{Code: "asked"}); err != nil {
+					return err
+				}
+				return a.RemoveStop()
+			case "account":
+				f.owner = "replacement"
+			case "generation":
+				f.generation++
+			case "selection":
+				f.store.ChangeHistoryConsent()()
+			}
+			return nil
+		})
+		page.Fence = func(fn func() error) error {
+			if fn == nil {
+				if err := change(); err != nil {
+					return err
+				}
+			}
+			return f.c.source.fence(fn)
+		}
+		// Both attempts use the same observed checkpoint. Neither can
+		// inherit a later approval, even if STOP has already disappeared.
+		var writers sync.WaitGroup
+		var results [2]error
+		for i := range results {
+			writers.Go(func() { results[i] = a.CommitPage(ctx, page) })
+		}
+		writers.Wait()
+		if err := change(); err != nil {
+			rt.Fatal(err)
+		}
+		want := transition == "none"
+		st, ok, err := a.HistoryState(f.c.id)
+		if err != nil || ok != want || (results[0] == nil || results[1] == nil) != want || results[0] == nil && results[1] == nil {
+			rt.Fatal("unexpected publication", results, ok, err)
+		}
+		if ok && (st.Cursor != "raw-cursor" || st.Read != 1 || st.Written != 0 && replay || st.Written != 1 && !replay) {
+			rt.Fatal("incorrect checkpoint")
+		}
+		chat, found := f.store.Chat(f.c.id)
+		if found != (replay || want) || found && (chat.Messages != 1 || chat.Pending != 0) {
+			rt.Fatal("lost or duplicated the body")
+		}
+	})
 }
 
 func TestStepWaitPreservesCursor(t *testing.T) {
