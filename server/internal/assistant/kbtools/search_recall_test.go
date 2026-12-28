@@ -723,19 +723,13 @@ func TestMainFactsSkipsFillerAndCredentialRequests(t *testing.T) {
 
 func TestMainFactsInterfaceFeedback(t *testing.T) {
 	h := newHost(t)
+	_, ref := archiveSemanticChat(t, h)
 	ctx := WithMemoryPersonal(t.Context(), true)
 	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
-		t.Error("feedback reached provider")
-		return nil
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "unrelated", Text: "Check the orchard irrigation schedule", Layer: "fact", Status: "active", SourceRef: ref}}}}
 	}))
-	for _, q := range []string{"你自己点开看看 根本没有？？", "看下图", "这里不对", "你再看看截图，还是找不到啊", "这个按钮在哪？", "怎么还是看不到", "如图，怎么回事", "这是什么？", "[图片] 图里这个呢？"} {
-		if got := c.mainFacts(ctx, q, func(context.Context, string) bool {
-			t.Error("feedback reached screening")
-			return true
-		}, func(context.Context, *kb.Engine, string) []memoryapp.Entry {
-			t.Error("feedback reached archive")
-			return nil
-		}); len(got) != 0 {
+	for _, q := range []string{"check it yourself, nothing there", "你自己点开看看 根本没有？？", "看下图", "这里不对", "你再看看截图，还是找不到啊", "这个按钮在哪？", "怎么还是看不到", "如图，怎么回事", "这是什么？", "[图片] 图里这个呢？"} {
+		if got := c.MainFacts(ctx, q, nil); len(got) != 0 {
 			t.Fatalf("unexpected recall for %q", q)
 		}
 	}

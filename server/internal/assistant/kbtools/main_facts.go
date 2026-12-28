@@ -90,7 +90,7 @@ func compactQuery(query string) string {
 
 func skipFactTurn(query string) bool {
 	compact := compactQuery(query)
-	return compact == "" || factFiller.MatchString(compact) || memoryapp.InterfaceFeedbackOnly(query)
+	return compact == "" || factFiller.MatchString(compact)
 }
 
 func memoryQueryAllowed(query string) bool {
