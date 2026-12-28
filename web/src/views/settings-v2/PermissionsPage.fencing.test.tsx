@@ -243,7 +243,7 @@ describe("PermissionsPage mutation and lifecycle fencing", () => {
       await act(async () => root.render(<PermissionsPage manager={activeManager} />));
       await flush();
 
-      for (let step = 0; step < 55; step++) {
+      for (let step = 0; step < 75; step++) {
         const openPuts = mocks.puts.filter((p) => !p.settled);
         const choice = rng.int(5);
         if (choice === 0) {
