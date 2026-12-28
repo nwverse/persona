@@ -205,6 +205,94 @@ describe("ConnectorControls scope and mutation fencing", () => {
     expect(host.querySelector<HTMLTextAreaElement>("textarea")!.value).toBe("Rule B");
   });
 
+  it("delivers onSaved after local unmount for same-scope saves in GitHubInbox, LarkCLIDocuments, and LarkCLITriage", async () => {
+    let resolveGh!: (v: unknown) => void;
+    let resolveDocs!: (v: unknown) => void;
+    let resolveTriage!: (v: unknown) => void;
+
+    const ghSaved = vi.fn();
+    const docsSaved = vi.fn();
+    const triageSaved = vi.fn();
+
+    const client = makeClient("asst-a", (method, path) => {
+      if (method === "PUT" && path.includes("/github")) {
+        return new Promise((r) => { resolveGh = r; });
+      }
+      if (method === "PUT" && path.includes("/larkcli")) {
+        return new Promise((r) => {
+          if (!resolveDocs) resolveDocs = r;
+          else resolveTriage = r;
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    const ghOpts: GitHubInboxOptions = { ci: "all", ignore_branches: [], muted_repos: [] };
+    const larkOpts: LarkCLIInboxOptions = { documents: [], wiki_spaces: [], triage_rules: "Initial" };
+
+    await act(async () =>
+      root.render(
+        <>
+          <GitHubInbox client={client} options={ghOpts} onSaved={ghSaved} />
+          <LarkCLIDocuments client={client} options={larkOpts} onSaved={docsSaved} />
+          <LarkCLITriage client={client} options={larkOpts} onSaved={triageSaved} />
+        </>,
+      ),
+    );
+    await flush();
+
+    // Start one save in each of the three components.
+    const ciSelect = host.querySelector<HTMLSelectElement>("select")!;
+    await act(async () => {
+      ciSelect.value = "off";
+      ciSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    const inputs = [...host.querySelectorAll<HTMLInputElement>("input")];
+    const docInput = inputs[1]!;
+    const docForm = docInput.closest("form")!;
+    act(() => {
+      setter.call(docInput, "https://doc.example/new");
+      docInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      docForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    const area = host.querySelector<HTMLTextAreaElement>("textarea")!;
+    act(() => {
+      areaSetter.call(area, "Updated triage");
+      area.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const triageSaveBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === t("settings-hubconnector.lark_triage_save"),
+    )!;
+    await act(async () => {
+      triageSaveBtn.click();
+    });
+
+    // Locally unmount (e.g., collapsing a disclosure or keyed options remount) without switching assistant scope.
+    act(() => root.unmount());
+
+    const ghReply: HubConnector = { id: "github", name: "GitHub", kind: "github", manager: "asst-a", status: "connected", enabled: true, options: { ci: "off" } } as HubConnector;
+    const docsReply: HubConnector = { id: "larkcli", name: "Feishu", kind: "larkcli", manager: "asst-a", status: "connected", enabled: true, options: { documents: ["https://doc.example/new"] } } as HubConnector;
+    const triageReply: HubConnector = { id: "larkcli", name: "Feishu", kind: "larkcli", manager: "asst-a", status: "connected", enabled: true, options: { triage_rules: "Updated triage" } } as HubConnector;
+
+    await act(async () => {
+      resolveGh(ghReply);
+      resolveDocs(docsReply);
+      resolveTriage(triageReply);
+    });
+    await flush();
+
+    expect(ghSaved).toHaveBeenCalledTimes(1);
+    expect(ghSaved).toHaveBeenCalledWith(ghReply);
+    expect(docsSaved).toHaveBeenCalledTimes(1);
+    expect(docsSaved).toHaveBeenCalledWith(docsReply);
+    expect(triageSaved).toHaveBeenCalledTimes(1);
+    expect(triageSaved).toHaveBeenCalledWith(triageReply);
+  });
+
   it("preserves cross-assistant isolation and duplicate-submit guards across seeded interleavings", async () => {
     const mulberry32 = (seed: number) => {
       let state = seed >>> 0;

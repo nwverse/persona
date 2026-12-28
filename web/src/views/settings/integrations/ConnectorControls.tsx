@@ -368,7 +368,6 @@ export function GitHubInbox({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      scopeEpochRef.current += 1;
       savingRef.current = false;
     };
   }, []);
@@ -402,10 +401,12 @@ export function GitHubInbox({
     setSaving(true);
     try {
       const saved = await setConnector("github", patch, undefined, client);
-      if (!mountedRef.current || scopeEpochRef.current !== epoch) return;
-      setO(githubOptions(saved.options) ?? next);
+      if (scopeEpochRef.current !== epoch) return;
       onSaved(saved);
-      setError("");
+      if (mountedRef.current) {
+        setO(githubOptions(saved.options) ?? next);
+        setError("");
+      }
     } catch (e) {
       if (!mountedRef.current || scopeEpochRef.current !== epoch) return;
       setO(before);
@@ -474,7 +475,6 @@ export function LarkCLIDocuments({ options, onSaved, client, embedded = false }:
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      scopeEpochRef.current += 1;
       savingRef.current = false;
     };
   }, []);
@@ -501,9 +501,9 @@ export function LarkCLIDocuments({ options, onSaved, client, embedded = false }:
     setSaving(true);
     try {
       const saved = await setConnector("larkcli", { options: next }, undefined, client);
-      if (!mountedRef.current || scopeEpochRef.current !== epoch) return;
+      if (scopeEpochRef.current !== epoch) return;
       onSaved(saved);
-      setError("");
+      if (mountedRef.current) setError("");
     } catch (e) {
       if (!mountedRef.current || scopeEpochRef.current !== epoch) return;
       setO(before);
@@ -586,7 +586,6 @@ export function LarkCLITriage({ options, onSaved, client, embedded = false }: {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      scopeEpochRef.current += 1;
       savingRef.current = false;
     };
   }, []);
@@ -612,9 +611,9 @@ export function LarkCLITriage({ options, onSaved, client, embedded = false }: {
     setSaving(true);
     try {
       const saved = await setConnector("larkcli", { options: { ...options, triage_rules: text } }, undefined, client);
-      if (!mountedRef.current || scopeEpochRef.current !== epoch) return;
+      if (scopeEpochRef.current !== epoch) return;
       onSaved(saved);
-      setError("");
+      if (mountedRef.current) setError("");
     } catch (e) {
       if (!mountedRef.current || scopeEpochRef.current !== epoch) return;
       setError(t("settings-hubconnector.save_failed", { error: errorText(e) }));
