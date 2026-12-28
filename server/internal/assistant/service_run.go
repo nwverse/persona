@@ -134,8 +134,10 @@ func shutdown(s *Service, budget time.Duration) {
 	s.directionsStop()
 	s.directionTreeStop()
 	s.stopIdleArchiveAuditRetry()
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
 	s.drainInflight(budget)
-	s.work.events.Drain()
+	s.work.events.Drain(ctx)
 }
 
 // runSuperviseLoop executes one catch-up sweep immediately on startup so a newly promoted slot does not wait a full

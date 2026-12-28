@@ -246,3 +246,40 @@ func TestManagerBackgroundLeaseBatchFencingAndExpiry(t *testing.T) {
 		t.Fatalf("fenced checkpoint: %v", err)
 	}
 }
+
+func TestManagerBackgroundLeaseMixedTimeout(t *testing.T) {
+	short := renewalBatchTimeout(0, time.Second)
+	if short != time.Second/3 || renewalBatchTimeout(0, 0) != short {
+		t.Fatalf("unexpected heartbeat budget floor %v", short)
+	}
+	medium := renewalBatchTimeout(short, 9*time.Second)
+	if medium != 3*time.Second || renewalBatchTimeout(medium, time.Second) != medium {
+		t.Fatal("short heartbeat shortened another lease's timeout")
+	}
+	if renewalBatchTimeout(medium, time.Minute) != 5*time.Second {
+		t.Fatal("batch timeout exceeded the control query limit")
+	}
+}
+
+func TestManagerBackgroundLeasePanicReleasesWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var group backgroundRenewals
+		fail := func([]renewalRequest) (map[backgroundLeaseKey]time.Time, error) {
+			panic("synthetic write failure")
+		}
+		first := group.join(renewalRequest{}, fail)
+		second := group.join(renewalRequest{}, fail)
+		<-first.done
+		<-second.done
+		if first != second || first.err == nil {
+			t.Fatal("failed batch did not notify all waiters")
+		}
+		next := group.join(renewalRequest{}, func([]renewalRequest) (map[backgroundLeaseKey]time.Time, error) {
+			return nil, nil
+		})
+		<-next.done
+		if next == first || next.err != nil {
+			t.Fatal("failed batch affected the next heartbeat")
+		}
+	})
+}

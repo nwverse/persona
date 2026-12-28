@@ -27,7 +27,11 @@ func (s *eventRecorder) AddWorkEvents(ctx context.Context, events []db.WorkEvent
 	}
 	s.batches = append(s.batches, events)
 	if s.block != nil {
-		<-s.block
+		select {
+		case <-s.block:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	return nil
 }
@@ -55,8 +59,8 @@ func TestWorkEventBatchDelayAndDrain(t *testing.T) {
 		}
 		send("last")
 		before := time.Now()
-		q.Drain()
-		q.Drain()
+		q.Drain(t.Context())
+		q.Drain(t.Context())
 		writes.Wait()
 		if send("late") || len(st.batches) != 2 || st.batches[1][0].Kind != "last" || time.Since(before) != 0 {
 			t.Fatal("drain did not flush immediately and stop admission")
@@ -65,7 +69,7 @@ func TestWorkEventBatchDelayAndDrain(t *testing.T) {
 		if !send("restarted") {
 			t.Fatal("restarted service rejected an event")
 		}
-		q.Drain()
+		q.Drain(t.Context())
 	})
 }
 
@@ -95,7 +99,7 @@ func TestWorkEventFullBatchAndOverflow(t *testing.T) {
 			t.Fatal("overflow was accepted")
 		}
 		done := make(chan struct{})
-		go func() { q.Drain(); close(done) }()
+		go func() { q.Drain(t.Context()); close(done) }()
 		synctest.Wait()
 		select {
 		case <-done:
@@ -114,6 +118,75 @@ func TestWorkEventFullBatchAndOverflow(t *testing.T) {
 		}
 		if count != workQueueSize+32 {
 			t.Fatalf("drained %d events", count)
+		}
+	})
+}
+
+func TestWorkEventDrainBudgetCancelsStalledBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var q WorkEventQueue
+		q.Start()
+		var writes sync.WaitGroup
+		st := &eventRecorder{t: t, block: make(chan struct{})}
+		enqueue := func(store eventStore) bool {
+			return q.Enqueue(t.Context(), store, db.WorkEvent{Kind: "observed"}, &writes, t.Errorf)
+		}
+		if enqueue(nil) || enqueue((*eventRecorder)(nil)) {
+			t.Fatal("accepted a missing store")
+		}
+		for range workBatchSize {
+			if !enqueue(st) {
+				t.Fatal("rejected first batch")
+			}
+		}
+		synctest.Wait()
+		if len(st.batches) != 1 {
+			t.Fatal("first batch did not start")
+		}
+		for range workQueueSize {
+			if !enqueue(st) {
+				t.Fatal("premature overflow")
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		<-time.After(1500 * time.Millisecond) // Other shutdown work consumes part of the budget.
+		start := time.Now()
+		q.Drain(ctx)
+		writes.Wait()
+		if elapsed := time.Since(start); elapsed != 500*time.Millisecond || len(st.batches) != 1 {
+			t.Fatalf("drain took %v and attempted %d batches", elapsed, len(st.batches))
+		}
+		if q.jobs != nil || enqueue(st) {
+			t.Fatal("worker or admission still active")
+		}
+		q.Start()
+		st.block = nil
+		if !enqueue(st) {
+			t.Fatal("restart rejected a new event")
+		}
+		q.Drain(t.Context())
+		writes.Wait()
+		if len(st.batches) != 2 || len(st.batches[1]) != 1 {
+			t.Fatal("restart replayed discarded events")
+		}
+	})
+}
+
+func TestWorkEventDrainAlreadyCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var q WorkEventQueue
+		var writes sync.WaitGroup
+		st := &eventRecorder{t: t}
+		q.Enqueue(t.Context(), st, db.WorkEvent{Kind: "pending"}, &writes, t.Errorf)
+		synctest.Wait()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		q.Drain(ctx)
+		writes.Wait()
+		if len(st.batches) != 0 {
+			t.Fatal("canceled shutdown started a new write")
 		}
 	})
 }

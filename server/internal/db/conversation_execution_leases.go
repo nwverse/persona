@@ -331,18 +331,28 @@ func (r *backgroundRenewals) join(req renewalRequest, write func([]renewalReques
 			r.mu.Lock()
 			r.pending = nil
 			r.mu.Unlock()
+			defer close(b.done)
+			defer func() {
+				if recover() != nil {
+					b.err = errors.New("background lease renewal panicked")
+				}
+			}()
 			b.expires, b.err = write(b.requests)
-			close(b.done)
 		})
 	}
 	r.pending.requests = append(r.pending.requests, req)
 	return r.pending
 }
 
+// A short lease must not shorten another heartbeat's query budget.
+func renewalBatchTimeout(current, ttl time.Duration) time.Duration {
+	return max(current, min(5*time.Second, clampLeaseTTL(ttl)/3))
+}
+
 func (d *DB) renewBackgroundBatch(requests []renewalRequest) (map[backgroundLeaseKey]time.Time, error) {
 	var names, tokens []string
 	var seconds []float64
-	timeout := 5 * time.Second
+	var timeout time.Duration
 	for _, r := range requests {
 		if r.ctx.Err() != nil {
 			continue
@@ -350,7 +360,7 @@ func (d *DB) renewBackgroundBatch(requests []renewalRequest) (map[backgroundLeas
 		names = append(names, r.key.name)
 		tokens = append(tokens, r.key.token)
 		seconds = append(seconds, r.ttl.Seconds())
-		timeout = min(timeout, r.ttl/3)
+		timeout = renewalBatchTimeout(timeout, r.ttl)
 	}
 	if len(names) == 0 {
 		return nil, nil
