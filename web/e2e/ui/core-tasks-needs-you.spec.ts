@@ -140,12 +140,20 @@ test("the strict Core Tasks needs_you decision is consistent across all four sur
   const pageErrors: string[] = [];
   page.on("pageerror", (err) => pageErrors.push(String(err)));
 
-  // Prove the strict contract path really served the backbone (not the legacy /todos fallback).
+  // Prove the strict contract path really served the backbone (not the legacy /todos fallback). The owner_rows marker
+  // only proves the mock honored the include; the client also consumes the strict path when it enriches the waiting
+  // row through GET /tasks/{id} (a legacy /todos fallback never issues that request). Track this smoke task's detail
+  // read as the end-to-end consumption signal.
   const ownerRowsHeaders: string[] = [];
+  const smokeDetailStatuses: number[] = [];
   page.on("response", async (response) => {
-    if (response.url().includes("/api/v1/tasks") && !response.url().includes("/revision")) {
+    const url = response.url();
+    if (url.includes("/api/v1/tasks") && !url.includes("/revision")) {
       const marker = response.headers()["x-persona-tasks-owner-rows"];
       if (marker) ownerRowsHeaders.push(marker);
+    }
+    if (new RegExp(`/api/v1/tasks/${SMOKE_ID}(?:\\?|$)`).test(url)) {
+      smokeDetailStatuses.push(response.status());
     }
   });
 
@@ -210,7 +218,9 @@ test("the strict Core Tasks needs_you decision is consistent across all four sur
   await expect(overviewDecision.getByRole("button", { name: /Friday/ }).first()).toBeVisible();
   await expect(overviewDecision.getByRole("button", { name: /Monday/ }).first()).toBeVisible();
 
-  // The strict marker was observed on the /tasks backbone read; no page errors escaped.
+  // The strict marker was observed on the /tasks backbone read, and the client actually consumed the strict detail
+  // projection for this task (the legacy /todos fallback would have issued /todos/{id}, not /tasks/{id}); no page errors.
   expect(ownerRowsHeaders.length, "strict owner_rows marker response").toBeGreaterThan(0);
+  expect(smokeDetailStatuses, "strict /tasks/{id} enrichment for the smoke task").toContain(200);
   expect(pageErrors, "unexpected page errors").toEqual([]);
 });

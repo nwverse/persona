@@ -484,6 +484,8 @@ class ManualWorkflowTests(unittest.TestCase):
                 'web/src/i18n/locales/**',
                 'web/playwright.config.ts',
                 'web/e2e/ui/fonts-check.ts',
+                'web/src/main.tsx',
+                'web/src/styles.css',
                 'web/src/App.tsx',
                 'web/index.html',
                 'web/vite.config.ts',

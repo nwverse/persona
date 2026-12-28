@@ -20,8 +20,10 @@ on:
       - web/src/i18n/locales/**
       - web/playwright.config.ts
       - web/e2e/ui/fonts-check.ts
-      # App.tsx mounts every visited surface; the page shell, bundler config and locked dependencies decide what is built
-      # and which Playwright/Vite runs it.
+      # App.tsx mounts every visited surface; main.tsx boots i18n/startup and the global stylesheet; the page shell,
+      # bundler config and locked dependencies decide what is built and which Playwright/Vite runs it.
+      - web/src/main.tsx
+      - web/src/styles.css
       - web/src/App.tsx
       - web/index.html
       - web/vite.config.ts
