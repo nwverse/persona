@@ -34,6 +34,7 @@ const state = vi.hoisted(() => ({
   hello: { public_url: "https://owner-a.example" } as { public_url?: string },
   awayCalls: [] as LiveCall[],
   endedElsewhere: [] as string[],
+  replaceConfirm: null as null | (() => void),
 }));
 
 vi.mock("../support", async (orig) => ({
@@ -61,14 +62,16 @@ vi.mock("./VoiceCall", () => ({
         <button type="button" onClick={onClose}>close</button>
       </div>
     ) : null,
-  VoiceReplaceDialog: ({ open, other, onConfirm, onClose }: { open: boolean; other: string; onConfirm: () => void; onClose: () => void }) =>
-    open ? (
+  VoiceReplaceDialog: ({ open, other, onConfirm, onClose }: { open: boolean; other: string; onConfirm: () => void; onClose: () => void }) => {
+    if (open) state.replaceConfirm = onConfirm;
+    return open ? (
       <div role="dialog" data-testid="mock-replace-dialog">
         <span>{other}</span>
         <button type="button" data-testid="mock-replace-confirm" onClick={onConfirm}>confirm</button>
         <button type="button" onClick={onClose}>cancel</button>
       </div>
-    ) : null,
+    ) : null;
+  },
 }));
 
 import { voiceCalls } from "../calls";
@@ -122,6 +125,7 @@ beforeEach(async () => {
   state.hello = { public_url: "https://owner-a.example" };
   state.awayCalls = [];
   state.endedElsewhere = [];
+  state.replaceConfirm = null;
   offered = undefined;
   switchOwner("owner-a");
   host = document.createElement("div");
@@ -153,9 +157,13 @@ describe("VoiceParts useVoiceEntry credential and scope fencing", () => {
     await act(async () => offered!.onClick());
     await flush();
     expect(host.querySelector('[data-testid="mock-replace-dialog"]')?.textContent).toContain("Owner A Phone");
+    const staleOwnerConfirm = state.replaceConfirm;
+    expect(staleOwnerConfirm).toBeTypeOf("function");
 
     // Switch credentials to Owner B: ReplaceDialog must close immediately so Owner A's hangup/start closure cannot fire.
     await act(async () => switchOwner("owner-b"));
+    await flush();
+    await act(async () => staleOwnerConfirm!());
     await flush();
     expect(host.querySelector('[data-testid="mock-replace-dialog"]')).toBeNull();
     expect(state.endedElsewhere).toEqual([]);
@@ -278,12 +286,15 @@ describe("VoiceParts useVoiceEntry credential and scope fencing", () => {
       switchOwnerWhileReplaceOpen: 0,
       switchSessionWhileReplaceOpen: 0,
       confirmReplaceFresh: 0,
+      staleReplaceConfirm: 0,
       switchOwnerWhileOutboundPending: 0,
       staleOutboundFallback: 0,
       freshOutboundReady: 0,
     };
+    const liveLabel = vi.spyOn(voiceCalls, "liveLabel", "get");
 
     const runSeed = async (seed: number, steps: number) => {
+      liveLabel.mockReturnValue(seed % 2 === 1 ? "Other chat" : null);
       let ownerIdx = 1;
       let sidIdx = 1;
       let nextId = 1;
@@ -291,14 +302,23 @@ describe("VoiceParts useVoiceEntry credential and scope fencing", () => {
       let activeSid = `s${sidIdx}`;
       const pending = new Map<number, PendingOutbound>();
       let staleReadyCount = 0;
-      let confirmStartsForOwner: Array<{ owner: string; expectedOwner: string }> = [];
+      let replaceScope: { owner: string; sid: string; confirm: () => void } | null = null;
+      let confirmStarts: Array<{ owner: string; expectedOwner: string; sid: string; expectedSid: string }> = [];
+
+      const confirmStaleReplace = async (wasOpen: boolean) => {
+        if (!wasOpen || !replaceScope) return;
+        const confirm = replaceScope.confirm;
+        await act(async () => confirm());
+        await flush();
+        cov.staleReplaceConfirm += 1;
+      };
 
       vi.spyOn(voiceCalls, "start").mockImplementation((args) => {
         if (args.callID) {
           const entry = [...pending.values()].find((p) => `call-${p.id}` === args.callID);
           if (entry) return entry.d.promise as ReturnType<typeof voiceCalls.start>;
         }
-        confirmStartsForOwner.push({ owner: activeOwner, expectedOwner: state.awayCalls[0]?.id ?? "" });
+        confirmStarts.push({ owner: activeOwner, expectedOwner: replaceScope?.owner ?? "", sid: activeSid, expectedSid: replaceScope?.sid ?? "" });
         return Promise.resolve(null);
       });
 
@@ -312,13 +332,15 @@ describe("VoiceParts useVoiceEntry credential and scope fencing", () => {
       const model: AsyncMbtModel<
         ModelState,
         Action,
-        { replaceOpen: boolean; crossOwnerConfirm: boolean; staleReadyCount: number }
+        { replaceOpen: boolean; crossScopeConfirm: boolean; staleReadyCount: number }
       > = {
         name: "voice-parts-credential-fencing",
         async initial() {
           pending.clear();
           staleReadyCount = 0;
-          confirmStartsForOwner = [];
+          replaceScope = null;
+          confirmStarts = [];
+          state.replaceConfirm = null;
           state.endedElsewhere = [];
           ownerIdx = 1;
           sidIdx = 1;
@@ -352,6 +374,7 @@ describe("VoiceParts useVoiceEntry credential and scope fencing", () => {
               state.awayCalls = [{ id: activeOwner, device: { id: "dev", name: `Phone ${activeOwner}` }, ending: false } as unknown as LiveCall];
               await act(async () => switchOwner(activeOwner));
               await flush();
+              await confirmStaleReplace(s.replaceOpen);
               next.owner = activeOwner;
               next.replaceOpen = false;
               break;
@@ -369,6 +392,9 @@ describe("VoiceParts useVoiceEntry credential and scope fencing", () => {
             case "openReplace": {
               await act(async () => offered?.onClick());
               await flush();
+              const confirm = state.replaceConfirm;
+              expect(confirm).toBeTypeOf("function");
+              replaceScope = { owner: activeOwner, sid: activeSid, confirm: confirm! };
               next.replaceOpen = true;
               break;
             }
@@ -421,12 +447,12 @@ describe("VoiceParts useVoiceEntry credential and scope fencing", () => {
             }
           }
 
-          const crossOwnerConfirm = confirmStartsForOwner.some((c) => c.owner !== c.expectedOwner);
+          const crossScopeConfirm = confirmStarts.some((c) => c.owner !== c.expectedOwner || c.sid !== c.expectedSid);
           return {
             state: next,
             observed: {
               replaceOpen: host.querySelector('[data-testid="mock-replace-dialog"]') !== null,
-              crossOwnerConfirm,
+              crossScopeConfirm,
               staleReadyCount,
             },
           };
@@ -436,7 +462,7 @@ describe("VoiceParts useVoiceEntry credential and scope fencing", () => {
           if (observed.replaceOpen !== stateAfter.replaceOpen) {
             errs.push(`replaceOpen=${String(observed.replaceOpen)} expected=${String(stateAfter.replaceOpen)}`);
           }
-          if (observed.crossOwnerConfirm) errs.push("stale ReplaceDialog start executed under wrong owner");
+          if (observed.crossScopeConfirm) errs.push("stale ReplaceDialog start executed under a changed owner or session");
           if (observed.staleReadyCount > 0) errs.push("stale outbound call reported ready after owner switch");
           return errs;
         },
@@ -453,6 +479,7 @@ describe("VoiceParts useVoiceEntry credential and scope fencing", () => {
     expect(cov.switchOwnerWhileReplaceOpen).toBeGreaterThan(0);
     expect(cov.switchSessionWhileReplaceOpen).toBeGreaterThan(0);
     expect(cov.confirmReplaceFresh).toBeGreaterThan(0);
+    expect(cov.staleReplaceConfirm).toBeGreaterThan(0);
     expect(cov.switchOwnerWhileOutboundPending).toBeGreaterThan(0);
     expect(cov.staleOutboundFallback).toBeGreaterThan(0);
     expect(cov.freshOutboundReady).toBeGreaterThan(0);
