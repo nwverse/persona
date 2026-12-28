@@ -322,9 +322,11 @@ go server/internal/assistant/healthtell core
 go server/internal/assistant/histguard core
 go server/internal/assistant/histguard/integration core
 go server/internal/assistant/hometerm core
+go server/internal/assistant/inbox/bulkretry core
 go server/internal/assistant/inbox/ledger core
 go server/internal/assistant/inbox/ledger/internal/door core
 go server/internal/assistant/inbox/ledger/ledgertest core
+go server/internal/assistant/inbox/placement core
 go server/internal/assistant/inbox/record core
 go server/internal/assistant/inboxage core
 go server/internal/assistant/inboxfollow core
@@ -803,6 +805,7 @@ go server/internal/extmgr/memoryrpc core
 go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/owneraction core
 go server/internal/extmgr/procdrain core
+go server/internal/extmgr/settingspatch core
 go server/internal/extmgr/sourcesubs core
 go server/internal/extmgr/storage core
 go server/internal/extmgr/xcall core
@@ -832,6 +835,7 @@ go server/internal/hub/federation/integration core
 go server/internal/hub/federation/tunneltest core
 go server/internal/hub/files/archivehttp core
 go server/internal/hub/files/archivehttp/archivetest core
+go server/internal/hub/files/downloadtest core
 go server/internal/hub/files/servemime core
 go server/internal/hub/httpauth core
 go server/internal/hub/httpauth/healthstatus core
@@ -1249,7 +1253,6 @@ apple apple/AboutVersionAccessibilityHost core
 apple apple/AboutVersionAccessibilityUITests core
 apple apple/IslandPeer core
 apple apple/LiveActivity core
-apple apple/Mac core
 apple apple/Modules core
 apple apple/Modules/Health health
 apple apple/Modules/ScreenShare screen-share

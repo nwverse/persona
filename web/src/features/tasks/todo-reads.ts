@@ -284,13 +284,22 @@ export function todoWithDetail(row: Todo | undefined, detail: Snapshot<Todo | nu
   if (!detail.loading && !detail.error && !rowIsNewer && !reread) return full;
   const listCloseGuardAuthoritative = row.close_guard !== undefined || row.close_guard_known === true || row.view !== undefined;
   const preservedCloseGuard = listCloseGuardAuthoritative ? {} : { close_guard: full.close_guard };
-  // A list summary may omit detail-only decision fields (a Core task summary carries no ask or decision review):
-  // keep the detail's while a background refresh is in flight, or the owner's card flickers away and back.
-  const decision = {
-    ask: row.ask ?? full.ask,
-    decision_review: row.decision_review ?? full.decision_review,
-    decision_later: row.decision_later ?? full.decision_later,
-  };
+  // Only a Core task summary (`taskSummaryToTodo` row) structurally omits the detail-only decision fields, so it
+  // inherits the detail's while a background refresh is in flight and the owner's card does not flicker away and back.
+  // A row that carries the fields (detail, card or legacy) states their absence itself: a legacy `/todos?fields=list`
+  // row can also hold a phase and no notes preview, but its omission is authoritative. An explicit own undefined is a
+  // confirmed clear (reconcileTodoAnswerRow, DecisionLater.saved), and the summary's ask_pending disproves an ask when
+  // absent.
+  const has = (key: "ask" | "decision_review" | "decision_later") => Object.prototype.hasOwnProperty.call(row, key);
+  const summaryOnly = row.core_summary === true && row.phase !== undefined && row.notes === undefined
+    && row.card_version === undefined && row.notes_preview === undefined;
+  const decision = summaryOnly
+    ? {
+        ask: has("ask") || row.ask_pending !== true ? row.ask : full.ask,
+        decision_review: has("decision_review") ? row.decision_review : full.decision_review,
+        decision_later: has("decision_later") ? row.decision_later : full.decision_later,
+      }
+    : { ask: row.ask, decision_review: row.decision_review, decision_later: row.decision_later };
   if (row.notes !== undefined) return rowIsNewer ? row : { ...row, ...preservedCloseGuard, ...decision, supervision: full.supervision };
   return {
     ...row,

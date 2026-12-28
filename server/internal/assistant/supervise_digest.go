@@ -560,7 +560,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	s.clearSentTodoReady(moot)
 	s.clearSentPRMerged(moot)
 	s.clearSentParentCloseout(moot)
-	s.turnsTold(ctx, moot) // what no longer holds is not told after a restart either (task_turns.go)
+	s.turnsOutdated(ctx, moot) // what no longer holds is not told after a restart either (task_turns.go)
 	s.discardFailedStartBatches(ctx, moot, now)
 	if len(entries) == 0 {
 		s.ackSupervisePending(moot)
@@ -1507,7 +1507,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	case sigOrphaned:
 		if g.Orphan == orphanQueued {
 			p, i, err := s.currentPlanAssignment(ctx, t)
-			if err != nil || queuedStartWaits(t) || s.taskStartOnWay(t.ID) {
+			if err != nil || queuedStartWaits(t) || s.taskStartInFlight(t.ID) {
 				return prompts.SuperviseEntry{}, false, false
 			}
 			if q, ok := queuedTaskOrphan(p.ID, p.Tasks[i], time.Now()); !ok || q.key != g.Key {

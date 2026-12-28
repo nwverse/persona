@@ -187,6 +187,8 @@ export type SidebarDirectionsSectionProps = {
   createPlacementId?: string;
   /** Optional controlled public UI placements snapshot (skips global store in tests). */
   placements?: PublicPlacements;
+  /** Optional `data-arrange-group` / `data-arrange-group-head` key so hold-arrange can drag chats into or out of Pinned. */
+  arrangeGroup?: string;
 };
 
 /** Controlled pinned-directions section reusable across default sidebar and web_shells hosts. */
@@ -215,6 +217,7 @@ export function SidebarDirectionsSection({
   onCreateDirection,
   createPlacementId,
   placements,
+  arrangeGroup,
 }: SidebarDirectionsSectionProps) {
   const publicPlacements = usePublicUIPlacements();
   const narrow = useMedia(NARROW);
@@ -284,8 +287,8 @@ export function SidebarDirectionsSection({
     </button>
   ) : undefined;
   if (directions.length === 0) return createAction ? (
-    <div {...(dataAttr === "pinned" ? { "data-pinned-conversations": "" } : { "data-directions-section": "" })}>
-      <div data-conv-heading="" className="flex items-center gap-1 px-2 py-0.5">
+    <div {...(dataAttr === "pinned" ? { "data-pinned-conversations": "" } : { "data-directions-section": "" })} data-arrange-group={arrangeGroup}>
+      <div data-conv-heading="" data-arrange-group-head={arrangeGroup} className="flex items-center gap-1 rounded-control px-2 py-0.5">
         <div role="heading" aria-level={3} className="min-w-0 flex-1 truncate text-submeta font-semibold text-ink-3">
           {label}
         </div>
@@ -298,8 +301,10 @@ export function SidebarDirectionsSection({
     ? <StateTally chats counts={sectionCounts} />
     : undefined;
   return (
-    <div {...(dataAttr === "pinned" ? { "data-pinned-conversations": "" } : { "data-directions-section": "" })}>
-      <SubHeading label={label} folded={sectionFolded} onToggle={toggleSection} tally={sectionTally} trailing={createAction} />
+    <div {...(dataAttr === "pinned" ? { "data-pinned-conversations": "" } : { "data-directions-section": "" })} data-arrange-group={arrangeGroup}>
+      <div data-arrange-group-head={arrangeGroup} className="rounded-control">
+        <SubHeading label={label} folded={sectionFolded} onToggle={toggleSection} tally={sectionTally} trailing={createAction} />
+      </div>
       <Collapse open={!sectionFolded} sidebarFold>
         <div
           className="sidebar-indent"
@@ -454,7 +459,7 @@ const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, nod
   const panelId = useId();
   const unified = mode !== "pinned";
   const sessionsEnabled = useDirectionSessionsOn(features);
-  const showDetailLink = !unified && sessionsEnabled;
+  const showFiledSessions = !unified && sessionsEnabled;
   const visibleSessionCount = useMemo(() => {
     const list = node.sessions ?? [];
     if (!list.length) return 0;
@@ -463,7 +468,7 @@ const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, nod
   const hasDisclosure = convPlacement.showDirectionTodos && Boolean(
     node.tasks?.length
     || (unified && visibleSessionCount > 0)
-    || (showDetailLink && (visibleSessionCount > 0 || (Boolean(node.sessions?.length) && convPlacement.showDirectionDetails))),
+    || (showFiledSessions && visibleSessionCount > 0),
   );
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || (e.key !== "ArrowRight" && e.key !== "ArrowLeft")) return;
@@ -491,7 +496,7 @@ const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, nod
         <Collapse open={!folded} sidebarFold>
           <div id={unified ? panelId : undefined} data-ui-placement={NAV_CONVERSATION_DIRECTION_TODOS} data-conversation-children={unified || undefined} data-direction-children={!unified || undefined} className={cx("flex flex-col gap-px", unified ? "sidebar-conversation-children" : "sidebar-direction-children")} inert={folded || undefined}>
             <Suspense fallback={null}>
-              <SidebarDirectionContents node={node} mode={mode} agentSessions={agentSessions} showDetailLink={showDetailLink && !folded} showDirectionDetails={convPlacement.showDirectionDetails} isHiddenFiledSession={isHiddenFiledSession} reg={reg} hover={hover} go={go} onNavigate={onNavigate} />
+              <SidebarDirectionContents node={node} mode={mode} agentSessions={agentSessions} showDetailLink={showFiledSessions && !folded} isHiddenFiledSession={isHiddenFiledSession} reg={reg} hover={hover} go={go} onNavigate={onNavigate} />
             </Suspense>
           </div>
         </Collapse>
