@@ -13,6 +13,8 @@ import (
 )
 
 func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string) assembled {
+	trace := kbtools.BeginWorkerHandoff()
+	defer trace.Log(t.TodoID, s.logf)
 	if s.memoryEntrySrc() == nil && s.memoryExtension == nil && !s.workerMemoryEnabled(ctx) || s.visitorTodo(ctx, t.TodoID) != "" { // a visitor's Agent gets none
 		return assembled{}
 	}
@@ -70,9 +72,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 			space, known := s.conversationSpace(ctx, origin)
 			return known && space == "" && (t.OwnerStarted || s.isMain(ctx, origin) || s.isLeader(ctx, origin))
 		}
-		var shared []proto.AssistantEntry
-		shared, recheck = kbtools.NewWithSync(kbToolsHost{s}, s.ext).PrepareHandoff(ctx, f.Query, t.Project, f.MemoryLang, authorize)
-		a.Entries = memoryapp.MergeHandoff(a.Entries, shared)
+		a.Entries, recheck = kbtools.NewWithSync(kbToolsHost{s}, s.ext).PrepareTaskHandoff(ctx, trace, local, t.Title, t.Prompt, t.Project, f.MemoryLang, authorize)
 	}
 	a.dispatch = memoryapp.NewDispatch(a.Entries, local, answerLanguage(s.hello(ctx).Locale), recheck)
 	a.project = t.Project

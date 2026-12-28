@@ -147,7 +147,7 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 			}
 			s.todos.mu.Unlock()
 			if tc.allow {
-				opening := s.renderMemoryEntries(ctx, s.handOffMemory(ctx, PlanTask{OwnerStarted: true, Title: query, Origin: task.Origin, TodoID: task.ID, Project: tc.project}, "mac"))
+				opening := s.renderMemoryEntries(ctx, s.handOffMemory(ctx, PlanTask{OwnerStarted: true, Title: query, Prompt: "Never disclose API keys or passwords.", Origin: task.Origin, TodoID: task.ID, Project: tc.project}, "mac"))
 				if !strings.Contains(opening, "Shared synthesis") || strings.Contains(opening, "Private synthesis") {
 					t.Fatal("unexpected opening", opening)
 				}
