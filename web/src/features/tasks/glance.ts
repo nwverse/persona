@@ -95,6 +95,7 @@ export function coreTaskGlance(task: CoreGlanceTask, criteria: readonly BriefCri
   const counted = criteria.filter((c) => c.state !== "dropped");
   const by = task.due_at ? Date.parse(task.due_at) : NaN;
   const scheduled = task.wait ? Date.parse(task.wait.until ?? task.wait.wake_at ?? "") : NaN;
+  // Core waits omit wake_at for event-driven waits by contract, so an untimed waiting phase is still active.
   const waitHeld = task.phase === "waiting" && (!Number.isFinite(scheduled) || scheduled > facts.now);
   const heldUntil = waitHeld && Number.isFinite(scheduled) ? scheduled : undefined;
   return taskGlance(state, {
