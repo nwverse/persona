@@ -49,8 +49,10 @@ var upgradeStateBasenames = map[string]bool{
 	"pending.json": true, "attempt.json": true, "adopting.json": true, "rolledback.json": true,
 }
 
+// upgradeStatePathFuncs name the journal paths; the last three answer from the journals without exposing a path.
 var upgradeStatePathFuncs = map[string]bool{
 	"PendingPath": true, "AttemptPath": true, "DevelopmentAdoptionPath": true, "RolledBackPath": true,
+	"HasPendingRecovery": true, "AdoptionUnresolved": true, "OwnsAdoption": true,
 }
 
 // upgradeRuleAllow is every hit outside the two decision packages that is a reasonable existing site. Keep it
@@ -77,6 +79,8 @@ var upgradeRuleAllow = []struct{ file, fn, rule, why string }{
 	{"internal/update/development.go", "ClearAdoption", upgradeRuleState, "removes adopting.json only after OwnsAdoption confirms ownership"},
 	{"internal/update/watch.go", "Watch", upgradeRuleState, "old-binary watchdog stats the injected pending marker for liveness and writes rolledback.json via the canonical helper after restoring; no compatibility decision"},
 	{"internal/extmgr/extensions.go", "hasHubRollbackMarker", upgradeRuleState, "directory-layout check: rolledback.json presence means rollback shutdown already removed pending.json, so restored legacy links are not migrated back"},
+	{"internal/extmgr/extensions.go", "hasHubUpgradeMarker", upgradeRuleState, "directory-layout check: an unconfirmed Hub upgrade keeps the legacy tool layout so a rollback stays usable"},
+	{"internal/manager/builtin_service.go", "(binaryWatch).confirmedReplacement", upgradeRuleState, "holds the built-in service on its current program while a Hub update is unconfirmed; it never confirms or rolls back"},
 	{"internal/node/assistant/tuisubmit/tuisubmittest/owner_input.go", "CheckReplacement", upgradeRuleState, "test-support input-journal fixture whose scratch file is named pending.json; unrelated to upgrade state"},
 }
 
@@ -199,7 +203,7 @@ func scanUpgradeRuleFile(fset *token.FileSet, file *ast.File, rel, pkg string, o
 				}
 			}
 		case *ast.CallExpr:
-			if name, ok := upgradeCallName(x.Fun); ok && upgradeStatePathFuncs[name] {
+			if upgradeStatePathFuncs[upgradeStateCallName(x.Fun, pkg)] {
 				*out = append(*out, upgradeRuleFinding{rel, fset.Position(x.Pos()).Line, upgradeEnclosingFunc(file, x.Pos()), upgradeRuleState})
 			}
 		}
@@ -215,14 +219,20 @@ func upgradeIsCompare(op token.Token) bool {
 	return op == token.LSS || op == token.LEQ || op == token.GTR || op == token.GEQ || op == token.EQL || op == token.NEQ
 }
 
-func upgradeCallName(e ast.Expr) (string, bool) {
+// upgradeStateCallName names a call into internal/update: update.X, or a bare X inside that package. Other packages
+// reuse these names for unrelated work, such as rolepipeline.HasPendingRecovery.
+func upgradeStateCallName(e ast.Expr, pkg string) string {
 	switch x := e.(type) {
 	case *ast.Ident:
-		return x.Name, true
+		if pkg == "internal/update" {
+			return x.Name
+		}
 	case *ast.SelectorExpr:
-		return x.Sel.Name, true
+		if id, ok := x.X.(*ast.Ident); ok && id.Name == "update" {
+			return x.Sel.Name
+		}
 	}
-	return "", false
+	return ""
 }
 
 func upgradeFuncLabel(fd *ast.FuncDecl) string {
@@ -259,16 +269,16 @@ func upgradeEnclosingFunc(file *ast.File, pos token.Pos) string {
 	return label
 }
 
-// upgradeCollectDefs maps a local name to its defining expression; the last definition wins.
-func upgradeCollectDefs(body *ast.BlockStmt) map[string]ast.Expr {
-	defs := map[string]ast.Expr{}
+// upgradeCollectDefs maps a local name to every expression assigned to it, so a later override hides nothing.
+func upgradeCollectDefs(body *ast.BlockStmt) map[string][]ast.Expr {
+	defs := map[string][]ast.Expr{}
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.AssignStmt:
 			for i, lhs := range x.Lhs {
 				id, ok := lhs.(*ast.Ident)
 				if ok && id.Name != "_" && i < len(x.Rhs) {
-					defs[id.Name] = x.Rhs[i]
+					defs[id.Name] = append(defs[id.Name], x.Rhs[i])
 				}
 			}
 		case *ast.DeclStmt:
@@ -283,7 +293,7 @@ func upgradeCollectDefs(body *ast.BlockStmt) map[string]ast.Expr {
 				}
 				for i, id := range vs.Names {
 					if id.Name != "_" && i < len(vs.Values) {
-						defs[id.Name] = vs.Values[i]
+						defs[id.Name] = append(defs[id.Name], vs.Values[i])
 					}
 				}
 			}
@@ -293,9 +303,9 @@ func upgradeCollectDefs(body *ast.BlockStmt) map[string]ast.Expr {
 	return defs
 }
 
-// upgradeComputeTaint marks locals whose defining expression is a threshold reference. Only a root reference is
+// upgradeComputeTaint marks locals with any assigned expression that is a threshold reference. Only a root reference is
 // followed, so a struct literal listing MinAppBuild as a key does not taint the whole variable.
-func upgradeComputeTaint(defs map[string]ast.Expr) map[string]bool {
+func upgradeComputeTaint(defs map[string][]ast.Expr) map[string]bool {
 	taint := map[string]bool{}
 	var visit func(name string, stack map[string]bool) bool
 	visit = func(name string, stack map[string]bool) bool {
@@ -305,12 +315,10 @@ func upgradeComputeTaint(defs map[string]ast.Expr) map[string]bool {
 		if stack[name] {
 			return false
 		}
-		rhs, ok := defs[name]
-		if !ok {
-			return false
-		}
 		stack[name] = true
-		v := upgradeThresholdRoot(rhs, func(n string) bool { return visit(n, stack) })
+		v := slices.ContainsFunc(defs[name], func(rhs ast.Expr) bool {
+			return upgradeThresholdRoot(rhs, func(n string) bool { return visit(n, stack) })
+		})
 		taint[name] = v
 		delete(stack, name)
 		return v
@@ -428,6 +436,22 @@ func renamed(cp int) bool {
 	return cp < floor
 }
 `,
+		"internal/a/override.go": `package a
+import "example.com/proto"
+func overridden(cp int, strict bool) bool {
+	floor := proto.MinClientProtocol
+	if strict {
+		floor = 9
+	}
+	return cp < floor
+}
+`,
+		"internal/a/probe.go": `package a
+import "example.com/update"
+func HasPendingRecovery(string) bool { return false }
+func probe(dir string) bool { return HasPendingRecovery(dir) || update.HasPendingRecovery(dir) }
+func unrelated(dir string) bool { return HasPendingRecovery(dir) }
+`,
 		"internal/a/constrelay.go": `package a
 import "example.com/proto"
 func constRelay(cp int) bool {
@@ -503,7 +527,9 @@ func fine() {
 		"internal/a/direct.go:3:compare",
 		"internal/a/helper.go:3:state",
 		"internal/a/namedconst.go:3:compare",
+		"internal/a/override.go:8:compare",
 		"internal/a/pending.go:3:state",
+		"internal/a/probe.go:4:state",
 		"internal/a/rename.go:5:compare",
 		"internal/a/selfreport.go:3:compare",
 	}
