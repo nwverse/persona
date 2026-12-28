@@ -158,7 +158,7 @@ var transientNodeStateKeys = map[string]bool{
 	"style_instructions": true, "supervision_instructions": true, "supervision_role": true,
 	"task_instructions": true, "task_instruction_file": true, "task_instruction_channel": true,
 	"task_id": true, "workspace_id": true, "workspace_host": true, "workspace_label": true,
-	"persona_tab": true, "plan_then": true, "dispatch_readonly": true, "auto_degraded": true,
+	"persona_tab": true, "plan_then": true, "auto_degraded": true,
 	"compaction": true, "round_fork_of": true, "start_title": true,
 	"retired_at_epoch": true, "min_segment_epoch": true,
 	"model_from_recovery": true, "task_execution": true,
@@ -186,12 +186,17 @@ func isAgedOutRemoteFilter(payload []byte, now time.Time) bool {
 
 // StateMatchesRemote compares local vs remote sessionState JSON, ignoring transient fields and UTC/µs timestamp formatting.
 func StateMatchesRemote(localJSON, remoteJSON []byte) bool {
+	match, _ := compareState(localJSON, remoteJSON)
+	return match
+}
+
+func compareState(localJSON, remoteJSON []byte) (match, missingReadonlyOnly bool) {
 	if bytes.Equal(localJSON, remoteJSON) {
-		return true
+		return true, false
 	}
 	var loc, rem map[string]any
 	if json.Unmarshal(localJSON, &loc) != nil || json.Unmarshal(remoteJSON, &rem) != nil {
-		return false
+		return false, false
 	}
 	norm := func(m map[string]any) (time.Time, bool) {
 		var started time.Time
@@ -212,9 +217,19 @@ func StateMatchesRemote(localJSON, remoteJSON []byte) bool {
 	locT, locHas := norm(loc)
 	remT, remHas := norm(rem)
 	if locHas && (!remHas || !locT.Equal(remT)) {
-		return false
+		return false, false
 	}
-	return reflect.DeepEqual(loc, rem)
+	if len(loc) <= len(rem) {
+		return reflect.DeepEqual(loc, rem), false
+	}
+	// An older hub drops all three fields. A different binding or any other difference still needs a write.
+	for _, key := range []string{"dispatch_readonly", "enforce_readonly_runtime", "enforce_readonly_os_sandbox"} {
+		if rem[key] != nil {
+			return false, false
+		}
+		delete(loc, key)
+	}
+	return false, reflect.DeepEqual(loc, rem)
 }
 
 func (s *StateDirty) ReconcileRemote(remote map[string][]byte) []DirtyRecord {
@@ -252,10 +267,18 @@ func (s *StateDirty) ReconcileRemote(remote map[string][]byte) []DirtyRecord {
 	return resend
 }
 
-func StatesMatch[T any](a, b T) bool {
-	aj, errA := json.Marshal(a)
-	bj, errB := json.Marshal(b)
-	return errA == nil && errB == nil && StateMatchesRemote(aj, bj)
+// A hub that never echoes read-only fields gets one repair per version. Keep the dirty record
+// to seed the next connection until the hub actually returns the restriction.
+func (s *StateDirty) firstReadonlyResync(rec DirtyRecord) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.entries[rec.session]
+	if !ok || cur.version != rec.version || cur.resyncs != 0 {
+		return false
+	}
+	cur.resyncs++
+	s.entries[rec.session] = cur
+	return true
 }
 
 // ReconcileMerged seeds unconfirmed dirty entries into local state BEFORE merging remote sessions,
@@ -326,9 +349,19 @@ func ReconcileMerged[T any](
 			}
 			continue
 		}
-		if !inMem || (hasRem && StatesMatch(cur, rem)) {
+		if !inMem {
 			s.ClearClean(id, it.rec.version)
 			continue
+		}
+		if raw, err := json.Marshal(cur); hasRem && err == nil {
+			match, missingReadonlyOnly := compareState(raw, encoded[id])
+			if match {
+				s.ClearClean(id, it.rec.version)
+				continue
+			}
+			if missingReadonlyOnly && !s.firstReadonlyResync(it.rec) {
+				continue
+			}
 		}
 		send(id, cur, it.rec.version, epoch)
 	}
