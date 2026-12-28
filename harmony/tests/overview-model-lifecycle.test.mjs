@@ -390,19 +390,20 @@ test('OverviewModel surfaces errors across cached KB, 404 usage fallbacks, and H
   assert.equal(offlineModel.scheduleError, 'assistant_offline');
 });
 
-test('OverviewModel marks scheduleError when a native calendar read fails after a successful meeting refresh', async () => {
+test('OverviewModel marks scheduleError when a native calendar read or recordings endpoint fails', async () => {
   const { client } = makeClient(async (path) => defaultResponses(path, 0));
   const model = new OverviewModel();
-  const futureStart = Date.now() + 30 * 60_000;
-  const futureEnd = futureStart + 30 * 60_000;
+  // Ongoing event avoids crossing local midnight when running after 23:30.
+  const ongoingStart = Date.now() - 60_000;
+  const ongoingEnd = Date.now() + 60_000;
 
   globalThis.__omlCalendar.ok = true;
   globalThis.__omlCalendar.events = [{
     id: 'ev-1',
     title: 'Design Review',
     calendarName: 'Work',
-    startMs: futureStart,
-    endMs: futureEnd,
+    startMs: ongoingStart,
+    endMs: ongoingEnd,
     allDay: false
   }];
   await model.refresh(client, true, {});
@@ -420,4 +421,23 @@ test('OverviewModel marks scheduleError when a native calendar read fails after 
   globalThis.__omlCalendar.events = [];
   await model.refresh(client, true, {});
   assert.equal(model.scheduleError, '');
+
+  // Past meeting today + HTTP 500 on /api/v1/recordings?now=1 must still surface scheduleError='failed'.
+  const { client: recFailClient } = makeClient(async (path) => {
+    if (path === '/api/v1/recordings?now=1') throw new HttpFailure(500, 'request_failed');
+    return defaultResponses(path, 0);
+  });
+  const pastStart = Date.now() - 3 * 60_000;
+  const pastEnd = Date.now() - 2 * 60_000;
+  globalThis.__omlCalendar.ok = true;
+  globalThis.__omlCalendar.events = [{
+    id: 'ev-past',
+    title: 'Earlier Standup',
+    calendarName: 'Work',
+    startMs: pastStart,
+    endMs: pastEnd,
+    allDay: false
+  }];
+  await model.refresh(recFailClient, true, {});
+  assert.equal(model.scheduleError, 'failed');
 });

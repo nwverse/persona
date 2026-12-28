@@ -587,8 +587,8 @@ export class OverviewModel {
         const unsupported = isOverviewEndpointUnsupportedStatus(this.extractHttpStatus(err as Object));
         if (unsupported) {
           loaded = calendarRead.ok;
-        } else if (meetings.length === 0) {
-          loaded = false;
+        } else {
+          if (meetings.length === 0) loaded = false;
           if (!calendarError) {
             calendarError = this.isAssistantOfflineError(err as Object) ? 'assistant_offline' : 'failed';
           }
