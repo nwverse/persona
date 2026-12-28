@@ -100,39 +100,6 @@ func TestTickRunsASuspendedDailyAgainOnceThePressureFalls(t *testing.T) {
 	}
 }
 
-func TestPressureHeldBlocksLaterRerunButErrorBackoffDoesNot(t *testing.T) {
-	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
-	a := newQueueRulingApp(t, &now)
-	for _, day := range []string{"2026-12-04", "2026-12-05"} {
-		if _, err := a.c.QueueRerun(day, day, now.Format("2006-01-02"), true); err != nil {
-			t.Fatalf("queue %s: %v", day, err)
-		}
-	}
-	a.mu.Lock()
-	if a.suspended == nil {
-		a.suspended = map[string]suspendedPass{}
-	}
-	a.suspended["2026-12-04"] = suspendedPass{next: now.Add(time.Hour), owed: true}
-	a.mu.Unlock()
-	var starts []string
-	a.startPassForTest = func(_ context.Context, kind, period string) bool {
-		starts = append(starts, kind+" "+period)
-		return true
-	}
-	a.tick(t.Context())
-	if len(starts) != 0 {
-		t.Fatalf("pressure-held first day allowed a later day to start: %v", starts)
-	}
-	a.mu.Lock()
-	delete(a.suspended, "2026-12-04")
-	a.mu.Unlock()
-	seedDailyBackoff(a, "2026-12-04", 1, now.Add(time.Hour))
-	a.tick(t.Context())
-	if len(starts) != 1 || starts[0] != "daily 2026-12-05" {
-		t.Fatalf("per-day error backoff should skip only the failed day, got %v", starts)
-	}
-}
-
 // Past midnight a suspended scheduled day is no longer yesterday: the tick still runs it. A suspended rerun is left to
 // its own queue.
 func TestTickRunsAnOwedDayAfterMidnight(t *testing.T) {

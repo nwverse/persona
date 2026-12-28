@@ -386,40 +386,51 @@ func (a *app) invalidateLocalMemoryCaches() {
 	a.logMemoryInvalidation("local", "local")
 }
 
-func (a *app) invalidateLocalMemoryCachesCore(reason string) {
+func (a *app) invalidateLocalMemoryCachesCore(reason string) uint64 {
+	return a.changed(true, reason)
+}
+
+// changed is the only entry for served-input revisions. Immediate invalidation
+// clears every projection before dropping the published set; a background
+// refresh keeps that set readable until a newer candidate is installed.
+func (a *app) changed(invalidate bool, reason string) uint64 {
 	a.memCacheMu.Lock()
 	a.memCache.gen++
-	a.served.Store(nil)
 	a.memCache.lastReason = normalizeInvalidationReason(reason)
-	a.memCache.ppKey = personPortraitsCacheKey{}
-	a.memCache.ppValid = false
-	a.memCache.ppItems = nil
-	a.memCache.memKey = extrasCacheKey{}
-	a.memCache.memValid = false
-	a.memCache.memExtras = nil
-	a.memCache.traceExtrasKey = extrasCacheKey{}
-	a.memCache.traceExtrasValid = false
-	a.memCache.traceExtras = nil
-	a.memCache.exitKey = exitTraceCacheKey{}
-	a.memCache.exitValid = false
-	a.memCache.exitCands = nil
-	a.memCache.exitTraces = nil
-	a.memCache.aliasKey = carrierAliasCacheKey{}
-	a.memCache.aliasValid = false
-	a.memCache.aliases = nil
-	a.memCache.aliasFP = ""
-	a.recallDerived.Store(nil)
-	a.memCacheMu.Unlock()
-	if a.c != nil && a.c.St != nil {
-		a.c.St.LiveDelta().ClearOverlayCache()
+	if invalidate {
+		a.memCache.ppKey = personPortraitsCacheKey{}
+		a.memCache.ppValid = false
+		a.memCache.ppItems = nil
+		a.memCache.memKey = extrasCacheKey{}
+		a.memCache.memValid = false
+		a.memCache.memExtras = nil
+		a.memCache.traceExtrasKey = extrasCacheKey{}
+		a.memCache.traceExtrasValid = false
+		a.memCache.traceExtras = nil
+		a.memCache.exitKey = exitTraceCacheKey{}
+		a.memCache.exitValid = false
+		a.memCache.exitCands = nil
+		a.memCache.exitTraces = nil
+		a.memCache.aliasKey = carrierAliasCacheKey{}
+		a.memCache.aliasValid = false
+		a.memCache.aliases = nil
+		a.memCache.aliasFP = ""
+		a.recallDerived.Store(nil)
 	}
-	memsrc.ClearPagePoolCache()
-	// Drop the process-local self-card/atlas freeze dedup cache; the on-disk freeze ledger
-	// and frozen surface remain the durable same-day snapshot.
-	a.selfCardFreezeMu.Lock()
-	a.selfCardFreezeCache = nil
-	a.selfCardFreezeMu.Unlock()
-	a.clearWireApplicabilityAudit()
+	a.memCacheMu.Unlock()
+	if invalidate {
+		if a.c != nil && a.c.St != nil {
+			a.c.St.LiveDelta().ClearOverlayCache()
+		}
+		memsrc.ClearPagePoolCache()
+		a.selfCardFreezeMu.Lock()
+		a.selfCardFreezeCache = nil
+		a.selfCardFreezeMu.Unlock()
+		a.clearWireApplicabilityAudit()
+	}
+	version := a.noteServedChange(invalidate, reason)
+	a.resumeServedWorker()
+	return version
 }
 
 // invalidateMemoryCaches drops local projections and then asks the hub to drop its cached read. Callers invoke
@@ -435,11 +446,12 @@ func (a *app) invalidateMemoryCaches(reason ...string) {
 	if len(reason) > 0 {
 		why = reason[0]
 	}
-	a.invalidateLocalMemoryCachesCore(why)
+	version := a.invalidateLocalMemoryCachesCore(why)
 	a.logMemoryInvalidation("memory", why)
 	// All local caches are invalidated before the hub event is queued. The notifier never calls
 	// Hub.Notify synchronously and never propagates a delivery failure.
 	a.notifyMemoryChanged(why)
+	a.noteServedNotification(version, a.serviceAsOfDay())
 }
 
 func (a *app) setPrePoolDiag(p *memsrc.Params, eff *store.State, start time.Time, ev0, ms0 int64) {
@@ -1622,14 +1634,19 @@ func (a *app) memoryPage(p memsrc.Params) (memsrc.Result, memsrc.Counts, error) 
 
 // servedInputs is the immutable input set shared by reads and background builds.
 type servedInputs struct {
-	epoch  uint64
-	snap   *curate.Snapshot
-	st     *store.State
-	sum    *profile.Summary
-	snaps  carrierSnapshots
-	claims sharedClaimsInput
-	extras []memsrc.Extra
-	params memsrc.Params
+	version  uint64
+	memGen   uint64
+	day      string
+	epoch    uint64
+	views    *memsrc.ViewSet
+	snap     *curate.Snapshot
+	st       *store.State
+	sum      *profile.Summary
+	snaps    carrierSnapshots
+	claims   sharedClaimsInput
+	extras   []memsrc.Extra
+	selfCard *memsrc.SelfCardSurface
+	params   memsrc.Params
 }
 type servedView struct {
 	room     int
@@ -1687,10 +1704,19 @@ func (a *app) buildServedInputs(memGen, epoch uint64, snap *curate.Snapshot, asO
 		extrasGen = a.memCache.memExtrasGen
 	}
 	a.memCacheMu.RUnlock()
+	var selfCard *memsrc.SelfCardSurface
+	if a.selfcardAtlasEnabled() && a.c != nil && a.c.St != nil && strings.TrimSpace(a.c.St.Dir) != "" {
+		surface, err := a.frozenSelfCardSurfaceWithSnapshots(eff, asOfDay, extras, memGen, claimsIn, active, snaps)
+		if err != nil {
+			log.Printf("enkeep-memory: selfcard_atlas surface build failed; serving the standard standing set: %v", err)
+		} else {
+			selfCard = surface
+		}
+	}
 	cleanup()
 	wp := memsrc.Params{
 		Contribution: memorySourceID, AsOfDay: asOfDay, StandingProfile: profileName,
-		ResidentBytes: room, ExtrasGen: extrasGen, UnifiedLine: unified,
+		ResidentBytes: room, ExtrasGen: extrasGen, UnifiedLine: unified, Views: memsrc.NewViewSet(),
 		ActiveSources: snap.RetiredSources, WireApplicability: active,
 		WireHubReincluded: reincluded, ExitQuarantine: a.currentExitQuarantine(),
 	}
@@ -1712,38 +1738,43 @@ func (a *app) buildServedInputs(memGen, epoch uint64, snap *curate.Snapshot, asO
 		}
 	}
 	return &servedInputs{
-		epoch: epoch, snap: snap, st: eff, sum: a.c.ProfileForSnapshot(snap),
-		snaps: snaps, claims: claimsIn, extras: extras, params: wp,
+		memGen: memGen, day: asOfDay, epoch: epoch, views: wp.Views,
+		snap: snap, st: eff, sum: a.c.ProfileForSnapshot(snap),
+		snaps: snaps, claims: claimsIn, extras: extras, selfCard: selfCard, params: wp,
 	}
 }
 
 func (a *app) loadServedForRead(memGen, epoch uint64, requestedDay string) (*servedInputs, error) {
-	previous := a.served.Load()
-	if previous != nil && previous.epoch == epoch && (requestedDay == "" || previous.params.AsOfDay == requestedDay) {
-		return previous, nil
+	if s := a.publishedServed(requestedDay); s != nil {
+		return s, nil
 	}
 	if a.c == nil || a.c.Live == nil {
 		return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
 	}
-	if hook := a.onServedCheckpoint; hook != nil {
-		hook("snapshot")
+	if requestedDay != "" {
+		if hook := a.onServedCheckpoint; hook != nil {
+			hook("snapshot")
+		}
+		snap := a.c.Live.Snapshot()
+		if snap == nil || snap.State == nil {
+			return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
+		}
+		s := a.buildServedInputs(memGen, epoch, snap, requestedDay)
+		if s == nil {
+			return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
+		}
+		return s, nil
 	}
-	snap := a.c.Live.Snapshot()
-	if snap == nil || snap.State == nil {
-		return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
+	for {
+		if s := a.publishedServed(""); s != nil {
+			return s, nil
+		}
+		b := a.ensureServedBuild(a.serviceAsOfDay())
+		<-b.done
+		if b.err != nil {
+			return nil, b.err
+		}
 	}
-	day := requestedDay
-	if day == "" {
-		day = a.serviceAsOfDay()
-	}
-	s := a.buildServedInputs(memGen, epoch, snap, day)
-	if s == nil {
-		return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
-	}
-	if requestedDay == "" && memsrc.PagePoolGeneration() == epoch && a.c.Live.Snapshot() == snap {
-		a.served.CompareAndSwap(previous, s)
-	}
-	return s, nil
 }
 
 // servedParams starts from the published common inputs and restores exactly
@@ -1782,12 +1813,6 @@ func (a *app) servedParams(s *servedInputs, req memsrc.Params, claimsIn sharedCl
 		p.WireReader, p.WireReaderKey = req.WireReader, req.WireReaderKey
 	}
 	if p.WireApplicability {
-		if idx := a.wirePlaceIndexSnapshot(); idx != nil {
-			p.WirePlaceIndex = idx
-		}
-		if a.wireReader != nil && req.WireReader == nil {
-			p.WireReader, p.WireReaderKey = a.wireReader, a.wireReaderKey
-		}
 		p.WireSource = claimsIn.Source
 		if req.WireSource != nil {
 			p.WireSource = req.WireSource
@@ -1807,24 +1832,7 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 	memGen := a.memCacheGeneration()
 	epoch := memsrc.PagePoolGeneration()
 	requestedDay := p.AsOfDay
-	if requestedDay == "" {
-		if cur := a.served.Load(); cur != nil && cur.epoch == epoch {
-			if day := a.serviceAsOfDay(); cur.params.AsOfDay != day {
-				// Keep answering the published day. One request covers the running
-				// build, pending latest state and exponential retry window.
-				a.pubMu.Lock()
-				busy := a.warmRunning || a.warmPending != nil || a.warmRetryDelay > 0
-				a.pubMu.Unlock()
-				if !busy {
-					a.requestServedRefresh("day_change")
-				}
-			}
-		}
-	}
-	cached := false
-	if cur := a.served.Load(); cur != nil && cur.epoch == epoch && (requestedDay == "" || cur.params.AsOfDay == requestedDay) {
-		cached = true
-	}
+	cached := a.publishedServed(requestedDay) != nil
 	s, err := a.loadServedForRead(memGen, epoch, requestedDay)
 	if err != nil {
 		return memsrc.Result{}, memsrc.Counts{}, err
@@ -1845,13 +1853,8 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 			return memsrc.Result{}, memsrc.Counts{}, err
 		}
 	}
-	if a.selfcardAtlasEnabled() && a.c != nil && a.c.St != nil && strings.TrimSpace(a.c.St.Dir) != "" {
-		surface, err := a.frozenSelfCardSurfaceWithSnapshots(eff, p.AsOfDay, s.extras, memGen, claimsIn, s.params.WireApplicability, s.snaps)
-		if err != nil {
-			log.Printf("enkeep-memory: selfcard_atlas surface build failed; serving the standard standing set: %v", err)
-		} else {
-			p.SelfCardSurface = surface
-		}
+	if p.SelfCardSurface == nil {
+		p.SelfCardSurface = s.selfCard
 	}
 	preStart, preEv0, preMS0 := time.Now(), eff.EvidenceDiskReads(), eff.MemberSummaryDiskReads()
 	a.setPrePoolDiag(&p, eff, preStart, preEv0, preMS0)
@@ -1888,132 +1891,6 @@ func (a *app) warmServedViews(s *servedInputs) (memsrc.Counts, string, error) {
 		}
 	}
 	return first, firstKey, nil
-}
-
-// warmMemoryPoolForSnapshot builds every recently read view for st before
-// publishing the new served inputs. The old set remains readable throughout.
-func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
-	if a == nil || st == nil || a.c == nil || a.c.Live == nil || a.isClosed() {
-		return
-	}
-	if hook := a.onWarmMemoryPoolDone; hook != nil {
-		defer hook()
-	}
-	memGen := a.memCacheGeneration()
-	epoch := memsrc.PagePoolGeneration()
-	snap := a.c.Live.Snapshot()
-	if snap == nil || snap.State != st {
-		return
-	}
-	s := a.buildServedInputs(memGen, epoch, snap, "")
-	if s == nil || a.isClosed() || memsrc.PagePoolGeneration() != epoch {
-		return
-	}
-	if a.onWarmBuildError != nil {
-		if err := a.onWarmBuildError(); err != nil {
-			a.scheduleWarmRetry()
-			return
-		}
-	}
-	counts, auditKey, err := a.warmServedViews(s)
-	if err != nil {
-		log.Printf("enkeep-memory: background memory build failed; keeping the published set: %v", err)
-		a.scheduleWarmRetry()
-		return
-	}
-	if a.isClosed() || memsrc.PagePoolGeneration() != epoch {
-		return
-	}
-	if s.params.WireApplicability && counts.WireAudit != nil && !(a.selfcardAtlasEnabled() && a.c.St != nil && strings.TrimSpace(a.c.St.Dir) != "") {
-		a.recordWireApplicabilityAudit(a.wireAuditEpoch.Load(), snap.Seq, auditKey, counts.WireAudit)
-	}
-	a.served.Store(s)
-	a.pubMu.Lock()
-	a.warmRetryDelay = 0
-	a.warmFirstFailure = time.Time{}
-	reason := a.warmReason
-	if a.warmPending == nil {
-		a.warmReason = ""
-	}
-	a.pubMu.Unlock()
-	if reason != "" {
-		a.notifyMemoryChanged(reason)
-	}
-}
-
-func (a *app) scheduleWarmRetry() {
-	a.pubMu.Lock()
-	now := time.Now()
-	if a.warmFirstFailure.IsZero() {
-		a.warmFirstFailure = now
-	}
-	warn := now.Sub(a.warmFirstFailure) > 10*time.Minute
-	if a.warmRetryDelay <= 0 {
-		a.warmRetryDelay = 30 * time.Second
-	}
-	delay := a.warmRetryDelay
-	a.warmRetryDelay = min(delay*2, 5*time.Minute)
-	a.warmRetryAt = now.Add(delay)
-	a.pubMu.Unlock()
-	if warn {
-		log.Printf("enkeep-memory: background memory build has not swapped for over 10 minutes")
-	}
-	time.AfterFunc(delay, a.warmMemoryPoolAsync)
-}
-
-// warmMemoryPoolAsync schedules a singleflight background warm of the sorted memory.entries pool for the
-// current snapshot so concurrent UI/portrait updates never pile up parallel pool rebuilds or leak goroutines.
-func (a *app) warmMemoryPoolAsync() {
-	if a == nil || a.c == nil || a.c.Live == nil || a.isDraining() {
-		return
-	}
-	snap := a.c.Live.Snapshot()
-	if snap == nil || snap.State == nil {
-		return
-	}
-	a.pubMu.Lock()
-	if a.pubClosed || a.isDraining() {
-		a.pubMu.Unlock()
-		return
-	}
-	a.warmPending = snap.State
-	if a.warmRunning {
-		a.pubMu.Unlock()
-		return
-	}
-	a.warmRunning = true
-	done := make(chan struct{})
-	a.warmDone = done
-	a.drain.activeWarm.Add(1)
-	a.pubMu.Unlock()
-	go a.runWarmMemoryPoolWorker(done)
-}
-
-func (a *app) waitWarmPool() {
-	a.pubMu.Lock()
-	done := a.warmDone
-	a.pubMu.Unlock()
-	if done != nil {
-		<-done
-	}
-}
-
-func (a *app) runWarmMemoryPoolWorker(done chan struct{}) {
-	defer close(done)
-	defer a.drain.activeWarm.Add(-1)
-	for {
-		a.pubMu.Lock()
-		st := a.warmPending
-		a.warmPending = nil
-		if a.pubClosed || a.isDraining() || st == nil {
-			a.warmRunning = false
-			a.pubMu.Unlock()
-			return
-		}
-		a.pubMu.Unlock()
-
-		a.warmMemoryPoolForSnapshot(st)
-	}
 }
 
 // memoryReading reads every page as the hub would (200 a page, at most 5 pages) and says what came back, for
@@ -2823,31 +2700,18 @@ func (a *app) memCacheGeneration() uint64 {
 	return a.memCache.gen
 }
 
-// markServedRefresh advances the projection generation; requestServedRefresh only schedules a rebuild.
 func (a *app) markServedRefresh(reason string) {
 	if a == nil {
 		return
 	}
 	a.logMemoryInvalidation("memory", reason)
-	a.memCacheMu.Lock()
-	a.memCache.gen++
-	a.memCache.lastReason = normalizeInvalidationReason(reason)
-	a.memCacheMu.Unlock()
-	a.setWarmReason(reason)
-}
-
-func (a *app) setWarmReason(reason string) {
-	a.pubMu.Lock()
-	a.warmReason = reason
-	a.pubMu.Unlock()
+	a.changed(false, reason)
 }
 
 func (a *app) requestServedRefresh(reason string) {
-	if a == nil {
-		return
+	if a != nil {
+		a.changed(false, reason)
 	}
-	a.setWarmReason(reason)
-	a.warmMemoryPoolAsync()
 }
 
 // frozenSelfCardSurface compiles the self-card/atlas surface for the current state and applies the

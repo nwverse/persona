@@ -575,7 +575,6 @@ func (a *app) drainLiveDeltaPrimaryLocked(ctx context.Context) error {
 		return err
 	}
 	a.invalidateMemoryCaches("delta")
-	a.warmMemoryPoolAsync()
 	if a.hub != nil {
 		_ = a.hub.Invalidate("enkeep-memory")
 		_ = a.hub.Invalidate("enkeep-memory-today")

@@ -366,9 +366,7 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 	}
 	// Update RecallCatalog before warming the pool so the warmed room view matches
 	// the first real read; DrainPublish stays non-blocking while the worker runs.
-	if a.triggerRecallIndexBuild(st, true) == nil {
-		a.warmMemoryPoolAsync()
-	}
+	a.triggerRecallIndexBuild(st, true)
 }
 
 func (a *app) reloadOverviewChanged() bool {
@@ -704,7 +702,6 @@ func (a *app) overviewPortrait(ctx context.Context, st *store.State) {
 	}
 	if pt != nil {
 		a.commitRefreshedPortrait(a.c.St.Dir, pt, fp, saved, true, isBackgroundCuration(ctx))
-		a.warmMemoryPoolAsync()
 	}
 }
 

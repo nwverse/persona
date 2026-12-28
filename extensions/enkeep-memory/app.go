@@ -91,14 +91,13 @@ type app struct {
 	portraitDir    string                // directory for which portraitDiskFP was recorded
 	portraitRefOK  bool                  // true when portraitRefKey already ran on an immutable projection
 	portraitRefKey portraitLightRefreshKey
-	memCacheMu     sync.RWMutex                 // protects snapshot-keyed PersonPortraits, extras, and ExitTrace caches
-	served         atomic.Pointer[servedInputs] // latest fully built memory inputs published for reads
-	viewMu         sync.Mutex                   // protects recentServedViews
-	recentViews    []servedView                 // recently read room/verification views to prebuild before a swap
-	memCache       memorySourceCache            // immutable snapshot-keyed cache (memory_source.go)
-	memoryNotify   memoryChangedNotifier        // coalesced, non-blocking memory.changed delivery (memory_changed_notify.go)
-	ppSF           personPortraitsSF            // singleflight guard for cold PersonPortraits rebuilds
-	extrasSF       extrasBuildSF                // singleflight guard for cold buildExtras rebuilds
+	memCacheMu     sync.RWMutex          // protects snapshot-keyed PersonPortraits, extras, and ExitTrace caches
+	viewMu         sync.Mutex            // protects recentServedViews
+	recentViews    []servedView          // recently read room/verification views to prebuild before a swap
+	memCache       memorySourceCache     // immutable snapshot-keyed cache (memory_source.go)
+	memoryNotify   memoryChangedNotifier // coalesced, non-blocking memory.changed delivery (memory_changed_notify.go)
+	ppSF           personPortraitsSF     // singleflight guard for cold PersonPortraits rebuilds
+	extrasSF       extrasBuildSF         // singleflight guard for cold buildExtras rebuilds
 	// Frozen self-card/atlas surface: selfCardFreezeMu serializes compilation and the
 	// freeze sidecar writes so concurrent memory.entries pages (the hub pages
 	// the pool) cannot race the ledger or rebuild the surface per page.
@@ -161,13 +160,7 @@ type app struct {
 	pubGenQueued           uint64                // monotonic counter incremented on each onPublish enqueue
 	pubGenDone             uint64                // highest queued generation completed by runPublishWorker
 	pubWG                  sync.WaitGroup        // tracks active runPublishWorker goroutine
-	warmPending            *store.State          // latest snapshot queued for standalone warmMemoryPoolAsync
-	warmReason             string                // Hub notification reason to use after the next successful publish
-	warmRetryDelay         time.Duration         // exponential retry delay after a failed background build
-	warmRetryAt            time.Time             // scheduled first/next retry time
-	warmFirstFailure       time.Time             // start of the current failure stretch
-	warmRunning            bool                  // singleflight guard for standalone warmMemoryPoolAsync
-	warmDone               chan struct{}         // closed by the current standalone warm worker
+	servedPub              servedPublisher       // guarded by pubMu: versioned served-set publication and warm builds
 	onPublishRefreshHook   func(st *store.State) // optional test observer invoked inside runPublishWorker
 	onPublishWorkerStart   func()                // optional test hook invoked when runPublishWorker starts
 	onCfgPublishSnap       func()                // optional test observer invoked under pubMu before config refresh reads Live.Snapshot
@@ -253,9 +246,11 @@ type app struct {
 	// in the single-flight background worker (never inside recallDerivedFor).
 	// Swapped via a single atomic store; nil before the first build.
 	recallIndex           atomic.Pointer[recallIndexBundle]
-	recallIndexSnapSeq    uint64 // guarded by memCacheMu; monotonic snapshot seq of stored recallIndex
-	recallIndexDeltaGen   uint64 // guarded by memCacheMu; monotonic LiveDelta gen of stored recallIndex
-	recallIndexBuildGen   uint64 // guarded by memCacheMu; monotonic memCache.gen captured before build
+	recallIndexSnapSeq    uint64            // guarded by memCacheMu; monotonic snapshot seq of stored recallIndex
+	recallIndexDeltaGen   uint64            // guarded by memCacheMu; monotonic LiveDelta gen of stored recallIndex
+	recallIndexBuildGen   uint64            // guarded by memCacheMu; revision of the recall projection inputs
+	recallInputKey        recallSnapshotKey // guarded by memCacheMu; last observed recall-only inputs
+	recallInputSeq        uint64            // guarded by memCacheMu; monotonic revision of recallInputKey
 	recallBuildMu         sync.Mutex
 	recallBuildClosed     bool
 	recallBuildRunning    bool
@@ -267,7 +262,6 @@ type app struct {
 	recallBuildCancel     context.CancelFunc // cancels active background builder on Close
 	recallBuildDone       chan struct{}      // closed when the active background builder exits
 	recallBuildFallback   *store.State       // optional state for publish callers when Live snapshot is absent
-	recallBuildWarm       bool               // queue a served-pool warm after recall index/catalog update completes
 	recallBuildReclaimFn  func(phase string) bool
 	recallDerived         atomic.Pointer[recallSnapshotDerived]
 	recallRestoredToolMu  sync.Mutex
@@ -722,7 +716,7 @@ func (a *app) Close() {
 		}
 		a.pubLatest = nil
 		a.pubDirty = false
-		a.warmPending = nil
+		a.servedPub.wakeLocked()
 		a.notifyPubWaitersLocked()
 		a.pubMu.Unlock()
 
@@ -1542,7 +1536,7 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 			enabled, active, reincluded)
 	}
 	if !publishRefresh && (claimsReadChanged || standingProfileChanged || wireApplicabilityChanged) && a.c != nil && a.c.OnPublish != nil {
-		a.warmMemoryPoolAsync()
+		a.invalidateMemoryCaches("config")
 	}
 	if cfg.PauseBackground {
 		log.Printf("enkeep-memory: pause_background enabled; automatic background tasks paused")
@@ -1847,12 +1841,10 @@ func (a *app) tick(ctx context.Context) {
 	}
 	slices.Sort(dailyDays)
 	for _, day := range dailyDays {
-		// Host pressure is machine-wide: wait instead of jumping to a later day.
-		// Per-day error backoff is day-local: other days keep running.
-		if a.pressureHeld(tickCtx, day, nowFn()) {
-			return
-		}
-		if a.dailyInBackoff(day, nowFn()) {
+		// A day that is temporarily waiting never blocks another date. The
+		// queue is revisited on the next tick, and yesterday's due slot keeps
+		// its old priority for weekly work only while it remains runnable.
+		if a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
 			continue
 		}
 		a.startPass(ctx, "daily", day)
@@ -1923,21 +1915,15 @@ func (a *app) tick(ctx context.Context) {
 	}
 	// Days queued with force (enkeep_rerun force) run first, although they carry the current prompt's marker.
 	for _, day := range forced {
-		if day >= today || a.attempted(day) || a.dailyInBackoff(day, nowFn()) {
+		if day >= today || a.attempted(day) || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
 			continue
-		}
-		if a.pressureHeld(tickCtx, day, nowFn()) {
-			return
 		}
 		a.startPass(ctx, "daily", day)
 		return
 	}
 	for _, day := range days {
-		if a.reran(day) || a.attempted(day) || a.dailyInBackoff(day, nowFn()) {
+		if a.reran(day) || a.attempted(day) || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
 			continue
-		}
-		if a.pressureHeld(tickCtx, day, nowFn()) {
-			return
 		}
 		a.startPass(ctx, "daily", day)
 		return
@@ -4118,7 +4104,6 @@ func (a *app) runPostWeeklyPortraitRefresh(ctx context.Context, asOfDay string) 
 	}
 	if pt != nil {
 		a.commitRefreshedPortrait(a.c.St.Dir, pt, fp, saved, true)
-		a.warmMemoryPoolAsync()
 	}
 	return nil
 }
@@ -4558,7 +4543,6 @@ func (a *app) handleHubMarkWrong(ctx context.Context, eventID, recordID, text, r
 	}
 	if notifyPrimaryCommit {
 		a.invalidateMemoryCaches("mark_wrong")
-		a.warmMemoryPoolAsync()
 	}
 }
 

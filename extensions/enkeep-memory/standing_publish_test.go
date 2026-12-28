@@ -70,6 +70,11 @@ func publishServedState(a *app, c *curate.Curator, st *store.State) {
 	c.Publish()
 }
 
+func (a *app) warmMemoryPoolForSnapshot(_ *store.State) {
+	a.changed(false, "test")
+	a.waitWarmPool()
+}
+
 func readServedPage(t *testing.T, a *app, p memsrc.Params) memsrc.Result {
 	t.Helper()
 	if p.Contribution == "" {
@@ -163,7 +168,7 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 	}
 	close(release)
 	a.waitWarmPool()
-	if got := a.served.Load(); got == nil || got.snap.State == nil || len(got.st.Entries) != 11 {
+	if got := a.publishedServed(""); got == nil || got.snap.State == nil || len(got.st.Entries) != 11 {
 		t.Fatalf("new served set was not installed: %+v", got)
 	}
 	builtAtSwap := builds.Load()
@@ -194,11 +199,12 @@ func TestServedPublishInstallsBuiltSnapshotWhileBackgroundMoves(t *testing.T) {
 	publishServedState(a, c, servedPublishState(7, "newer-without-worker"))
 	close(release)
 	a.waitWarmPool()
-	if got := a.served.Load(); got == nil || len(got.st.Entries) != 8 {
+	if got := a.publishedServed(""); got == nil || len(got.st.Entries) != 8 {
 		t.Fatalf("built background snapshot was not installed: %+v", got)
 	}
-	a.warmMemoryPoolForSnapshot(c.Live.Snapshot().State)
-	if got := a.served.Load(); got == nil || len(got.st.Entries) != 9 {
+	a.requestServedRefresh("test")
+	a.waitWarmPool()
+	if got := a.publishedServed(""); got == nil || len(got.st.Entries) != 9 {
 		t.Fatalf("newer snapshot did not replace the installed one: %+v", got)
 	}
 }
@@ -223,7 +229,7 @@ func TestServedPublishInvalidationAfterSnapshotBlocksInstall(t *testing.T) {
 	if ids["synth-garden-00"] {
 		t.Fatal("read started after invalidation returned the removed entry")
 	}
-	if a.served.Load() == nil {
+	if a.publishedServed("") == nil {
 		t.Fatal("post-invalidation read did not publish a fresh served set")
 	}
 }
@@ -243,7 +249,6 @@ func TestServedPublishInvalidationBetweenVersionAndSnapshotAndBeforeSwap(t *test
 						a.invalidateMemoryCaches("mark_wrong")
 					}
 				}
-				a.served.Store(nil)
 				_ = readServedPage(t, a, memsrc.Params{})
 				a.onServedCheckpoint = nil
 			} else {
@@ -252,10 +257,11 @@ func TestServedPublishInvalidationBetweenVersionAndSnapshotAndBeforeSwap(t *test
 						a.invalidateMemoryCaches("mark_wrong")
 					}
 				})
-				a.warmMemoryPoolForSnapshot(c.Live.Snapshot().State)
+				a.requestServedRefresh("test")
+				a.waitWarmPool()
 				restore()
 			}
-			if a.served.Load() != nil {
+			if a.publishedServed("") != nil {
 				t.Fatalf("stale build installed after invalidation at %s", stage)
 			}
 			ids := resultIDs(readServedPage(t, a, memsrc.Params{}))
@@ -286,7 +292,7 @@ func TestServedPublishInvalidationDuringBackgroundBuildNotInstalled(t *testing.T
 	a.invalidateMemoryCaches("mark_wrong")
 	close(release)
 	a.waitWarmPool()
-	if got := a.served.Load(); got != nil {
+	if got := a.publishedServed(""); got != nil {
 		t.Fatal("invalidated background build installed its served inputs")
 	}
 	ids := resultIDs(readServedPage(t, a, memsrc.Params{}))
@@ -323,7 +329,7 @@ func TestServedPublishContinuousChangesInstallLatestAndNotifyOnce(t *testing.T) 
 	var firstInstalled atomic.Bool
 	a.onWarmMemoryPoolDone = func() {
 		if warmCalls.Add(1) == 1 {
-			if s := a.served.Load(); s != nil && len(s.st.Entries) == 7 {
+			if s := a.publishedServed(""); s != nil && len(s.st.Entries) == 7 {
 				firstInstalled.Store(true)
 			}
 			close(firstDone)
@@ -344,7 +350,7 @@ func TestServedPublishContinuousChangesInstallLatestAndNotifyOnce(t *testing.T) 
 	}
 	a.waitWarmPool()
 
-	s := a.served.Load()
+	s := a.publishedServed("")
 	if s == nil || len(s.st.Entries) != 8 {
 		t.Fatalf("latest snapshot not installed: %+v", s)
 	}
@@ -363,11 +369,10 @@ func TestServedPublishContinuousChangesInstallLatestAndNotifyOnce(t *testing.T) 
 
 func TestServedPublishDayRolloverAndColdStart(t *testing.T) {
 	a, _, now := newServedPublishApp(t, 5)
-	a.served.Store(nil)
 	if res := readServedPage(t, a, memsrc.Params{}); len(res.Entries) == 0 {
 		t.Fatal("cold start returned an empty page")
 	}
-	first := a.served.Load()
+	first := a.publishedServed("")
 	if first == nil || first.params.AsOfDay != "2026-12-25" {
 		t.Fatalf("cold-start served day = %+v", first)
 	}
@@ -399,12 +404,12 @@ func TestServedPublishDayRolloverAndColdStart(t *testing.T) {
 	if a.memCacheGeneration() != gen {
 		t.Fatal("every read queued another day-change refresh")
 	}
-	if got := a.served.Load(); got != first || got.params.AsOfDay != "2026-12-25" {
+	if got := a.publishedServed(""); got != first || got.params.AsOfDay != "2026-12-25" {
 		t.Fatal("day rollover swapped before the background build completed")
 	}
 	releaseBuild()
 	a.waitWarmPool()
-	if got := a.served.Load(); got == nil || got.params.AsOfDay != "2026-12-26" {
+	if got := a.publishedServed(""); got == nil || got.params.AsOfDay != "2026-12-26" {
 		t.Fatalf("day rollover did not publish the new day: %+v", got)
 	}
 }
@@ -412,7 +417,7 @@ func TestServedPublishDayRolloverAndColdStart(t *testing.T) {
 func TestServedPublishRetriesAfterBuildFailure(t *testing.T) {
 	a, c, _ := newServedPublishApp(t, 4)
 	readServedPage(t, a, memsrc.Params{})
-	old := a.served.Load()
+	old := a.publishedServed("")
 	var calls atomic.Int32
 	first := make(chan struct{}, 1)
 	a.onWarmBuildError = func() error {
@@ -424,7 +429,7 @@ func TestServedPublishRetriesAfterBuildFailure(t *testing.T) {
 		return fmt.Errorf("synthetic build failure")
 	}
 	publishServedState(a, c, servedPublishState(5, "retry"))
-	a.warmMemoryPoolAsync()
+	a.requestServedRefresh("test")
 	select {
 	case <-first:
 	case <-time.After(5 * time.Second):
@@ -443,22 +448,22 @@ func TestServedPublishRetriesAfterBuildFailure(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("build calls before backoff = %d, want 1", calls.Load())
 	}
-	if got := a.served.Load(); got != old {
+	if got := a.publishedServed(""); got != old {
 		t.Fatal("failed build replaced the published set")
 	}
 	a.pubMu.Lock()
-	delay, pending, retryAt := a.warmRetryDelay, a.warmPending, a.warmRetryAt
+	delay, pending, retryAt := a.servedPub.retryDelay, a.servedPub.build, a.servedPub.retryAt
 	a.pubMu.Unlock()
 	if delay < 30*time.Second || pending != nil {
-		t.Fatalf("failure retry delay=%s pending=%v, want backoff and no queued immediate rebuild", delay, pending)
+		t.Fatalf("failure retry delay=%s active build=%v, want backoff and no queued immediate rebuild", delay, pending)
 	}
 	if wait := time.Until(retryAt); wait < 29*time.Second || wait > 31*time.Second {
 		t.Fatalf("first retry scheduled in %s, want about 30s", wait)
 	}
 	a.onWarmBuildError = nil
 	a.pubMu.Lock()
-	a.warmRetryDelay = 0
-	a.warmFirstFailure = time.Time{}
+	a.servedPub.retryDelay = 0
+	a.servedPub.firstFailure = time.Time{}
 	a.pubMu.Unlock()
 }
 
@@ -491,7 +496,7 @@ func TestServedPublishOldSetAnswersAfterColdSegmentsDeleted(t *testing.T) {
 		t.Fatal("synthetic state did not produce cold segments")
 	}
 	readServedPage(t, a, memsrc.Params{Limit: 200})
-	old := a.served.Load()
+	old := a.publishedServed("")
 	if old == nil {
 		t.Fatal("no served set before cold deletion")
 	}
@@ -507,7 +512,7 @@ func TestServedPublishOldSetAnswersAfterColdSegmentsDeleted(t *testing.T) {
 	if len(res.Entries) == 0 {
 		t.Fatal("old served set returned an empty page after cold segments were deleted")
 	}
-	if a.served.Load() != old {
+	if a.publishedServed("") != old {
 		t.Fatal("cold deletion unexpectedly replaced the published set")
 	}
 }
@@ -600,19 +605,67 @@ func TestWarmPoolHasSingleProductionCaller(t *testing.T) {
 	}
 }
 
-func TestServedPublishForegroundReplacesStalePointer(t *testing.T) {
+func TestServedPublishEightColdReadsCoalesceIntoOneBuild(t *testing.T) {
 	a, _, _ := newServedPublishApp(t, 5)
-	readServedPage(t, a, memsrc.Params{})
-	stale := &servedInputs{epoch: a.served.Load().epoch + 100}
-	a.served.Store(stale)
-	readServedPage(t, a, memsrc.Params{})
-	fresh := a.served.Load()
-	if fresh == nil || fresh == stale || fresh.epoch != memsrc.PagePoolGeneration() {
-		t.Fatalf("foreground build did not replace the stale pointer: %+v", fresh)
+	a.waitWarmPool()
+	a.pubMu.Lock()
+	a.pubClosed = true
+	a.servedPub.published = nil
+	a.pubMu.Unlock()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var builds atomic.Int32
+	a.onServedCheckpoint = func(stage string) {
+		if stage == "snapshot" && builds.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
 	}
-	readServedPage(t, a, memsrc.Params{})
-	if a.served.Load() != fresh {
-		t.Fatal("second read did not reuse the freshly published pointer")
+	start := make(chan struct{})
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		go func() {
+			<-start
+			_, _, err := a.memoryPageCtx(context.Background(), memsrc.Params{Limit: 20})
+			errs <- err
+		}()
+	}
+	close(start)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("cold build did not start")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		a.pubMu.Lock()
+		waiters := 0
+		if a.servedPub.build != nil {
+			waiters = a.servedPub.build.waiters
+		}
+		a.pubMu.Unlock()
+		if waiters == 8 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d readers joined the cold build", waiters)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	for i := 0; i < 8; i++ {
+		select {
+		case err := <-errs:
+			if err != nil {
+				t.Fatalf("concurrent cold read: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("concurrent cold read did not finish")
+		}
+	}
+	if got := builds.Load(); got != 1 {
+		t.Fatalf("cold builds = %d, want 1", got)
 	}
 }
 
@@ -620,11 +673,11 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 	a, c, _ := newServedPublishApp(t, 5)
 	c.Cfg.StandingProfile = memsrc.StandingProfileNucleus4K
 	readServedPage(t, a, memsrc.Params{})
-	old := a.served.Load()
+	old := a.publishedServed("")
 	var mu sync.Mutex
 	var notified []string
 	a.memoryNotify.setSender(func(p memoryChangedParams) error {
-		s := a.served.Load()
+		s := a.publishedServed("")
 		if s == nil {
 			mu.Lock()
 			notified = append(notified, "nil-served")
@@ -681,8 +734,8 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 	}
 	storeVersion(0, 1)
 	storeVersion(1, 2)
-	a.warmMemoryPoolAsync()
-	if a.served.Load() != old {
+	a.requestServedRefresh("test")
+	if a.publishedServed("") != old {
 		t.Fatal("catalog change dropped the published set before the background swap")
 	}
 	select {
@@ -690,22 +743,22 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 	case <-time.After(10 * time.Second):
 		t.Fatal("catalog refresh did not start a background build")
 	}
-	before := a.served.Load()
+	before := a.publishedServed("")
 	for i := 0; i < 3; i++ {
 		if res := readServedPage(t, a, memsrc.Params{}); len(res.Entries) == 0 {
 			t.Fatal("read was empty during catalog rebuild")
 		}
 	}
-	if a.served.Load() != before {
+	if a.publishedServed("") != before {
 		t.Fatal("served pointer changed before the new catalog was warmed")
 	}
 	thirdFP := versionFPs[2]
 	publishServedState(a, c, servedPublishState(7, "latest-state"))
 	storeVersion(2, 3)
-	a.warmMemoryPoolAsync()
+	a.requestServedRefresh("test")
 	close(release)
 	a.waitWarmPool()
-	latest := a.served.Load()
+	latest := a.publishedServed("")
 	if latest == nil || latest.params.RecallCatalog == nil {
 		t.Fatal("latest catalog was not installed")
 	}
@@ -746,9 +799,9 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 
 func TestServedPublishNewInvalidationEntryDefaultsToImmediate(t *testing.T) {
 	a, _, _ := newServedPublishApp(t, 4)
-	a.served.Store(&servedInputs{})
+	readServedPage(t, a, memsrc.Params{})
 	a.invalidateMemoryCaches("future_entry_kind")
-	if a.served.Load() != nil {
+	if a.publishedServed("") != nil {
 		t.Fatal("a new invalidation reason was not treated as immediate withdrawal")
 	}
 	if !strings.Contains(a.memCache.lastReason, "future") {

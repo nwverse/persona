@@ -703,6 +703,7 @@ func (a *app) pausePublishForDrain() {
 		a.pubTimer.Stop()
 		a.pubTimer = nil
 	}
+	a.servedPub.wakeLocked()
 	a.pubMu.Unlock()
 }
 
@@ -710,6 +711,7 @@ func (a *app) resumePublishAfterDrain() {
 	if a == nil || a.closing.Load() {
 		return
 	}
+	defer a.resumeServedWorker()
 	a.pubMu.Lock()
 	if a.pubClosed || a.pubRunning || !a.pubDirty || a.pubTimer != nil || a.isDraining() {
 		a.pubMu.Unlock()

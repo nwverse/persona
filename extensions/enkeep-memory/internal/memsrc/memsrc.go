@@ -1075,7 +1075,11 @@ type Params struct {
 	SceneScanCap       int                   `json:"-"`
 	ExitQuarantine     *entry.ExitQuarantine `json:"-"`
 	InvalidationReason string                `json:"-"`
-	PrePoolDiag        [3]int64              `json:"-"` // [preMS, preEvReads, preMSReads]
+	// Views owns the immutable snapshot's pool and standing slots. Nil selects
+	// the process default used by CLI and offline audits; service reads must
+	// supply their published view set. Wire-invisible (json:"-").
+	Views       *ViewSet `json:"-"`
+	PrePoolDiag [3]int64 `json:"-"` // [preMS, preEvReads, preMSReads]
 }
 
 // Result is one page (wire.MemoryEntriesResult).
@@ -3092,7 +3096,7 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 			}
 		}
 	}
-	base, view, built, err := pagePoolViewCtxWithQuarantine(ctx, st, sum, extras, room, hub, asOfDay, p.ExtrasGen, from != nil, profile, effectiveUnified, nonMainVerified, p.UnifiedLineSession, p.ClaimsSource, wireBacking, wireAppKey, poolWireOpts, selfCardSurfaceActive || p.SkipUnifiedMeta, p.ActiveSources, p.RecallCatalog, p.ExitQuarantine, p.InvalidationReason, p.PrePoolDiag)
+	base, view, built, err := pagePoolViewCtxWithQuarantine(ctx, st, sum, extras, room, hub, asOfDay, p.ExtrasGen, from != nil, profile, effectiveUnified, nonMainVerified, p.UnifiedLineSession, p.ClaimsSource, wireBacking, wireAppKey, poolWireOpts, selfCardSurfaceActive || p.SkipUnifiedMeta, p.ActiveSources, p.RecallCatalog, p.ExitQuarantine, p.InvalidationReason, p.PrePoolDiag, p.Views)
 	if err != nil {
 		return Result{}, Counts{}, err
 	}
@@ -3716,12 +3720,25 @@ const (
 // snapshot *store.State so paginated 4K and 16K memory.entries RPCs share one compact base instead of duplicating
 // ~17K items and cached line strings across rooms. Switching to a new *store.State replaces the active state and
 // releases the old snapshot for GC.
-var pagePoolCache struct {
+type pagePoolCacheState struct {
 	mu    sync.RWMutex
 	gen   uint64
 	st    *store.State
 	bases []poolBaseEntry
 }
+
+// ViewSet is one served snapshot's view cache. It never shares pool bases or
+// standing slots with another published version.
+type ViewSet struct {
+	page     pagePoolCacheState
+	standing standingCacheState
+}
+
+var defaultViewSet ViewSet
+var pagePoolCache = &defaultViewSet.page
+
+// NewViewSet returns an empty cache owned by one served input set.
+func NewViewSet() *ViewSet { return &ViewSet{} }
 
 var (
 	poolFastPathHits atomic.Int64
@@ -4037,7 +4054,12 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 	return pagePoolViewCtxWithQuarantine(ctx, st, sum, extras, room, hub, asOfDay, extrasGen, continuation, profile, unifiedLine, nonMainVerified, session, claimsSrc, wireBacking, wireAppKey, wireOpts, skipUnifiedMeta, activeSources, recallCatalog, nil, "", [3]int64{})
 }
 
-func pagePoolViewCtxWithQuarantine(ctx context.Context, st *store.State, sum *profile.Summary, extras []Extra, room int, hub bool, asOfDay string, extrasGen uint64, continuation bool, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, skipUnifiedMeta bool, activeSources map[string]bool, recallCatalog *RecallCatalogData, q *entry.ExitQuarantine, invReason string, preDiag [3]int64) (*poolBase, *poolRoomView, bool, error) {
+func pagePoolViewCtxWithQuarantine(ctx context.Context, st *store.State, sum *profile.Summary, extras []Extra, room int, hub bool, asOfDay string, extrasGen uint64, continuation bool, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, skipUnifiedMeta bool, activeSources map[string]bool, recallCatalog *RecallCatalogData, q *entry.ExitQuarantine, invReason string, preDiag [3]int64, viewSets ...*ViewSet) (*poolBase, *poolRoomView, bool, error) {
+	views := &defaultViewSet
+	if len(viewSets) > 0 && viewSets[0] != nil {
+		views = viewSets[0]
+	}
+	pagePoolCache := &views.page
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, false, err
@@ -4522,7 +4544,7 @@ func buildStandingItems(
 	profile = NormalizeStandingProfile(profile)
 	views := collectV05Views(extras)
 	tombstones := collectRejectedLineages(extras)
-	stand, preAudit, err := standingSet(ctx, st, extras, room, asOfDay, profile, unifiedLine, nonMainVerified, session, effSrc, wireBacking, wireAppKey, wireOpts, activeSources, q)
+	stand, preAudit, err := standingSet(ctx, st, extras, room, asOfDay, profile, unifiedLine, nonMainVerified, session, effSrc, wireBacking, wireAppKey, wireOpts, activeSources, q, views)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
@@ -7596,22 +7618,24 @@ type standingBuildKey struct {
 // standingCache keeps up to maxStandingCacheSlots standing sets for the active
 // *store.State; misses compute outside standingCache.mu via standingSF with ctx
 // cancellation. Snapshot switches drop old slots; clear during build skips install.
-var standingCache struct {
+type standingCacheState struct {
 	mu    sync.RWMutex
 	gen   uint64
 	st    *store.State
 	slots []standingCacheEntry
 }
 
+var standingCache = &defaultViewSet.standing
+
 var (
 	standingSF     poolSFGroup[standingBuildKey, standingCacheEntry]
 	standingBuilds atomic.Int64
 )
 
-func lookupStandingSlotLocked(st *store.State, key string) (standingCacheEntry, bool) {
-	if standingCache.st == st {
-		if idx := slices.IndexFunc(standingCache.slots, func(e standingCacheEntry) bool { return e.key == key }); idx >= 0 {
-			return standingCache.slots[idx], true
+func lookupStandingSlotLocked(cache *standingCacheState, st *store.State, key string) (standingCacheEntry, bool) {
+	if cache.st == st {
+		if idx := slices.IndexFunc(cache.slots, func(e standingCacheEntry) bool { return e.key == key }); idx >= 0 {
+			return cache.slots[idx], true
 		}
 	}
 	return standingCacheEntry{}, false
@@ -7619,7 +7643,12 @@ func lookupStandingSlotLocked(st *store.State, key string) (standingCacheEntry, 
 
 // standingSet returns the standing set of st and extras by id, honoring ctx
 // cancellation while waiting on an in-flight standingSF build.
-func standingSet(ctx context.Context, st *store.State, extras []Extra, room int, asOfDay string, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, activeSources map[string]bool, q *entry.ExitQuarantine) (map[string]standing, *WireApplicabilityAudit, error) {
+func standingSet(ctx context.Context, st *store.State, extras []Extra, room int, asOfDay string, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, activeSources map[string]bool, q *entry.ExitQuarantine, viewSets ...*ViewSet) (map[string]standing, *WireApplicabilityAudit, error) {
+	views := &defaultViewSet
+	if len(viewSets) > 0 && viewSets[0] != nil {
+		views = viewSets[0]
+	}
+	standingCache := &views.standing
 	if ctx != nil && ctx.Err() != nil {
 		return nil, nil, ctx.Err()
 	}
@@ -7679,7 +7708,7 @@ func standingSet(ctx context.Context, st *store.State, extras []Extra, room int,
 
 	standingCache.mu.RLock()
 	startGen := standingCache.gen
-	if hit, ok := lookupStandingSlotLocked(st, key); ok {
+	if hit, ok := lookupStandingSlotLocked(standingCache, st, key); ok {
 		standingCache.mu.RUnlock()
 		return hit.set, hit.preAudit, nil
 	}
@@ -7691,7 +7720,7 @@ func standingSet(ctx context.Context, st *store.State, extras []Extra, room int,
 		standingCache.mu.RLock()
 		coldBuild := standingCache.st != st || len(standingCache.slots) == 0
 		if standingCache.gen == startGen {
-			if hit, ok := lookupStandingSlotLocked(st, key); ok {
+			if hit, ok := lookupStandingSlotLocked(standingCache, st, key); ok {
 				standingCache.mu.RUnlock()
 				return hit
 			}
