@@ -4,7 +4,8 @@ CREATE TABLE interaction_attempts (
     occurrence text NOT NULL,
     attempted_at timestamptz NOT NULL,
     channel text NOT NULL,
-    status text NOT NULL,
+    -- Manager dispatch outcomes emitted by cardledger.Attempt.
+    status text NOT NULL CHECK (status IN ('queued', 'held', 'dispatched', 'buffered', 'failed', 'dropped', 'unknown')),
     error_code text NOT NULL,
     selected_count integer NOT NULL,
     kept integer NOT NULL
@@ -15,8 +16,10 @@ CREATE TABLE interaction_prior_metadata (
     id text NOT NULL,
     occurrence_time text NOT NULL,
     created_at timestamptz NOT NULL,
-    kind text NOT NULL,
-    status text NOT NULL,
+    -- proto.IxQuestion, IxPlan, IxPermission, IxScreen and IxElicitation.
+    kind text NOT NULL CHECK (kind IN ('question', 'plan', 'permission', 'screen', 'elicitation', 'unknown')),
+    -- The interaction lifecycle including cardanswer.EndStatus and failed settings changes.
+    status text NOT NULL CHECK (status IN ('pending', 'resolved', 'dismissed', 'cancelled', 'expired', 'failed', 'unknown')),
     resolved_at timestamptz,
     todo_id text NOT NULL,
     PRIMARY KEY (id, occurrence_time)

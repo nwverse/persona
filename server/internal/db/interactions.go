@@ -62,8 +62,7 @@ func (d *DB) insertInteraction(ctx context.Context, ix proto.Interaction, replac
 		}
 		// Lock the exact predecessor until its replacement and metadata commit together.
 		if _, err := q.Exec(ctx, `WITH prior AS MATERIALIZED (
-				SELECT id, payload->>'created_at' AS occurrence_time, created_at, kind, status, resolved_at,
-					COALESCE(NULLIF(payload->>'todo_id',''),todo_id,'') AS todo_id
+				SELECT `+cardMetadataColumns+`
 				FROM interactions WHERE id=$1 FOR UPDATE
 			)
 			INSERT INTO interaction_prior_metadata

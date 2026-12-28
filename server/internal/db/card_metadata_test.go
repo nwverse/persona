@@ -64,3 +64,23 @@ func TestInteractionMetadataHistory(t *testing.T) {
 		t.Fatal("metadata included private data")
 	}
 }
+
+func TestInteractionMetadataUnknownPredecessor(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	ix := proto.Interaction{ID: "reused", MachineID: "machine", Kind: "future_kind", CreatedAt: time.Unix(2000, 0).UTC()}
+	if err := d.InsertInteraction(ctx, ix); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FinishInteraction(ctx, ix.ID, "future_status", nil); err != nil {
+		t.Fatal(err)
+	}
+	ix.Kind = proto.IxQuestion
+	ix.CreatedAt = ix.CreatedAt.Add(time.Nanosecond)
+	if err := d.InsertInteractionOccurrence(ctx, ix); err != nil {
+		t.Fatal(err)
+	}
+	page, err := d.InteractionMetadata(ctx, ix.ID, 2)
+	if err != nil || len(page.Interactions) != 2 || page.Interactions[0].Kind != proto.IxQuestion || page.Interactions[1].Kind != "unknown" || page.Interactions[1].Status != "unknown" {
+		t.Fatalf("unknown metadata blocked replacement or escaped projection: %+v %v", page, err)
+	}
+}

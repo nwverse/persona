@@ -20,12 +20,18 @@ func (d *DB) AppendInteractionAttempt(ctx context.Context, key string, a assista
 	})
 }
 
+// Keep a peer's unfamiliar kind or status out of the public projection and
+// allow a newer occurrence to replace it during a rolling upgrade.
+const cardMetadataColumns = `id, payload->>'created_at' AS occurrence_time, created_at,
+	CASE WHEN kind IN ('question','plan','permission','screen','elicitation') THEN kind ELSE 'unknown' END AS kind,
+	CASE WHEN status IN ('pending','resolved','dismissed','cancelled','expired','failed') THEN status ELSE 'unknown' END AS status,
+	resolved_at, COALESCE(NULLIF(payload->>'todo_id',''),todo_id,'') AS todo_id`
+
 // InteractionMetadata projects only named scalar columns. Never load full payloads or answers here.
 func (d *DB) InteractionMetadata(ctx context.Context, id string, limit int) (assistantwire.CardMetadataPage, error) {
 	var page assistantwire.CardMetadataPage
 	rows, err := d.pool.Query(ctx, `WITH candidates AS (
-		SELECT id, payload->>'created_at' AS occurrence_time, created_at, kind, status, resolved_at,
-		    COALESCE(NULLIF(payload->>'todo_id',''),todo_id,'') AS todo_id
+		SELECT `+cardMetadataColumns+`
 		FROM interactions WHERE $1 = '' OR id = $1
 		UNION ALL
 		SELECT id, occurrence_time, created_at, kind, status, resolved_at, todo_id
