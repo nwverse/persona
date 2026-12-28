@@ -15,14 +15,19 @@ import (
 // bytes, so the coordinate uses the singular kind and the canonical ID instead of the full summary path.
 func SummarySourceEntity(source string) (kind, id string, ok bool) {
 	prefix, id, ok := strings.Cut(source, ":")
-	if !ok || id == "" || SafeID(id) != id {
+	if len(source) > 128 || !ok || id == "" || SafeID(id) != id {
 		return "", "", false
 	}
 	switch prefix {
 	case "project":
 		return KindProject, id, true
+	case "person":
+		return KindPerson, id, true
 	case "chat":
 		return KindChat, id, true
+	}
+	if kind := privateSummaryKind(prefix); kind != "" {
+		return kind, id, true
 	}
 	return "", "", false
 }
@@ -30,26 +35,56 @@ func SummarySourceEntity(source string) (kind, id string, ok bool) {
 // publishSummary runs under applyMu after the user edit commits. A retry can publish a missing receipt, but an old
 // op_id cannot publish a different summary that was written after it.
 func (s *Store) publishSummary(kind, id, summary string) error {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	return s.publishSummaryLocked(kind, id, replaySummaryBody(kind, summary))
+}
+
+// Pin the committed bytes and classification under metaMu. The journal deduplicates retries of the same revision.
+func (s *Store) publishSummaryLocked(kind, id string, body []byte) error {
 	if !s.recordEvents() {
 		return nil
 	}
-	var source string
-	switch kind {
-	case KindProject:
-		source = "project:" + SafeID(id)
-	case KindChat:
-		source = "chat:" + SafeID(id)
-	default:
+	source := summarySourceID(kind, id)
+	if source == "" {
 		return nil
 	}
-	material, err := s.readSummarySource(source)
+	material, err := s.readSummaryLocked(source)
 	if err != nil || material.Ref.SourceID == "" {
 		return err
 	}
-	if !bytes.Equal([]byte(material.Content), replaySummaryBody(kind, summary)) {
+	if material.Ref.Digest != sourceDigest(body) {
 		return nil
 	}
 	return s.publishSummaryRef(material.Ref)
+}
+
+func summarySourceID(kind, id string) string {
+	switch kind {
+	case KindProject:
+		return "project:" + SafeID(id)
+	case KindPerson:
+		return "person:" + SafeID(id)
+	case KindChat:
+		return "chat:" + SafeID(id)
+	}
+	return ""
+}
+
+// Classification can change after the original receipt was acknowledged,
+// without changing the file. Give the withdrawal its own journal identity.
+func (s *Store) withdrawSummaryLocked(kind, id string, reason string) error {
+	source := summarySourceID(kind, id)
+	if source == "" || !s.recordEvents() {
+		return nil
+	}
+	material, err := s.readSummaryLocked(source)
+	if err != nil || material.Ref.SourceID == "" {
+		return err
+	}
+	ref := material.Ref
+	ref.SourceRevision = kbwire.SourceRevision("withdraw-" + reason + "-" + string(ref.SourceRevision))
+	return s.publishSummaryRef(ref)
 }
 
 func (s *Store) publishSummaryRef(ref kbwire.DurableSourceRef) error {
@@ -137,6 +172,9 @@ func (s *Store) ReadSummaryRef(ref kbwire.DurableSourceRef) (kbwire.RetainMateri
 	if known, err := s.hasSourceRef(ref); !known || err != nil {
 		return kbwire.RetainMaterial{}, kbwire.SourceUnverified, err
 	}
+	if strings.HasPrefix(string(ref.SourceRevision), "withdraw-") {
+		return kbwire.RetainMaterial{}, kbwire.SourceUnavailable, nil
+	}
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
 	material, err := s.currentSummaryLocked(ref)
@@ -147,12 +185,6 @@ func (s *Store) ReadSummaryRef(ref kbwire.DurableSourceRef) (kbwire.RetainMateri
 		return kbwire.RetainMaterial{}, kbwire.SourceSuperseded, nil
 	}
 	return material, kbwire.SourceAvailable, nil
-}
-
-func (s *Store) readSummarySource(source string) (kbwire.RetainMaterial, error) {
-	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
-	return s.readSummaryLocked(source)
 }
 
 func (s *Store) readSummaryLocked(source string) (kbwire.RetainMaterial, error) {
@@ -174,6 +206,15 @@ func (s *Store) readSummaryLocked(source string) (kbwire.RetainMaterial, error) 
 		ref.SourceEpoch = kbwire.SourceEpoch(p.Created.UTC().Format(time.RFC3339Nano))
 		material.Context = kbwire.RetainContext("Project summary", p.Name)
 		material.Categories = p.SensitiveCategories
+	case KindPerson:
+		p, ok, err := s.PersonStrict(id)
+		if err != nil || !ok || p.ID != id || p.Status == "ignored" {
+			return kbwire.RetainMaterial{}, err
+		}
+		ref.ChatID = kbwire.ArchiveChatID("kb-summary-" + sourceDigest([]byte(source)))
+		material.Connector = p.Connector
+		material.Context = kbwire.RetainContext("Person summary", p.Name)
+		material.Categories = p.SensitiveCategories
 	case KindChat:
 		chat, ok, err := s.ChatStrict(id)
 		if err != nil || !ok || chat.ID != id {
@@ -186,10 +227,12 @@ func (s *Store) readSummaryLocked(source string) (kbwire.RetainMaterial, error) 
 		material.Connector, material.ArchiveSource = chat.Connector, chat.Source
 		material.Context = kbwire.RetainContext("Conversation summary", chat.Name)
 		material.Categories = chat.SensitiveCategories
+	default:
+		return s.privateSummaryLocked(kind, id, ref)
 	}
 	path := s.path(kind, id, "summary.md")
 	raw, ok, err := readRegularFileStrict(path)
-	if err != nil || !ok || len(raw) > kbwire.RetainContentMost || !utf8.Valid(raw) || strings.TrimSpace(string(raw)) == "" {
+	if err != nil || !ok {
 		return kbwire.RetainMaterial{}, err
 	}
 	info, err := os.Stat(path)
@@ -197,11 +240,15 @@ func (s *Store) readSummaryLocked(source string) (kbwire.RetainMaterial, error) 
 		return kbwire.RetainMaterial{}, err
 	}
 	ref.ObservedAt = info.ModTime().UTC()
+	return summaryRevision(material, ref, raw), nil
+}
+
+func summaryRevision(material kbwire.RetainMaterial, ref kbwire.DurableSourceRef, raw []byte) kbwire.RetainMaterial {
 	ref.Digest = sourceDigest(raw)
 	// An unchanged write keeps the file's revision. A later return to the same text is a new event.
 	ref.SourceRevision = kbwire.SourceRevision(fmt.Sprintf("%d-%s", ref.ObservedAt.UnixNano(), ref.Digest))
 	material.Ref, material.Content = ref, string(raw)
-	return material, nil
+	return material
 }
 
 // Publish only the body of the authenticated edit. Other timeline lines can
@@ -252,7 +299,19 @@ func (s *Store) currentSummaryLocked(ref kbwire.DurableSourceRef) (kbwire.Retain
 		})
 		return current, err
 	}
-	return s.readSummaryLocked(string(ref.SourceID))
+	material, err := s.readSummaryLocked(string(ref.SourceID))
+	if err != nil || material.Ref.SourceID == "" {
+		return kbwire.RetainMaterial{}, err
+	}
+	text := material.Content
+	// Keep a journal coordinate even when the replacement cannot be sent.
+	// Recheck embedded links before dispatch without rewriting the digest.
+	kind, _, _ := SummarySourceEntity(string(ref.SourceID))
+	if len(text) > kbwire.RetainContentMost || !utf8.ValidString(text) || strings.TrimSpace(text) == "" ||
+		kind == KindPerson && filterPersonSummary(text, nil, s.hiddenSummaryLink) != text {
+		return kbwire.RetainMaterial{}, nil
+	}
+	return material, nil
 }
 
 func (s *Store) projectLogMaterialLocked(id, tail string, revision kbwire.SourceRevision) (kbwire.RetainMaterial, error) {
@@ -394,4 +453,21 @@ func (s *Store) HasProjectEvidence(slug string) bool {
 		return nil
 	})
 	return err == nil && found
+}
+
+func (s *Store) hiddenSummaryLink(kind, id string) bool {
+	// Recording snapshots require recFilesMu before metaMu, which is already held.
+	if kind == KindRecording || SafeID(id) != id {
+		return true
+	}
+	if kind == KindProject {
+		p, ok, err := s.ProjectStrict(id)
+		return err != nil || !ok || p.Slug != id || p.LocalOnly || !p.Live() || p.Status == "ignored" || len(p.SensitiveCategories) != 0
+	}
+	if kind == KindChat {
+		c, ok, err := s.ChatStrict(id)
+		return err != nil || !ok || c.ID != id || len(c.SensitiveCategories) != 0
+	}
+	sensitive, category, exists, err := (&Engine{Store: s}).entitySensitivityStrict(kind, id)
+	return err != nil || !exists || DocSensitive(sensitive, category)
 }

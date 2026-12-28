@@ -48,7 +48,7 @@ const (
 	DurableSourceChat = "chat"
 	// SourceRemember is an explicit owner memory document. Its revision increases with each user-visible edit.
 	SourceRemember = "memory_remember"
-	// SourceSummary is a user-edited summary of a project or chat.
+	// SourceSummary is a retained project, chat or person summary.
 	SourceSummary = "kb_summary"
 )
 

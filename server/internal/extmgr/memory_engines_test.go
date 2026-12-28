@@ -108,6 +108,8 @@ func memoryEnginePackage(t *testing.T, id, mode string) string {
 	methods := `["ledger_feedback"]`
 	if mode == "retain" {
 		methods = `["ledger_feedback","retain"]`
+	} else if mode == "supersede" {
+		methods = `["retain","experimental_supersede"]`
 	}
 	m := fmt.Sprintf(`{"manifest_version":1,"id":%q,"name":%q,"version":"1.0.0","engines":{"plugin_protocol":1},
 		"activation_events":["on_startup"],"runtime":{"command":{%q:"memory"}},

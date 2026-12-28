@@ -43,6 +43,23 @@ func TestProjectSummaryUpgradeUsesSeparateSharedSegment(t *testing.T) {
 	}
 }
 
+func TestPrivateSummaryRoutes(t *testing.T) {
+	grant := retainGrant{consumer: "writer", binding: &Binding{Contribution: "memory", Dataset: "default"}}
+	event, m := retainEvent(3, "third", "Text")
+	m.Ref.Kind, m.Ref.Day = kbwire.SourceSummary, ""
+	for source, topic := range map[kbwire.SourceID]string{"topic:atlas": "atlas", "doc:atlas": "", "event:atlas": "", "meeting:atlas": "", "recording:atlas": "", "other:atlas": ""} {
+		m.Ref.SourceID = source
+		p := retainParams(grant, event, m)
+		if p.Topic != topic || p.Project != "" || p.Visibility != "private" || p.Scope.Kind != "global" || p.SourceRef.ID != string(source) || p.SourceRef.Revision != 3 || p.OperationID != retainParams(grant, event, m).OperationID {
+			t.Fatal(p)
+		}
+	}
+	m.Ref.SourceID, m.Ref.Kind = "topic:atlas", ""
+	if p := retainParams(grant, event, m); p.Topic != "" {
+		t.Fatal(p)
+	}
+}
+
 func TestRetainSourceLabels(t *testing.T) {
 	grant := retainGrant{consumer: "example", binding: &Binding{Contribution: "memory", OwnerID: "test-owner", Dataset: "default"}}
 	event, m := retainEvent(1, "revision", "rule")
@@ -71,5 +88,34 @@ func TestSharedProjectSegmentsKeepDecisionsSeparate(t *testing.T) {
 			t.Fatal("invalid project scope or segment collision", rev)
 		}
 		seen[segment] = true
+	}
+}
+
+func TestPersonSummaryReplacesPrivateDocument(t *testing.T) {
+	grant := retainGrant{consumer: "writer", binding: &Binding{Contribution: "memory", OwnerID: "test-owner", Dataset: "default"}}
+	for _, pos := range []kbwire.EventPosition{4, 5} {
+		event, m := retainEvent(pos, fmt.Sprint(pos), "Profile")
+		m.Ref.Kind, m.Ref.SourceID, m.Ref.Day = kbwire.SourceSummary, "person:example", ""
+		params := retainParams(grant, event, m)
+		if params.SourceRef.ID != "person:example" || params.SourceRef.Segment != "" || params.SourceRef.Revision != uint64(pos) ||
+			params.Visibility != "private" || params.Scope.Kind != "global" || params.Scope.ID != "main" || params.Project != "" {
+			t.Fatal(params)
+		}
+	}
+}
+
+func TestPrivateSummaryCoordinatesKeepTopicIsolated(t *testing.T) {
+	grant := retainGrant{consumer: "writer", binding: &Binding{Contribution: "memory", OwnerID: "test-owner", Dataset: "default"}}
+	for _, kind := range []string{"topic", "doc", "meeting", "event", "recording"} {
+		event, m := retainEvent(7, "current", "content")
+		m.Ref.Kind, m.Ref.SourceID, m.Ref.Day = kbwire.SourceSummary, kbwire.SourceID(kind+":atlas"), ""
+		p := retainParams(grant, event, m)
+		want := ""
+		if kind == "topic" {
+			want = "atlas"
+		}
+		if p.Topic != want || p.Project != "" || p.Visibility != "private" || p.Scope.Kind != "global" || p.Scope.ID != "main" || p.SourceRef.Segment == "" {
+			t.Fatal(p)
+		}
 	}
 }
