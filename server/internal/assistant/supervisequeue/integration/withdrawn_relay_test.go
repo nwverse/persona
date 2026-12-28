@@ -105,7 +105,7 @@ func TestWithdrawnRelayReceipt(t *testing.T) {
 				restarted := start()
 				defer restarted.Close()
 				refresh(restarted)
-				time.Sleep(time.Minute)
+				<-time.After(time.Minute)
 				refresh(restarted)
 				notices := hub.deliveredTo("sender")
 				if len(notices) != 1 || !strings.Contains(notices[0].Text, "status check") || !strings.Contains(notices[0].Text, "not delivered") {

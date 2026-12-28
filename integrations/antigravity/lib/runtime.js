@@ -2000,10 +2000,10 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
         !RESUME_DERIVED_PARAM_KEYS.has(k) && !RESUME_HARD_REVIEW_PARAM_KEYS.has(k))) return RESUME_REVIEW_KEY;
     return resumeSettingsFingerprint(rawId, entry);
   }
-  function acceptedInput(rawId, entry) {
+  function acceptedInput(rawId, entry, beforeDispatch) {
     return {
       text: entry.queueText, images: entry.images, clientMsgId: entry.params.client_msg_id,
-      ...(entry.params.once_id ? { onceId: entry.params.once_id } : {}),
+      ...(entry.params.once_id ? { onceId: entry.params.once_id, beforeDispatch } : {}),
       resumeKey: resumeKey(rawId, entry),
     };
   }
@@ -5860,15 +5860,11 @@ async function sendTurn(params, preserveLatest = false, policyFollowUpCount = 0)
     case "waiting": return queuedReceipt();
     case "uncertain": throw queueRejected(pid, "send", "pending_dispatch", unconfirmedQueue());
     case "confirmed": return {};
-    case "withdrawn": {
-      // A legacy withdrawal could have cleared an already running input.
-      const receipt = queuedInputs.state(rawId)?.receipts.find(r =>
-        (params.client_msg_id && r.clientMsgId === params.client_msg_id) || (params.once_id && r.onceId === params.once_id));
-      if (params.once_id && receipt?.onceId === params.once_id && receipt.delivered === "none") {
-        throw new RpcError("Queued input withdrawn before dispatch", "input_dismissed", { delivered: "none" });
-      }
+    case "withdrawn":
+      // A legacy withdrawal can also mean cancellation after handoff.
+      if (params.once_id && queuedInputs.state(rawId).receipts.find(r => r.onceId === params.once_id)?.delivered === "none")
+        throw new RpcError("request cancelled", "input_dismissed", { delivered: "none" });
       throw new RpcError("request cancelled", "cancelled");
-    }
   }
   const onlyRunning = params.compaction_generation || params.require_idle || params.require_compaction_generation;
   if (!onlyRunning && detectStuckIdleSession(rawId)) await recoverStuckIdleSession(rawId, "send");
@@ -5898,11 +5894,8 @@ async function sendTurn(params, preserveLatest = false, policyFollowUpCount = 0)
       if (runner.setupPending) return runner.pendingSteers.push(entry), {};
     }
     const ready = release && !waiting && promiseForEntry(entry);
-    if (!ready) {
-      entry.input = acceptedInput(rawId, entry);
-      // A put-back after an interrupted turn cannot provide this guarantee.
-      if (params.once_id) entry.input.beforeDispatch = true;
-    }
+    // Only fresh admissions, never a put-back after an interrupted turn.
+    if (!ready) entry.input = acceptedInput(rawId, entry, true);
     const autoDrain = !runner && waiting?.parkedBeforeWrite && !waiting.recovered && !hasLiveWork(pid) && !isNativeBusy(rawId);
     replaceQueue(pid, [...queue, entry]);
     if (autoDrain) {

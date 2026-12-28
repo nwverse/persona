@@ -69,7 +69,7 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho 
     // Never serialize the whole RPC, environment or authorization.
     const safe = inputs.map(({ text, images, clientMsgId, onceId, resumeKey, dispatch, beforeDispatch }) => ({
       text, images: images.map(({ mime, data }) => ({ mime, data })), clientMsgId, onceId, resumeKey, dispatch,
-      ...(onceId && beforeDispatch === true && !dispatch ? { beforeDispatch: true } : {}),
+      beforeDispatch: !dispatch && beforeDispatch === true ? true : undefined,
     }))
     // Older v1 readers reject the entire queue if any receipt lacks a string clientMsgId.
     const disk = { version: 1, owner, id, inputs: safe, receipts: [] }
