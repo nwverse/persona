@@ -26,7 +26,9 @@ func TestServiceServesTheRegisteredID(t *testing.T) {
 		t.Fatal("registered id did not receive run wiring")
 	}
 	env := spec.StartEnv()
-	if svc.transcription == nil { t.Fatal("transcription bridge not started") }
+	if svc.transcription == nil {
+		t.Fatal("transcription bridge not started")
+	}
 	t.Logf("env=%v", env)
 	if tokenFromEnv(env, transcribeport.EnvToken) == "" {
 		t.Fatal("registered id received no transcription grant")

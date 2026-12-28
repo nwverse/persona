@@ -113,4 +113,3 @@ func (b *sessionBridge) mountAuthenticated(prefix string, handler http.Handler) 
 		handler.ServeHTTP(w, r)
 	}))
 }
-

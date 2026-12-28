@@ -78,6 +78,7 @@ type sessionBridge struct {
 	mux       *http.ServeMux
 	logf      func(string, ...any)
 	consumers bridgeConsumers
+	servedID  string
 
 	mu       sync.Mutex
 	grants   map[string]*bridgeGrant // token hash -> live grant
@@ -92,12 +93,11 @@ type sessionBridge struct {
 	c5c2      any
 	c5c2Scope func(extID, scope string) bool
 	// OwnerActions redeems OwnerActionRefs against the Manager's durable store. Nil in unit harnesses fails closed.
-	OwnerActions OwnerActions
-	c5c2RunBinding   func(extID string) (storageKey, generation string)
+	OwnerActions   OwnerActions
+	c5c2RunBinding func(extID string) (storageKey, generation string)
 	// c5c2ProcessGeneration names the current candidate process for room-data reads. Nil fails those reads closed.
 	c5c2ProcessGeneration func() uint64
 }
-
 
 // startSessionBridge listens and serves without a Manager; used by tests.
 func startSessionBridge(path string, port sessionBridgeBackend, logf func(string, ...any), allowedConsumers ...string) (*sessionBridge, error) {

@@ -159,7 +159,7 @@ func (s *Service) installSessionC5c2(session *sessionBridge, provider HostPorts)
 	session.setC5c2Backend(raw)
 	session.setC5c2OwnerActions(s.deps.OwnerActions, s.runBinding)
 	session.setC5c2ProcessGeneration(func() uint64 {
-		return s.InstanceGeneration(moduleID)
+		return s.InstanceGeneration(s.deps.ID)
 	})
 	session.setC5c2ModelScope(func(extID, scope string) bool {
 		return s.InstanceScopeGranted(extID, scope)
@@ -189,7 +189,7 @@ func (b *sessionBridge) authorizeC5c2(w http.ResponseWriter, r *http.Request) (*
 	if !ok {
 		return nil, false
 	}
-	if g.extID != moduleID {
+	if b.servedID != "" && g.extID != b.servedID {
 		writeDomainBridgeError(w, http.StatusForbidden, "forbidden", "this host port belongs to the recording extension")
 		return nil, false
 	}

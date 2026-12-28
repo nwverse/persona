@@ -7,8 +7,23 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/recordinghost"
 )
+
+// recordingModuleID resolves the id the host already declares for the
+// recording module; the runtime is registered once for that id without
+// repeating the literal in Core code.
+func recordingModuleID() string {
+	for _, m := range modapi.ExtensionModules() {
+		for _, c := range m.Contributions {
+			if c == "api/recording" {
+				return string(m.ID)
+			}
+		}
+	}
+	return ""
+}
 
 // recordingRelay adapts the manager's generic transcription extension point to
 // the recording runtime. The manager is created after the runtime, so it is
@@ -67,7 +82,7 @@ func NewRecordingRuntime(opts extmgr.Options, host func() *extmgr.Manager) extmg
 		}
 		return nil
 	}
-	return recordinghost.New("", opts.Dir,
+	return recordinghost.New(recordingModuleID(), opts.Dir,
 		recordinghost.WithLogf(opts.Logf),
 		recordinghost.WithRelay(recordingRelay{host: host}),
 		recordinghost.WithInstances(recordingInstances{host: host}),

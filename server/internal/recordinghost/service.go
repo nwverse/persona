@@ -10,8 +10,8 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 // captureHostProvider is the narrow set of Assistant-owned host capabilities
@@ -124,15 +124,17 @@ func (s *Service) currentTarget(ctx context.Context) (string, string, error) {
 type Option func(*config)
 
 func WithLogf(f func(string, ...any)) Option { return func(c *config) { c.Logf = f } }
-func WithTarget(f func(context.Context) (string, string, error)) Option { return func(c *config) { c.Target = f } }
+func WithTarget(f func(context.Context) (string, string, error)) Option {
+	return func(c *config) { c.Target = f }
+}
 func WithMeetingChoice(f func(context.Context) (assistantwire.MeetingTranscriptionChoice, bool)) Option {
 	return func(c *config) { c.MeetingChoice = f }
 }
-func WithRelay(r TranscriptionRelay) Option { return func(c *config) { c.Relay = r } }
-func WithInstances(i InstanceReader) Option { return func(c *config) { c.Instances = i } }
-func WithOwnerActions(o OwnerActions) Option { return func(c *config) { c.OwnerActions = o } }
-func WithProvider(p func() HostPorts) Option { return func(c *config) { c.Provider = p } }
-func WithCandidateSelected(f func() bool) Option { return func(c *config) { c.CandidateSelected = f } }
+func WithRelay(r TranscriptionRelay) Option           { return func(c *config) { c.Relay = r } }
+func WithInstances(i InstanceReader) Option           { return func(c *config) { c.Instances = i } }
+func WithOwnerActions(o OwnerActions) Option          { return func(c *config) { c.OwnerActions = o } }
+func WithProvider(p func() HostPorts) Option          { return func(c *config) { c.Provider = p } }
+func WithCandidateSelected(f func() bool) Option      { return func(c *config) { c.CandidateSelected = f } }
 func WithActivateRun(f func(id, runID string)) Option { return func(c *config) { c.ActivateRun = f } }
 
 // New builds the service. Start launches the sockets before extension
@@ -141,9 +143,6 @@ func New(id, dir string, opts ...Option) *Service {
 	cfg := config{ID: id, Dir: dir}
 	for _, o := range opts {
 		o(&cfg)
-	}
-	if cfg.ID == "" {
-		cfg.ID = moduleID
 	}
 	return &Service{deps: cfg, creds: map[string]runCredential{}, target: cfg.Target}
 }
@@ -267,6 +266,7 @@ func (s *Service) Start() (admission func() (func(), bool)) {
 		return admission
 	}
 	s.session = session
+	session.servedID = s.deps.ID
 	s.installSessionC5c2(session, provider)
 	if routes, ok := provider.(capturePrivateRouteProvider); ok {
 		prefix, handler := routes.HostSessionHandler()
@@ -378,4 +378,3 @@ func (s *Service) WaitActive(ctx context.Context, want int) error {
 	}
 	return s.transcription.waitActive(ctx, want)
 }
-

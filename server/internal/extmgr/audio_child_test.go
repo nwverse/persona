@@ -115,4 +115,3 @@ func serveAudioClientForTest() {
 		fail(fmt.Errorf("unknown AUDIO_MODE %q", mode))
 	}
 }
-

@@ -36,4 +36,3 @@ func TestRecordingC5dOldExitCannotRevokeNewRun(t *testing.T) {
 		t.Fatal("the actual current exit did not revoke its grant")
 	}
 }
-

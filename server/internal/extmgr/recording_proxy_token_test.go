@@ -14,15 +14,15 @@ type proxySeamsFake struct {
 	token string
 }
 
-func (proxySeamsFake) Start() (func() (func(), bool))          { return nil }
-func (proxySeamsFake) Close()                                  {}
-func (proxySeamsFake) BindRun(string, *host.Spec)              {}
-func (proxySeamsFake) RevokeRun(string)                        {}
+func (proxySeamsFake) Start() func() (func(), bool) { return nil }
+func (proxySeamsFake) Close()                       {}
+func (proxySeamsFake) BindRun(string, *host.Spec)   {}
+func (proxySeamsFake) RevokeRun(string)             {}
 func (p proxySeamsFake) RunCredential(string, uint64) (string, string, bool) {
 	return "run", p.token, p.token != ""
 }
 func (proxySeamsFake) RunBinding(string) (string, string) { return "", "" }
-func (proxySeamsFake) ChoiceChanged()                    {}
+func (proxySeamsFake) ChoiceChanged()                     {}
 
 func TestRecordingProxyInjectsSeamsTokenOnlyWhenTrusted(t *testing.T) {
 	hp := &hubExtension{id: recordingExtensionID, seams: proxySeamsFake{token: "run-token"}}
@@ -66,4 +66,3 @@ func TestRecordingProxyInjectsSeamsTokenOnlyWhenTrusted(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-

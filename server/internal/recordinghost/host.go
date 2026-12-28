@@ -18,9 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
-// moduleID is the extension/module whose private seams this package owns.
-const moduleID = "recording"
-
 // Host is the generic extension-host capability this package needs. The extmgr
 // manager implements it; the composition root supplies it lazily so the service
 // can be constructed before the manager. Every method is a domain-neutral host

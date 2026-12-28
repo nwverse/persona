@@ -110,4 +110,3 @@ func (f *countingGrantFake) ConsumeOwnerActionGrant(context.Context, string, str
 
 func (f *c5c2GrantFake) Setting(context.Context, string, any) (bool, error) { return false, nil }
 func (f *c5c2GrantFake) PutSetting(context.Context, string, any) error      { return nil }
-

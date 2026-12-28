@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/recordinghost/audioport"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/recordinghost/audioport"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 

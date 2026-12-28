@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/recordinghost/sessionport"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/meetingsessionwire"
+	"github.com/nwverse/persona/server/internal/recordinghost/sessionport"
 )
 
 type sessionBridgeHarness struct {

@@ -19,12 +19,12 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/recordinghost"
-	"github.com/nwverse/persona/server/internal/extwire"
-	"github.com/nwverse/persona/server/internal/recordinghost/transcribeport"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/recordinghost"
+	"github.com/nwverse/persona/server/internal/recordinghost/transcribeport"
 )
 
 // Wave C2c transcription bridge exit gates (Tracking #36339). Every wait is
@@ -36,10 +36,10 @@ import (
 // c2cHarness wires one Manager with the bridge and scripted transcription
 // provider extensions.
 type c2cHarness struct {
-	t   *testing.T
-	h   *Manager
-	svc *recordinghost.Service
-	res *c2cResolver
+	t    *testing.T
+	h    *Manager
+	svc  *recordinghost.Service
+	res  *c2cResolver
 	path string
 }
 
@@ -793,10 +793,12 @@ func TestTranscriptionBridgeEndsJobsOfAnotherChoice(t *testing.T) {
 
 // ---- Injection seam: StartEnv mints per-run tokens; Observe revokes on exit. ----
 
-type c2cHostPorts struct{ target func(context.Context) (string, string, error) }
+type c2cHostPorts struct {
+	target func(context.Context) (string, string, error)
+}
 
-func (c c2cHostPorts) HostAudioStore() (any, error)                    { return nil, errors.New("unused") }
-func (c c2cHostPorts) HostSessionPort() any                             { return nil }
+func (c c2cHostPorts) HostAudioStore() (any, error) { return nil, errors.New("unused") }
+func (c c2cHostPorts) HostSessionPort() any         { return nil }
 func (c c2cHostPorts) HostTranscriptionTarget(ctx context.Context) (string, string, error) {
 	if c.target != nil {
 		return c.target(ctx)
@@ -806,8 +808,8 @@ func (c c2cHostPorts) HostTranscriptionTarget(ctx context.Context) (string, stri
 
 type txTestPorts struct{}
 
-func (txTestPorts) HostAudioStore() (any, error)                    { return nil, errors.New("unused") }
-func (txTestPorts) HostSessionPort() any                           { return nil }
+func (txTestPorts) HostAudioStore() (any, error) { return nil, errors.New("unused") }
+func (txTestPorts) HostSessionPort() any         { return nil }
 func (txTestPorts) HostTranscriptionTarget(context.Context) (string, string, error) {
 	return "", "", nil
 }

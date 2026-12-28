@@ -29,10 +29,10 @@ func (f *handoffGrantFake) ConsumeOwnerActionGrant(context.Context, string, stri
 
 type handoffRuntimeFake struct{}
 
-func (handoffRuntimeFake) Start() (func() (func(), bool)) { return nil }
-func (handoffRuntimeFake) Close()                          {}
-func (handoffRuntimeFake) BindRun(string, *host.Spec) {}
-func (handoffRuntimeFake) RevokeRun(string)               {}
+func (handoffRuntimeFake) Start() func() (func(), bool)                        { return nil }
+func (handoffRuntimeFake) Close()                                              {}
+func (handoffRuntimeFake) BindRun(string, *host.Spec)                          {}
+func (handoffRuntimeFake) RevokeRun(string)                                    {}
 func (handoffRuntimeFake) RunCredential(string, uint64) (string, string, bool) { return "", "", false }
 func (handoffRuntimeFake) RunBinding(id string) (string, string) {
 	return id, "4"

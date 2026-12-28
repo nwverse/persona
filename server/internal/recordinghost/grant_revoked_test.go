@@ -76,4 +76,3 @@ func TestTranscriptionBridgeRevokedAddRejects(t *testing.T) {
 	peerClosed("down", peerDown)
 	peerClosed("up", peerUp)
 }
-

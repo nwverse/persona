@@ -1317,7 +1317,9 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 		// Switched off, upgraded (maybe to fewer scopes), uninstalled or reconfigured: its token goes now, and a new
 		// one comes with its next start.
 		ps.h.extTokens.revoke(id, why)
-		if ps.h.opts.Runtime != nil { ps.h.opts.Runtime.RevokeRun(id) }
+		if ps.h.opts.Runtime != nil {
+			ps.h.opts.Runtime.RevokeRun(id)
+		}
 	}
 	ps.forgetEgress(id) // the same for its proxy credential (extension_sandbox.go)
 	if ps.h != nil {
@@ -1335,7 +1337,9 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	if ps.h != nil {
 		// Stop waits for the old start/initialize callbacks too: a token minted during shutdown must not survive.
 		ps.h.extTokens.revoke(id, why)
-		if ps.h.opts.Runtime != nil { ps.h.opts.Runtime.RevokeRun(id) }
+		if ps.h.opts.Runtime != nil {
+			ps.h.opts.Runtime.RevokeRun(id)
+		}
 	}
 	if restore != nil {
 		// The restore runs before the old program is constructed or started;
