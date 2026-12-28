@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -169,8 +171,6 @@ func (h larkHost) PutSetting(ctx context.Context, key string, value any) error {
 	return st.PutSetting(ctx, key, value)
 }
 
-func (h larkHost) ChatNow() time.Time { return h.s.larkNow() }
-
 func (h larkHost) CallApp(ctx context.Context, app, method string, params, out any) error {
 	return h.s.appCall(ctx, app, method, params, out)
 }
@@ -216,10 +216,8 @@ func (h larkHost) StartRun(ctx context.Context, rt assistantwire.ChatResolved, t
 // PVactKey derives the pvact callback HMAC key from the models secret box (nil = fail closed: no buttons, presses rejected).
 func (h larkHost) PVactKey(context.Context) []byte { return h.s.models().PVactSigningKey() }
 
-func (h larkHost) Hello(ctx context.Context) Hello        { return h.s.hello(ctx) }
-func (h larkHost) AnswerLanguage(locale string) string    { return answerLanguage(locale) }
-func (h larkHost) NoReplyCommand(text string) bool        { return noReplyCommand(text) }
-func (h larkHost) IxToolName(ix proto.Interaction) string { return ixToolName(ix) }
+func (h larkHost) Hello(ctx context.Context) Hello { return h.s.hello(ctx) }
+func (h larkHost) NoReplyCommand(text string) bool { return noReplyCommand(text) }
 
 func (h larkHost) ReminderTodo(ctx context.Context, todoID string) *prompts.BotTodo {
 	todo, ok, err := h.s.todo(ctx, todoID)
@@ -227,7 +225,7 @@ func (h larkHost) ReminderTodo(ctx context.Context, todoID string) *prompts.BotT
 		h.s.logf("bots: reminder reply: todo %s: %v", todoID, err)
 		return nil
 	}
-	if !ok || h.s.todoPolicy(ctx, todo).Redact {
+	if !ok || h.s.todoPolicy(ctx, todo).Redacts() {
 		return nil
 	}
 	return &prompts.BotTodo{ID: todo.ID, Title: clip(todo.Title, 500), Notes: clip(todo.Notes, 4000)}
@@ -285,14 +283,6 @@ func (h larkHost) SessionNamesAs(sess proto.Session, preferTab bool) (string, st
 	return feishuSessionNames(sess, preferTab)
 }
 
-func (h larkHost) OpenLinkButton(ctx context.Context, web string) botcard.Button {
-	return h.s.openLinkButton(ctx, web)
-}
-
-func (h larkHost) SessionLink(web, machine, session string, assistant bool) string {
-	return sessionLink(web, machine, session, assistant)
-}
-
 func (h larkHost) FeishuRuns() int                             { return h.s.channelWaiting(channel.Feishu).Answers }
 func (h larkHost) VisiblePending() []proto.Interaction         { return h.s.visiblePendingInteractions() }
 func (h larkHost) PendingQuestion(ix proto.Interaction) string { return pendingQuestion(ix) }
@@ -307,6 +297,11 @@ func (h larkHost) SessionModelCatalog(ctx context.Context, q assistantwire.ChatM
 }
 
 func (h larkHost) SwitchSessionModel(ctx context.Context, q assistantwire.ChatModelSwitchReq) (assistantwire.ChatModelSwitchResult, error) {
+	// The chat journal and launcher inventory use the live computer. The
+	// switch resolves the registered root separately for its durable operation.
+	if d := h.s.logicalHistory().PhysicalDevices(); d != nil {
+		q.Target.MachineID = d.Canonical(q.Target.MachineID)
+	}
 	return h.s.convswitch().ChatSwitch(ctx, q)
 }
 
@@ -337,11 +332,13 @@ func (h larkHost) AskSensitive(ctx context.Context, ix proto.Interaction) bool {
 func (h larkHost) AskDirect(ctx context.Context, ix proto.Interaction) bool {
 	return h.s.nonMainAssistantPermission(ctx, ix)
 }
-
-func (h larkHost) AskState(id string) (ended, pending bool) { return h.s.ixState(id) }
+func (h larkHost) AskPersonaStarted(ctx context.Context, ix proto.Interaction) bool {
+	return channelpace.PersonaStarted(ctx, handlerHost{h.s}, ix.MachineID, ix.SessionID)
+}
+func (h larkHost) SameMachine(a, b string) bool { return h.s.sameMachine(a, b) }
 
 func (h larkHost) AskStateFor(ix proto.Interaction) (ended, pending bool) {
-	_, pending = h.s.ixState(ix.ID)
+	_, pending = h.s.pendingIx(ix.ID)
 	return h.s.interactionEndedFor(ix), pending
 }
 
@@ -355,18 +352,12 @@ func (h larkHost) AskPostHook(ix proto.Interaction) {
 
 func (h larkHost) AskPending(id string) (proto.Interaction, bool) { return h.s.pendingIx(id) }
 
-func (h larkHost) ResolveInteraction(ctx context.Context, id string, r proto.Resolution, action string) (bool, error) {
-	return h.s.resolveInteraction(ctx, channel.Feishu, id, r, action)
-}
-
 func (h larkHost) ResolveInteractionAt(ctx context.Context, id string, r proto.Resolution, action string, expected *time.Time) (assistantwire.InteractionResolveReceipt, error) {
 	return h.s.resolveInteractionAt(ctx, channel.Feishu, id, r, action, expected)
 }
 
-func (h larkHost) ValidateClarifyQuestion(text string) error { return validateClarifyQuestion(text) }
-
-func (h larkHost) ClarifyInteraction(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string) (bool, error) {
-	return h.s.clarifyInteraction(ctx, channel.Feishu, id, question, clientMsgID, action, chatID, messageID)
+func (h larkHost) ValidateClarifyQuestion(text string) error {
+	return cardpolicy.ValidateClarifyQuestion(text)
 }
 
 func (h larkHost) ClarifyInteractionAt(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string, expected *time.Time) (bool, error) {
@@ -451,13 +442,13 @@ func (h larkHost) LaterHandled(ctx context.Context, id string) (bool, error) {
 	return h.s.laterHandled(ctx, id, time.Now())
 }
 
-func (h larkHost) TabName(ctx context.Context, prompt string) string { return localTabName(prompt) }
-
 func (h larkHost) ApplyModel(ctx context.Context, kind string, params map[string]any) error {
 	return h.s.models().ApplyModel(ctx, kind, params)
 }
 
 func (h larkHost) StartAgent(ctx context.Context, machine string, params map[string]any) (proto.Session, error) {
+	prompt, _ := params["prompt"].(string)
+	params["tab_name"] = localTabName(prompt)
 	return h.s.startChatAgent(ctx, machine, params)
 }
 
@@ -502,12 +493,10 @@ func (h larkHost) AgentGone(ix proto.Interaction) bool {
 }
 
 func (h larkHost) ApprovalNudgeDeadline(ix proto.Interaction) (time.Time, bool) {
-	return h.s.approvalNudgeDeadline(ix)
+	return clarifyFlow.NudgeDeadline(clarifyPortFor(h.s), ix)
 }
 
 // ---- the to-dos of topics and of requests from elsewhere ----
-
-func (h larkHost) SourceChannels() []string { return sourceChannels }
 
 func (h larkHost) EnsureTodosLoaded(ctx context.Context) error { return h.s.ensureTodosLoaded(ctx) }
 
@@ -672,7 +661,7 @@ func (h larkHost) WaitHubConnected(ctx context.Context) error {
 func (h larkHost) AlertLarkUndelivered(ctx context.Context, chatID, threadID, messageID, space, code string) {
 	s, main := h.s, h.s.settings(ctx).Main
 	devicelist.AlertUndelivered(s.lang(ctx), main, chatID, threadID, messageID, space, code,
-		space != "" && s.trackPolicy(ctx, space).Redact, s.logf,
+		space != "" && s.trackPolicy(ctx, space).Redacts(), s.logf,
 		func(body string) error {
 			_, err := s.appendFeed(ctx, main, feedNotice, messageID, noticeBody{Text: body})
 			return err

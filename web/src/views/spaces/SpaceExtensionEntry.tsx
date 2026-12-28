@@ -5,7 +5,7 @@ import { useExtensionPlace, useExtensionPlacesLoaded } from "../../lib/extension
 import { integrationHref } from "../../lib/settings-href";
 import { useChosenManager } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
-import { Empty } from "../assistant/parts";
+import { Empty } from "../assistant/empty";
 import { Button, Loading } from "../../ui/atoms";
 import { t } from "../../i18n";
 

@@ -1,0 +1,7 @@
+{
+  "name": "arXiv Research",
+  "description": "Search recent submissions or find arXiv papers by topic. Read abstracts, check exact versions, open original paper pages and export selected BibTeX or CSL-JSON references. Uses the official public Atom API without downloading attachments or executing paper content.",
+  "ui": {
+    "papers": "arXiv Research"
+  }
+}

@@ -29,7 +29,7 @@ func holdTestProc(t *testing.T, texts ...string) (*Node, *assistantProc, *fakeCl
 
 // quietNow has p print its last line a settle ago, as a process that printed nothing since (printed).
 func quietNow(p *assistantProc) {
-	p.lastOut.Store(int64(time.Since(p.born) - assistantSettle))
+	p.lastOut.Store(int64(time.Since(p.born) - settleFor()))
 }
 
 // stoppedNow is whether the node stops p, the conversation's process, at one look now (stopSettled with a context
@@ -179,7 +179,7 @@ func TestARetiringRoundProcessWaitsForAQueueEdit(t *testing.T) {
 	}
 	edited := make(chan error, 1)
 	go func() {
-		_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{1, 0})
+		_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{1, 0}, nil)
 		edited <- err
 	}()
 	<-paused

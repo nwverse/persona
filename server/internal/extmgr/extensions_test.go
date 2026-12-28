@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/ext"
 	standardMessages "github.com/nwverse/persona/server/extensions/imessage"
 	"github.com/nwverse/persona/server/internal/builtinext"
+	"github.com/nwverse/persona/server/internal/connector/conformance/githubtest"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
@@ -32,6 +33,7 @@ import (
 // TestMain doubles as a plugin: re-run with PERSONA_TEST_PLUGIN=1 the test binary serves on PERSONA_PLUGIN_SOCKET.
 // Otherwise the tests run on a database of their own (dbtest, #583).
 func TestMain(m *testing.M) {
+	githubtest.RunChild() // not from an init: the program is registered by another package's, which may run later
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "drain" {
 		serveDrainWorker()
 		return
@@ -77,14 +79,14 @@ func TestMain(m *testing.M) {
 	case "c2creplay":
 		serveC2CReplayProviderForTest()
 		return
-	case "c2cflood":
-		serveC2CFloodProviderForTest()
-		return
 	case "c2cclosewatch":
 		serveC2CCloseWatchProviderForTest()
 		return
 	case "audioclient":
 		serveAudioClientForTest()
+		return
+	case "quick":
+		serveQuickExtensionForTest()
 		return
 	}
 	if run, ok := builtinext.LookupProgram("voice"); ok && len(os.Args) > 1 && os.Args[1] == "voice" { // the built-in voice extension run by the hub (voice_extension_test.go)
@@ -175,6 +177,10 @@ func TestMain(m *testing.M) {
 		serveRepositoryProviderExtensionForTest()
 		return
 	}
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "deployverify" {
+		serveDeploymentVerifierExtensionForTest()
+		return
+	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "secretuser" {
 		serveSecretUserExtensionForTest()
 		return
@@ -225,6 +231,10 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "live" {
 		serveLiveExtensionForTest()
+		return
+	}
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "dispatchpolicy" {
+		serveDispatchForTest()
 		return
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "mcptools" { // assistant_tools_test.go: the mcp_tools read-tool fixture

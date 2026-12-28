@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // "New agent" for a launcher that lists its own permission modes (#8261, Paseo's Grok, OpenCode, Codex): its own
-// ("Launcher default", sent as no mode) or Full access, picked on the sheet and never remembered, so a mode left from a
+// ("Computer's setting", sent as no mode) or Full access, picked on the sheet and never remembered, so a mode left from a
 // Claude Code start never reaches it; a provider with its own alone shows no field; Claude Code keeps its five.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -90,7 +90,7 @@ afterEach(() => {
 describe("New agent on a launcher that lists its permission modes", () => {
   it("offers its own and Full access, starts on its own by default, and never sends the mode remembered for Claude Code", async () => {
     await open("grok", "a");
-    expect(choices(providerField())).toEqual([["跟随启动器", "true"], ["完全访问", "false"]]);
+    expect(choices(providerField())).toEqual([["沿用电脑设置", "true"], ["完全访问", "false"]]);
     act(() => button("启动").click());
     expect(launched).toHaveLength(1);
     expect(launched[0]).toMatchObject({ launcher: "grok" });
@@ -101,7 +101,7 @@ describe("New agent on a launcher that lists its permission modes", () => {
   it("Full access picked goes with the start, and is not remembered", async () => {
     await open("grok", "b");
     act(() => button("完全访问").click());
-    expect(choices(providerField())).toEqual([["跟随启动器", "false"], ["完全访问", "true"]]);
+    expect(choices(providerField())).toEqual([["沿用电脑设置", "false"], ["完全访问", "true"]]);
     expect(providerField()!.parentElement!.textContent).toContain("完全访问：编辑文件和执行命令均不会向你确认");
     const summary = document.querySelector('[data-testid="new-agent-advanced"] > button[aria-expanded]')!;
     expect(summary.textContent).toContain("完全访问");

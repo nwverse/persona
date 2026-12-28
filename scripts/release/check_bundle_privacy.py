@@ -26,10 +26,12 @@ whole word, not inside a longer one (a Go binary carries Unicode tables and mini
 up inside ordinary words); app bundles keep the strict substring match except for short alphabetic fragments inside
 word tokens of the exact SHA-256-pinned, unmodified public Mermaid resource. Complete words, nonalphabetic values,
 long values and generic IP/email checks remain active there; any changed byte falls back to strict app matching.
---whole-short also reads every gzip member inside a file: a Go build embeds code compressed (the runtime packages,
-server/internal/runtimepkg, are gzipped tars of JavaScript; the web client's hashed assets are stored gzipped), and
-its printable strings are noise until it is inflated. Each member is scanned like the rest of the file, besides the
-file's own bytes.
+--whole-short also reads every gzip member and zstd frame inside a file: a Go build embeds code compressed (the runtime
+packages, server/internal/runtimepkg, are a zstd tar of JavaScript, named .tar.gz; the web client's hashed assets are
+stored gzipped), and its printable strings are noise until it is unpacked. Each is scanned like the rest of the file,
+besides the file's own bytes. zstd needs Python 3.14 or a zstd command that works. Without both, a file with a zstd
+frame fails. So does a file that names an archive of runtime packages when none of what was unpacked has the files that
+name stands for: an archive in a form this check cannot read must not count as clean.
 Prints the file and the kind of hit, never the value.
 For public Go builds, narrowly scoped dependency constants are classified separately from private data. This requires
 a build with exactly the tags of server/build-tags.txt (the public marker and ts_omit_ feature tags), and unreplaced
@@ -44,7 +46,9 @@ from __future__ import annotations
 
 import base64
 import datetime
+import functools
 import hashlib
+import io
 import ipaddress
 import itertools
 import json
@@ -52,6 +56,7 @@ import os
 from pathlib import PurePath
 import plistlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -60,6 +65,11 @@ import threading
 import zipfile
 import zlib
 from urllib.parse import urlsplit
+
+try:
+    from compression import zstd  # Python 3.14
+except ImportError:
+    zstd = None
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -924,20 +934,142 @@ def gzip_members(data, limit=GZIP_MEMBER_LIMIT):
         start = data.find(GZIP_MAGIC, end if end is not None else start + 1)
 
 
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+# The largest window that a frame may ask for: a runtime package's is 8 MiB.
+ZSTD_WINDOW_LOG = 27
+
+
+ZSTD_UNREADABLE = "a zstd frame nothing here can unpack (needs Python 3.14 or a zstd command that works)"
+# What a zstd command that works makes of a frame.
+ZSTD_SAMPLE = bytes.fromhex("28b52ffd04587900007a7374642072656164732074686973ca60c5c7")
+ZSTD_SAMPLE_TEXT = b"zstd reads this"
+
+
+class ZstdUnavailable(Exception):
+    """A zstd frame is there and nothing on this computer can unpack it."""
+
+
+def _zstd_library_pieces(data, start, limit):
+    unpacker = zstd.ZstdDecompressor(options={zstd.DecompressionParameter.window_log_max: ZSTD_WINDOW_LOG})
+    view, pos, size = memoryview(data), start, 0
+    try:
+        while size < limit and not unpacker.eof:
+            chunk = b""
+            if unpacker.needs_input:
+                chunk = view[pos:pos + GZIP_CHUNK]
+                pos += len(chunk)
+                if not chunk:
+                    return
+            piece = unpacker.decompress(chunk, max_length=limit - size)
+            size += len(piece)
+            yield piece
+    except zstd.ZstdError:
+        return
+
+
+@functools.lru_cache(maxsize=None)
+def _zstd_command_works(command):
+    """Whether command unpacks a known frame. One that is broken gives nothing, just as a magic that starts no frame."""
+    try:
+        done = subprocess.run([command, "-dcq", "--long=%d" % ZSTD_WINDOW_LOG], input=ZSTD_SAMPLE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and done.stdout == ZSTD_SAMPLE_TEXT
+
+
+def _zstd_command_pieces(command, data, start, limit):
+    """The same with the zstd command, which writes a frame's bytes as it reads them and stops at what is no frame. Its
+    exit code is 1 then. With any other, or killed, it did not read what was there: ZstdUnavailable."""
+    process = subprocess.Popen([command, "-dcq", "--long=%d" % ZSTD_WINDOW_LOG],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def feed():
+        try:
+            process.stdin.write(memoryview(data)[start:start + limit])
+            process.stdin.close()
+        except OSError:
+            pass  # it stopped reading at the end of the frame
+
+    feeder = threading.Thread(target=feed, daemon=True)
+    feeder.start()
+    try:
+        piece = process.stdout.read(limit)
+        if len(piece) < limit and process.wait() not in (0, 1):
+            raise ZstdUnavailable(ZSTD_UNREADABLE)
+        yield piece
+    finally:
+        process.kill()
+        process.wait()
+        feeder.join()
+        process.stdout.close()
+
+
+def zstd_frames(data, limit=GZIP_MEMBER_LIMIT):
+    """The bytes of each zstd frame in data, wherever it starts, as gzip_members gives those of gzip: a broken, cut or
+    too long frame yields what could be unpacked. Raises ZstdUnavailable instead of passing over a frame."""
+    start = data.find(ZSTD_MAGIC)
+    while start >= 0:
+        # The magic is also a constant in the code of every program that reads zstd. A frame's next byte has bit 3 clear,
+        # and none of ours names a dictionary (the two lowest bits). A runtime archive that does is reported (files_hash).
+        if start + 4 < len(data) and not data[start + 4] & 0b1011:
+            if zstd is not None:
+                pieces = _zstd_library_pieces(data, start, limit)
+            elif (command := shutil.which("zstd")) and _zstd_command_works(command):
+                pieces = _zstd_command_pieces(command, data, start, limit)
+            else:
+                raise ZstdUnavailable(ZSTD_UNREADABLE)
+            if unpacked := b"".join(pieces):
+                yield unpacked
+        start = data.find(ZSTD_MAGIC, start + 1)
+
+
+# The archive of runtime packages a Go build embeds (server/internal/runtimepkg, archiveSuffix), by its path in the build.
+# The name ends in the first 16 hex digits of the hash of the files in it.
+RUNTIME_ARCHIVE = re.compile(rb"dist/[a-z0-9][a-z0-9._-]{0,63}-([0-9a-f]{16})[.]tar[.]gz")
+ARCHIVE_UNREAD = "an archive of runtime packages this check did not read"
+
+
+def files_hash(member):
+    """What such a name has for an unpacked member (runtimepkg.Hash): None when the member is no complete tar."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(member), mode="r:") as archive:
+            files = {entry.name: hashlib.sha256(archive.extractfile(entry).read()).hexdigest() for entry in archive if entry.isfile()}
+    except (tarfile.TarError, OSError):
+        return None
+    lines = "".join("%s\0%s\n" % (name, files[name]) for name in sorted(files))
+    return hashlib.sha256(lines.encode("utf-8", "surrogateescape")).hexdigest()[:16].encode()
+
+
+def packed_members(data, unavailable=None):
+    """Both kinds. unavailable is called when a zstd frame is there and cannot be unpacked here; without it that raises."""
+    yield from gzip_members(data)
+    try:
+        yield from zstd_frames(data)
+    except ZstdUnavailable:
+        if unavailable is None:
+            raise
+        unavailable()
+
+
+def holds_packed(data):
+    return GZIP_MAGIC in data or ZSTD_MAGIC in data
+
+
 def member_texts(data, *, private_only=False, depth=0, budget=None, byte_budget=None):
-    """Printable strings of every gzip member in data, including bounded recursive LZFSE and plist payloads."""
+    """Printable strings of every gzip member and zstd frame in data, including bounded recursive LZFSE and plist payloads."""
     if depth > LZFSE_MAX_DEPTH:
         raise LzfseDecodeError("gzip/lzfse nesting exceeds depth limit")
     if budget is None:
         budget = [LZFSE_MAX_STREAMS]
     if byte_budget is None:
         byte_budget = [LZFSE_OUTPUT_LIMIT]
-    for member in gzip_members(data):
+    for member in packed_members(data):
         yield from (m.group(0).decode("ascii") for m in PRINTABLE.finditer(member))
         if _is_lzfse_prefix(member) or member[:6] == b"bplist":
             for decoded in decode_lzfse_streams(member, depth=depth + 1, budget=budget, byte_budget=byte_budget):
                 yield from _bytes_texts(decoded, private_only=private_only)
-                if GZIP_MAGIC in decoded:
+                if holds_packed(decoded):
                     yield from member_texts(
                         decoded, private_only=private_only, depth=depth + 1, budget=budget, byte_budget=byte_budget
                     )
@@ -1195,14 +1327,17 @@ def main():
                     scan_stream((m.group(0).decode("ascii") for m in PRINTABLE.finditer(data[start:end])),
                                 generic=True, private_words=absent)
                 if whole_short:
-                    # Scan gzip members in raw data AND in LZFSE-decoded payloads, with bounded gzip<->LZFSE nesting.
-                    gzip_queue = [(data, 0)] + [(p, 1) for p in lzfse_payloads if GZIP_MAGIC in p]
+                    # Scan gzip members and zstd frames in raw data AND in LZFSE-decoded payloads, with bounded gzip<->LZFSE nesting.
+                    gzip_queue = [(data, 0)] + [(p, 1) for p in lzfse_payloads if holds_packed(p)]
                     while gzip_queue:
                         src, src_depth = gzip_queue.pop(0)
                         if src_depth > LZFSE_MAX_DEPTH:
                             kinds.add("unreadable lzfse stream")
                             continue
-                        for member in gzip_members(src):
+                        unread = set(RUNTIME_ARCHIVE.findall(src))
+                        for member in packed_members(src, lambda: kinds.add(ZSTD_UNREADABLE)):
+                            if unread:
+                                unread.discard(files_hash(member))
                             scan_stream((m.group(0).decode("ascii") for m in PRINTABLE.finditer(member)), generic=True)
                             if _is_lzfse_prefix(member) or member[:6] == b"bplist":
                                 gz_decoded = []
@@ -1216,8 +1351,10 @@ def main():
                                 for decoded in gz_decoded:
                                     scan_stream(_bytes_texts(decoded, private_only=False), generic=True)
                                     scan_stream(_bytes_texts(decoded, private_only=True), generic=False)
-                                    if GZIP_MAGIC in decoded:
+                                    if holds_packed(decoded):
                                         gzip_queue.append((decoded, src_depth + 1))
+                        if unread:
+                            kinds.add(ARCHIVE_UNREAD)
                 bad += [(bundle_entry(member_path, root), k) for k in sorted(kinds)]
     for f, k in bad:
         print("%s: %s" % (f, k))

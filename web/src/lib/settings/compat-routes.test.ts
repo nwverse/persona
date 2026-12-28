@@ -75,6 +75,10 @@ describe("Settings v2 destinations", () => {
     ["/settings?tab=system&safe_ui=1#about-persona", { category: "general", anchor: "about-persona" }],
     ["/settings?tab=hub#about-persona", { category: "general", anchor: "about-persona" }],
     ["/settings/hub#about-persona", { category: "general", anchor: "about-persona" }],
+    ["/settings?tab=hub#read-group", { category: "notifications", anchor: "read-group" }],
+    ["/settings/hub#read-group", { category: "notifications", anchor: "read-group" }],
+    ["/settings?tab=hub#workflow-board", { category: "agents", anchor: "workflow-board" }],
+    ["/settings/hub#workflow-board", { category: "agents", anchor: "workflow-board" }],
     ["/settings?tab=advanced#glass-translucency", { category: "appearance", anchor: "glass-translucency" }],
     ["/settings?tab=advanced#outward-confirmation", { category: "safety", anchor: "outward-confirmation" }],
     ["/settings?tab=persona&manager=work#default-permissions", { category: "safety", anchor: "default-permissions" }],
@@ -126,6 +130,29 @@ describe("Settings v2 destinations", () => {
   ])("resolves %s", (path, destination) => {
     expect(resolve(path)).toEqual(destination);
   });
+
+  it.each([
+    "memory-files",
+    "memory-dreaming-switch",
+    "memory-quality",
+    "memory-quality-repeat-memory-cooldown",
+    "memory-quality-preference-source-evidence",
+    "memory-quality-task-outcome-evidence",
+    "memory-quality-style-regression-gate",
+    "memory-quality-weighted-lexical-ranking",
+    "memory-quality-unique-project-alias",
+    "memory-quality-budget-fairness",
+    "memory-quality-quality-report",
+  ])("routes the bare #%s anchor to Memory", (anchor) => {
+    expect(resolve(`/settings#${anchor}`)).toEqual({ category: "memory", anchor });
+  });
+
+  it.each(["memory-files-extra", "memory-quality-unknown", "memory-qualityful"])(
+    "leaves the unrelated bare #%s anchor on General",
+    (anchor) => {
+      expect(resolve(`/settings#${anchor}`)).toEqual({ category: "general", anchor });
+    },
+  );
 
   it("opens direction notes in Task Workspace when it owns them", () => {
     const url = new URL("https://example.invalid/settings?tab=persona#direction-notes");

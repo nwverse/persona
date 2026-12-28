@@ -2,6 +2,7 @@ package proto
 
 import (
 	"encoding/json"
+	"net/url"
 	"strings"
 )
 
@@ -34,19 +35,22 @@ var agentAPIWriteGETRoutes = []string{
 // AgentAPIWriteGET reports whether method/path is one of the Agent API's
 // side-effecting GET/HEAD routes. Other methods have their ordinary HTTP
 // classification; other GET/HEAD routes are reads.
-func AgentAPIWriteGET(method, path string) bool {
+func AgentAPIWriteGET(method, rawPath string) bool {
 	if !strings.EqualFold(method, "GET") && !strings.EqualFold(method, "HEAD") {
+		return false
+	}
+	parts := agentAPIWriteGETParts(rawPath)
+	if len(parts) == 0 {
 		return false
 	}
 	for _, route := range agentAPIWriteGETRoutes {
 		pattern := strings.Split(strings.Trim(route, "/"), "/")
-		parts := strings.Split(strings.Trim(path, "/"), "/")
 		if len(pattern) != len(parts) {
 			continue
 		}
 		match := true
 		for i := range pattern {
-			if pattern[i] != "*" && pattern[i] != parts[i] {
+			if pattern[i] != "*" && !strings.EqualFold(pattern[i], parts[i]) {
 				match = false
 				break
 			}
@@ -57,6 +61,41 @@ func AgentAPIWriteGET(method, path string) bool {
 	}
 	return false
 }
+
+func agentAPIWriteGETParts(rawPath string) []string {
+	if i := strings.IndexAny(rawPath, "?#"); i >= 0 {
+		rawPath = rawPath[:i]
+	}
+	var parts []string
+	for _, rawSeg := range strings.Split(rawPath, "/") {
+		if rawSeg == "" {
+			continue
+		}
+		seg := rawSeg
+		for range 3 {
+			decoded, err := url.PathUnescape(seg)
+			if err != nil || decoded == seg {
+				break
+			}
+			seg = decoded
+		}
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if len(parts) > 0 {
+				parts = parts[:len(parts)-1]
+			}
+		default:
+			parts = append(parts, seg)
+		}
+	}
+	return parts
+}
+
+// OutboundActionID is the optional opaque action correlation token ("obe_" + 32 lowercase hex chars)
+// linking an observed CLI write back to a Core ActionReceipt.
+type OutboundActionID string
 
 // LarkSent is one write the gate proxy forwarded and the API answered with a 2xx. Which machine it happened on is not
 // in it: the manager takes that from the connection the request came in on.
@@ -81,6 +120,9 @@ type LarkSent struct {
 	// document-write call (response body, request body, or route path), bounded and free of control characters
 	// or raw document body text.
 	DocRef string `json:"doc_ref,omitempty"`
+	// OutboundActionID optionally carries an opaque pre-skip action token ("obe_" + 32 lowercase hex chars)
+	// supplied via PERSONA_OUTBOUND_ACTION_ID when a CLI write was prepared through Core's primitive.
+	OutboundActionID OutboundActionID `json:"outbound_action_id,omitempty"`
 }
 
 // LarkLetThrough is how the gate let a write through.

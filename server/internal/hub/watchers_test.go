@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -470,5 +473,212 @@ func TestUnknownWatchOfEndedSessionDroppedWhenUnwatchFailsAgain(t *testing.T) {
 	m.mu.Unlock()
 	if watched != nodeWatching || !n.isWatched("watched") {
 		t.Fatalf("the watched session's state is %v, want watching", watched)
+	}
+}
+
+type neverDoneCaller struct {
+	call func(ctx context.Context, method string, params, out any) error
+	done chan struct{}
+}
+
+func newNeverDoneCaller(call func(ctx context.Context, method string, params, out any) error) *neverDoneCaller {
+	return &neverDoneCaller{call: call, done: make(chan struct{})}
+}
+
+func (n *neverDoneCaller) Call(ctx context.Context, method string, params, out any) error {
+	return n.call(ctx, method, params, out)
+}
+func (n *neverDoneCaller) Notify(string, any) error { return nil }
+func (n *neverDoneCaller) Done() <-chan struct{}    { return n.done }
+func (n *neverDoneCaller) Close(error)              {}
+
+func TestSyncWatchWithRetryLifecycle(t *testing.T) {
+	t.Run("recovers_transient_unavailable_failure", func(t *testing.T) {
+		n, m := newWatchNode(t)
+		n.failWatch = 1
+		m.watchRetry.Configure([]time.Duration{0, 0}, func(_ context.Context, _ <-chan struct{}, _ time.Duration) error { return nil })
+		m.watcherJoined("s1")
+		m.syncWatchWithRetry(context.Background(), "s1")
+		deadline := time.After(5 * time.Second)
+		for !n.isWatched("s1") {
+			select {
+			case <-deadline:
+				t.Fatal("syncWatchWithRetry did not recover after transient failure")
+			default:
+				runtime.Gosched()
+			}
+		}
+		if got := n.count("session.watch"); got != 2 {
+			t.Fatalf("session.watch calls = %d, want 2", got)
+		}
+	})
+
+	t.Run("does_not_retry_protocol_refusals", func(t *testing.T) {
+		for _, code := range []string{"not_found", "conversation_deleted", "node_outdated"} {
+			var calls atomic.Int32
+			var scheduled atomic.Int32
+			m := newPipedMachine(t, func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+				if method == "session.watch" {
+					calls.Add(1)
+					return nil, &rpc.Error{Code: code, Message: "refused"}
+				}
+				return map[string]any{}, nil
+			})
+			m.hub.logger = log.New(io.Discard, "", 0)
+			m.watchRetry.Configure([]time.Duration{0}, func(_ context.Context, _ <-chan struct{}, _ time.Duration) error {
+				scheduled.Add(1)
+				return nil
+			})
+			m.watcherJoined("s1")
+			m.syncWatchWithRetry(context.Background(), "s1")
+			if scheduled.Load() != 0 || calls.Load() != 1 {
+				t.Fatalf("protocol refusal %q: scheduled=%d calls=%d, want 0 and 1", code, scheduled.Load(), calls.Load())
+			}
+		}
+	})
+
+	t.Run("cancels_on_watcher_left_offline_and_shutdown", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			cancel func(h *Hub, m *Machine)
+		}{
+			{"watcher_left", func(_ *Hub, m *Machine) { m.watcherLeft("s1") }},
+			{"offline_locked", func(_ *Hub, m *Machine) { m.mu.Lock(); _ = m.offlineLocked("offline"); m.mu.Unlock() }},
+			{"connection_ended", func(h *Hub, m *Machine) { h.connectionEnded(m, "offline") }},
+			{"hub_stop_websockets", func(h *Hub, _ *Machine) { _ = h.stopWebSockets(context.Background()) }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := &Hub{logger: log.New(io.Discard, "", 0), clients: map[*client]struct{}{}, byID: map[string]*Machine{}}
+				var calls atomic.Int32
+				m := newMachine(h, MachineConfig{ID: "m1", Name: "m1"})
+				m.managed, m.connected, m.owner = true, true, "mgr1"
+				h.devices.upOpen = map[string]bool{"mgr1": true}
+				m.peer = newNeverDoneCaller(func(_ context.Context, method string, _ any, _ any) error {
+					if method == "session.watch" {
+						calls.Add(1)
+						return errors.New("transient stall")
+					}
+					return nil
+				})
+				h.machines, h.byID["m1"] = []*Machine{m}, m
+				entered, canceled := make(chan struct{}), make(chan struct{})
+				m.watchRetry.Configure([]time.Duration{time.Hour}, func(ctx context.Context, _ <-chan struct{}, _ time.Duration) error {
+					close(entered)
+					<-ctx.Done()
+					close(canceled)
+					return ctx.Err()
+				})
+				m.watcherJoined("s1")
+				m.syncWatchWithRetry(context.Background(), "s1")
+				waitDone(t, entered, "enter wait")
+				tc.cancel(h, m)
+				waitDone(t, canceled, tc.name+" cancel")
+				if calls.Load() != 1 {
+					t.Fatalf("%s ran extra calls=%d, want 1", tc.name, calls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("callback_exits_before_watch_lock_when_stopping", func(t *testing.T) {
+		h := &Hub{logger: log.New(io.Discard, "", 0)}
+		var calls atomic.Int32
+		m := newMachine(h, MachineConfig{ID: "m1", Name: "m1"})
+		m.peer = pipedNodePeer(t, func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+			if method == "session.watch" {
+				calls.Add(1)
+				return nil, errors.New("node busy")
+			}
+			return map[string]any{}, nil
+		})
+		gate, entered := make(chan struct{}), make(chan struct{})
+		m.watchRetry.Configure([]time.Duration{time.Millisecond}, func(_ context.Context, _ <-chan struct{}, _ time.Duration) error {
+			close(entered)
+			<-gate
+			return nil
+		})
+		m.watcherJoined("s1")
+		m.syncWatchWithRetry(context.Background(), "s1")
+		waitDone(t, entered, "enter wait")
+		unlock, ok := m.watchLock(context.Background(), "s1")
+		if !ok {
+			t.Fatal("failed to acquire watchLock")
+		}
+		defer unlock()
+		h.stopping.Store(true)
+		close(gate)
+		reentered := make(chan struct{})
+		m.watchRetry.Configure([]time.Duration{0}, func(_ context.Context, _ <-chan struct{}, _ time.Duration) error { return nil })
+		deadline := time.After(5 * time.Second)
+		for !m.watchRetry.Schedule(context.Background(), "s1", nil, func(_ context.Context) bool { close(reentered); return true }) {
+			select {
+			case <-deadline:
+				t.Fatal("callback blocked on watchLock instead of exiting early when stopping")
+			default:
+				runtime.Gosched()
+			}
+		}
+		waitDone(t, reentered, "rescheduled")
+		if calls.Load() != 1 {
+			t.Fatalf("stopping callback invoked session.watch %d times, want 1", calls.Load())
+		}
+	})
+}
+
+func TestManagedNodeReconnectRecoversUnknownWatches(t *testing.T) {
+	h := newTestHub(t)
+	owner, gen := h.devicesOwner(), int64(1)
+	h.devices.conns = map[string]int64{owner: gen}
+	h.devices.upOpen = map[string]bool{owner: true}
+	h.devices.fresh = map[string]bool{owner: false}
+	var mu sync.Mutex
+	watched := map[string]int{}
+	recovered := make(chan string, 4)
+	m := newMachine(h, MachineConfig{ID: "m1", Name: "Node One", Kind: "link"})
+	m.managed, m.owner, m.connected = true, owner, false
+	m.peer = newNeverDoneCaller(func(_ context.Context, method string, params any, _ any) error {
+		if method == "session.watch" {
+			sid, _ := params.(map[string]any)["session_id"].(string)
+			mu.Lock()
+			watched[sid]++
+			mu.Unlock()
+			recovered <- sid
+		}
+		return nil
+	})
+	m.watchers["s-unknown"], m.watchers["s-ok"] = 1, 1
+	m.nodeWatch = map[string]nodeWatchState{"s-unknown": nodeWatchUnknown, "s-ok": nodeWatching, "s-unwatched": nodeWatchUnknown}
+	h.machines, h.byID["m1"] = []*Machine{m}, m
+
+	h.applyDeviceReport(owner, gen, devicewire.States{Machines: []devicewire.State{{
+		Machine: proto.Machine{ID: "m1", Name: "Node One", Kind: "link", Online: true}, Connected: true, ConnectedAt: time.Now().UTC(),
+	}}})
+	select {
+	case sid := <-recovered:
+		if sid != "s-unknown" {
+			t.Fatalf("recovered %q, want s-unknown", sid)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("managed node reconnect did not recover unknown watch")
+	}
+	deadline := time.After(5 * time.Second)
+	for {
+		m.mu.Lock()
+		st := m.nodeWatch["s-unknown"]
+		m.mu.Unlock()
+		if st == nodeWatching {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("s-unknown did not transition to nodeWatching")
+		default:
+			runtime.Gosched()
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if watched["s-unknown"] != 1 || watched["s-ok"] != 0 || watched["s-unwatched"] != 0 {
+		t.Fatalf("unexpected watch calls on reconnect: %+v", watched)
 	}
 }

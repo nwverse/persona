@@ -40,9 +40,6 @@ func TestAssistantOverlongLineStopsTheProcess(t *testing.T) {
 
 // The same for the Codex app-server: an overlong line stops its process, which the exit goroutine then cleans up.
 func TestCodexOverlongLineStopsTheProcess(t *testing.T) {
-	old := codexLineMax
-	codexLineMax = 128 * 1024 // above the scanner's 64 KiB first buffer, which also caps a line
-	t.Cleanup(func() { codexLineMax = old })
 	if _, err := exec.LookPath("sleep"); err != nil {
 		t.Skip("no sleep")
 	}
@@ -61,7 +58,7 @@ func TestCodexOverlongLineStopsTheProcess(t *testing.T) {
 	c := &codexConn{n: codexTestNode(t), p: p, key: "proc-test"}
 	done := make(chan struct{})
 	go func() {
-		c.read(strings.NewReader("{" + strings.Repeat("a", 256*1024) + "}\n"))
+		c.readWithLimit(strings.NewReader("{"+strings.Repeat("a", 256*1024)+"}\n"), 128*1024)
 		close(done)
 	}()
 	select {

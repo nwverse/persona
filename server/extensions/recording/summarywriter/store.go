@@ -8,13 +8,24 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/sdk/go/kbdoc"
+	"github.com/nwverse/persona/server/extensions/recording/kbport"
 )
+
+// isRecordingDeleted recognizes the host's explicit tombstone classification.
+// Summary reads must not fold it into exists=false and plan a create.
+func isRecordingDeleted(err error) bool {
+	ae := kbport.AsError(err)
+	return ae != nil && ae.Deleted()
+}
 
 // loadMeta reads meta.json and its record revision. A missing domain is
 // exists=false with a zero meta; a domain without a meta part is exists=true.
 func (s *Service) loadMeta(ctx context.Context, id kbdoc.DomainID) (*Meta, int64, bool, error) {
 	snap, err := s.store.ReadSnapshot(ctx, id, kbdoc.DocMeta)
 	if err != nil {
+		if isRecordingDeleted(err) {
+			return nil, 0, false, err
+		}
 		if isNotFound(err) {
 			return &Meta{}, 0, false, nil
 		}
@@ -35,6 +46,9 @@ func (s *Service) loadMeta(ctx context.Context, id kbdoc.DomainID) (*Meta, int64
 func (s *Service) loadPart(ctx context.Context, id kbdoc.DomainID, kind kbdoc.DocKind) ([]byte, error) {
 	part, err := s.store.ReadPart(ctx, id, kind)
 	if err != nil {
+		if isRecordingDeleted(err) {
+			return nil, err
+		}
 		if isNotFound(err) {
 			return nil, nil
 		}
@@ -108,11 +122,13 @@ func (s *Service) commitWithRetry(ctx context.Context, key string, plan commitPl
 }
 
 // commit runs a plan with CAS retries and returns only the receipt/error. An
-// empty key gets a process-local unique idempotency key so a lost-response
-// resend replays the original receipt instead of writing twice.
+// empty key gets a unique idempotency key so a lost-response resend replays the
+// original receipt instead of writing twice. The host remembers a recording's
+// last keys on disk: one that counted from 1 in every process was refused after
+// a restart, and the minutes it carried were lost.
 func (s *Service) commit(ctx context.Context, key string, plan commitPlan) (kbdoc.CommitReceipt, error) {
 	if key == "" {
-		key = fmt.Sprintf("sw-%d", s.keySeq.Add(1))
+		key = fmt.Sprintf("sw-%s-%d", s.process, s.keySeq.Add(1))
 	}
 	r, _, err := s.commitWithRetry(ctx, key, plan)
 	return r, err
@@ -133,7 +149,9 @@ func isCASConflict(err error) bool {
 	return kbdoc.ErrorCodeOf(err) == kbdoc.CodeConflict && conflictField(err) != "idempotency_key"
 }
 
-func isNotFound(err error) bool { return kbdoc.ErrorCodeOf(err) == kbdoc.CodeNotFound }
+func isNotFound(err error) bool {
+	return !isRecordingDeleted(err) && kbdoc.ErrorCodeOf(err) == kbdoc.CodeNotFound
+}
 
 // domainID validates a logical id.
 func domainID[T ~string](id T) (kbdoc.DomainID, error) {

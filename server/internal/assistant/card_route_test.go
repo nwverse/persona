@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // chainPermission is an ordinary permission (no owner's word in it) raised by agent box/session.
@@ -111,6 +112,47 @@ func TestChainCardClimbsToMainAndNeverReachesTheOwner(t *testing.T) {
 		t.Fatalf("ask_escalate at main with why_owner: handled=%v err=%v, want left to the owner's path", handled, err)
 	}
 	s.fleet.mu.Unlock()
+}
+
+// #38697: a conversation that takes no message at all is passed without a hold and never sent the card; with none left
+// above, the owner gets the card and why, not main for good. One that takes a message again is asked again.
+func TestChainCardPassesConversationsThatTakeNoMessage(t *testing.T) {
+	s := custodyWorld(t)
+	f := s.hub.(*fakeHub)
+	f.mu.Lock()
+	f.known["main"] = true // a conversation the computer has: it takes resume_only messages when it takes any
+	f.mu.Unlock()
+	s.relays.setup.Unreachable().Note("lead", proto.CodeAgyChannelRequired) // it refused a message earlier
+	refuseSendsTo(f, "main", &rpc.Error{Code: proto.CodeAgyChannelRequired, Message: "sign in again"})
+	toLead, ix := relayTries(f, "lead"), chainPermission("ix_dead", "by-research")
+	p := pendingCard(s, ix)
+	if !s.routeOnChain(ix) {
+		t.Fatal("a dispatched agent's ordinary card did not go on its custody chain")
+	}
+	if s.askTick(time.Now().Add(time.Minute)); chainCardAt(s, p) != "research" {
+		t.Fatal("the card did not wait its hold with research, which only had not answered yet")
+	}
+	s.fleet.mu.Lock()
+	p.route.work = "todo_w" // its open review (#38803): the owner's answer is that task's decision
+	s.fleet.mu.Unlock()
+	s.askTick(time.Now().Add(askHoldFor + time.Minute))
+	waitFor(t, "the owner gets the card main refused", func() bool { _, _, _, told, _ := chainState(s, p); return told })
+	s.fleet.mu.Lock()
+	reason, held, todo := p.ix.Delegate, p.ix.Delegating || p.route != nil, s.askUp.escalated[ix.ID].todo
+	s.fleet.mu.Unlock()
+	if reason == nil || reason.Reason == "" || held || todo != "todo_w" || len(triesOf(f, toLead)) != 0 {
+		t.Fatalf("delegate %+v, still held %v, task %q, sends to lead %v: want the owner's with a reason and its task, lead never sent it", reason, held, todo, triesOf(f, toLead))
+	}
+	refuseSendsTo(f, "main", nil)
+	s.relayOrQueue(context.Background(), "main", relayMsg{From: "research", FromTitle: "Research", Tool: "conversation_send", Text: "hello", At: time.Now().UTC()})
+	waitFor(t, "main takes a message again", func() bool { return !s.relays.setup.Unreachable().Has("main") })
+	again := pendingCard(s, chainPermission("ix_again", "by-research"))
+	s.routeOnChain(again.ix)
+	s.askTick(time.Now().Add(askHoldFor + time.Minute))
+	waitFor(t, "the next card passes lead to main", func() bool { return chainCardAt(s, again) == "main" })
+	if _, _, _, told, _ := chainState(s, again); told {
+		t.Fatal("main took messages again, yet the next card skipped it")
+	}
 }
 
 // chainCardAt is where chain card p waits.
@@ -420,6 +462,49 @@ func TestCapabilityDecidesBeforeACard(t *testing.T) {
 		}
 		if decided && (r.Allow == nil || !*r.Allow) {
 			t.Errorf("%s: %+v, want allowed", tc.name, r)
+		}
+	}
+}
+
+// Dispatched full sessions auto-exit only self-entered plan mode; owner-initiated plan mode stays gated.
+func TestAutonomousFullSessionAllowsSelfEnteredPlanExit(t *testing.T) {
+	f, d := newFakeHub().withMachine(), newFleetDevs()
+	d.add("box", "Box")
+	d.setSessions("box", []proto.Session{
+		{MachineID: "box", SessionID: "full-worker", PermissionMode: proto.ModePlan, Cwd: "project"},
+		{MachineID: "box", SessionID: "plan-worker", PermissionMode: proto.ModePlan, Cwd: "project"},
+		{MachineID: "box", SessionID: "readonly-worker", PermissionMode: proto.ModeBypass, Cwd: "project"},
+	})
+	st := todoTestDB(t)
+	s := withSettings(t, f, New(Options{Hub: f, Devices: d, Store: func() Store { return st }, Logf: testLogf(t)}))
+	setSettings(t, s, func(v *Settings) { v.Main = "main" })
+	ctx := t.Context()
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []db.CustodyRow{
+		{ChildMachine: "box", ChildSession: "full-worker", ParentKind: db.CustodyParentConversation, ParentSession: "main", Origin: "todo", ResolvedLaunch: json.RawMessage(`{"machine":"box","runtime":"claude","capability":"full","legacy_mode":"bypassPermissions"}`)},
+		{ChildMachine: "box", ChildSession: "plan-worker", ParentKind: db.CustodyParentConversation, ParentSession: "main", Origin: "todo", ResolvedLaunch: json.RawMessage(`{"machine":"box","runtime":"claude","capability":"workspace","legacy_mode":"plan"}`)},
+		{ChildMachine: "box", ChildSession: "readonly-worker", ParentKind: db.CustodyParentConversation, ParentSession: "main", Origin: "todo", ResolvedLaunch: json.RawMessage(`{"machine":"box","runtime":"claude","capability":"readonly","legacy_mode":"bypassPermissions"}`)},
+	} {
+		if err := st.PutCustody(ctx, row); err != nil {
+			t.Fatalf("PutCustody(%s): %v", row.ChildSession, err)
+		}
+	}
+	for _, tc := range []struct {
+		sid                  string
+		selfEntered, decided bool
+		approve              bool
+	}{
+		{"full-worker", true, true, true},
+		{"full-worker", false, false, false},
+		{"plan-worker", false, false, false},
+		{"readonly-worker", true, true, false},
+	} {
+		ix := proto.Interaction{ID: "ix_" + tc.sid, MachineID: "box", SessionID: tc.sid, Kind: proto.IxPlan, ToolName: "ExitPlanMode", PlanThen: proto.ModeBypass, PlanSelfEntered: tc.selfEntered}
+		r, decided, err := s.capabilityDecide(ctx, ix, new(bool))
+		if err != nil || decided != tc.decided || (decided && (r.Approve == nil || *r.Approve != tc.approve)) {
+			t.Fatalf("%s(self=%v): (%+v, decided=%v, err=%v)", tc.sid, tc.selfEntered, r, decided, err)
 		}
 	}
 }

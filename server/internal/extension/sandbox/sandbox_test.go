@@ -164,13 +164,16 @@ func TestLinuxCommandLine(t *testing.T) {
 	if strings.Contains(line, os.Getenv("HOME")+" ") && os.Getenv("HOME") != "" {
 		t.Errorf("the home directory is bound: %s", line)
 	}
-	if !slices.Contains(env, "HTTPS_PROXY=http://127.0.0.1:3128") || !slices.Contains(env, "NO_PROXY=") || !slices.Contains(env, "NODE_USE_ENV_PROXY=1") {
+	if !slices.Contains(env, "HTTPS_PROXY=http://127.0.0.1:3128") || !slices.Contains(env, "NO_PROXY=") || !slices.Contains(env, "NODE_USE_ENV_PROXY=1") ||
+		!slices.Contains(env, ExtensionEnv+"=1") {
 		t.Errorf("env %v", env)
 	}
-	// A strict sandbox addresses its broker itself: no proxy, so Node is not told to use one (#15707).
+	// A strict sandbox addresses its broker itself: no proxy, so Node is not told to use one (#15707), but the
+	// explicit sandbox marker and the empty bypass lists stay.
 	strict := plan
 	strict.Strict = true
-	if _, _, env := Linux("/usr/bin/bwrap", strict); slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, "NODE_USE_ENV_PROXY=") }) {
+	if _, _, env := Linux("/usr/bin/bwrap", strict); slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, "NODE_USE_ENV_PROXY=") }) ||
+		!slices.Contains(env, ExtensionEnv+"=1") || !slices.Contains(env, "NO_PROXY=") || !slices.Contains(env, "no_proxy=") {
 		t.Errorf("strict env %v", env)
 	}
 	plan.Scope = true
@@ -216,8 +219,23 @@ func TestDarwinProfile(t *testing.T) {
 			t.Errorf("no %s in\n%s", want, args[1])
 		}
 	}
-	if !slices.Contains(env, "HTTPS_PROXY=http://ext:c@127.0.0.1:40001") || !slices.Contains(env, "HOME="+data) {
+	if !slices.Contains(env, "HTTPS_PROXY=http://ext:c@127.0.0.1:40001") || !slices.Contains(env, "HOME="+data) ||
+		!slices.Contains(env, ExtensionEnv+"=1") || !slices.Contains(env, "NO_PROXY=") || !slices.Contains(env, "no_proxy=") {
 		t.Errorf("env %v", env)
+	}
+}
+
+func TestProxyEnvSandboxMarker(t *testing.T) {
+	for _, proxy := range []string{"http://127.0.0.1:3128", ""} {
+		env := ProxyEnv(proxy)
+		if !slices.Contains(env, ExtensionEnv+"=1") {
+			t.Errorf("proxy %q: missing %s=1 in %v", proxy, ExtensionEnv, env)
+		}
+		for _, key := range []string{"NO_PROXY", "no_proxy"} {
+			if !slices.Contains(env, key+"=") {
+				t.Errorf("proxy %q: %s must stay empty in %v", proxy, key, env)
+			}
+		}
 	}
 }
 
@@ -395,21 +413,42 @@ func TestDarwinSandboxForReal(t *testing.T) {
 	}
 }
 
-// An extension's command-line programs (manifest.tools) are mounted read-only; without any nothing is added.
+// An extension's command-line programs (manifest.tools) and host-tool links (MachineTools) are mounted read-only;
+// without any nothing is added.
 func TestToolsMounted(t *testing.T) {
 	plan := Plan{ID: "notes", Command: "/x/pkg/bin/notes", Pkg: "/x/pkg", Data: "/x/data", Run: "/x/run", ProxySocket: "/x/run/p.sock",
-		Self: "/usr/local/bin/personad", Tools: "/x/tools/notes"}
+		Self: "/usr/local/bin/personad", Tools: "/x/tools/notes", MachineTools: "/x/machine-tools/notes"}
 	_, args, _ := Linux("/usr/bin/bwrap", plan)
-	if line := strings.Join(args, " "); !strings.Contains(line, "--ro-bind-try /x/tools/notes /x/tools/notes") {
-		t.Fatal(line)
+	line := strings.Join(args, " ")
+	for _, want := range []string{
+		"--ro-bind-try /x/tools/notes /x/tools/notes",
+		"--ro-bind-try /x/machine-tools/notes /x/machine-tools/notes",
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("missing %q in %s", want, line)
+		}
 	}
-	plan.Tools = ""
-	if _, args, _ := Linux("/usr/bin/bwrap", plan); strings.Contains(strings.Join(args, " "), "/x/tools") {
+	if strings.Contains(line, "--bind /x/machine-tools/notes") {
+		t.Fatalf("machine-tools must be read-only: %s", line)
+	}
+	plan.Tools, plan.MachineTools = "", ""
+	if _, args, _ := Linux("/usr/bin/bwrap", plan); strings.Contains(strings.Join(args, " "), "/x/tools") || strings.Contains(strings.Join(args, " "), "/x/machine-tools") {
 		t.Fatal(args)
 	}
-	plan.Tools, plan.Data, plan.ProxyURL = "/x/tools/notes", t.TempDir(), "http://ext:c@127.0.0.1:40001"
-	if _, args, _ := Darwin(plan); !strings.Contains(args[1], `(allow file-read* (subpath "/x/tools/notes"))`) {
-		t.Fatal(args[1])
+	plan.Tools, plan.MachineTools, plan.Data, plan.ProxyURL = "/x/tools/notes", "/x/machine-tools/notes", t.TempDir(), "http://ext:c@127.0.0.1:40001"
+	_, args, _ = Darwin(plan)
+	for _, want := range []string{
+		`(allow file-read* (subpath "/x/tools/notes"))`,
+		`(allow file-read* (subpath "/x/machine-tools/notes"))`,
+	} {
+		if !strings.Contains(args[1], want) {
+			t.Fatalf("missing %q in\n%s", want, args[1])
+		}
+	}
+	for _, line := range strings.Split(args[1], "\n") {
+		if strings.Contains(line, "file-write*") && strings.Contains(line, "/x/machine-tools/notes") {
+			t.Fatalf("machine-tools must not be writable on Darwin:\n%s", args[1])
+		}
 	}
 }
 

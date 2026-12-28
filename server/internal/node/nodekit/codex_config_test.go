@@ -5,13 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 func TestCodexAssistantConfig(t *testing.T) {
 	env := map[string]string{"PERSONA_SESSION_ID": "thread"}
 	config := CodexThreadConfig(8192, "compact")
-	got := CodexAssistantConfig(config, []string{"persona", "compatible"}, "/example/personad", env, 86400)
+	got := CodexAssistantConfig(config, []string{"persona", "compatible"}, "/example/personad", env, 86400, "")
 	want := map[string]any{
 		"shell_environment_policy.inherit":                 "all",
 		"shell_environment_policy.ignore_default_excludes": true,
@@ -21,12 +24,12 @@ func TestCodexAssistantConfig(t *testing.T) {
 	for _, server := range []string{"persona", "compatible"} {
 		prefix := "mcp_servers." + server + "."
 		want[prefix+"command"], want[prefix+"args"], want[prefix+"env"] = "/example/personad", []string{"mcp"}, env
-		want[prefix+"tool_timeout_sec"], want[prefix+"startup_timeout_sec"] = 86400, 30
+		want[prefix+"tool_timeout_sec"], want[prefix+"startup_timeout_sec"] = 86400, 60
 	}
 	if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(config, want) {
 		t.Fatalf("assistant config = %#v, want %#v", got, want)
 	}
-	if empty := CodexAssistantConfig(CodexThreadConfig(0, ""), nil, "", nil, 0); len(empty) != 2 {
+	if empty := CodexAssistantConfig(CodexThreadConfig(0, ""), nil, "", nil, 0, ""); len(empty) != 2 {
 		t.Fatalf("empty server list changed defaults: %#v", empty)
 	}
 }
@@ -109,5 +112,79 @@ func TestPrepareScheduledCodex(t *testing.T) {
 				t.Fatalf("read=%v updated=%v error=%v", read, updated, err)
 			}
 		})
+	}
+}
+
+func TestCodexRoutineScopeAndToolPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, role, id         string
+		readOnly, strict, want bool
+	}{
+		{"scheduled", "routine", "job", true, true, true},
+		{"missing id", "routine", "", true, true, false},
+		{"not a routine", "", "job", true, true, false},
+		{"writable", "routine", "job", false, true, false},
+		{"manual follow-up", "routine", "job", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := CodexRoutineScope(tc.readOnly, tc.strict, tc.role, tc.id)
+			if (scope != "") != tc.want {
+				t.Fatalf("scope=%q", scope)
+			}
+			env := AssistantMCPEnv("thread", "home")
+			servers := append(CodexAssistantServers(false), "other")
+			config := CodexAssistantConfig(CodexThreadConfig(0, ""), servers, "/example/personad", env, 86400, scope)
+			for _, server := range servers {
+				e := config["mcp_servers."+server+".env"].(map[string]string)
+				if (e[assistantwire.CodexReadonlyRoutineEnv] == "1") != (tc.want && server != "other") || e["PERSONA_SESSION_ID"] != "thread" || e["PERSONA_HOME"] != "home" {
+					t.Fatalf("unexpected scope for %s", server)
+				}
+			}
+			if env[assistantwire.CodexReadonlyRoutineEnv] != "" {
+				t.Fatal("changed the shared transport environment")
+			}
+			want, got := map[string]any{}, map[string]any{}
+			if tc.want {
+				for _, server := range CodexAssistantServers(false) {
+					for _, name := range []string{"persona_tools_search", "kb_get", "kb_list", "kb_search", "kb_update", "inbox_post", "notify_user", "schedule_run_quiet", "schedule_state_set"} {
+						want["mcp_servers."+server+".tools."+name+".approval_mode"] = "approve"
+					}
+				}
+			}
+			for key, value := range config {
+				if strings.HasSuffix(key, "approval_mode") {
+					got[key] = value
+				}
+			}
+			if !reflect.DeepEqual(want, got) {
+				t.Fatalf("tool approvals = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestPreserveRouterStateKeepsUnknownProfile(t *testing.T) {
+	profile := ""
+	prompt := ""
+	preassigned := ""
+	startOp := ""
+	PreserveRouterState(&profile, &prompt, &preassigned, &startOp, "future-restricted", "Strict rules", "pre-1", "op-1")
+	if profile != "future-restricted" {
+		t.Fatalf("PreserveRouterState cleared unknown stored profile: got %q, want future-restricted", profile)
+	}
+	if prompt != "Strict rules" || preassigned != "pre-1" || startOp != "op-1" {
+		t.Fatalf("PreserveRouterState lost metadata: prompt=%q pre=%q op=%q", prompt, preassigned, startOp)
+	}
+
+	att := NewSessionProfileAttestation("future-restricted", false, "op-1", "pre-1")
+	q := assistantwire.MCPToolsQuery{}
+	att.ApplyQuery(&q)
+	if q.SessionProfile != assistantwire.SessionProfile("future-restricted") || q.RouterStartOpID != "op-1" || q.RouterPreassignedSession != "pre-1" {
+		t.Fatalf("ApplyQuery dropped unknown stored profile: %+v", q)
+	}
+	params := map[string]any{}
+	att.ApplyCallParams(params, true)
+	if params[assistantwire.SessionProfileParam] != "future-restricted" {
+		t.Fatalf("ApplyCallParams dropped unknown stored profile: %v", params)
 	}
 }

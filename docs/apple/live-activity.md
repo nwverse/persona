@@ -211,7 +211,7 @@ The diagnostics page (next section) showed the same avatar in Settings, the hub 
 
 ## ContentState (`FleetState`)
 
-Go `hub.FleetState` and Swift `FleetState` (`apple/Shared/FleetState.swift`) match field for field. `liveactivity_test.go TestFleetStateJSON` and
+Go `hub.FleetState` and Swift `FleetState` (`apple/Shared/FleetState.swift`) match field for field. `assistantwire/http_fleet_shape_root_test.go TestFleetStateJSON` and
 `FleetStateTests` pin the same JSON on both sides:
 
 ```json
@@ -225,6 +225,7 @@ Go `hub.FleetState` and Swift `FleetState` (`apple/Shared/FleetState.swift`) mat
 
 - **Times are always Unix seconds (numbers)**: ActivityKit decodes a push's `content-state` with the default JSONDecoder, which interprets a `Date` as seconds since 2001.
 - An actionable item's optional `interactionCreatedAt` is the exact RFC3339Nano occurrence its Allow / Deny / Approve button answers. The App Intents pass it to the resolve header, and a stale answer removes only that occurrence locally; older hubs omit it and retain ID-only behavior. Hiding details clears it together with `interaction`.
+- An item whose quick Allow / Approve must wait for the owner to open the full card or fill in input carries optional `allowBlocked:true` (camelCase; omitted when false). The manager sets it from `Interaction.requiresInput` (`apple/Shared/Models.swift`): top-level `requires_review` or its `card.requires_review` mirror, form fields or a password run, secret run / hand-off, an elicitation, an interactive outbound approval (sender choice, editable body, blocking voice-lint findings), or a terminal-only card. For review/interactive cards the `interaction` binding and `interactionCreatedAt` stay, so a permission row keeps Deny while Allow is withheld (plan rows show no buttons); rows whose `interaction` is dropped (forms, hand-off, terminal-only) have no buttons regardless. Hiding details clears `allowBlocked` together with `interaction` (`forDevice`, matching `FleetState.tailored`). Older hubs omit the field and older apps default it to false.
 - For background-work items (`background: true`), `since` uses the earliest `started_at` among running workflows with a known start time (#3433), so time spent waiting after the main turn ended isn't counted as workflow duration. If no such workflow exists, fall back to the turn start time, then the session update time. Foreground turns still use their own start time; the one-line `detail` text is unchanged.
 - `progress` `{done, started}` (#3437) is the `agents_done` / `agents_started` of the workflow `detail` names: the first running one (`Session.workflows` is newest first, as the web's workflow line picks it), so the bar and the line beside it never disagree.
   With one workflow running (the usual case) that is also the one the timer measures; with several, the timer covers the oldest, the line and bar the newest. `done` is capped at `started`; no `progress` before the workflow has started an agent, nor for background shell commands / Monitors / subagents.
@@ -329,12 +330,17 @@ Each received push redraws both the Dynamic Island and the Lock Screen, so the h
 
 - The first request actionable with buttons (permission, plan) has them: permission Deny / Allow; plan View (opens chat) / Approve. Rejecting a plan requires feedback, so that's left to the App.
   A card with fields (the password card, adding a mail account) is filled in in the App: the manager leaves its row's `interaction` empty (`needItem` in `server/internal/assistant/fleetcount/fleetcountadapt/render.go`), so it is not actionable (`FleetState.firstActionable`): another agent's permission or plan behind it takes the buttons, and with none the row shows without them and a tap opens its conversation.
+  A card the owner must open fully or fill in before allowing (`requires_review`, its `card.requires_review` mirror, interactive outbound approval, secret run/handoff, terminal-only) instead keeps `interaction` and sends `allowBlocked:true`: the row shows Deny only for a permission (no buttons for a plan), and tapping it opens the card (`FleetState.Item.actionButtons`, `hidingQuickApprove`).
   The Lock Screen and expanded view only show this item + buttons + "+N" (a second item won't fit vertically).
 - Allow and Approve use `authenticationPolicy = .requiresAuthentication` (Face ID first on the Lock Screen), Deny uses `.alwaysAllowed`, as with notification buttons.
   Approving a plan from the Lock Screen uses `acceptEdits` (you haven't read the full plan, so commands still require individual permission).
 - `LiveActivityIntent`'s `perform` runs in the App process (the system starts it in the background if needed), so the extension only compiles the types, with empty `perform`
   (`WIDGET_EXTENSION` compilation condition). The App implementation is in `FleetActions`: call resolve, immediately remove this item from the activity (optimistic update; the hub push follows),
   and on failure send a local notification explaining why (410 "already handled" still removes it).
+- **A button answers only a card known to wait for the user** (#38710, `FleetActions.settle`): Allow, Deny and Approve all refuse one its task's supervisor holds.
+  A loaded card that says so is answered at once. When the App has not loaded it, or its copy would refuse (held, or another occurrence), the App reads the pending cards of the request's own hub first:
+  the button often runs in an App just launched in the background, whose cards are none yet or the last run's. Out of reach: nothing is sent. No longer listed: as a 410.
+  Notification buttons keep their own rule (`NotificationActions.answerable`: a card not loaded is left to the hub).
 - Stale content (`isStale`, no hub push for 15 minutes) has no buttons, to avoid tapping Allow on a request already handled. Since
   #12982 the stale Lock Screen draws only the persona and "Waiting for hub…": no counts and no rows, which are no longer known to be true.
 - **Buttons only with context** (#12982): Allow / Deny or Approve appear only when the card can say who asks, what, and what

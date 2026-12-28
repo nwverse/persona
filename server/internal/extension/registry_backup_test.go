@@ -101,6 +101,21 @@ func TestBackupDataKeepsThreeAndRestores(t *testing.T) {
 	}
 }
 
+func TestBackupDataSkipsSnapshotOnly(t *testing.T) {
+	r, data, _ := setupBackupRestoreFixture(t)
+	for _, name := range []string{"stage1-snapshot.json.gz", "stage1-snapshot.json.gz.old", "state.json"} {
+		writeBackupFixtureFile(t, filepath.Join(data, "checkpoints", name), "fixture")
+	}
+	backup, _, err := r.BackupData("example", "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"checkpoints/", "checkpoints/stage1-snapshot.json.gz.old", "checkpoints/state.json", "keep"}
+	if got := backupEntryNames(t, backup); !slices.Equal(got, want) {
+		t.Errorf("backup entries = %q, want %q", got, want)
+	}
+}
+
 func TestBackupDataSkipsTopLevelCache(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -291,19 +306,19 @@ func TestRestoreDataRefusesForeignArchives(t *testing.T) {
 	}
 }
 
-// The manifest's upgrade object: backup auto or required, prepare and health_check only with a program that speaks
-// the protocol, nothing else in it.
+// The manifest's upgrade object: backup auto or required, prepare, health_check and writer_drain only with a program
+// that speaks the protocol, nothing else in it.
 func TestManifestUpgradeSpec(t *testing.T) {
 	m, err := Parse(with(t, func(m map[string]any) {
-		m["upgrade"] = map[string]any{"backup": "required", "prepare": true, "health_check": true}
+		m["upgrade"] = map[string]any{"backup": "required", "prepare": true, "health_check": true, "writer_drain": true}
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !m.BackupRequired() || !m.UpgradePrepare() || !m.UpgradeHealthCheck() {
+	if !m.BackupRequired() || !m.UpgradePrepare() || !m.UpgradeHealthCheck() || !m.WriterDrainRequired() {
 		t.Fatalf("%+v", m.Upgrade)
 	}
-	if m, err := Parse([]byte(exampleManifest)); err != nil || m.BackupRequired() || m.UpgradePrepare() || m.UpgradeHealthCheck() {
+	if m, err := Parse([]byte(exampleManifest)); err != nil || m.BackupRequired() || m.UpgradePrepare() || m.UpgradeHealthCheck() || m.WriterDrainRequired() {
 		t.Fatalf("without upgrade: %v", err)
 	}
 	for says, change := range map[string]func(m map[string]any){
@@ -314,6 +329,12 @@ func TestManifestUpgradeSpec(t *testing.T) {
 			m["runtime"].(map[string]any)["http"] = true
 			m["activation_events"] = []any{"on_startup"}
 			m["upgrade"] = map[string]any{"health_check": true}
+		},
+		"upgrade.writer_drain": func(m map[string]any) {
+			m["runtime"].(map[string]any)["rpc"] = "none"
+			m["runtime"].(map[string]any)["http"] = true
+			m["activation_events"] = []any{"on_startup"}
+			m["upgrade"] = map[string]any{"writer_drain": true}
 		},
 	} {
 		if _, err := Parse(with(t, change)); err == nil || !strings.Contains(err.Error(), says) {

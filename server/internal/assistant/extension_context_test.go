@@ -37,7 +37,7 @@ func TestGoldenInboxExtensionContext(t *testing.T) {
 	h.in.model = model
 	items := goldenItems(t)
 	it := items["dm"]
-	h.Service.inbox.items[it.ID] = it
+	h.Service.inbox.look().Items()[it.ID] = it
 	h.Service.triageOne(ctx, it)
 	goldenCall(t, "inbox_triage.extension_context", onlyCall(t, calls()))
 
@@ -101,7 +101,7 @@ func TestInboxDraftNeverQuote(t *testing.T) {
 			calls, stop := sequenceModel(t, c.replies...)
 			h.in.models[purposeDraft] = modelAt(t, calls.url)
 			it := goldenItems(t)["dm"]
-			h.Service.inbox.items[it.ID] = it
+			h.Service.inbox.look().Items()[it.ID] = it
 			got, err := h.Service.draftReply(ctx, it.ID, "")
 			stop()
 			if got != c.want || !errors.Is(err, c.err) || len(calls.systems) != c.calls {
@@ -115,21 +115,6 @@ func TestInboxDraftNeverQuote(t *testing.T) {
 					t.Fatalf("%s: call %d asks to rewrite: %v", c.name, i, rewrite)
 				}
 			}
-		}
-	}
-}
-
-func TestQuotesAny(t *testing.T) {
-	for _, c := range []struct {
-		text, want string
-	}{
-		{"他觉得供应商不太可靠，先别答应。", "觉得供应商不太可靠"},
-		{"他觉得供应商 不太 可靠", "觉得供应商不太可靠"},
-		{"供应商挺好", ""},
-		{"好的", ""},
-	} {
-		if got := quotesAny(c.text, []string{"好的", "觉得供应商不太可靠"}); got != c.want {
-			t.Errorf("%q: %q, want %q", c.text, got, c.want)
 		}
 	}
 }

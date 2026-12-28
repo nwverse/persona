@@ -5,22 +5,19 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/claudeplugin"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/screen"
-	"github.com/nwverse/persona/server/internal/sessionexec"
 )
 
-// Plugin question classification and orchestration live in agentexec/claude
+// Plugin question classification and orchestration live in node/agentexec/claude
 // (askflow_w9b.go); this file keeps the white-box-locked per-pane book and the
 // node process/keeper checks bound to the sink's tiny function seams.
 
 // pluginAskBody is the question body word for word; node tests pin it.
 const pluginAskBody = claude.PluginAskBody
-
-func pluginAskKeys(d *screen.Dialog, id string) []string { return claude.PluginAskKeys(d, id) }
 
 // pluginAskKeeper is an alias of the sink seam so fake keepers and method values line up.
 type pluginAskKeeper = claude.PluginAskKeeper
@@ -46,7 +43,7 @@ func (p *pluginAsks) pane(pane string, now time.Time) *pluginAskPane {
 		p.panes = map[string]*pluginAskPane{}
 	}
 	for k, s := range p.panes {
-		if k != pane && !s.busy && !s.looking && now.Sub(s.touched) > claude.PluginAskForget {
+		if k != pane && claude.PluginAskPaneEvictable(s.busy, s.looking, s.touched, now) {
 			delete(p.panes, k)
 		}
 	}
@@ -64,7 +61,7 @@ func (p *pluginAsks) begin(pane, rev string, now time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.pane(pane, now)
-	if s.busy || s.rev == rev && now.Sub(s.at) < claude.PluginAskAgain {
+	if !claude.PluginAskBeginAllowed(s.busy, s.rev, rev, s.at, now) {
 		return false
 	}
 	s.busy = true
@@ -76,7 +73,7 @@ func (p *pluginAsks) end(pane, rev, why string, now time.Time) (changed bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.pane(pane, now)
-	changed = s.rev != rev || s.why != why
+	changed = claude.PluginAskEndChanged(s.rev, s.why, rev, why)
 	s.busy, s.rev, s.at, s.why = false, rev, now, why
 	return changed
 }
@@ -86,7 +83,7 @@ func (p *pluginAsks) due(pane string, now time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.pane(pane, now)
-	if s.looking || now.Sub(s.looked) < paneDialogEvery {
+	if !claude.PluginAskDueAllowed(s.looking, s.looked, now, paneDialogEvery) {
 		return false
 	}
 	s.looking, s.looked = true, now

@@ -8,20 +8,30 @@ import (
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/availability"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
-	"github.com/nwverse/persona/server/internal/assistant/convproject"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
+	"github.com/nwverse/persona/server/internal/assistant/reconcile/relayrows"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/spaceborrow"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	"github.com/nwverse/persona/server/internal/assistant/taskconversation"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/writerlease"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -33,7 +43,6 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"maps"
 	"math"
-	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -44,9 +53,8 @@ import (
 
 // list, read, rename, archive, start one and message another. Archiving only hides a conversation (the app's "Archived"
 const (
-	archivedKey     = convpins.ArchiveKey
 	relayKey        = "assistant.relay"
-	relayMaxHops    = 3                // hops from the user's own message; an answer adds none
+	relayMaxHops    = autonomy.DefaultRelayMaxHops
 	relayPairMax    = 20               // messages from one conversation to another …
 	relayFromMax    = 30               // … and from one conversation to any (a cost cap: past it they queue, #10400) …
 	relayWindow     = 10 * time.Minute // … in this long
@@ -60,176 +68,82 @@ const (
 	relayNewKey      = "new" // the (from, relayNewKey) pair counts conversation_new
 )
 
-type convArchived struct {
-	MachineID string    `json:"machine_id"`
-	At        time.Time `json:"at"`
-	By        string    `json:"by"` // user | assistant
-}
-type archiveBook struct {
-	projects convproject.Book // each conversation's knowledge-base project (#31854), under its own lock
-	mu       sync.Mutex
-	loaded   bool
-	m        map[string]*convArchived // by session id
+// archive is the owner of the archived conversations (conversation/archive). The root gives it its providers.
+func (s *Service) archive() *archive.Archive {
+	if a := s.archived.Load(); a != nil {
+		return a
+	}
+	h := archiveHost{s}
+	s.archived.CompareAndSwap(nil, archive.New(s, h, h, h, h))
+	return s.archived.Load()
 }
 
-// archivedLocked reads the set once; b.mu is held. A failed read leaves it unloaded (nothing is saved over it).
-func (s *Service) archivedLocked(ctx context.Context) bool {
-	b := &s.archived
-	if b.loaded {
-		return true
-	}
-	m := map[string]*convArchived{}
-	if st := s.store(); st != nil {
-		if _, err := st.Setting(ctx, archivedKey, &m); err != nil {
-			s.logf("load archived conversations: %v", err)
-			return false
-		}
-	}
-	if m == nil {
-		m = map[string]*convArchived{}
-	}
-	b.m, b.loaded = m, true
-	return true
+// archiveHost is the archive's settings, conversations, directions and spaces, each method one provider's.
+type archiveHost struct{ s *Service }
+
+func (h archiveHost) Main(ctx context.Context) string { return h.s.settings(ctx).Main }
+
+func (h archiveHost) Commit(ctx context.Context, id string, f *archive.Filing) error {
+	seat := archiveSeat{id: id}
+	_, err := h.s.updateProfile(ctx, func(v *Settings, _ settings.ProfileEdit) error { seat.v = v; return nil }, profileEditOptions{
+		leaders: func(leaders *[]string, w settings.ProfileEdit) error {
+			seat.leaders = leaders
+			return f.Change(ctx, seat, w)
+		},
+		sideRowOnly: func(Settings) bool { return !f.ProfileChanged() },
+		save: func(ctx context.Context, w settings.ProfileEdit, profile storedSettings) error {
+			return f.Save(ctx, w, profile)
+		}})
+	return err
 }
 
-// archiveSnapshot returns a read-only snapshot. Archive writers replace the map under prefs.change.
-func (s *Service) archiveSnapshot(ctx context.Context) (map[string]*convArchived, error) {
-	b := &s.archived
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.archivedLocked(ctx) {
-		return nil, errors.New("archived conversations could not be read")
-	}
-	return b.m, nil
+func (h archiveHost) Changed(ctx context.Context) { h.s.settingsChanged(ctx) }
+func (h archiveHost) Publish(ctx context.Context) { h.s.publish(ctx) }
+
+func (h archiveHost) Available(ctx context.Context, machine, id string) error {
+	return h.s.conversationAvailable(ctx, machine, id)
 }
 
-// archivedSet is the archived conversations' machines by id; false while the set could not be read.
-func (s *Service) archivedSet() (map[string]string, bool) {
-	rows, err := s.archiveSnapshot(context.Background())
-	if err != nil {
-		return nil, false
-	}
-	out := make(map[string]string, len(rows))
-	for id, a := range rows {
-		out[id] = a.MachineID
-	}
-	return out, true
-}
-func (s *Service) isArchived(id string) bool {
-	rows, _ := s.archiveSnapshot(context.Background())
-	return rows[id] != nil
+func (h archiveHost) CheckDeleted(ctx context.Context, w archive.Write, machine, id string) error {
+	return convpins.CheckDeleted(ctx, w, machine, id, h.s.sameMachine)
 }
 
-var errArchiveMain = convpins.ErrArchiveMain
-
-// errArchiveBackground: the background supervisor is built in and stays listed (supervise_background.go).
-var errArchiveBackground = convpins.ErrArchiveBackground
-
-// setArchived archives (on) or brings back a conversation; by is who did it. It reports whether anything changed.
-func (s *Service) setArchived(ctx context.Context, machine, id string, on bool, by string) (bool, error) {
-	if err := s.conversationAvailable(ctx, machine, id); err != nil {
-		return false, err
-	}
-	// Preserve the main chat protection even if a fresh settings read fails.
-	if on && s.settings(ctx).Main == id {
-		return false, errArchiveMain
-	}
-	var changed, ended, pinChanged bool
-	var next map[string]*convArchived
-	_, err := s.updateProfile(ctx, func(v *Settings, write settings.ProfileEdit) error {
-		if on && v.Main == id {
-			return errArchiveMain
-		}
-		if on && v.BackgroundSupervisor == id {
-			return errArchiveBackground
-		}
-		rows, err := convpins.Archives[convArchived](ctx, write, machine, id, s.sameMachine)
-		if err != nil {
-			return err
-		}
-		_, was := rows[id]
-		changed = was != on
-		next = rows
-		if changed {
-			next = maps.Clone(rows)
-			if on {
-				next[id] = &convArchived{MachineID: machine, At: time.Now().UTC(), By: by}
-			} else {
-				delete(next, id)
-			}
-		}
-		// An old archive restored for the first time must also come back unpinned.
-		ended = (on || was) && slices.Contains(v.Leaders, id)
-		pinChanged = (on || was) && convpins.DropPin(&v.PinnedConversations, id)
-		if ended {
-			d, _, loaded := s.directionSnapshot(ctx, id)
-			if !loaded || d.Outside != nil {
-				return errDirectionUnavailable
-			}
-			convpins.End(&v.Leaders, id)
-		}
-		return nil
-	}, profileEditOptions{sideRowOnly: func(Settings) bool { return !ended && !pinChanged }, save: func(ctx context.Context, w settings.ProfileEdit, profile storedSettings) error {
-		err := convpins.SaveArchive(ctx, w, profile, next, changed, ended || pinChanged)
-		s.archived.mu.Lock()
-		if err == nil {
-			s.archived.m = next
-		}
-		s.archived.loaded = err == nil
-		s.archived.mu.Unlock()
-		return err
-	}})
-	if err != nil {
-		return false, err
-	}
-	if on && !ended {
-		if err := s.supervisors(ctx).EndSpaceConversation(ctx, id, "archived"); err != nil {
-			return changed, err
-		}
-	}
-	if ended {
-		s.finishEndedDirection(context.WithoutCancel(ctx), id)
-		s.settingsChanged(ctx)
-	}
-	if changed || pinChanged {
-		s.invalidateSpaceCatalog()
-		if changed && on {
-			s.afterConversationArchived(ctx, machine, id)
-		}
-		s.publish(ctx)
-	}
-	return changed, nil
-}
-func (s *Service) afterConversationArchived(ctx context.Context, machine, id string) {
-	recordSessionSeenAt(s, ctx, machine, id, time.Time{})
-	_ = s.call(ctx, machine, "assistant.cache_clear", map[string]any{"session_id": id}, nil)
-	s.handOverArchivedSide(ctx, id)
-	if database, ok := s.store().(*db.DB); ok {
-		_, _ = database.PauseConversationShares(context.WithoutCancel(ctx), machine, id, "conversation_archived")
-	}
+func (h archiveHost) MarkSeen(ctx context.Context, machine, id string) {
+	recordSessionSeenAt(h.s, ctx, machine, id, time.Time{})
 }
 
-// unarchiveOnSend brings an archived conversation back when something is sent to it (the user from the app,
-func (s *Service) unarchiveOnSend(machine, id string) bool {
-	if !s.isArchived(id) {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	changed, err := s.setArchived(ctx, machine, id, false, titleByUser)
-	if err != nil {
-		s.logf("unarchive %s: %v", short(id), err)
-	}
-	return changed
+func (h archiveHost) ClearCache(ctx context.Context, machine, id string) {
+	_ = h.s.call(ctx, machine, "assistant.cache_clear", map[string]any{"session_id": id}, nil)
 }
 
-// archiveRoutes: POST /api/v1/assistant/conversations/{id}/archive and …/unarchive.
-func (s *Service) archiveRoutes() {
-	convpins.ArchiveRoutes(s.handle, validSessionID, func(ctx context.Context, id string, on bool) error {
-		_, err := s.setArchived(ctx, s.directionMachine(ctx, s.settings(ctx), id), id, on, titleByUser)
-		return err
-	})
+func (h archiveHost) HandOver(ctx context.Context, id string) { h.s.handOverArchivedSide(ctx, id) }
+
+func (h archiveHost) Direction(ctx context.Context, id string) (outside, known bool) {
+	d, _, known := h.s.directionSnapshot(ctx, id)
+	return d.Outside != nil, known
 }
+
+func (h archiveHost) Unavailable() error                    { return errDirectionUnavailable }
+func (h archiveHost) Finish(ctx context.Context, id string) { h.s.finishEndedDirection(ctx, id) }
+
+func (h archiveHost) EndSpaceConversation(ctx context.Context, id string) error {
+	return h.s.supervisors(ctx).EndSpaceConversation(ctx, id, "archived")
+}
+
+func (h archiveHost) CatalogChanged() { h.s.invalidateSpaceCatalog() }
+
+// archiveSeat is conversation id's place in v and in its leaders, which updateProfile hands out for the change.
+type archiveSeat struct {
+	id      string
+	v       *Settings
+	leaders *[]string
+}
+
+func (p archiveSeat) IsMain() bool         { return p.v.Main == p.id }
+func (p archiveSeat) IsBackground() bool   { return p.v.BackgroundSupervisor == p.id }
+func (p archiveSeat) LeadsDirection() bool { return slices.Contains(*p.leaders, p.id) }
+func (p archiveSeat) StepDown()            { convpins.End(p.leaders, p.id) }
+func (p archiveSeat) Unpin() bool          { return convpins.DropPin(&p.v.PinnedConversations, p.id) }
 
 var sessionIDRe = lazyre.New(`^[A-Za-z0-9._-]{1,128}$`)
 var legacySuperviseEntryIDRe = lazyre.New(`(?m)^\d+\.\s+任务「[^\n]*?」（(todo_[A-Za-z0-9]+)(，链接 [^\n]+)?）：`) // i18n-ignore: pre-signals rendered entry header, not display copy
@@ -273,23 +187,25 @@ type relayState struct {
 	Fanout map[string]map[string]time.Time `json:"fanout,omitempty"`
 	// KeptNotes: kept messages whose senders are still to be told (keptwatch, #22428); an older version drops them.
 	KeptNotes []keptwatch.Note `json:"kept_notes,omitempty"`
-	// SetupNotified records setup failure codes already reported once to the owner per conversation.
+	// SetupNotified: by conversation, the setup failures its owner was told of once, and the senders told of each.
 	SetupNotified map[string][]string `json:"setup_notified,omitempty"`
 	// ConsumedConclusions durably remembers consumed routine_done OnceIDs when schedule marker persistence fails.
 	ConsumedConclusions map[string]time.Time `json:"consumed_conclusions,omitempty"`
 }
 type relayBook struct {
 	timingOverride  atomic.Pointer[relayTimings]
+	daemonAlerts    daemonalert.Book // local daemon alert rate/cooldown state; not persisted (queue state is)
 	holdCallbacks   supervisequeue.HoldCallbacks
 	cardWakeActions cardLocks // serialized transcript reconciliation, by conversation
 	mu              sync.Mutex
 	loaded          bool
+	rows            relayrows.Book // per-conversation storage of st, when in use
 	st              relayState
 	rev             int64
 	persisted       relayState
 	inflight        sync.WaitGroup
 	inflightCount   atomic.Int64
-	saveRetry       context.Context           // a failed best-effort save, cleared by a save or reload
+	retry           relayrows.Retry           // a failed best-effort save, cleared by a save or reload
 	sent            map[[2]string][]time.Time // (from, to) -> when; in memory: a restart only resets the rate
 	a2aSent         map[[2]string][]time.Time // peer A2A (from, to) -> when; feeds round-trip cutoff without consuming conversation_send's rate cap
 	draining        map[string]bool
@@ -307,7 +223,8 @@ type relayBook struct {
 	msgFailedAt        map[string]map[string]time.Time
 	deliveredSupervise supervisequeue.DeliveredTracker // guards retirement forwarding against concurrent delivery
 	// msgBackoff: by conversation and relayMsgID, exponential retry backoff overriding relayRetryGap for repeated
-	msgBackoff map[string]map[string]time.Duration
+	msgBackoff    map[string]map[string]time.Duration
+	originChecked map[string]map[string]bool // first origin refusal per conversation and relayMsgID, independent of retry delay
 	// roleChange: by conversation, a role-change busy refusal waits for the old process's work to end. The value says a
 	roleChange map[string]bool
 	// placeholderGone: by relayMsgID, consecutive "is gone" failures observed while the receiver was projected as a
@@ -338,6 +255,7 @@ type relayBook struct {
 	now        func() time.Time
 	setup      supervisequeue.SetupTracker
 	offline    supervisequeue.OfflineTracker
+	refusals   safetyrefusal.Gate
 	patrol     atomic.Pointer[reconcile.ConversationPatrol]
 }
 
@@ -355,33 +273,18 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 	if b.loaded {
 		return true
 	}
-	b.saveRetry = nil // a pending save must not cross a reload after an uncertain commit
+	b.retry.Clear() // a pending save must not cross a reload after an uncertain commit
 	rs := relayState{}
 	var rev int64
 	if st := s.store(); st != nil {
 		var err error
-		if cas, ok := st.(settingRevisionCAS); ok {
-			rev, _, err = cas.SettingWithRevision(ctx, relayKey, &rs)
-		} else {
-			_, err = st.Setting(ctx, relayKey, &rs)
-		}
+		rev, err = b.rows.Load(ctx, st, relayKey, &rs)
 		if err != nil {
 			s.logf("load conversation relay: %v", err)
 			return false
 		}
 	}
-	if rs.Queue == nil {
-		rs.Queue = map[string][]relayMsg{}
-	}
-	if rs.Hops == nil {
-		rs.Hops = map[string]relayHop{}
-	}
-	if rs.Spawned == nil {
-		rs.Spawned = map[string]spawnedConv{}
-	}
-	if rs.LegacyBackground == nil {
-		rs.LegacyBackground = map[string]bool{}
-	}
+	normalizeRelayStateMaps(&rs)
 	// Older missing-PR events shared the generic report slot. Restore them under their source slot so a new
 	pending := make(map[string]superviseSignal, len(rs.SupervisePending))
 	for id, g := range rs.SupervisePending {
@@ -433,6 +336,7 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 	if s.relayLaterStore() != nil {
 		persisted.Later, persisted.LaterSends = nil, nil
 	}
+	b.rows.SetExcludedHead(s.relayLaterStore() != nil, "later", "later_sends")
 	b.st, b.rev, b.persisted, b.loaded = rs, rev, persisted, true
 	if len(rs.Fanout) > 0 {
 		s.sendFanout.Merge(rs.Fanout, time.Now())
@@ -477,70 +381,9 @@ func (s *Service) saveRelayBestEffortLocked() {
 	}
 }
 func (s *Service) scheduleRelayRetryLocked(bound *db.ManagerWriterLease, err error) {
-	b, run := &s.relays, s.runCtx()
-	var lease *db.ManagerWriterLease
-	var fencedAt time.Time
-	if errors.Is(err, db.ErrWriterLeaseLost) {
-		if bound == nil || !sameWriterLease(bound, s.boundWriterLease()) {
-			return // no lease, or rebound while this write was out: nothing to retry under
-		}
-		lease, fencedAt = bound, time.Now()
-	} else if !db.IsTransientWriteError(err) {
-		return
-	}
-	if run.Err() != nil || (lease == nil && b.saveRetry != nil && b.saveRetry.Err() == nil) {
-		return
-	}
-	ctx, cancel := context.WithTimeout(run, db.BackgroundWriteTimeout)
-	b.saveRetry = ctx
-	b.startInflight()
-	go func() {
-		defer b.endInflight()
-		defer cancel()
-		s.retryRelaySave(ctx, lease, fencedAt)
-	}()
-}
-
-// Save the live state under the usual lock so a retry cannot restore an older queue.
-func (s *Service) retryRelaySave(ctx context.Context, lease *db.ManagerWriterLease, fencedAt time.Time) {
 	b := &s.relays
-	timer := time.NewTimer(relayWriteBackoff)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-		}
-		if lease != nil {
-			cur := s.boundWriterLease()
-			if !sameWriterLease(cur, lease) {
-				return
-			}
-			if !cur.ExpiresAt.After(fencedAt) { // not reclaimed yet: wait, without spending the one attempt
-				timer.Reset(relayWriteBackoff)
-				continue
-			}
-		}
-		if b.mu.TryLock() {
-			if !b.loaded || b.saveRetry != ctx || ctx.Err() != nil {
-				b.mu.Unlock()
-				return
-			}
-			bound := s.boundWriterLease()
-			err := s.writeRelayLocked(ctx)
-			b.mu.Unlock()
-			if errors.Is(err, db.ErrWriterLeaseLost) && lease == nil {
-				if bound == nil || !sameWriterLease(bound, s.boundWriterLease()) {
-					return
-				}
-				lease, fencedAt = bound, time.Now()
-			} else if !db.IsTransientWriteError(err) {
-				return
-			}
-		}
-		timer.Reset(relayWriteBackoff)
-	}
+	b.retry.Schedule(s.runCtx(), bound, err, relayWriteBackoff, &b.mu, s.boundWriterLease, func() bool { return b.loaded },
+		b.startInflight, b.endInflight, s.writeRelayLocked)
 }
 func (s *Service) writeRelayLocked(ctx context.Context) error {
 	// An uncertain answer commit may have added a durable relay while this cache was invalidated.
@@ -560,7 +403,7 @@ func (s *Service) writeRelayLocked(ctx context.Context) error {
 	if s.relayLaterStore() == nil {
 		s.pruneRelayLaterLocked(now)
 	}
-	maps.DeleteFunc(s.relays.st.CardWakes, func(_ string, wake cardWake) bool { return now.Sub(wake.Msg.At) >= cardWakeKeep })
+	maps.DeleteFunc(s.relays.st.CardWakes, func(_ string, wake cardWake) bool { return now.Sub(wake.Msg.At) >= cardpolicy.CardWakeKeep })
 	s.relays.st.Fanout = s.sendFanout.Snapshot(now)
 	ctx, cancel := context.WithTimeout(ctx, relayWriteTimeout)
 	defer cancel()
@@ -568,7 +411,7 @@ func (s *Service) writeRelayLocked(ctx context.Context) error {
 	if err != nil {
 		s.logf("save conversation relay: %v", err)
 	} else {
-		s.relays.saveRetry = nil
+		s.relays.retry.Clear()
 	}
 	return err
 }
@@ -588,10 +431,12 @@ func (s *Service) userSpoke(id string, clientMsgID ...string) {
 		return
 	}
 	b.ownerSpokeLocked(id, time.Now(), clientMsgID...)
+	b.holdsLocked(&b.st).RetryNow(id)
+	delete(b.msgBackoff, id)
 	delete(b.st.Hops, id)
 	delete(b.st.Handed, id)       // the owner is in it again: what they ask for there starts as they ask (relay_lead_hold.go)
 	b.roundsFrom[id] = time.Now() // the owner is in it again: its round trips count from here (#10400)
-	s.saveRelayBestEffortLocked()
+	s.saveRelayRowsLocked(id)
 }
 
 // relayRoute is who is on each end of a message, as the settings name them (#10099): the main conversation and the
@@ -646,7 +491,11 @@ func (s *Service) relayAdmit(r relayRoute, from, to string, now time.Time) (rela
 	if !s.relayLocked(context.Background()) {
 		return relayAdmission{}, errors.New("the relay state could not be read")
 	}
-	return s.relayAdmitLocked(r, from, to, now, true)
+	a, err := s.relayAdmitLocked(r, from, to, now, false)
+	if err == nil && a.answer {
+		s.saveRelayRowsLocked(from)
+	}
+	return a, err
 }
 func (s *Service) relayAdmitLocked(r relayRoute, from, to string, now time.Time, saveAnswer bool) (relayAdmission, error) {
 	b := &s.relays
@@ -664,7 +513,7 @@ func (s *Service) relayAdmitLocked(r relayRoute, from, to string, now time.Time,
 		}
 	}
 	hop, answer := b.hopLocked(from, to, now)
-	if maxHops := autonomy.RelayMaxHops(s.settings(context.Background()).OrchestrationPolicy, relayMaxHops); hop > maxHops {
+	if maxHops := s.settings(context.Background()).relayHopLimit(); hop > maxHops {
 		if !r.fromMain {
 			return relayAdmission{}, fmt.Errorf("not sent: this would be hop %d from the user's own message (at most %d). Tell the user what you have instead", hop, maxHops)
 		}
@@ -699,7 +548,7 @@ func (s *Service) relayAdmitLocked(r relayRoute, from, to string, now time.Time,
 				}
 			}
 			if waiting >= relayQueueMax {
-				return relayAdmission{}, fmt.Errorf("not sent: %d messages to that conversation already wait for the rate (at most %d). Wait for them to go in, or put what you have together in one message", waiting, relayQueueMax)
+				return relayAdmission{}, relay.BacklogFull(waiting, relayQueueMax)
 			}
 			a.due, a.what = due, what
 		}
@@ -768,7 +617,7 @@ func relayText(msg relayMsg, w quoteWords) string {
 func (s *Service) queueRelay(to string, msg relayMsg) int {
 	n, _ := s.admitRelay(to, msg, msg.Tool == superviseTool || msg.Tool == "conversation_send")
 	if n > 0 {
-		s.handoverSet(msg.Handover, handoverQueued, "", nil)
+		s.handovers.Set(msg.Handover, relayfold.HandoverQueued, "", nil)
 		go s.releaseHeldAsks(to)
 	}
 	return n
@@ -860,66 +709,55 @@ func (p conversationPatrolSource) SendQueuedNow(ctx context.Context, machine, co
 func (p conversationPatrolSource) Logf(format string, args ...any) { p.s.logf(format, args...) }
 
 func (s *Service) admitRelay(to string, msg relayMsg, durable bool) (int, error) {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
-		return 0, errors.New("the relay queue cannot be read")
+	at := relayReceiver{s: s, to: to, now: time.Now().UTC()}
+	return relay.Enqueue(context.Background(), relay.NewReceiver(&s.relays.mu, at),
+		&relayStock{relayReceiver: at, from: msg.From, tool: msg.Tool}, relayEntry{at, msg}, durable)
+}
+
+// relayEntry is msg on its way into the queue (relay.Entry): a wake for the same reason as one that waits joins it, and
+// the signals of a supervision message are no longer pending.
+type relayEntry struct {
+	relayReceiver
+	msg relayMsg
+}
+
+func (e relayEntry) Message() relayMsg {
+	if e.msg.Tool == superviseTool && e.msg.DoubtedAt.IsZero() {
+		e.msg.DoubtedAt = e.s.relays.doubted[e.ID(e.msg)] // a direct send became doubtful before it was queued
 	}
-	if msg.Tool == superviseTool && msg.DoubtedAt.IsZero() {
-		msg.DoubtedAt = b.doubted[relayMsgID(to, msg)] // a direct send became doubtful before it was queued
+	return e.msg
+}
+
+func (e relayEntry) Join(queue []relayMsg, inc relayMsg, sending bool) (int, relayMsg, bool) {
+	at, _, ok := reconcile.CoalesceWakeIndex(queue, inc, sending, func(m relayMsg) reconcile.WakeMeta { return relayWakeMeta(e.to, m, e.s.relays.doubted) })
+	if !ok {
+		return at, inc, false
 	}
-	now := time.Now().UTC()
-	metaOf := func(m relayMsg) reconcile.WakeMeta { return relayWakeMeta(to, m, b.doubted) }
-	applyAdmit := func(rs *relayState) {
-		item := msg
-		item.QueuedAt, item.Depth = now, len(rs.Queue[to])+1
-		rs.Queue[to] = reconcile.AdmitWakeIntoQueue(rs.Queue[to], item, b.draining[to], metaOf,
-			func(cur, inc relayMsg) relayMsg {
-				if cur.OnceID == "" {
-					cur.OnceID = relayMsgID(to, cur)
-				}
-				cur.QueuedAt, cur.Depth, cur.Urgent, cur.DecisionAt, cur.At = reconcile.CoalescedTiming(cur.QueuedAt, inc.QueuedAt, cur.At, inc.At, cur.DecisionAt, inc.DecisionAt, now, cur.Depth, inc.Depth, cur.Urgent, inc.Urgent)
-				if oldSigs, okOld := decodeDigestSignals(cur.Signals); okOld && cur.Tool == superviseTool && inc.Tool == superviseTool {
-					if newSigs, okNew := decodeDigestSignals(inc.Signals); okNew {
-						merged, _ := supervisequeue.CompactSignals(append(slices.Clone(oldSigs), newSigs...), superviseSignalMeta, mergeTwoSignals)
-						cur.Signals = encodeDigestSignals(merged)
-					}
-				}
-				cur.Text, cur.FromTitle, cur.Title, cur.WakeReason = cmp.Or(inc.Text, cur.Text), cmp.Or(inc.FromTitle, cur.FromTitle), cmp.Or(inc.Title, cur.Title), cmp.Or(cur.WakeReason, inc.WakeReason)
-				cur.CoalescedCount += 1 + inc.CoalescedCount
-				return cur
-			},
-			func(q []relayMsg, inc relayMsg) relayMsg {
-				if inc.OnceID == "" {
-					if id := relayMsgID(to, inc); slices.ContainsFunc(q, func(e relayMsg) bool { return relayMsgID(to, e) == id }) {
-						inc.OnceID = fmt.Sprintf("%s-%d-%d", id, now.UnixNano(), len(q))
-					}
-				}
-				return inc
-			})
-		if signals, structured := decodeDigestSignals(item.Signals); item.Tool == superviseTool && structured {
-			ackSupervisePendingLocked(rs.SupervisePending, signals)
-			if len(rs.SupervisePending) == 0 {
-				rs.SupervisePending = nil
-			}
+	cur := queue[at]
+	cur.OnceID = cmp.Or(cur.OnceID, e.ID(cur))
+	cur.QueuedAt, cur.Depth, cur.Urgent, cur.DecisionAt, cur.At = reconcile.CoalescedTiming(cur.QueuedAt, inc.QueuedAt, cur.At, inc.At, cur.DecisionAt, inc.DecisionAt, e.now, cur.Depth, inc.Depth, cur.Urgent, inc.Urgent)
+	if oldSigs, okOld := decodeDigestSignals(cur.Signals); okOld && cur.Tool == superviseTool && inc.Tool == superviseTool {
+		if newSigs, okNew := decodeDigestSignals(inc.Signals); okNew {
+			merged, _ := supervisequeue.CompactSignals(append(slices.Clone(oldSigs), newSigs...), superviseSignalMeta, mergeTwoSignals)
+			cur.Signals = encodeDigestSignals(merged)
 		}
-		rs.Fanout = mergeFanoutDelta(b.persisted.Fanout, s.sendFanout.Snapshot(now), rs.Fanout)
 	}
-	bound := s.boundWriterLease()
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(s.runCtx()), relayWriteTimeout)
-	defer cancel()
-	if _, err := s.commitRelayUpdateLocked(writeCtx, applyAdmit); err != nil {
-		s.logf("save conversation relay: %v", err)
-		if !durable {
-			applyAdmit(&b.st)
-			s.scheduleRelayRetryLocked(bound, err)
-			return len(b.st.Queue[to]), nil
-		}
-		return 0, err
+	cur.Text, cur.FromTitle, cur.Title, cur.WakeReason = cmp.Or(inc.Text, cur.Text), cmp.Or(inc.FromTitle, cur.FromTitle), cmp.Or(inc.Title, cur.Title), cmp.Or(cur.WakeReason, inc.WakeReason)
+	cur.CoalescedCount += 1 + inc.CoalescedCount
+	return at, cur, true
+}
+
+func (e relayEntry) Apart(queue []relayMsg, inc relayMsg) relayMsg {
+	if id := e.ID(inc); inc.OnceID == "" && slices.ContainsFunc(queue, func(m relayMsg) bool { return e.ID(m) == id }) {
+		inc.OnceID = fmt.Sprintf("%s-%d-%d", id, e.now.UnixNano(), len(queue))
 	}
-	b.saveRetry = nil
-	return len(b.st.Queue[to]), nil
+	return inc
+}
+
+func (e relayEntry) Admitted(st *relayState, msg relayMsg) {
+	if signals, structured := decodeDigestSignals(msg.Signals); msg.Tool == superviseTool && structured {
+		ackSupervisePendingLocked(st.SupervisePending, signals)
+	}
 }
 
 // queueRelayDurable is the supervision delivery boundary. Unlike best-effort conversation relays, a supervision
@@ -942,12 +780,14 @@ func (s *Service) queueRelayDurable(to string, msg relayMsg) (int, error) {
 	return n, nil
 }
 
-// queuedRelays are the texts waiting for a conversation (shown above its composer, like typed-ahead input); false
 func (s *Service) queuedRelays() (map[string][]string, bool) {
+	return s.queuedRelaysWith(context.Background())
+}
+func (s *Service) queuedRelaysWith(ctx context.Context) (map[string][]string, bool) {
 	b := &s.relays
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
+	if !s.relayLocked(ctx) {
 		return nil, false
 	}
 	if len(b.st.Queue) == 0 && len(b.st.Later) == 0 {
@@ -956,7 +796,7 @@ func (s *Service) queuedRelays() (map[string][]string, bool) {
 	out := map[string][]string{}
 	for id, q := range b.st.Later { // kept without waking it (relay_later.go): they go in with its next message
 		for _, msg := range q {
-			if msg.Internal {
+			if msg.Internal || msg.Tool == superviseTool {
 				continue
 			}
 			if msg.DeferredWake {
@@ -968,22 +808,18 @@ func (s *Service) queuedRelays() (map[string][]string, bool) {
 	}
 	for id, q := range b.st.Queue {
 		for _, msg := range q {
-			if msg.Internal {
+			if msg.Internal || msg.Tool == superviseTool {
 				continue
 			}
 			if msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == askAnswerTool || msg.Tool != chatReplyTool && slices.Contains(relayNoticeSourceTools, msg.Tool) { // a quiet task's notice (quiet.go), a question's answer (ask_todo.go): its title is enough
 				out[id] = append(out[id], msg.FromTitle+"的通知")
 				continue
 			}
-			if msg.Tool == superviseTool { // the tasks to follow up (supervise_digest.go)
-				out[id] = append(out[id], "督办消息")
-				continue
-			}
 			if msg.Tool == chatReplyTool { // a chat's new messages (chat_reply.go): their words stay out of the label
 				out[id] = append(out[id], msg.FromTitle+"的新消息") // i18n-ignore: the queue's label, as the task notices'
 				continue
 			}
-			if msg.Tool == extensionEventTool { // an extension's event (extension_event.go): who and what
+			if msg.Tool == extensionEventTool || msg.Tool == assistantwire.DaemonAlertTool { // an extension's event (extension_event.go) or daemon alert: who and what
 				out[id] = append(out[id], msg.FromTitle+": "+msg.Title)
 				continue
 			}
@@ -1045,31 +881,18 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if block := s.agyRelayBlock(ctx, machine, to, msg); block != "" {
 		ctx = context.WithValue(ctx, agyRelayContextKey{}, agyRelayContext{machine: machine, session: to, onceID: onceID, block: block})
 	}
-	// Keep the attempt ID in the transcript even when the runtime has no logical input receipt.
-	if spilled || source != nil || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
-		text = prompts.RelayMessageText(text, source, onceID)
-	}
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)
 	params := map[string]any{"session_id": to, "text": text, "message_source": source, "resume_only": true, holdPushesParam: hold,
 		"once_id": onceID} // every try of it under one id: the node sends it once (relay_once.go)
 	autonomy.PutContentTaint(params, msg.ContentTaint)
 	relaypriority.ApplyRelayInterject(params, msg.Interject, msg.Owner, relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, time.Now()),
 		msg.InterruptAttempted || relaypriority.DigestSignalsInterruptAttempted(msg.Signals))
-	pick, kept, err := s.models().ReadModelPick(ctx, machine, to)
-	if err != nil {
-		return superviseRoundReply{}, false, err // unknown is not permission to use a process that still has an older ordinary connection
+	if err := s.models().Relay(ctx, machine, to, s.conversationModelPurpose(ctx, machine, to), msg.holdsSupervisionTurn(), s.supervisionRoleOf(ctx, to).IsLeader() || s.isTaskConversation(ctx, machine, to) || s.startedByTask(to), params, s.resolveLogicalSendModel); err != nil {
+		return superviseRoundReply{}, false, err
 	}
-	if !kept && proto.IsExternalLauncher(pick.Launcher) {
-		return superviseRoundReply{}, false, i18n.Err("external-adapter.scope_required") // a kept choice on another machine is not a fallback on this one
-	}
-	if kept {
-		if err := s.models().RelayOnPick(ctx, machine, to, params, pick); err != nil {
-			return superviseRoundReply{}, false, err
-		}
-	} else if s.isBackground(ctx, to) {
-		s.models().RelayBackgroundModel(ctx, machine, to, params) // its own model purpose, on every message as the main chat's is
-	} else if s.conversationModelPurpose(ctx, machine, to) == models.PurposeMain {
-		s.models().RelayMainModel(ctx, machine, to, params)
+	// Keep the attempt ID in the transcript even when the runtime has no logical input receipt.
+	if spilled || source != nil || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
+		params["text"] = prompts.RelayMessageText(text, source, onceID)
 	}
 	if msg.standalonePermission() {
 		cfg := s.settings(ctx)
@@ -1081,17 +904,13 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	}
 	s.availability().AvailInput(machine, to, relayKind(msg), time.Now())
 	var res superviseRoundReply
-	if msg.holdsSupervisionTurn() {
-		if hold {
-			// Register only after admission, but before dispatch: a fast MCP call may precede assistant.send's answer.
-			var lease supervisionHoldLease
-			lease, err = s.holdPushesForLease(ctx, to, supervisionHold{
-				Machine: machine, RelayID: onceID, Stalled: stallRefsOf(msg)})
-			res.holdLease = lease
-			res.holdAt = lease.at
-		} else {
-			err = s.noteSideSupervisionPush(ctx, to, msg)
-		}
+	if msg.holdsSupervisionTurn() && hold {
+		// Register only after admission, but before dispatch: a fast MCP call may precede assistant.send's answer.
+		var lease supervisionHoldLease
+		lease, err = s.holdPushesForLease(ctx, to, supervisionHold{
+			Machine: machine, RelayID: onceID, Stalled: stallRefsOf(msg)})
+		res.holdLease = lease
+		res.holdAt = lease.at
 		if err != nil {
 			return superviseRoundReply{}, false, beforeNodeWrite(DeviceAssistantSend, err)
 		}
@@ -1103,7 +922,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	}
 	if msg.Private {
 		// Just me covers the original turn, not a later terminal-result turn.
-		s.justMeSent(machine, to)
+		s.meetingHooks().JustMeSent(machine, to)
 	}
 	if len(cardWakes) > 0 {
 		if err := s.keepCardWakes(ctx, cardWakes); err != nil {
@@ -1124,9 +943,12 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 		s.clearDeliveryFollowupTurn(to)
 	}
 	steerIssuedAt := time.Now().UTC()
+	if !msg.fromPerson() {
+		ctx = safetyrefusal.Automatic(ctx)
+	}
 	if err := s.call(ctx, machine, DeviceAssistantSend, params, &res); err != nil {
 		if supervisequeue.IsSteerTimeout(err) {
-			go s.missingReply().WatchSteerTimeout(s.runCtx(), machine, to, steerIssuedAt)
+			go missingReplyOf(s).WatchSteerTimeout(s.runCtx(), machine, to, steerIssuedAt)
 		}
 		if !relayInDoubt(err) {
 			rollbackFollowup()
@@ -1137,6 +959,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 		handed(err)
 		return res, round, supervisequeue.WithWriterRefusal(err)
 	}
+	s.relays.setup.Unreachable().Clear(to) // it took a message: cards go to it again (#38697)
 	if s.isBackground(ctx, to) && res.SessionID != "" && res.SessionID != to {
 		s.registerBackgroundRoundFork(ctx, machine, res.SessionID, to)
 	}
@@ -1148,7 +971,7 @@ func relayDeliveryText(msg relayMsg, w quoteWords) string {
 	if msg.ApprovalResultMarker != "" {
 		return msg.ApprovalResultMarker + "\n" + msg.Text
 	}
-	if msg.CardRetried || msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == superviseTool || msg.Tool == askAnswerTool || msg.Tool == extensionEventTool || slices.Contains(relayNoticeSourceTools, msg.Tool) {
+	if msg.CardRetried || msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == superviseTool || msg.Tool == askAnswerTool || msg.Tool == extensionEventTool || msg.Tool == assistantwire.DaemonAlertTool || slices.Contains(relayNoticeSourceTools, msg.Tool) {
 		return msg.Text
 	}
 	return relayText(msg, w)
@@ -1156,7 +979,18 @@ func relayDeliveryText(msg relayMsg, w quoteWords) string {
 
 // relayDelivered notes a message that went into conversation to: the hop it is working on, or the report turn a
 func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
+	s.relayDeliveredWithLater(ctx, to, msg, true)
+}
+
+func (s *Service) relayDeliveredWithLater(ctx context.Context, to string, msg relayMsg, settleLater bool) {
+	s.settleRelayLaterCarry(ctx, to, keptwatch.CarryKey(to, relayMsgID(to, msg)), settleLater)
 	s.handoffDelivered(to, msg) // what it hands over is taken now (handoffstats)
+	if msg.Tool == assistantwire.DaemonAlertTool {
+		// Reaching the conversation starts the 10-minute same-key cooldown and returns without noteReportTurn,
+		// so the supervisor's answer gets no automatic phone-push marker from this alert.
+		s.relays.daemonAlerts.MarkDelivered(to, msg.From, msg.Key, msg.State, s.relays.daemonAlerts.Clock())
+		return
+	}
 	if msg.standalonePermission() {
 		if ix, ok := s.pendingStandalonePermission(to, msg, time.Now()); ok {
 			if msg.CardRouted {
@@ -1187,6 +1021,7 @@ func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
 			s.parkedDueDelivered(ctx, signals)
 			s.todoReadyTold(ctx, signals)
 			s.parentCloseoutTold(ctx, signals)
+			s.noteToldSignals(ctx, to, msg, signals)
 		}
 		if !s.shouldHoldSupervisionPushes(ctx, to, msg) {
 			s.noteReportTurn(to)
@@ -1210,10 +1045,11 @@ func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
 		}
 		return
 	}
-	s.handoverWentIn(to, msg) // the hand-over of the owner's words it is, or answers (relay_handover.go)
-	s.noteHandedOver(to, msg) // and a lead it went into waits for the owner before writable work (relay_lead_hold.go)
+	s.handoverWentInRoot(to, msg) // the hand-over of the owner's words it is, or answers (relayfold/handover.go)
+	s.noteHandedOver(to, msg)     // and a lead it went into waits for the owner before writable work (relay_lead_hold.go)
 	now := time.Now().UTC()
 	b := &s.relays
+	var told []string
 	b.mu.Lock()
 	if s.relayLocked(ctx) {
 		hp := relayHop{Hop: msg.Hop, At: now, From: msg.From} // a request: its first message back is the answer (hopLocked)
@@ -1225,9 +1061,15 @@ func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
 			}
 		}
 		b.st.Hops[to] = hp
+		queue := b.st.Queue[to]
+		if !settleLater {
+			queue = append([]relayMsg{msg}, queue...) // it went in with a tool's result, and is off the queue already
+		}
+		told, _ = supervisequeue.Took(b.holdsLocked(&b.st), to, relayMsgID(to, msg), queue, b.sentByLocked(to), false)
 		s.saveRelayBestEffortLocked()
 	}
 	b.mu.Unlock()
+	s.tellRelayResumed(ctx, to, told)
 }
 
 // --- the tools (definitions in prompts/mcp/assistant) ---
@@ -1260,80 +1102,28 @@ func (s *Service) conversationLookupMachines(ctx context.Context, cfg Settings, 
 func (s *Service) spaceConversationOnMachine(ctx context.Context, machine, id string, in *string) (proto.Session, error) {
 	return s.lookupConversationOnMachines(ctx, []string{machine}, id, func(c proto.Session) bool { return in == nil || spaceOf(c) == *in })
 }
-func (s *Service) lookupConversationOnMachines(ctx context.Context, machines []string, id string, allow func(proto.Session) bool) (proto.Session, error) {
+func (s *Service) lookupConversationOnMachines(ctx context.Context, machines []string, id string, allow func(proto.Session) bool, readPrefix ...bool) (proto.Session, error) {
 	if len(machines) == 0 {
 		return proto.Session{}, errors.New("the assistant's machine is not configured")
-	}
-	primary, err := s.sessions(ctx, machines[0])
-	var listErr error
-	if err != nil {
-		listErr = err
-		if errors.Is(err, ErrNoDevice) {
-			listErr = errors.New("the assistant's machine is not configured")
-		}
-		primary = nil // a registered durable row may still be recoverable below
 	}
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return proto.Session{}, errors.New("id is required")
 	}
-	seen := map[[2]string]bool{}
-	var found []proto.Session
-	scan := func(machine string, list []proto.Session) (proto.Session, bool) {
-		for _, c := range list {
-			mid := cmp.Or(c.MachineID, machine)
-			key := [2]string{s.canonical(mid), c.SessionID}
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			if !c.Assistant || allow != nil && !allow(c) {
-				continue
-			}
-			c.MachineID = mid
-			if c.SessionID == id {
-				return c, true
-			}
-			if len(id) >= 8 && strings.HasPrefix(c.SessionID, id) {
-				found = append(found, c)
-			}
-		}
-		return proto.Session{}, false
+	registered := func(prefix string) []proto.Session {
+		return slices.DeleteFunc(s.lookupRegisteredConversations(ctx, prefix), func(c proto.Session) bool {
+			return !slices.ContainsFunc(machines, func(machine string) bool { return s.sameMachine(c.MachineID, machine) })
+		})
 	}
-	if c, ok := scan(machines[0], primary); ok {
-		return c, nil
+	c, err := conversationhistory.Lookup(machines, id, len(readPrefix) > 0 && readPrefix[0], allow,
+		func(machine string) ([]proto.Session, error) { return s.sessions(ctx, machine) }, registered, s.canonical,
+		func(rows []proto.Session) []proto.Session {
+			return s.dedupeAssistantConversations(s.settings(ctx), rows)
+		})
+	if errors.Is(err, ErrNoDevice) {
+		return proto.Session{}, errors.New("the assistant's machine is not configured")
 	}
-	for _, m := range machines[1:] {
-		extra, err := s.sessions(ctx, m)
-		if err != nil {
-			continue
-		}
-		if c, ok := scan(m, extra); ok {
-			return c, nil
-		}
-	}
-	if len(found) == 0 {
-		for _, c := range s.lookupRegisteredConversations(ctx, id) {
-			if !slices.ContainsFunc(machines, func(machine string) bool { return s.sameMachine(c.MachineID, machine) }) || !c.Assistant || allow != nil && !allow(c) {
-				continue
-			}
-			if c.SessionID == id {
-				return c, nil
-			}
-			found = append(found, c)
-		}
-	}
-	found = s.dedupeAssistantConversations(s.settings(ctx), found)
-	switch len(found) {
-	case 1:
-		return found[0], nil
-	case 0:
-		if listErr != nil {
-			return proto.Session{}, listErr
-		}
-		return proto.Session{}, fmt.Errorf("no conversation %q (conversations_list has the ids)", id)
-	}
-	return proto.Session{}, fmt.Errorf("%q is the start of %d conversations: give more of the id", id, len(found))
+	return c, err
 }
 func (s *Service) conversations(ctx context.Context, withArchived bool, space string) ([]proto.Session, string) {
 	return s.conversationsInScope(ctx, withArchived, space, spaceprofileadapt.DefaultScope(space))
@@ -1352,7 +1142,7 @@ func (s *Service) conversationsInScope(ctx context.Context, withArchived bool, c
 				continue
 			}
 			targetSpace := spaceOf(c)
-			if s.crossSpaceDenied(ctx, callerSpace, targetSpace) || !listScopeIncludes(scope, targetSpace) {
+			if s.crossSpaceDenied(ctx, callerSpace, targetSpace) || spaceprofileadapt.CheckListScope(scope, targetSpace) != nil {
 				continue
 			}
 			c.MachineID = cmp.Or(c.MachineID, machine)
@@ -1368,17 +1158,22 @@ func (s *Service) conversationsInScope(ctx context.Context, withArchived bool, c
 			continue // never let a DB placeholder replace a row a computer actually listed
 		}
 		targetSpace := spaceOf(c)
-		if s.crossSpaceDenied(ctx, callerSpace, targetSpace) || !listScopeIncludes(scope, targetSpace) {
+		if s.crossSpaceDenied(ctx, callerSpace, targetSpace) || spaceprofileadapt.CheckListScope(scope, targetSpace) != nil {
 			continue
 		}
 		list = append(list, c)
 	}
+	if !s.crossSpaceDenied(ctx, callerSpace, "") && spaceprofileadapt.CheckListScope(scope, "") == nil {
+		list = s.preserveOfflineConversations(ctx, here, "", list)
+	}
 	return s.dedupeAssistantConversations(here, list), here.Main
 }
-func listScopeIncludes(scope spaceprofile.ListScope, raw string) bool {
-	slug, f := kitoutcome.Unpack(spaceprofileadapt.SlugOf(raw))
-	return f == nil && scope.Includes(slug)
+
+// ListScopeIncludes lets the schedule host share the conversation tool's scope validation.
+func (scheduleHost) ListScopeIncludes(scope spaceprofile.ListScope, raw string) bool {
+	return spaceprofileadapt.CheckListScope(scope, raw) == nil
 }
+
 func (s *Service) resolveListScopeJSON(ctx context.Context, self string, raw json.RawMessage) (string, spaceprofile.ListScope, error) {
 	callerSpace, _ := s.knownSpace(ctx, self)
 	resolved, f := kitoutcome.Unpack(spaceprofileadapt.ResolveListScopeJSON(callerSpace, string(raw)))
@@ -1393,8 +1188,7 @@ func conversationName(c proto.Session, main string) string {
 	if c.SessionID == main {
 		return "主对话"
 	}
-	// Not named yet: the node's title is then the directory's name ("assistant") or Claude Code's default.
-	if t := strings.TrimSpace(c.Title); t != "" && t != "Claude Code" && t != path.Base(c.Cwd) {
+	if t, ok := supervisequeue.ConversationTitle(c); ok { // not named yet: the folder's name or Claude Code's default
 		return t
 	}
 	return "新对话"
@@ -1501,7 +1295,7 @@ func (s *Service) toolConversationsList(ctx context.Context, self string, args j
 		if c.Tags != nil && len(*c.Tags) > 0 {
 			fmt.Fprintf(&b, " · tags: %s", strings.Join(*c.Tags, ", "))
 		}
-		if p := s.archived.projects.Project(ctx, s.store(), c.SessionID); p != "" {
+		if p := s.directions.projects.Project(ctx, s.store(), c.SessionID); p != "" {
 			fmt.Fprintf(&b, " · project: %s", p)
 		}
 		if !c.UpdatedAt.IsZero() {
@@ -1539,8 +1333,9 @@ func (s *Service) toolConversationsList(ctx context.Context, self string, args j
 }
 func (s *Service) toolConversationRead(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
-		ID    string `json:"id"`
-		Turns int    `json:"turns"`
+		ID, Segment, Query string
+		Turns              int  `json:"turns"`
+		IncludeSegments    bool `json:"include_segments"`
 		transcriptReadOptions
 	}
 	_ = json.Unmarshal(args, &a)
@@ -1550,22 +1345,17 @@ func (s *Service) toolConversationRead(ctx context.Context, self string, args js
 	if _, err := textfmt.NormalizeTranscriptMode(a.Mode); err != nil {
 		return "", err
 	}
-	c, err := s.accessibleConversation(ctx, self, a.ID)
+	c, err := s.accessibleConversationOnMachine(ctx, "", self, a.ID, true)
 	if err != nil {
 		return "", err
 	}
-	if a.Turns <= 0 {
-		a.Turns = 2
-	}
-	var res struct {
-		Items []proto.Item `json:"items"`
-	}
-	if err := s.call(ctx, c.MachineID, DeviceSessionItems, map[string]any{"session_id": c.SessionID, "turns": min(a.Turns, 10), "lazy_images": true}, &res); err != nil {
+	items, notice, segments, err := s.logicalHistory().ReadConversation(ctx, c, a.Turns, a.IncludeSegments, a.Segment, a.Query)
+	if err != nil {
 		return "", err
 	}
 	head := fmt.Sprintf("「%s」 %s (%s)", conversationName(c, s.settings(ctx).Main), c.SessionID, stateNames[c.State]) +
 		s.conversationExecutionView(c.MachineID, c.SessionID, c, false).ReadHeaderSuffix(c.State)
-	return readTranscriptText(ctx, head, sessionLink(s.webBase(ctx), c.MachineID, c.SessionID, true), res.Items, a.transcriptReadOptions), nil
+	return readTranscriptText(ctx, notice+head, s.logicalHistory().ReadLink(ctx, c.SessionID, a.Query), items, a.transcriptReadOptions) + segments, nil
 }
 func (s *Service) toolConversationRename(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
@@ -1635,10 +1425,10 @@ func (s *Service) toolConversationArchive(ctx context.Context, self string, args
 	c, err := s.accessibleConversation(ctx, self, a.ID)
 	if err != nil {
 		if !on { // an archived conversation may be long out of the node's list: the id alone will do
-			if id := strings.TrimSpace(a.ID); s.isArchived(id) {
+			if id := strings.TrimSpace(a.ID); s.archive().Has(id) {
 				callerSpace, _ := s.knownSpace(ctx, self)
 				if !s.crossSpaceDenied(ctx, callerSpace, s.notedSpaces(ctx, []string{id})[id]) {
-					_, err := s.setArchived(ctx, s.settings(ctx).MachineID, id, false, titleByAssistant)
+					_, err := s.archive().Set(ctx, s.settings(ctx).MachineID, id, false, titleByAssistant)
 					if err != nil {
 						return "", err
 					}
@@ -1653,7 +1443,7 @@ func (s *Service) toolConversationArchive(ctx context.Context, self string, args
 	if err := s.confirmCrossSpaceMutation(ctx, self, c, "conversation_"+action, "", action+" "+name, args, "nothing changed"); err != nil {
 		return "", err
 	}
-	changed, err := s.setArchived(ctx, c.MachineID, c.SessionID, on, titleByAssistant)
+	changed, err := s.archive().Set(ctx, c.MachineID, c.SessionID, on, titleByAssistant)
 	if err != nil {
 		return "", err
 	}
@@ -1742,11 +1532,11 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	if err != nil {
 		return "", err
 	}
-	event := s.relaySystemEvent(sctx, relayMsgID(relayNewKey, msg), msg)
+	event := s.conversationOpeningEvent(sctx, msg)
 	c, err := s.startSystemEvent(sctx, targetMachine, event, func(machine, body string) (proto.Session, error) {
 		delivery := msg
 		delivery.Text, speed = body, s.models().AssistantStartSpeedOf(sctx, cmp.Or(machine, s.settings(sctx).MachineID), preset)
-		params := StartParams{Task: a.Task, TaskText: a.Text, Text: prompts.MessageSourceText(relayText(delivery, words), msg.source()), MachineID: machine, Space: space, Origin: OriginSpawned, OriginRef: self, Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, ServiceTier: speed.ServiceTier(), RequireLauncher: a.Tier != "", Visitor: requestrole.NotOwner(ctx)}
+		params := StartParams{Task: a.Task, TaskText: a.Text, Text: prompts.MessageSourceText(relayText(delivery, words), msg.source()), MachineID: machine, Space: space, Origin: OriginSpawned, OriginRef: self, Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, ServiceTier: speed.ServiceTier(), RequireLauncher: a.Tier != "", Visitor: requestrole.NotOwner(ctx), DMVisitor: requestrole.Visitor(ctx)}
 		if a.Task {
 			return s.startUserWith(sctx, params, s.startSignedIn)
 		}
@@ -1778,7 +1568,10 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	if err != nil {
 		return "", err
 	}
-	note := quoteNote(quote)
+	note := ""
+	if quote != nil {
+		note = relayfold.QuoteNote(quote.MessageID, quote.Part)
+	}
 	lang := s.lang(ctx)
 	if a.Tier != "" {
 		run := models.ModelTier{Launcher: c.Launcher, Model: c.Model, Effort: c.Effort, Speed: speed.Speed()}
@@ -1808,7 +1601,7 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 		}
 	}
 	if a.Task {
-		note += " Task: " + taskconversation.ID(c) + "."
+		note += " Task: " + taskapp.ConversationID(c) + "."
 	}
 	return fmt.Sprintf("Started conversation %s; it is working on the message now and is named after its first turn. It shows up in the app's sidebar.%s", c.SessionID, note), nil
 }
@@ -1840,6 +1633,9 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	c, err := s.accessibleConversation(ctx, self, a.ID)
 	if err != nil {
 		return "", err
+	}
+	if !s.healthOn() && runSpace(c) == SpaceHealth {
+		return "", errHealthDisabled
 	}
 	side, fromSide := ctx.Value(asideCallerKey{}).(asideCallerRef)
 	toSource := fromSide && side.source == self && side.source == c.SessionID && side.session != self
@@ -1902,7 +1698,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	var fanoutPrev time.Time
 	var fanoutHadPrev bool
 	fanoutAt := time.Now()
-	if quote == nil && !effectiveUrgent {
+	if quote == nil && (!cfg.UrgentRelay || !effectiveUrgent) {
 		admitted, prev, hadPrev := s.admitFanout(ctx, self, c.SessionID, fanoutAt)
 		if !admitted {
 			n, ok := s.keepRelayLater(c.SessionID, relayMsg{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, At: fanoutAt.UTC(), DeferredWake: true, ContentTaint: ct})
@@ -1945,10 +1741,13 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	var forget, release func()
 	msg.Handover, forget = s.handoverFor(ctx, self, c.SessionID, name, quote)
 	defer forget()
-	msg.Answers, release = s.handoverToAnswer(self, c.SessionID)
+	msg.Answers, release = s.handovers.ToAnswer(self, c.SessionID, s.relayHandoverMarks)
 	defer release()
-	back := quoteNote(quote)
-	if s.unarchiveOnSend(c.MachineID, c.SessionID) {
+	back := ""
+	if quote != nil {
+		back = relayfold.QuoteNote(quote.MessageID, quote.Part)
+	}
+	if s.archive().ReopenForMessage(c.MachineID, c.SessionID) {
 		back = " It was archived; it is back in the list."
 	}
 	if !msg.Due.IsZero() {
@@ -1963,7 +1762,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return fmt.Sprintf("Queued for %q: %d %s in the last %d minutes already (at most %d). It goes in at about %s (in %d min), once, after what waits before it (%d waiting); no need to send it again.%s", name, adm.count, adm.what, int(relayWindow.Minutes()), adm.limit, at.Format("15:04"), int(math.Ceil(time.Until(msg.Due).Minutes())), n, back), nil
 	}
 	interject := effectiveInterject && c.Status == proto.StatusWorking && !c.Starting &&
-		!s.relayReplacing(c.SessionID) && !s.relayHasUnresolvedSupervision(c.SessionID) &&
+		!s.relayReplacing(c.SessionID) &&
 		!s.logicalHistory().DirectionClearInProgress(ctx, c.MachineID, c.SessionID) &&
 		relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(c.SessionID, time.Now()), quote != nil)
 	running := c.Status == proto.StatusWorking || c.Starting
@@ -1981,7 +1780,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 			return fmt.Sprintf("%q is running: the message is queued (%d waiting) for a tool result or delivery after the turn.%s", name, n, back), nil
 		}
 		s.drainRelays(c.MachineID, []proto.Session{c}) // deliver eligible messages after the current turn
-		return fmt.Sprintf("%q has messages waiting: the message is queued (%d waiting) and goes in after them.%s", name, n, back), nil
+		return fmt.Sprintf("%q has messages waiting: the message is queued (%d waiting) and goes in after them.%s%s", name, n, s.behindHeld(c.SessionID, self), back), nil
 	}
 	msg.Interject = interject
 	kept, err := s.tryDirectRelayWithHold(ctx, c.MachineID, c.SessionID, &msg)
@@ -2000,10 +1799,10 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	}
 	f := relayFailureOf(err)
 	msg.InterruptAttempted = msg.InterruptAttempted || supervisequeue.IsSteerTimeout(err) // persisted for retry; watcher armed in sendRelay (#33624 Q5/Q6)
-	if !msg.DeliveryQueued && f != relayFailedInDoubt && f != relayFailedNotNow && !(interject && f == relayFailedBusy) {
+	if !msg.DeliveryQueued && f != relayFailedInDoubt && !supervisequeue.Paced(f) && f != supervisequeue.FailureOriginUnavailable {
 		return "", err
 	}
-	if !interject && msg.TriedAt.IsZero() {
+	if !interject && msg.TriedAt.IsZero() && !errors.Is(err, safetyrefusal.ErrWaits) { // waiting is no failure
 		b := &s.relays
 		b.mu.Lock()
 		if b.failedAt != nil {
@@ -2033,7 +1832,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		s.holdConversationInTurn(ctx, c.MachineID, c.SessionID, msg)
 		s.drainIfIdle(ctx, c.MachineID, c.SessionID)
 	} else {
-		s.scheduleQueuedRetry(c.MachineID, c.SessionID, err)
+		s.scheduleQueuedRetry(c.MachineID, c.SessionID, err, self) // the answer below tells self
 	}
 	return fmt.Sprintf("%q could not take the message now (%v): it is queued (%d waiting) and goes in once it can.%s", name, err, n, back), nil
 }
@@ -2080,20 +1879,19 @@ func (s *Service) knownSpace(ctx context.Context, self string) (string, error) {
 	return space, nil
 }
 func (s *Service) crossSpaceDenied(ctx context.Context, callerSpace, targetSpace string) bool {
-	return targetSpace != "" && targetSpace != callerSpace && s.trackPolicy(ctx, targetSpace).DenyMainRead
+	return targetSpace != "" && targetSpace != callerSpace && s.trackPolicy(ctx, targetSpace).DeniesMainRead()
 }
 func (s *Service) confirmOutboundOrErr(ctx context.Context, machine, self, targetMachine, targetSession, tool, text, summary string, args json.RawMessage, nothing string) error {
-	ok, outcome, err := s.confirmOutboundTo(ctx, machine, self, targetMachine, targetSession, false, tool, text, summary, args)
-	if err != nil {
-		return err
+	ok, outcome, err := s.outboundGate().ConfirmTo(ctx, machine, self, targetMachine, targetSession, false, tool, text, summary, args)
+	if err == nil && !ok {
+		return errors.New(outboundonce.NotDone(outcome, "The user declined on the phone: "+nothing+".", nothing))
 	}
-	if !ok {
-		return errors.New(outboundNotDone(outcome, "The user declined on the phone: "+nothing+".", nothing))
-	}
-	return nil
+	return err
 }
 func (s *Service) confirmCrossSpaceMutation(ctx context.Context, self string, target proto.Session, tool, text, summary string, args json.RawMessage, nothing string) error {
-	if callerSpace, _ := s.knownSpace(ctx, self); spaceOf(target) == callerSpace {
+	callerSpace, known := s.selfSpace(ctx, self)
+	mainRelay := callerSpace != "" && tool == "conversation_send" && s.isMain(ctx, target.SessionID)
+	if known && !mainRelay && spaceOf(target) == callerSpace {
 		return nil
 	}
 	return s.confirmOutboundOrErr(ctx, "", self, target.MachineID, target.SessionID, tool, text, summary, args, nothing)
@@ -2120,7 +1918,7 @@ func (h borrowHost) MainCaller(ctx context.Context, self string) (string, bool) 
 	return machine, machine != "" && err == nil && !guest
 }
 func (h borrowHost) Isolated(ctx context.Context, space string) bool {
-	return h.s.trackPolicy(ctx, space).DenyMainRead
+	return h.s.trackPolicy(ctx, space).DeniesMainRead()
 }
 func (h borrowHost) Conversations(ctx context.Context, space string) []proto.Session {
 	list, _ := h.s.conversations(ctx, false, space)
@@ -2132,7 +1930,7 @@ func (h borrowHost) Ask(ctx context.Context, ix proto.Interaction) (proto.Resolu
 func (s *Service) accessibleConversation(ctx context.Context, self, id string) (proto.Session, error) {
 	return s.accessibleConversationOnMachine(ctx, "", self, id)
 }
-func (s *Service) accessibleConversationOnMachine(ctx context.Context, machine, self, id string) (proto.Session, error) {
+func (s *Service) accessibleConversationOnMachine(ctx context.Context, machine, self, id string, readPrefix ...bool) (proto.Session, error) {
 	callerSpace, _ := s.knownSpace(ctx, self)
 	machines := []string{machine}
 	if machine == "" {
@@ -2145,7 +1943,7 @@ func (s *Service) accessibleConversationOnMachine(ctx context.Context, machine, 
 			return proto.Session{}, s.conversationAvailable(ctx, row.Machine, id)
 		}
 	}
-	return s.lookupConversationOnMachines(ctx, machines, id, func(c proto.Session) bool { return !s.crossSpaceDenied(ctx, callerSpace, spaceOf(c)) })
+	return s.lookupConversationOnMachines(ctx, machines, id, func(c proto.Session) bool { return !s.crossSpaceDenied(ctx, callerSpace, spaceOf(c)) }, readPrefix...)
 }
 
 // taskConversationHost adapts existing task persistence and conversation delivery; it keeps no additional state.
@@ -2160,22 +1958,32 @@ func taskConversationLinks(task Todo) []db.TodoAgentRow {
 	}
 	return links
 }
-func taskConversationRead(task Todo) taskconversation.Task {
-	return taskconversation.Restore(db.TodoRow{ID: task.ID, Title: task.Title, Notes: task.Notes, Origin: task.Origin}, taskConversationLinks(task), task.Supervision != nil, task.DoneAt != nil || task.CancelledAt != nil)
+func taskConversationRead(task Todo) taskapp.ConversationTask {
+	return taskapp.RestoreConversationTask(db.TodoRow{ID: task.ID, Title: task.Title, Notes: task.Notes, Origin: task.Origin}, taskConversationLinks(task), task.Supervision != nil, task.DoneAt != nil || task.CancelledAt != nil)
 }
-func (h taskConversationHost) Find(id string) (taskconversation.Task, bool) {
+func (h taskConversationHost) Find(id string) (taskapp.ConversationTask, bool) {
 	task, exists := h.s.todoNow(id)
 	return taskConversationRead(task), exists
 }
-func (h taskConversationHost) Insert(ctx context.Context, id, request string) (taskconversation.Task, error) {
-	row := h.s.newTaskTodoRow(ctx, id, clip(oneLine(request), 140), request, h.s.settings(ctx).Main, "", "", "", "", "")
+func (h taskConversationHost) Insert(ctx context.Context, id, request string, session proto.Session) (taskapp.ConversationTask, error) {
+	row := h.s.newTaskTodoRow(ctx, id, clip(oneLine(request), 140), request, session.SessionID, "", "", "", "", "")
 	row.ItemType = db.ItemTypeTask
 	task, err := h.s.insertTodo(ctx, row)
 	return taskConversationRead(task), err
 }
 func (h taskConversationHost) Link(ctx context.Context, id string, session proto.Session) error {
 	task, _ := h.s.todoNow(id)
-	return h.s.linkTodoAgentMembership(ctx, id, session.MachineID, session.SessionID, task.Title, session.Cwd, session.Agent, "", "manual", taskconversation.Via, todoAgentLinkMode{started: true})
+	return h.s.linkTodoAgentMembership(ctx, id, session.MachineID, session.SessionID, task.Title, session.Cwd, session.Agent, "", "manual", taskapp.ConversationVia, todoAgentLinkMode{started: true})
+}
+func (h taskConversationHost) Supervisor(ctx context.Context, session proto.Session) string {
+	space, known := h.s.conversationSpace(ctx, session.SessionID)
+	if session.SessionID == "" || !known || h.s.privateSupervisor(ctx, space) || driftTrackPolicyBlocked(h.s.trackPolicy(ctx, space)) {
+		return ""
+	}
+	if rs := runSpace(session); rs != "" && rs != space && (h.s.privateSupervisor(ctx, rs) || driftTrackPolicyBlocked(h.s.trackPolicy(ctx, rs))) {
+		return ""
+	}
+	return h.s.settings(ctx).Main
 }
 func (h taskConversationHost) Supervise(ctx context.Context, id, origin string) error {
 	return h.s.superviseTodo(ctx, id, origin, nil, 0)
@@ -2190,7 +1998,7 @@ func (h taskConversationHost) Send(ctx context.Context, p StartParams, session p
 	if p.Origin == "" || p.Origin == OriginUser {
 		text = prompts.ProtectUserMessage(text)
 	}
-	params := map[string]any{"session_id": session.SessionID, "text": text, "client_msg_id": taskconversation.MessageID(session)}
+	params := map[string]any{"session_id": session.SessionID, "text": text, "client_msg_id": taskapp.ConversationMessageID(session)}
 	if len(p.Images) > 0 {
 		params["images"] = p.Images
 	}
@@ -2201,15 +2009,15 @@ func (h taskConversationHost) Send(ctx context.Context, p StartParams, session p
 	return h.s.sendOnce(ctx, session.MachineID, params)
 }
 func (h taskConversationHost) Archive(ctx context.Context, session proto.Session) {
-	_, _ = h.s.setArchived(ctx, session.MachineID, session.SessionID, true, titleByUser)
+	_, _ = h.s.archive().Set(ctx, session.MachineID, session.SessionID, true, titleByUser)
 }
 func (h taskConversationHost) Start(ctx context.Context, p StartParams, start func(context.Context, StartParams) (proto.Session, error)) (proto.Session, error) {
 	return h.s.startUserWith(ctx, p, start)
 }
-func (h taskConversationHost) Tasks() []taskconversation.Task {
+func (h taskConversationHost) Tasks() []taskapp.ConversationTask {
 	h.s.todos.mu.RLock()
 	defer h.s.todos.mu.RUnlock()
-	tasks := make([]taskconversation.Task, 0)
+	tasks := make([]taskapp.ConversationTask, 0)
 	for _, task := range h.s.todos.todos {
 		tasks = append(tasks, taskConversationRead(*task))
 	}
@@ -2219,10 +2027,262 @@ func (h taskConversationHost) Root(ctx context.Context, session string) string {
 	return h.s.logicalSessionRoot(ctx, session)
 }
 func (s *Service) taskConversationOf(ctx context.Context, machine, session string) (Todo, bool, error) {
-	id, found, err := taskconversation.Of(ctx, taskConversationHost{s}, machine, session)
+	id, found, err := taskapp.ConversationOf(ctx, taskConversationHost{s}, machine, session)
 	task, _ := s.todoNow(id)
 	return task, found, err
 }
 func taskConversationBinding(task Todo) (SessionRef, bool) {
-	return taskconversation.Binding(taskConversationLinks(task))
+	return taskapp.ConversationBinding(task.ID, taskConversationLinks(task))
+}
+
+// availStartedBy: the manager itself started machine's assistant conversation session for source
+// (supervise_background.go, supervise_background_test.go).
+func (s *Service) availStartedBy(machine, session, source string, now time.Time) {
+	s.availability().AvailStartedBy(machine, session, source, now)
+}
+
+const (
+	// roundEvent and roundOther are the round the metrics record and the source of one nobody saw start
+	// (supervise_background_test.go).
+	roundEvent = availability.RoundEvent
+	roundOther = availability.RoundOther
+	// askByOwner is a card the owner answered (supervise_withdraw_needs_user_test.go).
+	askByOwner = availability.AskByOwner
+	// taskReviewedEvent is the review a conversation or a task leader's agent gave (tasks_test.go,
+	// schedule_todo_escalation_test.go).
+	taskReviewedEvent = availability.TaskReviewedEvent
+)
+
+func (s *Service) availability() *availability.Component {
+	if c := s.avail.c.Load(); c != nil {
+		return c
+	}
+	s.avail.c.CompareAndSwap(nil, assembly.NewAvailability(s, s, s, assembly.AvailabilityPorts{
+		AssistantConversation: s.assistantCwdConversation,
+		CloseRound:            s.availRoundEnds,
+		ConversationMachine:   s.directionMachineNow,
+		IsBackground:          s.isBackground,
+		IsLeader:              func(ctx context.Context, id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() },
+		IsMain:                s.isMain,
+		Models:                s.models,
+		OpenRound:             s.availRoundOpen,
+		OpenTasks:             s.availOpenTasks,
+		QueuedConversations:   s.availabilityQueued,
+		RenameRound:           s.availRoundRenamed,
+		StartRound:            s.availRoundStarts,
+		TaskAsks:              s.availAsks,
+		WorkEvent:             s.workEvent,
+		WorkEvents:            s.availWorkEvents,
+	}))
+	return s.avail.c.Load()
+}
+
+// availRound is one round of an assistant conversation: who started it (the round* constants and the message
+// sources) and when it started.
+type availRound struct {
+	source  string
+	started time.Time
+}
+
+// availBook is the root's side of the availability metrics in one Service field: the rounds the manager saw, in
+// memory (a restart loses the round under way), and the component that reads them. The component's own book stands
+// beside it and reaches the rounds through the four methods below, which take this book's lock on their own; a caller
+// of theirs holds no lock of it.
+type availBook struct {
+	mu     sync.Mutex
+	rounds map[[2]string]availRound // the rounds under way
+	ended  map[[2]string]availRound // each conversation's latest round that ended (availLastRound)
+	// c is the availability component, made on first use (availability()).
+	c atomic.Pointer[availability.Component]
+}
+
+// init makes the maps on first use; with b.mu held.
+func (b *availBook) init() {
+	if b.rounds == nil {
+		b.rounds, b.ended = map[[2]string]availRound{}, map[[2]string]availRound{}
+	}
+}
+
+// availRoundOpen is the round under way in machine's conversation session: who started it and when; false when none
+// is.
+func (s *Service) availRoundOpen(machine, session string) (source string, started time.Time, open bool) {
+	b := &s.avail
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	round, open := b.rounds[[2]string{machine, session}]
+	return round.source, round.started, open
+}
+
+// availRoundStarts notes a round from source starting in machine's conversation session at at, in place of any round
+// still in the book for it.
+func (s *Service) availRoundStarts(machine, session, source string, at time.Time) {
+	b := &s.avail
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.init()
+	b.rounds[[2]string{machine, session}] = availRound{source: source, started: at}
+}
+
+// availRoundRenamed makes the round of machine's new conversation session to's when it is from's (a round seen
+// starting before its source was known): the open one, else, with none open, the latest that ended (a first message
+// a usage limit refused at once can end before its start answers); false when there is none or it has another source.
+func (s *Service) availRoundRenamed(machine, session, from, to string) bool {
+	b := &s.avail
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.init()
+	k := [2]string{machine, session}
+	book := b.rounds
+	round, found := book[k]
+	if !found {
+		book = b.ended
+		round, found = book[k]
+	}
+	if !found || round.source != from {
+		return false
+	}
+	round.source = to
+	book[k] = round
+	return true
+}
+
+// availRoundEnds takes the round of machine's conversation session out of the book as it ends and keeps it as the
+// conversation's latest (availLastRound): who started it and when; false when none was under way.
+func (s *Service) availRoundEnds(machine, session string) (source string, started time.Time, ok bool) {
+	b := &s.avail
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	k := [2]string{machine, session}
+	round, ok := b.rounds[k]
+	if !ok {
+		return source, started, false
+	}
+	b.init()
+	delete(b.rounds, k)
+	b.ended[k] = round
+	return round.source, round.started, true
+}
+
+// availLastRound is machine's assistant conversation session's latest round that ended, as this manager saw it start
+// (its source: who started it); false when none ended since the manager started.
+func (s *Service) availLastRound(machine, session string) (availRound, bool) {
+	b := &s.avail
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	round, ok := b.ended[[2]string{machine, session}]
+	return round, ok
+}
+
+// acceptedAsk is one answered task card as the root reads it out: the availability read takes its own
+// availability.TaskAsk, which goes with the metrics (#24055).
+type acceptedAsk struct {
+	kind, who string
+	after     float64
+}
+
+// availabilityAsks are the answered task cards since since, for supervise_withdraw_needs_user_test.go, which reads
+// them by these names (#19908 owns that file).
+func (s *Service) availabilityAsks(ctx context.Context, since time.Time) []acceptedAsk {
+	var out []acceptedAsk
+	for _, a := range s.availAsks(ctx, since) {
+		out = append(out, acceptedAsk{kind: a.Kind, who: a.Who, after: a.After})
+	}
+	return out
+}
+
+// availAsks are the task cards (a supervised task's decision or conclusion, a deployed task's "Please verify") asked
+// since since and answered, as the acceptance book still has them: by the owner, the task's supervisor, or by default
+// at a reversible decision's deadline. A card whose task was closed or asked again is no longer in the book.
+func (s *Service) availAsks(ctx context.Context, since time.Time) []availability.TaskAsk {
+	b := &s.accept
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.loadAcceptLocked(ctx) {
+		return nil
+	}
+	var out []availability.TaskAsk
+	for _, a := range b.asks {
+		if a == nil || a.AskedAt.Before(since) || a.AcceptedAt.IsZero() {
+			continue
+		}
+		t := availability.TaskAsk{Kind: "verify", Who: availability.AskByOwner, After: max(a.AcceptedAt.Sub(a.AskedAt).Seconds(), 0)}
+		switch {
+		case decideAsk(a):
+			t.Kind = "decision"
+		case a.Conclusion:
+			t.Kind = "conclusion"
+		}
+		switch {
+		case a.ByDefault:
+			t.Who = availability.AskWhoDefault
+		case a.BySupervisor, a.ByAssistant:
+			t.Who = availability.AskWhoSupervisor
+		case a.Superseded:
+			// Its supervisor moved on or took it back (supersedeDecision): ended without the owner's answer, never theirs.
+			t.Who = availability.AskWhoDismissed
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// availabilityQueued are the conversations with system messages waiting now.
+func (s *Service) availabilityQueued(ctx context.Context, now time.Time) []availability.QueuedNow {
+	b := &s.relays
+	b.mu.Lock()
+	if !s.relayLocked(ctx) {
+		b.mu.Unlock()
+		return nil
+	}
+	var out []availability.QueuedNow
+	for id, q := range b.st.Queue {
+		if len(q) == 0 {
+			continue
+		}
+		oldest := now
+		for _, msg := range q {
+			at := msg.QueuedAt
+			if at.IsZero() {
+				at = msg.At
+			}
+			if !at.IsZero() && at.Before(oldest) {
+				oldest = at
+			}
+		}
+		out = append(out, availability.QueuedNow{Conversation: id, Depth: len(q), OldestSeconds: now.Sub(oldest).Seconds()})
+	}
+	b.mu.Unlock()
+	for i := range out {
+		out[i].Main = s.isMain(ctx, out[i].Conversation)
+	}
+	slices.SortFunc(out, func(a, b availability.QueuedNow) int {
+		return cmp.Or(cmp.Compare(b.OldestSeconds, a.OldestSeconds), cmp.Compare(a.Conversation, b.Conversation))
+	})
+	return out
+}
+
+// availWorkEvents are the work events since since, oldest first; false when the assistant runs without a database.
+func (s *Service) availWorkEvents(ctx context.Context, since time.Time) ([]db.WorkEvent, bool, error) {
+	st := s.workDB()
+	if st == nil {
+		return nil, false, nil
+	}
+	events, err := st.WorkEvents(ctx, since)
+	return events, true, err
+}
+
+// availOpenTasks is how many tasks are open now; -1 when the to-dos are not loaded.
+func (s *Service) availOpenTasks() int {
+	s.todos.mu.RLock()
+	defer s.todos.mu.RUnlock()
+	if !s.todos.loaded {
+		return -1
+	}
+	n := 0
+	for _, t := range s.todos.todos {
+		if t != nil && t.DoneAt == nil && !t.Cancelled() {
+			n++
+		}
+	}
+	return n
 }

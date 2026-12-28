@@ -1,11 +1,8 @@
 package federation
 
 import (
-	"context"
-	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -106,45 +103,40 @@ type principal struct {
 // Principal is the exported alias.
 type Principal = principal
 
-// mesh is a pure pointer view over the root Hub's meshState fields. Every
-// shared field is a pointer to the exact root field, so root and federation
-// read/write one and the same memory under the single mesh.mu boundary. There
-// are no value copies and no refresh step: reassigned map headers/channels/
-// scalars stay visible because the pointer targets the meshState field itself.
-type mesh struct {
-	Mu      *sync.Mutex
-	GroupMu *sync.Mutex
-
-	Running *bool
-	Ctx     *context.Context
-	Epoch   *int64
-
-	CommittedPeers *map[string]string
-	PeerReadRetry  *map[string]struct{}
-	LinkSerial     *uint64
-	Links          *map[string]*Link
-	Records        *map[string]*Record
-	SeenAt         *map[string]time.Time
-	Peers          *map[string]db.Peer
-	Dialers        *map[string]*Dialer
-	SeenWake       *chan struct{}
-	SeenPending    *map[string]db.Peer
-	Dirty          *bool
-	PendingLocal   *Group
-	DialErr        *map[string]DialState
-	Ping           *[2]time.Duration
-	Proxied        *map[*context.CancelFunc]struct{}
+// keptRecord is one persisted remote topology record with its last-seen time.
+type keptRecord struct {
+	Record *record   `json:"record"`
+	Seen   time.Time `json:"seen"`
 }
 
-// Mesh is the exported alias.
-type Mesh = mesh
+// KeptRecord is the exported alias used for mesh.records settings persistence.
+type KeptRecord = keptRecord
 
-// View is the read-only routing picture the peer core needs. Root adapts its
-// concrete *meshView to this interface so the private type never crosses.
-type View interface {
-	Reachable(id string) bool
-	Next(id string) string
+// routeHub is one hub row of the admin routing picture. RTT is the measured round trip in milliseconds, or -1
+// when no link's RTT is known; Self marks this hub and Reachable whether it can be reached now.
+type routeHub struct {
+	HubID     string
+	Name      string
+	Reachable bool
+	Hops      int
+	RTT       int
+	Next      string
+	Self      bool
 }
+
+// RouteHub is the exported alias TopologyView.RouteHubs returns.
+type RouteHub = routeHub
+
+// routeMachine is one local computer with its reported paths for the admin routing picture.
+type routeMachine struct {
+	ID    string
+	UID   string
+	Name  string
+	Paths []devicewire.PathInfo
+}
+
+// RouteMachine is the exported alias the root's machine adapter returns.
+type RouteMachine = routeMachine
 
 // endpointInfo is the scheme/URL projection of a hub endpoint.
 type endpointInfo struct {

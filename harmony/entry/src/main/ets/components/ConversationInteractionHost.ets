@@ -49,6 +49,11 @@ export struct ConversationHeldStatusRow {
   @Event onRetryHeld: (message: ChatMessage) => void = (_m: ChatMessage) => {};
   @Event onCancelHeld: (message: ChatMessage) => void = (_m: ChatMessage) => {};
 
+  private offersSendNow(): boolean {
+    return this.message.held?.waitsForWork() === true && !this.model.hasCompactionInFlight() &&
+      this.model.offersHeldAction(this.message, false) && (this.model.canStop() || this.model.stopPending());
+  }
+
   build() {
     Column({ space: Tokens.fine }) {
       if (this.model.heldBlockerFor(this.message)?.blocker === 'background_tasks') {
@@ -83,14 +88,14 @@ export struct ConversationHeldStatusRow {
           .id('chat.held.update.' + this.message.held!.id)
       }
       Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, alignContent: FlexAlign.Center }) {
-        if (this.model.offersHeldAction(this.message, true)) {
-          Button(tr('retry')).buttonStyle(ButtonStyleMode.TEXTUAL)
+        if (this.offersSendNow() || this.model.offersHeldAction(this.message, true)) {
+          Button(tr(this.offersSendNow() ? 'composer_queue_send_now' : 'retry')).buttonStyle(ButtonStyleMode.TEXTUAL)
             .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('buttonSecondary'))
             .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
             .constraintSize({ minHeight: Tokens.touch, minWidth: Tokens.touch })
-            .enabled(this.model.canActOnHeld(this.message, true))
-            .accessibilityText(tr('retry'))
+            .enabled(this.offersSendNow() ? this.model.canStop() && this.model.canActOnHeld(this.message, false) : this.model.canActOnHeld(this.message, true))
+            .accessibilityText(tr(this.offersSendNow() ? 'composer_queue_send_now' : 'retry'))
             .onClick(() => this.onRetryHeld(this.message))
             .id('chat.held.retry.' + this.message.held!.id)
         }
@@ -100,7 +105,7 @@ export struct ConversationHeldStatusRow {
             .minFontScale(Tokens.typeMinScale('buttonSecondary'))
             .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
             .constraintSize({ minHeight: Tokens.touch, minWidth: Tokens.touch })
-            .enabled(this.model.canActOnHeld(this.message, false))
+            .enabled(!this.model.stopPending() && this.model.canActOnHeld(this.message, false))
             .accessibilityText(tr('cancel'))
             .onClick(() => this.onCancelHeld(this.message))
             .id('chat.held.cancel.' + this.message.held!.id)
@@ -295,7 +300,7 @@ export struct ConversationItemsLoadErrorBanner {
             .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontWeight(FontWeight.Medium)
-            .fontColor(Colors.danger)
+            .fontColor(Colors.ink)
             .width('100%')
             .id('chat.items.error.headline')
           if (this.model.itemsPageErrorDetail) {
@@ -321,15 +326,17 @@ export struct ConversationItemsLoadErrorBanner {
         .alignItems(HorizontalAlign.Start)
 
         Button(tr(this.model.itemsRetrying ? 'items_retrying' : 'retry'), { type: ButtonType.Capsule })
-          .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
-          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .fontWeight(FontWeight.Medium)
-          .fontColor(Colors.danger)
+          .fontColor(Colors.ink)
           .backgroundColor(Colors.surface)
-          .constraintSize({ minHeight: Tokens.controlBar })
+          .constraintSize({ minHeight: 34 })
+          .responseRegion(ButtonStyles.barTouchRegion(34))
           .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.hairlineGlass, radius: Tokens.radiusCapsule })
           .enabled(!this.model.itemsRetrying && this.model.connected)
           .onClick(() => {
             Haptics.tap();

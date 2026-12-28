@@ -21,12 +21,14 @@ const hub = vi.hoisted(() => ({
   // what a space's + asked New agent for (#13523)
   opened: [] as unknown[],
   features: [] as string[],
+  // lib/outbox.ts empties every outbox when the credential changes (#32670)
+  outbox: {},
   fullDevice: false,
   // the computers the store knows: their names are the list's label, their online state is the store's (#13522)
   machines: [{ id: "mac", name: "MacBook", online: true }, { id: "pc", name: "Windows PC", online: true },
     { id: "nas", name: "NAS", online: false, last_seen: "2026-01-01T00:00:00Z" }, { id: "lab", name: "Lab", online: true }],
 }));
-vi.mock("../../lib/new-agent", () => ({ openNewAgent: (preset: unknown) => void hub.opened.push(preset) }));
+vi.mock("../../lib/new-agent-open", () => ({ openNewAgent: (preset: unknown) => void hub.opened.push(preset) }));
 vi.mock("../../lib/store", () => ({
   onHubEvent: (event: string, fn: () => void) => {
     const entry = { event, fn };

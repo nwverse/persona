@@ -5,8 +5,10 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"testing"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 )
 
 // The Codex process argv/environment classification core lives in
@@ -73,6 +75,15 @@ func scanCodexProcesses() []codexProcess {
 	return out
 }
 
+// WithCodexScanForTest controls completeness of an empty process table on one test node.
+func WithCodexScanForTest(complete func() bool) NodeOption {
+	return func(n *Node) {
+		if testing.Testing() {
+			n.codices.checked = func() ([]codexProcess, bool) { return nil, complete() }
+		}
+	}
+}
+
 // scanCodexProcessesChecked is scanCodexProcesses, and whether the processes could be listed and read: a resume
 // (codex_resume.go) must not take "could not tell" for "no Codex holds it". Windows reads its process table
 // (scanCodexProcessesOS).
@@ -84,7 +95,7 @@ func scanCodexProcessesChecked() ([]codexProcess, bool) {
 	ok := true
 	// The shared walk of this user's processes (userProcesses: /proc, or macOS's process table), which the Claude scan
 	// took moments ago in steady state (runCodex).
-	if procs, complete, listed := userProcessArgv(false); listed {
+	if procs, complete, listed := hostproc.UserProcessArgv(false); listed {
 		ok = complete
 		for _, pid := range slices.Sorted(maps.Keys(procs)) {
 			args := procs[pid]
@@ -92,7 +103,7 @@ func scanCodexProcessesChecked() ([]codexProcess, bool) {
 			if _, ok := codexProcessArgs(pid, args, ""); !ok {
 				continue
 			}
-			env, err := readProcEnviron(pid)
+			env, err := hostproc.ReadProcEnviron(pid)
 			if err != nil {
 				if !os.IsNotExist(err) { // exited since the walk is fine; unreadable is not
 					ok = false

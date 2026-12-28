@@ -359,7 +359,7 @@ enum PromptItems {
             let name = (rel as NSString).lastPathComponent
             let dir = (rel as NSString).deletingLastPathComponent
             return PromptSource(id: "file:" + path, name: name, detail: dir.isEmpty ? String(localized: "Used in this session") : dir,
-                                icon: .symbol(Theme.Icon.document), insert: "@\(rel) ")
+                                icon: .symbol(FileViewer.symbol(for: name)), insert: "@\(rel) ")
         }
     }
 
@@ -758,10 +758,10 @@ private struct PromptComposerPasteHost<Content: View>: View {
     var pasteText: (String) -> Void
     var pasteImage: ((UIImage) -> Void)?
     @ViewBuilder var content: (String) -> Content
-    @State private var board = PasteboardImages.shared
 
     private var offersPaste: Bool {
-        ComposerPastePlaceholder.activeOffer(focused: focused, offer: board.offer, supportsImage: pasteImage != nil) != nil
+        ComposerPastePlaceholder.activeOffer(focused: focused, offer: PasteboardImages.shared.offer,
+                                             supportsImage: pasteImage != nil) != nil
     }
 
     var body: some View {

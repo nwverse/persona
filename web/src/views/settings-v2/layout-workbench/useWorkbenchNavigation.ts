@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../../i18n";
+import { browserStorage } from "../../../lib/compatibility";
 import type { SettingsV2Route } from "../../../lib/settings/compat-routes";
 import { webUIPlacementScope, type UIPlacementFormFactor } from "../../../lib/ui-placements-projection";
 import { uIPlacementScope, type UIPlacementScope } from "../../../lib/ui-placements-wire";
@@ -8,6 +9,10 @@ import { COMPOSER_SAVED_PROMPTS_REGION } from "../../chat/composer-saved-prompt-
 import {
   getWorkbenchItem,
   getWorkbenchRegion,
+  isAdvancedRegion,
+  isAdvancedScene,
+  isAdvancedTarget,
+  WORKBENCH_REGIONS,
   type WorkbenchManagementLink,
   type WorkbenchScene,
 } from "../interface-layout-catalog";
@@ -53,7 +58,7 @@ export interface LocateTargetOptions {
   isHidden?: boolean;
 }
 
-type ToolbarMenu = "locate" | "previewHost" | "scope" | "copy" | "history" | "restore";
+type ToolbarMenu = "locate" | "scene" | "previewHost" | "scope" | "tools" | "copy" | "history" | "notices";
 
 function escapeAttrValue(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
@@ -86,6 +91,7 @@ export function computeScopeMismatch(
   previewViewport: UIPlacementFormFactor,
   activeRegionId: string,
   focusedItemId: string | null,
+  scene?: WorkbenchScene,
 ): ScopeMismatchInfo | null {
   const raw = editingScope as string;
   const sep = raw.indexOf(":");
@@ -97,20 +103,16 @@ export function computeScopeMismatch(
         ? "regular"
         : null;
 
-  if (activeRegionId === "core/navigation.mobile-tab-bar" && editingViewport === "regular") {
-    return { reason: "region", suggestedScope: scopeForPreview(previewHost, "compact") };
-  }
-  if (
-    (activeRegionId.startsWith("core/navigation.sidebar") || activeRegionId === "core/usage.popover") &&
-    editingViewport === "compact"
-  ) {
-    return { reason: "region", suggestedScope: scopeForPreview(previewHost, "regular") };
-  }
-  if (focusedItemId) {
-    const found = getWorkbenchItem(focusedItemId);
-    const restricted = found?.item.formFactors;
-    if (restricted?.length === 1 && editingViewport && restricted[0] !== editingViewport) {
-      return { reason: "region", suggestedScope: scopeForPreview(previewHost, restricted[0]!) };
+  if (scene !== "timeline") {
+    if (activeRegionId === "core/navigation.mobile-tab-bar" && editingViewport === "regular") {
+      return { reason: "region", suggestedScope: scopeForPreview(previewHost, "compact") };
+    }
+    if (focusedItemId) {
+      const found = getWorkbenchItem(focusedItemId);
+      const restricted = found?.item.formFactors;
+      if (restricted?.length === 1 && editingViewport && restricted[0] !== editingViewport) {
+        return { reason: "region", suggestedScope: scopeForPreview(previewHost, restricted[0]!) };
+      }
     }
   }
   if (editingViewport && editingViewport !== previewViewport) {
@@ -120,6 +122,32 @@ export function computeScopeMismatch(
     return { reason: "host", suggestedScope: scopeForPreview(previewHost, previewViewport) };
   }
   return null;
+}
+
+const ADVANCED_OPTIONS_KEY = "persona.ui-layout.advanced-options";
+const DEFAULT_REGION_ID = "core/conversation.header";
+
+/** Where the selection goes when its region is left out: one its scene still has. */
+function shownRegionNear(regionId: string): string {
+  const scene = getWorkbenchRegion(regionId)?.scene;
+  if (scene === "chat") return DEFAULT_REGION_ID;
+  return WORKBENCH_REGIONS.find((region) => region.scene === scene && !isAdvancedRegion(region))?.id ?? DEFAULT_REGION_ID;
+}
+
+function rememberedAdvancedOptions(): boolean {
+  try {
+    return browserStorage()?.getItem(ADVANCED_OPTIONS_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function rememberAdvancedOptions(on: boolean) {
+  try {
+    browserStorage()?.setItem(ADVANCED_OPTIONS_KEY, on ? "1" : "0");
+  } catch {
+    // Storage refused: the switch still works on this page and starts off next time.
+  }
 }
 
 function initialViewport(): UIPlacementFormFactor {
@@ -140,24 +168,26 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
   const [deckFilter, setDeckFilter] = useState<"all" | "hidden">("all");
   const [feedFilter, setFeedFilter] = useState<FeedFilter>("all");
   const [showHidden, setShowHidden] = useState(false);
+  const [advancedOptions, setAdvancedOptionsState] = useState(rememberedAdvancedOptions);
   const [historyAlignRight, setHistoryAlignRight] = useState(false);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
-  const [restoreAlignRight, setRestoreAlignRight] = useState(false);
   const [, setHistoryClockTick] = useState(0);
   const [openInfoRegionId, setOpenInfoRegionId] = useState<string | null>(null);
   // Single unified selection state (regionId + itemId + scope + surface) shared across canvas, Feed, Inspector & overlays (#28869 Phase 12-3).
   const [rawSelection, setRawSelection] = useState<WorkbenchSelection>(() =>
-    createWorkbenchSelection("core/conversation.header", webUIPlacementScope(initialViewport())),
+    createWorkbenchSelection(DEFAULT_REGION_ID, webUIPlacementScope(initialViewport())),
   );
   const [overlayAnchor, setOverlayAnchor] = useState<SelectionOverlayAnchor | null>(null);
 
   const workbenchRef = useRef<HTMLDivElement>(null);
   const locateRef = useRef<HTMLDivElement>(null);
+  const sceneRef = useRef<HTMLDivElement>(null);
   const previewHostRef = useRef<HTMLDivElement>(null);
   const scopeRef = useRef<HTMLDivElement>(null);
+  const toolsRef = useRef<HTMLDivElement>(null);
+  const noticesRef = useRef<HTMLDivElement>(null);
   const copyRef = useRef<HTMLDivElement>(null);
   const historyRef = useRef<HTMLDivElement>(null);
-  const restoreRef = useRef<HTMLDivElement>(null);
   const floatBarRef = useRef<HTMLDivElement>(null);
   const regionPopoverRef = useRef<HTMLDivElement>(null);
   const feedCardRefs = useRef<Map<string, HTMLElement | null>>(new Map());
@@ -200,10 +230,32 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
     setOverlayAnchor({ kind: "region", anchor: next.anchor });
   }, []);
 
+  /** What the workbench shows, remembered in this browser. It never touches the layout. */
+  const setAdvancedOptions = useCallback((on: boolean) => {
+    if (!on) {
+      locateCancelRef.current?.();
+      setOverlayAnchor(null);
+      setRawSelection((cur) =>
+        isAdvancedTarget(cur.regionId, cur.itemId)
+          ? selectWorkbenchRegion(cur, isAdvancedTarget(cur.regionId) ? shownRegionNear(cur.regionId) : cur.regionId)
+          : cur,
+      );
+      setScene((cur) => (isAdvancedScene(cur) ? "chat" : cur));
+    }
+    setAdvancedOptionsState(on);
+    rememberAdvancedOptions(on);
+  }, []);
+
+  // Whatever leads to an advanced control (search, a link, a list) also shows it, before the next paint.
+  const selectionNeedsAdvanced = !advancedOptions && isAdvancedTarget(activeRegionId, focusedItemId);
+  useLayoutEffect(() => {
+    if (selectionNeedsAdvanced) setAdvancedOptions(true);
+  }, [selectionNeedsAdvanced, setAdvancedOptions]);
+
   const scopeMode = useMemo(() => scopeModeOf(editingScope), [editingScope]);
   const scopeMismatch = useMemo(
-    () => computeScopeMismatch(editingScope, previewHost, previewViewport, activeRegionId, focusedItemId),
-    [activeRegionId, editingScope, focusedItemId, previewHost, previewViewport],
+    () => computeScopeMismatch(editingScope, previewHost, previewViewport, activeRegionId, focusedItemId, scene),
+    [activeRegionId, editingScope, focusedItemId, previewHost, previewViewport, scene],
   );
 
   const closeMenu = useCallback((name: ToolbarMenu) => {
@@ -213,17 +265,13 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
 
   const toggleMenu = useCallback((name: ToolbarMenu) => {
     setConfirmClearHistory(false);
-    if (name === "history" || name === "restore") {
+    if (name === "history") {
       setFloatBar(null);
       setRegionPopover(null);
       const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1280;
-      if (name === "history") {
-        const rect = historyRef.current?.getBoundingClientRect();
-        setHistoryAlignRight(Boolean(rect && rect.left + 372 > viewportWidth - 12));
-      } else {
-        const rect = restoreRef.current?.getBoundingClientRect();
-        setRestoreAlignRight(Boolean(rect && rect.left + 360 > viewportWidth - 12));
-      }
+      const anchorEl = toolsRef.current ?? historyRef.current;
+      const rect = anchorEl?.getBoundingClientRect();
+      setHistoryAlignRight(toolsRef.current ? true : Boolean(rect && rect.left + 372 > viewportWidth - 12));
     }
     setMenu((current) => (current === name ? null : name));
   }, []);
@@ -231,6 +279,20 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
   const selectEditingScope = useCallback(
     (scope: UIPlacementScope) => {
       setEditingScope(scope);
+      const raw = scope as string;
+      const sep = raw.indexOf(":");
+      if (sep >= 0) {
+        const host = raw.slice(0, sep);
+        const vp = raw.slice(sep + 1);
+        if ((PREVIEW_HOST_OPTIONS as readonly string[]).includes(host)) {
+          setPreviewHost(host as PreviewHost);
+        }
+        if (vp === "regular" || vp === "compact") {
+          setPreviewViewport(vp);
+        }
+      } else if (raw === "regular" || raw === "compact") {
+        setPreviewViewport(raw);
+      }
       closeMenu("scope");
     },
     [closeMenu],
@@ -258,7 +320,6 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
   }, []);
 
   useEffect(() => {
-    closeMenu("restore");
     setConfirmClearHistory(false);
     setPendingCopyTarget(null);
   }, [closeMenu, effectiveScope]);
@@ -326,11 +387,13 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
       const target = e.target as Node | null;
       const menuRefs = {
         locate: locateRef,
+        scene: sceneRef,
         previewHost: previewHostRef,
         scope: scopeRef,
-        copy: copyRef,
-        history: historyRef,
-        restore: restoreRef,
+        tools: toolsRef,
+        copy: toolsRef,
+        history: toolsRef,
+        notices: noticesRef,
       };
       const menuRef = menu && menuRefs[menu];
       if (menu && menuRef?.current && target && !menuRef.current.contains(target)) closeMenu(menu);
@@ -375,7 +438,7 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
   }, [fullscreen]);
 
   const syncCanvasToRegion = useCallback(
-    (regionId: string, opts?: { preserveItem?: boolean; surface?: WorkbenchSelectionSurface }) => {
+    (regionId: string, opts?: { preserveItem?: boolean; surface?: WorkbenchSelectionSurface; revealOnCanvas?: boolean }) => {
       const updateSelection = (targetRegionId: string) => {
         setRawSelection((cur) =>
           opts?.preserveItem && cur.regionId === targetRegionId
@@ -404,7 +467,7 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
       } else if (region.id === "core/navigation.sidebar-conversation-menu") {
         setScene("chat");
       } else if (region.id.startsWith("core/navigation.sidebar") || region.id === "core/usage.popover") {
-        setPreviewViewport("regular");
+        if (opts?.revealOnCanvas) setPreviewViewport("regular");
         setScene("chat");
       } else {
         setScene(region.scene);
@@ -439,7 +502,7 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
 
   const focusRegion = useCallback(
     (regionId: string, opts?: { scrollFeed?: boolean; scrollCanvas?: boolean }) => {
-      syncCanvasToRegion(regionId, { surface: opts?.scrollCanvas ? "feed" : "inspector" });
+      syncCanvasToRegion(regionId, { surface: opts?.scrollCanvas ? "feed" : "inspector", revealOnCanvas: true });
       setOverlayAnchor(null);
       if (!fullscreen && opts?.scrollCanvas) {
         requestAnimationFrame(() => {
@@ -523,7 +586,7 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
   const locateTarget = useCallback(
     ({ regionId, itemId, isHidden }: LocateTargetOptions) => {
       locateCancelRef.current?.();
-      syncCanvasToRegion(regionId);
+      syncCanvasToRegion(regionId, { revealOnCanvas: true });
       if (isHidden) setShowHidden(true);
       if (itemId) {
         const catalogHit = getWorkbenchItem(itemId);
@@ -647,6 +710,8 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
     setFeedFilter,
     showHidden,
     setShowHidden,
+    advancedOptions,
+    setAdvancedOptions,
     openInfoRegionId,
     setOpenInfoRegionId,
     selection,
@@ -671,21 +736,24 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
       toggleMenu,
       closeMenu,
       locateRef,
+      sceneRef,
       previewHostRef,
       scopeRef,
+      toolsRef,
+      noticesRef,
+      noticesOpen: menu === "notices",
       copyRef,
       historyRef,
-      restoreRef,
       locateOpen: menu === "locate",
+      sceneMenuOpen: menu === "scene",
       previewHostOpen: menu === "previewHost",
       scopeMenuOpen: menu === "scope",
+      toolsMenuOpen: menu === "tools",
       copyMenuOpen: menu === "copy",
       historyOpen,
       historyAlignRight,
       confirmClearHistory,
       setConfirmClearHistory,
-      restoreOpen: menu === "restore",
-      restoreAlignRight,
     },
   };
 }

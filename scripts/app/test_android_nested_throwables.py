@@ -1,5 +1,6 @@
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -118,6 +119,7 @@ class RuleTest(unittest.TestCase):
 
     def test_reads_keep_and_keepnames_rules_from_the_app_and_consumer_files(self):
         root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         (root / 'android/app').mkdir(parents=True)
         (root / RULES).write_text('# -keepnames class commented.Out\n-keepnames class a.B\n'
                                   '-keepnames class * extends java.lang.Throwable\n'
@@ -137,6 +139,7 @@ class RuleTest(unittest.TestCase):
 
     def test_allowobfuscation_does_not_count_as_keeping_names(self):
         root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         (root / 'android/app').mkdir(parents=True)
         (root / RULES).write_text(
             '-keep,allowobfuscation class a.Doc { *; }\n'
@@ -162,6 +165,7 @@ class RuleTest(unittest.TestCase):
 class MainTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         (self.root / READER).parent.mkdir(parents=True)
         (self.root / READER).write_text('package demo.files\ninternal object DocumentText {\n'
                                         '    private class CompareTooBigException : SAXException()\n}\n')

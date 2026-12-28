@@ -52,7 +52,26 @@ struct ChatLines {
                 guard stripped != text else { return lines }
                 var out = lines
                 if stripped.isEmpty, item.fullSize == nil {
-                    out.remove(at: index)
+                    let removed = out.remove(at: index)
+                    for i in out.indices where out[i].pageOwnerID == item.id {
+                        out[i].pageOwnerID = nil
+                    }
+                    #if os(iOS)
+                    if let receipt = removed.questionRead {
+                        let remaining = out.indices.filter { out[$0].questionRead == receipt && out[$0].questionReadPart != nil }
+                        if remaining.isEmpty {
+                            for i in out.indices where out[i].questionRead == receipt {
+                                out[i].questionRead = nil
+                                out[i].questionReadSpan = nil
+                            }
+                        } else {
+                            let span: ChatQuestionReadSpan? = remaining.count > 1
+                                ? ChatQuestionReadSpan(firstID: out[remaining[0]].id, lastID: out[remaining[remaining.count - 1]].id)
+                                : nil
+                            for i in remaining { out[i].questionReadSpan = span }
+                        }
+                    }
+                    #endif
                 } else {
                     var shown = item
                     shown.text = stripped
@@ -162,7 +181,10 @@ struct ChatLines {
         // Agent chats and leader conversations keep their existing renderer; only Main needs a second projection and
         // the receipt index used to find it. Do not scan another whole transcript for every other chat.
         guard main else {
-            let grouped = Self.groupBackgroundActivity(placed, enabled: foldBackground, open: openSupervision, openAll: openAllSupervision)
+            let grouped = Self.groupBackgroundActivity(placed, enabled: foldBackground || timelinePolicy != nil,
+                                                       open: openSupervision, openAll: openAllSupervision,
+                                                       timelinePolicy: timelinePolicy,
+                                                       timelineEntries: timelineEntries)
             return Projection(timeline: showTimeline ? unfold(grouped, streaming: streaming) : [], activity: [], intervals: [])
         }
         let all = blocks.flatMap(Self.transcriptItems)
@@ -179,18 +201,22 @@ struct ChatLines {
                 continue
             }
             let quietRelay = foldRoutineRelayReplies && source?.kind == "conversation"
-            guard Supervision.completedSilent(trace.flatMap(Self.lineItems), results: results, live: running, showReply: { item in
+            // Reaction lines were admitted only after validating the complete raw round below.
+            guard source?.kind == "reaction" || Supervision.completedSilent(trace.flatMap(Self.lineItems), results: results, live: running, showReply: { item in
                 !quietRelay || item.id == attentionReply || APIErrorInfo.parse(item.text) != nil
             }, needsAttention: { item in
                 item.id == attentionReply || APIErrorInfo.parse(item.text) != nil
-            }) else {
+            }, keepsFormalReply: !detachBackground) else {
                 timeline.append(line)
                 continue
             }
             activity.append(line)
             if let interval = Self.activityInterval(trace: trace, all: all) { intervals.append(interval) }
         }
-        let timelineGrouped = Self.groupBackgroundActivity(timeline, enabled: foldBackground, open: openSupervision, openAll: openAllSupervision)
+        let timelineGrouped = Self.groupBackgroundActivity(timeline, enabled: foldBackground || timelinePolicy != nil,
+                                                           open: openSupervision, openAll: openAllSupervision,
+                                                           timelinePolicy: timelinePolicy,
+                                                           timelineEntries: timelineEntries)
         let activityGrouped = Self.groupBackgroundActivity(activity, enabled: foldBackground, open: openSupervision, openAll: openAllSupervision)
         return Projection(timeline: showTimeline ? unfold(timelineGrouped, streaming: streaming) : [],
                           activity: showActivity ? unfold(activityGrouped) : [], intervals: intervals)
@@ -221,6 +247,9 @@ struct ChatLines {
     var main = false
     /// The main conversation explicitly opted into folding routine relay replies.
     var foldRoutineRelayReplies = false
+    /// Main chat with background activity moved to Notifications (`main_background_to_notifications`): the hub keeps
+    /// its own fold rule there, so formal replies of background rounds stay folded.
+    var detachBackground = false
     var latestReplyNeedsAttention = false
     var openSupervision: Set<String> = []
     var openAllSupervision = false
@@ -231,6 +260,10 @@ struct ChatLines {
     var activePending: BackgroundFoldPending? = nil
     /// Session-memory expansion state of server background folds, keyed by `fold.id`.
     var backgroundFoldStates: [String: BackgroundFoldLoadState] = [:]
+    /// Active read-only timeline fold policy when contract §2.3 gates pass; nil preserves legacy background folding.
+    var timelinePolicy: UIPlacementTimelinePolicy? = nil
+    /// Authoritative server `timeline_entries` display metadata for the loaded conversation window.
+    var timelineEntries: [TimelineEntryMeta] = []
 
     /// Whether a chat folds background rounds: an assistant chat that is the main conversation or one of the hub's
     /// leader conversations, with the switch on.
@@ -249,10 +282,6 @@ struct ChatLines {
             session.work?.phase == "blocked"
     }
 
-    /// The sources whose rounds are background rounds: a supervising conversation's message, a follow-up, a scheduled
-    /// run, a scheduled task, an extension report or an automated notice (including an inbox auto-forward).
-    static let backgroundKinds: Set<String> = ["supervision", "conversation", "followup", "patrol", "scheduled_task", "extension", "notice"]
-
     /// The input's source when it starts a background round. A `followup` is one only as a scheduled follow-up (the hub
     /// titles those): Persona continuing the user's own work after a usage limit reset (`limit_continue`) or waking the
     /// chat for what it waits on (`wake`) carries the same source, and folding it would hide the answer to the user.
@@ -261,7 +290,7 @@ struct ChatLines {
         let injected = Injected.of(item)
         if injected?.kind == "task_notice", injected?.state != "done" { return nil }
         if let source = MessageSource.of(item) {
-            guard !source.ownerVisible, backgroundKinds.contains(source.kind) else { return nil }
+            guard !source.ownerVisible, MessageSource.automatedKinds.contains(source.kind) else { return nil }
             if source.kind == "followup" {
                 let state = injected?.state
                 if state == "limit_continue" || state == "limit_fallback" || state == "wake" { return nil }
@@ -284,6 +313,7 @@ struct ChatLines {
 
     /// A scheduled task's or a follow-up's input: its prompt is never shown while background rounds fold, only its line.
     static func hidesPrompt(_ item: Item) -> Bool {
+        if MessageSource.of(item)?.kind == "reaction" { return true }
         guard let kind = backgroundSource(item)?.kind else { return false }
         return kind == "followup" || kind == "patrol"
     }
@@ -333,22 +363,48 @@ struct ChatLines {
             let needsAttention: (Item) -> Bool = { item in
                 item.id == attentionReply || APIErrorInfo.parse(item.text) != nil
             }
+            let keepsFormalReply = !(main && detachBackground)
             let supervisionVisible = Supervision.visible(evidence, results: results, live: running, showReply: showsReply,
-                                                         needsAttention: needsAttention, replyFallback: !(main && source == nil))
-            let policy = foldBackground
+                                                         needsAttention: needsAttention, replyFallback: !(main && source == nil),
+                                                         keepsFormalReply: keepsFormalReply)
+            let policy = (foldBackground || timelinePolicy != nil)
                 ? BackgroundFoldPolicy.evaluate(evidence, results: results, source: source, pending: activePending)
                 : BackgroundFoldPolicy.Evaluation(failVisible: false, forceFold: false, category: nil)
             let attentionHere = lastAnswerID != nil && evidence.contains { $0.id == lastAnswerID }
             let visible: Bool
-            if foldBackground {
+            var resolvedCategory: BackgroundFoldCategory? = source?.kind == "reaction" ? .notice : policy.category
+            var resolvedTimelineClass: TimelineEntryClass?
+            if source?.kind == "reaction" {
+                visible = running || attentionHere || !SilentReaction.completed(evidence, results: results, pending: activePending)
+            } else if let timelinePolicy {
+                if running || policy.failVisible || attentionHere
+                    || (keepsFormalReply && Supervision.hasVisibleFormalReply(evidence, results: results)) {
+                    // Running/incomplete turns, active pending cards, failures, owner content and formal replies
+                    // always remain independently visible outside any background group.
+                    visible = true
+                } else if let meta = Self.matchingTimelineMeta(for: evidence, in: timelineEntries) {
+                    switch timelinePolicy.assess(meta) {
+                    case .inside(let classId):
+                        visible = false
+                        resolvedTimelineClass = classId
+                        resolvedCategory = BackgroundFoldCategory(timelineClass: classId) ?? policy.category ?? .supervision
+                    case .outside:
+                        visible = true
+                    }
+                } else {
+                    // Fail closed when no authoritative timeline_entries metadata certifies this round (e.g., partial
+                    // fragments or disk-cached pages without metadata): keep the round independently visible.
+                    visible = true
+                }
+            } else if foldBackground {
                 if running || policy.failVisible || attentionHere {
                     // Running live tail, active cards, owner signals and terminal errors stay expanded (fail-visible).
                     visible = true
                 } else {
-                    // Plan A (#36137): every non-user round without an active owner demand folds, including a
-                    // substantive final reply, settled acceptance or dispatch summary; unknown provenance (nil)
-                    // fails closed and stays visible rather than hiding an unclassified round.
+                    // A formal reply is for the owner whoever started the round, so its end never takes it away
+                    // (#38608). Rounds without one fold (#36137); unknown provenance (nil) stays visible.
                     visible = policy.category == nil
+                        || keepsFormalReply && Supervision.hasVisibleFormalReply(evidence, results: results)
                 }
             } else {
                 visible = supervisionVisible
@@ -356,8 +412,10 @@ struct ChatLines {
             if visible {
                 out += trace
             } else {
-                var line = ChatLine.supervision(id: "sv-" + first.id, lines: trace, live: running, source: source)
-                line.backgroundCategory = policy.category ?? .supervision
+                let foldedTrace = timelinePolicy != nil ? trace.map(Self.hidingPrompt) : trace
+                var line = ChatLine.supervision(id: "sv-" + first.id, lines: foldedTrace, live: running, source: source)
+                line.backgroundCategory = resolvedCategory ?? .supervision
+                line.timelineClass = resolvedTimelineClass
                 if !running { line.backgroundSummary = Self.backgroundSummary(evidence, results: results, source: source) }
                 if collaborationRoles, source == nil, let input = trace.lazy.compactMap(\.supervisionActivity).first {
                     let stopped = evidence.last(where: { $0.role == "assistant" || isTurnInterrupt($0) }).map {
@@ -375,7 +433,7 @@ struct ChatLines {
         for (index, block) in blocks.enumerated() {
             let items = Self.transcriptItems(block)
             var lines = flatLines([block], live: liveID, streaming: streaming, following: blocks.dropFirst(index + 1).first)
-            if foldBackground { lines = lines.map(Self.hidingPrompt) }
+            if foldBackground && timelinePolicy == nil { lines = lines.map(Self.hidingPrompt) }
             if case .row(let row) = block, case .backgroundFold = row {
                 flush()
                 out += lines
@@ -385,17 +443,28 @@ struct ChatLines {
             if case .turn(let turn) = block { isLive = turn.id == liveID }
             if case .turn(let turn) = block, turn.ordered.contains(where: \.isUserInput) {
                 flush()
-                if items.contains(where: {
-                    Injected.of($0)?.isSupervision == true || (collaborationRoles && MessageSource.of($0)?.isCollaborationRole == true)
+                if let wake = items.first(where: { MessageSource.of($0)?.kind == "reaction" }) {
+                    // Inputs absorbed by the owner's unanswered turn stay in that turn, including its final reply.
+                    if items.first?.id != wake.id || turn.continued.contains(wake.id) || wake.queued == true {
+                        out += lines
+                        continue
+                    }
+                    source = MessageSource.of(wake)
+                    round = []
+                    lines = lines.map(Self.hidingPrompt)
+                } else if items.contains(where: {
+                    !turn.continued.contains($0.id) &&
+                        (Injected.of($0)?.isSupervision == true || (collaborationRoles && MessageSource.of($0)?.isCollaborationRole == true))
                 }) {
                     round = []
-                } else if foldBackground {
+                } else if foldBackground || timelinePolicy != nil {
                     // A turn can hold several inputs (a message queued while it ran joins it): each input decides
                     // where its own lines go, so a queued message of the user's never joins a background round.
                     for line in lines {
                         if let input = Self.inputStart(line) {
                             if source != nil, input.entry != entry { flush() }
-                            if round == nil, let item = input.item, let s = Self.backgroundSource(item) {
+                            if round == nil, let item = input.item, !turn.continued.contains(item.id),
+                               let s = Self.backgroundSource(item) {
                                 round = []
                                 source = s
                                 entry = item.entry
@@ -464,7 +533,8 @@ struct ChatLines {
                 if let summary = prose(candidate), summary != source?.name { return summary }
             }
         }
-        return prose(Supervision.backgroundReply(items)?.text)
+        let reply = Supervision.backgroundReply(items).map { $0.companionAnswerText(in: items) ?? $0 }
+        return prose(reply?.answerSummaryText)
     }
 
     /// Where a line starts an input: its transcript entry, and the input itself when the line is its text. A message's
@@ -547,17 +617,7 @@ struct ChatLines {
         }
     }
 
-    static func transcriptItems(_ row: ChatRow) -> [Item] {
-        switch row {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i), .backgroundFold(let i): return [i]
-        case .tools(let steps): return steps.flatMap { step in
-            switch step {
-            case .call(let call): return [call.use] + [call.result].compactMap { $0 }
-            case .thought(let i), .folded(let i), .planResult(let i): return [i]
-            }
-        }
-        }
-    }
+    static func transcriptItems(_ row: ChatRow) -> [Item] { row.items }
 
     private func flatLines(_ blocks: [ChatBlock], live liveID: String?, streaming: Bool = false,
                            following: ChatBlock? = nil) -> [ChatLine] {
@@ -620,8 +680,25 @@ struct ChatLines {
                     let needsAttention = latestReplyNeedsAttention && k == segments.count - 1
                         && blockIndex == blocks.count - 1 && following == nil
                     let holdsNarration = minimalReplies && live && !needsAttention
-                    let last = live && (streaming || holdsNarration) ? nil
-                        : seg.rows.lastIndex { if case .assistant = $0 { true } else { false } }
+                    let lastAnswer = live && (streaming || holdsNarration) ? nil : seg.rows.lastIndex(where: \.isAnswer)
+                    // Prefer the text row immediately preceding any trailing pages as `last` (so words+page keeps words
+                    // as `tail`, while a page-only answer leaves `last == nil` and uses `finalAnswerRows`, #41874).
+                    let last: Int?
+                    if let answerIndex = lastAnswer {
+                        if case .assistant = seg.rows[answerIndex] {
+                            last = answerIndex
+                        } else {
+                            var cursor = answerIndex
+                            while cursor > 0, case .page = seg.rows[cursor - 1] { cursor -= 1 }
+                            if cursor > 0, case .assistant = seg.rows[cursor - 1] {
+                                last = cursor - 1
+                            } else {
+                                last = nil
+                            }
+                        }
+                    } else {
+                        last = nil
+                    }
                     var tail = last
                     // An interrupted minimal reply keeps its narration in the trace too.
                     if let index = last, (minimalReplies && !needsAttention) || isOpen("w-" + anchor, live: live) {
@@ -632,19 +709,46 @@ struct ChatLines {
                             tail = nil
                         }
                     }
+                    // The contiguous answer rows at the end of the segment (final text + trailing pages, or trailing
+                    // page-only answer). Earlier pages before tool work stay outside this range.
+                    let finalAnswerRows: ClosedRange<Int>?
+                    if let answerIndex = lastAnswer {
+                        if let tail {
+                            var start = tail
+                            if case .assistant(let tailItem) = seg.rows[tail] {
+                                while start > 0, case .page(let p) = seg.rows[start - 1],
+                                      p.role == tailItem.role, p.seq == tailItem.seq {
+                                    start -= 1
+                                }
+                            }
+                            finalAnswerRows = start...answerIndex
+                        } else if last == nil {
+                            var start = answerIndex
+                            while start > 0, case .page = seg.rows[start - 1] { start -= 1 }
+                            finalAnswerRows = start...answerIndex
+                        } else {
+                            finalAnswerRows = nil
+                        }
+                    } else {
+                        finalAnswerRows = nil
+                    }
                     // Only an idle compaction with no later work belongs after the answer. A running turn's
                     // latest narration is not its final answer, and tools can follow it before compaction.
-                    let idleCompaction = !live && last.map { index in
+                    let idleCompaction = !live && lastAnswer.map { index in
                         seg.rows.dropFirst(index + 1).allSatisfy { row in
                             if case .notice(let item) = row { return item.compact != nil }
                             return false
                         }
                     } == true
                     let after = Set(seg.rows.indices.filter { n in
-                        guard idleCompaction, let l = last, n > l, case .notice(let i) = seg.rows[n] else { return false }
+                        guard idleCompaction, let l = lastAnswer, n > l, case .notice(let i) = seg.rows[n] else { return false }
                         return i.compact != nil
                     })
                     let work = seg.rows.enumerated().filter { $0.offset != tail && !after.contains($0.offset) }.map(\.element)
+                    // An HTML page a reply shows is part of the answer, never folded into the work (super rule 2): one shown
+                    // on the way stands before the last words, one of the last words after them, as on Android.
+                    let pages = seg.rows.indices.filter { if case .page = seg.rows[$0] { true } else { false } }
+                    let words = last ?? seg.rows.endIndex
                     let allItems = Self.workItems(work)
                     let activity = activityLines(allItems)
                     let items = activity.work
@@ -662,8 +766,9 @@ struct ChatLines {
                         let line = ChatLine.work(id: "w-" + anchor, items: items, live: live,
                                                  start: seg.user?.firstTS ?? (k == 0 ? wokeAt : nil) ?? seg.rows.first?.firstTS ?? t.startedAt,
                                                  end: Self.workEnd(ending) ?? seg.rows.last?.lastTS)
-                        if minimalReplies, !live, !needsAttention,
-                           let tail, APIErrorInfo.parse(seg.rows[tail].errorCandidate?.text) == nil {
+                        let hasFinalAnswer = tail != nil || (finalAnswerRows != nil && idleCompaction)
+                        if minimalReplies, !live, !needsAttention, hasFinalAnswer,
+                           APIErrorInfo.parse(tail.flatMap { seg.rows[$0].errorCandidate?.text }) == nil {
                             workBelowReply = line
                         } else {
                             out.insert(line, at: workIndex)
@@ -673,25 +778,61 @@ struct ChatLines {
                     // stays as items arrive so the row updates in place while the turn runs.
                     out += Self.viewed("vi-" + anchor, allItems)
                     out += Self.toolViews("tv-" + anchor, allItems)
-                    if let tail {
-                        out.append(.row(seg.rows[tail]))
+                    let tailItem = tail.flatMap { seg.rows[$0].answerItem }
+                    #if os(iOS)
+                    var answerLineIndices: [Int] = []
+                    #endif
+                    func appendPage(at rowIndex: Int) {
+                        var line = ChatLine.row(seg.rows[rowIndex])
+                        if let tailItem, case .page(let page) = seg.rows[rowIndex],
+                           page.role == tailItem.role, page.seq == tailItem.seq {
+                            line.pageOwnerID = tailItem.id
+                        }
+                        let outIndex = out.count
+                        out.append(line)
                         #if os(iOS)
-                        if idleCompaction, case .assistant(let answer) = seg.rows[tail],
-                           let input = seg.user?.userInput ?? photos.first,
-                           let receipt = ChatQuestionReadTarget(inputID: input.id, answeredAt: answer.ts) {
-                            out[inputLine].questionRead = receipt
-                            out[out.count - 1].questionRead = receipt
+                        if let finalAnswerRows, finalAnswerRows.contains(rowIndex) {
+                            answerLineIndices.append(outIndex)
                         }
                         #endif
-                        if includeTurnChanges, processLayout?.shows(.turnChanges) != false, !live, idleCompaction,
-                           seg.user != nil || seg.rows.first?.userInput != nil,
-                           !(k == segments.count - 1 && !t.trailing.isEmpty),
-                           case .assistant(let answer) = seg.rows[tail],
-                           APIErrorInfo.parse(answer.text) == nil,
-                           let changes = TurnChanges.of(items, cwd: turnChangesCwd) {
-                            let id = "tc-" + (seg.user?.id ?? seg.rows.first?.userInput?.id ?? answer.id)
-                            out.append(.turnChanges(id: id, changes: changes))
+                    }
+                    for rowIndex in pages where rowIndex < words { appendPage(at: rowIndex) }
+                    if let tail {
+                        let outIndex = out.count
+                        out.append(.row(seg.rows[tail]))
+                        #if os(iOS)
+                        if let finalAnswerRows, finalAnswerRows.contains(tail) {
+                            answerLineIndices.append(outIndex)
                         }
+                        #endif
+                    }
+                    for rowIndex in pages where rowIndex > words { appendPage(at: rowIndex) }
+                    #if os(iOS)
+                    if idleCompaction, let finalAnswerRows, !answerLineIndices.isEmpty,
+                       let input = seg.user?.userInput ?? photos.first {
+                        let answeredAt = seg.rows[finalAnswerRows].reversed().compactMap { $0.answerItem?.ts }.first
+                        if let receipt = ChatQuestionReadTarget(inputID: input.id, answeredAt: answeredAt) {
+                            out[inputLine].questionRead = receipt
+                            let span: ChatQuestionReadSpan? = answerLineIndices.count > 1
+                                ? ChatQuestionReadSpan(firstID: out[answerLineIndices[0]].id,
+                                                       lastID: out[answerLineIndices[answerLineIndices.count - 1]].id)
+                                : nil
+                            for outIndex in answerLineIndices {
+                                out[outIndex].questionRead = receipt
+                                out[outIndex].questionReadSpan = span
+                            }
+                        }
+                    }
+                    #endif
+                    if let finalAnswer = tail ?? (idleCompaction ? lastAnswer : nil),
+                       includeTurnChanges, processLayout?.shows(.turnChanges) != false, !live, idleCompaction,
+                       seg.user != nil || seg.rows.first?.userInput != nil,
+                       !(k == segments.count - 1 && !t.trailing.isEmpty),
+                       let answer = seg.rows[finalAnswer].answerItem,
+                       APIErrorInfo.parse(tail.flatMap { seg.rows[$0].errorCandidate?.text }) == nil,
+                       let changes = TurnChanges.of(items, cwd: turnChangesCwd) {
+                        let id = "tc-" + (seg.user?.id ?? seg.rows.first?.userInput?.id ?? answer.id)
+                        out.append(.turnChanges(id: id, changes: changes))
                     }
                     if let workBelowReply { out.append(workBelowReply) }
                     if processLayout != nil {
@@ -774,8 +915,18 @@ struct ChatLines {
         out.reserveCapacity(lines.count)
         #if os(iOS)
         var receiptInput: Int?
+        var clearedReceipts: Set<ChatQuestionReadTarget> = []
         #endif
-        for line in lines {
+        for original in lines {
+            #if os(iOS)
+            var line = original
+            if let receipt = line.questionRead, clearedReceipts.contains(receipt) {
+                line.questionRead = nil
+                line.questionReadSpan = nil
+            }
+            #else
+            let line = original
+            #endif
             guard case .row(let r) = line.content, let item = r.errorCandidate, let info = APIErrorInfo.parse(item.text) else {
                 #if os(iOS)
                 if line.questionRead != nil, line.questionReadPart == nil { receiptInput = out.count }
@@ -785,9 +936,11 @@ struct ChatLines {
             }
             #if os(iOS)
             // A model error replaces the answer. Its input is no longer an eligible jump target.
-            if let receipt = line.questionRead, let receiptInput, out.indices.contains(receiptInput),
-               out[receiptInput].questionRead == receipt {
-                out[receiptInput].questionRead = nil
+            if let receipt = line.questionRead {
+                clearedReceipts.insert(receipt)
+                if let receiptInput, out.indices.contains(receiptInput), out[receiptInput].questionRead == receipt {
+                    out[receiptInput].questionRead = nil
+                }
             }
             #endif
             if let last = out.lastIndex(where: { if case .apiError = $0.content { true } else { false } }),
@@ -838,12 +991,12 @@ struct ChatLines {
             if case .row(.thinking) = line.content, processLayout?.shows(.thinking) == false { continue }
             if case .supervision(let id, let trace, _, let source) = line.content {
                 out.append(line)
-                if openSupervision.contains(id) != openAllSupervision {
+                if openSupervision.contains(id) != defaultSupervisionOpen {
                     out += expandedRound(trace, source: source, activity: line.supervisionActivity, streaming: streaming)
                 }
             } else if case .backgroundGroup(let id, let members, _, _) = line.content {
                 out.append(line)
-                if openSupervision.contains(id) != openAllSupervision {
+                if openSupervision.contains(id) != defaultSupervisionOpen {
                     for member in members {
                         switch member {
                         case .round(let round):
@@ -865,7 +1018,7 @@ struct ChatLines {
                 }
             } else if case .backgroundFold(let item) = line.content {
                 out.append(line)
-                if openSupervision.contains(line.id) != openAllSupervision {
+                if openSupervision.contains(line.id) != defaultSupervisionOpen {
                     out += backgroundFoldChildren(item, streaming: streaming)
                 }
             } else {
@@ -903,6 +1056,8 @@ struct ChatLines {
                 var builder = self
                 builder.foldSupervision = false
                 builder.foldBackground = false
+                builder.timelinePolicy = nil
+                builder.timelineEntries = []
                 builder.main = false
                 builder.childPlaces = []
                 builder.childSessions = [:]
@@ -935,14 +1090,118 @@ struct ChatLines {
         }
     }
 
+    private var defaultSupervisionOpen: Bool {
+        openAllSupervision || timelinePolicy?.initialDisclosure == .expanded
+    }
+
+    /// Finds the authoritative transcript `TimelineEntryMeta` overlapping a candidate round's sequence span.
+    private static func matchingTimelineMeta(for evidence: [Item],
+                                             in entries: [TimelineEntryMeta]) -> TimelineEntryMeta? {
+        guard !entries.isEmpty, let minSeq = evidence.map(\.seq).min(),
+              let maxSeq = evidence.map({ max($0.seq, $0.fold?.throughSeq ?? $0.seq) }).max() else { return nil }
+        let low = Int64(minSeq)
+        let high = Int64(maxSeq)
+        // Prefer any locked_outside/protected/unknown record overlapping the span so fail-visible always wins.
+        var matchedMovable: TimelineEntryMeta?
+        for entry in entries where entry.anchor.sourceKind == .transcript {
+            let start = entry.anchor.seq ?? entry.anchor.throughSeq
+            let end = entry.anchor.throughSeq ?? entry.anchor.seq
+            guard let start, let end, start <= high && end >= low else { continue }
+            if entry.eligibility != .movable || entry.lockReason != nil
+                || entry.classId == .protected || entry.classId == .unknownValue {
+                return entry
+            }
+            if matchedMovable == nil { matchedMovable = entry }
+        }
+        return matchedMovable
+    }
+
+    /// Finds the authoritative feed `TimelineEntryMeta` matching `item.id`. Fails closed on locked/protected/unknown.
+    private static func matchingFeedTimelineMeta(for item: FeedItem,
+                                                 in entries: [TimelineEntryMeta]) -> TimelineEntryMeta? {
+        guard !entries.isEmpty else { return nil }
+        var matchedMovable: TimelineEntryMeta?
+        for entry in entries where entry.anchor.sourceKind == .feed && entry.anchor.itemId?.rawValue == item.id {
+            if entry.eligibility != .movable || entry.lockReason != nil
+                || entry.classId == .protected || entry.classId == .unknownValue {
+                return entry
+            }
+            if matchedMovable == nil { matchedMovable = entry }
+        }
+        return matchedMovable
+    }
+
     /// Coalesces consecutive non-user background activity between real user exchanges (and at the end) into one compact
     /// summary row with total count and category breakdown. Server background folds always group; client background
     /// rounds and automated inbox/routed feed receipts group when default background folding is on. Expanded group
     /// children (`inFoldedRound`) are carried along untouched.
     static func groupBackgroundActivity(_ lines: [ChatLine], enabled: Bool, open: Set<String> = [],
-                                        openAll: Bool = false) -> [ChatLine] {
+                                        openAll: Bool = false,
+                                        timelinePolicy: UIPlacementTimelinePolicy? = nil,
+                                        timelineEntries: [TimelineEntryMeta] = []) -> [ChatLine] {
+        let defaultOpen = openAll || timelinePolicy?.initialDisclosure == .expanded
         func isAutomatedFeed(_ item: FeedItem) -> Bool {
             item.sentByPersona && !item.relayedAnswer
+        }
+        func feedCategory(_ item: FeedItem) -> BackgroundFoldCategory {
+            item.inboxForwardStatus != nil || (item.text ?? "").hasPrefix("Inbox auto-forward (")
+                ? .autoForward : .autoRouted
+        }
+        func lineTimelineClass(_ line: ChatLine) -> TimelineEntryClass? {
+            switch line.content {
+            case .supervision:
+                return line.timelineClass ?? line.backgroundCategory?.timelineClass
+            case .backgroundFold(let item):
+                if let policy = timelinePolicy,
+                   let meta = matchingTimelineMeta(for: [item], in: timelineEntries) {
+                    return policy.assess(meta).classId
+                }
+                let categories = (item.fold?.categories ?? []).filter { $0.count > 0 }
+                if categories.count == 1, let only = categories.first {
+                    return BackgroundFoldCategory(kind: only.kind).timelineClass
+                }
+                return nil
+            case .feed(let item):
+                if let policy = timelinePolicy {
+                    return matchingFeedTimelineMeta(for: item, in: timelineEntries)
+                        .flatMap { policy.assess($0).classId }
+                }
+                return feedCategory(item).timelineClass
+            case .backgroundGroup(_, let members, _, _):
+                var shared: TimelineEntryClass?
+                for member in members {
+                    let memberClass: TimelineEntryClass?
+                    switch member {
+                    case .round(let r):
+                        memberClass = r.timelineClass ?? r.backgroundCategory?.timelineClass
+                    case .feed(let item):
+                        if let policy = timelinePolicy {
+                            memberClass = matchingFeedTimelineMeta(for: item, in: timelineEntries)
+                                .flatMap { policy.assess($0).classId }
+                        } else {
+                            memberClass = feedCategory(item).timelineClass
+                        }
+                    case .serverFold(let item):
+                        if let policy = timelinePolicy,
+                           let meta = matchingTimelineMeta(for: [item], in: timelineEntries) {
+                            memberClass = policy.assess(meta).classId
+                        } else {
+                            let categories = (item.fold?.categories ?? []).filter { $0.count > 0 }
+                            memberClass = categories.count == 1
+                                ? BackgroundFoldCategory(kind: categories[0].kind).timelineClass : nil
+                        }
+                    }
+                    guard let memberClass else { return nil }
+                    if let existing = shared {
+                        if existing != memberClass { return nil }
+                    } else {
+                        shared = memberClass
+                    }
+                }
+                return shared
+            default:
+                return nil
+            }
         }
         func isGroupable(_ line: ChatLine) -> Bool {
             guard !line.inFoldedRound else { return false }
@@ -950,8 +1209,26 @@ struct ChatLines {
             case .backgroundGroup: return true
             case .backgroundFold: return true
             case .supervision: return enabled && line.backgroundCategory != nil
-            case .feed(let item): return enabled && isAutomatedFeed(item)
+            case .feed(let item):
+                guard enabled && isAutomatedFeed(item) else { return false }
+                if let timelinePolicy {
+                    guard let meta = matchingFeedTimelineMeta(for: item, in: timelineEntries),
+                          case .inside = timelinePolicy.assess(meta) else { return false }
+                    return true
+                }
+                return true
             default: return false
+            }
+        }
+        func canJoin(_ candidate: ChatLine, run: [ChatLine]) -> Bool {
+            guard let first = run.first else { return true }
+            guard let grouping = timelinePolicy?.grouping else { return true }
+            switch grouping {
+            case .adjacent: return true
+            case .sameClass:
+                guard let a = lineTimelineClass(first), let b = lineTimelineClass(candidate) else { return false }
+                return a == b
+            case .single, .unknown: return false
             }
         }
         func members(of lines: [ChatLine]) -> [BackgroundFoldMember] {
@@ -982,7 +1259,7 @@ struct ChatLines {
         while index < lines.count {
             let line = lines[index]
             if case .backgroundGroup(let id, _, _, _) = line.content,
-               open.contains(id) != openAll {
+               open.contains(id) != defaultOpen {
                 // An open group's children follow it in the list; leave that unit intact.
                 out.append(line)
                 index += 1
@@ -998,7 +1275,7 @@ struct ChatLines {
                 continue
             }
             var run: [ChatLine] = []
-            while index < lines.count, isGroupable(lines[index]) {
+            while index < lines.count, isGroupable(lines[index]), canJoin(lines[index], run: run) {
                 run.append(lines[index])
                 index += 1
             }
@@ -1015,7 +1292,7 @@ struct ChatLines {
             let merged = members(of: run)
             let resolvedLive = merged.contains(where: isLive)
             let summary = BackgroundFoldSummary.make(members: merged, live: resolvedLive)
-            func isOpen(_ id: String) -> Bool { open.contains(id) != openAll }
+            func isOpen(_ id: String) -> Bool { open.contains(id) != defaultOpen }
             // Keep an existing group's id when a feed receipt beside it joins it, so the open state stays on the
             // same header and pass 1 expands the same id on every render.
             let existingIDs = run.compactMap { line -> String? in
@@ -1185,7 +1462,7 @@ struct ChatLines {
             }
             if !inStretch { stretch = c.id }
             inStretch = true
-            // A subagent's card is a line of its own (or in a grid), a plan's line has its bar under it.
+            // Keep subagent cards and tappable plan rows out of grouped tool runs.
             if foldsIntoRun(c), !SubagentCard.isAgent(c), c.id != planCallID,
                !(collaborationRoles && CollaborationCall.handle(c) != nil),
                ToolPresentation.baseName(c.name) != "TodoWrite" {
@@ -1267,9 +1544,10 @@ struct ChatLines {
         return (work, collaboration, workOffset)
     }
 
-    /// ChatStore leaves the hub's localized English interruption in the exchange's ordered rows.
+    /// ChatStore leaves the hub's localized English interruption in the exchange's ordered rows; the CJK notices
+    /// arrive as trailing rows. Both forms are the transcript's interrupt notice (`isTurnInterrupt`).
     private static func isEnglishInterrupt(_ row: ChatRow) -> Bool {
-        if case .notice(let item) = row { return item.task == nil && item.text == "Interrupted" } // i18n-ignore: transcript marker
+        if case .notice(let item) = row { return item.modelRefusal == nil && isTurnInterrupt(item) }
         return false
     }
 
@@ -1363,6 +1641,29 @@ extension ChatLines {
         feed.map(\.id)
     }
 
+    /// U7 causal fields of the drawn feed for the cached lines key: an anchor, turn, sequence, epoch or timestamp change
+    /// rebuilds the lines even when the feed ids stay the same.
+    static func causalFeedKey(_ feed: [FeedItem]) -> [String] {
+        feed.map { item in
+            let seq = item.causalSeq.map(String.init) ?? ""
+            let epoch = item.causalEpoch.map(String.init) ?? ""
+            return "\(item.id)|\(item.afterItemID ?? "")|\(item.turnID ?? "")|\(seq)|\(epoch)|\(item.at.timeIntervalSince1970)"
+        }
+    }
+
+    /// Live U7 ordering inputs for `mergeFeed`: the loaded transcript items, the conversation's live timeline state and
+    /// the current settled, error, has-more, inclusive clear-floor and before-clear flags.
+    struct U7Context {
+        var items: [Item] = []
+        var timeline: U7.LiveTimeline? = nil
+        var settled = false
+        var error = false
+        var hasMore = false
+        var clearFloor: Int64? = nil
+        var beforeClear = false
+        var transcriptAuthoritative = true
+    }
+
     /// The feed items an assistant conversation draws (#8237, docs/assistant/unified-entry.md "Receipts"): a task's card
     /// comes once, when it is handed out, and updates in place; how it goes on (a receipt for each stretch of work, its
     /// Agent's reports, its reviews) is its row in Needs You / In Progress, never another card. The hub keeps writing
@@ -1443,7 +1744,128 @@ extension ChatLines {
     /// (`loadedFrom`); older historical feed cards wait for the page that covers them instead of piling up above the
     /// newest window.
     static func mergeFeed(_ lines: [ChatLine], _ feed: [FeedItem], earliest: Date? = nil,
-                          compactBackgroundSources: Bool = false) -> [ChatLine] {
+                          compactBackgroundSources: Bool = false, u7: U7Context? = nil) -> [ChatLine] {
+        guard let u7, let timeline = u7.timeline else {
+            return mergeFeedLegacy(lines, feed, earliest: earliest, compactBackgroundSources: compactBackgroundSources)
+        }
+        let shown = compactBackgroundSources ? withoutDuplicateInboxForwards(feed, in: lines) : feed
+        var causalCards: [U7.FeedCard] = []
+        var feedByID: [String: FeedItem] = [:]
+        var legacyCards: [FeedItem] = []
+        for item in shown {
+            if item.u7HasCausalFields {
+                causalCards.append(item.u7Card)
+                feedByID[item.id] = item
+            } else {
+                legacyCards.append(item)
+            }
+        }
+        let lineEntries = causalLineEntries(lines, rawItems: u7.items)
+        let projection = timeline.project(U7.LiveProjectInput(
+            entries: lineEntries.map(\.entry),
+            cards: causalCards,
+            transcriptItems: u7.items.u7Items(),
+            settled: u7.settled,
+            error: u7.error,
+            hasMore: u7.hasMore,
+            clearFloorOverride: u7.clearFloor,
+            beforeClear: u7.beforeClear,
+            earlierHistoryPending: u7.hasMore,
+            transcriptAuthoritative: u7.transcriptAuthoritative
+        ))
+        guard projection.causalActive else {
+            return mergeFeedLegacy(lines, feed, earliest: earliest, compactBackgroundSources: compactBackgroundSources)
+        }
+        let lineByID = Dictionary(lineEntries.map { ($0.entry.id, $0.line) }, uniquingKeysWith: { first, _ in first })
+        var out: [ChatLine] = []
+        out.reserveCapacity(projection.order.count + legacyCards.count)
+        for id in projection.order {
+            if let line = lineByID[id] {
+                out.append(line)
+            } else if let item = feedByID[id] {
+                out.append(.feed(item))
+            }
+        }
+        let legacyWindow = earliest.map { cutoff in legacyCards.filter { $0.at >= cutoff } } ?? legacyCards
+        return weaveLegacyFeedCards(out, legacyWindow)
+    }
+
+    /// Places feed cards without U7 causal fields by the wall-clock rule among already causally ordered rows.
+    private static func weaveLegacyFeedCards(_ rows: [ChatLine], _ cards: [FeedItem]) -> [ChatLine] {
+        guard !cards.isEmpty else { return rows }
+        let shown = cards.sorted { ($0.at, $0.id) < ($1.at, $1.id) }
+        var out: [ChatLine] = []
+        out.reserveCapacity(rows.count + shown.count)
+        var next = 0
+        for line in rows {
+            if let at = inputTime(line) {
+                while next < shown.count, shown[next].at < at {
+                    out.append(.feed(shown[next]))
+                    next += 1
+                }
+            }
+            out.append(line)
+        }
+        while next < shown.count {
+            out.append(.feed(shown[next]))
+            next += 1
+        }
+        return out
+    }
+
+    /// Maps each rendered chat line to its U7 effective causal sequence and covered transcript item anchors: a line
+    /// containing a user input opens the next 1-based turn; each transcript item uses its positive effective causal
+    /// sequence (`causal_seq` else `seq`), falling back to the turn when it has none; the line takes the minimum.
+    private static func causalLineEntries(
+        _ lines: [ChatLine], rawItems: [Item]
+    ) -> [(line: ChatLine, entry: U7.ProjectedEntry)] {
+        let rawByID = Dictionary(rawItems.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
+        let coordinates = rawItems.u7CausalSequences()
+        var out: [(line: ChatLine, entry: U7.ProjectedEntry)] = []
+        out.reserveCapacity(lines.count)
+        var turn: Int64 = 0
+        for line in lines {
+            let items = lineItems(line)
+            let hasUser = items.contains { $0.role == "user" && $0.isUserInput }
+            if hasUser { turn += 1 }
+            var anchors: [U7.Anchor] = []
+            anchors.reserveCapacity(items.count)
+            var effective: Int64 = Int64.max
+            for item in items {
+                let raw = rawByID[item.id] ?? item
+                let mapped = coordinates[item.id].map(Int64.init) ?? Int64(raw.effectiveCausalSeq)
+                let seq = mapped > 0 ? mapped : (turn > 0 ? turn : 1)
+                anchors.append(U7.Anchor(id: item.id, causalSeq: seq))
+                if seq < effective { effective = seq }
+            }
+            let causalSeq = effective != Int64.max ? effective : (turn > 0 ? turn : 1)
+            let stamp = U7.Timestamp(date: lineTimestamp(line))
+            out.append((line, U7.ProjectedEntry(
+                id: line.id, role: hasUser ? .user : .assistant,
+                turn: turn > 0 ? turn : 1, causalSeq: causalSeq,
+                atNs: stamp.atNs, atMs: stamp.atMs, anchors: anchors
+            )))
+        }
+        return out
+    }
+
+    private static func lineTimestamp(_ line: ChatLine) -> Date? {
+        switch line.content {
+        case .feed(let item):
+            return item.at.isMeaningful ? item.at : nil
+        case .day(let date):
+            return date.isMeaningful ? date : nil
+        default:
+            let items = lineItems(line)
+            if let input = items.first(where: { $0.role == "user" && $0.isUserInput })?.ts, input.isMeaningful {
+                return input
+            }
+            return items.lazy.compactMap(\.ts).first(where: \.isMeaningful)
+        }
+    }
+
+    private static func mergeFeedLegacy(_ lines: [ChatLine], _ feed: [FeedItem], earliest: Date?,
+                                        compactBackgroundSources: Bool) -> [ChatLine] {
         let window = earliest.map { cutoff in feed.filter { $0.at >= cutoff } } ?? feed
         let shown = compactBackgroundSources ? withoutDuplicateInboxForwards(window, in: lines) : window
         guard !shown.isEmpty else { return lines }
@@ -1639,20 +2061,92 @@ extension ChatLines {
         "\(msg.createdAt?.timeIntervalSince1970 ?? 0)|\(msg.text)"
     }
 
-    /// When a line was written, for `placeFailed`: a message the user sent (this phone's time for one sent from it), a
-    /// day's header, a feed card; nil for every other line.
+    /// Where server-kept `Session.undelivered` messages belong in the timeline (#38509): terminal failures
+    /// (`state == "failed"`, including `reason == "receipt_expired"`) with a meaningful timestamp `at` sit right before
+    /// the first later line (using `placeTime`, matching `placeFailed`), sorted by `(at, inputIndex)` so equal
+    /// timestamps keep server order. Active `waiting` entries, missing or unparseable timestamps (`!at.isMeaningful`),
+    /// and failures with no later line stay anchored at the newest end in `rest`, preserving their input order.
+    static func placeUndelivered(
+        _ lines: [ChatLine],
+        _ kept: [UndeliveredMessage],
+        writtenAt: [String: Date] = [:]
+    ) -> (before: [String: [UndeliveredMessage]], rest: [UndeliveredMessage]) {
+        guard kept.contains(where: { $0.gaveUp && $0.at.isMeaningful }) else { return ([:], kept) }
+        let after = lines.compactMap { line in placeTime(line, writtenAt).map { (id: line.id, at: $0) } }
+        guard !after.isEmpty else { return ([:], kept) }
+        let terminal = kept.enumerated().compactMap { index, msg -> (index: Int, at: Date, msg: UndeliveredMessage)? in
+            guard msg.gaveUp, msg.at.isMeaningful else { return nil }
+            return (index, msg.at, msg)
+        }.sorted { a, b in
+            a.at != b.at ? a.at < b.at : a.index < b.index
+        }
+        var before: [String: [UndeliveredMessage]] = [:]
+        var placedIndexes = Set<Int>()
+        for entry in terminal {
+            guard let next = after.first(where: { $0.at > entry.at }) else { continue }
+            before[next.id, default: []].append(entry.msg)
+            placedIndexes.insert(entry.index)
+        }
+        let rest = kept.enumerated().compactMap { placedIndexes.contains($0.offset) ? nil : $0.element }
+        return (before, rest)
+    }
+
+    /// Server-kept undelivered messages while the chat is frozen (`ChatView.Frozen`), keeping each previously placed
+    /// failed message before its frozen anchor line (`at`, by `frozenKey`) and leaving all others at the newest end.
+    static func placeFrozenUndelivered(
+        _ lines: [ChatLine],
+        _ kept: [UndeliveredMessage],
+        at: [String: String]
+    ) -> (before: [String: [UndeliveredMessage]], rest: [UndeliveredMessage]) {
+        guard !at.isEmpty else { return ([:], kept) }
+        let drawn = Set(at.values).intersection(lines.map(\.id))
+        guard !drawn.isEmpty else { return ([:], kept) }
+        var before: [String: [UndeliveredMessage]] = [:]
+        var placedIndexes = Set<Int>()
+        let pinned = kept.enumerated().compactMap { index, msg -> (index: Int, at: Date, line: String, msg: UndeliveredMessage)? in
+            guard let line = at[frozenKey(msg)], drawn.contains(line) else { return nil }
+            return (index, msg.at.isMeaningful ? msg.at : .distantPast, line, msg)
+        }.sorted { a, b in
+            a.at != b.at ? a.at < b.at : a.index < b.index
+        }
+        for entry in pinned {
+            before[entry.line, default: []].append(entry.msg)
+            placedIndexes.insert(entry.index)
+        }
+        let rest = kept.enumerated().compactMap { placedIndexes.contains($0.offset) ? nil : $0.element }
+        return (before, rest)
+    }
+
+    /// `placeUndelivered`'s `before` as `placeFrozenUndelivered` takes it: the line each failed kept message goes before.
+    static func failedUndeliveredLines(_ before: [String: [UndeliveredMessage]]) -> [String: String] {
+        before.reduce(into: [:]) { out, entry in
+            for msg in entry.value { out[frozenKey(msg)] = entry.key }
+        }
+    }
+
+    /// Stable identity of a server-kept undelivered message through a freeze (retried entries keep the same hub `id`).
+    static func frozenKey(_ msg: UndeliveredMessage) -> String {
+        "undelivered-" + msg.id
+    }
+
+    /// When a line was written, for `placeFailed` and `placeUndelivered`: a top-level message the user sent (this
+    /// phone's time for one sent from it), a day's header, a feed card, or a mode change; nil for folded-round
+    /// children, non-meaningful sentinel timestamps (Go zero / epoch / pre-2000), and every other line so failed
+    /// bubbles never split a folded block or anchor on sentinel dates.
     private static func placeTime(_ line: ChatLine, _ writtenAt: [String: Date]) -> Date? {
+        guard !line.inFoldedRound else { return nil }
         func sent(_ i: Item) -> Date? {
-            if let id = i.clientMsgID?.uppercased(), let at = writtenAt[id] { return at }
-            return i.ts?.addingTimeInterval(-120)
+            if let id = i.clientMsgID?.uppercased(), let at = writtenAt[id] { return at.isMeaningful ? at : nil }
+            guard let ts = i.ts, ts.isMeaningful else { return nil }
+            return ts.addingTimeInterval(-120)
         }
         switch line.content {
         case .row(.user(let i)): return sent(i)
         case .row(.image(let i)) where i.role == "user": return sent(i)
-        case .userImages(_, let items): return items.first.flatMap(sent)
-        case .day(let d): return d
-        case .feed(let f): return f.at
-        case .modeChange(_, let c): return c.at
+        case .userImages(_, let items): return items.lazy.compactMap(sent).first
+        case .day(let d): return d.isMeaningful ? d : nil
+        case .feed(let f): return f.at.isMeaningful ? f.at : nil
+        case .modeChange(_, let c): return c.at.isMeaningful ? c.at : nil
         default: return nil
         }
     }
@@ -1684,34 +2178,124 @@ extension ChatLines {
 
     // MARK: Flipped LazyVStack row assembly & visibility invariants
 
-    /// Flattens newest-first `placed.rest`, `kept` undelivered messages, and `lines` (with any failed messages placed
-    /// visually above a line in `placed.before`) into one direct row sequence for the flipped `LazyVStack`.
+    /// Merges local failed `pending` and server failed `undelivered` messages sharing one anchor line into chronological
+    /// order (oldest first). Equal timestamps order server `undelivered` before local `pending` (matching the bottom
+    /// anchor convention where `kept` precedes `placed.rest` chronologically) while preserving each list's internal
+    /// deterministic order.
+    private static func mergedBeforeRows(
+        pending: [PendingMessage],
+        undelivered: [UndeliveredMessage]
+    ) -> [ChatStackRow] {
+        if undelivered.isEmpty { return pending.map(ChatStackRow.pending) }
+        if pending.isEmpty { return undelivered.map(ChatStackRow.undelivered) }
+        var out: [ChatStackRow] = []
+        out.reserveCapacity(pending.count + undelivered.count)
+        var pi = 0
+        var ui = 0
+        while pi < pending.count && ui < undelivered.count {
+            let pAt = pending[pi].createdAt ?? .distantPast
+            let uAt = undelivered[ui].at.isMeaningful ? undelivered[ui].at : .distantPast
+            if uAt <= pAt {
+                out.append(.undelivered(undelivered[ui]))
+                ui += 1
+            } else {
+                out.append(.pending(pending[pi]))
+                pi += 1
+            }
+        }
+        while ui < undelivered.count {
+            out.append(.undelivered(undelivered[ui]))
+            ui += 1
+        }
+        while pi < pending.count {
+            out.append(.pending(pending[pi]))
+            pi += 1
+        }
+        return out
+    }
+
+    /// Flattens newest-first `placed.rest`, `undelivered.rest`, and `lines` (with any failed local pending and terminal
+    /// undelivered messages placed visually above their anchor line in chronological order) into one direct row sequence
+    /// for the flipped `LazyVStack`.
     static func stackRows(
         lines: [ChatLine],
         placed: (before: [String: [PendingMessage]], rest: [PendingMessage]),
-        kept: [UndeliveredMessage],
+        undelivered: (before: [String: [UndeliveredMessage]], rest: [UndeliveredMessage]),
         leading: [ChatStackRow] = [],
         liveBefore: String? = nil
     ) -> [ChatStackRow] {
         let inlineLive = liveBefore != nil && leading.first?.id == "live"
         var out = inlineLive ? Array(leading.dropFirst()) : leading
-        out.reserveCapacity(leading.count + placed.rest.count + kept.count + lines.count)
-        for msg in placed.rest.reversed() {
+        let placedPendingCount = placed.before.values.reduce(0) { $0 + $1.count }
+        let placedUndeliveredCount = undelivered.before.values.reduce(0) { $0 + $1.count }
+        out.reserveCapacity(leading.count + placed.rest.count + undelivered.rest.count + lines.count + placedPendingCount + placedUndeliveredCount)
+        let orphanPending: [PendingMessage]
+        let orphanUndelivered: [UndeliveredMessage]
+        if placedPendingCount > 0 || placedUndeliveredCount > 0 {
+            let drawnIDs = Set(lines.map(\.id))
+            orphanPending = placed.before.filter { !drawnIDs.contains($0.key) }.values.flatMap { $0 }
+                .sorted { a, b in
+                    let x = a.createdAt ?? .distantPast, y = b.createdAt ?? .distantPast
+                    return x != y ? x < y : a.id.uuidString < b.id.uuidString
+                }
+            orphanUndelivered = undelivered.before.filter { !drawnIDs.contains($0.key) }.values.flatMap { $0 }
+                .sorted { a, b in
+                    let x = a.at.isMeaningful ? a.at : .distantPast, y = b.at.isMeaningful ? b.at : .distantPast
+                    return x != y ? x < y : a.id < b.id
+                }
+        } else {
+            orphanPending = []
+            orphanUndelivered = []
+        }
+        for msg in (placed.rest + orphanPending).reversed() {
             out.append(.pending(msg))
         }
-        for m in kept.reversed() {
+        for m in (undelivered.rest + orphanUndelivered).reversed() {
             out.append(.undelivered(m))
         }
         for line in lines.reversed() {
             out.append(.line(line))
-            if let failed = placed.before[line.id], !failed.isEmpty {
-                for msg in failed.reversed() {
-                    out.append(.pending(msg))
+            let failedPending = placed.before[line.id] ?? []
+            let failedUndelivered = undelivered.before[line.id] ?? []
+            if !failedPending.isEmpty || !failedUndelivered.isEmpty {
+                for row in mergedBeforeRows(pending: failedPending, undelivered: failedUndelivered).reversed() {
+                    out.append(row)
                 }
             }
             if inlineLive, line.id == liveBefore { out.append(.live) }
         }
         return out
+    }
+
+    /// Flattens newest-first `placed.rest`, `kept` undelivered messages (placing terminal failures in the timeline),
+    /// and `lines` into one direct row sequence for the flipped `LazyVStack`.
+    static func stackRows(
+        lines: [ChatLine],
+        placed: (before: [String: [PendingMessage]], rest: [PendingMessage]),
+        kept: [UndeliveredMessage],
+        writtenAt: [String: Date] = [:],
+        leading: [ChatStackRow] = [],
+        liveBefore: String? = nil
+    ) -> [ChatStackRow] {
+        stackRows(
+            lines: lines,
+            placed: placed,
+            undelivered: placeUndelivered(lines, kept, writtenAt: writtenAt),
+            leading: leading,
+            liveBefore: liveBefore
+        )
+    }
+
+    /// Whether `newestLineID` sits directly after the end sentinel with nothing drawn before it in `rows` or ahead of
+    /// `stackRows` (so `isStartMisplaced` still catches blank gaps below `newestLine` when historical failed pending or
+    /// undelivered bubbles sit earlier in the timeline).
+    static func isNewestAlone(
+        in rows: [ChatStackRow],
+        newestLineID: String?,
+        nothingBeforeStackRows: Bool
+    ) -> Bool {
+        guard nothingBeforeStackRows, let newestLineID else { return false }
+        return rows.first?.id == newestLineID
     }
 
     /// The ID of the pending or undelivered row that sits immediately before the newest transcript line in `rows`
@@ -1822,7 +2406,27 @@ extension ChatLines {
 
     /// Minimum distance from the newest end above which `rebuildListPreservingPosition` restores by row anchor
     /// instead of direct pixel offset.
-    nonisolated static let directOffsetRestoreFloor: CGFloat = 400
+    nonisolated static let directOffsetRestoreFloor: CGFloat = ChatListRebuildRestore.directOffsetRestoreFloor
+
+    /// Selects a visible non-newest row in the current viewport (falling back to drawn non-newest rows) to anchor
+    /// position restoration if direct pixel restoration cannot reach `savedGap` on a freshly rebuilt list.
+    nonisolated static func visibleReadingAnchorID(
+        stackRowIDs: [String],
+        visibleLines: [String],
+        drawnLines: [String],
+        newestID: String
+    ) -> String? {
+        func pick(from candidates: [String]) -> String? {
+            let set = Set(candidates)
+            guard !set.isEmpty else { return nil }
+            let ordered = stackRowIDs.filter { set.contains($0) && $0 != newestID }
+            if !ordered.isEmpty {
+                return ordered[ordered.count / 2]
+            }
+            return candidates.first { $0 != newestID }
+        }
+        return pick(from: visibleLines) ?? pick(from: drawnLines)
+    }
 
     /// Selects the row ID to re-anchor on if `rebuildListPreservingPosition` restores via `position.scrollTo(id:anchor:)`.
     /// When the user is already scrolled far away from the newest end, anchoring on `newestID` yanks the list back
@@ -1838,16 +2442,12 @@ extension ChatLines {
         newestID: String
     ) -> String {
         guard savedGap > max(viewportHeight, directOffsetRestoreFloor) else { return newestID }
-        func pick(from candidates: [String]) -> String? {
-            let set = Set(candidates)
-            guard !set.isEmpty else { return nil }
-            let ordered = stackRowIDs.filter { set.contains($0) && $0 != newestID }
-            if !ordered.isEmpty {
-                return ordered[ordered.count / 2]
-            }
-            return candidates.first { $0 != newestID }
-        }
-        return pick(from: visibleLines) ?? pick(from: drawnLines) ?? newestID
+        return visibleReadingAnchorID(
+            stackRowIDs: stackRowIDs,
+            visibleLines: visibleLines,
+            drawnLines: drawnLines,
+            newestID: newestID
+        ) ?? newestID
     }
 }
 
@@ -1901,15 +2501,17 @@ enum ChatStackRow: Identifiable {
                 return true
             case .row(.user(let item)):
                 return !line.hidesPrompt && !(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            case .row(.recap):
+            case .row(.recap), .row(.page):
                 return true
             case .row(.image(let item)):
                 return item.image != nil
             case .work, .workStep, .workEnd, .agentOut, .agents, .toolRun, .collaboration,
                  .day, .modeChange, .apiError, .recaps, .quick, .placeMap,
                  .supervision, .backgroundGroup, .backgroundFold, .backgroundFoldStatus,
-                 .supervisionInput, .viewed, .turnChanges, .toolViews:
+                 .supervisionInput, .viewed, .turnChanges:
                 return true
+            case .toolViews(_, let views):
+                return views.contains(where: ToolViews.hasDrawableContent)
             case .modelChange:
                 return line.modelNames != nil
             #if canImport(PersonaAgentSwitch)
@@ -1922,6 +2524,32 @@ enum ChatStackRow: Identifiable {
                 return false
             }
         }
+    }
+}
+
+/// How often the flipped stack was built again for each state of the list (#38608). Rows whose measured height keeps
+/// changing (tables, answer parts) can stay misplaced however often they are built, which rebuilt the whole list every
+/// second without end: after `limit` builds of one state it is left alone until the rows or the width change.
+nonisolated struct ListMendBudget {
+    nonisolated struct State: Equatable {
+        var conversation: SessionKey
+        var width: Int
+        var rows: [String]
+    }
+
+    static let limit = 2
+    /// States kept, the latest used last: a list flipping between a few states still runs out.
+    static let remembered = 8
+    private var spent: [(state: State, count: Int)] = []
+
+    /// Takes one build for `state`; false when it has none left.
+    mutating func spend(_ state: State) -> Bool {
+        var entry = spent.firstIndex { $0.state == state }.map { spent.remove(at: $0) } ?? (state: state, count: 0)
+        let allowed = entry.count < Self.limit
+        if allowed { entry.count += 1 }
+        spent.append(entry)
+        if spent.count > Self.remembered { spent.removeFirst() }
+        return allowed
     }
 }
 

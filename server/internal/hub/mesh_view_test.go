@@ -23,7 +23,7 @@ func BenchmarkMeshViewRoutes(b *testing.B) {
 				records[id] = record
 			}
 			for b.Loop() {
-				if !computeView(records["0"], records).reachable("4") {
+				if !computeView(records["0"], records).Reachable("4") {
 					b.Fatal("lost a reachable hub")
 				}
 			}
@@ -97,20 +97,20 @@ func TestMeshRoutesAgainstSimplePaths(t *testing.T) {
 		}
 		walk("0", path{})
 		view := computeView(records["0"], records)
-		for id, got := range view.hubs {
+		for id, got := range view.AllHubs {
 			w, ok := want[id]
 			rtt := w.sum
 			if w.missing {
 				rtt = -1
 			}
-			if got.reachable != ok || ok && (got.hops != w.hops || got.next != w.next || got.rtt != rtt) {
+			if got.Reachable != ok || ok && (got.Hops != w.hops || got.Next != w.next || got.RTT != rtt) {
 				t.Fatalf("trial %d hub %s: %+v, want %+v reachable %v", trial, id, got, w, ok)
 			}
 		}
 	}
 	records := map[string]*hubRecord{"a": {HubID: "a", Neighbors: []recNeighbor{{HubID: "b", RTTMS: math.MaxInt}}}, "b": {HubID: "b", Neighbors: []recNeighbor{{HubID: "a", RTTMS: math.MaxInt}, {HubID: "c", RTTMS: math.MaxInt}}}, "c": {HubID: "c", Neighbors: []recNeighbor{{HubID: "b", RTTMS: math.MaxInt}}}}
 	v := computeView(records["a"], records)
-	if v.rttTo("b") != math.MaxInt || v.rttTo("c") != math.MaxInt {
+	if v.RTTTo("b") != math.MaxInt || v.RTTTo("c") != math.MaxInt {
 		t.Fatal("overflowed a measured RTT")
 	}
 }
@@ -135,7 +135,7 @@ func (s *historySnapshotStore) PutSetting(ctx context.Context, key string, value
 func TestMeshSeenAndSnapshotRetention(t *testing.T) {
 	s := &historySnapshotStore{meshStore: newMeshStore()}
 	h := historyHub("self", s)
-	p := h.mesh.peers["other"]
+	p, _ := h.pairedWith("other")
 	meshNoError(t, s.SavePeer(t.Context(), p))
 	for i := range 64 {
 		r := &hubRecord{HubID: "other", Name: "office", Rev: int64(i), Neighbors: []recNeighbor{{HubID: "self", RTTMS: 1 + i%3}}, Endpoints: []string{"https://office.example.test"}}
@@ -144,19 +144,19 @@ func TestMeshSeenAndSnapshotRetention(t *testing.T) {
 	}
 	meshEqual(t, "peer metadata writes", s.writes, 1)
 	// R17: a removal survives a failed save and an idle retry. Pairing persists independently.
-	h.mesh.records["old"] = &hubRecord{HubID: "old"}
-	h.mesh.seenAt["old"] = time.Now().Add(-meshRecordKeep - time.Second)
-	h.mesh.seenAt["orphan"] = h.mesh.seenAt["old"]
+	expired := time.Now().Add(-meshRecordKeep - time.Second)
+	h.peerComponent().SetRecord("old", &hubRecord{HubID: "old"}, expired)
+	h.peerComponent().SetSeenAt("orphan", expired)
 	s.fail = true
 	h.meshPersist(false)
-	if !h.mesh.dirty {
+	if !h.peerComponent().Dirty() {
 		t.Fatal("failed write cleared pending snapshot")
 	}
 	s.fail = false
 	h.meshPersist(false)
 	var kept map[string]keptRecord
 	ok, err := s.Setting(t.Context(), "mesh.records", &kept)
-	if err != nil || !ok || kept["other"].Record == nil || h.mesh.records["old"] != nil || kept["old"].Record != nil || !h.mesh.seenAt["old"].IsZero() || !h.mesh.seenAt["orphan"].IsZero() {
+	if err != nil || !ok || kept["other"].Record == nil || h.recordOf("old") != nil || kept["old"].Record != nil || !h.peerComponent().SeenAt("old").IsZero() || !h.peerComponent().SeenAt("orphan").IsZero() {
 		t.Fatalf("retention after retry: %+v, err %v", kept, err)
 	}
 	if _, ok := h.pairedWith("other"); !ok {

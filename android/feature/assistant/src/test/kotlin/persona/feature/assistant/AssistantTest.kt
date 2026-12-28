@@ -232,35 +232,43 @@ class AssistantTest {
     }
 
     @Test fun theHistoryRowMenu() {
-        fun labels(leader: Boolean, live: Boolean, act: Boolean, end: Boolean) =
-            conversationActions(resources, leader, live, if (act) ({}) else null, {}, if (end) ({}) else null).map { it.label }
-        assertEquals(listOf("设为方向…", "复制会话 ID", "结束…"), labels(leader = false, live = true, act = true, end = true))
-        assertEquals(listOf("结束方向…", "复制会话 ID"), labels(leader = true, live = false, act = true, end = true))
-        assertEquals("the main conversation is no leader", listOf("复制会话 ID", "结束…"), labels(leader = false, live = true, act = false, end = true))
-        assertEquals(listOf("复制会话 ID"), labels(leader = false, live = true, act = false, end = false))
+        fun labels(leader: Boolean, live: Boolean, pin: Boolean, pinned: Boolean, end: Boolean) =
+            conversationActions(
+                resources, leader, live, {}, if (end) ({}) else null,
+                pinned = pinned, onPin = if (pin) ({}) else null,
+            ).map { it.label }
+        assertEquals(listOf("置顶", "复制会话 ID", "结束…"), labels(leader = false, live = true, pin = true, pinned = false, end = true))
+        assertEquals(listOf("取消置顶", "复制会话 ID"), labels(leader = true, live = false, pin = true, pinned = true, end = true))
+        assertEquals("the main conversation has no pin action", listOf("复制会话 ID", "结束…"), labels(leader = false, live = true, pin = false, pinned = false, end = true))
+        assertEquals(listOf("复制会话 ID"), labels(leader = false, live = true, pin = false, pinned = false, end = false))
         assertEquals(listOf("排列对话", "复制会话 ID"),
-            conversationActions(resources, false, true, null, {}, null, onArrange = {}).map { it.label })
-        assertTrue(conversationActions(resources, false, true, null, {}, {}).last().destructive)
-        // C12 (#4339, #31269): ordinary pin + direction actions, End… last, apart and red.
-        val all = conversationActions(resources, false, true, {}, {}, {}, onArchive = {}, onRename = {}, onDiagnostics = {})
-        assertEquals(listOf("设为方向…", "重命名…", "归档", "复制会话 ID", "复制诊断信息", "结束…"), all.map { it.label })
-        assertEquals(listOf(false, false, false, false, false, true), all.map { it.destructive })
-        assertTrue(all.last().separatorBefore)
-        val pinnedAndLead = conversationActions(
-            resources, leader = false, live = true, onLeader = {}, onCopy = {}, onEnd = {},
+            conversationActions(resources, false, true, {}, null, onArrange = {}).map { it.label })
+        assertTrue(conversationActions(resources, false, true, {}, {}).last().destructive)
+        // #43664: a direction's row offers tags and groups like any other.
+        for (leader in listOf(false, true)) {
+            val grouped = conversationActions(resources, leader, false, {}, null,
+                onEditTags = {}, onNewGroup = {}, onMoveToGroup = {}, onRemoveFromGroup = {})
+            assertEquals("leader $leader",
+                listOf(R.string.assistant_group_new, R.string.assistant_group_move_to, R.string.assistant_group_remove_from,
+                    R.string.assistant_edit_tags_menu, R.string.assistant_copy_session_id).map(resources::getString),
+                grouped.map { it.label })
+        }
+        // Unified instant Pin/Unpin without direction-role transitions; End… last, apart and red.
+        val all = conversationActions(
+            resources, false, true, {}, {}, onArchive = {}, onRename = {}, onDiagnostics = {},
             pinned = false, onPin = {},
         )
-        assertEquals(listOf("置顶", "设为方向…", "复制会话 ID", "结束…"), pinnedAndLead.map { it.label })
-        val directionWithConvert = conversationActions(
-            resources, leader = true, live = true, onLeader = {}, onCopy = {}, onEnd = {},
-            onEndDirectionAndPin = {},
-        )
-        assertEquals(listOf("转为普通置顶…", "结束方向…", "复制会话 ID", "结束…"), directionWithConvert.map { it.label })
+        assertEquals(listOf("置顶", "重命名…", "归档", "复制会话 ID", "复制诊断信息", "结束…"), all.map { it.label })
+        assertEquals(listOf(false, false, false, false, false, true), all.map { it.destructive })
+        assertTrue(all.last().separatorBefore)
         // Each action is the one passed for it.
         val ran = mutableListOf<String>()
-        conversationActions(resources, true, true, { ran += "direction" }, { ran += "copy" }, { ran += "end" }, onArchive = { ran += "archive" },
-            onRename = { ran += "rename" }, onDiagnostics = { ran += "diagnostics" }, onEndDirectionAndPin = { ran += "convert" }).forEach { it.onClick() }
-        assertEquals(listOf("convert", "direction", "rename", "archive", "copy", "diagnostics", "end"), ran)
+        conversationActions(
+            resources, true, true, { ran += "copy" }, { ran += "end" },
+            onArchive = { ran += "archive" }, onRename = { ran += "rename" }, onDiagnostics = { ran += "diagnostics" },
+            pinned = true, onPin = { ran += "pin" },
+        ).forEach { it.onClick() }
+        assertEquals(listOf("pin", "rename", "archive", "copy", "diagnostics", "end"), ran)
     }
 
     /** Copy diagnostics (C12): the conversation's structure, never its words. */
@@ -314,6 +322,39 @@ class AssistantTest {
         assertTrue("All chats still lists the task chats and everyone else", groups.others.map { it.sessionId }.containsAll(listOf("a", "b", "inbox", "task", "background")))
         assertTrue("no Recent while searching", conversationGroups(snapshot, "x", words).recent.isEmpty())
         assertTrue("only the main chat: no Recent", recentConversations(AssistantSnapshot(main.key, listOf(main))).isEmpty())
+    }
+
+    /**
+     * #40584 (docs/protocol/protocol.md "Origin of assistant chats"; web and iOS #40503): a side chat is in no
+     * conversation list. Any other origin this app does not know keeps its row, marked Other.
+     */
+    @Test fun sideChatsAreInNoConversationList() {
+        fun chat(id: String, minutes: Long, origin: String? = null) = Session(machineId = "demo", sessionId = id,
+            updatedAt = Instant.parse("2026-11-11T12:00:00Z").minusSeconds(minutes * 60).toString(), origin = origin)
+        val main = chat("main", 0)
+        val side = chat("side", 1, "aside").copy(title = "Side question", lastText = "a quick look")
+        val chats = listOf(main, side, chat("mine", 2, "user"), chat("future", 3, "something_new"))
+        val pinned = listOf(persona.core.contracts.api.ConversationPin("side", "demo"), persona.core.contracts.api.ConversationPin("mine", "demo"))
+        for (orthogonal in listOf(false, true)) {
+            val snapshot = AssistantSnapshot(main.key, chats, conversationPinsSupported = true, conversationPinsOrthogonal = orthogonal)
+            val groups = orthogonalConversationGroups(snapshot, "", words)
+            assertEquals("Recent, orthogonal pins $orthogonal", listOf("mine", "future"), groups.recent.map { it.sessionId })
+            assertEquals("only a list with directions in it can group them (#43664)", orthogonal, groups.directionsGroupable)
+            assertEquals("All chats, orthogonal pins $orthogonal", listOf("mine", "future"), groups.others.map { it.sessionId })
+            assertEquals(main, groups.main)
+            val found = orthogonalConversationGroups(snapshot, "quick look", words)
+            assertTrue("search, orthogonal pins $orthogonal", (found.others + found.pinned + found.recent).isEmpty())
+            val withPins = orthogonalConversationGroups(snapshot.copy(conversationPins = pinned), "", words)
+            assertEquals("Pinned, orthogonal pins $orthogonal", listOf("mine"), withPins.pinned.map { it.sessionId })
+            assertEquals(listOf("future"), withPins.recent.map { it.sessionId })
+        }
+        val snapshot = AssistantSnapshot(main.key, chats)
+        assertEquals(listOf("mine", "future"), recentConversations(snapshot).map { it.sessionId })
+        assertEquals(listOf("mine"), pinnedConversations(snapshot.copy(conversationPins = pinned)).map { it.sessionId })
+        // The snapshot keeps the row (an open side chat still resolves); only the lists leave it out.
+        assertEquals(listOf("main", "mine", "future"), snapshot.withoutSideChats().conversations.map { it.sessionId })
+        val none = AssistantSnapshot(main.key, chats - side)
+        assertSame("no side chat: nothing is copied", none, none.withoutSideChats())
     }
 
     @Test fun savedOrderListsLoadedChatsFirstAndKeepsNewChatsInActivityOrder() {

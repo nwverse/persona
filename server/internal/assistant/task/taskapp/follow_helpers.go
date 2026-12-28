@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/softfail"
 )
@@ -365,8 +367,14 @@ func (st *SettleTimers[K]) run(ctx, settleCtx context.Context, key K, seq uint64
 
 // Cancel stops and removes any pending timer for key.
 func (st *SettleTimers[K]) Cancel(key K) {
+	st.CancelBefore(key, time.Time{})
+}
+
+// CancelBefore cancels only a turn that ended before cutoff. A zero cutoff cancels any turn.
+// Check the current entry under the lock: a stop can arm a new timer after a deferred start's lookup.
+func (st *SettleTimers[K]) CancelBefore(key K, cutoff time.Time) {
 	st.mu.Lock()
-	if cur := st.timers[key]; cur != nil {
+	if cur := st.timers[key]; cur != nil && (cutoff.IsZero() || cur.endedAt.Before(cutoff)) {
 		delete(st.timers, key)
 		if cur.timer.Stop() {
 			st.wg.Done()
@@ -407,5 +415,212 @@ func (st *SettleTimers[K]) Wait() {
 	st.mu.Unlock()
 	if stopped {
 		st.wg.Wait()
+	}
+}
+
+// StoppableTimer runs a single debounced callback and stops/drains on shutdown without racing WaitGroup.Wait.
+// Its lock is a leaf; its zero value is ready to use.
+type StoppableTimer struct {
+	mu      sync.Mutex
+	tm      *time.Timer
+	stopped bool
+	wg      sync.WaitGroup
+}
+
+// Armed reports whether a pending timer is currently scheduled.
+func (t *StoppableTimer) Armed() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.tm != nil
+}
+
+// Arm schedules fn after d if no timer is currently pending and Stop has not been called.
+func (t *StoppableTimer) Arm(d time.Duration, fn func()) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.stopped || t.tm != nil {
+		return false
+	}
+	t.armLocked(d, fn)
+	return true
+}
+
+// Replace cancels any pending timer and schedules fn after d unless Stop has been called.
+func (t *StoppableTimer) Replace(d time.Duration, fn func()) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.stopped {
+		return false
+	}
+	t.cancelLocked()
+	t.armLocked(d, fn)
+	return true
+}
+
+// Cancel disarms any pending timer without stopping future Arms.
+func (t *StoppableTimer) Cancel() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.cancelLocked()
+}
+
+// Stop disarms any pending timer and refuses all future Arms or Replaces, waiting for none.
+func (t *StoppableTimer) Stop() {
+	t.mu.Lock()
+	t.stopped = true
+	t.cancelLocked()
+	t.mu.Unlock()
+}
+
+// Wait waits for any callback already started once Stop disarmed the timer. Before Stop it waits for none.
+func (t *StoppableTimer) Wait() {
+	t.mu.Lock()
+	stopped := t.stopped
+	t.mu.Unlock()
+	if stopped {
+		t.wg.Wait()
+	}
+}
+
+func (t *StoppableTimer) cancelLocked() {
+	if t.tm != nil {
+		if t.tm.Stop() {
+			t.wg.Done()
+		}
+		t.tm = nil
+	}
+}
+
+func (t *StoppableTimer) armLocked(d time.Duration, fn func()) {
+	t.wg.Add(1)
+	var tm *time.Timer
+	tm = time.AfterFunc(max(d, 0), func() {
+		defer t.wg.Done()
+		t.mu.Lock()
+		if t.tm == tm {
+			t.tm = nil
+		}
+		stopped := t.stopped
+		t.mu.Unlock()
+		if stopped {
+			return
+		}
+		fn()
+	})
+	t.tm = tm
+}
+
+// TimerGroup tracks a set of stoppable one-shot timers sharing a cancellation context so Stop disarms every pending
+// timer, cancels callbacks under way, and Wait drains them without racing Add against Wait. The zero value is ready.
+type TimerGroup struct {
+	mu      sync.Mutex
+	stopped bool
+	timers  map[*time.Timer]struct{}
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+}
+
+// After schedules fn to run after d with a context derived from makeCtx and ended on Stop.
+func (g *TimerGroup) After(d time.Duration, makeCtx func() (context.Context, func()), fn func(context.Context)) {
+	g.mu.Lock()
+	if g.stopped {
+		g.mu.Unlock()
+		return
+	}
+	if g.timers == nil {
+		g.timers = map[*time.Timer]struct{}{}
+	}
+	if g.ctx == nil {
+		g.ctx, g.cancel = context.WithCancel(context.Background())
+	}
+	groupCtx := g.ctx
+	g.wg.Add(1)
+	var tm *time.Timer
+	tm = time.AfterFunc(max(d, 0), func() {
+		defer g.wg.Done()
+		g.mu.Lock()
+		delete(g.timers, tm)
+		stopped := g.stopped
+		g.mu.Unlock()
+		if stopped {
+			return
+		}
+		ctx, cancel := makeCtx()
+		defer cancel()
+		stop := context.AfterFunc(groupCtx, cancel)
+		defer stop()
+		fn(ctx)
+	})
+	g.timers[tm] = struct{}{}
+	g.mu.Unlock()
+}
+
+// Stop disarms every pending timer, cancels callbacks under way, and refuses future After calls.
+func (g *TimerGroup) Stop() {
+	g.mu.Lock()
+	g.stopped = true
+	cancel := g.cancel
+	for tm := range g.timers {
+		if tm.Stop() {
+			delete(g.timers, tm)
+			g.wg.Done()
+		}
+	}
+	g.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// Wait waits for callbacks already started once Stop disarmed the group. Before Stop it waits for none.
+func (g *TimerGroup) Wait() {
+	g.mu.Lock()
+	stopped := g.stopped
+	g.mu.Unlock()
+	if stopped {
+		g.wg.Wait()
+	}
+}
+
+// SameOptionalTime compares two optional timestamps at microsecond precision.
+func SameOptionalTime(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Truncate(time.Microsecond).Equal(b.Truncate(time.Microsecond))
+}
+
+// WaitForRoutedStart keeps the same wait policy for ordinary input and a relayed owner answer.
+func WaitForRoutedStart(done <-chan struct{}, wait time.Duration, relayed bool) error {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-timer.C:
+		if relayed {
+			return AgentUnavailable("assistant-tasks.route_starting")
+		}
+		return i18n.Err("assistant-tasks.route_starting")
+	}
+}
+
+// RoutedSuccessorBody identifies the session that took the first message, when known.
+func RoutedSuccessorBody(text string, started proto.Session) map[string]string {
+	body := map[string]string{"text": text, "new_agent": started.SessionID, "new_agent_machine": started.MachineID}
+	if started.SessionID != "" {
+		body["machine_id"], body["session_id"] = started.MachineID, started.SessionID
+	}
+	return body
+}
+
+// EmitSoftFailNotice hands write the feed id of res's notice when res asks for one and the task came from a chat.
+// The notice goes to that chat, which has no row of the Agent's turn: write gets a context without the turn anchor
+// its caller's context may carry for the turn's receipt, or a client holds the notice for a row that never arrives
+// and then leaves it under the newest message (#42620).
+func EmitSoftFailNotice(ctx context.Context, res softfail.Result, todoID, origin string, write func(ctx context.Context, feedID string)) {
+	if res.EmitNotice() && origin != "" {
+		write(feedwindow.WithoutTurnAnchor(ctx), res.NoticeFeedID(todoID))
 	}
 }

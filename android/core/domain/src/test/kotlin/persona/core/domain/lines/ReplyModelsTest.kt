@@ -27,6 +27,20 @@ class ReplyModelsTest {
         Item("${++seq}#0", seq, role = "system", kind = "notice", text = text),
     )
 
+    @Test fun supervisionRequestAppliesToOneReplyOnly() {
+        val helium = "gemini-helium-medium"
+        val neon = "gemini-4-neon-high"
+        val first = user()
+        val review = answer(helium).let { it.copy(item = it.item.copy(turnModel = helium)) }
+        val next = user()
+        val fallback = answer(helium)
+        val lines = chatLines(listOf(first, review, next, fallback)).lines
+        val replies = ModelChanges.markReplyModels(lines, asked = neon).byId
+        assertEquals(helium, replies.getValue(review.id).picked)
+        assertFalse(replies.getValue(review.id).off)
+        assertTrue(replies.getValue(fallback.id).off)
+    }
+
     @Test fun modelSwitchEndsExchangeBeforeItAndFoldsOntoNextReply() {
         val u1 = user("first")
         val a1 = answer("claude-opus-5-5", "first answer")
@@ -174,5 +188,35 @@ class ReplyModelsTest {
         assertFalse(projected.lines.any { it is ChatLine.ModelChange })
         assertFalse(projected.lines.any { it is ChatLine.Row && it.row.item?.item?.modelSwitch != null })
         assertEquals("claude-sonnet-4-5", projected.byId.getValue(a2.id).switched)
+    }
+
+    @Test fun reportedModelsSuppressesAliasFalsePositiveWhilePreservingDowngradesAndSwitchIsolation() {
+        val alias = "gateway/team-model-alpha-cc"
+        val alias1m = "gateway/team-model-alpha-cc[1m]"
+        val beta = "gateway/team-model-beta-cc"
+        val alpha = "model-alpha-20261118"
+        val downgrade = "model-beta-20261118"
+        val reported = mapOf(alias to alpha)
+
+        val u1 = user("q1")
+        val a1 = answer(alpha)
+        val matched = ModelChanges.markReplyModels(chatLines(listOf(u1, a1)).lines, asked = alias1m, reportedModels = reported)
+        assertEquals(alpha, matched.byId.getValue(a1.id).answered)
+        assertEquals(alias1m, matched.byId.getValue(a1.id).picked)
+        assertFalse(matched.byId.getValue(a1.id).off)
+
+        val u2 = user("q2")
+        val a2 = answer(downgrade)
+        val downgraded = ModelChanges.markReplyModels(chatLines(listOf(u2, a2)).lines, asked = alias1m, reportedModels = reported)
+        assertTrue(downgraded.byId.getValue(a2.id).off)
+
+        val u3 = user("q3")
+        val a3 = answer(alpha)
+        val sw = switchNotice(beta)
+        val u4 = user("q4")
+        val a4 = answer(alpha)
+        val switched = ModelChanges.markReplyModels(chatLines(listOf(u3, a3, sw, u4, a4)).lines, asked = beta, reportedModels = reported)
+        assertEquals(beta, switched.byId.getValue(a4.id).picked)
+        assertTrue(switched.byId.getValue(a4.id).off)
     }
 }

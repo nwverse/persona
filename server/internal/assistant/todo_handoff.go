@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -43,13 +45,7 @@ type taskHandoffRequest struct {
 	Until           string   `json:"until"`
 }
 
-type taskHandoffReceipt struct {
-	TodoID      string `json:"todo_id"`
-	ID          string `json:"id"`
-	Head        string `json:"head,omitempty"`
-	ArtifactRef string `json:"artifact_ref,omitempty"`
-	Check       string `json:"check"`
-}
+type taskHandoffReceipt = assistantwire.TaskHandoffReceipt
 
 type taskHandoffTarget struct {
 	TodoID string `json:"todo_id"`
@@ -100,12 +96,6 @@ func (s *Service) handoffOwnerWait(t Todo) bool {
 	return ok && !a.AskedAt.IsZero() && a.AcceptedAt.IsZero() && !acceptAskStale(&a, t) && !acceptAskEnded(&a, t)
 }
 
-func (s *Service) handoffWork(id string) time.Time {
-	s.tasks.mu.Lock()
-	defer s.tasks.mu.Unlock()
-	return s.tasks.working[id]
-}
-
 func (s *Service) prepareTaskHandoff(ctx context.Context, self, machine, session string, req taskHandoffRequest) (*preparedHandoff, error) {
 	req.TodoID, req.ReceivingTodoID = strings.TrimSpace(req.TodoID), strings.TrimSpace(req.ReceivingTodoID)
 	req.Head, req.Check = strings.ToLower(strings.TrimSpace(req.Head)), strings.TrimSpace(req.Check)
@@ -135,7 +125,7 @@ func (s *Service) prepareTaskHandoff(ctx context.Context, self, machine, session
 	if s.handoffOwnerWait(origin) || origin.Supervision.AutoReview != nil && origin.Supervision.AutoReview.State == autoRunning {
 		return nil, fmt.Errorf("the originating to-do already has a decision or review in progress")
 	}
-	working := s.handoffWork(origin.ID)
+	working := taskWorkAt(s, origin.ID)
 	runs, reached := s.taskAgentsReached(ctx, origin)
 	runs = currentTaskAgents(runs, supersededAgents(origin, runs))
 	if !reached || len(runs) == 0 {
@@ -236,7 +226,7 @@ func (s *Service) sendTaskHandoff(ctx context.Context, h *preparedHandoff, param
 func (s *Service) handoffStillCurrent(h *preparedHandoff) bool {
 	t, ok := s.todoNow(h.origin)
 	return ok && t.DoneAt == nil && t.Supervision != nil && t.Supervision.UpdatedAt.Equal(h.reviewAt) &&
-		h.working.Equal(s.handoffWork(h.origin)) && !s.handoffOwnerWait(t) && time.Now().Before(h.until)
+		h.working.Equal(taskWorkAt(s, h.origin)) && !s.handoffOwnerWait(t) && time.Now().Before(h.until)
 }
 
 func (s *Service) recordTaskHandoff(ctx context.Context, h *preparedHandoff) error {
@@ -259,9 +249,6 @@ func (s *Service) recordTaskHandoff(ctx context.Context, h *preparedHandoff) err
 			WaitReading: v.captureParkReading(Parked{Reason: reason, Evidence: &ParkEvidence{Kind: parkTodoHandoff, Target: h.Target.TodoID}}, nil)}
 		v.State = reviewParked
 		v.Reviews = append(v.Reviews, r)
-		if len(v.Reviews) > 20 {
-			v.Reviews = v.Reviews[len(v.Reviews)-20:]
-		}
 		return true
 	})
 	if err != nil {
@@ -303,18 +290,18 @@ func (s *Service) reportTaskHandoff(ctx context.Context, machine, session string
 	if kind != upReportDone && kind != upReportBlocked {
 		return "", fmt.Errorf("a handoff receipt requires kind done or blocked")
 	}
-	receipt.TodoID, receipt.ID = strings.TrimSpace(receipt.TodoID), strings.TrimSpace(receipt.ID)
+	todoID, receiptID := strings.TrimSpace(string(receipt.TodoID)), strings.TrimSpace(string(receipt.ID))
 	receipt.Head, receipt.Check = strings.ToLower(strings.TrimSpace(receipt.Head)), strings.TrimSpace(receipt.Check)
 	receipt.ArtifactRef = strings.TrimSpace(receipt.ArtifactRef)
-	if receipt.TodoID == "" || receipt.ID == "" {
+	if todoID == "" || receiptID == "" {
 		return "", fmt.Errorf("a handoff receipt requires the originating to-do and handoff ID")
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", err
 	}
-	s.tasks.reviews.acquire(receipt.TodoID)
-	defer s.tasks.reviews.release(receipt.TodoID)
-	origin, ok := s.todoNow(receipt.TodoID)
+	s.tasks.reviews.acquire(todoID)
+	defer s.tasks.reviews.release(todoID)
+	origin, ok := s.todoNow(todoID)
 	if !ok || origin.DoneAt != nil {
 		return "", fmt.Errorf("no current handoff for that to-do")
 	}
@@ -322,7 +309,7 @@ func (s *Service) reportTaskHandoff(ctx context.Context, machine, session string
 	matches := func(h *taskHandoff) bool {
 		return h != nil && owns && !receiving.Cancelled() && !receiving.AgentAborted(machine, session) &&
 			h.Target.TodoID == receiving.ID && h.Machine == machine && h.Session == session &&
-			h.ID == receipt.ID && h.Target.Check == receipt.Check && h.matchesEvidence(receipt)
+			h.ID == receiptID && h.Target.Check == receipt.Check && h.matchesEvidence(receipt)
 	}
 	if h := origin.Supervision.handoffResult(); matches(h) {
 		if h.Result != "received" && h.Result != "failed" {
@@ -343,7 +330,8 @@ func (s *Service) reportTaskHandoff(ctx context.Context, machine, session string
 			text += "\n" + item
 		}
 	}
-	changed, err := s.finishTaskHandoff(ctx, origin.ID, p.Handoff.ID, outcome, clip(text, 3000), now)
+	changed, err := s.finishTaskHandoff(ctx, origin.ID, p.Handoff.ID, outcome,
+		agentdelivery.BoundDiagnosticExcerpt(text, p.Handoff.ArtifactRef, "handoff report", agentdelivery.DefaultDiagnosticExcerptBytes), now)
 	if err != nil {
 		return "", err
 	}
@@ -439,6 +427,7 @@ func (s *Service) handoffResultsTold(ctx context.Context, signals []superviseSig
 func handoffResultDetail(h *taskHandoff) string {
 	return prompts.RenderTodoHandoffResult(prompts.TodoHandoffResult{
 		Todo: h.Target.TodoID, Title: h.Target.Title, Head: h.Head, ArtifactRef: h.ArtifactRef,
-		Check: h.Target.Check, Result: h.Result, Detail: h.Detail,
+		Check: h.Target.Check, Result: h.Result,
+		Detail: agentdelivery.BoundDiagnosticExcerpt(h.Detail, h.ArtifactRef, "handoff detail", agentdelivery.DefaultDiagnosticExcerptBytes),
 	})
 }

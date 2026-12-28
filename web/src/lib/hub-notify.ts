@@ -25,7 +25,7 @@ export interface HubNotice {
   /** Under this browser's "When something needs you" switch, as the hub's push is under the device's (`input`). */
   needs: boolean;
   /** Inside quiet hours it comes without a sound, as the hub marks it `quiet` (hub/quiethours.go quietHush); the
-   *  others come as they are (quietNone). */
+   *  others come as they are (quietNone). An assistant's push that goes in a card's place is marked too. */
   hush: boolean;
   /** The manager it is from, when the event or its card says. */
   manager?: string;
@@ -63,7 +63,8 @@ export function hubNotice(msg: Record<string, unknown>, followed: (key: string) 
     if (occurrence && ix?.created_at && ix.created_at !== occurrence) return undefined;
     const key = ix ? homeKey(ix) : `${mid}/${sid}`;
     if (followed(key)) return undefined;
-    return { ...words, tag: `${key}#needs`, key, card: ixId || undefined, ...(occurrence ? { created_at: occurrence } : {}), path: at || "/", needs: true, hush: true, manager: ix?.manager };
+    const path = at ? `${at}?view=chat` : "/";
+    return { ...words, tag: `${key}#needs`, key, card: ixId || undefined, ...(occurrence ? { created_at: occurrence } : {}), path, needs: true, hush: true, manager: ix?.manager };
   }
   if (kind !== "assistant" && kind !== "alert") return undefined;
   const todo = msg.todo && typeof msg.todo === "object" ? (msg.todo as Record<string, unknown>) : undefined;
@@ -78,5 +79,5 @@ export function hubNotice(msg: Record<string, unknown>, followed: (key: string) 
   // a push that names its page (`link`, an app path the hub checked: assistantwire.PushLinkOK) opens it (#19126)
   const link = str(msg.link);
   const page = /^\/(?!\/)[\w/.~-]+$/.test(link) && !link.includes("/../") ? link : "";
-  return { ...words, tag, key, path: page || at || "/", needs: kind === "alert", hush: false };
+  return { ...words, tag, key, path: page || at || "/", needs: kind === "alert", hush: msg.quiet === true };
 }

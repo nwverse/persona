@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -29,9 +30,9 @@ func (n *Node) switchSourcesQuiet() bool {
 	}
 	n.starts.mu.Unlock()
 	n.mu.Lock()
-	quiet := len(n.codexStarting) == 0
+	_, starting := n.panes.Counts()
 	n.mu.Unlock()
-	return quiet && n.runtimes.switchPeers() != nil
+	return starting == 0 && n.runtimes.switchPeers() != nil
 }
 
 // switchPeers captures the exact runtime authorities. Nil means uncertain.
@@ -40,7 +41,7 @@ func (b *runtimeRegistry) switchPeers() map[*runtimeConn]*rpc.Peer {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, turn := range b.agyWork {
-		if turn.inFlight != 0 || turn.active {
+		if turn.InFlight != 0 || turn.Active {
 			return nil
 		}
 	}
@@ -49,7 +50,7 @@ func (b *runtimeRegistry) switchPeers() map[*runtimeConn]*rpc.Peer {
 		c.mu.Lock()
 		p := c.peer
 		packageOnly := c.updateOnly && !c.ready && len(c.sessions) == 0
-		ready := !c.updateOnly && c.ready && c.sessionsListed && c.hello.Caps.CheckIdle && !slices.ContainsFunc(c.sessions, proto.BlocksPlannedSwitch)
+		ready := !c.updateOnly && c.ready && c.sessionsListed && c.hello.Caps.CheckIdle && !slices.ContainsFunc(c.sessions, proto.BlocksHubSwitch)
 		c.mu.Unlock()
 		if c.superseded || (!packageOnly && !ready) || p == nil || c.quarantined() || !p.Quiescent() {
 			return nil
@@ -68,13 +69,14 @@ func (n *Node) verifySwitchIdle(ctx context.Context) bool {
 		return false
 	}
 	gen := n.outsideListGen.Load()
-	if err := n.refreshHostInventory(ctx, true); err != nil && !errors.Is(err, errNoHost) {
+	hostsCurrent := func() bool { return len(n.hosts.All()) == 0 }
+	if err := n.refreshHostInventoryWithFailures(ctx, true, nil, &hostsCurrent); err != nil && !errors.Is(err, errNoHost) {
 		return false
 	}
 	pass := newCodexListPass()
 	rows := n.sessionListIn(ctx, false, pass)
-	if ctx.Err() != nil || n.sessionListIncomplete(pass, false) || len(pass.refreshingHomes) > 0 || len(pass.unavailable) > 0 ||
-		slices.ContainsFunc(rows, proto.BlocksPlannedSwitch) {
+	if ctx.Err() != nil || !hostsCurrent() || n.sessionListIncomplete(pass, false) || len(pass.refreshingHomes) > 0 || len(pass.unavailable)+len(pass.unavailableHomes) > 0 ||
+		slices.ContainsFunc(rows, proto.BlocksHubSwitch) {
 		return false
 	}
 	r := n.codices
@@ -114,10 +116,7 @@ func (n *Node) verifySwitchIdle(ctx context.Context) bool {
 		return false
 	}
 	for _, peer := range peers {
-		var reply struct {
-			Idle bool `json:"idle"`
-		}
-		if ctx.Err() != nil || peer.Call(ctx, "runtime.check_idle", struct{}{}, &reply) != nil || !reply.Idle {
+		if !runtimeextras.ProbeIdle(ctx, peer) {
 			return false
 		}
 	}
@@ -126,5 +125,5 @@ func (n *Node) verifySwitchIdle(ctx context.Context) bool {
 	r.mu.Lock()
 	same = same && maps.Equal(servers, r.remotes) && slices.Equal(cfg.Homes, r.config.Homes) && slices.Equal(cfg.Servers, r.config.Servers)
 	r.mu.Unlock()
-	return same && ctx.Err() == nil && n.outsideListGen.Load() == gen && !n.sessionListIncomplete(pass, false) && n.switchSourcesQuiet()
+	return same && ctx.Err() == nil && n.outsideListGen.Load() == gen && !n.sessionListIncomplete(pass, false) && n.switchSourcesQuiet() && hostsCurrent()
 }

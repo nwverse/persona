@@ -28,6 +28,7 @@ function seed(panels: Record<string, unknown>, at = Date.now()) {
 }
 
 beforeEach(() => {
+  forgetPanels();
   localStorage.clear();
   sessionStorage.clear();
 });
@@ -58,6 +59,12 @@ describe("the memory", () => {
     const listed: SessionPanel = { kind: "background", mid: "m1", sid: "a" };
     expect(keptPanel({ ...listed, run: "w1" })).toEqual(listed);
     expect(keptPanel({ ...listed, task: "t1", from: "overview" })).toEqual(listed);
+  });
+
+  it("keeps the side-question panel without a one-shot message anchor", () => {
+    expect(keptPanel({ kind: "sides", mid: "m1", sid: "a", side: "s1", at: "reply-7" })).toEqual({
+      kind: "sides", mid: "m1", sid: "a", side: "s1", kept: true,
+    });
   });
 
   it("keeps the Changes panel at the selected file and scope", () => {
@@ -109,6 +116,8 @@ describe("the memory", () => {
     expect(belongsTo({ kind: "background", mid: "m1", sid: "a" }, B)).toBe(false);
     expect(belongsTo({ kind: "message", mid: "m1", sid: "a", id: "a1#0" }, A)).toBe(true);
     expect(belongsTo({ kind: "message", mid: "m1", sid: "a", id: "a1#0" }, B)).toBe(false);
+    expect(belongsTo({ kind: "sides", mid: "m1", sid: "a", side: "s1" }, A)).toBe(true);
+    expect(belongsTo({ kind: "sides", mid: "m1", sid: "a", side: "s1" }, B)).toBe(false);
     expect(belongsTo(gitA, null)).toBe(false);
     // a Persona chat owns anything but the panels no conversation owns
     expect(ownPanel({ kind: "task", todo: "t1" }, null)).toEqual({ kind: "task", todo: "t1" });
@@ -342,6 +351,63 @@ describe("moving between sessions", () => {
     expect(localStorage.getItem(STORE)).toBeNull();
   });
 
+  it("brings A's saved side question back after switching to B and across reloads, without one-shot anchor", () => {
+    const sideA: SessionPanel = { kind: "sides", mid: "m1", sid: "a", side: "s1", at: "reply-3" };
+    show(A);
+    act(() => openPanel(sideA));
+    show(B);
+    expect(getPanel()).toBeNull();
+    show(A);
+    expect(getPanel()).toEqual({ kind: "sides", mid: "m1", sid: "a", side: "s1", kept: true });
+    // Simulate reload: in-memory state resets, localStorage retains the saved side question.
+    act(() => root.unmount());
+    act(() => closePanel());
+    root = createRoot(host);
+    show(A);
+    expect(getPanel()).toEqual({ kind: "sides", mid: "m1", sid: "a", side: "s1", kept: true });
+    // Explicit close forgets it.
+    act(() => closePanel());
+    show(B);
+    show(A);
+    expect(getPanel()).toBeNull();
+  });
+
+  it("does not bring back an empty side-question placeholder", () => {
+    show(A);
+    act(() => openPanel({ kind: "sides", mid: "m1", sid: "a", side: "empty" }));
+    show(B);
+    expect(getPanel()).toBeNull();
+    show(A);
+    expect(getPanel()).toBeNull();
+    expect(localStorage.getItem(STORE)).toBeNull();
+  });
+
+  it("keeps an unsent side-question draft for this browser tab only, persists once sent, and clears on close or sign-out", () => {
+    show(A);
+    act(() => openPanel({ kind: "sides", mid: "m1", sid: "a", side: "draft:d1" }));
+    show(B);
+    expect(getPanel()).toBeNull();
+    expect(localStorage.getItem(STORE)).toBeNull();
+    show(A);
+    expect(getPanel()).toEqual({ kind: "sides", mid: "m1", sid: "a", side: "draft:d1", kept: true });
+    // Sending replaces the draft tab with a real side session, which persists to localStorage.
+    act(() => openPanel({ kind: "sides", mid: "m1", sid: "a", side: "s-real" }, { replace: true }));
+    show(B);
+    show(A);
+    expect(getPanel()).toEqual({ kind: "sides", mid: "m1", sid: "a", side: "s-real", kept: true });
+    expect(JSON.parse(localStorage.getItem(STORE)!).s["m1/a"].panel).toEqual({
+      kind: "sides", mid: "m1", sid: "a", side: "s-real", kept: true,
+    });
+    // A new draft clears the persisted saved side and is dropped on forgetPanels().
+    act(() => openPanel({ kind: "sides", mid: "m1", sid: "a", side: "draft:d2" }, { replace: true }));
+    expect(localStorage.getItem(STORE)).toBeNull();
+    show(B);
+    expect(getPanel()).toBeNull();
+    forgetPanels();
+    show(A);
+    expect(getPanel()).toBeNull();
+  });
+
   it("brings it back through a page that is not a session", () => {
     show(A);
     act(() => openPanel(gitA));
@@ -494,6 +560,109 @@ describe("moving between Persona chats", () => {
     expect(getPanelHistory()).toEqual([]);
   });
 
+  it("brings a file panel back at the file picked in its tree since (#41275)", () => {
+    const map: Panel = { kind: "file", mid: "m1", sid: "A", path: "/work/map.md", cwd: "/work", line: 3 };
+    show("A");
+    act(() => openPanel(map));
+    notePlace({ mid: "m1", sid: "A", cwd: "/work" }, { file: "/work/page.html" }, "/work/map.md");
+    show("B");
+    act(() => openPanel(task));
+    show("A");
+    // the picked file, without the line asked for in the first one
+    expect(getPanel()).toEqual({ kind: "file", mid: "m1", sid: "A", path: "/work/page.html", cwd: "/work" });
+    // another file opened since is not taken for the one picked before
+    act(() => openPanel({ ...map, path: "/work/other.md" }));
+    show("B");
+    show("A");
+    expect(getPanel()).toEqual({ ...map, path: "/work/other.md" });
+  });
+
+  it("keeps a file picked in one chat out of another that opened the same file (#41361)", () => {
+    // with and without a session of its own: not every place that opens a file names one
+    for (const own of [(sid: string) => ({ sid }), () => ({})]) {
+      localStorage.clear();
+      const map = (sid: string): Panel => ({ kind: "file", mid: "m1", path: "/work/map.md", cwd: "/work", line: 3, ...own(sid) });
+      show("A");
+      act(() => openPanel(map("A")));
+      notePlace({ mid: "m1", sid: "", cwd: "/work" }, { file: "/work/page.html" }, "/work/map.md");
+      show("B");
+      act(() => openPanel(map("B")));
+      show("A"); // B is left before its panel said where it is
+      expect(getPanel()).toMatchObject({ path: "/work/page.html" });
+      show("B");
+      expect(getPanel()).toEqual(map("B"));
+      act(() => closePanel());
+    }
+  });
+
+  describe("a link (#41275)", () => {
+    const link: Panel = { kind: "link", url: "https://example.com/a" };
+    const other: Panel = { kind: "link", url: "https://example.com/b" };
+
+    it("comes back with its chat after the next chat opened a panel of its own", () => {
+      show("A");
+      act(() => openPanel(task));
+      act(() => openPanel(link));
+      show("B");
+      expect(getPanel()).toEqual(link);
+      act(() => openPanel(agent));
+      show("A");
+      expect(getPanel()).toEqual(link);
+      show("B");
+      expect(getPanel()).toEqual(agent);
+      show("A");
+      expect(getPanel()).toEqual(link);
+    });
+
+    it("comes back with its own chat when each chat has one", () => {
+      show("A");
+      act(() => openPanel(link));
+      show("B");
+      act(() => openPanel(other));
+      show("A");
+      expect(getPanel()).toEqual(link);
+      show("B");
+      expect(getPanel()).toEqual(other);
+    });
+
+    it("stays open through pages and chats with no panel, and is not kept as theirs", () => {
+      show("A");
+      act(() => openPanel(link));
+      const opened = getPanel();
+      show("B");
+      show();
+      show("C");
+      show("A");
+      expect(getPanel()).toBe(opened);
+      const kept = JSON.parse(localStorage.getItem(STORE)!).s as Record<string, unknown>;
+      expect(Object.keys(kept)).toEqual([chatKey("A")]);
+    });
+
+    it("is forgotten once closed, in its chat or anywhere it stayed open", () => {
+      for (const at of ["A", "B", undefined]) {
+        show("A");
+        act(() => openPanel(link));
+        show(at);
+        act(() => closePanel());
+        show("C");
+        show("A");
+        expect(getPanel()).toBeNull();
+      }
+    });
+
+    it("opened on a page that is no chat stays open, and leaves what a chat kept alone", () => {
+      seed({ [chatKey("A")]: task });
+      show();
+      act(() => openPanel(link));
+      show("A");
+      expect(getPanel()).toEqual(link);
+      show("B");
+      act(() => closePanel());
+      show("A");
+      expect(getPanel()).toEqual(task);
+    });
+  });
+
   it("clears the back stack on same-key route changes and between non-session routes", () => {
     const link: Panel = { kind: "link", url: "https://example.com" };
     const RoutePage = ({ at, pane }: { at: string; pane: { mid: string; sid: string } | null }) => {
@@ -582,5 +751,21 @@ describe("moving between Persona chats", () => {
     expect(getPanel()).toBeNull();
     show("A");
     expect(getPanel()).toBeNull();
+  });
+
+  it("brings a Persona chat's side question and in-tab draft back when returning", () => {
+    show("A");
+    act(() => openPanel({ kind: "sides", mid: "m1", sid: "A", side: "aside-1" }));
+    show("B");
+    expect(getPanel()).toBeNull();
+    show("A");
+    expect(getPanel()).toEqual({ kind: "sides", mid: "m1", sid: "A", side: "aside-1", kept: true });
+
+    act(() => openPanel({ kind: "sides", mid: "m1", sid: "A", side: "draft:p1" }, { replace: true }));
+    show("B");
+    expect(getPanel()).toBeNull();
+    expect(localStorage.getItem(STORE)).toBeNull();
+    show("A");
+    expect(getPanel()).toEqual({ kind: "sides", mid: "m1", sid: "A", side: "draft:p1", kept: true });
   });
 });

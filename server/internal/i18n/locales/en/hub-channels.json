@@ -11,6 +11,8 @@
   "feature_main_description": "Messages go to the main chat; /new starts a new chat, /list picks a recent one, /main goes back",
   "feature_cards": "Questions and approvals",
   "feature_cards_description": "Sends a card when a chat Lark drives needs an answer or approval",
+  "feature_persona_cards": "Persona-started agents' questions",
+  "feature_persona_cards_description": "Sends cards for questions and approvals from agents and tasks started by Persona, while leaving sessions you opened on your own off Lark",
   "feature_all_cards": "All agents' questions",
   "feature_all_cards_description": "Sends cards for questions and approvals from every agent on your computers",
   "feature_pushes": "Send notifications to Lark too",

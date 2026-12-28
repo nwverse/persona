@@ -4,14 +4,16 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/compaction"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
-	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The assistant's live snapshot (the time, agents waiting, unread chats, today's meetings…) goes at the start of each
@@ -39,7 +41,7 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 		c = n.assistantContext(id)
 	}
 	n.mu.Lock()
-	seen, openIndex := n.ctxSent[id], n.ctxOpenTodoIndex[id]
+	seen, openIndex := n.ctxSent[id], n.assistantState.ctxOpenTodoIndex[id]
 	n.mu.Unlock()
 	block, next, _ := assistant.DeliveryBlock(seen, openIndex, c.Text)
 	snapshot := block != ""
@@ -53,7 +55,14 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 	if c.ViewErrors != "" {
 		block = strings.TrimSpace(block + "\n" + c.ViewErrors)
 	}
+	scope := id
+	if c.clientMsgID != "" {
+		scope, _, _, _ = n.runtimeEchoOrigin(id)
+	}
 	return block, func() {
+		if c.clientMsgID != "" {
+			n.echoes.memories.Record(scope, c.clientMsgID, c.MemoryInjections, time.Now())
+		}
 		n.state.update(id, func(v *sessionState) bool {
 			changed := false
 			if c.Recovery != "" && c.RecoveryID != "" && v.RecoveryPending == c.RecoveryID {
@@ -81,8 +90,26 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 			return
 		}
 		n.mu.Lock()
-		n.ctxSent, n.ctxOpenTodoIndex = assistant.CommitDelivery(n.ctxSent, n.ctxOpenTodoIndex, id, next)
+		n.ctxSent, n.assistantState.ctxOpenTodoIndex = assistant.CommitDelivery(n.ctxSent, n.assistantState.ctxOpenTodoIndex, id, next)
 		n.mu.Unlock()
+	}
+}
+
+// Only a settled, continuing supervisor can reuse its previous decision prefix.
+func (p *assistantProc) supervisionInput(text string, supervised bool, commit func()) (string, func()) {
+	p.mu.Lock()
+	previous, written := p.supervisionDecisions.Begin(supervised && !p.round && !p.workingLocked() &&
+		!p.releaseCompaction && !p.turnInterrupted && p.turnError == "")
+	p.mu.Unlock()
+	if written == nil {
+		return text, commit
+	}
+	text, next := prompts.SupervisionDecisionDelta(text, previous)
+	return text, func() {
+		commit()
+		p.mu.Lock()
+		written(next)
+		p.mu.Unlock()
 	}
 }
 
@@ -100,9 +127,11 @@ func (n *Node) contextOlder(id string, answer contextAnswer) bool {
 	return answer.Revision < n.ctxRev[id]
 }
 
-// contextCompacted forgets what conversation id has seen: its old blocks were summarized away.
+// contextCompacted forgets what conversation id has seen: its old blocks were summarized away,
+// and marks its frozen opening record for replacement on the next start/resume/send.
 func (n *Node) contextCompacted(id string) {
 	n.state.update(id, func(v *sessionState) bool {
+		v.Opening = nodeassistant.MarkOpeningCompacted(v.Opening, v.Guest != nil || v.Visitor)
 		if v.RecoveryHookPending {
 			v.RecoveryHookPending = false
 			return true
@@ -112,8 +141,14 @@ func (n *Node) contextCompacted(id string) {
 	})
 	n.mu.Lock()
 	delete(n.ctxSent, id)
+	p := n.processes.Session(id)
 	// ctxOpenTodoIndex survives only to compare the next full block's index; it is not context the model still has.
 	n.mu.Unlock()
+	if p != nil {
+		p.mu.Lock()
+		p.supervisionDecisions.Reset()
+		p.mu.Unlock()
+	}
 	n.forgetFallback(id)     // the refused turns are summarized away: its own model again (#3788)
 	n.clearModelRecovery(id) // the temporary switch ended with the refused turns (#7824)
 }
@@ -123,27 +158,21 @@ func (n *Node) contextCompacted(id string) {
 // added or gone: a deploy, another phone's tools) writes the whole conversation again, like a different system
 // prompt would. Measured 2026-11-01: one MCP tool fewer, 0 of 275K tokens read from the cache; the same tools with
 // their schema keys in another order, all of it read.
-func (n *Node) toolsAtStart(id string, tools []string, eligible bool) {
-	if n.missingPersonaMCP.Observe(id, tools, eligible) {
-		n.logf("assistant %s: event=missing_persona_mcp persona_tools=0 action=rebuild_on_idle", short(id))
-	}
-	tools = slices.Sorted(slices.Values(tools))
+func (n *Node) toolsAtStart(id string, tools []string, eligible, space bool) string {
+	notice := n.missingPersonaMCP.ObserveStart(id, tools, eligible, space, n.logf)
 	n.mu.Lock()
-	if n.ctxTools == nil {
-		n.ctxTools = map[string][]string{}
-	}
-	before, known := n.ctxTools[id]
-	n.ctxTools[id] = tools
+	added, gone := mcpcatalog.SwapTools(&n.assistantState.ctxTools, id, tools)
 	n.mu.Unlock()
-	if !known || slices.Equal(before, tools) {
-		return
+	if len(added)+len(gone) > 0 {
+		n.logger.Printf("assistant %s: tool catalog attribution event=catalog_change added_count=%d gone_count=%d added=%v gone=%v: its prompt cache starts over", short(id), len(added), len(gone), added, gone)
 	}
-	added, gone := mcpcatalog.DiffTools(before, tools)
-	n.logger.Printf("assistant %s: tools changed since its last start (+%v -%v): its prompt cache starts over", short(id), added, gone)
+	return notice
 }
 
 // contextAnswer is the hub's assistant.context answer (assistantwire.ContextResult).
 type contextAnswer struct {
+	clientMsgID      string
+	MemoryInjections proto.TurnMemoryInjections `json:"memory_injections,omitempty"`
 	// Local request provenance: intentionally empty guest/public input must never trigger a context fetch.
 	requested           bool
 	requestedRecoveryID string
@@ -172,7 +201,7 @@ func (n *Node) assistantContextFor(id, query string) contextAnswer {
 // assistantContextForCwd is assistantContextFor with the conversation's launch directory cwd (falling back to persisted
 // session state when cwd is empty) so a new space conversation gets its space context on the very first turn, before
 // assistant.send returns or sessions.changed publishes the session (#17557).
-func (n *Node) assistantContextForCwd(id, cwd, query string) contextAnswer {
+func (n *Node) assistantContextForCwd(id, cwd, query string, clientMsgID ...string) contextAnswer {
 	if n.peer == nil {
 		return contextAnswer{}
 	}
@@ -181,6 +210,13 @@ func (n *Node) assistantContextForCwd(id, cwd, query string) contextAnswer {
 	st, _ := n.state.get(id)
 	res := contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
 	params := map[string]any{"session_id": id, "recovery_id": st.RecoveryPending, "prepare_recovery": true}
+	cid := ""
+	if len(clientMsgID) > 0 {
+		cid = strings.TrimSpace(clientMsgID[0])
+		if cid != "" {
+			params["client_msg_id"] = cid
+		}
+	}
 	if st.RecoveryPending != "" {
 		params["checkpoint"] = compaction.Recovery(n.dir, id, st.CompactProfile, st.DiscussionLedger)
 	}
@@ -200,6 +236,7 @@ func (n *Node) assistantContextForCwd(id, cwd, query string) contextAnswer {
 		n.logger.Printf("assistant context: %v", err)
 		return contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
 	}
+	res.clientMsgID = cid
 	if res.CompactInstructions != nil {
 		n.state.update(id, func(v *sessionState) bool {
 			if v.CompactProfile == res.CompactProfile && v.CompactInstructions == *res.CompactInstructions {
@@ -227,57 +264,3 @@ func (n *Node) ackViewErrors(id string, receipts json.RawMessage) {
 		n.logger.Printf("assistant view errors ack: %v", err)
 	}
 }
-
-// Snapshot context-delta rules live in the node-free sessionexec/assistant core
-// (W10-1d3). These root identifiers keep the Node delivery path and the
-// white-box tests that exercise turnContext's per-conversation state unchanged.
-
-type snapshotSection struct {
-	key  string
-	text string
-}
-
-func snapshotSections(text string) []snapshotSection {
-	in := assistant.SnapshotSections(text)
-	out := make([]snapshotSection, len(in))
-	for i, s := range in {
-		out[i] = snapshotSection{key: s.Key, text: s.Text}
-	}
-	return out
-}
-
-func sectionKey(line string) string { return assistant.SectionKey(line) }
-
-func sectionRows(text string) (string, []string) { return assistant.SectionRowsText(text) }
-
-func snapshotRowIDs(key, text string) (head string, rows, ids []string, ok bool) {
-	return assistant.SnapshotRowIDs(key, text)
-}
-
-func inlineItems(text string, id func(string) string) (head string, items map[string]string, ids []string, ok bool) {
-	return assistant.InlineItems(text, id)
-}
-
-func inlineTodo(item string) string { return assistant.InlineTodo(item) }
-
-var inlineIDs = map[string]func(string) string{
-	assistant.OpenTodoIndexKey: inlineTodo,
-}
-
-func contextDelta(seen map[string]string, snapshot string) (string, map[string]string) {
-	return assistant.ContextDelta(seen, snapshot)
-}
-
-const (
-	timeSection                    = assistant.TimeSection
-	knowledgeSection               = assistant.KnowledgeSection
-	chineseTopicsSection           = assistant.ChineseTopicsSection
-	englishTopicsSection           = assistant.EnglishTopicsSection
-	japaneseTopicsSection          = assistant.JapaneseTopicsSection
-	chineseLeaderDecisionsSection  = assistant.ChineseLeaderDecisionsSection
-	englishLeaderDecisionsSection  = assistant.EnglishLeaderDecisionsSection
-	japaneseLeaderDecisionsSection = assistant.JapaneseLeaderDecisionsSection
-	quotaSection                   = assistant.QuotaSection
-	listMark                       = assistant.ListMark
-	topicTrailerID                 = assistant.TopicTrailerID
-)

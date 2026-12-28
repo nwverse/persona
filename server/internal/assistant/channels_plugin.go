@@ -4,16 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/channelimages"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/screencard"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskfiles"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"maps"
 	"strings"
 	"time"
 )
@@ -100,21 +105,11 @@ func (e extensionSink) typing(ctx context.Context, on bool) {
 // action is the owner's action the hub handed over with it: what it answers, it answers with that.
 func (s *Service) receiveChannelMessage(ctx context.Context, binding threadBindingRef, m channel.Message, action string, delivery *channelDelivery) (*channel.Run, error) {
 	hooks := s.channelReceiveHooks(ctx, &binding, m.ID, delivery)
-	run, handled, err := channelpace.Receive(ctx, channelPorts{s}, bindingToChannelpace(binding), m, action, hooks)
-	if err != nil {
-		if errors.Is(err, channelpace.ErrAdmissionChanged) {
-			return nil, errChannelAdmissionChanged
-		}
-		var retry *channelpace.Retry
-		if errors.As(err, &retry) {
-			return nil, channelDeliveryRetry{retry.Cause()}
-		}
-		return nil, err
+	run, _, err := channelpace.Receive(ctx, channelPorts{s}, bindingToChannelpace(binding), m, action, hooks)
+	if errors.Is(err, channelpace.ErrAdmissionChanged) {
+		return nil, errChannelAdmissionChanged
 	}
-	if handled {
-		return nil, nil
-	}
-	return run, nil
+	return run, err
 }
 
 // channelReceiveHooks builds the delivery-bound callbacks the receive and command stages share. Every closure names
@@ -208,18 +203,19 @@ func (s *Service) forwardChannelMessage(ctx context.Context, binding threadBindi
 		return nil, err
 	}
 	if delivery != nil {
+		delivery.loop.Watch(turn.Run.MachineID)
+		checkpoint := delivery.checkpoint
 		if turn.Start != nil {
-			if err := s.prepareChannelFirstTurn(ctx, turn.Run.MachineID, turn.Start); err != nil {
+			if err := channelpace.AdoptLease(&checkpoint.LeaseIssuedAt, func() error { return s.prepareChannelFirstTurn(ctx, turn.Run.MachineID, turn.Start) }); err != nil {
 				return nil, err
 			}
 		}
-		checkpoint := delivery.checkpoint
 		checkpoint.Turn = turn
 		if err := s.checkpointChannelDelivery(ctx, binding, delivery, checkpoint); err != nil {
 			return nil, err
 		}
 	}
-	return s.dispatchChannelTurn(ctx, binding, turn, false)
+	return s.dispatchChannelTurn(ctx, binding, turn, delivery, false)
 }
 func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingRef, v channel.View, m channel.Message) (*preparedChannelTurn, error) {
 	turn, err := channelpace.BuildChannelTurn(ctx, channelPorts{s}, bindingToChannelpace(binding), v, m)
@@ -235,9 +231,9 @@ func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingR
 	run := turn.Run()
 	if st := turn.Start(); st != nil {
 		pick, _ := st.Pick().(*models.TierCandidate)
-		return &preparedChannelTurn{Run: run, Start: &channelFirstTurn{
+		return &preparedChannelTurn{Run: run, TransientTarget: turn.TransientTarget(), Start: &channelFirstTurn{
 			Text: st.Text(), Images: st.Images(), Main: st.Main(), Public: st.Public(),
-			DefaultTags: st.DefaultTags(), Pick: pick, Purpose: st.Purpose(),
+			DefaultTags: st.DefaultTags(), Pick: pick, Purpose: st.Purpose(), ModelOverride: st.ModelOverride(),
 		}}, nil
 	}
 	spec := turn.Send()
@@ -248,16 +244,20 @@ func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingR
 	if len(spec.Images()) > 0 {
 		p["images"] = spec.Images()
 	}
+	maps.Copy(p, spec.ModelParams())
 	params, err := s.SendParams(ctx, SendParams{MachineID: run.MachineID, SessionID: run.SessionID, Params: p, ChannelOwner: m.Owner == nil || *m.Owner})
 	if err != nil {
 		return nil, err
 	}
-	return &preparedChannelTurn{Run: run, Send: params}, nil
+	return &preparedChannelTurn{Run: run, TransientTarget: turn.TransientTarget(), Send: params}, nil
 }
 
 // sendOnce sends a message to a conversation under the hub's once-only guard (session.send_once): a message id the
 // chat app delivers again is not sent twice.
 func (s *Service) sendOnce(ctx context.Context, machine string, params map[string]any) error {
+	if sid, _ := params["session_id"].(string); s.healthWriteDisabled(ctx, machine, sid) {
+		return badRequest(errHealthDisabled)
+	}
 	return s.call(ctx, machine, DeviceSessionSendOnce, params, nil)
 }
 
@@ -293,36 +293,12 @@ func (s *Service) lastSeq(ctx context.Context, machine, sid string) int {
 	return s.lastBase(ctx, machine, sid).seq
 }
 
-// uploadBytes saves a file on a machine (its temp directory, like the app's uploads) and returns the path.
-func (s *Service) uploadBytes(ctx context.Context, machine, name string, data []byte) (string, error) {
-	return s.uploadBytesInto(ctx, machine, name, data, "")
-}
-
-// uploadBytesInto is uploadBytes into the node's dest ("": its temp directory; "terminal": uploads/terminal/<date>/,
-// swept after 7 days, node/upload_sweep.go).
+// uploadBytesInto saves a file on a machine and returns the path: in the node's dest ("": its temp directory, like the
+// app's uploads; "terminal": uploads/terminal/<date>/, swept after 7 days, node/upload_sweep.go).
 func (s *Service) uploadBytesInto(ctx context.Context, machine, name string, data []byte, dest string) (string, error) {
-	var begin struct {
-		UploadID string `json:"upload_id"`
-	}
-	params := map[string]any{"name": name, "size": len(data)}
-	if dest != "" {
-		params["dest"] = dest
-	}
-	if err := s.call(ctx, machine, "file.upload.begin", params, &begin); err != nil {
-		return "", err
-	}
-	for off := 0; off < len(data); off += proto.UploadChunkBytes {
-		end := min(off+proto.UploadChunkBytes, len(data))
-		if err := s.call(ctx, machine, "file.upload.chunk", map[string]any{"upload_id": begin.UploadID, "offset": off, "data": data[off:end]}, nil); err != nil {
-			_ = s.call(context.WithoutCancel(ctx), machine, "file.upload.abort", map[string]any{"upload_id": begin.UploadID}, nil)
-			return "", err
-		}
-	}
-	var out proto.UploadedFile
-	if err := s.call(ctx, machine, "file.upload.end", map[string]any{"upload_id": begin.UploadID}, &out); err != nil {
-		return "", err
-	}
-	return out.Path, nil
+	return taskfiles.Upload(ctx, func(ctx context.Context, method string, params, result any) error {
+		return s.call(ctx, machine, method, params, result)
+	}, name, data, dest)
 }
 
 // --- what is asked, in text (asks: text) ---
@@ -336,18 +312,8 @@ func (s *Service) textChannels(ctx context.Context) []channel.View {
 	if err != nil {
 		return nil
 	}
-	var out []channel.View
-	for _, v := range list {
-		if v.Source == channel.SourcePlugin && v.Kind == channel.KindIM && v.State == channel.StateConnected {
-			out = append(out, s.filledChannel(ctx, v))
-		}
-	}
-	return out
+	return channelpace.ConnectedIM(list, func(v channel.View) channel.View { return s.filledChannel(ctx, v) })
 }
-
-// featureOn delegates to the shared channelpace rule; the root name stays so
-// the revision and fan-out tests keep their spelling.
-var featureOn = channelpace.FeatureOn
 
 // channelDrives: channel id drives this conversation — its target, or a run of it is on it.
 func (s *Service) channelDrives(ctx context.Context, id, machine, session string) bool {
@@ -369,50 +335,29 @@ func (s *Service) channelInteraction(ix proto.Interaction) {
 	channelpace.InteractionFanout(context.Background(), channelPorts{s}, ix)
 }
 
-// channelSendTimeout is how long one channel has for what is sent to it, the hub's retries included
-// (extmgr/channels_extension.go). The fan-out helper lives in channelpace and uses the same value.
-const channelSendTimeout = channelpace.ChannelSendTimeout
-
 func (s *Service) askInChannel(ctx context.Context, id string, ix proto.Interaction) {
 	channelpace.AskInChannel(ctx, channelPorts{s}, id, ix)
 }
 
-// channelInteractionDone: a card is over (answered anywhere, withdrawn, expired). What was sent as text cannot be
-// taken back: it only stops waiting, and a reply is then an ordinary message.
-func (s *Service) channelInteractionDone(ix proto.Interaction) { s.channelInteractionEnded(ix, false) }
-
-// channelInteractionEnded is channelInteractionDone; inChat: the card was taken back because the user wrote in the
-// conversation, so their next words are no late answer to it.
-func (s *Service) channelInteractionEnded(ix proto.Interaction, inChat bool) {
-	channelpace.InteractionEnded(context.Background(), channelPorts{s}, ix, inChat)
+// channelInteractionEnded handles a card being over (answered anywhere, withdrawn, expired). What was sent as text
+// cannot be taken back: it only stops waiting, and a reply just after is told so (AnswerAsk). inChat means the card was
+// taken back because the user wrote in the conversation, so their next words are no late answer to it.
+func (s *Service) channelInteractionEnded(ix proto.Interaction, how string, inChat bool) {
+	channelpace.InteractionEnded(context.Background(), channelPorts{s}, ix, how, inChat)
 }
 
-// endedAskFor is how long a reply to a text ask that ended elsewhere is still read as a late answer to it.
-const endedAskFor = channelpace.EndedAskFor
-
-type endedAsk struct {
-	ask *channel.Ask
-	at  time.Time
+// channelInteractionBack: a card that went is back as the same question: the chats that asked it take its answer again.
+func (s *Service) channelInteractionBack(ix proto.Interaction) {
+	s.chans.mu.Lock()
+	s.chans.mem.ReopenScreenEnd(ix)
+	s.chans.mu.Unlock()
+	channelpace.InteractionBack(context.Background(), channelPorts{s}, ix)
+	s.larkModule().AskBack(ix)
 }
 
-// noteEndedLocked remembers a as its channel's latest ask that ended without being answered there.
-func (c *channelsBook) noteEndedLocked(a *channel.Ask) {
-	if c.lastEnded == nil {
-		c.lastEnded = map[string]endedAsk{}
-	}
-	if previous, ok := c.lastEnded[a.Channel]; ok && channelpace.EndedAskStale(previous.ask, a) {
-		return // a delayed terminal event must not replace a newer occurrence's late-answer marker
-	}
-	c.lastEnded[a.Channel] = endedAsk{ask: a, at: c.clock()}
-}
-
-// resolveInteraction answers a card as the user did in channel ch (interactions.resolve), with the owner's action the
-// hub handed over with that message or press there (the hub refuses one without it, or one of another channel):
-// false when it is no longer pending.
-func (s *Service) resolveInteraction(ctx context.Context, ch, id string, r proto.Resolution, action string) (bool, error) {
-	receipt, err := s.resolveInteractionAt(ctx, ch, id, r, action, nil)
-	return receipt.OK, err
-}
+// resolveInteractionAt answers a card as the user did in channel ch (interactions.resolve), with the owner's action the
+// hub handed over with that message or press there (the hub refuses one without it, or one of another channel): not OK
+// when it is no longer pending. expected, when set, is the asking it must still be.
 func (s *Service) resolveInteractionAt(ctx context.Context, ch, id string, r proto.Resolution, action string, expected *time.Time) (assistantwire.InteractionResolveReceipt, error) {
 	var res assistantwire.InteractionResolveReceipt
 	params := map[string]any{"interaction_id": id, "resolution": r, "action": action, "channel": ch}
@@ -423,12 +368,9 @@ func (s *Service) resolveInteractionAt(ctx context.Context, ch, id string, r pro
 	return res, err
 }
 
-// clarifyInteraction sends a question through the channel's owner-action
+// clarifyInteractionAt sends a question through the channel's owner-action
 // verification without resolving the card. The explicit reply target is the
 // card's own chat/message, never the bot's currently selected conversation.
-func (s *Service) clarifyInteraction(ctx context.Context, ch, id, text, clientMsgID, action, chatID, messageID string) (bool, error) {
-	return s.clarifyInteractionAt(ctx, ch, id, text, clientMsgID, action, chatID, messageID, nil)
-}
 func (s *Service) clarifyInteractionAt(ctx context.Context, ch, id, text, clientMsgID, action, chatID, messageID string, expected *time.Time) (bool, error) {
 	var res struct {
 		OK bool `json:"ok"`
@@ -441,10 +383,6 @@ func (s *Service) clarifyInteractionAt(ctx context.Context, ch, id, text, client
 	err := s.appCall(ctx, AppInteractions, assistantwire.InteractionsClarify, params, &res)
 	return res.OK, err
 }
-
-// rewindLastAnswer delegates to the shared channelpace rule; the root name is
-// kept because channels_plugin_test calls it directly.
-var rewindLastAnswer = channelpace.RewindLastAnswer
 
 // --- pushes and the sync mirror ---
 // channelPush sends what notify_user pushed to the phone to the plugin channels with pushes on too.
@@ -490,8 +428,8 @@ func (s *Service) extensionMirrorChecked(ctx context.Context, machine, session s
 	channelpace.MirrorChecked(ctx, channelPorts{s}, machine, session, quietCleared)
 }
 
-// channelLastTurnOf is channelLastTurn with what tells this turn from another with the same words: its last item's ID
-// (else its time), so two runs that asked and answered alike are still two turns.
+// channelLastTurnOf returns the shared mirror identity used for delivery and retries.
+// It distinguishes separate inputs even when their answers use the same words.
 func (s *Service) channelLastTurnOf(ctx context.Context, machine, session string) (string, string, string, bool) {
 	return channelpace.LastTurnOf(ctx, channelPorts{s}, machine, session)
 }
@@ -519,7 +457,7 @@ type channelPorts struct{ s *Service }
 var (
 	_ channelpace.NotifyPort  = channelPorts{}
 	_ channelpace.RoutePort   = channelPorts{}
-	_ channelpace.AskBook     = channelPorts{}
+	_ channelpace.PressPort   = channelPorts{}
 	_ channelpace.CommandPort = channelPorts{}
 	_ channelpace.TurnPort    = channelPorts{}
 )
@@ -554,10 +492,10 @@ func (p channelPorts) Session(ctx context.Context, machine, session string) (pro
 	return p.s.session(ctx, machine, session)
 }
 func (p channelPorts) MirrorRedact(ctx context.Context, sess proto.Session) bool {
-	return p.s.trackPolicy(ctx, spaceOf(sess)).Redact
+	return p.s.trackPolicy(ctx, spaceOf(sess)).Redacts()
 }
-func (p channelPorts) TransientRetryTurn(ctx context.Context, sess proto.Session) bool {
-	return p.s.transientRetryTurn(ctx, sess)
+func (p channelPorts) TransientRetryTurn(ctx context.Context, machine string, sess proto.Session) bool {
+	return p.s.transientRetryPending(ctx, machine, sess)
 }
 func (p channelPorts) LastTurn(ctx context.Context, machine, session string) (string, string, string, bool) {
 	return p.s.channelLastTurnOf(ctx, machine, session)
@@ -572,7 +510,7 @@ func (p channelPorts) Items(ctx context.Context, machine, session string) ([]pro
 	return res.Items, nil
 }
 func (p channelPorts) WatchedMirror(ctx context.Context, items []proto.Item, machine, session string) bool {
-	return channel.WatchedMirror(ctx, busTranscript{s: p.s, machine: machine, session: session}, items, p.s.channelRuns(""), machine, session)
+	return channel.WatchedMirror(ctx, channelpace.NewTranscript(p.s.call, machine, session), items, p.s.channelRuns(""), machine, session)
 }
 func (p channelPorts) BotLang(ctx context.Context) i18n.Lang { return p.s.botLang(ctx) }
 func (p channelPorts) IxSensitive(ctx context.Context, ix proto.Interaction) bool {
@@ -643,31 +581,60 @@ func (p channelPorts) Unlock()                           { p.s.chans.mu.Unlock()
 func (p channelPorts) LoadState(ctx context.Context)     { p.s.loadChannelStateLocked(ctx) }
 func (p channelPorts) StateLoaded() bool                 { return p.s.chans.stLoaded }
 func (p channelPorts) Runs(id string) []channel.Run      { return p.s.channelRuns(id) }
-func (p channelPorts) GenerationLocked(id string) uint64 { return p.s.chans.bindings.generation(id) }
+func (p channelPorts) GenerationLocked(id string) uint64 { return p.s.chans.bindings.Generation(id) }
 func (p channelPorts) EndedForLocked(ix proto.Interaction) bool {
 	return p.s.interactionEndedForLocked(ix)
 }
-func (p channelPorts) Asks() []*channel.Ask                      { return p.s.chans.st.Asks }
-func (p channelPorts) SetAsks(a []*channel.Ask)                  { p.s.chans.st.Asks = a }
-func (p channelPorts) NoteEndedLocked(a *channel.Ask)            { p.s.chans.noteEndedLocked(a) }
+func (p channelPorts) Asks() []*channel.Ask     { return p.s.chans.st.Asks }
+func (p channelPorts) SetAsks(a []*channel.Ask) { p.s.chans.st.Asks = a }
+func (p channelPorts) NoteEndedLocked(a *channel.Ask) {
+	p.s.chans.mem.NoteEnded(a, p.s.chans.clock())
+}
 func (p channelPorts) SaveStateLocked(ctx context.Context) error { return p.s.saveChannelStateLocked() }
 func (p channelPorts) BindingCurrent(b channelpace.Binding) bool {
 	return p.s.chans.bindingCurrent(bindingFromChannelpace(b))
 }
-func (p channelPorts) LastEnded(id string) (*channel.Ask, time.Time, bool) {
-	e, ok := p.s.chans.lastEnded[id]
-	if !ok {
-		return nil, time.Time{}, false
-	}
-	return e.ask, e.at, true
+func (p channelPorts) EndedAsks(id string) []*channel.Ask {
+	return p.s.chans.mem.EndedAsks(id, p.s.chans.clock())
 }
-func (p channelPorts) DeleteLastEnded(id string) { delete(p.s.chans.lastEnded, id) }
-func (p channelPorts) Now() time.Time            { return p.s.chans.clock() }
+func (p channelPorts) ForgetEnded(id string, a *channel.Ask) { p.s.chans.mem.ForgetEnded(id, a) }
+func (p channelPorts) Now() time.Time                        { return p.s.chans.clock() }
+func (p channelPorts) PutAwayIDs() (ids map[string]bool) {
+	p.s.fleet.withLock(func() { ids = screencard.PutAwayIDs(p.s.fleet.screenDetached) })
+	return ids
+}
 func (p channelPorts) PendingIDs(ctx context.Context) map[string]time.Time {
 	return p.s.pendingIDs(ctx)
 }
 func (p channelPorts) ResolveAt(ctx context.Context, ch, askID string, r proto.Resolution, action string, expected *time.Time) (assistantwire.InteractionResolveReceipt, error) {
 	return p.s.resolveInteractionAt(ctx, ch, askID, r, action, expected)
+}
+
+// --- CardPort and PressPort ---
+func (p channelPorts) DrawsButtons(ctx context.Context, id string) bool {
+	v, _ := p.s.pluginChannel(ctx, id)
+	return v.Capabilities.Asks == channel.AsksButtons
+}
+func (p channelPorts) CardRules(ix proto.Interaction) (bool, string) {
+	return ownerSettingsCardID(ix.ID), extmgr.UIConfirmTool
+}
+func (p channelPorts) SendCard(ctx context.Context, id, ref, text, replyTo string, ask *wire.ChannelAsk) (string, error) {
+	v, _ := p.s.pluginChannel(ctx, id)
+	return channelroute.SendCard(ctx, p.channelsApp, v, ref, text, replyTo, ask)
+}
+func (p channelPorts) EditCard(id, messageID, text string) {
+	go channelroute.EditCard(p.channelsApp, p.s.logf, id, messageID, text)
+}
+func (p channelPorts) channelsApp(ctx context.Context, method string, params, result any) error {
+	return p.s.appCall(ctx, AppChannels, method, params, result)
+}
+func (p channelPorts) PendingCards(ctx context.Context) ([]proto.Interaction, error) {
+	return handlerHost{p.s}.FetchInteractions(ctx)
+}
+
+// ChannelPress is channels.press: the owner pressed a button of a question in a plugin's channel.
+func (s *Service) ChannelPress(ctx context.Context, decode func(any) error) (any, error) {
+	return channelpace.PressCall(ctx, channelPorts{s}, decode)
 }
 
 // --- CommandPort ---
@@ -706,7 +673,7 @@ func (p channelPorts) MentionBlock(ctx context.Context, public bool, channelID, 
 	return p.s.tonecards().MentionBlock(ctx, public, channelID, chatKind, chatID, members)
 }
 func (p channelPorts) OwnerToneCard(ctx context.Context, machine, session string) bool {
-	_, owner, _ := p.s.toneSessionBlock(ctx, machine, session, nil, false)
+	_, owner, _, _ := p.s.toneSessionBlock(ctx, machine, session, nil, false)
 	return owner != ""
 }
 func (p channelPorts) FitImage(ctx context.Context, data []byte, max int) ([]byte, string, error) {
@@ -717,7 +684,7 @@ func (p channelPorts) FitImage(ctx context.Context, data []byte, max int) ([]byt
 	return fit.Data, fit.Type, nil
 }
 func (p channelPorts) UploadFile(ctx context.Context, machine, name string, data []byte) (string, error) {
-	return p.s.uploadBytes(ctx, machine, name, data)
+	return p.s.uploadBytesInto(ctx, machine, name, data, "")
 }
 func (p channelPorts) StartModel(ctx context.Context, id, machine, tier string) any {
 	return p.s.channelStartModel(ctx, id, machine, tier)

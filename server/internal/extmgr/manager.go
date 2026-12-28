@@ -25,14 +25,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/cliport"
-	"github.com/nwverse/persona/server/internal/collabwire"
-
 	"github.com/coder/websocket"
-
 	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/exttools"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/cliport"
+	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -40,15 +40,16 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
+	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lcuconfirm"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/remoteimage"
 	"github.com/nwverse/persona/server/internal/secretkey"
-	"github.com/nwverse/persona/server/internal/subscriptions"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -69,9 +70,29 @@ type Options struct {
 	BuiltinBootstraps    map[string]extension.BuiltinBootstrap
 	BuiltinModuleAliases []string
 	ModuleAliasesChanged func()
+	// EnableModule turns the owner's switch of one module on. A claim calls it for the module it claimed.
+	EnableModule func(ctx context.Context, id string) error
 	// Modules seeds this manager's effective module choices before the first live update. The zero value has every
 	// module on.
 	Modules moduleswitch.Set
+	// ClaimedModule is the owning host adapter's exact installation contract and durable authority source for one
+	// module whose records survive package replacement. Nil keeps ordinary extension behavior.
+	ClaimedModule modapi.ClaimedModulePolicy
+	// ClaimMigration executes an explicit owner-confirmed cutover for a claimed module. Nil keeps the read-only
+	// status surface unavailable and prevents any implicit migration.
+	ClaimMigration ClaimMigrationService
+	// HostSpaceBound classifies an extension tool as a product of a host-managed builtin conversation space that
+	// has no manifest track kind. HostSpaceAdmit validates the caller's evidence and binding against the live
+	// installation and the domain's claim state. The extension manager stays domain-neutral: composition supplies
+	// both predicates; nil keeps the declarative track-kind rules only.
+	HostSpaceBound func(extensionID, toolID string) bool
+	HostSpaceAdmit func(ctx context.Context, extensionID, toolID string, call exttools.SpaceCall, binding exttools.SpaceBinding) bool
+	// HostTools lists tool names the assistant owns (built-in prompt definitions) but whose implementation the
+	// composition routes to an active claimed extension runtime. A package manifest cannot declare these names: the
+	// hub reserves their tool family for its own tools, so the composition supplies the declarations and the same
+	// HostSpaceBound/HostSpaceAdmit policy gates discovery and execution. The manager interprets neither domain names
+	// nor access values beyond the wire read/write classification.
+	HostTools func(extensionID string) []HostToolDecl
 	// Dir is the data directory (~/.persona): hub.json, extensions/ in it, and secret.key unless SecretKey says.
 	Dir string
 	// SecretKey is the manager's own key file (the built-in manager's in its directory, managerconf.OwnFile); "":
@@ -114,11 +135,26 @@ type Options struct {
 	// AssistantSocket serves the assistant's WebSocket routes (assistantwire.SocketRoutes: a meeting's audio socket),
 	// which the hub relays here over a relay stream like the extensions' routes; nil: they are 404 (tests).
 	AssistantSocket http.HandlerFunc
-	// RecordingCapture returns the assistant's server-internal meeting capture port; nil when the recording module
-	// is absent or switched off (tests).
-	RecordingCapture func() recordinghost.Capture
-	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change.
-	// It must not block or call back into the registry; nil means no observer.
+	// AudioStreamAdmission applies the Manager writer-lease gate before a migratable audio WebSocket is proxied to a
+	// candidate extension. The legacy Assistant socket applies the same gate itself. nil (tests) admits directly.
+	AudioStreamAdmission func() (release func(), ok bool)
+	// RecordingCapture returns the assistant's server-internal meeting capture port (a recordingwire.Capture);
+	// nil when recording is absent or switched off (tests).
+	RecordingCapture func() any
+	// RecordingBridge returns the independent host-Ports provider for the recording UDS seams. It does not depend on
+	// a live legacy Capture; nil falls back to type-asserting RecordingCapture for older embedders.
+	RecordingBridge func() any
+	// RecordingRuntime is the same Manager-scoped selector used by the Assistant. It decides both candidate seals,
+	// route fail-closed behavior and readiness; nil in older embedders preserves the default legacy seal.
+	RecordingRuntime *meetingbook.RecordingRuntime
+	// RestartManager performs the supervised full Manager restart after a trial selection is committed. Nil refuses
+	// the trial before freezing the current writer; an in-process writer swap is never substituted.
+	RestartManager func()
+	// BuiltinExecutable overrides the binary used for compiled standard extensions. Production leaves it empty and
+	// runs the current personad executable; an integration harness can point it at a separately built personad.
+	BuiltinExecutable string
+	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change, and when the
+	// recording extension starts or stops. It must not block or call back into the registry; nil means no observer.
 	TranscriptionChanged func()
 	// TranscriptionBridgeTarget resolves the owner's chosen transcription contribution ref and the installation
 	// identity that choice is pinned to, for the runtime-instance-scoped transcription stream seam (Wave C2c,
@@ -180,11 +216,15 @@ type Manager struct {
 	meetingsL meetingsLayer
 	// handoffRulesMu: one change of the hand-off rules at a time (secret_handoff_rules.go).
 	handoffRulesMu sync.Mutex
+	// secretUnlockWaits deduplicates and bounds locked-provider unlock waits for browser_run (browser_secrets_wait.go).
+	secretUnlockWaits       browserSecretUnlockWaits
+	secretUnlockWaitTimeout time.Duration
+	secretUnlockNow         func() time.Time
 	// ownerUITokens are the one-use owner tokens ui.action hands extensions granted assistant.entries.write
 	// (rulebook_tokens.go).
 	ownerUITokens ownerUITokens
-	// inboxReads are each source's latest read by the Inbox, for the Inbox Sources pages (inbox_sources.go).
-	inboxReads sourceReads
+	// inboxReads are each source's latest read by the Inbox, for the Inbox Sources pages (sourcesubs/builtin.go).
+	inboxReads sourcesubs.Reads
 	// errReports: the error reports' pipeline (error_reports.go).
 	errReports errorReports
 	// webSpans: each device's web spans this minute (web_telemetry.go).
@@ -193,6 +233,8 @@ type Manager struct {
 	sdkEnvelopes sdkEnvelopeBudget
 	// browserBackends: pluggable BrowserBackend registry for extension browser.machines / browser.run (#12866).
 	browserBackends browserRegistry
+	// cookieSync: ephemeral in-memory AES-256-GCM relay for cross-machine browser cookie sync (browser_cookies_sync.go).
+	cookieSync cookieSyncVault
 	// iphoneTurns: one iphone_do at a time per iPhone, across conversations (iphone.go, iphoneTurn).
 	iphoneTurns sync.Map
 	// iphoneFollowup: bounded follow-up status refreshes while a paired iPhone is "connecting" (iphone.go).
@@ -216,6 +258,9 @@ type Manager struct {
 
 	opts Options
 	cfg  *Config
+	// healthClaimFreeBytes is a test seam for server-side disk-capacity measurement. Production uses the manager data
+	// directory and never trusts client-supplied available_bytes.
+	healthClaimFreeBytes func() (int64, error)
 	// larkxPeerUser overrides the direct-chat peer lookup used by the
 	// same-source send guard; nil uses the concrete *db.DB inbox projection.
 	larkxPeerUser func(ctx context.Context, chatID string) (string, bool, error)
@@ -276,9 +321,9 @@ type Manager struct {
 	// counts restarts through it because a held (effective-off) connector's replacement process does not initialize
 	// until the hold releases.
 	imessageRestartTrace func(id string)
-	subs                 *subscriptions.Service // source subscriptions (subscriptions.go); nil until Run
-	// subsLive is subs once it runs, for the connectors' events, which start before it (connectorChanged).
-	subsLive      atomic.Pointer[subscriptions.Service]
+	// subs are the source subscriptions (subscriptions.go); not running until Run. The connectors' events start before
+	// them (connectorChanged).
+	subs          sourcesubs.Entry
 	connectorsOff sync.Map // connector ID -> true for connectors that default to off
 	migrated      sync.Map
 	githubExt     githubExtREST
@@ -337,6 +382,9 @@ type Manager struct {
 
 	// memorySourcesChangedCb notifies downstream memory caches of live memory.changed events (memory_sources.go).
 	memorySourcesChangedCb atomic.Pointer[func(context.Context)]
+	purgeMu                sync.Mutex
+	purgeOnce              sync.Once
+	purgeWake              chan struct{}
 
 	// kbPostsMu drains admitted connector posts before disabling ingestion and deleting saved content.
 	kbPostsMu sync.RWMutex
@@ -357,8 +405,9 @@ type Manager struct {
 	// cuaSessions is what is known of the Cua Driver session labels the computer tools call under (computer_session.go).
 	cuaSessions cuaSessionBook
 
-	started chan struct{} // closed once Run started everything
-	stopped chan struct{}
+	starting atomic.Bool
+	started  chan struct{} // closed once Run started everything
+	stopped  chan struct{}
 
 	// schedules is the extension job arm/pause loop (#13402, schedules.go); created in New and started from Run.
 	schedules *scheduler
@@ -666,7 +715,8 @@ func (h *Manager) waitInteraction(ctx context.Context, ix proto.Interaction) (pr
 		return proto.Resolution{}, errAssistantOffline
 	}
 	r, err := h.opts.Ask(ctx, ix)
-	if r.Allow != nil && *r.Allow && !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !devicecontrol.SupervisorAllowed(ix, r, time.Now()) && !proto.AutonomousAllowed(ix, r, time.Now()) {
+	autoIx, _ := lcuconfirm.ApprovalCard(ctx, ix)
+	if r.Allow != nil && *r.Allow && !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !devicecontrol.SupervisorAllowed(ix, r, time.Now()) && !proto.AutonomousAllowed(autoIx, r, time.Now()) {
 		r.Allow = nil
 	}
 	if proto.InternalMaintenanceApproval(ix) && r.Remembered {
@@ -795,8 +845,8 @@ func (h *Manager) secretKeyPath() string {
 	return filepath.Join(h.cfg.dir, secretKeyFile)
 }
 
-// RecordingCapture returns the server-internal meeting capture port when the recording module is enabled; nil otherwise.
-func (h *Manager) RecordingCapture() recordinghost.Capture {
+// RecordingCapture returns the server-internal meeting capture port when recording is enabled; nil otherwise.
+func (h *Manager) RecordingCapture() any {
 	if h == nil || h.opts.RecordingCapture == nil {
 		return nil
 	}
@@ -831,5 +881,6 @@ func (h *Manager) SyncModules(modules moduleswitch.Set) {
 		if (h.syncGitHubConnector() || mailChanged) && h.opts.MCPToolsChanged != nil {
 			h.opts.MCPToolsChanged()
 		}
+		h.notifyAssistantToolsNow() // the claimed module's tools come and go with its switch
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 )
 
 const desktopLocal = "eeeeeeee-0000-4000-8000-000000000001" // the app's own id of sidA's session: local_<this>
@@ -17,15 +19,13 @@ const desktopLocal = "eeeeeeee-0000-4000-8000-000000000001" // the app's own id 
 func recordDesktopLinks(t *testing.T, fail error, then func()) <-chan string {
 	t.Helper()
 	links := make(chan string, 4)
-	old := openDesktopLink
-	openDesktopLink = func(_ context.Context, link string) error {
+	t.Cleanup(desktop.OverrideOpenLinkForTest(func(_ context.Context, link string) error {
 		links <- link
 		if then != nil {
 			go then()
 		}
 		return fail
-	}
-	t.Cleanup(func() { openDesktopLink = old })
+	}))
 	return links
 }
 
@@ -51,20 +51,9 @@ func waitSend(t *testing.T, done <-chan error) error {
 	}
 }
 
-func herdrAsked(f *fakeHerdr) string {
-	for _, c := range f.trace() {
-		if strings.Contains(c, "workspace") || strings.Contains(c, "tab.create") || strings.Contains(c, "pane.") {
-			return c
-		}
-	}
-	return ""
-}
-
 func shortDesktopWaits(t *testing.T, open, grace time.Duration) {
 	t.Helper()
-	oldOpen, oldGrace := desktopOpenWait, desktopInboxGrace
-	desktopOpenWait, desktopInboxGrace = open, grace
-	t.Cleanup(func() { desktopOpenWait, desktopInboxGrace = oldOpen, oldGrace })
+	t.Cleanup(desktop.OverrideOpenWaitsForTest(open, grace))
 }
 
 // A session of the desktop app's sidebar that nothing runs is opened in the app, in the background, at its own link;
@@ -174,17 +163,18 @@ func TestADesktopClaudeThatNamesItsInboxLateIsWaitedFor(t *testing.T) {
 	}
 }
 
-// Another claude has the session open (a terminal's without an inbox, a program's): refused as before, the app not
-// asked to start a second one.
+// Another claude has the session open (a terminal's without an inbox, a program's, a terminal's spare, #37657): refused
+// as before, the app not asked to start a second one.
 func TestADesktopSessionAnotherClaudeHasIsNotOpened(t *testing.T) {
-	for _, entrypoint := range []string{"cli", "sdk-ts"} {
+	for _, entrypoint := range []string{"cli", "sdk-ts", "cli spare"} {
 		t.Run(entrypoint, func(t *testing.T) {
+			entrypoint, spare := strings.CutSuffix(entrypoint, " spare")
 			n, f, home := herdrNode(t)
 			noPaneEnv(t)
 			first, _ := useDesktopDirs(t)
 			bgTranscript(t, home, home, sidA, "plan")
 			writeDesktopEntry(t, first, desktopLocal, sidA, false, nil, "")
-			writeOutsideClaude(t, home, sidA, entrypoint, "idle", nil, nil)
+			writeOutsideClaude(t, home, sidA, entrypoint, "idle", nil, map[string]any{"spare": spare})
 			links := recordDesktopLinks(t, nil, nil)
 			f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 			err := waitSend(t, sendWithin(context.Background(), n, sidA, "go on"))
@@ -206,7 +196,7 @@ func TestADesktopSessionRefusals(t *testing.T) {
 		start            bool // the app starts a claude without an inbox
 		links            int
 	}{
-		{"not opened in time", "still there?", desktopOpenFailed, false, 1},
+		{"not opened in time", "still there?", desktop.DesktopOpenFailedCode, false, 1},
 		{"no inbox", "still there?", peerUnsupported, true, 1},
 		{"a command", "/compact", peerCommand, false, 0},
 	} {
@@ -284,7 +274,7 @@ func TestWithoutABackgroundOpenTheIndexIsForTheListAlone(t *testing.T) {
 	shellLaunchers(t)
 	bgTranscript(t, home, home, sidA, "plan")
 	writeDesktopEntry(t, first, desktopLocal, sidA, false, nil, "")
-	if readClaudeDesktopIndex(home).About[sidA].Local == "" {
+	if desktop.ReadIndex(home).About[sidA].Local == "" {
 		t.Fatal("the index was not read")
 	}
 	links := recordDesktopLinks(t, nil, nil)
@@ -301,20 +291,5 @@ func TestWithoutABackgroundOpenTheIndexIsForTheListAlone(t *testing.T) {
 	}
 	if _, added := n.withDesktopLauncher(nil); added {
 		t.Fatal("the app's launcher offered")
-	}
-}
-
-// The index keeps an unarchived session's local id, only in the app's own form (it goes into a link).
-func TestTheIndexKeepsTheAppsOwnID(t *testing.T) {
-	first, third := useDesktopDirs(t)
-	home := t.TempDir()
-	writeDesktopEntry(t, first, desktopLocal, sidA, false, nil, "")
-	writeDesktopEntry(t, third, "ffffffff-0000-4000-8000-000000000002", sidB, false, nil, `,"sessionId":"local_x y"`)
-	x := readClaudeDesktopIndex(home)
-	if got := x.About[sidA].Local; got != "local_"+desktopLocal {
-		t.Errorf("local id %q", got)
-	}
-	if got := x.About[sidB].Local; got != "" {
-		t.Errorf("a malformed id kept: %q", got)
 	}
 }

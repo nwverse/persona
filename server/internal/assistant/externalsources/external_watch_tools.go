@@ -11,10 +11,12 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -53,6 +55,10 @@ type watchSourceInput struct {
 	Senders         []string              `json:"senders,omitempty"`
 	Keywords        []string              `json:"keywords,omitempty"`
 	Mentions        []string              `json:"mentions,omitempty"`
+	ExcludeBots     bool                  `json:"exclude_bots,omitempty"`
+	MatchBodyOnly   bool                  `json:"match_body_only,omitempty"`
+	DelaySeconds    int                   `json:"delay_seconds,omitempty"`
+	RunIf           *w.ExternalWatchRunIf `json:"run_if,omitempty"`
 	OnMatch         w.ExternalWatchAction `json:"on_match,omitempty"`
 	OneShot         bool                  `json:"one_shot,omitempty"`
 	Instruction     string                `json:"instruction,omitempty"`
@@ -82,9 +88,12 @@ func (c *Component) RunWatchTool(ctx context.Context, call w.ToolCall, raw json.
 	if strings.TrimSpace(in.AckText) != "" && slices.Contains([]string{"pause", "resume", "delete"}, in.Action) {
 		return proto.TextResult("ack_text can only be set when creating a rule; to change it, delete the rule and create it again", true)
 	}
+	if in.RunIf != nil && slices.Contains([]string{"pause", "resume", "delete"}, in.Action) {
+		return proto.TextResult("run_if can only be set when creating a rule; to change it, delete the rule and create it again", true)
+	}
 	switch in.Action {
 	case "list":
-		if in.WatchID != "" || in.Ref != nil || len(in.Kinds) != 0 || len(in.Senders) != 0 || len(in.Keywords) != 0 || len(in.Mentions) != 0 || in.OnMatch != "" || in.AckText != "" {
+		if in.WatchID != "" || in.Ref != nil || len(in.Kinds) != 0 || len(in.Senders) != 0 || len(in.Keywords) != 0 || len(in.Mentions) != 0 || in.ExcludeBots || in.MatchBodyOnly || in.DelaySeconds != 0 || in.RunIf != nil || in.OnMatch != "" || in.AckText != "" {
 			return proto.TextResult("list accepts only an optional status filter", true)
 		}
 		var status w.ExternalWatchStatus
@@ -161,10 +170,12 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 		Title:       in.Title,
 		ExternalRef: *in.Ref,
 		PreFilter: w.ExternalPreFilter{
-			Kinds:    in.Kinds,
-			Senders:  in.Senders,
-			Keywords: in.Keywords,
-			Mentions: in.Mentions,
+			Kinds:         in.Kinds,
+			Senders:       in.Senders,
+			Keywords:      in.Keywords,
+			Mentions:      in.Mentions,
+			ExcludeBots:   in.ExcludeBots,
+			MatchBodyOnly: in.MatchBodyOnly,
 		},
 		OnMatch:         in.OnMatch,
 		OneShot:         in.OneShot,
@@ -174,11 +185,22 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 		NewConversation: in.NewConversation,
 		Space:           space,
 		AckText:         in.AckText,
+		RunIf:           in.RunIf,
+		DelaySeconds:    in.DelaySeconds,
 	}
 	normalized, err := externalbindingadapt.WatchInput(spec)
 	if err != nil {
 		return "", err
 	}
+	if normalized.RunIf != nil {
+		if risk, _ := autonomy.ClassifyParkWatchCommand(normalized.RunIf.Command); risk == "forbidden" {
+			return "", errors.New("forbidden run_if")
+		}
+	}
+	// Server-derived provenance from the #34993 caller marks on the dispatch context, never from the client arguments:
+	// the wake opens the same non-owner/visitor tree.
+	normalized.CreatorDMVisitor = requestrole.Visitor(ctx)
+	normalized.CreatorVisitor = normalized.CreatorDMVisitor != "" || requestrole.NotOwner(ctx)
 	l := c.host.Lang(ctx)
 	if normalized.Title == "" {
 		normalized.Title = inboxview.WatchSourceLabel(l, normalized.ExternalRef)
@@ -194,11 +216,12 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 		return string(raw), err
 	}
 	autoReply := normalized.AckText != ""
-	if !autoReply && c.watchOwnerConsentVerified(ctx, call.MachineID, call.SessionID, in.UserRequested, false, "", normalized.Title) {
+	requiresOwnerCard := autoReply || normalized.RunIf != nil
+	if !requiresOwnerCard && c.watchOwnerConsentVerified(ctx, call.MachineID, call.SessionID, in.UserRequested, false, "", normalized.Title) {
 		return apply(ctx)
 	}
 	summary := schedule.ExternalWatchApprovalSummary(l, false, inboxview.WatchSourceLabel(l, normalized.ExternalRef), normalized)
-	if !autoReply && cardpolicy.InternalWatchEligible(c.host.InternalFleetAutonomyCallerOK(ctx, call.MachineID, call.SessionID), space, normalized.Space, string(normalized.OnMatch)) {
+	if !requiresOwnerCard && cardpolicy.InternalWatchEligible(c.host.InternalFleetAutonomyCallerOK(ctx, call.MachineID, call.SessionID), space, normalized.Space, string(normalized.OnMatch)) {
 		var out string
 		err := c.host.AuditFleetAutonomy(ctx, call.MachineID, call.SessionID, WatchTool, "watch_source.create", string(id), summary,
 			json.RawMessage("null"), reversibleSettingJSON(normalized), WatchTool,
@@ -269,13 +292,19 @@ func (c *Component) resumeExternalWatchTool(ctx context.Context, call w.ToolCall
 		raw, err := json.Marshal(map[string]any{"watch": saved})
 		return string(raw), err
 	}
+	if existing.RunIf != nil {
+		if risk, _ := autonomy.ClassifyParkWatchCommand(existing.RunIf.Command); risk == "forbidden" {
+			return "", errors.New("forbidden run_if")
+		}
+	}
 	autoReply := existing.AckText != ""
-	if !autoReply && c.watchOwnerConsentVerified(ctx, call.MachineID, call.SessionID, in.UserRequested, true, string(existing.ID), existing.Title) {
+	requiresOwnerCard := autoReply || existing.RunIf != nil
+	if !requiresOwnerCard && c.watchOwnerConsentVerified(ctx, call.MachineID, call.SessionID, in.UserRequested, true, string(existing.ID), existing.Title) {
 		return apply(ctx)
 	}
 	l := c.host.Lang(ctx)
 	summary := schedule.ExternalWatchApprovalSummary(l, true, inboxview.WatchSourceLabel(l, existing.ExternalRef), existing.ExternalWatchInput)
-	if !autoReply && cardpolicy.InternalWatchEligible(c.host.InternalFleetAutonomyCallerOK(ctx, call.MachineID, call.SessionID), space, existing.Space, string(existing.OnMatch)) {
+	if !requiresOwnerCard && cardpolicy.InternalWatchEligible(c.host.InternalFleetAutonomyCallerOK(ctx, call.MachineID, call.SessionID), space, existing.Space, string(existing.OnMatch)) {
 		var out string
 		err := c.host.AuditFleetAutonomy(ctx, call.MachineID, call.SessionID, WatchTool, "watch_source.resume", string(existing.ID), summary,
 			reversibleSettingJSON(existing.Status), reversibleSettingJSON(w.ExternalWatchActive), WatchTool,

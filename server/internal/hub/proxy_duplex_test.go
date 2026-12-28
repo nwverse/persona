@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
 
@@ -59,12 +61,12 @@ func startStreamingExtension(t *testing.T, sock string) {
 	t.Cleanup(func() { _ = srv.Close() })
 }
 
-// heldServer serves hub's routes as its listeners do (idleBodies(h.routes()), public.go) over HTTP/1.1 only, as the
+// heldServer serves hub's routes as its listeners do (hubedge.IdleBodies(h.routes()), public.go) over HTTP/1.1 only, as the
 // plain listener and a front proxy reach the hub, with the end of each request body held back until the answer has
 // started (testkit.HoldBodyEnd). public marks its connections as a public front proxy's; otherwise they are loopback.
 func heldServer(t *testing.T, hub *voiceMeshHub, public bool) *httptest.Server {
 	t.Helper()
-	srv := httptest.NewUnstartedServer(testkit.HoldBodyEnd(idleBodies(hub.h.routes())))
+	srv := httptest.NewUnstartedServer(testkit.HoldBodyEnd(hubedge.IdleBodies(hub.h.routes())))
 	if public {
 		srv.Config.ConnContext = func(ctx context.Context, _ net.Conn) context.Context {
 			return context.WithValue(ctx, publicProxyKey{}, true)
@@ -117,8 +119,8 @@ func TestHubRelayedBodyOutlivesTheAnswer(t *testing.T) {
 		cases = append(cases,
 			// memberForward → meshForwardTo (peer_http.go): the mesh's proxy streams every body.
 			relayCase{"a member passes a request on to its center" + where, memberHeld.URL, memberTok, "/api/v1/extensions/voice/stream", 64, nil},
-			// serveMemberVoiceRoute (voice_fallback.go) keeps /speak bodies up to voiceSpeakBodyLimit; a larger one streams.
-			relayCase{"a member passes a large /speak on to its center" + where, memberHeld.URL, memberTok, "/api/v1/extensions/voice/speak", voiceSpeakBodyLimit + 1, nil},
+			// serveMemberVoiceRoute (voice_fallback.go) keeps /speak bodies up to that limit; a larger one streams.
+			relayCase{"a member passes a large /speak on to its center" + where, memberHeld.URL, memberTok, "/api/v1/extensions/voice/speak", federation.VoiceSpeakBodyLimit + 1, nil},
 			// relayTo (extensions_link.go) keeps bodies up to relayRetryBodyLimit for a retry; a larger one streams.
 			relayCase{"a hub relays a large body to its manager" + where, centerHeld.URL, centerTok, "/api/v1/extensions/voice/stream", relayRetryBodyLimit + 1, nil})
 	}

@@ -17,12 +17,14 @@ import Testing
         var committed = layout(a, "after")
         committed.baseline = [bucket(scope.rawValue, entries: [recommended(entry)])]
         committed.overrides = [bucket(scope.rawValue, entries: [.init(id: entry, visibility: .pinned)])]
+        var current = initial
         var patches: [UIPlacementPatch] = []
         // A different assistant may keep serving its private layout while the public owner is offline.
         await reader.hello(hello, privateManager: a, write: {
             patches.append($0)
+            current = committed
             return try JSON.encoder.encode(UIPlacementReceipt(layout: committed))
-        }) { try answer(initial) }?.value
+        }) { try answer(current) }?.value
         #expect(reader.editor(for: entry).status == .ready)
         #expect(SavedPromptPlacement.visibility(prompt.id, in: reader.projection) == .more)
         #expect(SavedPromptPlacement.pinned(in: reader.projection, library: [prompt]).isEmpty)

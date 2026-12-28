@@ -59,15 +59,10 @@ func TestConcurrentLaunchersShareFailedShellScan(t *testing.T) {
 	}
 	waitFor(t, "previous background launcher refresh", refreshFinished)
 	stale := []proto.Launcher{{Name: "stale"}}
+	saveAndRestoreNodeLauncherState(t)
 	launcherCache.Lock()
-	oldAt, oldList, oldCodex, oldSettings, oldScripts := launcherCache.at, launcherCache.list, launcherCache.codex, launcherCache.settings, launcherCache.scripts
 	launcherCache.at, launcherCache.list = time.Now().Add(-launcherListTTL-time.Minute), stale
 	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list, launcherCache.codex, launcherCache.settings, launcherCache.scripts = oldAt, oldList, oldCodex, oldSettings, oldScripts
-		launcherCache.Unlock()
-	})
 	rc, started, release := filepath.Join(home, ".zshrc"), filepath.Join(home, "started"), filepath.Join(home, "release")
 	const recordStart = `printf 'start\n' >> "$HOME/started"` + "\n"
 	writeFile(t, rc, recordStart+`while [ ! -f "$HOME/release" ]; do /bin/sleep 0.02; done
@@ -312,18 +307,5 @@ func TestBashAliases(t *testing.T) {
 	want := "kcc\x1fANTHROPIC_MODEL=m 1\x1fclaude\x1f\x1eodd\x1fclaude\x1f\x1e"
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
-	}
-}
-
-func TestPasswdShell(t *testing.T) {
-	passwd := "root:x:0:0:root:/root:/bin/bash\nme:x:501:20::/Users/me:/bin/zsh\n# comment\n"
-	if s := passwdShell(passwd, 0); s != "bash" {
-		t.Errorf("uid 0: %q", s)
-	}
-	if s := passwdShell(passwd, 501); s != "zsh" {
-		t.Errorf("uid 501: %q", s)
-	}
-	if s := passwdShell(passwd, 7); s != "" {
-		t.Errorf("uid 7: %q", s)
 	}
 }

@@ -9,11 +9,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 )
-
-// connectorNotFound: the connector's error for a 404 or 422 ("GitHub GET <path>: 404 …").
-var connectorNotFound = lazyre.New(`: (404|422)\b`)
 
 // compareEmptyPage is a page number well past page 1; GitHub caps a compare at 10,000 commits.
 const compareEmptyPage = 1000
@@ -23,18 +20,25 @@ func Get(ctx context.Context, base string, client *http.Client, via func(context
 	return GetWithConfig(ctx, base, client, via, "", path, out)
 }
 
-// GetWithConfig reads through the connector, a verified official GitHub CLI (honoring PERSONA_GITHUB_CLI or
-// manager.json github.cli_path and scanning past same-named non-GitHub executables on PATH), environment tokens,
-// or an optional manager.json github.token_file. Production never falls back to anonymous HTTP.
+// GetWithConfig reads through the connector, then a verified official GitHub CLI (honoring PERSONA_GITHUB_CLI or
+// manager.json github.cli_path and scanning past same-named non-GitHub executables on PATH). The CLI result is final.
+// Only when no official CLI is available does it use environment tokens or an optional manager.json github.token_file.
+// Production never falls back to anonymous HTTP.
 func GetWithConfig(ctx context.Context, base string, client *http.Client, via func(context.Context, string, any) (bool, error), configPath, path string, out any) error {
 	if via != nil {
 		if ok, err := via(ctx, path, out); ok {
 			if err != nil {
-				if m := connectorNotFound.FindStringSubmatch(err.Error()); m != nil {
-					if m[1] == "422" {
-						return ErrUnprocessable
+				text := err.Error()
+				for i, code := range httpstatus.Codes(text) {
+					if !strings.HasSuffix(text[:i], ": ") {
+						continue
 					}
-					return ErrNotFound
+					switch code {
+					case "422":
+						return ErrUnprocessable
+					case "404":
+						return ErrNotFound
+					}
 				}
 			}
 			return err
@@ -42,23 +46,19 @@ func GetWithConfig(ctx context.Context, base string, client *http.Client, via fu
 	}
 	token := ""
 	if base == "https://api.github.com" {
+		cliPath, cliReason, err := resolveCLI(ctx, configPath)
+		if err != nil {
+			return fmt.Errorf("GitHub CLI identification interrupted: %w", err)
+		}
+		if cliPath != "" {
+			return cliGetAt(ctx, cliPath, path, out)
+		}
 		token = envToken()
 		if token == "" {
 			tok, tokenConfigured, tokErr := readTokenFile(configPath)
 			if tokenConfigured && tokErr == nil && tok != "" {
 				token = tok
 			} else {
-				cliPath, cliReason, err := resolveCLI(ctx, configPath)
-				if err != nil {
-					return fmt.Errorf("GitHub CLI identification interrupted: %w", err)
-				}
-				if cliPath != "" {
-					cliErr := cliGetAt(ctx, cliPath, path, out)
-					if cliErr != nil && errors.Is(cliErr, ErrUnconfigured) && tokenConfigured && tokErr != nil {
-						return fmt.Errorf("%w: %s (no anonymous fallback)", ErrUnconfigured, tokErr.Error())
-					}
-					return cliErr
-				}
 				if tokenConfigured && tokErr != nil {
 					return fmt.Errorf("%w: %s (no anonymous fallback)", ErrUnconfigured, tokErr.Error())
 				}

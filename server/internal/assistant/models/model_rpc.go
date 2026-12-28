@@ -135,6 +135,13 @@ type CheckedCall struct {
 	schema            map[string]any
 	Timeout           time.Duration `json:"-"`
 	continueOnRefusal bool
+	disableThinking   bool
+}
+
+// WithoutThinking asks the model to skip reasoning for this call only.
+func (c CheckedCall) WithoutThinking() CheckedCall {
+	c.disableThinking = true
+	return c
 }
 
 // WithContinueOnRefusal returns a copy of c that allows candidate failover after a content-policy refusal.
@@ -335,6 +342,7 @@ func (s *Component) attemptModel(ctx context.Context, client *ai.Client, c Check
 	p := c.P
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	req.DisableThinking = req.DisableThinking || c.disableThinking
 	req.CacheSystem = p.CacheSystem
 	req.System, req.Messages, req.MessageParts, req.MaxTokens = c.system, c.Turns, c.messageParts, p.MaxTokens
 	// Forward the optional sampling temperature as-is. The ai layer owns the
@@ -464,9 +472,21 @@ func ModelCallError(ctx context.Context, l i18n.Lang, err error) error {
 		return &rpc.Error{Code: assistantwire.CodeModelTimeout, Message: "model.complete: timed out"}
 	}
 	if explanation := directCallFailureExplanation(l, err); explanation != "" {
-		return &rpc.Error{Code: assistantwire.CodeModelFailed, Message: "model.complete: " + explanation + ": " + err.Error()}
+		return &rpc.Error{Code: assistantwire.CodeModelFailed, Message: "model.complete: " + explanation + ": " + err.Error(),
+			Data: modelFailedData(err)}
 	}
-	return &rpc.Error{Code: assistantwire.CodeModelFailed, Message: "model.complete: " + err.Error()}
+	return &rpc.Error{Code: assistantwire.CodeModelFailed, Message: "model.complete: " + err.Error(), Data: modelFailedData(err)}
+}
+
+// modelFailedData is model_failed's optional data: the upstream HTTP status code when err carries one. Non-HTTP
+// failures keep no data, exactly as before.
+func modelFailedData(err error) json.RawMessage {
+	httpStatus := ai.HTTPStatus(err)
+	if httpStatus <= 0 {
+		return nil
+	}
+	data, _ := json.Marshal(assistantwire.ModelFailed{HTTPStatus: httpStatus})
+	return data
 }
 
 func validModelImageMIME(mime assistantwire.ModelImageMimeType) bool {

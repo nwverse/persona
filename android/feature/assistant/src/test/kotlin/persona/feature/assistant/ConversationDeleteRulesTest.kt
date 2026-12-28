@@ -66,13 +66,99 @@ class ConversationDeleteRulesTest {
 
         assertFalse(conversationDeleteAllowed(side, supported = false, main = mainKey))
         assertTrue(conversationDeleteAllowed(side, supported = true, main = mainKey))
+        assertFalse(conversationDeleteAllowed(side.copy(unlisted = true), supported = true, main = mainKey))
         assertTrue(conversationDeleteAllowed(side.copy(archived = true), supported = true, main = mainKey))
+        assertFalse(conversationDeleteAllowed(side, supported = true, main = mainKey, pinned = true))
+        assertFalse(conversationDeleteAllowed(side, supported = true, main = mainKey, leader = true))
+        assertTrue(conversationDeleteAllowed(side, supported = true, main = mainKey, pinned = false, leader = false))
         assertFalse(conversationDeleteAllowed(main, supported = true, main = mainKey))
         assertFalse(conversationDeleteAllowed(sameIdOtherMachine, supported = true, main = mainKey))
         assertFalse(conversationDeleteAllowed(supervisor, supported = true, main = mainKey, builtIn = "bg-sup"))
         assertFalse(conversationDeleteAllowed(side.copy(deleted = true), supported = true, main = mainKey))
         assertFalse(conversationDeleteAllowed(Session("", "side"), supported = true, main = mainKey))
         assertFalse(conversationDeleteAllowed(Session("hub", ""), supported = true, main = mainKey))
+    }
+
+    @Test fun pinnedAndLeaderSnapshotHelpersProtectConversationsUntilUnpinned() {
+        val side = Session("hub", "side", title = "Side", status = "idle")
+        val lead = Session("hub", "lead-1", title = "Lead", status = "idle")
+        val pinnedSnap = AssistantSnapshot(
+            mainSession = mainKey,
+            conversations = listOf(side, lead),
+            leaders = listOf("lead-1"),
+            conversationPins = listOf(persona.core.contracts.api.ConversationPin("side", "hub")),
+            conversationPinsSupported = true,
+            conversationPinsOrthogonal = true,
+        )
+        assertTrue(isConversationPinnedForDelete(side, pinnedSnap))
+        assertFalse(conversationDeleteAllowed(
+            side,
+            supported = true,
+            main = mainKey,
+            pinned = isConversationPinnedForDelete(side, pinnedSnap),
+            leader = isConversationLeaderForDelete(side, pinnedSnap),
+        ))
+        assertTrue(isConversationLeaderForDelete(lead, pinnedSnap))
+        assertFalse(conversationDeleteAllowed(
+            lead,
+            supported = true,
+            main = mainKey,
+            pinned = isConversationPinnedForDelete(lead, pinnedSnap),
+            leader = isConversationLeaderForDelete(lead, pinnedSnap),
+        ))
+        val unpinnedSnap = pinnedSnap.copy(conversationPins = emptyList())
+        assertFalse(isConversationPinnedForDelete(side, unpinnedSnap))
+        assertTrue(conversationDeleteAllowed(
+            side,
+            supported = true,
+            main = mainKey,
+            pinned = isConversationPinnedForDelete(side, unpinnedSnap),
+            leader = isConversationLeaderForDelete(side, unpinnedSnap),
+        ))
+    }
+
+    @Test fun sidebarGroupedConversationsAreProtectedUntilRemovedFromGroupWhileLooseTagsRemainDeletable() {
+        val grouped = Session("hub", "grp-1", title = "Grouped", status = "idle", tags = listOf("Planning"))
+        val looseTagged = Session("hub", "loose-1", title = "Loose", status = "idle", tags = listOf("budget"))
+        val archivedGrouped = Session("hub", "arch-1", title = "Archived", status = "idle", archived = true, tags = listOf("Planning"))
+        val snap = AssistantSnapshot(
+            mainSession = mainKey,
+            conversations = listOf(grouped, looseTagged, archivedGrouped),
+            conversationGroups = persona.core.contracts.api.ConversationGroupsSetting(
+                entries = listOf(persona.core.contracts.api.ConversationGroup("Planning", "blue")),
+                supported = true,
+            ),
+            conversationGroupsConditional = true,
+        )
+        assertTrue(isConversationGroupedForDelete(grouped, snap))
+        assertFalse(conversationDeleteAllowed(
+            grouped,
+            supported = true,
+            main = mainKey,
+            grouped = isConversationGroupedForDelete(grouped, snap),
+        ))
+        assertFalse(isConversationGroupedForDelete(looseTagged, snap))
+        assertTrue(conversationDeleteAllowed(
+            looseTagged,
+            supported = true,
+            main = mainKey,
+            grouped = isConversationGroupedForDelete(looseTagged, snap),
+        ))
+        assertFalse(isConversationGroupedForDelete(archivedGrouped, snap))
+        assertTrue(conversationDeleteAllowed(
+            archivedGrouped,
+            supported = true,
+            main = mainKey,
+            grouped = isConversationGroupedForDelete(archivedGrouped, snap),
+        ))
+        val ungroupedChat = grouped.copy(tags = emptyList())
+        assertFalse(isConversationGroupedForDelete(ungroupedChat, snap))
+        assertTrue(conversationDeleteAllowed(
+            ungroupedChat,
+            supported = true,
+            main = mainKey,
+            grouped = isConversationGroupedForDelete(ungroupedChat, snap),
+        ))
     }
 
     private class StubHub(

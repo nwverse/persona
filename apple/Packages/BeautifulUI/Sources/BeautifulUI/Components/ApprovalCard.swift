@@ -117,6 +117,9 @@ public struct ApprovalCardOptions: Sendable {
     public var isSending = false
     /// The host owns the delivery status. Keep the form and its answers instead of showing a sent receipt.
     public var keepsQuestions = false
+    /// The card cannot be answered from here: disable choices, custom text, skip, and submit while keeping scrolling,
+    /// reading disclosures in `context`, and multi-question paging usable (#42000).
+    public var locksAnswers = false
 
     public init() {}
 }
@@ -373,10 +376,10 @@ public struct ApprovalCard<Context: View>: View {
                         .contentShape(.rect(cornerRadius: theme.radii.control))
                     }
                     .buttonStyle(PressHighlightStyle(radius: theme.radii.control, color: theme.colors.hover))
-                    .disabled(!choice.isEnabled)
+                    .disabled(!choice.isEnabled || options.locksAnswers)
                     .accessibilityAddTraits(on ? .isSelected : [])
                 }
-                if question.allowsCustom {
+                if question.allowsCustom && !options.locksAnswers {
                 TextField(question.customPlaceholder ?? customPlaceholder, text: Binding(
                     get: { answers.custom[qIndex] ?? "" },
                     set: { text in answers.setCustom(text, in: qIndex, kind: question.kind) }
@@ -397,7 +400,7 @@ public struct ApprovalCard<Context: View>: View {
 
     private var footer: some View {
         HStack(spacing: 12) {
-            if let onSkip, let skipLabel {
+            if let onSkip, let skipLabel, !options.locksAnswers {
                 Button {
                     guard !options.isSending else { return }
                     advanceTask?.cancel()
@@ -427,7 +430,7 @@ public struct ApprovalCard<Context: View>: View {
             }
             Spacer(minLength: 0)
             HStack(spacing: 6) {
-                if let skipLabel, onSkip == nil {
+                if let skipLabel, onSkip == nil, !options.locksAnswers {
                 Button(skipLabel) {
                     if isLast {
                         withAnimation(BUIMotion.standard) { open = false }
@@ -445,7 +448,7 @@ public struct ApprovalCard<Context: View>: View {
                     }
                 }
                     .buttonStyle(.bui(.accent, growsWithText: options.maxHeight != nil))
-                    .disabled(!answers.hasAnswer(index))
+                    .disabled(options.locksAnswers ? isLast : !answers.hasAnswer(index))
             }
             .padding(.trailing, -2)
         }
@@ -469,6 +472,7 @@ public struct ApprovalCard<Context: View>: View {
     // MARK: Actions
 
     private func pick(_ option: Int, question: ApprovalQuestion) {
+        guard !options.locksAnswers else { return }
         withAnimation(.easeInOut(duration: 0.2)) {
             answers.toggle(option, in: index, kind: question.kind)
         }
@@ -492,6 +496,7 @@ public struct ApprovalCard<Context: View>: View {
 
     private func advance() {
         if isLast {
+            guard !options.locksAnswers else { return }
             advanceTask?.cancel()
             customFocused = false
             if !options.keepsQuestions { withAnimation(BUIMotion.popIn) { sent = true } }

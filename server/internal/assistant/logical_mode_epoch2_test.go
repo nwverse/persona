@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -33,9 +34,9 @@ func logicalTurn(t *testing.T, s *Service, p map[string]any) map[string]any {
 	if p == nil {
 		p = map[string]any{"text": "continue"}
 	}
-	handled, err := s.logicalSendModel(t.Context(), "server", "side-chat", p)
+	handled, err := s.resolveLogicalSendModel(t.Context(), "server", "side-chat", p, "", false, false)
 	if err != nil || !handled {
-		t.Fatalf("logicalSendModel: handled=%v err=%v", handled, err)
+		t.Fatalf("resolveLogicalSendModel: handled=%v err=%v", handled, err)
 	}
 	return p
 }
@@ -116,6 +117,25 @@ func TestLogicalModelPickAfterSwitchReachesTheNextSend(t *testing.T) {
 	}
 }
 
+// A follow-up moves the conversation to a default of another agent, unless its task has a model or tier of its own.
+func TestLogicalTaskFollowupWithItsOwnTierStays(t *testing.T) {
+	for tier, moves := range map[string]bool{"": true, "deep": false} {
+		s, f, d := acceptedPair(t, "codex")
+		f.answerNode("assistant.segment.check", func(string, json.RawMessage) (any, error) {
+			return segmentTarget{Registered: true, Engine: "claude", Prepare: true, SupervisionPolicy: true}, nil
+		})
+		setSettings(t, s, func(cfg *Settings) { cfg.FollowDefaultsAcrossAgents = new(true) })
+		setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude"})
+		setTasks(s, schedule.Task{ID: "routine", Tier: tier, RunMachineID: "server", RunSessionID: "side-chat"})
+		clearErr := d.SetConversationPick(t.Context(), "server", "side-chat", 2, db.ConversationPick{Launcher: "codex"})
+		source := schedule.TaskMessageSource(schedule.Task{Repeat: schedule.RepeatOnce, SessionID: "side-chat"})
+		err := s.sendModel(t.Context(), "server", "side-chat", map[string]any{"text": "report", "message_source": source}, s.lang(t.Context()))
+		if c, _ := d.LogicalConversation(t.Context(), "server", "side-chat"); clearErr != nil || err != nil || (c.Switch != nil) != moves {
+			t.Fatalf("tier %q: switch %+v (%v, %v), want one %v", tier, c.Switch, clearErr, err, moves)
+		}
+	}
+}
+
 // A model or effort the message itself carries wins over the segment's, and is fingerprinted too.
 func TestLogicalSendAfterSwitchKeepsTheMessagesOwnChoice(t *testing.T) {
 	s, _, _ := acceptedPair(t, "codex")
@@ -141,7 +161,7 @@ func TestLogicalSendModelLeavesAnUnswitchedConversationAlone(t *testing.T) {
 		t.Fatalf("fixture epoch = %d", c.Epoch)
 	}
 	p := map[string]any{"text": "continue"}
-	handled, err := s.logicalSendModel(t.Context(), "server", "side-chat", p)
+	handled, err := s.resolveLogicalSendModel(t.Context(), "server", "side-chat", p, "", false, false)
 	if handled || err != nil || len(p) != 1 {
 		t.Fatalf("epoch 1: handled=%v err=%v params=%v", handled, err, p)
 	}

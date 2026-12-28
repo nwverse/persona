@@ -1,10 +1,12 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"net/http"
 	"slices"
 	"strings"
@@ -12,10 +14,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -29,17 +34,7 @@ import (
 // assistant_offline. The hub keeps checking what a device may do (an answer-only device's answers) before it relays,
 // and answers the lists itself from what the manager told it (GET /api/v1/interactions, GET /api/v1/sessions).
 
-// FleetRoutes are those routes.
-var FleetRoutes = []string{
-	"POST /api/v1/interactions/{id}/resolve",
-	"POST /api/v1/interactions/{id}/clarify",
-	"POST /api/v1/interactions/{id}/reanswer",
-	"POST /api/v1/interactions/{id}/seen",
-	"GET /api/v1/interactions/history",
-	"POST /api/v1/sessions/{mid}/{sid}/seen",
-}
-
-// fleetHandler serves FleetRoutes, the rest going to next.
+// fleetHandler serves those routes, the rest going to next.
 func (s *Service) fleetHandler(next http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/interactions/{id}/resolve", func(w http.ResponseWriter, r *http.Request) {
@@ -102,7 +97,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 					// A client without the queued receipt would close the card on any 2xx.
 					apierr.WriteCode(w, http.StatusConflict, "answer_queued", i18n.Err("assistant-codex_delivery.queued"))
 				}
-			case errors.Is(err, errCodexTerminalReview), errors.Is(err, errCodexTerminalOnly):
+			case cardanswer.IsReadOnly(err):
 				apierr.WriteCode(w, http.StatusConflict, "terminal_only", err)
 			case errors.Is(err, errNativeQuestionUnavailable):
 				apierr.WriteCode(w, http.StatusConflict, "question_source_unavailable", i18n.Err("assistant-codex_delivery.unavailable_source"))
@@ -126,7 +121,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 				apierr.WriteCode(w, http.StatusForbidden, proto.CodeSecretRunEnvElsewhere, err)
 			case errors.Is(err, errNotPending):
 				s.writeEnded(r.Context(), w, id, res, err, r.Header.Get(RoleHeader) == roleExtension)
-			case errors.Is(err, errInvalidElicitation), errors.Is(err, errInvalidQuestionCancel), errors.Is(err, errInvalidEditedAnswer),
+			case errors.Is(err, errInvalidElicitation), errors.Is(err, cardanswer.ErrInvalidQuestionCancel), errors.Is(err, errInvalidEditedAnswer),
 				errors.Is(err, errInvalidSenderSelection), errors.Is(err, cardanswer.ErrMissingAllow), errors.Is(err, cardanswer.ErrMissingApprove), errors.Is(err, errMissingInteractionField):
 				apierr.Write(w, http.StatusBadRequest, err)
 			default:
@@ -164,7 +159,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := s.clarifyAt(r.Context(), r.PathValue("id"), in.Text, strings.TrimSpace(in.ClientMsgID), nil, expected); err != nil {
+		if err := clarifyFlow.ClarifyAt(clarifyPortFor(s), r.Context(), r.PathValue("id"), in.Text, strings.TrimSpace(in.ClientMsgID), nil, expected); err != nil {
 			switch {
 			case errors.Is(err, errClarifyUnavailable):
 				apierr.Write(w, http.StatusGone, err)
@@ -193,7 +188,13 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 		apierr.WriteJSON(w, map[string]any{"ok": true, "recorded": recorded})
 	})
 	mux.Handle("/", next)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/interactions/") {
+			s.serveTold(w, r, mux.ServeHTTP) // the rest is a run's own words, or next's, which does so itself
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // writeEnded answers a resolve of an ended interaction: 200 with already when already resolved (or same dismiss/cancel),
@@ -310,12 +311,11 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 		err := s.follow(ctx, m.ID, a.SessionID, p.Method == DeviceSessionFollow)
 		return json.RawMessage(`{}`), true, err
 	case p.Method == DeviceSessionsList:
-		m, ok := s.fleetMachine(p.Device)
-		if !ok {
-			return nil, true, ErrNoDevice
+		list, muted, complete, _, err := s.localSessionsComplete(p.Device)
+		if err != nil {
+			return nil, true, err
 		}
-		list := s.decorated(m.ID)
-		out, err := json.Marshal(map[string]any{"sessions": list, "muted": s.mutedSessions(m.ID, list)})
+		out, err := fleetinventory.MarshalSessionsListReply(list, muted, complete)
 		return out, true, err
 	case p.Method == DeviceSessionGet:
 		m, ok := s.fleetMachine(p.Device)
@@ -333,7 +333,7 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 			return nil, true, err
 		}
 		if ok {
-			s.nameAgentRow(m.ID, &sess)
+			s.agentNaming().NameRow(m.ID, &sess)
 			// The node fills in no unified state: the callers that ask whether it works or waits for the user
 			// (sessionBusy, waitTurnEnd, a repair's end) read the manager's, as the lists have it.
 			if d, found := s.decoratedSession(m.ID, a.SessionID); found {
@@ -480,11 +480,7 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 		sourceFacts = q.sourceFacts
 	}
 	s.questions.mu.Unlock()
-	s.fleet.mu.Lock()
-	if sf := preparedSourceFacts(s.fleet.interactions[id]); sf != "" {
-		sourceFacts = sf
-	}
-	s.fleet.mu.Unlock()
+	sourceFacts = cmp.Or(s.fleet.preparedSourceFacts(id), sourceFacts)
 	if err := outboundvoice.ValidateVoiceGateResolution(ix, r, sourceFacts); err != nil {
 		return nil, err
 	}
@@ -535,7 +531,7 @@ func (s *Service) channelClarify(ctx context.Context, ch, id, text, clientMsgID,
 }
 
 func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgID, action string, origin *approvaldurable.ClarificationOrigin, expected *time.Time) (any, error) {
-	if err := validateClarifyQuestion(text); err != nil {
+	if err := cardpolicy.ValidateClarifyQuestion(text); err != nil {
 		return nil, err
 	}
 	id = strings.TrimSpace(id)
@@ -568,9 +564,9 @@ func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgI
 	}
 	var err error
 	if expected == nil {
-		err = s.clarify(ctx, id, text, clientMsgID, origin)
+		err = clarifyFlow.ClarifyAt(clarifyPortFor(s), ctx, id, text, clientMsgID, origin, nil)
 	} else {
-		err = s.clarifyAt(ctx, id, text, clientMsgID, origin, expected)
+		err = clarifyFlow.ClarifyAt(clarifyPortFor(s), ctx, id, text, clientMsgID, origin, expected)
 	}
 	if err != nil {
 		if errors.Is(err, errClarifyUnavailable) {
@@ -579,4 +575,27 @@ func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgI
 		return nil, err
 	}
 	return map[string]any{"ok": true, "pending": true}, nil
+}
+
+func (s *Service) reactionGate() toolscope.ReactionEligibility {
+	return toolscope.ReactionEligibility{
+		Visitor: s.visitor, Aside: s.asideAuthority, InboxModel: s.isInboxModelCall,
+		Guest: s.guestOf, IsRoom: s.isRoom, Session: s.session, MeetingRoomCwd: isMeetingRoomCwd,
+		VisibilityRole: s.toolVisibilityRole, FoldingScene: s.toolFoldingScene,
+	}
+}
+
+func (s *Service) reactions() agentdelivery.Reactions {
+	gate := s.reactionGate()
+	return agentdelivery.Reactions{
+		Store: func() any { return s.currentStore() }, Session: s.session, Call: s.call, Log: s.logf, NotSent: sendNotTaken,
+		Eligible: func(ctx context.Context, m, id string) bool { _, _, ok := gate.Allowed(ctx, m, id, ""); return ok },
+		Broadcast: func(ctx context.Context, m, id, h string, rev int64) {
+			s.conversationEvent(ctx, id, map[string]any{"type": "assistant_message_reactions", "machine_id": m, "session_id": id, "history": h, "revision": rev})
+		},
+		Silent: func(ctx context.Context, m, id string) { s.conversationAttention().TrackReaction(ctx, m, id) },
+		Prepare: func(ctx context.Context, m, id string, p map[string]any) error {
+			return s.models().ApplyRelay(ctx, m, id, s.conversationModelPurpose(ctx, m, id), false, s.supervisionRoleOf(ctx, id).IsLeader(), p)
+		},
+	}
 }

@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -160,7 +162,7 @@ func (s *Service) lookForRelay(machine, to string, msg *relayMsg) (bool, time.Du
 		return true, 0
 	}
 	if err != nil {
-		s.logf("relay to %s: transcript check failed: %v", short(to), err)
+		s.logf("relay to %s: message %s: transcript check failed: %v", short(to), relayMsgID(to, *msg), err)
 	}
 	return false, s.advanceRelayLookFor(machine, to, msg)
 }
@@ -282,17 +284,24 @@ func (s *Service) tryDirectRelay(ctx context.Context, machine, to string, msg *r
 }
 
 func (s *Service) tryDirectRelayWithHold(ctx context.Context, machine, to string, msg *relayMsg) (kept bool, err error) {
+	if held, err := s.holdMainBackground(ctx, to, *msg); held {
+		return err == nil, err
+	}
+	if !msg.fromPerson() && s.refusalStops(ctx, machine, to) {
+		return false, safetyrefusal.ErrWaits
+	}
 	if _, hold, _ := s.maybeCompactMainBeforeRelay(ctx, machine, to, *msg, false); hold {
 		return false, &rpc.Error{Code: assistantwire.CodeConversationCompacting, Message: i18n.T(s.lang(ctx), "assistant-start.compacting")}
-	}
-	if s.holdMainBackground(ctx, to, *msg) {
-		return true, nil
 	}
 	tried := s.relays.clock().UTC()
 	if msg.Tool == superviseTool && msg.OnceID == "" {
 		msg.OnceID = relayMsgID(to, *msg)
 	}
 	res, round, err := s.sendRelay(ctx, machine, to, *msg)
+	if until := models.RelayWaitUntil(err); !until.IsZero() {
+		msg.LookAfter = until
+		return false, err
+	}
 	if msg.Tool != superviseTool {
 		switch {
 		case err == nil && !res.Queued:
@@ -349,8 +358,7 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	}
 	previous := msg
 	if supervisequeue.PrepareRetryAttempt(&msg.TriedAt, &msg.DoubtedAt, s.relays.clock().UTC()) {
-		s.logf("relay to %s: no match after %d transcript checks; trying again", short(to), relayLookLimit)
-		s.handoverRetried(msg.Handover)
+		s.handovers.Retried(msg.Handover)
 	}
 	msg.Looks, msg.LookAfter, msg.DeliveryQueued = 0, time.Time{}, false
 
@@ -368,15 +376,27 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	if err != nil {
 		q[0] = queued
 	}
+	current := b.st.Queue[to]
+	owned := len(current) > 0 && sameRelayValue(current[0], msg)
 	b.mu.Unlock()
-	if err != nil {
-		return queued, relayRetryGap, err
+	if err != nil || !owned {
+		return queued, relayRetryGap, err // CAS may have saved a newer head, not this attempt
 	}
 	*head = msg
-	if s.holdMainBackground(ctx, to, msg) {
-		return msg, 0, nil // kept beside the main chat: it goes in with the owner's own next message there
+	if held, err := s.holdMainBackground(ctx, to, msg); held {
+		if err != nil {
+			return msg, relayRetryGap, err
+		}
+		return msg, 0, nil
 	}
 	res, round, err := s.sendRelay(ctx, machine, to, msg)
+	if until := models.RelayWaitUntil(err); !until.IsZero() {
+		previous.LookAfter = until
+		return previous, max(time.Until(until), time.Millisecond), nil
+	}
+	if !previous.TriedAt.IsZero() && !supervisequeue.OriginUnavailable(err) {
+		s.logf("relay to %s: message %s sent again: no receipt for the earlier try and no match after %d transcript checks", short(to), relayMsgID(to, msg), relayLookLimit)
+	}
 	if err != nil && !relayInDoubt(err) {
 		if relayFailureOf(err) == relayFailedSetup && sendNotTaken(err) {
 			previous.clearAttemptState()

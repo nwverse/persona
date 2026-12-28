@@ -1,10 +1,13 @@
 // Non-fullscreen full-site UI components vertical Feed for the Interface Layout workbench.
+import { useCallback, useMemo, useRef, useState } from "react";
 import { t } from "../../../i18n";
 import { Icon } from "../../../ui/icons";
 import { COMPOSER_SAVED_PROMPTS_REGION } from "../../chat/composer-saved-prompt-placements";
 import { WORKBENCH_DOMAINS } from "../interface-layout-catalog";
+import type { ResolvedWorkbenchRegion } from "../interface-layout-model";
 import { PrivateSavedPromptsEditor } from "./PrivateSavedPromptsEditor";
-import { RegionEditorBody } from "./RegionEditorBody";
+import { RegionAdoptButton } from "./RegionAdoptButton";
+import { FeedRegionBody } from "./RegionEditorBody";
 import { isRegionSelected } from "./selection";
 import type { WorkbenchController } from "./useWorkbenchController";
 import {
@@ -13,6 +16,21 @@ import {
   formatManagementLinkTitle,
   SAVED_PROMPTS_MANAGEMENT_LINK,
 } from "./workbenchFormatters";
+
+const EMPTY_REGION_IDS: ReadonlySet<string> = new Set();
+const EMPTY_ITEMS_BY_REGION: ReadonlyMap<string, ReadonlySet<string>> = new Map();
+
+/** The same functions on every draw, each calling the newest handler of its name: a card that was not drawn again still
+ *  saves on top of the layout on screen, not the one it was drawn with. */
+function useNewestHandlers<T extends object>(handlers: T): T {
+  const newest = useRef(handlers);
+  newest.current = handlers;
+  const [stable] = useState(() => Object.fromEntries(Object.keys(handlers).map((name) => [
+    name,
+    (...args: unknown[]) => (newest.current as Record<string, (...args: unknown[]) => unknown>)[name]!(...args),
+  ])) as T);
+  return stable;
+}
 
 export interface WorkbenchFeedProps {
   controller: WorkbenchController;
@@ -34,15 +52,121 @@ export function WorkbenchFeed({ controller }: WorkbenchFeedProps) {
   const {
     assistantName,
     shownManagerId,
+    effectiveScope,
     visibleRegions,
     privateResolved,
     totalHiddenCount,
     modifiedRegionCount,
-    feedDomains,
-    showPrivateSavedPromptsInFeed,
+    feedDomains: baseFeedDomains,
+    showPrivateSavedPromptsInFeed: baseShowPrivateSavedPromptsInFeed,
   } = layout;
   const { canResetRegion, canResetPrivate } = status;
-  const { handleResetRegion, handleResetPrivateSavedPrompts } = edits;
+  const {
+    handleResetRegion: commitResetRegion,
+    handleResetPrivateSavedPrompts: commitResetPrivateSavedPrompts,
+  } = edits;
+
+  // Keep cards edited during an active Hidden / Modified feed filter in place until the user
+  // switches feedFilter or effectiveScope, so misclicks can be reversed immediately in place.
+  const isRetainingFilter = feedFilter === "hidden" || feedFilter === "modified";
+  const retentionKey = `${feedFilter}\0${effectiveScope}`;
+  const [retention, setRetention] = useState<{
+    key: string;
+    regionIds: ReadonlySet<string>;
+    itemsByRegion: ReadonlyMap<string, ReadonlySet<string>>;
+  }>({
+    key: retentionKey,
+    regionIds: EMPTY_REGION_IDS,
+    itemsByRegion: EMPTY_ITEMS_BY_REGION,
+  });
+  if (retention.key !== retentionKey) {
+    setRetention({
+      key: retentionKey,
+      regionIds: EMPTY_REGION_IDS,
+      itemsByRegion: EMPTY_ITEMS_BY_REGION,
+    });
+  }
+
+  const activeRetainedRegions = retention.key === retentionKey ? retention.regionIds : EMPTY_REGION_IDS;
+  const activeRetainedItemsByRegion = retention.key === retentionKey ? retention.itemsByRegion : EMPTY_ITEMS_BY_REGION;
+
+  const retainFeedRegion = useCallback(
+    (regionId: string, itemIds?: readonly string[]) => {
+      if (!isRetainingFilter) return;
+      setRetention((prev) => {
+        const baseRegions = prev.key === retentionKey ? prev.regionIds : EMPTY_REGION_IDS;
+        const baseItems = prev.key === retentionKey ? prev.itemsByRegion : EMPTY_ITEMS_BY_REGION;
+        const hasRegion = baseRegions.has(regionId);
+        const existingItems = baseItems.get(regionId);
+        const hasAllItems = !itemIds?.length || itemIds.every((id) => existingItems?.has(id));
+        if (prev.key === retentionKey && hasRegion && hasAllItems) return prev;
+
+        const nextRegions = hasRegion ? baseRegions : new Set(baseRegions).add(regionId);
+        let nextItems = baseItems;
+        if (itemIds?.length) {
+          const merged = new Set(existingItems);
+          for (const id of itemIds) merged.add(id);
+          const updated = new Map(baseItems);
+          updated.set(regionId, merged);
+          nextItems = updated;
+        }
+        return { key: retentionKey, regionIds: nextRegions, itemsByRegion: nextItems };
+      });
+    },
+    [isRetainingFilter, retentionKey],
+  );
+
+  const cardEdits = useNewestHandlers(edits);
+  const { retainRegion, ...cardNavigation } = useNewestHandlers({
+    retainRegion: retainFeedRegion,
+    syncCanvasToRegion: navigation.syncCanvasToRegion,
+    selectControl,
+    jumpToManagement,
+  });
+  const cardController: WorkbenchController = {
+    ...controller,
+    edits: cardEdits,
+    navigation: { ...navigation, ...cardNavigation },
+  };
+
+  const handleResetRegion = (resolved: ResolvedWorkbenchRegion) => {
+    if (isRetainingFilter) {
+      const hiddenIds =
+        feedFilter === "hidden"
+          ? resolved.items.filter((e) => e.visibility === "hidden").map((e) => e.item.id)
+          : undefined;
+      retainFeedRegion(resolved.region.id, hiddenIds);
+    }
+    commitResetRegion(resolved);
+  };
+
+  const handleResetPrivateSavedPrompts = () => {
+    if (isRetainingFilter) {
+      const hiddenIds =
+        feedFilter === "hidden"
+          ? privateResolved.items.filter((e) => e.visibility === "hidden").map((e) => e.id)
+          : undefined;
+      retainFeedRegion(COMPOSER_SAVED_PROMPTS_REGION, hiddenIds);
+    }
+    commitResetPrivateSavedPrompts();
+  };
+
+  const feedDomains = useMemo(() => {
+    if (!isRetainingFilter || activeRetainedRegions.size === 0) return baseFeedDomains;
+    return WORKBENCH_DOMAINS.map((domain) => ({
+      domain,
+      regions: visibleRegions.filter((resolved) => {
+        if (resolved.region.domain !== domain.id) return false;
+        if (activeRetainedRegions.has(resolved.region.id)) return true;
+        if (feedFilter === "modified") return resolved.modified;
+        return resolved.items.some((entry) => entry.visibility === "hidden");
+      }),
+    })).filter((group) => group.regions.length > 0);
+  }, [activeRetainedRegions, baseFeedDomains, feedFilter, isRetainingFilter, visibleRegions]);
+
+  const showPrivateSavedPromptsInFeed =
+    baseShowPrivateSavedPromptsInFeed ||
+    (isRetainingFilter && activeRetainedRegions.has(COMPOSER_SAVED_PROMPTS_REGION));
 
   const isPrivateActive = isRegionSelected(selection, COMPOSER_SAVED_PROMPTS_REGION);
   const privateSavedPromptsHint = t("settings-ui-layout.slot_composer_saved_prompts_hint", {
@@ -163,6 +287,7 @@ export function WorkbenchFeed({ controller }: WorkbenchFeedProps) {
                         </div>
 
                         <div className="uil-inspector-head-actions">
+                          {feedFilter !== "hidden" && <RegionAdoptButton regionId={region.id} controller={controller} />}
                           <button
                             type="button"
                             className="uil-subtle-btn uil-locate-canvas-btn"
@@ -194,11 +319,13 @@ export function WorkbenchFeed({ controller }: WorkbenchFeedProps) {
                           }
                         }}
                       >
-                        <RegionEditorBody
+                        <FeedRegionBody
                           resolved={resolved}
                           compact={false}
                           onlyHidden={feedFilter === "hidden"}
-                          controller={controller}
+                          controller={cardController}
+                          externalRetainedItemIds={activeRetainedItemsByRegion.get(region.id)}
+                          onFilterInteraction={retainRegion}
                         />
                       </div>
                     </section>
@@ -303,6 +430,8 @@ export function WorkbenchFeed({ controller }: WorkbenchFeedProps) {
                       compact={false}
                       onlyHidden={feedFilter === "hidden"}
                       controller={controller}
+                      externalRetainedItemIds={activeRetainedItemsByRegion.get(COMPOSER_SAVED_PROMPTS_REGION)}
+                      onFilterInteraction={retainFeedRegion}
                     />
                   </div>
                 </section>

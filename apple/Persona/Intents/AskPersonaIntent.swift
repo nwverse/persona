@@ -126,10 +126,10 @@ nonisolated enum AskPersonaFlow {
 nonisolated enum AskPersonaText {
     static let pending = String(localized: "Sent to Persona. It's still thinking; the answer will show up in Persona's main chat.")
 
-    /// The assistant's visible text after the user's message, in order.
+    /// The assistant's visible answers after the user's message, in order (words or HTML page placeholders).
     static func answer(in items: [Item]) -> String? {
-        let text = items.filter { $0.role == "assistant" && $0.kind == .text }
-            .compactMap { $0.text?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let text = items.filter(\.hasAnswerContent)
+            .map { $0.kind == .visualization ? $0.pageLabel : $0.answerSummaryText }
             .filter { !$0.isEmpty }
             .joined(separator: "\n\n")
         return text.isEmpty ? nil : text

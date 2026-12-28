@@ -19,7 +19,7 @@ import (
 
 func reportHandoffTest(s *Service, session, kind string, receipt map[string]string) (string, error) {
 	args, _ := json.Marshal(map[string]any{"kind": kind, "text": "The release check ran.",
-		"evidence": []string{"check-release: 4 passed"}, "handoff_receipt": receipt})
+		"evidence": []string{"check-release: 4 passed"}, "handoff_receipt": receipt, "findings": []any{}})
 	return s.reportToSupervisor(context.Background(), "box", session, args, time.Now())
 }
 
@@ -70,10 +70,10 @@ func TestTaskHandoffInboxStaysWithOrigin(t *testing.T) {
 				t.Fatal(err)
 			}
 			if mode == "omitted" {
-				next.inbox.mu.Lock()
-				saved := next.inbox.items[it.ID]
+				next.inbox.Hold()
+				saved := next.inbox.look().Items()[it.ID]
 				unlinked := saved != nil && saved.Agent == nil
-				next.inbox.mu.Unlock()
+				next.inbox.Release()
 				if !unlinked {
 					t.Fatal("omitting inbox_item changed the saved Inbox assignment")
 				}

@@ -224,7 +224,7 @@ import Testing
         let data = try #require(hub.firstClientFrame)
         let frame = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         #expect(frame?["type"] as? String == "client_hello")
-        #expect(frame?["client_protocol"] as? Int == 2)
+        #expect(frame?["client_protocol"] as? Int == 3)
         #expect(frame?["min_hub_protocol"] as? Int == 1)
     }
 
@@ -244,6 +244,7 @@ import Testing
         hub.restart() // hub_restarting, then close 1001
         try await until { live.drop != nil }
         #expect(live.drop?.restart == true)
+        #expect(live.drop?.closeCode == 1001) // how it ended, for ws.drop (#38434)
         #expect(live.inGrace && live.looksConnected && live.takesWrites)
         // the titles: nothing to say within the grace
         let status = ConnectionStatus()
@@ -255,6 +256,30 @@ import Testing
         #expect(live.drop == nil && !live.inGrace)
         try await until { live.cursor.seq == 8 } // the replayed broadcasts move it on
         live.disconnect()
+    }
+
+    /// A connected socket the app replaces itself (another credential here; a better route, a stalled link) is a
+    /// switch from the replacement to the new socket's hello, not a drop (`ws.switch`, #38434).
+    @Test(.timeLimit(.minutes(1))) func aSocketTheAppReplacesIsASwitchNotADrop() async throws {
+        let hub = try LoopbackHub()
+        defer { hub.stop() }
+        try await hub.ready()
+        let live = LiveConnection()
+        defer { live.disconnect() }
+        live.connect(ServerConfig(url: URL(string: "http://127.0.0.1:\(hub.port)")!, token: "t"))
+        try await until { live.state == .connected }
+        #expect(live.switching == nil)
+        #expect(live.renewCredential(from: "t", to: "t2"))
+        #expect(live.switching?.reason == .config && live.drop == nil && live.state != .connected)
+        try await until { live.state == .connected }
+        #expect(live.switching == nil && live.drop == nil)
+        // a switch whose new socket an incompatible hub refuses is given up, not reported later with old timing
+        #expect(live.renewCredential(from: "t2", to: "t3") && live.switching != nil)
+        live.handleSocketFailure(URLError(.networkConnectionLost), gen: live.generation, response: nil,
+                                 closeCode: .policyViolation, closeReason: "app_too_old")
+        #expect(live.switching == nil && live.incompatible == .appTooOld)
+        live.disconnect()
+        #expect(live.switching == nil)
     }
 
     @Test(arguments: [true, false])
@@ -308,6 +333,71 @@ import Testing
             link.live.generation == expectedGeneration && link.live.state == .connected && link.live.currentConfig?.url == expectedURL
         }
         #expect(probes.withLock { Array($0.dropFirst(4)) } == (upgradeWorks ? [] : [primary]))
+    }
+
+    /// #41143: an alternative that does not answer on this network (a home address over cellular) waits before the next
+    /// recheck, and the route in use is not asked on its own meanwhile. The socket's own dial still asks it; coming back
+    /// to the app, Retry Now and another network each let it be asked again.
+    @Test func aFailedAlternativeWaitsForRechecksButNotForTheDial() async throws {
+        let hub = try LoopbackHub()
+        defer { hub.stop() }
+        try await hub.ready()
+        let primary = URL(string: "http://127.0.0.1:\(hub.port)")!
+        let alternative = URL(string: "http://127.0.0.1:1")!
+        let config = ServerConfig(url: primary, token: "test")
+        var paired = PairedHub(config: config, hubID: "test-hub")
+        paired.mergePairingAddresses([ServerConfig(url: alternative, token: "test")])
+
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let model = AppModel(stateFolder: folder)
+        model.registry = HubRegistry(hubs: [paired])
+        model.buildLinks()
+        let link = try #require(model.link(""))
+        link.live.onConnected = nil
+        link.live.onEvent = nil
+        link.live.prepareConnection = nil
+        let probes = Mutex<[URL]>([])
+        let answering = Mutex(primary)
+        model.routeCheckForTests = { candidate in
+            probes.withLock { $0.append(candidate.url) }
+            return candidate.url == answering.withLock { $0 } ? .answers : .unreachable
+        }
+        func asked() -> Set<URL> { probes.withLock { p in defer { p = [] }; return Set(p) } }
+        link.live.connect(config)
+        defer { model.suspendLinks() }
+        try await until { link.live.state == .connected }
+        model.routesInForeground = true
+        _ = asked()
+
+        await model.recheckDirectRoutes(link)
+        #expect(asked() == [primary, alternative])
+        for _ in 0..<5 { await model.recheckDirectRoutes(link) }
+        #expect(asked().isEmpty, "the alternative waits, and the route in use is not asked without it")
+
+        // The route in use stops answering: the socket's dial asks every address, the one waiting too.
+        answering.withLock { $0 = alternative }
+        let picked = await model.routePicker("")?()
+        #expect(picked?.url == alternative)
+        #expect(asked().contains(alternative))
+        answering.withLock { $0 = primary }
+
+        model.resumeLinks()
+        #expect(link.routeBackoff.isEmpty, "back in the app")
+        link.stopRouteRechecks()
+        await model.recheckDirectRoutes(link)
+        #expect(asked() == [primary, alternative])
+
+        link.live.reconnectNow(force: true)
+        #expect(link.routeBackoff.isEmpty, "Retry Now")
+        await model.recheckDirectRoutes(link)
+        #expect(asked() == [primary, alternative])
+
+        let vpn = PathSignature(status: "satisfied", interfaces: ["other:utun-test", "wifi:en-test"], gateways: [], ipv4: true,
+                                ipv6: true, dns: true, expensive: false, constrained: false)
+        model.connection.received(vpn, link: SDKLink.Path(up: true, transport: .wifi, expensive: false, constrained: false),
+                                  up: true, transport: .wifi)
+        #expect(link.routeBackoff.isEmpty, "another network")
     }
 
     private func until(_ ok: () -> Bool) async throws {

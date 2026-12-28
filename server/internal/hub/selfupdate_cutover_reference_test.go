@@ -25,7 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
-	"github.com/nwverse/persona/server/internal/hub/upgradetest"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram/upgradetest"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -199,7 +199,7 @@ func runReferenceManager(ctx context.Context, stop context.CancelFunc, build upd
 		compatibility = referenceSplitCompatibility(db.ManagerMigrationTrack())
 		table = "upgrade_drill_bodies"
 	}
-	d, err := db.Open(ctx, target.URL, db.ManagerSet, db.WithMigrationCompatibility(compatibility))
+	d, err := upgradetest.OpenManager(ctx, target.URL, compatibility, build.Version == "v2.0.0")
 	if err != nil {
 		return err
 	}

@@ -10,11 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
@@ -184,8 +185,8 @@ func worktreeNode(t *testing.T) worktreeFixture {
 // setWorktreeSupport decides whether the fake herdr "has" the worktree command, for this test only.
 func setWorktreeSupport(t *testing.T, ok bool) {
 	t.Helper()
-	worktreeSupport.Set("", ok)
-	t.Cleanup(func() { worktreeSupport.Clear("") })
+	classic.WorktreeSupport.Set("", ok)
+	t.Cleanup(func() { classic.WorktreeSupport.Clear("") })
 }
 
 func sharedStoreRequest(t *testing.T, home, upstream, name, branch string) taskworkspace.Request {

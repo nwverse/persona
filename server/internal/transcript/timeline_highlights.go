@@ -89,6 +89,7 @@ func UserInputPositionsWithHighlights(items []proto.Item, metaOnly bool, pending
 	}
 	for i := range out {
 		if p, ok := byRef[out[i].Ref()]; ok {
+			out[i].TS = p.TS
 			out[i].Preview = p.Preview
 			out[i].Answer = p.Answer
 			out[i].Attachments = p.Attachments
@@ -159,6 +160,20 @@ func nonUserTurnPreview(it proto.Item) string {
 	body, _ := inputIndexText(it.Text)
 	body, _ = inputIndexBody(body)
 	return inputIndexPreview(body)
+}
+
+// SessionUserInputs dispatches the session.items user_inputs variants (plain/compact, with/without highlights).
+func (f *File) SessionUserInputs(ctx context.Context, before int, metaOnly, highlights bool, pendingToolUseIDs, starredItemIDs []string) (proto.UserInputIndex, error) {
+	if highlights {
+		if metaOnly {
+			return f.CompactUserInputsWithHighlights(ctx, before, pendingToolUseIDs, starredItemIDs)
+		}
+		return f.UserInputsWithHighlights(ctx, before, pendingToolUseIDs, starredItemIDs)
+	}
+	if metaOnly {
+		return f.CompactUserInputs(ctx, before)
+	}
+	return f.UserInputs(ctx, before)
 }
 
 // CompactUserInputsWithHighlights returns the compact index plus deterministic turn highlights,
@@ -242,7 +257,7 @@ func navigationHighlightLine(seq int, line []byte, meta *Meta) []proto.Item {
 		return ParseLine(seq, line, meta)
 	default:
 		if h.UUID != "" {
-			meta.tree = treeLine{uuid: h.UUID, parent: h.ParentUUID, sidechain: h.IsSidechain}
+			meta.tree = treeLine{seq: seq, uuid: h.UUID, parent: h.ParentUUID, sidechain: h.IsSidechain}
 		}
 		return nil
 	}
@@ -445,7 +460,7 @@ func isNonOwnerOrUnansweredDecisionText(lower string) bool {
 
 func isUnansweredDismissReason(reason string) bool {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
-	case proto.DismissedWithdrawn, proto.DismissedCleared, proto.DismissedExpired, proto.DismissedInChat,
+	case proto.DismissedWithdrawn, proto.DismissedCleared, proto.DismissedUnreadable, proto.DismissedExpired, proto.DismissedInChat,
 		"cancelled", "canceled", "dismissed", "pending", "open", "defaulted", "auto_started":
 		return true
 	}
@@ -634,7 +649,7 @@ func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, st
 			hasDecision = true
 		}
 		switch use.supervisionTool {
-		case "notify_user", "ask_user":
+		case "notify_user", "ask_user", "urgent_call":
 			promoted = true
 		case "supervision_finish":
 			switch res.supervisionFinishVis {
@@ -645,7 +660,7 @@ func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, st
 			}
 		case "task_review":
 			internalAccepted := use.taskReviewVerdict == "accepted" && !use.taskReviewUserCheck && res.taskReviewBackground
-			if !internalAccepted && use.taskReviewVerdict == "needs_user" {
+			if !internalAccepted && (use.taskReviewVerdict == "accepted" || use.taskReviewVerdict == "needs_user") {
 				promoted = true
 			}
 		}

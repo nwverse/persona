@@ -144,7 +144,7 @@ func (f *remoteFixture) serve(w http.ResponseWriter, r *http.Request) {
 			if rejectMessage == "" {
 				rejectMessage = "rejected"
 			}
-			f.push(map[string]any{"id": m.ID, "error": map[string]any{"code": code, "message": rejectMessage}})
+			f.pushTo(c, map[string]any{"id": m.ID, "error": map[string]any{"code": code, "message": rejectMessage}})
 			continue
 		}
 		var p map[string]any
@@ -161,16 +161,16 @@ func (f *remoteFixture) serve(w http.ResponseWriter, r *http.Request) {
 		if response != nil {
 			if value, handled := response(m.Method, p); handled {
 				if rpcErr, ok := value.(*codexError); ok {
-					f.push(map[string]any{"id": m.ID, "error": rpcErr})
+					f.pushTo(c, map[string]any{"id": m.ID, "error": rpcErr})
 				} else {
-					f.push(map[string]any{"id": m.ID, "result": value})
+					f.pushTo(c, map[string]any{"id": m.ID, "result": value})
 				}
 				continue
 			}
 		}
 		switch m.Method {
 		case "thread/queue/add":
-			f.push(map[string]any{"id": m.ID, "error": &codexError{Code: -32601, Message: "method not found"}})
+			f.pushTo(c, map[string]any{"id": m.ID, "error": &codexError{Code: -32601, Message: "method not found"}})
 			continue
 		case "initialize":
 			result = map[string]any{"codexHome": f.home}
@@ -223,20 +223,19 @@ func (f *remoteFixture) serve(w http.ResponseWriter, r *http.Request) {
 				result = models
 			}
 		}
-		f.push(map[string]any{"id": m.ID, "result": result})
+		f.pushTo(c, map[string]any{"id": m.ID, "result": result})
 		f.mu.Lock()
 		request := f.resumeRequest
 		f.mu.Unlock()
 		if m.Method == "thread/resume" && request {
-			f.push(map[string]any{"id": 71, "method": "item/commandExecution/requestApproval", "params": map[string]any{"threadId": thread, "itemId": "cmd-1", "command": "printf synthetic"}})
+			f.pushTo(c, map[string]any{"id": 71, "method": "item/commandExecution/requestApproval", "params": map[string]any{"threadId": thread, "itemId": "cmd-1", "command": "printf synthetic"}})
 		}
 	}
 }
 
-func (f *remoteFixture) push(v any) {
-	f.mu.Lock()
-	socket := f.socket
-	f.mu.Unlock()
+func (f *remoteFixture) push(v any) { f.mu.Lock(); s := f.socket; f.mu.Unlock(); f.pushTo(s, v) }
+
+func (f *remoteFixture) pushTo(socket *websocket.Conn, v any) {
 	if socket == nil {
 		return
 	}

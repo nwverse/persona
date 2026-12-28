@@ -21,11 +21,13 @@ import Testing
         restored.revision = UIPlacementRevision("restored")
         restored.overrides.removeFirst()
         let receipts = [confirmed, restored]
+        var current = initial
         var patches: [UIPlacementPatch] = []
         await reader.hello(hello, write: { patch in
             patches.append(patch)
-            return try JSON.encoder.encode(UIPlacementReceipt(layout: receipts[patches.count - 1]))
-        }) { try document(initial) }?.value
+            current = receipts[patches.count - 1]
+            return try JSON.encoder.encode(UIPlacementReceipt(layout: current))
+        }) { try document(current) }?.value
 
         #expect(reader.editor(for: entry).status == .ready)
         #expect(!reader.editor(for: entry).hasOverride)
@@ -185,12 +187,14 @@ import Testing
         var reads = 0
         var patches: [UIPlacementPatch] = []
         let snapshots = [edited, restored]
+        var current = initial
         await reader.hello(hello, write: { patch in
             patches.append(patch)
-            return try JSON.encoder.encode(UIPlacementReceipt(layout: snapshots[patches.count - 1]))
+            current = snapshots[patches.count - 1]
+            return try JSON.encoder.encode(UIPlacementReceipt(layout: current))
         }) {
             reads += 1
-            return try JSON.encoder.encode(Document(layout: initial, recommendation: rec))
+            return try JSON.encoder.encode(Document(layout: current, recommendation: rec))
         }?.value
 
         #expect(reads == 1)
@@ -256,10 +260,12 @@ import Testing
         restored.overrides = []
         let reader = UIPlacementReader(scope: scope, region: region)
         var requests: [UIPlacementPatch] = []
+        var current = initial
         await reader.hello(hello, write: { patch in
             requests.append(patch)
-            return try JSON.encoder.encode(UIPlacementReceipt(layout: requests.count == 1 ? edited : restored))
-        }) { try JSON.encoder.encode(Document(layout: initial, recommendation: recommendation)) }?.value
+            current = requests.count == 1 ? edited : restored
+            return try JSON.encoder.encode(UIPlacementReceipt(layout: current))
+        }) { try JSON.encoder.encode(Document(layout: current, recommendation: recommendation)) }?.value
 
         await reader.edit(.setVisibility(.hidden), entry: answer)
         #expect(requests.isEmpty)

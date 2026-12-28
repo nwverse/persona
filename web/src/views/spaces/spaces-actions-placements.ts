@@ -2,7 +2,12 @@
 // Reconciles the nine server-recommended Space page, Domain space, and SpaceMenu actions against
 // `usePublicUIPlacements` under Option A per-client scopes (`web:regular` / `web:compact`) with zero-surprise fallback.
 import type { PublicPlacements } from "../../lib/ui-placements-client";
-import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import {
+  releasedSpecFromDefaults,
+  resolveRegionPlacements,
+  type ReleasedRegionSpec,
+} from "../../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../../lib/ui-placements-registry";
 import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
@@ -24,7 +29,7 @@ export const projectsSpacesActionsPlacementBinding = {
   entries: {
     [PROJECTS_SPACE_HISTORY]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [PROJECTS_SPACE_NEW_CHAT]: { defaultVisibility: "pinned" as UIPlacementVisibility },
-    [PROJECTS_SPACE_REFRESH]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [PROJECTS_SPACE_REFRESH]: { defaultVisibility: "more" as UIPlacementVisibility },
     [PROJECTS_SPACE_PIN]: { defaultVisibility: "more" as UIPlacementVisibility },
     [PROJECTS_SPACE_MUTE]: { defaultVisibility: "more" as UIPlacementVisibility },
     [PROJECTS_SPACE_EDIT_README]: { defaultVisibility: "more" as UIPlacementVisibility },
@@ -45,11 +50,11 @@ const KNOWN_ENTRIES = new Set<string>(ALL_ENTRIES);
 const BUNDLED_PINNED: readonly ProjectsSpacesActionsEntryID[] = [
   PROJECTS_SPACE_HISTORY,
   PROJECTS_SPACE_NEW_CHAT,
-  PROJECTS_SPACE_REFRESH,
   PROJECTS_SPACE_LINK_TODO,
 ];
 
 const BUNDLED_MORE: readonly ProjectsSpacesActionsEntryID[] = [
+  PROJECTS_SPACE_REFRESH,
   PROJECTS_SPACE_PIN,
   PROJECTS_SPACE_MUTE,
   PROJECTS_SPACE_EDIT_README,
@@ -60,7 +65,7 @@ const BUNDLED_MORE: readonly ProjectsSpacesActionsEntryID[] = [
 const BUNDLED_VISIBILITY: Readonly<Record<ProjectsSpacesActionsEntryID, UIPlacementVisibility>> = {
   [PROJECTS_SPACE_HISTORY]: "pinned",
   [PROJECTS_SPACE_NEW_CHAT]: "pinned",
-  [PROJECTS_SPACE_REFRESH]: "pinned",
+  [PROJECTS_SPACE_REFRESH]: "more",
   [PROJECTS_SPACE_PIN]: "more",
   [PROJECTS_SPACE_MUTE]: "more",
   [PROJECTS_SPACE_EDIT_README]: "more",
@@ -89,23 +94,28 @@ const BUNDLED_RESULT: ProjectedSpacesActions = {
   activeOrder: ALL_ENTRIES,
 };
 
+export function releasedSpacesActionsSpec(): ReleasedRegionSpec<ProjectsSpacesActionsEntryID> {
+  return releasedSpecFromDefaults(
+    PROJECTS_SPACES_ACTIONS_REGION,
+    "overflow",
+    ALL_ENTRIES,
+    BUNDLED_VISIBILITY,
+  );
+}
+
 export function projectSpacesActions(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): ProjectedSpacesActions {
   if (!placements) return BUNDLED_RESULT;
-  const bucket = projectUIPlacements(
-    placements.layout,
-    placements.recommendation,
-    webUIPlacementScope(formFactor),
-  ).find((item) => item.region_id === PROJECTS_SPACES_ACTIONS_REGION);
-  if (!bucket) return BUNDLED_RESULT;
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedSpacesActionsSpec());
+  if (!resolved.fromServerResolved && !resolved.hasBucket) return BUNDLED_RESULT;
 
   const rawPinned: ProjectsSpacesActionsEntryID[] = [];
   const rawMore: ProjectsSpacesActionsEntryID[] = [];
   const activeOrder: ProjectsSpacesActionsEntryID[] = [];
-  for (const entry of bucket.entries ?? []) {
-    if (!entry.binding?.hosts.includes("web") || !KNOWN_ENTRIES.has(entry.id)) continue;
+  for (const entry of resolved.entries) {
+    if (!KNOWN_ENTRIES.has(entry.id)) continue;
     const id = entry.id as ProjectsSpacesActionsEntryID;
     if (entry.visibility === "pinned") {
       rawPinned.push(id);
@@ -116,7 +126,7 @@ export function projectSpacesActions(
     }
   }
 
-  const cap = bucket.limit !== undefined && bucket.limit >= 0 ? bucket.limit : undefined;
+  const cap = resolved.limit !== undefined && resolved.limit >= 0 ? resolved.limit : undefined;
   const pinned = cap !== undefined ? rawPinned.slice(0, cap) : rawPinned;
   const spilled = cap !== undefined ? rawPinned.slice(cap) : [];
   const more = [...spilled, ...rawMore];
@@ -136,5 +146,5 @@ export function projectSpacesActions(
     hidden.delete(id);
   }
 
-  return { pinned, more, hidden, visibility, activeOrder, limit: bucket.limit };
+  return { pinned, more, hidden, visibility, activeOrder, limit: resolved.limit };
 }

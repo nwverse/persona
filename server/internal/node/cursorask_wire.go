@@ -2,15 +2,14 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 
 	"strings"
 
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -47,40 +46,15 @@ func (n *Node) cursorApprovalCards(ctx context.Context) []proto.Interaction {
 		open[ix.ID] = true
 		out = append(out, ix)
 	}
-	n.cursorAsk.keep(open)
+	n.cursorAsk.Keep(open)
 	return out
 }
 
 func (n *Node) cursorApprovalCard(ctx context.Context, session string, a host.Agent, d *screen.CursorApproval, now time.Time) proto.Interaction {
-	lang := i18n.From(ctx)
-	command := d.Command()
-	if hooked := n.cursorPaneCommand(a.PaneID, now); hooked != "" && cursor.ECursorSameCommand(hooked, d.Command()) {
-		command = hooked
-	}
-	tool := "Cursor"
-	switch d.Kind() {
-	case "shell":
-		tool = "Bash"
-	case "write":
-		tool = "Write"
-	case "mcp":
-		tool = "MCP"
-	}
-	summary := command
-	if summary == "" {
-		summary = d.Question()
-	}
-	input, _ := json.Marshal(map[string]string{"title": d.Question(), "command": command, "detail": d.Detail()})
-	id := cursor.ECursorApprovalID(session, d.Rev())
-	ix := proto.Interaction{
-		ID: id, SessionID: session, SessionTitle: a.Title, Cwd: a.Cwd, Kind: proto.IxPermission,
-		CreatedAt: n.cursorAsk.createdAt(id, now).UTC(), ExpiresAt: now.Add(24 * time.Hour).UTC(),
-		ToolName: tool, ToolInput: input, Summary: summary, Reason: d.Detail(), Agent: cursorAgent,
-	}
-	if _, _, ok := d.Option(screen.CursorAlways); ok {
-		ix.AlwaysLabel = i18n.T(lang, "node-cursor.approval_always")
-	}
-	return ix
+	hooked := n.cursorPanes.PaneCommand(a.PaneID, now)
+	id := cursor.ApprovalID(session, d.Rev())
+	createdAt := n.cursorAsk.CreatedAt(id, now)
+	return cursor.BuildApprovalCard(i18n.From(ctx), cursorAgent, session, a.Title, a.Cwd, id, d, hooked, createdAt, now)
 }
 
 func (n *Node) cursorAnswer(ctx context.Context, session, id string, createdAt time.Time, r proto.Resolution) error {
@@ -98,27 +72,17 @@ func (n *Node) cursorAnswer(ctx context.Context, session, id string, createdAt t
 	if !ok || a.Agent != cursorAgent {
 		return changed()
 	}
-	if at, ok := n.cursorAsk.seen(id); !createdAt.IsZero() && (!ok || !at.Equal(createdAt)) {
+	if at, ok := n.cursorAsk.Seen(id); !createdAt.IsZero() && (!ok || !at.Equal(createdAt)) {
 		return changed()
 	}
 	d, err := n.cursorApprovalOn(ctx, a.PaneID)
 	if err != nil {
 		return err
 	}
-	if d == nil || cursor.ECursorApprovalID(session, d.Rev()) != id {
+	if d == nil || cursor.ApprovalID(session, d.Rev()) != id {
 		return changed()
 	}
-	role := screen.CursorDecline
-	switch {
-	case *r.Allow && r.Always:
-		role = screen.CursorAlways
-		if _, _, ok := d.Option(role); !ok {
-			role = screen.CursorAllow
-		}
-	case *r.Allow:
-		role = screen.CursorAllow
-	}
-	key, label, ok := d.Option(role)
+	role, key, label, ok := cursor.ResolveApprovalOption(d, *r.Allow, r.Always)
 	if !ok {
 		return refusal("answer_invalid", i18n.T(lang, "node-cursor.approval_no_option"), nil)
 	}

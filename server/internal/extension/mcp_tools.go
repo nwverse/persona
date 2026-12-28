@@ -170,6 +170,21 @@ func cloneMCPTools(tools []MCPToolItem) []MCPToolItem {
 	return out
 }
 
+// HostMCPToolEnabled mirrors the effective manifest for a host-managed offer: a contribution switched off in the
+// extension details must remove its host offer too, even though the host declaration is not read from that manifest.
+// A stored disable key applies only while the installed full manifest still declares the item; a key left behind by an
+// upgrade that removed the item has no effect (docs/extensions/extensions.md "Turning contributions on and off").
+func (p *Extension) HostMCPToolEnabled(name string) bool {
+	if p == nil {
+		return false
+	}
+	if p.Full == nil || !slices.Contains(p.Full.Items("mcp_tools"), name) {
+		return true
+	}
+	return !slices.Contains(p.Record.DisabledContributions,
+		ContributionKey("mcp_tools", name))
+}
+
 // MCPToolPrefix is what each of an extension id's tools' names starts with: the id without '-' and then '_'
 // (example-notes -> examplenotes_). The hub's own tools never start with an installed extension's prefix.
 func MCPToolPrefix(id string) string { return strings.ReplaceAll(id, "-", "") + "_" }
@@ -320,6 +335,13 @@ func MCPToolFamily(name string) string {
 	return name + "_"
 }
 
+// hostManagedTool reports whether the composition owns toolID as a host-managed
+// offer for extensionID. A nil callback denies every manifest declaration of a
+// reserved name, preserving the hub-ownership rule for ordinary packages.
+func (r *Registry) hostManagedTool(extensionID, toolID string) bool {
+	return r.HostManagedTool != nil && r.HostManagedTool(extensionID, toolID)
+}
+
 // mcpToolFamilyClashes refuses every mcp_tools id whose family is the family of a name the hub reserved under
 // mcp_tools (the hub's own prompts.ToolNames and explicit reservations): an extension id kb declaring kb_newthing when
 // the hub has kb_search, or an extension id ask declaring ask_more beside ask_user. The exact-name reservation in
@@ -329,6 +351,12 @@ func (r *Registry) mcpToolFamilyClashes(m *Manifest) []error {
 	reserved := r.reserved["mcp_tools"]
 	var errs []error
 	for _, id := range m.Items("mcp_tools") {
+		// The host-managed owner may declare its own reserved tool names for older
+		// managers; the offer seam deduplicates them and other extensions still
+		// cannot claim the family.
+		if r.hostManagedTool(m.ID, id) {
+			continue
+		}
 		family := MCPToolFamily(id)
 		clash := ""
 		for name := range reserved {

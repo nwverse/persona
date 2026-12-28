@@ -13,14 +13,16 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Exercise the real Start before assistant.send returns or sessions.changed
-// arrives. The fake node returns the requested prepare directory and later
-// publishes only Cwd, just as assistantSessions does; it never supplies Space.
+// Exercise the real Start before assistant.send returns or sessions.changed arrives. The fake node returns the prepare
+// directory and later publishes only Cwd (as assistantSessions does); it never supplies Space.
 func TestSpaceFirstToolsBeforeSessionPublication(t *testing.T) {
 	for _, space := range []string{SpaceHealth, "", "qa-plain"} {
 		t.Run("space="+space, func(t *testing.T) {
 			ctx := context.Background()
 			s, hub, _ := spaceMDService(t)
+			if space == SpaceHealth {
+				newClaimedHealthExt(s)
+			} // #38749: starting a Health conversation is refused while Health is off
 			devices := s.devs.(spaceDevs).fleetDevs
 			const sid = "00000000-0000-4000-8000-000000000123"
 			var cwd, revision string
@@ -83,7 +85,7 @@ func TestSpaceFirstToolsBeforeSessionPublication(t *testing.T) {
 					if denied != (space != SpaceHealth) {
 						t.Fatalf("Health call boundary for %q: %+v", space, call)
 					}
-					if space == SpaceHealth && (!call.IsError || len(call.Content) == 0 || call.Content[0].Text != "action must be log, list, delete or add_item") {
+					if space == SpaceHealth && (!call.IsError || len(call.Content) == 0 || call.Content[0].Text != "missing tool action") {
 						t.Fatalf("Health call did not reach intake argument validation: %+v", call)
 					}
 					legacy := privacyRequest(t, s, "server", "mcp.call", map[string]any{"session_id": sid, "assistant": true, "name": "health_intake", "args": map[string]any{}}).(proto.ToolResult)
@@ -174,11 +176,23 @@ func TestSpaceCallerCwdIsBoundToNodeCaller(t *testing.T) {
 	}
 }
 
-// A request which now has process evidence must not reuse the earlier ordinary
-// list, even when its session identity and task-link cursor have not changed.
+// The caller's own lookup finds the same sessions/spaces as session.get; the hub deleted "gone".
+func TestCallerSpaceSessionAgreesWithSessionGet(t *testing.T) {
+	s, _, _ := spaceMDService(t)
+	s.FleetEvent(t.Context(), assistantwire.EventDeletedSessions, json.RawMessage(`{"deleted":{"sessions":[{"machine_id":"server","session_id":"gone","deleted_at":"2099-01-01T00:00:00Z"}]}}`))
+	for id, cwd := range map[string]string{"health": "/home/me/.persona/health", "track": "/home/me/.persona/tracks/qa-plain/notes", "main": "/home/me/.persona/assistant", "agent": "/code/app", "gone": "/code/app", "none": ""} {
+		s.devs.(spaceDevs).setSessions("server", []proto.Session{{SessionID: strings.TrimPrefix(id, "none"), Cwd: cwd, Status: proto.StatusIdle}})
+		row, ok := s.callerSpaceSession(t.Context(), "server", id)
+		if want, found := s.session(t.Context(), "server", id); ok != found || found == (id == "gone" || id == "none") || row.Assistant != want.Assistant || row.Space != want.Space || row.Cwd != want.Cwd || row.MachineID != want.MachineID {
+			t.Errorf("%s in %q: %+v (%v), session.get %+v (%v)", id, cwd, row, ok, want, found)
+		}
+	}
+}
+
+// A request with process evidence must not reuse the earlier ordinary list, even when session identity and cursor match.
 func TestSpaceToolsWatchRechecksCallerDirectory(t *testing.T) {
 	s, _, _ := spaceMDService(t)
-	finish := s.beginAssistantStart("server")
+	finish := s.beginAssistantStartSpace("server", "", "")
 	defer finish()
 	query := map[string]any{"session_id": "new", "assistant": true}
 	old := privacyRequest(t, s, "server", "mcp.tools", query).(map[string]any)
@@ -206,13 +220,12 @@ func TestSpaceToolsDiscoveryKeepsListAndCursorOnSameSnapshot(t *testing.T) {
 	}
 }
 
-// home_terminal_read (hometerm) wired: the first discovery, while Start waits on assistant.send, lists it under the
-// revision it keeps once the origin is noted (an aside's list drops it, under a new one); through OwnerSentTurn the
-// first message and a vouched send read the shell, another session's message, a wake-up and the aside read nothing.
+// The owner's first discovery keeps its home_terminal_read revision once Start records the origin; a side chat omits it.
+// OwnerSentTurn accepts the first message and a vouched send, refusing another session's message, wake-up or side call.
 func TestHomeTerminalReadListingAndGate(t *testing.T) {
 	ctx := context.Background()
 	s, hub, _ := spaceMDService(t)
-	const sid, text = "00000000-0000-4000-8000-000000000125", "why did make fail?"
+	const sid, asideID, text = "00000000-0000-4000-8000-000000000125", "aside-1", "why did make fail?"
 	hub.mu.Lock()
 	hub.devices[0].Reachable = true // its terminals are read only on a computer reachable now
 	hub.mu.Unlock()
@@ -231,24 +244,23 @@ func TestHomeTerminalReadListingAndGate(t *testing.T) {
 		return toolListed(tools, hometerm.ToolName)
 	}
 	var first map[string]any
+	startingID := sid
 	s.hub = &hubOver{Hub: hub, deviceCall: func(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 		if p.Method != DeviceAssistantSend || first != nil {
 			return hub.DeviceCall(ctx, p)
 		}
-		first = discover(context.Background(), sid, "")
-		return json.Marshal(map[string]any{"session_id": sid})
+		first = discover(context.Background(), startingID, "")
+		return json.Marshal(map[string]any{"session_id": startingID})
 	}}
 	if _, err := s.Start(ctx, StartParams{Text: text, Human: true}); err != nil || !listed(first) ||
 		discover(unchanged, sid, first["revision"])["unchanged"] != true || !toolListed(s.ToolsFor(ctx, "server", sid), hometerm.ToolName) {
 		t.Fatalf("start: %v; first list %v", err, first)
 	}
-	finish := s.beginAssistantStart("server")
-	aside, cursor := discover(ctx, "aside-1", ""), guardDiscoveryCursorForTest(s, ctx, "server", "aside-1", true, "")
-	s.originSet(ctx, "server", "aside-1", OriginAside, sid, "")
-	finish()
-	if after := discover(ctx, "aside-1", aside["revision"]); !listed(aside) || after["tools"] == nil || listed(after) ||
-		guardDiscoveryCursorForTest(s, ctx, "server", "aside-1", true, "") == cursor {
-		t.Fatalf("an aside: while starting %v, then %v", aside, after)
+	startingID, first = asideID, nil
+	_, err := s.Start(ctx, StartParams{Text: text, Origin: OriginAside, OriginRef: sid, Untitled: true})
+	if after := discover(ctx, asideID, ""); err != nil || first["tools"] == nil || listed(first) || after["tools"] == nil || listed(after) ||
+		discover(unchanged, asideID, first["revision"])["unchanged"] != true {
+		t.Fatalf("an aside: %v; while starting %v, then %v", err, first, after)
 	}
 
 	reads := 0
@@ -276,5 +288,5 @@ func TestHomeTerminalReadListingAndGate(t *testing.T) {
 	}
 	attestScheduleOwnerTurn(t, s, hub, "server", sid, "and now?")
 	read(sid, true)
-	read("aside-1", false) // on its source's vouched turn: the aside's own is what counts, and #24424 serves no aside
+	read(asideID, false) // on its source's vouched turn: the aside's own is what counts, and #24424 serves no aside
 }

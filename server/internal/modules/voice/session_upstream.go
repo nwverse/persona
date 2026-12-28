@@ -865,7 +865,7 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 				return nil
 			}
 			c.ttsCutLocked(now, true)
-			c.pace.playEnd = now // the app drops what it had not played
+			c.pace.drop(now) // the app drops what it had not played
 			c.barge = barge{}
 			c.closeAsst()
 			return nil
@@ -878,7 +878,7 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 		}
 		c.clearApp()
 		c.closeReply(true)
-		c.pace.playEnd = time.Now() // the app drops what it had not played
+		c.pace.drop(time.Now()) // the app drops what it had not played
 		c.closeAsst()
 	case evDelegation:
 		c.modelActed(time.Now())
@@ -888,6 +888,8 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 			return nil
 		}
 		c.delegations[e.id] = gen
+		// A service whose calls are their own delegations may use an id again in a later turn: that is a new call.
+		c.called = slices.DeleteFunc(c.called, func(k string) bool { return k == fmt.Sprint(gen, "/", e.id, "/", e.id) })
 		c.count(func(l *callLog) { l.delegations++ })
 		at, reply := c.gate.agent, c.reply // the gate as it was when the model handed this over, and its reply doing so
 		if c.tools() {
@@ -918,6 +920,13 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 		if t := c.pending[e.id]; t != nil {
 			t.Stop()
 			delete(c.pending, e.id)
+		}
+		if key := fmt.Sprint(gen, "/", e.id, "/", e.callID); e.callID != "" {
+			if slices.Contains(c.called, key) { // told twice (bare and as the finished item): run once
+				c.logf("call %s: told again: not run again", e.callID)
+				return nil
+			}
+			c.called = append(c.called, key)
 		}
 		c.runTool(gen, e)
 	case evAck:
@@ -1026,7 +1035,7 @@ func (c *conversation) lost(gen int, why error) {
 		delete(c.pending, id)
 	}
 	clear(c.unacked) // that session's: an ack or refusal of it never comes
-	c.pace.playEnd = time.Now()
+	c.pace.drop(time.Now())
 	if c.tts != nil {
 		c.ttsDropText = false
 		c.ttsCutReply = ""

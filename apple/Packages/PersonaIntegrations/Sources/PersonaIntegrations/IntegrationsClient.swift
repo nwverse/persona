@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import PersonaWire
 
 /// Bound to one hub and one credential context. The transport supplies authentication to this request.
@@ -142,13 +145,7 @@ public actor IntegrationsClient {
     private func legacyCatalog(for manager: IntegrationManagerID) async -> LegacyIntegrationsCatalog {
         await withTaskGroup(of: (LegacyIntegrationDomain, IntegrationLoad<[LegacyIntegrationRow]>).self) { group in
             for domain in LegacyIntegrationDomain.allCases {
-                group.addTask {
-                    do throws(IntegrationFailure) {
-                        return (domain, .loaded(try await self.legacyRows(domain, manager: manager)))
-                    } catch {
-                        return (domain, .failed(error))
-                    }
-                }
+                group.addTask { (domain, await self.legacyLoad(domain, manager: manager)) }
             }
             var collections: [LegacyIntegrationDomain: IntegrationLoad<[LegacyIntegrationRow]>] = [:]
             for await (domain, value) in group { collections[domain] = value }
@@ -160,6 +157,16 @@ public actor IntegrationsClient {
             })
         }
             return LegacyIntegrationsCatalog(manager: manager, collections: collections)
+        }
+    }
+
+    /// One domain's rows, its failure as a failed load. The do/catch stays out of the task group's child: a child that
+    /// returns a tuple from both arms of a do/catch is miscompiled at -O by Swift 6.4 (#44905).
+    private func legacyLoad(_ domain: LegacyIntegrationDomain, manager: IntegrationManagerID) async -> IntegrationLoad<[LegacyIntegrationRow]> {
+        do throws(IntegrationFailure) {
+            return .loaded(try await legacyRows(domain, manager: manager))
+        } catch {
+            return .failed(error)
         }
     }
 

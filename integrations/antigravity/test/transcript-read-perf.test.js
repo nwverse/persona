@@ -32,6 +32,7 @@ import {
   readTranscriptAsync,
   rememberObservedWake,
   stepsToItems,
+  stepsToItemsAsync,
 } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
 
@@ -927,15 +928,15 @@ describe('companion transcript read performance, integrity, backoff, and bounded
     // Active live Persona turn must short-circuit transcriptOf without disk reads and bump watch backoff upon completion.
     const fakeAcp = join(home, 'fake-acp.mjs')
     writeFileSync(fakeAcp, `
-import { existsSync, watch, writeFileSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 if (process.argv.includes('models')) { console.log('test-model\\tTest Model'); process.exit(0) }
 const dir = process.argv[2]
 const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n')
-const waitRelease = () => new Promise((resolve) => {
-  if (existsSync(dir + '/release')) return resolve()
-  const w = watch(dir, () => { if (existsSync(dir + '/release')) { w.close(); resolve() } })
-})
+// Not fs.watch: on a busy machine it can miss the file.
+const waitRelease = async () => {
+  while (!existsSync(dir + '/release')) await new Promise((resolve) => setTimeout(resolve, 20))
+}
 createInterface({ input: process.stdin }).on('line', async (line) => {
   const req = JSON.parse(line)
   if (req.id === undefined) return
@@ -1351,7 +1352,8 @@ async function sampleMappingCPU(run) {
       for (const child of node.children ?? []) include(nodes.get(child))
     }
     for (const node of nodes.values()) {
-      if (node.callFrame.functionName === 'stepsToItemsAsync' && node.callFrame.url.endsWith('/lib/map.js')) include(node)
+      // stepsToItemsAsync as lib/map.js names it once built (src/map.js is minified)
+      if (node.callFrame.functionName === stepsToItemsAsync.name && node.callFrame.url.endsWith('/lib/map.js')) include(node)
     }
     const mappingMs = profile.samples.reduce((sum, sample, i) =>
       mapping.has(sample) ? sum + profile.timeDeltas[i] / 1_000 : sum, 0)

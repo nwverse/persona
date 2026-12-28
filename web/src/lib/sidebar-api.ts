@@ -1,9 +1,11 @@
 import { browserStorage, storedValue, storeValue } from "./compatibility";
+import { sessionRowKey } from "./child-sessions";
 // What the sidebar offers the keyboard shortcuts (docs/web/web.md "Keyboard shortcuts"): fold or open every group, switch how Agents are
 // grouped, walk the rows. The sidebar's groups subscribe through useFolded (`onFoldAll`), Sidebar.tsx subscribes to
 // `onGrouping` and marks its list `data-sidebar-rows`, and the shortcuts call the rest. Kept out of the sidebar's views
 // so they only gain the few lines that listen.
-import { AGENT_GROUPINGS, agentGrouping, HIGHLIGHTS_GROUPING, type AgentGrouping } from "./agent-groups";
+import { AGENT_GROUPINGS, agentGrouping, HIGHLIGHTS_GROUPING, type AgentGrouping, type OrdinaryAgentGrouping } from "./agent-groups";
+import { currentHubGrouping, shareGrouping } from "./agents-display";
 import { noteFoldAll } from "./fold-all";
 import { noteSidebarWalk } from "./sidebar-engaged";
 
@@ -82,6 +84,22 @@ export function agentsFoldAction({ blockFolded, flat = false, groups, open }: { 
 
 // ── how Agents are grouped ───────────────────────────────
 
+/** `grouping`: what the list shows; `ordinary`: the same without Highlights, what leaving Highlights goes back to. */
+export interface ShownGrouping { grouping: AgentGrouping; ordinary: OrdinaryAgentGrouping }
+
+/** The one rule for how the Agents list is grouped (#38983). The hub keeps one ordinary grouping for every device
+ *  (`hub`, #18750), which wins over this browser's (`local`). Highlights is this browser's alone, as the hub has no word
+ *  for it: chosen here and offered (`highlights`), it stays until this browser chooses another, whatever the hub's
+ *  becomes. Not offered (off in Labs, or a 404), the list is the hub's grouping, else the last ordinary one chosen here
+ *  (`previous`); so is one the hub names that this browser does not offer. Over them all, a workspace opened in its tree
+ *  (`workspaceTree`, #39064) shows By repository, the only grouping that draws it. */
+export function shownGrouping({ hub, local, previous, highlights, workspaceTree }: { hub: string | undefined; local: string | null; previous: string | null; highlights: boolean; workspaceTree: boolean }): ShownGrouping {
+  if (workspaceTree) return { grouping: "repo", ordinary: "repo" };
+  const chosen = local === "highlights";
+  const ordinary = AGENT_GROUPINGS.find((g) => g.key === hub)?.key ?? agentGrouping(chosen ? previous : local);
+  return { grouping: chosen && highlights ? "highlights" : ordinary, ordinary };
+}
+
 const groupingListeners = new Set<(g: AgentGrouping) => void>();
 
 export function onGrouping(listener: (g: AgentGrouping) => void): () => void {
@@ -96,19 +114,52 @@ export function nextGrouping(current: AgentGrouping, offered: readonly AgentGrou
   return offered[(i + 1) % offered.length] ?? current;
 }
 
-/** Choose a grouping from another navigation surface, keeping mounted sidebar and phone views in sync. */
+// "Open parent worktree" is navigation, not a choice of grouping (#39064): the tree it opens is kept in this page's
+// memory only, over the hub's grouping and this browser's, which both stay as they are. The user choosing a grouping
+// ends it, as do a reload and another sign-in or assistant (agents-grouping.ts); a late 404 from Highlights does not.
+// Apart from `onGrouping`, on which the sidebar leaves Code projects: that view draws the same tree, so a workspace
+// opened there is shown where it is.
+let workspaceTree = false;
+const workspaceTreeListeners = new Set<() => void>();
+export const workspaceTreeShown = (): boolean => workspaceTree;
+export function onWorkspaceTree(listener: () => void): () => void {
+  workspaceTreeListeners.add(listener);
+  return () => void workspaceTreeListeners.delete(listener);
+}
+
+/** Shows the list By repository, to open a workspace in it, or ends that. Nothing is saved, here or to the hub. */
+export function setWorkspaceTree(shown: boolean): void {
+  workspaceTree = shown;
+  workspaceTreeListeners.forEach((listener) => listener());
+}
+
+/** Sets this browser's grouping alone, keeping its mounted lists in sync. */
 export function setAgentGrouping(grouping: AgentGrouping): void {
   if (grouping !== "highlights") storeValue(PREVIOUS_GROUPING_KEY, grouping);
   storeValue(GROUPING_KEY, grouping);
   groupingListeners.forEach((listener) => listener(grouping));
 }
 
-/** Switches the sidebar to its next grouping (kept in this browser, as the menu's choice is); returns it. */
+/** The user's own choice, from a list's menu or the shortcut: this browser's, and every device's through the hub unless
+ *  it is Highlights, which the hub has no word for. It ends a workspace opened in its tree. */
+export function chooseAgentGrouping(grouping: AgentGrouping): void {
+  setAgentGrouping(grouping);
+  setWorkspaceTree(false);
+  if (grouping !== "highlights") shareGrouping(grouping);
+}
+
+/** Leaves Highlights without choosing a grouping (a 404, "View all Agents"): back to this browser's last ordinary one,
+ *  under the hub's as always. Nothing is saved to the hub, so no other device changes. */
+export const leaveHighlights = (): void => setAgentGrouping(agentGrouping(storedValue(PREVIOUS_GROUPING_KEY)));
+
+/** Switches the list to the grouping after the one it shows, as the menu's choice would; returns it. */
 export function cycleGrouping(offered?: readonly AgentGrouping[]): AgentGrouping {
-  const stored = storedValue(GROUPING_KEY);
-  const current: AgentGrouping = stored === "highlights" && offered?.includes("highlights") ? "highlights" : agentGrouping(stored);
-  const next = nextGrouping(current, offered);
-  setAgentGrouping(next);
+  const { grouping } = shownGrouping({
+    hub: currentHubGrouping(), local: storedValue(GROUPING_KEY), previous: storedValue(PREVIOUS_GROUPING_KEY),
+    highlights: offered?.includes("highlights") ?? false, workspaceTree,
+  });
+  const next = nextGrouping(grouping, offered);
+  chooseAgentGrouping(next);
   return next;
 }
 
@@ -123,11 +174,35 @@ export function stepIndex(count: number, current: number, dir: 1 | -1): number {
   return (current + dir + count) % count;
 }
 
+// The row that opened the page in front. A chat can have two rows, both the open one (a bot's in Bots, and its session's
+// in the Agents list, #41197): a walk goes on from the one that was pressed, or it would turn back at the second forever.
+let pressed: { row: Element; at: number } | undefined;
+/** A row of the sidebar was pressed, by hand or by a step (views/SidebarParts.tsx useGo). */
+export function noteSidebarRow(row: Element, now = Date.now()) {
+  pressed = { row, at: now };
+}
+
+/** Under what key a bot's row also stands for the chat it opens, whose own row has `key` (lib/child-sessions.ts sessionRowKey). */
+export const botRowKey = (key: string) => `bot:${key}`;
+
+/** The chat row key behind a `botRowKey`, or `null` for any other sidebar key. */
+export const botChatKey = (key: string): string | null => (key.startsWith("bot:") ? key.slice(4) : null);
+
+/** The key of the row that is brought into view for the page that has just opened (views/SidebarParts.tsx useSidebarGlide).
+ *  A bot's chat has two: the bot's is the one, however the chat was opened, unless its own in the Agents list was pressed.
+ *  `from`: the page before. A bot's address has just become its chat, and the bots' rows may still be on their way. */
+export function openRowKey(rows: ReadonlyMap<string, HTMLElement>, key: string, from: string | null, now = Date.now()): string {
+  const own = rows.get(key), by = pressed && now - pressed.at < 2000 ? pressed.row : undefined;
+  if (own && by && (own.contains(by) || by.contains(own))) return key;
+  return rows.has(botRowKey(key)) || from?.startsWith("a:") ? botRowKey(key) : key;
+}
+
 /** Opens the previous / next row of the sidebar's list: the one you can see (not inside a folded group) and that is a page. */
 export function stepSidebarRow(dir: 1 | -1, root: ParentNode = document): boolean {
   const rows = [...root.querySelectorAll<HTMLAnchorElement>("[data-sidebar-rows] a[href]:not([aria-label])")].filter((a) => !a.closest("[inert]") && a.getClientRects().length > 0);
   if (!rows.length) return false;
-  const to = rows[stepIndex(rows.length, rows.findIndex((a) => a.getAttribute("aria-current") === "page"), dir)];
+  const open = rows.filter((a) => a.getAttribute("aria-current") === "page");
+  const to = rows[stepIndex(rows.length, rows.indexOf(open.find((a) => a === pressed?.row) ?? open[0]), dir)];
   if (!to) return false;
   // the row's own click opens it (and closes a drawer), as a tap would; the order holds still for the next step
   noteSidebarWalk();
@@ -172,7 +247,7 @@ export function sidebarLocateTarget({ mid, sid, assistant, main, mainId }: {
     return { key: main || !sid || (mainId !== undefined && sid === mainId) ? "persona" : `j:${sid}` };
   }
   return {
-    key: `s:${mid}/${sid}`,
+    key: sessionRowKey(mid, sid),
     session: { machineId: mid, sessionId: sid },
   };
 }

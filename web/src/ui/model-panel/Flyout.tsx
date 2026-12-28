@@ -107,7 +107,9 @@ export function Flyout({ rowEl, panelEl, row, setup, mode, starred, disabled, fo
   // none set and no default known (a Claude Code model for a new Agent): the slider says so rather than sit on the lowest
   const effort = shownEffort(setup, model);
   const name = localizeModelName(model.name, model.id);
-  const star = mode === "favorite" ? t("ui-modelpanel.remove_favorite") : t("ui-modelpanel.save_favorite");
+  const realId = row.kind === "typed" || row.kind === "preset" ? "" : model.providerDefault ? (model.resolved ?? "") : model.id;
+  const distinctId = realId && realId.toLowerCase() !== name.toLowerCase() ? realId : "";
+  const star = starred ? t("ui-modelpanel.remove_favorite") : t("ui-modelpanel.save_favorite");
 
   return createPortal(
     <div
@@ -125,16 +127,23 @@ export function Flyout({ rowEl, panelEl, row, setup, mode, starred, disabled, fo
           disabled={disabled}
           title={star}
           aria-label={star}
-          aria-pressed={mode === "favorite"}
+          aria-pressed={starred}
           onClick={onStar}
           className={cx("mt-px flex size-5 shrink-0 items-center justify-center rounded-[6px] transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50", starred ? "text-favorite-star" : "text-ink-3 enabled:hover:text-favorite-star")}
         >
           <Icon name="star" size={14} className={starred ? "fill-current" : undefined} />
         </button>
       </div>
-      <div className="truncate border-b border-line pt-[3px] pb-2.5 text-[12px] text-ink-3">
-        {provider.name}
-        {model.context ? ` · ${t("ui-modelpanel.context", { value: contextSize(model.context) })}` : ""}
+      <div className="border-b border-line pt-[3px] pb-2.5 text-[12px] text-ink-3">
+        <div className="truncate">
+          {provider.name}
+          {model.context ? ` · ${t("ui-modelpanel.context", { value: contextSize(model.context) })}` : ""}
+        </div>
+        {distinctId && (
+          <div data-flyout-model-id title={distinctId} className="truncate pt-0.5 font-mono text-submeta leading-[1.4] text-ink-3">
+            {distinctId}
+          </div>
+        )}
       </div>
       {slider && (model.variants?.levels.some((level) => level.unavailable) ? (
         <LevelColumn row={row} disabled={Boolean(disabled)} onLevel={onEffort} />

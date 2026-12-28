@@ -106,23 +106,31 @@ func TestCompactRecoveryTodoNotes(t *testing.T) {
 	}
 }
 
-func TestGoldenCompactRecoveryConfiguredSummaryLanguage(t *testing.T) {
+func TestDefaultCompactionUsesNativeRuntimeAndSupportsCustom(t *testing.T) {
 	f := newFakeHub().withMachine()
 	s := newTestService(t, f)
 	spaceSupervised(s, "trip", "lead")
 	if s.compactionProfile(t.Context(), ContextParams{SessionID: "lead", MachineID: "server"}).Budget() != 4096 {
 		t.Fatal("space supervisor lost its delivery role")
 	}
-	for _, tc := range []struct{ locale, want string }{{"zh-Hans", "简体中文"}, {"en", "English"}, {"ja", "日本語"}} {
-		f.hello.Locale = tc.locale
-		got := s.Context(context.Background(), ContextParams{SessionID: "ordinary", MachineID: "server"})
-		if got.CompactInstructions == nil || !strings.Contains(*got.CompactInstructions, tc.want) || got.Recovery != "" {
-			t.Fatalf("locale %s: %+v", tc.locale, got)
+	for _, locale := range []string{"zh-Hans", "en", "ja"} {
+		f.hello.Locale = locale
+		for _, sid := range []string{"ordinary", "lead"} {
+			got := s.Context(context.Background(), ContextParams{SessionID: sid, MachineID: "server"})
+			if got.CompactInstructions == nil || *got.CompactInstructions != "" || got.Recovery != "" {
+				t.Fatalf("locale %s sid %s: expected non-nil empty instructions, got %+v", locale, sid, got)
+			}
 		}
-		if !strings.Contains(*got.CompactInstructions, "open_discussion") || !strings.Contains(s.claudeMD(context.Background(), "server", false), "10240") {
-			t.Fatal("missing discussion policy")
+		for _, md := range []string{
+			s.claudeMD(context.Background(), "server", false),
+			prompts.RenderAssistantHealthClaudeMD(s.healthPrompt(context.Background(), "server")),
+		} {
+			for _, forbidden := range []string{"Compact UTF-8", "4096", "10240", "six sections"} {
+				if strings.Contains(md, forbidden) {
+					t.Fatalf("locale %s generated instructions still contain %q:\n%s", locale, forbidden, md)
+				}
+			}
 		}
-		golden(t, "compact_instructions."+tc.locale, prompts.RenderCompactInstructions(tc.locale))
 	}
 }
 
@@ -214,32 +222,31 @@ func TestPromptContextDedupCompactRecovery(t *testing.T) {
 	s.directions.mu.Unlock()
 	p := ContextParams{MachineID: "server", SessionID: "conv_lead", RecoveryID: "checkpoint"}
 
-	legacy := s.compactRecoveryContext(ctx, p).Recovery
-	for _, want := range []string{"[rule | assistant/about]\nUse my local time.\n", "[rule | assistant/about]\nAsk before publishing.\n", "Keep the direction rule."} {
-		if !strings.Contains(legacy, want) {
-			t.Fatalf("default recovery lacks %q:\n%s", want, legacy)
-		}
+	if got := s.compactRecoveryContext(ctx, p).Recovery; !strings.Contains(got, "Keep the direction rule.") || strings.Contains(got, "assistant/about") || strings.Contains(got, "Use my local time.") {
+		t.Fatalf("default recovery should omit About Me while keeping direction rules:\n%s", got)
 	}
 	prepared := s.compactRecoverySource(ctx, p)
 	prepared.State = append(prepared.State, prompts.RecoveryEntry{Source: "todo/active", Text: "Current task status"})
 	decision := "Verbatim owner decision. " + strings.Repeat("Details. ", 300)
 	prepared.Decisions = append(prepared.Decisions, prompts.RecoveryEntry{Source: "todo/active/decision/one", Text: decision})
 	prepareRecovery(t, s, p.MachineID, p.SessionID, prepared)
-	setSettings(t, s, func(v *Settings) { v.PromptContextDedup = ptr(true) })
 	p.RecoveryOnly = true
 	got := s.compactRecoveryContext(ctx, p).Recovery
 	for _, want := range []string{"Keep the direction rule.", "Current task status", decision} {
 		if !strings.Contains(got, want) {
-			t.Fatalf("enabled recovery lost a rule, task state or decision (%d bytes)", len(want))
+			t.Fatalf("default recovery lost a rule, task state or decision (%d bytes)", len(want))
 		}
 	}
 	if strings.Contains(got, "assistant/about") || strings.Contains(got, "Use my local time.") || len(got) > compactRecoveryBytes {
-		t.Fatalf("enabled recovery repeated About Me or exceeded its budget:\n%s", got)
+		t.Fatalf("default recovery repeated About Me or exceeded its budget:\n%s", got)
+	}
+	setSettings(t, s, func(v *Settings) { v.PromptContextDedup = ptr(true) })
+	if s.compactRecoveryContext(ctx, p).Recovery != got {
+		t.Fatal("explicit true recovery differed from default")
 	}
 	setSettings(t, s, func(v *Settings) { v.PromptContextDedup = ptr(false) })
-	got = s.compactRecoveryContext(ctx, p).Recovery
-	if !strings.Contains(got, "[rule | assistant/about]\nUse my local time.") || strings.Contains(got, decision) {
-		t.Fatalf("disabled recovery did not restore its original rules and decision budget:\n%s", got)
+	if legacy := s.compactRecoveryContext(ctx, p).Recovery; !strings.Contains(legacy, "[rule | assistant/about]\nUse my local time.\n") || !strings.Contains(legacy, "[rule | assistant/about]\nAsk before publishing.\n") || strings.Contains(legacy, decision) {
+		t.Fatalf("disabled recovery did not restore its original rules and decision budget:\n%s", legacy)
 	}
 }
 

@@ -224,6 +224,36 @@ class NodeArtifactTests(unittest.TestCase):
         self.assertFalse((self.root / 'releases/nodes' / self.manifest['version']).exists())
         self.assertFalse(list((self.root / 'releases/nodes').glob('.stage-*')))
 
+    def test_sandbox_init_uses_the_verified_linux_package(self):
+        old = self.old_publication()
+        manifest = release(self.staged, nodes=True)
+        name = 'persona-sandbox-init-linux-amd64.gz'
+        binary = go_binary('linux-amd64', program='persona-sandbox-init')
+        archive = gzip.compress(binary, mtime=0)
+        (self.staged / name).write_bytes(archive)
+        manifest['helpers'] = {'persona-sandbox-init': {'linux-amd64': {
+            'name': name, 'size': len(archive), 'sha256': hashlib.sha256(archive).hexdigest(),
+            'binary_sha256': hashlib.sha256(binary).hexdigest()}}}
+
+        def check(args, **kwargs):
+            program = Path(args[0]).name.removesuffix('-linux-amd64')
+            if program == 'persona-sandbox-init':
+                self.assertEqual(args[1], 'version')
+                return f"{program} {manifest['version']}\n".encode()
+            return native_result(manifest, program)
+
+        with patch.object(artifacts.subprocess, 'check_output', side_effect=check):
+            artifacts.publish_nodes(self.root, self.staged, manifest, health(manifest))
+        self.assertEqual((self.root / 'bin/persona-sandbox-init').read_bytes(), binary)
+        self.assertTrue(artifacts.managed_nodes(self.root))
+        previous = json.loads((old / 'manifest.json').read_text())
+        artifacts.activate_nodes(self.root, old, previous, health(previous))
+        self.assertFalse((self.root / 'bin/persona-sandbox-init').exists())
+        self.assertTrue(artifacts.managed_nodes(self.root))
+        manifest['helpers']['persona-sandbox-init']['darwin-arm64'] = {}
+        with self.assertRaises(ValueError):
+            artifacts.validate_node_manifest(manifest)
+
     def test_split_release_replaces_legacy_pointer_and_checks_dedicated_files(self):
         old = self.old_publication()
         manifest = release(self.staged, nodes=True)
@@ -473,6 +503,78 @@ class NodeRetentionTests(unittest.TestCase):
             for bad_keep in (0, -1, True, False, '3'):
                 with self.subTest(keep=bad_keep), self.assertRaises(ValueError):
                     prune_nodes(empty_root, keep=bad_keep)
+
+    def test_retention_rejects_symlinked_release_parent_without_deleting_target(self):
+        import os
+        from node_artifacts import prune_nodes
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            external = base / 'external'
+            external.mkdir()
+            versions = []
+            for index in range(4):
+                version = external / f'master-aaaaaaaaaaaa-20261107000{index}'
+                version.mkdir()
+                (version / 'manifest.json').write_text('{}')
+                os.utime(version, (index + 1, index + 1))
+                versions.append(version)
+
+            root = base / 'runtime-nodes-link'
+            (root / 'releases').mkdir(parents=True)
+            (root / 'releases/nodes').symlink_to(external, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                prune_nodes(root, keep=1)
+            self.assertTrue(all(p.exists() for p in versions))
+
+            root_parent_link = base / 'runtime-releases-link'
+            root_parent_link.mkdir()
+            (root_parent_link / 'releases').symlink_to(base, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                prune_nodes(root_parent_link, keep=1)
+
+    def test_verify_archive_rejects_backslash_nul_and_corrupt_gzip_streams(self):
+        with tempfile.TemporaryDirectory() as directory:
+            staged = Path(directory).resolve()
+            for bad_name in ('..\\escape.gz', 'sub\\node.gz', 'bad\0.gz'):
+                artifact = {
+                    'name': bad_name,
+                    'size': 0,
+                    'sha256': hashlib.sha256(b'').hexdigest(),
+                    'binary_sha256': hashlib.sha256(b'').hexdigest(),
+                }
+                with self.subTest(name=bad_name), self.assertRaisesRegex(ValueError, 'Invalid node artifact name'):
+                    artifacts.verify_archive(staged, artifact)
+
+            valid_gz = gzip.compress(b'hello node', mtime=0)
+            corrupt_cases = [
+                ('not-gzip.gz', b'not a gzip stream'),
+                ('bad-deflate.gz', b'\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff'),
+                ('truncated.gz', valid_gz[:-4]),
+            ]
+            for filename, payload in corrupt_cases:
+                target = staged / filename
+                target.write_bytes(payload)
+                artifact = {
+                    'name': filename,
+                    'size': len(payload),
+                    'sha256': hashlib.sha256(payload).hexdigest(),
+                    'binary_sha256': hashlib.sha256(b'hello node').hexdigest(),
+                }
+                with self.subTest(case=filename), self.assertRaises(ValueError):
+                    artifacts.verify_archive(staged, artifact)
+
+    def test_prepare_nodes_rejects_symlinked_releases_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            staged = base / 'staged'
+            manifest = release(staged)
+            external = base / 'external'
+            external.mkdir()
+            root = base / 'runtime'
+            (root / 'bin').mkdir(parents=True)
+            (root / 'releases').symlink_to(external, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                artifacts.prepare_nodes(root, staged, manifest)
 
 if __name__ == '__main__':
     unittest.main()

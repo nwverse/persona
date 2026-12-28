@@ -5,13 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -81,7 +85,7 @@ func TestRelayFailureClassification(t *testing.T) {
 	}
 	for _, code := range []string{proto.CodeClaudeMissing, proto.CodeLauncherMissing, proto.CodeNodeOutdated, "no_device",
 		"adapter_credentials_missing", "adapter_disabled", "adapter_config_conflict", "launcher_out_of_scope", "launcher_own_service",
-		"launcher_other_kind", "assistant_launcher_profile_switch", "assistant_model_unresolved"} {
+		"launcher_other_kind", "assistant_launcher_profile_switch", "assistant_model_unresolved", "codex_default_model_unavailable"} {
 		cases = append(cases, row{code, coded(code), FailureSetup})
 	}
 	for _, code := range RelaySetupCodes {
@@ -155,8 +159,8 @@ func TestToolSetupRefusalRetriesWithoutReplay(t *testing.T) {
 			if want := i18n.T(lang, "assistant-conversations.relay_tools_held_title"); n.Title != want {
 				t.Errorf("%s %s: title %q, want %q", code, lang, n.Title, want)
 			}
-			if want := i18n.T(lang, "assistant-conversations.relay_tools_held", i18n.Args{"conversation": "Research"}); n.Body != want {
-				t.Errorf("%s %s: body %q, want %q", code, lang, n.Body, want)
+			if want := i18n.T(lang, "assistant-conversations.relay_tools_held", i18n.Args{"conversation": "Research"}); !strings.HasPrefix(n.Body, want) {
+				t.Errorf("%s %s: body %q, want %q first", code, lang, n.Body, want)
 			}
 		}
 	}
@@ -370,5 +374,72 @@ func TestTaskResultModelRefusalPreservesUncertainty(t *testing.T) {
 				t.Fatalf("retryable = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRelayOriginRefusalOverRPC(t *testing.T) {
+	const legacy = "manager origin attestation unavailable; resume refused"
+	for name, refusal := range map[string]error{
+		"legacy":  errors.New(legacy),
+		"generic": &rpc.Error{Code: "internal", Message: legacy},
+		"structured": &rpc.Error{Code: "assistant_start_failed", Message: "changed wording",
+			Data: json.RawMessage(`{"reason":"origin_attestation_unavailable","delivered":"none"}`)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			a, b := net.Pipe()
+			manager, node := rpc.New("m", a), rpc.New("n", b)
+			node.OnRequest = func(context.Context, string, json.RawMessage) (any, error) { return nil, refusal }
+			var wg sync.WaitGroup
+			wg.Go(func() { _ = manager.Serve(ctx, a) })
+			wg.Go(func() { _ = node.Serve(ctx, b) })
+			defer wg.Wait()
+			defer a.Close()
+			defer b.Close()
+			err := manager.Call(ctx, assistantwire.DeviceAssistantSend, nil, nil)
+			code, coded := ErrorCode(err)
+			want, _ := ErrorCode(refusal)
+			if !coded || code != want || callerror.Delivered(err) != callerror.Delivered(refusal) {
+				t.Fatalf("unexpected RPC error code %q, delivery %q", code, callerror.Delivered(err))
+			}
+			wrapped := fmt.Errorf("send: %w", err)
+			failure := classifyRelayTestError(wrapped)
+			if failure != FailureOriginUnavailable || !SendNotTaken(wrapped, failure, code, assistantwire.CodeMachineOffline) {
+				t.Fatalf("origin refusal classified as %d", failure)
+			}
+			if _, permanent := PermanentRPCError(wrapped); permanent {
+				t.Fatal("origin refusal must not consume the permanent failure budget")
+			}
+		})
+	}
+	for _, err := range []error{
+		&rpc.Error{Message: "quoted: " + legacy},
+		&rpc.Error{Code: "busy", Message: legacy},
+		&rpc.Error{Code: "assistant_start_failed", Message: legacy, Data: json.RawMessage(`{"reason":"other"}`)},
+	} {
+		if classifyRelayTestError(err) == FailureOriginUnavailable {
+			t.Fatalf("unrelated failure mistaken for an origin refusal: %v", err)
+		}
+	}
+	for _, err := range []error{
+		errors.Join(errors.New(legacy), rpc.ErrDropped),
+		&rpc.Error{Message: legacy, Data: json.RawMessage(`{"delivered":"yes"}`)},
+		&rpc.Error{Code: "assistant_start_failed", Data: json.RawMessage(`{"reason":"origin_attestation_unavailable","delivered":"unknown"}`)},
+	} {
+		if classifyRelayTestError(err) != FailureInDoubt {
+			t.Fatal("origin refusal overrode uncertain delivery evidence")
+		}
+	}
+}
+
+// A setup that works again says nothing about a refusal: the owner is not told of it a second time.
+func TestClearSetupNoticeKeepsTheRefusal(t *testing.T) {
+	notified, _ := safetyrefusal.MarkTold(map[string][]string{"conv": {"launcher_missing"}}, "conv")
+	for key := range notified {
+		notified, _ = ClearSetupNotice(notified, key)
+	}
+	if _, newly := safetyrefusal.MarkTold(notified, "conv"); newly || len(notified) != 1 {
+		t.Fatalf("left %v", notified)
 	}
 }

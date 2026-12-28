@@ -30,6 +30,7 @@ func effectiveProjectInput(p *Project, in projectInput, summary string) string {
 	v := projectPromptView(in.KBProjectInput)
 	v.Summary = summary
 	v.Kind = p.Kind
+	v.Goal = p.Goal
 	v.Tags = nil
 	return evidencePosition([]any{
 		"project-v1", in.systemPrompt, prompts.RenderKBProjectInput(v), v,
@@ -40,7 +41,7 @@ func effectiveProjectInput(p *Project, in projectInput, summary string) string {
 
 func canReuseProject(p *Project, in projectInput) bool {
 	rec := p.FieldCoverage["summary"]
-	if !p.Dirty || p.RefreshAsked || p.SummaryOrigin != OriginAgent || p.OneLineNeedsReview || taggingFieldLocked(&p.Tagging, "summary") {
+	if p.SummaryPolicy == summaryOff || !p.Dirty || p.RefreshAsked || p.SummaryOrigin != OriginAgent || p.OneLineNeedsReview || taggingFieldLocked(&p.Tagging, "summary") {
 		return false
 	}
 	if rec.Cutoff == nil || rec.Cutoff.TimelineTruncated != in.cutoff.TimelineTruncated {

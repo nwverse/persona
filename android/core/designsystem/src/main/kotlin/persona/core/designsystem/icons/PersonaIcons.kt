@@ -246,6 +246,8 @@ object PersonaIcons {
     val person: PhIcon get() = PhIcons.UserCircle
     /** SF Symbol `sparkle`. */
     val persona: PhIcon get() = PhIcons.Sparkle
+    /** SF Symbol `person.crop.circle.badge.checkmark`. */
+    val personalAgents: PhIcon get() = PhIcons.Robot
     /** SF Symbol `iphone`. */
     val phone: PhIcon get() = PhIcons.DeviceMobile
     /** SF Symbol `photo`. */
@@ -280,6 +282,8 @@ object PersonaIcons {
     val quietHours: PhIcon get() = PhIcons.MoonStars
     /** SF Symbol `text.quote`. */
     val quote: PhIcon get() = PhIcons.Quotes
+    /** SF Symbol `face.smiling`. */
+    val react: PhIcon get() = PhIcons.Smiley
     /** SF Symbol `clock.arrow.circlepath`. */
     val recent: PhIcon get() = PhIcons.ArrowCounterClockwise
     /** SF Symbol `waveform.circle`. */

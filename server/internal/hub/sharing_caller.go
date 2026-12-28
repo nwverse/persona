@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"net/http"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 // Clarification/trusted-submission context keys and node-call envelope assembly stay in root (SHARE-1).
@@ -36,15 +38,40 @@ func withVerifiedClarification(ctx context.Context, text string) context.Context
 	})
 }
 
-// captureHumanSubmission runs the moved admission through the sharing service.
-func (h *Hub) captureHumanSubmission(r *http.Request, text string) *http.Request {
-	return h.sharing().CaptureHumanSubmission(r, text)
+func (h *Hub) humanSubmissionDeps() httpauth.HumanSubmissionDeps {
+	return httpauth.HumanSubmissionDeps{
+		HubID:    h.hubID,
+		IsMember: h.isMember,
+		HasStore: func() bool { return h.store != nil },
+		Principal: func(ctx context.Context) (string, string, bool) {
+			p, ok := ctx.Value(principalKey{}).(principal)
+			return p.ID, p.Role, ok
+		},
+		DeviceTokenByHash: func(ctx context.Context, hash string) (*db.DeviceToken, error) {
+			return h.store.DeviceTokenByHash(ctx, hash)
+		},
+		OwnerAuth: func() httpauth.ShareOwnerAuthStore {
+			if s := h.ownerAuthStore(); s != nil {
+				return s
+			}
+			return nil
+		},
+		WithSubmission: func(ctx context.Context, s devicewire.Submission) context.Context {
+			return context.WithValue(ctx, trustedSubmissionKey{}, s)
+		},
+		HasSubmission: func(ctx context.Context) bool {
+			_, ok := ctx.Value(trustedSubmissionKey{}).(devicewire.Submission)
+			return ok
+		},
+	}
 }
 
-// captureOwnerAnswer reuses full-device admission, without carrying a human
-// message submission. Owner-only operations also check the enrolled device binding.
+func (h *Hub) captureHumanSubmission(r *http.Request, text string) *http.Request {
+	return httpauth.CaptureHumanSubmission(r, text, h.humanSubmissionDeps())
+}
+
 func (h *Hub) captureOwnerAnswer(r *http.Request) *http.Request {
-	return h.sharing().CaptureOwnerAnswer(r)
+	return httpauth.CaptureOwnerAnswer(r, h.humanSubmissionDeps())
 }
 
 // attachNodeCaller excludes manager-originated device.call, regardless of any

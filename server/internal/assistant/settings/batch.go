@@ -143,8 +143,12 @@ func (p PreparedSetting) WithLayoutRestore(restore json.RawMessage) PreparedSett
 	return p
 }
 
+// BatchCommit persists all effective changes together and returns receipts by setting key.
+type BatchCommit func(context.Context) (map[string]string, error)
+
 // BatchHooks bridges pure batch orchestration to the assistant service without widening Host.
 type BatchHooks struct {
+	prepareCommit     func(context.Context, map[string]bool) (BatchCommit, error)
 	withPlanCtx       func(context.Context, BatchRequest) (context.Context, error)
 	checkLocation     func(context.Context, string, string, json.RawMessage) error
 	loadTrust         func(context.Context) (map[string]bool, map[string]TrustHome, error)
@@ -175,6 +179,12 @@ func NewBatchHooks(
 	}
 }
 
+// WithAtomicCommit binds the host's transaction to the same dry run that built the card.
+func (h BatchHooks) WithAtomicCommit(prepare func(context.Context, map[string]bool) (BatchCommit, error)) BatchHooks {
+	h.prepareCommit = prepare
+	return h
+}
+
 type batchPlanItem struct {
 	order               int
 	entry               BatchCardEntry
@@ -185,6 +195,7 @@ type batchPlanItem struct {
 
 // BatchPlan holds a completely validated batch ready for confirmation or execution.
 type BatchPlan struct {
+	commit        BatchCommit
 	layoutRestore json.RawMessage
 	items         []batchPlanItem
 	entries       []BatchCardEntry
@@ -344,6 +355,10 @@ func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks Batc
 			}
 		}
 
+		if ManagerKey(c.key) == RetiredCompactSummaryMaxBytesKey {
+			skipped = append(skipped, i18n.T(l, "assistant-settings_tool.retired_compact_summary_max_bytes"))
+			continue
+		}
 		prep, err := hooks.prepareSetting(prepCtx, c.action, c.key, prepVal, l)
 		if err != nil {
 			var itemErr batchItemError
@@ -363,7 +378,7 @@ func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks Batc
 			skipped = append(skipped, msg)
 			continue
 		}
-		if c.key == UIPlacementsKey {
+		if len(prep.layoutRestore) > 0 {
 			layoutRestore = prep.layoutRestore
 		}
 		batchClass = proto.HigherDecisionClass(batchClass, prep.decisionClass)
@@ -402,7 +417,27 @@ func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks Batc
 	if trustChanged {
 		extraDigest = TrustDigest(initialTrust, workingTrust)
 	}
+	// A trust-only batch already has a single writer, as does a merged tier edit.
+	var commit BatchCommit
+	if layoutRestore != nil || len(items) > 1 && slices.ContainsFunc(items, func(it batchPlanItem) bool { return it.trustStep == nil }) {
+		if hooks.prepareCommit == nil {
+			return nil, errors.New("this store cannot commit these settings together")
+		}
+		var trust map[string]bool
+		if trustChanged {
+			trust = workingTrust
+		}
+		var err error
+		commit, err = hooks.prepareCommit(planCtx, trust)
+		if err != nil {
+			return nil, err
+		}
+		if commit == nil {
+			return nil, approval.ErrNotApplied
+		}
+	}
 	return &BatchPlan{
+		commit:        commit,
 		layoutRestore: layoutRestore,
 		items:         items,
 		entries:       entries,
@@ -417,8 +452,7 @@ func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks Batc
 	}, nil
 }
 
-// ApplyBatch re-validates every item against current state before any write, then commits
-// tasks.trust atomically (if changed) and applies every remaining item in request order.
+// ApplyBatch revalidates the entire approval before invoking exactly one writer.
 func ApplyBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks BatchHooks, prepared *BatchPlan, wantSummary, wantDigest string) (string, error) {
 	fresh, err := PrepareBatch(ctx, req, l, hooks)
 	if err != nil {
@@ -427,47 +461,43 @@ func ApplyBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks BatchH
 	if len(fresh.entries) == 0 || fresh.summary != wantSummary || fresh.digest != wantDigest || (prepared != nil && len(fresh.items) != len(prepared.items)) {
 		return "", approval.ErrStale
 	}
-	appliedCount := 0
-	if fresh.trustChanged {
-		if err := hooks.applyTrust(ctx, fresh.initialTrust, fresh.workingTrust); err != nil {
-			return "", err
+	var receipts map[string]string
+	switch {
+	case fresh.commit != nil:
+		// A layout inverse is tied to the original proposal's generated revision.
+		commit := fresh.commit
+		if prepared != nil && prepared.layoutRestore != nil {
+			commit = prepared.commit
 		}
-		for _, it := range fresh.items {
-			if it.trustStep != nil {
-				appliedCount++
-			}
+		receipts, err = commit(ctx)
+	case fresh.trustChanged:
+		err = hooks.applyTrust(ctx, fresh.initialTrust, fresh.workingTrust)
+	case len(fresh.items) == 1:
+		item := fresh.items[0]
+		if prepared != nil && prepared.items[0].applyChecksProposal {
+			item = prepared.items[0]
 		}
+		var text string
+		text, err = item.apply(ctx)
+		receipts = map[string]string{item.entry.key: text}
+	default:
+		return "", approval.ErrNotApplied
+	}
+	if err != nil {
+		return "", err
 	}
 	results := make([]string, 0, len(fresh.items))
-	for i, it := range fresh.items {
+	for _, it := range fresh.items {
 		if it.trustStep != nil {
 			results = append(results, it.trustStep.AppliedText())
-			continue
+		} else {
+			results = append(results, receipts[it.entry.key])
 		}
-		exec := it.apply
-		if prepared != nil && prepared.items[i].applyChecksProposal && prepared.items[i].apply != nil {
-			exec = prepared.items[i].apply
-		}
-		text, runErr := exec(ctx)
-		if runErr != nil {
-			if appliedCount == 0 {
-				return "", runErr
-			}
-			// The approval coordinator interprets these sentinels as "nothing
-			// applied". After a successful item they describe only the failed item.
-			if errors.Is(runErr, approval.ErrStale) || errors.Is(runErr, approval.ErrNotApplied) {
-				runErr = errors.New(runErr.Error())
-			}
-			return "", fmt.Errorf("applied %d of %d changes before %s failed: %w", appliedCount, len(fresh.items), it.entry.key, runErr)
-		}
-		appliedCount++
-		results = append(results, text)
 	}
 	return FormatBatchAppliedResult(results, fresh.skipped), nil
 }
 
-// RunBatch validates req, asks for a single approval card when changes are needed, and applies
-// the approved changes in order, reporting partial completion across resources.
+// RunBatch validates req, asks for one approval and commits the approved batch.
 func RunBatch(
 	ctx context.Context,
 	h approvalHost,
@@ -511,10 +541,13 @@ func RunBatch(
 	}
 	op := approval.Operation{
 		LayoutRestore: plan.layoutRestore,
-		Replacement:   replacement,
-		Denied:        deniedText,
-		Unanswered:    unansweredText,
-		Durable:       durable,
+		NarrowsStanding: !slices.ContainsFunc(plan.entries, func(e BatchCardEntry) bool {
+			return AlwaysOwners(e.key, false) && !AlwaysOwners(e.key, true) && !NarrowsStandingAuthorizations(e.key, e.action, e.value)
+		}),
+		Replacement: replacement,
+		Denied:      deniedText,
+		Unanswered:  unansweredText,
+		Durable:     durable,
 		Apply: func(ctx context.Context, _ proto.Resolution) (string, error) {
 			return ApplyBatch(ctx, req, l, hooks, plan, plan.Summary(), plan.Digest())
 		},
@@ -723,6 +756,8 @@ func BatchConflictGroup(key string) string {
 		return "assistant.agent_card_supervision"
 	case DeliveryGateKey, DoneNeedsDeliveryKey:
 		return DeliveryGateKey
+	case PermissionTierKey, OrchestrationPolicyKey:
+		return PermissionTierKey
 	default:
 		return key
 	}

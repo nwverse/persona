@@ -2,20 +2,22 @@ package extmgr
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
+	"encoding/json"
 	"errors"
-	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
-	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/owneraction"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// hostCallNamespace is the domain-neutral prefix of in-process host actions an active claimed module may invoke.
+// The extension manager never names a Health method: it authenticates the exact runtime and forwards the full
+// "host.<domain>.<action>" method to the assistant, which owns the domain policy and execution.
+const hostCallNamespace = "host"
 
 // What comes in from the channels for the assistant (assistant_channels.go): the owner's messages and card presses.
 // The transport took them, so none is dropped without a word: one waits for the assistant (the first seconds of a hub
@@ -35,107 +37,7 @@ const inboundMost = 500
 // inbound is what waits for the assistant, and the owner actions handed over.
 type inbound struct {
 	waiting atomic.Int32
-	mu      sync.Mutex
-	actions map[string]ownerAction
-}
-
-// ownerAction is an owner's press or message the hub handed the assistant: what it may answer with it. It answers
-// only in the channel it came from: a card's press that card alone, of any kind; a message (no card) only a card of
-// one of kinds, those the channel takes a typed answer for.
-type ownerAction struct {
-	channel     string
-	interaction string   // a card's press: that card only ("" for a message)
-	kinds       []string // a message: the kinds of card it may answer (none: no card at all)
-	approval    *assistantwire.OwnerApprovalProof
-	expires     time.Time
-}
-
-const ownerActionFor = 10 * time.Minute
-
-// issueOwnerAction records the owner's press on interaction's card in channel and returns its id for the assistant.
-func (h *Manager) issueOwnerAction(channel, interaction string) string {
-	return h.recordOwnerAction(ownerAction{channel: channel, interaction: interaction})
-}
-
-// issueMessageAction records one of the owner's messages in channel and returns its id for the assistant: it answers
-// a card of one of kinds, the channel's typed answers (it can't know which card the message answers).
-func (h *Manager) issueMessageAction(channel string, kinds ...string) string {
-	return h.recordOwnerAction(ownerAction{channel: channel, kinds: kinds})
-}
-
-// issueOwnerReplyAction retains the ordinary question-answer capability and
-// independently vouches for this exact owner message's text and direct-parent
-// location. It does not name an interaction: the assistant must find the
-// pending proposal whose posted card is ParentID, then present that target here.
-func (h *Manager) issueOwnerReplyAction(channel string, proof assistantwire.OwnerApprovalProof) string {
-	return h.recordOwnerAction(ownerAction{channel: channel, kinds: []string{proto.IxQuestion}, approval: &proof})
-}
-
-func (h *Manager) recordOwnerAction(a ownerAction) string {
-	var b [12]byte
-	_, _ = rand.Read(b[:])
-	id := "oa_" + hex.EncodeToString(b[:])
-	in := &h.chans.in
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	now := time.Now()
-	for k, a := range in.actions {
-		if now.After(a.expires) {
-			delete(in.actions, k)
-		}
-	}
-	if in.actions == nil {
-		in.actions = map[string]ownerAction{}
-	}
-	a.expires = now.Add(ownerActionFor)
-	in.actions[id] = a
-	return id
-}
-
-// errNoOwnerAction: an answer to a card from a channel without the owner's action behind it.
-var errNoOwnerAction = i18n.Err("hub-assistant_inbound.no_owner_action")
-
-// takeOwnerAction uses up the owner action id for an answer in channel to interaction, a card of kind (once). The
-// action must be one issued in that channel, and be that card's press or a message that answers its kind; anything
-// else is refused, and the action stays unused.
-func (h *Manager) takeOwnerAction(id, channel, interaction, kind string) error {
-	in := &h.chans.in
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	a, ok := in.actions[id]
-	if !ok || id == "" || time.Now().After(a.expires) || !a.answers(channel, interaction, kind) {
-		return errNoOwnerAction
-	}
-	delete(in.actions, id)
-	return nil
-}
-
-// takeOwnerApproval is the strict permission-reply counterpart of
-// takeOwnerAction. The expected proof comes from the event and the assistant's
-// direct-parent card lookup; every field must equal the hub-issued original.
-func (h *Manager) takeOwnerApproval(id, channel, interaction, kind string, expected assistantwire.OwnerApprovalProof) (assistantwire.OwnerApprovalProof, error) {
-	in := &h.chans.in
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	a, ok := in.actions[id]
-	if !ok || id == "" || time.Now().After(a.expires) || a.channel == "" || a.channel != channel ||
-		interaction == "" || kind != proto.IxPermission || a.approval == nil || *a.approval != expected ||
-		expected.MessageID == "" || expected.ParentID == "" || expected.ChatID == "" {
-		return assistantwire.OwnerApprovalProof{}, errNoOwnerAction
-	}
-	delete(in.actions, id)
-	return *a.approval, nil
-}
-
-// answers: the action may answer interaction, a card of kind, in channel.
-func (a ownerAction) answers(channel, interaction, kind string) bool {
-	switch {
-	case channel == "" || a.channel != channel || interaction == "":
-		return false
-	case a.interaction != "":
-		return a.interaction == interaction
-	}
-	return kind != "" && slices.Contains(a.kinds, kind)
+	actions owneraction.Ledger
 }
 
 // toAssistant hands one of the owner's messages to the assistant (method, params): it waits for the assistant up to
@@ -177,15 +79,23 @@ func assistantCallNotDelivered(err error) bool {
 	return errors.As(err, &re) && (re.Code == bus.CodeStaleConnection || re.Code == assistantwire.CodeTryAgain)
 }
 
+// assistantCallInDoubt reports transport/timeout errors where an in-flight call may already have
+// started executing before the connection dropped or the per-attempt deadline elapsed.
+func assistantCallInDoubt(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, rpc.ErrClosed)
+}
+
 // callAssistantWaiting calls the assistant until deadline: while it is not connected it waits, and a call that
 // was not delivered retries within the remaining budget (never exceeding deadline). Idempotent methods also retry
-// after an in-flight cut-off or timeout; non-idempotent feishu.card_action never blind-retries once dispatched.
+// after an in-flight cut-off or timeout; non-idempotent feishu.card_action and channels.press and guest-starting
+// larkx.guest never blind-retry once dispatched, and deterministic application errors are returned immediately without
+// retrying.
 func (h *Manager) callAssistantWaiting(method string, params, out any, deadline time.Time, per time.Duration) error {
 	return h.callAssistantWaitingCtx(context.Background(), method, params, out, deadline, per)
 }
 
 func (h *Manager) callAssistantWaitingCtx(ctx context.Context, method string, params, out any, deadline time.Time, per time.Duration) error {
-	retryInDoubt := method != assistantwire.MethodFeishuAction
+	retryInDoubt := method != assistantwire.MethodFeishuAction && method != assistantwire.MethodChannelPress && method != assistantwire.MethodLarkxDMGuest && method != assistantwire.MethodGuardedGuest
 	waitSleep := func(d time.Duration) error {
 		timer := time.NewTimer(d)
 		defer timer.Stop()
@@ -234,8 +144,12 @@ func (h *Manager) callAssistantWaitingCtx(ctx context.Context, method string, pa
 				return errAssistantOffline
 			}
 			return err
-		case !retryInDoubt && !assistantCallNotDelivered(err):
-			return err // already dispatched (e.g. in-flight deadline exceeded): never blind-retry
+		case assistantCallNotDelivered(err):
+			// Not delivered yet (offline/not-sent/stale/try_again): safe to retry within deadline.
+		case retryInDoubt && assistantCallInDoubt(err):
+			// Idempotent method whose attempt timed out or lost its link in flight: retry within deadline.
+		default:
+			return err // deterministic application error or non-retryable in-doubt start
 		}
 		left = time.Until(deadline)
 		if left <= assistantRetryWait {
@@ -245,4 +159,26 @@ func (h *Manager) callAssistantWaitingCtx(ctx context.Context, method string, pa
 			return err
 		}
 	}
+}
+
+// hostCall authenticates one generic host.* action from an extension's process connection and forwards it to the
+// assistant. Writes require the exact active claimed target (moduleCallAllowed), including process ownership for a
+// guest run, so a revoked, disabled or reinstalled runtime cannot reach host actions. The manager interprets neither
+// the domain nor the payload.
+func (ps *extensions) hostCall(ctx context.Context, p *extension.Extension, method string, params json.RawMessage) (any, error) {
+	if ps.h == nil {
+		return nil, errAssistantOffline
+	}
+	if !ps.h.moduleCallAllowed(ctx, p, true) {
+		return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: "module provider is not active"}
+	}
+	ctx = assistantwire.WithExtensionCaller(ctx, p.Record.ID)
+	var out json.RawMessage
+	if err := ps.h.callAssistant(ctx, hostCallNamespace+"."+method, params, &out); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return struct{}{}, nil
+	}
+	return out, nil
 }

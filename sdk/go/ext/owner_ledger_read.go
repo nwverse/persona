@@ -1,6 +1,9 @@
 package ext
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // OwnerLedgerOptions configures ReadOwnerLedger.
 type OwnerLedgerOptions struct {
@@ -46,6 +49,9 @@ type OwnerLedgerSource struct {
 // handle. A pre-handler-absent personal-todos route degrades to Tasks-only; any
 // other error is returned.
 func ReadOwnerLedger(ctx context.Context, src OwnerLedgerSource, opts OwnerLedgerOptions) (OwnerLedgerResult, error) {
+	if src.Tasks == nil {
+		return OwnerLedgerResult{}, errors.New("ext: owner ledger tasks source is required")
+	}
 	limit := opts.PageLimit
 	if limit <= 0 {
 		limit = 200
@@ -56,7 +62,7 @@ func ReadOwnerLedger(ctx context.Context, src OwnerLedgerSource, opts OwnerLedge
 	}
 	tasks := make([]TaskSummary, 0)
 	cursor := ""
-	honored := true
+	seenCursors := map[string]struct{}{}
 	for {
 		page, err := src.Tasks(ctx, ListTasksOptions{OwnerRows: true, Filter: filter, Limit: limit, Cursor: cursor})
 		if err != nil {
@@ -65,15 +71,21 @@ func ReadOwnerLedger(ctx context.Context, src OwnerLedgerSource, opts OwnerLedge
 			}
 			return OwnerLedgerResult{}, err
 		}
-		honored = honored && page.OwnerRowsIncluded
+		if !page.OwnerRowsIncluded {
+			return legacyOwnerLedger(ctx, src, opts)
+		}
 		tasks = append(tasks, page.Tasks...)
 		if page.NextCursor == "" {
 			break
 		}
+		if _, dup := seenCursors[page.NextCursor]; dup {
+			return OwnerLedgerResult{}, errors.New("ext: owner ledger tasks pagination cursor repeated")
+		}
+		seenCursors[page.NextCursor] = struct{}{}
 		cursor = page.NextCursor
 	}
-	if !honored {
-		return legacyOwnerLedger(ctx, src, opts)
+	if src.Personal == nil {
+		return OwnerLedgerResult{Rows: MergeOwnerLedger(tasks, nil), Dual: true}, nil
 	}
 	personal, err := src.Personal(ctx)
 	if err != nil {
@@ -90,6 +102,9 @@ func ReadOwnerLedger(ctx context.Context, src OwnerLedgerSource, opts OwnerLedge
 func legacyOwnerLedger(ctx context.Context, src OwnerLedgerSource, opts OwnerLedgerOptions) (OwnerLedgerResult, error) {
 	if !opts.LegacyFallback {
 		return OwnerLedgerResult{}, nil
+	}
+	if src.Todos == nil {
+		return OwnerLedgerResult{}, errors.New("ext: owner ledger legacy todos source is required")
 	}
 	page, err := src.Todos(ctx, ListTodosOptions{ClosedLimit: opts.LegacyClosedLimit})
 	if err != nil {

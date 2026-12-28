@@ -38,8 +38,6 @@
             "web/src/views/shell/chat/MessageActions.tsx": {"messageActions": "out", "messageContextActions": "out"}
           },
           "callers": [
-            "web/src/modules/health/Health.tsx",
-            "web/src/modules/health/HealthWorkspace.tsx",
             "web/src/views/shell/overlays/PersonaAssistant.tsx",
             "web/src/views/assistant/TaskPanel.tsx",
             "web/src/views/spaces/Space.tsx",
@@ -79,6 +77,7 @@
             "web/src/views/chat/TakeoverAction.tsx",
             "web/src/views/chat/TurnUsage.tsx",
             "web/src/views/link/ContextChips.tsx",
+            "web/src/views/session/files/file-glyph.tsx",
             "web/src/views/spaces/ConversationCategories.tsx",
             "web/src/views/tasks/TasksRailToggle.tsx"
           ],
@@ -140,7 +139,7 @@
         "web/src/App.tsx": {
           "containers": ["App", "Shell", "SidePanelHost", "PhoneToasts", "ShortcutHelp"],
           "builders": ["SidebarPeek", "SplitStage", "Palette", "ToastLift", "NewAgent", "ShortcutHelpDialog"],
-          "bindings": ["Toasts", "SidebarRowHoverHost", "SidePanelHost", "IncomingCallHost", "ShortcutHelp", "NewWorktreeHost", "CloseAgentLauncher", "CloseSpaceHost", "ForwardHost", "WorktreeActionsHost", "TextLookupHost", "NodePrompt", "ShellLive", "SingleChatSplitDropDock", "BackgroundAiPage"]
+          "bindings": ["Toasts", "SidebarRowHoverHost", "SidePanelHost", "IncomingCallHost", "ShortcutHelp", "NewWorktreeHost", "CloseAgentLauncher", "CloseSpaceHost", "ForwardHost", "WorktreeActionsHost", "TextLookupHost", "NodePrompt", "ShellLive", "SingleChatSplitDropDock"]
         },
         "web/src/views/shell/root-overlays.ts": {"builders": ["Views", "Globals"]},
         "web/src/core/ShellSlots.tsx": {"containers": ["ShellLive"]},
@@ -170,6 +169,7 @@
         "web/src/views/shell/navigation/SidebarRail.tsx": {"containers": ["SidebarRail"]},
         "web/src/views/SidebarPageList.tsx": {"containers": ["SidebarPageList"], "builders": ["openPageMenu", "groupMenu"]},
         "web/src/views/SidebarParts.tsx": {"builders": ["morePagesMenu"]},
+        "web/src/views/shell/overlays/MacChrome.tsx": {"containers": ["MacBayTools"]},
         "web/src/views/shell/overlays/Palette.tsx": {"containers": ["PaletteView"], "builders": ["commands", "extra"]},
         "web/src/views/palette/TerminalPlaces.ts": {"builders": ["terminalCommands"]},
         "web/src/views/palette/ExtensionDiscoverSection.tsx": {"bindings": ["ExtensionOfferResultRow"]},
@@ -207,6 +207,7 @@
         "web/src/views/tasks/TasksBasicPage.tsx": {"containers": ["basicLeftPane"]},
         "web/src/views/tasks/TaskDetailView.tsx": {"builders": ["headerActions", "tabActions"], "bindings": ["fallbackHeaderBar"]},
         "web/src/views/tasks/TasksRailToggle.tsx": {"bindings": ["TasksSessionToggle", "TasksDetailToggle"]},
+        "web/src/modules/task-workspace/direction-okr/DirectionOkrSlot.tsx": {"containers": ["DirectionOkrSlot"]},
         "web/src/views/SpacePage.tsx": {"containers": ["header"]},
         "web/src/views/spaces/Space.tsx": {"containers": ["Header"], "builders": ["SpaceChatActions"]},
         "web/src/views/WorkspaceBoard.tsx": {"containers": ["Board", "WorkspaceDetail"]},
@@ -257,7 +258,8 @@
       "adapter": "react",
       "binding": {
         "web/src/views/shell/chat/MessageStream.tsx": {"bindings": ["renderProcessBlocks", "renderInteractiveCards"]},
-        "web/src/views/chat/SegmentView.tsx": {"containers": ["SegmentView"], "bindings": ["Answer", "BubbleText"]},
+        "web/src/views/chat/SegmentView.tsx": {"containers": ["SegmentView"], "bindings": ["Answer", "BubbleText", "TurnMemoryInjections"]},
+        "web/src/views/chat/TurnMemoryInjections.tsx": {"bindings": ["TurnMemoryInjections"]},
         "web/src/views/shell/chat/Messages.tsx": {"bindings": ["MergedBubble", "PeerMessage", "InjectedHint"]}
       }
     },
@@ -292,6 +294,8 @@
         "web/src/views/shell/chat/ChatView.tsx": {"containers": ["ActiveChatView"]},
         "web/src/views/shell/chat/composer-layout/host.tsx": {"containers": ["StandaloneLayout"]},
         "web/src/views/chat/composer-layout/resolve.ts": {"builders": ["resolveComposerLayout", "planComposerBuckets"]},
+        "web/src/views/chat/composer-draft-placements.ts": {"builders": ["projectComposerDraftTools"]},
+        "web/src/views/chat/ComposerOverlays.tsx": {"containers": ["DraftPreview"]},
         "web/src/views/chat/composer-saved-prompt-placements.ts": {"builders": ["projectPinnedComposerSavedPrompts"]},
         "web/src/views/shell/chat/Composer.tsx": {"containers": ["ComposerBody"]},
         "web/src/views/shell/chat/ComposerPanel.tsx": {"containers": ["ComposerPanelView"], "builders": ["panelActions"]},
@@ -301,8 +305,7 @@
         "web/src/views/shell/chat/RefinedAgentStatusLine.tsx": {"containers": ["RefinedAgentStatusLine"]},
         "web/src/views/shell/chat/RunningStatusBar.tsx": {"containers": ["RunningStatusBar", "RunningStatusView"]},
         "web/src/views/shell/chat/QueueStrip.tsx": {"containers": ["QueueStrip"]},
-        "web/src/views/shell/chat/QueuePanel.tsx": {"containers": ["QueuePanelBody", "QueueRow"]},
-        "web/src/views/shell/chat/StoppedAgentLine.tsx": {"containers": ["StoppedAgentLine"]}
+        "web/src/views/shell/chat/QueuePanel.tsx": {"containers": ["QueuePanelBody", "QueueRow"]}
       }
     },
     {
@@ -319,7 +322,6 @@
         "web/src/views/shell/chat/RunningStatusBar.tsx": {"bindings": ["RunningStatusView", "onStop"]},
         "web/src/views/shell/chat/MessageStream.tsx": {"bindings": ["PendingCards"]},
         "web/src/views/chat/Interactions.tsx": {"bindings": ["PermissionCardFrame", "QuestionCard", "PlanCard"]},
-        "web/src/views/shell/chat/StoppedAgentLine.tsx": {"bindings": ["onTerminal", "resumeInTerminal"]},
         "web/src/views/shell/chat/ReadOnlyAgentLine.tsx": {"builders": ["canResume"], "bindings": ["startNew", "resumeAgent"]},
         "web/src/views/shell/chat/ContextRestartNotice.tsx": {"bindings": ["start"]}
       }
@@ -504,6 +506,14 @@
     },
     {
       "client": "ios",
+      "surface": "settings-appearance",
+      "adapter": "swiftui",
+      "binding": {
+        "apple/Persona/Views/Settings/AppearanceSettingsView.swift": {"containers": ["AppearanceSection"], "bindings": ["hideInlinePaste"]}
+      }
+    },
+    {
+      "client": "ios",
       "surface": "drawer",
       "adapter": "swiftui",
       "binding": {
@@ -536,7 +546,7 @@
       "adapter": "swiftui",
       "binding": {
         "apple/Persona/Views/Assistant/AssistantTopBar.swift": {
-          "containers": ["bar", "body", "classicBar", "drawerRow", "shellBar", "shellRow"],
+          "containers": ["bar", "body", "classicBar", "shellBar", "shellRow"],
           "builders": ["menuItems", "sessionActions"],
           "bindings": ["knowledgeShortcut", "menu", "namePill", "newChatShortcut", "sidebarFace"]
         },
@@ -599,46 +609,6 @@
         },
         "apple/Persona/Views/Chat/ComposerParts.swift": {"containers": ["ComposerRow"]},
         "apple/Persona/Views/Chat/SessionReviewMenu.swift": {"containers": ["SessionReviewMenu"]}
-      }
-    },
-    {
-      "client": "macos",
-      "surface": "conversation-header",
-      "adapter": "appkit",
-      "binding": {
-        "apple/Mac/Sources/PersonaMac/MainWindow.swift": {"containers": ["openTerminalMenu"]}
-      }
-    },
-    {
-      "client": "macos",
-      "surface": "conversation-row",
-      "adapter": "loom",
-      "binding": {
-        "apple/Mac/Sources/PersonaMacLoom/Screens/sidebar.loom": {"bindings": ["ConversationRow"]}
-      }
-    },
-    {
-      "client": "macos",
-      "surface": "application-menu",
-      "adapter": "appkit",
-      "binding": {
-        "apple/Mac/Sources/PersonaMac/MainMenu.swift": {"containers": ["make"], "bindings": ["add"]}
-      }
-    },
-    {
-      "client": "macos",
-      "surface": "status-menu",
-      "adapter": "appkit",
-      "binding": {
-        "apple/Mac/Sources/PersonaMac/StatusMenu.swift": {"containers": ["update"], "bindings": ["add"]}
-      }
-    },
-    {
-      "client": "macos",
-      "surface": "keyboard-shortcuts",
-      "adapter": "appkit",
-      "binding": {
-        "apple/Mac/Sources/PersonaMacKit/Shortcuts.swift": {"builders": ["Shortcuts"]}
       }
     },
     {
@@ -768,6 +738,8 @@
           "bindings": ["NarrowSidebarHead", "NarrowSidebarHeaderTrailing", "WideSidebarHead"]
         },
         "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsDirectoryBar.kt": {"builders": ["agentsDirectoryBarItem"], "bindings": ["AgentsDirectoryBar"]},
+        "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsBots.kt": {"builders": ["agentsBotsItems"], "bindings": ["BotRow"]},
+        "android/feature/agents/src/main/kotlin/persona/feature/agents/OrcaWorktreeUi.kt": {"builders": ["menuActions"], "bindings": ["WorktreeMenuSheet", "OrcaWorktreeDialogs"]},
         "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsScreen.kt": {"builders": ["AgentsListSettingsMenu"]}
       }
     },
@@ -1088,7 +1060,7 @@
       "surface": "share-sheet",
       "adapter": "arkui",
       "binding": {
-        "harmony/entry/src/main/ets/pages/ShareSheetPage.ets": {"containers": ["build"], "bindings": ["modeChip"]}
+        "harmony/entry/src/main/ets/pages/ShareSheetPage.ets": {"containers": ["build"]}
       }
     },
     {
@@ -1271,7 +1243,6 @@
     {"from": "web/src/views/chat/AgentStatusLine.tsx", "to": "web/src/views/shell/chat/AgentStatusLine.tsx"},
     {"from": "web/src/views/chat/RefinedAgentStatusLine.tsx", "to": "web/src/views/shell/chat/RefinedAgentStatusLine.tsx"},
     {"from": "web/src/views/chat/RunningStatusBar.tsx", "to": "web/src/views/shell/chat/RunningStatusBar.tsx"},
-    {"from": "web/src/views/chat/StoppedAgentLine.tsx", "to": "web/src/views/shell/chat/StoppedAgentLine.tsx"},
     {"from": "web/src/views/chat/ReadOnlyAgentLine.tsx", "to": "web/src/views/shell/chat/ReadOnlyAgentLine.tsx"},
     {"from": "web/src/views/chat/ContextRestartNotice.tsx", "to": "web/src/views/shell/chat/ContextRestartNotice.tsx"},
     {"from": "web/src/views/chat/QueueStrip.tsx", "to": "web/src/views/shell/chat/QueueStrip.tsx"},
@@ -1332,6 +1303,146 @@
       ],
       "reason": "Phase 3B of the conversation display convergence (#35466, part of #28869) graduated core/conversation.leader-timeline out of Labs into default background folding and removed the permanent top-resident timeline bar. All non-user rounds (main and direction conversations) now collapse into in-stream fold groups driven by the derived fold projection, with only a session-temporary 'Expand full log / Restore default fold' item in the conversation overflow menu for troubleshooting; the standalone bar container has no live successor slot, so the source and its migration entry are retired rather than rebound.",
       "issue": "#35466"
+    },
+    {
+      "path": "web/src/views/shell/chat/StoppedAgentLine.tsx",
+      "slots": [
+        {
+          "client": "web",
+          "surface": "composer",
+          "adapter": "react",
+          "role": "containers",
+          "symbol": "StoppedAgentLine"
+        },
+        {
+          "client": "web",
+          "surface": "composer-essential",
+          "adapter": "react",
+          "role": "bindings",
+          "symbol": "onTerminal"
+        },
+        {
+          "client": "web",
+          "surface": "composer-essential",
+          "adapter": "react",
+          "role": "bindings",
+          "symbol": "resumeInTerminal"
+        }
+      ],
+      "reason": "Stopped resumable Agents in #40706 hide the underlying stopped-process bar and render the standard Composer directly in Chat view, transparently resuming via POST /api/v1/sessions when the user sends a message (while explicit Resume in terminal remains in the header overflow menu). StoppedAgentLine has no live successor container or binding, so its source and migration entry are retired.",
+      "issue": "#40706"
+    },
+    {
+      "path": "web/src/modules/health/Health.tsx",
+      "slots": [
+        {
+          "client": "web",
+          "surface": "conversation-header",
+          "adapter": "react",
+          "role": "builders",
+          "symbol": "callers"
+        }
+      ],
+      "reason": "U-Web PR 2 (#41609) retires the legacy built-in web/src/modules/health/ pages in favor of the standalone extensions/health package (generic ExtensionNavPage nav_page slot) and the permanent Core read-only history panel (web/src/pages/HealthReadOnlyPanel.tsx hosted by Space.tsx). Health.tsx has no live successor header caller, so its source is retired.",
+      "issue": "#41609"
+    },
+    {
+      "path": "web/src/modules/health/HealthWorkspace.tsx",
+      "slots": [
+        {
+          "client": "web",
+          "surface": "conversation-header",
+          "adapter": "react",
+          "role": "builders",
+          "symbol": "callers"
+        }
+      ],
+      "reason": "U-Web PR 2 (#41609) retires the legacy built-in web/src/modules/health/ workspace trial page alongside Health.tsx in favor of the standalone extensions/health package and the permanent Core read-only history panel. HealthWorkspace.tsx has no live successor header caller, so its source is retired.",
+      "issue": "#41609"
+    },
+    {
+      "path": "apple/Mac/Sources/PersonaMac/MainWindow.swift",
+      "slots": [
+        {
+          "client": "macos",
+          "surface": "conversation-header",
+          "adapter": "appkit",
+          "role": "containers",
+          "symbol": "openTerminalMenu"
+        }
+      ],
+      "reason": "The Loom-based native Mac client (apple/Mac/) is removed by user decision in #45641; the Electron desktop app (desktop/) is the sole Mac desktop client and keeps its own registered slots, so MainWindow.swift has no live successor.",
+      "issue": "#45641"
+    },
+    {
+      "path": "apple/Mac/Sources/PersonaMacLoom/Screens/sidebar.loom",
+      "slots": [
+        {
+          "client": "macos",
+          "surface": "conversation-row",
+          "adapter": "loom",
+          "role": "bindings",
+          "symbol": "ConversationRow"
+        }
+      ],
+      "reason": "The Loom-based native Mac client (apple/Mac/) is removed by user decision in #45641; the Electron desktop app (desktop/) is the sole Mac desktop client, so the Loom sidebar screen has no live successor.",
+      "issue": "#45641"
+    },
+    {
+      "path": "apple/Mac/Sources/PersonaMac/MainMenu.swift",
+      "slots": [
+        {
+          "client": "macos",
+          "surface": "application-menu",
+          "adapter": "appkit",
+          "role": "containers",
+          "symbol": "make"
+        },
+        {
+          "client": "macos",
+          "surface": "application-menu",
+          "adapter": "appkit",
+          "role": "bindings",
+          "symbol": "add"
+        }
+      ],
+      "reason": "The Loom-based native Mac client (apple/Mac/) is removed by user decision in #45641; the Electron desktop app (desktop/) owns the macOS application menu, so MainMenu.swift has no live successor.",
+      "issue": "#45641"
+    },
+    {
+      "path": "apple/Mac/Sources/PersonaMac/StatusMenu.swift",
+      "slots": [
+        {
+          "client": "macos",
+          "surface": "status-menu",
+          "adapter": "appkit",
+          "role": "containers",
+          "symbol": "update"
+        },
+        {
+          "client": "macos",
+          "surface": "status-menu",
+          "adapter": "appkit",
+          "role": "bindings",
+          "symbol": "add"
+        }
+      ],
+      "reason": "The Loom-based native Mac client (apple/Mac/) is removed by user decision in #45641; Electron desktop (desktop/) and Persona Link (apple/PersonaLink/) own their own status/tray menus, so StatusMenu.swift has no live successor.",
+      "issue": "#45641"
+    },
+    {
+      "path": "apple/Mac/Sources/PersonaMacKit/Shortcuts.swift",
+      "slots": [
+        {
+          "client": "macos",
+          "surface": "keyboard-shortcuts",
+          "adapter": "appkit",
+          "role": "builders",
+          "symbol": "Shortcuts"
+        }
+      ],
+      "reason": "The Loom-based native Mac client (apple/Mac/) is removed by user decision in #45641; the Electron desktop app (desktop/) handles macOS shortcuts, so Shortcuts.swift has no live successor.",
+      "issue": "#45641"
     }
   ]
 }

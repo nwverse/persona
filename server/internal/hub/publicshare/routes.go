@@ -35,6 +35,40 @@ func IsAssistantShareRoute(r *http.Request) bool {
 		strings.HasPrefix(r.URL.Path, "/api/v1/assistant-shares/")
 }
 
+// IsCatalogRoute reports whether r targets a session share-catalog route.
+func IsCatalogRoute(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	rest, ok := strings.CutPrefix(r.URL.Path, "/api/v1/sessions/")
+	if !ok {
+		return false
+	}
+	rest, ok = strings.CutSuffix(rest, "/share-catalog")
+	if !ok || rest == "" {
+		return false
+	}
+	parts := strings.Split(rest, "/")
+	return len(parts) == 2 && parts[0] != "" && parts[1] != ""
+}
+
+// IsClaimRoute reports whether r targets a session ownership-claim route.
+func IsClaimRoute(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	rest, ok := strings.CutPrefix(r.URL.Path, "/api/v1/sessions/")
+	if !ok {
+		return false
+	}
+	rest, ok = strings.CutSuffix(rest, "/ownership-claim")
+	if !ok || rest == "" {
+		return false
+	}
+	parts := strings.Split(rest, "/")
+	return len(parts) == 2 && parts[0] != "" && parts[1] != ""
+}
+
 // AnonymousAPIRequest strips caller credentials (cookies, bearer tokens, manager
 // headers) before forwarding an anonymous public share read, keeping only content
 // negotiation and ingress proof headers.

@@ -27,6 +27,8 @@ INVALID = {
     "api zero": {"id": "briefing", "api": 0, "origin": "builtin"},
     "unknown field": {"id": "briefing", "api": 1, "origin": "builtin", "routes": []},
     "repeated setting": {"id": "briefing", "api": 1, "origin": "builtin", "settings": ["a", "a"]},
+    "repeated record collection": {"id": "briefing", "api": 1, "origin": "builtin", "record_collections": ["entries", "entries"]},
+    "invalid record collection": {"id": "briefing", "api": 1, "origin": "builtin", "record_collections": ["Entries"]},
     "empty name": {"id": "briefing", "api": 1, "origin": "builtin", "mcp_tools": [""]},
     "bad need": {"id": "briefing", "api": 1, "origin": "builtin", "needs": ["Voice"]},
     "feature without module prefix": {"id": "briefing", "api": 1, "origin": "builtin", "feature": "briefing"},
@@ -95,6 +97,16 @@ class ModuleSchemaTest(unittest.TestCase):
                 manifest = json.loads((d / "module.json").read_text())
                 if manifest.get("default") == "off":
                     manifest_opt_in.add(manifest["id"])
+        # Modules retired to standard extensions whose composition-root metadata keeps DefaultOff (e.g. recording, Wave C7).
+        all_dir = MODULES / "all"
+        for f in sorted(all_dir.glob("*.go")):
+            if f.name.endswith("_test.go"):
+                continue
+            text = f.read_text()
+            if "modapi.DefaultOff" in text:
+                m = re.search(r'ID:\s*"([a-z0-9-]+)"', text)
+                if m:
+                    manifest_opt_in.add(m.group(1))
         info = INFO.read_text()
         body = re.search(r"func OptInModules\(\) \[\]string \{\s*return \[\]string\{([^}]*)\}", info)
         self.assertIsNotNone(body, "no OptInModules list in server/internal/modapi/modapi.go")

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { currentLanguage, initI18n } from "../i18n";
 import { applyDraft, onDraftEvent, parseQuote, replaceNeedsConfirm, sendDraft, splitQuote, storedQuotes, withAppended, withQuote, withQuoteBlock, withUnsent } from "./drafts";
-import { chatFiles, displayTitle, mentionAt, replaceToken } from "./mentions";
+import { chatFiles, displayTitle, mentionAt, replaceToken, slashSkillAt } from "./mentions";
 import { browseTarget, byPrefix, nameMatches, otherSessions, pageSessions, relPath, sessionDetail, sessionQuote, workspaceContext, workspaceMatches, workspaceTitle } from "./mentions-panel";
 import { contextXML } from "./links";
 import type { Workspace } from "./workspace-board";
@@ -135,6 +135,26 @@ describe("@ mentions", () => {
     expect(mentionAt("@a b", 4)).toBeNull();
     // the caret in the middle: only what is before it counts
     expect(mentionAt("x @ab y", 4)).toEqual({ start: 2, end: 4, query: "a" });
+  });
+
+  it("finds mid-sentence /keyword skill tokens at word boundaries without triggering on URLs, paths or bare /", () => {
+    expect(slashSkillAt("/grill", 6)).toEqual({ start: 0, end: 6, query: "grill" });
+    expect(slashSkillAt("测试下 /grill", 10)).toEqual({ start: 4, end: 10, query: "grill" });
+    expect(slashSkillAt("测试下/grill", 9)).toEqual({ start: 3, end: 9, query: "grill" });
+    expect(slashSkillAt("第一行\n/grill", 10)).toEqual({ start: 4, end: 10, query: "grill" });
+    expect(slashSkillAt("\uFFFC/grill", 7)).toEqual({ start: 1, end: 7, query: "grill" });
+    expect(slashSkillAt("先用 \uFFFC 再 /grill 看看", 13)).toEqual({ start: 7, end: 13, query: "grill" });
+    expect(slashSkillAt("x /ab y", 4)).toEqual({ start: 2, end: 4, query: "a" });
+    // Negative boundaries: bare /, URLs, paths, Latin word-internal slashes, and completed tokens
+    expect(slashSkillAt("/", 1)).toBeNull();
+    expect(slashSkillAt("测试下 /", 5)).toBeNull();
+    expect(slashSkillAt("http://example.com", 18)).toBeNull();
+    expect(slashSkillAt("https://example.com/foo", 23)).toBeNull();
+    expect(slashSkillAt("a/b", 3)).toBeNull();
+    expect(slashSkillAt("foo/bar", 7)).toBeNull();
+    expect(slashSkillAt("/usr/local", 10)).toBeNull();
+    expect(slashSkillAt("看看 /tmp/foo", 11)).toBeNull();
+    expect(slashSkillAt("/grill ", 7)).toBeNull();
   });
 
   it("replaces the token and does not double the space after a picked file", () => {
@@ -293,6 +313,11 @@ describe("发送失败放回输入框", () => {
     expect(withUnsent("", "删除所有测试设备")).toBe("删除所有测试设备");
     expect(withUnsent("还有一件事", "删除所有测试设备")).toBe("删除所有测试设备\n还有一件事");
     expect(withUnsent("还有一件事", "")).toBe("还有一件事");
+  });
+
+  it("overwrites a stored draft that contains only whitespace instead of appending blank lines", () => {
+    expect(withUnsent("   \n\t", "Recovered message")).toBe("Recovered message");
+    expect(withUnsent("\n\n", "Recovered message")).toBe("Recovered message");
   });
 });
 

@@ -129,6 +129,13 @@ struct VoiceWireTests {
         #expect(VoiceFrame.parse(#"{"type":"reply","state":"paused"}"#) == .reply(.other("paused")))
         #expect(VoiceFrame.parse(#"{"type":"reply"}"#) == .reply(.other("")))
         #expect(VoiceFrame.parse(#"{"type":"reply","state":7}"#) == .reply(.other("")), "an odd field falls back, never fails")
+        // playout (#33179): the reply's id, a positive whole number or none
+        #expect(VoiceFrame.parse(#"{"type":"reply","state":"start","id":7}"#) == .reply(.start, id: 7))
+        #expect(VoiceFrame.parse(#"{"type":"reply","state":"end","id":7}"#) == .reply(.end, id: 7))
+        #expect(VoiceFrame.parse(#"{"type":"reply","state":"start","id":0}"#) == .reply(.start))
+        #expect(VoiceFrame.parse(#"{"type":"reply","state":"start","id":1.5}"#) == .reply(.start))
+        #expect(VoiceFrame.parse(#"{"type":"reply","state":"start","id":"7"}"#) == .reply(.start))
+        #expect(VoiceMessage.playout(replyID: 3, playedMs: 2140) == #"{"played_ms":2140,"reply_id":3,"type":"playout"}"#)
     }
 
     @Test func unknownFramesAndGarbage() {
@@ -200,21 +207,21 @@ struct VoiceWireTests {
         let request = VoiceEndpoint.request(plain, extensionID: "voice")
         #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer t0")
         #expect(request.value(forHTTPHeaderField: RequestClientMetadata.headerName) == "ios-app/1.4+55")
-        #expect(request.value(forHTTPHeaderField: RequestClientMetadata.clientProtocolHeader) == "2")
+        #expect(request.value(forHTTPHeaderField: RequestClientMetadata.clientProtocolHeader) == "3")
         #expect(request.value(forHTTPHeaderField: RequestClientMetadata.minHubProtocolHeader) == "1")
         #expect(request.value(forHTTPHeaderField: RequestClientMetadata.appBuildHeader) == "55")
 
         let avatarReq = VoiceAvatarEndpoint.request(plain, extensionID: "voice", token: "call-tok")
         #expect(avatarReq.value(forHTTPHeaderField: "Authorization") == "Bearer t0")
         #expect(avatarReq.value(forHTTPHeaderField: RequestClientMetadata.headerName) == "ios-app/1.4+55")
-        #expect(avatarReq.value(forHTTPHeaderField: RequestClientMetadata.clientProtocolHeader) == "2")
+        #expect(avatarReq.value(forHTTPHeaderField: RequestClientMetadata.clientProtocolHeader) == "3")
         #expect(avatarReq.value(forHTTPHeaderField: RequestClientMetadata.minHubProtocolHeader) == "1")
         #expect(avatarReq.value(forHTTPHeaderField: RequestClientMetadata.appBuildHeader) == "55")
 
         let dictationReq = HubDictationEndpoint.request(plain)
         #expect(dictationReq.value(forHTTPHeaderField: "Authorization") == "Bearer t0")
         #expect(dictationReq.value(forHTTPHeaderField: RequestClientMetadata.headerName) == "ios-app/1.4+55")
-        #expect(dictationReq.value(forHTTPHeaderField: RequestClientMetadata.clientProtocolHeader) == "2")
+        #expect(dictationReq.value(forHTTPHeaderField: RequestClientMetadata.clientProtocolHeader) == "3")
         #expect(dictationReq.value(forHTTPHeaderField: RequestClientMetadata.minHubProtocolHeader) == "1")
         #expect(dictationReq.value(forHTTPHeaderField: RequestClientMetadata.appBuildHeader) == "55")
 

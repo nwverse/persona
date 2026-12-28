@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
 
 // Each kind of the app-server's ThreadItems the chat shows becomes the rollout item the transcript reader knows: the
@@ -76,6 +77,15 @@ func TestCodexRolloutItemsReadAsARollout(t *testing.T) {
 	}
 }
 
+func projectedItemFields(t *testing.T, kind, raw string, recordedTime bool) map[string]any {
+	t.Helper()
+	var fields map[string]any
+	if err := json.Unmarshal(ProjectCodexAppItem(kind, []byte(raw), recordedTime), &fields); err != nil {
+		t.Fatal(err)
+	}
+	return fields
+}
+
 func TestCodexRolloutCollaborationAndPlanItems(t *testing.T) {
 	for _, tc := range []struct{ kind, raw, want string }{
 		{"collabAgentToolCall", `{"id":"c1","tool":"wait","status":"completed","senderThreadId":"parent","receiverThreadIds":["child"],"receiverAgents":[],"agentsStates":{"child":{"status":"running"}}}`, `{"id":"c1","type":"CollabAgentToolCall","tool":"wait","status":"completed","sender_thread_id":"parent","receiver_thread_ids":["child"],"receiver_agents":[],"agents_states":{"child":{"status":"running"}}}`},
@@ -86,20 +96,36 @@ func TestCodexRolloutCollaborationAndPlanItems(t *testing.T) {
 		if err := json.Unmarshal([]byte(tc.want), &want); err != nil {
 			t.Fatal(err)
 		}
-		if got := ProjectCodexAppItem(tc.kind, []byte(tc.raw), false); !reflect.DeepEqual(got, want) {
+		if got := projectedItemFields(t, tc.kind, tc.raw, false); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s = %#v, want %#v", tc.kind, got, want)
 		}
 	}
 }
 
 func TestCodexAppHistoryKeepsAsyncQuestionFields(t *testing.T) {
-	item := ProjectCodexAppItem("agentMessage", []byte(`{"id":"example-ask","text":"Choose a color","delivery":"async","questions":[{"title":"Choose a color","options":["Blue","Green"]}]}`), true)
+	item := projectedItemFields(t, "agentMessage", `{"id":"example-ask","text":"Choose a color","delivery":"async","questions":[{"title":"Choose a color","options":["Blue","Green"]}]}`, true)
 	if item["delivery"] != "async" || item["questions"] == nil || item["timestamp_recorded"] != true {
 		t.Fatalf("history conversion lost the structured question: %+v", item)
 	}
-	withoutTime := ProjectCodexAppItem("agentMessage", []byte(`{"id":"example-ask","delivery":"async","questions":[{"title":"Choose a color"}]}`), false)
+	withoutTime := projectedItemFields(t, "agentMessage", `{"id":"example-ask","delivery":"async","questions":[{"title":"Choose a color"}]}`, false)
 	if _, ok := withoutTime["timestamp_recorded"]; ok {
 		t.Fatalf("inherited display time was marked as recorded: %+v", withoutTime)
+	}
+	for _, raw := range []string{
+		`{"id":"q-null","text":"Done","delivery":"async","questions":null}`,
+		`{"id":"q-empty","text":"Done","delivery":"async","questions":[]}`,
+		`{"id":"q-obj","text":"Done","delivery":"async","questions":{}}`,
+	} {
+		got := projectedItemFields(t, "agentMessage", raw, true)
+		if _, ok := got["delivery"]; ok {
+			t.Errorf("empty/null questions projected delivery: %+v", got)
+		}
+		if _, ok := got["questions"]; ok {
+			t.Errorf("empty/null questions projected questions: %+v", got)
+		}
+		if _, ok := got["timestamp_recorded"]; ok {
+			t.Errorf("empty/null questions projected timestamp_recorded: %+v", got)
+		}
 	}
 }
 
@@ -121,10 +147,73 @@ func TestCodexShellArgv(t *testing.T) {
 		`/usr/bin/python3 -c 'print(1)'`:     `/usr/bin/python3 -c 'print(1)'`,
 		`ssh -c aes256-ctr`:                  `ssh -c aes256-ctr`,
 		`/opt/homebrew/bin/fish -c 'ls'`:     `ls`,
+		`/bin/bash -lc ''`:                   ``,
+		`/bin/bash -lc ""`:                   ``,
+		`/bin/bash -lc `:                     `/bin/bash -lc `,
+		"/bin/bash -lc \\\n":                 "/bin/bash -lc \\\n",
+		"/bin/bash -lc echo\\\nfoo":          "echofoo",
+		"/bin/bash -lc \"echo\\\nfoo\"":      "echofoo",
+		"/bin/bash -lc \\\n'git status'":     "git status",
 	} {
 		argv := codexShellArgv(in)
 		if got := argv[len(argv)-1]; got != want {
 			t.Errorf("codexShellArgv(%q) = %q, want last %q", in, argv, want)
 		}
 	}
+}
+
+func TestRapidShellWordPOSIX(t *testing.T) {
+	if _, ok := shellWord(""); ok {
+		t.Fatal("shellWord(\"\") = true, want false")
+	}
+	if _, ok := shellWord("\\\n"); ok {
+		t.Fatal("shellWord(\"\\\\\\n\") = true, want false")
+	}
+	rapid.Check(t, func(rt *rapid.T) {
+		nParts := rapid.IntRange(1, 5).Draw(rt, "n_parts")
+		var encoded, want strings.Builder
+		for range nParts {
+			switch rapid.IntRange(0, 3).Draw(rt, "kind") {
+			case 0: // single-quoted
+				s := rapid.StringOf(rapid.RuneFrom([]rune("abc 012\t\n\"\\$`"))).Draw(rt, "sq")
+				encoded.WriteByte('\'')
+				encoded.WriteString(s)
+				encoded.WriteByte('\'')
+				want.WriteString(s)
+			case 1: // double-quoted with escapes and line continuations
+				s := rapid.StringOf(rapid.RuneFrom([]rune("abc 012\t\"\\$`'"))).Draw(rt, "dq")
+				encoded.WriteByte('"')
+				for i := 0; i < len(s); i++ {
+					if strings.IndexByte("\\\"$`", s[i]) >= 0 {
+						encoded.WriteByte('\\')
+					}
+					encoded.WriteByte(s[i])
+					if rapid.Bool().Draw(rt, "dq_cont") {
+						encoded.WriteString("\\\n")
+					}
+				}
+				encoded.WriteByte('"')
+				want.WriteString(s)
+			case 2: // unquoted word chars with optional line continuation
+				s := rapid.StringOf(rapid.RuneFrom([]rune("abc012-_/."))).Draw(rt, "uq")
+				if s == "" {
+					s = "x"
+				}
+				encoded.WriteString(s)
+				if rapid.Bool().Draw(rt, "uq_cont") {
+					encoded.WriteString("\\\n")
+				}
+				want.WriteString(s)
+			case 3: // unquoted backslash-escaped char (not newline)
+				c := rapid.SampledFrom([]byte{' ', '\t', '\'', '"', '\\', '$', 'a'}).Draw(rt, "esc")
+				encoded.WriteByte('\\')
+				encoded.WriteByte(c)
+				want.WriteByte(c)
+			}
+		}
+		got, ok := shellWord(encoded.String())
+		if !ok || got != want.String() {
+			rt.Fatalf("shellWord(%q) = (%q, %v); want (%q, true)", encoded.String(), got, ok, want.String())
+		}
+	})
 }

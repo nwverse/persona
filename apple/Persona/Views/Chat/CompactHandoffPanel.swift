@@ -200,7 +200,7 @@ private struct CompactHandoffSourceView: View {
                         ProgressView("Loading…")
                     } else if let page {
                         ForEach(page.items) { item in
-                            Text(verbatim: item.text?.nonEmpty ?? item.toolName ?? "")
+                            Text(verbatim: item.text?.nonEmpty ?? item.visualization?.name ?? item.toolName ?? "")
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
                         }

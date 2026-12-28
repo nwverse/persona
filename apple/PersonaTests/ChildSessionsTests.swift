@@ -830,4 +830,44 @@ import Testing
         #expect(summaryTwoRunning.childRollup.kind == .running(2))
         #expect(ChildSessions.totalSubagentCount(summaryTwoRunning) == 2)
     }
+
+    @Test func childDetailReadsPageOnlyResultTitleAndKeepsWordsWhenBothExist() {
+        func pageItem(_ id: String, seq: Int, path: String, title: String? = nil) -> Item {
+            var value = item(id, seq: seq, role: "assistant", kind: "visualization")
+            value.visualization = ReplyPage(path: path, title: title)
+            return value
+        }
+
+        let head = [item("p", seq: 1, role: "user", kind: "text", text: "Plot regional latency")]
+
+        // Page-only child reply shows the page's title.
+        let titled = pageItem("a2#1", seq: 2, path: "latency.html", title: "Latency by region")
+        let pageOnly = ChildSessions.detail(head: head, latest: [titled])
+        #expect(pageOnly.result == "Latency by region")
+        #expect(pageOnly.resultID == titled.id)
+        #expect(pageOnly.fullSize == nil)
+
+        // Path-only and untitled page fallbacks.
+        let byPath = pageItem("a3#1", seq: 3, path: "/tmp/chart.html")
+        #expect(ChildSessions.detail(head: head, latest: [byPath]).result == "chart.html")
+        let untitled = pageItem("a4#1", seq: 4, path: "")
+        #expect(ChildSessions.detail(head: head, latest: [untitled]).result == "页面")
+
+        // Earlier narration + tool + page-only final answer reports the page title, not stale narration.
+        let narration = item("n2", seq: 2, role: "assistant", kind: "text", text: "Checking regions...")
+        let tool = item("t3", seq: 3, role: "assistant", kind: "tool_use", tool: "Bash")
+        let finalPage = pageItem("a4#1", seq: 4, path: "latency.html", title: "Latency by region")
+        let narrated = ChildSessions.detail(head: head, latest: [narration, tool, finalPage])
+        #expect(narrated.result == "Latency by region")
+        #expect(narrated.resultID == finalPage.id)
+
+        // Words + companion page at the same seq keeps the words, resultID, and fullSize on the text item.
+        var words = item("a5#0", seq: 5, role: "assistant", kind: "text", text: "Europe is slow.")
+        words.fullSize = 4096
+        let companion = pageItem("a5#1", seq: 5, path: "latency.html", title: "Latency by region")
+        let both = ChildSessions.detail(head: head, latest: [words, companion])
+        #expect(both.result == "Europe is slow.")
+        #expect(both.resultID == words.id)
+        #expect(both.fullSize == 4096)
+    }
 }

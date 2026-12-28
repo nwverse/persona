@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -158,7 +159,7 @@ esac
 // controlNode is a node on a fake herdr, wired to a hub peer whose events are collected.
 func controlNode(t *testing.T, bin string) (*Node, *rpc.Peer, func() []termEvent) {
 	t.Helper()
-	controlSupport.Set(bin, true)
+	classic.ControlSupport.Set(bin, true)
 	n := &Node{agents: map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, state: newState(),
 		hosts: herdrHosts(&herdr.Client{Bin: bin})}
 	ctx, cancel := context.WithCancel(context.Background())

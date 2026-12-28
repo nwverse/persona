@@ -19,6 +19,7 @@ import type {
 } from '../core/TimelineHighlights';
 import type { TranscriptItem } from '../core/Domain';
 import { questionEntryKey } from '../core/QuestionReads';
+import { formatCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import { Haptics } from '../platform/Haptics';
 import type { ClientModel } from './ClientModel';
@@ -58,6 +59,7 @@ export class TimelineHighlightsStore {
   private previewFailed: Set<string> = new Set();
   private fetchSeq: number = 0;
   private fetchEpoch: number = 0;
+  private jumpSeq: number = 0;
   private disposed: boolean = false;
   private scopeKey: string = '';
   private lastUserRev: string = '';
@@ -66,6 +68,8 @@ export class TimelineHighlightsStore {
   dispose(): void {
     this.disposed = true;
     this.fetchEpoch++;
+    this.jumpSeq++;
+    if (this.jumpingTurnId) this.jumpingTurnId = '';
     if (this.fetchTimer !== -1) {
       clearTimeout(this.fetchTimer);
       this.fetchTimer = -1;
@@ -75,6 +79,8 @@ export class TimelineHighlightsStore {
 
   reset(): void {
     this.fetchEpoch++;
+    this.jumpSeq++;
+    if (this.jumpingTurnId) this.jumpingTurnId = '';
     if (this.fetchTimer !== -1) {
       clearTimeout(this.fetchTimer);
       this.fetchTimer = -1;
@@ -105,6 +111,13 @@ export class TimelineHighlightsStore {
     const key = JSON.stringify([model.scope(), model.connectionGeneration(), model.target()]);
     if (key !== this.scopeKey) {
       this.fetchEpoch++;
+      this.jumpSeq++;
+      if (this.jumpingTurnId) this.jumpingTurnId = '';
+      if (this.fetchTimer !== -1) {
+        clearTimeout(this.fetchTimer);
+        this.fetchTimer = -1;
+      }
+      this.lastUserRev = '';
       this.scopeKey = key;
       this.serverInputs = [];
       this.history = '';
@@ -398,7 +411,7 @@ export class TimelineHighlightsStore {
   toEdgeScrubMarks(turns: readonly HighlightTurnItem[]): EdgeScrubMark[] {
     return turns.map((turn: HighlightTurnItem): EdgeScrubMark => {
       const label = turn.preview ||
-        (turn.attachments ? tr('important_turns_attachments').replace('{count}', String(turn.attachments)) : '') ||
+        (turn.attachments ? formatCount(tr, 'important_turns_attachments_one', 'important_turns_attachments', turn.attachments) : '') ||
         tr('important_turns_turn').replace('{index}', String(turn.ordinal));
       return {
         id: turn.lineId || turn.id,
@@ -438,7 +451,9 @@ export class TimelineHighlightsStore {
 
   async jumpToTurn(host: HighlightJumpHost, itemId: string, lineIndexHint: number, seqHint: number = 0): Promise<void> {
     Haptics.tap();
+    const jumpSeq = ++this.jumpSeq;
     if (lineIndexHint >= 0 && lineIndexHint < host.lines.length) {
+      if (this.jumpingTurnId) this.jumpingTurnId = '';
       const line = host.lines[lineIndexHint];
       host.scrollToLine(lineIndexHint, line.id);
       this.markQuestionRead(host.model, line);
@@ -449,9 +464,11 @@ export class TimelineHighlightsStore {
     const scope = owner.scope();
     const target = owner.target();
     this.jumpingTurnId = itemId;
+    const stillCurrent = (): boolean => !this.disposed && this.jumpSeq === jumpSeq && host.isMounted() && host.isActive() &&
+      host.model === owner && owner.owns(generation, scope) && owner.target() === target && owner.timelineHighlights === true;
     try {
       for (let page = 0; page < 25; page++) {
-        if (this.disposed || !host.isMounted() || !host.isActive() || host.model !== owner || !owner.owns(generation, scope) || owner.target() !== target) return;
+        if (!stillCurrent()) return;
         const foundIdx = this.findTurnLineIndex(host.lines, itemId);
         if (foundIdx >= 0) {
           const line = host.lines[foundIdx];
@@ -461,10 +478,11 @@ export class TimelineHighlightsStore {
         }
         if (!owner.hasMoreMessages || !owner.connected || (seqHint > 0 && owner.oldestTranscriptSeq > 0 && owner.oldestTranscriptSeq <= seqHint)) break;
         if (!await owner.loadOlder()) break;
-        if (!this.disposed && host.isMounted() && host.isActive() && host.model === owner && owner.owns(generation, scope)) host.syncTimeline();
+        if (!stillCurrent()) return;
+        host.syncTimeline();
       }
     } finally {
-      if (this.jumpingTurnId === itemId) this.jumpingTurnId = '';
+      if (this.jumpSeq === jumpSeq && this.jumpingTurnId === itemId) this.jumpingTurnId = '';
     }
   }
 }

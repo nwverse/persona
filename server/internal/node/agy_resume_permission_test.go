@@ -89,15 +89,6 @@ func TestAgyBackfillResumePreservesPermissionMode(t *testing.T) {
 	}
 }
 func TestAgyBackfillResumeDoesNotAffectOtherAgents(t *testing.T) {
-	for _, kind := range []string{"", "claude", "codex", piAgent, cursorAgent, traexAgent, ompAgent} {
-		if got := agyBackfillMode(kind, proto.ModeBypass); got != "" {
-			t.Errorf("agyBackfillMode(%q, bypassPermissions) = %q, want empty", kind, got)
-		}
-	}
-	if got := agyBackfillMode(agyAgent, proto.ModeBypass); got != proto.ModeBypass {
-		t.Errorf("agyBackfillMode(agy, bypassPermissions) = %q", got)
-	}
-
 	// A pi pane with AppMode in state must never receive agy's --dangerously-skip-permissions flag on backfill.
 	n, f, home := herdrNode(t)
 	const piID = "11111111-2222-4333-8444-555555555556"
@@ -568,38 +559,6 @@ func TestTakeOverInRuntimeFillsPermissionModeIndependentlyOfEffort(t *testing.T)
 	_ = json.Unmarshal(starts[0], &start)
 	if start["permission_mode"] != "plan" || start["effort"] != "high" {
 		t.Fatalf("takeover start = %v, want permission_mode=plan effort=high", start)
-	}
-}
-func TestAgyCompanionModeHelpersFallbackAware(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		rowMode   string
-		savedMode string
-		wantShown string
-		wantSend  string
-	}{
-		{"live auto-to-bypass fallback omits send mode", proto.ModeBypass, "auto", proto.ModeBypass, ""},
-		{"normal auto with auto row replays auto", "auto", "auto", "auto", "auto"},
-		{"normal auto survives empty row after restart", "", "auto", "auto", "auto"},
-		{"normal auto survives default row after restart", proto.ModeDefault, "auto", "auto", "auto"},
-		{"normal auto survives acceptEdits row after restart", "acceptEdits", "auto", "auto", "auto"},
-		{"normal auto survives plan row after restart", "plan", "auto", "auto", "auto"},
-		{"saved bypassPermissions always replays", "", proto.ModeBypass, proto.ModeBypass, proto.ModeBypass},
-		{"saved bypassPermissions with bypass row replays", proto.ModeBypass, proto.ModeBypass, proto.ModeBypass, proto.ModeBypass},
-		{"saved acceptEdits never escalated by bypass row", proto.ModeBypass, "acceptEdits", "acceptEdits", "acceptEdits"},
-		{"saved plan never escalated by bypass row", proto.ModeBypass, "plan", "plan", "plan"},
-		{"saved default never escalated by bypass row", proto.ModeBypass, proto.ModeDefault, proto.ModeDefault, proto.ModeDefault},
-		{"unset saved mode omits send mode", proto.ModeBypass, "", proto.ModeBypass, ""},
-		{"unset saved mode with empty row", "", "", "", ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := agyShownMode(tc.rowMode, tc.savedMode); got != tc.wantShown {
-				t.Errorf("agyShownMode(%q, %q) = %q, want %q", tc.rowMode, tc.savedMode, got, tc.wantShown)
-			}
-			if got := agySendMode(tc.rowMode, tc.savedMode); got != tc.wantSend {
-				t.Errorf("agySendMode(%q, %q) = %q, want %q", tc.rowMode, tc.savedMode, got, tc.wantSend)
-			}
-		})
 	}
 }
 

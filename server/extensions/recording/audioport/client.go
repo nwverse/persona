@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 )
@@ -236,15 +237,28 @@ func (c *Client) do(ctx context.Context, method, path, query string, body io.Rea
 
 // idQuery builds the canonical id/from query.
 func idQuery(id string, from int64) string {
-	var b bytes.Buffer
-	b.WriteString("id=")
-	b.WriteString(id)
-	b.WriteString("&from=")
-	b.WriteString(strconv.FormatInt(from, 10))
-	return b.String()
+	q := url.Values{}
+	q.Set("id", id)
+	q.Set("from", strconv.FormatInt(from, 10))
+	return q.Encode()
 }
 
-func idOnlyQuery(id string) string { return "id=" + id }
+// dayFirstQuery marks the first chunk of a day recording. The host establishes
+// the one 36-hour staging window only for an empty day recording and never
+// extends an existing deadline; the option is inert for later chunks.
+func dayFirstQuery(id string, from int64) string {
+	q := url.Values{}
+	q.Set("id", id)
+	q.Set("from", strconv.FormatInt(from, 10))
+	q.Set("day_first", "1")
+	return q.Encode()
+}
+
+func idOnlyQuery(id string) string {
+	q := url.Values{}
+	q.Set("id", id)
+	return q.Encode()
+}
 
 // decodeState reads a JSON state response or classifies the error body.
 func decodeState(res *http.Response) (State, error) {
@@ -317,6 +331,20 @@ func (c *Client) Append(ctx context.Context, id string, from int64, pcm []byte) 
 	return decodeState(res)
 }
 
+// AppendDayFirstChunk is Append with the host's explicit day-audio first-chunk
+// option. Use it for a day recording's first upload attempt (including retries):
+// the host creates the staging deadline once and reuses it afterwards.
+func (c *Client) AppendDayFirstChunk(ctx context.Context, id string, from int64, pcm []byte) (State, error) {
+	if len(pcm)%2 != 0 {
+		return State{}, &Error{kind: kindInvalid, code: "invalid_request", message: "PCM must be whole 16-bit samples"}
+	}
+	res, err := c.do(ctx, http.MethodPost, PathAppend, dayFirstQuery(id, from), bytes.NewReader(pcm), "application/octet-stream")
+	if err != nil {
+		return State{}, err
+	}
+	return decodeState(res)
+}
+
 // Sync durably persists appended PCM and the index and returns coverage.
 func (c *Client) Sync(ctx context.Context, id string) (State, error) {
 	res, err := c.do(ctx, http.MethodPost, PathSync, idOnlyQuery(id), nil, "")
@@ -339,14 +367,30 @@ func (c *Client) PutRange(ctx context.Context, id string, from int64, pcm []byte
 	return decodeState(res)
 }
 
+// PutRangeDayFirstChunk is PutRange with the day-audio first-chunk option. The
+// returned state is durably synced and the deadline is never extended.
+func (c *Client) PutRangeDayFirstChunk(ctx context.Context, id string, from int64, pcm []byte) (State, error) {
+	if len(pcm)%2 != 0 {
+		return State{}, &Error{kind: kindInvalid, code: "invalid_request", message: "PCM must be whole 16-bit samples"}
+	}
+	res, err := c.do(ctx, http.MethodPost, PathPutRange, dayFirstQuery(id, from), bytes.NewReader(pcm), "application/octet-stream")
+	if err != nil {
+		return State{}, err
+	}
+	return decodeState(res)
+}
+
 // ReadRange reads up to maxBytes contiguous held PCM16 from sample from. A
 // non-positive maxBytes uses DefaultReadMost. The read never crosses a hole.
 func (c *Client) ReadRange(ctx context.Context, id string, from, maxBytes int64) (Range, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultReadMost
 	}
-	query := idQuery(id, from) + "&max_bytes=" + strconv.FormatInt(maxBytes, 10)
-	res, err := c.do(ctx, http.MethodGet, PathRead, query, nil, "")
+	q := url.Values{}
+	q.Set("id", id)
+	q.Set("from", strconv.FormatInt(from, 10))
+	q.Set("max_bytes", strconv.FormatInt(maxBytes, 10))
+	res, err := c.do(ctx, http.MethodGet, PathRead, q.Encode(), nil, "")
 	if err != nil {
 		return Range{}, err
 	}

@@ -299,6 +299,60 @@ func TestViewRefusesAnotherTally(t *testing.T) {
 	}
 }
 
+// View writes bot_homes beside n on agents_needs_you only when at least one counted waiting row is a bot's open Home
+// Chat; muted/held bot Home Chats and standalone non-home bot chats do not raise bot_homes, and JSON omits bot_homes
+// when it is 0 (#42034).
+func TestViewWritesBotHomesAndOmitsWhenZero(t *testing.T) {
+	at := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+	makeBotSession := func(id string, home bool) *proto.Session {
+		s := &proto.Session{MachineID: "studio", SessionID: id, State: proto.StateNeedsYou, StateSince: at, UpdatedAt: at}
+		s.SetBot(&proto.BotRef{ID: proto.BotID("bot-" + id), Name: "Bot " + id, Home: home})
+		return s
+	}
+
+	var withBot Fleet
+	if _, failed := outcome.Unpack(withBot.Agent("Studio", makeBotSession("bh-1", true), false)); failed != nil {
+		t.Fatal(Log(failed))
+	}
+	if _, failed := outcome.Unpack(withBot.Agent("Studio", makeBotSession("bh-muted", true), true)); failed != nil {
+		t.Fatal(Log(failed))
+	}
+	if _, failed := outcome.Unpack(withBot.Agent("Studio", makeBotSession("b-side", false), false)); failed != nil {
+		t.Fatal(Log(failed))
+	}
+	v := badgeView(&withBot)
+	if v.Counts.AgentsNeedsYou == nil || v.Counts.AgentsNeedsYou.N != 2 || v.Counts.AgentsNeedsYou.BotHomes != 1 ||
+		v.Totals == nil || v.Totals.AgentsNeedsYou == nil || *v.Totals.AgentsNeedsYou != 2 {
+		t.Fatalf("unexpected view with bot home: %+v", v)
+	}
+	rawWith, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawWith), `"bot_homes":1`) {
+		t.Fatalf("expected bot_homes in JSON: %s", rawWith)
+	}
+
+	var mutedOnly Fleet
+	if _, failed := outcome.Unpack(mutedOnly.Agent("Studio", makeBotSession("bh-muted", true), true)); failed != nil {
+		t.Fatal(Log(failed))
+	}
+	if _, failed := outcome.Unpack(mutedOnly.Agent("Studio", makeBotSession("b-side", false), false)); failed != nil {
+		t.Fatal(Log(failed))
+	}
+	v0 := badgeView(&mutedOnly)
+	if v0.Counts.AgentsNeedsYou == nil || v0.Counts.AgentsNeedsYou.N != 1 || v0.Counts.AgentsNeedsYou.BotHomes != 0 {
+		t.Fatalf("unexpected view without counted bot home: %+v", v0)
+	}
+	rawWithout, err := json.Marshal(v0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawWithout), `"bot_homes"`) {
+		t.Fatalf("expected bot_homes omitted when 0: %s", rawWithout)
+	}
+}
+
 // The counts View writes are the counts the surface table (spec/fixtures/counts/surfaces.json) says it produces, and
 // every producer the table names in this package is a function this test can run: a count View writes that the table
 // does not list, or lists under another producer, fails, and so does a count the table says View writes that it does

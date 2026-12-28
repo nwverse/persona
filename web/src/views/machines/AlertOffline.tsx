@@ -1,9 +1,9 @@
 // The alert sheet's section for a computer that is not connected (#8037): why, in our words (the hub's error_code, else
 // what its error says: lib/node-health.ts), when it was last seen, a numbered checklist for that reason, the hub's raw
 // error under Details, and Reconnect (the card's own call); Redeploy when the reason is the version and the hub can
-// update it. A computer bound to a cloud instance that offers start gets "Start and reconnect" first (CloudOffline.tsx,
-// its own chunk; docs/design/machine-cloud-ops.md "The web"); without a binding the part is as it always was.
-import { lazy, Suspense, useState, type ReactNode } from "react";
+// update it. A computer bound to a cloud instance gets the cloud panel before the checklist instead (CloudOffline.tsx, its
+// own chunk; docs/design/machine-cloud-ops.md "The web"); without a binding the section is as it always was.
+import { lazy, Suspense, useState } from "react";
 import { t } from "../../i18n";
 import { machineErrorText } from "../../lib/add-computer";
 import type { OfflineReason } from "../../lib/machine-alerts";
@@ -11,8 +11,8 @@ import { bindingOf, useCloudStore } from "../../lib/cloud-hosts";
 import { machineDeployment } from "../../lib/machine-deploy";
 import { classifyConnection } from "../../lib/node-health";
 import { relativeTime } from "../../lib/relative-time";
-import type { Machine } from "../../lib/types";
-import { Button, Collapse } from "../../ui/atoms";
+import type { Machine, MachineMetrics } from "../../lib/types";
+import { Button, Collapse, Loading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { SheetPart } from "./AlertParts";
 
@@ -28,7 +28,7 @@ export function checklist(reason: OfflineReason): string[] {
   return Array.from({ length: CHECKS[r] }, (_, i) => t(`machines-alerts.check_${r}_${i + 1}`));
 }
 
-export function OfflineSection({ machine, reason, onReconnect, onRedeploy, onHandoff }: { machine: Machine; reason: OfflineReason; onReconnect: (id: string) => Promise<void> | void; onRedeploy: () => void; onHandoff?: () => void }) {
+export function OfflineSection({ machine, reason, onReconnect, onRedeploy, onHandoff, machines = [], metrics = null, launcherIssues }: { machine: Machine; reason: OfflineReason; onReconnect: (id: string) => Promise<void> | void; onRedeploy: () => void; onHandoff?: () => void; machines?: readonly Machine[]; metrics?: readonly MachineMetrics[] | null; launcherIssues?: (mid: string) => number }) {
   const [details, setDetails] = useState(false);
   const [busy, setBusy] = useState(false);
   const failure = classifyConnection({ ...machine, online: false });
@@ -45,31 +45,43 @@ export function OfflineSection({ machine, reason, onReconnect, onRedeploy, onHan
       setBusy(false);
     }
   };
-  // the row of actions; `lead` (Start and reconnect) goes first, and Reconnect is then the second choice
-  const row = (lead?: ReactNode, quiet = false) => (
-    <div className="flex flex-wrap gap-2">
-      {lead}
-      <Button tone={quiet ? "secondary" : "primary"} icon="retry" busy={busy} onClick={() => void reconnect()} testId="reconnect">
-        {t("machines.reconnect")}
-      </Button>
-      {onHandoff && <Button tone="secondary" icon="forward" onClick={onHandoff} testId="handoff">
-        {t("machines-alerts.handoff")}
-      </Button>}
-      {version && deployment.supported && (
-        <Button tone="secondary" disabled={!deployment.canDeploy} title={deployment.reason || undefined} onClick={onRedeploy} testId="offline-redeploy">
-          {t("lib-machine-deploy.redeploy")}
-        </Button>
-      )}
-    </div>
+  const redeploy = version && deployment.supported && (
+    <Button tone="secondary" disabled={!deployment.canDeploy} title={deployment.reason || undefined} onClick={onRedeploy} testId="offline-redeploy">
+      {t("lib-machine-deploy.redeploy")}
+    </Button>
   );
+  const act = (
+    <SheetPart part="do">
+      {bound ? (
+        <Suspense fallback={<Loading />}>
+          <OfflineCloud machine={machine} machines={machines} metrics={metrics} launcherIssues={launcherIssues} onHandoff={onHandoff} more={redeploy} />
+        </Suspense>
+      ) : (
+        <div className="flex flex-wrap gap-2">
+          <Button tone="primary" icon="retry" busy={busy} onClick={() => void reconnect()} testId="reconnect">
+            {t("machines.reconnect")}
+          </Button>
+          {onHandoff && <Button tone="secondary" icon="forward" onClick={onHandoff} testId="handoff">
+            {t("machines-alerts.handoff")}
+          </Button>}
+          {redeploy}
+        </div>
+      )}
+      {version && deployment.reason && <p className="mt-1.5 text-submeta text-ink-3">{deployment.reason}</p>}
+    </SheetPart>
+  );
+  // brought back while the sheet is open: what was wrong and what to check no longer hold. The cloud panel keeps its
+  // place among the parts, so it keeps the steps it followed.
+  const back = bound && machine.online;
   return (
     <>
-      <SheetPart part="what">
+      {!back && <SheetPart part="what">
         <p className="text-card-title font-medium text-ink" data-reason={reason}>{title}</p>
-        {failure?.next && <p className="mt-0.5 text-meta text-ink-2">{failure.next}</p>}
-        <p className="mt-1 text-submeta text-ink-3">{seen ? t("machines-alerts.last_seen", { time: seen }) : t("machines-alerts.last_seen_unknown")}</p>
-      </SheetPart>
-      <SheetPart part="why">
+        {!bound && failure?.next && <p className="mt-0.5 text-meta text-ink-2">{failure.next}</p>}
+        {!bound && <p className="mt-1 text-submeta text-ink-3">{seen ? t("machines-alerts.last_seen", { time: seen }) : t("machines-alerts.last_seen_unknown")}</p>}
+      </SheetPart>}
+      {bound && act}
+      {!back && <SheetPart part="why">
         <ol className="space-y-1.5" data-testid="offline-checklist">
           {checklist(reason).map((line, i) => (
             <li key={i} className="flex gap-2 text-meta leading-relaxed text-ink">
@@ -89,17 +101,8 @@ export function OfflineSection({ machine, reason, onReconnect, onRedeploy, onHan
             </Collapse>
           </div>
         )}
-      </SheetPart>
-      <SheetPart part="do">
-        {bound ? (
-          <Suspense fallback={row()}>
-            <OfflineCloud mid={machine.id} row={row} />
-          </Suspense>
-        ) : (
-          row()
-        )}
-        {version && deployment.reason && <p className="mt-1.5 text-submeta text-ink-3">{deployment.reason}</p>}
-      </SheetPart>
+      </SheetPart>}
+      {!bound && act}
     </>
   );
 }

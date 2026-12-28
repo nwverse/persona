@@ -26,6 +26,11 @@ export const TRANSLATE_POLL_TIMEOUT_MS: number = 20000;
 export const TRANSLATE_CANCEL_TIMEOUT_MS: number = 10000;
 export const REPLY_TRANSLATION_CACHE_LIMIT: number = 200;
 
+/** The hub's 409 for a translation it refuses because the owner switched translation off. */
+export const TRANSLATION_SWITCHED_OFF: string = 'model_switched_off';
+const TRANSLATE_PURPOSE_PATH: string = '/api/v1/model-config/purposes/translate';
+const SWITCH_FRESH_MS: number = 60000;
+
 const DEVICE_REPLY_MODE_KEY: string = 'device:translate.replyMode';
 const DEVICE_PREFS_KEY: string = 'device:translate.prefs';
 
@@ -244,11 +249,17 @@ export class ReplyTranslationStore {
   @Trace savingPrefs: boolean = false;
   @Trace prefsError: string = '';
   @Trace revision: number = 0;
+  /** Scopes whose owner switched translation off: nothing there offers one, one already shown can be put away. */
+  @Trace switchedOffScopes: string[] = [];
 
+  private readonly switchReadAt: Map<string, number> = new Map<string, number>();
   private readonly entriesByKey: Map<string, ReplyTranslationEntry> = new Map<string, ReplyTranslationEntry>();
   private readonly keyByRow: Map<string, string> = new Map<string, string>();
   private readonly ownersByKey: Map<string, ReplyTranslationOwner> = new Map<string, ReplyTranslationOwner>();
   private prefsSaveSeq: number = 0;
+  private prefsEpoch: number = 0;
+  private confirmedPrefs: TranslationPrefsData = { enabled: false, target: DEFAULT_TRANSLATION_TARGET, mail: true };
+  private confirmedSaveSeq: number = 0;
 
   rowKey(scope: string, rowId: string, historical: boolean = false): string {
     return JSON.stringify([scope, historical ? 'hist' : 'live', rowId]);
@@ -262,22 +273,54 @@ export class ReplyTranslationStore {
     this.revision++;
   }
 
+  isSwitchedOff(scope: string): boolean {
+    return this.switchedOffScopes.includes(scope);
+  }
+
+  private noteSwitch(scope: string, off: boolean): void {
+    if (this.isSwitchedOff(scope) === off) return;
+    this.switchedOffScopes = off ? this.switchedOffScopes.concat([scope]) :
+      this.switchedOffScopes.filter((candidate: string): boolean => candidate !== scope);
+  }
+
+  /** Reads the switch, at most once a minute per scope. No answer leaves it: a press then says why it is refused. */
+  async readSwitch(owner: ReplyTranslationOwner): Promise<void> {
+    const scope = owner.scopeKey;
+    if (Date.now() - (this.switchReadAt.get(scope) || 0) < SWITCH_FRESH_MS) return;
+    this.switchReadAt.set(scope, Date.now());
+    try {
+      const raw = await owner.callDirect(TRANSLATE_PURPOSE_PATH, 'GET', {}, 15000);
+      this.noteSwitch(scope, Wire.object(raw, 'purpose')['disabled'] === true);
+    } catch (_) {
+      this.switchReadAt.delete(scope);
+    }
+  }
+
   private createTransport(cacheKey: string, owner: ReplyTranslationOwner): ReplyTranslationTransport {
     const getOwner = (): ReplyTranslationOwner => this.ownersByKey.get(cacheKey) || owner;
     const transport: ReplyTranslationTransport = {
       start: async (text: string, target: string): Promise<ReplyTranslationAnswer> => {
         const body = Wire.payload(['text', 'target', 'stream'], [text, target, true]);
-        const raw = parseTranslationAnswer(
-          await getOwner().callDirect(TRANSLATE_MESSAGE_PATH, 'POST', body, TRANSLATE_START_TIMEOUT_MS)
-        );
-        return this.decodeWireAnswer(raw);
+        try {
+          const raw = parseTranslationAnswer(
+            await getOwner().callDirect(TRANSLATE_MESSAGE_PATH, 'POST', body, TRANSLATE_START_TIMEOUT_MS)
+          );
+          return this.decodeWireAnswer(raw);
+        } catch (error) {
+          if (error instanceof HttpFailure && error.code === TRANSLATION_SWITCHED_OFF) this.noteSwitch(getOwner().scopeKey, true);
+          throw error as Error;
+        }
       },
       poll: async (id: string, after: number): Promise<ReplyTranslationAnswer> => {
         const body = Wire.payload(['id', 'after'], [id, after]);
         const raw = parseTranslationAnswer(
           await getOwner().callDirect(TRANSLATE_MESSAGE_PATH, 'POST', body, TRANSLATE_POLL_TIMEOUT_MS)
         );
-        return this.decodeWireAnswer(raw);
+        const answer = this.decodeWireAnswer(raw);
+        if (answer.events?.some((event: ReplyTranslationEvent): boolean => event.code === TRANSLATION_SWITCHED_OFF)) {
+          this.noteSwitch(getOwner().scopeKey, true);
+        }
+        return answer;
       },
       cancel: async (id: string): Promise<void> => {
         const body = Wire.payload(['id', 'cancel'], [id, true]);
@@ -472,21 +515,26 @@ export class ReplyTranslationStore {
     this.entriesByKey.clear();
     this.keyByRow.clear();
     this.ownersByKey.clear();
+    this.switchedOffScopes = [];
+    this.switchReadAt.clear();
+    this.prefsEpoch++;
     this.bump();
   }
 
   async loadLocalPrefs(local: LocalStore): Promise<void> {
+    const epoch = this.prefsEpoch;
     try {
       const savedMode = await local.get(DEVICE_REPLY_MODE_KEY);
       if (savedMode) this.replyMode = normalizeReplyTranslationMode(savedMode);
     } catch (_) {}
     try {
       const savedPrefs = await local.get(DEVICE_PREFS_KEY);
-      if (savedPrefs) {
+      if (savedPrefs && epoch === this.prefsEpoch) {
         const parsed = Wire.parse(savedPrefs);
         const maybe = parseDeviceTranslatePrefs(Wire.payload(['translate'], [parsed]));
         if (maybe) {
           this.prefs = maybe;
+          this.confirmedPrefs = maybe;
           this.prefsLoaded = true;
         }
       }
@@ -503,12 +551,15 @@ export class ReplyTranslationStore {
   }
 
   async fetchRemotePrefs(owner: ReplyTranslationOwner): Promise<TranslationPrefsData> {
+    const epoch = ++this.prefsEpoch;
     const deviceId = await owner.deviceId();
-    if (!deviceId) return this.prefs;
+    if (!deviceId || epoch !== this.prefsEpoch) return this.prefs;
     const raw = await owner.callDirect('/api/v1/devices/' + encodeURIComponent(deviceId) + '/prefs', 'GET', {}, 15000);
+    if (epoch !== this.prefsEpoch) return this.prefs;
     const parsed = parseDeviceTranslatePrefs(raw);
     if (parsed) {
       this.prefs = parsed;
+      this.confirmedPrefs = parsed;
     }
     this.prefsLoaded = true;
     this.prefsError = '';
@@ -525,19 +576,23 @@ export class ReplyTranslationStore {
       target: normalizeTranslationTarget(next.target),
       mail: !!next.mail
     };
-    const previous = this.prefs;
     this.prefs = normalized;
     this.prefsError = '';
     const seq = ++this.prefsSaveSeq;
+    this.prefsEpoch++;
     this.savingPrefs = true;
     try {
       const deviceId = await owner.deviceId();
       if (!deviceId) throw new Error('device_unavailable');
       const payload = buildTranslatePrefsPayload(normalized);
       const raw = await owner.callDirect('/api/v1/devices/' + encodeURIComponent(deviceId) + '/prefs', 'PUT', payload, 15000);
-      if (seq !== this.prefsSaveSeq) return true;
       const serverPrefs = parseDeviceTranslatePrefs(raw);
       const confirmed = serverPrefs || normalized;
+      if (seq > this.confirmedSaveSeq) {
+        this.confirmedSaveSeq = seq;
+        this.confirmedPrefs = confirmed;
+      }
+      if (seq !== this.prefsSaveSeq) return true;
       this.prefs = confirmed;
       this.prefsLoaded = true;
       await local.put(DEVICE_PREFS_KEY, JSON.stringify(confirmed)).catch(() => {});
@@ -550,8 +605,8 @@ export class ReplyTranslationStore {
           const msg = error instanceof Error ? error.message : 'failed';
           this.prefsError = msg || 'failed';
         }
-        // Revert optimistic update on remote failure if no newer change superseded it.
-        this.prefs = previous;
+        // Revert optimistic update to the last confirmed state if no newer change superseded it.
+        this.prefs = this.confirmedPrefs;
       }
       return false;
     } finally {

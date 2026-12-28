@@ -1,0 +1,261 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/nwverse/persona/sdk/go/ext"
+)
+
+const (
+	maxResponseBytes = 4 << 20
+	maxPageNumber    = 100000
+)
+
+var (
+	errNotConfigured = errors.New("Mattermost API token is not configured")
+	errInvalidToken  = errors.New("Mattermost API token contains unsupported whitespace or control characters")
+	errToken         = errors.New("Mattermost rejected the API token; replace it in extension settings")
+	errUnavailable   = errors.New("Mattermost could not be reached; try again later")
+	errNotFound      = errors.New("Mattermost could not find that channel or user")
+	errRateLimited   = errors.New("Mattermost rate limit reached; try again later")
+
+	bearerSecretRe   = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
+	basicSecretRe    = regexp.MustCompile(`(?i)\bBasic\s+\S+`)
+	urlCredentialsRe = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)[^\s/@"']+(@)`)
+)
+
+type client struct {
+	base, token  string
+	tokenInvalid bool
+	http         *http.Client
+}
+
+func newClient(base, token string) *client {
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	if base != "" && !strings.HasSuffix(base, "/api/v4") {
+		base += "/api/v4"
+	}
+	parsedToken, err := parseToken(token)
+	return &client{
+		base:         base,
+		token:        parsedToken,
+		tokenInvalid: err != nil,
+		http:         ext.NewSafeHTTPClient(20 * time.Second),
+	}
+}
+
+func (c *client) configured() bool {
+	return c != nil && c.base != "" && c.token != "" && !c.tokenInvalid
+}
+
+func redactSecrets(text, token string) string {
+	if text == "" {
+		return ""
+	}
+	if token != "" {
+		text = strings.ReplaceAll(text, token, "[REDACTED]")
+	}
+	for _, envKey := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+		raw := strings.TrimSpace(os.Getenv(envKey))
+		if raw == "" {
+			continue
+		}
+		if u, err := url.Parse(raw); err == nil && u != nil && u.User != nil {
+			if pass, ok := u.User.Password(); ok && pass != "" {
+				text = strings.ReplaceAll(text, pass, "[REDACTED]")
+				if escaped := url.QueryEscape(pass); escaped != pass {
+					text = strings.ReplaceAll(text, escaped, "[REDACTED]")
+				}
+			}
+		}
+	}
+	text = bearerSecretRe.ReplaceAllString(text, "Bearer [REDACTED]")
+	text = basicSecretRe.ReplaceAllString(text, "Basic [REDACTED]")
+	text = urlCredentialsRe.ReplaceAllString(text, "${1}[REDACTED]${2}")
+	return sanitizeSingleLine(text)
+}
+
+func classifyTransportError(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return fmt.Errorf("%w: %w", errUnavailable, context.DeadlineExceeded)
+	}
+	return errUnavailable
+}
+
+func (c *client) get(ctx context.Context, path string, query url.Values, out any) error {
+	if c == nil {
+		return errNotConfigured
+	}
+	if c.tokenInvalid {
+		return errInvalidToken
+	}
+	if !c.configured() {
+		return errNotConfigured
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return classifyTransportError(ctx, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
+	if err != nil {
+		return classifyTransportError(ctx, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Accept", "application/json")
+	if query != nil {
+		req.URL.RawQuery = query.Encode()
+	}
+	httpClient := c.http
+	if httpClient == nil {
+		httpClient = ext.NewSafeHTTPClient(20 * time.Second)
+	}
+	res, err := httpClient.Do(req)
+	if err != nil {
+		return classifyTransportError(ctx, err)
+	}
+	defer res.Body.Close()
+	data, err := ext.ReadBounded(res.Body, maxResponseBytes)
+	if errors.Is(err, ext.ErrResponseTooLarge) {
+		return errors.New("Mattermost returned an oversized response")
+	}
+	if err != nil {
+		return classifyTransportError(ctx, err)
+	}
+	switch res.StatusCode {
+	case http.StatusOK:
+		trimmed := bytes.TrimSpace(data)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return errors.New("Mattermost returned invalid JSON")
+		}
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if err := dec.Decode(out); err != nil {
+			return errors.New("Mattermost returned invalid JSON")
+		}
+		if _, err := dec.Token(); err != io.EOF {
+			return errors.New("Mattermost returned invalid JSON")
+		}
+		return nil
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return errToken
+	case http.StatusNotFound:
+		return errNotFound
+	case http.StatusTooManyRequests:
+		return errRateLimited
+	default:
+		return fmt.Errorf("Mattermost returned HTTP %d", res.StatusCode)
+	}
+}
+
+func (c *client) currentUser(ctx context.Context) (user, error) {
+	var out user
+	err := c.get(ctx, "/users/me", nil, &out)
+	return out, err
+}
+
+func (c *client) user(ctx context.Context, id string) (user, error) {
+	if !validID(id) {
+		return user{}, errors.New("invalid Mattermost user ID")
+	}
+	var out user
+	err := c.get(ctx, "/users/"+id, nil, &out)
+	return out, err
+}
+
+func (c *client) teams(ctx context.Context) ([]team, error) {
+	var out []team
+	err := c.get(ctx, "/users/me/teams", nil, &out)
+	return out, err
+}
+
+func (c *client) channels(ctx context.Context, teamID string) ([]channel, error) {
+	if !validID(teamID) {
+		return nil, errors.New("invalid Mattermost team ID")
+	}
+	var out []channel
+	err := c.get(ctx, "/users/me/teams/"+teamID+"/channels", nil, &out)
+	return out, err
+}
+
+func (c *client) unread(ctx context.Context, channelID string) (unread, error) {
+	if !validID(channelID) {
+		return unread{}, errors.New("invalid Mattermost channel ID")
+	}
+	var out unread
+	err := c.get(ctx, "/users/me/channels/"+channelID+"/unread", nil, &out)
+	return out, err
+}
+
+func validatePostsParams(channelID, before string, page int) error {
+	if !validID(channelID) {
+		return errors.New("invalid Mattermost channel ID")
+	}
+	if page < 0 || page > maxPageNumber {
+		return errors.New("invalid page number")
+	}
+	if before != "" {
+		if !validID(before) {
+			return errors.New("invalid before post ID")
+		}
+		if page != 0 {
+			return errors.New("cannot combine before cursor with non-zero page")
+		}
+	}
+	return nil
+}
+
+func (c *client) posts(ctx context.Context, channelID, before string, page int) (postList, error) {
+	if err := validatePostsParams(channelID, before, page); err != nil {
+		return postList{}, err
+	}
+	q := url.Values{"per_page": {"30"}}
+	if before != "" {
+		q.Set("before", before)
+	} else {
+		q.Set("page", strconv.Itoa(page))
+	}
+	var out postList
+	err := c.get(ctx, "/channels/"+channelID+"/posts", q, &out)
+	return out, err
+}
+
+// olderCursor is the post to read the older messages before: the oldest post of the list. The list's prev_post_id is the
+// post right before it, and `before` selects the posts strictly older than the one it names, so reading before
+// prev_post_id would skip that post.
+func olderCursor(list postList) string {
+	if !validID(list.PrevPostID) || len(list.Order) == 0 {
+		return ""
+	}
+	cursor := list.Order[len(list.Order)-1]
+	if !validID(cursor) {
+		return ""
+	}
+	return cursor
+}
+
+func clipText(text string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	r := []rune(text)
+	if len(r) > limit {
+		return string(r[:max(0, limit-1)]) + "…"
+	}
+	return text
+}

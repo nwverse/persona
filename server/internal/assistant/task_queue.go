@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
+	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/todo/queuedplans"
 	"github.com/nwverse/persona/server/internal/db"
@@ -243,16 +244,9 @@ func (s *Service) setAdmissionDispatching(todoID string, active bool) {
 	s.tasks.mu.Lock()
 	defer s.tasks.mu.Unlock()
 	if active {
-		if s.tasks.admissionDispatching == nil {
-			s.tasks.admissionDispatching = map[string]int{}
-		}
-		s.tasks.admissionDispatching[todoID]++
-		return
-	}
-	if n := s.tasks.admissionDispatching[todoID]; n <= 1 {
-		delete(s.tasks.admissionDispatching, todoID)
+		livesnapshot.TrackInFlight(&s.tasks.admissionDispatching, todoID)
 	} else {
-		s.tasks.admissionDispatching[todoID] = n - 1
+		livesnapshot.ReleaseInFlight(s.tasks.admissionDispatching, todoID)
 	}
 }
 
@@ -305,8 +299,8 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 				continue
 			}
 			pt.planID, pt.planIndex = p.ID, i
-			if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() ||
-				slices.ContainsFunc(todo.Agents, func(a TodoAgent) bool { return a.active() }) ||
+			if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) ||
+				pt.hasOtherAgent(todo) ||
 				s.planRequestGate(pt) != "" {
 				s.replaceTaskQueue(ctx, pt, nil, queueCAS)
 				continue
@@ -399,7 +393,7 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 			continue
 		}
 		todo, ok := s.todoNow(pt.TodoID)
-		if !ok || todo.DoneAt != nil || todo.Cancelled() || pt.RequestGate != "" && todo.ReopenedAt != nil && todo.ReopenedAt.After(q.QueuedAt) {
+		if !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) || pt.RequestGate != "" && todo.ReopenedAt != nil && todo.ReopenedAt.After(q.QueuedAt) {
 			if err := s.patchPlanTask(cctx, p.ID, i, func(t *PlanTask) { t.Queue = nil }); err != nil {
 				s.logf("task %s: admission queue: clear ended task: %v", pt.TodoID, err)
 			}
@@ -495,15 +489,17 @@ func (s *Service) admissionLineClear(ctx context.Context, now time.Time, pt Plan
 		"assistant-tasks.admission_stale",
 		"assistant-tasks.admission_no_metrics",
 		"assistant-tasks.admission_no_cores",
-		"assistant-tasks.admission_memory_ambiguous":
+		"assistant-tasks.admission_memory_ambiguous",
+		admissionline.ResourceLockBusyKey:
 		if gateOff {
 			return true
 		}
 		lim := s.limitsForAt(ctx, now, pt.Machine, direction, pt.Project, cfg)
 		if pt.PlacementConstraints != nil {
 			lim.Workload = pt.PlacementConstraints.Workload
+			lim.ResourceLock = pt.PlacementConstraints.ResourceLock
 		}
-		return s.machineViolation(ctx, pt.Machine, lim) == nil
+		return s.machineViolation(ctx, pt.Machine, lim) == nil && s.resourceLockViolation(ctx, pt.Machine, lim.ResourceLock) == nil
 	}
 	return false
 }
@@ -538,10 +534,10 @@ func (s *Service) retryQueuedStart(ctx context.Context, p *TaskPlan, i int, pt P
 	attempted := &atomic.Bool{}
 	pt.Queue = &next
 	pt.launchAttempted = attempted
+	pt.dropInFlightLocked = startfailure.ChainDrop(pt.dropInFlightLocked, func() { livesnapshot.ReleaseInFlight(s.tasks.admissionDispatching, pt.TodoID) })
 	s.logf("task %s: admission queue: retrying start on %s", pt.TodoID, pt.Machine)
 	// The same kind of start the gate refused: a first start that now fails past the gate is told as one (#8092).
 	s.startPlanTaskAsync(p.ID, p.Conversation, i, pt, next.Retry, func() {
-		defer s.setAdmissionDispatching(pt.TodoID, false)
 		s.releaseOrphanedQueueClaim(pt, prev, attempted.Load())
 	})
 }
@@ -557,8 +553,8 @@ func (s *Service) releaseOrphanedQueueClaim(pt PlanTask, prev TaskQueue, launchA
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), taskFailTimeout)
 	defer cancel()
-	if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() ||
-		slices.ContainsFunc(todo.Agents, func(a TodoAgent) bool { return a.active() }) ||
+	if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) ||
+		pt.hasOtherAgent(todo) ||
 		s.planRequestGate(pt) != "" {
 		s.replaceTaskQueue(ctx, pt, nil, queueCAS)
 		return
@@ -599,9 +595,14 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 	}
 	remedied := pt.Start != nil && pt.Start.State == remedying
 	observed := pt.run
-	err := s.queuePlanTodo(ctx, &pt)
-	if err == nil {
-		err = s.failTodo(ctx, pt.TodoID, reason, pt.run)
+	var err error
+	if observed == nil {
+		err = s.queuePlanTodo(ctx, &pt)
+	}
+	if todo, _ := s.todoNow(pt.TodoID); err == nil && pt.hasOtherAgent(todo) {
+		err = db.ErrTodoStateConflict // linked meanwhile: not a failed start
+	} else if err == nil {
+		err = s.failTodo(ctx, pt.TodoID, reason, pt.run) // whatever the to-do waits on by now
 	}
 	if err != nil {
 		if errors.Is(err, db.ErrTodoRunChanged) {
@@ -612,6 +613,7 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 		s.logf("task %s: admission queue: fail: %v", pt.TodoID, err)
 		return
 	}
+	s.rejectPlannedHandoff(ctx, &pt, errors.New(reason))
 	var failedPlacement *placement
 	if err := s.patchPlanTask(ctx, p.ID, i, func(t *PlanTask) {
 		t.Queue = nil

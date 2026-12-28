@@ -52,7 +52,8 @@ CONTROLLED_PATH = re.compile(r"^server/internal/db/migrations/(hub|manager)/cont
 STEP_HEADER = re.compile(
     r'^func (\w+)\(\) ControlledMigration \{\s+return ControlledMigration\{\s+'
     r'Track:\s*(Hub|Manager)MigrationTrack\(\),\s+ID:\s*("[^"]+"),\s+'
-    r'FromGeneration:\s*([0-9]+),\s+CutoffVersion:\s*([0-9]+),', re.M)
+    r'FromGeneration:\s*([0-9]+),\s+CutoffVersion:\s*([0-9]+),'
+    r'(?:\s+JoinsFrom:\s*([0-9]+),)?', re.M)
 TRACK_ENTRIES = re.compile(r'case (Hub|Manager)MigrationTrack\(\):\s+return \[\]ControlledMigration\{([^}]*)\}')
 NUMBERED_NAME = re.compile(r"^([0-9]{4})_")
 VERSIONED_NAME = re.compile(r"^([0-9]{4}|[0-9]{14})_")
@@ -130,35 +131,31 @@ class FreezeError(Exception):
     """The check could not be run (no base commit, or git failed)."""
 
 
-def _is_escape_string(text, start):
-    """Whether the single quote at start opens a PostgreSQL E'...' / e'...' escape string."""
-    return (
-        start > 0
-        and text[start - 1] in ("E", "e")
-        and (start == 1 or not (text[start - 2].isalnum() or text[start - 2] in ("_", "$")))
-    )
+# Match whole identifiers before looking for dollar quotes inside them. Operators
+# stop before comments even when there is no space before the comment.
+SQL_TOKEN = re.compile(
+    r"(?P<trivia>[ \t\r\n\f\v]+|--[^\r\n]*)"
+    r"|(?P<block>/\*)"
+    r"|(?P<dollar>\$(?:[^\W\d]\w*)?\$)"
+    r"""|(?P<quote>[EeBbXxNn]?'|[Uu]&['"]|")"""
+    r"|[^\W\d][\w$]*|\$[0-9]+"
+    r"|(?:[0-9][0-9_]*(?:\.(?!\.)[0-9_]*)?|\.[0-9][0-9_]*)(?:[Ee][+-]?[0-9_]+)?"
+    r"|::|:=|\.\.|(?P<operator>(?:(?!--|/\*)[+\-*/<>=~!@#%^&|\x60?])+)|."
+)
 
 
-def normalize_sql(text):
-    """SQL with comments removed and whitespace outside quotes removed.
-
-    Quoted strings (and quoted identifiers) keep their exact text, so a space inside a literal
-    is still a change. A comment or a blank line is not.
-    """
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    out = []
+def _sql_tokens(text):
+    """Yield PostgreSQL tokens, skipping comments and whitespace only between tokens."""
     i = 0
     n = len(text)
     while i < n:
-        ch = text[i]
-        if ch == "-" and i + 1 < n and text[i + 1] == "-":
-            i += 2
-            while i < n and text[i] != "\n":
-                i += 1
+        match = SQL_TOKEN.match(text, i)
+        token = match.group()
+        start, i = match.span()
+        if match.lastgroup == "trivia":
             continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+        if match.lastgroup == "block":
             depth = 1
-            i += 2
             while i < n and depth:
                 if text.startswith("/*", i):
                     depth += 1
@@ -169,29 +166,78 @@ def normalize_sql(text):
                 else:
                     i += 1
             continue
-        if ch in ("'", '"'):
-            escape = ch == "'" and _is_escape_string(text, i)
-            j = i + 1
-            while j < n:
-                if escape and text[j] == "\\":
-                    j = min(j + 2, n)
+        if match.lastgroup == "dollar":
+            end = text.find(token, i)
+            if end < 0:
+                yield text[start:]
+                break
+            i = end + len(token)
+            token = text[start:i]
+        elif match.lastgroup == "quote":
+            quote = token[-1]
+            escape = token.lower() == "e'"
+            while i < n:
+                if escape and text[i] == "\\":
+                    i += 2
                     continue
-                if text[j] == ch:
-                    if j + 1 < n and text[j + 1] == ch:
-                        j += 2
+                if text[i] == quote:
+                    if i + 1 < n and text[i + 1] == quote:
+                        i += 2
                         continue
-                    j += 1
+                    i += 1
                     break
-                j += 1
-            out.append(text[i:j])
-            i = j
+                i += 1
+            token = text[start:i]
+        elif match.lastgroup == "operator" and len(token) > 1:
+            # PostgreSQL splits trailing signs from SQL operators (a=-1), but
+            # operators containing a nonstandard character can end in a sign.
+            if not re.search(r"[~!@#%^&|\x60?]", token):
+                operator = token.rstrip("+-") or token[0]
+                yield operator
+                yield from token[len(operator):]
+                continue
+        yield token
+
+
+def _normalize_body(statement):
+    """Keep SQL and PL/pgSQL bodies reindentable without touching dollar-quoted data."""
+    if not statement or statement[0].lower() not in ("do", "create"):
+        return
+    words = [token.lower() for token in statement]
+    anonymous = words[0] == "do"
+    if not anonymous:
+        kind = 3 if words[1:3] == ["or", "replace"] else 1
+        if kind >= len(words) or words[kind] not in ("function", "procedure"):
+            return
+    if "language" in words:
+        lang = words.index("language") + 1
+        if lang >= len(words) or words[lang].strip("'\"") not in ("sql", "plpgsql"):
+            return
+    for index in range(1, len(statement)):
+        token = statement[index]
+        if not token.startswith("$") or (not anonymous and words[index - 1] != "as"):
             continue
-        if ch.isspace():
-            i += 1
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+        match = SQL_TOKEN.match(token)
+        if match.lastgroup == "dollar":
+            tag = match.group()
+            if len(token) >= 2 * len(tag) and token.endswith(tag):
+                statement[index] = (tag, tuple(_sql_tokens(token[len(tag):-len(tag)])))
+            return
+
+
+def normalize_sql(text):
+    """Compare tokens, ignoring formatting but preserving token boundaries and literal contents."""
+    out = []
+    statement = []
+    for token in _sql_tokens(text):
+        statement.append(token)
+        if token == ";":
+            _normalize_body(statement)
+            out.extend(statement)
+            statement = []
+    _normalize_body(statement)
+    out.extend(statement)
+    return tuple(out)
 
 
 def catalog_entries(source):
@@ -208,6 +254,8 @@ def new_step_problems(base, view):
         header = STEP_HEADER.search(view[path])
         if not header:
             yield f"migration freeze: {path} must declare Track, ID, FromGeneration and CutoffVersion as literals"
+        elif "JoinsFrom" in view[path] and header[6] is None:
+            yield f"migration freeze: {path} must declare JoinsFrom as a literal right after CutoffVersion"
         elif header[1] + "()" not in catalog.get(header[2], []):
             yield f"migration freeze: register {path} on the {header[2]} track in {CATALOG}"
 
@@ -220,7 +268,8 @@ def unchanged(path, before, after):
         return all(new.get(track, [])[:len(steps)] == steps for track, steps in old.items())
     if STEP_PATH.match(path):
         old, new = STEP_HEADER.search(before), STEP_HEADER.search(after)
-        return old is not None and new is not None and old.groups() == new.groups()
+        return old is not None and new is not None and old.groups() == new.groups() and \
+            ("JoinsFrom" in before) == ("JoinsFrom" in after)
     return before == after
 
 

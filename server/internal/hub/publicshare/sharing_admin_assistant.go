@@ -124,12 +124,21 @@ type adminShareRevokeResponse struct {
 	NotifiedCredentials int    `json:"notified_credentials"`
 }
 
-// AdminAssistantHandlers returns the four manager-owner/admin-share handlers keyed
-// by their literal route patterns. The root package registers the literals so
-// the hub route-inventory guards keep seeing exactly the frozen patterns.
+// RegisterAdminShareRoutes mounts manager-owner binding administration and audited administrator
+// share revocation on the signed-in admin mux.
+func (h *Sharing) RegisterAdminShareRoutes(mux *http.ServeMux) {
+	handlers := h.AdminAssistantHandlers()
+	mux.HandleFunc("GET /api/v1/admin/managers/{id}/owner", handlers["GET /api/v1/admin/managers/{id}/owner"])
+	mux.HandleFunc("PUT /api/v1/admin/managers/{id}/owner", handlers["PUT /api/v1/admin/managers/{id}/owner"])
+	mux.HandleFunc("DELETE /api/v1/admin/managers/{id}/owner", handlers["DELETE /api/v1/admin/managers/{id}/owner"])
+	mux.HandleFunc("DELETE /api/v1/admin/shares/{share_id}", handlers["DELETE /api/v1/admin/shares/{share_id}"])
+}
+
+// AdminAssistantHandlers returns the four manager-owner/admin-share handlers keyed by their literal
+// route patterns. RegisterAdminShareRoutes mounts them with the same frozen patterns.
 func (h *Sharing) AdminAssistantHandlers() map[string]http.HandlerFunc {
 	handlers := map[string]http.HandlerFunc{}
-	wrap := func(fn func(http.ResponseWriter, *http.Request, managerOwnerStore, string)) http.HandlerFunc {
+	wrap := func(fn func(http.ResponseWriter, *http.Request, ManagerOwnerStore, string)) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			ShareHeaders(w)
 			if h.host.MemberRefuses(w) {
@@ -140,13 +149,13 @@ func (h *Sharing) AdminAssistantHandlers() map[string]http.HandlerFunc {
 				apierr.WriteCode(w, http.StatusServiceUnavailable, "authority_unavailable", i18n.Err("sharing.unavailable"))
 				return
 			}
-			admin, ok := h.host.AdminSession(w, r)
+			adminHash, ok := h.host.AdmitAdmin(w, r)
 			if !ok {
 				return
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 			defer cancel()
-			fn(w, r.WithContext(ctx), ms, admin.IDHash)
+			fn(w, r.WithContext(ctx), ms, adminHash)
 		}
 	}
 	failBinding := func(w http.ResponseWriter, err error) {
@@ -157,7 +166,7 @@ func (h *Sharing) AdminAssistantHandlers() map[string]http.HandlerFunc {
 		apierr.WriteCode(w, http.StatusNotFound, "not_found", i18n.Err("sharing.not_found"))
 	}
 
-	handlers["GET /api/v1/admin/managers/{id}/owner"] = wrap(func(w http.ResponseWriter, r *http.Request, ms managerOwnerStore, _ string) {
+	handlers["GET /api/v1/admin/managers/{id}/owner"] = wrap(func(w http.ResponseWriter, r *http.Request, ms ManagerOwnerStore, _ string) {
 		mgrID := r.PathValue("id")
 		b, err := ms.ManagerOwnerBindingByID(r.Context(), h.host.HubID(), mgrID)
 		if err != nil {
@@ -179,7 +188,7 @@ func (h *Sharing) AdminAssistantHandlers() map[string]http.HandlerFunc {
 		})
 	})
 
-	handlers["PUT /api/v1/admin/managers/{id}/owner"] = wrap(func(w http.ResponseWriter, r *http.Request, ms managerOwnerStore, admin string) {
+	handlers["PUT /api/v1/admin/managers/{id}/owner"] = wrap(func(w http.ResponseWriter, r *http.Request, ms ManagerOwnerStore, admin string) {
 		var p struct {
 			Subject  string `json:"owner_subject"`
 			Expected int64  `json:"expected_revision"`
@@ -201,7 +210,7 @@ func (h *Sharing) AdminAssistantHandlers() map[string]http.HandlerFunc {
 		apierr.WriteJSON(w, out)
 	})
 
-	handlers["DELETE /api/v1/admin/managers/{id}/owner"] = wrap(func(w http.ResponseWriter, r *http.Request, ms managerOwnerStore, admin string) {
+	handlers["DELETE /api/v1/admin/managers/{id}/owner"] = wrap(func(w http.ResponseWriter, r *http.Request, ms ManagerOwnerStore, admin string) {
 		var p struct {
 			Expected int64  `json:"expected_revision"`
 			Reason   string `json:"reason"`
@@ -226,7 +235,7 @@ func (h *Sharing) AdminAssistantHandlers() map[string]http.HandlerFunc {
 		})
 	})
 
-	handlers["DELETE /api/v1/admin/shares/{share_id}"] = wrap(func(w http.ResponseWriter, r *http.Request, ms managerOwnerStore, admin string) {
+	handlers["DELETE /api/v1/admin/shares/{share_id}"] = wrap(func(w http.ResponseWriter, r *http.Request, ms ManagerOwnerStore, admin string) {
 		var p struct {
 			ManagerID        string `json:"manager_id,omitempty"`
 			ExpectedRevision int64  `json:"expected_revision"`
@@ -335,7 +344,7 @@ func (h *Sharing) AdminAssistantHandlers() map[string]http.HandlerFunc {
 	return handlers
 }
 
-func (h *Sharing) notifyShareRevokedByAdmin(ctx context.Context, ms managerOwnerStore, ownerSubject, targetKind, shareID, sessionTitle, machineID, sessionID, reason string) int {
+func (h *Sharing) notifyShareRevokedByAdmin(ctx context.Context, ms ManagerOwnerStore, ownerSubject, targetKind, shareID, sessionTitle, machineID, sessionID, reason string) int {
 	if ms == nil || ownerSubject == "" {
 		return 0
 	}

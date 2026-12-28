@@ -5,7 +5,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 )
 
 // The hooks/list wire entry shape and trust/doctor issue analysis live in
@@ -20,7 +21,7 @@ func (c *codexRemote) codexHooksTrust(ctx context.Context) ([]codexhooks.HooksLi
 	if !ready || wire == nil || c.n != nil && codexhooks.IsClaudeCodexInit(userAgent, platformOs, "persona", c.n.Version) {
 		return nil, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, doctorDialTimeout)
+	ctx, cancel := context.WithTimeout(ctx, doctor.DoctorDialTimeout)
 	defer cancel()
 	var reply struct {
 		Data *[]codexhooks.HooksListEntry `json:"data"`

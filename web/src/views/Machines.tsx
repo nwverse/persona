@@ -20,7 +20,8 @@ import { ENGINE_SECTION_ID } from "./machines/engine-anchor";
 import { openNewAgent } from "../lib/new-agent";
 import { stateCount } from "../lib/state-labels";
 import { activityOf } from "../lib/format";
-import { hubLabel, routeText } from "../lib/mesh";
+import { hubLabel } from "../lib/mesh";
+import { routeText } from "../lib/hub-route";
 import { machineDeployment } from "../lib/machine-deploy";
 import { classifyConnection } from "../lib/node-health";
 import { href, navigate, onLinkClick, useRoute, type Route } from "../lib/router";
@@ -38,7 +39,7 @@ import { Button, cx, EASE, IconButton, Loading, Menu, Pill, toast, useMenu } fro
 import { askConfirm } from "../ui/confirm";
 import { Icon } from "../ui/icons";
 import { NARROW, useMedia } from "../ui/media-query";
-import { Empty } from "./assistant/parts";
+import { Empty } from "./assistant/empty";
 import { lazyDialog, lazyOverlay } from "./LazyOverlay";
 import type { PendingComputer } from "./machines/AddComputer";
 import {
@@ -48,6 +49,7 @@ import {
   projectDevicesActions,
 } from "./machines/devices-actions-placements";
 import { MachineMetricsSummary } from "./machines/MachineMetricsSummary";
+import { DEVICE_LOAD_FOOTNOTE_CLASS, MACHINES_HEADER_CLASS, MachineStatusBadgeAtom } from "./machines-atoms";
 import { AlertChips } from "./machines/MachineAlertChips";
 import { MachineAlertSheet } from "./machines/MachineAlertSheet";
 import { MachineCapabilities } from "./machines/MachineCapabilities";
@@ -191,6 +193,14 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     }
   }, []);
 
+  // a rented computer may be powered off, where asking it to reconnect does nothing: its sheet has what brings it back
+  const cloudBindings = useRef(cloud);
+  cloudBindings.current = cloud;
+  const bringBack = useCallback((id: string) => {
+    if (bindingOf(cloudBindings.current, id)) openAlert(id, "offline");
+    else void reconnect(id);
+  }, [openAlert, reconnect]);
+
   // It is mine / Not mine for a computer waiting to be confirmed; the hub's next machines push shows the result.
   // Not mine / Remove asks first in the app's dialog (#18014, HIG-058): it ends the pairing at once, with no Undo.
   const answer = useCallback(async (m: { id: string; name: string }, what: "confirm" | "reject") => {
@@ -267,7 +277,7 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
 
   return (
     <div className="flex h-full flex-col">
-      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
+      <header className={MACHINES_HEADER_CLASS}>
         {/* host-owned sidebar navigation toggle */}
         <IconButton icon="sidebar" label={t("machines.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <h1 className="text-[14px] font-semibold text-ink">{t("machines.title")}</h1>
@@ -370,7 +380,7 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 route={routeText(m, machines)}
                 canAdd={canAdd}
                 answering={answering === m.id}
-                onReconnect={reconnect}
+                onReconnect={bringBack}
                 onAnswer={answer}
                 onAddAgain={addAgain}
                 managerOffline={offlineManagerOf(roster, m)?.name}
@@ -387,7 +397,7 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
           ))}
           {/* what load counts, under the cards that show it (#12519; the apps' footnote) */}
           {view === "cards" && metrics && machines.length > 0 && loadDefVis === "pinned" && (
-            <p className="col-span-full px-1 text-submeta leading-relaxed text-ink-3" data-testid="load-definition" data-ui-placement={DEVICES_LOAD_DEFINITION}>{loadDefinition()}</p>
+            <p className={DEVICE_LOAD_FOOTNOTE_CLASS} data-testid="load-definition" data-ui-placement={DEVICES_LOAD_DEFINITION}>{loadDefinition()}</p>
           )}
           {view === "cards" && metrics && machines.length > 0 && loadDefVis === "more" && (
             <div className="col-span-full px-1" data-ui-placement={DEVICES_LOAD_DEFINITION}>
@@ -486,10 +496,10 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
                   {hub}
                 </span>
               )}
-              <span className={cx("inline-flex h-5 items-center gap-1 rounded-full px-1.5 text-[11px] font-medium", m.online ? "bg-green-tint text-green" : "bg-field text-ink-3")}>
-                <span className={cx("size-1.5 rounded-full", m.online ? "bg-green" : "bg-ink-3")} />
-                {m.online ? t("machines.online") : neverConnected(m) ? t("machines.not_connected_yet") : t("machines.offline")}
-              </span>
+              <MachineStatusBadgeAtom
+                online={m.online}
+                label={m.online ? t("machines.online") : neverConnected(m) ? t("machines.not_connected_yet") : t("machines.offline")}
+              />
               {cloud && (
                 <span title={[cloud.provider_name, cloud.display_name || cloud.instance].filter(Boolean).join(" · ")} data-testid="cloud-badge" data-cloud-state={cloud.state}
                   className="inline-flex min-w-0 shrink">

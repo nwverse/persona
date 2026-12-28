@@ -151,6 +151,9 @@ class MainActivity : ComponentActivity() {
             val reviewApi by remember(shell) {
                 shell.session.map { it?.review }.distinctUntilChanged()
             }.collectAsStateWithLifecycle(null)
+            val hubDictation by remember(shell) {
+                shell.session.map { it?.dictation }.distinctUntilChanged()
+            }.collectAsStateWithLifecycle(null)
             AppearanceOverride(forced) { CompositionLocalProvider(
                 LocalDeveloperTools provides launchAdapter?.tools,
                 persona.core.designsystem.LocalLanguageHost provides this@MainActivity,
@@ -158,6 +161,8 @@ class MainActivity : ComponentActivity() {
                 persona.feature.assistant.LocalOpenerIcons provides openerIcons,
                 persona.feature.chat.LocalOpeningMessageSource provides ::conversationOpeningSource,
                 persona.feature.chat.LocalReviewApi provides reviewApi,
+                persona.feature.chat.LocalHubDictation provides hubDictation,
+                persona.feature.chat.LocalDictationAudio provides shell.audioFocus,
                 persona.core.designsystem.LocalLarkFeatures provides lark,
                 persona.core.designsystem.LocalMailAccess provides mail,
                 persona.core.designsystem.LocalHubFeatures provides features,
@@ -166,6 +171,7 @@ class MainActivity : ComponentActivity() {
                 persona.core.designsystem.LocalManagerGroup provides managerGroup,
                 persona.feature.inbox.LocalTranslator provides translator,
                 LocalAppStyleStore provides app.appearance,
+                persona.core.designsystem.LocalNativeTemplateStore provides app.nativeTemplates,
                 persona.core.designsystem.LocalStarPrompt provides app.starPrompt,
                 LocalGlassLevel provides glassLevel,
                 LocalPersonaDesign provides face,
@@ -303,6 +309,12 @@ class MainActivity : ComponentActivity() {
             return
         }
         val link = uri.toString()
+        persona.core.designsystem.NativeTemplateLink.parameter(link)?.let { payload ->
+            // Open the native Templates preview without applying automatically (#40371).
+            persona.core.designsystem.NativeTemplateRequests.offer(payload)
+            openNavigation.value = focusing { router -> router.parse(RouteInput.Internal(SettingsPageRoute(SettingsPage.Templates))) }
+            return
+        }
         val notification = notificationRoute(uri)
         val terminal = terminalLink(link)
         openNavigation.value = focusing { router ->

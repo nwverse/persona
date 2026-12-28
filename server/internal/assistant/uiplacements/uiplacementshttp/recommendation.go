@@ -1,14 +1,11 @@
 package uiplacementshttp
 
 import (
-	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/saved"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementsadapt"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementscatalog"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -20,38 +17,53 @@ const (
 	hidden = assistantwire.UIPlacementVisibilityHidden
 )
 
+// Re-exported catalog constants preserved for existing callers and tests.
+const (
+	ConversationHeader   = uiplacementscatalog.ConversationHeader
+	ConversationTasks    = uiplacementscatalog.ConversationTasks
+	CompactFocusPresetID = uiplacementscatalog.CompactFocusPresetID
+)
+
+const (
+	conversationLocate        = uiplacementscatalog.ConversationLocate
+	conversationOverview      = uiplacementscatalog.ConversationOverview
+	conversationFiles         = uiplacementscatalog.ConversationFiles
+	conversationNewChat       = uiplacementscatalog.ConversationNewChat
+	conversationShare         = uiplacementscatalog.ConversationShare
+	conversationFind          = uiplacementscatalog.ConversationFind
+	conversationTopics        = uiplacementscatalog.ConversationTopics
+	conversationTerminal      = uiplacementscatalog.ConversationTerminal
+	messageFooter             = uiplacementscatalog.MessageFooter
+	messageCopy               = uiplacementscatalog.MessageCopy
+	messageFork               = uiplacementscatalog.MessageFork
+	messageQuote              = uiplacementscatalog.MessageQuote
+	messageEdit               = uiplacementscatalog.MessageEdit
+	messageBackgroundActivity = uiplacementscatalog.MessageBackgroundActivity
+	messageProcessBlocks      = uiplacementscatalog.MessageProcessBlocks
+	mobileTabBar              = uiplacementscatalog.MobileTabBar
+	phoneMessages             = uiplacementscatalog.PhoneMessages
+)
+
 func publicRecommendation() assistantwire.UIPlacementRecommendation {
-	// Keep existing placement IDs and their relative order. Entry choices are advertised only on the negotiated
-	// entry-presentation view (see presentationRecommendation); the legacy public recommendation stays choice-free.
-	//
-	// This keeps the single declarative recommendation(...) expression that the trusted UI-placement parity guard
-	// parses from the base scripts. The guard models regions and entries only and never inspects recommendation's
-	// body, so the hub-public preset catalog is attached inside recommendation before its one digest; the preset
-	// dimension itself is grounded by TestCompactFocusPresetCatalogIsGroundedInBaseline.
-	return recommendation(slices.Concat(
-		globalChatBuckets(),
-		globalFilePreviewBuckets(),
-		globalNavigationBuckets(),
-		globalInboxListBuckets(),
-		globalAgentBuckets(),
-		globalWorkspaceBuckets(),
-		globalSecondaryPageBuckets(),
-		globalLinkPreviewBuckets(),
+	return uiplacementscatalog.PublicRecommendation()
+}
 
-		scopedHeaderDefaults(),
-		// The Agents directory and Inbox detail move these buttons into menus at phone widths.
-		webCompactAgentDefaults(),
-		webCompactInboxDefaults(),
+func presentationRecommendation(public assistantwire.UIPlacementRecommendation, composerSlots bool) assistantwire.UIPlacementRecommendation {
+	return uiplacementscatalog.BuildPresentationRecommendation(
+		public,
+		composerSlots,
+		uiplacementsadapt.ComposerBaseline,
+		uiplacementsadapt.CanonicalComposerSlots,
+	)
+}
 
-		// Native windows share these deviations from the global defaults.
-		nativeFilePreviewDefaults(),
-		nativeAgentDefaults(),
-		nativeWorkspaceDefaults(),
-		nativeSecondaryPageDefaults(),
-		nativeLinkPreviewDefaults(),
-		nativeChatDefaults(),
-		nativeNavigationDefaults(),
-	))
+func publicPresets() []assistantwire.UIPlacementPreset {
+	return uiplacementscatalog.PublicPresets()
+}
+
+// UpgradeBaseline freezes the last known default for the migrated Web conversation action.
+func UpgradeBaseline() []assistantwire.UIPlacementBucket {
+	return uiplacementscatalog.UpgradeBaseline()
 }
 
 func web(id assistantwire.UIPlacementID, visibility assistantwire.UIPlacementVisibility) assistantwire.UIPlacementEntry {
@@ -77,58 +89,16 @@ func privateRecommendation(ctx context.Context, store Store) (assistantwire.UIPl
 	return withDigest(assembleRecommendation([]assistantwire.UIPlacementBucket{{Scope: "global", RegionID: privateComposer, Entries: entries}})), nil
 }
 
-// recommendation builds the hub-public recommendation: the declarative baseline, sorted entry choices and the
-// curated public preset catalog, digested once over the whole payload. The parity guard special-cases this call
-// and follows its arguments rather than this body.
 func recommendation(baseline []assistantwire.UIPlacementBucket, choices ...assistantwire.UIPlacementEntryChoices) assistantwire.UIPlacementRecommendation {
 	rec := assembleRecommendation(baseline, choices...)
 	rec.Presets = publicPresets()
 	return withDigest(rec)
 }
 
-// assembleRecommendation builds the recommendation value from the baseline and choices without the public preset
-// catalog or digest. It keeps the assistant-private projection and digest-only helpers free of public presets.
 func assembleRecommendation(baseline []assistantwire.UIPlacementBucket, choices ...assistantwire.UIPlacementEntryChoices) assistantwire.UIPlacementRecommendation {
-	rec := assistantwire.UIPlacementRecommendation{Baseline: baseline}
-	for _, choice := range choices {
-		choice.Slots = sortedChoices(choice.Slots)
-		choice.Variants = sortedChoices(choice.Variants)
-		choice.Visibilities = sortedChoices(choice.Visibilities)
-		rec.EntryChoices = append(rec.EntryChoices, choice)
-	}
-	slices.SortFunc(rec.EntryChoices, func(left, right assistantwire.UIPlacementEntryChoices) int {
-		return cmp.Or(cmp.Compare(left.Scope, right.Scope), cmp.Compare(left.RegionID, right.RegionID), cmp.Compare(left.ID, right.ID))
-	})
-	return rec
+	return uiplacementscatalog.AssembleRecommendation(baseline, choices...)
 }
 
 func withDigest(rec assistantwire.UIPlacementRecommendation) assistantwire.UIPlacementRecommendation {
-	rec.IndentChoices = slices.Clone(rec.IndentChoices)
-	slices.SortFunc(rec.IndentChoices, func(left, right assistantwire.UIPlacementIndentChoices) int {
-		return cmp.Or(cmp.Compare(left.Scope, right.Scope), cmp.Compare(left.RegionID, right.RegionID))
-	})
-	encoded, _ := json.Marshal(rec)
-	digest := sha256.Sum256(encoded)
-	rec.Digest = hex.EncodeToString(digest[:])
-	return rec
-}
-
-func sortedChoices[Choice ~string](values []Choice) []Choice {
-	result := slices.Clone(values)
-	slices.Sort(result)
-	return result
-}
-
-// UpgradeBaseline freezes the last known default for the migrated Web conversation action. Start page,
-// sidebar, Overview and phone tabs stay in their original setting. The retired home layout is outside this contract.
-func UpgradeBaseline() []assistantwire.UIPlacementBucket {
-	task := assistantwire.UIPlacementEntry{ID: ConversationTasks}
-	regular := task
-	regular.Binding = &assistantwire.UIPlacementBinding{Hosts: []string{"web"}}
-	regular.Visibility = assistantwire.UIPlacementVisibilityPinned
-	task.Visibility = assistantwire.UIPlacementVisibilityMore
-	return []assistantwire.UIPlacementBucket{
-		{Scope: "global", RegionID: ConversationHeader, Entries: []assistantwire.UIPlacementEntry{regular}},
-		{Scope: "compact", RegionID: ConversationHeader, Entries: []assistantwire.UIPlacementEntry{task}},
-	}
+	return uiplacementscatalog.WithDigest(rec)
 }

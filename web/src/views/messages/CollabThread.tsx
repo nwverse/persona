@@ -5,16 +5,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
-import { requestRoute } from "../../lib/card-focus";
+import { requestRoute } from "../../lib/request-route";
 import {
   annotateCollabMessage,
   collabGroup,
+  groupPath,
+  linkCollabResolution,
   mentionableMembers,
   pauseCollabRun,
   relayCollabDraft,
   requestCollabRevision,
+  requestCollabAdvice,
   requestCollabSummary,
   splitLateReplies,
+  startCollabNextRound,
   startCollabRoundtable,
   stopCollabRun,
   takeOverCollabGroup,
@@ -22,10 +26,12 @@ import {
   type CollabGroupDetail,
   type CollabMember,
   type CollabMessage,
+  type CollabNextRound,
   type CollabRun,
 } from "../../lib/collab";
 import type { MessagingMention, MessagingOutgoing } from "../../lib/extension-wire";
 import { clock } from "../../lib/format";
+import { useRoster } from "../../lib/managers";
 import type { MessagingSourceProvider } from "../../lib/messaging-sources";
 import { isResumed } from "../../lib/reconnect";
 import type { Route } from "../../lib/router";
@@ -34,14 +40,22 @@ import { userCards } from "../../lib/supervisor-held";
 import type { Interaction } from "../../lib/types";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { Button, cx, IconButton, Loading, Menu, Pill, toast, useMenu } from "../../ui/atoms";
-import { Icon } from "../../ui/icons";
 import { NARROW, useMedia } from "../../ui/media-query";
+import { collabLinks, ofGroupManager } from "./collab-links";
 import { CollabRouteConfirm } from "./CollabRouteConfirm";
 import {
   MESSAGES_COLLABORATION_MENTIONS,
   MESSAGES_COLLABORATION_QUARANTINE,
   projectMessagesWorkspaceToolbar,
 } from "./messages-workspace-placements";
+import { MESSAGES_COLLABORATION_CHAIR_ADVICE, MESSAGES_COLLABORATION_NEXT_ROUND, MESSAGES_COLLABORATION_RESULT_LINKS, projectRoundtable } from "./roundtable-placements";
+import {
+  COLLAB_QUARANTINE_BTN_CLASS,
+  COLLAB_QUARANTINE_TRAY_CLASS,
+  collabMentionChipClass,
+  CollabMentionChipFace,
+  CollabQuarantineLabelAtom,
+} from "./MessagesAtoms";
 
 function newClientId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID().toLowerCase();
@@ -84,6 +98,20 @@ function dispatchFailure(reason?: string) {
     case "dispatch_denied": return t("messages.collab_dispatch_denied");
     case "dispatch_failed": return t("messages.collab_dispatch_failed");
     case "dispatch_interrupted": return t("messages.collab_dispatch_interrupted");
+  }
+}
+
+function roundPrompt(next?: CollabNextRound, run?: CollabRun) {
+  if (!next) return t("messages.collab_summary_prompt");
+  if (next.available) return t("messages.collab_round_prompt");
+  switch (next.limit) {
+    case "no_new_evidence": {
+      const count = run?.policy.max_no_evidence_rounds;
+      return count ? t("messages.collab_round_no_evidence", { count }) : t("messages.collab_round_limit");
+    }
+    case "timeout_guardrail":
+    case "causal_budget_exhausted": return t("messages.collab_round_spent");
+    default: return t("messages.collab_round_limit");
   }
 }
 
@@ -138,6 +166,7 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
     [publicPlacements, narrow],
   );
   const mentionsVis = readOnly ? "hidden" : toolbarPlacement.visibility[MESSAGES_COLLABORATION_MENTIONS];
+  const table = projectRoundtable(toolbarPlacement);
   const quarantineVis = toolbarPlacement.visibility[MESSAGES_COLLABORATION_QUARANTINE];
   const endRef = useRef<HTMLDivElement>(null);
   const lastRead = useRef(0);
@@ -184,6 +213,9 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
   const run = detail?.active_run;
   const lastRun = run ?? detail?.runs?.at(-1);
   const failure = dispatchFailure(lastRun?.stop_reason);
+  const roster = useRoster();
+  const todos = useStore((s) => s.todos);
+  const interactions = useStore((s) => s.interactions);
   const approval = useStore((s) => readOnly ? undefined : turnApproval(run, s.interactions));
 
   useEffect(() => {
@@ -236,11 +268,25 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
   const chair = detail.group.default_policy?.chair_id || mentionable.find((m) => m.role === "chair")?.participant_id;
   const canRoundtable = chair && mentionable.some((m) => m.participant_id !== chair && m.binding.endpoint_kind !== "ensemble_relay");
   const roundtable = !readOnly && canRoundtable ? roundtableDraft : null;
-  // Sending the summary request schedules a separate approval for the chair. It never approves that turn.
+  // Sending the summary request schedules a separate approval for the chair. It never approves that turn. Neither does
+  // asking the chair what it suggests.
   const summaryRequest = run?.status === "running" && run.policy?.mode === "roundtable"
     && run.roundtable_phase === "feedback_window" && !run.active_turn ? {
       confirm: () => void control("summary", () => requestCollabSummary(conversationId, run.id)),
+      advice: () => void control("advice", () => requestCollabAdvice(conversationId, run.id)),
+      nextRound: () => void control("next-round", () => startCollabNextRound(conversationId, run.id)),
     } : undefined;
+  // The server says whether another round is possible. It is mentioned only where the owner turned these actions on.
+  const nextRound = table.nextRound || table.advice ? detail.next_round : undefined;
+  const canGoOn = Boolean(nextRound?.available);
+  const finished = run ? undefined : lastRun;
+  const resultLinks = table.links && finished?.resolution ? collabLinks(finished.resolution, todos, interactions,
+    ofGroupManager(groupPath(conversationId), roster)) : undefined;
+  const canLink = !readOnly && Boolean(resultLinks?.choices.length);
+  const changeLinks = (key: string) => {
+    const choice = resultLinks?.choices.find((c) => c.key === key);
+    if (finished && choice) void control("links", () => linkCollabResolution(conversationId, finished.id, choice.links));
+  };
   const turnLabel = (id: string) => {
     if (!run || (run.status !== "running" && run.status !== "queued")) return;
     if (id === run.active_turn?.speaker_id) {
@@ -289,8 +335,20 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
         {error && <p role="alert" className="text-submeta text-red">{error}</p>}
         {!readOnly && <div className="ml-auto flex flex-wrap items-center gap-1.5">
           {summaryRequest && (
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-submeta text-ink-2">{t("messages.collab_summary_prompt")}</span>
+            <div data-testid="collab-round-controls" className="flex flex-wrap items-center gap-2">
+              <span className="text-submeta text-ink-2">{roundPrompt(nextRound, run)}</span>
+              {canGoOn && table.nextRound && (
+                /* projected collaboration-next-round action: the owner's decision */
+                <Button data-ui-placement={MESSAGES_COLLABORATION_NEXT_ROUND} tone="secondary" busy={busy === "next-round"} disabled={!!busy} onClick={summaryRequest.nextRound}>
+                  {t("messages.collab_next_round")}
+                </Button>
+              )}
+              {canGoOn && table.advice && (
+                /* projected collaboration-chair-advice action: the chair only suggests */
+                <Button data-ui-placement={MESSAGES_COLLABORATION_CHAIR_ADVICE} tone="secondary" busy={busy === "advice"} disabled={!!busy} onClick={summaryRequest.advice}>
+                  {t("messages.collab_advice")}
+                </Button>
+              )}
               <Button tone="primary" busy={busy === "summary"} disabled={!!busy} onClick={summaryRequest.confirm}>
                 {t("messages.collab_summary")}
               </Button>
@@ -321,6 +379,26 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
             </Button>
           )}
         </div>}
+        {resultLinks && (
+          <div data-testid="collab-links" className="flex w-full min-w-0 flex-wrap items-center gap-2 text-submeta text-ink-2">
+            <span className="min-w-0 break-words">{t("messages.collab_links", { names: resultLinks.names.join(" · ") || t("messages.collab_links_none") })}</span>
+            {canLink && table.links && (
+              /* projected collaboration-result-links selector: the owner links, unlinks or accepts the chair's suggestion */
+              <select
+                data-ui-placement={MESSAGES_COLLABORATION_RESULT_LINKS}
+                value=""
+                disabled={!!busy}
+                aria-label={t("messages.collab_link_add")}
+                className="h-8 min-w-0 max-w-full rounded-control bg-field px-2 text-submeta text-ink outline-none"
+                onChange={(e) => changeLinks(e.target.value)}
+              >
+                {[{ key: "", label: t("messages.collab_link_add") }, ...resultLinks.choices].map((c) => (
+                  <option key={c.key} value={c.key}>{c.label}</option>
+                ))}
+              </select>
+            )}
+          </div>
+        )}
         {roundtable !== null && !run && (
           <form
             className="flex w-full items-center gap-2"
@@ -359,16 +437,15 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
               canRevise={!run || (run.status !== "running" && run.status !== "queued")} />
           ))}
           {late.length > 0 && quarantineVis !== "hidden" && (
-            <div data-testid="collab-quarantine-tray" data-ui-placement={MESSAGES_COLLABORATION_QUARANTINE} className="rounded-card bg-inset px-3 py-2">
+            <div data-testid="collab-quarantine-tray" data-ui-placement={MESSAGES_COLLABORATION_QUARANTINE} className={COLLAB_QUARANTINE_TRAY_CLASS}>
               {/* projected collaboration-quarantine late-replies tray toggle */}
               <button
                 type="button"
-                className="flex w-full items-center gap-1.5 text-left text-submeta text-ink-3"
+                className={COLLAB_QUARANTINE_BTN_CLASS}
                 aria-expanded={lateOpen}
                 onClick={() => setLateOpen((v) => !v)}
               >
-                <Icon name={lateOpen ? "chevron" : "chevronRight"} size={12} />
-                <span className="truncate">{t("messages.collab_late_replies", { count: late.length })}</span>
+                <CollabQuarantineLabelAtom label={t("messages.collab_late_replies", { count: late.length })} open={lateOpen} />
               </button>
               {lateOpen && (
                 <div className="mt-2 flex flex-col gap-2">
@@ -397,12 +474,14 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
                     type="button"
                     title={name}
                     onClick={() => mention(m.participant_id)}
-                    className={cx("inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full px-2 py-1 text-submeta hover:bg-accent-tint",
-                      current ? "bg-accent-tint" : "bg-field")}
+                    className={collabMentionChipClass(Boolean(current))}
                   >
-                    <span className="truncate font-medium text-ink">{name}</span>
-                    <span className="max-w-32 truncate text-ink-2">@{m.participant_id}</span>
-                    {label && <Pill size="sm" className="shrink-0" tone={current ? "accent" : undefined}>{label}</Pill>}
+                    <CollabMentionChipFace
+                      name={name}
+                      handle={m.participant_id}
+                      turnLabel={label || undefined}
+                      current={Boolean(current)}
+                    />
                   </button>
                 );
               })}

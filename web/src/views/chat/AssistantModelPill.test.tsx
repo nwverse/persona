@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { agentName } from "../../lib/agent-kind";
 import { NEW_CONVERSATION, pickedEffort, pickedLauncher, pickedModel, pickedServiceTier, pickEffort, pickLauncher, pickModel, pickServiceTier } from "../../lib/assistant-chat";
+import { dropConversationPick } from "../../lib/assistant-pick";
 import { BUILTIN_MANAGER, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import { panelSections } from "../../lib/model-panel";
 import { parseAPIError } from "../../lib/api-errors";
@@ -30,7 +31,7 @@ vi.mock("../../ui/model-panel/ModelPanel", async (importOriginal) => {
   return {
     ModelPanel: (p: ModelPanelProps) => {
       panel.props = p;
-      if (panel.renderRows) return <ModelPanel {...p} />;
+      if (panel.renderRows || p.effortFocus) return <ModelPanel {...p} />;
       return <div data-testid="panel">{p.header}</div>;
     },
   };
@@ -160,6 +161,31 @@ describe("a Persona chat's pill on a hub that keeps picks", () => {
     expect(sent("PUT")).toEqual([{ launcher: "claude", model: "opus", effort: "high", machine_id: mid() }]);
   });
 
+  it("shows the running model and says High once before and after the catalog arrives", async () => {
+    Object.assign(getState().assistant!, { main: "main", launcher: "agy" });
+    const original = fetch;
+    let resolveModels!: (response: Response) => void;
+    const models = new Promise<Response>((resolve) => { resolveModels = resolve; });
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/launchers?purpose=assistant")) return Promise.resolve(json({
+        launchers: [{ name: "agy", agent: "agy", assistant: true }],
+      }));
+      if (url.includes("/agy/models")) return models;
+      return original(input, init);
+    });
+    const model = "gemini-4-neon-high";
+    await show(chat({ agent: "agy", launcher: "agy", model, requested_model: "", effort: "high" }));
+    expect(pill().querySelector('[title="Gemini 4 Neon"]')).toBeTruthy();
+    expect(pill().textContent?.match(/High/g)).toHaveLength(1);
+    resolveModels(json({ agent: "agy", models: [
+      { id: "gemini-4-neon", name: "Neon", aliases: [model], effort_models: { high: model } },
+    ] }));
+    await flush();
+    expect(pill().querySelector('[title="Neon"]')).toBeTruthy();
+    expect(pill().textContent?.match(/High/g)).toHaveLength(1);
+  });
+
   it("keeps an Inbox conversation's model and effort when its launcher is absent from the Assistant picker", async () => {
     Object.assign(getState().assistant!, { main: "main", launcher: "agy" });
     const original = fetch;
@@ -227,6 +253,12 @@ describe("a Persona chat's pill on a hub that keeps picks", () => {
     expect(strip()!.querySelector("span")!.textContent).toBe(t("chat-modelpill.header_picked", { setup: `Claude Code · ${t("ui-modelpanel.default_row")}` }));
   });
 
+  it.each(["", "a +&?/#%"])("sends the reset machine only when present (%s)", async (machine_id) => {
+    expect(await dropConversationPick(chat({ machine_id }))).toBe(true);
+    const reset = calls.find((c) => c.method === "DELETE")!;
+    expect(new URL(reset.url, "https://example.com").searchParams.get("machine_id")).toBe(machine_id || null);
+  });
+
   it("keeps a pick for the conversation (PUT), drawn at once, and follows the default again (DELETE)", async () => {
     const s = chat();
     await show(s);
@@ -244,6 +276,8 @@ describe("a Persona chat's pill on a hub that keeps picks", () => {
     expect(back.textContent).toBe(t("chat-modelpill.follow_default"));
     await act(async () => back.click());
     expect(sent("DELETE")).toEqual([null]);
+    const reset = calls.find((c) => c.method === "DELETE")!;
+    expect(new URL(reset.url, "https://example.com").searchParams.get("machine_id")).toBe(mid());
     expect(getSession(mid(), "c1")?.model_pick).toBeUndefined();
   });
 
@@ -1238,4 +1272,20 @@ describe("the model pill on a cold main conversation", () => {
     await release();
     expect(launcherReads()).toEqual([]);
   });
+});
+
+
+it.each(["working", "needs_you"] as const)("sets only this chat's effort through the existing pick while %s", async (state) => {
+  await show(chat({ state, model_pick: { launcher: "claude", model: "haiku", effort: "high" } }));
+  expect(host.querySelectorAll("button[data-model-pill]")).toHaveLength(1);
+  const button = host.querySelector<HTMLElement>("button[data-model-pill] [data-effort-picker]")!;
+  await act(async () => button.click());
+  await act(async () => vi.dynamicImportSettled());
+  await flush();
+  expect(document.querySelector("[data-panel-row]")).toBeNull();
+  const levels = [...document.querySelectorAll<HTMLButtonElement>("[data-panel-level]")];
+  expect(levels).toHaveLength(2);
+  await act(async () => levels[0].click());
+  expect(sent("PUT")).toEqual([{ launcher: "claude", model: "haiku", effort: "low", machine_id: mid(), change: "effort" }]);
+  expect(calls.some((c) => c.method === "POST")).toBe(false);
 });

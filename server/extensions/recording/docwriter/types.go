@@ -13,6 +13,9 @@ import (
 // PutRecordingRequest is one create/update/sync upload of a recording document.
 type PutRecordingRequest = wire.PutRecordingRequest
 
+// RoomUpload is the upload's room attendance request.
+type RoomUpload = wire.RoomUpload
+
 // RecordingStatus is the coarse result of an upload.
 type RecordingStatus = wire.RecordingStatus
 
@@ -22,6 +25,9 @@ const (
 	// StatusStale means a newer protocol revision is already stored and the
 	// upload changed nothing.
 	StatusStale RecordingStatus = "stale"
+	// StatusExpired means retention trimmed the recording's transcript and the
+	// upload changed nothing.
+	StatusExpired RecordingStatus = "expired"
 )
 
 // WriteOutcome is the strong result of every document write.

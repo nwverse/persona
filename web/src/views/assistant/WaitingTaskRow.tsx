@@ -1,14 +1,19 @@
 import { useState } from "react";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
+import { closeGuardMessageKey, closeGuardOf } from "../../lib/close-guard";
 import { field, useFeed } from "../../lib/feed";
 import { safeWebURL } from "../../lib/format";
 import { openTask } from "../../lib/handoff";
 import { latestTaskConclusion, projectedWaitingReason } from "../../lib/needs-you-summary";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { putTodo, refreshTodos } from "../../lib/store";
-import { heldDelivery, interruption, updateTodo, type Todo, type TodoStatus, updateTodoReply } from "../../lib/todos";
+import { coreAgentAsks, heldDelivery, interruption, type Todo, type TodoStatus } from "../../lib/todos";
+import { updateTodo, updateTodoReply } from "../../lib/todo-writes";
 import { sayStillRunning } from "../../lib/still-running";
+import { taskNeedsText } from "../../features/tasks/status";
+import { stateName } from "../../lib/state-labels";
+import { parseCoreTaskNeedsKind } from "../../lib/task-core-wire";
 import { cx, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { progressOf, useTaskNow } from "./Tasks";
@@ -16,6 +21,16 @@ import { latestReview } from "../../lib/supervision";
 import { TaskSourceLabel } from "./TaskSourceLabel";
 import { OpenEntry, retryTaskNow, ROW_ACTIONS, useRetrying, waitsLabel } from "./TaskRows";
 import { TaskWaitInfo } from "./TaskWaitInfo";
+
+/** What the task's Agent asks for when no card of it has loaded: the kind the hub names in the view or the Core row. With
+ *  a supervisor the request may be the supervisor's to answer, so it says only that one waits. */
+function agentAskText(todo: Todo): string {
+  if (todo.view ? todo.view.reason !== "agent_asks" : todo.phase !== "needs_you" || !coreAgentAsks(todo)) return "";
+  if (todo.supervision?.supervisor) return t("chat-supervision.signal_needs_you");
+  const kind = todo.view ? todo.view.asks?.[0]?.kind : todo.needs?.kind;
+  const known = kind && parseCoreTaskNeedsKind(kind);
+  return (typeof known === "string" && known && taskNeedsText({ phase: "needs_you", needs: { kind: known } })) || stateName("needs_you");
+}
 
 /** A task in Needs you that only waits (#8237): cut off by the model service, with why and Continue (its receipt card's
  *  until then); waiting for review, with what it handed in; finished work held for the owner's OK, with what holds it
@@ -38,6 +53,7 @@ export default function WaitingTaskRow({ rowKey, todo, status, countsOpenAttr, h
   const canContinue = cutOff && (cut ? cut.canContinue : true);
   const hold = heldDelivery(todo);
   const approval = !cutOff && hold?.unblock === "user";
+  const guard = approval ? closeGuardOf(todo) : undefined;
   const projectedReason = projectedWaitingReason(todo);
   const conclusion = latestTaskConclusion(todo);
   const review = latestReview(todo.supervision);
@@ -47,11 +63,12 @@ export default function WaitingTaskRow({ rowKey, todo, status, countsOpenAttr, h
   // reason covers stopped-unfinished and an external run waiting on the owner; without it the ledger conclusion
   // still says what happened (#26204).
   const summary = !cutOff && (todo.view?.section === "needs_you" || todo.view?.section === "can_wait" || stopped);
+  const agentAsk = agentAskText(todo);
   const line = cutOff ? cut?.reason
     : approval ? hold.gate
       : todo.supervision?.state === "pending_review" ? (summaryFeed && plainMarkdown(summaryFeed)) || progressOf(task?.lead)?.text
-        : summary ? projectedReason || conclusion || progressOf(task?.lead)?.text
-          : undefined;
+        : summary ? projectedReason || agentAsk || conclusion || progressOf(task?.lead)?.text
+          : agentAsk || undefined;
   const conclusionLine = summary && conclusion && conclusion !== line ? conclusion : "";
   const reviewNote = summary && review?.note?.trim() && review.note.trim() !== conclusion ? review.note.trim() : "";
   const stoppedHint = summary && !line && !conclusionLine && !reviewNote ? t("assistant-tasks.stopped_unfinished_hint") : "";
@@ -106,6 +123,12 @@ export default function WaitingTaskRow({ rowKey, todo, status, countsOpenAttr, h
           {sourceConversation && <TaskSourceLabel todo={todo} conversation="" className="inline-flex" />}
         </div>
       )}
+      {guard && (
+        <p data-close-guard-code={guard.code} className={cx("flex items-start gap-1.5 text-xs text-ink-2", hideTitle ? "" : "pl-6")}>
+          <Icon name="triangle-alert" size={13} stroke={2} className="mt-0.5 shrink-0 text-orange" />
+          <span>{t(closeGuardMessageKey(guard.code))}</span>
+        </p>
+      )}
       {approval && (
         <div data-card-keys className={cx(ROW_ACTIONS, "flex-wrap", hideTitle && "pl-0")}>
           <button type="button" data-open-task={todo.id} onClick={() => openTask(todo.id)} className="touch-hit inline-flex items-center gap-1 whitespace-nowrap font-semibold text-ink hover:underline">
@@ -116,7 +139,7 @@ export default function WaitingTaskRow({ rowKey, todo, status, countsOpenAttr, h
               {t("assistant-tasks.progress_pr", { number: prNumber })}
             </a>
           )}
-          <button
+          {!guard && <button
             type="button"
             data-close-task={todo.id}
             data-close-armed={closing === "armed" ? "" : undefined}
@@ -133,7 +156,7 @@ export default function WaitingTaskRow({ rowKey, todo, status, countsOpenAttr, h
             {closing === "armed" ? (hold?.state === "pr" ? t("assistant-tasks.close_confirm_pr") : t("assistant-tasks.close_confirm"))
               : closing === "busy" ? t("assistant-tasks.closing")
                 : <><Icon name="check" size={12} />{t("assistant-tasks.close_task")}</>}
-          </button>
+          </button>}
         </div>
       )}
       {/* opened from its folded row (#24596): what it waits for in full, since the folded line says only the kind */}

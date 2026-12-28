@@ -44,6 +44,8 @@ nonisolated enum HubPage: Equatable, Hashable, Sendable {
     case settings(tab: String?, item: String?)
     /// A page an extension draws (`/extension/<extension>/<ui>`), in `state` when the link gives one.
     case extensionPage(extension: String, ui: String, state: String?)
+    /// A local photo cleanup review draft (`/photos-review/<id>`, `persona://open/photos-review/<id>`, `persona://photos/review/<id>`).
+    case photoReview(String)
 }
 
 nonisolated enum HubPageLink {
@@ -100,6 +102,8 @@ nonisolated enum HubPageLink {
             found = .extensionPage(extension: parts[0], ui: parts[1], state: value("state", in: query))
         case "terminal" where parts.count == 1 && parts[0] != "." && parts[0] != "..":
             found = .machineTerminal(id: parts[0])
+        case "photos" where parts.count == 2 && parts[0] == "review" && !parts[1].isEmpty && parts[1] != "." && parts[1] != "..":
+            found = .photoReview(parts[1])
         default:
             found = nil
         }
@@ -175,10 +179,17 @@ nonisolated enum HubPageLink {
             return .machineTerminal(id: p[1])
         case "settings" where p == ["settings", "sent"]:
             return .settings(tab: "connectors", item: sentSettings)
+        case "settings" where p == ["settings", "integrations"]:
+            return .settings(tab: "integrations", item: nil)
+        case "settings" where p.count == 5 && ["integrations", "extensions"].contains(p[1]) && p[2] == "-market" && !p[4].contains("@"):
+            // One extension of a market; `extensions` is the older form. One that names its assistant (`@`) stays a web page.
+            return .settings(tab: "integrations", item: p[2...].joined(separator: "/"))
         case "settings" where p.count == 1:
             return settings(query)
         case "extension" where p.count == 3, "plugin" where p.count == 3:
             return .extensionPage(extension: p[1], ui: p[2], state: value("state", in: query))
+        case "photos-review" where p.count == 2 && !p[1].isEmpty && p[1] != "." && p[1] != "..":
+            return .photoReview(p[1])
         default:
             return nil
         }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -19,7 +20,7 @@ func openSyncTables(t *testing.T) *DB {
 	t.Helper()
 	d := open(t)
 	clear := func() {
-		if _, err := d.pool.Exec(context.Background(), `TRUNCATE lark_sync_cursors, lark_sync_index, lark_sync_outbox RESTART IDENTITY`); err != nil {
+		if _, err := d.pool.Exec(context.Background(), `TRUNCATE capability_owners, lark_sync_cursors, lark_sync_index, lark_sync_outbox RESTART IDENTITY`); err != nil {
 			t.Error(err)
 		}
 	}
@@ -38,14 +39,14 @@ func larkRef(binding, entry string) larksyncwire.SourceRef {
 func TestLarkSyncCommitIsAtomic(t *testing.T) {
 	d, ctx := openSyncTables(t), context.Background()
 	doc := larksyncwire.KeyDoc + "dox1"
-	if err := d.CommitLarkSyncRun(ctx, "b1", map[string]string{"drive": "10", "im:oc_1": "100"},
+	if err := d.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), "b1", map[string]string{"drive": "10", "im:oc_1": "100"},
 		[]larksyncwire.IndexRecord{{Key: doc, Kind: "doc", Revision: 2, BodyHash: "h2", Sources: []larksyncwire.SourceRef{larkRef("b1", "drive")}}},
 		[]LarkSyncOutbox{{Kind: LarkSyncChat, CanonicalKey: "chat:oc_1", Payload: larksyncwire.OutboxPayload(`{"chat":{"id":"oc_1"}}`)},
 			{Kind: LarkSyncDoc, CanonicalKey: doc, Payload: larksyncwire.OutboxPayload(`{"id":"dox1","revision":2}`)}}); err != nil {
 		t.Fatal(err)
 	}
 	// A bad row in the middle: nothing of this commit stays.
-	err := d.CommitLarkSyncRun(ctx, "b1", map[string]string{"drive": "20", "wiki:s": "5"},
+	err := d.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), "b1", map[string]string{"drive": "20", "wiki:s": "5"},
 		[]larksyncwire.IndexRecord{{Key: doc, Kind: "doc", Revision: 9, BodyHash: "h9"}},
 		[]LarkSyncOutbox{{Kind: LarkSyncDoc, CanonicalKey: doc, Payload: larksyncwire.OutboxPayload(`{"revision":9}`)}, {Kind: "other", Payload: larksyncwire.OutboxPayload(`{}`)}})
 	if err == nil {
@@ -65,7 +66,7 @@ func TestLarkSyncCommitIsAtomic(t *testing.T) {
 	}
 
 	// The next commit moves only the cursors it names.
-	if err := d.CommitLarkSyncRun(ctx, "b1", map[string]string{"drive": "30"}, nil, nil); err != nil {
+	if err := d.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), "b1", map[string]string{"drive": "30"}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if cur, _ := d.LarkSyncCursors(ctx, "b1"); len(cur) != 2 || cur["drive"] != "30" || cur["im:oc_1"] != "100" {
@@ -74,7 +75,7 @@ func TestLarkSyncCommitIsAtomic(t *testing.T) {
 	if other, _ := d.LarkSyncCursors(ctx, "b2"); len(other) != 0 {
 		t.Fatalf("b2's cursors: %v", other)
 	}
-	if err := d.DeleteLarkSyncCursors(ctx, "b1"); err != nil {
+	if err := d.DeleteLarkSyncCursors(ctx, larksyncwire.FirstTenure(), "b1"); err != nil {
 		t.Fatal(err)
 	}
 	if cur, _ := d.LarkSyncCursors(ctx, "b1"); len(cur) != 0 {
@@ -112,7 +113,7 @@ func TestLarkSyncCommitStoresContentWithNUL(t *testing.T) {
 		}
 	}
 
-	if err := d.CommitLarkSyncRun(ctx, "b1", map[string]string{"im:oc_1": "100", "drive": "10"},
+	if err := d.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), "b1", map[string]string{"im:oc_1": "100", "drive": "10"},
 		[]larksyncwire.IndexRecord{{Key: doc, Kind: "doc", Revision: 1, BodyHash: "h1",
 			Sources: []larksyncwire.SourceRef{larkRef("b1", "drive\x00")}}},
 		[]LarkSyncOutbox{{Kind: LarkSyncChat, CanonicalKey: "chat:oc_1", Payload: chat}, {Kind: LarkSyncDoc, CanonicalKey: doc, Payload: item}}); err != nil {
@@ -148,7 +149,7 @@ func TestLarkSyncCommitStoresContentWithNUL(t *testing.T) {
 	}
 
 	// The next run goes on from there, a NUL again among malformed UTF-8 and a lone surrogate (as WTF-8 bytes).
-	if err := d.CommitLarkSyncRun(ctx, "b1", map[string]string{"im:oc_1": "200"}, nil,
+	if err := d.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), "b1", map[string]string{"im:oc_1": "200"}, nil,
 		[]LarkSyncOutbox{{Kind: LarkSyncChat, CanonicalKey: "chat:oc_1", Payload: chatPayload("om_2", "x\x00 bad \xff byte, lone \xed\xa0\x80")}}); err != nil {
 		t.Fatalf("next commit: %v", err)
 	}
@@ -173,12 +174,12 @@ func TestLarkSyncCommitStoresContentWithNUL(t *testing.T) {
 func TestLarkSyncIndexMergesAcrossBindings(t *testing.T) {
 	d, ctx := openSyncTables(t), context.Background()
 	doc := larksyncwire.KeyDoc + "dox1"
-	if err := d.PutLarkSyncIndex(ctx, []larksyncwire.IndexRecord{{Key: doc, Kind: "doc", Revision: 5, BodyHash: "h5",
-		Sources: []larksyncwire.SourceRef{larkRef("b1", "drive")}}}); err != nil {
+	if err := d.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), "b1", nil, []larksyncwire.IndexRecord{{Key: doc, Kind: "doc", Revision: 5, BodyHash: "h5",
+		Sources: []larksyncwire.SourceRef{larkRef("b1", "drive")}}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	// An older revision arrives late through another binding: only its source is added.
-	if err := d.CommitLarkSyncRun(ctx, "b2", nil, []larksyncwire.IndexRecord{{Key: doc, Kind: "doc", Revision: 3, BodyHash: "h3",
+	if err := d.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), "b2", nil, []larksyncwire.IndexRecord{{Key: doc, Kind: "doc", Revision: 3, BodyHash: "h3",
 		Sources: []larksyncwire.SourceRef{larkRef("b2", "wiki")}}}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +195,7 @@ func TestLarkSyncIndexMergesAcrossBindings(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			binding := []string{"b1", "b2", "b3", "b4"}[i%4]
-			errs <- d.CommitLarkSyncRun(ctx, binding, map[string]string{"drive": "x"}, []larksyncwire.IndexRecord{{Key: doc, Kind: "doc",
+			errs <- d.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), binding, map[string]string{"drive": "x"}, []larksyncwire.IndexRecord{{Key: doc, Kind: "doc",
 				Revision: int64(6 + i), BodyHash: "h", Sources: []larksyncwire.SourceRef{larkRef(binding, "drive")}}}, nil)
 		}()
 	}
@@ -210,12 +211,147 @@ func TestLarkSyncIndexMergesAcrossBindings(t *testing.T) {
 		t.Fatalf("concurrent: %+v", r)
 	}
 	// The same revision with another body counts as newer (a platform that does not bump the revision).
-	if err := d.PutLarkSyncIndex(ctx, []larksyncwire.IndexRecord{{Key: doc, Revision: 13, BodyHash: "other"}}); err != nil {
+	if err := d.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), "b1", nil, []larksyncwire.IndexRecord{{Key: doc, Revision: 13, BodyHash: "other"}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, _ = d.LarkSyncIndex(ctx, []string{doc})
 	if r := got[doc]; r.BodyHash != "other" || r.Kind != "doc" || len(r.Sources) != 5 {
 		t.Fatalf("same revision, new body: %+v", r)
+	}
+}
+
+// Two bindings adding the same new key at once both keep their source, and the newest revision stays, whichever commits
+// first. The second commit starts while the first one's row is not visible yet, so it finds no row to lock.
+func TestLarkSyncIndexMergesConcurrentNewKeys(t *testing.T) {
+	doc := larksyncwire.KeyDoc + "dox1"
+	rec := func(binding string, revision int64) []larksyncwire.IndexRecord {
+		return []larksyncwire.IndexRecord{{Key: doc, Kind: "doc", Revision: revision, BodyHash: "h-" + binding,
+			Sources: []larksyncwire.SourceRef{larkRef(binding, "drive")}}}
+	}
+	for _, c := range []struct {
+		name          string
+		first, second int64
+		hash          string
+	}{{"newer second", 3, 5, "h-b2"}, {"older second", 5, 3, "h-b1"}} {
+		t.Run(c.name, func(t *testing.T) {
+			d := openSyncTables(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			first, err := d.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer first.Rollback(context.Background())
+			if err := mergeLarkSyncIndex(ctx, first, rec("b1", c.first)); err != nil {
+				t.Fatal(err)
+			}
+			second, err := d.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer second.Rollback(context.Background())
+			var pid int
+			if err := second.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				err := mergeLarkSyncIndex(ctx, second, rec("b2", c.second))
+				if err == nil {
+					err = second.Commit(ctx)
+				}
+				done <- err
+			}()
+			for waiting := false; !waiting; {
+				select {
+				case err := <-done:
+					t.Fatalf("the second commit did not wait for the first: %v", err)
+				case <-time.After(5 * time.Millisecond):
+				}
+				if err := d.pool.QueryRow(ctx, `SELECT cardinality(pg_blocking_pids($1)) > 0`, pid).Scan(&waiting); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := first.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			got, err := d.LarkSyncIndex(ctx, []string{doc})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := got[doc]
+			if len(r.Sources) != 2 || r.Sources[0].Binding != "b1" || r.Sources[1].Binding != "b2" {
+				t.Errorf("sources: %+v, want b1 and b2", r.Sources)
+			}
+			if r.Revision != 5 || r.BodyHash != c.hash || r.Kind != "doc" {
+				t.Errorf("record: %+v, want revision 5 with body %s", r, c.hash)
+			}
+		})
+	}
+}
+
+// Commits whose keys overlap, some stored before and some new to all of them, finish without a deadlock and keep every
+// source. The transactions are open before they start together, so they do meet.
+func TestLarkSyncIndexOverlappingCommits(t *testing.T) {
+	d := openSyncTables(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	const rounds, keys, writers = 5, 300, 4
+	for round := range rounds {
+		key := func(i int) string { return fmt.Sprintf("%sdox%d-%03d", larksyncwire.KeyDoc, round, i) }
+		recs := func(binding string, step int) []larksyncwire.IndexRecord {
+			var out []larksyncwire.IndexRecord
+			for i := 0; i < keys; i += step {
+				out = append(out, larksyncwire.IndexRecord{Key: key(i), Kind: "doc", Revision: 1, BodyHash: "h",
+					Sources: []larksyncwire.SourceRef{larkRef(binding, "drive")}})
+			}
+			return out
+		}
+		if err := d.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), "b0", nil, recs("b0", 3), nil); err != nil {
+			t.Fatal(err)
+		}
+		start, errs := make(chan struct{}), make(chan error, writers)
+		for w := range writers {
+			tx, err := d.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(context.Background())
+			go func() {
+				<-start
+				err := mergeLarkSyncIndex(ctx, tx, recs(fmt.Sprintf("b%d", w+1), 1))
+				if err == nil {
+					err = tx.Commit(ctx)
+				}
+				errs <- err
+			}()
+		}
+		close(start)
+		for range writers {
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+		}
+		all := make([]string, keys)
+		for i := range all {
+			all[i] = key(i)
+		}
+		got, err := d.LarkSyncIndex(ctx, all)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, k := range all {
+			want := writers
+			if i%3 == 0 {
+				want++
+			}
+			if len(got[k].Sources) != want {
+				t.Fatalf("round %d: %s has %d sources, want %d", round, k, len(got[k].Sources), want)
+			}
+		}
 	}
 }
 
@@ -231,7 +367,7 @@ func TestLarkSyncOutboxReads(t *testing.T) {
 		{Kind: LarkSyncDoc, CanonicalKey: "feishu_doc:b", Payload: larksyncwire.OutboxPayload(`{"rev":1}`)},
 		{Kind: LarkSyncChat, CanonicalKey: "chat:oc_1", Payload: larksyncwire.OutboxPayload(`{"n":3}`)},
 	} {
-		if err := d.CommitLarkSyncRun(ctx, "b1", map[string]string{"r": string(rune('0' + i))}, nil, []LarkSyncOutbox{row}); err != nil {
+		if err := d.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), "b1", map[string]string{"r": string(rune('0' + i))}, nil, []LarkSyncOutbox{row}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -250,10 +386,10 @@ func TestLarkSyncOutboxReads(t *testing.T) {
 	if docs, _ := d.LarkSyncDocsSince(ctx, time.Now().Add(time.Hour)); len(docs) != 0 {
 		t.Fatalf("docs from the future: %+v", docs)
 	}
-	if n, err := d.PruneLarkSyncOutbox(ctx, time.Now().Add(-time.Hour)); err != nil || n != 0 {
+	if n, err := d.PruneLarkSyncOutbox(ctx, larksyncwire.FirstTenure(), time.Now().Add(-time.Hour)); err != nil || n != 0 {
 		t.Fatalf("prune nothing: %d %v", n, err)
 	}
-	if n, err := d.PruneLarkSyncOutbox(ctx, time.Now().Add(time.Hour)); err != nil || n != 6 {
+	if n, err := d.PruneLarkSyncOutbox(ctx, larksyncwire.FirstTenure(), time.Now().Add(time.Hour)); err != nil || n != 6 {
 		t.Fatalf("prune all: %d %v", n, err)
 	}
 	if page, _ := d.LarkSyncOutboxAfter(ctx, LarkSyncChat, 0, 10); len(page) != 0 {

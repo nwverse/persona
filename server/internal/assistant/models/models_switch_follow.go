@@ -17,29 +17,13 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// SwitchAllConversationHost is what the assistant tells Switch all models about one of its conversations: its title,
-// what it is to the assistant, and the purpose whose default it follows without a model of its own
-// (Service.conversationModelPurpose). A host without it shows the short session id, role other and the Persona chat
-// default.
-type SwitchAllConversationHost interface {
-	SwitchAllConversation(ctx context.Context, machine, sid string) (title string, role assistantwire.ModelConversationRole, purpose string)
-}
-
-// FollowAcrossAgentsHost says whether a conversation whose defaults run another kind of agent can follow them too,
-// handed off on its next message: assistant.follow_defaults_across_agents is on and conversation segments are enabled
-// (a handoff is a segment switch, so without segments none would start). A host without it keeps it off.
-type FollowAcrossAgentsHost interface {
-	FollowAcrossAgents(ctx context.Context) bool
-}
-
 func (c *Component) followAcrossAgents(ctx context.Context) bool {
-	h, ok := c.host.(FollowAcrossAgentsHost)
-	return ok && h.FollowAcrossAgents(ctx)
+	return c.policy != nil && c.policy.FollowAcrossAgents(ctx)
 }
 
 func (c *Component) switchAllConversation(ctx context.Context, machine, sid string) (string, assistantwire.ModelConversationRole, string) {
-	if h, ok := c.host.(SwitchAllConversationHost); ok {
-		title, role, purpose := h.SwitchAllConversation(ctx, machine, sid)
+	if c.policy != nil {
+		title, role, purpose := c.policy.SwitchAllConversation(ctx, machine, sid)
 		if !role.Valid() {
 			role = assistantwire.ModelConversationRoleOther
 		}
@@ -108,7 +92,7 @@ func (s *switchAllPlan) planFollow(pinned map[string]bool) []assistantwire.Model
 		if pinned[string(pick.SessionID)] {
 			continue // listed by planPins
 		}
-		if machine, ok := marked[string(pick.SessionID)]; ok && machine == string(pick.MachineID) {
+		if machine, ok := marked[string(pick.SessionID)]; ok && c.sameMachine(string(pick.SessionID), machine, string(pick.MachineID)) {
 			// Its own model is pinned (model_pick_pins.go): it keeps it, and the preview says so.
 			s.skip(assistantwire.ModelSwitchTargetKindConversation, string(pick.SessionID), pick.Title, assistantwire.ModelSwitchSkipCodePinnedConversation, "")
 			continue
@@ -140,7 +124,7 @@ func (c *Component) followDefaults(ctx context.Context, out *assistantwire.Model
 	resetCtx := context.WithValue(ctx, followDefaultsResetKey{}, true)
 	kept := out.Conversations[:0]
 	for _, pick := range follow {
-		if err := c.SetModelPick(resetCtx, string(pick.SessionID), nil); err != nil {
+		if err := c.SetModelPick(WithPickMachine(resetCtx, string(pick.MachineID)), string(pick.SessionID), nil); err != nil {
 			c.host.Logf("switch all: follow the defaults in %s: %v", textfmt.Short(string(pick.SessionID)), err)
 			out.Skipped = append(out.Skipped, assistantwire.ModelSwitchSkipped{
 				Kind: assistantwire.ModelSwitchTargetKindConversation, ID: assistantwire.ModelSwitchTargetID(pick.SessionID), Name: pick.Title,

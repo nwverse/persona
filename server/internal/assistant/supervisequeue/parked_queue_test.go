@@ -23,6 +23,16 @@ func TestIdleParkedRuntimeQueue(t *testing.T) {
 	if IdleParkedRuntimeQueue(relayedOnly) {
 		t.Fatal("session with only relayed queued items must not be treated as parked")
 	}
+	unconfirmed := parked
+	unconfirmed.Hierarchy = &proto.SessionHierarchy{QueuedUnconfirmed: []int{0}}
+	if IdleParkedRuntimeQueue(unconfirmed) {
+		t.Fatal("a message already written, whose delivery is unconfirmed, must not hold the others back")
+	}
+	unconfirmed.Queued = []string{"owner msg", "another", "relayed"}
+	unconfirmed.QueuedRelayed = 1
+	if !IdleParkedRuntimeQueue(unconfirmed) {
+		t.Fatal("a message that still waits beside the unconfirmed one keeps the queue parked")
+	}
 	working := parked
 	working.Status = proto.StatusWorking
 	if IdleParkedRuntimeQueue(working) {

@@ -211,6 +211,7 @@ struct OutboundSenderPickerView: View {
 /// edit reasons, deny-with-reason, and Always hiding work identically on every surface.
 struct OutboundPermissionForm: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.cardLocked) private var cardLocked
     var interaction: Interaction
 
     @State private var draft: PermissionApprovalDraft
@@ -224,6 +225,10 @@ struct OutboundPermissionForm: View {
 
     private var busy: Bool {
         model.answerProgress(interaction.uid) == .sending || model.isAnswering(interaction.uid)
+    }
+
+    private var inputsDisabled: Bool {
+        busy || cardLocked
     }
 
     private var answerError: String? {
@@ -243,7 +248,7 @@ struct OutboundPermissionForm: View {
                 report: draft.lintReport,
                 acked: $draft.ackHardBlocks,
                 edited: draft.textChanged,
-                disabled: busy
+                disabled: inputsDisabled
             )
             HStack(spacing: Theme.Space.s) {
                 ThemedIcon(ToolPresentation.symbol(interaction.toolName ?? "")).foregroundStyle(Theme.accent)
@@ -270,14 +275,14 @@ struct OutboundPermissionForm: View {
                     selection: draft.senderSelection,
                     style: .card,
                     forApproval: true,
-                    busy: busy,
+                    busy: inputsDisabled,
                     onSelect: { draft.senderSelection.select($0) }
                 )
             }
             if draft.showsEditReasonChips {
                 VoiceLintEditReasonChipsView(
                     selected: $draft.editReason,
-                    disabled: busy
+                    disabled: inputsDisabled
                 )
             }
             if let answerError {
@@ -315,7 +320,7 @@ struct OutboundPermissionForm: View {
                         draft.editedText = draft.originalEditableText ?? ""
                     }
                     .font(Theme.Font.caption)
-                    .disabled(busy)
+                    .disabled(inputsDisabled)
                 }
                 Button(draft.editingText ? String(localized: "Done [Task Views 9b8ee8]") : String(localized: "Edit [Task Views 928324]")) {
                     withAnimation(Theme.Motion.standard) {
@@ -324,7 +329,7 @@ struct OutboundPermissionForm: View {
                     textEditorFocused = draft.editingText
                 }
                 .font(Theme.Font.captionMedium)
-                .disabled(busy)
+                .disabled(inputsDisabled)
                 .accessibilityIdentifier("permission.edit-text.toggle")
             }
             if draft.editingText {
@@ -334,7 +339,7 @@ struct OutboundPermissionForm: View {
                     .focused($textEditorFocused)
                     .padding(Theme.Space.s)
                     .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
-                    .disabled(busy)
+                    .disabled(inputsDisabled)
                     .accessibilityIdentifier("permission.edit-text.field")
             } else {
                 Text(draft.editedText)

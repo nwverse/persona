@@ -29,6 +29,7 @@ const (
 	MethodShortcutRun          = "shortcut.run"
 	MethodOffloadCancel        = "offload.cancel"
 	MethodMemoryEntries        = "memory.entries"
+	MethodMemoryRecall         = "memory.recall"
 	MethodMemoryTensionBrief   = "memory.tension_brief"
 	MethodMemoryLedgerFeedback = "memory.ledger_feedback"
 	EventMemoryChanged         = "memory.changed"
@@ -90,6 +91,8 @@ var (
 	MemoryEntriesMethod = buswire.Method[wire.MemoryEntriesParams, json.RawMessage]{Name: MethodMemoryEntries}
 	// Strongly typed bindings for SDK and test consumers. The manager's transport uses the raw variants so it can
 	// enforce its response-byte ceiling before accepting a result.
+	MemoryRecallMethod            = buswire.Method[wire.MemoryRecallParams, wire.MemoryRecallResult]{Name: MethodMemoryRecall}
+	MemoryRecallRawMethod         = buswire.Method[wire.MemoryRecallParams, json.RawMessage]{Name: MethodMemoryRecall}
 	MemoryTensionBriefMethod      = buswire.Method[wire.MemoryTensionBriefParams, wire.MemoryTensionBriefResult]{Name: MethodMemoryTensionBrief}
 	MemoryTensionBriefRawMethod   = buswire.Method[wire.MemoryTensionBriefParams, json.RawMessage]{Name: MethodMemoryTensionBrief}
 	MemoryLedgerFeedbackMethod    = buswire.Method[wire.MemoryLedgerFeedbackParams, wire.MemoryLedgerFeedbackResult]{Name: MethodMemoryLedgerFeedback}

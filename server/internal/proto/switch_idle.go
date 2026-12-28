@@ -2,11 +2,36 @@ package proto
 
 import "slices"
 
+// IndependentRuntimeTurn discounts only foreground work for Hub updates.
+// A missing launch record alone says nothing about who owns the process.
+// Never change the displayed status or relax the general idle predicate.
+func IndependentRuntimeTurn(s Session) bool {
+	if s.SourceKind != SourceRuntime || s.SourceInstanceID == "" || s.Capabilities == nil ||
+		!s.Capabilities.IndependentTurn || s.StartedByPersona || s.Assistant || s.PendingInteractions != 0 ||
+		s.Status != StatusWorking || (s.State != "" && s.State != StateWorking) {
+		return false
+	}
+	s.Status, s.State = StatusIdle, StateIdle
+	return !BlocksPlannedSwitch(s)
+}
+
+// BlocksHubSwitch leaves independently running turns to the mandatory
+// runtime.check_idle probe. Other users of BlocksPlannedSwitch still see work.
+func BlocksHubSwitch(s Session) bool {
+	return BlocksPlannedSwitch(s) && !IndependentRuntimeTurn(s)
+}
+
 // BlocksPlannedSwitch uses the raw status. State can be absent before the
 // manager derives it. Any supplied state must also be conclusively quiet.
 func BlocksPlannedSwitch(s Session) bool {
 	switch s.Status {
-	case StatusIdle, StatusDone, StatusOffline, StatusInterrupted:
+	case StatusIdle, StatusDone, StatusOffline:
+	case StatusInterrupted:
+		// The manager derives unknown from an interrupted row without an
+		// explicit offline state. A fresh node check must agree with it.
+		if s.State != StateOffline {
+			return true
+		}
 	default:
 		return true
 	}

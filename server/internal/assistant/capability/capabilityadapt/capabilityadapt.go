@@ -104,9 +104,9 @@ func interaction(kind, tool string, persona, safeCommand bool) capability.Intera
 	}
 	if persona {
 		switch tool {
-		case "persona_tools_search", "todo_decisions", "todo_repositories_get":
+		case "persona_tools_search", "todo_decisions", "todo_repositories_get", "outbound_doc_prepare":
 			return capability.InteractionInspect()
-		case "report_to_supervisor", "a2a_report", "a2a_get", "expand_event":
+		case "report_to_supervisor", "a2a_report", "a2a_get", "a2a_read", "a2a_sessions", "expand_event":
 			return capability.InteractionReport()
 		}
 		return capability.InteractionOther()

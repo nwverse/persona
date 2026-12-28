@@ -145,7 +145,8 @@ import SwiftUI
         agentsBuilt = page == 1
         assistantBuilt = page == 0
         pager.slide(to: page, animated: false)
-        pager.settled = { [unowned self] slot in
+        pager.settled = { [weak self] slot in
+            guard let self else { return }
             // The slots after the last page are the pins and More, which are not pages: a drag that settles on one
             // shows it instead of selecting a page (#25697, #24480's third batch).
             if slot == moreSlot {
@@ -160,7 +161,8 @@ import SwiftUI
                 select(self.page(atSlot: slot))
             }
         }
-        pager.began = { [unowned self] in
+        pager.began = { [weak self] in
+            guard let self else { return }
             agentsBuilt = true; assistantBuilt = true
             // The pages, not the slots: in the Tab Bar layout the last slot is More, which is not a page (#25697).
             if placeCount > 2 { messagesBuilt = true }
@@ -291,6 +293,9 @@ import SwiftUI
         let tab = Self.tab(for: p)
         if let model, model.selectedTab != tab { model.selectedTab = tab }
     }
+
+    /// More and pinned tabs sit in front without changing `AppModel.selectedTab`; same-tab routes still need to leave them (#39284).
+    var isCoveringTab: Bool { moreShown || pinShown != nil }
 
     /// Routes that are not one of the primary strip pages land on Assistant (the inbox) or in the sheet (Settings),
     /// and the tab goes back to the page in front.

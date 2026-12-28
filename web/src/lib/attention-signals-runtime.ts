@@ -1,6 +1,7 @@
 // The lazy background notification, audio synthesis, desktop presence, Web Push, and Service Worker reply runtime for
 // lib/attention-signals.ts. Loaded asynchronously after the first screen renders (via Vite's holdLazyImports, so the
 // `notify` i18n namespace in client-rest is in before this module runs).
+import { moduleOn } from "../core/module-host";
 import { t } from "../i18n";
 import {
   answeredTags,
@@ -20,9 +21,10 @@ import {
   type Turn,
 } from "./attention";
 import { stripBase } from "./base";
-import { requestRoute } from "./card-focus";
+import { requestRoute } from "./request-route";
 import { homeKey } from "./folded-rows";
-import { attentionReason, interactionCanAnswer, sessionTitle, activityOf } from "./format";
+import { interactionCanAnswer } from "./answer-target";
+import { attentionReason, sessionTitle, activityOf } from "./format";
 import { hubNotice } from "./hub-notify";
 import { defaultManager } from "./manager-choice";
 import { failedTagsOver, listenForNotificationClicks } from "./notification-answer";
@@ -49,7 +51,7 @@ import {
 import { agentKey } from "./pins";
 import { confirmationEnabled } from "./approval-confirmation";
 import { approvalImpact } from "./approval-impact";
-import { needsFieldValues } from "./quick-answers";
+import { needsFieldValues, requiresReview } from "./quick-answers";
 import { href, navigate, parse } from "./router";
 import { isMuted } from "./session-actions";
 import {
@@ -147,15 +149,22 @@ function notify(s: Session | undefined, kind: "needs" | "finished", card?: Inter
     },
     waiting,
   );
-  const route = card ? requestRoute(card) : { name: "session", mid: s!.machine_id, sid: s!.session_id } as const;
+  const askCard = card ?? waiting.ix;
+  const awaitingReply = kind === "needs" && !!s && (!!waiting.reason || s.awaits_reply === true);
+  const route = askCard
+    ? requestRoute(askCard)
+    : awaitingReply && s
+      ? { name: "session", mid: s.machine_id, sid: s.session_id, view: "chat" } as const
+      : { name: "session", mid: s!.machine_id, sid: s!.session_id } as const;
   const icon = currentIcon();
   // a permission card's gets Allow / Deny (#4464), when the session can be answered from here and nothing has to be
   // filled in first (fields: as the hub's push and the overview's quick answers); the rest need the conversation
-  // (never on a card a task's supervisor holds: it is not the user's to answer, lib/supervisor-held.ts)
-  const answerable = waiting.ix?.kind === "permission" && !supervisorHeld(waiting.ix) && !needsFieldValues(waiting.ix) && interactionCanAnswer(waiting.ix, s) ? waiting.ix : undefined;
+  // (never on a card a task's supervisor holds: it is not the user's to answer, lib/supervisor-held.ts). A
+  // requires_review card still gets a Deny action, while its Allow is rendered as "open the card" (#44271).
+  const answerable = waiting.ix?.kind === "permission" && !supervisorHeld(waiting.ix) && (!needsFieldValues(waiting.ix) || requiresReview(waiting.ix)) && interactionCanAnswer(waiting.ix, s) ? waiting.ix : undefined;
   const ix = answerable?.id;
   // inside quiet hours a "Needs you" one comes without a sound (a finished one doesn't come at all: wants)
-  postNotification({ title, body, tag, url: href(route), icon, ix, created_at: answerable?.created_at, review: !!answerable && confirmationEnabled() && !!approvalImpact(answerable), silent: inQuietHours(notifyPrefs()) }, () => navigate(route));
+  postNotification({ title, body, tag, url: href(route), icon, ix, created_at: answerable?.created_at, review: !!answerable && (requiresReview(answerable) || (confirmationEnabled() && !!approvalImpact(answerable))), silent: inQuietHours(notifyPrefs()) }, () => navigate(route));
   return { about: waiting.ix?.id };
 }
 
@@ -452,7 +461,7 @@ export function createAttentionRuntime(initial: AttentionSnapshot, opts: Attenti
   const offSound = onAttentionSoundChange(follow);
   const offSystem = onSystemNotifyChange(follow);
   const handleHubNotify = (msg: Record<string, unknown>, at = Date.now()) => {
-    if (String(msg.id ?? "").startsWith("review-digest-")) {
+    if (String(msg.id ?? "").startsWith("review-digest-") && moduleOn("external-review")) {
       void import("../sharing/review-unread").then((m) => m.refreshReviewsUnread());
     }
     if (at < quietUntil) return;
@@ -476,11 +485,12 @@ export function createAttentionRuntime(initial: AttentionSnapshot, opts: Attenti
     if (attentionSoundEnabled() && !hushed && !looking && allow(Date.now())) playSound("needs");
     if (unannounced() || !claimNotification(n.card ? `${n.tag}@${n.card}` : n.tag)) return;
     const ix = n.card ? state.interactions.find((c) => c.id === n.card && (!n.created_at || c.created_at === n.created_at)) : undefined;
-    const answerable = ix?.kind === "permission" && !supervisorHeld(ix) && !needsFieldValues(ix) && interactionCanAnswer(ix, row) ? ix : undefined;
+    const answerable = ix?.kind === "permission" && !supervisorHeld(ix) && (!needsFieldValues(ix) || requiresReview(ix)) && interactionCanAnswer(ix, row) ? ix : undefined;
     const answer = answerable?.id;
-    const route = parse(n.path);
+    const [routePath, routeQuery = ""] = n.path.split("?", 2);
+    const route = parse(routePath!, routeQuery);
     const icon = currentIcon();
-    postNotification({ title: n.title, body: n.body, tag: n.tag, url: href(route), icon, ix: answer, created_at: answerable?.created_at, review: !!answerable && confirmationEnabled() && !!approvalImpact(answerable), silent: hushed }, () => navigate(route));
+    postNotification({ title: n.title, body: n.body, tag: n.tag, url: href(route), icon, ix: answer, created_at: answerable?.created_at, review: !!answerable && (requiresReview(answerable) || (confirmationEnabled() && !!approvalImpact(answerable))), silent: hushed }, () => navigate(route));
     // taken back once its card is answered or withdrawn (answeredTags), as a card the page announced itself
     if (n.card && n.key) announced.set(n.key, n.card);
   };

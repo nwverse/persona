@@ -202,10 +202,8 @@ func TestPeerForwardedServerErrorStaysOutOfTheLog(t *testing.T) {
 			Body:       io.NopCloser(bytes.NewReader(answer)),
 		}, nil
 	})
-	h.mesh.links["neighbor"] = out
-	h.mesh.view.Store(&meshView{self: "member", hubs: map[string]*viewHub{
-		"primary": {next: "neighbor", reachable: true},
-	}})
+	h.peerComponent().SetLink("neighbor", out)
+	h.mesh.view.Store(newTopologyView("member", map[string]*topologyViewHub{"primary": {Next: "neighbor", Reachable: true}}))
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/example", nil)
 	req.Header.Set(hdrPeerTTL, "8")

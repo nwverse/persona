@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxoffer/inboxoffertest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -26,14 +28,14 @@ func TestListedItemsSayWhatTheyOffer(t *testing.T) {
 	classified := func(mode string) *InboxItem {
 		it := lark()
 		it.ReplyMode, it.ReplyCategory, it.ReplyPolicyRev = mode, "ordinary_coordination", "r1"
-		it.ReplyClassifiedOf = replyPolicyContentVersion(it)
+		it.ReplyClassifiedOf = record.ReplyPolicyContentVersion(it)
 		return it
 	}
 	compiled := func(route string, fresh bool) *InboxItem {
 		it := lark()
 		it.ReplyPolicy = &InboxReplyPolicySnapshot{Category: "ordinary_coordination", Route: route, PolicyRevision: "r1"}
 		if fresh {
-			it.ReplyPolicy.ContentVersion = replyPolicyContentVersion(it)
+			it.ReplyPolicy.ContentVersion = record.ReplyPolicyContentVersion(it)
 		} else {
 			it.ReplyPolicy.ContentVersion = "an earlier content"
 		}
@@ -58,7 +60,7 @@ func TestListedItemsSayWhatTheyOffer(t *testing.T) {
 		{name: "the assistant's own row", it: func() *InboxItem { return &InboxItem{ID: "assistant:1", Source: "assistant"} }},
 		{name: "done", it: func() *InboxItem {
 			it := lark()
-			it.done(at, "user")
+			it.Done(at, "user")
 			return it
 		}, reply: true},
 		{name: "a suggested reply waits", it: func() *InboxItem {
@@ -88,7 +90,7 @@ func TestListedItemsSayWhatTheyOffer(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			it := c.it()
-			l := it.listed()
+			l := it.Listed()
 			if got := l.CanReply.Or(!c.reply); got != c.reply || l.CanReply.IsZero() {
 				t.Errorf("can_reply = %v (%d), want %v", got, l.CanReply, c.reply)
 			}
@@ -153,9 +155,9 @@ func TestInboxItemPageCarriesHandoffOffers(t *testing.T) {
 	h.Service.devs = d
 	it := &InboxItem{ID: "lark:f1:1", Source: "lark", Kind: KindDM, Last: "1", Title: "Alice", UpdatedAt: now,
 		Lark: &InboxLark{FeedID: "f1"}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.Release()
 
 	inboxoffertest.CheckItemPage(t, h.routes(), it.ID, RoleHeader, roleExtension)
 }
@@ -166,7 +168,7 @@ func TestInboxConversationOffersBelongToTheItemsManager(t *testing.T) {
 	owner.Service.id, other.Service.id = "manager-one", "manager-two"
 	const itemID = "github:shared-item"
 	for _, h := range []*inboxHub{owner, other} {
-		h.Service.inbox.items[itemID] = &InboxItem{ID: itemID, Source: "github", Agent: &InboxAgent{MachineID: "server", SessionID: "processing"}}
+		h.Service.inbox.look().Items()[itemID] = &InboxItem{ID: itemID, Source: "github", Agent: &InboxAgent{MachineID: "server", SessionID: "processing"}}
 		d := newFleetDevs()
 		d.add("server", "Studio")
 		d.add("laptop", "Laptop").away = true
@@ -183,10 +185,7 @@ func TestInboxConversationOffersBelongToTheItemsManager(t *testing.T) {
 		t.Fatal(err)
 	}
 	owner.Service.originSet(t.Context(), "server", "internal", OriginInbox, "github:another-item", "")
-	owner.Service.archived.mu.Lock()
-	owner.Service.archived.loaded = true
-	owner.Service.archived.m = map[string]*convArchived{"archived": {MachineID: "server", At: now}}
-	owner.Service.archived.mu.Unlock()
+	mustDo(t, owner.Service.archive().SaveBeside(t.Context(), archive.NewEntry("server", "archived", now, titleByUser), nil, func(map[string]any) error { return nil }))
 	if err := owner.Service.guestSet(t.Context(), "server", "guest", []string{"example"}); err != nil {
 		t.Fatal(err)
 	}

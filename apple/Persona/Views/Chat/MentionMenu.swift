@@ -81,6 +81,8 @@ nonisolated struct MentionRow: Identifiable, Equatable, Sendable {
         case direction(DirectionMention)
         /// One of Persona's conversation's tasks: the next message goes straight to it (`TasksStore.routes`).
         case task(id: String)
+        /// A skill this chat can use (#6171): it goes with the message as the "/" list's pick does (`ContextRef.skill`).
+        case skill(CLISkill)
     }
 
     var id: String
@@ -95,6 +97,7 @@ nonisolated struct MentionRow: Identifiable, Equatable, Sendable {
     var isDirection: Bool { if case .direction = kind { true } else { false } }
     var isRole: Bool { if case .role = kind { true } else { false } }
     var isTask: Bool { if case .task = kind { true } else { false } }
+    var isSkill: Bool { if case .skill = kind { true } else { false } }
     var isContext: Bool { isWorkspace || isSession || isDirection }
     /// The groups a hairline separates.
     var group: Int {
@@ -105,6 +108,7 @@ nonisolated struct MentionRow: Identifiable, Equatable, Sendable {
         case .workspace: 1
         case .session: 2
         case .direction: 3
+        case .skill: 4
         }
     }
 }
@@ -348,6 +352,11 @@ nonisolated enum MentionRows {
         return rows.filter { name($0).lowercased().hasPrefix(f) } + rows.filter { !name($0).lowercased().hasPrefix(f) }
     }
 
+    /// The chat's skills as rows (#6171): the name, and what it does.
+    static func skillRows(_ skills: [CLISkill]) -> [MentionRow] {
+        skills.map { MentionRow(id: "skill:\($0.id)", name: $0.name, detail: $0.description ?? "", kind: .skill($0)) }
+    }
+
     static func directionRows(_ directions: [DirectionMention], query: String) -> [MentionRow] {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !query.isEmpty else { return directions.prefix(8).map(\.row) }
@@ -439,7 +448,7 @@ nonisolated enum MentionRows {
     static func rows(query: String, cwd: String?, used: [String], listing: [FileEntry]?, sessions all: [Session],
                      except: SessionKey?, workspaces workspaceRows: [MentionRow] = [],
                      roles: [String: ModelRole] = [:],
-                     directions: [DirectionMention] = [], includeFiles: Bool = true,
+                     directions: [DirectionMention] = [], skills: [CLISkill] = [], includeFiles: Bool = true,
                      preferHerdrTabName: (Session) -> Bool = { _ in false }) -> [MentionRow] {
         let entries = listing ?? []
         if includeFiles, let target = browseTarget(query, cwd: cwd) {
@@ -479,8 +488,9 @@ nonisolated enum MentionRows {
                                   detail: sessionDetail(s, preferHerdrTabName: prefer), kind: .session(s.key)))
         }
         var rows = Array(out.prefix(limit))
-        // Give the directions their own allowance so a populated group keeps the existing Agent and workspace rows.
-        rows.insert(contentsOf: directionRows(directions, query: query), at: min(directionIndex, rows.count))
+        // Give the directions their own allowance so a populated group keeps the existing Agent and workspace rows; the
+        // chat's skills (#6171, already matched to the word: `SkillPicks.ranked`) theirs too, after the files.
+        rows.insert(contentsOf: skillRows(skills) + directionRows(directions, query: query), at: min(directionIndex, rows.count))
         return rows
     }
 }
@@ -513,6 +523,11 @@ struct MentionSource {
     /// Persona's conversation whose tasks lead the list (`MentionRows.taskRows`); a pick sends the next message straight
     /// to that task (`TasksStore.routes`). Nil: no task rows (an Agent's chat, a new conversation).
     var tasks: String? = nil
+    /// The manager this conversation was opened for before its session is listed (`ChatView.itemManager`).
+    var itemManager: String? = nil
+    /// Where the chat's skills come from (#6171), read once each time the list opens; nil: none listed (the frozen Mac
+    /// and visionOS composers, Health's new conversation).
+    var skills: SkillSource? = nil
 }
 
 extension AppModel {
@@ -826,18 +841,30 @@ nonisolated struct ComposerListKeys: Equatable {
 final class MentionTaskFeed {
     private(set) var candidates: [TaskMentionCandidate] = []
     @ObservationIgnored private var conversation: String?
+    @ObservationIgnored private var key: SessionKey?
+    @ObservationIgnored private var itemManager: String?
+    @ObservationIgnored private var store: TasksStore = .shared
+    @ObservationIgnored private var model: AppModel = .shared
     @ObservationIgnored private var generation = 0
 
     /// Reads `conversation`'s tasks (nil: none) and follows them until `stop()` or another conversation.
-    func follow(_ conversation: String?) {
-        guard conversation != self.conversation || generation == 0 else { return }
+    func follow(_ conversation: String?, key: SessionKey? = nil, itemManager: String? = nil,
+                store: TasksStore = .shared, model: AppModel = .shared) {
+        guard conversation != self.conversation || key != self.key || itemManager != self.itemManager
+            || store !== self.store || model !== self.model || generation == 0 else { return }
         self.conversation = conversation
+        self.key = key
+        self.itemManager = itemManager
+        self.store = store
+        self.model = model
         generation &+= 1
         read()
     }
 
     func stop() {
         conversation = nil
+        key = nil
+        itemManager = nil
         generation &+= 1
     }
 
@@ -847,8 +874,12 @@ final class MentionTaskFeed {
             if !candidates.isEmpty { candidates = [] }
             return
         }
+        let key = self.key
+        let itemManager = self.itemManager
+        let store = self.store
+        let model = self.model
         let next = withObservationTracking {
-            TasksStore.shared.mentionCandidates(of: conversation)
+            store.mentionCandidates(of: conversation, shown: model.assistantShown(for: key, itemManager: itemManager))
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self, self.generation == current else { return }
@@ -967,6 +998,8 @@ struct ComposerMentionMenu: View {
     var quote: (ContextRef) -> Void
     @State private var folders = MentionFolders()
     @State private var workspaces = MentionWorkspaces()
+    /// The chat's skills (#6171), read once while this list is open.
+    @State private var skills = SkillPicks()
     /// The chat's files as the list opened (the web's: the chat may grow meanwhile, the rows stay put).
     @State private var used: [String]?
     @State private var directions: [DirectionMention] = []
@@ -976,22 +1009,36 @@ struct ComposerMentionMenu: View {
     @State private var ranked: (query: String, page: TaskMentionPage)?
     @State private var projection = MentionProjection()
 
+    private struct TaskFeedTarget: Equatable {
+        var conversation: String?
+        var key: SessionKey?
+        var itemManager: String?
+    }
+
     private var cwd: String? { source.cwd.flatMap { $0.isEmpty ? nil : $0 } }
     private var roles: [String: ModelRole] { source.roles ? model.modelRoles.catalog?.roles ?? [:] : [:] }
-    private var taskConversation: String? { source.filter == nil ? source.tasks : nil }
+    private var taskFeedTarget: TaskFeedTarget {
+        TaskFeedTarget(conversation: source.filter == nil ? source.tasks : nil,
+                       key: source.except,
+                       itemManager: source.itemManager)
+    }
 
-    var body: some View {
+    /// The menu and the changes it follows to open and rebuild; `body` adds the rest. One chain this long does not
+    /// type-check in reasonable time (#40044), so it is two, with every modifier in the same order.
+    private var menu: some View {
         MentionMenu(rows: projection.rows, empty: projection.empty, offersWorkspaces: source.workspaces, offersRoles: source.roles,
                     rolesOnly: source.rolesOnly, moreTasks: projection.moreTasks, moreFiltered: projection.moreFiltered,
                     highlighted: keys?.shownHighlight,
                     dismiss: keys.map { k in { withAnimation(Theme.Motion.standard) { k.dismiss(token) } } },
                     pick: pick)
             .onChange(of: tasks.candidates) { _, _ in rebuild() }
-            .onChange(of: taskConversation) { _, conversation in tasks.follow(conversation) }
+            .onChange(of: taskFeedTarget) { _, target in
+                tasks.follow(target.conversation, key: target.key, itemManager: target.itemManager)
+            }
             .onChange(of: keys?.pendingPick) { _, _ in pickPending() }
             .onAppear {
                 if used == nil, source.filter != .sessions { used = source.files() }
-                tasks.follow(taskConversation)
+                tasks.follow(taskFeedTarget.conversation, key: taskFeedTarget.key, itemManager: taskFeedTarget.itemManager)
                 rebuild()
                 // This list's rows, even when they equal the default projection (an empty list): a list before it may
                 // have left its own count behind.
@@ -1010,8 +1057,13 @@ struct ComposerMentionMenu: View {
                 if used == nil, source.filter != .sessions { used = source.files() }
                 rebuild()
             }
+    }
+
+    var body: some View {
+        menu
             .onChange(of: folders.revision) { _, _ in rebuild() }
             .onChange(of: workspaces.rows) { _, _ in rebuild() }
+            .onChange(of: skills.revision) { _, _ in rebuild() }
             .onChange(of: roles) { _, _ in rebuild() }
             .onChange(of: model.mentionDirectionCatalog(for: source), initial: true) { _, catalog in
                 directions = catalog?.targets() ?? []
@@ -1032,6 +1084,10 @@ struct ComposerMentionMenu: View {
                 guard source.workspaces else { return }
                 await workspaces.load(api: model.api(source.machine.group), group: source.machine.group)
             }
+            .task(id: source.skills) {
+                guard let request = source.skills else { return }
+                await skills.load(request, api: model.api(request.group), cache: model.link(request.group)?.skillCatalogs)
+            }
             .task(id: source.roles ? AssistantSettingsRequestScope(model) : nil) {
                 guard source.roles else { return }
                 await model.modelRoles.load()
@@ -1050,7 +1106,9 @@ struct ComposerMentionMenu: View {
         let rows = MentionRows.rows(query: token.query, cwd: cwd, used: includeFiles ? used ?? [] : [], listing: listing,
                                     sessions: source.filter == .files ? [] : model.sessionsNow, except: source.except,
                                     workspaces: source.workspaces ? workspaces.rows : [], roles: roles,
-                                    directions: source.filter == nil ? directions : [], includeFiles: includeFiles,
+                                    directions: source.filter == nil ? directions : [],
+                                    skills: source.filter == nil && source.skills != nil && !browsing ? skills.ranked(token.query) : [],
+                                    includeFiles: includeFiles,
                                     preferHerdrTabName: { model.prefersHerdrTabName(for: $0) })
         // The conversation's tasks first, unless a slash browses a folder (that lists the folder alone). Ranked when the
         // word changes; in between their states update in place, so a row never moves under a finger.
@@ -1124,6 +1182,9 @@ struct ComposerMentionMenu: View {
             // The task's route chip over the composer (`ComposerTopSlot`, `RouteChip`) says where the message goes.
             guard let conversation = source.tasks else { return }
             withAnimation(Theme.Motion.state) { TasksStore.shared.routes[conversation] = id }
+            insert = ""
+        case .skill(let skill):
+            quote(.skill(skill))
             insert = ""
         }
         let r = token.replacing(in: text, with: insert)
@@ -1321,7 +1382,7 @@ struct MentionMenu: View {
             if let state = row.state {
                 TaskMark(state: state).scaledFrame(width: Theme.Size.iconS)
             } else {
-                ThemedIcon(symbol(row)).font(Theme.Font.secondary).foregroundStyle(.secondary).scaledFrame(width: Theme.Size.iconS)
+                ThemedIcon(symbol(row)).font(Theme.Font.secondary).foregroundStyle(tint(row) ?? Color.secondary).scaledFrame(width: Theme.Size.iconS)
             }
             Text(row.name).font(Theme.Font.secondaryStrong).foregroundStyle(.primary)
                 .truncationMode(row.isTask ? .tail : .middle)
@@ -1334,7 +1395,7 @@ struct MentionMenu: View {
                     .layoutPriority(2)
             } else {
                 Text(row.detail).font(Theme.Font.caption).foregroundStyle(.secondary)
-                    .truncationMode(row.isContext || row.isRole ? .tail : .head)
+                    .truncationMode(row.isContext || row.isRole || row.isSkill ? .tail : .head)
             }
             Spacer(minLength: Theme.Space.s)
             if row.isContext {
@@ -1359,9 +1420,16 @@ struct MentionMenu: View {
         case .role: Theme.Icon.mention
         case .session, .direction: Theme.Icon.agentChat
         case .workspace: Theme.Icon.folder
-        case .file(_, let folder): folder ? Theme.Icon.folder : Theme.Icon.document
+        case .file(_, let folder): folder ? Theme.Icon.folder : FileViewer.symbol(for: row.name)
         case .task: Theme.Icon.routeToTask
+        case .skill: Theme.Icon.skills
         }
+    }
+
+    /// A file's kind has its color here too (`FileGlyph`).
+    private func tint(_ row: MentionRow) -> Color? {
+        guard case .file(_, folder: false) = row.kind else { return nil }
+        return FileGlyph(row.name).tint
     }
 
     private var emptyRow: some View {

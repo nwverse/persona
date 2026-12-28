@@ -4,9 +4,10 @@
 // narrow ReadFunc port and the pure rules resolution; it never imports the hub root
 // package or its Store, so the engine stays reusable and testable without a database.
 //
-// The clock is caller-injectable through SetClock; production wires it to the
-// Pusher clock and tests use a controlled clock. Every synchronization point is a
-// channel or mutex, so the local -race tests need no fixed sleeps.
+// The clock is caller-injected at construction through NewWithClock;
+// production wires it to the Pusher clock and tests pass a controlled clock.
+// Every synchronization point is a channel or mutex, so the local -race tests
+// need no fixed sleeps.
 //
 //persona:layer application
 package app
@@ -51,34 +52,40 @@ type Cache struct {
 	loading  *load
 }
 
-// New builds a cache with the given TTL. A non-positive TTL falls back to the
-// caller's default (the hub root passes gradingConfigTTL).
+// New builds a cache with the given TTL and the wall clock. A non-positive TTL
+// falls back to the caller's default (the hub root passes gradingConfigTTL).
 func New(ttl time.Duration) *Cache {
+	return NewWithClock(ttl, time.Now)
+}
+
+// NewWithClock builds a cache with the given TTL and time source. Tests inject a
+// controlled clock at construction; a nil now falls back to the wall clock.
+func NewWithClock(ttl time.Duration, now func() time.Time) *Cache {
 	if ttl <= 0 {
 		ttl = 15 * time.Second
 	}
-	return &Cache{now: time.Now, ttl: ttl}
-}
-
-// SetClock overrides the time source. It is the deterministic-clock seam used by
-// tests; production keeps the default wall clock.
-func (c *Cache) SetClock(now func() time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if now != nil {
-		c.now = now
+	if now == nil {
+		now = time.Now
 	}
+	return &Cache{now: now, ttl: ttl}
 }
 
 // TTL reports the configured freshness interval.
 func (c *Cache) TTL() time.Duration { return c.ttl }
+
+func (c *Cache) nowTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
 
 // Load returns the current fresh snapshot, merging concurrent callers onto one
 // in-flight read.
 func (c *Cache) Load(ctx context.Context, read ReadFunc) (rules.Snapshot, error) {
 	for {
 		c.mu.Lock()
-		if c.snapshot != nil && c.now().Before(c.expires) {
+		if c.snapshot != nil && c.nowTime().Before(c.expires) {
 			snapshot := *c.snapshot
 			c.mu.Unlock()
 			return snapshot, nil
@@ -162,18 +169,14 @@ func (c *Cache) finishLoad(flight *load, ctx context.Context, snapshot rules.Sna
 		c.loading = nil
 	}
 	if active && c.gen == flight.gen {
-		nowFn := c.now
-		if nowFn == nil {
-			nowFn = time.Now
-		}
 		if err == nil {
 			snap := snapshot
 			c.snapshot = &snap
-			c.expires = nowFn().Add(c.ttl)
+			c.expires = c.nowTime().Add(c.ttl)
 			flight.snapshot = &snap
 		} else if ctx.Err() == nil {
 			if c.snapshot != nil {
-				c.expires = nowFn().Add(c.ttl)
+				c.expires = c.nowTime().Add(c.ttl)
 				snap := *c.snapshot
 				flight.snapshot = &snap
 			} else {

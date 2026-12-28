@@ -3,6 +3,7 @@ package askvalidation
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -33,41 +34,46 @@ func wantAll(t *testing.T, err error, wants ...string) {
 // owner call lacked why_owner, and only later did the decision-brief fields surface. One Parse must report the whole
 // independent set at once so a single retry passes.
 func TestParseAggregatesTheFourCollisionChain(t *testing.T) {
-	// 1. No scope, no why/owner: the mode combination is the only argument-level problem.
-	_, r := parseForTest(t, `{"questions":[{"question":"Proceed?","options":[{"label":"Yes"},{"label":"No"}]}]}`)
-	if r.Len() != 1 {
-		t.Fatalf("bare call findings = %d (%v), want 1", r.Len(), r.Err())
+	// 1. Bare execution question defaults cleanly to internal scope without failing.
+	a, r := parseForTest(t, `{"questions":[{"question":"Proceed?","options":[{"label":"Yes"},{"label":"No"}]}]}`)
+	if r.Len() != 0 || a.DecisionScope != "internal" {
+		t.Fatalf("bare call findings = %d (%v), scope=%q; want 0 and internal", r.Len(), r.Err(), a.DecisionScope)
 	}
-	wantAll(t, r.Err(), "say decision_scope=internal")
 
-	// 2. internal + why_owner conflict, plus an invalid scope value and a bad why_owner: all three coexist.
-	_, r = parseForTest(t, `{"decision_scope":"internal","why_owner":"priority","questions":[{"question":"Q?","options":[{"label":"A"}]}]}`)
-	wantAll(t, r.Err(),
-		"an owner reason or personal action cannot be labelled internal")
+	// 2. internal + non-redline why_owner normalizes cleanly to owner; internal + redline is still refused.
+	a, r = parseForTest(t, `{"decision_scope":"internal","why_owner":"priority","questions":[{"question":"Q?","options":[{"label":"A"}]}]}`)
+	if r.Len() != 0 || a.DecisionScope != "owner" {
+		t.Fatalf("non-redline internal+priority findings = %d (%v), scope=%q; want 0 and owner", r.Len(), r.Err(), a.DecisionScope)
+	}
+	_, r = parseForTest(t, `{"decision_scope":"internal","why_owner":"irreversible","questions":[{"question":"Q?","options":[{"label":"A"}]}]}`)
+	wantAll(t, r.Err(), "an owner reason or personal action cannot be labelled internal")
 
 	// 3. owner-style call with an unknown why_owner and a bad owner_action: both enumerated.
 	_, r = parseForTest(t, `{"decision_scope":"owner","why_owner":"nope","owner_action":"voodoo","questions":[{"question":"Q?"}]}`)
 	wantAll(t, r.Err(), "why_owner is one of", "owner_action must name")
 
-	// 4. The full collision combination: internal scope with an owner reason AND a grants_execute option, an oversized
+	// 4. The full collision combination: internal scope with a redline reason AND a grants_execute option, an oversized
 	// body and a duplicate question text — every independent item in one error.
 	big := strings.Repeat("é", 9000) // 18000 UTF-8 bytes > 16384
-	raw := `{"decision_scope":"internal","why_owner":"priority","questions":[` +
+	raw := `{"decision_scope":"internal","why_owner":"irreversible","questions":[` +
 		`{"question":"Same?","body":"` + big + `","options":[{"label":"Run","grants_execute":true}]},` +
 		`{"question":" Same? ","options":[{"label":"Run"}]}]}`
 	_, r = parseForTest(t, raw)
 	wantAll(t, r.Err(),
 		"cannot be labelled internal",
-		"grants_execute on an option requires an owner-facing question, not decision_scope=internal",
+		"grants_execute cannot be combined with spending, a personal/unlock action",
 		"at most 16384 UTF-8 bytes",
 		"题干完全一样")
 	if r.Len() != 4 {
 		t.Fatalf("expected 4 aggregated findings, got %d: %v", r.Len(), r.Err())
 	}
 
-	// 5. An invalid scope value is reported on its own alongside the mode-combination hint absence.
+	// 5. An invalid scope value is reported precisely without a redundant mode-combination demand.
 	_, r = parseForTest(t, `{"decision_scope":"sideways","questions":[{"question":"Q?"}]}`)
-	wantAll(t, r.Err(), "decision_scope must be internal or owner", "say decision_scope=internal")
+	wantAll(t, r.Err(), "decision_scope must be internal or owner")
+	if r.Len() != 1 {
+		t.Fatalf("invalid scope alone should be 1 finding, got %d: %v", r.Len(), r.Err())
+	}
 }
 
 func TestParseInternalOwnerConflictAndGrants(t *testing.T) {
@@ -92,6 +98,14 @@ func TestParseDeadlineAndDefaultConflictsAggregate(t *testing.T) {
 	_, r := parseForTest(t, `{"decision_scope":"owner","owner_action":"login","deadline":"2h","reversible":true,`+
 		`"questions":[{"question":"Q?","recommend":"a","options":[{"label":"a"},{"label":"b"}]}]}`)
 	wantAll(t, r.Err(), "cannot take a default")
+
+	// Nor does a recommended option that grants execution; one beside it that grants nothing may.
+	grant := `{"why_owner":"priority","deadline":"2h","reversible":true,"prior_decision":"none","new_context":"new","questions":[{"question":"Q?","recommend":"%s","options":[{"label":"Run","grants_execute":true},{"label":"Read"}]}]}`
+	_, r = parseForTest(t, fmt.Sprintf(grant, "Run"))
+	wantAll(t, r.Err(), "never taken by default: reversible must be false")
+	if _, r = parseForTest(t, fmt.Sprintf(grant, "Read")); r.Err() != nil {
+		t.Fatalf("a default that grants nothing was refused: %v", r.Err())
+	}
 
 	// A legal deadline without reversibility is refused (ReadDeadline stops at the missing flag).
 	_, r = parseForTest(t, `{"decision_scope":"internal","deadline":"2h","questions":[{"question":"Q?"}]}`)
@@ -139,17 +153,20 @@ func TestSingleFindingStaysVerbatim(t *testing.T) {
 	wantAll(t, err, "why_owner is one of")
 }
 
-func TestInvalidScopeAlsoNamesModeCombination(t *testing.T) {
-	// An invalid scope and the missing mode spec are both true defects: the aggregate carries both.
+func TestInvalidScopeReportsExactError(t *testing.T) {
+	// An invalid scope is reported cleanly as a single finding.
 	_, r := parseForTest(t, `{"decision_scope":"bogus","questions":[{"question":"Q?"}]}`)
 	err := r.Err()
-	wantAll(t, err, "decision_scope must be internal or owner", "say decision_scope=internal")
+	wantAll(t, err, "decision_scope must be internal or owner")
+	if r.Len() != 1 {
+		t.Fatalf("findings = %d, want 1: %v", r.Len(), err)
+	}
 }
 
 func TestCombineMergesParserAndBrief(t *testing.T) {
-	// Simulate the live chain: parser sees the internal/why_owner conflict; the brief gate (owner-decision fields)
-	// also has findings. Combine must return both stages in one error with the mode hint.
-	_, _, _, report := Parse(json.RawMessage(`{"decision_scope":"internal","why_owner":"priority","questions":[{"question":"Q?","options":[{"label":"A"}]}]}`), time.Now())
+	// Simulate the live chain: parser sees the internal/redline conflict; the brief gate also has findings.
+	// Combine must return both stages in one error with the mode hint.
+	_, _, _, report := Parse(json.RawMessage(`{"decision_scope":"internal","why_owner":"irreversible","questions":[{"question":"Q?","options":[{"label":"A"}]}]}`), time.Now())
 	briefLeaf := errors.New("owner decision is missing required context: prior_decision; new_context; questions[0].recommend")
 	err := Combine(report, []error{briefLeaf})
 	wantAll(t, err,
@@ -173,8 +190,8 @@ func TestCombineBriefAlwaysHintsButKeepsLeaves(t *testing.T) {
 }
 
 func TestAggregateUnwrapPreservesLeaves(t *testing.T) {
-	// Two independent defects (internal/owner conflict + an unsafe grants_execute) make an aggregate.
-	_, r := parseForTest(t, `{"decision_scope":"internal","why_owner":"priority","questions":[{"question":"Q?","options":[{"label":"Run","grants_execute":true}]}]}`)
+	// Two independent defects (internal/redline conflict + an unsafe grants_execute) make an aggregate.
+	_, r := parseForTest(t, `{"decision_scope":"internal","why_owner":"irreversible","questions":[{"question":"Q?","options":[{"label":"Run","grants_execute":true}]}]}`)
 	if r.Len() != 2 {
 		t.Fatalf("findings = %d, want 2: %v", r.Len(), r.Err())
 	}
@@ -185,5 +202,54 @@ func TestAggregateUnwrapPreservesLeaves(t *testing.T) {
 	}
 	if len(agg.Unwrap()) != r.Len() {
 		t.Fatalf("unwrap leaves %d != findings %d", len(agg.Unwrap()), r.Len())
+	}
+}
+
+func TestParseAskUserQuestionBody(t *testing.T) {
+	for _, tc := range []struct {
+		name, bodyJSON, format, wantBody, wantFormat, wantError string
+	}{
+		{name: "omitted"},
+		{name: "plain", bodyJSON: `"A draft\nSecond line."`, format: " plain ", wantBody: "A draft\nSecond line."},
+		{name: "markdown", bodyJSON: `"**A draft**"`, format: " markdown\t", wantBody: "**A draft**", wantFormat: "markdown"},
+		{name: "other format", bodyJSON: `"<b>A draft</b>"`, format: "html", wantBody: "<b>A draft</b>"},
+		{name: "literal escape", bodyJSON: `"Example: \\u0000"`, wantBody: `Example: \u0000`},
+		{name: "paired surrogate", bodyJSON: `"\ud83d\ude80"`, wantBody: "\U0001f680"},
+		{name: "replacement character", bodyJSON: `"\ufffd"`, wantBody: "\ufffd"},
+		{name: "invalid UTF-8", bodyJSON: "\"\xff\"", wantError: "UTF-8"},
+		{name: "NUL", bodyJSON: `"A\u0000draft"`, wantError: "NUL"},
+		{name: "unpaired high surrogate", bodyJSON: `"\ud83dA"`, wantError: "paired UTF-16"},
+		{name: "unpaired low surrogate", bodyJSON: `"\ude80"`, wantError: "paired UTF-16"},
+		{name: "wrong type", bodyJSON: `42`, wantError: "body"},
+		{name: "byte limit", bodyJSON: "\"" + strings.Repeat("\u00e9", 8192) + "\"", wantBody: strings.Repeat("\u00e9", 8192)},
+		{name: "above byte limit", bodyJSON: "\"" + strings.Repeat("\u00e9", 8192) + "x\"", wantError: "16384 UTF-8 bytes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := ""
+			if tc.bodyJSON != "" {
+				body = `,"body":` + tc.bodyJSON
+			}
+			format, err := json.Marshal(tc.format)
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := json.RawMessage(`{"why_owner":"priority","questions":[{"question":"Review the draft?"` + body +
+				`,"body_format":` + string(format) + `}]}`)
+			got, _, _, report := Parse(args, time.Now())
+			err = report.Err()
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("parse error = %v, want %q", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := got.Questions[0]
+			if q.Question != "Review the draft?" || q.Body != tc.wantBody || q.BodyFormat != tc.wantFormat {
+				t.Fatalf("question = %q, body length = %d, format = %q", q.Question, len(q.Body), q.BodyFormat)
+			}
+		})
 	}
 }

@@ -224,8 +224,11 @@ function splitTableCells(line: string): string[] {
       let end = index + 1;
       while (end < value.length && value[end] === '`') end++;
       const count = end - index;
-      if (codeTicks === 0) codeTicks = count;
-      else if (codeTicks === count) codeTicks = 0;
+      if (codeTicks === 0) {
+        if (findCodeEnd(value, index, count) >= 0) codeTicks = count;
+      } else if (codeTicks === count) {
+        codeTicks = 0;
+      }
       cell += value.slice(index, end);
       index = end;
       continue;
@@ -492,9 +495,13 @@ function appendEntityQuery(base: string, manager?: string, itemId?: string): str
   return base + (base.includes('?') ? '&' : '?') + params.join('&');
 }
 
+function isSafeEntitySegment(segment: string): boolean {
+  return segment.length > 0 && segment !== '.' && segment !== '..' && !segment.includes('/') && !segment.includes('\\');
+}
+
 export function stripPersonaUriQuery(address: string): string {
   const clean = (address || '').trim();
-  if (!clean.startsWith('persona://')) return clean;
+  if (!clean.toLowerCase().startsWith('persona://')) return clean;
   const hashIdx = clean.indexOf('#');
   const withoutHash = hashIdx >= 0 ? clean.slice(0, hashIdx) : clean;
   const qIdx = withoutHash.indexOf('?');
@@ -511,13 +518,14 @@ export function parseMarkdownEntityRoute(destination: string): MarkdownEntityRou
   const manager = queryParamValue(query, 'manager') || undefined;
   const itemId = queryParamValue(query, 'at') || undefined;
 
-  if (pathOnly.startsWith('persona://')) {
+  if (pathOnly.toLowerCase().startsWith('persona://')) {
     const rest = pathOnly.slice('persona://'.length);
     const slash = rest.indexOf('/');
     if (slash <= 0) return undefined;
     const host = rest.slice(0, slash).toLowerCase();
     const tail = rest.slice(slash + 1);
     const parts = tail.split('/').filter((p: string) => p.length > 0).map(safeDecodeSegment);
+    if (parts.some((p: string) => !isSafeEntitySegment(p))) return undefined;
     if (host === 'task' && parts.length === 1) {
       return {
         kind: 'task',
@@ -544,7 +552,7 @@ export function parseMarkdownEntityRoute(destination: string): MarkdownEntityRou
         id: parts.slice(1).join('/'),
         manager,
         itemId,
-        openAddress: appendEntityQuery(pathOnly, manager, itemId)
+        openAddress: appendEntityQuery('persona://kb/' + parts.map((p: string) => encodeURIComponent(p)).join('/'), manager, itemId)
       };
     }
     return undefined;
@@ -552,13 +560,14 @@ export function parseMarkdownEntityRoute(destination: string): MarkdownEntityRou
 
   if (!pathOnly.startsWith('/') || pathOnly.startsWith('//')) return undefined;
   const parts = pathOnly.slice(1).split('/').filter((p: string) => p.length > 0).map(safeDecodeSegment);
+  if (parts.some((p: string) => !isSafeEntitySegment(p))) return undefined;
   if (parts.length === 2 && parts[0] === 'todos') {
     const id = parts[1];
     return { kind: 'task', id, manager, itemId, openAddress: appendEntityQuery('persona://task/' + encodeURIComponent(id), manager, itemId) };
   }
   if (parts.length === 1 && parts[0] === 'todos') {
     const todoId = queryParamValue(query, 'id');
-    if (todoId) {
+    if (todoId && isSafeEntitySegment(todoId)) {
       return { kind: 'task', id: todoId, manager, itemId, openAddress: appendEntityQuery('persona://task/' + encodeURIComponent(todoId), manager, itemId) };
     }
   }
@@ -620,6 +629,75 @@ export function resolveCachedTodoTitle(
   return { text: cleanLabel || route.id, hoverId: '', matched: false };
 }
 
+function stripMarkdownQuotePrefix(line: string): { readonly body: string; readonly depth: number } {
+  let rest = line;
+  let depth = 0;
+  while (true) {
+    const match = quotePrefix(rest);
+    if (!match) break;
+    rest = rest.slice(match[0].length);
+    depth++;
+  }
+  return { body: rest, depth };
+}
+
+function rewriteTodoLinksOutsideCode(
+  line: string,
+  todos: readonly TodoTitleEntry[],
+  defaultManager: string
+): string {
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] === '\\' && i + 1 < line.length) {
+      out += line.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (line[i] === '`') {
+      const run = delimiterRun(line, i, '`');
+      const close = findCodeEnd(line, i, run);
+      const end = close >= 0 ? close + run : i + run;
+      out += line.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (line[i] === '!' && i + 1 < line.length && line[i + 1] === '[') {
+      const candidate = linkCandidate(line, i + 1);
+      if (candidate) {
+        out += line.slice(i, candidate.end);
+        i = candidate.end;
+        continue;
+      }
+    }
+    if (line[i] === '[') {
+      const candidate = linkCandidate(line, i);
+      if (candidate) {
+        const rawLabel = candidate.label;
+        const trimmedLabel = rawLabel.trim();
+        if (!(rawLabel.startsWith('`') && rawLabel.endsWith('`'))) {
+          const resolved = resolveCachedTodoTitle(rawLabel, candidate.url, todos, defaultManager);
+          if (resolved.matched && resolved.text !== trimmedLabel) {
+            const safeTitle = resolved.text.replace(/[\[\]]/g, '').replace(/[\r\n]+/g, ' ').trim();
+            if (safeTitle && safeTitle !== trimmedLabel) {
+              const destTail = candidate.source.slice(rawLabel.length + 2);
+              out += '[' + safeTitle + ']' + destTail;
+              i = candidate.end;
+              continue;
+            }
+          }
+        }
+        out += candidate.source;
+        i = candidate.end;
+        continue;
+      }
+    }
+    out += line[i];
+    i++;
+  }
+  return out;
+}
+
 /**
  * Replaces bare cached to-do labels (`[todo_abc](/todos/todo_abc)` / `[todo_abc](persona://task/todo_abc)`)
  * outside fenced code blocks with cached task titles while leaving code labels and authored titles untouched (`#25896`).
@@ -633,24 +711,35 @@ export function resolveReplyMarkdownLinks(
     return source;
   }
   const lines = source.split('\n');
-  let inFence = false;
+  let activeFence: FenceMarker | undefined = undefined;
+  let activeFenceQuoteDepth = 0;
   let changed = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (/^\s*(?:```|~~~)/.test(line)) {
-      inFence = !inFence;
+    const quoted = stripMarkdownQuotePrefix(line);
+    if (activeFence) {
+      if (quoted.depth < activeFenceQuoteDepth) {
+        activeFence = undefined;
+        activeFenceQuoteDepth = 0;
+      } else {
+        if (quoted.depth === activeFenceQuoteDepth && isFenceClose(quoted.body, activeFence)) {
+          activeFence = undefined;
+          activeFenceQuoteDepth = 0;
+        }
+        continue;
+      }
+    }
+    const opened = fenceMarker(quoted.body);
+    if (opened) {
+      activeFence = opened;
+      activeFenceQuoteDepth = quoted.depth;
       continue;
     }
-    if (inFence) continue;
-    const nextLine = line.replace(/(!?)\[([^\]]+)\]\(([^)\s]+)\)/g, (full: string, bang: string, rawLabel: string, rawUrl: string): string => {
-      if (bang || (rawLabel.startsWith('`') && rawLabel.endsWith('`'))) return full;
-      const resolved = resolveCachedTodoTitle(rawLabel, rawUrl, todos, defaultManager);
-      if (!resolved.matched || resolved.text === rawLabel.trim()) return full;
+    const nextLine = rewriteTodoLinksOutsideCode(line, todos, defaultManager);
+    if (nextLine !== line) {
+      lines[i] = nextLine;
       changed = true;
-      const safeTitle = resolved.text.replace(/[\[\]]/g, '');
-      return '[' + safeTitle + '](' + rawUrl + ')';
-    });
-    if (nextLine !== line) lines[i] = nextLine;
+    }
   }
   return changed ? lines.join('\n') : source;
 }
@@ -738,7 +827,8 @@ function findBracketEnd(value: string, start: number): number {
     if (value[index] === '`') {
       const run = delimiterRun(value, index, '`');
       const close = findCodeEnd(value, index, run);
-      if (close >= 0) { index = close + run - 1; continue; }
+      index = close >= 0 ? close + run - 1 : index + run - 1;
+      continue;
     }
     if (value[index] === '[') depth++;
     else if (value[index] === ']') {
@@ -749,30 +839,68 @@ function findBracketEnd(value: string, start: number): number {
   return -1;
 }
 
+function scanLinkTitleClose(value: string, start: number): number {
+  let pos = start;
+  while (pos < value.length && (value[pos] === ' ' || value[pos] === '\t')) pos++;
+  if (pos < value.length && value[pos] === ')') return pos;
+  if (pos === start || pos >= value.length) return -1;
+  const quote = value[pos];
+  if (quote !== '"' && quote !== '\'') return -1;
+  pos++;
+  while (pos < value.length) {
+    if (value[pos] === '\\' && pos + 1 < value.length) { pos += 2; continue; }
+    if (value[pos] === '\n') return -1;
+    if (value[pos] === quote) {
+      pos++;
+      while (pos < value.length && (value[pos] === ' ' || value[pos] === '\t')) pos++;
+      return pos < value.length && value[pos] === ')' ? pos : -1;
+    }
+    pos++;
+  }
+  return -1;
+}
+
 function linkCandidate(value: string, start: number): LinkCandidate | undefined {
   const closeLabel = findBracketEnd(value, start);
   if (closeLabel < 0 || value[closeLabel + 1] !== '(') return undefined;
-  const urlStart = closeLabel + 2;
+  let urlStart = closeLabel + 2;
+  while (urlStart < value.length && (value[urlStart] === ' ' || value[urlStart] === '\t')) urlStart++;
   let close = -1;
+  let url = '';
   if (value[urlStart] === '<') {
-    const angleEnd = value.indexOf('>', urlStart + 1);
-    if (angleEnd < 0 || value[angleEnd + 1] !== ')') return undefined;
-    close = angleEnd + 1;
+    let angleEnd = -1;
+    for (let index = urlStart + 1; index < value.length; index++) {
+      if (value[index] === '\\' && index + 1 < value.length) { index++; continue; }
+      if (value[index] === '\n' || value[index] === '<') break;
+      if (value[index] === '>') { angleEnd = index; break; }
+    }
+    if (angleEnd < 0) return undefined;
+    close = scanLinkTitleClose(value, angleEnd + 1);
+    if (close < 0) return undefined;
+    url = value.slice(urlStart + 1, angleEnd);
   } else {
     let depth = 0;
+    let urlEnd = -1;
     for (let index = urlStart; index < value.length; index++) {
       if (value[index] === '\\') { index++; continue; }
+      if (depth === 0 && (value[index] === ' ' || value[index] === '\t')) {
+        const titledClose = scanLinkTitleClose(value, index);
+        if (titledClose >= 0) {
+          urlEnd = index;
+          close = titledClose;
+          break;
+        }
+      }
       if (value[index] === '(') depth++;
       else if (value[index] === ')') {
-        if (depth === 0) { close = index; break; }
+        if (depth === 0) { urlEnd = index; close = index; break; }
         depth--;
       }
     }
-    if (close < 0) return undefined;
+    if (close < 0 || urlEnd < 0) return undefined;
+    url = value.slice(urlStart, urlEnd);
   }
   const source = value.slice(start, close + 1);
-  let url = value.slice(urlStart, close);
-  if (url.startsWith('<') && url.endsWith('>')) url = url.slice(1, -1);
   const candidate = new LinkCandidate();
   candidate.end = close + 1;
   candidate.source = source;
@@ -819,7 +947,8 @@ function emphasisClose(value: string, start: number, delimiter: string): number 
     if (value[index] === '`') {
       const run = delimiterRun(value, index, '`');
       const close = findCodeEnd(value, index, run);
-      if (close >= 0) { index = close + run; continue; }
+      index = close >= 0 ? close + run : index + run;
+      continue;
     }
     const delimiterLength = delimiterRun(value, index, delimiter[0]);
     if (delimiterLength > 0) {
@@ -827,6 +956,7 @@ function emphasisClose(value: string, start: number, delimiter: string): number 
       if (delimiterLength !== delimiter.length) { index += delimiterLength; continue; }
       const before = value[index - 1] || '';
       const after = value[index + delimiter.length] || '';
+      if (delimiter[0] === '_' && isWordCharacter(after)) { index += delimiterLength; continue; }
       if (before.trim().length > 0 && (delimiter.length > 1 || after !== delimiter[0])) return index;
       index += delimiterLength;
       continue;
@@ -841,10 +971,15 @@ function isWordCharacter(value: string): boolean {
 }
 
 function trimBareUrl(value: string): string {
-  let result = value.replace(/[.,;:!?，。！？；：、"']+$/, '');
+  let result = value;
   let changed = true;
   while (changed) {
     changed = false;
+    const stripped = result.replace(/[.,;:!?，。！？；：、"']+$/, '');
+    if (stripped !== result) {
+      result = stripped;
+      changed = true;
+    }
     if (result.endsWith(')') && (result.match(/\)/g) || []).length > (result.match(/\(/g) || []).length) {
       result = result.slice(0, -1); changed = true;
     }
@@ -1041,6 +1176,9 @@ export function parseInlineMarkdown(value: string): MarkdownInline[] {
         index = end;
         continue;
       }
+      plain += value.slice(index, index + run);
+      index += run;
+      continue;
     }
     const imagePrefix = value[index] === '!' && value[index + 1] === '[';
     const linkStart = imagePrefix ? index + 1 : index;
@@ -1095,7 +1233,7 @@ export function parseInlineMarkdown(value: string): MarkdownInline[] {
     if (delimiter && !escapedAt(value, index)) {
       const next = value[index + delimiter.length] || '';
       const before = value[index - 1] || '';
-      const underscoreInWord = delimiter === '_' && isWordCharacter(before) && isWordCharacter(next);
+      const underscoreInWord = (delimiter === '_' || delimiter === '__') && isWordCharacter(before) && isWordCharacter(next);
       const close = next.trim().length > 0 && !underscoreInWord ? emphasisClose(value, index, delimiter) : -1;
       if (close > index + delimiter.length) {
         flush();
@@ -1246,7 +1384,8 @@ class MarkdownParser {
     }
     block.rows.push(header);
     this.index += 2;
-    while (this.index < this.lines.length && this.lines[this.index].trim() && hasTableSeparator(this.lines[this.index])) {
+    while (this.index < this.lines.length && this.lines[this.index].trim() &&
+      !this.isNonTableBlockStart(this.lines[this.index]) && hasTableSeparator(this.lines[this.index])) {
       const cells = splitTableCells(this.lines[this.index]);
       const row = new MarkdownTableRow();
       for (let i = 0; i < headerCells.length; i++) {
@@ -1274,9 +1413,13 @@ class MarkdownParser {
     return block;
   }
 
+  private isNonTableBlockStart(line: string): boolean {
+    return !!fenceMarker(line) || !!headingMatch(line) || isRule(line) || !!quotePrefix(line) || !!listMarker(line);
+  }
+
   private isBlockStart(index: number): boolean {
     const line = this.lines[index];
-    return !!fenceMarker(line) || !!headingMatch(line) || isRule(line) || !!quotePrefix(line) || !!listMarker(line) ||
+    return this.isNonTableBlockStart(line) ||
       (index + 1 < this.lines.length && hasTableSeparator(line) && !!tableAlignments(this.lines[index + 1], splitTableCells(line).length));
   }
 }

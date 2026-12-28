@@ -16,8 +16,6 @@ import (
 const (
 	// loopbackNoProxy keeps companion <-> agy acp loopback RPC/HTTP and local gate proxies off any system proxy.
 	loopbackNoProxy = netdiag.LoopbackNoProxy
-	shellProxyBegin = netdiag.ShellProxyBegin
-	shellProxyEnd   = netdiag.ShellProxyEnd
 	// shellProxyMaxOutput bounds stdout retained from the login-shell probe so noisy rc loops cannot balloon memory.
 	shellProxyMaxOutput = netdiag.ShellProxyMaxOutput
 	// shellProxyScript emits only the eight standard proxy variables exported in the user's login shell, NUL-delimited
@@ -100,7 +98,6 @@ func readShellProxy(ctx context.Context) shellProxy {
 	if cmd == nil {
 		return shellProxy{}
 	}
-	killGroupOnCancel(cmd)
 	if home := userHome(); home != "" {
 		if st, err := os.Stat(home); err == nil && st.IsDir() {
 			cmd.Dir = home
@@ -113,7 +110,7 @@ func readShellProxy(ctx context.Context) shellProxy {
 	cmd.Env = env
 	stdout := netdiag.NewShellProxyTailBuffer(shellProxyMaxOutput)
 	cmd.Stdout = stdout
-	_ = cmd.Run()
+	_ = oneShot(cmd).Run()
 	if ctx.Err() != nil {
 		return shellProxy{}
 	}
@@ -137,10 +134,6 @@ func setEnvVar(env []string, key, value string) []string { return netdiag.SetEnv
 func parseScutilProxy(out string) systemProxy { return netdiag.ParseScutilProxy(out) }
 
 func parseShellProxyOutput(out string) shellProxy { return netdiag.ParseShellProxyOutput(out) }
-
-func formatProxyURL(scheme, rawHost, rawPort string) string {
-	return netdiag.FormatProxyURL(scheme, rawHost, rawPort)
-}
 
 func validateShellProxyURL(raw string) string { return netdiag.ValidateShellProxyURL(raw) }
 

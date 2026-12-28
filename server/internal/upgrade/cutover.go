@@ -2,10 +2,15 @@ package upgrade
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"time"
@@ -60,6 +65,11 @@ func (p *CutoverPlan) Select(ctx context.Context, active *db.DB, ledger db.Migra
 	}
 	if err := validatePredecessor(track, from); err != nil {
 		return err
+	}
+	if track == db.ManagerMigrationTrack() {
+		if err := ledger.RequireKnownManagerLayout(db.MigrationSteps(track)); err != nil {
+			return err
+		}
 	}
 	live := ledger.Generation(track)
 	if live > from {
@@ -146,6 +156,17 @@ const CutoverStartupReserve = 30 * time.Second
 
 const minimumCommitBudget = 30 * time.Second
 
+// commitBudget is the time the selected steps need after the boundary. They run one after another under one deadline.
+func commitBudget(databases ...cutoverDatabase) time.Duration {
+	var total time.Duration
+	for _, database := range databases {
+		for _, unit := range database.steps {
+			total += unit.migration.MinCommitBudget
+		}
+	}
+	return max(total, minimumCommitBudget)
+}
+
 // ExecuteCutover backs up the stopped databases and crosses the durable commit boundary once. All validation and
 // backup failures before MarkMayCommit leave rollback available. A transaction error after that marker preserves
 // the fence and recovery material. The caller supplies the candidate's compiled policy, every active track it will
@@ -170,7 +191,7 @@ func (s InstallState) ExecuteCutover(ctx context.Context, id AttemptID, registry
 	if status.AttemptID() != id || status.Phase() != Quiesced() || status.Intent().Cutover().Empty() {
 		return ErrInstallTransition
 	}
-	if err := checkCommitBudget(ctx); err != nil {
+	if err := checkCommitBudget(ctx, minimumCommitBudget); err != nil {
 		return err
 	}
 	// Use the candidate's release declaration, never a destination inferred
@@ -188,6 +209,7 @@ func (s InstallState) ExecuteCutover(ctx context.Context, id AttemptID, registry
 		return ErrInstallTransition
 	}
 	var databases []backup.ControlledDatabase
+	var selected []cutoverDatabase
 	for _, change := range plan.changes {
 		i := slices.IndexFunc(targets, func(target backup.Target) bool { return target.Part == change.Part })
 		if i < 0 {
@@ -199,7 +221,12 @@ func (s InstallState) ExecuteCutover(ctx context.Context, id AttemptID, registry
 			return err
 		}
 		active.database.Close()
+		selected = append(selected, active)
 		databases = append(databases, backup.NewControlledDatabase(target, change.Identity, change.From, change.target()))
+	}
+	// The backup only spends more of the deadline, so stop now if the steps no longer fit in it.
+	if err := checkCommitBudget(ctx, commitBudget(selected...)); err != nil {
+		return err
 	}
 	destination, _, previous := status.Intent().RecoveryMaterial()
 	var sources []string
@@ -225,6 +252,10 @@ func (s InstallState) ExecuteCutover(ctx context.Context, id AttemptID, registry
 	if err := backup.RotateControlledBackups(s.BackupRoot(), destination); err != nil {
 		logf("rotate controlled upgrade backups: %v", err)
 	}
+	// Build the paired recovery checklist from the verified backup and the candidate artifacts before crossing the
+	// commit fence. It is persisted atomically with may_commit so a crash at the boundary still leaves complete
+	// evidence for offline reconciliation instead of an opaque blind rollback.
+	manifest := s.newRecoveryManifest(status, plan, destination, archive.ToVersion(), programs, previous)
 	// Reopen only after Save has verified stopped writers. Discard all
 	// pre-backup snapshots and check unchanged tracks for direct startup too.
 	migrations := make(map[string]cutoverDatabase, len(plan.changes))
@@ -242,7 +273,7 @@ func (s InstallState) ExecuteCutover(ctx context.Context, id AttemptID, registry
 	if len(migrations) != len(plan.changes) {
 		return ErrInstallTransition
 	}
-	if err := s.markCutoverMayCommit(ctx, status); err != nil {
+	if err := s.markCutoverMayCommit(ctx, status, manifest, commitBudget(slices.Collect(maps.Values(migrations))...)); err != nil {
 		return err
 	}
 	if mayCommit != nil {
@@ -269,11 +300,68 @@ func (s InstallState) ExecuteCutover(ctx context.Context, id AttemptID, registry
 		}
 	}
 	if err := s.RecordCommitted(id); err != nil {
-		return errors.Join(err, s.RecordCommitUnknown(id))
+		// The database commit may already be durable even though the receipt write failed. Keep the fence and persist
+		// the paired manifest at commit_unknown; never infer a blind automatic rollback from an unproved outcome.
+		unknownErr := s.recordCommitOutcomeUnknown(id, "commit_receipt_unconfirmed")
+		return errors.Join(fmt.Errorf("controlled migration commit could not be confirmed: %w", err), unknownErr)
 	}
 	return nil
 }
 
+// newRecoveryManifest assembles the complete paired recovery checklist for one cutover attempt. Candidate artifact
+// digests are best-effort: an unreadable target is recorded with an empty digest rather than blocking the fence, and
+// the backup manifest remains the authoritative checksum inventory.
+func (s InstallState) newRecoveryManifest(status InstallStatus, plan CutoverPlan, destination, label string,
+	programs []update.Swapped, previous []string) *recoveryManifest {
+	artifacts := make([]recoveryArtifact, 0, len(programs))
+	for _, program := range programs {
+		artifacts = append(artifacts, recoveryArtifact{Target: program.Target, SHA256: sha256File(program.Target)})
+	}
+	backupManifest := filepath.Join(destination, backup.ManifestFileName)
+	return &recoveryManifest{
+		CandidateID:      status.CandidateID().String(),
+		CandidateLabel:   label,
+		CandidateBuild:   status.record.Build,
+		Artifacts:        artifacts,
+		Stage:            mayCommit,
+		Generations:      recoveryGenerations(plan.changes),
+		BackupPath:       destination,
+		BackupManifest:   backupManifest,
+		PreviousPrograms: slices.Clone(previous),
+		ReconcilePaths:   []string{s.path(attemptFile), backupManifest},
+		RecordedAt:       time.Now().UTC(),
+	}
+}
+
+func recoveryGenerations(changes []databaseChange) []recoveryGeneration {
+	out := make([]recoveryGeneration, 0, len(changes))
+	for _, change := range changes {
+		out = append(out, recoveryGeneration{
+			Part:     change.Part,
+			Identity: change.Identity,
+			From:     change.From,
+			To:       change.target(),
+		})
+	}
+	return out
+}
+
+// sha256File returns the lowercase hex SHA-256 of a regular file, or "" when it cannot be read or hashed.
+func sha256File(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// open resolves the steps again from the live ledger and runs their prechecks. ExecuteCutover calls it before the
+// backup and before the commit boundary, so neither a stale plan nor data a step cannot convert crosses it.
 func (c databaseChange) open(ctx context.Context, target backup.Target, registry Registry, release HubPolicy,
 	compatibility func(db.MigrationTrack) db.CompatibilityPolicy) (cutoverDatabase, error) {
 	var track db.MigrationTrack
@@ -297,6 +385,12 @@ func (c databaseChange) open(ctx context.Context, target backup.Target, registry
 		d.Close()
 		return cutoverDatabase{}, err
 	}
+	for _, unit := range steps {
+		if err := db.PrecheckControlledMigration(ctx, d, unit.migration); err != nil {
+			d.Close()
+			return cutoverDatabase{}, err
+		}
+	}
 	return cutoverDatabase{database: d, policy: policy, steps: steps}, nil
 }
 
@@ -313,7 +407,10 @@ func (c databaseChange) resolve(ctx context.Context, d *db.DB, registry Registry
 		return nil, nil
 	}
 	live := ledger.Generation(policy.Track)
-	to := live + int64(len(steps))
+	to := live
+	if len(steps) != 0 {
+		to = steps[len(steps)-1].migration.TargetGeneration()
+	}
 	if len(steps) == 0 || c.Part != policy.Track.String() || c.From != live || c.target() != to {
 		return nil, fmt.Errorf("%w: %s candidate needs %d to %d, journal selects %d to %d", ErrInstallTransition, policy.Track, live, to, c.From, c.To)
 	}
@@ -327,12 +424,12 @@ func (c databaseChange) resolve(ctx context.Context, d *db.DB, registry Registry
 	return steps, nil
 }
 
-func checkCommitBudget(ctx context.Context) error {
+func checkCommitBudget(ctx context.Context, needed time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) < minimumCommitBudget {
-		return fmt.Errorf("controlled migration needs at least %s to commit: %w", minimumCommitBudget, context.DeadlineExceeded)
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) < needed {
+		return fmt.Errorf("controlled migration needs at least %s to commit: %w", needed, context.DeadlineExceeded)
 	}
 	return nil
 }

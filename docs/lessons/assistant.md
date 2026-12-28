@@ -1,5 +1,29 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- How one task runs belongs on that task, not in the conversation (#44328). The Codex terminal notice came back
+  twice because each fix exempted the reported permission mode and deduplicated per to-do, while every new review is a
+  new to-do. When a line repeats per task, move it to the task's card and stop writing the row. Check that its text is
+  true for each permission mode: a `plan` Codex start never asks for approval, while a read-only task
+  in "Instructions only" mode still can.
+
+- A cache keyed by a published snapshot's identity keeps every snapshot it still holds alive (#39834). The
+  archive publishes a new `*map` on every write, so a cache of eight entries held eight record maps and eight
+  projections of every machine's rows. Keep only the current snapshot and key entries by what callers share:
+  machines taking turns on one snapshot had kept replacing each other's single cached tail.
+  Measure retained heap across several generations with a fresh identity each time; one reused `&variable`
+  hides the leak.
+
+- Check quota against the model the relay will actually run (#38746). A refusal before the node write
+  must preserve the reset time in both the relay queue and the pending signals that need revalidation.
+  Match family limits against the launcher's cached aliases in both the last turn and shared health.
+  A managed model ID can omit its tier name (#39409).
+  Test a busy process too. It can otherwise accept the message using its previous model.
+
+- Test the Codex policy before the approval callback as well as the callback itself (#38497).
+  With a read-only sandbox and approvals disabled, Codex can reject an unannotated tool before the
+  node sees it. Exercise a real app-server with a local fixture and check both a permitted report and
+  an unrelated call. A grant on a dispatcher would cover every tool it can invoke.
+
 - An empty Codex start can have a thread ID before it has a rollout. Recording the owner after
   `assistant.send` returns can add `extension_discover` to the catalog. Check resumability before
   replacing that live process for a catalog change. Keep its original digest so an idle send after
@@ -234,7 +258,7 @@
 
 - A lookup that runs before a card is registered reads only what it needs, from memory (#22157). The generic-title resolver of #22103 checked a session's space policy through `s.session`, a full `session.get`; on a followed machine that also decorates the row with its unified state (deletion and archive ledgers, subagents, quiet marks under `tasks.quiet.mu`), so every card with a generic title waited on a publishing snapshot and the database, and the same #11572 fixture hung again even on a session-list hit. Policy checks read `fleetSessionRow` (the row, assistant flag and space `session.get` starts from) and ask the hub's device list only with the fleet off. The fixture's gate is the regression: fix the lookup, never the gate.
 
-- Moving temporary model outages to a durable manager retry must not swallow the node's other bounded recovery paths (#10444). Keep unavailable-model chains, recent transient 404s, safeguards refusals, gateway-quota recovery and tool-search resends on their existing contracts; only the outage classes owned by the new scheduler change. Tests of node-internal recovery can use a recoverable missing-model failure, while scheduled failure-fallback tests need a permanent error such as 401. Run the combined recovery tests after merging newer origin-attestation and delivery changes. Exercise the real hub interrupt and owner-message paths too: a direct `UserStopped` test misses a hub that notifies only Assistant, and `/exit` or `/quit` starts no turn that could cancel the wake.
+- Moving temporary model outages to a durable manager retry must not swallow the node's other bounded recovery paths (#10444). Keep unavailable-model chains, recent transient 404s, gateway-quota recovery and tool-search resends on their existing contracts (a safeguards refusal ends the turn and is never resent); only the outage classes owned by the new scheduler change. Tests of node-internal recovery can use a recoverable missing-model failure, while scheduled failure-fallback tests need a permanent error such as 401. Run the combined recovery tests after merging newer origin-attestation and delivery changes. Exercise the real hub interrupt and owner-message paths too: a direct `UserStopped` test misses a hub that notifies only Assistant, and `/exit` or `/quit` starts no turn that could cancel the wake.
 
 - Negotiate external runtime supervision policy explicitly, and isolate per-session rule layers outside `~/.persona/assistant` (#11173). Hardcoding `SourceKind == SourceRuntime` as unsupported blocks capable runtimes like Antigravity CLI, while dropping the guard or concatenating `supervision_instructions` into user message text weakens compaction durability and role isolation (#10338, #11121). Gate policy delivery on explicit `caps.supervision_policy` / `capabilities.supervision_policy` (defaulting absent or unknown to unsupported so DSH and older runtimes keep exact fail-closed behavior). On `agy acp`, verify append vs. replace semantics empirically before choosing a channel: `_meta.antigravity.systemPrompt.append` accumulates across `session/resume` calls and cannot be cleared on demotion, whereas per-session managed directories under `<agyDir>/persona-supervision/<rawId>` passed via `additionalDirectories` load into `<user_rules>` on every turn, reflect atomic edits and deletions on the next turn, leave shared `~/.persona/assistant/AGENTS.md` untouched, keep concurrent ordinary chats isolated, and fail closed with `assistant_supervision_runtime` when ACP lacks `additionalDirectories`, disk writes fail, or policy exceeds the two-file 48,000-byte (`AGENTS.md` + `GEMINI.md`) cap.
 
@@ -602,6 +626,10 @@ Pitfalls, unusual behavior, and decisions at the time (formerly `CLAUDE.md`; ind
   CLAUDE.md each process started with and resumes the conversation in a fresh process on the next idle message once it
   changed (`instructionsStale`). For "the new prompt has no effect" look first at the CLAUDE.md's modification time in
   the assistant's directory on its machine and at `wrote the CLAUDE.md` in the hub's log.
+  That check covered the assistant's own machine alone, so a direction's lead on another computer kept the old About me
+  until someone started a conversation there (#41459). A loop that keeps a file current has to cover every computer
+  where a conversation reads it: the check now includes the online computers with an unarchived conversation in the
+  assistant's directory (`refreshInstructions`, `instprep.Refresh`).
 - **What is handed out only once must not be dropped by a shortcut** (#4256). `plugins.assistant` gives a machine a
   skill's files once and counts them as sent when it answers, but the minute refresh asked for them before deciding that
   an unchanged CLAUDE.md needed no `assistant.prepare`, and dropped them: after an upgrade that changed only a skill, the
@@ -939,8 +967,6 @@ tree shows pieces no Agent has worked on as `planned`. Two traps found on the wa
 To-dos SOP shelves it after 48 h untouched like any agent-made to-do (it leaves the tree; the leader touching it keeps it),
 and the stuck rule must not count a piece that never started, or every planned piece older than a day reported stuck.
 
-- Match Inbox PR/issue comments by full task URLs before the AI twin gate (#5578). A to-do may record its link only in `pr_url`, its title or its notes. Keep host, repository and PR/issue kind in the identity, leave ambiguous matches to the judge, and use a separate per-message signal cursor: the twin's `Of` cursor tracks handling, which does not run while it is off. Persist associations before forwarding them, and retain the existing supervision opt-in and exclusions.
-
 ## Size a tool's text in tokens, not characters (#7316)
 
 For `agent_read` and `conversation_read` (#24564), a host can cut tool text at about 10 KB. Set the byte budget on
@@ -1030,6 +1056,11 @@ keeps "the first N" drops the end first wherever it sits. Prompt wording can als
 on one particular transcript (the same chunk refused every time with one wording of the figures rule, never with
 another or with the old prompt): run a changed prompt live over long, real-shaped inputs before calling it done.
 
+## A save of `minutes.json` alone is invisible to the next one (#42409)
+
+- `BaseRevision` of a knowledge-base commit is the record's number, which only a save of `meta.json` or `segments.json` moves. Two writers that each read the minutes and saved `minutes.json` alone both succeeded, and the later one dropped what the other had added (a confirmed to-do, a speaker's new name).
+- Whoever saves minutes saves `meta.json` with them. A save made from the speakers also carries the unchanged `meeting.json` at the revision it read: nothing is written, and the commit is refused when that file changed.
+
 ## "Busy" must mean a request is out, and one probe must not strand the rest (#6698)
 
 A report said Inbox triage stayed "the model is at its concurrency limit" forever after a short upstream outage,
@@ -1095,6 +1126,15 @@ only owner, as for Claude. The node words the refusal with the row's background 
 through `session.queue.send_now` with `stop_background` (agy stops its background commands with it); the runtime's
 queue stays. A message already answered `queued` stays queued, and Send now asks before stopping anything.
 
+## A rule that keeps a message out needs an end (#41097)
+
+To keep a supervision model out of the owner's conversation, #40944 let no supervision message join an open Antigravity
+request, whether its model differed or not. With a background command running, that request is the only way in, so
+supervision and relays waited for as long as the command ran, and after a supervision turn so did the owner's own words.
+The isolation tests passed: none had background work. A rule that refuses to join an open request now names what really
+differs, and says how a message gets in when the work never ends. Test it with work that outlives the turn
+(`heldByWork` in `integrations/antigravity/test/queue-handoff.test.js`).
+
 ## A refusal that does not say "not delivered" is retried as if it might have gone in (#36759)
 
 After native Antigravity on a computer switched from OAuth to an API key, every conversation made under OAuth refused
@@ -1106,7 +1146,8 @@ the kept answer back in milliseconds, and started over. In-doubt tries tell nobo
 messages behind it waited. A runtime refusal raised before anything reached the model must say so
 (`delivered: "none"`), and `retryable: false` when sending again cannot help; such an input also leaves the runtime's
 own queue instead of being parked at its head. The manager then handles it once as a refusal for good: the head leaves
-and its sender is told.
+and its sender is told. Refuse the whole backlog that would fail the same way at once, not one turn setup per input: a
+conversation with 103 queued inputs, worked through one setup each, ran the runtime out of heap three times (#37348).
 
 ## A failed input can leave an idle recipient waiting (#30212)
 
@@ -1427,6 +1468,44 @@ slash-only message on its own, leaves the snapshot unsent for the next message, 
 snapshot the conversation has seen (`TestAssistantOnARuntimeSendsASlashCommandOnItsOwn`). The chat bubble showed the
 doubled text because the chat is drawn from the agent's own transcript: when a user bubble looks wrong, compare it with
 the hub's record of what was sent before looking at the client.
+
+## A content revision is not a save counter (#40923)
+
+The recording extension's saves compare and swap by the recording's `revision`, and each save raised it. The rest of the
+system reads the same number as the version of the text. So minutes were older than their recording the moment they were
+stored, and were written again every two minutes, and the summary followed each time. A recording created that way was
+numbered from 1, while the phones number by the clock, so each of them kept sending it. Every test passed, because the
+fake store raised its own counter and left the number inside the record alone.
+
+- Before a number gets a second use, list who reads it and what each reader concludes when it moves.
+- Repeated work hides what never asked for it: a photo added to finished minutes, a request made while the model wrote
+  and the second notice of a failure all worked only because everything was made again. When a loop goes, look for what
+  relied on it.
+- Reproduce with the numbers the real clients send. With 1, 2, 3 the server seemed to refuse a phone's later upload; no
+  phone counts like that.
+- A fake store has to change the record the way the real one does. Run the flow twice through the real store: the second
+  round after a success is where a missed "already done" shows (`TestRecordingContentRevisionThroughTheRealStore`).
+
+## Sort errors by their code, not by their words (#40924)
+
+"refused" in a message was read as "the model declined to answer". The database was down, and its error said
+`connect: connection refused`: three rounds of that, and the meeting's minutes were `failed` for good. Text from another
+layer means what that layer meant. Pass a typed code across the boundary, and let anything without one mean "could not
+be reached", which never counts against the thing being worked on.
+
+Look at every kind of result when you make one safe against a failure (#41012). Minutes that could not be saved were
+kept; the recap of an all-day recording, up to 60 model calls, went the old way and would have been made anew every two
+minutes on a full disk. List what is paid for and thrown away, not only the case that was reported.
+
+A second writer of the same thing needs a test that runs both (#41012). The recording extension took over the functions
+of the all-day recap from the module before it, with their unit tests, and not the rules for when to call them: it read
+the whole day again at every upload. Read side by side the two looked alike. The same random day given to both, with the
+questions to the model, the files and the notices compared after every step, found the rest in an afternoon: a list
+decoded into the wrong field, a notice before its recap, text the owner had erased and the recap kept. To find what was
+moved and never wired, list the functions no production code calls.
+
+A client's default time limit is part of the same boundary: 15 seconds suit a settings read, and cut off every model
+call for a long meeting. Give a call that has its own limit a client without one (`sessionport.Client.AssignedModel`).
 
 ## Maintenance in front of a message is the message's wait (#35565)
 
@@ -1769,6 +1848,12 @@ message with a picture is still refused: the node gives that line no client mess
 words, so nothing vouches for a picture on it. Before writing what a provenance gate accepts, trace each kind of
 message to the record that vouches for it (here `humanSends.has` refuses an empty id) and test the ones it refuses.
 
+The node also probes the tool catalog while the manager waits for `assistant.send` to return. Reading only the
+persisted origin omitted `extension_discover` for the owner, while reading only the machine's start count advertised
+`home_terminal_read` to routine runs. The outward-reader check also withheld `page` and `web_publish` until the owner
+origin was saved. Compare full catalogs on both sides of the origin write with these features enabled. The listing uses
+the matched start's origin and space while calls still use their own authorization checks.
+
 ## A record naming a machine is not a copy on that machine (#25091)
 
 #24554 ranked competing projections of one assistant conversation and hid the weaker copies from the published list,
@@ -2025,3 +2110,78 @@ A real sign-in attempt through ego lite ran into four walls in a row:
   inherit the caller's environment. The value has to go in on the script's stdin (`docs/extensions/secret-providers.md`,
   "The hand-off to one Agent run"). `secret_env` also refuses values under 16 bytes, so an account name goes in the prompt
   (#30248, #30256).
+
+## A predicate over a whole tool list must not ask the manager per tool (2026-12-23, #39437)
+
+- `ExtensionAssistantTool`, `ToolAccess` and the other by-name questions to the extension manager look cheap, but each one
+  resolves every offer: it walks the registry and rebuilds the assistant's own tool list, which reads settings from the
+  database. Asked inside a loop over the listed tools, one discovery costs a full rebuild and a query per tool. A few
+  sessions listing at once then saturate the database pool, and tool discovery times out for every runtime.
+- A pass over a list takes one snapshot (`exttools.OfferSource`) and answers each name from it. By-name questions are for
+  a single call. A snapshot also decides the whole list on one installation, so a reinstall in the middle cannot mix two.
+- A fake that answers from a map hides this. `exttoolstest.RequireOneResolution` counts the resolutions; run it on the
+  real manager and add each new whole-list pass to it.
+
+## "todo state changed" can be a refused transition, not a lost race (2026-12-24, #40038)
+
+- `db.ErrTodoStateConflict` has two sources: a row that moved since it was read, and a step the state table
+  (`assistant/todo/state/transition.go`) does not have. Only the first is worth another try. A failed start was dropped
+  for as long as its to-do was parked, because no waiting state led to `start_failed`, and the log read like a race.
+  Reproduce with the to-do at rest before you add a retry around the write.
+- An outcome that is true whatever the to-do does meanwhile (a start failed) needs a step from every open state. When
+  you add an execution state, decide that step for it too.
+- Two tools that refuse and name each other need one rule that both read (`startfailure.NextStep`), and a test over the
+  states rather than over the messages.
+
+## A lock per run does not order what two runs do to one conversation (2026-12-25, #41499)
+
+- Every channel run is checked under its own lock, so "is another run being asked?" and "send the ask" were two steps
+  that two runs could both take. What a check decides about a shared conversation is claimed under the book's lock with
+  the decision itself, and released when the send ends, sent or not (`Ledger.ClaimAsk`).
+- A reader that stops at a page limit has to say so. The part that was read looks the same as the whole, and here it
+  said that nobody else was in the turn.
+- To reproduce it, hold the first send open in the test hub and check the other run meanwhile. Answering at once hides it.
+
+## What waits longer between two tries has to be woken by every way out (2026-12-26, #42459)
+
+- A held message is tried once an hour in the end, so each action that can free it must end the wait itself. The picks and
+  the profile did. Saving the default in Model configuration, alone or in a batch of settings, a direction's pin and a
+  switch did not, and nobody noticed while the gap was 30 seconds. The test stands the clock still and uses the route
+  that the app uses.
+- "Since when" needs to know what happened in between. Counted from the first refusal alone, a conversation that worked for a
+  day between two refusals would have lost the message at the second one. A stretch of refusals ends with a long pause.
+- A mark for "the owner was told" that is kept for a computer outlives the conversation it was told about, and hides the next
+  problem. It is kept with the conversations that wait, and counts while one of them does.
+
+## Do not hold a message back for what only a new process can change
+
+A kept message waited for hours behind a Monitor, retried with back-off and refused each time. The conversation had
+supervised a to-do; closing it changed its role, the role is in the system prompt, and only a new process takes a new
+prompt. The node would not kill the Monitor, so it refused the message. Information categories in the process
+environment did the same.
+
+- For each value fixed at a process's start, decide what a message does while background tasks run. Refuse only what
+  must not reach the old process (a delivery for the new role, a security boundary). Deliver the rest, and replace the
+  process once it settled.
+- When a value must be current for safety, find a path that is read later than the process start. Bash commands source
+  `CLAUDE_ENV_FILE` each time, so a constant block there can read a file the node replaces. Use it only after the hook
+  confirmed the block, and leave the variable unset when the file is missing.
+- "Background tasks only" is not a stable state: each task that ends wakes a turn. A rule that lets a message in only
+  between turns still refuses many retries.
+
+## A relay queue that is merged by message ID cannot hold one message twice (#44214)
+
+A quiet message's timed wake saves the queue, then deletes the message's own row. A manager stopped in between, and the
+next one did the wake again: the queue held the message twice, under one ID. With the relay stored as one document the
+message only went out twice. With a row per conversation the queue stopped: retiring the head saved a queue without the
+first copy, but the change is then replayed on the state in memory by ID, and an ID that is still in the saved queue was
+not removed. So the head stayed, was sent and retired again without end, and what waited behind it was delivered only
+after a restart read the stored row.
+
+- Ordinary admission already gave a second message with the same ID an ID of its own. Every other path that appends to the
+  queue needs the same rule; `conversation/relay` holds it for the quiet messages.
+- Read the writer lease a save runs under after taking the lock, not before waiting for it. A retry is given up when the
+  lease was bound again since, so a lease read too early leaves a best-effort message in memory only.
+- An operation that is done again after a crash first asks whether its result is already there, and then only finishes.
+- To reproduce it the receiver has to be busy when the second manager starts. If it is idle, the first copy leaves
+  before the wake runs again and nothing looks wrong.

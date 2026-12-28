@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/hooks"
-	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd"
@@ -53,9 +53,7 @@ func seedStopLossSpool(t *testing.T, dataDir string, sessionIDs ...string) {
 }
 
 func TestStopLossOfflineReconnectBarrierBlocksUntilControlSyncAndFiltersCancelled(t *testing.T) {
-	origRetry := hooks.ReplayRetryAfter
-	hooks.ReplayRetryAfter = []time.Duration{25 * time.Millisecond}
-	t.Cleanup(func() { hooks.ReplayRetryAfter = origRetry })
+	t.Cleanup(hooks.OverrideReplayRetryAfterForTest(25 * time.Millisecond))
 
 	home, err := os.MkdirTemp("/tmp", "slb-*")
 	if err != nil {
@@ -208,9 +206,7 @@ func TestStopLossOfflineReconnectBarrierBlocksUntilControlSyncAndFiltersCancelle
 }
 
 func TestStopLossOfflineReconnectLegacyNMinus1ManagerNoDeadlock(t *testing.T) {
-	origRetry := hooks.ReplayRetryAfter
-	hooks.ReplayRetryAfter = []time.Duration{25 * time.Millisecond}
-	t.Cleanup(func() { hooks.ReplayRetryAfter = origRetry })
+	t.Cleanup(hooks.OverrideReplayRetryAfterForTest(25 * time.Millisecond))
 
 	home, err := os.MkdirTemp("/tmp", "slleg-*")
 	if err != nil {

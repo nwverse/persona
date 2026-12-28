@@ -18,6 +18,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/jobrelay"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
@@ -47,21 +48,10 @@ const (
 	transcriptionBridgeTokenEnv  = "PERSONA_TRANSCRIPTION_BRIDGE_TOKEN"
 )
 
-// transcriptionBridgeConsumerIDs is the allowlist of extension ids permitted to
-// receive a grant. Wave C2c approves exactly the recording standard extension.
-// It stays narrow until a second independent production domain exists.
-var transcriptionBridgeConsumerIDs = map[string]struct{}{
-	"recording": {},
-}
-
-// Limits. The frame read limit mirrors transcriptionReadMost. The per-frame
-// write timeout bounds a stalled downstream consumer: coder applies the context
-// deadline to the write and closes the connection when it fires, so a slow
-// reader cannot pile unbounded memory onto the host.
+// Limits. The frame read limit mirrors transcriptionReadMost.
 const (
 	transcriptionBridgeReadMost      = 1 << 20
 	transcriptionBridgeHandshakeWait = 10 * time.Second
-	transcriptionBridgeFrameWait     = 10 * time.Second
 )
 
 // ErrBridgeTargetUnavailable says the owner's transcription choice cannot be
@@ -75,14 +65,11 @@ var ErrBridgeInstallMismatch = errors.New("transcription bridge: chosen transcri
 // transcriptionBridge is the host side of the seam. Its HTTP server listens on a
 // 0600 Unix socket; every request presents a live per-run token.
 type transcriptionBridge struct {
-	h    *Manager
-	path string
-	ln   net.Listener
-	srv  *http.Server
-
-	// frameWriteWait bounds one downstream frame; tests shorten it to force the
-	// slow-consumer disconnect deterministically.
-	frameWriteWait time.Duration
+	h         *Manager
+	path      string
+	ln        net.Listener
+	srv       *http.Server
+	consumers bridgeConsumers
 
 	mu       sync.Mutex
 	grants   map[string]*bridgeGrant // token hash -> live grant
@@ -92,35 +79,57 @@ type transcriptionBridge struct {
 	closed   bool
 }
 
+// bridgeConsumers is the set of extension ids a local bridge may serve. The
+// composition root supplies it at construction; an empty set denies everyone.
+type bridgeConsumers map[string]struct{}
+
+func newBridgeConsumers(allowed ...string) bridgeConsumers {
+	consumers := make(bridgeConsumers, len(allowed))
+	for _, id := range allowed {
+		if id = strings.TrimSpace(id); id != "" {
+			consumers[id] = struct{}{}
+		}
+	}
+	return consumers
+}
+
+func (c bridgeConsumers) allows(extID string) bool {
+	_, ok := c[extID]
+	return ok
+}
+
 // bridgeGrant is one authorized run instance. Revoking it closes every session
 // that run opened.
 type bridgeGrant struct {
 	extID string
 	seq   uint64
 	hash  string
+	// runGeneration is the process generation whose Start event bound this grant. Reads and writes are under the
+	// owning bridge's mutex.
+	runGeneration uint64
 
 	mu       sync.Mutex
 	revoked  bool
-	sessions map[*bridgeSession]struct{}
+	sessions map[*jobrelay.Session]struct{}
 }
 
 // add registers a live session. It returns false when the grant was revoked
 // before registration, closing the revocation window between authentication
 // and publication; the caller must tear the fresh session down in that case.
-func (g *bridgeGrant) add(s *bridgeSession) bool {
+func (g *bridgeGrant) add(s *jobrelay.Session) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.revoked {
 		return false
 	}
 	if g.sessions == nil {
-		g.sessions = map[*bridgeSession]struct{}{}
+		g.sessions = map[*jobrelay.Session]struct{}{}
 	}
 	g.sessions[s] = struct{}{}
 	return true
 }
 
-func (g *bridgeGrant) remove(s *bridgeSession) {
+func (g *bridgeGrant) remove(s *jobrelay.Session) {
 	g.mu.Lock()
 	delete(g.sessions, s)
 	g.mu.Unlock()
@@ -135,13 +144,13 @@ func (g *bridgeGrant) revoke() {
 		return
 	}
 	g.revoked = true
-	sessions := make([]*bridgeSession, 0, len(g.sessions))
+	sessions := make([]*jobrelay.Session, 0, len(g.sessions))
 	for s := range g.sessions {
 		sessions = append(sessions, s)
 	}
 	g.mu.Unlock()
 	for _, s := range sessions {
-		s.fail()
+		s.Close()
 	}
 }
 
@@ -155,7 +164,7 @@ func (g *bridgeGrant) isRevoked() bool {
 // directory). It is idempotent: a second call returns the running bridge. The
 // composition root assembles it for the controlled wiring; the production
 // recording cutover (later Wave C PRs) is what makes the extension use it.
-func (h *Manager) StartTranscriptionBridge(path string) (*transcriptionBridge, error) {
+func (h *Manager) StartTranscriptionBridge(path string, allowedConsumers ...string) (*transcriptionBridge, error) {
 	if h.transcriptionBridge != nil {
 		return h.transcriptionBridge, nil
 	}
@@ -174,13 +183,13 @@ func (h *Manager) StartTranscriptionBridge(path string) (*transcriptionBridge, e
 	}
 	_ = os.Chmod(path, 0o600)
 	b := &transcriptionBridge{
-		h:              h,
-		path:           path,
-		ln:             ln,
-		frameWriteWait: transcriptionBridgeFrameWait,
-		grants:         map[string]*bridgeGrant{},
-		seqByExt:       map[string]uint64{},
-		change:         make(chan struct{}),
+		h:         h,
+		path:      path,
+		ln:        ln,
+		consumers: newBridgeConsumers(allowedConsumers...),
+		grants:    map[string]*bridgeGrant{},
+		seqByExt:  map[string]uint64{},
+		change:    make(chan struct{}),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/transcription/info", b.handleInfo)
@@ -246,6 +255,39 @@ func (b *transcriptionBridge) issue(extID string) (socketPath, token string) {
 	return b.path, raw
 }
 
+// bindRunGeneration tags the grants issued for the run that just started. A later old exit can then revoke only its
+// own generation instead of the replacement's rotated grant.
+func (b *transcriptionBridge) bindRunGeneration(extID string, generation uint64) {
+	if b == nil || generation == 0 {
+		return
+	}
+	b.mu.Lock()
+	for _, g := range b.grants {
+		if g.extID == extID {
+			g.runGeneration = generation
+		}
+	}
+	b.mu.Unlock()
+}
+
+func (b *transcriptionBridge) revokeExtensionRun(extID string, generation uint64) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	var dead []*bridgeGrant
+	for hash, g := range b.grants {
+		if g.extID == extID && g.runGeneration == generation {
+			delete(b.grants, hash)
+			dead = append(dead, g)
+		}
+	}
+	b.mu.Unlock()
+	for _, g := range dead {
+		g.revoke()
+	}
+}
+
 // revokeExtension revokes every live grant for one extension id (process exit,
 // stop, disable, upgrade or uninstall).
 func (b *transcriptionBridge) revokeExtension(extID string) {
@@ -293,7 +335,7 @@ func (h *Manager) bindTranscriptionBridge(id string, spec *host.Spec) {
 	if b == nil {
 		return
 	}
-	if _, ok := transcriptionBridgeConsumerIDs[id]; !ok {
+	if !b.consumers.allows(id) {
 		return
 	}
 	prevStart := spec.StartEnv
@@ -334,11 +376,42 @@ type bridgeRunObserver struct {
 }
 
 func (o *bridgeRunObserver) Run(event, detail string) {
+	o.run(event, detail, 0)
+}
+
+func (o *bridgeRunObserver) RunGeneration(event, detail string, generation uint64) {
+	o.run(event, detail, generation)
+}
+
+func (o *bridgeRunObserver) run(event, detail string, generation uint64) {
+	if event == host.RunStart && generation != 0 {
+		if binder, ok := o.bridge.(interface {
+			bindRunGeneration(id string, generation uint64)
+		}); ok {
+			binder.bindRunGeneration(o.id, generation)
+		}
+	}
 	if event == host.RunExit || event == host.RunStop {
-		o.bridge.revokeExtension(o.id)
+		if generation != 0 {
+			if revoker, ok := o.bridge.(interface {
+				revokeExtensionRun(id string, generation uint64)
+			}); ok {
+				revoker.revokeExtensionRun(o.id, generation)
+			} else {
+				o.bridge.revokeExtension(o.id)
+			}
+		} else {
+			o.bridge.revokeExtension(o.id)
+		}
 	}
 	if o.next != nil {
-		o.next.Run(event, detail)
+		if next, ok := o.next.(interface {
+			RunGeneration(event, detail string, generation uint64)
+		}); ok {
+			next.RunGeneration(event, detail, generation)
+		} else {
+			o.next.Run(event, detail)
+		}
 	}
 }
 
@@ -455,36 +528,47 @@ func (b *transcriptionBridge) handleWS(w http.ResponseWriter, r *http.Request) {
 	down.SetReadLimit(transcriptionBridgeReadMost)
 	up.SetReadLimit(transcriptionBridgeReadMost)
 
-	// Create the cancellable context before publishing the session to its
-	// grant: revocation may run the instant the session is registered and must
-	// never race the assignment of cancel.
-	sessCtx, sessCancel := context.WithCancel(r.Context())
-	sess := &bridgeSession{
-		bridge: b, grant: g, down: down, up: up, doneUp: doneUp,
-		cancel: sessCancel,
-	}
+	sess := jobrelay.New(r.Context(), down, up, func(ctx context.Context) bool { return b.chooses(ctx, ref, pinned) }, jobrelay.FrameWait, jobrelay.EndWait)
 	// Revocation can land between authenticate and add. add reports it
 	// atomically; tear the fresh session down and release the upstream dial
 	// without ever counting it as active or running its pumps.
 	if !g.add(sess) {
-		sess.fail()
+		sess.Close()
 		doneUp()
 		return
 	}
 	b.addActive()
-	sess.run(sessCtx)
+	defer func() {
+		doneUp()
+		g.remove(sess)
+		b.removeActive()
+	}()
+	sess.Run()
 }
 
-// bridgeSession proxies one extension stream to one upstream job.
-type bridgeSession struct {
-	bridge *transcriptionBridge
-	grant  *bridgeGrant
-	down   *websocket.Conn
-	up     *websocket.Conn
-	doneUp func()
+// TranscriptionChoiceChanged is told that the owner's transcription choice, or
+// the installation it is pinned to, may have changed: the live jobs of a service
+// no longer chosen are ended. It does not wait for them.
+func (h *Manager) TranscriptionChoiceChanged() {
+	if !h.startedNow() || h.transcriptionBridge == nil {
+		return
+	}
+	b := h.transcriptionBridge
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, g := range b.grants {
+		g.mu.Lock()
+		for s := range g.sessions {
+			go s.EndIfUnchosen() // each by itself: one slow service holds up no other
+		}
+		g.mu.Unlock()
+	}
+}
 
-	cancel context.CancelFunc
-	once   sync.Once
+// chooses reports whether ref, installed as pinned, is the owner's choice now.
+func (b *transcriptionBridge) chooses(ctx context.Context, ref, pinned string) bool {
+	nowRef, nowPinned, err := b.resolveTarget(ctx)
+	return err == nil && nowRef == ref && nowPinned == pinned && b.checkInstall(ref, pinned) == nil
 }
 
 func (b *transcriptionBridge) addActive() {
@@ -524,76 +608,6 @@ func (b *transcriptionBridge) waitActive(ctx context.Context, want int) error {
 			return ctx.Err()
 		}
 	}
-}
-
-// run pumps both directions until one side ends. The session's cancellable
-// context and cancel func are created before publication (see handleWS).
-func (s *bridgeSession) run(ctx context.Context) {
-	defer s.finish()
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	// Extension -> provider: audio and control frames.
-	go func() {
-		defer wg.Done()
-		for {
-			typ, data, err := s.down.Read(ctx)
-			if err != nil {
-				s.fail()
-				return
-			}
-			if err := s.up.Write(ctx, typ, data); err != nil {
-				s.fail()
-				return
-			}
-		}
-	}()
-	// Provider -> extension: results. Each write has a bounded timeout; a
-	// stalled reader makes coder close the downstream connection, ending the
-	// session and reclaiming the upstream job. The bridge never buffers more
-	// than the one frame in flight here, so memory stays bounded.
-	go func() {
-		defer wg.Done()
-		for {
-			typ, data, err := s.up.Read(ctx)
-			if err != nil {
-				s.fail()
-				return
-			}
-			wctx, wc := context.WithTimeout(ctx, s.bridge.frameWriteWait)
-			err = s.down.Write(wctx, typ, data)
-			wc()
-			if err != nil {
-				s.fail()
-				return
-			}
-		}
-	}()
-	wg.Wait()
-}
-
-// fail requests teardown once: cancel work and force-close both sockets.
-func (s *bridgeSession) fail() {
-	s.once.Do(func() {
-		if s.cancel != nil {
-			s.cancel()
-		}
-		_ = s.down.CloseNow()
-		_ = s.up.CloseNow()
-	})
-}
-
-// finish runs after both pumps exit and releases the upstream request exactly
-// once, then removes the session from its grant and the active count.
-func (s *bridgeSession) finish() {
-	s.fail()
-	if s.doneUp != nil {
-		s.doneUp()
-	}
-	if s.grant != nil {
-		s.grant.remove(s)
-	}
-	s.bridge.removeActive()
 }
 
 func writeBridgeError(w http.ResponseWriter, status int, code, msg string) {

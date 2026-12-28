@@ -517,6 +517,20 @@ describe("dispatching a key", () => {
     expect(panel).not.toHaveBeenCalled();
     expect(jump).toHaveBeenCalledTimes(1);
   });
+  it("lets only the declared commands exempted by the environment act while the overlay is the narrow panel", () => {
+    const jump = vi.fn();
+    const panel = vi.fn();
+    const sidebar = vi.fn();
+    on("jump", jump);
+    on("right-panel", panel);
+    on("left-sidebar", sidebar);
+    expect(dispatchKey(event(ctrl("b"), page), { platform: "other", overlay: true, overlayExempt: ["right-panel", "left-sidebar"] })).toBe(true);
+    expect(dispatchKey(event(ctrl("b", { altKey: true }), page), { platform: "other", overlay: true, overlayExempt: ["right-panel", "left-sidebar"] })).toBe(true);
+    expect(dispatchKey(event(ctrl("b"), page), { platform: "other", overlay: true, overlayExempt: ["left-sidebar"] })).toBe(false);
+    expect(dispatchKey(event(ctrl("b", { altKey: true }), page), { platform: "other", overlay: true })).toBe(false);
+    expect(panel).toHaveBeenCalledTimes(1);
+    expect(sidebar).toHaveBeenCalledTimes(1);
+  });
   it("runs a held key once, except the ones made for repeating", () => {
     const toggle = vi.fn();
     const next = vi.fn();

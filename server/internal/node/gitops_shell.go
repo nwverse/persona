@@ -6,39 +6,27 @@ import (
 	"os/exec"
 	"time"
 
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The Git orchestration's value records live in node/workspace/gitops. These aliases keep the node root's existing
-// white-box callers, wire shapes and tests naming the same types; an alias adds no app-exported-record, and the rename
-// baseline carries the moved records from internal/node to workspace/gitops.
+// Minimal aliases retained solely for the root's frozen gitwrite_test.go; all other callers name gitops.* directly.
 type (
-	GitCommit     = gitops.GitCommit
-	GitFile       = gitops.GitFile
-	GitStatus     = gitops.GitStatus
-	GitPullResult = gitops.GitPullResult
-	GitShow       = gitops.GitShow
-	GitPR         = gitops.GitPR
-	GitCheck      = gitops.GitCheck
-	GitPRThread   = gitops.GitPRThread
-	GitPRComment  = gitops.GitPRComment
-	GitStashEntry = gitops.GitStashEntry
-	GitBranch     = gitops.GitBranch
+	GitStatus = gitops.GitStatus
+	GitBranch = gitops.GitBranch
 )
 
 // gitResult is the node boundary's view of a Git write result. The orchestration keeps its own unexported result
 // DTO; the shell converts the exported fields into this wire-facing shape.
 type gitResult struct {
-	Status *GitStatus      `json:"status"`
-	Commit *GitCommit      `json:"commit,omitempty"`
-	Output string          `json:"output,omitempty"`
-	Stash  []GitStashEntry `json:"stashes,omitempty"`
+	Status *gitops.GitStatus      `json:"status"`
+	Commit *gitops.GitCommit      `json:"commit,omitempty"`
+	Output string                 `json:"output,omitempty"`
+	Stash  []gitops.GitStashEntry `json:"stashes,omitempty"`
 }
 
-// makeGitResult maps the gitops write DTO's exported fields into the node boundary result. The gitops DTO stays
-// unexported (it adds no app-exported-record), so call sites infer its type and pass its fields here.
-func makeGitResult(status *GitStatus, commit *GitCommit, output string, stash []GitStashEntry) *gitResult {
+func makeGitResult(status *gitops.GitStatus, commit *gitops.GitCommit, output string, stash []gitops.GitStashEntry) *gitResult {
 	return &gitResult{Status: status, Commit: commit, Output: output, Stash: stash}
 }
 
@@ -60,35 +48,15 @@ func gitFailed(ctx context.Context, args []string, stderr string, err error) err
 	return localws.GitFailed(ctx, args, stderr, err)
 }
 
-func gitSubcommand(args []string) string { return localws.GitSubcommand(args) }
-
-// Pure path/status/origin helpers the node root and its white-box tests still name; the implementations moved with the
-// Git body and stay single-source in gitops.
-func parseStatusV2(out string, st *GitStatus) []GitFile { return gitops.ParseStatusV2(out, st) }
-
-func pointedGitDir(file, dir string) string { return gitops.PointedGitDir(file, dir) }
-
-func commonDir(gitDir string) string { return gitops.CommonDir(gitDir) }
-
-func canonicalGitOrigin(remote, root string) string { return gitops.CanonicalGitOrigin(remote, root) }
-
-func gitNetworkOrigin(host, repository, user string) string {
-	return gitops.GitNetworkOrigin(host, repository, user)
-}
-
-// ---- read and panel shells: signatures and wire maps stay exactly as before ----
+// ---- thin RPC boundary shells invoked by node.go and root integration tests ----
 
 func (n *Node) gitDir(cwd string) (string, error) { return gitopsService(n).GitDir(cwd) }
 
-func (n *Node) guardRepoPath(root, path string) error {
-	return gitopsDeps{n: n}.GuardRepoPath(root, path)
-}
-
-func (n *Node) gitStatus(ctx context.Context, cwd string) (*GitStatus, error) {
+func (n *Node) gitStatus(ctx context.Context, cwd string) (*gitops.GitStatus, error) {
 	return gitopsService(n).GitStatus(ctx, cwd)
 }
 
-func (n *Node) gitPull(ctx context.Context, cwd string) (*GitPullResult, error) {
+func (n *Node) gitPull(ctx context.Context, cwd string) (*gitops.GitPullResult, error) {
 	return gitopsService(n).GitPull(ctx, cwd)
 }
 
@@ -100,17 +68,81 @@ func (n *Node) gitDiff(ctx context.Context, cwd, path string, staged bool) (map[
 	return map[string]any{"path": path, "diff": out, "truncated": truncated}, nil
 }
 
-func (n *Node) gitShow(ctx context.Context, cwd, hash string) (*GitShow, error) {
+func (n *Node) gitShow(ctx context.Context, cwd, hash string) (*gitops.GitShow, error) {
 	return gitopsService(n).GitShow(ctx, cwd, hash)
 }
 
-func (n *Node) gitLog(ctx context.Context, cwd string, skip, limit int) ([]GitCommit, error) {
+func (n *Node) gitLog(ctx context.Context, cwd string, skip, limit int) ([]gitops.GitCommit, error) {
 	return gitopsService(n).GitLog(ctx, cwd, skip, limit)
+}
+
+func (n *Node) gitBlob(ctx context.Context, p proto.GitBlobRequest) (*proto.GitBlob, error) {
+	return gitopsService(n).GitBlob(ctx, p)
+}
+
+func (n *Node) gitReview(ctx context.Context, p proto.GitReviewRequest) (*proto.GitReview, error) {
+	return gitopsService(n).GitReview(ctx, p)
+}
+
+func (n *Node) gitIdentity(ctx context.Context, cwd string) (proto.RepositoryIdentity, error) {
+	return gitopsService(n).GitIdentity(ctx, cwd)
+}
+
+func (n *Node) gitStage(ctx context.Context, cwd string, paths []string, unstage bool) (*gitResult, error) {
+	r, err := gitopsService(n).GitStage(ctx, cwd, paths, unstage)
+	if err != nil {
+		return nil, err
+	}
+	return makeGitResult(r.Status, r.Commit, r.Output, r.Stash), nil
+}
+
+func (n *Node) gitCommit(ctx context.Context, cwd, message string) (*gitResult, error) {
+	r, err := gitopsService(n).GitCommit(ctx, cwd, message)
+	if err != nil {
+		return nil, err
+	}
+	return makeGitResult(r.Status, r.Commit, r.Output, r.Stash), nil
+}
+
+func (n *Node) gitPush(ctx context.Context, cwd string, setUpstream bool) (*gitResult, error) {
+	r, err := gitopsService(n).GitPush(ctx, cwd, setUpstream)
+	if err != nil {
+		return nil, err
+	}
+	return makeGitResult(r.Status, r.Commit, r.Output, r.Stash), nil
+}
+
+func (n *Node) gitSwitch(ctx context.Context, cwd, branch string, create bool, from string) (*gitResult, error) {
+	r, err := gitopsService(n).GitSwitch(ctx, cwd, branch, create, from)
+	if err != nil {
+		return nil, err
+	}
+	return makeGitResult(r.Status, r.Commit, r.Output, r.Stash), nil
+}
+
+func (n *Node) gitStash(ctx context.Context, cwd, op string, index int, message string, untracked bool, oid string) (*gitResult, error) {
+	r, err := gitopsService(n).GitStash(ctx, cwd, op, index, message, untracked, oid)
+	if err != nil {
+		return nil, err
+	}
+	return makeGitResult(r.Status, r.Commit, r.Output, r.Stash), nil
+}
+
+func (n *Node) gitBranches(ctx context.Context, cwd string) (map[string]any, error) {
+	branches, defaultBranch, err := gitopsService(n).GitBranches(ctx, cwd)
+	if err != nil {
+		return nil, err
+	}
+	res := map[string]any{"branches": branches}
+	if defaultBranch != "" {
+		res["default"] = defaultBranch
+	}
+	return res, nil
 }
 
 // prWireMap rebuilds the legacy git.pr map. An absent PR is an untyped nil so the wire and the white-box assertion
 // out["pr"] == nil hold; a present PR is the value (not a pointer) the existing tests type-assert.
-func prWireMap(pr *GitPR, branch string) map[string]any {
+func prWireMap(pr *gitops.GitPR, branch string) map[string]any {
 	m := map[string]any{"branch": branch}
 	if pr == nil {
 		m["pr"] = nil
@@ -120,61 +152,8 @@ func prWireMap(pr *GitPR, branch string) map[string]any {
 	return m
 }
 
-func (n *Node) gitPR(ctx context.Context, cwd string) (map[string]any, error) {
-	pr, branch, err := gitopsService(n).GitPR(ctx, cwd)
-	if err != nil {
-		return nil, err
-	}
-	return prWireMap(pr, branch), nil
-}
-
-func (n *Node) gitPRCreate(ctx context.Context, cwd, title, body, base string, draft bool) (map[string]any, error) {
-	pr, branch, err := gitopsService(n).GitPRCreate(ctx, cwd, title, body, base, draft)
-	if err != nil {
-		return nil, err
-	}
-	return prWireMap(pr, branch), nil
-}
-
-func (n *Node) gitPRMerge(ctx context.Context, cwd string, number int, method string, auto, autoOff bool) (map[string]any, error) {
-	pr, branch, err := gitopsService(n).GitPRMerge(ctx, cwd, number, method, auto, autoOff)
-	if err != nil {
-		return nil, err
-	}
-	return prWireMap(pr, branch), nil
-}
-
-func (n *Node) gitPROwnership(ctx context.Context, cwd string, requested string) (map[string]any, error) {
-	o, err := gitopsService(n).GitPROwnership(ctx, cwd, requested)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{
-		"branch":   o.Branch,
-		"head_oid": o.HeadOID,
-		"viewer":   o.Viewer,
-		"pr": map[string]string{
-			"url": o.PR.URL, "author": o.PR.Author, "head": o.PR.Head, "head_oid": o.PR.OID,
-		},
-	}, nil
-}
-
-func (n *Node) gitPRURLIdentity(ctx context.Context, requested string) (map[string]any, error) {
-	o, err := gitopsService(n).GitPRURLIdentity(ctx, requested)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{
-		"url_verified": o.URLVerified,
-		"viewer":       o.Viewer,
-		"pr": map[string]string{
-			"url": o.PR.URL, "author": o.PR.Author, "head": o.PR.Head, "head_oid": o.PR.OID,
-		},
-	}, nil
-}
-
 // gitWrite is the Git panel write/PR dispatcher. The parameter shape and method switch stay in the node boundary; the
-// operations themselves are gitops.Service methods reached through the shells below.
+// operations themselves run directly on gitops.Service.
 func (n *Node) gitWrite(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	var p struct {
 		Cwd         string   `json:"cwd"`
@@ -209,7 +188,11 @@ func (n *Node) gitWrite(ctx context.Context, method string, params json.RawMessa
 	switch method {
 	case methodGitStage:
 		if p.Patch != "" || p.Discard {
-			return n.gitStageHunk(ctx, p.Cwd, p.Paths, p.Patch, p.Unstage, p.Discard)
+			r, err := gitopsService(n).GitStageHunk(ctx, p.Cwd, p.Paths, p.Patch, p.Unstage, p.Discard)
+			if err != nil {
+				return nil, err
+			}
+			return makeGitResult(r.Status, r.Commit, r.Output, r.Stash), nil
 		}
 		return n.gitStage(ctx, p.Cwd, p.Paths, p.Unstage)
 	case methodGitCommit:
@@ -229,14 +212,47 @@ func (n *Node) gitWrite(ctx context.Context, method string, params json.RawMessa
 	case methodGitPR:
 		if p.Ownership {
 			if p.URLOnly {
-				return n.gitPRURLIdentity(ctx, p.PRURL)
+				o, err := gitopsService(n).GitPRURLIdentity(ctx, p.PRURL)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{
+					"url_verified": o.URLVerified,
+					"viewer":       o.Viewer,
+					"pr": map[string]string{
+						"url": o.PR.URL, "author": o.PR.Author, "head": o.PR.Head, "head_oid": o.PR.OID,
+					},
+				}, nil
 			}
-			return n.gitPROwnership(ctx, p.Cwd, p.PRURL)
+			o, err := gitopsService(n).GitPROwnership(ctx, p.Cwd, p.PRURL)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"branch":   o.Branch,
+				"head_oid": o.HeadOID,
+				"viewer":   o.Viewer,
+				"pr": map[string]string{
+					"url": o.PR.URL, "author": o.PR.Author, "head": o.PR.Head, "head_oid": o.PR.OID,
+				},
+			}, nil
 		}
-		return n.gitPR(ctx, p.Cwd)
+		pr, branch, err := gitopsService(n).GitPR(ctx, p.Cwd)
+		if err != nil {
+			return nil, err
+		}
+		return prWireMap(pr, branch), nil
 	case methodGitPRCreate:
-		return n.gitPRCreate(ctx, p.Cwd, p.Title, p.Body, p.Base, p.Draft)
+		pr, branch, err := gitopsService(n).GitPRCreate(ctx, p.Cwd, p.Title, p.Body, p.Base, p.Draft)
+		if err != nil {
+			return nil, err
+		}
+		return prWireMap(pr, branch), nil
 	default: // git.pr_merge
-		return n.gitPRMerge(ctx, p.Cwd, p.Number, p.Method, p.Auto, p.AutoOff)
+		pr, branch, err := gitopsService(n).GitPRMerge(ctx, p.Cwd, p.Number, p.Method, p.Auto, p.AutoOff)
+		if err != nil {
+			return nil, err
+		}
+		return prWireMap(pr, branch), nil
 	}
 }

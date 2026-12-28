@@ -1,13 +1,16 @@
 package taskapp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -19,7 +22,7 @@ type ExternalCandidate struct {
 	target   w.ExternalInboxTarget
 	title    string
 	scope    string
-	status   string
+	status   w.ExternalCandidateStatus
 	policy   w.ExternalPolicy
 	owner    bool
 	delivery bool
@@ -27,15 +30,15 @@ type ExternalCandidate struct {
 }
 
 // NewExternalCandidate constructs an ExternalCandidate.
-func NewExternalCandidate(target w.ExternalInboxTarget, title, scope, status string, policy w.ExternalPolicy, owner, delivery bool, at time.Time) ExternalCandidate {
+func NewExternalCandidate(target w.ExternalInboxTarget, title, scope string, status w.ExternalCandidateStatus, policy w.ExternalPolicy, owner, delivery bool, at time.Time) ExternalCandidate {
 	return ExternalCandidate{target: target, title: title, scope: scope, status: status, policy: policy, owner: owner, delivery: delivery, at: at}
 }
 
-func (c ExternalCandidate) Target() w.ExternalInboxTarget { return c.target }
-func (c ExternalCandidate) Title() string                 { return c.title }
-func (c ExternalCandidate) Scope() string                 { return c.scope }
-func (c ExternalCandidate) Status() string                { return c.status }
-func (c ExternalCandidate) Owner() bool                   { return c.owner }
+func (c ExternalCandidate) Target() w.ExternalInboxTarget     { return c.target }
+func (c ExternalCandidate) Title() string                     { return c.title }
+func (c ExternalCandidate) Scope() string                     { return c.scope }
+func (c ExternalCandidate) Status() w.ExternalCandidateStatus { return c.status }
+func (c ExternalCandidate) Owner() bool                       { return c.owner }
 func (c ExternalCandidate) Recipient() w.ExternalInboxDelivery {
 	return w.ExternalInboxDelivery{Target: c.target, Scope: c.target}
 }
@@ -62,12 +65,27 @@ func (s ExternalSelection) Unmatched() bool                 { return s.unmatched
 
 // DeliveryTime returns when delivery d is ready under the resolved candidate policy.
 func (s ExternalSelection) DeliveryTime(d w.ExternalInboxDelivery, owner bool) (time.Time, bool) {
+	if owner && d.AutoTodo {
+		var match *ExternalCandidate
+		for i := range s.candidates {
+			c := &s.candidates[i]
+			if !c.owner || c.target.Kind != w.ExternalTargetDirection {
+				continue
+			}
+			if match != nil {
+				return time.Time{}, false
+			}
+			match = c
+		}
+		if match == nil || match.target != d.Scope ||
+			match.policy.NewItemPolicy == nil || *match.policy.NewItemPolicy != "auto_todo" {
+			return time.Time{}, false
+		}
+		return match.at, true
+	}
 	for _, c := range s.candidates {
 		if c.target != d.Scope || owner && !c.owner {
 			continue
-		}
-		if d.AutoTodo && *c.policy.NewItemPolicy != "auto_todo" {
-			break
 		}
 		return c.at, true
 	}
@@ -88,7 +106,7 @@ func (s ExternalSelection) DeliveryRoute(d w.ExternalInboxDelivery) w.ExternalDe
 func SelectExternalCandidates(
 	work w.ExternalInboxWork,
 	config w.ExternalRoutingConfiguration,
-	brief func(w.ExternalInboxTarget) (title, scope, status string, ok bool),
+	brief func(w.ExternalInboxTarget) (title, scope string, status w.ExternalCandidateStatus, ok bool),
 ) (ExternalSelection, error) {
 	var result ExternalSelection
 	if len(work.Path) == 0 {
@@ -245,22 +263,39 @@ func ExternalPlanFromVerdict(
 			return plan, ErrExternalVerdict
 		}
 		var direction *ExternalCandidate
-		for _, candidate := range sel.candidates {
-			if candidate.owner && candidate.target.Kind == w.ExternalTargetDirection && *candidate.policy.NewItemPolicy == "auto_todo" {
-				if direction != nil {
-					plan.Ask = true
-					return plan, nil
-				}
-				direction = new(candidate)
+		for i := range sel.candidates {
+			c := &sel.candidates[i]
+			if !c.owner || c.target.Kind != w.ExternalTargetDirection {
+				continue
 			}
+			if direction != nil {
+				plan.Ask = true
+				return plan, nil
+			}
+			direction = c
 		}
-		if direction != nil {
-			plan.Owner = new(direction.Recipient())
-			plan.Owner.Target = w.ExternalInboxTarget{ID: w.ExternalTargetID("todo_" + work.Key), Kind: w.ExternalTargetTodo}
-			plan.Owner.AutoTodo = true
-		} else {
+		if direction == nil {
 			plan.Ask = true
+			return plan, nil
 		}
+		d := direction.Recipient()
+		auto := direction.policy.NewItemPolicy != nil && *direction.policy.NewItemPolicy == "auto_todo"
+		ask := direction.policy.NewItemPolicy == nil || *direction.policy.NewItemPolicy == "ask_owner"
+		if sel.DeliveryRoute(d) == w.ExternalDeliverySupervisorFirst {
+			if (auto || ask) && !work.SharedCursor && work.ManualTask == "" && !work.WatchOnly {
+				plan.Owner = &d
+				return plan, nil // Never persist a provisional to-do as the owner of a review.
+			}
+			plan.Ask = true
+			return plan, nil
+		}
+		if !auto {
+			plan.Ask = true
+			return plan, nil
+		}
+		d.Target = w.ExternalInboxTarget{ID: w.ExternalTargetID("todo_" + work.Key), Kind: w.ExternalTargetTodo}
+		d.AutoTodo = true
+		plan.Owner = &d
 	case "fyi", "assign":
 		if disposition == "fyi" && owner != nil || owner == nil && len(fyi) == 0 {
 			return plan, ErrExternalVerdict
@@ -332,4 +367,138 @@ func BuildExternalInboxEvents(
 		events = append(events, event)
 	}
 	return events
+}
+
+// ExternalRouteReader loads capture and delivery policies once per collection.
+type ExternalRouteReader interface {
+	ExternalInboxCaptureRefs(context.Context, []w.ExternalRef) (scoped, watched []w.ExternalRef, err error)
+	ExternalRoutingConfiguration(context.Context, []w.ExternalRef) (w.ExternalRoutingConfiguration, error)
+}
+
+// ExternalRoutes holds the pre-publication routing snapshot. The worker rechecks
+// authorization against live configuration before dispatch.
+type ExternalRoutes struct {
+	scoped, watched map[w.ExternalRef]bool
+	config          w.ExternalRoutingConfiguration
+}
+
+func LoadExternalRoutes(ctx context.Context, store ExternalRouteReader, refs map[w.ExternalRef]bool) (ExternalRoutes, error) {
+	keys := slices.Collect(maps.Keys(refs))
+	scoped, watched, err := store.ExternalInboxCaptureRefs(ctx, keys)
+	if err != nil {
+		// Journal for revalidation after recovery. No session is authorized here.
+		return ExternalRoutes{scoped: refs}, err
+	}
+	r := ExternalRoutes{scoped: map[w.ExternalRef]bool{}, watched: map[w.ExternalRef]bool{}}
+	for _, ref := range scoped {
+		r.scoped[ref] = true
+	}
+	for _, ref := range watched {
+		r.watched[ref] = true
+	}
+	if len(scoped) > 0 {
+		cfg, err := store.ExternalRoutingConfiguration(ctx, keys)
+		if err != nil {
+			return r, err
+		}
+		r.config = cfg
+	}
+	return r, nil
+}
+
+func (r ExternalRoutes) Scoped(path []w.ExternalRef) bool {
+	return slices.ContainsFunc(path, func(ref w.ExternalRef) bool { return r.scoped[ref] })
+}
+func (r ExternalRoutes) Watched(path []w.ExternalRef) bool {
+	return slices.ContainsFunc(path, func(ref w.ExternalRef) bool { return r.watched[ref] })
+}
+
+// Captured keeps standalone watches independent of scoped routing.
+func (r ExternalRoutes) Captured(events []w.ExternalInboxEvent) []w.ExternalInboxEvent {
+	kept := events[:0]
+	for _, event := range events {
+		if !r.Scoped(event.Path) {
+			if !r.Watched(event.Path) {
+				continue
+			}
+			event.WatchOnly = true
+		}
+		kept = append(kept, event)
+	}
+	return kept
+}
+
+// SupervisorReview reserves the first eligible move before publication.
+// A provisional match grants no session access. Dispatch resolves live recipients.
+func (r ExternalRoutes) SupervisorReview(events []w.ExternalInboxEvent, cursor, asked string, now time.Time) (string, time.Time) {
+	for _, event := range events {
+		if event.WatchOnly || event.SharedCursor || event.Cursor != cursor || event.Key == asked {
+			continue
+		}
+		work := w.ExternalInboxWork{ExternalInboxEvent: event, ReceivedAt: now}
+		sel, err := SelectExternalCandidates(work, r.config, func(w.ExternalInboxTarget) (string, string, w.ExternalCandidateStatus, bool) {
+			return "", "", "", true
+		})
+		if err != nil {
+			continue
+		}
+		for _, candidate := range sel.Candidates() {
+			if candidate.Owner() && sel.DeliveryRoute(candidate.Recipient()) == w.ExternalDeliverySupervisorFirst {
+				return event.Key, candidate.at
+			}
+		}
+	}
+	return "", time.Time{}
+}
+
+// LoadExternalSelection revalidates manual links and scoped bindings at dispatch time.
+func LoadExternalSelection(ctx context.Context, work w.ExternalInboxWork, store ExternalRouteReader, serviceStore platform.Store,
+	load func(context.Context, w.ExternalRoutingConfiguration) (map[w.ExternalInboxTarget]w.ExternalCandidateBrief, error)) (ExternalSelection, error) {
+	if work.ManualTask != "" {
+		links, ok := TaskLinkStore(serviceStore)
+		if !ok {
+			return ExternalSelection{}, ErrInboxUnavailable
+		}
+		row, found, err := links.GetInboxTaskLinkState(ctx, string(work.ManualTask), InboxLinkID(work.ManualTask, work.InboxID), string(work.InboxID))
+		if err != nil {
+			return ExternalSelection{}, err
+		}
+		if !found || !TaskLinkAllowsAutomation(row) {
+			return ExternalSelection{}, nil
+		}
+		target := w.ExternalInboxTarget{ID: w.ExternalTargetID(work.ManualTask), Kind: w.ExternalTargetTodo}
+		var policy w.ExternalPolicy
+		if len(work.Path) > 0 {
+			config, err := store.ExternalRoutingConfiguration(ctx, work.Path)
+			if err != nil {
+				return ExternalSelection{}, err
+			}
+			binding := InboxTaskBinding(work.Path, config.Bindings, work.ManualTask)
+			effective, err := externalbindingadapt.Resolve(work.Path[0], config.Policies, binding)
+			if err != nil {
+				return ExternalSelection{}, err
+			}
+			policy = effective.Policy
+		}
+		cand := NewExternalCandidate(target, "", "", "", policy, true, false, work.ReceivedAt)
+		return NewExternalSelection(w.ExternalRef{}, []ExternalCandidate{cand}, nil, work.ReceivedAt, false), nil
+	}
+	config, err := store.ExternalRoutingConfiguration(ctx, work.Path)
+	if err != nil {
+		return ExternalSelection{}, err
+	}
+	if len(config.Bindings) == 0 && len(config.Policies) == 0 && len(config.Watches) == 0 {
+		return ExternalSelection{}, nil
+	}
+	var briefs map[w.ExternalInboxTarget]w.ExternalCandidateBrief
+	if !work.WatchOnly {
+		briefs, err = load(ctx, config)
+		if err != nil {
+			return ExternalSelection{}, err
+		}
+	}
+	return SelectExternalCandidates(work, config, func(key w.ExternalInboxTarget) (string, string, w.ExternalCandidateStatus, bool) {
+		b, ok := briefs[key]
+		return b.Title, b.Scope, b.Status, ok
+	})
 }

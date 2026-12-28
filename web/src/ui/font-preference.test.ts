@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { applyFonts, cacheSharedFonts, fontSettings, setBrowserFonts, FONT_FALLBACKS, FONT_KEY, FONT_PRESETS, fontPreference, normalizeFonts, quoteFont, setFontChoice, validFontFamily } from "./font-preference";
+import { applyFonts, cacheSharedFonts, fontSettings, setBrowserFonts, FONT_FALLBACKS, FONT_KEY, FONT_PRESETS, FONT_SERIF, fontPreference, normalizeFonts, quoteFont, setFontChoice, validFontFamily } from "./font-preference";
 
 const bootstrap = [...readFileSync("index.html", "utf8").matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).find((s) => s.includes('"persona.font"'))!;
 new Function(bootstrap)();
@@ -80,11 +80,33 @@ describe("browser-local font preference", () => {
     dispatchEvent(new StorageEvent("storage", { key: FONT_KEY }));
     expect(style()?.textContent).toBe(css);
   });
+  it("puts the adjusted local faces immediately after the webfonts before paint and at runtime", () => {
+    expect(FONT_FALLBACKS.sans).toMatch(/^Inter, "Inter Fallback", /);
+    expect(FONT_FALLBACKS.mono).toMatch(/^"JetBrains Mono", "JetBrains Mono Fallback", /);
+    localStorage.setItem(FONT_KEY, JSON.stringify({ sans: { preset: "system" }, mono: { preset: "system" } }));
+    dispatchEvent(new StorageEvent("storage", { key: FONT_KEY }));
+    const early = style()!.textContent;
+    expect(early).toContain(`--font-sans: system-ui, ${FONT_FALLBACKS.sans} !important;`);
+    expect(early).toContain(`--font-mono: ui-monospace, ${FONT_FALLBACKS.mono} !important;`);
+    applyFonts();
+    expect(style()!.textContent).toBe(early);
+  });
   it("retains CJK and symbol fallbacks and makes no font download declaration", () => {
     setFontChoice("sans", { preset: "custom", family: "Arial" });
     setFontChoice("mono", { preset: "system" });
     expect(style()!.textContent).toContain('"PingFang SC"');
     expect(style()!.textContent).toContain("ui-monospace");
     expect(style()!.textContent).not.toMatch(/@font-face|url\(/);
+  });
+  it("keeps the serif CJK stack identical to the before-paint bootstrap without SimSun", () => {
+    expect(FONT_SERIF).not.toContain("SimSun");
+    for (const family of ["Songti SC", "Hiragino Mincho ProN", "Noto Serif CJK SC", "Source Han Serif SC"]) {
+      expect(FONT_SERIF).toContain(`"${family}"`);
+    }
+    expect(bootstrap).not.toContain("SimSun");
+    expect(bootstrap).toContain(`.prose-j { font-family: ${FONT_SERIF}; }`);
+    localStorage.setItem(FONT_KEY, JSON.stringify({ sans: { preset: "serif" } }));
+    applyFonts();
+    expect(style()!.textContent).toBe(`.prose-j { font-family: ${FONT_SERIF}; }`);
   });
 });

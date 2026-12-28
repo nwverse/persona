@@ -2,13 +2,16 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { t } from "../../i18n";
+import { currentLanguage, initI18n, t } from "../../i18n";
 import { COMPACT_FEATURE } from "../../lib/compaction";
 import { setRoute } from "../../lib/feed";
 import { clearRateHistories, emptyRateHistory, recordTokens, saveRateHistory } from "../../lib/token-rate";
 import { SESSION_INSIGHTS_LAB_KEY } from "../../lib/session-insights-lab";
 import { formatTokens } from "../../lib/tokens";
 import type { Item, Session } from "../../lib/types";
+import enLocale from "../../i18n/locales/en/chat-sessioninsights.json";
+import jaLocale from "../../i18n/locales/ja/chat-sessioninsights.json";
+import zhHansLocale from "../../i18n/locales/zh-Hans/chat-sessioninsights.json";
 import { ContextMeter } from "./ContextMeter";
 import { SessionInsightsPopover } from "./SessionInsightsPopover";
 
@@ -117,6 +120,24 @@ describe("ContextMeter + lazy SessionInsightsPopover", () => {
     expect(section()?.textContent).not.toMatch(/%|\//);
     expect(section()?.querySelector('[role="progressbar"]')).toBeNull();
     expect(dialog.querySelector("[data-insights-tokens]")?.textContent).toContain("13.5K");
+  });
+  it("folds the token and performance details with the shared section header", async () => {
+    let h = emptyRateHistory();
+    h = recordTokens(h, { turn: "t1", tokens: 40, at: 1000, now: 1000 });
+    h = recordTokens(h, { turn: "t1", tokens: 340, at: 7000, now: 7000 });
+    saveRateHistory("m1/s1", h);
+    await mount(<ContextMeter session={baseSession} items={sampleItems} />);
+    await act(async () => host.querySelector("button")!.click());
+    const dialog = await waitForPopover();
+    for (const name of ["tokens", "performance"]) {
+      const fold = dialog.querySelector(`[data-insights-${name}]`)!;
+      const header = fold.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+      expect(header.getAttribute("aria-expanded")).toBe("false");
+      expect(fold.querySelector("dl")!.closest("[inert]")).not.toBeNull();
+      await act(async () => header.click());
+      expect(header.getAttribute("aria-expanded")).toBe("true");
+      expect(fold.querySelector("dl")!.closest("[inert]")).toBeNull();
+    }
   });
   it("opens the lazy popover on click and displays context, tokens, cache hit rate, multi-model, and speed", async () => {
     let h = emptyRateHistory();
@@ -300,7 +321,7 @@ describe("ContextMeter + lazy SessionInsightsPopover", () => {
     expect(document.querySelector("[data-session-insights]")).toBeNull();
   });
 
-  it("hides /compact when a task route is active or compactBlocked is set", async () => {
+  it("keeps /compact visible and disabled with clear reasons when routed, busy, or compactBlocked", async () => {
     const anchor = { current: host };
     const onCompact = vi.fn();
 
@@ -308,13 +329,50 @@ describe("ContextMeter + lazy SessionInsightsPopover", () => {
     await mount(
       <SessionInsightsPopover anchor={anchor} session={baseSession} items={sampleItems} onCompact={onCompact} onClose={() => {}} />,
     );
-    expect(document.querySelector("[data-insights-compact]")).toBeNull();
+    const routedBtn = document.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(routedBtn).not.toBeNull();
+    expect(routedBtn.disabled).toBe(true);
+    expect(routedBtn.getAttribute("data-insights-compact-disabled-reason")).toBe("routed");
+    const routedReason = document.querySelector("[data-insights-compact-reason]");
+    expect(routedReason?.textContent).toBe(t("chat-sessioninsights.compact_disabled_routed"));
+    expect(routedBtn.getAttribute("aria-describedby")).toBe(routedReason?.id);
+    await act(async () => { routedBtn.click(); });
+    expect(onCompact).not.toHaveBeenCalled();
 
     await act(async () => setRoute("s1", null));
     await mount(
+      <SessionInsightsPopover anchor={anchor} session={{ ...baseSession, status: "working" }} items={sampleItems} onCompact={onCompact} onClose={() => {}} />,
+    );
+    const busyBtn = document.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(busyBtn).not.toBeNull();
+    expect(busyBtn.disabled).toBe(true);
+    expect(busyBtn.getAttribute("data-insights-compact-disabled-reason")).toBe("busy");
+    expect(document.querySelector("[data-insights-compact-reason]")?.textContent).toBe(t("chat-sessioninsights.compact_disabled_busy"));
+    await act(async () => { busyBtn.click(); });
+    expect(onCompact).not.toHaveBeenCalled();
+
+    await mount(
       <SessionInsightsPopover anchor={anchor} session={baseSession} items={sampleItems} onCompact={onCompact} compactBlocked onClose={() => {}} />,
     );
-    expect(document.querySelector("[data-insights-compact]")).toBeNull();
+    const blockedBtn = document.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(blockedBtn).not.toBeNull();
+    expect(blockedBtn.disabled).toBe(true);
+    expect(blockedBtn.getAttribute("data-insights-compact-disabled-reason")).toBe("blocked");
+    expect(document.querySelector("[data-insights-compact-reason]")?.textContent).toBe(t("chat-sessioninsights.compact_disabled_blocked"));
+    await act(async () => { blockedBtn.click(); });
+    expect(onCompact).not.toHaveBeenCalled();
+
+    // Caller-side busy window (session still idle on hub, compactBusy=true) disables with busy reason
+    await mount(
+      <SessionInsightsPopover anchor={anchor} session={baseSession} items={sampleItems} onCompact={onCompact} compactBusy onClose={() => {}} />,
+    );
+    const localBusyBtn = document.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(localBusyBtn).not.toBeNull();
+    expect(localBusyBtn.disabled).toBe(true);
+    expect(localBusyBtn.getAttribute("data-insights-compact-disabled-reason")).toBe("busy");
+    expect(document.querySelector("[data-insights-compact-reason]")?.textContent).toBe(t("chat-sessioninsights.compact_disabled_busy"));
+    await act(async () => { localBusyBtn.click(); });
+    expect(onCompact).not.toHaveBeenCalled();
   });
 
   it("toasts and keeps popover open when onCompact resolves false or assistant compaction fails", async () => {
@@ -336,7 +394,10 @@ describe("ContextMeter + lazy SessionInsightsPopover", () => {
 
     mocks.toast.mockReset();
     mocks.features = [COMPACT_FEATURE];
-    mocks.api.mockRejectedValueOnce(new Error("busy"));
+    mocks.api.mockImplementation(async (url: string) => {
+      if (String(url).endsWith("/compact")) throw new Error("busy");
+      return {};
+    });
     await mount(
       <SessionInsightsPopover anchor={anchor} session={{ ...baseSession, assistant: true }} assistant onClose={onClose} />,
     );
@@ -586,23 +647,77 @@ describe("progressive context inspector", () => {
     { id: "result", seq: 3, role: "user", kind: "tool_result", tool_use_id: "c", text: "<script>bad()</script>" + "x".repeat(20000) },
   ];
   const click = async (selector: string) => { await act(async () => document.querySelector<HTMLButtonElement>(selector)!.click()); };
+  it("prefetches details when opened, reuses them on expansion, and searches rule bodies, skills, tools and injections in the chat pane", async () => {
+    host.setAttribute("data-chat-pane", "");
+    const session: Session = { ...baseSession, context_breakdown: {
+      source: "estimated", system_and_rules: 400, tools_and_mcp: 100, conversation: 200, tool_outputs: 300,
+    } };
+    const doc = { id: "global", label: "AGENTS.md", scope: "global", estimated_tokens: 120, preview: "Project guidance" };
+    mocks.api.mockResolvedValue({
+      rules: [doc], skills: [{ ...doc, id: "user", scope: "user", name: "Plan", description: "Plan ahead", preview: "Plan details" }],
+      mcp_servers: [{ name: "docs", eager_tools: 1, lazy_tools: 1, estimated_tokens: 60, eager_tool_names: ["write"], lazy_tool_names: ["find_notes"] }],
+      memory_index: { ...doc, id: "memory", label: "MEMORY.md", preview: "Remember this" },
+    });
+    const close = vi.fn();
+    await mount(<SessionInsightsPopover anchor={{ current: host }} session={session} items={visible} onClose={close} />);
+    expect(mocks.api).toHaveBeenCalledWith("/sessions/m1/s1/context-detail", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    await click("[data-insights-expand]");
+    expect(mocks.api).toHaveBeenCalledOnce();
+    expect(document.querySelector("[data-session-insights]")).toBeNull();
+    const view = host.querySelector("[data-context-inspector]")!;
+    expect(view.querySelectorAll("[data-inspector-group] > button[aria-expanded=true]")).toHaveLength(4);
+    expect(view.querySelector('[data-inspector-group="turns_and_outputs"] > button')?.getAttribute("aria-expanded")).toBe("false");
+    const payload = () => view.querySelector("[data-inspector-payload]")?.textContent;
+    expect(payload()).toContain("Project guidance");
+    const input = view.querySelector("input")!;
+    for (const [query, text] of [["ahead", "Plan details"], ["FIND_NOTES", "write"], ["Remember", "MEMORY.md"], ["Only real", "Saved facts"], ["guidance", "AGENTS.md"]]) {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, query);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(payload()).toContain(text);
+    }
+    await click('[data-breakdown-segment="tools_and_mcp"]');
+    expect(payload()).toContain("find_notes");
+    expect(mocks.api).toHaveBeenCalledOnce();
+    await click("[data-insights-back]");
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("falls back to the existing catalog and injected text on an older node", async () => {
+    mocks.api.mockRejectedValue({ status: 404 });
+    const session: Session = { ...baseSession, context_breakdown: {
+      source: "estimated", system_and_rules: 400, tools_and_mcp: 100,
+      mcp_servers: [{ name: "docs", eager_tools: 0, lazy_tools: 24, estimated_tokens: 60 }],
+      rule_sources: [{ label: "AGENTS.md", estimated_tokens: 120 }, { label: "skills", estimated_tokens: 30 }],
+    } };
+    await mount(<SessionInsightsPopover anchor={{ current: host }} session={session} items={visible} onClose={() => {}} />);
+    await click('[data-breakdown-row="tools_and_mcp"] button');
+    expect(document.querySelector("[data-inspector-payload]")?.textContent).toContain("docs");
+    expect(document.querySelector("[data-inspector-tree]")?.textContent).toContain("AGENTS.md");
+    expect(document.querySelector("[data-inspector-tree]")?.textContent).toContain("250");
+    await click('[data-inspector-segment="context"]');
+    expect(document.querySelector("[data-inspector-payload]")?.textContent).toContain("Only real text");
+    expect(mocks.toast).not.toHaveBeenCalled();
+  });
+
   it("does not show unreported categories as zero or label a partial total as dominant", async () => {
     const session: Session = { ...baseSession, context_tokens: 40_000, context_window: 100_000,
       context_breakdown: { source: "estimated", conversation: 3_000, tool_outputs: 37_000, free: 60_000 } };
     await mount(<SessionInsightsPopover anchor={{ current: host }} session={session}
       items={[{ id: "s", seq: 1, role: "system", kind: "text", text: "Recorded event" }]} onClose={() => {}} />);
-    for (const key of ["system_and_rules", "tools_and_mcp", "persona_context"]) {
+    for (const key of ["system_and_rules", "skills", "tools_and_mcp", "injections"]) {
       const row = document.querySelector(`[data-breakdown-row="${key}"]`)!;
       expect(row.textContent).toContain(t("chat-sessioninsights.breakdown_not_reported"));
       expect(row.textContent).not.toContain("0%");
     }
     expect(document.querySelector("[data-breakdown-top-consumer]")).toBeNull();
     await click('[data-breakdown-row="system_and_rules"] button');
-    expect(document.querySelector("[data-inspector-unavailable]")).not.toBeNull();
+    expect(document.querySelector('[data-inspector-group="system_and_rules"]')?.textContent).toContain("—");
     expect(document.querySelector('[data-inspector-segment="system"]')?.textContent).not.toContain("0%");
   });
 
-  it("opens tool output separately in Labs and returns to the originating control on Escape", async () => {
+  it("opens tool output separately in Labs and returns to chat on Escape", async () => {
     localStorage.setItem(SESSION_INSIGHTS_LAB_KEY, "1");
     const close = vi.fn();
     try {
@@ -612,15 +727,12 @@ describe("progressive context inspector", () => {
       expect(document.querySelector('[data-breakdown-row="system_and_rules"]')?.textContent).toContain("0%");
       expect(document.querySelector('[data-breakdown-row="tool_outputs"]')?.textContent).toContain("37K");
       await click('[data-breakdown-row="tool_outputs"] button');
-      expect(document.activeElement).toBe(document.querySelector("[data-insights-back]"));
-      await click('[data-inspector-segment="tool"] button');
+      expect(document.activeElement).toBe(document.querySelector("[data-context-inspector]"));
+      await click('[data-inspector-segment="tool"]');
       const payload = document.querySelector("[data-inspector-payload]")!;
       expect(payload.textContent).toContain("<script>bad()</script>");
       expect(payload.textContent).not.toContain("notes.txt");
       expect(payload.querySelector("script")).toBeNull();
-      await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
-      expect(close).not.toHaveBeenCalled();
-      expect(document.activeElement).toBe(document.querySelector('[data-breakdown-row="tool_outputs"] button'));
       await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
       expect(close).toHaveBeenCalledOnce();
     } finally {
@@ -628,26 +740,15 @@ describe("progressive context inspector", () => {
     }
   });
 
-  it("drills down from rows, switches all four categories, previews real text, and returns to the compact overview", async () => {
-    await mount(<SessionInsightsPopover anchor={{ current: host }} session={baseSession} items={visible} onClose={() => {}} />);
-    expect(document.querySelector("[data-context-inspector]")).toBeNull();
-    await click('[data-breakdown-row="persona_context"] button');
-    expect(document.querySelector("[data-context-inspector]")).not.toBeNull();
-    expect(document.querySelector("[data-insights-tokens]")).toBeNull();
-    expect(document.querySelector("[data-inspector-payload]")).toBeNull();
-    await click('[data-inspector-segment="context"] button');
+  it("opens the injection reader directly and returns to chat from the meter", async () => {
+    await mount(<ContextMeter session={baseSession} items={visible} />);
+    await act(async () => host.querySelector("button")!.click());
+    await waitForPopover();
+    await click('[data-breakdown-row="injections"] button');
     expect(document.querySelector("[data-inspector-payload]")?.textContent).toContain("Only real text");
-    const switches = [...document.querySelectorAll<HTMLButtonElement>('[data-context-inspector] [aria-pressed]')];
-    expect(switches).toHaveLength(4);
-    for (const button of switches) {
-      await act(async () => button.click());
-      expect(button.getAttribute("aria-pressed")).toBe("true");
-      expect(document.querySelectorAll('[data-context-inspector] [aria-pressed="true"]')).toHaveLength(1);
-      expect(document.querySelector("[data-inspector-payload]")).toBeNull();
-    }
-    await act(async () => document.querySelector<HTMLButtonElement>("[data-context-inspector] button")!.click());
+    await click("[data-insights-back]");
     expect(document.querySelector("[data-context-inspector]")).toBeNull();
-    expect(document.querySelector("[data-insights-breakdown]")).not.toBeNull();
+    expect(document.querySelector("[data-session-insights]")).toBeNull();
   });
   it("opens from a bar, truncates unsafe large output as text, and closes before jumping to the actual call", async () => {
     const events: string[] = [];
@@ -655,12 +756,13 @@ describe("progressive context inspector", () => {
     await act(async () => host.querySelector<HTMLButtonElement>("button")!.click());
     await waitForPopover();
     await click('[data-breakdown-segment="turns_and_outputs"]');
-    await click('[data-inspector-top] [data-inspector-segment="tool"] button');
-    const payload = document.querySelector<HTMLElement>("[data-inspector-top] [data-inspector-payload]")!;
+    await click('[data-inspector-top] > button');
+    await click('[data-inspector-top] [data-inspector-segment="tool"]');
+    const payload = document.querySelector<HTMLElement>("[data-inspector-payload]")!;
     expect(payload.querySelector("pre")!.textContent!.length).toBeLessThanOrEqual(6000);
     expect(payload.querySelector("script")).toBeNull();
     expect(payload.textContent).toContain(t("chat-sessioninsights.inspector_truncated"));
-    await click('[data-inspector-top] [data-inspector-payload] button');
+    await click('[data-inspector-payload] button');
     expect(events).toEqual(["close", "call"]);
     expect(document.querySelector("[data-session-insights]")).toBeNull();
   });
@@ -668,17 +770,16 @@ describe("progressive context inspector", () => {
     const onClose = vi.fn();
     await mount(<SessionInsightsPopover anchor={{ current: host }} session={{ ...baseSession, context_breakdown: { source: "estimated", system_and_rules: 100, tools_and_mcp: 200, conversation: 300, tool_outputs: 0 } }} items={[]} onClose={onClose} />);
     await click('[data-breakdown-row="system_and_rules"] button');
-    await click('[data-inspector-segment="runtime"] button');
+    await click('[data-inspector-segment="runtime"]');
     expect(document.querySelector("[data-inspector-payload]")?.textContent).toContain(t("chat-sessioninsights.inspector_runtime_missing"));
     expect(document.querySelector("[data-inspector-payload] pre")).toBeNull();
-    const buttons = document.querySelectorAll<HTMLButtonElement>('[data-context-inspector] [aria-pressed]');
-    await act(async () => buttons[2].click());
     expect(document.querySelector("[data-context-inspector]")?.textContent).toContain(t("chat-sessioninsights.inspector_empty"));
     await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
     expect(onClose).toHaveBeenCalledTimes(1);
     await mount(<SessionInsightsPopover anchor={{ current: host }} session={baseSession} items={visible} onClose={onClose} />);
-    await act(async () => document.querySelectorAll<HTMLButtonElement>('[data-context-inspector] [aria-pressed]')[3].click());
-    await click('[data-inspector-top] [data-inspector-segment="tool"] button');
+    await click('[data-inspector-group="turns_and_outputs"] > button');
+    await click('[data-inspector-top] > button');
+    await click('[data-inspector-top] [data-inspector-segment="tool"]');
     expect(document.querySelector("[data-inspector-payload] button")).toBeNull();
   });
 });
@@ -691,19 +792,23 @@ describe("context inspector review regressions", () => {
     expect(document.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("95");
     expect(document.querySelector('[data-breakdown-row="free"]')).toBeNull();
     expect(document.querySelector('[data-breakdown-source="estimated"]')).not.toBeNull();
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-insights-expand]")!.click());
+    const bar = document.querySelector("[data-context-inspector] [data-insights-stacked-bar]")!;
+    const filled = [...bar.querySelectorAll<HTMLElement>("[data-breakdown-segment], [data-inspector-unattributed]")];
+    expect(filled.reduce((sum, item) => sum + parseFloat(item.style.width), 0)).toBeCloseTo(95);
   });
-  it("preserves exact overview telemetry while labeling the opened attribution as estimated", async () => {
+  it("marks the split of exact totals into transcript estimates and keeps headroom", async () => {
     const items: Item[] = [{ id: "u", seq: 1, role: "user", kind: "text", text: '<persona-context kind="memory">visible</persona-context>hi' }];
     await mount(<SessionInsightsPopover anchor={{ current: host }} session={{ ...baseSession, context_breakdown: {
       source: "exact", system_and_rules: 1000, tools_and_mcp: 2000, conversation: 3000, tool_outputs: 4000,
     } }} items={items} onClose={() => {}} />);
-    expect(document.querySelector('[data-breakdown-source="exact"]')).not.toBeNull();
-    expect(document.querySelector('[data-breakdown-row="conversation"]')?.textContent).toContain("3K");
-    expect(document.querySelector('[data-breakdown-row="conversation"]')?.textContent).not.toContain("~");
+    expect(document.querySelector('[data-breakdown-source="estimated"]')).not.toBeNull();
+    expect(document.querySelector('[data-breakdown-row="injections"]')?.textContent).toContain("~");
+    expect(document.querySelector('[data-breakdown-row="conversation"]')?.textContent).toContain("~");
     expect(document.querySelector('[data-breakdown-row="free"]')?.textContent).toContain("190K");
     await act(async () => document.querySelector<HTMLButtonElement>('[data-breakdown-segment="conversation"]')!.click());
     expect(document.querySelector('[data-context-inspector]')?.textContent).toContain(t("chat-sessioninsights.inspector_scope"));
-    expect(document.querySelectorAll('[data-context-inspector] [aria-pressed]')).toHaveLength(4);
+    expect(document.querySelectorAll("[data-inspector-group]")).toHaveLength(6);
   });
   it("keeps Assistant segment labels plain and category labels on one line", async () => {
     await mount(<SessionInsightsPopover anchor={{ current: host }} session={{ ...baseSession, assistant: true }}
@@ -712,7 +817,7 @@ describe("context inspector review regressions", () => {
     const inspector = document.querySelector('[data-context-inspector]')!;
     expect(inspector.textContent).not.toMatch(/R--|INJ|RW\+/);
     expect(inspector.textContent).toContain(t("chat-sessioninsights.inspector_label_RW+"));
-    expect(inspector.querySelectorAll('[aria-pressed] .truncate')).toHaveLength(4);
+    expect(inspector.querySelectorAll("[data-inspector-group] > button .truncate")).toHaveLength(5);
   });
   it("leaves initial focus to the modal hook and refocuses only when the category changes", async () => {
     const focus = vi.spyOn(HTMLElement.prototype, "focus");
@@ -721,8 +826,488 @@ describe("context inspector review regressions", () => {
       const dialog = document.querySelector('[data-session-insights]')!;
       expect(focus.mock.contexts.filter(el => el === dialog)).toHaveLength(1);
       await act(async () => document.querySelector<HTMLButtonElement>('[data-breakdown-row="turns_and_outputs"] button')!.click());
-      expect(focus.mock.contexts.filter(el => el === dialog)).toHaveLength(2);
-      expect(document.activeElement).toBe(dialog);
+      expect(document.activeElement).toBe(document.querySelector("[data-context-inspector]"));
     } finally { focus.mockRestore(); }
+  });
+
+  it("scopes logical conversations to the active segment, renders Markdown/JSON/handoff cleanly, distinguishes duplicate rules, and toggles Send order", async () => {
+    const session: Session = {
+      ...baseSession,
+      agent: "codex",
+      assistant: true,
+      context_breakdown: {
+        source: "estimated",
+        system_and_rules: 300,
+        tools_and_mcp: 120,
+        conversation: 400,
+        tool_outputs: 200,
+      },
+    };
+    const mergedItems: Item[] = [
+      { id: "old-u", seq: 1, role: "user", kind: "text", retired_segment: true, text: '<persona-context kind="owner-request">Prior channel prompt</persona-context>Old AGY message' },
+      { id: "old-tool", seq: 2, role: "assistant", kind: "tool_use", retired_segment: true, tool_name: "old_tool", tool_use_id: "old-c" },
+      { id: "old-res", seq: 3, role: "user", kind: "tool_result", retired_segment: true, tool_use_id: "old-c", text: "Old output" },
+      { id: "segment:seg2:u1", seq: 4, role: "user", kind: "text", text: '<persona-context>Snapshot details</persona-context>Active Codex question' },
+      { id: "segment:seg2:call1", seq: 5, role: "assistant", kind: "tool_use", tool_name: "mcp__persona__kb_search", tool_use_id: "c2", tool_input: { query: "inspector", limit: 5 } },
+      { id: "segment:seg2:res1", seq: 6, role: "user", kind: "tool_result", tool_use_id: "c2", text: '{"count":2,"items":["a","b"]}' },
+    ];
+    mocks.api.mockResolvedValue({
+      active_segment_id: "seg2",
+      active_segment_ordinal: 2,
+      rules: [
+        { id: "global-AGENTS.md", label: "AGENTS.md", scope: "global", estimated_tokens: 60, preview: "# Global Guidance\nUse **tokens**.", truncated: false },
+        { id: "assistant-AGENTS.md", label: "AGENTS.md", scope: "assistant", estimated_tokens: 40, preview: "# Assistant Guidance", truncated: false },
+      ],
+      mcp_servers: [
+        { name: "persona", eager_tools: 2, lazy_tools: 1, estimated_tokens: 40, eager_tool_names: ["kb_search", "persona_tool_call"], lazy_tool_names: ["todo_list"] },
+      ],
+      injections: [
+        { id: "runtime-injection-0", label: "Conversation continuity", scope: "runtime", kind: "context", estimated_tokens: 55, preview: "## Handoff\nContinuing on Codex.", truncated: false },
+      ],
+    });
+    await mount(<SessionInsightsPopover anchor={{ current: host }} session={session} items={mergedItems} assistant onClose={() => {}} />);
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-insights-expand]")!.click());
+    const inspector = document.querySelector("[data-context-inspector]")!;
+    const tree = inspector.querySelector("[data-inspector-tree]")!;
+
+    // Prior segment content never bleeds into the inspector tree.
+    expect(tree.textContent).not.toContain("Old AGY message");
+    expect(tree.textContent).not.toContain("Prior channel prompt");
+    expect(tree.textContent).not.toContain("old_tool");
+
+    // Distinct single-line names replace repeated scope headings and tags.
+    const ruleGroup = inspector.querySelector('[data-inspector-group="system_and_rules"]')!;
+    const rules = [...ruleGroup.querySelectorAll('[data-inspector-segment="system"]')].map(el => el.textContent);
+    expect(rules).toHaveLength(2);
+    expect(rules[0]).toContain(t("chat-sessioninsights.inspector_rules_global"));
+    expect(rules[1]).toContain(t("chat-sessioninsights.inspector_rules_assistant"));
+    expect(ruleGroup.textContent).not.toContain("AGENTS.md");
+    expect(ruleGroup.querySelector("[data-inspector-row-tag]")).toBeNull();
+
+    // Rules render inside the Markdown container instead of a plain raw <pre>.
+    const reader = inspector.querySelector("[data-inspector-payload]")!;
+    expect(reader.querySelector("[data-inspector-markdown]")).not.toBeNull();
+    expect(reader.textContent).toContain("Global Guidance");
+    expect(reader.textContent).toContain("AGENTS.md");
+
+    // Runtime handoff + live snapshot show distinct semantic titles and clean chips without raw XML clutter.
+    const injGroup = inspector.querySelector('[data-inspector-group="injections"]')!;
+    expect(injGroup.textContent).toContain(t("chat-sessioninsights.inspector_inj_handoff"));
+    expect(injGroup.textContent).toContain(t("chat-sessioninsights.inspector_inj_snapshot"));
+    const snapshotBtn = [...injGroup.querySelectorAll<HTMLButtonElement>('[data-inspector-segment]')].find(btn => btn.textContent?.includes(t("chat-sessioninsights.inspector_inj_snapshot")))!;
+    await act(async () => snapshotBtn.click());
+    const snapReader = inspector.querySelector("[data-inspector-payload]")!;
+    expect(snapReader.textContent).toContain("Snapshot details");
+    expect(snapReader.textContent).not.toContain("<persona-context>");
+
+    // Tool call pretty-prints JSON cleanly.
+    await act(async () => inspector.querySelector<HTMLButtonElement>('[data-inspector-group="turns_and_outputs"] > button')!.click());
+    const replies = inspector.querySelector<HTMLButtonElement>("[data-inspector-turn] button[aria-expanded]")!;
+    expect(replies.getAttribute("aria-expanded")).toBe("false");
+    expect(inspector.querySelector('[data-inspector-turn] [data-inspector-segment="tool"]')).toBeNull();
+    await act(async () => replies.click());
+    const toolBtn = inspector.querySelector<HTMLButtonElement>('[data-inspector-group="turns_and_outputs"] [data-inspector-segment="tool"]')!;
+    await act(async () => toolBtn.click());
+    const jsonPre = inspector.querySelector<HTMLPreElement>('[data-inspector-payload] pre[data-inspector-json="true"]');
+    expect(jsonPre?.textContent).toContain('"query": "inspector"');
+    expect(jsonPre?.textContent).toContain('\n  "limit": 5');
+
+    // Send order collapsible section starts collapsed (no extra top-bar toggle) and expands in exact chronological send order without top-5 hoisting.
+    const orderGroup = inspector.querySelector<HTMLElement>("[data-inspector-order-group]")!;
+    const orderToggle = orderGroup.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(orderToggle.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => orderToggle.click());
+    expect(orderToggle.getAttribute("aria-expanded")).toBe("true");
+    const orderList = orderGroup.querySelector("[data-inspector-order-list]")!;
+    expect(orderList).not.toBeNull();
+    expect(orderList.querySelector("[data-inspector-top]")).toBeNull();
+    const orderTexts = [...orderList.querySelectorAll<HTMLButtonElement>("[data-inspector-segment]")].map(b => b.textContent ?? "");
+    const ruleIdx = orderTexts.findIndex(text => text.includes("AGENTS.md"));
+    const mcpIdx = orderTexts.findIndex(text => text.includes("persona"));
+    const handoffIdx = orderTexts.findIndex(text => text.includes(t("chat-sessioninsights.inspector_inj_handoff")));
+    const questionIdx = orderTexts.findIndex(text => text.includes("Active Codex question"));
+    expect(ruleIdx).toBeGreaterThanOrEqual(0);
+    expect(ruleIdx).toBeLessThan(mcpIdx);
+    expect(mcpIdx).toBeLessThan(handoffIdx);
+    expect(handoffIdx).toBeLessThan(questionIdx);
+    // Clicking an entry inside Send order opens it in the right-hand Reader.
+    const handoffOrderBtn = [...orderList.querySelectorAll<HTMLButtonElement>("[data-inspector-segment]")][handoffIdx];
+    await act(async () => handoffOrderBtn.click());
+    expect(inspector.querySelector("[data-inspector-payload]")?.textContent).toContain("Continuing on Codex.");
+  });
+});
+
+describe("Issue #37790 context clarity, unattributed gray segment, hints, and i18n", () => {
+  it("shows explicit scope headers and subtitles for current context window vs cumulative usage in both classic and lab layouts", async () => {
+    const anchor = { current: host };
+    for (const labMode of [false, true]) {
+      if (labMode) localStorage.setItem(SESSION_INSIGHTS_LAB_KEY, "1");
+      else localStorage.removeItem(SESSION_INSIGHTS_LAB_KEY);
+      try {
+        await mount(<SessionInsightsPopover anchor={anchor} session={baseSession} items={sampleItems} onClose={() => {}} />);
+        const dialog = document.querySelector("[data-session-insights]")!;
+        expect(dialog.querySelector("[data-insights-context-title]")?.textContent).toBe(t("chat-sessioninsights.context_section"));
+        expect(dialog.querySelector("[data-insights-context-scope]")?.textContent).toBe(t("chat-sessioninsights.context_scope_hint"));
+        // Cumulative scope hint is visible in the DisclosureSection header even while collapsed
+        const tokensFold = dialog.querySelector("[data-insights-tokens]")!;
+        expect(tokensFold.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe("false");
+        expect(tokensFold.querySelector("[data-insights-tokens-scope]")?.textContent).toBe(t("chat-sessioninsights.tokens_scope_hint"));
+
+        // When earlier pages or earlier engine stretches are unloaded, show the explicit partial-history scope hint
+        await mount(<SessionInsightsPopover anchor={anchor} session={baseSession} items={sampleItems} hasUnloadedHistory onClose={() => {}} />);
+        const partialScope = document.querySelector("[data-insights-tokens-scope]")?.textContent;
+        expect(partialScope).toBe(t("chat-sessioninsights.tokens_scope_hint_partial"));
+      } finally {
+        localStorage.removeItem(SESSION_INSIGHTS_LAB_KEY);
+      }
+    }
+  });
+
+  it("renders a neutral gray unattributed segment and matching legend row instead of collapsing to a solid blue bar, and handles zero, negative, and missing breakdown boundaries", async () => {
+    const anchor = { current: host };
+
+    // 1. Positive gap on partial breakdown: 100K reported context vs 40K attributed -> 20% colored + 30% gray = 50%
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          context_tokens: 100_000,
+          context_window: 200_000,
+          context_breakdown: {
+            source: "estimated",
+            system_and_rules: 10_000,
+            conversation: 30_000,
+          },
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    const bar = document.querySelector("[data-insights-stacked-bar]")!;
+    expect(bar).not.toBeNull();
+    expect(document.querySelector('[role="progressbar"]')).toBeNull();
+    const graySeg = bar.querySelector<HTMLElement>("[data-inspector-unattributed]")!;
+    expect(graySeg).not.toBeNull();
+    expect(parseFloat(graySeg.style.width)).toBeCloseTo(30);
+    const allSegs = [...bar.querySelectorAll<HTMLElement>("[data-breakdown-segment], [data-inspector-unattributed]")];
+    expect(allSegs.reduce((sum, el) => sum + parseFloat(el.style.width), 0)).toBeCloseTo(50);
+    const unattributedRow = document.querySelector('[data-breakdown-row="unattributed"]')!;
+    expect(unattributedRow).not.toBeNull();
+    expect(unattributedRow.textContent).toContain(t("chat-sessioninsights.breakdown_unattributed"));
+    expect(unattributedRow.textContent).toContain("60K");
+    expect(unattributedRow.textContent).toContain("30%");
+
+    // 2. Zero gap: exact match -> no gray unattributed segment or row
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          context_tokens: 40_000,
+          context_window: 200_000,
+          context_breakdown: {
+            source: "exact",
+            system_and_rules: 10_000,
+            tools_and_mcp: 5_000,
+            conversation: 15_000,
+            tool_outputs: 10_000,
+          },
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    expect(document.querySelector("[data-insights-stacked-bar]")).not.toBeNull();
+    expect(document.querySelector("[data-inspector-unattributed]")).toBeNull();
+    expect(document.querySelector('[data-breakdown-row="unattributed"]')).toBeNull();
+
+    // 3. Negative gap safe clamp (context_tokens < occupiedTokens): no negative width, no gray segment
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          context_tokens: 20_000,
+          context_window: 200_000,
+          context_breakdown: {
+            source: "estimated",
+            system_and_rules: 10_000,
+            tools_and_mcp: 10_000,
+            conversation: 20_000,
+            tool_outputs: 20_000,
+          },
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    expect(document.querySelector("[data-insights-stacked-bar]")).not.toBeNull();
+    expect(document.querySelector("[data-inspector-unattributed]")).toBeNull();
+    expect(document.querySelector('[data-breakdown-row="unattributed"]')).toBeNull();
+
+    // 4. No protocol breakdown -> falls back cleanly to ContextUsageBar
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{ ...baseSession, context_tokens: 100_000, context_window: 200_000, context_breakdown: undefined }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    expect(document.querySelector("[data-insights-stacked-bar]")).toBeNull();
+    expect(document.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("50");
+    expect(document.querySelector('[data-breakdown-row="unattributed"]')).toBeNull();
+  });
+
+  it("shows actionable optimization hints for history vs tools/system top consumers without adding unregistered controls", async () => {
+    const anchor = { current: host };
+    const onCompact = vi.fn().mockResolvedValue(true);
+
+    // History dominates + compact enabled -> shows ready compact hint
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          context_tokens: 80_000,
+          context_window: 200_000,
+          context_breakdown: {
+            source: "exact",
+            system_and_rules: 5_000,
+            tools_and_mcp: 5_000,
+            conversation: 20_000,
+            tool_outputs: 50_000,
+          },
+        }}
+        items={sampleItems}
+        onCompact={onCompact}
+        onClose={() => {}}
+      />,
+    );
+    const compactHint = document.querySelector('[data-breakdown-optimization-hint="tool_outputs"]')!;
+    expect(compactHint.textContent).toBe(t("chat-sessioninsights.breakdown_hint_compact_ready"));
+
+    // History dominates + session running -> shows wait hint
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          status: "working",
+          context_tokens: 80_000,
+          context_window: 200_000,
+          context_breakdown: {
+            source: "exact",
+            system_and_rules: 5_000,
+            tools_and_mcp: 5_000,
+            conversation: 20_000,
+            tool_outputs: 50_000,
+          },
+        }}
+        items={sampleItems}
+        onCompact={onCompact}
+        onClose={() => {}}
+      />,
+    );
+    expect(document.querySelector('[data-breakdown-optimization-hint="tool_outputs"]')?.textContent)
+      .toBe(t("chat-sessioninsights.breakdown_hint_compact_wait"));
+
+    // History dominates + compact unsupported -> shows new-chat hint
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          source_kind: "antigravity",
+          context_tokens: 80_000,
+          context_window: 200_000,
+          context_breakdown: {
+            source: "exact",
+            system_and_rules: 5_000,
+            tools_and_mcp: 5_000,
+            conversation: 20_000,
+            tool_outputs: 50_000,
+          },
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    expect(document.querySelector('[data-breakdown-optimization-hint="tool_outputs"]')?.textContent)
+      .toBe(t("chat-sessioninsights.breakdown_hint_compact_unavailable"));
+
+    // Tools & MCP dominates -> guides user to inspect Tools & MCP row
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          context_tokens: 80_000,
+          context_window: 200_000,
+          context_breakdown: {
+            source: "exact",
+            system_and_rules: 10_000,
+            tools_and_mcp: 50_000,
+            conversation: 10_000,
+            tool_outputs: 10_000,
+          },
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    const toolsHint = document.querySelector('[data-breakdown-optimization-hint="tools_and_mcp"]')!;
+    expect(toolsHint.textContent).toBe(t("chat-sessioninsights.breakdown_hint_inspect_tools"));
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-breakdown-row="tools_and_mcp"] button')!.click();
+    });
+    expect(document.querySelector("[data-context-inspector]")).not.toBeNull();
+    expect(document.querySelector('[data-inspector-group="tools_and_mcp"] > button')?.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("does not give history-specific compact or new-chat advice when unattributed context exceeds every attributed category", async () => {
+    const anchor = { current: host };
+    const unattributedDominatedSession: Session = {
+      ...baseSession,
+      source_kind: "antigravity",
+      context_tokens: 120_000,
+      context_window: 200_000,
+      context_breakdown: {
+        source: "exact",
+        system_and_rules: 5_000,
+        tools_and_mcp: 5_000,
+        conversation: 15_000,
+        tool_outputs: 10_000,
+      },
+    };
+    for (const labMode of [false, true]) {
+      if (labMode) localStorage.setItem(SESSION_INSIGHTS_LAB_KEY, "1");
+      else localStorage.removeItem(SESSION_INSIGHTS_LAB_KEY);
+      try {
+        await mount(
+          <SessionInsightsPopover
+            anchor={anchor}
+            session={unattributedDominatedSession}
+            items={sampleItems}
+            onCompact={vi.fn()}
+            onClose={() => {}}
+          />,
+        );
+        const topRow = document.querySelector('[data-breakdown-top-consumer="unattributed"]')!;
+        expect(topRow).not.toBeNull();
+        expect(topRow.textContent).toContain(t("chat-sessioninsights.breakdown_unattributed"));
+        expect(topRow.textContent).toContain("71%");
+        expect(document.querySelector('[data-breakdown-top-consumer="conversation"]')).toBeNull();
+        const hint = document.querySelector('[data-breakdown-optimization-hint="unattributed"]')!;
+        expect(hint).not.toBeNull();
+        expect(hint.textContent).toBe(t("chat-sessioninsights.breakdown_hint_unattributed"));
+        expect(hint.textContent).not.toBe(t("chat-sessioninsights.breakdown_hint_compact_unavailable"));
+        expect(hint.textContent).not.toBe(t("chat-sessioninsights.breakdown_hint_compact_ready"));
+      } finally {
+        localStorage.removeItem(SESSION_INSIGHTS_LAB_KEY);
+      }
+    }
+  });
+
+  it("uses plain Assistant-safe tools hint without MCP jargon while keeping Agent hint for Agent sessions", async () => {
+    const anchor = { current: host };
+    const toolsHeavyBreakdown = {
+      source: "exact" as const,
+      system_and_rules: 10_000,
+      tools_and_mcp: 50_000,
+      conversation: 10_000,
+      tool_outputs: 10_000,
+    };
+    // Assistant session via session.assistant flag (even without explicit assistant prop)
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          assistant: true,
+          context_tokens: 80_000,
+          context_window: 200_000,
+          context_breakdown: toolsHeavyBreakdown,
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    const assistantHint = document.querySelector('[data-breakdown-optimization-hint="tools_and_mcp"]')!;
+    expect(assistantHint.textContent).toBe(t("chat-sessioninsights.breakdown_hint_inspect_tools_assistant"));
+    expect(assistantHint.textContent).not.toMatch(/\bMCP\b/i);
+
+    // Agent session retains the Agent tools & MCP guidance
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          assistant: false,
+          context_tokens: 80_000,
+          context_window: 200_000,
+          context_breakdown: toolsHeavyBreakdown,
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    const agentHint = document.querySelector('[data-breakdown-optimization-hint="tools_and_mcp"]')!;
+    expect(agentHint.textContent).toBe(t("chat-sessioninsights.breakdown_hint_inspect_tools"));
+  });
+
+  it("provides plain-language copy, loaded-turn usage scope, and consistent keys across en, zh-Hans, and ja", async () => {
+    const prev = currentLanguage();
+    const requiredKeys = [
+      "context_section",
+      "context_scope_hint",
+      "tokens_section",
+      "tokens_scope_hint",
+      "tokens_scope_hint_partial",
+      "breakdown_unattributed",
+      "breakdown_unattributed_hint",
+      "compact_disabled_compacting",
+      "compact_disabled_busy",
+      "compact_disabled_routed",
+      "compact_disabled_blocked",
+      "breakdown_hint_compact_ready",
+      "breakdown_hint_compact_wait",
+      "breakdown_hint_compact_unavailable",
+      "breakdown_hint_inspect_tools",
+      "breakdown_hint_inspect_tools_assistant",
+      "breakdown_hint_inspect_system",
+      "breakdown_hint_inspect_injections",
+      "breakdown_hint_unattributed",
+      "inspector_kind_runtime",
+      "inspector_prompt",
+      "inspector_runtime_missing",
+    ] as const;
+
+    // Verify locale key parity across en, zh-Hans, and ja (allowing CLDR plural *_one only in en)
+    const nonPluralOne = (keys: string[]) => keys.filter((k) => !k.endsWith("_one")).sort();
+    expect(nonPluralOne(Object.keys(zhHansLocale))).toEqual(nonPluralOne(Object.keys(enLocale)));
+    expect(nonPluralOne(Object.keys(jaLocale))).toEqual(nonPluralOne(Object.keys(enLocale)));
+
+    try {
+      for (const lang of ["en", "zh-Hans", "ja"] as const) {
+        await initI18n(lang);
+        for (const key of requiredKeys) {
+          const val = t(`chat-sessioninsights.${key}`);
+          expect(val, `${lang}:${key}`).toBeTruthy();
+          expect(val, `${lang}:${key}`).not.toContain("chat-sessioninsights.");
+        }
+        // Cumulative usage labels must qualify loaded turns and not claim all turns in the segment
+        expect(t("chat-sessioninsights.tokens_scope_hint")).not.toMatch(/All turns|全部轮次|全ターン/i);
+        expect(t("chat-sessioninsights.tokens_section")).not.toMatch(/Cumulative session usage|累计会话用量|累計セッション使用量/);
+        // Assistant optimization hints must stay free of MCP jargon across all locales
+        expect(t("chat-sessioninsights.breakdown_hint_inspect_tools_assistant")).not.toMatch(/MCP/i);
+        expect(t("chat-sessioninsights.breakdown_hint_unattributed")).not.toMatch(/MCP/i);
+        expect(t("chat-sessioninsights.inspector_kind_runtime")).not.toMatch(/Runtime base|运行时基线|ランタイムの基準値/);
+        expect(t("chat-sessioninsights.inspector_prompt")).not.toMatch(/Built-in runtime prompt|运行时内置私有提示词|ランタイム内蔵プロンプト/);
+      }
+    } finally {
+      await initI18n(prev);
+    }
   });
 });

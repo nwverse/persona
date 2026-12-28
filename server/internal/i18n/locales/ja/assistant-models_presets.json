@@ -17,6 +17,17 @@
   "desc_minimax": "minimax.cn、中国本土のアカウントが必要",
   "name_minimax_intl": "MiniMax",
   "desc_minimax_intl": "MiniMax の国際版、従量課金",
+  "name_volcengine": "Volcengine Ark",
+  "desc_volcengine": "Volcengine の Ark プラットフォーム、従量課金",
+  "name_volcengine_coding": "Volcengine Ark Coding Plan",
+  "desc_volcengine_coding": "Volcengine Ark の Coding Plan サブスクリプション。専用キーの利用量はこのプランのエンドポイントでのみプランに算入されます",
+  "name_volcengine_agent": "Volcengine Ark Agent Plan",
+  "desc_volcengine_agent": "Volcengine Ark の Agent Plan サブスクリプション。専用キーの利用量はこのプランのエンドポイントでのみプランに算入されます",
+  "group_volcengine": "Volcengine Ark",
+  "group_desc_volcengine": "Volcengine の Ark プラットフォーム。従量課金と各プランで専用キーを使用します",
+  "variant_volcengine": "従量課金",
+  "variant_volcengine_coding": "Coding Plan",
+  "variant_volcengine_agent": "Agent Plan",
   "name_grok": "Grok",
   "desc_grok": "xAI、従量課金。メインチャットと Agents では使えません"
 }

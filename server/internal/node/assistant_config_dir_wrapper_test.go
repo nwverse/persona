@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
 
 // A wrapper launcher that sets its own CLAUDE_CONFIG_DIR only ever opens its own profile. A conversation whose recorded
@@ -26,6 +28,7 @@ func TestAssistantResumeWithoutARecordedCopyStaysInTheWrapperProfile(t *testing.
 			os.Unsetenv("CLAUDE_CONFIG_DIR")
 			profile := filepath.Join(n.home, ".config", "claude-code", "profiles", "work")
 			writeFile(t, filepath.Join(n.home, ".zshrc"), `function work { CLAUDE_CONFIG_DIR=`+shellQuote(profile)+` command claude "$@"; }`+"\n")
+			settleFile(t, filepath.Join(n.home, ".zshrc"))
 			cwd := filepath.Join(n.dir, "assistant")
 			id := "a5500000-0000-4000-8000-000000000401"
 			wrapperCopy := scenario == "wrapper-holds-older-copy"
@@ -65,7 +68,7 @@ func TestAssistantResumeWithoutARecordedCopyStaysInTheWrapperProfile(t *testing.
 func TestAssistantResumeIntoTheDefaultProfileReadsItsModelSetting(t *testing.T) {
 	f, real := resumeTest(t)
 	n := f.n
-	for _, k := range claudeModelVars {
+	for _, k := range nodeassistant.ClaudeModelVars() {
 		t.Setenv(k, "")
 	}
 	managed, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs

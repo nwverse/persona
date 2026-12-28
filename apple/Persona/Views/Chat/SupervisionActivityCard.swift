@@ -1,6 +1,43 @@
 import MarkdownUI
 import SwiftUI
 
+/// The card as a message of the chat, with its actions. A digest the page cut is read whole before they take its words.
+struct SupervisionActivityMessage: View {
+    var activity: SupervisionActivity
+    var parent: SessionKey
+    var pinKey: String
+
+    @Environment(\.loadFullText) private var loadFullText
+    @Environment(\.rowMemoScope) private var memoScope
+    /// All of its words, once an action or the opened card read them.
+    @State private var loaded: (key: String, words: String)?
+
+    private var item: Item { activity.item }
+    private var renderKey: String { RowMemo.renderKey(memoScope, item) }
+    private var words: String? { item.fullSize != nil && loaded?.key == renderKey ? loaded?.words : nil }
+
+    var body: some View {
+        let words = words
+        SupervisionActivityCard(activity: activity, parent: parent, pinKey: pinKey, onFullText: keep)
+            .messageActionBar(id: item.id, text: words ?? activity.rawText, isUser: false, date: item.ts,
+                              from: MessageSource(kind: "supervision").displayLabel, starItem: item,
+                              rest: item.fullSize != nil && words == nil ? rest : nil)
+    }
+
+    private var rest: MessageRest {
+        MessageRest(read: {
+            guard let text = try await loadFullText?(item.id), !text.isEmpty else { throw URLError(.resourceUnavailable) }
+            keep(text)
+            return text
+        }, words: { [item] in SupervisionActivity.rawText(of: item, full: $0) })
+    }
+
+    private func keep(_ full: String) {
+        guard !full.isEmpty else { return }
+        loaded = (renderKey, SupervisionActivity.rawText(of: item, full: full))
+    }
+}
+
 /// The same disclosure is used in the timeline and Background Activity. Replies and work disclosures remain separate rows.
 struct SupervisionActivityCard: View {
     var activity: SupervisionActivity
@@ -8,6 +45,8 @@ struct SupervisionActivityCard: View {
     var pinKey: String
     var expanded: Bool? = nil
     var toggleExpanded: (() -> Void)? = nil
+    /// The whole text of a digest the page cut, when the opened card has read it.
+    var onFullText: ((String) -> Void)? = nil
 
     @Environment(\.chatPin) private var pin
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -42,7 +81,7 @@ struct SupervisionActivityCard: View {
 
             if open {
                 Divider()
-                SupervisionActivityDetails(activity: activity, parent: parent, pinKey: pinKey)
+                SupervisionActivityDetails(activity: activity, parent: parent, pinKey: pinKey, onFullText: onFullText)
                     .padding(Theme.Space.m)
             }
         }
@@ -108,6 +147,7 @@ private struct SupervisionActivityDetails: View {
     let activity: SupervisionActivity
     let parent: SessionKey
     let pinKey: String
+    let onFullText: ((String) -> Void)?
 
     @Environment(\.loadFullText) private var loadFullText
     @State private var fullText: String?
@@ -160,6 +200,7 @@ private struct SupervisionActivityDetails: View {
             prompt = parsed
             contexts = context.refs
             fullText = context.rest
+            onFullText?(raw)
         } catch {
             guard !Task.isCancelled else { return }
             loadError = error.shown ?? String(localized: "Can't reach the hub")
@@ -302,7 +343,7 @@ private struct SupervisionDetailMarkdown: View {
     var body: some View {
         Group {
             if ready == text {
-                Markdown(MarkdownMemo.content(text))
+                Markdown(MarkdownMemo.lines(text))
                     .markdownSoftBreakMode(.lineBreak)
                     .markdownTheme(.persona)
                     .readingContent()
@@ -318,6 +359,6 @@ private struct SupervisionDetailMarkdown: View {
     }
 
     @concurrent private static func warm(_ text: String) async {
-        _ = MarkdownMemo.content(text)
+        _ = MarkdownMemo.lines(text)
     }
 }

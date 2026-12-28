@@ -30,7 +30,7 @@ const (
 
 // docWriteLedgerEntry is the strictly zero-PII on-disk JSONL wire shape stored in
 // outbound_doc_writes.jsonl. It persists only hashed document keys, hashed account scopes, closed
-// enums, timestamps, revision tags, and sanitized tool names — never raw URLs, titles, or prose.
+// enums, timestamps, revision tags, and sanitized tool names - never raw URLs, titles, or prose.
 type docWriteLedgerEntry struct {
 	DocKeyHash       string `json:"doc_key_hash"`
 	LastWrittenAt    string `json:"last_written_at"`
@@ -87,14 +87,95 @@ func compositeLedgerKey(docKeyHash, accountScopeHash string, scope visiblewrite.
 	return docKeyHash + "\x00" + accountScopeHash + "\x00" + scope.String()
 }
 
-// HashDocKey32 returns the first 32 lowercase hex chars of SHA-256(normalizedDocKey), or "" if empty.
-func HashDocKey32(rawDocKey string) string {
-	norm := NormalizeDocKey(rawDocKey)
+// hashNormalizedDocKey32 returns the first 32 lowercase hex chars of
+// SHA-256(norm), or "" when norm is empty. Lookup hashes an already-normalized
+// key directly: re-normalizing a canonical "url:..." key would parse "url:" as
+// a scheme without a host and discard it.
+func hashNormalizedDocKey32(norm string) string {
 	if norm == "" {
 		return ""
 	}
 	sum := sha256.Sum256([]byte(norm))
 	return hex.EncodeToString(sum[:])[:docKeyHashHexLen]
+}
+
+// HashDocKey32 returns the first 32 lowercase hex chars of SHA-256(normalizedDocKey), or "" if empty.
+func HashDocKey32(rawDocKey string) string {
+	return hashNormalizedDocKey32(NormalizeDocKey(rawDocKey))
+}
+
+// trimCanonicalDocPath removes trailing slashes and trailing whitespace from a
+// normalized document path and defaults an empty path to "/". Applying the same
+// rule to http(s) URLs and canonical "url:" keys keeps NormalizeDocKey idempotent.
+func trimCanonicalDocPath(rawPath string) string {
+	clean := strings.TrimRightFunc(rawPath, func(r rune) bool { return r == '/' || unicode.IsSpace(r) })
+	if clean == "" {
+		return "/"
+	}
+	return clean
+}
+
+// validCanonicalURLHost reports whether host is a lowercase, port-free host
+// with no whitespace, control characters or URL authority delimiters.
+func validCanonicalURLHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if strings.Count(host, ":") == 1 {
+		return false
+	}
+	for _, r := range host {
+		if r <= 0x20 || r == 0x7f || r == '?' || r == '#' || r == '@' || r == '\\' || r == '[' || r == ']' {
+			return false
+		}
+	}
+	return true
+}
+
+// validCanonicalURLPath reports whether rawPath carries no control characters
+// or query/fragment delimiters.
+func validCanonicalURLPath(rawPath string) bool {
+	for _, r := range rawPath {
+		if r < 0x20 || r == 0x7f || r == '?' || r == '#' {
+			return false
+		}
+	}
+	return true
+}
+
+// escapeCanonicalURLPath percent-encodes bytes that would fail canonical "url:"
+// validation or collide with existing canonical escapes: '%', '?', '#', and ASCII
+// control bytes. All other bytes, including UTF-8, stay unchanged so existing
+// normalized keys remain identical and normalization stays idempotent.
+func escapeCanonicalURLPath(cleanPath string) string {
+	needsEscape := false
+	for i := 0; i < len(cleanPath); i++ {
+		if canonicalURLPathByteNeedsEscape(cleanPath[i]) {
+			needsEscape = true
+			break
+		}
+	}
+	if !needsEscape {
+		return cleanPath
+	}
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(cleanPath) + 8)
+	for i := 0; i < len(cleanPath); i++ {
+		c := cleanPath[i]
+		if canonicalURLPathByteNeedsEscape(c) {
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0f])
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func canonicalURLPathByteNeedsEscape(c byte) bool {
+	return c == '%' || c == '?' || c == '#' || c < 0x20 || c == 0x7f
 }
 
 // NormalizeDocKey normalizes a document URL or canonical doc reference into a deterministic,
@@ -103,6 +184,7 @@ func HashDocKey32(rawDocKey string) string {
 //     `feishu:docx/<token>`, `feishu:docs/<token>`, or `feishu:wiki/<token>` (subdomain-independent
 //     so node `/open-apis/docx/...` writes match shared URLs with zero live RPCs).
 //   - Existing canonical `feishu:<kind>/<token>` keys are preserved cleanly.
+//   - Existing canonical `url:<lower-host><clean-path>` keys are validated and preserved cleanly.
 //   - Other http(s) URLs normalize to `url:<lower-host><clean-path>` with query and fragment stripped.
 func NormalizeDocKey(raw string) string {
 	s := strings.TrimSpace(raw)
@@ -119,21 +201,37 @@ func NormalizeDocKey(raw string) string {
 		}
 		return ""
 	}
+	if strings.HasPrefix(s, "url:") {
+		rest := strings.TrimPrefix(s, "url:")
+		host, restPath, ok := strings.Cut(rest, "/")
+		if !ok {
+			return ""
+		}
+		host = strings.ToLower(host)
+		rawPath := "/" + restPath
+		if !validCanonicalURLHost(host) || !validCanonicalURLPath(rawPath) {
+			return ""
+		}
+		cleanPath := trimCanonicalDocPath(rawPath)
+		if isLarkDocHost(host) {
+			if kind, token, ok := extractFeishuPathDocToken(cleanPath); ok {
+				return "feishu:" + kind + "/" + token
+			}
+		}
+		return "url:" + host + cleanPath
+	}
 	u, err := url.Parse(s)
 	if err != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Hostname() == "" {
 		return ""
 	}
 	host := strings.ToLower(u.Hostname())
-	cleanPath := strings.TrimRight(u.Path, "/")
+	cleanPath := trimCanonicalDocPath(u.Path)
 	if isLarkDocHost(host) {
 		if kind, token, ok := extractFeishuPathDocToken(cleanPath); ok {
 			return "feishu:" + kind + "/" + token
 		}
 	}
-	if cleanPath == "" {
-		cleanPath = "/"
-	}
-	return "url:" + host + cleanPath
+	return "url:" + host + escapeCanonicalURLPath(cleanPath)
 }
 
 func isLarkDocHost(host string) bool {
@@ -255,7 +353,7 @@ func isASCIIAlphaByte(c byte) bool {
 func isDocURLTerminator(r rune) bool {
 	switch r {
 	case ' ', '\t', '\n', '\r', '<', '>', '"', '\'', ')', ']', '}', '`',
-		'。', '，', '、', '；', '：', '！', '？', '（', '）', '【', '】', '《', '》', '「', '」':
+		'\u3002', '\uff0c', '\u3001', '\uff1b', '\uff1a', '\uff01', '\uff1f', '\uff08', '\uff09', '\u3010', '\u3011', '\u300a', '\u300b', '\u300c', '\u300d':
 		return true
 	}
 	return false
@@ -355,7 +453,7 @@ func (l *DocWriteLedger) Lookup(
 	if normKey == "" {
 		return outboundcompose.DocWriteRecord{}, false
 	}
-	keyHash := HashDocKey32(normKey)
+	keyHash := hashNormalizedDocKey32(normKey)
 	targetAcctHash := hashNormalizedAccountScope(accountScope)
 
 	l.mu.Lock()
@@ -645,10 +743,10 @@ func sanitizeLedgerRevision(raw string) string {
 		return ""
 	}
 	var b strings.Builder
-	b.Grow(min(len(s), 32))
-	for i := 0; i < len(s) && b.Len() < 32; i++ {
+	b.Grow(min(len(s), 128))
+	for i := 0; i < len(s) && b.Len() < 128; i++ {
 		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == ':' {
 			b.WriteByte(c)
 		}
 	}
@@ -714,13 +812,15 @@ func extractNodeLarkDocEvent(rawParams json.RawMessage) (docKey, tool, accountSc
 			if strings.EqualFold(segs[i], "documents") {
 				if i+1 < len(segs) {
 					cand := segs[i+1]
-					if isLarkDocReservedSegment(cand) {
+					if cand != "_" {
+						if isLarkDocReservedSegment(cand) {
+							return "", "", "", false, false
+						}
+						if tok := cleanDocToken(cand); tok != "" {
+							return "feishu:docx/" + tok, toolName, acct, false, true
+						}
 						return "", "", "", false, false
 					}
-					if tok := cleanDocToken(cand); tok != "" {
-						return "feishu:docx/" + tok, toolName, acct, false, true
-					}
-					return "", "", "", false, false
 				}
 				if key := normalizeRouteDocRef(p.DocRef, "docx"); key != "" {
 					return key, toolName, acct, false, true
@@ -744,13 +844,15 @@ func extractNodeLarkDocEvent(rawParams json.RawMessage) (docKey, tool, accountSc
 			if strings.EqualFold(segs[i], "documents") {
 				if i+1 < len(segs) {
 					cand := segs[i+1]
-					if isLarkDocReservedSegment(cand) {
+					if cand != "_" {
+						if isLarkDocReservedSegment(cand) {
+							return "", "", "", false, false
+						}
+						if tok := cleanDocToken(cand); tok != "" {
+							return "feishu:docs/" + tok, toolName, acct, false, true
+						}
 						return "", "", "", false, false
 					}
-					if tok := cleanDocToken(cand); tok != "" {
-						return "feishu:docs/" + tok, toolName, acct, false, true
-					}
-					return "", "", "", false, false
 				}
 				if key := normalizeRouteDocRef(p.DocRef, "docs"); key != "" {
 					return key, toolName, acct, false, true
@@ -770,7 +872,7 @@ func extractNodeLarkDocEvent(rawParams json.RawMessage) (docKey, tool, accountSc
 			}
 			return "", "", "", false, false
 		}
-		if len(segs) == 3 || (len(segs) >= 4 && strings.EqualFold(segs[3], "create")) {
+		if len(segs) == 3 || (len(segs) >= 4 && (strings.EqualFold(segs[3], "create") || segs[3] == "_")) {
 			if key := normalizeRouteDocRef(p.DocRef, "docs"); key != "" {
 				return key, toolName, acct, false, true
 			}
@@ -819,7 +921,9 @@ func extractNodeLarkDocEvent(rawParams json.RawMessage) (docKey, tool, accountSc
 		if commentRoute {
 			return "", toolName, acct, true, false
 		}
-		if strings.EqualFold(segs[1], "+create") || strings.EqualFold(segs[1], "+update") || strings.EqualFold(segs[1], "create") {
+		if strings.EqualFold(segs[1], "+create") || strings.EqualFold(segs[1], "+update") ||
+			strings.EqualFold(segs[1], "+block-replace") || strings.EqualFold(segs[1], "+block_replace") ||
+			strings.EqualFold(segs[1], "create") {
 			if key := normalizeRouteDocRef(p.DocRef, "docx"); key != "" {
 				return key, toolName, acct, false, true
 			}
@@ -911,7 +1015,7 @@ func isLarkOrFeishuCommand(cmd string) bool {
 
 func isLarkDocReservedSegment(seg string) bool {
 	switch strings.ToLower(strings.TrimSpace(seg)) {
-	case "v1", "v2", "v3", "v4",
+	case "_", "v1", "v2", "v3", "v4",
 		"space", "spaces", "settings", "blocks", "create", "documents",
 		"convert", "nodes", "get_node", "edit", "new", "list", "search",
 		"batch_update", "content", "meta", "raw_content",

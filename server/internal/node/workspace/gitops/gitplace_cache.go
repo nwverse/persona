@@ -45,9 +45,6 @@ var (
 // Lookup is the exported form of lookup.
 func (c *gitPlaceCache) Lookup(cwd string) Place { return c.lookup(cwd) }
 
-// Peek is the exported form of peek.
-func (c *gitPlaceCache) Peek(cwd string) Place { return c.peek(cwd) }
-
 func newGitPlaceCache(read func(string) gitPlace) *gitPlaceCache {
 	return &gitPlaceCache{entries: make(map[string]*gitPlaceEntry), read: read}
 }

@@ -143,7 +143,9 @@ export function probeComposerDomGuard(container: HTMLElement | null): ComposerDo
   }
   if (!hasOpenPopover) {
     const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+    const host = container.closest('[role="dialog"][aria-modal="true"]');
     for (const dlg of dialogs) {
+      if (dlg === host || dlg.contains(container)) continue;
       if (isElementVisible(dlg)) {
         hasOpenPopover = true;
         break;

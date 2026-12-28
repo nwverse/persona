@@ -72,19 +72,31 @@ export function isShellKind(kind) {
   return SHELL_KINDS.has(kind)
 }
 
-function objectInput(value) {
+export function objectInput(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined
 }
 
-// Two different commands in one payload cannot be inspected: neither is checked against
-// the gates nor auto-approved.
+const own = (o, k) => (Object.hasOwn(o, k) ? o[k] : null)
+const present = v => v != null && (typeof v !== 'string' || v.trim())
+
+// Kiro fs_write puts its edit verb in command.
+export function isFileWriteCommand(kind, input) {
+  return isWriteKind(kind) && !!objectInput(input) && !present(own(input, 'cmd')) &&
+    typeof own(input, 'command') === 'string' && ['create', 'str_replace', 'insert', 'append', 'undo_edit'].includes(input.command.trim())
+}
+
+function commands(input) {
+  return objectInput(input) ? ['command', 'cmd'].map(k => own(input, k)).filter(present) : []
+}
+
+// Only a single distinct string can be checked against the gates.
 export function shellCommand(input) {
-  const found = ['command', 'cmd'].map((key) => input?.[key]).filter((value) => typeof value === 'string' && value.trim())
-  return new Set(found).size === 1 ? found[0] : undefined
+  const [command, cmd = command] = commands(input)
+  if (typeof command === 'string' && command === cmd) return command
 }
 
 export function hasCommandField(input) {
-  return ['command', 'cmd'].some((key) => typeof input?.[key] === 'string' && input[key].trim())
+  return commands(input).length > 0
 }
 
 function realPath(p, base = '', st = { hops: 0 }) {

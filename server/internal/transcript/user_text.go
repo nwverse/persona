@@ -26,14 +26,16 @@ func (m *Meta) applyQueue(op, content string) {
 	// Queued text keeps the <pasted_content> wrapper of long / voice input; show what the user wrote.
 	content = strings.TrimSpace(dropTagged(pastedRe, "pasted_content", content))
 	notice := strings.HasPrefix(content, queuedNoticePrefix)
-	if from, body, ok := CrossSession(content); ok {
+	if words, shown, ok := m.orcaQueued(content); ok {
+		content, notice = words, !shown
+	} else if from, body, ok := CrossSession(content); ok {
 		if from == PersonaPeer {
 			if sender, _, relayed := prompts.PeerRelayBody(body); relayed && sender != "" {
 				from = sender // someone else's words Persona relayed, under their name (peerItem, #25790)
 			}
 			body = personaWords(body) // the words without Persona's head, as the chat shows them (peerItem)
 		}
-		content = "【来自 " + from + "】" + body
+		content = queuedFrom(from, body)
 	}
 	removeOne := func() bool {
 		for i, q := range m.queued {
@@ -72,6 +74,10 @@ func (m *Meta) applyQueue(op, content string) {
 		}
 	}
 }
+
+// queuedFrom is a queued message of another session's as the queue shows it; the hub words the head in the reader's
+// language (assistant/fleetview/text.go).
+func queuedFrom(from, body string) string { return "【来自 " + from + "】" + body }
 
 // caveatRe drops Claude Code's note that the lines around it came from a local command (context for the model).
 var caveatRe = lazyre.New(`(?s)<local-command-caveat>.*?</local-command-caveat>`)
@@ -267,6 +273,99 @@ func (m *Meta) endLocalTurn() {
 		m.TurnOpen, m.TurnClosed = m.beforeLocal[0], m.beforeLocal[1]
 	}
 	m.localTurn = false
+}
+
+// userLineProvenance collects non-owner provenance across the text blocks of one user line so pictures sent alongside
+// an envelope (even one whose body text is empty, e.g. a scheduled run or chat-app picture) carry the same writer.
+type userLineProvenance struct {
+	hasOwnerText bool
+	from         string
+	source       *proto.MessageSource
+	injected     *proto.Injected
+}
+
+func (p *userLineProvenance) observeItems(items []proto.Item) {
+	for _, it := range items {
+		if it.Role != "user" || it.Kind != proto.KindText {
+			continue
+		}
+		if it.From != "" {
+			if p.from == "" {
+				p.from = it.From
+			}
+			continue
+		}
+		if prompts.UserAuthoredContext(it.Text) {
+			p.hasOwnerText = true
+			continue
+		}
+		if src := prompts.ItemSource(it); src != nil && src.Kind != "" {
+			if p.source == nil {
+				p.source = src
+			}
+			continue
+		}
+		if prompts.IsSideConversation(it.Text) {
+			if p.source == nil {
+				p.source = &proto.MessageSource{Kind: proto.SourceSideConversation}
+			}
+			continue
+		}
+		if rel := prompts.ParseRelaySource(it.Text); rel != nil {
+			if p.source == nil {
+				p.source = rel
+			}
+			continue
+		}
+		if inj := it.Injected; inj != nil {
+			if p.injected == nil {
+				p.injected = inj
+			}
+			continue
+		}
+		if inj := prompts.ParseInjected(it.Text); inj != nil {
+			if p.injected == nil {
+				p.injected = inj
+			}
+			continue
+		}
+		if strings.TrimSpace(it.Text) != "" {
+			p.hasOwnerText = true
+		}
+	}
+}
+
+func (p *userLineProvenance) observeEmptyOrca(meta *Meta, text string) {
+	if !meta.inOrca() || strings.TrimSpace(text) == "" {
+		return
+	}
+	if in, ok := ReadOrcaInput(text); ok {
+		if in.Source != nil && p.source == nil {
+			p.source = in.Source
+		}
+		if in.From != "" && p.from == "" {
+			p.from = in.From
+		}
+	}
+}
+
+func (p userLineProvenance) applyToImages(items []proto.Item) {
+	if p.hasOwnerText || (p.from == "" && p.source == nil && p.injected == nil) {
+		return
+	}
+	for i := range items {
+		if items[i].Role != "user" || items[i].Kind != proto.KindImage || items[i].ToolUseID != "" {
+			continue
+		}
+		switch {
+		case p.source != nil && items[i].Source == nil:
+			items[i].Source = p.source
+		case p.from != "" && items[i].From == "":
+			items[i].From = p.from
+		case p.injected != nil && items[i].Injected == nil:
+			items[i].Injected = p.injected
+		}
+	}
 }
 
 // confirmedModel is the model in Claude Code's "Set model to …" (ANSI styling already gone), without the Markdown it

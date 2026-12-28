@@ -10,6 +10,7 @@ import { Colors } from '../design/Colors';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { PhoneNavigationIcon, PhoneSectionTitle, PhoneStyle } from '../design/PhoneStyle';
+import { formatCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import { AgentDecisionQueue, AgentDecisionSnapshot } from '../models/AgentDecisionQueue';
 import { ClientModel } from '../models/ClientModel';
@@ -777,14 +778,14 @@ export struct ProjectsPage {
         Column({space:2}) {
           Text(this.tabRows.get(key)?.tabTitle || '').fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
           if (this.tabRows.get(key)?.tabLead?.row.title) Text(this.tabRows.get(key)?.tabLead?.row.title || '').fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary).maxLines(3)
-          Text(tr('project_agent_count').replace('{count}', String(this.tabRows.get(key)?.count || 0))).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
+          Text(formatCount(tr, 'wave117_project_agent_count_one', 'project_agent_count', this.tabRows.get(key)?.count || 0)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       } else {
         Text(this.tabRows.get(key)?.tabTitle || '').fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
           .constraintSize({ maxWidth: '40%' }).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(this.tabRows.get(key)?.tabLead?.row.title || '').fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary).layoutWeight(1)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(tr('project_agent_count').replace('{count}', String(this.tabRows.get(key)?.count || 0)))
+        Text(formatCount(tr, 'wave117_project_agent_count_one', 'project_agent_count', this.tabRows.get(key)?.count || 0))
           .fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).maxLines(1)
       }
       SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary]).rotate({angle:this.tabOpen(key) ? 90 : 0})
@@ -996,7 +997,7 @@ export struct ProjectsPage {
             this.message(tr(this.catalog.browser.query || this.catalog.browser.machine ? 'no_results' :
               this.catalog.partial ? 'project_catalog_unavailable' : 'project_empty'))
           }
-        }.layoutWeight(1).width('100%').scrollBar(BarState.Auto).maintainVisibleContentPosition(true)
+        }.layoutWeight(1).width('100%').scrollBar(BarState.Off).maintainVisibleContentPosition(true)
           .onAreaChange(() => this.restorePosition())
           .contentStartOffset(this.compact && this.page === 'projects' && !this.searchMode ? this.topContentInset : 0)
           .onScrollIndex((start:number) => this.rememberPosition(start)).id(this.page === 'projects' ? 'projects.list' : 'projects.worktrees')

@@ -1,5 +1,5 @@
 import type { KeyboardEvent } from "react";
-import { overlayOpen } from "../../lib/inbox-keys";
+import { overlayAbove } from "../../lib/overlay-open";
 import { isShortcutsHeld } from "../../lib/shortcuts";
 
 // The permission chunk may still be loading after the user opens a tray or pages.
@@ -7,9 +7,9 @@ import { isShortcutsHeld } from "../../lib/shortcuts";
 export function focusOpenedPermission(container: HTMLElement, opener: Element, matches: (card: HTMLElement) => boolean) {
   const doc = container.ownerDocument;
   const focus = () => {
-    if (doc.activeElement !== opener || !container.isConnected || overlayOpen(doc) ||
-      doc.querySelector("dialog[open], [data-shortcut-layer]")) return true;
+    if (doc.activeElement !== opener || !container.isConnected) return true;
     const card = container.querySelector<HTMLElement>("[data-card-keys]");
+    if (overlayAbove(card ?? container, doc)) return true;
     if (!card) return false;
     if (matches(card) && card.querySelector('button[data-permission-action="allow"]:enabled') &&
       !card.closest("[inert], [hidden], [aria-hidden=true], fieldset[disabled]")) card.focus({ preventScroll: true });
@@ -42,8 +42,7 @@ export function permissionActionKeys(event: KeyboardEvent<Element>, paused: bool
   }
   const doc = root.ownerDocument;
   if (event.defaultPrevented || event.repeat || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
-    event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || isShortcutsHeld() || overlayOpen(doc) ||
-    doc.querySelector("dialog[open], [data-shortcut-layer]") ||
+    event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || isShortcutsHeld() || overlayAbove(target, doc) ||
     target.closest("[hidden], [aria-hidden=true], [inert], fieldset[disabled]")) {
     if (activate) event.preventDefault();
     return;

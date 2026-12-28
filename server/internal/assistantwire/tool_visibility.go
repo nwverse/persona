@@ -42,11 +42,12 @@ const (
 	ToolRoleLeader     ToolVisibilityRole = "leader"
 	ToolRoleBackground ToolVisibilityRole = "background"
 	ToolRoleOrdinary   ToolVisibilityRole = "ordinary"
+	ToolRoleRouter     ToolVisibilityRole = "router"
 )
 
 func (r ToolVisibilityRole) Valid() bool {
 	switch r {
-	case ToolRoleMain, ToolRoleLeader, ToolRoleBackground, ToolRoleOrdinary:
+	case ToolRoleMain, ToolRoleLeader, ToolRoleBackground, ToolRoleOrdinary, ToolRoleRouter:
 		return true
 	default:
 		return false
@@ -126,6 +127,10 @@ func (d ToolVisibilityDecision) Filter(tools []proto.Tool, canonicalName func(st
 // VisibilityOnly skips catalog work on an attributed local call whose decision needs to be checked.
 type MCPToolsQuery struct {
 	CatalogOnly bool `json:"catalog_only,omitempty"` // Request just the visible catalog digest and discovery metadata.
+	// IdleSendCheck marks the CatalogOnly query a node from before the frozen tool list (#42159) makes before each
+	// message to an idle process (#40169); nodes no longer send it. For it,
+	// the phones' tools the hub listed moments ago are recent enough; the rest of the catalog is still worked out.
+	IdleSendCheck bool `json:"idle_send_check,omitempty"`
 	// These caller fields are explicit on the wire, including for an unattributed non-assistant caller.
 	SessionID       wireids.SessionID `json:"session_id"`
 	Assistant       bool              `json:"assistant"`
@@ -144,6 +149,13 @@ type MCPToolsQuery struct {
 	// New nodes overwrite both from local state before sending; neither a runtime nor a model tool argument supplies them.
 	ModelSourceKnown   bool   `json:"model_source_known,omitempty"`
 	ModelSourceRoutine string `json:"model_source_routine,omitempty"`
+	// SessionProfile, RouterStartOpID, and RouterPreassignedSession are the node's attestation of its own
+	// router session state. New nodes overwrite all three from local state before sending so neither a
+	// runtime nor a model can forge or strip router isolation, allowing the manager to verify and durably
+	// recover finalID != preassignedID bindings after an outcome-unknown start RPC.
+	SessionProfile           SessionProfile    `json:"session_profile,omitempty"`
+	RouterStartOpID          proto.StartOpID   `json:"router_start_op_id,omitempty"`
+	RouterPreassignedSession wireids.SessionID `json:"router_preassigned_session,omitempty"`
 }
 
 type MCPToolsReply struct {
@@ -161,6 +173,20 @@ type MCPToolsReply struct {
 	SOTAScene   string            `json:"sota_scene,omitempty"`
 	SOTALoading []SOTALoadingHint `json:"sota_loading,omitempty"`
 	Folding     bool              `json:"folding,omitempty"`
+	// CodeMode is true when the owner has enabled assistant.code_mode and this
+	// discovery is an owner, non-guest, full tool set. The personad mcp server
+	// advertises the local code_exec aggregation tool only for such replies.
+	// Absent (older manager) reads as false.
+	CodeMode bool `json:"code_mode,omitempty"`
+	// CodeModeLevel is the V2 capability projection. Older peers ignore it and
+	// continue using CodeMode's boolean compatibility projection.
+	CodeModeLevel CodeModeLevel `json:"code_mode_level,omitempty"`
+	// CodeModeWriteTools lists the visible tools accepted by code_exec requestWrite.
+	// Absent means an older manager; a non-nil empty list means no write target.
+	CodeModeWriteTools *[]string `json:"code_mode_write_tools,omitempty"`
+	// CodeModePlanTools is the part of that list plan.add accepts. Absent means a
+	// manager that does not announce it separately.
+	CodeModePlanTools *[]string `json:"code_mode_plan_tools,omitempty"`
 	// SOTABudgets carries the manager's saved compact-surface byte budgets; absent keeps the shipped defaults.
 	SOTABudgets    *SOTAToolBudgets        `json:"sota_budgets,omitempty"`
 	Error          MCPDiscoveryFailure     `json:"error,omitempty"`
@@ -202,11 +228,24 @@ const (
 	MCPCallViaDiscovered = proto.MCPCallViaDiscovered
 )
 
+// MCPOpeningList is the input and the reply of node.sock's mcp.opening_list: the document of the tool list a conversation's
+// MCP server is about to advertise, and the one it must advertise instead. Pinned is true when the conversation keeps it
+// until its next compaction. An older node answers without either.
+type MCPOpeningList struct {
+	List   string `json:"opening_list,omitempty"`
+	Pinned bool   `json:"pinned,omitempty"`
+}
+
 // MCPLocalToolsReply is the node.sock reply. The MCP process synthesizes Work Guide search from the listed tools.
 type MCPLocalToolsReply struct {
 	MCPToolsReply
 	Session        wireids.SessionID `json:"session"`
 	HideWorkSearch bool              `json:"hide_work_search,omitempty"`
+	// OpeningList is the tool list in the conversation's opening record, once it has one (MCPOpeningList.List).
+	// Tools stays the current catalog, for search and calls.
+	OpeningList string `json:"opening_list,omitempty"`
+	// Space is true when the caller is a conversation in a Space: its list must carry the Space tools.
+	Space bool `json:"space,omitempty"`
 }
 
 type MCPDiscoveryFailure string

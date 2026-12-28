@@ -25,19 +25,27 @@ type readerHost struct {
 	gate    AccountLock
 	grant   *Grant
 	dial    func(context.Context, *MailAccount) (*imapclient.Client, error)
+	dialTCP func(context.Context, *MailAccount, string) (net.Conn, error)
 	logf    func(string, ...any)
 }
 
-func (h *readerHost) Account(string) (*MailAccount, error)     { return h.account, nil }
-func (h *readerHost) Turn(string) AccountLock                  { return h.gate }
-func (h *readerHost) UpdateSession(_ string, f func(*Session)) { f(&h.cached) }
-func (h *readerHost) Grant(*MailAccount) (*Grant, error)       { return h.grant, nil }
-func (h *readerHost) RecordLogin(*MailAccount, error) bool     { return true }
+func (h *readerHost) Account(string) (*MailAccount, error)         { return h.account, nil }
+func (h *readerHost) Turn(string) AccountLock                      { return h.gate }
+func (h *readerHost) UpdateSession(_ string, f func(*Session))     { f(&h.cached) }
+func (h *readerHost) Grant(*MailAccount) (*Grant, error)           { return h.grant, nil }
+func (h *readerHost) RecordLogin(*MailAccount, *Grant, error) bool { return true }
 func (h *readerHost) Dial(ctx context.Context, a *MailAccount) (*imapclient.Client, error) {
 	return h.dial(ctx, a)
 }
-func (h *readerHost) Now() time.Time                  { return h.clock }
-func (h *readerHost) Logf(format string, args ...any) { h.logf(format, args...) }
+func (h *readerHost) DialTCP(ctx context.Context, a *MailAccount, addr string) (net.Conn, error) {
+	if h.dialTCP != nil {
+		return h.dialTCP(ctx, a, addr)
+	}
+	return nil, errors.New("no dialTCP")
+}
+func (h *readerHost) Authorize(context.Context, *MailAccount) (string, error) { return "", nil }
+func (h *readerHost) Now() time.Time                                          { return h.clock }
+func (h *readerHost) Logf(format string, args ...any)                         { h.logf(format, args...) }
 
 func newReaderHost(t *testing.T, a *MailAccount) *readerHost {
 	return &readerHost{account: a, gate: make(AccountLock, 1), grant: NewGrant(a), logf: t.Logf, clock: time.Now()}
@@ -86,6 +94,8 @@ func TestIMAPReadRecovery(t *testing.T) {
 						}
 						if n == 2 {
 							fmt.Fprint(peer, "* 2 FETCH (UID 2 BODYSTRUCTURE NIL)\r\n")
+							// The client hangs up on it. Closing first can make it see a lost connection instead.
+							_, _ = io.Copy(io.Discard, peer)
 							return
 						}
 						if strings.Contains(line, "BODYSTRUCTURE") != (n == 4) || !strings.Contains(line, "BODY.PEEK") {

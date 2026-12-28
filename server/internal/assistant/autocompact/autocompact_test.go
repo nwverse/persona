@@ -31,6 +31,7 @@ type fakeHost struct {
 	mu           sync.Mutex
 	policy       maincompact.Policy
 	roles        map[string]string // machine + "/" + sid
+	windows      map[string]int    // machine + "/" + sid -> explicit per-conversation compact window override
 	session      proto.Session
 	hasSession   bool
 	background   bool
@@ -90,12 +91,21 @@ func (h *fakeHost) Settings(context.Context) View {
 	defer h.mu.Unlock()
 	h.note("Settings")
 	policy := h.policy
-	return NewView(policy, func(machine, sid string) string {
+	v := NewView(policy, func(machine, sid string) string {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.note("Role %s %s", machine, sid)
 		return h.roles[machine+"/"+sid]
 	})
+	if h.windows != nil {
+		v = v.WithWindow(func(machine, sid string) (int, bool) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			w, ok := h.windows[machine+"/"+sid]
+			return w, ok
+		})
+	}
+	return v
 }
 
 func (h *fakeHost) ReadSession(_ context.Context, machine, sid string) (proto.Session, bool) {
@@ -250,37 +260,31 @@ func compacted(sid, tag string) []string {
 	return append(calls, "Call box "+assistantwire.DeviceAssistantCompact, started(tag, sid))
 }
 
-func TestNoteInputAndTurnEndedFollowTheRole(t *testing.T) {
+// NoteInput and NoteTurnEnded read nothing: no settings, no role, no host call, so a send never waits on the
+// settings store to note its input. They note every conversation; whether automatic compaction tracks one is decided
+// when compaction is considered, so a noted side conversation is still never compacted.
+func TestNoteInputAndTurnEndedReadNothing(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
 
 	f.c.NoteInput("", "main")
 	f.c.NoteInput(box, "")
-	wantCalls(t, "input without a machine or a session", f.h.took(), nil)
-
-	f.c.NoteInput(box, "side")
-	wantCalls(t, "input to a side conversation", f.h.took(), []string{"Settings", "Role box side"})
-	if _, in, _ := f.book.Activity(maincompact.NewRef(box, "side")); !in.IsZero() {
-		t.Fatalf("a side conversation's input was noted at %v", in)
+	f.c.NoteTurnEnded(ctx, "", "main")
+	f.c.NoteTurnEnded(ctx, box, "")
+	wantCalls(t, "notes without a machine or a session", f.h.took(), nil)
+	for _, sid := range []string{"main", "side", "lead"} {
+		ref := maincompact.NewRef(box, sid)
+		f.c.NoteInput(box, sid)
+		f.c.NoteTurnEnded(ctx, box, sid)
+		wantCalls(t, sid+"'s input and turn end", f.h.took(), nil)
+		if _, in, end := f.book.Activity(ref); !in.Equal(f.now) || !end.Equal(f.now) {
+			t.Fatalf("%s: input noted at %v and turn end at %v, want both at %v", sid, in, end, f.now)
+		}
 	}
 
-	f.c.NoteInput(box, "main")
-	wantCalls(t, "input to the main conversation", f.h.took(), []string{"Settings", "Role box main"})
-	if _, in, _ := f.book.Activity(maincompact.NewRef(box, "main")); !in.Equal(f.now) {
-		t.Fatalf("the main conversation's input was noted at %v, want %v", in, f.now)
-	}
-
-	f.c.NoteTurnEnded(ctx, box, "side")
-	wantCalls(t, "a side conversation's turn end", f.h.took(), []string{"Settings", "Role box side"})
-	if _, _, end := f.book.Activity(maincompact.NewRef(box, "side")); !end.IsZero() {
-		t.Fatalf("a side conversation's turn end was noted at %v", end)
-	}
-
-	f.c.NoteTurnEnded(ctx, box, "lead")
-	wantCalls(t, "a lead's turn end", f.h.took(), []string{"Settings", "Role box lead"})
-	if _, _, end := f.book.Activity(maincompact.NewRef(box, "lead")); !end.Equal(f.now) {
-		t.Fatalf("a lead's turn end was noted at %v, want %v", end, f.now)
-	}
+	f.setSession(overThreshold("side"))
+	f.c.TurnSettled(ctx, box, "side")
+	wantCalls(t, "a noted side conversation's settled turn", f.h.took(), []string{"Settings", "Role box side"})
 }
 
 type ctxKey struct{}
@@ -556,7 +560,7 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 		f := newFixture(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		f.c.NoteTurnEnded(ctx, box, "main")
-		wantCalls(t, "the turn end", f.h.took(), []string{"Settings", "Role box main"})
+		wantCalls(t, "the turn end", f.h.took(), nil) // NoteTurnEnded reads nothing
 		row := overThreshold("main")
 		f.c.ObserveSessions(ctx, box, []string{"side", "main"}, []proto.Session{row})
 		wantCalls(t, "a row that grew", f.h.took(), []string{"SettleDelay", "Settings"})
@@ -581,7 +585,7 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 		f := newFixture(t)
 		ctx := context.Background()
 		f.c.NoteTurnEnded(ctx, box, "main")
-		wantCalls(t, "the turn end", f.h.took(), []string{"Settings", "Role box main"})
+		wantCalls(t, "the turn end", f.h.took(), nil) // NoteTurnEnded reads nothing
 		under := overThreshold("main")
 		under.ContextTokens = 20_000
 		f.c.ObserveSessions(ctx, box, []string{"main"}, []proto.Session{under})
@@ -609,7 +613,7 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 	t.Run("a conversation the list lacks", func(t *testing.T) {
 		f := newFixture(t)
 		f.c.NoteTurnEnded(context.Background(), box, "main")
-		wantCalls(t, "the turn end", f.h.took(), []string{"Settings", "Role box main"})
+		wantCalls(t, "the turn end", f.h.took(), nil) // NoteTurnEnded reads nothing
 		f.c.ObserveSessions(context.Background(), box, []string{"main"}, []proto.Session{overThreshold("side")})
 		wantCalls(t, "a list without the conversation", f.h.took(), nil)
 		if len(f.pending) != 0 {
@@ -664,4 +668,60 @@ func TestTheBookAsksTheNodeAndTheHost(t *testing.T) {
 	wantCalls(t, "a session read", f.h.took(), []string{"ReadSession box main"})
 	h.Logf("note %d", 1)
 	wantCalls(t, "a log line", f.h.took(), []string{"Logf note 1"})
+}
+
+func TestPerConversationCompactWindowOverridesPolicyThreshold(t *testing.T) {
+	newSession := func(tokens int32) proto.Session {
+		return proto.Session{
+			SessionID:     "main",
+			Assistant:     true,
+			Status:        proto.StatusIdle,
+			State:         proto.StateIdle,
+			Rev:           10,
+			ContextTokens: tokens,
+			ContextWindow: 1_000_000,
+		}
+	}
+
+	t.Run("inherits global 400K cap when no override is saved", func(t *testing.T) {
+		f := newFixture(t)
+		f.h.policy = maincompact.NewPolicy(true, false, 0, 400_000)
+		f.setSession(newSession(350_000)) // >= 75% of 400K (300K)
+		f.c.TurnSettled(context.Background(), box, "main")
+		if len(f.h.devices) != 1 || f.h.devices[0].method != assistantwire.DeviceAssistantCompact {
+			t.Fatalf("expected compact under global 400K threshold, got %+v", f.h.devices)
+		}
+	})
+
+	t.Run("explicit 600K override raises threshold from 300K to 450K", func(t *testing.T) {
+		f := newFixture(t)
+		f.h.policy = maincompact.NewPolicy(true, false, 0, 400_000)
+		f.h.windows = map[string]int{box + "/main": 600_000}
+		f.setSession(newSession(350_000)) // above 300K global threshold, below 450K override threshold
+		f.c.TurnSettled(context.Background(), box, "main")
+		if len(f.h.devices) != 0 {
+			t.Fatalf("override 600K should not compact at 350K, got %+v", f.h.devices)
+		}
+		f.setSession(newSession(460_000)) // >= 75% of 600K (450K)
+		f.c.TurnSettled(context.Background(), box, "main")
+		if len(f.h.devices) != 1 || f.h.devices[0].method != assistantwire.DeviceAssistantCompact {
+			t.Fatalf("override 600K should compact at 460K, got %+v", f.h.devices)
+		}
+	})
+
+	t.Run("explicit 0 override follows model context window instead of global 400K cap", func(t *testing.T) {
+		f := newFixture(t)
+		f.h.policy = maincompact.NewPolicy(true, false, 0, 400_000)
+		f.h.windows = map[string]int{box + "/main": 0}
+		f.setSession(newSession(350_000)) // below 75% of 1M (750K)
+		f.c.TurnSettled(context.Background(), box, "main")
+		if len(f.h.devices) != 0 {
+			t.Fatalf("override 0 should not compact at 350K on 1M model, got %+v", f.h.devices)
+		}
+		f.setSession(newSession(760_000)) // >= 75% of 1M (750K)
+		f.c.TurnSettled(context.Background(), box, "main")
+		if len(f.h.devices) != 1 || f.h.devices[0].method != assistantwire.DeviceAssistantCompact {
+			t.Fatalf("override 0 should compact at 760K on 1M model, got %+v", f.h.devices)
+		}
+	})
 }

@@ -71,11 +71,16 @@ func (c DevelopmentBackupConfig) Coordinated() bool {
 	return !c.RequiresExternalQuiesce()
 }
 
+// MachineToolsBackupPolicyVersion is the first backup policy version that excludes
+// extensions/machine-tools/ and mounts machine-tools/ in extension sandboxes.
+const MachineToolsBackupPolicyVersion = 11
+
 type DevelopmentCandidate struct {
-	Branch    string `json:"branch"`
-	Commit    string `json:"commit"`
-	UpdatedAt string `json:"updated_at,omitempty"` // Pinned commit's committer date, not check time.
-	BackupID  string `json:"backup_id,omitempty"`
+	Branch              string `json:"branch"`
+	Commit              string `json:"commit"`
+	UpdatedAt           string `json:"updated_at,omitempty"` // Pinned commit's committer date, not check time.
+	BackupID            string `json:"backup_id,omitempty"`
+	BackupPolicyVersion int    `json:"backup_policy_version,omitempty"`
 	// Protocol floors are a best-effort, pre-compilation read of the pinned
 	// commit's server/internal/proto/features_protocol.go. They let the Hub run
 	// the read-only client-compatibility preview before building; the compiled
@@ -87,7 +92,7 @@ type DevelopmentCandidate struct {
 }
 
 // DevelopmentManifest builds the provisional manifest for a pinned web-dev
-// candidate. Its resolve-time floors are best-effort: buildDevelopment replaces
+// candidate. Its resolve-time floors are best-effort: staging the build replaces
 // them with the compiled binary's hub preflight --export declaration.
 func DevelopmentManifest(c *DevelopmentCandidate, build int64, edition string) *Manifest {
 	return &Manifest{
@@ -240,6 +245,14 @@ func DevelopmentAdoptionPath(dir string) string {
 	return filepath.Join(dir, "development", "adopting.json")
 }
 
+// AdoptionUnresolved reports whether the adoption record still exists, whatever it says: an attempt to recover, a
+// commit to confirm or a confirmed update to finish. Until it is gone it owns the preimages and the staged files, so
+// a direct switch, a Manager and the extensions all wait for the same thing.
+func AdoptionUnresolved(dir string) bool {
+	_, err := os.Lstat(DevelopmentAdoptionPath(dir))
+	return !errors.Is(err, os.ErrNotExist)
+}
+
 func BeginDevelopmentAdoption(dir string, p Pending) error {
 	path := DevelopmentAdoptionPath(dir)
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -341,26 +354,38 @@ func ClearDevelopmentAdoption(dir string, p Pending) {
 	if p.Development == nil {
 		return
 	}
-	ClearAdoption(dir, p)
+	_ = ClearAdoption(dir, p)
 }
 
-// ClearAdoption retires only the matching installation's adoption or confirmation record.
-func ClearAdoption(dir string, p Pending) {
+// OwnsAdoption reports whether the adoption record belongs to the installation p.
+func OwnsAdoption(dir string, p Pending) bool {
 	var fence Pending
-	path := DevelopmentAdoptionPath(dir)
-	if ok, err := Load(path, &fence); err != nil || !ok || fence.ToBuild != p.ToBuild {
-		return
+	if ok, err := Load(DevelopmentAdoptionPath(dir), &fence); err != nil || !ok || fence.ToBuild != p.ToBuild {
+		return false
 	}
 	if p.Development != nil {
-		if fence.Development == nil || fence.Development.Commit != p.Development.Commit ||
-			fence.ControlledAttempt != "" && fence.ControlledAttempt != p.ControlledAttempt {
-			return
-		}
-	} else if p.ControlledAttempt == "" || !fence.InstallComplete || fence.Development != nil || fence.ControlledAttempt != p.ControlledAttempt {
-		return
+		return fence.Development != nil && fence.Development.Commit == p.Development.Commit &&
+			(fence.ControlledAttempt == "" || fence.ControlledAttempt == p.ControlledAttempt)
 	}
-	_ = os.Remove(path)
+	if !fence.InstallComplete || fence.Development != nil || fence.ControlledAttempt != p.ControlledAttempt {
+		return false
+	}
+	// Without an attempt ID only the start time tells two installations of the same build apart.
+	return p.ControlledAttempt != "" || fence.FromBuild == p.FromBuild && fence.Started.Equal(p.Started)
+}
+
+// ClearAdoption retires only the matching installation's adoption or confirmation record. It fails when that record
+// is still there: the files it owns have to stay as well.
+func ClearAdoption(dir string, p Pending) error {
+	if !OwnsAdoption(dir, p) {
+		return nil
+	}
+	path := DevelopmentAdoptionPath(dir)
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	syncDir(filepath.Dir(path))
+	return nil
 }
 
 //go:embed webdev.py
@@ -384,6 +409,17 @@ func DevelopmentBackupReason(err error) (string, int) {
 		return failure.Reason, failure.ExitCode
 	}
 	return "", 0
+}
+
+type developmentQuiescedKey struct{}
+
+// WithDevelopmentQuiescedHook registers a callback invoked inside DevelopmentRequest("backup")
+// right after external quiesce hooks have paused writers and before archiving files.
+func WithDevelopmentQuiescedHook(ctx context.Context, fn func()) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, developmentQuiescedKey{}, fn)
 }
 
 // DevelopmentRequest runs one bounded phase in an owned private directory. Raw
@@ -466,6 +502,8 @@ func DevelopmentRequest(ctx context.Context, config *DevelopmentConfig, dir, ope
 	var releaseCapture func()
 	delete(input, "capture_fd")
 	delete(input, "resumed_fd")
+	delete(input, "quiesced_fd")
+	delete(input, "quiesced_ack_fd")
 	if operation == "backup" && config.Backup.Builtin && resume != nil {
 		captured, notify, err := os.Pipe()
 		if err != nil {
@@ -490,6 +528,33 @@ func DevelopmentRequest(ctx context.Context, config *DevelopmentConfig, dir, ope
 				_, _ = ack.Write(request[:])
 			}
 			ack.Close() // A helper that lost its acknowledgement cannot publish.
+		}
+	} else if operation == "backup" && !config.Backup.Builtin {
+		if onQuiesced, _ := ctx.Value(developmentQuiescedKey{}).(func()); onQuiesced != nil {
+			quiesced, notify, err := os.Pipe()
+			if err != nil {
+				return err
+			}
+			defer quiesced.Close()
+			defer notify.Close()
+			ackRead, ackWrite, err := os.Pipe()
+			if err != nil {
+				return err
+			}
+			defer ackRead.Close()
+			defer ackWrite.Close()
+			input["quiesced_fd"], input["quiesced_ack_fd"] = 3+len(extraFiles), 4+len(extraFiles)
+			extraFiles = append(extraFiles, notify, ackRead)
+			releaseCapture = func() {
+				notify.Close()
+				ackRead.Close()
+				var request [1]byte
+				if _, err := io.ReadFull(quiesced, request[:]); err == nil && request[0] == 'Q' {
+					onQuiesced()
+					_, _ = ackWrite.Write(request[:])
+				}
+				ackWrite.Close()
+			}
 		}
 	}
 	data, err := json.Marshal(input)

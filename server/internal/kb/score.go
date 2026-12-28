@@ -4,16 +4,20 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+
+	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
 // modelScore is a 0–100 relevance score as a model writes it in its JSON. Models sometimes quote it ("80") or write a
 // fraction (80.5): both read as that number, rounded. Anything else (a word, a value outside 0–100, an object) reads
 // as -1, which applyTags ignores, so the chat, project, recording or item keeps the relevance it had. Before #1099
 // such a field failed the whole answer: a chat's summary, a project's rewrite, a recording's title and summary, or a
-// batch of up to 40 tagged items.
+// batch of up to 20 tagged items.
 // null and an absent field leave it at 0, as the int field it replaces did.
 type modelScore int
 
@@ -41,6 +45,57 @@ func (s *modelScore) UnmarshalJSON(data []byte) error {
 	}
 	*s = modelScore(r)
 	return nil
+}
+
+// modelImportance is a P0–P3 importance tier as a model writes it in its JSON. Models sometimes write a lowercase or
+// whitespace-padded string ("p1", " P2 "), or a JSON number instead of a string (0–3 or "0"–"3"). Recognized inputs
+// normalize to "P0"–"P3"; anything else (null, an out-of-range number such as 80, a fractional number, an unknown
+// word, an object or array) reads as "" with a nil error, which applyTags ignores so the chat, project, recording or
+// item keeps the importance it had instead of failing the whole digest.
+// Defined as a single-field struct rather than a named primitive to stay within the package's domain-layer ratchet.
+type modelImportance struct {
+	value string
+}
+
+func (m modelImportance) String() string { return m.value }
+
+func (m modelImportance) MarshalJSON() ([]byte, error) { return json.Marshal(m.value) }
+
+func (m *modelImportance) UnmarshalJSON(data []byte) error {
+	*m = modelImportance{}
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || bytes.Equal(data, []byte("null")) {
+		return nil
+	}
+	text := string(data)
+	if data[0] == '"' {
+		if json.Unmarshal(data, &text) != nil {
+			return nil
+		}
+	}
+	m.value = parseModelImportance(text)
+	return nil
+}
+
+func parseModelImportance(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	upper := strings.ToUpper(s)
+	if importanceRe.MatchString(upper) {
+		return upper
+	}
+	if strings.HasPrefix(s, "-") || strings.HasPrefix(s, "+") || strings.ContainsAny(s, "_xX") {
+		return ""
+	}
+	if n, err := strconv.Atoi(s); err == nil && n >= 0 && n <= 3 {
+		return "P" + strconv.Itoa(n)
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f) && f >= 0 && f <= 3 {
+		return "P" + strconv.Itoa(int(f))
+	}
+	return ""
 }
 
 // chatStaleAfter is the inactivity threshold beyond which an unlocked chat's P0/P1 importance steps down one tier.
@@ -115,6 +170,66 @@ func calibrateChatScore(c *Chat, importance string, relevance int, now time.Time
 		}
 	}
 	return importance, relevance
+}
+
+const (
+	authoredDocMinBodyBytes       = 500
+	authoredDocMinNonWhitespace   = 150
+	authoredDocLongBodyBytes      = 2048
+	authoredDocRelevanceFloor     = 55
+	authoredDocLongRelevanceFloor = 60
+)
+
+// calibrateItemScore keeps a substantive document authored by the owner at a bounded importance and relevance floor.
+// Higher model scores are preserved, malformed scores keep their existing ignore behavior, and locked fields are
+// returned with their stored values.
+func calibrateItemScore(it *Item, importance string, relevance int) (string, int) {
+	if it == nil || it.Locked {
+		return importance, relevance
+	}
+	if taggingFieldLocked(&it.Tagging, "importance") {
+		importance = it.Importance
+	}
+	if taggingFieldLocked(&it.Tagging, "relevance") {
+		relevance = it.Relevance
+	}
+	floor, ok := authoredDocScoreFloor(it)
+	if !ok {
+		return importance, relevance
+	}
+	if !taggingFieldLocked(&it.Tagging, "importance") && importanceRe.MatchString(importance) && importanceOrder(importance) > 2 {
+		importance = "P2"
+	}
+	if !taggingFieldLocked(&it.Tagging, "relevance") && relevance >= 0 && relevance < floor {
+		relevance = floor
+	}
+	return importance, relevance
+}
+
+func authoredDocScoreFloor(it *Item) (int, bool) {
+	if it == nil || it.Kind != KindDoc || !slices.Contains(it.Signals, kbwire.SignalAuthored) {
+		return 0, false
+	}
+	bodyBytes := max(it.BodyBytes, len(it.Content))
+	if bodyBytes < authoredDocMinBodyBytes {
+		return 0, false
+	}
+	nonWhitespace := 0
+	for _, r := range it.Content {
+		if !unicode.IsSpace(r) {
+			nonWhitespace++
+			if nonWhitespace >= authoredDocMinNonWhitespace {
+				break
+			}
+		}
+	}
+	if nonWhitespace < authoredDocMinNonWhitespace {
+		return 0, false
+	}
+	if bodyBytes >= authoredDocLongBodyBytes {
+		return authoredDocLongRelevanceFloor, true
+	}
+	return authoredDocRelevanceFloor, true
 }
 
 // derivePersonTagging computes a lightweight, deterministic importance/relevance score for a person from their linked
@@ -212,6 +327,10 @@ func (s *Store) deriveTopicTagging(t *Topic) (importance string, relevance int, 
 			bestChatRel = c.Relevance
 		}
 	}
+	return topicScore(t, bestProjRel, bestChatRel)
+}
+
+func topicScore(t *Topic, bestProjRel, bestChatRel int) (string, int, bool) {
 	srcRel := max(bestProjRel, int(math.Round(float64(bestChatRel)*0.80)))
 	pointBonus := min(25, t.Points*5)
 	var rel int

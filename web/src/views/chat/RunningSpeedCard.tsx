@@ -16,7 +16,7 @@ import { formatTokens } from "../../lib/tokens";
 import { EASE, EXIT_MS, useExit } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { useEscapeClose } from "../../ui/overlay";
-import { COMPOSER_INPUT } from "../../lib/dock-focus";
+import { COMPOSER_INPUT, focusComposerInput } from "../../lib/dock-focus";
 
 type Reveal = "idle" | "hover" | "pinned" | "dismissed";
 /** cindy's tooltip delay before a hovered card shows, and the moment the pointer has to cross to the card. */
@@ -416,7 +416,7 @@ function SpeedButton({ elapsed, card, onPinned, onEngaged, children }: { elapsed
           // after the turn the button goes with the card: the keyboard goes back to the composer, not on a touch screen
           // alone (that would raise the keyboard)
           window.setTimeout(() => {
-            if (own && !own.isConnected && (!document.activeElement || document.activeElement === document.body) && hasFinePointer()) composer?.focus({ preventScroll: true });
+            if (own && !own.isConnected && (!document.activeElement || document.activeElement === document.body) && hasFinePointer()) focusComposerInput(composer, { preventScroll: true });
           });
         }}
         onPointerEnter={() => clearTimeout(leaveTimer.current)}
@@ -425,6 +425,12 @@ function SpeedButton({ elapsed, card, onPinned, onEngaged, children }: { elapsed
     </>
   );
 }
+
+/** The dot and the speed or tokens after the time: in a window 640 px wide or more they leave the card while the plan's
+ *  pill shares the row of a conversation narrower than 470 px (a side panel, or the main column beside a wide one), so
+ *  the time keeps its room and the card does not run past the row's end (#45203). Screen readers still read them. By
+ *  the conversation's width, not the numbers', so they do not come and go as the numbers grow. */
+const SPARE = "inline-flex items-center gap-1.5 sm:@max-[470px]:[:has(>[data-plan-pills])~*_&]:sr-only";
 
 /** The bar's right side in an Agent session once this is loaded: the time, then the latest speed while the turn runs, no
  *  call pauses it and there is a fresh one, else the tokens (`count`), never both (cindy). With a speed the two are a
@@ -458,8 +464,7 @@ export function RunningSpeed({ speedKey, turn, live, working, paused, offline, n
   const shown = (
     <>
       {time}
-      {time && speed && <span aria-hidden>·</span>}
-      {speed}
+      {speed && <span className={time ? SPARE : "inline-flex items-center gap-1.5"}>{time && <span aria-hidden>·</span>}{speed}</span>}
     </>
   );
   // the hub out of reach: no speed, and a pinned card closes (cindy)

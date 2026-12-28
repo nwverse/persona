@@ -963,17 +963,12 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 		}
 		h.Service.todos.mu.Unlock()
 		now := h.Service.oneShotNow()
-		h.Service.oneShot.mu.Lock()
-		if h.Service.oneShot.grants == nil {
-			h.Service.oneShot.grants = map[string]*compositeOneShotGrant{}
-		}
-		h.Service.oneShot.grants["os_m5_guard"] = &compositeOneShotGrant{
+		h.Service.oneShot.SeedGrant(compositeOneShotGrant{
 			ID: "os_m5_guard", TodoID: "td_1", DecisionID: "dec_1", HubMachine: "server", OriginSession: "s1",
 			Channel: "larkcli", Identity: "bot", Target: targetGroup,
 			NormalizedText: normalizeCompositeMessageText(exactText), IssuedAt: now,
 			ExpiresAt: now.Add(compositeOneShotTTL),
-		}
-		h.Service.oneShot.mu.Unlock()
+		})
 
 		blockedPayloads := []map[string]any{
 			{"channel": "larkcli", "target": targetGroup, "text": exactText, "reply_to": "om_example_parent_1", "idempotency_key": "os-rep-1"},
@@ -1194,7 +1189,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		st := &outboundMemoryStore{inboxMemStore: newInboxMemStore()}
 		s := newTestService(t, f)
 		s.setStore(func() Store { return st })
-		if s.inbox.loaded.Load() {
+		if s.inbox.Loaded() {
 			t.Fatal("expected cold-start inbox.loaded == false")
 		}
 		putMessageGrant(t, st, "assistant_message")
@@ -1652,12 +1647,12 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 				DirectChats: true,
 			}
 		})
-		h3.Service.inbox.mu.Lock()
-		h3.Service.inbox.items["custom:1"] = &InboxItem{
+		h3.Service.inbox.Hold()
+		h3.Service.inbox.look().Items()["custom:1"] = &InboxItem{
 			ID: "custom:1", Source: "customim", Last: "msg_secret_1", Summary: "Cached preview that must not refill",
 			Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "msg_secret_1", IsGroup: true},
 		}
-		h3.Service.inbox.mu.Unlock()
+		h3.Service.inbox.Release()
 		h3.in.conns = []connector.Connector{
 			&stubSenderConnector{
 				id: "larkcli", name: "Lark CLI",
@@ -1708,24 +1703,24 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		h, _, _, _ := outboundTestHub(t)
 		tOld := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 		tNew := tOld.Add(time.Minute)
-		h.Service.inbox.mu.Lock()
-		h.Service.inbox.items["other_ch"] = &InboxItem{
+		h.Service.inbox.Hold()
+		h.Service.inbox.look().Items()["other_ch"] = &InboxItem{
 			ID: "other_ch", Source: "slack", Last: "m_tie", Summary: "Wrong channel family",
 			UpdatedAt: tNew.Add(time.Hour), Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "m_tie", IsGroup: true},
 		}
-		h.Service.inbox.items["lark_old"] = &InboxItem{
+		h.Service.inbox.look().Items()["lark_old"] = &InboxItem{
 			ID: "lark_old", Source: "lark", Last: "m_tie", Summary: "Older preview",
 			UpdatedAt: tOld, Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "m_tie", IsGroup: true},
 		}
-		h.Service.inbox.items["lark_tie_b"] = &InboxItem{
+		h.Service.inbox.look().Items()["lark_tie_b"] = &InboxItem{
 			ID: "lark_tie_b", Source: "lark", Last: "m_tie", Summary: "Tie B preview",
 			UpdatedAt: tNew, Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "m_tie", IsGroup: true},
 		}
-		h.Service.inbox.items["lark_tie_a"] = &InboxItem{
+		h.Service.inbox.look().Items()["lark_tie_a"] = &InboxItem{
 			ID: "lark_tie_a", Source: "lark", Last: "m_tie", Summary: "Tie A preview",
 			UpdatedAt: tNew, Lark: &InboxLark{FeedID: "741234567890", ReplyTo: "m_tie", IsGroup: true},
 		}
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Release()
 
 		for range 20 {
 			got := h.Service.lookupInboxReplyPreview("larkcli", "741234567890", "m_tie", nil)

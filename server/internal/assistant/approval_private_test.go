@@ -16,8 +16,8 @@ func TestPrivateApprovalRenewsJustMeForAnswerAndResultTurns(t *testing.T) {
 	needsRecordingModule(t) // a path of the recording module's
 	ft := newFleetTest(t)
 	preparedTestConversation(ft)
-	ft.s.justMeSent("mac", "s1")
-	ft.s.justMeStarted("mac", "s1", true, false)
+	ft.s.meetingHooks().JustMeSent("mac", "s1")
+	ft.s.meetingHooks().JustMeStarted("mac", "s1", true, false)
 	done := startPreparedInteraction(t, ft, proto.Interaction{ID: "ix_private_turns", MachineID: "mac", SessionID: "s1",
 		Kind: proto.IxPermission, ToolName: "persona_settings"}, approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
 		return "private setting applied", nil
@@ -26,17 +26,17 @@ func TestPrivateApprovalRenewsJustMeForAnswerAndResultTurns(t *testing.T) {
 	if !ok || !ix.Private || !ix.CanClarify {
 		t.Fatalf("card raised in a Just me turn = %+v, present=%v", ix, ok)
 	}
-	if err := ft.s.clarify(context.Background(), ix.ID, "Why?", "owner-private-turns", nil); err != nil {
+	if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), ix.ID, "Why?", "owner-private-turns", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	awaitPreparedTest(t, done)
-	ft.s.justMeEnded("mac", "s1", false)
-	ft.s.justMeStarted("mac", "s1", true, false)
-	if !ft.s.justMeNow("mac", "s1") {
+	ft.s.meetingHooks().JustMeEnded("mac", "s1", false)
+	ft.s.meetingHooks().JustMeStarted("mac", "s1", true, false)
+	if !ft.s.meetingHooks().JustMeNow("mac", "s1") {
 		t.Fatal("the turn answering a Private card's question lost Just me protection")
 	}
 
-	ft.s.justMeEnded("mac", "s1", false)
+	ft.s.meetingHooks().JustMeEnded("mac", "s1", false)
 	allow := true
 	if err := ft.s.resolve(ix.ID, proto.Resolution{Allow: &allow}); err != nil {
 		t.Fatal(err)
@@ -44,8 +44,8 @@ func TestPrivateApprovalRenewsJustMeForAnswerAndResultTurns(t *testing.T) {
 	if text := waitApprovalResult(t, ft, ix.ID); !strings.Contains(text, "private setting applied") {
 		t.Fatalf("Private approval result = %q", text)
 	}
-	ft.s.justMeStarted("mac", "s1", true, false)
-	if !ft.s.justMeNow("mac", "s1") {
+	ft.s.meetingHooks().JustMeStarted("mac", "s1", true, false)
+	if !ft.s.meetingHooks().JustMeNow("mac", "s1") {
 		t.Fatal("the terminal-result turn of a Private approval lost Just me protection")
 	}
 }
@@ -54,11 +54,11 @@ func TestPrivateApprovalQueuedResultRenewsJustMeAfterRestart(t *testing.T) {
 	needsRecordingModule(t) // a path of the recording module's
 	ft := newFleetTest(t)
 	preparedTestConversation(ft)
-	ft.s.justMeSent("mac", "s1")
-	ft.s.justMeStarted("mac", "s1", true, false)
+	ft.s.meetingHooks().JustMeSent("mac", "s1")
+	ft.s.meetingHooks().JustMeStarted("mac", "s1", true, false)
 	done := startPreparedInteraction(t, ft, proto.Interaction{ID: "ix_private_delayed", MachineID: "mac", SessionID: "s1",
 		Kind: proto.IxPermission, ToolName: "persona_settings", Private: true}, approvalops.Operation{})
-	if err := ft.s.clarify(context.Background(), "ix_private_delayed", "Why?", "owner-private-delayed", nil); err != nil {
+	if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), "ix_private_delayed", "Why?", "owner-private-delayed", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	awaitPreparedTest(t, done)
@@ -97,8 +97,8 @@ func TestPrivateApprovalQueuedResultRenewsJustMeAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitApprovalResult(t, ft, "ix_private_delayed")
-	restarted.justMeStarted("mac", "s1", true, false)
-	if !restarted.justMeNow("mac", "s1") {
+	restarted.meetingHooks().JustMeStarted("mac", "s1", true, false)
+	if !restarted.meetingHooks().JustMeNow("mac", "s1") {
 		t.Fatal("a Private result delivered from the queue after restart was not Just me")
 	}
 }
@@ -110,20 +110,20 @@ func TestPrivateApprovalRecoveredJournalKeepsJustMe(t *testing.T) {
 	ft.f.mu.Lock()
 	ft.f.known["s1"] = true
 	ft.f.mu.Unlock()
-	ft.s.justMeSent("mac", "s1")
-	ft.s.justMeStarted("mac", "s1", true, false)
-	ft.s.justMeEnded("mac", "s1", false)
+	ft.s.meetingHooks().JustMeSent("mac", "s1")
+	ft.s.meetingHooks().JustMeStarted("mac", "s1", true, false)
+	ft.s.meetingHooks().JustMeEnded("mac", "s1", false)
 
 	// No earlier journal row: the terminal fallback must not silently drop the
 	// Private marker while recovering the delivery record.
-	ft.s.approvalJournalFinished(context.Background(), proto.Interaction{
+	ft.s.approvals.Finished(journalPort(ft.s), context.Background(), proto.Interaction{
 		ID: "ix_private_recovered", MachineID: "mac", SessionID: "s1", Private: true,
 	}, "cancelled", "nothing was executed", true)
 	if result := waitApprovalResult(t, ft, "ix_private_recovered"); !strings.Contains(result, "nothing was executed") {
 		t.Fatalf("recovered Private approval result = %q", result)
 	}
-	ft.s.justMeStarted("mac", "s1", true, false)
-	if !ft.s.justMeNow("mac", "s1") {
+	ft.s.meetingHooks().JustMeStarted("mac", "s1", true, false)
+	if !ft.s.meetingHooks().JustMeNow("mac", "s1") {
 		t.Fatal("a recovered Private journal entry lost Just me on terminal delivery")
 	}
 }

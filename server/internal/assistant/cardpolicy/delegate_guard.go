@@ -185,9 +185,9 @@ func DelegateRedLine(texts ...string) bool {
 // DelegateBlockedInteraction enforces hard P0 exclusions before any delegation attempt:
 // web_publish confirmation cards, IxPermission/IxPlan/IxScreen, structured forms (Fields),
 // secrets/private/outward/owner proposals, irreversible/visible_to_others, owner_action,
-// send-as-user, and credential prompts.
+// send-as-user, credential prompts, and a shared Codex's cards, whose node takes the owner's answer only.
 func DelegateBlockedInteraction(ix proto.Interaction) bool {
-	if ix.ToolName == assistantwire.ArtifactToolName {
+	if ix.ToolName == assistantwire.ArtifactToolName || CodexObserverCard(ix) {
 		return true
 	}
 	if ix.Kind != proto.IxQuestion || len(ix.Questions) == 0 || len(ix.Fields) > 0 {
@@ -468,8 +468,8 @@ func DelegateQuestions(qs []proto.Question) []prompts.DelegateQuestion {
 	return out
 }
 
-// RecentTurnsSummary extracts the last 3 user asks (clipped) and the latest assistant text reply from items.
-func RecentTurnsSummary(items []proto.Item, clipMiddle func(string, int) string) (asks []string, reply string) {
+// RecentTurnsSummary extracts the last limit user asks (clipped) and the latest assistant text reply from items.
+func RecentTurnsSummary(items []proto.Item, clipMiddle func(string, int) string, limit int) (asks []string, reply string) {
 	for _, it := range items {
 		if it.Kind != proto.KindText || strings.TrimSpace(it.Text) == "" {
 			continue
@@ -481,8 +481,8 @@ func RecentTurnsSummary(items []proto.Item, clipMiddle func(string, int) string)
 			reply = it.Text
 		}
 	}
-	if len(asks) > 3 {
-		asks = asks[len(asks)-3:]
+	if len(asks) > limit {
+		asks = asks[len(asks)-limit:]
 	}
 	return asks, clipMiddle(strings.TrimSpace(reply), 1200)
 }

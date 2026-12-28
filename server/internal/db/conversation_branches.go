@@ -60,6 +60,7 @@ type ConversationBranchSnapshot struct {
 	FeedIDs        []proto.FeedID
 	SourceHistory  string
 	Items          []proto.Item
+	Omitted        int // how many more there were in the middle of Items
 	CreatedAt      time.Time
 }
 
@@ -87,8 +88,8 @@ func (d *DB) CreatePendingBranch(ctx context.Context, snap ConversationBranchSna
 	}
 
 	items := snap.Items
-	partial := false
-	totalCount := len(items)
+	partial := snap.Omitted > 0
+	totalCount := len(items) + snap.Omitted
 	if len(items) > MaxBranchSnapshotItems {
 		half := MaxBranchSnapshotItems / 2
 		trimmed := make([]proto.Item, 0, MaxBranchSnapshotItems)
@@ -226,6 +227,12 @@ func (d *DB) CommitBranch(ctx context.Context, branchID proto.BranchID) (Convers
 			if err := json.Unmarshal(feedRaw, &out.FeedIDs); err != nil {
 				return err
 			}
+		}
+		// A committed historical branch is an authoritative rewrite: advance the conversation's
+		// causal epoch in the same transaction so cards written for the replacement carry a newer
+		// epoch than the retracted tail.
+		if err := advanceFeedCausalRewriteTx(ctx, tx, sid, 0); err != nil {
+			return err
 		}
 		// Keep at most MaxConversationBranches committed branches per conversation (oldest pruned first; CASCADE deletes items).
 		if _, err := tx.Exec(ctx, `DELETE FROM conversation_branches
@@ -471,7 +478,7 @@ func (d *DB) FeedRowsByIDs(ctx context.Context, conversation string, ids []proto
 	if len(rawIDs) == 0 {
 		return nil, nil
 	}
-	rows, err := d.pool.Query(ctx, `SELECT id, conversation, at, kind, ref, body
+	rows, err := d.pool.Query(ctx, `SELECT `+feedColumns+`
 		FROM assistant_feed
 		WHERE conversation = $1 AND id = ANY($2)
 		ORDER BY at ASC, id ASC`, conversation, rawIDs)

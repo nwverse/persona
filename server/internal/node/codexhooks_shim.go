@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,12 +36,8 @@ var codexHookHomes codexHomeIndex
 
 func codexHookBinary(path string) bool { return codexhooks.Binary(path) }
 
-func codexHookCommandLine(dir, bin string) string {
-	return codexHookCommandLineFor(dir, bin, CodexHookCommand)
-}
-
-func codexHookCommandLineFor(dir, bin, command string) string {
-	return codexhooks.CommandLineFor(dir, bin, command)
+func codexHookCommandLine(home, dir, bin string) (string, error) {
+	return codexhooks.StableCommand(home, dir, bin)
 }
 
 func (n *Node) ensureCodexHooks(homes []string) {
@@ -51,7 +47,14 @@ func (n *Node) ensureCodexHooks(homes []string) {
 	if !codexHookBinary(n.bin) {
 		return
 	}
-	command := codexHookCommandLine(n.dir, n.bin)
+	command, err := codexHookCommandLine(n.home, n.dir, n.bin)
+	if err != nil {
+		n.logf("codex hook launcher: %v", err)
+		return
+	}
+	if command == "" {
+		return
+	}
 	install := func(home string) []string {
 		path := filepath.Join(home, "hooks.json")
 		if real, err := filepath.EvalSymlinks(path); err == nil {

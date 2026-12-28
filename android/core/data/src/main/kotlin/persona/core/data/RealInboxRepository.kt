@@ -21,10 +21,12 @@ import persona.core.contracts.api.*
 import persona.core.contracts.generated.InboxStoredSources
 import persona.core.domain.plainMarkdown
 import persona.core.domain.answer.OutboundSenderRules
+import persona.core.domain.answer.firstQuestionPrompt
 import persona.core.domain.inbox.InboxInteraction
 import persona.core.domain.inbox.InboxItem
 import persona.core.domain.sort.AgentPreferences
 import persona.core.domain.sort.AgentSession
+import persona.core.domain.tasks.ownerPendingCards
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
@@ -64,7 +66,7 @@ internal fun inboxInteractionAskLine(interaction: Interaction): String? {
         )
         "screen" -> literal(interaction.dialog?.question?.takeIf(String::isNotBlank) ?: interaction.summary)
         "plan" -> prose((interaction.plan ?: interaction.summary)?.lineSequence()?.firstOrNull(String::isNotBlank))
-        "question" -> prose(interaction.questions?.firstOrNull()?.question?.takeIf(String::isNotBlank) ?: interaction.summary)
+        "question" -> prose(interaction.firstQuestionPrompt() ?: interaction.summary)
         "elicitation" -> prose(interaction.elicitation?.message?.takeIf(String::isNotBlank) ?: interaction.summary)
         else -> prose(interaction.summary)
     }
@@ -367,7 +369,7 @@ class RealInboxRepository(
         }
         scope.launch {
             combine(sessions.sessions, interactions.pending, sessions.listStatus) { agents, waiting, status ->
-                Triple(agents.map { AgentSession(it) }, waiting.filterNot { it.isDisplayMirror }.map {
+                Triple(agents.map { AgentSession(it) }, waiting.ownerPendingCards().map {
                     val askLine = inboxInteractionAskLine(it)
                     InboxInteraction(it.id, it.machineId, it.sessionId, it.createdAt,
                         agents.firstOrNull { agent -> agent.key == it.sessionKey }?.displayTitle.orEmpty(), it.summary, it.headline.shown,

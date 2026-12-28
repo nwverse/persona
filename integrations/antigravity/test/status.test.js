@@ -5,8 +5,10 @@ import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
-import { nativeWorking, transcriptState, transcriptStatus } from '../lib/map.js'
+import { nativeWorking, transcriptState } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
+
+const transcriptStatus = (steps, summary) => transcriptState(steps, summary).status
 
 const ID = '11111111-2222-3333-4444-555555555555'
 const SESSION = `agy-${ID}`
@@ -104,7 +106,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 `, { mode: 0o700 })
   const node = await startFakeNode(t)
   const lines = []
-  const runtime = createAgyRuntime({ home, agyDir, agyBin: binary, socketPath: node.path, listDays: 1, maxSessions: 1, log: (line) => lines.push(line) })
+  const runtime = createAgyRuntime({ home, agyDir, runtime: options.runtime, agyBin: binary, socketPath: node.path, listDays: 1, maxSessions: 1, log: (line) => lines.push(line) })
   t.after(async () => {
     await runtime.stop()
     db?.close()
@@ -278,6 +280,20 @@ test('unavailable native summary stores cannot turn narration into completion', 
 })
 
 const unknownReports = (logs) => logs.filter((line) => line.startsWith('agy unknown status:'))
+
+test('idle summary aliases preserve transcript and activity checks', () => {
+  const reply = step('PLANNER_RESPONSE', { content: 'Finished' })
+  for (const status of ['IDLE', 'DONE', idle.status]) {
+    const summary = { ...idle, status }
+    assert.deepEqual(transcriptState([reply], summary), { status: 'done' })
+    assert.deepEqual(transcriptState([], { status, step_count: 0 }), { status: 'idle' })
+    assert.deepEqual(transcriptState([reply], { status }), { status: 'unknown', reason: 'summary_behind' })
+    assert.deepEqual(transcriptState([reply], { status, step_count: 0 }), { status: 'unknown', reason: 'summary_behind' })
+    assert.equal(transcriptStatus([reply], { ...summary, not_fully_idle: 1 }), 'working')
+    assert.equal(transcriptStatus([reply], { ...summary, killed: 1 }), 'idle')
+  }
+  assert.deepEqual(transcriptState([reply], { ...idle, status: 'NOT_DONE' }), { status: 'unknown', reason: 'summary_not_idle' })
+})
 
 test('unknown transcript states name the missing evidence', () => {
   const reply = step('PLANNER_RESPONSE', { content: 'Running the experiment' })
@@ -671,4 +687,28 @@ test('a legacy placeholder needs the same terminal export and a complete fresh n
   f.state(summary)
   f.write([input, reply, input])
   assert.equal(await check(), false, 'new work after a terminal export')
+})
+
+test('only an independent local companion can attest an externally running native turn', async t => {
+  const running = { status: 'CASCADE_RUN_STATUS_RUNNING' }
+  const steps = [step('PLANNER_RESPONSE', { content: 'Reading', created_at: new Date().toISOString() })]
+  for (const runtime of [undefined, 'separate-client']) {
+    const f = await fixture(t, steps, running, { runtime })
+    const row = f.node.last('runtime.sessions').sessions[0]
+    const idle = async () => (await f.node.peer.call('runtime.check_idle', {})).idle
+    assert.equal(row.status, 'working')
+    assert.equal(!!row.capabilities?.independent_turn, !!runtime)
+    assert.equal(await idle(), !!runtime)
+    f.state({ status: 'CASCADE_RUN_STATUS_CANCELING' })
+    assert.equal(await idle(), false)
+  }
+})
+
+test('a separate companion cannot discount a turn it drives through ACP', async t => {
+  const { node, state } = await fixture(t, [step('PLANNER_RESPONSE', { content: 'Done' })], idle, { runtime: 'separate-client' })
+  await node.peer.call('session.send', { session_id: node.last('runtime.sessions').sessions[0].session_id, text: 'Continue', client_msg_id: 'own-turn' })
+  state({ status: 'CASCADE_RUN_STATUS_RUNNING' })
+  await until('owned turn', () => node.last('runtime.sessions')?.sessions[0]?.status === 'working')
+  assert.equal(!!node.last('runtime.sessions').sessions[0].capabilities?.independent_turn, false)
+  assert.equal((await node.peer.call('runtime.check_idle', {})).idle, false)
 })

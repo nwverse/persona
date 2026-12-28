@@ -4,6 +4,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -123,6 +124,20 @@ func (p *Publication) Archived(machine string, row proto.Session) bool {
 	return row.Archived
 }
 
+// ArchivedAt reports that the ledger holds machine's session archived, and when its record was written, on the
+// manager's clock: what the session asked before then went with it, and what it asks afterwards is new activity. A
+// ledger that was not read yet reports nothing.
+func (p *Publication) ArchivedAt(machine, session string) (time.Time, bool) {
+	if records := p.Load(); records != nil {
+		defer p.Read()()
+		row := proto.Session{SessionID: session}
+		if rec, ok := RowRecord(machine, &row, *records, nil); ok && rec.Archived {
+			return rec.ChangedAt, true
+		}
+	}
+	return time.Time{}, false
+}
+
 // TailKeys are the keys of machine's records that are not among listed (MarkSessions's newline-joined keys), sorted:
 // stable inventories avoid needless delta/list revisions.
 func TailKeys(machine string, records map[string]Record, listed string) []string {
@@ -184,16 +199,13 @@ type applied struct {
 }
 
 // Whole is the machine's whole list: its own rows, then the archive's rows in Tail order. It grows List once.
+// Row projections are reused only within the exact published record set.
 func (a applied) Whole() []proto.Session {
 	if len(a.Tail) == 0 {
 		return a.List
 	}
 	defer a.Read()()
-	list := slices.Grow(a.List, len(a.Tail))
-	for _, key := range a.Tail {
-		list = append(list, Row(a.Records[key]))
-	}
-	return list
+	return AppendArchiveRows(a.List, a.Of, a.Records, a.Tail, Row)
 }
 
 // Apart is the whole list told apart (Hello.ArchivedApart, #6836): the rows the apps see, in the order the whole list

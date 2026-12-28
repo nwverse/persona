@@ -158,7 +158,9 @@ extension MarkdownUI.Theme {
                 if heading { FontWeight(.medium) }
             }
             .paragraph { config in
-                config.label.runFonts().fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
+                config.label
+                    .inlineFormulaSizing(config.content)
+                    .runFonts().fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
                     .markdownTextStyle { FontSize(.em(size)) } // around the line spacing too, which is in its em
             }
     }
@@ -201,7 +203,7 @@ struct ReplyTranslationSlotView: View {
         } else if state.text.isEmpty {
             ReplyTranslationPlaceholder()
         } else {
-            Markdown(SingleTildeEscape.apply(state.text))
+            Markdown(MarkdownContent(lines: state.text))
                 .markdownTheme(cell ? .personaTranslationCell : heading ? .personaTranslationHeading : .personaTranslation)
                 .markdownSoftBreakMode(.lineBreak)
                 .accessibilityIdentifier("chat.translation.slot")

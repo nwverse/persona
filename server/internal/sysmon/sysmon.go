@@ -12,11 +12,13 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/memguard"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -423,6 +425,85 @@ func diskUsage(blocks, bfree, bavail, bsize uint64) (used, total int64) {
 	return used, used + int64(bavail*bsize)
 }
 
+type mountsRow struct {
+	source, point, fstype, opts string
+}
+
+// parseActiveMounts parses valid /proc/self/mounts lines and keeps the last (topmost) mount entry for each
+// mountpoint so overmounted paths reflect the active filesystem.
+func parseActiveMounts(b []byte, minFields int) []mountsRow {
+	idx := map[string]int{}
+	var active []mountsRow
+	for line := range strings.SplitSeq(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) < minFields {
+			continue
+		}
+		opts := ""
+		if len(f) >= 4 {
+			opts = f[3]
+		}
+		row := mountsRow{
+			source: unescapeMount(f[0]),
+			point:  unescapeMount(f[1]),
+			fstype: f[2],
+			opts:   opts,
+		}
+		if i, exists := idx[row.point]; exists {
+			active[i] = row
+		} else {
+			idx[row.point] = len(active)
+			active = append(active, row)
+		}
+	}
+	return active
+}
+
+type mountinfoRow struct {
+	dev, root, point, opts, fstype, source, superOpts string
+}
+
+// parseActiveMountinfo parses valid /proc/self/mountinfo lines and keeps the last (topmost) mount entry for each
+// mountpoint so overmounted paths reflect the active filesystem.
+func parseActiveMountinfo(b []byte, minPreFields int) []mountinfoRow {
+	idx := map[string]int{}
+	var active []mountinfoRow
+	for line := range strings.SplitSeq(string(b), "\n") {
+		pre, post, ok := strings.Cut(line, " - ")
+		if !ok {
+			continue
+		}
+		f, g := strings.Fields(pre), strings.Fields(post)
+		if len(f) < minPreFields || len(g) < 2 {
+			continue
+		}
+		opts := ""
+		if len(f) >= 6 {
+			opts = f[5]
+		}
+		superOpts := ""
+		if len(g) >= 3 {
+			superOpts = g[2]
+		}
+		row := mountinfoRow{
+			dev:       f[2],
+			root:      unescapeMount(f[3]),
+			point:     unescapeMount(f[4]),
+			opts:      opts,
+			fstype:    g[0],
+			source:    unescapeMount(g[1]),
+			superOpts: superOpts,
+		}
+		if i, exists := idx[row.point]; exists {
+			active[i] = row
+		} else {
+			idx[row.point] = len(active)
+			active = append(active, row)
+		}
+	}
+	return active
+}
+
 // diskMounts picks, from /proc/self/mounts, one mount point per local block device: a box with its data disk on
 // /data00 has most of its space there, so counting only / would show a 118 GB disk on a 5 TB machine. Loop devices
 // (snaps, images) and read-only image filesystems are not storage anyone fills; bind mounts repeat a device.
@@ -430,13 +511,12 @@ func diskUsage(blocks, bfree, bavail, bsize uint64) (used, total int64) {
 func diskMounts(b []byte) []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 3 || !diskDevice(f[0], f[2]) || seen[f[0]] {
+	for _, row := range parseActiveMounts(b, 3) {
+		if !diskDevice(row.source, row.fstype) || seen[row.source] {
 			continue
 		}
-		seen[f[0]] = true
-		out = append(out, unescapeMount(f[1]))
+		seen[row.source] = true
+		out = append(out, row.point)
 	}
 	return out
 }
@@ -450,18 +530,12 @@ func diskMounts(b []byte) []string {
 func diskMountinfo(b []byte) []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, line := range strings.Split(string(b), "\n") {
-		pre, post, ok := strings.Cut(line, " - ")
-		f, g := strings.Fields(pre), strings.Fields(post)
-		if !ok || len(f) < 5 || len(g) < 2 {
+	for _, row := range parseActiveMountinfo(b, 5) {
+		if !diskDevice(row.source, row.fstype) || seen[row.dev] || (row.root != "/" && row.point != "/" && row.fstype != "btrfs") {
 			continue
 		}
-		dev, root, point, fstype, source := f[2], unescapeMount(f[3]), unescapeMount(f[4]), g[0], g[1]
-		if !diskDevice(source, fstype) || seen[dev] || (root != "/" && point != "/" && fstype != "btrfs") {
-			continue
-		}
-		seen[dev] = true
-		out = append(out, point)
+		seen[row.dev] = true
+		out = append(out, row.point)
 	}
 	return out
 }
@@ -478,6 +552,27 @@ func diskDevice(source, fstype string) bool {
 	return true
 }
 
+// cgroupRoot is where the cgroup hierarchy is mounted (cgroupMemory).
+const cgroupRoot = "/sys/fs/cgroup"
+
+// CgroupMemoryLimit returns the tightest visible Linux memory limit in bytes
+// for this process and its ancestors, or zero when membership or limits are unavailable.
+func CgroupMemoryLimit() int64 {
+	if runtime.GOOS != "linux" {
+		return 0
+	}
+	self, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return 0
+	}
+	return cgroupMemoryLimit(cgroupRoot, self)
+}
+
+func cgroupMemoryLimit(root string, self []byte) int64 {
+	limit, _ := memguard.CgroupMemoryLimit(root, self, os.ReadFile)
+	return limit
+}
+
 // cgroupMemory reads the memory limit and use of the cgroup mounted at root (/sys/fs/cgroup), v2 or v1. In a
 // container that is the container's own cgroup, and /proc/meminfo is the host's (unless lxcfs is mounted over it):
 // a pod limited to 32 GiB on a 512 GiB host showed 31% used while it was close to being OOM-killed. On a machine
@@ -487,28 +582,17 @@ func diskDevice(source, fstype string) bool {
 func cgroupMemory(root string) (limit, used int64, ok bool) {
 	read := func(name string) []byte { b, _ := os.ReadFile(filepath.Join(root, name)); return b }
 	if b := read("memory.max"); b != nil {
-		if limit, ok = cgroupLimit(b); ok {
+		if limit, ok = memguard.ParseMemoryLimit(b); ok {
 			used = cgroupUsed(read("memory.current"), read("memory.stat"), "inactive_file")
 		}
 		return
 	}
 	if b := read("memory/memory.limit_in_bytes"); b != nil {
-		if limit, ok = cgroupLimit(b); ok {
+		if limit, ok = memguard.ParseMemoryLimit(b); ok {
 			used = cgroupUsed(read("memory/memory.usage_in_bytes"), read("memory/memory.stat"), "total_inactive_file", "inactive_file")
 		}
 	}
 	return
-}
-
-// noCgroupLimit: v1 writes "no limit" as the largest page-aligned int64; anything at 2^60 or above is no limit.
-const noCgroupLimit = 1 << 60
-
-func cgroupLimit(b []byte) (int64, bool) {
-	n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64) // v2 writes "max"
-	if err != nil || n <= 0 || n >= noCgroupLimit {
-		return 0, false
-	}
-	return n, true
 }
 
 // cgroupUsed is usage minus the first of keys found in memory.stat.

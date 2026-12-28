@@ -9,7 +9,9 @@ package meetingbook
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -193,6 +195,53 @@ func (p Port) GuestSetRoom(ctx context.Context, machine, id, recording string, t
 	return p.book().PutGuest(ctx, id, rec)
 }
 
+// GuestSet records an ordinary extension-opened guest conversation with its tools.
+func (p Port) GuestSet(ctx context.Context, machine, id string, tools []string) error {
+	return p.book().PutGuest(ctx, id, guestRecord(machine, tools, meetingsessionwire.GuestKindPlain))
+}
+
+// GuestSetHandoff records a guest conversation that answers a proxy handoff.
+func (p Port) GuestSetHandoff(ctx context.Context, machine, id, handoff string, tools []string) error {
+	rec := guestRecord(machine, tools, meetingsessionwire.GuestKindBotHandoff)
+	rec.Handoff = handoff
+	return p.book().PutGuest(ctx, id, rec)
+}
+
+// GuestSetGroup records a guest conversation that answers a group/chat thread.
+func (p Port) GuestSetGroup(ctx context.Context, machine, id, group string, tools []string) error {
+	rec := guestRecord(machine, tools, meetingsessionwire.GuestKindBotGroup)
+	rec.Group = group
+	return p.book().PutGuest(ctx, id, rec)
+}
+
+// GuestAdoptRuntime mirrors a pre-registered placeholder onto the runtime session id.
+func (p Port) GuestAdoptRuntime(ctx context.Context, machine, placeholderID, runtimeID string) error {
+	return p.book().AdoptGuestRuntime(ctx, machine, placeholderID, runtimeID)
+}
+
+// EffectiveGuestSession resolves a placeholder guest id to its adopted runtime id.
+func (p Port) EffectiveGuestSession(ctx context.Context, machine, session string) string {
+	return p.book().EffectiveGuestSession(ctx, machine, session)
+}
+
+func guestRecord(machine string, tools []string, kind meetingsessionwire.GuestKind) meetingsessionwire.GuestRecord {
+	return meetingsessionwire.GuestRecord{
+		MachineID: wireids.MachineID(machine),
+		Tools:     slices.Clone(tools),
+		Kind:      kind,
+	}
+}
+
+// GuestKindOf returns the stored guest kind for a session on machine.
+func (p Port) GuestKindOf(ctx context.Context, machine, session string) (meetingsessionwire.GuestKind, bool) {
+	return p.book().GuestKindOf(ctx, machine, session)
+}
+
+// GuestTargetOf returns the guest's routed target for kind.
+func (p Port) GuestTargetOf(ctx context.Context, machine, session string, kind meetingsessionwire.GuestKind) (string, bool, error) {
+	return p.book().GuestTargetOf(ctx, machine, session, kind)
+}
+
 // GuestDrop forgets a guest or room and its runtime mirrors.
 func (p Port) GuestDrop(ctx context.Context, id string) error {
 	return p.book().DropGuest(ctx, id)
@@ -271,4 +320,24 @@ func (h Hooks) TurnSent(ctx context.Context, machine, session, domain string, pe
 		return time.Time{}, ErrNoRecording
 	}
 	return h.book().TurnSent(ctx, machine, session, domain, persona)
+}
+
+// ValidateGuestTools validates guest.tools: one to maxTools trimmed non-empty unique names, each passing allowed.
+func ValidateGuestTools(tools []string, maxTools int, allowed func(name string) bool) error {
+	if len(tools) == 0 || len(tools) > maxTools {
+		return fmt.Errorf("guest.tools: 1 to %d connector tools", maxTools)
+	}
+	seen := map[string]bool{}
+	for i, name := range tools {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] {
+			return fmt.Errorf("guest.tools[%d]: empty or repeated", i)
+		}
+		seen[name] = true
+		if !allowed(name) {
+			return fmt.Errorf("guest.tools[%d]: %q is not a connector's tool", i, name)
+		}
+		tools[i] = name
+	}
+	return nil
 }

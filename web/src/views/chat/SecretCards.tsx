@@ -4,7 +4,7 @@
 // What the agent is waiting on (questions, plans, permissions, terminal dialogs, MCP forms and links), as Beautiful UI's Approval Card.
 import { useLayoutEffect, useRef, useState } from "react";
 import { useComposition } from "../../lib/ime";
-import { overlayOpen } from "../../lib/inbox-keys";
+import { overlayAbove } from "../../lib/overlay-open";
 import { isShortcutsHeld } from "../../lib/shortcuts";
 import type { Interaction } from "../../lib/types";
 import { secretHandoffInput, secretRunInput, type HandoffLauncherKind } from "../../lib/tool-detail";
@@ -154,8 +154,7 @@ export function SecretRunCard({ ix }: { ix: Interaction }) {
                   e.repeat || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
                 const field = e.currentTarget;
                 const doc = field.ownerDocument;
-                if (doc.activeElement !== field || isShortcutsHeld() || overlayOpen(doc) ||
-                  doc.querySelector("dialog[open], [data-shortcut-layer]") ||
+                if (doc.activeElement !== field || isShortcutsHeld() || overlayAbove(field, doc) ||
                   field.closest("[inert], [hidden], [aria-hidden=true], fieldset[disabled]")) return;
                 e.preventDefault();
                 e.stopPropagation();

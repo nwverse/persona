@@ -47,7 +47,7 @@ func TestCodexExactModelIsSentOnStartResumeAndTurn(t *testing.T) {
 }
 
 // The managed-provider fingerprint rules (credential/model/field tracking) moved
-// to agentexec/modelswitch/fingerprint_rules_test.go (W10-1b3). The node-coupled
+// to node/agentexec/modelswitch/fingerprint_rules_test.go (W10-1b3). The node-coupled
 // busy-switch and codex start/resume suites stay here.
 
 // A conversation answering or running background tasks takes a message whose model changed on what it runs: a new
@@ -69,6 +69,10 @@ func TestModelChangeWhileBusyGoesToTheRunningProcess(t *testing.T) {
 				mode: "default", model: old, fingerprint: n.executionFingerprint("claude", old), tasks: []string{"background work"}}
 			n.processes.Register(testThread, "", p)
 			n.state.put(testThread, sessionState{Launcher: "claude", Cwd: p.cwd, StartedAt: time.Now().UTC(), Model: "old", ModelFingerprint: "before", Tasks: p.tasks})
+			ctx := withSupervisionDelivery(t.Context(), &proto.MessageSource{Kind: proto.SourceSupervision})
+			if _, err := n.assistantSend(ctx, testThread, p.cwd, "claude", "review", nil, mode, "", modelExecution{Model: "new", Fingerprint: "after"}); err == nil || strings.Contains(in.String(), "review") {
+				t.Fatal("supervision used the busy process's previous model")
+			}
 			if _, err := n.assistantSend(context.Background(), testThread, p.cwd, "claude", "hello", nil, mode, "", modelExecution{Model: "new", Fingerprint: "after"}); err != nil {
 				t.Fatalf("a busy conversation refused the message: %v", err)
 			}

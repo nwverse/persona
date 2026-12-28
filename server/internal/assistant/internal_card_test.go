@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,8 +14,12 @@ import (
 	"time"
 
 	preparedapproval "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // The source contract is the same for a waiting tool and a durable asynchronous
@@ -32,24 +38,7 @@ func TestInternalAskUserSourceMatrix(t *testing.T) {
 					{SessionID: "bg1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}}
 				e.sessions("server", convs...)
 				e.f.setSessions("server", convs...)
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				done := make(chan error, 1)
-				go func() {
-					_, err := e.s.toolAskUser(ctx, "mac", source, json.RawMessage(fmt.Sprintf(`{"decision_scope":"internal","wait":%t,"questions":[{"question":"Which verification shard?","options":[{"label":"Affected"},{"label":"All"}]}]}`, wait)))
-					done <- err
-				}()
-				var ix proto.Interaction
-				waitFor(t, "question source published", func() bool {
-					for _, q := range e.s.pendingQuestions() {
-						if q.SessionID == source {
-							ix = q
-							_, up := e.s.pendingIx(q.ID)
-							return up
-						}
-					}
-					return false
-				})
+				ix, done := e.ask("mac", source, fmt.Sprintf(`{"decision_scope":"internal","wait":%t,"questions":[{"question":"Which verification shard?","options":[{"label":"Affected"},{"label":"All"}]}]}`, wait))
 				to := "conv1"
 				if source == "worker-1" {
 					to = "lead1"
@@ -62,9 +51,7 @@ func TestInternalAskUserSourceMatrix(t *testing.T) {
 				})
 				e.noticeWith(to, "interaction_id="+ix.ID)
 				if !wait {
-					if err := <-done; err != nil {
-						t.Fatal(err)
-					}
+					e.returned(done)
 					e.s.askLaters.Lock()
 					kept := e.s.askLaters.List()[0].Interaction
 					e.s.askLaters.Unlock()
@@ -81,9 +68,7 @@ func TestInternalAskUserSourceMatrix(t *testing.T) {
 					t.Fatal(err)
 				}
 				if wait {
-					if err := <-done; err != nil {
-						t.Fatal(err)
-					}
+					e.returned(done)
 				}
 				waitFor(t, "question reached terminal state", func() bool { return len(e.s.pendingQuestions()) == 0 })
 				if e.pushesOf(ix.ID) != 0 {
@@ -110,39 +95,22 @@ func TestAskUserOwnerDecisionSources(t *testing.T) {
 		} {
 			t.Run(fmt.Sprintf("wait=%t/%s", wait, tc.meta), func(t *testing.T) {
 				e := newRouteEnv(t, nil, true)
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				args := json.RawMessage(fmt.Sprintf(`{%s,"wait":%t,"questions":[{"question":"Owner action required","recommend":"Done","options":[{"label":"Done"},{"label":"Cancel"}]}]}`, tc.meta, wait))
-				done := make(chan error, 1)
-				go func() {
-					_, err := e.s.toolAskUser(ctx, "server", "lead1", args)
-					done <- err
-				}()
-				var ix proto.Interaction
-				waitFor(t, "owner action remains visible", func() bool {
-					qs := e.s.pendingQuestions()
-					if len(qs) != 1 {
-						return false
-					}
-					ix = qs[0]
-					return e.pushesOf(ix.ID) == 1
-				})
+				ix, done := e.ask("server", "lead1", fmt.Sprintf(`{%s,"wait":%t,"questions":[{"question":"Owner action required","recommend":"Done","options":[{"label":"Done"},{"label":"Cancel"}]}]}`, tc.meta, wait))
+				waitFor(t, "owner action remains visible", func() bool { return len(e.s.pendingQuestions()) == 1 && e.pushesOf(ix.ID) == 1 })
 				if got := e.s.inputCardSource(ix, false); got != tc.source || e.s.internalCard(ix) {
 					t.Fatalf("owner source = %q, want %q", got, tc.source)
 				}
 				if err := e.s.resolve(ix.ID, proto.Resolution{Cancel: true}); err != nil {
 					t.Fatal(err)
 				}
-				if err := <-done; err != nil {
-					t.Fatal(err)
-				}
+				e.returned(done)
 				waitFor(t, "owner cancellation delivered", func() bool { return len(e.s.pendingQuestions()) == 0 })
 			})
 		}
 	}
 	e := newRouteEnv(t, nil, true)
-	if _, err := e.s.toolAskUser(context.Background(), "server", "lead1", json.RawMessage(`{"questions":[{"question":"Unclassified"}]}`)); err == nil {
-		t.Fatal("unclassified ask_user reached a card")
+	if _, err := e.s.toolAskUser(context.Background(), "server", "lead1", json.RawMessage(`{"questions":[{"question":"Please share your 1Password private key"}]}`)); err == nil {
+		t.Fatal("unclassified private-key ask_user reached a card")
 	}
 }
 
@@ -423,12 +391,135 @@ func TestInternalRequestWithoutReviewerEndsUnanswered(t *testing.T) {
 	if e.pushesOf(ix.ID) != 0 || len(workEventsOf(e.s, "ask_internal_unavailable")) != 1 {
 		t.Fatal("unavailable reviewer pushed to owner or lost its terminal audit")
 	}
-	text, err := e.s.toolAskUser(ctx, "server", "standalone-agent", json.RawMessage(`{"decision_scope":"internal","questions":[{"question":"Which verification?","options":[{"label":"Read"},{"label":"Wait"}]}]}`))
-	if err != nil || !strings.Contains(text, "internal question") || !strings.Contains(text, "Nothing was authorized") || strings.Contains(text, "The user") {
-		t.Fatalf("internal unavailable receipt blamed the owner: %q, %v", text, err)
+}
+
+// An internal question nobody reviewed goes back to the app without ringing the phone and lets go of its turn at once,
+// whichever way its review ended: how it ends comes to the conversation as a message. One that cannot be kept closes.
+func TestInternalQuestionNobodyReviewedStaysInTheApp(t *testing.T) {
+	const ask = `{"decision_scope":"internal","wait":%t,"questions":[{"question":"Which shard?","options":[{"label":"Affected"},{"label":"All"}]}]}`
+	for _, name := range []string{"hold ends", "reviewer takes no message", "reviewer is gone", "no reviewer", "nobody answers", "no room to keep it"} {
+		t.Run(name, func(t *testing.T) {
+			e := newRouteEnv(t, todoTestDB(t), false)
+			ctx, kept, asker := context.Background(), 0, "lead1"
+			switch name {
+			case "reviewer takes no message":
+				refuseSendsTo(e.f, "conv1", &rpc.Error{Code: proto.CodeAgyChannelRequired, Message: "sign in again"})
+			case "reviewer is gone":
+				asker = "conv1" // the main conversation's own question, with an independent reviewer
+				e.f.mu.Lock()
+				e.f.known["bg1"] = true
+				e.f.mu.Unlock()
+				convs := []proto.Session{{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}, {SessionID: "bg1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}}
+				e.sessions("server", convs...)
+				e.f.setSessions("server", convs...)
+				setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
+			case "no reviewer", "nobody answers", "no room to keep it":
+				setSettings(t, e.s, func(v *Settings) { v.Main, v.BackgroundSupervisor = "", "" })
+			}
+			if old := askUserWait; name == "nobody answers" { // the others keep the real wait: hours
+				askUserWait = 3 * time.Second
+				t.Cleanup(func() { askUserWait = old })
+			}
+			for ; name == "no room to keep it" && kept < askLaterMax; kept++ {
+				if _, err := e.s.toolAskUser(ctx, "server", "another-agent", json.RawMessage(fmt.Sprintf(ask, false))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := make(chan string, 1)
+			go func() {
+				text, err := e.s.toolAskUser(ctx, "server", asker, json.RawMessage(fmt.Sprintf(ask, true)))
+				got <- fmt.Sprint(text, err)
+			}()
+			if name == "hold ends" {
+				waitFor(t, "its reviewer has it", func() bool { return hasRelayFrom(e.s, "conv1", cardAskUser, "") })
+				e.s.askTick(time.Now().Add(askHoldFor + time.Second))
+			}
+			if name == "reviewer is gone" {
+				waitFor(t, "its reviewer has it", func() bool { return hasRelayFrom(e.s, "bg1", cardAskUser, "") })
+				setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor = "" })
+				ix, _ := e.s.pendingIx(e.s.pendingQuestions()[0].ID)
+				e.s.fleet.mu.Lock()
+				head := relayMsg{Card: ix.ID, Tool: cardAskUser, From: cardAskUser, At: e.s.fleet.interactions[ix.ID].route.held, CardCreatedAt: ix.CreatedAt}
+				e.s.fleet.mu.Unlock()
+				if out := e.s.fallbackGoneCardReviewerCurrentOutcome(ctx, "server", "bg1", head); !out.terminal {
+					t.Fatalf("the gone reviewer's question: %+v, want it settled", out)
+				}
+			}
+			text := e.returned(got)
+			if name == "no room to keep it" {
+				if !strings.Contains(text, "ended without a supervisor answer") || len(e.s.pendingQuestions()) != kept || len(e.f.pushed()) != 0 {
+					t.Fatalf("got %q with %d questions out, want it closed and the %d others kept", text, len(e.s.pendingQuestions()), kept)
+				}
+				return
+			}
+			id, told := e.s.pendingQuestions()[0].ID, "ended without an answer"
+			if shown, ok := e.shown(id); !strings.Contains(text, "no longer holds this turn") || !ok || shown.Delegating {
+				t.Fatalf("got %q, card %+v, want it answerable in the app and the turn let go", text, shown)
+			}
+			if name != "nobody answers" {
+				told = "Affected"
+				w := httptest.NewRecorder()
+				e.s.fleetHandler(http.NotFoundHandler()).ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/interactions/"+id+"/resolve", strings.NewReader(`{"answers":{"Which shard?":"Affected"}}`)))
+				if w.Code != http.StatusOK {
+					t.Fatalf("the owner's answer in the app: %d %s", w.Code, w.Body)
+				}
+			}
+			e.noticeWith(asker, told)
+			e.settle()
+			if tally := todayLedgerTally(t, e.s); e.pushesOf(id) != 0 || tally.ByKind[cardCatNone] != 0 {
+				t.Fatalf("rang the phone %d times, ledger %+v", e.pushesOf(id), tally)
+			}
+		})
 	}
-	if len(e.s.pendingQuestions()) != 0 || len(e.f.pushed()) != 0 {
-		t.Fatal("unavailable internal question remained pending or pushed to the owner")
+}
+
+// "Agents' cards come straight to me" never covers ask_user (ask_owner.go): a dispatched conversation's internal question
+// goes to its reviewer without ringing, and its owner question still reaches the owner under its own source.
+func TestDispatchedAskUserKeepsItsRouteWithAgentCardsToOwner(t *testing.T) {
+	for rights, source := range map[string]string{`"decision_scope":"internal"`: "", `"why_owner":"only_owner_knows"`: cardDecisionOwnerKnows, `"owner_action":"spending"`: cardPlanMoney} {
+		t.Run(rights, func(t *testing.T) {
+			e := newRouteEnv(t, todoTestDB(t), false)
+			setSettings(t, e.s, func(v *Settings) { v.AgentCardSupervision = agentCardSupervisionOff })
+			if err := e.s.custodyStore().PutCustody(t.Context(), db.CustodyRow{ChildMachine: "server", ChildSession: "standalone-agent",
+				ParentKind: db.CustodyParentConversation, ParentMachine: "server", ParentSession: "conv1", Origin: "todo", TodoID: "todo_custody"}); err != nil {
+				t.Fatal(err)
+			}
+			ix, _ := e.ask("server", "standalone-agent", `{`+rights+`,"wait":false,"questions":[{"question":"Which shard?","options":[{"label":"A"},{"label":"B"}]}]}`)
+			id := ix.ID
+			if source == "" {
+				e.noticeWith("conv1", "interaction_id="+id)
+			} else {
+				waitFor(t, "the owner's question is counted", func() bool { return cardsToday(t, e.s)[source].N == 1 })
+			}
+			e.settle()
+			if want := len(source) > 0; (e.pushesOf(id) == 1) != want || todayLedgerTally(t, e.s).ByKind[cardCatNone] != 0 {
+				t.Fatalf("rang %d times, ledger %+v, want it to ring: %v", e.pushesOf(id), cardsToday(t, e.s), want)
+			}
+		})
+	}
+}
+
+// A reviewer that passes an internal question up still rings the owner, counted as the decision it named.
+func TestEscalatedInternalQuestionCountsAsItsDecision(t *testing.T) {
+	for _, wait := range []bool{true, false} {
+		for why, source := range map[string]string{"only_owner_knows": cardAskEscalatedOwnerKnows, "": cardAskEscalated} {
+			t.Run(fmt.Sprintf("wait=%t/%s", wait, source), func(t *testing.T) {
+				e := newRouteEnv(t, todoTestDB(t), true)
+				ix, _ := e.ask("server", "standalone-agent", fmt.Sprintf(`{"decision_scope":"internal","wait":%t,"questions":[{"question":"Install it?","options":[{"label":"Yes"},{"label":"No"}]}]}`, wait))
+				id := ix.ID
+				e.noticeWith("conv1", "interaction_id="+id)
+				if _, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{"interaction_id": id, "reason": "Theirs to choose", "recommend": "Yes", "why_owner": why, "prior_decision": "none", "new_context": "new case"}); err != nil {
+					t.Fatal(err)
+				}
+				waitFor(t, "the push is counted", func() bool { return len(cardsToday(t, e.s)) != 0 })
+				if got := cardsToday(t, e.s); e.pushesOf(id) != 1 || got[source].N != 1 || got[cardAskUser].N != 0 {
+					t.Fatalf("wait=%t why_owner=%q: %d pushes, ledger %+v, want one as %s", wait, why, e.pushesOf(id), got, source)
+				}
+				if err := e.s.resolve(id, proto.Resolution{Dismiss: true}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
 	}
 }
 
@@ -618,93 +709,55 @@ func TestInternalReviewerRebuildsStaleBackgroundSupervisor(t *testing.T) {
 		}
 	})
 
-	t.Run("missing_supervision_policy", func(t *testing.T) {
-		e := newRouteEnv(t, nil, true)
-		noPolicy := proto.Session{
-			SessionID: "bg-nopolicy", MachineID: "server", Cwd: assistantHome,
-			Assistant: true, Status: proto.StatusIdle, SourceKind: proto.SourceRuntime,
-		}
-		setSettings(t, e.s, func(v *Settings) {
-			v.BackgroundSupervisor = noPolicy.SessionID
-			v.BackgroundSupervisorMachineID = "server"
-			v.BackgroundSupervisorAt = &staleAt
+	for _, tc := range []struct {
+		name, bgID, bgMachine, ixID string
+		bornAgo                     time.Duration
+		extra                       *proto.Session
+		checkMachine                bool
+	}{
+		{
+			name: "missing_supervision_policy", bgID: "bg-nopolicy", bgMachine: "server", ixID: "ix_stale_nopolicy",
+			extra: &proto.Session{SessionID: "bg-nopolicy", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle, SourceKind: proto.SourceRuntime},
+		},
+		{
+			name: "signed_out_before_manager_start", bgID: "bg-signedout", bgMachine: "server", ixID: "ix_stale_signedout", bornAgo: time.Hour,
+			extra: &proto.Session{SessionID: "bg-signedout", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusDone, TurnErrorCode: proto.TurnErrorNotLoggedIn},
+		},
+		{
+			name: "switched_to_new_machine_old_machine_offline", bgID: "bg-old-box", bgMachine: "old-box", ixID: "ix_stale_switched", checkMachine: true,
+		},
+		{
+			name: "logical_placeholder_only_replaced", bgID: "bg-placeholder", bgMachine: "server", ixID: "ix_stale_placeholder",
+			extra: &proto.Session{SessionID: "bg-placeholder", MachineID: "server", Assistant: true, Status: proto.StatusOffline, LogicalPlaceholder: true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRouteEnv(t, nil, true)
+			if tc.bornAgo > 0 {
+				e.s.born = time.Now().Add(-tc.bornAgo)
+			}
+			setSettings(t, e.s, func(v *Settings) {
+				v.BackgroundSupervisor, v.BackgroundSupervisorMachineID, v.BackgroundSupervisorAt = tc.bgID, tc.bgMachine, &staleAt
+			})
+			rows := []proto.Session{mainRow}
+			if tc.extra != nil {
+				rows = append(rows, *tc.extra)
+			}
+			e.sessions("server", rows...)
+			e.f.setSessions("server", rows...)
+			ix := askPermission(tc.ixID, "conv1")
+			ix.MachineID = "server"
+			to, home := e.s.internalReviewer(ctx, ix)
+			if to == "" || to == tc.bgID || to == "conv1" || home != "server" {
+				t.Fatalf("internalReviewer = (%q, %q), want rebuilt reviewer on server", to, home)
+			}
+			if tc.checkMachine {
+				if got := e.s.settings(ctx).BackgroundSupervisorMachineID; got != "server" {
+					t.Fatalf("BackgroundSupervisorMachineID = %q, want server", got)
+				}
+			}
 		})
-		e.sessions("server", mainRow, noPolicy)
-		e.f.setSessions("server", mainRow, noPolicy)
-
-		ix := askPermission("ix_stale_nopolicy", "conv1")
-		ix.MachineID = "server"
-		to, home := e.s.internalReviewer(ctx, ix)
-		if to == "" || to == noPolicy.SessionID || to == "conv1" || home != "server" {
-			t.Fatalf("internalReviewer = (%q, %q), want rebuilt reviewer replacing policy-less session", to, home)
-		}
-	})
-
-	t.Run("signed_out_before_manager_start", func(t *testing.T) {
-		e := newRouteEnv(t, nil, true)
-		e.s.born = time.Now().Add(-time.Hour)
-		signedOut := proto.Session{
-			SessionID: "bg-signedout", MachineID: "server", Cwd: assistantHome,
-			Assistant: true, Status: proto.StatusDone, TurnErrorCode: proto.TurnErrorNotLoggedIn,
-		}
-		setSettings(t, e.s, func(v *Settings) {
-			v.BackgroundSupervisor = signedOut.SessionID
-			v.BackgroundSupervisorMachineID = "server"
-			v.BackgroundSupervisorAt = &staleAt
-		})
-		e.sessions("server", mainRow, signedOut)
-		e.f.setSessions("server", mainRow, signedOut)
-
-		ix := askPermission("ix_stale_signedout", "conv1")
-		ix.MachineID = "server"
-		to, home := e.s.internalReviewer(ctx, ix)
-		if to == "" || to == signedOut.SessionID || to == "conv1" || home != "server" {
-			t.Fatalf("internalReviewer = (%q, %q), want rebuilt reviewer replacing signed-out session", to, home)
-		}
-	})
-
-	t.Run("switched_to_new_machine_old_machine_offline", func(t *testing.T) {
-		e := newRouteEnv(t, nil, true)
-		setSettings(t, e.s, func(v *Settings) {
-			v.BackgroundSupervisor = "bg-old-box"
-			v.BackgroundSupervisorMachineID = "old-box"
-			v.BackgroundSupervisorAt = &staleAt
-		})
-		e.sessions("server", mainRow)
-		e.f.setSessions("server", mainRow)
-
-		ix := askPermission("ix_stale_switched", "conv1")
-		ix.MachineID = "server"
-		to, home := e.s.internalReviewer(ctx, ix)
-		if to == "" || to == "bg-old-box" || to == "conv1" || home != "server" {
-			t.Fatalf("internalReviewer = (%q, %q), want rebuilt reviewer on active home server", to, home)
-		}
-		if got := e.s.settings(ctx).BackgroundSupervisorMachineID; got != "server" {
-			t.Fatalf("BackgroundSupervisorMachineID = %q, want server", got)
-		}
-	})
-
-	t.Run("logical_placeholder_only_replaced", func(t *testing.T) {
-		e := newRouteEnv(t, nil, true)
-		placeholder := proto.Session{
-			SessionID: "bg-placeholder", MachineID: "server",
-			Assistant: true, Status: proto.StatusOffline, LogicalPlaceholder: true,
-		}
-		setSettings(t, e.s, func(v *Settings) {
-			v.BackgroundSupervisor = placeholder.SessionID
-			v.BackgroundSupervisorMachineID = "server"
-			v.BackgroundSupervisorAt = &staleAt
-		})
-		e.sessions("server", mainRow, placeholder)
-		e.f.setSessions("server", mainRow, placeholder)
-
-		ix := askPermission("ix_stale_placeholder", "conv1")
-		ix.MachineID = "server"
-		to, home := e.s.internalReviewer(ctx, ix)
-		if to == "" || to == placeholder.SessionID || to == "conv1" || home != "server" {
-			t.Fatalf("internalReviewer = (%q, %q), want rebuilt reviewer replacing placeholder", to, home)
-		}
-	})
+	}
 
 	t.Run("empty_list_before_first_node_inventory_does_not_duplicate", func(t *testing.T) {
 		e := newRouteEnv(t, nil, true)
@@ -926,4 +979,264 @@ func TestInternalReviewerConcurrentStaleRebuildStartsOnce(t *testing.T) {
 			t.Fatalf("worker %d got (%q, %q), want (%q, server)", i, r.to, r.home, want)
 		}
 	}
+}
+
+const unclassifiedAsk = `{%s"wait":%t,"questions":[{"question":"Which region?","options":[{"label":"North"},{"label":"South"}]}]}`
+
+// ask calls ask_user from session and gives the card once it is routed, with what the call returns when it does.
+func (e *routeEnv) ask(machine, session, args string) (ix proto.Interaction, got chan string) {
+	e.t.Helper()
+	got = make(chan string, 1)
+	go func() {
+		text, err := e.s.toolAskUser(e.t.Context(), machine, session, json.RawMessage(args))
+		if err != nil && e.t.Context().Err() == nil {
+			e.t.Errorf("ask_user from %s: %v", session, err)
+		}
+		got <- text
+	}()
+	waitFor(e.t, "the question is routed", func() bool {
+		e.s.fleet.mu.Lock()
+		defer e.s.fleet.mu.Unlock()
+		for _, p := range e.s.fleet.interactions {
+			if p.ix.SessionID == session && (p.route != nil || p.told) {
+				ix = p.ix
+				return true
+			}
+		}
+		return false
+	})
+	return ix, got
+}
+
+func (e *routeEnv) returned(got <-chan string) string {
+	e.t.Helper()
+	select {
+	case text := <-got:
+		return text
+	case <-time.After(10 * time.Second):
+		e.t.Fatal("the call still holds the turn")
+		return ""
+	}
+}
+
+// unreadableGuests is a store whose guest book cannot be read.
+type unreadableGuests struct{ *db.DB }
+
+func (g unreadableGuests) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if key == guestsKey {
+		return false, errors.New("timeout")
+	}
+	return g.DB.Setting(ctx, key, out)
+}
+
+// Somebody else is over these conversations, or whose they are cannot be told, so a question that does not say whose decision
+// it is stays internal though its turn looks typed by the owner. It rings nothing, and its caller is told how it was read.
+func TestUnclassifiedAskUnderASupervisorStaysInternal(t *testing.T) {
+	for asker, machine := range map[string]string{"worker-1": "mac", "lead1": "server", "guest1": "server", "inbox1": "server", "woken1": "server", "unreadable1": "server"} {
+		t.Run(asker, func(t *testing.T) {
+			var st Store = todoTestDB(t)
+			if asker == "unreadable1" {
+				st = unreadableGuests{st.(*db.DB)}
+			}
+			e := newRouteEnv(t, st, true)
+			e.s.originSet(t.Context(), "server", "inbox1", OriginInbox, "item-1", "")
+			e.s.noteExternalWatchWake("server", "woken1", "watch-1", time.Now(), time.Now())
+			withTurn(t, e, ownerInput())
+			if err := e.s.guestSet(t.Context(), "server", "guest1", []string{"ask_user"}); err != nil && asker == "guest1" {
+				t.Fatal(err)
+			}
+			todo, err := e.s.createTodo(t.Context(), "Lead the release", "", "conv1", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.s.superviseTodo(t.Context(), todo.ID, "conv1", []string{"It is released"}, 30)
+			if err := e.s.linkTodoAgent(t.Context(), todo.ID, "server", "lead1", "Lead", assistantHome, "claude"); err != nil {
+				t.Fatal(err)
+			}
+			ix, got := e.ask(machine, asker, fmt.Sprintf(unclassifiedAsk, "", true))
+			e.s.askTick(time.Now().Add(askHoldFor + time.Second))
+			text := e.returned(got)
+			e.settle()
+			if tally := todayLedgerTally(t, e.s); e.pushesOf(ix.ID) != 0 || tally.ByKind[cardCatNone] != 0 || !strings.Contains(text, "did not say whose decision") {
+				t.Fatalf("rang %d times, ledger %+v, got %q", e.pushesOf(ix.ID), tally, text)
+			}
+		})
+	}
+}
+
+// heldRelease is a store that stops a release between keeping the question and changing its card.
+type heldRelease struct {
+	*db.DB
+	reached, resume chan struct{}
+}
+
+func (h *heldRelease) MarkInteractionResumable(ctx context.Context, id string) (bool, error) {
+	ok, err := h.DB.MarkInteractionResumable(ctx, id)
+	close(h.reached)
+	<-h.resume
+	return ok, err
+}
+
+// The owner answers while the question lets go of its turn. Once the answer has claimed the card it goes to the waiting
+// call; the release changes nothing on the card, which the answer reads without the lock (run with -race).
+func TestAnswerDuringReleaseGoesToTheCall(t *testing.T) {
+	st := &heldRelease{DB: todoTestDB(t), reached: make(chan struct{}), resume: make(chan struct{})}
+	e := newRouteEnv(t, st, false)
+	ix, got := e.ask("server", "lead1", fmt.Sprintf(unclassifiedAsk, `"decision_scope":"internal",`, true))
+	claimed, finish := make(chan struct{}), make(chan struct{})
+	e.s.fleetEnded = func(ended proto.Interaction, r *proto.Resolution) {
+		if ended.ID == ix.ID && r != nil {
+			close(claimed)
+			<-finish
+		}
+	}
+	var work sync.WaitGroup
+	work.Go(func() { e.s.askTick(time.Now().Add(askHoldFor + time.Second)) })
+	<-st.reached
+	w := httptest.NewRecorder()
+	work.Go(func() {
+		e.s.fleetHandler(http.NotFoundHandler()).ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/interactions/"+ix.ID+"/resolve", strings.NewReader(`{"answers":{"Which region?":"North"}}`)))
+	})
+	<-claimed
+	close(st.resume)
+	waitFor(t, "the release is over", func() bool {
+		e.s.questions.mu.Lock()
+		defer e.s.questions.mu.Unlock()
+		q := e.s.questions.m[ix.ID]
+		return q == nil || !q.releasing
+	})
+	e.s.fleet.mu.Lock()
+	card := e.s.fleet.interactions[ix.ID] // claimed, and still there until its answer is through
+	changed := card != nil && card.ix.Resumable
+	e.s.fleet.mu.Unlock()
+	close(finish)
+	work.Wait()
+	if text := e.returned(got); w.Code != http.StatusOK || changed || !strings.Contains(text, "The user answered:") || !strings.Contains(text, "North") {
+		t.Fatalf("HTTP %d, claimed card changed: %t, the call got %q", w.Code, changed, text)
+	}
+	e.settle()
+	if left := e.s.pendingQuestions(); len(left) != 0 {
+		t.Fatalf("%d questions still out: the answer would be told again", len(left))
+	}
+}
+
+// Answers arrive from the moment the card is up, also while its hold ends and changes it, from the apps or straight to the
+// manager. Refused ones change nothing, and the one that counts reaches the conversation once (run with -race).
+func TestAnswersWhileTheHoldEndsAreSafe(t *testing.T) {
+	e := newRouteEnv(t, todoTestDB(t), false)
+	post := func(id, body string) int {
+		w := httptest.NewRecorder()
+		e.s.fleetHandler(http.NotFoundHandler()).ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/interactions/"+id+"/resolve", strings.NewReader(body)))
+		return w.Code
+	}
+	for range 3 {
+		ix, got := e.ask("server", "lead1", fmt.Sprintf(unclassifiedAsk, `"decision_scope":"internal",`, true))
+		var over atomic.Bool
+		var refused sync.WaitGroup
+		for range 2 {
+			refused.Go(func() {
+				for !over.Load() {
+					post(ix.ID, `{"cancel":true,"allow":true}`)
+				}
+			})
+			refused.Go(func() {
+				for !over.Load() {
+					if _, err := e.s.Action(t.Context(), Action{Op: "answer", InteractionID: ix.ID, Answer: json.RawMessage(`{"edited_text":"North"}`)}); !errors.Is(err, errInvalidEditedAnswer) {
+						t.Errorf("an edit of a question: %v", err)
+					}
+				}
+			})
+		}
+		e.s.askTick(time.Now().Add(askHoldFor + time.Second))
+		over.Store(true)
+		refused.Wait()
+		if text, code := e.returned(got), post(ix.ID, `{"answers":{"Which region?":"North"}}`); code != http.StatusOK || !strings.Contains(text, "no longer holds this turn") {
+			t.Fatalf("HTTP %d, the call got %q", code, text)
+		}
+		waitFor(t, "the answer is told", func() bool { return len(e.s.pendingQuestions()) == 0 })
+	}
+	if n := strings.Count(strings.Join(e.f.noticesTo("lead1"), "\n"), "North"); n != 3 {
+		t.Fatalf("3 answers were told %d times", n)
+	}
+}
+
+// The call has taken the answer off its channel and not yet dropped the question: a release in between must see that it
+// is answered, or the same answer is told once more as a message.
+func TestAnswerTakenByTheCallIsNotReleased(t *testing.T) {
+	e := newRouteEnv(t, todoTestDB(t), false)
+	ix, got := e.ask("server", "lead1", fmt.Sprintf(unclassifiedAsk, `"decision_scope":"internal",`, true))
+	e.s.questions.mu.Lock()
+	q := e.s.questions.m[ix.ID]
+	taken := &question{ix: q.ix, answer: make(chan proto.Resolution, 1), release: make(chan struct{})}
+	e.s.questions.m[ix.ID] = taken // stands in for the call at the moment between its two steps
+	e.s.questions.mu.Unlock()
+	if _, err := e.s.Action(t.Context(), Action{Op: "answer", InteractionID: ix.ID, Answer: json.RawMessage(`{"answers":{"Which region?":"North"}}`)}); err != nil {
+		t.Fatal(err)
+	}
+	<-taken.answer
+	if e.s.releaseAsk(t.Context(), taken) || taken.later {
+		t.Fatal("an answered question let go of its turn: its answer is told twice")
+	}
+	e.s.questions.mu.Lock()
+	e.s.questions.m[ix.ID] = q
+	e.s.questions.mu.Unlock()
+	if err := e.s.resolve(ix.ID, proto.Resolution{Cancel: true}); err != nil {
+		t.Fatal(err)
+	}
+	e.returned(got)
+}
+
+// relistChannels has s read the channel list again, not from its few seconds' cache.
+func relistChannels(s *Service) {
+	s.chans.mu.Lock()
+	s.chans.list = nil
+	s.chans.mu.Unlock()
+}
+
+// A mention channel sits in other people's chats. A message there that does not say it is the owner's neither answers a
+// card nor runs a command, as it starts no turn; the owner's own does.
+func TestMentionChannelMessageWithoutOwnerAnswersNoCard(t *testing.T) {
+	e := newRouteEnv(t, todoTestDB(t), false)
+	var listed atomic.Bool
+	e.f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) {
+		views := []channel.View{{ID: "examplechat", Name: "Example Chat", Kind: channel.KindMention, Source: channel.SourcePlugin,
+			Installed: true, Enabled: true, State: channel.StateConnected, Capabilities: channel.Capabilities{Asks: channel.AsksText}}}
+		if !listed.Load() {
+			views = nil // its plugin reloads
+		}
+		return map[string]any{"channels": views}, nil
+	})
+	e.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
+	e.f.answerApp(AppInteractions, assistantwire.InteractionsOwnerAction, func(json.RawMessage) (any, error) { return map[string]any{"ok": true}, nil })
+	ix, _ := e.ask("server", "lead1", fmt.Sprintf(unclassifiedAsk, `"why_owner":"only_owner_knows",`, false))
+	e.s.chans.mu.Lock()
+	e.s.loadChannelStateLocked(t.Context())
+	e.s.chans.st.Asks = append(e.s.chans.st.Asks, channel.NewAsk("examplechat", ix, time.Now()))
+	e.s.chans.mu.Unlock()
+	receive := func(raw string) error {
+		var m channel.Message
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			t.Fatal(err)
+		}
+		_, err := e.s.receiveChannelMessage(t.Context(), threadBindingRef{channel: "examplechat"}, m, "owner-action", nil)
+		return err
+	}
+	for _, text := range []string{"North", "/status"} {
+		for _, from := range []string{"", `"owner":false,`, `"guest":{"sender_id":"u"},`} {
+			for _, on := range []bool{false, true} {
+				listed.Store(on)
+				relistChannels(e.s)
+				if err := receive(`{"id":"m-1",` + from + `"text":"` + text + `"}`); err == nil {
+					t.Errorf("%q from %q was taken as the owner's, plugin listed: %v", text, from, on)
+				}
+			}
+		}
+	}
+	if _, up := e.s.pendingIx(ix.ID); !up {
+		t.Fatal("a message that does not say it is the owner's answered the owner's card")
+	}
+	if err := receive(`{"id":"m-owner","owner":true,"text":"North"}`); err != nil {
+		t.Fatal(err)
+	}
+	e.noticeWith("lead1", "North")
 }

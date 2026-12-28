@@ -65,6 +65,25 @@ class SessionListsContractTest {
         assertEquals(SessionListFilter(), SessionListFilter(query = ""))
     }
 
+    @Test fun sessionListCountsDecodesOptionalBotHomesAndDefaultsAbsentToNull() {
+        val withBots = JsonCodec.decodeFromString<SessionListCounts>(
+            """{"total":5,"machine":{"laptop":5},"project":{"/bots/a":2,"/work":3},"group":{"sp-b":2,"sp-w":3},"state":{"needs_you":2,"working":2,"idle":1},"pane_source":{"terminal":3,"feishu":1},"background_waiting":1,"agent_introduced_unread":0,"revision":"r1","bot_homes":{"total":3,"machine":{"laptop":3},"project":{"/bots/a":2,"/bots/b":1},"group":{"sp-b":3},"state":{"needs_you":1,"working":1,"idle":1},"pane_source":{"terminal":2},"background_waiting":0}}""",
+        )
+        val bh = requireNotNull(withBots.botHomes)
+        assertEquals(3, bh.total)
+        assertEquals(mapOf("laptop" to 3), bh.machine)
+        assertEquals(mapOf("needs_you" to 1, "working" to 1, "idle" to 1), bh.state)
+        assertEquals(mapOf("terminal" to 2), bh.paneSource)
+        assertEquals(mapOf("sp-b" to 3), bh.group)
+        assertNull(bh.botHomes)
+        assertEquals(withBots, JsonCodec.decodeFromString<SessionListCounts>(JsonCodec.encodeToString(withBots)))
+
+        val withoutBots = JsonCodec.decodeFromString<SessionListCounts>(
+            """{"total":2,"machine":{"laptop":2},"state":{"working":2},"revision":"r2"}""",
+        )
+        assertNull(withoutBots.botHomes)
+    }
+
     @Test fun existingChatTransportFakesDefaultToUnsupported() {
         val legacy = object : ChatTransport {
             override suspend fun machines() = emptyList<Machine>()

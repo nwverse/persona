@@ -18,8 +18,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -56,11 +58,13 @@ type JSONModel interface {
 }
 
 type ConversationTopicBackoff struct {
-	Signature     string    `json:"-"`
-	Failures      int       `json:"-"`
-	Until         time.Time `json:"-"`
-	Transient     bool      `json:"-"`
-	Paused        bool      `json:"-"`
+	Signature string    `json:"-"`
+	Failures  int       `json:"-"`
+	Until     time.Time `json:"-"`
+	Transient bool      `json:"-"`
+	Paused    bool      `json:"-"`
+	// manual carries an owner-requested refresh into its retry timers, which may outlive the running job.
+	manual        bool
 	pinnedLimit   bool
 	errorFailures int
 	watermark     conversationTopicWatermark
@@ -72,21 +76,35 @@ type conversationTopicWatermark struct {
 }
 
 type ConversationTopicWorkerBook struct {
-	Mu       sync.Mutex                              `json:"-"`
-	Now      func() time.Time                        `json:"-"`
-	After    func(time.Duration, func()) *time.Timer `json:"-"`
-	Running  map[string]bool                         `json:"-"`
-	Dirty    map[string]bool                         `json:"-"`
-	Force    map[string]bool                         `json:"-"`
-	Backoff  map[string]ConversationTopicBackoff     `json:"-"`
-	timers   map[string]*time.Timer
-	timerGen map[string]uint64
+	Mu      sync.Mutex                              `json:"-"`
+	Now     func() time.Time                        `json:"-"`
+	After   func(time.Duration, func()) *time.Timer `json:"-"`
+	Running map[string]bool                         `json:"-"`
+	Dirty   map[string]bool                         `json:"-"`
+	Force   map[string]bool                         `json:"-"`
+	Backoff map[string]ConversationTopicBackoff     `json:"-"`
+	// manual marks a running job that an owner refresh requested, including one merged into an automatic pass.
+	manual        map[string]bool
+	pendingManual map[string]bool
+	timers        map[string]*time.Timer
+	timerGen      map[string]uint64
+	nextTimerGen  uint64
+}
+
+func (c *Component) runCtx() context.Context {
+	if c.host != nil {
+		if ctx := c.host.RunCtx(); ctx != nil {
+			return ctx
+		}
+	}
+	return context.Background()
 }
 
 type conversationTopicJob struct {
 	machine string
 	id      string
 	force   bool
+	manual  bool
 }
 
 func conversationTopicJobKey(key db.AssistantConversationTopicKey) string {
@@ -137,10 +155,7 @@ func conversationTopicFailureSignature(resolved ConversationTopicResolved, snaps
 }
 
 func (b *ConversationTopicWorkerBook) stopTimerLocked(jobKey string) {
-	if b.timerGen == nil {
-		b.timerGen = map[string]uint64{}
-	}
-	b.timerGen[jobKey]++
+	delete(b.timerGen, jobKey)
 	if t := b.timers[jobKey]; t != nil {
 		t.Stop()
 		delete(b.timers, jobKey)
@@ -240,6 +255,7 @@ func (c *Component) conversationTopicsRecordTransientWithBounds(key db.Assistant
 	now := c.conversationTopicsNow()
 	b := &c.conversationTopicWorkers
 	b.Mu.Lock()
+	b.stopTimerLocked(jobKey)
 	if b.Backoff == nil {
 		b.Backoff = map[string]ConversationTopicBackoff{}
 	}
@@ -270,53 +286,81 @@ func (c *Component) conversationTopicsRecordTransientWithBounds(key db.Assistant
 }
 
 func (c *Component) scheduleConversationTopicRetry(key db.AssistantConversationTopicKey, delay time.Duration) {
-	if c.host.RunCtx().Err() != nil {
+	if c.runCtx().Err() != nil {
 		return
 	}
 	jobKey := conversationTopicJobKey(key)
 	b := &c.conversationTopicWorkers
 	b.Mu.Lock()
-	if _, ok := b.Backoff[jobKey]; !ok {
+	entry, ok := b.Backoff[jobKey]
+	if !ok {
 		b.Mu.Unlock()
 		return
 	}
+	// A retry belongs to the pass that created it. Direct organization calls have no running job and count as an
+	// explicit request; an automatic job's retries stop with automatic organization.
+	manual := b.manual[jobKey] || !b.Running[jobKey]
+	entry.manual = manual
+	b.Backoff[jobKey] = entry
 	b.stopTimerLocked(jobKey)
-	gen := b.timerGen[jobKey]
+	b.nextTimerGen++
+	gen := b.nextTimerGen
+	if b.timerGen == nil {
+		b.timerGen = map[string]uint64{}
+	}
+	b.timerGen[jobKey] = gen
 	afterFn := b.After
 	if afterFn == nil {
 		afterFn = time.AfterFunc
 	}
 	b.Mu.Unlock()
+	if !c.generationJobAllowed(manual) {
+		b.Mu.Lock()
+		delete(b.Backoff, jobKey)
+		if b.timerGen[jobKey] == gen {
+			delete(b.timerGen, jobKey)
+		}
+		b.Mu.Unlock()
+		return
+	}
 
+	fired := false
 	timer := afterFn(delay, func() {
 		b.Mu.Lock()
 		if b.timerGen[jobKey] != gen {
 			b.Mu.Unlock()
 			return
 		}
+		fired = true
+		delete(b.timerGen, jobKey)
 		delete(b.timers, jobKey)
+		manual := false
 		if entry, ok := b.Backoff[jobKey]; ok {
 			// The scheduled retry is due now. Keep the failure counts so another miss escalates.
 			entry.Until = time.Time{}
+			manual = entry.manual
 			b.Backoff[jobKey] = entry
 		}
 		b.Mu.Unlock()
-		if c.host.RunCtx().Err() != nil {
+		if c.runCtx().Err() != nil {
 			return
 		}
-		c.enqueueConversationTopicJob(conversationTopicJob{machine: key.MachineID, id: key.LogicalConversationID})
+		c.enqueueConversationTopicJob(conversationTopicJob{machine: key.MachineID, id: key.LogicalConversationID, manual: manual})
 	})
 	if timer == nil {
 		return
 	}
 	b.Mu.Lock()
-	if b.timerGen[jobKey] == gen && c.host.RunCtx().Err() == nil {
+	if !fired && b.timerGen[jobKey] == gen && c.runCtx().Err() == nil {
 		if b.timers == nil {
 			b.timers = map[string]*time.Timer{}
 		}
 		b.timers[jobKey] = timer
 	} else {
 		timer.Stop()
+		if b.timerGen[jobKey] == gen {
+			delete(b.timerGen, jobKey)
+		}
 	}
 	b.Mu.Unlock()
 }
@@ -328,6 +372,38 @@ func (c *Component) conversationTopicsClearBackoff(key db.AssistantConversationT
 	delete(b.Backoff, jobKey)
 	b.stopTimerLocked(jobKey)
 	b.Mu.Unlock()
+}
+
+type conversationTopicRefusal interface {
+	error
+	RefusalCode() string
+}
+
+// conversationTopicHistoryNotReady says whether a history read failed because the runtime has not produced the
+// requested generation yet. Organization retries these without treating the board as failed; reads never consult it.
+func conversationTopicHistoryNotReady(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	var refusal conversationTopicRefusal
+	if errors.As(err, &refusal) && refusal.RefusalCode() == "missing_generation" {
+		return true
+	}
+	if errors.Is(err, durablehistory.ErrGenerationUnavailable) ||
+		errors.Is(err, db.ErrConversationHistoryChanged) ||
+		errors.Is(err, db.ErrConversationSwitchBusy) {
+		return true
+	}
+	var callErr *rpc.Error
+	if errors.As(err, &callErr) {
+		if callErr.Code == "missing_generation" {
+			return true
+		}
+		if callErr.Message == i18n.T(i18n.From(ctx), "assistant-conversation_segments.missing_generation") {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Component) deferConversationTopicHistoryNotReady(resolved ConversationTopicResolved,
@@ -371,21 +447,46 @@ func (c *Component) deferConversationTopicPaused(resolved ConversationTopicResol
 		textfmt.Short(resolved.Key.LogicalConversationID), conversationTopicNotReadyMaxRetries, paused)
 }
 
+func (c *Component) generationJobAllowed(manual bool) bool {
+	// An owner's explicit refresh is manual. Automatic event passes and their retries are not, and stop while the
+	// automatic-organization setting is off.
+	return manual || c.host.AutoOn(context.Background())
+}
+
 func (c *Component) scheduleConversationTopics(resolved ConversationTopicResolved) {
 	c.enqueueConversationTopicJob(conversationTopicJob{machine: resolved.Key.MachineID, id: resolved.Key.LogicalConversationID})
 }
 
 func (c *Component) refreshConversationTopics(resolved ConversationTopicResolved) {
 	c.conversationTopicsClearBackoff(resolved.Key)
-	c.enqueueConversationTopicJob(conversationTopicJob{machine: resolved.Key.MachineID, id: resolved.Key.LogicalConversationID, force: true})
+	c.enqueueConversationTopicJob(conversationTopicJob{machine: resolved.Key.MachineID, id: resolved.Key.LogicalConversationID, force: true, manual: true})
 }
 
 func (c *Component) enqueueConversationTopicJob(job conversationTopicJob) {
+	// Automatic organization has one switch: while it is off no automatic job starts and no automatic organization
+	// write is committed. An owner's explicit refresh is manual and still works, because reading and editing a board
+	// do not depend on that switch.
+	if !c.generationJobAllowed(job.manual) {
+		return
+	}
 	key := job.machine + "\x00" + job.id
 	b := &c.conversationTopicWorkers
 	b.Mu.Lock()
 	if b.Running[key] {
+		if b.Dirty == nil {
+			b.Dirty = map[string]bool{}
+		}
 		b.Dirty[key] = true
+		if job.manual {
+			if b.manual == nil {
+				b.manual = map[string]bool{}
+			}
+			b.manual[key] = true
+			if b.pendingManual == nil {
+				b.pendingManual = map[string]bool{}
+			}
+			b.pendingManual[key] = true
+		}
 		if job.force {
 			if b.Force == nil {
 				b.Force = map[string]bool{}
@@ -404,7 +505,11 @@ func (c *Component) enqueueConversationTopicJob(job conversationTopicJob) {
 	if b.Force == nil {
 		b.Force = map[string]bool{}
 	}
+	if b.manual == nil {
+		b.manual = map[string]bool{}
+	}
 	b.Running[key] = true
+	b.manual[key] = job.manual
 	b.Mu.Unlock()
 	go c.runConversationTopicJob(job)
 }
@@ -414,6 +519,9 @@ func (c *Component) conversationTopicsDirty(key db.AssistantConversationTopicKey
 	b := &c.conversationTopicWorkers
 	b.Mu.Lock()
 	if b.Running[id] {
+		if b.Dirty == nil {
+			b.Dirty = map[string]bool{}
+		}
 		b.Dirty[id] = true
 	}
 	b.Mu.Unlock()
@@ -432,6 +540,9 @@ func (c *Component) conversationTopicsItemsArrived(key db.AssistantConversationT
 		b.stopTimerLocked(id)
 	}
 	if coldStart && b.Running[id] {
+		if b.Dirty == nil {
+			b.Dirty = map[string]bool{}
+		}
 		b.Dirty[id] = true
 		if force {
 			if b.Force == nil {
@@ -447,16 +558,31 @@ func (c *Component) runConversationTopicJob(job conversationTopicJob) {
 	force := job.force
 	continuations := 0
 	for {
-		if runCtx := c.host.RunCtx(); runCtx.Err() != nil {
-			b := &c.conversationTopicWorkers
+		b := &c.conversationTopicWorkers
+		b.Mu.Lock()
+		manual := b.manual[key]
+		b.Mu.Unlock()
+		runCtx := c.runCtx()
+		if runCtx.Err() != nil || !c.generationJobAllowed(manual) {
 			b.Mu.Lock()
+			if runCtx.Err() == nil && b.manual[key] {
+				delete(b.Dirty, key)
+				delete(b.pendingManual, key)
+				force = b.Force[key]
+				delete(b.Force, key)
+				continuations = 0
+				b.Mu.Unlock()
+				continue
+			}
 			delete(b.Running, key)
 			delete(b.Dirty, key)
 			delete(b.Force, key)
+			delete(b.manual, key)
+			delete(b.pendingManual, key)
 			b.Mu.Unlock()
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		ctx, cancel := context.WithTimeout(runCtx, 3*time.Minute)
 		resolved, err := c.resolveConversationTopics(ctx, job.machine, job.id)
 		continued := false
 		if err == nil {
@@ -466,12 +592,17 @@ func (c *Component) runConversationTopicJob(job conversationTopicJob) {
 		if err != nil && !errors.Is(err, context.Canceled) {
 			c.host.Logf("conversation topics: organization attempt did not commit for %s: %v", textfmt.Short(job.id), err)
 		}
-		b := &c.conversationTopicWorkers
 		b.Mu.Lock()
 		if b.Dirty[key] {
 			delete(b.Dirty, key)
 			force = b.Force[key]
 			delete(b.Force, key)
+			nextManual := b.pendingManual[key]
+			delete(b.pendingManual, key)
+			if b.manual == nil {
+				b.manual = map[string]bool{}
+			}
+			b.manual[key] = nextManual
 			continuations = 0
 			b.Mu.Unlock()
 			continue
@@ -484,6 +615,8 @@ func (c *Component) runConversationTopicJob(job conversationTopicJob) {
 		}
 		delete(b.Running, key)
 		delete(b.Force, key)
+		delete(b.manual, key)
+		delete(b.pendingManual, key)
 		b.Mu.Unlock()
 		return
 	}
@@ -535,7 +668,7 @@ func conversationTopicClip(raw string, limit int) (string, bool) {
 }
 
 func conversationTopicMaterials(items []proto.Item) ([]ConversationTopicMaterial, bool, int) {
-	if len(items) == 0 || transcript.CompletedSilentSupervisionRound(items) {
+	if len(items) == 0 || transcript.CompletedSilentRound(items) {
 		return nil, false, 0
 	}
 	toolResults := map[string]proto.Item{}
@@ -1006,10 +1139,90 @@ func conversationTopicModelFailure(err error) assistantwire.ConversationTopicFai
 }
 
 func (c *Component) conversationTopicModel() JSONModel {
-	if c.conversationTopicJSON != nil {
-		return c.conversationTopicJSON
+	c.conversationTopicWorkers.Mu.Lock()
+	override := c.conversationTopicJSON
+	c.conversationTopicWorkers.Mu.Unlock()
+	if override != nil {
+		return override
 	}
 	return c.host.KnowledgeModel()
+}
+
+// conversationTopicSanitizeDroppedProposal reports whether any writable model
+// proposal was rejected during sanitization. Because a rejected proposal may
+// have been the destination of a merge, explicit removals are withheld whenever
+// any writable proposal is dropped.
+func conversationTopicSanitizeDroppedProposal(
+	sourceIdx conversationTopicSourceIndex,
+	rawTopics []ModelTopic,
+	proposed []db.AssistantConversationTopicRow,
+) bool {
+	proposedIDs := make(map[string]bool, len(proposed))
+	for _, row := range proposed {
+		proposedIDs[row.ID] = true
+	}
+	for _, cand := range rawTopics {
+		id := assistantwire.ConversationTopicID(strings.TrimSpace(string(cand.ID)))
+		if sourceIdx.NonWritableExisting(id) {
+			continue
+		}
+		resolvedSource, ok := sourceIdx.Resolve(cand)
+		if !ok {
+			return true
+		}
+		title := textfmt.OneLine(cand.Title)
+		if title == "" || strings.ContainsRune(title, 0) {
+			return true
+		}
+		if id == "" && resolvedSource != "" {
+			if existingID, exists := sourceIdx.ExistingSource(assistantwire.ConversationItemID(resolvedSource)); exists {
+				id = existingID
+			}
+		}
+		if sourceIdx.NonWritableExisting(id) {
+			continue
+		}
+		if id != "" && utf8.RuneCountInString(string(id)) <= conversationTopicIDMaxRunes &&
+			!strings.ContainsAny(string(id), "\r\n\x00") {
+			if !proposedIDs[string(id)] {
+				return true
+			}
+			continue
+		}
+		status := strings.ToLower(strings.TrimSpace(string(cand.Status)))
+		if status == "" {
+			status = string(assistantwire.ConversationTopicNeedsAction)
+		}
+		resolution := strings.TrimSpace(cand.Resolution)
+		if utf8.RuneCountInString(resolution) > conversationTopicResolutionMaxRunes {
+			resolution = strings.TrimSpace(textfmt.Cut(resolution, conversationTopicResolutionMaxRunes-1)) + "\u2026"
+		}
+		todoID := strings.TrimSpace(string(cand.TodoID))
+		if utf8.RuneCountInString(todoID) > conversationTopicRefMaxRunes {
+			todoID = ""
+		}
+		targetID := strings.TrimSpace(string(cand.TargetConversationID))
+		if utf8.RuneCountInString(targetID) > conversationTopicRefMaxRunes {
+			targetID = ""
+		}
+		_, err := conversationtopicsadapt.Automatic(conversationtopicsadapt.Record{
+			LogicalConversationID: "check",
+			ID:                    "topic_check",
+			Title:                 textfmt.Cut(title, conversationTopicTitleMaxRunes),
+			Status:                status,
+			Resolution:            resolution,
+			TodoID:                todoID,
+			TargetConversationID:  targetID,
+			SourceItemID:          resolvedSource,
+		}, "none")
+		if err != nil || strings.ContainsRune(resolution, 0) ||
+			strings.ContainsRune(todoID, 0) ||
+			strings.ContainsRune(targetID, 0) ||
+			strings.ContainsRune(resolvedSource, 0) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Component) organizeConversationTopics(ctx context.Context, resolved ConversationTopicResolved) error {
@@ -1031,7 +1244,7 @@ func (c *Component) organizeConversationTopicsWithOptions(ctx context.Context, r
 			c.conversationTopicsClearBackoff(resolved.Key)
 			return false, nil
 		}
-		if c.host.HistoryNotReady(ctx, err) {
+		if conversationTopicHistoryNotReady(ctx, err) {
 			c.deferConversationTopicHistoryNotReady(resolved, snapshot, err)
 			return false, nil
 		}
@@ -1074,7 +1287,11 @@ func (c *Component) organizeConversationTopicsWithOptions(ctx context.Context, r
 			DisableThinking: true,
 			BoundOutput:     true,
 		}
-		if err := c.conversationTopicModel().JSONRequest(ctx, req, &result); err != nil {
+		model := c.conversationTopicModel()
+		if model == nil {
+			return false, c.commitConversationTopicFailure(ctx, resolved, snapshot, assistantwire.ConversationTopicModelError, errors.New("conversation topics model unavailable"), history.watermark())
+		}
+		if err := model.JSONRequest(ctx, req, &result); err != nil {
 			// A gate pause (held connection or a slot wait that outlasted this attempt's deadline) is a deferral:
 			// retry on the transient path and never write an error board, including on a cold start.
 			var paused *ai.PausedError
@@ -1105,6 +1322,9 @@ func (c *Component) organizeConversationTopicsWithOptions(ctx context.Context, r
 		if len(proposed) == 0 && len(result.invalidTopicIndices) > 0 {
 			return false, c.commitConversationTopicFailure(ctx, resolved, snapshot, assistantwire.ConversationTopicReconcileFailed,
 				errors.New("no valid topic proposals after decoding"), history.watermark())
+		}
+		if len(removedIDs) > 0 && conversationTopicSanitizeDroppedProposal(sourceIdx, result.Topics, proposed) {
+			removedIDs = nil
 		}
 	}
 	evidence := map[string]string{}

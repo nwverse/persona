@@ -2,6 +2,7 @@ package sessionsearch
 
 import (
 	"context"
+	"encoding/json"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/nwverse/persona/server/internal/chatsearch/searchtext"
+	"pgregory.net/rapid"
 )
 
 // PrefilterLineHolds may only say a line cannot hold every word; it must never rule out a line whose real,
@@ -30,8 +32,8 @@ func TestPrefilterLineHoldsNamedCases(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			words := searchtext.Words(c.query)
-			if !PrefilterLineHolds(c.line, words) {
-				t.Errorf("PrefilterLineHolds(%q, %q) = false, want true (must never rule out a real match)", c.line, c.query)
+			if !prefilterLineHolds(c.line, words) {
+				t.Errorf("prefilterLineHolds(%q, %q) = false, want true (must never rule out a real match)", c.line, c.query)
 			}
 		})
 	}
@@ -41,7 +43,7 @@ func TestPrefilterLineHoldsNamedCases(t *testing.T) {
 // saves work; otherwise it would be a no-op and sessions.search's scan would parse every candidate regardless.
 func TestPrefilterLineHoldsRulesOutAClearMiss(t *testing.T) {
 	words := searchtext.Words("zzzznotpresent")
-	if PrefilterLineHolds(`{"type":"user","message":{"content":"hello world, nothing like that here"}}`, words) {
+	if prefilterLineHolds(`{"type":"user","message":{"content":"hello world, nothing like that here"}}`, words) {
 		t.Fatal("PrefilterLineHolds ruled nothing out for a line with no letters in common with the query")
 	}
 }
@@ -58,8 +60,8 @@ func TestPrefilterLineHoldsFoldsLikeTheRealMatch(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			words := searchtext.Words(c.query)
-			if !PrefilterLineHolds(c.line, words) {
-				t.Errorf("PrefilterLineHolds(%q, %q) = false, want true", c.line, c.query)
+			if !prefilterLineHolds(c.line, words) {
+				t.Errorf("prefilterLineHolds(%q, %q) = false, want true", c.line, c.query)
 			}
 		})
 	}
@@ -70,14 +72,14 @@ func TestPrefilterLineHoldsFoldsLikeTheRealMatch(t *testing.T) {
 func TestPrefilterLineHoldsUnescapesJSON(t *testing.T) {
 	raw := `{"text":"line one\nthe RELAY_RETRY_BUDGET fix\nline three"}`
 	words := searchtext.Words("RELAY_RETRY_BUDGET")
-	if !PrefilterLineHolds(raw, words) {
+	if !prefilterLineHolds(raw, words) {
 		t.Fatalf("PrefilterLineHolds did not see the word across a JSON-escaped newline/\\u escape: %q", raw)
 	}
 }
 
 // No words at all (an empty or all-stopword-like query) holds trivially: there is nothing to rule out.
 func TestPrefilterLineHoldsEmptyWords(t *testing.T) {
-	if !PrefilterLineHolds("anything at all", nil) {
+	if !prefilterLineHolds("anything at all", nil) {
 		t.Fatal("PrefilterLineHolds with no words must hold")
 	}
 }
@@ -108,7 +110,7 @@ func TestPrefilterLineHoldsPropertyNeverFalseNegative(t *testing.T) {
 		tmpl := templates[rng.Intn(len(templates))]
 		line := strings.Replace(tmpl, "%s", w, 1)
 		q := searchtext.Words(w)
-		if !PrefilterLineHolds(line, q) {
+		if !prefilterLineHolds(line, q) {
 			t.Fatalf("PrefilterLineHolds ruled out a line that contains its own query literally: line=%q query=%q", line, w)
 		}
 	}
@@ -150,4 +152,60 @@ func TestFileMayMatchPlainZstAndCancel(t *testing.T) {
 	if !FileMayMatch(ctx, filepath.Join(dir, "missing.jsonl"), miss) {
 		t.Fatal("FileMayMatch on unreadable file must return true so caller reports the read error")
 	}
+}
+
+func TestPrefilterLineHoldsJSONBackspaceAndFormFeed(t *testing.T) {
+	if got := jsonUnescapeLoose(`foo\bbar\fbaz`); got != "foo\bbar\fbaz" {
+		t.Fatalf("jsonUnescapeLoose(`foo\\bbar\\fbaz`) = %q, want %q", got, "foo\bbar\fbaz")
+	}
+
+	// Node.js, Python, and Rust JSON encoders serialize U+0008 as \b and U+000C as \f.
+	// Backspace is not Unicode whitespace, so searchtext.Words keeps "foo\bbar" as one word.
+	decoded := "foo\bbar"
+	words := searchtext.Words(decoded)
+	if !searchtext.Matches(decoded, words) {
+		t.Fatalf("sanity: searchtext.Matches(%q, %v) = false", decoded, words)
+	}
+	if !prefilterLineHolds(`{"text":"foo\bbar"}`, words) {
+		t.Fatal("prefilter falsely excluded JSON line with \\b escape")
+	}
+	if !NewPrefilter([]string{"foo\fbar"}).LineHolds(`{"text":"foo\fbar"}`) {
+		t.Fatal("prefilter falsely excluded JSON line with \\f escape")
+	}
+}
+
+func TestPrefilterLineHoldsRejectsSignedUnicodeEscapes(t *testing.T) {
+	raw := `pattern \u-041 and \u+042 here`
+	if got := jsonUnescapeLoose(raw); got != raw {
+		t.Fatalf("jsonUnescapeLoose(%q) = %q, want unchanged", raw, got)
+	}
+	if !prefilterLineHolds(raw, searchtext.Words("u041 u042")) {
+		t.Fatal("prefilter falsely excluded line containing non-JSON \\u-041 / \\u+042")
+	}
+}
+
+func TestPrefilterNeverFalseExcludesJSONEscapes_Rapid(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		parts := rapid.SliceOfN(
+			rapid.SampledFrom([]string{
+				"alpha", "beta", "重试", "404", "\b", "\f", "\n", "\r", "\t",
+				"\\", "\"", "/", "😀", " ", "**", "\\u-041", "\\u+042",
+			}),
+			1, 8,
+		).Draw(t, "parts")
+		msg := strings.Join(parts, "")
+		words := searchtext.Words(msg)
+		if len(words) == 0 || !searchtext.Matches(msg, words) {
+			return
+		}
+		// Encode like Node/Python/Rust JSON serializers that emit \b and \f.
+		rawBytes, err := json.Marshal(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jsonLine := `{"text":` + strings.NewReplacer(`\u0008`, `\b`, `\u000c`, `\f`).Replace(string(rawBytes)) + `}`
+		if !NewPrefilter(words).LineHolds(jsonLine) {
+			t.Fatalf("false exclusion: msg=%q jsonLine=%q words=%v", msg, jsonLine, words)
+		}
+	})
 }

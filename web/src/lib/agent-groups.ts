@@ -41,23 +41,6 @@ export function isActiveAtsSession(s: Session): boolean {
     || state === "working" || state === "needs_you" || s.state === "working" || s.state === "needs_you"
     || s.status === "working" || s.status === "needs_you" || s.status === "blocked");
 }
-
-/** Strip noisy ATS / prompt boilerplate prefixes so worker titles stay readable in compact navigation controls. */
-export function cleanWorkerTitle(title: string | undefined, fallback?: string): string {
-  let text = (title ?? "").replace(/\s+/g, " ").trim();
-  text = text.replace(/^ATS\s*·\s*/i, "").trim();
-  const boilerplate = /^(?:你是《[^》]+》(?:\s*[（(]todo_[^）)]+[）)])?\s*(?:的)?|\[To-do context handoff[^\]]*\]\s*)/i;
-  if (boilerplate.test(text)) {
-    const stripped = text.replace(boilerplate, "").replace(/^[：:·\-\s]+/, "").trim();
-    const cleanFallback = (fallback ?? "").replace(/^ATS\s*·\s*/i, "").trim();
-    if (cleanFallback && !boilerplate.test(cleanFallback) && (!stripped || stripped.length > 48)) {
-      text = cleanFallback;
-    } else if (stripped) {
-      text = stripped;
-    }
-  }
-  return text || (fallback ?? "").trim();
-}
 export const HIGHLIGHTS_GROUPING: { key: "highlights"; label: string; short: string } = {
   key: "highlights",
   label: t("lib-agent-groups.by_highlights"),
@@ -143,7 +126,7 @@ export interface AgentGroup {
 
 export function splitAgentSessions(all: Session[], machines: Machine[], keepOffline?: (s: Session) => boolean) {
   const online = new Set(machines.filter((m) => m.online).map((m) => m.id));
-  const agents = all.filter((s) => !s.assistant);
+  const agents = all.filter((s) => (!s.assistant || Boolean(s.listed_in_agents)) && !s.hidden_in_agents).filter((s) => !s.unlisted);
   const live = agents.filter((s) => s.view?.counted || (activityOf(s) !== "offline" && online.has(s.machine_id)) || keepOffline?.(s));
   const listed = new Set(live);
   const recent = agents

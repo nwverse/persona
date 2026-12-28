@@ -9,7 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-const Limit = 50
+const Limit = 100
 
 func Normalize(pins []assistantwire.ConversationPin, main, background string, valid func(string) bool) []assistantwire.ConversationPin {
 	if len(pins) == 0 {
@@ -30,7 +30,12 @@ func Normalize(pins []assistantwire.ConversationPin, main, background string, va
 }
 
 func contains(pins []assistantwire.ConversationPin, id string) bool {
-	return slices.ContainsFunc(pins, func(pin assistantwire.ConversationPin) bool { return string(pin.ConversationID) == id })
+	return HasPin(pins, id)
+}
+
+// HasPin reports whether conversation id is currently pinned.
+func HasPin(pins []assistantwire.ConversationPin, id string) bool {
+	return id != "" && slices.ContainsFunc(pins, func(pin assistantwire.ConversationPin) bool { return string(pin.ConversationID) == id })
 }
 
 func DropPin(pins *[]assistantwire.ConversationPin, id string) bool {

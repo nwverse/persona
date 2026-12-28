@@ -66,14 +66,15 @@ export function parseLarkMeetingJoinState(raw: string): LarkMeetingJoinState | U
  * is wrong or has expired). bot_busy: the bot is in another meeting; it can be in one at a time. meeting_full,
  * meeting_locked, not_allowed (this meeting does not let the bot in), security_blocked (a security policy forbids
  * it). password_required, password_wrong, password_attempts (too many wrong passwords). agents_not_allowed: the host
- * has not turned on AI Summary and Allow agents to join meetings. no_permission: the bot's app lacks the meeting
- * permission (offer Enable meeting permissions). meeting_unavailable: the meeting cannot be joined in its state
- * (ended or cancelled). rate_limited: Feishu asked to slow down. not_started_timeout: the meeting did not start
- * before the hub stopped waiting. join_failed: anything else (the network, Feishu unavailable, a request Feishu calls
- * invalid). action and retryable on the answer say what to offer, so a client never maps reasons itself.
+ * has not turned on AI Summary and Allow agents to join meetings. ai_summary_off: AI Summary is off in this meeting;
+ * the host can turn it on during the meeting. no_permission: the bot's app lacks the meeting permission (offer Enable
+ * meeting permissions). meeting_unavailable: the meeting cannot be joined in its state (ended or cancelled).
+ * rate_limited: Feishu asked to slow down. not_started_timeout: the meeting did not start before the hub stopped
+ * waiting. join_failed: anything else (the network, Feishu unavailable, a request Feishu calls invalid). action and
+ * retryable on the answer say what to offer, so a client never maps reasons itself.
  */
-export type LarkMeetingJoinReason = "not_started" | "meeting_not_found" | "bot_busy" | "meeting_full" | "meeting_locked" | "not_allowed" | "security_blocked" | "password_required" | "password_wrong" | "password_attempts" | "agents_not_allowed" | "no_permission" | "meeting_unavailable" | "rate_limited" | "not_started_timeout" | "join_failed";
-export const LARK_MEETING_JOIN_REASONS: readonly LarkMeetingJoinReason[] = ["not_started", "meeting_not_found", "bot_busy", "meeting_full", "meeting_locked", "not_allowed", "security_blocked", "password_required", "password_wrong", "password_attempts", "agents_not_allowed", "no_permission", "meeting_unavailable", "rate_limited", "not_started_timeout", "join_failed"];
+export type LarkMeetingJoinReason = "not_started" | "meeting_not_found" | "bot_busy" | "meeting_full" | "meeting_locked" | "not_allowed" | "security_blocked" | "password_required" | "password_wrong" | "password_attempts" | "agents_not_allowed" | "ai_summary_off" | "no_permission" | "meeting_unavailable" | "rate_limited" | "not_started_timeout" | "join_failed";
+export const LARK_MEETING_JOIN_REASONS: readonly LarkMeetingJoinReason[] = ["not_started", "meeting_not_found", "bot_busy", "meeting_full", "meeting_locked", "not_allowed", "security_blocked", "password_required", "password_wrong", "password_attempts", "agents_not_allowed", "ai_summary_off", "no_permission", "meeting_unavailable", "rate_limited", "not_started_timeout", "join_failed"];
 
 /** A LarkMeetingJoinReason this app does not know, kept as it came. */
 export interface UnknownLarkMeetingJoinReason {
@@ -164,10 +165,19 @@ export interface LarkUpcomingMeetings {
 }
 
 /**
- * POST /api/v1/meetings/lark/calendar-grant: the Feishu page that lets the bot's app read the owner's calendar in one
- * tap. A client sends it only when the owner taps Allow while GET /api/v1/meetings/lark/upcoming says needs_grant
- * without grant_pending (while one is open its page is grant_link there), opens the page, and reads upcoming again
- * until calendar is no longer needs_grant.
+ * POST /api/v1/meetings/lark/calendar-grant request body (optional; empty body is valid). redirect_uri is the web
+ * client's /lark-oauth return URL when the primary bot's tokens come from an extension and browser OAuth is used;
+ * when omitted, the hub derives public_url + /lark-oauth.
+ */
+export interface LarkCalendarGrantRequest {
+  redirect_uri?: string;
+}
+
+/**
+ * POST /api/v1/meetings/lark/calendar-grant: the Feishu page that lets the bot's app read the owner's calendar
+ * (one-tap device flow, or browser OAuth when tokens come from an extension). A client sends it only when the owner
+ * taps Allow while GET /api/v1/meetings/lark/upcoming says needs_grant without grant_pending (while one is open its
+ * page is grant_link there), opens the page, and reads upcoming again until calendar is no longer needs_grant.
  */
 export interface LarkCalendarGrant {
   link: string;
@@ -199,16 +209,17 @@ export function parseLarkMeetingJoinAction(raw: string): LarkMeetingJoinAction |
 }
 
 /**
- * The code of a refusal of the four routes (LarkMeetingJoinError). invalid_meeting_no (400): meeting_no is not a
- * meeting number or link, the password is too long, or the body is not JSON; forbidden (403): not one of the owner's
- * own signed-in devices; lark_meeting_join_off (409): the bot cannot join meetings on this hub now; join_not_found
- * (404, GET …/join/{id} only): the hub does not follow that join; lark_calendar_failed (502, upcoming only): Feishu's
- * calendar could not be read; lark_calendar_grant_unavailable (503, calendar-grant only): the authorization is not
- * offered here. A client hides the Feishu meeting option on forbidden and lark_meeting_join_off. An unknown code
- * reads as a failure of the request.
+ * The code of a refusal of the four routes (LarkMeetingJoinError). invalid_meeting_no (400, join): meeting_no is not
+ * a meeting number or link, the password is too long, or the body is not JSON; invalid_request (400, calendar-grant):
+ * the request body is not JSON or redirect_uri is not a valid /lark-oauth URL; forbidden (403): not one of the
+ * owner's own signed-in devices; lark_meeting_join_off (409): the bot cannot join meetings on this hub now;
+ * join_not_found (404, GET …/join/{id} only): the hub does not follow that join; lark_calendar_failed (502, upcoming
+ * only): Feishu's calendar could not be read; lark_calendar_grant_unavailable (503, calendar-grant only): the
+ * authorization is not offered here. A client hides the Feishu meeting option on forbidden and lark_meeting_join_off.
+ * An unknown code reads as a failure of the request.
  */
-export type LarkMeetingJoinErrorCode = "invalid_meeting_no" | "forbidden" | "lark_meeting_join_off" | "join_not_found" | "lark_calendar_failed" | "lark_calendar_grant_unavailable";
-export const LARK_MEETING_JOIN_ERROR_CODES: readonly LarkMeetingJoinErrorCode[] = ["invalid_meeting_no", "forbidden", "lark_meeting_join_off", "join_not_found", "lark_calendar_failed", "lark_calendar_grant_unavailable"];
+export type LarkMeetingJoinErrorCode = "invalid_meeting_no" | "invalid_request" | "forbidden" | "lark_meeting_join_off" | "join_not_found" | "lark_calendar_failed" | "lark_calendar_grant_unavailable";
+export const LARK_MEETING_JOIN_ERROR_CODES: readonly LarkMeetingJoinErrorCode[] = ["invalid_meeting_no", "invalid_request", "forbidden", "lark_meeting_join_off", "join_not_found", "lark_calendar_failed", "lark_calendar_grant_unavailable"];
 
 /** A LarkMeetingJoinErrorCode this app does not know, kept as it came. */
 export interface UnknownLarkMeetingJoinErrorCode {
@@ -232,4 +243,22 @@ export function parseLarkMeetingJoinErrorCode(raw: string): LarkMeetingJoinError
 export interface LarkMeetingJoinError {
   error: string;
   code: LarkMeetingJoinErrorCode;
+  /**
+   * True only on a 503 lark_calendar_grant_unavailable refusal when the bot could not register the OAuth redirect
+   * automatically: the owner must add redirect_uri to the app's allowed redirect URLs in console_url before opening
+   * authorize_url. Absent on every other refusal.
+   */
+  manual?: boolean;
+  /** The OAuth callback URL the owner must register in the Feishu console when manual is true. Absent otherwise. */
+  redirect_uri?: string;
+  /**
+   * The Feishu developer-console page where redirect_uri is added when manual is true. Absent when the hub knows no
+   * console URL.
+   */
+  console_url?: string;
+  /**
+   * The browser OAuth URL the owner opens after registering redirect_uri when manual is true; it carries a one-time
+   * OAuth state, and the hub never logs it. Absent otherwise.
+   */
+  authorize_url?: string;
 }

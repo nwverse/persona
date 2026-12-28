@@ -39,7 +39,7 @@ func sourceOfFacts(facts []fact) convworkapply.TodoSource {
 	}
 	return func(yield convworkapply.TodoYield) {
 		for i, f := range facts {
-			yield(ids[i], f.origin, f.doneAt, f.startError, f.waitState, f.doneBy, f.cancelledAt, f.phase, f.supervision)
+			yield(ids[i], f.origin, f.doneAt, f.startError, f.waitState, f.doneBy, f.cancelledAt, f.phase, f.supervision, f.held, f.heldUntil)
 		}
 	}
 }
@@ -196,6 +196,45 @@ func TestTodoWorkCacheHitAndInvalidation(t *testing.T) {
 	}
 }
 
+func TestHeldSLADeadlineAndInvalidateRecompute(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	deadline := now.Add(time.Hour)
+	held, heldUntil := true, deadline
+	scans := 0
+	withSource := func(fn func(uint64, convworkapply.TodoSource)) {
+		scans++
+		fn(5, func(yield convworkapply.TodoYield) {
+			yield("t", "conv", nil, "", nil, "", nil, assistantwire.TaskPhaseWaiting, "needs_user", held, heldUntil)
+		})
+	}
+
+	var cache convworkapply.Cache
+	if got := cache.TodoWorkCached(now, 5, withSource); len(got) != 0 || scans != 1 {
+		t.Fatalf("held TodoWorkCached = %+v scans=%d, want empty at first scan", got, scans)
+	}
+	if got := cache.TodoWorkCached(deadline.Add(-time.Nanosecond), 5, withSource); len(got) != 0 || scans != 1 {
+		t.Fatalf("before SLA deadline = %+v scans=%d, want cached empty", got, scans)
+	}
+	held = false
+	if got := cache.TodoWorkCached(deadline, 5, withSource); got["conv"].NeedsYou != 1 || scans != 2 {
+		t.Fatalf("at SLA deadline = %+v scans=%d, want needs_you=1 rescanned", got, scans)
+	}
+
+	var invalidated convworkapply.Cache
+	held, heldUntil = true, time.Time{}
+	if got := invalidated.TodoWorkCached(now, 5, withSource); len(got) != 0 || scans != 3 {
+		t.Fatalf("held before invalidate = %+v scans=%d, want empty", got, scans)
+	}
+	held = false
+	if got := invalidated.TodoWorkCached(now, 5, withSource); len(got) != 0 || scans != 3 {
+		t.Fatalf("same gen without invalidate = %+v scans=%d, want cached empty", got, scans)
+	}
+	invalidated.Invalidate()
+	if got := invalidated.TodoWorkCached(now, 5, withSource); got["conv"].NeedsYou != 1 || scans != 4 {
+		t.Fatalf("after invalidate = %+v scans=%d, want needs_you=1 rescanned", got, scans)
+	}
+}
+
 func TestDecorateConversationWorkConcurrentRace(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	var cache convworkapply.Cache
@@ -274,4 +313,66 @@ func BenchmarkDecorateConversationWork(b *testing.B) {
 			cache.DecorateCached(rows, now, 1, withSource, nil)
 		}
 	})
+}
+
+// A source read before an Invalidate that came while it was read is not kept, and the cached read takes a fresh one:
+// a hold that ends after the source took its snapshot of held decisions, before the cache was written, shows in both
+// what is returned (and published) and what is cached (#39237).
+func TestCacheReadsAgainWhenInvalidatedAfterTheSnapshot(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	var cache convworkapply.Cache
+	held := true // the decision is held for the briefing
+	reads := 0
+	withSource := func(fn func(uint64, convworkapply.TodoSource)) {
+		reads++
+		snapshot := held // the snapshot comes first, as the root takes it before s.todos.mu
+		if reads == 1 {
+			// After the snapshot, before the cache is written: the hold ends and the cache is invalidated.
+			held = false
+			cache.Invalidate()
+		}
+		fn(1, sourceOfFacts([]fact{{origin: "conv", supervision: "needs_user", phase: assistantwire.TaskPhaseWaiting, held: snapshot}}))
+	}
+	if got := cache.TodoWorkCached(now, 1, withSource)["conv"].NeedsYou; got != 1 {
+		t.Fatalf("returned needs_you %d, want 1: the hold ended before the cache was written", got)
+	}
+	if reads != 2 {
+		t.Fatalf("source read %d times, want 2 (the first snapshot predates the invalidation)", reads)
+	}
+	if got := cache.TodoWorkCached(now, 1, withSource)["conv"].NeedsYou; got != 1 || reads != 2 {
+		t.Fatalf("cached needs_you %d after %d reads, want 1 from the cache without another read", got, reads)
+	}
+}
+
+// A source that never reports ends the read instead of retrying.
+func TestCacheReadEndsWhenTheSourceGivesNothing(t *testing.T) {
+	var cache convworkapply.Cache
+	calls := 0
+	if got := cache.TodoWorkCached(time.Now(), 1, func(func(uint64, convworkapply.TodoSource)) { calls++ }); len(got) != 0 || calls != 1 {
+		t.Fatalf("got %v after %d calls, want nothing after one", got, calls)
+	}
+}
+
+// Invalidate takes no lock: called while a compute holds the cache's lock (here from inside the source it streams, as
+// the manager calls it while holding its acceptance book's lock), it returns, and that compute's totals are not kept.
+func TestCacheInvalidateDuringAComputeNeitherBlocksNorKeepsIt(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	var cache convworkapply.Cache
+	reads := 0
+	withSource := func(fn func(uint64, convworkapply.TodoSource)) {
+		reads++
+		first := reads == 1
+		fn(1, func(yield convworkapply.TodoYield) {
+			if first {
+				cache.Invalidate() // under the compute's lock: must not wait for it
+			}
+			yield("t0", "conv", nil, "", nil, "", nil, assistantwire.TaskPhaseWaiting, "needs_user", false, time.Time{})
+		})
+	}
+	if got := cache.TodoWorkCached(now, 1, withSource)["conv"].NeedsYou; got != 1 || reads != 2 {
+		t.Fatalf("needs_you %d after %d reads, want 1 after 2: the totals read across an Invalidate are read again", got, reads)
+	}
+	if cache.TodoWorkCached(now, 1, withSource); reads != 2 {
+		t.Fatalf("read %d times, want the second read's totals kept", reads)
+	}
 }

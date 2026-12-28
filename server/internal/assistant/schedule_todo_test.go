@@ -166,7 +166,7 @@ func TestScheduledTodoAdvancedWithIncompleteBaseline(t *testing.T) {
 	todo := Todo{ID: "backfill", Origin: "conv1", Supervision: &Supervision{Supervisor: "conv1"}, Agents: []TodoAgent{worker}}
 	putTodo(s, todo)
 	global, active := s.scheduledTodoSnapshot(t.Context(), todoProgressTask(todo.ID), schedule.ScheduleRun{})
-	key := evidenceHash([2]string{worker.MachineID, worker.SessionID})
+	key := schedule.EvidenceHash([2]string{worker.MachineID, worker.SessionID})
 	if !active || !global.Unknown || !global.Unreadable[key] {
 		t.Fatalf("expected an unreadable origins baseline: %+v", global)
 	}
@@ -870,11 +870,9 @@ func TestScheduledTodoFailedAttemptsDoNotCountAsNoProgress(t *testing.T) {
 	s, f, todo := scheduledTodoFixture(t)
 	s.runRetry = time.Millisecond
 	replyAfterEachSend(f, "API Error: 503 upstream attempt budget is exhausted")
-	if _, err := withConsentApproved(t, s, func() (string, error) {
-		return runJSON(t, s, "conv1", "schedule_followup", map[string]any{
-			"title": "Backfill check", "prompt": "Advance the backfill", "todo_id": todo.ID,
-			"every": "30m", "new_conversation": true, "push": "asked",
-		})
+	if _, err := runJSON(t, s, "conv1", "schedule_followup", map[string]any{
+		"title": "Backfill check", "prompt": "Advance the backfill", "todo_id": todo.ID,
+		"every": "30m", "new_conversation": true, "push": "asked",
 	}); err != nil {
 		t.Fatal(err)
 	}

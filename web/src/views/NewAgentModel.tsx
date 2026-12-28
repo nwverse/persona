@@ -61,6 +61,8 @@ export interface NewAgentModelProps {
   choice: ModelChoice;
   /** The launcher the start runs on: the one picked, else the one Model settings › New agent runs; "": none known. */
   runs: string;
+  /** The launcher expected to run while `runs` is not known yet: its engine's mark on the pill. */
+  expected?: string;
   /** Model settings › New agent as it applies now; null: not followed. */
   configured: ModelBinding | null;
   tiers: PickerTier[];
@@ -84,12 +86,14 @@ export interface NewAgentModelProps {
   onHelp: (launcher: string) => void;
   /** "Configure models": the dialog closes, Settings › Model providers opens. */
   onConfigure: () => void;
+  /** The form says why the start is blocked: the pill doesn't warn of the list that can't be read for the same reason. */
+  quiet?: boolean;
   /** Called when the anchored ModelPanel opens or closes so the host modal can avoid mid-interaction layout shifts. */
   onOpenChange?: (open: boolean) => void;
 }
 
 export function NewAgentModel(props: NewAgentModelProps) {
-  const { mid, host, startHost, launchers, ready, onRetry, choice, runs, configured, fallback, ultracodeOn, onOpenChange } = props;
+  const { mid, host, startHost, launchers, ready, onRetry, choice, runs, expected, configured, fallback, ultracodeOn, quiet, onOpenChange } = props;
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const button = useRef<HTMLButtonElement>(null);
   const close = useCallback(() => setAnchor(null), []);
@@ -111,7 +115,7 @@ export function NewAgentModel(props: NewAgentModelProps) {
   }, [ready, props.intent, mid]);
   // the pill follows the one list it names; the panel, mounted only while open, follows every launcher's
   const catalogHost = startCatalogHost(launchers.find((l) => l.name === runs), host, startHost);
-  const pill = newAgentPill({ launchers, runs, list: useModelList(mid, runs, catalogHost), choice, configured, fallback, startHost });
+  const pill = newAgentPill({ launchers, runs, list: useModelList(mid, runs, catalogHost), choice, configured, fallback, expected, startHost });
   // no launchers read: no model to name, only that it failed ("Model loading failed" after the warning)
   return (
     <>
@@ -119,7 +123,7 @@ export function NewAgentModel(props: NewAgentModelProps) {
         buttonRef={button}
         current={onRetry ? { ...pill, model: undefined } : pill}
         loading={!onRetry && (pill.loading || !ready)}
-        failed={Boolean(onRetry) || pill.failed}
+        failed={Boolean(onRetry) || pill.failed && !quiet}
         open={Boolean(anchor)}
         disabled={!ready && !onRetry}
         onOpen={onRetry ? () => onRetry() : (el) => setAnchor((a) => (a ? null : el))}

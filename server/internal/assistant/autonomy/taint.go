@@ -72,6 +72,21 @@ func (e *Engine) NoteExternalDataEchoJSON(machine, method string, params json.Ra
 	e.tracker().NoteExternalDataEchoJSON(machine, method, params)
 }
 
+// NoteNodeTurnJSON is taint.Tracker.NoteNodeTurnJSON.
+func (e *Engine) NoteNodeTurnJSON(machine string, p json.RawMessage) {
+	e.tracker().NoteNodeTurnJSON(machine, p)
+}
+
+// TrackInputQueued is taint.Tracker.TrackInputQueued.
+func (e *Engine) TrackInputQueued(machine string, p map[string]any, res json.RawMessage, now time.Time) {
+	e.tracker().TrackInputQueued(machine, p, res, now)
+}
+
+// NoteExternalDataQueue is taint.Tracker.NoteExternalDataQueue.
+func (e *Engine) NoteExternalDataQueue(machine, session, status string, queued int) {
+	e.tracker().NoteExternalDataQueue(machine, session, status, queued)
+}
+
 // NoteExternalDataTurnStarted is taint.Tracker.NoteExternalDataTurnStarted.
 func (e *Engine) NoteExternalDataTurnStarted(machine, session string) {
 	e.tracker().NoteExternalDataTurnStarted(machine, session)
@@ -95,6 +110,14 @@ func (e *Engine) ClearExternalDataTurn(machine, session string) {
 // ClearExternalDataTurnForHumanSend is taint.Tracker.ClearExternalDataTurnForHumanSend.
 func (e *Engine) ClearExternalDataTurnForHumanSend(machine, session, clientMsgID, text string, now time.Time) {
 	e.tracker().ClearExternalDataTurnForHumanSend(machine, session, clientMsgID, text, now)
+}
+
+// PrepareOwnerSend applies the same owner boundary to the tracker and the
+// outgoing message. Forward any retained content instead of clearing it on the node.
+func (e *Engine) PrepareOwnerSend(machine, session, id, text string, params map[string]any, now time.Time) {
+	e.ClearExternalDataTurnForHumanSend(machine, session, id, text, now)
+	taint.PutContentTaint(params, e.ContentTaintFor(machine, session, now))
+	taint.AttachOwnerClearParam(params, text)
 }
 
 // ClearExternalDataTurnForMessage is taint.Tracker.ClearExternalDataTurnForMessage.

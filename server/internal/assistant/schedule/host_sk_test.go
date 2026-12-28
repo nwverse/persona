@@ -64,7 +64,7 @@ func newTestServiceSK(t testing.TB, f *hubST) *Component {
 // workout, no task asking for facts. Any other method is its own nil Host's, and panics.
 type hostSK struct{ serviceHostStub }
 
-// SpaceCwd is the root's spaceCwd (health.go) for the assistant's own space: the assistant's directory on d
+// SpaceCwd is the root's spaceCwd (track_space.go) for the assistant's own space: the assistant's directory on d
 // (assistantCwd), none on a machine that has not reported its home, as none of the hub's here has. Another space, or
 // a machine with a home, panics.
 func (hostSK) SpaceCwd(_ context.Context, d assistantwire.Device, space string) string {
@@ -100,7 +100,7 @@ func (hostSK) PrepareWorkoutRun(_ context.Context, t Task) (Task, WorkoutRouting
 	return t, WorkoutRouting{}, nil
 }
 
-// modelsHostSK is modelsHostST with the schedule's tasks, as the root's modelsHost (models_wire.go) answers
+// modelsHostSK is modelsHostST with the schedule's tasks, as the assembly modelsHost (kernel/assembly/models.go) answers
 // TaskViews: tagsModelHost's none would leave each task's model purpose unreadable.
 type modelsHostSK struct{ *modelsHostST }
 

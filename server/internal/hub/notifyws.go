@@ -43,13 +43,7 @@ type pushOutcome struct {
 }
 
 func (o pushOutcome) reason() string {
-	switch {
-	case o.devices > 0:
-		return ""
-	case o.reachable > 0:
-		return "filtered"
-	}
-	return "no_device"
+	return pushburst.NotifyReason(o.devices, o.reachable)
 }
 
 // notifyDoneUnder marks the push with its collapse and recording IDs and tracks live and offline delivery.
@@ -113,8 +107,7 @@ func (h *Hub) finishNotify(owner, kind string, build localized, fn func(NotifyPr
 	var ws wsReach
 	if held == "" {
 		ws = h.notifyWSFrom(owner, kind, build, fn, quiet, features...)
-		tracker.setLiveDelivered(ws.liveDelivered)
-		h.push.settleBurst(burstRes, selected+ws.selected > 0)
+		h.push.settleDelivery(tracker, burstRes, ws.liveDelivered, selected+ws.selected > 0)
 	}
 	return pushOutcome{devices: selected + ws.selected, reachable: reachable + ws.reachable, kept: ws.kept, held: held}
 }
@@ -127,11 +120,11 @@ func managerPushCollapseID(manager, id string) string {
 	return pushburst.CollapseID("push", cmp.Or(manager, assistantwire.AssistantID), id)
 }
 
-func (h *Hub) notifyReplyFor(owner, notificationID, machineID, machine, sessionID, title, text, key string) string {
+func (h *Hub) notifyReplyFor(owner, notificationID, machineID, machine, sessionID, title, text, key string) pushOutcome {
 	build := func(l i18n.Lang) map[string]any { return donePayloadIn(l, machineID, machine, sessionID, title, text) }
 	wants := pushWants{Kind: "input"}
 	policy := pushPolicy{kind: assistantwire.NotifyReply, level: assistantwire.LevelP0, relatedKey: replyKey(sessionID, text, key), notificationID: notificationID, title: title, body: text, gateClass: assistantwire.PushGateUrgent}
-	return h.notifyAcrossTransports(owner, "reply", build, policy, "", "", wants).held
+	return h.notifyAcrossTransports(owner, "reply", build, policy, "", "", wants)
 }
 
 // replyKey deduplicates retries without suppressing a different question in the same session.
@@ -143,7 +136,7 @@ func replyKey(sessionID, text, given string) string {
 	return "reply:" + sessionID + ":" + hex.EncodeToString(sum[:8])
 }
 
-func (h *Hub) notifyDecideFor(owner, notificationID, machineID, machine, sessionID, title, text string, todo assistantwire.NotifyTodo, relatedKey string) (held string) {
+func (h *Hub) notifyDecideFor(owner, notificationID, machineID, machine, sessionID, title, text string, todo assistantwire.NotifyTodo, relatedKey string) (out pushOutcome) {
 	key := strings.TrimSpace(relatedKey)
 	if _, id, _, ok := structuredPushKeyParts(key); !ok || id != todo.ID {
 		// One key a round: the same decision does not ring twice in 12 hours, but a new round of it (asked again) does.
@@ -151,10 +144,10 @@ func (h *Hub) notifyDecideFor(owner, notificationID, machineID, machine, session
 	}
 	todoReservation, ok := h.push.reserveTodoPush(key)
 	if !ok {
-		return interceptReasonDedup // the same to-do's decision rang and still waits on the owner
+		return pushOutcome{held: interceptReasonDedup} // the same to-do's decision rang and still waits on the owner
 	}
 	defer func() {
-		h.push.settleTodoPush(todoReservation, held == "")
+		h.push.settleTodoPush(todoReservation, out.held == "")
 	}()
 	// To-do withdrawals use their own card ID so older apps keep them through interaction refreshes.
 	card := ""
@@ -171,7 +164,7 @@ func (h *Hub) notifyDecideFor(owner, notificationID, machineID, machine, session
 	wants := pushWants{Kind: "input"}
 	sum := sha256.Sum256([]byte("todo_decide\x00" + todo.ID))
 	policy := pushPolicy{kind: assistantwire.NotifyDecide, level: assistantwire.LevelP0, relatedKey: key, notificationID: notificationID, title: title, body: text, gateClass: assistantwire.PushGateDecision}
-	return h.notifyAcrossTransports(owner, "assistant", build, policy, "td_"+hex.EncodeToString(sum[:12]), card, wants).held
+	return h.notifyAcrossTransports(owner, "assistant", build, policy, "td_"+hex.EncodeToString(sum[:12]), card, wants)
 }
 
 func (h *Hub) notifyInteractionFor(owner, notificationID string, ix proto.Interaction, machine string, linkCovered bool, level, key, depth, track string, gateClass assistantwire.PushGateClass) (out pushOutcome) {
@@ -188,7 +181,7 @@ func (h *Hub) notifyInteractionFor(owner, notificationID string, ix proto.Intera
 		return pushOutcome{held: interceptReasonDedup}
 	}
 	defer func() {
-		h.push.settleTodoPush(todoReservation, out.held == "" && out.dropped == "")
+		h.push.settleTodoPush(todoReservation, out.held == "")
 	}()
 	build := func(l i18n.Lang) map[string]any { return interactionPayloadAt(l, ix, machine, level) }
 	summary := ix.Summary
@@ -332,7 +325,7 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 			reach.kept++
 		}
 	}
-	browsers := web.list()
+	browsers := web.List()
 	var open map[string]bool
 	if len(browsers) != 0 {
 		open = h.openWebDevicesLocked()
@@ -353,25 +346,13 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 			h.logf("web push %s: %v", cmp.Or(s.Browser, s.Device), err)
 			continue
 		}
-		if !web.dispatchCurrent(s, plain, webpush.Message{TTL: webPushTTL, Urgency: webPushUrgency(kind), Topic: webpush.TopicFor(webPushTag(msg))}) {
+		if !web.DispatchCurrent(s, plain, webpush.Message{TTL: webPushTTL, Urgency: webPushUrgency(kind), Topic: webpush.TopicFor(webPushTag(msg))}) {
 			continue
 		}
 		reach.selected++
 		reach.liveDelivered = true
 	}
 	return reach
-}
-
-// Retirement and replacement publish under mu. Reserve the subscription's FIFO
-// position before either can invalidate this notification decision.
-func (w *webPusher) dispatchCurrent(s webSub, plain []byte, msg webpush.Message) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !w.currentLocked(s) {
-		return false
-	}
-	w.dispatch(s, plain, msg)
-	return true
 }
 
 func (c *client) takesNotify(required string) bool {
@@ -381,23 +362,6 @@ func (c *client) takesNotify(required string) bool {
 type wsReach struct {
 	selected, reachable, kept int
 	liveDelivered             bool
-}
-
-func notifyMessage(kind string, payload map[string]any) map[string]any {
-	payload = cleanAlert(payload)
-	aps, _ := payload["aps"].(map[string]any)
-	alert, _ := aps["alert"].(map[string]any)
-	msg := map[string]any{
-		"type": "notify", "kind": kind,
-		"machine_id": payload["machine_id"], "session_id": payload["session_id"],
-		"title": alert["title"], "subtitle": alert["subtitle"], "body": alert["body"],
-	}
-	for _, key := range [...]string{"interaction_id", "interaction_created_at", "id", "extension_notification", "todo", "todo_id", "health", "recording_id", "link", "route", "share_id", "target_kind", "artifact_id"} {
-		if value, ok := payload[key]; ok {
-			msg[key] = value
-		}
-	}
-	return msg
 }
 
 // notifyWSForCredentials delivers a security notification across live WebSocket
@@ -425,10 +389,7 @@ func (h *Hub) notifyWSForCredentials(kind string, build localized, allowed map[s
 		return b
 	}
 	var reach wsReach
-	var web *webPusher
-	if h.push != nil {
-		web = h.push.webPusher()
-	}
+	web := h.push.webPusher()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	replaySockets := map[string]bool{}
@@ -479,7 +440,7 @@ func (h *Hub) notifyWSForCredentials(kind string, build localized, allowed map[s
 		reach.liveDelivered = len(live) != 0
 		return reach
 	}
-	browsers := web.list()
+	browsers := web.List()
 	var open map[string]bool
 	if len(browsers) != 0 {
 		open = h.openWebDevicesLocked()
@@ -499,11 +460,15 @@ func (h *Hub) notifyWSForCredentials(kind string, build localized, allowed map[s
 			h.logf("web push %s: %v", cmp.Or(s.Browser, s.Device), err)
 			continue
 		}
-		if !web.dispatchCurrent(s, plain, webpush.Message{TTL: webPushTTL, Urgency: webPushUrgency(kind), Topic: webpush.TopicFor(webPushTag(msg))}) {
+		if !web.DispatchCurrent(s, plain, webpush.Message{TTL: webPushTTL, Urgency: webPushUrgency(kind), Topic: webpush.TopicFor(webPushTag(msg))}) {
 			continue
 		}
 		reach.selected++
 		reach.liveDelivered = true
 	}
 	return reach
+}
+
+func notifyMessage(kind string, payload map[string]any) map[string]any {
+	return pushburst.NotifyMessage(kind, payload)
 }

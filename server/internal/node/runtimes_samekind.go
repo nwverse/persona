@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -21,7 +20,7 @@ import (
 func sameKind(h *runtimeConn) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return runtimereg.SameKind(h.hello.Caps.SameKind)
+	return h.hello.Caps.SameKind
 }
 
 // exclusiveRuntime is the engine runtime every start in ctx goes to when it runs only its own launchers: the start's
@@ -192,12 +191,6 @@ func (n *Node) agentKindOf(name, given string) string {
 		}
 	}
 	return launcherAgentType(name)
-}
-
-// cleanInstead keeps what a runtime says it did not start as asked when it is well formed: a launcher name, an effort
-// of Persona's, a model of bounded length; nil when nothing is left.
-func cleanInstead(in *proto.StartInstead) *proto.StartInstead {
-	return runtimereg.CleanInstead(in, func(effort string) bool { return validModes("", effort) == nil }, maxLauncherText)
 }
 
 // withInstead adds to session.start's answer what the runtime did not start as asked (instead), for the hub and the

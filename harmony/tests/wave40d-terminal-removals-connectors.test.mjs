@@ -23,8 +23,8 @@ registerHooks({
     return next(specifier, context);
   },
   load(url, context, next) {
-    if (url.endsWith('.ts')) {
-      const source = readFileSync(new URL(url), 'utf8');
+    if (url.endsWith('.ts') || url.endsWith('.ets')) {
+      const source = readFileSync(new URL(url), 'utf8').replace(/@ObservedV2\s*|@Trace\s+/g, '');
       const stripped = stripTypeScriptTypes(source, { mode: 'transform' });
       return { format: 'module', source: stripped, shortCircuit: true };
     }
@@ -220,6 +220,29 @@ test('RemovalRules enforces hub protection, link switch guard, conversation guar
   assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
     conversationId: 'c3', kind: 'conversation', isDirectionLead: true
   }), false);
+  assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
+    conversationId: 'c3-pin', kind: 'conversation', machineId: 'mac-1', isPinned: true, state: 'idle'
+  }), false);
+  assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
+    conversationId: 'c3-pin', kind: 'conversation', machineId: 'mac-1', isPinned: false, state: 'idle'
+  }), true);
+  assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
+    conversationId: 'c3-group', kind: 'conversation', machineId: 'mac-1', isGrouped: true, state: 'idle'
+  }), false);
+  assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
+    conversationId: 'c3-group', kind: 'conversation', machineId: 'mac-1', isGrouped: false, state: 'idle'
+  }), true);
+  assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
+    conversationId: 'c3-group-archived', kind: 'conversation', machineId: 'mac-1', isGrouped: true, archived: true, state: 'idle'
+  }), true);
+  assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
+    conversationId: 'c3-group-archived-pinned', kind: 'conversation', machineId: 'mac-1', isGrouped: true, isPinned: true, archived: true, state: 'idle'
+  }), false);
+  assert.deepEqual(removalRules.mapRemovalError({ status: 400, code: 'conversation_protected' }, 'conversation'), {
+    code: 'conversation_protected',
+    messageKey: 'conversation_delete_protected',
+    isIdempotentSuccess: false
+  });
   assert.equal(removalRules.canDeleteAssistantConversation(['assistant_conversation_delete'], {
     conversationId: 'c4', kind: 'conversation', working: true
   }), false);
@@ -532,35 +555,123 @@ test('WebPublish validates publishing origin, permanent deletion, and Hub web-de
   );
 });
 
+test('WebPublish rejects query/fragment, userinfo, out-of-range port, non-loopback HTTP, origin path, and same-host app port bypasses', () => {
+  const makeCfg = (publicOrigin) => ({
+    enabled: true,
+    publicOrigin,
+    mode: 'subdomain',
+    limits: { maxSiteBytes: 1024, maxFileBytes: 512, maxFilesPerSite: 10 }
+  });
+  const cfg = makeCfg('https://pages.example.com');
+  const appUrl = 'https://app.example.com';
+
+  // Reject query strings, fragments, userinfo, percent-encoded host, control chars, out-of-range port
+  assert.equal(webPublish.validatedPreviewURL('https://pages.example.com/p/tok_1/?q=1', cfg, appUrl), undefined);
+  assert.equal(webPublish.validatedPreviewURL('https://pages.example.com/p/tok_1/#frag', cfg, appUrl), undefined);
+  assert.equal(webPublish.validatedPublishedURL('https://pages.example.com/s/tok_1/?x=1', cfg, appUrl), undefined);
+  assert.equal(webPublish.validatedPublishedURL('https://pages.example.com/s/tok_1/#top', cfg, appUrl), undefined);
+  assert.equal(webPublish.validatedPreviewURL('https://user@pages.example.com/p/tok_1/', makeCfg('https://user@pages.example.com'), appUrl), undefined);
+  assert.equal(webPublish.validatedPreviewURL('https://%70ages.example.com/p/tok_1/', makeCfg('https://%70ages.example.com'), appUrl), undefined);
+  assert.equal(webPublish.validatedPreviewURL('https://pages.example.com:70000/p/tok_1/', makeCfg('https://pages.example.com:70000'), appUrl), undefined);
+
+  // Reject publicOrigin with non-root path
+  assert.equal(webPublish.validatedPreviewURL('https://pages.example.com/p/tok_1/', makeCfg('https://pages.example.com/subpath'), appUrl), undefined);
+
+  // Reject same-host App origin on a different port or with trailing DNS dot (cookies shared across ports)
+  assert.equal(webPublish.validatedPreviewURL('https://app.example.com:444/p/tok_1/', makeCfg('https://app.example.com:444'), appUrl), undefined);
+  assert.equal(webPublish.validatedPreviewURL('https://app.example.com./p/tok_1/', makeCfg('https://app.example.com.'), appUrl), undefined);
+  assert.equal(webPublish.validatedPreviewURL('https://hub.example.test/p/tok_1/', makeCfg('https://hub.example.test'), 'http://hub.example.test:8080'), undefined);
+
+  // Reject cleartext HTTP for non-loopback hosts, while allowing HTTP loopback origins
+  assert.equal(webPublish.validatedPreviewURL('http://pages.example.com/p/tok_1/', makeCfg('http://pages.example.com'), appUrl), undefined);
+  assert.equal(webPublish.validatedPreviewURL('http://pages.localhost:18660/p/tok_1/', makeCfg('http://pages.localhost:18660'), appUrl), 'http://pages.localhost:18660/p/tok_1/');
+  assert.equal(webPublish.validatedPreviewURL('http://127.0.0.1:18660/p/tok_1/', makeCfg('http://127.0.0.1:18660'), appUrl), 'http://127.0.0.1:18660/p/tok_1/');
+  assert.equal(webPublish.validatedPreviewURL('http://[::1]:18660/p/tok_1/', makeCfg('http://[::1]:18660'), appUrl), 'http://[::1]:18660/p/tok_1/');
+
+  // Valid uppercase + explicit default port still accepted
+  assert.equal(webPublish.validatedPreviewURL('https://PAGES.EXAMPLE.COM:443/p/tok_1/', cfg, appUrl), 'https://PAGES.EXAMPLE.COM:443/p/tok_1/');
+});
+
 // ============================================================================
 // 6. UI, Wiring, Line Budget, Design Tokens & 4-Locale Parity Guards
 // ============================================================================
 
-test('Wave 40D UI integration guards, Index.ets < 7450 line budget, zero hex/JSON.stringify ForEach, and 4-locale parity', () => {
+test('Wave 40D UI integration guards, Index.ets < 7450 line budget, zero hex/JSON.stringify ForEach, and 4-locale parity', async () => {
   const indexSrc = readEts('pages/Index.ets');
   const indexLines = indexSrc.split('\n').length;
   assert.ok(indexLines < 7450, `Index.ets expected < 7450 lines, got ${indexLines}`);
 
   // Health inside More (#25353): present in arrangedSpaces ('drawer' | 'wide' | 'rail') while keeping compact drawer back-stack behavior
   assert.match(indexSrc, /arrangedSpaces\(context: 'drawer' \| 'wide' \| 'rail'\)[\s\S]*?'health'/);
-  assert.match(indexSrc, /if\s*\(name === 'resources' && param === 'health' && !this\.wide\(\)\) return tr\('phone_drawer_health'\)/);
+  assert.match(readEts('models/ShellRoutes.ets'), /if\s*\(name === 'resources' && param === 'health' && !this\.wide\(\)\) return tr\('phone_drawer_health'\)/);
 
   // Demo Banner Layout (#25367 / #25421): sits in Column above activeRecordingWorkspaceBanner
   assert.match(indexSrc, /DemoModeStrip\(/);
-  assert.ok(indexSrc.indexOf('DemoModeStrip(') < indexSrc.indexOf('this.activeRecordingWorkspaceBanner()'));
+  assert.match(indexSrc, /ShellBannerOverlayHost\(\{[^]*?demo: \(\): void => this\.demoBanner\(\), activeRecording: \(\): void => this\.activeRecordingWorkspaceBanner\(\)/);
+  assert.match(readEts('components/ShellBannerOverlayHost.ets'), /this\.demo\(\)\s+this\.activeRecording\(\)/);
 
   // Exact persona://settings/connectors/phone deep-link in ExtensionUI + Index
   const extUISrc = readEts('models/ExtensionUI.ets');
   const indexHelpers = readEts('pages/IndexRouteHelpers.ets');
   assert.match(extUISrc, /isPhoneConnectorSettingsLink/);
   assert.match(extUISrc, /kind:\s*'phone_settings'/);
-  assert.match(indexSrc, /isPhoneConnectorSettingsLink\(address\)/);
+  assert.match(readEts('models/ShellRoutes.ets'), /isPhoneConnectorSettingsLink\(address\)/);
   assert.match(indexSrc + '\n' + indexHelpers, /effect\.kind === 'phone_settings'/);
 
-  // Speech Setup on Call without voice service (#24461)
+  // Core-driven speech setup offer removed (#41174, Part of #38391): the composer and device
+  // page rely solely on the installed/enabled voice extension; no vendor offer sheet remains.
+  assert.equal(existsSync(new URL('components/SpeechSetupSheet.ets', etsRoot)), false);
+  assert.equal(existsSync(new URL('core/SpeechSetup.ts', etsRoot)), false);
   const deviceSrc = readEts('components/DevicePage.ets');
-  assert.match(deviceSrc, /SpeechSetupSheet/);
-  assert.match(deviceSrc, /voiceCallsOffer/);
+  assert.doesNotMatch(deviceSrc, /SpeechSetupSheet/);
+  assert.doesNotMatch(deviceSrc, /voiceCallsOffer/);
+  assert.doesNotMatch(deviceSrc, /speech_setup_button/);
+  assert.doesNotMatch(indexSrc + '\n' + indexHelpers, /openSpeechSetup|voiceCallsOffer/);
+
+  // Execute RemovalActions.canDeleteConversationRecord directly to verify archived rows with group tags are deletable.
+  const removalSrc = readEts('components/RemovalActions.ets');
+  const wireMod = await import(new URL('models/Wire.ets', etsRoot).href);
+  const pinsMod = await import(new URL('core/ConversationPins.ts', etsRoot).href);
+  const fnMatch = removalSrc.match(/^export function canDeleteConversationRecord\([\s\S]*?^\}/m);
+  assert.ok(fnMatch, 'canDeleteConversationRecord must exist in RemovalActions.ets');
+  const canDeleteConversationRecord = new Function(
+    'Wire',
+    'canDeleteAssistantConversation',
+    'isDeletedConversation',
+    'effectiveConversationPins',
+    'isConversationGrouped',
+    'matchesConversationPin',
+    'return ' + stripTypeScriptTypes(fnMatch[0].replace(/^export /, ''))
+  )(
+    wireMod.Wire,
+    removalRules.canDeleteAssistantConversation,
+    removalRules.isDeletedConversation,
+    pinsMod.effectiveConversationPins,
+    pinsMod.isConversationGrouped,
+    pinsMod.matchesConversationPin
+  );
+  const owner = {
+    demo: false,
+    features: ['assistant_conversation_delete'],
+    mainId: 'main-chat',
+    mainMachineId: 'mac-1',
+    sidebarConfig: JSON.stringify({
+      main: 'main-chat',
+      main_machine_id: 'mac-1',
+      background_supervisor: 'bg-sup',
+      leaders: [],
+      pinned_conversations: [],
+      conversation_groups: [{ tag: 'Work', color: 'blue' }]
+    })
+  };
+  const activeGrouped = wireMod.ResourceRow.from({
+    session_id: 'c-grouped-open', machine_id: 'mac-1', title: 'Open grouped', state: 'idle', tags: ['Work'], archived: false
+  }, 'conversation');
+  const archivedGrouped = wireMod.ResourceRow.from({
+    session_id: 'c-grouped-archived', machine_id: 'mac-1', title: 'Archived grouped', state: 'idle', tags: ['Work'], archived: true
+  }, 'conversation');
+  assert.equal(canDeleteConversationRecord(owner, activeGrouped), false, 'active grouped chat stays delete-protected');
+  assert.equal(canDeleteConversationRecord(owner, archivedGrouped), true, 'archived chat with stored group tag can be deleted');
 
   // Zero hex literals and zero JSON.stringify inside ForEach keys in all Wave 40D new/modified UI files
   const guardedFiles = [

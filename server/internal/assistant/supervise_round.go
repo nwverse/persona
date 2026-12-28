@@ -129,18 +129,10 @@ func (s *Service) backgroundForksLocked(ctx context.Context) bool {
 	return true
 }
 func (s *Service) saveBackgroundForks(ctx context.Context, forks map[string]backgroundRoundFork) {
-	st := s.store()
-	if st == nil {
-		return
-	}
 	if forks == nil {
 		forks = map[string]backgroundRoundFork{}
 	}
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if err := st.PutSetting(sctx, backgroundRoundForksKey, forks); err != nil {
-		s.logf("supervise: save background round forks: %v", err)
-	}
+	s.tasks.turns.judging.LogErr(s.tasks.turns.judging.DetachPut(ctx, 5*time.Second, s.store(), backgroundRoundForksKey, forks), s.logf, "supervise: save background round forks: %v")
 }
 
 // registerBackgroundRoundFork records a manager-attested forkID returned for baseID (the background supervisor) on
@@ -270,18 +262,19 @@ func (s *Service) backgroundMatcher(ctx context.Context, machine string) backgro
 		return backgroundMatch{}
 	}
 	base, bgMachine, cfgMachine, mainID := s.cachedBackgroundSettings(ctx)
-	if base == "" {
+	if base != "" && bgMachine == "" && cfgMachine == "" { // the assistant's computer can come from the manager's defaults alone
+		cfg := s.settings(ctx)
+		bgMachine, cfgMachine, mainID = cfg.BackgroundSupervisorMachineID, cfg.MachineID, cmp.Or(mainID, cfg.Main)
+	}
+	return s.backgroundMatchOf(ctx, machine, base, cmp.Or(bgMachine, cfgMachine), mainID)
+}
+
+// backgroundMatchOf is backgroundMatcher for the background base, route machine and main conversation the caller read.
+func (s *Service) backgroundMatchOf(ctx context.Context, machine, base, routeMachine, mainID string) backgroundMatch {
+	if machine == "" || base == "" {
 		return backgroundMatch{}
 	}
-	if cfgMachine == "" && bgMachine == "" {
-		cfg := s.settings(ctx)
-		bgMachine = cfg.BackgroundSupervisorMachineID
-		cfgMachine = cfg.MachineID
-		if mainID == "" {
-			mainID = cfg.Main
-		}
-	}
-	authorized := s.sameMachine(machine, cmp.Or(bgMachine, cfgMachine))
+	authorized := s.sameMachine(machine, routeMachine)
 	if !authorized {
 		s.origins.mu.Lock()
 		if s.originsLocked(ctx) {
@@ -391,10 +384,7 @@ func (s *Service) backgroundOutgrown(ctx context.Context, cfg Settings, id strin
 	rl.mu.Lock()
 	reserved := s.relayLocked(ctx) && !rl.draining[id]
 	if reserved {
-		if rl.replacing == nil {
-			rl.replacing = map[string]int{}
-		}
-		rl.replacing[id] = 1 // idempotent retirement hold; backgroundLost/releaseBackground clear it
+		rl.replacingRefs().SetLocked(id, 1) // idempotent retirement hold; backgroundLost/releaseBackground clear it
 	}
 	rl.mu.Unlock()
 	if !reserved {
@@ -413,7 +403,7 @@ func (s *Service) backgroundOutgrown(ctx context.Context, cfg Settings, id strin
 func (s *Service) releaseBackground(ctx context.Context, machine, id string) {
 	rl := &s.relays
 	rl.mu.Lock()
-	delete(rl.replacing, id)
+	rl.replacingRefs().ClearLocked(id)
 	rl.mu.Unlock()
 	if c, ok := s.session(ctx, machine, id); ok {
 		s.drainRelays(machine, []proto.Session{c})

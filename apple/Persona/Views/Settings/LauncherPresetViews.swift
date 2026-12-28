@@ -5,10 +5,17 @@ import SwiftUI
 /// the kind come from the preset.
 struct LauncherPresetSections: View {
     @Bindable var model: LauncherPresetModel
+    @State private var openGroup: String?
 
     var body: some View {
         Section {
-            ForEach(model.presets) { p in row(p) }
+            ForEach(model.groups) { g in
+                if let p = g.single {
+                    row(p)
+                } else {
+                    groupRow(g)
+                }
+            }
         } header: {
             Text("Provider")
         } footer: {
@@ -66,12 +73,48 @@ struct LauncherPresetSections: View {
         }
     }
 
-    private func row(_ p: LauncherPreset) -> some View {
+    private func toggleExpanded(_ id: String) {
+        openGroup = openGroup == id ? nil : id
+    }
+
+    private func groupRow(_ g: LauncherPresetGroup) -> some View {
+        let open = openGroup == g.id
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                toggleExpanded(g.id)
+            } label: {
+                HStack(spacing: Theme.Space.m) {
+                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                        Text(g.title).font(Theme.Font.body).foregroundStyle(.primary).lineLimit(1)
+                        if let d = g.detail, !d.isEmpty {
+                            Text(d).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                        Text(g.presets.map(\.variantTitle).joined(separator: " · "))
+                            .font(Theme.Font.caption).foregroundStyle(.tertiary).lineLimit(1)
+                    }
+                    Spacer(minLength: Theme.Space.s)
+                    ThemedIcon(open ? Theme.Icon.expand : Theme.Icon.disclosure)
+                        .font(Theme.Font.label).foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("launcher.preset.group.\(g.id)")
+
+            if open {
+                ForEach(g.presets) { p in
+                    row(p, variant: true)
+                }
+            }
+        }
+    }
+
+    private func row(_ p: LauncherPreset, variant: Bool = false) -> some View {
         let picked = model.selectedID == p.id
         return Button { model.selectedID = p.id } label: {
             HStack(spacing: Theme.Space.m) {
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                    Text(p.title).font(Theme.Font.body).foregroundStyle(.primary).lineLimit(1)
+                    Text(variant ? p.variantTitle : p.title).font(Theme.Font.body).foregroundStyle(.primary).lineLimit(1)
                     if let d = p.description, !d.isEmpty {
                         Text(d).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(2)
                     }
@@ -82,6 +125,7 @@ struct LauncherPresetSections: View {
                     ThemedIcon(Theme.Icon.done).font(Theme.Font.labelStrong).foregroundStyle(Theme.accent)
                 }
             }
+            .padding(.leading, variant ? Theme.Space.xl : 0)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

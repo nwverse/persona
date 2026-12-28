@@ -136,6 +136,9 @@ public nonisolated struct CountsViewTotals: Codable, Hashable, Sendable {
 public nonisolated struct CountsViewCount: Codable, Hashable, Sendable {
     /// The number drawn: the counted rows, as many as keys lists plus more.
     public var n: Int
+    /// How many of n are bots' open Home Chats (Session.bot.home, #42034): clients showing bots in their own section
+    /// subtract this from n. Absent when 0.
+    public var botHomes: Int?
     /// The counted rows, oldest first, at most 200; absent when none.
     public var keys: [CountsRow]?
     /// Rows the list keeps but the count leaves out, oldest first, at most 200; absent when none.
@@ -143,8 +146,9 @@ public nonisolated struct CountsViewCount: Codable, Hashable, Sendable {
     /// The counted rows keys leaves out: n less the rows keys lists. Absent when keys lists them all.
     public var more: Int?
 
-    public init(n: Int = 0, keys: [CountsRow]? = nil, held: [CountsHeldRow]? = nil, more: Int? = nil) {
+    public init(n: Int = 0, botHomes: Int? = nil, keys: [CountsRow]? = nil, held: [CountsHeldRow]? = nil, more: Int? = nil) {
         self.n = n
+        self.botHomes = botHomes
         self.keys = keys
         self.held = held
         self.more = more
@@ -152,6 +156,7 @@ public nonisolated struct CountsViewCount: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case n
+        case botHomes = "bot_homes"
         case keys
         case held
         case more
@@ -160,6 +165,7 @@ public nonisolated struct CountsViewCount: Codable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.n = (try? c.decodeIfPresent(Int.self, forKey: .n)) ?? 0
+        self.botHomes = try? c.decodeIfPresent(Int.self, forKey: .botHomes)
         self.keys = try? c.decodeIfPresent([CountsRow].self, forKey: .keys)
         self.held = try? c.decodeIfPresent([CountsHeldRow].self, forKey: .held)
         self.more = try? c.decodeIfPresent(Int.self, forKey: .more)

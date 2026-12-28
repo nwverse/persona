@@ -119,6 +119,14 @@ async function drawer(legacyRelayPreference: boolean | undefined, main = SID) {
 }
 
 describe("Background activity and the unified routine-relay fold", () => {
+  // The relay's only words are progress: a formal reply would keep it on the main timeline (#38608).
+  beforeEach(() => { transcript.items = items.map((it) => it.id === "a1#0" ? { ...it, narration: true } : it); });
+
+  it("leaves a relay with a formal reply to the main timeline (#38608)", async () => {
+    transcript.items = items;
+    expect(await drawer(undefined)).toHaveLength(0);
+  });
+
   it("holds the relay round the chat folds by default", async () => {
     const rounds = await drawer(undefined);
     expect(rounds).toHaveLength(1);
@@ -617,7 +625,15 @@ describe("Background activity in detached mode (#24004)", () => {
         await act(async () => {
           root.render(<BackgroundActivity open onClose={() => {}} mid={MID} sid={SID} focusTarget={{ itemId: "a1#0", nonce: 41 }} />);
         });
-        await act(async () => { queuedFrames.at(-1)?.(0); });
+        // The focus read now waits for the on-demand detail chunks; settle them and pump the landing frames.
+        await act(async () => { await vi.dynamicImportSettled(); });
+        await act(async () => {
+          for (let n = 0; n < 30 && scrollSpy.mock.calls.length === 0; n++) {
+            const batch = queuedFrames.splice(0);
+            for (const cb of batch) cb(0);
+            await Promise.resolve();
+          }
+        });
         expect(scrollSpy).toHaveBeenCalledTimes(1);
       } finally {
         globalThis.requestAnimationFrame = origRAF;

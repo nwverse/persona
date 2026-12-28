@@ -3,6 +3,8 @@ package channelpace
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"sync"
 	"time"
@@ -41,7 +43,7 @@ type NotifyPort interface {
 	// MirrorRedact reports whether the session's track policy redacts channel mirrors.
 	MirrorRedact(ctx context.Context, sess proto.Session) bool
 	// TransientRetryTurn reports a transient retry turn that must not be mirrored.
-	TransientRetryTurn(ctx context.Context, sess proto.Session) bool
+	TransientRetryTurn(ctx context.Context, machine string, sess proto.Session) bool
 	// LastTurn reads the conversation's last asked/answer pair and its turn identity.
 	LastTurn(ctx context.Context, machine, session string) (asked, answer, turn string, ok bool)
 	// BotLang is the owner's current language.
@@ -121,12 +123,12 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 	}
 	sess, ok := p.Session(ctx, machine, session)
 	if !ok || sess.WokeByTask && !main || p.MirrorRedact(ctx, sess) {
-		return // the runs of a space that redacts stay off the channels (health.go)
+		return // the runs of a space that redacts stay off the channels (track_registry.go)
 	}
-	if p.TransientRetryTurn(ctx, sess) {
+	if p.TransientRetryTurn(ctx, machine, sess) {
 		return
 	}
-	asked, answer, _, ok := p.LastTurn(ctx, machine, session)
+	asked, answer, turn, ok := p.LastTurn(ctx, machine, session)
 	if !ok {
 		return
 	}
@@ -154,37 +156,45 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 	} else if asked != "" {
 		head += i18n.T(l, "assistant-channels_plugin.asked_elsewhere", i18n.Args{"asked": textfmt.Clip(textfmt.OneLine(ClipContext(asked)), 80)})
 	}
+	text := head + "\n\n" + answer
 	FanOut(parent, ids, func(ctx context.Context, id string) {
-		_ = p.Tell(ctx, id, "", head+"\n\n"+answer, channel.OutPush)
+		if turn == "" {
+			_ = p.Tell(ctx, id, "", text, channel.OutPush)
+			return
+		}
+		// An answer can grow in place after an early trigger, keeping its last item ID.
+		sum := sha256.Sum256([]byte(id + "\x00" + machine + "\x00" + session + "\x00" + turn + "\x00" + answer))
+		if err := p.Send(ctx, id, "mirror:"+hex.EncodeToString(sum[:16]), text, channel.OutPush, ""); err != nil {
+			p.Logf("channels: %s: send: %v", id, err)
+		}
 	})
 }
 
-// InteractionFanout decides the plugin channels that drive an interaction's conversation and asks each in text. It is
-// the moved body of channelInteraction.
+// InteractionFanout decides the plugin channels that drive an interaction's conversation and asks each, with buttons or in
+// text. It is the moved body of channelInteraction.
 func InteractionFanout(ctx context.Context, p NotifyPort, ix proto.Interaction) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	// Decided once for every channel, and only when one needs it.
+	redacted := sync.OnceValue(func() bool { return p.IxSensitive(ctx, ix) })
 	var to []string
-	redacted, decided := false, false
-	redacts := func() bool { // decided once for every channel, and only when one needs it
-		if !decided {
-			redacted, decided = p.IxSensitive(ctx, ix), true
-		}
-		return redacted
-	}
 	for _, v := range p.TextChannels(ctx) {
-		if v.Capabilities.Asks != channel.AsksText || !FeatureOn(v, channel.FeatureAsks) {
-			continue
+		if asksOf(ctx, p, v, ix, redacted) {
+			to = append(to, v.ID)
 		}
-		if ix.Private {
-			continue // a Just me turn's card: never in a channel (meeting_justme.go)
-		}
-		// "All questions" does not take a card that says something sensitive: only one the channel drives itself
-		// (health.go, info_use.go).
-		if !p.Drives(ctx, v.ID, ix.MachineID, ix.SessionID) && (!FeatureOn(v, channel.FeatureAllAsks) || redacts()) {
-			continue
-		}
-		to = append(to, v.ID)
 	}
 	FanOut(context.Background(), to, func(ctx context.Context, id string) { p.AskInChannel(ctx, id, ix) })
+}
+
+// asksOf says whether channel v is asked ix.
+func asksOf(ctx context.Context, p NotifyPort, v channel.View, ix proto.Interaction, redacted func() bool) bool {
+	if v.Capabilities.Asks != channel.AsksText && v.Capabilities.Asks != channel.AsksButtons || !FeatureOn(v, channel.FeatureAsks) {
+		return false
+	}
+	if ix.Private {
+		return false // a Just me turn's card: never in a channel (meeting_justme.go)
+	}
+	// "All questions" does not take a card that says something sensitive: only one the channel drives itself
+	// (track_registry.go, info_use.go).
+	return p.Drives(ctx, v.ID, ix.MachineID, ix.SessionID) || FeatureOn(v, channel.FeatureAllAsks) && !redacted()
 }

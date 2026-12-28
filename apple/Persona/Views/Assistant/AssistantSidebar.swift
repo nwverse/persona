@@ -805,6 +805,17 @@ struct AssistantSidebar: View {
     /// The shell this drawer belongs to, for the Tab Bar layout's own drawer (#24480); nil as a column or on a page
     /// outside the shell.
     @Environment(\.shell) private var shell
+    #if os(iOS)
+    @Environment(\.duoRegularWindow) private var duoRegularWindow
+    @Environment(\.duoExpandedSafeBottom) private var duoExpandedSafeBottom
+    /// True only when rendered as a regular-width sidebar column (unfolded Duo / iPad); strictly false on compact
+    /// phone drawers and Duo outer folded cover screens so compact keeps `origin/main` verbatim.
+    private var isDuoRegularSidebar: Bool { duoRegularWindow && drawer == nil }
+    private var duoLandscapeSafeBottom: CGFloat? { isDuoRegularSidebar ? duoExpandedSafeBottom : nil }
+    #else
+    private var isDuoRegularSidebar: Bool { false }
+    private var duoLandscapeSafeBottom: CGFloat? { nil }
+    #endif
     var current: SessionKey?
     var open: (SessionKey) -> Void
     var openDirectionAgent: (SessionKey) -> Void
@@ -829,9 +840,9 @@ struct AssistantSidebar: View {
     var onOpenExtension: ((ExtensionNavRoute) -> Void)? = nil
     /// Health: the health space's page (docs/assistant/health.md); nil leaves the row out.
     var openHealth: (() -> Void)? = nil
-    /// The `health` module provides Health's page (#14278); while it is off the row is left out. Observed: a hello that
+    /// Without the module the same row opens existing conversations read-only. Observed: a hello that
     /// turns it on or off draws the sidebar again.
-    private var hasHealth: Bool { Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil }
+    private var hasHealth: Bool { model.showsHealthDestination }
     /// A domain space (#13500, docs/apple/ios.md "Domain spaces"): its home and space-bound composer; and New
     /// space. nil leaves the Spaces section out.
     var openSpace: ((String) -> Void)? = nil
@@ -844,6 +855,13 @@ struct AssistantSidebar: View {
     var openMessages: (() -> Void)? = nil
     var openStarred: (() -> Void)? = nil
     var openPublishedPages: (() -> Void)? = nil
+    /// Regular-width expanded Duo / iPad Direction → To-do main-canvas navigation callbacks (nil on compact).
+    var openDirectionTodo: ((String, String?) -> Void)? = nil
+    var openDirectionTaskAgent: ((SessionKey, String, String, String?) -> Void)? = nil
+    /// Currently open main-canvas to-do, direction page, and Agent chat for sidebar direction tree highlighting (regular width only).
+    var shownTodoID: String? = nil
+    var shownDirectionID: String? = nil
+    var shownAgentKey: SessionKey? = nil
     private var isShell: Bool { openInbox != nil }
     /// The Tab Bar layout's drawer (#24480, the owner picked variant B on 2026-12-06): the bar's own places over the
     /// chats, and the drawer itself only the assistant's chats — every page is a card under More, so the drawer no
@@ -871,6 +889,7 @@ struct AssistantSidebar: View {
     @StoredValue("sidebar.fold.places") private var placesFolded = false
     @StoredValue("sidebar.fold.chats") private var chatsFolded = false
     @StoredValue("sidebar.fold.spaces") private var spacesFolded = false
+    @StoredValue("sidebar.fold.directions") private var directionsFolded = false
     /// The To-dos places under the To-dos row (#10465), folded by the owner only: open at first, never by itself.
     @StoredValue("sidebar.fold.todos") private var todosFolded = false
     @State private var own = AssistantSidebarUI()
@@ -910,6 +929,14 @@ struct AssistantSidebar: View {
     /// The same for Archived's count: it reads every session too (all of them redrew this while it was closed).
     private var shownArchived: Int {
         ui.feed.archived(drawer?.isOut ?? true ? model.archivedConversations.count : nil)
+    }
+
+    /// What the directions list and the moves out now, the same way: a closed drawer is not drawn again for them.
+    private var shownFilings: SidebarFeed.Filings {
+        guard drawer?.isOut ?? true else { return ui.feed.filings(nil) }
+        let filings = DirectionFilings.shared
+        guard filings.shows(model) else { return ui.feed.filings(.init()) }
+        return ui.feed.filings(.init(chats: filings.filedChats, moving: Set(filings.pending.keys)))
     }
 
     @ViewBuilder private var whole: some View {
@@ -991,14 +1018,30 @@ struct AssistantSidebar: View {
     #if os(iOS)
     // MARK: The Sidebar layout's parts (#6332)
 
-    /// The head: the assistant (its switcher). Search is the foot's, over the whole window (#4206, the owner). Its mark
-    /// on the places' symbol line (`rowsLeading`).
+    /// The head: the assistant (its switcher). Search is the foot's, over the whole window (#4206, the owner).
+    /// On expanded Duo regular sidebars (`isDuoRegularSidebar`), uses a deterministic leading inset aligned with
+    /// `duoRegularPagesGrid` instead of volatile `List` cell `onGeometryChange` measurements.
     private var unifiedHeader: some View {
         topBar
-            .padding(.leading, ui.rowsLeading.map { $0 + Self.headShift } ?? Theme.Space.xl)
-            .padding(.trailing, Theme.Space.xl)
-            .padding(.top, besideBar ? AssistantTopBar.topInset : Theme.Space.s)
-            .padding(.bottom, Theme.Space.s)
+            .padding(.leading, Self.unifiedHeaderLeading(rowsLeading: ui.rowsLeading, duoRegular: isDuoRegularSidebar))
+            .padding(.trailing, isDuoRegularSidebar ? Theme.Space.s : Theme.Space.xl)
+            .padding(.top, besideBar ? AssistantTopBar.topInset : Theme.Space.xs)
+            .padding(.bottom, isDuoRegularSidebar ? Theme.Space.xs : Theme.Space.s)
+    }
+
+    /// Deterministic leading inset for `unifiedHeader`.
+    /// - Expanded Duo regular sidebar (`duoRegular == true`): aligns the assistant avatar directly with the fixed
+    ///   `Theme.Space.s` list-row inset (`Theme.Space.s + headShift`, matching the Main Chat tile below) so page
+    ///   switches and list reloads never shift the header right.
+    /// - Other sidebar layouts: uses measured `rowsLeading` only when finite and within `0...AssistantSidebarUI.maxRowsLeading`.
+    nonisolated static func unifiedHeaderLeading(rowsLeading: CGFloat?, duoRegular: Bool) -> CGFloat {
+        if duoRegular {
+            return Theme.Space.s + headShift
+        }
+        if let rowsLeading, rowsLeading.isFinite, rowsLeading >= 0, rowsLeading <= AssistantSidebarUI.maxRowsLeading {
+            return rowsLeading + headShift
+        }
+        return Theme.Space.xl
     }
 
     /// The main conversation, held over the list as the web's is (#5581): it never scrolls away. A line under it.
@@ -1023,30 +1066,351 @@ struct AssistantSidebar: View {
         let all = shownConversations
         let archived = shownArchived
         return Group {
-            foldHeading(String(localized: "Pages [Sidebar Layout]"), folded: $placesFolded, id: "sidebar-fold-places") {
-                EmptyView()
-            } tally: { placesTally }
-            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(UnifiedSidebar.columnSpace)).minX } action: { x in
-                // Only where the rows are: as the column slides away its space moves and this read -376 for a moment,
-                // which laid the head and the main conversation out again twice per fold, once 376 pt off (#4206).
-                ui.placeRows(at: x)
-            }
-            if !placesFolded { actions(all) }
-            if showsSpaces {
-                foldHeading(String(localized: "Spaces [Sidebar Layout]"), folded: $spacesFolded, id: "sidebar-fold-spaces") {
+            if isDuoRegularSidebar {
+                duoRegularPagesGrid
+                    .stackSegment()
+                if showsSpaces {
+                    foldHeading(String(localized: "Spaces [Sidebar Layout]"), folded: $spacesFolded, id: "sidebar-fold-spaces") {
+                        EmptyView()
+                    } tally: { EmptyView() }
+                    if !spacesFolded { spaceRows }
+                }
+                duoRegularPersonaChatsHeading
+                if !chatsFolded { conversations(all, archived: archived) }
+            } else {
+                foldHeading(String(localized: "Pages [Sidebar Layout]"), folded: $placesFolded, id: "sidebar-fold-places") {
+                    EmptyView()
+                } tally: { placesTally }
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(UnifiedSidebar.columnSpace)).minX } action: { x in
+                    // Only where the rows are: as the column slides away its space moves and this read -376 for a moment,
+                    // which laid the head and the main conversation out again twice per fold, once 376 pt off (#4206).
+                    ui.placeRows(at: x)
+                }
+                if !placesFolded { actions(all) }
+                if showsSpaces {
+                    foldHeading(String(localized: "Spaces [Sidebar Layout]"), folded: $spacesFolded, id: "sidebar-fold-spaces") {
+                        EmptyView()
+                    } tally: { EmptyView() }
+                    if !spacesFolded { spaceRows }
+                }
+                // No New Chat on the heading: the column has one, its foot's (#4206, the owner).
+                foldHeading(String(localized: "Persona Chats [Sidebar Layout]"), folded: $chatsFolded, id: "sidebar-fold-chats") {
                     EmptyView()
                 } tally: { EmptyView() }
-                if !spacesFolded { spaceRows }
+                if !chatsFolded { conversations(all, archived: archived) }
             }
-            // No New Chat on the heading: the column has one, its foot's (#4206, the owner).
-            foldHeading(String(localized: "Persona Chats [Sidebar Layout]"), folded: $chatsFolded, id: "sidebar-fold-chats") {
-                EmptyView()
-            } tally: { EmptyView() }
-            if !chatsFolded { conversations(all, archived: archived) }
         }
         .listRowInsets(EdgeInsets(top: 0, leading: Theme.Space.s, bottom: 0, trailing: Theme.Space.s))
         .listRowSeparator(.hidden)
         .listRowBackground(Color.clear)
+    }
+
+    /// Adaptive column count for `duoRegularPagesGrid`: fits up to 5 entries on one compact row (eliminating an
+    /// orphan "More" tile on row 2), and wraps cleanly into a 4-column grid when 6 or more tiles are visible.
+    nonisolated static func duoGridColumnCount(for itemCount: Int) -> Int {
+        itemCount <= 5 ? max(itemCount, 1) : 4
+    }
+
+    /// Compact adaptive navigation grid aligned with Web `NavGrid` (`Sidebar.tsx:1282`), shown ONLY in
+    /// regular-width expanded Duo / iPad sidebars to free vertical space for the Direction → To-do → Chat tree below.
+    private var duoRegularPagesGrid: some View {
+        let splitTodos = TodosSplit.isOn(in: model)
+        let hasPersonal = TodosSplit.hasPersonalTodos(in: model)
+        let inboxCount = InboxStore.shared.unreadCount
+        let tasksCount = model.todoNavigationCount ?? 0
+        let showsKnowledgeInGrid = openMessages == nil || !splitTodos || !hasPersonal
+        let showMain = showsEntry("assistant")
+        let showOverview = onOverview != nil && showsEntry("home")
+        let showInbox = openInbox != nil && showsInbox
+        let showMessages = openMessages != nil && showsEntry("messages")
+        let showPersonalTodos = splitTodos && hasPersonal && showsTodos
+        let showTasks = showsTodos
+        let showRoutines = showsRoutines && showsEntry("routines")
+        let showKnowledge = showsKnowledgeInGrid && showsEntry("kb")
+        let itemCount = [
+            showMain, showOverview, showInbox, showMessages,
+            showPersonalTodos, showTasks, showRoutines, showKnowledge, true // More
+        ].filter { $0 }.count
+        let columns = Array(repeating: GridItem(.flexible(), spacing: Theme.Space.xxs),
+                            count: Self.duoGridColumnCount(for: itemCount))
+        return VStack(spacing: 0) {
+            LazyVGrid(columns: columns, spacing: Theme.Space.xs) {
+                if showMain {
+                    let mainSelected = model.assistantMain != nil && model.assistantMain == current
+                        && shownPlace == nil && shownTodoID == nil && shownDirectionID == nil
+                    duoGridTile(
+                        title: String(localized: "Main Chat"),
+                        symbol: Theme.Icon.home,
+                        selected: mainSelected,
+                        id: "sidebar-main"
+                    ) {
+                        if let key = model.assistantMain { open(key) } else { newConversation() }
+                    }
+                }
+                if showOverview, let onOverview {
+                    duoGridTile(
+                        title: String(localized: "Overview [Sidebar]", defaultValue: "Overview"),
+                        symbol: Theme.Icon.overview,
+                        selected: shownPlace == .overview,
+                        id: "sidebar-overview",
+                        action: onOverview
+                    )
+                }
+                if showInbox, let openInbox {
+                    duoGridTile(
+                        title: String(localized: "Inbox"),
+                        symbol: Theme.Icon.inbox,
+                        badge: inboxCount > 0 ? inboxCount : nil,
+                        selected: shownPlace == .inbox,
+                        id: "sidebar-inbox",
+                        action: openInbox
+                    )
+                }
+                if showMessages, let openMessages {
+                    duoGridTile(
+                        title: String(localized: "Messages [Quote Views 4da199]"),
+                        symbol: Theme.Icon.messages,
+                        selected: shownPlace == .messages,
+                        id: "sidebar-messages",
+                        action: openMessages
+                    )
+                }
+                if showPersonalTodos {
+                    duoGridTile(
+                        title: String(localized: "Personal To-dos [Tasks Kernel]"),
+                        symbol: Theme.Icon.todo,
+                        selected: shownPlace == .todos && TodosSurfaceRequest.shared.surface == .personal,
+                        id: "sidebar-personal-todos"
+                    ) {
+                        #if canImport(PersonaNavigationSchedules)
+                        SidebarNavigationCatalog.openTodosSide(SidebarNavigationCatalog.personalTodos) { (openTodos ?? openInbox ?? {})() }
+                        #else
+                        (openTodos ?? openInbox ?? {})()
+                        #endif
+                    }
+                }
+                if showTasks {
+                    duoGridTile(
+                        title: splitTodos ? String(localized: "Tasks [Tasks Kernel]") : String(localized: "To-dos"),
+                        symbol: splitTodos ? Theme.Icon.goal : Theme.Icon.todo,
+                        badge: tasksCount > 0 ? tasksCount : nil,
+                        selected: shownPlace == .todos && (!splitTodos || TodosSurfaceRequest.shared.surface == .core),
+                        id: splitTodos ? "sidebar-tasks" : "sidebar-todos"
+                    ) {
+                        #if canImport(PersonaNavigationSchedules)
+                        if splitTodos {
+                            SidebarNavigationCatalog.openTodosSide(SidebarNavigationCatalog.tasks) { (openTodos ?? openInbox ?? {})() }
+                        } else {
+                            (openTodos ?? openInbox ?? {})()
+                        }
+                        #else
+                        (openTodos ?? openInbox ?? {})()
+                        #endif
+                    }
+                }
+                if showRoutines {
+                    duoGridTile(
+                        title: String(localized: "Scheduled Tasks"),
+                        symbol: Theme.Icon.schedule,
+                        selected: shownPlace == .routines,
+                        id: "sidebar-routines",
+                        action: openRoutines
+                    )
+                }
+                if showKnowledge {
+                    duoGridTile(
+                        title: String(localized: "Knowledge"),
+                        symbol: Theme.Icon.knowledge,
+                        selected: shownPlace == .knowledge,
+                        id: "sidebar-knowledge",
+                        action: openKnowledge
+                    )
+                }
+                duoGridMoreMenu(knowledgeInGrid: showsKnowledgeInGrid)
+            }
+            .padding(.horizontal, Theme.Space.xxs)
+            .padding(.top, Theme.Space.xs)
+            .padding(.bottom, Theme.Space.s)
+            Divider()
+                .padding(.horizontal, Theme.Space.s)
+        }
+    }
+
+    private func duoGridTile(
+        title: String,
+        symbol: String,
+        badge: Int? = nil,
+        selected: Bool,
+        id: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            Haptics.tap()
+            action()
+        } label: {
+            VStack(spacing: Theme.Space.xxs) {
+                Theme.Icon.image(symbol)
+                    .resizable()
+                    .scaledToFit()
+                    .fontWeight(.regular)
+                    .foregroundStyle(selected ? Color.primary : Color.secondary)
+                    .scaledFrame(width: Theme.Size.iconXS, height: Theme.Size.iconXS)
+                    .scaledFrame(width: Theme.Size.well, height: Theme.Size.iconL, alignment: .bottom)
+                    .overlay(alignment: .topTrailing) {
+                        if let badge, badge > 0 {
+                            TabBarCount(count: badge, ring: UnifiedSidebar.columnColor)
+                                .tabBarBadgeSpot()
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                Text(title)
+                    .font(selected ? Theme.Font.labelMedium : Theme.Font.label)
+                    .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.75))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, Theme.Space.s)
+            .padding(.bottom, Theme.Space.xs)
+            .scaledFrame(minHeight: Theme.Sidebar.row)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                        .fill(Theme.Fill.chip)
+                }
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(badge.map { "\(title) \($0)" } ?? title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier(id)
+    }
+
+    private func duoGridMoreMenu(knowledgeInGrid: Bool) -> some View {
+        let moreSelected = shownPlace == .machines || shownPlace == .health || shownPlace == .starred
+            || shownPlace == .recordings || shownPlace == .terminal || shownPlace == .publishedPages
+            || (!knowledgeInGrid && shownPlace == .knowledge)
+        return Menu {
+            if !knowledgeInGrid, showsEntry("kb") {
+                Button { openKnowledge() } label: { Label(String(localized: "Knowledge"), systemImage: Theme.Icon.knowledge) }
+            }
+            if let onMachines {
+                Button { onMachines() } label: { Label(String(localized: "Resources"), systemImage: Theme.Icon.machines) }
+            }
+            if let openHealth, hasHealth, showsEntry("health") {
+                Button { openHealth() } label: { Label(String(localized: "Health"), systemImage: Theme.Icon.health) }
+            }
+            if let openStarred, StarredStore.shared.count != nil, showsEntry("starred") {
+                Button { openStarred() } label: { Label(String(localized: "Starred"), systemImage: Theme.Icon.starredMessage) }
+            }
+            if let openRecordingsPage, offersPlace("recordings"), showsEntry("recordings") {
+                Button { openRecordingsPage() } label: { Label(MeetingWords.running ?? MeetingWords.place, systemImage: Theme.Icon.meeting) }
+            }
+            if let openPublishedPages, WebPublishingAvailability.shared.isEnabled, showsEntry("published-pages") {
+                Button { openPublishedPages() } label: { Label(String(localized: "Published Pages [Web Publishing]"), systemImage: Theme.Icon.web) }
+            }
+            if let openTerminal, model.supportsHomeTerminal, showsEntry("terminal") {
+                Button { openTerminal() } label: { Label(String(localized: "Terminal"), systemImage: Theme.Icon.terminal) }
+            }
+            if let onOpenExtension, let scope = ExtensionSlots.shared.scope {
+                ForEach(visiblePhoneExtensionPages, id: \.scopedID) { p in
+                    if showsEntry("p:\(p.owner)/\(p.id)") {
+                        Button { onOpenExtension(ExtensionNavRoute(p, scope: scope)) } label: {
+                            Label(p.title, systemImage: ExtensionSlots.icon(p.icon))
+                        }
+                    }
+                }
+            }
+            #if canImport(PersonaNavigationSchedules)
+            Divider()
+            editPagesButton
+            #endif
+        } label: {
+            VStack(spacing: Theme.Space.xxs) {
+                ThemedIcon(Theme.Icon.more)
+                    .font(Theme.Font.body)
+                    .foregroundStyle(moreSelected ? Color.primary : Color.secondary)
+                    .scaledFrame(width: Theme.Size.iconXS, height: Theme.Size.iconXS)
+                    .padding(.top, Theme.Space.xxs)
+                Text(String(localized: "More"))
+                    .font(moreSelected ? Theme.Font.labelMedium : Theme.Font.label)
+                    .foregroundStyle(moreSelected ? Color.primary : Color.primary.opacity(0.75))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, Theme.Space.xs)
+            .scaledFrame(minHeight: Theme.Sidebar.row)
+            .background {
+                if moreSelected {
+                    RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                        .fill(Theme.Fill.chip)
+                }
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(String(localized: "More"))
+        .accessibilityIdentifier("sidebar-more-pages")
+    }
+
+    /// Web-aligned `Persona Chats ⌄` section header for regular-width expanded Duo / iPad sidebars:
+    /// bold title + inline fold chevron, trailing direction summary count, and `+`.
+    private var duoRegularPersonaChatsHeading: some View {
+        let visibleDirections = model.directionTree?.leaders ?? []
+        let summary = DirectionTreeRegularPresentation.aggregateSummary(for: visibleDirections)
+        return HStack(spacing: Theme.Space.s) {
+            Button {
+                withAnimation(Theme.Motion.state) { chatsFolded.toggle() }
+            } label: {
+                HStack(spacing: Theme.Space.xs) {
+                    Text(String(localized: "Persona Chats [Sidebar Layout]"))
+                        .font(Theme.Font.heading)
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                    DisclosureChevron(open: !chatsFolded)
+                        .font(Theme.Font.labelStrong)
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(String(localized: "Persona Chats [Sidebar Layout]"))
+            .accessibilityValue(chatsFolded ? String(localized: "Collapsed") : String(localized: "Expanded"))
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("sidebar-fold-chats")
+
+            Spacer(minLength: Theme.Space.xs)
+
+            if let summary {
+                Text(summary)
+                    .font(Theme.Font.label)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+
+            Button {
+                Haptics.tap()
+                newConversation()
+            } label: {
+                ThemedIcon(Theme.Icon.add)
+                    .font(Theme.Font.secondaryMedium)
+                    .foregroundStyle(.secondary)
+                    .scaledFrame(width: Theme.Size.wellXS, height: Theme.Size.wellXS)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(String(localized: "New Chat [Quick Actions ea4b29]"))
+            .accessibilityIdentifier("sidebar-chats-add")
+        }
+        .padding(.leading, Theme.Space.s)
+        .padding(.trailing, Theme.Space.xs)
+        .padding(.top, Theme.Space.s)
+        .padding(.bottom, Theme.Space.xxs)
     }
 
     /// What a folded Pages heading still says: Inbox's and To-dos' counts (the web's tally).
@@ -1103,7 +1467,7 @@ struct AssistantSidebar: View {
 
 #if os(iOS)
 /// The box of a Sidebar layout section heading's name (#6332, #10551): Pages, Persona Chats and Agents all take it, so the
-/// three are as tall and as far apart whatever a heading carries beside its name (Agents' ⋯, Personal Agents and +, in
+/// three are as tall and as far apart whatever a heading carries beside its name (Agents' ⋯, Bots and +, in
 /// a box of their own that never sets the row's height). A sidebar row's height and padding, and `above` over it.
 struct SidebarHeadingBox: ViewModifier {
     /// The room over each heading, inside its row.
@@ -1149,6 +1513,12 @@ enum AssistantSidebarPart {
     var searchScope = AssistantFullSearch.Scope.chats
     /// The Agent picked in it: its chat opens once the search has gone.
     var pickedAgent: SessionKey?
+    /// A place/page picked from Quick Switcher (`AssistantFullSearch`), routed once the cover dismisses.
+    var pickedPlace: ShellPage?
+    /// Settings picked from Quick Switcher (`AssistantFullSearch`), opened once the cover dismisses.
+    var pickedSettings = false
+    /// Whether the inline folded More pages section is expanded in the sidebar.
+    var morePagesOpen = false
     /// Where the Sidebar layout's list rows start in its column (the list's own margin and the rows' inset), measured on
     /// the Pages heading: its head and the main conversation start there too, so the marks of the head, the main row and
     /// the places stand on one line (#4206). nil until the list is laid out. Written only through `placeRows(at:)`.
@@ -1156,21 +1526,27 @@ enum AssistantSidebarPart {
     /// Lazy: made by the first row-layout measurement, not when the view creates its `@State` model (P3).
     @ObservationIgnored private lazy var rowsLeadingEchoes = LayoutEchoGuard()
 
+    /// Upper bound for a `.plain` `List` row's leading inset inside `UnifiedSidebar.columnSpace`.
+    /// SwiftUI `List` cells can fall back to window-global coordinates during page switches or column transitions
+    /// (reporting 60–80+ pt past a landscape safe area or side rail); rejecting spikes before `LayoutEchoGuard`
+    /// prevents both an erroneous rightward header jump and echo-locking out the real inset.
+    nonisolated static let maxRowsLeading: CGFloat = Theme.Space.xxl
+
     /// A new measure of where the rows start. It is read back by the head and the main row, so a measure that only swings
     /// back to the one before (the list moved by the write it caused) is not written again: the iPhone Duo grown from split
     /// screen to full screen while an Agent's reply streamed swung the column between two widths 9 pt apart for ever,
     /// inside one layout pass, until the watchdog ended the app (#12318).
     func placeRows(at x: CGFloat) {
-        guard x >= 0, rowsLeadingEchoes.accepts(x, now: ProcessInfo.processInfo.systemUptime) else { return }
+        guard x.isFinite, x >= 0, x <= Self.maxRowsLeading,
+              rowsLeadingEchoes.accepts(x, now: ProcessInfo.processInfo.systemUptime) else { return }
         rowsLeading = x
     }
     #endif
     var ending: Session?
     var renaming: Session?
-    /// The chat whose direction / conversion confirmation is open (#6214, #31269): the menu asks before the hub call.
-    var roleConfirm: ConversationRoleConfirm?
-    /// The chat whose unified 3-state Direction membership sheet is open in orthogonal pins mode (#32533).
-    var directionMembership: Session?
+    var creatingGroupFor: Session?
+    /// Conversation tag groups collapsed by the user in the sidebar (shared across iOS and visionOS).
+    var foldedTagGroups: Set<ExactText> = []
     var showArchived = false
     /// The conversation picked in Archived, Auto conversations or Search: opened when its sheet has gone.
     var picked: SessionKey?
@@ -1222,165 +1598,90 @@ private struct AskChatSearch: ViewModifier {
     }
 }
 
-/// Pending direction-role or direction-to-pin confirmation (#6214, #31269).
-/// Plain Pin / Unpin act immediately and never use this dialog.
-enum ConversationRoleConfirm: Identifiable {
-    case makeDirection(Session, wasPinned: Bool)
-    case endDirection(Session)
-    case endDirectionAndPin(Session)
-
-    var id: String {
-        switch self {
-        case .makeDirection(let s, _): "make:" + s.sessionID
-        case .endDirection(let s): "end:" + s.sessionID
-        case .endDirectionAndPin(let s): "end-and-pin:" + s.sessionID
-        }
-    }
-
-    var session: Session {
-        switch self {
-        case .makeDirection(let s, _), .endDirection(let s), .endDirectionAndPin(let s): s
-        }
-    }
-}
-
-/// Decoupled pin and direction context-menu items shared by `AssistantSidebar` and `AutoConversationsView` (#31269, #32533).
+/// Instant Pin / Unpin context-menu items shared by `AssistantSidebar` and `AutoConversationsView` (#44826).
 /// Callers guard against main chat, background supervisor, and outside directions.
+/// On legacy hubs without conversation pins support, falls back to instant pin/unpin via legacy direction lead
+/// endpoints so older hubs remain usable without extra role-management dialogs.
 struct ConversationRoleMenuItems: View {
     @Environment(AppModel.self) private var model
     let session: Session
-    @Binding var confirm: ConversationRoleConfirm?
-    @Binding var directionSheet: Session?
+
+    /// Pure decision rule for whether a conversation row offers `Pin` or `Unpin` and which hub endpoint runs.
+    nonisolated enum Action: Equatable, Sendable {
+        case pin
+        case unpin
+        case legacyPin
+        case legacyUnpin
+
+        var isUnpin: Bool { self == .unpin || self == .legacyUnpin }
+    }
+
+    nonisolated static func action(
+        isPinned: Bool,
+        isDirection: Bool,
+        pinsSupported: Bool,
+        orthogonal: Bool
+    ) -> Action {
+        if pinsSupported {
+            if isPinned { return .unpin }
+            if !orthogonal && isDirection { return .legacyUnpin }
+            return .pin
+        }
+        return isDirection ? .legacyUnpin : .legacyPin
+    }
 
     var body: some View {
         let isDirection = model.assistantLeaders.contains(session.sessionID)
         let isPinned = model.conversationPinsSupported && model.isConversationPinned(session.sessionID)
         let pending = model.isConversationPinPending(session.sessionID)
-        if isDirection {
-            if !model.conversationPinsOrthogonal {
-                if model.conversationPinsSupported {
-                    Button {
-                        confirm = .endDirectionAndPin(session)
-                    } label: {
-                        Label("Convert to Pinned… [Conversation Pins]", systemImage: Theme.Icon.pin)
-                    }
-                    .disabled(pending)
-                }
-                Button {
-                    confirm = .endDirection(session)
-                } label: {
-                    Label("End Direction… [Conversation Pins]", systemImage: Theme.Icon.unpin)
-                }
-                .disabled(pending)
-            }
-        }
-        if model.conversationPinsOrthogonal || !isDirection {
-            if isPinned {
-                Button {
-                    Task { await model.unpinConversation(session.sessionID) }
-                } label: {
-                    Label("Unpin [Conversation Pins]", systemImage: Theme.Icon.unpin)
-                }
-                .disabled(pending)
-                .accessibilityIdentifier("conversation-menu-unpin")
-            } else if model.conversationPinsSupported {
-                Button {
-                    Task { await model.pinConversation(session.sessionID, machineID: session.machineID) }
-                } label: {
-                    Label("Pin [Conversation Pins]", systemImage: Theme.Icon.pin)
-                }
-                .disabled(pending)
-                .accessibilityIdentifier("conversation-menu-pin")
-            }
-            if model.conversationPinsOrthogonal {
-                Divider()
-            }
+        let action = Self.action(
+            isPinned: isPinned,
+            isDirection: isDirection,
+            pinsSupported: model.conversationPinsSupported,
+            orthogonal: model.conversationPinsOrthogonal
+        )
+        if isPinned {
             Button {
-                if model.conversationPinsOrthogonal {
-                    directionSheet = session
-                } else {
-                    confirm = .makeDirection(session, wasPinned: isPinned)
-                }
+                Task { await model.unpinConversation(session.sessionID) }
             } label: {
-                if model.conversationPinsOrthogonal {
-                    Label("Direction… [Direction Membership]", systemImage: Theme.Icon.directions)
-                } else {
-                    Label("Set as Direction… [Conversation Pins]", systemImage: Theme.Icon.directions)
-                }
+                Label("Unpin [Conversation Pins]", systemImage: Theme.Icon.unpin)
             }
             .disabled(pending)
-            .accessibilityIdentifier(model.conversationPinsOrthogonal ? "conversation-menu-direction" : "conversation-menu-make-direction")
-        }
-    }
-}
-
-private struct ConversationRoleConfirmationModifier: ViewModifier {
-    @Environment(AppModel.self) private var model
-    @Binding var confirm: ConversationRoleConfirm?
-
-    func body(content: Content) -> some View {
-        content.accessibleConfirmationDialog(
-            confirm.map(dialogTitle) ?? "",
-            isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } }),
-            titleVisibility: .visible, hasCancel: true, presenting: confirm
-        ) { action in
-            switch action {
-            case .makeDirection(let session, _):
-                Button(String(localized: "Set as Direction [Conversation Pins]")) {
-                    Task { await model.setDirectionLead(session.sessionID, true) }
-                }
-            case .endDirection(let session):
-                Button(String(localized: "End Direction [Conversation Pins]")) {
-                    Task { await model.setDirectionLead(session.sessionID, false) }
-                }
-            case .endDirectionAndPin(let session):
-                Button(String(localized: "Move to Pinned [Conversation Pins]")) {
-                    Task { await model.endDirectionAndPin(session.sessionID, machineID: session.machineID) }
-                }
+            .accessibilityIdentifier("conversation-menu-unpin")
+        } else if action == .legacyUnpin {
+            Button {
+                Task { await model.setDirectionLead(session.sessionID, false) }
+            } label: {
+                Label("Unpin [Conversation Pins]", systemImage: Theme.Icon.unpin)
             }
-            Button("Cancel", role: .cancel) {}
-        } message: { action in
-            Text(dialogMessage(for: action))
+            .disabled(pending)
+            .accessibilityIdentifier("conversation-menu-unpin")
+        } else if action == .pin {
+            Button {
+                Task { await model.pinConversation(session.sessionID, machineID: session.machineID) }
+            } label: {
+                Label("Pin [Conversation Pins]", systemImage: Theme.Icon.pin)
+            }
+            .disabled(pending)
+            .accessibilityIdentifier("conversation-menu-pin")
+        } else {
+            Button {
+                Task { await model.setDirectionLead(session.sessionID, true) }
+            } label: {
+                Label("Pin [Conversation Pins]", systemImage: Theme.Icon.pin)
+            }
+            .disabled(pending)
+            .accessibilityIdentifier("conversation-menu-pin")
         }
-    }
-
-    private func dialogTitle(_ action: ConversationRoleConfirm) -> String {
-        switch action {
-        case .makeDirection:
-            String(localized: "Set as Direction? [Conversation Pins]")
-        case .endDirection:
-            String(localized: "End Direction? [Conversation Pins]")
-        case .endDirectionAndPin:
-            String(localized: "Move to Pinned? [Conversation Pins]")
-        }
-    }
-
-    private func dialogMessage(for action: ConversationRoleConfirm) -> String {
-        let session = action.session
-        let title = session.title.isEmpty || session.title == "Claude Code"
-            ? String(localized: "New Chat [Quick Actions ea4b29]") : session.title
-        switch action {
-        case .makeDirection(_, wasPinned: false):
-            return String(localized: "Set as Direction Confirmation Message [Conversation Pins]")
-        case .makeDirection(_, wasPinned: true):
-            return String(localized: "Set Pinned as Direction Confirmation Message [Conversation Pins]")
-        case .endDirection:
-            return UnpinWords.message(String(localized: "End Direction Confirmation Message \(title) [Conversation Pins]"), model: model)
-        case .endDirectionAndPin:
-            return UnpinWords.message(String(localized: "Move to Pinned Confirmation Message \(title) [Conversation Pins]"), model: model)
-        }
-    }
-}
-
-extension View {
-    func conversationRoleConfirmation(_ confirm: Binding<ConversationRoleConfirm?>) -> some View {
-        modifier(ConversationRoleConfirmationModifier(confirm: confirm))
     }
 }
 
 /// The sheets and dialogs an `AssistantSidebar`'s rows open, around the sidebar (or the Sidebar layout's column).
 struct AssistantSidebarPresenters: ViewModifier {
     @Environment(AppModel.self) private var model
+    #if os(iOS)
+    @Environment(\.padRouter) private var router
+    #endif
     let ui: AssistantSidebarUI
     let open: (SessionKey) -> Void
 
@@ -1389,10 +1690,7 @@ struct AssistantSidebarPresenters: ViewModifier {
         .confirmClose(Bindable(ui).ending)
         .confirmPermanentDelete(ui.deleting)
         .renameSessionAlert(Bindable(ui).renaming)
-        .conversationRoleConfirmation(Bindable(ui).roleConfirm)
-        .sheet(item: Bindable(ui).directionMembership) { session in
-            DirectionMembershipSheet(session: session)
-        }
+        .newConversationGroupAlert(Bindable(ui).creatingGroupFor)
         // Tasks over the drawer: a conversation picked in one opens once its sheet is gone, so the sheet's dismissal and
         // the drawer's closing never run together (docs/design/sidebar-navigation.md).
         .sheet(item: Bindable(ui).autoList, onDismiss: openPicked) { route in
@@ -1415,6 +1713,12 @@ struct AssistantSidebarPresenters: ViewModifier {
             } onOpenAgent: { key in
                 ui.pickedAgent = key
                 ui.fullSearch = false
+            } onOpenPlace: { page in
+                ui.pickedPlace = page
+                ui.fullSearch = false
+            } onOpenSettings: {
+                ui.pickedSettings = true
+                ui.fullSearch = false
             }
         }
         #endif
@@ -1429,6 +1733,20 @@ struct AssistantSidebarPresenters: ViewModifier {
 
     private func openPicked() {
         #if os(iOS)
+        if ui.pickedSettings {
+            ui.pickedSettings = false
+            model.selectedTab = .settings
+            return
+        }
+        if let place = ui.pickedPlace {
+            ui.pickedPlace = nil
+            if let router {
+                router.show(place)
+            } else if place == .inbox {
+                model.selectedTab = .mail
+            }
+            return
+        }
         if let agent = ui.pickedAgent {
             ui.pickedAgent = nil
             model.open(agent) // the Agents' chat, beside the sidebar as a notification's would (#4206)
@@ -1479,13 +1797,22 @@ extension AssistantSidebar {
                 }
                 Spacer(minLength: Theme.Space.s)
                 if part == .header {
-                    // The Sidebar layout searches from its foot, over the whole window, Persona's chats and the Agents
-                    // (#4206, the owner): no field here. Beside a page, the button that folds the column.
                     if let foldColumn {
-                        AssistantTopBar.circle(Theme.Icon.sidebar, label: String(localized: "Hide Sidebar"), id: "sidebar-fold-column") {
+                        // Clean borderless icon button (no circular glass/fill frame) with a comfortable 44 pt tap target.
+                        Button {
                             Haptics.tap()
                             foldColumn()
+                        } label: {
+                            ThemedIcon(Theme.Icon.sidebar)
+                                .font(Theme.Font.heading)
+                                .foregroundStyle(Color.primary)
+                                .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                                .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
+                                .contentShape(.rect)
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(String(localized: "Hide Sidebar"))
+                        .accessibilityIdentifier("sidebar-fold-column")
                     }
                 } else if besideBar {
                     // The same button as the top bar's beside it (2026-11-04: on iPhone Duo open, this one stood lower
@@ -1513,7 +1840,7 @@ extension AssistantSidebar {
 
     /// How far the head's face starts past the rows' start: its centre on the places' symbols, which are centred in their
     /// column after the row's padding (#4206).
-    private static var headShift: CGFloat { Theme.Space.m + Theme.Sidebar.glyphColumn / 2 - Theme.Size.avatar / 2 }
+    nonisolated static var headShift: CGFloat { Theme.Space.m + Theme.Sidebar.glyphColumn / 2 - Theme.Size.avatar / 2 }
     /// Between the head's face and its name: the name starts where the places' titles do.
     private static var headFaceGap: CGFloat {
         Theme.Space.m + Theme.Sidebar.glyphColumn + Theme.Sidebar.gap - headShift - Theme.Size.avatar
@@ -1667,7 +1994,7 @@ extension AssistantSidebar {
     #if os(iOS) && canImport(PersonaNavigationSchedules)
     @ViewBuilder private func shellSyncedPages(openInbox: @escaping () -> Void, onMachines: @escaping () -> Void) -> some View {
         let extensionPlaces = onOpenExtension == nil ? [] : ExtensionSlots.shared.pages
-        let extensionByID = Dictionary(uniqueKeysWithValues: extensionPlaces.map { (SidebarNavigationCatalog.extensionID(for: $0), $0) })
+        let extensionByID = Dictionary(extensionPlaces.map { (SidebarNavigationCatalog.extensionID(for: $0), $0) }, uniquingKeysWith: { first, _ in first })
         let available = SidebarNavigationCatalog.availablePages(
             hasMessages: openMessages != nil,
             hasStarred: openStarred != nil && StarredStore.shared.count != nil,
@@ -1678,17 +2005,52 @@ extension AssistantSidebar {
             extensionPages: extensionPlaces
         )
         let nav = SidebarNavigationController.shared
+        let enabled = nav.effectiveSidebarEnabled(features: model.hubFeatures)
         let visible = SidebarNavigationCatalog.visiblePages(
             available,
             using: nav.confirmedArrangement,
             sidebarOmitted: nav.snapshot.sidebarOmitted,
+            sidebarEnabled: enabled,
             hiddenFallback: model.hiddenNavigationPages,
             isLoaded: nav.isLoaded
         )
+        let visibleIDs = Set(visible.map(\.id))
+        let hidden = available.filter { !visibleIDs.contains($0.id) }
         ForEach(visible) { page in
             shellSyncedPageRow(page.id, openInbox: openInbox, onMachines: onMachines, extensionByID: extensionByID)
                 // the arrangement's editor from the page itself, as a long press offers a list's options (#24252)
                 .contextMenu { editPagesButton }
+        }
+        if let openSettings, showsEntry("settings") {
+            action(String(localized: "Settings"), Theme.Icon.settings, id: "sidebar-settings-page", run: openSettings)
+                .contextMenu { editPagesButton }
+        }
+        if isDuoRegularSidebar, !hidden.isEmpty {
+            Button {
+                withAnimation(Theme.Motion.layout) { ui.morePagesOpen.toggle() }
+            } label: {
+                HStack(spacing: Theme.Sidebar.gap) {
+                    ThemedIcon(ui.morePagesOpen ? Theme.Icon.collapse : Theme.Icon.more)
+                        .font(Theme.Font.secondary)
+                        .foregroundStyle(.secondary)
+                        .scaledFrame(width: Theme.Sidebar.glyphColumn)
+                    Text(String(localized: "More")).font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Text("\(hidden.count)").font(Theme.Font.caption).monospacedDigit().foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, Theme.Space.m)
+                .padding(.vertical, Theme.Sidebar.rowPadding)
+                .scaledFrame(minHeight: Theme.Sidebar.row)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("sidebar-more-pages")
+            if ui.morePagesOpen {
+                ForEach(hidden) { page in
+                    shellSyncedPageRow(page.id, openInbox: openInbox, onMachines: onMachines, extensionByID: extensionByID)
+                        .contextMenu { editPagesButton }
+                }
+            }
         }
     }
 
@@ -1712,10 +2074,11 @@ extension AssistantSidebar {
         switch id {
         case SidebarNavigationCatalog.inbox:
             action(String(localized: "Inbox"), Theme.Icon.inbox, id: "sidebar-inbox", count: InboxStore.shared.unreadCount,
-                   badgeLook: .needs, place: .inbox, run: openInbox)
+                   badgeLook: .needs, place: .inbox, iconTint: Theme.Hue.blue, run: openInbox)
         case SidebarNavigationCatalog.messages:
             if let openMessages {
-                action(String(localized: "Messages [Quote Views 4da199]"), Theme.Icon.messages, id: "sidebar-messages", place: .messages, run: openMessages)
+                action(String(localized: "Messages [Quote Views 4da199]"), Theme.Icon.messages, id: "sidebar-messages",
+                       place: .messages, iconTint: Theme.Hue.green, run: openMessages)
             }
         case SidebarNavigationCatalog.starred:
             starredRow
@@ -1724,24 +2087,24 @@ extension AssistantSidebar {
         // To-dos split (#24893): each side of the To-dos place, lit while it is the one shown
         case SidebarNavigationCatalog.personalTodos:
             action(String(localized: "Personal To-dos [Tasks Kernel]"), Theme.Icon.todo, id: "sidebar-personal-todos",
-                   place: TodosSurfaceRequest.shared.surface == .personal ? .todos : nil) {
+                   place: TodosSurfaceRequest.shared.surface == .personal ? .todos : nil, iconTint: Theme.Hue.amber) {
                 SidebarNavigationCatalog.openTodosSide(id) { (openTodos ?? openInbox)() }
             }
         case SidebarNavigationCatalog.tasks:
             action(String(localized: "Tasks [Tasks Kernel]"), Theme.Icon.goal, id: "sidebar-tasks", count: model.todoNavigationCount,
-                   badgeLook: .needs, place: TodosSurfaceRequest.shared.surface == .core ? .todos : nil) {
+                   badgeLook: .needs, place: TodosSurfaceRequest.shared.surface == .core ? .todos : nil, iconTint: Theme.Hue.purple) {
                 SidebarNavigationCatalog.openTodosSide(id) { (openTodos ?? openInbox)() }
             }
         case SidebarNavigationCatalog.routines:
-            action(String(localized: "Scheduled Tasks"), Theme.Icon.schedule, place: .routines, run: openRoutines)
+            action(String(localized: "Scheduled Tasks"), Theme.Icon.schedule, place: .routines, iconTint: Theme.Hue.orange, run: openRoutines)
         case SidebarNavigationCatalog.knowledge:
-            action(String(localized: "Knowledge"), Theme.Icon.knowledge, place: .knowledge, run: openKnowledge)
+            action(String(localized: "Knowledge"), Theme.Icon.knowledge, place: .knowledge, iconTint: Theme.Hue.teal, run: openKnowledge)
         case SidebarNavigationCatalog.health:
             if let openHealth, hasHealth {
-                action(String(localized: "Health"), Theme.Icon.health, id: "sidebar-health", place: .health, run: openHealth)
+                action(String(localized: "Health"), Theme.Icon.health, id: "sidebar-health", place: .health, iconTint: Theme.Hue.pink, run: openHealth)
             }
         case SidebarNavigationCatalog.machines:
-            action(String(localized: "Resources"), Theme.Icon.machines, id: "sidebar-machines", place: .machines, run: onMachines)
+            action(String(localized: "Resources"), Theme.Icon.machines, id: "sidebar-machines", place: .machines, iconTint: Theme.Hue.indigo, run: onMachines)
         default:
             if let onOpenExtension, let place = extensionByID[id], let route = ExtensionSlots.shared.route(for: place) {
                 extensionRow(place, route: route) { onOpenExtension(route) }
@@ -1750,10 +2113,24 @@ extension AssistantSidebar {
     }
     #endif
 
+    /// Whether this hub offers a fixed place at all (`SidebarPlaceAvailability`); `showsEntry` is the user's own choice.
+    private func offersPlace(_ key: String) -> Bool {
+        #if os(iOS) && canImport(PersonaNavigationSchedules)
+        SidebarPlaceAvailability.current.offers(key)
+        #else
+        true
+        #endif
+    }
+
     /// Fixed rows and the compact drawer live outside the editable page catalog.
     private func showsEntry(_ key: String) -> Bool {
         #if os(iOS) && canImport(PersonaNavigationSchedules)
-        SidebarNavigationCatalog.showsEntry(key, omitting: SidebarNavigationController.shared.snapshot.sidebarOmitted)
+        let nav = SidebarNavigationController.shared
+        return SidebarNavigationCatalog.showsEntry(
+            key,
+            omitting: nav.snapshot.sidebarOmitted,
+            enabling: nav.effectiveSidebarEnabled(features: model.hubFeatures)
+        )
         #else
         true
         #endif
@@ -1800,10 +2177,11 @@ extension AssistantSidebar {
 
     /// First among the places: Meetings (#8731; Recordings before), a place like the rows under it, so a tap opens the page
     /// and its Start Meeting starts one (#5517: as Record, the tap recorded at once). While something records, the row says
-    /// what (`MeetingWords.running`) and opens it.
+    /// what (`MeetingWords.running`) and opens it. Not there while the hub grants no recording, there are no
+    /// meetings to read (`RecordingModule.showsLibrary`) and nothing records (`SidebarPlaceAvailability`).
     @ViewBuilder private var meetingRow: some View {
         #if os(iOS)
-        if let openRecordingsPage, showsEntry("recordings") {
+        if let openRecordingsPage, offersPlace("recordings"), showsEntry("recordings") {
             action(MeetingWords.running ?? MeetingWords.place,
                    Theme.Icon.meeting, id: "sidebar-meeting-recording", place: .recordings, run: openRecordingsPage)
         }
@@ -1812,9 +2190,16 @@ extension AssistantSidebar {
 
     /// The extensions' pages on the main navigation (nav_page, docs/extensions/extensions.md「UI slots」): one row each, its icon,
     /// title and badge, in the hub's order. Nothing with a hub without slots.
+    private var visiblePhoneExtensionPages: [ExtensionUIPlace] {
+        let suppressHealthHome = openHealth != nil && hasHealth
+        return ExtensionSlots.shared.pages.filter { place in
+            !(suppressHealthHome && HealthPlaceRouteResolver.isHealthExtensionHomeSlot(place))
+        }
+    }
+
     @ViewBuilder private var extensionRows: some View {
         if let onOpenExtension, let scope = ExtensionSlots.shared.scope {
-            ForEach(ExtensionSlots.shared.pages, id: \.scopedID) { p in
+            ForEach(visiblePhoneExtensionPages, id: \.scopedID) { p in
                 if showsEntry("p:\(p.owner)/\(p.id)") {
                     let route = ExtensionNavRoute(p, scope: scope)
                     extensionRow(p, route: route) { onOpenExtension(route) }
@@ -1978,7 +2363,12 @@ extension AssistantSidebar {
             requests: key.map { model.interactions(for: $0) } ?? [], pending: main?.pendingInteractions ?? 0)
         return AssistantSidebarDirection(direction: shown, id: node.id, name: name, isShell: isShell,
                                          openAgent: openDirectionAgent, selected: selected, selectedFill: Self.selectedFill,
-                                         home: .main, openChat: open, fixedHeader: part == .main) { shades in
+                                         home: .main, openChat: open, fixedHeader: part == .main,
+                                         regularTreeStyle: isDuoRegularSidebar,
+                                         activeTodoID: isDuoRegularSidebar ? shownTodoID : nil,
+                                         activeAgentKey: isDuoRegularSidebar ? shownAgentKey : nil,
+                                         openTodo: isDuoRegularSidebar ? openDirectionTodo : nil,
+                                         openTaskAgent: isDuoRegularSidebar ? openDirectionTaskAgent : nil) { shades in
             mainButton(main, key: key, selected: selected, drawsShade: shades, treeCounts: counts, treeRunning: node.running,
                        pick: pick)
         }
@@ -2077,11 +2467,11 @@ extension AssistantSidebar {
             }
         } else {
             action(String(localized: "To-dos"), Theme.Icon.todo, id: "sidebar-todos", count: model.todoNavigationCount,
-                   badgeLook: .needs, place: .todos, run: run)
+                   badgeLook: .needs, place: .todos, iconTint: Theme.Hue.amber, run: run)
         }
         #else
         action(String(localized: "To-dos"), Theme.Icon.todo, id: "sidebar-todos", count: model.todoNavigationCount,
-               badgeLook: .needs, place: .todos, run: run)
+               badgeLook: .needs, place: .todos, iconTint: Theme.Hue.amber, run: run)
         #endif
     }
 
@@ -2143,15 +2533,17 @@ extension AssistantSidebar {
     /// A place to go; `place`: what it shows beside the Sidebar layout's sidebar, its row shaded while it does.
     @ViewBuilder private func action(_ title: String, _ symbol: String, id: String? = nil, count: Int? = nil,
                                      badgeLook: CountBadge.Look = .neutral, place: ShellPage? = nil,
+                                     iconTint: Color = .primary,
                                      run: @escaping () -> Void) -> some View {
         let selected = place != nil && place == shownPlace
-        actionWithBadge(title, symbol, id: id, selected: selected, run: run) {
+        actionWithBadge(title, symbol, id: id, selected: selected, iconTint: iconTint, run: run) {
             if let count, count > 0 { CountBadge(count: count, look: badgeLook) }
         }
     }
 
     @ViewBuilder private func actionWithBadge<Badge: View>(_ title: String, _ symbol: String, id: String? = nil,
-                                                           selected: Bool = false, run: @escaping () -> Void,
+                                                           selected: Bool = false, iconTint: Color = .primary,
+                                                           run: @escaping () -> Void,
                                                            @ViewBuilder badge: () -> Badge) -> some View {
         if AppStyle.current.usesBeautifulUI {
             // SidebarNav's primary items.
@@ -2160,25 +2552,27 @@ extension AssistantSidebar {
             }
             .accessibilityIdentifier(id ?? "sidebar-" + title)
         } else {
-            plainActionWithBadge(title, symbol, id: id, selected: selected, run: run, badge: badge)
+            plainActionWithBadge(title, symbol, id: id, selected: selected, iconTint: iconTint, run: run, badge: badge)
         }
     }
 
     private func plainAction(_ title: String, _ symbol: String, id: String? = nil, count: Int? = nil,
-                             badgeLook: CountBadge.Look, selected: Bool = false,
+                             badgeLook: CountBadge.Look, selected: Bool = false, iconTint: Color = .primary,
                              run: @escaping () -> Void) -> some View {
-        plainActionWithBadge(title, symbol, id: id, selected: selected, run: run) {
+        plainActionWithBadge(title, symbol, id: id, selected: selected, iconTint: iconTint, run: run) {
             if let count, count > 0 { CountBadge(count: count, look: badgeLook) }
         }
     }
 
     private func plainActionWithBadge<Badge: View>(_ title: String, _ symbol: String, id: String? = nil,
-                                                   selected: Bool = false, run: @escaping () -> Void,
+                                                   selected: Bool = false, iconTint: Color = .primary,
+                                                   run: @escaping () -> Void,
                                                    @ViewBuilder badge: () -> Badge) -> some View {
         Button(action: run) {
             HStack(spacing: Theme.Sidebar.gap) {
                 // One box for every symbol: a wide one (Knowledge's books) scales down into it instead of pushing its words.
-                Image(systemName: symbol).resizable().scaledToFit().fontWeight(isShell ? .medium : .regular).foregroundStyle(Color.primary)
+                Image(systemName: symbol).resizable().scaledToFit().fontWeight(isShell ? .medium : .regular)
+                    .foregroundStyle(isDuoRegularSidebar ? (selected ? Theme.accent : iconTint) : Color.primary)
                     .scaledFrame(width: Theme.Sidebar.glyph, height: Theme.Sidebar.glyph)
                     .scaledFrame(width: Theme.Sidebar.glyphColumn)
                 Text(title).font(Theme.Font.body).foregroundStyle(Color.primary).lineLimit(1)
@@ -2206,41 +2600,83 @@ extension AssistantSidebar {
         // whoever opened them (#4873, #5195), under Waiting for You (#28606); everything else is one tap away in All Chats
         // (#4331). One function lists them, which Forward To lists Persona's chats by too (#28723).
         let tree = model.sidebarConversationTree
-        let chats = AssistantSidebarGroups.chats(all, model: model, tasks: taskChats.known(on: model.api),
-                                                 open: attentionOpen)
+        let filed = shownFilings
+        let chats = AssistantSidebarGroups.chats(all, model: model, tasks: taskChats.known(on: model.api), open: attentionOpen,
+                                                 filedChats: filed.chats, keeps: filed.moving.union(current.map { [$0] } ?? []),
+                                                 includeGroups: true)
         let directions = chats.directions
         if !directions.isEmpty {
             let directionIDs = directions.map(\.id)
             let canReorderDirections = directions.count > 1
-            heading(String(localized: "Directions [Conversation Pins]")) { EmptyView() }
+            if isDuoRegularSidebar {
+                Button {
+                    withAnimation(Theme.Motion.state) { directionsFolded.toggle() }
+                } label: {
+                    HStack(spacing: Theme.Space.xs) {
+                        Text(String(localized: "Pinned [Conversation Pins]"))
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(Color.primary.opacity(0.72))
+                        DisclosureChevron(open: !directionsFolded)
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.leading, Theme.Space.s)
+                    .padding(.top, Theme.Space.s)
+                    .padding(.bottom, Theme.Space.xs)
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("sidebar-directions-fold")
+            } else {
+                heading(String(localized: "Directions [Conversation Pins]")) { EmptyView() }
+            }
             // Each tappable direction folds open to its to-dos (#4352). A targetless outside direction is deliberately
             // plain content: no button, disclosure, conversation menu or swipe (#8236). The secretary group has no row.
-            ForEach(directions) { entry in
-                let selected = entry.session.map { $0.key == current }
-                    ?? entry.target.map { model.inHub($0) == current } ?? false
-                let name = model.directionNames[entry.id] ?? entry.session?.title ?? entry.outside?.name ?? ""
-                AssistantSidebarDirection(
-                    direction: entry.canDisclose ? model.directionTree?.leader(entry.id) : nil,
-                    id: entry.id, name: name, isShell: isShell, openAgent: openDirectionAgent,
-                    selected: selected, selectedFill: Self.selectedFill, lead: entry.session?.key,
-                    canMove: canReorderDirections) { shades in
-                    if let session = entry.session {
-                        row(session, named: model.directionNames[entry.id], drawsShade: shades,
-                            leaderOrder: canReorderDirections ? directionIDs : nil)
-                    } else {
-                        outsideRow(entry, named: name, selected: selected, drawsShade: shades)
+            if !isDuoRegularSidebar || !directionsFolded {
+                ForEach(directions) { entry in
+                    let selected: Bool = {
+                        if isDuoRegularSidebar {
+                            if shownDirectionID == entry.id { return true }
+                            guard shownPlace == nil, shownTodoID == nil, shownAgentKey == nil, shownDirectionID == nil else { return false }
+                        }
+                        return entry.session.map { $0.key == current }
+                            ?? entry.target.map { model.inHub($0) == current } ?? false
+                    }()
+                    let name = model.directionNames[entry.id] ?? entry.session?.title ?? entry.outside?.name ?? ""
+                    AssistantSidebarDirection(
+                        direction: entry.canDisclose ? model.directionTree?.leader(entry.id) : nil,
+                        id: entry.id, name: name, isShell: isShell, openAgent: openDirectionAgent,
+                        selected: selected, selectedFill: Self.selectedFill, lead: entry.session?.key,
+                        canMove: canReorderDirections,
+                        regularTreeStyle: isDuoRegularSidebar,
+                        activeTodoID: isDuoRegularSidebar ? shownTodoID : nil,
+                        activeAgentKey: isDuoRegularSidebar ? shownAgentKey : nil,
+                        openTodo: isDuoRegularSidebar ? openDirectionTodo : nil,
+                        openTaskAgent: isDuoRegularSidebar ? openDirectionTaskAgent : nil) { shades in
+                        if let session = entry.session {
+                            row(session, named: model.directionNames[entry.id], drawsShade: shades,
+                                leaderOrder: canReorderDirections ? directionIDs : nil)
+                        } else {
+                            outsideRow(entry, named: name, selected: selected, drawsShade: shades)
+                        }
                     }
                 }
+                .onMove { model.moveLeader(in: directionIDs, from: $0, to: $1) }
             }
-            .onMove { model.moveLeader(in: directionIDs, from: $0, to: $1) }
         }
         // Pinned conversations sit directly after Main (orthogonal mode) or after Directions (legacy mode), hidden when empty (#31269, #32533).
         pinnedSection(chats.pinned, outside: chats.pinnedOutside, tree: tree).stackSegment()
+        // Colored conversation tag groups (`ConversationGroups`, aligned with Web `SidebarTagGroups.tsx`, #45539).
+        if !chats.groups.isEmpty {
+            tagGroupsSection(chats.groups, tree: tree).stackSegment()
+        }
         let sections = chats.sections
         // A segment of its own (#28975): unoptimized, every slot of the list's chain above holds a copy of what is here,
         // and this section put the sidebar and the shell over their stack ceilings (`MainPagesStackTests`).
         waitingSection(sections, tree: tree).stackSegment()
-        if !sections.recent.isEmpty || sections.foldAt == .recent {
+        let showsRecent = !sections.recent.isEmpty || sections.foldAt == .recent
+        if showsRecent {
             recentHeading(sections.recent, fold: sections.foldAt == .recent ? sections.folded : nil, tree: tree)
         }
         // The Tab Bar layout's drawer ends the chats with View All Chats, as the web's sidebar does (#25970), and the
@@ -2249,16 +2685,90 @@ extension AssistantSidebar {
         if tabDrawer {
             viewAllChatsRow
         } else {
+            if isShell, showsRecent {
+                VStack { Divider() }.padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s)
+            }
             allChatsRow
             archivedRow(archived)
+        }
+    }
+
+    /// Renders colored collapsible conversation tag groups (`ConversationGroups`, aligned with Web `SidebarTagGroups.tsx`).
+    @ViewBuilder private func tagGroupsSection(_ groups: [ConversationGroups.Section], tree: DirectionTree?) -> some View {
+        ForEach(groups) { section in
+            let folded = ui.foldedTagGroups.contains(section.id)
+            let tint = Self.tagGroupColor(section.group.color)
+            Button {
+                withAnimation(Theme.Motion.layout) {
+                    if folded { ui.foldedTagGroups.remove(section.id) } else { ui.foldedTagGroups.insert(section.id) }
+                }
+            } label: {
+                HStack(spacing: Theme.Space.s) {
+                    Circle()
+                        .fill(tint)
+                        .frame(width: Theme.Size.dot, height: Theme.Size.dot)
+                    Text(section.group.tag)
+                        .font(Theme.Font.captionStrong)
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: Theme.Space.xs)
+                    if !section.sessions.isEmpty {
+                        Text("\(section.sessions.count)")
+                            .font(Theme.Font.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    ThemedIcon(folded ? Theme.Icon.disclosure : Theme.Icon.collapse)
+                        .font(Theme.Font.label)
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, Theme.Space.m)
+                .padding(.vertical, Theme.Space.xs)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("sidebar-tag-group-\(section.group.tag)")
+            if !folded {
+                ForEach(section.sessions) { session in
+                    conversationRow(session, tree: tree)
+                }
+            }
+        }
+    }
+
+    private static func tagGroupColor(_ name: String) -> Color {
+        switch name.lowercased() {
+        case "blue": Theme.Hue.blue
+        case "green": Theme.Hue.green
+        case "amber": Theme.Hue.amber
+        case "orange": Theme.Hue.orange
+        case "pink": Theme.Hue.pink
+        case "purple": Theme.Hue.purple
+        case "teal": Theme.Hue.teal
+        default: Theme.Hue.gray
+        }
+    }
+
+    /// Read the live value here so a changed total does not rebuild the conversation list.
+    struct SidebarChatTotal: View {
+        @Environment(AppModel.self) private var model
+
+        var body: some View {
+            if let count = model.sidebarUnarchivedChatCount {
+                Text(count, format: .number)
+                    .font(Theme.Font.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
         }
     }
 
     /// View All Chats under the chats, in the Tab Bar layout's drawer (#25970, the owner: as the web's sidebar ends
     /// its Persona chats, `SidebarFooterLink`): the words and a chevron after them, in the Recent heading's size and
     /// color. It stays while Recent is folded or empty, so every chat is always one tap away (on the heading, as
-    /// #24480 had it, All went with an empty Recent). No count beside it: the web counts the chats it holds, but the hub
-    /// sends no total, and a count is the hub's to give (docs/architecture/server-first-logic.md).
+    /// #24480 had it, All went with an empty Recent). Older hubs omit the total (#26180).
     private var viewAllChatsRow: some View {
         Button { ui.autoList = AutoConversationsRoute(source: nil) } label: {
             HStack(spacing: Theme.Space.xxs) {
@@ -2268,6 +2778,7 @@ extension AssistantSidebar {
                     .lineLimit(1)
                 ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.captionStrong).foregroundStyle(Color.secondary)
                 Spacer(minLength: 0)
+                SidebarChatTotal()
             }
             .padding(.horizontal, Theme.Space.m)
             .padding(.vertical, Theme.Sidebar.rowPadding)
@@ -2290,9 +2801,14 @@ extension AssistantSidebar {
                 }
                 Text("All Chats").font(Theme.Font.body).foregroundStyle(Color.primary).lineLimit(1)
                 Spacer(minLength: Theme.Space.xs)
+                if isDuoRegularSidebar {
+                    SidebarChatTotal()
+                }
                 ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.labelStrong).foregroundStyle(.tertiary)
+                    .sidebarTrailingSlot(isShell)
             }
-            .padding(.horizontal, Theme.Space.m)
+            .padding(.leading, Theme.Space.m)
+            .padding(.trailing, isShell ? 0 : Theme.Space.m)
             .padding(.vertical, Theme.Sidebar.rowPadding)
             .scaledFrame(minHeight: Theme.Sidebar.row)
             .contentShape(.rect)
@@ -2305,14 +2821,25 @@ extension AssistantSidebar {
     @ViewBuilder private func archivedRow(_ n: Int) -> some View {
         if n > 0 {
             Button { ui.showArchived = true } label: {
-                Label("Archived (\(n))", systemImage: Theme.Icon.archive)
-                    .font(Theme.Font.secondary)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .padding(.horizontal, Theme.Space.m)
-                    .padding(.vertical, Theme.Space.m)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(.rect)
+                Group {
+                    if isShell {
+                        HStack {
+                            Text("Archived")
+                            Spacer(minLength: Theme.Space.xs)
+                            Text(n, format: .number).monospacedDigit().sidebarTrailingSlot()
+                        }
+                    } else {
+                        Label("Archived (\(n))", systemImage: Theme.Icon.archive)
+                    }
+                }
+                .font(Theme.Font.secondary)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .padding(.leading, Theme.Space.m)
+                .padding(.trailing, isShell ? 0 : Theme.Space.m)
+                .padding(.vertical, Theme.Space.m)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(.rect)
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("sidebar-archived")
@@ -2406,7 +2933,12 @@ extension AssistantSidebar {
                 AssistantSidebarDirection(
                     direction: entry.canDisclose ? model.directionTree?.leader(entry.id) : nil,
                     id: entry.id, name: name, isShell: isShell, openAgent: openDirectionAgent,
-                    selected: selected, selectedFill: Self.selectedFill, lead: nil, canMove: false) { shades in
+                    selected: selected, selectedFill: Self.selectedFill, lead: nil, canMove: false,
+                    regularTreeStyle: isDuoRegularSidebar,
+                    activeTodoID: isDuoRegularSidebar ? shownTodoID : nil,
+                    activeAgentKey: isDuoRegularSidebar ? shownAgentKey : nil,
+                    openTodo: isDuoRegularSidebar ? openDirectionTodo : nil,
+                    openTaskAgent: isDuoRegularSidebar ? openDirectionTaskAgent : nil) { shades in
                     outsideRow(entry, named: name, selected: selected, drawsShade: shades)
                 }
             }
@@ -2447,6 +2979,7 @@ extension AssistantSidebar {
                 DisclosureChevron(open: open)
                     .font(Theme.Font.captionStrong)
                     .foregroundStyle(Theme.accent)
+                    .sidebarTrailingSlot(isShell && !tabDrawer)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, Theme.Space.m)
@@ -2476,17 +3009,29 @@ extension AssistantSidebar {
         if model.conversationPinsOrthogonal && model.assistantLeaders.contains(session.sessionID) {
             let directionName = model.directionNames[session.sessionID]
             let displayName = directionName.flatMap { $0.isEmpty ? nil : $0 } ?? session.displayTitle
+            let isRowSelected: Bool = {
+                if isDuoRegularSidebar {
+                    if shownDirectionID == session.sessionID { return true }
+                    guard shownPlace == nil, shownTodoID == nil, shownAgentKey == nil, shownDirectionID == nil else { return false }
+                }
+                return session.key == current
+            }()
             AssistantSidebarDirection(
                 direction: model.directionTree?.leader(session.sessionID),
                 id: session.sessionID,
                 name: displayName,
                 isShell: isShell,
                 openAgent: openDirectionAgent,
-                selected: session.key == current,
+                selected: isRowSelected,
                 selectedFill: Self.selectedFill,
                 lead: session.key,
                 canMove: among != nil,
-                home: .pinned
+                home: .pinned,
+                regularTreeStyle: isDuoRegularSidebar,
+                activeTodoID: isDuoRegularSidebar ? shownTodoID : nil,
+                activeAgentKey: isDuoRegularSidebar ? shownAgentKey : nil,
+                openTodo: isDuoRegularSidebar ? openDirectionTodo : nil,
+                openTaskAgent: isDuoRegularSidebar ? openDirectionTaskAgent : nil
             ) { shades in
                 row(session, named: directionName, drawsShade: shades, among: among)
             }
@@ -2495,7 +3040,12 @@ extension AssistantSidebar {
             AssistantSidebarDirection(direction: shown, id: node.id, name: session.displayTitle, isShell: isShell,
                                       openAgent: openDirectionAgent, selected: session.key == current,
                                       selectedFill: Self.selectedFill, canMove: among != nil, home: .conversation,
-                                      openChat: open) { shades in
+                                      openChat: open,
+                                      regularTreeStyle: isDuoRegularSidebar,
+                                      activeTodoID: isDuoRegularSidebar ? shownTodoID : nil,
+                                      activeAgentKey: isDuoRegularSidebar ? shownAgentKey : nil,
+                                      openTodo: isDuoRegularSidebar ? openDirectionTodo : nil,
+                                      openTaskAgent: isDuoRegularSidebar ? openDirectionTaskAgent : nil) { shades in
                 row(session, drawsShade: shades, among: among, conversationNode: node)
             }
         } else {
@@ -2531,11 +3081,14 @@ extension AssistantSidebar {
         let title = isMain ? String(localized: "Main Chat") : named ?? (s.title.isEmpty || s.title == "Claude Code" ? String(localized: "New Chat [Quick Actions ea4b29]") : s.title)
         let preview = s.lastText.map { Fmt.plain($0).replacingOccurrences(of: "\n", with: " ") } ?? ""
         let isDirection = model.assistantLeaders.contains(s.sessionID)
-        let directionMarkVisible = DirectionRowIndicator.isVisible(in: model, isDirection: isDirection && !isMain)
-        let directionRole = DirectionRowIndicator.accessibilityRoleLabel(in: model, isDirection: isDirection && !isMain)
         let direction = isDirection ? model.directionTree?.leader(s.sessionID) : nil
         let conversationCounts = conversationNode.map(SidebarConversationTaskPresentation.countsWithLooseRequests)
-        let counts = conversationCounts.flatMap(SidebarConversationTaskPresentation.attentionLabel) ?? direction?.counts.label
+        let regularDirectionCounts = (isDuoRegularSidebar && isDirection && !isMain)
+            ? direction.flatMap { DirectionTreeRegularPresentation.countsSummary($0.counts) }
+            : nil
+        let counts = conversationCounts.flatMap(SidebarConversationTaskPresentation.attentionLabel)
+            ?? regularDirectionCounts
+            ?? direction?.counts.label
         // One activity mark for the whole row (#6230): it spins whether this conversation runs its own turn or anything
         // under it runs (the tree's `running`, an Agent at work, #6626); the row's own needs-you / unread dot still takes
         // precedence. It is the only way the row says so: no "N working" beside it.
@@ -2556,6 +3109,10 @@ extension AssistantSidebar {
                 if isMain {
                     ThemedIcon(Theme.Icon.home).font(Theme.Font.body).foregroundStyle(.secondary)
                         .scaledFrame(width: isShell ? Theme.Sidebar.glyphColumn : Theme.Sidebar.mark)
+                } else if isDuoRegularSidebar && isDirection {
+                    Circle()
+                        .fill(leadWorking ? StatusPalette.working.dot : (s.state == .needsYou ? StatusPalette.needsYou.dot : Color.secondary.opacity(0.65)))
+                        .frame(width: Theme.Size.dot, height: Theme.Size.dot)
                 } else if isShell {
                     EmptyView()
                 } else {
@@ -2571,9 +3128,6 @@ extension AssistantSidebar {
                     titleText(title, named: !isMain)
                         .layoutPriority(conversationNode == nil ? 0 : 1)
                 }
-                if directionMarkVisible {
-                    DirectionRowIndicator(tinted: selected)
-                }
                 ConversationSourceMark(source: source, channels: s.channels, opener: opener) // what opened it, or its latest message's channel
                 Spacer(minLength: Theme.Space.xs)
                 // What waits on you under a direction ("N need you", #4331); what runs is the mark after it (#6626).
@@ -2585,6 +3139,11 @@ extension AssistantSidebar {
                     if RowStateMark.dot(s.state) != nil { RowStateMark(state: s.state) }
                 } else {
                     directionStatus(counts, state: s.state, running: leadWorking)
+                }
+                if isDuoRegularSidebar && isDirection && !isMain {
+                    ThemedIcon(Theme.Icon.more)
+                        .font(Theme.Font.label)
+                        .foregroundStyle(.tertiary)
                 }
             }
             .padding(.horizontal, Theme.Space.m)
@@ -2600,7 +3159,7 @@ extension AssistantSidebar {
         .buttonStyle(.plain)
         .tag(s.key)
         // a row a search found by a message says the manager's whole snippet in the last message's place (#6284)
-        .sourceLabel([title, directionRole,
+        .sourceLabel([title,
                       counts, isMain && s.title != title ? s.title : nil], source: source, opener: opener,
                      [stateWord(s, under: leadWorking), backgroundActivity, said?.snippet ?? (preview.isEmpty ? nil : preview)],
                      separator: String(localized: ", ", comment: "Separator between parts of an accessibility label"))
@@ -2622,13 +3181,9 @@ extension AssistantSidebar {
             }
             if isMain { MainConversationMenu(key: s.key) } // Compact context, New Main Chat… (#1762)
             if !kept {
-                // Ordinary navigation pins and direction role changes are separate (#31269, #32533):
-                // in orthogonal mode, Pin/Unpin + unified Direction… replace separate direction/move entries.
-                ConversationRoleMenuItems(session: s, confirm: Bindable(ui).roleConfirm,
-                                          directionSheet: Bindable(ui).directionMembership)
-                if !model.conversationPinsOrthogonal {
-                    // File it under a direction, or on its own (#11516): only where the hub files sessions.
-                    MoveToMenu(key: s.key, title: title, state: s.state)
+                ConversationRoleMenuItems(session: s)
+                ConversationGroupMenuItems(session: s, tasks: taskChats.known(on: model.api)) { target in
+                    ui.creatingGroupFor = target
                 }
             }
             if !isMain {
@@ -2825,8 +3380,8 @@ extension AssistantSidebar {
             .foregroundStyle(.white)
             .lineLimit(1)
             .fixedSize()
-            .padding(.horizontal, Theme.Space.xl)
-            .scaledFrame(height: Theme.Size.avatarL)
+            .padding(.horizontal, isDuoRegularSidebar ? Theme.Space.l : Theme.Space.xl)
+            .scaledFrame(height: isDuoRegularSidebar ? Theme.Size.tapTarget : Theme.Size.avatarL)
             .background(Theme.accent, in: .capsule)
             .contentShape(.capsule)
     }
@@ -2837,7 +3392,7 @@ extension AssistantSidebar {
             ThemedIcon(symbol)
                 .font(Theme.Font.heading)
                 .foregroundStyle(ink)
-                .tapTargetFrame(drawn: Theme.Size.avatarL)
+                .tapTargetFrame(drawn: isDuoRegularSidebar ? Theme.Size.tapTarget : Theme.Size.avatarL)
                 .contentShape(.circle)
         }
         .buttonStyle(.plain)
@@ -2849,7 +3404,7 @@ extension AssistantSidebar {
     /// follows what is in front there), else on Persona's chats (#4206).
     private func openFullSearch() {
         #if os(iOS)
-        ui.searchScope = model.selectedTabNow == .chats ? .agents : .chats
+        ui.searchScope = (shownAgentKey != nil || model.selectedTabNow == .chats) ? .agents : .chats
         ui.fullSearch = true
         #endif
     }
@@ -2871,8 +3426,8 @@ extension AssistantSidebar {
             .layoutPriority(1) // offered the row's room before the spacer, so the name shows wherever it fits
             Spacer(minLength: Theme.Space.s)
             if part == .footer, let openSettings {
-                // The Sidebar layout's foot (#4206, the owner): Search and Settings in one capsule. Search is the
-                // column's one, over the whole window, Persona's chats and the Agents.
+                // The Sidebar layout's foot (#4206, the owner): Search and Settings in one Liquid Glass capsule.
+                // Search is the column's one entry in the bottom thumb zone, over Persona's chats and Agents.
                 HStack(spacing: Theme.Space.flush) {
                     footButton(Theme.Icon.search, label: String(localized: "Search"), id: "sidebar-search", action: openFullSearch)
                     footButton(Theme.Icon.settings, label: String(localized: "Settings"), id: "sidebar-settings", action: openSettings)
@@ -2896,8 +3451,12 @@ extension AssistantSidebar {
                 .accessibilityIdentifier("sidebar-settings")
             }
         }
-        .padding(.horizontal, Theme.Space.xl)
-        .padding(.vertical, Theme.Space.m)
+        .padding(.horizontal, isDuoRegularSidebar ? Theme.Space.m : Theme.Space.xl)
+        .padding(.top, isDuoRegularSidebar ? Theme.Space.s : Theme.Space.m)
+        .padding(.bottom, DuoExpandedBottomLayout.sidebarFooterBottomPadding(
+            duoLandscapeSafeBottom: duoLandscapeSafeBottom,
+            isDuoRegularSidebar: isDuoRegularSidebar
+        ))
     }
 }
 
@@ -3106,8 +3665,17 @@ nonisolated enum AssistantSidebarGroups {
         }
     }
 
-    /// How many conversations the sidebar's Recent lists (#4873); the rest are in All Chats.
-    static let recentLimit = 5
+    /// How many conversations the sidebar's Recent lists (#4873) while the hub's `core/navigation.sidebar-conversations`
+    /// placement sets no limit; the rest are in All Chats.
+    static let defaultRecentLimit = 5
+
+    /// Recent's places for the region's placement `limit` (#28869), as the web reads it (`projectSidebarConversations`):
+    /// none set, or one the hub should never send (below 0), keeps `defaultRecentLimit`; 0 lists every ordinary chat;
+    /// any other number is the count. The attention limit is not part of it (#28606).
+    static func recentLimit(placement: Int?) -> Int {
+        guard let placement, placement >= 0 else { return defaultRecentLimit }
+        return placement == 0 ? Int.max : placement
+    }
 
     /// How many chats waiting on you, running or unread show together before a row folds the rest (#28606). Not measured
     /// from anyone's chats: 8 was picked first, then set to the most that still leaves Recent's first other chat on the
@@ -3145,19 +3713,32 @@ nonisolated enum AssistantSidebarGroups {
         enum FoldPlace: Equatable { case waiting, recent }
     }
 
-    /// `open`: the rows past the limit are shown too (a tap on the fold row).
+    /// `recentLimit`: Recent's places for the other chats (`recentLimit(placement:)`); `limit`: the attention limit.
+    /// `open`: the rows past the limit are shown too (a tap on the fold row). `filed`: the chats a direction drawn above
+    /// lists (`filed(_:under:)`), which Recent does not repeat, as on the web (`personaChatOrder`). A chat the owner moved
+    /// to Agents (`listedInAgents`) is not in Recent either. One waiting on you is in Waiting for You whichever it is: the
+    /// app's Agents list does not draw the moved ones, so nothing else would say so.
     static func sections(_ sessions: [Session], leaders: [String], pinned: [String] = [], main: SessionKey?, background: String?,
                          tasks: AssistantTaskChats = .none, withTasks: Bool = false, order: [String] = [],
-                         limit: Int = attentionLimit, open: Bool = false, runningConversationHomes: Set<String> = [],
-                         needsYouConversationHomes: Set<String> = []) -> Sections {
-        let listed = ordered(sessions, leaders: leaders, pinned: pinned, main: main, background: background, tasks: tasks,
-                             withTasks: withTasks, order: order)
+                         recentLimit: Int = defaultRecentLimit, limit: Int = attentionLimit, open: Bool = false,
+                         runningConversationHomes: Set<String> = [],
+                         needsYouConversationHomes: Set<String> = [], filed: Set<SessionKey> = []) -> Sections {
+        sections(listed: ordered(sessions, leaders: leaders, pinned: pinned, main: main, background: background, tasks: tasks,
+                                 withTasks: withTasks, order: order),
+                 recentLimit: recentLimit, limit: limit, open: open, runningConversationHomes: runningConversationHomes,
+                 needsYouConversationHomes: needsYouConversationHomes, filed: filed)
+    }
+
+    /// `sections` of a list already in its order (`ordered`).
+    static func sections(listed: [Session], recentLimit: Int, limit: Int = attentionLimit, open: Bool,
+                         runningConversationHomes: Set<String>, needsYouConversationHomes: Set<String>,
+                         filed: Set<SessionKey>) -> Sections {
         func rowAttention(_ s: Session) -> Attention? {
             if needsYouConversationHomes.contains(s.sessionID) { return .waiting }
             return attention(of: s)
         }
         let waiting = listed.filter { rowAttention($0) == .waiting }
-        let rest = listed.filter { rowAttention($0) != .waiting }
+        let rest = listed.filter { rowAttention($0) != .waiting && $0.listedInAgents != true && !filed.contains($0.key) }
         let over = Array((waiting + rest.filter {
             !runningConversationHomes.contains($0.sessionID) && rowAttention($0) != nil
         }).dropFirst(limit))
@@ -3187,8 +3768,9 @@ nonisolated enum AssistantSidebarGroups {
     /// by time; Recent is the first `recentLimit` of that that neither waits on you, works nor is unread (#28606: those
     /// are `sections`' own), as on the web.
     static func recent(_ sessions: [Session], leaders: [String], pinned: [String] = [], main: SessionKey?, background: String?, tasks: AssistantTaskChats = .none,
-                       withTasks: Bool = false, order: [String] = []) -> [Session] {
-        sections(sessions, leaders: leaders, pinned: pinned, main: main, background: background, tasks: tasks, withTasks: withTasks, order: order).recent
+                       withTasks: Bool = false, order: [String] = [], recentLimit: Int = defaultRecentLimit) -> [Session] {
+        sections(sessions, leaders: leaders, pinned: pinned, main: main, background: background, tasks: tasks, withTasks: withTasks,
+                 order: order, recentLimit: recentLimit).recent
     }
 
     /// Recent's list before any limit: the chats `recent` describes, in the user's order, then by time.
@@ -3203,49 +3785,121 @@ nonisolated enum AssistantSidebarGroups {
         return ConversationOrder.sorted(newestFirst(rest), by: order)
     }
 
-    /// The sidebar's Persona chats as it lists them (#28723, #31269): Directions, then Pinned, then Waiting for You
-    /// and Recent (`sections`), then the rest of Recent's list (`ordered`, All Chats' only). The sidebar draws
-    /// Directions, Pinned, Waiting for You and Recent from it, and Forward To lists Persona's chats by it.
+    /// The sidebar's Persona chats as it lists them (#28723, #31269): Directions, then Pinned, then the owner's groups,
+    /// then Waiting for You and Recent (`sections`), then the rest of Recent's list (`ordered`, All Chats' only). The
+    /// sidebar draws them from it, and Forward To lists Persona's chats by it.
     struct Chats {
         var directions: [DirectionEntry]
         var pinned: [Session]
         /// Outside (external) directions folded into Pinned in orthogonal mode (#32533); empty on legacy hubs.
         var pinnedOutside: [DirectionEntry] = []
+        /// The groups in the owner's order, empty ones too (`ConversationGroups`). A chat in one is in no list below it,
+        /// also while it waits on the owner.
+        var groups: [ConversationGroups.Section] = []
         var sections: Sections
         var rest: [Session]
     }
 
-    /// `all`: the open conversations the sidebar shows; `tasks`: the scheduled tasks' chats it knows (`AssistantTaskChatsStore`);
-    /// `open`: the rows past the attention limit are shown too (Forward To lists them in their place).
-    @MainActor static func chats(_ all: [Session], model: AppModel, tasks: AssistantTaskChats, open: Bool) -> Chats {
-        let main = model.assistantMain
-        let background = model.assistantConfig?.backgroundSupervisor
-        let orthogonal = model.conversationPinsOrthogonal
-        var running = Set((model.sidebarConversationTree?.conversations ?? []).lazy.filter(\.running).map(\.id))
-        var needsYou = Set<String>()
-        if orthogonal, let treeLeaders = model.directionTree?.leaders {
+    /// What the order is made from, as values: the hub's settings, the direction tree and the open page. The app fills it
+    /// in `chats`; the cases shared with the web do in `SidebarChatsFixtureTests` (`spec/fixtures/sidebar-chats`), so
+    /// both go through `arrange`.
+    struct Facts {
+        var main: SessionKey?
+        var background: String?
+        var leaders: [String] = []
+        var outside: [String: DirectionTree.Direction] = [:]
+        var pinnedIDs: [String] = []
+        var orthogonal = false
+        var tasks = AssistantTaskChats.none
+        var withTasks = false
+        var order: [String] = []
+        var groups: [ConversationGroup] = []
+        var recentLimit = AssistantSidebarGroups.defaultRecentLimit
+        /// The chats with work running, or something waiting on the owner, under them in the tree.
+        var running: Set<String> = []
+        var needsYou: Set<String> = []
+        /// What the directions list, when their rows are drawn with it; none for a list without those rows (Forward To).
+        var filedChats: [String: Set<FiledChat>] = [:]
+        /// The chats a direction lists that stay in Recent all the same: the open one, whose row says where you are, one on
+        /// its way to or from a direction (`keeps`), and one with something of its own waiting on the owner, which the
+        /// row under a direction does not say (`asking`).
+        var keeps: Set<SessionKey> = []
+        var asking: Set<String> = []
+        var assistantMachine: String?
+        /// The rows past the attention limit are shown too (Forward To lists them in their place).
+        var open = false
+    }
+
+    /// `all` (the open conversations) as the sidebar lists them.
+    static func arrange(_ all: [Session], _ f: Facts) -> Chats {
+        let pinnedRows = pinned(all, pinnedIDs: f.pinnedIDs, leaders: f.leaders, main: f.main, background: f.background,
+                                orthogonal: f.orthogonal)
+        let shownPinnedIDs = pinnedRows.map(\.sessionID)
+        let allDirections = directions(all, leaders: f.leaders, main: f.main, outside: f.outside)
+        let listed = ordered(all, leaders: f.orthogonal ? [] : f.leaders, pinned: shownPinnedIDs, main: f.main,
+                             background: f.background, tasks: f.tasks, withTasks: f.withTasks, order: f.order)
+        let groups = ConversationGroups.split(listed.filter { $0.listedInAgents != true }, into: f.groups).sections
+        let grouped = Set(groups.flatMap { $0.sessions.map(\.key) })
+        let free = grouped.isEmpty ? listed : listed.filter { !grouped.contains($0.key) }
+        var filedRows = Set<SessionKey>()
+        if !f.filedChats.isEmpty {
+            let leaders = Set(f.leaders)
+            // Orthogonal pins draw only the pinned directions and the outside ones; the others are ordinary rows.
+            let shown = f.orthogonal
+                ? shownPinnedIDs.filter(leaders.contains) + allDirections.filter { $0.session == nil && $0.canDisclose }.map(\.id)
+                : allDirections.filter(\.canDisclose).map(\.id)
+            filedRows = filed(free, under: shown, chats: f.filedChats, assistantMachine: f.assistantMachine)
+                .filter { !f.keeps.contains($0) && !f.asking.contains($0.sessionID) }
+        }
+        let drawn = sections(listed: free, recentLimit: f.recentLimit, open: f.open, runningConversationHomes: f.running,
+                             needsYouConversationHomes: f.needsYou, filed: filedRows)
+        let shown = Set((drawn.waiting + drawn.recent).map(\.sessionID))
+        return Chats(directions: f.orthogonal ? [] : allDirections, pinned: pinnedRows,
+                     pinnedOutside: f.orthogonal ? allDirections.filter { $0.session == nil } : [],
+                     groups: groups, sections: drawn, rest: free.filter { !shown.contains($0.sessionID) })
+    }
+
+    /// The chats among `sessions` that the directions drawn now list under them: `chats` is each direction's
+    /// (`DirectionFilings.filedChats`), `shown` the ids of the ones drawn with something to open.
+    static func filed(_ sessions: [Session], under shown: [String], chats: [String: Set<FiledChat>],
+                      assistantMachine: String?) -> Set<SessionKey> {
+        let listed = shown.reduce(into: [String: [FiledChat]]()) { out, id in
+            for chat in chats[id] ?? [] { out[chat.sessionID, default: []].append(chat) }
+        }
+        guard !listed.isEmpty else { return [] }
+        return Set(sessions.lazy.filter { s in
+            listed[s.sessionID]?.contains { $0.names(s, assistantMachine: assistantMachine) } == true
+        }.map(\.key))
+    }
+
+    /// `arrange` with the app's facts. `all`: the open conversations the sidebar shows; `tasks`: the scheduled tasks' chats
+    /// it knows (`AssistantTaskChatsStore`); `open`, `filedChats`, `keeps`: `Facts`. Recent's places follow the hub's
+    /// `core/navigation.sidebar-conversations` placement limit (`recentLimit(placement:)`).
+    @MainActor static func chats(_ all: [Session], model: AppModel, tasks: AssistantTaskChats, open: Bool,
+                                 filedChats: [String: Set<FiledChat>] = [:], keeps: Set<SessionKey> = [],
+                                 includeGroups: Bool = false) -> Chats {
+        let homes = model.sidebarConversationTree?.conversations ?? []
+        var f = Facts(main: model.assistantMain, background: model.assistantConfig?.backgroundSupervisor,
+                      leaders: model.assistantLeaders, outside: model.outsideDirections,
+                      pinnedIDs: model.conversationPinsSupported ? model.pinnedConversationIDs : [],
+                      orthogonal: model.conversationPinsOrthogonal, tasks: tasks, withTasks: model.recentTaskChats,
+                      order: model.conversationOrder, filedChats: filedChats, keeps: keeps,
+                      assistantMachine: model.assistantConfig?.machineID, open: open)
+        f.recentLimit = recentLimit(placement: model.hub?.sidebarShellPlacements.sidebar?.limit)
+        if includeGroups {
+            f.groups = model.sidebarConversationGroups
+        }
+        f.running = Set(homes.lazy.filter(\.running).map(\.id))
+        if f.orthogonal, let treeLeaders = model.directionTree?.leaders {
             for node in treeLeaders {
-                if node.running { running.insert(node.id) }
-                if node.counts.needsYou > 0 { needsYou.insert(node.id) }
+                if node.running { f.running.insert(node.id) }
+                if node.counts.needsYou > 0 { f.needsYou.insert(node.id) }
             }
         }
-        let pinnedIDs = model.conversationPinsSupported ? model.pinnedConversationIDs : []
-        let pinnedRows = Self.pinned(all, pinnedIDs: pinnedIDs, leaders: model.assistantLeaders, main: main,
-                                     background: background, orthogonal: orthogonal)
-        let shownPinnedIDs = pinnedRows.map(\.sessionID)
-        let excludedLeaders = orthogonal ? [] : model.assistantLeaders
-        let drawn = Self.sections(all, leaders: excludedLeaders, pinned: shownPinnedIDs, main: main, background: background, tasks: tasks,
-                                  withTasks: model.recentTaskChats, order: model.conversationOrder, open: open,
-                                  runningConversationHomes: running, needsYouConversationHomes: needsYou)
-        let shown = Set((drawn.waiting + drawn.recent).map(\.sessionID))
-        let list = ordered(all, leaders: excludedLeaders, pinned: shownPinnedIDs, main: main, background: background, tasks: tasks,
-                           withTasks: model.recentTaskChats, order: model.conversationOrder)
-        let allDirections = directions(all, leaders: model.assistantLeaders, main: main, outside: model.outsideDirections)
-        return Chats(directions: orthogonal ? [] : allDirections,
-                     pinned: pinnedRows,
-                     pinnedOutside: orthogonal ? allDirections.filter { $0.session == nil } : [],
-                     sections: drawn,
-                     rest: list.filter { !shown.contains($0.sessionID) })
+        if !filedChats.isEmpty {
+            f.asking = Set(homes.lazy.filter { SidebarConversationTaskPresentation.countsWithLooseRequests($0).needsYou > 0 }.map(\.id))
+        }
+        return arrange(all, f)
     }
 
     /// Newest first, a fixed order for equal times (the sidebar's Recent).
@@ -3318,6 +3972,18 @@ final class SidebarFeed {
     func conversations(_ live: [Session]?) -> [Session] {
         if let live { last = live }
         return last
+    }
+
+    /// The chats the directions list (`DirectionFilings.filedChats`) and the ones on their way to or from one.
+    struct Filings {
+        var chats: [String: Set<FiledChat>] = [:]
+        var moving: Set<SessionKey> = []
+    }
+    private var lastFilings = Filings()
+
+    func filings(_ live: Filings?) -> Filings {
+        if let live { lastFilings = live }
+        return lastFilings
     }
 
     private var archivedCount = 0

@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/usagelimit"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -35,6 +36,7 @@ const (
 	FailureGone
 	FailureLocal
 	FailureRefused
+	FailureOriginUnavailable
 )
 
 // CodedCarrier is the root package's bus-wrapped coded error; the root
@@ -72,8 +74,8 @@ func IsSteerTimeout(err error) bool {
 const (
 	RankAnswer = iota
 	RankDecision
-	RankUrgentP0 // opt-in urgent p0 conversation_send (when Settings.UrgentRelay is enabled)
-	RankUrgent   // opt-in urgent conversation_send (when Settings.UrgentRelay is enabled)
+	RankUrgentP0 // urgent p0 conversation_send (preempts normal traffic and ordinary supervision)
+	RankUrgent   // urgent conversation_send (preempts normal traffic and ordinary supervision)
 	RankReport
 	RankHandover
 	RankOther
@@ -105,7 +107,18 @@ func RelayInDoubt(err error) bool {
 	}
 	var re *rpc.Error
 	return ReplyInDoubt(err) || errors.Is(err, rpc.ErrClosed) ||
-		errors.As(err, &re) && retryableStartup(re.Code) && callerror.Delivered(err) == "yes"
+		errors.As(err, &re) && callerror.Delivered(err) == "yes" && (retryableStartup(re.Code) || OriginUnavailable(err))
+}
+
+// CardSessionMissing reports err deterministically proves a routed card's reviewer session is gone
+// (session_not_found, a deleted conversation): cardpolicy.CardSessionMissing for a failed relay send, which first
+// excludes a send in doubt (it may have landed).
+func CardSessionMissing(err error) bool {
+	if err == nil || RelayInDoubt(err) {
+		return false
+	}
+	code, coded := ErrorCode(err)
+	return cardpolicy.CardSessionMissing(code, coded, err.Error())
 }
 
 var relayAuthRequiredRe = lazyre.New(`(?i)\bauth(?:entication)?[ _-]required\b`)
@@ -119,10 +132,36 @@ func TerminalInputRefusal(err error, code string) bool {
 	return (code == "" || code == "internal") && strings.HasSuffix(err.Error(), db.ErrMessageIdentityReused.Error())
 }
 
+// OriginUnavailable recognizes a pre-write refusal. A legacy node sent only
+// the literal message. Never classify a quoted error or override delivery evidence.
+func OriginUnavailable(err error) bool {
+	var busErr CodedCarrier
+	if err == nil || errors.As(err, &busErr) {
+		return false
+	}
+	var re *rpc.Error
+	if !errors.As(err, &re) {
+		return err.Error() == assistantwire.OriginUnavailableMessage
+	}
+	switch re.Code {
+	case assistantwire.CodeAssistantStartFailed:
+		var data struct {
+			Reason string `json:"reason"`
+		}
+		return json.Unmarshal(re.Data, &data) == nil && data.Reason == assistantwire.ReasonOriginUnavailable
+	case "", "internal":
+		return re.Message == assistantwire.OriginUnavailableMessage
+	}
+	return false
+}
+
 // ClassifyRelayFailure classifies a non-nil relay send error into one of the Failure* classes.
 func ClassifyRelayFailure(err error, code string, coded bool, switchingReason, machineOfflineCode, nodeClosedCode string) int {
 	if RelayInDoubt(err) {
 		return FailureInDoubt
+	}
+	if OriginUnavailable(err) {
+		return FailureOriginUnavailable
 	}
 	if TerminalInputRefusal(err, code) {
 		return FailureRefused
@@ -161,10 +200,23 @@ func ClassifyRelayFailure(err error, code string, coded bool, switchingReason, m
 		return FailureNotNow
 	case slices.Contains(RelayBusyCodes, code):
 		return FailureBusy
-	case slices.Contains(RelaySetupCodes, code) || ToolSetupCode(code):
+	case slices.Contains(RelayWaitCodes, code):
+		return FailureNotNow
+	case slices.Contains(RelaySetupCodes, code) || ToolSetupCode(code), code == assistantwire.CodeBadRequest && refusalReason(err) == codeSwitchRequired:
 		return FailureSetup
 	}
 	return FailureRefused
+}
+
+// refusalReason is the reason in err's data.
+func refusalReason(err error) string {
+	var data struct {
+		Reason string `json:"reason"`
+	}
+	if re, ok := errors.AsType[*rpc.Error](err); ok {
+		_ = json.Unmarshal(re.Data, &data)
+	}
+	return data.Reason
 }
 
 // SendNotTaken reports whether a failed relay send provably did not reach its conversation.
@@ -180,7 +232,7 @@ func SendNotTaken(err error, failure int, code, machineOfflineCode string) bool 
 		return false
 	}
 	switch failure {
-	case FailureSetup, FailureGone:
+	case FailureSetup, FailureGone, FailureOriginUnavailable:
 		return true
 	case FailureNotNow:
 		return unwritten || errors.Is(err, apierr.ErrOffline) || code == machineOfflineCode || code == devicewire.CodeNodeReconnecting
@@ -193,6 +245,10 @@ func SendNotTaken(err error, failure int, code, machineOfflineCode string) bool 
 // RefusedBodyKey returns the i18n key for a permanent relay refusal notification body.
 func RefusedBodyKey(tool, superviseTool, code string, runtimeRefusal bool) string {
 	switch {
+	case code == CodeExpired:
+		return "assistant-conversations.relay_expired"
+	case code == proto.CodeAgyChannelRequired:
+		return "assistant-conversations.relay_sign_in_changed"
 	case code == proto.CodeOrchestratorOverrideUnsupported:
 		return "rpc-errors.orchestrator_override_unsupported"
 	case code == assistantwire.CodeSupervisionAccount:
@@ -408,17 +464,17 @@ func RelayRankIn(tool, askAnswerTool, noticeTool, handover string, decisionWaiti
 	return RelayRankInWith(tool, askAnswerTool, noticeTool, handover, decisionWaiting, lead, "", false)
 }
 
-// RelayRankInWith computes the queue rank of a relay message, placing opt-in urgent/p0
-// conversation_send messages ahead of ordinary reports and normal conversation traffic when urgentRelay is on.
+// RelayRankInWith computes the queue rank of a relay message. Explicit urgent/p0
+// conversation_send messages use their priority ranks only when urgentRelay is enabled.
 func RelayRankInWith(tool, askAnswerTool, noticeTool, handover string, decisionWaiting, lead bool, priority string, urgentRelay bool) int {
 	switch {
 	case tool == askAnswerTool:
 		return RankAnswer
 	case decisionWaiting:
 		return RankDecision
-	case urgentRelay && tool == "conversation_send" && priority == relaypriority.P0:
+	case urgentRelay && relaypriority.QueueTier(tool, priority) == 0:
 		return RankUrgentP0
-	case urgentRelay && tool == "conversation_send" && priority == relaypriority.Urgent:
+	case urgentRelay && relaypriority.QueueTier(tool, priority) == 1:
 		return RankUrgent
 	case tool == noticeTool:
 		return RankReport
@@ -542,6 +598,15 @@ func NewRelayCandidate(hold time.Duration, stuck, owner, urgentConv bool, rank i
 // PickRelayIndex chooses the next eligible queued message index (-1 when all are held) and
 // the shortest wait duration until a held message becomes eligible.
 func PickRelayIndex(items []RelayCandidate, now time.Time, maxWait time.Duration, urgentRelay bool) (idx int, wait time.Duration) {
+	normalize := func(m RelayCandidate) RelayCandidate {
+		if !urgentRelay {
+			m.urgentConv = false
+			if m.rank == RankUrgentP0 || m.rank == RankUrgent {
+				m.rank = RankOther
+			}
+		}
+		return m
+	}
 	idx = -1
 	stuck := -1
 	for j, m := range items {
@@ -551,39 +616,54 @@ func PickRelayIndex(items []RelayCandidate, now time.Time, maxWait time.Duration
 			}
 			continue
 		}
-		if m.stuck && stuck < 0 && (m.queuedSince.IsZero() || now.Sub(m.queuedSince) < maxWait) {
-			stuck = j
+		if m.stuck && (m.queuedSince.IsZero() || now.Sub(m.queuedSince) < maxWait) {
+			if stuck < 0 {
+				stuck = j
+			}
 			continue
 		}
+		m = normalize(m)
 		if idx < 0 {
 			idx = j
 			continue
 		}
-		picked := items[idx]
+		picked := normalize(items[idx])
 		if m.owner != picked.owner {
 			if m.owner {
 				idx = j
 			}
 			continue
 		}
-		if urgentRelay {
-			if m.urgentConv != picked.urgentConv {
-				if m.urgentConv {
-					idx = j
-				}
-				continue
+		// Priority overtakes routine work, not a pending owner decision or answer.
+		if min(m.rank, picked.rank) <= RankDecision && m.rank != picked.rank {
+			if m.rank < picked.rank {
+				idx = j
 			}
-			if m.urgentConv && m.rank != picked.rank {
-				if m.rank < picked.rank {
-					idx = j
-				}
-				continue
-			}
+			continue
 		}
+		// Once anything reaches the aging limit, the oldest eligible message goes first.
+		// This keeps a steady stream of urgent work from starving routine reports forever.
 		aged := !m.queuedSince.IsZero() && now.Sub(m.queuedSince) >= maxWait
 		pickedAged := !picked.queuedSince.IsZero() && now.Sub(picked.queuedSince) >= maxWait
-		if aged && (!pickedAged || m.queuedSince.Before(picked.queuedSince)) ||
-			!aged && !pickedAged && m.rank < picked.rank {
+		if aged || pickedAged {
+			if aged && (!pickedAged || m.queuedSince.Before(picked.queuedSince)) {
+				idx = j
+			}
+			continue
+		}
+		if m.urgentConv != picked.urgentConv {
+			if m.urgentConv {
+				idx = j
+			}
+			continue
+		}
+		if m.urgentConv && m.rank != picked.rank {
+			if m.rank < picked.rank {
+				idx = j
+			}
+			continue
+		}
+		if m.rank < picked.rank {
 			idx = j
 		}
 	}
@@ -600,9 +680,9 @@ func PickRelayIndex(items []RelayCandidate, now time.Time, maxWait time.Duration
 func RenderRelayQueueTimeout(
 	lang i18n.Lang, promptLang string, loc *time.Location,
 	to, name, excerpt string, queuedAt time.Time, waited time.Duration,
-	running, starting, ownerTurn, ownerPres, rateLimit, offline bool, pos, total int, attemptWait string,
+	running, starting, ownerTurn, rateLimit, offline bool, pos, total int, attemptWait string,
 ) string {
-	reason := relaypriority.DescribeRelayWait(lang, running, starting, ownerTurn, ownerPres, rateLimit, offline, pos, total)
+	reason := relaypriority.DescribeRelayWait(lang, running, starting, ownerTurn, rateLimit, offline, pos, total)
 	if attemptWait != "" {
 		reason = i18n.T(lang, attemptWait)
 	}
@@ -612,6 +692,9 @@ func RenderRelayQueueTimeout(
 		Reason: reason, Excerpt: excerpt,
 	})
 }
+
+// Origin refusals share the local retry limit and never consume a permanent failure.
+const relayRetryLimit = 30 * time.Minute
 
 // RelayRetryDelay advances one message's consecutive retry delay. Local errors
 // never consume the permanent failure budget or retire a recoverable message.
@@ -629,11 +712,10 @@ func RelayRetryDelay(permanentFails *map[string]int, id string, failure int, per
 		delete(*permanentFails, id)
 		previous = 0
 	}
-	if failure != FailureLocal || gap <= 0 {
+	if (failure != FailureLocal && failure != FailureOriginUnavailable) || gap <= 0 {
 		return 0, 0
 	}
-	const limit = 30 * time.Minute
-	return max(gap, 2*min(previous, limit/2)), 0
+	return max(gap, 2*min(previous, relayRetryLimit/2)), 0
 }
 
 // MsgBackoff returns how long a queued relay still waits under setup backoff or per-message retry backoff.
@@ -711,6 +793,8 @@ func RelayMessageSource(
 		}
 	case extensionEventTool:
 		return &proto.MessageSource{Kind: proto.SourceExtension, Title: fromTitle}
+	case assistantwire.DaemonAlertTool:
+		return &proto.MessageSource{Kind: proto.SourceExtension, Title: cmp.Or(strings.TrimSpace(fromTitle), "local-daemon")}
 	case externalQuietTool:
 		if state == "extension" || strings.HasPrefix(from, "external:ext:") {
 			return &proto.MessageSource{Kind: proto.SourceExtension, Title: fromTitle}
@@ -779,11 +863,12 @@ func CollectSentWindow(sent map[[2]string][]time.Time, from, to string, now time
 // RelayRateDue returns when the rate window has room again (zero if immediately eligible) along with the limiting count, limit, and description.
 func RelayRateDue(pairTs, fromTs []time.Time, window time.Duration, pairMax, fromMax int, exemptFrom bool) (due time.Time, count, limit int, what string) {
 	over := func(ts []time.Time, lim int) time.Time {
-		if len(ts) < lim {
+		if lim <= 0 || len(ts) < lim {
 			return time.Time{}
 		}
-		slices.SortFunc(ts, time.Time.Compare)
-		return ts[len(ts)-lim].Add(window)
+		sorted := slices.Clone(ts)
+		slices.SortFunc(sorted, time.Time.Compare)
+		return sorted[len(sorted)-lim].Add(window)
 	}
 	due, count, limit, what = over(pairTs, pairMax), len(pairTs), pairMax, "messages to that conversation"
 	if !exemptFrom {
@@ -853,8 +938,9 @@ func MissingSupervisors(ctx context.Context, primary string, machines, ids []str
 	}
 	listed := map[string]bool{}
 	for _, row := range list {
-		listed[row.SessionID] = row.Status != proto.StatusOffline
+		listed[row.SessionID] = listed[row.SessionID] || row.Status != proto.StatusOffline
 	}
+	machines = slices.Clone(machines)
 	homes := map[string][2]string{}
 	for _, id := range ids {
 		if _, ok := homes[id]; ok {

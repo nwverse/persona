@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -185,10 +186,7 @@ func TestRunAgentInAShellPane(t *testing.T) {
 			if f.trace("pane.close", "tab.close") != nil {
 				t.Errorf("the pane was closed: %v", f.trace("pane.close", "tab.close"))
 			}
-			n.mu.Lock()
-			bound := n.panes["w1:p2"]
-			n.mu.Unlock()
-			if bound != id {
+			if bound := boundTo(n, "w1:p2"); bound != id {
 				t.Errorf("the pane is bound to %q, not %q", bound, id)
 			}
 		})
@@ -349,8 +347,8 @@ func TestParseStatusV2Upstream(t *testing.T) {
 		{"gone", "# branch.head feature\x00# branch.upstream origin/feature\x00? new.txt\x00", true, 0, 0},
 		{"none", "# branch.head feature\x00", false, 0, 0},
 	} {
-		st := &GitStatus{}
-		parseStatusV2(c.out, st)
+		st := &gitops.GitStatus{}
+		gitops.ParseStatusV2(c.out, st)
 		if st.Gone != c.gone || st.Ahead != c.ahead || st.Behind != c.behind {
 			t.Errorf("%s: gone %v ahead %d behind %d", c.name, st.Gone, st.Ahead, st.Behind)
 		}

@@ -173,7 +173,7 @@ class PathTests(unittest.TestCase):
         self.assertTrue(all(paths.select_lanes([], all_platforms=True).values()))
 
     def test_unrelated_client_screens_do_not_start_server(self):
-        for filename in ("android/feature/settings/Screen.kt", "android/app/build.gradle.kts", "apple/Mac/Screen.swift"):
+        for filename in ("android/feature/settings/Screen.kt", "android/app/build.gradle.kts", "apple/Vision/Screen.swift"):
             self.assertFalse(paths.select([filename])["server"], filename)
         for filename in ("android/core/contracts/Message.kt", "apple/Shared/Models.swift", "apple/Persona/Views/Interactions/InteractionViews.swift"):
             self.assertTrue(paths.select([filename])["server"], filename)
@@ -446,12 +446,33 @@ class ManualWorkflowTests(unittest.TestCase):
                 'server/internal/upgrade/**',
                 'server/internal/update/**',
                 'server/internal/hub/selfupdate*.go',
+                'server/internal/hub/updateprogram/**',
                 'server/internal/hubcli/**',
                 'server/internal/managerupdate/**',
                 'server/go.mod',
                 'server/go.sum',
                 'scripts/ci/upgrade_formal.sh',
                 '.github/workflows/upgrade-formal.yml',
+            ]}},
+            'extensions-ci.yml': {'pull_request': {'paths': [
+                'extensions/**',
+                'pluginkit/**',
+                'tools/**',
+                'catalog/**',
+                'scripts/extensions/**',
+                'schema/extension/author.schema.json',
+                'sdk/go/**',
+                'sdk/ts/**',
+                '.github/workflows/extensions-ci.yml',
+                '.github/workflows/extensions-publish.yml',
+            ]}},
+            # #40557: extensions are published from this repository when their sources change on main.
+            'extensions-publish.yml': {'push': {'branches': ['main'], 'paths': [
+                'extensions/**',
+                'pluginkit/**',
+                'catalog/l10n.json',
+                'scripts/extensions/**',
+                '.github/workflows/extensions-publish.yml',
             ]}},
         }
         for workflow in workflows:
@@ -637,11 +658,39 @@ class ManualWorkflowTests(unittest.TestCase):
         go_setup = next(step for step in jobs['static']['steps'] if step.get('uses') == 'actions/setup-go@v5')
         self.assertEqual(go_setup['with'], {'go-version-file': 'server/go.mod'})
         self.assertEqual(jobs['archguard-checks']['needs'], 'static')
+        # TestStandardExtensionsArePortable runs the recording extension's tests, one of which skips without this fixture.
+        checkout = jobs['archguard-checks']['steps'][0]['with']
+        self.assertIn('spec/fixtures/meeting-echo', checkout['sparse-checkout'].splitlines())
         self.assertIn("needs.static.outputs.archguard == 'true'", jobs['archguard-checks']['if'])
         self.assertIn(
             'AGY turnfsm JSONL trace cross-check',
             [step.get('name', '') for step in jobs['archguard-checks']['steps']],
         )
+        # The three checker-bootstrap steps must always run the BASE copy: no HEAD/worktree fallback that a
+        # PR could use to weaken its own gate, and a read failure must fail the step (round-3 review).
+        workflow_text = path.read_text()
+        ext_step = next(
+            step for step in jobs['archguard-checks']['steps']
+            if step.get('name') == 'Extension name references only fall'
+        )
+        self.assertIn('show "$BASE:scripts/ci/extension_name_ratchet.py"', ext_step['run'])
+        self.assertIn('show "$BASE:scripts/ci/ratchet_base.py"', ext_step['run'])
+        self.assertNotIn('source=HEAD', ext_step['run'])
+        self.assertNotIn('cp scripts/ci/ratchet_base.py', ext_step['run'])
+        isolation_step = next(
+            step for step in jobs['static']['steps']
+            if step.get('name') == 'Check extension import isolation'
+        )
+        self.assertIn('show "$BASE:$helper"', isolation_step['run'])
+        self.assertIn('helper=scripts/extensions/check-isolation.py', isolation_step['run'])
+        self.assertNotIn('source=HEAD', isolation_step['run'])
+        cross_step = next(
+            step for step in jobs['cross-cutting-guards']['steps']
+            if step.get('name') == 'Compare failing cross-cutting guards with the first parent'
+        )
+        self.assertIn('helper=scripts/ci/archguard_delta.py', cross_step['run'])
+        self.assertIn('show "$BASE:$helper"', cross_step['run'])
+        self.assertNotIn('source=HEAD', cross_step['run'])
         self.assertEqual(jobs['cross-cutting-guards']['needs'], 'static')
         self.assertIn("needs.static.outputs.cross_cutting == 'true'", jobs['cross-cutting-guards']['if'])
         cross_checkout = next(
@@ -1194,9 +1243,9 @@ class ServerTestGoFlagsTests(unittest.TestCase):
         fixtures = self.root / "fixtures"
         fixtures.mkdir()
         # The module and standard-extension directories the optional steps look for.
-        for module in ("recording", "voice", "lark"):
+        for module in ("voice", "lark"):
             (self.root / "server/internal/modules" / module).mkdir(parents=True)
-        for extension in ("github", "imessage"):
+        for extension in ("recording", "github", "imessage"):
             (self.root / "server/extensions" / extension).mkdir(parents=True)
         self.environment = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
                                 TMPDIR=str(fixtures), FIXTURE_STEPS=str(self.steps), GOFLAGS="-mod=readonly")

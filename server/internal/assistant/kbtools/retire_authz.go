@@ -28,8 +28,8 @@ func NewCallerFacts(conversation string, isMain, isLeader bool, boundProject str
 	return CallerFacts{conversation: conversation, isMain: isMain, isLeader: isLeader, boundProject: boundProject}
 }
 
-// CallerAuthority is the narrow optional capability a Host may implement to supply the caller's role facts. It is
-// deliberately not a growth of the main Host interface (the assistant-host-width ratchet only falls).
+// CallerAuthority supplies the caller's role facts for retire_memory authorization. It is wired explicitly through
+// WithCallerAuthority rather than asserted on Host, keeping kbtools.Host's declared method count unchanged.
 type CallerAuthority interface {
 	RetireCallerFacts(ctx context.Context) (CallerFacts, error)
 }

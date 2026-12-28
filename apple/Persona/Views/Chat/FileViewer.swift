@@ -54,9 +54,24 @@ nonisolated extension APIClient {
                       query: ["path": path, "cwd": cwd ?? "", "offset": offset > 0 ? String(offset) : "", "stream": stream ? "1" : ""])
     }
 
-    /// A whole file's bytes (`/file/download`), for what is drawn from memory (images, PDFs).
-    func fileBytes(machine: String, path: String, cwd: String?) async throws -> Data {
-        try await request("GET", "/api/v1/machines/\(machine)/file/download", query: ["path": path, "cwd": cwd ?? ""], timeout: 120)
+    /// A whole file's bytes (`/file/download`), for what is drawn from memory (images, PDFs); `maxBytes`: a bigger file
+    /// stops downloading there and fails. `within`: folders the computer confines the read to (an HTML page's files).
+    func fileBytes(machine: String, path: String, cwd: String?, within: [String] = [], maxBytes: Int? = nil) async throws -> Data {
+        try await request("GET", "/api/v1/machines/\(machine)/file/download", query: ["path": path, "cwd": cwd ?? ""],
+                          repeated: within.map { URLQueryItem(name: "within", value: $0) }, timeout: 120, maxResponseBytes: maxBytes)
+    }
+
+    /// A file beside an HTML page (`HTMLResources`, `HTMLPageServer`): `fileBytes` confined to `within`. On purpose, when the
+    /// computer answers that it cannot confine the read (409 `node_outdated`: an older Persona there), it is read again
+    /// without `within`, as before (docs/apple/ios.md「File viewer」). The app never takes a read as confined either way:
+    /// an older hub drops `within` without a word, so the path rules (`HTMLReadScope`, `HTMLPageSite.file`) still decide
+    /// what is asked for at all.
+    func pageFileBytes(machine: String, path: String, cwd: String?, within: [String], maxBytes: Int) async throws -> Data {
+        do {
+            return try await fileBytes(machine: machine, path: path, cwd: cwd, within: within, maxBytes: maxBytes)
+        } catch let e as APIError where !within.isEmpty && e.status == 409 && e.code == "node_outdated" {
+            return try await fileBytes(machine: machine, path: path, cwd: cwd, maxBytes: maxBytes)
+        }
     }
 }
 
@@ -112,12 +127,13 @@ nonisolated enum FilePaths {
 struct FileChips: View {
     @Environment(AppModel.self) private var model
     @Environment(\.fileScope) private var scope
+    @Environment(\.chatPin) private var pin
     var paths: [String]
     var open: (String) -> Void
 
     private var shown: [String] {
         guard let scope else { return [] }
-        return Array(paths.filter { model.filePresence.linkable($0, in: scope) }.prefix(6))
+        return Array(paths.filter { model.filePresence.shows($0, in: scope, on: pin) }.prefix(6))
     }
 
     var body: some View {
@@ -127,7 +143,7 @@ struct FileChips: View {
                 HStack(spacing: Theme.Space.sm) {
                     ForEach(shown, id: \.self) { p in
                         Button { open(p) } label: {
-                            LinkBadge(symbol: FileViewer.symbol(for: p),
+                            LinkBadge(symbol: FileViewer.symbol(for: p), symbolTint: FileGlyph(p).tint,
                                       text: (p as NSString).lastPathComponent.isEmpty ? p : (p as NSString).lastPathComponent)
                         }
                         .buttonStyle(.plain)
@@ -146,12 +162,13 @@ struct FileChips: View {
 struct LookUpFiles: ViewModifier {
     @Environment(AppModel.self) private var model
     @Environment(\.fileScope) private var scope
+    @Environment(\.chatPin) private var pin
     var paths: [String]
 
     func body(content: Content) -> some View {
         content.task(id: paths) {
             guard !paths.isEmpty, let scope else { return }
-            model.filePresence.ask(paths, in: scope, api: model.api(scope.machine.group))
+            model.filePresence.ask(paths, in: scope, api: model.api(scope.machine.group), on: pin)
         }
     }
 }
@@ -226,8 +243,9 @@ struct FileViewer: View {
                 }
                 .safeAreaInset(edge: .bottom) {
                     if let p = saver.progress {
-                        AttachmentRow(symbol: Theme.Icon.save, name: p.name, status: "\(p.done.storageText) / \(p.total.storageText)",
-                                      progress: p.total > 0 ? Double(min(p.done, p.total)) / Double(p.total) : 0,
+                        AttachmentRow(symbol: Theme.Icon.save, name: p.name,
+                                      status: p.total > 0 ? "\(p.done.storageText) / \(p.total.storageText)" : p.done.storageText,
+                                      progress: p.total > 0 ? Double(min(p.done, p.total)) / Double(p.total) : nil,
                                       removeLabel: String(localized: "Cancel download of \(p.name)")) { saver.cancel() }
                             .padding(.horizontal, Theme.Space.l)
                             .padding(.bottom, Theme.Space.s)
@@ -420,14 +438,19 @@ struct FileViewer: View {
                         history.append(ref)
                         ref = FileRef(group: ref.group, machineID: ref.machineID, path: (file.path as NSString).appendingPathComponent(e), cwd: ref.cwd)
                     } label: {
-                        Label(e, systemImage: e.hasSuffix("/") ? Theme.Icon.folder : FileViewer.symbol(for: e))
-                            .foregroundStyle(Color.primary)
+                        Label {
+                            Text(e)
+                        } icon: {
+                            ThemedIcon(FileViewer.symbol(for: e)).foregroundStyle(FileGlyph(e).tint ?? Color.primary)
+                        }
+                        .foregroundStyle(Color.primary)
                     }
                 }
                 .themedPage()
             case .html where !page.showSource:
-                HTMLFileView(html: page.text ?? "", dir: (file.path as NSString).deletingLastPathComponent, fetch: page.fetch,
-                             scripts: page.htmlScripts, network: page.htmlNetwork, onLink: openLink)
+                HTMLFileView(html: page.text ?? "", path: file.path, fetch: page.fetch(within:), cwd: ref.cwd,
+                             home: model.machine(ref.machineRef)?.home, scripts: page.htmlScripts, network: page.htmlNetwork,
+                             onLink: openLink)
             case .notebook where !page.showSource && page.notebook != nil:
                 if let notebook = page.notebook { NotebookFileView(notebook: notebook) }
             case .table where !page.showSource:
@@ -666,7 +689,7 @@ struct FileViewer: View {
         switch page.kind {
         case .markdown:
             changeMode(page, title: page.showSource ? String(localized: "Render Markdown") : String(localized: "View Source [File Viewer 4731a3]"),
-                       symbol: page.showSource ? "doc.richtext" : Theme.Icon.code)
+                       symbol: page.showSource ? Theme.Icon.rendered : Theme.Icon.code)
         case .html:
             changeMode(page, title: page.showSource ? String(localized: "Preview as Web Page") : String(localized: "View Source [File Viewer 4731a3]"),
                        symbol: page.showSource ? Theme.Icon.document : Theme.Icon.code)
@@ -784,20 +807,8 @@ struct FileViewer: View {
     }
 
     static func symbol(for path: String) -> String {
-        switch (path as NSString).pathExtension.lowercased() {
-        case "md", "markdown", "txt": Theme.Icon.document
-        case "png", "jpg", "jpeg", "gif", "webp", "heic": "photo"
-        case "mp4", "mov", "m4v", "mpeg", "mpg", "webm", "mkv", "avi": Theme.Icon.video
-        case "mp3", "m4a", "aac", "wav", "flac", "aif", "aiff", "caf", "m4b", "ogg", "opus": Theme.Icon.voiceMessage
-        case "pdf": "doc.richtext"
-        case "doc", "docx", "pages", "rtf": Theme.Icon.document
-        case "xls", "xlsx", "numbers", "csv", "tsv": Theme.Icon.sheet
-        case "ppt", "pptx": Theme.Icon.slides
-        case "json", "yml", "yaml", "toml", "plist": "curlybraces"
-        case "zip", "gz", "tgz", "tar", "tbz2", "tbz", "txz", "tzst", "7z", "rar", "xz", "bz2", "zst": Theme.Icon.fileArchive
-        case "": path.hasSuffix("/") ? Theme.Icon.folder : Theme.Icon.file
-        default: Theme.Icon.code
-        }
+        if path.hasSuffix("/") { return Theme.Icon.folder }
+        return FileGlyph(path).symbol
     }
 }
 
@@ -908,9 +919,12 @@ final class FileViewerModel {
     private(set) var table: TableFileModel?
     /// An .ipynb read and parsed (`NotebookFileView`); nil while it loads or when it cannot be read (then the text).
     private(set) var notebook: Notebook?
-    /// An .html preview's switches (the ⋯ menu): both off by default.
-    var htmlScripts = false
-    var htmlNetwork = false
+    /// An .html preview's switches (the ⋯ menu): both off until the user turns them on for this file, then kept for it on
+    /// this device (`HTMLPreviewChoices`, #38241), so Refresh and opening it again show it as it was left.
+    var htmlScripts = false { didSet { keepHTMLChoice() } }
+    var htmlNetwork = false { didSet { keepHTMLChoice() } }
+    /// Set while the kept choice is put back, which is not a new choice to keep.
+    @ObservationIgnored private var restoringHTML = false
     /// The source as text (code, Markdown's source, JSON before its outline or when it is not JSON).
     private(set) var code: CodeFileSource?
     private(set) var outline: JSONOutlineSource?
@@ -956,11 +970,28 @@ final class FileViewerModel {
     }
 
     var text: String? { text_.isEmpty ? nil : text_.joined() }
-    /// A file on the same machine by its absolute path (an HTML page's pictures and style sheets, `HTMLResources`).
-    var fetch: HTMLResources.Fetch {
+    /// A file on the same machine by its path (absolute, or `~/…` as `HTMLResources.Fetch` says; an HTML page's pictures and style sheets, `HTMLResources`, and
+    /// what its script asks for, `HTMLPageServer`), up to `HTMLResources.maxFileBytes`; the computer reads it only inside
+    /// `within` when that is not empty, and one that cannot is read as before (`APIClient.pageFileBytes`).
+    func fetch(within: [String]) -> HTMLResources.Fetch {
         let api = api, machine = ref.machineID, cwd = ref.cwd, inArchive = ref.entry != nil
         // A page from an archive: what it refers to is in the archive, not on the computer.
-        return { path in inArchive ? nil : try? await api?.fileBytes(machine: machine, path: path, cwd: cwd) }
+        return { path in
+            inArchive ? nil : try? await api?.pageFileBytes(machine: machine, path: path, cwd: cwd, within: within, maxBytes: HTMLResources.maxFileBytes)
+        }
+    }
+
+    /// The .html preview's switches changed (the ⋯ menu): kept for this file.
+    private func keepHTMLChoice() {
+        guard !restoringHTML, let htmlKey else { return }
+        HTMLPreviewChoices.shared.set(.init(scripts: htmlScripts, network: htmlNetwork), for: htmlKey)
+    }
+
+    /// The file the switches are kept for: its full path, so the same file from another session's folder is the same. A
+    /// page in an archive: `file.path` is its path inside the archive, so the archive's own path names the file.
+    private var htmlKey: String? {
+        guard kind == .html, let path = file?.path else { return nil }
+        return HTMLPreviewChoices.file(group: ref.group, machine: ref.machineID, path: ref.entry?.archive ?? path, entry: ref.entry?.path)
     }
 
     /// The file as downloaded for its player or QuickLook, to share.
@@ -1079,7 +1110,13 @@ final class FileViewerModel {
             table = TableFileModel(ref: ref, file: f, api: api)
         }
         if ext == "ipynb" { kind = .notebook }
-        if ext == "html" || ext == "htm" { kind = .html }
+        if ext == "html" || ext == "htm" {
+            kind = .html
+            let kept = htmlKey.map(HTMLPreviewChoices.shared.choice(for:)) ?? .off
+            restoringHTML = true
+            (htmlScripts, htmlNetwork) = (kept.scripts, kept.network)
+            restoringHTML = false
+        }
         let doc = await Task.detached(priority: .userInitiated) { CodeDocument(text: text, language: lang) }.value
         setCode(CodeFileSource(doc))
         if let line = ref.line, line > 0 { await goTo(line) }
@@ -1423,4 +1460,15 @@ struct MachineMarkdownImage: View {
             }
         }
     }
+}
+
+extension HTMLPreviewChoices {
+    /// This device's choices (`-forgetHTMLPreviewChoices YES` in a debug build: none, for UI tests that start clean).
+    @MainActor static let shared: HTMLPreviewChoices = {
+        let choices = HTMLPreviewChoices(defaults: .standard)
+        #if DEBUG
+        if UserDefaults.standard.bool(forKey: "forgetHTMLPreviewChoices") { choices.forgetAll() }
+        #endif
+        return choices
+    }()
 }

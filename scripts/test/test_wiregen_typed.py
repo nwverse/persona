@@ -333,6 +333,23 @@ class Languages(unittest.TestCase):
         self.assertIn('export type SessionID = string & { readonly __brand: "SessionID" };', generate("ts"))
         self.assertIn("export type SessionID = string;", generate("arkts"))  # ArkTS has no intersection types
 
+    def test_a_name_that_shadows_a_built_in_type_is_refused(self):
+        # The output declares every definition at the top of one module and writes maps as Record<string, …>: a definition
+        # Record made all of them "Type 'Record' is not generic" (#39577).
+        struct = {"type": "object", "properties": {"key": {"type": "string"}}}
+        for flavor, name in (("ts", "Record"), ("arkts", "Record"), ("arkts", "Object")):
+            with self.subTest(flavor=flavor, name=name), \
+                    self.assertRaisesRegex(GEN.SchemaError, f"^{name}: .* shadow .*built-in {name}\\b"):
+                generate(flavor, definitions({name: struct}))
+        # An ID imported from a shared file takes the name in the module just the same.
+        shared = definitions({"Record": {"type": "string", "x-id": "Record"}})
+        shared["Record"].external = "ids.schema.json"
+        with self.assertRaisesRegex(GEN.SchemaError, "built-in Record"):
+            GEN.gen_ts(shared, modules={"ids.schema.json": "./ids"})
+        for name in ("StorageRecord", "RecordLookup"):
+            with self.subTest(name=name):
+                self.assertIn(f"export interface {name} {{", generate("ts", definitions({name: struct})))
+
     def test_swift(self):
         swift = generate("swift")
         self.assertIn("public nonisolated enum Phase: Codable, Hashable, Sendable {", swift)
@@ -361,6 +378,13 @@ class Languages(unittest.TestCase):
         self.assertIn("            case .later: later = newValue", swift)
         self.assertIn("            case .unknown: 0", swift)
         self.assertIn("            case .unknown: break", swift)
+
+    def test_kotlin_list_case_preserves_collection_type(self):
+        schema = {"Operation": {"type": "string", "enum": ["list", "create"], "x-enum": "closed"}}
+        kotlin = generate("kotlin", definitions(schema))
+        self.assertIn("data object List : Operation", kotlin)
+        self.assertIn("val ALL: kotlin.collections.List<Operation>", kotlin)
+        self.assertIn('"list" -> Operation.List', kotlin)
 
     def test_kotlin(self):
         kotlin = generate("kotlin")

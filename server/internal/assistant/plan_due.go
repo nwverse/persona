@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -41,7 +42,7 @@ func (s *Service) applyPlanTaskDue(ctx context.Context, todo Todo, t *PlanTask, 
 	var e db.TodoEdit
 	switch {
 	case t.DueSource == dueExplicit && t.Due != "":
-		if err := setToolDue(&e, t.Due, now, loc); err != nil {
+		if err := schedule.SetToolDue(&e, t.Due, now, loc); err != nil {
 			s.logf("task %s: due: %v", todo.ID, err)
 			return todo
 		}

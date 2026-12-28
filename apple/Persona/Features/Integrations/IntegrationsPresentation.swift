@@ -233,7 +233,7 @@ nonisolated enum IntegrationsPresentation {
         return counts
     }
 
-    /// Human-readable localized title and description for all 22 built-in server modules, aligned with Web.
+    /// Human-readable localized title and description for built-in server modules, aligned with Web.
     static func builtinModuleCopy(for moduleID: String?) -> BuiltinModuleCopy? {
         guard let moduleID else { return nil }
         switch moduleID {
@@ -266,6 +266,11 @@ nonisolated enum IntegrationsPresentation {
             return .init(
                 title: String(localized: "GitHub [Integrations Module]"),
                 description: String(localized: "Sync repositories, pull requests, and check updates into your Inbox. [Integrations Module]")
+            )
+        case "external-review":
+            return .init(
+                title: String(localized: "External reviews [Integrations Module]"),
+                description: String(localized: "Share a snapshot with reviewers and collect their comments. [Integrations Module]")
             )
         case "health":
             return .init(
@@ -546,6 +551,7 @@ nonisolated enum IntegrationsPresentation {
         case "cache-monitor": return Theme.Icon.pluginGauge
         case "engines-extra": return Theme.Icon.terminal
         case "execution-pools": return Theme.Icon.hubGroup
+        case "external-review": return Theme.Icon.reviewChanges
         case "health": return Theme.Icon.health
         case "imessage": return Theme.Icon.messagesApp
         case "knowledge-history": return Theme.Icon.knowledge
@@ -626,13 +632,14 @@ nonisolated enum IntegrationsPresentation {
         case .channel:
             return .channel(ref.id.rawValue, manager: manager)
         case .connector:
-            if ref.id.rawValue == "feishu" || ref.id.rawValue == "lark" {
-                return .feishu(manager: manager)
+            switch ref.id.rawValue {
+            case "mail": return .mail(manager: manager)
+            case "feishu", "lark": return .feishu(manager: manager)
+            default: return .connector(ref.id.rawValue, manager: manager)
             }
-            return .connector(ref.id.rawValue, manager: manager)
         case .service:
             switch ref.id.rawValue {
-            case "mail": return .mail
+            case "mail": return .mail(manager: manager)
             case "feishu-bot": return .feishuBot
             case "lark": return .feishu(manager: manager)
             default: return nil
@@ -1006,13 +1013,14 @@ nonisolated enum IntegrationsPresentation {
         case .channel:
             return .channel(ref.id.rawValue, manager: manager)
         case .connector:
-            if ref.id.rawValue == "feishu" || ref.id.rawValue == "lark" {
-                return .feishu(manager: manager)
+            switch ref.id.rawValue {
+            case "mail": return .mail(manager: manager)
+            case "feishu", "lark": return .feishu(manager: manager)
+            default: return .connector(ref.id.rawValue, manager: manager)
             }
-            return .connector(ref.id.rawValue, manager: manager)
         case .service:
             switch ref.id.rawValue {
-            case "mail": return .mail
+            case "mail": return .mail(manager: manager)
             case "feishu-bot": return .feishuBot
             case "lark": return .feishu(manager: manager)
             default: return nil
@@ -1039,7 +1047,12 @@ nonisolated enum IntegrationsPresentation {
         switch domain {
         case .extensions: .plugin(row.id.rawValue, manager: manager)
         case .channels: .channel(row.id.rawValue, manager: manager)
-        case .connectors: .connector(row.id.rawValue, manager: manager)
+        case .connectors:
+            switch row.id.rawValue {
+            case "mail": .mail(manager: manager)
+            case "feishu", "lark": .feishu(manager: manager)
+            default: .connector(row.id.rawValue, manager: manager)
+            }
         case .subscriptions: .inboxSources
         }
     }
@@ -1146,8 +1159,10 @@ nonisolated struct ChannelSettingsSnapshot: Equatable, Sendable {
         threadIdleHours = supportsThreadIdleHours ? (rawIdleHours ?? 0) : nil
         var parsedFeatures: [ChannelFeatureRowState] = []
         if let array = fields["features"]?.array {
+            var seen = Set<String>()
             for item in array {
-                guard let obj = item.object, let id = obj["id"]?.string, !id.isEmpty else { continue }
+                guard let obj = item.object, let id = obj["id"]?.string, !id.isEmpty,
+                      seen.insert(id).inserted else { continue }
                 let title = obj["title"]?.string?.isEmpty == false ? obj["title"]!.string! : id
                 let on = obj["on"]?.bool ?? false
                 parsedFeatures.append(.init(id: id, title: title, description: obj["description"]?.string, enabled: on))
@@ -1220,7 +1235,7 @@ nonisolated struct ChannelSettingsSnapshot: Equatable, Sendable {
         if merged.threadMode == latestSnapshot.threadMode { merged.threadMode = nil }
         if merged.threadIdleHours == latestSnapshot.threadIdleHours { merged.threadIdleHours = nil }
         if let localFeatures = merged.features {
-            let latestMap = Dictionary(uniqueKeysWithValues: latestSnapshot.features.map { ($0.id, $0.enabled) })
+            let latestMap = Dictionary(latestSnapshot.features.map { ($0.id, $0.enabled) }, uniquingKeysWith: { first, _ in first })
             let kept = localFeatures.filter { latestMap[$0.key] != $0.value }
             merged.features = kept.isEmpty ? nil : kept
         }

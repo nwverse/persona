@@ -63,23 +63,21 @@ test('CloseSpace parsers and request builders match iOS protocol', () => {
   assert.equal(describeCloseSpaceError(409, 'space_changed', 'changed'), 'space_changed');
 });
 
-test('ChatDiagnostics computes context usage, prompt cache hit rate, per-reply usage, unread separator, and turn jumps', () => {
-  const now = Date.UTC(2026, 11, 1, 12, 0, 0);
+test('ChatDiagnostics computes context usage, cache hit rate, per-reply usage, unread separator, and turn jumps', () => {
   const diag = extractSessionContextDiagnostic({
     context_tokens: 170000,
     context_window: 200000,
-    prompt_cache: { cache_read: 90000, cache_write: 5000, in: 5000, expires_at: new Date(now - 1000).toISOString() }
-  }, now);
+    usage: { cache_read: 90000, cache_write: 5000, in: 5000 }
+  });
   assert.ok(diag);
   assert.equal(diag.usedPercent, 85);
   assert.equal(diag.tier, 'warn');
   assert.equal(diag.cacheHitPercent, 90);
-  assert.equal(diag.cacheExpired, true);
   assert.equal(diag.compactLabel, '170K / 200K (85%) · 90% cache');
 
-  const dangerDiag = extractSessionContextDiagnostic({ context_tokens: 190000, context_window: 200000 }, now);
+  const dangerDiag = extractSessionContextDiagnostic({ context_tokens: 190000, context_window: 200000 });
   assert.equal(dangerDiag?.tier, 'danger');
-  assert.equal(extractSessionContextDiagnostic({}, now), null);
+  assert.equal(extractSessionContextDiagnostic({}), null);
 
   const replyUsage = parseReplyTokenUsage([{ in: 500, out: 300, cache_read: 9000, cache_write: 500 }]);
   assert.ok(replyUsage);
@@ -147,6 +145,8 @@ test('Wave 16 UI wiring: bottom-docked toasts, Inbox /retry, keep_seen_unread, C
   const inboxModelSrc = readFileSync(new URL('../entry/src/main/ets/models/InboxWorkspace.ets', import.meta.url), 'utf8');
   const inboxPageSrc = readFileSync(new URL('../entry/src/main/ets/components/InboxWorkspacePage.ets', import.meta.url), 'utf8');
   const clientModelSrc = readFileSync(new URL('../entry/src/main/ets/models/ClientModel.ets', import.meta.url), 'utf8');
+  const connectionSrc = readFileSync(new URL('../entry/src/main/ets/models/ClientConnectionController.ets', import.meta.url), 'utf8');
+  const storeSrc = readFileSync(new URL('../entry/src/main/ets/models/ClientSessionStore.ets', import.meta.url), 'utf8');
   const settingsSrc = readFileSync(new URL('../entry/src/main/ets/components/SettingsPage.ets', import.meta.url), 'utf8');
   const sessionWsSrc = readFileSync(new URL('../entry/src/main/ets/models/SessionWorkspace.ets', import.meta.url), 'utf8');
   const sessionToolsSrc = readFileSync(new URL('../entry/src/main/ets/components/SessionTools.ets', import.meta.url), 'utf8');
@@ -157,15 +157,16 @@ test('Wave 16 UI wiring: bottom-docked toasts, Inbox /retry, keep_seen_unread, C
   assert.match(toastSrc, /@Param dockedBottom:\s*boolean\s*=\s*false/);
   assert.match(indexSrc, /isWide:\s*this\.wide\(\)/);
   assert.match(overlayHostSrc, /dockedBottom:\s*!this\.isWide/);
-  assert.match(indexSrc, /toastBottomOffset:\s*this\.toastBottomOffset\(\)/);
+  assert.match(indexSrc, /toastBottomOffset:\s*this\.overlayToastBottom\(\)/);
+  assert.match(indexSrc, /private overlayToastBottom\(\): number \{\s*try \{ return toastBottomOffset\(this\.getUIContext\(\), this\.environment, this\.phoneBottomBarRoom\(\)\)/);
   assert.match(overlayHostSrc, /bottomOffset:\s*this\.toastBottomOffset/);
   assert.match(routeStateSrc, /if \(keyboardVp > 0\) return 16;/);
-  assert.match(indexSrc, /windowHeightPx - this\.environment\.safeBottomPx/);
+  assert.match(readFileSync(new URL('../entry/src/main/ets/components/ShellBannerOverlayHost.ets', import.meta.url), 'utf8'), /windowHeightPx - environment\.safeBottomPx/);
 
   const topicsSrc = readFileSync(new URL('../entry/src/main/ets/components/ConversationTopicsSection.ets', import.meta.url), 'utf8');
   assert.match(topicsSrc, /SheetKeyboardAvoidMode\.RESIZE_ONLY/);
   assert.match(topicsSrc, /id\('overview\.topics\.empty'\)/);
-  assert.match(clientModelSrc, /conversationTopicsStore\.reconnect\(this\)/);
+  assert.match(connectionSrc, /conversationTopicsStore\.reconnect\(this\.model\)/);
 
   assert.match(inboxModelSrc, /retryInboxItem\(/);
   assert.match(inboxModelSrc, /this\.targetActionPath\(row,\s*'retry'\)/);
@@ -173,7 +174,7 @@ test('Wave 16 UI wiring: bottom-docked toasts, Inbox /retry, keep_seen_unread, C
   assert.match(inboxPageSrc, /id\('inbox\.handling\.retry'\)/);
 
   assert.match(clientModelSrc, /setKeepSeenUnread\(/);
-  assert.match(clientModelSrc, /keep_seen_unread/);
+  assert.match(storeSrc, /keep_seen_unread/);
   assert.match(settingsSrc, /id\('appearance\.keep-seen-unread'\)/);
 
   assert.match(sessionWsSrc, /buildTerminalSubscribePayload\(/);

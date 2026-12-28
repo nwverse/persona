@@ -1,8 +1,11 @@
 package extension
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -113,6 +116,45 @@ func (m *Manifest) Shortcuts() []ShortcutItem {
 	return out
 }
 
+// quickActionConsent is the exact approved scope of one restricted shortcut: its id and every input, audience,
+// source and occurrence constraint. It enters the install/upgrade digest separately from the old shortcuts surface,
+// so adding or widening a quick action always asks again even when the extension already had ordinary shortcuts.
+type quickActionConsent struct {
+	ID    string               `json:"id"`
+	Quick wire.QuickActionSpec `json:"quick"`
+}
+
+// quickActionConsents returns the approved action scopes in stable id order. Source order is normalized because it
+// does not change what the action may do.
+func quickActionConsents(m *Manifest) []quickActionConsent {
+	var out []quickActionConsent
+	for _, s := range m.Shortcuts() {
+		if s.Quick == nil {
+			continue
+		}
+		q := *s.Quick
+		q.Sources = append([]string(nil), q.Sources...)
+		slices.Sort(q.Sources)
+		out = append(out, quickActionConsent{ID: s.ID, Quick: q})
+	}
+	slices.SortFunc(out, func(a, b quickActionConsent) int { return strings.Compare(a.ID, b.ID) })
+	return out
+}
+
+// QuickActionFingerprint identifies one action declaration for the lifetime of a manager ticket. It covers the id
+// and all constraints that the approval digest covers, so a changed declaration cannot reuse an old ticket.
+func QuickActionFingerprint(s ShortcutItem) string {
+	q := quickActionConsent{ID: s.ID}
+	if s.Quick != nil {
+		q.Quick = *s.Quick
+		q.Quick.Sources = append([]string(nil), s.Quick.Sources...)
+		slices.Sort(q.Quick.Sources)
+	}
+	raw, _ := json.Marshal(q)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:16])
+}
+
 // SurfaceShortcuts is the surface of an extension with shortcuts: its actions in Shortcuts and Siri.
 const SurfaceShortcuts = "shortcuts"
 
@@ -197,8 +239,8 @@ func (m *Manifest) LarkTokenKinds() []string {
 
 // RepositoryProviders are the manifest's contributions to repository_providers that hold to the point's rules. Parse
 // refuses a manifest with any other, but a stored one that no longer parses is loaded loosely (fromRow), unchecked: its
-// items that break a rule (a built-in GitHub or GitLab host, an upper-case one) claim nothing, so the registry's
-// lookups, the install's clash checks and the permission digest never see them.
+// items that break a rule (an upper-case host; a reserved one, which fromRow takes out) claim nothing, so the
+// registry's lookups, the install's clash checks and the permission digest never see them.
 func (m *Manifest) RepositoryProviders() []RepositoryProviderItem {
 	var items []RepositoryProviderItem
 	_ = json.Unmarshal(m.Contributes["repository_providers"], &items)
@@ -211,13 +253,38 @@ func (m *Manifest) RepositoryProviders() []RepositoryProviderItem {
 	return out
 }
 
-// RepositoryHosts are the hosts the manifest's repository_providers contributions claim.
+// RepositoryHosts are the hosts the manifest's repository_providers contributions declare: exact names, and
+// "config:<field>" for the host of an address in the settings. repositoryHostsWith has the hosts claimed.
 func (m *Manifest) RepositoryHosts() []string {
 	var out []string
 	for _, p := range m.RepositoryProviders() {
 		out = append(out, p.Hosts...)
 	}
 	return out
+}
+
+// DeploymentVerifiers are the manifest's contributions to deployment_verifiers that hold to the point's rules.
+func (m *Manifest) DeploymentVerifiers() []DeploymentVerifierItem {
+	var items []DeploymentVerifierItem
+	_ = json.Unmarshal(m.Contributes["deployment_verifiers"], &items)
+	var out []DeploymentVerifierItem
+	for _, it := range items {
+		if checkDeploymentVerifier(it) == nil {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// DeploymentVerifierScopes are the canonical (environment, host/repository) scope keys claimed by the manifest's
+// deployment_verifiers contributions, sorted and deduplicated.
+func (m *Manifest) DeploymentVerifierScopes() []string {
+	var out []string
+	for _, p := range m.DeploymentVerifiers() {
+		out = append(out, deploymentVerifierScopeKeys(p)...)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // TextLookups are the manifest's contributions to text_lookup whose languages hold to the point's rules. An omitted
@@ -366,7 +433,7 @@ var catalogCategoryRules = []struct {
 	{"models_engines", "model", []string{"providers", "model_channels", "agent_sources"}},
 	{"appearance", "lightMode", []string{"themes", "looks", "web_shells"}},
 	{"devices_infra", "machine", []string{
-		"iphone", "computer", "browser", "terminal_sessions", "tunnels", "cloud_hosts", "secret_providers", "lark_token_providers", "repository_providers", "disk_offload",
+		"iphone", "computer", "browser", "terminal_sessions", "tunnels", "cloud_hosts", "secret_providers", "lark_token_providers", "repository_providers", "deployment_verifiers", "disk_offload",
 		"auth_relay",
 	}},
 	{"governance_ops", "diagnostics", []string{"error_reports", "quota", "usage"}},

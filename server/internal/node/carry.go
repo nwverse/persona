@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -42,12 +43,18 @@ type connectionCarry struct {
 	finished   *finishedCarry
 	unread     *unreadCarry
 	ownerLines *ownerLineReport
+	readonly   *readonlyreport.Registry
 }
 
 func (c *connectionCarry) adopt(n *Node) {
 	n.adoptBgScans(c.bg)
 	n.adoptFinishedTerminals(c.finished)
 	n.ownerLines, n.unread = c.ownerLines, c.unread
+	if c.readonly != nil {
+		n.mu.Lock()
+		n.readonlyReports = c.readonly
+		n.mu.Unlock()
+	}
 }
 
 func (c *connectionCarry) handOver(n *Node) {
@@ -78,9 +85,6 @@ func (n *Node) adoptFinishedTerminals(c *finishedCarry) {
 	since, terms, roots, marks, blocked := c.finishedSince, c.agentTerms, c.agentRoots, c.herdrTabMarks, c.blockedAt
 	c.finishedSince, c.agentTerms, c.agentRoots, c.herdrTabMarks, c.blockedAt = nil, nil, nil, nil, nil
 	c.mu.Unlock()
-	if len(since)+len(terms)+len(roots)+len(marks)+len(blocked) == 0 {
-		return
-	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.finishedSince = mergeCarryMap(n.finishedSince, since)

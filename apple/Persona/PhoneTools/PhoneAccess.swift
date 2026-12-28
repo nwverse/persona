@@ -174,7 +174,7 @@ final class LocationAuthorizationWaiter: NSObject, CLLocationManagerDelegate {
 /// so the best we can do is remember that the user was asked. A denied read
 /// permission shows up later as empty results, not as an error.
 enum HealthAccess {
-    private static let askedKey = "phoneAuth.health.asked"
+    nonisolated private static let askedKey = "phoneAuth.health.asked"
     private static let store = HKHealthStore()
     private static let recoveryLock = OSAllocatedUnfairLock(initialState: false)
     private static var recoveryTask: Task<Void, Never>?
@@ -217,7 +217,10 @@ enum HealthAccess {
             defer { recoveryTask = nil }
             guard await recoverLostFlag() else { return }
             NotificationCenter.default.post(name: .phoneAccessAnswered, object: nil)
-            await HealthTool.refreshSnapshot()
+            #if os(iOS)
+            HealthSummaryObserver.shared.sync()
+            #endif
+            _ = await HealthTool.refreshSnapshot(allowPrompt: false)
         }
     }
 
@@ -263,10 +266,23 @@ enum HealthAccess {
             UserDefaults.standard.set(true, forKey: askedKey)
             recoveryTask?.cancel()
             recoveryTask = nil
+            #if os(iOS)
+            HealthSummaryObserver.shared.sync()
+            #endif
         } catch {
             // Leave the flag alone so the settings screen can offer to try again.
         }
         return cachedStatus()
+    }
+
+    /// The relay may only attempt reads after the existing Health source switch and system permission request.
+    /// HealthKit does not expose per-type read grants, so `.granted` means "allowed to attempt", not proof for every type.
+    /// This deliberately does not start the old write-authorization recovery flow or any HealthKit query.
+    nonisolated static func relayPermission() -> HealthBridgePermission {
+        guard PhoneDataSource.health.isEnabled else { return .denied }
+        let available = isHealthDataAvailable?() ?? HKHealthStore.isHealthDataAvailable()
+        guard available else { return .unavailable }
+        return UserDefaults.standard.bool(forKey: askedKey) ? .granted : .unknown
     }
 
     static func requireAccess() throws {

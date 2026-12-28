@@ -9,8 +9,31 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
+
+// WatchWakeMessage builds the prompt payload and message source for an external watch wake delivery.
+func WatchWakeMessage(l i18n.Lang, answerLang string, watch assistantwire.ExternalWatch, work assistantwire.ExternalInboxWork) (prompts.ExternalWatchWake, *proto.MessageSource) {
+	source := WatchSourceLabel(l, work.Ref)
+	message := prompts.ExternalWatchWake{
+		Language:    answerLang,
+		Event:       work.Key,
+		WatchTitle:  watch.Title,
+		Instruction: watch.Instruction,
+		Source:      source,
+		Sender:      WatchSender(work.Senders),
+		Title:       work.Title,
+		Summary:     work.Summary,
+		URL:         work.URL,
+	}
+	msgSource := &proto.MessageSource{
+		Kind:  proto.SourceFollowup,
+		Title: textfmt.FirstNonEmpty(watch.Title, work.Title, source),
+	}
+	return message, msgSource
+}
 
 // WatchSourceLabel formats the localized source label for an external watch reference.
 func WatchSourceLabel(l i18n.Lang, ref assistantwire.ExternalRef) string {
@@ -27,10 +50,13 @@ func WatchSourceLabel(l i18n.Lang, ref assistantwire.ExternalRef) string {
 	default:
 		provider = string(ref.Provider)
 	}
-	parts := []string{provider}
+	parts := make([]string, 0, 3)
+	if p := strings.TrimSpace(provider); p != "" {
+		parts = append(parts, p)
+	}
 	for _, part := range []string{string(ref.Channel), string(ref.Container.ID)} {
-		if part != "" {
-			parts = append(parts, textfmt.Clip(textfmt.OneLine(part), 64))
+		if cleaned := textfmt.Clip(textfmt.OneLine(part), 64); cleaned != "" {
+			parts = append(parts, cleaned)
 		}
 	}
 	return strings.Join(parts, " · ")
@@ -84,6 +110,9 @@ func WatchNotifyBody(l i18n.Lang, sender, title, summary, link string, maxRunes 
 }
 
 func clipRunesExact(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
 	if r := []rune(s); len(r) > n {
 		return string(r[:n])
 	}

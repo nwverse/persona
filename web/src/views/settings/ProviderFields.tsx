@@ -12,7 +12,7 @@ import { referenceState, type SecretReference } from "../../lib/secret-reference
 export const INPUT = inputClass;
 /** A field the form can't go on with (aria-invalid) has a red edge in place of its inset, as other settings forms draw
  *  one (the inset would win over an added edge); focused, it has the focus edge. */
-const ringed = (base: string, error?: string) => (error ? base.replace("shadow-inset-field", "shadow-[inset_0_0_0_1px_var(--red)]") : base);
+export const ringed = (base: string, error?: string) => (error ? base.replace("shadow-inset-field", "shadow-[inset_0_0_0_1px_var(--red)]") : base);
 /** How long typed text has to stay the same before it is checked (a gateway's address and key) or read (a pasted
  *  configuration) on its own. */
 export const AUTO_TEST_MS = 700;
@@ -178,6 +178,23 @@ export function ChoiceRows({ label, options, at, onPick }: { label: string; opti
         );
       })}
     </div>
+  );
+}
+
+/** Computers to tick, one a row. */
+export function MachineChecks({ ids, label, checked, name, onToggle }: { ids: string[]; label: string; checked: string[]; name: (id: string) => string; onToggle: (id: string) => void }) {
+  return (
+    <ul aria-label={label} className="overflow-hidden rounded-card bg-surface shadow-btn">
+      {ids.map((id) => (
+        <li key={id} className="border-b border-line last:border-b-0">
+          <button type="button" role="checkbox" aria-checked={checked.includes(id)} onClick={() => onToggle(id)}
+            className="touch-hit flex w-full items-center gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-hover">
+            <CheckMark on={checked.includes(id)} />
+            <span className="min-w-0 flex-1 truncate text-meta text-ink">{name(id)}</span>
+          </button>
+        </li>
+      ))}
+    </ul>
   );
 }
 

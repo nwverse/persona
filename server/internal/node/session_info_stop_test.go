@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/node/usagezst/zsttest"
-
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/usagezst/zsttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -102,12 +102,15 @@ func TestSessionInfoCheckStopped(t *testing.T) {
 				}
 			}
 			n.rememberSessionProbeList(nil, true)
-			check(false)
+			check(ext != "")
 			alias := proto.Session{SessionID: "live"}
 			alias.SetAliases([]string{remoteRaw})
 			n.rememberSessionProbeList([]proto.Session{alias}, false)
+			n.mu.Lock()
+			n.sessionProbeAt = time.Now().Add(-sessionProbeInventoryMaxAge - time.Second)
+			n.mu.Unlock()
 			check(false)
-			n.rememberSessionProbeList(nil, false)
+			codexapptest.CheckPartialStopVeto(alias, n.rememberSessionProbeList, check)
 			n.state.beginLoad()
 			check(false)
 			n.state.endLoad()
@@ -123,12 +126,12 @@ func TestSessionInfoCheckStopped(t *testing.T) {
 			n.agents[remoteRaw] = host.Agent{Agent: "codex", PaneID: "live", AgentStatus: proto.StatusIdle}
 			check(false)
 			delete(n.agents, remoteRaw)
-			n.panes["unmapped"] = remoteRaw
+			n.panes.Bind(n.paneGrantsLocked(), "unmapped", remoteRaw)
 			check(false)
-			delete(n.panes, "unmapped")
-			n.codexClaims = map[string]string{remoteRaw: "binding"}
+			n.panes.Forget(n.paneGrantsLocked(), "unmapped")
+			n.panes.Claim("binding", remoteRaw)
 			check(false)
-			n.codexClaims = nil
+			n.panes.Unclaim(remoteRaw)
 			n.takeovers.lockHeld = func(codexSource) bool { return true }
 			check(false)
 			n.takeovers.lockHeld = nil

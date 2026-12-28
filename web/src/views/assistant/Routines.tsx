@@ -4,7 +4,7 @@
 // of runs beside them. A row opens the editor; "New" starts from a template or blank.
 import { Chip } from "../inbox/InboxParts";
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { api, ApiError, credentialOwner, enc, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
+import { api, ApiError, credentialOwner, enc, getToken, subscribeCredentialOwner } from "../../lib/api";
 import { listViewCache, useListViewKey } from "../../lib/list-view-cache";
 import { conversationPage } from "../../lib/conversation-page";
 import { chosenManager, confirmedDefaultManager, messageManager, onManagerChoice, otherManager, shownManager, stampedHeaders, useChosenManager, useConfirmedDefault } from "../../lib/manager-choice";
@@ -24,6 +24,8 @@ import { SCENARIO_TEMPLATES, type ScenarioDefinition } from "../../lib/scenario-
 import { acceptBackgroundSeen, maxISO } from "../../lib/background-seen";
 import { getState, liveAssistantProfile, onHubEvent, useStore } from "../../lib/store";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { recordPlacementUse } from "../../lib/ui-placement-activation";
+import { placementAction, placementMenuItem } from "../../lib/ui-placement-menu";
 import { Button, cx, IconButton, Loading, Menu, toast, useMenu, useNow, type MenuItem } from "../../ui/atoms";
 import { askConfirm } from "../../ui/confirm";
 import { contextMenuProps } from "../../ui/context-menu";
@@ -32,7 +34,10 @@ import type { MenuAt } from "../../ui/menu-model";
 import { Icon, type IconName } from "../../ui/icons";
 import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
 import { Pill } from "../settings/SettingsParts";
-import { Empty, IconTile, SectionTitle, Switch } from "./parts";
+import { IconTile, SectionTitle, Switch } from "./parts";
+import { Empty } from "./empty";
+import { plainErrorText } from "../settings-v2/plain-error-text";
+import { ROUTINES_HEADER_CLASS, UpcomingRunRowAtom } from "./RoutinesAtoms";
 import { lazyOverlay } from "../LazyOverlay";
 import { ExternalWatchesSection } from "./ExternalWatches";
 import { RunLine } from "./RunLine";
@@ -172,6 +177,8 @@ function RoutinesPage({
   const toggleExpanded = () => setShowQuietRuns((v) => !v);
   const [error, setError] = useState("");
   const [runsError, setRunsError] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
+  const userLoads = useRef(0);
   const [editing, setEditing] = useState<Task | null>(null);
   const [scenario, setScenario] = useState<ScenarioDefinition | null>(null);
   const [allRuns, setAllRuns] = useState(false);
@@ -181,13 +188,14 @@ function RoutinesPage({
   const headerMoreMenu = useMenu();
   const publicPlacements = usePublicUIPlacements();
   const narrow = useMedia(NARROW);
+  const formFactor = narrow ? "compact" : "regular";
   const toolbarPlacement = useMemo(
-    () => projectSchedulesAutomationToolbar(publicPlacements, narrow ? "compact" : "regular"),
-    [publicPlacements, narrow],
+    () => projectSchedulesAutomationToolbar(publicPlacements, formFactor),
+    [publicPlacements, formFactor],
   );
   const attentionPlacement = useMemo(
-    () => projectRoutinesAttention(publicPlacements, narrow ? "compact" : "regular"),
-    [publicPlacements, narrow],
+    () => projectRoutinesAttention(publicPlacements, formFactor),
+    [publicPlacements, formFactor],
   );
   const newRoutineVis = toolbarPlacement.visibility[SCHEDULES_NEW_ROUTINE];
   const changingSkip = useRef(false);
@@ -259,12 +267,20 @@ function RoutinesPage({
       setNotificationsGen(gen);
     });
   }, [current, origin.target, readOptions]);
-  const load = useCallback(() => {
+  const load = useCallback((options?: { user?: boolean }) => {
     if (!current()) return;
+    // Only a user-initiated refresh/retry owns the busy control; automatic reloads leave it usable so a newer
+    // read can supersede an in-flight one under the existing seq/runSeq fences.
+    const user = options?.user === true;
+    if (user) {
+      if (userLoads.current > 0) return;
+      userLoads.current += 1;
+      setRefreshing(true);
+    }
     const gen = ++loadGen.current;
     const mine = ++seq.current;
     const runRead = ++runSeq.current;
-    void api<{ tasks: Task[] }>("/assistant/tasks", readOptions).then((reply) => {
+    const tasksRead = api<{ tasks: Task[] }>("/assistant/tasks", readOptions).then((reply) => {
       if (mine !== seq.current || !current()) return;
       const nextTasks = reply.tasks ?? [];
       pageTaskIdsRef.current = new Set(nextTasks.filter((row) => Boolean(row.page_id)).map((row) => row.id));
@@ -274,9 +290,9 @@ function RoutinesPage({
       setTasks(nextTasks);
       setError("");
     }, (e) => {
-      if (mine === seq.current && current()) setError(errorText(e));
+      if (mine === seq.current && current()) setError(plainErrorText(e));
     });
-    void api<RunHistory>("/assistant/runs", readOptions).then((reply) => {
+    const runsRead = api<RunHistory>("/assistant/runs", readOptions).then((reply) => {
       if (runRead !== runSeq.current || !current()) return;
       const nextRuns = historyRuns(reply);
       if (cacheAllowed) runViews.keep(viewKey, nextRuns);
@@ -302,7 +318,7 @@ function RoutinesPage({
       }
       setRunsGen(gen);
     }, (e) => {
-      if (runRead === runSeq.current && current()) setRunsError(errorText(e));
+      if (runRead === runSeq.current && current()) setRunsError(plainErrorText(e));
     });
     if (detachEnabled) {
       if (readOnlySession) {
@@ -314,6 +330,14 @@ function RoutinesPage({
         fetchNotifications(gen);
       }
     }
+    const read = Promise.all([tasksRead, runsRead]);
+    if (user) {
+      void read.finally(() => {
+        userLoads.current -= 1;
+        if (current()) setRefreshing(false);
+      });
+    }
+    return read;
   }, [cacheAllowed, current, detachEnabled, fetchNotifications, origin.manager, origin.owner, origin.target, readOnlySession, readOptions, viewKey]);
 
   useEffect(() => {
@@ -362,7 +386,7 @@ function RoutinesPage({
       // put the row back first: the reload below fails too when the hub is unreachable, and keeps the list it has.
       // Only while it still shows this change: a newer toggle or load already replaced it otherwise.
       setTasks((list) => list?.map((x) => (x === next ? task : x)) ?? list);
-      toast(errorText(e), "error");
+      toast(plainErrorText(e), "error");
       void load();
     }
   };
@@ -388,7 +412,7 @@ function RoutinesPage({
       openRunChat(r.session_id, r.machine_id);
     } catch (e) {
       if (!current()) return;
-      toast(e instanceof ApiError && e.status === 409 ? e.message || t("assistant-taskeditor.still_running") : errorText(e), "error");
+      toast(e instanceof ApiError && e.status === 409 ? e.message || t("assistant-taskeditor.still_running") : plainErrorText(e), "error");
       // the one-off did not run: bring it back, as toggle does, whether or not the reload can read the list
       if (task.repeat === "once") setTasks((list) => (list && !list.some((x) => x.id === task.id) ? [...list, task] : list));
       void load();
@@ -402,7 +426,7 @@ function RoutinesPage({
       toast(t("assistant-taskeditor.deleted", { title: taskTitle(task) }), "ok");
       deleted(task);
     } catch (e) {
-      if (current()) toast(errorText(e), "error");
+      if (current()) toast(plainErrorText(e), "error");
     }
   };
   const changeSkip = async (task: Task, selected: SkipNextTarget) => {
@@ -435,7 +459,7 @@ function RoutinesPage({
       if (!current()) return;
       setSkipError(failure instanceof ApiError && failure.status === 409
         ? t("assistant-routines.skip_conflict")
-        : t("assistant-routines.skip_failed", { error: errorText(failure) }));
+        : t("assistant-routines.skip_failed", { error: plainErrorText(failure) }));
       void load();
     } finally {
       changingSkip.current = false;
@@ -449,6 +473,7 @@ function RoutinesPage({
       confirmLabel: t("assistant-routines.menu_delete"),
       destructive: true,
     }))) return;
+    recordPlacementUse(formFactor, "core/schedules.automation-toolbar", SCHEDULES_DELETE_ROUTINE, "direct");
     await remove(task);
   };
   const rowItems = (task: Task): MenuItem[] => {
@@ -484,7 +509,16 @@ function RoutinesPage({
         );
       }
     }
-    return out;
+    const rowId: Record<string, string> = {
+      run: SCHEDULES_RUN_ROUTINE,
+      "skip-next": SCHEDULES_SKIP_NEXT,
+      edit: SCHEDULES_EDIT_ROUTINE,
+      delete: SCHEDULES_DELETE_ROUTINE,
+    };
+    return out.map((item) => {
+      const pid = rowId[item.key];
+      return pid ? placementMenuItem(formFactor, "core/schedules.automation-toolbar", pid, "overflow", item) : item;
+    });
   };
   const openRowMenu = (task: Task) => (at: MenuAt) => {
     if (rowItems(task).length > 0) setRowMenu({ task, at });
@@ -502,6 +536,9 @@ function RoutinesPage({
     // blank routine option inside the projected new-routine template menu
     { key: "blank", label: t("assistant-routines.blank"), icon: "pencil" as IconName, onSelect: () => setEditing(blankTask()) },
   ];
+  for (let i = 0; i < items.length; i++) {
+    items[i] = placementMenuItem(formFactor, "core/schedules.automation-toolbar", SCHEDULES_NEW_ROUTINE, newRoutineVis === "more" ? "overflow" : "direct", items[i]);
+  }
 
   const tags = [...new Set((tasks ?? []).flatMap((task) => task.tags ?? []))];
   const activeTag = tags.includes(tag) ? tag : "";
@@ -539,13 +576,18 @@ function RoutinesPage({
 
   return (
     <div className="flex h-full flex-col">
-      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
+      <header className={ROUTINES_HEADER_CLASS}>
         {/* host-owned sidebar navigation toggle */}
         <IconButton icon="sidebar" label={t("assistant-routines.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         {rpgIcons && <rpgIcons.RpgRoleIcon role="courier" size={24} decorative />}
         <h1 className="min-w-0 flex-1 truncate text-[14px] font-semibold text-ink">{t("assistant-routines.title")}</h1>
         {/* host-owned page refresh control */}
-        <IconButton icon="retry" label={t("assistant-routines.refresh")} onClick={() => { void load(); setWatchRefresh((n) => n + 1); }} />
+        <IconButton
+          icon="retry"
+          label={t("assistant-routines.refresh")}
+          disabled={refreshing}
+          onClick={() => { void load({ user: true }); setWatchRefresh((n) => n + 1); }}
+        />
         {newRoutineVis === "pinned" && (
           <span data-ui-placement={SCHEDULES_NEW_ROUTINE} className="inline-flex" onClick={menu.open}>
             {/* projected new-routine action */}
@@ -573,7 +615,14 @@ function RoutinesPage({
         )}
         {newRoutineVis === "pinned" && menu.anchor && (
           /* template menu for projected new-routine action */
-          <Menu anchor={menu.anchor} onClose={menu.close} items={items} align="right" header={t("assistant-routines.from_template")} width={220} />
+          <Menu
+            anchor={menu.anchor}
+            onClose={menu.close}
+            items={items}
+            align="right"
+            header={t("assistant-routines.from_template")}
+            width={220}
+          />
         )}
       </header>
 
@@ -653,9 +702,9 @@ function RoutinesPage({
                       hasMoreActions={rowItems(task).length > 0}
                       skipBusy={skipBusy}
                       onOpen={() => setEditing(task)}
-                      onRun={() => void runNow(task)}
-                      onSkip={(target) => void changeSkip(task, target)}
-                      onEdit={() => setEditing(task)}
+                      onRun={placementAction(formFactor, "core/schedules.automation-toolbar", SCHEDULES_RUN_ROUTINE, "direct", () => void runNow(task))}
+                      onSkip={placementAction(formFactor, "core/schedules.automation-toolbar", SCHEDULES_SKIP_NEXT, "direct", (target: SkipNextTarget) => void changeSkip(task, target))}
+                      onEdit={placementAction(formFactor, "core/schedules.automation-toolbar", SCHEDULES_EDIT_ROUTINE, "direct", () => setEditing(task))}
                       onDelete={() => void confirmAndRemove(task)}
                       onMenu={openRowMenu(task)}
                       onToggle={(on) => void toggle(task, on)}
@@ -687,9 +736,9 @@ function RoutinesPage({
                       hasMoreActions={rowItems(task).length > 0}
                       skipBusy={skipBusy}
                       onOpen={() => setEditing(task)}
-                      onRun={() => void runNow(task)}
-                      onSkip={(target) => void changeSkip(task, target)}
-                      onEdit={() => setEditing(task)}
+                      onRun={placementAction(formFactor, "core/schedules.automation-toolbar", SCHEDULES_RUN_ROUTINE, "direct", () => void runNow(task))}
+                      onSkip={placementAction(formFactor, "core/schedules.automation-toolbar", SCHEDULES_SKIP_NEXT, "direct", (target: SkipNextTarget) => void changeSkip(task, target))}
+                      onEdit={placementAction(formFactor, "core/schedules.automation-toolbar", SCHEDULES_EDIT_ROUTINE, "direct", () => setEditing(task))}
                       onDelete={() => void confirmAndRemove(task)}
                       onMenu={openRowMenu(task)}
                       onToggle={(on) => void toggle(task, on)}
@@ -716,19 +765,14 @@ function RoutinesPage({
                 <SectionTitle>{t("assistant-routines.section_upcoming")}</SectionTitle>
                 <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
                   {next.map((u) => (
-                    <div key={u.id} className="flex items-center gap-3 px-3.5 py-2.5">
-                      <div className="w-[52px] shrink-0">
-                        <div className="text-[15px] leading-tight font-semibold text-ink tabular-nums">{hm(u.at)}</div>
-                        <div className="text-[11px] text-ink-3">{dayLabel(u.at, now)}</div>
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <Icon name={u.repeating ? "loop" : "bell"} size={12} stroke={2.2} className="shrink-0 text-accent-ink" />
-                          <span className="truncate text-[13px] font-medium text-ink">{u.title}</span>
-                        </div>
-                        <div className="truncate text-[11.5px] text-ink-3">{u.detail} · {untilLabel(u.at, now)}</div>
-                      </div>
-                    </div>
+                    <UpcomingRunRowAtom
+                      key={u.id}
+                      time={hm(u.at)}
+                      day={dayLabel(u.at, now)}
+                      title={u.title}
+                      detail={`${u.detail} · ${untilLabel(u.at, now)}`}
+                      repeating={u.repeating}
+                    />
                   ))}
                 </div>
               </section>
@@ -752,7 +796,15 @@ function RoutinesPage({
                 <div className="flex items-center gap-3 rounded-card bg-surface px-4 py-3 shadow-card">
                   <p role="alert" className="min-w-0 flex-1 text-[12.5px] break-words text-red">{t("assistant-routines.runs_load_failed", { error: runsError })}</p>
                   {/* retries failed routine run history load */}
-                  <Button tone="secondary" icon="retry" onClick={() => void load()}>{t("settings-channels.retry")}</Button>
+                  <Button
+                    tone="secondary"
+                    icon="retry"
+                    busy={refreshing}
+                    disabled={refreshing}
+                    onClick={() => void load({ user: true })}
+                  >
+                    {t("settings-channels.retry")}
+                  </Button>
                 </div>
               )}
               {runs === null && !runsError && (

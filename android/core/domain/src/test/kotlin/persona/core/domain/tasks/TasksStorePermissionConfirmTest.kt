@@ -83,6 +83,7 @@ class TasksStorePermissionConfirmTest {
                 tasks: List<PlanTask>?,
                 permissions: List<TaskPermissionPreview>,
                 startReadyOnly: Boolean,
+                confirmUnverified: List<Int>,
             ): TaskPlan = TaskPlan(id = id, state = "started", tasks = listOf(PlanTask(title = "T1", permissionDeferred = true)))
         }
         val store = TasksStore(api, connection, backgroundScope)
@@ -109,6 +110,7 @@ class TasksStorePermissionConfirmTest {
     @Test fun deferredPlanStartRoutesToPermissionStartEndpoint() = runTest {
         var usedPermissionStart = false
         var sentReadyOnly = false
+        var sentConfirm: List<Int>? = null
         val api = object : TasksApi {
             override val features = MutableStateFlow(setOf(TASK_PLAN_PERMISSION_PREVIEW_FEATURE))
             override suspend fun todos(): List<Todo> = emptyList()
@@ -127,9 +129,11 @@ class TasksStorePermissionConfirmTest {
                 tasks: List<PlanTask>?,
                 permissions: List<TaskPermissionPreview>,
                 startReadyOnly: Boolean,
+                confirmUnverified: List<Int>,
             ): TaskPlan {
                 usedPermissionStart = true
                 sentReadyOnly = startReadyOnly
+                sentConfirm = confirmUnverified
                 return TaskPlan(id = id, state = "started", tasks = listOf(PlanTask(title = "T1", todoId = "t-1"), PlanTask(title = "T2", permissionDeferred = true)))
             }
         }
@@ -141,10 +145,12 @@ class TasksStorePermissionConfirmTest {
             onError = { throw it },
             permissions = listOf(TaskPermissionPreview(effective = "auto", revision = "r1")),
             startReadyOnly = true,
+            confirmUnverified = listOf(0),
         )
         runCurrent()
         assertTrue(usedPermissionStart)
         assertTrue(sentReadyOnly)
+        assertEquals(listOf(0), sentConfirm)
         assertTrue(store.plans.value["p-1"]?.hasDeferredTasks == true)
     }
 }
