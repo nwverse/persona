@@ -363,6 +363,17 @@ func (b *t3codeBridge) startThread(ctx context.Context, cwd, prompt string, pics
 	if !found {
 		return nil, errT3CodeOutsideProjects()
 	}
+	b.mu.Lock()
+	b.launching++
+	b.mu.Unlock()
+	launchTracked := true
+	defer func() {
+		if launchTracked {
+			b.mu.Lock()
+			b.launching--
+			b.mu.Unlock()
+		}
+	}()
 	th, err := b.launch(ctx, p, wtPath, prompt, pics, asked)
 	if err != nil {
 		return nil, err
@@ -370,12 +381,9 @@ func (b *t3codeBridge) startThread(ctx context.Context, cwd, prompt string, pics
 	row, sid := mapT3CodeThread(th, p)
 	row["started_by_persona"] = true
 	b.mu.Lock()
-	b.threadOf[sid] = th.ThreadID
-	b.threads[th.ThreadID] = th
-	if b.started == nil {
-		b.started = map[string]*t3codeStarted{}
-	}
-	b.started[th.ThreadID] = &t3codeStarted{thread: th, project: p}
+	launchTracked = false
+	b.launching--
+	b.recordStartedLocked(sid, th, p)
 	b.rememberEffortLocked(th)
 	b.rememberWorktreeLocked(th)
 	b.mu.Unlock()
