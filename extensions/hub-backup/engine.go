@@ -426,7 +426,15 @@ func (e *BackupEngine) preflight(b BuiltinConfig) (preflightResult, *EngineOutco
 		}
 	}
 
-	releaseAndRecord := func(code EngineOutcomeCode, detail string, sandbox bool) (preflightResult, *EngineOutcome) {
+	hubJSONPath := filepath.Join(b.PersonaHome, "hub.json")
+	pg, err := parsePGConfig(hubJSONPath)
+	if err != nil {
+		sandbox := errors.Is(err, os.ErrPermission)
+		code := EngineOutcomePreflightFailed
+		if sandbox {
+			code = EngineOutcomeSandboxBlocked
+		}
+		detail := RedactSensitive(err.Error())
 		e.recordPreflightFailure(b, detail)
 		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
 		_ = lf.Close()
@@ -437,21 +445,17 @@ func (e *BackupEngine) preflight(b BuiltinConfig) (preflightResult, *EngineOutco
 		}
 	}
 
-	hubJSONPath := filepath.Join(b.PersonaHome, "hub.json")
-	pg, err := parsePGConfig(hubJSONPath)
-	if err != nil {
-		sandbox := errors.Is(err, os.ErrPermission)
-		code := EngineOutcomePreflightFailed
-		if sandbox {
-			code = EngineOutcomeSandboxBlocked
-		}
-		return releaseAndRecord(code, RedactSensitive(err.Error()), sandbox)
-	}
-
 	home, _ := e.homeDir()
 	tools, err := e.resolveTools(b, home)
 	if err != nil {
-		return releaseAndRecord(EngineOutcomePreflightFailed, RedactSensitive(err.Error()), false)
+		detail := RedactSensitive(err.Error())
+		e.recordPreflightFailure(b, detail)
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = lf.Close()
+		return preflightResult{}, &EngineOutcome{
+			Code:   EngineOutcomePreflightFailed,
+			Detail: detail,
+		}
 	}
 
 	return preflightResult{pg: pg, tools: tools, lockFile: lf}, nil
