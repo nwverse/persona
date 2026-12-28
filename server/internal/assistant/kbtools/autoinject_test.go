@@ -39,12 +39,12 @@ func TestAssemblyGateReasonOrder(t *testing.T) {
 		got  string
 		want string
 	}{
-		{"meeting wins", AssemblyGateReason(true, true, false, false, false, false), InjectMeetingRoom},
-		{"space policy", AssemblyGateReason(false, true, false, false, false, false), InjectSpacePolicyBlocked},
-		{"classification pending", AssemblyGateReason(false, false, false, true, false, false), InjectTopicUnclassified},
-		{"named space", AssemblyGateReason(false, false, true, true, false, true), InjectSpaceScoped},
-		{"not eligible", AssemblyGateReason(false, false, true, false, false, false), InjectNotEligible},
-		{"eligible", AssemblyGateReason(false, false, true, true, false, false), ""},
+		{"meeting wins", AssemblyGateReason(true, true, false, false, false, false, false), InjectMeetingRoom},
+		{"space policy", AssemblyGateReason(false, true, false, false, false, false, false), InjectSpacePolicyBlocked},
+		{"classification pending", AssemblyGateReason(false, false, false, true, false, false, false), InjectTopicUnclassified},
+		{"named space", AssemblyGateReason(false, false, true, true, false, true, false), InjectSpaceScoped},
+		{"not eligible", AssemblyGateReason(false, false, true, false, false, false, false), InjectNotEligible},
+		{"eligible", AssemblyGateReason(false, false, true, true, false, false, false), ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

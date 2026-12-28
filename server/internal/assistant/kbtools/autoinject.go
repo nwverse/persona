@@ -91,13 +91,16 @@ func NoteAutoInjectReason(ctx context.Context, reason string) { noteInjectReason
 
 // AssemblyGateReason classifies the pre-provider assembly gates without
 // evaluating the provider read. The order mirrors mainFactsSection.
-func AssemblyGateReason(meeting, spaceBlocked, topicKnown, main, leader, inSpace bool) string {
+// pendingClear lets a leader follow-up whose single history row was confirmed
+// clear proceed while classification is still pending; a post-read recheck
+// still discards the section if tagging settles on a sensitive category.
+func AssemblyGateReason(meeting, spaceBlocked, topicKnown, main, leader, inSpace, pendingClear bool) string {
 	switch {
 	case meeting:
 		return InjectMeetingRoom
 	case spaceBlocked:
 		return InjectSpacePolicyBlocked
-	case !topicKnown:
+	case !topicKnown && !(leader && pendingClear):
 		return InjectTopicUnclassified
 	case inSpace:
 		return InjectSpaceScoped
