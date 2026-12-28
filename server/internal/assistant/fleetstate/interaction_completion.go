@@ -201,7 +201,7 @@ func (s InteractionSnapshot) Complete() InteractionCompletion {
 		(s.kind == proto.IxPermission || s.kind == proto.IxQuestion && s.toolName == "AskUserQuestion")
 	// "Answered in the terminal" is read off the transcript or reported by the node, never seen on the screen. The
 	// dialog can still be there, or the next one can have taken its place.
-	resyncScreen = resyncScreen || s.inTerminal && s.answeredBy == "" && !s.hasLocal && !s.noHandBack &&
+	resyncScreen = resyncScreen || s.inTerminal && !s.claimed && s.answeredBy == "" && !s.hasLocal && !s.noHandBack &&
 		(s.kind == proto.IxPermission || s.kind == proto.IxPlan || s.kind == proto.IxQuestion && s.toolName == "AskUserQuestion")
 
 	return InteractionCompletion{

@@ -186,22 +186,24 @@ func TestInteractionSnapshotResyncScreenAfterTerminalEnd(t *testing.T) {
 		tool       string
 		hasLocal   bool
 		noHandBack bool
+		claimed    bool
 		answeredBy string
 		want       bool
 	}{
-		{"permission", proto.IxPermission, "Edit", false, false, "", true},
-		{"plan", proto.IxPlan, "ExitPlanMode", false, false, "", true},
-		{"AskUserQuestion", proto.IxQuestion, "AskUserQuestion", false, false, "", true},
-		{"ordinary question tool", proto.IxQuestion, "ask_user", false, false, "", false},
-		{"permission with a local resolver", proto.IxPermission, "Edit", true, false, "", false},
-		{"permission without a hand-back", proto.IxPermission, "Edit", false, true, "", false},
-		{"permission answered on its card meanwhile", proto.IxPermission, "Edit", false, false, "owner", false},
+		{"permission", proto.IxPermission, "Edit", false, false, false, "", true},
+		{"plan", proto.IxPlan, "ExitPlanMode", false, false, false, "", true},
+		{"AskUserQuestion", proto.IxQuestion, "AskUserQuestion", false, false, false, "", true},
+		{"ordinary question tool", proto.IxQuestion, "ask_user", false, false, false, "", false},
+		{"permission with a local resolver", proto.IxPermission, "Edit", true, false, false, "", false},
+		{"permission without a hand-back", proto.IxPermission, "Edit", false, true, false, "", false},
+		{"permission claimed on its card meanwhile", proto.IxPermission, "Edit", false, false, true, "", false},
+		{"permission the assistant answered", proto.IxPermission, "Edit", false, false, true, "assistant", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ix := testInteraction("ix-terminal", at)
 			ix.Kind, ix.ToolName, ix.NoHandBack = tc.kind, tc.tool, tc.noHandBack
-			got := NewInteractionSnapshot(ix, finishWith(false, false, tc.hasLocal, tc.answeredBy, "", nil, "").EndedInTerminal(true)).Complete()
+			got := NewInteractionSnapshot(ix, finishWith(false, tc.claimed, tc.hasLocal, tc.answeredBy, "", nil, "").EndedInTerminal(true)).Complete()
 			if got.ResyncScreen() != tc.want {
 				t.Fatalf("ResyncScreen = %v, want %v", got.ResyncScreen(), tc.want)
 			}
