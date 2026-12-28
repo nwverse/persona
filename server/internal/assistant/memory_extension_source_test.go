@@ -17,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr"
-	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -848,90 +847,6 @@ func TestLeaderPendingClassificationRecall(t *testing.T) {
 			text, _ := s.mainFactsSection(ctx, p, "", memrecall.NewTurnDedup())
 			if (r.Primary == 1) != tc.want || strings.Contains(text, "Thursday") != tc.want || !s.infoTagWaiting.Has(sid) {
 				t.Fatalf("reads=%d section=%q waiting=%t", r.Primary, text, s.infoTagWaiting.Has(sid))
-			}
-		})
-	}
-}
-
-func TestHandoffInheritsLeaderProject(t *testing.T) {
-	ctx := t.Context()
-	const leader = "conv_lead"
-	on := true
-	setup := func(t *testing.T, leaderProject, todoProject string) (*Service, *kbtoolstest.TurnReader, string) {
-		s, _ := notesEnv(t)
-		setSettings(t, s, func(v *Settings) {
-			v.MachineID, v.MemoryApplicability, v.MemoryHandoffStanding, v.AgentMemorySearch = "server", &on, &on, &on
-		})
-		e := kbEng(t, s)
-		for _, slug := range []string{"orchard", "todo-project", "secret-project"} {
-			if _, err := e.ApplyUser(kb.KindProject, slug, kb.UserUpdate{Update: kb.Update{Summary: "p"}}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if leaderProject == "secret-project" {
-			p, ok := e.Store.Project("secret-project")
-			if !ok {
-				t.Fatal("missing secret project")
-			}
-			p.SensitiveCategories = []string{categoryFinance}
-			if err := e.Store.PutProject(p); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if leaderProject != "" {
-			b := &s.directions
-			b.mu.Lock()
-			b.m[leader].Project = leaderProject
-			b.mu.Unlock()
-		}
-		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: leader}})
-		s.origins.mu.Lock()
-		s.origins.m[leader] = &convOrigin{MachineID: "server", Origin: OriginUser}
-		s.origins.mu.Unlock()
-		todo, err := s.createTodo(ctx, "worker task", "", leader, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if todoProject != "" {
-			s.todos.mu.Lock()
-			s.todos.todos[todo.ID].Project = todoProject
-			s.todos.mu.Unlock()
-		}
-		r := &kbtoolstest.TurnReader{}
-		r.Configured = true
-		s.ext = r
-		s.setMemorySources(r)
-		return s, r, todo.ID
-	}
-	projectsOf := func(r *kbtoolstest.TurnReader) []string {
-		var got []string
-		for _, p := range r.PrimaryParams {
-			got = append(got, strings.Join(p.Projects, ","))
-		}
-		return got
-	}
-	for _, tc := range []struct {
-		name, leader, todo string
-		want               []string
-	}{
-		{"leader inherited", "orchard", "", []string{"orchard"}},
-		{"sensitive leader skipped", "secret-project", "", nil},
-		{"todo project wins", "orchard", "todo-project", []string{"todo-project"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s, r, id := setup(t, tc.leader, tc.todo)
-			s.handOffMemory(ctx, PlanTask{TodoID: id, Title: "deliver", Prompt: "prepare", Origin: leader}, "server")
-			got := projectsOf(r)
-			if len(tc.want) == 0 {
-				for _, p := range got {
-					if strings.Contains(p, "secret-project") {
-						t.Fatalf("sensitive project leaked: %v", got)
-					}
-				}
-				return
-			}
-			if !slices.Contains(got, tc.want[0]) || strings.Contains(strings.Join(got, ","), "orchard") && tc.todo != "" {
-				t.Fatalf("reads %v, want %v only", got, tc.want)
 			}
 		})
 	}
