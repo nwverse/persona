@@ -408,21 +408,25 @@ type PendingPermit struct {
 
 // MeetingRecord tracks one bot meeting attendance attempt / session.
 type MeetingRecord struct {
-	ID             string    `json:"id"`
-	BotID          string    `json:"bot_id"`
-	MeetingID      string    `json:"meeting_id,omitempty"`
-	MeetingNo      string    `json:"meeting_no,omitempty"`
-	Topic          string    `json:"topic,omitempty"`
-	Status         string    `json:"status"` // joining | active | ended | failed
-	EndReason      string    `json:"end_reason,omitempty"`
-	JoinedAt       time.Time `json:"joined_at,omitzero"`
-	EndedAt        time.Time `json:"ended_at,omitzero"`
-	LastActivityAt time.Time `json:"last_activity_at,omitzero"`
-	LinesCount     int       `json:"lines_count,omitempty"`
-	PollPageToken  string    `json:"poll_page_token,omitempty"`
-	SummaryChatID  string    `json:"summary_chat_id,omitempty"`
-	Summary        string    `json:"summary,omitempty"`
-	Error          string    `json:"error,omitempty"`
+	ID        string `json:"id"`
+	BotID     string `json:"bot_id"`
+	MeetingID string `json:"meeting_id,omitempty"`
+	MeetingNo string `json:"meeting_no,omitempty"`
+	// CalendarEventID is the Feishu calendar instance event_id that triggered an
+	// auto-join (including recurring-instance suffix). It lets auto-join dedup
+	// survive extension/hub restarts without a new store. Manual joins leave it empty.
+	CalendarEventID string    `json:"calendar_event_id,omitempty"`
+	Topic           string    `json:"topic,omitempty"`
+	Status          string    `json:"status"` // joining | active | ended | failed
+	EndReason       string    `json:"end_reason,omitempty"`
+	JoinedAt        time.Time `json:"joined_at,omitzero"`
+	EndedAt         time.Time `json:"ended_at,omitzero"`
+	LastActivityAt  time.Time `json:"last_activity_at,omitzero"`
+	LinesCount      int       `json:"lines_count,omitempty"`
+	PollPageToken   string    `json:"poll_page_token,omitempty"`
+	SummaryChatID   string    `json:"summary_chat_id,omitempty"`
+	Summary         string    `json:"summary,omitempty"`
+	Error           string    `json:"error,omitempty"`
 }
 
 var pageTokenParamRe = regexp.MustCompile(`(?i)([?&]page_token=)[^&\s"'<>]+`)

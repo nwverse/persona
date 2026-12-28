@@ -441,6 +441,11 @@ func MatchesTitle(cfg store.MeetingConfig, title string) bool {
 // JoinOptions carries optional per-meeting overrides when joining a live meeting.
 type JoinOptions struct {
 	SummaryChatID string
+	// CalendarEventID is the calendar instance that triggered an auto-join. It is
+	// persisted on the meeting record so a later scan after restart can tell the
+	// same instance apart from the next occurrence of a recurring meeting. Manual
+	// joins leave it empty and are never blocked by calendar dedup.
+	CalendarEventID string
 }
 
 // JoinByInvite handles vc.bot.meeting_invited_v1 for one bot (owner-only when OwnerOpenID is set).
@@ -451,7 +456,7 @@ func (m *Manager) JoinByInvite(ctx context.Context, bot store.BotConfig, client 
 	if owner := strings.TrimSpace(bot.OwnerOpenID); owner != "" && strings.TrimSpace(ev.Inviter.OpenID) != owner {
 		return store.MeetingRecord{}, fmt.Errorf("meeting invite ignored: inviter %q is not owner", ev.Inviter.OpenID)
 	}
-	return m.join(ctx, bot, client, ev.CallID, feishu.ExtractMeetingNo(ev.MeetingNo), "", ev.Topic, ev.MeetingID, ev.InviterName, ev.Inviter.OpenID, "")
+	return m.join(ctx, bot, client, ev.CallID, feishu.ExtractMeetingNo(ev.MeetingNo), "", ev.Topic, ev.MeetingID, ev.InviterName, ev.Inviter.OpenID, "", "")
 }
 
 // JoinByNumber joins a live meeting by 9-digit meeting number (manual MCP tool or calendar auto-join).
@@ -469,10 +474,10 @@ func (m *Manager) JoinByNumberWithOptions(ctx context.Context, bot store.BotConf
 	if summaryChatID != "" && !feishu.ValidChatID(summaryChatID) {
 		return store.MeetingRecord{}, fmt.Errorf("invalid Feishu summary_chat_id %q (expected oc_...)", opts.SummaryChatID)
 	}
-	return m.join(ctx, bot, client, "", no, password, topic, "", "", "", summaryChatID)
+	return m.join(ctx, bot, client, "", no, password, topic, "", "", "", summaryChatID, strings.TrimSpace(opts.CalendarEventID))
 }
 
-func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.Client, callID, meetingNo, password, topic, hintMeetingID, inviterName, inviterOpenID, summaryChatID string) (store.MeetingRecord, error) {
+func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.Client, callID, meetingNo, password, topic, hintMeetingID, inviterName, inviterOpenID, summaryChatID, calendarEventID string) (store.MeetingRecord, error) {
 	summaryChatID = strings.TrimSpace(summaryChatID)
 	if summaryChatID != "" && !feishu.ValidChatID(summaryChatID) {
 		return store.MeetingRecord{}, fmt.Errorf("invalid Feishu summary_chat_id %q (expected oc_...)", summaryChatID)
@@ -539,13 +544,14 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 
 	meetingID, err := client.BotJoinMeeting(ctx, callID, meetingNo, password)
 	rec := store.MeetingRecord{
-		ID:            store.NewID("mt"),
-		BotID:         bot.ID,
-		MeetingID:     meetingID,
-		MeetingNo:     meetingNo,
-		Topic:         topic,
-		SummaryChatID: summaryChatID,
-		JoinedAt:      m.now().UTC(),
+		ID:              store.NewID("mt"),
+		BotID:           bot.ID,
+		MeetingID:       meetingID,
+		MeetingNo:       meetingNo,
+		CalendarEventID: calendarEventID,
+		Topic:           topic,
+		SummaryChatID:   summaryChatID,
+		JoinedAt:        m.now().UTC(),
 	}
 	if err != nil {
 		releaseReservation()
@@ -1174,6 +1180,15 @@ func (m *Manager) ScanAutoJoinWithSummary(ctx context.Context, bots []store.BotC
 			continue
 		}
 
+		// Persisted attendance dedup survives hub/extension restarts. Build it once
+		// per bot scan from the meeting records already on disk; no separate store.
+		var attendance *calendarAttendanceIndex
+		if m.store != nil {
+			attendance = newCalendarAttendanceIndex(m.store.ListMeetings(bot.ID))
+		} else {
+			attendance = newCalendarAttendanceIndex(nil)
+		}
+
 		botJoined := 0
 		for _, mt := range upcoming {
 			if !MatchesTitle(bot.Meeting, mt.Summary) {
@@ -1186,16 +1201,24 @@ func (m *Manager) ScanAutoJoinWithSummary(ctx context.Context, bots []store.BotC
 			m.mu.Lock()
 			_, already := m.seenEvents[mt.EventID]
 			m.mu.Unlock()
-			if already {
+			if already || attendance.contains(mt) {
 				continue
 			}
-			if _, err := m.JoinByNumber(ctx, bot, client, mt.MeetingNo, "", mt.Summary); err != nil {
+			rec, err := m.JoinByNumberWithOptions(ctx, bot, client, mt.MeetingNo, "", mt.Summary, JoinOptions{
+				CalendarEventID: mt.EventID,
+			})
+			if err != nil {
+				// A failed join (e.g. "meeting not started yet", code 121014) must
+				// stay retryable: failed records are excluded from attendance dedup.
 				m.logf("feishu-bots [%s]: auto-join meeting %s (%s) skipped: %v", bot.ID, mt.MeetingNo, mt.Summary, err)
 				continue
 			}
 			m.mu.Lock()
 			m.seenEvents[mt.EventID] = now
 			m.mu.Unlock()
+			// The join record already carries CalendarEventID; update the local
+			// index too so later iterations/scans in this process dedup immediately.
+			attendance.add(rec)
 			botJoined++
 			summary.Joined++
 			break // one meeting per bot at a time
