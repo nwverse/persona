@@ -83,6 +83,9 @@ func (t *Translator) Row(line []byte) []map[string]any {
 			text := strings.TrimSpace(b.Text)
 			if b.Type == "text" && (strings.HasPrefix(text, "<command-name>/compact</command-name>") || isCompactCommandText(text)) {
 				if w := t.compact.Load(); w != nil {
+					if !w.accepts(r.Timestamp) {
+						return nil
+					}
 					w.command = true
 				}
 			}
@@ -150,7 +153,9 @@ func (t *Translator) Row(line []byte) []map[string]any {
 	case "system":
 		switch r.Subtype {
 		case "compact_boundary":
-			t.finishCompact(true)
+			if w := t.compact.Load(); w != nil && (!w.accepts(r.Timestamp) || !t.finishCompact(w)) {
+				return nil // stale boundaries must not reach the node either
+			}
 			return []map[string]any{{"type": "system", "subtype": "compact_boundary", "compact_metadata": map[string]any{"post_tokens": r.Compact.Post}}}
 		case "turn_duration":
 			return t.end(t.lastText, t.apiError, r.Timestamp)
@@ -177,10 +182,9 @@ func (t *Translator) end(text string, failed bool, timestamp string) []map[strin
 	if !t.busy {
 		return nil
 	}
-	if w := t.compact.Load(); w != nil && !w.command {
+	if w := t.compact.Load(); w != nil && (!w.command || !w.accepts(timestamp) || !t.finishCompact(w)) {
 		return nil
 	}
-	t.finishCompact(false)
 	t.busy, t.apiPending, t.apiRequestAt = false, false, time.Time{}
 	if t.undelivered != "" {
 		text, failed, t.undelivered = t.undelivered, true, ""
@@ -221,6 +225,10 @@ func (t *Translator) Undelivered(err error, count int) []map[string]any {
 		return append(t.start(), t.end("Request interrupted by user", false, "")...)
 	}
 	note := "Interactive Claude Code did not get your message (" + err.Error() + "). Send it again."
+	if errors.Is(err, errCompactRetired) {
+		// The watcher is exiting. No later idle event can flush a deferred error.
+		return append(t.start(), t.end(note, true, "")...)
+	}
 	if count > 1 {
 		note = fmt.Sprintf("Interactive Claude Code did not get your last %d messages (%v). Send them again.", count, err)
 	}

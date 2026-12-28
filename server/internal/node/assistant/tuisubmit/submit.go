@@ -42,7 +42,17 @@ func WithClaudeScreen(read screenReader) Option {
 			if err != nil {
 				return "", err
 			}
-			code, _ := screen.CheckClaude(ansi)
+			code, in := screen.CheckClaude(ansi)
+			if protected, ok := ctx.Value(preserveDraftKey{}).(*bool); ok && *protected {
+				// A failed command can still be in the box. Neither it nor a
+				// replacement draft belongs to the next message's Enter retry.
+				if code == screen.InputDraft || code == "" && !in.Box {
+					return "waiting for an empty input box", nil
+				}
+				if code == "" {
+					*protected = false
+				}
+			}
 			return code, nil
 		}
 	}

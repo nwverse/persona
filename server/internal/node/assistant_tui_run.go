@@ -91,10 +91,12 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 	}
 	b.out.Emit(map[string]any{"type": "system", "subtype": tuiReadySubtype})
 	inputs := make(chan []byte, 256)
+	writer := b.submitter().WithCompactRecovery(b.tm, tuiPane, b.screens, cancel)
+	defer writer.KeepPending(inputs)
 	submitted := make(chan struct{})
 	go func() {
 		defer close(submitted)
-		b.submitter().WithCompactRecovery(b.tm, tuiPane, b.screens, cancel).Loop(ctx, b.replayInputs, inputs)
+		writer.Loop(ctx, b.replayInputs, inputs)
 	}()
 	for _, l := range pending {
 		inputs <- l
