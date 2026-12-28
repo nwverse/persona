@@ -1481,7 +1481,7 @@ export class ClientConnectionController {
   }
 
   private applyPinRotationAnnouncement(data: Record<string, Object>): boolean {
-    if (!this.model.profile.pin || this.model.activeRouteVia) return true;
+    if (!this.model.profile.pin) return true;
     const activeUrl = this.hasAuthenticatedPinTransport();
     if (!activeUrl) return true;
     if (!Wire.has(data, 'fp')) return true;
@@ -1515,7 +1515,7 @@ export class ClientConnectionController {
       sshReconciled = false;
     }
     const transport = this.repository?.transport;
-    if (transport && typeof transport.updatePinSet === 'function' &&
+    if (!this.model.activeRouteVia && transport && typeof transport.updatePinSet === 'function' &&
       (this.activeRouteProxied || !!candidateTlsPin(rotated.primary, false, activeUrl, this.model.profile.tlsPort || 0))) {
       transport.updatePinSet(rotated.primary, rotated.next);
     }
@@ -1934,8 +1934,7 @@ export class ClientConnectionController {
           if (helloCurrent()) await this.host.hydrateSessionListAfterHello(generation, scope);
         }).then(async (): Promise<void> => { if (helloCurrent()) await this.host.flushNotification(); }).then((): void => { if (helloCurrent()) void this.model.drainAutoSendOfflineQueue(); }).catch((error: Error): void => { if (helloCurrent()) this.failure(error); });
       } else if (type === 'endpoints') {
-        if (!this.applyPinRotationAnnouncement(data)) return;
-        this.applyMeshRelayPinRotation(data);
+        this.applyPinRotationAnnouncement(data);
       } else if (type === FEATURES_CHANGED) {
         // The socket stayed up: only what follows from the features changes, nothing else a hello starts.
         if (!this.model.connected) return;

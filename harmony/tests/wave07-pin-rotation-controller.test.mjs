@@ -249,16 +249,22 @@ test('hello pin rotation stages, refuses MITM/malformed, promotes fp_next -> fp,
   });
   assert.deepEqual(reloaded.profile.viaPinNexts, { 'https://relay-1.example.com:18662/': VIA_PIN_1_NEXT });
 
-  // 7. Via relay route: hello refuses primary pin mutation and never clobbers relay transport or viaPins/viaPinNexts
+  // 7. Authenticated HTTPS relay (`activeRouteVia = true`): forwarded center `hello` DOES persist center
+  //    `pin`/`pinNext` rotation (docs/server/mesh.md:102) while NEVER clobbering the live relay transport's
+  //    pin set or `viaPins`/`viaPinNexts`.
   const beforeViaUpdates = pinUpdates.length;
+  model.activeUrl = 'https://relay-1.example.com:18662/';
   model.activeRouteVia = true;
   model.event(JSON.stringify({ type: 'hello', hub_id: HUB_ID, fp: PIN_B, fp_next: PIN_C }));
   await new Promise(r => setImmediate(r));
   assert.equal(model.profile.pin, PIN_B);
-  assert.equal(model.profile.pinNext, '');
+  assert.equal(model.profile.pinNext, PIN_C);
   assert.equal(model.profile.viaPins['https://relay-1.example.com:18662/'], VIA_PIN_1);
   assert.equal(model.profile.viaPinNexts['https://relay-1.example.com:18662/'], VIA_PIN_1_NEXT);
-  assert.equal(pinUpdates.length, beforeViaUpdates);
+  assert.equal(pinUpdates.length, beforeViaUpdates, 'relay transport pin set must not be overwritten with center pins');
+  const storedAfterVia = JSON.parse(await model.local.get('profiles'));
+  assert.equal(storedAfterVia.profiles[0].pin, PIN_B);
+  assert.equal(storedAfterVia.profiles[0].pinNext, PIN_C);
 });
 
 test('P1 #1: plaintext LAN http:// hello and stale scope/demo hellos never mutate or persist profile pins', async t => {
@@ -695,11 +701,18 @@ test('ma-review P1: helloFeaturesList advertises endpoints and live endpoints ev
   assert.equal(model.profile.pinNext, '');
   assert.deepEqual(pinUpdates.at(-1), { p: PIN_B, pn: '' });
 
-  // 8. Plaintext LAN `http://`, demo mode, and `activeRouteVia` MUST reject center pin rotation via `endpoints`.
+  // 8. Plaintext `http://` (direct or via) and demo mode MUST reject center pin rotation via `endpoints`;
+  //    authenticated HTTPS relay (`activeRouteVia = true`) MUST persist center `prepare` + `commit` without
+  //    calling `transport.updatePinSet` with center pins or touching `viaPins`/`viaPinNexts`.
   const updatesBeforeBlocked = pinUpdates.length;
   model.activeUrl = 'http://192.168.1.10:18660/';
   model.event(JSON.stringify({ type: 'endpoints', endpoints: [], fp: PIN_B, fp_next: PIN_C }));
   assert.equal(model.profile.pinNext, '');
+
+  model.activeRouteVia = true;
+  model.event(JSON.stringify({ type: 'endpoints', endpoints: [], fp: PIN_B, fp_next: PIN_C }));
+  assert.equal(model.profile.pinNext, '', 'plaintext http:// relay must still fail closed');
+  model.activeRouteVia = false;
 
   model.activeUrl = 'https://192.0.2.10:18662/';
   model.demo = true;
@@ -707,10 +720,25 @@ test('ma-review P1: helloFeaturesList advertises endpoints and live endpoints ev
   assert.equal(model.profile.pinNext, '');
   model.demo = false;
 
+  model.activeUrl = 'https://relay-1.example.com:18662/';
   model.activeRouteVia = true;
   model.event(JSON.stringify({ type: 'endpoints', endpoints: [], fp: PIN_B, fp_next: PIN_C }));
+  await new Promise(r => setImmediate(r));
+  assert.equal(model.profile.pin, PIN_B);
+  assert.equal(model.profile.pinNext, PIN_C);
+  assert.equal(pinUpdates.length, updatesBeforeBlocked, 'relay transport must not receive center prepare pins');
+
+  model.event(JSON.stringify({ type: 'endpoints', endpoints: [], fp: PIN_C }));
+  await new Promise(r => setImmediate(r));
+  assert.equal(model.profile.pin, PIN_C);
   assert.equal(model.profile.pinNext, '');
-  assert.equal(pinUpdates.length, updatesBeforeBlocked);
+  assert.equal(model.profile.viaPins['https://relay-1.example.com:18662/'], VIA_PIN_1);
+  assert.equal(model.profile.viaPinNexts['https://relay-1.example.com:18662/'], VIA_PIN_1_NEXT);
+  assert.equal(pinUpdates.length, updatesBeforeBlocked, 'relay transport must not receive center commit pins');
+  assert.equal(model.connection.routeCandidates(model.profile)[0].pin, PIN_C);
+  const persistedViaCenterCommit = JSON.parse(await model.local.get('profiles'));
+  assert.equal(persistedViaCenterCommit.profiles[0].pin, PIN_C);
+  assert.equal(persistedViaCenterCommit.profiles[0].pinNext, '');
 
   // 9. Unadoptable SSH promotion on `endpoints` triggers controlled reconnect('route').
   const { model: sshFallbackModel } = createModel(t);
@@ -727,7 +755,7 @@ test('ma-review P1: helloFeaturesList advertises endpoints and live endpoints ev
   assert.deepEqual(reasons, ['route']);
 });
 
-test('ma-review P2: hello.mesh.hubs[] and endpoints.mesh.hubs[] advance relay viaPins/viaPinNexts across A->B->C cutover safely', async t => {
+test('ma-review P2: hello.mesh.hubs[] advances relay viaPins/viaPinNexts across A->B->C cutover safely', async t => {
   const relay1Url = 'https://relay-1.example.com:18662/';
   const relay1IpUrl = 'https://203.0.113.10:18662/';
   const relay2Url = 'https://relay-2.example.com:18662/';
@@ -824,14 +852,17 @@ test('ma-review P2: hello.mesh.hubs[] and endpoints.mesh.hubs[] advance relay vi
   assert.equal(storedAfterStep1.profiles[0].viaPins[relay1Url], VIA_PIN_1_NEXT);
   assert.equal(storedAfterStep1.profiles[0].viaPinNexts[relay1Url], VIA_PIN_3);
 
-  // 3. Malformed / non-string fp_next for relay-1 preserves staged C while relay-2 still stages PIN_C cleanly.
+  // 3. On a subsequent `hello.mesh.hubs[]` (real server wire shape — `endpoints` has no `mesh` field):
+  //    malformed / non-string fp_next for relay-1 preserves staged C while relay-2 still stages PIN_C cleanly,
+  //    and overlapping conflicting hub claims fail closed.
   model.event(JSON.stringify({
-    type: 'endpoints',
-    endpoints: [],
+    type: 'hello',
+    hub_id: HUB_ID,
+    fp: PIN_A,
     mesh: {
       hubs: [
-        { hub_id: 'relay-hub-1', center: false, endpoints: [relay1Url], tls_port: 18662, fp: VIA_PIN_1_NEXT, fp_next: 12345 },
-        { hub_id: 'relay-hub-2', center: false, endpoints: [relay2Url], tls_port: 18662, fp: VIA_PIN_2, fp_next: PIN_C }
+        { hub_id: 'relay-hub-1', center: false, online: true, endpoints: [relay1Url], tls_port: 18662, fp: VIA_PIN_1_NEXT, fp_next: 12345 },
+        { hub_id: 'relay-hub-2', center: false, online: true, endpoints: [relay2Url], tls_port: 18662, fp: VIA_PIN_2, fp_next: PIN_C }
       ]
     }
   }));

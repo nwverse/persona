@@ -456,4 +456,47 @@ test('reconcileMeshRelayPins enforces hub isolation, tlsPort scoping, rotation c
   assert.equal(cutover.changed, true);
   assert.deepEqual(cutover.viaPins, { [r1]: VIA_PIN_2, [r1Ip]: VIA_PIN_2 });
   assert.deepEqual(cutover.viaPinNexts, {});
+
+  // 5. Order-independent fail-closed rejection on overlapping canonical URLs across distinct member hubIds:
+  //    reversing row order produces identical rejection for the conflicted URL while allowing non-conflicting siblings.
+  const r2 = 'https://relay-2.example.com:18662/';
+  const conflictPins = { [r1]: VIA_PIN_1, [r2]: VIA_PIN_2 };
+  const conflictNexts = { [r1]: VIA_PIN_1_NEXT };
+  const hubClaimA = {
+    hubId: 'relay-a', center: false, endpoints: ['https://RELAY-1.example.com:18662'], tlsPort: 18662,
+    hasFp: true, fp: VIA_PIN_1_NEXT, hasValidFpNext: true, fpNext: PIN_B
+  };
+  const hubClaimB = {
+    hubId: 'relay-b', center: false, endpoints: ['https://relay-1.example.com:18662/'], tlsPort: 18662,
+    hasFp: true, fp: VIA_PIN_1_NEXT, hasValidFpNext: true, fpNext: PIN_C
+  };
+  const siblingClean = {
+    hubId: 'relay-clean', center: false, endpoints: [r2], tlsPort: 18662,
+    hasFp: true, fp: VIA_PIN_2, hasValidFpNext: true, fpNext: PIN_A
+  };
+  const forward = reconcileMeshRelayPins(HUB_ID, conflictPins, conflictNexts, [hubClaimA, hubClaimB, siblingClean]);
+  const reversed = reconcileMeshRelayPins(HUB_ID, conflictPins, conflictNexts, [siblingClean, hubClaimB, hubClaimA]);
+  assert.deepEqual(forward, reversed, 'reconcileMeshRelayPins must be permutation-invariant');
+  assert.equal(forward.changed, true);
+  assert.deepEqual(forward.updatedKeys, [r2]);
+  assert.equal(forward.viaPins[r1], VIA_PIN_1, 'ambiguous overlapping URL must fail closed');
+  assert.equal(forward.viaPinNexts[r1], VIA_PIN_1_NEXT, 'ambiguous overlapping URL must keep staged pin intact');
+  assert.equal(forward.viaPins[r2], VIA_PIN_2);
+  assert.equal(forward.viaPinNexts[r2], PIN_A);
+
+  // Even when a second distinct hubId announces the exact same pin on the same URL, distinct hubId overlap fails closed.
+  const samePinDistinctHubsA = reconcileMeshRelayPins(HUB_ID, { [r1]: VIA_PIN_1 }, { [r1]: VIA_PIN_1_NEXT }, [
+    { hubId: 'relay-a', center: false, endpoints: [r1], tlsPort: 18662, hasFp: true, fp: VIA_PIN_1_NEXT, hasValidFpNext: true, fpNext: PIN_B },
+    { hubId: 'relay-b', center: false, endpoints: [r1], tlsPort: 18662, hasFp: true, fp: VIA_PIN_1_NEXT, hasValidFpNext: true, fpNext: PIN_B }
+  ]);
+  assert.equal(samePinDistinctHubsA.changed, false);
+  assert.equal(samePinDistinctHubsA.viaPins[r1], VIA_PIN_1);
+
+  // Same hubId appearing twice with chained/conflicting announcements also fails closed in both orders (no sequential chaining).
+  const chained1 = { hubId: 'relay-a', center: false, endpoints: [r1], tlsPort: 18662, hasFp: true, fp: VIA_PIN_1_NEXT, hasValidFpNext: true, fpNext: PIN_B };
+  const chained2 = { hubId: 'relay-a', center: false, endpoints: [r1], tlsPort: 18662, hasFp: true, fp: PIN_B, hasValidFpNext: true, fpNext: PIN_C };
+  const sameHubFwd = reconcileMeshRelayPins(HUB_ID, { [r1]: VIA_PIN_1 }, { [r1]: VIA_PIN_1_NEXT }, [chained1, chained2]);
+  const sameHubRev = reconcileMeshRelayPins(HUB_ID, { [r1]: VIA_PIN_1 }, { [r1]: VIA_PIN_1_NEXT }, [chained2, chained1]);
+  assert.deepEqual(sameHubFwd, sameHubRev);
+  assert.equal(sameHubFwd.changed, false);
 });
