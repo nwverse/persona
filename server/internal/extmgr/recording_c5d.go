@@ -140,12 +140,13 @@ func (h *Manager) admitRecordingRequest(w http.ResponseWriter, r *http.Request, 
 var recordingSlot = moduleslot.Contract{ID: recordingExtensionID, Prefix: "recordings", Routes: assistantwire.MigratableRecordingRoutes,
 	Hub: []string{extension.ScopeKBRead, extension.ScopeModels}}
 
-// tellRecordingPackaged tells the shared runtime whether the slot holds the complete official package. marketSpec answers
-// from the saved markets, so a start without a network knows it too.
+// tellRecordingPackaged tells the shared runtime whether the slot holds the complete official package, switched on with
+// what the module needs of it. marketSpec answers from the saved markets, so a start without a network knows it too.
 func (h *Manager) tellRecordingPackaged(reg *extension.Registry) {
 	p := reg.SnapshotExact(recordingExtensionID)
-	h.recordingRuntime().SetPackaged(p != nil && recordingSlot.Complete(p.Full) &&
-		approvedModuleProvider(modapi.ExtensionModule{ID: recordingExtensionID}, p.Record, h.marketSpec))
+	h.recordingRuntime().SetPackaged(p != nil && recordingSlot.Complete(p.Full) && slices.ContainsFunc(modapi.ExtensionModules(), func(m modapi.ExtensionModule) bool {
+		return approvedModuleProvider(m, p.Record, h.marketSpec) && h.moduleProviderOn(m, p)
+	}))
 }
 
 // heldInstallRefusal is the registry's HeldInstall: only recording's package may go in while its module is off.

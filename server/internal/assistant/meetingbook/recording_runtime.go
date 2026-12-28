@@ -115,7 +115,7 @@ type RecordingRuntime struct {
 
 	on                bool        // the module was on when the manager started
 	compiled          bool        // this build has the built-in program
-	packaged          atomic.Bool // the official package is installed (SetPackaged)
+	packaged          atomic.Bool // the official package is installed and on (SetPackaged)
 	selected          WriterMode
 	selectErr         error
 	ports             *Ports
@@ -174,8 +174,8 @@ func (r *RecordingRuntime) ModuleOn() bool { return r != nil && r.on }
 // Compiled reports whether the built-in program could supply recording.
 func (r *RecordingRuntime) Compiled() bool { return r != nil && r.compiled }
 
-// SetPackaged tells whether the recording slot holds the complete official package. Only the extension manager, which
-// owns the slot, calls it.
+// SetPackaged tells whether the recording slot holds the complete official package, switched on. Only the extension
+// manager, which owns the slot, calls it.
 func (r *RecordingRuntime) SetPackaged(packaged bool) {
 	if r != nil {
 		r.packaged.Store(packaged)

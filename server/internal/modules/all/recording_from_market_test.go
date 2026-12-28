@@ -149,6 +149,7 @@ type marketRecording struct {
 	store *marketRecordingStore
 	ca    string
 	srv   *httptest.Server
+	svc   *assistant.Service
 	stop  func()
 }
 
@@ -275,6 +276,7 @@ func (m *marketRecording) restart() {
 		RecordingCapture: func() any { return svc.RecordingCapture() },
 	})
 	svc.SetExtensions(manager)
+	m.svc = svc
 	// The knowledge base opens on its own, here before the extensions are loaded.
 	svc.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/v1/kb/recordings", nil))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -384,6 +386,9 @@ func (m *marketRecording) absent(when string) {
 			m.t.Fatalf("%s: %s: %d %v, want 404", when, route, code, out)
 		}
 	}
+	if m.svc.RecordingRuntime().Enabled() { // what offers the room tools
+		m.t.Fatalf("%s: the assistant still has recording", when)
+	}
 }
 
 func (m *marketRecording) row() extension.Record {
@@ -482,6 +487,42 @@ func TestRecordingTakesOverTheBuiltInsRow(t *testing.T) {
 		t.Fatalf("the package did not take the built-in's row over: %+v", row)
 	}
 	m.answers("the adopted row")
+}
+
+// On a build without the built-in, the package's own switches are what turns recording off: with the extension or its API
+// off, recording is as absent as without the package, also after a restart, and back on it works without one.
+func TestRecordingFollowsThePackagesSwitches(t *testing.T) {
+	withoutBuiltInRecording(t)
+	for name, path := range map[string]string{
+		"extension":    "/api/v1/extensions/recording/-/enabled",
+		"contribution": "/api/v1/extensions/recording/-/contributions/api/recording",
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newMarketRecording(t, nil)
+			m.save(db.ModuleSwitch{Enabled: []string{"recording"}})
+			m.restart()
+			m.install()
+			m.answers("installed")
+			turn := func(on bool) {
+				t.Helper()
+				if code, out := m.call("PUT", path, fmt.Sprintf(`{"enabled":%v}`, on)); code != http.StatusOK {
+					t.Fatalf("switching the %s to %v: %d %v", name, on, code, out)
+				}
+			}
+			turn(false)
+			m.absent("switched off")
+			m.stored("switched off", kb.PausedModuleOff)
+			turn(true)
+			m.answers("switched on again")
+
+			turn(false)
+			m.restart()
+			m.absent("restarted while off")
+			m.stored("restarted while off", kb.PausedModuleOff)
+			turn(true)
+			m.answers("switched on after the restart")
+		})
+	}
 }
 
 // The module can be on with nothing that supplies it: the routes are unknown, not unavailable.

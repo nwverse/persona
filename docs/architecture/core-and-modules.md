@@ -721,10 +721,11 @@ composition-root metadata and `modapi.ExtensionModules()` entry preserve `featur
   the per-run UDS host bridges in `server/internal/extmgr/`.
 - **Who supplies recording** (#38391): the built-in program, or on a build without it (`persona_without_recording`,
   `persona_core_only`) the installed official package. `RecordingRuntime.Enabled` is the one answer: the module was on
-  when the manager started, and one of the two is there. The assistant starts before the extension registry loads, so the
-  manager tells the shared runtime about the package (`SetPackaged`) after the load and whenever the slot changes; code
-  asks when it needs the answer and never keeps it. The package counts when it passes `approvedModuleProvider` and
-  the recording contract (`moduleslot.Contract.Complete`), judged from the saved markets so that a start without a network works. The writer
+  when the manager started, and one of the two is there. The assistant starts before the extension registry loads, so
+  the manager tells the shared runtime about the package (`SetPackaged`) after the load and whenever the slot changes;
+  code asks when it needs the answer and never keeps it. The package counts while it is on with its `api/recording`
+  contribution (`moduleProviderOn`) and passes `approvedModuleProvider` and the recording contract
+  (`moduleslot.Contract.Complete`), judged from the saved markets so that a start without a network works. The writer
   selection, the directory check and readiness are the same for both, and there is still one writer.
 - **Installing it on a build without the built-in** (`moduleslot.InstallRefusal`): recording is off by default, so
   confirming the official package also turns the module on, through the same write as the switch in Settings. The module
