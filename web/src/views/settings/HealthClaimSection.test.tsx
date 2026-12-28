@@ -265,6 +265,8 @@ describe("HealthClaimSection", () => {
     { label: "non-health extension", ext: { ...OFFICIAL_HEALTH, id: "example-extension", name: "Example", origin: "market:official/example-extension" } },
     { label: "built-in health", ext: { ...OFFICIAL_HEALTH, source: "builtin", origin: undefined } },
     { label: "third-party market health", ext: { ...OFFICIAL_HEALTH, origin: "market:thirdparty/health" } },
+    { label: "signed third-party health", ext: { ...OFFICIAL_HEALTH, origin: "market:thirdparty/health", market: "thirdparty", market_signature: { state: "signed", key_id: "abcdef1234567890" } } },
+    { label: "spoofed official market id with non-official signature", ext: { ...OFFICIAL_HEALTH, origin: "market:official/health", market: "official", market_signature: { state: "market_invalid" } } },
     { label: "local file health", ext: { ...OFFICIAL_HEALTH, origin: "file:/tmp/health.tar.gz" } },
     { label: "attached health", ext: { ...OFFICIAL_HEALTH, attached: { online: true } } },
   ])("renders nothing and makes zero claim requests for $label", async ({ ext }) => {
@@ -621,5 +623,24 @@ describe("HealthClaimSection", () => {
     await flush();
     expect(host.querySelector<HTMLButtonElement>('[data-testid="health-claim-resume-btn"]')!.disabled).toBe(true);
     expect(host.querySelector<HTMLButtonElement>('[data-testid="health-claim-abort-open-btn"]')!.disabled).toBe(true);
+  });
+
+  it("renders takeover UI for official health installed under a hashed market id via market_signature", async () => {
+    statusResponse = { status: 200, body: BASE_LEGACY_VIEW };
+    renderDetail({
+      ...OFFICIAL_HEALTH,
+      market: "a1b2c3d4e5",
+      origin: "market:a1b2c3d4e5/health",
+      market_signature: { state: "official", key_id: "0123456789abcdef" },
+    });
+    await flush();
+
+    expect(claimDisclosureButton()).not.toBeNull();
+    expect(claimRequests()).toHaveLength(1);
+    expect(claimRequests()[0].method).toBe("GET");
+    act(() => claimDisclosureButton()!.click());
+    await flush();
+    expect(host.querySelector('[data-health-claim-state="LEGACY"]')).not.toBeNull();
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="health-claim-preflight-btn"]')).not.toBeNull();
   });
 });
