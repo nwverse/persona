@@ -216,6 +216,7 @@ export function UsageMap({ machine, focus, pollMs = 1000 }: { machine: Machine; 
   const busyRef = useRef(false);
   const overviewSeqRef = useRef(0);
   const folderSeqRef = useRef(new Map<string, number>());
+  const inventorySeqRef = useRef(new Map<string, number>());
 
   const isScopeCurrent = useCallback(
     (epoch: number, targetMid: string) => mountedRef.current && scopeEpochRef.current === epoch && midRef.current === targetMid,
@@ -229,6 +230,7 @@ export function UsageMap({ machine, focus, pollMs = 1000 }: { machine: Machine; 
       scopeEpochRef.current += 1;
       overviewSeqRef.current += 1;
       folderSeqRef.current.clear();
+      inventorySeqRef.current.clear();
       busyRef.current = false;
       ctrl.current?.abort();
     };
@@ -239,6 +241,7 @@ export function UsageMap({ machine, focus, pollMs = 1000 }: { machine: Machine; 
     scopeEpochRef.current += 1;
     overviewSeqRef.current += 1;
     folderSeqRef.current.clear();
+    inventorySeqRef.current.clear();
     busyRef.current = false;
     ctrl.current?.abort();
     ctrl.current = new AbortController();
@@ -351,14 +354,16 @@ export function UsageMap({ machine, focus, pollMs = 1000 }: { machine: Machine; 
       const epoch = scopeEpochRef.current;
       for (const p of list) {
         const key = providerKey(p);
+        const seq = (inventorySeqRef.current.get(key) ?? 0) + 1;
+        inventorySeqRef.current.set(key, seq);
         setInventories((m) => new Map(m).set(key, { state: m.get(key)?.inv ? "ok" : "loading", inv: m.get(key)?.inv }));
         fetchInventory(p, mid, { refresh, signal: signal() })
           .then((inv) => {
-            if (!isScopeCurrent(epoch, mid)) return;
+            if (!isScopeCurrent(epoch, mid) || inventorySeqRef.current.get(key) !== seq) return;
             setInventories((m) => new Map(m).set(key, { state: "ok", inv: { ...inv, items: inv.items ?? [] } }));
           })
           .catch((e) => {
-            if (isAbort(e) || !isScopeCurrent(epoch, mid)) return;
+            if (isAbort(e) || !isScopeCurrent(epoch, mid) || inventorySeqRef.current.get(key) !== seq) return;
             setInventories((m) => new Map(m).set(key, { state: "failed", text: usageFailure(e).text, inv: m.get(key)?.inv }));
           });
       }
@@ -650,12 +655,13 @@ export function UsageMap({ machine, focus, pollMs = 1000 }: { machine: Machine; 
         else overview = true;
       }
       if (overview) {
+        const seq = ++overviewSeqRef.current;
         try {
           await pollUsage(mid, "", {
             signal: signal(),
             intervalMs: pollMs,
             onReport: (r) => {
-              if (isScopeCurrent(epoch, mid)) mergeOverview(r);
+              if (isScopeCurrent(epoch, mid) && overviewSeqRef.current === seq) mergeOverview(r);
             },
           });
         } catch {
@@ -980,7 +986,7 @@ export function UsageMap({ machine, focus, pollMs = 1000 }: { machine: Machine; 
             const jobId = job.id;
             void cancelJob(job.provider, targetMid, jobId).then(() => {
               if (!isScopeCurrent(epoch, targetMid)) return;
-              setJob((j) => (j && j.id === jobId ? { ...j, state: { ...(j.state ?? { done_bytes: 0, total_bytes: 0, items: [] }), state: "canceled" } } : j));
+              setJob((j) => (j && j.id === jobId && (!j.state || j.state.state === "running") ? { ...j, state: { ...(j.state ?? { done_bytes: 0, total_bytes: 0, items: [] }), state: "canceled" } } : j));
             }).catch(() => {});
           } : undefined,
           onDismiss: running ? undefined : () => setJob(null),
