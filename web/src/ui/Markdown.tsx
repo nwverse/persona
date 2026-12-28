@@ -8,7 +8,7 @@ import { linkRoute, type LinkRoute } from "../lib/links";
 import { clickLink, linkHref, parseConversationScheme, prefetchLink, resolveConversationTarget, type ConversationSchemeRef } from "../lib/link-more";
 import { isMachineRef, isWindowsDrivePath, resolveRef, windowsFilePath } from "../lib/machine-refs";
 import { linkLine } from "../lib/file-links";
-import { sameManager, useLinkManager } from "../lib/manager-choice";
+import { defaultManager, sameManager, useLinkManager } from "../lib/manager-choice";
 import { useReadOnlyFile } from "../lib/panel";
 import { useStore, type State } from "../lib/store";
 import { conversationTitle } from "../lib/conversations";
@@ -166,12 +166,9 @@ function Link({ href, children, mid, cwd, line, title: hover, detected, readOnly
       (label === route.id || label === href || label === `/todos/${route.id}`)) {
     return <CachedTodoLink {...link} id={route.id} manager={route.manager ?? manager} />;
   }
-  if (convRef && href) {
-    const bare = Boolean(sessionLink && label && bareSessionLabel(label, href, sessionLink));
-    return <ConversationSchemeLink {...link} refTarget={convRef} bare={bare} />;
-  }
-  if (sessionLink && href && label && bareSessionLabel(label, href, sessionLink)) {
-    return <CachedSessionLink {...link} route={sessionLink} />;
+  const bareSession = Boolean(sessionLink && href && label && bareSessionLabel(label, href, sessionLink));
+  if (sessionLink && href && (convRef || bareSession)) {
+    return <CachedSessionLink {...link} route={sessionLink} convRef={convRef ?? undefined} bare={bareSession} />;
   }
   return <InlineLink {...link} />;
 }
@@ -230,41 +227,23 @@ function cachedConversation({ sessions, assistant, sessionSummaries }: State, { 
 
 // Without a title in the cache it says what it opens, never the id: a Persona chat, or a session on that computer
 // (#36373). A link to one message of either says so after the name.
-function CachedSessionLink({ route, ...link }: InlineLinkProps & { route: SessionTarget }) {
-  const name = useStore((s) => {
-    if (route.kind === "conversation") {
-      const row = cachedConversation(s, route, route.manager ?? link.manager);
-      const title = row && conversationTitle(row);
-      return title && title !== t("assistant-conversations.untitled") && title !== row.session_id ? title : t("ui-markdown.link_conversation");
-    }
-    const { mid, sid } = route;
-    const detail = sessionsOn(s.sessions, mid).find((row) => row.session_id === sid);
-    const listed = s.sessionSummaries.find((row) => row.machine_id === mid && row.session_id === sid);
-    // The paged list can update while an already opened chat still holds an older complete row.
-    const row = detail && (detail.rev ?? 0) >= (listed?.rev ?? 0) ? detail : listed;
-    if (row && !row.deleted) return sessionTitle(row);
-    return t("ui-markdown.link_session", { machine: s.machines.find((m) => m.id === mid)?.name || mid });
-  });
-  const glyph = route.kind === "agent" ? "agent" : "chat";
-  return <InlineLink {...link} glyph={glyph} hover={route.sid}>{route.at ? t("ui-markdown.link_message", { name }) : name}</InlineLink>;
-}
-
-// Reactive wrapper for conversation:// / persona://conversation/ links so href, glyph, and bare labels follow the
-// cached session (including bare Antigravity UUIDs matching `agy-<uuid>` and non-assistant Agent sessions).
-function ConversationSchemeLink({ refTarget, bare, ...link }: InlineLinkProps & { refTarget: ConversationSchemeRef; bare: boolean }) {
+function CachedSessionLink({ route, convRef, bare = true, ...link }: InlineLinkProps & { route: SessionTarget; convRef?: ConversationSchemeRef; bare?: boolean }) {
   const view = useStore((s) => {
-    const target = resolveConversationTarget(refTarget, link.manager, s);
-    let label = "";
+    const target = convRef ? resolveConversationTarget(convRef, link.manager, s) : route;
+    let name = "";
     if (bare) {
-      if (target.kind === "agent") {
-        const detail = sessionsOn(s.sessions, target.mid).find((row) => row.session_id === target.sid);
-        const listed = s.sessionSummaries.find((row) => row.machine_id === target.mid && row.session_id === target.sid);
-        const row = detail && (detail.rev ?? 0) >= (listed?.rev ?? 0) ? detail : listed;
-        label = row && !row.deleted ? sessionTitle(row) : t("ui-markdown.link_session", { machine: s.machines.find((m) => m.id === target.mid)?.name || target.mid });
-      } else {
-        const row = cachedConversation(s, target, target.manager ?? link.manager);
+      if (target.kind === "conversation") {
+        const mgr = convRef ? (target.manager ?? defaultManager()) : (target.manager ?? link.manager);
+        const row = cachedConversation(s, target, mgr);
         const title = row && conversationTitle(row);
-        label = title && title !== t("assistant-conversations.untitled") && title !== row.session_id ? title : t("ui-markdown.link_conversation");
+        name = title && title !== t("assistant-conversations.untitled") && title !== row.session_id ? title : t("ui-markdown.link_conversation");
+      } else {
+        const { mid, sid } = target;
+        const detail = sessionsOn(s.sessions, mid).find((row) => row.session_id === sid);
+        const listed = s.sessionSummaries.find((row) => row.machine_id === mid && row.session_id === sid);
+        // The paged list can update while an already opened chat still holds an older complete row.
+        const row = detail && (detail.rev ?? 0) >= (listed?.rev ?? 0) ? detail : listed;
+        name = row && !row.deleted ? sessionTitle(row) : t("ui-markdown.link_session", { machine: s.machines.find((m) => m.id === mid)?.name || mid });
       }
     }
     return {
@@ -272,11 +251,12 @@ function ConversationSchemeLink({ refTarget, bare, ...link }: InlineLinkProps & 
       sid: target.sid,
       mid: target.kind === "agent" ? target.mid : (target.mid ?? ""),
       manager: target.kind === "conversation" ? (target.manager ?? "") : "",
-      label,
+      name,
     };
   });
   const glyph = link.draft ? undefined : view.kind === "agent" ? "agent" : "chat";
-  return <InlineLink {...link} glyph={glyph} hover={bare ? refTarget.sid : link.hover}>{bare ? view.label : link.children}</InlineLink>;
+  const content = bare ? (route.at ? t("ui-markdown.link_message", { name: view.name }) : view.name) : link.children;
+  return <InlineLink {...link} glyph={glyph} hover={bare ? route.sid : link.hover}>{content}</InlineLink>;
 }
 
 function InlineLink({ href, hover, glyph, manager, children, draft }: InlineLinkProps) {
