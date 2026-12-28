@@ -80,8 +80,6 @@ import type { Todo } from "../../lib/todos";
 import { t } from "../../i18n";
 import { ChatView } from "../shell/chat/ChatView";
 import { DIRECTION_CLEAR_FEATURE } from "./useDirectionClear";
-// The title editor comes in the chunk app-after-render.ts fetches once the first screen is drawn (views/after-paint.tsx).
-await (await import("../after-paint")).preloadAfterPaint();
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

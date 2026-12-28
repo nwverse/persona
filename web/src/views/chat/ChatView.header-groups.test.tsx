@@ -27,8 +27,6 @@ vi.mock("../../lib/ui-placements-client", async original => ({
 }));
 
 const { Header } = await import("../shell/chat/ChatView");
-// The title editor comes in the chunk app-after-render.ts fetches once the first screen is drawn (views/after-paint.tsx).
-await (await import("../after-paint")).preloadAfterPaint();
 const { initI18n, t } = await import("../../i18n");
 const { setToken } = await import("../../lib/api");
 const { getState, refreshAssistant, reset } = await import("../../lib/store");

@@ -6,12 +6,9 @@
 import { lazyOverlay } from "./LazyOverlay";
 
 /** Where a session dragged over a single chat can be dropped to split the view (App.tsx SingleChatSplitDropDock). */
-export const SplitDropZones = lazyOverlay(() => import("./shell/SplitDropZones").then((m) => m.SplitDropZones));
-
-/** The conversation's title while it is renamed in place in its header (ChatView.tsx). */
-export const TitleEditor = lazyOverlay(() => import("./chat/TitleEditor").then((m) => m.TitleEditor));
+export const SplitDropZones = lazyOverlay(() => import("./SplitDropZones").then((m) => m.SplitDropZones));
 
 /** Loads every part above now, once; a failed load is asked again when a part is drawn. */
 export function preloadAfterPaint(): Promise<unknown> {
-  return Promise.all([SplitDropZones, TitleEditor].map((part) => part.preload()));
+  return Promise.all([SplitDropZones.preload()]);
 }

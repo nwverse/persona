@@ -1,11 +1,11 @@
 // The two places a session dragged over a single chat can be dropped to split the view with it (App.tsx
 // SingleChatSplitDropDock draws them for the drag): off the first screen, in the chunk fetched after the first paint
-// (views/after-paint.tsx).
+// (after-paint.tsx).
 import { useState } from "react";
-import { t } from "../../i18n";
-import { navigate } from "../../lib/router";
-import { endSplitDrag, readSplitDragPayload } from "../../lib/split-drag";
-import { cx } from "../../ui/atoms";
+import { t } from "../i18n";
+import { navigate } from "../lib/router";
+import { endSplitDrag, readSplitDragPayload } from "../lib/split-drag";
+import { cx } from "../ui/atoms";
 
 export function SplitDropZones({ mid, sid }: { mid: string; sid: string; onClose: () => void }) {
   const [zone, setZone] = useState<"right" | "bottom" | null>(null);
@@ -17,7 +17,7 @@ export function SplitDropZones({ mid, sid }: { mid: string; sid: string; onClose
     setZone(null);
     endSplitDrag();
     if (!payload || payload.kind !== "session") return;
-    void import("../../lib/split-stage")
+    void import("../lib/split-stage")
       .then((m) => {
         m.splitWithTwoSessions({ mid, sid }, { mid: payload.mid, sid: payload.sid }, region);
         navigate({ name: "split" });

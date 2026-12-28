@@ -477,8 +477,6 @@ export default defineConfig({
           mermaid: normalizePath(fileURLToPath(import.meta.resolve("mermaid"))),
           named: {
             "agent-embed": [src("ui/ReplyBlocks.tsx"), src("lib/agent-embed.ts")],
-            // The rare parts app-after-render.ts fetches right after the first render (src/views/after-paint.tsx): one chunk.
-            "after-paint": [src("views/shell/SplitDropZones.tsx"), src("views/chat/TitleEditor.tsx")],
             // What the picture viewer, the image editor, the file panel's pictures and the enlarged diagram share (#42282):
             // 2 KB in the chunk that was there for image-fit alone. One more chunk is one more entry in app-first's
             // preload map; ImageViewer.tsx imports these last, so the map keeps its order as well.

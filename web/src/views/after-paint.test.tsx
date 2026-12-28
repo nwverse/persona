@@ -22,13 +22,8 @@ function offline() {
     failed.n += 1;
     throw new TypeError("Failed to fetch dynamically imported module: https://persona.example/assets/after-paint.js");
   };
-  vi.doMock("./shell/SplitDropZones", () => ({
+  vi.doMock("./SplitDropZones", () => ({
     get SplitDropZones() {
-      return unreachable();
-    },
-  }));
-  vi.doMock("./chat/TitleEditor", () => ({
-    get TitleEditor() {
       return unreachable();
     },
   }));
@@ -56,8 +51,7 @@ let root: Root;
 
 beforeEach(() => {
   vi.resetModules();
-  vi.doUnmock("./shell/SplitDropZones");
-  vi.doUnmock("./chat/TitleEditor");
+  vi.doUnmock("./SplitDropZones");
   failed.n = 0;
   split.calls = [];
   split.routes = [];
@@ -114,35 +108,9 @@ describe("the rare parts prefetched after the first paint", () => {
     // the drag ends, the network comes back, the next drag draws them
     act(() => root.render(<Shell><div data-testid="chat" /></Shell>));
     vi.resetModules();
-    vi.doUnmock("./shell/SplitDropZones");
+    vi.doUnmock("./SplitDropZones");
     await act(async () => { root.render(<Shell><div data-testid="chat" /><parts.SplitDropZones mid="m1" sid="s1" onClose={() => {}} /></Shell>); });
     await settle(() => zone("right") !== null);
     expect(zone("right")).not.toBeNull();
-  });
-
-  it("draw the title editor in the same render with the network gone once prefetched; Esc leaves it", async () => {
-    const parts = await import("./after-paint");
-    await parts.preloadAfterPaint();
-    offline();
-    const onClose = vi.fn();
-    const session = { id: "s1", machine: "m1", title: "Weekend trip" } as unknown as import("../lib/types").Session;
-    act(() => root.render(<Shell><parts.TitleEditor session={session} title="Weekend trip" onClose={onClose} /></Shell>));
-    const input = host.querySelector<HTMLInputElement>("[data-chat-title-input]");
-    expect(input?.value).toBe("Weekend trip");
-    expect(failed.n).toBe(0);
-    act(() => input!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
-    expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
-  it("leave the rename when the title editor's chunk cannot be had, with the shell up", async () => {
-    offline();
-    const parts = await import("./after-paint");
-    const onClose = vi.fn();
-    const session = { id: "s1", machine: "m1", title: "Weekend trip" } as unknown as import("../lib/types").Session;
-    await act(async () => { root.render(<Shell><div data-testid="chat" /><parts.TitleEditor session={session} title="Weekend trip" onClose={onClose} /></Shell>); });
-    await settle(() => onClose.mock.calls.length > 0);
-    expect(onClose).toHaveBeenCalled();
-    expect(host.querySelector("[data-testid=shell-down]")).toBeNull();
-    expect(host.querySelector("[data-testid=chat]")).not.toBeNull();
   });
 });
