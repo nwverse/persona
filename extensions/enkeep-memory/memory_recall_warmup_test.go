@@ -1054,6 +1054,7 @@ func TestMemoryRecallAsyncWarmup_InitProactivelyBuildsRecallIndex(t *testing.T) 
 	go func() {
 		a.DrainPublish()
 		a.waitRecallIndexBuild()
+		a.waitWarmPool()
 		close(done)
 	}()
 	select {

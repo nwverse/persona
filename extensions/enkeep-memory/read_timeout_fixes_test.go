@@ -363,6 +363,7 @@ func TestWarmPoolWithExitQuarantineAndPostRecallCatalogZeroSecondaryBuild(t *tes
 	st2.Unlock()
 	a.DrainPublish()
 	a.waitRecallIndexBuild()
+	a.waitWarmPool()
 
 	if a.recallIndex.Load() == nil {
 		t.Fatal("expected recallIndex to be populated before warm pool finished")
