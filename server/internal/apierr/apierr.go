@@ -355,7 +355,7 @@ func Call(w http.ResponseWriter, err error) {
 // RestartNotSent accepts legacy bare refusals and explicit non-delivery. Conflicting
 // receipts must go through reconciliation before another write is safe.
 func RestartNotSent(re *rpc.Error) bool {
-	if re.Code != nodeproto.CodeRestarting {
+	if re == nil || re.Code != nodeproto.CodeRestarting {
 		return false
 	}
 	if len(re.Data) == 0 {

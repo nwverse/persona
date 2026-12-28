@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/tunnel"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -571,7 +572,7 @@ type nodePipe struct {
 	lastErr func() string
 	close   func() // ends it and waits until it is gone
 	// activity is when bytes last moved either way (tailcat only: watchTailcat pings only an idle connection).
-	activity *activityConn
+	activity *tunnel.ActivityConn
 }
 
 // shutdownStepTimeout bounds draining a node's pipes once its process is gone.
@@ -603,8 +604,7 @@ func (m *Machine) open(ctx context.Context, via string) (*nodePipe, error) {
 		if err != nil {
 			return nil, err
 		}
-		ac := &activityConn{Conn: c, now: m.timings.now}
-		ac.touch()
+		ac := tunnel.TrackActivity(c, m.timings.now)
 		return &nodePipe{r: ac, w: ac, lastErr: func() string { return "" }, close: func() { _ = c.Close() }, activity: ac}, nil
 	}
 	if via == "ssh" && m.nodeCmd == nil {

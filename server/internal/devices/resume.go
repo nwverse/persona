@@ -89,7 +89,11 @@ func (m *Machine) resumeConn(c *nodeConn, err error) {
 	}
 	c.resumeExpired.Store(true)
 	m.d.metrics.onLost(m.cfg.ID)
-	_, lostVia := c.route()
+	lostPath, lostVia := c.route()
+	if lostVia == "tailcat" && lostPath.src != nil {
+		// Only the owner of this loss may retire the client before the first resume dial.
+		lostPath.src.tailcatReset()
+	}
 	m.d.logf("[%s] connection over %s lost (%v): resuming within %s", m.cfg.ID, lostVia, oneLineErr(err), resumeWindow)
 	deadline := lostAt.Add(resumeWindow)
 	wait := 200 * time.Millisecond

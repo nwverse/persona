@@ -1351,3 +1351,9 @@ func TestCallStatusNodeDisconnectCodes(t *testing.T) {
 		})
 	}
 }
+
+func TestRestartNotSentRejectsNil(t *testing.T) {
+	if RestartNotSent(nil) {
+		t.Fatal("nil error is not a restart refusal")
+	}
+}

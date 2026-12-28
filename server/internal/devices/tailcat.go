@@ -6,7 +6,6 @@ import (
 	"net"
 	"os/exec"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
@@ -180,7 +179,8 @@ func (m *Machine) watchTailcat(ctx context.Context, c *nodeConn) {
 	defer probeTick.Stop()
 	p, via, rev, _ := c.routeState()
 	m.updatePath(ctx, p, rev)
-	misses := 0
+	var missed *tunnel.ActivityConn
+	var missReads uint64
 	for {
 		p, via, rev, _ = c.routeState()
 		if via != "tailcat" || p.src != m { // a resume moved the live connection off this watcher
@@ -190,28 +190,39 @@ func (m *Machine) watchTailcat(ctx context.Context, c *nodeConn) {
 		case <-ctx.Done():
 			return
 		case <-check.C:
+			epoch, live := peer.TransportEpoch()
 			activity := c.pipe().activity // a resume brings another (resume.go)
-			if peer.Lost() || activity == nil || activity.idle() < m.timings.checkEvery || m.ping(ctx, peer, activity) ||
-				c.pipe().activity != activity || peer.Lost() {
-				misses = 0
+			if !live || activity == nil {
+				missed = nil
+				continue
+			}
+			reads := activity.Reads()
+			// After one miss only inbound bytes can clear it. A delayed ping write still counts as activity.
+			if (missed != activity && activity.Idle() < m.timings.checkEvery) || (missed == activity && reads != missReads) ||
+				m.ping(ctx, peer, activity, reads) || c.pipe().activity != activity || peer.Lost() {
+				missed = nil
 				go m.updatePath(ctx, p, rev)
 				continue
 			}
 			if ctx.Err() != nil {
 				return
 			}
-			if misses++; misses >= 2 {
-				m.tailcatReset()
-				if c.pipe().activity != activity || peer.Lose(errors.New("tailcat: no answer to two pings")) { // the node keeps the connection (resume.go)
+			if missed == activity {
+				if peer.LoseTransport(epoch, errors.New("tailcat: no answer to two pings")) { // the node keeps the connection (resume.go)
 					m.d.logf("[%s] tailcat: no answer to two pings, resuming on a new transport", m.cfg.ID)
-					misses = 0
+					missed = nil
 					continue
 				}
+				if !c.claimRouteExit(rev) {
+					return
+				}
 				m.d.logf("[%s] tailcat: no answer to two pings, reconnecting", m.cfg.ID)
+				m.tailcatReset()
 				peer.Close(errors.New("tailcat 连接没有回应（那台电脑睡眠或断网了？）"))
 				_ = activity.Close() // what fails a write stuck on the dead connection (connectVia may be in one)
 				return
 			}
+			missed, missReads = activity, reads
 		case <-probeTick.C:
 			if m.cfg.Kind == "tailcat" || m.machinePending() {
 				continue
@@ -236,8 +247,7 @@ func (m *Machine) watchTailcat(ctx context.Context, c *nodeConn) {
 }
 
 // ping asks the node for an answer within a check, without waiting on a ping stuck behind a write.
-func (m *Machine) ping(ctx context.Context, peer *rpc.Peer, activity *activityConn) bool {
-	reads := activity.reads.Load() // the ping's own write cannot prove the node is alive
+func (m *Machine) ping(ctx context.Context, peer *rpc.Peer, activity *tunnel.ActivityConn, reads uint64) bool {
 	pctx, cancel := context.WithTimeout(ctx, min(20*time.Second, m.timings.checkEvery))
 	defer cancel()
 	answer := make(chan error, 1)
@@ -248,58 +258,13 @@ func (m *Machine) ping(ctx context.Context, peer *rpc.Peer, activity *activityCo
 	select {
 	case err := <-answer:
 		var answered *rpc.Error // an old node without ping says "unknown method": it answered
-		return err == nil || errors.As(err, &answered) || activity.reads.Load() != reads
+		return err == nil || errors.As(err, &answered) || activity.Reads() != reads
 	case <-pctx.Done():
-		return activity.reads.Load() != reads
+		return activity.Reads() != reads
 	}
 }
 
-// activityConn is a connection that notes when bytes last moved: a read returning data, or a piece of a write going
-// out (writes are split so a big one on a slow link shows progress while it lasts).
-type activityConn struct {
-	net.Conn
-	now   func() time.Time // nil: time.Now
-	last  atomic.Int64     // unix nanoseconds
-	reads atomic.Uint64
-}
-
-const activityChunk = 32 << 10
-
-func (c *activityConn) clock() time.Time {
-	if c.now != nil {
-		return c.now()
-	}
-	return time.Now()
-}
-
-func (c *activityConn) touch() { c.last.Store(c.clock().UnixNano()) }
-
-func (c *activityConn) idle() time.Duration { return c.clock().Sub(time.Unix(0, c.last.Load())) }
-
-func (c *activityConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	if n > 0 {
-		c.reads.Add(1)
-		c.touch()
-	}
-	return n, err
-}
-
-func (c *activityConn) Write(p []byte) (int, error) {
-	written := 0
-	for len(p) > 0 {
-		n, err := c.Conn.Write(p[:min(len(p), activityChunk)])
-		written += n
-		if n > 0 {
-			c.touch()
-		}
-		if err != nil {
-			return written, err
-		}
-		p = p[n:]
-	}
-	return written, nil
-}
+const activityChunk = tunnel.ActivityChunk
 
 func (m *Machine) updatePath(ctx context.Context, p *nodePath, rev uint64) {
 	if m.dialTailcat != nil {

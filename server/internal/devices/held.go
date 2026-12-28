@@ -349,6 +349,9 @@ func (d *Devices) heldCallOf(ctx context.Context, m *Machine, p devicewire.NodeC
 // lost ErrDropped's identity would make a possible delivery look unwritten), and rpc.ErrNotWritten alone, which a
 // writer's own context error after part of a frame went out (websocket.NetConn) also yields.
 func heldNotWritten(err error) bool {
+	if errors.Is(err, rpc.ErrDropped) {
+		return false
+	}
 	re, _ := errors.AsType[*rpc.Error](err)
 	if re != nil && re.Code == nodeproto.CodeRestarting {
 		return apierr.RestartNotSent(re)
@@ -1168,7 +1171,7 @@ func heldOutcomeOf(err error) (heldOutcome, string) {
 		return heldEchoUnknown, ""
 	}
 	var re *rpc.Error
-	if !errors.As(err, &re) {
+	if errors.Is(err, rpc.ErrDropped) || !errors.As(err, &re) {
 		return heldUnclear, "" // the connection dropped with it out, its time ran out, the manager stopped during it
 	}
 	var data struct {

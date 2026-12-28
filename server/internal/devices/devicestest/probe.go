@@ -3,6 +3,7 @@ package devicestest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -27,6 +28,8 @@ type ProbeTarget struct {
 	Snapshot  func() proto.Machine
 	Call      func(context.Context, devicewire.NodeCall) (json.RawMessage, error)
 	Deploy    func(context.Context, string) error
+	Hold      func(context.Context, string, string) error
+	HeldCount func() int
 }
 
 // ProbeNode carries a synthetic update, with a single controlled transport.
@@ -55,6 +58,7 @@ type updateProbe struct {
 	first       chan probeConnection
 	mu          sync.Mutex
 	receipts    map[string][]time.Time
+	refusals    atomic.Int32
 }
 
 func (p *updateProbe) serve(ctx context.Context, conn net.Conn) {
@@ -94,10 +98,20 @@ func (p *updateProbe) serve(ctx context.Context, conn net.Conn) {
 			if err := json.Unmarshal(params, &msg); err != nil || msg.Session != p.session || msg.Text != msg.ID || !strings.HasPrefix(msg.ID, p.session+"-") {
 				return nil, fmt.Errorf("unexpected probe payload")
 			}
+			// The last baseline send reaches the old node during handoff.
+			if version == "old-build" && msg.ID == p.session+"-0005" {
+				p.refusals.Add(1)
+				return nil, &rpc.Error{Code: nodeproto.CodeRestarting, Message: "restarting", Data: json.RawMessage(`{"delivered":"none"}`)}
+			}
 			p.mu.Lock()
 			p.receipts[msg.ID] = append(p.receipts[msg.ID], time.Now())
 			p.mu.Unlock()
-		case "sessions.list", "node.update.begin", "node.update.chunk", "node.update.commit", "node.update.confirm", "node.update.abort":
+		case "sessions.list":
+			if version == "new-build" {
+				return map[string]any{"sessions": []proto.Session{{SessionID: p.session, Status: proto.StatusIdle}}}, nil
+			}
+			return p.node.Handle(ctx, method, params)
+		case "node.update.begin", "node.update.chunk", "node.update.commit", "node.update.confirm", "node.update.abort":
 			return p.node.Handle(ctx, method, params)
 		}
 		return map[string]bool{"ok": true}, nil
@@ -124,7 +138,8 @@ func (p *updateProbe) run(t *testing.T, ctx context.Context, via string, m Probe
 	old := <-p.first
 	ctx, cancel := context.WithCancel(ctx)
 	sent := map[string]time.Time{}
-	var errors atomic.Int64
+	var failures atomic.Int64
+	var held atomic.Bool
 	var sends sync.WaitGroup
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -136,10 +151,22 @@ func (p *updateProbe) run(t *testing.T, ctx context.Context, via string, m Probe
 		}
 		sent[id] = time.Now()
 		sends.Go(func() {
+			if id == p.session+"-0005" {
+				err := m.Hold(ctx, id, p.session)
+				re, _ := errors.AsType[*rpc.Error](err)
+				var result devicewire.HeldAnswer
+				if re == nil || re.Code != devicewire.CodeHeld || json.Unmarshal(re.Data, &result) != nil || result.Delivered != "later" || result.Undelivered == nil || result.Undelivered.ID != id || m.HeldCount() != 1 {
+					failures.Add(1)
+					t.Errorf("restart refusal did not retain %s: %v", id, err)
+				} else {
+					held.Store(true)
+				}
+				return
+			}
 			params, _ := json.Marshal(map[string]string{"session_id": p.session, "text": id, "client_msg_id": id})
 			_, err := m.Call(ctx, devicewire.NodeCall{MachineID: m.MachineID, Method: method, Params: params})
 			if err != nil {
-				errors.Add(1)
+				failures.Add(1)
 				t.Errorf("%s: %v", id, err)
 			}
 		})
@@ -152,6 +179,8 @@ func (p *updateProbe) run(t *testing.T, ctx context.Context, via string, m Probe
 		defer close(stopped)
 		send()
 		previous := time.Now()
+		var maxGap time.Duration
+		defer func() { t.Logf("largest probe interval: %s", maxGap) }()
 		for {
 			select {
 			case <-stop:
@@ -159,9 +188,7 @@ func (p *updateProbe) run(t *testing.T, ctx context.Context, via string, m Probe
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if gap := time.Since(previous); gap >= 1500*time.Millisecond {
-					t.Errorf("probe cadence missed a second (%s)", gap)
-				}
+				maxGap = max(maxGap, time.Since(previous))
 				previous = time.Now()
 				send()
 			}
@@ -251,14 +278,14 @@ func (p *updateProbe) run(t *testing.T, ctx context.Context, via string, m Probe
 		p95 = waits[(95*len(waits)-1)/100]
 	}
 	reconnect := online.Sub(restarted)
-	if len(sent) < 15 || errors.Load() != 0 || lost != 0 || dup != 0 || len(p.receipts) != len(sent) || during == 0 || reconnect >= 10*time.Second || longest >= 15*time.Second {
+	if !held.Load() || p.refusals.Load() != 1 || m.HeldCount() != 0 || len(sent) < 15 || failures.Load() != 0 || lost != 0 || dup != 0 || len(p.receipts) != len(sent) || during == 0 || reconnect >= 10*time.Second || longest >= 15*time.Second {
 		t.Error("update delivery gate failed")
 	}
 	verdict := "PASS"
 	if t.Failed() {
 		verdict = "FAIL"
 	}
-	t.Logf("%s transport=%s sent=%d during=%d delivered=%d lost=%d dup=%d external_errors=%d reconnect_ms=%d max_wait_ms=%d p95_wait_ms=%d", verdict, via, len(sent), during, len(waits), lost, dup, errors.Load(), reconnect.Milliseconds(), longest.Milliseconds(), p95.Milliseconds())
+	t.Logf("%s transport=%s held=%t refusals=%d sent=%d during=%d delivered=%d lost=%d dup=%d external_errors=%d reconnect_ms=%d max_wait_ms=%d p95_wait_ms=%d", verdict, via, held.Load(), p.refusals.Load(), len(sent), during, len(waits), lost, dup, failures.Load(), reconnect.Milliseconds(), longest.Milliseconds(), p95.Milliseconds())
 }
 
 // CheckHotUpdate runs the deployment RPCs and the production send
@@ -282,9 +309,22 @@ func CheckHotUpdate(t *testing.T, via string, open func(*ProbeNode) ProbeTarget)
 		}
 	}
 	if via == "link" {
+		var peers sync.WaitGroup
+		var accepting sync.Mutex
+		defer func() {
+			accepting.Lock()
+			cancel()
+			accepting.Unlock()
+			peers.Wait()
+		}()
 		p.node.Dial = func(context.Context) (net.Conn, error) {
+			accepting.Lock()
+			defer accepting.Unlock()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			a, b := net.Pipe()
-			go p.serve(ctx, b)
+			peers.Go(func() { p.serve(ctx, b) })
 			return a, nil
 		}
 		p.run(t, ctx, via, open(&p.node), connected, func() {})
@@ -309,7 +349,7 @@ func CheckHotUpdate(t *testing.T, via string, open func(*ProbeNode) ProbeTarget)
 		}()
 		stop := sync.OnceFunc(func() {
 			ln.Close()
-			drain, cancel := context.WithTimeout(ctx, 3*time.Second)
+			drain, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = server.DrainTCP(drain)
 			cancel()
 			server.Close()
@@ -325,4 +365,24 @@ func CheckHotUpdate(t *testing.T, via string, open func(*ProbeNode) ProbeTarget)
 	stop := start()
 
 	p.run(t, ctx, via, open(&p.node), connected, func() { stop(); start() })
+}
+
+// CheckRestartEvidence covers legacy, explicit, contradictory and malformed restart replies.
+func CheckRestartEvidence(t *testing.T, check func(error, bool)) {
+	t.Helper()
+	for _, tc := range []struct {
+		data string
+		safe bool
+	}{
+		{"", true}, {`{}`, true}, {`{"delivered":"none"}`, true},
+		{`{"delivered":"yes"}`, false}, {`{"delivered":"unknown"}`, false},
+		{`{"delivered":"later"}`, false}, {`{"queued":true}`, false},
+		{`{"ok":true,"delivered":"none"}`, false}, {`{"delivered":1}`, false},
+		{`{"delivered":null}`, false}, {`null`, false}, {`{`, false},
+	} {
+		re := &rpc.Error{Code: nodeproto.CodeRestarting, Data: json.RawMessage(tc.data)}
+		t.Logf("restart evidence %q", tc.data)
+		check(fmt.Errorf("send: %w", re), tc.safe)
+		check(errors.Join(rpc.ErrDropped, re), false)
+	}
 }

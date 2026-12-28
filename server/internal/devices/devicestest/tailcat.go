@@ -22,6 +22,7 @@ import (
 
 // TailcatManager is the real manager side of a two-binary upgrade.
 type TailcatManager struct {
+	Changed      <-chan struct{}
 	Snapshot     func() proto.Machine
 	Call         func(context.Context, string, any, any) error
 	Deploy       func() error
@@ -112,7 +113,7 @@ func CheckTailcatUpgrade(t *testing.T, open func(context.Context, string, io.Wri
 	t.Cleanup(func() { cancel(); <-watchDone })
 
 	m := open(ctx, addr, logTo(t))
-	snap := WaitMachine(t, m.Snapshot, 3*time.Minute, func(s proto.Machine) bool { return s.Online })
+	snap := WaitMachine(t, m.Snapshot, m.Changed, 3*time.Minute, func(s proto.Machine) bool { return s.Online })
 	if snap.Transport != "tailcat" || snap.NodeVersion != "v1" || !snap.NodeMismatch {
 		t.Fatalf("connected: transport %q node %q mismatch %v, want tailcat, v1, a mismatch", snap.Transport, snap.NodeVersion, snap.NodeMismatch)
 	}
@@ -142,13 +143,13 @@ func CheckTailcatUpgrade(t *testing.T, open func(context.Context, string, io.Wri
 		t.Fatal("the original peer did not disconnect")
 	}
 	start := time.Now()
-	WaitMachine(t, m.Snapshot, 15*time.Second, func(s proto.Machine) bool { return s.Online && s.NodeVersion == "v2" })
+	WaitMachine(t, m.Snapshot, m.Changed, 15*time.Second, func(s proto.Machine) bool { return s.Online && s.NodeVersion == "v2" })
 	if elapsed := time.Since(start); elapsed > 15*time.Second {
 		t.Fatalf("tailcat reconnect took %s", elapsed)
 	} else {
 		t.Logf("tailcat reconnect_ms=%d", elapsed.Milliseconds())
 	}
-	snap = WaitMachine(t, m.Snapshot, time.Until(deadline), func(s proto.Machine) bool { return !s.Deploying && s.Online && s.NodeVersion == "v2" })
+	snap = WaitMachine(t, m.Snapshot, m.Changed, time.Until(deadline), func(s proto.Machine) bool { return !s.Deploying && s.Online && s.NodeVersion == "v2" })
 	if snap.DeployError != "" || snap.NodeMismatch || snap.Transport != "tailcat" {
 		t.Fatalf("after deploy: %+v", snap)
 	}
@@ -157,18 +158,26 @@ func CheckTailcatUpgrade(t *testing.T, open func(context.Context, string, io.Wri
 	}
 }
 
-func WaitMachine(t *testing.T, snapshot func() proto.Machine, within time.Duration, ok func(proto.Machine) bool) proto.Machine {
+// WaitMachine listens to the fixture's state notifications. The channel is
+// buffered so a transition between the snapshot and the select is retained.
+func WaitMachine(t *testing.T, snapshot func() proto.Machine, changed <-chan struct{}, within time.Duration, ok func(proto.Machine) bool) proto.Machine {
 	t.Helper()
-	deadline := time.Now().Add(within)
-	for time.Now().Before(deadline) {
+	timer := time.NewTimer(within)
+	defer timer.Stop()
+	for {
 		if s := snapshot(); ok(s) {
 			return s
 		}
-		<-time.After(500 * time.Millisecond)
+		select {
+		case <-changed:
+		case <-timer.C:
+			s := snapshot()
+			if !ok(s) {
+				t.Fatalf("timed out: %+v", s)
+			}
+			return s
+		}
 	}
-	s := snapshot()
-	t.Fatalf("timed out: %+v", s)
-	return s
 }
 
 func CopyFile(t *testing.T, from, to string) {
