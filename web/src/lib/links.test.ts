@@ -1322,7 +1322,7 @@ describe("conversation:// and persona://conversation/ links", () => {
       // Replace machines array (simulating a machines push) while keeping rev unchanged
       getState().machines = [
         ...getState().machines,
-        { id: "extra-box", name: "extra-box", online: true, os: "linux", arch: "amd64", hostname: "extra-box", cwd: "", tools: [] },
+        { id: "extra-box", name: "Extra", online: true },
       ];
       releaseFirst!();
       expect(await joinedRescope).toBe("rescope");
