@@ -861,6 +861,19 @@ func codexReplyText(card *codexCard, r proto.Resolution) (string, error) {
 	return codexask.ReplyText(ask, r)
 }
 
+// The caller has checked the composer. Herdr Core only supports submitting
+// a complete prompt. Never retry a possibly delivered answer with keystrokes.
+func (n *Node) submitCodexQuestionReply(ctx context.Context, pane, msg string) error {
+	if host.ParsePane(pane).Kind != host.HerdrCore {
+		return n.codexType(ctx, pane, msg, codexstart.BoxShows)
+	}
+	err := n.hostPrompt(ctx, pane, msg)
+	if refused := deliveryRefusal(err); refused != nil {
+		return refused
+	}
+	return uncertain(err)
+}
+
 // codexReply answers an async question: the reply envelope Codex's own clients send, as a message.
 func (n *Node) codexReply(ctx context.Context, session string, card *codexCard, r proto.Resolution) error {
 	msg, err := codexReplyText(card, r)
@@ -870,7 +883,7 @@ func (n *Node) codexReply(ctx context.Context, session string, card *codexCard, 
 	if err := n.codexReady(ctx, card.pane, true); err != nil {
 		return err
 	}
-	if err := n.codexType(ctx, card.pane, msg, codexstart.BoxShows); err != nil {
+	if err := n.submitCodexQuestionReply(ctx, card.pane, msg); err != nil {
 		return err
 	}
 	// Taken: the rollout has the reply (the question closes), or the turn queued it to send after the current step.

@@ -115,6 +115,64 @@ func TestOSC7501GatesPeriodicCodexApprovalReads(t *testing.T) {
 	}
 }
 
+func TestHerdrCoreCodexAnswerAsync(t *testing.T) {
+	const question = "Which color should the banner be?"
+	reply := proto.Resolution{Answers: map[string]string{question: "Green"}}
+	expected := transcript.CodexReplyMessage([]transcript.CodexReply{{
+		QuestionItemID: transcript.QuestionItemID("call_a1", 0), Question: question, Answer: "Green",
+	}})
+	for _, tc := range []struct {
+		name, screen, refusal string
+		failure               string
+		wait                  bool
+	}{
+		{name: "reply", screen: cxEmpty},
+		{name: "wait for receipt", screen: cxEmpty, wait: true},
+		{name: "draft", screen: cxBox("unsent text"), refusal: screen.InputDraft},
+		{name: "new dialog", screen: cxEmpty, refusal: screen.DialogOpen, failure: "blocked"},
+		{name: "unknown delivery", screen: cxEmpty, failure: "internal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, _, path := codexNode(t, proto.StatusIdle, cxAsyncCall, cxAsyncOut)
+			hc := newFakeHC(t)
+			n.hosts = host.NewRegistry(hcHost(hc))
+			n.eng.name = proto.EngineHerdrCore
+			agent := n.agents[cxID]
+			agent.PaneID = "herdr-core:t1"
+			n.agents[cxID] = agent
+			hc.setTerminals(hcTerminal("t1", "codex", "idle", 4242, "codex", agent.Cwd, "", "", ""))
+			hc.setScreen("t1", tc.screen)
+			hc.handle("terminal.send", func(p map[string]any) any {
+				if tc.failure != "" {
+					return hcFail{tc.failure}
+				}
+				appendLine(t, path, cxUserLine(str(p["text"])))
+				return map[string]any{}
+			})
+			card := onlyCard(t, n)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			err := n.codexAnswerAtMode(ctx, cxID, card.ix.ID, card.ix.CreatedAt, reply, tc.wait)
+			if tc.failure == "internal" {
+				if !maybeDelivered(err) {
+					t.Fatalf("delivery should be uncertain: %v", err)
+				}
+			} else if tc.refusal == "" && err != nil || tc.refusal != "" && refusalCode(err) != tc.refusal {
+				t.Fatalf("answer: %v, want refusal %q", err, tc.refusal)
+			}
+			var want []string
+			if tc.refusal != screen.InputDraft {
+				want = []string{call("terminal.send", map[string]any{"terminal": "t1", "text": expected})}
+			}
+			assertTrace(t, hc.trace("terminal.send", "terminal.keys"), want)
+			cards := n.codexCardsNow(context.Background(), "")
+			if tc.failure != "internal" && (len(cards) != 0) != (tc.refusal != "") {
+				t.Fatalf("unexpected pending cards: %+v", cards)
+			}
+		})
+	}
+}
+
 func TestCodexAnswerAsync(t *testing.T) {
 	n, f, path := codexNode(t, proto.StatusIdle, cxAsyncCall, cxAsyncOut)
 	f.setScreen(cxPane, cxEmpty)
