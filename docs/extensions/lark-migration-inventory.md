@@ -109,7 +109,7 @@ Many of these files also serve other channels. The step covers only their Lark p
 
 | Step | State domain | Files | Responsibility and handoff |
 | --- | --- | --- | --- |
-| B-L06 | Bot transport | extmgr/bots.go, extmgr/bots_chat.go, extmgr/bots_configure.go, extmgr/bots_register.go, extmgr/bots_audit.go, extmgr/bot_identities.go | Own the saved app, the one connection, pairing, sender checks and the audit trail. Keep the credentials sealed in the host when the connection moves. |
+| B-L06 | Bot transport | extmgr/bots.go, extmgr/bots_chat.go, extmgr/bots_configure.go, extmgr/bots_register.go, extmgr/bots_audit.go, extmgr/bot_identities.go, extmgr/botlink/link.go | Own the saved app, the one connection, pairing, sender checks and the audit trail. Keep the credentials sealed in the host when the connection moves. |
 | B-L06 | Bot transport | extmgr/channels.go, extmgr/channels_bus.go | Show the bot among the channels and answer the assistant's feishu.* calls through the current client. |
 | A-L04 | Identity and login | extmgr/bots_tokens.go, extmgr/token_providers.go | Choose the app secret or an extension's token provider for each app. Never fall back from one to the other silently. |
 | B-L01 | Inbox visibility | extmgr/inbox_lark_default.go, extmgr/inbox_replay.go | Read the default account from the running gateway extension and replay named messages through the active connector. |
@@ -125,7 +125,7 @@ Many of these files also serve other channels. The step covers only their Lark p
 | A-L02 | Command classification | extmgr/assistant_gate_rules.go, extmgr/extension_assistant.go, extmgr/serve.go | Collect the command rules from the running extensions and hand them to the assistant's computer. |
 | B-L13 | Provider activation | extmgr/connectors_migrate.go, extmgr/connectors_list.go, extmgr/extension_api.go, extmgr/extensions.go, extmgr/extension_ui.go, extmgr/inbox_read.go, extmgr/sourcesubs/builtin.go, extmgr/integration_reads.go | Let an extension take over the old ID, and give it back. See [Takeover of the old ID](#takeover-of-the-old-id). |
 | ROOT | Root package direction | extmgr/collab_lark.go, extmgr/collab_lark_consent.go, extmgr/collab_lark_delivery.go | Round tables started from a group. |
-| LARKX | larkx direction | extmgr/larkxdm/receive.go, extmgr/larkxdm/rules.go, extmgr/larkxdm/service.go, extmgr/larkxdm/workspace.go, extmgr/guestdm/port.go, extmgr/assistant_apps.go, extmgr/channels_extension.go, extmgr/workspace_bind.go | Admit private-message guests and connect them to the manager. |
+| LARKX | larkx direction | extmgr/larkxdm/receive.go, extmgr/larkxdm/rules.go, extmgr/larkxdm/service.go, extmgr/larkxdm/workspace.go, extmgr/guestdm/port.go, extmgr/channels_extension.go, extmgr/workspace_bind.go | Admit private-message guests and connect them to the manager. |
 
 | Step | Site | Entries | Single active path |
 | --- | --- | --- | --- |

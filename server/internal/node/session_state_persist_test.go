@@ -19,6 +19,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -293,15 +295,22 @@ func TestStatePersistenceNeverLoosensRestrictions(t *testing.T) {
 		v.EnforceReadonlyOSSandbox = v.EnforceReadonlyRuntime != "" && rapid.Bool().Draw(t, "sandbox")
 		return v
 	})
+	startOf := func(v sessionState) acceptedStart {
+		return acceptedStart{launcher: "agy", remote: v.RemoteAgent, dispatch: v.DispatchReadonly, runtime: v.EnforceReadonlyRuntime, sandbox: v.EnforceReadonlyOSSandbox}
+	}
 	writes := map[string]func(s *stateFile, id, other string, v sessionState){
 		"load":     func(s *stateFile, id, _ string, v sessionState) { s.merge(map[string]sessionState{id: v}) },
 		"put":      func(s *stateFile, id, _ string, v sessionState) { s.put(id, v) },
 		"put back": func(s *stateFile, id, _ string, v sessionState) { s.putBack(id, v, v.Visitor) },
-		"update": func(s *stateFile, id, _ string, v sessionState) {
-			s.update(id, func(r *sessionState) bool { *r = v; return true })
+		"start":    func(s *stateFile, id, _ string, v sessionState) { s.acceptStart(id, startOf(v), "", "") },
+		"agy start": func(s *stateFile, id, _ string, v sessionState) {
+			s.acceptAgyStart(id, startOf(v), "", false, false, modelhttp.Source{}, v.Visitor)
 		},
-		"create": func(s *stateFile, id, _ string, v sessionState) {
-			s.updateOrCreate(id, v, func(r *sessionState) bool { *r = v; return true })
+		"agy resume": func(s *stateFile, id, _ string, v sessionState) {
+			s.acceptAgyResume(id, startOf(v), modelhttp.Source{})
+		},
+		"assistant": func(s *stateFile, id, _ string, v sessionState) {
+			s.acceptReadonlyAssistant(id, startOf(v), true, "", false)
 		},
 		"claim":           func(s *stateFile, id, _ string, _ sessionState) { s.claimVisitorThread(id, "/w", "codex") },
 		"boundary":        func(s *stateFile, id, _ string, v sessionState) { s.setBoundaryConstraints(id, v.BoundaryConstraints) },
@@ -461,12 +470,12 @@ func TestRestartRestoresTheBindings(t *testing.T) {
 						old, st := fmt.Sprintf("pi-%d", step), sessionState{Launcher: "pi", Pane: pane, StartedAt: clock(), DispatchReadonly: rapid.Bool().Draw(t, "readonly"),
 							BoundaryConstraints: rapid.SampledFrom([]*proto.BoundaryConstraints{nil, {NoOutwardSend: true}, {NoGitPushMerge: true}}).Draw(t, "boundary")}
 						n.state.put(old, st)
-						n.panes.Relabel(pane, old)
+						relabelPaneLocked(n, pane, old)
 						start = new(st)
 						st.keepRestrictions(handed[id])
 						handed[id] = st
 					}
-					left := n.panes.Relabel(pane, id)
+					left := relabelPaneLocked(n, pane, id)
 					late = append(late, write{pane, id, func() { n.savePaneMove(pane, id, clock, start, left) }})
 				}
 			}
@@ -502,7 +511,7 @@ func TestStartWritesFollowTheScan(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		const pane, fallback, real = "w1:p2", "omp-w1-p2", sidA
 		sent := map[string]sessionState{}
-		n := &Node{state: newState(), idAlias: map[string]paneAlias{}}
+		n := &Node{state: newState()}
 		n.state.persist = func(id string, v sessionState) { sent[id] = v }
 		row := func(name string) sessionState {
 			return sessionState{Launcher: name, Pane: pane, StartedAt: time.Unix(1e9, 0), DispatchReadonly: rapid.Bool().Draw(t, name+" readonly"),
@@ -520,8 +529,12 @@ func TestStartWritesFollowTheScan(t *testing.T) {
 		scan := func() {
 			n.mu.Lock()
 			defer n.mu.Unlock()
-			n.idAlias[fallback] = paneAlias{id: real, pane: pane}
-			left := n.panes.Relabel(pane, real)
+			left := n.panes.Session(pane)
+			plan := panes.NewScanPlan(
+				map[string]host.Agent{real: {PaneID: pane}},
+				map[string]bool{},
+			).WithRelabel(pane, real).WithAlias(fallback, panes.NewAlias(real, pane))
+			n.panes.CommitScan(nil, plan)
 			var found *sessionState
 			if st, ok := n.state.get(fallback); ok {
 				found = &st

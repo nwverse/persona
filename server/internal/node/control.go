@@ -255,7 +255,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		return nil, refusal("model_aliases_unsupported", "model_aliases require a new Claude Code terminal session", nil)
 	}
 	execution.Orchestrator = execution.Orchestrator.Normalized()
-	if !execution.Orchestrator.Empty() && (resume != "" || workAgentKind(launcher, kind) != agyAgent) {
+	if !execution.Orchestrator.Empty() && (resume != "" || !workAgentFamily(workAgentKind(launcher, kind)).Orchestrator) {
 		return nil, refusal("orchestrator_override_unsupported", "orchestrator settings require a new Antigravity session", nil)
 	}
 	var launch host.Launcher
@@ -281,7 +281,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 				return nil, err
 			}
 		} else if !owner.supportsReadonly() && !(mode == proto.ModePlan && resume == "" && !execution.EnforceReadonly &&
-			(workAgentKind(launcher, kind) == cursorAgent || (workAgentKind(launcher, kind) == agyAgent && n.agyPlanStartAllowed(ctx, launcher, argv)))) {
+			n.workAgentPlanStartAllowed(ctx, workAgentKind(launcher, kind), launcher, argv)) {
 			// This launcher path has no verified read-only argument mapping. New Cursor and Antigravity starts have
 			// --mode plan (cursorModeFlags / agyModeFlags), unless OS-sandboxed EnforceReadonly is requested or the
 			// Antigravity launcher carries conflicting permission flags.
@@ -727,7 +727,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	probe := n.probeFor(ctx, id, launcher, shells)
 	probe.typed(typed)
 	probe.acceptBypass = acceptBypass
-	probe.declineExternalImports = n.pluginWorktreeCwd(cwd)
+	probe.declineExternalImports = claude.PluginWorktreeStartCwd(cwd, n.pluginWorktreesDir()) != ""
 	a, err := n.waitReady(ctx, pane, probe)
 	if rejected := (*startLineRejected)(nil); errors.As(err, &rejected) {
 		// Nothing of it ran: typed once more as it was, once the shell is at rest again. A second refusal ends the start.
