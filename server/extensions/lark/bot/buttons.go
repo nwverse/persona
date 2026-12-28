@@ -137,6 +137,9 @@ func (s *Service) handleCardAction(ctx context.Context, payload []byte) ([]byte,
 		return toast("success", text), nil
 	case wire.ChannelPressStatusOver:
 		s.clearConfirm(key)
+		if strings.TrimSpace(res.Text) == "" {
+			text = s.message("card_ended")
+		}
 		// Answer the card callback with the button-free card in the same response: Feishu's window is
 		// about 3s and a follow-up PATCH can exceed it after the host's wait.
 		card, err := renderCard(text, nil)

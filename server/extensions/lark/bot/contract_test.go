@@ -124,6 +124,20 @@ func TestOverRemovesCardButtons(t *testing.T) {
 	}
 }
 
+// A finished question without host text says so, instead of claiming that the press failed.
+func TestOverWithoutTextSaysTheQuestionEnded(t *testing.T) {
+	host := &pressHost{result: wire.ChannelPressResult{Status: wire.ChannelPressStatusOver}}
+	s := buildService(t, newFeishuFake(t), newFakeRecords(), host)
+	data, err := s.handlePayload(context.Background(), cardEvent(
+		map[string]any{"token": "t", "action": "allow"}, testOwnerOpenID, "om_card"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), s.message("card_ended")) || strings.Contains(string(data), s.message("press_failed")) {
+		t.Fatalf("unexpected answer for a finished question: %s", data)
+	}
+}
+
 func TestFirstAskCardRefusalIsNoButtons(t *testing.T) {
 	feishu := newFeishuFake(t)
 	feishu.failCardSend = true
