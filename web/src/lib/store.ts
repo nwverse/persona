@@ -1,5 +1,5 @@
 import { onQuietSettingsSaved, refreshAgentsDisplay, resetAgentsDisplay } from "./agents-display";
-import { isMainFirstScreenPending, startupSidebarRead } from "./first-screen-gate";
+import { afterFirstMessages, isMainFirstScreenPending, startupSidebarRead } from "./first-screen-gate";
 import { setPublishedImageLimits } from "./image-limits";
 import { forgetSentHistory } from "./send-history";
 import { availableConversation, clearConversationDeletions, conversationDeleted, conversationKeyDeleted, deletedConversation, hasDeletedConversations, rememberConversationDeleted } from "./conversation-deleted";
@@ -3570,7 +3570,7 @@ async function readAssistant(from: string, coalesce: boolean, reconcile?: Assist
   const token = getToken();
   let status = 200;
   let etag: string | null | undefined;
-  const read = (dedupe: boolean, validator?: string) => api<AssistantInfo>("/assistant", {
+  const fetchProfile = (dedupe: boolean, validator?: string) => api<AssistantInfo>("/assistant", {
     dedupe,
     cache: "no-store",
     allowNotModified: true,
@@ -3584,6 +3584,17 @@ async function readAssistant(from: string, coalesce: boolean, reconcile?: Assist
       etag = headers?.get("ETag");
     },
   });
+  const read = (dedupe: boolean, validator?: string) => {
+    // A routed main can paint without the sidebar. Share the bounded first-message
+    // gate with tasks, including overlapping profile refreshes during hello.
+    if (!reconcile && state.startupMain?.owner === owner && isMainFirstScreenPending()) {
+      return afterFirstMessages().then(() => {
+        if (owner !== credentialOwner() || from !== pageOf()) throw new DOMException("Aborted", "AbortError");
+        return fetchProfile(true, validator);
+      });
+    }
+    return fetchProfile(dedupe, validator);
+  };
   // Only the first cold-start read can take the early answer, before the socket opens and while the page can
   // show only an older localStorage snapshot. It gets its read number now, so this relies on the post-hello
   // read in afterStartupRead to pick up changes since the early request.

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { currentLanguage } from "../i18n";
 import { sessionPath, setToken } from "../lib/api";
 import { PAGE, startEarlyReads } from "../lib/early-reads";
+import { openFirstScreenGate, openFirstScreenGateForRoute } from "../lib/first-screen-gate";
 import { feedCacheScope, writeFeedCache } from "../lib/feed-cache";
 import { resetManagerChoice } from "../lib/manager-choice";
 import { initialRosterRead, loadRoster, resetRoster, rosterMain, setRoster, type ManagerList } from "../lib/managers";
@@ -74,6 +75,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  openFirstScreenGate();
   act(() => root.unmount());
   host.remove();
   reset();
@@ -88,6 +90,7 @@ it("opens the main route before the profile and never stores the hint as a profi
   vi.mocked(fetch).mockResolvedValueOnce(Response.json({
     startup_route: true, manager: "assistant", main: "early", main_machine_id: "server",
   }));
+  openFirstScreenGateForRoute({ name: "persona" });
   const fetchProfile = vi.mocked(fetch).getMockImplementation()!;
   vi.mocked(fetch).mockImplementation((url, init) => url === "/api/v1/assistant" ? held : fetchProfile(url, init));
   startEarlyReads();
@@ -98,6 +101,10 @@ it("opens the main route before the profile and never stores the hint as a profi
   const first = chat();
   act(() => setRoster({ default: "assistant", managers: [{ id: "assistant", name: "Persona", online: true }] }));
   expect(chat()).toBe(first);
+  const fullReads = () => vi.mocked(fetch).mock.calls.filter(([url]) => url === "/api/v1/assistant");
+  expect(fullReads()).toHaveLength(0);
+  await act(async () => openFirstScreenGate());
+  expect(fullReads()).toHaveLength(1);
   await act(async () => {
     finish(Response.json({ manager: "assistant", main: "newer", machine_id: "server", conversations: [] }));
     await reading;
