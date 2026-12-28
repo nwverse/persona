@@ -132,12 +132,38 @@ func itemsBetween(items []proto.Item, after, through int) []proto.Item {
 			out = append(out, it)
 		}
 	}
+	// This slice is used only for recovery handoffs. An answered question
+	// followed by more work is no longer a request to wait for the owner.
+	// Keep the transcript itself intact, including its original sequence IDs.
+	lastTool := 0
+	for _, it := range out {
+		if it.Kind == proto.KindToolUse {
+			lastTool = it.Seq
+		}
+	}
+	paired, _ := PairedToolResults(out)
+	var resolved map[int]bool
+	for i, result := range paired {
+		if result.Seq < lastTool && OwnerAnsweredDecisionTool(out[i], *result) == "ask_user" {
+			if resolved == nil {
+				resolved = make(map[int]bool)
+			}
+			resolved[out[i].Seq], resolved[result.Seq] = true, true
+		}
+	}
+	if resolved != nil {
+		out = slices.DeleteFunc(out, func(it proto.Item) bool { return resolved[it.Seq] })
+	}
 	return out
 }
 
 // LastCallReachedUser reports that the last tool call of items succeeded in reaching the
 // owner. An earlier one says nothing about the work a later call was still doing.
 func LastCallReachedUser(items []proto.Item) bool {
+	// Reading more context cannot withdraw an outstanding question.
+	if awaitingOwnerDecision(items) {
+		return true
+	}
 	for i := len(items) - 1; i >= 0; i-- {
 		if items[i].Kind == proto.KindToolUse {
 			return HasUserVisibleAction(items[i:])
@@ -252,6 +278,7 @@ func (c TurnResumeDanglingCall) EndedAtRestart() bool { return c.atRestart }
 const (
 	phaseOwner = iota
 	phaseInserted
+	phasePrevious
 	phaseContinuation
 )
 
@@ -321,6 +348,9 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 	phase := phaseOwner
 	inOwnerOpening := true
 	continuationPrompts := 0
+	currentIdentified := false
+	previousAnswered, previousEnded := false, false
+	anonymous := false
 	ownerAnswered := false
 	answerEnded := false
 	continuationAnswered := false
@@ -336,8 +366,8 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 		if resumePlaceholder(it) {
 			continue
 		}
-		if phase != phaseInserted && it.Kind == proto.KindNotice && it.Text == InterruptedNotice {
-			if ownerAnswered || continuationAnswered || silentFinish {
+		if phase != phaseInserted && phase != phasePrevious && it.Kind == proto.KindNotice && it.Text == InterruptedNotice {
+			if ownerAnswered || previousAnswered || continuationAnswered || silentFinish {
 				// A short-circuit cancel/interrupt emitted after a completed silent
 				// supervision_finish or final answer does not undo the completed turn.
 				// Nor does the end of a command the restart killed behind it.
@@ -392,7 +422,10 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 						return out, TurnResumeBadBoundary
 					}
 					previous--
-					phase = phaseInserted
+					// A late answer to an earlier recovery still settles this owner
+					// turn. Never borrow the answer of an unrelated inserted round.
+					anonymous = anonymous || it.ClientMsgID == ""
+					phase = phasePrevious
 					continue
 				}
 				continuationPrompts++
@@ -412,6 +445,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 					uses, results = make(map[string]proto.Item), make(map[string]proto.Item)
 					interruptedAt = 0
 				}
+				currentIdentified = !anonymous && continuationID != "" && it.ClientMsgID == continuationID
 				out.continuationSeen = true
 				phase = phaseContinuation
 				continue
@@ -423,7 +457,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 			if it.ClientMsgID != "" && it.ClientMsgID != rawID && !strings.HasPrefix(it.ClientMsgID, proto.SegmentOnceIDPrefix) {
 				return out, TurnResumeNewInput
 			}
-			if phase == phaseContinuation && continuationID != "" && !IsServerRestartNotice(it) {
+			if (phase == phaseContinuation || phase == phasePrevious) && continuationID != "" && !IsServerRestartNotice(it) {
 				return out, TurnResumeNewInput
 			}
 			if phase == phaseOwner && inOwnerOpening && isSameOwnerPromptPart(owner, it) {
@@ -493,6 +527,13 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 			if isFinalResumeAnswer(it) {
 				ownerAnswered, answerEnded, out.failedAfterAnswer = true, false, false
 			}
+		case phasePrevious:
+			if isFinalResumeAnswer(it) {
+				previousAnswered = true
+			}
+			if it.Kind == "turn_duration" {
+				previousEnded = true
+			}
 		case phaseContinuation:
 			// The automatic continuation is an ordinary fully-tooled turn (the
 			// owner asked to keep every tool available), so tool calls after the
@@ -526,11 +567,12 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 			}
 		}
 	}
-	if ownerAnswered || continuationAnswered || silentFinish {
+	if ownerAnswered || previousAnswered || continuationAnswered || silentFinish {
 		out.hasFinalAnswer = true
 		return out, TurnResumeAlreadyAnswered
 	}
-	out.continuationInterrupted = continuationID != "" && phase == phaseContinuation && cause == proto.StopRestart && !out.continuationEnded
+	out.continuationEnded = out.continuationEnded || previousEnded
+	out.continuationInterrupted = currentIdentified && phase == phaseContinuation && cause == proto.StopRestart && !out.continuationEnded
 	// Every call with a durable result is complete: --resume keeps its result in the history
 	// and the continuation never re-executes it. Tool names are not an eligibility gate.
 	var dangling []TurnResumeDanglingCall
@@ -622,7 +664,7 @@ func AnsweredSince(items []proto.Item, since time.Time) bool {
 			continue
 		}
 		switch {
-		case automated:
+		case automated || resumePlaceholder(it):
 		case clearsResumeAnswer(it):
 			answered = false
 		case isFinalResumeAnswer(it) && it.TS.After(since):
@@ -646,8 +688,34 @@ func isTurnActivity(it proto.Item) bool {
 	}
 }
 
+// An unanswered card still belongs to this owner input after a later tool
+// call. An owner answer in the result lets subsequent work continue.
+func awaitingOwnerDecision(items []proto.Item) bool {
+	paired, _ := PairedToolResults(items)
+	for i, result := range paired {
+		if result.IsError {
+			continue
+		}
+		var call highlightEvent
+		extractToolUseHighlight(&call, items[i])
+		switch call.supervisionTool {
+		case "ask_user":
+			if OwnerAnsweredDecisionTool(items[i], *result) == "" {
+				return true
+			}
+		case "task_review":
+			if taskReviewEscalatedToOwner(*result) || call.taskReviewVerdict == "needs_user" ||
+				call.taskReviewVerdict == "accepted" && call.taskReviewUserCheck {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func resumePlaceholder(it proto.Item) bool {
-	return it.RuntimePlaceholder && it.Role == "assistant" && it.Kind == proto.KindText && !it.IsError && ReplyPlaceholder(it.Text)
+	return it.RuntimePlaceholder && it.Role == "assistant" && !it.IsError &&
+		(it.Kind == proto.KindText || it.Kind == proto.KindThinking) && ReplyPlaceholder(it.Text)
 }
 
 func clearsResumeAnswer(it proto.Item) bool {

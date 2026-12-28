@@ -1,8 +1,12 @@
 package turnresume
 
 import (
+	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -136,5 +140,252 @@ func TestRuntimeRestartRequiresMatchingContinuation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReviewProjectedPlaceholder(t *testing.T) {
+	for _, mode := range []string{"answer", "end"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newResumeHarness()
+			h.comp.RecoverOne(t.Context(), h.row())
+			deliveredContinuation(h)
+			prompt := h.fh.items[3]
+			content := `{"type":"text","text":"All done."}`
+			if mode == "end" {
+				content = `{"type":"thinking","thinking":"looking"}`
+			}
+			lines := fmt.Sprintf(`{"type":"user","uuid":"u","timestamp":"2026-01-01T12:00:01Z","message":{"role":"user","content":%q}}
+{"type":"assistant","uuid":"a","parentUuid":"u","timestamp":"2026-01-01T12:00:02Z","message":{"role":"assistant","id":"m_a","content":[%s]}}
+{"type":"system","subtype":"turn_duration","uuid":"e","parentUuid":"a","timestamp":"2026-01-01T12:00:03Z","durationMs":1000}
+{"type":"assistant","uuid":"s","parentUuid":"e","timestamp":"2026-01-01T12:00:04Z","message":{"role":"assistant","id":"m_s","model":"<synthetic>","content":[{"type":"text","text":"No response requested."}]}}
+`, prompt.Text, content)
+			p := filepath.Join(t.TempDir(), "test.jsonl")
+			if err := os.WriteFile(p, []byte(lines), 0600); err != nil {
+				t.Fatal(err)
+			}
+			f := transcript.NewFile(p)
+			items, err := f.Refresh()
+			if err != nil || len(items) != 4 || !items[3].RuntimePlaceholder {
+				t.Fatalf("fixture %v %+v", err, items)
+			}
+			items[0].ClientMsgID = prompt.ClientMsgID
+			projected := f.FoldBackgroundPlaceholders(items)
+			if projected[3].Kind != proto.KindThinking || !projected[3].RuntimePlaceholder {
+				t.Fatal("expected a folded synthetic placeholder")
+			}
+			for i := range projected {
+				projected[i].Seq = 13 + i
+				projected[i].TS = time.Now().Add(-time.Minute)
+			}
+			h.fh.items = append(h.fh.items[:3], projected...)
+			h.fh.execution.StopCause = proto.StopRestart
+			h.comp.Sweep(t.Context(), time.Now())
+			want := db.TurnDone
+			if mode == "end" {
+				want = db.TurnNeedsManual
+			}
+			if h.sends() != 1 || h.row().State != want {
+				t.Fatalf("placeholder=%s synthetic=%t state=%s sends=%d want=%s/1", projected[3].Kind, projected[3].RuntimePlaceholder, h.row().State, h.sends(), want)
+			}
+		})
+	}
+}
+
+func TestReviewUnknownWithEarlierAnonymousPrompt(t *testing.T) {
+	now := time.Now()
+	h := longTurn(now, 10*time.Minute, 5*time.Minute)
+	h.fh.execution.StopCause = proto.StopRestart
+	h.fh.sendErr = context.DeadlineExceeded
+	h.comp.RecoverOne(t.Context(), h.row())
+	if h.sends() != 1 {
+		t.Fatal("initial claim")
+	}
+	h.fs.rows[rapidOwnerID].UpdatedAt = now.Add(-time.Minute)
+	h.fh.items = append(h.fh.items, proto.Item{ID: "prior", Seq: 13, TS: now.Add(-3 * time.Minute), Kind: proto.KindText, Role: "user", Text: h.fh.sentParams[0]["text"].(string)})
+	h.comp.Sweep(t.Context(), now)
+	if h.sends() != 1 || h.row().State != db.TurnNeedsManual {
+		t.Fatalf("delivery unknown, only anonymous prompt predates claim by 2m: sends=%d", h.sends())
+	}
+}
+
+func TestReviewEarlierDecisionThenRead(t *testing.T) {
+	for _, tc := range []struct {
+		name, receipt string
+		sends         int
+	}{
+		{"pending", "Decision card sent.", 0},
+		{"answered", "The user answered:\n- Scope → Phase 1", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newResumeHarness()
+			h.fh.items[1].ToolName = "mcp__persona__ask_user"
+			h.fh.items[2].Text = tc.receipt
+			h.fh.items = append(h.fh.items,
+				proto.Item{ID: "read", Seq: 13, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Read", ToolUseID: "more"},
+				proto.Item{ID: "result", Seq: 14, Role: "user", Kind: proto.KindToolResult, ToolUseID: "more", Text: "ok"})
+			h.fh.execution.StopCause = proto.StopRestart
+			h.comp.Sweep(t.Context(), time.Now())
+			if h.sends() != tc.sends {
+				t.Fatalf("state=%s sends=%d want=%d", h.row().State, h.sends(), tc.sends)
+			}
+		})
+	}
+}
+
+func TestReviewUnidentifiedInputBeforeRetry(t *testing.T) {
+	h := newResumeHarness()
+	h.comp.RecoverOne(t.Context(), h.row())
+	deliveredContinuation(h)
+	h.fh.execution.StopCause = proto.StopRestart
+	h.comp.Sweep(t.Context(), time.Now())
+	if h.sends() != 2 {
+		t.Fatal("second send")
+	}
+	h.fh.items = append(h.fh.items, proto.Item{ID: "human", Seq: 14, Role: "user", Kind: proto.KindText, Text: "Please change scope"})
+	deliveredContinuation(h)
+	h.comp.Sweep(t.Context(), time.Now())
+	if h.sends() != 2 {
+		t.Fatalf("unidentified human input between attempts: sends=%d", h.sends())
+	}
+}
+
+func TestReviewMixedHandover(t *testing.T) {
+	for _, mode := range []string{"live", "offline", "oldRuntime", "oldNative", "previousHash", "currentHash", "stopped", "newInput", "claimedDecision"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newResumeHarness()
+			h.comp.RecoverOne(t.Context(), h.row())
+			deliveredContinuation(h)
+			e := proto.AssistantExecution{State: proto.ExecutionStopped, Source: "runtime", RuntimeConnected: true}
+			id := h.fh.sentParams[0]["client_msg_id"].(string)
+			caps := &proto.SessionCapabilities{RestartInputHash: fmt.Sprintf("%x", sha256.Sum256([]byte(id)))}
+			h.fh.historyOK = true
+			h.fh.historyRow = proto.Session{SessionID: "s1", Status: proto.StatusIdle, Capabilities: caps}
+			switch mode {
+			case "live":
+				e.State = proto.ExecutionRunning
+			case "offline":
+				e.State = proto.ExecutionOffline
+				e.RuntimeConnected = false
+			case "oldRuntime":
+				caps.RestartInputHash = ""
+				caps.StopCause = proto.StopRestart
+			case "oldNative":
+				e.Source = ""
+				e.StopCause = proto.StopRestart
+			case "previousHash":
+				caps.RestartInputHash = fmt.Sprintf("%x", sha256.Sum256([]byte("turn-resume:other")))
+			case "stopped":
+				h.fs.stopGen++
+			case "newInput":
+				h.fs.ownerGen++
+			case "claimedDecision":
+				h.fh.items = append(h.fh.items, proto.Item{ID: "ask", Seq: 14, Role: "assistant", Kind: proto.KindToolUse, ToolName: "mcp__persona__ask_user", ToolUseID: "q"}, proto.Item{ID: "delivered", Seq: 15, Role: "user", Kind: proto.KindToolResult, ToolUseID: "q", Text: "Sent"})
+			}
+			h.fh.execution = e
+			h.comp.Sweep(t.Context(), time.Now())
+			want := 1
+			if mode == "currentHash" {
+				want = 2
+			}
+			if h.sends() != want {
+				t.Fatalf("sends=%d want=%d", h.sends(), want)
+			}
+			t.Logf("state=%s sends=%d", h.row().State, h.sends())
+		})
+	}
+}
+
+func TestReviewAGYEndReplay(t *testing.T) {
+	var page struct {
+		Row   proto.Session
+		Items []proto.Item
+	}
+	// Replay the idle row and thinking-only tail exposed after a completed ACP prompt.
+	page.Row = proto.Session{Status: proto.StatusIdle, Capabilities: &proto.SessionCapabilities{}}
+	page.Items = []proto.Item{
+		{Seq: 5, ID: "input", Kind: proto.KindText, Role: "user", ClientMsgID: "turn-resume:current", Text: "<persona-answer-again />\nContinue"},
+		{Seq: 6, ID: "thought", Kind: proto.KindThinking, Role: "assistant", Text: "checked"},
+	}
+	if file := os.Getenv("PERSONA_TEST_AGY_REPLAY"); file != "" {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(b, &page); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := newResumeHarness()
+	h.comp.RecoverOne(t.Context(), h.row())
+	h.fs.rows[rapidOwnerID].ClaimToken = "current"
+	h.fs.rows[rapidOwnerID].UpdatedAt = time.Now().Add(-time.Minute)
+	for _, it := range page.Items {
+		if it.Seq >= 5 {
+			it.Seq += 8
+			h.fh.items = append(h.fh.items, it)
+		}
+	}
+	if len(h.fh.items) < 5 || page.Row.Status != proto.StatusIdle {
+		t.Fatal("expected an idle session with a continuation")
+	}
+	h.fh.historyOK = true
+	page.Row.SessionID = "s1"
+	h.fh.historyRow = page.Row
+	h.fh.execution = proto.AssistantExecution{Source: "runtime", RuntimeConnected: true, State: proto.ExecutionStateForSessionStatus(page.Row.Status)}
+	h.comp.Sweep(t.Context(), time.Now())
+	if h.sends() != 1 || h.row().State != db.TurnNeedsManual {
+		t.Fatalf("after end_turn, row=%s tail=%s state=%s sends=%d", page.Row.Status, h.fh.items[len(h.fh.items)-1].Kind, h.row().State, h.sends())
+	}
+}
+
+func TestReviewLateFirstReply(t *testing.T) {
+	h := newResumeHarness()
+	h.comp.RecoverOne(t.Context(), h.row())
+	deliveredContinuation(h)
+	h.fh.execution.StopCause = proto.StopRestart
+	h.comp.Sweep(t.Context(), time.Now())
+	if h.sends() != 2 {
+		t.Fatal("missing retry")
+	}
+	h.fh.items = append(h.fh.items, proto.Item{ID: "answer", Seq: 14, Role: "assistant", Kind: proto.KindText, Text: "Everything is complete."}, proto.Item{ID: "end", Seq: 15, Role: "system", Kind: "turn_duration"})
+	deliveredContinuation(h)
+	h.comp.Sweep(t.Context(), time.Now())
+	if h.sends() != 2 || h.row().State != db.TurnDone {
+		t.Fatalf("late final answer before second prompt: state=%s sends=%d", h.row().State, h.sends())
+	}
+}
+
+func TestReviewUnboundAnswer(t *testing.T) {
+	since := time.Now()
+	items := []proto.Item{{Kind: proto.KindText, Role: "assistant", Text: "All done.", TS: since.Add(time.Second)}}
+	if !transcript.AnsweredSince(items, since) {
+		t.Fatal("fixture")
+	}
+	items = append(items, proto.Item{Role: "assistant", Kind: proto.KindText, RuntimePlaceholder: true, Text: "No response requested."})
+	for _, kind := range []string{proto.KindText, proto.KindThinking} {
+		items[1].Kind = kind
+		if !transcript.AnsweredSince(items, since) {
+			t.Fatalf("synthetic %s cleared AnsweredSince", kind)
+		}
+	}
+	items[1].RuntimePlaceholder = false
+	if transcript.AnsweredSince(items, since) {
+		t.Fatal("real thinking must clear an earlier answer")
+	}
+}
+
+func TestDecisionAnsweredDuringContinuation(t *testing.T) {
+	h := newResumeHarness()
+	h.comp.RecoverOne(t.Context(), h.row())
+	deliveredContinuation(h)
+	h.fh.items = append(h.fh.items,
+		proto.Item{ID: "ask", Seq: 14, Role: "assistant", Kind: proto.KindToolUse, ToolName: "mcp__persona__ask_user", ToolUseID: "q"},
+		proto.Item{ID: "answered", Seq: 15, Role: "user", Kind: proto.KindToolResult, ToolUseID: "q", Text: "The user answered:\n- Scope → Phase 1"},
+		proto.Item{ID: "read", Seq: 16, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Read", ToolUseID: "more"},
+		proto.Item{ID: "result", Seq: 17, Role: "user", Kind: proto.KindToolResult, ToolUseID: "more", Text: "ok"})
+	h.fh.execution.StopCause = proto.StopRestart
+	h.comp.Sweep(t.Context(), time.Now())
+	if h.sends() != 2 {
+		t.Fatalf("answered decision blocked further work: state=%s sends=%d", h.row().State, h.sends())
 	}
 }

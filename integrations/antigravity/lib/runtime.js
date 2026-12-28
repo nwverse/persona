@@ -6191,7 +6191,7 @@ const finish = () => {try{    wasCancelled=turn.cancelled||cancelling.has(rawId)
       cutByStop.add(rawId);
       // Only an owned prompt still at work when this local companion stopped
       // can attest a restart. Never infer it from an idle row or a dead PID.
-      if (!options.remoteAgent && turn.written && !finishNative.killed &&
+      if (!options.remoteAgent && turn.written && !turn.promptSettled && !turn.latestPromptEndedAt &&
           (finishNative.status === "CASCADE_RUN_STATUS_RUNNING" || finishNative.status === "CASCADE_RUN_STATUS_BUSY") &&
           !turn.pendingDetach && !turn.streamedError && !turn.emptyResponse &&
           !turn.gateStopped && !turn.yielded && turn.clientMsgId?.startsWith("turn-resume:")) {
@@ -6433,6 +6433,9 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
       }
     },
   });
+  // A returned prompt wins over a stale RUNNING summary, even when
+  // shutdown skips the usual end-of-turn bookkeeping below.
+  turn.promptSettled = !!(nativeResult || semantic);
   // Cut before the export had it: it may have been read, so it stays in the queue as unconfirmed, for the user.
   if (nativeResult?.stopReason === "cancelled" && turn.cutFor && !turn.discardPending) {
     await awaitExported(rawId, turn);

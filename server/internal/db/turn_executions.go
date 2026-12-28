@@ -487,12 +487,10 @@ func (d *DB) ClaimTurnResume(ctx context.Context, f TurnResumeFence, token strin
 			return decline(TurnClaimInputPending, "") // a later scan claims it once the delivery settles
 		}
 		var approval bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(
-		  SELECT 1 FROM interactions i
-		  WHERE i.machine_id=$3 AND i.session_id=$4 AND i.status='pending') OR EXISTS(
-		  SELECT 1 FROM conversation_interaction_routes r JOIN interactions i ON i.id=r.interaction_id
-		  WHERE r.logical_machine=$1 AND r.logical_session=$2 AND r.pending AND i.status='pending')`,
-			f.Machine, f.Session, f.SegmentMachine, f.SegmentSession).Scan(&approval); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT `+turnApprovalPending+`
+		  FROM conversation_turn_executions t
+		  WHERE t.logical_machine=$1 AND t.logical_session=$2 AND t.client_msg_id=$3`,
+			f.Machine, f.Session, f.ClientMsgID).Scan(&approval); err != nil {
 			return err
 		}
 		if approval {
@@ -504,15 +502,21 @@ func (d *DB) ClaimTurnResume(ctx context.Context, f TurnResumeFence, token strin
 		if row.Reason == TurnResumeRefused || row.Reason == TurnResumeLastTry {
 			claimed = TurnResumeLastTry
 		}
+		// Normalize a legacy reservation recorded only in auto_resume_count
+		// before incrementing. The owner dispatch occupies a separate attempt.
+		next := row.ResumeClaims() + 1
+		if row.DispatchedAt != nil {
+			next++
+		}
 		_, err = tx.Exec(ctx, `UPDATE conversation_turn_executions
-		 SET state='resuming',auto_resume_count=1,attempt=attempt+1,
+		 SET state='resuming',auto_resume_count=1,attempt=$7,
 		     claim_token=$4,claim_expires_at=$5,updated_at=now(),reason=$6
 		 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3`,
-			f.Machine, f.Session, f.ClientMsgID, token, expires, claimed)
+			f.Machine, f.Session, f.ClientMsgID, token, expires, claimed, next)
 		if err != nil {
 			return err
 		}
-		row.State, row.Reason, row.AutoResumeCount, row.Attempt = TurnResuming, claimed, 1, row.Attempt+1
+		row.State, row.Reason, row.AutoResumeCount, row.Attempt = TurnResuming, claimed, 1, next
 		row.ClaimToken, row.ClaimExpiresAt = token, &expires
 		result = &TurnResumeClaim{Turn: row}
 		return nil
@@ -522,6 +526,15 @@ func (d *DB) ClaimTurnResume(ctx context.Context, f TurnResumeFence, token strin
 	}
 	return result, nil
 }
+
+// Use the same physical and logical interaction scope at reservation and
+// both dispatch checks. An earlier segment can still own a pending card.
+const turnApprovalPending = `(EXISTS(
+    SELECT 1 FROM interactions i
+    WHERE i.machine_id=t.segment_machine AND i.session_id=t.segment_session AND i.status='pending')
+  OR EXISTS(
+    SELECT 1 FROM conversation_interaction_routes r JOIN interactions i ON i.id=r.interaction_id
+    WHERE r.logical_machine=t.logical_machine AND r.logical_session=t.logical_session AND r.pending AND i.status='pending'))`
 
 // TurnResumeDispatchCurrent re-checks the durable fence immediately before
 // stdin/RPC dispatch without consuming the budget again.
@@ -536,7 +549,8 @@ func (d *DB) TurnResumeDispatchCurrent(ctx context.Context, f TurnResumeFence, t
 	    AND c.epoch=$5 AND c.deleted_at IS NULL AND k.owner_generation=$6 AND k.stop_generation=$7
 	    AND k.latest_owner_input=$3 AND t.segment_id=$8 AND t.checkpoint_ref=$9
 	    AND NOT EXISTS(SELECT 1 FROM conversation_inputs i WHERE i.logical_machine=$1 AND i.logical_session=$2
-	      AND i.state IN ('queued','sending','in_doubt') AND i.position > t.input_seq))`,
+	      AND i.state IN ('queued','sending','in_doubt') AND i.position > t.input_seq)
+	    AND NOT `+turnApprovalPending+`)`,
 		f.Machine, f.Session, f.ClientMsgID, token, f.Epoch, f.OwnerGeneration, f.StopGeneration,
 		f.SegmentID, f.CheckpointRef).Scan(&ok)
 	return ok, err
@@ -633,7 +647,7 @@ func (d *DB) TurnResumeCheckByToken(ctx context.Context, machine, session, input
 	    AND k.latest_owner_input=t.client_msg_id
 	    AND NOT EXISTS(SELECT 1 FROM conversation_inputs i WHERE i.logical_machine=$1 AND i.logical_session=$2
 	      AND i.state IN ('queued','sending','in_doubt') AND i.position > t.input_seq)
-	    AND NOT EXISTS(SELECT 1 FROM interactions x WHERE x.machine_id=t.segment_machine AND x.session_id=t.segment_session AND x.status='pending')
+	    AND NOT `+turnApprovalPending+`
 	)`, machine, session, input, token).Scan(&ok)
 	return ok, err
 }
