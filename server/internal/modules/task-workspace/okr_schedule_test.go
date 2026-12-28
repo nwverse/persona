@@ -386,7 +386,9 @@ func TestReconcileContinuesAfterPartialFailure(t *testing.T) {
 	other := modapi.WorkspaceDirection{ID: "other-dir", TenureID: "other-term"}
 	lister.dirs = append(lister.dirs, other)
 	okrAuthorize(t, s, string(other.ID), string(other.TenureID))
-	if _, err := s.saveCycle(ctx, okrCycleRequest(string(other.ID), string(other.TenureID), "other-cycle", okrwire.CycleStatusActive)); err != nil {
+	otherReq := okrCycleRequest(string(other.ID), string(other.TenureID), "other-cycle", okrwire.CycleStatusActive)
+	otherReq.Measurement = testMeasurementForMetrics(otherReq.Metrics)
+	if _, err := s.saveCycle(ctx, otherReq); err != nil {
 		t.Fatal(err)
 	}
 	otherKey := directionCollectionKey(string(other.ID))
