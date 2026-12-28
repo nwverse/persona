@@ -208,7 +208,8 @@ test('B46 AskPersona follows to_seq while more_after remains and never finishes 
   });
   const result = await f.hub.askPersona('Question');
   assertSinglePost(f);
-  assert.deepEqual(seen, [10, 14]);
+  // Forward paging (10 -> 14) followed by authoritative idle tail reconciliation (10 -> 14).
+  assert.deepEqual(seen, [10, 14, 10, 14]);
   assert.equal(result.answer, 'part one\n\npart two');
   assert.equal(result.pending, false);
 });
@@ -224,7 +225,8 @@ test('B46 AskPersona honors covered but invisible baseline lines and empty Go it
     f.respond = (path, method) => path.includes('/items?') && !path.includes('after_seq')
       ? { items, to_seq: 10, history: 'original' } : respond(path, method);
     const { result } = await f.execute('AskPersona', { question: 'Question' });
-    assert.deepEqual(observed, [10]);
+    // Initial poll from covered baseline 10, then authoritative idle reconciliation from echoSeq - 1 (10).
+    assert.deepEqual(observed, [10, 10]);
     assert.equal(result.status, 'ok');
     assert.equal(result.summary, 'answer');
     assertSinglePost(f);
@@ -432,4 +434,126 @@ test('B47 A2A rejects an oversized draft instead of treating it as an empty foll
   const { state } = await execute(f, 'Save draft: ' + 'x'.repeat(2001));
   assert.equal(state, State.REJECTED);
   assert.deepEqual(f.writes(), []);
+});
+
+test('B46 AskPersona reconciles same-seq partial -> final rewrites on idle settlement', async () => {
+  let stage = 0;
+  const seenAfter = [];
+  const f = dialogue((after, op) => {
+    seenAfter.push(after);
+    // Simulate real sessioncache serveAfterLocked: after_seq=N only returns seq > N.
+    const all = [
+      owner(11, op, 'Question'),
+      reply(12, stage === 0 ? 'Partial streaming draft' : 'Authoritative final answer')
+    ];
+    return { from_seq: after, to_seq: 12, history: 'h1', items: all.filter(it => it.seq > after) };
+  }, () => {
+    stage++;
+    return stage === 1 ? 'working' : 'idle';
+  });
+  const progress = [];
+  const result = await f.hub.askPersona('Question', { onProgress: (text, done) => progress.push({ text, done }) });
+  assertSinglePost(f);
+  assert.deepEqual(seenAfter, [10, 12, 10]);
+  assert.equal(result.pending, false);
+  assert.equal(result.answer, 'Authoritative final answer');
+  assert.deepEqual(progress, [
+    { text: 'Partial streaming draft', done: false },
+    { text: 'Authoritative final answer', done: true }
+  ]);
+});
+
+test('B46 AskPersona reconciles live in-place streaming rewrites and earlier-seq rewrites past non-text tail', async () => {
+  let polls = 0;
+  const f = dialogue((after, op) => {
+    polls++;
+    if (polls === 1) {
+      return {
+        from_seq: after, to_seq: 13, history: 'h1',
+        items: [owner(11, op, 'Question'), reply(12, 'Draft 1'), { id: '13', seq: 13, kind: 'thinking', role: 'assistant', text: 'thought' }]
+      };
+    }
+    if (polls === 2) {
+      // Orca-style renewed seq <= cursor returned on after_seq=13 poll.
+      return { from_seq: after, to_seq: 13, history: 'h1', items: [reply(12, 'Draft 2')] };
+    }
+    // Authoritative idle tail reconciliation from echoSeq - 1 (10).
+    return {
+      from_seq: after, to_seq: 13, history: 'h1',
+      items: [owner(11, op, 'Question'), reply(12, 'Final reconciled answer'), { id: '13', seq: 13, kind: 'turn_duration', role: 'assistant', text: '' }]
+    };
+  }, () => (polls < 2 ? 'working' : 'idle'));
+  const progress = [];
+  const result = await f.hub.askPersona('Question', { onProgress: (text, done) => progress.push({ text, done }) });
+  assertSinglePost(f);
+  assert.equal(result.pending, false);
+  assert.equal(result.answer, 'Final reconciled answer');
+  assert.deepEqual(progress, [
+    { text: 'Draft 1', done: false },
+    { text: 'Draft 2', done: false },
+    { text: 'Final reconciled answer', done: true }
+  ]);
+});
+
+test('B46 AskPersona reconciles empty-to-nonempty same-seq rewrite on idle settlement', async () => {
+  let phase = 0;
+  const f = dialogue((after, op) => {
+    const all = [owner(11, op, 'Question'), reply(12, phase === 0 ? '' : 'Populated final answer')];
+    return { from_seq: after, to_seq: 12, history: 'h1', items: all.filter(it => it.seq > after) };
+  }, () => {
+    phase++;
+    return 'idle';
+  });
+  const result = await f.hub.askPersona('Question');
+  assertSinglePost(f);
+  assert.equal(result.pending, false);
+  assert.equal(result.answer, 'Populated final answer');
+});
+
+test('B46 AskPersona clears retracted partial reply on same-seq withdrawal and fails closed on truncated final text', async t => {
+  for (const mode of ['withdrawn', 'truncated']) {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    let polls = 0;
+    const f = dialogue((after, op) => {
+      polls++;
+      if (polls === 1) {
+        return { from_seq: after, to_seq: 12, history: 'h1', items: [owner(11, op, 'Question'), reply(12, 'Partial text')] };
+      }
+      now += 200;
+      const tail = mode === 'withdrawn'
+        ? { ...reply(12, ''), withdrawn: true }
+        : { ...reply(12, 'Truncated final…'), full_size: 48000 };
+      return { from_seq: after, to_seq: 12, history: 'h1', items: [owner(11, op, 'Question'), tail] };
+    }, () => 'idle');
+    const progress = [];
+    const result = await f.hub.askPersona('Question', {
+      timeoutMs: 100, onProgress: (text, done) => progress.push({ text, done })
+    });
+    assertSinglePost(f);
+    assert.equal(result.pending, true, mode);
+    assert.equal(result.answer, '', mode);
+    assert.ok(!progress.some(p => p.done), mode);
+  }
+});
+
+test('B46 AskPersona reconciles rewritten assistant text when a subsequent user input closes the turn', async () => {
+  let polls = 0;
+  const f = dialogue((after, op) => {
+    polls++;
+    if (polls === 1) {
+      return { from_seq: after, to_seq: 12, history: 'h1', items: [owner(11, op, 'Question'), reply(12, 'Partial before next turn')] };
+    }
+    if (polls === 2) {
+      return { from_seq: after, to_seq: 14, history: 'h1', items: [owner(13, 'other-device', 'Next'), reply(14, 'Next answer')] };
+    }
+    return {
+      from_seq: after, to_seq: 14, history: 'h1',
+      items: [owner(11, op, 'Question'), reply(12, 'Final before next turn'), owner(13, 'other-device', 'Next'), reply(14, 'Next answer')]
+    };
+  }, () => 'working');
+  const result = await f.hub.askPersona('Question');
+  assertSinglePost(f);
+  assert.equal(result.pending, false);
+  assert.equal(result.answer, 'Final before next turn');
 });
