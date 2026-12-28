@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -261,17 +262,19 @@ func TestManagerBackgroundLeaseMixedTimeout(t *testing.T) {
 	}
 }
 
-func TestManagerBackgroundLeasePanicReleasesWaiters(t *testing.T) {
+func TestManagerBackgroundLeaseAbortedWriteReleasesWaiters(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var group backgroundRenewals
 		fail := func([]renewalRequest) (map[backgroundLeaseKey]time.Time, error) {
-			panic("synthetic write failure")
+			// Exercise deferred cleanup without suppressing a panic in production.
+			runtime.Goexit()
+			return nil, nil
 		}
 		first := group.join(renewalRequest{}, fail)
 		second := group.join(renewalRequest{}, fail)
 		<-first.done
 		<-second.done
-		if first != second || first.err == nil {
+		if first != second || first.expires != nil {
 			t.Fatal("failed batch did not notify all waiters")
 		}
 		next := group.join(renewalRequest{}, func([]renewalRequest) (map[backgroundLeaseKey]time.Time, error) {

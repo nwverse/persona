@@ -328,15 +328,10 @@ func (r *backgroundRenewals) join(req renewalRequest, write func([]renewalReques
 		b := &renewalBatch{done: make(chan struct{})}
 		r.pending = b
 		time.AfterFunc(2*time.Millisecond, func() {
+			defer close(b.done)
 			r.mu.Lock()
 			r.pending = nil
 			r.mu.Unlock()
-			defer close(b.done)
-			defer func() {
-				if recover() != nil {
-					b.err = errors.New("background lease renewal panicked")
-				}
-			}()
 			b.expires, b.err = write(b.requests)
 		})
 	}
