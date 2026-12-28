@@ -107,15 +107,18 @@ test("installTray ignores late setUpdate and setLive updates after the tray is d
   desktopTray.setUpdate([{ label: "Checking…" }]);
   desktopTray.setLive([{ label: "On a call", action: "mute" }]);
   assert.equal(fakeTray.menus.length, 3);
-  assert.equal(opened, 0);
+  fakeTray.emit("click");
+  assert.equal(opened, 1);
   assert.equal(quitted, 0);
 
-  // Simulate Electron tearing down the Tray on quit while late live.clear() / update callbacks fire.
+  // Simulate Electron tearing down the Tray on quit while late live.clear() / update / click callbacks fire.
   fakeTray.destroy();
   const menusBeforeDestroy = fakeTray.menus.length;
   const builtBeforeDestroy = state.builtTemplates.length;
   assert.doesNotThrow(() => desktopTray.setUpdate([]));
   assert.doesNotThrow(() => desktopTray.setLive([]));
+  fakeTray.emit("click");
+  assert.equal(opened, 1);
   assert.equal(fakeTray.menus.length, menusBeforeDestroy);
   assert.equal(state.builtTemplates.length, builtBeforeDestroy);
 });
