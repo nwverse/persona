@@ -334,6 +334,7 @@ export class OverviewModel {
     let routinesError = '';
     let liveMeetings: OverviewRawMeeting[] = [];
     let meetingsLoaded = false;
+    let calendarError = '';
     let nextKnowledge: OverviewKnowledgeSummary | null = this.knowledge;
     let nextKnowledgeLoaded = this.knowledgeLoaded;
     let nextKnowledgeError = false;
@@ -563,6 +564,9 @@ export class OverviewModel {
       if (!stillCurrent()) return;
       const meetings: OverviewRawMeeting[] = calendarRead.meetings;
       let loaded = calendarRead.ok;
+      if (!calendarRead.ok) {
+        calendarError = 'failed';
+      }
       try {
         const rawRec = await client.repo().call('/api/v1/recordings?now=1', 'GET');
         if (stillCurrent()) {
@@ -585,6 +589,9 @@ export class OverviewModel {
           loaded = calendarRead.ok;
         } else if (meetings.length === 0) {
           loaded = false;
+          if (!calendarError) {
+            calendarError = this.isAssistantOfflineError(err as Object) ? 'assistant_offline' : 'failed';
+          }
         }
       }
       if (stillCurrent()) {
@@ -713,9 +720,9 @@ export class OverviewModel {
     this.needsYouError = (todosError === 'assistant_offline' || interactionsError === 'assistant_offline')
       ? 'assistant_offline'
       : (todosError || interactionsError);
-    this.scheduleError = (todosError === 'assistant_offline' || routinesError === 'assistant_offline')
+    this.scheduleError = (todosError === 'assistant_offline' || routinesError === 'assistant_offline' || calendarError === 'assistant_offline')
       ? 'assistant_offline'
-      : (todosError || routinesError);
+      : (todosError || routinesError || calendarError);
     if (assistantOfflineError && (!anyLiveSuccess || todosError === 'assistant_offline' || routinesError === 'assistant_offline')) {
       this.error = 'assistant_offline';
     } else if (anyCoreRequestFailed && !anyLiveSuccess) {

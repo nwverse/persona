@@ -814,8 +814,9 @@ export struct InboxWorkspacePage {
     return !this.workspace.isHandled(row) && (Wire.bool(data, 'urgent') || inboxTier(data) === 'action');
   }
   private async refreshList(): Promise<void> {
-    if (this.workspace.statusFilter === 'done' && this.workspace.haveDoneDays &&
-      !this.workspace.doneItems.length && !this.workspace.historyEnded) {
+    if (this.workspace.statusFilter === 'done' &&
+      (this.workspace.errorSource === 'done' ||
+        (this.workspace.haveDoneDays && !this.workspace.doneItems.length && !this.workspace.historyEnded))) {
       await this.workspace.loadOlderDone();
       return;
     }

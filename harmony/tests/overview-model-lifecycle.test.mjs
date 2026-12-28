@@ -389,3 +389,35 @@ test('OverviewModel surfaces errors across cached KB, 404 usage fallbacks, and H
   assert.equal(offlineModel.needsYouError, 'assistant_offline');
   assert.equal(offlineModel.scheduleError, 'assistant_offline');
 });
+
+test('OverviewModel marks scheduleError when a native calendar read fails after a successful meeting refresh', async () => {
+  const { client } = makeClient(async (path) => defaultResponses(path, 0));
+  const model = new OverviewModel();
+  const futureStart = Date.now() + 30 * 60_000;
+  const futureEnd = futureStart + 30 * 60_000;
+
+  globalThis.__omlCalendar.ok = true;
+  globalThis.__omlCalendar.events = [{
+    id: 'ev-1',
+    title: 'Design Review',
+    calendarName: 'Work',
+    startMs: futureStart,
+    endMs: futureEnd,
+    allDay: false
+  }];
+  await model.refresh(client, true, {});
+  assert.equal(model.scheduleError, '');
+  assert.equal(model.calendar.nextEvent?.title, 'Design Review');
+
+  // Native calendar read fails on subsequent refresh -> scheduleError must be set so UI never renders false "Clear schedule".
+  globalThis.__omlCalendar.ok = false;
+  globalThis.__omlCalendar.events = [];
+  await model.refresh(client, true, {});
+  assert.equal(model.scheduleError, 'failed');
+
+  // Confirmed empty native calendar read clears scheduleError cleanly.
+  globalThis.__omlCalendar.ok = true;
+  globalThis.__omlCalendar.events = [];
+  await model.refresh(client, true, {});
+  assert.equal(model.scheduleError, '');
+});

@@ -225,7 +225,7 @@ test('Wave 17 P1-04/05/07: Todos & Inbox gate empty states on !error, Todos maps
   assert.match(inboxEmptyBlock, /identity:\s*this\.workspace\.error\s*\?\s*'inbox\.error_state'\s*:\s*'inbox\.empty'/);
   assert.match(inboxPage, /if \(this\.workspace\.error && \(this\.itemRowBindings\.length > 0 \|\| this\.workspace\.loading\)\)/);
   const refreshListBlock = inboxPage.slice(inboxPage.indexOf('private async refreshList()'), inboxPage.indexOf('private openHandoffForRow('));
-  assert.match(refreshListBlock, /this\.workspace\.statusFilter === 'done'[\s\S]{0,180}await this\.workspace\.loadOlderDone\(\)/);
+  assert.match(refreshListBlock, /this\.workspace\.statusFilter === 'done'[\s\S]{0,220}this\.workspace\.errorSource === 'done'[\s\S]{0,220}await this\.workspace\.loadOlderDone\(\)/);
 
   // 4. Behavioral: OverviewModel tracks disconnected & 503 assistant_offline state cleanly
   const makeMockClient = ({ connected, demo = false, call }) => {
