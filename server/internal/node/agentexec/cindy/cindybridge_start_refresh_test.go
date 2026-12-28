@@ -295,11 +295,11 @@ func TestRapidCindyStartedSessionLifecycle(t *testing.T) {
 		defer cleanup()
 
 		type modelSess struct {
-			cindyID      string
-			listed       bool
-			everListed   bool
-			working      bool
-			closed       bool
+			cindyID    string
+			listed     bool
+			everListed bool
+			working    bool
+			closed     bool
 		}
 		model := map[string]*modelSess{}
 		var order []string
