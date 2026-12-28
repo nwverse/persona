@@ -532,7 +532,11 @@ func (s *State) meetsSchemeAV07(r *LedgerRule, st *store.State, asOfDay string, 
 }
 
 func (s *State) meetsSchemeAV07With(r *LedgerRule, st *store.State, asOfDay string, preserveCoreProfile bool, batch *exportBatchCtx) (bool, *PromotionBasis, string) {
-	return s.meetsSchemeAWith(r, st, asOfDay, preserveCoreProfile, batch)
+	return s.meetsSchemeAV07CoreWith(r, st, asOfDay, preserveCoreProfile, batch, false)
+}
+
+func (s *State) meetsSchemeAV07CoreWith(r *LedgerRule, st *store.State, asOfDay string, preserveCoreProfile bool, batch *exportBatchCtx, ignoreConflict bool) (bool, *PromotionBasis, string) {
+	return s.meetsSchemeACoreWith(r, st, asOfDay, preserveCoreProfile, batch, ignoreConflict)
 }
 
 // ViolationRouteV07 evaluates the violation route to [硬] on the correction leaves under roots: direct user lines
