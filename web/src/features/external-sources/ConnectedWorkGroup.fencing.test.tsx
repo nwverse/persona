@@ -89,12 +89,13 @@ function makeBindings(prefix: string, start: number, count: number, status: "act
   return Array.from({ length: count }, (_, idx) => {
     const n = start + idx + 1;
     return {
-      source: "binding",
+      source: "repository_link",
+      repository_role: "delivery",
       target_kind: "todo",
       target_id: `${prefix}-todo-${n}`,
       target_title: `${prefix} Item ${n}`,
-      target_status: status,
-      external_ref: { provider: "github", kind: "issue", ref_id: `${prefix}#${n}` },
+      target_status: status === "completed" ? "completed" : "open",
+      external_ref: { provider: "github", item: { kind: "issue", id: `${prefix}#${n}` } },
     };
   });
 }
