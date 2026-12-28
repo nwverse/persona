@@ -51,9 +51,22 @@ function Checks({ checks, narrow }: { checks: NonNullable<TaskGlance["checks"]>;
 }
 
 function Due({ due }: { due: NonNullable<TaskGlance["due"]> }) {
+  const tone = due.over ? "bg-orange-tint text-orange" : due.held ? "bg-field text-ink-3" : "bg-field text-ink-2";
   return (
-    <span data-over={due.over || undefined} className={cx("inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-submeta font-medium whitespace-nowrap", due.over ? "bg-orange-tint text-orange" : "bg-field text-ink-2")}>
-      <Icon name={due.over ? "flag" : "calendar"} size={11} />{due.text}
+    <span className="inline-flex shrink-0 flex-wrap items-center justify-end gap-1">
+      <span
+        data-over={due.over || undefined}
+        data-held={due.held || undefined}
+        title={due.recheck ? `${due.text} · ${due.recheck}` : due.text}
+        className={cx("inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-submeta font-medium whitespace-nowrap", tone)}
+      >
+        <Icon name={due.over ? "flag" : "calendar"} size={11} />{due.text}
+      </span>
+      {due.recheck && (
+        <span data-held-recheck className="inline-flex items-center gap-1 rounded-md bg-field px-1.5 py-0.5 text-submeta font-medium whitespace-nowrap text-ink-3">
+          <Icon name="clock" size={11} />{due.recheck}
+        </span>
+      )}
     </span>
   );
 }

@@ -5,6 +5,7 @@ import { Fragment } from "react";
 import { runStatusWord } from "../../lib/routines";
 import { formatDate, t } from "../../i18n";
 import { isActiveRecapFailure, recapDay, type AgendaRow, type FollowRow, type RecapRow } from "../../lib/morning";
+import { waitName } from "../../lib/state-labels";
 import type { Todo } from "../../lib/todos";
 import { href, onLinkClick, type Route } from "../../lib/router";
 import { showOnlyTodos } from "../../lib/todo-only";
@@ -82,8 +83,32 @@ export function Yesterday({ rows, fromBrief, now = new Date(), onDismiss }: { ro
   );
 }
 
-/** When it is due, in the row's corner: overdue in red, today in amber, a day this week by name. */
+/** When it is due, in the row's corner: overdue in red, today in amber, a day this week by name. A live wait gets the
+ *  waiting state instead, so an old estimate never reads as a red deadline. */
 function DueWord({ row }: { row: FollowRow }) {
+  if (row.waitHeld) {
+    const recheck = row.waitUntil
+      ? formatDate(row.waitUntil, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+      : undefined;
+    const original = row.dueDay ? formatDate(row.dueDay, { month: "short", day: "numeric" }) : undefined;
+    const label = recheck
+      ? t("overview-morning.wait_recheck_short", { time: recheck })
+      : original ?? (row.wait ? waitName(row.wait) : t("overview-morning.waiting"));
+    const title = recheck
+      ? t("overview-morning.wait_recheck", { time: recheck })
+      : original
+        ? t("overview-morning.due_original", { when: original })
+        : undefined;
+    return (
+      <span
+        data-follow-wait={recheck ? "scheduled" : "open"}
+        title={title}
+        className="shrink-0 text-label font-medium whitespace-nowrap text-ink-3"
+      >
+        {label}
+      </span>
+    );
+  }
   if (!row.due || row.due === "later" || !row.dueDay) return null;
   const word = row.due === "overdue" ? t("overview-morning.due_overdue") : row.due === "today" ? t("overview-morning.due_today") : formatDate(row.dueDay, { weekday: "short" });
   return <span className={cx("shrink-0 text-label font-semibold whitespace-nowrap", row.due === "overdue" ? "text-red" : row.due === "today" ? "text-attention" : "text-ink-2")}>{word}</span>;
@@ -102,7 +127,7 @@ export function FollowUps({ rows, moreOverdue = [], showFollowAll = true }: { ro
         link={showFollowAll ? { to: { name: "todos" }, label: t("overview-morning.follow_all"), placementId: OVERVIEW_FOLLOW_ALL } : undefined}
       />
       {rows.length === 0 ? <Quiet>{t("overview-morning.follow_empty")}</Quiet> : rows.map((r) => {
-        const pressing = r.due === "today" || r.due === "overdue";
+        const pressing = !r.waitHeld && (r.due === "today" || r.due === "overdue");
         return (
           <div key={r.todo.id} className="flex items-center gap-3 border-t border-line py-2.5">
             <span aria-hidden className={cx("w-0.5 self-stretch rounded-full", pressing ? "bg-attention" : "bg-transparent")} />
