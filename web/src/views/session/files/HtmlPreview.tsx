@@ -37,8 +37,8 @@ export function HtmlPreview({
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const targetKey = JSON.stringify([mid, path, owner]);
   const [renderedTarget, setRenderedTarget] = useState(targetKey);
-  const [scripts, setScripts] = useState(false);
-  const [network, setNetwork] = useState(false);
+  const [rawScripts, setScripts] = useState(false);
+  const [rawNetwork, setNetwork] = useState(false);
   const [reloads, setReloads] = useState(0);
   const [publishing, setPublishing] = useState(false);
   const artifactsEnabled = useArtifactsEnabled() === true;
@@ -72,16 +72,16 @@ export function HtmlPreview({
     };
   }, []);
 
-  const effectiveScripts = renderedTarget === targetKey ? scripts : false;
-  const effectiveNetwork = renderedTarget === targetKey ? network : false;
-  const policy = { scripts: effectiveScripts, network: effectiveNetwork };
+  const scripts = renderedTarget === targetKey ? rawScripts : false;
+  const network = renderedTarget === targetKey ? rawNetwork : false;
+  const policy = { scripts, network };
   // Changing the sandbox policy or target requires a new browsing context before any scripts can run.
-  const frameKey = `${targetKey}:${reloads}:${effectiveScripts}:${effectiveNetwork}`;
+  const frameKey = `${targetKey}:${reloads}:${scripts}:${network}`;
   const hasPageScripts = useMemo(() => hasScripts(html), [html]);
   const local = useMemo(() => relativeRefs(html), [html]);
   // With scripts and network both on, only the files the read scope allows are read, and the computer confines each
   // read to its folders again (`within`); a page read in for other switches or targets is never shown (html-read-scope.ts).
-  const open = effectiveScripts && effectiveNetwork;
+  const open = scripts && network;
   const readKey = JSON.stringify([mid, path, html, reloads, open, cwd ?? "", home ?? "", owner]);
   // files beside the page, read from the machine and put into it: the frame has no address to load them from
   const [read, setRead] = useState<{ key: string; html: string; loaded: number; missing: number; open: boolean } | null>(null);
@@ -129,8 +129,8 @@ export function HtmlPreview({
       closed.abort();
     };
   }, [html, path, mid, local, reloads, open, cwd, home, owner, readKey]);
-  const srcDoc = useMemo(() => (inlined ? previewDocument(inlined.html, { scripts: effectiveScripts, network: effectiveNetwork }) : ""), [inlined, effectiveScripts, effectiveNetwork]);
-  const state = effectiveScripts && effectiveNetwork ? t("session-files-htmlpreview.state_both") : effectiveScripts ? t("session-files-htmlpreview.state_scripts") : effectiveNetwork ? t("session-files-htmlpreview.state_network") : t("session-files-htmlpreview.state_none");
+  const srcDoc = useMemo(() => (inlined ? previewDocument(inlined.html, { scripts, network }) : ""), [inlined, scripts, network]);
+  const state = scripts && network ? t("session-files-htmlpreview.state_both") : scripts ? t("session-files-htmlpreview.state_scripts") : network ? t("session-files-htmlpreview.state_network") : t("session-files-htmlpreview.state_none");
   const chip = (on: boolean) => cx("h-6 shrink-0 rounded-[6px] px-2 text-label font-medium whitespace-nowrap transition-colors", on ? "bg-orange-tint text-orange" : "text-ink-3 hover:bg-hover hover:text-ink");
   const handlePublish = async () => {
     if (!inlined || publishingRef.current || !mountedRef.current) return;
@@ -172,10 +172,10 @@ export function HtmlPreview({
             {t("session-files-htmlpreview.publish")}
           </button>
         )}
-        <button type="button" aria-pressed={effectiveScripts} onClick={() => setScripts(!effectiveScripts)} className={chip(effectiveScripts)}>
+        <button type="button" aria-pressed={scripts} onClick={() => setScripts(!scripts)} className={chip(scripts)}>
           {t("session-files-htmlpreview.scripts")}
         </button>
-        <button type="button" aria-pressed={effectiveNetwork} onClick={() => setNetwork(!effectiveNetwork)} className={chip(effectiveNetwork)}>
+        <button type="button" aria-pressed={network} onClick={() => setNetwork(!network)} className={chip(network)}>
           {t("session-files-htmlpreview.network")}
         </button>
         <IconButton
@@ -187,7 +187,7 @@ export function HtmlPreview({
           }}
         />
       </div>
-      {!effectiveScripts && hasPageScripts && (
+      {!scripts && hasPageScripts && (
         <div
           role="status"
           data-testid="html-scripts-blocked-banner"
