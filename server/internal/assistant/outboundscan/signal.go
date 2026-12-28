@@ -263,13 +263,10 @@ func hasLongNumericPIISignal(normalized string) bool {
 }
 
 // Bare 10-digit runs are ambiguous: requirement/board/batch IDs, numeric commit SHAs and phone numbers share the
-// same shape, and a valid-looking area code does not separate them. Chinese landline shapes (area code plus 7-8
-// digits) also occur in date paths and batch IDs. Both forms match only when phone wording surrounds the candidate.
-var outboundContextGatedPhoneCandidate = lazyre.New(strings.Join([]string{
-	`\b\d{10}\b`,
-	`\b0\d{2,3}[ .-]\d{7,8}\b`,
-	`\(0\d{2,3}\)[ .-]?\d{7,8}`,
-}, "|"))
+// same shape, and even a valid NANP area code does not separate them. Match such a run only when phone wording
+// surrounds it. Formatted numbers (parentheses/separators), country-code numbers and 11-digit mobile numbers are
+// matched by the strong branches above and do not need context.
+var outboundContextGatedPhoneCandidate = lazyre.New(`\b\d{10}\b`)
 
 var outboundPhoneContext = lazyre.New("(?i)" + strings.Join([]string{
 	`\b(?:phone|mobile|cell(?:ular)?|telephone|tel|fax|call(?:ing|ed|back)?|dial(?:ed|ing)?|contact(?:ed)?|reach(?:able)?)\b`,
