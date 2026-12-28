@@ -225,7 +225,12 @@ func PlanEvidenceBackfill(st *State, rows []EvidenceBackfillRow) (*EvidenceBackf
 			}
 			for _, ri := range indices {
 				row := rows[ri]
-				if ev.Source != row.Source || ev.QuoteRef != row.QuoteRef || ev.Ref != row.Ref || day10(ev.Day) != day10(row.Day) {
+				if ev.Source != row.Source || ev.Ref != row.Ref || day10(ev.Day) != day10(row.Day) {
+					continue
+				}
+				// A row without a quote hash can gain one when Save externalizes its inline quote.
+				// Source/ref/day/line still identify it; a non-empty input hash must match exactly.
+				if row.QuoteRef != "" && ev.QuoteRef != row.QuoteRef {
 					continue
 				}
 				if ev.N != row.N {
