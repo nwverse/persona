@@ -233,7 +233,7 @@ def _unit_words(text):
 
 
 def _unit_environment(unit, home, keys=HOME_KEYS):
-    values, environment_files, unset = {}, [], []
+    unit_values, file_values, environment_files, unset = {}, {}, [], []
     files = [unit, *sorted(unit.with_name(unit.name + ".d").glob("*.conf"))]
     for file in files:
         try:
@@ -277,11 +277,11 @@ def _unit_environment(unit, home, keys=HOME_KEYS):
                 unset.extend(entries)
                 continue
             if not entries:
-                values.clear()
+                unit_values.clear()
             for entry in entries:
                 key, sep, value = entry.partition("=")
                 if sep and key in keys:
-                    values[key] = value.replace("%%", "\0").replace("%h", home).replace("\0", "%")
+                    unit_values[key] = value.replace("%%", "\0").replace("%h", home).replace("\0", "%")
     for entry in environment_files:
         optional = entry.startswith("-")
         pattern = entry[1:] if optional else entry
@@ -293,10 +293,12 @@ def _unit_environment(unit, home, keys=HOME_KEYS):
             raise FileNotFoundError("required service environment file is unavailable")
         for path in matches:
             try:
-                values.update(_file_environment(pathlib.Path(path), keys))
+                file_values.update(_file_environment(pathlib.Path(path), keys))
             except (OSError, UnicodeError):
                 if not optional:
                     raise
+    # systemd.exec(5): EnvironmentFile= is applied before Environment=, then UnsetEnvironment=.
+    values = {**file_values, **unit_values}
     for entry in unset:
         entry = entry.replace("%%", "\0").replace("%h", home).replace("\0", "%")
         key, sep, value = entry.partition("=")

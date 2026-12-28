@@ -235,6 +235,47 @@ class PersonaScriptIdentityTests(unittest.TestCase):
             with self.assertRaisesRegex(FileNotFoundError, 'unavailable'):
                 identity.service_environment(home, {}, 'hub')
 
+    def test_unit_environment_overrides_environment_file_per_systemd_precedence(self):
+        # systemd.exec(5): EnvironmentFile= is loaded before Environment=, so Environment=
+        # in the unit or a drop-in takes precedence over the same variable in EnvironmentFile=,
+        # and UnsetEnvironment= applies after both.
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            env_file = home / 'common.env'
+            env_file.write_text('PERSONA_HOME=' + str(home / 'from-file') + '\n')
+            unit = home / '.config/systemd/user/personad.service'
+            unit.parent.mkdir(parents=True)
+            unit.write_text(
+                '[Service]\n'
+                'Environment="PERSONA_HOME=' + str(home / 'from-unit') + '"\n'
+                'EnvironmentFile=' + str(env_file) + '\n'
+            )
+            self.assertEqual(
+                identity.data_dir(home, identity.service_environment(home, {}, 'hub')),
+                str(home / 'from-unit'),
+            )
+            dropins = unit.with_name(unit.name + '.d')
+            dropins.mkdir()
+            (dropins / '10-override.conf').write_text(
+                '[Service]\nEnvironment="PERSONA_HOME=' + str(home / 'from-dropin') + '"\n'
+            )
+            self.assertEqual(
+                identity.data_dir(home, identity.service_environment(home, {}, 'hub')),
+                str(home / 'from-dropin'),
+            )
+            # Empty Environment= resets only Environment=, leaving EnvironmentFile= intact.
+            (dropins / '20-reset-env.conf').write_text('[Service]\nEnvironment=\n')
+            self.assertEqual(
+                identity.data_dir(home, identity.service_environment(home, {}, 'hub')),
+                str(home / 'from-file'),
+            )
+            # UnsetEnvironment= clears variables from both EnvironmentFile= and Environment=.
+            (dropins / '30-unset.conf').write_text('[Service]\nUnsetEnvironment=PERSONA_HOME\n')
+            self.assertEqual(
+                identity.data_dir(home, identity.service_environment(home, {}, 'hub')),
+                str(home / '.persona'),
+            )
+
     def test_hub_unit_writer_and_reader_agree_with_xdg_config_home(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
