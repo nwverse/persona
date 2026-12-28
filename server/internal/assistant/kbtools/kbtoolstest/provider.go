@@ -294,3 +294,11 @@ func CheckMainRuleProfiles(t testing.TB, rule string, turn func(primary, direct 
 		}
 	}
 }
+
+// SeedLeaderRecall adds an authorized summary for owner leader turn tests.
+func SeedLeaderRecall(t testing.TB, e *kb.Engine) {
+	t.Helper()
+	if _, err := e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard irrigation schedule starts Thursday."}}); err != nil {
+		t.Fatal(err)
+	}
+}

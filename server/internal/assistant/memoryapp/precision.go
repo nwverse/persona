@@ -51,11 +51,8 @@ func (m Merged) rankedRecall(query string, window int) []Entry {
 	ids := recallNumber.FindAllString(query, -1)
 	var facts, observations []Entry
 	for _, e := range m.entries {
-		if len(ids) > 0 {
-			found := recallNumber.FindAllString(e.evidenceText(), -1)
-			if !slices.ContainsFunc(ids, func(id string) bool { return slices.Contains(found, id) }) {
-				continue
-			}
+		if len(ids) > 0 && !matchesRecallNumber(ids, e.evidenceText()) {
+			continue
 		}
 		if e.record.Observation {
 			observations = append(observations, e)
@@ -188,6 +185,26 @@ func HasFactSubject(query string) bool { return len(sceneTerms(query)) >= releva
 // the question word and the object cannot count as independent evidence.
 var mainQuestions = strings.NewReplacer("哪个", " ", "哪种", " ", "哪款", " ", "哪些", " ") // i18n-ignore: query vocabulary
 
+// HighConfidenceLocalFacts narrows an authorized local batch in place before
+// fusion. Only the accepted decision and owner rule readers emit these refs.
+func HighConfidenceLocalFacts(query string, local []Entry) []Entry {
+	ids := recallNumber.FindAllString(query, -1)
+	return slices.DeleteFunc(local, func(e Entry) bool {
+		if e.SourceRef() == "owner:working-rules" || strings.HasSuffix(e.SourceRef(), "/memory.jsonl") {
+			return false
+		}
+		return !matchesRecallNumber(ids, e.evidenceText())
+	})
+}
+
+func matchesRecallNumber(ids []string, text string) bool {
+	if len(ids) == 0 {
+		return false
+	}
+	found := recallNumber.FindAllString(text, -1)
+	return slices.ContainsFunc(ids, func(id string) bool { return slices.Contains(found, id) })
+}
+
 // FuseMainFacts ranks direct, authorized evidence together. Require stronger
 // overlap for local text than for a provider's semantic shortlist.
 func FuseMainFacts(query string, local, semantic []Entry, binding ...string) []Entry {
@@ -258,7 +275,7 @@ func FuseMainFacts(query string, local, semantic []Entry, binding ...string) []E
 			if len(seen) < max(2, (len(terms)+4)/5) && !corroborated && !supported && !rule {
 				continue
 			}
-			if len(ids) > 0 && !slices.ContainsFunc(ids, func(id string) bool { return slices.Contains(recallNumber.FindAllString(text, -1), id) }) {
+			if len(ids) > 0 && !matchesRecallNumber(ids, text) {
 				continue
 			}
 		} else if len(ids) == 0 && len(seen) < required && !e.matchesRecallSubject(lower) {

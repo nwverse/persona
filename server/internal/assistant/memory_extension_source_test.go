@@ -853,3 +853,48 @@ func TestLeaderDynamicTurn(t *testing.T) {
 		return s.longContext(t.Context(), ContextParams{MachineID: "server", SessionID: "conv_lead", Query: q}, "", memrecall.NewTurnDedup(), true, true)
 	})
 }
+
+func TestLeaderPendingClassificationRecall(t *testing.T) {
+	const sid = "qa-lead"
+	const query = "orchard irrigation schedule"
+	for _, tc := range []struct {
+		name, space, query string
+		cats               []string
+		want               bool
+	}{
+		{"confirmed", "", query, []string{infoNoneTagged}, true},
+		{"never classified", "", query, nil, false},
+		{"sensitive history", "", query, []string{infoNoneTagged, categoryFinance}, false},
+		{"private space", "qa-space", query, []string{infoNoneTagged}, false},
+		{"sensitive query", "", "orchard irrigation medical diagnosis", []string{infoNoneTagged}, false},
+		{"credential", "", "orchard irrigation access token", []string{infoNoneTagged}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			st := &infoCategoryMemStore{trackRegistryStore: &trackRegistryStore{memStore: &memStore{}}}
+			s := newKBServiceOn(t, newFakeHub(), st)
+			setSettings(t, s, func(v *Settings) { v.Leaders = []string{sid} })
+			spaceSupervised(s, "qa-space", sid)
+			if tc.space != "" {
+				privateSpace(s, tc.space)
+			}
+			s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: sid, Space: tc.space}})
+			if len(tc.cats) > 0 {
+				if err := st.AddInfoCategories(ctx, db.InfoCategoryConversation, sid, tc.cats, infoTaggedByModel, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.infoTagWaiting.Set(sid, true)
+			r := &kbtoolstest.TurnReader{}
+			r.Configured = true
+			s.ext = r
+			s.setMemorySources(r)
+			kbtoolstest.SeedLeaderRecall(t, kbEng(t, s))
+			p := ContextParams{MachineID: "server", SessionID: sid, Query: tc.query}
+			text, _ := s.mainFactsSection(ctx, p, "", memrecall.NewTurnDedup())
+			if (r.Primary == 1) != tc.want || strings.Contains(text, "Thursday") != tc.want || !s.infoTagWaiting.Has(sid) {
+				t.Fatalf("reads=%d section=%q waiting=%t", r.Primary, text, s.infoTagWaiting.Has(sid))
+			}
+		})
+	}
+}

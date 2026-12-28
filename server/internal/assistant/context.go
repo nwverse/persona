@@ -820,7 +820,8 @@ func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, snapsho
 	}
 	f := s.assembleForConversation(ctx, p.SessionID, memoryapp.RoleRecall)
 	leader := f.MemoryRole == "leader" && f.Scene.CallerScene() == wire.MemoryCallerSceneOwnerLeader && len(f.Topic) == 0
-	if (!f.MemoryMain && !leader) || f.Scene.InSpace() || !f.TopicKnown {
+	pending := !f.TopicKnown
+	if (!f.MemoryMain && !leader) || f.Scene.InSpace() || pending && !(leader && s.infoTagWaiting.Has(p.SessionID) && infoTagOf(s).ConfirmedClear(ctx, p.SessionID)) {
 		return "", nil
 	}
 	personal := kbtools.WithMemoryPersonal(ctx, true)
@@ -842,7 +843,8 @@ func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, snapsho
 	}
 	visible := s.nonSensitiveExtensionEntries(ctx, p.SessionID, memoryExtensionBatch{Entries: facts, Tagged: true}, f)
 	if leader {
-		if current, _ := s.leaderBoundProject(ctx, p.SessionID); current != project || !s.supervisionRoleOf(ctx, p.SessionID).IsLeader() {
+		if current, _ := s.leaderBoundProject(ctx, p.SessionID); current != project || !s.supervisionRoleOf(ctx, p.SessionID).IsLeader() ||
+			pending && (!infoTagOf(s).ConfirmedClear(ctx, p.SessionID) || s.sessionSpacePolicyBlocked(ctx, p.MachineID, p.SessionID)) {
 			return "", nil
 		}
 		visible = memoryapp.WithoutSnapshotFacts(snapshot, visible, normalizeMemoryLine)
