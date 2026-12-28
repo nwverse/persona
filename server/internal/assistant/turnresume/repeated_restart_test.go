@@ -459,6 +459,46 @@ func TestLateIdleEndAfterCutOffCall(t *testing.T) {
 	}
 }
 
+// An idle row lists no stop cause. The end event it brings after a restart must ask the node before it settles an
+// interrupted turn as stopped.
+func TestIdleEndOfInterruptedTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		exec  proto.AssistantExecution
+		after string // the state the end event leaves
+		sends int
+	}{
+		{"restart", proto.AssistantExecution{State: proto.ExecutionStopped, Source: "native", StopCause: proto.StopRestart}, "", 1},
+		{"user stop", proto.AssistantExecution{State: proto.ExecutionStopped, Source: "native", StopCause: proto.StopUser}, db.TurnCancelled, 0},
+		{"unknown cause", proto.AssistantExecution{State: proto.ExecutionStopped, Source: "native"}, db.TurnCancelled, 0},
+		{"interrupted while running", proto.AssistantExecution{State: proto.ExecutionRunning, Source: "native"}, db.TurnCancelled, 0},
+		{"node still loading", proto.AssistantExecution{State: proto.ExecutionUnknown}, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newResumeHarness()
+			h.fh.items = append(h.fh.items, proto.Item{ID: "stop", Seq: 13, Role: "system", Kind: proto.KindNotice, Text: transcript.InterruptedNotice})
+			h.fh.execution = tc.exec
+			before := h.row().State
+			row := proto.Session{SessionID: "s1", Status: proto.StatusIdle, Capabilities: &proto.SessionCapabilities{}}
+			h.fh.historyOK, h.fh.historyRow = true, row
+			h.comp.SettleLedger(t.Context(), "m1", row)
+			want := tc.after
+			if want == "" {
+				want = before
+			}
+			if h.row().State != want {
+				t.Fatalf("after the end event state=%s, want %s", h.row().State, want)
+			}
+			for range 2 {
+				h.comp.Sweep(t.Context(), time.Now())
+			}
+			if h.sends() != tc.sends || h.fs.claimCalls != tc.sends {
+				t.Fatalf("state=%s sends=%d claims=%d, want %d", h.row().State, h.sends(), h.fs.claimCalls, tc.sends)
+			}
+		})
+	}
+}
+
 func TestContinuationCutOffAfterHandoff(t *testing.T) {
 	h := newResumeHarness()
 	h.comp.RecoverOne(t.Context(), h.row())

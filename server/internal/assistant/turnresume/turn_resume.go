@@ -311,6 +311,14 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 	if answerOnly && reason != transcript.TurnResumeAlreadyAnswered {
 		return
 	}
+	if endEvent && reason == transcript.TurnResumeStopped && cause == proto.StopUnknown {
+		// A done or idle row lists no stop cause, so the first list after a restart cannot tell the restart from a
+		// stop. The node's own record can. A restart, or no answer yet, is left to the startup sweep.
+		raw, err := c.host.ReadOnlyPhysical(ctx, active.MachineID, "assistant.execution", map[string]any{"session_id": active.SessionID})
+		if err != nil || json.Unmarshal(raw, &execution) != nil || execution.State == proto.ExecutionUnknown || execution.StopCause == proto.StopRestart {
+			return
+		}
+	}
 	switch reason {
 	case transcript.TurnResumeAlreadyAnswered:
 		c.finish(ctx, t, db.TurnDone, "final answer observed")
