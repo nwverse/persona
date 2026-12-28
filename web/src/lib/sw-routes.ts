@@ -43,6 +43,20 @@ export function assetsIn(html: string): string[] {
   return [...out];
 }
 
+/** The tag the build writes into the page's <head> (vite.config.ts) naming the files of the chunk the page asks for
+ *  right after its first render (views/after-paint.tsx): bare file names under /assets/, so that assetsIn, which reads
+ *  every "assets/…" in the head, does not count them among the files a shell needs to start. */
+export function afterPaintTag(files: readonly string[]): string {
+  return `<meta name="persona-after-paint" content="${files.map((f) => f.replace(/^assets\//, "")).join(" ")}">`;
+}
+
+/** The files afterPaintTag names in a shell: kept with it and never trimmed while it is kept, but not needed to start
+ *  it, so a shell is kept and served without them (src/sw.ts). */
+export function afterPaintIn(html: string): string[] {
+  const names = /<meta name="persona-after-paint" content="([^"]*)">/.exec(html)?.[1] ?? "";
+  return names.split(" ").filter((name) => /^[A-Za-z0-9_.-]+\.(?:js|css)$/.test(name)).map((name) => `/assets/${name}`);
+}
+
 /** The files of a shell its page asks for only after the first screen: the whole stylesheet that takes the place of the
  *  first screen's part (lib/rest-styles.ts). */
 export function laterIn(html: string): string[] {
