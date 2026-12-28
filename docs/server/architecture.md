@@ -1299,6 +1299,14 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   are let through beside the other per-conversation tools in `mcpCallWithOrigin` (all in `fleet_tools.go` but
   `ToolsFor`, in `dispatch_guard.go`): home_terminal_read (`server/internal/assistant/hometerm`, #24424). The
   component holds its state in its registration's closure, so the `Service` keeps no field for it.
+- **A package's own tools** (#44874). The schedule, the computers (`devicelist/machinetools`), the models, the saved
+  repositories (`repository/catalogtools`) and the views each keep one table of their tools, name and answer, in the
+  order the assistant lists them. The package's module registers the table, `assembly.RegisterTools` gives it the
+  questions only the root answers, and `assembly.ToolNames` puts each package's names after a named central tool, so
+  the list and the reserved names come from the same table. Such a tool is added with a line of that table and its
+  file in `internal/prompts/mcp`; `views/tools_drill_test.go` runs that drill and
+  `TestCentralFilesNameNoModuleTool` keeps the names out of `tools.go`. A registered tool still passes every check of
+  `mcpCallWithOrigin`, `tool` and the start of `runTool`, in their order (`TestModuleToolsKeepTheirCheckOrder`).
 - **Settled turn.** `Kernel.TurnSettled(func(ctx, agentref.Ref))`: `turnEnded` parses the session once with
   `agentrefadapt.FromWire` and, inside its `!meeting` branch, runs the hooks after the settle delay
   (`server/internal/assistant/seam_slots.go`). Ids that name no session run no hook and are logged as they came: that
@@ -1428,7 +1436,7 @@ A central list with a seam takes no new name. `server/internal/archguard/central
   - the top-level declarations of `prompts/assistant.go`, a method as `Type.Method`;
   - the `proto.Features` literal, by each entry's source text (`"locale"`, `FeatureTodoSendState`);
   - the keys of the `extwire.RouteScopes` literal in `extwire/scopes.go`, by their source text (`"GET /api/v1/kb/{kind}"`);
-  - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `views.PageToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the existing `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
+  - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `source.ToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the existing `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
 
   Each later seam's PR adds its own list's row. That PR shows a planted entry failing and a registered one passing.
 - **Pending names**: `python3 scripts/test/name_freezes.py pending` lists the names that open PRs add, read from their
@@ -2046,13 +2054,23 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   `TestOutboundRulesStayWithTheirOwners` keeps the decisions out of the root by name, and the adapter without a branch.
 - **The Inbox's item record** is `assistant/inbox/record` (#43790): `InboxItem` with the types it stores, how the list and
   the item's own page show it, and every decision that reads or changes that one row only. It takes no lock and does no
-  storage: the inbox's book, still in the root, holds the items, and calls the record under its lock. The exported
+  storage: the ledger (below) holds the items, and the record is called under its lock. The exported
   fields are the stored ones. What only this process knows of an item stays unexported and is used through operations
   named for their meaning (`runtime.go`), because undoing a failed write copies the exported fields by reflection and
   must leave the rest alone. The root keeps same-name aliases in `aliases_inbox.go`, a file that only shrinks. What
   stays in the root needs more than the row: `authorizeExternalReview` reads the caller and `keepToldOthers` uses the
   task package. Archguard's `TestInboxRecordStaysWithItsOwner` keeps the moved names out of the root, and locks,
   storage and goroutines out of the record.
+- **The Inbox's ledger** is `assistant/inbox/ledger` (#43790): the items and their lock, the load, the order of the saves,
+  the undo of a failed write, the filings under way, the running round, and the user's mutes and policies. It uses the
+  record and the pure rules only, and names no source and no flow. It asks for the rest through small interfaces
+  (`ports.go`): `Core` (store, clock, language, log), `Flows` (what the flows keep beside the items), `After` (what
+  follows a stored save) and `Titles`. `inbox_module.go` assembles it. Its locks, outermost first: rounds, saves, the
+  store's transaction, the items; under the items' lock nothing waits, reads or writes a store. The flows still in the
+  root look at the items under `Hold` and `Held` (`held.go`), which hand out live items and so are transitional: each
+  function that uses them is listed with the step that takes it away in `server/internal/archguard/testdata/inbox_hold.txt`,
+  a list that only shrinks. Archguard's `TestInboxLedgerStaysWithItsOwner` keeps the moved state out of the root and the
+  names of sources and flows out of the ledger; `TestInboxHoldsAreListed` holds the list.
 - **Guests and visitors**: `guest.go` has what the root knows of a guest, an outward reader and a visitor whatever the
   channel (the walk back to a visitor's root is `requestrole.VisitorTree`); `larkx_dm.go` is the Lark private-DM
   adapter in one block, which tells two facts of its own (`visitorGuest`, `visitorKept`). `guest.go` imports nothing of

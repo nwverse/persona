@@ -436,7 +436,7 @@ func (n *Node) dispatchReadonlyClassifier(ctx context.Context, sid string, fallb
 		if !valid {
 			return false, false
 		}
-		return secgate.MatchDispatchReadonlyPrefix(cfg.Policy.ReadOnlyCLIPrefixes, cmd, args)
+		return secgate.MatchDispatchReadonlyPolicy(cfg.Policy, cmd, args)
 	}
 }
 
@@ -633,7 +633,7 @@ func (n *Node) observeReplay(req sockRequest, in hookInput, at time.Time) (strin
 	stopSig := n.hooks.Record(req, in, at)
 	if !req.ReportOnly {
 		if paneKindOK(n, req.Pane) && !n.ahead.PaneTaken(req.Pane) {
-			n.bindPane(req.Pane, sid)
+			n.bindPaneSeen(req.Pane, sid, func() time.Time { return at })
 		}
 	}
 	n.rememberTranscript(in)

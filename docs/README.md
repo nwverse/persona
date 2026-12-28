@@ -61,8 +61,8 @@ For implementation details, use the module guide and linked source. [Plans](#pla
 
 ### Installation
 
-- [`docs/operations/getting-started.md`](operations/getting-started.md) Set up Persona without a terminal
-- [`docs/operations/config.md`](operations/config.md) Build settings in `config.json` and runtime settings in `hub.json`
+- [`docs/operations/getting-started.md`](operations/getting-started.md) Install a hub and pair your phone
+- [`docs/operations/config.md`](operations/config.md) Find build and runtime settings and see which values take precedence
 - [`docs/operations/core-install.md`](operations/core-install.md) Install and update Persona Core alone
 - [`docs/operations/docker.md`](operations/docker.md) Run the hub on Docker or a NAS
 - [`docs/operations/link.md`](operations/link.md) Connect your computers with Persona Link
@@ -245,6 +245,7 @@ see [Extensions](#extensions).
 - [`docs/extensions/disklessly.md`](extensions/disklessly.md) Cache cleanup and session offload
 - [`docs/extensions/github.md`](extensions/github.md) Pull requests outside the Inbox
 - [`docs/extensions/magpie-usage.md`](extensions/magpie-usage.md) Sidebar allowances
+- [`docs/extensions/direction-workspace.md`](extensions/direction-workspace.md) Direction briefs, decisions, handoffs and reviewed suggestions
 - [`docs/extensions/model-vitals.md`](extensions/model-vitals.md) Local model speed, reasoning and tool telemetry
 - [`docs/extensions/sentry.md`](extensions/sentry.md) Log collection
 

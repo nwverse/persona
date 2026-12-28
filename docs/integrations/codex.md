@@ -174,6 +174,22 @@ not screen reading or typing into the terminal. Panes it cannot join retain the 
   - Approvals (commands, file changes, permissions, MCP tools) and Plan-mode `request_user_input` are app-server requests, converted to the same cards as the assistant's
     (with `agent: "codex"`, Codex's reason, and "Always Approve" = this session: `acceptForSession` / permission `scope: session`). Answers return through the protocol.
     If a reason accompanies a denial, return `decline`, then inject the reason as a message into this turn (`turn/steer`, like the assistant's `tellModel`).
+    Without an answer from Codex the words go into the turn once more. The owner's are sent as a message only when they are known not to be there: Codex says that the turn is over, or lists it as ended without them. A turn that was stopped gets none.
+    What a rule of the session or a supervisor says never is, for each refusal would be one more turn; it is shown as Persona's line, not as the owner's words (`assistant/refused_by_persona`).
+    To Codex those words are a user message like any other, so they go with an id of their own (`clientUserMessageId`, `persona-refused:…`), which Codex keeps
+    in the rollout (`client_id`) and lists (`clientId`): 0.153.4, 0.177.4 and 0.180.0 all do, and the terminal gives each typed message one too. The id says whose the line is, never its
+    wording: the parser makes a system notice of it (`transcript.RefusedNotice`), so nothing takes it for the owner's words or for the input or the end of a turn, and the same words with another id
+    stay the owner's. The Assistant's own Codex sends them the same way. An older version's line has no id: it is Persona's only when it is nothing but the head of `assistant/refused` and what a read-only session or a
+    task's boundary refuses with, on one line for the boundary, and stands within a turn (`prompts.SaidByPersona`). So a message from an app that joins a running turn, and is such a line copied whole, is taken for Persona's too:
+    Codex gets it, and the conversation shows the grey line in its place. A rule's words that an older version queued opened a turn of their own; those stay the owner's.
+  - An answer that cannot get to Codex is not dropped in silence. Codex lists the choices of its own dialog (`availableDecisions`: accept, the
+    execpolicy amendment, cancel). It takes `decline` although that is not listed: the command does not run and the turn goes on, where
+    `cancel` would interrupt it. So a plain refusal of a command or file change goes out as `decline`, the assistant's too, since it grants nothing.
+    The answer to a command or file change is kept for up to an hour, until `serverRequest/resolved`: Codex sends an open request again
+    with the same id and params on `thread/resume`, also to a new connection, and is told then. A permission that somebody else gave, or an
+    answer that Codex does not offer, brings the card back once, which says so. Codex waits without an end, so these cards do for 24 hours;
+    a plan's keeps its 30 minutes, and one with secret fields the hub's own limit.
+    Whatever leaves an open request without an answer is one line in the node's log (`left unanswered`), without the command. The end of the connection is not: the next one is asked again.
   - Async questions (`request_user_input_async`) are messages, not requests. Recognize them from rollout as before ("Questions and approvals"); send the answer envelope as an app-server message (`turn/start` / `turn/steer`).
   - Phone messages use `turn/start` when idle or `turn/steer` with the current turn while working (for a turn already running before connection, read it once with `thread/read`).
     No terminal typing: computer input drafts stay untouched, neither swallowed nor mixed into the message.
@@ -187,7 +203,7 @@ not screen reading or typing into the terminal. Panes it cannot join retain the 
     from the reply to `turn/start` on (#4865, `docs/protocol/agent-states.md`, "Codex").
   - Thinking effort can be changed on the phone (permission mode cannot); see "Thinking effort" below.
   - Computer answers first: `serverRequest/resolved` removes the card (`interaction.dismiss`); a later phone answer does nothing. Phone answers first: the app-server settles the request.
-    Simultaneous answers: app-server accepts only the first, and runs the command only once. Observers never auto-answer (`codex_remote_asks.go`).
+    Simultaneous answers: app-server accepts only the first, and runs the command only once. Observers never answer on their own (`codex_remote_asks_shim.go`); they repeat an answer only to the same question.
   - On a shared pane, the root TUI can display a child's approval, and it can keep drawing it after the app-server has settled it.
     The node identifies app-server approval overlays in screen-card reads, and the hub withdraws their screen copies.
     Independent terminal dialogs such as folder trust and Hooks Review still use their existing screen-card behavior.
@@ -808,7 +824,16 @@ Codex has no terminal hook that can answer on its behalf ("Research" below), so 
   on positive evidence only: the archive ledger holds the session archived since the question was asked (by the owner, or by a finished
   task's cleanup), or the node's latest listing leaves the question out and its session list shows the session as ended. Each of these
   alone keeps the card: a listing that leaves the question out, an unreadable rollout, a session missing from the session list, an
-  offline node. A question an archived session asks after the archive is new activity and stays too.
+  offline node. A question an archived session asks after the archive is new activity and stays too. "Since the question was asked"
+  is measured on the manager's own clock: the archive must be no older than the moment a listing first brought the card, so a node
+  whose clock runs behind cannot make a later question look older than the archive. A card the store already holds is compared by
+  the time the node stamped on the question: one restored after a manager restart, and one whose listing reaches the restarted
+  manager before its stored cards do.
+  The first save of a new card and this end take turns (`fleetstate.Turn`): a listing saves the cards it brought in its turn, and
+  a pass that ends cards waits for its own and only then reads the ledger and the node's list, since a session can be restored
+  while it waits. Saving a card reopens a stored row that was cancelled with no answer (the rule for a card its node lists again
+  after a restart), so an end between the save's check that the card is still pending and its write would be undone in the
+  store. A pass that waited through the saves is done before the cards are shown, and a card it ended is not shown.
   An answer whose delivery attempt is at the node is left to that attempt: a confirmed answer settles the card by its receipt, any other
   result ends the card once the attempt is back. A queued answer that was not sent is dropped. When the end cannot be saved the card
   stays, and the manager tries again on the next listing, session list, archive change, delivery attempt or periodic pass (30 s); while
@@ -817,7 +842,7 @@ Codex has no terminal hook that can answer on its behalf ("Research" below), so 
   the session does not bring the card back. The question can still be answered in Codex, and a later question is a new card.
   After a manager restart the stored cards of archived sessions end the first time the manager looks at them, within 30 s and also
   while their computer is offline; the card of a session that exited without being archived ends once its node sends a listing again. Code: `assistant/codexq/departed.go`, `assistant/fleet_ix_codex.go`
-  (`endDepartedCodexQuestions`), `assistant/archiveread/projection.go` (`ArchivedSince`). Tests: `assistant/codexq/departed_test.go`,
+  (`endDepartedCodexQuestions`), `assistant/archiveread/projection.go` (`ArchivedAt`). Tests: `assistant/codexq/departed_test.go`,
   `assistant/codexq/codexqtest/session_over.go` (fixed cases and generated state sequences, run by `assistant/fleet_ix_codex_delivery_test.go`).
 - A normal turn completion leaves an async question available for a later reply. It withdraws any remaining blocking
   rollout question from that turn. Persona can skip a native async question with a timestamp from the source.

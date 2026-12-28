@@ -5796,6 +5796,7 @@
             "count_rule": "none",
             "order": [
               "core/message.background-activity",
+              "core/message.turn-memory",
               "core/message.thinking-block",
               "core/message.work-steps",
               "core/message.answer-body",
@@ -5807,6 +5808,7 @@
             "count_rule": "none",
             "order": [
               "core/message.background-activity",
+              "core/message.turn-memory",
               "core/message.thinking-block",
               "core/message.work-steps",
               "core/message.answer-body",
@@ -5820,6 +5822,7 @@
             "count_rule": "none",
             "order": [
               "core/message.background-activity",
+              "core/message.turn-memory",
               "core/message.thinking-block",
               "core/message.work-steps",
               "core/message.answer-body",
@@ -5831,6 +5834,7 @@
             "count_rule": "none",
             "order": [
               "core/message.background-activity",
+              "core/message.turn-memory",
               "core/message.thinking-block",
               "core/message.work-steps",
               "core/message.answer-body",
@@ -5900,6 +5904,27 @@
                 "visibility": "hidden"
               }
             },
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/message.turn-memory",
+          "scopes": {
             "web:compact": {
               "released": {
                 "visibility": "hidden"
