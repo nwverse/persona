@@ -1,7 +1,6 @@
 package devicestest
 
 import (
-	"context"
 	"fmt"
 	"net"
 	"net/http"

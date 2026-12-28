@@ -42,12 +42,17 @@ type ProbeNode struct {
 
 // The fixture owns every endpoint, session and receipt. It accepts no target
 // from the environment and never starts a launcher or installs a binary.
+type probeConnection struct {
+	*rpc.Peer
+	transport net.Conn
+}
+
 type updateProbe struct {
 	node        ProbeNode
 	session     string
 	replacement atomic.Bool
 	ready       chan struct{}
-	first       chan *rpc.Peer
+	first       chan probeConnection
 	mu          sync.Mutex
 	receipts    map[string][]time.Time
 }
@@ -67,7 +72,7 @@ func (p *updateProbe) serve(ctx context.Context, conn net.Conn) {
 		version = "new-build"
 	} else {
 		select {
-		case p.first <- peer:
+		case p.first <- probeConnection{peer, conn}:
 		case <-ctx.Done():
 			return
 		}
@@ -190,13 +195,16 @@ func (p *updateProbe) run(t *testing.T, ctx context.Context, via string, m Probe
 			}
 			p.replacement.Store(true)
 			old.Close(net.ErrClosed)
+			// Closing an idle peer does not interrupt its transport reader.
+			_ = old.transport.Close()
 			replace()
 			launch = time.After(2 * time.Second)
 			finish = time.After(10 * time.Second)
 		case <-launch:
 			close(p.ready)
 		case <-finish:
-			t.Fatal("replacement did not reconnect within ten seconds")
+			snap := m.Snapshot()
+			t.Fatalf("replacement did not reconnect within ten seconds (online=%v version=%q phase=%q error=%s)", snap.Online, snap.NodeVersion, snap.DeployPhase, snap.Error)
 		case online = <-connected:
 			if restarted.IsZero() || m.Snapshot().NodeVersion != "new-build" {
 				t.Fatal("unexpected reconnect")
@@ -259,7 +267,7 @@ func CheckHotUpdate(t *testing.T, via string, open func(*ProbeNode) ProbeTarget)
 	defer cancel()
 	p := &updateProbe{
 		session: fmt.Sprintf("probe-%d", time.Now().UnixNano()), receipts: make(map[string][]time.Time),
-		ready: make(chan struct{}), first: make(chan *rpc.Peer, 1),
+		ready: make(chan struct{}), first: make(chan probeConnection, 1),
 	}
 	p.node.Payload = []byte("synthetic update")
 	p.node.Committed = make(chan struct{})
@@ -298,6 +306,9 @@ func CheckHotUpdate(t *testing.T, via string, open func(*ProbeNode) ProbeTarget)
 		}()
 		stop := sync.OnceFunc(func() {
 			ln.Close()
+			drain, cancel := context.WithTimeout(ctx, 3*time.Second)
+			_ = server.DrainTCP(drain)
+			cancel()
 			server.Close()
 			select {
 			case <-done:
