@@ -106,14 +106,28 @@ afterEach(() => {
 });
 
 describe("tracks-store scope and version fencing", () => {
+  const serveTracks = (...replies: Promise<{ tracks: Track[] }>[]) => {
+    let idx = 0;
+    const trackCalls: string[] = [];
+    apiMock.mockImplementation((path: unknown) => {
+      if (path === "/assistant/tracks") {
+        trackCalls.push(String(path));
+        return replies[idx++] ?? Promise.resolve({ tracks: [] });
+      }
+      return Promise.resolve({});
+    });
+    return trackCalls;
+  };
+
   it("clears cached tracks and drops late responses on credential change", async () => {
     const req1 = deferred<{ tracks: Track[] }>();
+    const reqStale = deferred<{ tracks: Track[] }>();
     const req2 = deferred<{ tracks: Track[] }>();
-    apiMock.mockReturnValueOnce(req1.promise).mockReturnValueOnce(req2.promise);
+    const trackCalls = serveTracks(req1.promise, reqStale.promise, req2.promise);
 
     act(() => root.render(createElement(Probe)));
     await act(flush);
-    expect(apiMock).toHaveBeenCalledTimes(1);
+    expect(trackCalls).toHaveLength(1);
 
     // Account A finishes loading.
     req1.resolve({ tracks: [track("private-a", "Private A")] });
@@ -121,11 +135,9 @@ describe("tracks-store scope and version fencing", () => {
     expect(seen).toEqual({ tracks: [track("private-a", "Private A")], supported: true });
 
     // Start a refresh for Account A, then switch to Account B before it settles.
-    const reqStale = deferred<{ tracks: Track[] }>();
-    apiMock.mockReset();
-    apiMock.mockReturnValueOnce(reqStale.promise).mockReturnValueOnce(req2.promise);
     void loadTracks();
     await act(flush);
+    expect(trackCalls).toHaveLength(2);
 
     act(() => setToken("token-b"));
     expect(seen).toEqual({ tracks: null, supported: null });
@@ -144,17 +156,17 @@ describe("tracks-store scope and version fencing", () => {
   it("clears cached tracks, fences late replies, and reloads when switching assistant managers", async () => {
     const reqPrimary = deferred<{ tracks: Track[] }>();
     const reqWork = deferred<{ tracks: Track[] }>();
-    apiMock.mockReturnValueOnce(reqPrimary.promise).mockReturnValueOnce(reqWork.promise);
+    const trackCalls = serveTracks(reqPrimary.promise, reqWork.promise);
 
     act(() => root.render(createElement(Probe)));
     await act(flush);
-    expect(apiMock).toHaveBeenCalledTimes(1);
+    expect(trackCalls).toHaveLength(1);
 
     // Switch to the Work assistant while Primary's read is still in flight.
     act(() => chooseManager("work"));
     await act(flush);
     expect(seen).toEqual({ tracks: null, supported: null });
-    expect(apiMock).toHaveBeenCalledTimes(2);
+    expect(trackCalls).toHaveLength(2);
 
     // Primary's late reply must not overwrite Work.
     reqPrimary.resolve({ tracks: [track("primary-space", "Primary Space")] });
@@ -168,7 +180,7 @@ describe("tracks-store scope and version fencing", () => {
 
   it("prevents a stale in-flight loadTracks response from overwriting noteTrack", async () => {
     const staleLoad = deferred<{ tracks: Track[] }>();
-    apiMock.mockReturnValueOnce(staleLoad.promise);
+    serveTracks(staleLoad.promise);
 
     act(() => root.render(createElement(Probe)));
     await act(flush);
