@@ -228,7 +228,7 @@ func PlanEvidenceBackfill(st *State, rows []EvidenceBackfillRow) (*EvidenceBackf
 				if ev.Source != row.Source || ev.QuoteRef != row.QuoteRef || ev.Ref != row.Ref || day10(ev.Day) != day10(row.Day) {
 					continue
 				}
-				if row.N != 0 && ev.N != row.N {
+				if ev.N != row.N {
 					continue
 				}
 				rowMatches[ri]++
