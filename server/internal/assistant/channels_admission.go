@@ -155,21 +155,20 @@ func (h *admissionHost) Commit(seq int64) {
 		c.prefs = h.prefs
 	}
 	c.st = h.state
+	if c.admissions == nil {
+		c.admissions = make(map[int64]struct{})
+	}
 	c.admissions[seq] = struct{}{}
 }
 func (h *admissionHost) AdmissionsLoaded() bool { return h.s.chans.admissionsLoaded }
 func (h *admissionHost) PendingRows(ctx context.Context) ([]channelpace.PendingRow, error) {
-	c := &h.s.chans
 	rows, err := h.st.PendingChannelAdmissions(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if c.admissions == nil {
-		c.admissions = make(map[int64]struct{})
-	}
 	out := make([]channelpace.PendingRow, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, channelpace.NewPendingRow(row.Seq, row.Channel, row.Topic, c.bindings.Generation(row.Channel)))
+		out = append(out, channelpace.NewPendingRow(row.Seq, row.Channel, row.Topic, 0))
 	}
 	return out, nil
 }
@@ -179,7 +178,10 @@ func (h *admissionHost) AdmissionActive(seq int64) bool {
 }
 func (h *admissionHost) LaunchPending(row channelpace.PendingRow) {
 	c := &h.s.chans
-	key := channelpace.NewBindingKey(row.Channel(), channelTopicID(row.Topic()), row.ChannelGeneration())
+	if c.admissions == nil {
+		c.admissions = make(map[int64]struct{})
+	}
+	key := channelpace.NewBindingKey(row.Channel(), channelTopicID(row.Topic()), c.bindings.Generation(row.Channel()))
 	a := channelAdmission{store: h.st, seq: row.Seq(), reservation: c.bindings.Reserve(key)}
 	c.admissions[row.Seq()] = struct{}{}
 	go a.run(h.s)

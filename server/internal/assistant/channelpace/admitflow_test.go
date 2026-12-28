@@ -77,11 +77,21 @@ func TestLoadPendingReadFailureDoesNotMarkLoaded(t *testing.T) {
 type recoveryHost struct {
 	pendingHost
 	channelpace.NoticeHost
+	locked        bool
+	readLockState []bool
+	logs          []string
 }
 
-func (*recoveryHost) Lock()              {}
-func (*recoveryHost) Unlock()            {}
+func (h *recoveryHost) Lock()            { h.locked = true }
+func (h *recoveryHost) Unlock()          { h.locked = false }
 func (*recoveryHost) SweepTryLock() bool { return false }
+func (h *recoveryHost) Logf(format string, args ...any) {
+	h.logs = append(h.logs, format)
+}
+func (h *recoveryHost) PendingRows(ctx context.Context) ([]channelpace.PendingRow, error) {
+	h.readLockState = append(h.readLockState, h.locked)
+	return h.pendingHost.PendingRows(ctx)
+}
 
 func TestAdmissionFallbackRescansOnlyInactiveRows(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -98,6 +108,38 @@ func TestAdmissionFallbackRescansOnlyInactiveRows(t *testing.T) {
 		recovery.Recover(t.Context(), h)
 		if !reflect.DeepEqual(h.launched, []int64{2}) {
 			t.Fatalf("launched %v", h.launched)
+		}
+		// Initial load must hold the lock barrier; periodic rescan must query DB unlocked.
+		if want := []bool{true, false}; !reflect.DeepEqual(h.readLockState, want) {
+			t.Fatalf("PendingRows lock states = %v, want %v", h.readLockState, want)
+		}
+	})
+}
+
+func TestAdmissionFallbackFailureBacksOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var recovery channelpace.Recovery
+		h := &recoveryHost{}
+		recovery.Recover(t.Context(), h) // initial load succeeds
+		h.failReads = true
+		<-time.After(15 * time.Second)
+		recovery.Recover(t.Context(), h) // periodic rescan fails
+		if h.reads != 2 || len(h.logs) != 1 {
+			t.Fatalf("reads=%d logs=%d, want 2/1", h.reads, len(h.logs))
+		}
+		// A 5s tick after DB failure must not hammer the database.
+		<-time.After(5 * time.Second)
+		recovery.Recover(t.Context(), h)
+		if h.reads != 2 {
+			t.Fatalf("failed rescan retried early: reads=%d", h.reads)
+		}
+		// After the full 15s backoff elapses, rescan runs again.
+		<-time.After(10 * time.Second)
+		h.failReads = false
+		h.rows = []channelpace.PendingRow{channelpace.NewPendingRow(3, "chat", "topic", 1)}
+		recovery.Recover(t.Context(), h)
+		if h.reads != 3 || !reflect.DeepEqual(h.launched, []int64{3}) {
+			t.Fatalf("reads=%d launched=%v, want 3/[3]", h.reads, h.launched)
 		}
 	})
 }

@@ -3,6 +3,7 @@ package botcard
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -74,12 +75,13 @@ func IsInboundTransient(err error) bool {
 	if errors.As(err, &safe) {
 		return false
 	}
-	decision := apierr.ClassifyDeliveryError(err)
-	if decision == apierr.DeliveryNotReachedTransient || errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	if decision == apierr.DeliveryInDoubt {
+	if apierr.HasWriteEvidence(err) {
 		return false
+	}
+	if apierr.ClassifyDeliveryError(err) == apierr.DeliveryNotReachedTransient ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, rpc.ErrClosed) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
 	}
 	low := strings.ToLower(err.Error())
 	for i, code := range httpstatus.Codes(low) {
@@ -111,10 +113,17 @@ func IsInboundNotDelivered(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return false
 	}
-	if apierr.ClassifyDeliveryError(err) == apierr.DeliveryNotReachedTransient {
+	switch apierr.ClassifyDeliveryError(err) {
+	case apierr.DeliveryNotReachedTransient:
+		return true
+	case apierr.DeliveryInDoubt:
+		return false
+	}
+	if errors.Is(err, rpc.ErrNotWritten) {
 		return true
 	}
-	return err == rpc.ErrNotWritten
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "not connected to the hub") || strings.Contains(low, "hub stopping")
 }
 
 // ClassifyInboundFailure maps an inbound chat delivery failure to safe user-facing copy, an internal

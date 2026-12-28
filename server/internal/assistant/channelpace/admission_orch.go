@@ -2,6 +2,7 @@ package channelpace
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -25,9 +26,12 @@ type Recovery struct {
 	nextScan time.Time // protected by the admission book lock
 }
 
-func (r *Recovery) NodeRecovered(machine string) {
+func (r *Recovery) NodeRecovered(machines ...string) {
+	if !slices.ContainsFunc(machines, func(m string) bool { return m != "" }) {
+		return
+	}
 	r.heads.Range(func(key, value any) bool {
-		if value == machine {
+		if watched, _ := value.(string); watched != "" && slices.Contains(machines, watched) {
 			select {
 			case key.(*DeliveryLoop).wake <- struct{}{}:
 			default:
@@ -53,8 +57,16 @@ func (r *Recovery) NewDeliveryLoop() *DeliveryLoop {
 }
 
 func (l *DeliveryLoop) Watch(machine string) {
-	if l != nil {
+	if l != nil && machine != "" {
 		l.recovery.heads.Store(l, machine)
+	}
+}
+
+type deliveryLoopKey struct{}
+
+func watchContext(ctx context.Context, machine string) {
+	if loop, ok := ctx.Value(deliveryLoopKey{}).(*DeliveryLoop); ok {
+		loop.Watch(machine)
 	}
 }
 
@@ -71,6 +83,7 @@ func (l *DeliveryLoop) Run(ctx context.Context, prev <-chan struct{}, deliver fu
 		}
 	}
 	defer l.recovery.heads.Delete(l)
+	ctx = context.WithValue(ctx, deliveryLoopKey{}, l)
 	backoff := relaypriority.NewIdleBackoff(deliveryMinBackoff, deliveryMaxBackoff)
 	for ctx.Err() == nil {
 		if err := deliver(ctx); err == nil {
@@ -81,10 +94,13 @@ func (l *DeliveryLoop) Run(ctx context.Context, prev <-chan struct{}, deliver fu
 		} else {
 			logFailure(err)
 		}
-		if !backoff.Wait(ctx, l.wake) {
+		ok, woken := backoff.WaitWake(ctx, l.wake)
+		if !ok {
 			return
 		}
-		backoff.Next(false)
+		if !woken {
+			backoff.Next(false)
+		}
 	}
 }
 

@@ -818,11 +818,12 @@ func (c *Component) Seen(d assistantwire.DeviceSessions) {
 // WakeForMachine handles a new connection even when both lists were idle.
 // Leave account, busy and compaction waits to their own readiness signals.
 // An uncertain write remains a lookup, never a new send.
-func (c *Component) WakeForMachine(ctx context.Context, machine string) {
+func (c *Component) WakeForMachine(ctx context.Context, machines ...string) {
 	b := &c.undelivered
 	b.mu.Lock()
 	woke := false
-	if machine != "" && c.LoadLocked(ctx) {
+	hasMachine := slices.ContainsFunc(machines, func(m string) bool { return m != "" })
+	if hasMachine && c.LoadLocked(ctx) {
 		now := time.Now().UTC()
 		for _, q := range b.st {
 			for i := range q {
@@ -830,10 +831,12 @@ func (c *Component) WakeForMachine(ctx context.Context, machine string) {
 				if k.State != proto.UndeliveredWaiting {
 					continue
 				}
-				idle := b.sessions[machine+"\x00"+k.Session].status == proto.StatusIdle
-				if k.Machine == machine && !k.WaitAvailable && (!k.WaitIdle || idle) && !k.WaitCompaction && !k.WaitBackground {
-					k.NextAt = now
-					woke = true
+				if k.Machine != "" && slices.Contains(machines, k.Machine) {
+					idle := b.sessions[k.Machine+"\x00"+k.Session].status == proto.StatusIdle
+					if !k.WaitAvailable && (!k.WaitIdle || idle) && !k.WaitCompaction && !k.WaitBackground {
+						k.NextAt = now
+						woke = true
+					}
 				}
 				break // each conversation drains from its head
 			}

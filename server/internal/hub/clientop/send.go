@@ -305,14 +305,27 @@ func SendOutcome(err error) string {
 	if errors.Is(err, rpc.ErrDropped) {
 		return db.SendStateUnknown
 	}
+	var completed interface{ SessionWriteCompleted() bool }
+	if errors.As(err, &completed) && completed.SessionWriteCompleted() {
+		return db.SendStateUnknown
+	}
 	var re *rpc.Error
 	notSent := errors.Is(err, apierr.ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten)
 	if errors.As(err, &re) { // the node answered: it marks failures after typing began
-		if len(re.Data) > 0 && apierr.ClassifyDeliveryError(err) == apierr.DeliveryInDoubt {
+		if re.Code == devicewire.CodeHeld {
+			if parseDeliveryMeta(re).Delivered == db.SendStateUnknown {
+				return db.SendStateUnknown
+			}
+			return ""
+		}
+		if apierr.HasWriteEvidence(err) {
 			return db.SendStateUnknown
 		}
 		if (re.Code == devicewire.CodeDeadline || re.Code == rpc.CodeLimitExceeded) && !notSent && parseDeliveryMeta(re).Delivered != "none" {
 			return db.SendStateUnknown
+		}
+		if re.Code == devicewire.CodeNodeClosed {
+			return ""
 		}
 		return ""
 	}

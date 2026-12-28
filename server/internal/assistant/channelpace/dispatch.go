@@ -1,13 +1,17 @@
 package channelpace
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -36,9 +40,11 @@ func (d DispatchState) Checkpoint() (time.Time, bool) {
 
 // DispatchStart renews a cached start refusal only after proof of non-delivery.
 // Persist the new lease before issuing the start. A lost reply must never mint
-// another lease, even if the node has since changed epochs.
-func (d DispatchState) DispatchStart(started time.Time, legacyReplay bool, renew func() error,
+// another lease; an in-doubt start with a valid epoch retries the same lease
+// within channel.QueuedMost so the node can return its cached receipt.
+func (d DispatchState) DispatchStart(started time.Time, hasEpoch, replay bool, renew func() error,
 	start func() (proto.Session, error), save func(DispatchState) error, lang func() i18n.Lang) (proto.Session, error) {
+	inFlight := replay && !d.renewStart
 	if d.renewStart {
 		if err := renew(); err != nil {
 			return proto.Session{}, RetryPreparation(err, started)
@@ -47,7 +53,7 @@ func (d DispatchState) DispatchStart(started time.Time, legacyReplay bool, renew
 		if err := save(d); err != nil {
 			return proto.Session{}, err
 		}
-	} else if legacyReplay {
+	} else if replay && !hasEpoch {
 		return proto.Session{}, Unconfirmed{}
 	}
 	sess, err := start()
@@ -59,6 +65,12 @@ func (d DispatchState) DispatchStart(started time.Time, legacyReplay bool, renew
 	}
 	switch apierr.ClassifyDeliveryError(err) {
 	case apierr.DeliveryNotReachedTransient:
+		if inFlight {
+			if hasEpoch && time.Since(started) < channel.QueuedMost {
+				return sess, NewRetry(err)
+			}
+			return sess, fmt.Errorf("%w: %w", Unconfirmed{}, err)
+		}
 		if time.Since(started) < admissionWait {
 			d.renewStart = true
 			if saveErr := save(d); saveErr != nil {
@@ -67,23 +79,40 @@ func (d DispatchState) DispatchStart(started time.Time, legacyReplay bool, renew
 			return sess, NewRetry(err)
 		}
 	case apierr.DeliveryInDoubt:
+		if hasEpoch && !isStartEpochExpired(err) && time.Since(started) < channel.QueuedMost {
+			return sess, NewRetry(err)
+		}
 		return sess, fmt.Errorf("%w: %w", Unconfirmed{}, err)
 	}
 	return sess, fmt.Errorf("%s%w", i18n.T(lang(), "assistant-channels_plugin.not_started"), err)
 }
 
+func isStartEpochExpired(err error) bool {
+	var re *rpc.Error
+	return errors.As(err, &re) && re.Code == assistantwire.CodeChannelStartEpoch
+}
+
 // DispatchSend keeps the original target and idempotency key on every attempt.
 // After an ambiguous write the checkpoint switches the worker to echo reads,
-// including after a process restart. A failed probe cannot authorize a write.
-func (d DispatchState) DispatchSend(run channel.Run, send func() error, save func(DispatchState) error,
+// including after a process restart. On replay, a failed send first checks the
+// echo before deciding whether to retry or settle.
+func (d DispatchState) DispatchSend(run channel.Run, replay bool, send func() error, save func(DispatchState) error,
 	seen func(proto.SessionEchoParams) bool) error {
 	if len(run.MsgIDs) == 0 || run.MsgIDs[0] == "" {
 		return Unconfirmed{}
 	}
+	echo := proto.SessionEchoParams{SessionID: wireids.SessionID(run.SessionID), ClientMsgID: wireids.ClientMsgID(run.MsgIDs[0])}
 	if d.checkSince.IsZero() {
 		err := send()
 		if err == nil {
 			return nil
+		}
+		checked := false
+		if replay && seen != nil {
+			checked = true
+			if seen(echo) {
+				return nil
+			}
 		}
 		switch apierr.ClassifyDeliveryError(err) {
 		case apierr.DeliveryNotReachedTransient:
@@ -96,11 +125,18 @@ func (d DispatchState) DispatchSend(run channel.Run, send func() error, save fun
 			if err := save(d); err != nil {
 				return err
 			}
+			if !checked && seen != nil && seen(echo) {
+				return nil
+			}
+			if time.Since(d.checkSince) < 3*time.Minute {
+				return NewRetry(Unconfirmed{})
+			}
+			return Unconfirmed{}
 		default:
 			return err
 		}
 	}
-	if seen(proto.SessionEchoParams{SessionID: wireids.SessionID(run.SessionID), ClientMsgID: wireids.ClientMsgID(run.MsgIDs[0])}) {
+	if seen != nil && seen(echo) {
 		return nil
 	}
 	if time.Since(d.checkSince) < 3*time.Minute {
@@ -109,10 +145,25 @@ func (d DispatchState) DispatchSend(run channel.Run, send func() error, save fun
 	return Unconfirmed{}
 }
 
-// RetryPreparation covers target resolution and lease acquisition before a write.
+// RetryPreparation covers read-only target resolution and lease acquisition before a write.
 func RetryPreparation(err error, since time.Time) error {
-	if err != nil && time.Since(since) < admissionWait && apierr.ClassifyDeliveryError(err) == apierr.DeliveryNotReachedTransient {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return err
+	}
+	decision := apierr.ClassifyDeliveryError(err)
+	if (decision == apierr.DeliveryNotReachedTransient || decision == apierr.DeliveryInDoubt) && time.Since(since) < admissionWait {
 		return NewRetry(err)
 	}
 	return err
+}
+
+// ObserveSince returns accepted when recorded, or falls back to the first observation time for legacy rows.
+func ObserveSince(observed *time.Time, accepted time.Time) time.Time {
+	if !accepted.IsZero() {
+		return accepted
+	}
+	if observed.IsZero() {
+		*observed = time.Now().UTC()
+	}
+	return *observed
 }

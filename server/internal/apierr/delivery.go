@@ -1,6 +1,7 @@
 package apierr
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,29 +26,94 @@ const (
 	DeliveryInDoubt             = proto.SessionDeliveryUnknown
 )
 
-// ClassifyDeliveryError is for failed writes. Only a proven temporary refusal
-// permits another attempt. An ambiguous receipt permits read-only lookup.
-func ClassifyDeliveryError(err error) DeliveryFailure {
+func parseDeliveryData(raw json.RawMessage) (delivered string, retryable *bool, hasWriteEvidence bool) {
+	if len(raw) == 0 {
+		return "", nil, false
+	}
+	var receipt proto.SessionSendReceipt
+	var meta struct {
+		Delivered json.RawMessage `json:"delivered"`
+		Retryable *bool           `json:"retryable"`
+	}
+	if json.Unmarshal(raw, &receipt) != nil || json.Unmarshal(raw, &meta) != nil {
+		return "", nil, true
+	}
+	if len(meta.Delivered) > 0 {
+		trimmed := bytes.TrimSpace(meta.Delivered)
+		if bytes.Equal(trimmed, []byte("null")) || json.Unmarshal(trimmed, &delivered) != nil {
+			return "", nil, true
+		}
+	}
+	evidence := (delivered != "" && delivered != "none") ||
+		receipt.OK || receipt.Queued || receipt.Held || receipt.Waits || receipt.Compact || receipt.Compacted || receipt.Duplicate
+	return delivered, meta.Retryable, evidence
+}
+
+// HasWriteEvidence reports explicit evidence that a write may already have reached the target
+// (a dropped transport, a completed session write marker, or a positive/ambiguous/malformed receipt).
+func HasWriteEvidence(err error) bool {
 	var completed interface{ SessionWriteCompleted() bool }
 	if errors.Is(err, rpc.ErrDropped) || errors.As(err, &completed) && completed.SessionWriteCompleted() {
-		return DeliveryInDoubt
+		return true
 	}
 	var re *rpc.Error
 	if errors.As(err, &re) {
-		var receipt proto.SessionSendReceipt
-		if len(re.Data) > 0 && json.Unmarshal(re.Data, &receipt) != nil ||
-			receipt.Delivered != "" && receipt.Delivered != "none" ||
-			receipt.OK || receipt.Queued || receipt.Held || receipt.Waits || receipt.Compact || receipt.Compacted || receipt.Duplicate {
-			return DeliveryInDoubt
-		}
+		_, _, evidence := parseDeliveryData(re.Data)
+		return evidence
+	}
+	return false
+}
+
+// IsRestartingRefusal reports a node_restarting refusal with no evidence of delivery.
+func IsRestartingRefusal(err error) bool {
+	var re *rpc.Error
+	return errors.As(err, &re) && re.Code == "node_restarting" &&
+		ClassifyDeliveryError(err) == DeliveryNotReachedTransient
+}
+
+// IsHeldNotWritten reports an error proving nothing was written to the node
+// and eligible to be held for reconnect delivery.
+func IsHeldNotWritten(err error) bool {
+	if ClassifyDeliveryError(err) != DeliveryNotReachedTransient {
+		return false
+	}
+	if errors.Is(err, ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrSuspended) {
+		return true
+	}
+	var re *rpc.Error
+	return !errors.As(err, &re) ||
+		re.Code == devicewire.CodeMachineOffline ||
+		re.Code == devicewire.CodeNodeReconnecting ||
+		re.Code == "node_restarting"
+}
+
+// ClassifyDeliveryError is for failed writes. Only a proven temporary refusal
+// permits another attempt. An ambiguous receipt permits read-only lookup.
+func ClassifyDeliveryError(err error) DeliveryFailure {
+	if HasWriteEvidence(err) {
+		return DeliveryInDoubt
+	}
+	if errors.Is(err, rpc.ErrMessageTooLarge) {
+		return DeliveryPermanentRefusal
+	}
+	if errors.Is(err, rpc.ErrNotSent) {
+		return DeliveryNotReachedTransient
+	}
+	var re *rpc.Error
+	if errors.As(err, &re) {
+		delivered, retryable, _ := parseDeliveryData(re.Data)
 		switch re.Code {
 		case assistantwire.CodeChannelSendInDoubt, assistantwire.CodeChannelStartEpoch, assistantwire.CodeDeliveryUnknown,
 			proto.CodeStartOutcomeUnknown, proto.CodeEchoUnconfirmed:
 			return DeliveryInDoubt
 		case devicewire.CodeNodeClosed, devicewire.CodeDeadline:
-			if receipt.Delivered != "none" {
+			if delivered != "none" {
 				return DeliveryInDoubt
 			}
+			if retryable != nil && !*retryable {
+				return DeliveryPermanentRefusal
+			}
+			return DeliveryNotReachedTransient
 		case devicewire.CodeMachineOffline, devicewire.CodeNodeReconnecting, devicewire.CodeNoDevice,
 			assistantwire.CodeAssistantOffline, assistantwire.CodeTryAgain, "stale_connection", "hub_stopping":
 			return DeliveryNotReachedTransient
@@ -60,9 +126,7 @@ func ClassifyDeliveryError(err error) DeliveryFailure {
 		}
 	}
 	switch {
-	case errors.Is(err, rpc.ErrMessageTooLarge):
-		return DeliveryPermanentRefusal
-	case errors.Is(err, ErrOffline), errors.Is(err, ErrDeviceInventoryUnavailable), errors.Is(err, rpc.ErrNotSent), errors.Is(err, rpc.ErrSuspended):
+	case errors.Is(err, ErrOffline), errors.Is(err, ErrReconnecting), errors.Is(err, ErrDeviceInventoryUnavailable), errors.Is(err, rpc.ErrSuspended):
 		return DeliveryNotReachedTransient
 	case errors.Is(err, rpc.ErrClosed), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled),
 		errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):

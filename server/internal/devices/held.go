@@ -342,21 +342,13 @@ func (d *Devices) heldCallOf(ctx context.Context, m *Machine, p devicewire.NodeC
 //     the reload ending first; the connection closing while the call waited to write);
 //   - rpc.ErrSuspended: refused before the call was registered;
 //   - a hop further on answering machine_offline (it never went out there).
-//   - an offline, reconnecting or restarting node refusing the write before dispatch.
 //
 // Everything Call codes machine_offline (the hub's 503 node_unreachable, delivered "none") is one of these: on this
 // path rpc.ErrClosed comes only as NotSent(ErrClosed) or as ErrDropped. Not taken: a bare ErrClosed (a wrapper that
 // lost ErrDropped's identity would make a possible delivery look unwritten), and rpc.ErrNotWritten alone, which a
 // writer's own context error after part of a frame went out (websocket.NetConn) also yields.
 func heldNotWritten(err error) bool {
-	if errors.Is(err, errLaneNotDispatched) {
-		err = rpc.NotSent(err)
-	}
-	if apierr.ClassifyDeliveryError(err) != apierr.DeliveryNotReachedTransient {
-		return false
-	}
-	var re *rpc.Error
-	return !errors.As(err, &re) || re.Code == devicewire.CodeMachineOffline || re.Code == devicewire.CodeNodeReconnecting || restartingError(err)
+	return apierr.IsHeldNotWritten(err) || errors.Is(err, errLaneNotDispatched) && !apierr.HasWriteEvidence(err)
 }
 
 // heldMayHold: a call that failed with err is held. Not when its caller went away (cancelled): nobody waits for the

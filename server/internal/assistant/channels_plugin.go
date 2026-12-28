@@ -203,8 +203,8 @@ func (s *Service) forwardChannelMessage(ctx context.Context, binding threadBindi
 		return nil, err
 	}
 	if delivery != nil {
+		delivery.loop.Watch(turn.Run.MachineID)
 		if turn.Start != nil {
-			delivery.loop.Watch(turn.Run.MachineID)
 			if err := s.prepareChannelFirstTurn(ctx, turn.Run.MachineID, turn.Start); err != nil {
 				return nil, err
 			}
