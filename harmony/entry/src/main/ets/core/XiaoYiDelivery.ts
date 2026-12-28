@@ -169,7 +169,8 @@ export class XiaoYiReplyWindow {
     targetMap: Map<number, StoredReplyBlock[]>,
     seq: number,
     group: readonly XiaoYiTranscriptEntry[],
-    inSpan: boolean
+    inSpan: boolean,
+    enforceBlockCap: boolean
   ): boolean {
     let allHaveIds = group.length > 0;
     for (let k = 0; k < group.length; k++) {
@@ -179,19 +180,20 @@ export class XiaoYiReplyWindow {
       }
     }
     const existing = targetMap.get(seq);
-    let existingAllHaveIds = true;
+    let existingHasAnyId = false;
     if (existing !== undefined) {
       for (let k = 0; k < existing.length; k++) {
-        if (!existing[k].id) {
-          existingAllHaveIds = false;
+        if (existing[k].id !== '') {
+          existingHasAnyId = true;
           break;
         }
       }
     }
 
-    if (!inSpan && allHaveIds && existingAllHaveIds) {
+    if (!inSpan && allHaveIds && (existing === undefined || existing.length === 0 || existingHasAnyId)) {
       // Out-of-span ID-addressed renewal (docs/protocol/protocol.md, sessioncache.mergeItems):
-      // update or withdraw only the named block IDs while preserving sibling text and slot order.
+      // update or withdraw only the named block IDs while preserving all unchanged siblings
+      // (including any ID-less siblings) and their canonical slot order.
       const merged: StoredReplyBlock[] = [];
       if (existing !== undefined) {
         for (let k = 0; k < existing.length; k++) {
@@ -212,7 +214,7 @@ export class XiaoYiReplyWindow {
         if (item.role === 'assistant' && item.kind === 'text' && !item.withdrawn) {
           if (item.truncated) return false;
           const clean = (item.text || '').trim();
-          if (clean.length > MAX_ANSWER_BYTES) return false;
+          if (enforceBlockCap && clean.length > MAX_ANSWER_BYTES) return false;
           nextText = clean;
         }
         if (slot >= 0) {
@@ -242,7 +244,7 @@ export class XiaoYiReplyWindow {
       }
       if (item.truncated) return false;
       const clean = (item.text || '').trim();
-      if (clean.length > MAX_ANSWER_BYTES) return false;
+      if (enforceBlockCap && clean.length > MAX_ANSWER_BYTES) return false;
       if (clean || blockId) {
         nextBlocks.push({ id: blockId, text: clean });
       }
@@ -290,12 +292,14 @@ export class XiaoYiReplyWindow {
     const baseLegacy = stage !== null ? stage.legacy : this.legacy;
     const nextLegacy = (to >= 0 || from >= 0 || history !== '' || more) ? false : baseLegacy;
 
+    const reconcileHighWater = stage !== null ? Math.max(this.cursor, stage.cursor) : this.cursor;
     if (!isReconcile) {
       if (to >= 0 && to < this.cursor) return false;
     } else {
-      // Modern reconciliation must carry explicit to_seq coverage and reach at least this.cursor on completion.
+      // Modern reconciliation must carry explicit to_seq coverage and reach at least both the
+      // previously committed cursor and the staged high-water cursor on completion.
       if (!nextLegacy && to < 0) return false;
-      if (!more && !nextLegacy && to < this.cursor) return false;
+      if (!more && !nextLegacy && to < reconcileHighWater) return false;
     }
 
     let prevSeq = 0;
@@ -390,7 +394,7 @@ export class XiaoYiReplyWindow {
             }
           }
         } else if (!nextClosed || seq < nextCloseSeq) {
-          if (!this.mergeAssistantGroup(nextReplyBySeq, seq, group, inSpan)) return false;
+          if (!this.mergeAssistantGroup(nextReplyBySeq, seq, group, inSpan, !isReconcile || !more)) return false;
         }
       }
 
@@ -427,9 +431,10 @@ export class XiaoYiReplyWindow {
         return true;
       }
       // Final reconciliation completeness check: both modern and legacy must positively attest our echo,
-      // and legacy mode (without to_seq) must cover at least up to the previously observed cursor.
+      // and legacy mode (without to_seq) must cover at least up to the committed and staged high-water mark.
       if (!nextSawEcho) return false;
-      if (nextLegacy && nextMaxSeq < this.cursor) return false;
+      const legacyHighWater = Math.max(reconcileHighWater, stage !== null ? stage.maxSeq : 0);
+      if (nextLegacy && nextMaxSeq < legacyHighWater) return false;
       const finalAnswer = this.buildBoundedAnswer(nextReplyBySeq);
       if (finalAnswer === null) return false;
 
@@ -439,7 +444,7 @@ export class XiaoYiReplyWindow {
       this.closeSeq = nextCloseSeq;
       this.replyBySeq = nextReplyBySeq;
       this.cachedAnswer = finalAnswer;
-      this.cursor = Math.max(this.cursor, nextCursorTarget);
+      this.cursor = Math.max(reconcileHighWater, nextCursorTarget);
       this.reconcileStage = null;
       return true;
     }

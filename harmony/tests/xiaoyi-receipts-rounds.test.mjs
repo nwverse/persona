@@ -652,6 +652,131 @@ test('B46 AskPersona shares deadline and MAX_ASK_PAGES budget with reconcileRepl
     assert.equal(afterCalls, 48, 'polling + reconcile must share MAX_ASK_PAGES=48 cap');
     assert.equal(result.pending, true);
   }
+
+  // 3. Deadline expired during /items or /interactions suppresses /interactions and /sessions HTTP calls.
+  for (const expireAt of ['items', 'interactions']) {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const f = fixture();
+    f.rows.interactions = [];
+    let interCalls = 0;
+    let sessionCalls = 0;
+    f.respond = (path, method) => {
+      if (method === 'POST' && path.endsWith('/messages')) return { delivered: 'yes' };
+      if (path.includes('/items?')) {
+        const after = new URL(path, 'https://example.com').searchParams.get('after_seq');
+        if (after === null) return { items: [owner(10, 'prev', 'Earlier')], to_seq: 10 };
+        if (expireAt === 'items') now += 200;
+        return { from_seq: Number(after), to_seq: 12, history: 'h1', items: [owner(11, f.writes()[0].opId, 'Question'), reply(12, 'Partial')] };
+      }
+      if (path === '/api/v1/interactions') {
+        interCalls++;
+        if (expireAt === 'interactions') now += 200;
+        return { interactions: [] };
+      }
+      if (path === '/api/v1/sessions') {
+        sessionCalls++;
+        return { sessions: [{ machine_id: 'm1', id: 'main', state: 'idle' }] };
+      }
+    };
+    const result = await f.hub.askPersona('Question', { timeoutMs: 100 });
+    assertSinglePost(f);
+    assert.equal(result.pending, true, expireAt);
+    if (expireAt === 'items') {
+      assert.equal(interCalls, 0, 'must not call /interactions after deadline expires during /items');
+      assert.equal(sessionCalls, 0, 'must not call /sessions after deadline expires during /items');
+    } else {
+      assert.equal(interCalls, 1);
+      assert.equal(sessionCalls, 0, 'must not call /sessions after deadline expires during /interactions');
+    }
+  }
+});
+
+test('B46 A2A unchanged final progress preserves visible answer with zero retraction and single terminal chunk', async () => {
+  // 1. Direct unchanged final progress (`Visible`, false -> `Visible`, true) in normal completion.
+  {
+    const f = dialogue((after, op) => ({
+      from_seq: after, to_seq: 12, history: 'h1',
+      items: [owner(11, op, 'Question'), reply(12, 'Visible')]
+    }), () => 'idle');
+    const { state, artifacts } = await execute(f, 'Question');
+    assertSinglePost(f);
+    assert.equal(state, State.COMPLETED);
+    const answerArts = artifacts.filter(a => a.name === 'persona_answer');
+    assert.ok(!answerArts.some(a => a.append === false && (a.parts || []).every(p => !p.text)),
+      `unexpected empty retraction artifact: ${JSON.stringify(answerArts)}`);
+    assert.equal(answerArts.filter(a => a.lastChunk).length, 1,
+      `expected exactly one terminal chunk, got: ${JSON.stringify(answerArts)}`);
+    assert.equal(reconstructArtifactText(artifacts, 'persona_answer'), 'Visible');
+  }
+
+  // 2. Unchanged final progress before a valid follow-up prompt preserves visible answer and emits ask_user.
+  {
+    const f = dialogue((after, op) => ({
+      from_seq: after, to_seq: 12, history: 'h1',
+      items: [owner(11, op, 'Question'), reply(12, 'Visible before prompt')]
+    }), () => 'working');
+    f.rows.interactions = [{
+      id: 'ix-valid', kind: 'question', status: 'open', machine_id: 'm1', session_id: 'main',
+      summary: 'Choose option A or B?'
+    }];
+    const { state, artifacts } = await execute(f, 'Question');
+    assertSinglePost(f);
+    assert.equal(state, State.INPUT_REQUIRED);
+    const answerArts = artifacts.filter(a => a.name === 'persona_answer');
+    assert.ok(!answerArts.some(a => a.append === false && (a.parts || []).every(p => !p.text)),
+      `unexpected empty retraction artifact before prompt: ${JSON.stringify(answerArts)}`);
+    assert.equal(answerArts.filter(a => a.lastChunk).length, 1);
+    assert.equal(reconstructArtifactText(artifacts, 'persona_answer'), 'Visible before prompt');
+    assert.equal(reconstructArtifactText(artifacts, 'persona_input_required'), 'Choose option A or B?');
+  }
+});
+
+test('B46 AskPersona retracts streamed draft on invalid normal poll (withdrawn echo / truncated renewal) and more_after withdrawal + 503', async () => {
+  for (const mode of ['withdrawn-echo', 'truncated-renewal', 'more-after-withdraw-503']) {
+    let polls = 0;
+    const makeFixture = () => {
+      polls = 0;
+      return dialogue((after, op) => {
+        polls++;
+        if (polls === 1) {
+          return { from_seq: after, to_seq: 12, history: 'h1', items: [owner(11, op, 'Question'), reply(12, 'Streamed draft')] };
+        }
+        if (mode === 'withdrawn-echo') {
+          return { from_seq: after, to_seq: 12, history: 'h1', items: [{ ...owner(11, op, 'Question'), withdrawn: true }] };
+        }
+        if (mode === 'truncated-renewal') {
+          return { from_seq: after, to_seq: 12, history: 'h1', items: [{ ...reply(12, 'Cut…'), full_size: 48000 }] };
+        }
+        // more-after-withdraw-503: page 2 withdraws seq 12 with more_after=true, page 3 throws HTTP 503.
+        if (polls === 2) {
+          return { from_seq: after, to_seq: 13, history: 'h1', more_after: true, items: [{ ...reply(12, ''), withdrawn: true }] };
+        }
+        throw new HttpFailure(503);
+      }, () => 'working');
+    };
+
+    const f = makeFixture();
+    const progress = [];
+    const result = await f.hub.askPersona('Question', {
+      onProgress: (text, done) => progress.push({ text, done })
+    });
+    assertSinglePost(f);
+    assert.equal(result.pending, true, mode);
+    assert.equal(result.answer, '', `${mode}: stale draft must be cleared`);
+    assert.deepEqual(progress, [
+      { text: 'Streamed draft', done: false },
+      { text: '', done: false }
+    ], `${mode}: must explicitly retract streamed draft`);
+
+    const fA2A = makeFixture();
+    const { state, artifacts } = await execute(fA2A, 'Question');
+    assertSinglePost(fA2A);
+    assert.equal(state, State.FAILED, mode);
+    const finalText = reconstructArtifactText(artifacts, 'persona_answer');
+    assert.ok(!finalText.includes('Streamed draft'), `${mode}: stale draft leaked into A2A artifact: ${finalText}`);
+    assert.match(finalText, /not final/i, mode);
+  }
 });
 
 test('B46 AskPersona reconciles rewritten assistant text when a subsequent user input closes the turn', async () => {

@@ -1338,19 +1338,7 @@ export class XiaoYiA2AEngine {
               chunkCount++;
               if (isLast) emittedFinalChunk = true;
             }
-          } else if (emittedText) {
-          // Explicit retraction: replace previously streamed text with an empty artifact and reset chunk state.
-          emittedText = '';
-          chunkCount = 0;
-          sink.addArtifact(req.taskId, {
-            artifactId: artifactId,
-            name: 'persona_answer',
-            parts: [{ text: '', mediaType: 'text/plain' }],
-            append: false,
-            lastChunk: done
-          });
-          if (done) emittedFinalChunk = true;
-        } else if (done && chunkCount > 0 && !emittedFinalChunk) {
+          } else if (done && chunkCount > 0 && !emittedFinalChunk) {
             sink.addArtifact(req.taskId, {
               artifactId: artifactId,
               name: 'persona_answer',

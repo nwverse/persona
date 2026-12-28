@@ -1253,9 +1253,13 @@ export class HeadlessHubService implements A2AReplayStore {
         more = Wire.bool(pollRes, 'more_after');
         if (!usableTranscriptPage(pollRes) || !turn.advance(decodeTranscriptEntries(Wire.rows(pollRes, 'items')),
           Wire.number(pollRes, 'from_seq', -1), Wire.number(pollRes, 'to_seq', -1), Wire.text(pollRes, 'history'), more)) {
+          await syncProgress('', false);
           break;
         }
-        if (more) continue;
+        if (more) {
+          if (!turn.answer()) await syncProgress('', false);
+          continue;
+        }
         await syncProgress(turn.answer(), true);
 
         if (turn.closed) {
@@ -1274,6 +1278,7 @@ export class HeadlessHubService implements A2AReplayStore {
           break;
         }
         if (!turn.acceptsQuestion()) continue;
+        if (Date.now() >= deadline) break;
         // A missing question/status snapshot cannot certify a completed answer.
         try {
           const interRes = await this.requestJson(conn, '/api/v1/interactions');
@@ -1304,6 +1309,7 @@ export class HeadlessHubService implements A2AReplayStore {
           break;
         }
 
+        if (Date.now() >= deadline) break;
         try {
           const sessionsRes = await this.requestJson(conn, '/api/v1/sessions');
           const sessions = decodeSessions(Wire.rows(sessionsRes, 'sessions'));

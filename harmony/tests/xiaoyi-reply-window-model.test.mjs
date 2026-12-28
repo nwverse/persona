@@ -125,6 +125,7 @@ function runSeededTrace(seed, createWindow, stats) {
   let version = 0;
   const activeHistory = initHistory || (isLegacyTrace ? '' : `hist-${seed}`);
   let committedHistory = initHistory;
+  let expectedCursor = baseline;
   let committedCloseSeq = -1;
   let lastAcceptedPage = null;
 
@@ -148,21 +149,27 @@ function runSeededTrace(seed, createWindow, stats) {
       operation,
       prompt,
       legacy: isLegacyTrace,
-      upToSeq: win.cursor,
+      upToSeq: expectedCursor,
       priorCloseSeq: committedCloseSeq
     });
     committedCloseSeq = expected.closeSeq;
     const obs = observeWindow(win);
+    if (obs.cursor !== expectedCursor) {
+      throw new ModelDivergenceError(
+        `seed=${seed} label=${label}: cursor diverged (got ${obs.cursor}, expected ${expectedCursor})`,
+        { kind: 'cursor_divergence', seed, label, isSameSeqRewrite, observed: obs, expected: { ...expected, cursor: expectedCursor } }
+      );
+    }
     if (obs.answer !== expected.answer) {
       throw new ModelDivergenceError(
         `seed=${seed} label=${label}: answer diverged (got ${JSON.stringify(obs.answer)}, expected ${JSON.stringify(expected.answer)})`,
-        { kind: 'answer_divergence', seed, label, isSameSeqRewrite, observed: obs, expected }
+        { kind: 'answer_divergence', seed, label, isSameSeqRewrite, observed: obs, expected: { ...expected, cursor: expectedCursor } }
       );
     }
     if (obs.matchedSeq !== expected.matchedSeq || obs.closed !== expected.closed || obs.acceptsQuestion !== expected.acceptsQuestion) {
       throw new ModelDivergenceError(
         `seed=${seed} label=${label}: turn boundary diverged (got ${JSON.stringify(obs)}, expected ${JSON.stringify(expected)})`,
-        { kind: 'boundary_divergence', seed, label, isSameSeqRewrite, observed: obs, expected }
+        { kind: 'boundary_divergence', seed, label, isSameSeqRewrite, observed: obs, expected: { ...expected, cursor: expectedCursor } }
       );
     }
   };
@@ -175,7 +182,10 @@ function runSeededTrace(seed, createWindow, stats) {
         { kind: 'unexpected_reject', seed, label, isSameSeqRewrite, observed: observeWindow(win) }
       );
     }
+    const pageMax = items.reduce((m, it) => Math.max(m, it.seq), 0);
     if (!reconcileCtx) {
+      const pageEnd = to >= 0 ? to : Math.max(expectedCursor, pageMax);
+      expectedCursor = Math.max(expectedCursor, pageEnd);
       if (history) committedHistory = history;
       lastAcceptedPage = { items: items.map(e => ({ ...e })), from, to, history, more };
       assertMatchesGroundTruth(label, isSameSeqRewrite);
@@ -227,6 +237,7 @@ function runSeededTrace(seed, createWindow, stats) {
         // Restore transcript snapshot if we staged silent mutations only for that cancelled reconcile!
         transcript.clear();
         for (const [k, v] of reconcileCtx.savedTranscript) transcript.set(k, v.map(e => ({ ...e })));
+        serverTop = reconcileCtx.savedServerTop;
         reconcileCtx = null;
         stats.reconcileCancelledCleanly++;
         continue;
@@ -243,41 +254,53 @@ function runSeededTrace(seed, createWindow, stats) {
         stats.incompleteReconcileRejected++;
         continue;
       }
-      if (!isLegacyTrace && r < 0.4 && win.pollCursor() < win.cursor) {
+      if (!isLegacyTrace && reconcileCtx.stagedCursor > expectedCursor && r < 0.55) {
+        // Regressing final reconcile page stopping at old committed cursor (< stagedCursor) must fail closed atomically.
+        expectRejectedAtomically([], expectedCursor, expectedCursor, activeHistory, false, `step${step}:reconcile_regressing_final`);
+        stats.reconcileRegressingFinalRejected++;
+        continue;
+      }
+      if (!isLegacyTrace && r < 0.44 && reconcileCtx.stagedCursor < expectedCursor) {
         // Early-stop fault: more=false with to < cursor must fail closed atomically.
-        const shortTo = Math.max(win.pollCursor(), win.cursor - 1);
-        const items = emitServerSlice(win.pollCursor(), shortTo);
-        expectRejectedAtomically(items, win.pollCursor(), shortTo, activeHistory, false, `step${step}:reconcile_early_stop`);
+        const shortTo = Math.max(reconcileCtx.stagedCursor, expectedCursor - 1);
+        const items = emitServerSlice(reconcileCtx.stagedCursor, shortTo);
+        expectRejectedAtomically(items, reconcileCtx.stagedCursor, shortTo, activeHistory, false, `step${step}:reconcile_early_stop`);
         stats.reconcileEarlyStopRejected++;
         continue;
       }
 
-      const canSplit = !isLegacyTrace && win.pollCursor() + 1 < serverTop && rand() < 0.55;
-      const pageTo = canSplit ? randInt(rand, win.pollCursor() + 1, serverTop - 1) : serverTop;
+      const canSplit = !isLegacyTrace && reconcileCtx.stagedCursor + 1 < serverTop && rand() < 0.55;
+      const pageTo = canSplit ? randInt(rand, reconcileCtx.stagedCursor + 1, serverTop - 1) : serverTop;
       const more = canSplit;
-      const items = emitServerSlice(win.pollCursor(), pageTo);
-      const from = isLegacyTrace ? -1 : win.pollCursor();
+      const items = emitServerSlice(reconcileCtx.stagedCursor, pageTo);
+      const from = isLegacyTrace ? -1 : reconcileCtx.stagedCursor;
       const to = isLegacyTrace ? -1 : pageTo;
       const hist = isLegacyTrace ? '' : activeHistory;
+      const pageMax = items.reduce((m, it) => Math.max(m, it.seq), 0);
 
       expectAccepted(items, from, to, hist, more, `step${step}:reconcile_page`, !more && reconcileCtx.effects.rewritten);
       if (more) {
         reconcileCtx.sawSplit = true;
+        reconcileCtx.stagedCursor = to >= 0 ? to : Math.max(reconcileCtx.stagedCursor, pageMax);
         // Staged isolation: committed observations must remain frozen until more=false commits!
         assert.equal(win.isReconciling(), true);
-        assert.equal(win.pollCursor(), pageTo);
-        assert.equal(win.cursor, reconcileCtx.preSnapshot.cursor, `seed=${seed} step=${step}: intermediate reconcile mutated cursor`);
+        assert.equal(win.pollCursor(), reconcileCtx.stagedCursor);
+        assert.equal(win.cursor, expectedCursor, `seed=${seed} step=${step}: intermediate reconcile mutated cursor`);
         assert.equal(win.answer(), reconcileCtx.preSnapshot.answer, `seed=${seed} step=${step}: intermediate reconcile mutated answer`);
         assert.equal(win.closed, reconcileCtx.preSnapshot.closed, `seed=${seed} step=${step}: intermediate reconcile mutated closed`);
       } else {
-        // Final reconcile page committed atomically — NOW verify against ground truth and count completed effects!
+        // Final reconcile page committed atomically — advance independent expectedCursor and verify ground truth!
         assert.equal(win.isReconciling(), false);
         const finishedCtx = reconcileCtx;
+        const pageEnd = to >= 0 ? to : Math.max(finishedCtx.stagedCursor, pageMax);
+        const prevExpectedCursor = expectedCursor;
+        expectedCursor = Math.max(expectedCursor, finishedCtx.stagedCursor, pageEnd);
         reconcileCtx = null;
         if (hist) committedHistory = hist;
         assertMatchesGroundTruth(`step${step}:reconcile_complete`, finishedCtx.effects.rewritten);
         if (finishedCtx.sawSplit) stats.reconcileCompletedMultiPage++;
         else stats.reconcileCompletedSinglePage++;
+        if (expectedCursor > prevExpectedCursor) stats.reconcileAdvancedCursor++;
         if (finishedCtx.effects.pruned) stats.authoritativeSpanPrune++;
         if (finishedCtx.effects.rewritten) stats.sameSeqPartialToFinal++;
         if (finishedCtx.effects.earlierSeq) stats.earlierSeqInTurnRewrite++;
@@ -494,6 +517,7 @@ function runSeededTrace(seed, createWindow, stats) {
       const echoSeq = win.matchedSeq();
       const savedTranscript = new Map();
       for (const [k, v] of transcript) savedTranscript.set(k, v.map(e => ({ ...e })));
+      const savedServerTop = serverTop;
       const effects = { pruned: false, rewritten: false, earlierSeq: false };
 
       const inTurnSeqs = [...transcript.keys()].filter(s => s > echoSeq && (committedCloseSeq < 0 || s < committedCloseSeq));
@@ -505,26 +529,37 @@ function runSeededTrace(seed, createWindow, stats) {
         } else {
           transcript.set(s, [{ id: `${s}#0`, seq: s, role: 'assistant', kind: 'text', text: nextToken('reconciled') }]);
           effects.rewritten = true;
-          if (s < win.cursor) effects.earlierSeq = true;
+          if (s < expectedCursor) effects.earlierSeq = true;
+        }
+      }
+      // Often append a new tail line (or two!) before reconciliation so final reconcile also advances committed cursor.
+      if (rand() < 0.45) {
+        appendNewLine([{ role: 'assistant', kind: 'text', text: nextToken('tail-new') }]);
+        if (!isLegacyTrace && rand() < 0.5) {
+          appendNewLine([{ role: 'assistant', kind: 'text', text: nextToken('tail-new-2') }]);
         }
       }
       const preSnapshot = observeWindow(win);
+      const startCursor = Math.max(baseline, echoSeq - 1);
       assert.equal(win.beginReconcile(), true);
       assert.equal(win.isReconciling(), true);
-      assert.equal(win.pollCursor(), Math.max(baseline, echoSeq - 1));
-      reconcileCtx = { preSnapshot, savedTranscript, effects, sawSplit: false };
+      assert.equal(win.pollCursor(), startCursor);
+      reconcileCtx = { preSnapshot, savedTranscript, savedServerTop, stagedCursor: startCursor, effects, sawSplit: false };
       continue;
     }
 
     // 5. Duplicate & fault injection (all faults must fail closed atomically!).
     const fault = rand();
-    if (fault < 0.15 && lastAcceptedPage && !lastAcceptedPage.more) {
+    if (fault < 0.15 && lastAcceptedPage && !lastAcceptedPage.more &&
+      (lastAcceptedPage.to < 0 || lastAcceptedPage.to >= expectedCursor)) {
       const p = lastAcceptedPage;
-      // Only replay if every seq in p still matches current ground truth (exact duplicate delivery!).
-      const sliceMatches = p.items.every(it => {
-        const live = transcript.get(it.seq);
-        return live && live.some(e => e.id === it.id && e.text === it.text && !!e.withdrawn === !!it.withdrawn);
-      });
+      // Only replay if p is still an exact duplicate of the current authoritative slice.
+      const sliceMatches = p.from >= 0 && p.to >= 0
+        ? JSON.stringify(emitServerSlice(p.from, p.to)) === JSON.stringify(p.items)
+        : p.items.every(it => {
+          const live = transcript.get(it.seq);
+          return live && live.some(e => e.id === it.id && e.text === it.text && !!e.withdrawn === !!it.withdrawn);
+        });
       if (sliceMatches) {
         expectAccepted(p.items, p.from, p.to, p.history, p.more, `step${step}:duplicate_page`);
         stats.duplicatePageIdempotent++;
@@ -600,24 +635,24 @@ function emptyStats() {
     truncatedOutsideTurnIgnored: 0,
     reconcileCompletedSinglePage: 0,
     reconcileCompletedMultiPage: 0,
+    reconcileAdvancedCursor: 0,
     reconcileCancelledCleanly: 0,
     reconcileEarlyStopRejected: 0,
+    reconcileRegressingFinalRejected: 0,
     incompleteReconcileRejected: 0,
     rejectionAtomicityChecks: 0
   };
 }
 
 /**
- * Compile the REAL production `XiaoYiDelivery.ts` source with ONLY a single-line
- * mutation (`if (seq <= this.cursor) { i = j; continue; }`) injected before group
- * processing so anti-vacuity isolates the exact PR #45708 P1 #1 defect.
+ * Compile the REAL production `XiaoYiDelivery.ts` source with a single targeted
+ * mutation so anti-vacuity isolates one exact defect class at a time.
  */
-function loadSingleLineSeqSkipMutant() {
+function loadSingleLineMutant(anchor, replacement) {
   const source = readFileSync(new URL('../entry/src/main/ets/core/XiaoYiDelivery.ts', import.meta.url), 'utf8');
-  const anchor = '      if (seq > this.baseline) {';
-  assert.ok(source.includes(anchor), 'mutant injection anchor missing in XiaoYiDelivery.ts');
+  assert.ok(source.includes(anchor), `mutant injection anchor missing in XiaoYiDelivery.ts: ${anchor}`);
   const mutatedTs = source
-    .replace(anchor, '      if (seq <= this.cursor) { i = j; continue; }\n' + anchor)
+    .replace(anchor, replacement)
     .replace(/^import [^;]+;\n/gm, '')
     .replace(/^export /gm, '');
   const js = stripTypeScriptTypes(mutatedTs, { mode: 'transform' });
@@ -639,7 +674,8 @@ test('model checker: 600 seeded traces match independent ground-truth transcript
 });
 
 test('anti-vacuity: single-line seq <= cursor skip mutant is killed specifically by a same-sequence rewrite answer divergence', () => {
-  const SeqSkipMutant = loadSingleLineSeqSkipMutant();
+  const anchor = '      if (seq > this.baseline) {';
+  const SeqSkipMutant = loadSingleLineMutant(anchor, '      if (seq <= this.cursor) { i = j; continue; }\n' + anchor);
   let witness = null;
   for (let seed = 1; seed <= 25; seed++) {
     try {
@@ -656,6 +692,26 @@ test('anti-vacuity: single-line seq <= cursor skip mutant is killed specifically
   assert.equal(witness.kind, 'answer_divergence', `expected answer_divergence witness, got ${JSON.stringify(witness)}`);
   assert.equal(witness.isSameSeqRewrite, true, `expected same-sequence rewrite witness, got ${JSON.stringify(witness)}`);
   assert.notEqual(witness.observed.answer, witness.expected.answer);
+});
+
+test('anti-vacuity: single-line mutant disabling final reconciliation cursor advance is killed specifically by cursor_divergence', () => {
+  const anchor = '      this.cursor = Math.max(reconcileHighWater, nextCursorTarget);';
+  const NoAdvanceMutant = loadSingleLineMutant(anchor, '      // mutant: omit final reconcile cursor advance');
+  let witness = null;
+  for (let seed = 1; seed <= 40; seed++) {
+    try {
+      runSeededTrace(seed, cfg => new NoAdvanceMutant(cfg.operation, cfg.prompt, cfg.baseline, cfg.history, cfg.legacy), emptyStats());
+    } catch (err) {
+      if (err instanceof ModelDivergenceError) {
+        witness = err.witness;
+        break;
+      }
+      throw err;
+    }
+  }
+  assert.ok(witness !== null, 'model checker must kill the omitted final reconcile cursor-advance mutant');
+  assert.equal(witness.kind, 'cursor_divergence', `expected cursor_divergence witness, got ${JSON.stringify(witness)}`);
+  assert.notEqual(witness.observed.cursor, witness.expected.cursor);
 });
 
 test('minimized: incomplete reconciliation (missing to_seq, missing echo, or truncated legacy tail) fails closed', () => {
@@ -730,6 +786,21 @@ test('minimized: out-of-span ID renewal/withdrawal preserves unchanged sibling b
     { id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: 'A-final' }
   ], 10, 13, 'h1', false), true);
   assert.equal(win.answer(), 'A-final');
+
+  // Mixed ID-bearing + ID-less siblings `[A, B(no ID), C]` + out-of-span `[C2]` preserves A and B!
+  const mixed = new XiaoYiReplyWindow('op-mix', 'Q', 10, 'h1', false);
+  assert.equal(mixed.advance([
+    { id: '11#0', seq: 11, role: 'user', kind: 'text', text: 'Q', clientMsgId: 'op-mix' },
+    { id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: 'A' },
+    { seq: 12, role: 'assistant', kind: 'text', text: 'B' },
+    { id: '12#2', seq: 12, role: 'assistant', kind: 'text', text: 'C' },
+    { id: '13#0', seq: 13, role: 'assistant', kind: 'thinking', text: 'meta' }
+  ], 10, 13, 'h1', false), true);
+  assert.equal(mixed.answer(), 'A\n\nB\n\nC');
+  assert.equal(mixed.advance([
+    { id: '12#2', seq: 12, role: 'assistant', kind: 'text', text: 'C2' }
+  ], 13, 13, 'h1', false), true);
+  assert.equal(mixed.answer(), 'A\n\nB\n\nC2');
 });
 
 test('minimized: multi-step streaming same-seq rewrite (600 updates) never overflows segment or byte budgets', () => {
@@ -840,6 +911,52 @@ test('minimized: staged multi-page reconciliation isolates committed state, supp
     { id: '15#0', seq: 15, role: 'assistant', kind: 'text', text: kb(25) }
   ], 14, 15, 'h1', false), true, 'final staged 120 KiB must commit cleanly');
   assert.equal(budgeted.answer(), `${kb(95)}\n\n${kb(25)}`);
+
+  // Regressing final reconciliation page: committed cursor 12 -> staged through seq 13 (more=true)
+  // -> regressing (12, 12] (more=false) MUST fail closed atomically without certifying seq 13!
+  const reg = new XiaoYiReplyWindow('op-reg', 'Q', 10, 'h1', false);
+  assert.equal(reg.advance([
+    { id: '11#0', seq: 11, role: 'user', kind: 'text', text: 'Q', clientMsgId: 'op-reg' },
+    { id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: 'Initial' }
+  ], 10, 12, 'h1', false), true);
+  assert.equal(reg.beginReconcile(), true);
+  assert.equal(reg.advance([
+    { id: '11#0', seq: 11, role: 'user', kind: 'text', text: 'Q', clientMsgId: 'op-reg' },
+    { id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: 'Updated 12' },
+    { id: '13#0', seq: 13, role: 'assistant', kind: 'text', text: 'New 13' }
+  ], 10, 13, 'h1', true), true);
+  const midStage = observeWindow(reg);
+  assert.equal(reg.advance([], 12, 12, 'h1', false), false, 'regressing (12, 12] final page after staging seq 13 must fail closed');
+  assert.deepEqual(observeWindow(reg), midStage);
+  // Final page covering through 13 commits both answer AND cursor=13 atomically.
+  assert.equal(reg.advance([], 13, 13, 'h1', false), true);
+  assert.equal(reg.cursor, 13);
+  assert.equal(reg.answer(), 'Updated 12\n\nNew 13');
+
+  // Intermediate staged single block > 128 KiB shrunk by a later renewal before final commit succeeds;
+  // if left > 128 KiB at final commit, fails closed atomically!
+  const shrink = new XiaoYiReplyWindow('op-shrink', 'Q', 10, 'h1', false);
+  assert.equal(shrink.advance([
+    { id: '11#0', seq: 11, role: 'user', kind: 'text', text: 'Q', clientMsgId: 'op-shrink' },
+    { id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: 'Small' }
+  ], 10, 12, 'h1', false), true);
+  assert.equal(shrink.beginReconcile(), true);
+  assert.equal(shrink.advance([
+    { id: '11#0', seq: 11, role: 'user', kind: 'text', text: 'Q', clientMsgId: 'op-shrink' },
+    { id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: kb(140) }
+  ], 10, 12, 'h1', true), true, 'intermediate staged block > 128 KiB defers budget check to final commit');
+  // Without shrinking on final page -> fails closed atomically!
+  assert.equal(shrink.advance([
+    { id: '13#0', seq: 13, role: 'assistant', kind: 'text', text: 'Tail' }
+  ], 12, 13, 'h1', false), false);
+  assert.equal(shrink.answer(), 'Small');
+  // Out-of-span renewal shrinking seq 12 to 20 KiB on final page -> commits cleanly!
+  assert.equal(shrink.advance([
+    { id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: kb(20) },
+    { id: '13#0', seq: 13, role: 'assistant', kind: 'text', text: 'Tail' }
+  ], 12, 13, 'h1', false), true);
+  assert.equal(shrink.cursor, 13);
+  assert.equal(shrink.answer(), `${kb(20)}\n\nTail`);
 });
 
 test('minimized: MAX_ANSWER_SEGMENTS = 512 boundary allows 512 and in-place rewrite, rejects 513 atomically', () => {
