@@ -242,6 +242,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     #endif
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        let didFinishStart = Date()
+        defer { SDKTelemetry.noteDidFinishLaunching(start: didFinishStart, end: Date()) }
         ErrorReports.installExceptionHandler(queue: .shared) // first: a crash while launching is reported too (#5621)
         #if os(iOS) && canImport(Sentry)
         // Whether the Sentry SDK is to run (#35649): it starts right after the first frame (`SDKTelemetry.firstFrameShown`),
@@ -628,7 +630,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             AppModel.shared.withdrawResolved(ids, group: AppModel.shared.pushGroup(info)) { done(.newData) }
             return
         }
-        let wake = info["persona_wake"] ?? info[LegacyNames.wakeKey]
+        let wake = info["persona_wake"]
         guard wake != nil, AppModel.shared.isPaired, !AppModel.shared.isDemo else {
             completionHandler(.noData)
             return

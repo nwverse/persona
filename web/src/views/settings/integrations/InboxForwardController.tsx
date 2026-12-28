@@ -23,6 +23,8 @@ function ForwardingState({ client, routing, render }: { client: ScopedAssistantC
   const readSeqRef = useRef(0);
   const writeEpochRef = useRef(0);
   const readCtrlRef = useRef<AbortController | null>(null);
+  const loadRef = useRef<() => void>(() => {});
+  const reloadRequestedRef = useRef(false);
   const enabledRef = useRef<boolean | null>(enabled);
   enabledRef.current = enabled;
   const mountOwnerRef = useRef(credentialOwner());
@@ -43,7 +45,12 @@ function ForwardingState({ client, routing, render }: { client: ScopedAssistantC
     const reqOwner = mountOwnerRef.current;
     const isScopeLive = () => mountedRef.current && credentialOwner() === reqOwner;
     const load = () => {
-      if (!isScopeLive() || busyRef.current) return;
+      if (!isScopeLive()) return;
+      if (busyRef.current) {
+        reloadRequestedRef.current = true;
+        return;
+      }
+      reloadRequestedRef.current = false;
       const seq = ++readSeqRef.current;
       readCtrlRef.current?.abort();
       const ctrl = new AbortController();
@@ -61,6 +68,7 @@ function ForwardingState({ client, routing, render }: { client: ScopedAssistantC
         },
       );
     };
+    loadRef.current = load;
     load();
     const stop = client.subscribe(load);
     return () => {
@@ -106,6 +114,7 @@ function ForwardingState({ client, routing, render }: { client: ScopedAssistantC
       }
       if (isLocalCurrent()) {
         setBusy(false);
+        if (reloadRequestedRef.current) loadRef.current();
       }
     }
   };
