@@ -27,6 +27,7 @@ type Submitter struct {
 	outcomes    func([]devicewire.ModelInputReport)
 	undelivered func(err error, count int)
 	waiting     *Waiting
+	expire      func(context.Context)
 }
 
 // NewSubmitter tracks messages in journal, for the process in pane. journal is nil in a process that could not open
@@ -231,6 +232,11 @@ func (s *Submitter) submit(ctx context.Context, line []byte, index int, replay b
 	text, err := MessageText(content, s.dir, index)
 	if err != nil {
 		return err
+	}
+	if s.tr != nil && isCompactCommandText(text) {
+		if _, owned := ownedInput(line); !owned {
+			return s.compact(ctx, text, inputs, queued)
+		}
 	}
 	if s.journal == nil {
 		if s.skipStopped(line) {

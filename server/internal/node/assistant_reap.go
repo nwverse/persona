@@ -551,3 +551,5 @@ func (d w122Deps) IdleCompactDefault() int    { return assistantIdleCompact }
 func (d w122Deps) InputKeep() time.Duration   { return nodeassistant.InputKeep }
 func (d w122Deps) IdleTimeout() time.Duration { return assistantIdleTimeout }
 func (d w122Deps) TaskMaxIdle() time.Duration { return assistantTaskMaxIdle }
+
+func (p *assistantProc) W122InteractiveCompact() bool { return p.tui }

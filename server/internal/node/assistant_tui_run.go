@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // run starts the interactive Claude Code and serves the node until stdin ends, the node stops it, or Claude Code
@@ -92,7 +94,14 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 	b.out.Emit(map[string]any{"type": "system", "subtype": tuiReadySubtype})
 	inputs := make(chan []byte, 256)
 	submitted := make(chan struct{})
-	go func() { defer close(submitted); b.submitLoop(ctx, inputs) }()
+	go func() {
+		defer close(submitted)
+		b.submitter().OnCompactTimeout(func(ctx context.Context) {
+			if !b.resumeAfterCompact(ctx) {
+				cancel() // leave untyped owner inputs in the journal for a fresh pane
+			}
+		}).Loop(ctx, b.replayInputs, inputs)
+	}()
 	for _, l := range pending {
 		inputs <- l
 	}
@@ -168,6 +177,37 @@ func (b *tuiBridge) control(ctx context.Context, l []byte, started bool) bool {
 	}
 	b.out.Answer(c.RequestID, err)
 	return true
+}
+
+var compactSpinner = lazyre.New(`(?mi)^\s*[·✢✳✶✻✽*]\s+compacting[^\n]*…`)
+
+// resumeAfterCompact interrupts only a visible compaction spinner. Never
+// type into a pane still running the command or holding another draft.
+func (b *tuiBridge) resumeAfterCompact(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	interrupted := false
+	for {
+		plain, ansi, err := b.screens(ctx)
+		if err != nil {
+			return false
+		}
+		if !screen.ClaudeSpinnerRunning.MatchString(plain) {
+			code, in := screenCheck(ansi)
+			return code == "" && in.Box
+		}
+		if !interrupted {
+			if !compactSpinner.MatchString(plain) || b.tm.Keys(ctx, tuiPane, "escape") != nil {
+				return false
+			}
+			interrupted = true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }
 
 // submitter types what the node writes into Claude Code, replays first (tuisubmit.Submitter).

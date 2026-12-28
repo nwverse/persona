@@ -119,6 +119,7 @@ type Proc interface {
 	W122LastActive() time.Time
 	W122Compacting() bool
 	W122Manual() bool
+	W122InteractiveCompact() bool
 	W122ControlsLen() int
 	W122Written() []WrittenInput
 	W122Lifecycle() bool

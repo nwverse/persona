@@ -524,6 +524,9 @@ const claudeCompactionCanceled = assistant.CompactCanceledMarker
 
 // compactFailure describes a /compact that ended without a boundary.
 func compactFailure(lang i18n.Lang, canceled, isError bool, result string, details ...string) string {
+	if isError && result == "compaction timed out" {
+		return i18n.T(lang, "node-assistant-compact.timeout")
+	}
 	return assistant.CompactFailure(lang, canceled, isError, result, details...)
 }
 
