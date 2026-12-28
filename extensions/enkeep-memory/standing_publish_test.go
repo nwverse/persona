@@ -383,6 +383,50 @@ func TestServedPublishFiveInvalidationsDuringOneReadKeepAtMostTwoBuilds(t *testi
 	}
 }
 
+func TestServedPublishFloorRejectsStaleInstall(t *testing.T) {
+	a, c, _ := newServedPublishApp(t, 6)
+	readServedPage(t, a, memsrc.Params{})
+	next := servedPublishState(6, "floor-stale")
+	delete(next.Entries, "synth-garden-01")
+	publishServedState(a, c, next)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var buildCalls atomic.Int32
+	restore := memsrc.SetStandingBuildHooksForTest(func() {
+		if buildCalls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+	}, nil)
+	defer restore()
+	firstInstalled := make(chan struct{})
+	releaseWorker := make(chan struct{})
+	var hookOnce sync.Once
+	a.onWarmMemoryPoolDone = func() {
+		hookOnce.Do(func() {
+			close(firstInstalled)
+			<-releaseWorker
+		})
+	}
+	a.servedChanged(false, "curate")
+	<-entered
+	a.invalidateMemoryCaches("mark_wrong")
+	close(release)
+	select {
+	case <-firstInstalled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("old build did not finish")
+	}
+	a.pubMu.Lock()
+	published, floor := a.servedPub.published, a.servedPub.floor
+	a.pubMu.Unlock()
+	if published != nil && published.version < floor {
+		t.Fatalf("stale version %d installed below floor %d", published.version, floor)
+	}
+	close(releaseWorker)
+	a.waitWarmPool()
+}
+
 func TestServedPublishContinuousChangesInstallLatestAndNotifyOnce(t *testing.T) {
 	a, c, _ := newServedPublishApp(t, 4)
 	readServedPage(t, a, memsrc.Params{})
