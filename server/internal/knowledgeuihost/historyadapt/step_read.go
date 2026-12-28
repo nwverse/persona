@@ -75,6 +75,9 @@ func (r *stepRound) read(ctx context.Context, c *boundChat, op stepResponse) (*i
 	if err != nil {
 		return nil, err
 	}
+	if op.Position != nil {
+		v.Direction, v.Position = op.Direction, new(*op.Position)
+	}
 	if err := r.beforeRead(c.source); err != nil {
 		return nil, err
 	}
@@ -82,18 +85,17 @@ func (r *stepRound) read(ctx context.Context, c *boundChat, op stepResponse) (*i
 	if err != nil {
 		return nil, err
 	}
-	p.positional = op.Position != nil
-	p.body, p.older, p.fill = out.Messages, out.Older, out.Fill
+	p.body, p.older, p.newer, p.fill = out.Messages, out.Older, out.Newer, out.Fill
 	v.More, v.Unreadable, v.LocalOnly = out.More, out.Unreadable, out.LocalOnly
 	v.Deferred, v.Retry, v.Remaining = out.Deferred, out.Retry, out.Remaining
 	switch out.DeferredReason {
 	case "history_around_incomplete", "history_cursor_unknown", "local_gap", "excluded", "unavailable":
 		v.Reason = out.DeferredReason
 	}
-	if out.Deferred && v.Reason == "history_around_incomplete" && len(out.Messages) == 0 {
+	if q.Around != "" {
 		v.ProvenLo, v.ProvenHi = out.ProvenLo, out.ProvenHi
 	}
-	if !p.positional {
+	if v.Position == nil {
 		v.More = !out.AtStart()
 		v.Stuck = v.More && (p.older == "" || p.older == q.Before)
 		if v.More && !v.Stuck {

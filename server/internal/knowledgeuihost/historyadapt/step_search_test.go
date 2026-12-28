@@ -23,9 +23,10 @@ func (f *stepFixture) reopen(t *testing.T) {
 		t.Fatal("listing", err)
 	}
 	r := &stepRound{host: f.h, assets: f.h.assets, id: "new-round", revision: f.h.assets.HistoryRevision(), chats: map[string]*boundChat{}}
-	if err := r.offer(t.Context(), history.ArchiveSource{ID: cfg.Name, History: true, HistoryAnchors: true, HistoryLocalAnchors: true, HistoryPageLimit: 10}, cfg, p, f.owner, f.c.source.fence, f.now); err != nil {
+	if err := r.offer(t.Context(), history.ArchiveSource{ID: cfg.Name, History: true, HistoryAnchors: true, HistoryLocalAnchors: true, HistoryPageLimit: 10}, cfg, p, f.owner, f.bind(), f.now); err != nil {
 		t.Fatal(err)
 	}
+	r.restorePending(f.r)
 	f.r, f.c = r, r.sources[0].chats[0]
 }
 
@@ -59,7 +60,7 @@ func TestStepSourceHits(t *testing.T) {
 	}
 	p := f.r.pending.view
 	s := f.c.source
-	if f.h.search.Chat != "" || p.Source != s.view.Ref || p.Chat != "" || len(p.Messages) != 3 || p.Messages[0].Chat != s.chats[0].view.Ref || p.Messages[1].Chat != s.chats[1].view.Ref {
+	if p.Direction != "" || p.Position != nil || f.h.search.Chat != "" || p.Source != s.view.Ref || p.Chat != "" || len(p.Messages) != 3 || p.Messages[0].Chat != s.chats[0].view.Ref || p.Messages[1].Chat != s.chats[1].view.Ref {
 		t.Fatal("wrong source or hit owner")
 	}
 	if f.send(ctx, stepResponse{Op: "commit", Page: p.Ref, Finish: true}) == nil {
@@ -402,7 +403,7 @@ func TestStepReactionOutsidePosition(t *testing.T) {
 	c := boundChat{view: stepChat{Plan: history.ReadPlan{Read: true, Personal: true, Mine: true}, Cutoff: at, Positions: &history.PositionState{Anchors: []history.PositionAnchor{{Pos: 6, Mine: true, At: at}}}}, rules: history.KBHistoryAnchors{Mention: func(history.SourceMessage) bool { return false }}}
 	rows := []history.SourceMessage{{Position: "5", At: at, Reactions: []history.SourceReaction{{Key: "heart", Mine: true}}}, {Position: "6", At: at, Mine: true}}
 	a, b := c.message(rows[0]), c.message(rows[1])
-	p := issuedPage{chat: &c, body: rows, positional: true, view: stepPage{Ref: "p", Messages: []stepMessage{a, b}}}
+	p := issuedPage{chat: &c, body: rows, view: stepPage{Direction: "around", Position: new(int64(6)), Ref: "p", Messages: []stepMessage{a, b}}}
 	op := stepResponse{Page: "p", Keep: []string{a.Ref, b.Ref}, Cover: &[2]int64{6, 6}}
 	page, err := p.prove(op)
 	if err != nil || len(page.Messages) != 2 || page.Window.NearMine(rows[0]) {

@@ -11,7 +11,7 @@ import (
 )
 
 func TestStepDecodingRejectsInventedFields(t *testing.T) {
-	for _, tail := range []string{`"cursor":"x"`, `"written":999`, `"cover":[0,1,2]`, `"cover":[null,1]`, `"limit":0`, `"op":"commit"`, `"finish":null`, `"page":"b"`} {
+	for _, tail := range []string{`"cursor":"x"`, `"written":999`, `"direction":"before"`, `"position":0`, `"cover":[0,1,2]`, `"cover":[null,1]`, `"limit":0`, `"op":"commit"`, `"finish":null`, `"page":"b"`} {
 		raw := fmt.Sprintf(`{"version":1,"round":"r","op":"commit","page":"p",%s}`, tail)
 		if _, err := decodeStep([]byte(raw), "r"); err == nil {
 			t.Errorf("accepted %s", tail)
@@ -73,14 +73,17 @@ func TestStepPageProof(t *testing.T) {
 func TestStepPositionProof(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		lo := rapid.Int64Range(1, 100).Draw(rt, "start")
-		n := rapid.IntRange(2, 30).Draw(rt, "count")
-		gap := rapid.IntRange(0, n-1).Draw(rt, "gap")
+		n := rapid.IntRange(3, 30).Draw(rt, "count")
+		gap := rapid.IntRange(1, n-2).Draw(rt, "gap")
 		hi := lo + int64(n) - 1
 		at := time.Unix(100, 0)
 		c := &boundChat{view: stepChat{Plan: history.ReadPlan{Read: true, Personal: true, Mine: true, Context: n}, Cutoff: at, Positions: &history.PositionState{Anchors: []history.PositionAnchor{{Pos: lo, Mine: true, At: at}}}}}
-		p := &issuedPage{chat: c, view: stepPage{Ref: "p", Op: "read"}, positional: true}
+		p := &issuedPage{chat: c, view: stepPage{Ref: "p", Op: "read", Direction: "around", Position: &lo}}
 		op := stepResponse{Page: "p", Cover: &[2]int64{lo, hi}}
 		for i := range n {
+			if i == gap {
+				continue
+			}
 			pos := lo + int64(i)
 			ref := fmt.Sprint(pos)
 			p.view.Messages = append(p.view.Messages, stepMessage{Ref: ref, At: at, Position: &pos, Mine: i == 0})
@@ -99,10 +102,11 @@ func TestStepPositionProof(t *testing.T) {
 			rt.Fatal("unsearched history marked done")
 		}
 		op.Finish = false
-		outside := hi + 1
-		p.view.Messages[gap].Position = &outside
-		if _, err := p.prove(op); err == nil {
-			rt.Fatal("unobserved interval accepted")
+		for _, extra := range [][2]int64{{lo - 1, hi}, {lo, hi + 1}} {
+			op.Cover = &extra
+			if _, err := p.prove(op); err == nil {
+				rt.Fatal("around page credited an unobserved edge", extra)
+			}
 		}
 	})
 }
@@ -166,7 +170,7 @@ func TestStepCertifiedDeletion(t *testing.T) {
 	c := &boundChat{view: stepChat{Plan: history.ReadPlan{Read: true, Personal: true, Mine: true, Context: 1}, Cutoff: at, Positions: &history.PositionState{Anchors: []history.PositionAnchor{{Pos: 5, Mine: true, At: at}}}}, source: &boundSource{start: at.Add(time.Hour)}}
 	c.source.view.Search = []stepSearch{{Since: at, Until: c.source.start, Done: true}}
 	lo, hi := int64(4), int64(6)
-	p := issuedPage{chat: c, positional: true, view: stepPage{Op: "read", Ref: "p", Deferred: true, Reason: "history_around_incomplete", ProvenLo: &lo, ProvenHi: &hi}}
+	p := issuedPage{chat: c, view: stepPage{Direction: "around", Position: new(int64(5)), Op: "read", Ref: "p", Deferred: true, Reason: "history_around_incomplete", ProvenLo: &lo, ProvenHi: &hi}}
 	op := stepResponse{Page: "p", Cover: &[2]int64{4, 6}, Finish: true}
 	if _, err := p.prove(op); err != nil {
 		t.Fatal(err)

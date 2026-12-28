@@ -12,13 +12,13 @@ import (
 // A receipt exists only for the outstanding response. Body, cursor and
 // checkpoint never cross the process boundary.
 type issuedPage struct {
-	fill       string
-	chat       *boundChat
-	view       stepPage
-	body       []history.SourceMessage
-	older      string
-	positional bool
-	search     *issuedSearch
+	fill   string
+	chat   *boundChat
+	view   stepPage
+	body   []history.SourceMessage
+	older  string
+	newer  string
+	search *issuedSearch
 }
 
 type boundChat struct {
@@ -67,7 +67,8 @@ func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, erro
 		return page, errStep
 	}
 	terminal := !v.More || len(v.Messages) > 0 && v.Messages[0].At.Before(c.view.Cutoff)
-	if p.positional {
+	positional := v.Position != nil
+	if positional {
 		if len(c.view.Ring) > 0 || op.Cover == nil || len(op.Buffer) != 0 {
 			return page, errStep
 		}
@@ -89,7 +90,7 @@ func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, erro
 		page.Next.State = history.HistoryDone
 	}
 	for _, row := range v.Messages {
-		if !p.positional || row.Position != nil && !slices.ContainsFunc(c.view.Positions.Have, func(span [2]int64) bool { return *row.Position >= span[0] && *row.Position <= span[1] }) {
+		if !positional || row.Position != nil && !containsRange(c.view.Positions.Have, *row.Position, *row.Position) {
 			page.Next.Read++
 		}
 	}
@@ -122,7 +123,7 @@ func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, erro
 		direct := plan.Whole || plan.Mine && m.Mine || plan.Mentions && m.Mention
 		nearMine, nearMention := false, false
 		unresolved := false
-		if p.positional {
+		if positional {
 			if m.Position == nil {
 				return page, errStep
 			}
@@ -184,7 +185,7 @@ func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, erro
 	}
 	page.Window.NearMine = func(m history.SourceMessage) bool { return mine[key(m)] }
 	page.Window.NearMention = func(m history.SourceMessage) bool { return mention[key(m)] }
-	if !p.positional && !plan.Whole {
+	if !positional && !plan.Whole {
 		slices.Reverse(filter.Ring)
 		filter.Read += len(v.Messages)
 		filter.Kept += len(page.Messages)

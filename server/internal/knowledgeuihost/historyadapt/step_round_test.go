@@ -22,6 +22,7 @@ type pageHost struct {
 	config       *history.KBHistory
 	assets       assistantwire.KBHistoryAssets
 	answer       history.HistoryPage
+	readErr      error
 	hits         history.HistoryAnchors
 	raw          history.HistoryQuery
 	search       history.HistoryAnchorsQuery
@@ -37,7 +38,7 @@ func (h *pageHost) HistoryPage(_ context.Context, _ string, q history.HistoryQue
 	if h.beforeReturn != nil {
 		h.beforeReturn()
 	}
-	return h.answer, nil
+	return h.answer, h.readErr
 }
 func (h *pageHost) HistoryAnchors(_ context.Context, _ string, q history.HistoryAnchorsQuery) (history.HistoryAnchors, error) {
 	h.search = q
@@ -60,6 +61,11 @@ type stepFixture struct {
 
 func newStepFixture(t *testing.T, kind string, extra ...history.HistoryChat) *stepFixture {
 	t.Helper()
+	return newStepWithSelection(t, nil, kind, extra...)
+}
+
+func newStepWithSelection(t *testing.T, selection func() *kb.Selection, kind string, extra ...history.HistoryChat) *stepFixture {
+	t.Helper()
 	ctx := t.Context()
 	s, err := kb.NewStore(t.TempDir())
 	if err != nil {
@@ -68,7 +74,7 @@ func newStepFixture(t *testing.T, kind string, extra ...history.HistoryChat) *st
 	no := false
 	cfg := history.KBHistorySource{Name: "private-source", NeedsSearchIndex: &no, Profile: "local", PageLimit: 12, RunLast: []string{"raw-thread", "private-name"}}
 	h := &pageHost{config: &history.KBHistory{Enabled: true, Sources: []history.KBHistorySource{cfg}}}
-	a := (&kb.Engine{Store: s}).HistoryAssets(func(_ context.Context, _ string, media bool) bool {
+	a := (&kb.Engine{Store: s, ConsentSelection: selection}).HistoryAssets(func(_ context.Context, _ string, media bool) bool {
 		return h.config.Enabled && (!media || h.config.Sources[0].Media.Allows())
 	})
 	h.assets = a
@@ -88,14 +94,23 @@ func newStepFixture(t *testing.T, kind string, extra ...history.HistoryChat) *st
 		t.Fatal("initial handoff", err)
 	}
 	r := &stepRound{host: h, assets: a, id: "round", revision: a.HistoryRevision(), chats: map[string]*boundChat{}}
-	owner := f.owner
-	fence := func(fn func() error) error {
+	if err := r.offer(ctx, history.ArchiveSource{ID: cfg.Name, History: true, HistoryAnchors: true, HistoryLocalAnchors: true, HistoryPageLimit: 10}, cfg, p, f.owner, f.bind(), f.now); err != nil {
+		t.Fatal(err)
+	}
+	f.r, f.c = r, r.sources[0].chats[0]
+	h.answer = history.HistoryPage{More: true, Older: "raw-cursor", Messages: []history.SourceMessage{{ID: "private-id", At: f.now.Add(-time.Minute), Text: "private-body", SenderName: "private-sender", Media: []string{"private-media"}}}}
+	return f
+}
+
+func (f *stepFixture) bind() func(func() error) error {
+	owner, generation := f.owner, f.generation
+	return func(fn func() error) error {
 		if fn != nil && f.final != nil {
 			f.final()
 		}
 		// As in Installation.BindMessaging, only preflight can call GET me.
 		// The publication callback holds the local generation locks.
-		if fn == nil && f.owner != owner || f.generation != 1 {
+		if fn == nil && f.owner != owner || f.generation != generation {
 			return errors.New("no longer active")
 		}
 		if fn == nil {
@@ -103,12 +118,6 @@ func newStepFixture(t *testing.T, kind string, extra ...history.HistoryChat) *st
 		}
 		return fn()
 	}
-	if err := r.offer(ctx, history.ArchiveSource{ID: cfg.Name, History: true, HistoryAnchors: true, HistoryLocalAnchors: true, HistoryPageLimit: 10}, cfg, p, f.owner, fence, f.now); err != nil {
-		t.Fatal(err)
-	}
-	f.r, f.c = r, r.sources[0].chats[0]
-	h.answer = history.HistoryPage{More: true, Older: "raw-cursor", Messages: []history.SourceMessage{{ID: "private-id", At: f.now.Add(-time.Minute), Text: "private-body", SenderName: "private-sender", Media: []string{"private-media"}}}}
-	return f
 }
 
 func (f *stepFixture) send(ctx context.Context, op stepResponse) error {
@@ -149,7 +158,7 @@ func TestStepRoundKeepsRawDataLocal(t *testing.T) {
 	if err != nil || strings.Contains(string(raw), "raw-") || strings.Contains(string(raw), "private-") || strings.Contains(string(raw), f.store.Dir) {
 		t.Fatal("request disclosed a host field", err)
 	}
-	if f.h.raw.Chat != "raw-thread" || req.Sources[0].Settings.RunLast[0] != f.c.view.Ref {
+	if req.Page.Direction != "" || req.Page.Position != nil || f.h.raw.Chat != "raw-thread" || req.Sources[0].Settings.RunLast[0] != f.c.view.Ref {
 		t.Fatal("wrong chat")
 	}
 	if f.send(ctx, stepResponse{Op: "done"}) == nil {

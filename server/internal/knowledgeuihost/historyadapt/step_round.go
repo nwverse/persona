@@ -46,7 +46,7 @@ type boundSource struct {
 	progress searchProgress
 }
 
-func openSteps(ctx context.Context, h knowledgeuihost.Host, slot extmgr.Installation, now time.Time) (*stepRound, error) {
+func openSteps(ctx context.Context, h knowledgeuihost.Host, slot extmgr.Installation, now time.Time, previous *stepRound) (*stepRound, error) {
 	a, err := h.HistoryAssets(ctx)
 	if err != nil {
 		return nil, stepNotice(ctx, h, err)
@@ -83,7 +83,41 @@ func openSteps(ctx context.Context, h knowledgeuihost.Host, slot extmgr.Installa
 	if len(r.sources) == 0 {
 		return nil, history.ErrHistoryNotApproved
 	}
+	r.restorePending(previous)
 	return r, nil
+}
+
+// The host can keep one outstanding read while the program restarts. Transfer
+// it only to the same authorized checkpoint after binding the new process.
+// Without the issuing query the program must request a fresh read.
+func (r *stepRound) restorePending(previous *stepRound) {
+	if previous == nil || previous.pending == nil || previous.pending.chat == nil {
+		return
+	}
+	p := previous.pending
+	previous.closed, previous.pending = true, nil
+	v := &p.view
+	if v.Position == nil || v.Direction == "" || previous.revision != r.revision {
+		return
+	}
+	for _, s := range r.sources {
+		if s.config.Name != p.chat.read.Source {
+			continue
+		}
+		c := s.personal[p.chat.read.Chat.ID]
+		if c == nil || s.owner != p.chat.source.owner || c.read != p.chat.read || !reflect.DeepEqual(c.previous, p.chat.previous) {
+			return
+		}
+		if _, err := c.query(stepResponse{Direction: v.Direction, Position: v.Position}); err != nil {
+			return
+		}
+		v.Ref, v.Chat = rand.Text(), c.view.Ref
+		for i := range v.Messages {
+			v.Messages[i].Ref = rand.Text()
+		}
+		p.chat, r.pending = c, p
+		return
+	}
 }
 
 func stepNotice(ctx context.Context, h knowledgeuihost.Host, err error) error {
@@ -417,7 +451,7 @@ func (r *stepRound) accept(ctx context.Context, raw json.RawMessage, now time.Ti
 	}
 	r.pending = nil
 	before := c.view.Before
-	if !p.positional && op.Op == "commit" {
+	if p.view.Position == nil && op.Op == "commit" {
 		before = p.view.Next
 	}
 	return wake, r.load(c, before)
