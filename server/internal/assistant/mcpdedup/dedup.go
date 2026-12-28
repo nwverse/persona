@@ -379,31 +379,35 @@ func (d *Deduper) Cleanup(ctx context.Context, st Store) {
 // such as call_id and wait_updates are intentionally excluded so retries over a new connection match the same digest.
 func Digest(machine string, req Request) string {
 	payload := struct {
-		Machine                string `json:"machine"`
-		SessionID              string `json:"session_id"`
-		Name                   string `json:"name"`
-		Args                   any    `json:"args"`
-		Assistant              bool   `json:"assistant"`
-		Guest                  bool   `json:"guest"`
-		VisibilitySessionID    string `json:"visibility_session_id"`
-		VisibilityUnattributed bool   `json:"visibility_unattributed"`
-		VerifiedEventCaller    bool   `json:"verified_event_caller"`
-		VerifiedLaneCaller     bool   `json:"verified_lane_caller,omitempty"`
-		CompactScheduleOnce    bool   `json:"compact_schedule_once,omitempty"`
-		CodeWriteHash          string `json:"code_write_hash,omitempty"`
+		Machine                   string `json:"machine"`
+		SessionID                 string `json:"session_id"`
+		Name                      string `json:"name"`
+		Args                      any    `json:"args"`
+		Assistant                 bool   `json:"assistant"`
+		Guest                     bool   `json:"guest"`
+		Origin                    string `json:"origin,omitempty"`
+		VisibilitySessionID       string `json:"visibility_session_id"`
+		VisibilityUnattributed    bool   `json:"visibility_unattributed"`
+		VerifiedEventCaller       bool   `json:"verified_event_caller"`
+		VerifiedLaneCaller        bool   `json:"verified_lane_caller,omitempty"`
+		VerifiedSecretStoreCaller bool   `json:"verified_secret_store_caller,omitempty"`
+		CompactScheduleOnce       bool   `json:"compact_schedule_once,omitempty"`
+		CodeWriteHash             string `json:"code_write_hash,omitempty"`
 	}{
-		Machine:                machine,
-		SessionID:              req.sessionID,
-		Name:                   req.name,
-		Args:                   canonicalArgs(req.args),
-		Assistant:              req.assistant,
-		Guest:                  req.guest,
-		VisibilitySessionID:    req.visibilitySessionID.String(),
-		VisibilityUnattributed: req.visibilityUnattributed,
-		VerifiedEventCaller:    req.verifiedEventCaller,
-		VerifiedLaneCaller:     req.verifiedLaneCaller,
-		CompactScheduleOnce:    req.compactScheduleOnce,
-		CodeWriteHash:          req.codeWriteHash,
+		Machine:                   machine,
+		SessionID:                 req.sessionID,
+		Name:                      req.name,
+		Args:                      canonicalArgs(req.args),
+		Assistant:                 req.assistant,
+		Guest:                     req.guest,
+		Origin:                    req.origin,
+		VisibilitySessionID:       req.visibilitySessionID.String(),
+		VisibilityUnattributed:    req.visibilityUnattributed,
+		VerifiedEventCaller:       req.verifiedEventCaller,
+		VerifiedLaneCaller:        req.verifiedLaneCaller,
+		VerifiedSecretStoreCaller: req.verifiedSecretStoreCaller,
+		CompactScheduleOnce:       req.compactScheduleOnce,
+		CodeWriteHash:             req.codeWriteHash,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)
