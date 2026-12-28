@@ -761,7 +761,7 @@ func (in *taintShellInspector) inspectWords(words []string, scope *shellVarScope
 			in.record(proto.PivotDeployOrDestructiveShell, "dd_device_write")
 		}
 	case "curl", "wget", "http", "xh":
-		rc, sn := in.inspectHTTPClient(args)
+		rc, sn := in.inspectHTTPClient(prog, args)
 		readsCred, sendsNet = readsCred || rc, sendsNet || sn
 	case "scp", "sftp", "rsync":
 		rc, sn := in.inspectRemoteCopy(prog, args)
@@ -1540,7 +1540,14 @@ func isHTTPDataFlag(flag string) bool {
 	return false
 }
 
-func (in *taintShellInspector) inspectHTTPClient(args []string) (readsCred, sendsNet bool) {
+func httpClientShortValueFlag(prog string, b byte) bool {
+	if prog == "curl" && b == 'O' {
+		return false // curl -O (--remote-name) takes no value; wget -O (--output-document) does.
+	}
+	return httpClientValueFlags["-"+string(b)]
+}
+
+func (in *taintShellInspector) inspectHTTPClient(prog string, args []string) (readsCred, sendsNet bool) {
 	hasUnixSocket := false
 	var urls []string
 	for i := 0; i < len(args); i++ {
@@ -1573,8 +1580,28 @@ func (in *taintShellInspector) inspectHTTPClient(args []string) (readsCred, send
 			readsCred = readsCred || argReferencesCredential(v, in.home)
 			continue
 		}
-		if len(a) > 2 && (strings.HasPrefix(a, "-d") || strings.HasPrefix(a, "-F") || strings.HasPrefix(a, "-T") || strings.HasPrefix(a, "-K")) {
-			readsCred = readsCred || argReferencesCredential(a[2:], in.home)
+		if len(a) > 1 && a[0] == '-' && a[1] != '-' {
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'd', 'F', 'T', 'K':
+					val := a[j+1:]
+					if val == "" && i+1 < len(args) {
+						i++
+						val = args[i]
+					}
+					if val != "" {
+						readsCred = readsCred || argReferencesCredential(val, in.home)
+					}
+					j = len(a)
+				default:
+					if httpClientShortValueFlag(prog, a[j]) {
+						if j+1 == len(a) && i+1 < len(args) {
+							i++
+						}
+						j = len(a)
+					}
+				}
+			}
 			continue
 		}
 		if httpClientValueFlags[a] {
