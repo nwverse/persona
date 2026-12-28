@@ -633,7 +633,7 @@ test('B46 AskPersona shares deadline and MAX_ASK_PAGES budget with reconcileRepl
     assertSinglePost(f);
     assert.deepEqual(seenAfter, [10], 'must not issue a reconcile read after deadline expires');
     assert.equal(result.pending, true);
-    assert.equal(result.answer, 'Partial');
+    assert.equal(result.answer, '', 'unverified draft must be cleared when idle reconciliation cannot complete');
   }
 
   // 2. Total /items?after_seq= calls across polling + reconciliation never exceed MAX_ASK_PAGES (48).
@@ -776,6 +776,98 @@ test('B46 AskPersona retracts streamed draft on invalid normal poll (withdrawn e
     const finalText = reconstructArtifactText(artifacts, 'persona_answer');
     assert.ok(!finalText.includes('Streamed draft'), `${mode}: stale draft leaked into A2A artifact: ${finalText}`);
     assert.match(finalText, /not final/i, mode);
+  }
+});
+
+test('B46 AskPersona retracts stale streamed text on partial withdrawal + 503 during normal polling and idle/closed reconciliation', async () => {
+  // 1. Streamed 'A' -> more_after=true withdraws A, adds B -> HTTP 503.
+  // 2. Streamed 'A\n\nB' -> more_after=true withdraws A, keeps B -> HTTP 503.
+  for (const mode of ['replace-a-with-b', 'withdraw-a-keep-b']) {
+    let polls = 0;
+    const makeFixture = () => {
+      polls = 0;
+      return dialogue((after, op) => {
+        polls++;
+        if (polls === 1) {
+          const init = mode === 'replace-a-with-b'
+            ? [owner(11, op, 'Question'), reply(12, 'Draft A')]
+            : [owner(11, op, 'Question'), reply(12, 'Draft A'), reply(13, 'Keep B')];
+          return { from_seq: after, to_seq: mode === 'replace-a-with-b' ? 12 : 13, history: 'h1', items: init };
+        }
+        if (polls === 2) {
+          const items = mode === 'replace-a-with-b'
+            ? [{ ...reply(12, ''), withdrawn: true }, reply(13, 'Replacement B')]
+            : [{ ...reply(12, ''), withdrawn: true }];
+          return { from_seq: after, to_seq: 14, history: 'h1', more_after: true, items };
+        }
+        throw new HttpFailure(503);
+      }, () => 'working');
+    };
+
+    const f = makeFixture();
+    const progress = [];
+    const result = await f.hub.askPersona('Question', {
+      onProgress: (text, done) => progress.push({ text, done })
+    });
+    assertSinglePost(f);
+    assert.equal(result.pending, true, mode);
+    assert.equal(result.answer, '', `${mode}: withdrawn text must not remain in pending answer`);
+    assert.equal(progress.at(-1)?.text, '', `${mode}: must explicitly retract streamed text`);
+    assert.equal(progress.at(-1)?.done, false, mode);
+
+    const fA2A = makeFixture();
+    const { state, artifacts } = await execute(fA2A, 'Question');
+    assertSinglePost(fA2A);
+    assert.equal(state, State.FAILED, mode);
+    const finalText = reconstructArtifactText(artifacts, 'persona_answer');
+    assert.ok(!finalText.includes('Draft A'), `${mode}: withdrawn Draft A leaked into A2A artifact: ${finalText}`);
+    assert.match(finalText, /not final/i, mode);
+  }
+
+  // 3. Streamed 'Draft' -> idle or closed-turn reconciliation stages a withdrawal on more_after=true -> HTTP 503.
+  for (const trigger of ['idle', 'closed']) {
+    let polls = 0;
+    const makeFixture = () => {
+      polls = 0;
+      return dialogue((after, op) => {
+        polls++;
+        if (polls === 1) {
+          const items = trigger === 'closed'
+            ? [owner(11, op, 'Question'), reply(12, 'Draft to withdraw'), owner(13, 'other-device', 'Next')]
+            : [owner(11, op, 'Question'), reply(12, 'Draft to withdraw')];
+          return { from_seq: after, to_seq: trigger === 'closed' ? 13 : 12, history: 'h1', items };
+        }
+        if (polls === 2) {
+          // Reconcile page 1 (more_after=true) withdraws seq 12.
+          return {
+            from_seq: after, to_seq: 12, history: 'h1', more_after: true,
+            items: [owner(11, op, 'Question'), { ...reply(12, ''), withdrawn: true }]
+          };
+        }
+        throw new HttpFailure(503);
+      }, () => (trigger === 'idle' ? 'idle' : 'working'));
+    };
+
+    const f = makeFixture();
+    const progress = [];
+    const result = await f.hub.askPersona('Question', {
+      onProgress: (text, done) => progress.push({ text, done })
+    });
+    assertSinglePost(f);
+    assert.equal(result.pending, true, trigger);
+    assert.equal(result.answer, '', `${trigger}: unverified/withdrawn draft must be cleared on reconcile 503`);
+    assert.deepEqual(progress, [
+      { text: 'Draft to withdraw', done: false },
+      { text: '', done: false }
+    ], `${trigger}: must retract streamed draft on failed reconcile`);
+
+    const fA2A = makeFixture();
+    const { state, artifacts } = await execute(fA2A, 'Question');
+    assertSinglePost(fA2A);
+    assert.equal(state, State.FAILED, trigger);
+    const finalText = reconstructArtifactText(artifacts, 'persona_answer');
+    assert.ok(!finalText.includes('Draft to withdraw'), `${trigger}: draft leaked into A2A artifact: ${finalText}`);
+    assert.match(finalText, /not final/i, trigger);
   }
 });
 

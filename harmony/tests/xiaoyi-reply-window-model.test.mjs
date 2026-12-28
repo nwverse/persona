@@ -801,6 +801,30 @@ test('minimized: out-of-span ID renewal/withdrawal preserves unchanged sibling b
     { id: '12#2', seq: 12, role: 'assistant', kind: 'text', text: 'C2' }
   ], 13, 13, 'h1', false), true);
   assert.equal(mixed.answer(), 'A\n\nB\n\nC2');
+
+  // Entirely ID-less existing group `[A, B]` + out-of-span ID-addressed withdrawal/update preserves `[A, B]`!
+  const idless = new XiaoYiReplyWindow('op-idless', 'Q', 10, 'h1', false);
+  assert.equal(idless.advance([
+    { id: '11#0', seq: 11, role: 'user', kind: 'text', text: 'Q', clientMsgId: 'op-idless' },
+    { seq: 12, role: 'assistant', kind: 'text', text: 'A' },
+    { seq: 12, role: 'assistant', kind: 'text', text: 'B' },
+    { id: '13#0', seq: 13, role: 'assistant', kind: 'thinking', text: 'meta' }
+  ], 10, 13, 'h1', false), true);
+  assert.equal(idless.answer(), 'A\n\nB');
+  // Out-of-span withdrawal naming an unrelated ID leaves `[A, B]` intact!
+  assert.equal(idless.advance([
+    { id: '12#2', seq: 12, role: 'assistant', kind: 'text', text: '', withdrawn: true }
+  ], 13, 13, 'h1', false), true);
+  assert.equal(idless.answer(), 'A\n\nB');
+  // Out-of-span non-withdrawn text block with ID `12#2` appends cleanly after `[A, B]` and updates in place!
+  assert.equal(idless.advance([
+    { id: '12#2', seq: 12, role: 'assistant', kind: 'text', text: 'C' }
+  ], 13, 13, 'h1', false), true);
+  assert.equal(idless.answer(), 'A\n\nB\n\nC');
+  assert.equal(idless.advance([
+    { id: '12#2', seq: 12, role: 'assistant', kind: 'text', text: 'C2' }
+  ], 13, 13, 'h1', false), true);
+  assert.equal(idless.answer(), 'A\n\nB\n\nC2');
 });
 
 test('minimized: multi-step streaming same-seq rewrite (600 updates) never overflows segment or byte budgets', () => {

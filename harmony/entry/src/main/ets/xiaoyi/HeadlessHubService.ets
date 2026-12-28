@@ -1257,7 +1257,10 @@ export class HeadlessHubService implements A2AReplayStore {
           break;
         }
         if (more) {
-          if (!turn.answer()) await syncProgress('', false);
+          const partial = turn.answer();
+          if (latestText && !partial.startsWith(latestText)) {
+            await syncProgress('', false);
+          }
           continue;
         }
         await syncProgress(turn.answer(), true);
@@ -1272,7 +1275,7 @@ export class HeadlessHubService implements A2AReplayStore {
             } else {
               await syncProgress('', false);
             }
-          } else if (status === 'invalid') {
+          } else {
             await syncProgress('', false);
           }
           break;
@@ -1323,7 +1326,7 @@ export class HeadlessHubService implements A2AReplayStore {
             // same-sequence streaming rewrite or late withdrawal replaces partial text.
             const status = await this.reconcileReplyTail(conn, itemsPathBase, turn, deadline, budget);
             if (status !== 'ok') {
-              if (status === 'invalid') await syncProgress('', false);
+              await syncProgress('', false);
               break;
             }
             const finalAnswer = turn.answer();

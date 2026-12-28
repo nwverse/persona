@@ -180,17 +180,8 @@ export class XiaoYiReplyWindow {
       }
     }
     const existing = targetMap.get(seq);
-    let existingHasAnyId = false;
-    if (existing !== undefined) {
-      for (let k = 0; k < existing.length; k++) {
-        if (existing[k].id !== '') {
-          existingHasAnyId = true;
-          break;
-        }
-      }
-    }
 
-    if (!inSpan && allHaveIds && (existing === undefined || existing.length === 0 || existingHasAnyId)) {
+    if (!inSpan && allHaveIds) {
       // Out-of-span ID-addressed renewal (docs/protocol/protocol.md, sessioncache.mergeItems):
       // update or withdraw only the named block IDs while preserving all unchanged siblings
       // (including any ID-less siblings) and their canonical slot order.
