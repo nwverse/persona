@@ -178,6 +178,10 @@ func (h *Manager) MemoryRetainAllowed(ctx context.Context, consumer kbwire.Event
 	return h.memoryService().MemoryRetainAllowed(ctx, consumer, categories)
 }
 
+func (h *Manager) SupersedeMemorySummary(ctx context.Context, consumer kbwire.EventConsumer, event kbwire.DurableEvent, ref kbwire.DurableSourceRef) error {
+	return h.memoryService().SupersedeMemorySummary(ctx, consumer, event, ref)
+}
+
 func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventConsumer, event kbwire.DurableEvent, material kbwire.RetainMaterial, reserve func() (func(), error)) error {
 	return h.memoryService().RetainMemorySource(ctx, consumer, event, material, reserve)
 }

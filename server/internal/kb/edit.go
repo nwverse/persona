@@ -275,6 +275,11 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 			}
 		}
 		restoreWrittenEntity(after, v)
+		if !manual && (kind == KindDoc || kind == KindMeeting || kind == KindEvent) {
+			err = s.publishPrivateSummaryLocked(kind, id)
+		} else if len(t.SensitiveCategories) > 0 {
+			err = s.withdrawPrivateSummaryLocked(kind, id)
+		}
 		switch entity := v.(type) {
 		case *Chat:
 			entityHasStyle = entity.CommunicationStyle != ""
@@ -282,9 +287,6 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 			entityHasStyle = entity.CommunicationStyle != ""
 		}
 		t.Persisted = true
-		if !manual && (kind == KindDoc || kind == KindMeeting || kind == KindEvent) {
-			err = s.publishPrivateSummaryLocked(kind, id)
-		}
 	}
 	return changed && err == nil, err
 }

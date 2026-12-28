@@ -625,6 +625,9 @@ func (e *Engine) convergeHollowPair(kind, canonicalID, hollowID string, extra ..
 				return commit{}, err
 			}
 			st.itemMeta.drop(pathHollow)
+			if err := st.withdrawPrivateSummaryLocked(hollow.Kind, hollow.ID); err != nil {
+				return commit{}, err
+			}
 			st.bumpCountsVersion()
 			// Always invalidate after removing the hollow file, even when wrote is true:
 			// a concurrent canonicalAliasTargets scan runs without metaMu and may have

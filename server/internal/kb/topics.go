@@ -514,6 +514,9 @@ func (e *Engine) forgetTopicSourcesWithPurge(chats, projects []string, unindex f
 			if err := os.RemoveAll(s.path(KindTopic, t.Slug)); err != nil {
 				return removed, err
 			}
+			if err := s.publishPrivateSummary(KindTopic, t.Slug); err != nil {
+				return removed, err
+			}
 			removed = append(removed, t.Slug)
 			continue
 		}

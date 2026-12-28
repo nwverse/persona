@@ -71,6 +71,9 @@ func (s *Store) ReadSummaryRef(ref kbwire.DurableSourceRef) (kbwire.RetainMateri
 	if known, err := s.hasSourceRef(ref); !known || err != nil {
 		return kbwire.RetainMaterial{}, kbwire.SourceUnverified, err
 	}
+	if strings.HasPrefix(string(ref.SourceRevision), "withdraw-") {
+		return kbwire.RetainMaterial{}, kbwire.SourceUnavailable, nil
+	}
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
 	material, err := s.currentSummaryLocked(ref)

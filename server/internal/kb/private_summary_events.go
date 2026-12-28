@@ -23,7 +23,7 @@ func privateSummaryKind(prefix string) string {
 
 // Only the owner retain path may publish direct edits. A replay must still
 // match the fields the owner submitted, even after a later edit.
-func (s *Store) publishPrivateEdit(kind, id string, u Update) error {
+func (s *Store) publishPrivateEdit(kind, id string, u UserUpdate) error {
 	if !s.recordEvents() {
 		return nil
 	}
@@ -36,6 +36,9 @@ func (s *Store) publishPrivateEdit(kind, id string, u Update) error {
 	ok, err := readRegularJSONStrict(s.entityPath(kind, id), &current)
 	if err != nil || !ok || (u.Note != "" && current.Note != oneLine(u.Note)) || (kind == KindTopic && u.Name != "" && current.Name != oneLine(u.Name)) {
 		return err
+	}
+	if u.LocalOnly {
+		return s.withdrawPrivateSummaryLocked(kind, id)
 	}
 	return s.publishPrivateSummaryLocked(kind, id)
 }
@@ -54,9 +57,13 @@ func (s *Store) publishPrivateSummaryLocked(kind, id string) error {
 	if privateSummaryKind(prefix) != kind {
 		return nil
 	}
-	m, err := s.readSummaryLocked(prefix + ":" + SafeID(id))
-	if err != nil || m.Ref.SourceID == "" {
+	source := prefix + ":" + SafeID(id)
+	m, err := s.readSummaryLocked(source)
+	if err != nil {
 		return err
+	}
+	if m.Ref.SourceID == "" {
+		return s.withdrawPrivateSummaryLocked(kind, id)
 	}
 	return s.publishSummaryRef(m.Ref)
 }
@@ -93,7 +100,7 @@ func (s *Store) privateSummaryLocked(kind, id string, ref kbwire.DurableSourceRe
 			}
 		}
 		content = strings.Join(parts, "\n\n")
-		if content == "" {
+		if content == "" && kind == KindDoc {
 			content = title
 		}
 		info, err := os.Stat(s.entityPath(kind, id))
@@ -146,7 +153,9 @@ func (s *Store) privateSummaryLocked(kind, id string, ref kbwire.DurableSourceRe
 			return empty, err
 		}
 		projects, title, label = r.Projects, r.Name, "Recording"
-		files := []string{"summary.md", "transcript.md"}
+		// The transcript is local input to summarization. Never load it into
+		// a retain request, even when no summary or minutes exist yet.
+		files := []string{"summary.md"}
 		if r.MinutesRev != 0 && r.MinutesRev == r.Revision {
 			files = append(files, "minutes.md")
 		}
@@ -190,4 +199,51 @@ func (s *Store) privateSummaryFiles(kind, id string, files []string) (string, ti
 		parts = append(parts, string(raw))
 	}
 	return strings.Join(parts, "\n\n"), stamp, nil
+}
+
+// An empty or restricted first write must not expose a new coordinate.
+// Retire only a previously published source, once per prior revision. Use
+// the same epoch and a new journal position so late retries cannot withdraw
+// a newer replacement. The caller serializes this with writes under metaMu.
+func (s *Store) withdrawPrivateSummaryLocked(kind, id string) error {
+	prefix := strings.TrimSuffix(kind, "s")
+	if privateSummaryKind(prefix) != kind || !s.recordEvents() {
+		return nil
+	}
+	ref, err := s.lastPrivateSummary(kbwire.SourceID(prefix + ":" + SafeID(id)))
+	if err != nil || ref.SourceID == "" || strings.HasPrefix(string(ref.SourceRevision), "withdraw-") {
+		return err
+	}
+	ref.SourceRevision = kbwire.SourceRevision("withdraw-" + string(sourceEventID(ref)))
+	ref.Digest = sourceDigest(nil)
+	return s.publishSummaryRef(ref)
+}
+
+func (s *Store) lastPrivateSummary(source kbwire.SourceID) (kbwire.DurableSourceRef, error) {
+	j := &s.sourceEvents
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := s.loadSourceEventsLocked(); err != nil {
+		return kbwire.DurableSourceRef{}, err
+	}
+	if j.privateLatest == nil {
+		j.privateLatest = make(map[kbwire.SourceID]kbwire.DurableSourceRef)
+	}
+	for j.privateThrough < kbwire.EventPosition(len(j.files)) {
+		event, err := s.readSourceEventLocked(j.privateThrough + 1)
+		if err != nil {
+			return kbwire.DurableSourceRef{}, err
+		}
+		for _, ref := range event.SourceRefs {
+			if ref.Kind != kbwire.SourceSummary {
+				continue
+			}
+			prefix, _, _ := strings.Cut(string(ref.SourceID), ":")
+			if privateSummaryKind(prefix) != "" {
+				j.privateLatest[ref.SourceID] = ref
+			}
+		}
+		j.privateThrough = event.Position
+	}
+	return j.privateLatest[source], nil
 }
