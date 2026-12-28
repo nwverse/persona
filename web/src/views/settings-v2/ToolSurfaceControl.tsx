@@ -108,6 +108,7 @@ export function ToolSurfaceControl({ manager, onChanged }: { manager: string; on
     if (!activePending || busyRef.current || activeSaving || locked || saveOwner !== owner) return;
     const saveEpoch = scopeEpochRef.current;
     const saveManager = manager;
+    const saveChosen = chosenManager();
     const targetMode = activePending;
     const expectedMode = activeConfig.configured_mode;
     busyRef.current = true;
@@ -116,7 +117,7 @@ export function ToolSurfaceControl({ manager, onChanged }: { manager: string; on
     const sameScope = () =>
       scopeEpochRef.current === saveEpoch
       && credentialOwner() === saveOwner
-      && (!chosenManager() || chosenManager() === saveManager);
+      && chosenManager() === saveChosen;
     const stillMountedInScope = () => mountedRef.current && sameScope();
     setSaving(true);
     setSaveError("");
