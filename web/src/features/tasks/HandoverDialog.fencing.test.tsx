@@ -26,6 +26,7 @@ function deferred<T>(): Deferred<T> {
 interface PendingDecisionCall {
   todoId: string;
   ownerAtStart: string;
+  scopeGenAtStart: number;
   d: Deferred<TodoDecision[]>;
   settled: boolean;
 }
@@ -35,6 +36,7 @@ interface PendingSendCall {
   sid: string;
   text: string;
   ownerAtStart: string;
+  scopeGenAtStart: number;
   d: Deferred<boolean>;
   settled: boolean;
 }
@@ -59,6 +61,7 @@ const mocks = vi.hoisted(() => ({
   updateTodo: vi.fn(async () => ({})),
   askPersonaOf: vi.fn(async () => ({ sent: Promise.resolve(true) })),
   currentOwnerGetter: (() => "") as () => string,
+  currentScopeGenGetter: () => 0,
 }));
 
 vi.mock("../../lib/api", async (orig) => {
@@ -80,7 +83,13 @@ vi.mock("../../lib/api", async (orig) => {
 vi.mock("./todo-history", () => ({
   fetchTodoDecisions: vi.fn((todoId: string) => {
     const d = deferred<TodoDecision[]>();
-    mocks.decisions.push({ todoId, ownerAtStart: mocks.currentOwnerGetter(), d, settled: false });
+    mocks.decisions.push({
+      todoId,
+      ownerAtStart: mocks.currentOwnerGetter(),
+      scopeGenAtStart: mocks.currentScopeGenGetter(),
+      d,
+      settled: false,
+    });
     return d.promise;
   }),
 }));
@@ -96,6 +105,7 @@ vi.mock("../../lib/outbox-ask", () => ({
       sid,
       text: payload.text,
       ownerAtStart: mocks.currentOwnerGetter(),
+      scopeGenAtStart: mocks.currentScopeGenGetter(),
       d,
       settled: false,
     };
@@ -429,6 +439,7 @@ describe("HandoverDialog credential-owner and todo-scope fencing", () => {
       let ownerSeq = 1;
       setToken(`mbt-ho-${seed}-${ownerSeq}`);
       let scopeGen = 1;
+      mocks.currentScopeGenGetter = () => scopeGen;
       let badAdoptCount = 0;
       let badCloseCount = 0;
 
@@ -552,7 +563,12 @@ describe("HandoverDialog credential-owner and todo-scope fencing", () => {
               await flush();
               if (mocks.adopted.length > adoptBefore) {
                 const lastAdopt = mocks.adopted.at(-1)!;
-                if (pick.ownerAtStart !== curOwner || pick.todoId !== curTodo.id || lastAdopt.ownerAtCall !== pick.ownerAtStart) {
+                if (
+                  pick.ownerAtStart !== curOwner ||
+                  pick.scopeGenAtStart !== scopeGen ||
+                  pick.todoId !== curTodo.id ||
+                  lastAdopt.ownerAtCall !== pick.ownerAtStart
+                ) {
                   badAdoptCount += 1;
                 }
               }
@@ -561,6 +577,7 @@ describe("HandoverDialog credential-owner and todo-scope fencing", () => {
               const isFresh =
                 action.ok &&
                 pick.ownerAtStart === curOwner &&
+                pick.scopeGenAtStart === scopeGen &&
                 pick.text.includes(`todo_id: ${curTodo.id}`);
               expectedCloseAllowed = isFresh;
               pick.settled = true;
