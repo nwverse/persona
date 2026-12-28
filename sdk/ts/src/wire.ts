@@ -8202,8 +8202,9 @@ export interface ConnectorArchiveMessage {
   mine?: boolean;
   /**
    * Verified author class reported by the archive source (for example GitHub): "human", "bot", "app", or
-   * "agent_on_behalf". Omit when not known for certain; never default to "human". "agent_on_behalf" is reserved for
-   * the platform's own sent-as-user ledger.
+   * "agent_on_behalf". "human" identifies a human account, not necessarily the owner (in shared threads, issues, or
+   * PRs it may be another person). Omit when not known for certain; never default to "human". "agent_on_behalf" is
+   * reserved for the platform's own sent-as-user ledger.
    */
   author_type?: ConnectorArchiveAuthorType;
   /**
@@ -8287,7 +8288,8 @@ export function parseConnectorArchiveSenderType(raw: string): ConnectorArchiveSe
 
 /**
  * Verified author class of an archived comment, review, or message: "human", "bot", "app", or "agent_on_behalf".
- * Omitted when unknown.
+ * "human" identifies a human account, not necessarily the owner (in shared threads, issues, or PRs it may be another
+ * person). Omitted when unknown.
  */
 export type ConnectorArchiveAuthorType = "human" | "bot" | "app" | "agent_on_behalf" | (string & {});
 export const CONNECTOR_ARCHIVE_AUTHOR_TYPES = ["human", "bot", "app", "agent_on_behalf"] as const;
@@ -10203,16 +10205,19 @@ export interface KBDayMessage {
   tone_card_version?: number;
   /**
    * Verified author class of the archived record (for example GitHub comments and reviews): "human", "bot", "app", or
-   * "agent_on_behalf". "agent_on_behalf" is set only when the platform's own sent-as-user ledger recorded the action.
-   * When sent_origin is not "available", owner-account records cannot exclude "agent_on_behalf" and omit author_type
-   * rather than claiming "human" (callers needing verified owner-account author_type must read with sent.read).
-   * Omitted when not known for certain; never default to "human".
+   * "agent_on_behalf". "human" identifies a human account, not necessarily the owner (in shared threads, issues, or
+   * PRs it may be another person). "agent_on_behalf" is set only when the platform's own sent-as-user ledger recorded
+   * the action. When sent_origin is not "available", owner-account records cannot exclude "agent_on_behalf" and omit
+   * author_type rather than claiming "human" (callers needing verified owner-account author_type must read with
+   * sent.read). Omitted when not known for certain; never default to "human".
    */
   author_type?: KBAuthorType;
 }
 
 /**
- * Verified author class of an archived record: "human", "bot", "app", or "agent_on_behalf". Omitted when unknown.
+ * Verified author class of an archived record: "human", "bot", "app", or "agent_on_behalf". "human" identifies a
+ * human account, not necessarily the owner (in shared threads, issues, or PRs it may be another person). Omitted when
+ * unknown.
  */
 export type KBAuthorType = "human" | "bot" | "app" | "agent_on_behalf" | (string & {});
 export const KBAUTHOR_TYPES = ["human", "bot", "app", "agent_on_behalf"] as const;

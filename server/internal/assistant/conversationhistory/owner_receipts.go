@@ -119,9 +119,17 @@ func (r OwnerReceipts) Matches(it proto.Item, allowFirstTurn bool) bool {
 		}
 	}
 	if allowFirstTurn && it.ClientMsgID == "" && r.hasFirstTurn {
-		return receiptDigestMatches(it, r.firstTurnDigest)
+		return firstTurnDigestMatches(it, r.firstTurnDigest)
 	}
 	return false
+}
+
+func firstTurnDigestMatches(it proto.Item, wantDigest string) bool {
+	if wantDigest == "" || it.FullSize > 0 {
+		return false
+	}
+	_, got, ok := assistantshare.PrepareOwnerTypedReceipt(it.Text)
+	return ok && got == wantDigest
 }
 
 func receiptDigestMatches(it proto.Item, wantDigest string) bool {

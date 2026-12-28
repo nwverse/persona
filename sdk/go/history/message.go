@@ -44,8 +44,9 @@ type SourceMessage struct {
 	SenderType SourceSenderType `json:"sender_type,omitempty"`
 	// AuthorType is the verified author class reported by the archive source (for example GitHub):
 	// "human", "bot", "app", or "agent_on_behalf". Empty means unknown; readers must never default empty to human.
-	// Connectors may report "human", "bot", or "app" from structured source facts; "agent_on_behalf" is reserved
-	// for the platform's own sent-as-user ledger.
+	// "human" identifies a human account, not necessarily the owner (in shared threads, issues, or PRs it may be
+	// another person). Connectors may report "human", "bot", or "app" from structured source facts; "agent_on_behalf"
+	// is reserved for the platform's own sent-as-user ledger.
 	AuthorType SourceAuthorType `json:"author_type,omitempty"`
 	Mine       bool             `json:"mine,omitempty"`
 	// Mentioned: the owner is mentioned by name in it. The connector decides (an @-mention of the owner, or a match

@@ -8014,8 +8014,9 @@ type ConnectorArchiveMessage struct {
 	SenderType ConnectorArchiveSenderType `json:"sender_type,omitempty"`
 	Mine       bool                       `json:"mine,omitempty"`
 	// Verified author class reported by the archive source (for example GitHub): "human", "bot", "app", or
-	// "agent_on_behalf". Omit when not known for certain; never default to "human". "agent_on_behalf" is reserved for
-	// the platform's own sent-as-user ledger.
+	// "agent_on_behalf". "human" identifies a human account, not necessarily the owner (in shared threads, issues, or
+	// PRs it may be another person). Omit when not known for certain; never default to "human". "agent_on_behalf" is
+	// reserved for the platform's own sent-as-user ledger.
 	AuthorType string `json:"author_type,omitempty"`
 	// The owner is mentioned by name in it (an @-mention of the owner, or the owner's display names): the program
 	// decides, on archive.changes batches and history pages alike. An @all alone is mentioned_all.
@@ -8085,7 +8086,8 @@ func (v ConnectorArchiveSenderType) Valid() bool {
 }
 
 // ConnectorArchiveAuthorType: verified author class of an archived comment, review, or message: "human", "bot",
-// "app", or "agent_on_behalf". Omitted when unknown.
+// "app", or "agent_on_behalf". "human" identifies a human account, not necessarily the owner (in shared threads,
+// issues, or PRs it may be another person). Omitted when unknown.
 const (
 	ConnectorArchiveAuthorTypeHuman         = "human"
 	ConnectorArchiveAuthorTypeBot           = "bot"
@@ -9806,15 +9808,17 @@ type KBDayMessage struct {
 	// That tone card's version, when its ledger row knows it.
 	ToneCardVersion int64 `json:"tone_card_version,omitempty"`
 	// Verified author class of the archived record (for example GitHub comments and reviews): "human", "bot", "app", or
-	// "agent_on_behalf". "agent_on_behalf" is set only when the platform's own sent-as-user ledger recorded the action.
-	// When sent_origin is not "available", owner-account records cannot exclude "agent_on_behalf" and omit author_type
-	// rather than claiming "human" (callers needing verified owner-account author_type must read with sent.read).
-	// Omitted when not known for certain; never default to "human".
+	// "agent_on_behalf". "human" identifies a human account, not necessarily the owner (in shared threads, issues, or
+	// PRs it may be another person). "agent_on_behalf" is set only when the platform's own sent-as-user ledger recorded
+	// the action. When sent_origin is not "available", owner-account records cannot exclude "agent_on_behalf" and omit
+	// author_type rather than claiming "human" (callers needing verified owner-account author_type must read with
+	// sent.read). Omitted when not known for certain; never default to "human".
 	AuthorType string `json:"author_type,omitempty"`
 }
 
-// KBAuthorType: verified author class of an archived record: "human", "bot", "app", or "agent_on_behalf". Omitted
-// when unknown.
+// KBAuthorType: verified author class of an archived record: "human", "bot", "app", or "agent_on_behalf". "human"
+// identifies a human account, not necessarily the owner (in shared threads, issues, or PRs it may be another person).
+// Omitted when unknown.
 const (
 	KBAuthorTypeHuman         = "human"
 	KBAuthorTypeBot           = "bot"

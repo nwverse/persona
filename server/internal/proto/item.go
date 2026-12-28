@@ -395,12 +395,7 @@ type Item struct {
 	// Source is the author of an automated input, independent of its model role.
 	// Unknown nonempty kinds are still not user-authored input.
 	Source *MessageSource `json:"source,omitempty"`
-	// Origin is the verified message origin recorded by the hub when accepted (human_direct, channel_human,
-	// channel_bot, assistant_event, alert, a2a_relay, system_snapshot, cron). Empty means unknown.
-	Origin MessageOrigin `json:"origin,omitempty"`
-	// SenderKind is the verified sender category recorded by the hub (human, bot, agent, system). Empty means unknown.
-	SenderKind MessageSenderKind `json:"sender_kind,omitempty"`
-	Fold       *Fold             `json:"fold,omitempty"`
+	Fold   *Fold          `json:"fold,omitempty"`
 	// SupervisionUser is a user's visible action folded into this work item. Ordinary items retain it across pages
 	// and cache restores, matching the iOS model; old items without the field stay unmarked.
 	SupervisionUser bool `json:"supervision_user,omitempty"`
@@ -765,26 +760,6 @@ func (o MessageOrigin) Known() bool {
 	case MessageOriginHumanDirect, MessageOriginChannelHuman, MessageOriginChannelBot,
 		MessageOriginAssistantEvent, MessageOriginAlert, MessageOriginA2ARelay,
 		MessageOriginSystemSnapshot, MessageOriginCron:
-		return true
-	}
-	return false
-}
-
-// MessageSenderKind classifies who produced a conversation message as recorded by the hub.
-// Empty means unknown; readers must never default an empty value to MessageSenderHuman.
-type MessageSenderKind string
-
-const (
-	MessageSenderHuman  MessageSenderKind = "human"
-	MessageSenderBot    MessageSenderKind = "bot"
-	MessageSenderAgent  MessageSenderKind = "agent"
-	MessageSenderSystem MessageSenderKind = "system"
-)
-
-// Known reports whether k is one of the known MessageSenderKind values.
-func (k MessageSenderKind) Known() bool {
-	switch k {
-	case MessageSenderHuman, MessageSenderBot, MessageSenderAgent, MessageSenderSystem:
 		return true
 	}
 	return false

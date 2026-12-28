@@ -14,6 +14,7 @@ type SenderID string
 
 // ArchiveAuthorType is the verified author class reported from GitHub's structured account/app metadata:
 // "human", "bot", or "app". Empty means unknown; never default empty to human.
+// "human" identifies a human account, not necessarily the owner (in shared threads, issues, or PRs it may be another person).
 type ArchiveAuthorType string
 
 const (

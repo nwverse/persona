@@ -17,12 +17,12 @@ func StripUntrustedParams(params map[string]any) {
 }
 
 // ClassifyOrigin derives the structured origin and sender_kind of a conversation item strictly from facts recorded
-// by the hub when the message was accepted (Item.Origin, Item.SenderKind, Item.Source, verified message-source JSON
-// envelopes, Item.From, Item.Injected, Item.NativeLoopID, Item.Botmux, and Role="assistant").
+// by the hub when the message was accepted (Item.Source, verified message-source JSON envelopes, Item.From,
+// Item.Injected, Item.NativeLoopID, Item.Botmux, and Role="assistant").
 //
 // It never guesses from message body prose and never defaults an uncertain user item to human_direct or human.
-// Role="assistant" never emits a user-side origin, MessageSource.Origin only accepts automated origins, and explicit
-// Item.Origin/Item.SenderKind values are validated and cannot override conflicting structural provenance.
+// Role="assistant" never emits a user-side origin, MessageSource.Origin only accepts automated origins, and
+// human_direct is granted exclusively through durable OwnerReceipts verification in MessageWithReceipts.
 func ClassifyOrigin(it proto.Item) (assistantwire.AssistantMessageOrigin, assistantwire.AssistantMessageSenderKind) {
 	if it.Role == "assistant" {
 		if it.RuntimePlaceholder {
@@ -35,8 +35,8 @@ func ClassifyOrigin(it proto.Item) (assistantwire.AssistantMessageOrigin, assist
 	}
 	src := prompts.StructuredItemSource(it)
 	if src != nil {
-		if origin, ok := automatedSourceOrigin(src.Origin); ok {
-			return origin, senderKindForOrigin(origin)
+		if origin, kind, ok := automatedSourceOrigin(src.Origin); ok {
+			return origin, kind
 		}
 		switch src.Kind {
 		case proto.SourceConversation, proto.SourceSideConversation:
@@ -85,47 +85,25 @@ func ClassifyOrigin(it proto.Item) (assistantwire.AssistantMessageOrigin, assist
 			return "", ""
 		}
 	}
-	if it.Origin == "" && it.SenderKind == "" {
-		return "", ""
-	}
-	if (it.Origin != "" && !it.Origin.Known()) || (it.SenderKind != "" && !it.SenderKind.Known()) {
-		return "", ""
-	}
-	hasAutomatedFact := src != nil || it.Injected != nil
-	origin := assistantwire.AssistantMessageOrigin(it.Origin)
-	kind := assistantwire.AssistantMessageSenderKind(it.SenderKind)
-	if origin != "" {
-		expectedKind := senderKindForOrigin(origin)
-		if kind != "" && kind != expectedKind {
-			return "", ""
-		}
-		if hasAutomatedFact && !isAutomatedOrigin(origin) {
-			return "", ""
-		}
-		return origin, expectedKind
-	}
-	if hasAutomatedFact && kind == assistantwire.AssistantMessageSenderHuman {
-		return "", ""
-	}
-	return "", kind
+	return "", ""
 }
 
-func automatedSourceOrigin(o proto.MessageOrigin) (assistantwire.AssistantMessageOrigin, bool) {
+func automatedSourceOrigin(o proto.MessageOrigin) (assistantwire.AssistantMessageOrigin, assistantwire.AssistantMessageSenderKind, bool) {
 	switch o {
 	case proto.MessageOriginAlert:
-		return assistantwire.AssistantMessageOriginAlert, true
+		return assistantwire.AssistantMessageOriginAlert, assistantwire.AssistantMessageSenderSystem, true
 	case proto.MessageOriginAssistantEvent:
-		return assistantwire.AssistantMessageOriginAssistantEvent, true
+		return assistantwire.AssistantMessageOriginAssistantEvent, assistantwire.AssistantMessageSenderSystem, true
 	case proto.MessageOriginA2ARelay:
-		return assistantwire.AssistantMessageOriginA2ARelay, true
+		return assistantwire.AssistantMessageOriginA2ARelay, assistantwire.AssistantMessageSenderAgent, true
 	case proto.MessageOriginSystemSnapshot:
-		return assistantwire.AssistantMessageOriginSystemSnapshot, true
+		return assistantwire.AssistantMessageOriginSystemSnapshot, assistantwire.AssistantMessageSenderSystem, true
 	case proto.MessageOriginCron:
-		return assistantwire.AssistantMessageOriginCron, true
+		return assistantwire.AssistantMessageOriginCron, assistantwire.AssistantMessageSenderSystem, true
 	case proto.MessageOriginChannelBot:
-		return assistantwire.AssistantMessageOriginChannelBot, true
+		return assistantwire.AssistantMessageOriginChannelBot, assistantwire.AssistantMessageSenderBot, true
 	default:
-		return "", false
+		return "", "", false
 	}
 }
 
@@ -140,24 +118,6 @@ func isAutomatedOrigin(origin assistantwire.AssistantMessageOrigin) bool {
 		return true
 	default:
 		return false
-	}
-}
-
-func senderKindForOrigin(origin assistantwire.AssistantMessageOrigin) assistantwire.AssistantMessageSenderKind {
-	switch origin {
-	case assistantwire.AssistantMessageOriginHumanDirect, assistantwire.AssistantMessageOriginChannelHuman:
-		return assistantwire.AssistantMessageSenderHuman
-	case assistantwire.AssistantMessageOriginChannelBot:
-		return assistantwire.AssistantMessageSenderBot
-	case assistantwire.AssistantMessageOriginA2ARelay:
-		return assistantwire.AssistantMessageSenderAgent
-	case assistantwire.AssistantMessageOriginAssistantEvent,
-		assistantwire.AssistantMessageOriginAlert,
-		assistantwire.AssistantMessageOriginSystemSnapshot,
-		assistantwire.AssistantMessageOriginCron:
-		return assistantwire.AssistantMessageSenderSystem
-	default:
-		return ""
 	}
 }
 
