@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import { XiaoYiReplyWindow } from '../entry/src/main/ets/core/XiaoYiDelivery.ts';
+import { messageCustody } from '../entry/src/main/ets/core/TransportPolicy.ts';
 import { utf8Bytes } from '../entry/src/main/ets/core/TranscriptCache.ts';
 import { fixture } from './xiaoyi-runtime-fixture.mjs';
 
@@ -25,59 +28,6 @@ function pick(rand, values) {
   return values[Math.floor(rand() * values.length)];
 }
 
-/**
- * Clean independent reference oracle for the XiaoYiReplyWindow contract.
- * Models the mathematical specification over immutable state snapshots so any
- * failed transition leaves state untouched by construction.
- */
-function createOracle({ operation, prompt, baseline, history, legacy }) {
-  return {
-    operation,
-    prompt: prompt.trim(),
-    baseline,
-    history,
-    legacy,
-    cursor: baseline,
-    reconciling: false,
-    reconcileCursor: -1,
-    echoSeq: -1,
-    matchedLegacy: false,
-    closeSeq: -1,
-    replies: new Map()
-  };
-}
-
-function cloneOracle(s) {
-  const replies = new Map();
-  for (const [k, v] of s.replies) replies.set(k, v.slice());
-  return { ...s, replies };
-}
-
-function oracleAnswer(s) {
-  if (s.echoSeq < 0) return '';
-  const seqs = [...s.replies.keys()]
-    .filter(seq => seq > s.echoSeq && (s.closeSeq < 0 || seq < s.closeSeq))
-    .sort((a, b) => a - b);
-  const parts = [];
-  for (const seq of seqs) {
-    for (const seg of s.replies.get(seq)) parts.push(seg);
-  }
-  return parts.join('\n\n');
-}
-
-function observeOracle(s) {
-  return {
-    cursor: s.cursor,
-    closed: s.closeSeq >= 0,
-    acceptsQuestion: s.echoSeq >= 0 && s.closeSeq < 0,
-    answer: oracleAnswer(s),
-    pollCursor: s.reconciling ? s.reconcileCursor : s.cursor,
-    isReconciling: s.reconciling,
-    matchedSeq: s.echoSeq,
-    hasTailAfterEcho: s.echoSeq > 0 && s.cursor > s.echoSeq
-  };
-}
-
 function observeWindow(win) {
   return {
     cursor: win.cursor,
@@ -91,163 +41,74 @@ function observeWindow(win) {
   };
 }
 
-function dedupeGroupById(entries) {
-  const out = [];
-  const slot = new Map();
-  for (const e of entries) {
-    const id = e.id || '';
-    if (id && slot.has(id)) {
-      out[slot.get(id)] = e;
-    } else {
-      if (id) slot.set(id, out.length);
-      out.push(e);
+/**
+ * Independent ground-truth specification computed directly from the simulated
+ * authoritative server transcript — NOT a step-by-step mirror of `advance()`.
+ *
+ * Given the server's transcript map `seq -> Entry[]`, the submission metadata
+ * (`baseline`, `operation`, `prompt`, `legacy`), the committed coverage upper bound
+ * `upToSeq`, and any monotonic `priorCloseSeq`, this function scans the transcript
+ * from scratch to derive the exact authoritative turn boundaries and answer text.
+ */
+function deriveAuthoritativeTurn(transcript, { baseline, operation, prompt, legacy, upToSeq, priorCloseSeq }) {
+  const cleanPrompt = prompt.trim();
+  const seqs = [...transcript.keys()]
+    .filter(seq => seq > baseline && seq <= upToSeq)
+    .sort((a, b) => a - b);
+
+  let echoSeq = -1;
+  let closeSeq = priorCloseSeq;
+  const segments = [];
+
+  for (const seq of seqs) {
+    const entries = transcript.get(seq) || [];
+    const users = entries.filter(e => e.role === 'user' && !e.withdrawn);
+    const isOwn = e => operation !== '' && e.clientMsgId === operation;
+
+    if (echoSeq < 0) {
+      const matched = users.some(e => isOwn(e) || (legacy && !e.clientMsgId && (e.text || '').trim() === cleanPrompt));
+      if (matched) echoSeq = seq;
+      continue;
+    }
+
+    if (users.length > 0) {
+      if (users.some(e => !isOwn(e))) {
+        closeSeq = closeSeq < 0 ? seq : Math.min(closeSeq, seq);
+      }
+      continue;
+    }
+
+    if (closeSeq >= 0 && seq >= closeSeq) continue;
+
+    for (const entry of entries) {
+      if (entry.role !== 'assistant' || entry.kind !== 'text' || entry.withdrawn) continue;
+      const clean = (entry.text || '').trim();
+      if (clean) segments.push(clean);
     }
   }
-  return out;
-}
 
-function oracleBeginReconcile(state) {
-  if (state.echoSeq <= 0) return { ok: false, state };
   return {
-    ok: true,
-    state: {
-      ...cloneOracle(state),
-      reconciling: true,
-      reconcileCursor: Math.max(state.baseline, state.echoSeq - 1)
-    }
+    matchedSeq: echoSeq,
+    closed: echoSeq > 0 && closeSeq >= 0,
+    acceptsQuestion: echoSeq > 0 && closeSeq < 0,
+    answer: echoSeq > 0 ? segments.join('\n\n') : '',
+    closeSeq
   };
 }
 
-function oracleCancelReconcile(state) {
-  return { ...cloneOracle(state), reconciling: false, reconcileCursor: -1 };
-}
-
-function oracleAdvance(state, items, from, to, history, more) {
-  if (history && state.history && history !== state.history) return { ok: false, state };
-  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < -1 || to < -1) return { ok: false, state };
-  if (from >= 0 && to >= 0 && to < from) return { ok: false, state };
-
-  const expected = state.reconciling ? state.reconcileCursor : state.cursor;
-  if (from > expected) return { ok: false, state };
-  if (!state.reconciling && to >= 0 && to < state.cursor) return { ok: false, state };
-  if (state.reconciling && !more && to >= 0 && to < state.cursor) return { ok: false, state };
-
-  let prev = 0;
-  let maxSeq = 0;
-  for (const item of items) {
-    if (!Number.isSafeInteger(item.seq) || item.seq <= 0 || (to >= 0 && item.seq > to)) return { ok: false, state };
-    if (item.seq < prev) return { ok: false, state };
-    prev = item.seq;
-    if (item.seq > maxSeq) maxSeq = item.seq;
+class ModelDivergenceError extends Error {
+  constructor(message, witness) {
+    super(message);
+    this.name = 'ModelDivergenceError';
+    this.witness = witness;
   }
-
-  const target = to < 0 ? Math.max(expected, maxSeq) : to;
-  if (more && target <= expected) return { ok: false, state };
-
-  const next = cloneOracle(state);
-  if (history) next.history = history;
-  if (to >= 0 || from >= 0 || history !== '' || more) next.legacy = false;
-
-  // Group items by seq in order.
-  const groups = new Map();
-  for (const item of items) {
-    if (!groups.has(item.seq)) groups.set(item.seq, []);
-    groups.get(item.seq).push(item);
-  }
-
-  for (const [seq, rawGroup] of groups) {
-    if (seq <= next.baseline) continue;
-    const group = dedupeGroupById(rawGroup);
-    const users = group.filter(it => it.role === 'user');
-    const isOwn = it => next.operation !== '' && it.clientMsgId === next.operation;
-
-    if (users.some(it => isOwn(it) && it.withdrawn)) return { ok: false, state };
-
-    const activeUsers = users.filter(it => !it.withdrawn);
-    const hasOwnActive = activeUsers.some(isOwn);
-    const hasNonOwnActive = activeUsers.some(it => !isOwn(it));
-    const hasLegacyMatch = activeUsers.some(it => !it.clientMsgId && (it.text || '').trim() === next.prompt);
-
-    if (next.echoSeq < 0) {
-      if (activeUsers.length > 0 && (hasOwnActive || (next.legacy && hasLegacyMatch))) {
-        next.echoSeq = seq;
-        next.matchedLegacy = !hasOwnActive;
-        next.replies.clear();
-      }
-      continue;
-    }
-
-    if (seq < next.echoSeq) continue;
-
-    if (seq === next.echoSeq) {
-      const anyWithdrawnUser = users.some(it => it.withdrawn);
-      if (users.length === 0 || anyWithdrawnUser || activeUsers.length === 0) return { ok: false, state };
-      const stillOwn = hasOwnActive || (next.matchedLegacy && hasLegacyMatch);
-      if (!stillOwn) return { ok: false, state };
-      continue;
-    }
-
-    // seq > next.echoSeq
-    if (users.length > 0) {
-      next.replies.delete(seq);
-      if (hasNonOwnActive) {
-        next.closeSeq = next.closeSeq < 0 ? seq : Math.min(next.closeSeq, seq);
-        for (const k of [...next.replies.keys()]) {
-          if (k >= next.closeSeq) next.replies.delete(k);
-        }
-      }
-      continue;
-    }
-
-    if (next.closeSeq >= 0 && seq >= next.closeSeq) continue;
-
-    const assistantText = group.filter(it => it.role === 'assistant' && it.kind === 'text' && !it.withdrawn);
-    if (assistantText.some(it => it.truncated)) return { ok: false, state };
-    const cleanSegments = assistantText.map(it => (it.text || '').trim()).filter(Boolean);
-    if (cleanSegments.length > 0) next.replies.set(seq, cleanSegments);
-    else next.replies.delete(seq);
-  }
-
-  if (from >= 0 && to >= 0) {
-    if (next.echoSeq > from && next.echoSeq <= to && !groups.has(next.echoSeq)) {
-      return { ok: false, state };
-    }
-    for (const seq of [...next.replies.keys()]) {
-      if (seq > from && seq <= to && !groups.has(seq)) next.replies.delete(seq);
-    }
-  }
-
-  // Enforce global segment count and UTF-8 byte bounds.
-  const ordered = [...next.replies.keys()].sort((a, b) => a - b);
-  let count = 0;
-  let bytes = 0;
-  for (const seq of ordered) {
-    for (const part of next.replies.get(seq)) {
-      if (count >= MAX_ANSWER_SEGMENTS || part.length > MAX_ANSWER_BYTES) return { ok: false, state };
-      bytes += utf8Bytes(part) + (count > 0 ? 2 : 0);
-      if (bytes > MAX_ANSWER_BYTES) return { ok: false, state };
-      count++;
-    }
-  }
-
-  if (next.reconciling) {
-    if (more) {
-      next.reconcileCursor = target;
-      next.cursor = Math.max(next.cursor, target);
-    } else {
-      next.cursor = Math.max(next.cursor, target);
-      next.reconciling = false;
-      next.reconcileCursor = -1;
-    }
-  } else {
-    next.cursor = Math.max(next.cursor, target);
-  }
-  return { ok: true, state: next };
 }
 
 /**
- * Execute one deterministic seeded trace against a candidate window factory and
- * compare every step against the independent reference oracle.
+ * Execute one deterministic seeded trace against a candidate window factory,
+ * asserting agreement with the independent ground-truth server transcript oracle
+ * on every valid sync, staged isolation during multi-page reconcile, and strict
+ * atomicity on every injected fault.
  */
 function runSeededTrace(seed, createWindow, stats) {
   const rand = mulberry32(seed * 2654435761 + 0x9e3779b9);
@@ -259,15 +120,16 @@ function runSeededTrace(seed, createWindow, stats) {
   const cfg = { operation, prompt, baseline, history: initHistory, legacy: isLegacyTrace };
 
   const win = createWindow(cfg);
-  let oracle = createOracle(cfg);
-  assert.deepEqual(observeWindow(win), observeOracle(oracle), `seed=${seed} initial state mismatch`);
-
-  // Simulated authoritative server transcript keyed by seq.
-  const transcript = new Map();
+  const transcript = new Map(); // Ground-truth server transcript: seq -> Entry[]
   let serverTop = baseline;
   let version = 0;
-  let activeHistory = initHistory || (isLegacyTrace ? '' : `hist-${seed}`);
+  const activeHistory = initHistory || (isLegacyTrace ? '' : `hist-${seed}`);
+  let committedHistory = initHistory;
+  let committedCloseSeq = -1;
   let lastAcceptedPage = null;
+
+  // When a multi-page reconcile is active, committed state must remain frozen until more=false.
+  let reconcileCtx = null;
 
   const nextToken = prefix => `${prefix}-s${seed}-v${++version}`;
 
@@ -280,39 +142,58 @@ function runSeededTrace(seed, createWindow, stats) {
     return items;
   };
 
-  const applyAdvance = (items, from, to, history, more, label) => {
-    const beforeWin = observeWindow(win);
-    const beforeOracle = observeOracle(oracle);
-    const gotOk = win.advance(items, from, to, history, more);
-    const expected = oracleAdvance(oracle, items, from, to, history, more);
-    assert.equal(gotOk, expected.ok, `seed=${seed} label=${label}: advance() return mismatch`);
-    oracle = expected.state;
-    const afterWin = observeWindow(win);
-    const afterOracle = observeOracle(oracle);
-    if (!gotOk) {
-      stats.rejectionAtomicityChecks++;
-      assert.deepEqual(afterWin, beforeWin, `seed=${seed} label=${label}: failed advance() mutated window state`);
-      assert.deepEqual(afterOracle, beforeOracle, `seed=${seed} label=${label}: failed oracle mutated state`);
-    } else {
-      lastAcceptedPage = { items: items.map(e => ({ ...e })), from, to, history, more };
+  const assertMatchesGroundTruth = (label, isSameSeqRewrite = false) => {
+    const expected = deriveAuthoritativeTurn(transcript, {
+      baseline,
+      operation,
+      prompt,
+      legacy: isLegacyTrace,
+      upToSeq: win.cursor,
+      priorCloseSeq: committedCloseSeq
+    });
+    committedCloseSeq = expected.closeSeq;
+    const obs = observeWindow(win);
+    if (obs.answer !== expected.answer) {
+      throw new ModelDivergenceError(
+        `seed=${seed} label=${label}: answer diverged (got ${JSON.stringify(obs.answer)}, expected ${JSON.stringify(expected.answer)})`,
+        { kind: 'answer_divergence', seed, label, isSameSeqRewrite, observed: obs, expected }
+      );
     }
-    assert.deepEqual(afterWin, afterOracle, `seed=${seed} label=${label}: state diverged from oracle`);
-    return gotOk;
+    if (obs.matchedSeq !== expected.matchedSeq || obs.closed !== expected.closed || obs.acceptsQuestion !== expected.acceptsQuestion) {
+      throw new ModelDivergenceError(
+        `seed=${seed} label=${label}: turn boundary diverged (got ${JSON.stringify(obs)}, expected ${JSON.stringify(expected)})`,
+        { kind: 'boundary_divergence', seed, label, isSameSeqRewrite, observed: obs, expected }
+      );
+    }
   };
 
-  const applyBeginReconcile = label => {
-    const gotOk = win.beginReconcile();
-    const expected = oracleBeginReconcile(oracle);
-    assert.equal(gotOk, expected.ok, `seed=${seed} label=${label}: beginReconcile() mismatch`);
-    oracle = expected.state;
-    assert.deepEqual(observeWindow(win), observeOracle(oracle), `seed=${seed} label=${label}: post-beginReconcile mismatch`);
-    return gotOk;
+  const expectAccepted = (items, from, to, history, more, label, isSameSeqRewrite = false) => {
+    const gotOk = win.advance(items, from, to, history, more);
+    if (!gotOk) {
+      throw new ModelDivergenceError(
+        `seed=${seed} label=${label}: expected advance() to accept valid page`,
+        { kind: 'unexpected_reject', seed, label, isSameSeqRewrite, observed: observeWindow(win) }
+      );
+    }
+    if (!reconcileCtx) {
+      if (history) committedHistory = history;
+      lastAcceptedPage = { items: items.map(e => ({ ...e })), from, to, history, more };
+      assertMatchesGroundTruth(label, isSameSeqRewrite);
+    }
   };
 
-  const applyCancelReconcile = label => {
-    win.cancelReconcile();
-    oracle = oracleCancelReconcile(oracle);
-    assert.deepEqual(observeWindow(win), observeOracle(oracle), `seed=${seed} label=${label}: post-cancelReconcile mismatch`);
+  const expectRejectedAtomically = (items, from, to, history, more, label) => {
+    const before = observeWindow(win);
+    const gotOk = win.advance(items, from, to, history, more);
+    if (gotOk) {
+      throw new ModelDivergenceError(
+        `seed=${seed} label=${label}: expected advance() to reject invalid page`,
+        { kind: 'unexpected_accept', seed, label, isSameSeqRewrite: false, observed: observeWindow(win), before }
+      );
+    }
+    const after = observeWindow(win);
+    assert.deepEqual(after, before, `seed=${seed} label=${label}: rejected advance() mutated window state`);
+    stats.rejectionAtomicityChecks++;
   };
 
   const appendNewLine = entries => {
@@ -331,61 +212,100 @@ function runSeededTrace(seed, createWindow, stats) {
     return serverTop;
   };
 
+  assertMatchesGroundTruth('init');
+
   const steps = randInt(rand, 28, 42);
   for (let step = 0; step < steps; step++) {
-    // If mid-reconcile, finish or abort reconciliation.
-    if (oracle.reconciling) {
+    // Active staged reconciliation pass: verify staged isolation, faults, cancel, or completion.
+    if (reconcileCtx !== null) {
       const r = rand();
-      if (r < 0.15) {
-        applyCancelReconcile(`step${step}:cancel_reconcile`);
+      if (r < 0.16) {
+        // Cancel mid-reconcile: committed snapshot must remain 100% untouched.
+        win.cancelReconcile();
+        assert.equal(win.isReconciling(), false);
+        assert.deepEqual(observeWindow(win), reconcileCtx.preSnapshot, `seed=${seed} step=${step}: cancelReconcile mutated committed state`);
+        // Restore transcript snapshot if we staged silent mutations only for that cancelled reconcile!
+        transcript.clear();
+        for (const [k, v] of reconcileCtx.savedTranscript) transcript.set(k, v.map(e => ({ ...e })));
+        reconcileCtx = null;
+        stats.reconcileCancelledCleanly++;
         continue;
       }
-      if (r < 0.3 && oracle.reconcileCursor < oracle.cursor) {
-        // Early-stop fault: more=false with to < cursor must be rejected.
-        const shortTo = Math.max(oracle.reconcileCursor, oracle.cursor - 1);
-        const items = emitServerSlice(oracle.reconcileCursor, shortTo);
-        const ok = applyAdvance(items, isLegacyTrace ? -1 : oracle.reconcileCursor, isLegacyTrace ? -1 : shortTo,
-          isLegacyTrace ? '' : activeHistory, false, `step${step}:reconcile_early_stop`);
-        if (!isLegacyTrace && !ok) stats.reconcileEarlyStopRejected++;
+      if (!isLegacyTrace && r < 0.28) {
+        // Incomplete modern reconcile with missing to_seq (-1) must fail closed atomically.
+        expectRejectedAtomically([], -1, -1, '', false, `step${step}:reconcile_missing_to`);
+        stats.incompleteReconcileRejected++;
         continue;
       }
-      // Continue reconciliation (either intermediate page with more=true or final page with more=false).
-      const canSplit = !isLegacyTrace && oracle.reconcileCursor + 1 < serverTop && rand() < 0.55;
-      const pageTo = canSplit ? randInt(rand, oracle.reconcileCursor + 1, serverTop - 1) : serverTop;
+      if (isLegacyTrace && r < 0.28) {
+        // Incomplete legacy reconcile returning empty [] must fail closed atomically.
+        expectRejectedAtomically([], -1, -1, '', false, `step${step}:legacy_empty_reconcile`);
+        stats.incompleteReconcileRejected++;
+        continue;
+      }
+      if (!isLegacyTrace && r < 0.4 && win.pollCursor() < win.cursor) {
+        // Early-stop fault: more=false with to < cursor must fail closed atomically.
+        const shortTo = Math.max(win.pollCursor(), win.cursor - 1);
+        const items = emitServerSlice(win.pollCursor(), shortTo);
+        expectRejectedAtomically(items, win.pollCursor(), shortTo, activeHistory, false, `step${step}:reconcile_early_stop`);
+        stats.reconcileEarlyStopRejected++;
+        continue;
+      }
+
+      const canSplit = !isLegacyTrace && win.pollCursor() + 1 < serverTop && rand() < 0.55;
+      const pageTo = canSplit ? randInt(rand, win.pollCursor() + 1, serverTop - 1) : serverTop;
       const more = canSplit;
-      const items = emitServerSlice(oracle.reconcileCursor, pageTo);
-      const ok = applyAdvance(items, isLegacyTrace ? -1 : oracle.reconcileCursor, isLegacyTrace ? -1 : pageTo,
-        isLegacyTrace ? '' : activeHistory, more, `step${step}:reconcile_page`);
-      if (ok) {
-        if (more) stats.reconcileMultiPage++;
-        else stats.reconcileSinglePage++;
+      const items = emitServerSlice(win.pollCursor(), pageTo);
+      const from = isLegacyTrace ? -1 : win.pollCursor();
+      const to = isLegacyTrace ? -1 : pageTo;
+      const hist = isLegacyTrace ? '' : activeHistory;
+
+      expectAccepted(items, from, to, hist, more, `step${step}:reconcile_page`, !more && reconcileCtx.effects.rewritten);
+      if (more) {
+        reconcileCtx.sawSplit = true;
+        // Staged isolation: committed observations must remain frozen until more=false commits!
+        assert.equal(win.isReconciling(), true);
+        assert.equal(win.pollCursor(), pageTo);
+        assert.equal(win.cursor, reconcileCtx.preSnapshot.cursor, `seed=${seed} step=${step}: intermediate reconcile mutated cursor`);
+        assert.equal(win.answer(), reconcileCtx.preSnapshot.answer, `seed=${seed} step=${step}: intermediate reconcile mutated answer`);
+        assert.equal(win.closed, reconcileCtx.preSnapshot.closed, `seed=${seed} step=${step}: intermediate reconcile mutated closed`);
+      } else {
+        // Final reconcile page committed atomically — NOW verify against ground truth and count completed effects!
+        assert.equal(win.isReconciling(), false);
+        const finishedCtx = reconcileCtx;
+        reconcileCtx = null;
+        if (hist) committedHistory = hist;
+        assertMatchesGroundTruth(`step${step}:reconcile_complete`, finishedCtx.effects.rewritten);
+        if (finishedCtx.sawSplit) stats.reconcileCompletedMultiPage++;
+        else stats.reconcileCompletedSinglePage++;
+        if (finishedCtx.effects.pruned) stats.authoritativeSpanPrune++;
+        if (finishedCtx.effects.rewritten) stats.sameSeqPartialToFinal++;
+        if (finishedCtx.effects.earlierSeq) stats.earlierSeqInTurnRewrite++;
       }
       continue;
     }
 
     const roll = rand();
 
-    // 1. Before echo is matched: emit delayed prior answers, other users, or our owner echo.
-    if (oracle.echoSeq < 0 && roll < 0.55) {
+    // 1. Before echo is matched: delayed prior answers, other users, own-echo withdrawn fault, or our owner echo.
+    if (win.matchedSeq() < 0 && roll < 0.55) {
       const sub = rand();
       if (sub < 0.25) {
-        // Delayed answer from a previous turn (possibly truncated!) before owner echo.
         const trunc = rand() < 0.3;
         appendNewLine([{ role: 'assistant', kind: 'text', text: nextToken('prior-ans'), truncated: trunc }]);
         if (trunc) stats.truncatedOutsideTurnIgnored++;
       } else if (sub < 0.4) {
-        // Another user's input or withdrawn user input.
         appendNewLine([{ role: 'user', kind: 'text', text: 'Other question', clientMsgId: 'other-op', withdrawn: rand() < 0.4 }]);
       } else if (sub < 0.5) {
-        // Own echo withdrawn -> must fail closed atomically when delivered!
         const badSeq = serverTop + 1;
-        const badItems = [{ id: `${badSeq}#0`, seq: badSeq, role: 'user', kind: 'text', text: prompt, clientMsgId: operation, withdrawn: true }];
-        const ok = applyAdvance(badItems, isLegacyTrace ? -1 : oracle.cursor, isLegacyTrace ? -1 : badSeq,
-          isLegacyTrace ? '' : activeHistory, false, `step${step}:own_echo_withdrawn`);
-        if (!ok) stats.ownEchoWithdrawnRejected++;
+        expectRejectedAtomically(
+          [{ id: `${badSeq}#0`, seq: badSeq, role: 'user', kind: 'text', text: prompt, clientMsgId: operation, withdrawn: true }],
+          isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : badSeq, isLegacyTrace ? '' : activeHistory, false,
+          `step${step}:own_echo_withdrawn`
+        );
+        stats.ownEchoWithdrawnRejected++;
         continue;
       } else {
-        // Emit our owner echo!
         appendNewLine([{
           role: 'user',
           kind: 'text',
@@ -393,241 +313,260 @@ function runSeededTrace(seed, createWindow, stats) {
           clientMsgId: isLegacyTrace ? '' : operation
         }]);
         if (rand() < 0.7) {
-          // Often followed immediately by partial or empty assistant line.
           appendNewLine([{ role: 'assistant', kind: 'text', text: rand() < 0.35 ? '' : nextToken('partial') }]);
         }
       }
-      const items = emitServerSlice(oracle.cursor, serverTop);
-      const ok = applyAdvance(items, isLegacyTrace ? -1 : oracle.cursor, isLegacyTrace ? -1 : serverTop,
+      const items = emitServerSlice(win.cursor, serverTop);
+      const beforeMatch = win.matchedSeq();
+      expectAccepted(items, isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : serverTop,
         isLegacyTrace ? '' : activeHistory, false, `step${step}:pre_or_echo_page`);
-      if (ok && oracle.echoSeq > 0) {
-        if (oracle.matchedLegacy) stats.matchedLegacy++;
+      if (beforeMatch < 0 && win.matchedSeq() > 0) {
+        if (isLegacyTrace) stats.matchedLegacy++;
         else stats.matchedModern++;
       }
       continue;
     }
 
-    // 2. Same-seq rewrites (partial->final, multi-step streaming, empty->nonempty, withdrawn, multi-block, same-ID dedup, pre-echo, post-close).
-    if (oracle.echoSeq > 0 && roll < 0.42) {
-      const inTurnSeqs = [...transcript.keys()].filter(s => s > oracle.echoSeq && (oracle.closeSeq < 0 || s < oracle.closeSeq));
-      const preEchoSeqs = [...transcript.keys()].filter(s => s > baseline && s < oracle.echoSeq);
-      const postCloseSeqs = oracle.closeSeq > 0 ? [...transcript.keys()].filter(s => s >= oracle.closeSeq) : [];
+    // 2. Same-seq rewrites (streaming, empty->nonempty, withdrawn, multi-block, out-of-span sibling renewal, same-ID dedup, pre-echo, post-close).
+    if (win.matchedSeq() > 0 && roll < 0.44) {
+      const echoSeq = win.matchedSeq();
+      const inTurnSeqs = [...transcript.keys()].filter(s => s > echoSeq && (committedCloseSeq < 0 || s < committedCloseSeq));
+      const preEchoSeqs = [...transcript.keys()].filter(s => s > baseline && s < echoSeq);
+      const postCloseSeqs = committedCloseSeq > 0 ? [...transcript.keys()].filter(s => s > committedCloseSeq) : [];
 
       const sub = rand();
-      if (sub < 0.12 && preEchoSeqs.length > 0) {
-        // Pre-echo delayed answer renewed in place -> must stay isolated.
+      if (sub < 0.11 && preEchoSeqs.length > 0) {
         const s = pick(rand, preEchoSeqs);
         const renewed = [{ id: `${s}#0`, seq: s, role: 'assistant', kind: 'text', text: nextToken('prior-renewed') }];
         transcript.set(s, renewed);
-        const beforeAns = oracle.echoSeq > 0 ? oracleAnswer(oracle) : '';
-        const ok = applyAdvance(renewed, isLegacyTrace ? -1 : oracle.cursor, isLegacyTrace ? -1 : oracle.cursor,
+        const beforeAns = win.answer();
+        expectAccepted(renewed, isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : win.cursor,
           isLegacyTrace ? '' : activeHistory, false, `step${step}:pre_echo_rewrite`);
-        if (ok) {
-          assert.equal(win.answer(), beforeAns);
-          stats.preEchoRewriteIgnored++;
-        }
+        assert.equal(win.answer(), beforeAns);
+        stats.preEchoRewriteIgnored++;
         continue;
       }
-      if (sub < 0.24 && postCloseSeqs.length > 0) {
-        // Post-close answer renewed in place (possibly truncated!) -> must stay isolated.
+      if (sub < 0.22 && postCloseSeqs.length > 0) {
         const s = pick(rand, postCloseSeqs);
-        if (s > oracle.closeSeq) {
-          const trunc = rand() < 0.35;
-          const renewed = [{ id: `${s}#0`, seq: s, role: 'assistant', kind: 'text', text: nextToken('post-renewed'), truncated: trunc }];
-          transcript.set(s, renewed);
-          const beforeAns = oracleAnswer(oracle);
-          const ok = applyAdvance(renewed, isLegacyTrace ? -1 : oracle.cursor, isLegacyTrace ? -1 : oracle.cursor,
-            isLegacyTrace ? '' : activeHistory, false, `step${step}:post_close_rewrite`);
-          if (ok) {
-            assert.equal(win.answer(), beforeAns);
-            stats.postCloseRewriteIgnored++;
-            if (trunc) stats.truncatedOutsideTurnIgnored++;
-          }
-          continue;
-        }
+        const trunc = rand() < 0.35;
+        const renewed = [{ id: `${s}#0`, seq: s, role: 'assistant', kind: 'text', text: nextToken('post-renewed'), truncated: trunc }];
+        transcript.set(s, renewed);
+        const beforeAns = win.answer();
+        expectAccepted(renewed, isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : win.cursor,
+          isLegacyTrace ? '' : activeHistory, false, `step${step}:post_close_rewrite`);
+        assert.equal(win.answer(), beforeAns);
+        stats.postCloseRewriteIgnored++;
+        if (trunc) stats.truncatedOutsideTurnIgnored++;
+        continue;
       }
       if (inTurnSeqs.length > 0) {
         const s = pick(rand, inTurnSeqs);
-        const priorText = (transcript.get(s) || []).filter(e => e.role === 'assistant' && e.kind === 'text' && !e.withdrawn)
-          .map(e => (e.text || '').trim()).filter(Boolean).join('\n\n');
+        const currentBlocks = transcript.get(s) || [];
+        const hasTwoTextSiblings = currentBlocks.filter(e => e.role === 'assistant' && e.kind === 'text' && !e.withdrawn && e.id).length >= 2;
         const mode = rand();
-        let updatedEntries;
+
+        if (hasTwoTextSiblings && mode < 0.3) {
+          // Out-of-span single-block sibling renewal or withdrawal: unchanged sibling MUST survive!
+          const textBlocks = currentBlocks.filter(e => e.role === 'assistant' && e.kind === 'text' && !e.withdrawn);
+          const target = pick(rand, textBlocks);
+          const withdrawOne = rand() < 0.4;
+          const updatedBlock = withdrawOne
+            ? { ...target, text: '', withdrawn: true }
+            : { ...target, text: nextToken('sibling-upd'), withdrawn: false };
+          transcript.set(s, currentBlocks.map(b => (b.id === target.id ? updatedBlock : b)));
+          expectAccepted([updatedBlock], isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : win.cursor,
+            isLegacyTrace ? '' : activeHistory, false, `step${step}:out_of_span_sibling_preserve`, true);
+          stats.outOfSpanSiblingPreserved++;
+          continue;
+        }
+
         if (mode < 0.28) {
-          // Multi-step streaming same-seq rewrite (3 consecutive updates on same seq).
-          let ok = true;
-          for (let k = 1; k <= 3 && ok; k++) {
-            updatedEntries = [{ id: `${s}#0`, seq: s, role: 'assistant', kind: 'text', text: nextToken(`stream-${k}`) }];
-            transcript.set(s, updatedEntries);
-            ok = applyAdvance(updatedEntries, isLegacyTrace ? -1 : oracle.cursor, isLegacyTrace ? -1 : oracle.cursor,
-              isLegacyTrace ? '' : activeHistory, false, `step${step}:multi_stream_${k}`);
+          // Multi-step streaming same-seq rewrite on seq s (updating the exact block ID in place).
+          const blockId = `${s}#0`;
+          for (let k = 1; k <= 3; k++) {
+            const updated = [{ id: blockId, seq: s, role: 'assistant', kind: 'text', text: nextToken(`stream-${k}`) }];
+            transcript.set(s, updated);
+            // Send in-span if multi-block previously existed so full line matches, else out-of-span renewal.
+            const outOfSpanOnlyOne = currentBlocks.length <= 1 || currentBlocks.every(b => b.id === blockId);
+            if (outOfSpanOnlyOne) {
+              expectAccepted(updated, isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : win.cursor,
+                isLegacyTrace ? '' : activeHistory, false, `step${step}:same_seq_stream_${k}`, true);
+            } else {
+              // Full-line withdrawal of extra siblings + update of block 0 on out-of-span page.
+              const withdraws = currentBlocks.filter(b => b.id !== blockId).map(b => ({ ...b, text: '', withdrawn: true }));
+              expectAccepted([...updated, ...withdraws], isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : win.cursor,
+                isLegacyTrace ? '' : activeHistory, false, `step${step}:same_seq_stream_${k}`, true);
+            }
           }
-          if (ok) {
-            stats.multiStepStreamingRewrite++;
-            stats.sameSeqPartialToFinal++;
-            if (s < oracle.cursor) stats.earlierSeqInTurnRewrite++;
-          }
+          stats.multiStepStreamingRewrite++;
+          stats.sameSeqPartialToFinal++;
+          if (s < win.cursor) stats.earlierSeqInTurnRewrite++;
           continue;
         } else if (mode < 0.44) {
-          // Empty-to-nonempty (or nonempty-to-empty then nonempty).
-          if (priorText !== '') {
-            const emptyEntries = [{ id: `${s}#0`, seq: s, role: 'assistant', kind: 'text', text: '   ' }];
-            transcript.set(s, emptyEntries);
-            applyAdvance(emptyEntries, isLegacyTrace ? -1 : oracle.cursor, isLegacyTrace ? -1 : oracle.cursor,
-              isLegacyTrace ? '' : activeHistory, false, `step${step}:nonempty_to_empty`);
-          }
-          updatedEntries = [{ id: `${s}#0`, seq: s, role: 'assistant', kind: 'text', text: nextToken('filled') }];
-          transcript.set(s, updatedEntries);
-          if (applyAdvance(updatedEntries, isLegacyTrace ? -1 : oracle.cursor, isLegacyTrace ? -1 : oracle.cursor,
-            isLegacyTrace ? '' : activeHistory, false, `step${step}:empty_to_nonempty`)) {
-            stats.emptyToNonemptyRewrite++;
-          }
+          // Empty-to-nonempty rewrite on a single-block seq.
+          const blockId = `${s}#0`;
+          const withdraws = currentBlocks.filter(b => b.id !== blockId).map(b => ({ ...b, text: '', withdrawn: true }));
+          const emptyEntry = { id: blockId, seq: s, role: 'assistant', kind: 'text', text: '   ' };
+          transcript.set(s, [emptyEntry]);
+          expectAccepted([emptyEntry, ...withdraws], isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : win.cursor,
+            isLegacyTrace ? '' : activeHistory, false, `step${step}:same_seq_empty`, true);
+          const filledEntry = { id: blockId, seq: s, role: 'assistant', kind: 'text', text: nextToken('filled') };
+          transcript.set(s, [filledEntry]);
+          expectAccepted([filledEntry], isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : win.cursor,
+            isLegacyTrace ? '' : activeHistory, false, `step${step}:same_seq_empty_to_nonempty`, true);
+          stats.emptyToNonemptyRewrite++;
           continue;
-        } else if (mode < 0.6) {
-          // Assistant withdrawal in place (#41424).
-          updatedEntries = [{ id: `${s}#0`, seq: s, role: 'assistant', kind: 'text', text: '', withdrawn: true }];
-          transcript.set(s, updatedEntries);
-          if (applyAdvance(updatedEntries, isLegacyTrace ? -1 : oracle.cursor, isLegacyTrace ? -1 : oracle.cursor,
-            isLegacyTrace ? '' : activeHistory, false, `step${step}:assistant_withdrawn`)) {
-            stats.nonemptyToWithdrawn++;
-          }
+        } else if (mode < 0.58) {
+          // Withdraw every block on seq s in place (#41424).
+          const ids = currentBlocks.length > 0 ? currentBlocks.map(b => b.id) : [`${s}#0`];
+          const withdrawnEntries = ids.map(id => ({ id, seq: s, role: 'assistant', kind: 'text', text: '', withdrawn: true }));
+          transcript.set(s, withdrawnEntries);
+          expectAccepted(withdrawnEntries, isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : win.cursor,
+            isLegacyTrace ? '' : activeHistory, false, `step${step}:same_seq_withdrawn`, true);
+          stats.nonemptyToWithdrawn++;
           continue;
-        } else if (mode < 0.76) {
-          // Multi-block #part sibling rewrite.
-          updatedEntries = [
-            { id: `${s}#0`, seq: s, role: 'assistant', kind: 'thinking', text: 'internal' },
-            { id: `${s}#1`, seq: s, role: 'assistant', kind: 'text', text: nextToken('blkA') },
-            { id: `${s}#2`, seq: s, role: 'assistant', kind: 'text', text: nextToken('blkB') }
-          ];
-          transcript.set(s, updatedEntries);
-          if (applyAdvance(updatedEntries, isLegacyTrace ? -1 : oracle.cursor, isLegacyTrace ? -1 : oracle.cursor,
-            isLegacyTrace ? '' : activeHistory, false, `step${step}:multi_block`)) {
-            stats.multiBlockSameSeq++;
-          }
+        } else if (mode < 0.74) {
+          // Create a multi-block #part sibling line (fresh seq or full-group update) so sibling tests trigger often.
+          const newSeq = appendNewLine([
+            { role: 'assistant', kind: 'thinking', text: 'internal' },
+            { role: 'assistant', kind: 'text', text: nextToken('blkA') },
+            { role: 'assistant', kind: 'text', text: nextToken('blkB') }
+          ]);
+          const items = emitServerSlice(win.cursor, newSeq);
+          expectAccepted(items, isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : newSeq,
+            isLegacyTrace ? '' : activeHistory, false, `step${step}:multi_block_seq`);
+          stats.multiBlockSameSeq++;
           continue;
-        } else if (mode < 0.9) {
-          // Same-ID duplicate inside one seq group (last write wins).
+        } else if (mode < 0.88) {
+          // Same-ID duplicate inside one seq group (last write wins), preserving any other siblings.
+          const targetId = currentBlocks[0]?.id || `${s}#0`;
           const finalText = nextToken('dedup-final');
           const dupPayload = [
-            { id: `${s}#0`, seq: s, role: 'assistant', kind: 'text', text: 'stale-copy' },
-            { id: `${s}#0`, seq: s, role: 'assistant', kind: 'text', text: finalText }
+            { id: targetId, seq: s, role: 'assistant', kind: 'text', text: 'stale-copy' },
+            { id: targetId, seq: s, role: 'assistant', kind: 'text', text: finalText }
           ];
-          transcript.set(s, [{ id: `${s}#0`, seq: s, role: 'assistant', kind: 'text', text: finalText }]);
-          if (applyAdvance(dupPayload, isLegacyTrace ? -1 : oracle.cursor, isLegacyTrace ? -1 : oracle.cursor,
-            isLegacyTrace ? '' : activeHistory, false, `step${step}:same_id_dedup`)) {
-            stats.sameIdDedup++;
-          }
+          const nextBlocks = currentBlocks.some(b => b.id === targetId)
+            ? currentBlocks.map(b => (b.id === targetId ? { id: targetId, seq: s, role: 'assistant', kind: 'text', text: finalText } : b))
+            : [...currentBlocks, { id: targetId, seq: s, role: 'assistant', kind: 'text', text: finalText }];
+          transcript.set(s, nextBlocks);
+          expectAccepted(dupPayload, isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : win.cursor,
+            isLegacyTrace ? '' : activeHistory, false, `step${step}:same_seq_id_dedup`, true);
+          stats.sameIdDedup++;
           continue;
         } else {
           // Truncated in-turn rewrite -> must fail closed atomically without mutating server transcript!
-          const truncPayload = [{ id: `${s}#0`, seq: s, role: 'assistant', kind: 'text', text: 'cut…', truncated: true }];
-          const ok = applyAdvance(truncPayload, isLegacyTrace ? -1 : oracle.cursor, isLegacyTrace ? -1 : oracle.cursor,
-            isLegacyTrace ? '' : activeHistory, false, `step${step}:truncated_in_turn`);
-          if (!ok) stats.truncatedInTurnRejected++;
+          expectRejectedAtomically(
+            [{ id: `${s}#0`, seq: s, role: 'assistant', kind: 'text', text: 'cut…', truncated: true }],
+            isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : win.cursor,
+            isLegacyTrace ? '' : activeHistory, false, `step${step}:truncated_in_turn`
+          );
+          stats.truncatedInTurnRejected++;
           continue;
         }
       }
     }
 
-    // 3. Normal forward progression (new assistant text, non-text tail, withdrawn user, closing user, post-close items).
+    // 3. Normal forward progression.
     if (roll < 0.68) {
       const sub = rand();
-      if (sub < 0.45) {
+      if (sub < 0.42) {
         appendNewLine([{ role: 'assistant', kind: 'text', text: rand() < 0.2 ? '' : nextToken('ans') }]);
-      } else if (sub < 0.65) {
+      } else if (sub < 0.64) {
         appendNewLine([{ role: 'assistant', kind: pick(rand, ['thinking', 'tool_use', 'turn_duration']), text: 'meta' }]);
       } else if (sub < 0.78) {
-        // Withdrawn non-own user -> never closes turn!
         appendNewLine([{ role: 'user', kind: 'text', text: 'aborted prompt', clientMsgId: 'other-aborted', withdrawn: true }]);
       } else {
-        // Closing non-own user message (+ optional next-turn assistant answer).
         appendNewLine([{ role: 'user', kind: 'text', text: 'Follow-up on other device', clientMsgId: isLegacyTrace ? '' : 'other-device' }]);
         if (rand() < 0.6) {
           appendNewLine([{ role: 'assistant', kind: 'text', text: nextToken('next-turn-ans') }]);
         }
       }
-      const items = emitServerSlice(oracle.cursor, serverTop);
-      const ok = applyAdvance(items, isLegacyTrace ? -1 : oracle.cursor, isLegacyTrace ? -1 : serverTop,
+      const items = emitServerSlice(win.cursor, serverTop);
+      const wasClosed = win.closed;
+      expectAccepted(items, isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : serverTop,
         isLegacyTrace ? '' : activeHistory, false, `step${step}:forward_page`);
-      if (ok && oracle.closeSeq >= 0) stats.closed++;
+      if (!wasClosed && win.closed) stats.closed++;
       continue;
     }
 
-    // 4. Authoritative reconciliation cycle (with possible hidden rewrite or folded/vanished seq before reconcile!).
-    if (oracle.echoSeq > 0 && roll < 0.82) {
-      const inTurnSeqs = [...transcript.keys()].filter(s => s > oracle.echoSeq && (oracle.closeSeq < 0 || s < oracle.closeSeq));
+    // 4. Begin staged authoritative reconciliation (effects counted ONLY on completion!).
+    if (win.matchedSeq() > 0 && roll < 0.82) {
+      const echoSeq = win.matchedSeq();
+      const savedTranscript = new Map();
+      for (const [k, v] of transcript) savedTranscript.set(k, v.map(e => ({ ...e })));
+      const effects = { pruned: false, rewritten: false, earlierSeq: false };
+
+      const inTurnSeqs = [...transcript.keys()].filter(s => s > echoSeq && (committedCloseSeq < 0 || s < committedCloseSeq));
       if (inTurnSeqs.length > 0 && rand() < 0.65) {
         const s = pick(rand, inTurnSeqs);
         if (!isLegacyTrace && rand() < 0.35) {
-          // Simulate fold_work pruning seq s out of the authoritative (from, to] window.
           transcript.delete(s);
-          stats.authoritativeSpanPrune++;
+          effects.pruned = true;
         } else {
-          // Silent server-side rewrite before idle reconcile.
           transcript.set(s, [{ id: `${s}#0`, seq: s, role: 'assistant', kind: 'text', text: nextToken('reconciled') }]);
-          stats.sameSeqPartialToFinal++;
-          if (s < oracle.cursor) stats.earlierSeqInTurnRewrite++;
+          effects.rewritten = true;
+          if (s < win.cursor) effects.earlierSeq = true;
         }
       }
-      applyBeginReconcile(`step${step}:begin_reconcile`);
+      const preSnapshot = observeWindow(win);
+      assert.equal(win.beginReconcile(), true);
+      assert.equal(win.isReconciling(), true);
+      assert.equal(win.pollCursor(), Math.max(baseline, echoSeq - 1));
+      reconcileCtx = { preSnapshot, savedTranscript, effects, sawSplit: false };
       continue;
     }
 
-    // 5. Fault injection & duplicate / out-of-order deliveries!
+    // 5. Duplicate & fault injection (all faults must fail closed atomically!).
     const fault = rand();
     if (fault < 0.15 && lastAcceptedPage && !lastAcceptedPage.more) {
-      // Exact duplicate delivery of last accepted page -> idempotent!
       const p = lastAcceptedPage;
-      if (applyAdvance(p.items, p.from, p.to, p.history, p.more, `step${step}:duplicate_page`)) {
+      // Only replay if every seq in p still matches current ground truth (exact duplicate delivery!).
+      const sliceMatches = p.items.every(it => {
+        const live = transcript.get(it.seq);
+        return live && live.some(e => e.id === it.id && e.text === it.text && !!e.withdrawn === !!it.withdrawn);
+      });
+      if (sliceMatches) {
+        expectAccepted(p.items, p.from, p.to, p.history, p.more, `step${step}:duplicate_page`);
         stats.duplicatePageIdempotent++;
       }
     } else if (fault < 0.3) {
-      // Unsorted out-of-order items within one page -> must reject atomically.
-      const hi = Math.max(oracle.cursor + 2, 3);
+      const hi = Math.max(win.cursor + 2, 3);
       const lo = hi - 1;
-      const unsorted = [
+      expectRejectedAtomically([
         { id: `${hi}#0`, seq: hi, role: 'assistant', kind: 'text', text: 'later' },
         { id: `${lo}#0`, seq: lo, role: 'assistant', kind: 'text', text: 'earlier' }
-      ];
-      const ok = applyAdvance(unsorted, isLegacyTrace ? -1 : oracle.cursor, isLegacyTrace ? -1 : hi,
-        isLegacyTrace ? '' : activeHistory, false, `step${step}:unsorted_items`);
-      if (!ok) stats.unsortedPageRejected++;
-    } else if (fault < 0.45 && oracle.cursor > 0 && !isLegacyTrace) {
-      // Stale out-of-order page with to < cursor and more=false -> must reject atomically.
-      const staleTo = oracle.cursor - 1;
-      const staleFrom = Math.max(0, staleTo - 1);
-      const ok = applyAdvance([], staleFrom, staleTo, activeHistory, false, `step${step}:stale_to`);
-      if (!ok) stats.staleToRejected++;
+      ], isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : hi, isLegacyTrace ? '' : activeHistory, false, `step${step}:unsorted_items`);
+      stats.unsortedPageRejected++;
+    } else if (fault < 0.45 && win.cursor > 0 && !isLegacyTrace) {
+      const staleTo = win.cursor - 1;
+      expectRejectedAtomically([], Math.max(0, staleTo - 1), staleTo, activeHistory, false, `step${step}:stale_to`);
+      stats.staleToRejected++;
     } else if (fault < 0.6 && !isLegacyTrace) {
-      // Forward gap: from > cursor -> must reject atomically.
-      const gapFrom = oracle.cursor + 1;
+      const gapFrom = win.cursor + 1;
       const gapTo = gapFrom + 1;
-      const ok = applyAdvance(
+      expectRejectedAtomically(
         [{ id: `${gapTo}#0`, seq: gapTo, role: 'assistant', kind: 'text', text: 'after-gap' }],
         gapFrom, gapTo, activeHistory, false, `step${step}:forward_gap`
       );
-      if (!ok) stats.forwardGapRejected++;
-    } else if (fault < 0.74 && oracle.history !== '') {
-      // History generation reset -> must reject atomically.
-      const ok = applyAdvance(
-        [{ id: `${oracle.cursor + 1}#0`, seq: oracle.cursor + 1, role: 'assistant', kind: 'text', text: 'new-hist' }],
-        oracle.cursor, oracle.cursor + 1, `${oracle.history}-reset`, false, `step${step}:history_reset`
+      stats.forwardGapRejected++;
+    } else if (fault < 0.74 && committedHistory !== '') {
+      expectRejectedAtomically(
+        [{ id: `${win.cursor + 1}#0`, seq: win.cursor + 1, role: 'assistant', kind: 'text', text: 'new-hist' }],
+        win.cursor, win.cursor + 1, `${committedHistory}-reset`, false, `step${step}:history_reset`
       );
-      if (!ok) stats.historyResetRejected++;
+      stats.historyResetRejected++;
     } else if (fault < 0.86) {
-      // more_after=true without advancing cursor -> must reject atomically.
-      const ok = applyAdvance([], isLegacyTrace ? -1 : oracle.cursor, isLegacyTrace ? -1 : oracle.cursor,
+      expectRejectedAtomically([], isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : win.cursor,
         isLegacyTrace ? '' : activeHistory, true, `step${step}:no_progress_more`);
-      if (!ok) stats.noProgressMoreRejected++;
-    } else if (oracle.echoSeq > 0 && !isLegacyTrace) {
-      // Authoritative span covering echoSeq with echoSeq missing -> must fail closed atomically.
-      const from = Math.max(0, oracle.echoSeq - 1);
-      const to = Math.max(oracle.cursor, oracle.echoSeq);
-      const items = emitServerSlice(from, to).filter(it => it.seq !== oracle.echoSeq);
-      const ok = applyAdvance(items, from, to, activeHistory, false, `step${step}:vanished_echo`);
-      if (!ok) stats.vanishedEchoRejected++;
+      stats.noProgressMoreRejected++;
+    } else if (win.matchedSeq() > 0 && !isLegacyTrace) {
+      const from = Math.max(0, win.matchedSeq() - 1);
+      const to = Math.max(win.cursor, win.matchedSeq());
+      const items = emitServerSlice(from, to).filter(it => it.seq !== win.matchedSeq());
+      expectRejectedAtomically(items, from, to, activeHistory, false, `step${step}:vanished_echo`);
+      stats.vanishedEchoRejected++;
     } else {
-      // Empty no-op poll at current cursor.
-      applyAdvance([], isLegacyTrace ? -1 : oracle.cursor, isLegacyTrace ? -1 : oracle.cursor,
+      expectAccepted([], isLegacyTrace ? -1 : win.cursor, isLegacyTrace ? -1 : win.cursor,
         isLegacyTrace ? '' : activeHistory, false, `step${step}:empty_poll`);
     }
   }
@@ -643,6 +582,7 @@ function emptyStats() {
     emptyToNonemptyRewrite: 0,
     nonemptyToWithdrawn: 0,
     multiBlockSameSeq: 0,
+    outOfSpanSiblingPreserved: 0,
     sameIdDedup: 0,
     earlierSeqInTurnRewrite: 0,
     preEchoRewriteIgnored: 0,
@@ -658,14 +598,33 @@ function emptyStats() {
     ownEchoWithdrawnRejected: 0,
     truncatedInTurnRejected: 0,
     truncatedOutsideTurnIgnored: 0,
-    reconcileSinglePage: 0,
-    reconcileMultiPage: 0,
+    reconcileCompletedSinglePage: 0,
+    reconcileCompletedMultiPage: 0,
+    reconcileCancelledCleanly: 0,
     reconcileEarlyStopRejected: 0,
+    incompleteReconcileRejected: 0,
     rejectionAtomicityChecks: 0
   };
 }
 
-test('model checker: 600 seeded traces match independent reference oracle with non-vacuous coverage', () => {
+/**
+ * Compile the REAL production `XiaoYiDelivery.ts` source with ONLY a single-line
+ * mutation (`if (seq <= this.cursor) { i = j; continue; }`) injected before group
+ * processing so anti-vacuity isolates the exact PR #45708 P1 #1 defect.
+ */
+function loadSingleLineSeqSkipMutant() {
+  const source = readFileSync(new URL('../entry/src/main/ets/core/XiaoYiDelivery.ts', import.meta.url), 'utf8');
+  const anchor = '      if (seq > this.baseline) {';
+  assert.ok(source.includes(anchor), 'mutant injection anchor missing in XiaoYiDelivery.ts');
+  const mutatedTs = source
+    .replace(anchor, '      if (seq <= this.cursor) { i = j; continue; }\n' + anchor)
+    .replace(/^import [^;]+;\n/gm, '')
+    .replace(/^export /gm, '');
+  const js = stripTypeScriptTypes(mutatedTs, { mode: 'transform' });
+  return new Function('messageCustody', 'utf8Bytes', `${js}\nreturn XiaoYiReplyWindow;`)(messageCustody, utf8Bytes);
+}
+
+test('model checker: 600 seeded traces match independent ground-truth transcript oracle with non-vacuous coverage', () => {
   const stats = emptyStats();
   const factory = ({ operation, prompt, baseline, history, legacy }) =>
     new XiaoYiReplyWindow(operation, prompt, baseline, history, legacy);
@@ -675,98 +634,102 @@ test('model checker: 600 seeded traces match independent reference oracle with n
   }
 
   for (const [metric, count] of Object.entries(stats)) {
-    assert.ok(count >= 10, `expected non-vacuous coverage for ${metric}, got ${count}`);
+    assert.ok(count >= 10, `expected non-vacuous completed coverage for ${metric}, got ${count}`);
   }
 });
 
-test('anti-vacuity: seeded model checker kills the pre-fix item.seq <= cursor skip mutant', () => {
-  /**
-   * Minimal reproduction of the PR #45708 P1 #1 defect (`XiaoYiDelivery.ts:87`):
-   * skipping `item.seq <= this.cursor` drops same-sequence partial -> final rewrites.
-   */
-  class PreFixSeqSkipMutant {
-    constructor(operation, prompt, baseline, history, legacy) {
-      this.operation = operation;
-      this.prompt = prompt.trim();
-      this.baseline = baseline;
-      this.cursor = baseline;
-      this.history = history;
-      this.legacy = legacy;
-      this.closed = false;
-      this.matched = false;
-      this.echoSeq = -1;
-      this.segments = [];
-      this.bytes = 0;
-      this.reconciling = false;
-      this.reconcileCursorPos = -1;
-    }
-    beginReconcile() {
-      if (!this.matched || this.echoSeq <= 0) return false;
-      this.reconciling = true;
-      this.reconcileCursorPos = Math.max(this.baseline, this.echoSeq - 1);
-      return true;
-    }
-    cancelReconcile() { this.reconciling = false; this.reconcileCursorPos = -1; }
-    isReconciling() { return this.reconciling; }
-    pollCursor() { return this.reconciling ? this.reconcileCursorPos : this.cursor; }
-    matchedSeq() { return this.echoSeq; }
-    hasTailAfterEcho() { return this.matched && this.echoSeq > 0 && this.cursor > this.echoSeq; }
-    acceptsQuestion() { return !this.closed && this.matched; }
-    answer() { return this.matched ? this.segments.join('\n\n') : ''; }
-    advance(items, from, to, history, more) {
-      if (history && this.history && history !== this.history) return false;
-      if (history) this.history = history;
-      if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from > this.cursor ||
-        (to >= 0 && to < this.cursor)) return false;
-      if (to >= 0 || from >= 0 || history || more) this.legacy = false;
-      let last = this.cursor;
-      for (const item of items) {
-        if (!Number.isSafeInteger(item.seq) || item.seq <= 0 || (to >= 0 && item.seq > to)) return false;
-        if (item.seq <= this.cursor) continue; // <-- THE PRE-FIX DEFECT
-        if (item.seq < last) return false;
-        last = item.seq;
-        if (this.closed) continue;
-        if (item.role === 'user') {
-          const own = item.clientMsgId === this.operation;
-          if (own && item.withdrawn) return false;
-          if (item.withdrawn) continue;
-          if (this.matched) {
-            if (!own) this.closed = true;
-            continue;
-          }
-          this.segments = [];
-          this.bytes = 0;
-          this.matched = own || (!item.clientMsgId && this.legacy && item.text.trim() === this.prompt);
-          if (this.matched) this.echoSeq = item.seq;
-          continue;
-        }
-        if (item.role !== 'assistant' || item.kind !== 'text' || item.withdrawn) continue;
-        if (!this.matched) continue;
-        const clean = (item.text || '').trim();
-        if (item.truncated || !clean) { if (item.truncated) return false; continue; }
-        this.segments.push(clean);
-      }
-      const next = to < 0 ? last : to;
-      if (more && next <= this.cursor) return false;
-      this.cursor = next;
-      if (!more) { this.reconciling = false; this.reconcileCursorPos = -1; }
-      return true;
-    }
-  }
-
-  let killedSeed = -1;
-  let failureMessage = '';
+test('anti-vacuity: single-line seq <= cursor skip mutant is killed specifically by a same-sequence rewrite answer divergence', () => {
+  const SeqSkipMutant = loadSingleLineSeqSkipMutant();
+  let witness = null;
   for (let seed = 1; seed <= 25; seed++) {
     try {
-      runSeededTrace(seed, cfg => new PreFixSeqSkipMutant(cfg.operation, cfg.prompt, cfg.baseline, cfg.history, cfg.legacy), emptyStats());
+      runSeededTrace(seed, cfg => new SeqSkipMutant(cfg.operation, cfg.prompt, cfg.baseline, cfg.history, cfg.legacy), emptyStats());
     } catch (err) {
-      killedSeed = seed;
-      failureMessage = String(err.message || err);
-      break;
+      if (err instanceof ModelDivergenceError) {
+        witness = err.witness;
+        break;
+      }
+      throw err;
     }
   }
-  assert.ok(killedSeed > 0, 'model checker must kill the item.seq <= cursor skip mutant');
-  assert.match(failureMessage, /mismatch|diverged/i);
+  assert.ok(witness !== null, 'model checker must kill the isolated seq <= cursor skip mutant');
+  assert.equal(witness.kind, 'answer_divergence', `expected answer_divergence witness, got ${JSON.stringify(witness)}`);
+  assert.equal(witness.isSameSeqRewrite, true, `expected same-sequence rewrite witness, got ${JSON.stringify(witness)}`);
+  assert.notEqual(witness.observed.answer, witness.expected.answer);
+});
+
+test('minimized: incomplete reconciliation (missing to_seq, missing echo, or truncated legacy tail) fails closed', () => {
+  // 1. Modern window: missing to_seq (-1) on reconcile MUST be rejected, never certifying stale draft.
+  const modern = new XiaoYiReplyWindow('op-m', 'Q', 10, 'h1', false);
+  assert.equal(modern.advance([
+    { id: '11#0', seq: 11, role: 'user', kind: 'text', text: 'Q', clientMsgId: 'op-m' },
+    { id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: 'Stale draft' }
+  ], 10, 12, 'h1', false), true);
+  assert.equal(modern.beginReconcile(), true);
+  const beforeModern = observeWindow(modern);
+  assert.equal(modern.advance([], -1, -1, '', false), false, 'modern reconcile without to_seq must fail closed');
+  assert.deepEqual(observeWindow(modern), beforeModern);
+  assert.equal(modern.advance([], -1, 12, 'h1', false), false, 'modern reconcile omitting echo must fail closed');
+  assert.deepEqual(observeWindow(modern), beforeModern);
+  modern.cancelReconcile();
+  assert.equal(modern.isReconciling(), false);
+  assert.equal(modern.answer(), 'Stale draft');
+
+  // 2. Legacy window: empty [] or truncated [echo] missing tail seq must fail closed.
+  const legacy = new XiaoYiReplyWindow('op-l', 'Hello', 1, '', true);
+  assert.equal(legacy.advance([
+    { seq: 2, role: 'user', kind: 'text', text: 'Hello' },
+    { seq: 3, role: 'assistant', kind: 'text', text: 'Stale legacy draft' }
+  ], -1, -1, '', false), true);
+  assert.equal(legacy.beginReconcile(), true);
+  const beforeLegacy = observeWindow(legacy);
+  assert.equal(legacy.advance([], -1, -1, '', false), false, 'empty legacy reconcile must fail closed');
+  assert.deepEqual(observeWindow(legacy), beforeLegacy);
+  assert.equal(legacy.advance([{ seq: 2, role: 'user', kind: 'text', text: 'Hello' }], -1, -1, '', false), false,
+    'truncated legacy reconcile stopping short of cursor=3 must fail closed');
+  assert.deepEqual(observeWindow(legacy), beforeLegacy);
+  // Complete legacy reconcile with authoritative seq 3 succeeds.
+  assert.equal(legacy.advance([
+    { seq: 2, role: 'user', kind: 'text', text: 'Hello' },
+    { seq: 3, role: 'assistant', kind: 'text', text: 'Authoritative legacy' }
+  ], -1, -1, '', false), true);
+  assert.equal(legacy.isReconciling(), false);
+  assert.equal(legacy.answer(), 'Authoritative legacy');
+});
+
+test('minimized: out-of-span ID renewal/withdrawal preserves unchanged sibling blocks while in-span replaces full seq', () => {
+  const win = new XiaoYiReplyWindow('op-sib', 'Q', 10, 'h1', false);
+  assert.equal(win.advance([
+    { id: '11#0', seq: 11, role: 'user', kind: 'text', text: 'Q', clientMsgId: 'op-sib' },
+    { id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: 'A' },
+    { id: '12#1', seq: 12, role: 'assistant', kind: 'text', text: 'B' },
+    { id: '13#0', seq: 13, role: 'assistant', kind: 'thinking', text: 'thought' }
+  ], 10, 13, 'h1', false), true);
+  assert.equal(win.answer(), 'A\n\nB');
+
+  // Catch-up page covering (13, 13] renews ONLY 12#1 -> 12#0 ('A') MUST be preserved!
+  assert.equal(win.advance([
+    { id: '12#1', seq: 12, role: 'assistant', kind: 'text', text: 'B2' }
+  ], 13, 13, 'h1', false), true);
+  assert.equal(win.answer(), 'A\n\nB2');
+
+  // Catch-up page covering (13, 13] withdraws ONLY 12#1 -> 12#0 ('A') STILL preserved!
+  assert.equal(win.advance([
+    { id: '12#1', seq: 12, role: 'assistant', kind: 'text', text: '', withdrawn: true }
+  ], 13, 13, 'h1', false), true);
+  assert.equal(win.answer(), 'A');
+
+  // Restore second sibling, then perform authoritative in-span (10, 13] replacement returning only 12#0 -> replaces full seq.
+  assert.equal(win.advance([
+    { id: '12#1', seq: 12, role: 'assistant', kind: 'text', text: 'B3' }
+  ], 13, 13, 'h1', false), true);
+  assert.equal(win.answer(), 'A\n\nB3');
+
+  assert.equal(win.advance([
+    { id: '11#0', seq: 11, role: 'user', kind: 'text', text: 'Q', clientMsgId: 'op-sib' },
+    { id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: 'A-final' }
+  ], 10, 13, 'h1', false), true);
+  assert.equal(win.answer(), 'A-final');
 });
 
 test('minimized: multi-step streaming same-seq rewrite (600 updates) never overflows segment or byte budgets', () => {
@@ -786,9 +749,8 @@ test('minimized: multi-step streaming same-seq rewrite (600 updates) never overf
   assert.equal(win.cursor, 12);
 });
 
-test('minimized: empty-to-nonempty, multi-block #part, same-ID dedup, and withdrawal in place', () => {
+test('minimized: empty-to-nonempty, same-ID dedup, and sibling-preserving withdrawal in place', () => {
   const win = new XiaoYiReplyWindow('op-1', 'Q', 5, 'h1', false);
-  // Start with empty assistant line at seq 7.
   assert.equal(win.advance([
     { id: '6#0', seq: 6, role: 'user', kind: 'text', text: 'Q', clientMsgId: 'op-1' },
     { id: '7#0', seq: 7, role: 'assistant', kind: 'text', text: '   ' }
@@ -804,14 +766,20 @@ test('minimized: empty-to-nonempty, multi-block #part, same-ID dedup, and withdr
   ], 7, 7, 'h1', false), true);
   assert.equal(win.answer(), 'Part A\n\nPart B');
 
-  // Same-seq withdrawal clears seq 7 completely.
+  // Out-of-span withdrawal of ONLY 7#0 preserves sibling 7#1 ('Part B').
   assert.equal(win.advance([
     { id: '7#0', seq: 7, role: 'assistant', kind: 'text', text: '', withdrawn: true }
+  ], 7, 7, 'h1', false), true);
+  assert.equal(win.answer(), 'Part B');
+
+  // Withdrawing the remaining sibling 7#1 clears seq 7 completely.
+  assert.equal(win.advance([
+    { id: '7#1', seq: 7, role: 'assistant', kind: 'text', text: '', withdrawn: true }
   ], 7, 7, 'h1', false), true);
   assert.equal(win.answer(), '');
 });
 
-test('minimized: multi-page reconciliation allows intermediate to < cursor and rejects early-stop to < cursor', () => {
+test('minimized: staged multi-page reconciliation isolates committed state, supports clean cancel, and evaluates final budget', () => {
   const win = new XiaoYiReplyWindow('op-mp', 'Q', 10, 'h1', false);
   assert.equal(win.advance([
     { id: '11#0', seq: 11, role: 'user', kind: 'text', text: 'Q', clientMsgId: 'op-mp' },
@@ -819,33 +787,91 @@ test('minimized: multi-page reconciliation allows intermediate to < cursor and r
     { id: '13#0', seq: 13, role: 'assistant', kind: 'text', text: 'Folded draft' },
     { id: '15#0', seq: 15, role: 'assistant', kind: 'text', text: 'Partial 2' }
   ], 10, 15, 'h1', false), true);
+  const committedBefore = observeWindow(win);
 
   assert.equal(win.beginReconcile(), true);
   assert.equal(win.pollCursor(), 10);
 
-  // Page 1 covers (10, 14] with more=true (to=14 < cursor=15 is valid mid-reconcile);
-  // seq 12 is finalized and seq 13 disappeared (folded away).
+  // Page 1 covers (10, 14] with more=true: committed state MUST stay untouched until more=false!
   assert.equal(win.advance([
     { id: '11#0', seq: 11, role: 'user', kind: 'text', text: 'Q', clientMsgId: 'op-mp' },
     { id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: 'Final 1' }
   ], 10, 14, 'h1', true), true);
   assert.equal(win.isReconciling(), true);
   assert.equal(win.pollCursor(), 14);
-  assert.equal(win.cursor, 15);
-  assert.equal(win.answer(), 'Final 1\n\nPartial 2');
+  assert.equal(win.cursor, committedBefore.cursor);
+  assert.equal(win.answer(), committedBefore.answer, 'intermediate reconcile page must not mutate committed answer');
 
-  // Early-stop fault: more=false with to=14 < cursor=15 must fail closed atomically.
+  // Cancel after Page 1 drops staged state leaving committed state 100% untouched.
+  win.cancelReconcile();
+  assert.deepEqual(observeWindow(win), committedBefore);
+
+  // Re-run full 2-page reconcile: early-stop fails closed, final page commits atomically.
+  assert.equal(win.beginReconcile(), true);
+  assert.equal(win.advance([
+    { id: '11#0', seq: 11, role: 'user', kind: 'text', text: 'Q', clientMsgId: 'op-mp' },
+    { id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: 'Final 1' }
+  ], 10, 14, 'h1', true), true);
   assert.equal(win.advance([], 14, 14, 'h1', false), false);
   assert.equal(win.isReconciling(), true);
-  assert.equal(win.pollCursor(), 14);
-
-  // Final reconcile page catches back up to cursor=15 and finalizes seq 15.
+  assert.equal(win.answer(), committedBefore.answer);
   assert.equal(win.advance([
     { id: '15#0', seq: 15, role: 'assistant', kind: 'text', text: 'Final 2' }
   ], 14, 15, 'h1', false), true);
   assert.equal(win.isReconciling(), false);
   assert.equal(win.pollCursor(), 15);
   assert.equal(win.answer(), 'Final 1\n\nFinal 2');
+
+  // Cross-page byte budget test: old seq 12 (70 KiB) + old seq 15 (50 KiB) = 120 KiB.
+  // Reconcile shifts weight to seq 12 (95 KiB) + seq 15 (25 KiB) = 120 KiB (old+new mixture would be 145 KiB > 128 KiB!).
+  const budgeted = new XiaoYiReplyWindow('op-b', 'Q', 10, 'h1', false);
+  const kb = n => 'a'.repeat(n * 1024);
+  assert.equal(budgeted.advance([
+    { id: '11#0', seq: 11, role: 'user', kind: 'text', text: 'Q', clientMsgId: 'op-b' },
+    { id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: kb(70) },
+    { id: '15#0', seq: 15, role: 'assistant', kind: 'text', text: kb(50) }
+  ], 10, 15, 'h1', false), true);
+  assert.equal(budgeted.beginReconcile(), true);
+  assert.equal(budgeted.advance([
+    { id: '11#0', seq: 11, role: 'user', kind: 'text', text: 'Q', clientMsgId: 'op-b' },
+    { id: '12#0', seq: 12, role: 'assistant', kind: 'text', text: kb(95) }
+  ], 10, 14, 'h1', true), true, 'staged Page 1 must not mix old 50 KiB seq 15 with new 95 KiB seq 12');
+  assert.equal(budgeted.advance([
+    { id: '15#0', seq: 15, role: 'assistant', kind: 'text', text: kb(25) }
+  ], 14, 15, 'h1', false), true, 'final staged 120 KiB must commit cleanly');
+  assert.equal(budgeted.answer(), `${kb(95)}\n\n${kb(25)}`);
+});
+
+test('minimized: MAX_ANSWER_SEGMENTS = 512 boundary allows 512 and in-place rewrite, rejects 513 atomically', () => {
+  const win = new XiaoYiReplyWindow('op-seg', 'Q', 0, 'h1', false);
+  const items = [{ id: '1#0', seq: 1, role: 'user', kind: 'text', text: 'Q', clientMsgId: 'op-seg' }];
+  for (let s = 2; s <= 513; s++) {
+    items.push({ id: `${s}#0`, seq: s, role: 'assistant', kind: 'text', text: `S${s}` });
+  }
+  assert.equal(win.advance(items, 0, 513, 'h1', false), true);
+  assert.equal(win.answer().split('\n\n').length, MAX_ANSWER_SEGMENTS);
+  const atCap = observeWindow(win);
+
+  // Rewriting an existing segment in place at 512 segments stays at 512 -> accepted!
+  assert.equal(win.advance([
+    { id: '513#0', seq: 513, role: 'assistant', kind: 'text', text: 'S513-final' }
+  ], 513, 513, 'h1', false), true);
+  assert.equal(win.answer().split('\n\n').length, MAX_ANSWER_SEGMENTS);
+  assert.ok(win.answer().endsWith('\n\nS513-final'));
+  const afterRewrite = observeWindow(win);
+
+  // Adding a 513th segment on a new seq -> rejected atomically!
+  assert.equal(win.advance([
+    { id: '514#0', seq: 514, role: 'assistant', kind: 'text', text: 'S514-overflow' }
+  ], 513, 514, 'h1', false), false);
+  assert.deepEqual(observeWindow(win), afterRewrite);
+
+  // Adding a 2nd sibling block on seq 513 (513 total segments) -> rejected atomically!
+  assert.equal(win.advance([
+    { id: '513#1', seq: 513, role: 'assistant', kind: 'text', text: 'extra-sibling' }
+  ], 513, 513, 'h1', false), false);
+  assert.deepEqual(observeWindow(win), afterRewrite);
+  assert.equal(atCap.cursor, 513);
 });
 
 test('minimized: legacy re-delivery of own echo at echoSeq never falsely closes the window', () => {
@@ -870,7 +896,6 @@ test('minimized: legacy re-delivery of own echo at echoSeq never falsely closes 
   assert.equal(win.acceptsQuestion(), true);
   assert.equal(win.answer(), 'Final legacy');
 
-  // A subsequent identical prompt at seq > echoSeq still closes the turn.
   assert.equal(win.advance([
     { seq: 5, role: 'user', kind: 'text', text: 'Hello' },
     { seq: 6, role: 'assistant', kind: 'text', text: 'Second turn' }
@@ -887,27 +912,23 @@ test('minimized: rejection atomicity on truncated item, byte overflow, and vanis
   ], 0, 2, 'h1', false), true);
   const snap = observeWindow(win);
 
-  // Valid item 2 + truncated item 3 in same page -> whole page rejected atomically.
   assert.equal(win.advance([
     { id: '2#0', seq: 2, role: 'assistant', kind: 'text', text: 'Should not commit' },
     { id: '3#0', seq: 3, role: 'assistant', kind: 'text', text: 'Cut…', truncated: true }
   ], 2, 3, 'h1', false), false);
   assert.deepEqual(observeWindow(win), snap);
 
-  // Byte budget overflow (> 128 KiB) -> rejected atomically.
   assert.equal(win.advance([
     { id: '2#0', seq: 2, role: 'assistant', kind: 'text', text: 'x'.repeat(MAX_ANSWER_BYTES + 1) }
   ], 2, 2, 'h1', false), false);
   assert.deepEqual(observeWindow(win), snap);
 
-  // Own echo overwritten at seq 1 -> rejected atomically.
   assert.equal(win.advance([
     { id: '1#0', seq: 1, role: 'user', kind: 'text', text: 'Someone else', clientMsgId: 'other' },
     { id: '2#0', seq: 2, role: 'assistant', kind: 'text', text: 'Hijacked' }
   ], 0, 2, 'h1', false), false);
   assert.deepEqual(observeWindow(win), snap);
 
-  // Own echo missing inside authoritative (0, 2] -> rejected atomically.
   assert.equal(win.advance([
     { id: '2#0', seq: 2, role: 'assistant', kind: 'text', text: 'Orphaned' }
   ], 0, 2, 'h1', false), false);
@@ -928,7 +949,7 @@ test('seeded HeadlessHubService idle-settlement reconciliation converges to auth
     let nextSeq = baseline;
     let opId = '';
     let workingStepsLeft = randInt(rand, 1, 3);
-    let replySeqs = [];
+    const replySeqs = [];
     let settled = false;
     let authoritativeExpected = '';
 
@@ -942,7 +963,6 @@ test('seeded HeadlessHubService idle-settlement reconciliation converges to auth
     f.respond = (path, method) => {
       if (method === 'POST' && path.endsWith('/messages')) {
         opId = f.calls.at(-1).opId;
-        // Optional delayed prior-turn answer before our owner echo.
         if (rand() < 0.5) {
           pushLine({ role: 'assistant', kind: 'text', text: `Delayed prior ${seed}` });
         }
@@ -969,13 +989,11 @@ test('seeded HeadlessHubService idle-settlement reconciliation converges to auth
       if (path === '/api/v1/sessions') {
         if (workingStepsLeft > 0) {
           workingStepsLeft--;
-          // Mutate partial lines in place while working.
           for (let k = 0; k < replySeqs.length; k++) {
             replySeqs[k].text = `Stream-${seed}-${k}-r${workingStepsLeft}`;
           }
           if (workingStepsLeft === 0 && !settled) {
             settled = true;
-            // Final authoritative in-place rewrite right as turn settles to idle!
             const finalParts = [];
             for (let k = 0; k < replySeqs.length; k++) {
               replySeqs[k].text = `Final-${seed}-${k}`;

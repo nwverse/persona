@@ -510,22 +510,37 @@ test('B46 AskPersona reconciles empty-to-nonempty same-seq rewrite on idle settl
   assert.equal(result.answer, 'Populated final answer');
 });
 
+function reconstructArtifactText(artifacts, name = 'persona_answer') {
+  let text = '';
+  for (const art of artifacts) {
+    if (art.name !== name) continue;
+    const chunk = (art.parts || []).map(p => p.text || '').join('');
+    text = art.append ? text + chunk : chunk;
+  }
+  return text;
+}
+
 test('B46 AskPersona clears retracted partial reply on same-seq withdrawal and fails closed on truncated final text', async t => {
   for (const mode of ['withdrawn', 'truncated']) {
     let now = Date.now();
     t.mock.method(Date, 'now', () => now);
     let polls = 0;
-    const f = dialogue((after, op) => {
-      polls++;
-      if (polls === 1) {
-        return { from_seq: after, to_seq: 12, history: 'h1', items: [owner(11, op, 'Question'), reply(12, 'Partial text')] };
-      }
-      now += 200;
-      const tail = mode === 'withdrawn'
-        ? { ...reply(12, ''), withdrawn: true }
-        : { ...reply(12, 'Truncated final…'), full_size: 48000 };
-      return { from_seq: after, to_seq: 12, history: 'h1', items: [owner(11, op, 'Question'), tail] };
-    }, () => 'idle');
+    const makeFixture = () => {
+      polls = 0;
+      return dialogue((after, op) => {
+        polls++;
+        if (polls === 1) {
+          return { from_seq: after, to_seq: 12, history: 'h1', items: [owner(11, op, 'Question'), reply(12, 'Partial text')] };
+        }
+        now += 200;
+        const tail = mode === 'withdrawn'
+          ? { ...reply(12, ''), withdrawn: true }
+          : { ...reply(12, 'Truncated final…'), full_size: 48000 };
+        return { from_seq: after, to_seq: 12, history: 'h1', items: [owner(11, op, 'Question'), tail] };
+      }, () => 'idle');
+    };
+
+    const f = makeFixture();
     const progress = [];
     const result = await f.hub.askPersona('Question', {
       timeoutMs: 100, onProgress: (text, done) => progress.push({ text, done })
@@ -533,7 +548,109 @@ test('B46 AskPersona clears retracted partial reply on same-seq withdrawal and f
     assertSinglePost(f);
     assert.equal(result.pending, true, mode);
     assert.equal(result.answer, '', mode);
-    assert.ok(!progress.some(p => p.done), mode);
+    assert.deepEqual(progress, [
+      { text: 'Partial text', done: false },
+      { text: '', done: false }
+    ], `${mode}: must explicitly retract previously emitted partial progress`);
+
+    // End-to-end A2A verification: retracted text must be overwritten, never left ahead of pending notice.
+    now = Date.now();
+    const fA2A = makeFixture();
+    const { state, artifacts } = await execute(fA2A, 'Question');
+    assertSinglePost(fA2A);
+    assert.equal(state, State.FAILED, `${mode}: retracted/invalidated answer is unreadable`);
+    const finalText = reconstructArtifactText(artifacts, 'persona_answer');
+    assert.ok(!finalText.includes('Partial text'), `${mode}: stale partial text leaked into artifact: ${finalText}`);
+    assert.match(finalText, /not final/i, `${mode}: expected pending notice in artifact`);
+  }
+});
+
+test('B46 AskPersona withholds follow-up prompts and retracts streamed text when pendingAsk reconcile fails or loses ownership', async () => {
+  for (const mode of ['closed', 'invalid', 'transient']) {
+    let polls = 0;
+    const makeFixture = () => {
+      polls = 0;
+      const f = dialogue((after, op) => {
+        polls++;
+        if (polls === 1) {
+          return { from_seq: after, to_seq: 12, history: 'h1', items: [owner(11, op, 'Question'), reply(12, 'Partial before prompt')] };
+        }
+        if (mode === 'transient') throw new HttpFailure(503);
+        if (mode === 'invalid') {
+          return { from_seq: after, to_seq: 12, history: 'h1', items: [owner(11, op, 'Question'), { ...reply(12, 'Cut…'), full_size: 48000 }] };
+        }
+        // Ownership lost: a subsequent user message closed our turn before the interaction.
+        return {
+          from_seq: after, to_seq: 14, history: 'h1',
+          items: [owner(11, op, 'Question'), reply(12, 'Final own text'), owner(13, 'other-device', 'Next'), reply(14, 'Next reply')]
+        };
+      }, () => 'working');
+      f.rows.interactions = [{
+        id: 'ix-1', kind: 'question', status: 'open', machine_id: 'm1', session_id: 'main',
+        summary: 'Confirm foreign turn?'
+      }];
+      return f;
+    };
+
+    const f = makeFixture();
+    const progress = [];
+    const result = await f.hub.askPersona('Question', {
+      onProgress: (text, done) => progress.push({ text, done })
+    });
+    assertSinglePost(f);
+    assert.equal(result.pending, true, mode);
+    assert.equal(result.askUserPrompt, '', `${mode}: must not expose follow-up prompt after failed/closed reconcile`);
+    assert.equal(result.answer, '', `${mode}: must clear stale partial answer`);
+    assert.deepEqual(progress, [
+      { text: 'Partial before prompt', done: false },
+      { text: '', done: false }
+    ], `${mode}: must retract streamed partial text`);
+
+    const fA2A = makeFixture();
+    const { state, artifacts } = await execute(fA2A, 'Question');
+    assertSinglePost(fA2A);
+    assert.equal(state, State.FAILED, mode);
+    assert.ok(!artifacts.some(a => a.name === 'persona_input_required'), `${mode}: must not emit ask_user artifact`);
+    const finalText = reconstructArtifactText(artifacts, 'persona_answer');
+    assert.ok(!finalText.includes('Partial before prompt'), `${mode}: retracted text leaked into A2A artifact`);
+  }
+});
+
+test('B46 AskPersona shares deadline and MAX_ASK_PAGES budget with reconcileReplyTail (zero post-timeout calls)', async t => {
+  // 1. Deadline exhausted before idle reconciliation -> zero reconcile /items call after deadline.
+  {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const seenAfter = [];
+    const f = dialogue((after, op) => {
+      seenAfter.push(after);
+      return { from_seq: after, to_seq: 12, history: 'h1', items: [owner(11, op, 'Question'), reply(12, 'Partial')] };
+    }, () => {
+      now += 200; // Deadline expires right as /sessions reports idle.
+      return 'idle';
+    });
+    const result = await f.hub.askPersona('Question', { timeoutMs: 100 });
+    assertSinglePost(f);
+    assert.deepEqual(seenAfter, [10], 'must not issue a reconcile read after deadline expires');
+    assert.equal(result.pending, true);
+    assert.equal(result.answer, 'Partial');
+  }
+
+  // 2. Total /items?after_seq= calls across polling + reconciliation never exceed MAX_ASK_PAGES (48).
+  {
+    let afterCalls = 0;
+    const f = dialogue((after, op) => {
+      afterCalls++;
+      // Return 47 working pages with no progress, then page 48 echoes + partial, then idle triggers reconcile with 0 budget left.
+      if (afterCalls < 48) {
+        return { from_seq: after, to_seq: 10, history: 'h1', items: [] };
+      }
+      return { from_seq: after, to_seq: 12, history: 'h1', items: [owner(11, op, 'Question'), reply(12, 'Partial at page 48')] };
+    }, () => 'idle');
+    const result = await f.hub.askPersona('Question');
+    assertSinglePost(f);
+    assert.equal(afterCalls, 48, 'polling + reconcile must share MAX_ASK_PAGES=48 cap');
+    assert.equal(result.pending, true);
   }
 });
 

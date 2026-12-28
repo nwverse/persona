@@ -269,6 +269,11 @@ export interface HeadlessVoiceCaptureResult {
 }
 
 type SshRouteMode = 'none' | 'fallback' | 'required';
+type ReconcileResult = 'ok' | 'transient' | 'invalid';
+
+interface AskPageBudget {
+  remaining: number;
+}
 
 interface ActiveProfileSnapshot {
   profile: HubProfile;
@@ -1198,61 +1203,74 @@ export class HeadlessHubService implements A2AReplayStore {
       const timeoutMs = Math.min(options?.timeoutMs ?? DEFAULT_ASK_TIMEOUT_MS, DEFAULT_ASK_TIMEOUT_MS);
       const deadline = Date.now() + timeoutMs;
       let latestText = '';
+      let emittedProgress = false;
       let askUserPrompt = '';
       let finished = false;
 
+      const syncProgress = async (nextText: string, emitNonEmpty: boolean): Promise<void> => {
+        if (nextText === latestText) return;
+        latestText = nextText;
+        if (latestText) {
+          if (emitNonEmpty) {
+            await this.requireUnlocked();
+            if (options?.onProgress && !conn.isCancelled?.()) {
+              emittedProgress = true;
+              options.onProgress(latestText, false);
+            }
+          }
+        } else if (emittedProgress) {
+          emittedProgress = false;
+          await this.requireUnlocked();
+          if (options?.onProgress && !conn.isCancelled?.()) {
+            options.onProgress('', false);
+          }
+        }
+      };
+
+      const budget: AskPageBudget = { remaining: MAX_ASK_PAGES };
       let more = false;
-      let pages = 0;
-      let broken = false;
-      let cancelled = false;
-      while (delivery === 'submitted' && Date.now() < deadline && pages < MAX_ASK_PAGES) {
-        pages++;
+      while (delivery === 'submitted' && Date.now() < deadline && budget.remaining > 0) {
         if (options?.isCancelled && options.isCancelled()) {
-          cancelled = true;
           await this.interruptSessionWithConn(conn, machineId, sessionId);
           break;
         }
         if (!more) await sleepMs(POLL_INTERVAL_MS);
         if (options?.isCancelled && options.isCancelled()) {
-          cancelled = true;
           await this.interruptSessionWithConn(conn, machineId, sessionId);
           break;
         }
+        if (Date.now() >= deadline || budget.remaining <= 0) break;
 
+        budget.remaining--;
         let pollRes: Record<string, Object>;
         try {
           pollRes = await this.requestJson(conn,
             itemsPathBase + '?after_seq=' + String(turn.pollCursor()) + '&limit=80&fold_work=1&lazy_images=1');
         } catch (error) {
           if (!(error instanceof HeadlessHubFailure) || !isTransientHubError(error as Error)) throw error as Error;
-          broken = true;
           break;
         }
         more = Wire.bool(pollRes, 'more_after');
         if (!usableTranscriptPage(pollRes) || !turn.advance(decodeTranscriptEntries(Wire.rows(pollRes, 'items')),
           Wire.number(pollRes, 'from_seq', -1), Wire.number(pollRes, 'to_seq', -1), Wire.text(pollRes, 'history'), more)) {
-          broken = true;
           break;
         }
         if (more) continue;
-        const answer = turn.answer();
-        if (answer !== latestText) {
-          latestText = answer;
-          if (latestText) {
-            await this.requireUnlocked();
-            if (options?.onProgress && !conn.isCancelled?.()) options.onProgress(latestText, false);
-          }
-        }
+        await syncProgress(turn.answer(), true);
 
         if (turn.closed) {
-          const status = await this.reconcileReplyTail(conn, itemsPathBase, turn, pages);
+          const status = await this.reconcileReplyTail(conn, itemsPathBase, turn, deadline, budget);
           if (status === 'ok') {
-            latestText = turn.answer();
-            finished = !!latestText;
+            const finalAnswer = turn.answer();
+            if (finalAnswer) {
+              latestText = finalAnswer;
+              finished = true;
+            } else {
+              await syncProgress('', false);
+            }
           } else if (status === 'invalid') {
-            latestText = '';
+            await syncProgress('', false);
           }
-          broken = status !== 'ok';
           break;
         }
         if (!turn.acceptsQuestion()) continue;
@@ -1266,13 +1284,16 @@ export class HeadlessHubService implements A2AReplayStore {
             (item.kind === 'question' || item.kind === 'permission' || item.kind === 'plan')
           );
           if (pendingAsk) {
-            if (turn.hasTailAfterEcho()) {
-              const status = await this.reconcileReplyTail(conn, itemsPathBase, turn, pages);
-              if (status === 'ok') {
-                latestText = turn.answer();
-              } else if (status === 'invalid') {
-                latestText = '';
-              }
+            const status = await this.reconcileReplyTail(conn, itemsPathBase, turn, deadline, budget);
+            if (status !== 'ok' || !turn.acceptsQuestion()) {
+              await syncProgress('', false);
+              break;
+            }
+            const finalAnswer = turn.answer();
+            if (finalAnswer) {
+              latestText = finalAnswer;
+            } else {
+              await syncProgress('', false);
             }
             askUserPrompt = pendingAsk.summary || pendingAsk.toolName || pendingAsk.kind;
             finished = true;
@@ -1280,7 +1301,6 @@ export class HeadlessHubService implements A2AReplayStore {
           }
         } catch (error) {
           if (!(error instanceof HeadlessHubFailure) || !isTransientHubError(error as Error)) throw error as Error;
-          broken = true;
           break;
         }
 
@@ -1289,50 +1309,28 @@ export class HeadlessHubService implements A2AReplayStore {
           const sessions = decodeSessions(Wire.rows(sessionsRes, 'sessions'));
           const current = sessions.find((s: XiaoYiSession): boolean => s.machineId === machineId && s.id === sessionId);
           if (!current) {
-            broken = true;
             break;
           }
           const busy = ['working', 'running'].includes(current.state) || ['working', 'running'].includes(current.status);
           if (!busy && ['idle', 'done', 'unread'].includes(current.state || current.status)) {
             // Re-read from immediately before our owner echo after idle settlement so any
             // same-sequence streaming rewrite or late withdrawal replaces partial text.
-            const status = await this.reconcileReplyTail(conn, itemsPathBase, turn, pages);
+            const status = await this.reconcileReplyTail(conn, itemsPathBase, turn, deadline, budget);
             if (status !== 'ok') {
-              if (status === 'invalid') latestText = '';
-              broken = true;
+              if (status === 'invalid') await syncProgress('', false);
               break;
             }
             const finalAnswer = turn.answer();
-            latestText = finalAnswer;
             if (finalAnswer) {
+              latestText = finalAnswer;
               finished = true;
               break;
             }
+            await syncProgress('', false);
           }
         } catch (error) {
           if (!(error instanceof HeadlessHubFailure) || !isTransientHubError(error as Error)) throw error as Error;
-          broken = true;
           break;
-        }
-      }
-
-      if (delivery === 'submitted' && !finished && !broken && !cancelled && !more &&
-        turn.hasTailAfterEcho() && !(options?.isCancelled && options.isCancelled())) {
-        const status = await this.reconcileReplyTail(conn, itemsPathBase, turn, pages);
-        if (status === 'ok') {
-          const updated = turn.answer();
-          if (updated !== latestText) {
-            latestText = updated;
-            if (latestText && !turn.closed) {
-              await this.requireUnlocked();
-              if (options?.onProgress && !conn.isCancelled?.()) options.onProgress(latestText, false);
-            }
-          }
-          if (turn.closed && latestText) {
-            finished = true;
-          }
-        } else if (status === 'invalid') {
-          latestText = '';
         }
       }
 
@@ -1362,16 +1360,17 @@ export class HeadlessHubService implements A2AReplayStore {
     conn: ActiveHubConnection,
     itemsPathBase: string,
     turn: XiaoYiReplyWindow,
-    pagesUsed: number
-  ): Promise<'ok' | 'transient' | 'invalid'> {
+    deadline: number,
+    budget: AskPageBudget
+  ): Promise<ReconcileResult> {
+    if (Date.now() >= deadline || budget.remaining <= 0) return 'transient';
     if (!turn.beginReconcile()) return 'invalid';
-    let remaining = Math.max(4, MAX_ASK_PAGES - pagesUsed);
-    while (remaining > 0) {
-      remaining--;
+    while (budget.remaining > 0 && Date.now() < deadline) {
       if (conn.isCancelled?.()) {
         turn.cancelReconcile();
         return 'transient';
       }
+      budget.remaining--;
       let pollRes: Record<string, Object>;
       try {
         pollRes = await this.requestJson(conn,
