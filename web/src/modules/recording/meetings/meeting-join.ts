@@ -9,6 +9,7 @@
 // `action`, kept as the view's `offer`): the page never reads it from the reason. No flow here depends on a provider:
 // providerName only maps a provider's id to its display label (an unknown one shows as its id).
 import { api, ApiError, credentialOwner, onCredentialChange, subscribeCredentialOwner } from "../../../lib/api";
+import { credentialChangeTracker } from "../../../lib/credential-change";
 import { formatDate, t } from "../../../i18n";
 import { safeWebURL } from "../../../lib/format";
 import { calendarGrantRedirect, parseManualGrant, readKeptJoin, refusalWords, writeKeptJoin, type ManualGrant } from "./meeting-parts";
@@ -94,6 +95,7 @@ const fresh = (): MeetingsState => ({ off: false, upcoming: { state: "loading" }
 
 let state: MeetingsState = fresh();
 const listeners = new Set<() => void>();
+const credentialChanged = credentialChangeTracker();
 /** Moves on with every credential-owner change or test reset: responses and busy locks from an earlier owner are dropped. */
 let ownerEpoch = 0;
 /** Moves on with every join asked or left: an answer that comes after is not this join's. */
@@ -109,6 +111,7 @@ function sameScope(epoch: number, owner: string): boolean {
 }
 
 function resetOnCredentialChange() {
+  if (!credentialChanged()) return;
   ownerEpoch++;
   joinGen++;
   readGen++;
