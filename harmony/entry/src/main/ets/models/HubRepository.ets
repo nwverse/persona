@@ -190,7 +190,10 @@ export class HubRepository {
     if (error instanceof HttpFailure) {
       if (error.status !== 409) return error;
       if (error.rawBody) {
-        const parsed = Wire.parse(error.rawBody);
+        // Go http.Error sends plain text. Enrich a JSON rejection when possible,
+        // but never replace the transport's status or certainty with a parse error.
+        let parsed: Record<string, Object>;
+        try { parsed = Wire.parse(error.rawBody); } catch (_) { return error; }
         const bodyMsg = Wire.text(parsed, 'user_message') || Wire.text(parsed, 'error') || Wire.text(parsed, 'message');
         if (!error.userMessage && bodyMsg) {
           return new HttpFailure(error.status, error.code, error.resultUnknown, error.resultPending, bodyMsg,
@@ -594,7 +597,6 @@ export class HubRepository {
     const rows = await this.list('/api/v1/kb/' + kind, 'items', 'knowledge');
     rows.forEach((row: ResourceRow) => row.path = kind); return rows;
   }
-  async conversations(): Promise<ResourceRow[]> { return this.list('/api/v1/assistant', 'conversations', 'conversation'); }
   async newConversation(
     main: boolean,
     op: string,
@@ -689,9 +691,6 @@ export class HubRepository {
     if (row.kind !== 'todo') throw new Error('unsupported');
     // DELETE /tasks/{id} returns {"ok":true} like the legacy route; the caller re-reads the list.
     await this.call('/api/v1/tasks/' + segment(row.id) + '?manager=' + segment(row.manager), 'DELETE');
-  }
-  async feed(row: ResourceRow): Promise<Record<string, Object>> {
-    return this.call('/api/v1/sessions/' + segment(row.machine) + '/' + segment(row.session || row.id) + '/items?lines=80&fold_work=1&lazy_images=1');
   }
   async cards(row: ResourceRow): Promise<Record<string, Object>> {
     return this.call(
