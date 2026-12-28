@@ -95,16 +95,16 @@ func TestKBRecentOrderingLimitWindowAndKinds(t *testing.T) {
 	if len(out.Items) != 2 {
 		t.Fatalf("items len = %d, want 2 (%+v)", len(out.Items), out.Items)
 	}
-	if out.Items[0].Kind != kb.KindChat || out.Items[0].ID != "lark-c1" || out.Items[0].Name != "Release Chat" {
+	if out.Items[0].Kind != assistantwire.KBEntityKind(kb.KindChat) || out.Items[0].ID != "lark-c1" || out.Items[0].Name != "Release Chat" {
 		t.Fatalf("items[0] = %+v", out.Items[0])
 	}
-	if out.Items[1].Kind != kb.KindProject || out.Items[1].ID != "p-new" || out.Items[1].Name != "Project New" {
+	if out.Items[1].Kind != assistantwire.KBEntityKind(kb.KindProject) || out.Items[1].ID != "p-new" || out.Items[1].Name != "Project New" {
 		t.Fatalf("items[1] = %+v", out.Items[1])
 	}
 
 	// Explicit kinds including recordings returns recording first, deduplicating repeated kinds.
 	code, recOut := get("/api/v1/kb/recent?since=" + since.Format(time.RFC3339) + "&limit=3&kinds=recordings,recordings,projects")
-	if code != http.StatusOK || recOut.Count != 2 || len(recOut.Items) != 2 || recOut.Items[0].Kind != kb.KindRecording || recOut.Items[0].ID != recID {
+	if code != http.StatusOK || recOut.Count != 2 || len(recOut.Items) != 2 || recOut.Items[0].Kind != assistantwire.KBEntityKind(kb.KindRecording) || recOut.Items[0].ID != assistantwire.KBEntityID(recID) {
 		t.Fatalf("explicit recordings = %d %+v", code, recOut)
 	}
 

@@ -70,8 +70,8 @@ func (c *Component) kbRecentRoutes(
 					continue
 				}
 				matched = append(matched, assistantwire.KBRecentItem{
-					Kind:    cmp.Or(en.Kind, kind),
-					ID:      en.ID,
+					Kind:    assistantwire.KBEntityKind(cmp.Or(en.Kind, kind)),
+					ID:      assistantwire.KBEntityID(en.ID),
 					Name:    en.Name,
 					Updated: en.Updated,
 				})

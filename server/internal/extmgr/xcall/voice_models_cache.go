@@ -16,14 +16,13 @@ import (
 
 // VoiceRuntimeToken fences cached voice models to one hosted extension instance and process generation.
 type VoiceRuntimeToken struct {
-	Ext any
-	Gen uint64
+	ext any
+	gen uint64
 }
 
-// VoiceModels is the cached response payload from a voice extension's GET /models endpoint.
-type VoiceModels struct {
-	Models  []assistantwire.ModelChoice `json:"models"`
-	Default string                      `json:"default"`
+// NewVoiceRuntimeToken constructs a comparable fencing token for one hosted extension instance and process generation.
+func NewVoiceRuntimeToken(ext any, gen uint64) VoiceRuntimeToken {
+	return VoiceRuntimeToken{ext: ext, gen: gen}
 }
 
 const (
@@ -44,7 +43,7 @@ type VoiceModelCache struct {
 
 type voiceModelCacheEntry struct {
 	token     any
-	res       VoiceModels
+	res       assistantwire.VoiceModels
 	err       error
 	expiresAt time.Time
 }
@@ -53,7 +52,7 @@ type voiceModelFlight struct {
 	done  chan struct{}
 	token any
 	gen   uint64
-	res   VoiceModels
+	res   assistantwire.VoiceModels
 	err   error
 }
 
@@ -64,7 +63,7 @@ func (c *VoiceModelCache) currentTime() time.Time {
 	return time.Now()
 }
 
-func cloneVoiceModels(m VoiceModels) VoiceModels {
+func cloneVoiceModels(m assistantwire.VoiceModels) assistantwire.VoiceModels {
 	m.Models = slices.Clone(m.Models)
 	return m
 }
@@ -107,8 +106,8 @@ func (c *VoiceModelCache) ChainOnUp(prev func(), extID string) func() {
 
 // Get returns cached model choices for extID fenced by runtimeToken, or coalesces a single
 // HTTP fetch against client across concurrent callers.
-func (c *VoiceModelCache) Get(ctx context.Context, extID string, runtimeToken any, client *http.Client) (VoiceModels, error) {
-	var zero VoiceModels
+func (c *VoiceModelCache) Get(ctx context.Context, extID string, runtimeToken any, client *http.Client) (assistantwire.VoiceModels, error) {
+	var zero assistantwire.VoiceModels
 	c.mu.Lock()
 	now := c.currentTime()
 	if entry, ok := c.entries[extID]; ok && entry.token == runtimeToken && now.Before(entry.expiresAt) {
@@ -173,8 +172,8 @@ func (c *VoiceModelCache) Get(ctx context.Context, extID string, runtimeToken an
 	}
 }
 
-func fetchVoiceModels(ctx context.Context, client *http.Client) (VoiceModels, error) {
-	var result VoiceModels
+func fetchVoiceModels(ctx context.Context, client *http.Client) (assistantwire.VoiceModels, error) {
+	var result assistantwire.VoiceModels
 	req, err := http.NewRequestWithContext(ctx, "GET", "http://plugin/models", nil)
 	if err != nil {
 		return result, err

@@ -1,3 +1,4 @@
+// Package layer (library) is declared in memo.go.
 package roundread
 
 import (

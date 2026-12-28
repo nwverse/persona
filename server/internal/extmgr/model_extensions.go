@@ -12,7 +12,7 @@ import (
 // ModelChoice is one model a voice plugin offers (plugin.<id> in the assistant's model configuration).
 type ModelChoice = assistantwire.ModelChoice
 
-type extensionModels = xcall.VoiceModels
+type extensionModels = assistantwire.VoiceModels
 
 func (h *Manager) extensionModelChoices(ctx context.Context, id string) (extensionModels, error) {
 	if h.extensions == nil {
@@ -27,5 +27,5 @@ func (h *Manager) extensionModelChoices(ctx context.Context, id string) (extensi
 	if p.proc != nil {
 		gen = p.proc.Generation()
 	}
-	return h.voiceModels.Get(ctx, extID, xcall.VoiceRuntimeToken{Ext: p, Gen: gen}, p.client)
+	return h.voiceModels.Get(ctx, extID, xcall.NewVoiceRuntimeToken(p, gen), p.client)
 }

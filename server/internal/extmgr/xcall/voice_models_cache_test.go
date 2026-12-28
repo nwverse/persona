@@ -3,6 +3,9 @@ package xcall
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -62,12 +65,12 @@ func TestVoiceModelCacheSingleflightTTLNegativeAndInvalidation(t *testing.T) {
 		case 1:
 			w.WriteHeader(http.StatusInternalServerError)
 		case 2:
-			_ = json.NewEncoder(w).Encode(VoiceModels{
+			_ = json.NewEncoder(w).Encode(assistantwire.VoiceModels{
 				Default: "m2",
 				Models:  []assistantwire.ModelChoice{{ID: "m2", Name: "Model 2"}},
 			})
 		default:
-			_ = json.NewEncoder(w).Encode(VoiceModels{
+			_ = json.NewEncoder(w).Encode(assistantwire.VoiceModels{
 				Default: "m1",
 				Models:  []assistantwire.ModelChoice{{ID: "m1", Name: "Model 1"}},
 			})
@@ -104,7 +107,7 @@ func TestVoiceModelCacheSingleflightTTLNegativeAndInvalidation(t *testing.T) {
 	// Singleflight: 8 concurrent callers trigger only 1 HTTP request.
 	useGate.Store(true)
 	var wg sync.WaitGroup
-	results := make([]VoiceModels, 8)
+	results := make([]assistantwire.VoiceModels, 8)
 	errs := make([]error, 8)
 	for i := range 8 {
 		wg.Add(1)
@@ -182,7 +185,7 @@ func TestVoiceModelCacheSingleflightTTLNegativeAndInvalidation(t *testing.T) {
 		hits.Add(1)
 		hit2Once.Do(func() { close(hit2Started) })
 		<-gate2
-		_ = json.NewEncoder(w).Encode(VoiceModels{Default: "stale"})
+		_ = json.NewEncoder(w).Encode(assistantwire.VoiceModels{Default: "stale"})
 	})
 	done := make(chan struct{})
 	go func() {
@@ -208,8 +211,8 @@ func TestVoiceModelCacheSingleflightTTLNegativeAndInvalidation(t *testing.T) {
 func TestVoiceModelCacheSupersededInflightAndChainOnUp(t *testing.T) {
 	var cache VoiceModelCache
 	extObj := new(int)
-	token1 := VoiceRuntimeToken{Ext: extObj, Gen: 1}
-	token2 := VoiceRuntimeToken{Ext: extObj, Gen: 2}
+	token1 := NewVoiceRuntimeToken(extObj, 1)
+	token2 := NewVoiceRuntimeToken(extObj, 2)
 
 	gate1 := make(chan struct{})
 	fl1Started := make(chan struct{})
@@ -219,7 +222,7 @@ func TestVoiceModelCacheSupersededInflightAndChainOnUp(t *testing.T) {
 		hits1.Add(1)
 		fl1Once.Do(func() { close(fl1Started) })
 		<-gate1
-		_ = json.NewEncoder(w).Encode(VoiceModels{
+		_ = json.NewEncoder(w).Encode(assistantwire.VoiceModels{
 			Models:  []assistantwire.ModelChoice{{ID: "m-stale-gen1"}},
 			Default: "m-stale-gen1",
 		})
@@ -228,7 +231,7 @@ func TestVoiceModelCacheSupersededInflightAndChainOnUp(t *testing.T) {
 	var hits2 atomic.Int64
 	client2 := newTestUnixModelClient(t, func(w http.ResponseWriter, _ *http.Request) {
 		hits2.Add(1)
-		_ = json.NewEncoder(w).Encode(VoiceModels{
+		_ = json.NewEncoder(w).Encode(assistantwire.VoiceModels{
 			Models:  []assistantwire.ModelChoice{{ID: "m-fresh-gen2"}},
 			Default: "m-fresh-gen2",
 		})
@@ -273,3 +276,278 @@ func TestVoiceModelCacheSupersededInflightAndChainOnUp(t *testing.T) {
 		t.Fatalf("expected cache miss after ChainOnUp, got %+v %v hits2=%d", afterUp, err, hits2.Load())
 	}
 }
+
+func TestVoiceModelCacheSeededConcurrencyInterleavings(t *testing.T) {
+	const (
+		numSeeds = 64
+		numSteps = 60
+	)
+	for seed := uint64(1); seed <= numSeeds; seed++ {
+		rng := rand.New(rand.NewPCG(seed, seed*0x9e3779b97f4a7c15+1))
+
+		var (
+			mu         sync.Mutex
+			now        = time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+			extObj     = new(int)
+			extEpoch   = uint64(1)
+			procGen    = uint64(1)
+			backendVer = uint64(1)
+			failMode   = false
+		)
+		cache := VoiceModelCache{
+			now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return now
+			},
+		}
+
+		type flight struct {
+			reqGen   uint64
+			reqEpoch uint64
+			ver      uint64
+			fail     bool
+			release  chan struct{}
+			released bool
+		}
+		var (
+			flightsMu sync.Mutex
+			flights   []*flight
+			quiescing bool
+		)
+
+		// Per-generation clients so each request carries the exact (extEpoch, procGen) that initiated it.
+		newGenClient := func(epoch, gen uint64) *http.Client {
+			return &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					mu.Lock()
+					ver := backendVer
+					fail := failMode
+					mu.Unlock()
+
+					fl := &flight{
+						reqEpoch: epoch,
+						reqGen:   gen,
+						ver:      ver,
+						fail:     fail,
+						release:  make(chan struct{}),
+					}
+					flightsMu.Lock()
+					if quiescing {
+						fl.released = true
+						close(fl.release)
+					}
+					flights = append(flights, fl)
+					flightsMu.Unlock()
+
+					select {
+					case <-fl.release:
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					}
+					if fl.fail {
+						return &http.Response{
+							StatusCode: http.StatusInternalServerError,
+							Body:       http.NoBody,
+							Header:     make(http.Header),
+						}, nil
+					}
+					tag := fmt.Sprintf("e%d-g%d-v%d", fl.reqEpoch, fl.reqGen, fl.ver)
+					payload, _ := json.Marshal(assistantwire.VoiceModels{
+						Models:  []assistantwire.ModelChoice{{ID: tag}},
+						Default: tag,
+					})
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       newBytesReadCloser(payload),
+						Header:     make(http.Header),
+					}, nil
+				}),
+			}
+		}
+
+		var (
+			wg         sync.WaitGroup
+			errMu      sync.Mutex
+			violations []string
+		)
+		recordViolation := func(msg string) {
+			errMu.Lock()
+			violations = append(violations, msg)
+			errMu.Unlock()
+		}
+
+		spawnCallers := func(n int) {
+			mu.Lock()
+			curExt := extObj
+			curEpoch := extEpoch
+			curGen := procGen
+			mu.Unlock()
+			token := NewVoiceRuntimeToken(curExt, curGen)
+			client := newGenClient(curEpoch, curGen)
+			wantPrefix := fmt.Sprintf("e%d-g%d-", curEpoch, curGen)
+			for range n {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					got, err := cache.Get(context.Background(), "voice", token, client)
+					if err != nil {
+						return
+					}
+					// Generation fencing: a successful Get for (curEpoch, curGen) must never receive
+					// a response fetched under a different extension pointer or process generation.
+					if len(got.Default) < len(wantPrefix) || got.Default[:len(wantPrefix)] != wantPrefix {
+						recordViolation(fmt.Sprintf("seed %d: cross-generation leak: got %q, want prefix %q", seed, got.Default, wantPrefix))
+					}
+				}()
+			}
+		}
+
+		releaseOne := func() {
+			flightsMu.Lock()
+			var pending []*flight
+			for _, fl := range flights {
+				if !fl.released {
+					pending = append(pending, fl)
+				}
+			}
+			if len(pending) == 0 {
+				flightsMu.Unlock()
+				return
+			}
+			pick := pending[rng.IntN(len(pending))]
+			pick.released = true
+			flightsMu.Unlock()
+			close(pick.release)
+		}
+
+		releaseAll := func() {
+			flightsMu.Lock()
+			quiescing = true
+			var toClose []chan struct{}
+			for _, fl := range flights {
+				if !fl.released {
+					fl.released = true
+					toClose = append(toClose, fl.release)
+				}
+			}
+			flightsMu.Unlock()
+			for _, ch := range toClose {
+				close(ch)
+			}
+		}
+
+		for range numSteps {
+			switch rng.IntN(10) {
+			case 0, 1, 2: // singleflight coalescing burst (1..3 callers)
+				spawnCallers(1 + rng.IntN(3))
+			case 3, 4: // release one in-flight request (possibly stale/superseded)
+				releaseOne()
+			case 5: // in-place crash/restart generation bump
+				mu.Lock()
+				procGen++
+				backendVer++
+				mu.Unlock()
+			case 6: // extension instance reload (new extObj pointer)
+				mu.Lock()
+				extObj = new(int)
+				extEpoch++
+				procGen = 1
+				backendVer++
+				mu.Unlock()
+			case 7: // per-ID Invalidate or InvalidateAll
+				mu.Lock()
+				backendVer++
+				mu.Unlock()
+				if rng.IntN(2) == 0 {
+					cache.Invalidate("voice")
+				} else {
+					cache.Invalidate()
+				}
+			case 8: // toggle transient 500 error mode
+				mu.Lock()
+				failMode = !failMode
+				mu.Unlock()
+			case 9: // advance synthetic clock across error or positive TTL
+				mu.Lock()
+				if rng.IntN(2) == 0 {
+					now = now.Add(VoiceModelsErrTTL + time.Second)
+				} else {
+					now = now.Add(VoiceModelsTTL + time.Second)
+				}
+				mu.Unlock()
+			}
+		}
+
+		// Quiesce all in-flight probes and assert zero hung waiters.
+		releaseAll()
+		allDone := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(allDone)
+		}()
+		select {
+		case <-allDone:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("seed %d: hung waiter(s) after releasing all flights", seed)
+		}
+
+		// Post-invalidation freshness invariant: invalidate + bump version + disable errors,
+		// then verify a fresh Get returns the new version (no stale cached value lingers).
+		mu.Lock()
+		failMode = false
+		backendVer++
+		finalVer := backendVer
+		finalExt := extObj
+		finalEpoch := extEpoch
+		finalGen := procGen
+		mu.Unlock()
+		cache.Invalidate("voice")
+
+		// Auto-releasing client for post-quiescence verification.
+		autoClient := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				tag := fmt.Sprintf("e%d-g%d-v%d", finalEpoch, finalGen, finalVer)
+				payload, _ := json.Marshal(assistantwire.VoiceModels{
+					Models:  []assistantwire.ModelChoice{{ID: tag}},
+					Default: tag,
+				})
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       newBytesReadCloser(payload),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		}
+		got, err := cache.Get(context.Background(), "voice", NewVoiceRuntimeToken(finalExt, finalGen), autoClient)
+		wantTag := fmt.Sprintf("e%d-g%d-v%d", finalEpoch, finalGen, finalVer)
+		if err != nil || got.Default != wantTag {
+			t.Fatalf("seed %d: post-invalidation Get = %+v %v, want %q", seed, got, err, wantTag)
+		}
+		if len(violations) > 0 {
+			t.Fatalf("seed %d violations: %v", seed, violations)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type bytesReadCloser struct {
+	data []byte
+	off  int
+}
+
+func newBytesReadCloser(b []byte) *bytesReadCloser { return &bytesReadCloser{data: b} }
+
+func (b *bytesReadCloser) Read(p []byte) (int, error) {
+	if b.off >= len(b.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data[b.off:])
+	b.off += n
+	return n, nil
+}
+
+func (b *bytesReadCloser) Close() error { return nil }
