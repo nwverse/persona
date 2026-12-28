@@ -18,9 +18,11 @@ import (
 var strongSystems = []string{
 	"hive", "hadoop", "spark", "flink", "mapreduce", "yarn", "dorado", "airflow", "azkaban", "oozie",
 	"dolphinscheduler", "dagster", "prefect", "jenkins", "github actions", "gitlab ci", "circleci", "circle ci",
-	"teamcity", "buildkite", "azure pipelines", "codepipeline", "codebuild", "cloud build", "argo workflow",
-	"tekton", "cicd", "jira", "servicenow", "external script", "external job", "external task",
-	"external process", "external system",
+	"teamcity", "buildkite", "azure pipelines", "codepipeline", "codebuild", "cloud build",
+	"argo workflow", "argo workflows",
+	"tekton", "cicd", "jira", "servicenow",
+	"external script", "external scripts", "external job", "external jobs", "external task", "external tasks",
+	"external process", "external processes", "external system", "external systems",
 	// Chinese external job systems and batch work.
 	"跑批", "批处理", "流水线", "工单", "外部脚本", "外部作业", "外部任务", "外部系统", "数据任务", "调度任务", // i18n-ignore: literal match data
 	"定时任务", "离线任务", "数据管道", "构建任务", "部署任务", "发布任务", "编译任务", "数据开发", // i18n-ignore: literal match data
@@ -36,21 +38,26 @@ var jobWords = []string{
 
 // waitMarkers frame the job as the thing being waited for.
 var waitMarkers = []string{
-	"wait for", "waiting for", "waited for", "awaiting", "await ", "blocked on", "blocked by",
-	"pending", "waiting on", "wait until", "waiting until", "wait till",
+	"wait for", "waits for", "waiting for", "waited for", "awaiting", "await ", "awaits",
+	"blocked on", "blocked by", "pending", "waiting on", "waits on",
+	"wait until", "waits until", "waiting until", "wait till", "waits till", "waiting till",
 	"等待", "等", "待", "等候", // i18n-ignore: literal match data
 }
 
 // activeMarkers frame a job as still running / unfinished.
 var activeMarkers = []string{
 	"still running", "in progress", "is running", "are running", "running", "not done", "not finished",
-	"not complete", "has not finished", "yet to finish", "pending", "in flight", "ongoing",
+	"not complete", "not completed", "has not finished", "yet to finish", "pending", "in flight", "ongoing",
 	"还在跑", "还在运行", "仍在运行", "进行中", "没跑完", "未跑完", "未完成", "还没完成", "尚未完成", "等待中", // i18n-ignore: literal match data
 }
 
 // terminalMarkers name an observed end/result state, which keeps a time-anchored clause about an external result.
 var terminalMarkers = []string{
-	"finish", "finished", "complete", "completed", "success", "succeeded", "pass", "passed", "green", "result",
+	"finish", "finishes", "finishing", "finished",
+	"complete", "completes", "completing", "completed",
+	"success", "successes", "successful", "successfully", "succeed", "succeeds", "succeeded",
+	"pass", "passes", "passing", "passed",
+	"green", "result", "results",
 	"完成", "结束", "跑完", "跑好", "通过", "成功", "结果", "就绪", // i18n-ignore: literal match data
 }
 

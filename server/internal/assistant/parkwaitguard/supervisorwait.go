@@ -24,15 +24,18 @@ import (
 // deliberately absent: in the public product they are outside systems the Agent may observe with a
 // bound PR/card condition, and owner cards already pass parkwatch.Admission via ownerHasCard.
 var supervisorActors = []string{
-	"supervisor", "the supervisor", "supervising",
+	"supervisor", "supervisors", "the supervisor", "supervising",
 	"主管", "督办", "负责人", "领导", // i18n-ignore: literal match data
 }
 
 // supervisorActions name the internal action the named supervisor takes. Merge of a prepared change
 // and an approval/ruling are the F2 shapes.
 var supervisorActions = []string{
-	"merge", "merging", "merged", "land the", "approve", "approval", "approved", "sign off",
-	"sign-off", "signoff", "ruling", "rule on", "decide", "decision", "call on",
+	"merge", "merges", "merging", "merged", "land the", "lands the",
+	"approve", "approves", "approving", "approval", "approvals", "approved",
+	"sign off", "signs off", "signing off", "signed off", "sign-off", "sign-offs", "signoff", "signoffs",
+	"ruling", "rulings", "rule on", "rules on", "ruled on",
+	"decide", "decides", "deciding", "decided", "decision", "decisions", "call on", "calls on",
 	"合并", "合入", "审批", "批准", "核准", "签批", "裁定", "裁决", "拍板", "定夺", // i18n-ignore: literal match data
 	"决策", "决定", // i18n-ignore: literal match data
 }
@@ -41,22 +44,33 @@ var supervisorActions = []string{
 // without any observable object is the silent-park shape even when no role is named. A bare merge is
 // deliberately absent: an objective PR merge is a first-class wait_until condition.
 var decisionActions = []string{
-	"approval", "approve", "approved", "sign off", "sign-off", "signoff", "ruling", "rule on",
-	"decision", "decide",
+	"approval", "approvals", "approve", "approves", "approving", "approved",
+	"sign off", "signs off", "signing off", "signed off", "sign-off", "sign-offs", "signoff", "signoffs",
+	"ruling", "rulings", "rule on", "rules on", "ruled on",
+	"decision", "decisions", "decide", "decides", "deciding", "decided",
 	"审批", "批准", "核准", "签批", "裁定", "裁决", "拍板", "定夺", // i18n-ignore: literal match data
 }
 
 // externalMarkers name observable outside systems, objects and workflow bindings. A bare approval or
 // decision inside such a frame is that system's own workflow (a ticket/permission platform, an
 // objective pull request, an owner confirmation card), not the Persona supervisor's action. Latin
-// tokens match on boundaries; multi-word phrases match as substrings.
+// markers and phrases match on ASCII alphanumeric token boundaries.
 var externalMarkers = []string{
 	"ci", "cd", "hive", "hadoop", "spark", "flink", "yarn", "dorado", "airflow", "jenkins",
-	"github actions", "gitlab ci", "circleci", "teamcity", "buildkite", "pipeline", "workflow",
-	"deploy", "deployment", "release", "build", "batch", "job", "ticket", "jira", "servicenow",
-	"platform", "webhook", "external", "registry", "rollout", "staging", "pr", "mr", "issue",
-	"pull request", "merge request", "github", "gitlab", "git", "http", "url", "permission",
-	"access", "grant", "quota", "pid", "receipt", "reviewer", "maintainer", "card",
+	"github actions", "gitlab ci", "circleci", "teamcity", "buildkite",
+	"pipeline", "pipelines", "workflow", "workflows",
+	"deploy", "deploys", "deployed", "deploying", "deployment", "deployments",
+	"release", "releases", "released", "releasing",
+	"build", "builds", "building", "batch", "batches", "job", "jobs",
+	"ticket", "tickets", "jira", "servicenow",
+	"platform", "platforms", "webhook", "webhooks", "external",
+	"registry", "registries", "rollout", "rollouts", "staging",
+	"pr", "prs", "mr", "mrs", "issue", "issues",
+	"pull request", "pull requests", "merge request", "merge requests",
+	"github", "gitlab", "git", "http", "https", "url", "urls",
+	"permission", "permissions", "access", "grant", "grants", "granted", "granting",
+	"quota", "quotas", "pid", "pids", "receipt", "receipts",
+	"reviewer", "reviewers", "maintainer", "maintainers", "card", "cards",
 	"工单", "平台", "流水线", "部署", "发布", "构建", "编译", "跑批", "批处理", "作业", // i18n-ignore: literal match data
 	"系统", "外部", "网关", "集群", "实例", "订单", "审批流", "权限", "授权", "申请单", // i18n-ignore: literal match data
 	"审批单", "回执", "预发", "环境", "卡片", "确认卡", "生产", "路由", "评审人", "评审", // i18n-ignore: literal match data
@@ -65,8 +79,9 @@ var externalMarkers = []string{
 // supWaitMarkers frame the action as the thing still waited for. A sentence that merely plans
 // ("I will merge once CI is green") has no wait frame and stays the Agent's own work.
 var supWaitMarkers = []string{
-	"wait for", "waiting for", "waited for", "awaiting", "await ", "blocked on", "blocked by",
-	"pending", "waiting on", "wait until", "waiting until", "wait till", "waiting to",
+	"wait for", "waits for", "waiting for", "waited for", "awaiting", "await ", "awaits",
+	"blocked on", "blocked by", "pending", "waiting on", "waits on",
+	"wait until", "waits until", "waiting until", "wait till", "waits till", "waiting till", "waiting to",
 	"等待", "等", "待", "等候", "等到", // i18n-ignore: literal match data
 }
 

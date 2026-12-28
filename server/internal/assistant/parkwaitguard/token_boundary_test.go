@@ -69,8 +69,76 @@ func TestAgentSupervisorWaitRefusalDoesNotMatchExternalMarkerSubstrings(t *testi
 	}
 }
 
+func TestInflectedMarkersAndHTTPSPreserved(t *testing.T) {
+	// Inflected supervisor and bare decision markers must still be refused.
+	refused := []struct {
+		name   string
+		reason string
+		target string
+		wake   string
+	}{
+		{"plural approvals", "Waiting for approvals before proceeding", "", ""},
+		{"plural decisions", "Waiting for decisions on the next step", "", ""},
+		{"plural rulings", "Blocked on rulings before editing", "", ""},
+		{"plural signoffs", "Waiting for sign-offs before continuing", "", ""},
+		{"plural supervisors merge", "Waiting for supervisors to merge the change", "https://example.invalid/pr/9", "merged"},
+		{"supervisor approves", "Wait until the supervisor approves the rollout", "https://example.invalid/rollout/9", "approved"},
+		{"supervisor decides", "Wait until the supervisor decides the path", "", "decided"},
+	}
+	for _, tc := range refused {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AgentSupervisorWaitRefusal(tc.reason, tc.target, tc.wake); got == "" {
+				t.Fatalf("AgentSupervisorWaitRefusal(%q, %q, %q) = empty, want refusal", tc.reason, tc.target, tc.wake)
+			}
+		})
+	}
+
+	// Plural external objects and HTTPS URLs must still exempt bare approvals/decisions.
+	exempt := []struct {
+		name   string
+		reason string
+		target string
+		wake   string
+	}{
+		{"plural tickets", "Waiting for approval on the tickets", "", ""},
+		{"plural issues", "Waiting for decisions on the open issues", "", ""},
+		{"plural cards", "Waiting for approvals on the confirmation cards", "", ""},
+		{"https url in reason", "Waiting for approval on https://approvals.example.invalid/req/42", "", ""},
+		{"https url in target", "Waiting for approval before continuing", "https://approvals.example.invalid/req/42", "approved"},
+		{"https word", "Waiting for approval on the HTTPS portal", "", ""},
+		{"plural reviewers", "Waiting for approvals from reviewers", "", ""},
+		{"plural permissions", "Waiting for approval on the requested permissions", "", ""},
+	}
+	for _, tc := range exempt {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AgentSupervisorWaitRefusal(tc.reason, tc.target, tc.wake); got != "" {
+				t.Fatalf("AgentSupervisorWaitRefusal(%q, %q, %q) = %q, want empty", tc.reason, tc.target, tc.wake, got)
+			}
+		})
+	}
+
+	// Inflected terminal job markers alongside time markers must still classify as external job waits.
+	externalJobs := []string{
+		"Wait until tomorrow when the build finishes",
+		"Wait until tomorrow for the CI results",
+		"Waiting until tonight when the deploy completes",
+		"Wait until next week when the release passes",
+		"Wait until tomorrow when the pipeline succeeds",
+		"Waiting for external jobs to finish",
+		"Waiting for argo workflows to complete",
+	}
+	for _, text := range externalJobs {
+		if !ExternalJobText(text) {
+			t.Fatalf("ExternalJobText(%q) = false, want true", text)
+		}
+	}
+}
+
 func TestLatinTokenBoundaryProperty(t *testing.T) {
 	latinStrong := []string{"hive", "spark", "flink", "yarn", "prefect", "jira", "oozie", "cicd"}
+	inflectedDecisions := []string{"approvals", "decisions", "rulings", "sign-offs", "signoffs"}
+	pluralExternals := []string{"tickets", "issues", "cards", "https://approvals.example.invalid/1", "permissions", "reviewers"}
+	inflectedTerminals := []string{"finishes", "results", "completes", "passes", "succeeds"}
 	rapid.Check(t, func(rt *rapid.T) {
 		tok := rapid.SampledFrom(latinStrong).Draw(rt, "tok")
 		prefix := rapid.StringMatching(`[a-z]{1,4}`).Draw(rt, "prefix")
@@ -86,15 +154,28 @@ func TestLatinTokenBoundaryProperty(t *testing.T) {
 			rt.Fatalf("standalone punctuated token %q inside %q failed to match ExternalJobText", tok, standalone)
 		}
 
-		// Bare approval with an embedded external marker substring must still be refused.
-		marker := rapid.SampledFrom([]string{"card", "issue", "grant", "access", "build", "batch"}).Draw(rt, "marker")
+		// Inflected terminal markers keep time-anchored build waits classified as external.
+		term := rapid.SampledFrom(inflectedTerminals).Draw(rt, "term")
+		if !ExternalJobText("Wait until tomorrow when the build " + term) {
+			rt.Fatalf("inflected terminal marker %q failed to classify time-anchored build wait as external", term)
+		}
+
+		// Bare inflected approval/decision with an embedded external marker substring must still be refused,
+		// while an explicit plural external object or HTTPS URL must exempt it.
+		dec := rapid.SampledFrom(inflectedDecisions).Draw(rt, "dec")
+		marker := rapid.SampledFrom([]string{"card", "issue", "grant", "access", "build", "batch", "ticket", "http"}).Draw(rt, "marker")
 		word := prefix + marker + suffix
 		if strings.Contains(word, " ") {
 			return
 		}
-		bare := "Waiting for approval about " + word
+		bare := "Waiting for " + dec + " about " + word
 		if AgentSupervisorWaitRefusal(bare, "", "") == "" {
-			rt.Fatalf("embedded external marker %q inside %q falsely suppressed bare-decision refusal", marker, word)
+			rt.Fatalf("embedded external marker %q inside %q falsely suppressed bare-decision refusal for %q", marker, word, dec)
+		}
+		ext := rapid.SampledFrom(pluralExternals).Draw(rt, "ext")
+		framed := "Waiting for " + dec + " on " + ext
+		if got := AgentSupervisorWaitRefusal(framed, "", ""); got != "" {
+			rt.Fatalf("plural/URL external marker %q failed to exempt %q: %q", ext, dec, got)
 		}
 	})
 }
