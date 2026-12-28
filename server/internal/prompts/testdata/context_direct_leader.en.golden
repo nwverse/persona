@@ -5,7 +5,7 @@
 - 在等用户的 Agent（登录、验证码、授权或拍板）: deploy-bot（laptop，session_id=a1b2）：asks for the 6-digit login code
 - 做完但停在等用户决定的 Agent: migrate（hub，session_id=e5f6）：pick A or B
 - 用户看过还没回的提问（别替用户回答）: release（studio，session_id=g7h8）：ship today?
-- 等用户拍板的 ask_user 问题（已转成待办）: "Keep the old backups?" (todo_1, 12-08 21:05)
+- 等用户拍板的 ask_user 问题（已转成待办）: "Keep the old backups?" (todo_1, 12-08 21:05). For your own recheck/outward asks, verify the source and close stale ones with todo_complete(id, reason="evidence"); irreversible asks still need owner confirmation.
 - 等用户点头才能上线的: "Publish the site" (todo_2) PR merged, waiting to deploy
 - 等用户点「开始」的计划: 12-08 21:05 Clean the inbox (plan_1)
 - 没开起来、还在等用户的任务: "Rename the photos" (todo_5)

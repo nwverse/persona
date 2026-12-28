@@ -10,12 +10,13 @@ import (
 
 type inventoryHost struct {
 	bareHost
+	agents      []host.Agent
 	snapshotErr error
 	listErr     error
 }
 
 func (h *inventoryHost) Snapshot(context.Context) (*host.Layout, error) {
-	return &host.Layout{}, h.snapshotErr
+	return &host.Layout{Agents: h.agents, Panes: h.agents}, h.snapshotErr
 }
 
 func (h *inventoryHost) Agents(context.Context) ([]host.Agent, error) {

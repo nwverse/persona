@@ -11,17 +11,31 @@ import (
 )
 
 const (
+	// historyStallLimit trips when remaining fails to decrease this many times in a row.
 	historyStallLimit = 6
-	historyRetryLimit = 256
+	// historyZeroYieldLimit trips when a chat receives this many consecutive deferred retry answers without
+	// producing real messages, even if remaining keeps decreasing on every call (stalls == 0). Keeping it
+	// just above historyStallLimit stops deep empty crawls long before historyRetryLimit.
+	historyZeroYieldLimit = 8
+	historyRetryLimit     = 256
+	// historyChatSlowCooldown is the minimum per-chat retry wait after an isolated slow empty deferred answer,
+	// so a slow chat backs off on its own even on a decreasing estimate without slowing healthy chats.
+	historyChatSlowCooldown = 2 * time.Minute
+	// historyConfigDeferredReason marks a chat deferred by kb.history defer_chats (history-only, preserving
+	// cursor, positions, filter and kb.Selection).
+	historyConfigDeferredReason = "config_deferred"
 )
 
 // scheduleRetry accounts for one deferred answer at the same checkpoint. A first or missing
 // estimate proves nothing. After a source restart the estimate can jump far above the old low,
 // so compare only adjacent observations. A decrease releases the chat for its next paced turn.
-// Every answer consumes one of 256 attempts, even a decrease. Thus a sawtooth cannot run forever.
-// Only a committed page or release from hard deferral starts a fresh budget.
+// Every deferred answer consumes both a zero-yield attempt (bounded by historyZeroYieldLimit so
+// a chat that ticks remaining down without ever producing messages still stalls) and one of 256
+// cumulative attempts. Only real message output, completion or release from hard deferral starts
+// a fresh zero-yield budget.
 func scheduleRetry(st *history.HistoryState, remaining int64, now time.Time) bool {
 	st.Retries++
+	st.ZeroYieldRetries++
 	st.RetryAt = time.Time{}
 	if remaining > 0 && remaining < st.RetryLast {
 		st.Stalls = 0
@@ -29,7 +43,7 @@ func scheduleRetry(st *history.HistoryState, remaining int64, now time.Time) boo
 		st.Stalls++
 	}
 	st.RetryLast = remaining
-	if st.Stalls >= historyStallLimit || st.Retries >= historyRetryLimit {
+	if st.Stalls >= historyStallLimit || st.ZeroYieldRetries >= historyZeroYieldLimit || st.Retries >= historyRetryLimit {
 		return false
 	}
 	if st.Stalls > 0 {
@@ -59,6 +73,12 @@ const (
 )
 
 func clearRetry(st *history.HistoryState) {
+	st.Retries, st.RetryLast, st.Stalls, st.ZeroYieldRetries, st.RetryAt = 0, 0, 0, 0, time.Time{}
+}
+
+// clearRetryKeepZeroYield clears per-checkpoint retry backoff after a non-deferred empty page while preserving
+// ZeroYieldRetries until the chat produces real messages, finishes or is explicitly requeued.
+func clearRetryKeepZeroYield(st *history.HistoryState) {
 	st.Retries, st.RetryLast, st.Stalls, st.RetryAt = 0, 0, 0, time.Time{}
 }
 
@@ -73,11 +93,34 @@ func clearRetry(st *history.HistoryState) {
 // Ranking has no aging within a run: a low-yield chat can be postponed while better-ranked work keeps arriving. It
 // still runs when that work finishes or waits, and each new run starts again from the checkpoint seed.
 func nextHistoryWork(work []historyWork, start int, now time.Time, last func(historyWork) bool, rank func(historyWork) historyRank, avoid string) (int, time.Duration) {
+	if len(work) == 0 {
+		return 0, 0
+	}
+	indices := make([]int, len(work))
+	for i := range work {
+		indices[i] = i
+	}
+	return nextHistoryWorkSubset(work, indices, start, now, last, rank, avoid)
+}
+
+// nextHistoryWorkSubset applies the same ranking, run_last, avoid, and earliest-retry
+// selection over a bounded subset of indices into work (used by cursorBatch).
+func nextHistoryWorkSubset(work []historyWork, indices []int, start int, now time.Time, last func(historyWork) bool, rank func(historyWork) historyRank, avoid string) (int, time.Duration) {
+	if len(indices) == 0 {
+		return 0, 0
+	}
+	startPos := 0
+	for pos, idx := range indices {
+		if idx >= start {
+			startPos = pos
+			break
+		}
+	}
 	var earliest time.Time
 	best, again, lateReady := -1, -1, -1
 	var bestRank historyRank
-	for offset := range work {
-		i := (start + offset) % len(work)
+	for offset := range indices {
+		i := indices[(startPos+offset)%len(indices)]
 		at := work[i].retryAt
 		if at.After(now) {
 			if earliest.IsZero() || at.Before(earliest) {
@@ -112,7 +155,7 @@ func nextHistoryWork(work []historyWork, start int, now time.Time, last func(his
 	case lateReady >= 0:
 		return lateReady, 0
 	}
-	return start, earliest.Sub(now)
+	return indices[startPos], earliest.Sub(now)
 }
 
 // historyRank orders ready chats: first (a direct message, or a chat the previous run stopped in the middle of its
@@ -201,8 +244,9 @@ func (d *historyDriver) observeYield(id string, n int) {
 	d.yields[id] = float64(max(n, 0))
 }
 
-// normalizeRunLast is kb.history run_last as the driver keeps it: trimmed, without empty or repeated entries.
-func normalizeRunLast(list []string) []string {
+// normalizeChatList is a kb.history chat list (run_last, defer_chats) as the driver keeps it: trimmed, without
+// empty or repeated entries.
+func normalizeChatList(list []string) []string {
 	var out []string
 	for _, id := range list {
 		if id = strings.TrimSpace(id); id != "" && !slices.Contains(out, id) {
@@ -212,19 +256,46 @@ func normalizeRunLast(list []string) []string {
 	return out
 }
 
-// runsLast says whether a normalized run_last list names w's chat: its whole id, or the id after exactly one
+// normalizeRunLast is kb.history run_last as the driver keeps it: trimmed, without empty or repeated entries.
+func normalizeRunLast(list []string) []string { return normalizeChatList(list) }
+
+// matchesChatList says whether a normalized chat list names chatID: its whole id, or the id after exactly one
 // source prefix segment ("<prefix>-<id>", the prefix without a dash). A longer id that merely ends in "-<id>"
 // (another account's "<prefix>-<account>-<id>", or a different id) does not match.
-func runsLast(list []string, w historyWork) bool {
+func matchesChatList(list []string, chatID string) bool {
 	for _, id := range list {
-		if w.chat.ID == id {
+		if chatID == id {
 			return true
 		}
-		if prefix, rest, ok := strings.Cut(w.chat.ID, "-"); ok && prefix != "" && rest == id {
+		if prefix, rest, ok := strings.Cut(chatID, "-"); ok && prefix != "" && rest == id {
 			return true
 		}
 	}
 	return false
+}
+
+// runsLast says whether a normalized run_last list names w's chat.
+func runsLast(list []string, w historyWork) bool { return matchesChatList(list, w.chat.ID) }
+
+// isDeferredByConfig reports whether the source's current kb.history defer_chats list holds chatID deferred.
+func (d *historyDriver) isDeferredByConfig(chatID string) bool {
+	return matchesChatList(d.deferChats, chatID)
+}
+
+// applyConfigDefer transitions an unfinished chat to history-only deferred state while preserving Cursor,
+// Positions, Filter, Read, Written, Deferred and Plan. An already-deferred chat keeps its existing reason
+// (notably visibility_excluded) so a later release preserves its semantics.
+func applyConfigDefer(st *history.HistoryState) {
+	if st.Finished() {
+		return
+	}
+	if st.State != history.HistoryDeferred {
+		st.State = history.HistoryDeferred
+		st.LastError = historyConfigDeferredReason
+		st.DeferredReason = historyConfigDeferredReason
+		st.DeferredFill = ""
+	}
+	clearRetry(st)
 }
 
 // lastFilter is the run_last predicate of the source's current configuration, nil when it lists nothing.

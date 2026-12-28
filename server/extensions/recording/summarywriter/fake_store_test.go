@@ -2,8 +2,11 @@ package summarywriter_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona/sdk/go/kbdoc"
 	"github.com/nwverse/persona/server/extensions/recording/kbport"
@@ -24,6 +27,21 @@ type fakeStore struct {
 	listOrder []kbdoc.DomainID
 	// commitCount counts Commit calls.
 	commitCount int
+	// aux holds the files beside a recording's documents (recap_notes.json), as the host's AuxRead and AuxWrite.
+	aux map[string][]byte
+	// refuse, when set, is asked before a commit is applied: its error is the store's answer.
+	refuse func(kbdoc.Commit) error
+	// calendar is what the knowledge base's calendar holds, calendarErr the answer instead of it.
+	calendar      []kbport.CalendarEntry
+	calendarErr   error
+	calendarReads int
+}
+
+func (s *fakeStore) CalendarEntries(context.Context, time.Time, time.Time) ([]kbport.CalendarEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calendarReads++
+	return s.calendar, s.calendarErr
 }
 
 func newFakeStore() *fakeStore {
@@ -32,13 +50,65 @@ func newFakeStore() *fakeStore {
 
 var _ kbport.Store = (*fakeStore)(nil)
 
+func auxSHA(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
+
+func (s *fakeStore) AuxRead(_ context.Context, id, file string) (bool, []byte, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, ok := s.aux[id+"/"+file]
+	if !ok {
+		return false, nil, "", nil
+	}
+	return true, append([]byte(nil), data...), auxSHA(data), nil
+}
+
+func (s *fakeStore) AuxWrite(_ context.Context, id, file string, data []byte, expectedSHA string, createOnly bool) (string, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.refuse != nil {
+		if err := s.refuse(kbdoc.Commit{DomainID: kbdoc.DomainID(id)}); err != nil {
+			return "", 0, err
+		}
+	}
+	old, ok := s.aux[id+"/"+file]
+	if createOnly && ok || !createOnly && (!ok || auxSHA(old) != expectedSHA) {
+		return "", 0, &kbdoc.Error{Code: kbdoc.CodeConflict, Field: "expected_sha256", Message: "stale"}
+	}
+	if s.aux == nil {
+		s.aux = map[string][]byte{}
+	}
+	s.aux[id+"/"+file] = append([]byte(nil), data...)
+	return auxSHA(data), len(data), nil
+}
+
+// meetingToken is the number a save of meeting.json is based on: the sum of its parts' revisions, as the host's.
+func meetingToken(raw []byte) (token int64) {
+	var m struct {
+		Revs map[string]int64 `json:"revs"`
+	}
+	_ = json.Unmarshal(raw, &m)
+	for _, rev := range m.Revs {
+		token += rev
+	}
+	return token
+}
+
 func (s *fakeStore) Commit(ctx context.Context, c kbdoc.Commit) (kbdoc.CommitReceipt, error) {
+	return s.CommitWithAux(ctx, c, nil)
+}
+
+func (s *fakeStore) CommitWithAux(_ context.Context, c kbdoc.Commit, aux []kbport.AuxChange) (kbdoc.CommitReceipt, error) {
 	if err := kbdoc.ValidateCommit(c); err != nil {
 		return kbdoc.CommitReceipt{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.commitCount++
+	if s.refuse != nil {
+		if err := s.refuse(c); err != nil {
+			return kbdoc.CommitReceipt{}, err
+		}
+	}
 	d, exists := s.domains[c.DomainID]
 	if !exists {
 		if c.BaseRevision != 0 {
@@ -49,6 +119,22 @@ func (s *fakeStore) Commit(ctx context.Context, c kbdoc.Commit) (kbdoc.CommitRec
 		s.listOrder = append(s.listOrder, c.DomainID)
 	} else if c.BaseRevision > 0 && d.rev != c.BaseRevision {
 		return kbdoc.CommitReceipt{}, &kbdoc.Error{Code: kbdoc.CodeConflict, Field: "base_revision", Message: "stale"}
+	}
+	for _, p := range c.Docs {
+		if p.Kind == kbdoc.DocMeeting && p.Revision != meetingToken(d.parts[p.Kind]) {
+			return kbdoc.CommitReceipt{}, &kbdoc.Error{Code: kbdoc.CodeConflict, Field: "revision", Message: "stale"}
+		}
+	}
+	for _, change := range aux {
+		if s.aux == nil {
+			s.aux = map[string][]byte{}
+		}
+		file := string(c.DomainID) + "/" + change.Kind + ".json"
+		if change.Mode == kbport.AuxModeRemove {
+			delete(s.aux, file)
+		} else {
+			s.aux[file] = append([]byte(nil), change.Bytes...)
+		}
 	}
 	coreChanged := false
 	for _, p := range c.Docs {
@@ -107,7 +193,11 @@ func (s *fakeStore) ReadSnapshot(ctx context.Context, id kbdoc.DomainID, parts .
 		if len(want) > 0 && !want[k] {
 			continue
 		}
-		snap.Parts = append(snap.Parts, kbdoc.DocPart{Kind: k, Content: append([]byte(nil), v...)})
+		part := kbdoc.DocPart{Kind: k, Content: append([]byte(nil), v...)}
+		if k == kbdoc.DocMeeting {
+			part.Revision = meetingToken(v)
+		}
+		snap.Parts = append(snap.Parts, part)
 	}
 	return snap, nil
 }

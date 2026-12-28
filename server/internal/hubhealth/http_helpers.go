@@ -10,11 +10,23 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/causaltrace"
+	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
+
+// TraceRequest is AdoptRequestTrace, then the hub's span for the request (telemetry.Request), with the request's causal
+// slot following that span when the hub traces it (causaltrace.RequestSlot.Follow): the trace the request's calls
+// carry on (a manager answering it) names the hub's span, sampled, and an untraced request's, unsampled (#38442).
+func TraceRequest(w http.ResponseWriter, r *http.Request, ownDevice, pattern string) (*http.Request, func(status int)) {
+	AdoptRequestTrace(w, r, ownDevice, pattern)
+	r, done := telemetry.Request(r, ownDevice, pattern)
+	causaltrace.SlotOf(r.Context()).Follow(telemetry.SampledSpanID(r.Context()))
+	return r, done
+}
 
 // AdoptRequestTrace updates the request's causal RequestSlot after authentication and emits X-Persona-Trace-Id.
 // Caller traceparent and X-Persona-Lineage-Id headers are trusted ONLY when ownDevice is non-empty and single-valued.
@@ -44,14 +56,22 @@ func singleHeader(h http.Header, name string) string {
 	return strings.TrimSpace(vals[0])
 }
 
+// RequestSnapshot also observes abnormal private probes outside the authenticated
+// API. Use only matched templates and server-generated IDs for these requests.
+func RequestSnapshot(slot *causaltrace.RequestSlot, pattern string, status int, start time.Time, private func() bool) causaltrace.RequestSnapshot {
+	if causaltrace.IsHeartbeatRoute(pattern) && (status >= 500 || time.Since(start) >= time.Second) && private() {
+		slot.MarkClientObserved(pattern)
+	}
+	return slot.Snapshot()
+}
+
 func skipHTTPTracePath(path string) bool {
-	return path == "/api/v1/health" || path == "/api/v1/ready" || path == "/api/v1/health/deep" ||
-		path == "/healthz" || strings.HasPrefix(path, "/api/v1/hub/traces")
+	return path == "/healthz" || strings.HasPrefix(path, "/api/v1/hub/traces")
 }
 
 // FinishHTTPRequestSpan records one bounded Hub HTTP ingress span into ring (nil uses causaltrace.Default()).
-// Only authenticated requests with a matched route template are recorded (preventing unauthenticated ring eviction
-// DoS and raw path leaks), and high-frequency health/trace diagnostic routes are skipped.
+// Only observed app requests and private probes with a matched template are recorded (preventing public ring eviction
+// DoS and raw path leaks), and legacy healthz and trace queries are skipped.
 func FinishHTTPRequestSpan(ring *causaltrace.Ring, snap causaltrace.RequestSnapshot, hubID, safePath string, status int, start time.Time) {
 	if !snap.ClientObserved() || skipHTTPTracePath(safePath) {
 		return
@@ -65,7 +85,11 @@ func FinishHTTPRequestSpan(ring *causaltrace.Ring, snap causaltrace.RequestSnaps
 	}
 	spanStatus := causaltrace.StatusOK
 	errCode := ""
-	if status >= 500 {
+	switch {
+	case status == apierr.StatusClientClosedRequest:
+		spanStatus = causaltrace.StatusCanceled
+		errCode = "http_" + strconv.Itoa(status)
+	case status >= 500:
 		spanStatus = causaltrace.StatusError
 		errCode = "http_" + strconv.Itoa(status)
 	}

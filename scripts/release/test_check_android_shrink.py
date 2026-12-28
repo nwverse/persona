@@ -2,6 +2,7 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import tempfile
 import unittest
@@ -361,6 +362,7 @@ class MethodSizeTests(unittest.TestCase):
 
     def test_a_malformed_list_line_says_which_line(self):
         directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         for line, number in (("persona.A.b()V", 2), ("persona.A.c(I 10001", 2), ("persona.A.c( 10001", 3),
                              ("persona.A.c()V 10a01", 2), ("A.c()V 10001", 2), ("persona.A.c()V", 2)):
             with self.subTest(line):
@@ -374,6 +376,7 @@ class MethodSizeTests(unittest.TestCase):
     def test_a_list_line_without_the_descriptor_is_rejected(self):
         # `persona.A.c 10001` names no method the dex could hold: it must fail with the line, not sit in the list.
         path = Path(tempfile.mkdtemp()) / "list.txt"
+        self.addCleanup(shutil.rmtree, path.parent, ignore_errors=True)
         path.write_text("persona.A.b()V 10001\npersona.A.c 10001\n")
         with self.assertRaises(ValueError) as raised:
             shrink.read_known(path)
@@ -384,6 +387,7 @@ class MethodSizeTests(unittest.TestCase):
         # `([^\s()]*)` used to take any text between the brackets, so a signature no dex holds sat in the list and
         # never matched. Each part is now a run of complete field descriptors and the return is exactly one.
         directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         for line, expected in (("persona.A.c(not-a-descriptor)V 10001", "not a dex descriptor"),
                                ("persona.A.c(Lfoo)V 10001", "not a dex descriptor"),
                                ("persona.A.c(X)V 10001", "not a dex descriptor"),
@@ -439,6 +443,7 @@ class MethodSizeTests(unittest.TestCase):
         # Such a line records a method that was never oversized, and being "known" hides its near-limit warning, so it
         # would stay forever; the list may only shrink.
         directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         for size in (9000, 10000):
             with self.subTest(size):
                 path = Path(directory) / "list.txt"
@@ -547,6 +552,7 @@ class MethodRegisterTests(unittest.TestCase):
 
     def test_register_list_rejects_app_methods_parameterized_methods_and_counts_under_limit(self):
         directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         cases = (
             ("persona.feature.chat.ChatScreenKt.<clinit>()V 260", "app method"),
             ("org.example.Lib.build(I)V 260", "takes parameters"),

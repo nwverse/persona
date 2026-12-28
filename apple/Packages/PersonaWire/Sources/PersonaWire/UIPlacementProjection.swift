@@ -11,6 +11,13 @@ public enum AppleUIPlacementScope: String, CaseIterable, Sendable {
         }
     }
 
+    public var wireHost: UIPlacementHost {
+        switch self {
+        case .iPhone, .iPad: .ios
+        case .mac: .macos
+        }
+    }
+
     fileprivate var layers: [UIPlacementScope] {
         [UIPlacementScope("global"), UIPlacementScope(self == .iPhone ? "compact" : "regular"), UIPlacementScope(rawValue)]
     }
@@ -32,20 +39,28 @@ public struct UIPlacementRegion: Sendable {
     let entryVariants: [UIPlacementID: Set<UIPlacementEntryVariantID>]
     let defaultOrder: [UIPlacementID]
     let protectedEntries: Set<UIPlacementID>
+    public let released: [UIPlacementResolvedEntry]
+    public let defaultCountRule: UIPlacementCountRule
     private let acceptsEntry: @Sendable (UIPlacementID) -> Bool
 
     public init(id: UIPlacementRegionID, entries: Set<UIPlacementID>, variants: Set<UIPlacementVariantID> = [],
-                entryVariants: [UIPlacementID: Set<UIPlacementEntryVariantID>] = [:]) {
+                entryVariants: [UIPlacementID: Set<UIPlacementEntryVariantID>] = [:],
+                released: [UIPlacementResolvedEntry] = [],
+                defaultCountRule: UIPlacementCountRule = .none) {
         self.id = id
         self.entries = entries
         self.variants = variants
         self.entryVariants = entryVariants
         defaultOrder = []
         protectedEntries = []
+        self.released = released
+        self.defaultCountRule = defaultCountRule
         acceptsEntry = { entries.contains($0) }
     }
 
-    public init(id: UIPlacementRegionID, defaultOrder: [UIPlacementID], protectedEntries: Set<UIPlacementID>) {
+    public init(id: UIPlacementRegionID, defaultOrder: [UIPlacementID], protectedEntries: Set<UIPlacementID>,
+                released: [UIPlacementResolvedEntry] = [],
+                defaultCountRule: UIPlacementCountRule = .none) {
         self.id = id
         self.defaultOrder = defaultOrder
         self.protectedEntries = protectedEntries
@@ -53,6 +68,8 @@ public struct UIPlacementRegion: Sendable {
         self.entries = entries
         variants = []
         entryVariants = [:]
+        self.released = released
+        self.defaultCountRule = defaultCountRule
         acceptsEntry = { entries.contains($0) }
     }
 
@@ -63,6 +80,8 @@ public struct UIPlacementRegion: Sendable {
         entryVariants = [:]
         defaultOrder = []
         protectedEntries = []
+        released = []
+        defaultCountRule = .none
         self.acceptsEntry = acceptsEntry
     }
 
@@ -79,6 +98,20 @@ public struct UIPlacementProjection: Equatable, Sendable {
         public let slot: UIPlacementSlotID?
         public let variant: UIPlacementEntryVariantID?
         public let deviceVisibility: UIPlacementVisibility?
+        public let source: UIPlacementResolvedSource?
+
+        public init(id: UIPlacementID, visibility: UIPlacementVisibility, group: String? = nil,
+                    slot: UIPlacementSlotID? = nil, variant: UIPlacementEntryVariantID? = nil,
+                    deviceVisibility: UIPlacementVisibility? = nil,
+                    source: UIPlacementResolvedSource? = nil) {
+            self.id = id
+            self.visibility = visibility
+            self.group = group
+            self.slot = slot
+            self.variant = variant
+            self.deviceVisibility = deviceVisibility
+            self.source = source
+        }
     }
 
     public let entries: [Entry]
@@ -87,6 +120,9 @@ public struct UIPlacementProjection: Equatable, Sendable {
     public let pinnedDeviceEntries: [UIPlacementID]
     public let limit: Int?
     public let variant: UIPlacementVariantID?
+    public let countRule: UIPlacementCountRule?
+    public let indent: UIPlacementIndent?
+    public let mount: UIPlacementMountID?
 
     public func visibility(of id: UIPlacementID) -> UIPlacementVisibility? {
         entries.first { $0.id == id }?.visibility
@@ -95,6 +131,148 @@ public struct UIPlacementProjection: Equatable, Sendable {
     /// The explicit visibility choice written for this device scope.
     public func deviceVisibility(of id: UIPlacementID) -> UIPlacementVisibility? {
         entries.first { $0.id == id }?.deviceVisibility
+    }
+
+    /// Consumes a server-resolved region (`resolved`) directly without re-running inheritance or ordering.
+    public init(resolved: UIPlacementResolvedBucket, layout: UIPlacementLayout? = nil,
+                recommendation: UIPlacementRecommendation? = nil,
+                scope: AppleUIPlacementScope, region: UIPlacementRegion, entryPresentation: Bool = true) {
+        entryChoices = entryPresentation ? (recommendation?.entryChoices ?? []).filter {
+            $0.scope.rawValue == scope.rawValue && $0.regionId == region.id
+        } : []
+        let localOverrides = layout.map {
+            Self.combine(scope.buckets($0.overrides, in: region.id).filter { $0.scope.rawValue == scope.rawValue })
+        } ?? []
+        let bindingGroups: [UIPlacementID: String] = recommendation.map { rec in
+            Dictionary(
+                Self.combine(scope.buckets(rec.baseline, in: region.id)).compactMap { entry in
+                    entry.binding?.group.map { (entry.id, $0) }
+                },
+                uniquingKeysWith: { _, newer in newer }
+            )
+        } ?? [:]
+        entries = resolved.entries.compactMap { entry in
+            guard region.contains(entry.id) else { return nil }
+            if case .unknown = entry.visibility { return nil }
+            let deviceVisibility = localOverrides.first { $0.id == entry.id }?.visibility
+            return Entry(
+                id: entry.id,
+                visibility: region.protectedEntries.contains(entry.id) ? .pinned : entry.visibility,
+                group: bindingGroups[entry.id],
+                slot: entryPresentation ? entry.slot : nil,
+                variant: entryPresentation ? entry.variant : nil,
+                deviceVisibility: deviceVisibility,
+                source: entry.source
+            )
+        }
+        pinnedDeviceEntries = entries.compactMap { $0.deviceVisibility == .pinned ? $0.id : nil }
+        limit = resolved.limit
+        variant = resolved.variant.flatMap { region.variants.isEmpty || region.variants.contains($0) ? $0 : nil }
+        countRule = resolved.countRule
+        indent = resolved.indent
+        mount = resolved.mount
+    }
+
+    /// Offline and legacy-server fallback: merges a region's released constants with an optional `effective` bucket
+    /// when server `resolved` is absent. Unadopted entries keep their released order and visibility; adopted bound
+    /// entries permute only within their own occupied slots, and unbound dormant choices never activate.
+    public static func mergeReleasedWithEffective(
+        released: [UIPlacementResolvedEntry],
+        effective: UIPlacementBucket?,
+        overrides: [UIPlacementBucket] = [],
+        scope: AppleUIPlacementScope,
+        region: UIPlacementRegion,
+        countRule: UIPlacementCountRule? = nil,
+        entryPresentation: Bool = true
+    ) -> UIPlacementResolvedBucket {
+        let overrideIDs = Set(Self.combine(overrides).compactMap { entry -> UIPlacementID? in
+            (entry.visibility != nil || entry.slot != nil || entry.variant != nil) ? entry.id : nil
+        })
+        let boundEffective = (effective?.entries ?? []).filter { entry in
+            region.contains(entry.id) && scope.implements(entry)
+        }
+        let boundByID = Dictionary(uniqueKeysWithValues: boundEffective.map { ($0.id, $0) })
+
+        var baseOrder: [UIPlacementID] = []
+        var mergedByID: [UIPlacementID: UIPlacementResolvedEntry] = [:]
+        for item in released where region.contains(item.id) {
+            if mergedByID[item.id] == nil { baseOrder.append(item.id) }
+            if let eff = boundByID[item.id] {
+                let visibility: UIPlacementVisibility
+                if let v = eff.visibility, case .unknown = v {
+                    visibility = item.visibility
+                } else {
+                    visibility = eff.visibility ?? item.visibility
+                }
+                mergedByID[item.id] = UIPlacementResolvedEntry(
+                    id: item.id,
+                    visibility: region.protectedEntries.contains(item.id) ? .pinned : visibility,
+                    slot: entryPresentation ? (eff.slot ?? item.slot) : nil,
+                    variant: entryPresentation ? (eff.variant ?? item.variant) : nil,
+                    source: overrideIDs.contains(item.id) ? .override : .adopted
+                )
+            } else {
+                mergedByID[item.id] = UIPlacementResolvedEntry(
+                    id: item.id,
+                    visibility: region.protectedEntries.contains(item.id) ? .pinned : item.visibility,
+                    slot: entryPresentation ? item.slot : nil,
+                    variant: entryPresentation ? item.variant : nil,
+                    source: .released
+                )
+            }
+        }
+        for eff in boundEffective where mergedByID[eff.id] == nil {
+            guard let visibility = eff.visibility else { continue }
+            if case .unknown = visibility { continue }
+            baseOrder.append(eff.id)
+            mergedByID[eff.id] = UIPlacementResolvedEntry(
+                id: eff.id,
+                visibility: region.protectedEntries.contains(eff.id) ? .pinned : visibility,
+                slot: entryPresentation ? eff.slot : nil,
+                variant: entryPresentation ? eff.variant : nil,
+                source: overrideIDs.contains(eff.id) ? .override : .adopted
+            )
+        }
+
+        // Permute only positions occupied by bound effective entries; unadopted released entries stay in place.
+        let adoptedRankingSource = (effective?.order?.isEmpty == false ? effective?.order : nil) ?? boundEffective.map(\.id)
+        var seen = Set<UIPlacementID>()
+        let rankedAdopted = adoptedRankingSource.filter { boundByID[$0] != nil && seen.insert($0).inserted }
+        if !rankedAdopted.isEmpty {
+            let participating = Set(rankedAdopted)
+            var next = rankedAdopted.makeIterator()
+            for idx in baseOrder.indices where participating.contains(baseOrder[idx]) {
+                if let replacement = next.next() { baseOrder[idx] = replacement }
+            }
+        }
+
+        return UIPlacementResolvedBucket(
+            scope: UIPlacementScope(scope.rawValue),
+            regionId: region.id,
+            mount: nil,
+            countRule: countRule ?? region.defaultCountRule,
+            limit: effective?.limit,
+            variant: effective?.variant,
+            indent: effective?.indent,
+            entries: baseOrder.compactMap { mergedByID[$0] }
+        )
+    }
+
+    /// Builds a scoped `UIPlacementBucket` from `layout`'s baseline + overrides when the server omitted `effective`
+    /// (for example on a PATCH receipt immediate preview or an older Hub).
+    static func effectiveBucket(from layout: UIPlacementLayout, scope: AppleUIPlacementScope,
+                                region: UIPlacementRegion) -> UIPlacementBucket {
+        let accepted = scope.buckets(layout.baseline, in: region.id) + scope.buckets(layout.overrides, in: region.id)
+        let entries = Self.combine(accepted)
+        return UIPlacementBucket(
+            scope: UIPlacementScope(scope.rawValue),
+            regionId: region.id,
+            entries: entries,
+            order: entries.map(\.id),
+            limit: accepted.reversed().lazy.compactMap(\.limit).first,
+            variant: accepted.reversed().lazy.compactMap(\.variant).first,
+            indent: accepted.reversed().lazy.compactMap(\.indent).first
+        )
     }
 
     public init(layout: UIPlacementLayout, recommendation: UIPlacementRecommendation,
@@ -118,6 +296,9 @@ public struct UIPlacementProjection: Equatable, Sendable {
         pinnedDeviceEntries = entries.compactMap { $0.deviceVisibility == .pinned ? $0.id : nil }
         limit = accepted.reversed().lazy.compactMap(\.limit).first
         variant = accepted.reversed().lazy.compactMap(\.variant).first(where: region.variants.contains)
+        countRule = region.defaultCountRule
+        indent = accepted.reversed().lazy.compactMap(\.indent).first
+        mount = nil
     }
 
     struct EditEntry: Equatable, Sendable {
@@ -196,326 +377,163 @@ public extension UIPlacementPresetID {
     static let compactFocus = UIPlacementPresetID("compact_focus")
 }
 
-/// One real leaf difference between the current effective layout and a server-advertised preset.
-public struct UIPlacementPresetChange: Equatable, Hashable, Sendable {
+/// Pure presentation grouping of server-computed `UIPlacementPlanChange` rows within one region.
+public struct UIPlacementPlanRegionGroup: Equatable, Identifiable, Sendable {
+    public var id: UIPlacementRegionID { regionId }
     public let regionId: UIPlacementRegionID
-    /// Set for an entry leaf; nil for a region leaf such as `limit`.
-    public let entryId: UIPlacementID?
-    public let leaf: UIPlacementLeaf
-    /// `global` for the product-wide `core/message.background-activity` switch; the client scope otherwise.
-    public let targetScope: UIPlacementScope
-    public let isGlobalProductSwitch: Bool
-    public let currentVisibility: UIPlacementVisibility?
-    public let targetVisibility: UIPlacementVisibility?
-    public let currentLimit: Int?
-    public let targetLimit: Int?
-    /// True when the user already has an explicit override (exact or ancestor) for this leaf at `targetScope`.
-    public let overwritesUserOverride: Bool
-    /// True when the entry is not yet adopted in this scope and needs a binding confirmation in the same batch.
-    public let requiresBindingAdoption: Bool
+    public let changes: [UIPlacementPlanChange]
 
-    public init(regionId: UIPlacementRegionID, entryId: UIPlacementID? = nil, leaf: UIPlacementLeaf,
-                targetScope: UIPlacementScope, isGlobalProductSwitch: Bool = false,
-                currentVisibility: UIPlacementVisibility? = nil, targetVisibility: UIPlacementVisibility? = nil,
-                currentLimit: Int? = nil, targetLimit: Int? = nil,
-                overwritesUserOverride: Bool = false, requiresBindingAdoption: Bool = false) {
-        self.regionId = regionId
-        self.entryId = entryId
-        self.leaf = leaf
-        self.targetScope = targetScope
-        self.isGlobalProductSwitch = isGlobalProductSwitch
-        self.currentVisibility = currentVisibility
-        self.targetVisibility = targetVisibility
-        self.currentLimit = currentLimit
-        self.targetLimit = targetLimit
-        self.overwritesUserOverride = overwritesUserOverride
-        self.requiresBindingAdoption = requiresBindingAdoption
+    public var safeChanges: [UIPlacementPlanChange] { changes.filter(\.defaultSelected) }
+    public var overrideChanges: [UIPlacementPlanChange] { changes.filter { $0.state == .overrides } }
+    public var dormantChanges: [UIPlacementPlanChange] { changes.filter { $0.state == .dormant } }
+    public var customChanges: [UIPlacementPlanChange] { changes.filter { !$0.defaultSelected } }
+}
+
+public extension UIPlacementPlanChange {
+    /// Server-computed `new` and `update` changes are checked by default; `overrides` and `dormant` require explicit opt-in.
+    var defaultSelected: Bool {
+        state == .new || state == .update
+    }
+
+    var overwritesUserOverride: Bool {
+        state == .overrides
+    }
+
+    var isDormantChoice: Bool {
+        state == .dormant
+    }
+
+    var isGlobalWrite: Bool {
+        writeScope == UIPlacementScope("global")
     }
 }
 
-/// The real leaf diff and single atomic PATCH operations for applying a server-advertised preset in one client scope.
-public struct UIPlacementPresetPlan: Equatable, Sendable {
-    /// False when no snapshot exists, the Hub is older and omits `presets`, or the requested preset ID is absent.
-    public let available: Bool
-    public let presetId: UIPlacementPresetID
-    public let scope: UIPlacementScope
-    public let revision: UIPlacementRevision
-    public let changes: [UIPlacementPresetChange]
-    /// One `adopt_recommendation` confirmation first when needed, then the leaf writes. Empty when already matching.
-    public let operations: [UIPlacementOp]
-    public let overrideCount: Int
-    public let globalChangeCount: Int
+public extension UIPlacementTimelinePlanChange {
+    var defaultSelected: Bool {
+        state == .new || state == .update
+    }
 
-    public init(available: Bool, presetId: UIPlacementPresetID, scope: UIPlacementScope,
-                revision: UIPlacementRevision, changes: [UIPlacementPresetChange] = [],
-                operations: [UIPlacementOp] = [], overrideCount: Int = 0, globalChangeCount: Int = 0) {
-        self.available = available
-        self.presetId = presetId
-        self.scope = scope
-        self.revision = revision
-        self.changes = changes
-        self.operations = operations
-        self.overrideCount = overrideCount
-        self.globalChangeCount = globalChangeCount
+    var overwritesUserOverride: Bool {
+        state == .overrides
+    }
+
+    var isDormantChoice: Bool {
+        state == .dormant
+    }
+
+    var isGlobalWrite: Bool {
+        writeScope == UIPlacementScope("global")
     }
 }
 
-public extension UIPlacementProjection {
-    /// Product-wide switches that always write to `global` when applied by a preset (matches server `presets.go`).
-    private static let presetGlobalEntryIDs: Set<UIPlacementID> = [UIPlacementID("core/message.background-activity")]
-
-    private struct PresetEffectiveState {
-        let entries: [UIPlacementEntry]
-        let limit: Int?
+public extension UIPlacementPlan {
+    var timelineChangesList: [UIPlacementTimelinePlanChange] {
+        timelineChanges ?? []
     }
 
-    private struct PresetRecommendationState {
-        let defined: Bool
-        let entries: [UIPlacementID: UIPlacementEntry]
-        let choices: [UIPlacementID: UIPlacementEntryChoices]
+    var safeTimelineChanges: [UIPlacementTimelinePlanChange] {
+        timelineChangesList.filter(\.defaultSelected)
     }
 
-    /// Plan the real leaf diff and single atomic `UIPlacementPatch` operations for applying a server-advertised
-    /// preset (default: `compact_focus`) in this Apple client's scope.
-    ///
-    /// Mirrors server `presets.go` and Web `planPresetApply`:
-    /// - `core/message.background-activity` always writes to `global`; every other leaf writes to the client scope.
-    ///   The product switch is judged by the client's full effective state; narrower visibility overrides that shadow
-    ///   the global value are cleared in the same protected batch.
-    /// - Entries not yet adopted in the target scope prepend one `adopt_recommendation` binding confirmation.
-    /// - The plan is unavailable on older Hubs without `presets` or when the requested preset ID is absent.
-    /// - Leaves that already match the current effective layout are omitted; an already matching layout is a no-op.
-    static func planPresetApply(layout: UIPlacementLayout, recommendation: UIPlacementRecommendation,
-                                scope: AppleUIPlacementScope,
-                                presetId: UIPlacementPresetID = .compactFocus) -> UIPlacementPresetPlan {
-        let targetScope = UIPlacementScope(scope.rawValue)
-        let unavailable = UIPlacementPresetPlan(available: false, presetId: presetId, scope: targetScope,
-                                                revision: layout.revision)
-        guard !presetId.rawValue.isEmpty,
-              let preset = recommendation.presets?.first(where: { $0.id == presetId }),
-              !scope.layers.isEmpty else { return unavailable }
+    var customTimelineChanges: [UIPlacementTimelinePlanChange] {
+        timelineChangesList.filter { !$0.defaultSelected }
+    }
 
-        let global = UIPlacementScope("global")
-        var changes: [UIPlacementPresetChange] = []
-        var leafOps: [UIPlacementOp] = []
-        var adoptionConfirmations: [UIPlacementConfirmation] = []
+    var hasAnyChanges: Bool {
+        !changes.isEmpty || !timelineChangesList.isEmpty
+    }
 
-        for presetBucket in preset.overrides {
-            let regionId = presetBucket.regionId
+    var totalChangeCount: Int {
+        changes.count + timelineChangesList.count
+    }
 
-            // A region limit leaf always writes to the client scope.
-            if let limit = presetBucket.limit {
-                let rec = presetRecommendation(recommendation, scope: targetScope, regionId: regionId)
-                if rec.defined {
-                    let current = presetEffective(layout: layout, recommendation: recommendation,
-                                                  scope: targetScope, regionId: regionId)
-                    if current.limit != limit {
-                        changes.append(UIPlacementPresetChange(
-                            regionId: regionId, leaf: .limit, targetScope: targetScope,
-                            currentLimit: current.limit, targetLimit: limit,
-                            overwritesUserOverride: presetHasLimitOverride(layout, scope: targetScope, regionId: regionId)))
-                        leafOps.append(.setLimit(UIPlacementSetLimit(
-                            target: UIPlacementTarget(scope: targetScope, regionId: regionId), limit: limit)))
-                    }
-                }
+    func containsKey(_ key: String) -> Bool {
+        changes.contains { $0.key == key } || timelineChangesList.contains { $0.key == key }
+    }
+
+    /// Opaque keys checked by default (`new` and `update` states). Clients never parse or construct keys.
+    var defaultSelection: Set<String> {
+        var keys = Set(changes.filter(\.defaultSelected).map(\.key))
+        for change in timelineChanges ?? [] where change.defaultSelected {
+            keys.insert(change.key)
+        }
+        return keys
+    }
+
+    var safeCount: Int {
+        changes.count(where: \.defaultSelected) + (timelineChanges?.count(where: \.defaultSelected) ?? 0)
+    }
+
+    var overrideCount: Int {
+        changes.count(where: \.overwritesUserOverride) + (timelineChanges?.count(where: \.overwritesUserOverride) ?? 0)
+    }
+
+    var dormantCount: Int {
+        changes.count(where: \.isDormantChoice) + (timelineChanges?.count(where: \.isDormantChoice) ?? 0)
+    }
+
+    var globalChangeCount: Int {
+        changes.count(where: \.isGlobalWrite) + (timelineChanges?.count(where: \.isGlobalWrite) ?? 0)
+    }
+
+    /// Preserves the server's region and change ordering for preview presentation.
+    var regions: [UIPlacementPlanRegionGroup] {
+        var order: [UIPlacementRegionID] = []
+        var grouped: [UIPlacementRegionID: [UIPlacementPlanChange]] = [:]
+        for change in changes {
+            if grouped[change.regionId] == nil { order.append(change.regionId) }
+            grouped[change.regionId, default: []].append(change)
+        }
+        return order.map { UIPlacementPlanRegionGroup(regionId: $0, changes: grouped[$0] ?? []) }
+    }
+
+    /// Selects opaque server keys in server order across placement and timeline changes without parsing or rewriting keys.
+    func selectedKeys(from selection: Set<String>) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for change in changes where selection.contains(change.key) && seen.insert(change.key).inserted {
+            result.append(change.key)
+        }
+        for change in timelineChanges ?? [] where selection.contains(change.key) && seen.insert(change.key).inserted {
+            result.append(change.key)
+        }
+        return result
+    }
+
+    /// Drops changes this client cannot display (unknown regions, unknown entries, unknown leaves, and unknown
+    /// timeline classes/positions) and strips unknown entry IDs from order changes while keeping `owner`,
+    /// `revision`, `scope`, `source`, `planDigest`, and every kept change's opaque `key` verbatim.
+    func filteringDisplayable(regions: [UIPlacementRegion]) -> UIPlacementPlan {
+        let byID = Dictionary(regions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let filteredChanges = changes.compactMap { change -> UIPlacementPlanChange? in
+            guard let region = byID[change.regionId] else { return nil }
+            if case .unknown = change.leaf { return nil }
+            if let entryId = change.id, !region.contains(entryId) { return nil }
+            guard change.leaf == .order else { return change }
+            var filtered = change
+            if let currentOrder = filtered.current?.order {
+                filtered.current?.order = currentOrder.filter { region.contains($0) }
             }
-
-            // Entry visibility leaves: the global product switch stays global; all others write to the client scope.
-            for presetEntry in presetBucket.entries ?? [] {
-                guard let visibility = presetEntry.visibility,
-                      UIPlacementVisibility.all.contains(visibility) else { continue }
-                let isGlobalProductSwitch = presetGlobalEntryIDs.contains(presetEntry.id)
-                let leafScope = isGlobalProductSwitch ? global : targetScope
-                let rec = presetRecommendation(recommendation, scope: leafScope, regionId: regionId)
-                guard rec.defined,
-                      let recEntry = rec.entries[presetEntry.id],
-                      let binding = recEntry.binding,
-                      presetHostsMatchScope(targetScope, hosts: binding.hosts) else { continue }
-                if let allowed = rec.choices[presetEntry.id]?.visibilities, !allowed.contains(visibility) { continue }
-
-                if isGlobalProductSwitch {
-                    // The global product switch can be shadowed by narrower scope overrides in the client's
-                    // inheritance chain. Judge the change by the client's full effective state and clear every
-                    // narrower visibility override in the same protected batch.
-                    let targetCurrent = presetEffective(layout: layout, recommendation: recommendation,
-                                                        scope: targetScope, regionId: regionId)
-                    let curEntry = targetCurrent.entries.first { entry in
-                        entry.id == presetEntry.id
-                            && entry.binding.map { presetHostsMatchScope(targetScope, hosts: $0.hosts) } == true
-                    }
-                    let globalCurrent = presetEffective(layout: layout, recommendation: recommendation,
-                                                        scope: global, regionId: regionId)
-                    let globalVisibility = globalCurrent.entries.first { $0.id == presetEntry.id }?.visibility
-                    // The global leaf write requires an accepted binding at the global scope itself; a binding
-                    // that exists only in a narrower layer cannot authorize set_visibility on global.
-                    let globalEntry = globalCurrent.entries.first { entry in
-                        entry.id == presetEntry.id
-                            && entry.binding.map { presetHostsMatchScope(targetScope, hosts: $0.hosts) } == true
-                    }
-                    let narrowOverrides = presetVisibilityOverrideScopes(
-                        layout, scope: targetScope, regionId: regionId, entryId: presetEntry.id)
-                    let currentVisibility = curEntry?.visibility
-                    guard currentVisibility != visibility
-                        || (globalVisibility != visibility && !narrowOverrides.isEmpty) else { continue }
-
-                    let requiresBindingAdoption = globalEntry == nil
-                    if requiresBindingAdoption {
-                        adoptionConfirmations.append(UIPlacementConfirmation(
-                            target: UIPlacementTarget(scope: leafScope, regionId: regionId, id: presetEntry.id),
-                            leaf: .binding))
-                    }
-                    changes.append(UIPlacementPresetChange(
-                        regionId: regionId, entryId: presetEntry.id, leaf: .visibility, targetScope: leafScope,
-                        isGlobalProductSwitch: true,
-                        currentVisibility: currentVisibility, targetVisibility: visibility,
-                        overwritesUserOverride: presetHasVisibilityOverride(
-                            layout, scope: targetScope, regionId: regionId, entryId: presetEntry.id),
-                        requiresBindingAdoption: requiresBindingAdoption))
-                    leafOps.append(.setVisibility(UIPlacementSetVisibility(
-                        target: UIPlacementTarget(scope: global, regionId: regionId, id: presetEntry.id),
-                        visibility: visibility)))
-                    for narrow in narrowOverrides {
-                        leafOps.append(.clearOverride(UIPlacementClearOverride(
-                            target: UIPlacementTarget(scope: narrow, regionId: regionId, id: presetEntry.id),
-                            leaf: .visibility)))
-                    }
-                    continue
-                }
-
-                let current = presetEffective(layout: layout, recommendation: recommendation,
-                                              scope: leafScope, regionId: regionId)
-                let curEntry = current.entries.first { entry in
-                    entry.id == presetEntry.id
-                        && entry.binding.map { presetHostsMatchScope(leafScope, hosts: $0.hosts) } == true
-                }
-                if let curEntry, curEntry.visibility == visibility { continue }
-                let requiresBindingAdoption = curEntry == nil
-                if requiresBindingAdoption {
-                    adoptionConfirmations.append(UIPlacementConfirmation(
-                        target: UIPlacementTarget(scope: leafScope, regionId: regionId, id: presetEntry.id),
-                        leaf: .binding))
-                }
-                changes.append(UIPlacementPresetChange(
-                    regionId: regionId, entryId: presetEntry.id, leaf: .visibility, targetScope: leafScope,
-                    isGlobalProductSwitch: false,
-                    currentVisibility: curEntry?.visibility, targetVisibility: visibility,
-                    overwritesUserOverride: presetHasVisibilityOverride(
-                        layout, scope: leafScope, regionId: regionId, entryId: presetEntry.id),
-                    requiresBindingAdoption: requiresBindingAdoption))
-                leafOps.append(.setVisibility(UIPlacementSetVisibility(
-                    target: UIPlacementTarget(scope: leafScope, regionId: regionId, id: presetEntry.id),
-                    visibility: visibility)))
+            if let targetOrder = filtered.target.order {
+                let keptTarget = targetOrder.filter { region.contains($0) }
+                guard !keptTarget.isEmpty else { return nil }
+                filtered.target.order = keptTarget
             }
+            return filtered
         }
-
-        var operations: [UIPlacementOp] = []
-        if !adoptionConfirmations.isEmpty {
-            operations.append(.adoptRecommendation(UIPlacementAdoptRecommendation(
-                revision: layout.revision, recommendationDigest: recommendation.digest,
-                confirmed: adoptionConfirmations)))
+        let filteredTimeline = timelineChanges?.filter { change in
+            if case .unknown = change.classId { return false }
+            if case .unknown = change.target { return false }
+            return true
         }
-        operations.append(contentsOf: leafOps)
-        return UIPlacementPresetPlan(
-            available: true, presetId: presetId, scope: targetScope, revision: layout.revision,
-            changes: changes, operations: operations,
-            overrideCount: changes.filter(\.overwritesUserOverride).count,
-            globalChangeCount: changes.filter(\.isGlobalProductSwitch).count)
-    }
-
-    private static func presetScopeLayers(_ scope: UIPlacementScope) -> [UIPlacementScope] {
-        if scope.rawValue == "global" { return [scope] }
-        return AppleUIPlacementScope(rawValue: scope.rawValue)?.layers ?? []
-    }
-
-    private static func presetHostsMatchScope(_ scope: UIPlacementScope, hosts: [String]) -> Bool {
-        guard let separator = scope.rawValue.firstIndex(of: ":") else { return !hosts.isEmpty }
-        return hosts.contains(String(scope.rawValue[..<separator]))
-    }
-
-    private static func presetEffective(layout: UIPlacementLayout, recommendation: UIPlacementRecommendation,
-                                        scope: UIPlacementScope, regionId: UIPlacementRegionID) -> PresetEffectiveState {
-        let layers = presetScopeLayers(scope)
-        let accepted = layers.flatMap { layer in
-            layout.baseline.filter { $0.scope == layer && $0.regionId == regionId }
-        } + layers.flatMap { layer in
-            layout.overrides.filter { $0.scope == layer && $0.regionId == regionId }
-        }
-        let available = layers.flatMap { layer in
-            recommendation.baseline.filter { $0.scope == layer && $0.regionId == regionId }
-        }
-        var activeHosts: [UIPlacementID: [String]] = [:]
-        for bucket in available {
-            for entry in bucket.entries ?? [] {
-                if let binding = entry.binding { activeHosts[entry.id] = binding.hosts }
-            }
-        }
-        let entries = combine(accepted).compactMap { entry -> UIPlacementEntry? in
-            guard let binding = entry.binding, let visibility = entry.visibility,
-                  UIPlacementVisibility.all.contains(visibility),
-                  let hosts = activeHosts[entry.id] else { return nil }
-            return UIPlacementEntry(
-                id: entry.id,
-                binding: UIPlacementBinding(group: binding.group, hosts: binding.hosts.filter(hosts.contains)),
-                visibility: visibility, slot: entry.slot, variant: entry.variant)
-        }
-        return PresetEffectiveState(entries: entries, limit: accepted.reversed().compactMap(\.limit).first)
-    }
-
-    private static func presetRecommendation(_ recommendation: UIPlacementRecommendation,
-                                             scope: UIPlacementScope,
-                                             regionId: UIPlacementRegionID) -> PresetRecommendationState {
-        let layers = presetScopeLayers(scope)
-        let buckets = layers.flatMap { layer in
-            recommendation.baseline.filter { $0.scope == layer && $0.regionId == regionId }
-        }
-        var entries: [UIPlacementID: UIPlacementEntry] = [:]
-        for entry in combine(buckets) { entries[entry.id] = entry }
-        var choices: [UIPlacementID: UIPlacementEntryChoices] = [:]
-        for layer in layers {
-            for choice in recommendation.entryChoices ?? [] where choice.scope == layer && choice.regionId == regionId {
-                let previous = choices[choice.id]
-                choices[choice.id] = UIPlacementEntryChoices(
-                    scope: choice.scope, regionId: regionId, id: choice.id,
-                    slots: choice.slots ?? previous?.slots,
-                    variants: choice.variants ?? previous?.variants,
-                    visibilities: choice.visibilities ?? previous?.visibilities)
-            }
-        }
-        return PresetRecommendationState(defined: !buckets.isEmpty, entries: entries, choices: choices)
-    }
-
-    private static func presetHasLimitOverride(_ layout: UIPlacementLayout, scope: UIPlacementScope,
-                                               regionId: UIPlacementRegionID) -> Bool {
-        let layers = presetScopeLayers(scope)
-        return layout.overrides.contains { bucket in
-            bucket.regionId == regionId && layers.contains(bucket.scope) && bucket.limit != nil
-        }
-    }
-
-    private static func presetHasVisibilityOverride(_ layout: UIPlacementLayout, scope: UIPlacementScope,
-                                                    regionId: UIPlacementRegionID, entryId: UIPlacementID) -> Bool {
-        let layers = presetScopeLayers(scope)
-        return layout.overrides.contains { bucket in
-            bucket.regionId == regionId && layers.contains(bucket.scope)
-                && (bucket.entries ?? []).contains { entry in
-                    entry.id == entryId && entry.visibility.map { UIPlacementVisibility.all.contains($0) } == true
-                }
-        }
-    }
-
-    /// Scopes narrower than `global` in `scope`'s inheritance chain that hold an explicit visibility override for
-    /// this entry; their `clear_override` leaves are returned in layer order.
-    private static func presetVisibilityOverrideScopes(_ layout: UIPlacementLayout, scope: UIPlacementScope,
-                                                       regionId: UIPlacementRegionID,
-                                                       entryId: UIPlacementID) -> [UIPlacementScope] {
-        let global = UIPlacementScope("global")
-        return presetScopeLayers(scope).filter { $0 != global }.filter { layer in
-            layout.overrides.contains { bucket in
-                bucket.scope == layer && bucket.regionId == regionId
-                    && (bucket.entries ?? []).contains { entry in
-                        entry.id == entryId && entry.visibility.map { UIPlacementVisibility.all.contains($0) } == true
-                    }
-            }
-        }
+        return UIPlacementPlan(
+            owner: owner,
+            revision: revision,
+            scope: scope,
+            source: source,
+            planDigest: planDigest,
+            changes: filteredChanges,
+            timelineChanges: filteredTimeline
+        )
     }
 }

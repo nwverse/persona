@@ -12,15 +12,34 @@ import { chosenManager, defaultKnown, defaultManager, MANAGER_HEADER, managerHea
 import type { AssistantInfo, ItemsPage } from "./types";
 
 export const PAGE = "turns=2&fold_work=1&lazy_images=1";
+
+export interface ItemsTimelineQuery {
+  meta?: boolean;
+  /** undefined/null: no effective policy, so the legacy fold_background path remains in use. "" means a policy with
+   *  every class outside; a nonempty value selects exactly those classes and never adds fold_background. */
+  foldClasses?: string | null;
+}
+
+export function itemsPageQuery(foldBackground = false, timeline?: ItemsTimelineQuery): string {
+  let query = PAGE;
+  if (timeline?.meta) query += "&timeline_meta=1";
+  const classes = timeline?.foldClasses;
+  if (classes) query += `&fold_classes=${classes}`;
+  else if (classes == null && foldBackground) query += "&fold_background=1";
+  return query;
+}
+
 const MAX_AGE_MS = 15_000;
 type AssistantContext = { owner: string; token: string; page: string; route: string };
-type AssistantAnswer = { body: AssistantInfo; etag: string | null | undefined };
+type MainRoute = Pick<AssistantInfo, "manager" | "main" | "main_machine_id" | "main_background_folded" | "main_background_to_notifications"> & { startup_route: true };
+type EarlyProfile = MainRoute | (AssistantInfo & { startup_route?: false });
+type AssistantAnswer = { body: EarlyProfile; etag: string | null | undefined };
 type EarlyContext = AssistantContext & {
   lang: ReturnType<typeof preferredLanguage>;
   at: number;
 };
 let assistant: (EarlyContext & { answer: Promise<AssistantAnswer> }) | undefined;
-let items: (EarlyContext & { path: string; itemRoute: string; foldBackground: boolean; answer: Promise<ItemsPage> }) | undefined;
+let items: (EarlyContext & { path: string; itemRoute: string; query: string; answer: Promise<ItemsPage> }) | undefined;
 let pendingItemReads: Set<string> | undefined;
 
 function readEarly<T>(path: string, { owner, token, lang }: EarlyContext, route: string, onOK?: (headers: Headers) => void): Promise<T> {
@@ -53,10 +72,10 @@ function startItems(context: EarlyContext, mid: string, sid: string, readPaths?:
   if (readPaths?.has(path)) return;
   const itemRoute = managerHeaderFor(path) ?? "";
   const at = Date.now();
-  const query = foldBackground ? `${PAGE}&fold_background=1` : PAGE;
+  const query = itemsPageQuery(foldBackground);
   const answer = readEarly<ItemsPage>(`${path}/items?${query}`, context, itemRoute);
   void answer.catch(() => {});
-  items = { ...context, at, path, itemRoute, foldBackground, answer };
+  items = { ...context, at, path, itemRoute, query, answer };
 }
 
 function startupContext(): EarlyContext | undefined {
@@ -75,7 +94,7 @@ function startupContext(): EarlyContext | undefined {
 function canTakePreload(preload: PersonaEarlyReads, context: EarlyContext): boolean {
   return preload.v === 1 && preload.token === context.token && preload.lang === context.lang
     && preload.manager === context.route && preload.base === BASE && preload.instance === clientInstance
-    && preload.assistant.url === `${BASE}/api/v1/assistant` && context.at - preload.assistant.at <= MAX_AGE_MS;
+    && preload.assistant.url === `${BASE}/api/v1/assistant?startup=1&view=main-route` && context.at - preload.assistant.at <= MAX_AGE_MS;
 }
 
 function decodeAssistant(wire: EarlyWire | null): AssistantAnswer {
@@ -84,12 +103,12 @@ function decodeAssistant(wire: EarlyWire | null): AssistantAnswer {
     throw new ApiError(wire.status || 401, t("lib-api.hub_no_response"), {}, false);
   }
   if (wire.status !== 200) throw new ApiError(wire.status, `HTTP ${wire.status}`, {}, false);
-  return { body: compatibleEnvelope(JSON.parse(wire.text) as AssistantInfo), etag: wire.etag };
+  return { body: compatibleEnvelope(JSON.parse(wire.text) as EarlyProfile), etag: wire.etag };
 }
 
 function readAssistantEarly(context: EarlyContext): Promise<AssistantAnswer> {
   let etag: string | null | undefined;
-  return readEarly<AssistantInfo>("/assistant", context, context.route, (headers) => {
+  return readEarly<EarlyProfile>("/assistant?startup=1&view=main-route", context, context.route, (headers) => {
     etag = headers.get("ETag");
   }).then((body) => ({ body, etag }));
 }
@@ -123,8 +142,10 @@ export function startEarlyReads(): void {
       if (!body.main || !isMainConversationAddress() || !matches(context, currentContext(credentialOwner()), preferredLanguage())) return;
       const manager = context.route || (defaultKnown() ? defaultManager() : "");
       if (manager && body.manager && body.manager !== manager) return;
-      const mid = mainConversationMachine(body);
-      if (mid) startItems(context, mid, body.main, readPaths);
+      const mid = body.startup_route ? body.main_machine_id : mainConversationMachine(body);
+      // Match ChatView's main-page query when the profile supplies the fold preference.
+      if (mid) startItems(context, mid, body.main, readPaths,
+        body.main_background_folded === true && !body.main_background_to_notifications);
     }).catch(() => {}).finally(() => {
       if (pendingItemReads === readPaths) pendingItemReads = undefined;
     });
@@ -156,15 +177,21 @@ export function prefetchSessionItems(mid: string, sid: string): void {
   startItems(context, mid, sid);
 }
 
-export function takeEarlyItems(path: string, owner: string, { replacing = false, foldBackground = false } = {}): Promise<ItemsPage> | undefined {
+export function takeEarlyItems(
+  path: string, owner: string,
+  { replacing = false, foldBackground = false, query, peek }: { replacing?: boolean; foldBackground?: boolean; query?: string; peek?: boolean } = {},
+): Promise<ItemsPage> | undefined {
   const early = items;
   if (!early) return undefined;
   if (Date.now() - early.at > MAX_AGE_MS) {
     items = undefined;
     return undefined;
   }
-  if (early.path !== path || replacing || early.foldBackground !== foldBackground) return undefined;
-  items = undefined;
+  // Startup and hover reads never request display metadata, so `timeline_meta=1` is the only safe difference: it
+  // does not change the returned items or folds. fold_classes/fold_background differences never match.
+  const expectedQuery = (query ?? itemsPageQuery(foldBackground)).replace("&timeline_meta=1", "");
+  if (early.path !== path || replacing || early.query !== expectedQuery) return undefined;
+  if (!peek) items = undefined;
   if (!matches(early, currentContext(owner)) || early.itemRoute !== (managerHeaderFor(path) ?? "")) return undefined;
   return early.answer;
 }

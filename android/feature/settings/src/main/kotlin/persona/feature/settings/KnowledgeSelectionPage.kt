@@ -20,6 +20,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
@@ -28,7 +29,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.text.KeyboardOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import androidx.navigation3.runtime.NavKey
 import persona.core.contracts.api.ConnectorsManagement
+import persona.core.contracts.api.ExtensionMarkets
 import persona.core.contracts.api.HubConnector
 import persona.core.contracts.api.KnowledgeSelection
 import persona.core.contracts.api.KnowledgeSelectionCandidate
@@ -68,6 +71,8 @@ internal fun KnowledgeSelectionPage(
     api: KnowledgeSelection?,
     connectors: ConnectorsManagement?,
     onBack: () -> Unit,
+    markets: ExtensionMarkets? = null,
+    onNavigate: ((NavKey) -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     if (api == null) {
@@ -177,7 +182,7 @@ internal fun KnowledgeSelectionPage(
                         JRow(
                             title = item.name.ifBlank { item.id.id },
                             subtitle = itemModeTitle(item).let { mode -> "${item.id.source} · $mode" },
-                            value = item.days?.let { stringResource(R.string.settings_knowledge_selection_days_value, it) },
+                            value = item.days?.let { pluralStringResource(R.plurals.settings_knowledge_selection_days_value, it, it) },
                             enabled = state.editable,
                             onClick = { itemEditor = ItemEditor(item, isNew = false) },
                             modifier = Modifier.testTag("knowledge-item-${item.id.id}"),
@@ -235,7 +240,7 @@ internal fun KnowledgeSelectionPage(
                                     subtitleLines = 1,
                                     value = when {
                                         !rule.on -> stringResource(R.string.settings_knowledge_selection_off)
-                                        rule.days != null -> stringResource(R.string.settings_knowledge_selection_days_value, rule.days!!)
+                                        rule.days != null -> pluralStringResource(R.plurals.settings_knowledge_selection_days_value, rule.days!!, rule.days!!)
                                         else -> stringResource(R.string.settings_knowledge_selection_on)
                                     },
                                     enabled = state.editable,
@@ -326,6 +331,7 @@ internal fun KnowledgeSelectionPage(
         LaunchedEffect(sources) { if (source == null && sources?.size == 1) source = sources!!.single().id }
         LaunchedEffect(source) { source?.let { model.loadCandidates(it) } }
         JSheet(onDismiss = { chatPicker = false }, title = stringResource(R.string.settings_knowledge_selection_add_chat_title), scrollable = true) {
+            val historyUnavailable = advertisedSources?.let { !it.available && it.reason == "history_unavailable" } == true
             KnowledgeChatPickerContent(sources, source, state.candidates, state.candidatesLoading,
                 state.candidateUnavailable, state.candidateError, enabled = state.editable,
                 sourceError = sourcesError, onRetrySources = { sourcesRetry++ }, onSource = { source = it },
@@ -333,7 +339,11 @@ internal fun KnowledgeSelectionPage(
                     val item = model.chatItem(it)
                     itemEditor = ItemEditor(item, isNew = state.document?.item(item.id) == null)
                     chatPicker = false
-                }, onRetry = { scope.launch { source?.let { model.loadCandidates(it) } } })
+                }, onRetry = { scope.launch { source?.let { model.loadCandidates(it) } } },
+                historyUnavailable = historyUnavailable,
+                markets = markets,
+                manager = assistant.id.takeIf { it.isNotBlank() },
+                onNavigate = onNavigate?.let { navigate -> { route -> chatPicker = false; navigate(route) } })
         }
     }
 
@@ -412,6 +422,10 @@ internal fun KnowledgeChatPickerContent(
     onSource: (String?) -> Unit,
     onCandidate: (KnowledgeSelectionCandidate) -> Unit,
     onRetry: () -> Unit,
+    historyUnavailable: Boolean = false,
+    markets: ExtensionMarkets? = null,
+    manager: String? = null,
+    onNavigate: ((NavKey) -> Unit)? = null,
 ) {
     var query by rememberSaveable(source) { mutableStateOf("") }
     Column(Modifier.fillMaxWidth().imePadding(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
@@ -419,6 +433,15 @@ internal fun KnowledgeChatPickerContent(
             sourceError != null -> JNotice(sourceError.text(), status = Status.NeedsYou,
                 actionLabel = stringResource(R.string.settings_retry_read), onAction = onRetrySources)
             sources == null -> JLoading()
+            sources.isEmpty() && historyUnavailable && markets != null && onNavigate != null -> {
+                JNotice(stringResource(R.string.settings_knowledge_selection_history_missing))
+                MissingExtensionInstallAction(
+                    extensionId = "knowledge-history",
+                    markets = markets,
+                    manager = manager,
+                    onNavigate = onNavigate,
+                )
+            }
             sources.isEmpty() -> JNotice(stringResource(R.string.settings_knowledge_selection_no_sources))
             source == null -> sources.forEach { connector ->
                 JRow(connector.name, subtitle = connector.account, enabled = enabled, onClick = { onSource(connector.id) })
@@ -446,8 +469,8 @@ internal fun KnowledgeChatPickerContent(
                                     "personal" -> R.string.settings_knowledge_selection_read_personal
                                     else -> R.string.settings_knowledge_selection_read_none
                                 }))
-                                if (candidate.estimate > 0) add(stringResource(R.string.settings_knowledge_selection_estimate, candidate.estimate))
-                                if (candidate.days > 0) add(stringResource(R.string.settings_knowledge_selection_days_value, candidate.days))
+                                if (candidate.estimate > 0) add(pluralStringResource(R.plurals.settings_knowledge_selection_estimate, candidate.estimate, candidate.estimate))
+                                if (candidate.days > 0) add(pluralStringResource(R.plurals.settings_knowledge_selection_days_value, candidate.days, candidate.days))
                             }
                             JRow(candidate.name, subtitle = details.joinToString(" · "), subtitleLines = Int.MAX_VALUE, enabled = enabled,
                                 onClick = { onCandidate(candidate) }, modifier = Modifier.testTag("knowledge-candidate-${candidate.id}"))

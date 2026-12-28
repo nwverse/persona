@@ -1,5 +1,5 @@
 import { Suspense, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { api, credentialOwner, enc, errorText, subscribeCredentialOwner } from "../lib/api";
+import { api, ApiError, credentialOwner, enc, errorText, subscribeCredentialOwner } from "../lib/api";
 import { sessionTitle, stateOf } from "../lib/format";
 import { stateName } from "../lib/state-labels";
 import { openNewAgent } from "../lib/new-agent";
@@ -8,7 +8,9 @@ import { useAgentSessions } from "../lib/sessions";
 import { onHubEvent, refreshTodos, useStore } from "../lib/store";
 import { boardAgentPreset } from "../lib/workspace-agent-preset";
 import { BoardModel, boundCard, columnCards, selectedColumn, type BoardCard, type BoardColumn, type BoardMutation, type BoardState, type Workspace } from "../lib/workspace-board";
-import { autoFocusSession, sessionItem, todoItem, unboundSessions, workLanes, workspaceItem, type WorkItem, type WorkLane } from "../lib/workspace-board-auto";
+import { autoFocusSession, autoViewSessions, sessionItem, todoItem, workLanes, workspaceItem, type WorkItem, type WorkLane } from "../lib/workspace-board-auto";
+import { useHubAgentSearch } from "./palette/hub-agent-search";
+import { HubSearchStatus } from "./palette/HubSearchStatus";
 import { makeSessionLookup } from "../lib/todos";
 import { machinesByID, sessionsByCard, workspacesByCard } from "../lib/workspace-board-index";
 import type { Machine, Session } from "../lib/types";
@@ -23,7 +25,7 @@ const ActivityDialog = lazyOverlay(() => import("./workspace-board/Activity").th
 const CardActivity = lazyPage(() => import("./workspace-board/Activity").then((module) => module.CardActivity));
 import { navigate } from "../lib/router";
 import { openAgent } from "../lib/handoff";
-import { useWorkspaceBoardSetting } from "../lib/workspace-board-setting";
+import { getWorkspaceBoardSetting, useWorkspaceBoardSetting } from "../lib/workspace-board-setting";
 import { CATALOG_POLL_MS } from "../lib/workspace-catalog";
 import { refreshWorkspaceCatalog } from "../lib/workspace-catalog-more";
 import { isResumed } from "../lib/reconnect";
@@ -90,7 +92,14 @@ function BoardNotice({ title, body, action, alert }: { title: string; body: stri
   </div>;
 }
 
-const openHubSettings = () => navigate("/settings?tab=hub");
+// The board's own switch lives once on Capabilities › Agents (#44167). A hub older than the board
+// storage (404) still needs its server updated, which stays in Persona Server settings, so the one
+// existing settings entry keeps its name and chooses the destination from the switch read.
+const openHubSettings = () => {
+  const { error } = getWorkspaceBoardSetting();
+  if (error instanceof ApiError && error.status === 404) navigate("/settings?tab=hub");
+  else navigate("/settings?tab=agents#workflow-board");
+};
 
 /** What /workspace-board says while the board is off: where to turn it on. */
 export function WorkspaceBoardOff() {
@@ -152,6 +161,9 @@ function Board({ onToggleSidebar }: { onToggleSidebar?: () => void }) {
     todo.agents?.some((a) => !a.released_at && a.machine_id === machine)) : todos, [machine, todos]);
   const searchNotes = useTodoSearchNotes(machineTodos, !!board && view === "auto" && !archived && search.trim().length > 0);
   const lookup = useMemo(() => (view === "auto" ? makeSessionLookup(sessions) : undefined), [view, sessions]);
+  // what is typed in the auto view also asks the hub for the Agents beyond the page (#39431)
+  const hub = useHubAgentSearch({ query: search, on: view === "auto" && !archived, loaded: sessions });
+  const found = useMemo(() => hub.finds.map((f) => f.s), [hub.finds]);
   // The auto view filters exactly like the manual one (search, machine, archived), then groups every kind of work:
   // bound workspaces, agent sessions no card claims, and to-dos (#2648).
   const auto = useMemo(() => {
@@ -161,13 +173,11 @@ function Board({ onToggleSidebar }: { onToggleSidebar?: () => void }) {
     const filtered = board.columns.flatMap((c) => columnCards(board, c.id, { search, machine, archived }));
     const items: WorkItem[] = filtered.map((c) => workspaceItem(c, sessionsOf(c)));
     if (!archived) {
-      items.push(...unboundSessions(sessions, filtered)
-        .filter((s) => (!machine || s.machine_id === machine) && match(`${s.title} ${s.cwd} ${s.machine_id}`))
-        .map(sessionItem));
+      items.push(...autoViewSessions(sessions, found, filtered, { query: search, machine }).map(sessionItem));
       items.push(...machineTodos.filter((todo) => match(`${todo.title} ${searchNotes(todo)}`)).map((todo) => todoItem(todo, lookup)));
     }
     return workLanes(items);
-  }, [view, board, search, machine, archived, sessionsOf, sessions, machineTodos, searchNotes, lookup]);
+  }, [view, board, search, machine, archived, sessionsOf, sessions, found, machineTodos, searchNotes, lookup]);
   const activeLane = auto.some((l) => l.lane === columnSelection) ? columnSelection : "needs_you";
   const machineIDs = [...new Set([...machines.map((m) => m.id), ...(board?.cards.map((c) => c.machine_id) ?? [])])];
   const mutate = async (m: BoardMutation) => {
@@ -301,6 +311,7 @@ function Board({ onToggleSidebar }: { onToggleSidebar?: () => void }) {
       <IconButton icon="retry" label={t("workspaceboard.refresh")} onClick={() => void model.refresh(true)} disabled={state.busy} />
     </div>
     {board && view === "manual" && <div className="border-b border-line bg-surface px-4 pb-3 @3xl:hidden"><select aria-label={t("workspaceboard.pick_column")} className={field} disabled={state.busy} value={activeColumn} onChange={(e) => setColumnSelection(e.target.value)}>{board.columns.map((c) => <option key={c.id} value={c.id}>{c.title} · {shown.get(c.id)?.length ?? 0}</option>)}</select></div>}
+    {board && view === "auto" && !archived && search.trim() && <HubSearchStatus search={hub} className="border-b border-line bg-surface px-4" />}
     {board && view === "auto" && <div className="border-b border-line bg-surface px-4 pb-3 @3xl:hidden"><select aria-label={t("workspaceboard.pick_column")} className={field} disabled={state.busy} value={activeLane} onChange={(e) => setColumnSelection(e.target.value)}>{auto.map((l) => <option key={l.lane} value={l.lane}>{laneTitle(l.lane)} · {l.items.length}</option>)}</select></div>}
     {board && view === "manual" && board.batch_cards === true && !state.readonly && boardPlacements.showSelect && <BulkControls board={board} selection={selection} busy={state.busy} archived={archived} onApply={mutate} />}
     {state.canUndo && <div role="status" className="flex shrink-0 flex-wrap items-center gap-3 border-b border-line bg-surface px-4 py-2">

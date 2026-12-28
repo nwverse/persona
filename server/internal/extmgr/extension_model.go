@@ -39,6 +39,9 @@ type bundleRef struct {
 // installExtensionPlan validates and commits the members and main package together; no caller installs the main
 // package as a separate operation afterward. Existing consent fields and permission checks are unchanged.
 func (h *Manager) installExtensionPlan(ctx context.Context, id, previewID, digest string, refs []bundleRef, actor string) (*extension.Extension, error) {
+	if err := h.openHeldModules(ctx, previewID, refs); err != nil {
+		return nil, err
+	}
 	ps := h.extensions
 	ps.packageMu.Lock()
 	defer ps.packageMu.Unlock()
@@ -46,10 +49,27 @@ func (h *Manager) installExtensionPlan(ctx context.Context, id, previewID, diges
 	for _, ref := range refs {
 		consent = append(consent, extension.PreviewRef{PreviewID: ref.PreviewID, Digest: ref.Digest})
 	}
-	if id == "" {
-		return ps.reg.InstallPlan(ctx, previewID, digest, consent, actor)
+	pv := ps.reg.PreviewOf(previewID)
+	guard, err := ps.preparePackageSwap(ctx, ps.packageSwapTargets(id, pv, refs))
+	if err != nil {
+		return nil, err
 	}
-	return ps.reg.UpgradePlan(ctx, id, previewID, digest, consent, actor)
+	if id == "" {
+		p, err := ps.reg.InstallPlan(ctx, previewID, digest, consent, actor)
+		if err != nil {
+			guard.Abort()
+			return nil, err
+		}
+		guard.Complete()
+		return p, nil
+	}
+	p, err := ps.reg.UpgradePlan(ctx, id, previewID, digest, consent, actor)
+	if err != nil {
+		guard.Abort()
+		return nil, err
+	}
+	guard.Complete()
+	return p, nil
 }
 
 // rollbackExtension records a user rollback while the caller holds packageMu.

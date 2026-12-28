@@ -14,8 +14,8 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 )
 
 func (n *Node) worktreeAdd(ctx context.Context, kind, cwd, branch, nameHint string) (proto.WorktreeAdded, error) {
@@ -141,7 +141,11 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 	var forget func()
 	if h, _ := n.hostOfKind(kind); h != nil {
 		if o, ok := h.(*orcaHost); ok {
-			if w := o.agentWorktreeAt(ctx, st.Path); w != nil {
+			w, lookupErr := o.AgentWorktreeAt(ctx, st.Path)
+			if lookupErr != nil {
+				return res, refusal("worktree_failed", lookupErr.Error(), nil)
+			}
+			if w != nil {
 				if project := o.orcaProjectRootAt(ctx, w); project != "" {
 					if len(w.ChildWorktreeIDs) > 0 {
 						return res, refusal("worktree_failed", composerError(ctx, "children").Error(), nil)

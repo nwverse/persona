@@ -80,8 +80,15 @@ func (d *DB) HealthStrengthExerciseSave(ctx context.Context, v StrengthExercise)
 	if v.Secondary == nil {
 		v.Secondary = []string{}
 	}
-	saved, err = scanStrengthExercise(d.pool.QueryRow(ctx, `INSERT INTO health_strength_exercises (id,name,aliases,primary_muscles,secondary_muscles,equipment,weight_rule,setting)
- VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO UPDATE SET name=$2,aliases=$3,primary_muscles=$4,secondary_muscles=$5,equipment=$6,weight_rule=$7,setting=$8,updated_at=now() WHERE health_strength_exercises.deleted_at IS NULL RETURNING `+strengthExerciseColumns, v.ID, v.Name, v.Aliases, v.Primary, v.Secondary, v.Equipment, v.WeightRule, v.Setting))
+	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkHealthWriteTx(ctx, tx); err != nil {
+			return err
+		}
+		var scanErr error
+		saved, scanErr = scanStrengthExercise(tx.QueryRow(ctx, `INSERT INTO health_strength_exercises (id,name,aliases,primary_muscles,secondary_muscles,equipment,weight_rule,setting)
+	 VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO UPDATE SET name=$2,aliases=$3,primary_muscles=$4,secondary_muscles=$5,equipment=$6,weight_rule=$7,setting=$8,updated_at=now() WHERE health_strength_exercises.deleted_at IS NULL RETURNING `+strengthExerciseColumns, v.ID, v.Name, v.Aliases, v.Primary, v.Secondary, v.Equipment, v.WeightRule, v.Setting))
+		return scanErr
+	})
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && pe.Code == "23505" {
 		err = ErrHealthStrengthName
@@ -92,13 +99,24 @@ func (d *DB) HealthStrengthExerciseSave(ctx context.Context, v StrengthExercise)
 // HealthStrengthExerciseLink changes only the reference on an active exercise. A normal save
 // cannot overwrite this column, and an editor opened on another device must still see the same link.
 func (d *DB) HealthStrengthExerciseLink(ctx context.Context, id, expected, key string) (bool, error) {
-	tag, err := d.pool.Exec(ctx, `UPDATE health_strength_exercises SET catalog_key=NULLIF($3,''),updated_at=now()
- WHERE id=$1 AND deleted_at IS NULL AND catalog_key IS NOT DISTINCT FROM NULLIF($2,'')`, id, expected, key)
+	var tag pgconn.CommandTag
+	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkHealthWriteTx(ctx, tx); err != nil {
+			return err
+		}
+		var err error
+		tag, err = tx.Exec(ctx, `UPDATE health_strength_exercises SET catalog_key=NULLIF($3,''),updated_at=now()
+	 WHERE id=$1 AND deleted_at IS NULL AND catalog_key IS NOT DISTINCT FROM NULLIF($2,'')`, id, expected, key)
+		return err
+	})
 	return tag.RowsAffected() != 0, err
 }
 
 func (d *DB) HealthStrengthExerciseDelete(ctx context.Context, id string) (changed bool, err error) {
 	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkHealthWriteTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := strengthLock(ctx, tx); err != nil {
 			return err
 		}
@@ -157,6 +175,9 @@ func strengthSetAddTx(ctx context.Context, tx pgx.Tx, sets []StrengthSet) ([]Str
 }
 func (d *DB) HealthStrengthSetAdd(ctx context.Context, sets []StrengthSet) (out []StrengthSet, err error) {
 	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkHealthWriteTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := strengthLock(ctx, tx); err != nil {
 			return err
 		}
@@ -167,6 +188,9 @@ func (d *DB) HealthStrengthSetAdd(ctx context.Context, sets []StrengthSet) (out 
 }
 func (d *DB) HealthStrengthSetUndo(ctx context.Context, id string) (saved *StrengthSet, changed bool, err error) {
 	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkHealthWriteTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := strengthLock(ctx, tx); err != nil {
 			return err
 		}
@@ -217,6 +241,9 @@ func (d *DB) HealthStrengthSetChanges(ctx context.Context, after int64, limit in
 }
 func (d *DB) HealthStrengthWorkoutAdd(ctx context.Context, w StrengthWorkout) (linked int, err error) {
 	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkHealthWriteTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := strengthLock(ctx, tx); err != nil {
 			return err
 		}
@@ -249,14 +276,34 @@ func (d *DB) HealthStrengthWorkoutLatest(ctx context.Context, from, until time.T
 	return &v, err
 }
 
-func strengthCreateCard(ctx context.Context, tx pgx.Tx, c StrengthCard) error {
-	return createAssistantViewTx(ctx, tx, AssistantViewRow{ID: c.ID, Conversation: c.Conversation, MachineID: c.MachineID, View: c.View, Version: c.Version, CreatedAt: c.At, UpdatedAt: c.At}, FeedRow{ID: c.FeedID, Conversation: c.Conversation, At: c.At, Kind: "view", Ref: c.ID})
+func strengthCreateCard(ctx context.Context, tx pgx.Tx, c *StrengthCard) error {
+	row := AssistantViewRow{ID: c.ID, Conversation: c.Conversation, MachineID: c.MachineID, View: c.View, Version: c.Version, CreatedAt: c.At, UpdatedAt: c.At}
+	feed := FeedRow{ID: c.FeedID, Conversation: c.Conversation, At: c.At, Kind: "view", Ref: c.ID}
+	if err := createAssistantViewTx(ctx, tx, row, &feed); err != nil {
+		return err
+	}
+	c.TurnID = assistantwire.FeedTurnID(feed.TurnID)
+	c.AfterItemID = assistantwire.FeedAnchorItemID(feed.AfterItemID)
+	c.CausalSeq, c.CausalEpoch = feed.CausalSeq, feed.CausalEpoch
+	return nil
 }
 func (d *DB) HealthStrengthDraftCreate(ctx context.Context, v StrengthDraft, c StrengthCard) error {
+	return d.healthStrengthDraftCreate(ctx, v, &c)
+}
+
+// HealthStrengthDraftCreateCard writes the allocated causal feed anchor back into c.
+func (d *DB) HealthStrengthDraftCreateCard(ctx context.Context, v StrengthDraft, c *StrengthCard) error {
+	return d.healthStrengthDraftCreate(ctx, v, c)
+}
+
+func (d *DB) healthStrengthDraftCreate(ctx context.Context, v StrengthDraft, c *StrengthCard) error {
 	if v.CardID != c.ID || v.CardVersion != c.Version || v.Conversation != c.Conversation || v.MachineID != c.MachineID {
 		return ErrHealthStrengthDraftStale
 	}
 	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkHealthWriteTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := strengthViewLocks(ctx, tx, c.Conversation); err != nil {
 			return err
 		}
@@ -300,6 +347,9 @@ func (d *DB) HealthStrengthDrafts(ctx context.Context, status string) ([]Strengt
 // Lock order is sets, conversation(s), draft. Reading the owner before locking is checked again under the row lock.
 func (d *DB) strengthDraftChange(ctx context.Context, id string, rev int64, body, view json.RawMessage, at time.Time, status string, sets []StrengthSet, move *StrengthCard) (v StrengthDraft, c StrengthCard, saved []StrengthSet, err error) {
 	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkHealthWriteTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := strengthLock(ctx, tx); err != nil {
 			return err
 		}
@@ -353,7 +403,7 @@ func (d *DB) strengthDraftChange(ctx context.Context, id string, rev int64, body
 			v.SettledAt = &at
 		}
 		if move != nil {
-			if err := strengthCreateCard(ctx, tx, *move); err != nil {
+			if err := strengthCreateCard(ctx, tx, move); err != nil {
 				return err
 			}
 			v.Conversation, v.MachineID, v.CardID, v.CardVersion = move.Conversation, move.MachineID, move.ID, move.Version
@@ -375,6 +425,11 @@ func (d *DB) HealthStrengthDraftDiscard(ctx context.Context, id string, rev int6
 	return v, c, err
 }
 func (d *DB) HealthStrengthDraftMove(ctx context.Context, id string, rev int64, oldView json.RawMessage, card StrengthCard) (StrengthDraft, error) {
-	v, _, _, err := d.strengthDraftChange(ctx, id, rev, nil, oldView, card.At, "open", nil, &card)
+	return d.HealthStrengthDraftMoveCard(ctx, id, rev, oldView, &card)
+}
+
+// HealthStrengthDraftMoveCard writes the new card's allocated causal feed anchor back into card.
+func (d *DB) HealthStrengthDraftMoveCard(ctx context.Context, id string, rev int64, oldView json.RawMessage, card *StrengthCard) (StrengthDraft, error) {
+	v, _, _, err := d.strengthDraftChange(ctx, id, rev, nil, oldView, card.At, "open", nil, card)
 	return v, err
 }

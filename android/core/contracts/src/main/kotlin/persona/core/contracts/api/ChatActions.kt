@@ -53,8 +53,14 @@ val ChatActionResult.isDone: Boolean
 val ChatActionResult.modesApplied: String?
     get() = (this as? ChatActionResult.ModesDone)?.applied
 
+/** Only a confirmed /info miss permits an archived short-link lookup. */
+data class SessionLinkLookup(val row: Session? = null, val confirmedMissing: Boolean = false)
+
 /** Scope one instance to the paired hub. Unknown operations must be verified before another of the same kind. */
 interface ChatActions {
+    suspend fun privateOutbox(session: Session, command: OutboxCommand): OutboxView =
+        throw UnsupportedOperationException()
+
     suspend fun isMuted(session: Session): Boolean
     suspend fun execute(session: Session, action: ChatAction): ChatActionResult
     suspend fun verify(session: Session, action: ChatAction): ChatActionResult
@@ -140,6 +146,9 @@ interface ChatActions {
      * fallback when the hub omits archived rows from `/api/v1/sessions`.
      */
     suspend fun completeRow(session: Session, includeArchived: Boolean): Session? = completeRow(session)
+
+    suspend fun lookupLink(session: Session): SessionLinkLookup =
+        SessionLinkLookup(completeRow(session, includeArchived = true))
 
     /** Every depth folded under this parent; callers gate on sessions_hierarchy. */
     suspend fun childRows(session: Session): List<Session> = emptyList()

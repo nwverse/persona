@@ -157,6 +157,78 @@ struct SDKTelemetryTests {
 
     // MARK: Requests, files and the network (#36371)
 
+    /// A file the system reads or writes (the keyboard's haptic patterns, text services' settings), or a document the user
+    /// picked in Files (in iCloud Drive, or in another app's folder, read where it is), is not sent; the app's own files,
+    /// in its container, its App Group's or its bundle, are, however the system names them (`/private` or not) and after
+    /// an update has moved the bundle to a new UUID. Another app's container and bundle, the system's own App Groups and
+    /// another kind of container are not the app's. A file span with no path, and every other span, stay.
+    @Test func onlyTheAppsOwnFileSpansLeave() throws {
+        let app = "11111111-1111-1111-1111-111111111111", moved = "22222222-2222-2222-2222-222222222222"
+        let group = "33333333-3333-3333-3333-333333333333", other = "44444444-4444-4444-4444-444444444444"
+        let own = SDKEnvelope.OwnFiles(roots: ["/private/var/mobile/Containers/Data/Application/\(app)",
+                                               "/private/var/mobile/Containers/Shared/AppGroup/\(group)"],
+                                       anyUUID: ["/private/var/containers/Bundle/Application/\(app)/Persona.app"])
+        func file(_ op: String, _ path: String?) -> [String: Any] {
+            var s: [String: Any] = ["op": op, "description": (path as NSString?)?.lastPathComponent ?? ""]
+            if let path { s["data"] = ["file.path": path, "file.size": 0] }
+            return s
+        }
+        let spans: [[String: Any]] = [
+            file("file.read", "/System/Library/Haptics/Library/hapticpatternlibrary.plist"),
+            file("file.read", "/var/mobile/Containers/Data/Application/\(app)/Library/Caches/state/todos.json"),
+            file("file.write", "/private/var/mobile/Containers/Data/Application/\(app)/Documents/drafts.json"),
+            file("file.read", "/private/var/mobile/Containers/Shared/AppGroup/\(group)/Pet/face-idle.png"),
+            file("file.read", "/var/containers/Bundle/Application/\(app)/Persona.app/Info.plist"),
+            file("file.read", "/private/var/containers/Bundle/Application/\(moved)/Persona.app/Assets.car"),
+            file("file.read", "/private/var/Managed Preferences/mobile/com.apple.SystemConfiguration.plist"),
+            file("file.read", "/private/var/mobile/Containers/Shared/AppGroup/\(other)/Library/Preferences/settings.plist"),
+            file("file.read", "/private/var/containers/Bundle/Application/\(other)/Other.app/Info.plist"),
+            file("file.read", "/private/var/mobile/Containers/Data/PluginKitPlugin/\(app)/Library/state.plist"),
+            file("file.read", "/private/var/mobile/Containers/Data/Application/\(other)/Documents/report.pdf"),
+            file("file.read", "/private/var/containers/Bundle/Application/zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz/Persona.app/Info.plist"),
+            file("file.read", "/private/var/mobile/Library/Mobile Documents/com~apple~CloudDocs/Trip.pdf"),
+            file("file.read", nil),
+            ["op": "http.client", "description": "GET https://hub.example.com/api/v1/tasks"],
+            ["op": "db.sql.query", "description": "SELECT 1"],
+        ]
+        let transaction: [String: Any] = ["type": "transaction", "transaction": "UITextSelectionInteraction", "spans": spans]
+        let data = envelope(["event_id": "e"], [(["type": "transaction"], json(transaction), true)])
+        let scrubbed = try #require(SDKEnvelope.scrubbed(data, bundleID: bundleID, ownFiles: own))
+        let left = try #require(try read(scrubbed).items.first?.1["spans"] as? [[String: Any]])
+        #expect(left.map { $0["op"] as? String } == ["file.read", "file.write", "file.read", "file.read", "file.read", "file.read",
+                                                     "http.client", "db.sql.query"])
+        #expect(left.prefix(6).map { $0["description"] as? String } == ["*.json", "*.json", "*.png", "*.plist", "*.car", "file.read"],
+                "the app's container (with or without /private), its App Group, its bundle, also after an update, a file with no path")
+        #expect(left.count == spans.count - 8, """
+            the system's haptic patterns, settings and App Groups, another app's bundle and container (a document picked \
+            from its folder), another kind of container, a bundle not named by a UUID and a document in iCloud Drive are not sent
+            """)
+    }
+
+    /// The roots the app works out for itself, in the app: its container and its bundle are its own, the bundle after an
+    /// update too, and so is the App Group folder it writes the home-screen widgets' snapshot in (when the build is signed
+    /// with the group); another app's container and a system framework's file are not.
+    @Test func theAppsOwnRootsAreWhereItKeepsItsFiles() throws {
+        let own = SDKEnvelope.OwnFiles.app
+        func keeps(_ path: String) -> Bool { own.keeps(["op": "file.read", "data": ["file.path": path]]) }
+        func moved(_ path: String) throws -> String {
+            var parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            let at = try #require(parts.lastIndex { UUID(uuidString: $0) != nil }, "\(path) is in a container named by a UUID")
+            parts[at] = UUID().uuidString
+            return parts.joined(separator: "/")
+        }
+        #expect(keeps(NSHomeDirectory() + "/Library/Caches/io.sentry/envelopes/1.envelope"))
+        #expect(keeps(Bundle.main.bundlePath + "/Info.plist"))
+        let other = try moved(NSHomeDirectory()), bundle = try moved(Bundle.main.bundlePath)
+        #expect(!keeps(other + "/Documents/report.pdf"), "another app's container, where a picked document may be read")
+        #expect(keeps(bundle + "/Info.plist"), "the bundle after an update")
+        if let widgets = HomeSnapshotStore.shared.root {
+            #expect(keeps(widgets.appending(path: HomeSnapshotStore.fileName).path), "the App Group the widgets' snapshot is written in")
+        }
+        let system = Bundle(for: JSONSerialization.self).bundlePath
+        #expect(!system.hasPrefix(Bundle.main.bundlePath) && !keeps(system + "/Info.plist"))
+    }
+
     @Test func aRequestLeavesAsItsMethodRouteStatusAndSizesOnly() throws {
         let transaction: [String: Any] = [
             "type": "transaction", "transaction": "ChatView", "contexts": ["trace": ["op": "ui.load"]],
@@ -164,7 +236,8 @@ struct SDKTelemetryTests {
                 ["op": "http.client", "description": "POST https://hub.example.com:8443/api/v1/sessions/mac-1/abc/messages?draft=hi#x",
                  "data": ["url": "https://hub.example.com:8443/api/v1/sessions/mac-1/abc/messages", "http.query": "draft=hi",
                           "http.fragment": "x", "http.request.method": "POST", "http.response.status_code": 202,
-                          "server.address": "hub.example.com", "blocked_main_thread": false],
+                          "server.address": "hub.example.com", "blocked_main_thread": false,
+                          "frames.total": 40, "frames.slow": 3, "frames.frozen": 0, "frames.delay": 0.12],
                  "tags": ["peer": "hub.example.com"]],
                 ["op": "file.write", "description": "/private/var/mobile/Containers/Data/Application/1F2E/Library/Caches/chat-images/Ann's trip.JPG",
                  "data": ["file.path": "/private/var/mobile/x/Ann's trip.JPG", "file.size": 2048, "blocked_main_thread": true]],
@@ -180,12 +253,16 @@ struct SDKTelemetryTests {
             ],
         ]
         let data = envelope(["event_id": "e"], [(["type": "transaction"], json(transaction), true)])
-        let scrubbed = try #require(SDKEnvelope.scrubbed(data, bundleID: bundleID))
+        // the picture is the app's own file (its container, here `/private/var/mobile/x`)
+        let scrubbed = try #require(SDKEnvelope.scrubbed(data, bundleID: bundleID, ownFiles: .init(roots: ["/private/var/mobile/x"])))
         let t = try #require(try read(scrubbed).items.first?.1)
         let spans = try #require(t["spans"] as? [[String: Any]])
         #expect(spans[0]["description"] as? String == "POST /api/v1/sessions/:id/:id/messages")
         let request = try #require(spans[0]["data"] as? [String: Any])
-        #expect(request.keys.sorted() == ["blocked_main_thread", "http.request.method", "http.response.status_code", "url"])
+        #expect(request.keys.sorted() == ["blocked_main_thread", "frames.delay", "frames.frozen", "frames.slow", "frames.total",
+                                          "http.request.method", "http.response.status_code", "url"],
+                "the frames drawn while it ran stay (#40918)")
+        #expect(request["frames.slow"] as? Int == 3 && request["frames.total"] as? Int == 40)
         #expect(request["url"] as? String == "/api/v1/sessions/:id/:id/messages" && spans[0]["tags"] == nil)
         #expect(spans[1]["description"] as? String == "*.jpg")
         #expect((spans[1]["data"] as? [String: Any])?.keys.sorted() == ["blocked_main_thread", "file.size"])
@@ -200,6 +277,60 @@ struct SDKTelemetryTests {
         for gone in ["hub.example.com", "8443", "draft", "mac-1", "Ann", "1F2E", "/private/var", "notes"] {
             #expect(!raw.contains(gone), "\(gone)")
         }
+    }
+
+    /// The app's own operations and data landings (#40918) leave with their listed keys and closed values only, whatever
+    /// was set on them, and an operation keeps the SDK's frame and thread data while a landing (made after the fact) does
+    /// not.
+    @Test func theAppsOwnOperationsLeaveWithTheirListedKeysOnly() throws {
+        let transaction: [String: Any] = [
+            "type": "transaction", "transaction": "chat.switch",
+            "contexts": ["trace": ["op": "ui.action", "data": [
+                "page": "agents", "input": "Plan the trip to Kyoto", "t.paint": 182.4, "title": "Plan the trip to Kyoto",
+                "session_id": "b2e4d6f8-0000-4000-8000-000000000001", "frames.total": 30, "frames.slow": 4, "thread.name": "main",
+            ]]],
+            "extra": ["title": "Plan the trip to Kyoto", "page": "agents"],
+            "spans": [["op": "push.land", "description": "Ann's message",
+                       "data": ["source": "ws", "land": "todos", "main_ms": 12.0, "render_ms": 30.5, "changed.todos": true,
+                                "frames.total": 0, "path": "/Users/someone/x", "page": "/Users/someone/x"],
+                       "tags": ["peer": "hub.example.com"]]],
+        ]
+        let data = envelope(["event_id": "e"], [(["type": "transaction"], json(transaction), true)])
+        let scrubbed = try #require(SDKEnvelope.scrubbed(data, bundleID: bundleID))
+        let t = try #require(try read(scrubbed).items.first?.1)
+        let trace = try #require(((t["contexts"] as? [String: Any])?["trace"] as? [String: Any])?["data"] as? [String: Any])
+        #expect(trace.keys.sorted() == ["frames.slow", "frames.total", "input", "page", "t.paint", "thread.name"])
+        #expect(trace["input"] as? String == "other" && trace["page"] as? String == "agents")
+        let span = try #require((t["spans"] as? [[String: Any]])?.first)
+        #expect(span["description"] as? String == "other" && span["tags"] == nil)
+        let d = try #require(span["data"] as? [String: Any])
+        #expect(d.keys.sorted() == ["changed.todos", "land", "main_ms", "page", "render_ms", "source"])
+        #expect(d["page"] as? String == "other")
+        #expect(t["extra"] == nil, "the SDK's copy of the data goes; the trace's is the kept one")
+        let raw = String(decoding: scrubbed, as: UTF8.self)
+        for gone in ["Kyoto", "b2e4d6f8", "/Users/someone", "Ann", "hub.example.com"] { #expect(!raw.contains(gone), "\(gone)") }
+
+        // one made after the fact keeps none of the SDK's frame or thread data; a thread other than the main one is not named
+        func traceData(_ transaction: [String: Any]) throws -> [String: Any] {
+            let data = envelope(["event_id": "e"], [(["type": "transaction"], json(transaction), true)])
+            let scrubbed = try #require(SDKEnvelope.scrubbed(data, bundleID: bundleID))
+            let t = try #require(try read(scrubbed).items.first?.1)
+            return try #require(((t["contexts"] as? [String: Any])?["trace"] as? [String: Any])?["data"] as? [String: Any])
+        }
+        let window = try traceData(["type": "transaction", "transaction": "app.data", "contexts": ["trace": ["op": "app.data", "data": [
+            "landings": 4, "over_cap": 0, "frames.total": 1, "thread.name": "com.apple.root.utility-qos"]]]])
+        #expect(window.keys.sorted() == ["landings", "over_cap"] && window["over_cap"] as? Int == 0)
+        let scroll = try traceData(["type": "transaction", "transaction": "chat.scroll", "contexts": ["trace": ["op": "ui.action", "data": [
+            "older": true, "frames.delay": 0.4, "thread.name": "Ann's queue"]]]])
+        #expect(scroll.keys.sorted() == ["frames.delay", "older"])
+    }
+
+    /// The composer's menu from the text's shape only.
+    @Test func theComposerMenuIsTakenFromTheTextsShape() {
+        #expect(SDKOperations.menu(slash: true, tail: "tests") == "slash")
+        #expect(SDKOperations.menu(slash: false, tail: "ask @rev") == "mention")
+        #expect(SDKOperations.menu(slash: false, tail: "e@example.com later") == "none")
+        #expect(SDKOperations.menu(slash: false, tail: "plain words") == "none")
     }
 
     @Test func aFailedRequestsEventKeepsItsRouteMethodStatusAndSizeOnly() throws {
@@ -307,6 +438,15 @@ struct SDKTelemetryTests {
         #expect(cell.tags["net.interface"] == "cellular" && cell.tags["net.expensive"] == "yes" && cell.tags["net.constrained"] == "yes")
         #expect(SDKLink.Path(up: false, transport: .wifi, expensive: false, constrained: false).tags["net.interface"] == "none")
         #expect(SDKLink.cause(restart: true, offline: 5) == "restart")
+        // a drop says how it ended when it knows (#38434): the close frame's code and the error's
+        let at = Date(timeIntervalSince1970: 1_000)
+        let ended = SDKLink.dropData(LinkDrop(at: at, restart: false, closeCode: 1006, errorCode: -1005), attempts: 2, offline: 0,
+                                     now: at.addingTimeInterval(3))
+        #expect(ended["close_code"] as? Int == 1006 && ended["error_code"] as? Int == -1005)
+        #expect(ended["attempts"] as? Int == 2 && ended["down_ms"] as? Int == 3000 && ended["cause"] as? String == "other")
+        let quiet = SDKLink.dropData(LinkDrop(at: at, restart: true), attempts: 1, offline: 0, now: at.addingTimeInterval(1))
+        #expect(quiet["close_code"] == nil && quiet["error_code"] == nil)
+        #expect(LinkSwitch.Reason.allCases.map(\.rawValue) == ["route", "stalled", "config"])
         #expect(SDKLink.cause(restart: false, offline: 0.5) == "offline")
         #expect(SDKLink.cause(restart: false, offline: 0) == "other")
         let t0 = Date(timeIntervalSince1970: 1_000)
@@ -463,7 +603,7 @@ struct SDKTelemetryTests {
         return out
     }
 
-    @Test func aGzippedEnvelopeIsReadAndSentPlain() async throws {
+    @Test func aSmallGzippedEnvelopeIsReadAndSentPlain() async throws {
         let plain = envelope(["event_id": "e"], [(["type": "session"], json(["sid": "s", "did": "d"]), true)])
         #expect(SDKEnvelope.gunzipped(try gzip(plain)) == plain)
         #expect(SDKEnvelope.gunzipped(try gzip(plain, named: true)) == plain)
@@ -472,8 +612,47 @@ struct SDKTelemetryTests {
         let hub = FakeHub()
         hub.on("POST", SDKTelemetry.path, json: #"{"enabled":true}"#)
         #expect(await SDKTelemetry.send(try gzip(plain), encoding: "gzip", via: hub.client) == .response(200, [:]))
-        let sent = try #require(hub.sent("POST", SDKTelemetry.path).first?.body)
+        let request = try #require(hub.sent("POST", SDKTelemetry.path).first)
+        let sent = try #require(request.body)
+        #expect(sent.count <= SDKTelemetry.gzipFrom && request.headers["Content-Encoding"] == nil)
         #expect(try read(sent).items.first?.1["did"] == nil)
+    }
+
+    /// #38013: a profile chunk holds 60 s of samples, some 6 to 7 MB plain, and the server's 6 MiB limit is on the bytes
+    /// as sent: past `gzipFrom` the scrubbed envelope goes gzipped, saying so.
+    @Test func aBigEnvelopeIsSentGzipped() async throws {
+        let samples: [[String: Any]] = (0..<120_000).map {
+            ["stack_id": $0 % 600, "thread_id": "\(259 + $0 % 15)", "timestamp": 1_800_000_000.0 + Double($0) / 101]
+        }
+        let chunk: [String: Any] = ["chunk_id": "c1", "profiler_id": "p1", "platform": "cocoa",
+                                    "profile": ["frames": [], "samples": samples, "stacks": [], "thread_metadata": [:]]]
+        let plain = envelope(["event_id": "e"], [(["type": "profile_chunk"], json(chunk), true)])
+        #expect(plain.count > 6 << 20)
+
+        let hub = FakeHub()
+        hub.on("POST", SDKTelemetry.path, json: #"{"enabled":true}"#)
+        #expect(await SDKTelemetry.send(try gzip(plain), encoding: "gzip", via: hub.client) == .response(200, [:]))
+        let request = try #require(hub.sent("POST", SDKTelemetry.path).first)
+        let sent = try #require(request.body)
+        #expect(request.headers["Content-Encoding"] == "gzip")
+        #expect(sent.count < plain.count / 5)
+        let items = try read(try #require(SDKEnvelope.gunzipped(sent))).items
+        #expect(items.map(\.0) == ["profile_chunk"])
+        #expect(((items.first?.1["profile"] as? [String: Any])?["samples"] as? [Any])?.count == samples.count)
+    }
+
+    /// What `gzipped` writes is a gzip member any reader takes: the header, and a trailer of the CRC-32 and the size
+    /// (little-endian), the CRC being the standard one (its check value for "123456789" is 0xCBF43926).
+    @Test func theAppsGzipIsAWholeMember() throws {
+        #expect(SDKEnvelope.crc32(Data("123456789".utf8)) == 0xCBF4_3926)
+        #expect(SDKEnvelope.crc32(Data()) == 0)
+        let data = Data((0..<50_000).map { UInt8(truncatingIfNeeded: $0 &* 7 / 3) })
+        let member = try #require(SDKEnvelope.gzipped(data))
+        #expect(Array(member.prefix(4)) == [0x1F, 0x8B, 8, 0])
+        let trailer = [UInt8](member.suffix(8))
+        let le = { (b: ArraySlice<UInt8>) in b.reversed().reduce(UInt32(0)) { $0 << 8 | UInt32($1) } }
+        #expect(le(trailer[0..<4]) == SDKEnvelope.crc32(data) && le(trailer[4..<8]) == UInt32(data.count))
+        #expect(SDKEnvelope.gunzipped(member) == data)
     }
 
     // MARK: Answers
@@ -538,11 +717,14 @@ struct SDKTelemetryTests {
         let o = SDKTelemetry.optionValues()
         #expect(o["dsn"] == SDKTelemetry.dsn && o["urlSession"] == "app")
         #expect(o["release"]?.hasPrefix("persona-ios@") == true && o["release"]?.contains("+") == true)
+        // no screen reports its full display (#36930); the app's helper controllers are no screens
+        #expect(o["fullDisplay"] == "false" && o["swizzleExcludes"] == "MenuIslandController,PromptLine,TabBarHider")
         for off in ["sendDefaultPii", "attachScreenshot", "attachViewHierarchy", "propagateTraceparent", "memoryIntrospection", "logs"] {
             #expect(o[off] == "false", "\(off)")
         }
-        #expect(o["replaySession"] == "1.0" && o["replayOnError"] == "1.0" && o["tracePropagationTargets"] == "0")
-        // the replay masks every text and image, the self-drawn views too, and keeps no body and only the listed headers
+        // the replay is off (its frames held the main thread); its masking stays set: every text and image, the
+        // self-drawn views too, no body and only the listed headers
+        #expect(o["replaySession"] == "0.0" && o["replayOnError"] == "0.0" && o["tracePropagationTargets"] == "0")
         #expect(o["replayMaskText"] == "true" && o["replayMaskImages"] == "true" && o["replayBodies"] == "false")
         #expect(o["replayMaskedViews"] == "TerminalCanvas,CodeGutterView" && o["beforeBreadcrumb"] == "true")
         // the SDK adds its own defaults (Content-Type, Content-Length, Accept); SDKEnvelope drops any other on the way out
@@ -555,10 +737,11 @@ struct SDKTelemetryTests {
         #expect(!shown("https://hub.example.com/api/v1/telemetry/envelope") && !shown("https://hub.example.com/api/v1/error-reports"))
         #expect(!shown("https://cdn.example.com/a.png") && !shown("https://evil.example.com/?u=https://hub.example.com/api/v1/x"))
         for on in ["appHangTracking", "crashHandler", "watchdogTerminations", "sessions", "networkBreadcrumbs", "failedRequests",
-                   "networkTracking", "fileIOTracing", "userInteractionTracing", "coreDataTracing", "fullDisplay", "profiling",
+                   "networkTracking", "fileIOTracing", "coreDataTracing", "profiling",
                    "allThreads"] {
             #expect(o[on] == "true", "\(on)")
         }
+        #expect(o["userInteractionTracing"] == "false", "the app records its own operations (#40918)")
     }
     #endif
 
@@ -628,7 +811,7 @@ struct SDKTelemetryTests {
                                  handOff: handOff, sdkExpected: expected)
         let processes = URL.temporaryDirectory.appending(path: "sdk-processes-" + UUID().uuidString)
         SDKProcesses.note(812, file: processes)
-        let reporter = MetricKitReporter(queue: q, sdkProcesses: processes)
+        let reporter = MetricKitReportWriter(queue: q, sdkProcesses: processes)
         func diagnostic(_ kind: MetricKitReports.Diagnostic.Kind, pid: Int32) -> MetricKitReports.Diagnostic {
             var d = MetricKitReports.Diagnostic(kind: kind, callStackTree: Data(#"{"callStacks":[]}"#.utf8), time: Date())
             d.pid = pid
@@ -636,9 +819,9 @@ struct SDKTelemetryTests {
             d.signal = 9
             return d
         }
-        reporter.keep(diagnostic(.crash, pid: 812)) // it started the SDK: the SDK's own
-        reporter.keep(diagnostic(.hang, pid: 900)) // the SDK's MetricKit integration has it
-        reporter.keep(diagnostic(.crash, pid: 900)) // died before its first frame: kept, and handed to the SDK
+        reporter.writeUnlessReported(diagnostic(.crash, pid: 812)) // it started the SDK: the SDK's own
+        reporter.writeUnlessReported(diagnostic(.hang, pid: 900)) // the SDK's MetricKit integration has it
+        reporter.writeUnlessReported(diagnostic(.crash, pid: 900)) // died before its first frame: kept, and handed to the SDK
         #expect(taken.withLock { $0 } == ["crash"])
         #expect(q.pending().isEmpty)
     }

@@ -42,6 +42,17 @@ func TestTurnTracker(t *testing.T) {
 		}
 	})
 
+	t.Run("ended with nothing to say: no push, whatever is unseen from before", func(t *testing.T) {
+		tr := NewTurns()
+		tr.Working("k", at(0))
+		quiet := proto.Session{Status: proto.StatusDone, WokeByTask: true}
+		quiet.SetQuietEnd(true, at(-60))
+		gen := tr.Ended("k", at(90), true) // the end of held work too
+		if v, _ := tr.Settle("k", gen, quiet, false, false, false, at(150), hold); v != FinishDrop {
+			t.Fatalf("quiet: %v", v)
+		}
+	})
+
 	t.Run("resumed within the delay: same turn, counted from its first start", func(t *testing.T) {
 		tr := NewTurns()
 		tr.Working("k", at(0))
@@ -167,6 +178,16 @@ func TestTurnTracker(t *testing.T) {
 		tr.Ended("b", at(100), false)
 		if v, took := tr.Settle("a", ga, done, false, false, false, at(160), hold); v != FinishPush || took != 100*time.Second {
 			t.Fatalf("%v %v", v, took)
+		}
+	})
+
+	t.Run("backward clock step clamps took to zero", func(t *testing.T) {
+		tr := NewTurns()
+		tr.Working("k", at(100))
+		gen := tr.Ended("k", at(40), false)
+		v, took := tr.Settle("k", gen, done, false, false, false, at(120), hold)
+		if v != FinishPush || took != 0 {
+			t.Fatalf("Settle after backward clock step = (%v, %v), want (FinishPush, 0)", v, took)
 		}
 	})
 }

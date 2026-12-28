@@ -249,17 +249,10 @@ func TestDictationReadinessDoesNotBlockProfile(t *testing.T) {
 		t.Fatal("profile waited for probe")
 	}
 	close(release)
-	var ready bool
 	waitUntil(t, func() bool {
-		s.dictationReady.mu.Lock()
-		done := !s.dictationReady.probing
-		ready = s.dictationReady.ready
-		s.dictationReady.mu.Unlock()
-		return done
+		_, dictation := s.readTranscriptionReady(s.settings(t.Context()))
+		return dictation
 	})
-	if !ready {
-		t.Fatal("ready probe was not published")
-	}
 }
 
 func TestDictationTargetFollowsMeeting(t *testing.T) {

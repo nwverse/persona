@@ -13,14 +13,18 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec"
-	"github.com/nwverse/persona/server/internal/agentexec/agy"
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexstart"
-	"github.com/nwverse/persona/server/internal/agentexec/cursor"
-	"github.com/nwverse/persona/server/internal/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -55,7 +59,33 @@ func (n *Node) launcherCheck(ctx context.Context, name string, models ...string)
 func (n *Node) launcherCheckWith(ctx context.Context, name string, o launcherCheckOpts) proto.LauncherCheck {
 	res := n.launcherCheckRun(ctx, name, o)
 	res.FailOnCLIError()
+	// A local launcher's script may name a model of its own over the one asked for: only the answer tells.
+	if res.OK && o.model != "" && res.Model != "" && n.localLauncher(name) && !ranModel(res.Model, o.model) {
+		res.OK = false
+		res.Error = i18n.T(i18n.From(ctx), "node-assistant-start.local_model_pinned",
+			i18n.Args{"launcher": name, "model": o.model, "actual": res.Model})
+	}
 	return res
+}
+
+// ranModel reports whether reported, the model that answered, is the one asked for: the same id, a dated release of it,
+// or for a tier alias one of that family. best, opusplan, default and inherit name no one model.
+func ranModel(reported, asked string) bool {
+	reported, asked = proto.TrimModelWindow(reported), proto.TrimModelWindow(asked)
+	switch alias := strings.ToLower(asked); alias {
+	case "best", "opusplan", "default", "inherit":
+		return true
+	case "opus", "sonnet", "haiku", "fable":
+		// A gateway may answer an alias with another vendor's model, which names no family to compare.
+		low := strings.ToLower(reported)
+		return strings.Contains(low, alias) || !strings.Contains(low, "claude")
+	}
+	if i := strings.LastIndexByte(reported, '-'); i > 0 && len(reported)-i == 9 && strings.Trim(reported[i+1:], "0123456789") == "" {
+		if proto.SameLauncherModel(reported[:i], asked) {
+			return true
+		}
+	}
+	return proto.SameLauncherModel(reported, asked)
 }
 
 // launcherCheckRun runs the check and reads what the CLI or its runtime said.
@@ -67,11 +97,11 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	if model != "" && !proto.ValidModelID(model) {
 		return proto.LauncherCheck{Error: "invalid model"}
 	}
-	if name != "claude" && !validNodeLauncherName(name) {
+	if name != "claude" && !validNodeLauncherName(name) && n.runtimeOf(name) == nil {
 		return proto.LauncherCheck{Error: fmt.Sprintf("invalid launcher %q", name)}
 	}
 	if isDesktopLauncher(name) { // nothing of its own to run: the app's session runs on the app's settings
-		return proto.LauncherCheck{Agent: "claude", Error: desktopCheckMsg}
+		return proto.LauncherCheck{Agent: "claude", Error: desktop.DesktopCheckMsg}
 	}
 	if isCodexAppLauncher(name) {
 		return proto.LauncherCheck{Agent: "codex", Error: codexAppCheckMsg}
@@ -91,7 +121,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	}
 	if argv, ok := n.codexArgv(name); ok && n.codexOnSharedDaemon(argv) {
 		// codex exec runs in its own process and passes while a start, which joins the shared daemon, cannot.
-		if err := codexDaemonSocketGone(n.codexHome()); err != nil {
+		if err := codexdaemon.SocketGone(n.codexHome(), nil); err != nil {
 			return proto.LauncherCheck{Agent: "codex", Error: err.Error()}
 		}
 	}
@@ -152,7 +182,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	if agent == "claude" {
 		// The runtime may own authentication independently. This onboarding guard applies to the shell probe only.
 		if ready, known := n.claudeOnboardingReady(ctx); known && !ready {
-			return proto.LauncherCheck{Agent: agent, Error: claudeOnboardingNotReadyMsg}
+			return proto.LauncherCheck{Agent: agent, Error: claude.OnboardingNotReadyMsg}
 		}
 	}
 	// The flag that keeps the run off the disk goes between before and after: a transcript per check, a hundred a day on
@@ -191,7 +221,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		if err != nil {
 			return proto.LauncherCheck{Agent: agent, Error: err.Error()}
 		}
-		settings, err = n.sourceClaudeSettings(ctx, name, dir, settings, "", modelhttp.Source{Role: "background"})
+		settings, err = n.sourceClaudeSettings(ctx, name, dir, settings, "", modelRunSource("launcher.check"))
 		if err != nil {
 			return proto.LauncherCheck{Agent: agent, Error: err.Error()}
 		}
@@ -210,8 +240,8 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		}
 		cmd := loginShell(ctx, line)
 		cmd.Env = turn.env
-		if agent == "codex" {
-			cmd.Env = append(cmd.Environ(), modelSourceEnvironment(modelhttp.Source{Role: "background"}, n.bin)...)
+		if agent == "codex" || agent == agyAgent {
+			cmd.Env = append(cmd.Environ(), modelSourceEnvironment(modelRunSource("launcher.check"), n.bin)...)
 		} // nil (the node's own) but for an assistant turn
 		killGroupOnCancel(cmd)
 		out, err := cmd.CombinedOutput()
@@ -252,6 +282,9 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		if r, ok := modelpool.ParseClaudeResult(text); ok {
 			isError := r.IsError()
 			res.Model, res.Answer = r.Model(), clipText(textfmt.StripTerminalEscapes(r.Result()), 200)
+			if n.localLauncher(name) { // any model of the run may be the one asked for
+				res.Model = r.Answered(o.model, func(m string) bool { return ranModel(m, o.model) })
+			}
 			if turn.on && r.Subtype() == "error_max_turns" {
 				// The model answered with a tool call, which the one turn allowed did not run: the request went through.
 				isError, res.Answer = false, ""
@@ -300,7 +333,7 @@ var agyRuntimeGOOS = runtime.GOOS
 
 // agyEffectiveSignInStamp resolves the AGY sign-in stamp with the node package's
 // overridable GOOS seam and the leaf keychain seam. The account/parsing logic
-// lives in agentexec/agy; this is the node-only composition that injects the
+// lives in node/agentexec/agy; this is the node-only composition that injects the
 // GOOS the native-login precheck probes.
 func agyEffectiveSignInStamp(tokenPath string, env []string) string {
 	return agy.EffectiveSignInStampWith(tokenPath, env, agyRuntimeGOOS, agy.KeychainStampFn)
@@ -334,7 +367,7 @@ func (n *Node) nativeLoginPrecheck(ctx context.Context, name string, o launcherC
 			return proto.LauncherCheck{OK: false, Agent: "codex", NotLoggedIn: true, Error: "not logged in"}, true
 		}
 	case agyAgent:
-		if n.agyNativeNotLoggedIn() {
+		if n.agyNativeNotLoggedIn(ctx) {
 			return proto.LauncherCheck{OK: false, Agent: agyAgent, NotLoggedIn: true, Error: "not logged in"}, true
 		}
 	case cursorAgent:
@@ -354,7 +387,7 @@ func (n *Node) cursorNativeNotLoggedIn(ctx context.Context) bool {
 	if strings.TrimSpace(os.Getenv("CURSOR_API_KEY")) != "" {
 		return false
 	}
-	bin, err := exec.LookPath(cursorProgram)
+	bin, err := exec.LookPath(agentexec.CursorProgram)
 	if err != nil {
 		return false
 	}
@@ -364,8 +397,7 @@ func (n *Node) cursorNativeNotLoggedIn(ctx context.Context) bool {
 	if n.home != "" {
 		cmd.Env = append(os.Environ(), "HOME="+n.home)
 	}
-	killGroupOnCancel(cmd)
-	out, err := cmd.CombinedOutput()
+	out, err := oneShot(cmd).CombinedOutput()
 	if statusCtx.Err() != nil {
 		return false
 	}
@@ -464,32 +496,19 @@ func (n *Node) removeCursorCheckArtifacts(dir string) {
 	}
 }
 
-// agyNativeNotLoggedIn reports whether Antigravity's native local credentials (antigravity-oauth-token file and, on
-// macOS, login-keychain item, matching integrations/antigravity/lib/sign-in.js) are confirmed absent. On Linux and
-// Windows agy usually keeps its sign-in in the system keyring with no file, and this check does not read that
-// keyring, so a missing file there is unknown and the real probe decides (#19638).
-func (n *Node) agyNativeNotLoggedIn() bool {
-	if os.Getenv("GEMINI_API_KEY") != "" || os.Getenv("GOOGLE_API_KEY") != "" {
+// agyNativeNotLoggedIn reports whether Antigravity's native local credentials are confirmed absent.
+// See agy.NativeNotLoggedIn for Linux/Windows (#19638) and macOS wrapper/shim (#45626) fail-open rules.
+func (n *Node) agyNativeNotLoggedIn(ctx context.Context) bool {
+	if _, managed := n.managedCatalog(agyAgent); managed {
 		return false
 	}
-	agyDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CLI_CONFIG_DIR"))
-	if agyDir == "" {
-		if n.home == "" {
-			return false
-		}
-		agyDir = filepath.Join(n.home, ".gemini", "antigravity-cli")
-	}
-	info, err := os.Stat(agy.ActiveTokenPath(agyDir))
-	if err == nil && info.Size() > 0 {
-		return false
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false
-	}
-	if agyRuntimeGOOS == "darwin" {
-		return agy.KeychainStampFn() == "keychain:none"
-	}
-	return false
+	n.ensureLaunchersLoaded(ctx)
+	launcherCache.Lock()
+	cachedBin := launcherCache.agyBin
+	snapshotOK := !launcherCache.at.IsZero() && !launcherCache.failed &&
+		agy.NativeLauncherSnapshotVerified(launcherCache.list, launcherCache.scripts, launcherCache.agyEnvs)
+	launcherCache.Unlock()
+	return agy.NativeNotLoggedIn(n.home, cachedBin, snapshotOK, agyRuntimeGOOS, agy.KeychainStampFn)
 }
 
 // agyModelRunCheck probes an Antigravity launcher through the isolated model.run path (HOME=isoHome, strict zero-tool
@@ -534,6 +553,7 @@ func (n *Node) agyModelRunCheck(ctx context.Context, name, model, prompt string)
 		Launcher: name,
 		Model:    model,
 		Prompt:   prompt,
+		Purpose:  "launcher.check",
 	}, builtinAgyBacked, timedOut)
 	res := proto.LauncherCheck{
 		Agent:      agyAgent,
@@ -700,24 +720,6 @@ func (n *Node) removeCheckProject(dir string) {
 			_ = os.RemoveAll(filepath.Join(p, name))
 		}
 	}
-}
-
-// isLauncherCheckProject: base is the name of the projects directory Claude Code keeps for a launcher check's temp
-// directory ("<temp parent>/persona-check-<digits>", or an older node's prefix; the temp parent differs by machine).
-// A fast first cut on the name only: the user may have a directory of their own with a similar name, so the caller
-// checks where the run started before dropping the transcript (isLauncherCheckRun).
-func isLauncherCheckProject(base string) bool {
-	for _, prefix := range []string{launcherCheckDir, compat.LauncherCheckDir} {
-		i := strings.LastIndex(base, "-"+prefix)
-		if i < 0 {
-			continue
-		}
-		digits := base[i+1+len(prefix):]
-		if digits != "" && strings.Trim(digits, "0123456789") == "" {
-			return true
-		}
-	}
-	return false
 }
 
 // isLauncherCheckDir: dir is the temp directory a launcher check runs in ("<temp parent>/persona-check-<digits>", or

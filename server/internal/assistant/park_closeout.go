@@ -521,9 +521,6 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 		v.State, v.Waits = reviewParked, nil
 		v.Reviews = append(v.Reviews, TaskReview{At: now.UTC(), Verdict: reviewParked, By: "closeout",
 			Reason: p.Reason, Until: p.Until, WaitingOn: p.WaitingOn, Parks: a.Count, Evidence: p.Evidence, Automatic: &a, WaitReading: v.captureParkReading(p, nil)})
-		if len(v.Reviews) > 20 {
-			v.Reviews = v.Reviews[len(v.Reviews)-20:]
-		}
 		parked = true
 		return true
 	})
@@ -603,7 +600,7 @@ func (s *Service) backfillStoppedWait(ctx context.Context, t Todo, agents []prot
 				break
 			}
 		}
-		if session.SessionID == "" || session.UpdatedAt.IsZero() || session.UpdatedAt.Before(a.LinkedAt) || !taskAgentSettledIn(t, agents, session) || session.State == proto.StateWorking || session.Starting || session.AwaitsReply || session.Loop != nil || len(session.Queued) != 0 || session.TurnError != "" || session.ReadOnlyReason != "" {
+		if session.SessionID == "" || session.UpdatedAt.IsZero() || session.UpdatedAt.Before(a.LinkedAt) || !s.taskAgentSettledIn(t, agents, session) || session.State == proto.StateWorking || session.Starting || session.AwaitsReply || session.Loop != nil || len(session.Queued) != 0 || session.TurnError != "" || session.ReadOnlyReason != "" {
 			return t, false
 		}
 		if a.Via == "" {

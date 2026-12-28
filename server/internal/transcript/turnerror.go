@@ -29,7 +29,7 @@ func (m *Meta) ClaudeTurnStarted(wake bool) {
 	resumes := m.TurnErrorResumes && wake
 	m.clearTurnError()
 	m.TurnErrorResumes, m.turnWorked, m.turnProgress, m.turnSucceeded, m.turnErrorCounted = resumes, false, false, false, false
-	m.turnParts = nil
+	m.turnParts, m.QuietEnd = nil, false
 	m.resumesSaid = m.resumesSaid || !wake
 }
 
@@ -135,6 +135,35 @@ func (m *Meta) TurnErrorResumesSaid() bool { return m.resumesSaid }
 // evidence of success. The reply itself stays in the transcript; this is only the latest turn's outcome.
 func (m *Meta) TurnSucceeded() bool {
 	return !m.Codex && m.TurnClosed && m.turnSucceeded && m.TurnError == ""
+}
+
+// ClaudeTurnHasProgress requires a visible reply or tool call to the current
+// input. The retry counters alone can include an abandoned branch, a previous
+// command or a proxy's thinking displayed as text. Use the parsed items after
+// branch filtering and check the file again before authorizing Escape.
+func (f *File) ClaudeTurnHasProgress() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.tree == nil || len(f.partial) != 0 || f.meta.Codex || !f.meta.TurnOpen || !f.meta.turnProgress || f.meta.TurnError != "" {
+		return false
+	}
+	reply := ""
+	for i := len(f.items) - 1; i >= 0; i-- {
+		it := &f.items[i]
+		if it.Wake || it.Role == "user" && !it.Queued && it.ToolUseID == "" && (it.Kind == proto.KindText || it.Kind == proto.KindImage) {
+			// Older transcripts without parent links still have the visible item order.
+			return reply != "" && !it.Withdrawn && (f.tree.up[reply] == "" || f.tree.under(reply, uuidOf(it.ID))) && f.currentOnDisk()
+		}
+		if reply != "" || it.Role != "assistant" || it.Model == "<synthetic>" {
+			continue
+		}
+		if it.Kind == proto.KindToolUse || it.Kind == proto.KindText && strings.TrimSpace(it.Text) != "" && !assistantwire.CutOff(it.Text) {
+			if line := uuidOf(it.ID); f.tree.replies[line] {
+				reply = line
+			}
+		}
+	}
+	return false
 }
 
 func (m *Meta) clearTurnError() {

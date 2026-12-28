@@ -26,20 +26,28 @@ const MAX_TRACKED_ADAPTERS: number = 16;
 const BOUNDARY_SLICE_LEN: number = 48;
 const trackedAdapters: Set<CoreAgentListAdapter> = new Set<CoreAgentListAdapter>();
 
-/** Fast 96-bit content digest + exact byte length for compact sort-cache keys. */
+/** Fast 64-bit content digest + exact length for compact sort-cache keys (4x unrolled for ArkTS hot path). */
 export function sortPayloadDigest(value: string): string {
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b1;
-  let h3 = 0x85ebca6b;
   const len = value.length;
-  for (let i = 0; i < len; i++) {
-    const c = value.charCodeAt(i);
-    h1 ^= c;
-    h1 = Math.imul(h1, 0x01000193) >>> 0;
-    h2 = (Math.imul(h2, 33) ^ c) >>> 0;
-    h3 = (Math.imul(h3 ^ (c + (i & 0xff)), 0x27d4eb2d)) >>> 0;
+  let i = 0;
+  const limit = len - 3;
+  while (i < limit) {
+    const c0 = value.charCodeAt(i);
+    const c1 = value.charCodeAt(i + 1);
+    const c2 = value.charCodeAt(i + 2);
+    const c3 = value.charCodeAt(i + 3);
+    h1 = Math.imul(h1 ^ (c0 | (c1 << 16)), 0x01000193);
+    h2 = Math.imul(h2 ^ (c2 | (c3 << 16)), 0x27d4eb2d);
+    i += 4;
   }
-  return h1.toString(36) + ':' + h2.toString(36) + ':' + h3.toString(36) + ':' + String(len);
+  while (i < len) {
+    const c = value.charCodeAt(i++);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x27d4eb2d);
+  }
+  return (h1 >>> 0).toString(36) + ':' + (h2 >>> 0).toString(36) + ':' + String(len);
 }
 
 /** Clears disposable sort caches across active `CoreAgentListAdapter` instances on memory pressure. */
@@ -143,9 +151,14 @@ export class CoreAgentListAdapter implements AgentListAdapter {
     baseInput.settings['inventory'] = true;
 
     // Serialize rows, machines, preferences, and interactions freshly ONCE per `project()` call,
-    // and reuse those serialized fragments across all internal filter/family/attention passes.
+    // and reuse both serialized fragments and per-row digests across all internal filter/family/attention passes.
     const rowRawJson = this.serializeRowsOnce(input.rows);
+    const rowDigests: string[] = new Array<string>(rowRawJson.length);
+    for (let i = 0; i < rowRawJson.length; i++) {
+      rowDigests[i] = sortPayloadDigest(rowRawJson[i]);
+    }
     const baseSessionsJson = '[' + rowRawJson.join(',') + ']';
+    const baseSessionsDigest = sortPayloadDigest(rowDigests.join('|'));
     const sharedTail =
       ',"machines":' + JSON.stringify(baseInput.machines) +
       ',"pins":' + JSON.stringify(baseInput.pins) +
@@ -153,14 +166,20 @@ export class CoreAgentListAdapter implements AgentListAdapter {
       ',"hub_preferences":' + JSON.stringify(baseInput.hub_preferences) +
       ',"manager_preferences":' + JSON.stringify(baseInput.manager_preferences) +
       ',"interactions":' + JSON.stringify(baseInput.interactions || []);
+    const sharedTailDigest = sortPayloadDigest(sharedTail);
 
-    const base = this.sortEncoded('{"sessions":' + baseSessionsJson + sharedTail + ',"settings":' + JSON.stringify(baseInput.settings) + '}');
+    const baseSettingsJson = JSON.stringify(baseInput.settings);
+    const base = this.sortEncoded(
+      '{"sessions":' + baseSessionsJson + sharedTail + ',"settings":' + baseSettingsJson + '}',
+      baseSessionsDigest + '#' + sharedTailDigest + '#' + sortPayloadDigest(baseSettingsJson)
+    );
     if (!base.filtered) throw new Error('missing_core_inventory');
     const included = new Set(base.filtered), kept = new Set(input.kept);
     const counts: Record<string, Object> = { ...base.filter_counts, feishu: 0, terminal: 0 };
     const paneOwners: Record<string, Set<string>> = { feishu: new Set<string>(), terminal: new Set<string>() };
     const selected: Record<string, Object>[] = [];
     const selectedJson: string[] = [];
+    const selectedDigests: string[] = [];
     for (let i = 0; i < input.rows.length; i++) {
       const row = input.rows[i];
       if (!included.has(row.id)) continue;
@@ -169,12 +188,14 @@ export class CoreAgentListAdapter implements AgentListAdapter {
       if (sourceFilter && (origin === input.quick || kept.has(row.id))) {
         selected.push(row.raw);
         selectedJson.push(rowRawJson[i]);
+        selectedDigests.push(rowDigests[i]);
       }
     }
     counts['feishu'] = paneOwners.feishu.size;
     counts['terminal'] = paneOwners.terminal.size;
     let shown = base;
     let shownSessionsJson = baseSessionsJson;
+    let shownSessionsDigest = baseSessionsDigest;
     if (sourceFilter) {
       baseInput.sessions = selected;
       if (selected.length === input.rows.length && base.filtered.length === input.rows.length) {
@@ -182,7 +203,11 @@ export class CoreAgentListAdapter implements AgentListAdapter {
       } else {
         this.internalPassReuseCount++;
         shownSessionsJson = '[' + selectedJson.join(',') + ']';
-        shown = this.sortEncoded('{"sessions":' + shownSessionsJson + sharedTail + ',"settings":' + JSON.stringify(baseInput.settings) + '}');
+        shownSessionsDigest = sortPayloadDigest(selectedDigests.join('|'));
+        shown = this.sortEncoded(
+          '{"sessions":' + shownSessionsJson + sharedTail + ',"settings":' + baseSettingsJson + '}',
+          shownSessionsDigest + '#' + sharedTailDigest + '#' + sortPayloadDigest(baseSettingsJson)
+        );
       }
     } else if (input.quick !== 'all') {
       baseInput.settings['quick'] = selectedQuick;
@@ -191,11 +216,16 @@ export class CoreAgentListAdapter implements AgentListAdapter {
         shown = emptyQuickBucketFrom(base);
       } else {
         this.internalPassReuseCount++;
-        shown = this.sortEncoded('{"sessions":' + baseSessionsJson + sharedTail + ',"settings":' + JSON.stringify(baseInput.settings) + '}');
+        const quickSettingsJson = JSON.stringify(baseInput.settings);
+        shown = this.sortEncoded(
+          '{"sessions":' + baseSessionsJson + sharedTail + ',"settings":' + quickSettingsJson + '}',
+          baseSessionsDigest + '#' + sharedTailDigest + '#' + sortPayloadDigest(quickSettingsJson)
+        );
       }
     }
     let groupedInput = baseInput;
     let groupedSessionsJson = shownSessionsJson;
+    let groupedSessionsDigest = shownSessionsDigest;
     if (hasFamilies) {
       if (!shown.filtered) throw new Error('missing_core_inventory');
       const matched = new Set(shown.filtered);
@@ -209,21 +239,27 @@ export class CoreAgentListAdapter implements AgentListAdapter {
       }
       const sessions: Record<string, Object>[] = [];
       const rootSessionsJson: string[] = [];
+      const rootSessionsDigests: string[] = [];
       for (let i = 0; i < input.rows.length; i++) {
         const row = input.rows[i];
         if (row.familyRoot || !owners.has(row.id)) continue;
         // Group matches using their parents' own project, pin and timestamp.
         if (row.familyView) {
           const updated: Record<string, Object> = { ...row.raw, view: row.familyView };
+          const serialized = JSON.stringify(updated);
           sessions.push(updated);
-          rootSessionsJson.push(JSON.stringify(updated));
+          rootSessionsJson.push(serialized);
+          rootSessionsDigests.push(sortPayloadDigest(serialized));
         } else if (row.familyState) {
           const updated: Record<string, Object> = { ...row.raw, state: row.familyState };
+          const serialized = JSON.stringify(updated);
           sessions.push(updated);
-          rootSessionsJson.push(JSON.stringify(updated));
+          rootSessionsJson.push(serialized);
+          rootSessionsDigests.push(sortPayloadDigest(serialized));
         } else {
           sessions.push(row.raw);
           rootSessionsJson.push(rowRawJson[i]);
+          rootSessionsDigests.push(rowDigests[i]);
         }
       }
       const settings: Record<string,Object> = { ...baseInput.settings, query: '', include_filter_counts: false,
@@ -231,8 +267,13 @@ export class CoreAgentListAdapter implements AgentListAdapter {
       delete settings['filter_families'];
       groupedInput = { ...baseInput, sessions, settings };
       groupedSessionsJson = '[' + rootSessionsJson.join(',') + ']';
+      groupedSessionsDigest = sortPayloadDigest(rootSessionsDigests.join('|'));
       this.internalPassReuseCount++;
-      const grouped = this.sortEncoded('{"sessions":' + groupedSessionsJson + sharedTail + ',"settings":' + JSON.stringify(settings) + '}');
+      const groupedSettingsJson = JSON.stringify(settings);
+      const grouped = this.sortEncoded(
+        '{"sessions":' + groupedSessionsJson + sharedTail + ',"settings":' + groupedSettingsJson + '}',
+        groupedSessionsDigest + '#' + sharedTailDigest + '#' + sortPayloadDigest(groupedSettingsJson)
+      );
       grouped.unread_shown = shown.unread_shown;
       grouped.matchedMembers = members;
       shown = grouped;
@@ -241,8 +282,11 @@ export class CoreAgentListAdapter implements AgentListAdapter {
         (input.quick === 'all' || input.quick === 'needsYou') && Number(counts['needsYou']) > 0) {
       this.internalPassReuseCount++;
       const attentionSettings = { ...groupedInput.settings, grouping: 'state', quick: 'needsYou', kept: [] };
-      const attention = this.sortEncoded('{"sessions":' + groupedSessionsJson + sharedTail + ',"settings":' + JSON.stringify(attentionSettings) + '}')
-        .groups.find((group) => group.id === 'state/needs');
+      const attentionSettingsJson = JSON.stringify(attentionSettings);
+      const attention = this.sortEncoded(
+        '{"sessions":' + groupedSessionsJson + sharedTail + ',"settings":' + attentionSettingsJson + '}',
+        groupedSessionsDigest + '#' + sharedTailDigest + '#' + sortPayloadDigest(attentionSettingsJson)
+      ).groups.find((group) => group.id === 'state/needs');
       if (attention) shown.groups = [attention, ...shown.groups];
     }
     shown.queryMatches = hasFamilies ? Array.from(new Set(base.filtered.map(id => families[id] || id))) : base.filtered;
@@ -250,8 +294,8 @@ export class CoreAgentListAdapter implements AgentListAdapter {
     return shown;
   }
 
-  private sortEncoded(encoded: string): CoreAgentListProjection {
-    const digest = sortPayloadDigest(encoded);
+  private sortEncoded(encoded: string, precomputedDigest?: string): CoreAgentListProjection {
+    const digest = precomputedDigest ?? sortPayloadDigest(encoded);
     const cached = this.sortCache.get(digest);
     if (cached !== undefined &&
         cached.len === encoded.length &&

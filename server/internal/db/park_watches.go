@@ -22,27 +22,13 @@ type ParkWatchRow struct {
 	LeaseUntil  time.Time
 	Stopped     bool
 	WakeKey     string
+	// ClaimedNextAt is next_at as ClaimParkWatches leased the row. FinishParkWatch keeps a check queued meanwhile
+	// (ControlParkWatch moved next_at) instead of writing the finished check's schedule over it.
+	ClaimedNextAt time.Time
 }
 
-// ParkWatchCondition is the requested observation; defaults are fixed on admission.
-type ParkWatchCondition struct {
-	Machine    string   `json:"machine"`
-	Command    string   `json:"command"`
-	Interval   int      `json:"interval_s,omitempty"`
-	Timeout    int      `json:"timeout_s,omitempty"`
-	Trigger    string   `json:"trigger"`
-	ExitCode   int      `json:"exit_code,omitempty"`
-	Match      string   `json:"match,omitempty"`
-	MatchAny   []string `json:"match_any,omitempty"`
-	MatchRegex string   `json:"match_regex,omitempty"`
-	Risk       string   `json:"risk,omitempty"`
-	// MaxWaitS is the outer stall bound for this watch, independent of the park Until.
-	// 0 means the assistant setting default applies; -1 disables the max-wait guard for this watch.
-	MaxWaitS int `json:"max_wait_s,omitempty"`
-	// StallAfterS is how long one unchanged reading may repeat before an unchanged-reading stall wakes the supervisor.
-	// 0 means the assistant setting default applies; -1 disables the no-change guard for this watch.
-	StallAfterS int `json:"stall_after_s,omitempty"`
-}
+// ParkWatchCondition is the observation shape shared with worker reports.
+type ParkWatchCondition = assistantwire.ParkWatchCondition
 
 type ParkWatchObservation struct {
 	Baseline        string                              `json:"baseline,omitempty"`
@@ -97,14 +83,17 @@ func (d *DB) PutParkWatch(ctx context.Context, r ParkWatchRow) error {
 	return err
 }
 
+// ParkWatchClaimLimit bounds the number of watches leased in one sweep.
+const ParkWatchClaimLimit = 8
+
 // ClaimParkWatches leases due work atomically, including jobs abandoned by a restart.
 func (d *DB) ClaimParkWatches(ctx context.Context, now time.Time) ([]ParkWatchRow, error) {
 	rows, err := d.pool.Query(ctx, `WITH due AS (
  SELECT todo_id,park_at FROM park_watches WHERE NOT stopped AND until_at > $1
- AND next_at <= $1 AND lease_until <= $1 ORDER BY next_at LIMIT 8 FOR UPDATE SKIP LOCKED
+ AND next_at <= $1 AND lease_until <= $1 ORDER BY next_at LIMIT $2 FOR UPDATE SKIP LOCKED
  ) UPDATE park_watches w SET lease_until = $1 + interval '3 minutes'
  FROM due WHERE w.todo_id=due.todo_id AND w.park_at=due.park_at
- RETURNING w.todo_id,w.park_at,w.machine,w.command,w.condition,w.observation,w.until_at,w.next_at,w.lease_until,w.stopped,w.wake_key`, now)
+ RETURNING w.todo_id,w.park_at,w.machine,w.command,w.condition,w.observation,w.until_at,w.next_at,w.lease_until,w.stopped,w.wake_key`, now, ParkWatchClaimLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -115,15 +104,22 @@ func (d *DB) ClaimParkWatches(ctx context.Context, now time.Time) ([]ParkWatchRo
 		if err := rows.Scan(&r.TodoID, &r.ParkAt, &r.Machine, &r.Command, &r.Condition, &r.Observation, &r.Until, &r.NextAt, &r.LeaseUntil, &r.Stopped, &r.WakeKey); err != nil {
 			return nil, err
 		}
+		r.ClaimedNextAt = r.NextAt
 		out = append(out, r)
 	}
 	return out, rows.Err()
 }
 
-// FinishParkWatch rejects results from a retired lease or stopped job.
+// FinishParkWatch rejects results from a retired lease or stopped job. A check queued while the lease was held
+// (ControlParkWatch moved next_at away from r.ClaimedNextAt) keeps its earlier time rather than taking r.NextAt.
 func (d *DB) FinishParkWatch(ctx context.Context, r ParkWatchRow) (bool, error) {
-	tag, err := d.pool.Exec(ctx, `UPDATE park_watches SET observation=$4,next_at=$5,lease_until='epoch',wake_key=$6,stopped=$7
- WHERE todo_id=$1 AND park_at=$2 AND lease_until=$3 AND NOT stopped`, r.TodoID, r.ParkAt, r.LeaseUntil, r.Observation, r.NextAt, r.WakeKey, r.Stopped)
+	var claimed any // NULL, a row not from ClaimParkWatches: r.NextAt as before
+	if !r.ClaimedNextAt.IsZero() {
+		claimed = r.ClaimedNextAt
+	}
+	tag, err := d.pool.Exec(ctx, `UPDATE park_watches SET observation=$4,lease_until='epoch',wake_key=$6,stopped=$7,
+ next_at=CASE WHEN $8::timestamptz IS NOT NULL AND next_at IS DISTINCT FROM $8::timestamptz THEN LEAST(next_at,$5) ELSE $5 END
+ WHERE todo_id=$1 AND park_at=$2 AND lease_until=$3 AND NOT stopped`, r.TodoID, r.ParkAt, r.LeaseUntil, r.Observation, r.NextAt, r.WakeKey, r.Stopped, claimed)
 	return tag.RowsAffected() == 1, err
 }
 
@@ -151,7 +147,7 @@ func (d *DB) RecentParkWatchHit(ctx context.Context, machine, session string, no
 	err := d.pool.QueryRow(ctx, `SELECT EXISTS(
 		SELECT 1
 		FROM park_watches pw
-		JOIN todos t ON t.id = pw.todo_id
+		JOIN `+todosTable+` t ON t.id = pw.todo_id
 		WHERE t.done_at IS NULL
 		  AND COALESCE(pw.wake_key, '') <> ''
 		  AND `+episodeAt+` IS NOT NULL

@@ -40,18 +40,57 @@ export function spreadsheetColumnName(index: number): string {
   return name;
 }
 
-export function detectTableDelimiter(name: string, firstLine: string): string {
+export function detectTableDelimiter(name: string, sample: string): string {
   const clean = name.trim();
   const dot = clean.lastIndexOf('.');
   const ext = dot >= 0 ? clean.slice(dot + 1).toLowerCase() : '';
   if (ext === 'tsv' || ext === 'tab') return '\t';
+  const limit = Math.min(sample.length, 65536);
   let semicolons = 0;
   let commas = 0;
-  for (let i = 0; i < firstLine.length; i++) {
-    const ch = firstLine[i];
-    if (ch === ';') semicolons++;
-    else if (ch === ',') commas++;
+  let tabs = 0;
+  let inQuotes = false;
+  let fieldStart = true;
+  let hasContent = false;
+  const start = limit > 0 && sample.charCodeAt(0) === 0xfeff ? 1 : 0;
+  for (let i = start; i < limit; i++) {
+    const ch = sample[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (i + 1 < limit && sample[i + 1] === '"') {
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      }
+      continue;
+    }
+    if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && i + 1 < limit && sample[i + 1] === '\n') i++;
+      if (hasContent) break;
+      fieldStart = true;
+      continue;
+    }
+    hasContent = true;
+    if (ch === '"' && fieldStart) {
+      inQuotes = true;
+      fieldStart = false;
+      continue;
+    }
+    if (ch === ';') {
+      semicolons++;
+      fieldStart = true;
+    } else if (ch === ',') {
+      commas++;
+      fieldStart = true;
+    } else if (ch === '\t') {
+      tabs++;
+      fieldStart = true;
+    } else {
+      fieldStart = false;
+    }
   }
+  if (tabs > commas && tabs >= semicolons && tabs > 0) return '\t';
   return semicolons > commas ? ';' : ',';
 }
 
@@ -64,6 +103,7 @@ export class DelimitedTableParser {
   private quotePending: boolean = false;
   private quoted: boolean = false;
   private started: boolean = false;
+  private pendingCr: boolean = false;
 
   constructor(delimiter: string = ',') {
     this.delimiter = delimiter === ';' || delimiter === '\t' ? delimiter : ',';
@@ -72,13 +112,19 @@ export class DelimitedTableParser {
   feed(text: string, isFinal: boolean): string[][] {
     const out: string[][] = [];
     let input = text;
-    if (!this.started && input.length > 0 && input.charCodeAt(0) === 0xfeff) {
-      input = input.slice(1);
+    if (!this.started && input.length > 0) {
+      if (input.charCodeAt(0) === 0xfeff) {
+        input = input.slice(1);
+      }
+      this.started = true;
     }
-    this.started = true;
 
     for (let i = 0; i < input.length; i++) {
       const ch = input[i];
+      if (this.pendingCr) {
+        this.pendingCr = false;
+        if (ch === '\n') continue;
+      }
       if (this.inQuotes) {
         if (this.quotePending) {
           this.quotePending = false;
@@ -105,7 +151,9 @@ export class DelimitedTableParser {
         this.endField();
         this.endRow(out);
       } else if (ch === '\r') {
-        // Ignore CR (handles CRLF cleanly).
+        this.endField();
+        this.endRow(out);
+        this.pendingCr = true;
       } else {
         this.field += ch;
       }
@@ -114,6 +162,7 @@ export class DelimitedTableParser {
     if (isFinal) {
       this.quotePending = false;
       this.inQuotes = false;
+      this.pendingCr = false;
       if (this.field.length > 0 || this.row.length > 0 || this.quoted) {
         this.endField();
         this.endRow(out);
@@ -186,7 +235,11 @@ function parseNumericValue(value: string): number | undefined {
   if (!trimmed) return undefined;
   const withoutPercent = trimmed.endsWith('%') ? trimmed.slice(0, -1).trim() : trimmed;
   if (!withoutPercent) return undefined;
-  const cleaned = withoutPercent.replace(/,/g, '');
+  const hasComma = withoutPercent.includes(',');
+  if (hasComma && !/^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d*)?$/.test(withoutPercent)) {
+    return undefined;
+  }
+  const cleaned = hasComma ? withoutPercent.replace(/,/g, '') : withoutPercent;
   if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(cleaned)) return undefined;
   const num = Number(cleaned);
   return Number.isFinite(num) ? num : undefined;
@@ -242,6 +295,8 @@ export function sortTableRowIndices(
       if (aNum !== bNum) return (aNum - bNum) * factor;
       return ia - ib;
     }
+    if (aNum !== undefined) return -1;
+    if (bNum !== undefined) return 1;
 
     const cmp = aVal.localeCompare(bVal);
     if (cmp !== 0) return cmp * factor;

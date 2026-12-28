@@ -455,6 +455,7 @@ struct TaskWorkspaceBoardView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var grouping: TaskWorkspaceBoardGrouping = .direction
     @State private var selectedDirection: ConversationID? = nil
+    @State private var okrStore = DirectionOKRStore()
     @State private var movingCard: TaskWorkspaceBoardCardModel? = nil
     @State private var dismissedReorgError = false
 
@@ -645,6 +646,10 @@ struct TaskWorkspaceBoardView: View {
                         .accessibilityIdentifier("tasksKernel.workspace.board.refreshing")
                     }
 
+                    if let selectedDirection, !selectedDirection.rawValue.isEmpty {
+                        DirectionOKRWorkspaceCard(store: okrStore)
+                    }
+
                     if columns.isEmpty {
                         emptyBoardView
                     } else if horizontalSizeClass == .compact {
@@ -671,6 +676,9 @@ struct TaskWorkspaceBoardView: View {
             }
             .themedGroupedPage()
             .refreshable { await refreshBoard() }
+            .modifier(DirectionOKRWorkspaceHost(
+                directionID: selectedDirection, manager: store.manager, session: session, store: okrStore
+            ))
         }
     }
 

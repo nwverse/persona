@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -57,7 +58,7 @@ func TestRuntimePoolsReportedWithLaunchers(t *testing.T) {
 	newer := rh.reg.add(nil)
 	newer.hello = runtimeHello{Runtime: "agy", Name: "Antigravity", Launcher: "agy"}
 	newer.ready = true
-	newer.setPools([]runtimePoolReport{{Name: "shared", Limit: 8, Busy: 2}})
+	newer.setPools([]runtimereg.PoolReport{{Name: "shared", Limit: 8, Busy: 2}})
 	if got := rh.reg.runtimePools(); len(got) != 1 || got[0].Limit != 8 {
 		t.Fatalf("the newest connection of a runtime wins: %+v", got)
 	}
@@ -66,7 +67,7 @@ func TestRuntimePoolsReportedWithLaunchers(t *testing.T) {
 	daemon.hello = runtimeHello{Runtime: "remote", Launcher: "remote"}
 	daemon.ready, daemon.daemon = true, "remote"
 	rh.event(daemon, "runtime.pools", json.RawMessage(`{"pools":[{"name":"p","limit":1,"busy":1}]}`))
-	daemon.setPools([]runtimePoolReport{{Name: "p", Limit: 1, Busy: 1}})
+	daemon.setPools([]runtimereg.PoolReport{{Name: "p", Limit: 1, Busy: 1}})
 	for _, p := range rh.reg.runtimePools() {
 		if p.Runtime == "remote" {
 			t.Fatalf("a daemon's pools are another computer's: %+v", p)
@@ -75,7 +76,7 @@ func TestRuntimePoolsReportedWithLaunchers(t *testing.T) {
 
 	early := rh.reg.add(nil)
 	early.hello = runtimeHello{Runtime: "other"}
-	early.setPools([]runtimePoolReport{{Name: "p", Limit: 1}})
+	early.setPools([]runtimereg.PoolReport{{Name: "p", Limit: 1}})
 	rh.event(early, "runtime.pools", json.RawMessage(`{"pools":[{"name":"p","limit":1,"busy":1}]}`))
 	for _, p := range rh.reg.runtimePools() {
 		if p.Runtime == "other" {
@@ -85,7 +86,7 @@ func TestRuntimePoolsReportedWithLaunchers(t *testing.T) {
 }
 
 // The validate-and-bound rule moved with cleanRuntimePools to
-// agentexec/runtimereg (pools_rules_whitebox_test.go). The nil-registry guard
+// node/agentexec/runtimereg (pools_rules_whitebox_test.go). The nil-registry guard
 // stays here because it exercises the root registry receiver.
 func TestRuntimePoolsNilRegistryReportsNone(t *testing.T) {
 	var nilReg *runtimeRegistry

@@ -61,7 +61,7 @@ test("annotation destinations use Hub directions, pins, machine names and activi
   const routine = row("routine", "01", { assistant: true, state: "unread" });
   const fetchFn = async (url, options) => {
     assert.equal(options.method, "GET");
-    assert.equal(options.headers["X-Persona-Client-Protocol"], "2");
+    assert.equal(options.headers["X-Persona-Client-Protocol"], "3");
     assert.equal(options.headers["X-Persona-Min-Hub-Protocol"], "1");
     assert.equal(options.headers.Authorization, "Bearer fixture-token");
     const path = new URL(url).pathname;
@@ -217,7 +217,7 @@ test("sendToMainConversation sends to existing main session with UUID idempotenc
   assert.equal(res.sessionId, "sess-main");
   assert.equal(calls.length, 2);
   for (const { headers } of calls) {
-    assert.equal(headers["X-Persona-Client-Protocol"], "2");
+    assert.equal(headers["X-Persona-Client-Protocol"], "3");
     assert.equal(headers["X-Persona-Min-Hub-Protocol"], "1");
   }
   assert.equal(calls[0].headers.Authorization, "Bearer web-tok");
@@ -339,4 +339,27 @@ test("buildAuthorizeBrowserUrl formats fragment route with only the public reque
   );
   assert.equal(buildAuthorizeBrowserUrl("ftp://invalid", "req-1"), "");
   assert.equal(buildAuthorizeBrowserUrl("https://hub.example.com", " "), "");
+});
+
+test("browser-login helpers reject invalid hubUrl with 400 HubRequestError without calling fetch", async () => {
+  let called = 0;
+  const fetchFn = async (url) => {
+    called += 1;
+    throw new Error(`unexpected fetch(${url})`);
+  };
+  for (const invalidUrl of ["", "   ", "not-a-url", "ftp://hub.example.com", "https://user:pass@hub.example.com"]) {
+    await assert.rejects(
+      () => startBrowserLogin(invalidUrl, { name: "Persona Ext" }, { fetchFn }),
+      (err) => err instanceof HubRequestError && err.status === 400 && err.message === "Invalid server address",
+    );
+    await assert.rejects(
+      () => pollBrowserLogin(invalidUrl, { id: "req1", secret: "sec1" }, { fetchFn }),
+      (err) => err instanceof HubRequestError && err.status === 400 && err.message === "Invalid server address",
+    );
+    await assert.rejects(
+      () => confirmBrowserLogin(invalidUrl, { id: "req1", secret: "sec1", number: "42" }, { fetchFn }),
+      (err) => err instanceof HubRequestError && err.status === 400 && err.message === "Invalid server address",
+    );
+  }
+  assert.equal(called, 0);
 });

@@ -259,8 +259,8 @@ func TestProjectionCanWaitAging(t *testing.T) {
 		if !v.NextChangeAt.Equal(wantAgeAt) {
 			t.Fatalf("%s: next_change_at=%v, want %v", tc.name, v.NextChangeAt, wantAgeAt)
 		}
-		if counts := Counts([]Facts{base}, []assistantwire.TodoSummary{v}); counts.NeedsYou != 1 {
-			t.Fatalf("%s: needs_you=%d, want 1", tc.name, counts.NeedsYou)
+		if counts := Counts([]Facts{base}, []assistantwire.TodoSummary{v}); counts.NeedsYou != 0 || counts.Sections.Of(assistantwire.TodoListSectionNeedsYou) != 1 {
+			t.Fatalf("%s: needs_you=%d sections=%+v, want the held Can wait row listed but not counted", tc.name, counts.NeedsYou, counts.Sections)
 		}
 	}
 
@@ -281,5 +281,28 @@ func TestProjectionCanWaitAging(t *testing.T) {
 		if counts := Counts([]Facts{base}, []assistantwire.TodoSummary{v}); counts.NeedsYou != 1 {
 			t.Fatalf("%s: needs_you=%d, want 1", tc.name, counts.NeedsYou)
 		}
+	}
+}
+
+// A due day whose midnight does not exist (America/Havana 2025-03-09 00:00 -> 01:00) starts at the jump, not at 23:00
+// the evening before: the due end, the due day and NextReadBoundary all land on the real boundary.
+func TestDueMomentsMidnightGap(t *testing.T) {
+	loc, err := time.LoadLocation("America/Havana")
+	if err != nil {
+		t.Skip("no zone data:", err)
+	}
+	now := time.Date(2025, 3, 9, 4, 30, 0, 0, time.UTC) // 2025-03-08 23:30 EST
+	day8 := Facts{ID: "a", DueDate: "2025-03-08", Loc: loc}
+	day9 := Facts{ID: "b", DueDate: "2025-03-09", Loc: loc}
+	at8, dayAt8, allDay, ok := DueMoments(&day8)
+	if !ok || !allDay || !at8.Equal(time.Date(2025, 3, 9, 5, 0, 0, 0, time.UTC)) || !dayAt8.Equal(time.Date(2025, 3, 8, 5, 0, 0, 0, time.UTC)) {
+		t.Fatalf("due 2025-03-08: at %v day %v allDay %v ok %v", at8, dayAt8, allDay, ok)
+	}
+	at9, dayAt9, allDay, ok := DueMoments(&day9)
+	if !ok || !allDay || !at9.Equal(time.Date(2025, 3, 10, 4, 0, 0, 0, time.UTC)) || !dayAt9.Equal(time.Date(2025, 3, 9, 5, 0, 0, 0, time.UTC)) {
+		t.Fatalf("due 2025-03-09: at %v day %v allDay %v ok %v", at9, dayAt9, allDay, ok)
+	}
+	if got := NextReadBoundary(&day9, now); !got.Equal(dayAt9) {
+		t.Errorf("NextReadBoundary = %v, want the start of the due day %v", got, dayAt9)
 	}
 }

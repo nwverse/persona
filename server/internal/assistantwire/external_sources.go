@@ -84,6 +84,7 @@ type ExternalWatchAction string
 type ExternalWatchStatus string
 type ExternalWatchMachineID string
 type ExternalWatchSessionID string
+type ExternalWatchRunIfErrorPolicy string
 
 const (
 	ExternalWatchActionNotify ExternalWatchAction = "notify"
@@ -92,7 +93,24 @@ const (
 	ExternalWatchActive    ExternalWatchStatus = "active"
 	ExternalWatchPaused    ExternalWatchStatus = "paused"
 	ExternalWatchCompleted ExternalWatchStatus = "completed"
+
+	ExternalWatchRunIfErrorSkip ExternalWatchRunIfErrorPolicy = "skip"
+	ExternalWatchRunIfErrorRun  ExternalWatchRunIfErrorPolicy = "run"
 )
+
+// Valid reports whether p is a recognized run_if error policy.
+func (p ExternalWatchRunIfErrorPolicy) Valid() bool {
+	return p == ExternalWatchRunIfErrorSkip || p == ExternalWatchRunIfErrorRun
+}
+
+// ExternalWatchRunIf defines an owner-approved pre-trigger shell command executed on the node
+// before a matched watch notifies or wakes a conversation. Exit 0 proceeds; non-zero skips silently
+// unless OnError is "run" for unexpected failures (exit code > 1, timeout, or unreachable node).
+type ExternalWatchRunIf struct {
+	Command string                        `json:"command"`
+	Timeout int                           `json:"timeout_s,omitempty"`
+	OnError ExternalWatchRunIfErrorPolicy `json:"on_error,omitempty"`
+}
 
 // ExternalWatchInput defines a deterministic watch rule over an external source.
 type ExternalWatchInput struct {
@@ -107,6 +125,14 @@ type ExternalWatchInput struct {
 	NewConversation bool                   `json:"new_conversation,omitempty"`
 	Space           string                 `json:"space,omitempty"`
 	AckText         string                 `json:"ack_text,omitempty"`
+	RunIf           *ExternalWatchRunIf    `json:"run_if,omitempty"`
+	DelaySeconds    int                    `json:"delay_seconds,omitempty"`
+	// CreatorVisitor/CreatorDMVisitor are server-derived provenance of who created the rule (#34993):
+	// whether it was a non-owner conversation and, for a private-DM visitor's tree, the root the wake
+	// must open under. They are set only by the root dispatch and never read from client/model JSON
+	// (json:"-"); an empty pair is the owner.
+	CreatorVisitor   bool   `json:"-"`
+	CreatorDMVisitor string `json:"-"`
 }
 
 // ExternalWatch is a persisted deterministic watch rule.
@@ -143,10 +169,12 @@ type ExternalPolicy struct {
 }
 
 type ExternalPreFilter struct {
-	Kinds    []string `json:"kinds,omitempty"`
-	Keywords []string `json:"keywords,omitempty"`
-	Mentions []string `json:"mentions,omitempty"`
-	Senders  []string `json:"senders,omitempty"`
+	Kinds         []string `json:"kinds,omitempty"`
+	Keywords      []string `json:"keywords,omitempty"`
+	Mentions      []string `json:"mentions,omitempty"`
+	Senders       []string `json:"senders,omitempty"`
+	ExcludeBots   bool     `json:"exclude_bots,omitempty"`
+	MatchBodyOnly bool     `json:"match_body_only,omitempty"`
 }
 
 const (
@@ -343,11 +371,16 @@ type ExternalInboxDelivery struct {
 }
 
 // ExternalInboxPlan is the resumable routing decision kept in Postgres.
+// PendingWatches uses a tri-state pointer: nil means a pre-upgrade plan written
+// before pending-watch tracking existed (treated conservatively as potentially
+// pending on non-FYI resume), while explicit false/true records whether delayed
+// or failed watches still need to run.
 type ExternalInboxPlan struct {
-	Owner    *ExternalInboxDelivery  `json:"owner,omitempty"`
-	FYI      []ExternalInboxDelivery `json:"fyi,omitempty"`
-	Ask      bool                    `json:"ask,omitempty"`
-	Admitted bool                    `json:"admitted,omitempty"`
+	Owner          *ExternalInboxDelivery  `json:"owner,omitempty"`
+	FYI            []ExternalInboxDelivery `json:"fyi,omitempty"`
+	Ask            bool                    `json:"ask,omitempty"`
+	Admitted       bool                    `json:"admitted,omitempty"`
+	PendingWatches *bool                   `json:"pending_watches,omitempty"`
 }
 
 // ExternalInboxWork pairs an event with the outbox's clock and resumable decision.
@@ -363,4 +396,35 @@ type ExternalRoutingConfiguration struct {
 	Policies []ExternalScopedPolicy
 	Bindings []ExternalBinding
 	Watches  []ExternalWatch
+}
+
+// ExternalCandidateStatus is the state of a live routing candidate shown to the model.
+type ExternalCandidateStatus string
+
+const (
+	ExternalCandidateOpen   ExternalCandidateStatus = "open"
+	ExternalCandidateActive ExternalCandidateStatus = "active"
+)
+
+func (s ExternalCandidateStatus) Valid() bool {
+	return s == ExternalCandidateOpen || s == ExternalCandidateActive
+}
+
+// ExternalCandidateBrief is the complete candidate record sent to the triage model.
+type ExternalCandidateBrief struct {
+	ExternalInboxTarget
+	Title  string                  `json:"title"`
+	Scope  string                  `json:"scope"`
+	Status ExternalCandidateStatus `json:"status"`
+}
+
+type ExternalTriageInput struct {
+	Candidates []ExternalCandidateBrief `json:"candidates"`
+	Summaries  []string                 `json:"summaries"`
+}
+
+type ExternalVerdict struct {
+	Disposition string                `json:"disposition"`
+	Owner       *ExternalInboxTarget  `json:"action_owner,omitempty"`
+	FYI         []ExternalInboxTarget `json:"fyi,omitempty"`
 }

@@ -63,7 +63,7 @@ func TestRefreshHostsDropsStaleOutOfOrderOrcaSnapshot(t *testing.T) {
 	codexTerm := orcaTerm("term_1", "tab1", "leaf1", "codex")
 	procs.set("tab1:leaf1", orcaProc{pid: 5151, agent: "codex"})
 	n.mu.Lock()
-	n.panes["orca:tab1:leaf1"] = cxID
+	n.panes.Bind(n.paneGrantsLocked(), "orca:tab1:leaf1", cxID)
 	n.mu.Unlock()
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 		orcarttest.Agent("tab1:leaf1", "codex", "done")))
@@ -141,7 +141,7 @@ func TestRefreshHostForPaneStrictDropsStaleSnapshot(t *testing.T) {
 	codexTerm := orcaTerm("term_1", "tab1", "leaf1", "codex")
 	procs.set("tab1:leaf1", orcaProc{pid: 5152, agent: "codex"})
 	n.mu.Lock()
-	n.panes["orca:tab1:leaf1"] = cxID
+	n.panes.Bind(n.paneGrantsLocked(), "orca:tab1:leaf1", cxID)
 	n.mu.Unlock()
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 		orcarttest.Agent("tab1:leaf1", "codex", "done")))
@@ -249,7 +249,7 @@ func TestRefreshHostsSupersededSnapshotListsTheNewerOne(t *testing.T) {
 	writeOrcaCodexRollout(t, home, orcaCwd, cxUserLine("hello"))
 	procs.set("tab1:leaf1", orcaProc{pid: 5153, agent: "codex"})
 	n.mu.Lock()
-	n.panes["orca:tab1:leaf1"] = cxID
+	n.panes.Bind(n.paneGrantsLocked(), "orca:tab1:leaf1", cxID)
 	n.mu.Unlock()
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 		orcarttest.Agent("tab1:leaf1", "codex", "done")))
@@ -279,7 +279,7 @@ func TestRefreshHostsSupersededSnapshotListsTheNewerOne(t *testing.T) {
 	n.mu.Lock()
 	epoch, seq := n.engEpoch, n.nextHostSnapSeqLocked(host.Orca)
 	n.mu.Unlock()
-	agents, _, err := n.lookAtSnapshot(ctx, h, epoch, seq, false, "")
+	agents, _, _, err := n.lookAtSnapshotWithRaw(ctx, h, epoch, seq, false, "")
 	if err != nil || len(agents) == 0 {
 		t.Fatalf("newer snapshot: %v, %d agents", err, len(agents))
 	}
@@ -338,7 +338,7 @@ func TestOrcaCodexAsyncQuestionActiveFooterAndPasteConfirmation(t *testing.T) {
 				orcarttest.Agent("tab1:leaf1", "codex", state)))
 			procs.set("tab1:leaf1", orcaProc{pid: 5153, agent: "codex"})
 			n.mu.Lock()
-			n.panes["orca:tab1:leaf1"] = cxID
+			n.panes.Bind(n.paneGrantsLocked(), "orca:tab1:leaf1", cxID)
 			n.mu.Unlock()
 			if err := n.refreshHosts(t.Context()); err != nil {
 				t.Fatal(err)

@@ -88,7 +88,7 @@ export function DictationBar({ draft, doc, selection, onDone, onPhase }: { draft
   }, [phase, backend]);
   useEffect(() => { if (phase !== "listening") return; const id = setInterval(() => setSeconds(n => n + 1), 1000); return () => clearInterval(id); }, [phase]);
   useEffect(() => { if (phase !== "finishing") { setSpinner(false); return; } const id = setTimeout(() => setSpinner(true), 150); return () => clearTimeout(id); }, [phase]);
-  return <div data-dictation-control data-dictation-strip className="flex h-[30px] min-w-0 flex-1 items-center gap-2" style={{ animation: "fade-in 150ms ease-out" }}>
+  return <div data-dictation-control data-dictation-strip className="flex h-composer-tool min-w-0 flex-1 items-center gap-2" style={{ animation: "fade-in 150ms ease-out" }}>
     <button type="button" className="touch-hit flex size-7 shrink-0 items-center justify-center rounded-full bg-hover text-ink-2 transition-[background-color,color,opacity,transform] duration-150 hover:bg-hover-2 active:scale-[0.94]" title={t("chat-dictation.cancel")} aria-label={t("chat-dictation.cancel")} onMouseDown={e => e.preventDefault()} onClick={() => engine.current?.cancel()}><Icon name="x" size={14} stroke={2.2} /></button>
     <span className={`size-1.5 shrink-0 rounded-full ${phase === "listening" ? "bg-danger-fill dictation-recording-dot" : "bg-ink-3"}`} />
     <span className="shrink-0 whitespace-nowrap text-xs text-ink-2 tabular-nums">{phase === "starting" ? t("chat-dictation.starting") : phase === "finishing" ? t("chat-dictation.finishing") : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`}</span>

@@ -22,6 +22,89 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+func TestCodexRemoteChecklistInSessionList(t *testing.T) {
+	n := remoteTestNode(t)
+	home := t.TempDir()
+	_, remote := connectRemoteFixture(t, n, home, "sample", remoteRaw)
+	id := n.registerCodex(home, remoteRaw, "")
+	send := func(method, params string) {
+		t.Helper()
+		remote.message(codexMessage{Method: method, Params: json.RawMessage(fmt.Sprintf(params, remoteRaw))})
+	}
+	row := func() proto.Session {
+		t.Helper()
+		for _, session := range n.sessionList(t.Context(), false) {
+			if session.SessionID == id {
+				return session
+			}
+		}
+		t.Fatalf("Codex thread %s missing from session snapshot", id)
+		return proto.Session{}
+	}
+	send("turn/started", `{"threadId":%q,"turn":{"id":"turn-1","status":"inProgress"}}`)
+	send("turn/plan/updated", `{"threadId":%q,"turnId":"turn-1","plan":[
+		{"step":"Inspect parser","status":"inProgress"},{"step":"Add mapping","status":"pending"},{"step":"Run tests","status":"pending"}]}`)
+	initial := row()
+	if plan := initial.Plan; plan == nil || plan.Done != 0 || plan.Total != 3 || plan.Current != "Inspect parser" {
+		t.Fatalf("initial live checklist = %+v", plan)
+	}
+	at := initial.Plan.At
+	send("turn/plan/updated", `{"threadId":%q,"turnId":"turn-1","plan":[
+		{"step":"Inspect parser","status":"inProgress"},{"step":"Add mapping","status":"pending"},{"step":"Run tests","status":"pending"}]}`)
+	if plan := row().Plan; plan == nil || !plan.At.Equal(at) {
+		t.Fatalf("duplicate checklist changed progress time: %+v", plan)
+	}
+	send("turn/plan/updated", `{"threadId":%q,"turnId":"turn-1","plan":[
+		{"step":"Inspect parser","status":"completed"},{"step":"Add mapping","status":"inProgress"},{"step":"Run tests","status":"pending"}]}`)
+	advanced := row()
+	if plan := advanced.Plan; plan == nil || plan.Done != 1 || plan.Total != 3 || plan.Current != "Add mapping" ||
+		listKey([]proto.Session{initial}) == listKey([]proto.Session{advanced}) {
+		t.Fatalf("advanced live checklist = %+v", plan)
+	}
+	send("turn/plan/updated", `{"threadId":%q,"turnId":"older-turn","plan":[]}`)
+	send("turn/plan/updated", `{"threadId":%q,"turnId":"turn-1","plan":null}`)
+	send("item/completed", `{"threadId":%q,"turnId":"turn-1","item":{"id":"proposal","type":"plan","text":"Proposed changes"}}`)
+	if plan := row().Plan; plan == nil || plan.Current != "Add mapping" {
+		t.Fatalf("unrelated events changed checklist: %+v", plan)
+	}
+	send("turn/plan/updated", `{"threadId":%q,"turnId":"turn-1","plan":[
+		{"step":"Inspect parser","status":"completed"},{"step":"Add mapping","status":"completed"},{"step":"Run tests","status":"completed"}]}`)
+	if plan := row().Plan; plan == nil || plan.Done != 3 || plan.Total != 3 || plan.Current != "" {
+		t.Fatalf("completed checklist = %+v", plan)
+	}
+	send("turn/plan/updated", `{"threadId":%q,"turnId":"turn-1","plan":[]}`)
+	if plan := row().Plan; plan != nil {
+		t.Fatalf("explicit clear left a checklist: %+v", plan)
+	}
+	send("turn/completed", `{"threadId":%q,"turn":{"id":"turn-1","status":"completed"}}`)
+	send("turn/plan/updated", `{"threadId":%q,"turnId":"turn-1","plan":[{"step":"Run tests","status":"inProgress"}]}`)
+	if plan := row().Plan; plan != nil {
+		t.Fatalf("late notification from a closed turn restored the checklist: %+v", plan)
+	}
+}
+
+func TestCodexChecklistRolloutReconciliation(t *testing.T) {
+	var live codexChecklist
+	if !live.update(json.RawMessage(`{"plan":[{"step":"Inspect parser","status":"inProgress"}]}`)) {
+		t.Fatal("valid live checklist rejected")
+	}
+	newer := live.at.Add(time.Second)
+	row := proto.Session{}
+	live.apply(&row, newer)
+	if row.Plan != nil {
+		t.Fatal("older live notification resurrected a rollout clear")
+	}
+	if !live.update(json.RawMessage(`{"plan":[]}`)) {
+		t.Fatal("valid live clear rejected")
+	}
+	older := live.at.Add(-time.Second)
+	row.Plan = &proto.PlanInfo{Total: 1, Current: "Inspect parser", At: older}
+	live.apply(&row, older)
+	if row.Plan != nil {
+		t.Fatal("older rollout resurrected a live clear")
+	}
+}
+
 func TestCodexRemoteIdentityAndOnlyReadDiscovery(t *testing.T) {
 	n := remoteTestNode(t)
 	h1, h2 := t.TempDir(), t.TempDir()
@@ -106,17 +189,11 @@ func TestCodexRemoteQueuesBeforeSteering(t *testing.T) {
 	if f.count("thread/resume") != 1 || f.count("turn/start") != 1 {
 		t.Fatal("first message routing")
 	}
-	f.mu.Lock()
-	f.response = func(method string, _ map[string]any) (any, bool) {
+	f.responds(func(method string, _ map[string]any) (any, bool) {
 		return map[string]any{"queuedSubmission": map[string]any{"id": "accepted"}}, method == "thread/queue/add"
-	}
-	f.mu.Unlock()
+	})
 	for i, status := range []string{proto.StatusWorking, proto.StatusBlocked} {
-		c.mu.Lock()
-		thread := c.threads[remoteRaw]
-		thread.status = status
-		c.threads[remoteRaw] = thread
-		c.mu.Unlock()
+		changeThread(c, func(t *remoteThread) { t.status = status })
 		ctx, queued := withSendQueued(context.WithValue(t.Context(), sendTraceKey{}, "message-id"))
 		if err := n.send(ctx, id, "follow up", nil, sendOpts{}); err != nil || !*queued {
 			t.Fatalf("%s send = %v, queued = %v", status, err, *queued)
@@ -134,11 +211,7 @@ func TestCodexRemoteQueuesBeforeSteering(t *testing.T) {
 	if err := n.send(t.Context(), id, "blocked", nil, sendOpts{Steer: true}); err == nil || f.count("turn/steer") != 0 {
 		t.Fatalf("rejected queue crossed a blocked card: %v", err)
 	}
-	c.mu.Lock()
-	thread := c.threads[remoteRaw]
-	thread.status = proto.StatusWorking
-	c.threads[remoteRaw] = thread
-	c.mu.Unlock()
+	changeThread(c, func(t *remoteThread) { t.status = proto.StatusWorking })
 	_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": "wait", "steer": false})
 	if err == nil || f.count("thread/queue/add") != 4 || f.count("turn/steer") != 0 {
 		t.Fatalf("explicit Queue fell through to steer: %v", err)
@@ -146,6 +219,12 @@ func TestCodexRemoteQueuesBeforeSteering(t *testing.T) {
 	err = n.send(context.Background(), id, "合成插话", nil, sendOpts{})
 	if err == nil || f.count("thread/queue/add") != 5 || f.count("turn/start") != 1 || f.count("turn/steer") != 1 {
 		t.Fatalf("steer fallback: %v", err)
+	}
+	f.mu.Lock()
+	f.rejectMessage = "no active turn to steer"
+	f.mu.Unlock()
+	if err := n.sendCodexInterjection(t.Context(), id, "an answer"); err == nil || f.count("thread/queue/add") != 5 || f.count("turn/start") != 1 || f.count("turn/steer") != 2 {
+		t.Fatalf("an answer went past the turn that asked: %v", err)
 	}
 	if err := n.interruptCodex(context.Background(), id); err != nil {
 		t.Fatal(err)
@@ -377,13 +456,13 @@ func TestCodexRemoteChildApprovalRequiresSupervisorDecision(t *testing.T) {
 		{name: "rollout-parent", method: command, parent: "parent-managed", answeredBy: proto.AnsweredByAssistant,
 			rollout: true, marked: true, allow: true, wantParent: true, decision: "accept"},
 		{name: "unmarked", method: command, parent: remoteOther, answeredBy: proto.AnsweredByAssistant, allow: true, wantParent: true},
-		{name: "standalone", method: command, answeredBy: proto.AnsweredByAssistant, marked: true, allow: true},
-		{name: "standalone-deny", method: edit, answeredBy: proto.AnsweredByAssistant, marked: true},
+		{name: "standalone", method: command, answeredBy: proto.AnsweredByAssistant, marked: true, allow: true, decision: "accept"},
+		{name: "standalone-deny", method: edit, answeredBy: proto.AnsweredByAssistant, marked: true, decision: "decline"},
 		{name: "owner-file-allow", method: edit, allow: true, decision: "accept"},
 		{name: "owner-file-deny", method: edit, decision: "decline"},
 		{name: "parent-unknown", method: command, parent: "parent-managed", answeredBy: proto.AnsweredByAssistant,
-			marked: true, allow: true},
-		{name: "self-parent", method: command, parent: remoteRaw, answeredBy: proto.AnsweredByAssistant, marked: true, allow: true},
+			marked: true, allow: true, decision: "accept"},
+		{name: "self-parent", method: command, parent: remoteRaw, answeredBy: proto.AnsweredByAssistant, marked: true, allow: true, decision: "accept"},
 		{name: "terminal-actor", method: command, parent: remoteOther, answeredBy: proto.AnsweredByTerminal,
 			marked: true, allow: true, wantParent: true},
 		{name: "no-standing-grant", method: command, parent: remoteOther, answeredBy: proto.AnsweredByAssistant,

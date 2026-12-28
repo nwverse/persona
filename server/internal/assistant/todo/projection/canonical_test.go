@@ -601,3 +601,81 @@ func TestCanonicalBlockedAnswerWaitsOnTheOwner(t *testing.T) {
 		t.Fatalf("needs_you count = %d, want 1", got)
 	}
 }
+
+func TestCanonicalIdleHonorsRepositoryAndDependencyWaits(t *testing.T) {
+	now := time.Now().UTC()
+	f := Facts{ID: "task", CreatedAt: now, UpdatedAt: now,
+		Canonical:    &assistantwire.TodoDisplayState{Lifecycle: "open", ExecutionState: "idle", Section: "todo"},
+		RepoGate:     RepoGateWait("project", "https://github.com/example/project/pull/1", ""),
+		BlockerWaits: []assistantwire.TodoWait{{Kind: assistantwire.TodoWaitKindTodoHandoff, WaitingOn: "Finish the design"}},
+	}
+	p := place(&f, now)
+	if p.Section != assistantwire.TodoListSectionWaiting || p.Reason != assistantwire.TodoReasonPrOpen || p.wait == nil ||
+		p.wait.URL != f.RepoGate.URL || p.boardSection != "waiting" || p.wait == f.RepoGate {
+		t.Fatalf("canonical delivery gate: placement=%+v wait=%+v", p, p.wait)
+	}
+	f.RepoGate = nil
+	p = place(&f, now)
+	if p.Section != assistantwire.TodoListSectionWaiting || p.wait == nil || p.wait.WaitingOn != f.BlockerWaits[0].WaitingOn {
+		t.Fatalf("canonical dependency: placement=%+v wait=%+v", p, p.wait)
+	}
+	f.RepoGate = RepoGateWait("project", "https://github.com/example/project/pull/2", "")
+	f.Canonical = &assistantwire.TodoDisplayState{Lifecycle: "open", ExecutionState: "running", Section: "working"}
+	if p := place(&f, now); p.boardSection != "working" {
+		t.Fatalf("gate masked active work: %+v", p)
+	}
+}
+
+func TestCanonicalAndLegacyStartInFlightProjectsStarting(t *testing.T) {
+	now := time.Date(2026, 12, 27, 19, 0, 0, 0, time.UTC)
+	updated := now.Add(-45 * time.Second)
+
+	// Canonical open + queued with StartInFlight=true projects as working/starting (not idle/queued).
+	inFlight := Facts{
+		ID: "todo_starting", Title: "Slow launch", CreatedAt: updated, UpdatedAt: updated,
+		Canonical:     &assistantwire.TodoDisplayState{Lifecycle: "open", ExecutionState: "queued", Section: "todo"},
+		StartInFlight: true,
+	}
+	p := place(&inFlight, now)
+	if p.Phase != assistantwire.TodoPhaseWorking || p.Section != assistantwire.TodoListSectionWorking ||
+		p.Reason != assistantwire.TodoReasonStarting || p.boardSection != "working" ||
+		p.Line == nil || !p.Line.HasKey(assistantwire.TodoLineKeyStarting) {
+		t.Fatalf("in-flight canonical queued placement = %+v, want working/starting", p)
+	}
+
+	// Genuinely queued (not in flight) stays in todo/queued.
+	queuedOnly := inFlight
+	queuedOnly.StartInFlight = false
+	if v := View(queuedOnly, now); v.Phase != assistantwire.TodoPhaseTodo || v.Reason != assistantwire.TodoReasonQueued {
+		t.Fatalf("queued-only canonical view = %+v, want todo/queued", v)
+	}
+
+	// Canonical open + idle with prior settled finish lifts to working/starting when a new start is in flight.
+	idleRestart := Facts{
+		ID: "todo_idle_starting", Title: "Restarting", CreatedAt: updated, UpdatedAt: updated,
+		Canonical:     &assistantwire.TodoDisplayState{Lifecycle: "open", ExecutionState: "idle", Section: "todo"},
+		Supervision:   &Supervision{Supervisor: "conv1", Progress: &Progress{Kind: progressKindDone, At: updated.Add(-time.Minute)}},
+		StartInFlight: true,
+	}
+	if v := View(idleRestart, now); v.Phase != assistantwire.TodoPhaseWorking || v.Reason != assistantwire.TodoReasonStarting {
+		t.Fatalf("in-flight idle restart view = %+v, want working/starting", v)
+	}
+
+	// Legacy (non-canonical) open to-do with StartInFlight=true projects as working/starting.
+	legacy := inFlight
+	legacy.Canonical = nil
+	if v := View(legacy, now); v.Phase != assistantwire.TodoPhaseWorking || v.Reason != assistantwire.TodoReasonStarting {
+		t.Fatalf("in-flight legacy view = %+v, want working/starting", v)
+	}
+
+	// Closed to-do never projects as starting even if StartInFlight is set.
+	closedAt := updated
+	closed := Facts{
+		ID: "todo_closed", Title: "Done", CreatedAt: updated, UpdatedAt: updated, DoneAt: &closedAt,
+		Canonical:     &assistantwire.TodoDisplayState{Lifecycle: "closed", ExecutionState: "idle", Section: "done"},
+		StartInFlight: true,
+	}
+	if v := View(closed, now); v.Phase != assistantwire.TodoPhaseDone {
+		t.Fatalf("closed view = %+v, want done", v)
+	}
+}

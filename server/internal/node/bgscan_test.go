@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -139,7 +140,7 @@ func TestBackgroundTasksStreamed(t *testing.T) {
 		lines := bytes.Split(bytes.TrimRight(src, "\n"), []byte("\n"))
 		var want transcript.Meta
 		for _, l := range lines {
-			if len(l) <= 64<<10 && containsAny(l, bgMarkers) {
+			if len(l) <= 64<<10 && nodeassistant.ContainsAny(l, nodeassistant.BackgroundMarkers) {
 				transcript.ParseLine(0, l, &want)
 			}
 		}
@@ -274,7 +275,7 @@ func TestBackgroundTasksBigFirstReadIsAsync(t *testing.T) {
 	}
 	var want transcript.Meta
 	for _, l := range bytes.Split(bytes.TrimRight(src, "\n"), []byte("\n")) {
-		if len(l) <= 64<<10 && containsAny(l, bgMarkers) {
+		if len(l) <= 64<<10 && nodeassistant.ContainsAny(l, nodeassistant.BackgroundMarkers) {
 			transcript.ParseLine(0, l, &want)
 		}
 	}
@@ -390,7 +391,7 @@ func TestBackgroundTasksKeepsPlan(t *testing.T) {
 	f.WriteString(result("toolu_2", "2026-11-06T08:05:00Z"))
 	f.Close()
 	n.backgroundTasks(path)
-	if p := n.bgPlan(path); p == nil || p.Done != 4 || p.Current != "Doing e" || !p.At.Equal(time.Date(2026, 11, 6, 8, 5, 0, 0, time.UTC)) {
+	if p, _ := n.bgPlan(path); p == nil || p.Done != 4 || p.Current != "Doing e" || !p.At.Equal(time.Date(2026, 11, 6, 8, 5, 0, 0, time.UTC)) {
 		t.Fatalf("plan after the appended call: %+v", p)
 	}
 }
@@ -429,7 +430,7 @@ func TestBackgroundTasksReadPowerShellAsBash(t *testing.T) {
 	scan := func(tool string) []proto.BackgroundTask {
 		t.Helper()
 		foreground := call(tool, "tu-fg", `{"command":"go vet ./...","description":"Vet"}`)
-		if bgMatch().Match([]byte(foreground)) {
+		if nodeassistant.BackgroundMatch().Match([]byte(foreground)) {
 			t.Fatalf("%s: a foreground call is read by the background scan", tool)
 		}
 		lines := []string{
@@ -500,7 +501,7 @@ func TestBackgroundTasksKeepsCodexPlans(t *testing.T) {
 		f.Close()
 
 		n.backgroundTasks(path)
-		if p := n.bgPlan(path); p == nil || p.Done != 2 || p.Total != 3 || p.Current != "Verify" ||
+		if p, _ := n.bgPlan(path); p == nil || p.Done != 2 || p.Total != 3 || p.Current != "Verify" ||
 			!p.At.Equal(time.Date(2026, 11, 22, 10, 1, 5, 0, time.UTC)) {
 			t.Fatalf("functions.update_plan after append = %+v", p)
 		}
@@ -519,6 +520,19 @@ func TestBackgroundTasksKeepsCodexPlans(t *testing.T) {
 		m := n.meta(path, st)
 		if p := m.plan; p == nil || p.Done != 1 || p.Total != 2 || p.Current != "Ship" {
 			t.Fatalf("native plan_update from far back = %+v", p)
+		}
+		file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = file.WriteString(`{"timestamp":"2026-11-22T10:02:00Z","type":"event_msg","payload":{"type":"plan_update","plan":[]}}` + "\n")
+		closeErr := file.Close()
+		if err != nil || closeErr != nil {
+			t.Fatalf("append clear: %v / %v", err, closeErr)
+		}
+		n.backgroundTasks(path)
+		if plan, at := n.bgPlan(path); plan != nil || !at.Equal(time.Date(2026, 11, 22, 10, 2, 0, 0, time.UTC)) {
+			t.Fatalf("clear revision = %+v at %v", plan, at)
 		}
 	})
 }

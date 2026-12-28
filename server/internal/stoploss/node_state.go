@@ -51,8 +51,9 @@ func DecodeEvent(event string, params json.RawMessage) (proto.StopLossSnapshot, 
 // All fields are unexported to stay domain-rule clean.
 type NodeState struct {
 	fence        atomic.Pointer[Fence]
-	managerSync  atomic.Bool
-	infoSeen     atomic.Bool
+	stateMu      sync.Mutex
+	infoSeen     bool
+	managerSync  bool
 	sweepMu      sync.Mutex
 	sweepRunning bool
 	sweepPending bool
@@ -65,14 +66,16 @@ func (s *NodeState) Reset() {
 	if s == nil {
 		return
 	}
-	s.managerSync.Store(false)
-	s.infoSeen.Store(false)
+	s.stateMu.Lock()
+	s.infoSeen = false
+	s.managerSync = false
+	s.fence.Store(NewFence())
+	s.stateMu.Unlock()
 	s.sweepMu.Lock()
 	s.sweepPending = false
 	s.sweepCtx = nil
 	s.sweepFn = nil
 	s.sweepMu.Unlock()
-	s.fence.Store(NewFence())
 }
 
 // Fence returns the current connection's Fence (nil if Reset has never been called).
@@ -83,6 +86,15 @@ func (s *NodeState) Fence() *Fence {
 	return s.fence.Load()
 }
 
+func (s *NodeState) ensureFenceLocked() *Fence {
+	if f := s.fence.Load(); f != nil {
+		return f
+	}
+	fresh := NewFence()
+	s.fence.Store(fresh)
+	return fresh
+}
+
 // EnsureFence returns the existing Fence or lazily installs an armed one.
 func (s *NodeState) EnsureFence() *Fence {
 	if s == nil {
@@ -91,11 +103,9 @@ func (s *NodeState) EnsureFence() *Fence {
 	if f := s.fence.Load(); f != nil {
 		return f
 	}
-	fresh := NewFence()
-	if s.fence.CompareAndSwap(nil, fresh) {
-		return fresh
-	}
-	return s.fence.Load()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.ensureFenceLocked()
 }
 
 // ControlReady returns the reconnect barrier channel (nil when unfenced in bare unit tests).
@@ -109,15 +119,20 @@ func (s *NodeState) ControlReady() <-chan struct{} {
 // ObserveManagerSync records whether the connecting Manager advertises stoploss_sync_v1.
 // An N-1 Manager without stoploss_sync_v1 releases the barrier immediately via MarkLegacyReady().
 func (s *NodeState) ObserveManagerSync(supportsSync bool) {
-	if s == nil || !s.infoSeen.CompareAndSwap(false, true) {
+	if s == nil {
 		return
 	}
-	if supportsSync {
-		s.managerSync.Store(true)
-		_ = s.EnsureFence()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.infoSeen {
 		return
 	}
-	s.EnsureFence().MarkLegacyReady()
+	s.infoSeen = true
+	s.managerSync = supportsSync
+	f := s.ensureFenceLocked()
+	if !supportsSync {
+		f.MarkLegacyReady()
+	}
 }
 
 // ApplyStateLoad installs the stop-loss snapshot carried by state.load BEFORE stateReady closes.
@@ -131,7 +146,9 @@ func (s *NodeState) ApplyStateLoad(snap *proto.StopLossSnapshot) (bool, int64) {
 	if snap != nil {
 		return s.EnsureFence().ApplySnapshot(*snap)
 	}
-	if s.infoSeen.Load() && !s.managerSync.Load() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.infoSeen && !s.managerSync {
 		if f := s.fence.Load(); f != nil {
 			f.MarkLegacyReady()
 		}
@@ -250,30 +267,74 @@ func (s *NodeState) SweepAndInterrupt(
 		return NewTarget().WithSession(sid).WithWorkflow(wf).WithDirection(dir).
 			WithLauncher(cmp.Or(launcher, stL)).WithModel(cmp.Or(model, stM))
 	}
-	seen := map[string]bool{}
-	var procTargets []Target
-	for _, a := range procActive {
-		if a[0] == "" || seen[a[0]] || (protected != nil && protected(a[0])) {
+	type rtMeta struct {
+		pending  bool
+		launcher string
+		model    string
+	}
+	byRT := make(map[string]rtMeta, len(runtimeSessions))
+	for _, sess := range runtimeSessions {
+		sid := sess.SessionID
+		if sid == "" {
 			continue
 		}
-		seen[a[0]] = true
-		procTargets = append(procTargets, buildTarget(a[0], a[1], ""))
+		m := byRT[sid]
+		if sess.PendingInteractions > 0 {
+			m.pending = true
+		}
+		working := sess.Status == proto.StatusWorking || sess.State == proto.StateWorking
+		l := cmp.Or(sess.Launcher, sess.Agent)
+		if working {
+			if l != "" {
+				m.launcher = l
+			}
+			if sess.Model != "" {
+				m.model = sess.Model
+			}
+		} else {
+			m.launcher = cmp.Or(m.launcher, l)
+			m.model = cmp.Or(m.model, sess.Model)
+		}
+		byRT[sid] = m
+	}
+
+	procSeen := map[string]bool{}
+	procLauncher := map[string]string{}
+	var procTargets []Target
+	for _, a := range procActive {
+		sid := a[0]
+		if sid == "" || procSeen[sid] || byRT[sid].pending || (protected != nil && protected(sid)) {
+			continue
+		}
+		procSeen[sid] = true
+		if a[1] != "" {
+			procLauncher[sid] = a[1]
+		}
+		meta := byRT[sid]
+		procTargets = append(procTargets, buildTarget(sid, cmp.Or(a[1], meta.launcher), meta.model))
 	}
 	interrupted := s.InterruptTargets(procTargets, interruptProc)
+	killed := make(map[string]bool, len(interrupted))
+	for _, sid := range interrupted {
+		killed[sid] = true
+	}
+
+	rtSeen := map[string]bool{}
 	var rtTargets []Target
 	for _, sess := range runtimeSessions {
 		sid := sess.SessionID
-		if sid == "" || seen[sid] {
+		if sid == "" || killed[sid] || rtSeen[sid] {
 			continue
 		}
 		if sess.Status != proto.StatusWorking && sess.State != proto.StateWorking {
 			continue
 		}
-		if sess.PendingInteractions > 0 || (protected != nil && protected(sid)) {
+		meta := byRT[sid]
+		if meta.pending || (protected != nil && protected(sid)) {
 			continue
 		}
-		seen[sid] = true
-		rtTargets = append(rtTargets, buildTarget(sid, cmp.Or(sess.Launcher, sess.Agent), sess.Model))
+		rtSeen[sid] = true
+		rtTargets = append(rtTargets, buildTarget(sid, cmp.Or(sess.Launcher, sess.Agent, meta.launcher, procLauncher[sid]), cmp.Or(sess.Model, meta.model)))
 	}
 	if len(rtTargets) > 0 {
 		interrupted = append(interrupted, s.InterruptTargets(rtTargets, interruptRuntime)...)

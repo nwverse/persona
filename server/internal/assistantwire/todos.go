@@ -141,6 +141,9 @@ type TodoLink struct {
 	// eligible for opt-in quiet-unread digestion, with LinkedAt recording when it was bound to that task.
 	Supervised bool      `json:"supervised,omitempty"`
 	LinkedAt   time.Time `json:"linked_at,omitempty"`
+	// Dispatched: the session was launched by an assistant conversation or task workflow (not a standalone
+	// manually opened Agent merely linked to a todo later), so hide_dispatched_agents may hide it from the Agents list.
+	Dispatched bool `json:"dispatched,omitempty"`
 }
 
 // TodoHandoff is assistant.todo_handoff's params: an agent is handed work for a todo (POST /api/v1/sessions or
@@ -175,14 +178,15 @@ type TodoHandoffResult struct {
 // title, the link's comes from it (its first line past a context block). Started: the hub started the session for this
 // link (not a resume), so it has no turn before it and where its round starts is not read (roundbind.RoundBases.Linked).
 type TodoLinkParams struct {
-	TodoID    string `json:"todo_id"`
-	MachineID string `json:"machine_id"`
-	SessionID string `json:"session_id"`
-	Title     string `json:"title,omitempty"`
-	Cwd       string `json:"cwd,omitempty"`
-	Agent     string `json:"agent,omitempty"`
-	Prompt    string `json:"prompt,omitempty"`
-	Started   bool   `json:"started,omitempty"`
+	TodoID    string   `json:"todo_id"`
+	MachineID string   `json:"machine_id"`
+	SessionID string   `json:"session_id"`
+	Title     string   `json:"title,omitempty"`
+	Cwd       string   `json:"cwd,omitempty"`
+	Agent     string   `json:"agent,omitempty"`
+	Prompt    string   `json:"prompt,omitempty"`
+	Started   bool     `json:"started,omitempty"`
+	Start     StartKey `json:"start,omitempty"`
 }
 
 // TodoLinkResult is assistant.todo_link's answer: the todo's title (the session the start answers names it).
@@ -190,8 +194,8 @@ type TodoLinkResult struct {
 	Title string `json:"title,omitempty"`
 }
 
-// TodoSpaceRenamed is todos.space_renamed's params: the hub renamed a workspace (PATCH …/spaces/{wid}); a todo linked
-// to it by its name follows.
+// TodoSpaceRenamed is todos.space_renamed's params: a workspace has another name, given in Persona (POST
+// …/spaces/{wid}/rename) or at its computer, as the hub saw in its list; a todo linked to it by its name follows.
 type TodoSpaceRenamed struct {
 	MachineID string `json:"machine_id"`
 	Old       string `json:"old"`

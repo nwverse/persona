@@ -9,6 +9,17 @@ struct LogWaterIntentTests {
     private let snapshot = #"{"water":{"today":750,"goal":2000,"entries":[]},"protein":{"today":36,"goal":60,"entries":[]},"days":[],"zone":"UTC"}"#
     private let change = #"{"entry":{"id":"00000000-0000-4000-8000-000000000001","kind":"water","amount":300,"at":"2026-11-23T08:00:00Z","note":"","seq":4,"created_at":"2026-11-23T08:00:01Z"},"today":{"water":1050,"protein":36},"zone":"UTC"}"#
 
+    @Test func noHealthGrantMeansNoRequest() async {
+        let hub = FakeHub()
+        for flags in [[], ["module.health"], ["modules", "module.recording", "health_intake"]] {
+            do {
+                _ = try await LogWaterFlow.log(hub.client, amount: 300, features: Set(flags))
+                Issue.record("recorded without a grant")
+            } catch { #expect(error is LogWaterFailure) }
+        }
+        #expect(hub.requests.isEmpty)
+    }
+
     @Test func runsInTheBackgroundWithoutTakingAnotherAppShortcut() {
         #expect(!LogWaterIntent.openAppWhenRun)
         #expect(LogWaterIntent().amount == nil)
@@ -22,8 +33,8 @@ struct LogWaterIntentTests {
         hub.on("GET", path, json: snapshot)
         hub.on("POST", path, json: change)
         let api = hub.client.manager("another-manager")
-        let first = try await LogWaterFlow.log(api, amount: nil)
-        let second = try await LogWaterFlow.log(api, amount: 300)
+        let first = try await LogWaterFlow.log(api, amount: nil, features: ["modules", "module.health"])
+        let second = try await LogWaterFlow.log(api, amount: 300, features: ["modules", "module.health"])
         #expect(first == String(localized: "Logged \(300) ml, today \(1050) / \(2000) ml"))
         #expect(second == first)
         let posts = hub.sent("POST", path)
@@ -49,7 +60,7 @@ struct LogWaterIntentTests {
         hub.on("GET", path, json: snapshot)
         hub.on("POST", path) { _ in throw APIError(status: status, message: "Sample old hub") }
         do {
-            _ = try await LogWaterFlow.log(hub.client, amount: nil)
+            _ = try await LogWaterFlow.log(hub.client, amount: nil, features: ["modules", "module.health"])
             Issue.record("an old hub must not report a successful write")
         } catch {
             #expect(error.localizedDescription == String(localized: "This hub doesn't support logging water yet. Update the hub first."))
@@ -61,11 +72,11 @@ struct LogWaterIntentTests {
     @Test func aFailedGoalReadNeverWritesAndInvalidAmountsNeverReachTheHub() async {
         let hub = FakeHub()
         for amount in [0, -1, 3001] {
-            do { _ = try await LogWaterFlow.log(hub.client, amount: amount); Issue.record("invalid amount accepted") }
+            do { _ = try await LogWaterFlow.log(hub.client, amount: amount, features: ["modules", "module.health"]); Issue.record("invalid amount accepted") }
             catch { #expect(error.localizedDescription == String(localized: "Enter an amount from 1 to 3000 ml.")) }
         }
         #expect(hub.requests.isEmpty)
-        do { _ = try await LogWaterFlow.log(hub.client, amount: nil); Issue.record("missing goal accepted") }
+        do { _ = try await LogWaterFlow.log(hub.client, amount: nil, features: ["modules", "module.health"]); Issue.record("missing goal accepted") }
         catch { #expect(error.localizedDescription == String(localized: "This hub doesn't support logging water yet. Update the hub first.")) }
         #expect(hub.sent("POST", path).isEmpty)
     }
@@ -75,7 +86,7 @@ struct LogWaterIntentTests {
         let absent = String(snapshot.dropLast()) + ",\"items\":[\"protein\"]}"
         hub.on("GET", path, json: absent)
         do {
-            _ = try await LogWaterFlow.log(hub.client, amount: nil)
+            _ = try await LogWaterFlow.log(hub.client, amount: nil, features: ["modules", "module.health"])
             Issue.record("removed water must not write")
         } catch {
             #expect(error.localizedDescription == String(localized: "First add Water in Health"))
@@ -83,8 +94,59 @@ struct LogWaterIntentTests {
         #expect(hub.sent("POST", path).isEmpty)
         hub.on("GET", path, json: snapshot)
         hub.on("POST", path, json: change)
-        _ = try await LogWaterFlow.log(hub.client, amount: nil)
+        _ = try await LogWaterFlow.log(hub.client, amount: nil, features: ["modules", "module.health"])
         #expect(hub.sent("POST", path).count == 1)
+    }
+
+    @Test func quickDrinkUsesTheAuthorizedCupOptionAndConfirmedProgress() async throws {
+        let hub = QuickHub(now: .now)
+        await hub.setReceiptStatus("committed")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let surfaces = ExtensionSurfaceStore(root: root.appendingPathComponent("Extensions"))
+        let credential = ExtensionSurfaceCredential(url: URL(string: "https://hub.example.com")!, token: "token", name: "Phone")
+        try surfaces.replaceCredentials(["": credential])
+        let state = try #require(surfaces.read().groups[""])
+        let store = ExtensionQuickActionStore(root: root.appendingPathComponent("Quick"))
+        let quick = ExtensionQuickActionClient(group: "", state: state, surfaces: surfaces, store: store,
+                                               transport: { request in try await hub.handle(request) })
+        let legacy = FakeHub()
+        legacy.on("GET", path, json: snapshot)
+
+        let text = try await LogWaterFlow.log(legacy.client, amount: nil,
+                                              features: ["modules", "module.health", "quick_actions"], quick: quick)
+        #expect(text == String(localized: "Logged a glass, today \(750) / \(2000) ml"))
+        let sent = await hub.snapshot()
+        #expect(sent.modes == ["discovery", "snapshot", "discovery", "prepare", "execute", "receipt", "discovery", "snapshot"])
+        #expect(sent.inputs.compactMap { $0?.optionId } == ["cup", "cup"])
+        #expect(Set(sent.operationIDs.filter { !$0.isEmpty }).count == 1)
+        #expect(legacy.sent("POST", path).isEmpty)
+    }
+
+    @Test func invalidQuickTicketNeverReadsANewDefaultOrFallsBackToTheLegacyWrite() async throws {
+        let hub = QuickHub(now: .now)
+        await hub.setExecuteStatus(403)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let surfaces = ExtensionSurfaceStore(root: root.appendingPathComponent("Extensions"))
+        let credential = ExtensionSurfaceCredential(url: URL(string: "https://hub.example.com")!, token: "token", name: "Phone")
+        try surfaces.replaceCredentials(["": credential])
+        let state = try #require(surfaces.read().groups[""])
+        let quick = ExtensionQuickActionClient(group: "", state: state, surfaces: surfaces,
+                                               store: ExtensionQuickActionStore(root: root.appendingPathComponent("Quick")),
+                                               transport: { request in try await hub.handle(request) })
+        let legacy = FakeHub()
+        legacy.on("GET", path, json: snapshot)
+        legacy.on("POST", path, json: change)
+
+        await #expect(throws: LogWaterFailure.self) {
+            _ = try await LogWaterFlow.log(legacy.client, amount: nil,
+                                           features: ["modules", "module.health", "quick_actions"], quick: quick)
+        }
+        let sent = await hub.snapshot()
+        #expect(sent.modes == ["discovery", "snapshot", "discovery", "prepare", "execute"])
+        #expect(sent.prepareCalls == 1 && sent.receiptCalls == 0)
+        #expect(legacy.sent("POST", path).isEmpty)
     }
 
     @Test func credentialsKeepTheSelectedGroupAndNeverFallBackAfterRemoval() throws {

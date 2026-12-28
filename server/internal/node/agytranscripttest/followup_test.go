@@ -1,31 +1,24 @@
 package agytranscripttest_test
 
 import (
-	"context"
 	"encoding/json"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type directAgyFixture struct {
 	t        *testing.T
 	rawID    string
 	sid      string
-	dir      string
 	agyDir   string
 	brainDir string
 	call     func(method string, params, out any) error
 	events   chan directEvent
-	done     chan error
-	stop     context.CancelFunc
 }
 
 type directEvent struct {
@@ -35,75 +28,21 @@ type directEvent struct {
 
 func newDirectAgyFixture(t *testing.T, rawID string) *directAgyFixture {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "agy-tt-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("HOME", dir)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "xdg"))
-	t.Setenv("PERSONA_HOME", dir)
-	t.Setenv("HERDR_SOCKET_PATH", filepath.Join(dir, "herdr.sock"))
-	agyDir := filepath.Join(dir, "agy")
-	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", agyDir)
-	brainDir := filepath.Join(agyDir, "brain", rawID)
+	home := newAgyFixtureHome(t, "agy")
+	brainDir := filepath.Join(home.agyDir, "brain", rawID)
 	if err := os.MkdirAll(filepath.Join(brainDir, ".system_generated", "logs"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	host, err := node.New("test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	device, manager := net.Pipe()
 	events := make(chan directEvent, 64)
-	peer := rpc.New("fixture-manager", manager)
-	peer.OnEvent = func(method string, params json.RawMessage) {
-		events <- directEvent{method: method, params: append(json.RawMessage(nil), params...)}
-	}
-	peer.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
-		if method == "state.load" {
-			return map[string]any{"sessions": map[string]any{}}, nil
-		}
-		return struct{}{}, nil
-	}
-	done := make(chan error, 1)
-	go func() { done <- host.Serve(ctx, device, device, nil) }()
-	go func() { _ = peer.Serve(ctx, manager) }()
-	f := &directAgyFixture{
-		t: t, rawID: rawID, sid: "agy-" + rawID, dir: dir, agyDir: agyDir, brainDir: brainDir,
-		events: events, done: done, stop: cancel,
-		call: func(method string, params, out any) error {
-			callCtx, stop := context.WithTimeout(ctx, 10*time.Second)
-			defer stop()
-			return peer.Call(callCtx, method, params, out)
+	rpc := startNodeRPC(t, nodeRPCOptions{
+		onEvent: func(method string, params json.RawMessage) {
+			events <- directEvent{method: method, params: append(json.RawMessage(nil), params...)}
 		},
-	}
-	t.Cleanup(func() {
-		cancel()
-		_ = manager.Close()
-		_ = device.Close()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Error("fixture Node did not stop")
-		}
-		_ = os.RemoveAll(dir)
 	})
-	deadline := time.Now().Add(5 * time.Second)
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		var info struct{}
-		err := f.call("node.info", struct{}{}, &info)
-		if err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("node RPC did not become ready: %v", err)
-		}
-		<-ticker.C
+	return &directAgyFixture{
+		t: t, rawID: rawID, sid: "agy-" + rawID, agyDir: home.agyDir, brainDir: brainDir,
+		events: events, call: rpc.call,
 	}
-	return f
 }
 
 func (f *directAgyFixture) writeTranscript(lines ...string) {
@@ -470,15 +409,50 @@ func TestAgyDirectReadSteeredClearsWakeAndCompactStateFixes(t *testing.T) {
 	t.Run("history projection version suffix bumped", func(t *testing.T) {
 		at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 		f := newDirectAgyFixture(t, "44444444-5555-4666-8777-888888888833")
-		f.writeTranscript(`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"` + at.Format(time.RFC3339) + `","content":"Hello"}`)
+		subSID, _ := f.attachSubagent("eeeeeeee-5555-4666-8777-888888888833",
+			`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"`+at.Format(time.RFC3339)+`","content":"Hello"}`,
+			`{"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"`+at.Add(time.Second).Format(time.RFC3339)+`","content":"Done.\n\nRun /swarm board (default shortcut alt+s) to open the live board."}`,
+		)
 		var page struct {
-			History string `json:"history"`
+			History string       `json:"history"`
+			ToSeq   int          `json:"to_seq"`
+			Items   []proto.Item `json:"items"`
 		}
-		if err := f.call("session.items", map[string]any{"session_id": f.sid, "limit": 50}, &page); err != nil {
+		if err := f.call("session.items", map[string]any{"session_id": subSID, "limit": 50}, &page); err != nil {
 			t.Fatalf("session.items: %v", err)
 		}
-		if !strings.HasSuffix(page.History, ":projection-v2") {
-			t.Fatalf("history token = %q, want :projection-v2 suffix", page.History)
+		if !strings.HasSuffix(page.History, ":projection-v5") {
+			t.Fatalf("history token = %q, want :projection-v5 suffix", page.History)
+		}
+		if idx := itemIndex(page.Items, func(it proto.Item) bool { return it.Role == "assistant" && it.Text == "Done." }); idx < 0 {
+			t.Fatalf("assistant items did not strip leaked Swarm hint: %+v", page.Items)
+		}
+		preFixHistory := strings.Replace(page.History, ":projection-v5", ":projection-v4", 1)
+		var watchRes struct{}
+		if err := f.call("session.watch", map[string]any{"session_id": subSID, "since_seq": page.ToSeq, "history": preFixHistory}, &watchRes); err != nil {
+			t.Fatalf("session.watch: %v", err)
+		}
+		t.Cleanup(func() {
+			var out struct{}
+			_ = f.call("session.unwatch", map[string]any{"session_id": subSID}, &out)
+		})
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case ev := <-f.events:
+				if ev.method != "session.items" {
+					continue
+				}
+				var push struct {
+					SessionID string `json:"session_id"`
+					History   string `json:"history"`
+				}
+				if json.Unmarshal(ev.params, &push) == nil && push.SessionID == subSID && push.History == page.History {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("stale pre-fix :projection-v4 cursor did not trigger history reset to %q", page.History)
+			}
 		}
 	})
 }
@@ -622,5 +596,41 @@ func TestAgyMetaFastPathInvalidatesOnInPlaceSteeredAndRetrySidecarUpdates(t *tes
 				t.Fatalf("after %s: turns = %d, want 1 (stale cached metadata returned)", tc.name, got)
 			}
 		})
+	}
+}
+
+func TestAgyDirectReadNotFoundContinuation(t *testing.T) {
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	ts := func(n int) string { return at.Add(time.Duration(n) * time.Second).Format(time.RFC3339) }
+	f := newDirectAgyFixture(t, "44444444-5555-4666-8777-888888888845")
+	f.writeTranscript(
+		`{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"`+ts(0)+`","content":"Run example."}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"`+ts(1)+`","tool_calls":[{"name":"run_command","args":{"cmd":"echo demo"}}],"content":"⚠ NOT_FOUND (code 404): Requested entity was not found."}`,
+		`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"`+ts(2)+`","content":"ok"}`,
+		`{"step_index":3,"type":"ERROR_MESSAGE","status":"DONE","created_at":"`+ts(3)+`","content":"NOT_FOUND (code 404): Requested entity was not found."}`,
+		`{"step_index":4,"type":"USER_INPUT","status":"DONE","created_at":"`+ts(4)+`","content":"<USER_REQUEST>\n<persona-context>Continue from the last tool result. Do not repeat completed actions.</persona-context>\n</USER_REQUEST>"}`,
+		`{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"`+ts(5)+`","content":"Recovered."}`,
+		`{"step_index":6,"type":"USER_INPUT","status":"DONE","created_at":"`+ts(6)+`","content":"Run example."}`,
+	)
+	raw := retryMarkerJSON(-1, 1, "Run example.", at, at.Add(3500*time.Millisecond), at.Add(5*time.Second))
+	f.writeRetries(strings.Replace(raw, `"base":`, `"recovery":"continue","base":`, 1))
+	items := f.items()
+	var inputs, calls, results, answers int
+	for _, item := range items {
+		switch {
+		case item.Text == "Run example.":
+			inputs++
+		case item.Kind == "tool_use":
+			calls++
+		case item.Kind == "tool_result":
+			results++
+		case item.Text == "Recovered.":
+			answers++
+		case strings.Contains(item.Text, "NOT_FOUND") || strings.Contains(item.Text, "Continue from"):
+			t.Errorf("internal recovery text leaked: %+v", item)
+		}
+	}
+	if inputs != 2 || calls != 1 || results != 1 || answers != 1 {
+		t.Fatalf("lost tool history or deliberate resend: %+v", items)
 	}
 }

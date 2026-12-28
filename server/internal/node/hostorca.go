@@ -6,11 +6,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/termhost"
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/orca"
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost"
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -88,7 +88,8 @@ func (orcaLocal) Refusal(code, message string, _ *orcawire.RefusalData) error {
 func (orcaLocal) Missing(err error) error { return orcaMissing(err) }
 
 func (h *orcaHost) agentWorktreeAt(ctx context.Context, path string) *orcahost.Worktree {
-	return h.AgentWorktreeAt(ctx, path)
+	w, _ := h.AgentWorktreeAt(ctx, path) // status is best effort, removal checks the error
+	return w
 }
 func (h *orcaHost) orcaProjectRootAt(ctx context.Context, worktree *orcahost.Worktree) string {
 	return h.ProjectRootAt(ctx, worktree)

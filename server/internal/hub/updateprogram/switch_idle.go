@@ -49,12 +49,7 @@ func NewIdleSource(peer idlePeer, connected time.Time, info proto.NodeInfo, owne
 		return unavailableIdleSource(mid, "native_idle_unsupported")
 	}
 	for _, row := range rows {
-		// Clear only the Hub's card projection on this copy. Native activity,
-		// queued work, uncertain states and actual waiting prompts still block.
-		if row.State == proto.StateNeedsYou && waitsOnlyUnwaited(&row, cards[[2]string{mid, row.SessionID}]) {
-			row.State, row.PendingInteractions = "", 0
-		}
-		if proto.BlocksPlannedSwitch(row) {
+		if plannedSwitchBlocks(&row, cards[[2]string{mid, row.SessionID}]) {
 			return unavailableIdleSource(mid, "session_busy_or_unknown")
 		}
 	}
@@ -66,11 +61,30 @@ func NewIdleSource(peer idlePeer, connected time.Time, info proto.NodeInfo, owne
 	return IdleSource{peer: peer, connected: connected, uid: info.MachineUID, owner: owner, device: mid}
 }
 
-func IdleRefusal(device, reason string) error {
-	if device == "" {
-		return errors.New(reason)
+type idleRefusal struct {
+	device string
+	reason string
+}
+
+func (r *idleRefusal) Error() string {
+	if r.device == "" {
+		return r.reason
 	}
-	return fmt.Errorf("device %q: %s", device, reason)
+	return fmt.Sprintf("device %q: %s", r.device, r.reason)
+}
+
+func IdleRefusal(device, reason string) error {
+	return &idleRefusal{device: device, reason: reason}
+}
+
+// IdleRefusalParts returns the stable device and reason behind a roster refusal.
+// Other errors do not carry them.
+func IdleRefusalParts(err error) (device, reason string, ok bool) {
+	var refusal *idleRefusal
+	if !errors.As(err, &refusal) {
+		return "", "", false
+	}
+	return refusal.device, refusal.reason, true
 }
 
 func BusyRefusal(items []BusyItem) error {
@@ -195,6 +209,41 @@ func UnwaitedCards(cards []proto.Interaction) map[[2]string][2]int {
 	return out
 }
 
+// AppendSwitchBlockers projects the rows that would refuse NewIdleSource on one
+// machine. Unlike AppendBlockers it includes session-hosted work: a planned
+// switch waits for native quiescence even where a Hub restart alone would not
+// interrupt the session.
+func AppendSwitchBlockers(out []BusyItem, mid, name string, rows []proto.Session,
+	cards map[[2]string][2]int, title func(proto.Session) string) []BusyItem {
+	for _, row := range rows {
+		if !plannedSwitchBlocks(&row, cards[[2]string{mid, row.SessionID}]) {
+			continue
+		}
+		code := BusyConversationTurn
+		if row.Status != proto.StatusWorking && row.State == proto.StateNeedsYou {
+			code = BusyConversationNeedsYou
+		}
+		out = append(out, BusyItem{MachineID: mid, Machine: name, SessionID: row.SessionID, Title: title(row), Code: code})
+	}
+	return out
+}
+
+// plannedSwitchBlocks applies the same card discount as NewIdleSource before the
+// shared switch predicate, and leaves out the messages other conversations sent
+// (QueuedRelayed): the manager keeps those and delivers them after a restart
+// (#42059). Native activity, the runtime's own queue, uncertain states and
+// actual waiting prompts still block.
+func plannedSwitchBlocks(s *proto.Session, cards [2]int) bool {
+	if proto.IndependentRuntimeTurn(*s) {
+		return false
+	}
+	if s.State == proto.StateNeedsYou && waitsOnlyUnwaited(s, cards) {
+		s.State, s.PendingInteractions = "", 0
+	}
+	s.Queued = s.Queued[:max(0, len(s.Queued)-int(s.QueuedRelayed))]
+	return proto.BlocksPlannedSwitch(*s)
+}
+
 // AppendBlockers projects the restart blockers shown to the caller. A planned
 // Edge release independently verifies the native tasks on every machine.
 func AppendBlockers(out []BusyItem, mid, name string, info proto.NodeInfo, local, slot, hubOnly bool,
@@ -217,6 +266,9 @@ func AppendBlockers(out []BusyItem, mid, name string, info proto.NodeInfo, local
 			}
 			if slot && hubOnly && !local &&
 				(resident || s.Host == proto.EngineHerdr || s.Host == proto.EngineHerdrCore || s.Host == proto.EngineOrca) {
+				continue
+			}
+			if proto.IndependentRuntimeTurn(*s) {
 				continue
 			}
 			// On a turn, not working on in the background (#2228): a server an agent left running would hold the

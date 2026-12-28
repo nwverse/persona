@@ -177,6 +177,10 @@ function makeHarness(options = {}) {
       if (headers) call.headers = headers;
       state.calls.push(call);
       if (state.request) return state.request(call, state);
+      if (path.startsWith('/api/v1/todos/') && method === 'GET') {
+        const id = decodeURIComponent(path.split('/')[4].split('?')[0]);
+        return { todo: structuredClone(state.todos.find(row => row.id === id)) };
+      }
       if (path.split('?')[0] === '/api/v1/todos' && method === 'GET') return { todos: structuredClone(state.todos) };
       if (path.split('?')[0] === '/api/v1/todos' && method === 'POST') {
         const item = todo('created-1', { ...body, created_at: '2026-11-11T10:00:00Z' });
@@ -227,6 +231,16 @@ function makeHarness(options = {}) {
       return state.views.get(state.scope + ':' + key) || '';
     },
     viewRevision(){return state.epoch||0;},
+    captureView(key) {
+      const path = state.scope + ':' + key;
+      return {
+        read: () => client.loadView(key),
+        write: async value => { state.views.set(path, value); },
+        async clearIfUnchanged(raw) {
+          if (state.views.get(path) === raw) state.views.delete(path);
+        }
+      };
+    },
     async saveView(key, value) { state.views.set(state.scope + ':' + key, value); },
     async viewFor(row) {
       if (row.manager === state.manager) return client;
@@ -398,7 +412,7 @@ test('Workspace follows the selected Manager when the task contract changes', as
   await workspace.open(client);
   assert.equal(workspace.source, 'legacy');
   assert.equal(workspace.items[0].id, 'todo_old');
-  assert.equal(state.calls.at(-1).path, '/api/v1/todos?manager=work');
+  assert.equal(state.calls.at(-1).path, '/api/v1/todos?manager=work&closed_limit=20');
 
   state.managers = [coreManager];
   state.features = [];
@@ -526,7 +540,7 @@ test('a calendar move reads the owner again, shows a provisional position, chang
   const original=todo('a',{due_date:'2026-11-22',notes:'retain me'}),e=await opened({todos:[original]});
   const before=deferred(), allow=deferred(), requests=[];
   e.state.request=async ({method,path,body},s)=>{
-    if (method==='GET') { before.resolve(); await allow.promise; return {todos:structuredClone(s.todos)}; }
+    if (method==='GET') { before.resolve(); await allow.promise; return {todo:structuredClone(s.todos[0])}; }
     requests.push({path,body});
     Object.assign(s.todos[0],{due_at:null,due_date:null},body);
     return {todo:structuredClone(s.todos[0])};
@@ -569,7 +583,7 @@ test('a narrow TaskWritten ack cannot validate a due move; item writes stay on t
   // makes reschedule() report request_updated (the #34604 P1 failure mode).
   const e = await opened({ todos: [todo('n1', { due_date: '2026-11-22' })] });
   e.state.request = async ({ method, path: reqPath, body }, state) => {
-    if (method === 'GET') return { todos: structuredClone(state.todos) };
+    if (method === 'GET') return { todo: structuredClone(state.todos[0]) };
     if (Object.prototype.hasOwnProperty.call(body, 'due_at')) { state.todos[0].due_at = body.due_at; state.todos[0].due_date = ''; }
     if (Object.prototype.hasOwnProperty.call(body, 'due_date')) { state.todos[0].due_date = body.due_date; state.todos[0].due_at = ''; }
     Object.assign(state.todos[0], body);
@@ -586,7 +600,7 @@ test('a narrow TaskWritten ack cannot validate a due move; item writes stay on t
   // request_updated rather than silently losing the deadline (proves the validator still guards).
   const narrowEnv = await opened({ todos: [todo('n2', { due_date: '2026-11-22' })] });
   narrowEnv.state.request = async ({ method, body }, state) => {
-    if (method === 'GET') return { todos: structuredClone(state.todos) };
+    if (method === 'GET') return { todo: structuredClone(state.todos[0]) };
     Object.assign(state.todos[0], body);
     return { task: narrowTaskWritten(state.todos[0]) };
   };
@@ -598,8 +612,8 @@ test('a narrow TaskWritten ack cannot validate a due move; item writes stay on t
 test('read-only, stale or changed-owner calendar gestures preserve the deadline and never submit a second move',async()=>{
   const next={day:'2026-11-28',at:''}, e=await opened({todos:[todo('a',{due_date:'2026-11-22'})]});
   const permission=deferred();
-  e.state.request=async ({method},s)=>{
-    if (method==='GET') return {todos:structuredClone(s.todos)};
+  e.state.request=async ({method,path},s)=>{
+    if (method==='GET') return path.includes("/todos?") ? {todos:structuredClone(s.todos)} : {todo:structuredClone(s.todos[0])};
     await permission.promise;
     throw new HttpFailure(403,'forbidden');
   };
@@ -622,7 +636,7 @@ test('two managers using the same to-do id keep independent deadline rows and un
   const [other,own]=e.workspace.items;
   assert.equal(e.workspace.canMove(other),false);
   e.state.request=async({method,body},s)=>{
-    if (method==='GET') return {todos:structuredClone(s.todos)};
+    if (method==='GET') return {todo:structuredClone(s.todos[1])};
     Object.assign(s.todos[1],body);return {todo:structuredClone(s.todos[1])};
   };
   assert.equal(await e.workspace.reschedule(own,{at:'',day:'2026-11-25'}),true);
@@ -687,7 +701,7 @@ test('Hub opt-in files by the authenticated snapshot, ranks distinct rows and us
   assert.deepEqual(workspace.sections().map(s => s.key), ['needs_you'], 'search crosses section choices');
   workspace.setSearch('');
   assert.deepEqual(workspace.sections().map(s => s.key), ['working','just_finished']);
-  assert.deepEqual(state.calls.map(call => [call.path, call.method]), [['/api/v1/todos?manager=work','GET']]);
+  assert.deepEqual(state.calls.map(call => [call.path, call.method]), [['/api/v1/todos?manager=work&closed_limit=20','GET']]);
   workspace.close();
 });
 
@@ -893,6 +907,99 @@ test('calendar periods honor local month boundaries and the configured first wee
   const week=todoCalendarDays('week',today,1);
   assert.deepEqual([new Date(week[0]).getDay(), week.length, todoDayKey(new Date(week.at(-1)))],[1,7,'2026-02-01']);
   assert.equal(todoDayKey(new Date(todoCalendarDays('day',today,1)[0])),'2026-02-01');
+});
+
+test('draft restore cannot replace typing after create opens', async () => {
+  const { workspace, state } = await opened();
+  const read = deferred(), started = deferred();
+  state.viewLoad = () => { started.resolve(); return read.promise; };
+  workspace.startCreate();
+  await started.promise;
+  workspace.setTitleDraft('New');
+  workspace.setNotesDraft('Typed');
+  read.resolve(JSON.stringify({ title: 'Old', notes: 'Saved' }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([workspace.titleDraft, workspace.notesDraft], ['New', 'Typed']);
+});
+
+test('draft save preserves edits during create and continues with PATCH on the created item', async () => {
+  const { workspace, state } = await opened();
+  const ack = deferred();
+  workspace.startCreate();
+  workspace.setTitleDraft('Submitted');
+  state.request = () => ack.promise;
+  const saving = workspace.save();
+  workspace.setNotesDraft('More typing');
+  ack.resolve({ todo: todo('t1', { title: 'Submitted' }) });
+  assert.equal(await saving, true);
+  assert.deepEqual([workspace.selected.id, workspace.editorOpen, workspace.notesDraft], ['t1', true, 'More typing']);
+  await workspace.flushSelectedDraft();
+  assert.equal(JSON.parse(state.views.get('hub:work:todo:draft:["profile-1","work","t1"]')).notes, 'More typing');
+  state.request = undefined;
+  await workspace.save();
+  assert.equal(state.calls.at(-1).method, 'PATCH');
+});
+
+test('draft save keeps a newer edit even if flushed before the acknowledgement', async () => {
+  const { workspace, state } = await opened({ todos: [todo('t1')] });
+  await workspace.openRow(workspace.items[0]);
+  workspace.editorOpen = true;
+  workspace.setTitleDraft('Submitted');
+  const ack = deferred();
+  state.request = () => ack.promise;
+  const saving = workspace.save();
+  workspace.setTitleDraft('Newer');
+  await workspace.flushSelectedDraft();
+  ack.resolve({ task: todo('t1', { title: 'Submitted' }) });
+  await saving;
+  assert.deepEqual([workspace.editorOpen, workspace.titleDraft, workspace.items[0].title], [true, 'Newer', 'Submitted']);
+});
+
+test('draft migration clears only the submitted create draft when newer typing is still debounced', async () => {
+  const { workspace, state } = await opened();
+  const ack = deferred();
+  workspace.startCreate();
+  workspace.setTitleDraft('Submitted');
+  await workspace.flushSelectedDraft();
+  state.request = () => ack.promise;
+  const saving = workspace.save();
+  workspace.setTitleDraft('Later');
+  ack.resolve({ todo: todo('t1', { title: 'Submitted' }) });
+  await saving;
+  assert.equal(state.views.has('hub:work:todo:draft:["profile-1","work","new"]'), false);
+  assert.equal(JSON.parse(state.views.get('hub:work:todo:draft:["profile-1","work","t1"]')).title, 'Later');
+});
+
+test('draft migration clears a new draft even when typing flushed before create settled', async () => {
+  const { workspace, state } = await opened();
+  const ack = deferred();
+  workspace.startCreate();
+  workspace.setTitleDraft('Submitted');
+  await workspace.flushSelectedDraft();
+  state.request = () => ack.promise;
+  const saving = workspace.save();
+  workspace.setTitleDraft('Later');
+  await workspace.flushSelectedDraft();
+  ack.resolve({ todo: todo('t1', { title: 'Submitted' }) });
+  await saving;
+  assert.equal(state.views.has('hub:work:todo:draft:["profile-1","work","new"]'), false);
+  assert.equal(JSON.parse(state.views.get('hub:work:todo:draft:["profile-1","work","t1"]')).title, 'Later');
+});
+
+test('draft clear compares stored bytes atomically with a concurrent window', async () => {
+  const { workspace, state } = await opened();
+  workspace.startCreate();
+  workspace.setTitleDraft('Saved');
+  await workspace.flushSelectedDraft();
+  const key = 'hub:work:todo:draft:["profile-1","work","new"]';
+  const replacement = JSON.stringify({ title: 'Other window' });
+  state.viewLoad = () => {
+    const before = state.views.get(key);
+    state.views.set(key, replacement);
+    return before;
+  };
+  await workspace.save();
+  assert.equal(state.views.get(key), replacement);
 });
 
 test('new drafts are scoped to group and manager, and successful create needs no follow-up read', async () => {
@@ -1575,4 +1682,24 @@ test('a parent to-do with running subtasks rolls up to working instead of not_st
   assert.ok(v2Parent);
   assert.equal(ws2.state(v2Parent), 'working');
   assert.equal(ws2.hasActiveSubtasks(v2Parent), true);
+});
+
+test('loadDirections filters out taskless pinned chats while keeping secretary and active task homes', async () => {
+  const { workspace } = await opened({
+    request({ path }) {
+      if (path.startsWith('/api/v1/assistant/directions/tree')) {
+        return {
+          directions: [
+            { id: 'main', name: 'Main', secretary: true, tasks: [], counts: {} },
+            { id: 'pin-empty', name: 'Pinned without tasks', tasks: [], counts: { working: 0, done: 0 } },
+            { id: 'pin-active', name: 'Active work', tasks: [{ id: 't1', state: 'working' }], counts: { working: 1 } },
+            { id: 'pin-counted', name: 'Done work', tasks: [], counts: { done: 2 } }
+          ]
+        };
+      }
+      return { ok: true };
+    }
+  });
+  await workspace.loadDirections();
+  assert.deepEqual(workspace.directions.map(d => d.id), ['main', 'pin-active', 'pin-counted']);
 });

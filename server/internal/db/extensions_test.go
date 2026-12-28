@@ -109,6 +109,260 @@ func TestExtensionIdentityStableCiphertextAndCAS(t *testing.T) {
 	}
 }
 
+func TestExtensionPlanOriginCASAndPreviousDigestRoundTrip(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	const id = "extension-origin-cas"
+	at := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	if err := d.PutExtension(ctx, extension.Record{
+		ID: id, Source: extension.SourceInstalled, Origin: "", Version: "1.0.0",
+		Manifest: json.RawMessage(`{"id":"extension-origin-cas"}`), Config: json.RawMessage(`{}`),
+		Enabled: true, InstalledAt: at, UpdatedAt: at, PackageDigest: "package-v1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	read := func() extension.Record {
+		t.Helper()
+		rows, err := d.Extensions(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := slices.IndexFunc(rows, func(row extension.Record) bool { return row.StorageKey() == id })
+		if i < 0 {
+			t.Fatal("missing extension row")
+		}
+		return rows[i]
+	}
+	raw := func() string {
+		t.Helper()
+		var row string
+		if err := d.pool.QueryRow(ctx, `SELECT to_jsonb(p)::text FROM plugins p WHERE id=$1`, id).Scan(&row); err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	baseline := read()
+	origin := baseline.Origin // deliberately empty: the pointer must distinguish this from "do not compare"
+	next := baseline
+	next.Version, next.PreviousVersion = "2.0.0", baseline.Version
+	next.PackageDigest, next.PreviousPackageDigest = "package-v2", baseline.PackageDigest
+	next.UpdatedAt = at.Add(time.Minute)
+	next.ExpectedID, next.ExpectedVersion = baseline.ID, baseline.Version
+	next.ExpectedSource, next.ExpectedUpdatedAt = baseline.Source, baseline.UpdatedAt
+	next.ExpectedOrigin = &origin
+	if err := d.PutExtensionPlan(ctx, []extension.Record{next}); err != nil {
+		t.Fatalf("upgrade from the matching empty-origin baseline: %v", err)
+	}
+	got := read()
+	if got.Version != "2.0.0" || got.PreviousVersion != "1.0.0" || got.PackageDigest != "package-v2" ||
+		got.PreviousPackageDigest != "package-v1" || got.Origin != "" {
+		t.Fatalf("previous digest/provenance did not round-trip: %+v", got)
+	}
+
+	// Another manager changes provenance without advancing the revision. The stale plan's expected empty origin
+	// must reject the write even though id, version, source and updated_at still match.
+	if _, err := d.pool.Exec(ctx, `UPDATE plugins SET origin='dir:/changed' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	before := raw()
+	stale := got
+	stale.Version, stale.PreviousVersion = "3.0.0", got.Version
+	stale.ExpectedID, stale.ExpectedVersion = got.ID, got.Version
+	stale.ExpectedSource, stale.ExpectedUpdatedAt = got.Source, got.UpdatedAt
+	empty := ""
+	stale.ExpectedOrigin = &empty
+	if err := d.PutExtensionPlan(ctx, []extension.Record{stale}); !errors.Is(err, extension.ErrIdentity) {
+		t.Fatalf("origin CAS rejection = %v", err)
+	}
+	if raw() != before {
+		t.Fatal("rejected origin CAS changed the row")
+	}
+
+	// Restore the expected origin and advance only the revision: the same stale plan now loses on UpdatedAt.
+	if _, err := d.pool.Exec(ctx, `UPDATE plugins SET origin='', updated_at=updated_at + interval '1 microsecond' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	before = raw()
+	if err := d.PutExtensionPlan(ctx, []extension.Record{stale}); !errors.Is(err, extension.ErrSettingsMoved) {
+		t.Fatalf("updated-at CAS rejection = %v", err)
+	}
+	if raw() != before {
+		t.Fatal("rejected revision CAS changed the row")
+	}
+
+	// Two upgrades prepared from the same current snapshot race: exactly one wins.
+	current := read()
+	results := make(chan error, 2)
+	for range 2 {
+		candidate := current
+		candidate.Version, candidate.PreviousVersion = "3.0.0", current.Version
+		candidate.ExpectedID, candidate.ExpectedVersion = current.ID, current.Version
+		candidate.ExpectedSource, candidate.ExpectedUpdatedAt = current.Source, current.UpdatedAt
+		currentOrigin := current.Origin
+		candidate.ExpectedOrigin = &currentOrigin
+		go func() { results <- d.PutExtensionPlan(ctx, []extension.Record{candidate}) }()
+	}
+	var won, lost int
+	for range 2 {
+		switch err := <-results; {
+		case err == nil:
+			won++
+		case errors.Is(err, extension.ErrIdentity), errors.Is(err, extension.ErrSettingsMoved):
+			lost++
+		default:
+			t.Fatalf("unexpected concurrent CAS error: %v", err)
+		}
+	}
+	if won != 1 || lost != 1 {
+		t.Fatalf("concurrent plan writes: won=%d lost=%d", won, lost)
+	}
+}
+
+func TestExtensionFirstInsertAndSecretsCommitTogether(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	const id = "first-secret-insert"
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	row := extension.Record{ID: id, Source: extension.SourceBuiltin, Version: "1.0.0",
+		Manifest: json.RawMessage(`{"id":"first-secret-insert"}`), Enabled: true,
+		InstalledAt: now, UpdatedAt: now, NewInstallation: true,
+		PutSecrets: map[string]string{"token": "synthetic-sealed"}}
+	if err := d.PutExtension(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	secrets, err := d.ExtensionSecrets(ctx, id)
+	if err != nil || secrets["token"] != "synthetic-sealed" {
+		t.Fatalf("first insert did not save the secret atomically: %+v, %v", secrets, err)
+	}
+
+	// A failing secret write rolls the installation insert back, leaving no placeholder row.
+	const failed = "first-secret-insert-failed"
+	if _, err := d.pool.Exec(ctx, `CREATE FUNCTION reject_first_secret() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'synthetic first secret failure'; END $$`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = d.pool.Exec(c, `DROP FUNCTION IF EXISTS reject_first_secret() CASCADE`)
+		_, _ = d.pool.Exec(c, `DELETE FROM plugins WHERE id IN ($1,$2)`, id, failed)
+	})
+	if _, err := d.pool.Exec(ctx, `CREATE TRIGGER reject_first_secret BEFORE INSERT ON plugin_secrets
+		FOR EACH ROW WHEN (NEW.plugin = 'first-secret-insert-failed') EXECUTE FUNCTION reject_first_secret()`); err != nil {
+		t.Fatal(err)
+	}
+	bad := row
+	bad.ID, bad.StorageID = failed, ""
+	if err := d.PutExtension(ctx, bad); err == nil {
+		t.Fatal("secret failure was not returned")
+	}
+	var count int
+	if err := d.pool.QueryRow(ctx, `SELECT count(*) FROM plugins WHERE id=$1`, failed).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("failed transaction left %d placeholder rows: %v", count, err)
+	}
+}
+
+func TestExtensionNonstandardBuiltinFirstSecretInsertsInstallation(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	const id = "voice-like-builtin-secret"
+	reg := newTranslatedSecretRegistry(t, d, id)
+	if err := reg.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := d.pool.QueryRow(ctx, `SELECT count(*) FROM plugins WHERE id=$1`, id).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("fresh non-standard built-in already has rows: %d, %v", count, err)
+	}
+
+	// voice and other translated built-ins are not standard slots, so they have no memory-only generation.
+	// Their first secret must still insert the installation and the secret in one transaction.
+	if err := reg.SetSecret(ctx, id, "token", "first", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.pool.QueryRow(ctx, `SELECT count(*) FROM plugins WHERE id=$1`, id).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("first secret did not insert exactly one installation: %d, %v", count, err)
+	}
+	secrets, err := d.ExtensionSecrets(ctx, id)
+	if err != nil || secrets["token"] != "synthetic:first" {
+		t.Fatalf("first secret was not saved with the installation: %+v, %v", secrets, err)
+	}
+	if p := reg.SnapshotExact(id); p == nil || p.Record.InstalledAt.IsZero() || p.Record.UpdatedAt.IsZero() {
+		t.Fatalf("registry did not adopt the inserted generation: %+v", p)
+	}
+
+	if err := reg.SetSecret(ctx, id, "token", "second", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.pool.QueryRow(ctx, `SELECT count(*) FROM plugins WHERE id=$1`, id).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("second secret inserted another installation: %d, %v", count, err)
+	}
+	secrets, err = d.ExtensionSecrets(ctx, id)
+	if err != nil || secrets["token"] != "synthetic:second" {
+		t.Fatalf("second secret did not update the existing row: %+v, %v", secrets, err)
+	}
+}
+
+func newTranslatedSecretRegistry(t *testing.T, d *DB, id string) *extension.Registry {
+	t.Helper()
+	reg := extension.NewRegistry(t.TempDir(), d, planTestSealer{}, 0)
+	manifest := &extension.Manifest{ID: id, Version: "1.0.0",
+		Runtime: &extension.Runtime{Command: extension.Command{Path: "personad"}, Args: []string{id}},
+		Secrets: []extension.SecretSpec{{Name: "token", Title: "Token"}}}
+	if err := reg.AddBuiltinTranslated(manifest, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	return reg
+}
+
+func TestExtensionFreshBuiltinShellFirstSecretInsertsInstallation(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	const id = "fresh-shell-secret"
+	reg := newTranslatedSecretRegistry(t, d, id)
+	// A restored handoff shell keeps its installation generation but has no revision and no row.
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	if err := d.PutExtension(ctx, extension.Record{ID: id, Source: extension.SourceBuiltin, Version: "1.0.0",
+		Manifest: json.RawMessage(`{"id":"fresh-shell-secret"}`), Enabled: true, InstalledAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if p := reg.SnapshotExact(id); p == nil || p.Record.InstalledAt.IsZero() || !p.Record.UpdatedAt.IsZero() {
+		t.Fatalf("not a fresh built-in shell: %+v", p)
+	}
+	if _, err := d.pool.Exec(ctx, `DELETE FROM plugins WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetSecret(ctx, id, "token", "first", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	secrets, err := d.ExtensionSecrets(ctx, id)
+	if err != nil || secrets["token"] != "synthetic:first" {
+		t.Fatalf("shell first secret was not saved: %+v, %v", secrets, err)
+	}
+}
+
+func TestExtensionKeepOffFirstSecretKeepsPersistedSwitch(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	const id = "keepoff-secret"
+	reg := newTranslatedSecretRegistry(t, d, id)
+	reg.KeepOff(id, errors.New("temporary hub choice"))
+	if err := reg.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if p := reg.SnapshotExact(id); p == nil || p.Record.Enabled {
+		t.Fatalf("KeepOff did not hold the built-in off: %+v", p)
+	}
+	if err := reg.SetSecret(ctx, id, "token", "first", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	var enabled bool
+	if err := d.pool.QueryRow(ctx, `SELECT enabled FROM plugins WHERE id=$1`, id).Scan(&enabled); err != nil {
+		t.Fatal(err)
+	}
+	if !enabled {
+		t.Fatal("first secret persisted the temporary KeepOff state instead of the built-in's own switch")
+	}
+}
+
 func TestExtensionConfigDeleteSecretsTransaction(t *testing.T) {
 	d, ctx := open(t), t.Context()
 	const id = "entry-list-transaction"
@@ -197,7 +451,7 @@ func TestExtensionRows(t *testing.T) {
 	if err := d.PutExtension(ctx, r); err != nil {
 		t.Fatal(err)
 	}
-	r.Version, r.PreviousVersion, r.Remote, r.Enabled = "1.3.0", "1.2.0", &extension.Remote{RPCSocket: "/tmp/r.sock"}, false
+	r.Version, r.PreviousVersion, r.Remote, r.Enabled, r.LegacyDataOwner = "1.3.0", "1.2.0", &extension.Remote{RPCSocket: "/tmp/r.sock"}, false, true
 	if err := d.PutExtension(ctx, r); err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +461,7 @@ func TestExtensionRows(t *testing.T) {
 	}
 	got := rows[0]
 	if got.Version != "1.3.0" || got.PreviousVersion != "1.2.0" || got.Enabled || got.Remote == nil || got.Remote.RPCSocket != "/tmp/r.sock" ||
-		got.Granted.Network[0] != "notes.example.com" || !got.InstalledAt.Equal(at) || !reflect.DeepEqual(got.WebBundleLineage, r.WebBundleLineage) {
+		got.Granted.Network[0] != "notes.example.com" || !got.InstalledAt.Equal(at) || !got.LegacyDataOwner || !reflect.DeepEqual(got.WebBundleLineage, r.WebBundleLineage) {
 		t.Fatalf("%+v", got)
 	}
 	var cfg map[string][]string

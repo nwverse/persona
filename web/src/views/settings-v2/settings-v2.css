@@ -668,6 +668,15 @@
   max-width: 1680px;
 }
 
+.sv2-wide-wrap[data-interface-layout-wrap="true"] {
+  padding-top: 16px;
+  padding-bottom: 20px;
+}
+
+.sv2-wide-wrap[data-interface-layout-wrap="true"] .sv2-page-header {
+  padding-bottom: 10px;
+}
+
 @media (width >= 40rem) {
   .sv2-wide-wrap {
     padding-inline: 32px;
@@ -920,18 +929,6 @@
   font-size: var(--text-submeta);
   line-height: 1.375;
   color: var(--ink-3);
-}
-
-/* Align HerdrSessions disclosure trigger inside consolidated card. */
-[data-settings-v2] .sv2-herdr-card > #settings-herdr-sessions > button {
-  padding: 0.625rem 1rem;
-  font-size: var(--text-meta);
-  font-weight: 500;
-  color: var(--ink);
-}
-
-[data-settings-v2] .sv2-herdr-card > #settings-herdr-sessions > button:hover {
-  background: var(--hover);
 }
 
 /* Prevent horizontal overflow on 390px narrow screens inside nested AgentSettings controls. */

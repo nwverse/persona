@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 )
 
 // bareHost is a host with only the core methods (no Launcher, Organizer, Streamer…), recording the keys it was sent.
@@ -82,7 +84,8 @@ func TestRefreshWithoutHostsFails(t *testing.T) {
 // replaced.
 func TestHerdrPaneEnvParsesLikeBefore(t *testing.T) {
 	old := `(?:^|[\x00\s])HERDR_PANE_ID=([^\x00\s]+)`
-	re := paneEnvRe((&herdrHost{}).PaneEnv())
+	oldRe := regexp.MustCompile(old)
+	re := traex.PaneEnvRe((&herdrHost{}).PaneEnv())
 	if re.String() != old {
 		t.Fatalf("regex %q, was %q", re.String(), old)
 	}
@@ -98,7 +101,7 @@ func TestHerdrPaneEnvParsesLikeBefore(t *testing.T) {
 		if m := re.FindStringSubmatch(env); m != nil {
 			got = m[1]
 		}
-		if m := herdrPaneEnvRe.FindStringSubmatch(env); m != nil {
+		if m := oldRe.FindStringSubmatch(env); m != nil {
 			want = m[1]
 		}
 		if got != want {
@@ -123,5 +126,30 @@ func TestPaneOfPIDWithoutHostsCachesNothing(t *testing.T) {
 	traexCache.Unlock()
 	if cached {
 		t.Fatal("a lookup without hosts must not be cached")
+	}
+}
+
+type messageOnlyHost struct{ *bareHost }
+
+func (*messageOnlyHost) CanDriveScreen() bool { return false }
+
+func TestLiveHostScreenCapabilities(t *testing.T) {
+	n, _, _ := herdrNode(t)
+	for _, h := range []host.Host{&messageOnlyHost{&bareHost{kind: host.Orca}}, &bareHost{kind: host.Herdr}, &ownerTmuxPane{}} {
+		n.hosts = host.NewRegistry(h)
+		a := host.Agent{Agent: "claude", AgentStatus: "idle", PaneID: host.PaneRef{Kind: h.Kind(), ID: "p1"}.String()}
+		n.agents = map[string]host.Agent{sidA: a}
+		s, found := byID(n.sessionList(context.Background(), false))[sidA]
+		if !found {
+			t.Fatalf("missing session for %s", h.Kind())
+		}
+		c := s.Capabilities
+		if drivesScreen(h) {
+			if c == nil || !c.Read || !c.Send || !c.Terminal || !c.Interrupt || !c.Approve || !c.ModelQueue {
+				t.Fatalf("%s: unexpected capabilities %+v", h.Kind(), c)
+			}
+		} else if c == nil || !c.Read || !c.Send || c.Terminal {
+			t.Fatalf("%s: expected message access only, got %+v", h.Kind(), c)
+		}
 	}
 }

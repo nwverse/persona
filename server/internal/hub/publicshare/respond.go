@@ -1,7 +1,6 @@
 package publicshare
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,14 +42,6 @@ func WriteBodyErr(w http.ResponseWriter, err, bad error) {
 		return
 	}
 	writeErr(w, http.StatusBadRequest, bad)
-}
-
-// principalID returns the resolved principal id, or "" when absent.
-func principalID(host Host, ctx context.Context) string {
-	if id, _, _, ok := host.Principal(ctx); ok {
-		return id
-	}
-	return ""
 }
 
 // sharingJSON decodes one strict JSON object with the same 64 KiB cap and error

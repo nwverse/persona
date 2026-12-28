@@ -21,6 +21,24 @@ func fixture(t *testing.T, name string) []byte {
 	return b
 }
 
+func TestBootTimeMatchesReadSystem(t *testing.T) {
+	bt := BootTime()
+	sys := ReadSystem(context.Background())
+	if sys.BootTime <= 0 {
+		if !bt.IsZero() {
+			t.Fatalf("BootTime = %v, want zero when ReadSystem has no boot time", bt)
+		}
+		return
+	}
+	if bt.IsZero() || bt.After(time.Now().Add(time.Minute)) {
+		t.Fatalf("BootTime = %v, out of range", bt)
+	}
+	diff := bt.Unix() - sys.BootTime
+	if diff < -5 || diff > 5 {
+		t.Fatalf("BootTime=%d ReadSystem.BootTime=%d differ by %ds", bt.Unix(), sys.BootTime, diff)
+	}
+}
+
 func TestProcStatCPU(t *testing.T) {
 	all0, cores0, boot := parseProcStat(fixture(t, "proc_stat"))
 	all1, cores1, _ := parseProcStat(fixture(t, "proc_stat_later"))
@@ -308,6 +326,34 @@ func TestDiskMountinfo(t *testing.T) {
 	if got := strings.Join(diskMountinfo([]byte(btrfs)), "|"); got != "/|/srv" {
 		t.Fatalf("btrfs mounts %q", got)
 	}
+	// Overmounts: stacking a second block device on /data00 must not emit /data00 twice,
+	// shadowing / with overlay must not suppress /dev/sda1 mounted on /host,
+	// and shadowing /scratch with tmpfs must drop /scratch rather than measuring tmpfs as a disk.
+	overmounted := "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n" +
+		"21 20 0:42 / / rw - overlay overlay rw\n" +
+		"22 21 8:1 / /host rw - ext4 /dev/sda1 rw\n" +
+		"23 21 8:16 / /data00 rw - ext4 /dev/sdb1 rw\n" +
+		"24 23 8:32 / /data00 rw - xfs /dev/sdc1 rw\n" +
+		"25 21 8:48 / /scratch rw - ext4 /dev/sdd1 rw\n" +
+		"26 25 0:55 / /scratch rw - tmpfs tmpfs rw\n"
+	if got := strings.Join(diskMountinfo([]byte(overmounted)), "|"); got != "/host|/data00" {
+		t.Fatalf("overmounted mountinfo %q, want %q", got, "/host|/data00")
+	}
+}
+
+func TestDiskMountsOvermountAndEscapedSource(t *testing.T) {
+	mounts := "/dev/sda1 / ext4 rw 0 0\n" +
+		"overlay / overlay rw 0 0\n" +
+		"/dev/sda1 /host ext4 rw 0 0\n" +
+		"/dev/sdb1 /data00 ext4 rw 0 0\n" +
+		"/dev/sdc1 /data00 xfs rw 0 0\n" +
+		"/dev/sdd1 /scratch ext4 rw 0 0\n" +
+		"tmpfs /scratch tmpfs rw 0 0\n" +
+		"/dev/disk/by-label/My\\040Data /mnt/data ext4 rw 0 0\n" +
+		"/dev/disk/by-label/My\\040Data /mnt/bind ext4 rw 0 0\n"
+	if got := strings.Join(diskMounts([]byte(mounts)), "|"); got != "/host|/data00|/mnt/data" {
+		t.Fatalf("overmounted mounts %q, want %q", got, "/host|/data00|/mnt/data")
+	}
 }
 
 func TestCgroupMemory(t *testing.T) {
@@ -349,12 +395,31 @@ func TestCgroupMemory(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			limit, used, ok := cgroupMemory(write(t, c.files))
+			root := write(t, c.files)
+			self := "0::/"
+			if _, v1 := c.files["memory/memory.limit_in_bytes"]; v1 {
+				self = "4:memory:/"
+			}
+			if got := cgroupMemoryLimit(root, []byte(self)); got != c.limit {
+				t.Fatalf("hard limit = %d, want %d", got, c.limit)
+			}
+			limit, used, ok := cgroupMemory(root)
 			if limit != c.limit || used != c.used || ok != c.ok {
 				t.Fatalf("got %d / %d %v, want %d / %d %v", used, limit, ok, c.used, c.limit, c.ok)
 			}
 		})
 	}
+	t.Run("process limit excludes host memory", func(t *testing.T) {
+		root := write(t, map[string]string{
+			"memory.max": "8192", "service/memory.max": "2048", "service/worker/memory.max": "4096",
+		})
+		if got := cgroupMemoryLimit(root, []byte("0::/service/worker")); got != 2048 {
+			t.Fatalf("effective limit = %d, want 2048", got)
+		}
+		if got := cgroupMemoryLimit(root, nil); got != 0 {
+			t.Fatalf("limit without membership = %d, want 0", got)
+		}
+	})
 }
 
 // LoadAverage reads the kernel value (no locale-dependent CLI). On darwin and linux it must be a finite non-negative number.

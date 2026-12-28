@@ -14,7 +14,7 @@ func TestHistoryReasonsHaveWords(t *testing.T) {
 	for _, code := range []string{"very_slow_twice", "pause_too_long", "source_stop", "write_failed", "state_unreadable",
 		"state_save_failed", "anchors_unreadable", "anchors_save_failed", "plan_save_failed", "call_timeout", "call_connection_closed",
 		"call_no_code", "call_unknown_code", "not_ready_after_call", "stop_file", "asked", "source_pace", "transient", "slow",
-		"very_slow", "very_slow_list", "slow_repeated", "plan_changed", "not_approved", "no_plan", "plan_gone",
+		"slow_deferred_chat", "very_slow", "very_slow_list", "slow_repeated", "plan_changed", "not_approved", "no_plan", "plan_gone",
 		"plan_unreadable", "disabled", "not_listed", "error"} {
 		for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 			r := driver.NewReason(code, "method", "history", "code", "x", "ms", "1", "limit", "1", "minutes", "1", "hours", "2", "class", "error",
@@ -52,7 +52,7 @@ func TestHistoryStoppedTranslations(t *testing.T) {
 		bodies := map[string]bool{}
 		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 			h := &noticeHost{statusHost: statusHost{lang: lang}}
-			source{h}.Stopped(t.Context(), "sample", driver.NewReason(code, "count", "2", "class", "permission"))
+			source{Host: h}.Stopped(t.Context(), "sample", driver.NewReason(code, "count", "2", "class", "permission"))
 			if h.title == "" || !strings.Contains(h.body, "sample") || strings.ContainsAny(h.title+h.body, "{}") || strings.Contains(h.body, "assistant-kb_history") || bodies[h.body] {
 				t.Fatalf("%s in %s: %q %q", code, lang, h.title, h.body)
 			}

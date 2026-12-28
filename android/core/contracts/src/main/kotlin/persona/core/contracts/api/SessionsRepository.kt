@@ -50,6 +50,8 @@ interface SessionsRepository {
     /** Capabilities of the hub owning this machine; merged lists must not borrow the selected hub's. */
     fun supportsFeature(machineId: String, feature: String): Boolean = false
     suspend fun refresh()
+    /** Ask for changes since the current session window, without resetting its filter or scroll position. */
+    fun requestSessionChanges() {}
     /** Refresh only the hub that owns this machine; merged repositories must not let another hub's success hide its failure. */
     suspend fun refreshMachine(machineId: String) = refresh()
     suspend fun setListFilter(filter: SessionListFilter) {}

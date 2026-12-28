@@ -1,3 +1,5 @@
+import { overlayOpen } from "./overlay-open";
+
 // The Inbox's single-key shortcuts (the 2026-12 Inbox quick actions; the page's own, apart from the app's Mod shortcuts in
 // lib/shortcuts.ts): E Done, T Add to to-dos, B Look into it, R Draft reply, A the hand-off field, J / K the next and
 // previous item, ? the list of them. A key counts only where it can't be typing: not in a field or an editable, not
@@ -32,10 +34,7 @@ export function typingIn(target: EventTarget | null): boolean {
   return Boolean((target as HTMLElement).isContentEditable);
 }
 
-/** Whether a dialog, a menu or an alert is open over the page (one closing does not count). */
-export function overlayOpen(doc: Document = document): boolean {
-  return [...doc.querySelectorAll("[role=dialog],[role=menu],[role=alertdialog]")].some((el) => !el.closest("[data-closing],[inert]"));
-}
+export { overlayOpen };
 
 type KeyLike = Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "repeat" | "isComposing" | "keyCode" | "defaultPrevented" | "target">;
 

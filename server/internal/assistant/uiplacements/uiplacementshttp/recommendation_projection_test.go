@@ -56,6 +56,34 @@ func TestPublicRecommendationProjections(t *testing.T) {
 		}
 	}
 	const path = "testdata/public_projections.golden"
+	for _, projection := range []struct {
+		name           string
+		recommendation assistantwire.UIPlacementRecommendation
+		composerSlots  bool
+	}{
+		{"presentation", presentationRecommendation(rec, false), false},
+		{"composer_slots", presentationRecommendation(rec, true), true},
+	} {
+		for _, scope := range []assistantwire.UIPlacementScope{"web:compact", "web:regular"} {
+			layout := assistantwire.UIPlacementLayout{Baseline: projection.recommendation.Baseline}
+			layout.Owner = assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: "example-hub", ManagerID: "carrier"}
+			layout.Revision = "accepted"
+			view, err := uiplacementsadapt.Project(uiplacementsadapt.Record{Stored: encode(t, layout), EntryPresentation: true, ComposerSlots: projection.composerSlots}, projection.recommendation, scope)
+			if err != nil {
+				t.Fatalf("%s %s: %v", projection.name, scope, err)
+			}
+			for _, bucket := range view {
+				if bucket.RegionID != actionsRegion && bucket.RegionID != "core/composer.trailing-actions" {
+					continue
+				}
+				for _, entry := range bucket.Entries {
+					if entry.Slot != "" && slices.Contains(entry.Binding.Hosts, "web") {
+						fmt.Fprintf(&snapshot, "%s %s/%s/%s=%s\n", projection.name, scope, bucket.RegionID, entry.ID, entry.Slot)
+					}
+				}
+			}
+		}
+	}
 	if os.Getenv("UPDATE_GOLDEN") == "1" {
 		if err := os.WriteFile(path, []byte(snapshot.String()), 0644); err != nil {
 			t.Fatal(err)
@@ -102,8 +130,11 @@ func TestOptionalHeaderUpgradePreservesPinsAndOverflow(t *testing.T) {
 	fixture := readComposerBehavior(t).HeaderUpgrade
 	scope := fixture.Addition.Scope
 	addition := composerBucket(publicRecommendation().Baseline, scope, ConversationHeader)
-	if !reflect.DeepEqual(addition, fixture.Addition) {
-		t.Fatalf("recommended header addition = %+v, want %+v", addition, fixture.Addition)
+	// The rest of the bucket hides controls this layout never accepted. Accepting it must not touch the pins either.
+	for _, want := range fixture.Addition.Entries {
+		if got := composerEntry(addition, want.ID); !reflect.DeepEqual(got, want) {
+			t.Fatalf("recommended header addition = %+v, want %+v", got, want)
+		}
 	}
 	layout := assistantwire.UIPlacementLayout{
 		Baseline:  []assistantwire.UIPlacementBucket{fixture.Previous},

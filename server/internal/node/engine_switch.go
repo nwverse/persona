@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec"
-	"github.com/nwverse/persona/server/internal/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -41,7 +41,7 @@ import (
 //
 // Only text goes over: a message with photos is refused (switch_unsupported) and the switch waits, rather than the
 // photos being lost on the way. Effort is the one picked only (the engines' levels differ); the permission mode goes
-// where the other engine has it (plan, and bypassPermissions to Codex).
+// where the other engine has it (plan, and bypassPermissions between Claude Code and Codex).
 
 // engineSwitchBudget bounds a switch to the other engine from the first Ctrl+C on: up to three starts where the
 // launcher switch has two (the parked session, a fresh one, the agent back on its own launcher), each within
@@ -327,6 +327,7 @@ func (n *Node) carryOutEngine(ctx context.Context, c *engineCarry) (string, erro
 		}
 	}
 	c.legs = append(slices.Clone(p.legs), proto.EngineLeg{SessionID: legID, Agent: p.from, Until: time.Now().UTC()})
+	n.switches().carrying(c.id, legID)
 	n.logf("session %s: switching from %s (launcher %s) to %s (launcher %s, model %q) in %s", c.id, engineName(p.from), p.own,
 		engineName(p.to), c.ps.Launcher, p.model, a.PaneID)
 	if quit, err := n.quitAgent(ctx, c.id, a.PaneID); err != nil || !quit {
@@ -408,7 +409,7 @@ func (n *Node) startEngine(ctx context.Context, c *engineCarry, h *pendingHandof
 		resumeConv := ""
 		exec := fresh
 		if h.Resumed {
-			resumeConv = strings.TrimPrefix(p.parked, agyAgent+"-")
+			resumeConv = modelswitch.AgyResumeConversation(p.parked)
 			exec = p.resume
 		}
 		var s *proto.Session
@@ -552,21 +553,19 @@ var lateCodexWait = 5 * time.Minute
 // watchLateCodex keeps looking, in the background for lateCodexWait at most, for the thread of the fresh Codex a switch
 // started with prompt in its pane but did not see come up. Meanwhile the pane is no longer bound to the session
 // switched away from (its row would show the Codex, and a message to it be typed into it) and no other thread is
-// guessed for it (codexStarting). The thread, once it shows, is bound to the pane and takes the conversation
+// guessed for it (MarkStarting). The thread, once it shows, is bound to the pane and takes the conversation
 // (engineSwitched); a pane back at its shell (the Codex exited) ends the look.
 func (n *Node) watchLateCodex(c *engineCarry, prompt string) {
 	p := c.plan
 	pane := p.a.PaneID
 	began := c.legs[len(c.legs)-1].Until // before the start: its thread began after it
 	n.mu.Lock()
-	if n.panes[pane] == c.id {
-		delete(n.panes, pane)
-	}
-	if n.codexStarting == nil {
-		n.codexStarting = map[string]bool{}
-	}
-	n.codexStarting[pane] = true
+	n.panes.ReleaseIf(n.paneGrantsLocked(), pane, c.id)
+	opening := n.panes.MarkStarting(pane)
 	n.mu.Unlock()
+	// The switch is dropped (applyEngineSwitch), yet a thread may still come: listed as waiting, a row of its own if need be.
+	looked := n.switches().looking(proto.Session{SessionID: c.id, Cwd: p.cwd, Launcher: p.own, Agent: p.from, Status: proto.StatusOffline,
+		StartedByPersona: c.had, UpdatedAt: time.Now().UTC(), WorkspaceID: p.a.WorkspaceID, SessionPending: &proto.SessionPending{PendingSwitch: new(c.ps)}}, c.legs[len(c.legs)-1].SessionID)
 	n.state.update(c.id, func(v *sessionState) bool {
 		if v.Pane != pane {
 			return false
@@ -577,12 +576,7 @@ func (n *Node) watchLateCodex(c *engineCarry, prompt string) {
 	n.firstWait.Add(1)
 	go func() {
 		defer n.firstWait.Done()
-		defer func() {
-			n.mu.Lock()
-			delete(n.codexStarting, pane)
-			n.mu.Unlock()
-			n.notifySessions()
-		}()
+		defer func() { n.mu.Lock(); n.panes.EndStarting(opening); n.mu.Unlock(); looked(); n.notifySessions() }()
 		ctx, cancel := context.WithTimeout(context.Background(), lateCodexWait)
 		defer cancel()
 		for ctx.Err() == nil && !n.paneAtShell(ctx, pane) {
@@ -632,7 +626,7 @@ func (n *Node) resumeParkedCodex(ctx context.Context, c *engineCarry, prompt str
 	if had && !prev.StartedAt.IsZero() {
 		st.StartedAt = prev.StartedAt
 	}
-	if c.mode == "plan" {
+	if c.mode == proto.ModePlan || c.mode == proto.ModeBypass {
 		st.AppMode = c.mode
 	}
 	n.state.put(id, st)
@@ -721,7 +715,7 @@ func (n *Node) engineSwitched(ctx context.Context, c *engineCarry, newID string)
 func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID string, old bool) {
 	p := c.plan
 	recorded := n.state.update(newID, func(v *sessionState) bool {
-		v.EngineHistory, v.PendingSwitch, v.DispatchReadonly = slices.Clone(c.legs), nil, v.DispatchReadonly || c.prev.DispatchReadonly
+		v.EngineHistory, v.PendingSwitch, v.DispatchReadonly, v.BoundaryConstraints = slices.Clone(c.legs), nil, v.DispatchReadonly || c.prev.DispatchReadonly, proto.MergeBoundaryConstraints(v.BoundaryConstraints, c.prev.BoundaryConstraints)
 		if p.to == "codex" && c.ps.Model != "" && v.Model == "" {
 			v.Model = c.ps.Model // what a Resume of it runs (resumeOtherWith)
 		}
@@ -733,13 +727,13 @@ func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID strin
 	if !recorded {
 		// A session Persona has no record of (a parked Codex thread started elsewhere, a late thread): one now, or the
 		// conversation's chain would end at the session switched away from and both be rows.
-		st := sessionState{Pane: p.a.PaneID, Launcher: c.ps.Launcher, Cwd: p.cwd, StartedAt: time.Now().UTC(), EngineHistory: slices.Clone(c.legs), DispatchReadonly: c.prev.DispatchReadonly}
+		st := sessionState{Pane: p.a.PaneID, Launcher: c.ps.Launcher, Cwd: p.cwd, StartedAt: time.Now().UTC(), EngineHistory: slices.Clone(c.legs), DispatchReadonly: c.prev.DispatchReadonly, BoundaryConstraints: proto.MergeBoundaryConstraints(n.sessionBoundaryConstraints(newID), c.prev.BoundaryConstraints)}
 		if newID == p.parked {
 			st.Cwd = p.parkedCwd
 		}
 		if p.to == "codex" {
 			st.Model, st.ModelEffort = c.ps.Model, p.fresh.Effort
-			if c.mode == "plan" {
+			if c.mode == proto.ModePlan || c.mode == proto.ModeBypass {
 				st.AppMode = c.mode
 			}
 		}
@@ -763,12 +757,8 @@ func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID strin
 			legID := agyAgent + "-" + c.agyConv
 			if _, exists := n.state.get(legID); !exists {
 				n.state.put(legID, sessionState{
-					Launcher:    p.own,
-					Cwd:         p.cwd,
-					Model:       c.prev.Model,
-					ModelEffort: c.prev.ModelEffort,
-					AppMode:     c.prev.AppMode,
-					StartedAt:   c.prev.StartedAt,
+					Launcher: p.own, Cwd: p.cwd, Model: c.prev.Model, ModelEffort: c.prev.ModelEffort,
+					AppMode: c.prev.AppMode, DispatchReadonly: c.prev.DispatchReadonly, BoundaryConstraints: c.prev.BoundaryConstraints.Clone(), StartedAt: c.prev.StartedAt,
 				})
 			}
 		}
@@ -895,7 +885,7 @@ const stretchGrace = 2 * time.Minute
 
 // --- modelswitch compatibility aliases ---
 // Compact compatibility aliases for the engine/launcher rule core sunk into
-// agentexec/modelswitch. The node root keeps the shell/process helpers and the
+// node/agentexec/modelswitch. The node root keeps the shell/process helpers and the
 // Node orchestration; these names preserve every existing call site and the
 // white-box test surface without copying the implementations back.
 var (

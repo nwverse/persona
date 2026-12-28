@@ -21,9 +21,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
@@ -58,6 +57,8 @@ func isolateNodeTestHome() (string, func()) {
 		panic(err)
 	}
 	codexhome.RemoveStaleTempDirs(dir, "cxbus", time.Now())
+	// Homes left by killed runs (test timeout, SIGKILL) never reach the exit cleanup; sweep those older than a day.
+	codexhome.RemoveStaleTempDirs(dir, "persona-node-test-home-", time.Now())
 	if resolved, err := filepath.EvalSymlinks(home); err == nil {
 		home = resolved
 	}
@@ -80,11 +81,25 @@ func isolateNodeTestHome() (string, func()) {
 	return home, func() { _ = os.RemoveAll(home) }
 }
 
+// nodeTestHomeCleanup removes this process's throw-away home. Test helper processes (fake CLIs, adapters, plugins)
+// call os.Exit from inside m.Run, which skips the cleanup TestMain runs after m.Run returns; exitNodeTest runs the
+// closure first so those processes do not leave a persona-node-test-home-* directory behind (#40717). It is a no-op
+// for partition/child processes that inherited the marker and reuse the parent's home.
+var nodeTestHomeCleanup func()
+
+func exitNodeTest(code int) {
+	if nodeTestHomeCleanup != nil {
+		nodeTestHomeCleanup()
+	}
+	os.Exit(code)
+}
+
 func TestMain(m *testing.M) {
-	if len(os.Args) == 2 && os.Args[1] == "readonly-reports-mcp-test" {
+	if len(os.Args) == 2 && (os.Args[1] == "mcp" || os.Args[1] == "readonly-reports-mcp-test") {
 		os.Exit(runReadonlyReportsMCP())
 	}
 	_, cleanupHome := isolateNodeTestHome()
+	nodeTestHomeCleanup = cleanupHome
 	code, done := nodeTestModes()
 	if !done {
 		// A plain run of the whole package: its tests in concurrent processes of this binary (partition_test.go, #5734).
@@ -152,7 +167,7 @@ func nodeTestModes() (code int, done bool) {
 	}
 	if os.Getenv("GO_WANT_FAKE_CURSOR_ACP") == "1" { // fake cursor-agent acp before TestMain unsets PERSONA_HOME
 		runFakeCursorACPServer()
-		os.Exit(0)
+		exitNodeTest(0)
 	}
 	if os.Getenv("NODE_TEST_PREFLIGHT") == "1" { // the test binary as the preflight's child (preflight_test.go)
 		// NODE_TEST_PREFLIGHT_SLOW: start that much later, as on a busy machine; NODE_TEST_PREFLIGHT_STARTED: a file
@@ -197,8 +212,7 @@ func nodeTestMain(m *testing.M) int {
 	// Nor the user's Codex catalog: a model recovery on a Codex list runs no `codex debug models` (a test that wants
 	// windows gives its own, assistant_fallback_window.go).
 	codexDebugModels = func(context.Context, *Node, string) ([]byte, error) { return nil, errors.New("no codex in tests") }
-	// Subscription usage tests provide their own CLI / app-server instead of polling a real account.
-	codexUsageCLI = func() (string, error) { return "", errors.New("no codex in tests") }
+	// Codex app-server usage probes are opt-in per Node (WithCodexUsageCLI); zero and New fixtures stay disconnected.
 	claudeUsageCommand = func(context.Context, string, []string, []string, bool) (*exec.Cmd, error) {
 		return nil, errors.New("no claude in tests")
 	}
@@ -584,7 +598,7 @@ func TestOrcaKeysAndText(t *testing.T) {
 }
 
 // A colored screen read gets the plain rows (CRLF-ended like colored ones); "recent" asks for Orca's output tail
-// first (hostorca_scrollback.go), and reads the screen when Orca answers with the screen (nothing above it).
+// first (hostorca_launch.go), and reads the screen when Orca answers with the screen (nothing above it).
 func TestOrcaScreenIsPlain(t *testing.T) {
 	n, o, _ := orcaSession(t)
 	o.SetScreen("term_1", "line one\nline two\n")
@@ -783,26 +797,6 @@ func TestOrcaEngineUse(t *testing.T) {
 	}
 	if _, ok := n.agent(sidB); ok {
 		t.Error("Orca's session kept after switching back")
-	}
-}
-
-func TestHookPaneOrca(t *testing.T) {
-	env := func(kv map[string]string) func(string) string { return func(k string) string { return kv[k] } }
-	for _, c := range []struct {
-		env  map[string]string
-		want string
-	}{
-		{map[string]string{"ORCA_PANE_KEY": "tab1:leaf1"}, "orca:tab1:leaf1"},
-		{map[string]string{"ORCA_AGENT_PANE": "tab1:leaf1"}, "orca:tab1:leaf1"},
-		{map[string]string{"HERDR_PANE_ID": "w1:p2", "ORCA_PANE_KEY": "tab1:leaf1"}, "w1:p2"},
-		{map[string]string{"HC_TERMINAL_ID": "t7", "ORCA_PANE_KEY": "tab1:leaf1"}, "herdr-core:t7"},
-	} {
-		if got := nodeclient.HookPane(env(c.env)); got != c.want {
-			t.Errorf("%v: HookPane = %q, want %q", c.env, got, c.want)
-		}
-	}
-	if r := host.ParsePane("orca:tab1:leaf1"); r != (host.PaneRef{Kind: host.Orca, ID: "tab1:leaf1"}) {
-		t.Errorf("ParsePane = %+v", r)
 	}
 }
 
@@ -1093,23 +1087,28 @@ func TestOrcaPollingCost(t *testing.T) {
 
 // A hook reporting an Orca pane is bound only on a machine whose engine is Orca; a herdr machine stays as it was.
 func TestOrcaHookPaneBinding(t *testing.T) {
+	const pane = "orca:tab1:leaf1"
 	n, _, _ := herdrNode(t)
 	_, _ = hubPipe(t, n), 0
-	in, _ := json.Marshal(hookInput{SessionID: wireids.SessionID(sidA), HookEventName: "Notification"})
-	_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: in, Pane: "orca:tab1:leaf1"})
-	n.mu.Lock()
-	_, bound := n.panes["orca:tab1:leaf1"]
-	n.mu.Unlock()
-	if bound {
+	hook := func(id string) {
+		in, _ := json.Marshal(hookInput{SessionID: wireids.SessionID(id), HookEventName: "Notification"})
+		_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: in, Pane: pane})
+	}
+	if hook(sidA); boundTo(n, pane) != "" {
 		t.Error("an Orca pane bound on a herdr machine")
 	}
 	n.eng.name = proto.EngineOrca
-	_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: in, Pane: "orca:tab1:leaf1"})
-	n.mu.Lock()
-	_, bound = n.panes["orca:tab1:leaf1"]
-	n.mu.Unlock()
-	if !bound {
+	if hook(sidA); boundTo(n, pane) != sidA {
 		t.Error("an Orca pane not bound on an Orca machine")
+	}
+	receipt := func() bool { st, _ := n.state.get(sidA); return st.OrcaTerminal != nil }
+	n.state.put(sidA, sessionState{Pane: pane, OrcaTerminal: &orcaTerminalOwner{}})
+	token := bindReadonlyReport(t, n, pane, sidA)
+	if hook(sidA); !receipt() || !n.readonlyRegistry().Has(token) {
+		t.Error("a repeated hook ended the pane's grant or its terminal receipt")
+	}
+	if hook(sidB); receipt() || n.readonlyRegistry().Has(token) {
+		t.Error("another session's hook left the pane's old grant or terminal receipt")
 	}
 }
 

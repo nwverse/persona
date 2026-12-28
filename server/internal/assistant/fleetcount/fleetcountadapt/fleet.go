@@ -125,12 +125,12 @@ func (f *Fleet) decide(on fleetcount.Surface) fleetcount.Tally {
 }
 
 // Visibility is whether the owner's lists show a session's agent: hidden by an Agent-folder rule first, else a quiet
-// task's, else listed.
+// task's or conversation-dispatched Agent hidden from the Agents list, else listed.
 func Visibility(s *proto.Session) fleetcount.Visibility {
 	switch {
 	case s.HiddenByDirectory():
 		return fleetcount.VisibilityHiddenByDirectory()
-	case s.Quiet:
+	case s.Quiet || s.IsHiddenInAgents():
 		return fleetcount.VisibilityQuiet()
 	}
 	return fleetcount.VisibilityListed()
@@ -146,8 +146,11 @@ func Agent(s *proto.Session, muted bool, at int) outcome.Of[fleetcount.Agent, fa
 			since = opt.Some(at)
 		}
 		role, lineage, muting := fleetcount.RoleWorker(), fleetcount.LineageRoot(), fleetcount.MutingHeard()
-		if s.Assistant {
+		switch {
+		case s.Assistant:
 			role = fleetcount.RoleAssistant()
+		case s.IsBotHome():
+			role = fleetcount.RoleBotHome()
 		}
 		if s.IsSubtask() {
 			lineage = fleetcount.LineageSubtask()

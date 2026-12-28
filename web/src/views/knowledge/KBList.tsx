@@ -2,7 +2,8 @@
 // groups them (docs/assistant/knowledge.md "Pages"), and search results merged by entry.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { api, ApiError, enc, errorText, isAbort } from "../../lib/api";
+import { api, ApiError, enc, isAbort } from "../../lib/api";
+import { plainErrorText } from "./plain-error";
 import { ago } from "../../lib/format";
 import {
   groupEntries,
@@ -40,6 +41,7 @@ import {
   subscribeRecordingDeleteCommitted,
   useRecordingDeleteVersion,
 } from "./recording-delete";
+import { useProjectWorkspace } from "../../lib/project-workspace";
 import { Badges, Card, importedNotesLabel, KBIcon, KIND_ICON, Marked, onPlainClick, SectionTitle, Tile, TonePill } from "./KBParts";
 import { t } from "../../i18n";
 
@@ -67,6 +69,7 @@ export function ListPane({
 }) {
   const [tags, setTags] = useState<Partial<Record<KBKind, string>>>({});
   const tag = tags[kind];
+  const pilot = useProjectWorkspace() && kind === "projects";
   // Recordings are existing knowledge data: the Meetings list and search keep them when the recording module is off.
   const key = listKey(kind, tag);
   const [list, setList] = useState<KBList | undefined>(() => lists.get(key));
@@ -89,7 +92,7 @@ export function ListPane({
         remember(v.items);
         setList(v);
       })
-      .catch((e) => !isAbort(e) && setError(errorText(e)));
+      .catch((e) => !isAbort(e) && setError(plainErrorText(e)));
     return () => ac.abort();
   }, [key, kind, tag, reloadKey, retry]);
 
@@ -123,7 +126,7 @@ export function ListPane({
           remember(results.map((x) => x.entry));
           setFound({ q, results });
         })
-        .catch((e) => !isAbort(e) && !cached && setSearchError(errorText(e)))
+        .catch((e) => !isAbort(e) && !cached && setSearchError(plainErrorText(e)))
         .finally(() => !ac.signal.aborted && setSearching(false));
     }, 300); // typing
     return () => {
@@ -231,7 +234,7 @@ export function ListPane({
     try {
       trash = await api<{ id: string }>(`/kb/projects/${enc(e.id)}`, { method: "DELETE" });
     } catch (err) {
-      toast(t("knowledge-kblist.delete_failed", { error: errorText(err) }), "error");
+      toast(t("knowledge-kblist.delete_failed", { error: plainErrorText(err) }), "error");
       return;
     } finally {
       setDeleting(false);
@@ -248,7 +251,7 @@ export function ListPane({
     try {
       await api(`/kb-trash/${enc(trashId)}/restore`, { method: "POST" });
     } catch (err) {
-      toast(err instanceof ApiError && err.status === 409 ? t("knowledge-kblist.restore_conflict", { name: e.name }) : t("knowledge-kblist.restore_failed", { error: errorText(err) }), "error");
+      toast(err instanceof ApiError && err.status === 409 ? t("knowledge-kblist.restore_conflict", { name: e.name }) : t("knowledge-kblist.restore_failed", { error: plainErrorText(err) }), "error");
       return;
     }
     searches.clear();
@@ -349,10 +352,12 @@ export function ListPane({
                 {error && !list && <ErrorBox text={error} onRetry={() => setRetry((x) => x + 1)} />}
                 {list && sections.length === 0 && <Empty kind={kind} tag={tag} />}
                 {sections.map((s) => {
+                  const title = pilot && s.key === "ignored" ? t("knowledge-kbdetail.ignored")
+                    : pilot && s.key === "active" ? t("knowledge-kbdetail.more_projects") : s.title;
                   const k = `${kind}:${s.key}`;
                   const shown = !s.fold || open.has(k);
                   const limit = limits[k] ?? PAGE;
-                  const rows = s.items.slice(0, limit).map((e) => <EntryRow key={`${e.kind}/${e.id}`} e={e} tag={tag} selected={isSel(e)} onOpen={onOpen} onMenu={onRowMenu(e)} />);
+                  const rows = s.items.slice(0, limit).map((e) => <EntryRow compact={pilot} key={`${e.kind}/${e.id}`} e={e} tag={tag} selected={isSel(e)} onOpen={onOpen} onMenu={onRowMenu(e)} />);
                   const more = s.items.length - limit;
                   const moreRow = more > 0 && (
                     <button type="button" onClick={() => setLimits((x) => ({ ...x, [k]: limit + PAGE }))} className="flex h-9 w-full items-center whitespace-nowrap px-4 text-tree-row font-medium text-accent-ink hover:bg-hover">
@@ -365,7 +370,7 @@ export function ListPane({
                         <>
                           <Card>
                             <button type="button" onClick={() => toggle(k)} aria-expanded={shown} className="flex h-10 w-full items-center gap-2 px-3.5 text-left transition-colors hover:bg-hover">
-                              <span className="whitespace-nowrap text-meta text-ink-2">{s.title}</span>
+                              <span className="whitespace-nowrap text-meta text-ink-2">{title}</span>
                               <span className="text-label text-ink-3 tabular-nums">{s.items.length}</span>
                               <span className="flex-1" />
                               <Icon name="chevronRight" size={12} stroke={2.2} className={cx("text-ink-3 transition-transform duration-200", shown && "rotate-90")} />
@@ -383,7 +388,7 @@ export function ListPane({
                         </>
                       ) : (
                         <>
-                          <SectionTitle title={s.title} count={s.items.length} />
+                          <SectionTitle title={title} count={s.items.length} />
                           <Card>
                             {rows}
                             {moreRow}
@@ -453,7 +458,7 @@ function RowTile({ e }: { e: KBEntry }) {
 }
 
 /** One ranked entry: the kind tile carrying the importance, the name, its one line, then badges and the tags that fit. */
-function EntryRow({ e, tag, selected, onOpen, onMenu }: { e: KBEntry; tag?: string; selected: boolean; onOpen: (e: KBEntry) => void; onMenu?: (at: MenuAt) => void }) {
+function EntryRow({ e, tag, selected, onOpen, onMenu, compact }: { compact?: boolean; e: KBEntry; tag?: string; selected: boolean; onOpen: (e: KBEntry) => void; onMenu?: (at: MenuAt) => void }) {
   const tags = rowTags(e, tag);
   const when = ago(e.updated);
   const recordingTag = recordingKindTag(e);
@@ -479,7 +484,8 @@ function EntryRow({ e, tag, selected, onOpen, onMenu }: { e: KBEntry; tag?: stri
         {e.one_line && <span className="mt-0.5 line-clamp-2 text-tree-row leading-snug text-ink-2">{e.one_line}</span>}
         {badges && (
           // One line high: tags that would wrap fall below it and out of sight, so only whole ones show.
-          <span className="mt-1.5 flex h-[18px] flex-wrap items-center gap-x-1.5 gap-y-4 overflow-hidden">
+          // Compact pilot rows keep the same badge structure but collapse it visually.
+          <span className={cx("mt-1.5 flex h-[18px] flex-wrap items-center gap-x-1.5 gap-y-4 overflow-hidden", compact && "hidden")}>
             {recordingTag && <TonePill>{recordingTag}</TonePill>}
             <Badges entry={e} status={status} />
             {tags.map((t) => (

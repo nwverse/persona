@@ -3,10 +3,14 @@
 import { t } from "../i18n";
 import { toast } from "../ui/atoms";
 import { ApiError, enc, errorText } from "./api";
+import { isBackgroundSupervisor } from "./background-supervisor";
+import { availableConversation } from "./conversation-deleted";
 import { conversationGroups, groupPreview, groupsSupported, nextGroupColor, previewGroupWrite, sameGroups, sameTags, type GroupTagChange } from "./conversation-groups";
 import { movedTags } from "./conversation-group-actions";
-import { captureGroupWrite, groupWriteCurrent, scopeCurrent, type GroupWriteContext } from "./conversation-groups-scope";
-import { MANAGER_HEADER } from "./manager-choice";
+import { groupHoldText } from "./conversation-group-hold";
+import { captureGroupWrite, groupHold, groupWriteCurrent, sameGroupChat, scopeCurrent, structuralGroupHold, type GroupHold, type GroupWriteContext, type GroupWriteScope, type SidebarGroupHoldOptions } from "./conversation-groups-scope";
+import { autoOrigin, isAside, isContinuation } from "./conversation-origin-reads";
+import { MANAGER_HEADER, sameManager } from "./manager-choice";
 import { isNetworkFailure } from "./network-failure";
 import { apiOp } from "./ops";
 import { liveAssistantProfile, refreshAssistant } from "./store";
@@ -30,8 +34,17 @@ function unknownDelivery(error: unknown): boolean {
   return isNetworkFailure(error);
 }
 
+/** A change that is not sent says why: a drop or a menu choice that does nothing reads as broken. */
+export function sayGroupHold(hold: GroupHold) {
+  toast(groupHoldText(hold), "info");
+}
+
 async function write(action: GroupWriteContext, mutation: Mutation): Promise<AssistantInfo | undefined> {
-  if (!groupWriteCurrent(action) || submitted.has(action) || groupPreview(action.profile).profile) return;
+  if (submitted.has(action)) return;
+  if (!groupWriteCurrent(action) || groupPreview(action.profile).profile) {
+    sayGroupHold(groupHold(liveAssistantProfile(action.scope.owner)) ?? "changed");
+    return;
+  }
   submitted.add(action);
   const { scope, expected } = action;
   const { path, method, body, groups, rows = [] } = mutation;
@@ -90,6 +103,125 @@ export function moveToGroup(action: GroupWriteContext, chat: Pick<Session, "sess
     savesList: created, groups: created ? [...groups, { tag: group, color: chosen }] : groups,
     rows: [{ id: chat.session_id, tags: movedTags(chat.tags, groups, group) }],
   });
+}
+
+export interface MenuGroupState {
+  profile: AssistantInfo | null;
+  groups: readonly ConversationGroup[];
+  chats: readonly Session[];
+  /** Optional render-snapshot structural-hold hook; never evaluated on live-profile rebind (`liveProfile !== profile`). */
+  inNoGroup?: (s: Session) => GroupHold | undefined;
+  /** Layout-scoped options used to re-evaluate structural holds directly against `liveProfile` on rebind. */
+  holdOptions?: SidebarGroupHoldOptions;
+}
+
+/** Resolves a sidebar row-menu group choice right before dispatch (after a lazy import or background revision bump):
+ *  reuses `action` while still current, or safely rebinds within the same press-bound scope to the latest live profile
+ *  and group list — rejecting stale scopes, offline/saving holds, live structural holds, removed/ungroupable chats, and
+ *  deleted or renamed target groups. */
+export function resolveMenuGroupAction(
+  action: GroupWriteContext,
+  chat: Session,
+  read: () => MenuGroupState,
+  requiredTag?: string,
+): { context: GroupWriteContext; chat: Session } | { hold: GroupHold } {
+  const { scope } = action;
+  if (!scopeCurrent(scope)) return { hold: "changed" };
+  const now = read();
+  const liveProfile = liveAssistantProfile(scope.owner);
+  const profile = liveProfile ?? now.profile;
+  const hold = groupHold(profile);
+  if (hold) return { hold };
+  if (!profile) return { hold: "loading" };
+
+  const storeAhead = liveProfile !== null && liveProfile !== now.profile;
+  let liveChat = now.chats.find((c) => sameGroupChat(c, chat, now.profile));
+  let target: Session = liveChat ?? chat;
+  if (storeAhead) {
+    const freshRow = liveProfile.conversations.find((c) => sameGroupChat(c, chat, liveProfile));
+    const listedBefore = Boolean(now.profile?.conversations.some((c) => sameGroupChat(c, chat, now.profile)));
+    const candidate = freshRow ?? (!listedBefore && liveProfile.conversations === now.profile?.conversations ? liveChat : undefined);
+    const isLeader = Boolean(liveProfile.leaders?.includes(candidate?.session_id ?? ""));
+    const derivedNonMine = Boolean(
+      now.holdOptions?.derived
+      && candidate
+      && ((!isLeader && autoOrigin(candidate, liveProfile.background_supervisor, now.holdOptions.taskChats) !== undefined)
+        || isContinuation(candidate)),
+    );
+    if (
+      !candidate
+      || !availableConversation(candidate)
+      || candidate.assistant === false
+      || candidate.archived
+      || candidate.listed_in_agents
+      || candidate.unlisted
+      || candidate.space
+      || candidate.agent_introduced
+      || candidate.is_subagent
+      || (candidate.manager && liveProfile.manager && !sameManager(candidate.manager, liveProfile.manager))
+      || isAside(candidate)
+      || candidate.session_id === liveProfile.main
+      || isBackgroundSupervisor(liveProfile, candidate.session_id)
+      || (!liveProfile.conversation_pins_orthogonal && isLeader)
+      || derivedNonMine
+    ) {
+      return { hold: "changed" };
+    }
+    target = candidate;
+    liveChat = liveChat ? candidate : undefined;
+  }
+
+  // On live-profile rebind (`storeAhead`), never evaluate stale `now.inNoGroup` or stale `displayedPins` closures
+  // captured at menu render; re-evaluate structural holds (`task` / `pinned`) directly against `liveProfile`.
+  const liveHoldOptions = {
+    taskChats: now.holdOptions?.taskChats,
+    showPinnedSection: now.holdOptions?.showPinnedSection,
+    checkTaskHold: !now.holdOptions?.derived,
+    ...(storeAhead ? {} : { displayedPins: now.holdOptions?.displayedPins }),
+  };
+  const structuralHold = storeAhead
+    ? structuralGroupHold(target, profile, liveHoldOptions)
+    : (now.inNoGroup?.(target) ?? structuralGroupHold(target, profile, liveHoldOptions));
+  if (structuralHold) return { hold: structuralHold };
+  if (!liveChat) return { hold: "changed" };
+
+  const currentGroups = storeAhead ? conversationGroups(profile) : now.groups;
+  const currentContext = groupWriteCurrent(action)
+    ? action
+    : captureGroupWrite(profile, currentGroups, scope);
+  if (!currentContext) return { hold: groupHold(profile) ?? "changed" };
+  if (requiredTag && !currentContext.expected.some((g) => g.tag === requiredTag)) return { hold: "changed" };
+  return { context: currentContext, chat: liveChat };
+}
+
+export function moveChatFromMenu(
+  action: GroupWriteContext,
+  chat: Session,
+  tag: string,
+  read?: () => MenuGroupState,
+): Promise<AssistantInfo | undefined> {
+  if (!read) return moveToGroup(action, chat, tag);
+  const resolved = resolveMenuGroupAction(action, chat, read, tag || undefined);
+  if ("hold" in resolved) {
+    sayGroupHold(resolved.hold);
+    return Promise.resolve(undefined);
+  }
+  return moveToGroup(resolved.context, resolved.chat, tag);
+}
+
+/** A chat dropped on a group ("": out of every group). As a menu's choice does, it writes against the groups the page
+ *  holds at that moment: a profile read again during the drag is no reason to refuse. `scope` is the press's, so a change of
+ *  login or assistant on the way ends it, and `write` compares once more before sending. */
+export function dropChat(
+  read: () => { profile: AssistantInfo | null; groups: readonly ConversationGroup[]; chats: readonly Session[] },
+  scope: GroupWriteScope, id: string, tag: string,
+) {
+  const { profile, groups, chats } = read();
+  const chat = chats.find(c => c.session_id === id);
+  const action = chat && scopeCurrent(scope) ? captureGroupWrite(profile, groups, scope) : undefined;
+  if (!chat || !action) return sayGroupHold(scopeCurrent(scope) && groupHold(profile) || "changed");
+  if (tag && !action.expected.some(g => g.tag === tag)) return sayGroupHold("changed");
+  return moveToGroup(action, chat, tag);
 }
 
 export function saveGroups(action: GroupWriteContext, next: readonly ConversationGroup[]) {

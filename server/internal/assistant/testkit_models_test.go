@@ -262,6 +262,11 @@ func (st *profileTaskStore) TaskPlan(_ context.Context, id string) (*db.TaskPlan
 	p.Tasks = slices.Clone(p.Tasks)
 	return &p, nil
 }
+func (st *profileTaskStore) TaskPlansByID(_ context.Context, ids []string) ([]db.TaskPlanRow, error) {
+	st.planMu.Lock()
+	defer st.planMu.Unlock()
+	return memPlansByID(st.plans, ids), nil
+}
 func (st *profileTaskStore) UpdateTaskPlan(_ context.Context, id, from, to string, tasks json.RawMessage, at time.Time) (bool, error) {
 	st.planMu.Lock()
 	defer st.planMu.Unlock()
@@ -510,10 +515,6 @@ func (u *usageStore) ModelUsageByPurpose(context.Context, time.Time, int) (map[s
 	}
 	return out, nil
 }
-
-type probeRoundTrip func(*http.Request) (*http.Response, error)
-
-func (f probeRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func externalTestLauncher() proto.Launcher {
 	e := &proto.ExternalLauncher{AdapterID: "sample-adapter", ExternalTarget: proto.ExternalTarget{
@@ -805,10 +806,7 @@ func newMemLogicalFixture(t *testing.T, active logwire.Segment) (*Service, *fake
 		convs: map[[2]string]*db.LogicalConversation{
 			{"server", "main"}: {
 				MachineID: "server", SessionID: "main", Epoch: 2,
-				Segments: []logwire.Segment{
-					reloadSegment("one", 1, "main", "claude", "claude", "retired"),
-					active,
-				},
+				Segments: []logwire.Segment{reloadSegment("one", 1, "main", "claude", "claude", "retired"), active},
 			},
 		},
 	}
@@ -816,6 +814,8 @@ func newMemLogicalFixture(t *testing.T, active logwire.Segment) (*Service, *fake
 	f.mu.Lock()
 	f.known["main"] = true
 	f.known[active.SessionID] = true
+	agent, source, _ := strings.Cut(active.Engine, "|runtime:") // the computer has the launcher the active segment runs
+	f.launcherList = append(f.launcherList, proto.Launcher{Name: active.Launcher, Source: source, Agent: agent, Assistant: true})
 	f.mu.Unlock()
 	return svc, f, st
 }
@@ -960,20 +960,6 @@ func noCatalog(h http.HandlerFunc) http.Handler {
 		}
 		h(w, r)
 	})
-}
-
-// withFreshGatewayCatalog models a gateway that has already reported its models. Configuration reads in tests
-// can then exercise the launcher view without starting discovery against their synthetic gateway addresses.
-func withFreshGatewayCatalog(t *testing.T, launcher models.StoredLauncher) models.StoredLauncher {
-	t.Helper()
-	raw, err := json.Marshal(map[string]any{"synced_at": time.Now(), "models": []proto.ProviderModel{{ID: launcher.Model}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(raw, &launcher.GatewayCatalog); err != nil {
-		t.Fatal(err)
-	}
-	return launcher
 }
 
 func ptr[T any](v T) *T { return &v }

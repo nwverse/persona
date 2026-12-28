@@ -41,6 +41,8 @@ func (h *healthCleanupHost) HistoryTimeout() time.Duration                      
 func (h *healthCleanupHost) Standalone() bool                                             { return h.standalone }
 func (h *healthCleanupHost) InRequestDeviceMemo(context.Context) bool                     { return h.inMemo }
 func (h *healthCleanupHost) WithoutRequestDeviceMemo(ctx context.Context) context.Context { return ctx }
+func (h *healthCleanupHost) SavedLauncher(context.Context) (string, bool)                 { return "", true }
+func (h *healthCleanupHost) TaskViews(context.Context) []assistantwire.TaskView           { return nil }
 func (h *healthCleanupHost) LauncherNow(context.Context) string                           { return "" }
 func (h *healthCleanupHost) Canonical(machine string) string                              { return machine }
 func (h *healthCleanupHost) SameMachine(a, b string) bool                                 { return a == b }

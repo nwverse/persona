@@ -99,14 +99,15 @@ struct VoiceBar: View {
         return Self.answerableCards(cards)
     }
 
-    /// Pending cards the voice bar may announce, count, or offer to answer: excludes cards a task's supervisor holds.
+    /// Pending cards the voice bar may announce, count, or offer to answer: excludes cards a task's supervisor holds
+    /// and cards only another app or the computer takes the answer to (`terminal_only`, #41220).
     nonisolated static func answerableCards(_ cards: [Interaction]) -> [Interaction] {
-        cards.filter(\.answerableHere)
+        cards.filter { $0.answerableHere && $0.codexSourceBlock == nil }
     }
 
-    /// The plan card `Send Back as Feedback` resolves: nil when absent or held by its task's supervisor.
+    /// The plan card `Send Back as Feedback` resolves: nil when absent, held by its task's supervisor, or read-only.
     nonisolated static func returnablePlan(id: String, in cards: [Interaction]) -> Interaction? {
-        cards.first { $0.id == id && $0.answerableHere }
+        cards.first { $0.id == id && $0.answerableHere && $0.codexSourceBlock == nil }
     }
 
     // MARK: The top row

@@ -355,6 +355,7 @@ internal fun AgentModelPill(
     onOpenHandled: () -> Unit = {},
     onConfigure: (() -> Unit)? = null,
 ) {
+    if (session.unlisted) return
     val res = LocalResources.current
     val features = LocalHubFeatures.current
     val scope = rememberCoroutineScope()
@@ -621,6 +622,7 @@ fun PersonaModelPill(
     /** Sends a standalone live `POST …/modes {service_tier}` on a running Assistant session. */
     onServiceTier: ((String, (Boolean) -> Unit) -> Unit)? = null,
 ) {
+    if (session?.unlisted == true) return
     val res = LocalResources.current
     val features = LocalHubFeatures.current
     val scope = rememberCoroutineScope()
@@ -685,22 +687,7 @@ fun PersonaModelPill(
     }
     val kept = PersonaModelPanel.MODEL_PICK in features
     val canSwitch = PersonaModelPanel.SEGMENTS in features
-    LaunchedEffect(open, canSwitch, management, session?.key) {
-        val s = session ?: return@LaunchedEffect
-        val api = management ?: return@LaunchedEffect
-        if (!canSwitch) {
-            supervisionRequired = false
-            return@LaunchedEffect
-        }
-        if (!open) return@LaunchedEffect
-        try {
-            supervisionRequired = api.conversationSwitchState(s.key).supervisionRequired
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            // Keep existing supervision state; the hub re-attests on switch submission.
-        }
-    }
+    SupervisionRequirementEffect(open, canSwitch, management, session) { supervisionRequired = it }
     val shownSession = session?.let { s -> drawn?.takeIf { it.rev == s.rev }?.let { s.copy(modelPick = it.pick) } ?: s }
     val starterSpeedAllowed = shownSession == null && startSpeedSupported && PersonaModelPanel.START_SERVICE_TIER in features
     val chat = PersonaModelPanel.Chat(shownSession, isMain = isMain, kept = kept,
@@ -710,9 +697,7 @@ fun PersonaModelPill(
     val catalog = lists.assistantCatalog(machineId, main = isMain)
     val info = (catalog as? JLoadable.Loaded)?.value
     val setup = PersonaModelPanel.setup(chat, info)
-    LaunchedEffect(management, machineId, setup.provider) {
-        readModels(setup.provider)
-    }
+    LaunchedEffect(management, machineId, setup.provider) { readModels(setup.provider) }
     LaunchedEffect(open, management, machineId, info) {
         if (open) info?.launchers.orEmpty().forEach { readModels(it.name, again = true) }
     }
@@ -1037,6 +1022,33 @@ fun PersonaModelPill(
             onDismiss = ::cancelSwitch,
             onConfirm = ::confirmSwitch,
         )
+    }
+}
+
+/** Reads whether a switch of [session]'s conversation needs supervision, each time the open panel could offer one. */
+@Composable
+private fun SupervisionRequirementEffect(
+    open: Boolean,
+    canSwitch: Boolean,
+    management: AssistantManagement?,
+    session: Session?,
+    onRequired: (Boolean) -> Unit,
+) {
+    LaunchedEffect(open, canSwitch, management, session?.key) {
+        val s = session ?: return@LaunchedEffect
+        val api = management ?: return@LaunchedEffect
+        if (!canSwitch) {
+            onRequired(false)
+            return@LaunchedEffect
+        }
+        if (!open) return@LaunchedEffect
+        try {
+            onRequired(api.conversationSwitchState(s.key).supervisionRequired)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Keep existing supervision state; the hub re-attests on switch submission.
+        }
     }
 }
 

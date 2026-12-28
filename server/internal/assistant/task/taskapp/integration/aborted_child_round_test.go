@@ -342,10 +342,16 @@ func TestReconnectBatchWithAbortedSubagentJudgedOnce(t *testing.T) {
 	pHist := stoppedRow("box", parentID, "Codex parent", "codex", false, "", conn2, 11)
 	hub.setSessions("box", cHist, pHist)
 	rr5NodeSessions(s, "box", cHist, pHist)
-	waitSettleUntil(t, "the batch's end judged", 10*time.Second, func() bool { return hub.judgeCalls.Load()-callsBefore >= 1 })
+	// Until the verdict is kept, a manager that stops leaves the judgment to the next one, which asks again.
+	waitSettleUntil(t, "the batch's end judged and the verdict kept", 10*time.Second, func() bool {
+		doc, ok := readTaskTurnsDoc(t, database)
+		verdict := doc.Turns[todoID].Judged
+		return ok && verdict != nil && verdict.Err == ""
+	})
 
 	s.Close()
 	s2 := rr5Restart(t, hub, database, true)
+	rr5NodeSessions(s2, "box", cHist, pHist) // as a node that connects does
 	runSupervisionSweeps(t, s2, hub.settleIntegrationHub, 4)
 	if judged := hub.judgeCalls.Load() - callsBefore; judged != 1 {
 		t.Fatalf("the batch's end judged %d times, want exactly 1", judged)

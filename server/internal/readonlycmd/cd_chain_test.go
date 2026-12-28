@@ -95,7 +95,6 @@ func TestCDChainPropagationAllow(t *testing.T) {
 		{"C01-cd-and-sed-rel", "cd ./sub && sed -n '1,10p' deep.txt"},
 		{"C02-cd-and-sed-abs", "cd " + f.sub + " && sed -n '1,10p' deep.txt"},
 		{"C03-cd-and-cat", "cd ./sub && cat deep.txt"},
-		{"C04-cd-semicolon", "cd ./sub; sed -n '1,10p' deep.txt"},
 		{"C05-cd-node-modules", "cd ./node_modules/pkg && sed -n '1,5p' index.js"},
 		{"C06-cd-symlink-dir", "cd ./links/inside-dir && sed -n '1,5p' a.go"},
 		{"C09-cd-pwd", "cd ./sub && pwd"},
@@ -108,6 +107,7 @@ func TestCDChainPropagationAllow(t *testing.T) {
 		{"cd-dash-dash", "cd -- ./sub && cat deep.txt"},
 		{"external-ordinary-dir-bare", "cd " + f.outside},
 		{"external-ordinary-dir-read", "cd " + f.outside + " && cat secret.txt"},
+		{"cd-and-pipe", "cd sub && cat deep.txt | head"},
 		{"no-cd-reader-still-works", "sed -n '1,5p' src/a.go"},
 	}
 	for _, tc := range cases {
@@ -143,10 +143,13 @@ func TestCDChainPropagationDeny(t *testing.T) {
 		{"cd-unknown-flag", "cd -e sub", "deny_cd_chain"},
 		{"cd-variable", "cd $SUBDIR && cat deep.txt", ""},
 		{"cd-command-substitution", "cd $(pwd)/sub && cat deep.txt", ""},
-		// Scope that cannot be tracked: pipes and || get a dedicated cd-chain code.
+		// Scope that cannot be tracked: pipes, ||, and ';' / newline after cd
+		// get a dedicated cd-chain code so a runtime cd failure cannot run a
+		// suffix in the original cwd.
+		{"C04-cd-semicolon", "cd ./sub; sed -n '1,10p' deep.txt", "deny_cd_chain"},
+		{"cd-newline-suffix", "cd ./sub\nsed -n '1,10p' deep.txt", "deny_cd_chain"},
 		{"cd-pipe", "cd sub | cat", "deny_cd_chain"},
 		{"cd-pipe-then-semicolon-leak", "cd sub | cat; cat deep.txt", "deny_cd_chain"},
-		{"cd-and-pipe", "cd sub && cat deep.txt | head", "deny_cd_chain"},
 		{"cd-or-list", "cd sub || cat deep.txt", "deny_cd_chain"},
 		// Subshells remain the pre-existing conservative syntax denial.
 		{"C07-subshell-and", "(cd sub && sed -n '1,10p' deep.txt)", "deny_shell_syntax"},
@@ -220,7 +223,10 @@ func TestCDChainExternalReceivesEffectiveCwd(t *testing.T) {
 // TestEvalCDSegmentHomeAncestor is a hermetic check that landing on the home
 // root is refused even when the dispatch HOME is not overridden globally.
 func TestEvalCDSegmentHomeAncestor(t *testing.T) {
-	base := t.TempDir()
+	base, ok := physicalPath(t.TempDir())
+	if !ok {
+		t.Fatal("physicalPath(TempDir) failed")
+	}
 	home := filepath.Join(base, "home")
 	root := filepath.Join(base, "root")
 	state := filepath.Join(base, "state")

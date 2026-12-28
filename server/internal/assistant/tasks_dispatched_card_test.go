@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -59,6 +61,10 @@ func TestAutomaticPlanCardFirstSnapshotIsDispatched(t *testing.T) {
 		t.Fatal("automatic dispatch did not write a plan card")
 	}
 	waitFor(t, "Codex linked after terminal fallback", func() bool { return len(onlyTodo(s).Agents) == 1 })
+	stored, err := s.loadPlan(t.Context(), card.ID)
+	if err != nil || strings.Count(stored.Tasks[0].Why, i18n.T(s.lang(t.Context()), taskapp.CodexRouteNoticeKey)) != 1 {
+		t.Fatalf("the stored card should note the terminal once: %+v %v", stored, err)
+	}
 	starts := startsOf(f)
 	if len(starts) != 2 || starts[1]["codex_effort_fallback"] != proto.CodexFallbackAnnounced {
 		t.Fatalf("wanted one preflight refusal and one terminal start, got %v", starts)
@@ -252,7 +258,7 @@ func automaticAdmissionWithLateOverlap(t *testing.T, message string) (*Service, 
 	old, _ = s.todoNow(old.ID)
 	f.setSessions("box", proto.Session{SessionID: oldSession, MachineID: "box", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle})
 	f.mu.Lock()
-	f.hello.Locale = "en"
+	f.hello.Locale, f.dispatchMatch = "en", `{}` // at first no usable answer: one that says "none" would stand (#39847)
 	f.mu.Unlock()
 	st.afterCreate = sync.OnceFunc(func() {
 		f.mu.Lock()

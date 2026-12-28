@@ -1,8 +1,6 @@
 # /agent in Lark
 
-> **Since 2026-11-04 (#1520, extensions step 3, 3c)**: the whole path that connects Lark through the Lark gateway (the App's `/api/v1/lark/…`, the Lark sources of the Inbox and knowledge base, Moments,
-> the assistant's `ol` gate and credentials, /agent, personal Agents) is no longer in the open-source repository; it is provided by the extension that connects Lark (`docs/extensions/extensions.md`, `docs/plans/plan-extensions.md` ("Step 3 plan: moving the Lark gateway into an extension")).
-> The behavior described below is provided by the extension unchanged; the hub source files mentioned here (`hub/lark*.go`, the `internal/lark` client…) have been deleted. The open-source version keeps only the official lark-cli, the Lark bot and Lark Mail.
+For the gateway boundary and current source locations, see [Lark integration](feishu.md#gateway-ownership).
 
 In any Lark conversation (group chat, direct chat, a topic in a topic group, a thread reply in a regular group) or in a document comment, when **I send** a message starting with `/agent`, the hub immediately starts an Agent to handle it.
 When it finishes, it replies to that message as me (inside the topic if it was in a topic), ending with a quoted line "> 🤖 AI 代答，仅供参考" ("AI-written reply, for reference only"; extension setting `agent_reply_suffix`, the default since version 0.11.1 of the Lark extension, #866; if the Agent wrote this line itself it is removed first, so only one remains). (Requested 2026-10-31: turn the "listen for /Agent …" that I used to start by hand in herdr

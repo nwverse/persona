@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -41,7 +42,7 @@ import (
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
-// serviceHost is the Host the root package's Service is for the component (models_wire.go's modelsHost), as the root's
+// serviceHost is the Host the root package's Service is for the component (kernel/assembly/models.go's modelsHost), as the root's
 // tests built that Service: on the root's fake hub (fake_test.go's fakeHub, most with the machine "server"), with an
 // in-memory store or none, no device layer (Service.devs nil: no fleet), no trust source and no settings of its own
 // saved. The tests that moved here from the root package built such a Service only to reach the component
@@ -643,6 +644,11 @@ func (h *serviceHost) SameMachine(a, b string) bool {
 }
 
 func (h *serviceHost) MachinePending(context.Context, string) bool { return false }
+
+// LogicalIndex: no conversation of these tests ever switched.
+func (h *serviceHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return nil, nil, nil
+}
 
 func (h *serviceHost) SecretRefs() LauncherSecrets {
 	h.mu.Lock()
@@ -1587,8 +1593,17 @@ func (st *providerReadFailureStore) Setting(ctx context.Context, key string, out
 }
 
 func (st *providerReadFailureStore) PutSetting(ctx context.Context, key string, value any) error {
-	err := st.MemStore.PutSetting(ctx, key, value)
-	if err == nil && key == LaunchersManagedKey {
+	return st.written(st.MemStore.PutSetting(ctx, key, value), key == LaunchersManagedKey)
+}
+
+// PutSettings is how a deletion writes: the providers, and the record of what was deleted, in one transaction.
+func (st *providerReadFailureStore) PutSettings(ctx context.Context, values map[string]any) error {
+	_, managed := values[LaunchersManagedKey]
+	return st.written(st.MemStore.PutSettings(ctx, values), managed)
+}
+
+func (st *providerReadFailureStore) written(err error, managed bool) error {
+	if err == nil && managed {
 		st.faultMu.Lock()
 		st.wrote = true
 		st.faultMu.Unlock()

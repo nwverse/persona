@@ -68,6 +68,12 @@ func TestSystemEventLaunchDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkDelivery()
+
+	watch.NewConversation = false // each hit waits outside a conversation whose latest turn was refused
+	h.setSessions(machine, proto.Session{SessionID: "conv1", MachineID: machine, Assistant: true, Status: proto.StatusDone, TurnError: "The model's safeguards flagged this request."})
+	if err := s.deliverExternalWatchWake(ctx, watch, work, time.Now()); err != nil || s.queuedFor("conv1") != 1 {
+		t.Fatalf("%v, %d wait", err, s.queuedFor("conv1"))
+	}
 }
 
 func TestSystemEventPayloadBoundary(t *testing.T) {
@@ -104,8 +110,8 @@ func TestExpandEventRoundTripAfterRestart(t *testing.T) {
 	}
 	var summary struct {
 		Title, Source, Status, Excerpt, URL string
-		EventID                             string           `json:"event_id"`
-		ExpandEvent                         expandEventInput `json:"expand_event"`
+		EventID                             assistantwire.SystemEventID `json:"event_id"`
+		ExpandEvent                         expandEventInput            `json:"expand_event"`
 	}
 	if err := json.Unmarshal([]byte(inline), &summary); err != nil {
 		t.Fatal(err)
@@ -119,7 +125,7 @@ func TestExpandEventRoundTripAfterRestart(t *testing.T) {
 		t.Fatalf("retry changed the event reference: %v", err)
 	}
 	other, err := before.budgetSystemEvent(ctx, "server", "conv2", event)
-	if err != nil || strings.Contains(other, summary.EventID) {
+	if err != nil || strings.Contains(other, string(summary.EventID)) {
 		t.Fatalf("another conversation received the same event ID: %v", err)
 	}
 	d.Close()
@@ -213,7 +219,7 @@ func TestExpandEventRoundTripAfterRestart(t *testing.T) {
 		{"different machine, same conversation ID", "box", "conv1", args, true},
 		{"no conversation", "server", "", args, true},
 		{"unverified caller", "server", "conv1", args, false},
-		{"unknown event", "server", "conv1", expandEventInput{ID: eventIDPrefix + strings.Repeat("0", 32)}, true},
+		{"unknown event", "server", "conv1", expandEventInput{ID: assistantwire.SystemEventID(eventIDPrefix + strings.Repeat("0", 32))}, true},
 		{"empty event ID", "server", "conv1", expandEventInput{}, true},
 		{"forged argument", "server", "conv2", map[string]any{"id": summary.EventID, "session_id": "conv1"}, true},
 	} {

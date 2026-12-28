@@ -73,6 +73,76 @@ class NewAgentWorkspacesTest {
         assertNull(NewAgentWorkspaces.row(ws("a", title = "docs", branch = "main", kind = "folder")).branch)
     }
 
+    @Test fun separateWordsCanMatchTheProjectEngineBranchAndFolderWithoutChangingTheTarget() {
+        val orca = ws("one", source = "orca", name = "Atlas", project = "app", branch = "fix/layout", cwd = "/code/shared")
+        val other = orca.copy(source = "paseo", id = "other")
+        val sections = NewAgentWorkspaces.sections(listOf(orca, other, ws("loose")), "laptop")
+        val results = NewAgentWorkspaces.search(sections, "  atLAS   Orca layout  SHARED  ")
+        assertSame(orca, results.single().rows.single().workspace)
+        assertEquals(2, NewAgentWorkspaces.search(sections, "shared").size)
+        assertTrue(NewAgentWorkspaces.search(sections, "missing").isEmpty())
+        assertSame(sections, NewAgentWorkspaces.search(sections, "   "))
+    }
+
+    @Test fun groupedChoicesUseHostOrderAndKeepFoldersWithTheSamePlaceholderProjectDistinct() {
+        val git = ws("release", source = "orca", project = "git", name = "Alpha").copy(projectGroupId = "g",
+            projectGroupName = "Summer / Travel", projectGroupOrder = 2, projectOrder = 1)
+        val first = git.copy(sourceId = "folder:first", workspaceKind = "folder", projectId = "folders", cwd = "/notes",
+            title = "Journal", projectGroupId = "a", projectGroupName = "Writing", projectGroupOrder = 1)
+        val second = first.copy(sourceId = "folder:second", workspaceKind = "folder-workspace", title = "Diary",
+            projectGroupId = "g", projectGroupName = "Summer / Travel", projectGroupOrder = 2, projectOrder = 2)
+        val sections = NewAgentWorkspaces.sections(listOf(second, git, first, ws("plain", project = "beta", name = "Beta")), "laptop")
+        assertEquals(listOf("Journal", "Alpha", "Diary", "Beta"), sections.map { it.heading })
+        assertSame(second, NewAgentWorkspaces.search(sections, "TRAVEL diary").single().rows.single().workspace)
+        assertEquals(listOf(git, second), NewAgentWorkspaces.search(sections, "summer").flatMap { it.rows }.map { it.workspace })
+        assertTrue(NewAgentWorkspaces.search(sections, "writing release").isEmpty())
+    }
+
+    @Test fun scopedFailuresOnlyHideTheAffectedSourcesAndUnscopedFailuresStayClosed() {
+        val orca = ws("work", source = "orca")
+        val paseo = ws("work")
+        val partial = AgentWorkspaceCatalog(listOf(orca, paseo), complete = false, failedSources = setOf("paseo"))
+        fun available(catalog: AgentWorkspaceCatalog) =
+            NewAgentWorkspaces.choices(catalog, "laptop").flatMap { it.rows }.map { it.workspace }
+        assertEquals(listOf(orca), available(partial))
+        assertEquals(listOf(paseo), available(partial.copy(complete = true, failedSources = setOf("orca"))))
+        assertTrue(available(partial.copy(unscopedFailure = true)).isEmpty())
+        assertTrue(available(partial.copy(failedSources = emptySet())).isEmpty())
+        assertTrue(available(AgentWorkspaceCatalog(listOf(orca, orca.copy(cwd = "/another")))).isEmpty())
+        assertEquals(listOf(orca), available(AgentWorkspaceCatalog(listOf(orca, orca))))
+    }
+
+    @Test fun aCatalogFailureCanBeRetriedWithoutResettingTheFolderOrDraft() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val service = Service().apply { failure = IllegalStateException("offline") }
+        val machine = Machine("laptop", online = true, engine = "orca")
+        val model = NewAgentViewModel(service, Store(), MutableStateFlow(listOf(machine)))
+        try {
+            advanceUntilIdle()
+            assertEquals(WorkspaceRead.Failed, model.state.value.workspaceRead)
+            model.prompt("Review this")
+            model.useFolder("/code/keep")
+            service.failure = null
+            val gate = CompletableDeferred<Unit>()
+            service.gate = gate
+            service.catalog = listOf(ws("workspace", source = "orca"))
+            model.retryWorkspaces()
+            runCurrent()
+            assertEquals(WorkspaceRead.Loading, model.state.value.workspaceRead)
+            assertTrue(startable(model.state.value, listOf(machine)))
+            gate.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(WorkspaceRead.Idle, model.state.value.workspaceRead)
+            assertEquals("workspace", model.state.value.workspaces.single().rows.single().workspace.sourceId)
+            assertEquals("/code/keep", model.state.value.selection.cwd)
+            assertEquals("Review this", model.state.value.prompt)
+            assertNull(model.state.value.workspace)
+        } finally {
+            model.viewModelScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
     @Test fun pickingAWorkspaceStartsInItAndAFolderOrAnotherComputerClearsIt() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val service = Service().apply {

@@ -156,7 +156,7 @@ These are the checks on real Windows 10 and 11 machines (2026-11-03 to 2026-11-0
 
 ## Tray
 
-The tray icon is the Windows counterpart of the Mac menu bar App ([link.md](link.md), "Menu bar App"): it shows the link's state and does what the App's menu does (#299).
+The tray icon is the Windows counterpart of the Mac menu bar App ([link.md](../../operations/link.md), "Menu bar App"): it shows the link's state and does what the App's menu does (#299).
 It is part of persona-link (`internal/linktray`, `persona-link tray`), not a separate program, so it is always the same version as the connector it manages. Pure Go, no cgo: Win32 for the icon, the menu and the windows, WebView2 (`wailsapp/go-webview2`) for the panel and the pairing window.
 
 - **What runs**: `install` writes "Persona Link" under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `"%USERPROFILE%\.persona\bin\persona-link-service.exe" tray` (the GUI-subsystem copy, so no console window) and starts it right away.
@@ -173,7 +173,7 @@ It is part of persona-link (`internal/linktray`, `persona-link tray`), not a sep
   the pairing window (active and passive, as in the Mac App) is a normal window over Mica. Both follow the system's light or dark mode, accent color, transparency setting and the monitor's DPI (per-monitor v2).
   The backdrops need Windows 11 22H2 (build 22621); earlier builds get a solid background. Slow actions (install, restart, pair) run off the UI thread, and their result shows in the panel in the user's words.
 - **Rename this computer…**: in the panel (and the right-click menu) while connected to a hub that renames computers and once the computer is confirmed. It opens a name field in the panel; Save asks the running
-  persona-link to have the hub rename it, as `persona-link name` does ([link.md](link.md), "The computer's name"), and the panel says the hub's answer. The status line shows the name the hub gives the computer.
+  persona-link to have the hub rename it, as `persona-link name` does ([link.md](../../operations/link.md), "The computer's name"), and the panel says the hub's answer. The status line shows the name the hub gives the computer.
 - **Notifications**: once when the hub waits for your OK on this computer, and once when a link that was up has been down for a minute.
 - **Links**: `persona://` links, and the previous brand's ones that older hubs print, open the pairing window with the link filled in (`HKCU\Software\Classes\<scheme>`, running `tray --open "%1"`).
   A scheme that another program already handles is left alone (a desktop App's phone link must keep working), and uninstall removes only the handlers that are ours.

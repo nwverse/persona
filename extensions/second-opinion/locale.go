@@ -1,0 +1,53 @@
+package main
+
+import (
+	"encoding/json"
+	"strings"
+)
+
+func resource(name string) []byte {
+	data, err := resources.ReadFile(name)
+	if err != nil {
+		panic(err)
+	}
+	return data
+}
+
+var Locales = map[string][]byte{
+	"en": resource("l10n/en.json"), "zh-Hans": resource("l10n/zh-Hans.json"), "ja": resource("l10n/ja.json"),
+}
+
+var messages = func() map[string]map[string]string {
+	result := make(map[string]map[string]string)
+	for lang := range Locales {
+		var labels map[string]string
+		if err := json.Unmarshal(resource("locales/messages/"+lang+".json"), &labels); err != nil {
+			panic(err)
+		}
+		result[lang] = labels
+	}
+	return result
+}()
+
+func explicitLanguage(locale string) (string, bool) {
+	first, _, _ := strings.Cut(locale, ",")
+	first, _, _ = strings.Cut(first, ";")
+	base, _, _ := strings.Cut(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(first)), "_", "-"), "-")
+	switch base {
+	case "", "*":
+		return "", false
+	case "zh":
+		return "zh-Hans", true
+	case "ja":
+		return "ja", true
+	default:
+		return "en", true
+	}
+}
+
+func language(locale string) string {
+	if resolved, ok := explicitLanguage(locale); ok {
+		return resolved
+	}
+	return "zh-Hans"
+}

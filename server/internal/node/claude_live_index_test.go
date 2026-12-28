@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -48,7 +49,7 @@ func TestSessionListIdleClaudeSharesListPass(t *testing.T) {
 	usageTempRootsAre(t, home)
 	n := &Node{
 		home: home, dir: t.TempDir(), files: map[string]*transcript.File{}, paths: map[string]string{},
-		pathsAt: map[string]time.Time{}, agents: map[string]host.Agent{}, panes: map[string]string{},
+		pathsAt: map[string]time.Time{}, agents: map[string]host.Agent{},
 		metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}, panePIDs: map[string]panePID{},
 		modes: map[string]sessionModes{}, driving: map[string]bool{}, cdirs: newClaudeDirs(),
 		hooks: newHookTurns(), runtimes: newRuntimeRegistry(), state: &stateFile{Sessions: map[string]sessionState{}},
@@ -70,9 +71,7 @@ func TestSessionListIdleClaudeSharesListPass(t *testing.T) {
 	n.cdirs.mu.Unlock()
 	_ = n.sessionListIn(context.Background(), false, n.newPollListPass()) // warm offline cache
 	var probes atomic.Int64
-	orig := dirProbeEval
-	dirProbeEval = func(d string) (string, bool) { probes.Add(1); return orig(d) }
-	t.Cleanup(func() { dirProbeEval = orig })
+	n.dirProbes.SetEval(func(d string) (string, bool) { probes.Add(1); return localpath.ProbeDirectory(d) })
 	n.projectGlobs.Store(0)
 	_ = n.sessionListIn(context.Background(), false, n.newPollListPass())
 	if got := n.projectGlobs.Load(); got != 0 || probes.Load() > 16 {

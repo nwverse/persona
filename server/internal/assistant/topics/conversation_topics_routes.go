@@ -181,7 +181,7 @@ func (c *Component) conversationTopicSource(ctx context.Context, resolved Conver
 	if json.Unmarshal(raw, &item) != nil || item.ID != itemID {
 		return "", assistantwire.ConversationTopicSourceMissing
 	}
-	return deeplink.At(deeplink.ConversationOf(resolved.Logical.SessionID, resolved.Logical.MachineID, c.host.AssistantID()), itemID), assistantwire.ConversationTopicSourceAvailable
+	return deeplink.At(c.host.ConversationLink(resolved.Logical.SessionID, resolved.Logical.MachineID), itemID), assistantwire.ConversationTopicSourceAvailable
 }
 
 func (c *Component) conversationTopicsRead(ctx context.Context, resolved ConversationTopicResolved, snapshot *db.AssistantConversationTopicSnapshot) assistantwire.ConversationTopicsRead {
@@ -232,6 +232,32 @@ func (c *Component) conversationTopicsRead(ctx context.Context, resolved Convers
 	return out
 }
 
+func (c *Component) normalizeAndVerifyConversationTopic(ctx context.Context, resolved ConversationTopicResolved,
+	current *db.AssistantConversationTopicSnapshot, topic *db.AssistantConversationTopicRow) (string, error) {
+	var items []proto.Item
+	loaded := false
+	loadItems := func() []proto.Item {
+		if !loaded {
+			items = c.conversationTopicProofItems(ctx, resolved, topic.SourceItemID)
+			loaded = true
+		}
+		return items
+	}
+	if topic.TargetConversationID != "" {
+		if target, ok := c.resolveConversationTopicTarget(ctx, resolved, topic.TargetConversationID); ok {
+			topic.TargetConversationID = target.SessionID
+		} else if topic.SourceItemID != "" {
+			topic.TargetConversationID = c.normalizeConversationTopicTarget(ctx, resolved, topic.TargetConversationID, topic.SourceItemID, loadItems())
+		} else {
+			topic.TargetConversationID = strings.TrimSpace(topic.TargetConversationID)
+		}
+	}
+	if topic.Status != "handed_off" {
+		return "none", nil
+	}
+	return c.conversationTopicProofFromItems(ctx, resolved, current, *topic, loadItems()), nil
+}
+
 func conversationTopicUser(record conversationtopicsadapt.Record, proof string) (conversationtopicsadapt.Record, error) {
 	verified := proof == "todo" && record.TodoID != "" || proof == "delivered" && record.TargetConversationID != ""
 	if record.Status == "handed_off" && !verified {
@@ -258,6 +284,7 @@ func WriteError(w http.ResponseWriter, err error) {
 }
 
 func (c *Component) Routes() {
+	c.tensionBriefRoutes()
 	c.host.Handle("GET /api/v1/assistant/conversations/{id}/topics", func(w http.ResponseWriter, r *http.Request) {
 		ctx := c.host.WithRequestDeviceMemo(r.Context())
 		id := r.PathValue("id")
@@ -325,10 +352,7 @@ func (c *Component) Routes() {
 		topic := db.AssistantConversationTopicRow{LogicalConversationID: resolved.Key.LogicalConversationID,
 			ID: string(in.ID), Title: in.Title, Status: string(in.Status), Resolution: in.Resolution, TodoID: string(in.TodoID),
 			TargetConversationID: string(in.TargetConversationID), SourceItemID: string(in.SourceItemID), UserOverride: true, UpdatedAt: now}
-		if topic.TargetConversationID != "" {
-			topic.TargetConversationID = c.normalizeConversationTopicTarget(ctx, resolved, topic.TargetConversationID, topic.SourceItemID, nil)
-		}
-		proof, err := c.conversationTopicProof(ctx, resolved, nil, topic)
+		proof, err := c.normalizeAndVerifyConversationTopic(ctx, resolved, nil, &topic)
 		var normalized conversationtopicsadapt.Record
 		if err == nil {
 			normalized, err = conversationTopicUser(conversationTopicRecord(topic), proof)
@@ -413,10 +437,7 @@ func (c *Component) Routes() {
 			return
 		}
 		topic.UpdatedAt = now
-		if topic.TargetConversationID != "" {
-			topic.TargetConversationID = c.normalizeConversationTopicTarget(ctx, resolved, topic.TargetConversationID, topic.SourceItemID, nil)
-		}
-		proof, err := c.conversationTopicProof(ctx, resolved, current, topic)
+		proof, err := c.normalizeAndVerifyConversationTopic(ctx, resolved, current, &topic)
 		var normalized conversationtopicsadapt.Record
 		if err == nil {
 			normalized, err = conversationTopicUser(conversationTopicRecord(topic), proof)
@@ -434,6 +455,7 @@ func (c *Component) Routes() {
 		c.conversationTopicsClearBackoff(resolved.Key)
 		c.conversationTopicsChanged(resolved.Key, snapshot.Board.Version)
 		c.conversationTopicsDirty(resolved.Key)
+		c.forwardResolvedTopic(ctx, resolved, topic, in.Resolution, requestrole.OwnFullDevice(r))
 		apierr.WriteJSON(w, c.conversationTopicsRead(ctx, resolved, snapshot))
 	})
 }
@@ -445,6 +467,9 @@ type conversationTopicNotifications struct {
 
 // conversationTopicsChanged persists first and coalesces only the invalidation, like the other conversation views.
 func (c *Component) conversationTopicsChanged(key db.AssistantConversationTopicKey, version int64) {
+	if c.runCtx().Err() != nil {
+		return
+	}
 	b := &c.conversationTopicEvents
 	b.mu.Lock()
 	if b.pending == nil {
@@ -465,7 +490,11 @@ func (c *Component) conversationTopicsChanged(key db.AssistantConversationTopicK
 		latest := b.pending[id]
 		delete(b.pending, id)
 		b.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		runCtx := c.runCtx()
+		if runCtx.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(runCtx, 5*time.Second)
 		defer cancel()
 		c.host.ConversationEvent(ctx, id, assistantwire.ConversationTopicsEvent{
 			Conversation: latest.Conversation, Type: assistantwire.ConversationTopicsChanged, Version: latest.Version,
@@ -530,6 +559,22 @@ func conversationTopicsEmptyFailedBoard(snapshot *db.AssistantConversationTopicS
 		if topic.DeletedAt == nil {
 			return false
 		}
+	}
+	return true
+}
+
+// ValidProfileFilter rejects unsupported or unauthorized topic filters before any profile response.
+func ValidProfileFilter(w http.ResponseWriter, filter string, extension bool) bool {
+	if filter == "" {
+		return true
+	}
+	if extension {
+		apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_pick.err_role"))
+		return false
+	}
+	if filter != FilterNeedsAction {
+		WriteError(w, errors.New("invalid conversation topics filter"))
+		return false
 	}
 	return true
 }

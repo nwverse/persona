@@ -12,16 +12,13 @@ import (
 	"time"
 )
 
-func askUserDecisionClass(whyOwner, ownerAction string) proto.DecisionClass {
-	return cardpolicy.AskUserDecisionClass(whyOwner, ownerAction)
-}
 func questionOwnerSource(ix proto.Interaction) string {
 	return cardpolicy.QuestionOwnerSource(ix)
 }
 
 // internalCard admits only decisions within the supervisor's authority. A source
 func (s *Service) internalCard(ix proto.Interaction) bool {
-	if secretOrForm(ix) || ix.Private || ix.OutwardWrite || ix.DecisionClass.Valid() || ix.OwnerProposal || ix.ApprovalBatchID != "" {
+	if secretOrForm(ix) || ix.Private || ix.OutwardWrite || ix.DecisionClass.Valid() || ix.OwnerProposal || ix.ApprovalBatchID != "" || ix.Reversible != nil && !*ix.Reversible {
 		return false
 	}
 	src := s.inputCardSource(ix, false)
@@ -39,7 +36,7 @@ func (s *Service) internalCard(ix proto.Interaction) bool {
 		// Only the owned-Agent path opts in, after the track boundary was checked.
 		return ix.ToolName == "agent_send"
 	}
-	if ix.Kind == proto.IxScreen && (!supervisedScreen(ix) || userScreen(ix) != "") {
+	if ix.Kind == proto.IxScreen && (!supervisedScreen(ix) || s.userScreenFor(context.Background(), ix) != "") {
 		return false
 	}
 	if ix.Kind == proto.IxPermission && userApproval(ix) != "" {
@@ -359,10 +356,8 @@ func (s *Service) reconcileStaleBackgroundRungs(ctx context.Context, cfg Setting
 	// The outgrown retirement reservation (relayBook.replacing[id] > 0) is concrete evidence too.
 	r := &s.relays
 	r.mu.Lock()
-	for id, n := range r.replacing {
-		if n > 0 {
-			add(id)
-		}
+	for _, id := range r.replacingRefs().KeysLocked() {
+		add(id)
 	}
 	r.mu.Unlock()
 	for old := range stale {

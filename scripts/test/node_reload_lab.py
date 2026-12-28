@@ -114,7 +114,11 @@ def main():
     created, verdict, completed = False, "FAIL", 0
 
     def api(path):
-        req = urllib.request.Request(hub + path, headers={"Authorization": "Bearer " + token})
+        # The client declaration every app request carries (apple/Shared/RequestClientMetadata.swift): the Hub's
+        # current minimum is protocol 2, while this tool declares the current client generation 3.
+        req = urllib.request.Request(hub + path, headers={"Authorization": "Bearer " + token,
+                                                          "X-Persona-Client-Protocol": "3",
+                                                          "X-Persona-Min-Hub-Protocol": "1"})
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=25) as response:
             return json.load(response)
 

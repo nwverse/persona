@@ -3,7 +3,6 @@
 package node
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -41,16 +40,15 @@ func TestAgyCacheWarmRuntimeEnvironmentAndOptIn(t *testing.T) {
 	t.Setenv("no_proxy", "example.org")
 	policy := &assistantwire.CacheKeepalive{Enabled: true, IntervalMinutes: 55, MaxRequests: 24}
 	e := modelExecution{CacheKeepalive: policy, IsMain: true}
-	ctx := context.WithValue(t.Context(), runtimeCacheExecutionKey{}, e)
 	base := map[string]string{"EXAMPLE": "kept"}
-	actual, release, bind, restart := n.agyCacheWarmEnvironment(ctx, h, "", "agy", nil, base, false)
+	actual, release, bind, restart := n.agyCacheWarmEnvironment(h, "", "agy", nil, base, false, e)
 	release()
 	bind("")
 	if actual["CLOUD_CODE_URL"] != "" || restart {
 		t.Fatal("legacy Claude policy enabled agy")
 	}
 	policy.CloudCode.Enabled = true
-	actual, release, bind, restart = n.agyCacheWarmEnvironment(ctx, h, "", "agy", nil, base, false)
+	actual, release, bind, restart = n.agyCacheWarmEnvironment(h, "", "agy", nil, base, false, e)
 	defer release()
 	url := actual["CLOUD_CODE_URL"]
 	if !strings.HasPrefix(url, "http://127.0.0.1:") || len(strings.Split(url, "/")[3]) != 48 {
@@ -84,7 +82,7 @@ func TestAgyCacheWarmRuntimeEnvironmentAndOptIn(t *testing.T) {
 	if entry == nil {
 		t.Fatal("new runtime id was not bound")
 	}
-	again, release2, _, restart := n.agyCacheWarmEnvironment(ctx, h, "agy-example", "agy", nil, base, false)
+	again, release2, _, restart := n.agyCacheWarmEnvironment(h, "agy-example", "agy", nil, base, false, e)
 	release2()
 	if again["CLOUD_CODE_URL"] != url || restart {
 		t.Fatal("existing session did not reuse its proxy")
@@ -101,12 +99,12 @@ func TestAgyCacheWarmRuntimeEnvironmentAndOptIn(t *testing.T) {
 			t.Fatal("transport breaker count changed")
 		}
 	}
-	direct, _, retire, restart := n.agyCacheWarmEnvironment(ctx, h, "agy-example", "agy", nil, base, false)
+	direct, _, retire, restart := n.agyCacheWarmEnvironment(h, "agy-example", "agy", nil, base, false, e)
 	if !restart || direct["CLOUD_CODE_URL"] != "" {
 		t.Fatal("tripped proxy did not bypass on next send")
 	}
 	retire("agy-example")
-	_, _, _, restart = n.agyCacheWarmEnvironment(ctx, h, "agy-example", "agy", nil, base, false)
+	_, _, _, restart = n.agyCacheWarmEnvironment(h, "agy-example", "agy", nil, base, false, e)
 	if restart {
 		t.Fatal("restarted direct worker twice")
 	}
@@ -114,7 +112,7 @@ func TestAgyCacheWarmRuntimeEnvironmentAndOptIn(t *testing.T) {
 		if !excluded {
 			policy.CloudCode.Enabled = false
 		}
-		got, release3, _, _ := n.agyCacheWarmEnvironment(ctx, h, "agy-example", "agy", nil, base, excluded)
+		got, release3, _, _ := n.agyCacheWarmEnvironment(h, "agy-example", "agy", nil, base, excluded, e)
 		release3()
 		if got["CLOUD_CODE_URL"] != "" {
 			t.Fatal("disabled/excluded runtime received proxy")

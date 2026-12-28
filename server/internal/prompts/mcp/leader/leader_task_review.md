@@ -37,7 +37,7 @@ Review your direct task_plan workers. accepted requires one met check with evide
     "covered_by_todo_id": {"type":"string","description":"Optional: another open task already actively carrying the remaining work. Works with accepted or parked; records the worker as covered by it, sends no postponement card, and wakes you for a look-back when the covering task closes or is cancelled."},{{end}}
     "verdict": {
       "type": "string",
-      "enum": ["accepted", "rework", "needs_user", "cancelled", "findings"]
+      "enum": ["accepted", "rework", "needs_user", "cancelled", "findings", "stage"]
     },
     "findings_review": {
       "type": "object",
@@ -57,12 +57,13 @@ Review your direct task_plan workers. accepted requires one met check with evide
               "needs_user_todo_id":{"type":"string","description":"Child to-do whose needs_user card reason is the exact next action."},
               "wait_target":{"type":"string","description":"May match one park evidence target."},
               "done_evidence":{"type":"string","description":"Resolution evidence; the exact next action must be in done_when or a completed bound follow-up. Becomes the supervisor check."},
-              "owner_drop_decision_id":{"type":"string","description":"Owner's manual 'Drop investigation finding <id>?' or 'Drop investigation findings <id>, <id>?' decision with reason."}
+              "owner_drop_decision_id":{"type":"string","description":"Verified owner decision covering this ID via drops_findings or a legacy Drop card."}
             }
           }
         }
       }
     },
+    "stage": {"type": "object"},
     "rework_kind": {
       "type": "string",
       "enum": ["external_input", "substantive_new", "repeated_error", "low_roi_edge"],
@@ -75,6 +76,17 @@ Review your direct task_plan workers. accepted requires one met check with evide
     "note": {
       "type": "string",
       "description": "rework: what is missing, written to the worker; accepted and cancelled: one line of why"
+    },
+    "auto_review_waiver": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason"],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "description": "accepted: why override a blocking/failed auto-review"
+        }
+      }
     },
     "checks": {
       "type": "array",
@@ -94,6 +106,13 @@ Review your direct task_plan workers. accepted requires one met check with evide
     "reason": {
       "type": "string",
       "description": "needs_user: one sentence on what is to be decided"
+    },
+    "headline": {"type":"string"},
+    "options": {
+      "type":"array", "minItems":2, "maxItems":4,
+      "description":"Propose options to the supervisor. Only the owner's card press can drop the listed current findings.",
+      "items":{"type":"object","required":["label","leads_to"],"additionalProperties":false,
+        "properties":{"label":{"type":"string"},"leads_to":{"type":"string"},"drops_findings":{"type":"array","items":{"type":"string"},"maxItems":30,"uniqueItems":true}}}
     },
     "recommend": {
       "type": "string",

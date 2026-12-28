@@ -29,6 +29,7 @@ import persona.core.navigation.SpaceRoute
 import persona.core.navigation.HomeTerminalRoute
 import persona.core.navigation.TerminalPanesRoute
 import persona.core.navigation.TerminalRoute
+import persona.core.navigation.TaskReportRoute
 import persona.core.navigation.TodoDetailRoute
 import persona.core.navigation.TodosRoute
 import persona.feature.chat.*
@@ -95,17 +96,24 @@ internal fun ShellLinkHost(
     }
     val hubLinks: (String) -> Boolean = remember(session, navigator, onOpenInboxHistory) {
         { link: String ->
-            val groups = session.groups.groups.value
-            val selected = groups.selectedGroup()
-            val route = resolveHubRoute(link, session.hubAddresses(), selected?.namespace,
-                session.sessions.sessions.value.map { it.key }, session.assistant.assistant.value, groups)
-            when {
-                route == null -> false
-                route.hubGroupId != null && route.hubGroupId != selected?.id -> {
-                    persona.android.MainActivity.pendingHubLink.value = link
-                    true
+            val templateParam = persona.core.designsystem.NativeTemplateLink.parameter(link)
+            if (templateParam != null) {
+                persona.core.designsystem.NativeTemplateRequests.offer(templateParam)
+                navigator.navigate(persona.core.navigation.SettingsPageRoute(persona.core.navigation.SettingsPage.Templates))
+                true
+            } else {
+                val groups = session.groups.groups.value
+                val selected = groups.selectedGroup()
+                val route = resolveHubRoute(link, session.hubAddresses(), selected?.namespace,
+                    session.sessions.sessions.value.map { it.key }, session.assistant.assistant.value, groups)
+                when {
+                    route == null -> false
+                    route.hubGroupId != null && route.hubGroupId != selected?.id -> {
+                        persona.android.MainActivity.pendingHubLink.value = link
+                        true
+                    }
+                    else -> openResolvedHubPage(route, navigator, onOpenInboxHistory)
                 }
-                else -> openResolvedHubPage(route, navigator, onOpenInboxHistory)
             }
         }
     }
@@ -244,7 +252,7 @@ internal fun resolveHubPage(page: HubPage, namespace: String?, sessions: List<Se
                 }
             }
             val tab = when (key) {
-                AgentsRoute, TodosRoute, is TodoDetailRoute, is CompareRunsRoute, is SpaceRoute, TerminalPanesRoute, is HomeTerminalRoute, is TerminalRoute -> AppTab.Agents
+                AgentsRoute, TodosRoute, is TodoDetailRoute, is TaskReportRoute, is CompareRunsRoute, is SpaceRoute, TerminalPanesRoute, is HomeTerminalRoute, is TerminalRoute -> AppTab.Agents
                 else -> AppTab.Persona
             }
             route(tab, key)

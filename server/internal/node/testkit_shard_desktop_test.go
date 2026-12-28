@@ -1,9 +1,11 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
 	"os"
 	"path/filepath"
@@ -23,9 +25,7 @@ func desktopTimes(focused, turnEdge int64) string {
 // attended has the desktop app in front with someone at it (true) or not, for the test.
 func attended(t *testing.T, v *bool) {
 	t.Helper()
-	old := claudeAppAttended
-	claudeAppAttended = func() bool { return *v }
-	t.Cleanup(func() { claudeAppAttended = old })
+	t.Cleanup(desktop.OverrideAttendedForTest(func() bool { return *v }))
 }
 
 // appDoc is a Herdr app layout document: one space for folder with one tab holding t1, plus a key the node does not
@@ -44,10 +44,10 @@ func useDesktopDirs(t *testing.T) (first, third string) {
 	t.Helper()
 	base := t.TempDir()
 	first, third = filepath.Join(base, "Claude"), filepath.Join(base, "Claude-3p")
-	old, oldOpens := claudeDesktopDirs, claudeDesktopOpens
-	claudeDesktopDirs = func(string) []string { return []string{first, third} }
+	t.Cleanup(desktop.OverrideDirsForTest(func(string) []string { return []string{first, third} }))
+	oldOpens := claudeDesktopOpens
 	claudeDesktopOpens = true // the Mac's app, on any system the tests run on
-	t.Cleanup(func() { claudeDesktopDirs, claudeDesktopOpens = old, oldOpens })
+	t.Cleanup(func() { claudeDesktopOpens = oldOpens })
 	return first, third
 }
 
@@ -109,17 +109,6 @@ func (a *fakeDesktopApp) importedMode(id string) string {
 	return a.modes[id]
 }
 
-func (a *fakeDesktopApp) dirOf(id string) string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for _, s := range a.seeds {
-		if s.id == id {
-			return s.dir
-		}
-	}
-	return ""
-}
-
 func newFakeDesktopApp(t *testing.T, home string) *fakeDesktopApp {
 	t.Helper()
 	_, third := useDesktopDirs(t)
@@ -127,7 +116,8 @@ func newFakeDesktopApp(t *testing.T, home string) *fakeDesktopApp {
 		t.Fatal(err)
 	}
 	a := &fakeDesktopApp{t: t, home: home, index: third, inboxes: map[string]*fakeInbox{}, modes: map[string]string{}}
-	oldSeed, oldOpen := seedDesktopSession, openDesktopLink
+	oldSeed := seedDesktopSession
+	t.Cleanup(func() { seedDesktopSession = oldSeed })
 	seedDesktopSession = func(_ context.Context, claude, dir, id, title string) error {
 		a.mu.Lock()
 		a.seeds = append(a.seeds, fakeSeed{claude, dir, id, title})
@@ -137,22 +127,31 @@ func newFakeDesktopApp(t *testing.T, home string) *fakeDesktopApp {
 			fmt.Sprintf(`{"type":"user","uuid":"u1","timestamp":"2026-11-12T09:00:00Z","cwd":%q,"sessionId":%q,"message":{"role":"user","content":"<command-name>/rename</command-name>"}}`, dir, id))
 		return nil
 	}
-	openDesktopLink = func(_ context.Context, link string) error {
+	t.Cleanup(desktop.OverrideOpenLinkForTest(func(_ context.Context, link string) error {
 		a.mu.Lock()
 		a.links = append(a.links, link)
-		noImport := a.noImport
+		noImport, spare := a.noImport, a.spareOnImport
 		a.mu.Unlock()
 		switch {
 		case strings.HasPrefix(link, "claude://resume?session="):
 			id := strings.TrimPrefix(link, "claude://resume?session=")
-			mode := importedDesktopMode(t, findTranscript(t, home, id))
+			mode, inbox, dir := importedDesktopMode(t, findTranscript(t, home, id)), (*fakeInbox)(nil), ""
+			if spare { // spareOnImport: the app starts the session's claude as it imports it, a spare until a turn (#37657)
+				inbox = newFakeInbox(t, findTranscript(t, home, id))
+				writeOutsideClaude(t, home, id, "claude-desktop-3p", "idle", inbox, map[string]any{"spare": true})
+			}
 			a.mu.Lock()
-			a.modes[id] = mode
+			a.modes[id], a.inboxes[id] = mode, cmp.Or(inbox, a.inboxes[id])
+			for _, s := range a.seeds {
+				if s.id == id {
+					dir = s.dir
+				}
+			}
 			a.mu.Unlock()
 			if !noImport {
-				writeDesktopEntry(t, a.index, id, id, false, nil, fmt.Sprintf(`,"cwd":%q`, a.dirOf(id)))
+				writeDesktopEntry(t, a.index, id, id, false, nil, fmt.Sprintf(`,"cwd":%q`, dir))
 			}
-		case strings.HasPrefix(link, "claude://claude.ai/epitaxy/local_"):
+		case strings.HasPrefix(link, "claude://claude.ai/epitaxy/local_") && !spare: // a spare already runs its claude
 			id := strings.TrimPrefix(link, "claude://claude.ai/epitaxy/local_")
 			inbox := newFakeInbox(t, findTranscript(t, home, id))
 			a.mu.Lock()
@@ -164,8 +163,7 @@ func newFakeDesktopApp(t *testing.T, home string) *fakeDesktopApp {
 			}()
 		}
 		return nil
-	}
-	t.Cleanup(func() { seedDesktopSession, openDesktopLink = oldSeed, oldOpen })
+	}))
 	return a
 }
 
@@ -177,12 +175,13 @@ type fakeDesktopApp struct {
 	home  string
 	index string // the app data directory its entries go in
 
-	mu       sync.Mutex
-	seeds    []fakeSeed
-	links    []string
-	modes    map[string]string // the mode each session was imported in, read as the app reads it
-	inboxes  map[string]*fakeInbox
-	noImport bool
+	mu            sync.Mutex
+	seeds         []fakeSeed
+	links         []string
+	modes         map[string]string // the mode each session was imported in, read as the app reads it
+	inboxes       map[string]*fakeInbox
+	noImport      bool
+	spareOnImport bool
 }
 
 // footerScreens are the empty-box fixture with its footer showing each permission mode.

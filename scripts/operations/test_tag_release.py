@@ -503,11 +503,13 @@ class TagReleaseTests(unittest.TestCase):
         data = dict(version="0.7.0-beta.2", channel="beta", commit=self.commit)
         args = (self.root / "plan.json", "example/project", "v0.7.0-beta.2", self.commit, 202611110749, self.repo)
         with patch.object(tag_release.release_pr, "tag_commit", return_value=self.commit), \
+                patch.object(tag_release.release_pr, "check_ledger_baseline") as ledger, \
                 patch.object(tag_release.release_pr, "snapshot", return_value=b"policy") as snapshot:
             descriptor.write_text(json.dumps(data))
             plan = tag_release.release_pr.standalone_plan(*args)
             self.assertEqual(plan["bridge"], "none")
             snapshot.assert_called_once_with("example/project", self.commit, "gh")
+            ledger.assert_called_once_with("example/project", self.commit, "gh")
             for role in (None, "", "auto", "self"):
                 descriptor.write_text(json.dumps(dict(data, bridge=role)))
                 with self.subTest(role=role), self.assertRaisesRegex(ValueError, "bridge role"):
@@ -1036,6 +1038,7 @@ class TagReleaseTests(unittest.TestCase):
         with patch.object(tag_release, "prepare_worktree"), \
                 patch.object(tag_release.release_pr, "tag_commit", return_value=self.commit), \
                 patch.object(tag_release.release_pr, "snapshot", return_value=b"policy"), \
+                patch.object(tag_release.release_pr, "check_ledger_baseline"), \
                 patch.object(tag_release.subprocess, "run", side_effect=change_plan), \
                 self.assertRaisesRegex(ValueError, "plan differs"):
             tag_release.invoke_agent(config, "v0.2.1-beta.1", self.commit)

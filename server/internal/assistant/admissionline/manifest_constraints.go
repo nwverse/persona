@@ -152,6 +152,10 @@ func NormalizePlacementConstraints(
 	if err != nil {
 		return nil, err
 	}
+	resourceLock, err := NormalizeResourceLock(c.ResourceLock, maxTagRunes)
+	if err != nil {
+		return nil, err
+	}
 	return &assistantwire.PlacementConstraints{
 		OS:                       osName,
 		RequireHub:               c.RequireHub,
@@ -162,15 +166,31 @@ func NormalizePlacementConstraints(
 		RequiredRepoOrigin:       reqRepo,
 		RequiredEgressClass:      reqEgress,
 		RequiredSkillFingerprint: reqSkill,
+		ResourceLock:             resourceLock,
 	}, nil
 }
 
-// CheckPlacementHardConstraints verifies the pure kernel-enforced placement constraints (space pinning, hub exclusion,
+// NormalizeResourceLock validates and normalizes an optional host-scoped exclusive lock identifier (e.g. "docker-pg16").
+func NormalizeResourceLock(raw string, maxRunes int) (string, error) {
+	if maxRunes <= 0 {
+		maxRunes = MaxCapabilityTagRunes
+	}
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return "", nil
+	}
+	if utf8.RuneCountInString(v) > maxRunes || !validManifestSlug(v) {
+		return "", fmt.Errorf("placement_constraints.resource_lock %q is invalid", raw)
+	}
+	return v, nil
+}
+
+// CheckPlacementHardConstraints verifies the pure kernel-enforced placement constraints (space pinning, hub requirement,
 // candidate list, dedicated capability isolation, and OS/platform tags) for one candidate computer.
 func CheckPlacementHardConstraints(
 	spaceFixed bool,
 	taskMachine, machineID, machineName, osName, arch string,
-	isHub, allowHubFallback bool,
+	isHub bool,
 	cfg assistantwire.AdmissionSettings,
 	canonical func(string) string,
 	c *assistantwire.PlacementConstraints,
@@ -182,9 +202,6 @@ func CheckPlacementHardConstraints(
 		return "space_host_fixed", nil, errors.New("a Space workspace cannot move to another computer")
 	}
 	requireHub := c != nil && c.RequireHub
-	if !requireHub && isHub && !allowHubFallback {
-		return "hub_excluded", nil, errors.New("automatic placement excludes the hub computer unless require_hub is true")
-	}
 	if requireHub && !isHub {
 		return "hub_required", nil, errors.New("placement_constraints.require_hub requires the hub computer")
 	}

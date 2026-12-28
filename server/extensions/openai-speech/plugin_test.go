@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -70,7 +71,10 @@ func TestResolveTTSURL(t *testing.T) {
 }
 
 func TestFormDefaultsAndClamping(t *testing.T) {
-	f := parseForm(nil)
+	f, err := decodeForm(nil)
+	if err != nil {
+		t.Fatalf("empty config should decode: %v", err)
+	}
 	if f.sttModel() != "whisper-1" || f.ttsModel() != "tts-1" || f.ttsVoice() != "alloy" {
 		t.Fatalf("unexpected defaults: %+v", f)
 	}
@@ -81,7 +85,7 @@ func TestFormDefaultsAndClamping(t *testing.T) {
 		t.Fatalf("unexpected vad defaults: %v %v", f.vadSilence(), f.liveWindow())
 	}
 
-	custom := parseForm(json.RawMessage(`{
+	custom, err := decodeForm(json.RawMessage(`{
 		"stt_model": "Systran/faster-whisper-large-v3",
 		"tts_model": "kokoro",
 		"tts_voice": "af_heart",
@@ -89,6 +93,9 @@ func TestFormDefaultsAndClamping(t *testing.T) {
 		"read_answers": false,
 		"advanced": {"language": "zh", "vad_silence_ms": 500, "live_window_s": 10}
 	}`))
+	if err != nil {
+		t.Fatalf("valid custom config rejected: %v", err)
+	}
 	if custom.sttModel() != "Systran/faster-whisper-large-v3" || custom.ttsModel() != "kokoro" || custom.ttsVoice() != "af_heart" {
 		t.Fatalf("unexpected custom values: %+v", custom)
 	}
@@ -99,10 +106,62 @@ func TestFormDefaultsAndClamping(t *testing.T) {
 		t.Fatalf("unexpected custom vad: %v %v", custom.vadSilence(), custom.liveWindow())
 	}
 
-	outOfRange := parseForm(json.RawMessage(`{"tts_sample_rate": 100, "advanced": {"vad_silence_ms": 50, "live_window_s": 500}}`))
+	outOfRange, err := decodeForm(json.RawMessage(`{"tts_sample_rate": 100, "advanced": {"vad_silence_ms": 50, "live_window_s": 500}}`))
+	if err != nil {
+		t.Fatalf("out-of-range numbers should decode and clamp: %v", err)
+	}
 	if outOfRange.ttsSampleRate() != 24000 || outOfRange.vadSilence() != 700*time.Millisecond || outOfRange.liveWindow() != 15*time.Second {
 		t.Fatalf("out-of-range values did not fall back to defaults: rate=%d vad=%v win=%v",
 			outOfRange.ttsSampleRate(), outOfRange.vadSilence(), outOfRange.liveWindow())
+	}
+}
+
+func TestSettingsVoiceAcceptsManifestVoiceIDs(t *testing.T) {
+	// The manifest only bounds the model/voice strings by maxLength 128 and
+	// the hub schema adds no pattern, so saved values must not be narrowed to
+	// the request-override charset. Otherwise an existing schema-valid config
+	// is rejected on initialization and its runtime settings are cleared.
+	cases := []struct {
+		key   string
+		value string
+		want  func(settingsForm) string
+	}{
+		{"tts_voice", "alloy", func(f settingsForm) string { return f.ttsVoice() }},
+		{"tts_voice", "local/voice@1", func(f settingsForm) string { return f.ttsVoice() }},
+		{"tts_voice", "custom:id.v2_x-1", func(f settingsForm) string { return f.ttsVoice() }},
+		{"tts_voice", "  alloy ", func(f settingsForm) string { return f.ttsVoice() }},
+		{"tts_model", "local tts model", func(f settingsForm) string { return f.ttsModel() }},
+		{"stt_model", "local whisper model", func(f settingsForm) string { return f.sttModel() }},
+	}
+	for _, tc := range cases {
+		raw, err := json.Marshal(map[string]string{tc.key: tc.value})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := decodeForm(raw)
+		if err != nil {
+			t.Fatalf("decodeForm(%s=%q) rejected a manifest-valid value: %v", tc.key, tc.value, err)
+		}
+		if got := tc.want(f); got != strings.TrimSpace(tc.value) {
+			t.Fatalf("%s = %q, want %q", tc.key, got, strings.TrimSpace(tc.value))
+		}
+	}
+
+	bad := []string{
+		strings.Repeat("a", maxVoiceRunes+1),
+		"voice\x00id",
+		"voice\u202Eid",
+		"voice\nid",
+		"voice\rid",
+		"voice\tid",
+	}
+	for _, key := range []string{"tts_voice", "tts_model", "stt_model"} {
+		for _, value := range bad {
+			raw, _ := json.Marshal(map[string]string{key: value})
+			if _, err := decodeForm(raw); err == nil {
+				t.Fatalf("decodeForm(%s=%q) accepted an out-of-contract value", key, value)
+			}
+		}
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 type pairStore struct {
@@ -389,7 +390,7 @@ func TestPairTokenLifecycle(t *testing.T) {
 	if pt.DeviceID != device["id"] || pt.UsedAt == nil {
 		t.Fatal("redemption not recorded")
 	}
-	past := time.Now().Add(-pairGrace - time.Second)
+	past := time.Now().Add(-httpauth.PairGrace - time.Second)
 	pt.UsedAt = &past
 	s.pairs[pt.Hash] = pt
 	s.mu.Unlock()
@@ -409,7 +410,7 @@ func TestPairTokenRevocationEndsGrace(t *testing.T) {
 		t.Fatalf("exchange %d %v", code, device)
 	}
 	pt, err := s.PairTokenByHash(context.Background(), hashToken(p.Token))
-	if err != nil || pt == nil || pt.UsedAt == nil || !time.Now().Before(pt.UsedAt.Add(pairGrace)) {
+	if err != nil || pt == nil || pt.UsedAt == nil || !time.Now().Before(pt.UsedAt.Add(httpauth.PairGrace)) {
 		t.Fatalf("expected redeemed token within grace: %+v %v", pt, err)
 	}
 	requireCode(t, securityRequest(mux, "GET", "/api/v1/machines", p.Token, "", "127.0.0.1:1", false), 200, "")
@@ -573,19 +574,6 @@ func TestPairContextExpires(t *testing.T) {
 	}
 }
 
-func TestPairGraceDoesNotExtendExpiry(t *testing.T) {
-	now := time.Now()
-	used := now.Add(-pairGrace)
-	p := &db.PairToken{ExpiresAt: now.Add(time.Hour), UsedAt: &used}
-	if !pairExpires(p).Equal(now) {
-		t.Fatal("redemption grace ignored")
-	}
-	p.ExpiresAt = now.Add(-time.Second)
-	if !pairExpires(p).Equal(p.ExpiresAt) {
-		t.Fatal("grace extended original expiry")
-	}
-}
-
 // redeemCountingStore counts the redemption transactions the hub starts.
 type redeemCountingStore struct {
 	*pairStore
@@ -708,19 +696,19 @@ func TestPairTokenDatabaseFlow(t *testing.T) {
 	requireCode(t, securityRequest(mux, "GET", "/api/v1/machines", p.Token, "", "127.0.0.1:1", false), 401, "")
 }
 
-func setTestMeshView(h *Hub, hubs map[string]*viewHub) {
+func setTestMeshView(h *Hub, hubs map[string]*topologyViewHub) {
 	self := h.hubID()
-	h.mesh.mu.Lock()
-	h.mesh.running = true
-	h.mesh.group = meshGroup{Center: self, Term: 1}
-	h.mesh.mu.Unlock()
-	if hubs == nil {
-		hubs = map[string]*viewHub{}
+	h.peerComponent().SetRunningGroup(true, meshGroup{Center: self, Term: 1})
+	fhubs := make(map[string]*topologyViewHub, len(hubs)+1)
+	for id, vh := range hubs {
+		if vh != nil {
+			fhubs[id] = vh
+		}
 	}
-	if hubs[self] == nil {
-		hubs[self] = &viewHub{rec: &hubRecord{HubID: self, Center: self}, reachable: true}
+	if fhubs[self] == nil {
+		fhubs[self] = &topologyViewHub{Rec: &hubRecord{HubID: self, Center: self}, Reachable: true}
 	}
-	h.mesh.view.Store(&meshView{self: self, hubs: hubs})
+	h.mesh.view.Store(newTopologyView(self, fhubs))
 }
 
 func TestNewPairCodeViaSelectionAndCaps(t *testing.T) {
@@ -787,8 +775,8 @@ func TestNewPairCodeViaSelectionAndCaps(t *testing.T) {
 			{URL: "https://center.example.com:443", Kind: "name", Scheme: "https"},
 			{URL: "https://203.0.113.10:19443", Kind: "ipv4", Scheme: "https"},
 		}
-		setTestMeshView(h, map[string]*viewHub{
-			"member-1": {reachable: true, rec: &hubRecord{
+		setTestMeshView(h, map[string]*topologyViewHub{
+			"member-1": {Reachable: true, Rec: &hubRecord{
 				HubID: "member-1", Center: centerID, TLSPort: 18662, FP: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 				Endpoints: []string{
 					"http://member1.example.com:18660",
@@ -840,34 +828,34 @@ func TestNewPairCodeViaSelectionAndCaps(t *testing.T) {
 		h := newPublicTestHub(t)
 		h.store = newPairStore()
 		h.public.id = centerID
-		setTestMeshView(h, map[string]*viewHub{
+		setTestMeshView(h, map[string]*topologyViewHub{
 			"member-offline": {
-				reachable: false,
-				rec: &hubRecord{
+				Reachable: false,
+				Rec: &hubRecord{
 					HubID:     "member-offline",
 					Center:    centerID,
 					Endpoints: []string{"https://offline.example.com:18662"},
 				},
 			},
 			"member-other-center": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &hubRecord{
 					HubID:     "member-other-center",
 					Center:    otherID,
 					Endpoints: []string{"https://other.example.com:18662"},
 				},
 			},
 			"member-no-tls": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &hubRecord{
 					HubID:          "member-no-tls",
 					Center:         centerID,
 					PlainEndpoints: []string{"http://plain.example.com:18660"},
 				},
 			},
 			"member-non-public": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &hubRecord{
 					HubID:  "member-non-public",
 					Center: centerID,
 					Endpoints: []string{
@@ -920,10 +908,10 @@ func TestNewPairCodeViaSelectionAndCaps(t *testing.T) {
 		h := newPublicTestHub(t)
 		h.store = newPairStore()
 		h.public.id = centerID
-		setTestMeshView(h, map[string]*viewHub{
+		setTestMeshView(h, map[string]*topologyViewHub{
 			"member-c": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &hubRecord{
 					HubID:  "member-c",
 					Center: centerID,
 					Endpoints: []string{
@@ -933,8 +921,8 @@ func TestNewPairCodeViaSelectionAndCaps(t *testing.T) {
 				},
 			},
 			"member-a": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &hubRecord{
 					HubID:  "member-a",
 					Center: centerID,
 					Endpoints: []string{
@@ -945,8 +933,8 @@ func TestNewPairCodeViaSelectionAndCaps(t *testing.T) {
 				},
 			},
 			"member-b": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &hubRecord{
 					HubID:  "member-b",
 					Center: centerID,
 					Endpoints: []string{
@@ -973,26 +961,26 @@ func TestNewPairCodeViaSelectionAndCaps(t *testing.T) {
 		}
 
 		// When earlier members contribute fewer than 2 each, later members fill up to 4.
-		setTestMeshView(h, map[string]*viewHub{
+		setTestMeshView(h, map[string]*topologyViewHub{
 			"member-a": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &hubRecord{
 					HubID:     "member-a",
 					Center:    centerID,
 					Endpoints: []string{"https://a.example.com:443"},
 				},
 			},
 			"member-b": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &hubRecord{
 					HubID:     "member-b",
 					Center:    centerID,
 					Endpoints: []string{"https://b1.example.com:443", "https://b2.example.com:443"},
 				},
 			},
 			"member-c": {
-				reachable: true,
-				rec: &hubRecord{
+				Reachable: true,
+				Rec: &hubRecord{
 					HubID:     "member-c",
 					Center:    centerID,
 					Endpoints: []string{"https://c1.example.com:443", "https://c2.example.com:443"},

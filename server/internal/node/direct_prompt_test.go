@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -38,7 +39,7 @@ func TestDirectPromptPrepareTracksTheProfile(t *testing.T) {
 	delete(params, "prompt_profile")
 	prepare(params)
 	main := modelExecution{IsMain: true, SupervisionRole: assistantwire.SupervisionRoleMain, SupervisionInstructions: "the complete policy", StyleInstructions: testToneCard}
-	if n.preparedPrompt(cwd).direct || n.localSystemLayer(cwd, main) != joinInstructionRemainderAndPolicy(prompts.RenderGuidedSupervisionPointer(), testToneCard) {
+	if n.preparedPrompt(cwd).direct || n.localSystemLayer(cwd, main) != nodeassistant.JoinInstructionRemainderAndPolicy(prompts.RenderGuidedSupervisionPointer(), testToneCard) {
 		t.Fatal("guided prepare must shorten the main policy without enabling direct tools")
 	}
 	inbox, side, leader := main, main, main
@@ -56,10 +57,10 @@ func TestDirectPromptPrepareTracksTheProfile(t *testing.T) {
 	if n.localSystemLayer(cwd, main) != main.systemLayer() {
 		t.Fatal("a changed guide replaced the manager policy")
 	}
-	delete(params, "supervision_reference")
+	params["prompt_profile"] = "standard"
 	cwd = prepare(params)
-	if _, err := os.Stat(ref); !os.IsNotExist(err) || n.preparedPrompt(cwd).direct || n.localSystemLayer(cwd, main) != main.systemLayer() {
-		t.Fatalf("standard prepare kept the direct profile: %v %v", err, n.preparedPrompt(cwd).direct)
+	if got, err := os.ReadFile(ref); err != nil || string(got) != "the complete policy" || n.preparedPrompt(cwd).direct || n.localSystemLayer(cwd, main) != main.systemLayer() {
+		t.Fatalf("standard prepare failed: %q %v %v", got, err, n.preparedPrompt(cwd).direct)
 	}
 }
 

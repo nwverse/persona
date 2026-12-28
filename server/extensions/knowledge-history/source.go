@@ -47,7 +47,7 @@ func (d *historyDriver) sourceState(src history.KBHistorySource, info *history.A
 	if why != "deferred" {
 		return sourceState{State: why}
 	}
-	return d.deferredState(src.Name, p, e, sel, info)
+	return d.deferredStateFor(src, p, e, sel, info)
 }
 
 // deferredState records whether a person requested another try or the
@@ -55,6 +55,11 @@ func (d *historyDriver) sourceState(src history.KBHistorySource, info *history.A
 // last reported mode and each chat's own DeferredFill: a process that stopped after changing the source status but
 // before requeuing every chat must not strand the ones still carrying the old mode.
 func (d *historyDriver) deferredState(source string, p Plan, e Assets, sel Rules, info *history.ArchiveSource) sourceState {
+	return d.deferredStateFor(history.KBHistorySource{Name: source}, p, e, sel, info)
+}
+
+func (d *historyDriver) deferredStateFor(src history.KBHistorySource, p Plan, e Assets, sel Rules, info *history.ArchiveSource) sourceState {
+	source := src.Name
 	st := readStatus(d.data)[source]
 	state := sourceState{State: "deferred", Requeue: st.RequeueDeferred}
 	if state.Requeue || info.HistoryFill == "" {
@@ -64,7 +69,11 @@ func (d *historyDriver) deferredState(source string, p Plan, e Assets, sel Rules
 		state.ModeChanged = true
 		return state
 	}
+	deferChats := normalizeChatList(src.DeferChats)
 	for _, r := range planReading(p, sel) {
+		if matchesChatList(deferChats, r.chat.ID) {
+			continue
+		}
 		id := archiveID(r.chat.FiledAs, r.chat.ID)
 		hs, ok, err := e.HistoryState(id)
 		if err == nil && ok && hs.State == history.HistoryDeferred && Covers(hs.Plan, r.need) &&
@@ -240,6 +249,14 @@ func (d *historyDriver) runOnce(ctx context.Context) error {
 	for _, i := range order {
 		src := approved[i]
 		info := infos[src.Name]
+		if !info.History {
+			d.setStatus(src.Name, func(st *sourceStatus) {
+				if st.State != "error" {
+					st.State = "unavailable"
+				}
+			})
+			continue
+		}
 		// Recheck consent and completion after backup and any preceding source.
 		if !d.sourceState(src, &info, e, e.Selection()).due() {
 			continue
@@ -336,11 +353,20 @@ type historyWork struct {
 func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySource, info history.ArchiveSource) (retErr error) {
 	d.source, d.info, d.halted, d.pausedSince, d.lastOK = src.Name, info, nil, time.Time{}, false
 	d.sourceCfg = src
-	d.pageOverride = src.PageLimit            // The first window can be planned before the first gate.
+	d.pageOverride = src.PageLimit // The first window can be planned before the first gate.
+	d.cursorBatchLimit = cursorBatchLimit(src)
 	d.runLast = normalizeRunLast(src.RunLast) // so is the first pick, and nothing carries over from another source
+	d.deferChats = normalizeChatList(src.DeferChats)
 	name := src.Name
 	d.running.Store(&name)
 	status := d.status(src.Name)
+	d.backoffResetVersion = status.BackoffResetVersion
+	d.backoffResetID = status.BackoffResetID
+	d.cursorBatchAnchor = status.CursorBatchAnchor
+	hadPersistedAnchor := status.CursorBatchAnchor != ""
+	if d.pressure == nil {
+		d.pressure = newPressureController(defaultPressurePolicy())
+	}
 	// A changed read mode releases every conversation deferred under the old one. Later requests are drained by the same writer.
 	fillChanged := info.HistoryFill != "" && status.HistoryFill != "" && status.HistoryFill != info.HistoryFill
 	requeueAll := status.RequeueDeferred || fillChanged
@@ -486,6 +512,66 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 		}
 	}
 	d.rng.Shuffle(len(work), func(i, j int) { work[i], work[j] = work[j], work[i] })
+	refOf := func(w historyWork) string {
+		return historyHash(d.key, w.chat.FiledAs, w.chat.ID)
+	}
+	batch := newCursorBatch(d.cursorBatchLimit, d.cursorBatchAnchor)
+	completeBatch := func() error {
+		anchor, persist := batch.complete(hadPersistedAnchor)
+		d.cursorBatchAnchor = anchor
+		if persist {
+			hadPersistedAnchor = true
+			d.setStatus(src.Name, func(st *sourceStatus) { st.CursorBatchAnchor = anchor })
+		}
+		if level, _ := d.samplePressure(ctx); level == pressureL1 {
+			if gap := d.pressureBatchGap(level); gap > 0 {
+				if err := d.wait(ctx, nil, gap, "", historyReason{}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	pickBatchWork := func(now time.Time, start int) (int, time.Duration, error) {
+		if len(work) == 0 {
+			return 0, 0, nil
+		}
+		for range 2 {
+			last := d.lastFilter()
+			batch.setLimit(d.cursorBatchLimit)
+			if batch.active() && last != nil && (batch.runLastBatch || batch.hasRunLastMember(work, refOf, last)) && otherReady(work, now, last) {
+				// Never serve a run_last chat while any regular chat is ready (including after
+				// retry expiry, newly released chats, or dynamic run_last config updates).
+				batch.reset()
+			}
+			if !batch.active() {
+				batch.selectBatch(work, refOf, now, last)
+			}
+			indices := batch.indices(work, refOf)
+			if len(indices) == 0 {
+				if err := completeBatch(); err != nil {
+					return 0, 0, err
+				}
+				batch.setLimit(d.cursorBatchLimit)
+				batch.selectBatch(work, refOf, now, last)
+				indices = batch.indices(work, refOf)
+			}
+			next, delay := nextHistoryWorkSubset(work, indices, start, now, last, d.rank, d.lastTurn)
+			if delay > 0 && batch.hasReadyOutside(work, refOf, now) {
+				if err := completeBatch(); err != nil {
+					return 0, 0, err
+				}
+				continue
+			}
+			if delay > 0 {
+				// Nothing is ready anywhere in work: wait for the true earliest retry deadline across work.
+				next, delay = nextHistoryWork(work, start, now, d.lastFilter(), d.rank, d.lastTurn)
+			}
+			return next, delay, nil
+		}
+		next, delay := nextHistoryWork(work, start, now, d.lastFilter(), d.rank, d.lastTurn)
+		return next, delay, nil
+	}
 	anchorTurn := false
 	finishSearch := func() ([]historyWork, error) {
 		if _, err := d.addUnlisted(ctx, search.cache); err != nil {
@@ -501,7 +587,7 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 		if err != nil {
 			return nil, err
 		}
-		d.rng.Shuffle(len(reloaded), func(i, j int) { reloaded[i], reloaded[j] = reloaded[j], reloaded[i] })
+		batch.reset()
 		return reloaded, nil
 	}
 	i := 0
@@ -562,7 +648,7 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 			return false, halt(false, "plan_gone")
 		}
 		sel := e.Selection()
-		released, err := releaseDeferredChats(ctx, e, name, p, sel, d.now().UTC())
+		released, err := releaseDeferredChats(ctx, e, name, p, sel, d.now().UTC(), d.deferChats)
 		if err != nil {
 			return false, failed(ctx, "state_save_failed", err)
 		}
@@ -608,6 +694,11 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 		if len(work) == 0 && search == nil {
 			break
 		}
+		if yielded, stillHigh, err := d.yieldUnderPressure(ctx); err != nil {
+			return err
+		} else if yielded && stillHigh {
+			continue
+		}
 
 		// Dual-track scheduling: when local work (fast local anchor seeding or local archive.history) and remote
 		// anchor search run side by side, each track runs on its own pacer so remote rests/quiet periods never
@@ -619,10 +710,19 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 			var next int
 			var delay time.Duration
 			if !needLocalSeed {
-				next, delay = nextHistoryWork(work, i, now, d.lastFilter(), d.rank, d.lastTurn)
+				var err error
+				next, delay, err = pickBatchWork(now, i)
+				if err != nil {
+					return err
+				}
 			}
 			remoteAt, remoteHold := d.preparePacer(d.remotePacer, now)
 			localAt, localHold := d.preparePacer(d.localPacer, now)
+			if remoteHold != "" && d.remotePacer != nil && !d.remotePacer.notBefore.After(now) {
+				// The second preparePacer call may have persisted status and consumed a concurrent
+				// backoff reset that cleared remotePacer's resting deadline; recompute before waiting.
+				continue
+			}
 			workAt, workHold, workWaitPacer := localAt, localHold, d.localPacer
 			if !needLocalSeed && delay > 0 {
 				retryAt := now.Add(delay)
@@ -655,9 +755,16 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 			default:
 				i = next
 				w := &work[i]
+				ref := refOf(*w)
 				c, need, ok := d.chatNeed(ctx, w.chat.ID)
 				if !ok || !need.Read {
+					batch.markServed(ref)
 					work = append(work[:i], work[i+1:]...)
+					if len(batch.indices(work, refOf)) == 0 && len(work) > 0 {
+						if err := completeBatch(); err != nil {
+							return err
+						}
+					}
 					continue
 				}
 				if !need.Whole {
@@ -673,7 +780,13 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 						return halt(true, "anchors_unreadable")
 					}
 					if !ready {
+						batch.markServed(ref)
 						work = append(work[:i], work[i+1:]...)
+						if len(batch.indices(work, refOf)) == 0 && len(work) > 0 {
+							if err := completeBatch(); err != nil {
+								return err
+							}
+						}
 						continue
 					}
 				}
@@ -687,11 +800,17 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 					return err
 				}
 				d.endTurn(w)
+				batch.markServed(ref)
 				if done {
 					work = append(work[:i], work[i+1:]...)
-					continue
+				} else {
+					i++
 				}
-				i++
+				if len(batch.indices(work, refOf)) == 0 && len(work) > 0 {
+					if err := completeBatch(); err != nil {
+						return err
+					}
+				}
 				continue
 			}
 		}
@@ -701,7 +820,11 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 		var next int
 		var delay time.Duration
 		if len(work) > 0 && !anchorTurn {
-			next, delay = nextHistoryWork(work, i, d.now(), d.lastFilter(), d.rank, d.lastTurn)
+			var err error
+			next, delay, err = pickBatchWork(d.now(), i)
+			if err != nil {
+				return err
+			}
 		}
 		if search != nil && (anchorTurn || len(work) == 0 || delay > 0) {
 			if err := advanceAnchors(); err != nil {
@@ -719,6 +842,7 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 		}
 		i = next
 		w := &work[i]
+		ref := refOf(*w)
 		d.beginTurn(w)
 		pages := d.pagePacer().switchPages()
 		if search != nil {
@@ -791,11 +915,17 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 		if anchors != nil {
 			anchors.releaseActiveChat()
 		}
+		batch.markServed(ref)
 		if gone {
 			work = append(work[:i], work[i+1:]...)
-			continue
+		} else {
+			i++
 		}
-		i++
+		if len(batch.indices(work, refOf)) == 0 && len(work) > 0 {
+			if err := completeBatch(); err != nil {
+				return err
+			}
+		}
 	}
 	status = d.status(src.Name)
 	if n := status.DeferredChats; n > 0 {
@@ -884,7 +1014,14 @@ func (d *historyDriver) sourceWork(ctx context.Context, e Assets, anchors *histo
 			return nil, 0, halt(true, "state_unreadable", "chat", historyHash(d.key, w.chat.FiledAs, w.chat.ID))
 		}
 		ref := historyHash(d.key, w.chat.FiledAs, w.chat.ID)
-		if st.State == history.HistoryDeferred && (requeueAll || fill != "" && st.DeferredFill != "" && st.DeferredFill != fill) {
+		if !st.Finished() && d.isDeferredByConfig(w.chat.ID) {
+			if st.State != history.HistoryDeferred || st.Retries > 0 || st.Stalls > 0 || st.ZeroYieldRetries > 0 || !st.RetryAt.IsZero() {
+				applyConfigDefer(&st)
+				if err := d.saveState(ctx, e, w, &st); err != nil {
+					return nil, 0, err
+				}
+			}
+		} else if st.State == history.HistoryDeferred && (requeueAll || fill != "" && st.DeferredFill != "" && st.DeferredFill != fill) {
 			// Both manual and mode-based releases enforce the same visibility boundary.
 			releaseDeferred(&st)
 			if err := d.saveState(ctx, e, w, &st); err != nil {

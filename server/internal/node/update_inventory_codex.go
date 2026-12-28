@@ -2,41 +2,18 @@ package node
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"slices"
 
-	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
-
-// updateCodexObservation is raw, freshly read evidence. It includes ephemeral
-// background threads and subagents that a conversation display intentionally omits.
-// It does not assert completeness for the machine or any other app-server.
-type updateCodexObservation struct {
-	Instance   string              `json:"instance"`
-	Generation string              `json:"generation"`
-	Revision   string              `json:"revision"`
-	Threads    []updateCodexThread `json:"threads"`
-}
-
-type updateCodexThread struct {
-	ID                  string `json:"id"`
-	Status              string `json:"status"`
-	PendingInteractions int    `json:"pending_interactions"`
-	Ephemeral           bool   `json:"ephemeral"`
-	ParentThreadID      string `json:"parent_thread_id"`
-	BackgroundTerminals int    `json:"background_terminals"`
-	BackgroundRevision  string `json:"background_revision"`
-}
 
 // observeUpdateThreads reads without resuming/joining a thread, canceling asks or
 // replacing the normal display cache. An unread loaded thread is unknown, never
 // an idle copy from a previous refresh. The caller owns the total read deadline.
-func (c *codexRemote) observeUpdateThreads(ctx context.Context) (updateCodexObservation, error) {
-	out := updateCodexObservation{Instance: c.spec.ID, Generation: c.generation, Threads: []updateCodexThread{}}
+func (c *codexRemote) observeUpdateThreads(ctx context.Context) (doctor.UpdateCodexObservation, error) {
+	out := doctor.UpdateCodexObservation{Instance: c.spec.ID, Generation: c.generation, Threads: []doctor.UpdateCodexThread{}}
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
@@ -65,31 +42,25 @@ func (c *codexRemote) observeUpdateThreads(ctx context.Context) (updateCodexObse
 		if d.ID != id {
 			return out, fmt.Errorf("loaded thread read identity conflicts")
 		}
-		status := proto.StatusUnknown
-		switch d.Status.Type {
-		case "idle":
-			status = proto.StatusIdle
-		case "active":
-			status = proto.StatusWorking
+		turnStatuses := make([]string, len(d.Turns))
+		for j, turn := range d.Turns {
+			turnStatuses[j] = turn.Status
 		}
-		for _, turn := range d.Turns {
-			if turn.Status == "inProgress" {
-				status = proto.StatusWorking
-			}
-		}
-		// Unknown active flags cannot be interpreted as idleness.
-		if len(d.Status.ActiveFlags) != 0 {
-			status = proto.StatusBlocked
-		}
+		status := doctor.ClassifyCodexThreadStatus(d.Status.Type, d.Status.ActiveFlags, turnStatuses)
 		// Keep activity and identity only. Conversation previews, prompts, titles
 		// and transcript paths do not belong in an update receipt.
 		background, revision, err := nodekit.UpdateBackground(ctx, c.wire.call, id)
 		if err != nil {
 			return out, err
 		}
-		out.Threads = append(out.Threads, updateCodexThread{ID: id, Status: status,
-			Ephemeral: d.Ephemeral, ParentThreadID: d.ParentThreadID,
-			BackgroundTerminals: background, BackgroundRevision: revision})
+		out.Threads = append(out.Threads, doctor.UpdateCodexThread{
+			ID:                  id,
+			Status:              status,
+			Ephemeral:           d.Ephemeral,
+			ParentThreadID:      d.ParentThreadID,
+			BackgroundTerminals: background,
+			BackgroundRevision:  revision,
+		})
 	}
 	finalIDs, err := nodekit.LoadedForUpdate(ctx, c.wire.call)
 	if err != nil {
@@ -115,11 +86,10 @@ func (c *codexRemote) observeUpdateThreads(ctx context.Context) (updateCodexObse
 	if !ready {
 		return out, fmt.Errorf("app-server disconnected during activity read")
 	}
-	b, err := json.Marshal(out)
-	if err != nil {
-		return out, err
+	rev := doctor.UpdateDigest(out)
+	if rev == "" {
+		return out, fmt.Errorf("marshal update observation")
 	}
-	digest := sha256.Sum256(b)
-	out.Revision = hex.EncodeToString(digest[:])
+	out.Revision = rev
 	return out, nil
 }

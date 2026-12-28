@@ -8,12 +8,17 @@ import { applyLook } from "./ui/look";
 import { logCaughtError } from "./lib/caught-error";
 import { bufferEarlyErrors, discardEarlyErrors } from "./lib/error-hook";
 import { recoverStartup } from "./lib/startup-recovery";
+import { reloadForStaleChunk } from "./lib/chunk-recovery";
 import { deferMainRestCatalog } from "./lib/first-screen-gate";
 import { startEarlyReads } from "./lib/early-reads";
+import { settleSidebarConversationTreeMigration } from "./lib/sidebar-conversation-tree";
 
 // A provider import link (#5420) may hold a key: out of the address bar before the page waits for anything, the
 // language's strings or App (lib/import-link.ts). Any other fragment stays, so a sign-in link's `#token=` still signs in.
 takeImportLinkOnStart();
+
+// Pin the browser's sidebar conversation tree generation before sign-in or settings writes mutate localStorage.
+settleSidebarConversationTreeMigration();
 
 // Theme color and text size (docs/web/web.md "Theme color and text size") before anything draws.
 applyLook();
@@ -35,6 +40,15 @@ try {
   ]);
 
   startPWA();
+
+  // Handle Vite chunk preload errors after startup finishes (loop-guarded in chunk-recovery.ts).
+  window.addEventListener("vite:preloadError", (event) => {
+    if (!(window as { __personaAppMounted?: boolean }).__personaAppMounted) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    if (new URLSearchParams(window.location.search).getAll("no_boot_reload").includes("1")) return;
+    const payload = (event as Event & { payload?: unknown }).payload ?? event;
+    if (reloadForStaleChunk(payload)) event.preventDefault();
+  });
 
   await import("./lib/back-close").then((m) => m.settleOverlayEntry()).catch(() => {});
 
@@ -58,6 +72,20 @@ try {
   const wrapRoot = async (node: ReactElement) => {
     const Bridge = spatialBridge ? await spatialBridge : null;
     return createElement(StrictMode, null, Bridge ? createElement(Bridge, null, node) : node);
+  };
+  const markBootOk = () => {
+    const startedAt = Date.now();
+    let frames = 0;
+    const check = () => {
+      if ((window as { __personaAppMounted?: boolean }).__personaAppMounted) return;
+      if (mount.childElementCount > 0) {
+        (window as { __personaBootOk?: () => void }).__personaBootOk?.();
+        return;
+      }
+      if (++frames >= 3600 || Date.now() - startedAt >= 60_000) return;
+      requestAnimationFrame(check);
+    };
+    requestAnimationFrame(check);
   };
   const page = await standalonePage(window.location.href);
   // a crash a boundary catches is logged with its component stack (lib/caught-error.ts)
@@ -88,6 +116,7 @@ try {
     root.render(tree);
     void import("./app-after-render").catch(() => {});
   }
+  markBootOk();
 } catch (error) {
   recoverStartup(mount, error);
 }

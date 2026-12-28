@@ -25,6 +25,9 @@ type KBHistory struct {
 type KBHistoryMedia string
 
 const (
+	// MaxCursorBatchLimit is the hard upper bound on active conversation cursors scheduled per batch.
+	MaxCursorBatchLimit = 10
+
 	KBHistoryMediaUnset KBHistoryMedia = ""
 	KBHistoryMediaOn    KBHistoryMedia = "on"
 	KBHistoryMediaOff   KBHistoryMedia = "off"
@@ -75,6 +78,9 @@ type KBHistorySource struct {
 	Media KBHistoryMedia `json:"media,omitempty"`
 	// PageLimit is the page size asked for (a hint: a source may return more or fewer).
 	PageLimit int `json:"page_limit,omitempty"`
+	// CursorBatchLimit caps how many active conversation cursors are scheduled in one round-robin batch
+	// (0 uses the default cap of MaxCursorBatchLimit; values above MaxCursorBatchLimit are rejected).
+	CursorBatchLimit int `json:"cursor_batch_limit,omitempty"`
 	// SlowFloorMS overrides the minimum slow threshold. Zero keeps the profile default.
 	SlowFloorMS int64 `json:"slow_floor_ms,omitempty"`
 	// VerySlowMS overrides the profile threshold in milliseconds. Zero keeps the profile default.
@@ -86,6 +92,11 @@ type KBHistorySource struct {
 	// are trimmed; empty and repeated ones are ignored. It changes no approval, selection or checkpoint, only the
 	// order chats get their turn in.
 	RunLast []string `json:"run_last,omitempty"`
+	// DeferChats lists chats (the source's chat ids, or the id after a single "<prefix>-" segment) held in
+	// history-only deferred state without modifying kb.Selection or daily live ingestion. Entries are trimmed; empty
+	// and repeated ones are ignored. While listed, unfinished chats stay deferred with their cursor, positions and
+	// filter intact; removing an entry and requeuing deferred chats resumes from the preserved checkpoint.
+	DeferChats []string `json:"defer_chats,omitempty"`
 
 	IntervalSeconds      *KBRange `json:"interval_seconds,omitempty"`       // between two calls
 	BatchCalls           *KBRange `json:"batch_calls,omitempty"`            // calls between two rests
@@ -184,6 +195,9 @@ func (h *KBHistory) UnmarshalJSON(b []byte) error {
 		}
 		if s.SlowFactor < 0 {
 			return fmt.Errorf("kb.history.sources.%s: slow_factor %v is negative", name, s.SlowFactor)
+		}
+		if s.CursorBatchLimit < 0 || s.CursorBatchLimit > MaxCursorBatchLimit {
+			return fmt.Errorf("kb.history.sources.%s: cursor_batch_limit must be between 0 and %d", name, MaxCursorBatchLimit)
 		}
 		if name == "" {
 			continue

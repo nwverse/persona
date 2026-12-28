@@ -483,6 +483,8 @@ describe("the pill", () => {
     expect(newAgentPill({ launchers, runs: "p-relay", list: { loading: true }, choice: { launcher: "p-relay", model: "", effort: "" }, configured: null, fallback: "" })).toMatchObject({ provider: "Team relay", loading: true, failed: false });
     expect(newAgentPill({ launchers, runs: "p-relay", list: { error: "no" }, choice: { launcher: "p-relay", model: "", effort: "" }, configured: null, fallback: "" })).toMatchObject({ failed: true });
     expect(newAgentPill({ launchers, runs: "", list: {}, choice: none, configured, fallback: "acme · glm" }).model).toBe("acme · glm");
+    // while no launcher is read, the mark is the one to come (#41717)
+    expect(newAgentPill({ launchers: [], runs: "", expected: "agy", list: {}, choice: none, configured: null, fallback: "" }).engine).toBe("agy");
   });
 });
 

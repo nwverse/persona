@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
@@ -22,11 +23,16 @@ import (
 // same ID never adds another line. Live replays can still supply missing document
 // links. Missing IDs retain legacy append behavior. Old Markdown has no recoverable
 // IDs, so only messages ingested with receipts are replay-safe.
+// A committed day replacement or source metadata update also records its
+// source revision through the ingest intent, for independent event consumers.
 //
 // With a selection (Engine.Selection), every message goes through it first (Selection.Evaluate): only what it
 // stores is written, with its rule's days, and the mine rule's context is kept per chat between batches
 // (select_context.go). A chat outside the selection (Selected false) is archived as before.
 func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []SourceMessage) (int, error) {
+	if err := memorypurge.CheckWork(ctx); err != nil {
+		return 0, err
+	}
 	if e.Store.ReadOnly() {
 		return 0, ErrReadOnly
 	}
@@ -46,10 +52,41 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	defer e.settleSuperseded(ChatID(src.Name(), sc.ID))
 	cut := e.textCutoff()
 	e.Store.chatMu.Lock()
-	c, exists, r, err := e.Store.ingestState(src.Name(), sc, cut)
+	c, exists, rv, err := e.Store.ingestStateView(src.Name(), sc)
 	e.Store.chatMu.Unlock()
 	if err != nil {
 		return 0, err
+	}
+	zone := e.Store.Zone()
+	cutDayExists := map[string]bool{}
+	var batchSeen map[string]time.Time
+	receiptLive := func(mid string) (time.Time, bool) {
+		if mid == "" {
+			return time.Time{}, false
+		}
+		if at, ok := batchSeen[mid]; ok {
+			return at, true
+		}
+		at, ok := rv.lookupID(mid)
+		if !ok {
+			return time.Time{}, false
+		}
+		if at.Before(cut) {
+			day := at.In(zone).Format("2006-01-02")
+			if present, cached := cutDayExists[day]; cached {
+				if !present {
+					return time.Time{}, false
+				}
+			} else {
+				_, serr := os.Stat(e.Store.path(KindChat, c.ID, "messages", day+".md"))
+				present = !os.IsNotExist(serr)
+				cutDayExists[day] = present
+				if !present {
+					return time.Time{}, false
+				}
+			}
+		}
+		return at, true
 	}
 	if err := attributeChat(c, src); err != nil {
 		return 0, err
@@ -135,19 +172,19 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		if at, seen := r.IDs[m.ID]; m.ID != "" && seen {
-			if _, stored := r.Lines[m.ID]; !stored {
+		if at, seen := receiptLive(m.ID); seen {
+			if _, stored := rv.lookupLine(m.ID); !stored {
 				collectAlignedDocs(m)
 			} else if !at.Before(replayCut) && strings.Contains(m.Text, "://") {
 				collectReplayDocs(m.Text, at)
 			}
 			if exists && syncSource(src) && !m.Mine && strings.TrimSpace(m.SenderName) != "" {
-				if lr, hasLine := r.Lines[m.ID]; hasLine && !lr.Mine && lr.Hash != "" {
+				if lr, hasLine := rv.lookupLine(m.ID); hasLine && !lr.Mine && lr.Hash != "" {
 					repairs = append(repairs, m)
 				}
 			}
 			if exists && (m.ReactionsUpdated || len(m.Reactions) > 0) {
-				if lr, hasLine := r.Lines[m.ID]; hasLine && lr.Hash != "" {
+				if lr, hasLine := rv.lookupLine(m.ID); hasLine && lr.Hash != "" {
 					reactionUpdates = append(reactionUpdates, m)
 				}
 			}
@@ -247,7 +284,7 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		if m.At.Before(e.CutoffFor(p.d.Days)) {
 			continue
 		}
-		if at, seen := r.IDs[m.ID]; m.ID != "" && seen {
+		if at, seen := receiptLive(m.ID); seen {
 			collectReplayDocs(m.Text, at)
 			continue
 		}
@@ -257,12 +294,15 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		}
 		lines = append(lines, ingestLine{Line: l, rule: p.d.Rule, late: p.late})
 		if m.ID != "" {
-			r.IDs[m.ID] = m.At
+			if batchSeen == nil {
+				batchSeen = make(map[string]time.Time)
+			}
+			batchSeen[m.ID] = m.At
 		}
 		kept = append(kept, m)
 	}
 	for _, m := range windowReplays {
-		if at, stored := r.IDs[m.ID]; stored {
+		if at, stored := receiptLive(m.ID); stored {
 			collectReplayDocs(m.Text, at)
 		}
 	}
@@ -309,8 +349,13 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		}
 	}()
 	e.Store.chatMu.Lock()
-	defer e.Store.chatMu.Unlock()
-	c, _, r, err = e.Store.ingestState(src.Name(), sc, cut)
+	chatLocked := true
+	defer func() {
+		if chatLocked {
+			e.Store.chatMu.Unlock()
+		}
+	}()
+	c, exists, rv, err = e.Store.ingestStateView(src.Name(), sc)
 	if err != nil {
 		return 0, err
 	}
@@ -357,7 +402,9 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		usual = sel.UsualRule(ret, facts)
 		c.Rule = usual
 	}
-	if err := e.Store.commitIngest(c, lines, archiveDelta[messageReceiptEntries]{Gen: r.Gen, Entries: entries}, selecting, usual); err != nil {
+	if err := memorypurge.CommitWork(ctx, func() error {
+		return e.Store.commitIngest(c, lines, archiveDelta[messageReceiptEntries]{Gen: rv.gen, Entries: entries}, selecting, usual)
+	}); err != nil {
 		return 0, err
 	}
 	committed = true
@@ -368,7 +415,14 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	if err := saveWindow(); err != nil {
 		e.logf("selection context of %s: %v", c.ID, err)
 	}
+	people := slices.Clone(c.People)
+	refreshGroupMembers := !exists && c.Kind == "group" && c.Name != ""
+	e.Store.chatMu.Unlock()
+	chatLocked = false
 	e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
+	if refreshGroupMembers {
+		e.refreshGroupMemberSummaries(people)
+	}
 	return len(lines), nil
 }
 
@@ -413,7 +467,7 @@ func mergeWindowReactionMessage(base, incoming SourceMessage) SourceMessage {
 func (e *Engine) receiveOnly(src Source, sc SourceChat, cut time.Time, dups map[string]time.Time) error {
 	e.Store.chatMu.Lock()
 	defer e.Store.chatMu.Unlock()
-	c, exists, r, err := e.Store.ingestState(src.Name(), sc, cut)
+	c, exists, rv, err := e.Store.ingestStateView(src.Name(), sc)
 	if err != nil || !exists {
 		return err
 	}
@@ -421,7 +475,7 @@ func (e *Engine) receiveOnly(src Source, sc SourceChat, cut time.Time, dups map[
 		return err
 	}
 	return e.Store.commitIngest(c, nil, archiveDelta[messageReceiptEntries]{
-		Gen: r.Gen, Entries: messageReceiptEntries{IDs: dups},
+		Gen: rv.gen, Entries: messageReceiptEntries{IDs: dups},
 	}, false, "")
 }
 
@@ -439,7 +493,16 @@ var ErrNotFound = kbwire.ErrNotFound
 
 // Get reads one entity. recentChars bounds a chat's latest messages in bytes, a recording's transcript in characters
 // (0: none).
-func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
+func (e *Engine) Get(kind, id string, recentChars int) (detail *Detail, err error) {
+	if e.ArchiveHidden(kind, id) {
+		return nil, ErrNotFound
+	}
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			detail, err = nil, memorypurge.ErrRevoked
+		}
+	}()
 	if kind == KindRecording {
 		id, _ = RecordingID(id) // the phone's UUID in any case
 	}
@@ -463,7 +526,6 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 	var hub HubTranscript
 	var speakerTurns *SpeakerTurnsFile
 	var raw []byte
-	var err error
 	var project *Project
 	if kind == KindRecording {
 		// Its files with its meeting.json, the hub's transcript and speaker turns, read together: detail.segments is
@@ -547,7 +609,7 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 			}
 			d.Recent = clip(string(raw), recentChars)
 		}
-		if e.recordings == nil { // without the recording module: what waits for it is said, never rewritten
+		if !e.recordingSupplied() { // without the recording module: what waits for it is said, never rewritten
 			if r, ok := e.Store.Recording(id); ok {
 				d.Paused = e.recordingPaused(r)
 			}
@@ -801,10 +863,20 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		if err != nil {
 			return "", err
 		}
+		// A refresh must not turn a non-owner or partitioned edit into shared material.
+		if (uu.LocalOnly || uu.NotOwner) && (u.Log != "" || u.Summary != "") {
+			p.LocalOnly = true
+		}
 		if uu.ProjectMode != nil {
 			p.Mode = *uu.ProjectMode
 			if p.Mode == "full" {
 				p.Mode = ""
+			}
+		}
+		if uu.SummaryPolicy != nil {
+			p.SummaryPolicy = *uu.SummaryPolicy
+			if p.SummaryPolicy == "auto" {
+				p.SummaryPolicy = ""
 			}
 		}
 		if uu.SourceURLs != nil {
@@ -1005,7 +1077,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		}
 		replay.summary = u.Summary
 		// The chat is read again under chatMu and only the user's fields change: what an ingest wrote meanwhile stays.
+		var prevName string
 		c, ok, err := e.Store.editChatAs(id, true, func(c *Chat) {
+			prevName = c.Name
 			tagUpdate(u, &c.Tagging)
 			applySensitiveCategories(uu.SensitiveCategories, &c.Tagging)
 			protectUpdate(u, &c.Tagging, le)
@@ -1058,6 +1132,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			}
 		}
 		e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
+		if c.Kind == "group" && c.Name != "" && c.Name != prevName {
+			e.refreshGroupMemberSummaries(c.People)
+		}
 		return c.ID, nil
 	case KindPerson:
 		if u.Status != "" && u.Status != "active" && u.Status != "ignored" && u.Status != "self" {

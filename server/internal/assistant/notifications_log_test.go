@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -90,9 +91,7 @@ func TestNotificationsLogRecordsNotifyUserAndAcks(t *testing.T) {
 	}
 
 	// Clear in-memory cache to prove state is loaded from the persistent store.
-	s.notifs.mu.Lock()
-	s.notifyLog().UnloadLocked()
-	s.notifs.mu.Unlock()
+	s.notifyLog().Unload()
 
 	rec2 := httptest.NewRecorder()
 	s.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/notifications", nil))
@@ -189,12 +188,9 @@ func TestNotificationsLogDeduplicatesLongRoutineRuns(t *testing.T) {
 	sc.Mu.Unlock()
 
 	// Seed a legacy persisted routine_done record (empty RunID) 18m after r-legacy-1 started.
-	s.notifs.mu.Lock()
-	if err := s.notifyLog().LoadLocked(ctx); err != nil {
-		s.notifs.mu.Unlock()
-		t.Fatalf("LoadLocked: %v", err)
-	}
-	s.notifs.items = append(s.notifs.items, assistantwire.NotificationRecord{
+	if err := s.store().PutSetting(ctx, notifylog.LogSettingKey, struct {
+		Items []assistantwire.NotificationRecord `json:"items"`
+	}{Items: []assistantwire.NotificationRecord{{
 		ID:        "ntf_legacy_long",
 		Kind:      assistantwire.NotificationKindRoutinePush,
 		Source:    "routine_done",
@@ -206,12 +202,10 @@ func TestNotificationsLogDeduplicatesLongRoutineRuns(t *testing.T) {
 		TaskID:    "job-legacy",
 		TaskTitle: "Legacy check",
 		Ack:       assistantwire.UnhandledNotificationAck(),
-	})
-	if err := s.notifyLog().SaveLocked(ctx, now); err != nil {
-		s.notifs.mu.Unlock()
-		t.Fatalf("SaveLocked: %v", err)
+	}}}); err != nil {
+		t.Fatalf("seed legacy notification: %v", err)
 	}
-	s.notifs.mu.Unlock()
+	s.notifyLog().Unload()
 
 	// Simulate the 20-minute turn for r-long starting right after r-long.At and finishing now.
 	tb := s.turnsBook()
@@ -220,9 +214,8 @@ func TestNotificationsLogDeduplicatesLongRoutineRuns(t *testing.T) {
 	s.notifyFinishedNow("mac", "sess-long", gen, s.notifyTimings(), supervisionEnd{})
 	// The routine's record is written once the hub has answered its push (off the caller's way).
 	waitFor(t, "the routine's notification", func() bool {
-		s.notifs.mu.Lock()
-		defer s.notifs.mu.Unlock()
-		for _, it := range s.notifs.items {
+		items, _ := s.notifyLog().View()
+		for _, it := range items {
 			if it.Source == "routine_done" && string(it.SessionID) == "sess-long" {
 				return true
 			}

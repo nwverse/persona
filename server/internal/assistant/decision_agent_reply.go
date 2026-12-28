@@ -8,52 +8,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/closeout"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
-
-// ownerAuthoredDecisionText is the hub-side backstop against non-owner inputs settling a
-// pending decision. The node's promptSource already whitelists genuine user input on the
-// hook path (which carries no text), but an older node still reports a side conversation as
-// "user", and the hub's own user_spoke path can carry text with provenance. Anything wrapped
-// as a side conversation, carrying a message-source/relay/injection envelope, or otherwise
-// attributed to an automated source is not the owner answering the ask. A user-pasted block
-// protected by ProtectUserMessage has no inferred source and still counts as the owner's
-// words: UserAuthoredContext is checked first, because its author=user wrapper leaves raw
-// markers (including the side-conversation template) intact.
-func ownerAuthoredDecisionText(text string) bool {
-	if text == "" {
-		return true // hook events carry no prompt text; prompt_source is their gate
-	}
-	if words := strings.Fields(text); len(words) > 0 && strings.EqualFold(words[0], "/compact") {
-		return false // context maintenance does not answer an owner decision
-	}
-	// A protected paste is the owner's words even when it quotes a machine template: the
-	// other classifiers (ParseInjected, ItemSource, ProtectUserMessage itself) honor the same
-	// exception, so the raw-text side-conversation regex must not override it.
-	if prompts.UserAuthoredContext(text) {
-		return true
-	}
-	if prompts.IsSideConversation(text) {
-		return false
-	}
-	if src := prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text}); src != nil && src.Kind != "" {
-		return false
-	}
-	// ItemSource only maps injected text that carries a MessageSource kind. Plain scheduled
-	// follow-ups, inbox/lost-tasks/ask_later notices and the <persona-wake>/<persona-inbox>
-	// forms have none, so reject every remaining Persona-written injection explicitly.
-	if prompts.ParseInjected(text) != nil {
-		return false
-	}
-	return prompts.ParseRelaySource(text) == nil
-}
-
-// hookPromptClockSkew tolerates clock differences between the node's transcript timestamps and
-// the hub's hook time when deciding whether a visible prompt belongs to the hook's own turn.
-const hookPromptClockSkew = 5 * time.Second
 
 // hookPromptSyncWait: how long after its hook a prompt is looked for in the transcript before the node's prompt_source
 // stands (agentDecisionPrompt).
@@ -64,15 +24,10 @@ var hookPromptRetry = time.Second
 
 // hookPromptAllowsDecision is the hub-side backstop for the hook path, whose event carries no
 // prompt text. The node classifies prompt_source precisely once it knows side conversations;
-// this catches an older node that still reports one as "user". It blocks only on concrete
-// provenance evidence: if the node cannot be asked, the turn has not synced yet, or no user
-// prompt is visible, the node's classification stands, so a genuine owner reply still settles.
-//
-// UserPromptSubmit fires before the prompt is appended to the transcript, and a spooled replay
-// can arrive several turns later, so turns:1 may still show the previous turn. A prompt older
-// than the hook's own time (minus clock skew) therefore cannot be the answer being submitted:
-// it means the current turn has not synced, and the node's classification is trusted rather
-// than letting a prior side conversation block the owner's real reply. seen: the prompt itself was read.
+// this catches an older node that still reports one as "user", and another session's message, whose
+// sender the hook does not name. It blocks only on concrete provenance evidence (turnread.OwnerPrompted):
+// if the node cannot be asked, or the turn has not synced yet (seen false), the node's classification
+// stands, so a genuine owner reply still settles.
 func (s *Service) hookPromptAllowsDecision(ctx context.Context, r SessionRef, at time.Time) (allow, seen bool) {
 	var res struct {
 		Items []proto.Item `json:"items"`
@@ -82,26 +37,8 @@ func (s *Service) hookPromptAllowsDecision(ctx context.Context, r SessionRef, at
 	if err := s.call(cctx, r.MachineID, DeviceSessionItems, map[string]any{"session_id": r.SessionID, "turns": 1, "lazy_images": true}, &res); err != nil {
 		return true, false
 	}
-	_, items := splitLastTurn(res.Items)
-	threshold := at.Add(-hookPromptClockSkew)
-	for _, it := range items {
-		if it.Role != "user" || it.Kind != proto.KindText || strings.TrimSpace(it.Text) == "" {
-			continue
-		}
-		// Belongs to an older turn (or the current prompt has not synced yet): the transcript
-		// cannot answer for this hook, so fail open on the node's prompt_source classification.
-		if it.TS.Before(threshold) {
-			return true, false
-		}
-		if prompts.UserAuthoredContext(it.Text) {
-			return true, true
-		}
-		if src := prompts.ItemSource(it); src != nil && src.Kind != "" {
-			return false, true
-		}
-		return !prompts.IsSideConversation(it.Text) && prompts.ParseInjected(it.Text) == nil && prompts.ParseRelaySource(it.Text) == nil, true
-	}
-	return true, false
+	owner, seen := turnread.OwnerPrompted(res.Items, at)
+	return owner || !seen, seen
 }
 
 type decisionAgentReply struct {
@@ -188,7 +125,7 @@ func decisionTranscriptReply(items []proto.Item, since time.Time) *decisionAgent
 // decisionReplyTurnEnded handles only a human reply and the structured closeout of that same turn.
 // It hands verification back to the supervisor without closing the task.
 func (s *Service) decisionReplyTurnEnded(ctx context.Context, t Todo, last proto.Session, items []proto.Item, answer string) bool {
-	block := deliveryCloseout(answer)
+	block := closeout.DeliveryBlock(answer)
 	c, _, ok := closeout.Parse(block)
 	if !ok || c.Status != proto.CloseoutDone {
 		return false
@@ -204,7 +141,7 @@ func (s *Service) decisionReplyTurnEnded(ctx context.Context, t Todo, last proto
 	if !ok || acceptAskStale(&a, t) {
 		return false
 	}
-	if _, findingDrop := findingDropID(a.Reason); findingDrop {
+	if findingDropCard(a.Reason, a.Options) {
 		return false
 	}
 	reply := decisionTranscriptReply(items, a.AskedAt)
@@ -238,6 +175,7 @@ func (s *Service) decisionReplyTurnEnded(ctx context.Context, t Todo, last proto
 		return false
 	}
 	b.mu.Unlock()
+	s.askChanged(ctx) // handled in the Agent chat: no longer held for a briefing
 	s.handBackAgentDecision(ctx, id, a)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
@@ -248,14 +186,15 @@ func (s *Service) decisionReplyTurnEnded(ctx context.Context, t Todo, last proto
 }
 
 func (s *Service) handBackAgentDecision(ctx context.Context, id string, a acceptAsk) {
-	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		r := triageLatestReview(v)
 		if v.State != reviewNeedsUser || r == nil || r.At.After(a.AskedAt) || r.Verdict != reviewNeedsUser {
 			return false
 		}
 		v.State = reviewPending
 		return true
-	}); err != nil {
+	})
+	if err != nil {
 		s.logf("task %s: hand handled decision back to supervisor: %v", id, err)
 	}
 	s.askChanged(ctx)
@@ -293,6 +232,7 @@ func (s *Service) keepPriorDecisionReply(ctx context.Context, t Todo, decision r
 		return "", err
 	}
 	b.mu.Unlock()
+	s.askChanged(ctx) // the Agent conversation's reply ends any hold for a briefing
 	// A letter typed before the card cannot refer to the card's displayed order.
 	label := matchDecisionOption(reply.Text, decision.Options, false)
 	if label != "" {
@@ -308,7 +248,7 @@ func (s *Service) keepPriorDecisionReply(ctx context.Context, t Todo, decision r
 // agentDecisionSpoke settles only an exact owner choice; anything else pauses for the supervisor.
 // The same action lock as the deadline's final check fences a default already collected by a sweep.
 func (s *Service) agentDecisionSpoke(ctx context.Context, r SessionRef, at time.Time, text string) {
-	if !ownerAuthoredDecisionText(text) {
+	if !taskapp.DecisionTextAllowed(ctx, text) {
 		// A side conversation, relay or other non-owner input must never settle or withdraw a
 		// pending decision card, even if an older node reported it with prompt_source=user.
 		return
@@ -362,7 +302,7 @@ func (s *Service) agentDecisionSpoke(ctx context.Context, r SessionRef, at time.
 		b.mu.Unlock()
 		return
 	}
-	if _, findingDrop := findingDropID(a.Reason); findingDrop {
+	if findingDropCard(a.Reason, a.Options) {
 		b.mu.Unlock()
 		return
 	}
@@ -384,8 +324,8 @@ func (s *Service) agentDecisionSpoke(ctx context.Context, r SessionRef, at time.
 		s.logf("task %s: decision: persist agent reply: %v", id, err)
 	}
 	if label != "" && err == nil {
-		taken, err := s.decisionToldLocked(ctx, id, label, r.MachineID, r.SessionID, text)
-		if err == nil && taken {
+		result, err := s.decisionToldLocked(ctx, id, label, r.MachineID, r.SessionID, text, at)
+		if err == nil && result.taken {
 			return
 		}
 		if err != nil {
@@ -534,16 +474,16 @@ func (s *Service) agentDecisionPrompt(machine, session string, p map[string]any)
 	// The prompt lands in the transcript after its hook, and a long relayed or scripted one reaches the hook wrapped as
 	// a paste, its source block unseen (#26600). For a task waiting on the owner, an unread prompt is looked for again
 	// each hookPromptRetry (a second) off the ordered queue, up to hookPromptSyncWait after the hook; past that the node's prompt_source
-	// stands: the owner's words are never taken for a script's, at worst a script's for the owner's.
+	// stands: the owner's words are never taken for a script's, at worst a script's for the owner's. A turn that has only
+	// others' lines so far is read again too: the owner's own may still be on its way. Past the wait it is not the owner's.
 	r := SessionRef{MachineID: machine, SessionID: session}
 	var settle func()
 	settle = func() {
 		_ = s.ensureTodosLoaded(context.Background())
 		t, ok := s.todoNow(s.activeTodoOf(machine, session))
 		if state := t.Supervision.state(t); ok && t.DoneAt == nil && (state == reviewNeedsUser || state == reviewUserCheck) {
-			if allow, seen := s.hookPromptAllowsDecision(context.Background(), r, at); !allow {
-				return
-			} else if !seen && time.Since(at) < hookPromptSyncWait {
+			allow, seen := s.hookPromptAllowsDecision(context.Background(), r, at)
+			if !(allow && seen) && time.Since(at) < hookPromptSyncWait {
 				go func() {
 					select {
 					case <-time.After(hookPromptRetry):
@@ -551,6 +491,9 @@ func (s *Service) agentDecisionPrompt(machine, session string, p map[string]any)
 					case <-s.runCtx().Done():
 					}
 				}()
+				return
+			}
+			if !allow {
 				return
 			}
 		}

@@ -40,7 +40,9 @@ func (d *DB) EnableProbationOverlay(allowedKeys ...string) {
 	}
 	allowed := make(map[string]struct{}, len(allowedKeys))
 	for _, k := range allowedKeys {
-		if k != "" && k != ManagerWriterLeaseKey && !isHubKey(k) {
+		// TodoStagesKey must never be buffered. Selected reads and fenced
+		// writes with companion keys share the durable stage map.
+		if k != "" && k != ManagerWriterLeaseKey && k != TodoStagesKey && !isHubKey(k) {
 			allowed[k] = struct{}{}
 		}
 	}
@@ -552,11 +554,14 @@ func (d *DB) DeleteSetting(ctx context.Context, key string) error {
 	if key == ManagerWriterLeaseKey {
 		return ErrWriterLeaseLost
 	}
-	if d.probationOverlay.tryDelete(key) {
+	if !HealthSettingProtected(key) && d.probationOverlay.tryDelete(key) {
 		return nil
 	}
-	if l := d.writerLease.Load(); l != nil {
+	if l := d.writerLease.Load(); l != nil || d.healthAuthority.required.Load() {
 		return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+			if err := d.checkHealthSettingsTx(ctx, tx, key); err != nil {
+				return err
+			}
 			if err := d.checkWriterLeaseTx(ctx, tx, l); err != nil {
 				return err
 			}

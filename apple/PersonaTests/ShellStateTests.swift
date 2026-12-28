@@ -95,6 +95,23 @@ struct ShellStateTests {
         #expect(dragged.assistantBuilt)
     }
 
+    @Test func aPagerCanReceiveADragAfterItsShellIsReleased() throws {
+        let model = AppModel()
+        model.selectedTab = .assistant
+        var shell: ShellState? = ShellState()
+        shell?.attach(to: model)
+        weak var releasedShell = shell
+        let pager = try #require(shell?.pager)
+        shell = nil
+        try #require(releasedShell == nil)
+
+        pager.dragBegan()
+        pager.letGo(velocity: -600)
+
+        #expect(pager.page == 1)
+        #expect(model.selectedTab == .assistant)
+    }
+
     @Test func aSlideNotStartedYetIsReplaced() {
         let pager = ShellPager()
         pager.slide(to: 1) // starts on the next turn
@@ -442,6 +459,47 @@ struct ShellStripOrderTests {
         shell.showMore()
         shell.setPins([])
         #expect(ShellTabChoice(shell) == .more, "More stays chosen as the pins change")
+    }
+
+    /// Opening an Agent chat from More or a pinned tab while `selectedTab` is already `.chats` still routes back to
+    /// Agents (#39284), while re-assigning an uncovered tab does not invoke `TabRouter.route(_:in:)` again.
+    @Test func sameTabRoutingLeavesMoreAndPinsWithoutRetriggeringUncoveredTabs() {
+        let model = AppModel()
+        model.selectedTab = .chats
+        let shell = ShellState(pageCount: 2)
+        shell.tabBar = true
+        shell.attach(to: model)
+        defer { shell.detach(from: model) }
+        shell.setPins(["inbox"])
+
+        shell.showMore()
+        #expect(shell.isCoveringTab && shell.moreShown)
+        let agent = SessionKey(machineID: "box", sessionID: "agent-1")
+        model.open(agent)
+        #expect(!shell.moreShown && !shell.isCoveringTab && shell.page == 1 && ShellTabChoice(shell) == .page(1))
+        #expect(model.openChat == agent)
+
+        shell.showPin("inbox")
+        #expect(shell.isCoveringTab && shell.pinShown == "inbox")
+        model.open(agent)
+        #expect(shell.pinShown == nil && !shell.isCoveringTab && shell.page == 1 && ShellTabChoice(shell) == .page(1))
+
+        shell.detach(from: model)
+        final class SpyRouter: TabRouter {
+            var isCoveringTab = false
+            var routed: [AppTab] = []
+            func route(_ tab: AppTab, in model: AppModel) { routed.append(tab) }
+            func show(_ page: ShellPage) {}
+        }
+        let spy = SpyRouter()
+        model.tabRouter = spy
+        defer { if model.tabRouter === spy { model.tabRouter = nil } }
+
+        model.selectedTab = .chats
+        #expect(spy.routed.isEmpty, "same-tab assignment without a covering surface must not re-route")
+        spy.isCoveringTab = true
+        model.selectedTab = .chats
+        #expect(spy.routed == [.chats], "same-tab assignment while covering a tab must route back")
     }
 
     /// A slide the bar asks for is animated, so the strip stands beside its target one turn of the main queue before

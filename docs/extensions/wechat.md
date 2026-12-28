@@ -7,8 +7,8 @@ or **Settings › Channels › WeChat**.
 
 It uses Tencent's public **iLink** API (`ilinkai.weixin.qq.com`): QR authorization provides a bot token,
 `getupdates` long-polls incoming messages, and replies use the sender's `context_token`.
-The protocol follows Tencent's MIT-licensed [openclaw-weixin](https://github.com/Tencent/openclaw-weixin);
-source, notices and protocol tests live with the extension, not in this repository.
+The [standalone extension](../../extensions/wechat/) follows Tencent's MIT-licensed
+[openclaw-weixin](https://github.com/Tencent/openclaw-weixin) protocol.
 
 ## Ownership
 
@@ -100,7 +100,7 @@ and `/agents` are not supplied by this channel.
 
 ## Verification
 
-Protocol, QR-login, secret compatibility and channel transport tests run in the extension repository.
+The [extension tests](../../extensions/wechat/internal/wechat/) cover the protocol, QR login, secret compatibility and channel transport.
 Manager tests here cover shared channel behavior, old-state migration and bound-user identity reports.
 App QR rendering can be checked with `QRSignInTests` and the mock hub's `MOCK_WECHAT=signed_out`
 fixture (`docs/operations/testing.md`); that fixture represents a hub with an installed extension.

@@ -85,7 +85,7 @@ func TestEverythingLeavesThroughTheEgress(t *testing.T) {
 	rc, url := newReceiver(t)
 	var said []string
 	logf := func(format string, args ...any) { said = append(said, fmt.Sprintf(format, args...)) }
-	r := Start("persona-hub", "v1.2.3", map[string]string{envEndpoint: url, envHeaders: "authorization=Bearer%20test-key",
+	r := Start("persona-hub", builtVersions[4], map[string]string{envEndpoint: url, envHeaders: "authorization=Bearer%20test-key",
 		envSampler: "always_on"}, func() []string { return []string{hostName, userName} }, logf)
 	if r == nil {
 		t.Fatalf("did not start: %q", said)
@@ -164,6 +164,9 @@ func resourceOK(t *testing.T, attrs []*commonpb.KeyValue) {
 		keys = append(keys, kv.Key)
 		if kv.Key == "service.name" && kv.Value.GetStringValue() != "persona-hub" {
 			t.Errorf("service.name %q", kv.Value.GetStringValue())
+		}
+		if kv.Key == "service.version" && kv.Value.GetStringValue() != builtVersions[4] {
+			t.Errorf("service.version %q", kv.Value.GetStringValue())
 		}
 	}
 	slices.Sort(keys)

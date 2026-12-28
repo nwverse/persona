@@ -1,3 +1,5 @@
+//go:build !hub_shard || hub_update
+
 package hub
 
 import (
@@ -15,37 +17,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/update"
 )
-
-func TestWebDevelopmentBuildRespectsConfiguredUpdateSource(t *testing.T) {
-	for _, tc := range []struct {
-		name, configured, wantURL, wantFrom string
-		invalid, privateOnly                bool
-	}{
-		{name: "custom", configured: "https://mirror.example.com/dl/", wantURL: "https://mirror.example.com/dl", wantFrom: "hub.json"},
-		{name: "invalid", configured: "https://mirror.example.com/dl/latest.json", invalid: true},
-		{name: "invalid in private network mode", configured: "https://mirror.example.com/dl/latest.json", invalid: true, privateOnly: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newTestHub(t)
-			h.version = "web-dev-fixture"
-			h.build = update.Make(h.version, update.Release, "202611171200", "")
-			h.cfg.Update.URL = tc.configured
-			h.cfg.Security.PrivateNetworkOnly = tc.privateOnly
-			s := h.updateSource()
-			if s.url != tc.wantURL || s.from != tc.wantFrom || (s.urlErr != nil) != tc.invalid {
-				t.Fatalf("update source: %+v", s)
-			}
-			if tc.invalid {
-				if key, _ := h.upd.whyNotKey(); key != "bad_source" {
-					t.Fatalf("reason = %q, want bad_source", key)
-				}
-			}
-		})
-	}
-}
 
 // hub.json's update.url replaces the URL the build was made with (#4522: v0.2.1's pointed at a site that stayed on an
 // old release): checks read it, and GET /api/v1/hub/update says which source is in effect and where it came from.
@@ -58,18 +33,18 @@ func TestUpdateSourceFromHubJSON(t *testing.T) {
 	h, _, _, _ := updatingHub(t, stale, update.Release)
 	u := h.upd
 
-	if v := u.view(); v.UpdateURL != stale.srv.URL+"/dl" || v.UpdateFrom != "build" || v.UpdateProxy != "" {
+	if v := u.View(); v.UpdateURL != stale.srv.URL+"/dl" || v.UpdateFrom != "build" || v.UpdateProxy != "" {
 		t.Fatalf("the build's source: %+v", v)
 	}
 	h.cfg.Update.URL = fresh.srv.URL + "/dl/" // the trailing slash goes
-	r, err := u.check(context.Background())
+	r, err := u.Check(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if r.Manifest.Build != 202611110749 || len(asked) != 1 || asked[0] != "fresh "+testFeedPath() {
 		t.Fatalf("checked %v, got build %d", asked, r.Manifest.Build)
 	}
-	v := u.view()
+	v := u.View()
 	if v.UpdateURL != fresh.srv.URL+"/dl" || v.UpdateFrom != "hub.json" || !v.CanUpdate || v.Latest == nil || !v.Latest.Newer {
 		t.Fatalf("hub.json's source: %+v", v)
 	}
@@ -88,8 +63,8 @@ func TestUpdateSourceFromHubJSON(t *testing.T) {
 		t.Fatal("a source in hub.json alone")
 	}
 	h.cfg.Update.URL = ""
-	if h.selfUpdates() || u.view().UpdateURL != "" || u.view().UpdateFrom != "" {
-		t.Fatalf("no source at all: %+v", u.view())
+	if h.selfUpdates() || u.View().UpdateURL != "" || u.View().UpdateFrom != "" {
+		t.Fatalf("no source at all: %+v", u.View())
 	}
 }
 
@@ -105,7 +80,7 @@ func TestUpdateSourceRefusesABadURL(t *testing.T) {
 		"http://localhost/persona/dl":     "http://localhost/persona/dl",
 		" https://mirror.example.com/dl ": "https://mirror.example.com/dl",
 	} {
-		if got, err := parseUpdateURL(strings.TrimSpace(raw)); err != nil || got != want {
+		if got, err := updateprogram.ParseUpdateURL(strings.TrimSpace(raw)); err != nil || got != want {
 			t.Errorf("%q: %q, %v", raw, got, err)
 		}
 	}
@@ -133,15 +108,15 @@ func TestUpdateSourceRefusesABadURL(t *testing.T) {
 			if h.selfUpdates() || h.updateURL() != "" {
 				t.Fatalf("still a source: %q", h.updateURL())
 			}
-			v := h.upd.view()
+			v := h.upd.View()
 			if v.CanUpdate || !strings.Contains(v.Why, "update.url") || !strings.Contains(v.Why, why) {
 				t.Fatalf("why_not %q, want %q", v.Why, why)
 			}
-			if _, err := h.upd.check(context.Background()); err == nil || asked != 0 {
+			if _, err := h.upd.Check(context.Background()); err == nil || asked != 0 {
 				t.Fatalf("checked anyway (%d requests): %v", asked, err)
 			}
-			err := h.upd.begin(context.Background(), false)
-			h.upd.logSource()
+			err := h.upd.Begin(context.Background(), false)
+			h.upd.LogSource()
 			b, _ := json.Marshal(v)
 			for _, text := range []string{string(b), logged.String(), i18n.Localize(err, i18n.Lang("en"))} {
 				if strings.Contains(text, "s3cret") {
@@ -209,13 +184,13 @@ func TestUpdateProxyOnlyForUpdates(t *testing.T) {
 	h.logger = log.New(&logged, "", 0)
 	pu, _ := url.Parse(proxy.URL)
 	h.cfg.Update.Proxy = "http://user:s3cret@" + pu.Host
-	h.upd.client = newUpdater(h).client // the hub's own client, not the test publisher's
+	h.upd.Client = newUpdater(h).Client // the hub's own client, not the test publisher's
 
-	r, err := h.upd.check(context.Background())
+	r, err := h.upd.Check(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := update.Download(context.Background(), h.upd.client, h.updateURL(), r.Manifest.Files[runtime.GOOS+"-"+runtime.GOARCH], t.TempDir()); err != nil {
+	if _, err := update.Download(context.Background(), h.upd.Client, h.updateURL(), r.Manifest.Files[runtime.GOOS+"-"+runtime.GOARCH], t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
 	asked, auth := proxy.requests()
@@ -232,8 +207,8 @@ func TestUpdateProxyOnlyForUpdates(t *testing.T) {
 	if asked, _ := proxy.requests(); len(asked) != 2 {
 		t.Fatalf("another client went through the update proxy: %v", asked)
 	}
-	v := h.upd.view()
-	h.upd.logSource()
+	v := h.upd.View()
+	h.upd.LogSource()
 	b, _ := json.Marshal(v)
 	if v.UpdateProxy != "http://"+pu.Host || strings.Contains(string(b), "s3cret") || strings.Contains(string(b), "user") {
 		t.Fatalf("the app's view of the proxy: %s", b)
@@ -252,13 +227,13 @@ func TestUpdateProxyThatDoesNotReadFailsChecks(t *testing.T) {
 	var logged bytes.Buffer
 	h.logger = log.New(&logged, "", 0)
 	h.cfg.Update.Proxy = "socks5://user:s3cret@proxy.example:1080"
-	h.upd.client = newUpdater(h).client
-	_, err := h.upd.check(context.Background())
+	h.upd.Client = newUpdater(h).Client
+	_, err := h.upd.Check(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "update.proxy") || strings.Contains(err.Error(), "s3cret") || asked != 0 {
 		t.Fatalf("checked around a proxy that does not read (%d requests): %v", asked, err)
 	}
-	h.upd.logSource()
-	b, _ := json.Marshal(h.upd.view())
+	h.upd.LogSource()
+	b, _ := json.Marshal(h.upd.View())
 	if !strings.Contains(string(b), "update.proxy") || strings.Contains(string(b), "s3cret") || strings.Contains(logged.String(), "s3cret") {
 		t.Fatalf("view %s, log %q", b, logged.String())
 	}
@@ -280,5 +255,140 @@ func TestNodePackagesFollowTheUpdateSource(t *testing.T) {
 	h.cfg.NodePackages = NodePackagesConfig{URL: "https://lan.example.com/dl"}
 	if c := h.devicesConfig(); c.NodePackagesURL != "https://lan.example.com/dl" || c.NodePackagesProxy != "" {
 		t.Fatalf("their own mirror: %+v", c)
+	}
+}
+
+// The hub of #8108: deployed from master 150 commits after v0.5.3, by deploy.sh with no publish.update_url.
+const (
+	behindHubVersion = "v0.5.3-150-gc0908bfa8-202611141806"
+	behindHubBuild   = "202611141806"
+)
+
+// behindHub is a hub of behindHubVersion whose build reads its releases from p, logging into the returned lines.
+func behindHub(t *testing.T, p *fakePublisher) (*Hub, *syncLog) {
+	t.Helper()
+	h, _, _, _ := updatingHub(t, p, update.Release)
+	h.build = update.Make(behindHubVersion, update.Release, behindHubBuild, p.srv.URL+"/dl")
+	h.version = h.build.Version
+	logs := &syncLog{}
+	h.logger = log.New(logs, "", 0)
+	return h, logs
+}
+
+const behindLog = "looks stopped"
+
+// A source whose newest release is older than the hub and than the release the hub's code contains (the publish
+// site's dl/, frozen on 2026-11-07) says so in GET /api/v1/hub/update, with the source in effect and its newest
+// release, instead of only "up to date" (#8108). The fields there before stay as they were.
+func TestUpdateSourceBehind(t *testing.T) {
+	p := newPublisher(t, "v0.1.17-177-g563f7fde5b-202611071005", 202611071005)
+	h, logs := behindHub(t, p)
+	if _, err := h.upd.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	v, raw := getUpdate(t, h.upd)
+	if !v.SourceBehind || raw["source_behind"] != true {
+		t.Fatalf("source_behind = %v (raw %v), want true", v.SourceBehind, raw["source_behind"])
+	}
+	if v.Latest == nil || v.Latest.Version != "v0.1.17-177-g563f7fde5b-202611071005" || v.Latest.Build != 202611071005 || v.Latest.Newer {
+		t.Fatalf("latest = %+v, want the source's newest release, not newer", v.Latest)
+	}
+	if v.UpdateURL != p.srv.URL+"/dl" || v.UpdateFrom != updateFromBuild || v.State != "idle" || !v.CanUpdate {
+		t.Fatalf("update_url = %q from %q, state %q, can_update %v", v.UpdateURL, v.UpdateFrom, v.State, v.CanUpdate)
+	}
+	if n := logs.about(behindLog); n != 1 {
+		t.Fatalf("logged the stopped source %d times: %v", n, logs.lines)
+	}
+	line := logs.lines[0]
+	for _, want := range []string{p.srv.URL + "/dl", "(built in)", "v0.1.17-177-g563f7fde5b-202611071005", behindHubVersion, "hub.json update.url sets another"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("the log line does not say %q: %s", want, line)
+		}
+	}
+}
+
+// A source as new as the hub, newer, or holding the release the hub's code starts from (GitHub Releases for a hub
+// deployed from master after v0.5.3) reports and logs nothing new: no source_behind field at all.
+func TestUpdateSourceNotBehind(t *testing.T) {
+	for _, c := range []struct {
+		name, version string
+		build         int64
+		newer         bool
+	}{
+		{"equal", behindHubVersion, 202611141806, false},
+		{"newer", "0.5.4", 202611150900, true},
+		{"the release the hub's code starts from", "0.5.3", 202611140822, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := newPublisher(t, c.version, c.build)
+			h, logs := behindHub(t, p)
+			for range 2 {
+				if _, err := h.upd.Check(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			v, raw := getUpdate(t, h.upd)
+			if _, ok := raw["source_behind"]; ok || v.SourceBehind {
+				t.Fatalf("source_behind = %v for a current source", raw["source_behind"])
+			}
+			if v.Latest == nil || v.Latest.Build != c.build || v.Latest.Newer != c.newer {
+				t.Fatalf("latest = %+v, want build %d newer %v", v.Latest, c.build, c.newer)
+			}
+			if n := logs.about(behindLog); n != 0 {
+				t.Fatalf("logged a current source as stopped: %v", logs.lines)
+			}
+		})
+	}
+}
+
+// The log line comes once per source and newest release, not at every hourly check (or install script's re-read):
+// again when the source's newest release or the source itself changes, and again after the source caught up and fell
+// behind once more.
+func TestUpdateSourceBehindLogsOnce(t *testing.T) {
+	frozen := newPublisher(t, "v0.1.17-177-g563f7fde5b-202611071005", 202611071005)
+	h, logs := behindHub(t, frozen)
+	u := h.upd
+	ctx := context.Background()
+	check := func() {
+		t.Helper()
+		if _, err := u.Check(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		check()
+	}
+	u.ReleaseRead = u.ReleaseRead.Add(-2 * releaseFreshFor) // an install script reads latest.json again
+	u.freshRelease(ctx)
+	if n := logs.about(behindLog); n != 1 {
+		t.Fatalf("three checks and a re-read logged the stopped source %d times: %v", n, logs.lines)
+	}
+
+	// hub.json update.url names another copy, as stopped: said again, as hub.json's.
+	other := newPublisher(t, "0.4.0", 202611080000)
+	u.Client = other.srv.Client()
+	h.cfg.Update.URL = other.srv.URL + "/dl"
+	check()
+	check()
+	if n := logs.about(behindLog); n != 2 {
+		t.Fatalf("a new stopped source logged %d times in all: %v", n, logs.lines)
+	}
+	if last := logs.lines[len(logs.lines)-1]; !strings.Contains(last, other.srv.URL+"/dl (hub.json update.url)") || !strings.Contains(last, "0.4.0") {
+		t.Fatalf("the second line does not name hub.json's source and its release: %s", last)
+	}
+
+	// The source catches up, then falls behind again on the same release: said again.
+	current := newPublisher(t, "0.5.3", 202611140822)
+	u.Client = current.srv.Client()
+	h.cfg.Update.URL = current.srv.URL + "/dl"
+	check()
+	if v := u.View(); v.SourceBehind {
+		t.Fatal("source_behind stayed after the source caught up")
+	}
+	u.Client = other.srv.Client()
+	h.cfg.Update.URL = other.srv.URL + "/dl"
+	check()
+	if n := logs.about(behindLog); n != 3 {
+		t.Fatalf("falling behind again logged %d times in all: %v", n, logs.lines)
 	}
 }

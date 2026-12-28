@@ -113,9 +113,9 @@ function indentChoices(scope: "web:regular" | "web:compact"): UIPlacementIndentC
 }
 
 function makePlacements(overrides: UIPlacementBucket[] = [], choices?: UIPlacementIndentChoices[]): PublicPlacements {
-  const entries = Object.keys(sidebarConversationsPlacementBinding.entries).map((id) => ({
+  const entries = Object.entries(sidebarConversationsPlacementBinding.entries).map(([id, entry]) => ({
     id: uIPlacementID(id),
-    visibility: "pinned" as const,
+    visibility: entry.defaultVisibility,
     binding: { hosts: ["web"] },
   }));
   const baseBucket: UIPlacementBucket = { scope: GLOBAL, region_id: CONV_REGION, limit: 5, entries };
@@ -445,5 +445,7 @@ describe("Sidebar real conversation indent grid DOM & CSS contract", () => {
     expect(css).toContain('[data-conv-indent="dot"] { --conv-row-indent: max(var(--sidebar-indent), calc(var(--space-indent-unit) * var(--conv-row-u, 0))); }');
     expect(css).toContain('[data-conv-indent="dot"] [data-conv-leading] { width: auto; margin-inline-start: calc(var(--sidebar-indent) * -1); }');
     expect(css).toContain('[data-conv-indent="dot"] .sidebar-conversation-children');
+    expect(css).toContain('[data-conv-indent="dot"] .sidebar-direction-children');
+    expect(css).toContain('[data-conv-indent="dot"] .sidebar-direction-children::before');
   });
 });

@@ -101,6 +101,11 @@
           "minimum": 0,
           "description": "The number drawn: the counted rows, as many as keys lists plus more."
         },
+        "bot_homes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many of n are bots' open Home Chats (Session.bot.home, #42034): clients showing bots in their own section subtract this from n. Absent when 0."
+        },
         "keys": {
           "type": "array",
           "maxItems": 200,

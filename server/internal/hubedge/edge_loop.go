@@ -27,7 +27,7 @@ const (
 	defaultStandbyWait  = 90 * time.Second  // a new binary starts and checks itself (config, database)
 	defaultReleaseWait  = 20 * time.Second  // the old slot stops (the hub's own stop budget is 8 s)
 	defaultActivateWait = 120 * time.Second // the new slot migrates its database and listens
-	defaultConfirmWait  = 3 * time.Minute   // an update's new slot confirms it (selfupdate.go: 2 minutes)
+	defaultConfirmWait  = 3 * time.Minute   // an update's new slot confirms it (updateConfirmIn: 2 minutes)
 	maxWaiting          = 4096              // connections held at once (the socket unit's backlog)
 	maxFailedStarts     = 5                 // the active slot dying this many times in a row ends the edge (the service manager takes over)
 )
@@ -54,6 +54,7 @@ type regReq struct {
 
 type holdReq struct {
 	hold bool
+	kind string
 	done chan error
 }
 
@@ -511,7 +512,7 @@ func (e *edge) switchTo(r switchReq) error {
 
 // unconfirmed restores the preceding build unless the serving candidate has committed.
 func (e *edge) unconfirmed() error {
-	build := e.confirmBuild
+	build, gen := e.confirmBuild, e.confirmHandoverGen
 	e.clearConfirm()
 	if e.ctx.Err() != nil || e.o.RestoreUpdate == nil {
 		return nil
@@ -530,8 +531,6 @@ func (e *edge) unconfirmed() error {
 	}
 	e.o.Logf("hub edge: the update to build %d was not confirmed within %s: going back", build, e.o.ConfirmWait)
 	e.retry, e.retryBinary, e.failures = nil, "", 0
-	gen := e.confirmHandoverGen
-	e.confirmHandoverGen = 0
 	e.setRollbackWithHandover(binary, e.previousBuild, gen)
 	return e.restart(binary)
 }
@@ -733,8 +732,11 @@ func (e *edge) handleExtEvent(ev extEvent) error {
 
 func (e *edge) handleHold(h holdReq) error {
 	// An external deploy stops its old container after Hold and before
-	// SwitchSlot. Check the serving slot while it can still answer.
-	if old := e.current(); h.hold && e.o.ExternalSlots && old != nil {
+	// SwitchSlot. Check the serving slot while it can still answer, except for
+	// an explicit deployment: like the later switch phases, it may interrupt
+	// work owned by the retiring slot. Planned and legacy holds send no
+	// KindDeploy and keep the conservative idle gate.
+	if old := e.current(); h.hold && e.o.ExternalSlots && old != nil && h.kind != KindDeploy {
 		if err := e.checkIdle(old); err != nil {
 			return err
 		}

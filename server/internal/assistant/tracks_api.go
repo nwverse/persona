@@ -19,7 +19,7 @@ import (
 // trackRoutes binds the tracks and kinds routes and a space's supervisor (service.go calls it), on a component that
 // holds only its Host, then the tracks' other routes.
 func (s *Service) trackRoutes() {
-	trackapi.New(&trackAPIHost{s}).Routes()
+	trackapi.New(&trackAPIHost{s}, trackapi.WithMessages(s)).Routes()
 	s.trackSpaceMDRoutes()      // track_space_md.go
 	s.trackConversationRoutes() // track_conversations.go
 }

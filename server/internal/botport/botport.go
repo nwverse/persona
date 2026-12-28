@@ -51,6 +51,8 @@ type Client interface {
 	// ChatKind is a group chat's chat_mode and group_message_type (GET /open-apis/im/v1/chats/:chat_id): "topic" /
 	// "thread" for a topic group chat.
 	ChatKind(ctx context.Context, chatID string) (chatMode, groupMessageType string, err error)
+	// InChat checks membership as the bot itself. Reading chat metadata alone does not prove membership.
+	InChat(ctx context.Context, chatID string) (bool, error)
 	Recall(ctx context.Context, messageID string) error
 	UpdateCard(ctx context.Context, messageID, card string) error
 	Message(ctx context.Context, messageID string) ([]botcard.Item, error)
@@ -316,15 +318,6 @@ func NewUserAuth(accounts, open string, httpClient *http.Client) larksyncwire.Us
 		return nil
 	}
 	return provided.Sync.NewUserAuth(accounts, open, httpClient)
-}
-
-// NewSyncer is one binding's reader of the user sync (nil when the module is not provided); now is the clock (nil:
-// time.Now).
-func NewSyncer(httpClient *http.Client, now func() time.Time) larksyncwire.Syncer {
-	if provided == nil || provided.Sync.NewSyncer == nil {
-		return nil
-	}
-	return provided.Sync.NewSyncer(httpClient, now)
 }
 
 // NewSyncService constructs the Lark user sync service for host (nil when the module is not provided).

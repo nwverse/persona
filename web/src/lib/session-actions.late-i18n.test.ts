@@ -16,13 +16,13 @@ describe("session action text with a late catalog", () => {
 
     await initI18n("en");
 
-    expect(t("lib-session-actions.mode_default")).toBe("Default permissions");
-    expect(actions.modeTitle("default")).toBe("Default permissions");
+    expect(t("lib-session-actions.mode_default")).toBe("Ask per request");
+    expect(actions.modeTitle("default")).toBe("Ask per request");
     expect(actions.effortTitle("high")).toBe("High");
     expect(actions.effortTitle("auto")).toBe("Default");
     expect(actions.listedModeOption("default")).toMatchObject({
-      title: "Launcher default",
-      detail: "Its own approval settings decide what it asks, and may already allow everything",
+      title: "Computer’s setting",
+      detail: "The approval settings on this computer decide what it asks, and may already allow everything",
     });
     expect(actions.bypassWarning()).toBe("Full access: edits files and runs commands without asking");
     expect(routines.modeLabel("plan")).toBe("Plan mode");
@@ -40,7 +40,7 @@ describe("session action text with a late catalog", () => {
     const rows = header.modeMenuItems(session, () => {});
     expect(rows[0]).toMatchObject({
       key: "default",
-      label: "Default permissions",
+      label: "Ask per request",
       detail: "Asks before editing files or running commands",
     });
     expect(rows.some((row) => row.label.startsWith("lib-session-actions."))).toBe(false);

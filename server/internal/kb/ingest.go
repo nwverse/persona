@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/managerconf"
 )
 
@@ -57,6 +58,7 @@ type ingestIntent struct {
 	ReceiptDelta   *archiveDelta[messageReceiptEntries]        `json:"receipt_delta,omitempty"`
 	RetentionDelta *archiveDelta[map[string]map[string]string] `json:"retention_delta,omitempty"`
 	RetentionRule  *string                                     `json:"retention_rule,omitempty"` // default rule when creating a ledger, including ""
+	Event          *kbwire.DurableEvent                        `json:"event,omitempty"`
 }
 
 // ingestLine is a line Ingest writes, with its deciding rule (the ledger's) and whether it is late: older than lines
@@ -116,6 +118,31 @@ func (s *Store) readReceipts(id string) (messageReceipts, bool, error) {
 		return messageReceipts{}, false, err
 	}
 	return r, true, nil
+}
+
+// ingestStateView runs under chatMu and returns a read-only cached view of receipts without cloning or scanning
+// every historical receipt on disk. Callers validate cut-expired IDs lazily for the messages in the incoming batch.
+func (s *Store) ingestStateView(source string, sc SourceChat) (*Chat, bool, receiptView, error) {
+	id := ChatID(source, sc.ID)
+	if err := s.recoverIngest(id); err != nil {
+		return nil, false, receiptView{}, err
+	}
+	rv, err := s.receiptView(source, sc.ID, id)
+	if err != nil {
+		return nil, false, receiptView{}, err
+	}
+	var c Chat
+	exists, err := readJSON(s.entityPath(KindChat, id), &c)
+	if err != nil {
+		return nil, false, rv, err
+	}
+	if exists && (c.Source != source || c.SourceID != sc.ID) {
+		return nil, false, rv, fmt.Errorf("archive identity mismatch for %s", id)
+	}
+	if !exists {
+		c = Chat{ID: id, Source: source, SourceID: sc.ID, Kind: sc.Kind, Name: sc.Name, Created: time.Now().UTC()}
+	}
+	return &c, exists, rv, nil
 }
 
 // ingestState runs under chatMu. Live ingestion and alignment repairs also hold ingestMu;
@@ -225,7 +252,7 @@ func (s *Store) recoverIngestLocked(id string) error {
 	if err := json.Unmarshal(in.Meta, &c); err != nil {
 		return err
 	}
-	if in.ChatID != id || c.ID != id || !in.validFor(&c) {
+	if in.ChatID != id || c.ID != id || !in.validFor(&c) || !in.validSourceEvent(&c) {
 		return fmt.Errorf("invalid archive recovery for %s", id)
 	}
 	for day := range in.Days {
@@ -233,7 +260,11 @@ func (s *Store) recoverIngestLocked(id string) error {
 			return fmt.Errorf("invalid archive day %q", day)
 		}
 	}
-	return s.finishIngestLocked(&in, &c, true)
+	if err := s.finishIngestLocked(&in, &c, true); err != nil {
+		return err
+	}
+	s.bumpCountsVersion()
+	return nil
 }
 
 func (in *ingestIntent) validFor(c *Chat) bool {
@@ -296,6 +327,11 @@ func (s *Store) finishIngestLocked(in *ingestIntent, c *Chat, recovering bool) e
 			}
 		}
 	}
+	if in.Event != nil && s.recordEvents() {
+		if err := s.publishSourceEvent(*in.Event); err != nil {
+			return err
+		}
+	}
 	if err := os.Remove(s.path(KindChat, in.ChatID, ingestJournal)); err != nil {
 		return err
 	}
@@ -313,6 +349,11 @@ func (s *Store) installIngestLocked(in *ingestIntent, c *Chat) error {
 	if s.archiveClosed {
 		return errArchiveClosed
 	}
+	if s.recordEvents() {
+		if err := s.prepareSourceEvent(in); err != nil {
+			return err
+		}
+	}
 	if in.Version == 1 {
 		in.Receipts.Gen++
 	}
@@ -327,6 +368,7 @@ func (s *Store) installIngestLocked(in *ingestIntent, c *Chat) error {
 }
 
 func (s *Store) replaceReceiptBaseline(id string, raw []byte) error {
+	defer s.receiptsCache.drop(id)
 	return replaceArchiveBaseline(s.path(KindChat, id, ingestReceipts), s.path(KindChat, id, ingestReceiptLog), raw, s.writeIngest)
 }
 
@@ -339,7 +381,9 @@ func (s *Store) commitIngest(c *Chat, lines []ingestLine, receipts archiveDelta[
 	defer func() {
 		s.unlockArchive()
 		if err == nil {
-			s.notify(KindChat, c.ID, "messages")
+			if len(lines) != 0 || len(receipts.Entries.IDs) != 0 || len(receipts.Entries.Lines) != 0 {
+				s.notify(KindChat, c.ID, "messages")
+			}
 			s.notify(KindChat, c.ID, "metadata")
 		}
 	}()
@@ -351,6 +395,17 @@ func (s *Store) commitIngest(c *Chat, lines []ingestLine, receipts archiveDelta[
 	}
 	if _, err := s.settleChatLocked(c.ID); err != nil {
 		return err
+	}
+	if len(lines) == 0 && len(receipts.Entries.IDs) == 0 && len(receipts.Entries.Lines) == 0 {
+		// A metadata-only source change has no receipt delta. Freeze the
+		// current generation under the archive locks, including after pruning.
+		var header struct {
+			Gen uint64 `json:"gen"`
+		}
+		if _, err := readJSON(s.path(KindChat, c.ID, ingestReceipts), &header); err != nil {
+			return err
+		}
+		receipts.Gen = header.Gen
 	}
 	in := ingestIntent{Version: 2, ChatID: c.ID, ReceiptDelta: &receipts, Days: map[string][]byte{}}
 	zone := s.zoneLocked()
@@ -391,21 +446,26 @@ func (s *Store) commitIngest(c *Chat, lines []ingestLine, receipts archiveDelta[
 		if update := s.applyLedger(c.ID, usual, notes); update != nil {
 			in.RetentionDelta = &update.delta
 			if update.create {
-				in.RetentionRule = &update.ledger.Rule
+				in.RetentionRule = &update.rule
 			}
 		}
 	}
 	current := map[string]json.RawMessage{}
-	if _, err := readJSON(s.entityPath(KindChat, c.ID), &current); err != nil {
+	existed, err := readJSON(s.entityPath(KindChat, c.ID), &current)
+	if err != nil {
 		return err
 	}
 	incoming := protectedEntity(c, &c.Tagging, current, false)
+	archiveChatFields.compose(incoming, current)
 	in.Meta, err = json.MarshalIndent(incoming, "", "  ")
 	if err != nil {
 		return err
 	}
 	if err := s.installIngestLocked(&in, c); err != nil {
 		return err
+	}
+	if !existed {
+		s.bumpCountsVersion()
 	}
 	*c = Chat{}
 	if err := json.Unmarshal(in.Meta, c); err != nil {

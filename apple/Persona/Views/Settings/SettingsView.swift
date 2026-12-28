@@ -13,10 +13,18 @@ struct SettingsView: View {
     @Environment(\.shell) private var shell
     /// Shown as a sheet without the shell (the iPad's, `PadRoutes`): the same × to close it.
     @Environment(\.settingsSheet) private var inSheet
+    @Environment(\.horizontalSizeClass) private var widthClass
     @Environment(AppModel.self) private var model
     @State private var confirmUnpair = false
     @State private var showPair = false
+    #if os(iOS)
+    @State private var settingsFitsBeside = true
+    #endif
     @State private var search = ""
+    @State private var activePage: AnyHashable?
+    #if os(iOS) && canImport(PersonaIntegrations)
+    @State private var integrationsHost = IntegrationsHost()
+    #endif
     #if !os(iOS)
     @State private var searchResults: [SettingsEntry] = []
     @State private var plugins: [HubExtension]?
@@ -34,9 +42,10 @@ struct SettingsView: View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("SettingsView")
         #endif
-        // By value, every page: in the split (the iPad's sheet) they open beside the list, not inside its column, through
-        // `settingsPath` (`SettingsListLink`, #12035).
-        SplitNavigation(path: Bindable(model).settingsPath, destinations: SettingsDestinations()) {
+        // By value, every page: in the split (the iPad's sheet & unfolded iPhone Duo) they open beside the list, not
+        // inside its column, through `settingsPath` (`SettingsListLink`, #12035).
+        SplitNavigation(path: Bindable(model).settingsPath, listKey: "settings.list", destinations: SettingsDestinations(),
+                        keepSidebarOpenWhenEmpty: true) {
             Group {
                 #if os(iOS)
                 SettingsV2Home(search: $search, showPair: $showPair)
@@ -44,14 +53,18 @@ struct SettingsView: View {
                 legacySettingsList
                 #endif
             }
+            .environment(\.settingsActivePage, activePage)
+            .environment(\.settingsSelectPage) { activePage = $0 }
             .onChange(of: model.assistantManagerID) {
                 model.settingsPath = NavigationPath()
+                activePage = nil
                 #if !os(iOS)
                 plugins = nil
                 #endif
             }
             .onChange(of: model.hub?.id) {
                 model.settingsPath = NavigationPath()
+                activePage = nil
                 #if !os(iOS)
                 plugins = nil
                 #endif
@@ -81,14 +94,66 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showPair) { PairView() }
         } empty: {
+            #if os(iOS)
+            if settingsFitsBeside {
+                SplitPlaceholder(symbol: Theme.Icon.settings, title: String(localized: "Settings"), message: String(localized: "Choose an item on the left."))
+                    .navigationBarTitleDisplayMode(.large)
+            } else {
+                Color.clear
+                    .themedPage()
+                    .toolbar {
+                        if shell != nil || inSheet {
+                            SheetClose(id: "settings-detail-close") {
+                                model.shellSettings = false
+                            }
+                        }
+                    }
+            }
+            #else
             SplitPlaceholder(symbol: Theme.Icon.settings, title: String(localized: "Settings"), message: String(localized: "Choose an item on the left."))
-                #if os(iOS)
-                // Under the pages the list opens (#12035): they keep their large titles, as on the phone, unless a page
-                // asks for an inline one.
-                .navigationBarTitleDisplayMode(.large)
-                #endif
+            #endif
         }
+        #if os(iOS)
+        // Auto-select the first category ONLY when side-by-side split fits (`fitsBeside`), never on portrait overlay
+        // where collapsing the sidebar immediately hides the category list (P0-5).
+        .onGeometryChange(for: Bool.self) { SplitColumns.fitsBeside(width: $0.size.width) } action: { fitsBeside in
+            settingsFitsBeside = fitsBeside
+            if fitsBeside {
+                autoSelectDefaultPageIfNeeded(widthClass: widthClass)
+            }
+        }
+        #endif
+        #if os(iOS) && canImport(PersonaIntegrations)
+        .environment(integrationsHost)
+        #endif
     }
+
+    #if os(iOS)
+    /// On regular-width split layouts (unfolded iPhone Duo landscape & iPad), automatically open the first category
+    /// when `settingsPath` is empty so the detail column immediately shows live Settings content instead of a blank
+    /// placeholder (matching Web Settings).
+    private func autoSelectDefaultPageIfNeeded(widthClass: UserInterfaceSizeClass?) {
+        guard widthClass == .regular, model.settingsPath.isEmpty else { return }
+        #if DEBUG
+        let d = UserDefaults.standard
+        let hasDebugTarget = d.string(forKey: "openAssistantPage") != nil
+            || d.bool(forKey: "openStorage")
+            || d.bool(forKey: "openNotificationSettings")
+            || d.bool(forKey: "openMachines")
+            || d.bool(forKey: "openDevices")
+            || d.bool(forKey: "openHubUpdate")
+            || d.bool(forKey: "openManagers")
+            || d.bool(forKey: "openSentAsYou")
+            || d.bool(forKey: "openSkills")
+            || d.bool(forKey: "openExtensions")
+            || d.bool(forKey: "openChannels")
+        if hasDebugTarget { return }
+        #endif
+        let initial: SettingsPage = .models
+        activePage = AnyHashable(initial)
+        model.settingsPath = NavigationPath([initial])
+    }
+    #endif
 
     /// Under vertical side bars (iPhone Duo outer display / open landscape, including `PadRoutes` compact cover), use
     /// automatic placement instead of forcing `.navigationBarDrawer(displayMode: .always)`: forcing an always-pinned
@@ -130,6 +195,9 @@ struct SettingsView: View {
         .themedPage()
         .modifier(SettingsSearchable(text: $search, prompt: String(localized: "Search Settings")))
         .onChange(of: search) { searchResults = SettingsCatalog.search(search, for: model) }
+        .onChange(of: [model.hubFeatures, model.hub?.currentFeatures ?? []]) {
+            if !search.isEmpty { searchResults = SettingsCatalog.search(search, for: model) }
+        }
     }
 
     // MARK: Settings home's rows: the registry's core entries only (#13395, `SettingsRegistryTests`)
@@ -327,7 +395,7 @@ struct SettingsView: View {
         }
         else if d.bool(forKey: "openCodexSettings") { p.append(SettingsPage.codex) }
         else if d.bool(forKey: "openClaudeSettings") { p.append(SettingsPage.claude) } // with its Blocked Config Folders
-        else if d.bool(forKey: "openConnectorMail") || d.bool(forKey: "addMail") { p.append(SettingsPage.mail) }
+        else if d.bool(forKey: "openConnectorMail") || d.bool(forKey: "addMail") { p.append(SettingsPage.mail()) }
         else if d.bool(forKey: "openMessagesSettings") { p.append(SettingsPage.messages) }
         else if d.bool(forKey: "openConnectorFeishu") { p.append(SettingsPage.feishu()) }
         else if d.bool(forKey: "openConnectorGitHub") { p.append(SettingsPage.connector("github")) }
@@ -411,9 +479,11 @@ enum SettingsPage: Hashable {
     case repositories
     case launcherQuota(String)
     #endif
-    case persona, themeColor, style, colorScheme, language, assistant, claude, codex, agy, devices, phoneData, mail, feishuBot, messages, notifications, storage, translation, modelConfiguration
+    case persona, themeColor, style, colorScheme, language, assistant, claude, codex, agy, devices, phoneData, feishuBot, messages, notifications, storage, translation, modelConfiguration
     /// Settings › Connectors › This iPhone › iPhone Control: the guided setup (#8199).
     case iphoneSetup
+    /// Settings › Connectors › Mail; `manager`: whose accounts are read and updated (nil: the current assistant's).
+    case mail(manager: String? = nil)
     /// Settings › Connectors › the chat connector; `manager`: whose (Messages' Settings names the default's, whose
     /// account its chats follow; nil: the current assistant's).
     case feishu(manager: String? = nil)
@@ -469,8 +539,10 @@ enum SettingsPage: Hashable {
     /// Inbox Sources' relationship view (#5741), pushed from its Source Relationships row.
     case sourcesGraph
     /// Settings › Extensions › Extension Market, one plugin of a market, and the markets (docs/extensions/extensions.md「Extension marketplace」).
+    /// `pluginMarketFor(manager:)` and `marketExtension(..., manager:)` target a specific assistant instead of the current one.
     case pluginMarket
-    case marketExtension(market: String, id: String)
+    case pluginMarketFor(manager: String)
+    case marketExtension(market: String, id: String, manager: String? = nil)
     case pluginMarkets
     /// Settings › Channels, and one channel by its id (docs/extensions/channels.md).
     case channels
@@ -505,22 +577,49 @@ enum SettingsPage: Hashable {
 /// (MachineDetailRoute), and a machine's page its agents (SessionKey).
 private struct SettingsDestinations: ViewModifier {
     @Environment(AppModel.self) private var model
+    #if os(iOS)
+    @Environment(\.shell) private var shell
+    @Environment(\.settingsSheet) private var inSheet
+    @Environment(\.splitDetail) private var split
+    #endif
+
+    private func detailPage<V: View>(_ view: V) -> some View {
+        #if os(iOS)
+        view.splitDetailPage()
+            .toolbar {
+                // On regular-width Settings sheets (especially expanded portrait overlay where the sidebar collapses),
+                // always provide a leading close button so the user is never trapped on a detail page (P0-5).
+                if (shell != nil || inSheet), split != nil {
+                    SheetClose(id: "settings-detail-close") {
+                        model.shellSettings = false
+                    }
+                }
+            }
+        #else
+        view.splitDetailPage()
+        #endif
+    }
 
     func body(content: Content) -> some View {
         content
-            .navigationDestination(for: SettingsPage.self) { destination($0).splitDetailPage() }
-            .navigationDestination(for: AssistantProfileRoute.self) { $0.destination.splitDetailPage() }
-            .navigationDestination(for: MachineListRoute.self) { r in MachinesView(settingsScope: true, initialSection: r.section).splitDetailPage() }
-            .navigationDestination(for: ModelLaunchersRoute.self) { r in ModelLaunchersView(route: r).splitDetailPage() }
-            .navigationDestination(for: DiscoveredToolsRoute.self) { _ in DiscoveredToolsView().splitDetailPage() }
-            .navigationDestination(for: ModelPurposeRoute.self) { r in ModelPurposeEditorView(purposeID: r.id).splitDetailPage() }
-            .navigationDestination(for: ModelLauncherRoute.self) { r in ModelLauncherDetailView(name: r.name).splitDetailPage() }
-            .navigationDestination(for: MachineDetailRoute.self) { r in MachineDetailView(ref: r.ref).splitDetailPage() }
-            .navigationDestination(for: MachineUsageMapRoute.self) { r in UsageMapView(route: r).splitDetailPage() }
-            .navigationDestination(for: TerminalsRoute.self) { r in TerminalsView(only: r.machine).splitDetailPage() }
-            .navigationDestination(for: HomeTerminalRoute.self) { r in HomeTerminalView(initialMachine: r.machine, initialTerminal: r.terminal).splitDetailPage() }
-            .navigationDestination(for: MessagesChatsRoute.self) { r in MessagesChatListView(manager: r.manager).splitDetailPage() }
-            .navigationDestination(for: MessagesThreadRoute.self) { r in MessagesThreadView(id: r.id, name: r.name, manager: r.manager).splitDetailPage() }
+            .navigationDestination(for: SettingsPage.self) { detailPage(destination($0)) }
+            #if os(iOS) && canImport(PersonaIntegrations)
+            .navigationDestination(for: IntegrationDetailRoute.self) { route in
+                detailPage(IntegrationDetailDestinationView(route: route))
+            }
+            #endif
+            .navigationDestination(for: AssistantProfileRoute.self) { detailPage($0.destination) }
+            .navigationDestination(for: MachineListRoute.self) { r in detailPage(MachinesView(settingsScope: true, initialSection: r.section)) }
+            .navigationDestination(for: ModelLaunchersRoute.self) { r in detailPage(ModelLaunchersView(route: r)) }
+            .navigationDestination(for: DiscoveredToolsRoute.self) { _ in detailPage(DiscoveredToolsView()) }
+            .navigationDestination(for: ModelPurposeRoute.self) { r in detailPage(ModelPurposeEditorView(purposeID: r.id)) }
+            .navigationDestination(for: ModelLauncherRoute.self) { r in detailPage(ModelLauncherDetailView(name: r.name)) }
+            .navigationDestination(for: MachineDetailRoute.self) { r in detailPage(MachineDetailView(ref: r.ref)) }
+            .navigationDestination(for: MachineUsageMapRoute.self) { r in detailPage(UsageMapView(route: r)) }
+            .navigationDestination(for: TerminalsRoute.self) { r in detailPage(TerminalsView(only: r.machine)) }
+            .navigationDestination(for: HomeTerminalRoute.self) { r in detailPage(HomeTerminalView(initialMachine: r.machine, initialTerminal: r.terminal)) }
+            .navigationDestination(for: MessagesChatsRoute.self) { r in detailPage(MessagesChatListView(manager: r.manager)) }
+            .navigationDestination(for: MessagesThreadRoute.self) { r in detailPage(MessagesThreadView(id: r.id, name: r.name, manager: r.manager)) }
             .navigationDestination(for: SessionKey.self) { key in ChatView(key: key).id(key).splitDetailPage(ownsBack: true) }
             .extensionPushDestination()
     }
@@ -553,14 +652,30 @@ private struct SettingsDestinations: ViewModifier {
             #else
             EmptyView()
             #endif
-        case .mail: MailSettingsGate { MailAccountsView(inSheet: false) }
+        case .mail(let manager): MailSettingsGate(manager: manager) { MailAccountsView(inSheet: false, manager: manager) }
         case .feishu(let manager): FeishuConnectorView(manager: manager)
         case .connector(let id, let manager):
-            if id == "imessage" { MessagesConnectorView(manager: manager ?? model.assistantManagerID) } else { HubConnectorView(id: id, manager: manager) }
+            if id == "mail" {
+                MailSettingsGate(manager: manager) { MailAccountsView(inSheet: false, manager: manager) }
+            } else if id == "imessage" {
+                MessagesConnectorView(manager: manager ?? model.assistantManagerID)
+            } else {
+                HubConnectorView(id: id, manager: manager)
+            }
         case .feishuBot: LarkBotGate { FeishuBotView() }
         #if os(iOS)
-        case .health: WorkoutReportSettingsView()
-        case .meetings: MeetingSettingsView()
+        case .health:
+            if model.loadsHealth { WorkoutReportSettingsView() } else { Text("Health is switched off.") }
+        case .meetings:
+            if RecordingModule.allowance.offersWrites {
+                MeetingSettingsView()
+            } else {
+                ModuleOffPage(
+                    title: String(localized: "Meetings"),
+                    line: String(localized: "Meeting recording is off on this hub."),
+                    installExtensionID: "recording"
+                )
+            }
         case .alarms: AlarmsPage()
         case .v2Category(let category): SettingsV2CategoryView(category: category)
         case .repositories: RepositoriesCatalogPage()
@@ -581,7 +696,7 @@ private struct SettingsDestinations: ViewModifier {
         case .hubs, .sshTunnel, .inAppTunnel, .localProxy, .cloudflareAccess, .hubAddresses, .managers, .manager,
              .integrations, .connectors, .sent, .hub, .sharingLinks, .publishedPages, .skills, .plugins, .plugin,
              .extensionSlot, .pluginPage, .subscriptions, .inboxSources, .sourcesGraph, .pluginMarket,
-             .marketExtension, .pluginMarkets, .channels, .channel:
+             .pluginMarketFor, .marketExtension, .pluginMarkets, .channels, .channel:
             servicePage(page)
         }
     }
@@ -685,7 +800,8 @@ private struct SettingsDestinations: ViewModifier {
             ExtensionPageView(plugin: SubscriptionsUI.id, ui: SubscriptionsUI.page, title: String(localized: "Inbox Sources"), manager: model.assistantManagerID)
         case .sourcesGraph: SourcesGraphView(manager: model.assistantManagerID)
         case .pluginMarket: ExtensionMarketView()
-        case .marketExtension(let market, let id): MarketExtensionDetailView(market: market, id: id)
+        case .pluginMarketFor(let manager): ExtensionMarketView(manager: manager)
+        case .marketExtension(let market, let id, let manager): MarketExtensionDetailView(market: market, id: id, manager: manager)
         case .pluginMarkets: ExtensionMarketsView()
         case .channels: ChannelsView()
         case .channel(let id, let manager):
@@ -707,6 +823,8 @@ struct PhoneDataView: View {
     @State private var statuses: [PhoneDataSource: PhoneAuthStatus] = [:]
     @State private var enabled: [PhoneDataSource: Bool] = [:]
     @State private var asking: PhoneDataSource?
+    @State private var relayRequests: [DeviceRelayConsentRequest] = []
+    @State private var relayApprovedCount = 0
     @StoredValue(ClipboardOffer.enabledKey) private var offerClipboard = false
 
     var body: some View {
@@ -717,7 +835,7 @@ struct PhoneDataView: View {
             if PhoneExtraModule.controlEntry.isOffered { IPhoneSetupEntry() }
             #endif
             Section {
-                ForEach(PhoneDataSource.onThisDevice) { s in
+                ForEach(PhoneDataSource.onThisDevice.filter { $0 != .health || model.loadsHealth }) { s in
                     HStack(spacing: Theme.Space.m) {
                         SourceIcon(source: s)
                         VStack(alignment: .leading, spacing: Theme.Space.xxs) {
@@ -744,6 +862,43 @@ struct PhoneDataView: View {
                 Text("Persona can read the data you turn on through phone_* tools; writes such as new events or reminders ask you on the phone first. Turning one on requests system permission; if you denied it before, you'll go to Settings. The hub can reach the phone only while Persona is in the foreground (or just moved to the background). iOS doesn't expose Messages, Notes, or third-party app data.")
                 #endif
             }
+            if (model.loadsHealth || relayConsentPreview),
+               model.hub?.activeHealthRelayRoute != nil || relayConsentPreview,
+               !relayRequests.isEmpty || relayApprovedCount > 0 || relayConsentPreview {
+                Section {
+                    ForEach(relayRequests) { request in
+                        VStack(alignment: .leading, spacing: Theme.Space.s) {
+                            Text("A connected assistant is asking to read Apple Health while Persona is open.")
+                                .font(Theme.Font.body)
+                            HStack(spacing: Theme.Space.m) {
+                                Spacer()
+                                Button("Deny", role: .cancel) { cancel(request.key) }
+                                    .lineLimit(1)
+                                Button("Allow") { approveRequest(request.key) }
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, Theme.Space.xxs)
+                    }
+                    if relayApprovedCount > 0 {
+                        HStack {
+                            Text("Allowed assistant connections on this Hub")
+                                .font(Theme.Font.label)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(verbatim: "\(relayApprovedCount)")
+                                .font(Theme.Font.label)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button("Stop Assistant Health Access", role: .destructive, action: stop)
+                            .lineLimit(1)
+                    }
+                } header: {
+                    Text("Assistant Health Access")
+                } footer: {
+                    Text("Allowed installations can request read-only summaries, records, changes and workouts while Persona is open. Persona never writes to Apple Health through this relay and never sends workout routes or heart-rate series.")
+                }
+            }
             #if os(iOS)
             // Sending the phone's clipboard to a computer (#3064): offered when the app comes back after copying.
             Section {
@@ -765,11 +920,30 @@ struct PhoneDataView: View {
         .themedPage()
         .navigationTitle(ConnectorText.device)
         .navigationBarTitleDisplayMode(.inline) // like the other connectors' pages
-        .task { refresh() }
+        .task {
+            refresh()
+            await reloadRelayConsent()
+        }
         // Back from the system's Settings, where a permission may have been given or taken away.
-        .onChange(of: phase) { _, p in if p == .active { refresh() } }
+        .onChange(of: phase) { _, p in
+            if p == .active {
+                refresh()
+                Task { await reloadRelayConsent() }
+            }
+        }
         // Re-read if background HealthKit lost-flag recovery restores access while this page is open.
         .onReceive(NotificationCenter.default.publisher(for: .phoneAccessAnswered)) { _ in refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .healthRelayConsentChanged)) { _ in
+            Task { await reloadRelayConsent() }
+        }
+    }
+
+    private var relayConsentPreview: Bool {
+        #if DEBUG
+        UserDefaults.standard.bool(forKey: "health-relay-consent-preview")
+        #else
+        false
+        #endif
     }
 
     private func isOn(_ s: PhoneDataSource) -> Bool {
@@ -780,20 +954,70 @@ struct PhoneDataView: View {
         statuses[s] ?? PhoneAuthorization.status(s)
     }
 
+    private func cancel(_ key: DeviceRelayConsentKey) {
+        Task { await DeviceRelayConsent.shared.deny(key); await reloadRelayConsent() }
+    }
+
+    private func approveRequest(_ key: DeviceRelayConsentKey) {
+        Task { await DeviceRelayConsent.shared.approve(key); await reloadRelayConsent() }
+    }
+
+    private func stop() {
+        Task {
+            guard let route = model.hub?.activeHealthRelayRoute else { return }
+            await DeviceRelayConsent.shared.revokeRoute(route)
+            model.hub?.stopHealthRelay(notifyHub: true, forgetConsent: false)
+            model.refreshHealthRelays()
+            await reloadRelayConsent()
+        }
+    }
+
     private func refresh() {
-        for s in PhoneDataSource.onThisDevice { statuses[s] = PhoneAuthorization.status(s) }
+        for s in PhoneDataSource.onThisDevice where s != .health || model.loadsHealth { statuses[s] = PhoneAuthorization.status(s) }
+    }
+
+    @MainActor
+    private func reloadRelayConsent() async {
+        if relayConsentPreview {
+            let route = DeviceRelayRoute(accountID: "preview-account", hubID: "preview-hub", deviceID: "preview-device")
+            let key = DeviceRelayConsentKey(route: route, managerID: "preview-manager",
+                                            installationID: String(repeating: "p", count: 64), generation: 1,
+                                            channel: "health-read")
+            relayRequests = [DeviceRelayConsentRequest(key: key, requestedAt: Date())]
+            relayApprovedCount = 1
+            return
+        }
+        guard let route = model.hub?.activeHealthRelayRoute else {
+            relayRequests = []
+            relayApprovedCount = 0
+            return
+        }
+        relayRequests = await DeviceRelayConsent.shared.requests(for: route)
+        relayApprovedCount = await DeviceRelayConsent.shared.grants(for: route).count
     }
 
     private func set(_ s: PhoneDataSource, _ on: Bool) async {
+        guard s != .health || model.loadsHealth else { return }
         defer {
             model.registerPhone() // what the hub may call follows the switch
             #if os(iOS)
             if s == .location { BackgroundLocation.shared.apply() } // Location off: no Always session, no wakes (#13200)
+            if s == .health {
+                HealthSummaryObserver.shared.sync()
+                HealthSampleWatcher.shared.start()
+                model.workoutReports.syncObservation(for: model)
+            }
             #endif
         }
         guard on else {
             s.isEnabled = false
             enabled[s] = false
+            #if os(iOS)
+            if s == .health {
+                HealthBackgroundEligibility.shared.revokeActiveScope()
+                Task { await HealthOfflineCacheSync.shared.handleHealthSourceDisabled(model: model) }
+            }
+            #endif
             return
         }
         var st = statuses[s] ?? PhoneAuthorization.status(s)
@@ -803,9 +1027,21 @@ struct PhoneDataView: View {
             asking = nil
             statuses[s] = st
         }
+        guard s != .health || model.loadsHealth else { return }
         if st.isUsable {
             s.isEnabled = true
             enabled[s] = true
+            #if os(iOS)
+            if s == .health, let link = model.hub {
+                HealthBackgroundEligibility.shared.recordHello(
+                    group: link.group,
+                    hubID: link.hello.hubID,
+                    features: link.currentFeatures,
+                    isActiveHub: true,
+                    isDemo: link.isDemo
+                )
+            }
+            #endif
             Haptics.tap()
         } else if st == .unavailable {
             s.isEnabled = false
@@ -1761,10 +1997,20 @@ extension View {
 /// width) a `NavigationLink(value:)`, which pushes the page. In the split (the iPad's Settings sheet), where the list is a
 /// column beside the page, a button that opens the page through `settingsPath` (`splitOpen`), as the Agents list's rows
 /// do: a value link there showed its page by the split's own selection, outside the path, and no row on that page
-/// opened anything; a `List(selection:)` instead cleared the paths links and launch switches set.
+/// opened anything; a `List(selection:)` instead cleared the paths links and launch switches set. The Bots page's rows
+/// that open an Agent's chat use it too (`PersonalAgentListView`): the Agent console has that page in a split's column.
+#if os(iOS)
+extension EnvironmentValues {
+    @Entry var settingsActivePage: AnyHashable? = nil
+    @Entry var settingsSelectPage: ((AnyHashable) -> Void)? = nil
+}
+#endif
+
 struct SettingsListLink<Value: Hashable, Label: View>: View {
     #if os(iOS)
     @Environment(\.splitOpen) private var splitOpen
+    @Environment(\.settingsActivePage) private var activePage
+    @Environment(\.settingsSelectPage) private var selectPage
     #endif
     let value: Value
     let label: Label
@@ -1777,9 +2023,23 @@ struct SettingsListLink<Value: Hashable, Label: View>: View {
     var body: some View {
         #if os(iOS)
         if let splitOpen {
+            let selected = activePage == AnyHashable(value)
             // The label as a link draws it, and the whole width of the row to tap.
-            Button { splitOpen.open(value) } label: {
-                label.frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
+            Button {
+                selectPage?(AnyHashable(value))
+                splitOpen.open(value)
+            } label: {
+                label
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background {
+                        if selected {
+                            RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                                .fill(Theme.accentTint)
+                                .padding(.horizontal, -Theme.Space.s)
+                                .padding(.vertical, -Theme.Space.xs)
+                        }
+                    }
+                    .contentShape(.rect)
             }
             .buttonStyle(.plain)
         } else {

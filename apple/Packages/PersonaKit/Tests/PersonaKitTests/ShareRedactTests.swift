@@ -1,5 +1,5 @@
 import Foundation
-import PersonaKit
+@testable import PersonaKit
 import Testing
 
 struct ShareRedactTests {
@@ -265,17 +265,88 @@ struct ShareRedactTests {
     }
 
     @Test func handlesEmptyTextAndFindsAMatchNearTheEndOfALongTranscript() throws {
-        let empty = try ShareRedact.analyze("", options: .init(customTerms: [""]))
+        let empty = try ShareRedact.analyze("", options: .init(customTerms: [""]), until: nil)
         #expect(empty.matches.isEmpty)
         #expect(empty.slices(in: "").isEmpty)
         #expect(empty.summary.total == 0)
         let prefix = String(repeating: "Ordinary transcript line.\n", count: 2_000)
-        #expect(try ShareRedact.redactPlainText(prefix + Self.email) == prefix + "[email]")
+        #expect(try ShareRedact.redactPlainText(prefix + Self.email, until: nil) == prefix + "[email]")
     }
 
     @Test func anExpiredScanNeverProducesPartialRedaction() {
         #expect(throws: ShareRedact.ScanError.deadlineExceeded) {
             try ShareRedact.analyze(Self.email, until: .now - .milliseconds(1))
         }
+        // Expire deterministically mid-scan after early patterns have already matched.
+        let source = "Cookie: sid=demo\nUse \(Self.apiKey) and \(Self.email)"
+        var checks = 0
+        #expect(throws: ShareRedact.ScanError.deadlineExceeded) {
+            _ = try ShareRedact.analyze(source, isExpired: {
+                checks += 1
+                return checks > 3
+            })
+        }
+    }
+
+    @Test func scanErrorProvidesReadableDescription() {
+        let description = ShareRedact.ScanError.deadlineExceeded.localizedDescription
+        #expect(!description.contains("ScanError"))
+        #expect(!description.contains("["))
+        #expect(!description.isEmpty)
+    }
+
+    @Test func urlScannerStaysLinearOnLongNoSpaceSlashHeavyText() throws {
+        let payloads = [
+            String(repeating: "-/a", count: 6_666),
+            String(repeating: "./a", count: 6_666),
+            String(repeating: ",/a", count: 6_666),
+            String(repeating: ":/a", count: 6_666),
+            String(repeating: "中/a", count: 6_666),
+            String(repeating: "-/a", count: 17_333) + "?token=abc123",
+        ]
+        for payload in payloads {
+            let result = try ShareRedact.scanURLs(in: payload)
+            #expect(result.steps <= payload.utf16.count * 4,
+                    "URL scanning must scale linearly; steps=\(result.steps), utf16=\(payload.utf16.count)")
+            if payload.contains("?token=abc123") {
+                #expect(result.hits.count == 1)
+                #expect(result.hits[0].schemeLength == 0)
+                #expect(result.hits[0].range == NSRange(location: 1, length: payload.utf16.count - 1))
+            } else {
+                #expect(result.hits.isEmpty)
+            }
+        }
+    }
+
+    @Test func scansLongNoSpaceSlashHeavyTextAndFindsTrailingSecrets() throws {
+        let noise = String(repeating: "-/a", count: 6_666)
+        let customTerms = (0..<50).map { "ProjectCode\($0)" }
+        let source = noise
+            + " https://example.test/api?token=abc123"
+            + " /file?path=report.pdf&sig=\(Self.signature)"
+            + " \(Self.email) /Users/sample-user/doc.md ProjectCode49"
+        let options = ShareRedact.Options(customTerms: customTerms)
+        let result = try ShareRedact.analyze(source, options: options, until: nil)
+        #expect(result.summary.totalByCategory[.secrets] == 2)
+        #expect(result.summary.totalByCategory[.pii] == 1)
+        #expect(result.summary.totalByCategory[.networkPaths] == 1)
+        #expect(result.summary.totalByCategory[.custom] == 1)
+        let redacted = try ShareRedact.redactPlainText(source, options: options, until: nil)
+        #expect(redacted == noise
+            + " https://example.test/api?token=••••"
+            + " /file?path=report.pdf&sig=••••"
+            + " [email] ~/doc.md [redacted]")
+    }
+
+    @Test func handlesRepeatedUnclosedPrivateKeyHeadersWithoutDroppingValidKeys() throws {
+        let unclosed = String(repeating: "-----BEGIN PRIVATE KEY-----\n", count: 700)
+        let validKey = ["-----BEGIN OPENSSH PRIVATE KEY-----", "c3ludGhldGljLWZpeHR1cmU=", "-----END OPENSSH PRIVATE KEY-----"]
+            .joined(separator: "\n")
+        let source = unclosed + validKey + "\nDone"
+        let result = try ShareRedact.analyze(source, until: nil)
+        let match = try #require(result.matches.first)
+        #expect(result.matches.count == 1)
+        #expect(source[match.range] == validKey)
+        #expect(try ShareRedact.redactPlainText(source, until: nil) == unclosed + "••••\nDone")
     }
 }

@@ -158,6 +158,8 @@ When mainline hides the send button for an empty composer, attachment drafts sti
 - Build a mail server's dial address with `serverAddr`, never `fmt.Sprintf("%s:%d")`: a server set as an IPv6 literal (`2001:db8::1`, with or without brackets) needs brackets before the port; `2001:db8::1:993` is no address, for the dialer or in the `CONNECT` line to the Google proxy.
 - SMTPUTF8 is declared on `MAIL FROM` for the whole envelope, recipients included: a server that implements RFC 6531 refuses a non-ASCII address in `RCPT TO` unless `MAIL FROM` declared it, even when the sender's address is ASCII.
 - Check the capabilities the server advertises before using IMAP extensions: QQ Mail doesn't advertise LIST-EXTENDED and simply never answers a `LIST` with `RETURN`, so you can only wait for the timeout (`docs/extensions/mail.md` ("Known limitations")).
+- A successful keyword search can also return the entire mailbox. For QQ Mail, bypass TEXT for both ASCII and non-ASCII queries. Adding CHARSET alone cannot repair an ignored ASCII filter. Test a body-only decoy, a matching older header and an empty first page with a continuation.
+- A full MIME read can still lose data at the tool boundary. Check both renderings of multipart/alternative and reconstruct each decoded part from its byte offsets, including whitespace and characters crossing page boundaries.
 - A server answering "search succeeded, 0 results" doesn't mean there really are none: 163 returns 0 for any keyword `SEARCH` (`TEXT`, `BODY`, `SUBJECT`, `FROM`, Chinese or English, with or without `CHARSET UTF-8`); only conditions like `ALL` and dates work (tested 2026-11-03). So when a keyword search returns 0, match headers locally (`docs/extensions/mail.md` ("Known limitations")); tests simulate this kind of server with `blindSearch`.
 - 163 is also slow to fetch, slower and more erratic the older the mail: 200 summaries per page, 4 seconds for the newest page, 6 to 20 seconds after that, over 20 seconds for the page around message 1000 (tested 2026-11-03). One IMAP operation gets only 20 seconds (`withConn`), so finding headers and fetching summaries must be done in small batches, with time counted from the start of the operation, connecting included (#858); batches of 500 with time counted from the start of the scan time out.
 - A malformed IMAP `BODYSTRUCTURE` can close the connection mid-batch (#19436). Resume the summary page on a new
@@ -195,6 +197,11 @@ Review follow-up: the optional projection isn't a required field for a whole pag
 - Messages and the Inbox share drafts: putting the mode switch only in the Messages page isn't enough; when the Inbox restores an encrypted draft, it must not downgrade to a plain send. Cross-page, force-quit recovery and the old format of plain drafts need regression testing together. The new shell keeps hidden pages, and a hidden chat may still write back old input when scenePhase changes; only let the current page save, flush once at the visibility exit boundary, and restore from the shared outbox when it reappears.
 
 ## Lark Open Platform bots (`docs/extensions/bots.md`)
+
+- Group enrollment authorizes a destination but cannot prove current membership (#38328). Even a public
+  group the bot has left can have readable metadata. Check the bot's own membership and group type at
+  dispatch, bind approvals to the pairing, and check a reply's exact parent chat. Only a refusal before
+  the write can return a standing send to review. An unknown receipt must retain its send claim.
 
 - A card tap can receive a queue receipt while Codex is still working. Keep the card's message ID until the terminal event so a slow delivery or a second tap cannot publish a premature answer.
 
@@ -392,7 +399,7 @@ clock (`fakeClock` in `server/extensions/lark/larkcli/wake_test.go`), never with
 `POST /open-apis/search/v2/message` gives at most 100 distinct messages of a time window and then answers
 `has_more: false` as if that were all, or repeats hits and refuses page 5 with `1278001 invalid param`. A cursor moved to
 the window's end after the last page skips messages without an error. Treat an answer that reaches the limit as cut off,
-split the window, and save progress per window (`server/internal/modules/lark/larksync/search_messages.go`). A test fake
+split the window, and save progress per window (`server/extensions/lark/syncread/search_messages.go`). A test fake
 that pages through everything it holds hides this: give it the platform's limit.
 
 ## Mail refresh during account deletion (#31852)

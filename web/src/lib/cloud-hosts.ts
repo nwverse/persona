@@ -32,7 +32,7 @@ import type {
   CloudSpec,
   UnknownCloudSafety,
 } from "./extension-wire";
-import { cloudMachineID, parseCloudActionKind, parseCloudInstanceState, parseCloudRecoveryPhase, parseCloudSafety, parseCloudSnapshotState } from "./extension-wire";
+import { cloudMachineID, parseCloudActionKind, parseCloudInstanceState, parseCloudSafety, parseCloudSnapshotState } from "./extension-wire";
 
 // ── calls ──
 
@@ -71,6 +71,12 @@ export function cloudFailure(e: unknown): CloudFailure {
     };
   }
   return { code: "", error: errorText(e) };
+}
+
+/** Whether a failed write may have reached the provider all the same: the answer was late or lost, or the extension failed
+ *  without a reason of its own. A refusal in the provider's or the hub's vocabulary was decided. */
+export function lostAnswer(f: CloudFailure): boolean {
+  return ["", "deadline", "plugin_failed"].includes(f.code) && !(f.status && f.status >= 400 && f.status < 500);
 }
 
 const FALLBACK_CODES = new Set(["provider_off", "not_signed_in", "plugin_failed", "deadline", "capacity", "rate_limited", "already_bound", "not_bound", "unsupported", "invalid_state", "refused", "read_only"]);
@@ -447,18 +453,6 @@ export function vendorLabel(b: Pick<CloudBinding, "vendor" | "provider_name" | "
 
 // ── start and reconnect ──
 
-/** Whether the offline sheet offers Start and reconnect: bound, and the host offers start now. */
-export function canStartAndReconnect(cm: CloudMachine | null | undefined): boolean {
-  return !!cm?.bound && !cm.problem && hasAction(cm.host, "start");
-}
-
 export function startAndReconnectRequest(): CloudActionRequest {
   return { action: "start", confirm: true, reconnect: true };
-}
-
-/** The recovery's phase in words; failed carries its reason. */
-export function recoveryText(r: CloudRecovery): string {
-  if (r.phase === "failed") return r.error?.trim() ? t("machines-cloud.recovery_failed_reason", { error: r.error.trim() }) : t("machines-cloud.recovery_failed");
-  const phase = parseCloudRecoveryPhase(r.phase);
-  return typeof phase === "string" ? t(`machines-cloud.recovery_${phase}`) : phase.unknown;
 }

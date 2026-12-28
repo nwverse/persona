@@ -153,13 +153,9 @@ func TestWebBundleSingleOwnerAPI(t *testing.T) {
 		if resp.Code != http.StatusForbidden || !strings.Contains(resp.Body.String(), extwire.CodeWebBundleOwner) {
 			t.Fatalf("forwarded member request: got %d %s", resp.Code, resp.Body.String())
 		}
-		h.mesh.mu.Lock()
-		h.mesh.running, h.mesh.group.Center = true, "fixture-other-center"
-		h.mesh.mu.Unlock()
+		h.peerComponent().SetRunningGroup(true, meshGroup{Center: "fixture-other-center"})
 		defer func() {
-			h.mesh.mu.Lock()
-			h.mesh.running, h.mesh.group.Center = false, ""
-			h.mesh.mu.Unlock()
+			h.peerComponent().SetRunningGroup(false, meshGroup{})
 		}()
 		assertRefused(http.MethodGet, ownerPath, deviceToken)
 		assertRefused(http.MethodGet, ownerPath, h.cfg.Token)

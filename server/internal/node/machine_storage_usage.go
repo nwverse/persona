@@ -3,8 +3,7 @@ package node
 import (
 	"context"
 
-	machineops "github.com/nwverse/persona/server/internal/machineops"
-	"github.com/nwverse/persona/server/internal/node/workspace"
+	machineops "github.com/nwverse/persona/server/internal/node/machineops"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,13 +22,8 @@ func init() {
 // usageMapHost adapts the Node to machineops.UsageHost.
 type usageMapHost struct{ n *Node }
 
-func (h usageMapHost) Home() string { return h.n.home }
-func (h usageMapHost) DataDir() string {
-	if h.n.dir != "" {
-		return h.n.dir
-	}
-	return ""
-}
+func (h usageMapHost) Home() string                       { return h.n.home }
+func (h usageMapHost) DataDir() string                    { return h.n.dir }
 func (h usageMapHost) Loggerf(format string, args ...any) { h.n.logf(format, args...) }
 func (h usageMapHost) OffLimitsResolved(real string) error {
 	return h.n.offLimitsResolved(real)
@@ -45,9 +39,6 @@ func (n *Node) usageService() *machineops.UsageService {
 	n.usageSvcOnce.Do(func() { n.usageSvc = machineops.NewUsageService(usageMapHost{n: n}) })
 	return n.usageSvc
 }
-
-// diskMap is the node's usage map, made on first use.
-func (n *Node) diskMap() *workspace.Map { return n.usageService().DiskMap() }
 
 func (n *Node) storageUsage(ctx context.Context, p proto.StorageUsageParams) (proto.StorageUsageReport, error) {
 	return n.usageService().Usage(ctx, p)

@@ -1,6 +1,7 @@
 package devices
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -281,6 +282,10 @@ type nodeDeployRecord struct {
 	SessionHost        bool   `json:"session_host,omitempty"`
 	PreviousGeneration uint64 `json:"previous_generation,omitempty"`
 	ExpectedGeneration uint64 `json:"expected_generation,omitempty"`
+	// BootstrapSizeCliff records that the running pre-#35419 node rejected an oversized (>256 MiB) RPC
+	// package at node.update.begin so automatic updates do not loop until the node is upgraded once.
+	BootstrapSizeCliff      bool  `json:"bootstrap_size_cliff,omitempty"`
+	BootstrapSizeCliffLimit int64 `json:"bootstrap_size_cliff_limit,omitempty"`
 
 	// Only the running attempt needs to know which RPCs preceded a save error.
 	beginSent  bool
@@ -342,6 +347,7 @@ func (m *Machine) clearDeployErr() {
 	changed := m.deployErr != "" || m.deployFailedInstance != ""
 	m.deployErr = ""
 	m.deployFailedInstance = ""
+	m.clearBootstrapSizeCliffLocked()
 	m.mu.Unlock()
 	if changed {
 		m.d.changed()
@@ -457,16 +463,20 @@ func (m *Machine) startRPCDeploymentRun(pkg nodePackage, saved *nodeDeployRecord
 // startRPCDeploymentRunOf is startRPCDeploymentRun; auto marks a new record as an update the manager makes by itself,
 // resent as updateOnConnect's second automatic attempt (nodeDeployRecord.Auto, Resent). A resumed record keeps its own.
 func (m *Machine) startRPCDeploymentRunOf(pkg nodePackage, saved *nodeDeployRecord, auto, resent bool) (*deployRun, error) {
+	m.deployRecordMu.Lock()
 	m.mu.Lock()
 	if m.deploying {
 		run := m.deployRun
 		m.mu.Unlock()
+		m.deployRecordMu.Unlock()
 		return run, nil
 	}
 	if err := m.canDeployLocked(); err != nil {
 		m.mu.Unlock()
+		m.deployRecordMu.Unlock()
 		return nil, err
 	}
+	info := m.info
 	sessionHost := nodeHas(m.info, nodeproto.SessionHost)
 	initialPhase := legacyInitialDeployPhase(m.info)
 	if sessionHost {
@@ -489,6 +499,7 @@ func (m *Machine) startRPCDeploymentRunOf(pkg nodePackage, saved *nodeDeployReco
 		m.switching.active = true
 	}
 	m.mu.Unlock()
+	ctx := m.d.deployContext()
 	record := nodeDeployRecord{
 		Development:        pkg.development,
 		Target:             pkg.Version,
@@ -507,16 +518,29 @@ func (m *Machine) startRPCDeploymentRunOf(pkg nodePackage, saved *nodeDeployReco
 	resuming := saved != nil
 	if saved != nil {
 		record = *saved
+	} else if priorCliff := m.currentBootstrapSizeCliff(ctx, info); priorCliff.active {
+		// Carry prior size-cliff knowledge across fresh attempts (such as manual Redeploy)
+		// so unrelated pre-Begin failures do not erase the pause; it clears once the node
+		// proves it accepts >limit at node.update.begin or completes the upgrade.
+		record.BootstrapSizeCliff = true
+		record.BootstrapSizeCliffLimit = priorCliff.limitBytes
+		if record.From == "" {
+			record.From = priorCliff.from
+		}
+		if record.PreviousInstance == "" {
+			record.PreviousInstance = priorCliff.prevInstance
+		}
 	}
-	ctx := m.d.deployContext()
 	if err := m.saveDeployRecord(ctx, record); err != nil {
 		err = explain(i18n.Err("devices-deploy.save_task_failed", i18n.Args{"err": err.Error()}), err)
 		m.mu.Lock()
 		m.endDeployLocked(err)
 		m.releaseSwitchingLocked()
 		m.mu.Unlock()
+		m.deployRecordMu.Unlock()
 		return nil, err
 	}
+	m.deployRecordMu.Unlock()
 	m.d.changed()
 	go m.runRPCDeploymentWith(ctx, pkg, record, resuming)
 	return run, nil
@@ -543,7 +567,18 @@ func (m *Machine) runRPCDeploymentWith(ctx context.Context, pkg nodePackage, rec
 			bin, err = m.fetchDeployment(ctx, pkg)
 			m.mu.Lock()
 			record.Source = m.deploySource
+			curInfo := m.info
 			m.mu.Unlock()
+			if err == nil && bin != "" && record.Auto {
+				if realSize := fileSize(bin); realSize > 0 {
+					if limit, blocked := m.queuedRecordBlockedBySizeCliff(curInfo, record, realSize); blocked {
+						err = m.failAutoBootstrapSizeCliff(&record, limit, realSize)
+					} else if record.BootstrapSizeCliff {
+						record.BootstrapSizeCliff = false
+						record.BootstrapSizeCliffLimit = 0
+					}
+				}
+			}
 		}
 	}
 	if err == nil {
@@ -555,6 +590,9 @@ func (m *Machine) runRPCDeploymentWith(ctx context.Context, pkg nodePackage, rec
 		record.State, record.Phase, record.TransactionID, record.Error, record.At = "succeeded", "", "", "", time.Now().UTC()
 		if err != nil {
 			record.State, record.Error = "failed", err.Error()
+		} else {
+			record.BootstrapSizeCliff = false
+			record.BootstrapSizeCliffLimit = 0
 		}
 		if saveErr := m.saveDeployRecordWithContext(ctx, record, lastPhase, lastTxID, beginSent, record.commitSent); saveErr != nil {
 			m.d.logf("[%s] save node deployment: %v", m.cfg.ID, saveErr)
@@ -576,6 +614,17 @@ func (m *Machine) runRPCDeploymentWith(ctx context.Context, pkg nodePackage, rec
 			failedInstance = m.info.Instance.ID
 		}
 		m.deployFailedInstance = failedInstance
+		if record.BootstrapSizeCliff {
+			cliffInstance := record.PreviousInstance
+			if cliffInstance == "" {
+				cliffInstance = failedInstance
+			}
+			m.recordBootstrapSizeCliffLocked(record.From, cliffInstance, record.BootstrapSizeCliffLimit)
+		} else {
+			m.clearBootstrapSizeCliffLocked()
+		}
+	} else if err == nil && ctx.Err() == nil {
+		m.clearBootstrapSizeCliffLocked()
 	}
 	m.mu.Unlock()
 	if err != nil {
@@ -598,10 +647,17 @@ func (m *Machine) performRPCDeploymentWith(ctx context.Context, bin string, reco
 	m.mu.Lock()
 	sessionHost := record.SessionHost || (!isPostCommitPhase(record.Phase) && nodeHas(m.info, nodeproto.SessionHost))
 	m.mu.Unlock()
+	var err error
 	if !sessionHost {
-		return m.legacyNodeUpdate(ctx, bin, record, resuming)
+		err = m.legacyNodeUpdate(ctx, bin, record, resuming)
+	} else {
+		err = m.performSessionHostDeployment(ctx, bin, record, resuming)
 	}
-	return m.performSessionHostDeployment(ctx, bin, record, resuming)
+	var cliff *bootstrapSizeCliffError
+	if errors.As(err, &cliff) {
+		return m.handleBootstrapSizeCliff(ctx, bin, record, cliff)
+	}
+	return err
 }
 
 func (m *Machine) performSessionHostDeployment(ctx context.Context, bin string, record *nodeDeployRecord, resuming bool) error {
@@ -634,7 +690,98 @@ type sessionHostCommitOutcome struct {
 	preVersion string
 }
 
-// uploadNodeUpdateBinary hashes bin and transfers it to the node over node.update.begin/chunk.
+type nodeUpdatePayload struct {
+	params       proto.NodeUpdateBeginParams
+	transferSize int64
+	file         *os.File
+	cleanup      func()
+}
+
+type countWriter struct {
+	n int64
+}
+
+func (w *countWriter) Write(p []byte) (int, error) {
+	w.n += int64(len(p))
+	return len(p), nil
+}
+
+// prepareNodeUpdatePayload hashes bin and, when useGzip is true, streams it into a
+// temporary gzip file (level 6) in one pass so large binaries are never buffered in RAM.
+func prepareNodeUpdatePayload(bin, version string, useGzip bool) (*nodeUpdatePayload, error) {
+	f, err := os.Open(bin)
+	if err != nil {
+		return nil, explain(i18n.Err("devices-deploy.open_package_failed", i18n.Args{"err": err.Error()}), err)
+	}
+	stat, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	rawSize := stat.Size()
+	rawHash := sha256.New()
+	if !useGzip {
+		if _, err := io.Copy(rawHash, f); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		return &nodeUpdatePayload{
+			params: proto.NodeUpdateBeginParams{
+				Size:    rawSize,
+				SHA256:  hex.EncodeToString(rawHash.Sum(nil)),
+				Version: version,
+			},
+			transferSize: rawSize,
+			file:         f,
+			cleanup:      func() { _ = f.Close() },
+		}, nil
+	}
+	tmp, err := os.CreateTemp("", "persona-node-update-*.gz")
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	gzHash := sha256.New()
+	var gzCount countWriter
+	zw, err := gzip.NewWriterLevel(io.MultiWriter(tmp, gzHash, &gzCount), 6)
+	if err != nil {
+		_ = f.Close()
+		cleanupTmp()
+		return nil, err
+	}
+	_, copyErr := io.Copy(zw, io.TeeReader(f, rawHash))
+	closeErr := zw.Close()
+	_ = f.Close()
+	if copyErr != nil {
+		cleanupTmp()
+		return nil, copyErr
+	}
+	if closeErr != nil {
+		cleanupTmp()
+		return nil, closeErr
+	}
+	return &nodeUpdatePayload{
+		params: proto.NodeUpdateBeginParams{
+			Size:             rawSize,
+			SHA256:           hex.EncodeToString(rawHash.Sum(nil)),
+			Version:          version,
+			Encoding:         proto.NodeUpdateEncodingGzip,
+			CompressedSize:   gzCount.n,
+			CompressedSHA256: hex.EncodeToString(gzHash.Sum(nil)),
+		},
+		transferSize: gzCount.n,
+		file:         tmp,
+		cleanup:      cleanupTmp,
+	}, nil
+}
+
+// uploadNodeUpdateBinary hashes bin (and gzip-compresses it when the target node
+// advertises node_update_gzip_v1) and transfers it over node.update.begin/chunk.
 // On success the returned abort function cancels the transaction unless the caller commits it.
 func (m *Machine) uploadNodeUpdateBinary(
 	ctx context.Context,
@@ -642,25 +789,21 @@ func (m *Machine) uploadNodeUpdateBinary(
 	record *nodeDeployRecord,
 	prepareLocked func(),
 ) (*rpc.Peer, string, string, func(), error) {
-	f, err := os.Open(bin)
-	if err != nil {
-		return nil, "", "", nil, explain(i18n.Err("devices-deploy.open_package_failed", i18n.Args{"err": err.Error()}), err)
-	}
-	defer f.Close()
-	stat, err := f.Stat()
+	m.mu.Lock()
+	useGzip := nodeHas(m.info, nodeproto.NodeUpdateGzip)
+	m.mu.Unlock()
+	payload, err := prepareNodeUpdatePayload(bin, record.Target, useGzip)
 	if err != nil {
 		return nil, "", "", nil, err
 	}
-	hash := sha256.New()
-	if _, err := io.Copy(hash, f); err != nil {
-		return nil, "", "", nil, err
-	}
+	defer payload.cleanup()
 	m.mu.Lock()
 	peer := m.peer
 	preVersion := m.info.Version
-	record.PreviousInstance = ""
 	if m.info.Instance.Valid() {
 		record.PreviousInstance = m.info.Instance.ID
+	} else if !record.BootstrapSizeCliff {
+		record.PreviousInstance = ""
 	}
 	if prepareLocked != nil {
 		prepareLocked()
@@ -672,19 +815,36 @@ func (m *Machine) uploadNodeUpdateBinary(
 	if peer == nil {
 		return nil, "", "", nil, errOffline
 	}
+	if useGzip {
+		pct := float64(payload.transferSize) * 100 / float64(max(payload.params.Size, 1))
+		m.d.logf("[%s] node update transfer %s: encoding=gzip compressed=%d uncompressed=%d (%.1f%%)",
+			m.cfg.ID, record.Target, payload.transferSize, payload.params.Size, pct)
+	} else {
+		m.d.logf("[%s] node update transfer %s: encoding=raw size=%d",
+			m.cfg.ID, record.Target, payload.transferSize)
+	}
 	stepTimeout := nodeUpdateTransferStep()
 	beginCtx, cancelBegin := context.WithTimeout(ctx, stepTimeout)
-	begin, err := buswire.Call(beginCtx, peer, devicewire.NodeUpdateBeginMethod, proto.NodeUpdateBeginParams{
-		Size:    stat.Size(),
-		SHA256:  hex.EncodeToString(hash.Sum(nil)),
-		Version: record.Target,
-	})
+	begin, err := buswire.Call(beginCtx, peer, devicewire.NodeUpdateBeginMethod, payload.params)
 	cancelBegin()
 	if err != nil {
+		if limit, cliff := nodeupdate.IsBootstrapSizeCliff(payload.params, err); cliff {
+			return nil, "", "", nil, &bootstrapSizeCliffError{
+				sizeBytes:  payload.params.Size,
+				limitBytes: limit,
+				target:     record.Target,
+				from:       preVersion,
+				cause:      err,
+			}
+		}
 		return nil, "", "", nil, explain(i18n.Err("devices-deploy.prepare_failed", i18n.Args{"err": err.Error()}), err)
 	}
 	if begin.ID == "" {
 		return nil, "", "", nil, i18n.Err("devices-deploy.bad_transaction")
+	}
+	if record.BootstrapSizeCliff && payload.params.Size > effectiveSizeCliffLimit(record.BootstrapSizeCliffLimit) {
+		record.BootstrapSizeCliff = false
+		record.BootstrapSizeCliffLimit = 0
 	}
 	record.beginSent = true
 	record.TransactionID = begin.ID
@@ -699,10 +859,10 @@ func (m *Machine) uploadNodeUpdateBinary(
 			abort()
 		}
 	}()
-	if begin.Offset < 0 || begin.Offset > stat.Size() {
+	if begin.Offset < 0 || begin.Offset > payload.transferSize {
 		return nil, "", "", nil, i18n.Err("devices-deploy.bad_offset")
 	}
-	if _, err := f.Seek(begin.Offset, io.SeekStart); err != nil {
+	if _, err := payload.file.Seek(begin.Offset, io.SeekStart); err != nil {
 		return nil, "", "", nil, err
 	}
 	pingTimeout := link.PingTimeout
@@ -711,9 +871,9 @@ func (m *Machine) uploadNodeUpdateBinary(
 	}
 	sizer := newNodeUpdateChunkSizer(pingTimeout)
 	buf := make([]byte, sizer.max)
-	for offset := begin.Offset; offset < stat.Size(); {
-		want := min(int64(sizer.next()), stat.Size()-offset)
-		n, err := io.ReadFull(f, buf[:want])
+	for offset := begin.Offset; offset < payload.transferSize; {
+		want := min(int64(sizer.next()), payload.transferSize-offset)
+		n, err := io.ReadFull(payload.file, buf[:want])
 		if err != nil {
 			return nil, "", "", nil, explain(i18n.Err("devices-deploy.read_package_failed", i18n.Args{"err": err.Error()}), err)
 		}
@@ -730,7 +890,7 @@ func (m *Machine) uploadNodeUpdateBinary(
 		if chunk.Offset != offset {
 			return nil, "", "", nil, i18n.Err("devices-deploy.wrong_offset")
 		}
-		if offset < stat.Size() {
+		if offset < payload.transferSize {
 			sizer.observe(n, time.Since(began), peer.LaneStats())
 		}
 	}
@@ -1029,6 +1189,9 @@ func (m *Machine) nodeUpdateConnectedAt(ctx context.Context, peer *rpc.Peer, inf
 					failedInstance = info.Instance.ID
 				}
 				m.deployFailedInstance = failedInstance
+				if record.BootstrapSizeCliff {
+					m.recordBootstrapSizeCliffLocked(record.From, failedInstance, record.BootstrapSizeCliffLimit)
+				}
 				m.mu.Unlock()
 				m.d.changed()
 			}
@@ -1100,6 +1263,18 @@ func (m *Machine) nodeUpdateConnectedAt(ctx context.Context, peer *rpc.Peer, inf
 					// does not go out as a fallback by itself.
 					err = i18n.Err("devices-deploy.hub_changed")
 				}
+				if err == nil {
+					if pkgSize := packageKnownSize(pkg); pkgSize > 0 {
+						if limit, blocked := m.queuedRecordBlockedBySizeCliff(info, record, pkgSize); blocked {
+							m.pauseQueuedSizeCliffRecord(ctx, peer, info, record, limit, pkgSize)
+							return
+						}
+						if record.BootstrapSizeCliff {
+							record.BootstrapSizeCliff = false
+							record.BootstrapSizeCliffLimit = 0
+						}
+					}
+				}
 			}
 			if err == nil {
 				err = m.startRPCDeployment(pkg, &record)
@@ -1116,6 +1291,9 @@ func (m *Machine) nodeUpdateConnectedAt(ctx context.Context, peer *rpc.Peer, inf
 			failedInstance = info.Instance.ID
 		}
 		m.deployFailedInstance = failedInstance
+		if record.BootstrapSizeCliff {
+			m.recordBootstrapSizeCliffLocked(record.From, failedInstance, record.BootstrapSizeCliffLimit)
+		}
 		m.mu.Unlock()
 		m.d.changed()
 		if !hubMovedOn(err) { // a newer build replaces it: updateOnConnect sends that one, nothing to tell
@@ -1143,6 +1321,11 @@ func (m *Machine) queueOfflineNodeUpdate(ctx context.Context) error {
 	}
 	if pkg.Fallback {
 		m.d.logf("update: [%s] build %s is a fallback (not the hub's version): not queued, sent only on Redeploy", m.cfg.ID, pkg.Version)
+		return nil
+	}
+	if limit, blocked := m.autoUpdateBlockedBySizeCliff(ctx, info, packageKnownSize(pkg)); blocked {
+		m.d.logf("update: [%s] node %s stays blocked by the %s MiB RPC bootstrap size cliff; skipping queued update to %s",
+			m.cfg.ID, info.Version, formatLimitMiB(limit), pkg.Version)
 		return nil
 	}
 	var prevInstance proto.NodeInstanceID

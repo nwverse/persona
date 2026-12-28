@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/supervision"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -36,13 +37,11 @@ type supervisionDecisionStore interface {
 	SupervisionBriefed(context.Context, []string, time.Time) error
 }
 
-// Eligibility is an allowlist. Owner decisions, return-of-control stops and active PR conflicts take the direct path.
+// Unjudged stops bypass this allowlist even when the judge failed: it shares the sorting model.
 func supervisionTriageEligible(g superviseSignal) bool {
 	switch g.Kind {
 	case sigIdle:
 		return !g.Handoff && !g.supervisorFollowUp()
-	case sigUnjudged:
-		return g.JudgeDown
 	case sigStalled, sigNoProgress, sigEstimateDue, sigOverdue, sigOrphaned, sigDraftPR, sigStaleTodo:
 		return true
 	case sigPREvent:
@@ -165,7 +164,9 @@ func (s *Service) supervisionVerdicts(ctx context.Context, recipient string, ent
 		return verdicts, nil
 	}
 	lang := i18n.Resolve(s.hello(ctx).Locale)
-	decisions := items.Decide(ctx, s.models().PurposeModelFor("inbox.triage", "supervision_triage"), lang)
+	mctx, unfence, _ := roundbind.BindSend(ctx)
+	decisions := items.Decide(mctx, s.models().PurposeModelFor("inbox.triage", "supervision_triage"), lang)
+	unfence()
 	at := time.Now().UTC()
 	for i, v := range decisions {
 		rows[i].Decision, rows[i].Reason, rows[i].At = v.Decision, v.Reason, at

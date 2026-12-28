@@ -588,6 +588,20 @@ describe("a combination's three levels", () => {
     expect(host.textContent).toContain("Runs at high.");
   });
 
+  it("names a missing engine and each way out as people call them", async () => {
+    const blocked: CombinationVerdict = {
+      spec: { runtime: "agy", channel: "native:agy" }, level: "blocked", recommended: false,
+      reasons: [{ code: "runtime_not_ready", dimension: "runtime", text: "Mac doesn't have agy." }],
+      alternatives: [{ runtime: "cursor", channel: "native:cursor" }, { runtime: "claude", channel: "shell:my-claude" }, { runtime: "claude", channel: "gw", model: "m1" }],
+    };
+    await act(async () => root.render(<VerdictNote verdict={blocked} catalog={catalog} machine="mac" />));
+    expect($('[data-verdict="blocked"]')?.textContent).toContain(t("execution.runtime_missing", { machine: "Mac", runtime: "Antigravity" }));
+    expect([0, 1, 2].map((i) => testId(`verdict-alternative-${i}`)?.textContent)).toEqual(["Cursor", "Claude Code · my-claude", "Model One · Claude Code · Team gateway"]);
+    // the hub's words stand where the computer has no name here
+    await act(async () => root.render(<VerdictNote verdict={blocked} catalog={catalog} machine="other" />));
+    expect(host.textContent).toContain("Mac doesn't have agy.");
+  });
+
   it("blocks a form's confirm and hands back an alternative as a launcher pick", async () => {
     validate = (body) => {
       const spec = body.spec as CombinationVerdict["spec"];
@@ -670,6 +684,33 @@ describe("a combination's three levels", () => {
     await settle();
     expect(calls.filter((c) => c.url.includes("/execution/validate"))).toEqual([]);
     expect(testId("execution-route-toggle")).not.toBeNull();
+  });
+
+  it("subdues the collapsed route trigger when compact and healthy, and restores emphasis when expanded or blocked", async () => {
+    validate = (body) => {
+      const spec = body.spec as CombinationVerdict["spec"];
+      return spec.model === "m9"
+        ? { spec, level: "blocked", recommended: false, reasons: [{ code: "model_not_offered", text: "Blocked." }] }
+        : { spec, level: "allowed", recommended: true };
+    };
+    await act(async () => root.render(
+      <ExecutionCheck compact machine="mac" launcher="claude" runtime="claude" channel="native:claude" model="m1" catalog={catalog} onPick={vi.fn()} />,
+    ));
+    await settle();
+    const toggle = testId("execution-route-toggle")!;
+    expect(toggle.className).toContain("text-ink-3");
+    expect(toggle.className).not.toContain("text-accent-ink");
+
+    await click(toggle);
+    expect(toggle.className).toContain("text-accent-ink");
+    await click(toggle);
+    expect(toggle.className).toContain("text-ink-3");
+
+    await act(async () => root.render(
+      <ExecutionCheck compact machine="mac" launcher="claude" runtime="claude" channel="native:claude" model="m9" catalog={catalog} onPick={vi.fn()} />,
+    ));
+    await settle();
+    expect(testId("execution-route-toggle")!.className).toContain("text-accent-ink");
   });
 });
 

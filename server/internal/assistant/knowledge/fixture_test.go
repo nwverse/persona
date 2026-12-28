@@ -304,7 +304,7 @@ func (f *fakeHub) MinutesDaysNow() int                                          
 func (f *fakeHub) RecordingAudioDaysNow() int                                           { return 0 }
 func (f *fakeHub) RecordingHook(*kb.Engine)                                             {}
 func (f *fakeHub) RecordingOn() bool                                                    { return false }
-func (f *fakeHub) RecordingRoutes(func(http.ResponseWriter, *http.Request) *kb.Engine)  {}
+func (f *fakeHub) RecordingModuleOn() bool                                              { return false }
 func (f *fakeHub) RecordingTextDaysNow() int                                            { return 0 }
 func (f *fakeHub) RecordingWait(time.Duration)                                          {}
 func (f *fakeHub) TranscriptionReadyCached() bool                                       { return false }
@@ -447,6 +447,8 @@ func newComponent(t *testing.T, h interface {
 	}
 	f.mu.Unlock()
 	c := New(h, o)
+	// Unit tests decide pressure explicitly; a loaded shared CI host must not defer the lane under test.
+	c.kbPressure.sample = func() kbResourceSample { return kbResourceSample{} }
 	reg := seam.NewRegistry(f, f, f, f)
 	reg.Register(NewModule(c)) // the routes, as the assistant registers them (module.go)
 	reg.Seal()

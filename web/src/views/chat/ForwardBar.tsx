@@ -16,7 +16,7 @@ export function ForwardBar({ forward, lines = 2, onRemove }: { forward: Forward;
   const heading = forwardHeading(forward.attrs);
   const summary = forwardSummary(forward.text);
   return (
-    <Bar heading={heading} title={`${heading}\n${forward.text}`} route={forward.route} remove={onRemove && { label: t("chat-forward.remove"), run: onRemove }}>
+    <Bar heading={heading} title={`${heading}\n${summary}`} route={forward.route} remove={onRemove && { label: t("chat-forward.remove"), run: onRemove }}>
       <FoldedText text={summary} lines={lines} expand={t("chat-forward.show_all")} collapse={t("chat-forward.collapse")} />
     </Bar>
   );

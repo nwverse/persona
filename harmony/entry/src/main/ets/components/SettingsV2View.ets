@@ -47,6 +47,9 @@ import { dictationPreference, DictationPreference } from '../platform/DictationP
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { phoneTextSize, PhoneTextSizePreference } from '../platform/PhoneTextSizePreference';
+import { nativeTemplateStore, NativeTemplateStore } from '../platform/NativeTemplateStore';
+import { partitionShortSettingsCategories, type ShortSettingsProjection } from '../core/NativeTemplates';
+import { ShortSettingsMoreToggleRow } from './PhoneAgentSettingsPage';
 import { ChecklistSettingsRow, OnboardingChecklist, saveOnboardingPersistence } from './OnboardingChecklist';
 import { SavedPromptsSheet } from './SavedPromptsSheet';
 import {
@@ -127,6 +130,8 @@ function categoryTint(id: SettingsV2CategoryId): ResourceColor {
 
 function categoryWash(id: SettingsV2CategoryId): ResourceColor {
   switch (id) {
+    case 'general': return Colors.needsWash;
+    case 'appearance': return Colors.aiWash;
     case 'notifications': return Colors.dangerWash;
     case 'assistant':
     case 'knowledge':
@@ -215,6 +220,7 @@ function entryIcon(id: string): Resource {
     case 'phone_look_color':
     case 'phone_look_style':
     case 'phone_look_scheme':
+    case 'phone_agent_templates':
       return Symbols.appearance;
     case 'phone_language_options': return $r('sys.symbol.textformat');
     case 'translation': return $r('sys.symbol.translate');
@@ -300,6 +306,7 @@ function entryArtwork(id: string): Resource | undefined {
 
 function entryLabel(id: string, labelResolver: (page: string) => string): string {
   if (id === 'phone_agent_options') return tr('settings_agent_options_title');
+  if (id === 'phone_agent_templates') return tr('native_templates_title');
   if (id === 'phone_language_options') return tr('phone_settings_language_dictation');
   if (id === 'models') return tr('phone_settings_models');
   if (id === 'assistant') return tr('phone_settings_profile');
@@ -328,7 +335,7 @@ function entryLabel(id: string, labelResolver: (page: string) => string): string
 }
 
 function buildVisibilityContext(model: ClientModel): SettingsV2VisibilityContext {
-  const screenSharing = model.machines.some((machine: ResourceRow): boolean => {
+  const screenSharing = model.screenShareModuleAllowed() && model.machines.some((machine: ResourceRow): boolean => {
     const data = machine.data();
     return ['computer', 'browser'].some((service: string): boolean => {
       const capability = Wire.object(data, service);
@@ -337,6 +344,7 @@ function buildVisibilityContext(model: ClientModel): SettingsV2VisibilityContext
   });
   return {
     pairedHub: !!model.profile.id && !model.demo,
+    connected: model.connected && !!model.profile.id && !model.demo,
     features: model.features,
     hasScreenSharing: screenSharing,
     hasAlarms: canIUse('SystemCapability.Notification.ReminderAgent')
@@ -395,6 +403,9 @@ function entrySubtitle(
   }
   if (id === 'phone_language_options') {
     return currentLanguageSummary(model);
+  }
+  if (id === 'phone_agent_templates') {
+    return nativeTemplateStore.enabled ? (nativeTemplateStore.templateName || tr('native_template_item_console')) : '';
   }
   if (id === 'translation') {
     if (!translationStore.prefsLoaded) return '';
@@ -482,7 +493,7 @@ export struct SettingsV2ScopeBanner {
           .width(32)
           .height(32)
           .textAlign(TextAlign.Center)
-          .backgroundColor(Colors.ai)
+          .backgroundColor(Colors.action)
           .borderRadius(Tokens.radiusCapsule)
         Circle()
           .width(9)
@@ -790,9 +801,11 @@ export struct SettingsV2CategoryView {
           }
         }
         .cachedCount(5)
+        .scrollBar(BarState.Off)
+        .contentEndOffset(36)
         .width('100%')
         .height('100%')
-        .padding({ left: PhoneStyle.page, right: PhoneStyle.page, top: Tokens.spaceM, bottom: Tokens.spaceXl })
+        .padding({ left: PhoneStyle.page, right: PhoneStyle.page, top: Tokens.spaceM, bottom: Tokens.spaceM })
         .backgroundColor(Colors.listGroup(this.elevated))
         .id('settings_v2.category.' + this.category)
       }
@@ -842,6 +855,8 @@ export struct SettingsV2Home {
   @Local private textSize: PhoneTextSizePreference = phoneTextSize;
   @Local private meeting: MeetingPreferences = new MeetingPreferences();
   @Local private v2Store: SettingsV2StateStore = settingsV2StateStore;
+  @Local private templateStore: NativeTemplateStore = nativeTemplateStore;
+  @Local private moreSettingsExpanded: boolean = false;
   @Local private query: string = '';
   @Local private modifiedOnly: boolean = false;
   @Local private pressedCatId: string = '';
@@ -955,6 +970,10 @@ export struct SettingsV2Home {
     return settingsV2Sections(this.visibilityContext, this.modifiedOnly, this.modifiedCategories);
   }
 
+  @Computed get shortSettingsProjection(): ShortSettingsProjection<SettingsV2CategoryMeta> {
+    return partitionShortSettingsCategories<SettingsV2CategoryMeta>(this.sections);
+  }
+
   @Computed get searchResults(): SettingsV2SearchResults {
     return searchSettingsV2(this.query, this.visibilityContext, (key: string): string => tr(key));
   }
@@ -1025,14 +1044,14 @@ export struct SettingsV2Home {
       Row({ space: Tokens.spaceM }) {
         Stack({ alignContent: Alignment.Center }) {
           SymbolGlyph(categoryIcon(cat.id))
-            .fontSize('17vp')
-            .fontColor([categoryTint(cat.id)])
+            .fontSize(Colors.styleID === 'beautiful' ? '17vp' : '19vp')
+            .fontColor([Colors.styleID === 'beautiful' ? categoryTint(cat.id) : Colors.link])
             .accessibilityLevel('no')
         }
-        .width(34)
-        .height(34)
+        .width(Colors.styleID === 'beautiful' ? 34 : 26)
+        .height(Colors.styleID === 'beautiful' ? 34 : 26)
         .borderRadius(Tokens.radiusControl)
-        .backgroundColor(categoryWash(cat.id))
+        .backgroundColor(Colors.styleID === 'beautiful' ? categoryWash(cat.id) : Color.Transparent)
         .flexShrink(0)
 
         Column({ space: Tokens.spaceXxs }) {
@@ -1052,14 +1071,16 @@ export struct SettingsV2Home {
                 .id('settings_v2.modified_dot.' + cat.id)
             }
           }
-          Text(tr(cat.hintKey))
-            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
-            .fontColor(Colors.secondary)
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (!this.elevated) {
+            Text(tr(cat.hintKey))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+              .fontColor(Colors.secondary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
@@ -1086,7 +1107,7 @@ export struct SettingsV2Home {
         Divider()
           .color(Colors.divider)
           .strokeWidth(Tokens.divider)
-          .margin({ left: 58 })
+          .margin({ left: Colors.styleID === 'beautiful' ? 58 : 50 })
       }
     }
     .width('100%')
@@ -1103,6 +1124,7 @@ export struct SettingsV2Home {
       (this.modifiedCategories.has(cat.id) ? ' · ' + tr('settings_v2_modified_badge') : '') +
       (cat.isHubRow ? ' · ' + this.hubBadge().label : '')
     )
+    .accessibilityDescription(tr(cat.hintKey))
     .onClick(() => {
       Haptics.tap();
       this.openCategory(cat.id);
@@ -1637,15 +1659,76 @@ export struct SettingsV2Home {
                 radius: PhoneStyle.cardRadius
               })
             }
+          } else if (this.templateStore.shortSettings && !this.modifiedOnly) {
+            ListItem() {
+              Column() {
+                PersonaSectionLabel({ text: tr('agent_console_common_settings') })
+                Column() {
+                  ForEach(this.shortSettingsProjection.commonCategories, (cat: SettingsV2CategoryMeta, ix: number) => {
+                    this.categoryRow(cat, ix === this.shortSettingsProjection.commonCategories.length - 1)
+                  }, (cat: SettingsV2CategoryMeta) => 'short_common:' + cat.id + ':' +
+                    String(this.shortSettingsProjection.commonCategories.length) + ':' +
+                    String(this.modifiedCategories.has(cat.id)) + ':' +
+                    (cat.isHubRow ? this.hubBadge().label : ''))
+                }
+                .width('100%')
+                .clip(true)
+                .backgroundColor(Colors.card(this.elevated))
+                .borderRadius(PhoneStyle.cardRadius)
+                .border({
+                  width: PhoneStyle.surfaceEdgeWidth(0.5),
+                  color: PhoneStyle.cardBorder(this.env.dark),
+                  radius: PhoneStyle.cardRadius
+                })
+                .shadow(PhoneStyle.cardElevation(this.env.dark))
+              }
+              .width('100%')
+            }
+            .id('settings_v2.short.common')
+
+            if (this.shortSettingsProjection.moreCategories.length > 0) {
+              ListItem() {
+                Column({ space: Tokens.spaceS }) {
+                  ShortSettingsMoreToggleRow({
+                    expanded: this.moreSettingsExpanded,
+                    elevated: this.elevated,
+                    count: this.shortSettingsProjection.moreCategories.length,
+                    onToggle: () => { this.moreSettingsExpanded = !this.moreSettingsExpanded; }
+                  })
+                  if (this.moreSettingsExpanded) {
+                    Column() {
+                      ForEach(this.shortSettingsProjection.moreCategories, (cat: SettingsV2CategoryMeta, ix: number) => {
+                        this.categoryRow(cat, ix === this.shortSettingsProjection.moreCategories.length - 1)
+                      }, (cat: SettingsV2CategoryMeta) => 'short_more:' + cat.id + ':' +
+                        String(this.shortSettingsProjection.moreCategories.length) + ':' +
+                        String(this.modifiedCategories.has(cat.id)) + ':' +
+                        (cat.isHubRow ? this.hubBadge().label : ''))
+                    }
+                    .width('100%')
+                    .clip(true)
+                    .backgroundColor(Colors.card(this.elevated))
+                    .borderRadius(PhoneStyle.cardRadius)
+                    .border({
+                      width: PhoneStyle.surfaceEdgeWidth(0.5),
+                      color: PhoneStyle.cardBorder(this.env.dark),
+                      radius: PhoneStyle.cardRadius
+                    })
+                    .shadow(PhoneStyle.cardElevation(this.env.dark))
+                  }
+                }
+                .width('100%')
+              }
+              .id('settings_v2.short.more')
+            }
           } else {
             ForEach(this.sections, (section: SettingsV2GroupSection) => {
               ListItem() {
                 Column() {
-                  if (section.group.assistantScoped) {
+                  if (section.group.assistantScoped && section.group.id === this.firstScopedGroupId()) {
                     SettingsV2ScopeBanner({
                       model: this.model,
                       elevated: this.elevated,
-                      showSwitcher: section.group.id === this.firstScopedGroupId()
+                      showSwitcher: true
                     })
                   }
                   PersonaSectionLabel({ text: tr(section.group.titleKey) })
@@ -1680,13 +1763,15 @@ export struct SettingsV2Home {
         }
       }
       .cachedCount(5)
+      .scrollBar(BarState.Off)
+      .contentEndOffset(36)
       .width('100%')
       .height('100%')
       .padding({
         left: PhoneStyle.page,
         right: PhoneStyle.page,
         top: this.showDismissSearch && this.query.trim().length > 0 ? Tokens.spaceM : 0,
-        bottom: Tokens.spaceXl
+        bottom: Tokens.spaceM
       })
       .backgroundColor(Colors.listGroup(this.elevated))
       .id('settings_v2.home')

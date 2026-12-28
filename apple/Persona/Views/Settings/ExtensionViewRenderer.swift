@@ -851,14 +851,16 @@ struct ExtensionPageView: View {
     private let source: ExtensionPageSource
     private let title: String
     private let initial: ExtensionSystemOpen?
+    private let onUnsupported: (() -> Void)?
 
     init(plugin: String, ui: String, title: String, state: String? = nil, depth: Int = 1,
          group: String? = nil, context: ExtensionUIContext = .here(), initial: ExtensionSystemOpen? = nil,
-         manager: String? = nil) {
+         manager: String? = nil, onUnsupported: (() -> Void)? = nil) {
         source = ExtensionPageSource(group: group ?? AppModel.shared.hub?.group ?? "", manager: manager,
                                      plugin: plugin, ui: ui, context: context, state: state, depth: depth, opening: initial?.id)
         self.title = title
         self.initial = initial
+        self.onUnsupported = onUnsupported
     }
 
     var body: some View {
@@ -889,7 +891,7 @@ struct ExtensionPageView: View {
     private func declarative(_ ui: String) -> some View {
         var target = source
         target.ui = ui
-        return MountedExtensionPage(source: target, title: title, initial: initial).id(target)
+        return MountedExtensionPage(source: target, title: title, initial: initial, onUnsupported: onUnsupported).id(target)
     }
 
     static func headerTitle(plugin: String, ui: String, view: String?, opened: String) -> String {
@@ -910,15 +912,17 @@ private struct MountedExtensionPage: View {
     @FocusState private var focusedField: String?
     var title: String
     var initial: ExtensionSystemOpen?
+    var onUnsupported: (() -> Void)? = nil
 
     @Environment(\.extensionConversationHost) private var conversationHost
 
-    init(source: ExtensionPageSource, title: String, initial: ExtensionSystemOpen?) {
+    init(source: ExtensionPageSource, title: String, initial: ExtensionSystemOpen?, onUnsupported: (() -> Void)? = nil) {
         _page = State(initialValue: ExtensionViewModel(plugin: source.plugin, ui: source.ui,
             context: source.context.forPage(), state: source.state, depth: source.depth,
             deps: .live(group: source.group), manager: source.manager))
         self.title = title
         self.initial = initial
+        self.onUnsupported = onUnsupported
     }
 
     var body: some View {
@@ -968,6 +972,9 @@ private struct MountedExtensionPage: View {
             guard popped else { return }
             if page.depth > 1 { dismiss() }
             else if let initial, app.extensionOpen?.id == initial.id { app.extensionOpen = nil }
+        }
+        .onChange(of: page.unsupported) { _, unsupported in
+            if unsupported { onUnsupported?() }
         }
         .task {
             if let initial {

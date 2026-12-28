@@ -3,6 +3,8 @@ package node
 import (
 	"errors"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/cmdrules"
@@ -15,7 +17,7 @@ const inboxReadOnlyMaxBytes = secgate.InboxReadOnlyMaxBytes
 // inboxBashHost binds the secgate Inbox read-only Bash core to the authoritative Node
 // environment: home/state directories, symlink resolution, the Node secret-path guard,
 // the executable-env classifier, and the shared read-outside policy predicates. The core
-// stays free of any internal/node or internal/larkgate import.
+// stays free of imports from the internal/node root package and the larkgate engine.
 func (n *Node) inboxBashHost() secgate.InboxBashHost {
 	return secgate.NewInboxBashHost(
 		secgate.WithInboxHome(n.home),
@@ -29,12 +31,12 @@ func (n *Node) inboxBashHost() secgate.InboxBashHost {
 		}),
 		secgate.WithInboxResolveExisting(realPath),
 		secgate.WithInboxSecretPathDenied(n.inboxSecretPathDeniedWithMode),
-		secgate.WithInboxEnvManaged(func(name string) bool { return cmdrules.IsExecEnvName(name) || larkShellManaged(name) }),
-		secgate.WithInboxInspectSortArgs(inspectSortArgs),
-		secgate.WithInboxReadGuarded(readGuarded),
-		secgate.WithInboxSearchCovers(searchCovers),
-		secgate.WithInboxGrepReadsCredentials(grepReadsCredentials),
-		secgate.WithInboxCredentialName(credentialName),
+		secgate.WithInboxEnvManaged(func(name string) bool { return cmdrules.IsExecEnvName(name) || larkgate.LarkShellManaged(name) }),
+		secgate.WithInboxInspectSortArgs(larkgate.InspectSortArgs),
+		secgate.WithInboxReadGuarded(nodeassistant.ReadGuarded),
+		secgate.WithInboxSearchCovers(nodeassistant.SearchCovers),
+		secgate.WithInboxGrepReadsCredentials(nodeassistant.GrepReadsCredentials),
+		secgate.WithInboxCredentialName(larkgate.CredentialName),
 		secgate.WithInboxJoinUncleaned(inboxJoinUncleaned),
 		secgate.WithInboxExpandHomeUncleaned(inboxExpandHomeUncleaned),
 		secgate.WithInboxLiteralTildePresent(inboxLiteralTildePresent),
@@ -45,14 +47,14 @@ func (n *Node) inboxBashHost() secgate.InboxBashHost {
 // inboxLocalReadOnlyBash proves that a Bash command run by an origin:inbox default-mode
 // session is strictly local and read-only through the four fail-closed layers implemented
 // in server/internal/node/secgate/inbox_readonly_bash.go. This adapter precomputes the
-// Lark gate verdict (the one piece that closes over internal/larkgate) into the strong
+// Lark gate verdict (the one piece that closes over internal/node/larkgate) into the strong
 // typed secgate.InboxGateVerdict and supplies the Node host.
 func (n *Node) inboxLocalReadOnlyBash(command, cwd, launchCwd string, cfg proto.AssistantLark, v larkVerdict) bool {
 	clean := len(v.Deny) == 0 && !v.CliWrite && len(v.Unread) == 0 && !v.Unparsed && !v.Dynamic && !v.Unsure
 	allCallsReadOnlyAllowed := true
 	calls := make([]secgate.InboxGateCall, 0, len(v.Calls))
 	for _, c := range v.Calls {
-		if !larkCallRead(cfg.Gates, c) || larkDecision(cfg, c) != "allow" || !larkCallCanBypass(cfg.Gates, c) ||
+		if !larkgate.LarkCallRead(cfg.Gates, c) || larkgate.LarkDecision(cfg, c) != "allow" || !larkgate.LarkCallCanBypass(cfg.Gates, c) ||
 			c.IsCLIResourceDownload() || c.FileBody || c.QueryUnknown || c.DataInQuery {
 			allCallsReadOnlyAllowed = false
 		}

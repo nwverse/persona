@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
@@ -21,7 +22,11 @@ import (
 // ModuleSwitch is the saved choice of which modules to run.
 type ModuleSwitch db.ModuleSwitch
 
-const cacheMonitorAlias = "cache-monitor"
+const (
+	cacheMonitorAlias = "cache-monitor"
+	weeklyReviewAlias = "weekly-review"
+	externalReviewID  = "external-review"
+)
 
 func BuiltinModuleAliases() []string {
 	var ids []string
@@ -33,7 +38,7 @@ func BuiltinModuleAliases() []string {
 
 func BuiltinBootstraps(weekly extension.BuiltinBootstrap) map[string]extension.BuiltinBootstrap {
 	return map[string]extension.BuiltinBootstrap{
-		"weekly-review":     weekly,
+		weeklyReviewAlias:   weekly,
 		cacheMonitorAlias:   db.BootstrapOptInBuiltin,
 		"second-opinion":    db.BootstrapDefaultOnBuiltin,
 		"web-publishing":    db.BootstrapDefaultOnBuiltin,
@@ -44,7 +49,7 @@ func BuiltinBootstraps(weekly extension.BuiltinBootstrap) map[string]extension.B
 
 // ModuleOptIns combines the opt-ins known by every build with those declared by its modules.
 func ModuleOptIns(extra []string) []string {
-	out := append([]string{cacheMonitorAlias}, modapi.OptInModules()...)
+	out := append([]string{cacheMonitorAlias, externalReviewID, weeklyReviewAlias}, modapi.OptInModules()...)
 	for _, id := range extra {
 		if id != "" && !slices.Contains(out, id) {
 			out = append(out, id)
@@ -256,6 +261,7 @@ type ModuleChanges struct {
 	mu      sync.Mutex
 	publish func(context.Context, ModuleSwitch) error
 	aliases ModuleAliases
+	health  healthhost.Projector
 }
 
 // NewModuleChanges accepts an idempotent publisher. Cold managers pass nil and read the choices at startup.
@@ -332,6 +338,13 @@ func (c *ModuleChanges) Prepare(ctx context.Context, st platform.Store, catalog 
 // Patch applies one validated module choice to the latest row.
 func (c *ModuleChanges) Patch(ctx context.Context, st platform.Store, in assistantwire.ModuleSwitchUpdate, optIn bool) (ModuleSwitch, error) {
 	return c.PatchAs(ctx, st, in, optIn, "")
+}
+
+// Enable turns module id on, as the owner's own switch does.
+func (c *ModuleChanges) Enable(ctx context.Context, st platform.Store, id string) error {
+	in := assistantwire.ModuleSwitchUpdate{Module: id, State: assistantwire.ModuleSwitchStateEnabled}
+	_, err := c.Patch(ctx, st, in, slices.Contains(ModuleOptIns(nil), id))
+	return err
 }
 
 func (c *ModuleChanges) PatchAs(ctx context.Context, st platform.Store, in assistantwire.ModuleSwitchUpdate, optIn bool, actor string) (ModuleSwitch, error) {
@@ -449,6 +462,7 @@ func (c *ModuleChanges) save(ctx context.Context, edit func(ModuleSwitch) (Modul
 	if err != nil {
 		return ModuleSwitch{}, err
 	}
+	defer c.InvalidateHealthProjection() // the next gate reads the new switch after publication
 	// The transaction has released the row lock. Even an unchanged row can need publication after a failed attempt.
 	if c.publish != nil {
 		return saved, c.publish(ctx, saved)

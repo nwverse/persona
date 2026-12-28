@@ -101,10 +101,21 @@ type ExtBriefBody struct {
 // shown, and which of the task cards worked out from them. One read (TodosHidden) decides every to-do the items, their
 // message cards, the plans and the digest rows name; a plan is judged as it is now and as its item keeps it. P is a
 // plan as the caller keeps it, which a plan card's body decodes into, and tasks reads a plan's tasks: their to-dos and
-// directories, false for no plan.
-func ExtensionFeed[P any](s *Component, ctx context.Context, items []assistantwire.FeedItem, plans map[string]P, tasks func(P) (todos, dirs []string, ok bool)) ([]assistantwire.FeedItem, map[string]P, func(assistantwire.TaskCard) bool) {
+// directories, false for no plan. said are, for each of some texts, the to-dos kept that it tells of.
+func ExtensionFeed[P any](s *Component, ctx context.Context, items []assistantwire.FeedItem, plans map[string]P, tasks func(P) (todos, dirs []string, ok bool), said func(texts []string) [][]string) ([]assistantwire.FeedItem, map[string]P, func(assistantwire.TaskCard) bool) {
+	emptyNudgeNotice := func(it assistantwire.FeedItem) bool {
+		if it.Kind != feedNotice {
+			return false
+		}
+		var b assistantwire.FeedNoticeBody
+		_ = json.Unmarshal(it.Body, &b)
+		return b.EmptyNudgeExhausted
+	}
 	aboutTodo := func(it assistantwire.FeedItem) bool {
-		return slices.Contains(todoFeedKinds, it.Kind) || it.Kind == feedNotice && it.Ref != ""
+		// An exhaustion notice carries the owner item id in its body and Ref for older web clients; it is the
+		// conversation's own notice, never a to-do reference.
+		return slices.Contains(todoFeedKinds, it.Kind) ||
+			it.Kind == feedNotice && it.Ref != "" && !emptyNudgeNotice(it)
 	}
 	messageTodo := func(it assistantwire.FeedItem) string {
 		var c assistantwire.MessageCard
@@ -170,9 +181,27 @@ func ExtensionFeed[P any](s *Component, ctx context.Context, items []assistantwi
 		planTodos(p)
 	}
 
+	// A line the manager wrote about no one to-do may still tell of some: a list of what waits, a start that failed.
+	told := map[int][]string{}
+	var lines []string
+	var at []int
+	for idx, it := range items {
+		if it.Kind == feedNotice && it.Ref == "" {
+			var b assistantwire.FeedNoticeBody
+			_ = json.Unmarshal(it.Body, &b)
+			lines, at = append(lines, it.ID+"\n"+b.Text), append(at, idx) // its id names a to-do that was renamed since
+		}
+	}
+
 	todosLoaded := false
-	if len(ids) > 0 || f != nil {
+	if len(ids) > 0 || len(lines) > 0 || f != nil {
 		todosLoaded = s.host.EnsureTodosLoaded(ctx) == nil
+	}
+	if len(lines) > 0 && todosLoaded {
+		for i, todos := range said(lines) {
+			told[at[i]] = todos
+			ids = append(ids, todos...)
+		}
 	}
 	if f != nil {
 		f.todosLoaded = todosLoaded
@@ -230,7 +259,9 @@ func ExtensionFeed[P any](s *Component, ctx context.Context, items []assistantwi
 			shown = planShown(itemPlan(it)) && (!ok || planShown(now))
 			planItems[it.Ref] = planItems[it.Ref] || shown
 		case it.Kind == feedNotice, it.Kind == feedInboxSuggestion:
-			shown = true // the conversation's own: a line the manager writes, an Inbox item handed to it
+			// The conversation's own: a line the manager writes, unless it tells of a to-do; an Inbox item handed to it.
+			// None is shown while the to-dos cannot be read.
+			shown = (todosLoaded || it.Kind != feedNotice) && !slices.ContainsFunc(told[idx], func(id string) bool { return !todoShown(id) })
 		case it.Kind == assistantwire.FeedView:
 			// The conversation passed HiddenFromExtension and its feed snapshot already serves
 			// views, view_actions and view_blocks; keep non-health live view items aligned (#12216).

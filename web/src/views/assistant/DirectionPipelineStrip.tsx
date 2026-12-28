@@ -2,24 +2,33 @@
 // direction's parallel tasks. Borderless compact cards keep each task to two lines, with a strict single-line stage
 // trail. It reads the to-dos' projected summaries (no per-card request) and loads the dynamic role catalog only when a
 // Swap menu is opened. Mounted only while collaboration_roles is on and this direction has work.
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
+import { conversationHandedOutIds } from "../../lib/assistant-entries";
+import { useFeed } from "../../lib/feed";
 import { openTask } from "../../lib/handoff";
-import { hotSwapRole, readCollaborationRoles, type CollaborationRole } from "../../lib/role-pipeline";
+import { sameManager } from "../../lib/manager-choice";
+import { hotSwapRole, newRolePipelineKey, readCollaborationRoles, type CollaborationRole } from "../../lib/role-pipeline";
 import { refreshTodos, useStore } from "../../lib/store";
 import { cx, Menu, toast, useMenu } from "../../ui/atoms";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
-import { useStoppedStages } from "./role-pipeline-status";
+import {
+  normalizeRolePipelineSummary, rolePipelineAttention, rolePipelineEffectiveState, rolePipelineInConversation,
+  rolePipelineStateWord, rolePipelineVisibleInDock, useStoppedStages,
+} from "./role-pipeline-status";
+import { PipelineAttentionSummary, PipelineRecoveryActions, rolePipelineRecoveryError } from "./role-pipeline-recovery";
 import { VerifySeatPills } from "./role-pipeline-seats";
 
-const ACTIVE: readonly string[] = ["running", "rework", "pending_review"];
+const EMPTY_FEED: never[] = [];
+const EMPTY_CARDS: never[] = [];
 
-const dot = (state: string) => state === "rework" || state === "needs_user"
+const dot = (state: string) => state === "rework" || state === "needs_user" || state === "blocked" || state === "task_waiting"
   ? "bg-orange"
-  : state === "pending_review" ? "bg-green"
-    : "bg-accent-ink";
+  : state === "pending_review" || state === "completed" ? "bg-green"
+    : state === "cancelled" || state === "closed" ? "bg-ink-3"
+      : "bg-accent-ink";
 
 export default function DirectionPipelineStrip({ sid, name, manager }: { sid: string; name: string; manager?: string }) {
   const on = useStore((s) => s.assistant?.collaboration_roles === true);
@@ -29,10 +38,16 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
   const [busy, setBusy] = useState(false);
   const menu = useMenu();
   const [swapTodo, setSwapTodo] = useState<string | null>(null);
+  const plans = useFeed((s) => s.plans);
+  const cards = useFeed((s) => s.taskCards[sid] ?? EMPTY_CARDS);
+  const feed = useFeed((s) => s.feeds[sid] ?? EMPTY_FEED);
+  const handedOut = useMemo(() => conversationHandedOutIds(sid, cards, feed, plans), [sid, cards, feed, plans]);
 
-  const pipelines = on ? todos.filter((todo) => !todo.done_at && todo.role_pipeline && ACTIVE.includes(todo.role_pipeline.state) &&
-    (todo.effective_direction_id === sid || todo.direction_id === sid)) : [];
-  const reworks = pipelines.filter((todo) => todo.role_pipeline?.state === "rework").length;
+  const pipelines = on ? todos.filter((todo) => {
+    if (manager && !sameManager(todo.manager, manager)) return false;
+    return rolePipelineVisibleInDock(todo) && rolePipelineInConversation(todo, sid, false, handedOut);
+  }) : [];
+  const reworks = pipelines.filter((todo) => rolePipelineEffectiveState(todo.role_pipeline) === "rework").length;
   // A card whose stage Agent stopped without a receipt says the task's own status, as its row does (#33033).
   const stops = useStoppedStages(pipelines);
 
@@ -46,16 +61,23 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
       .catch((err) => toast(errorText(err), "error")).finally(() => setBusy(false));
   }, [menu, roles, manager]);
 
-  const swapTo = useCallback((role: string) => {
+  const swapTo = useCallback((role: CollaborationRole) => {
     const todoId = swapTodo;
     menu.close();
     if (!todoId) return;
     setBusy(true);
-    void hotSwapRole(todoId, manager, role, t("role-pipeline.hot_swap_reason")).then(async () => {
+    void hotSwapRole(todoId, manager, role.role, t("role-pipeline.hot_swap_reason"), {
+      runtime: role.runtime, model: role.model, launcher: role.launcher,
+      expectedRevision: todos.find((todo) => todo.id === todoId)?.role_pipeline?.revision, idempotencyKey: newRolePipelineKey(),
+    }).then(async () => {
       await refreshTodos();
-      toast(t("role-pipeline.hot_swapped", { role }), "ok");
-    }).catch((err) => toast(errorText(err), "error")).finally(() => setBusy(false));
-  }, [menu, manager, swapTodo]);
+      toast(t("role-pipeline.hot_swapped", { role: role.role }), "ok");
+    }).catch((err) => {
+      const { text, refresh } = rolePipelineRecoveryError(err);
+      if (refresh) void refreshTodos();
+      toast(text, "error");
+    }).finally(() => setBusy(false));
+  }, [menu, manager, swapTodo, todos]);
 
   if (!on || pipelines.length === 0) return null;
   return (
@@ -70,21 +92,26 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
       {!collapsed && (
         <div data-direction-pipeline-cards className="flex snap-x gap-2 overflow-x-auto px-4 pb-2">
           {pipelines.map((todo, at) => {
-            const rp = todo.role_pipeline!;
+            const rp = normalizeRolePipelineSummary(todo.role_pipeline!);
+            const state = rolePipelineEffectiveState(rp)!;
             const stopped = stops[at];
-            const rework = rp.state === "rework" || rp.state === "needs_user";
-            const active = rp.state === "running" || rp.state === "rework";
+            const attentionState = rolePipelineAttention(rp);
+            const rework = state === "rework" || state === "needs_user";
+            const blocked = state === "blocked";
+            const attention = attentionState === "owner_action_required" || rework || blocked;
+            const active = state === "running" || state === "rework" || stopped !== undefined;
             const parallelCurrent = (rp.stages[rp.current]?.verify_seats?.length ?? 0) > 1;
             const shown = rp.stages.slice(0, 3);
             const more = rp.stages.length - shown.length;
             return (
-              <div key={todo.id} data-direction-pipeline-card={todo.id} data-direction-pipeline-state={rp.state}
-                data-direction-pipeline-stopped={stopped?.stop}
+              <div key={todo.id} data-direction-pipeline-card={todo.id} data-direction-pipeline-state={state}
+                data-direction-pipeline-stopped={stopped?.stop} data-direction-pipeline-attention={attentionState}
+                data-direction-pipeline-handler={rp.handler?.kind}
                 className={cx("flex w-64 shrink-0 snap-start flex-col gap-1 rounded-card border-l-2 p-2.5",
                   stopped ? (stopped.red ? "border-red bg-red-tint/50" : "border-orange bg-orange-tint/60")
-                    : rework ? "border-orange bg-orange-tint/60" : "border-transparent bg-inset")}>
+                    : attention ? "border-orange bg-orange-tint/60" : "border-transparent bg-inset")}>
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", stopped ? (stopped.red ? "bg-red" : "bg-orange") : dot(rp.state))} />
+                  <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", stopped ? (stopped.red ? "bg-red" : "bg-orange") : dot(state))} />
                   <button type="button" onClick={() => openTask(todo.id)} className="min-w-0 flex-1 truncate text-left text-meta font-medium text-ink hover:underline" title={todo.title}>
                     {todo.title}
                   </button>
@@ -96,8 +123,12 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
                     <span data-direction-pipeline-rework className="shrink-0 whitespace-nowrap rounded-full bg-orange-tint px-1.5 py-px text-xs font-medium text-orange">
                       {rp.max_rework_rounds > 0 ? t("role-pipeline.rework_count", { count: rp.rework_rounds, max: rp.max_rework_rounds }) : t("role-pipeline.state_rework")}
                     </span>
+                  ) : blocked ? (
+                    <span data-direction-pipeline-blocked className="shrink-0 whitespace-nowrap rounded-full bg-orange-tint px-1.5 py-px text-xs font-medium text-orange">
+                      {rolePipelineStateWord(state)}
+                    </span>
                   ) : (
-                    <span className="shrink-0 whitespace-nowrap text-xs text-ink-3">{t(`role-pipeline.state_${rp.state}`)}</span>
+                    <span className="shrink-0 whitespace-nowrap text-xs text-ink-3">{rolePipelineStateWord(state)}</span>
                   )}
                   {active && (
                     <button type="button" data-direction-pipeline-swap disabled={busy || parallelCurrent} onClick={(e) => openSwap(e, todo.id)}
@@ -109,15 +140,16 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
                 </div>
                 <div className="flex min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap text-xs">
                   {shown.map((stage, i) => {
+                    const current = Boolean(stage.current) || i === rp.current;
                     const sentBack = rework && stage.sent_back;
-                    const halted = stage.current && stopped !== undefined;
-                    const glyph = sentBack || halted ? "!" : stage.done ? "✓" : stage.current ? "●" : "○";
+                    const halted = current && stopped !== undefined;
+                    const glyph = sentBack || (blocked && current) || halted ? "!" : stage.done ? "✓" : current ? "●" : "○";
                     const tone = halted ? (stopped.red ? "text-red" : "text-orange") : sentBack ? "text-orange" : stage.done ? "text-green"
-                      : stage.current ? (rework ? "text-orange" : "text-accent-ink") : "text-ink-3";
+                      : current ? (attention ? "text-orange" : "text-accent-ink") : "text-ink-3";
                     return (
                       <span key={`${stage.id}-${i}`} className="flex shrink-0 items-center gap-1">
                         <span className={`text-xs ${tone}`} aria-hidden>{glyph}</span>
-                        <span className={stage.current ? "font-medium text-ink-2" : "text-ink-3"}>{stage.role}</span>
+                        <span className={current ? "font-medium text-ink-2" : "text-ink-3"}>{stage.role}</span>
                         {i < shown.length - 1 && <span className="text-ink-3" aria-hidden>›</span>}
                       </span>
                     );
@@ -127,9 +159,11 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
                 {rp.stages.map((stage, i) => (stage.verify_seats?.length ?? 0) > 1 ? (
                   <div key={`seats-${stage.id}-${i}`} data-direction-pipeline-seats={i} className="flex min-w-0 flex-wrap items-center gap-1 text-xs">
                     <span className="shrink-0 text-ink-3">{t("role-pipeline.parallel_label")}</span>
-                    <VerifySeatPills seats={stage.verify_seats!} />
+                    <VerifySeatPills seats={stage.verify_seats!} live={(state === "running" || state === "rework") && i === rp.current} />
                   </div>
                 ) : null)}
+                <PipelineAttentionSummary summary={rp} className="text-xs" />
+                <PipelineRecoveryActions compact todoId={todo.id} manager={manager} summary={rp} revision={rp.revision} />
               </div>
             );
           })}
@@ -140,7 +174,7 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
           key: role.role,
           label: `${role.role} · ${role.name}`,
           detail: [role.capability, role.readonly ? t("role-pipeline.readonly") : role.worktree ? t("role-pipeline.worktree") : ""].filter(Boolean).join(" · "),
-          onSelect: () => swapTo(role.role),
+          onSelect: () => swapTo(role),
         }))} />
       )}
     </section>

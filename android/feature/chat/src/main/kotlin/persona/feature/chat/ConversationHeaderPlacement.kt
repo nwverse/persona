@@ -34,7 +34,8 @@ enum class ConversationHeaderAction(
 
 internal val conversationHeader = UIPlacementRegion(
     UIPlacementRegionID("core/conversation.header"),
-    ConversationHeaderAction.entries.mapTo(mutableSetOf()) { it.id },
+    ConversationHeaderAction.entries.mapTo(linkedSetOf()) { it.id },
+    nativeVisibility = ConversationHeaderAction.entries.associate { it.id to it.defaultVisibility },
 )
 
 /** Both Android window sizes pin New Chat and Topics. Each host supplies the actions it can offer. */
@@ -54,8 +55,8 @@ class ConversationHeaderPlacement internal constructor(
     fun pinned(available: Set<ConversationHeaderAction>, room: Int = 4): Set<ConversationHeaderAction> {
         val byId = available.associateBy { it.id }
         val ordered = projection?.entries.orEmpty().mapNotNull { byId[it.id] } + available
-        return ordered.distinct().filter { choice(it) == UIPlacementVisibility.Pinned }
-            .take(minOf(projection?.limit?.coerceAtLeast(0) ?: room, room)).toSet()
+        val candidates = ordered.distinct().filter { choice(it) == UIPlacementVisibility.Pinned }
+        return (projection?.applyLimit(candidates, room) ?: candidates.take(room.coerceAtLeast(0))).toSet()
     }
 
     fun inMore(action: ConversationHeaderAction, pinned: Set<ConversationHeaderAction>): Boolean =

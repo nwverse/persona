@@ -144,6 +144,16 @@ describe("OverviewNeedsYouDecisions", () => {
       supervision: { supervisor: "dir-ops", state: "needs_user", reviews: [{ at, verdict: "needs_user", reason: "No chat card sent; confirm plan" }] },
     };
 
+    const scoped: Todo = {
+      ...irreversible, id: "todo_scope",
+      ask: { outcome: "decide", asked_at: at, verdict: "Review findings",
+        options: [{ label: "Stop", leads_to: "", drops_findings: ["logs"] }, { label: "Keep", leads_to: "" }] },
+    };
+    act(() => root.render(<OverviewNeedsYouDecisions todos={[scoped]} />));
+    const scope = host.querySelector('[data-overview-decision="todo_scope"]')!;
+    expect(scope.textContent).not.toContain("Stop");
+    expect(scope.textContent).toContain(t("approval-impact.review"));
+
     act(() => root.render(<OverviewNeedsYouDecisions todos={[irreversible, reviewOnly]} />));
 
     const irrevCard = host.querySelector('[data-overview-decision="todo_irrev"]')!;
@@ -331,6 +341,32 @@ describe("OverviewNeedsYouDecisions", () => {
     toastSpy.mockRestore();
   });
 
+  it("distinguishes newer outcomes from uncertain checks without offering a quick answer to either", () => {
+    const checkedAt = "2026-12-04T11:00:00Z";
+    const todo: Todo = {
+      id: "todo_ask_checked", title: "Send the draft?", created_at: at, updated_at: at,
+      ask: { outcome: "decide", asked_at: at, verdict: "Send the draft?", options: [{ label: "Send now", leads_to: "" }, { label: "Hold", leads_to: "" }] },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+      freshness: "current", freshness_reason: "source_valid", freshness_checked_at: checkedAt,
+    };
+    act(() => root.render(<OverviewNeedsYouDecisions todos={[todo]} />));
+    expect(host.querySelector("[data-overview-decision-age]")?.getAttribute("title")).toBe(at);
+    expect(host.querySelector("[data-overview-decision-check]")?.textContent).toContain(t("assistant-decisionrow.still_needed"));
+    expect(host.querySelector("[data-overview-decision-check] time")?.getAttribute("datetime")).toBe(checkedAt);
+    expect([...host.querySelectorAll("button")].some((button) => button.textContent?.includes("Send now"))).toBe(true);
+    for (const [reason, label] of [
+      ["source_unknown", "assistant-decisionrow.could_not_verify"],
+      ["source_superseded", "assistant-decisionrow.newer_outcome"],
+    ] as const) {
+      act(() => root.render(<DecisionRevalidationGroup todos={[{ ...todo, freshness: "recheck", freshness_reason: reason }]} />));
+      const check = host.querySelector("[data-overview-decision-check]");
+      expect(check?.textContent).toContain(t(label));
+      expect(check?.querySelector("time")?.getAttribute("datetime")).toBe(checkedAt);
+      expect(host.querySelector("[data-overview-decision] a")?.getAttribute("href")).toBe("/todos?id=todo_ask_checked");
+      expect(host.textContent).not.toContain("Send now");
+    }
+  });
+
   it("renders the revalidation group collapsed with a separate count and keeps each row link reachable", async () => {
     const stale: Todo = {
       id: "todo_recheck_one",
@@ -339,7 +375,7 @@ describe("OverviewNeedsYouDecisions", () => {
       updated_at: at,
       lifecycle_state: "expired",
       supervision: { supervisor: "dir-ops", state: "needs_user" },
-      ask: { outcome: "decide", asked_at: at, verdict: "Delete logs?" },
+      ask: { outcome: "decide", asked_at: at, verdict: "Delete logs?", options: [{ label: "Delete now", leads_to: "" }] },
       view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
     };
     act(() => root.render(<DecisionRevalidationGroup todos={[stale]} />));
@@ -357,6 +393,8 @@ describe("OverviewNeedsYouDecisions", () => {
 
     await act(async () => toggle.click());
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(row.textContent).not.toContain("Delete now");
+    expect(row.textContent).toContain(t("approval-impact.review"));
   });
 
   it("renders nothing for an empty revalidation group", () => {
@@ -478,5 +516,45 @@ describe("OverviewNeedsYouDecisions", () => {
 
     act(() => root.render(<OverviewNeedsYouDecisions todos={[{ ...todo, delivery_gate: "merged" }]} />));
     expect(host.querySelector("[data-overview-pr-auth-missing]")).not.toBeNull();
+  });
+
+  it("renders clickable external http(s) links on overview needs-you cards and filters unsafe or self links", () => {
+    const withLink: Todo = {
+      id: "todo_oauth",
+      title: "Authorize connector",
+      created_at: at,
+      updated_at: at,
+      supervision: { supervisor: "main", state: "needs_user", reviews: [{ at, verdict: "needs_user" }] },
+      ask: {
+        outcome: "decide",
+        asked_at: at,
+        verdict: "Open the link to authorize",
+        recommend: "Authorized, continue",
+        link: "https://example.com/oauth/bind",
+        options: [{ label: "Authorized, continue", leads_to: "" }, { label: "Cancel", leads_to: "" }],
+      },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+    };
+    const withUnsafeLink: Todo = {
+      ...withLink,
+      id: "todo_unsafe",
+      ask: { ...withLink.ask!, link: "javascript:alert(1)" },
+    };
+    const withoutLink: Todo = {
+      ...withLink,
+      id: "todo_plain",
+      ask: { ...withLink.ask!, link: undefined },
+    };
+
+    act(() => root.render(<OverviewNeedsYouDecisions todos={[withLink, withUnsafeLink, withoutLink]} />));
+
+    const validAnchor = host.querySelector<HTMLAnchorElement>('[data-overview-decision="todo_oauth"] a[data-decision-link="external"]');
+    expect(validAnchor).not.toBeNull();
+    expect(validAnchor?.getAttribute("href")).toBe("https://example.com/oauth/bind");
+    expect(validAnchor?.getAttribute("target")).toBe("_blank");
+    expect(validAnchor?.getAttribute("rel")).toBe("noopener noreferrer");
+
+    expect(host.querySelector('[data-overview-decision="todo_unsafe"] a[data-decision-link]')).toBeNull();
+    expect(host.querySelector('[data-overview-decision="todo_plain"] [data-overview-decision-links]')).toBeNull();
   });
 });

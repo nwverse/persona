@@ -17,7 +17,21 @@ nonisolated enum NotificationActions {
     static let decideCategory = "TODO_DECIDE"
     static let takeRecommendation = "TODO_TAKE_RECOMMENDATION"
 
+    /// An interaction that needs in-app review or is read-only (`fields`, `secret_handoff`, `requires_review`,
+    /// `terminal_only`, #41220): no buttons on the notification, a tap opens the session.
+    static let inputCategory = "INTERACTION_INPUT"
+
     static func category(_ kind: InteractionKind) -> String { "INTERACTION_" + kind.rawValue.uppercased() }
+
+    /// The notification category for an interaction: cards requiring in-app input/review (`requiresInput`) or
+    /// read-only (`codexSourceBlock`) use `inputCategory` so no quick-Allow button is attached.
+    static func category(for interaction: Interaction) -> String {
+        if interaction.codexSourceBlock != nil
+            || ((interaction.kind == .permission || interaction.kind == .plan) && interaction.requiresInput) {
+            return inputCategory
+        }
+        return category(interaction.kind)
+    }
 
     static var categories: Set<UNNotificationCategory> {
         let permission = UNNotificationCategory(
@@ -45,6 +59,8 @@ nonisolated enum NotificationActions {
         let screen = UNNotificationCategory(identifier: category(.screen), actions: [], intentIdentifiers: [], options: [])
         // An MCP form or link (#2433) is filled in or opened in the app: no buttons either, a tap opens its conversation.
         let elicitation = UNNotificationCategory(identifier: category(.elicitation), actions: [], intentIdentifiers: [], options: [])
+        // A card requiring in-app input or read-only (`terminal_only`, #41220): no buttons, a tap opens the session.
+        let input = UNNotificationCategory(identifier: inputCategory, actions: [], intentIdentifiers: [], options: [])
         // A message is an instruction to the agent: unlocked, like approving a plan.
         let done = UNNotificationCategory(
             identifier: doneCategory,
@@ -63,7 +79,7 @@ nonisolated enum NotificationActions {
             ],
             intentIdentifiers: [], options: [])
         // Pairing receipts (#4199): Not you? Revoke, It's Mine / Not Mine (PairReceiptActions).
-        var all = Set([permission, plan, question, screen, elicitation, done, decide, WaterReminderActions.notificationCategory] + PairReceiptActions.categories)
+        var all = Set([permission, plan, question, screen, elicitation, input, done, decide, WaterReminderActions.notificationCategory] + PairReceiptActions.categories)
         #if os(iOS)
         // A calendar meeting's reminder (#8731 G2): Start (MeetingReminders).
         all.insert(MeetingReminders.notificationCategory)
@@ -86,16 +102,56 @@ nonisolated enum NotificationActions {
         }
     }
 
-    /// Whether a button may settle the displayed occurrence: not one its task's supervisor holds, not a same-ID
-    /// replacement the app already knows about, and never a silent Allow for cards requiring interactive input or
-    /// sender selection. An unknown card is left to the hub, with the occurrence header when present.
-    static func answerable(_ id: String, occurrence: String? = nil, action: String? = nil, among cards: some Sequence<Interaction>) -> Bool {
+    /// Whether a button may settle the displayed occurrence: not one its task's supervisor holds, not one marked
+    /// read-only (`terminal_only` / `question_source_unavailable`, #41220), not a same-ID replacement the app already
+    /// knows about, and never a silent Allow for cards requiring interactive input, sender selection, or full-card
+    /// review (`requires_review: true`). An unknown card is checked against the hub before Allow (`resolveAction`).
+    static func answerable(_ id: String, occurrence: String? = nil, action: String? = nil,
+                           requiresReview: Bool = false, among cards: some Sequence<Interaction>) -> Bool {
+        let isQuickApprove = action == allow || action == approvePlan
+        if isQuickApprove, requiresReview { return false }
         for card in cards where card.id == id {
             if let occurrence, card.createdAtWire != occurrence { return false }
             if !card.answerableHere { return false }
-            if action == allow, card.requiresInput { return false }
+            if card.codexSourceBlock != nil { return false }
+            if isQuickApprove, card.requiresInput { return false }
         }
         return true
+    }
+
+    /// Settles a notification button action. For `allow` / `approvePlan`, verifies the exact occurrence before
+    /// resolving: any cached card that already blocks quick approval is rejected immediately, and whenever the exact
+    /// occurrence is missing from `loaded` or cannot affirmatively establish `requires_review` (such as a cold launch
+    /// or a card restored from an older build's disk snapshot before catch-up), fetches pending interactions from the
+    /// hub first and re-checks `answerable` against the live list.
+    static func resolveAction(_ id: String, group: String?, _ resolution: Resolution, occurrence: String? = nil,
+                              action: String, loaded: [Interaction],
+                              fetchCards: @Sendable () async throws -> [Interaction],
+                              resolve: @Sendable (Resolution) async throws -> Void) async throws {
+        if action == allow || action == approvePlan {
+            let matchingLoaded = loaded.filter { card in
+                card.id == id && (group == nil || card.group == group)
+                    && (occurrence == nil || card.createdAtWire == occurrence)
+            }
+            if !matchingLoaded.isEmpty {
+                guard answerable(id, occurrence: occurrence, action: action, among: matchingLoaded) else {
+                    throw OutboundSenderError.needsInAppConfirmation
+                }
+            }
+            let establishesReviewState = !matchingLoaded.isEmpty && matchingLoaded.allSatisfy { card in
+                card.requiresReview != nil || card.card?.requiresReview != nil
+            }
+            if !establishesReviewState {
+                let liveCards = try await fetchCards()
+                let matchingLive = liveCards.filter { $0.id == id }
+                if !matchingLive.isEmpty {
+                    guard answerable(id, occurrence: occurrence, action: action, among: matchingLive) else {
+                        throw OutboundSenderError.needsInAppConfirmation
+                    }
+                }
+            }
+        }
+        try await resolve(resolution)
     }
 
     /// What Take Recommendation on a decision's push answers: the to-do, the round it was asked in (sent back exactly as

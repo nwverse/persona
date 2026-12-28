@@ -117,7 +117,7 @@ func (s *Service) filterMainPendingPlans(ctx context.Context, plans []*TaskPlan)
 		ids = append(ids, p.Conversation)
 	}
 	spaces := s.conversationSpaces(ctx, ids)
-	archived, ready := s.archivedSet()
+	archived, ready := s.archive().Machines()
 	if !ready {
 		return nil, errors.New("pending plans: archive state unavailable")
 	}
@@ -156,6 +156,10 @@ func (s *Service) republishTodoPlan(ctx context.Context, todo Todo) {
 }
 
 func (s *Service) planWithSpace(ctx context.Context, p *TaskPlan) *TaskPlan {
+	return s.planPresentation(ctx, p, true)
+}
+
+func (s *Service) planPresentation(ctx context.Context, p *TaskPlan, live bool) *TaskPlan {
 	if p == nil {
 		return nil
 	}
@@ -180,8 +184,8 @@ func (s *Service) planWithSpace(ctx context.Context, p *TaskPlan) *TaskPlan {
 		if task.TodoID != "" && (task.Error != "" || task.ErrorCode != "" || task.WorkspaceError != nil || task.Start != nil) {
 			if todo := s.todos.todos[task.TodoID]; todo != nil {
 				closedClean := todo.DoneAt != nil && !todo.failedStart()
-				startedClean := todo.DoneAt == nil && todo.StartError == "" && todoHasStartedAgent(*todo)
-				if closedClean || startedClean {
+				openClean := todo.DoneAt == nil && todo.StartError == "" && (todoHasStartedAgent(*todo) || todo.Supervision.state(*todo) == reviewParked || todo.Supervision.state(*todo) == reviewNeedsUser)
+				if closedClean || openClean {
 					task.Error, task.ErrorCode, task.ErrorArgs = "", "", nil
 					task.WorkspaceError, task.RetryWith, task.Start = nil, nil, nil
 					changed = true
@@ -203,7 +207,10 @@ func (s *Service) planWithSpace(ctx context.Context, p *TaskPlan) *TaskPlan {
 		cp.Space = space
 	}
 	cp.Resolution = planResolution(&cp)
-	cp.Start = s.planStartPresentation(ctx, &cp)
+	cp.Start = nil
+	if live {
+		cp.Start = s.planStartPresentation(ctx, &cp)
+	}
 	return &cp
 }
 
@@ -220,7 +227,7 @@ func (s *Service) planStartPresentation(ctx context.Context, p *TaskPlan) *assis
 		tasks[i] = cardpolicy.NewPlanStartTask(task.Skipped, task.Readonly, task.ConfirmOutbound, task.MemoryTopic,
 			task.OwnerStep, task.RequestGate, task.continuationNeedsOwner(orchestrates))
 	}
-	start := cardpolicy.PlanStartView(tasks, overlaps, s.trackPolicy(ctx, p.Space).ConfirmOutbound)
+	start := cardpolicy.PlanStartView(tasks, overlaps, s.trackPolicy(ctx, p.Space).ConfirmsOutbound())
 	if start != nil && len(start.Remember) != 0 {
 		covered := s.trustCover(ctx)
 		start.Remember = slices.DeleteFunc(start.Remember, func(i int) bool { return trustedTask(covered, p.Tasks[i]) })

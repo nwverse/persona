@@ -567,6 +567,7 @@ class GroupRoutingTest {
                 var activeService: AgentCreationService? = service()
                 val fileCalls = mutableListOf<String>()
                 val files = object : SessionFiles {
+                    override suspend fun directory(machineId: String, cwd: String, path: String) = error("unused")
                     override suspend fun stat(machineId: String, cwd: String, paths: List<String>): SessionPathStats {
                         fileCalls += "stat:$machineId"
                         return SessionPathStats()
@@ -579,6 +580,9 @@ class GroupRoutingTest {
                         fileCalls += "status:$machineId"
                         return SessionGitStatus(true, root = cwd, branch = "main")
                     }
+                    override suspend fun diff(machineId: String, cwd: String, path: String, staged: Boolean) = error("unused")
+                    override suspend fun log(machineId: String, cwd: String, skip: Int, limit: Int) = error("unused")
+                    override suspend fun show(machineId: String, cwd: String, hash: String) = error("unused")
                 }
                 val bindings = ChatAppBindings(hub, scope, unused(), connection, unused(), composer, unused(), unused(),
                     sender, files = files, worktrees = { activeService })
@@ -1098,6 +1102,24 @@ class GroupRoutingTest {
         assertEquals(2, merged.counts.paneSource["feishu"])
         assertEquals(3, merged.counts.agentIntroducedUnread)
         assertEquals(3, merged.machineCounts.agentIntroducedUnread)
+        assertNull(merged.counts.botHomes)
+        assertNull(merged.machineCounts.botHomes)
+
+        val homeWithBots = home.copy(
+            counts = home.counts.copy(botHomes = SessionListCounts(total = 2, machine = mapOf("macbook" to 2), state = mapOf("working" to 1, "needs_you" to 1), paneSource = mapOf("terminal" to 2))),
+            machineCounts = home.machineCounts.copy(botHomes = SessionListCounts(total = 2, machine = mapOf("macbook" to 2))),
+        )
+        val workWithBots = work.copy(
+            counts = work.counts.copy(botHomes = SessionListCounts(total = 1, machine = mapOf("studio~g0a1b2c3d" to 1), state = mapOf("working" to 1))),
+            machineCounts = work.machineCounts.copy(botHomes = SessionListCounts(total = 1, machine = mapOf("studio~g0a1b2c3d" to 1))),
+        )
+        val mergedBots = mergeSessionListStatuses(listOf(homeWithBots, workWithBots))
+        val bh = requireNotNull(mergedBots.counts.botHomes)
+        assertEquals(3, bh.total)
+        assertEquals(mapOf("macbook" to 2, "studio~g0a1b2c3d" to 1), bh.machine)
+        assertEquals(mapOf("working" to 2, "needs_you" to 1), bh.state)
+        assertEquals(mapOf("terminal" to 2), bh.paneSource)
+        assertEquals(mapOf("macbook" to 2, "studio~g0a1b2c3d" to 1), mergedBots.machineCounts.botHomes?.machine)
     }
 }
 

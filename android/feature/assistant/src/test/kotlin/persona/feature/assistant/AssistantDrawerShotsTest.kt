@@ -129,9 +129,14 @@ class AssistantDrawerShotsTest {
     @Test fun omissionsHideOnlyEntriesInBothDrawersAndLeaveInboxRoutesAvailable() {
         val record = NavigationWire.decode("""{
             "pages":{"hidden":["todos","kb"],"shown":["p:ext/notes"]},
+            "sidebar_enabled":["inbox","todos","kb","settings"],
             "sidebar_omitted":["inbox","kb","p:ext/notes","settings"]
         }""")
-        val navigation = SidebarNavigationState(requireNotNull(record.pages), requireNotNull(record.sidebarOmitted))
+        val navigation = SidebarNavigationState(
+            prefs = requireNotNull(record.pages),
+            sidebarOmitted = requireNotNull(record.sidebarOmitted),
+            sidebarEnabled = requireNotNull(record.sidebarEnabled),
+        )
         var regular by mutableStateOf(false)
         var dark by mutableStateOf(false)
         var scale by mutableFloatStateOf(1f)
@@ -156,8 +161,10 @@ class AssistantDrawerShotsTest {
             rule.onAllNodesWithText("Notes").assertCountEquals(0)
             rule.onAllNodesWithText("Work").assertCountEquals(0)
             rule.onAllNodesWithTag("sidebar-more-item-kb").assertCountEquals(0)
+            rule.onAllNodesWithTag("sidebar-more-item-settings").assertCountEquals(0)
             rule.onNodeWithTag("sidebar-more-item-todos").assertExists()
-            rule.onNodeWithTag("sidebar-more-item-settings").performClick()
+            // Even with the sidebar `settings` row omitted, Settings stays reachable via the drawer footer.
+            rule.onNodeWithTag("sidebar-footer-settings").performClick()
             assertTrue(opened)
             opened = false
             for (night in listOf(false, true)) for (size in listOf(1f, 2f)) {
@@ -190,6 +197,10 @@ class AssistantDrawerShotsTest {
                         onEnd = null, onMain = { mainTapped = true }, onOpen = { opened = it }, onInfo = { info = it },
                         onNew = {}, onSettings = { settingsTapped = true }, onTodos = {}, todoCount = 2,
                         onInbox = { inboxTapped = true }, inboxCount = 5, settingsDot = true,
+                        navigation = SidebarNavigationState(
+                            prefs = persona.core.contracts.api.SidebarPrefs(shown = listOf("inbox", "todos")),
+                            sidebarEnabled = listOf("inbox", "todos", "machines", "extension", "settings"),
+                        ),
                         pages = listOf(
                             NavItem("machines", "电脑", PhIcons.Desktop, badge = 2),
                             NavItem("extension", "扩展", PhIcons.PuzzlePiece, dot = true),
@@ -270,7 +281,12 @@ class AssistantDrawerShotsTest {
                     Box(Modifier.width(320.dp).height(800.dp).background(PersonaTheme.palette.background)) {
                         AssistantDrawer("", {}, ConversationGroups(null, emptyList(), emptyList()), active = null,
                             hasMain = false, onEnd = null, onMain = {}, onOpen = {}, onInfo = {}, onNew = {},
-                            onSettings = {}, onInbox = {}, inboxCount = 2, showTodos = false, fullWindowSearch = true, pages = listOf(
+                            onSettings = {}, onInbox = {}, inboxCount = 2, showTodos = false, fullWindowSearch = true,
+                            navigation = SidebarNavigationState(
+                                prefs = persona.core.contracts.api.SidebarPrefs(shown = listOf("inbox")),
+                                sidebarEnabled = listOf("inbox", "machines", "extension"),
+                            ),
+                            pages = listOf(
                                 NavItem("machines", "电脑", PhIcons.Desktop, badge = 2),
                                 NavItem("extension", "扩展", PhIcons.PuzzlePiece, badge = 2),
                             ), onPage = { opened = it })
@@ -418,7 +434,7 @@ class AssistantDrawerShotsTest {
                     Box(Modifier.width(400.dp).height(1200.dp).background(PersonaTheme.palette.background)) {
                         AssistantDrawer("", {}, groups, active = active, hasMain = false,
                             onEnd = {}, onMain = {}, onOpen = { openedChats += it }, onInfo = {}, onNew = {}, onSettings = {},
-                            onArchive = {}, onRename = {}, onDiagnostics = {}, onLeader = {}, onOpenAgent = { openedAgents += it },
+                            onArchive = {}, onRename = {}, onDiagnostics = {}, onPin = {}, onOpenAgent = { openedAgents += it },
                             found = found, fullWindowSearch = !compact, shadedPlace = shadedPlace, arranger = arranger)
                     }
                 }
@@ -827,13 +843,13 @@ class AssistantDrawerShotsTest {
         val background = Session(machineId = "hub", sessionId = "bg", title = "Background supervisor", origin = "task",
             status = "working", updatedAt = minutesAgo(3), lastText = "登录页修复：三条验收标准都有证据，已验收。")
         val snapshot = persona.core.contracts.api.AssistantSnapshot(main.key, listOf(main, scheduled, background) + recent,
-            backgroundSupervisor = "bg")
+            backgroundSupervisor = "bg", conversationPinsSupported = true)
         val groups = conversationGroups(snapshot, "", ConversationWords("新对话", "接力", "接力：%s", "后台督办"))
         rule.setContent {
             PersonaTheme(darkTheme = dark, reduceMotion = true, style = style) {
                 Box(Modifier.testTag("shot").width(400.dp).height(1700.dp).background(PersonaTheme.palette.background)) {
                     AssistantDrawer("", {}, groups, active = null, hasMain = true, onEnd = {}, onMain = {}, onOpen = {},
-                        onInfo = {}, onNew = {}, onSettings = {}, onArchive = {}, onLeader = {})
+                        onInfo = {}, onNew = {}, onSettings = {}, onArchive = {}, onPin = {})
                 }
             }
         }
@@ -855,14 +871,13 @@ class AssistantDrawerShotsTest {
         // background supervisor (3 minutes ago) is first (main conversation's menu lives on the header home icon).
         rule.onAllNodesWithContentDescription("对话操作")[2].performClick()
         rule.onNodeWithText("复制会话 ID").assertExists()
-        rule.onAllNodesWithText("设为方向…").assertCountEquals(0)
         rule.onAllNodesWithText("置顶").assertCountEquals(0)
         rule.onAllNodesWithText("归档").assertCountEquals(0)
         rule.onAllNodesWithText("结束…").assertCountEquals(0)
         rule.onNodeWithText("复制会话 ID").performClick()
         // any other chat there keeps its whole menu
         rule.onAllNodesWithContentDescription("对话操作")[3].performClick()
-        rule.onNodeWithText("设为方向…").assertExists()
+        rule.onNodeWithText("置顶").assertExists()
         rule.onNodeWithText("归档").assertExists()
         rule.onNodeWithText("结束…").assertExists()
     }
@@ -871,13 +886,13 @@ class AssistantDrawerShotsTest {
         val background = Session(machineId = "hub", sessionId = "bg", title = "Background supervisor", origin = "supervisor",
             status = "working", updatedAt = minutesAgo(3), lastText = "登录页修复：三条验收标准都有证据，已验收。")
         val snapshot = persona.core.contracts.api.AssistantSnapshot(main.key, listOf(main, background) + recent,
-            backgroundSupervisor = "bg", recentTaskChats = true)
+            backgroundSupervisor = "bg", recentTaskChats = true, conversationPinsSupported = true)
         val groups = conversationGroups(snapshot, "", ConversationWords("新对话", "接力", "接力：%s", "后台督办"))
         rule.setContent {
             PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Glass) {
                 Box(Modifier.testTag("shot").width(400.dp).height(900.dp).background(PersonaTheme.palette.background)) {
                     AssistantDrawer("", {}, groups, active = null, hasMain = true, onEnd = {}, onMain = {}, onOpen = {},
-                        onInfo = {}, onNew = {}, onSettings = {}, onArchive = {}, onLeader = {}, onRename = {}, onEditTags = {})
+                        onInfo = {}, onNew = {}, onSettings = {}, onArchive = {}, onPin = {}, onRename = {}, onEditTags = {})
                 }
             }
         }
@@ -894,7 +909,6 @@ class AssistantDrawerShotsTest {
         showRecentBackgroundSupervisor()
         rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
         rule.onNodeWithText("复制会话 ID").assertExists()
-        rule.onAllNodesWithText("设为方向…").assertCountEquals(0)
         rule.onAllNodesWithText("置顶").assertCountEquals(0)
         rule.onAllNodesWithText("归档").assertCountEquals(0)
         rule.onAllNodesWithText("重命名…").assertCountEquals(0)
@@ -903,7 +917,7 @@ class AssistantDrawerShotsTest {
         rule.onNodeWithText("复制会话 ID").performClick()
         // An ordinary Recent row keeps the same management actions.
         rule.onAllNodesWithContentDescription("对话操作")[1].performClick()
-        rule.onNodeWithText("设为方向…").assertExists()
+        rule.onNodeWithText("置顶").assertExists()
         rule.onNodeWithText("归档").assertExists()
         rule.onNodeWithText("重命名…").assertExists()
         rule.onNodeWithText("编辑标签…").assertExists()

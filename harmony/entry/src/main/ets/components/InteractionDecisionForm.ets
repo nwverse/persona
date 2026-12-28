@@ -98,6 +98,7 @@ import { Colors } from '../design/Colors';
 import { Motion } from '../design/Motion';
 import { MotionTokens } from '../core/MotionTokens';
 import { ButtonStyles } from '../design/Controls';
+import { formatCount } from '../core/LocalePluralize';
 import { tr, trError } from '../design/Strings';
 import { Haptics } from '../platform/Haptics';
 
@@ -1572,7 +1573,7 @@ export struct InteractionDecisionForm {
       reviewerLauncher: interactionReviewerLauncher(this.request),
       reviewerModel: interactionReviewerModel(this.request),
       kindLabel: this.sessionReviewKindLabel(kind),
-      findingsText: count !== undefined ? tr('session_review_findings').replace('{count}', String(count)) : '',
+      findingsText: count !== undefined ? formatCount(tr, 'session_review_findings_one', 'session_review_findings', count) : '',
       blockingText: blocking !== undefined && blocking > 0 ? tr('session_review_blocking').replace('{count}', String(blocking)) : '',
       question,
       header,
@@ -1866,10 +1867,19 @@ export struct InteractionDecisionForm {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
+  private shouldShowPlainApprovalSummary(): boolean {
+    const plain = this.plainApprovalSummaryText().trim();
+    if (!plain) return false;
+    if (this.permissionDiff()) return true;
+    const subject = (this.isOutwardApproval() ? this.renderOutwardPlain(this.permissionSubject) : this.permissionSubject).trim();
+    if (subject && (plain === subject || subject.startsWith(plain))) return false;
+    return true;
+  }
+
   @Builder permissionPlainExplanationSection() {
-    if (this.plainApprovalSummaryText() || this.currentAiExplanationText()) {
+    if (this.shouldShowPlainApprovalSummary() || this.currentAiExplanationText()) {
       Column({ space: Tokens.spaceXs }) {
-        if (this.plainApprovalSummaryText()) {
+        if (this.shouldShowPlainApprovalSummary()) {
           Text(foldCardText(this.plainApprovalSummaryText(), { maxLines: 4 }).text)
             .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('secondary'))

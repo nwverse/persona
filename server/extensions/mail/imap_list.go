@@ -89,7 +89,13 @@ func (s *IMAP) ListMessages(ctx context.Context, opts ListOptions) (*ListResult,
 		if all[i].Date != all[j].Date {
 			return all[i].Date > all[j].Date // RFC3339 sorts lexicographically
 		}
-		return all[i].UID > all[j].UID
+		if all[i].UID != all[j].UID {
+			return all[i].UID > all[j].UID
+		}
+		if all[i].AccountID != all[j].AccountID {
+			return all[i].AccountID < all[j].AccountID
+		}
+		return all[i].Mailbox < all[j].Mailbox
 	})
 	if len(all) > limit {
 		all = all[:limit]
@@ -105,7 +111,7 @@ type uidSearch struct {
 	// scannedTo is set when a local search stopped before the oldest message: it is the lowest UID looked at, and
 	// the messages below it have not been looked at yet.
 	scannedTo imap.UID
-	// headersOnly: the server found nothing, so the headers were matched here (searchLocally).
+	// headersOnly: the headers were matched here (searchLocally).
 	headersOnly bool
 }
 
@@ -119,10 +125,31 @@ func (s *IMAP) searchUIDs(ctx context.Context, c *imapclient.Client, a *MailAcco
 	if query != "" && a.Provider == ProviderGmail {
 		// Gmail query syntax needs X-GM-RAW, which the IMAP client library
 		// cannot express; use a short-lived raw connection.
-		if uids, err := s.GmailSearch(ctx, a, mailbox, query, beforeUID); err == nil {
+		uids, err := s.GmailSearch(ctx, a, mailbox, query, beforeUID)
+		if err == nil {
 			return uidSearch{uids: uids}, nil
 		}
+		// A search that failed because the operation is over must not start a
+		// second TEXT search and report its results. The socket deadline and the
+		// context timer share an instant, so the context may still report no
+		// error when the raw connection already timed out. A tagged NO/BAD from
+		// the server is a protocol refusal, not an abort, and still falls back.
+		if cerr := ctx.Err(); cerr != nil {
+			return uidSearch{}, cerr
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return uidSearch{}, err
+		}
+		if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			return uidSearch{}, context.DeadlineExceeded
+		}
 		s.host.Logf("mail: X-GM-RAW search failed, falling back to TEXT search")
+	}
+	// QQ Mail may stall on non-ASCII TEXT or return every UID for ASCII.
+	// Check the actual server, since account domains can override the preset.
+	host := strings.TrimSuffix(strings.TrimSpace(a.IMAPHost), ".")
+	if query != "" && a.Provider != ProviderGmail && strings.EqualFold(host, qqPreset().IMAPHost) {
+		return s.searchLocally(c, beforeUID, query, want, started)
 	}
 	criteria := belowUID(beforeUID)
 	if query != "" {
@@ -282,7 +309,9 @@ func (s *IMAP) listOne(ctx context.Context, a *MailAccount, mailbox string, limi
 			return FailedAt("select "+mailbox, err)
 		}
 		if res == nil || res.UIDValidity != sel.UIDValidity {
-			found, err := s.searchUIDs(ctx, c, a, mailbox, beforeUID, query, limit+1, started)
+			searchCtx, cancelSearch := context.WithDeadline(ctx, deadline)
+			found, err := s.searchUIDs(searchCtx, c, a, mailbox, beforeUID, query, limit+1, started)
+			cancelSearch()
 			if err != nil {
 				return FailedAt("search", err)
 			}

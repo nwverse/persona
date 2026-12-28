@@ -55,8 +55,17 @@ type ownerGrantHost struct {
 	page *db.AssistantPageRow
 }
 
-func (h ownerGrantHost) PageRoutineGrant(context.Context, string, string, string, string, string, string, bool) (*db.AssistantPageRow, string, string, string, error) {
-	return h.page, "server", "slot-run", "run-1", nil
+type ownerGrantRoutines struct {
+	slotPageRoutines
+	page *db.AssistantPageRow
+}
+
+func (r ownerGrantRoutines) Grant(context.Context, string, string, string, string, string, string, bool) (*db.AssistantPageRow, string, string, string, error) {
+	return r.page, "server", "slot-run", "run-1", nil
+}
+
+func (h ownerGrantHost) PageRoutines() PageRoutines {
+	return ownerGrantRoutines{slotPageRoutines: slotPageRoutines{id: h.id}, page: h.page}
 }
 
 func TestDashboardOwnerRoutine(t *testing.T) {

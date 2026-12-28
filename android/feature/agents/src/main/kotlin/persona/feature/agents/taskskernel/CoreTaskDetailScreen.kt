@@ -45,6 +45,7 @@ import persona.core.contracts.TodoAgent
 import persona.core.contracts.TodoDecision
 import persona.core.contracts.api.AgentLauncher
 import persona.core.contracts.api.CoreTaskAccept
+import persona.core.contracts.api.CoreTaskContent
 import persona.core.contracts.api.CoreTaskDetail
 import persona.core.contracts.api.CoreTaskDoneCheck
 import persona.core.contracts.api.CoreTaskGate
@@ -136,19 +137,7 @@ fun CoreTaskDetailScreen(
 
     val detail = detailRead.value.takeIf { detailRead.key == address.id }
     val detailContent = detail?.task?.content
-    LaunchedEffect(dismissReceipt, detailContent?.ask?.askedAt, detailContent?.ask?.outcome, detailContent?.decisionReview) {
-        val current = dismissReceipt ?: return@LaunchedEffect
-        val decisionAsk = detailContent?.ask?.outcome == "decide"
-        val serverReview = detailContent?.decisionReview
-        val currentReviewAt = CoreTaskDetailFormat.effectiveReviewAt(serverReview, detailContent?.ask)
-        if (
-            !decisionAsk ||
-            (serverReview != null && serverReview.dismissalId.isNullOrBlank()) ||
-            (currentReviewAt != null && current.reviewAt != currentReviewAt)
-        ) {
-            dismissReceipt = null
-        }
-    }
+    DismissReceiptExpiryEffect(dismissReceipt, detailContent) { dismissReceipt = null }
     val title = detail?.task?.summary?.title?.raw ?: stringResource(R.string.agents_tasks_kernel_detail_title)
     val doneCheck = doneCheckPair?.takeIf { it.first == address.id }?.second
     val imagesState = rememberCoreTaskImagesState(
@@ -337,7 +326,8 @@ fun CoreTaskDetailScreen(
             return@JListPage
         }
         val content = detail.task.content
-        val terminal = TasksKernelFormat.isTerminal(detail.task.summary.phase)
+        val terminal = TasksKernelFormat.isTerminal(detail.task.summary)
+        val effectiveDoneAt = CoreTaskDetailFormat.effectiveDoneAt(detail.task)
         val openLink: (String) -> Unit = { link -> try { uriHandler.openUri(link) } catch (_: Exception) {} }
         actionError?.let { error ->
             item(key = "core-detail-action-error") {
@@ -372,11 +362,11 @@ fun CoreTaskDetailScreen(
             item(key = "core-detail-stage") {
                 Spacer(Modifier.height(Tokens.Space.m))
                 JCard(modifier = Modifier.fillMaxWidth().testTag("core-detail-stage-card")) {
-                    TodoStageBar(stage = stage, done = terminal || content.doneAt != null)
+                    TodoStageBar(stage = stage, done = terminal || effectiveDoneAt != null)
                 }
             }
         }
-        if (CoreTaskDetailFormat.hasStartFailure(content, terminal)) {
+        if (CoreTaskDetailFormat.hasStartFailure(content, terminal, detail.task.summary.failedStartSuperseded)) {
             item(key = "core-detail-start-failure") {
                 Spacer(Modifier.height(Tokens.Space.m))
                 CoreTaskStartFailureCard(
@@ -426,6 +416,7 @@ fun CoreTaskDetailScreen(
                         onAnsweredFeedback = ::showAnsweredFeedback,
                         onDismissDecision = { reviewAt?.let(::runDismissDecision) },
                         onOpenTerminal = onOpenTerminal,
+                        machines = machines,
                     )
                 }
             } else if (latestTaskDelivery != null) {
@@ -521,6 +512,24 @@ fun CoreTaskDetailScreen(
     CoreTaskCommunicationGrantsDialog(commGrantsState, machines)
 }
 
+/** Drops the local receipt of a set-aside decision once the task's own state no longer matches it. */
+@Composable
+private fun DismissReceiptExpiryEffect(dismissReceipt: DecisionReview?, detailContent: CoreTaskContent?, onExpired: () -> Unit) {
+    LaunchedEffect(dismissReceipt, detailContent?.ask?.askedAt, detailContent?.ask?.outcome, detailContent?.decisionReview) {
+        val current = dismissReceipt ?: return@LaunchedEffect
+        val decisionAsk = detailContent?.ask?.outcome == "decide"
+        val serverReview = detailContent?.decisionReview
+        val currentReviewAt = CoreTaskDetailFormat.effectiveReviewAt(serverReview, detailContent?.ask)
+        if (
+            !decisionAsk ||
+            (serverReview != null && serverReview.dismissalId.isNullOrBlank()) ||
+            (currentReviewAt != null && current.reviewAt != currentReviewAt)
+        ) {
+            onExpired()
+        }
+    }
+}
+
 private fun activeDecisionDismissal(
     isDecisionAsk: Boolean,
     serverReview: DecisionReview?,
@@ -556,7 +565,7 @@ private fun CoreTaskDetailMenu(
     val content = detail.task.content
     val isSeen = content.seenAt != null
     val isQuiet = content.quiet
-    val terminal = TasksKernelFormat.isTerminal(detail.task.summary.phase)
+    val terminal = TasksKernelFormat.isTerminal(detail.task.summary)
     val actions = placement.menu(buildList {
         add(null to JAction(stringResource(R.string.agents_tasks_kernel_edit_action), PersonaIcons.edit, onClick = onEdit))
         add(
@@ -650,10 +659,10 @@ private fun CoreTaskDetailHeaderCard(
 ) {
     val summary = detail.task.summary
     val content = detail.task.content
-    val isDone = content.doneAt != null
-    val terminal = TasksKernelFormat.isTerminal(summary.phase)
+    val terminal = TasksKernelFormat.isTerminal(summary)
+    val isDone = terminal || CoreTaskDetailFormat.effectiveDoneAt(detail.task) != null
     val leadWithHandOver = !isDone && !terminal && !CoreTaskHandoverSupport.hasActiveLinkedAgent(content.agents)
-    val status = TasksKernelFormat.phaseStatus(summary.phase)
+    val status = TasksKernelFormat.phaseStatus(summary)
     val activeGates = detail.gates.any { it.state == CoreTaskGate.State.Active }
     val showWait = !(summary.wait?.kind == TaskWaitKind.Dependency && activeGates)
     val waitText = if (showWait) TasksKernelFormat.waitSummary(summary.wait)?.text() else null
@@ -816,7 +825,7 @@ private fun LazyListScope.coreTaskDetailBodySections(
     showLinkedAgentsInPane: Boolean = false,
 ) {
     val content = detail.task.content
-    val terminal = TasksKernelFormat.isTerminal(detail.task.summary.phase)
+    val terminal = TasksKernelFormat.isTerminal(detail.task.summary)
     coreTaskResultsSection(results = detail.results, onOpenLink = onOpenLink)
     coreTaskBriefSection(
         brief = CoreTaskDetailFormat.briefView(
@@ -930,7 +939,9 @@ private fun LazyListScope.coreTaskDetailBodySections(
     }
     val facts = buildList {
         add(R.string.agents_tasks_kernel_meta_created to TasksKernelFormat.formatTimestamp(content.createdAt))
-        content.doneAt?.let { add(R.string.agents_tasks_kernel_meta_completed to TasksKernelFormat.formatTimestamp(it)) }
+        CoreTaskDetailFormat.effectiveDoneAt(detail.task)?.let {
+            add(R.string.agents_tasks_kernel_meta_completed to TasksKernelFormat.formatTimestamp(it))
+        }
         content.seenAt?.let { add(R.string.agents_tasks_kernel_meta_seen to TasksKernelFormat.formatTimestamp(it)) }
     }
     item(key = "core-detail-meta-header") {
@@ -955,7 +966,11 @@ internal fun CoreTaskEditSheet(
 ) {
     var title by remember { mutableStateOf(detail.task.summary.title.raw) }
     var notes by remember { mutableStateOf(detail.task.content.notes) }
-    var done by remember { mutableStateOf(detail.task.content.doneAt != null) }
+    var done by remember {
+        mutableStateOf(
+            TasksKernelFormat.isTerminal(detail.task.summary) || CoreTaskDetailFormat.effectiveDoneAt(detail.task) != null,
+        )
+    }
     var saving by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()

@@ -529,6 +529,396 @@
           }
         ]
       }
+    },
+    {
+      "name": "dormant_override_without_binding_stays_inactive_across_upgrades",
+      "input": {
+        "layout": {
+          "owner": {"kind": "hub_public", "hub_scope": "example-hub", "manager_id": "layout-manager"},
+          "revision": "layout-dormant",
+          "baseline": [
+            {
+              "scope": "global",
+              "region_id": "core/conversation.header",
+              "entries": [
+                {
+                  "id": "core/conversation.links",
+                  "binding": {"group": "conversation", "hosts": ["web", "ios", "android"]},
+                  "visibility": "pinned"
+                }
+              ],
+              "limit": 2,
+              "variant": "standard"
+            }
+          ],
+          "overrides": [
+            {
+              "scope": "web:regular",
+              "region_id": "core/conversation.header",
+              "entries": [
+                {"id": "core/conversation.links", "visibility": "more"},
+                {"id": "core/conversation.find", "visibility": "pinned"}
+              ],
+              "order": ["core/conversation.find", "core/conversation.links"]
+            },
+            {
+              "scope": "ios:compact",
+              "region_id": "core/conversation.header",
+              "entries": [
+                {"id": "core/conversation.find", "visibility": "pinned"}
+              ],
+              "order": ["core/conversation.find", "core/conversation.links"]
+            },
+            {
+              "scope": "android:compact",
+              "region_id": "core/conversation.header",
+              "entries": [
+                {"id": "core/conversation.find", "visibility": "pinned"}
+              ],
+              "order": ["core/conversation.find", "core/conversation.links"]
+            },
+            {
+              "scope": "android:regular",
+              "region_id": "core/conversation.header",
+              "entries": [
+                {"id": "core/conversation.find", "visibility": "pinned"}
+              ]
+            }
+          ]
+        },
+        "before": {
+          "digest": "dormant-before-recommendation",
+          "baseline": [
+            {
+              "scope": "global",
+              "region_id": "core/conversation.header",
+              "entries": [
+                {"id": "core/conversation.links", "binding": {"group": "conversation", "hosts": ["web", "ios", "android"]}, "visibility": "pinned"},
+                {"id": "core/conversation.find", "binding": {"group": "conversation", "hosts": ["web", "ios", "android"]}, "visibility": "more"}
+              ],
+              "limit": 2,
+              "variant": "standard"
+            }
+          ]
+        },
+        "after": {
+          "digest": "dormant-after-recommendation",
+          "baseline": [
+            {
+              "scope": "global",
+              "region_id": "core/conversation.header",
+              "entries": [
+                {"id": "core/conversation.find", "binding": {"group": "conversation", "hosts": ["web", "ios", "android"]}, "visibility": "pinned"},
+                {"id": "core/conversation.links", "binding": {"group": "conversation", "hosts": ["web", "ios", "android"]}, "visibility": "hidden"},
+                {"id": "core/conversation.new-action", "binding": {"group": "conversation", "hosts": ["web", "ios", "android"]}, "visibility": "pinned"}
+              ],
+              "limit": 4,
+              "variant": "dense"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "views": [
+          {
+            "host": "web",
+            "scope": "web:regular",
+            "visible": [
+              {"region_id": "core/conversation.header", "id": "core/conversation.links", "visibility": "more", "group": "conversation", "variant": "standard"}
+            ],
+            "projection": [
+              {
+                "scope": "web:regular",
+                "region_id": "core/conversation.header",
+                "entries": [
+                  {"id": "core/conversation.links", "binding": {"group": "conversation", "hosts": ["web", "ios", "android"]}, "visibility": "more"}
+                ],
+                "limit": 2,
+                "variant": "standard"
+              }
+            ]
+          },
+          {
+            "host": "ios",
+            "scope": "ios:compact",
+            "visible": [
+              {"region_id": "core/conversation.header", "id": "core/conversation.links", "visibility": "pinned", "group": "conversation", "variant": "standard"}
+            ],
+            "projection": [
+              {
+                "scope": "ios:compact",
+                "region_id": "core/conversation.header",
+                "entries": [
+                  {"id": "core/conversation.links", "binding": {"group": "conversation", "hosts": ["web", "ios", "android"]}, "visibility": "pinned"}
+                ],
+                "limit": 2,
+                "variant": "standard"
+              }
+            ]
+          },
+          {
+            "host": "android",
+            "scope": "android:compact",
+            "visible": [
+              {"region_id": "core/conversation.header", "id": "core/conversation.links", "visibility": "pinned", "group": "conversation", "variant": "standard"}
+            ],
+            "projection": [
+              {
+                "scope": "android:compact",
+                "region_id": "core/conversation.header",
+                "entries": [
+                  {"id": "core/conversation.links", "binding": {"group": "conversation", "hosts": ["web", "ios", "android"]}, "visibility": "pinned"}
+                ],
+                "limit": 2,
+                "variant": "standard"
+              }
+            ]
+          },
+          {
+            "host": "android",
+            "scope": "android:regular",
+            "visible": [
+              {"region_id": "core/conversation.header", "id": "core/conversation.links", "visibility": "pinned", "group": "conversation", "variant": "standard"}
+            ],
+            "projection": [
+              {
+                "scope": "android:regular",
+                "region_id": "core/conversation.header",
+                "entries": [
+                  {"id": "core/conversation.links", "binding": {"group": "conversation", "hosts": ["web", "ios", "android"]}, "visibility": "pinned"}
+                ],
+                "limit": 2,
+                "variant": "standard"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "style_and_limit_only_override_keeps_unadopted_entries_untouched",
+      "input": {
+        "layout": {
+          "owner": {"kind": "hub_public", "hub_scope": "example-hub", "manager_id": "layout-manager"},
+          "revision": "layout-style-limit",
+          "baseline": [],
+          "overrides": [
+            {
+              "scope": "web:regular",
+              "region_id": "core/navigation.sidebar-conversations",
+              "limit": 5,
+              "variant": "dense"
+            },
+            {
+              "scope": "web:compact",
+              "region_id": "core/conversation.header",
+              "limit": 1,
+              "variant": "slim"
+            },
+            {
+              "scope": "ios:compact",
+              "region_id": "core/conversation.header",
+              "limit": 2,
+              "variant": "slim"
+            }
+          ]
+        },
+        "before": {
+          "digest": "style-before-recommendation",
+          "baseline": [
+            {
+              "scope": "global",
+              "region_id": "core/navigation.sidebar-conversations",
+              "entries": [
+                {"id": "core/navigation.conversation-display", "binding": {"hosts": ["web"]}, "visibility": "pinned"},
+                {"id": "core/navigation.conversation-create", "binding": {"hosts": ["web"]}, "visibility": "pinned"}
+              ],
+              "limit": 10,
+              "variant": "standard"
+            },
+            {
+              "scope": "global",
+              "region_id": "core/conversation.header",
+              "entries": [
+                {"id": "core/conversation.tasks", "binding": {"hosts": ["web", "ios"]}, "visibility": "pinned"},
+                {"id": "core/conversation.find", "binding": {"hosts": ["web", "ios"]}, "visibility": "more"}
+              ],
+              "limit": 4,
+              "variant": "standard"
+            }
+          ]
+        },
+        "after": {
+          "digest": "style-after-recommendation",
+          "baseline": [
+            {
+              "scope": "global",
+              "region_id": "core/navigation.sidebar-conversations",
+              "entries": [
+                {"id": "core/navigation.conversation-create", "binding": {"hosts": ["web"]}, "visibility": "hidden"},
+                {"id": "core/navigation.conversation-display", "binding": {"hosts": ["web"]}, "visibility": "more"}
+              ],
+              "limit": 3,
+              "variant": "spacious"
+            },
+            {
+              "scope": "global",
+              "region_id": "core/conversation.header",
+              "entries": [
+                {"id": "core/conversation.find", "binding": {"hosts": ["web", "ios"]}, "visibility": "pinned"},
+                {"id": "core/conversation.tasks", "binding": {"hosts": ["web", "ios"]}, "visibility": "hidden"}
+              ],
+              "limit": 6,
+              "variant": "dense"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "views": [
+          {
+            "host": "web",
+            "scope": "web:regular",
+            "visible": [],
+            "projection": [
+              {
+                "scope": "web:regular",
+                "region_id": "core/navigation.sidebar-conversations",
+                "limit": 5,
+                "variant": "dense"
+              }
+            ]
+          },
+          {
+            "host": "web",
+            "scope": "web:compact",
+            "visible": [],
+            "projection": [
+              {
+                "scope": "web:compact",
+                "region_id": "core/conversation.header",
+                "limit": 1,
+                "variant": "slim"
+              }
+            ]
+          },
+          {
+            "host": "ios",
+            "scope": "ios:compact",
+            "visible": [],
+            "projection": [
+              {
+                "scope": "ios:compact",
+                "region_id": "core/conversation.header",
+                "limit": 2,
+                "variant": "slim"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "upgrade_baseline_ignores_recommendation_drift_on_unadopted_and_adopted_entries",
+      "input": {
+        "layout": {
+          "owner": {"kind": "hub_public", "hub_scope": "example-hub", "manager_id": "layout-manager"},
+          "revision": "layout-upgrade-baseline",
+          "baseline": [
+            {
+              "scope": "global",
+              "region_id": "core/conversation.header",
+              "entries": [
+                {"id": "core/conversation.tasks", "binding": {"hosts": ["web"]}, "visibility": "pinned"}
+              ]
+            },
+            {
+              "scope": "compact",
+              "region_id": "core/conversation.header",
+              "entries": [
+                {"id": "core/conversation.tasks", "visibility": "more"}
+              ]
+            }
+          ],
+          "overrides": []
+        },
+        "before": {
+          "digest": "upgrade-before-recommendation",
+          "baseline": [
+            {
+              "scope": "global",
+              "region_id": "core/conversation.header",
+              "entries": [
+                {"id": "core/conversation.tasks", "binding": {"hosts": ["web"]}, "visibility": "pinned"},
+                {"id": "core/conversation.locate-in-sidebar", "binding": {"hosts": ["web"]}, "visibility": "pinned"},
+                {"id": "core/conversation.new-chat", "binding": {"hosts": ["web"]}, "visibility": "pinned"}
+              ]
+            },
+            {
+              "scope": "compact",
+              "region_id": "core/conversation.header",
+              "entries": [
+                {"id": "core/conversation.tasks", "visibility": "more"},
+                {"id": "core/conversation.locate-in-sidebar", "visibility": "more"},
+                {"id": "core/conversation.new-chat", "visibility": "more"}
+              ]
+            }
+          ]
+        },
+        "after": {
+          "digest": "upgrade-after-recommendation",
+          "baseline": [
+            {
+              "scope": "global",
+              "region_id": "core/conversation.header",
+              "entries": [
+                {"id": "core/conversation.tasks", "binding": {"hosts": ["web"]}, "visibility": "hidden"},
+                {"id": "core/conversation.locate-in-sidebar", "binding": {"hosts": ["web"]}, "visibility": "hidden"},
+                {"id": "core/conversation.new-chat", "binding": {"hosts": ["web"]}, "visibility": "hidden"},
+                {"id": "core/conversation.files", "binding": {"hosts": ["web"]}, "visibility": "pinned"}
+              ],
+              "limit": 2,
+              "variant": "dense"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "views": [
+          {
+            "host": "web",
+            "scope": "web:regular",
+            "visible": [
+              {"region_id": "core/conversation.header", "id": "core/conversation.tasks", "visibility": "pinned"}
+            ],
+            "projection": [
+              {
+                "scope": "web:regular",
+                "region_id": "core/conversation.header",
+                "entries": [
+                  {"id": "core/conversation.tasks", "binding": {"hosts": ["web"]}, "visibility": "pinned"}
+                ]
+              }
+            ]
+          },
+          {
+            "host": "web",
+            "scope": "web:compact",
+            "visible": [
+              {"region_id": "core/conversation.header", "id": "core/conversation.tasks", "visibility": "more"}
+            ],
+            "projection": [
+              {
+                "scope": "web:compact",
+                "region_id": "core/conversation.header",
+                "entries": [
+                  {"id": "core/conversation.tasks", "binding": {"hosts": ["web"]}, "visibility": "more"}
+                ]
+              }
+            ]
+          }
+        ]
+      }
     }
   ]
 }

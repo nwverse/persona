@@ -558,8 +558,8 @@ func TestRoutedApprovalOfUnlistedSourceAnswersFromCard(t *testing.T) {
 	e.f.devices = []Device{{ID: "server", Name: "Server", Online: true}, {ID: "mac", Name: "Mac", Online: true}, {ID: "other-box", Name: "mac-old", Online: true}}
 	e.f.mu.Unlock()
 	e.s.invalidateDevicesList()
-	e.s.justMeSent("mac", "unlisted-justme-01")
-	e.s.justMeStarted("mac", "unlisted-justme-01", true, false)
+	e.s.meetingHooks().JustMeSent("mac", "unlisted-justme-01")
+	e.s.meetingHooks().JustMeStarted("mac", "unlisted-justme-01", true, false)
 	sc := e.s.schedule().LoadSchedule(t.Context()) // a routine's run on a computer no list shows, which this manager did not start
 	run := schedule.Task{ID: "task_unlisted", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true, RunMachineID: "mac", RunSessionID: "unlisted-routine-01"}
 	func() { sc.Mu.Lock(); defer sc.Mu.Unlock(); sc.Tasks = append(sc.Tasks, run) }()
@@ -585,7 +585,7 @@ func TestRoutedApprovalOfUnlistedSourceAnswersFromCard(t *testing.T) {
 			want = errors.New("that interaction belongs to an assistant conversation; only the user answers it")
 		case what == "unattended": // its Allow is checked again against the routine's current turn
 			want = errors.New("cannot approve this interaction without its current unattended input")
-		case what == "just me" && e.s.rec == nil:
+		case what == "just me" && !e.s.recordingModuleOn():
 			want = nil // this build has no recording module, so no Just me turn
 		}
 		if err := answer("conv1", machine, ix.SessionID, ix, what == "unattended"); want != nil && (err == nil || err.Error() != want.Error()) {

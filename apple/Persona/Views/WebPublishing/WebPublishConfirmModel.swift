@@ -10,6 +10,12 @@ final class WebPublishConfirmModel {
     struct Deps {
         var api: @MainActor () -> APIClient?
         var appURL: @MainActor () -> URL?
+        /// When this confirmation backs an interaction card, whether the card may be acted on (`AppModel.canActOnCard`).
+        var canAct: @MainActor () -> Bool = { true }
+        /// Optional card-gated publish override (`AppModel.publishArtifactDraft(for:...)`).
+        var publishDraft: (@MainActor (WebPublishing.DraftID, Int64, String, WebPublishing.Lifetime?, Bool) async throws -> WebPublishing.Artifact?)? = nil
+        /// Optional card-gated decline override (`AppModel.declineArtifactDraft(for:...)`).
+        var declineDraft: (@MainActor (WebPublishing.DraftID, Int64) async throws -> WebPublishing.Draft?)? = nil
     }
 
     enum Phase: Equatable {
@@ -49,7 +55,7 @@ final class WebPublishConfirmModel {
     }
 
     var canAct: Bool {
-        phase == .pending
+        phase == .pending && (deps?.canAct() ?? true)
     }
 
     var previewAvailability: PreviewAvailability {
@@ -150,20 +156,36 @@ final class WebPublishConfirmModel {
 
     @discardableResult
     func publish() async -> WebPublishing.Artifact? {
-        guard phase == .pending, let api = deps?.api() else { return nil }
+        guard canAct else { return nil }
+        let customPublish = deps?.publishDraft
+        let api = customPublish == nil ? deps?.api() : nil
+        guard customPublish != nil || api != nil else { return nil }
         phase = .publishing
         errorMessage = nil
         draftChangedNotice = false
 
         do {
-            let artifact = try await api.publishArtifactDraft(
-                id: payload.draftID,
-                expectedRevision: payload.revision,
-                contentSHA256: payload.contentSHA256,
-                // Keeping the page's expiry sends none, so the hub keeps it.
-                lifetime: selectedLifetime.publishedLifetime,
-                autoUpdate: payload.allowAutoUpdateOptIn ? autoUpdate : false
-            )
+            // Keeping the page's expiry sends none, so the hub keeps it.
+            let lifetime = selectedLifetime.publishedLifetime
+            let auto = payload.allowAutoUpdateOptIn ? autoUpdate : false
+            let artifact: WebPublishing.Artifact?
+            if let customPublish {
+                artifact = try await customPublish(payload.draftID, payload.revision, payload.contentSHA256, lifetime, auto)
+            } else if let api {
+                artifact = try await api.publishArtifactDraft(
+                    id: payload.draftID,
+                    expectedRevision: payload.revision,
+                    contentSHA256: payload.contentSHA256,
+                    lifetime: lifetime,
+                    autoUpdate: auto
+                )
+            } else {
+                artifact = nil
+            }
+            guard let artifact else {
+                phase = .pending
+                return nil
+            }
             phase = .published(artifact)
             return artifact
         } catch let apiError as APIError
@@ -180,11 +202,21 @@ final class WebPublishConfirmModel {
 
     @discardableResult
     func decline() async -> Bool {
-        guard phase == .pending, let api = deps?.api() else { return false }
+        guard canAct else { return false }
+        let customDecline = deps?.declineDraft
+        let api = customDecline == nil ? deps?.api() : nil
+        guard customDecline != nil || api != nil else { return false }
         phase = .declining
         errorMessage = nil
         do {
-            _ = try await api.declineArtifactDraft(id: payload.draftID, expectedRevision: payload.revision)
+            if let customDecline {
+                guard try await customDecline(payload.draftID, payload.revision) != nil else {
+                    phase = .pending
+                    return false
+                }
+            } else if let api {
+                _ = try await api.declineArtifactDraft(id: payload.draftID, expectedRevision: payload.revision)
+            }
             phase = .declined
             return true
         } catch let apiError as APIError

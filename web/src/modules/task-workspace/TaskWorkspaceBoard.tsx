@@ -177,6 +177,7 @@ export function TaskWorkspaceBoard({
   refreshTick,
   onSelectTask,
   onSwitchToBasic,
+  requests,
   onRefresh,
   onNewTask,
   onToggleSidebar,
@@ -1577,7 +1578,7 @@ export function TaskWorkspaceBoard({
             />
             <span
               data-testid="tw-direction-title"
-              className="min-w-0 flex-1 truncate text-meta font-semibold text-ink"
+              className={cx("min-w-0 flex-1 truncate text-meta", dir.uncategorized ? "font-medium text-ink-2" : "font-semibold text-ink")}
             >
               {dir.label}
             </span>
@@ -1650,6 +1651,7 @@ export function TaskWorkspaceBoard({
         canWrite={canWrite}
         loading={isColdLoading}
         board={canvasBoard}
+        requests={activeDirectionId ? undefined : requests}
         directionHistory={directionDoneCount > 0 && (
           <section className="flex flex-col gap-2" data-testid="tw-direction-history">
             <DisclosureHeader
@@ -2055,7 +2057,11 @@ export function TaskWorkspaceBoard({
                     <span className="min-w-0 flex-1 truncate text-meta font-medium">
                       {t("task-workspace.scope_all")}
                     </span>
-                    {board && globalDecisionBadgeCount === 0 && globalConflictBadgeCount === 0 && (
+                    {narrow && requests?.count ? (
+                      <span className="shrink-0 text-submeta text-ink-2 tabular-nums">
+                        {t("tasks-core.filter_needs_you")} {requests.count}
+                      </span>
+                    ) : board && globalDecisionBadgeCount === 0 && globalConflictBadgeCount === 0 && (
                       <span className="shrink-0 text-submeta text-ink-3 tabular-nums">
                         {board.counts.open_total}
                       </span>
@@ -2296,7 +2302,7 @@ export function TaskWorkspaceBoard({
                             chevronSize={11}
                             chevronClassName="text-ink-3"
                           >
-                            <Icon name="archive" size={12} stroke={2.2} className="shrink-0 text-ink-3" />
+                            <Icon name="archive" size={13} stroke={2} className="shrink-0 text-ink-3" />
                             <span className="truncate">
                               {t("task-workspace.past_directions", { count: railGroups.history.length })}
                             </span>
@@ -2317,7 +2323,7 @@ export function TaskWorkspaceBoard({
                             chevronSize={11}
                             chevronClassName="text-ink-3"
                           >
-                            <Icon name="check" size={12} stroke={2.2} className="shrink-0 text-ink-3" />
+                            <Icon name="check" size={13} stroke={2} className="shrink-0 text-ink-3" />
                             <span className="truncate">
                               {t("task-workspace.done_fold_label", { count: totalDoneCount })}
                             </span>
@@ -2402,7 +2408,7 @@ export function TaskWorkspaceBoard({
                             chevronSize={11}
                             chevronClassName="text-ink-3"
                           >
-                            <Icon name="x" size={12} stroke={2.2} className="shrink-0 text-ink-3" />
+                            <Icon name="x" size={13} stroke={2} className="shrink-0 text-ink-3" />
                             <span className="truncate">
                               {t("task-workspace.cancelled_fold_label", { count: totalCancelledCount })}
                             </span>

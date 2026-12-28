@@ -252,8 +252,8 @@ func ReconnectWaitExpiry(hasAttempt bool, key proto.StartIdempotencyKey, now tim
 	return issued.Add(proto.StartIdempotencyKeep), true
 }
 
-func TodoWaitsForStart(origin, startError string, done, cancelled, hasActive bool, reopenedAt *time.Time, since time.Time) bool {
-	return !since.IsZero() && origin != "" && !done && !cancelled && startError == "" &&
+func TodoWaitsForStart(origin, startError string, done, cancelled, putOff, hasActive bool, reopenedAt *time.Time, since time.Time) bool {
+	return !since.IsZero() && origin != "" && !done && !cancelled && !putOff && startError == "" &&
 		!hasActive && (reopenedAt == nil || !reopenedAt.After(since))
 }
 
@@ -528,7 +528,7 @@ func CheckStartStatus(todoID string, st proto.StartStatus, known func() (map[str
 
 // ExpiredStartOutcome decides whether an expired keyed start is safe to retry,
 // still running (returning the live session), or unknown.
-func ExpiredStartOutcome(ready bool, unknownErr error, query func() (proto.StartStatus, error), presence func(sid string) (proto.Session, bool, bool, bool, error)) (proto.Session, error) {
+func ExpiredStartOutcome(ready bool, unknownErr error, query func() (proto.StartStatus, error), presence func(sid string) (row proto.Session, stopped bool)) (proto.Session, error) {
 	if !ready {
 		return proto.Session{}, unknownErr
 	}
@@ -540,17 +540,45 @@ func ExpiredStartOutcome(ready bool, unknownErr error, query func() (proto.Start
 	if retrySafe {
 		return proto.Session{}, nil
 	}
-	row, stopped, listed, confirmedMissing, err := presence(sid)
-	if err != nil {
-		return proto.Session{}, unknownErr
-	}
-	if listed && !stopped {
-		return row, nil
-	}
-	if listed || confirmedMissing {
+	row, stopped := presence(sid)
+	if stopped {
 		return proto.Session{}, nil
 	}
-	return proto.Session{}, unknownErr
+	if row.SessionID == "" {
+		return proto.Session{}, unknownErr
+	}
+	return row, nil
+}
+
+// UnkeyedStartOutcome decides what a manual retry of todoID does about the session an earlier start without an
+// idempotency key opened on machine: adopt the returned row, start anew because it is confirmed stopped, or refuse.
+// None of the three means the status settles nothing: no session was opened, known could not say which sessions to-dos
+// own, or another one owns it. A launcher override cannot silently switch away from a session that may still run.
+func UnkeyedStartOutcome(st proto.StartStatus, todoID, machine, launcher string, known func() (map[string]bool, bool),
+	lookup func(sid string) proto.Session, confirmedStopped func(sid string) bool) (adopt proto.Session, stopped bool, err error) {
+	sid, started, pending := StartStatusOutcome(st)
+	if pending {
+		return proto.Session{}, false, fmt.Errorf("a previous start for this task is still running on %s; wait for it to settle instead of starting a duplicate", machine)
+	}
+	if !started {
+		return proto.Session{}, false, nil
+	}
+	linked, ok := known()
+	if !ok {
+		return proto.Session{}, false, nil
+	}
+	row := lookup(sid)
+	row.SessionID = sid
+	if SessionBelongsToOtherTodo(row, todoID, linked) {
+		return proto.Session{}, false, nil
+	}
+	if confirmedStopped(sid) {
+		return proto.Session{}, true, nil
+	}
+	if launcher != "" {
+		return proto.Session{}, false, fmt.Errorf("a previous start already created session %s on %s; inspect or stop it before starting on %s", sid, machine, launcher)
+	}
+	return row, false, nil
 }
 
 func SelectRetryBackoff(override, fallback []time.Duration) []time.Duration {
@@ -687,4 +715,65 @@ func NormalizeSupersededFailure(superseded bool, err, errSuperseded error) (bool
 		return true, nil
 	}
 	return superseded, err
+}
+
+// SessionReportsWritable reports whether a listed session row says it may write. The rule mirrors the node
+// task-workspace Executor.observedFor (node/taskworkspace/local/task_workspace_launch.go): a read-only start accepts
+// the empty, default, plan, readonly and read-only permission modes; acceptEdits, auto, bypassPermissions and an
+// unknown mode report a writable session. Empty and default are not writable: an enforced read-only start records
+// default on the node (runtimes_start.go) and a starting/unknown row reports an empty mode, so treating either as
+// writable would stop a read-only task reclaiming its own session. ReadOnlyReason is intentionally ignored: it is a
+// UI explanation of why the row cannot accept messages now (stopped, no plugin, ...), not write permission.
+func SessionReportsWritable(c proto.Session) bool {
+	switch c.PermissionMode {
+	case "", proto.ModeDefault, proto.ModePlan, "readonly", "read-only":
+		return false
+	default:
+		return true
+	}
+}
+
+// RetryCandidate prefers a confirmed creation ID in either kind of workspace.
+// Only a verified dedicated directory can match a session without a creation ID.
+// A launcher override cannot silently switch away from an existing session.
+func RetryCandidate(list []proto.Session, linked map[string]bool, todoID, machine, launcher string, hasAttempt bool,
+	dir string, since time.Time, live, inDir func(proto.Session) bool, unknown error) (proto.Session, bool, error) {
+	for _, c := range list {
+		if !live(c) || c.CreationID() != todoID {
+			continue
+		}
+		if SessionOwnedByAnyTodo(linked, c) {
+			if hasAttempt {
+				return proto.Session{}, false, unknown
+			}
+			continue
+		}
+		if launcher != "" {
+			return proto.Session{}, false, fmt.Errorf("a previous start already created session %s on %s; inspect or stop it before starting on %s", c.SessionID, machine, launcher)
+		}
+		return c, true, nil
+	}
+	if dir == "" {
+		return proto.Session{}, false, nil
+	}
+	var matches []proto.Session
+	for _, c := range list {
+		if !live(c) || SessionBelongsToOtherTodo(c, todoID, linked) || !inDir(c) || !FreshForDedicatedReconcile(c, since) {
+			continue
+		}
+		if c.SourceKind == proto.SourceRuntime || c.StartedByPersona {
+			matches = append(matches, c)
+		}
+	}
+	if len(matches) == 0 {
+		return proto.Session{}, false, nil
+	}
+	if len(matches) == 1 && launcher == "" {
+		return matches[0], true, nil
+	}
+	ids := make([]string, 0, len(matches))
+	for _, c := range matches {
+		ids = append(ids, c.SessionID)
+	}
+	return proto.Session{}, false, fmt.Errorf("workspace %s on %s already has live session(s) (%s); inspect or stop them instead of launching another concurrent Agent", dir, machine, strings.Join(ids, ", "))
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -261,9 +262,7 @@ done
 // clamp to Plan makes the CLI record the observed mode:plan rejection; removing mcp__persona records a prompt instead.
 func TestInboxClaudeReadOnlyMCPAndSuggestionSkipPermission(t *testing.T) {
 	f := cliTestBash(t)
-	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+inboxPermissionCLI), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	replaceFakeClaude(t, inboxPermissionCLI)
 	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "Investigate", nil, proto.ModeBypass, "", modelExecution{Origin: originInbox})
 	if err != nil {
 		t.Fatal(err)
@@ -389,9 +388,7 @@ func TestInboxLiveProcessIgnoresGenericCallerMode(t *testing.T) {
 // mutations still reach the permission prompt. The fake CLI records prompts rather than contacting a hub.
 func TestInboxClaudeBuiltInReadAndMutationPermissionReplay(t *testing.T) {
 	f := cliTestBash(t)
-	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+inboxPermissionCLI), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	replaceFakeClaude(t, inboxPermissionCLI)
 	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "permission-replay", nil, proto.ModeBypass, "", modelExecution{Origin: originInbox})
 	if err != nil {
 		t.Fatal(err)
@@ -414,9 +411,7 @@ func TestInboxClaudeBuiltInReadAndMutationPermissionReplay(t *testing.T) {
 // Persona's launch arguments, not the real Claude Code permission engine.
 func TestInboxClaudeSecretReadDenyOverridesBareAllow(t *testing.T) {
 	f := cliTestBash(t)
-	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+inboxPermissionCLI), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	replaceFakeClaude(t, inboxPermissionCLI)
 	secret := filepath.Join(f.n.dir, "hub.json")
 	rule := inboxTestReadRule(secret, false)
 	if err := os.WriteFile(filepath.Join(f.dir, "secret-read-rule"), []byte(rule+"\n"), 0o600); err != nil {
@@ -489,9 +484,7 @@ func TestInboxSessionSendUsesOnlyAttestedOwnPermissionMode(t *testing.T) {
 // when the reloaded session record and transcript still say Plan; the restricted tools apply to the resumed process too.
 func TestInboxSessionSendRestoresDefaultAndRestrictedTools(t *testing.T) {
 	f := cliTest(t)
-	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+inboxPermissionCLI), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	replaceFakeClaude(t, inboxPermissionCLI)
 	const id = "11111111-1111-4111-8111-111111111111"
 	cwd := ownAssistantDir(t, f.n)
 	f.n.state.put(id, sessionState{Launcher: "claude", Cwd: cwd, AppMode: "plan"})
@@ -520,9 +513,7 @@ func TestInboxSessionSendRestoresDefaultAndRestrictedTools(t *testing.T) {
 // remains authoritative. Missing wire fields must not downgrade it to ordinary tools.
 func TestSessionSendWithoutNewAttestationRetainsPersistedInbox(t *testing.T) {
 	f := cliTest(t)
-	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+inboxPermissionCLI), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	replaceFakeClaude(t, inboxPermissionCLI)
 	const id = "11111111-1111-4111-8111-111111111116"
 	cwd := ownAssistantDir(t, f.n)
 	f.n.state.put(id, sessionState{Launcher: "claude", Cwd: cwd, AppMode: "plan", Origin: originInbox, OriginKnown: true})
@@ -574,9 +565,7 @@ func TestInboxNodeRecoveryKeepsPersistedOrigin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := cliTest(t)
-			if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+inboxPermissionCLI), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			replaceFakeClaude(t, inboxPermissionCLI)
 			const id = "11111111-1111-4111-8111-111111111112"
 			cwd := ownAssistantDir(t, f.n)
 			inboxResumeTranscript(t, f.n, id)
@@ -665,9 +654,7 @@ func TestRecoveryWithoutModelAnswerPreservesStoredCwd(t *testing.T) {
 	for _, origin := range []string{"user", originInbox} {
 		t.Run(origin, func(t *testing.T) {
 			f := cliTest(t)
-			if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\nprintf '%s\\n' \"$PWD\" >> \"$CLI_FAKE_DIR/cli-cwd\"\n"+fakeCLI), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			replaceFakeClaude(t, "printf '%s\\n' \"$PWD\" >> \"$CLI_FAKE_DIR/cli-cwd\"\n"+fakeCLI)
 			const id = "11111111-1111-4111-8111-11111111111a"
 			// The fake CLI writes the shell's $PWD, the physical path: ownAssistantDir resolves the temporary directory's link.
 			cwd := ownAssistantDir(t, f.n)
@@ -711,13 +698,12 @@ func TestLegacyManagerSendRequiresExplicitOriginDecision(t *testing.T) {
 				f.n.state.put(id, sessionState{Launcher: "claude", Cwd: cwd, AppMode: "default"})
 				inboxResumeTranscript(t, f.n, id)
 				params := map[string]any{"session_id": id, "text": "Continue"}
-				for k, v := range tc.params {
-					params[k] = v
-				}
+				maps.Copy(params, tc.params)
 				_, err := nodeCallWithoutAttestation(t, f.n, method, params)
 				if !tc.wantStart {
-					if !errors.Is(err, errAssistantOriginUnknown) {
-						t.Fatalf("legacy send error=%v, want errAssistantOriginUnknown", err)
+					if !errors.Is(err, errAssistantOriginUnknown) || rpcCode(err) != "assistant_start_failed" ||
+						refusalData(t, err) != `{"delivered":"none","reason":"origin_attestation_unavailable"}` {
+						t.Fatalf("legacy send did not return the origin refusal: %+v", err)
 					}
 					st, _ := f.n.state.get(id)
 					if st.OriginKnown || f.proc(id) != nil || f.file("cli-argv") != "" {
@@ -802,9 +788,7 @@ func TestAutonomousRetriesRequireKnownOrigin(t *testing.T) {
 	for _, name := range []string{"model recovery", "usage resend"} {
 		t.Run(name, func(t *testing.T) {
 			f := cliTest(t)
-			if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+inboxPermissionCLI), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			replaceFakeClaude(t, inboxPermissionCLI)
 			const id = "11111111-1111-4111-8111-111111111117"
 			cwd := filepath.Join(t.TempDir(), ".persona", "assistant")
 			if err := os.MkdirAll(cwd, 0o700); err != nil {

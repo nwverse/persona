@@ -22,17 +22,21 @@ func IsOrphanTaskModelKey(key string) bool {
 	return ok && strings.TrimSpace(rest) != ""
 }
 
-// InternalFleetDevicePrefAllowed reports whether key is a non-gesture client display preference eligible for
-// audited cardless updates under assistant.internal_fleet_autonomy.
+// InternalFleetDevicePrefAllowed reports whether key is a non-gesture, non-safety-critical client display or lab
+// preference eligible for audited cardless updates under assistant.internal_fleet_autonomy.
+// Safety confirmation switches (device.confirm_outward_actions), browser permission switches (device.system_notify),
+// and gesture-only entries always require explicit owner confirmation.
 func InternalFleetDevicePrefAllowed(key devicewire.DevicePrefKey) bool {
-	switch key {
-	case devicewire.DevicePrefKeyDeviceTheme,
-		devicewire.DevicePrefKeyDeviceLanguage,
-		devicewire.DevicePrefKeyDeviceTextSize,
-		devicewire.DevicePrefKeyDeviceSettingsScrollMode:
-		return true
-	default:
+	opt, ok := devicewire.LookupDevicePrefOption(key)
+	if !ok || opt.Gesture || opt.Protected {
 		return false
+	}
+	switch key {
+	case devicewire.DevicePrefKeyDeviceConfirmOutwardActions,
+		devicewire.DevicePrefKeyDeviceSystemNotify:
+		return false
+	default:
+		return true
 	}
 }
 
@@ -48,6 +52,17 @@ func (v PayloadGuardVerdict) DecisionClass() proto.DecisionClass { return v.deci
 
 // ReversibleOK reports whether the edit passed all deterministic spend and permission-escalation guards.
 func (v PayloadGuardVerdict) ReversibleOK() bool { return v.reversibleOK }
+
+// WithoutRestore requires the owner even in autonomous mode. Reversible eligibility
+// alone only controls whether the guided flow can offer an undo.
+func (v PayloadGuardVerdict) WithoutRestore() PayloadGuardVerdict {
+	v.decisionClass = proto.DecisionInPerson
+	v.reversibleOK = false
+	if v.reason == "" {
+		v.reason = "the previous launcher override cannot be restored"
+	}
+	return v
+}
 
 // Reason explains why a guarded edit stayed non-reversible, or "" when allowed.
 func (v PayloadGuardVerdict) Reason() string { return v.reason }
@@ -276,6 +291,12 @@ func ProfileBindingsRestoreArgs(id string, changed []string, before assistantwir
 				continue
 			}
 			name, fieldName := rest[:dot], rest[dot+1:]
+			// A field-level null would select the launcher's default (and is invalid for model).
+			// To undo a newly added override, remove the entire entry.
+			if _, existed := before.Launchers[name]; !existed {
+				launchers[name] = nil
+				continue
+			}
 			if launchers[name] == nil {
 				launchers[name] = map[string]any{}
 			}

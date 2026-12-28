@@ -3,7 +3,7 @@
 import { ApiError, errorText } from "../../lib/api";
 import { executionChannels, type ChannelModel, type ExecutionCatalog } from "../../lib/execution";
 import { effortVariantBase, launcherModels, type AgentModel } from "../../lib/launcher-models";
-import { defaultVariant, groupVariants, variantName } from "../../lib/model-variant-groups";
+import { defaultVariant, groupVariants, variantName } from "../../lib/model-variant-list";
 import { refreshExecutionChannelModels, type NativeMachineModelGroup } from "./api";
 
 export const ALL_MACHINES_SCOPE = "__all__";

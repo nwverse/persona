@@ -6,6 +6,7 @@ import (
 	"errors"
 	"maps"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -19,6 +20,8 @@ func QueuedInputParams(p map[string]any) map[string]any {
 	delete(params, "supervision_role")
 	delete(params, "direct_leader")
 	delete(params, "style_instructions")
+	delete(params, assistantwire.SystemPromptParam)
+	delete(params, assistantwire.SessionProfileParam)
 	return params
 }
 
@@ -31,7 +34,7 @@ func CanonicalizeLogicalInputParams(p map[string]any) map[string]any {
 		"machine_id", "launcher", "launch", "agent_type", "model", "model_aliases", "effort", "speed",
 		"runtime", "channel", "exec", "external", "config_dir", "model_fingerprint", "proc_fingerprint",
 		"tier", "service_tier", "ultracode", "orchestrator", "agy_mode", "model_source",
-		"is_main", "is_leader", "follows_setting",
+		"is_main", "is_leader", "follows_setting", "lang",
 		"claude_interactive", "tui_submit_confirm", "main_compact_window", "idle_compaction", "cache_keepalive",
 		"interject", "interject_background", "hold_pushes", "supervise_round", "categories", "categories_unknown",
 		"origin", "origin_known", "permission_mode", "permission_mode_explicit", "default_permission_mode", "inbox_permission_mode",

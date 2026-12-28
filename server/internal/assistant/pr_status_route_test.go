@@ -472,20 +472,17 @@ func TestPREventsRouteDedupeAcrossSweeps(t *testing.T) {
 		t.Fatalf("sweep 3 (new review ID) total=%d, want 3", got)
 	}
 
-	// Sweep 4: new head-b with conflict + CI failure -> +2 sends.
-	fForge.status = TodoPRStatus{
-		State: "open", HeadOID: "head-b", Conflicts: true, Checks: "failure",
-		failingCheck: prFailingCheck{ID: 9001, Name: "lint", Digest: "9001"},
-	}
-	s.sweepPRStatuses(ctx, base.Add(2*time.Second+3*deployRecheck))
-	if got := len(sentToAgent(f)) - before; got != 5 {
-		t.Fatalf("sweep 4 (new head-b) total=%d, want 5", got)
-	}
-
-	// A later sweep reads the same durable receipts for head-b.
-	s.sweepPRStatuses(ctx, base.Add(2*time.Second+4*deployRecheck))
-	if got := len(sentToAgent(f)) - before; got != 5 {
-		t.Fatalf("post-restart sweep re-sent persisted event: total=%d, want 5", got)
+	// Sweeps 4-7: cancelled failure -> pending -> failed re-run (new episode) -> repeat (durable receipt).
+	want := []int{5, 5, 6, 6}
+	for i, checks := range []string{"failure", "pending", "failure", "failure"} {
+		if i == 0 {
+			fForge.status = TodoPRStatus{State: "open", HeadOID: "head-b", Conflicts: true, Checks: "failure", failingCheck: prFailingCheck{ID: 9001, Name: "lint", Digest: "9001"}}
+		}
+		fForge.status.Checks = checks
+		s.sweepPRStatuses(ctx, base.Add(2*time.Second+time.Duration(3+i)*deployRecheck))
+		if n := len(sentToAgent(f)) - before; n != want[i] {
+			t.Fatalf("sweep %d (%s head-b) total=%d, want %d", 4+i, checks, n, want[i])
+		}
 	}
 }
 
@@ -1254,9 +1251,9 @@ func forwardInboxNow(s *Service) {
 // forwardReceipts are the forwarding receipts of the Inbox items, by kind@id.
 func forwardReceipts(s *Service) map[string]*InboxTodoForward {
 	out := map[string]*InboxTodoForward{}
-	s.inbox.mu.Lock()
-	defer s.inbox.mu.Unlock()
-	for _, it := range s.inbox.items {
+	s.inbox.Hold()
+	defer s.inbox.Release()
+	for _, it := range s.inbox.look().Items() {
 		out[cmp.Or(it.Kind, "?")+"@"+it.ID] = it.TodoForward
 	}
 	return out
@@ -1409,9 +1406,9 @@ func TestPRInboxEventsReachOnlyTheDeliveringTask(t *testing.T) {
 	t.Run("conflict item", func(t *testing.T) {
 		err := s.publishReviewConflict(ctx, ids["waiter"], TodoPRStatus{URL: pr(14), State: "open", HeadOID: "head", BaseOID: "base",
 			Own: true, Conflicts: true, CheckedAt: now})
-		s.inbox.mu.Lock()
-		items := len(s.inbox.items)
-		s.inbox.mu.Unlock()
+		s.inbox.Hold()
+		items := len(s.inbox.look().Items())
+		s.inbox.Release()
 		if err != nil || items != len(receipts) {
 			t.Fatalf("the waited PR's conflict became the waiting task's Inbox item: %v, %d items", err, items)
 		}
@@ -1497,9 +1494,9 @@ func TestPRInboxEventsLeaveATaskThatRemovedThePR(t *testing.T) {
 			putItems(s, &InboxItem{ID: "github:pr21", Source: "github", Kind: KindMention, Title: "Review", Sender: "maintainer", Last: "c1",
 				UpdatedAt: now, Connector: &InboxConnector{Thread: "example/app#21", URL: pr + "#issuecomment-1"}})
 			s.linkInboxTaskURLs(ctx)
-			s.inbox.mu.Lock()
-			linkedTo := cmp.Or(s.inbox.items["github:pr21"].Agent, &InboxAgent{}).TodoID
-			s.inbox.mu.Unlock()
+			s.inbox.Hold()
+			linkedTo := cmp.Or(s.inbox.look().Items()["github:pr21"].Agent, &InboxAgent{}).TodoID
+			s.inbox.Release()
 			forwardInboxNow(s)
 			s.setTaskStage(ctx, ids["delivery"], "review", pr)
 			linkPRs(t, store, ids["delivery"], repository.LinkRoleDelivery, pr)
@@ -1562,9 +1559,9 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 			it := &InboxItem{ID: "item40", Title: "Review", Sender: "maintainer", Last: "c1", Count: 1, UpdatedAt: now, Agent: &InboxAgent{TodoID: ids["former"]}}
 			shape.set(it)
 			putItems(s, it)
-			s.inbox.mu.Lock()
+			s.inbox.Hold()
 			queued, _ := inboxSignalOf(it, true)
-			s.inbox.mu.Unlock()
+			s.inbox.Release()
 			forwardInboxNow(s)
 			s.linkInboxTaskURLs(ctx)
 			linked := linkedTo(s, it)
@@ -1574,9 +1571,9 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 			if err = cmp.Or(err, json.Unmarshal(raw, &kept)); err != nil || len(sentBySession(f)["former"]) != 1 || linked != ids["former"] {
 				t.Fatalf("the delivering task was not sent the first comment or lost it, or its signal not kept: %q, %q, %v", sentBySession(f), linked, err)
 			}
-			s.inbox.mu.Lock()
-			delete(s.inbox.items, it.ID)
-			s.inbox.mu.Unlock()
+			s.inbox.Hold()
+			delete(s.inbox.look().Items(), it.ID)
+			s.inbox.Release()
 			failed := superviseSignal{Todo: ids["former"], Kind: sigInbox, Report: inboxForwardFailure, Key: "item40@c1", Inbox: &prompts.SuperviseInbox{Item: it.ID, URL: shape.url, Count: 1}}
 			if _, holds := s.digestEntry(ctx, kept, ""); holds {
 				t.Errorf("a signal queued while the task delivered the PR was told once its item left memory")
@@ -1585,9 +1582,9 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 			if _, holds := s.digestEntry(ctx, failed, ""); holds {
 				t.Errorf("a forward that failed while the task delivered the PR was told")
 			}
-			s.inbox.mu.Lock()
+			s.inbox.Hold()
 			it.Last, it.Count, it.Preview, it.UpdatedAt = "c2", 2, "Please fix CI.", now.Add(time.Minute)
-			s.inbox.mu.Unlock()
+			s.inbox.Release()
 			forwardInboxNow(s)
 			s.linkInboxTaskURLs(ctx)
 			if linked, got := linkedTo(s, it) == ids["former"], pendingKinds(s, ids["former"]); linked || len(sentBySession(f)["former"]) != 1 ||
@@ -1603,10 +1600,10 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 			holdDigest(s)
 			it := linkedItem(s, "item41", todo.ID, "c1", "Please rebase.", 1)
 			queued := func(last string) (g superviseSignal) { // the comment's external information queued for the task
-				s.inbox.mu.Lock()
+				s.inbox.Hold()
 				shape.set(it)
 				it.Last = last
-				s.inbox.mu.Unlock()
+				s.inbox.Release()
 				s.superviseInbox(t.Context(), []*InboxItem{it}, map[*InboxItem]bool{it: true})
 				s.supervise.mu.Lock()
 				defer s.supervise.mu.Unlock()
@@ -1759,15 +1756,15 @@ func TestAConflictNoticeNeverReachesATaskWaitingOnThePR(t *testing.T) {
 	it := &InboxItem{ID: "github:pr51", Source: "github", Kind: KindMention, Last: "c1", Count: 1, UpdatedAt: now, Agent: &InboxAgent{TodoID: ids["delivery"]},
 		Connector: &InboxConnector{Thread: "example/app#51", URL: pr(51) + "#issuecomment-1"}}
 	putItems(s, it)
-	s.inbox.mu.Lock()
+	s.inbox.Hold()
 	g, _ := inboxSignalOf(it, true)
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 	fault.Down.Store(true) // its PR roles unread as the Agent was to hear it: neither sent nor told, and uncounted again
 	s.inboxToAgent(ctx, g)
 	fault.Down.Store(false)
-	s.inbox.mu.Lock()
+	s.inbox.Hold()
 	again, ok := inboxSignalOf(it, false)
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 	if !ok || again.Inbox.Count != 1 || len(sentBySession(f)["delivery"]) != 1 || slices.ContainsFunc(pendingKinds(s, ids["delivery"]), func(k string) bool { return strings.HasPrefix(k, sigInbox) }) {
 		t.Fatalf("a comment whose task's PR roles were unread was sent, told, or left counted: next pass %v, sent %q, signals %v", ok, sentBySession(f)["delivery"], pendingKinds(s, ids["delivery"]))
 	}

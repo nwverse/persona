@@ -69,6 +69,30 @@ func TestLocalAnchorSeedRefreshAfterBackup(t *testing.T) {
 	}
 }
 
+func TestRunOnceSkipsSourceWhenPostBackupRefreshDropsHistory(t *testing.T) {
+	msgs := historyConv("g", 10, recentStart(10, time.Minute), time.Minute, 5)
+	src := &fakeHistory{
+		info:  history.ArchiveSource{ID: testSource, History: true},
+		chats: []history.HistoryChat{{ID: "g", Kind: "group"}},
+		convs: map[string][]history.SourceMessage{"g": msgs},
+	}
+	ht := newHistoryTest(t, src)
+	ht.d.src = &backupAwareHistory{
+		fakeHistory: src,
+		data:        ht.data,
+		latest:      []history.ArchiveSource{{ID: testSource, History: false}},
+	}
+	ht.plan(true, map[string]string{"g": "full"})
+	ht.run()
+
+	if n := src.count("page"); n != 0 {
+		t.Fatalf("expected no history page calls after refresh reported History=false, got %d (%v)", n, src.calls)
+	}
+	if st := ht.d.status(testSource); st.State != "unavailable" {
+		t.Fatalf("status = %q, want unavailable", st.State)
+	}
+}
+
 // TestLocalAnchorSeedFastPaginationUnlocksPersonalChatsAndRemoteCompletes verifies that when a source declares
 // HistoryLocalAnchors and reports HistoryFill=="local":
 //  1. Multi-page fill="local" anchor seeding runs on localPacer (omitting chat/since/until and using the local page
@@ -791,6 +815,7 @@ func TestLocalAnchorSeedMissingFillGuardClearsPreScheduledRemoteNextCall(t *test
 // seeding for the run and clears the stale local cursor without splitting remote windows or halting remote search,
 // while Pace.Stop stops the import with the same safety semantics as gatherAnchorPage.
 func TestLocalAnchorSeedCursorErrorDoesNotSplitRemoteWindows(t *testing.T) {
+	t.Parallel()
 	t.Run("cursor_invalid_leaves_remote_windows_intact", func(t *testing.T) {
 		const total = 60
 		msgs := historyConv("g1", total, recentStart(total, time.Minute), time.Minute, 30)

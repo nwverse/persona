@@ -2,11 +2,19 @@ package durablehistory
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// bgProgress is text a round may end on and still fold: a formal reply would keep it open (#38608).
+func bgProgress(seq int, text string) proto.Item {
+	it := bgText(seq, text)
+	it.Narration = true
+	return it
+}
 
 func bgClose(seq int) proto.Item {
 	return proto.Item{ID: "d" + itoaTest(seq), Seq: seq, Kind: "turn_duration", TS: time.Unix(1700000000+int64(seq), 0),
@@ -14,7 +22,8 @@ func bgClose(seq int) proto.Item {
 }
 
 func bgSourceUser(seq int, text string, kind string) proto.Item {
-	return proto.Item{ID: "u" + itoaTest(seq), Seq: seq, Role: "user", Kind: proto.KindText, Text: text,
+	return proto.Item{ID: "u" + itoaTest(seq), Seq: seq, TS: time.Unix(1700000000+int64(seq), 0),
+		Role: "user", Kind: proto.KindText, Text: text,
 		Source: &proto.MessageSource{Kind: kind, Title: "routine"}}
 }
 
@@ -34,7 +43,7 @@ func itoaTest(n int) string {
 	return string(b)
 }
 
-// TestFinalizeItemsBackgroundThenWork proves the two folds compose cleanly: a whole background run becomes one
+// TestFinalizeItemsBackgroundThenWork proves the two folds compose cleanly: each background round becomes its own
 // scope=background placeholder without nested work folds, while ordinary real turns still get FoldWork.
 func TestFinalizeItemsBackgroundThenWork(t *testing.T) {
 	toolUse := func(seq int, id, name string) proto.Item {
@@ -60,17 +69,21 @@ func TestFinalizeItemsBackgroundThenWork(t *testing.T) {
 	}
 	p := Params{FoldWork: true, FoldBackground: true, Turns: 2}
 	got := FinalizeItems(items, p)
-	var bgFolds int
+	type anchor struct {
+		seq, through int
+		id           string
+	}
+	var folds []anchor
 	for _, it := range got {
 		if it.Kind == proto.KindFold && it.Fold != nil && it.Fold.Scope == proto.FoldScopeBackground {
-			bgFolds++
-			if it.Fold.Rounds != 2 {
-				t.Fatalf("Rounds=%d want 2", it.Fold.Rounds)
+			if it.Fold.Rounds != 1 {
+				t.Fatalf("Rounds=%d want 1", it.Fold.Rounds)
 			}
+			folds = append(folds, anchor{it.Seq, it.Fold.ThroughSeq, it.Fold.ThroughID})
 		}
 	}
-	if bgFolds != 1 {
-		t.Fatalf("want one merged background fold, got %d: %+v", bgFolds, got)
+	if len(folds) != 2 || folds[0] != (anchor{10, 14, "d14"}) || folds[1] != (anchor{20, 24, "d24"}) {
+		t.Fatalf("ordered per-round anchors = %+v, want [10..14 d14] [20..24 d24] (items %+v)", folds, got)
 	}
 	// Raw input must remain untouched (persistence stores originals).
 	if len(items) != 13 || items[2].Kind != "turn_duration" || items[3].Kind != proto.KindText {
@@ -89,6 +102,114 @@ func TestFinalizeItemsBackgroundInactiveKeepsOldBehavior(t *testing.T) {
 		if it.Kind == proto.KindFold && it.Fold != nil && it.Fold.Scope == proto.FoldScopeBackground {
 			t.Fatalf("background fold without flag: %+v", it.Fold)
 		}
+	}
+}
+
+// TestFinalizeItemsBackgroundReadScopes keeps raw, strict and after/range reads unfolded. Only latest/backward pages
+// (including before_seq pagination) may compress; their sequence and clear-floor semantics stay unchanged (#37330).
+func TestFinalizeItemsBackgroundReadScopes(t *testing.T) {
+	after, through, before := 9, 14, 15
+	items := []proto.Item{
+		bgSourceUser(10, "patrol", proto.SourcePatrol),
+		bgProgress(11, "patrol progress"),
+		bgClose(12),
+	}
+	cases := []struct {
+		name  string
+		p     Params
+		folds int
+	}{
+		{"raw without option", Params{}, 0},
+		{"strict", Params{FoldBackground: true, Strict: true}, 0},
+		{"after_seq", Params{FoldBackground: true, After: &after}, 0},
+		{"from_seq through_seq", Params{FoldBackground: true, Through: &through}, 0},
+		{"before_seq pagination", Params{FoldBackground: true, Before: &before}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := FinalizeItems(items, tc.p)
+			if n := countDHBackgroundFolds(got); n != tc.folds {
+				t.Fatalf("folds=%d want %d (items %+v)", n, tc.folds, got)
+			}
+			if tc.folds == 0 && len(got) != len(items) {
+				t.Fatalf("unfolded read changed item count: %d want %d", len(got), len(items))
+			}
+		})
+	}
+}
+
+// TestFinalizeItemsMarksFormalRepliesForFoldingApps pins the field iOS 1.0.1 keeps a round open for (#38608): only a
+// page that asks for background folding carries it, only on the reply of a round that did not finish silently, and the
+// stored items never do.
+func TestFinalizeItemsMarksFormalRepliesForFoldingApps(t *testing.T) {
+	before := 40
+	finish := func(seq int, visibility string) []proto.Item {
+		return []proto.Item{
+			{ID: "f" + itoaTest(seq), Seq: seq, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "fin" + itoaTest(seq),
+				ToolName: "mcp__persona__supervision_finish", ToolInput: []byte(`{}`)},
+			{ID: "r" + itoaTest(seq+1), Seq: seq + 1, Role: "user", Kind: proto.KindToolResult, ToolUseID: "fin" + itoaTest(seq),
+				Text: `{"visibility":"` + visibility + `"}`},
+		}
+	}
+	items := []proto.Item{
+		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "real question"}, bgText(2, "real answer"), bgClose(3),
+		bgSourceUser(10, "relay", proto.SourceConversation), bgText(11, "The delegated comparison is ready."), bgClose(12),
+		bgSourceUser(20, "check the task", proto.SourceSupervision),
+	}
+	items = append(items, finish(21, "silent")...)
+	items = append(items, bgText(23, "Nothing to report."), bgClose(24))
+	marked := func(got []proto.Item) (ids []string) {
+		for _, it := range got {
+			if it.SupervisionUser {
+				ids = append(ids, it.ID)
+			}
+		}
+		return ids
+	}
+	for _, p := range []Params{{FoldBackground: true}, {FoldBackground: true, FoldWork: true}, {FoldBackground: true, Before: &before}} {
+		got := FinalizeItems(items, p)
+		if ids := marked(got); len(ids) != 1 || ids[0] != "a11" {
+			t.Fatalf("%+v marked %v, want the relay's reply only", p, ids)
+		}
+		if n := countDHBackgroundFolds(got); n != 1 {
+			t.Fatalf("%+v: silent supervision round folds = %d, want 1", p, n)
+		}
+	}
+	if ids := marked(FinalizeItems(items, Params{FoldWork: true})); ids != nil {
+		t.Fatalf("a page without background folding carries marks: %v", ids)
+	}
+	if ids := marked(items); ids != nil {
+		t.Fatalf("the source items were marked: %v", ids)
+	}
+}
+
+// TestFinalizeItemsLeavesAnUnsettledTailUnmarked: a supervision round still running, or cut off by the page's end, may
+// yet finish silently, and an app never takes the mark back (#38608).
+func TestFinalizeItemsLeavesAnUnsettledTailUnmarked(t *testing.T) {
+	before := 30
+	relay := []proto.Item{bgSourceUser(10, "relay", proto.SourceConversation), bgText(11, "The delegated comparison is ready."), bgClose(12)}
+	running := append(relay, bgSourceUser(20, "check the task", proto.SourceSupervision), bgText(21, "Checking the task."))
+	for name, tc := range map[string]struct {
+		items []proto.Item
+		p     Params
+		want  []string
+	}{
+		"running":          {running, Params{FoldBackground: true}, []string{"a11"}},
+		"cut by before":    {running, Params{FoldBackground: true, Before: &before}, []string{"a11"}},
+		"closed":           {append(running[:len(running):len(running)], bgClose(22)), Params{FoldBackground: true}, []string{"a11", "a21"}},
+		"closed by before": {append(running[:len(running):len(running)], bgClose(22)), Params{FoldBackground: true, Before: &before}, []string{"a11", "a21"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var ids []string
+			for _, it := range FinalizeItems(tc.items, tc.p) {
+				if it.SupervisionUser {
+					ids = append(ids, it.ID)
+				}
+			}
+			if !slices.Equal(ids, tc.want) {
+				t.Fatalf("marked %v, want %v", ids, tc.want)
+			}
+		})
 	}
 }
 
@@ -141,6 +262,39 @@ func countDHBackgroundFolds(items []proto.Item) int {
 	return n
 }
 
+// TestApplyBackgroundActiveBoundariesUnionsCallerAndLiveSets proves pending cards and open plans follow the same
+// additive rule: a partial caller list cannot suppress the manager's authoritative live boundary (#37329).
+func TestApplyBackgroundActiveBoundariesUnionsCallerAndLiveSets(t *testing.T) {
+	c := New(nil,
+		WithPendingInteractions(func(machine, sid string) []proto.Interaction {
+			return []proto.Interaction{{ToolUseID: "live-pending"}}
+		}),
+		WithOpenPlanIDs(func(_ context.Context, machine, sid string) []string {
+			return []string{"live-plan"}
+		}),
+	)
+	p := Params{
+		FoldBackground:    true,
+		PendingToolUseIDs: []string{"caller-pending"},
+		ActivePlanIDs:     []string{"caller-plan"},
+	}
+	c.applyBackgroundActiveBoundaries(context.Background(), "pc", "s1", &p)
+	wantPending := []string{"caller-pending", "live-pending"}
+	wantPlans := []string{"caller-plan", "live-plan"}
+	if len(p.PendingToolUseIDs) != len(wantPending) || p.PendingToolUseIDs[0] != wantPending[0] || p.PendingToolUseIDs[1] != wantPending[1] {
+		t.Fatalf("pending ids = %v, want %v", p.PendingToolUseIDs, wantPending)
+	}
+	if len(p.ActivePlanIDs) != len(wantPlans) || p.ActivePlanIDs[0] != wantPlans[0] || p.ActivePlanIDs[1] != wantPlans[1] {
+		t.Fatalf("plan ids = %v, want %v", p.ActivePlanIDs, wantPlans)
+	}
+
+	off := Params{PendingToolUseIDs: []string{"caller-pending"}}
+	c.applyBackgroundActiveBoundaries(context.Background(), "pc", "s1", &off)
+	if len(off.PendingToolUseIDs) != 1 || off.PendingToolUseIDs[0] != "caller-pending" || len(off.ActivePlanIDs) != 0 {
+		t.Fatalf("fold disabled must leave params untouched: %+v", off)
+	}
+}
+
 // TestWithOpenPlanIDsResolvesOpenPlanIDs proves the root-injected plan reader reaches the fold O(1) set.
 func TestWithOpenPlanIDsResolvesOpenPlanIDs(t *testing.T) {
 	var gotMachine, gotSession string
@@ -177,5 +331,36 @@ func TestWithPendingInteractionsResolvesLiveCardIDs(t *testing.T) {
 	}
 	if ids := New(nil).backgroundPendingIDs("pc", "s1"); ids != nil {
 		t.Fatalf("without injection ids=%v want nil", ids)
+	}
+}
+
+func TestDedicatedReplyRequestSurvivesHistoryFolding(t *testing.T) {
+	input := bgSourceUser(1, "Review", proto.SourceSupervision)
+	input.Source.TurnModel = "reviewer"
+	reply := bgText(2, "The review is ready.")
+	reply.Model = "other"
+	next := bgText(4, "A normal answer.")
+	next.Model = "other"
+	items := []proto.Item{input, reply, {ID: "u3", Seq: 3, Role: "user", Kind: proto.KindText, Text: "Next"}, next}
+	for _, params := range []Params{{}, {FoldBackground: true, FoldWork: true}} {
+		got := FinalizeItems(items, params)
+		if len(got) != 4 || got[1].TurnModel != "reviewer" || got[1].Model != "other" || got[3].TurnModel != "" || items[1].TurnModel != "" {
+			t.Fatalf("request crossed a turn or mutated the page: %+v", got)
+		}
+	}
+}
+
+func TestSteeredSupervisionDoesNotRelabelOwnerWork(t *testing.T) {
+	input := bgSourceUser(3, "Review", proto.SourceSupervision)
+	input.Source.TurnModel = "reviewer"
+	reply := bgText(4, "The result is ready.")
+	reply.Model = "main"
+	got := FinalizeItems([]proto.Item{
+		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Check"},
+		{ID: "t2", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Read"},
+		input, reply,
+	}, Params{})
+	if got[3].TurnModel != "" {
+		t.Fatalf("owner work labeled as %q", got[3].TurnModel)
 	}
 }

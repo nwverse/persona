@@ -24,7 +24,7 @@ func staleStash() error {
 }
 
 func unsupportedStash() error {
-	return &rpc.Error{Code: GitCodeStashUnsupported, Message: "Safe stash removal requires Git's files reference backend, regular stash storage and no reference-transaction hook."}
+	return &rpc.Error{Code: gitCodeStashUnsupported, Message: "Safe stash removal requires Git's files reference backend, regular stash storage and no reference-transaction hook."}
 }
 
 // Git's files backend serializes reflog writes/deletes with refs/stash.lock, including
@@ -222,7 +222,7 @@ func mutateStash(ctx context.Context, root, op string, index int, oid string) er
 		if op == "pop" {
 			prefix = "Stash content was applied, but removal failed; refresh and inspect before retrying."
 		}
-		return &rpc.Error{Code: GitCodeFailed, Message: prefix + " " + err.Error()}
+		return &rpc.Error{Code: gitCodeFailed, Message: prefix + " " + err.Error()}
 	}
 	return nil
 }
@@ -241,7 +241,7 @@ func stashApplyRefusal(ctx context.Context, root, out, errOut string, err error)
 				}
 			}
 			if len(files) > 0 {
-				words := ClipGitOutput(strings.TrimSpace(strings.TrimSpace(errOut) + "\n" + strings.TrimSpace(out)))
+				words := clipGitOutput(strings.TrimSpace(strings.TrimSpace(errOut) + "\n" + strings.TrimSpace(out)))
 				e := &rpc.Error{Code: GitCodeStashConflicted, Message: "git stash: " + words}
 				e.Data, _ = json.Marshal(conflictData{Files: files})
 				return e
@@ -273,9 +273,9 @@ type stashFileLock struct {
 func lockStashFile(target string, shared int) (*stashFileLock, error) {
 	f, err := os.OpenFile(target+".lock", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666)
 	if err != nil {
-		code := GitCodeFailed
+		code := gitCodeFailed
 		if errors.Is(err, os.ErrExist) {
-			code = GitCodeBusy
+			code = gitCodeBusy
 		}
 		return nil, &rpc.Error{Code: code, Message: "Cannot lock stash storage: " + err.Error()}
 	}

@@ -3,11 +3,33 @@ package node
 import (
 	"context"
 	"encoding/base64"
-	"testing"
+	"errors"
+	"sync"
 
-	"github.com/nwverse/persona/server/internal/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 )
+
+type fakeTermControl struct {
+	done    chan struct{}
+	once    sync.Once
+	onClose func()
+}
+
+func (c *fakeTermControl) Input(string) error               { return nil }
+func (c *fakeTermControl) Resize(int, int) error            { return nil }
+func (c *fakeTermControl) Scroll(int, bool, int, int) error { return nil }
+func (c *fakeTermControl) Click(int, int) error             { return nil }
+func (c *fakeTermControl) Done() <-chan struct{}            { return c.done }
+func (c *fakeTermControl) Err() error                       { return errors.New("closed") }
+func (c *fakeTermControl) Close() {
+	c.once.Do(func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+		close(c.done)
+	})
+}
 
 // newTestStream builds a stream for white-box node tests after the stream core moved to termhost.
 func newTestStream(cancel context.CancelFunc, output *localTermWatch) *termStream {
@@ -20,20 +42,6 @@ func newTestSize(cols, rows int) termSize { return termhost.NewSize(cols, rows) 
 // gateFrame builds a base64-encoded terminal frame for gate/output tests.
 func gateFrame(data string, full bool) host.Frame {
 	return host.Frame{Data: base64.StdEncoding.EncodeToString([]byte(data)), Full: full, Width: 40, Height: 2}
-}
-
-// gateBytes decodes the base64 payloads of frames in order into the merged terminal bytes.
-func gateBytes(t *testing.T, frames []host.Frame) []byte {
-	t.Helper()
-	var joined []byte
-	for _, frame := range frames {
-		var err error
-		joined, err = base64.StdEncoding.AppendDecode(joined, []byte(frame.Data))
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	return joined
 }
 
 // newTerminalEmitter exposes the moved per-epoch frame emitter to node output tests.

@@ -245,6 +245,7 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 				navClearFloor = &v
 			}
 		}
+		wasComplete := tail != nil && logread.Covers(ranges, 0, *tail)
 		ranges = logread.MergeRanges(ranges, logwire.Range{From: p.FromSeq, Through: p.ThroughSeq})
 		if len(ranges) > 128 {
 			return errors.New("too many disjoint conversation ranges; synchronize the missing prefix")
@@ -376,7 +377,16 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 				$10::integer,$11::integer,$12::text,$13::boolean))`,
 			p.MachineID, p.SessionID, p.History, nextRevision, raw, tail,
 			navHistory, navRaw, navClearFloor, navBackfillSeq, navBackfillPos, navBackfillItem, navBackfillDone, changed)
-		return err
+		if err != nil {
+			return err
+		}
+		// A tail can arrive before a missing middle page. Even an empty
+		// page can finish coverage and prove a source item is gone.
+		complete := tail != nil && logread.Covers(ranges, 0, *tail)
+		if generationChanged || changed || p.Tail || p.ClearFloorSeq != nil || (complete && !wasComplete) {
+			return reconcileReactionsTx(ctx, tx, p.MachineID, p.SessionID, &reactionPageEdit{generationChanged, complete, navClearFloor})
+		}
+		return nil
 	})
 }
 
@@ -436,40 +446,11 @@ func (d *DB) ConversationItems(ctx context.Context, machine, session, history st
 	}
 	// Large callers may request thousands of bodies. Bound the extra raw
 	// buffer per snapshot and advance only across whole source lines.
-	const batchLimit = 256
 	query := conversationItemsQuery(newest)
 	var checkpoint string
-	var out []logwire.Item
-	for len(out) < limit {
-		n := min(batchLimit, limit-len(out))
-		batch, err := d.readConversationPage(ctx, machine, session, history, &checkpoint, query, machine, session, history, after, through, n)
-		if err != nil {
-			return nil, err
-		}
-		if len(out) == 0 && (len(batch) < n || len(batch) >= limit) {
-			return batch, nil
-		}
-		if newest {
-			slices.Reverse(batch)
-		}
-		out = append(out, batch...)
-		if len(batch) < n {
-			break
-		}
-		last := batch[len(batch)-1].Item.Seq
-		if newest {
-			through = last - 1
-		} else {
-			after = last
-		}
-		if through <= after {
-			break
-		}
-	}
-	if newest {
-		slices.Reverse(out)
-	}
-	return out, ctx.Err()
+	return logread.ReadBatches(ctx, after, through, limit, newest, func(after, through, n int) ([]logwire.Item, error) {
+		return d.readConversationPage(ctx, machine, session, history, &checkpoint, query, machine, session, history, after, through, n)
+	})
 }
 
 // readConversationPage holds the snapshot just for the checkpoint and the
@@ -490,7 +471,7 @@ func (d *DB) readConversationPage(ctx context.Context, machine, session, history
 			return ErrConversationHistoryChanged
 		}
 		*checkpoint = version
-		rows, err := tx.Query(ctx, query, args...)
+		rows, err := tx.Query(ctx, logread.HistoryPageSQL(ctx, query), args...)
 		if err != nil {
 			return err
 		}

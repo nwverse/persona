@@ -226,8 +226,8 @@ export struct AgentDirectoryRowContent {
             }
             if(this.muted)this.mutedMark()
             if(this.showsSource)
-              Text(this.sourceTitle || tr('terminal')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.ai)
-                .maxLines(1).padding({left:5,right:5,top:1,bottom:1}).backgroundColor(Colors.subtle).borderRadius(7)
+              Text(this.sourceTitle || tr('terminal')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary)
+                .maxLines(1).padding({left:6,right:6,top:1,bottom:1}).backgroundColor(Colors.control).borderRadius(7)
           }.width('100%')
         }
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)

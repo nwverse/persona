@@ -67,7 +67,7 @@ func (n *Service) GitPROwnership(ctx context.Context, cwd string, requested stri
 	if explicit {
 		raw, err = n.GhRun(ctx, dir, 15*time.Second, "pr", "view", selector, "--json", "url,author,headRefName,headRefOid,headRepository,headRepositoryOwner")
 	} else {
-		raw, err = n.GhBranchPR(ctx, dir, selector, "url,author,headRefName,headRefOid,headRepository,headRepositoryOwner")
+		raw, err = n.ghBranchPR(ctx, dir, selector, "url,author,headRefName,headRefOid,headRepository,headRepositoryOwner")
 	}
 	if err != nil {
 		return proOwnership{}, err

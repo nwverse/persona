@@ -37,7 +37,8 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho 
     if (sessions.has(id)) return sessions.get(id).inputs
     try {
       const data = read(id, MAX_BYTES)
-      if (data === undefined) return []
+      // A branch can bring along a copy of the queue of the conversation that it came from.
+      if (data === undefined || data?.owner === owner && typeof data.id === 'string' && data.id !== id) return []
       const { receipts, onceReceipts = [] } = data
       if (data.version !== 1 || data.owner !== owner || data.id !== id ||
           !Array.isArray(data.inputs) || !data.inputs.every(validInput) ||
@@ -107,6 +108,15 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho 
     }
   }
 
+  // Change the markers of inputs already dispatched, and the receipts when given, in one write.
+  function remark(id, markers, receipts) {
+    const inputs = restore(id), state = sessions.get(id)
+    for (const input of inputs) if (input.dispatch && markers.has(input)) input.dispatch = markers.get(input)
+    save(id, inputs, receipts)
+    // With receipts only it stays the same state: what is being checked against it still counts.
+    if (state && !markers.size) sessions.set(id, Object.assign(state, sessions.get(id)))
+  }
+
   function confirm(id, matches) {
     const state = sessions.get(id)
     if (!state || !matches.size) return
@@ -139,7 +149,7 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho 
   }
 
   return {
-    restore, replace, dispatch, confirm, amend,
+    restore, replace, dispatch, remark, confirm, amend,
     state: id => sessions.get(id),
     unavailable: id => unavailable.has(id),
     clear(id) {

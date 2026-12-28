@@ -1,10 +1,8 @@
-import { apiTaskTwin } from "./task-twin";
 import { directionTitle, leaderDirections, type DirectionTree } from "./direction-tree";
-import { currentHeaders } from "./manager-choice";
 import type { Todo } from "./todos";
 import type { Session } from "./types";
 
-/** Maximum number of to-do IDs accepted by POST /api/v1/todos/reorganize. */
+/** Maximum number of task ids accepted by one reorganize request. */
 export const MAX_REORGANIZE_IDS = 100;
 
 /**
@@ -35,7 +33,8 @@ export interface ReorganizeDraft {
   activeDirectionIds?: ReadonlySet<string>;
 }
 
-/** Wire request body for `POST /api/v1/todos/reorganize` (#14704). */
+/** Wire request body for a task reorganize call (#14704). The HTTP transport is owned by the
+ *  workspace module client; this headless core file keeps only the pure payload rules. */
 export interface TodoReorganizeRequest {
   ids: string[];
   part_of?: string;
@@ -45,9 +44,9 @@ export interface TodoReorganizeRequest {
 }
 
 /**
- * One reorganized row in the task-workspace twin's receipt (`WorkspaceReorganizedTask`). The module route projects
- * only these four fields; callers must not read the rest of a full `Todo` from it. The legacy `/todos/reorganize`
- * reply happens to carry full `Todo[]`, but this type is the narrowed common contract the UI consumes.
+ * One reorganized row's narrowed receipt: only these four fields are consumed by the UI, so callers must not read the
+ * rest of a full task from it. The reorganize reply happens to carry full task rows, but this type is
+ * the narrowed common contract the UI consumes.
  */
 export interface ReorganizedTaskSummary {
   id: string;
@@ -56,7 +55,7 @@ export interface ReorganizedTaskSummary {
   direction_id: string;
 }
 
-/** Wire response body for `POST /api/v1/modules/task-workspace/reorganize` (and the legacy `/todos/reorganize`). */
+/** Wire response body for a reorganize call. */
 export interface TodoReorganizeResponse {
   updated: ReorganizedTaskSummary[];
   transferred_ids?: string[];
@@ -77,7 +76,7 @@ export function canTransferSupervision(
 }
 
 /**
- * Builds a validated `POST /api/v1/todos/reorganize` payload from the UI draft.
+ * Builds a validated reorganize payload from the UI draft.
  * Returns `null` if no valid IDs are selected, too many IDs are selected, neither
  * `part_of` nor `direction_id` is being changed, or a `set` target has an empty ID.
  */
@@ -178,23 +177,4 @@ export function reorganizeDirectionOptions(
   }
 
   return out;
-}
-
-/**
- * Calls the task-workspace `POST /reorganize` twin first with multi-manager headers. The module receipt carries only
- * `{ id, title, part_of, direction_id }` per row; every current caller uses exactly those fields plus
- * `updated.length` / `transferred_ids` (verified against BatchReorganizeBar, TodoParentPicker, TodoDirectionPicker
- * and their tests), so the narrowed contract is safe. Only a strict pre-handler route absence replays once at the
- * legacy `POST /todos/reorganize`; a genuine handler refusal is never replayed.
- */
-export async function reorganizeTodos(req: TodoReorganizeRequest): Promise<TodoReorganizeResponse> {
-  return apiTaskTwin<TodoReorganizeResponse>(
-    "/modules/task-workspace/reorganize",
-    "/todos/reorganize",
-    {
-      method: "POST",
-      headers: currentHeaders(),
-      json: req,
-    },
-  );
 }

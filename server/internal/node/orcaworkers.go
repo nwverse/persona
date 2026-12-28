@@ -3,8 +3,9 @@ package node
 import (
 	"maps"
 
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,11 +21,6 @@ func (h *orcaWorkerHeads) note(id, first, path string) {
 	h.heads.Note(id, first, path, forkedFrom)
 }
 
-// of is the coordinator's Orca session id of session id, when note found it a worker.
-func (h *orcaWorkerHeads) of(id string) (coordinator string, ok bool) {
-	return h.heads.Of(id)
-}
-
 // orcaWorkerSigns is what tells linkOrcaWorkers which rows are Orca's workers, and whose.
 type orcaWorkerSigns struct {
 	// agents are the hosts' panes: an Orca worker's names its coordinator's pane (host.Agent.ParentPaneID).
@@ -37,7 +33,7 @@ type orcaWorkerSigns struct {
 }
 
 func linkOrcaWorkers(list []proto.Session, signs orcaWorkerSigns) {
-	orca.LinkWorkers(list, orca.NewWorkerSigns(signs.agents, signs.chats, signs.dispatched))
+	orcahost.LinkWorkers(list, signs.agents, signs.chats, signs.dispatched)
 }
 
 // setOrcaChats keeps the Orca chats the bridge lists (Orca session id → Persona session id) for the session list, and
@@ -55,6 +51,9 @@ func (rh *RuntimeHost) setOrcaChats(chats map[string]string) {
 	}
 	if n := rh.current(); n != nil {
 		n.notifySessionsSoon()
+	}
+	if next == nil {
+		rh.tellOrcaBots() // the bridge is gone: no bot's row names a session until it lists them again
 	}
 }
 
@@ -74,13 +73,13 @@ func (n *Node) orcaChatSessions() map[string]string {
 // the node read (orcaWorkerHeads), or an Antigravity conversation its runtime lists is_subagent (the runtime reads the
 // preamble; agyRuntime maps an agy pane's session to its runtime row's id).
 func (n *Node) orcaDispatchedRow(s *proto.Session, agyRuntime map[string]string) (string, bool) {
-	if coordinator, ok := n.orcaHeads.of(s.SessionID); ok {
+	if coordinator, ok := n.orcaHeads.heads.Of(s.SessionID); ok {
 		return coordinator, true
 	}
 	if s.Agent != agyAgent {
 		return "", false
 	}
-	if s.IsSubagent && s.SourceInstanceID == agyRuntimeID {
+	if s.IsSubagent && (s.SourceInstanceID == agyRuntimeID || localAgyCompactionRuntime(n.runtimes.ownerOf(s.SessionID))) {
 		return "", true
 	}
 	if id := agyRuntime[s.SessionID]; id != "" {

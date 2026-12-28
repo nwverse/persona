@@ -52,10 +52,12 @@ import Testing
         var restored = saved
         restored.overrides = []
         var patches: [UIPlacementPatch] = []
+        var current = initial
         await reader.hello(hello, write: { patch in
             patches.append(patch)
-            return try JSON.encoder.encode(UIPlacementReceipt(layout: patches.count == 1 ? saved : restored))
-        }) { try document(initial, [choices("web:compact"), local]) }?.value
+            current = patches.count == 1 ? saved : restored
+            return try JSON.encoder.encode(UIPlacementReceipt(layout: current))
+        }) { try document(current, [choices("web:compact"), local]) }?.value
         #expect(reader.projection?.entryChoices == [local])
         #expect(reader.editor(for: model).variants == [compact, full])
         await reader.edit(.setEntryVariant(future), entry: model)
@@ -92,11 +94,13 @@ import Testing
         var edited = original
         edited.overrides = [bucket(scope.rawValue, .init(id: model, visibility: .more, variant: compact))]
         var patches: [UIPlacementPatch] = []
+        var current = edited
         let write: UIPlacementReader.Write = { patch in
             patches.append(patch)
+            current = original
             return try JSON.encoder.encode(UIPlacementReceipt(layout: original))
         }
-        await reader.hello(hello, write: write) { try document(edited, [choice]) }?.value
+        await reader.hello(hello, write: write) { try document(current, [choice]) }?.value
         #expect(reader.editor(for: model).variants == [full, compact])
         #expect(reader.editor(for: model).visibilities == [.pinned, .more, .hidden])
         #expect(reader.projection?.entries.first?.slot == nil)

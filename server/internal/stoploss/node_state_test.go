@@ -3,6 +3,8 @@ package stoploss
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -221,5 +223,112 @@ func TestScheduleInterruptNoLostWakeupAtCompletionBoundary(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatalf("iter %d: lost wakeup on ScheduleInterrupt at completion boundary (observed=%d, want=%d)", iter, observed.Load(), want.Load())
 		}
+	}
+}
+
+func TestNodeStateConcurrentObserveAndApplyStateLoad(t *testing.T) {
+	for iter := range 8000 {
+		var st NodeState
+		st.Reset()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			st.ObserveManagerSync(true)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			st.ApplyStateLoad(nil)
+		}()
+		close(start)
+		wg.Wait()
+		if st.Fence().IsReady() || st.Fence().IsLegacy() {
+			t.Fatalf("iter %d: ApplyStateLoad(nil) prematurely released barrier as legacy while ObserveManagerSync(true) ran concurrently", iter)
+		}
+	}
+}
+
+func TestNodeStateConcurrentResetAndObserveLegacy(t *testing.T) {
+	for iter := range 4000 {
+		var st NodeState
+		st.Reset()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			st.Reset()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			st.ObserveManagerSync(false)
+		}()
+		close(start)
+		wg.Wait()
+		// A subsequent ObserveManagerSync(false) on the freshly reset connection must release the barrier.
+		st.ObserveManagerSync(false)
+		if !st.Fence().IsReady() {
+			t.Fatalf("iter %d: concurrent Reset + ObserveManagerSync(false) left new fence permanently stuck unready", iter)
+		}
+	}
+}
+
+func TestSweepAndInterruptDualListedMetadataAndPendingGuard(t *testing.T) {
+	var st NodeState
+	st.Reset()
+	st.ApplySync(proto.StopLossSnapshot{
+		Revision:  1,
+		MachineID: wireids.MachineID("m-1"),
+		Directives: []proto.StopLossDirective{
+			{
+				ID: "sl-model", Scope: proto.StopLossScopeModel, Target: "bad-model",
+				Action: proto.StopLossActionCancel, State: proto.StopLossStateActive, Revision: 1,
+			},
+		},
+	})
+
+	var procKilled, rtKilled []string
+	got := st.SweepAndInterrupt(
+		[][2]string{
+			{"s-pending-dual", "claude"},
+			{"s-model-dual", "claude"},
+			{"s-proc-fail-fallback", "claude"},
+		},
+		[]proto.Session{
+			{SessionID: "s-pending-dual", Launcher: "claude", Model: "bad-model", Status: proto.StatusWorking, State: proto.StateWorking, PendingInteractions: 1},
+			{SessionID: "s-model-dual", Launcher: "claude", Model: "bad-model", Status: proto.StatusWorking, State: proto.StateWorking},
+			{SessionID: "s-proc-fail-fallback", Launcher: "claude", Model: "bad-model", Status: proto.StatusWorking, State: proto.StateWorking},
+			// Duplicate runtime entry where a later row reports a pending interaction.
+			{SessionID: "s-dup-rt-pending", Launcher: "codex", Model: "bad-model", Status: proto.StatusWorking, State: proto.StateWorking},
+			{SessionID: "s-dup-rt-pending", Launcher: "codex", Model: "bad-model", Status: proto.StatusWorking, State: proto.StateWorking, PendingInteractions: 2},
+		},
+		nil,
+		nil,
+		func(sid string) error {
+			if sid == "s-proc-fail-fallback" {
+				return errors.New("process already exited")
+			}
+			procKilled = append(procKilled, sid)
+			return nil
+		},
+		func(sid string) error {
+			rtKilled = append(rtKilled, sid)
+			return nil
+		},
+	)
+
+	if len(procKilled) != 1 || procKilled[0] != "s-model-dual" {
+		t.Fatalf("procKilled = %v, want [s-model-dual]", procKilled)
+	}
+	if len(rtKilled) != 1 || rtKilled[0] != "s-proc-fail-fallback" {
+		t.Fatalf("rtKilled = %v, want [s-proc-fail-fallback]", rtKilled)
+	}
+	if len(got) != 2 || got[0] != "s-model-dual" || got[1] != "s-proc-fail-fallback" {
+		t.Fatalf("got = %v, want [s-model-dual s-proc-fail-fallback]", got)
 	}
 }

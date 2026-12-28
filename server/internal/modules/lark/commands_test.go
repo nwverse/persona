@@ -91,8 +91,7 @@ func TestBotCommandsPassTheRestOn(t *testing.T) {
 	}
 }
 
-// The help reads in the user's language and lists only what the bot's switches allow (the assistant's
-// TestBotTextInLanguages checks its other lines).
+// The help reads in the user's language and lists only what the bot's switches allow.
 func TestBotHelpInEnglish(t *testing.T) {
 	if got := botHelp(i18n.En, FeishuFeatures{Main: true}); !strings.Contains(got, "`/main` back to the main chat") || strings.Contains(got, "/agents") {
 		t.Fatal(got)

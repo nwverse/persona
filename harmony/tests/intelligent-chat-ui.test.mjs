@@ -387,7 +387,9 @@ test('ExtensionUI advertises UI v17 for assistant cards/HTTP and keeps stream v1
   assert.ok(caps.components.includes('graph'));
 });
 
-test('Phase 2: $expr evaluator supports all 28 allowlisted pure ops accurately', () => {
+test('Phase 2: $expr evaluator supports all 28 allowlisted pure ops accurately', (t) => {
+  // Keep the 1 ms expression guard independent of host scheduling.
+  t.mock.method(Date, 'now', () => 1_000);
   assert.equal(expr.EXPR_ALLOWLIST_OPS.length, 28);
   const model = {
     a: 10,
@@ -517,7 +519,9 @@ test('Phase 2: $expr enforces AST depth <= 8, nodes <= 200, single-level map, pr
   assert.equal(expr.validateDataModel({ big: 'x'.repeat(2001) }).ok, false);
 });
 
-test('Phase 2: RFC 4.4 LLM Decode card evaluates exact values for B=1/32/128/256, zero-roundtrip Action.set, and Action.reply bound values', async () => {
+test('Phase 2: RFC 4.4 LLM Decode card evaluates exact values for B=1/32/128/256, zero-roundtrip Action.set, and Action.reply bound values', async (t) => {
+  // Keep the 1 ms expression guard independent of host scheduling.
+  t.mock.method(Date, 'now', () => 1_000);
   const decodeCard = JSON.parse(
     readFileSync(new URL('../../schema/extension/examples/assistant/v14-llm-decode.json', import.meta.url), 'utf8')
   );
@@ -656,7 +660,9 @@ test('Phase 2: RFC 4.4 LLM Decode card evaluates exact values for B=1/32/128/256
   assert.deepEqual(calls[0].body.values, { selected_batch: '256' });
 });
 
-test('Phase 2: stream protocol 2 (assistant_surface_stream) applies incremental patches and enforces read-only lock before Hub-registered surface_commit', async () => {
+test('Phase 2: stream protocol 2 (assistant_surface_stream) applies incremental patches and enforces read-only lock before Hub-registered surface_commit', async (t) => {
+  // Keep local Action.set evaluation independent of host scheduling.
+  t.mock.method(Date, 'now', () => 1_000);
   const beginFixture = JSON.parse(
     readFileSync(new URL('../../schema/extension/examples/SurfaceStreamFrame.v14-begin.json', import.meta.url), 'utf8')
   );
@@ -1131,4 +1137,235 @@ test('Phase 2: expandSvgPathSegments consumes all repeated implicit SVG coordina
   // Verify AssistantV14Primitives.ets delegates traceSvgPath to expandSvgPathSegments
   const primSrc = readFileSync(new URL('../entry/src/main/ets/components/AssistantV14Primitives.ets', import.meta.url), 'utf8');
   assert.match(primSrc, /expandSvgPathSegments\(commands\)/);
+});
+
+test('Phase 2: ViewExpr fmt performs single-pass substitution, caps fmt/concat at 32 KB, and eq/ne compare arrays and objects structurally', (t) => {
+  // Keep the 1 ms expression guard independent of host scheduling.
+  t.mock.method(Date, 'now', () => 1_000);
+  // Single-pass fmt must not re-expand placeholders present in substituted argument values
+  const fmtRes = expr.evalExprNode(
+    { $expr: ['fmt', '{0}: {1} ({9}) [{01}]', ['get', 'label'], ['get', 'value']] },
+    { label: 'template {1}', value: 'ACTUAL' }
+  );
+  assert.equal(fmtRes.ok, true, fmtRes.error);
+  assert.equal(fmtRes.value, 'template {1}: ACTUAL ({9}) [{01}]');
+
+  // fmt and concat must fail closed past DATA_MODEL_BYTES_MOST (32 KB) to prevent amplification OOM
+  const chunk = 'a'.repeat(2000);
+  const fmtOversize = expr.evalExprNode(
+    { $expr: ['fmt', '{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}', ['get', 'chunk']] },
+    { chunk }
+  );
+  assert.equal(fmtOversize.ok, false, 'fmt exceeding 32 KB must fail closed');
+  assert.equal(
+    expr.resolveBindableString(
+      { $expr: ['fmt', '{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}', ['get', 'chunk']] },
+      { chunk },
+      'fallback-label'
+    ),
+    'fallback-label'
+  );
+
+  const concatFive = ['concat', ['get', 'chunk'], ['get', 'chunk'], ['get', 'chunk'], ['get', 'chunk'], ['get', 'chunk']];
+  const concatOversize = expr.evalExprNode(
+    { $expr: ['concat', concatFive, concatFive, concatFive, ['get', 'chunk'], ['get', 'chunk']] },
+    { chunk }
+  );
+  assert.equal(concatOversize.ok, false, 'concat exceeding 32 KB must fail closed');
+
+  // Exact 32 KB boundary succeeds
+  const exactChunk = 'b'.repeat(2048);
+  const exactFmt = expr.evalExprNode(
+    { $expr: ['fmt', '{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}', ['get', 'c']] },
+    { c: exactChunk }
+  );
+  assert.equal(exactFmt.ok, true, exactFmt.error);
+  assert.equal(exactFmt.value.length, 32768);
+
+  // Structural equality for arrays and plain objects (matching sdk/go/wire/expr.go)
+  const model = {
+    tags: ['alpha', 'beta'],
+    sameTags: ['alpha', 'beta'],
+    diffTags: ['alpha', 'gamma'],
+    metaA: { x: 1, nested: [true, 'k'] },
+    metaB: { nested: [true, 'k'], x: 1 },
+    metaDiff: { x: 1, nested: [false, 'k'] }
+  };
+  assert.equal(expr.evalExprNode({ $expr: ['eq', ['get', 'tags'], ['get', 'sameTags']] }, model).value, true);
+  assert.equal(expr.evalExprNode({ $expr: ['ne', ['get', 'tags'], ['get', 'sameTags']] }, model).value, false);
+  assert.equal(expr.evalExprNode({ $expr: ['eq', ['get', 'tags'], ['map', ['get', 'sameTags'], ['get', '$item']]] }, model).value, true);
+  assert.equal(expr.evalExprNode({ $expr: ['eq', ['get', 'tags'], ['get', 'diffTags']] }, model).value, false);
+  assert.equal(expr.evalExprNode({ $expr: ['eq', ['get', 'metaA'], ['get', 'metaB']] }, model).value, true);
+  assert.equal(expr.evalExprNode({ $expr: ['ne', ['get', 'metaA'], ['get', 'metaB']] }, model).value, false);
+  assert.equal(expr.evalExprNode({ $expr: ['eq', ['get', 'metaA'], ['get', 'metaDiff']] }, model).value, false);
+});
+
+test('ViewExpr mergeDataModelPatch preserves existing null fields, avoids aliasing in applySetAction, and guards percent overflow', (t) => {
+  // Keep the 1 ms expression guard independent of host scheduling.
+  t.mock.method(Date, 'now', () => 1_000);
+  const store = new expr.ViewDataModelStore({
+    selected: null,
+    count: 1,
+    filter: { tag: null, active: true },
+    nested: { label: 'orig' }
+  });
+
+  // Unrelated RFC 7396 merge patch must preserve root & nested null values instead of turning them into {}
+  assert.equal(store.applyMergePatch({ count: 2, filter: { active: false } }), true);
+  assert.equal(store.get('selected'), null);
+  assert.equal(store.get('count'), 2);
+  assert.deepEqual(store.get('filter'), { tag: null, active: false });
+  assert.equal(
+    expr.evalExprNode({ $expr: ['eq', ['get', 'selected'], null] }, store.snapshot()).value,
+    true
+  );
+
+  // Explicit null in patch still deletes the key per RFC 7396
+  assert.equal(store.applyMergePatch({ count: null }), true);
+  assert.equal(store.get('count'), undefined);
+
+  // Undefined property in merge patch must not throw in JSON.parse(JSON.stringify(undefined))
+  assert.deepEqual(expr.mergeDataModelPatch({ a: 1, b: null }, { c: undefined }), { a: 1, b: null });
+
+  // applySetAction clones non-null values rather than aliasing nested objects in model
+  assert.equal(store.applySetAction({ copy: { $expr: ['get', 'nested'] } }), true);
+  assert.deepEqual(store.get('copy'), { label: 'orig' });
+  assert.notEqual(store.get('copy'), store.get('nested'));
+
+  // percent scaling overflow returns "" instead of "Infinity%" (matching sdk/go/wire/expr.go)
+  const pctOverflow = expr.evalExprNode({ $expr: ['percent', 1e308, 1] }, {});
+  assert.equal(pctOverflow.ok, true);
+  assert.equal(pctOverflow.value, '');
+});
+
+test('Phase 3: McpAppsBridge sanitizes credentials inside tool-arg arrays, strips partial <script tags while streaming, and enforces availableDisplayModes', () => {
+  const nonce = 'nonce-mcp-sec';
+  const lightTheme = htmlCard.resolveHTMLCardThemeTokens(false);
+  const inlineOnlyBridge = new mcpBridge.McpAppsHostBridge(nonce, {
+    dark: false,
+    theme: lightTheme,
+    locale: 'en-US',
+    containerWidth: 360,
+    displayMode: 'inline',
+    availableDisplayModes: ['inline']
+  });
+
+  // 1. Credentials nested inside arrays (and nested arrays) must be stripped
+  const payload = JSON.parse(JSON.stringify({
+    query: 'ok',
+    requests: [
+      { url: 'https://example.com', authorization: 'Bearer leak', token: 'secret-1', api_key: 'sk-leak' },
+      [{ cookie: 'sid=leak', access_token: 'tok', safe: 42 }]
+    ],
+    client_secret: 'shh'
+  }));
+  const note = inlineOnlyBridge.buildToolInputNotification(payload);
+  assert.deepEqual(note.params.arguments, {
+    query: 'ok',
+    requests: [
+      { url: 'https://example.com' },
+      [{ safe: 42 }]
+    ]
+  });
+
+  // 2. Partial opening <script tags split across streaming chunks must be stripped & deferred
+  assert.equal(mcpBridge.stripScriptsForStreaming('<div>1</div><script type="module"'), '<div>1</div>');
+  assert.equal(mcpBridge.stripScriptsForStreaming('<div>1</div><script'), '<div>1</div>');
+  assert.equal(mcpBridge.stripScriptsForStreaming('<div>1</div><script>x()</script foo><p>after</p>'), '<div>1</div><p>after</p>');
+  assert.equal(mcpBridge.stripScriptsForStreaming('<scripture>keep</scripture>'), '<scripture>keep</scripture>');
+
+  const morphBuf = new mcpBridge.StreamingHTMLMorphBuffer(50);
+  const partialFrame = morphBuf.pushChunk('<div>1</div><script type="module"', 1000);
+  assert.ok(partialFrame);
+  assert.equal(partialFrame.html, '<div>1</div>');
+  assert.equal(partialFrame.scriptsDeferred, true);
+
+  // 3. ui/request-display-mode must not grant fullscreen/pip when fullscreen is not in availableDisplayModes
+  const post = (p) => inlineOnlyBridge.handleGuestEnvelope(
+    JSON.stringify({ instance: nonce, kind: 'rpc', payload: p }),
+    true,
+    () => true
+  );
+  const fsRes = post({ jsonrpc: '2.0', id: 1, method: 'ui/request-display-mode', params: { mode: 'fullscreen' } });
+  assert.equal(fsRes.displayMode, 'inline');
+  assert.equal(fsRes.response.result.mode, 'inline');
+  const pipRes = post({ jsonrpc: '2.0', id: 2, method: 'ui/request-display-mode', params: { mode: 'pip' } });
+  assert.equal(pipRes.displayMode, 'inline');
+  assert.equal(pipRes.response.result.mode, 'inline');
+});
+
+test('ViewV14Render SVG path parser supports S/s, T/t, A/a (including compact flags) and rejects invalid tokens', () => {
+  // 1. Smooth cubic (S/s): reflects previous cubic second control point across current point;
+  // after a non-cubic command (L), the first control point equals the current point.
+  const smoothCubic = v14Render.expandSvgPathSegments(
+    v14Render.parseSafeSvgPath('M 0 0 C 10 0 20 10 30 10 S 50 0 60 10 s 10 10 20 0 L 90 10 S 100 20 110 10')
+  );
+  assert.deepEqual(smoothCubic, [
+    { op: 'moveTo', args: [0, 0] },
+    { op: 'bezierCurveTo', args: [10, 0, 20, 10, 30, 10] },
+    // Reflected control point of (20, 10) across (30, 10) is (40, 10)
+    { op: 'bezierCurveTo', args: [40, 10, 50, 0, 60, 10] },
+    // Reflected control point of (50, 0) across (60, 10) is (70, 20); rel s 10 10 20 0 -> c2=(70,20), end=(80,10)
+    { op: 'bezierCurveTo', args: [70, 20, 70, 20, 80, 10] },
+    { op: 'lineTo', args: [90, 10] },
+    // Preceded by L (non-cubic): first control point collapses to current point (90, 10)
+    { op: 'bezierCurveTo', args: [90, 10, 100, 20, 110, 10] }
+  ]);
+
+  // 2. Smooth quadratic (T/t): reflects previous quadratic control point across chained segments;
+  // after a non-quadratic command (L), the control point collapses to the current point.
+  const smoothQuad = v14Render.expandSvgPathSegments(
+    v14Render.parseSafeSvgPath('M 0 0 Q 10 20 20 0 T 40 0 t 20 0 L 70 0 T 90 10')
+  );
+  assert.deepEqual(smoothQuad, [
+    { op: 'moveTo', args: [0, 0] },
+    { op: 'quadraticCurveTo', args: [10, 20, 20, 0] },
+    // Reflected (10, 20) across (20, 0) -> (30, -20)
+    { op: 'quadraticCurveTo', args: [30, -20, 40, 0] },
+    // Reflected (30, -20) across (40, 0) -> (50, 20), rel t 20 0 -> end (60, 0)
+    { op: 'quadraticCurveTo', args: [50, 20, 60, 0] },
+    { op: 'lineTo', args: [70, 0] },
+    // Preceded by L (non-quadratic): control point equals (70, 0)
+    { op: 'quadraticCurveTo', args: [70, 0, 90, 10] }
+  ]);
+
+  // 3. Elliptical arc (A/a): semicircle M 0 0 A 50 50 0 0 1 100 0 expands into 2 cubic Beziers via apex (50, -50)
+  const semi = v14Render.expandSvgPathSegments(v14Render.parseSafeSvgPath('M 0 0 A 50 50 0 0 1 100 0'));
+  assert.equal(semi.length, 3);
+  assert.deepEqual(semi[0], { op: 'moveTo', args: [0, 0] });
+  assert.equal(semi[1].op, 'bezierCurveTo');
+  assert.equal(semi[2].op, 'bezierCurveTo');
+  assert.ok(Math.abs(semi[1].args[4] - 50) < 1e-6 && Math.abs(semi[1].args[5] - (-50)) < 1e-6);
+  assert.deepEqual(semi[2].args.slice(4), [100, 0]);
+
+  // Compact SVG arc flags without whitespace separators: A 40 40 0 0190 50 and relative a25,25 0 1050,0
+  const compactArc = v14Render.parseSafeSvgPath('M 10 50 A 40 40 0 0190 50 a25,25 0 1050,0');
+  assert.deepEqual(compactArc, [
+    { cmd: 'M', args: [10, 50] },
+    { cmd: 'A', args: [40, 40, 0, 0, 1, 90, 50] },
+    { cmd: 'a', args: [25, 25, 0, 1, 0, 50, 0] }
+  ]);
+  const compactSegs = v14Render.expandSvgPathSegments(compactArc);
+  assert.ok(compactSegs.length >= 4);
+  const lastEnd = compactSegs[compactSegs.length - 1].args.slice(-2);
+  assert.deepEqual(lastEnd, [140, 50]);
+  assert.ok(compactSegs.every((s) => s.args.every((n) => Number.isFinite(n))));
+
+  // Degenerate arcs: zero radius and overflow radius fall back to lineTo, coincident endpoint is a no-op, rotated large-arc stays finite
+  const zeroRad = v14Render.expandSvgPathSegments(v14Render.parseSafeSvgPath('M 0 0 A 0 50 0 0 1 100 0'));
+  assert.deepEqual(zeroRad, [{ op: 'moveTo', args: [0, 0] }, { op: 'lineTo', args: [100, 0] }]);
+  const hugeRad = v14Render.expandSvgPathSegments(v14Render.parseSafeSvgPath('M 0 0 A 1e200 1e200 0 0 1 100 0'));
+  assert.deepEqual(hugeRad, [{ op: 'moveTo', args: [0, 0] }, { op: 'lineTo', args: [100, 0] }]);
+  const samePt = v14Render.expandSvgPathSegments(v14Render.parseSafeSvgPath('M 10 10 A 20 20 0 0 1 10 10'));
+  assert.deepEqual(samePt, [{ op: 'moveTo', args: [10, 10] }]);
+  const rotArc = v14Render.expandSvgPathSegments(v14Render.parseSafeSvgPath('M 0 0 A 30 15 45 1 0 60 0'));
+  assert.ok(rotArc.length >= 3);
+  assert.deepEqual(rotArc[rotArc.length - 1].args.slice(-2), [60, 0]);
+  assert.ok(rotArc.every((s) => s.args.every((n) => Number.isFinite(n))));
+
+  // 4. Disallowed / corrupted tokens and invalid arc flags must reject the path instead of corrupting earlier commands
+  assert.deepEqual(v14Render.parseSafeSvgPath('M 0 0 url(evil) 10 20'), []);
+  assert.deepEqual(v14Render.parseSafeSvgPath('M 0 0 X 10 20'), []);
+  assert.deepEqual(v14Render.parseSafeSvgPath('10 20 M 0 0'), []);
+  assert.deepEqual(v14Render.parseSafeSvgPath('M 0 0 A 50 50 0 2 1 100 0'), []);
 });

@@ -7,13 +7,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/infotagcap"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/spacestore"
 	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The assistant's tracks (#13104, docs/assistant/health.md): a track is a named place the assistant's conversations
@@ -23,38 +26,6 @@ import (
 // Every decision on how a track's information is used (the lock screen and channels, extensions, the knowledge base,
 // handing it out, the other conversations' file tools) is usage's (usage.go), by the information's categories and the
 // scene: a track takes part only through its default categories, never its name or kind.
-
-// TrackPolicy is how a track's information may be used, one switch a use: usage's rules for the scenes the call sites
-// ask about, summed up (policyOf). The switches are temporary: they give the call sites one place to read until each
-// asks usage for its own scene.
-type TrackPolicy struct {
-	// Redact: pushes, the lock screen, Lark and the plugin channels say only that there is news.
-	Redact bool
-	// HideFromExtensions: an extension does not see the track's conversations, transcripts, cards, to-dos, feed or
-	// memory.
-	HideFromExtensions bool
-	// NoKBWrite: the track's conversations do not write the shared knowledge base.
-	NoKBWrite bool
-	// ConfirmOutbound: what the track hands outside it is confirmed on the phone each time, and a task plan it makes
-	// does not start on its own.
-	ConfirmOutbound bool
-	// DenyMainRead: the assistant's other conversations' Read and Edit are denied the track's directory.
-	DenyMainRead bool
-}
-
-// strictness orders policies: the more switches on, the stricter.
-func (p TrackPolicy) strictness() int {
-	n := 0
-	for _, on := range []bool{p.Redact, p.HideFromExtensions, p.NoKBWrite, p.ConfirmOutbound, p.DenyMainRead} {
-		if on {
-			n++
-		}
-	}
-	return n
-}
-
-// strictPolicy turns every use rule on: sensitive information's outside its track, the health space's.
-var strictPolicy = TrackPolicy{Redact: true, HideFromExtensions: true, NoKBWrite: true, ConfirmOutbound: true, DenyMainRead: true}
 
 // The information categories (docs/assistant/health.md), checked here rather than in the database so adding one is a
 // code change with its use rules: infoCategoriesVersion goes up with every change to the list.
@@ -68,6 +39,12 @@ const (
 )
 
 var infoCategories = []string{categoryHealth, categoryFinance, categoryRelationships, categoryEmotion, categoryLegalID}
+
+// normalCategories are cats as the manager keeps them: known ones only, each once, in order. ok is false when one was
+// not a known category (it is left out). The tagging normalizes the same way, on the list its Host hands over.
+func normalCategories(cats []string) (out []string, ok bool) {
+	return infotagcap.Normalize(cats, infoCategories)
+}
 
 // validCategories: every one of cats is a known information category.
 func validCategories(cats []string) bool {
@@ -116,6 +93,9 @@ type trackEntry struct {
 	Config assistantwire.TrackKindConfig
 	// Override is what the track sets apart from its kind (config_override), as stored.
 	Override []byte
+	// BoundExtension and BoundInstallation pin the verified extension installation for an extension-kind space.
+	BoundExtension    string
+	BoundInstallation string
 }
 
 // builtinTracks are the tracks every manager has whatever its store holds: the health space, of kind space, with the
@@ -181,7 +161,7 @@ func (r *trackRegistry) watchCommit(e trackEntry) <-chan struct{} {
 	if time.Since(r.at) >= trackRegistryTTL || !slices.ContainsFunc(r.list, func(now trackEntry) bool {
 		// A kind can tighten policy without changing the track revision.
 		return now.Slug == e.Slug && now.Kind == e.Kind && now.Revision == e.Revision && now.DirName == e.DirName &&
-			!now.Archived && !now.Builtin && now.Config.Template == trackTemplateSpace && !now.policy().HideFromExtensions
+			!now.Archived && !now.Builtin && now.Config.Template == trackTemplateSpace && !now.policy().HidesFromExtensions()
 	}) {
 		return nil
 	}
@@ -264,7 +244,8 @@ func (s *Service) registry(ctx context.Context) ([]trackEntry, trackdispatch.Kin
 		}
 		e := trackEntry{Supervisor: row.Supervisor, Slug: row.Slug, Kind: row.Kind, Title: row.Title, Icon: row.Icon, Description: row.Description,
 			DefaultCategories: row.DefaultCategories, Template: row.Template, DirName: row.DirName,
-			Archived: row.ArchivedAt != nil, ArchivedAt: row.ArchivedAt, Revision: row.Revision, Override: row.ConfigOverride}
+			Archived: row.ArchivedAt != nil, ArchivedAt: row.ArchivedAt, Revision: row.Revision, Override: row.ConfigOverride,
+			BoundExtension: row.BoundExtension, BoundInstallation: row.BoundInstallation}
 		if e.Kind == "" {
 			e.Kind = trackKindSpace // a row from before kinds were told
 		}
@@ -296,6 +277,7 @@ func (s *Service) tracksChanged() { s.invalidateTracks("", "") }
 // Invalidate and detach the waiting readers together, before a fresh listing
 // can subscribe to the new revision. A failed write only drops cached rows.
 func (s *Service) invalidateTracks(slug, kind string) {
+	s.prefs.profileFlight.Invalidate()
 	s.directionTreeSoon()
 	s.directions.seats.Invalidate()
 	r := &s.trackReg
@@ -308,6 +290,7 @@ func (s *Service) invalidateTracks(slug, kind string) {
 		}
 	}
 	r.mu.Unlock()
+	s.fleet.told.RulesChanged(toldHost{s})
 }
 
 // trackEntryOf is the registered track slug, archived or not.
@@ -323,22 +306,95 @@ func (s *Service) trackEntryOf(ctx context.Context, slug string) (trackEntry, bo
 	return trackEntry{}, false
 }
 
+// trackFocus is the registered track entry's default categories and effective tag focus.
+func (s *Service) trackFocus(ctx context.Context, space string) ([]string, []string, bool) {
+	e, ok := s.trackEntryOf(ctx, space)
+	return e.DefaultCategories, e.Config.TagFocus, ok
+}
+
 // trackPolicy is the policy of track space, from what its information carries at least: the main space's (none) has
 // every switch off, a registered track's (archived or not) follows its default categories (the health space's, health,
-// turns every switch on), and a slug the registry does not know is taken for sensitive (strictPolicy).
-func (s *Service) trackPolicy(ctx context.Context, space string) TrackPolicy {
+// turns every switch on), and a slug the registry does not know is taken for sensitive (sceneuse.StrictPolicy).
+func (s *Service) trackPolicy(ctx context.Context, space string) sceneuse.TrackPolicy {
 	if space == "" {
-		return policyOf(infoUse{Known: true})
+		return usageTables.PolicyOf(infoUse{Known: true})
 	}
 	e, ok := s.trackEntryOf(ctx, space)
 	if !ok {
-		return policyOf(infoUse{SourceTrack: space})
+		return usageTables.PolicyOf(infoUse{SourceTrack: space})
 	}
 	return e.policy()
 }
 
-func (e trackEntry) policy() TrackPolicy {
-	return policyOf(infoUse{Categories: e.DefaultCategories, Known: true, SourceTrack: e.Slug, Rules: sceneuse.TrackRules(e.DefaultCategories, e.Config.Usage)})
+// denyMainRead: space's track keeps its conversations' pages from the main conversation (TrackPolicy.DeniesMainRead).
+func (s *Service) denyMainRead(ctx context.Context, space string) bool {
+	return s.trackPolicy(ctx, space).DeniesMainRead()
+}
+
+// selfPolicy is the policy of the space conversation self runs in (the assistant's own, all off, for one that cannot
+// be told: as before, the tools that reach other conversations then reach the assistant's only).
+func (s *Service) selfPolicy(ctx context.Context, self string) sceneuse.TrackPolicy {
+	space, _ := s.selfSpace(ctx, self)
+	return s.trackPolicy(ctx, space)
+}
+
+// ixSpace is the space interaction ix belongs to: its directory's (a directory inside a space counts,
+// identity.SpaceAt: this only hides, so a `cd` that left the hook in a subfolder must not show the card, #2368), else
+// its conversation's space. spaceOf, which classifies, stays exact.
+func (s *Service) ixSpace(ctx context.Context, ix proto.Interaction) string {
+	if ix.Cwd != "" {
+		return identity.SpaceAt(ix.Cwd)
+	}
+	if ix.SessionID != "" && ix.MachineID == s.settings(ctx).MachineID {
+		space, _ := s.selfSpace(ctx, ix.SessionID)
+		return space
+	}
+	return ""
+}
+
+// ixPolicy is the policy of the space interaction ix belongs to (ixSpace).
+func (s *Service) ixPolicy(ctx context.Context, ix proto.Interaction) sceneuse.TrackPolicy {
+	return s.trackPolicy(ctx, s.ixSpace(ctx, ix))
+}
+
+// redactedNotice is what a push or a channel says for something redacted from track space: the health space's notice
+// for a track whose default categories carry health (as it always said there), else only that there is news, not
+// even which track.
+func (s *Service) redactedNotice(ctx context.Context, l i18n.Lang, space string) (title, body string) {
+	if floor, _ := s.trackFloor(ctx, space); slices.Contains(floor, categoryHealth) {
+		return spaceNotice(l)
+	}
+	return i18n.T(l, "assistant-health.sensitive_notice_title"), i18n.T(l, "assistant-health.sensitive_notice_body")
+}
+
+// sessionSpacePolicyBlocked reports whether session sid lives in an isolated/redacting track on
+// settings.MachineID, MainMachineID, hintMachine, or any known device.
+func (s *Service) sessionSpacePolicyBlocked(ctx context.Context, hintMachine, sid string, toMain ...bool) bool {
+	if sid == "" {
+		return false
+	}
+	if s.selfPolicy(ctx, sid).BlocksTaskTransfer(toMain...) {
+		return true
+	}
+	seen := map[string]bool{}
+	checkMachine := func(mid string) bool {
+		mid = s.canonical(mid)
+		if mid == "" || seen[mid] {
+			return false
+		}
+		seen[mid] = true
+		c, ok := s.session(ctx, mid, sid)
+		return ok && s.trackPolicy(ctx, runSpace(c)).BlocksTaskTransfer(toMain...)
+	}
+	cfg := s.settings(ctx)
+	if checkMachine(hintMachine) || checkMachine(cfg.MachineID) || checkMachine(cfg.mainRouteMachine()) || checkMachine(s.conversationMachine(ctx, sid, "")) {
+		return true
+	}
+	return slices.ContainsFunc(s.devices(ctx), func(d Device) bool { return checkMachine(d.ID) })
+}
+
+func (e trackEntry) policy() sceneuse.TrackPolicy {
+	return usageTables.PolicyOf(infoUse{Categories: e.DefaultCategories, Known: true, SourceTrack: e.Slug, Rules: sceneuse.TrackRules(e.DefaultCategories, e.Config.Usage)})
 }
 
 // trackKindOf is the kind of track space: the main track's (orchestration) for "", a registered track's own, "" for a
@@ -379,7 +435,7 @@ type denyDir struct {
 func (s *Service) trackDenyDirs(ctx context.Context) []denyDir {
 	out := []denyDir{}
 	for _, e := range s.tracks(ctx) {
-		if e.Builtin || !s.trackPolicy(ctx, e.Slug).DenyMainRead {
+		if e.Builtin || !s.trackPolicy(ctx, e.Slug).DeniesMainRead() {
 			continue
 		}
 		out = append(out, denyDir{Dir: path.Join(compat.StateDir, e.DirName), Track: e.Slug})

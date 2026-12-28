@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistant/spaceborrow"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -23,6 +24,13 @@ const (
 	batchBytes    = 12000
 	messageBytes  = 3000
 	excerptSuffix = "\n[Message truncated]"
+)
+
+// Checkpoint scope values persisted in MemoryDreamProgressRecord.Scope. They identify the pass that owns a recovered
+// run independently of the binding's current main session (the main chat can be rotated while a run is interrupted).
+const (
+	progressScopeMain   = "main"
+	progressScopeLeader = "leader"
 )
 
 type target struct {
@@ -66,17 +74,26 @@ type Preferences struct {
 	store       Store
 	host        PreferencesHost
 	evidence    bool
+	evidenceGen func(context.Context, string) (preferenceEvidenceResult, error)
 	progressKey string
+	scope       string
 }
 
 func PreferencesOn(store Store, host PreferencesHost) Preferences {
-	return Preferences{journal: At(store), store: store, host: host, progressKey: ProgressKey}
+	return Preferences{journal: At(store), store: store, host: host, progressKey: ProgressKey, scope: progressScopeMain}
 }
 
 // WithProgressKey points the pass at a per-scope watermark setting. The main chat keeps the default ProgressKey;
 // each direction leader uses LeaderProgressKey(session) so its checkpoint never overwrites another scope's.
 func (p Preferences) WithProgressKey(key string) Preferences {
 	p.progressKey = key
+	return p
+}
+
+// WithScope records the pass ownership on the persisted checkpoint so recovery identifies the scope even after the
+// binding's current main session changes. The main pass keeps the default main scope.
+func (p Preferences) WithScope(scope string) Preferences {
+	p.scope = scope
 	return p
 }
 
@@ -88,6 +105,10 @@ func (p Preferences) key() string {
 }
 
 func (p Preferences) Run(ctx context.Context, machine, session, cwd, assistant string) {
+	ctx, err := memorypurge.CaptureWork(ctx, p.store)
+	if err != nil {
+		return
+	}
 	target := target{machine: machine, session: session, cwd: cwd, assistant: assistant}
 	var progress Progress
 	if _, err := p.store.Setting(ctx, p.key(), &progress); err != nil {
@@ -138,6 +159,7 @@ func (p Preferences) Run(ctx context.Context, machine, session, cwd, assistant s
 	}
 
 	progress.Machine, progress.Session, progress.CheckedAt = target.machine, target.session, time.Now().UTC()
+	progress.Scope = p.scope
 	run, err := p.journal.Begin(ctx, assistantwire.MemoryDreamKindPreferences, progress.CheckedAt, p.host.Nonce())
 	if err != nil {
 		if !errors.Is(err, ErrActive) {
@@ -223,6 +245,7 @@ func (p Preferences) Run(ctx context.Context, machine, session, cwd, assistant s
 	afterRaw, hasAfterRaw := dreamAfterRaw(change)
 	var state WriteState
 	var applyErr error
+	var provenanceErr error
 	blocked := false
 	lockErr := provenance.WithArtifactLock(pStore, dreamArtifactID(machine, change.Cwd), func() error {
 		if hasProv {
@@ -255,20 +278,32 @@ func (p Preferences) Run(ctx context.Context, machine, session, cwd, assistant s
 			}
 		}
 		// Once the journal commits, never run the model again for this operation. A lost reply is reconciled by ID.
-		state, applyErr = p.host.Apply(ctx, run, change, !p.host.CanWrite(ctx, machine, session))
+		resumeOnly := !p.host.CanWrite(ctx, machine, session)
+		applyErr = memorypurge.CommitWork(ctx, func() error {
+			var err error
+			state, err = p.host.Apply(ctx, run, change, resumeOnly)
+			return err
+		})
 		if applyErr != nil {
 			return nil
 		}
 		if hasProv && state == Applied && hasAfterRaw {
 			provReq := dreamProvenanceRequest(run.ID, machine, session, change, afterRaw)
 			if rerr := recordDreamProvenanceDedupLocked(ctx, pStore, provReq, run.ID, afterRaw); rerr != nil {
-				p.host.Log("memory dreaming: record provenance: %v", rerr)
+				// The file already changed. Leave the active run and its intent in the journal: recovery resumes the
+				// same operation by ID and retries the version append instead of reporting a false terminal success
+				// or running the model again.
+				provenanceErr = rerr
+				p.host.Log("memory dreaming: record provenance for run %s: %v", run.ID, rerr)
 			}
 		}
 		return nil
 	})
 	if lockErr != nil {
 		finish(assistantwire.MemoryDreamStateFailed, assistantwire.MemoryDreamReasonMemory)
+		return
+	}
+	if provenanceErr != nil {
 		return
 	}
 	if blocked {

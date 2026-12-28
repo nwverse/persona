@@ -13,7 +13,8 @@ import { t } from "../i18n";
 import { fileDownloadURL } from "../lib/api";
 import { fetchWithAuth } from "../lib/url-sign";
 import { SignedImg } from "./SignedImg";
-import { fileName, isMachineRef, resolveRef } from "../lib/files";
+import { fileName } from "../lib/files";
+import { isMachineRef, resolveRef } from "../lib/machine-refs";
 import {
   grid,
   hostOf,
@@ -299,6 +300,7 @@ function Tile({
             decoding="async"
             loading="lazy"
             referrerPolicy={picture.local ? undefined : "no-referrer"}
+            errorOnSignFailure
             onLoad={(e) => {
               if (failureKey) localFailureCache.delete(failureKey);
               setState("loaded");

@@ -5,6 +5,10 @@ body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.7 -apple
 main { max-width: 680px; margin: 0 auto; padding: 56px 24px 72px; }
 h1 { font-size: 32px; line-height: 1.2; margin: 0 0 8px; }
 h2 { font-size: 19px; margin: 32px 0 8px; }
+h1, h2, h3 { text-wrap: balance; }
+p, li, .lede, .sec-lede, .cta-note { text-wrap: pretty; }
+code { font-size: 0.875em; }
+pre code { font-size: inherit; }
 p, li { color: var(--fg); }
 .muted { color: var(--muted); }
 a { color: var(--accent); }

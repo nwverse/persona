@@ -266,26 +266,7 @@ type legacyBindingProbe struct {
 // domain or an unregistered target yields zero operations, so the default off
 // installation writes nothing.
 func planModeBridgeDomain(s modeBridgeDomainSnapshot) []modeBridgeOp {
-	if s.Sentinel || s.TargetKey == "" || !modeBridgeActive(s.Mode) {
-		return nil
-	}
-
-	var ops []modeBridgeOp
-
-	// Only a genuinely explicit legacy pin needs copying. An empty binding means
-	// the legacy purpose inherited kb, and the extension purpose inherits the
-	// same kb root, so there is nothing to seed.
-	if legacyHasExplicitBinding(s.LegacyRaw) && !s.TargetExists {
-		// Copy the verbatim record (revision and all binding fields survive)
-		// into the extension slot. PutSettingIfUnset protects a slot the user
-		// already configured.
-		ops = append(ops, modeBridgeOp{Key: s.TargetKey, Value: json.RawMessage(s.LegacyRaw)})
-	}
-
-	// The sentinel is written last by the applier ordering (ops are applied in
-	// order); seeds precede it so a crash between them simply retries idempotently.
-	ops = append(ops, modeBridgeOp{Key: s.SentinelKey, Value: true})
-	return ops
+	return airlockBridgePlan(s)
 }
 
 // modeBridgeActive reports whether a resolved mode participates in the new
@@ -377,14 +358,34 @@ func (c *Component) runModeBridge(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	sink := airlockTraceSinkFromContext(ctx)
+	if sink == nil {
+		for _, domain := range []string{ModeBridgeDomainCompose, ModeBridgeDomainDoc} {
+			c.runDomainModeBridge(ctx, kv, domain)
+		}
+		return
+	}
+	// Trace-enabled test path: resolve both domain modes once and share one
+	// tracker so every real transition records the complete bridge state.
+	modes := map[string]outboundcompose.Mode{
+		ModeBridgeDomainCompose: c.bridgeDomainMode(ctx, ModeBridgeDomainCompose),
+		ModeBridgeDomainDoc:     c.bridgeDomainMode(ctx, ModeBridgeDomainDoc),
+	}
+	tracker := newAirlockBridgeTracker(sink, modes)
 	for _, domain := range []string{ModeBridgeDomainCompose, ModeBridgeDomainDoc} {
-		c.runDomainModeBridge(ctx, kv, domain)
+		c.runDomainModeBridgeTracked(ctx, kv, domain, tracker)
 	}
 }
 
 // runDomainModeBridge migrates one neutral domain. It is separated so tests can
 // exercise read/apply/retry semantics per domain without a full compose call.
 func (c *Component) runDomainModeBridge(parent context.Context, kv modeBridgeKV, domain string) {
+	c.runDomainModeBridgeTracked(parent, kv, domain, nil)
+}
+
+// runDomainModeBridgeTracked is the single per-domain implementation. tracker is
+// non-nil only when an in-package trace observer is attached to the context.
+func (c *Component) runDomainModeBridgeTracked(parent context.Context, kv modeBridgeKV, domain string, tracker *airlockBridgeTracker) {
 	if c == nil || kv == nil || c.bridge.completed(domain) {
 		return
 	}
@@ -414,9 +415,32 @@ func (c *Component) runDomainModeBridge(parent context.Context, kv modeBridgeKV,
 	ctx, cancel := context.WithTimeout(parent, modeBridgeTimeout)
 	defer cancel()
 
-	mode := c.bridgeDomainMode(ctx, domain)
-	if !modeBridgeActive(mode.String()) {
+	var mode outboundcompose.Mode
+	if tracker != nil {
+		if m, ok := tracker.modes[domain]; ok {
+			mode = m
+		} else {
+			mode = c.bridgeDomainMode(ctx, domain)
+		}
+	} else {
+		mode = c.bridgeDomainMode(ctx, domain)
+	}
+	if tracker == nil {
+		if sink := airlockTraceSinkFromContext(parent); sink != nil {
+			tracker = newAirlockBridgeTracker(sink, map[string]outboundcompose.Mode{domain: mode})
+		}
+	}
+	if tracker != nil {
+		tracker.setMode(domain, mode)
+	}
+	if !airlockBridgeModeActive(mode.String()) {
 		// Off/invalid: not complete, so a later switch to shadow/enforce runs.
+		if tracker != nil {
+			tracker.update(domain, func(st *airlockBridgeDomainState) {
+				st.stage = airlockBridgeStageOffSkipped
+			})
+			tracker.emit("BridgeOffSkip")
+		}
 		return
 	}
 
@@ -424,11 +448,29 @@ func (c *Component) runDomainModeBridge(parent context.Context, kv modeBridgeKV,
 	targetKey := modeBridgeModelKey(target.purpose)
 
 	var sentinel bool
-	if found, err := kv.Setting(ctx, sentinelKey, &sentinel); err != nil {
-		c.logHookClassification("mode_bridge", "sentinel_read_failed")
+	foundSentinel, sentinelErr := kv.Setting(ctx, sentinelKey, &sentinel)
+	markCompleted, proceed, logCode := airlockBridgeSentinelStep(foundSentinel, sentinel, sentinelErr)
+	if logCode != "" {
+		c.logHookClassification("mode_bridge", logCode)
+		if tracker != nil {
+			tracker.update(domain, func(st *airlockBridgeDomainState) { st.stage = airlockBridgeStageFault })
+			tracker.emit("BridgeSentinelReadFault")
+		}
 		return
-	} else if found && sentinel {
+	}
+	if markCompleted {
 		c.bridge.markCompleted(domain)
+		if tracker != nil {
+			tracker.update(domain, func(st *airlockBridgeDomainState) {
+				st.sentinel = airlockBridgeSentinelPresent
+				st.stage = airlockBridgeStageDone
+				st.completed = true
+			})
+			tracker.emit("BridgeSentinelPresent")
+		}
+		return
+	}
+	if !proceed {
 		return
 	}
 
@@ -439,26 +481,81 @@ func (c *Component) runDomainModeBridge(parent context.Context, kv modeBridgeKV,
 		SentinelKey: sentinelKey,
 		Sentinel:    sentinel,
 	}
-	if raw, found, err := readRawSetting(ctx, kv, legacyComposeModelKey); err != nil {
-		c.logHookClassification("mode_bridge", "legacy_model_read_failed")
+	raw, found, err := readRawSetting(ctx, kv, legacyComposeModelKey)
+	legacyRaw, proceed, logCode := airlockBridgeLegacyStep(found, raw, err)
+	if logCode != "" {
+		c.logHookClassification("mode_bridge", logCode)
+		if tracker != nil {
+			tracker.update(domain, func(st *airlockBridgeDomainState) { st.stage = airlockBridgeStageFault })
+			tracker.emit("BridgeLegacyReadFault")
+		}
 		return
-	} else if found {
-		snap.LegacyRaw = raw
 	}
-	if raw, found, err := readRawSetting(ctx, kv, targetKey); err != nil {
-		c.logHookClassification("mode_bridge", "target_slot_read_failed")
+	if found {
+		snap.LegacyRaw = legacyRaw
+	}
+	if tracker != nil && found {
+		tracker.legacyPin = legacyHasExplicitBinding(legacyRaw)
+	}
+	if !proceed {
 		return
-	} else {
-		snap.TargetExists = found && len(raw) > 0
 	}
 
-	if _, err := applyModeBridgeDomain(ctx, kv, snap); err != nil {
-		c.logHookClassification("mode_bridge", "apply_failed")
+	raw, found, err = readRawSetting(ctx, kv, targetKey)
+	exists, proceed, logCode := airlockBridgeTargetStep(found, raw, err)
+	if logCode != "" {
+		c.logHookClassification("mode_bridge", logCode)
+		if tracker != nil {
+			tracker.update(domain, func(st *airlockBridgeDomainState) { st.stage = airlockBridgeStageFault })
+			tracker.emit("BridgeSlotReadFault")
+		}
+		return
+	}
+	snap.TargetExists = exists
+	if tracker != nil && exists {
+		tracker.update(domain, func(st *airlockBridgeDomainState) {
+			st.slot = airlockBridgeSlotUser
+			st.userSlot = true
+		})
+	}
+	if !proceed {
+		return
+	}
+
+	plannedSeed := false
+	for _, op := range airlockBridgePlan(snap) {
+		if op.Key == targetKey {
+			plannedSeed = true
+		}
+	}
+	_, err = applyModeBridgeDomain(ctx, kv, snap)
+	markCompleted, logCode = airlockBridgeApplyStep(err)
+	if logCode != "" {
+		c.logHookClassification("mode_bridge", logCode)
+		if tracker != nil {
+			tracker.update(domain, func(st *airlockBridgeDomainState) { st.stage = airlockBridgeStageFault })
+			tracker.emit("BridgeApplyFault")
+		}
+		return
+	}
+	if !markCompleted {
 		return
 	}
 	// The domain migrated or was confirmed to have no explicit pin; avoid
 	// repeating its IO for the rest of this process.
 	c.bridge.markCompleted(domain)
+	if tracker != nil {
+		tracker.update(domain, func(st *airlockBridgeDomainState) {
+			st.sentinel = airlockBridgeSentinelPresent
+			st.stage = airlockBridgeStageDone
+			st.completed = true
+			if plannedSeed {
+				st.slot = airlockBridgeSlotSeeded
+				st.userSlot = false
+			}
+		})
+		tracker.emit("BridgeMark")
+	}
 }
 
 // bridgeDomainMode resolves the effective mode for one neutral domain.

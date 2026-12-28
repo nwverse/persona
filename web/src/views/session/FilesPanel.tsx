@@ -22,6 +22,7 @@ import { hitFolder, hitName, nameEntries, searchNames, type NameHit } from "../.
 import { bytes, shortPath } from "../../lib/format";
 import { When } from "../../ui/When";
 import { openPanel, useSidePanelBack } from "../../lib/panel";
+import { overlayAbove } from "../../lib/overlay-open";
 import { navigate } from "../../lib/router";
 import { notePlace } from "../../lib/panel-memory";
 import { FILE_MKDIR_FEATURE, FILE_WRITE_FEATURE } from "../../lib/file-ops";
@@ -36,6 +37,10 @@ import { hubHas, useStore } from "../../lib/store";
 import { useFsLive } from "../../lib/use-fs-live";
 import { useBackStack } from "../../lib/back-stack";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { useSharedTranscript } from "../chat/transcript-share";
+import { exchangeSteps, segments } from "../../lib/turns";
+import { activityTint, fileActivity, type FileActivity } from "../../lib/file-activity";
+import { treePathKey } from "../../lib/files-tree";
 import { NARROW, useMedia } from "../../lib/viewport";
 import { Button, copyText, cx, EASE, IconButton, Loading, Menu, toast, useMenu } from "../../ui/atoms";
 import type { MenuAt, MenuItem } from "../../ui/menu-model";
@@ -51,9 +56,11 @@ import {
   FILE_BROWSER_HIDDEN_FILES,
   FILE_BROWSER_NEW_FOLDER,
   FILE_BROWSER_NEW_TEXT,
+  FILE_BROWSER_TOUCHED_ONLY,
   FILE_BROWSER_TREE,
   FILE_BROWSER_UPLOAD,
   projectFileBrowserToolbar,
+  projectTouchedOnlyPlacement,
   type FileBrowserToolbarEntryID,
 } from "./files/file-browser-toolbar-placements";
 import { projectWorkspaceTabs, WORKSPACE_GIT } from "./files/workspace-tabs-placements";
@@ -61,9 +68,11 @@ import { FileInfoDialog } from "./files/FileInfo";
 import { FILE_CHMOD_FEATURE, PermissionsDialog } from "./files/Permissions";
 import { NewItemDialog, type NewKind } from "./files/NewItem";
 import { FileView } from "./files/FileView";
+import { ActivityDot } from "./activity-dot";
 import { DropHint, dragHasFiles, RowCheck, rowClick, RowEnd, rowFrameProps, SelectionBar, useFileOps, type OpTarget, type RowOps } from "./files/FileOps";
 import { FilesTree } from "./files/FilesTree";
 import { Empty, FileGlyph, GitDot, GitBadge, useStoredFlag } from "./files/parts";
+import { filesBreadcrumbChipClass, FilesBreadcrumbSegmentFace, filesPathBarClass } from "./files/FilesAtoms";
 
 type Listed = { at: string; listing?: FsListing; error?: string };
 type OpenFile = { path: string; line?: number; to?: number; markdown?: MarkdownAnchor };
@@ -147,6 +156,17 @@ export function FilesPanel({
   }, [highlight]);
 
   const [showHidden, setShowHidden] = useStoredFlag("persona.files.showHidden", false);
+  // Filetree-style "only files this session touched". The placement entry defaults hidden upstream; the stored flag
+  // keeps the on/off choice once the entry is exposed (owner placement or a future graduation).
+  const [touchedOnly, setTouchedOnly] = useStoredFlag("persona.files.touchedOnly", false);
+  // Live read/write/commit projection over the shared transcript: the same engine-agnostic Item stream the Changes
+  // panel consumes, so the folder tree gets its tints without a second data source.
+  const sharedTr = useSharedTranscript(mid, sid);
+  const sessionActivity = useMemo(() => {
+    if (!sharedTr) return new Map<string, FileActivity>();
+    const steps = segments(sharedTr.items).flatMap((segment) => exchangeSteps(segment));
+    return new Map(fileActivity(steps, cwd).files.map((file) => [treePathKey(file.path), file]));
+  }, [sharedTr, cwd]);
   // The tree is the wide screens' view, the drill-in the narrow ones'; the menu's choice wins over both.
   const narrow = useMedia(NARROW);
   const [viewPref, setViewPref] = useState<"tree" | "drill" | null>(() => {
@@ -225,7 +245,7 @@ export function FilesPanel({
   // without, the panel is a narrow one: the tree folds away while a file is open and lays over it when asked for.
   const compact = narrow || (panelWidth !== null && panelWidth < treePane.wanted + FILE_VIEWER_MIN);
   // where it is, kept when the page leaves the session so coming back opens it here again (#5150)
-  useEffect(() => notePlace({ mid, sid, cwd }, { path: dir === cwd ? undefined : dir, file: open.at(-1)?.path }), [mid, sid, cwd, dir, open]);
+  useEffect(() => notePlace({ mid, sid, cwd }, { path: dir === cwd ? undefined : dir, file: open.at(-1)?.path }, file), [mid, sid, cwd, dir, open, file]);
   const newMenu = useMenu();
   const features = useStore((s) => s.features);
   const [newKind, setNewKind] = useState<NewKind | null>(null);
@@ -280,7 +300,7 @@ export function FilesPanel({
     if (!selecting || e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
     const panel = splitContainerRef.current?.closest("[data-side-panel]");
     if (panel && getComputedStyle(panel).display === "none") return;
-    if ([...document.querySelectorAll("[role=dialog],[role=menu],[role=alertdialog]")].some((el) => !el.closest("[data-closing],[inert]"))) return;
+    if (overlayAbove(splitContainerRef.current)) return;
     if (isTextField(e.target)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -428,7 +448,7 @@ export function FilesPanel({
       const target = e.target;
       if (!(target instanceof Node)) return;
       if (headerPopoverRef.current?.contains(target) || headerTriggerRef.current?.contains(target)) return;
-      if (target instanceof Element && target.closest("[data-menu],[role=menu],[role=dialog],[role=alertdialog]")) return;
+      if (overlayAbove(headerPopoverRef.current)) return;
       setHeaderPopoverOpen(false);
     };
     addEventListener("pointerdown", down, true);
@@ -470,7 +490,24 @@ export function FilesPanel({
   const uploadVis = browserPlacement.visibility[FILE_BROWSER_UPLOAD];
   const treeVis = browserPlacement.visibility[FILE_BROWSER_TREE];
   const hiddenVis = browserPlacement.visibility[FILE_BROWSER_HIDDEN_FILES];
+  const touchedOnlyPlacement = useMemo(
+    () => projectTouchedOnlyPlacement(publicPlacements, formFactor),
+    [publicPlacements, formFactor],
+  );
   const copyPathVis = browserPlacement.visibility[FILE_BROWSER_COPY_PATH];
+  // The single projection-credited face of core/files.touched-only. It is authored in this scope so the AST gate
+  // binds the positive `touchedOnlyPlacement.shown` clause to projectTouchedOnlyPlacement, then handed to the
+  // shared find row. It must not be authored a second time in a header builder or overflow menu.
+  const touchedOnlyToggle = touchedOnlyPlacement.shown ? (
+    <IconButton
+      data-ui-placement={FILE_BROWSER_TOUCHED_ONLY}
+      icon="filter"
+      label={t("session-filespanel.touched_only")}
+      active={touchedOnly}
+      pressed={touchedOnly}
+      onClick={() => setTouchedOnly((v) => !v)}
+    />
+  ) : null;
   const gitVis = workspacePlacement.visibility[WORKSPACE_GIT];
   const newFolderItem: MenuItem | undefined = here_dir && hubHas(features, FILE_MKDIR_FEATURE) && newFolderVis !== "hidden"
     ? (
@@ -665,6 +702,9 @@ export function FilesPanel({
     reveal,
     activePath: viewing?.path,
     showHidden,
+    touchedOnly,
+    touchedOnlyToggle,
+    activityByPath: sessionActivity,
     git,
     reloads,
     readOnly,
@@ -895,10 +935,8 @@ export function FilesPanel({
           <div className="flex h-10 shrink-0 items-center gap-1 border-b border-line px-3">
             <span className="min-w-0 flex-1 truncate text-label font-semibold text-ink">{t("session-filespanel.title")}</span>
             {!compact && !wantsWorkbenchTree && (
-              // pins the header tree popover beside the viewer
               <IconButton icon="sidebar" label={t("files-tree.pinToSide")} onClick={pinPopoverToSide} />
             )}
-            {/* closes the header tree popover */}
             <IconButton icon="x" label={t("common.close")} onClick={closeHeaderPopover} />
           </div>
           <FilesBrowserContent {...sharedBrowserProps} stacked treeMode />
@@ -928,6 +966,9 @@ function FilesBrowserContent({
   reveal,
   activePath,
   showHidden,
+  touchedOnly,
+  touchedOnlyToggle,
+  activityByPath,
   git,
   reloads,
   readOnly,
@@ -968,6 +1009,9 @@ function FilesBrowserContent({
   reveal: string[];
   activePath?: string;
   showHidden: boolean;
+  touchedOnly: boolean;
+  touchedOnlyToggle?: React.ReactNode;
+  activityByPath: ReadonlyMap<string, FileActivity>;
   git: GitStatus | null;
   reloads: number;
   readOnly?: boolean;
@@ -990,6 +1034,18 @@ function FilesBrowserContent({
   onDropDirChange: (dir: string | null) => void;
   onUpload: (files: File[], dir: string) => void;
 }) {
+  // Drill-in list filter: keep touched files and folders that contain a touched file anywhere below them.
+  const visibleEntries = useMemo(() => {
+    if (!touchedOnly) return entries;
+    return entries.filter((e) => {
+      const fullKey = treePathKey(joinPath(shown, e.name));
+      if (!e.dir) return activityByPath.has(fullKey);
+      const prefix = `${fullKey}/`;
+      for (const key of activityByPath.keys()) if (key.startsWith(prefix)) return true;
+      return false;
+    });
+  }, [entries, touchedOnly, activityByPath, shown]);
+
   return (
     <>
       <PathBar
@@ -1003,7 +1059,7 @@ function FilesBrowserContent({
         onForward={onForward}
         go={onGo}
       />
-      <FindField folder={fileName(shown) || shown} value={query} onChange={onQueryChange} />
+      <FindField folder={fileName(shown) || shown} value={query} onChange={onQueryChange} trailing={touchedOnlyToggle} />
       <div
         className="relative flex min-h-0 flex-1 flex-col"
         // files from the computer upload into the folder under the pointer (a folder row, else the one shown)
@@ -1036,6 +1092,8 @@ function FilesBrowserContent({
                 reveal={reveal}
                 activePath={activePath}
                 showHidden={showHidden}
+                touchedOnly={touchedOnly}
+                activityByPath={activityByPath}
                 git={git}
                 reloads={reloads}
                 onOpenFile={onSelectFile}
@@ -1053,13 +1111,15 @@ function FilesBrowserContent({
                   icon="folder"
                   title={here.listing.entries.length ? t("session-filespanel.only_hidden") : t("session-filespanel.empty_folder")}
                   action={here.listing.entries.length ? (
-                    // empty-state recovery to reveal hidden files
                     <Button onClick={onShowHidden}>{t("session-filespanel.show_hidden")}</Button>
                   ) : undefined}
                 />
               )}
-              {entries.map((e) => (
-                <EntryRow key={e.name} mid={mid} e={e} full={joinPath(shown, e.name)} mark={gitMark(git, joinPath(shown, e.name), e.dir)} marked={highlight === e.name} onOpen={() => onEnterEntry(e)} ops={rowOps} />
+              {entries.length > 0 && visibleEntries.length === 0 && (
+                <Empty icon="folder" title={t("session-filespanel.touched_none")} />
+              )}
+              {visibleEntries.map((e) => (
+                <EntryRow key={e.name} mid={mid} e={e} full={joinPath(shown, e.name)} activity={!e.dir ? activityByPath.get(treePathKey(joinPath(shown, e.name))) : undefined} mark={gitMark(git, joinPath(shown, e.name), e.dir)} marked={highlight === e.name} onOpen={() => onEnterEntry(e)} ops={rowOps} />
               ))}
               {here.listing.truncated && <p className="px-4 py-2 text-submeta text-ink-3">{t("session-filespanel.truncated")}</p>}
             </div>
@@ -1123,13 +1183,10 @@ function PathBar({ shown, home, session, writable, stacked, history, onBack, onF
     </span>
   );
   return (
-    <div className={cx("flex shrink-0 border-b border-line px-2", stacked ? "flex-col pb-2" : "h-10 items-center gap-1.5")}>
+    <div className={filesPathBarClass(stacked)}>
       <div className={cx("flex shrink-0 items-center gap-0.5", stacked && "min-h-9 flex-wrap")}>
-        {/* path history back navigation */}
         <IconButton icon="chevronLeft" label={t("files-nav.back")} onClick={onBack} disabled={!history.back.length} iconSize={16} />
-        {/* path history forward navigation */}
         <IconButton icon="chevronRight" label={t("files-nav.forward")} onClick={onForward} disabled={!history.forward.length} iconSize={16} />
-        {/* parent folder navigation */}
         <IconButton icon="up" label={t("session-filespanel.up")} onClick={() => up && go(up)} disabled={!up} iconSize={16} />
         {stacked && readOnlyChip}
       </div>
@@ -1139,20 +1196,20 @@ function PathBar({ shown, home, session, writable, stacked, history, onBack, onF
           return (
             <span key={s.path} className={cx("flex shrink-0 items-center gap-0.5", stacked && current && "max-w-full")}>
               {i > 0 && <Icon name="chevronRight" size={11} stroke={2.2} className="shrink-0 text-ink-3" />}
-              {/* breadcrumb folder navigation */}
               <button
                 type="button"
                 onClick={() => !current && go(s.path)}
                 aria-current={current ? "location" : undefined}
                 aria-label={s.home ? t("files-nav.home") : undefined}
                 title={s.path}
-                className={cx(
-                  "flex h-6 min-w-0 items-center gap-1 rounded-full px-2 text-xs whitespace-nowrap transition-colors",
-                  current ? "bg-field font-semibold text-ink" : "text-ink-2 hover:bg-hover hover:text-ink",
-                )}
+                className={filesBreadcrumbChipClass(current)}
               >
-                {s.home ? <Icon name="home" size={13} /> : <span className="truncate">{s.title}</span>}
-                {session === s.path && <span className="shrink-0 rounded-full bg-accent/15 px-1.5 text-xs font-medium text-accent">{t("files-nav.session")}</span>}
+                <FilesBreadcrumbSegmentFace
+                  title={s.title}
+                  home={s.home}
+                  isSession={session === s.path}
+                  sessionBadgeLabel={t("files-nav.session")}
+                />
               </button>
             </span>
           );
@@ -1164,7 +1221,7 @@ function PathBar({ shown, home, session, writable, stacked, history, onBack, onF
 }
 
 /** Finds names under the folder shown (⌘F / Ctrl+F while the panel has the focus). */
-function FindField({ folder, value, onChange }: { folder: string; value: string; onChange: (v: string) => void }) {
+function FindField({ folder, value, onChange, trailing }: { folder: string; value: string; onChange: (v: string) => void; trailing?: React.ReactNode }) {
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
@@ -1178,8 +1235,11 @@ function FindField({ folder, value, onChange }: { folder: string; value: string;
     return () => removeEventListener("keydown", key);
   }, []);
   return (
-    <div ref={box} className="shrink-0 border-b border-line px-2 py-1.5">
-      <SearchField value={value} onChange={onChange} placeholder={t("files-nav.find_in", { name: folder })} />
+    <div ref={box} className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1.5">
+      <div className="min-w-0 flex-1">
+        <SearchField value={value} onChange={onChange} placeholder={t("files-nav.find_in", { name: folder })} />
+      </div>
+      {trailing}
     </div>
   );
 }
@@ -1239,7 +1299,6 @@ function FindResults({ mid, dir, query, reloads, onOpen }: { mid: string; dir: s
   const error = scoped?.error ?? "";
   const hits = useMemo(() => (list ? searchNames(list.hits, query) : []), [list, query]);
   if (error) return <Empty icon="search" title={t("files-nav.find_failed")} detail={error} action={
-    // retries failed filename search
     <Button icon="retry" onClick={() => setRetry((n) => n + 1)}>{t("session-filespanel.retry")}</Button>
   } />;
   if (!list) return <div className="flex h-40 items-center justify-center"><Loading label={t("files-nav.finding")} /></div>;
@@ -1247,7 +1306,6 @@ function FindResults({ mid, dir, query, reloads, onOpen }: { mid: string; dir: s
     <div className="py-1" data-testid="files-find">
       <p className="px-4 py-1.5 text-[11.5px] text-ink-3">{t("files-nav.found", { name: fileName(dir) || dir, count: hits.length })}</p>
       {hits.map((h) => (
-        // opens a file search result row
         <button key={h.path} type="button" onClick={() => onOpen(h)} title={h.path} className="flex w-full items-center gap-3 px-4 py-2 text-left transition-colors hover:bg-hover">
           <FileGlyph name={hitName(h)} dir={h.dir} />
           <span className="min-w-0 flex-1">
@@ -1262,7 +1320,7 @@ function FindResults({ mid, dir, query, reloads, onOpen }: { mid: string; dir: s
   );
 }
 
-function EntryRow({ mid, e, full, mark, marked, onOpen, ops }: { mid: string; e: FsEntry; full: string; mark: string | null; marked?: boolean; onOpen: () => void; ops?: RowOps }) {
+function EntryRow({ mid, e, full, activity, mark, marked, onOpen, ops }: { mid: string; e: FsEntry; full: string; activity?: FileActivity; mark: string | null; marked?: boolean; onOpen: () => void; ops?: RowOps }) {
   const hidden = e.name.startsWith(".");
   const x: OpTarget = { path: full, name: e.name, dir: e.dir };
   const picked = ops?.selecting && ops.isSelected(full);
@@ -1284,8 +1342,9 @@ function EntryRow({ mid, e, full, mark, marked, onOpen, ops }: { mid: string; e:
     >
       <RowCheck ops={ops} x={x} />
       {/* primary file or folder row activation */}
-      <button type="button" onClick={rowClick(ops, x, onOpen)} className={cx("flex min-w-0 flex-1 items-center gap-3 py-2 pr-2 text-left", ops?.selecting ? "pl-3" : "pl-4")} title={full}>
+      <button type="button" onClick={rowClick(ops, x, onOpen)} data-activity={activity ? activityTint(activity) : undefined} className={cx("flex min-w-0 flex-1 items-center gap-3 py-2 pr-2 text-left", ops?.selecting ? "pl-3" : "pl-4")} title={activity ? `${full} · ${t(`session-changes.activity_${activityTint(activity)}`)}` : full}>
         <FileGlyph name={e.name} dir={e.dir} />
+        {!e.dir && activity && <ActivityDot activity={activity} />}
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-1">
             <span className={cx("truncate text-xs", e.ignored ? "text-ink-3" : hidden ? "text-ink-2" : "text-ink")}>{e.name}</span>

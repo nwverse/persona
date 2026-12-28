@@ -3,13 +3,16 @@ package botcard
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -17,7 +20,7 @@ import (
 var (
 	// ErrDeviceInventoryUnavailable reports a transient failure reading the machine inventory
 	// (such as a hub bus disconnect or RPC timeout), distinct from a missing machine configuration.
-	ErrDeviceInventoryUnavailable = errors.New("device inventory unavailable")
+	ErrDeviceInventoryUnavailable = apierr.ErrDeviceInventoryUnavailable
 	// ErrNoAssistantMachine reports that no configured assistant machine exists in a confirmed inventory.
 	ErrNoAssistantMachine = errors.New("no assistant machine")
 )
@@ -65,9 +68,6 @@ func IsInboundTransient(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return false
 	}
-	if errors.Is(err, ErrDeviceInventoryUnavailable) || errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
 	if errors.Is(err, ErrNoAssistantMachine) {
 		return false
 	}
@@ -75,15 +75,26 @@ func IsInboundTransient(err error) bool {
 	if errors.As(err, &safe) {
 		return false
 	}
+	if apierr.HasInDoubtEvidence(err) {
+		return false
+	}
+	if apierr.ClassifyDeliveryError(err) == apierr.DeliveryNotReachedTransient ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, rpc.ErrClosed) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
 	low := strings.ToLower(err.Error())
+	for i, code := range httpstatus.Codes(low) {
+		if (code == "503" || code == "502") && (strings.HasSuffix(low[:i], "http ") || strings.HasPrefix(low[i+3:], " service")) {
+			return true
+		}
+	}
 	for _, needle := range []string{
 		"not connected to the hub",
 		"hub stopping",
 		"connection refused",
 		"connection reset",
 		"service unavailable",
-		"http 503",
-		"503 service",
 		"context deadline exceeded",
 		"device inventory unavailable",
 		"try_again",
@@ -102,11 +113,13 @@ func IsInboundNotDelivered(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return false
 	}
-	if errors.Is(err, ErrDeviceInventoryUnavailable) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) {
+	switch apierr.ClassifyDeliveryError(err) {
+	case apierr.DeliveryNotReachedTransient:
 		return true
+	case apierr.DeliveryInDoubt:
+		return false
 	}
-	var re *rpc.Error
-	if errors.As(err, &re) && (re.Code == "stale_connection" || re.Code == assistantwire.CodeTryAgain) {
+	if errors.Is(err, rpc.ErrNotWritten) {
 		return true
 	}
 	low := strings.ToLower(err.Error())
@@ -161,7 +174,7 @@ func inboundTransientCode(err error) string {
 		return "bus_disconnected"
 	case errors.Is(err, context.DeadlineExceeded), strings.Contains(low, "deadline exceeded"), strings.Contains(low, "timeout"):
 		return "inventory_timeout"
-	case strings.Contains(low, "503"), strings.Contains(low, "service unavailable"):
+	case httpstatus.Has(low, "503"), strings.Contains(low, "service unavailable"):
 		return "service_unavailable"
 	default:
 		return "transient_unavailable"
@@ -249,7 +262,7 @@ func WithInboundBusDeadline(ctx context.Context, deadline time.Time) context.Con
 }
 
 func (g *InboundBusGate) setDeadline(messageID string, deadline time.Time) {
-	if messageID == "" {
+	if g == nil || messageID == "" {
 		return
 	}
 	g.mu.Lock()
@@ -261,7 +274,7 @@ func (g *InboundBusGate) setDeadline(messageID string, deadline time.Time) {
 }
 
 func (g *InboundBusGate) takeDeadline(messageID string) (time.Time, bool) {
-	if messageID == "" {
+	if g == nil || messageID == "" {
 		return time.Time{}, false
 	}
 	g.mu.Lock()
@@ -566,19 +579,26 @@ func ChatTargetFromChannel(target channel.Target) assistantwire.ChatTarget {
 func InboundHintDue(mu *sync.Mutex, hinted *map[string]time.Time, now time.Time, key string, every time.Duration, keep int) bool {
 	mu.Lock()
 	defer mu.Unlock()
-	if at, ok := (*hinted)[key]; ok && now.Sub(at) < every {
+	if hinted == nil {
 		return false
 	}
-	if *hinted == nil {
-		*hinted = map[string]time.Time{}
-	}
 	for k, at := range *hinted {
+		if at.After(now) {
+			(*hinted)[k] = now
+			at = now
+		}
 		if now.Sub(at) >= every {
 			delete(*hinted, k)
 		}
 	}
-	if len(*hinted) >= keep { // a flood of topics: the hints stop rather than the table grow
+	if at, ok := (*hinted)[key]; ok && now.Sub(at) < every {
 		return false
+	}
+	if keep <= 0 || len(*hinted) >= keep { // a flood of topics: the hints stop rather than the table grow
+		return false
+	}
+	if *hinted == nil {
+		*hinted = map[string]time.Time{}
 	}
 	(*hinted)[key] = now
 	return true
@@ -609,8 +629,11 @@ func SelectThreadRoutes(
 		}
 		out = append(out, c)
 	}
-	if len(out) == 0 && last == nil {
+	if len(out) > 0 {
+		return out, nil
+	}
+	if last == nil {
 		last = WrapLocalizedError(ErrNoAssistantMachine, i18n.T(lang, "assistant-feishu.no_assistant_machine"))
 	}
-	return out, last
+	return nil, last
 }

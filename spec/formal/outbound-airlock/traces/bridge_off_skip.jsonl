@@ -1,0 +1,1 @@
+{"scenario":"bridge_off_skip","seq":0,"actions":["BridgeOffSkip"],"state":{"component":"bridge","composeMode":"off","docMode":"off","composeSentinel":"absent","docSentinel":"absent","composeSlot":"unset","docSlot":"unset","composeUserSlot":false,"docUserSlot":false,"composeStage":"off_skipped","docStage":"idle","composeCompleted":false,"docCompleted":false,"legacyPin":false}}

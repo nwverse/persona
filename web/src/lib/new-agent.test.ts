@@ -11,12 +11,13 @@ vi.mock("./image-scale", async () => {
   return { fitPicture: (b: Blob) => imagePayload(b) };
 });
 
-import { acknowledgeLaunch, deliverLaunch, discardLaunch, launchAgent, onOpenNewAgent, openNewAgent, presetPrompt, startKeys, type AgentLaunch } from "./new-agent";
+import { acknowledgeLaunch, deliverLaunch, dismissLaunch, launchAgent, onOpenNewAgent, openNewAgent, presetPrompt, startKeys, type AgentLaunch } from "./new-agent";
 import { getState, upsertSession } from "./store";
 import { navigate } from "./router";
 import { pickAttachment } from "./attachments";
 import { MAX_PICTURE_SOURCE } from "./image-limits";
 import { OP_RETRY_MS } from "./ops";
+import { CROSS_TAB_RELOAD_LOCK_KEY } from "./edge-auth";
 import { platformOf } from "./shortcuts";
 import { t } from "../i18n";
 
@@ -553,11 +554,11 @@ describe("丢弃失败的启动", () => {
     const creating: AgentLaunch = { ...failed, id: "local-creating", phase: "creating", error: undefined };
     getState().launches[failed.id] = failed;
     getState().launches[creating.id] = creating;
-    discardLaunch(failed.id);
+    dismissLaunch(failed.id);
     expect(getState().launches[failed.id]).toBeUndefined();
-    discardLaunch(creating.id);
+    dismissLaunch(creating.id);
     expect(getState().launches[creating.id]).toBe(creating);
-    discardLaunch("local-missing");
+    dismissLaunch("local-missing");
     expect(Object.keys(getState().launches)).toEqual([creating.id]);
     expect(fetcher).not.toHaveBeenCalled();
   });
@@ -595,5 +596,6 @@ it("lets the owner correct an inaccessible folder without forgetting its locatio
   const id = launchAgent(input);
   await advanceDelivery(0);
   expect(getState().launches[id]).toMatchObject({ phase: "failed", text: input.text, correctFolder: true });
-  expect(removeItem).not.toHaveBeenCalled();
+  // nothing but the sign-in reload lock, which any answer from the hub lets go of (this storage says it is there)
+  expect(removeItem.mock.calls.filter(([key]) => key !== CROSS_TAB_RELOAD_LOCK_KEY)).toEqual([]);
 });

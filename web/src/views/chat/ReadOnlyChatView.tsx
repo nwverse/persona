@@ -13,7 +13,7 @@ import { chatLines } from "../../lib/turns";
 import { NO_WORKFLOW_CALLS } from "../../lib/workflow-reads";
 import { Button, Loading, toast } from "../../ui/atoms";
 import { conversationTitle } from "../assistant/conversations";
-import { Empty } from "../assistant/parts";
+import { Empty } from "../assistant/empty";
 import { ChatContext, collaborationRolesEnabled, type ChatContextValue } from "./chat-context";
 import { ChatLineView } from "./Lines";
 import { ReadOnlyHeader } from "./ReadOnlyHeader";

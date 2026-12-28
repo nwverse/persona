@@ -325,7 +325,7 @@ func TestSetupNewInstall(t *testing.T) {
 		}
 	}
 	if !strings.Contains(run, "--name persona-postgres") || !strings.Contains(run, "-v persona-pgdata:/var/lib/postgresql") ||
-		!strings.Contains(run, "-p 127.0.0.1:18661:5432") || !strings.HasSuffix(run, "postgres:18-alpine postgres -c wal_compression=lz4 -c checkpoint_timeout=15min") || strings.Contains(run, "POSTGRES_PASSWORD=") {
+		!strings.Contains(run, "-p 127.0.0.1:18661:5432") || !strings.HasSuffix(run, "postgres:18-alpine postgres -c wal_compression=lz4 -c checkpoint_timeout=15min -c checkpoint_completion_target=0.9 -c max_wal_size=1GB -c max_connections=200 -c superuser_reserved_connections=5 -c client_connection_check_interval=1s") || strings.Contains(run, "POSTGRES_PASSWORD=") {
 		t.Fatalf("docker run: %q", run)
 	}
 	if len(cmds.envs) != 3 || !strings.HasPrefix(cmds.envs[0], "POSTGRES_PASSWORD=") {
@@ -925,28 +925,6 @@ func TestSetupMacLaunchAgent(t *testing.T) {
 	}
 }
 
-// The socket unit is hub-systemd.sh's (keep the two in step); FreeBind only with an address-bound listener.
-func TestHubUnitsMatchHubSystemd(t *testing.T) {
-	want := "[Unit]\nDescription=Persona hub's listening sockets (docs/operations/hub-restart.md)\n\n[Socket]\nListenStream=18660\nListenStream=18662\n" +
-		"Backlog=4096\nNoDelay=true\nService=personad.service\n\n[Install]\nWantedBy=sockets.target\n"
-	if got := hubSocketUnit([]string{":18660", ":18662"}); got != want {
-		t.Fatalf("socket:\n%s", got)
-	}
-	svc := hubServiceUnit("/home/someone/.persona", false, true, false)
-	for _, line := range []string{"Description=Persona hub (personad)", `ExecStart="/home/someone/.persona/bin/personad" hub`, "Wants=personad.socket", `Environment="PERSONA_HOME=/home/someone/.persona"`, "Restart=always"} {
-		if !strings.Contains(svc, line+"\n") {
-			t.Fatalf("no %q in:\n%s", line, svc)
-		}
-	}
-	// hub-systemd.sh's for a unit that runs persona-hub.
-	svc = hubServiceUnit("/home/someone/.persona", true, true, false)
-	for _, line := range []string{"Description=Persona hub (persona-hub)", `ExecStart="/home/someone/.persona/bin/persona-hub" run`, "Wants=personad.socket"} {
-		if !strings.Contains(svc, line+"\n") {
-			t.Fatalf("no %q in:\n%s", line, svc)
-		}
-	}
-}
-
 // admin.first_setup "code" (new installs): a LAN source needs the setup code too; old files keep loopback only.
 func TestAdminFirstSetupCodeFromTheLAN(t *testing.T) {
 	h, _, mux := adminTestHub(t)
@@ -961,7 +939,7 @@ func TestAdminFirstSetupCodeFromTheLAN(t *testing.T) {
 	if code, out, _ := lan.do("POST", "/api/v1/admin/setup", `{"password":"a good password"}`); code != 403 || out["code"] != "setup_code_required" {
 		t.Fatalf("no code: %d %v", code, out)
 	}
-	setup, _ := h.newSetupCode()
+	setup, _ := h.adminCore().NewSetupCode()
 	if code, st, _ := lan.do("POST", "/api/v1/admin/setup", `{"password":"a good password","setup_code":"`+setup+`"}`); code != 200 || st["logged_in"] != true {
 		t.Fatalf("with the code: %d %v", code, st)
 	}

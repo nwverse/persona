@@ -7,22 +7,27 @@ import (
 	"io/fs"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/heavydisk"
 )
 
 // The knowledge base's background work runs in lanes (#4247), each in its own goroutine, so one lane's slow step (a
 // meeting's minutes, a slow model) no longer holds back the others. The lanes are split by what they write, so no two
 // write the same thing at once, but for topics and organize, which both write topics/ (see organize):
 //
-//   - archive: the sources, compression, project rewrites, recordings' summaries and retention, duplicate projects,
-//     Moments links, item tagging and pruning (chats, projects, people, items); its steps keep their order, so the
-//     project rewrites see what this run's compression made due. The sources are read at every run; compression,
-//     project rewrites and finished projects look at every chat or project, so not at every kick (kbScanEvery);
+//   - archive: the sources, recordings' summaries and retention, item tagging and pruning;
+//   - source-events: copies committed source receipts into the replay outbox independently of archive and compression;
+//   - memory-retain: the explicitly granted primary writer's independent checkpoint and bounded delivery retries;
+//   - chat-compression: the selected chat compressor and project upkeep. Project rewrites, closing, deduplication
+//     and Moments links follow compression in the same lane because they work on its project output. The compressor
+//     can be disabled independently. Compression and project scans run at most every kbScanEvery when caught up;
 //   - topics: knowledge points' distill and merge (topics and their sources' marks, under the store's topicMu); not at
 //     every kick either (kbScanEvery): finding what to distill lists all chats and projects and checks file stamps;
 //   - organize: the daily tidy of the topics' subtopics and tree (kb_organize.go; Labs, off until kb.organizing is on).
@@ -50,8 +55,13 @@ type Lane struct {
 	name string
 	run  func(ctx context.Context, e *kb.Engine)
 
-	running bool // only the loop's goroutine reads and writes these two
-	due     bool
+	running   bool // only the loop's goroutine reads and writes these three
+	due       bool
+	lastStart uint64 // the round that last started it; fairness among deferred heavy lanes
+
+	// heavy marks one of the model/IO lanes the global background limit covers. The index lane has its own
+	// cooperative yield, and the test lanes leave it false.
+	heavy bool
 
 	// unconfigured: the model uses (kb, kb.topics, ...) the lane's runs found no model set up for, each said
 	// once in the log; only the lane's own runs, one at a time, read and write it.
@@ -62,6 +72,7 @@ type Lane struct {
 type kbLanes struct {
 	lanes []*Lane
 	done  chan *Lane
+	round uint64
 }
 
 func newKBLanes(lanes ...*Lane) *kbLanes {
@@ -94,17 +105,43 @@ func (k *kbLanes) ended(l *Lane) { l.running = false }
 // startDue starts every due lane that is not running, each in its own goroutine through run. prepare runs first, once,
 // and only when a lane would start; false: none starts and they stay due.
 func (k *kbLanes) startDue(prepare func() bool, run func(l *Lane)) {
-	var start []*Lane
+	k.startDueAdmitted(prepare, nil, run)
+}
+
+// startDueAdmitted is startDue with the global heavy-lane admission decision. admit is called for each due heavy
+// lane in least-recently-started order with the number already selected or running; false leaves that lane due for
+// a later round. A denied lane is never dropped. With nil admit every due lane starts, as the unit tests' lanes do.
+func (k *kbLanes) startDueAdmitted(prepare func() bool, admit func(l *Lane, heavyRunning int) bool, run func(l *Lane)) {
+	var candidates []*Lane
+	heavyRunning := 0
 	for _, l := range k.lanes {
+		if l.running && l.heavy {
+			heavyRunning++
+		}
 		if l.due && !l.running {
-			start = append(start, l)
+			candidates = append(candidates, l)
+		}
+	}
+	// Older starts go first, so a lane deferred behind the same cap does not starve behind the declaration order.
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].lastStart < candidates[j].lastStart
+	})
+	var start []*Lane
+	for _, l := range candidates {
+		if l.heavy && admit != nil && !admit(l, heavyRunning) {
+			continue
+		}
+		start = append(start, l)
+		if l.heavy {
+			heavyRunning++
 		}
 	}
 	if len(start) == 0 || !prepare() {
 		return
 	}
+	k.round++
 	for _, l := range start {
-		l.due, l.running = false, true
+		l.due, l.running, l.lastStart = false, true, k.round
 		go func() {
 			defer func() { k.done <- l }()
 			run(l)
@@ -117,23 +154,180 @@ func (c *Component) LaneSet(r *Rounds) *kbLanes {
 	indexed := &kbIndexRuns{}                    // the index lane's bookkeeping (only that lane touches it)
 	topics := &kbScans{}                         // the topics lane's (only that lane touches it; the organize lane reads settled)
 	organized := &kbOrganizeRuns{topics: topics} // the organize lane's (only that lane touches it)
-	return newKBLanes(
-		&Lane{name: "archive", run: func(ctx context.Context, e *kb.Engine) { c.kbArchiveLane(ctx, e, r) }},
-		&Lane{name: "topics", run: func(ctx context.Context, e *kb.Engine) { c.kbTopicsLane(ctx, e, topics) }},
+	maintenance := &kbScanMaintenance{}
+	lanes := []*Lane{
+		&Lane{name: "archive", heavy: true, run: func(ctx context.Context, e *kb.Engine) { c.kbArchiveLane(ctx, e, r) }},
+		&Lane{name: "chat-compression", heavy: true, run: func(ctx context.Context, e *kb.Engine) {
+			c.kbMaintainScans(ctx, e, maintenance)
+		}},
+		&Lane{name: "topics", heavy: true, run: func(ctx context.Context, e *kb.Engine) { c.kbTopicsLane(ctx, e, topics) }},
 		// The daily tidy of the topics' subtopics and tree, a Labs trial (kb_organize.go): beside topics, as both write topics/.
-		&Lane{name: "organize", run: func(ctx context.Context, e *kb.Engine) { c.kbOrganizeLane(ctx, e, organized) }},
+		&Lane{name: "organize", heavy: true, run: func(ctx context.Context, e *kb.Engine) { c.kbOrganizeLane(ctx, e, organized) }},
 		// The three recording lanes below are the recording module's (kb.Engine.RecordingProvider): without it they
 		// run and do nothing, and what is stored stays as it is.
 		// Meetings' minutes (modules/recording/writers/minutes.go): a recording's can take many calls, so they have their own lane.
-		&Lane{name: "minutes", run: func(ctx context.Context, e *kb.Engine) { e.RecordingProvider().WriteMinutes(ctx, 2) }},
+		&Lane{name: "minutes", heavy: true, run: func(ctx context.Context, e *kb.Engine) { e.RecordingProvider().WriteMinutes(ctx, 2) }},
 		// Live titles of recordings still recording (kb/recording_title.go, #8873): a short call each, never behind a
 		// long meeting's minutes.
-		&Lane{name: "titles", run: func(ctx context.Context, e *kb.Engine) { e.RecordingProvider().TitleRecordings(ctx, 2) }},
+		&Lane{name: "titles", heavy: true, run: func(ctx context.Context, e *kb.Engine) { e.RecordingProvider().TitleRecordings(ctx, 2) }},
 		// All-day recordings' recaps (modules/recording/writers/day_recap_write.go): one recording's notes or recap a run, and the day's push
 		// at its recap time; appends that finished an hour wake it.
-		&Lane{name: "recap", run: func(ctx context.Context, e *kb.Engine) { e.RecordingProvider().WriteDayRecaps(ctx, 1) }},
+		&Lane{name: "recap", heavy: true, run: func(ctx context.Context, e *kb.Engine) { e.RecordingProvider().WriteDayRecaps(ctx, 1) }},
 		&Lane{name: "index", run: func(ctx context.Context, e *kb.Engine) { c.kbIndexLane(ctx, e, indexed) }},
-	)
+	}
+	if c.memoryRetainer != nil && c.memoryRetainer.MemoryRetainConfigured() {
+		lanes = append(lanes, c.sourceEventsLane(), c.memoryRetainLane(), c.memoryReceiptsLane())
+	}
+	return newKBLanes(lanes...)
+}
+
+// The scan lane owns its throttle clock. Sharing the archive clock would let
+// one lane consume the other lane's maintenance interval.
+type kbScanMaintenance struct {
+	last        time.Time
+	compression kbCompressionScans
+	projects    kbProjectScans
+}
+
+func (c *Component) kbMaintainScans(ctx context.Context, e *kb.Engine, scans *kbScanMaintenance) {
+	policy, _ := parseKBArchiveMaintenance(os.Getenv(kbArchiveMaintenanceEnv)) // archive lane logs invalid settings
+	now := time.Now()
+	if policy.paused || (policy.interval > 0 && now.Sub(scans.last) < policy.interval) {
+		return
+	}
+	scans.last = now
+	c.guarded(ctx, func() { c.kbCompressionLane(ctx, e, &scans.compression) })
+	c.kbProjectUpkeep(ctx, e, &scans.projects)
+}
+
+type kbCompressionScans struct {
+	kbScans
+	writer      *chatCompressionWriter
+	startupStep int
+}
+
+func (c *Component) chatCompressionEnabled(ctx context.Context) bool {
+	set := c.Settings(ctx)
+	return set != nil && !set.Off && !set.ReadOnly && !set.ChatCompressionOff
+}
+
+func (c *Component) kbCompressionLane(ctx context.Context, e *kb.Engine, scans *kbCompressionScans) {
+	slot := &c.kb.chatCompression
+	writer := slot.selected()
+	if writer == nil || !c.chatCompressionEnabled(ctx) {
+		scans.writer = nil
+		return
+	}
+	now := time.Now()
+	if scans.writer == writer && !scans.due(now) {
+		return
+	}
+	// The full chat scan takes the same heavy-disk lock the archive scan held upstream (kb_heavy_disk.go): a host
+	// tool (backup/snapshot) holding it defers this pass, and because ran is not called the scan stays due.
+	session, ok := c.beginHeavyDisk(ctx, e, kbHeavyScan, true)
+	if !ok {
+		return
+	}
+	defer session.End()
+	ctx = heavydisk.WithSession(ctx, session)
+	scans.writer = writer
+	scans.ran(now, c.compressChats(ctx, e, writer, scans))
+}
+
+func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *chatCompressionWriter, scans *kbCompressionScans) bool {
+	slot := &c.kb.chatCompression
+	compressor := writer.compressor
+	if writer.builtin {
+		for scans.startupStep < 2 {
+			if ctx.Err() != nil || memorypurge.CheckWork(ctx) != nil {
+				return true
+			}
+			if e.SearchActive() || c.kbPolicy(e).yieldIndex {
+				break
+			}
+			release, ok := slot.begin(writer)
+			if !ok {
+				return true
+			}
+			func() {
+				defer release()
+				if scans.startupStep == 0 {
+					if n := e.RetagMail(); n > 0 {
+						c.host.Logf("kb: %d mail chat(s) queued to be tagged again under the current rules", n)
+					}
+				} else if n := e.ClearStaleCompressBackoff(); n > 0 {
+					c.host.Logf("kb: cleared stale compression backoff on %d chat(s) for re-run", n)
+				}
+			}()
+			scans.startupStep++
+		}
+		compressor = e.ModelChatCompressor()
+	}
+	if compressor == nil {
+		return false
+	}
+	for i, chat := range e.DueForCompression(time.Now()) {
+		if i >= kbCompressMax {
+			return true
+		}
+		if ctx.Err() != nil || !c.chatCompressionEnabled(ctx) {
+			break
+		}
+		release, ok := slot.begin(writer)
+		if !ok {
+			return true
+		}
+		err := func() error {
+			defer release()
+			return e.CompressWith(ctx, chat, compressor)
+		}()
+		if ai.IsPaused(err) || ai.IsNotConfigured(err) {
+			break // keep the work due until a model is available
+		}
+		if err != nil {
+			c.host.Logf("kb: compress %s: %v", chat.ID, err)
+		}
+	}
+	return false
+}
+
+type kbProjectScans struct {
+	kbScans
+	links time.Time
+}
+
+func (c *Component) kbProjectUpkeep(ctx context.Context, e *kb.Engine, scans *kbProjectScans) {
+	now := time.Now()
+	if scans.due(now) {
+		// The full project scan takes the same heavy-disk lock as chat compression (kbHeavyScan): a host tool holding
+		// it defers the scan and it stays due because ran is not called.
+		session, ok := c.beginHeavyDisk(ctx, e, kbHeavyScan, true)
+		if !ok {
+			return
+		}
+		defer session.End()
+		ctx = heavydisk.WithSession(ctx, session)
+		more := false
+		c.guarded(ctx, func() { more = e.RefreshProjects(ctx, kbRefreshProjectsMax) >= kbRefreshProjectsMax })
+		// A finished source can close a quiet project, unless an unfinished to-do keeps it open (#9427).
+		c.guarded(ctx, func() {
+			if done := e.FinishProjects(now, c.ProjectBusy(ctx, e)); len(done) > 0 {
+				c.host.Logf("kb: finished %d project(s) whose chats have all ended: %s", len(done), strings.Join(done, ", "))
+			}
+		})
+		scans.ran(now, more)
+	}
+	if now.Sub(scans.links) >= kbItemsPoll {
+		scans.links = now
+		c.guarded(ctx, func() {
+			if n := e.DedupeProjects(ctx, 4); n > 0 {
+				c.host.Logf("kb: merged %d duplicate project(s)", n)
+			}
+			if n := e.LinkMoments(ctx, 3); n > 0 {
+				c.host.Logf("kb: linked %d Moments post(s) to projects", n)
+			}
+		})
+	}
 }
 
 const (
@@ -190,13 +384,42 @@ type kbIndexRuns struct {
 // error names at most a file of the index: never a file of the archive, never a word.
 func (c *Component) kbIndexLane(ctx context.Context, e *kb.Engine, r *kbIndexRuns) bool {
 	since := time.Since(r.last)
-	if since < r.wait || since < kbIndexEvery && !e.Store.SearchIndexWanted() {
+	if since < r.wait {
 		return false
 	}
-	stats, err := e.UpdateSearchIndex(ctx)
+	wanted := e.Store.SearchIndexWanted()
+	if !wanted && since < kbIndexEvery {
+		return false // before the least ordinary interval; no host sample needed on every kick
+	}
+	policy := c.kbPolicy(e)
+	// A search already in flight, recent foreground reads or current host pressure stop a run before it stats the
+	// archive. A first build/purge also waits for the stable-quiet window: it is the heaviest scan of all. The run
+	// stays due and no failure backoff is recorded for this deferral.
+	if policy.yieldIndex || wanted && policy.restricted {
+		return false
+	}
+	if !wanted && since < policy.indexEvery {
+		return false
+	}
+	// The run holds the heavy-disk lock (kb_heavy_disk.go): a host tool holding it defers the run, which stays due. The
+	// run gives the lock back while it waits out pressure; a host tool that took it meanwhile ends the run early, as
+	// a deferral that keeps the batches it published and records no failure backoff.
+	session, ok := c.beginHeavyDisk(ctx, e, kbHeavyIndex, false)
+	if !ok && ctx.Err() == nil {
+		return false
+	}
+	defer session.End() // a panic in the update, recovered by RunLane, must not leak this process's share
+	// A stopped manager still goes through the update, which returns at its first check without touching the disk:
+	// the run is neither done nor failed, as before the lock.
+	stats, err := e.UpdateSearchIndex(heavydisk.WithSession(ctx, session))
+	session.End()
+	if errors.Is(err, heavydisk.ErrBusy) {
+		c.heavyDisk.yield(c.kbLogf(), kbHeavyIndex, "lock_held")
+		return true
+	}
 	r.last = time.Now()
 	switch {
-	case err != nil && ctx.Err() != nil: // stopped with the manager: neither done nor failed
+	case err != nil && (ctx.Err() != nil || errors.Is(err, memorypurge.ErrRevoked)): // shutdown or a purge stopped the run
 	case err != nil:
 		r.wait = min(max(2*r.wait, kbIndexRetry), kbIndexRetryMax)
 		r.failed++
@@ -214,8 +437,8 @@ func (c *Component) kbIndexLane(ctx context.Context, e *kb.Engine, r *kbIndexRun
 		}
 		r.wait, r.failed, r.said = 0, 0, ""
 		if stats.Rebuilt || stats.Read >= kbIndexSayFiles || stats.Took >= kbIndexSayTook {
-			c.host.Logf("kb: search index: read %d of %d file(s) in %s (waiting %d, dropped %d, merged %v, started again %v)",
-				stats.Read, stats.Files, stats.Took.Round(time.Millisecond), stats.Waiting, stats.Dropped, stats.Merged, stats.Rebuilt)
+			c.host.Logf("kb: search index: read %d of %d file(s) in %s (waiting %d, dropped %d, merged %v, started again %v, yielded %s)",
+				stats.Read, stats.Files, stats.Took.Round(time.Millisecond), stats.Waiting, stats.Dropped, stats.Merged, stats.Rebuilt, stats.Yielded.Round(time.Millisecond))
 		}
 	}
 	return true
@@ -257,6 +480,15 @@ func kbIndexCause(err error) string {
 // model set up for it is none of these: the lane says once for each model use that it has no model, and once that one
 // answered it again.
 func (c *Component) RunLane(ctx context.Context, e *kb.Engine, l *Lane) {
+	c.kb.purgeWork.RLock()
+	defer c.kb.purgeWork.RUnlock()
+	if st := memorypurge.StoreOf(c.host.Store()); st != nil {
+		ledger, err := memorypurge.Load(ctx, st)
+		if err != nil || memorypurge.ArchiveBlocked(ledger) {
+			return
+		}
+		ctx = memorypurge.WithEpoch(ctx, st, ledger.Epoch)
+	}
 	st := &kbLaneStats{observe: func(use, failure string) { c.observeKBModel(ctx, use, failure) }}
 	start := time.Now()
 	c.guarded(ctx, func() { l.run(context.WithValue(ctx, kbLaneStatsKey{}, st), e) })

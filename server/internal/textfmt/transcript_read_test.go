@@ -68,6 +68,32 @@ func TestTranscriptReadModesFinalOnlyAndSummary(t *testing.T) {
 	}
 }
 
+// The reader of a transcript's text cannot see the pages a reply shows, so it is told of each: with the reply they belong
+// to, and as the reply when it has no other words.
+func TestTranscriptReadNamesAReplysPages(t *testing.T) {
+	page := func(id string, seq int, path, title string) proto.Item {
+		return proto.Item{ID: id, Seq: seq, Role: "assistant", Kind: proto.KindVisualization, Visualization: &proto.Visualization{Path: path, Title: title}}
+	}
+	items := []proto.Item{
+		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Which region is slow?"},
+		{ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "Europe is."},
+		page("a1#1", 2, "latency.html", "Latency\nby region"),
+	}
+	for _, mode := range []string{TranscriptModeFull, TranscriptModeSummary, TranscriptModeFinalOnly} {
+		got := FormatTranscriptRead("head", items, false, 0, TranscriptTail, mode, nil, nil)
+		if !strings.Contains(got, "Agent: Europe is.\n\n[HTML page shown in the chat: Latency by region]\n") {
+			t.Errorf("%s:\n%s", mode, got)
+		}
+		alone := FormatTranscriptRead("head", append(items[:1:1], page("a1#0", 2, "/home/example/pages/errors.html", "")), false, 0, TranscriptTail, mode, nil, nil)
+		if !strings.Contains(alone, "Agent: [HTML page shown in the chat: errors.html]\n") {
+			t.Errorf("%s, a page alone:\n%s", mode, alone)
+		}
+	}
+	if items[1].Text != "Europe is." || items[2].Kind != proto.KindVisualization {
+		t.Error("the caller's items were written to")
+	}
+}
+
 func TestShapeHeadTailPreservesHeadTailAndMiddleErrors(t *testing.T) {
 	head := "HEADER: tool-run-123\nstatus: running\n"
 	middle := strings.Repeat("ordinary verbose log line 0123456789\n", 400) +
@@ -136,6 +162,50 @@ func TestFormatAgentsListPageHeadTailAndFooterPreservation(t *testing.T) {
 	small := FormatAgentsListPage(rows[:2], footer, 60, 0, 9000)
 	if small != rows[0]+rows[1]+footer {
 		t.Fatalf("small list was modified:\n%s", small)
+	}
+}
+
+func TestFormatAgentsListPageOversizedSingleRowAndAtomicHeadTailTrade(t *testing.T) {
+	footer := "(offline machines: old-mac)\n"
+
+	// Oversized single row must stay within maxBytes, keep footer, and not advertise
+	// "0 omitted" or an out-of-bounds offset.
+	oversized := []string{"- [working] Solo Agent " + strings.Repeat("a", 2000) + "\n"}
+	gotSolo := FormatAgentsListPage(oversized, footer, 60, 0, 1024)
+	if len(gotSolo) > 1024 || !utf8.ValidString(gotSolo) {
+		t.Fatalf("oversized single row exceeded cap: len=%d valid=%v", len(gotSolo), utf8.ValidString(gotSolo))
+	}
+	if !strings.Contains(gotSolo, footer) {
+		t.Fatalf("oversized single row dropped footer:\n%s", gotSolo)
+	}
+	if strings.Contains(gotSolo, "0 omitted") || strings.Contains(gotSolo, "pass offset=1") {
+		t.Fatalf("oversized single row emitted bogus omission/offset metadata:\n%s", gotSolo)
+	}
+	if !strings.Contains(gotSolo, "showing 1-1 of 1 agents") {
+		t.Fatalf("oversized single row missing count metadata:\n%s", gotSolo)
+	}
+
+	// Head-tail trade-off must NOT drop valid head rows when dropping them still cannot fit the last row.
+	// With maxBytes=1000 and len(footer)=28: budget=972, available=budget-160=812.
+	// row0=610 bytes (~75%), row1=80 bytes, row2=80 bytes -> headEnd=3 (used=770, remaining=42).
+	// row3=200 bytes (omitted), lastRow=240 bytes (<= 812/3 = 270, but even with only row0 kept,
+	// remaining=812-610=202 < 240 so lastRow still cannot fit).
+	rows := []string{
+		"- row0 " + strings.Repeat("0", 602) + "\n",
+		"- row1 " + strings.Repeat("1", 72) + "\n",
+		"- row2 " + strings.Repeat("2", 72) + "\n",
+		"- row3 " + strings.Repeat("3", 192) + "\n",
+		"- last " + strings.Repeat("9", 232) + "\n",
+	}
+	gotTrade := FormatAgentsListPage(rows, footer, 60, 0, 1000)
+	if len(gotTrade) > 1000 || !utf8.ValidString(gotTrade) {
+		t.Fatalf("trade page exceeded cap: len=%d valid=%v", len(gotTrade), utf8.ValidString(gotTrade))
+	}
+	if !strings.Contains(gotTrade, "- row1 ") || !strings.Contains(gotTrade, "- row2 ") {
+		t.Fatalf("head-tail trade discarded head rows even though tail row still could not fit:\n%s", gotTrade)
+	}
+	if !strings.Contains(gotTrade, "showing 1-3 of 5 agents; 2 omitted; pass offset=3") {
+		t.Fatalf("unexpected pagination summary after aborted trade:\n%s", gotTrade)
 	}
 }
 

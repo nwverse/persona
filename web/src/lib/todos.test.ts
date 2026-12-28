@@ -6,41 +6,9 @@ import { currentLanguage, initI18n, t } from "../i18n";
 import { repoGatePRLook } from "../features/tasks/repo-gate";
 import { hasRequestPieces } from "./request-pieces";
 import type { Interaction, Machine, Session } from "./types";
-import {
-  heldDelivery,
-  isCancelled,
-  isClosedForHistory,
-  isSupersededFailedStart,
-  isAutoDone,
-  isRemovable,
-  TODO_STATUS_INFO,
-  TODO_STATUS_RANK,
-  todoRank,
-  todoStatusLabel,
-  waitsForOwner,
-  buildTodoAgentGroups,
-  dockAgents,
-  findTodoForSpace,
-  interruptedAgent,
-  interruption,
-  isOverdue,
-  isSpacesSupported,
-  makeSessionLookup,
-  mostUrgentAgent,
-  responsibleOf,
-  runningSubagents,
-  sortTodos,
-  shownStatus,
-  strikesThrough,
-  stoppedReason,
-  taskNow,
-  todoDueBy,
-  todoStatus,
-  todoSupervisorLabel,
-  type Todo,
-  type TodoAgent,
-  type TodoSpace,
-} from "./todos";
+import { failedToStart, heldDelivery, isCancelled, isClosedForHistory, isSupersededFailedStart, isAutoDone, TODO_STATUS_INFO, TODO_STATUS_RANK, todoRank, todoStatusLabel, waitsForOwner, buildTodoAgentGroups, dockAgents, findTodoForSpace, interruptedAgent, interruption, isSpacesSupported, makeSessionLookup, mostUrgentAgent, responsibleOf, runningSubagents, sortTodos, shownStatus, strikesThrough, taskNow, todoDueBy, todoStatus, todoSupervisorLabel, type Todo, type TodoAgent, type TodoSpace } from "./todos";
+import { isRemovable, isOverdue } from "./todo-lines";
+import { stoppedReason } from "./todos-ask";
 import { cancellationReason, formatAgentSource, formatTodoContext, resolveLinkCurrentTodoId, supersededSummary } from "./todo-details";
 import type { AgentMutes } from "./agent-groups";
 import { machineSessionOrder } from "./herdr-tree";
@@ -251,6 +219,84 @@ describe("Agent 没开起来的任务 (#1077 / #1142)", () => {
     expect(TODO_STATUS_INFO.failed).toEqual({ label: "启动失败", tone: "red" });
     expect(todoStatusLabel(failed, "failed")).toBe("启动失败");
     expect(todoStatus({ ...failed, start_error: undefined })).toBe("done");
+  });
+
+  const followUp = (view: NonNullable<Todo["view"]>): Todo => ({
+    ...failed,
+    agents: [
+      { machine_id: "box", session_id: "round-1", linked_at: "2026-11-04T10:00:00Z" },
+      { machine_id: "box", session_id: "round-2", linked_at: "2026-11-04T10:05:00Z", start_error: "rpc: connection closed" },
+    ],
+    view,
+  });
+
+  it("keeps a stored legacy failure timestamp open without overwriting the finished prior round (#39513)", () => {
+    const row = followUp({ phase: "ready", section: "just_finished", reason: "finished_unseen", rank: 0 });
+    expect(row.done_at).toBe("2026-11-04T10:00:05Z");
+    expect(failedToStart(row)).toBe(false);
+    expect(todoStatus(row)).toBe("follow_up");
+    expect(isClosedForHistory(row)).toBe(false);
+    expect(todoStatusLabel(row, todoStatus(row))).not.toBe("启动失败");
+    expect(row.start_error).toBe("rpc: connection closed");
+
+    const completed: Todo = {
+      ...row,
+      start_error: undefined,
+      done_by: "review",
+      view: { phase: "done", section: "done", reason: "completed", rank: 8 },
+    };
+    expect(todoStatus(completed)).toBe("done");
+    expect(isClosedForHistory(completed)).toBe(true);
+  });
+
+  it.each([
+    ["working review", { phase: "working", section: "working", reason: "persona_working", rank: 0 }],
+    ["needs-you interruption", { phase: "needs_you", section: "needs_you", reason: "interrupted", rank: 0 }],
+    ["stopped to-do round", { phase: "todo", section: "todo", reason: "stopped_unfinished", rank: 0 }],
+  ] as const)("preserves a legacy %s despite follow-up diagnostics", (_name, view) => {
+    const row = followUp(view);
+    expect(failedToStart(row)).toBe(false);
+    expect(todoStatus(row)).not.toBe("failed");
+    expect(todoStatus(row)).not.toBe("done");
+    expect(isClosedForHistory(row)).toBe(false);
+  });
+
+  it("lets an explicit legacy failed_start win over a structured done phase", () => {
+    const initial: Todo = {
+      ...failed,
+      phase: "done",
+      agents: [{ machine_id: "box", session_id: "dismissed-round", linked_at: "2026-11-04T10:00:00Z", dismissed_at: "2026-11-04T10:01:00Z" }],
+      view: { phase: "needs_you", section: "needs_you", reason: "failed_start", rank: 0 },
+    };
+    expect(failedToStart(initial)).toBe(true);
+    expect(todoStatus(initial)).toBe("failed");
+    expect(isClosedForHistory(initial)).toBe(false);
+    expect(failedToStart({
+      ...initial,
+      phase: undefined,
+      view: { phase: "working", section: "working", reason: "persona_working", rank: 0 },
+    })).toBe(true);
+  });
+
+  it("recognizes a legacy needs_you initial failure only without prior-round evidence", () => {
+    const initial: Todo = { ...failed, phase: "needs_you" };
+    expect(failedToStart(initial)).toBe(true);
+    expect(todoStatus(initial)).toBe("failed");
+    expect(failedToStart({ ...initial, needs: { kind: "retry" } })).toBe(true);
+    expect(failedToStart({
+      ...initial,
+      agents: [{ machine_id: "box", session_id: "dismissed-round", linked_at: "2026-11-04T10:00:00Z", dismissed_at: "2026-11-04T10:01:00Z" }],
+    })).toBe(true);
+    expect(failedToStart({ ...initial, needs: { kind: "question" } })).toBe(false);
+    expect(failedToStart({ ...initial, failed_start_superseded: true })).toBe(false);
+    expect(failedToStart({
+      ...initial,
+      agents: [{ machine_id: "box", session_id: "round-1", linked_at: "2026-11-04T10:00:00Z" }],
+    })).toBe(false);
+    expect(failedToStart({
+      ...initial,
+      view: { phase: "ready", section: "just_finished", reason: "finished_unseen", rank: 0 },
+    })).toBe(false);
   });
 
   it("排在在做的前面，不跟已完成一起沉底（#4896）", () => {

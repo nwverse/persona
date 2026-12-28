@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter, defaultdict
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -155,8 +156,12 @@ def scan(root):
 
 def parity_paths(root):
     views = {file.relative_to(root).as_posix() for file in (root / parity.WEB_VIEWS).rglob("*-placements.ts")}
-    catalog = {path for file in (root / parity.CATALOG).glob("*.go")
-               if parity.catalog_source(path := file.relative_to(root).as_posix())}
+    catalog = set()
+    if (root / parity.CATALOG_GEN).is_file():
+        catalog.add(parity.CATALOG_GEN)
+    if (root / parity.CATALOG).is_dir():
+        catalog.update(path for file in (root / parity.CATALOG).glob("*.go")
+                       if parity.catalog_source(path := file.relative_to(root).as_posix()))
     return parity.SOURCES | views | catalog
 
 
@@ -187,6 +192,10 @@ def check(root, base_ref=None, update=False):
             before = {path: text.encode() for path, text in base.texts(paths).items()}
             after = {path: (root / path).read_bytes() for path in paths
                      if (root / path).is_file() and (root / path).resolve() == root.resolve() / path}
+            # losses() proves a retirement by its source at the base and None here, as changed_ratchets.py gives it.
+            retired = catalog.retirements_from(original)
+            before.update({path: text.encode() for path, text in base.texts(retired).items()})
+            after.update({path: b"" if os.path.lexists(root / path) else None for path in retired})
             problems.extend(original.losses(catalog, before=before, after=after))
         if BASELINE_REL in previous:
             problems.extend(baseline_raises(parse_baseline(previous[BASELINE_REL]), baseline))

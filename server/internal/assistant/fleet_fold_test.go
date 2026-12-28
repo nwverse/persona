@@ -105,28 +105,9 @@ func TestPublishedListFoldsChildren(t *testing.T) {
 	waitFolded(proto.SessionChildren{Total: 1})
 }
 
-// A review's reviewer is no row the apps are shown (publishList leaves it out): it is no parent, and it is not counted in
-// a parent's children or the state the parent shows.
+// A review's reviewer is no row the apps are shown (publishList leaves it out): the manager reads its reviewers off the
+// to-dos, for the machine it folds only, and folds them as hidden rows (fleetinventory's TestFoldSessionsLeavesHiddenOut).
 func TestFoldLeavesReviewersOut(t *testing.T) {
-	list := []proto.Session{
-		foldRow("lead", proto.StateIdle, nil),
-		foldRow("kid", proto.StateWorking, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "lead" }),
-		foldRow("reviewer", proto.StateNeedsYou, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "lead" }),
-		foldRow("under-reviewer", proto.StateWorking, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "reviewer" }),
-	}
-	f := fleetinventory.FoldSessions(list, map[string]bool{"reviewer": true})
-	f.Apply(list)
-	if got := rowNamed(list, "lead").Children(); got != (proto.SessionChildren{Total: 1, Working: 1}) {
-		t.Fatalf("rollup %+v", got)
-	}
-	if lead := rowNamed(list, "lead"); lead.FoldedState() != proto.StateWorking {
-		t.Fatalf("the parent shows %s", lead.FoldedState())
-	}
-	if r, u := rowNamed(list, "reviewer"), rowNamed(list, "under-reviewer"); r.Hierarchy != nil || u.FoldedUnder() != "" {
-		t.Fatalf("reviewer %+v, its child under %q", r.Hierarchy, u.FoldedUnder())
-	}
-
-	// The manager reads its reviewers off the to-dos, for the machine it folds only.
 	s := withKnowledge(&Service{})
 	s.todos.todos = map[string]*Todo{"todo_r": {ID: "todo_r", Title: "x",
 		Agents: []TodoAgent{{MachineID: "m1", SessionID: "reviewer", Source: sourceReview}}}}
@@ -164,10 +145,10 @@ func TestFoldSubsetAndInteractionsTabTeam(t *testing.T) {
 	s := withKnowledge(&Service{})
 	team := []proto.Session{
 		foldRow("lead", proto.StateIdle, inTab("w1", "t1", 0)),
-		foldRow("worker", proto.StateWorking, inTab("w1", "t1", 1)),
+		foldRow("worker", proto.StateWorking, inTab("w1", "t1", 1, func(s *proto.Session) { s.SetAgentIntroduced(true) })),
 	}
 	s.foldInventory("m1", team)
-	one := []proto.Session{foldRow("worker", proto.StateNeedsYou, inTab("w1", "t1", 1))}
+	one := []proto.Session{foldRow("worker", proto.StateNeedsYou, inTab("w1", "t1", 1, func(s *proto.Session) { s.SetAgentIntroduced(true) }))}
 	s.foldSubset("m1", one)
 	if one[0].FoldedUnder() != "lead" || one[0].FoldedAs() != proto.FoldedAsWorker {
 		t.Fatalf("a worker on its own lost its fold: %+v", one[0].Hierarchy)
@@ -184,7 +165,7 @@ func TestFoldSubsetAndInteractionsTabTeam(t *testing.T) {
 	}
 	s.foldInventory("m1", []proto.Session{
 		foldRow("lead", proto.StateIdle, inTab("w1", "t1", 0)),
-		foldRow("worker", proto.StateOffline, inTab("w1", "t1", 1)),
+		foldRow("worker", proto.StateOffline, inTab("w1", "t1", 1, func(s *proto.Session) { s.SetAgentIntroduced(true) })),
 	})
 	if ix := s.withTask(proto.Interaction{MachineID: "m1", SessionID: "worker"}); ix.FoldedUnder != "" || ix.FoldedAs != "" {
 		t.Fatalf("a stopped worker's card: under %q as %q", ix.FoldedUnder, ix.FoldedAs)
@@ -199,6 +180,7 @@ func TestPublishedListFoldsTabTeam(t *testing.T) {
 		SpaceKind: "herdr", SpaceID: "w1", SlotID: "t1", PaneIndex: &zero}
 	worker := proto.Session{SessionID: "worker", Status: proto.StatusWorking, Cwd: "/w/app", Agent: "codex",
 		SpaceKind: "herdr", SpaceID: "w1", SlotID: "t1", PaneIndex: &one}
+	worker.SetAgentIntroduced(true)
 	ft.sessions("mac", lead, worker)
 	var l *proto.Session
 	waitFor(t, "the team folded", func() bool {

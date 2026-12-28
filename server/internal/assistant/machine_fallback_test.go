@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func machineFallbackBatches(t *testing.T, s *Service) []convswitch.ConversationSwitchBatch {
@@ -111,17 +112,16 @@ func TestMachineFallbackMovesLeaderPreservesSupervisionAndDrainsRelay(t *testing
 	r.s.directions.mu.Unlock()
 	quiesceRelaysBeforeRestore(t, r.s)
 	r.supervisionOK["backup-a"] = false
-	r.s.relays.mu.Lock()
-	r.s.relayLocked(ctx)
-	r.s.relays.st.Queue["leader-1"] = []relayMsg{{
+	// Keep the cached revision in sync so the first failover wake can claim the head.
+	_, err := r.s.queueRelayDurable("leader-1", relayMsg{
 		From: "todo_42", Tool: superviseTool, Text: "Task T-42 finished and awaits review.", At: time.Now().Add(-time.Minute),
-	}}
-	_ = r.d.PutSetting(ctx, relayKey, r.s.relays.st)
-	r.s.relays.mu.Unlock()
+	})
+	mustDo(t, err)
 	text := r.moveFromAlias(t, "leader-1", "backup-b", "Supervising task T-42.")
 	if !strings.Contains(text, "Task T-42 finished") {
 		t.Fatalf("expected relay text on backup-b, got %s", text)
 	}
+	waitFor(t, "leader relay queue to drain", func() bool { return len(queuedRelays(r.s, "leader-1")) == 0 })
 	todo := Todo{ID: "todo_42", Supervision: &Supervision{Supervisor: "leader-1"}}
 	role, err := r.s.logicalRoleRequired(ctx, "server", "leader-1")
 	mustDo(t, err)
@@ -192,7 +192,7 @@ func TestMachineFallbackReconnectNoSplitBrainAndEpochFenceProtectsManualChange(t
 
 func TestMachineFallbackRevalidation(t *testing.T) {
 	for _, change := range []string{
-		"missing history", "unproven tail", "gap", "unknown source", "unknown engine", "reconnected", "new outage",
+		"missing history", "unproven tail", "gap", "unknown source", "unknown engine", "reconnected", "new outage", "signed out",
 		"revoked", "unreachable", "policy", "unhealthy", "changed main", "moved main", "changed execution", "new tail", "during prepare", "before activation",
 	} {
 		t.Run(change, func(t *testing.T) {
@@ -210,12 +210,14 @@ func TestMachineFallbackRevalidation(t *testing.T) {
 			default:
 				r.seedHistory(t, "server", id, "context")
 			}
-			method := cmp.Or(map[string]string{"policy": "assistant.segment.prepare", "during prepare": "assistant.segment.prepare", "before activation": "assistant.segment.retire"}[change], "assistant.segment.check")
+			method := cmp.Or(map[string]string{"signed out": "assistant.segment.prepare", "policy": "assistant.segment.prepare", "during prepare": "assistant.segment.prepare", "before activation": "assistant.segment.retire"}[change], "assistant.segment.check")
 			called := false
 			r.f.beforeNodeCall(method, func(context.Context, DeviceCall) error {
 				r.f.beforeNodeCall(method, nil)
 				called = true
 				switch change {
+				case "signed out":
+					return &rpc.Error{Code: proto.TurnErrorNotLoggedIn, Data: json.RawMessage(`{"delivered":"none"}`)}
 				case "unknown source":
 					r.f.mu.Lock()
 					r.f.devices = slices.DeleteFunc(r.f.devices, func(d Device) bool { return d.ID == "server" })
@@ -264,6 +266,11 @@ func TestMachineFallbackRevalidation(t *testing.T) {
 				}
 			} else if !called || len(state.Batches) != 1 || state.Batches[0].Items[0].Outcome != convswitch.Refused {
 				t.Fatalf("probe called=%v, batches=%+v", called, state.Batches)
+			} else if change == "signed out" {
+				r.s.machineFallbackSweep(ctx, time.Now().Add(time.Hour))
+				if batches := machineFallbackBatches(t, r.s); len(batches) != 2 || batches[1].Items[0].Target == batches[0].Items[0].Target {
+					t.Fatalf("expected a different backup after refusal: %+v", batches)
+				}
 			}
 		})
 	}

@@ -25,7 +25,6 @@ import persona.core.designsystem.JAction
 import persona.core.designsystem.JIconButton
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PersonaIcons
-import persona.core.designsystem.icons.dismissKeyboard
 import persona.core.moduleapi.ConversationMenuSlots
 import persona.core.moduleapi.asMenuActions
 
@@ -146,16 +145,13 @@ internal fun PlacedComposerModel(
 @Composable
 internal fun RowScope.ComposerLeadingTools(
     tools: ComposerToolLayout, enabled: Boolean, sending: Boolean, compactShell: Boolean,
-    focused: Boolean, expanded: Boolean, mentionLabel: String?, onAdd: () -> Unit, onHideKeyboard: () -> Unit,
+    expanded: Boolean, mentionLabel: String?, onAdd: () -> Unit,
     onReference: (ComposerReference) -> Unit, leading: (@Composable RowScope.() -> Unit)?,
 ) {
     if (tools.showNativePlus) {
         JIconButton(PersonaIcons.add, stringResource(R.string.chat_composer_add), onAdd, enabled = !sending && enabled)
     } else if (tools.showOverflow) {
         JIconButton(PersonaIcons.more, stringResource(R.string.chat_layout_more_tools), onAdd, enabled = !sending && enabled)
-    }
-    if (compactShell && focused) {
-        JIconButton(PersonaIcons.dismissKeyboard, stringResource(R.string.chat_composer_hide_keyboard), onHideKeyboard, raised = false)
     }
     if (expanded) {
         val reference = tools.referenceShortcut
@@ -190,6 +186,10 @@ internal fun PlacedComposerToolbar(
     }
 }
 
+internal fun ChatActionPlacement.combinesReferences(tools: List<ComposerTool>): Boolean =
+    ComposerTool.ReferenceFile in tools && ComposerTool.ReferenceSession in tools &&
+        !orders(ComposerTool.ReferenceFile.id) && !orders(ComposerTool.ReferenceSession.id)
+
 @Composable
 internal fun placedComposerMenuActions(
     layout: ChatActionPlacement, attachments: List<JAction>, mentionLabel: String?, otherReferences: Boolean,
@@ -198,8 +198,7 @@ internal fun placedComposerMenuActions(
 ): List<JAction> {
     val tools = layout.order(ComposerTool.entries.filter { layout.choice(it) == UIPlacementVisibility.More }) { it.id }
     // The pre-existing picker combines files, sessions and, where available, roles and tasks.
-    val combineReferences = ComposerTool.ReferenceFile in tools && ComposerTool.ReferenceSession in tools &&
-        !layout.orders(ComposerTool.ReferenceFile.id) && !layout.orders(ComposerTool.ReferenceSession.id)
+    val combineReferences = layout.combinesReferences(tools)
     return buildList {
         for (tool in tools) {
             when (tool) {

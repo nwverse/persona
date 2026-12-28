@@ -24,6 +24,7 @@ export struct PhonePairingForm {
   @Event onCode: (value: string) => void = () => {};
   @Event onPassword: (value: boolean) => void = () => {};
   @Event onManual: () => void = () => {};
+  @Event onSystemScan: () => void = () => {};
   @Event onPhoto: () => void = () => {};
   @Event onScanned: (value: string) => void = () => {};
   @Event onAccessExpanded: (expanded: boolean) => void = () => {};
@@ -49,34 +50,32 @@ export struct PhonePairingForm {
 
   @Builder
   header() {
-    Stack() {
+    Row({ space: Tokens.spaceS }) {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.xmark')).fontSize(Tokens.cappedFontVp('navTitle', this.env.fontScale, this.env.isCompactSlab)).fontColor([Colors.ink])
+      }.width(44).height(44).flexShrink(0).backgroundColor(Colors.sheetControl)
+        .border({ width: 0.5, color: Colors.pairControlRim }).accessibilityText(tr('close'))
+        .onClick(() => this.onClose()).id('pair.close')
       Text(tr('phone_pair_title'))
         .fontSize(Tokens.typeSize('navTitle', this.env.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('navTitle'))
         .maxFontScale(Tokens.typeMaxScale('navTitle'))
         .fontWeight(600)
         .fontColor(Colors.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-      Row() {
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.xmark')).fontSize(Tokens.cappedFontVp('navTitle', this.env.fontScale, this.env.isCompactSlab)).fontColor([Colors.ink])
-        }.width(44).height(44).backgroundColor(Colors.sheetControl)
-          .border({ width: 0.5, color: Colors.pairControlRim }).accessibilityText(tr('close'))
-          .onClick(() => this.onClose()).id('pair.close')
-        Blank()
-        Stack() {
-          Button(tr('connect'), { type: ButtonType.Capsule }).constraintSize({ minHeight: Tokens.controlBar }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
-            .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('buttonPrimary'))
-            .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
-            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-            .fontWeight(600)
-            .fontColor(this.ready() ? Color.White : $r('app.color.project_card_secondary'))
-            .backgroundColor(Color.Transparent).enabled(this.ready())
-            .onClick(() => this.onConnect()).id('pair.verify')
-        }.borderRadius(22).backgroundColor(this.ready() ? this.tint() : Colors.sheetControl)
-          .border({ width: 0.5, color: Colors.pairControlRim })
-      }.width('100%')
-    }.width('100%').constraintSize({ minHeight: 76 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
+        .textAlign(TextAlign.Center).layoutWeight(1)
+      Stack() {
+        Button(tr('connect'), { type: ButtonType.Capsule }).constraintSize({ minHeight: Tokens.controlBar }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
+          .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontWeight(600)
+          .fontColor(this.ready() ? Color.White : $r('app.color.project_card_secondary'))
+          .backgroundColor(Color.Transparent).enabled(this.ready())
+          .onClick(() => this.onConnect()).id('pair.verify')
+      }.flexShrink(0).borderRadius(22).backgroundColor(this.ready() ? this.tint() : Colors.sheetControl)
+        .border({ width: 0.5, color: Colors.pairControlRim })
+    }.width('100%').alignItems(VerticalAlign.Center).constraintSize({ minHeight: 76 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
   }
 
   @Builder
@@ -263,6 +262,28 @@ export struct PhonePairingForm {
       Scroll() {
         Column() {
           this.method()
+          if (this.error) {
+            Row({ space: 10 }) {
+              SymbolGlyph($r('sys.symbol.exclamationmark_circle_fill'))
+                .fontSize('18vp')
+                .fontColor([Colors.danger])
+                .accessibilityLevel('no')
+              Text(this.error)
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                .fontColor(Colors.danger)
+                .layoutWeight(1)
+            }
+            .width('100%')
+            .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+            .margin({ bottom: 16 })
+            .borderRadius(16)
+            .backgroundColor(Colors.dangerWash)
+            .alignItems(VerticalAlign.Center)
+            .id('pair.error')
+          }
           if (this.password || this.manual) {
             this.addressFields()
             if (!this.password) {
@@ -282,7 +303,8 @@ export struct PhonePairingForm {
             }
           } else {
             PhonePairPreview({ active: !this.busy, onCode: (value: string) => this.onScanned(value) })
-            Column() {
+            Column({ space: 12 }) {
+              this.actionRow(tr('phone_pair_system_scan'), $r('sys.symbol.qrcode'), 'pair.systemScan', () => this.onSystemScan())
               this.actionRow(tr('phone_pair_photo'), $r('sys.symbol.picture_on_square'), 'pair.choosePhoto', () => this.onPhoto())
             }.margin({ top: 17.67, bottom: 18 })
             Column() {
@@ -291,16 +313,8 @@ export struct PhonePairingForm {
             }.margin({ top: 17.67 })
           }
           if (!this.password) { this.accessSection() }
-          if (this.error) {
-            Text(this.error)
-              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
-              .fontColor(Colors.danger).width('100%').margin({ top: 17.67 })
-          }
-        }.width('100%').padding({ left: 16, right: 16, top: 29, bottom: 32 })
-      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Auto)
+        }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 32 })
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off).clip(true)
     }.width('100%').height('100%').backgroundColor(Colors.sheetBackground)
   }
 }

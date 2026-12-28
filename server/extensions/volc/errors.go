@@ -49,6 +49,11 @@ const (
 	failFailed     = "failed"      // anything else
 )
 
+// errNoAudio marks a completed synthesis stream that carried no PCM. It is
+// classified as the generic failed kind for connection tests, but the speech
+// point maps it to its established 504 no_audio response.
+var errNoAudio = errors.New("synthesis returned no audio")
+
 // failure is a call to the service that did not go: what kind, which service, and what it said (diagnostics only:
 // the log, never a reply; it never carries the key, which the service does not echo).
 type failure struct {
@@ -80,10 +85,19 @@ func (f *failure) Error() string {
 	if f.logid != "" {
 		fmt.Fprintf(&b, " (logid %s)", f.logid)
 	}
-	return b.String()
+	return redactSecrets(b.String(), "")
 }
 
 func (f *failure) Unwrap() error { return f.err }
+
+// closeResponseOnError closes a response body when client.Do returned both a
+// response and an error (for example a redirect-policy rejection). Callers
+// still defer Close on the success path. A nil response or body is a no-op.
+func closeResponseOnError(resp *http.Response, err error) {
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+}
 
 // kindOf is err's kind, failFailed for an error that is not a failure.
 func kindOf(err error) string {
@@ -113,32 +127,34 @@ func transcriptionCode(err error) string {
 // few of its refusals, so the words are read too: "not granted" and the like mean a model the project has not turned
 // on; quota and concurrency, busy.
 func classify(status, code int, msg string) string {
+	return classifyKind(status, code, msg, true)
+}
+
+// classifyASR is classify for recognition: a refusal there that names a speaker is about telling speakers apart,
+// never a synthesis voice, so voice-only rules are skipped without hiding busy or auth errors.
+func classifyASR(status, code int, msg string) string {
+	return classifyKind(status, code, msg, false)
+}
+
+func classifyKind(status, code int, msg string, allowVoice bool) string {
 	m := strings.ToLower(msg)
 	switch {
 	case code == 45000030, strings.Contains(m, "not granted"), strings.Contains(m, "not open"), strings.Contains(m, "未开通"),
 		strings.Contains(m, "not activated"), strings.Contains(m, "resource id"):
 		return failNotEnabled
-	case strings.Contains(m, "speaker"), strings.Contains(m, "voice_type"), strings.Contains(m, "voice type"),
-		code == 45000000 && strings.Contains(m, "voice"):
-		return failVoice
 	case status == http.StatusTooManyRequests, code == 55000031, strings.Contains(m, "quota"), strings.Contains(m, "concurren"),
-		strings.Contains(m, "exceeded"), strings.Contains(m, "insufficient"), strings.Contains(m, "balance"):
+		strings.Contains(m, "exceeded"), strings.Contains(m, "insufficient"), strings.Contains(m, "balance"),
+		status == http.StatusServiceUnavailable, status == http.StatusBadGateway, status == http.StatusGatewayTimeout:
 		return failBusy
-	case status == http.StatusUnauthorized, status == http.StatusForbidden, strings.Contains(m, "unauthorized"),
-		strings.Contains(m, "invalid api key"), strings.Contains(m, "invalid key"), strings.Contains(m, "authenticate"),
-		strings.Contains(m, "access denied"), strings.Contains(m, "auth"):
+	case status == http.StatusUnauthorized, strings.Contains(m, "invalid api key"), strings.Contains(m, "invalid key"),
+		strings.Contains(m, "authenticate"):
 		return failForbidden
-	case status == http.StatusServiceUnavailable, status == http.StatusBadGateway, status == http.StatusGatewayTimeout:
-		return failBusy
-	}
-	return failFailed
-}
-
-// classifyASR is classify for recognition: a refusal there that names a speaker is about telling speakers apart,
-// never a synthesis voice.
-func classifyASR(status, code int, msg string) string {
-	if k := classify(status, code, msg); k != failVoice {
-		return k
+	case allowVoice && (strings.Contains(m, "speaker") || strings.Contains(m, "voice_type") || strings.Contains(m, "voice type") ||
+		code == 45000000 && strings.Contains(m, "voice")):
+		return failVoice
+	case status == http.StatusForbidden, strings.Contains(m, "unauthorized"), strings.Contains(m, "access denied"),
+		strings.Contains(m, "auth"):
+		return failForbidden
 	}
 	return failFailed
 }

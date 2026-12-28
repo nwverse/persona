@@ -18,13 +18,10 @@ public nonisolated enum StateCache {
     }
 
     public static func remove(_ name: String, in folder: URL? = nil) {
-        Task.detached(priority: .utility) {
-            guard let url = url(name, in: folder) else { return }
-            try? FileManager.default.removeItem(at: url)
-        }
+        removeInWriteOrder(name, in: folder)
     }
 
-    /// Removes an entry after earlier `saveIfChanged` writes and before any later ones.
+    /// Removes an entry in submission order with queued writes.
     public static func removeInWriteOrder(_ name: String, in folder: URL? = nil) {
         CacheWrites.enqueue {
             guard let url = url(name, in: folder) else { return }
@@ -40,7 +37,7 @@ public nonisolated enum StateCache {
     }
 
     public static func save<T: Encodable & Sendable>(_ name: String, _ value: T, in folder: URL? = nil) {
-        Task.detached(priority: .utility) {
+        CacheWrites.enqueue {
             saveNow(name, value, in: folder)
         }
     }
@@ -61,7 +58,7 @@ public nonisolated enum StateCache {
     }
 }
 
-/// Serial disk work for the large todo and transcript caches. Submit directly from the snapshot owner so an older
+/// Serial disk work for state and transcript caches. Submit directly from the snapshot owner so an older
 /// encode cannot overtake a newer save. The app can await the queue before giving up its background time.
 public nonisolated enum CacheWrites {
     private static let queue = DispatchQueue(label: "persona.cache-writes", qos: .utility)
@@ -75,6 +72,12 @@ public nonisolated enum CacheWrites {
 
     public static func enqueue(_ work: @escaping @Sendable () -> Void) {
         queue.async { work() }
+    }
+
+    /// Everything queued so far goes to the disk at the priority of something the person waits for. The queue's own priority
+    /// is low, and on a busy phone a message just sent stood behind other work for a tenth of a second and more.
+    public static func hurry() {
+        queue.async(qos: .userInitiated, flags: .enforceQoS) {}
     }
 
     public static func drain() async {

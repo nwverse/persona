@@ -6,10 +6,10 @@ import { hue } from "../../lib/extension-ui-colors";
 import { useNavRailSide } from "../../lib/nav-rail-side";
 import { PHONE_NAV_MODES, type PhoneNavMode } from "../../lib/phone-nav";
 import { BUILTIN_PAGE_COLORS, SIDEBAR_ICON_MODES, type SidebarIconMode } from "../../lib/sidebar-icons";
-import { Collapse, cx } from "../../ui/atoms";
+import { cx } from "../../ui/atoms";
 import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { Icon, type IconName } from "../../ui/icons";
-import { TRAY_HEIGHTS, type ChatComposerWidth, type ChatWidth, type SurfaceStyle, type TrayHeight } from "../../ui/look";
+import { REPLY_HIGHLIGHTS, TRAY_HEIGHTS, type ChatComposerWidth, type ChatWidth, type ReplyHighlight, type SurfaceStyle, type TrayHeight } from "../../ui/look";
 import { onSegmentKey } from "../../ui/Segmented";
 import { PersonaProgressOrbit, StatusMark } from "../../ui/StatusMark";
 import { PersonaAvatar } from "../assistant/Persona";
@@ -41,12 +41,13 @@ export function AgentIconPreview() {
 type ChoiceProps<T> = { value: T; onChange: (value: T) => void };
 
 function PreviewChoices<T extends string>({
-  anchor, label, hint, value, onChange, options,
+  anchor, label, hint, value, onChange, options, columns = "grid-cols-2",
 }: ChoiceProps<T> & {
   anchor: string;
   label: string;
   hint: string;
   options: readonly { value: T; label: string; sketch: ReactNode }[];
+  columns?: string;
 }) {
   const hintId = useId();
   return (
@@ -58,7 +59,7 @@ function PreviewChoices<T extends string>({
         aria-label={label}
         aria-describedby={hintId}
         data-appearance-preview={anchor}
-        className="mt-3 grid grid-cols-2 gap-2"
+        className={cx("mt-3 grid gap-2", columns)}
       >
         {options.map((option, index) => {
           const selected = value === option.value;
@@ -87,6 +88,33 @@ function PreviewChoices<T extends string>({
         })}
       </div>
     </div>
+  );
+}
+
+/** One card per palette, each the same short reply in its own colors (styles.css scopes a palette to `data-reply-highlight`)
+ *  on the chat's background, so the chosen card's tint does not change how they look. */
+export function ReplyHighlightPreviews(props: ChoiceProps<ReplyHighlight>) {
+  return (
+    <PreviewChoices
+      {...props}
+      anchor="reply-highlight"
+      label={t("ui-look.reply_highlight")}
+      hint={t("ui-look.reply_highlight_hint")}
+      columns="grid-cols-2 sm:grid-cols-3"
+      options={REPLY_HIGHLIGHTS.map((value) => ({
+        value,
+        label: t(`ui-look.reply_highlight_${value}`),
+        sketch: (
+          <div data-reply-highlight-preview="" data-reply-highlight={value === "off" ? undefined : value}>
+            <div data-reply-preview-prose="" className="prose-j prose-sm rounded-control bg-page px-2.5 py-2">
+              <h3>{t("ui-look.reply_highlight_heading")}</h3>
+              <p><strong>{t("ui-look.reply_highlight_bold")}</strong> <code>logs/</code></p>
+              <p><a>{t("ui-look.reply_highlight_link")}</a></p>
+            </div>
+          </div>
+        ),
+      }))}
+    />
   );
 }
 
@@ -290,12 +318,13 @@ export function ConversationPreview() {
       <p className="text-submeta font-medium text-ink-3">{t("ui-look.appearance_preview")}</p>
       <div className="mx-auto mt-2.5 flex aspect-video max-w-xs flex-col overflow-hidden rounded-control border border-line bg-surface">
         <div data-topics-shown={topicsShown}>
-          <Collapse open={topicsShown} className="motion-reduce:transition-none">
+          {/* The containing settings Group owns disclosure; this live preview adds no nested collapse. */}
+          {topicsShown && (
             <div className="flex items-center justify-between gap-2 border-b border-line bg-inset px-2.5 py-1.5 text-submeta text-ink-2">
               {t("ui-look.appearance_preview_topic")}
               <Icon name="chevron" size={10} className="shrink-0" />
             </div>
-          </Collapse>
+          )}
         </div>
         <div className="relative flex min-h-0 flex-1 flex-col justify-center gap-2 px-6 py-2">
           <div className="mr-auto flex w-2/3 flex-col gap-1 rounded-control bg-hover px-2.5 py-2">

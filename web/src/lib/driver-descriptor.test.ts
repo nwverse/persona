@@ -32,7 +32,7 @@ import {
   resetDriverStore,
   subscribeDrivers,
 } from "./driver-store";
-import { interactionCanAnswer, isNativeAsyncQuestion } from "./format";
+import { interactionCanAnswer, isNativeAsyncQuestion } from "./answer-target";
 import { bypassRestarts, modeConfirmation, modeMenuItems } from "./header-mode";
 import { effortChoices, effortRule, launcherAgent, takesTypedModel } from "./launcher-models";
 import { launchableHere } from "./node-actions";
@@ -266,7 +266,7 @@ describe("B-cluster convergence with descriptor vs legacy fallback", () => {
     expect(switchableModes(false, "future-driver", false, FUTURE_DRIVER).map((m) => m.id)).toEqual(["acceptEdits"]);
     expect(effortOptions(futureSession).map((e) => e.id)).toEqual(["low", "high"]);
     expect(bypassRestarts(futureSession)).toBe(false);
-    expect(modeConfirmation(futureSession, "bypassPermissions")).toBeNull();
+    expect(modeConfirmation(futureSession, "bypassPermissions")).toBe("allow");
     expect(modeMenuItems(futureSession, () => {}).map((r) => r.key)).toEqual(["acceptEdits"]);
   });
 

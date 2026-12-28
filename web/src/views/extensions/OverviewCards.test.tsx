@@ -22,7 +22,7 @@ vi.mock("../../lib/extension-slots", () => ({
   useExtensionSlot: (_slot: string, manager?: string) => (hub.cardsByManager ? (hub.cardsByManager[manager ?? "home"] ?? []) : hub.cards),
   useExtensionPlace: () => undefined,
 }));
-vi.mock("../../lib/start-page", () => ({ useStartPageSynced: () => hub.synced }));
+vi.mock("../../lib/start-page-choice", () => ({ useStartPageSynced: () => hub.synced }));
 // what a card draws, and so whether its view is asked for: its render request goes out when ExtensionUI mounts
 vi.mock("../settings/ExtensionView", async () => {
   const { useEffect } = await import("react");
@@ -215,7 +215,7 @@ describe("Overview's cards", () => {
     );
     act(() => visit(false));
     const button = byLabel(t("home.arrange")) as HTMLButtonElement;
-    expect(button.labels?.[0].textContent).toBe(t("home.arrange_label") + t("home.arrange_guide"));
+    expect(button.labels?.[0].textContent).toBe(t("home.arrange_label"));
     expect(document.activeElement).not.toBe(button);
     button.focus();
     press(button.labels?.[0]);
@@ -251,6 +251,7 @@ describe("Overview's cards", () => {
     expect(help.textContent).not.toContain(t("extensions-overviewarrange.optional_cards"));
     expect(document.getElementById(toggle().getAttribute("aria-describedby")!)?.textContent).toBe(t("extensions-overviewarrange.notes"));
     press(guide());
+    expect(help.querySelector('[aria-live="polite"]')?.textContent).toBe(SECTIONS.map((key) => TITLES[key]).join(" → "));
     expect(toggle().hasAttribute("aria-describedby")).toBe(false);
     press(guide());
     press(byText(t("extensions-overviewarrange.done")));

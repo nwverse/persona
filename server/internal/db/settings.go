@@ -108,6 +108,7 @@ func (d *DB) sharedWithOlderHub(ctx context.Context) (bool, error) {
 // to settings, so an older build switched back to starts from them. The shared table is locked first, as every write of
 // a hub key starts there (keepForOlderHub, then hub_settings): one lock order, rows that are not there yet included.
 func (d *DB) syncOlderHub(ctx context.Context) error {
+	defer d.hubSettings.invalidate()
 	var like []string
 	for _, p := range hubKeyPrefixes {
 		like = append(like, strings.ReplaceAll(p, "_", `\_`)+"%")
@@ -181,14 +182,25 @@ func (d *DB) Setting(ctx context.Context, key string, out any) (bool, error) {
 		}
 	}
 	var raw []byte
-	err := d.pool.QueryRow(ctx, `SELECT `+settingmap.Value(d.settingsTable(), key)+` FROM `+d.settingsTable()+` WHERE key = $1`, key).Scan(&raw)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+	var err error
+	if d.sets == HubSet {
+		raw, err = d.hubSettings.read(ctx, key, d.loadSetting)
+	} else {
+		raw, err = d.loadSetting(ctx, key)
 	}
-	if err != nil {
+	if err != nil || raw == nil {
 		return false, err
 	}
 	return true, json.Unmarshal(raw, out)
+}
+
+func (d *DB) loadSetting(ctx context.Context, key string) ([]byte, error) {
+	var raw []byte
+	err := d.pool.QueryRow(ctx, `SELECT `+settingmap.Value(d.settingsTable(), key)+` FROM `+d.settingsTable()+` WHERE key = $1`, key).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return raw, err
 }
 
 // SettingsPrefix returns the raw values of every key under prefix. Callers that migrate a whole family use this
@@ -222,12 +234,15 @@ func (d *DB) SettingsPrefix(ctx context.Context, prefix string) (map[string]json
 }
 
 func (d *DB) PutSetting(ctx context.Context, key string, v any) error {
+	if d.sets == HubSet {
+		defer d.hubSettings.invalidate(key)
+	}
 	if settingmap.Split(d.settingsTable(), key) {
 		if change, ok := v.(archiveClose); ok && key == "sessions.archived" {
 			return d.closeArchiveMember(ctx, key, change)
 		}
 	}
-	if d.sets != HubSet && d.probationOverlay.isWritable(key) {
+	if d.sets != HubSet && d.probationOverlay.isWritable(key) && !HealthSettingProtected(key) {
 		raw, err := marshalSettingJSONB(key, v)
 		if err != nil {
 			return err
@@ -249,16 +264,22 @@ func (d *DB) PutSetting(ctx context.Context, key string, v any) error {
 		return err
 	}
 	if !isHubKey(key) {
-		if l := d.writerLease.Load(); l != nil && d.sets != HubSet {
+		if l := d.writerLease.Load(); (l != nil || d.healthAuthority.required.Load()) && d.sets != HubSet {
 			if key == ManagerWriterLeaseKey {
 				return ErrWriterLeaseLost
 			}
 			return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+				if err := d.guardSharedHealthSettings(ctx, tx, key); err != nil {
+					return err
+				}
 				if err := d.checkWriterLeaseTx(ctx, tx, l); err != nil {
 					return err
 				}
 				return put(tx)
 			})
+		}
+		if HealthSettingProtected(key) && d.healthAuthority.required.Load() {
+			return ErrWriterLeaseLost
 		}
 		return put(d.pool)
 	}
@@ -280,6 +301,29 @@ func (d *DB) PutSetting(ctx context.Context, key string, v any) error {
 	return err
 }
 
+// PutDispatchWriterSetting writes a manager setting only when the context carries the
+// dispatch writer fence, checking the run in the same transaction as the write. It is
+// a manager-side write path; the generic hub-reachable PutSetting stays free of the
+// dispatch table graph so the hub store guard keeps its table ownership boundary.
+func (d *DB) PutDispatchWriterSetting(ctx context.Context, key string, v any) error {
+	w, ok := ctx.Value(dispatchWriter{}).(dispatchWriter)
+	if !ok || key != TodoStagesKey {
+		return d.PutSetting(ctx, key, v)
+	}
+	raw, err := marshalSettingJSONB(key, v)
+	if err != nil {
+		return err
+	}
+	return d.Transaction(ctx, func(tx pgx.Tx) error {
+		if err := checkDispatchWriter(ctx, tx, w.todo, w.machine, w.session); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO `+d.settingsTable()+` (key, value, updated_at) VALUES ($1, $2, now())
+			ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = now()`, key, raw)
+		return err
+	})
+}
+
 // UpdateSetting edits the current value under a row lock, including on the
 // first write. edit receives nil for a missing key and returns nil to leave
 // the value alone. It must do no I/O. Only a successful commit returns a value.
@@ -287,8 +331,10 @@ func (d *DB) UpdateSetting(ctx context.Context, key string, edit func(json.RawMe
 	if isHubKey(key) {
 		return nil, fmt.Errorf("update setting: %s is a hub key", key)
 	}
-	if saved, handled, err := d.overlayUpdateSetting(ctx, key, edit); handled {
-		return saved, err
+	if !HealthSettingProtected(key) {
+		if saved, handled, err := d.overlayUpdateSetting(ctx, key, edit); handled {
+			return saved, err
+		}
 	}
 	var saved json.RawMessage
 	err := pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
@@ -306,6 +352,9 @@ func (d *DB) updateSettingTx(ctx context.Context, tx pgx.Tx, key string, edit fu
 	if isHubKey(key) {
 		return nil, fmt.Errorf("update setting: %s is a hub key", key)
 	}
+	if err := d.guardSharedHealthSettings(ctx, tx, key); err != nil {
+		return nil, err
+	}
 	if l := d.writerLease.Load(); l != nil && d.sets != HubSet {
 		if key == ManagerWriterLeaseKey {
 			return nil, ErrWriterLeaseLost
@@ -314,6 +363,7 @@ func (d *DB) updateSettingTx(ctx context.Context, tx pgx.Tx, key string, edit fu
 			return nil, err
 		}
 	}
+	d.invalidateSettingsOnCommit(tx, key)
 	table := d.settingsTable()
 	tag, err := tx.Exec(ctx, `INSERT INTO `+table+` (key, value) VALUES ($1, 'null')
 		ON CONFLICT (key) DO NOTHING`, key)
@@ -361,7 +411,7 @@ func (d *DB) updateSettingTx(ctx context.Context, tx pgx.Tx, key string, edit fu
 // categories it sets, the launchers and what it replaced together, docs/assistant/model-profiles.md). Only keys of this
 // database's own: a hub key, kept for an older hub too, goes through PutSetting.
 func (d *DB) PutSettings(ctx context.Context, values map[string]any) error {
-	if d.sets != HubSet && d.probationOverlay.active.Load() {
+	if d.sets != HubSet && d.probationOverlay.active.Load() && !slices.ContainsFunc(slices.Collect(maps.Keys(values)), HealthSettingProtected) {
 		keys, raws, err := encodeSettings(values)
 		if err != nil {
 			return err
@@ -379,6 +429,9 @@ func (d *DB) PutSettingsTx(ctx context.Context, tx pgx.Tx, values map[string]any
 	if err != nil {
 		return err
 	}
+	if err := d.guardSharedHealthSettings(ctx, tx, keys...); err != nil {
+		return err
+	}
 	if l := d.writerLease.Load(); l != nil && d.sets != HubSet {
 		if slices.Contains(keys, ManagerWriterLeaseKey) {
 			return ErrWriterLeaseLost
@@ -387,6 +440,7 @@ func (d *DB) PutSettingsTx(ctx context.Context, tx pgx.Tx, values map[string]any
 			return err
 		}
 	}
+	d.invalidateSettingsOnCommit(tx, keys...)
 	return putSettings(ctx, tx, d.settingsTable(), keys, raws)
 }
 
@@ -430,11 +484,14 @@ type execer interface {
 // TakeSetting is Setting that also removes the key, in one statement: a value meant to be read once (the event log a
 // stopping hub hands to the next one, docs/operations/hub-restart.md) is never read twice.
 func (d *DB) TakeSetting(ctx context.Context, key string, out any) (bool, error) {
+	if d.sets == HubSet {
+		defer d.hubSettings.invalidate(key)
+	}
 	if d.sets != HubSet && !isHubKey(key) {
 		if key == ManagerWriterLeaseKey {
 			return false, ErrWriterLeaseLost
 		}
-		if found, handled, err := d.overlayTakeSetting(ctx, key, out); handled {
+		if found, handled, err := d.overlayTakeSetting(ctx, key, out); handled && !HealthSettingProtected(key) {
 			return found, err
 		}
 	}
@@ -449,6 +506,9 @@ func (d *DB) TakeSetting(ctx context.Context, key string, out any) (bool, error)
 	take := func(shared bool) error {
 		return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
 			if !isHubKey(key) && d.sets != HubSet {
+				if err := d.guardSharedHealthSettings(ctx, tx, key); err != nil {
+					return err
+				}
 				if l := d.writerLease.Load(); l != nil {
 					if err := d.checkWriterLeaseTx(ctx, tx, l); err != nil {
 						return err
@@ -495,12 +555,17 @@ func lockSettingKeyTx(ctx context.Context, tx pgx.Tx, key string, exclusive bool
 // CompareSetting atomically replaces a versioned setting without losing another writer's update.
 // A cleared binding keeps its revision, so restoring defaults does not reset concurrency history.
 func (d *DB) CompareSetting(ctx context.Context, key string, revision int64, value any) (bool, error) {
+	if d.sets == HubSet {
+		defer d.hubSettings.invalidate(key)
+	}
 	raw, err := marshalSettingJSONB(key, value)
 	if err != nil {
 		return false, err
 	}
-	if ok, handled, err := d.overlayCompareSetting(ctx, key, revision, raw); handled {
-		return ok, err
+	if !HealthSettingProtected(key) {
+		if ok, handled, err := d.overlayCompareSetting(ctx, key, revision, raw); handled {
+			return ok, err
+		}
 	}
 	l := d.writerLease.Load()
 	checkLease := l != nil && d.sets != HubSet && !isHubKey(key)
@@ -509,6 +574,9 @@ func (d *DB) CompareSetting(ctx context.Context, key string, revision int64, val
 	}
 	var ok bool
 	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.guardSharedHealthSettings(ctx, tx, key); err != nil {
+			return err
+		}
 		if checkLease {
 			if err := d.checkWriterLeaseTx(ctx, tx, l); err != nil {
 				return err
@@ -633,13 +701,18 @@ func (d *DB) CompareSettingRevision(ctx context.Context, key string, expectedRev
 	if err != nil {
 		return 0, false, err
 	}
-	if rev, ok, handled, err := d.overlayCompareSettingRevision(ctx, key, expectedRev, raw); handled {
-		return rev, ok, err
+	if !HealthSettingProtected(key) {
+		if rev, ok, handled, err := d.overlayCompareSettingRevision(ctx, key, expectedRev, raw); handled {
+			return rev, ok, err
+		}
 	}
-	if l := d.writerLease.Load(); l != nil || settingmap.Split(d.settingsTable(), key) {
+	if l := d.writerLease.Load(); l != nil || settingmap.Split(d.settingsTable(), key) || d.healthAuthority.required.Load() {
 		var rev int64
 		var ok bool
 		err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+			if err := d.guardSharedHealthSettings(ctx, tx, key); err != nil {
+				return err
+			}
 			if err := d.checkWriterLeaseTx(ctx, tx, l); err != nil {
 				return err
 			}
@@ -706,7 +779,10 @@ func (d *DB) settingsRevisionTransaction(ctx context.Context, expected map[strin
 			raws[i] = raw
 		}
 	}
-	if before == nil && after == nil {
+	if before == nil && after == nil && !slices.ContainsFunc(keys, func(key string) bool {
+		_, writes := values[key]
+		return writes && HealthSettingProtected(key)
+	}) {
 		if overlayRevs, ok, handled, oerr := d.overlayCompareSettingsRevisions(ctx, expected, keys, raws); handled {
 			return overlayRevs, ok, oerr
 		}
@@ -727,6 +803,12 @@ func (d *DB) settingsRevisionTransaction(ctx context.Context, expected map[strin
 			if _, err := tx.Exec(ctx, `LOCK TABLE `+table+` IN EXCLUSIVE MODE`); err != nil {
 				return err
 			}
+		}
+		if err := d.guardSharedHealthSettings(ctx, tx, slices.DeleteFunc(slices.Clone(keys), func(key string) bool {
+			_, writes := values[key]
+			return !writes
+		})...); err != nil {
+			return err
 		}
 		if err := d.checkWriterLeaseTx(ctx, tx, lease); err != nil {
 			return err
@@ -836,7 +918,10 @@ func compareSetting(ctx context.Context, q pgx.Tx, table, key string, revision i
 // PutSettingIfUnset migrates a legacy client preference without overwriting a
 // concurrent explicit choice. The unique key arbitrates across manager processes.
 func (d *DB) PutSettingIfUnset(ctx context.Context, key string, value any) error {
-	if d.sets != HubSet && !isHubKey(key) && d.probationOverlay.isWritable(key) {
+	if d.sets == HubSet {
+		defer d.hubSettings.invalidate(key)
+	}
+	if d.sets != HubSet && !isHubKey(key) && d.probationOverlay.isWritable(key) && !HealthSettingProtected(key) {
 		raw, err := marshalSettingJSONB(key, value)
 		if err != nil {
 			return err
@@ -853,11 +938,14 @@ func (d *DB) PutSettingIfUnset(ctx context.Context, key string, value any) error
 	if err != nil {
 		return err
 	}
-	if l := d.writerLease.Load(); l != nil && d.sets != HubSet && !isHubKey(key) {
+	if l := d.writerLease.Load(); (l != nil || d.healthAuthority.required.Load()) && d.sets != HubSet && !isHubKey(key) {
 		if key == ManagerWriterLeaseKey {
 			return ErrWriterLeaseLost
 		}
 		return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+			if err := d.guardSharedHealthSettings(ctx, tx, key); err != nil {
+				return err
+			}
 			if err := d.checkWriterLeaseTx(ctx, tx, l); err != nil {
 				return err
 			}
@@ -899,4 +987,75 @@ func (d *DB) Settings(ctx context.Context, keys []string) (map[string]json.RawMe
 		d.probationOverlay.applyToMap(out, keys, "")
 	}
 	return out, nil
+}
+
+// PutTodoStage changes a single member of the authoritative map. Never
+// reconstruct other members from a manager's partial inventory. Claims and
+// the dispatch fence participate in the same transaction as the stage.
+func (d *DB) PutTodoStage(ctx context.Context, id string, value any, extra map[string]any) error {
+	edit := func(raw json.RawMessage) (json.RawMessage, error) {
+		var stages map[string]json.RawMessage
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &stages); err != nil {
+				return nil, err
+			}
+		}
+		if stages == nil {
+			stages = map[string]json.RawMessage{}
+		}
+		if value == nil {
+			delete(stages, id)
+		} else {
+			encoded, err := json.Marshal(value)
+			if err != nil {
+				return nil, err
+			}
+			stages[id] = encoded
+		}
+		return json.Marshal(stages)
+	}
+	w, fenced := ctx.Value(dispatchWriter{}).(dispatchWriter)
+	if !fenced && len(extra) == 0 {
+		_, err := d.UpdateSetting(ctx, TodoStagesKey, edit)
+		return err
+	}
+	return d.Transaction(ctx, func(tx pgx.Tx) error {
+		if fenced {
+			if err := checkDispatchWriter(ctx, tx, w.todo, w.machine, w.session); err != nil {
+				return err
+			}
+		}
+		if _, err := d.updateSettingTx(ctx, tx, TodoStagesKey, edit); err != nil {
+			return err
+		}
+		if len(extra) == 0 {
+			return nil
+		}
+		return d.PutSettingsTx(ctx, tx, extra)
+	})
+}
+
+// TodoStagesByID projects selected members of both legacy and split maps.
+func (d *DB) TodoStagesByID(ctx context.Context, ids []string, out any) error {
+	if len(ids) == 0 {
+		// Match pgx's JSON scan, which resets a reused destination first.
+		if err := json.Unmarshal([]byte("null"), out); err != nil {
+			return err
+		}
+		return json.Unmarshal([]byte("{}"), out)
+	}
+	return d.pool.QueryRow(ctx, settingmap.SelectedEntries, TodoStagesKey, ids).Scan(out)
+}
+
+// A read can refill the cache before a caller-owned transaction commits.
+func (d *DB) invalidateSettingsOnCommit(tx pgx.Tx, keys ...string) {
+	if d.sets != HubSet || len(keys) == 0 {
+		return
+	}
+	if t, ok := tx.(*guardedTx); ok {
+		t.settings = &d.hubSettings
+		t.settingKeys = append(t.settingKeys, keys...)
+	} else {
+		d.hubSettings.invalidate(keys...)
+	}
 }

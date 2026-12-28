@@ -1,6 +1,37 @@
 import Foundation
 import Observation
 
+/// One row of the add-provider picker: a single preset, or the presets sharing a group, offered as a second step.
+struct LauncherPresetGroup: Identifiable, Hashable {
+    var id: String
+    var title: String
+    var detail: String?
+    var presets: [LauncherPreset]
+    var isGroup: Bool { presets.count > 1 }
+    var single: LauncherPreset? { isGroup ? nil : presets.first }
+
+    /// One row per provider group at its first preset's place; ungrouped presets and groups of one stay one row each.
+    static func rows(_ presets: [LauncherPreset]) -> [LauncherPresetGroup] {
+        var out: [LauncherPresetGroup] = []
+        var at: [String: Int] = [:]
+        for p in presets {
+            let g = p.group?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if g.isEmpty {
+                out.append(LauncherPresetGroup(id: "preset:\(p.id)", title: p.title, detail: p.description, presets: [p]))
+            } else if let i = at[g] {
+                out[i].presets.append(p)
+            } else {
+                at[g] = out.count
+                out.append(LauncherPresetGroup(id: "group:\(g)", title: p.groupTitle, detail: p.groupDetail, presets: [p]))
+            }
+        }
+        return out.map { g in
+            guard let p = g.single else { return g }
+            return LauncherPresetGroup(id: "preset:\(p.id)", title: p.title, detail: p.description, presets: [p])
+        }
+    }
+}
+
 /// Settings › Model Providers › Add › From Extension (docs/extensions/extensions.md「Model providers」): the providers the hub's plugins offer; pick one,
 /// give the launcher a name and a key (and maybe another of the provider's models), and the hub fills in the rest
 /// (POST /api/v1/launchers with `preset`).
@@ -31,6 +62,8 @@ import Observation
     init(deps: Deps = .live) { self.deps = deps }
 
     var selected: LauncherPreset? { presets.first { $0.id == selectedID } }
+    /// The picker's rows: one per provider group at its first preset's place; ungrouped presets and groups of one stay one row each.
+    var groups: [LauncherPresetGroup] { LauncherPresetGroup.rows(presets) }
     private var trimmedName: String { name.trimmingCharacters(in: .whitespaces) }
 
     /// What is wrong with the name as typed, the way the hub would put it; nil while empty or fine.

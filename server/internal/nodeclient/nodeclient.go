@@ -120,6 +120,8 @@ type Request struct {
 	// keeps it while it waits out a hub switch (mcpserver callNode), and the node hands it on to the hub. Older
 	// clients omit it; the node then makes one.
 	OpID string `json:"op_id,omitempty"`
+	// CodeWriteHash requests the Code Mode approval receipt and identifies the script for audit.
+	CodeWriteHash string `json:"code_write_hash,omitempty"`
 	// Via is optional attribution for the Manager's mcp.call counters. It is independent of call authorization.
 	Via proto.MCPCallVia `json:"via,omitempty"`
 	// Attempt is the hook process's own id, the same on each reconnect; Resume marks those reconnects.
@@ -128,6 +130,9 @@ type Request struct {
 	// WriteBoundary: a PreToolUse hook of a conversation started with the main conversation's write boundary
 	// (PERSONA_MAIN_WRITE_BOUNDARY): a node that cannot check one of its writes refuses it. Older nodes ignore it.
 	WriteBoundary bool `json:"write_boundary,omitempty"`
+	// CategoriesFile: a SessionStart hook that made the Assistant's Bash commands read PERSONA_CATEGORIES from this file
+	// when each starts (CategoriesFileEnv). Older hooks omit it, and the node then restarts the process for a change.
+	CategoriesFile string `json:"categories_file,omitempty"`
 	// DispatchReadonly: a PreToolUse hook of a Claude session started with read-only dispatch enforcement
 	// (PERSONA_DISPATCH_READONLY=1 or --dispatch-readonly): routes PowerShell to the node and fails closed if away.
 	DispatchReadonly bool `json:"dispatch_readonly,omitempty"`
@@ -210,6 +215,32 @@ func DialInterruptible(ctx context.Context, req any) ([]byte, error) {
 // DialAt is Dial for the node socket at path.
 func DialAt(ctx context.Context, path string, req any) ([]byte, error) {
 	return dial(ctx, path, req, false)
+}
+
+// nodeListeningWait bounds a probe of another data directory's node socket.
+const nodeListeningWait = 300 * time.Millisecond
+
+// NodeListeningIn reports whether a node accepts a connection on dataDir's socket. A directory,
+// process or stale socket entry does not count. No request is sent; the node sees an immediate
+// EOF. Windows also probes the former top-level socket for N/N-1 rolling upgrades.
+func NodeListeningIn(dataDir string) bool {
+	if dataDir == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), nodeListeningWait)
+	defer cancel()
+	for _, path := range socketPathsFor(dataDir) {
+		var d net.Dialer
+		c, err := d.DialContext(ctx, "unix", path)
+		if err == nil {
+			_ = c.Close()
+			return true
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return false
 }
 
 func dialWithFallback(ctx context.Context, primary, legacy string, req any, hangUpOnCancel bool) ([]byte, error) {
@@ -370,5 +401,13 @@ func (req Request) MCPCallParams(mcpSID string, assistant, guest bool, opID stri
 	if req.Via.Valid() {
 		params["via"] = req.Via
 	}
+	if req.CodeWriteHash != "" {
+		params["code_write_hash"] = req.CodeWriteHash
+	}
 	return params
+}
+
+// CodeWriteSessionAllowed describes the node-side caller evidence for a Code Mode write.
+func (req Request) CodeWriteSessionAllowed(session string, assistant, guest bool) bool {
+	return assistant && !guest && session != "" && req.ToolSet == "" && req.MCPScope == "" && req.ReadonlyReportToken == ""
 }

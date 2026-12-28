@@ -13,7 +13,8 @@ import { followRoute, focusAddress, focusGuard, decideFocus, parseFocus, type He
 import { navigate } from "../../../lib/router";
 import { getSession, getState, isOpen, onHubEvent, send } from "../../../lib/store";
 import { currentPlatform, passesToApp } from "../../../lib/shortcuts";
-import { herdrOwnsKey, isCtrlV, linkOpens, rightClickRoute, type RightClick } from "../../../lib/terminal-conflicts";
+import { herdrOwnsKey, type RightClick } from "../../../lib/terminal-conflicts";
+import { isCtrlV, linkOpens, rightClickRoute } from "../../../lib/terminal-clicks";
 import {
   NO_MODIFIERS,
   encodeKey,
@@ -52,6 +53,7 @@ import { toast } from "../../../ui/atoms";
 import { cjkFontStack, terminalFontReady } from "./cjk";
 import { browserClipboard, clipboardFiles } from "./clipboard";
 import { findDecorations, observePageColors, pageDark, terminalColors } from "./colors";
+import { FullFrameWriter } from "./full-writer";
 import { FileTransfer } from "./transfer";
 import { TerminalWebgl, type TerminalRendererState } from "./webgl-manager";
 
@@ -111,6 +113,8 @@ export class FullFeed {
   /** The id of the view open on the hub ("" when none): messages about other ids are an earlier view's. */
   private id = "";
   private ack: AckTracker | null = null;
+  /** Coalesces herdr_data blocks into bounded xterm writes; reset with every view open/close generation. */
+  private writer: FullFrameWriter | null = null;
   /** Let go on purpose (the surface is leaving or hidden): nothing is opened until `reconnect`. A new feed starts so: its first `claim` opens it. */
   private released = true;
   private resumeAt = 0;
@@ -263,6 +267,10 @@ export class FullFeed {
     const currentHost = this.hostEl ?? host; // a page that claimed the feed meanwhile has moved the place
     term.open(currentHost);
     this.term = term;
+    this.writer = new FullFrameWriter({
+      write: (bytes, parsed) => term.write(bytes, parsed),
+      onParsed: (bytes) => this.ack?.noteParsed(bytes),
+    });
     this.fit = fit;
     this.search = search;
 
@@ -468,6 +476,8 @@ export class FullFeed {
     if (this.disposed) return;
     this.disposed = true;
     this.close();
+    this.writer?.dispose();
+    this.writer = null;
     clearTimeout(this.resizeTimer);
     clearTimeout(this.openTimer);
     clearTimeout(this.yieldTimer);
@@ -508,6 +518,7 @@ export class FullFeed {
   private close() {
     if (this.id) send({ type: "herdr_close", id: this.id });
     this.id = "";
+    this.writer?.reset();
     this.ack?.dispose();
     this.ack = null;
   }
@@ -571,6 +582,7 @@ export class FullFeed {
     // the connection dropped and came back: the hub let go of the view with it; open another on a clean screen
     if (this.id || this.view.status === "live") {
       this.id = "";
+      this.writer?.reset();
       this.ack?.dispose();
       this.ack = null;
       this.term?.reset();
@@ -586,6 +598,7 @@ export class FullFeed {
   private checkLink = () => {
     if (this.disposed || !this.id || this.linkUp()) return;
     this.id = "";
+    this.writer?.reset();
     this.ack?.dispose();
     this.ack = null;
     this.linkLost = true;
@@ -612,8 +625,8 @@ export class FullFeed {
     const bytes = fullBytes(msg.data);
     if (!bytes) return;
     if (this.view.status === "connecting") this.goLive(this.grid?.cols ?? 0, this.grid?.rows ?? 0); // data can come ahead of the state message
-    const ack = this.ack;
-    this.term.write(bytes, () => ack?.noteParsed(bytes.length));
+    // Coalesced and watermark-bounded by FullFrameWriter; the parse callback drives the same AckTracker as before.
+    this.writer?.push(bytes);
   };
 
   private onEnd = (msg: Record<string, unknown>) => {
@@ -622,6 +635,8 @@ export class FullFeed {
     const status = endStatus(end);
     const note = endText(end);
     this.id = "";
+    // Flush queued tail output before the end line: finish retires the ack generation, so no late callback acks it.
+    this.writer?.finish();
     this.ack?.dispose();
     this.ack = null;
     this.term?.write(dimLine(note));
@@ -740,7 +755,7 @@ export class FullFeed {
     void this.transfer.uploadFiles(files);
   };
 
-  /** Ctrl+V off the Mac (lib/terminal-conflicts.ts): files on the clipboard are uploaded, otherwise the ^V xterm would have sent. */
+  /** Ctrl+V off the Mac (lib/terminal-clicks.ts): files on the clipboard are uploaded, otherwise the ^V xterm would have sent. */
   private async ctrlV() {
     const files = await clipboardFiles();
     if (files.length) return void this.transfer.uploadFiles(files);
@@ -772,7 +787,7 @@ export class FullFeed {
     return (this.term?.modes.mouseTrackingMode ?? "none") !== "none";
   }
 
-  /** Who a right click is for (lib/terminal-conflicts.ts): herdr's own menus while it has the mouse, Persona's with Shift. */
+  /** Who a right click is for (lib/terminal-clicks.ts): herdr's own menus while it has the mouse, Persona's with Shift. */
   rightClick(e: { shiftKey: boolean }, pointerType?: string): RightClick {
     return rightClickRoute(e, this.mouseTracked, pointerType);
   }
@@ -810,7 +825,7 @@ export class FullFeed {
   };
 
   private openWebLink(e: MouseEvent, uri: string) {
-    if (!linkOpens(e, this.mouseTracked, this.pointer)) return; // the click is herdr's (lib/terminal-conflicts.ts)
+    if (!linkOpens(e, this.mouseTracked, this.pointer)) return; // the click is herdr's (lib/terminal-clicks.ts)
     const url = webLink(uri);
     if (url) openLink(url, undefined, getSession(this.mid, this.target)?.manager);
   }

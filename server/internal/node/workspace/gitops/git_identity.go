@@ -2,9 +2,12 @@ package gitops
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"path/filepath"
 	"strings"
 
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -40,21 +43,16 @@ func (n *Service) GitIdentity(ctx context.Context, cwd string) (proto.Repository
 		common = filepath.Join(result.Root, common)
 	}
 	result.CommonDir, result.IsRepo = realPath(common), true
+	// Announce support independently of a successful read so a failure cannot look like an older node.
+	result.CommonDirFingerprintSupported = true
+	if id, err := localws.FileID(result.CommonDir); err == nil {
+		result.CommonDirFingerprint = fmt.Sprintf("%x", sha256.Sum256([]byte(id)))
+	}
 	if head, err := git(ctx, result.Root, "rev-parse", "--verify", "HEAD^{commit}"); err == nil {
 		result.HeadOID = strings.TrimSpace(head)
 	}
 	if origin, err := git(ctx, result.Root, "config", "--get", "remote.origin.url"); err == nil {
-		result.Origin = CanonicalGitOrigin(strings.TrimSpace(origin), result.Root)
+		result.Origin = workspace.CanonicalGitOrigin(strings.TrimSpace(origin), result.Root)
 	}
 	return result, nil
-}
-
-// CanonicalGitOrigin and GitNetworkOrigin converged into node/workspace in W8-1a (#33387);
-// these shims preserve the root call surface (gitIdentity and delivery verification).
-func CanonicalGitOrigin(remote, root string) string {
-	return workspace.CanonicalGitOrigin(remote, root)
-}
-
-func GitNetworkOrigin(host, repository, user string) string {
-	return workspace.GitNetworkOrigin(host, repository, user)
 }

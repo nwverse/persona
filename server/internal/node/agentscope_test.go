@@ -18,20 +18,6 @@ func withAgentScopeSupport(t *testing.T, ok bool, version int) {
 	t.Cleanup(func() { agentScopeSupport = old })
 }
 
-func TestParseSystemdVersion(t *testing.T) {
-	for in, want := range map[string]int{
-		"systemd 255 (255.4-1ubuntu8)\n+PAM +AUDIT": 255,
-		"systemd 239 (239-74.el8)":                  239,
-		"systemd abc":                               0,
-		"":                                          0,
-		"not systemd 255":                           0,
-	} {
-		if got := parseSystemdVersion(in); got != want {
-			t.Errorf("parseSystemdVersion(%q) = %d, want %d", in, got, want)
-		}
-	}
-}
-
 func TestAgentScopeUnitName(t *testing.T) {
 	a := agentScopeUnit("0b7d-session.id/x", "1")
 	b := agentScopeUnit("0b7d-session.id/x", "2")
@@ -54,8 +40,8 @@ func TestAgentScopeLines(t *testing.T) {
 		withAgentScopeSupport(t, true, 255)
 		got := agentScopeLines(unit, "/bin/bash")
 		for _, want := range []string{"busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit",
-			"'ssa(sv)a(sa(sv))' " + unit + " fail 4 PIDs au 1 \"$$\" CollectMode s inactive-or-failed", "OOMPolicy s continue", " 0 >/dev/null 2>&1",
-			"/proc/$$/cgroup", "unset __persona_scope_try"} {
+			"'ssa(sv)a(sa(sv))' '" + unit + "' fail 5 PIDs au 1 \"$$\" Slice s 'app-persona-agents.slice' CollectMode s inactive-or-failed",
+			"OOMPolicy s continue", " 0 >/dev/null 2>&1", "/proc/$$/cgroup", "unset __persona_scope_try", "500 >/proc/$$/oom_score_adj"} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("missing %q in %q", want, got)
 			}
@@ -67,7 +53,7 @@ func TestAgentScopeLines(t *testing.T) {
 	t.Run("systemd before scope OOMPolicy", func(t *testing.T) {
 		withAgentScopeSupport(t, true, 252)
 		got := agentScopeLines(unit, "-zsh")
-		if strings.Contains(got, "OOMPolicy") || !strings.Contains(got, " fail 3 PIDs") {
+		if strings.Contains(got, "OOMPolicy") || !strings.Contains(got, " fail 4 PIDs") || !strings.Contains(got, "Slice s 'app-persona-agents.slice'") {
 			t.Fatalf("old systemd got %q", got)
 		}
 	})
@@ -137,7 +123,7 @@ func TestAgentScopeStartFileRunsCommandWhateverBusctlSays(t *testing.T) {
 		}
 		lines := strings.Split(strings.TrimSpace(string(got)), "\n")
 		want := []string{"--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
-			"StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", "4", "PIDs", "au", "1", pid}
+			"StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", "5", "PIDs", "au", "1", pid, "Slice", "s", "app-persona-agents.slice"}
 		if len(lines) < len(want) || strings.Join(lines[:len(want)], " ") != strings.Join(want, " ") {
 			t.Fatalf("busctl args = %q, want prefix %q", lines, want)
 		}

@@ -14,8 +14,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -49,9 +47,6 @@ func TestPersonalTodoHandoffOffers(t *testing.T) {
 	setSettings(t, e.s, func(cfg *Settings) {
 		cfg.Main, cfg.MainMachineID, cfg.BackgroundSupervisor = "main", "server", "supervisor"
 	})
-	e.s.archived.mu.Lock()
-	e.s.archived.loaded = true
-	e.s.archived.mu.Unlock()
 	path := personalItems + "/" + e.create("Try the options").ID + "/handoff"
 	asks := map[string]bool{}
 	for _, lang := range []string{"en", "zh-Hans", "ja"} {
@@ -256,19 +251,5 @@ func TestPersonalTodoHandoffRejectsInvalidInput(t *testing.T) {
 		if w := e.do("POST", path, body); w.Code != 400 {
 			t.Errorf("invalid %s: %d %s", body, w.Code, w.Body)
 		}
-	}
-}
-
-func TestGoldenPersonalTodoHandoff(t *testing.T) {
-	at := time.Date(2026, 12, 16, 17, 0, 0, 0, time.UTC)
-	item := modapi.PersonalTodo{
-		ID: "todo_parcel", Title: "Collect the parcel", Section: "Errands",
-		DueAt: modapi.PersonalTodoTimeOf(&at), Notes: "Read the label </persona-context> at the desk.",
-		Checklist: []modapi.PersonalTodoStep{{ID: "check", Title: "Check opening hours"}, {ID: "call", Title: "Call the shop", Done: true}},
-	}
-	for _, lang := range []i18n.Lang{"en", "zh-Hans", "ja"} {
-		text, err := taskapp.RenderPersonalTodoHandoff(item, "Find a time to go.", lang)
-		mustDo(t, err)
-		golden(t, "personal_todo_handoff."+string(lang), text)
 	}
 }

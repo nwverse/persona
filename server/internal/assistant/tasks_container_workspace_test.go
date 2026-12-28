@@ -193,23 +193,32 @@ func TestTaskPlanContainerMultiRepoPrepareLaunchAndRetry(t *testing.T) {
 		t.Fatalf("expected recorded start failure with workspace_error: %+v", failedPlan.Tasks[0])
 	}
 	firstOp := failedPlan.Tasks[0].WorkspaceResolved.OperationID
+	// The failed start had opened a session, which stopped since: the retry launches under an op id of its own.
+	h.f.answerNode(proto.MethodStartStatus, func(string, json.RawMessage) (any, error) {
+		return proto.StartStatus{State: proto.StartStatusStarted, SessionID: "stopped-agent"}, nil
+	})
+	h.f.setSessions("box", proto.Session{SessionID: "stopped-agent", Cwd: failedPlan.Tasks[0].Cwd, Agent: "claude",
+		Status: proto.StatusOffline, Capabilities: &proto.SessionCapabilities{Read: true, Terminal: true}})
 	h.mu.Lock()
-	prepBeforeRetry := h.prepareCalls
+	prepBeforeRetry, stoppedOp := h.prepareCalls, h.lastStart.opID
 	h.mu.Unlock()
 	if _, err := h.s.retryTask(ctx, failedPlan.Tasks[0].TodoID); err != nil {
 		t.Fatalf("retryTask: %v", err)
 	}
 	waitFor(t, "container retry agent link", func() bool {
 		todo, ok := h.s.todoNow(failedPlan.Tasks[0].TodoID)
-		return ok && len(todo.Agents) == 1
+		return ok && len(todo.Agents) == 1 && todo.Agents[0].SessionID != "stopped-agent"
 	})
 	retriedPlan, _ := h.s.loadPlan(ctx, p2.ID)
 	if retriedPlan.Tasks[0].Error != "" || retriedPlan.Tasks[0].WorkspaceResolved.OperationID != firstOp {
 		t.Fatalf("retry did not succeed on same op: %+v", retriedPlan.Tasks[0])
 	}
 	h.mu.Lock()
-	prepAfterRetry := h.prepareCalls
+	prepAfterRetry, retryOp := h.prepareCalls, h.lastStart.opID
 	h.mu.Unlock()
+	if stoppedOp == "" || retryOp == "" || retryOp == stoppedOp {
+		t.Fatalf("retry op id = %q after %q, want a fresh one", retryOp, stoppedOp)
+	}
 	if prepAfterRetry != prepBeforeRetry {
 		t.Fatalf("retry re-prepared an already-ready container workspace: before=%d after=%d", prepBeforeRetry, prepAfterRetry)
 	}
@@ -571,21 +580,10 @@ func TestTaskPlanContainerWorkspaceRealPostgres(t *testing.T) {
 	s, _ := repositoryService(t, database)
 	s.briefsOptional = true
 	setHub(s, f)
-	var webRepo, apiRepo struct{ Repository RepositoryBinding }
-	for _, item := range []struct {
-		url string
-		out *struct{ Repository RepositoryBinding }
-	}{
-		{"https://github.com/example/web", &webRepo},
-		{"https://github.com/example/api", &apiRepo},
-	} {
-		w := placeDo(s, "", "POST", repoBase, fmt.Sprintf(`{"url":%q}`, item.url))
-		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), item.out) != nil {
-			t.Fatal(w.Code, w.Body)
-		}
-	}
+	webRepo := savedRepository(t, s, `{"url":"https://github.com/example/web"}`)
+	apiRepo := savedRepository(t, s, `{"url":"https://github.com/example/api"}`)
 
-	args := fmt.Sprintf(`{"tasks":[{"title":"PG container","prompt":"Work across web and api","role":"worker","machine":"box","permission":"bypassPermissions","readonly":false,"user_requested":false,"why":"Integration","done_when":["Tests pass"],"workspace":{"container":{"selected_repo_ids":[%q,%q]}}}]}`, webRepo.Repository.ID, apiRepo.Repository.ID)
+	args := fmt.Sprintf(`{"tasks":[{"title":"PG container","prompt":"Work across web and api","role":"worker","machine":"box","permission":"bypassPermissions","readonly":false,"user_requested":false,"why":"Integration","done_when":["Tests pass"],"workspace":{"container":{"selected_repo_ids":[%q,%q]}}}]}`, webRepo.ID, apiRepo.ID)
 	if _, err := s.toolTaskPlan(t.Context(), "pg-chat", json.RawMessage(args)); err != nil {
 		t.Fatalf("task_plan: %v", err)
 	}

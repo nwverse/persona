@@ -179,7 +179,7 @@ func (c *Component) LastGoodRoutes() {
 		switch {
 		case errors.As(err, &pe):
 			apierr.Write(w, pe.Status, pe.Err)
-		case StoredPickRefused(err):
+		case PassThroughPickError(err):
 			apierr.Call(w, err)
 		case err != nil:
 			apierr.Write(w, http.StatusInternalServerError, err)

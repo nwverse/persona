@@ -2,29 +2,32 @@ package assistant
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxrun"
+	"github.com/nwverse/persona/server/internal/assistant/inboxsend"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-var errNoInboxItem = i18n.ErrEnglish("inbox-errors.no_item")
 
 // errInboxItemDone is "Send" on a message card whose inbox item was filed since (sendFromCard): nothing is sent.
 var errInboxItemDone = i18n.ErrEnglish("inbox-errors.item_done")
@@ -49,7 +52,6 @@ func (s *Service) inboxRoutes() {
 	s.inboxHandoffRoutes()
 	s.inboxHistoryRoutes()
 	s.inboxTaskLinkRoutes()
-	s.inboxtranslate().Routes()
 	s.inboxScopeRoutes()
 	s.inboxSourceRoutes()
 	inboxrun.NewHTTP(s.Store(), inboxrun.NewCardStore(s.CreateAutomationCard, s.AutomationCardOutcome)).Register(s)
@@ -93,18 +95,18 @@ func (s *Service) inboxRoutes() {
 			return
 		}
 		b := &s.inbox
-		b.mu.Lock()
-		c, ok := b.snapshotShownLocked(r.PathValue("id"))
+		b.Hold()
+		c, ok := b.SnapshotShownLocked(r.PathValue("id"))
 		if ok && extVis && !inboxVisibilityAllowedLocked(b, &c, visCfg, providerAllowed) {
-			b.mu.Unlock()
-			apierr.Write(w, http.StatusNotFound, errNoInboxItem)
+			b.Release()
+			apierr.Write(w, http.StatusNotFound, ledger.ErrNoItem)
 			return
 		}
 		if ok && c.Source == "larkx" {
-			cutoff := time.Now().Add(-inboxKeepDone)
-			b.larkDuplicates(cutoff, b.listedDoneCut(cutoff, true), true).link(&c)
+			cutoff := time.Now().Add(-ledger.KeepDone)
+			linkLarkDuplicate(b.larkDuplicates(cutoff, b.ListedDoneCut(cutoff, true), true), &c)
 		}
-		b.mu.Unlock()
+		b.Release()
 		if !ok { // a done item of the history memory no longer holds (inbox_history.go)
 			var err error
 			if c, ok, err = s.storedInboxItem(r.Context(), r.PathValue("id")); err != nil {
@@ -113,13 +115,13 @@ func (s *Service) inboxRoutes() {
 				return
 			}
 			if ok && extVis {
-				b.mu.Lock()
+				b.Hold()
 				ok = inboxVisibilityAllowedLocked(b, &c, visCfg, providerAllowed)
-				b.mu.Unlock()
+				b.Release()
 			}
 		}
 		if !ok {
-			apierr.Write(w, http.StatusNotFound, errNoInboxItem)
+			apierr.Write(w, http.StatusNotFound, ledger.ErrNoItem)
 			return
 		}
 		// Its knowledge base chat (inbox_kb_chat.go) and how it can be handed off (inbox_offers.go), for the user's own
@@ -153,7 +155,7 @@ func (s *Service) inboxRoutes() {
 		}
 		it, err := s.setInboxDone(r.Context(), r.PathValue("id"), done, dismiss)
 		if err != nil {
-			inboxcontext.WriteSetInboxDoneError(w, err, errors.Is(err, errNoInboxItem))
+			inboxcontext.WriteSetInboxDoneError(w, err, errors.Is(err, ledger.ErrNoItem))
 			return
 		}
 		apierr.WriteJSON(w, it)
@@ -169,7 +171,7 @@ func (s *Service) inboxRoutes() {
 			inboxcontext.WriteDraftSuccess(w, text, ver)
 			return
 		}
-		inboxcontext.WriteDraftQuickError(w, err, errors.Is(err, errNoInboxItem), errors.Is(err, errReplyPolicyDenied),
+		inboxcontext.WriteDraftQuickError(w, err, errors.Is(err, ledger.ErrNoItem), errors.Is(err, errReplyPolicyDenied),
 			errors.Is(err, errSuggestionStale) || errors.Is(err, errInboxItemDone), modelUnconfigured(err),
 			errors.Is(err, errDraftWithheld) || errors.Is(err, errDraftUngrounded), errors.Is(err, errReplyPolicyBlocked), i18n.Err("assistant-inbox.draft_no_model"))
 	})
@@ -247,10 +249,10 @@ func (s *Service) inboxRoutes() {
 		switch {
 		case errors.Is(err, errReplyTargetChanged):
 			s.writeInboxSendError(w, r, "reply", r.PathValue("id"), err, it)
-		case err != nil && !errors.Is(err, errNoInboxItem) && !errors.Is(err, errAnswerOnly) && s.writeInboxSendError(w, r, "reply", r.PathValue("id"), err):
+		case err != nil && !errors.Is(err, ledger.ErrNoItem) && !errors.Is(err, errAnswerOnly) && s.writeInboxSendError(w, r, "reply", r.PathValue("id"), err):
 			// in doubt (delivered unknown), or why nothing was sent (#9125)
 		case err != nil:
-			inboxcontext.WriteReplyFallbackError(w, err, errors.Is(err, errNoInboxItem), errors.Is(err, errAnswerOnly))
+			inboxcontext.WriteReplyFallbackError(w, err, errors.Is(err, ledger.ErrNoItem), errors.Is(err, errAnswerOnly))
 		default:
 			apierr.WriteJSON(w, it)
 		}
@@ -266,7 +268,7 @@ func (s *Service) inboxRoutes() {
 		}
 		it, err := s.setDocStatus(r.Context(), r.PathValue("id"), in)
 		if err != nil {
-			inboxcontext.WriteDocStatusError(w, err, errors.Is(err, errNoInboxItem), errors.Is(err, errNoDocRow))
+			inboxcontext.WriteDocStatusError(w, err, errors.Is(err, ledger.ErrNoItem), errors.Is(err, errNoDocRow))
 			return
 		}
 		apierr.WriteJSON(w, it)
@@ -301,18 +303,16 @@ func writeInboxFiltered(
 	if !ok {
 		return
 	}
+	r, collected := inboxview.StartList(r)
 	items, asOf := s.inboxListWhere(all, func(it *InboxItem) bool {
-		if (omitFolded && !it.keepWithoutFoldedNoise()) || (filtered && !filter.Matches(it.Source, it.SourceLabel)) {
+		if (omitFolded && !it.KeepWithoutFoldedNoise()) || (filtered && !filter.Matches(it.Source, it.SourceLabel)) {
 			return false
 		}
 		return !aiVisible || inboxVisibilityAllowedLocked(&s.inbox, it, visCfg, providerAllowed)
 	})
+	collected(len(items))
 	if lean {
-		for i := range items {
-			if l := leanListed(&items[i]); l != nil {
-				items[i] = *l
-			}
-		}
+		inboxview.ReplaceItems(items, leanListed)
 	}
 	if s.projectInboxItems(w, r, items) {
 		apierr.WriteJSON(w, inboxListResponse{AsOf: asOf, Items: items, Triage: s.inboxTriage(), AIVisible: aiVisible})
@@ -331,11 +331,7 @@ func inboxViewItem(it *InboxItem) inboxview.Item {
 	if it.Agent != nil {
 		agent = it.Agent.TodoID
 	}
-	return inboxview.NewItem(it.ExternalPath, forward, agent).WithEntityContext(it.entityContext())
-}
-
-func (it *InboxItem) entityContext() inboxview.EntityContext {
-	return inboxview.NewEntityContext(it.Title, it.Where, it.Sender, it.AccountName, it.Preview)
+	return inboxview.NewItem(it.ExternalPath, forward, agent).WithEntityContext(it.EntityContext())
 }
 
 func (s *Service) readInboxProjection(w http.ResponseWriter, r *http.Request, ids []string, hints inboxview.Hints) (map[string]assistantwire.InboxItemProjection, bool) {
@@ -376,22 +372,9 @@ func (s *Service) projectInboxItems(w http.ResponseWriter, r *http.Request, item
 	return true
 }
 
-type inboxMailTarget struct {
-	UID     uint32 `json:"uid"`
-	Version string `json:"version"`
-}
-
 var errMailReplyTargetChanged = i18n.ErrEnglish("inbox-errors.mail_target_changed")
 
-func mailTarget(it InboxItem) *inboxMailTarget {
-	if it.Mail == nil || len(it.Mail.UIDs) == 0 {
-		return nil
-	}
-	// Bind the version to the account, mailbox, message and recipient, not read/triage state.
-	raw, _ := json.Marshal(it.Mail)
-	sum := sha256.Sum256(raw)
-	return &inboxMailTarget{UID: it.Mail.UIDs[len(it.Mail.UIDs)-1], Version: hex.EncodeToString(sum[:])}
-}
+func mailTarget(it InboxItem) *inboxMailTarget { return record.MailTargetOf(it.Mail) }
 
 // replyInboxChecked is the direct /reply route with the mail the app saw (expected_uid / expected_version), if it gave
 // one. Except for an old-App card send, a reply with a processing conversation waits for the other side.
@@ -424,17 +407,17 @@ func (s *Service) replyInboxCheckedDoModeRole(ctx context.Context, id, text, cli
 	}
 	// Collection and checked sends must not change the target between validation and sending.
 	b := &s.inbox
-	b.running.Lock()
-	defer b.running.Unlock()
-	b.mu.Lock()
-	it := b.items[id]
+	b.HoldRounds()
+	defer b.ReleaseRounds()
+	b.Hold()
+	it := b.Held().Items()[id]
 	var target *inboxMailTarget
 	if it != nil {
-		target = mailTarget(*it)
+		target = record.MailTargetOf(it.Mail)
 	}
-	b.mu.Unlock()
+	b.Release()
 	if it == nil {
-		return InboxItem{}, errNoInboxItem
+		return InboxItem{}, ledger.ErrNoItem
 	}
 	if target == nil || uid != nil && *uid != target.UID || version != nil && *version != target.Version {
 		return InboxItem{}, errMailReplyTargetChanged
@@ -461,20 +444,20 @@ func (s *Service) inboxListAt(all bool) ([]InboxItem, time.Time) {
 // (inbox_scope.go).
 func (s *Service) inboxListWhere(all bool, keep func(*InboxItem) bool) ([]InboxItem, time.Time) {
 	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.Hold()
+	defer b.Release()
 	now := time.Now()
-	cutoff := now.Add(-inboxKeepDone)
-	cut := b.listedDoneCut(cutoff, all)
+	cutoff := now.Add(-ledger.KeepDone)
+	cut := b.ListedDoneCut(cutoff, all)
 	duplicates := b.larkDuplicates(cutoff, cut, all)
-	out := make([]InboxItem, 0, len(b.items))
-	for _, it := range b.items {
-		if duplicates.hidden[it.ID] || !inboxShows(it, cutoff, cut, all) || keep != nil && !keep(it) {
+	out := make([]InboxItem, 0, len(b.Held().Items()))
+	for _, it := range b.Held().Items() {
+		if duplicates.Hidden(it.ID) || !inboxShows(it, cutoff, cut, all) || keep != nil && !keep(it) {
 			continue
 		}
-		it.arrived(now)
-		item := it.listed()
-		duplicates.link(&item)
+		it.Arrived(now)
+		item := it.Listed()
+		linkLarkDuplicate(duplicates, &item)
 		out = append(out, item)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -485,47 +468,20 @@ func (s *Service) inboxListWhere(all bool, keep func(*InboxItem) bool) ([]InboxI
 
 func (s *Service) setInboxDone(ctx context.Context, id string, done, dismiss bool) (InboxItem, error) {
 	if !done {
-		s.restoreInbox(ctx, []string{id}) // done past inboxForget: its row comes back to be reopened (inbox_history.go)
+		s.restoreInbox(ctx, []string{id}) // done past ledger.ForgetAfter: its row comes back to be reopened (inbox_history.go)
 	}
 	b := &s.inbox
-	b.mu.Lock()
-	it, ok := b.items[id]
-	if !ok {
-		b.mu.Unlock()
-		return InboxItem{}, errNoInboxItem
+	w, err := b.StageDone(id, done, dismiss, time.Now())
+	if err != nil {
+		return InboxItem{}, err
 	}
-	w := b.beginFiling(it, time.Now(), doneByOf(dismiss))
-	if done {
-		if it.open() {
-			b.file(it, w.now, w.why)
-			w.close = true
-		} else {
-			// Another filing may still be waiting on storage. Taking over its marker also takes over the closure;
-			// an item already durably filed keeps its handling as before.
-			if w.previousWrite != nil && w.previousWrite.close {
-				// This is another attempt while the earlier filing is uncommitted, with its own chain entry.
-				b.file(it, w.now, w.why)
-				w.close = true
-			} else {
-				it.done(w.now, w.why)
-			}
-		}
-	} else {
-		it.DoneAt, it.DoneBy = nil, ""
-	}
-	b.settleFiling(w)
-	b.mu.Unlock()
-	failed := s.saveInboxFilings(ctx, []*inboxFiling{w})
-	if failed[id] {
+	if failed := b.SaveFilings(ctx, []*ledger.Filing{w}); failed[id] {
 		return InboxItem{}, errInboxNotPersisted
 	}
 	if done {
 		settleInboxSpawnedTodos(ctx, s, id, inboxcontext.TriggerArchived)
 	}
-	b.mu.Lock()
-	out := it.listed()
-	b.mu.Unlock()
-	return out, nil
+	return b.SnapshotListedOf(w.Item()), nil
 }
 
 // ---- what the hub asks of the inbox ----
@@ -535,63 +491,34 @@ func (s *Service) InboxItemJSON(ctx context.Context, id string) (json.RawMessage
 	if s.inboxReady(ctx) != nil {
 		return nil, false
 	}
+	s.syncInboxMainHandoff(ctx)
 	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	it := b.items[id]
+	b.Hold()
+	defer b.Release()
+	it := b.Held().Items()[id]
 	if it == nil {
 		return nil, false
 	}
 	c := *it
 	c.LastAlias = ""
+	c.ExternalReview, c.ExternalReviewGen = nil, 0
+	c.Handoffs = inboxreconcile.DetailHandoffs(it.Handoffs)
 	raw, _ := json.Marshal(&c)
 	return raw, true
 }
 
 // InboxForget is inbox.forget: the user deleted a source's data; its items go too, those kept only as history (done
-// past inboxForget) included. It says how many went.
+// past ledger.ForgetAfter) included. It says how many went.
 func (s *Service) InboxForget(ctx context.Context, source string) (int, error) {
-	if err := s.inboxReady(ctx); err != nil {
+	if s.inbox.ReadyForPurge(ctx) != nil {
+		return 0, errInboxUnavailable
+	}
+	gone, err := s.inbox.ForgetSource(ctx, source)
+	if err != nil || gone == 0 {
 		return 0, err
 	}
-	b := &s.inbox
-	b.saving.Lock()
-	b.mu.Lock()
-	var ids []string
-	for id, it := range b.items {
-		if it.Source == source {
-			ids = append(ids, id)
-		}
-	}
-	b.mu.Unlock()
-	gone := map[string]bool{}
-	for _, id := range ids {
-		gone[id] = true
-	}
-	// Persist the deletion first: if it fails the items stay in memory, so a retry collects the same ids and
-	// finishes the job (the connector delete contract relies on a retry cleaning up what is left).
-	if st := s.inboxDB(); st != nil {
-		deleted, err := st.DeleteInboxSource(ctx, source, ids)
-		if err != nil {
-			b.saving.Unlock()
-			return 0, err
-		}
-		for _, id := range deleted {
-			gone[id] = true
-		}
-	}
-	if len(gone) == 0 {
-		b.saving.Unlock()
-		return 0, nil
-	}
-	b.mu.Lock()
-	for _, id := range ids {
-		b.drop(id)
-	}
-	b.mu.Unlock()
-	b.saving.Unlock()
 	s.inboxChanged(ctx, nil)
-	return len(gone), nil
+	return gone, nil
 }
 
 // inboxReport is what the hub shows of the inbox (the snapshot's inbox): the AI twin's conversations; nil while the
@@ -601,14 +528,128 @@ func (s *Service) inboxReport(ctx context.Context) *assistantwire.InboxReport {
 		return nil
 	}
 	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.Hold()
+	defer b.Release()
 	out := &assistantwire.InboxReport{Agents: []SessionRef{}}
-	for _, it := range b.items {
+	for _, it := range b.Held().Items() {
 		if a := it.Agent; a != nil && a.SessionID != "" {
 			out.Agents = append(out.Agents, SessionRef{MachineID: a.MachineID, SessionID: a.SessionID})
 		}
 	}
 	sort.Slice(out.Agents, func(i, j int) bool { return out.Agents[i].SessionID < out.Agents[j].SessionID })
 	return out
+}
+
+// GET /api/v1/inbox?since=<cursor> (#4740, docs/protocol/protocol.md "Inbox delta"): the items added or changed since
+// the list the cursor names, and the ids gone from it, instead of the whole list.
+
+type inboxShape struct {
+	all, lean, owner, omitFolded bool
+	lang                         i18n.Lang
+	read                         *inboxview.Read
+}
+
+func (s inboxShape) view() inboxview.Shape {
+	return inboxview.NewShape(s.all, s.lean, s.owner, s.omitFolded, s.lang)
+}
+
+// writeInboxSince answers GET /api/v1/inbox?since=: the delta from the list since names, or the whole list, either with
+// the cursor of the list now. Without the memo's bytes it answers the whole list as before, with no cursor (and every
+// chain whole).
+func (s *Service) writeInboxSince(w http.ResponseWriter, r *http.Request, shape inboxShape, since string) {
+	shape.owner, shape.lang = fullRole(r), inboxResponseLang(w, r).Or(i18n.Default)
+	shape.read = inboxview.StartRead(since == "0" && shape.all && !shape.lean && !shape.omitFolded && r.URL.Query().Get("first") == "50")
+	var hints inboxview.Hints
+	r, collected := inboxview.StartList(r)
+	raws, ids, asOf, ok := s.inboxListBytes(shape, true, &hints)
+	collected(len(raws))
+	if !inboxListMemoOn || !ok {
+		s.writeInboxList(w, r, shape.all, shape.omitFolded)
+		return
+	}
+	shape.read.Listed()
+	if shape.owner && len(ids) != 0 && !shape.read.Projected(s.readInboxProjection(w, r, ids, hints)) {
+		return
+	}
+	presence := s.inboxPresence(r)
+	shape.read.Answer(w, s.inbox.Answered(), shape.view(), since, ids, raws, asOf, s.inboxTriageJSON(), presence)
+}
+
+// inboxSendFailures is the shared typed table (see inboxsend.Failures).
+var inboxSendFailures = inboxsend.Failures
+
+// inboxSendSentinels maps the root refusal errors to the shared classifier.
+var inboxSendSentinels = inboxsend.NewSentinels(errCannotReply, errReplyTargetChanged, outboundvoice.ErrApprovedTextMismatch)
+
+// writeInboxSendError writes err, the failure of a reply's send for item id (what: "reply", "suggestion"), when it
+// is one this code words: in doubt (delivered unknown, never retryable), or a coded reason nothing went out. The
+// log gets the item, the code and the request's id, never the error's words. False: err is none of them.
+func (s *Service) writeInboxSendError(w http.ResponseWriter, r *http.Request, what, id string, err error, items ...InboxItem) bool {
+	l := i18n.OfWriter(w)
+	withItem := func(body map[string]any) map[string]any {
+		if len(items) > 0 && items[0].ID != "" {
+			body["item"] = items[0]
+		}
+		return body
+	}
+	if inboxsend.Doubt(err) {
+		// It may have gone out: the apps say so (delivered unknown); the same reply again is not sent twice. The
+		// sentence is ours: an older manager's in-doubt message carried the source's own error.
+		s.logf("inbox: %s of %s may have gone out: %s (request %s)", what, id, assistantwire.CodeAssistantInDoubt, inboxRequestID(w, r))
+		apierr.WriteBody(w, http.StatusBadGateway, withItem(map[string]any{"code": assistantwire.CodeAssistantInDoubt,
+			"error": i18n.T(l, "rpc-errors.in_doubt"), "delivered": "unknown", "retryable": false}))
+		return true
+	}
+	code := inboxsend.CodeOf(err, inboxSendSentinels)
+	f, ok := inboxSendFailures[code]
+	if !ok {
+		if err != nil {
+			s.logf("inbox: %s of %s failed: %T (request %s)", what, id, err, inboxRequestID(w, r))
+		}
+		return false
+	}
+	s.logf("inbox: %s of %s not sent: %s (request %s)", what, id, code, inboxRequestID(w, r))
+	body := map[string]any{"code": code, "error": i18n.T(l, f.Key()), "retryable": f.Retryable(), "delivered": "none"}
+	var re *rpc.Error
+	if errors.As(err, &re) && len(re.Data) > 0 {
+		var data struct {
+			RetryAfter  int             `json:"retry_after"`
+			SourceError json.RawMessage `json:"source_error"`
+		}
+		if json.Unmarshal(re.Data, &data) == nil {
+			if data.RetryAfter > 0 {
+				body["retry_after"] = data.RetryAfter
+				w.Header().Set("Retry-After", strconv.Itoa(data.RetryAfter))
+			}
+			// Never trust a connector's reason or free-form message, even inside Data.
+			envelope, _ := json.Marshal(map[string]json.RawMessage{"error": data.SourceError})
+			if diagnostic := cliwire.ParseDiagnostic(envelope); diagnostic != nil {
+				reason := i18n.T(l, f.Key())
+				if code == assistantwire.CodeInboxSendFailed {
+					reason = i18n.T(l, diagnostic.ReasonKey())
+				}
+				diagnostic.Reason = reason
+				body["source_error"] = diagnostic
+				body["error"] = reason
+				if diagnostic.Code != "" {
+					body["error"] = i18n.T(l, "inbox-errors.source_error_code", i18n.Args{"reason": reason, "code": diagnostic.Code})
+				}
+			}
+		}
+	}
+	apierr.WriteBody(w, f.Status(), withItem(body))
+	return true
+}
+
+// inboxRequestID is the request's id as the hub logs it (X-Request-Id, from the app's X-Client-Request-Id), for the
+// log line that says why it failed; "-" when there is none. Only an id's characters are taken.
+func inboxRequestID(w http.ResponseWriter, r *http.Request) string {
+	id := w.Header().Get("X-Request-Id")
+	if id == "" {
+		id = r.Header.Get("X-Client-Request-Id")
+	}
+	if n := len(id); n < 4 || n > 64 || strings.Trim(id, "0123456789abcdefABCDEF-") != "" {
+		return "-"
+	}
+	return id
 }

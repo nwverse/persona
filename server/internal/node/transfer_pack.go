@@ -16,6 +16,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -137,11 +140,11 @@ func (n *Node) packFile(ctx context.Context, asked, real string) (*proto.FilePac
 	if err != nil {
 		return nil, err
 	}
-	if !sameFileRead(before, after) || fileRevision(before) != fileRevision(after) {
+	if !nodekit.SameFileRead(before, after) || workspace.FileRevision(before) != workspace.FileRevision(after) {
 		return nil, errFileChanged
 	}
 	return &proto.FilePack{Kind: proto.FilePackFile, Path: real, Name: filepath.Base(asked), Source: asked, Size: before.Size(),
-		Revision: fileRevision(before), SHA256: hex.EncodeToString(h.Sum(nil))}, nil
+		Revision: workspace.FileRevision(before), SHA256: hex.EncodeToString(h.Sum(nil))}, nil
 }
 
 func tooLargeToSend(size int64) error {
@@ -259,11 +262,11 @@ func (n *Node) packDir(ctx context.Context, asked, real string) (pack *proto.Fil
 			skip(rel)
 			return nil
 		}
-		if pack.Files++; pack.Files > maxZipFiles {
-			return &rpc.Error{Code: proto.CodeTooLarge, Message: fmt.Sprintf("more than %d files to send", maxZipFiles)}
+		if pack.Files++; pack.Files > filelocal.CopyMaxFiles {
+			return &rpc.Error{Code: proto.CodeTooLarge, Message: fmt.Sprintf("more than %d files to send", filelocal.CopyMaxFiles)}
 		}
-		if pack.Bytes += info.Size(); pack.Bytes > maxZipBytes {
-			return &rpc.Error{Code: proto.CodeTooLarge, Message: fmt.Sprintf("more than %d GB to send", maxZipBytes>>30)}
+		if pack.Bytes += info.Size(); pack.Bytes > filelocal.CopyMaxBytes {
+			return &rpc.Error{Code: proto.CodeTooLarge, Message: fmt.Sprintf("more than %d GB to send", filelocal.CopyMaxBytes>>30)}
 		}
 		f, err := os.Open(path)
 		if err != nil {
@@ -310,7 +313,7 @@ func (n *Node) packDir(ctx context.Context, asked, real string) (pack *proto.Fil
 	if st.Size() > proto.MaxAgentTransferBytes {
 		return nil, tooLargeToSend(st.Size())
 	}
-	pack.Path, pack.Size, pack.Revision, pack.SHA256 = zipPath, st.Size(), fileRevision(st), hex.EncodeToString(h.Sum(nil))
+	pack.Path, pack.Size, pack.Revision, pack.SHA256 = zipPath, st.Size(), workspace.FileRevision(st), hex.EncodeToString(h.Sum(nil))
 	return pack, nil
 }
 

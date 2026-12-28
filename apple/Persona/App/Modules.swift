@@ -43,6 +43,8 @@ enum PersonaHostApp: ModuleHost {
         case chatFooter
         /// Under a tool call (`ModuleSlot.chatCardKinds`).
         case toolCall
+        /// Inside Settings › Health (`ModuleSlot.settings`).
+        case healthSettings
     }
 
     /// What the core hands a view at a place: whichever of these the place has.
@@ -64,6 +66,7 @@ enum PersonaHostApp: ModuleHost {
         case .chatMenu: .toolbarItems
         case .chatFooter: .chatAccessories
         case .toolCall: .chatCardKinds
+        case .healthSettings: .settings
         }
     }
 }
@@ -161,7 +164,7 @@ enum HubModuleMemory {
     static func remember(hello features: Set<String>, group: String, in defaults: UserDefaults = .standard) -> Bool {
         guard !features.isEmpty else { return false }
         let heard = HubModules(hello: features)
-        guard heard != remembered(group, in: defaults) else { return false }
+        guard heard.published != remembered(group, in: defaults).published else { return false }
         if let stored = heard.stored { defaults.set(stored, forKey: key(group)) } else { defaults.removeObject(forKey: key(group)) }
         return true
     }

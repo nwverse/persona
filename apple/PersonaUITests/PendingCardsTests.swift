@@ -122,7 +122,7 @@ final class PendingCardsTests: XCTestCase {
             dismissIconAlert()
             sleep(2)
             XCTAssertFalse(app.buttons["批准并自动执行"].exists, "the conflicting legacy approval is absent (\(look))")
-            let mode = app.staticTexts["默认权限"].firstMatch
+            let mode = app.staticTexts["逐项确认"].firstMatch
             XCTAssertTrue(mode.waitForExistence(timeout: 5), "the recorded mode is in the card (\(look))")
             for _ in 0..<3 where !mode.isHittable { app.scrollViews["pending-cards"].swipeUp() }
             XCTAssertTrue(mode.isHittable, "the recorded mode is visible (\(look))")
@@ -284,9 +284,7 @@ final class PendingCardsTests: XCTestCase {
         // The keyboard down again: the card is as tall as before it came up, and the app still answers queries (#6277: a
         // lone question growing past half the page once laid itself out every frame as the composer took the focus,
         // and every query after that timed out).
-        let hide = app.buttons.matching(NSPredicate(format: "label IN %@", ["收起键盘", "Hide Keyboard"])).firstMatch
-        XCTAssertTrue(hide.exists, "the composer's Hide Keyboard")
-        hide.tap()
+        app.tapChatMargin(above: field)
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "the keyboard did not go down")
         sleep(1)
         XCTAssertEqual(cards.frame.height, heightBefore, accuracy: 1, "the card did not get its height back with the keyboard down")

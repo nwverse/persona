@@ -350,6 +350,21 @@ func (s *blockedTodoStore) TaskPlan(_ context.Context, id string) (*db.TaskPlanR
 	return nil, db.ErrTaskPlanNotFound
 }
 
+func (s *blockedTodoStore) TaskPlansByID(_ context.Context, ids []string) ([]db.TaskPlanRow, error) {
+	var out []db.TaskPlanRow
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if row, ok := s.plans[id]; ok {
+			out = append(out, row)
+		}
+	}
+	return out, nil
+}
+
 func TestAutopullQuotaOverrideBlockedTodoAndResetExpiry(t *testing.T) {
 	ctx := t.Context()
 	base := time.Now().UTC().Truncate(time.Second)
@@ -447,6 +462,11 @@ func TestAutopullQuotaOverrideBlockedTodoAndResetExpiry(t *testing.T) {
 				sid, _ := params["session_id"].(string)
 				for _, s := range sessions {
 					if s.SessionID == sid {
+						if sid == dirOverride {
+							// Quota planning sees the stale relay snapshot. The live session has
+							// already switched to relay-alt by the time the relay checks it.
+							s.Launcher, s.Model = "relay-alt", healthyModel
+						}
 						return json.Marshal(map[string]any{"ok": true, "session": s})
 					}
 				}

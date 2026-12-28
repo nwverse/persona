@@ -31,11 +31,7 @@ import (
 const (
 	autopullIdleDirectionsKey          = autopull.IdleDirectionsKey
 	autopullReplenishIdleDirectionsKey = autopull.ReplenishIdleDirectionsKey
-	autopullReplenishStateKey          = autopull.ReplenishStateKey
 	autopullQuietHeldReason            = autopull.QuietHeldReason
-	autopullReplenishMarker            = autopull.ReplenishMarker
-	autopullDefaultDirectionCap        = autopull.DefaultDirectionCap
-	autopullMaxBookEntries             = autopull.MaxBookEntries
 	autopullMaxAncestorDepth           = autopull.MaxAncestorDepth
 )
 
@@ -696,23 +692,46 @@ func (s *Service) autopullGroupActive(g admissionline.GroupCap, sessionsByMachin
 	if m.Empty() {
 		return 0
 	}
-	var tasks [][]autopull.LinkedAgent
+	type linked struct {
+		id     string
+		agents []TodoAgent
+	}
+	var open []linked
 	s.todos.mu.RLock()
 	for _, t := range s.todos.todos {
 		if t == nil || t.DoneAt != nil || t.Cancelled() || directionIdle(t) {
 			continue
 		}
-		var agents []autopull.LinkedAgent
+		var agents []TodoAgent
 		for _, a := range t.Agents {
 			if a.active() {
-				agents = append(agents, autopull.Link(a.MachineID, a.SessionID))
+				agents = append(agents, a)
 			}
+		}
+		if len(agents) > 0 {
+			open = append(open, linked{t.ID, agents})
+		}
+	}
+	s.todos.mu.RUnlock()
+
+	// As in groupCountLocked, a pool group leaves out work another pool started (pool_owners.go).
+	var tasks [][]autopull.LinkedAgent
+	for _, t := range open {
+		owner := ""
+		if g.Pool() != "" {
+			owner = s.todoPool(t.id)
+		}
+		var agents []autopull.LinkedAgent
+		for _, a := range t.agents {
+			if g.Pool() != "" && !m.AllowsOwner(cmp.Or(owner, s.sessionOwnerPool(s.canonical(a.MachineID), a.SessionID))) {
+				continue
+			}
+			agents = append(agents, autopull.Link(a.MachineID, a.SessionID))
 		}
 		if len(agents) > 0 {
 			tasks = append(tasks, agents)
 		}
 	}
-	s.todos.mu.RUnlock()
 
 	return autopull.GroupActive(tasks, m, sessionsByMachine, sessionReadOK, s.canonical, func(machine, id string) (string, bool) {
 		row := s.fleetPrevious(machine)[id]
@@ -746,9 +765,9 @@ func (s *Service) autopullDirectionActive(ctx context.Context, dirID string, ses
 	seenPlans := map[string]bool{}
 	var startedPlans []*TaskPlan
 	if st := s.store(); st != nil {
-		if rows, err := st.TaskPlans(ctx, dirID); err == nil {
+		if rows, err := db.StartedQueuedTaskPlans(ctx, st, dirID); err == nil {
 			for _, row := range rows {
-				if row.State == planStarted && !seenPlans[row.ID] {
+				if !seenPlans[row.ID] {
 					seenPlans[row.ID] = true
 					startedPlans = append(startedPlans, planFromRow(row))
 				}
@@ -795,13 +814,11 @@ func (s *Service) autopullPendingCards(recovery ...autopull.Recovery) autopull.P
 	for _, ix := range s.pendingQuestions() {
 		snap.AddInteraction(ix)
 	}
-	s.fleet.mu.Lock()
-	for _, p := range s.fleet.interactions {
-		if p != nil && (!p.claimed || p.prepared != nil) {
-			snap.AddInteraction(p.ix)
+	for _, v := range s.fleet.activeCardViews() {
+		if !v.Claimed() || v.HasPrepared() {
+			snap.AddInteraction(v.Ix())
 		}
 	}
-	s.fleet.mu.Unlock()
 	for _, ix := range s.workCards() {
 		snap.AddInteraction(ix)
 	}
@@ -860,14 +877,10 @@ func (s *Service) autopullRelayStatus(ctx context.Context, machine, dirID string
 		return assistantwire.SelfCheckAutopullLeaderBusy
 	}
 	if st := s.store(); st != nil {
-		if rows, err := st.TaskPlans(ctx, dirID); err != nil {
+		if open, err := db.HasOpenTaskPlan(ctx, st, dirID); err != nil {
 			return assistantwire.SelfCheckAutopullLeaderBusy
-		} else {
-			for _, row := range rows {
-				if row.State == planOpen {
-					return assistantwire.SelfCheckAutopullPendingDecision
-				}
-			}
+		} else if open {
+			return assistantwire.SelfCheckAutopullPendingDecision
 		}
 	}
 	return ""

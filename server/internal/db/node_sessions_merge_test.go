@@ -457,6 +457,16 @@ func TestNodeSessionMergeProjectionParity(t *testing.T) {
 			NodeSession{Launcher: "launcher", Cwd: "/cwd"}, compareJSON},
 		{"legacy observation unknown start", NodeSession{Launcher: "launcher", Cwd: "/cwd", UltracodeProcess: json.RawMessage(`{}`)},
 			NodeSession{Launcher: "launcher", Cwd: "/cwd"}, compareJSON},
+		{"opening: lists kept from an older node's write", NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":1,"tool_list":"{\"z\":1,\"a\":2}","tool_digest":"d1","skill_list":"s1"}`)},
+			NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":1}`)}, compareJSON},
+		{"opening: lists kept while marking the refresh", NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":1,"tool_list":"t1","tool_digest":"d1"}`)},
+			NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":1,"needs_refresh":true}`)}, compareJSON},
+		{"opening: late list joins a pending refresh", NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":1,"needs_refresh":true}`)},
+			NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":1,"tool_list":"t1","tool_digest":"d1"}`)}, compareJSON},
+		{"opening: new revision drops the old lists", NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":1,"needs_refresh":true,"tool_list":"t1","skill_list":"s1"}`)},
+			NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":2}`)}, compareJSON},
+		{"opening: late write of the old revision", NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":2,"tool_list":"t2"}`)},
+			NodeSession{Launcher: "launcher", Cwd: "/cwd", StartedAt: start, OpeningFreeze: json.RawMessage(`{"revision":1,"tool_list":"t1","skill_list":"s1"}`)}, compareJSON},
 		{"both zero generated start", NodeSession{Launcher: "launcher", Cwd: "/cwd"}, NodeSession{Launcher: "launcher", Cwd: "/cwd"},
 			func(t *testing.T, seq, merged NodeSession) {
 				t.Helper()
@@ -915,5 +925,194 @@ func TestMergeNodeSessionContentTaintNewestWins(t *testing.T) {
 	MergeNodeSession(&inactive, older)
 	if inactive.ContentTaint != nil {
 		t.Fatalf("inactive ContentTaint should normalize to nil, got %+v", inactive.ContentTaint)
+	}
+}
+
+func TestNodeSessionRouterMetadataPersistsAndLatches(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	initial := NodeSession{
+		Launcher:            "opencode",
+		Cwd:                 "/assistant",
+		StartedAt:           now,
+		SessionProfile:      "router",
+		SystemPrompt:        "[Session Profile: router - Custom Instructions]\n\nRoute only.",
+		RouterPreassignedID: "pre-router-1",
+		StartOpID:           "op-router-1",
+	}
+	partial := NodeSession{
+		Launcher:  "opencode",
+		Cwd:       "/assistant",
+		StartedAt: now,
+		RanAt:     42,
+	}
+
+	// Sequential DB puts: partial put omitting router fields must preserve all router metadata.
+	if err := d.PutNodeSession(ctx, "router-seq", "rt-final", initial); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutNodeSession(ctx, "router-seq", "rt-final", partial); err != nil {
+		t.Fatal(err)
+	}
+	seqRows, err := d.NodeSessions(ctx, "router-seq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotSeq := seqRows["rt-final"]
+	if gotSeq.SessionProfile != "router" || gotSeq.SystemPrompt != initial.SystemPrompt ||
+		gotSeq.RouterPreassignedID != "pre-router-1" || gotSeq.StartOpID != "op-router-1" {
+		t.Fatalf("sequential router round-trip lost fields: %+v", gotSeq)
+	}
+
+	// In-memory MergeNodeSession coalescing must match sequential DB projection exactly.
+	merged := partial
+	MergeNodeSession(&merged, initial)
+	if err := d.PutNodeSession(ctx, "router-merge", "rt-final", merged); err != nil {
+		t.Fatal(err)
+	}
+	mergeRows, err := d.NodeSessions(ctx, "router-merge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := sessionProjectionJSON(t, gotSeq), sessionProjectionJSON(t, mergeRows["rt-final"])
+	if !bytes.Equal(a, b) {
+		t.Fatalf("sequential projection %s != merged projection %s", a, b)
+	}
+
+	// Router profile latches even when an earlier snapshot had empty profile and a later one sets router.
+	earlierEmpty := NodeSession{Launcher: "opencode", Cwd: "/assistant", StartedAt: now}
+	laterRouter := initial
+	if err := d.PutNodeSession(ctx, "router-late-seq", "rt-late", earlierEmpty); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutNodeSession(ctx, "router-late-seq", "rt-late", laterRouter); err != nil {
+		t.Fatal(err)
+	}
+	lateMerged := laterRouter
+	MergeNodeSession(&lateMerged, earlierEmpty)
+	if err := d.PutNodeSession(ctx, "router-late-merge", "rt-late", lateMerged); err != nil {
+		t.Fatal(err)
+	}
+	lateSeqRows, err := d.NodeSessions(ctx, "router-late-seq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateMergeRows, err := d.NodeSessions(ctx, "router-late-merge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lateSeqRows["rt-late"].SessionProfile != "router" || lateSeqRows["rt-late"].RouterPreassignedID != "pre-router-1" {
+		t.Fatalf("late router latch failed: %+v", lateSeqRows["rt-late"])
+	}
+	la, lb := sessionProjectionJSON(t, lateSeqRows["rt-late"]), sessionProjectionJSON(t, lateMergeRows["rt-late"])
+	if !bytes.Equal(la, lb) {
+		t.Fatalf("late sequential %s != merged %s", la, lb)
+	}
+}
+
+func TestMergeNodeSessionOpeningFreezeAndOlderPeerCompatibility(t *testing.T) {
+	start := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	rev1 := json.RawMessage(`{"version":1,"revision":1,"fixed_instructions":"v1","supervision_role":"side"}`)
+	rev1Refresh := json.RawMessage(`{"version":1,"revision":1,"fixed_instructions":"v1","supervision_role":"side","needs_refresh":true}`)
+	rev2 := json.RawMessage(`{"version":1,"revision":2,"fixed_instructions":"v2","supervision_role":"side"}`)
+
+	base := func(opening json.RawMessage) NodeSession {
+		return NodeSession{Launcher: "claude", Cwd: "/assistant", StartedAt: start, OpeningFreeze: opening}
+	}
+
+	cases := []struct {
+		name         string
+		older, newer NodeSession
+		want         string
+	}{
+		{
+			name:  "older peer omitting opening_freeze preserves stored record",
+			older: base(rev1),
+			newer: base(nil),
+			want:  string(rev1),
+		},
+		{
+			name:  "first write sets opening_freeze when older is nil",
+			older: base(nil),
+			newer: base(rev1),
+			want:  string(rev1),
+		},
+		{
+			name:  "higher revision wins forward",
+			older: base(rev1Refresh),
+			newer: base(rev2),
+			want:  string(rev2),
+		},
+		{
+			name:  "higher revision wins against stale lower revision",
+			older: base(rev2),
+			newer: base(rev1Refresh),
+			want:  string(rev2),
+		},
+		{
+			name:  "equal revision keeps needs_refresh true from older",
+			older: base(rev1Refresh),
+			newer: base(rev1),
+			want:  string(rev1Refresh),
+		},
+		{
+			name:  "equal revision takes needs_refresh true from newer",
+			older: base(rev1),
+			newer: base(rev1Refresh),
+			want:  string(rev1Refresh),
+		},
+		{
+			name:  "lists survive a same-revision write that lacks them",
+			older: base(json.RawMessage(`{"revision":1,"tool_list":"{\"z\":1,\"a\":2}","tool_digest":"d1","skill_list":"s1"}`)),
+			newer: base(json.RawMessage(`{"revision":1,"needs_refresh":true}`)),
+			want:  `{"needs_refresh":true,"revision":1,"skill_list":"s1","tool_digest":"d1","tool_list":"{\"z\":1,\"a\":2}"}`,
+		},
+		{
+			name:  "a list recorded late joins a record already waiting for its refresh",
+			older: base(json.RawMessage(`{"revision":1,"needs_refresh":true}`)),
+			newer: base(json.RawMessage(`{"revision":1,"tool_list":"t1"}`)),
+			want:  `{"needs_refresh":true,"revision":1,"tool_list":"t1"}`,
+		},
+		{
+			name:  "a new revision never takes the lists of the one before",
+			older: base(json.RawMessage(`{"revision":1,"tool_list":"t1","skill_list":"s1"}`)),
+			newer: base(rev2),
+			want:  string(rev2),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := tc.older
+			MergeNodeSession(&dst, tc.newer)
+			if string(dst.OpeningFreeze) != tc.want {
+				t.Fatalf("MergeNodeSession OpeningFreeze = %s, want %s", dst.OpeningFreeze, tc.want)
+			}
+		})
+	}
+
+	// Older peer JSON compatibility:
+	// 1) An older node payload without opening_freeze decodes cleanly with OpeningFreeze == nil.
+	var fromOlderNode NodeSession
+	if err := json.Unmarshal([]byte(`{"launcher":"claude","cwd":"/assistant"}`), &fromOlderNode); err != nil {
+		t.Fatalf("unmarshal older node session: %v", err)
+	}
+	if len(fromOlderNode.OpeningFreeze) != 0 {
+		t.Fatalf("older node payload should decode nil OpeningFreeze, got %s", fromOlderNode.OpeningFreeze)
+	}
+	// 2) An older hub/peer struct unaware of opening_freeze ignores the extra field cleanly.
+	raw, err := json.Marshal(base(rev1))
+	if err != nil {
+		t.Fatalf("marshal session with opening_freeze: %v", err)
+	}
+	var olderHub struct {
+		Launcher string `json:"launcher"`
+		Cwd      string `json:"cwd"`
+	}
+	if err := json.Unmarshal(raw, &olderHub); err != nil {
+		t.Fatalf("older hub failed to ignore opening_freeze: %v", err)
+	}
+	if olderHub.Launcher != "claude" || olderHub.Cwd != "/assistant" {
+		t.Fatalf("older hub decoded %+v", olderHub)
 	}
 }

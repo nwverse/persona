@@ -101,6 +101,15 @@ jobs:
       - name: Cache standalone extension dependencies for offline tests
         if: matrix.shard == 'build' || matrix.shard == 'other' || matrix.shard == 'core-other'
         run: bash scripts/ci/cache-extension-deps.sh
+      # scripts/ci/n1_compat.py needs the previous stable release's commit, and the checkout above has no tags. Two tags,
+      # because it skips one that points at HEAD.
+      - name: Fetch the latest stable release tags for the N-1 check
+        if: matrix.shard == 'build'
+        shell: bash
+        run: |
+          git ls-remote --tags --refs --sort=-v:refname origin 'v*' |
+            awk -F/ '$3 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && ++n <= 2 { print "refs/tags/" $3 ":refs/tags/" $3 }' |
+            git fetch --no-tags --depth=1 --stdin origin
       - name: Server checks
         shell: bash
         run: |
@@ -176,9 +185,24 @@ jobs:
       - name: Cache standalone extension dependencies for offline tests
         if: matrix.shard == 'build'
         run: bash scripts/ci/cache-extension-deps.sh
+      # scripts/ci/n1_compat.py needs the previous stable release's commit, and the checkout above has no tags. Two tags,
+      # because it skips one that points at HEAD.
+      - name: Fetch the latest stable release tags for the N-1 check
+        if: matrix.shard == 'build'
+        shell: bash
+        run: |
+          git ls-remote --tags --refs --sort=-v:refname origin 'v*' |
+            awk -F/ '$3 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && ++n <= 2 { print "refs/tags/" $3 ":refs/tags/" $3 }' |
+            git fetch --no-tags --depth=1 --stdin origin
       - name: Server checks
         shell: bash
         run: scripts/ci/server.sh "$CI_SERVER_SHARD"
+      # The restored entries this run did not use stay out of the saved cache, or it grows with every run.
+      - name: Drop unused Go cache entries
+        if: success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: scripts/ci/trim-go-cache.sh
       - name: Save shard Go caches
         if: success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4

@@ -29,8 +29,12 @@ export interface FeedCache {
   coveredSeq?: number;
   /** The session rev this page was read at. */
   rev?: number;
+  /** Exact negotiated fold/policy identity (`timelineKey` on disk): selected classes, layout owner/view and presentation leaves. */
+  timelineKey?: string;
   /** When this cached page was last written, in milliseconds. */
   updatedAt?: number;
+  /** No turn is missing between the items. A page from before #42166 does not say: a main chat's may miss some. */
+  whole?: boolean;
 }
 
 // This 64-bit FNV-1a fingerprint avoids copying the token into another storage key; it is not a security
@@ -108,11 +112,14 @@ function exceedsMaxBytes(raw: string): boolean {
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const strings = (value: Record<string, unknown>, fields: string[]) => fields.every((field) => value[field] === undefined || typeof value[field] === "string");
 const numbers = (value: Record<string, unknown>, fields: string[]) => fields.every((field) => value[field] === undefined || (typeof value[field] === "number" && Number.isFinite(value[field])));
+/** The fields the chat reads have the types it expects. The kind stays open: one the page does not draw (turn_duration,
+ *  at the end of every finished turn) or a newer hub's must not refuse the whole page, which would leave the copy from
+ *  before that item in place for good. */
 export function validItem(value: unknown): value is Item {
   if (!object(value) || typeof value.id !== "string" || !value.id || !Number.isSafeInteger(value.seq)) return false;
   if (!["user", "assistant", "system"].includes(String(value.role))) return false;
-  if (!["text", "thinking", "tool_use", "tool_result", "notice", "image", "fold", "recap"].includes(String(value.kind))) return false;
-  if (!strings(value, ["text", "ts", "tool_use_id", "tool_name", "from", "client_msg_id", "source_fingerprint"]) || !numbers(value, ["full_size"])) return false;
+  if (typeof value.kind !== "string" || !value.kind) return false;
+  if (!strings(value, ["text", "ts", "tool_use_id", "tool_name", "from", "client_msg_id", "source_fingerprint", "turn_id", "after_item_id"]) || !numbers(value, ["full_size", "causal_seq", "causal_epoch"])) return false;
   if (["is_error", "queued", "wake"].some((field) => value[field] !== undefined && typeof value[field] !== "boolean")) return false;
   if (value.tool_input !== undefined && !object(value.tool_input)) return false;
   const sub = (key: string, check: (v: Record<string, unknown>) => boolean) =>
@@ -126,8 +133,8 @@ export function validItem(value: unknown): value is Item {
   if (!sub("source", (v) => typeof v.kind === "string" && strings(v, ["conversation_id", "title"]))) return false;
   if (!sub("injected", (v) => typeof v.kind === "string" && typeof v.line === "string"
     && strings(v, ["state", "title", "machine", "todo_id", "detail"]))) return false;
-  if (!sub("task", (v) => typeof v.kind === "string" && typeof v.status === "string"
-    && strings(v, ["title", "task_id", "tool_use_id", "output_file", "detail"]) && numbers(v, ["exit_code"]))) return false;
+  if (!sub("task", (v) => typeof v.kind === "string"
+    && strings(v, ["status", "title", "task_id", "tool_use_id", "output_file", "detail"]) && numbers(v, ["exit_code"]))) return false;
   if (!sub("fold", (v) => {
     if (![v.items, v.tools, v.thoughts, v.through_seq].every(Number.isFinite) || !strings(v, ["until", "through_id", "scope"]) || !numbers(v, ["rounds"])) return false;
     if (!list(v, "categories", (x) => typeof x.kind === "string" && typeof x.count === "number" && Number.isFinite(x.count))) return false;
@@ -165,6 +172,14 @@ export function feedCacheStale(page: FeedCache, live: FeedCacheLive): boolean {
     || (Number.isFinite(updated) && (page.updatedAt === undefined ? page.rev === undefined : updated > page.updatedAt + 1000))
     || (live.clearFloorSeq ?? 0) > (page.clearFloorSeq ?? 0);
 }
+
+/** How far the conversation may have moved past a cached page that still opens it at once. */
+export const FEED_CACHE_OUTDATED_MS = 10 * 60_000;
+
+/** The conversation went on for a good while after this page was saved: shown first, it would pass for the latest.
+ *  Before the session list is in (a reload) nobody knows, so a page saved that long ago counts too. */
+export const feedCacheOutdated = (page: FeedCache, updatedAt?: string): boolean =>
+  page.updatedAt !== undefined && (updatedAt ? Date.parse(updatedAt) : Date.now()) - page.updatedAt > FEED_CACHE_OUTDATED_MS;
 
 /** Drops cached items at or before the clear boundary. Returns null when no post-clear cached item remains, so cleared
  *  history is never shown. */
@@ -317,9 +332,20 @@ function feedCacheStarts(items: Item[], maxItems: number): number[] {
 
 export type FeedItemCleaner = (items: Item[]) => Item[] | null;
 
-function cleanCacheItems(items: Item[]): Item[] | null {
+// The cached copy of an item, kept with the item while it lives, and a copy's size, with the copy. A chat at work is
+// saved every second, and copying and measuring all of it each time held the page longer the longer the chat was
+// (docs/lessons/web.md, "Saving a chat copies what is new"). Items and their copies are never written to.
+const copies = new WeakMap<Item, Item>();
+const copyBytes = new WeakMap<Item, number>();
+
+/** The items as they are cached: without private refusal fields and image bodies. Null when one cannot be written. */
+export function cleanCacheItems(items: Item[]): Item[] | null {
   try {
-    return JSON.parse(JSON.stringify(items.map(publicRefusalItem), withoutImageBodies)) as Item[];
+    return items.map((item) => {
+      let copy = copies.get(item);
+      if (!copy) copies.set(item, copy = JSON.parse(JSON.stringify(publicRefusalItem(item), withoutImageBodies)) as Item);
+      return copy;
+    });
   } catch {
     return null;
   }
@@ -332,6 +358,7 @@ function buildCachePage(value: FeedCache, start: number, clean: FeedItemCleaner,
     machineID: value.machineID, sessionID: value.sessionID, manager: value.manager,
     items: cleaned, hasMore: value.hasMore || start > 0, history: value.history,
     clearFloorSeq: value.clearFloorSeq, coveredSeq: value.coveredSeq, rev: value.rev, updatedAt: value.updatedAt,
+    timelineKey: value.timelineKey, whole: value.whole,
   };
   return fits(page) ? page : null;
 }
@@ -454,21 +481,33 @@ export function discardMemoryPage(scope: string | null, mid: string, sid: string
   }
 }
 
-/** Estimated UTF-16 bytes of a page, or -1 once it passes the per-session budget. */
-function memoryBytesOf(page: FeedCache): number {
-  let remaining = FEED_CACHE_MAX_SESSION_BYTES;
+/** Estimated UTF-16 bytes of `value`: Infinity past the per-session budget or when it is nested too deep. */
+function bytesOf(value: unknown, depth: number): number {
+  let bytes = 0;
   function walk(value: unknown, depth: number): boolean {
-    remaining -= 16 + (typeof value === "string" ? value.length * 2 : 0);
-    if (remaining < 0 || depth > 32) return false;
+    bytes += 16 + (typeof value === "string" ? value.length * 2 : 0);
+    if (bytes > FEED_CACHE_MAX_SESSION_BYTES || depth > 32) return false;
     if (value && typeof value === "object") {
       for (const name in value) {
-        remaining -= 2 * name.length;
+        bytes += 2 * name.length;
         if (!walk((value as Record<string, unknown>)[name], depth + 1)) return false;
       }
     }
     return true;
   }
-  return walk(page, 0) ? FEED_CACHE_MAX_SESSION_BYTES - remaining : -1;
+  return walk(value, depth) ? bytes : Infinity;
+}
+
+/** Estimated UTF-16 bytes of a page of copies, or -1 once it passes the per-session budget. */
+function memoryBytesOf(page: FeedCache): number {
+  let bytes = bytesOf({ ...page, items: [] }, 0);
+  for (let i = page.items.length - 1; i >= 0 && bytes <= FEED_CACHE_MAX_SESSION_BYTES; i--) {
+    const item = page.items[i];
+    let size = copyBytes.get(item);
+    if (size === undefined) copyBytes.set(item, size = bytesOf(item, 2));
+    bytes += size + 2 * String(i).length;
+  }
+  return bytes <= FEED_CACHE_MAX_SESSION_BYTES ? bytes : -1;
 }
 
 /** LRU by page count and by aggregate bytes; the newest page always stays. */

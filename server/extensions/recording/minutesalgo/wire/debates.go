@@ -123,6 +123,7 @@ type NotedPart struct {
 // CalendarItem is a calendar or meeting entry matchCalendar scores.
 type CalendarItem struct {
 	At    time.Time
+	EndAt time.Time
 	Title string
 }
 
@@ -145,9 +146,12 @@ type PeopleInput struct {
 	CalendarAttendees   []string
 }
 
-// TodoID identifies a to-do carried from an earlier minutes. It is a named type
+// ActionTodoID identifies a to-do carried from an earlier minutes. It is a named type
 // rather than a bare string so contract fields never weaken the wire ratchet.
-type TodoID string
+type ActionTodoID string
+
+// TodoID preserves the algorithm wire's existing name.
+type TodoID = ActionTodoID
 
 // TodoAction is one minutes action's task key and carried to-do id for
 // KeepTodos.

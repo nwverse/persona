@@ -13,7 +13,7 @@ import {
   type UnavailableLauncher,
 } from "./launcher-models";
 import { isOrchestratorModelId } from "./orchestrator-models";
-import { launcherBlock } from "./launcher-health";
+import { isLauncherNotLoggedIn, isUnavailableNotLoggedIn, launcherBlock } from "./launcher-health";
 import type { ModelBinding } from "./model-config";
 import { cleanSetup, contextSize, type PanelConfig, type PanelModel, type PanelPreset, type PanelProvider, type PanelState } from "./model-panel";
 import { providerIdNote, providerTitle } from "./provider-names";
@@ -102,9 +102,13 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
     if (idNote) p.idNote = idNote;
     if (l.pi) p.alsoNote = t("lib-new-agent-panel.pi_too"); // docs/integrations/pi.md "Persona's model providers"
     const block = launcherBlock(l);
-    if (block) p.unavailable = block.reason;
+    const notLoggedIn = isLauncherNotLoggedIn(l);
+    if (notLoggedIn) {
+      p.notLoggedIn = true;
+      p.unavailable = t("lib-launcher-health.not_logged_in");
+    } else if (block) p.unavailable = block.reason;
     // a launcher that can't start here isn't asked for its list (its rows are off anyway): its Default row stands for it
-    if (list === undefined && !e.error && !block) {
+    if (list === undefined && !e.error && !block && !notLoggedIn) {
       p.loading = true;
       return p;
     }
@@ -198,6 +202,7 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
       engine: direct ? "api" : agentId(providerAgent(u.agent || "claude", u.name)),
       models: null,
       unavailable: u.reason,
+      ...(isUnavailableNotLoggedIn(u) ? { notLoggedIn: true } : {}),
       ...(direct ? { direct: true } : {}),
     });
   }
@@ -247,12 +252,12 @@ export function formChoice(config: PanelConfig): ModelChoice {
 
 /** The pill: the engine and provider of the launcher that runs, the model it runs (its list's name for it), the effort
  *  it starts with (the one picked, else the model settings' on their launcher); `loading` while that launcher's list is
- *  read the first time, `failed` when that failed. */
-export function newAgentPill(o: { launchers: Launcher[]; runs: string; list: ModelList; choice: ModelChoice; configured: ModelBinding | null; fallback: string; startHost?: string }): PillSetup & { loading: boolean; failed: boolean } {
+ *  read the first time, `failed` when that failed. `expected`: the launcher to come, for its mark until `runs` is known. */
+export function newAgentPill(o: { launchers: Launcher[]; runs: string; list: ModelList; choice: ModelChoice; configured: ModelBinding | null; fallback: string; expected?: string; startHost?: string }): PillSetup & { loading: boolean; failed: boolean } {
   const { runs, list: e, choice } = o;
   if (choice.runtime || choice.channel) return { engine: choice.runtime ?? "", provider: choice.channel ?? "", model: modelLabel(choice.model), ...(choice.effort ? { effort: choice.effort } : {}), loading: false, failed: false };
   const list = e.list;
-  const agent = launcherAgent(runs, o.launchers, list);
+  const agent = launcherAgent(runs || o.expected || "", o.launchers, list);
   const l = o.launchers.find((x) => x.name === runs);
   const nativeOmp = nativeOmpStart(agent, l, o.startHost);
   const followed = nativeOmp && choice.launcher ? {} : followedBinding(runs, o.configured);
@@ -289,5 +294,5 @@ export function choiceCarries(choice: ModelChoice, launchers: Launcher[]): boole
   if (usesAgyAccount(choice)) return false;
   if (!choice.launcher) return true;
   const l = launchers.find((x) => x.name === choice.launcher);
-  return Boolean(l) && !launcherBlock(l);
+  return Boolean(l) && !launcherBlock(l) && !isLauncherNotLoggedIn(l);
 }

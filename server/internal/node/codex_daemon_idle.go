@@ -4,7 +4,8 @@ import (
 	"os"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
@@ -74,9 +75,7 @@ func (n *Node) codexHomeHasActiveTurn(home string) bool {
 				return nil, false, false, false
 			}
 			// Discovery may be using an earlier process snapshot.
-			procSnapshot.Lock()
-			procSnapshot.at = time.Time{}
-			procSnapshot.Unlock()
+			hostproc.InvalidateProcSnapshot()
 			procs, listed := checked()
 			writers, read := scanOpenRollouts(procs)
 			return writers, listed, read, true

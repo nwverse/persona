@@ -394,8 +394,9 @@ data class TodoRunRef(
 
 /**
  * What an ask wants from the owner. The to-do's own asks: decision, verify (Check the result), retry (a start that
- * failed), signin, steps_proposed, duplicate. A run's asks: question, plan, tool (an approval), secret, form. Open: a
- * newer hub may send other values.
+ * failed), signin, steps_proposed, duplicate. A run's asks: question, plan, tool (an approval), secret, form,
+ * terminal (it waits, no card can be answered here and it did not say what it asks: its terminal does). Open: a newer
+ * hub may send other values.
  */
 object OwnerAskKind {
     const val DECISION = "decision"
@@ -409,7 +410,8 @@ object OwnerAskKind {
     const val TOOL = "tool"
     const val SECRET = "secret"
     const val FORM = "form"
-    val ALL = listOf("decision", "verify", "retry", "signin", "steps_proposed", "duplicate", "question", "plan", "tool", "secret", "form")
+    const val TERMINAL = "terminal"
+    val ALL = listOf("decision", "verify", "retry", "signin", "steps_proposed", "duplicate", "question", "plan", "tool", "secret", "form", "terminal")
 }
 
 /**
@@ -451,6 +453,55 @@ object OwnerAskLockscreen {
 }
 
 /**
+ * Why a decision card's offer whose reason is unverified could not be verified, so the card can say what to do:
+ * agent_unknown, computer_offline and target_unresolved as on a plan's row (PlanUnverifiedCause); agent_settings, the
+ * agent's own settings decide its permission, so there is no mode Persona could grant; card_outdated, the task's
+ * conversation or folder is no longer the one the card was raised for. Closed: a client decodes a value a newer hub
+ * sends as unknown and shows its generic sentence. A value this app does not know decodes to Unknown with the raw
+ * value, and encodes back as it came.
+ */
+@Serializable(with = OfferUnverifiedCauseSerializer::class)
+sealed interface OfferUnverifiedCause {
+    val raw: String
+
+    data object AgentUnknown : OfferUnverifiedCause { override val raw: String = "agent_unknown" }
+    data object AgentSettings : OfferUnverifiedCause { override val raw: String = "agent_settings" }
+    data object ComputerOffline : OfferUnverifiedCause { override val raw: String = "computer_offline" }
+    data object TargetUnresolved : OfferUnverifiedCause { override val raw: String = "target_unresolved" }
+    data object CardOutdated : OfferUnverifiedCause { override val raw: String = "card_outdated" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : OfferUnverifiedCause
+
+    companion object {
+        val ALL: List<OfferUnverifiedCause> = listOf(OfferUnverifiedCause.AgentUnknown, OfferUnverifiedCause.AgentSettings, OfferUnverifiedCause.ComputerOffline, OfferUnverifiedCause.TargetUnresolved, OfferUnverifiedCause.CardOutdated)
+
+        fun of(raw: String): OfferUnverifiedCause = when (raw) {
+            "agent_unknown" -> OfferUnverifiedCause.AgentUnknown
+            "agent_settings" -> OfferUnverifiedCause.AgentSettings
+            "computer_offline" -> OfferUnverifiedCause.ComputerOffline
+            "target_unresolved" -> OfferUnverifiedCause.TargetUnresolved
+            "card_outdated" -> OfferUnverifiedCause.CardOutdated
+            else -> OfferUnverifiedCause.Unknown(raw)
+        }
+    }
+}
+
+object OfferUnverifiedCauseSerializer : KSerializer<OfferUnverifiedCause> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.OfferUnverifiedCause", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): OfferUnverifiedCause {
+        val raw = decoder.decodeString()
+        val value = OfferUnverifiedCause.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: OfferUnverifiedCause) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
  * The manager's permission offer for a writable continuation of this specific read-only assignment. An empty
  * allowed_modes blocks execution. Only the owner's explicit selection can authorize a new mode.
  */
@@ -466,6 +517,10 @@ data class TodoExecutionPermission(
     val source: String = "",
     @SerialName("allowed_modes") val allowedModes: List<String> = emptyList(),
     val reason: String? = null,
+    /**
+     * Why an offer whose reason is unverified could not be verified; omitted for any other reason.
+     */
+    @SerialName("unverified_cause") val unverifiedCause: OfferUnverifiedCause? = null,
     val workspace: String? = null,
     @SerialName("role_label") val roleLabel: String? = null,
 )
@@ -484,6 +539,25 @@ data class OwnerAskOption(
      */
     @SerialName("leads_to") val leadsTo: String? = null,
     @SerialName("execution_permission") val executionPermission: TodoExecutionPermission? = null,
+)
+
+/**
+ * One validated external http(s) link attached to an owner ask.
+ */
+@Serializable
+data class OwnerAskLink(
+    /**
+     * Human-readable label for the link.
+     */
+    val label: String = "",
+    /**
+     * Validated http(s) URL.
+     */
+    val url: String = "",
+    /**
+     * Optional link kind (preview, recording, report, dashboard, diff).
+     */
+    val kind: String? = null,
 )
 
 /**
@@ -534,6 +608,14 @@ data class OwnerAsk(
      */
     val options: List<OwnerAskOption>? = null,
     /**
+     * Validated external http(s) link for this ask, excluding self to-do links; absent when none.
+     */
+    val link: String? = null,
+    /**
+     * Validated external http(s) links for this ask; absent when none.
+     */
+    val links: List<OwnerAskLink>? = null,
+    /**
      * It can wait for the briefing: listed under Can wait, not counted. Written only when true.
      */
     @SerialName("can_wait") val canWait: Boolean? = null,
@@ -555,6 +637,28 @@ data class OwnerAsk(
      * holds no card for the run (its kind is then question).
      */
     val interaction: InteractionID? = null,
+)
+
+/**
+ * Server guard blocking completion of an open to-do. Open: a newer hub may send other values.
+ */
+object TodoCloseGuardCode {
+    const val OUTSIDE_DECISION_PENDING = "outside_decision_pending"
+    const val INVESTIGATION_REVIEW_REQUIRED = "investigation_review_required"
+    const val INVESTIGATION_FINDINGS_OPEN = "investigation_findings_open"
+    const val INVESTIGATION_HANDOFF_OPEN = "investigation_handoff_open"
+    val ALL = listOf("outside_decision_pending", "investigation_review_required", "investigation_findings_open", "investigation_handoff_open")
+}
+
+/**
+ * A server guard blocking completion of an open to-do; absent when completion is allowed or closed.
+ */
+@Serializable
+data class TodoCloseGuard(
+    /**
+     * Machine-readable reason code matching the server close guard.
+     */
+    val code: String = "",
 )
 
 /**
@@ -607,6 +711,10 @@ data class TodoSummary(
      * Its steps; absent when it has none.
      */
     val steps: TodoStepCount? = null,
+    /**
+     * Server close blocker; absent when completion is allowed or the to-do is closed.
+     */
+    @SerialName("close_guard") val closeGuard: TodoCloseGuard? = null,
 )
 
 /**
@@ -1086,6 +1194,10 @@ data class TodoDecidePush(
      * ask.
      */
     val options: List<String>? = null,
+    /**
+     * Validated external http(s) link for the decision, excluding self to-do links; absent when none or redacted.
+     */
+    val link: String? = null,
 )
 
 /**

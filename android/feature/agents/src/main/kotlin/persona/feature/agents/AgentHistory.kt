@@ -56,7 +56,7 @@ private fun scopedRootAgentList(
     if (preferences.range == AgentRange.Running)
         return projected(rows, settings)
     val history = rows.filter { !it.session.isLive && !(preferences.range == AgentRange.All && (it.session.isCodexTask || settings.nativePinned(it.session))) && settings.admitsHistory(it.session) && !(settings.hideBotmux && it.session.isBotmux) }
-    val filtered = history.filter { settings.quick.matches(it) }
+    val filtered = history.filter { !it.session.isCoveredBotHome(settings.coveredBotHomes) && settings.quick.matches(it) }
     val groups = filtered.groupBy { it.session.machineId to if (it.session.isCodexTask) repoOf(it.session.cwd, it.session.repoRoot).repo else it.session.cwd }.map { (project, members) ->
         val id = "history/${project.first}/${project.second}"
         val ordered = members.sortedWith(compareByDescending<AgentSession> { it.updatedAt }.thenBy { it.id })
@@ -93,7 +93,7 @@ private fun scopedRootAgentList(
         running.copy(machines = merged)
     } else running
     return withHistory.copy(groups = withHistory.groups + groups.map { it.second }, counts = AgentQuickFilter.entries.associateWith { filter ->
-        (running.counts[filter] ?: 0) + history.count { !it.isNestedSubtask && filter.matches(it) }
+        (running.counts[filter] ?: 0) + history.count { !it.isNestedSubtask && !it.session.isCoveredBotHome(settings.allCoveredBotHomes) && filter.matches(it) }
     })
 }
 

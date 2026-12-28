@@ -4,6 +4,7 @@
 // again), or Keep editing. Line endings and a byte order mark go back as the file had them.
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { t } from "../../../i18n";
+import { overlayAbove } from "../../../lib/overlay-open";
 import { ApiError } from "../../../lib/api";
 import { opErrorText, writeTextFile } from "../../../lib/file-ops";
 import { dirName, fileName, joinPath, type FileContent } from "../../../lib/files";
@@ -58,44 +59,65 @@ export function FileEdit({ mid, cwd, file, text, onDone }: {
   const how = useRef(editText(text)).current;
   const read = useRef<() => string>(() => how.body);
   const revision = useRef(file.revision);
+  const mountedRef = useRef(true);
+  const savingRef = useRef(false);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [asking, setAsking] = useState<null | "discard" | "changed" | "overwrite">(null);
   const lang = languageOf(file.name, how.body.slice(0, 200).split("\n")[0]);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
   const save = async (force = false) => {
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       const out = await writeTextFile(mid, file.path, cwd ?? "", fileText(read.current(), how), { revision: revision.current, sha256: await sha256Hex(text), ...(force ? { force: true } : {}) });
       revision.current = out.revision;
+      if (!mountedRef.current) return;
       toast(t("files-editor.saved"), "ok");
       onDone(true);
     } catch (e) {
+      if (!mountedRef.current) return;
       if (e instanceof ApiError && e.code === "file_changed") setAsking("changed");
       else toast(t("files-editor.save_failed", { error: opErrorText(e) }), "error");
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (mountedRef.current) setSaving(false);
     }
   };
 
   const saveCopy = async () => {
+    if (savingRef.current) return;
+    savingRef.current = true;
     setAsking(null);
     setSaving(true);
     try {
+      let lastExists: unknown;
       for (let i = 2; i < 100; i++) {
+        if (!mountedRef.current) return;
         const name = copyName(file.name, i);
         try {
           await writeTextFile(mid, joinPath(dirName(file.path), name), cwd ?? "", fileText(read.current(), how), { create: true });
+          if (!mountedRef.current) return;
           toast(t("files-editor.saved_as", { name }), "ok");
           return onDone(true);
         } catch (e) {
           if (!(e instanceof ApiError && e.code === "exists")) throw e;
+          lastExists = e;
         }
       }
+      if (lastExists) throw lastExists;
     } catch (e) {
+      if (!mountedRef.current) return;
       toast(t("files-editor.save_failed", { error: opErrorText(e) }), "error");
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (mountedRef.current) setSaving(false);
     }
   };
 
@@ -120,7 +142,7 @@ export function FileEdit({ mid, cwd, file, text, onDone }: {
       data-unsaved-edit={dirty || saving ? "" : undefined}
       onKeyDown={(e) => {
         if (e.key !== "Escape" || e.defaultPrevented || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || asking) return;
-        if ([...document.querySelectorAll("[role=menu],[role=dialog],[role=alertdialog]")].some((el) => !el.closest("[data-closing],[inert]"))) return;
+        if (overlayAbove(rootRef.current)) return;
         e.preventDefault();
         e.stopPropagation();
         if (saving) return;

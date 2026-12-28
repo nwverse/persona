@@ -11,7 +11,6 @@ import (
 	"github.com/nwverse/persona/sdk/go/kbdoc"
 	livealgo "github.com/nwverse/persona/server/extensions/recording/livealgo"
 	"github.com/nwverse/persona/server/extensions/recording/livealgo/wire"
-	matwire "github.com/nwverse/persona/server/extensions/recording/materialalgo/wire"
 	swprompt "github.com/nwverse/persona/server/extensions/recording/summarywriter/prompts"
 )
 
@@ -86,18 +85,15 @@ func (s *Service) TitleRecordings(ctx context.Context, max int) (int, error) {
 }
 
 func (s *Service) titleRecording(ctx context.Context, did kbdoc.DomainID, m *Meta, now time.Time) (bool, error) {
-	segRaw, err := s.loadPart(ctx, did, kbdoc.DocSegments)
+	segs, err := s.docs.TranscriptOfRecord(ctx, string(did))
 	if err != nil {
 		return false, err
 	}
-	var segs []matwire.RecordingSegment
-	if len(segRaw) > 0 {
-		if err := json.Unmarshal(segRaw, &segs); err != nil {
-			return false, err
-		}
-	}
 	var text []string
 	for _, sg := range segs {
+		if sg.Echo {
+			continue
+		}
 		if t := strings.Join(strings.Fields(sg.Text), " "); t != "" {
 			text = append(text, t)
 		}
@@ -113,14 +109,14 @@ func (s *Service) titleRecording(ctx context.Context, did kbdoc.DomainID, m *Met
 	if m.AITitleFrom == "live" {
 		in.Current = m.AITitle
 	}
-	owner := swprompt.Owner{Owner: s.ownerNameOrDefault(), Language: languagePromptName(m.Language)}
+	owner := swprompt.Owner{Owner: s.ownerNameOrDefault(), Language: languagePromptName(s.languageOf(m))}
 	raw, err := s.completeJSON(ctx, PurposeMeetingTitle, swprompt.TitleSystem(owner), swprompt.TitleUser(in), 300)
 	if err != nil {
 		if isModelOutage(err) || ctx.Err() != nil {
 			return false, err
 		}
 		// Even a failed call counts as a live-title attempt for throttling.
-		_ = s.bumpLiveTitleAttempt(ctx, did, now, m.Chars)
+		_ = s.bumpLiveTitleAttempt(ctx, did, now)
 		return true, err
 	}
 	var out struct {
@@ -128,7 +124,7 @@ func (s *Service) titleRecording(ctx context.Context, did kbdoc.DomainID, m *Met
 		Keep  bool   `json:"keep"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		_ = s.bumpLiveTitleAttempt(ctx, did, now, m.Chars)
+		_ = s.bumpLiveTitleAttempt(ctx, did, now)
 		return true, err
 	}
 	title := livealgo.TitleLine(out.Title)
@@ -147,7 +143,7 @@ func (s *Service) titleRecording(ctx context.Context, did kbdoc.DomainID, m *Met
 		named := cur.Title != "" || cur.Renamed != "" || calendarTitle(cur) != ""
 		if !settled && !named && title != "" && !(out.Keep && cur.AITitleFrom == "live" && cur.AITitle != "") {
 			cur.AITitle, cur.AITitleFrom = title, "live"
-			cur.Name = deriveName(cur, s.zoneFor(cur))
+			cur.Name = s.nameOf(cur)
 			cur.Updated = now.UTC()
 		}
 		rawMeta, merr := encodeMeta(cur)
@@ -168,7 +164,7 @@ func (s *Service) titleRecording(ctx context.Context, did kbdoc.DomainID, m *Met
 
 var errTitleSkipped = errors.New("live title skipped")
 
-func (s *Service) bumpLiveTitleAttempt(ctx context.Context, did kbdoc.DomainID, now time.Time, chars int) error {
+func (s *Service) bumpLiveTitleAttempt(ctx context.Context, did kbdoc.DomainID, now time.Time) error {
 	_, err := s.commit(ctx, "", func(attempt int) (kbdoc.Commit, error) {
 		cur, curRev, exists, rerr := s.loadMeta(ctx, did)
 		if rerr != nil {
@@ -179,7 +175,6 @@ func (s *Service) bumpLiveTitleAttempt(ctx context.Context, did kbdoc.DomainID, 
 		}
 		cur.LiveTitles++
 		cur.LiveTitleAt = now.UTC()
-		cur.LiveTitleChars = chars
 		rawMeta, merr := encodeMeta(cur)
 		if merr != nil {
 			return kbdoc.Commit{}, merr
