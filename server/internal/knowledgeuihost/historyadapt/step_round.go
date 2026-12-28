@@ -351,9 +351,9 @@ func (r *stepRound) request(ctx context.Context, now time.Time) (stepRequest, er
 		if err := s.checkGeneration(); err != nil {
 			return req, err
 		}
-		if s.paused(now) {
-			continue
-		}
+		// Refresh expired pauses without shifting the remaining sources.
+		// The program sees new references in each round.
+		s.paused(now)
 		v := s.view
 		for _, c := range s.chats {
 			v.Chats = append(v.Chats, c.view)
@@ -364,6 +364,18 @@ func (r *stepRound) request(ctx context.Context, now time.Time) (stepRequest, er
 		req.Page = &r.pending.view
 	}
 	return req, nil
+}
+
+// The program already supplied each deadline. Manual stops and expired
+// pauses have no future wake to return to the caller.
+func (r *stepRound) sourceWake(now time.Time) time.Time {
+	var wake time.Time
+	for _, s := range r.sources {
+		if s.view.State == history.HistoryPaused && s.until.After(now) && (wake.IsZero() || s.until.Before(wake)) {
+			wake = s.until
+		}
+	}
+	return wake
 }
 
 func (r *stepRound) exchange(ctx context.Context, now time.Time) (wake time.Time, err error) {
@@ -380,6 +392,10 @@ func (r *stepRound) exchange(ctx context.Context, now time.Time) (wake time.Time
 	if len(req.Sources) == 0 {
 		r.closed = true
 		return wake, nil
+	}
+	if !slices.ContainsFunc(req.Sources, func(s stepSource) bool { return s.State != history.HistoryPaused }) {
+		r.closed = true
+		return r.sourceWake(now), nil
 	}
 	data, err := json.Marshal(req)
 	if err != nil {
@@ -410,7 +426,7 @@ func (r *stepRound) accept(ctx context.Context, raw json.RawMessage, now time.Ti
 			return wake, errStep
 		}
 		r.closed = true
-		return wake, nil
+		return r.sourceWake(now), nil
 	case "anchors":
 		if r.pending != nil || op.Source == "" {
 			return wake, errStep

@@ -3,6 +3,8 @@ package historyadapt
 import (
 	"context"
 	"encoding/json"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -211,4 +213,175 @@ func TestStepRetryFirstEstimate(t *testing.T) {
 	if err := f.send(t.Context(), stepResponse{Op: "wait", Page: f.r.pending.view.Ref, UntilWait: f.now.Add(time.Minute)}); err != nil || f.c.previous.Stalls != 1 {
 		t.Fatal("treated the first estimate as progress", err)
 	}
+}
+
+// Issue two distinct approvals with identical public settings. Each
+// source owns a different archive, even for the same connector chat ID.
+func pairedSources(t *testing.T) *stepFixture {
+	t.Helper()
+	f := newStepFixture(t, "group")
+	f.h.config.Sources[0].RunLast = nil
+	cfg := f.h.config.Sources[0]
+	cfg.Name = "second-source"
+	f.h.config.Sources = append(f.h.config.Sources, cfg)
+	plan, _, err := f.h.assets.LoadPlan(cfg.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.Regenerate([]history.HistoryChat{{ID: "raw-thread", Kind: "group", Name: "private-name", Estimate: 37}}, f.now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plan.Approve(f.now); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.h.assets.Handoff(t.Context(), cfg.Name, f.owner, false, plan.ApprovedAt()); err != nil || !ok {
+		t.Fatal("handoff", err)
+	}
+	f.reopen(t)
+	archive := history.ArchiveSource{ID: cfg.Name, History: true, HistoryAnchors: true, HistoryLocalAnchors: true, HistoryPageLimit: 10}
+	if err := f.r.offer(t.Context(), archive, cfg, plan, f.owner, f.bind()); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func (f *stepFixture) pause(t *testing.T, index int, until time.Time) {
+	t.Helper()
+	c := f.r.sources[index].chats[0]
+	pace := &history.Pace{Stop: until.IsZero()}
+	if !pace.Stop {
+		pace.RetryAfterMS = until.Sub(f.now).Milliseconds()
+	}
+	f.h.answer = history.HistoryPage{Pace: pace}
+	if err := f.send(t.Context(), stepResponse{Op: "read", Chat: c.view.Ref}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.send(t.Context(), stepResponse{Op: "wait", Page: f.r.pending.view.Ref, UntilWait: until}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStepPausedSourceOrder(t *testing.T) {
+	f := pairedSources(t)
+	until := f.now.Add(time.Minute)
+	f.pause(t, 0, until)
+	req, err := f.r.request(t.Context(), f.now)
+	if err != nil || len(req.Sources) != 2 {
+		t.Fatalf("want both sources in place, got %d, err=%v", len(req.Sources), err)
+	}
+	a, b := req.Sources[0], req.Sources[1]
+	if !reflect.DeepEqual(a.Settings, b.Settings) || a.State != history.HistoryPaused || b.State == history.HistoryPaused {
+		t.Fatal("the pause must affect only the first of two identical sources")
+	}
+	for i, s := range req.Sources {
+		original := f.r.sources[i]
+		if s.Ref != original.view.Ref || len(s.Chats) != 1 || !reflect.DeepEqual(s.Chats[0], original.chats[0].view) {
+			t.Fatal("source moved or lost its chat", i)
+		}
+	}
+	f.h.answer = history.HistoryPage{}
+	if err := f.send(t.Context(), stepResponse{Op: "read", Chat: b.Chats[0].Ref}); err != nil {
+		t.Fatal("active source blocked", err)
+	}
+	if err := f.send(t.Context(), stepResponse{Op: "commit", Page: f.r.pending.view.Ref, Finish: true}); err != nil {
+		t.Fatal(err)
+	}
+	req, err = f.r.request(t.Context(), until)
+	if err != nil || len(req.Sources) != 2 || req.Sources[0].State == history.HistoryPaused || req.Sources[0].Ref != a.Ref {
+		t.Fatal("expired pause still active or source moved", err)
+	}
+}
+
+func TestStepDoneSourceWake(t *testing.T) {
+	f := pairedSources(t)
+	until := f.now.Add(3 * time.Minute)
+	f.pause(t, 0, until)
+	f.h.answer = history.HistoryPage{}
+	c := f.r.sources[1].chats[0]
+	if err := f.send(t.Context(), stepResponse{Op: "read", Chat: c.view.Ref}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.send(t.Context(), stepResponse{Op: "commit", Page: f.r.pending.view.Ref, Finish: true}); err != nil || c.previous.State != history.HistoryDone {
+		t.Fatal("other source did not finish", err)
+	}
+	wake, err := f.r.accept(t.Context(), json.RawMessage(`{"version":1,"round":"new-round","op":"done"}`), f.now)
+	if err != nil || !f.r.closed || !wake.Equal(until) {
+		t.Fatalf("done returned %v, want %v, err=%v", wake, until, err)
+	}
+}
+
+func TestStepAllSourcesPaused(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		first, second, want time.Duration
+	}{
+		{"earliest last", 5 * time.Minute, time.Minute, time.Minute},
+		{"earliest first", time.Minute, 5 * time.Minute, time.Minute},
+		{"manual and timed", 0, time.Minute, time.Minute},
+		{"manual only", 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := pairedSources(t)
+			deadline := func(d time.Duration) time.Time {
+				if d == 0 {
+					return time.Time{}
+				}
+				return f.now.Add(d)
+			}
+			f.pause(t, 0, deadline(tc.first))
+			f.pause(t, 1, deadline(tc.second))
+			// This round has no installed program. Any CallJSON would fail.
+			wake, err := f.r.exchange(t.Context(), f.now)
+			if err != nil || !f.r.closed || !wake.Equal(deadline(tc.want)) {
+				t.Fatalf("all paused returned %v, want %v, err=%v", wake, deadline(tc.want), err)
+			}
+		})
+	}
+}
+
+func TestStepPausedSourceOperations(t *testing.T) {
+	f := pairedSources(t)
+	f.searchPage(t, f.anchors())
+	until := f.now.Add(time.Minute)
+	f.pause(t, 0, until)
+	next := f.anchors()
+	next.Since = next.Since.Add(time.Hour)
+	f.h.beforeReturn = func() { t.Fatal("paused source was read") }
+	for _, op := range []stepResponse{next, {Op: "read", Chat: f.c.view.Ref}, {Op: "finish", Chat: f.c.view.Ref}} {
+		if err := f.send(t.Context(), op); err != errStep || f.r.pending != nil {
+			t.Fatalf("paused %s returned %v", op.Op, err)
+		}
+	}
+	f.now = until
+	if err := f.finish(t); err != nil {
+		t.Fatal("complete chat still blocked at deadline", err)
+	}
+}
+
+// Compare done with the minimum outstanding, non-manual pause.
+// No real timer or installed process is involved.
+func TestStepSourceWakeTimes(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		now := time.Unix(1000, 0).UTC()
+		r := stepRound{id: "r"}
+		var future []int
+		for _, n := range rapid.SliceOfN(rapid.IntRange(-3, 10), 0, 12).Draw(rt, "deadlines") {
+			s := &boundSource{view: stepSource{State: history.HistoryPaused}}
+			if n != 0 {
+				s.until = now.Add(time.Duration(n) * time.Minute)
+			}
+			if n > 0 {
+				future = append(future, n)
+			}
+			r.sources = append(r.sources, s)
+		}
+		var want time.Time
+		if len(future) > 0 {
+			want = now.Add(time.Duration(slices.Min(future)) * time.Minute)
+		}
+		wake, err := r.accept(t.Context(), json.RawMessage(`{"version":1,"round":"r","op":"done"}`), now)
+		if err != nil || !r.closed || !wake.Equal(want) {
+			rt.Fatal("incorrect wake", wake, want, err)
+		}
+	})
 }

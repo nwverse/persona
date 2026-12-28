@@ -58,9 +58,26 @@ func connectorFailure(code string, retry bool) error {
 func TestStepResultExamples(t *testing.T) {
 	for _, tc := range readResults(t).Cases {
 		t.Run(tc.Name, func(t *testing.T) {
-			f := newStepFixture(t, "group", history.HistoryChat{ID: "peer", Kind: "group"})
 			ctx := t.Context()
 			v := tc.Request.Page
+			if v == nil {
+				f := pairedSources(t)
+				f.pause(t, 0, f.now.Add(time.Minute))
+				req, err := f.r.request(ctx, f.now)
+				if err != nil || len(req.Sources) != 2 || req.Sources[0].State != tc.Request.Sources[0].State || req.Sources[1].State != tc.Request.Sources[1].State {
+					t.Fatal("source order or pause changed", err)
+				}
+				op := tc.Response
+				if op.Chat != tc.Request.Sources[1].Chats[0].Ref {
+					t.Fatal("expected a read on the second source")
+				}
+				op.Chat = req.Sources[1].Chats[0].Ref
+				if err := f.send(ctx, op); err != nil || !tc.Accept || f.r.pending.view.Chat != op.Chat || f.c.source.view.State != tc.After.State {
+					t.Fatal("active read changed the paused source", err)
+				}
+				return
+			}
+			f := newStepFixture(t, "group", history.HistoryChat{ID: "peer", Kind: "group"})
 			chat := tc.Request.Sources[0].Chats[0]
 			if chat.Positions != nil {
 				f = filteredStep(t)
@@ -77,7 +94,11 @@ func TestStepResultExamples(t *testing.T) {
 			}
 			q := stepResponse{Op: "read", Chat: f.c.view.Ref, Direction: v.Direction, Position: v.Position}
 			if v.Op == "anchors" {
-				f.h.searchErr = connectorFailure(v.Reason, false)
+				if v.Reason != "" {
+					f.h.searchErr = connectorFailure(v.Reason, false)
+				} else {
+					f.h.hits.Anchors = []history.HistoryAnchor{{Chat: "raw-thread", Position: "40", Mine: true, At: f.now}}
+				}
 				q = f.anchors()
 			} else if v.Reason != "" && !v.Deferred {
 				f.h.readErr = connectorFailure(v.Reason, v.RetryAfterMS > 0)
@@ -113,6 +134,9 @@ func TestStepResultExamples(t *testing.T) {
 				t.Fatal("no issued page", err)
 			}
 			page := f.r.pending.view
+			if v.Op == "anchors" && v.Reason == "" && (len(page.Messages) != 1 || page.Messages[0].Kind != v.Messages[0].Kind || page.Messages[0].Chat != f.c.view.Ref) {
+				t.Fatal("wrong search hit", page.Messages)
+			}
 			if page.Reason != v.Reason || page.RetryAfterMS != v.RetryAfterMS || page.Stop != v.Stop || page.Unreadable != v.Unreadable || page.Deferred != v.Deferred {
 				t.Fatalf("wrong page %+v", page)
 			}
@@ -148,8 +172,8 @@ func TestStepResultExamples(t *testing.T) {
 			case "search":
 				f.reopen(t)
 				search := f.c.source.view.Search
-				if len(search) != 1 || search[0].Partial != (tc.After.State == "partial") || search[0].Next != "" || f.c.complete() {
-					t.Fatal("credited refused range", search)
+				if len(search) != 1 || search[0].Partial != (tc.After.State == "partial") || search[0].Next != "" || f.c.complete() != (tc.After.State == "done") {
+					t.Fatal("wrong search coverage", search)
 				}
 			case "source":
 				if s.view.State != tc.After.State || f.send(ctx, stepResponse{Op: "read", Chat: s.chats[1].view.Ref}) == nil {
