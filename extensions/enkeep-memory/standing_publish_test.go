@@ -120,6 +120,10 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 			t.Fatalf("baseline %s view is empty", scene.name)
 		}
 	}
+	firstSet := a.publishedServed("")
+	if firstSet == nil || firstSet.params.Views == nil {
+		t.Fatal("baseline read did not own a per-served ViewSet")
+	}
 	if ids := resultIDs(readServedPage(t, a, servedScenes()[0].p)); !ids["synth-library-detail"] {
 		t.Fatal("main baseline should contain the synthetic personal detail")
 	}
@@ -170,6 +174,8 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 	a.waitWarmPool()
 	if got := a.publishedServed(""); got == nil || got.snap.State == nil || len(got.st.Entries) != 11 {
 		t.Fatalf("new served set was not installed: %+v", got)
+	} else if got.params.Views == nil || got.params.Views == firstSet.params.Views {
+		t.Fatal("new served set did not receive an independent ViewSet")
 	}
 	builtAtSwap := builds.Load()
 	for _, scene := range servedScenes() {
@@ -281,23 +287,36 @@ func TestServedPublishInvalidationDuringBackgroundBuildNotInstalled(t *testing.T
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var once sync.Once
+	var buildCalls atomic.Int32
 	restore := memsrc.SetStandingBuildHooksForTest(func() {
-		once.Do(func() { close(entered) })
-		<-release
+		if buildCalls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
 	}, nil)
 	defer restore()
 	a.changed(false, "curate")
 	<-entered
 	a.invalidateMemoryCaches("mark_wrong")
-	close(release)
-	a.waitWarmPool()
-	if got := a.publishedServed(""); got != nil {
-		t.Fatal("invalidated background build installed its served inputs")
+	readDone := make(chan struct{})
+	var ids map[string]bool
+	go func() {
+		defer close(readDone)
+		ids = resultIDs(readServedPage(t, a, memsrc.Params{}))
+	}()
+	select {
+	case <-readDone:
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("post-invalidation read waited for the pre-invalidation build")
 	}
-	ids := resultIDs(readServedPage(t, a, memsrc.Params{}))
 	if ids["synth-garden-01"] {
 		t.Fatal("post-invalidation read returned the entry removed from the new snapshot")
+	}
+	close(release)
+	a.waitWarmPool()
+	if got := a.publishedServed(""); got == nil {
+		t.Fatal("post-invalidation read did not publish its fresh served inputs")
 	}
 }
 
@@ -613,43 +632,51 @@ func TestRecallBuilderExitsWhileWarmIsBlockedAndNextBuildRuns(t *testing.T) {
 	a.waitWarmPool()
 }
 
-func TestWarmPoolHasSingleProductionCaller(t *testing.T) {
-	entries, err := os.ReadDir(".")
+func TestServedInputsStayOnTheirOwnWireAndViewSet(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "memory_source.go", nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Name.Name == "runWarmMemoryPoolWorker" {
-				continue
+	findFunc := func(name string) *ast.FuncDecl {
+		var found *ast.FuncDecl
+		ast.Inspect(file, func(n ast.Node) bool {
+			if fn, ok := n.(*ast.FuncDecl); ok && fn.Name.Name == name {
+				found = fn
 			}
-			ast.Inspect(fn, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				name := ""
-				switch fun := call.Fun.(type) {
-				case *ast.Ident:
-					name = fun.Name
-				case *ast.SelectorExpr:
-					name = fun.Sel.Name
-				}
-				if name == "warmMemoryPoolForSnapshot" {
-					t.Errorf("%s: %s calls warmMemoryPoolForSnapshot; only the background worker may do so", entry.Name(), fn.Name.Name)
-				}
-				return true
-			})
+			return true
+		})
+		return found
+	}
+	for _, name := range []string{"servedParams", "memoryPageCtx"} {
+		fn := findFunc(name)
+		if fn == nil {
+			t.Fatalf("%s not found", name)
 		}
+		ast.Inspect(fn, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if ok && (sel.Sel.Name == "wirePlaceIndexSnapshot" || sel.Sel.Name == "wireReader" ||
+				sel.Sel.Name == "frozenSelfCardSurfaceWithSnapshots") {
+				t.Errorf("%s reads a latest-state source %s instead of its served inputs", name, sel.Sel.Name)
+			}
+			return true
+		})
+	}
+	build := findFunc("buildServedInputs")
+	if build == nil {
+		t.Fatal("buildServedInputs not found")
+	}
+	newViewSet := false
+	ast.Inspect(build, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "NewViewSet" {
+				newViewSet = true
+			}
+		}
+		return true
+	})
+	if !newViewSet {
+		t.Fatal("served input construction does not allocate its own ViewSet")
 	}
 }
 

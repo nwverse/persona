@@ -2969,7 +2969,7 @@ func StandingEntriesWithContext(ctx context.Context, st *store.State, sum *profi
 		}
 	}
 
-	standingItems, _, _, preAudit, err := buildStandingItems(ctx, st, extras, nil, room, false, asOfDay, profileName, effectiveUnified, nonMainVerified, p.UnifiedLineSession, effSrc, wireBacking, wireAppKey, standWireOpts, p.ActiveSources, p.ExitQuarantine)
+	standingItems, _, _, preAudit, err := buildStandingItems(ctx, st, extras, nil, room, false, asOfDay, profileName, effectiveUnified, nonMainVerified, p.UnifiedLineSession, effSrc, wireBacking, wireAppKey, standWireOpts, p.ActiveSources, p.ExitQuarantine, p.Views)
 	if err != nil {
 		return nil, err
 	}
@@ -4210,7 +4210,7 @@ func pagePoolViewCtxWithQuarantine(ctx context.Context, st *store.State, sum *pr
 		}
 
 		var stageStats [6]int64
-		view := buildPoolRoomView(st, base, sum, extras, room, hub, asOfDay, profile, unifiedLine, nonMainVerified, session, bgEffSrc, wireBacking, wireAppKey, bgWireOpts, wantUnifiedMeta, activeSources, recallCatalog, q, &stageStats)
+		view := buildPoolRoomView(st, base, sum, extras, room, hub, asOfDay, profile, unifiedLine, nonMainVerified, session, bgEffSrc, wireBacking, wireAppKey, bgWireOpts, wantUnifiedMeta, activeSources, recallCatalog, q, &stageStats, viewSet)
 
 		buildElapsed := time.Since(buildStarted)
 		if _, slowBuild := diagThresholds(); coldBuild || buildElapsed >= slowBuild {
@@ -4540,6 +4540,7 @@ func buildStandingItems(
 	wireOpts *WireFoldOptions,
 	activeSources map[string]bool,
 	q *entry.ExitQuarantine,
+	viewSet *ViewSet,
 ) ([]item, map[string]bool, int, *WireApplicabilityAudit, error) {
 	profile = NormalizeStandingProfile(profile)
 	views := collectV05Views(extras)
@@ -4695,7 +4696,7 @@ func buildStandingItems(
 }
 
 // buildPoolRoomView computes the small room-specific standing overlay and exact Counts over a shared poolBase.
-func buildPoolRoomView(st *store.State, base *poolBase, sum *profile.Summary, extras []Extra, room int, hub bool, asOfDay, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, buildUnifiedMeta bool, activeSources map[string]bool, recallCatalog *RecallCatalogData, q *entry.ExitQuarantine, stats *[6]int64) *poolRoomView {
+func buildPoolRoomView(st *store.State, base *poolBase, sum *profile.Summary, extras []Extra, room int, hub bool, asOfDay, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, buildUnifiedMeta bool, activeSources map[string]bool, recallCatalog *RecallCatalogData, q *entry.ExitQuarantine, stats *[6]int64, viewSet *ViewSet) *poolRoomView {
 	profile = NormalizeStandingProfile(profile)
 	unifiedKey := unifiedAndClaimsCacheKey(unifiedLine, session, claimsSrc)
 	activeSrcKey := activeSourcesFingerprint(activeSources)
@@ -4716,7 +4717,7 @@ func buildPoolRoomView(st *store.State, base *poolBase, sum *profile.Summary, ex
 	}
 
 	standingStart, standingEv0, standingMS0 := time.Now(), st.EvidenceDiskReads(), st.MemberSummaryDiskReads()
-	standingItems, promotedIDs, promotedWithheld, _, _ := buildStandingItems(context.Background(), st, extras, base.profileIDs, room, hub, asOfDay, profile, unifiedLine, nonMainVerified, session, effSrc, wireBacking, wireAppKey, fusedWireOpts, activeSources, q)
+	standingItems, promotedIDs, promotedWithheld, _, _ := buildStandingItems(context.Background(), st, extras, base.profileIDs, room, hub, asOfDay, profile, unifiedLine, nonMainVerified, session, effSrc, wireBacking, wireAppKey, fusedWireOpts, activeSources, q, viewSet)
 	stats[0], stats[1], stats[2] = time.Since(standingStart).Milliseconds(), st.EvidenceDiskReads()-standingEv0, st.MemberSummaryDiskReads()-standingMS0
 	postStart, postEv0, postMS0 := time.Now(), st.EvidenceDiskReads(), st.MemberSummaryDiskReads()
 	if profile == StandingProfileNucleus4K && recallCatalog != nil {

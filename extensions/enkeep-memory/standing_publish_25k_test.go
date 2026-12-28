@@ -3,6 +3,10 @@ package main
 import (
 	"os"
 	"runtime"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,16 +14,40 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 )
 
+func servedStatusMiB(key string) float64 {
+	raw, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == key+":" {
+			kb, _ := strconv.ParseUint(fields[1], 10, 64)
+			return float64(kb) / 1024
+		}
+	}
+	return 0
+}
+
 func TestServedPublish25KMeasurements(t *testing.T) {
 	if os.Getenv("ENKEEP_SERVED_25K") != "1" {
 		t.Skip("set ENKEEP_SERVED_25K=1 to run the 25K memory/latency measurement")
 	}
+	const memoryLimitMiB = 320 // memguard default; not a measured online value
+	previousLimit := debug.SetMemoryLimit(memoryLimitMiB << 20)
+	defer debug.SetMemoryLimit(previousLimit)
+
 	a, c, _ := newServedPublishApp(t, 25000)
+	a.waitWarmPool()
 	readStart := time.Now()
 	first := readServedPage(t, a, memsrc.Params{Limit: 200})
 	coldMS := time.Since(readStart).Milliseconds()
 	if len(first.Entries) == 0 {
 		t.Fatal("empty initial page")
+	}
+	scenes := servedScenes()
+	for _, scene := range scenes {
+		readServedPage(t, a, scene.p)
 	}
 
 	const reads = 12
@@ -31,9 +59,8 @@ func TestServedPublish25KMeasurements(t *testing.T) {
 	}
 	var inputTotal time.Duration
 	for i := 0; i < 50; i++ {
-		gen := a.memCacheGeneration()
 		start := time.Now()
-		s, err := a.loadServedForRead(gen, memsrc.PagePoolGeneration(), "")
+		s, err := a.loadServedForRead("")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -42,6 +69,7 @@ func TestServedPublish25KMeasurements(t *testing.T) {
 	}
 
 	runtime.GC()
+	beforeRSS := servedStatusMiB("VmRSS")
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
 	var peak atomic.Uint64
@@ -67,24 +95,61 @@ func TestServedPublish25KMeasurements(t *testing.T) {
 			}
 		}
 	}()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	a.onWarmBuildError = func() error {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+		return nil
+	}
 	rebuildStart := time.Now()
-	publishServedState(a, c, servedPublishState(25000, "rebuild"))
-	a.warmMemoryPoolForSnapshot(c.Live.Snapshot().State)
+	c.St.Lock()
+	c.St.Replace(servedPublishState(25000, "rebuild"))
+	c.PublishBackground()
+	c.Publish()
+	c.St.Unlock()
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("rebuild did not start")
+	}
+	var viewWG sync.WaitGroup
+	for _, scene := range scenes {
+		viewWG.Add(1)
+		go func(scene servedScene) {
+			defer viewWG.Done()
+			readServedPage(t, a, scene.p)
+		}(scene)
+	}
+	viewWG.Wait()
+	close(release)
+	a.waitWarmPool()
 	rebuildMS := time.Since(rebuildStart).Milliseconds()
+	for _, scene := range scenes {
+		readServedPage(t, a, scene.p)
+	}
 	close(stop)
 	<-done
-	runtime.GC()
-	runtime.GC()
+	debug.FreeOSMemory()
 	var after runtime.MemStats
 	runtime.ReadMemStats(&after)
+	afterRSS := servedStatusMiB("VmRSS")
+	peakRSS := servedStatusMiB("VmHWM")
 
 	beforeMiB := float64(before.HeapAlloc) / (1024 * 1024)
 	peakMiB := float64(peak.Load()) / (1024 * 1024)
 	afterMiB := float64(after.HeapAlloc) / (1024 * 1024)
-	t.Logf("METRIC served_25k cold_ms=%d read_avg_ms=%.3f input_avg_us=%.3f heap_before_mib=%.1f heap_peak_mib=%.1f heap_after_mib=%.1f rebuild_ms=%d",
+	t.Logf("METRIC served_25k cold_ms=%d read_avg_ms=%.3f input_avg_us=%.3f heap_before_mib=%.1f heap_peak_mib=%.1f heap_after_mib=%.1f rss_before_mib=%.1f rss_after_mib=%.1f vmhwm_mib=%.1f mem_limit_mib=%d mem_limit_source=memguard_default views=%d rebuild_ms=%d",
 		coldMS, float64(readTotal.Microseconds())/reads/1000, float64(inputTotal.Microseconds())/50,
-		beforeMiB, peakMiB, afterMiB, rebuildMS)
+		beforeMiB, peakMiB, afterMiB, beforeRSS, afterRSS, peakRSS, memoryLimitMiB, len(scenes), rebuildMS)
 	if after.HeapAlloc > before.HeapAlloc+20<<20 {
 		t.Fatalf("steady heap grew by more than 20 MiB: before=%.1f after=%.1f", beforeMiB, afterMiB)
+	}
+	if beforeRSS > 0 && afterRSS > beforeRSS+20 {
+		t.Fatalf("steady RSS grew by more than 20 MiB: before=%.1f after=%.1f", beforeRSS, afterRSS)
 	}
 }
