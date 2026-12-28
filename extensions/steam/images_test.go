@@ -776,3 +776,124 @@ func TestFullVisualViewsAndUIImageConformance(t *testing.T) {
 		t.Fatal("expected clean error from ui.image when CDN is unreachable")
 	}
 }
+
+func TestImageProxyServeRetriesWhenCoalescedLeaderCancels(t *testing.T) {
+	pngBytes := syntheticPNG(t, 16, 8, color.RGBA{R: 50, G: 160, B: 90, A: 255})
+	synctest.Test(t, func(t *testing.T) {
+		var attempts atomic.Int32
+		firstStarted := make(chan struct{})
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if attempts.Add(1) == 1 {
+					close(firstStarted)
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"image/png"}},
+					Body:       io.NopCloser(bytes.NewReader(pngBytes)),
+					Request:    req,
+				}, nil
+			}),
+		}
+		proxy := newImageProxy(client, time.Now)
+		ref := appHeaderRef(firstApp)
+
+		ctxA, cancelA := context.WithCancel(t.Context())
+		defer cancelA()
+		type outcome struct {
+			img *wire.UIImage
+			err error
+		}
+		resA := make(chan outcome, 1)
+		go func() {
+			img, err := proxy.serve(ctxA, ref)
+			resA <- outcome{img, err}
+		}()
+
+		<-firstStarted
+
+		resB := make(chan outcome, 1)
+		go func() {
+			img, err := proxy.serve(t.Context(), ref)
+			resB <- outcome{img, err}
+		}()
+
+		// Wait until Waiter B is durably coalesced on Leader A's in-flight request.
+		synctest.Wait()
+		cancelA()
+
+		outA := <-resA
+		if outA.err == nil {
+			t.Fatal("expected canceled leader to return an error")
+		}
+		outB := <-resB
+		if outB.err != nil {
+			t.Fatalf("live waiter inherited canceled leader failure: %v", outB.err)
+		}
+		checked, err := wire.CheckImage(outB.img)
+		if err != nil || !bytes.Equal(checked.Data, pngBytes) {
+			t.Fatalf("live waiter got unexpected image: err=%v len=%d", err, len(checked.Data))
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("upstream attempts = %d, want 2", got)
+		}
+	})
+}
+
+func TestImageProxyFallbackArtworkRetriesWhenCoalescedLeaderCancels(t *testing.T) {
+	hashedPath := fmt.Sprintf("store_item_assets/steam/apps/%d/abc123def456/header.jpg", firstApp)
+	synctest.Test(t, func(t *testing.T) {
+		var attempts atomic.Int32
+		firstStarted := make(chan struct{})
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if attempts.Add(1) == 1 {
+					close(firstStarted)
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				body := fmt.Sprintf(`{"response":{"store_items":[{"appid":%d,"success":1,"assets":{"asset_url_format":"steam/apps/%d/${FILENAME}","header":"abc123def456/header.jpg"}}]}}`, firstApp, firstApp)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+					Request:    req,
+				}, nil
+			}),
+		}
+		proxy := newImageProxy(client, time.Now)
+		cand := imageCandidates{
+			appID: firstApp,
+			ref:   appHeaderRef(firstApp),
+			urls:  []string{assetCDNBase + "/" + standardHeaderPath(firstApp)},
+		}
+
+		ctxA, cancelA := context.WithCancel(t.Context())
+		defer cancelA()
+		resA := make(chan appArtwork, 1)
+		go func() {
+			resA <- proxy.fallbackArtwork(ctxA, cand)
+		}()
+
+		<-firstStarted
+
+		resB := make(chan appArtwork, 1)
+		go func() {
+			resB <- proxy.fallbackArtwork(t.Context(), cand)
+		}()
+
+		synctest.Wait()
+		cancelA()
+
+		<-resA
+		gotB := <-resB
+		if gotB.HeaderPath != hashedPath {
+			t.Fatalf("live waiter got fallback header path %q, want %q", gotB.HeaderPath, hashedPath)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("fallback store browse attempts = %d, want 2", got)
+		}
+	})
+}
