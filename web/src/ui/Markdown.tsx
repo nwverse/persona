@@ -5,7 +5,7 @@ import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import remarkMath from "remark-math";
 import type { Pluggable, PluggableList } from "unified";
 import { linkRoute, type LinkRoute } from "../lib/links";
-import { clickLink, linkHref, parseConversationScheme, prefetchLink, resolveConversationTarget, type ConversationSchemeRef } from "../lib/link-more";
+import { clickLink, linkHref, parseConversationScheme, prefetchLink, resolveConversationTarget } from "../lib/link-more";
 import { isMachineRef, isWindowsDrivePath, resolveRef, windowsFilePath } from "../lib/machine-refs";
 import { linkLine } from "../lib/file-links";
 import { defaultManager, sameManager, useLinkManager } from "../lib/manager-choice";
@@ -166,9 +166,8 @@ function Link({ href, children, mid, cwd, line, title: hover, detected, readOnly
       (label === route.id || label === href || label === `/todos/${route.id}`)) {
     return <CachedTodoLink {...link} id={route.id} manager={route.manager ?? manager} />;
   }
-  const bareSession = Boolean(sessionLink && href && label && bareSessionLabel(label, href, sessionLink));
-  if (sessionLink && href && (convRef || bareSession)) {
-    return <CachedSessionLink {...link} route={sessionLink} convRef={convRef ?? undefined} bare={bareSession} />;
+  if (sessionLink && href && label && bareSessionLabel(label, href, sessionLink)) {
+    return <CachedSessionLink {...link} route={sessionLink} />;
   }
   return <InlineLink {...link} />;
 }
@@ -227,51 +226,54 @@ function cachedConversation({ sessions, assistant, sessionSummaries }: State, { 
 
 // Without a title in the cache it says what it opens, never the id: a Persona chat, or a session on that computer
 // (#36373). A link to one message of either says so after the name.
-function CachedSessionLink({ route, convRef, bare = true, ...link }: InlineLinkProps & { route: SessionTarget; convRef?: ConversationSchemeRef; bare?: boolean }) {
+function CachedSessionLink({ route, ...link }: InlineLinkProps & { route: SessionTarget }) {
+  const convRef = link.href ? parseConversationScheme(link.href) : null;
   const view = useStore((s) => {
     const target = convRef ? resolveConversationTarget(convRef, link.manager, s) : route;
-    let name = "";
-    if (bare) {
-      if (target.kind === "conversation") {
-        const mgr = convRef ? (target.manager ?? defaultManager()) : (target.manager ?? link.manager);
-        const row = cachedConversation(s, target, mgr);
-        const title = row && conversationTitle(row);
-        name = title && title !== t("assistant-conversations.untitled") && title !== row.session_id ? title : t("ui-markdown.link_conversation");
-      } else {
-        const { mid, sid } = target;
-        const detail = sessionsOn(s.sessions, mid).find((row) => row.session_id === sid);
-        const listed = s.sessionSummaries.find((row) => row.machine_id === mid && row.session_id === sid);
-        // The paged list can update while an already opened chat still holds an older complete row.
-        const row = detail && (detail.rev ?? 0) >= (listed?.rev ?? 0) ? detail : listed;
-        name = row && !row.deleted ? sessionTitle(row) : t("ui-markdown.link_session", { machine: s.machines.find((m) => m.id === mid)?.name || mid });
-      }
+    if (target.kind === "conversation") {
+      const mgr = convRef ? (target.manager ?? defaultManager()) : (target.manager ?? link.manager);
+      const row = cachedConversation(s, target, mgr);
+      const title = row && conversationTitle(row);
+      const name = title && title !== t("assistant-conversations.untitled") && title !== row.session_id ? title : t("ui-markdown.link_conversation");
+      return { kind: target.kind, name };
     }
+    const { mid, sid } = target;
+    const detail = sessionsOn(s.sessions, mid).find((row) => row.session_id === sid);
+    const listed = s.sessionSummaries.find((row) => row.machine_id === mid && row.session_id === sid);
+    // The paged list can update while an already opened chat still holds an older complete row.
+    const row = detail && (detail.rev ?? 0) >= (listed?.rev ?? 0) ? detail : listed;
+    const name = row && !row.deleted ? sessionTitle(row) : t("ui-markdown.link_session", { machine: s.machines.find((m) => m.id === mid)?.name || mid });
+    return { kind: target.kind, name };
+  });
+  const glyph = view.kind === "agent" ? "agent" : "chat";
+  return <InlineLink {...link} glyph={glyph} hover={route.sid}>{route.at ? t("ui-markdown.link_message", { name: view.name }) : view.name}</InlineLink>;
+}
+
+function InlineLink({ href, hover, glyph, manager, children, draft }: InlineLinkProps) {
+  const convRef = href ? parseConversationScheme(href) : null;
+  const resolved = useStore((s) => {
+    if (!convRef) return null;
+    const target = resolveConversationTarget(convRef, manager, s);
     return {
       kind: target.kind,
       sid: target.sid,
       mid: target.kind === "agent" ? target.mid : (target.mid ?? ""),
       manager: target.kind === "conversation" ? (target.manager ?? "") : "",
-      name,
     };
   });
-  const glyph = link.draft ? undefined : view.kind === "agent" ? "agent" : "chat";
-  const content = bare ? (route.at ? t("ui-markdown.link_message", { name: view.name }) : view.name) : link.children;
-  return <InlineLink {...link} glyph={glyph} hover={bare ? route.sid : link.hover}>{content}</InlineLink>;
-}
-
-function InlineLink({ href, hover, glyph, manager, children, draft }: InlineLinkProps) {
+  const effectiveGlyph = draft ? glyph : resolved ? (resolved.kind === "agent" ? "agent" : "chat") : glyph;
   const title = textOf(children).trim();
   return (
     <a
       href={href ? linkHref(href, manager) : undefined}
       title={hover}
-      className={glyph ? "entity-link" : undefined}
+      className={effectiveGlyph ? "entity-link" : undefined}
       target="_blank"
       rel="noreferrer noopener"
       onClick={(e) => clickLink(e, href, title && title !== href ? title : undefined, manager)}
       onPointerEnter={draft ? undefined : () => prefetchLink(href, manager)}
     >
-      {glyph ? prefixGlyph(children, <Icon name={glyph} className="path-link-glyph" />) : children}
+      {effectiveGlyph ? prefixGlyph(children, <Icon name={effectiveGlyph} className="path-link-glyph" />) : children}
     </a>
   );
 }
