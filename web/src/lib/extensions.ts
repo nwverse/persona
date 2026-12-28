@@ -300,6 +300,8 @@ export interface HubExtensionDetail extends HubExtension {
   publisher?: string;
   homepage?: string;
   origin?: string;
+  /** Official provenance of the installed package. Only older managers omit the verdict. */
+  official_package?: boolean;
   previous_version?: string;
   /** hub.json's: switched and set up there only. */
   read_only?: boolean;
