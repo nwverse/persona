@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
+	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/todo/queuedplans"
 	"github.com/nwverse/persona/server/internal/db"
@@ -243,16 +244,9 @@ func (s *Service) setAdmissionDispatching(todoID string, active bool) {
 	s.tasks.mu.Lock()
 	defer s.tasks.mu.Unlock()
 	if active {
-		if s.tasks.admissionDispatching == nil {
-			s.tasks.admissionDispatching = map[string]int{}
-		}
-		s.tasks.admissionDispatching[todoID]++
-		return
-	}
-	if n := s.tasks.admissionDispatching[todoID]; n <= 1 {
-		delete(s.tasks.admissionDispatching, todoID)
+		livesnapshot.TrackInFlight(&s.tasks.admissionDispatching, todoID)
 	} else {
-		s.tasks.admissionDispatching[todoID] = n - 1
+		livesnapshot.ReleaseInFlight(s.tasks.admissionDispatching, todoID)
 	}
 }
 
@@ -540,10 +534,10 @@ func (s *Service) retryQueuedStart(ctx context.Context, p *TaskPlan, i int, pt P
 	attempted := &atomic.Bool{}
 	pt.Queue = &next
 	pt.launchAttempted = attempted
+	pt.dropInFlightLocked = startfailure.ChainDrop(pt.dropInFlightLocked, func() { livesnapshot.ReleaseInFlight(s.tasks.admissionDispatching, pt.TodoID) })
 	s.logf("task %s: admission queue: retrying start on %s", pt.TodoID, pt.Machine)
 	// The same kind of start the gate refused: a first start that now fails past the gate is told as one (#8092).
 	s.startPlanTaskAsync(p.ID, p.Conversation, i, pt, next.Retry, func() {
-		defer s.setAdmissionDispatching(pt.TodoID, false)
 		s.releaseOrphanedQueueClaim(pt, prev, attempted.Load())
 	})
 }
@@ -657,13 +651,6 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 	s.logf("task %s: admission queue: gave up after %d attempt(s) (queue=%s): %s", pt.TodoID, q.Attempt, cmp.Or(q.Key, "admission"), q.Reason)
 }
 
-// taskQueueStore lists recently updated or durably queued plans whose task blobs may hold admission queue records.
-type taskQueueStore interface {
-	TaskPlansQueued(ctx context.Context, since time.Time) ([]db.TaskPlanRow, error)
-}
-
-var _ taskQueueStore = (*db.DB)(nil)
-
 // queueCandidatePlans returns recently updated or durably queued started plans, from the database or the in-memory
 // store, without returning unrelated historical plans. Queue writes refresh updated_at; created_at may be older.
 func (s *Service) queueCandidatePlans(ctx context.Context) []*TaskPlan {
@@ -675,31 +662,7 @@ func (s *Service) queueCandidatePlans(ctx context.Context) []*TaskPlan {
 }
 
 func (s *Service) readQueueCandidatePlans(ctx context.Context) ([]*TaskPlan, error) {
-	st := s.store()
-	if st == nil {
-		s.tasks.mu.Lock()
-		out := make([]*TaskPlan, 0, len(s.tasks.plans))
-		for _, p := range s.tasks.plans {
-			cp := *p
-			cp.Tasks = append([]PlanTask(nil), p.Tasks...)
-			out = append(out, &cp)
-		}
-		s.tasks.mu.Unlock()
-		return out, nil
-	}
-	ev, ok := st.(taskQueueStore)
-	if !ok {
-		return nil, nil
-	}
-	rows, err := ev.TaskPlansQueued(ctx, time.Now().Add(-admissionQueueLookback))
-	if err != nil {
-		return nil, err
-	}
-	plans := make([]*TaskPlan, 0, len(rows))
-	for _, row := range rows {
-		plans = append(plans, planFromRow(row))
-	}
-	return plans, nil
+	return plansFromRows(s.tasks.planBook.Queued(ctx, s.store(), time.Now().Add(-admissionQueueLookback)))
 }
 
 // queuedTodoTasks uses the execution binding, including reused to-dos whose PlanID is empty
