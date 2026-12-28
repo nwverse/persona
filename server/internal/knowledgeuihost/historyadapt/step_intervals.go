@@ -150,25 +150,21 @@ func allCovered(chat stepChat, ps *history.PositionState) bool {
 }
 
 func (c *boundChat) complete() bool {
-	if c.source == nil || c.search != nil && c.search.next != "" {
+	if c.source == nil {
 		return false
 	}
 	end := c.view.Cutoff
-	for _, w := range c.searched {
-		if w[0].After(end) {
+	// Search intervals are inclusive. The old calendar periods meet at
+	// adjacent whole seconds. Only a completed remote range proves coverage.
+	for _, w := range c.source.view.Search {
+		if w.Local || !w.Done || w.Partial || !w.Until.After(end) {
+			continue
+		}
+		adjacent := !end.Equal(c.view.Cutoff) && end.Nanosecond() == 0 && w.Since.Sub(end) == time.Second
+		if w.Since.After(end) && !adjacent {
 			return false
 		}
-		if w[1].After(end) {
-			end = w[1]
-		}
+		end = w.Until
 	}
 	return !end.Before(c.source.start)
-}
-
-func (c *boundChat) recordSearch(w *searchWindow) {
-	c.search = w
-	if !w.local && w.next == "" {
-		c.searched = append(c.searched, [2]time.Time{w.since, w.until})
-		slices.SortFunc(c.searched, func(a, b [2]time.Time) int { return a[0].Compare(b[0]) })
-	}
 }

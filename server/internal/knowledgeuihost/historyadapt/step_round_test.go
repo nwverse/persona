@@ -41,6 +41,9 @@ func (h *pageHost) HistoryPage(_ context.Context, _ string, q history.HistoryQue
 }
 func (h *pageHost) HistoryAnchors(_ context.Context, _ string, q history.HistoryAnchorsQuery) (history.HistoryAnchors, error) {
 	h.search = q
+	if h.beforeReturn != nil {
+		h.beforeReturn()
+	}
 	return h.hits, nil
 }
 
@@ -55,7 +58,7 @@ type stepFixture struct {
 	final      func()
 }
 
-func newStepFixture(t *testing.T, kind string) *stepFixture {
+func newStepFixture(t *testing.T, kind string, extra ...history.HistoryChat) *stepFixture {
 	t.Helper()
 	ctx := t.Context()
 	s, err := kb.NewStore(t.TempDir())
@@ -74,7 +77,8 @@ func newStepFixture(t *testing.T, kind string) *stepFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Regenerate([]history.HistoryChat{{ID: "raw-thread", Kind: kind, Name: "private-name"}}, f.now); err != nil {
+	chats := append([]history.HistoryChat{{ID: "raw-thread", Kind: kind, Name: "private-name", Estimate: 37}}, extra...)
+	if err := p.Regenerate(chats, f.now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = p.Approve(f.now); err != nil {
@@ -99,7 +103,7 @@ func newStepFixture(t *testing.T, kind string) *stepFixture {
 		}
 		return fn()
 	}
-	if err := r.offer(ctx, history.ArchiveSource{ID: cfg.Name, History: true, HistoryAnchors: true, HistoryPageLimit: 10}, cfg, p, f.owner, fence, f.now); err != nil {
+	if err := r.offer(ctx, history.ArchiveSource{ID: cfg.Name, History: true, HistoryAnchors: true, HistoryLocalAnchors: true, HistoryPageLimit: 10}, cfg, p, f.owner, fence, f.now); err != nil {
 		t.Fatal(err)
 	}
 	f.r, f.c = r, r.sources[0].chats[0]
@@ -174,15 +178,20 @@ func TestStepRoundKeepsRawDataLocal(t *testing.T) {
 }
 
 func TestStepRetiredPage(t *testing.T) {
-	for _, reason := range []string{"switch account", "disable", "revoke", "restart", "replace during publication", "during read", "other writer", "selection edit"} {
+	for _, reason := range []string{"switch account", "disable", "revoke", "restart", "replace during publication", "replace during read", "account during read", "other writer", "selection edit"} {
 		t.Run(reason, func(t *testing.T) {
 			f := newStepFixture(t, "dm")
-			if reason == "during read" {
-				f.h.beforeReturn = func() { f.owner = "replacement" }
+			if reason == "replace during read" {
+				f.h.beforeReturn = func() { f.generation++ }
 				if f.send(t.Context(), stepResponse{Op: "read", Chat: f.c.view.Ref}) == nil || f.r.pending != nil {
 					t.Fatal("accepted stale source page")
 				}
 				return
+			}
+			if reason == "account during read" {
+				// A silent account change has no local generation signal.
+				// Only the last GET me can detect it.
+				f.h.beforeReturn = func() { f.owner = "replacement" }
 			}
 			op := f.issue(t)
 			switch reason {
@@ -357,7 +366,7 @@ func TestStepWaitPreservesCursor(t *testing.T) {
 func TestStepAnchorPaging(t *testing.T) {
 	f := newStepFixture(t, "group")
 	c := f.c
-	q := stepResponse{Op: "anchors", Chat: c.view.Ref, Since: c.view.Cutoff, Until: f.now}
+	q := stepResponse{Op: "anchors", Source: c.source.view.Ref, Since: c.view.Cutoff, Until: f.now}
 	f.h.hits = history.HistoryAnchors{More: true, Next: "secret", Anchors: []history.HistoryAnchor{{Chat: "raw-thread", Position: "55", Mine: true, At: f.now}}}
 	if err := f.send(t.Context(), q); err != nil {
 		t.Fatal(err)

@@ -88,47 +88,57 @@ func (a historyAssets) CommitPage(ctx context.Context, page assistantwire.KBHist
 	if page.Fence == nil || page.Window.Download != nil && !page.Media {
 		return ErrHistoryNotApproved
 	}
+	if page.SaveSearch != nil {
+		return a.publishPage(ctx, page, page.SaveSearch)
+	}
 	facts := HistoryChatFacts(page.Read.Source, page.Read.Chat)
 	id := ChatID(facts.Source, facts.ID)
 	if page.Next.Connector != page.Read.Source || page.Next.Source != facts.Source || string(page.Next.SourceID) != facts.ID {
 		return ErrHistoryNotApproved
 	}
 	_, err := a.writeHistory(ctx, page.Read, page.Messages, page.Window, func(publish func() (int, error)) (int, error) {
-		// Recheck the account after the last potentially slow consent read.
-		// Once locked, only the revision and local publication checks remain.
-		if ok, err := a.Handoff(ctx, page.Read.Source, page.Owner, page.Media, nil); err != nil || !ok {
-			return 0, ErrHistoryNotApproved
-		}
-		if _, err := a.Authorize(ctx, page.Read); err != nil {
-			return 0, err
-		}
-		if err := page.Fence(nil); err != nil {
-			return 0, err
-		}
-		s := a.e.Store
-		s.historyMu.Lock()
-		defer s.historyMu.Unlock()
-		if page.Revision != s.historyRevision || !a.active(ctx, page.Read.Source, page.Media) {
-			return 0, ErrHistoryNotApproved
-		}
-		previous, _, err := s.HistoryState(id)
-		if err != nil || !reflect.DeepEqual(previous, page.Previous) {
-			return 0, ErrHistoryNotApproved
-		}
 		var n int
-		err = page.Fence(func() error {
-			if ctx.Err() != nil {
-				return ctx.Err()
+		err := a.publishPage(ctx, page, func() error {
+			previous, _, err := a.HistoryState(id)
+			if err != nil || !reflect.DeepEqual(previous, page.Previous) {
+				return ErrHistoryNotApproved
 			}
-			added, err := publish()
+			n, err = publish()
 			if err != nil {
 				return err
 			}
-			n = added
 			page.Next.Written = previous.Written + n
 			return a.PutHistoryState(id, page.Next)
 		})
 		return n, err
 	})
 	return err
+}
+
+// Every page, including an empty source search, rechecks the owner after
+// the last consent lookup. Inside the lock all checks and writes are local.
+func (a historyAssets) publishPage(ctx context.Context, page assistantwire.KBHistoryCommit, publish func() error) error {
+	if ok, err := a.Handoff(ctx, page.Read.Source, page.Owner, page.Media, nil); err != nil || !ok {
+		return ErrHistoryNotApproved
+	}
+	if page.SaveSearch == nil {
+		if _, err := a.Authorize(ctx, page.Read); err != nil {
+			return err
+		}
+	}
+	if err := page.Fence(nil); err != nil {
+		return err
+	}
+	s := a.e.Store
+	s.historyMu.Lock()
+	defer s.historyMu.Unlock()
+	if page.Revision != s.historyRevision || !a.active(ctx, page.Read.Source, page.Media) {
+		return ErrHistoryNotApproved
+	}
+	return page.Fence(func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return publish()
+	})
 }

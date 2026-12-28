@@ -775,7 +775,18 @@ The private, versioned page exchange in `server/internal/knowledgeuihost/history
 existing API. Each answer can request one read, present a partition of one observed page, wait or end the round.
 It carries no archive authority. The host retains the real messages, account, chat IDs, raw boundaries and file paths.
 The extension receives round-local references, times, relative positions, owner and mention flags, limits and
-checkpoint facts. A version mismatch stops the exchange until the programs are updated.
+checkpoint facts. A reaction by the owner with a nonblank key can keep that row under the mine rule without
+opening a context window. A version mismatch stops the exchange until the programs are updated.
+
+The program chooses the source, time range, fill mode and page limit for a search. A single source page can
+contain hits from several approved chats. The host discards unrelated hits and gives each remaining hit a chat
+reference. It merges positions by chat before saving the boundary in the existing source anchor file. After a
+restart, the same range and fill mode can continue with a fresh reference for the saved cursor. A partial
+range does not prove coverage. The program decides when to fall back to backward reads.
+
+After binding the account, the host checks it once before each source read and once after the last grant
+lookup before committing. Preparing the next request and downloading media use local generation checks.
+An account change without a generation change is detected at the next identity check before publication.
 
 At the switch, the owner reviews delegation through the existing plan tool. For an already approved listing,
 the first confirmed resume records the handoff in that plan and leaves any stop intact. A separate resume can

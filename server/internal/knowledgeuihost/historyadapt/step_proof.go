@@ -18,14 +18,7 @@ type issuedPage struct {
 	body       []history.SourceMessage
 	older      string
 	positional bool
-	search     *searchWindow
-	hits       []history.PositionAnchor
-}
-
-type searchWindow struct {
-	since, until time.Time
-	local        bool
-	next, cursor string
+	search     *issuedSearch
 }
 
 type boundChat struct {
@@ -35,8 +28,6 @@ type boundChat struct {
 	previous history.HistoryState
 	view     stepChat
 	rules    history.KBHistoryAnchors
-	search   *searchWindow
-	searched [][2]time.Time
 }
 
 func (c *boundChat) checkpoint() assistantwire.KBHistoryCommit {
@@ -44,6 +35,7 @@ func (c *boundChat) checkpoint() assistantwire.KBHistoryCommit {
 	next.Source, next.SourceID, next.Connector = cmp.Or(c.read.Chat.Source, c.read.Source), history.HistoryChatID(c.read.Chat.ID), c.read.Source
 	plan := c.view.Plan
 	next.Plan = &plan
+	next.Positions = c.view.Positions
 	next.Mode = history.HistoryAnchorMode
 	if plan.Whole {
 		next.Mode = history.HistoryFull
@@ -56,29 +48,12 @@ func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, erro
 	c := p.chat
 	page := c.checkpoint()
 	v := p.view
-	if op.Page == "" || op.Page != v.Ref || v.Stop || v.RetryAfterMS > 0 || v.Stuck || v.Unreadable || v.Retry {
+	if op.Partial || op.Page == "" || op.Page != v.Ref || v.Stop || v.RetryAfterMS > 0 || v.Stuck || v.Unreadable || v.Retry {
 		return page, errStep
 	}
 	page.Next.Retries, page.Next.RetryLast, page.Next.Stalls, page.Next.ZeroYieldRetries = 0, 0, 0, 0
 	page.Next.RetryAt = time.Time{}
 	groups := [][]string{op.Keep, op.Context, op.Buffer, op.Drop}
-	if p.search != nil {
-		if op.Cover != nil || op.Finish || op.Keep != nil || op.Context != nil || op.Buffer != nil || op.Drop != nil {
-			return page, errStep
-		}
-		ps := copyPositions(c.view.Positions)
-		for _, a := range p.hits {
-			i, ok := slices.BinarySearchFunc(ps.Anchors, a.Pos, func(b history.PositionAnchor, v int64) int { return cmp.Compare(b.Pos, v) })
-			if !ok {
-				ps.Anchors = slices.Insert(ps.Anchors, i, a)
-			} else {
-				ps.Anchors[i].Mine = ps.Anchors[i].Mine || a.Mine
-				ps.Anchors[i].MentionChecked = ps.Anchors[i].MentionChecked || a.MentionChecked
-			}
-		}
-		page.Next.Positions = ps
-		return page, nil
-	}
 	class := make(map[string]int)
 	for group, refs := range groups {
 		for _, ref := range refs {
@@ -179,6 +154,9 @@ func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, erro
 				filter.OlderMention = max(filter.OlderMention, plan.MentionContext-i)
 			}
 		}
+		// A reaction keeps this row alone, even outside a positional
+		// window. It never contributes to either context distance.
+		direct = direct || c.reacted(body[i])
 		if m.At.Before(c.view.Cutoff) {
 			direct, nearMine, nearMention, unresolved = false, false, false, false
 		}

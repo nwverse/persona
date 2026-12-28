@@ -34,13 +34,16 @@ type stepRound struct {
 	closed   bool
 }
 type boundSource struct {
-	view   stepSource
-	config history.KBHistorySource
-	start  time.Time
-	owner  string
-	media  bool
-	fence  func(func() error) error
-	chats  []*boundChat
+	view     stepSource
+	config   history.KBHistorySource
+	start    time.Time
+	owner    string
+	media    bool
+	fence    func(func() error) error
+	chats    []*boundChat
+	cutoff   time.Time
+	personal map[string]*boundChat
+	progress searchProgress
 }
 
 func openSteps(ctx context.Context, h knowledgeuihost.Host, slot extmgr.Installation, now time.Time) (*stepRound, error) {
@@ -108,7 +111,7 @@ func (r *stepRound) offer(ctx context.Context, archive history.ArchiveSource, cf
 			limit = min(limit, v)
 		}
 	}
-	s := &boundSource{config: cfg, owner: owner, start: now, media: archive.Media && cfg.Media.Allows(), fence: fence,
+	s := &boundSource{personal: make(map[string]*boundChat), config: cfg, owner: owner, start: now, media: archive.Media && cfg.Media.Allows(), fence: fence,
 		view: stepSource{Ref: rand.Text(), Limit: limit, Anchors: archive.HistoryAnchors, Local: archive.HistoryLocalAnchors, Settings: cfg}}
 	if err := r.current(ctx, s); err != nil {
 		return err
@@ -132,7 +135,7 @@ func (r *stepRound) offer(ctx context.Context, archive history.ArchiveSource, cf
 			return err
 		}
 		c := &boundChat{source: s, read: read, id: textfmt.SafeID(filing + "-" + chat.ID), rules: rules.Anchors(cfg.Name, filing),
-			view: stepChat{Ref: rand.Text(), Plan: need, Cutoff: r.assets.CutoffFor(need.Days).UTC()}}
+			view: stepChat{Ref: rand.Text(), Kind: chat.Kind, Estimate: chat.Estimate, Plan: need, Cutoff: r.assets.CutoffFor(need.Days).UTC()}}
 		if err := r.load(c, ""); err != nil {
 			return err
 		}
@@ -140,10 +143,26 @@ func (r *stepRound) offer(ctx context.Context, archive history.ArchiveSource, cf
 		refs[chat.ID] = c.view.Ref
 		r.chats[c.view.Ref] = c
 		s.chats = append(s.chats, c)
+		if need.Personal && !c.previous.Finished() {
+			s.personal[chat.ID] = c
+		}
 	}
 	s.view.Settings.Name = ""
 	s.view.Settings.RunLast = chatRefs(cfg.RunLast, refs)
 	s.view.Settings.DeferChats = chatRefs(cfg.DeferChats, refs)
+	for _, ref := range s.view.Settings.DeferChats {
+		delete(s.personal, r.chats[ref].read.Chat.ID)
+	}
+	for _, c := range s.personal {
+		if s.cutoff.IsZero() || c.view.Cutoff.Before(s.cutoff) {
+			s.cutoff = c.view.Cutoff
+		}
+	}
+	if s.view.Anchors && len(s.personal) > 0 {
+		if err := s.loadSearch(r.assets.DataDir()); err != nil {
+			return err
+		}
+	}
 	r.sources = append(r.sources, s)
 	return nil
 }
@@ -187,7 +206,8 @@ func (r *stepRound) load(c *boundChat, before string) error {
 		}
 		v.Before = before
 	}
-	v.State, v.Positions = st.State, st.Positions
+	v.State, v.Positions, v.Read = st.State, st.Positions, st.Read
+	v.Interrupted = st.State == history.HistoryPaused && (st.LastError == "stopped" || st.LastError == "source_stop")
 	v.RetryAt, v.Retries, v.Stalls, v.ZeroYield, v.RetryLast = st.RetryAt.UTC(), st.Retries, st.Stalls, st.ZeroYieldRetries, st.RetryLast
 	v.Ring, v.Older, v.OlderMention = nil, 0, 0
 	if f := st.Filter; f != nil {
@@ -198,6 +218,9 @@ func (r *stepRound) load(c *boundChat, before string) error {
 	}
 	return nil
 }
+
+// A non-nil callback takes only the local process and feed locks.
+func (s *boundSource) checkGeneration() error { return s.fence(func() error { return nil }) }
 
 func (r *stepRound) current(ctx context.Context, s *boundSource) error {
 	cfg := r.host.History(ctx)
@@ -211,6 +234,15 @@ func (r *stepRound) current(ctx context.Context, s *boundSource) error {
 	if ok, err := r.assets.Handoff(ctx, s.config.Name, s.owner, s.media, nil); err != nil || !ok {
 		return history.ErrHistoryNotApproved
 	}
+	if r.assets.HistoryRevision() != r.revision {
+		return history.ErrHistoryNotApproved
+	}
+	return nil
+}
+
+// Resolve identity only just before the source call. The other remote
+// lookup belongs to publishPage, after downloads and the last grant read.
+func (r *stepRound) beforeRead(s *boundSource) error {
 	if err := s.fence(nil); err != nil {
 		return err
 	}
@@ -238,6 +270,9 @@ func (r *stepRound) request(ctx context.Context, now time.Time) (stepRequest, er
 	}
 	for _, s := range r.sources {
 		if err := r.current(ctx, s); err != nil {
+			return req, err
+		}
+		if err := s.checkGeneration(); err != nil {
 			return req, err
 		}
 		v := s.view
@@ -293,7 +328,18 @@ func (r *stepRound) accept(ctx context.Context, raw json.RawMessage, now time.Ti
 		}
 		r.closed = true
 		return wake, nil
-	case "read", "anchors":
+	case "anchors":
+		if r.pending != nil || op.Source == "" {
+			return wake, errStep
+		}
+		for _, s := range r.sources {
+			if s.view.Ref == op.Source {
+				r.pending, err = r.anchors(ctx, s, op, now)
+				return wake, err
+			}
+		}
+		return wake, errStep
+	case "read":
 		c := r.chats[op.Chat]
 		if c == nil || r.pending != nil {
 			return wake, errStep
@@ -301,10 +347,7 @@ func (r *stepRound) accept(ctx context.Context, raw json.RawMessage, now time.Ti
 		if err := r.authorized(ctx, c); err != nil {
 			return wake, err
 		}
-		p, err := r.read(ctx, c, op, now)
-		if err == nil {
-			r.pending = p
-		}
+		r.pending, err = r.read(ctx, c, op)
 		return wake, err
 	case "wait":
 		if !op.UntilWait.After(now) {
@@ -322,6 +365,12 @@ func (r *stepRound) accept(ctx context.Context, raw json.RawMessage, now time.Ti
 	p := r.pending
 	if p == nil || p.view.Ref != op.Page {
 		return time.Time{}, errStep
+	}
+	if p.search != nil {
+		if op.Op == "wait" {
+			return wake, nil
+		}
+		return wake, r.commitSearch(ctx, p, op, now)
 	}
 	c := p.chat
 	if err := r.authorized(ctx, c); err != nil {
@@ -353,11 +402,11 @@ func (r *stepRound) accept(ctx context.Context, raw json.RawMessage, now time.Ti
 	page.Next.UpdatedAt = now.UTC()
 	if page.Media && len(page.Messages) > 0 {
 		page.Window.Download = func(ctx context.Context, ref string) (history.Media, error) {
-			if err := r.authorized(ctx, c); err != nil {
+			if r.authorized(ctx, c) != nil || c.source.checkGeneration() != nil {
 				return history.Media{}, history.ErrHistoryNotApproved
 			}
 			m, err := r.host.ArchiveMedia(ctx, c.read.Source, ref)
-			if r.authorized(ctx, c) != nil {
+			if r.authorized(ctx, c) != nil || c.source.checkGeneration() != nil {
 				return history.Media{}, history.ErrHistoryNotApproved
 			}
 			return m, err
@@ -367,11 +416,8 @@ func (r *stepRound) accept(ctx context.Context, raw json.RawMessage, now time.Ti
 		return time.Time{}, err
 	}
 	r.pending = nil
-	if p.search != nil && op.Op == "commit" {
-		c.recordSearch(p.search)
-	}
 	before := c.view.Before
-	if !p.positional && p.search == nil && op.Op == "commit" {
+	if !p.positional && op.Op == "commit" {
 		before = p.view.Next
 	}
 	return wake, r.load(c, before)

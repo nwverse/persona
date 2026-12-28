@@ -164,7 +164,7 @@ func TestStepContextProof(t *testing.T) {
 func TestStepCertifiedDeletion(t *testing.T) {
 	at := time.Unix(777, 0)
 	c := &boundChat{view: stepChat{Plan: history.ReadPlan{Read: true, Personal: true, Mine: true, Context: 1}, Cutoff: at, Positions: &history.PositionState{Anchors: []history.PositionAnchor{{Pos: 5, Mine: true, At: at}}}}, source: &boundSource{start: at.Add(time.Hour)}}
-	c.recordSearch(&searchWindow{since: at, until: c.source.start})
+	c.source.view.Search = []stepSearch{{Since: at, Until: c.source.start, Done: true}}
 	lo, hi := int64(4), int64(6)
 	p := issuedPage{chat: c, positional: true, view: stepPage{Op: "read", Ref: "p", Deferred: true, Reason: "history_around_incomplete", ProvenLo: &lo, ProvenHi: &hi}}
 	op := stepResponse{Page: "p", Cover: &[2]int64{4, 6}, Finish: true}

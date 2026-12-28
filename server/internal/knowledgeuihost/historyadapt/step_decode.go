@@ -52,9 +52,9 @@ func decodeStep(raw []byte, round string) (stepResponse, error) {
 	case "read":
 		allowed += " chat limit before direction position"
 	case "anchors":
-		allowed += " chat limit before since until local"
+		allowed += " source limit before since until local"
 	case "commit":
-		allowed += " page keep context buffer drop cover finish"
+		allowed += " page keep context buffer drop cover finish partial"
 	case "wait":
 		allowed += " page wake_at"
 	case "done":
