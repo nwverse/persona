@@ -641,6 +641,7 @@ export function runIndexConfirmScannedPairing(host: IndexPairingHost, value: str
     });
   } catch (err) {
     host.setConfirmingScan(false);
+    if (revision === host.getScanRevision()) host.setScanning(false);
     throw err as Error;
   }
 }
@@ -735,7 +736,7 @@ export async function runIndexConnectPairing(host: IndexPairingHost): Promise<vo
     host.setVerifyingTrust?.(true);
     host.model.busy = false;
     const cancelTrust = (): void => {
-      if (!current()) return;
+      if (!host.stillSamePairingRevision()) return;
       host.setVerifyingTrust?.(false);
       host.pairSsh.cancelAttempt();
     };
@@ -747,15 +748,16 @@ export async function runIndexConnectPairing(host: IndexPairingHost): Promise<vo
       secondaryButton: {
         value: tr('trust'),
         action: () => {
-          if (!current()) return;
+          if (!host.stillSamePairingRevision()) return;
           host.setVerifyingTrust?.(false);
-          void host.redeemPairing(pairing, target, current);
+          if (current()) void host.redeemPairing(pairing, target, current);
         }
       }
     });
   } catch (error) {
-    if (!current()) return;
+    if (!host.stillSamePairingRevision()) return;
     host.setVerifyingTrust?.(false);
+    if (!current()) return;
     host.pairSsh.cancelAttempt();
     host.onPairFailure(error as Error);
   } finally {

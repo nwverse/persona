@@ -209,7 +209,7 @@ test('Pairing callbacks guard stale trust/cancel/catch mutations and clear scanA
   // 1. Stale trust dialog callbacks & catch never mutate a reopened attempt.
   let dialog, rejectInspect, inspectCalled = 0;
   let verifying = false, cancels = 0, failures = 0, redeems = 0;
-  let activeAttempt = true;
+  let activeAttempt = true, sameSheet = true, scanning = false, scanRev = 0;
   const fns = compile({
     tr: k => k,
     canIUse: () => true,
@@ -230,13 +230,14 @@ test('Pairing callbacks guard stale trust/cancel/catch mutations and clear scanA
         : new Promise((_, rej) => { rejectInspect = rej; }) })
     },
     address: 'persona://pair?url=https://hub.example', pairCode: '', accessID: '', accessSecret: '',
-    getScanning: () => false, setScanning() {}, nextScanRevision: () => 1, getScanRevision: () => 1,
+    getScanning: () => scanning, setScanning: v => { scanning = v; },
+    nextScanRevision: () => ++scanRev, getScanRevision: () => scanRev,
     getConfirmingScan: () => false, setConfirmingScan() {},
     setVerifyingTrust: v => { verifying = v; },
     setScanAllowWide() {},
-    isPhotoActive: () => true, isScanActive: () => true,
+    isPhotoActive: () => sameSheet, isScanActive: () => sameSheet,
     isConnectCurrent: () => activeAttempt,
-    stillSamePairingRevision: () => activeAttempt,
+    stillSamePairingRevision: () => sameSheet,
     onScannedConfirmed() {},
     redeemPairing: async () => { redeems++; },
     onPairFailure: () => { failures++; }
@@ -244,6 +245,7 @@ test('Pairing callbacks guard stale trust/cancel/catch mutations and clear scanA
   await fns.runIndexConnectPairing(baseHost());
   assert.equal(verifying, true);
   activeAttempt = false;
+  sameSheet = false;
   dialog.cancel();
   dialog.primaryButton.action();
   dialog.secondaryButton.action();
@@ -251,16 +253,30 @@ test('Pairing callbacks guard stale trust/cancel/catch mutations and clear scanA
   assert.equal(cancels, 0);
   assert.equal(redeems, 0);
 
+  // Reconnect (same sheet open, stale connectionGeneration) still clears verifyingTrust without redeeming.
+  sameSheet = true;
+  dialog.secondaryButton.action();
+  assert.equal(verifying, false);
+  assert.equal(redeems, 0);
+  verifying = true;
+  dialog.cancel();
+  assert.equal(verifying, false);
+  assert.equal(cancels, 1);
+
+  verifying = true;
+  cancels = 0;
   activeAttempt = true;
+  sameSheet = true;
   const inflight = fns.runIndexConnectPairing(baseHost());
   activeAttempt = false;
+  sameSheet = false;
   rejectInspect(new Error('late_error'));
   await inflight;
   assert.equal(verifying, true);
   assert.equal(cancels, 0);
   assert.equal(failures, 0);
 
-  // 2. scanAllowWide resets in finally if showAlertDialog throws.
+  // 2. scanAllowWide and scanning both reset even when nextScanRevision advances inside runIndexConfirmScannedPairing.
   const wideStates = [];
   const throwingFns = compile({
     tr: k => k,
@@ -272,11 +288,13 @@ test('Pairing callbacks guard stale trust/cancel/catch mutations and clear scanA
     classifyUnrecognizedPairQr: () => 'phone_pair_qr_unrecognized',
     Pairing: { parse: () => { throw new Error('boom'); }, manual: () => ({}) }
   });
+  sameSheet = true;
   const throwHost = baseHost();
   throwHost.setScanAllowWide = v => wideStates.push(v);
   throwHost.uiContext.showAlertDialog = () => { throw new Error('dialog_failed'); };
   await throwingFns.runIndexChoosePairingPhoto(throwHost, true, true);
   assert.deepEqual(wideStates, []);
+  assert.equal(scanning, false);
   wideStates.length = 0;
   const dialogThrowFns = compile({
     tr: k => k,
@@ -293,10 +311,14 @@ test('Pairing callbacks guard stale trust/cancel/catch mutations and clear scanA
   throwHost.setConfirmingScan = v => { confirming = v; };
   await dialogThrowFns.runIndexChoosePairingPhoto(throwHost, true, true);
   assert.deepEqual(wideStates, [true, false]);
+  assert.equal(confirming, false);
+  assert.equal(scanning, false);
 
-  // 3. Index.ets pairingHost captures attempt identity eagerly and onClose cancels immediately.
+  // 3. Index.ets pairingHost separates sameScope (dialogs/password) from sameAttempt (redeem/connect).
   const indexSrc = readFileSync(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
   assert.match(indexSrc, /private pairingHost\(\): IndexPairingHost \{\s*const model = this\.model, revision = this\.pairingRevision;\s*const generation = model\.connectionGeneration\(\), scope = model\.scope\(\);/);
+  assert.match(indexSrc, /const sameScope = \(\): boolean => sameSheet\(\) && model\.scope\(\) === scope;/);
+  assert.match(indexSrc, /isPasswordActive: \(addr: string\): boolean => sameScope\(\) && this\.pairByPassword && this\.address === addr,/);
   assert.match(indexSrc, /onClose: \(\) => \{\s*this\.pairingRevision\+\+; this\.scanRevision\+\+; phonePasswordLogin\.cancel\(\); this\.pairSsh\.cancelAttempt\(\);/);
   const previewSrc = readFileSync(new URL('../entry/src/main/ets/components/PhonePairPreview.ets', import.meta.url), 'utf8');
   assert.match(previewSrc, /if \(this\.lifetime !== lifetime\) return;\s*if \(this\.owner === owner\) this\.owner = 0;/);

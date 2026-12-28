@@ -1736,6 +1736,7 @@ struct Index {
     const model = this.model, revision = this.pairingRevision;
     const generation = model.connectionGeneration(), scope = model.scope();
     const sameSheet = (): boolean => this.model === model && this.showSheet && this.sheetKind === 'connect' && revision === this.pairingRevision;
+    const sameScope = (): boolean => sameSheet() && model.scope() === scope;
     const sameAttempt = (): boolean => sameSheet() && model.owns(generation, scope);
     return {
       uiContext: this.windowUI(),
@@ -1755,13 +1756,13 @@ struct Index {
       setConfirmingScan: (v: boolean): void => { this.confirmingScan = v; if (!v) this.scanAllowWide = false; },
       setVerifyingTrust: (v: boolean): void => { this.verifyingTrust = v; },
       setScanAllowWide: (v: boolean): void => { this.scanAllowWide = v; },
-      isPasswordActive: (addr: string): boolean => sameAttempt() && this.pairByPassword && this.address === addr,
+      isPasswordActive: (addr: string): boolean => sameScope() && this.pairByPassword && this.address === addr,
       isScanActive: (rev: number): boolean => {
         const modeOk = this.scanAllowWide ? true : this.compactPairing() && !this.pairByPassword && !this.pairManually;
-        return sameAttempt() && modeOk && this.confirmingScan && this.scanRevision === rev;
+        return sameScope() && modeOk && this.confirmingScan && this.scanRevision === rev;
       },
       isPhotoActive: (rev: number): boolean =>
-        sameAttempt() && rev === this.scanRevision && (!this.compactPairing() || !this.pairByPassword),
+        sameScope() && rev === this.scanRevision && (!this.compactPairing() || !this.pairByPassword),
       isConnectCurrent: (addr: string, code: string, aid: string, asec: string): boolean =>
         sameAttempt() && this.pairAccessID === aid && this.pairAccessSecret === asec &&
         this.address === addr && this.pairCode === code,
