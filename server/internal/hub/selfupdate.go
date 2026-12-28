@@ -181,31 +181,20 @@ func BootRecoveryForTest(dir string, build int64) (bool, error) {
 	}).Recover()
 }
 
-// Offline keeps the full list for controlled cutover diagnostics.
-func (a hubActivity) Offline(ids []string) []string {
-	missing, _ := a.Reconnections(ids)
-	return missing
-}
-
-func (a hubActivity) Reconnections(ids []string) (missing, blocked []string) {
-	nodes := make([]updateprogram.NodeConnection, 0, len(ids))
-	for _, id := range ids {
-		m := a.h.localMachine(id)
-		if m == nil {
-			continue // gone from the config: nothing to wait for
-		}
-		m.mu.Lock()
-		kind := m.kind()
-		if m.snap != nil {
-			// During a Link switch the Hub's entry can change before the manager starts using it.
-			kind = m.snap.Kind
-		}
-		// A manager waiting for a node during warm start reports it online with a WarmUntil.
-		on := m.online && m.warmUntil.IsZero()
-		m.mu.Unlock()
-		nodes = append(nodes, updateprogram.NewNodeConnection(id, kindName(kind), on))
+// NodeConnection is how computer id is connected now; false once it is gone from the configuration.
+func (a hubActivity) NodeConnection(id string) (updateprogram.NodeConnection, bool) {
+	m := a.h.localMachine(id)
+	if m == nil {
+		return updateprogram.NodeConnection{}, false
 	}
-	return updateprogram.MissingNodes(nodes)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	kind := m.kind()
+	if m.snap != nil {
+		kind = m.snap.Kind // during a Link switch the Hub's entry can change before the manager starts using it
+	}
+	// A manager still waiting for a node reports it online, with a WarmUntil.
+	return updateprogram.NewNodeConnection(id, kindName(kind), m.online && m.warmUntil.IsZero()), true
 }
 
 // su is a hub-selfupdate text in l.

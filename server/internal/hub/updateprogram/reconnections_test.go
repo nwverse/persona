@@ -22,7 +22,7 @@ func TestMissingNodesByConnectionKind(t *testing.T) {
 		}, []string{"a", "b", "d"}, []string{"b", "d"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			missing, blocked := MissingNodes(tc.nodes)
+			missing, blocked := missingNodes(tc.nodes)
 			if !slices.Equal(missing, tc.missing) || !slices.Equal(blocked, tc.blocked) {
 				t.Fatalf("missing %v, blocked %v, want %v and %v", missing, blocked, tc.missing, tc.blocked)
 			}
@@ -52,7 +52,7 @@ func TestRapidMissingNodesByConnectionKind(t *testing.T) {
 				wantBlocked = append(wantBlocked, n.id)
 			}
 		}
-		missing, blocked := MissingNodes(nodes)
+		missing, blocked := missingNodes(nodes)
 		if !slices.Equal(missing, wantMissing) || !slices.Equal(blocked, wantBlocked) {
 			t.Fatalf("for %v got missing %v, blocked %v, want %v and %v", nodes, missing, blocked, wantMissing, wantBlocked)
 		}

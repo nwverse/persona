@@ -10,9 +10,19 @@ func NewNodeConnection(id, kind string, connected bool) NodeConnection {
 	return NodeConnection{id: id, kind: kind, connected: connected}
 }
 
-// MissingNodes lists everyone still away and the subset that blocks confirmation at the deadline.
+func (u *coordinator) missingNodes(ids []string) (missing, blocked []string) {
+	nodes := make([]NodeConnection, 0, len(ids))
+	for _, id := range ids {
+		if n, ok := u.hub.Activity.NodeConnection(id); ok {
+			nodes = append(nodes, n)
+		}
+	}
+	return missingNodes(nodes)
+}
+
+// missingNodes lists everyone still away and the subset that blocks confirmation at the deadline.
 // A connection proves only its own kind works. Keep both lists in the original order for diagnostics.
-func MissingNodes(nodes []NodeConnection) (missing, blocked []string) {
+func missingNodes(nodes []NodeConnection) (missing, blocked []string) {
 	connected := make(map[string]bool)
 	for _, n := range nodes {
 		if n.connected {

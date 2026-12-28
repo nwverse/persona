@@ -551,7 +551,7 @@ func (u *coordinator) Confirm(ctx context.Context, p update.Pending) {
 		if controlled {
 			ready = u.hub.ManagerReady(p.ToVersion)
 		} else {
-			missing, blocked = u.hub.Activity.Reconnections(p.Online)
+			missing, blocked = u.missingNodes(p.Online)
 			ready = len(missing) == 0 && childConfirmed
 		}
 		if dbOK && ready {
@@ -586,7 +586,7 @@ func (u *coordinator) Confirm(ctx context.Context, p update.Pending) {
 		return
 	}
 	if controlled {
-		if missing := u.hub.Activity.Offline(p.Online); len(missing) > 0 {
+		if missing, _ := u.missingNodes(p.Online); len(missing) > 0 {
 			u.hub.Logf("update: %d previously connected Nodes still offline during controlled confirmation", len(missing))
 		}
 	}
