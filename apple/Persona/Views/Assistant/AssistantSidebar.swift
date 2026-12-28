@@ -1226,7 +1226,7 @@ struct AssistantSidebar: View {
                 duoGridMoreMenu(knowledgeInGrid: showsKnowledgeInGrid)
             }
             .padding(.horizontal, Theme.Space.xxs)
-            .padding(.top, Theme.Space.xxs)
+            .padding(.top, Theme.Space.xs)
             .padding(.bottom, Theme.Space.s)
             Divider()
                 .padding(.horizontal, Theme.Space.s)
@@ -1246,28 +1246,21 @@ struct AssistantSidebar: View {
             action()
         } label: {
             VStack(spacing: Theme.Space.xxs) {
-                ZStack(alignment: .topTrailing) {
-                    Theme.Icon.image(symbol)
-                        .resizable()
-                        .scaledToFit()
-                        .fontWeight(.regular)
-                        .foregroundStyle(selected ? Color.primary : Color.secondary)
-                        .scaledFrame(width: Theme.Size.iconXS, height: Theme.Size.iconXS)
-                        .padding(.horizontal, Theme.Space.xs)
-                        .padding(.top, Theme.Space.xxs)
-                    if let badge, badge > 0 {
-                        Text("\(badge)")
-                            .font(Theme.Font.labelStrong)
-                            .monospacedDigit()
-                            .foregroundStyle(Theme.accent)
-                            .padding(.horizontal, Theme.Space.xs)
-                            .padding(.vertical, Theme.Space.xxs)
-                            .scaledFrame(minWidth: Theme.Size.badge)
-                            .background(Theme.accentTint, in: Capsule())
-                            .overlay(Capsule().stroke(UnifiedSidebar.columnColor, lineWidth: Theme.Size.lineMedium))
-                            .offset(x: Theme.Space.s, y: -Theme.Space.xs)
+                Theme.Icon.image(symbol)
+                    .resizable()
+                    .scaledToFit()
+                    .fontWeight(.regular)
+                    .foregroundStyle(selected ? Color.primary : Color.secondary)
+                    .scaledFrame(width: Theme.Size.iconXS, height: Theme.Size.iconXS)
+                    .scaledFrame(width: Theme.Size.well, height: Theme.Size.iconL, alignment: .bottom)
+                    .overlay(alignment: .topTrailing) {
+                        if let badge, badge > 0 {
+                            TabBarCount(count: badge, ring: UnifiedSidebar.columnColor)
+                                .tabBarBadgeSpot()
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
                     }
-                }
                 Text(title)
                     .font(selected ? Theme.Font.labelMedium : Theme.Font.label)
                     .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.75))
@@ -1275,7 +1268,8 @@ struct AssistantSidebar: View {
                     .minimumScaleFactor(0.75)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, Theme.Space.xs)
+            .padding(.top, Theme.Space.s)
+            .padding(.bottom, Theme.Space.xs)
             .scaledFrame(minHeight: Theme.Sidebar.row)
             .background {
                 if selected {
