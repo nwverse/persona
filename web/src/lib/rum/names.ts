@@ -127,7 +127,7 @@ export const OP_BY_REQUEST: Readonly<Record<string, string>> = {
   "POST /sessions/:id/:id/close": "chat.close",
   "POST /interactions/:id/resolve": "card.answer",
   // Overview
-  "GET /assistant/conversations/:id/today": "overview.load",
+  "POST /assistant/conversations/:id/today": "overview.load",
   "POST /assistant/feed/:id/dismiss": "overview.dismiss",
   "POST /assistant/notifications/seen": "overview.seen",
   // Inbox
@@ -151,7 +151,7 @@ export const OP_BY_REQUEST: Readonly<Record<string, string>> = {
   // Knowledge
   "GET /kb-search": "kb.search",
   "GET /kb/stats": "kb.stats",
-  "POST /kb/projects": "kb.create_project",
+  "PUT /kb/projects/:id": "kb.save_project",
   // Recordings & meetings
   "GET /recordings": "recording.list",
   "POST /recordings/:id/stop": "recording.stop",
