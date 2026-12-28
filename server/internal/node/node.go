@@ -242,12 +242,10 @@ type Node struct {
 	toolVisibility toolVisibilityCache
 	// missingPersonaMCP bounds the zero-Persona-tool startup rebuild fallback per conversation.
 	missingPersonaMCP mcpcatalog.MissingGuard
-	// hubPersonaContracts is connection-local: Attach makes a fresh Node on each reconnect.
-	hubPersonaContracts atomic.Bool
 	// hubMCPWait gates the opt-in interim local-socket lines on the authenticated hub's advertised feature.
 	hubMCPWait atomic.Bool
 	// managerOwnerLines: the manager named assistantwire.ManagerFeatureOwnerLines in node.configure, so the node reads
-	// its Agents' new lines and reports them to it (ownerlines.go). Connection-local, like hubPersonaContracts.
+	// its Agents' new lines and reports them to it (ownerlines.go). Connection-local, like hubMCPWait.
 	managerOwnerLines atomic.Bool
 	// ownerLines is the report (ownerlines.go): a resident node's, carried from connection to connection (attach.go),
 	// else made on first use (n.mu).
@@ -546,7 +544,7 @@ type Node struct {
 
 	// paneClaudes: when the outside-claude list first saw each claude whose environment names an engine pane, by pid
 	// (claudeInPane's grace while its engine has not reported it yet).
-	paneClaudes map[int]paneClaudeSeen
+	paneClaudes map[int]claude.PaneGraceSeen
 	// workspaceDirs avoids resolving every listed session directory every second.
 	workspaceDirs workspaceDirectoryCache
 
@@ -759,10 +757,6 @@ func New(version string, args ...any) (*Node, error) {
 	}
 	n.sessionScope = scope
 	n.codices.index.logf = n.logf
-	// Seed the hub-capability snapshot from the node-local cache so a HUP/deploy
-	// process replacement's startup mcp.json write keeps the confirmed namespace
-	// policy instead of briefly rewriting the dual legacy registration.
-	n.seedHubPersonaContracts()
 	// The write boundary last recorded on this computer, until a fetch succeeds (write_boundary_seed.go): a main
 	// conversation started before the manager answers does not start without it.
 	n.seedWriteBoundaryPolicy()
@@ -2243,7 +2237,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.applyHubModules(*c.HubFeatures) // Tern/Rex hosts follow the engines-extra switch at once (engine.go)
 		}
 		if c.HubFeatures != nil || c.MachineID != "" {
-			n.applyHubCapabilities(c.HubFeatures)
+			n.hubMCPWait.Store(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.MCPWait))
 		}
 		if c.ManagerFeatures != nil || c.MachineID != "" {
 			n.managerOwnerLines.Store(c.ManagerFeatures != nil && slices.Contains(*c.ManagerFeatures, assistantwire.ManagerFeatureOwnerLines))
@@ -2861,9 +2855,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		ctx = withSupervisionDelivery(ctx, p.MessageSource)
 		// claudepeer.go: who wrote it, for the relay head of an outside Claude's inbox and the card of a message it holds
 		ctx = withRelayFrom(ctx, dialogwire.HeldSend{From: opts.RelayFrom, FromRuntime: opts.RelayFromRuntime, FromSession: opts.RelayFromSession}, opts.RelayFromMachine)
-		ctx, waits := withComputerWait(ctx)    // claudebg.go: an outside Claude took it behind a dialog
-		ctx, queued := withSendQueued(ctx)     // codex_desktop_queue.go: it waits behind the turn under way
-		ctx, compacted := withCompactNote(ctx) // compact_before_send.go: compacted first, or held for it (#11137)
+		ctx, waits := claude.WithComputerWait(ctx) // claudebg.go: an outside Claude took it behind a dialog
+		ctx, queued := withSendQueued(ctx)         // codex_desktop_queue.go: it waits behind the turn under way
+		ctx, compacted := withCompactNote(ctx)     // compact_before_send.go: compacted first, or held for it (#11137)
 		var owner *ownerDelivery
 		if opts.OwnerInput && ownerInputExact(params) {
 			ctx, owner = withOwnerDelivery(ctx) // ccplugin.go: which way the owner's message went in

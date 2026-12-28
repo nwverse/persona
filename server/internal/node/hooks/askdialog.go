@@ -89,5 +89,5 @@ func asksQuestion(d *dialogwire.Dialog, q proto.Question) bool {
 	return len(d.Options) == len(q.Options) || d.Options[len(q.Options)].Kind != ""
 }
 
-// squash is s without its white space, which wrapping changes.
+// squash is prose s without its white space, which wrapping changes. Not for a command.
 func squash(s string) string { return strings.Join(strings.Fields(s), "") }

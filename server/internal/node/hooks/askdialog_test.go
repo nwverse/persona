@@ -87,6 +87,36 @@ func TestReplaced(t *testing.T) {
 			}
 		})
 	}
+	// White space that changes what a command does tells two commands apart.
+	shell, err := os.ReadFile("../../screen/testdata/claude-2.1.322-danger-shell-120.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, rest, _ := strings.Cut(string(shell), " │ cd ./dist")
+	_, tail, _ := strings.Cut(rest, "xargs)\"; done\n")
+	for _, c := range []struct {
+		rows, waits string
+		want        bool
+	}{
+		{"rm -r f/", "rm -r f/", false},
+		{"rm -r f/", "rm -rf /", true},
+		{"rm a\n │ b", "rm a\nb", false},
+		{"rm a\n │ b", "rm a b", true},
+		{"rm a b", "rm a\nb", true},
+		{"echo 'a  b'", "echo 'a b'", true},
+	} {
+		var asks ActiveAsks
+		ix := bash(c.waits)
+		ix.SessionID = "s1"
+		asks.Enter(t.Context(), ix)
+		d := screen.ParseDialog(head + " │ " + c.rows + "\n" + tail)
+		if d == nil || d.Command == "" {
+			t.Fatalf("%q shows no command: %+v", c.rows, d)
+		}
+		if got := asks.Replaced("s1", d); got != c.want {
+			t.Errorf("shows %q, %q waits: Replaced = %v", d.Command, c.waits, got)
+		}
+	}
 	// An ask that was given up or answered says nothing any more.
 	var asks ActiveAsks
 	ctx, giveUp := context.WithCancel(t.Context())

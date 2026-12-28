@@ -180,6 +180,7 @@ func TestAnswerRefusedWhileAnotherQuestionWaits(t *testing.T) {
 		{"another tool", permission("make test"), "Write", map[string]any{"file_path": "/tmp/a", "content": "make test"}, yes, true},
 		{"another question, several choices", (&question{}).screen(), "AskUserQuestion", ask("Which ones go?", "Phone"), map[string]any{"multi": true, "options": []string{"1"}}, true},
 		{"the same question, other choices", (&question{}).screen(), "AskUserQuestion", ask("Which platforms ship?", "Car"), map[string]any{"multi": true, "options": []string{"1"}}, true},
+		{"the same letters, spaced otherwise", permission("rm -r f/"), "Bash", map[string]any{"command": "rm -rf /"}, yes, true},
 		{"the command on the screen", permission("make test"), "Bash", map[string]any{"command": "make  test"}, yes, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
