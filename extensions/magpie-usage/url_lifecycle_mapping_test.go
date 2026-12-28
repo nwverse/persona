@@ -27,6 +27,10 @@ func TestFetchQuotasRejectsLinkLocalMulticastBadPortsAndControlKeys(t *testing.T
 		"https://169.254.169.254",
 		"https://169.254.169.254:443",
 		"https://[fe80::1]:443",
+		"https://[fe80::1%25en0]",
+		"https://[fe80::1%25en0]:443",
+		"https://[ff02::1%25eth0]:443",
+		"https://[2001:db8::1%25eth0]:443",
 		"https://[::ffff:169.254.169.254]:443",
 		"https://224.0.0.1:443",
 		"https://[ff02::1]:443",
@@ -47,6 +51,7 @@ func TestFetchQuotasRejectsLinkLocalMulticastBadPortsAndControlKeys(t *testing.T
 		"http://127.0.0.1:0",
 		"http://127.0.0.1:99999",
 		"http://127.0.0.1:",
+		"http://[::1%25lo0]:3425",
 		"http://localhost\\evil",
 		"http://127.0.0.1:3425/a/../b",
 	}
@@ -140,6 +145,48 @@ func TestProviderMappingsEnforcePersonaProviderContract(t *testing.T) {
 	}
 }
 
+func TestProviderMappingsPreserveValidPersonaIdentifiers(t *testing.T) {
+	secret := make([]byte, 32)
+	body := `{"data":[
+		{"kind":"subscription","provider":"remote/a","user":"u1@example.invalid","readAt":"2026-12-20T10:00:00Z","windows":[{"name":"5 hours","used":10}]},
+		{"kind":"subscription","provider":"remote/b","user":"u2@example.invalid","readAt":"2026-12-20T10:00:00Z","windows":[{"name":"5 hours","used":20}]},
+		{"kind":"subscription","provider":"remote/c","user":"u3@example.invalid","readAt":"2026-12-20T10:00:00Z","windows":[{"name":"5 hours","used":30}]}
+	]}`
+	opts := buildMapOptions(nil, nil, []providerMapping{
+		{Magpie: "remote/a", Persona: "my--provider"},
+		{Magpie: "remote/b", Persona: "custom_"},
+		{Magpie: "remote/c", Persona: "  a__b-1_  "},
+	}, false)
+
+	accounts, err := mapQuotas(body, secret, "scope", "en", opts)
+	if err != nil {
+		t.Fatalf("mapQuotas failed: %v", err)
+	}
+	byName := map[string]string{}
+	for _, a := range accounts {
+		byName[a.Name] = a.Provider
+	}
+	if byName["u1@example.invalid"] != "my--provider" {
+		t.Errorf("valid mapping provider = %q, want my--provider", byName["u1@example.invalid"])
+	}
+	if byName["u2@example.invalid"] != "custom_" {
+		t.Errorf("valid mapping provider = %q, want custom_", byName["u2@example.invalid"])
+	}
+	if byName["u3@example.invalid"] != "a__b-1_" {
+		t.Errorf("trimmed valid mapping provider = %q, want a__b-1_", byName["u3@example.invalid"])
+	}
+}
+
+func TestRapidValidPersonaProvidersPreservedExact(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		validPersona := rapid.StringMatching(`^[a-z0-9][a-z0-9_-]{0,31}$`).Draw(rt, "validPersona")
+		opts := buildMapOptions(nil, nil, []providerMapping{{Magpie: "remote/x", Persona: validPersona}}, false)
+		if got := opts.personaProviders["remote/x"]; got != validPersona {
+			rt.Fatalf("valid persona_provider %q was rewritten to %q", validPersona, got)
+		}
+	})
+}
+
 func TestWhitespaceNotReadSinceDoesNotDropValidWindow(t *testing.T) {
 	body := `{"data":[{"kind":"subscription","provider":"claude","user":"alice","readAt":"2026-12-20T10:00:00Z","windows":[{"name":"5 hours","used":35,"notReadSince":"   \t "}]}]}`
 	accounts, err := mapQuotas(body, make([]byte, 32), "scope", "en", mapOptions{})
@@ -210,8 +257,16 @@ func TestRapidRemoteFetchNeverDialsDisallowedIPsOrBadKeys(t *testing.T) {
 			bad := rapid.SampledFrom([]string{"\x00", "\r", "\n", "\t", " ", "\x1f", "\x7f"}).Draw(rt, "badChar")
 			addr = "https://magpie.example.com"
 			key = "prefix" + bad + "suffix"
-		case 4: // IPv6 link-local / multicast
-			addr = rapid.SampledFrom([]string{"https://[fe80::1]", "https://[ff02::1]", "https://[::ffff:169.254.169.254]"}).Draw(rt, "v6")
+		case 4: // IPv6 link-local / multicast / zoned IPv6
+			zone := rapid.StringMatching(`[a-z][a-z0-9]{0,5}`).Draw(rt, "zone")
+			addr = rapid.SampledFrom([]string{
+				"https://[fe80::1]",
+				"https://[fe80::1%25" + zone + "]",
+				"https://[ff02::1]",
+				"https://[ff02::1%25" + zone + "]",
+				"https://[2001:db8::1%25" + zone + "]",
+				"https://[::ffff:169.254.169.254]",
+			}).Draw(rt, "v6")
 		}
 
 		if _, _, err := fetchQuotas(context.Background(), client, addr, true, key); err == nil {

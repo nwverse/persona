@@ -13,8 +13,8 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -208,7 +208,7 @@ func buildMapOptions(include, exclude []string, mappings []providerMapping, anon
 		if m.Magpie == "" {
 			continue
 		}
-		if persona := normalizeProvider(m.Persona); persona != "" {
+		if persona := normalizeMappedProvider(m.Persona); persona != "" {
 			opts.personaProviders[m.Magpie] = persona
 		}
 	}
@@ -289,9 +289,16 @@ func fetchQuotas(ctx context.Context, client *http.Client, base string, remote b
 		return "", "", errors.New("invalid Magpie address")
 	}
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	ip := net.ParseIP(host)
-	loopback := host == "host.persona.internal" || host == "localhost" || strings.HasSuffix(host, ".localhost") || (ip != nil && ip.IsLoopback())
-	disallowedRemoteIP := ip != nil && (ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() || ip.IsMulticast())
+	addr, addrErr := netip.ParseAddr(host)
+	if strings.Contains(host, "%") || (addrErr == nil && addr.Zone() != "") {
+		return "", "", errors.New("invalid Magpie address")
+	}
+	unmapped := addr.Unmap()
+	loopback := host == "host.persona.internal" || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		(addrErr == nil && unmapped.IsLoopback())
+	disallowedRemoteIP := addrErr == nil && (unmapped.IsUnspecified() ||
+		unmapped.IsLinkLocalUnicast() || unmapped.IsLinkLocalMulticast() ||
+		unmapped.IsInterfaceLocalMulticast() || unmapped.IsMulticast())
 	switch {
 	case !remote && loopback && (u.Scheme == "http" || u.Scheme == "https"):
 		key = "" // an optional remote key must never go to the host's local service
@@ -417,6 +424,21 @@ func mapQuotas(body string, secret []byte, scope, lang string, opts mapOptions) 
 		)
 	})
 	return out, nil
+}
+
+var personaProviderRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// normalizeMappedProvider preserves already-valid Persona provider identifiers
+// verbatim and normalizes only invalid mapping values.
+func normalizeMappedProvider(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if personaProviderRE.MatchString(trimmed) {
+		return trimmed
+	}
+	return normalizeProvider(trimmed)
 }
 
 // normalizeProvider converts a Magpie provider identifier into Persona's ^[a-z0-9][a-z0-9_-]{0,31}$ contract.
