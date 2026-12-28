@@ -63,7 +63,7 @@ function isMissingRoute(e: unknown): boolean {
   return e instanceof ApiError && (e.status === 404 || e.status === 405);
 }
 
-export function usePersonaSessionFilter(machineID: string, manager?: string) {
+function usePersonaSessionFilterState(machineID: string, manager?: string) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const machinePath = `/machines/${enc(machineID)}/persona-session-filter`;
   const legacyPath = withManager(LEGACY_PATH, manager);
@@ -292,4 +292,8 @@ export function usePersonaSessionFilter(machineID: string, manager?: string) {
   );
 
   return { value, pending, error, retry, refresh, change };
+}
+
+export function usePersonaSessionFilter(machineID: string, manager?: string) {
+  return usePersonaSessionFilterState(machineID, manager);
 }
