@@ -1,4 +1,5 @@
-import { heldReceipt202 } from './TransportPolicy.ts';
+import { messageCustody } from './TransportPolicy.ts';
+import type { MessageReceiptTarget } from './TransportPolicy.ts';
 import { utf8Bytes } from './TranscriptCache.ts';
 
 export interface XiaoYiTranscriptEntry {
@@ -14,12 +15,13 @@ export interface XiaoYiTranscriptEntry {
 /** Transport success can also acknowledge custody. Only the manager owns retries. */
 export type XiaoYiDelivery = 'submitted' | 'waiting' | 'failed' | 'pending' | 'unknown';
 
-export function xiaoYiDelivery(reply: Record<string, Object>, operation: string): XiaoYiDelivery {
+export function xiaoYiDelivery(reply: Record<string, Object>, operation: string,
+  target: MessageReceiptTarget = 'agent'): XiaoYiDelivery {
   const state = reply['state'], delivered = reply['delivered'];
   if (state === 'unknown' || delivered === 'unknown' || reply['error'] !== undefined) return 'unknown';
   if (state === 'pending' || delivered === 'pending') return 'pending';
   if (delivered === 'later') {
-    if (heldReceipt202(JSON.stringify(reply), operation) !== 'held') return 'unknown';
+    if (messageCustody(reply, operation, target) !== 'held') return 'unknown';
     const held = reply['undelivered'] as Record<string, Object>;
     return held['state'] === 'waiting' ? 'waiting' : 'failed';
   }
@@ -51,7 +53,6 @@ export class XiaoYiReplyWindow {
   private readonly prompt: string;
   private history: string;
   private matched: boolean = false;
-  private sawOwner: boolean = false;
   private legacy: boolean;
   private segments: string[] = [];
   private bytes: number = 0;
@@ -88,7 +89,6 @@ export class XiaoYiReplyWindow {
       last = item.seq;
       if (this.closed) continue;
       if (item.role === 'user') {
-        this.sawOwner = true;
         const own = item.clientMsgId === this.operation;
         if (own && item.withdrawn) return false;
         if (item.withdrawn) continue;
@@ -102,7 +102,7 @@ export class XiaoYiReplyWindow {
         continue;
       }
       if (item.role !== 'assistant' || item.kind !== 'text' || item.withdrawn) continue;
-      if (!this.matched && !this.legacyAnswer()) continue;
+      if (!this.matched) continue;
       if (item.truncated || !this.append(item.text)) return false;
     }
     const next = to < 0 ? last : to;
@@ -111,7 +111,6 @@ export class XiaoYiReplyWindow {
     return true;
   }
 
-  legacyAnswer(): boolean { return this.legacy && !this.sawOwner; }
-  acceptsQuestion(): boolean { return !this.closed && (this.matched || this.legacyAnswer()); }
-  answer(): string { return this.matched || this.legacyAnswer() ? this.segments.join('\n\n') : ''; }
+  acceptsQuestion(): boolean { return !this.closed && this.matched; }
+  answer(): string { return this.matched ? this.segments.join('\n\n') : ''; }
 }

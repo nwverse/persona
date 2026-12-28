@@ -114,19 +114,19 @@
     },
     {
       "name": "phone_pair_camera_denied",
-      "value": "未授予相机权限。请在系统设置中开启相机权限，或使用全屏扫码/从照片选取。"
+      "value": "Camera permission is off. Enable it in Settings, or use Full-Screen Scanner or Choose from Photos."
     },
     {
       "name": "phone_pair_open_settings",
-      "value": "去开启"
+      "value": "Settings"
     },
     {
       "name": "phone_pair_camera_failed",
-      "value": "无法启动扫码相机，请检查相机是否被占用或改用从照片选取/手动输入。"
+      "value": "Couldn't start the scanner camera. Check if it's in use, or choose a photo / enter manually."
     },
     {
       "name": "phone_pair_scan_unavailable",
-      "value": "当前设备不支持系统扫码，请使用从照片选取或手动输入。"
+      "value": "System scanner isn't supported on this device. Choose from Photos or enter manually."
     },
     {
       "name": "phone_pair_computer_link",
@@ -142,23 +142,23 @@
     },
     {
       "name": "credentials_require_https",
-      "value": "此地址不支持明文传输配对凭据，请使用带 TLS 的 HTTPS 地址或重新扫描二维码。"
+      "value": "This address doesn't allow plaintext pairing credentials. Use HTTPS with TLS or scan a fresh QR code."
     },
     {
       "name": "invalid_pairing",
-      "value": "配对链接或配对码无效，请重新生成后再试。"
+      "value": "The pairing link or code is invalid. Generate a new one and try again."
     },
     {
       "name": "invalid_pin",
-      "value": "TLS 指纹格式无效，请重新扫描配对二维码。"
+      "value": "Invalid TLS fingerprint format. Scan a fresh pairing QR code."
     },
     {
       "name": "hub_unavailable",
-      "value": "暂时无法连接该 Hub，请检查网络、地址或防火墙设置。"
+      "value": "Can't reach this hub right now. Check the network, address, or firewall settings."
     },
     {
       "name": "pairing_already_used",
-      "value": "该配对链接已使用或失效，请重新生成二维码。"
+      "value": "This pairing link has already been used or expired. Generate a new QR code."
     }
   ]
 }

@@ -1433,7 +1433,8 @@ struct Index {
         onPhoto: () => this.choosePairingPhoto(false), onScanned: (value: string) => this.confirmScannedPairing(value),
         onPermissionPrompt: (active: boolean) => { this.requestingCameraPermission = active; },
         onClose: () => {
-          this.verifyingTrust = false; this.requestingCameraPermission = false;
+          this.pairingRevision++; this.scanRevision++; phonePasswordLogin.cancel(); this.pairSsh.cancelAttempt();
+          this.scanning = false; this.confirmingScan = false; this.verifyingTrust = false; this.requestingCameraPermission = false; this.passwordAuthorizing = false;
           this.showSheet = false;
         },
         onConnect: () => { if (this.pairByPassword) this.passwordConnect(); else this.connect(); } })
@@ -1732,9 +1733,13 @@ struct Index {
   }
 
   private pairingHost(): IndexPairingHost {
+    const model = this.model, revision = this.pairingRevision;
+    const generation = model.connectionGeneration(), scope = model.scope();
+    const sameSheet = (): boolean => this.model === model && this.showSheet && this.sheetKind === 'connect' && revision === this.pairingRevision;
+    const sameAttempt = (): boolean => sameSheet() && model.owns(generation, scope);
     return {
       uiContext: this.windowUI(),
-      model: this.model,
+      model,
       pairSsh: this.pairSsh,
       address: this.address,
       pairCode: this.pairCode,
@@ -1750,33 +1755,17 @@ struct Index {
       setConfirmingScan: (v: boolean): void => { this.confirmingScan = v; if (!v) this.scanAllowWide = false; },
       setVerifyingTrust: (v: boolean): void => { this.verifyingTrust = v; },
       setScanAllowWide: (v: boolean): void => { this.scanAllowWide = v; },
-      isPasswordActive: (addr: string): boolean => {
-        const revision = this.pairingRevision;
-        const generation = this.model.connectionGeneration(), scope = this.model.scope();
-        return this.showSheet && this.sheetKind === 'connect' && this.pairByPassword &&
-          this.address === addr && revision === this.pairingRevision && this.model.owns(generation, scope);
-      },
+      isPasswordActive: (addr: string): boolean => sameAttempt() && this.pairByPassword && this.address === addr,
       isScanActive: (rev: number): boolean => {
-        const sheet = this.pairingRevision;
-        const generation = this.model.connectionGeneration(), scope = this.model.scope();
-        const modeOk = this.scanAllowWide ? this.sheetKind === 'connect' : this.compactPairing() && !this.pairByPassword && !this.pairManually;
-        return this.showSheet && modeOk &&
-          this.confirmingScan && this.scanRevision === rev && this.pairingRevision === sheet && this.model.owns(generation, scope);
+        const modeOk = this.scanAllowWide ? true : this.compactPairing() && !this.pairByPassword && !this.pairManually;
+        return sameAttempt() && modeOk && this.confirmingScan && this.scanRevision === rev;
       },
-      isPhotoActive: (rev: number): boolean => {
-        const pairing = this.pairingRevision;
-        const generation = this.model.connectionGeneration(), scope = this.model.scope();
-        return rev === this.scanRevision && pairing === this.pairingRevision &&
-          this.showSheet && this.sheetKind === 'connect' && (!this.compactPairing() || !this.pairByPassword) && this.model.owns(generation, scope);
-      },
-      isConnectCurrent: (addr: string, code: string, aid: string, asec: string): boolean => {
-        const revision = this.pairingRevision;
-        const generation = this.model.connectionGeneration(), scope = this.model.scope();
-        return this.pairAccessID === aid && this.pairAccessSecret === asec && this.showSheet &&
-          this.sheetKind === 'connect' && revision === this.pairingRevision && this.model.owns(generation, scope) &&
-          this.address === addr && this.pairCode === code;
-      },
-      stillSamePairingRevision: (): boolean => this.showSheet && this.sheetKind === 'connect',
+      isPhotoActive: (rev: number): boolean =>
+        sameAttempt() && rev === this.scanRevision && (!this.compactPairing() || !this.pairByPassword),
+      isConnectCurrent: (addr: string, code: string, aid: string, asec: string): boolean =>
+        sameAttempt() && this.pairAccessID === aid && this.pairAccessSecret === asec &&
+        this.address === addr && this.pairCode === code,
+      stillSamePairingRevision: sameSheet,
       onPasswordSuccess: (): void => { this.showSheet = false; this.address = ''; this.pairCode = ''; },
       onScannedConfirmed: (value: string): void => {
         this.address = value; this.pairCode = ''; this.model.error = '';

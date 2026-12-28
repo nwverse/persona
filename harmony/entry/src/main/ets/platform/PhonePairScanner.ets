@@ -30,6 +30,7 @@ export class PhonePairScanner {
     unavailable: (code?: number) => void,
     onInvalid?: (reasonKey: string) => void
   ): number {
+    if (this.systemScanActive) return 0;
     const generation = ++this.generation;
     this.pending = this.pending.then(async (): Promise<void> => {
       if (this.systemScanActive) return;

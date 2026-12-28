@@ -134,20 +134,42 @@ function fixture() {
     const selectedManager = snap.selectedManager;
     if (manager !== undefined) owner.manager = manager;
     return { ...snap, profile: owner, selectedManager, usedToken: 'tok-1', scope: scopeKey({ groupId: owner.id, managerId: owner.manager }), host: 'example.com',
-      transport: { close() {}, async request(path, method, body, opId) {
-        f.calls.push({ path, method, body, owner, opId });
+      transport: { close() {}, async request(path, method, body, opId, _maxBytes, _timeout, _headers, receiptTarget) {
+        f.calls.push({ path, method, body, owner, opId, receiptTarget });
         if (f.respond) {
           const response = f.respond(path, method);
           if (response !== undefined) return JSON.stringify(response);
         }
         if (path.endsWith('/assistant')) return JSON.stringify({ main: 'main', main_machine_id: 'm1' });
-        if (path.includes('/items?')) return JSON.stringify({ items: path.includes('after_seq')
-          ? [{ seq: 1, role: 'assistant', kind: 'text', text: 'Private answer' }] : [] });
+        if (path.includes('/items?')) {
+          if (!path.includes('after_seq')) return JSON.stringify({ items: [], to_seq: 0 });
+          const sent = f.writes().at(-1);
+          const sentId = sent?.opId || '';
+          const sentText = sent?.body ? (JSON.parse(sent.body).text || '') : '';
+          return JSON.stringify({
+            to_seq: 2,
+            items: [
+              { seq: 1, role: 'user', kind: 'text', client_msg_id: sentId, text: sentText },
+              { seq: 2, role: 'assistant', kind: 'text', text: 'Private answer' }
+            ]
+          });
+        }
         if (path.includes('/meetings/upcoming')) return JSON.stringify({ events: rows.events });
         if (path.includes('/kb-search')) return JSON.stringify({ hits: [{ path: 'Private note' }] });
         if (path.endsWith('/tasks')) return JSON.stringify({ task: { id: 't1', title: 'Walk' } });
         if (path.endsWith('/pause')) return JSON.stringify({ watch: { ...rows.watches[0], status: 'paused' } });
         const key = path.split('?')[0].split('/').at(-1);
+        if (key === 'sessions' && f.calls.at(-2)?.path === '/api/v1/interactions') {
+          const poll = [...f.calls].reverse().find(c => /\/api\/v1\/sessions\/([^/]+)\/([^/]+)\/items\?/.test(c.path));
+          const match = poll?.path.match(/\/api\/v1\/sessions\/([^/]+)\/([^/]+)\/items\?/);
+          if (match) {
+            const machine_id = decodeURIComponent(match[1]);
+            const id = decodeURIComponent(match[2]);
+            if (!rows.sessions.some(s => s.machine_id === machine_id && s.id === id)) {
+              return JSON.stringify({ sessions: [...rows.sessions, { id, machine_id, title: 'Main', state: 'idle' }] });
+            }
+          }
+        }
         return JSON.stringify({ [key]: rows[key] });
       } } };
   };

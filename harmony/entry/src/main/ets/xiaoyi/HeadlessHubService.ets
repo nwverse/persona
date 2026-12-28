@@ -24,6 +24,7 @@ import {
 } from '../core/MeetingsBooking';
 import type { MeetingOccurrenceView } from '../core/MeetingsBooking';
 import type { XiaoYiDelivery } from '../core/XiaoYiDelivery';
+import type { MessageReceiptTarget } from '../core/TransportPolicy';
 import type {
   XiaoYiInteraction,
   XiaoYiMachine,
@@ -979,7 +980,8 @@ export class HeadlessHubService implements A2AReplayStore {
     path: string,
     method: string = 'GET',
     body?: Record<string, Object>,
-    opId: string = ''
+    opId: string = '',
+    receiptTarget: MessageReceiptTarget = 'agent'
   ): Promise<Record<string, Object>> {
     const id = conn.profile.id;
     const payload = body !== undefined ? JSON.stringify(body) : '';
@@ -1000,7 +1002,7 @@ export class HeadlessHubService implements A2AReplayStore {
     const message = method === 'POST' && path.endsWith('/messages');
     let received = false;
     try {
-      const raw = await conn.transport.request(path, method, payload, opId);
+      const raw = await conn.transport.request(path, method, payload, opId, undefined, undefined, undefined, receiptTarget);
       received = true;
       await this.checkCurrent(conn);
       if (message && raw.trim() && !raw.trim().startsWith('{')) return Wire.payload(['state'], ['unknown']);
@@ -1179,7 +1181,7 @@ export class HeadlessHubService implements A2AReplayStore {
         if (options?.onTarget) options.onTarget(machineId, sessionId);
         const opSend = options?.operation?.id ?? util.generateRandomUUID().toLowerCase();
         turn = new XiaoYiReplyWindow(opSend, text, baselineSeq, Wire.text(initialItems, 'history'), legacy);
-        delivery = await this.submitMessage(conn, sessionPath, text, opSend);
+        delivery = await this.submitMessage(conn, sessionPath, text, opSend, 'assistant');
         options?.operation?.onCommitted();
       } catch (error) {
         if (error instanceof HeadlessHubFailure && (error.status === 404 || error.status === 410)) {
@@ -1260,7 +1262,6 @@ export class HeadlessHubService implements A2AReplayStore {
           const sessions = decodeSessions(Wire.rows(sessionsRes, 'sessions'));
           const current = sessions.find((s: XiaoYiSession): boolean => s.machineId === machineId && s.id === sessionId);
           if (!current) {
-            finished = turn.legacyAnswer() && !!answer;
             break;
           }
           const busy = ['working', 'running'].includes(current.state) || ['working', 'running'].includes(current.status);
@@ -1320,18 +1321,18 @@ export class HeadlessHubService implements A2AReplayStore {
   }
 
   private async submitMessage(conn: ActiveHubConnection, sessionPath: string, text: string,
-    opId: string): Promise<XiaoYiDelivery> {
+    opId: string, receiptTarget: MessageReceiptTarget = 'agent'): Promise<XiaoYiDelivery> {
     const result = await this.requestJson(conn, sessionPath + '/messages', 'POST',
-      Wire.payload(['text', 'client_msg_id'], [text, opId]), opId);
-    return xiaoYiDelivery(result, opId);
+      Wire.payload(['text', 'client_msg_id'], [text, opId]), opId, receiptTarget);
+    return xiaoYiDelivery(result, opId, receiptTarget);
   }
 
   private async postDirectMessage(conn: ActiveHubConnection, machine: string, session: string,
-    text: string, opId: string): Promise<XiaoYiDelivery> {
+    text: string, opId: string, receiptTarget: MessageReceiptTarget = 'agent'): Promise<XiaoYiDelivery> {
     if (!conn.profile.manager) throw new HeadlessHubFailure('xiaoyi_needs_screen');
     const claim = await reserveQuestion(this, conversationKey(this.workspace(conn.profile), machine, session));
     try {
-      return await this.submitMessage(conn, '/api/v1/sessions/' + segment(machine) + '/' + segment(session), text, opId);
+      return await this.submitMessage(conn, '/api/v1/sessions/' + segment(machine) + '/' + segment(session), text, opId, receiptTarget);
     } finally {
       await releaseQuestion(this, claim);
     }
@@ -1457,7 +1458,8 @@ export class HeadlessHubService implements A2AReplayStore {
         throw new HeadlessHubFailure('xiaoyi_no_live_session', conn.host);
       }
       const opId = (clientMsgId || '').trim() || util.generateRandomUUID().toLowerCase();
-      const delivery = await this.postDirectMessage(conn, targetMachine, targetSession, cleanText, opId);
+      const delivery = await this.postDirectMessage(conn, targetMachine, targetSession, cleanText, opId,
+        machineId || sessionId ? 'agent' : 'assistant');
       return {
         machineId: targetMachine,
         machineName: targetMachine,

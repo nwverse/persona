@@ -624,20 +624,25 @@ export function runIndexConfirmScannedPairing(host: IndexPairingHost, value: str
   const active = (): boolean => host.isScanActive(revision);
   const cancel = (): void => { if (active()) host.setConfirmingScan(false); };
   host.setConfirmingScan(true);
-  host.uiContext.showAlertDialog({
-    title: tr('phone_pair_title'),
-    message: pairing.initialAddress,
-    cancel,
-    primaryButton: { value: tr('cancel'), action: cancel },
-    secondaryButton: {
-      value: tr('connect'),
-      action: () => {
-        if (!active()) return;
-        host.setConfirmingScan(false);
-        host.onScannedConfirmed(value);
+  try {
+    host.uiContext.showAlertDialog({
+      title: tr('phone_pair_title'),
+      message: pairing.initialAddress,
+      cancel,
+      primaryButton: { value: tr('cancel'), action: cancel },
+      secondaryButton: {
+        value: tr('connect'),
+        action: () => {
+          if (!active()) return;
+          host.setConfirmingScan(false);
+          host.onScannedConfirmed(value);
+        }
       }
-    }
-  });
+    });
+  } catch (err) {
+    host.setConfirmingScan(false);
+    throw err as Error;
+  }
 }
 
 export async function runIndexChoosePairingPhoto(host: IndexPairingHost, useSystemScan: boolean = false, allowWide: boolean = false): Promise<void> {
@@ -664,8 +669,11 @@ export async function runIndexChoosePairingPhoto(host: IndexPairingHost, useSyst
         return;
       }
       if (allowWide) host.setScanAllowWide?.(true);
-      runIndexConfirmScannedPairing(host, raw);
-      if (allowWide && !host.getConfirmingScan()) host.setScanAllowWide?.(false);
+      try {
+        runIndexConfirmScannedPairing(host, raw);
+      } finally {
+        if (allowWide && !host.getConfirmingScan()) host.setScanAllowWide?.(false);
+      }
       host.setScanning(false);
       return;
     }
@@ -727,8 +735,9 @@ export async function runIndexConnectPairing(host: IndexPairingHost): Promise<vo
     host.setVerifyingTrust?.(true);
     host.model.busy = false;
     const cancelTrust = (): void => {
+      if (!current()) return;
       host.setVerifyingTrust?.(false);
-      if (current()) host.pairSsh.cancelAttempt();
+      host.pairSsh.cancelAttempt();
     };
     host.uiContext.showAlertDialog({
       title: tr('verify'),
@@ -738,14 +747,15 @@ export async function runIndexConnectPairing(host: IndexPairingHost): Promise<vo
       secondaryButton: {
         value: tr('trust'),
         action: () => {
+          if (!current()) return;
           host.setVerifyingTrust?.(false);
-          if (current()) void host.redeemPairing(pairing, target, current);
+          void host.redeemPairing(pairing, target, current);
         }
       }
     });
   } catch (error) {
-    host.setVerifyingTrust?.(false);
     if (!current()) return;
+    host.setVerifyingTrust?.(false);
     host.pairSsh.cancelAttempt();
     host.onPairFailure(error as Error);
   } finally {

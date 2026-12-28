@@ -105,10 +105,51 @@ test('B46 a held Assistant question cannot consume an unrelated answer or trigge
   const f = agentFixture('waiting');
   const { result } = await f.run('AskPersona');
   assertSinglePost(f);
+  assert.equal(f.writes()[0].receiptTarget, 'assistant');
   assert.equal(result.status, 'queued', result.summary);
   assert.match(result.summary, /queued/i);
   assert.ok(!f.calls.some(c => c.path.includes('after_seq')));
   assert.equal(routes.parseXiaoYiUri(result.deepLinkUri)?.session, 'main');
+});
+
+for (const state of ['waiting', 'failed']) {
+  test(`B46 Assistant receipt without computer is classified as ${state} when Hub KeptMessage fields are present`, async () => {
+    const f = fixture();
+    const at = '2026-12-28T07:50:00Z';
+    f.respond = (path, method) => {
+      if (method !== 'POST' || !path.endsWith('/messages')) return;
+      const id = f.calls.at(-1).opId;
+      const receipt = { delivered: 'later', undelivered: { id, state, text: 'Question', at } };
+      assert.equal(heldReceipt202(JSON.stringify(receipt), id, 'agent'), 'pending');
+      assert.equal(heldReceipt202(JSON.stringify(receipt), id, 'assistant'), 'held');
+      return receipt;
+    };
+    const { result } = await f.run('AskPersona');
+    assertSinglePost(f);
+    assert.equal(f.writes()[0].receiptTarget, 'assistant');
+    assert.equal(result.status, state === 'waiting' ? 'queued' : 'needs_screen', result.summary);
+    assert.doesNotMatch(result.summary, /\bsent to\b|processing/i);
+    assert.ok(!f.calls.some(c => c.path.includes('after_seq')));
+
+    const share = await f.hub.sendShareMessage('Note', 'home', 'personal', '', '', 'share-' + state);
+    assert.equal(share.delivery, state);
+    assert.equal(f.writes().at(-1).receiptTarget, 'assistant');
+  });
+}
+
+test('B46 bare Assistant delivered:later without custody proof stays unconfirmed', async () => {
+  const f = fixture();
+  f.respond = (path, method) => {
+    if (method !== 'POST' || !path.endsWith('/messages')) return;
+    const id = f.calls.at(-1).opId;
+    const receipt = { delivered: 'later', undelivered: { id, state: 'waiting' } };
+    assert.equal(heldReceipt202(JSON.stringify(receipt), id, 'assistant'), 'pending');
+    return receipt;
+  };
+  const { result } = await f.run('AskPersona');
+  assertSinglePost(f);
+  assert.equal(result.status, 'unknown', result.summary);
+  assert.doesNotMatch(result.summary, /\bqueued\b|\bsent to\b/i);
 });
 
 test('B46 a confirmed share keeps an uncertain receipt associated with the original send', async () => {
@@ -207,6 +248,55 @@ test('B46 AskPersona withholds replies across a page gap, reset, withdrawn input
     assert.equal(result.answer, '', mode);
     assert.deepEqual(progress, [], mode);
   }
+});
+
+test('B46 legacy polling never emits a delayed previous answer before matching the submitted echo', async t => {
+  for (const sessionPresent of [true, false]) {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const f = fixture();
+    f.rows.interactions = [];
+    f.respond = (path, method) => {
+      if (method === 'POST' && path.endsWith('/messages')) return { delivered: 'yes' };
+      if (path.includes('/items?')) {
+        if (!path.includes('after_seq')) return { items: [{ id: '1', seq: 1, role: 'user', kind: 'text', text: 'Earlier' }] };
+        now += 200;
+        return { items: [{ id: '2', seq: 2, role: 'assistant', kind: 'text', text: 'Delayed prior answer' }] };
+      }
+      if (path === '/api/v1/sessions') return { sessions: sessionPresent ? [{ machine_id: 'm1', id: 'main', state: 'idle' }] : [] };
+    };
+    const progress = [];
+    const result = await f.hub.askPersona('Current question', {
+      timeoutMs: 100, onProgress: (text, done) => progress.push({ text, done })
+    });
+    assertSinglePost(f);
+    assert.equal(result.answer, '', `sessionPresent=${sessionPresent}`);
+    assert.equal(result.pending, true, `sessionPresent=${sessionPresent}`);
+    assert.deepEqual(progress, [], `sessionPresent=${sessionPresent}`);
+  }
+
+  const correlated = fixture();
+  correlated.rows.interactions = [];
+  correlated.respond = (path, method) => {
+    if (method === 'POST' && path.endsWith('/messages')) return { delivered: 'yes' };
+    if (path.includes('/items?')) {
+      if (!path.includes('after_seq')) return { items: [{ id: '1', seq: 1, role: 'user', kind: 'text', text: 'Earlier' }] };
+      return { items: [
+        { id: '2', seq: 2, role: 'assistant', kind: 'text', text: 'Delayed prior answer' },
+        { id: '3', seq: 3, role: 'user', kind: 'text', text: 'Current question' },
+        { id: '4', seq: 4, role: 'assistant', kind: 'text', text: 'Correlated reply' }
+      ] };
+    }
+    if (path === '/api/v1/sessions') return { sessions: [{ machine_id: 'm1', id: 'main', state: 'idle' }] };
+  };
+  const progress = [];
+  const res = await correlated.hub.askPersona('Current question', {
+    onProgress: (text, done) => progress.push({ text, done })
+  });
+  assertSinglePost(correlated);
+  assert.equal(res.answer, 'Correlated reply');
+  assert.equal(res.pending, false);
+  assert.ok(progress.every(item => item.text === 'Correlated reply'));
 });
 
 test('B46 failed polling after a committed question returns pending without posting again', async () => {

@@ -152,26 +152,26 @@ export struct PhonePairPreview {
     }
     if (!this.owner) {
       const lifetime = this.lifetime;
-      this.owner = phonePairScanner.start(
+      const owner = phonePairScanner.start(
         { surfaceId: this.surfaceId, width: this.widthVp, height: this.heightVp },
         (value: string) => {
-          this.owner = 0;
           if (this.lifetime !== lifetime) return;
+          if (this.owner === owner) this.owner = 0;
           this.invalidHint = '';
           this.onCode(value);
         },
         () => {
-          this.owner = 0;
-          if (this.lifetime === lifetime) {
-            this.available = false;
-            this.checked = true;
-            this.previewState = 'error';
-          }
+          if (this.lifetime !== lifetime) return;
+          if (this.owner === owner) this.owner = 0;
+          this.available = false;
+          this.checked = true;
+          this.previewState = 'error';
         },
         (reasonKey: string) => {
           if (this.lifetime === lifetime) this.showInvalidHint(reasonKey);
         }
       );
+      this.owner = owner;
     }
   }
 
