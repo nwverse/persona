@@ -22,9 +22,11 @@ import { TaskSourceLabel } from "./TaskSourceLabel";
 import { OpenEntry, retryTaskNow, ROW_ACTIONS, useRetrying, waitsLabel } from "./TaskRows";
 import { TaskWaitInfo } from "./TaskWaitInfo";
 
-/** What the task's Agent asks for when no card of it has loaded: the kind the hub names in the view or the Core row. */
+/** What the task's Agent asks for when no card of it has loaded: the kind the hub names in the view or the Core row. With
+ *  a supervisor the request may be the supervisor's to answer, so it says only that one waits. */
 function agentAskText(todo: Todo): string {
   if (todo.view ? todo.view.reason !== "agent_asks" : todo.phase !== "needs_you" || !coreAgentAsks(todo)) return "";
+  if (todo.supervision?.supervisor) return t("chat-supervision.signal_needs_you");
   const kind = todo.view ? todo.view.asks?.[0]?.kind : todo.needs?.kind;
   const known = kind && parseCoreTaskNeedsKind(kind);
   return (typeof known === "string" && known && taskNeedsText({ phase: "needs_you", needs: { kind: known } })) || stateName("needs_you");
