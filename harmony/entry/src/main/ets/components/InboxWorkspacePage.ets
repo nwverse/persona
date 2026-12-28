@@ -68,7 +68,7 @@ import type {
 } from '../core/InboxActions';
 import { canMergeCount, normalizeInboxBulkTier } from '../core/InboxActions';
 import { InboxHandoffDestinationPicker } from './InboxHandoffDestinationPicker';
-import type { InboxFolderTreeNode } from '../core/InboxFolders';
+import type { InboxFolderMoveMode, InboxFolderTreeNode } from '../core/InboxFolders';
 import {
   INBOX_FOLDER_UNFILED,
   itemFolderBy,
@@ -406,6 +406,8 @@ export struct InboxWorkspacePage {
   @Local private draftReplyEditor: InboxWorkspace | undefined = undefined;
   @Local moveFolderOpen: boolean = false;
   @Local moveFolderItemId: string = '';
+  private moveFolderRow: ResourceRow | undefined = undefined;
+  private moveFolderCurrent: (() => boolean) | undefined = undefined;
   @Local moveFolderCurrentPath: string = '';
   @Local moveFolderCurrentBy: string = '';
   @Local moveFolderDraft: string = '';
@@ -502,6 +504,7 @@ export struct InboxWorkspacePage {
     this.shiftHeld = false;
     if (this.bgRefreshTimer !== -1) { clearTimeout(this.bgRefreshTimer); this.bgRefreshTimer = -1; }
     this.closeDraftReply();
+    this.closeMoveFolder();
     this.active = false; this.connectorThreadOpen = false; this.stopEvents?.(); this.stopEvents = undefined; this.workspace.close();
   }
 
@@ -514,6 +517,15 @@ export struct InboxWorkspacePage {
   @Monitor('model.profile') profileChanged(): void {
     if (!this.active) return;
     this.closeDraftReply();
+    this.closeMoveFolder();
+    this.todoDueOpen = false;
+    this.todoDueCurrent = undefined;
+    this.todoDueTargets = [];
+    this.sameMatterOpen = false;
+    this.sameMatterItem = {};
+    this.rulesOpen = false;
+    this.rulesSeedItem = null;
+    this.folderSettingsOpen = false;
     this.connectorThreadOpen = false;
     this.initialOpenDone = false;
     this.pendingBgRefresh = false;
@@ -1611,8 +1623,10 @@ export struct InboxWorkspacePage {
 
   private captureInboxAction(): () => boolean {
     const model = this.model, workspace = this.workspace, scope = model.scope(), generation = model.connectionGeneration();
+    const profileId = model.profile?.id || '', managerId = model.profile?.manager || '';
     return (): boolean => this.active && model === this.model && workspace === this.workspace &&
-      model.connected && scope === model.scope() && generation === model.connectionGeneration();
+      model.connected && scope === model.scope() && generation === model.connectionGeneration() &&
+      profileId === (model.profile?.id || '') && managerId === (model.profile?.manager || '');
   }
 
   private async confirmTodoDue(dueKind: InboxDueKind, pickedAt: Date): Promise<void> {
@@ -3549,14 +3563,27 @@ export struct InboxWorkspacePage {
     }.width('100%').padding(Tokens.page).alignItems(HorizontalAlign.Start)
   }
 
+  private closeMoveFolder(): void {
+    this.moveFolderOpen = false;
+    this.moveFolderItemId = '';
+    this.moveFolderRow = undefined;
+    this.moveFolderCurrent = undefined;
+    this.moveFolderError = '';
+  }
+
   private openMoveFolderFor(itemId: string, data: Record<string, Object>, row?: ResourceRow): void {
     if (!itemId) return;
-    if (row && !this.workspace.isLocalInboxRow(row)) {
+    if ((row && !this.workspace.isLocalInboxRow(row)) ||
+      (!row && !this.workspace.isLocalInboxItem(data)) ||
+      (!row && data === this.workspace.detail && !this.workspace.isLocalInboxRow(this.workspace.selected))) {
       this.workspace.error = 'request_updated';
       return;
     }
     Haptics.tap();
     this.moveFolderItemId = itemId;
+    this.moveFolderRow = row || (this.workspace.selected.kind === 'inbox' && this.workspace.selected.id === itemId
+      ? this.workspace.selected : undefined);
+    this.moveFolderCurrent = this.captureInboxAction();
     this.moveFolderCurrentPath = itemFolderPath(data);
     this.moveFolderCurrentBy = itemFolderBy(data);
     this.moveFolderDraft = this.moveFolderCurrentPath;
@@ -3578,48 +3605,50 @@ export struct InboxWorkspacePage {
     });
   }
 
+  private async runMoveFolder(mode: InboxFolderMoveMode, folderPath: string = ''): Promise<void> {
+    const current = this.moveFolderCurrent, itemId = this.moveFolderItemId, row = this.moveFolderRow;
+    if (!this.moveFolderOpen || !current || !current()) {
+      this.closeMoveFolder();
+      this.workspace.error = 'request_updated';
+      return;
+    }
+    this.moveFolderError = '';
+    const ok = await this.workspace.moveItemToFolder(itemId, mode, folderPath, row);
+    if (!current()) {
+      if (this.moveFolderCurrent === current) this.closeMoveFolder();
+      return;
+    }
+    if (ok) {
+      Haptics.success();
+      if (this.moveFolderCurrent === current) this.closeMoveFolder();
+      toastCenter.success(tr('inbox_folder_saved'));
+      this.onChanged();
+    } else {
+      this.moveFolderError = trError(this.workspace.foldersError || this.workspace.error || 'failed');
+    }
+  }
+
   private async submitMoveFolder(): Promise<void> {
+    const current = this.moveFolderCurrent;
+    if (!this.moveFolderOpen || !current || !current()) {
+      this.closeMoveFolder();
+      this.workspace.error = 'request_updated';
+      return;
+    }
     const check = validateInboxFolderPath(this.moveFolderDraft);
     if (!check.ok) {
       this.moveFolderError = tr(check.errorKey);
       return;
     }
-    this.moveFolderError = '';
-    const ok = await this.workspace.moveItemToFolder(this.moveFolderItemId, 'move', check.normalized);
-    if (ok) {
-      Haptics.success();
-      this.moveFolderOpen = false;
-      toastCenter.success(tr('inbox_folder_saved'));
-      this.onChanged();
-    } else {
-      this.moveFolderError = trError(this.workspace.foldersError || 'failed');
-    }
+    await this.runMoveFolder('move', check.normalized);
   }
 
   private async submitUnfileFolder(): Promise<void> {
-    this.moveFolderError = '';
-    const ok = await this.workspace.moveItemToFolder(this.moveFolderItemId, 'unfile');
-    if (ok) {
-      Haptics.success();
-      this.moveFolderOpen = false;
-      toastCenter.success(tr('inbox_folder_saved'));
-      this.onChanged();
-    } else {
-      this.moveFolderError = trError(this.workspace.foldersError || 'failed');
-    }
+    await this.runMoveFolder('unfile');
   }
 
   private async submitAutoClassifyFolder(): Promise<void> {
-    this.moveFolderError = '';
-    const ok = await this.workspace.moveItemToFolder(this.moveFolderItemId, 'auto');
-    if (ok) {
-      Haptics.success();
-      this.moveFolderOpen = false;
-      toastCenter.success(tr('inbox_folder_saved'));
-      this.onChanged();
-    } else {
-      this.moveFolderError = trError(this.workspace.foldersError || 'failed');
-    }
+    await this.runMoveFolder('auto');
   }
 
   private async submitFolderSettings(): Promise<void> {

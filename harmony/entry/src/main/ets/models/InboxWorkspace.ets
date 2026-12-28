@@ -906,7 +906,7 @@ export class InboxWorkspace {
   async loadOlderDone():Promise<void> {
     if (this.historySlot.busy || this.historyEnded || this.referenceMode) return;
     let owner:OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
+    try { owner = this.captureScope(); } catch (error) {
       this.error = this.errorCode(error as Error);
       this.errorSource = 'done';
       return;
@@ -1734,13 +1734,17 @@ export class InboxWorkspace {
     );
   }
 
-  private capture(row: ResourceRow | undefined = this.selected): OwnerSnapshot {
+  private captureScope(): OwnerSnapshot {
+    return this.capture(null);
+  }
+
+  private capture(row: ResourceRow | null = this.selected): OwnerSnapshot {
     const client = this.client, repo = this.boundRepo;
     if (!this.active || !client || !repo) throw new Error('offline');
     if (!client.connected) throw new Error('offline');
     if ((!client.profile?.debugMock && client.connectionGeneration() < 1) || client.scope() === '') throw new Error('request_updated');
     return { client: client, repo: repo, generation: client.connectionGeneration(), scope: client.scope(), pageRevision: this.revision,
-      rowKey: row?.key() || '', managerId: row?.manager || client.profile.manager, groupId: client.profile.id };
+      rowKey: row ? row.key() : '', managerId: (row && row.manager) ? row.manager : client.profile.manager, groupId: client.profile.id };
   }
 
   private ownsScope(owner: OwnerSnapshot): boolean {
@@ -1798,7 +1802,7 @@ export class InboxWorkspace {
   async refresh(forceMeta: boolean = true): Promise<void> {
     if (this.referenceMode) { await this.refreshConversation(); return; }
     let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) { this.error = this.errorCode(error as Error); this.errorSource = 'main'; return; }
+    try { owner = this.captureScope(); } catch (error) { this.error = this.errorCode(error as Error); this.errorSource = 'main'; return; }
     if (!this.owns(owner, false)) return;
     if (this.picks.ids.length && this.picks.scope !== this.pickScope()) this.exitSelecting();
     const metaOwner = JSON.stringify([owner.scope, owner.generation, owner.managerId]);
@@ -4136,7 +4140,7 @@ export class InboxWorkspace {
   ): Promise<T> {
     if (this.actionSlot.busy) return declined;
     let owner: OwnerSnapshot;
-    try { owner = this.capture(); } catch (error) {
+    try { owner = this.captureScope(); } catch (error) {
       if (failed) return failed(error as Error);
       this.actionFeedback(channel, error instanceof Error ? error.message : 'offline');
       return declined;
@@ -4301,7 +4305,7 @@ export class InboxWorkspace {
       return null;
     }
     let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (_) { return null; }
+    try { owner = this.captureScope(); } catch (_) { return null; }
     const ticket = this.treeSlot.begin();
     const current = (): boolean => this.treeSlot.owns(ticket) && this.ownsScope(owner);
     this.itemTreeError = '';
@@ -4334,7 +4338,11 @@ export class InboxWorkspace {
         if (!current()) return declined;
         const itemObj = Object.keys(Wire.object(raw, 'item')).length ? Wire.object(raw, 'item') : raw;
         if (Wire.text(itemObj, 'id')) this.applyUpdatedInboxRecords([itemObj]);
-        await this.loadTree('inbox', this.selected.id || itemId);
+        if (this.selected.kind === 'inbox' && this.selected.id && this.isLocalInboxRow(this.selected)) {
+          await this.loadTree('inbox', this.selected.id, this.selected);
+        } else if (!this.selected.id) {
+          await this.loadTree('inbox', itemId, row);
+        }
         return { ok: true, conflict: false, error: '' };
       }, (error: Error): InboxParentUpdateResult => {
         const status = error instanceof HttpFailure ? error.status : Wire.number(error as Object as Record<string, Object>, 'status', 0);
@@ -4348,7 +4356,7 @@ export class InboxWorkspace {
 
   async loadPolicies(): Promise<InboxPolicy[]> {
     let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
+    try { owner = this.captureScope(); } catch (error) {
       this.policiesError = error instanceof Error ? error.message : 'offline';
       return [];
     }
@@ -4415,7 +4423,7 @@ export class InboxWorkspace {
 
   async loadMutes(): Promise<InboxMute[]> {
     let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
+    try { owner = this.captureScope(); } catch (error) {
       this.mutesError = error instanceof Error ? error.message : 'offline';
       return [];
     }
@@ -4536,7 +4544,7 @@ export class InboxWorkspace {
 
   async loadFolders(): Promise<void> {
     let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (_) { return; }
+    try { owner = this.captureScope(); } catch (_) { return; }
     const current = (): boolean => this.ownsScope(owner);
     await this.readFolders(owner, current);
   }
@@ -4577,7 +4585,7 @@ export class InboxWorkspace {
 
   async saveFolderSettings(enabled?: boolean, rules?: string): Promise<boolean> {
     let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
+    try { owner = this.captureScope(); } catch (error) {
       this.foldersError = error instanceof Error ? error.message : 'offline';
       return false;
     }
@@ -4616,7 +4624,7 @@ export class InboxWorkspace {
       return false;
     }
     let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
+    try { owner = this.captureScope(); } catch (error) {
       this.foldersError = error instanceof Error ? error.message : 'offline';
       return false;
     }

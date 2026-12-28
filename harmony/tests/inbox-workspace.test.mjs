@@ -3862,6 +3862,8 @@ test('P1 foreign-manager Same Matter, Draft Reply, Policy, and Folder actions ne
     const path = pathOnly(call.path);
     if (path.startsWith('/api/v1/inbox/tree/')) return { node: { kind: 'inbox', id: 'same-id', title: 'Local colliding item' }, ancestors: [], children: [] };
     if (path.endsWith('/parent')) return { item: local };
+    if (path.endsWith('/folder')) return { item: local };
+    if (path.endsWith('/folders')) return { enabled: true, rules: '', folders: [] };
   });
   const [foreignRow, localRow] = f.page.visibleInboxRows();
   assert.equal(foreignRow.manager, 'other');
@@ -3895,10 +3897,80 @@ test('P1 foreign-manager Same Matter, Draft Reply, Policy, and Folder actions ne
   assert.equal(await f.workspace.muteItem('same-id', 'sender', f.workspace.detail), null);
   assert.equal(f.calls.length, callsBefore, 'foreign-manager row actions must never dispatch network requests to local manager');
 
-  // Local row with the same ID still succeeds cleanly.
+  // Local row with the same ID still succeeds cleanly AND targets manager=work (NEVER ?manager=other),
+  // even while the foreign row remains selected!
   f.workspace.error = '';
+  const localCallsStart = f.calls.length;
   const tree = await f.workspace.loadTree('inbox', 'same-id', localRow);
   assert.equal(tree?.node.id, 'same-id');
   const linked = await f.workspace.setParent('same-id', { kind: 'inbox', id: 'parent-1' }, localRow);
   assert.equal(linked.ok, true);
+  assert.equal(await f.workspace.moveItemToFolder('same-id', 'move', 'Work', localRow), true);
+  const localCalls = f.calls.slice(localCallsStart);
+  assert.ok(localCalls.some(c => c.path.includes('/api/v1/inbox/tree/inbox/same-id') && c.path.includes('manager=work')));
+  assert.ok(localCalls.some(c => c.method === 'PUT' && c.path.includes('/api/v1/inbox/same-id/parent') && c.path.includes('manager=work')));
+  assert.ok(localCalls.some(c => c.method === 'PUT' && c.path.includes('/api/v1/inbox/same-id/folder') && c.path.includes('manager=work')));
+  assert.equal(localCalls.some(c => c.path.includes('manager=other')), false, 'local row actions must never inherit foreign selected manager');
+});
+
+test('P1 moveFolder sheet closes on profile/manager switch and fences stale submission against colliding IDs', async () => {
+  const localA = item('same-id', { manager: 'work', version: 'v1', title: 'Work item', folder: 'Inbox' });
+  const f = await inboxListFixture([localA], async call => {
+    const path = pathOnly(call.path);
+    if (path.endsWith('/folder')) return { item: localA };
+    if (path.endsWith('/folders')) return { enabled: true, rules: '', folders: [] };
+  });
+  const [rowA] = f.page.visibleInboxRows();
+  assert.equal(rowA.manager, 'work');
+
+  // Case 1: manager switches BEFORE profileChanged() runs — stale submit/unfile/auto must fail closed with zero mutations.
+  f.page.openMoveFolderFor(rowA.id, rowA.data(), rowA);
+  assert.equal(f.page.moveFolderOpen, true);
+  f.page.moveFolderDraft = 'Finance';
+  const callsBeforeSwitch = f.calls.length;
+  f.state.manager = 'personal';
+  f.client.profile = { ...f.client.profile, manager: 'personal' };
+  await f.page.submitMoveFolder();
+  assert.equal(f.page.moveFolderOpen, false, 'stale submitMoveFolder must close sheet on manager change');
+  assert.equal(f.workspace.error, 'request_updated');
+  assert.equal(f.calls.length, callsBeforeSwitch, 'stale submitMoveFolder must not mutate colliding ID under new manager');
+
+  // Reopen under personal, then switch manager again and test submitUnfileFolder + submitAutoClassifyFolder.
+  const rowB = item('same-id', { manager: 'personal', version: 'v1', title: 'Personal item' });
+  rowA.manager = 'personal';
+  f.page.openMoveFolderFor(rowB.id, rowB, rowA);
+  assert.equal(f.page.moveFolderOpen, true);
+  f.state.manager = 'third';
+  f.client.profile = { ...f.client.profile, manager: 'third' };
+  await f.page.submitUnfileFolder();
+  assert.equal(f.page.moveFolderOpen, false);
+  assert.equal(f.calls.length, callsBeforeSwitch, 'stale submitUnfileFolder must not dispatch after manager switch');
+
+  rowA.manager = 'third';
+  f.page.openMoveFolderFor(rowB.id, { ...rowB, manager: 'third' }, rowA);
+  assert.equal(f.page.moveFolderOpen, true);
+  f.state.manager = 'fourth';
+  f.client.profile = { ...f.client.profile, manager: 'fourth' };
+  await f.page.submitAutoClassifyFolder();
+  assert.equal(f.page.moveFolderOpen, false);
+  assert.equal(f.calls.length, callsBeforeSwitch, 'stale submitAutoClassifyFolder must not dispatch after manager switch');
+
+  // Case 2: profileChanged() itself immediately closes moveFolderOpen and clears captured row/fence.
+  rowA.manager = 'fourth';
+  f.page.openMoveFolderFor(rowB.id, { ...rowB, manager: 'fourth' }, rowA);
+  assert.equal(f.page.moveFolderOpen, true);
+  f.state.manager = 'fifth';
+  f.client.profile = { ...f.client.profile, manager: 'fifth' };
+  f.page.profileChanged();
+  assert.equal(f.page.moveFolderOpen, false, 'profileChanged must immediately close moveFolder sheet');
+  await drainInboxTasks();
+  assert.equal(f.calls.some(c => c.method === 'PUT' && c.path.includes('/folder')), false, 'zero folder mutations may hit new manager');
+
+  // Positive control: opening and submitting under the active manager succeeds and targets manager=fifth.
+  rowA.manager = 'fifth';
+  f.page.openMoveFolderFor(rowB.id, { ...rowB, manager: 'fifth' }, rowA);
+  f.page.moveFolderDraft = 'Finance';
+  await f.page.submitMoveFolder();
+  assert.equal(f.page.moveFolderOpen, false);
+  assert.ok(f.calls.some(c => c.method === 'PUT' && c.path.includes('/api/v1/inbox/same-id/folder') && c.path.includes('manager=fifth')));
 });
