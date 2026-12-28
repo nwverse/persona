@@ -8,28 +8,31 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho 
   const sessions = new Map()
   const unavailable = new Set()
 
+  const optionalString = value => value === undefined || typeof value === 'string'
+  const validIds = item => optionalString(item.clientMsgId) && optionalString(item.onceId)
+
   function validInput(input) {
     return typeof input?.text === 'string' && Array.isArray(input.images) &&
       input.images.every(image => typeof image?.data === 'string' && typeof image.mime === 'string') &&
-      (input.clientMsgId === undefined || typeof input.clientMsgId === 'string') &&
-      (input.onceId === undefined || typeof input.onceId === 'string') &&
-      (input.resumeKey === undefined || typeof input.resumeKey === 'string') &&
+      validIds(input) && optionalString(input.resumeKey) &&
+      (input.beforeDispatch === undefined || input.beforeDispatch === true) &&
       (input.dispatch === undefined || validMarker(input.dispatch))
   }
 
-  function receiptKey(input) {
-    if (!input.clientMsgId && !input.onceId) return
-    return {
-      ...(input.clientMsgId ? { clientMsgId: input.clientMsgId } : {}),
-      ...(input.onceId ? { onceId: input.onceId } : {}),
+  function receiptKey({ clientMsgId, onceId, beforeDispatch, dispatch }) {
+    if (!clientMsgId && !onceId) return
+    const key = clientMsgId ? { clientMsgId } : {}
+    if (onceId) {
+      key.onceId = onceId
+      // Clearing a dispatched input before its echo is not proof of non-delivery.
+      if (beforeDispatch === true && !dispatch) key.delivered = 'none'
     }
+    return key
   }
 
-  // Accept both the original v1 client receipts and snapshots written with mixed IDs.
+  // Both v1 client receipts and mixed IDs require at least one string ID.
   function validReceipt(r) {
-    return (r?.clientMsgId === undefined || typeof r.clientMsgId === 'string') &&
-      (r?.onceId === undefined || typeof r.onceId === 'string') &&
-      (typeof r?.clientMsgId === 'string' || typeof r?.onceId === 'string') &&
+    return r != null && validIds(r) && (r.clientMsgId !== undefined || r.onceId !== undefined) &&
       (r.echo === undefined || validEcho(r.echo))
   }
 
@@ -69,7 +72,7 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho 
     // Never serialize the whole RPC, environment or authorization.
     const safe = inputs.map(({ text, images, clientMsgId, onceId, resumeKey, dispatch, beforeDispatch }) => ({
       text, images: images.map(({ mime, data }) => ({ mime, data })), clientMsgId, onceId, resumeKey, dispatch,
-      beforeDispatch: !dispatch && beforeDispatch === true ? true : undefined,
+      beforeDispatch: dispatch ? undefined : beforeDispatch,
     }))
     // Older v1 readers reject the entire queue if any receipt lacks a string clientMsgId.
     const disk = { version: 1, owner, id, inputs: safe, receipts: [] }
@@ -91,11 +94,7 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho 
     const receipts = sessions.get(id)?.receipts.slice() ?? []
     for (const input of before) {
       const key = receiptKey(input)
-      if (!key || kept.has(input)) continue
-      // Removal can also clear a dispatched input whose echo is still pending.
-      // Only the original waiting entry can attest that no handoff occurred.
-      if (key.onceId && input.beforeDispatch === true && !input.dispatch) key.delivered = 'none'
-      receipts.push(key)
+      if (key && !kept.has(input)) receipts.push(key)
     }
     save(id, [...held, ...after], receipts)
   }
