@@ -15,7 +15,7 @@ func TestInteractionMetadataHistory(t *testing.T) {
 	now := time.Unix(1000, 1).UTC()
 	ix := proto.Interaction{ID: "card", MachineID: "machine", SessionID: "session", Kind: proto.IxPermission, CreatedAt: now, TodoID: "task",
 		Summary: "private-sentinel", ToolInput: json.RawMessage(`{"input":"private-sentinel"}`), Fields: []proto.Field{{Key: "private-sentinel", Secret: true}}}
-	if _, err := d.pool.Exec(ctx, `INSERT INTO todos(id,title,direction_id) VALUES ('task','private-sentinel','direction')`); err != nil {
+	if _, err := d.pool.Exec(ctx, `INSERT INTO `+todosTable+`(id,title,direction_id) VALUES ('task','private-sentinel','direction')`); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.InsertInteraction(ctx, ix); err != nil {

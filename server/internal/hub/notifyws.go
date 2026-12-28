@@ -218,7 +218,7 @@ func (h *Hub) notifyInteractionFor(owner, notificationID string, ix proto.Intera
 			return ring && ok && current.CreatedAt.Equal(ix.CreatedAt)
 		}
 	}
-	policy := pushPolicy{cardLog: h.cardLog(owner, (assistantwire.CardMetadata{ID: ix.ID, CreatedAt: ix.CreatedAt}).Occurrence()), kind: assistantwire.NotifyInput, level: level, relatedKey: key, notificationID: notificationID, title: summary, depth: depth, track: track, gateClass: gateClass}
+	policy := pushPolicy{cardLog: h.cardLog(owner, assistantwire.InteractionOccurrence(ix.ID, ix.CreatedAt)), kind: assistantwire.NotifyInput, level: level, relatedKey: key, notificationID: notificationID, title: summary, depth: depth, track: track, gateClass: gateClass}
 	selected, reachable, held, tracker, burstRes := h.push.sendCardTracked(owner, policy, build, ix.ID, fn, quiet, only, true, h.pushZeroAccepted)
 	claim.Settle(selected > 0)
 	return h.finishNotify(owner, "interaction", build, fn, quiet, selected, reachable, held, tracker, burstRes, policy.cardLog, features...)

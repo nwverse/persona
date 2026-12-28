@@ -22,17 +22,3 @@ CREATE TABLE interaction_prior_metadata (
     PRIMARY KEY (id, occurrence_time)
 );
 CREATE INDEX interaction_prior_created ON interaction_prior_metadata (created_at DESC);
-
-CREATE FUNCTION keep_prior_interaction_metadata() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    INSERT INTO interaction_prior_metadata
-    VALUES (OLD.id, OLD.payload->>'created_at', OLD.created_at, OLD.kind, OLD.status, OLD.resolved_at,
-            COALESCE(NULLIF(OLD.payload->>'todo_id', ''), OLD.todo_id, ''))
-    ON CONFLICT DO NOTHING;
-    RETURN NEW;
-END
-$$;
-
-CREATE TRIGGER interaction_replaced BEFORE UPDATE OF created_at ON interactions
-FOR EACH ROW WHEN (OLD.payload->>'created_at' IS DISTINCT FROM NEW.payload->>'created_at')
-EXECUTE FUNCTION keep_prior_interaction_metadata();

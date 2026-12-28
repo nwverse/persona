@@ -33,7 +33,7 @@ func (d *DB) InteractionMetadata(ctx context.Context, id string, limit int) (ass
 		ORDER BY created_at DESC, id DESC, occurrence_time DESC LIMIT $2
 	)
 	SELECT r.id,r.occurrence_time,r.kind,r.status,r.resolved_at,r.todo_id,COALESCE(t.direction_id,'')
-	FROM recent r LEFT JOIN todos t ON t.id = r.todo_id
+	FROM recent r LEFT JOIN `+todosTable+` t ON t.id = r.todo_id
 	ORDER BY r.created_at DESC,r.id DESC,r.occurrence_time DESC`, pgx.QueryExecModeExec, id, limit)
 	if err != nil {
 		return page, err
