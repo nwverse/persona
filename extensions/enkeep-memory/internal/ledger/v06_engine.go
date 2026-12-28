@@ -913,6 +913,7 @@ type exportBatchCtx struct {
 	permPolByRule    map[*LedgerRule]string
 	provByRule       map[*LedgerRule]RuleProvenance
 	provV07ByRule    map[*LedgerRule]RuleProvenanceV07
+	directByRule     map[*LedgerRule]directRuleProvenance
 	safetyFalse      map[*LedgerRule]safetyGateResult
 	safetyTrue       map[*LedgerRule]safetyGateResult
 	textSafetyByRule map[*LedgerRule]string
@@ -1892,7 +1893,7 @@ func (s *State) meetsSchemeACoreWith(r *LedgerRule, st *store.State, asOfDay str
 		cp.QuoteIDs = slices.Clone(b.QuoteIDs)
 		return true, &cp, ""
 	}
-	prov := directRuleProvenanceWith(r, st, batch)
+	prov := directRuleProvenanceFor(r, st, batch)
 	if prov.quotes < SchemeAMinNonS6Quotes {
 		return false, nil, "no_non_s6_user_quote"
 	}
@@ -1995,12 +1996,12 @@ func (s *State) standingQualifiedOrdinaryWith(r *LedgerRule, st *store.State, as
 		if blocked, _ := s.isRuleBlockedBySafetyGatesCoreWith(r, st, preserveCoreProfile, batch, true); blocked {
 			return false, entry.ExitReasonAutoHardSafetyBlocked
 		}
-		if UsesV07Provenance(r) {
-			if st != nil {
-				if collectRuleProvenanceV07With(r, st, batch).Quotes < 1 {
-					return false, entry.ExitReasonAutoHardNoUserQuote
-				}
-			} else if r.PromotionBasis == nil || len(r.PromotionBasis.QuoteIDs) < 1 {
+		if st != nil {
+			if directRuleProvenanceFor(r, st, batch).quotes < 1 {
+				return false, entry.ExitReasonAutoHardNoUserQuote
+			}
+		} else if UsesV07Provenance(r) {
+			if r.PromotionBasis == nil || len(r.PromotionBasis.QuoteIDs) < 1 {
 				return false, entry.ExitReasonAutoHardNoUserQuote
 			}
 		} else if collectRuleProvenanceWith(r, st, batch).NonS6UserQuotes < 1 {
@@ -2059,7 +2060,7 @@ func (s *State) legacyRecallEligible(r *LedgerRule, st *store.State) bool {
 	if IsUserOrSeedConfirmed(r) || r.Status.StandingEligible() {
 		return true
 	}
-	prov := CollectRuleProvenance(r, st)
+	prov := decisionRuleProvenanceWith(r, st, nil)
 	if prov.NonS6UserQuotes < 1 {
 		return false
 	}
@@ -2150,21 +2151,20 @@ func (s *State) classifyVisibilityWithBatch(r *LedgerRule, st *store.State, asOf
 		return withhold("permission_grant_or_relax")
 	}
 
-	prov := collectRuleProvenanceWith(r, st, batch)
+	prov := decisionRuleProvenanceWith(r, st, batch)
 	nonS6Quotes := prov.NonS6UserQuotes
 	var v07Prov RuleProvenanceV07
 	useV07 := UsesV07Provenance(r)
-	if useV07 {
-		if st != nil {
-			v07Prov = collectRuleProvenanceV07With(r, st, batch)
-			nonS6Quotes = v07Prov.Quotes
-			prov.UserWeeks = v07Prov.UserWeeks
-		} else if r.PromotionBasis != nil {
+	direct := directRuleProvenanceFor(r, st, batch)
+	if useV07 && st == nil {
+		if r.PromotionBasis != nil {
 			nonS6Quotes = len(r.PromotionBasis.QuoteIDs)
 		} else {
 			nonS6Quotes = 0
 		}
 		prov.NonS6UserQuotes = nonS6Quotes
+	} else if useV07 {
+		v07Prov.LatestDirectCorrectionDay = direct.latestCorrectionDay
 	}
 	if !confirmed && nonS6Quotes < 1 {
 		return withhold("no_non_s6_user_quote")
@@ -2179,7 +2179,7 @@ func (s *State) classifyVisibilityWithBatch(r *LedgerRule, st *store.State, asOf
 	res.StandingQualified = standingOK
 	res.StandingDisqualified = !standingOK
 	res.HotSlotEligible = s.hotSlotEligibleWith(r, st, asOfDay, pol, preserveCoreProfile, batch)
-	res.RecallQualified = recallEvidenceQualifiedWithV07(r, prov, useV07, v07Prov, asOfDay)
+	res.RecallQualified = recallEvidenceQualifiedWithV07(r, prov, useV07, v07Prov, direct.leaves, asOfDay)
 
 	switch {
 	case confirmedHard:
@@ -2295,7 +2295,7 @@ func recallEvidenceQualified(r *LedgerRule, prov RuleProvenance) bool {
 	return prov.StableBackingCount >= 2
 }
 
-func recallEvidenceQualifiedWithV07(r *LedgerRule, prov RuleProvenance, useV07 bool, v07Prov RuleProvenanceV07, asOfDay string) bool {
+func recallEvidenceQualifiedWithV07(r *LedgerRule, prov RuleProvenance, useV07 bool, v07Prov RuleProvenanceV07, directLeaves int, asOfDay string) bool {
 	if !useV07 {
 		return recallEvidenceQualified(r, prov)
 	}
@@ -2311,7 +2311,7 @@ func recallEvidenceQualifiedWithV07(r *LedgerRule, prov RuleProvenance, useV07 b
 	if normalizeScope(r.Scope) != "global" && prov.NonS6UserQuotes >= 1 {
 		return true
 	}
-	return len(v07Prov.Leaves) >= 2
+	return directLeaves >= 2
 }
 
 // HotSlotEligible reports whether r qualifies for Band 0 Hot Slot (7-day TTL):
@@ -2401,12 +2401,10 @@ func (s *State) hotSlotCandidateCoreWithBatch(r *LedgerRule, st *store.State, as
 			}
 		}
 	}
-	prov := collectRuleProvenanceWith(r, st, batch)
+	prov := decisionRuleProvenanceWith(r, st, batch)
 	nonS6Quotes := prov.NonS6UserQuotes
-	if UsesV07Provenance(r) {
-		if st != nil {
-			nonS6Quotes = collectRuleProvenanceV07With(r, st, batch).Quotes
-		} else if r.PromotionBasis != nil {
+	if st == nil && UsesV07Provenance(r) {
+		if r.PromotionBasis != nil {
 			nonS6Quotes = len(r.PromotionBasis.QuoteIDs)
 		} else {
 			nonS6Quotes = 0
@@ -3630,7 +3628,7 @@ func chooseConflictWinner(s *State, a, b *LedgerRule, st *store.State, asOfDay s
 func chooseConflictWinnerWith(s *State, a, b *LedgerRule, st *store.State, asOfDay string, batch *exportBatchCtx) (winner, loser *LedgerRule) {
 	// Compare raw pre-supersede RankScore + recency (LastEvidenceAt) so the newer & higher-confidence rule wins.
 	scoreRaw := func(r *LedgerRule) float64 {
-		prov := collectRuleProvenanceWith(r, st, batch)
+		prov := decisionRuleProvenanceWith(r, st, batch)
 		wTerm := math.Min(1.0, float64(len(prov.UserWeeks))/4.0)
 		sTerm := math.Min(1.0, float64(len(prov.SceneTypes))/3.0)
 		eTerm := math.Min(1.0, float64(prov.DedupEventCount)/4.0)
