@@ -240,3 +240,77 @@ func TestChatFirstEnrollmentDoesNotBackfillHistory(t *testing.T) {
 		t.Fatalf("unexpected historical replay: %+v", events)
 	}
 }
+
+func TestChatReceiptKeepsArchiveOffset(t *testing.T) {
+	s, err := NewStoreWithEvents(t.TempDir(), func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	zone, err := time.LoadLocation("Asia/Kathmandu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Rezone(zone); err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{Store: s}
+	if n, err := e.Ingest(t.Context(), named("example"), SourceChat{ID: "thread", Kind: "group"}, []SourceMessage{{ID: "one", Text: "sample", At: time.Now()}}); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	events, err := s.SourceEventReceipts(0, 1)
+	if err != nil || len(events) != 1 {
+		t.Fatal(events, err)
+	}
+	for _, ref := range events[0].SourceRefs {
+		if _, offset := ref.ObservedAt.Zone(); offset != 20700 {
+			t.Fatal(ref.ObservedAt)
+		}
+	}
+}
+
+func TestMemoryDocumentAndSummaryReceiptOffsets(t *testing.T) {
+	s, err := NewStoreWithEvents(t.TempDir(), func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	zone, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Rezone(zone); err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{Store: s}
+	doc, err := e.PutUserDoc(kbwire.DocWrite{ID: "remember-test-pref", Title: "Preference", Summary: "Brief", Body: "Prefer brief replies.", Tags: RememberTags}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = e.PublishRemember(string(doc.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.PutChat(&Chat{ID: "example", Source: "example", Name: "Example"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.PutSummary(KindChat, "example", "Example summary"); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.publishSummary(KindChat, "example", "Example summary"); err != nil {
+		t.Fatal(err)
+	}
+	events := readSourceEvents(t, s)
+	if len(events) != 2 {
+		t.Fatal(len(events))
+	}
+	for _, event := range events {
+		ref := event.SourceRefs[0]
+		if _, offset := ref.ObservedAt.Zone(); offset != 8*3600 {
+			t.Fatal(ref.ObservedAt)
+		}
+		if ref.Kind == kbwire.SourceSummary {
+			m, status, err := s.ReadSummaryRef(ref)
+			if err != nil || status != kbwire.SourceAvailable || m.Ref.ObservedAt.Format(time.RFC3339Nano) != ref.ObservedAt.Format(time.RFC3339Nano) {
+				t.Fatal(status, err, m.Ref.ObservedAt)
+			}
+		}
+	}
+}

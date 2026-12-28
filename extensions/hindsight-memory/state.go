@@ -100,20 +100,25 @@ func (s sourceRef) valid() bool {
 
 func (s sourceRef) documentID() string { return "doc-" + digest([]string{s.ID, s.Segment}) }
 
+func sourceTag(id, epoch string) string {
+	return "persona-source:" + digest([]string{id, epoch})
+}
+
 type documentRecord struct {
-	Epoch       string    `json:"epoch,omitempty"`
-	Project     string    `json:"project,omitempty"`
-	Topic       string    `json:"topic,omitempty"`
-	Source      sourceRef `json:"source"`
-	Scope       scope     `json:"scope"`
-	Visibility  string    `json:"visibility"`
-	Categories  []string  `json:"categories"`
-	Digest      string    `json:"digest"`
-	ContentHash string    `json:"content_hash"`
-	Operations  []string  `json:"operations,omitempty"`
-	Uncommitted bool      `json:"uncommitted,omitempty"`
-	Superseded  bool      `json:"superseded,omitempty"`
-	Purged      bool      `json:"purged,omitempty"`
+	SourceScoped bool      `json:"source_scoped,omitempty"`
+	Epoch        string    `json:"epoch,omitempty"`
+	Project      string    `json:"project,omitempty"`
+	Topic        string    `json:"topic,omitempty"`
+	Source       sourceRef `json:"source"`
+	Scope        scope     `json:"scope"`
+	Visibility   string    `json:"visibility"`
+	Categories   []string  `json:"categories"`
+	Digest       string    `json:"digest"`
+	ContentHash  string    `json:"content_hash"`
+	Operations   []string  `json:"operations,omitempty"`
+	Uncommitted  bool      `json:"uncommitted,omitempty"`
+	Superseded   bool      `json:"superseded,omitempty"`
+	Purged       bool      `json:"purged,omitempty"`
 }
 
 func (d documentRecord) committed() bool { return !d.Uncommitted && !d.Purged && !d.Superseded }
@@ -122,6 +127,9 @@ func (d documentRecord) observationTags() []string {
 	tags := []string{managedTag, d.Scope.tag(), visibilityTag(d.Visibility)}
 	if d.Project != "" {
 		tags = append(tags, projectTag(d.Project))
+	}
+	if d.SourceScoped {
+		tags = append(tags, sourceTag(d.Source.ID, d.Epoch))
 	}
 	return tags
 }

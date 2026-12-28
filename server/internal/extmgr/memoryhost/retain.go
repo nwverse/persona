@@ -198,7 +198,7 @@ func retainParams(grant retainGrant, event kbwire.DurableEvent, material kbwire.
 		OperationID: "retain-" + retainIdentity(string(grant.consumer), string(event.StreamID), string(event.EventID), ref.Day),
 		SourceRef:   coordinate,
 		Scope:       legacyRetainScope(project, material.SharedWithWorkers), Visibility: visibility,
-		Categories: material.Categories, Context: material.Context, Content: material.Content, Timestamp: ref.ObservedAt.UTC().Format(time.RFC3339Nano),
+		Categories: material.Categories, Context: material.Context, Content: material.Content, Timestamp: ref.ObservedAt.Format(time.RFC3339Nano),
 	}
 }
 

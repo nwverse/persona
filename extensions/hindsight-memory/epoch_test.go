@@ -12,11 +12,12 @@ func TestSharedObservationScopeAndParentProof(t *testing.T) {
 	for _, source := range []string{"a", "b"} {
 		p := fixtureRetain("default", source, "atlas", source, 1)
 		p.Project, p.Topic = "atlas", source
+		p.Source.ID, p.Source.Segment = "thread", source
 		retainComplete(t, e, p)
 		f.mu.Lock()
 		scopes := f.observations
 		f.mu.Unlock()
-		if len(scopes) != 1 || !slices.Equal(scopes[0], []string{managedTag, p.Scope.tag(), visibilityTag(p.Visibility), projectTag("atlas")}) {
+		if len(scopes) != 1 || !slices.Equal(scopes[0], []string{managedTag, p.Scope.tag(), visibilityTag(p.Visibility), projectTag("atlas"), sourceTag("thread", "")}) {
 			t.Fatal(scopes)
 		}
 		tags = scopes[0]
@@ -39,10 +40,27 @@ func TestSharedObservationScopeAndParentProof(t *testing.T) {
 		}
 		return page
 	}
-	if page := read(); len(page.Entries) != 1 || len(page.Entries[0].SourceRefs) != 2 || page.Entries[0].UpdatedAt != stamp {
+	if page := read(); len(page.Entries) != 1 || !slices.Equal(page.Entries[0].SourceRefs, []string{"thread"}) || page.Entries[0].UpdatedAt != stamp {
 		t.Fatal(page)
 	}
+	other := fixtureRetain("default", "other", "atlas", "third", 1)
+	other.Project = "atlas"
+	retainComplete(t, e, other)
 	f.mu.Lock()
+	for id, m := range units {
+		if m.DocumentID == other.Source.documentID() {
+			mixed := obs
+			mixed.SourceFacts = append(slices.Clone(obs.SourceFacts), id)
+			mixed.Tags = append(slices.Clone(tags), sourceTag("other", ""))
+			units[obs.ID] = mixed
+		}
+	}
+	f.mu.Unlock()
+	if page := read(); len(page.Entries) != 0 {
+		t.Fatal("cross-source observation accepted")
+	}
+	f.mu.Lock()
+	units[obs.ID] = obs
 	parent := units[obs.SourceFacts[1]]
 	parent.Tags = tags
 	units[parent.ID] = parent
@@ -108,7 +126,7 @@ func TestEpochReadbackAndRecallExclusion(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !slices.ContainsFunc(groups, func(g group) bool {
-		return g.Not.Match == "any_strict" && slices.Equal(g.Not.Tags, []string{documentTag(oldID)})
+		return g.Not.Match == "any_strict" && slices.Equal(g.Not.Tags, []string{documentTag(oldID), sourceTag("chat", "old")})
 	}) {
 		t.Fatal(groups)
 	}
@@ -173,7 +191,7 @@ func TestObservationFilterGlobalAndLegacyEpochRetry(t *testing.T) {
 	}
 	for _, g := range groups {
 		for _, choice := range g.Or {
-			if choice.Match == "exact" && slices.Equal(choice.Tags, []string{managedTag, p.Scope.tag(), visibilityTag("shared")}) {
+			if choice.Match == "exact" && slices.Equal(choice.Tags, []string{managedTag, p.Scope.tag(), visibilityTag("shared"), sourceTag(p.Source.ID, "")}) {
 				return
 			}
 		}

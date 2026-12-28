@@ -38,7 +38,7 @@ Version `0.1.18` separates project membership from topic labels. The trusted hos
 
 The digest is the lowercase SHA-256 hex of the JSON-encoded slug. Native strict tag groups filter before ranking. The adapter then verifies each fact and every observation parent against the current bank ledger, including document tags, metadata and project membership. Mixed-project observations are excluded.
 
-New writes set an explicit observation scope with the managed tag, visibility, scope and any project tag. Document and topic tags stay on the source facts. Each parent must independently pass the requested topic and authorization checks. A valid provider `mentioned_at` supplies the entry update time.
+New writes set an explicit observation scope with the managed tag, visibility, scope, any project tag and a hash of the source ID and epoch. Different days can consolidate only within the same source and generation. Document and topic tags stay on the source facts. Each parent must independently pass the requested topic and authorization checks. A valid provider `mentioned_at` supplies the entry update time.
 
 For chat replacements the host sends an optional `epoch` and a full list of opaque day segments in `epoch_segments`. The ledger waits for a verified document in that epoch for every listed segment before superseding older epochs of the same source. Missing or skipped days keep the old documents available. Untagged legacy epochs require a separate migration. Recall excludes superseded document tags before ranking. Observations without document tags still require a post-recall check of every parent.
 

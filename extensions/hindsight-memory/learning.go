@@ -247,7 +247,7 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 			}
 		}
 	}
-	d := documentRecord{Epoch: p.Epoch, Project: p.Project, Topic: p.Topic, Source: p.Source, Scope: p.Scope, Visibility: p.Visibility, Categories: p.Categories, Digest: fingerprint, ContentHash: fmt.Sprintf("%x", sha256.Sum256([]byte(p.Content)))}
+	d := documentRecord{SourceScoped: true, Epoch: p.Epoch, Project: p.Project, Topic: p.Topic, Source: p.Source, Scope: p.Scope, Visibility: p.Visibility, Categories: p.Categories, Digest: fingerprint, ContentHash: fmt.Sprintf("%x", sha256.Sum256([]byte(p.Content)))}
 	old, exists := b.state.Documents[id]
 	if exists && p.fromRPC && old.Digest != fingerprint && old.equivalentRevision(d) {
 		// Use the original identity even for a new operation key. A key bound

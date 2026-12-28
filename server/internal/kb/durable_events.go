@@ -107,7 +107,7 @@ func (s *Store) prepareSourceEvent(in *ingestIntent) error {
 		days = append(days, day)
 	}
 	slices.Sort(days)
-	at := time.Now().UTC()
+	at := time.Now().In(s.zoneLocked())
 	var refs []kbwire.DurableSourceRef
 	if metadataChanged {
 		refs = append(refs, kbwire.DurableSourceRef{Digest: chatSourceDigest(&next)})

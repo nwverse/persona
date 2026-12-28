@@ -115,6 +115,7 @@ func (b *bank) candidate(a access, m providerMemory, facts map[string]providerMe
 		if len(parents) == 0 {
 			return c, false
 		}
+		var first documentRecord
 		for i, id := range parents {
 			fact, ok := facts[id]
 			if !ok || fact.ID != id || !providerIDPattern.MatchString(id) {
@@ -124,9 +125,16 @@ func (b *bank) candidate(a access, m providerMemory, facts map[string]providerMe
 			if !ok || !hasTags(m.Tags, d.observationTags()) {
 				return c, false
 			}
+			if !d.SourceScoped && !hasTags(m.Tags, d.tags()) {
+				return c, false
+			}
 			if i == 0 {
+				first = d
 				c.Project = d.projectID()
 				c.Topic, c.Scope, c.Visibility = d.knowledgeTopic(), d.Scope, d.Visibility
+			}
+			if first.SourceScoped != d.SourceScoped || d.SourceScoped && (first.Source.ID != d.Source.ID || first.Epoch != d.Epoch) {
+				return c, false
 			}
 			if c.Topic != d.knowledgeTopic() {
 				c.Topic = ""
@@ -244,7 +252,7 @@ func (s bankState) observationFilter(a access, tags []string) any {
 	choices := []any{leaf}
 	seen := map[string]bool{}
 	for _, d := range s.Documents {
-		if !a.allowsDocument(d) {
+		if !d.SourceScoped || !a.allowsDocument(d) || d.Project != "" && slices.Contains(tags, projectTag(d.Project)) {
 			continue
 		}
 		scopeTags := d.observationTags()
@@ -306,11 +314,16 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 	for id, d := range b.state.Documents {
 		if d.Superseded {
 			excluded = append(excluded, documentTag(id))
+			// Private and shared summaries can have the same source.
+			// Only a retired chat generation has an exclusive source tag.
+			if d.SourceScoped && d.Epoch != "" {
+				excluded = append(excluded, sourceTag(d.Source.ID, d.Epoch))
+			}
 		}
 	}
 	if len(excluded) > 0 {
 		slices.Sort(excluded)
-		groups = append(groups, map[string]any{"not": map[string]any{"tags": excluded, "match": "any_strict"}})
+		groups = append(groups, map[string]any{"not": map[string]any{"tags": slices.Compact(excluded), "match": "any_strict"}})
 	}
 	if !p.allTopics {
 		groups = append(groups, map[string]any{"tags": scopeTags, "match": "any_strict"})

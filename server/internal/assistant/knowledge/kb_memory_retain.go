@@ -75,8 +75,11 @@ func (c *Component) memoryRetainLane() *Lane {
 		var n int
 		if err == nil {
 			n, err = c.consumeSourceEvents(round, e, consumer, memoryRetainBatch, func(ctx context.Context, event kbwire.DurableEvent) error {
-				return c.settleMemoryRetainEvent(ctx, e, store, consumer, event, time.Now)
+				return c.scheduleRetainEvent(ctx, e, store, consumer, event)
 			})
+			if round.Err() == nil {
+				err = errors.Join(err, c.drainChatWindows(round, e, consumer, time.Now()))
+			}
 		}
 		if err != nil || n < memoryRetainBatch {
 			due = time.Now().Add(time.Minute)
@@ -138,27 +141,8 @@ func (c *Component) settleMemoryRetainEvent(ctx context.Context, e *kb.Engine, s
 			if err := save(); err != nil {
 				return err
 			}
-			err := c.memoryRetainer.RetainMemorySource(ctx, consumer, event, *material, func() (func(), error) {
-				return e.Store.ReserveRetainDispatch(*material)
-			})
-			var submitted *kbwire.RetainSubmitted
-			switch {
-			case errors.As(err, &submitted):
-				if err := c.trackSubmission(ctx, consumer, event, progress.NextRef, material.Context, *submitted); err != nil {
-					return err
-				}
-				c.retainStatus(event.Position, "submitted")
-			case errors.Is(err, kbwire.ErrRetainClassificationChanged):
-				c.host.Logf("kb: skipped memory retain at position %d because the source classification or identity changed", event.Position)
-			case errors.Is(err, kbwire.ErrRetainRememberConflict):
-				c.host.Logf("kb: skipped memory retain at position %d because the engine rejected the revised remembered document identity", event.Position)
-			case errors.Is(err, kbwire.ErrRetainClassifiedConflict):
-				c.host.Logf("kb: skipped memory retain at position %d because the engine rejected the classified source identity", event.Position)
-			case err != nil:
-				c.retainStatus(event.Position, "dispatch_failed")
+			if err := c.dispatchRetain(ctx, e, consumer, event, progress.NextRef, material); err != nil {
 				return err
-			case ref.Kind == kbwire.SourceSummary:
-				c.retainStatus(event.Position, "complete")
 			}
 		}
 		progress.NextRef++
@@ -166,6 +150,32 @@ func (c *Component) settleMemoryRetainEvent(ctx context.Context, e *kb.Engine, s
 		if err := save(); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (c *Component) dispatchRetain(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, event kbwire.DurableEvent, index int, material *kbwire.RetainMaterial) error {
+	err := c.memoryRetainer.RetainMemorySource(ctx, consumer, event, *material, func() (func(), error) {
+		return e.Store.ReserveRetainDispatch(*material)
+	})
+	var submitted *kbwire.RetainSubmitted
+	switch {
+	case errors.As(err, &submitted):
+		if err := c.trackSubmission(ctx, consumer, event, index, material.Context, *submitted); err != nil {
+			return err
+		}
+		c.retainStatus(event.Position, "submitted")
+	case errors.Is(err, kbwire.ErrRetainClassificationChanged):
+		c.host.Logf("kb: skipped memory retain at position %d because the source classification or identity changed", event.Position)
+	case errors.Is(err, kbwire.ErrRetainRememberConflict):
+		c.host.Logf("kb: skipped memory retain at position %d because the engine rejected the revised remembered document identity", event.Position)
+	case errors.Is(err, kbwire.ErrRetainClassifiedConflict):
+		c.host.Logf("kb: skipped memory retain at position %d because the engine rejected the classified source identity", event.Position)
+	case err != nil:
+		c.retainStatus(event.Position, "dispatch_failed")
+		return err
+	case material.Ref.Kind == kbwire.SourceSummary:
+		c.retainStatus(event.Position, "complete")
 	}
 	return nil
 }
@@ -242,7 +252,8 @@ func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer k
 	if strings.TrimSpace(string(raw)) == "" {
 		return nil, nil
 	}
-	return &kbwire.RetainMaterial{Ref: ref, Context: kbwire.RetainContext("Conversation", chat.Name), ArchiveSource: chat.Source, Connector: chat.Connector, Categories: cats, Content: string(raw)}, nil
+	sourceContext := kbwire.RetainContext("Conversation", chat.Name) + "\nThe speaker label \"我\" identifies the local user, not the assistant." // i18n-ignore: literal archive speaker label
+	return &kbwire.RetainMaterial{Ref: ref, Context: sourceContext, ArchiveSource: chat.Source, Connector: chat.Connector, Categories: cats, Content: string(raw)}, nil
 }
 
 func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending) (*kbwire.RetainMaterial, error) {
