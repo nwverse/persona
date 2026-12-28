@@ -12,7 +12,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
-func cardEventChat(value map[string]any, operator, messageID, chatID, chatType string) []byte {
+func cardEventChat(value map[string]any, operator, messageID, chatID string) []byte {
 	ev := map[string]any{
 		"schema": "2.0",
 		"header": map[string]any{"event_type": "card.action.trigger", "app_id": testAppID},
@@ -20,7 +20,7 @@ func cardEventChat(value map[string]any, operator, messageID, chatID, chatType s
 			"operator": map[string]any{"open_id": operator},
 			"action":   map[string]any{"tag": "button", "value": value},
 			"context": map[string]any{
-				"open_message_id": messageID, "open_chat_id": chatID, "chat_type": chatType,
+				"open_message_id": messageID, "open_chat_id": chatID,
 			},
 		},
 	}
@@ -67,7 +67,7 @@ func TestPressChatVerification(t *testing.T) {
 	value := map[string]any{"token": "t", "action": "allow"}
 
 	// Enabled private owner chat is allowed.
-	if _, err := s.handlePayload(context.Background(), cardEventChat(value, testOwnerOpenID, "om1", "oc_dm", "p2p")); err != nil {
+	if _, err := s.handlePayload(context.Background(), cardEventChat(value, testOwnerOpenID, "om1", "oc_dm")); err != nil {
 		t.Fatal(err)
 	}
 	if len(host.calls) != 1 {
@@ -75,7 +75,7 @@ func TestPressChatVerification(t *testing.T) {
 	}
 
 	// An unknown group chat without host policy is denied, even for the owner.
-	if _, err := s.handlePayload(context.Background(), cardEventChat(value, testOwnerOpenID, "om2", "oc_other", "group")); err != nil {
+	if _, err := s.handlePayload(context.Background(), cardEventChat(value, testOwnerOpenID, "om2", "oc_other")); err != nil {
 		t.Fatal(err)
 	}
 	if len(host.calls) != 1 {
@@ -84,7 +84,7 @@ func TestPressChatVerification(t *testing.T) {
 
 	// A group the host enables is allowed.
 	id.groups["oc_group_1"] = true
-	if _, err := s.handlePayload(context.Background(), cardEventChat(value, testOwnerOpenID, "om3", "oc_group_1", "group")); err != nil {
+	if _, err := s.handlePayload(context.Background(), cardEventChat(value, testOwnerOpenID, "om3", "oc_group_1")); err != nil {
 		t.Fatal(err)
 	}
 	if len(host.calls) != 2 {
@@ -96,19 +96,31 @@ func TestOverRemovesCardButtons(t *testing.T) {
 	feishu := newFeishuFake(t)
 	host := &pressHost{result: wire.ChannelPressResult{Status: wire.ChannelPressStatusOver, Text: "answered elsewhere"}}
 	s := buildService(t, feishu, newFakeRecords(), host)
-	if _, err := s.handlePayload(context.Background(), cardEvent(
-		map[string]any{"token": "t", "action": "allow"}, testOwnerOpenID, "om_card")); err != nil {
+	data, err := s.handlePayload(context.Background(), cardEvent(
+		map[string]any{"token": "t", "action": "allow"}, testOwnerOpenID, "om_card"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	ups := feishu.updates()
-	if len(ups) != 1 || ups[0].method != "PATCH" {
-		t.Fatalf("expected one card PATCH, got %+v", ups)
+	if ups := feishu.updates(); len(ups) != 0 {
+		t.Fatalf("over must answer inline without PATCH, got %d updates", len(ups))
 	}
-	if strings.Contains(ups[0].content, `"tag":"button"`) {
-		t.Fatalf("finished card still has buttons: %s", ups[0].content)
+	var ack struct {
+		Toast map[string]string `json:"toast"`
+		Card  struct {
+			Data json.RawMessage `json:"data"`
+		} `json:"card"`
 	}
-	if !strings.Contains(ups[0].content, "answered elsewhere") {
-		t.Fatalf("card text not updated: %s", ups[0].content)
+	if err := json.Unmarshal(data, &ack); err != nil {
+		t.Fatal(err)
+	}
+	if len(ack.Card.Data) == 0 {
+		t.Fatalf("ack must carry the replacement card: %s", data)
+	}
+	if strings.Contains(string(ack.Card.Data), `"tag":"button"`) {
+		t.Fatalf("replacement card still has buttons: %s", ack.Card.Data)
+	}
+	if !strings.Contains(string(ack.Card.Data), "answered elsewhere") {
+		t.Fatalf("card text not updated: %s", ack.Card.Data)
 	}
 }
 
@@ -198,31 +210,22 @@ func TestRestartResumesOnlyPendingSegments(t *testing.T) {
 	}
 }
 
-func TestEditResolvesKindFromReceiptScanWithoutIndex(t *testing.T) {
+func TestEditWithoutIndexFailsClosed(t *testing.T) {
 	feishu := newFeishuFake(t)
 	recs := newFakeRecords()
 	s := buildService(t, feishu, recs, &fakeHost{})
-	// Simulate a restart/crash where the atomic index was never written but the card receipt is durable.
+	// A durable receipt exists but no message-id index (index is now written in the same transaction).
 	doc := &receiptDoc{
 		Ref: "ref-old", Fingerprint: "fp", State: segSent,
 		Segments: []segmentDoc{{Index: 0, Kind: "card", UUID: "u", State: segSent, MessageID: "om_old_card"}},
 	}
 	recs.seed(receiptCollection, receiptKeyOf("ref-old"), mustJSON(doc))
 
-	if err := s.edit(context.Background(), wire.ChannelEditParams{MessageID: "om_old_card", Text: "done"}); err != nil {
-		t.Fatal(err)
+	if err := s.edit(context.Background(), wire.ChannelEditParams{MessageID: "om_old_card", Text: "done"}); err == nil {
+		t.Fatal("missing index must fail rather than scan or default to text")
 	}
-	ups := feishu.updates()
-	if len(ups) != 1 || ups[0].method != "PATCH" {
-		t.Fatalf("card should be found by scan and PATCHed, got %+v", ups)
-	}
-
-	// Unknown message kind must not be treated as text.
-	if err := s.edit(context.Background(), wire.ChannelEditParams{MessageID: "om_unknown", Text: "x"}); err == nil {
-		t.Fatal("unknown kind must fail rather than default to text PUT")
-	}
-	if ups := feishu.updates(); len(ups) != 1 {
-		t.Fatalf("unknown kind must make no update call, got %d", len(ups))
+	if ups := feishu.updates(); len(ups) != 0 {
+		t.Fatalf("no update call allowed without kind, got %d", len(ups))
 	}
 }
 
@@ -259,4 +262,28 @@ func fingerprintOfOrFail(t *testing.T, p wire.ChannelSendParams) string {
 		t.Fatal(err)
 	}
 	return fp
+}
+
+func TestCompletedRefReplayMakesNoPlatformRequest(t *testing.T) {
+	feishu := newFeishuFake(t)
+	s := buildService(t, feishu, newFakeRecords(), &fakeHost{})
+	p := sendParams("ref-replay-done", "body", "om_topic")
+	feishu.threads["om_topic"] = "ot_1"
+	if _, err := s.send(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	sends, replies, _, _, _ := feishu.counts()
+	if sends != 0 || replies != 1 {
+		t.Fatalf("first reply counts send=%d reply=%d", sends, replies)
+	}
+	if _, err := s.send(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	sends2, replies2, _, _, _ := feishu.counts()
+	if sends2 != 0 || replies2 != 1 {
+		t.Fatalf("replay made new requests send=%d reply=%d", sends2, replies2)
+	}
+	if got := feishu.threadLookups(); got != 1 {
+		t.Fatalf("thread lookup calls = %d, want 1 (none on replay)", got)
+	}
 }

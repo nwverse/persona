@@ -101,19 +101,6 @@ func (f *fakeRecords) RecordsCommit(_ context.Context, batch ext.RecordBatch) (w
 }
 
 // seed inserts a record directly (simulating a previous process that crashed).
-func (f *fakeRecords) RecordsScan(_ context.Context, p wire.RecordsScanParams) (wire.RecordsScanResult, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := wire.RecordsScanResult{}
-	for key, rec := range f.records[p.Collection] {
-		out.Records = append(out.Records, wire.StorageRecord{
-			Key: key, Revision: strconv.FormatInt(rec.revision, 10),
-			DataB64: base64.StdEncoding.EncodeToString(rec.data),
-		})
-	}
-	return out, nil
-}
-
 func (f *fakeRecords) seed(collection, key string, data []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -160,6 +147,7 @@ type feishuFake struct {
 	failCardSend  bool
 	uploadFail    bool
 	threads       map[string]string
+	threadGets    int
 }
 
 type sendCallRecord struct {
@@ -248,6 +236,7 @@ func newFeishuFake(t *testing.T) *feishuFake {
 		if r.Method == http.MethodGet {
 			id := strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/")
 			f.mu.Lock()
+			f.threadGets++
 			threadID := f.threads[id]
 			f.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
@@ -330,6 +319,12 @@ func (f *feishuFake) distinctUUIDs() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.uuidSeen)
+}
+
+func (f *feishuFake) threadLookups() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.threadGets
 }
 
 func (f *feishuFake) dedupCount() int {

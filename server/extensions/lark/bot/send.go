@@ -117,15 +117,6 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 		return wire.ChannelSendResult{}, err
 	}
 
-	replyInThread := false
-	if p.ReplyTo != "" {
-		threadID, terr := s.api().messageThread(ctx, p.ReplyTo)
-		if terr != nil {
-			return wire.ChannelSendResult{}, terr
-		}
-		replyInThread = threadID != ""
-	}
-
 	doc, rev, found, err := s.loadReceipt(ctx, key)
 	if err != nil {
 		return wire.ChannelSendResult{}, err
@@ -154,6 +145,29 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 			return wire.ChannelSendResult{}, err
 		}
 		rev = 1 // the claim is revision 1
+	}
+
+	primaryID := ""
+	allSent := true
+	for _, seg := range segs {
+		if seg.State != segSent {
+			allSent = false
+		} else if primaryID == "" {
+			primaryID = seg.MessageID
+		}
+	}
+	if allSent {
+		// Completed replay: return the stored id without any platform call, including thread lookup.
+		return wire.ChannelSendResult{MessageID: primaryID}, nil
+	}
+
+	replyInThread := false
+	if p.ReplyTo != "" {
+		threadID, terr := s.api().messageThread(ctx, p.ReplyTo)
+		if terr != nil {
+			return wire.ChannelSendResult{}, terr
+		}
+		replyInThread = threadID != ""
 	}
 
 	persist := func() error {
@@ -194,7 +208,6 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 	}
 
 	// Phase 2: send segments in order; earlier sent segments are never repeated.
-	var primaryID string
 	for i, pl := range plans {
 		if segs[i].State == segSent {
 			if primaryID == "" {

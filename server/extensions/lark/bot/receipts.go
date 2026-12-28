@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -52,7 +51,6 @@ type recordsClient interface {
 	StorageRequest(ctx context.Context) (wire.StorageRequestResult, error)
 	RecordsGet(ctx context.Context, p wire.RecordsGetParams) (wire.RecordsGetResult, error)
 	RecordsCommit(ctx context.Context, batch ext.RecordBatch) (wire.RecordsCommitResult, error)
-	RecordsScan(ctx context.Context, p wire.RecordsScanParams) (wire.RecordsScanResult, error)
 }
 
 var (
@@ -209,52 +207,21 @@ func (s *Service) commitReceiptAndIndex(ctx context.Context, key string, expecte
 	return err
 }
 
-// segmentKindForMessage resolves the segment kind for an edit: first the message-id index, then a scan of
-// receipt records written before the atomic index existed. It reports found=false when no record matches;
-// callers must not assume text in that case.
+// segmentKindForMessage resolves the segment kind through the atomic message-id index. The plugin has
+// never been registered before the atomic index existed, so there are no older receipts to scan.
 func (s *Service) segmentKindForMessage(ctx context.Context, messageID string) (kind string, found bool, err error) {
-	if ref, gerr := s.receiptForMessage(ctx, messageID); gerr == nil && ref != "" {
-		if doc, _, ok, lerr := s.loadReceipt(ctx, ref); lerr == nil && ok {
-			for _, seg := range doc.Segments {
-				if seg.MessageID == messageID {
-					return seg.Kind, true, nil
-				}
-			}
-		}
+	ref, err := s.receiptForMessage(ctx, messageID)
+	if err != nil || ref == "" {
+		return "", false, err
 	}
-	if s.cfg.records == nil {
-		return "", false, nil
+	doc, _, ok, err := s.loadReceipt(ctx, ref)
+	if err != nil || !ok {
+		return "", false, err
 	}
-	cursor := ""
-	for page := 0; page < 100; page++ {
-		res, serr := s.cfg.records.RecordsScan(ctx, wire.RecordsScanParams{
-			Collection: receiptCollection, Order: "sort_asc", Limit: ext.RecordScanLimit, Cursor: cursor,
-		})
-		if serr != nil {
-			return "", false, serr
+	for _, seg := range doc.Segments {
+		if seg.MessageID == messageID {
+			return seg.Kind, true, nil
 		}
-		for _, rec := range res.Records {
-			if !strings.HasPrefix(rec.Key, receiptKeyPrefix) {
-				continue
-			}
-			raw, derr := ext.StorageValue(rec.DataB64)
-			if derr != nil {
-				continue
-			}
-			var doc receiptDoc
-			if json.Unmarshal(raw, &doc) != nil {
-				continue
-			}
-			for _, seg := range doc.Segments {
-				if seg.MessageID == messageID {
-					return seg.Kind, true, nil
-				}
-			}
-		}
-		if !res.HasMore || res.NextCursor == "" {
-			break
-		}
-		cursor = res.NextCursor
 	}
 	return "", false, nil
 }
