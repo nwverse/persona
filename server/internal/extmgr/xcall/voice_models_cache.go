@@ -14,6 +14,12 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
+// VoiceRuntimeToken fences cached voice models to one hosted extension instance and process generation.
+type VoiceRuntimeToken struct {
+	Ext any
+	Gen uint64
+}
+
 // VoiceModels is the cached response payload from a voice extension's GET /models endpoint.
 type VoiceModels struct {
 	Models  []assistantwire.ModelChoice `json:"models"`
@@ -63,23 +69,40 @@ func cloneVoiceModels(m VoiceModels) VoiceModels {
 	return m
 }
 
-// Invalidate drops cached and in-flight model choices for id (empty id clears all entries)
+// Invalidate drops cached and in-flight model choices for ids (no ids or any empty id clears all entries)
 // and advances the cache generation so racing in-flight fetches cannot repopulate stale data.
-func (c *VoiceModelCache) Invalidate(id string) {
+func (c *VoiceModelCache) Invalidate(ids ...string) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.gen++
-	if id == "" {
+	if len(ids) == 0 {
 		clear(c.entries)
 		clear(c.inflight)
 		return
 	}
-	extID := strings.TrimPrefix(id, "plugin.")
-	delete(c.entries, extID)
-	delete(c.inflight, extID)
+	for _, id := range ids {
+		if id == "" {
+			clear(c.entries)
+			clear(c.inflight)
+			return
+		}
+		extID := strings.TrimPrefix(id, "plugin.")
+		delete(c.entries, extID)
+		delete(c.inflight, extID)
+	}
+}
+
+// ChainOnUp returns an OnUp hook that runs prev (if non-nil) and then invalidates extID.
+func (c *VoiceModelCache) ChainOnUp(prev func(), extID string) func() {
+	return func() {
+		if prev != nil {
+			prev()
+		}
+		c.Invalidate(extID)
+	}
 }
 
 // Get returns cached model choices for extID fenced by runtimeToken, or coalesces a single
@@ -118,11 +141,12 @@ func (c *VoiceModelCache) Get(ctx context.Context, extID string, runtimeToken an
 		res, err := fetchVoiceModels(fetchCtx, client)
 
 		c.mu.Lock()
-		if c.inflight[extID] == fl {
+		current := c.inflight[extID] == fl
+		if current {
 			delete(c.inflight, extID)
 		}
 		fl.res, fl.err = res, err
-		if c.gen == fl.gen {
+		if current && c.gen == fl.gen {
 			if c.entries == nil {
 				c.entries = make(map[string]voiceModelCacheEntry)
 			}

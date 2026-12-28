@@ -23,5 +23,9 @@ func (h *Manager) extensionModelChoices(ctx context.Context, id string) (extensi
 	if p == nil || p.kind != "voice" || p.client == nil {
 		return extensionModels{}, i18n.Err("hub-model_extensions.no_voice")
 	}
-	return h.voiceModels.Get(ctx, extID, p, p.client)
+	var gen uint64
+	if p.proc != nil {
+		gen = p.proc.Generation()
+	}
+	return h.voiceModels.Get(ctx, extID, xcall.VoiceRuntimeToken{Ext: p, Gen: gen}, p.client)
 }

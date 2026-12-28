@@ -204,3 +204,72 @@ func TestVoiceModelCacheSingleflightTTLNegativeAndInvalidation(t *testing.T) {
 		t.Fatalf("stale in-flight repopulated cache: %+v %v hits=%d", afterRace, err, hits.Load())
 	}
 }
+
+func TestVoiceModelCacheSupersededInflightAndChainOnUp(t *testing.T) {
+	var cache VoiceModelCache
+	extObj := new(int)
+	token1 := VoiceRuntimeToken{Ext: extObj, Gen: 1}
+	token2 := VoiceRuntimeToken{Ext: extObj, Gen: 2}
+
+	gate1 := make(chan struct{})
+	fl1Started := make(chan struct{})
+	var fl1Once sync.Once
+	var hits1 atomic.Int64
+	client1 := newTestUnixModelClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits1.Add(1)
+		fl1Once.Do(func() { close(fl1Started) })
+		<-gate1
+		_ = json.NewEncoder(w).Encode(VoiceModels{
+			Models:  []assistantwire.ModelChoice{{ID: "m-stale-gen1"}},
+			Default: "m-stale-gen1",
+		})
+	})
+
+	var hits2 atomic.Int64
+	client2 := newTestUnixModelClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits2.Add(1)
+		_ = json.NewEncoder(w).Encode(VoiceModels{
+			Models:  []assistantwire.ModelChoice{{ID: "m-fresh-gen2"}},
+			Default: "m-fresh-gen2",
+		})
+	})
+
+	// Start fl1 with token1 and wait until its HTTP request is in flight.
+	fl1Done := make(chan struct{})
+	go func() {
+		defer close(fl1Done)
+		_, _ = cache.Get(context.Background(), "voice", token1, client1)
+	}()
+	select {
+	case <-fl1Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fl1 to start")
+	}
+
+	// Without calling Invalidate, process restarts (Gen 1 -> Gen 2): fl2 completes first.
+	got2, err := cache.Get(context.Background(), "voice", token2, client2)
+	if err != nil || got2.Default != "m-fresh-gen2" || hits2.Load() != 1 {
+		t.Fatalf("fl2 result = %+v %v hits2=%d", got2, err, hits2.Load())
+	}
+
+	// Now let superseded fl1 finish; it must NOT overwrite token2's fresh cached entry.
+	close(gate1)
+	<-fl1Done
+
+	cached, err := cache.Get(context.Background(), "voice", token2, client2)
+	if err != nil || cached.Default != "m-fresh-gen2" || hits2.Load() != 1 {
+		t.Fatalf("superseded fl1 overwrote token2 cache: %+v %v hits2=%d", cached, err, hits2.Load())
+	}
+
+	// ChainOnUp runs previous callback and invalidates the cached voice models.
+	var prevCalled atomic.Bool
+	onUp := cache.ChainOnUp(func() { prevCalled.Store(true) }, "voice")
+	onUp()
+	if !prevCalled.Load() {
+		t.Fatal("ChainOnUp did not invoke previous callback")
+	}
+	afterUp, err := cache.Get(context.Background(), "voice", token2, client2)
+	if err != nil || afterUp.Default != "m-fresh-gen2" || hits2.Load() != 2 {
+		t.Fatalf("expected cache miss after ChainOnUp, got %+v %v hits2=%d", afterUp, err, hits2.Load())
+	}
+}

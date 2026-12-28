@@ -105,3 +105,19 @@ func TestCollectSingleAndEmpty(t *testing.T) {
 		t.Fatalf("single got %v, want [8]", got)
 	}
 }
+
+func TestCollectForwardsWorkerPanic(t *testing.T) {
+	defer func() {
+		r := recover()
+		if r != "worker-boom" {
+			t.Fatalf("recovered panic = %v, want %q", r, "worker-boom")
+		}
+	}()
+	_ = Collect(t.Context(), []int{0, 1, 2, 3, 4, 5}, 4, func(_ context.Context, item int) (int, bool) {
+		if item == 2 {
+			panic("worker-boom")
+		}
+		return item, true
+	})
+	t.Fatal("expected Collect to re-panic on caller goroutine")
+}

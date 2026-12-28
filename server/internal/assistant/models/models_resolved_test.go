@@ -458,3 +458,78 @@ func TestLauncherLocalDefaultNegativeCacheTTLAndInvalidation(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestLauncherLocalDefaultInvalidationOnLauncherChangesAndSharedAgent(t *testing.T) {
+	s, f, _ := modelService(t)
+	var probes atomic.Int64
+	var fail atomic.Bool
+	fail.Store(true)
+
+	f.answerNode("codex.settings", func(_ string, _ json.RawMessage) (any, error) {
+		probes.Add(1)
+		if fail.Load() {
+			return nil, errors.New("probe failed")
+		}
+		return map[string]any{
+			"settings": []map[string]any{
+				{"key": "model", "value": "gpt-6.2-sol"},
+				{"key": "model_reasoning_effort", "value": "high", "default": "medium"},
+			},
+		}, nil
+	})
+
+	// 1. Negative cache via custom launcher ("codex-work") is cleared by InvalidateLauncherListCache.
+	if got := s.launcherLocalDefault(withLocalDefaultProbe(context.Background()), "server", "codex-work", "codex", nil); got != nil {
+		t.Fatalf("first probe = %+v, want nil", got)
+	}
+	if probes.Load() != 1 {
+		t.Fatalf("probes = %d, want 1", probes.Load())
+	}
+	if _, hit := s.cachedLocalDefault("server", "codex-work", "codex"); !hit {
+		t.Fatal("expected negative cache hit for codex-work")
+	}
+	s.InvalidateLauncherListCache("server")
+	if _, hit := s.cachedLocalDefault("server", "codex-work", "codex"); hit {
+		t.Fatal("InvalidateLauncherListCache must clear local default negative cache")
+	}
+
+	// 2. Negative cache is also cleared by LaunchersChanged so immediate re-probe succeeds.
+	if got := s.launcherLocalDefault(withLocalDefaultProbe(context.Background()), "server", "codex-work", "codex", nil); got != nil {
+		t.Fatalf("second failed probe = %+v, want nil", got)
+	}
+	if probes.Load() != 2 {
+		t.Fatalf("probes = %d, want 2", probes.Load())
+	}
+	fail.Store(false)
+	s.LaunchersChanged("server")
+	got := s.launcherLocalDefault(withLocalDefaultProbe(context.Background()), "server", "codex", "codex", nil)
+	if got == nil || got.Model != "gpt-6.2-sol" {
+		t.Fatalf("re-probe after LaunchersChanged = %+v, want gpt-6.2-sol", got)
+	}
+	if probes.Load() != 3 {
+		t.Fatalf("probes = %d, want 3", probes.Load())
+	}
+
+	// 3. Shared agent ("codex" + custom "codex-work"): negative entry never shadows a newer positive entry.
+	s.InvalidateLocalDefault("server", "codex")
+	s.cacheLauncherLocalDefaultNegative("server", "codex")
+	s.cacheLauncherLocalDefault(context.Background(), "server", "codex", "codex", &proto.LocalCLIDefault{Model: "gpt-6.2-fresh"})
+	if hit, ok := s.cachedLocalDefault("server", "codex-work", "codex"); !ok || hit == nil || hit.Model != "gpt-6.2-fresh" {
+		t.Fatalf("codex-work after positive codex fill = %+v (hit=%v), want gpt-6.2-fresh", hit, ok)
+	}
+
+	// 4. Positive entry cached under custom launcher name ("codex-work") is invalidated by agent "codex",
+	// and newer agent-level entry supersedes older launcher-level entry.
+	s.cacheLauncherLocalDefault(context.Background(), "server", "codex-work", "codex", &proto.LocalCLIDefault{Model: "gpt-old"})
+	s.models.CacheMu.Lock()
+	s.models.LocalDefaultsAt["server\x00codex-work"] = time.Now().Add(-2 * time.Second)
+	s.models.CacheMu.Unlock()
+	s.cacheLauncherLocalDefault(context.Background(), "server", "codex", "codex", &proto.LocalCLIDefault{Model: "gpt-newer"})
+	if hit, ok := s.cachedLocalDefault("server", "codex-work", "codex"); !ok || hit == nil || hit.Model != "gpt-newer" {
+		t.Fatalf("codex-work should see newer agent entry, got %+v (hit=%v)", hit, ok)
+	}
+	s.InvalidateLocalDefault("server", "codex")
+	if hit, ok := s.cachedLocalDefault("server", "codex-work", "codex"); ok {
+		t.Fatalf("InvalidateLocalDefault(server, codex) missed custom launcher codex-work: %+v", hit)
+	}
+}
