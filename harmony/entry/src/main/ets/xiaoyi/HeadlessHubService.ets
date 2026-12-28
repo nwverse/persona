@@ -1217,7 +1217,7 @@ export class HeadlessHubService implements A2AReplayStore {
           pollRes = await this.requestJson(conn,
             itemsPathBase + '?after_seq=' + String(turn.cursor) + '&limit=80&fold_work=1&lazy_images=1');
         } catch (error) {
-          if (!(error instanceof HeadlessHubFailure && isTransientHubError(error))) throw error as Error;
+          if (!(error instanceof HeadlessHubFailure) || !isTransientHubError(error as Error)) throw error as Error;
           break;
         }
         more = Wire.bool(pollRes, 'more_after');
@@ -1251,7 +1251,7 @@ export class HeadlessHubService implements A2AReplayStore {
             break;
           }
         } catch (error) {
-          if (!(error instanceof HeadlessHubFailure && isTransientHubError(error))) throw error as Error;
+          if (!(error instanceof HeadlessHubFailure) || !isTransientHubError(error as Error)) throw error as Error;
           break;
         }
 
@@ -1269,7 +1269,7 @@ export class HeadlessHubService implements A2AReplayStore {
             break;
           }
         } catch (error) {
-          if (!(error instanceof HeadlessHubFailure && isTransientHubError(error))) throw error as Error;
+          if (!(error instanceof HeadlessHubFailure) || !isTransientHubError(error as Error)) throw error as Error;
           break;
         }
       }

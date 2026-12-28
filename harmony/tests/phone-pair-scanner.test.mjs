@@ -22,6 +22,7 @@ registerHooks({
     let source;
     if (url.endsWith('/PhonePairScanner.ets')) source = stripTypeScriptTypes(readFileSync(new URL(url), 'utf8'));
     if (url === 'phone-scan:@kit.ScanKit') source = 'export const customScan = phoneScanFixture, scanCore = {ScanType:{QR_CODE:1}}, scanBarcode = {};';
+    if (url === 'phone-scan:@kit.PerformanceAnalysisKit') source = 'export const hilog = { info() {}, warn() {}, error() {}, debug() {} };';
     if (url === 'phone-scan:./Pairing') source = "export class Pairing { static parse(code) { if (code !== 'fixture-pair') throw Error('invalid_pairing'); } }";
     return source === undefined ? next(url, context) : { format:'module', source, shortCircuit:true };
   }

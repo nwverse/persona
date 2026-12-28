@@ -76,8 +76,6 @@ import { ActiveRecordingsStore, activeRecordingsStore } from '../models/ActiveRe
 import { KnowledgeRecording } from '../models/KnowledgeRecording';
 import type { ActiveHubRecording } from '../core/SupervisionFleet';
 import { isPairingAddress } from '../core/WireCompatibility';
-import { scanBarcode, scanCore } from '@kit.ScanKit';
-import { BusinessError } from '@kit.BasicServicesKit';
 import { RemoteDocumentPage } from '../components/RemoteDocumentPage';
 import { TodoWorkspacePage } from '../components/TodoWorkspacePage';
 import { KnowledgeWorkspacePage } from '../components/KnowledgeWorkspacePage';
@@ -460,6 +458,9 @@ struct Index {
   @Local scanning: boolean = false;
   private scanRevision: number = 0;
   @Local confirmingScan: boolean = false;
+  @Local verifyingTrust: boolean = false;
+  private requestingCameraPermission: boolean = false;
+  private scanAllowWide: boolean = false;
   @Local directionPermissionRoutes:AllChatActions=new AllChatActions();
   @Local conversationGroupActions: ConversationGroupActions = new ConversationGroupActions();
   @Local private dismissSearchRevision: number = 0;
@@ -1369,6 +1370,7 @@ struct Index {
       this.scanRevision++;
       this.clearPairTransport();
       this.scanning = false;
+      this.requestingCameraPermission = false;
       this.address = pairingAddress;
       this.pairCode = '';
       this.model.error = '';
@@ -1412,7 +1414,7 @@ struct Index {
         onClose: () => { this.editingPairSsh = false; } })
     } else if (this.compactPairing()) {
       PhonePairingForm({ password: this.pairByPassword, manual: this.pairManually, address: this.address,
-        code: this.pairCode, busy: this.model.busy || this.scanning || this.confirmingScan || this.passwordAuthorizing, error: this.model.error ? trError(this.model.error) : '',
+        code: this.pairCode, busy: this.model.busy || this.scanning || this.confirmingScan || this.verifyingTrust || this.passwordAuthorizing, error: this.model.error ? trError(this.model.error) : '',
         accessExpanded: this.pairAccessExpanded, accessID: this.pairAccessID,
         accessSecret: this.pairAccessSecret, sshLabel: this.pairSsh.label, sshPolicy: this.pairSsh.configuration.routePolicy,
         onAccessExpanded: (value: boolean) => { this.pairAccessExpanded = value; },
@@ -1423,13 +1425,17 @@ struct Index {
         onPassword: (value: boolean) => {
           if (this.pairByPassword !== value) {
             this.pairingRevision++; this.scanRevision++; phonePasswordLogin.cancel();
-            this.pairByPassword = value; this.pairSsh.cancelAttempt(); this.model.error = ''; this.passwordAuthorizing = false; this.scanning = false; this.confirmingScan = false;
+            this.pairByPassword = value; this.pairSsh.cancelAttempt(); this.model.error = ''; this.passwordAuthorizing = false; this.scanning = false; this.confirmingScan = false; this.verifyingTrust = false;
           }
         },
-        onManual: () => { this.scanRevision++; this.confirmingScan = false; this.scanning = false; this.pairManually = true; },
+        onManual: () => { this.scanRevision++; this.confirmingScan = false; this.verifyingTrust = false; this.scanning = false; this.pairManually = true; },
         onSystemScan: () => { void this.choosePairingPhoto(true); },
         onPhoto: () => this.choosePairingPhoto(false), onScanned: (value: string) => this.confirmScannedPairing(value),
-        onClose: () => { this.showSheet = false; },
+        onPermissionPrompt: (active: boolean) => { this.requestingCameraPermission = active; },
+        onClose: () => {
+          this.verifyingTrust = false;
+          this.showSheet = false;
+        },
         onConnect: () => { if (this.pairByPassword) this.passwordConnect(); else this.connect(); } })
     } else this.pairingForm()
   } }
@@ -1701,7 +1707,7 @@ struct Index {
   }
   private extensionMenus(name: string, param: Object): NavigationMenuItem[] { return [{ value: tr('refresh'), symbolIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_clockwise')).fontColor([Colors.ink]), action: () => { if (this.activeChild === this.childKey(name, param)) this.extensionRefreshRevision++; } }]; }
   private clearPairTransport(): void {
-    this.confirmingScan = false;
+    this.confirmingScan = false; this.verifyingTrust = false; this.scanAllowWide = false;
     this.pairSsh.clear(); this.editingPairSsh = false;
     this.pairAccessID = ''; this.pairAccessSecret = ''; this.pairAccessExpanded = false;
   }
@@ -1711,7 +1717,7 @@ struct Index {
     this.dockHidden = true; this.sampleDockHeight();
     if (this.showSheet && this.sheetKind === 'connect') {
       this.pairSsh.cancelAttempt();
-      if (!this.scanning && !this.passwordAuthorizing) {
+      if (!this.scanning && !this.passwordAuthorizing && !this.requestingCameraPermission && !this.verifyingTrust) {
         this.pairingRevision++; this.clearPairTransport();
       }
     }
@@ -1741,7 +1747,9 @@ struct Index {
       getPasswordAuthorizing: (): boolean => this.passwordAuthorizing,
       setPasswordAuthorizing: (v: boolean): void => { this.passwordAuthorizing = v; },
       getConfirmingScan: (): boolean => this.confirmingScan,
-      setConfirmingScan: (v: boolean): void => { this.confirmingScan = v; },
+      setConfirmingScan: (v: boolean): void => { this.confirmingScan = v; if (!v) this.scanAllowWide = false; },
+      setVerifyingTrust: (v: boolean): void => { this.verifyingTrust = v; },
+      setScanAllowWide: (v: boolean): void => { this.scanAllowWide = v; },
       isPasswordActive: (addr: string): boolean => {
         const revision = this.pairingRevision;
         const generation = this.model.connectionGeneration(), scope = this.model.scope();
@@ -1751,14 +1759,15 @@ struct Index {
       isScanActive: (rev: number): boolean => {
         const sheet = this.pairingRevision;
         const generation = this.model.connectionGeneration(), scope = this.model.scope();
-        return this.showSheet && this.compactPairing() && !this.pairByPassword && !this.pairManually &&
+        const modeOk = this.scanAllowWide ? this.sheetKind === 'connect' : this.compactPairing() && !this.pairByPassword && !this.pairManually;
+        return this.showSheet && modeOk &&
           this.confirmingScan && this.scanRevision === rev && this.pairingRevision === sheet && this.model.owns(generation, scope);
       },
       isPhotoActive: (rev: number): boolean => {
         const pairing = this.pairingRevision;
         const generation = this.model.connectionGeneration(), scope = this.model.scope();
         return rev === this.scanRevision && pairing === this.pairingRevision &&
-          this.showSheet && this.sheetKind === 'connect' && !this.pairByPassword && this.model.owns(generation, scope);
+          this.showSheet && this.sheetKind === 'connect' && (!this.compactPairing() || !this.pairByPassword) && this.model.owns(generation, scope);
       },
       isConnectCurrent: (addr: string, code: string, aid: string, asec: string): boolean => {
         const revision = this.pairingRevision;
@@ -1782,7 +1791,7 @@ struct Index {
 
   private confirmScannedPairing(value: string): void { runIndexConfirmScannedPairing(this.pairingHost(), value); }
 
-  private async choosePairingPhoto(useSystemScan: boolean = false): Promise<void> { await runIndexChoosePairingPhoto(this.pairingHost(), useSystemScan); }
+  private async choosePairingPhoto(useSystemScan: boolean = false, allowWide: boolean = false): Promise<void> { await runIndexChoosePairingPhoto(this.pairingHost(), useSystemScan, allowWide); }
 
   private async connect(): Promise<void> { await runIndexConnectPairing(this.pairingHost()); }
   private async redeem(pairing: Pairing, target: PairingTarget, admit: () => boolean): Promise<void> {
@@ -2613,7 +2622,7 @@ struct Index {
     if (this.phoneSettingsShown) {
       this.pairingSettingsOwner=this.model.scope();this.phoneSettingsShown=false;this.spacesShown=false;
     }
-    this.openSheet('connect', this.model.demo ? 'scan' : 'password');
+    this.openSheet('connect', 'scan');
   }
   @Monitor('launch.showSheet') restorePairingSettings():void {
     if (this.showSheet || !this.pairingSettingsOwner) return;
@@ -2918,41 +2927,10 @@ struct Index {
         .onClick(() => { this.model.selectProfile(profile); this.showSheet = false; }) }, (profile: HubProfile) => profile.id)
       ForEach(this.model.managers, (manager: ResourceRow) => { ListItem() { Text(manager.title).fontSize(Tokens.typeSize('bodyUi',this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).padding(Tokens.page) }
         .onClick(() => { this.model.selectManager(manager.id); this.showSheet = false; }) }, (manager: ResourceRow) => manager.id)
-      ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('connect')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('connect', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('connect')).bindTips(tr('connect')).onClick(() => { this.showSheet = false; this.openSheet('connect'); }) }
+      ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('connect')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('connect', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('connect')).bindTips(tr('connect')).onClick(() => { this.showSheet = false; this.openSheet('connect', 'scan'); }) }
     }.width('100%')
   }
-  private async scanPairing(): Promise<void> {
-    if (this.scanning) return;
-    const revision = ++this.scanRevision, generation = this.model.connectionGeneration(), scope = this.model.scope();
-    const active = (): boolean =>
-      revision === this.scanRevision && this.showSheet && this.sheetKind === 'connect' && this.model.owns(generation, scope);
-    this.scanning = true;
-    this.model.error = '';
-    try {
-      const host = this.getUIContext().getHostContext();
-      if (!host) return;
-      const result = await scanBarcode.startScanForResult(host, { scanTypes: [scanCore.ScanType.QR_CODE], enableAlbum: true, enableMultiMode: false });
-      if (!active()) return;
-      const raw = (result?.originalValue || '').trim();
-      if (!raw) return;
-      try {
-        Pairing.parse(raw);
-      } catch (_) {
-        const lower = raw.toLowerCase();
-        this.model.error = lower.startsWith('persona://link') || lower.startsWith('janus://link')
-          ? 'phone_pair_computer_link'
-          : 'phone_pair_qr_unrecognized';
-        return;
-      }
-      this.address = raw; this.pairCode = ''; this.model.error = '';
-      this.pairManually = true;
-      if (this.compactPairing()) await this.connect();
-    } catch (error) {
-      const code = (error as BusinessError).code;
-      if (active() && code !== 1000500002 && code !== 13900012) this.model.error = 'connection_failed';
-    }
-    finally { if (revision === this.scanRevision) this.scanning = false; }
-  }
+  private async scanPairing(): Promise<void> { await this.choosePairingPhoto(true, true); }
   @Builder pairingForm() {
     Column({ space: Tokens.page }) {
       Row({ space: Tokens.gap }) {

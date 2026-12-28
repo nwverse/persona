@@ -180,7 +180,7 @@ test('Demo exit, tlsPort/viaPins persistence, scanner lifecycle, and refresh saf
 
   const indexSrc = readFileSync(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
   assert.ok(indexSrc.includes("await this.model.forgetProfile('demo')"));
-  assert.ok(indexSrc.includes("this.openSheet('connect', this.model.demo ? 'scan' : 'password')"));
+  assert.ok(indexSrc.includes("this.openSheet('connect', 'scan')"));
 
   const storeSrc = readFileSync(new URL('../entry/src/main/ets/models/ClientSessionStore.ets', import.meta.url), 'utf8');
   assert.match(storeSrc, /const minIntervalMs = this\.backgroundBurstCount >= 6 \? 5000 : this\.backgroundBurstCount >= 3 \? 2500 : 800;/);
