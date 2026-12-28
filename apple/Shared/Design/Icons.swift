@@ -476,6 +476,8 @@ extension Theme {
         /// Glasses Photo: a photo taken with the Meta glasses (Persona/Glasses), the composer's glasses item.
         static let glasses = "eyeglasses"
         static let list = "list.bullet.rectangle"
+        /// An outline: a document's headings (Feishu documents), the question outline (#45454) of the chats.
+        static let outline = "list.bullet.indent"
         static let text = "text.alignleft"
         static let machines = "macbook.and.iphone"
         /// Every machine, no filter (the Agents list's Machines › All Machines).

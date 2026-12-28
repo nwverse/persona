@@ -258,6 +258,7 @@ extension ChatView {
         .environment(\.loadImage, actions.loadImage)
         .environment(\.loadFullText, actions.loadFullText)
         .environment(\.jumpToCardLine, actions.jumpToCardLine)
+        .environment(\.questionOutlineChat, questionOutlineContext)
         #if os(iOS)
         .environment(\.starredChat, starredChatContext)
         .modifier(ReactionHost(hub: model.link(shownKey.group), key: shownKey, manager: feedManager,

@@ -50,7 +50,8 @@ enum OverviewNavigation {
 }
 
 /// iPhone and iPad Morning Overview page (#23301):
-/// 2x2 tiles (Computers, Tokens, Knowledge base, Calendar), followed by Needs You and the Today timeline.
+/// 2x2 tiles (Computers, Tokens, Knowledge base, Calendar), followed by Needs You, the question outline's summary (a Labs
+/// trial) and the Today timeline.
 struct OverviewView: View {
     var onNavigate: @MainActor (OverviewDestination) -> Void
 
@@ -122,6 +123,11 @@ struct OverviewView: View {
                     items: overview.needsYou,
                     onOpen: { overview.open($0) }
                 )
+
+                // Settings › Labs › Question outline (#45454): off, nothing is drawn or read.
+                if model.directionOutlineEnabled {
+                    OverviewQuestionOutlineSection()
+                }
 
                 OverviewTodaySection(
                     snapshot: overview.today,

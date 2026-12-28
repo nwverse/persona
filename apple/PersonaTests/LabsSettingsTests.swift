@@ -245,13 +245,101 @@ struct LabsSettingsTests {
         for experiment in LabExperiment.allCases {
             for value in [true, false] {
                 let data = try encoder.encode(experiment.writeBody(value: value, expected: !value))
-                let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Bool])
+                let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
                 #expect(body.count == 2)
                 #expect(body["settings_v2"] == nil)
+                if experiment == .directionOutline {
+                    // A shared `ui_labs` choice: its value and the stored one it was read at, under `expected_ui_labs`.
+                    #expect(body["direction_outline"] as? Bool == value)
+                    #expect((body["expected_ui_labs"] as? [String: Any])?["direction_outline"] as? Bool == !value)
+                } else {
+                    #expect(body.values.allSatisfy { $0 is Bool })
+                }
             }
         }
         let empty = try encoder.encode(APIClient.AssistantConfigBody())
         #expect(String(decoding: empty, as: UTF8.self) == "{}")
+    }
+
+    // MARK: Question outline (#45454): one `ui_labs.direction_outline` switch with the web
+
+    private static func outlineState(_ raw: String?) -> String {
+        let field = raw.map { #","direction_outline":\#($0)"# } ?? ""
+        return #"{"machine_id":"box","launcher":"claude","cwd":"/a","conversations":[],"manager":"assistant"\#(field)}"#
+    }
+
+    @Test func directionOutlineDecodesMissingNullAndChoices() throws {
+        func state(_ raw: String?) throws -> APIClient.AssistantState {
+            try JSONDecoder().decode(APIClient.AssistantState.self, from: Data(Self.outlineState(raw).utf8))
+        }
+        #expect(try state(nil).directionOutline == .unsupported)
+        #expect(try state("null").directionOutline == .unset)
+        #expect(try state("true").directionOutline == .chosen(true))
+        #expect(try state("false").directionOutline == .chosen(false))
+        #expect(try state(#""odd""#).directionOutline == .unset, "an odd value never drops the profile")
+        // A snapshot keeps the three apart: missing stays missing, null stays null.
+        for raw in [nil, "null", "true", "false"] {
+            let decoded = try state(raw)
+            let again = try JSONDecoder().decode(APIClient.AssistantState.self, from: JSONEncoder().encode(decoded))
+            #expect(again.directionOutline == decoded.directionOutline)
+            let object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded)) as? [String: Any])
+            #expect((object["direction_outline"] != nil) == (raw != nil))
+        }
+        #expect(LabExperiment.directionOutline.read(from: try state(nil)) == nil)
+        #expect(LabExperiment.directionOutline.read(from: try state("null")) == false)
+        #expect(LabExperiment.directionOutline.read(from: try state("true")) == true)
+    }
+
+    @Test func directionOutlineWritesAgainstTheStoredChoiceAndKeepsUnsetOnFailure() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant", json: Self.outlineState("null"))
+        hub.on("PUT", "/api/v1/assistant", json: Self.outlineState("true"))
+        let seen = Seen()
+        let page = makeModel(hub, seen: seen)
+        await page.load()
+        #expect(page.isSupported(.directionOutline) && !page.value(for: .directionOutline), "unset reads as off")
+        await page.set(.directionOutline, to: true)
+        let put = try #require(hub.sent("PUT", "/api/v1/assistant").first)
+        #expect(put.headers[APIClient.managerHeader] == "assistant")
+        let body = Self.jsonObject(put.body)
+        #expect(body.count == 2 && body["direction_outline"] as? Bool == true)
+        #expect((body["expected_ui_labs"] as? [String: Any])?["direction_outline"] is NSNull, "unset compares as null, not false")
+        #expect(page.value(for: .directionOutline))
+        #expect(seen.saved.last?.directionOutline == .chosen(true))
+
+        // A stale read: the manager refuses, the switch goes back to unset and the latest value is read.
+        let stale = FakeHub()
+        var reads = 0
+        stale.on("GET", "/api/v1/assistant") { _ in
+            reads += 1
+            return Data(Self.outlineState(reads == 1 ? "null" : "true").utf8)
+        }
+        stale.on("PUT", "/api/v1/assistant") { _ in
+            throw APIError(status: 409, message: "direction_outline setting changed", fields: ["code": "configuration_conflict"])
+        }
+        let conflict = makeModel(stale)
+        await conflict.load()
+        await conflict.set(.directionOutline, to: true)
+        #expect(conflict.conflictMessage != nil && reads == 2)
+        #expect(conflict.value(for: .directionOutline), "reloaded the other device's choice")
+
+        // A failure that is not a conflict leaves the unset choice unset, so the next write still compares with null.
+        let down = FakeHub()
+        down.on("GET", "/api/v1/assistant", json: Self.outlineState("null"))
+        down.on("PUT", "/api/v1/assistant") { _ in throw APIError(status: 503, message: "down") }
+        let failing = makeModel(down)
+        await failing.load()
+        await failing.set(.directionOutline, to: true)
+        #expect(failing.state?.directionOutline == .unset)
+
+        // An older manager omits the field: the switch says to update the assistant and writes nothing.
+        let old = FakeHub()
+        old.on("GET", "/api/v1/assistant", json: Self.outlineState(nil))
+        let oldPage = makeModel(old)
+        await oldPage.load()
+        #expect(!oldPage.isSupported(.directionOutline))
+        await oldPage.set(.directionOutline, to: true)
+        #expect(old.sent("PUT", "/api/v1/assistant").isEmpty)
     }
 
     @Test func collaborationRolesWritesBothCASValuesAndOnlyToTheShownAssistant() async throws {
@@ -404,7 +492,7 @@ struct LabsSettingsTests {
         let advancedPage = makeModel(advancedHub)
         await advancedPage.load()
         #expect(advancedPage.experiments(in: .agents) == [.worktreeBuildCache], "settled experiment leaves the Labs showcase")
-        #expect(advancedPage.experiments(in: .assistant) == [.collaborationRoles, .intelligentUIV1])
+        #expect(advancedPage.experiments(in: .assistant) == [.collaborationRoles, .intelligentUIV1, .directionOutline])
         #expect(advancedPage.experiments(settledIn: .agentsHighlights) == [.agentsHighlights])
         #expect(advancedPage.isSupported(.agentsHighlights))
         #expect(advancedPage.value(for: .agentsHighlights))
@@ -500,9 +588,9 @@ struct LabsSettingsTests {
 
     @Test func labsCatalogPlacementAndExperimentAreas() throws {
         #expect(LabExperiment.Area.allCases == [.agents, .assistant])
-        #expect(LabExperiment.allCases == [.agentsHighlights, .worktreeBuildCache, .collaborationRoles, .intelligentUIV1])
+        #expect(LabExperiment.allCases == [.agentsHighlights, .worktreeBuildCache, .collaborationRoles, .intelligentUIV1, .directionOutline])
         #expect(LabExperiment.experiments(in: .agents) == [.agentsHighlights, .worktreeBuildCache])
-        #expect(LabExperiment.experiments(in: .assistant) == [.collaborationRoles, .intelligentUIV1])
+        #expect(LabExperiment.experiments(in: .assistant) == [.collaborationRoles, .intelligentUIV1, .directionOutline])
 
         let entry = try #require(SettingsCatalog.entries.first { $0.id == "labs" })
         #expect(entry.tier == .advanced)
