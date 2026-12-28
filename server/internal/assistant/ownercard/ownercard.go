@@ -7,6 +7,7 @@
 package ownercard
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/shellread"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // OutboundVerbs are the write verbs (connector.WriteVerb) of a connector's tool that put words out under the owner's
@@ -282,69 +284,31 @@ func stripLocalTerminalInputToolInput(raw json.RawMessage) string {
 	return string(normalized)
 }
 
-// stripShellComments removes unquoted shell comments (# ...) from each line of a Bash command
-// while preserving quoted strings and inline tokens like https://example.com/#frag.
+// stripShellComments removes unquoted shell comments (# ...) from a Bash command using
+// mvdan.cc/sh/v3/syntax while preserving quoted strings (including multiline quotes, ANSI-C
+// $'...' escapes, and line continuations) and inline tokens like https://example.com/#frag.
+// Oversized, NUL-containing, or unparseable commands fail closed by returning cmd intact.
 func stripShellComments(cmd string) string {
-	var out strings.Builder
+	if strings.TrimSpace(cmd) == "" || len(cmd) > maxBashASTBytes || strings.ContainsRune(cmd, 0) {
+		return cmd
+	}
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(cmd), "")
+	if err != nil {
+		return cmd
+	}
+	var out bytes.Buffer
 	out.Grow(len(cmd))
-	inSingle, inDouble, escaped := false, false, false
-	atWordStart := true
-	for i := 0; i < len(cmd); i++ {
-		c := cmd[i]
-		if c == '\n' {
-			inSingle, inDouble, escaped = false, false, false
-			atWordStart = true
-			out.WriteByte(c)
-			continue
-		}
-		if escaped {
-			escaped = false
-			atWordStart = false
-			out.WriteByte(c)
-			continue
-		}
-		if !inSingle && c == '\\' {
-			escaped = true
-			atWordStart = false
-			out.WriteByte(c)
-			continue
-		}
-		if !inDouble && c == '\'' {
-			inSingle = !inSingle
-			atWordStart = false
-			out.WriteByte(c)
-			continue
-		}
-		if !inSingle && c == '"' {
-			inDouble = !inDouble
-			atWordStart = false
-			out.WriteByte(c)
-			continue
-		}
-		if !inSingle && !inDouble && c == '#' && atWordStart {
-			for i+1 < len(cmd) && cmd[i+1] != '\n' {
-				i++
-			}
-			continue
-		}
-		atWordStart = !inSingle && !inDouble && (c == ' ' || c == '\t' || c == ';' || c == '&' || c == '|' || c == '(')
-		out.WriteByte(c)
+	if err := syntax.NewPrinter().Print(&out, file); err != nil {
+		return cmd
 	}
 	return out.String()
 }
 
 // bashCommandFromInput extracts the executable command from a structured Bash ToolInput JSON object,
-// excluding metadata prose fields such as "description" and stripping unquoted shell comments.
-// Returns the raw command (with comments intact for AST parsing) alongside the comment-stripped fallback.
+// excluding metadata prose fields such as "description". Objects with duplicate command keys, cmd
+// aliases, case variants, or env/shell overrides fail closed so full ToolInput scanning runs instead.
 func bashCommandFromInput(raw json.RawMessage) (string, bool) {
-	if len(raw) == 0 {
-		return "", false
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return "", false
-	}
-	rawCmd, ok := fields["command"]
+	rawCmd, ok := shellread.InputCommand(raw, false)
 	if !ok {
 		return "", false
 	}
