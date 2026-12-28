@@ -58,20 +58,25 @@ func MatchesOriginHost(r *http.Request, origin string) bool {
 }
 
 // PublicIP classifies a literal IP address as reachable on the public internet:
-// it rejects loopback, RFC1918/ULA private, CGNAT (RFC 6598), link-local and
-// unspecified addresses. The returned address is unmapped.
+// it rejects invalid, interface-zoned, non-global-unicast (loopback, link-local,
+// multicast, limited broadcast, unspecified), RFC1918/ULA private, CGNAT
+// (RFC 6598), and this-network (RFC 1122/6890) addresses. The returned address
+// is unmapped.
 func PublicIP(ip netip.Addr) (netip.Addr, bool) {
 	ip = ip.Unmap()
-	addr := ip.WithZone("")
-	if !addr.IsValid() || addr.IsPrivate() || sharedCarrier.Contains(addr) || addr.IsLoopback() ||
-		addr.IsLinkLocalUnicast() || addr.IsUnspecified() {
+	if !ip.IsValid() || ip.Zone() != "" || !ip.IsGlobalUnicast() ||
+		ip.IsPrivate() || sharedCarrier.Contains(ip) || thisNetwork.Contains(ip) {
 		return netip.Addr{}, false
 	}
 	return ip, true
 }
 
-// sharedCarrier is 100.64.0.0/10 (RFC 6598), the CGNAT range many VPNs hand out.
-var sharedCarrier = netip.MustParsePrefix("100.64.0.0/10")
+var (
+	// sharedCarrier is the RFC 6598 CGNAT range many VPNs hand out.
+	sharedCarrier = netip.MustParsePrefix("100.64.0.0/10")
+	// thisNetwork is the RFC 1122/6890 "this network" source-only IPv4 range.
+	thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
+)
 
 // IsPublicOrigin reports whether raw is a canonical HTTP(S) origin reachable from
 // the internet (not a loopback, RFC1918/ULA private, CGNAT/VPN, link-local, or
