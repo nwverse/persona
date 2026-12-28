@@ -394,7 +394,7 @@ func (c *recordingCandidateControl) StopWriter(_ context.Context, receipt meetin
 
 func (c *recordingCandidateControl) RevokeWriter(context.Context) error {
 	if c.h.opts.Runtime != nil {
-		c.h.opts.Runtime.RevokeRun(recordingExtensionID)
+		c.h.opts.Runtime.RevokeRun(recordingExtensionID, 0)
 	}
 	return nil
 }

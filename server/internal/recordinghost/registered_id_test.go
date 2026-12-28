@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/extension/host"
-	"github.com/nwverse/persona/server/internal/recordinghost/transcribeport"
 )
 
 // TestServiceServesTheRegisteredID proves the served plugin id is the one the
@@ -30,12 +29,12 @@ func TestServiceServesTheRegisteredID(t *testing.T) {
 		t.Fatal("transcription bridge not started")
 	}
 	t.Logf("env=%v", env)
-	if tokenFromEnv(env, transcribeport.EnvToken) == "" {
+	if tokenFromEnv(env, "PERSONA_TRANSCRIPTION_BRIDGE_TOKEN") == "" {
 		t.Fatal("registered id received no transcription grant")
 	}
 
 	// The same lifecycle revokes through the generic seam.
-	svc.RevokeRun(id)
+	svc.RevokeRun(id, 0)
 	if _, _, ok := svc.RunCredential(id, 1); ok {
 		t.Fatal("credential survived RevokeRun")
 	}

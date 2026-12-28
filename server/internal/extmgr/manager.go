@@ -159,11 +159,6 @@ type Options struct {
 	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change, and when the
 	// recording extension starts or stops. It must not block or call back into the registry; nil means no observer.
 	TranscriptionChanged func()
-	// TranscriptionBridgeTarget resolves the owner's chosen transcription contribution ref and the installation
-	// identity that choice is pinned to, for the runtime-instance-scoped transcription stream seam (Wave C2c,
-	// Tracking #36339). The bridge verifies the pin against TranscriptionInstall before dialing. Nil makes the seam
-	// fail closed; the composition root wires this to the assistant's current choice.
-	TranscriptionBridgeTarget func(ctx context.Context) (ref, pinnedInstall string, err error)
 	// TracksChanged invalidates the headless track registry after extension contributions change.
 	TracksChanged func()
 	// MCPToolsChanged tells the assistant its extensions' tools may have changed, so running personad mcp processes

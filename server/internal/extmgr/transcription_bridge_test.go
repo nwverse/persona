@@ -19,12 +19,10 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/recordinghost"
-	"github.com/nwverse/persona/server/internal/recordinghost/transcribeport"
 )
 
 // Wave C2c transcription bridge exit gates (Tracking #36339). Every wait is
@@ -49,9 +47,7 @@ func newC2CHarness(t *testing.T, cfgs ...ExtensionConfig) *c2cHarness {
 	h.store = newExtensionStore()
 	res := &c2cResolver{}
 	svc := recordinghost.New("recording", h.cfg.dir,
-		recordinghost.WithTarget(res.resolve),
 		recordinghost.WithRelay(h),
-		recordinghost.WithMeetingChoice(h.meetingChoice),
 		recordinghost.WithProvider(func() recordinghost.HostPorts { return c2cHostPorts{target: res.resolve} }))
 	h.opts.Runtime = svc
 	if admission := svc.Start(); admission != nil {
@@ -94,34 +90,24 @@ func (x *c2cHarness) grant(extID string) string {
 	spec := &host.Spec{}
 	x.svc.BindRun(extID, spec)
 	env := spec.StartEnv()
-	tok := tokenFromEnv(env, transcribeport.EnvToken)
+	tok := tokenFromEnv(env, wireTranscribeEnvToken)
 	if tok == "" {
 		x.t.Fatal("empty bridge token")
 	}
 	return tok
 }
 
-func (x *c2cHarness) client(token string) *transcribeport.Client {
-	c, err := transcribeport.New(x.path, token)
+func (x *c2cHarness) client(token string) *wireTranscribeClient {
+	c, err := wireTranscribeNew(x.path, token)
 	if err != nil {
 		x.t.Fatalf("new client: %v", err)
 	}
 	return c
 }
 
-// waitActive blocks until the bridge's live session count is want.
-func (x *c2cHarness) waitActive(want int) {
-	x.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	if err := x.svc.WaitActive(ctx, want); err != nil {
-		x.t.Fatalf("active bridge sessions = wait %d: %v", want, err)
-	}
-}
-
-// waitProcIdle waits for the upstream request count to return to zero. The
-// bridge calls TranscriptionDial's done before broadcasting the decrement, so
-// this is normally already true; the change channel makes the wait event-driven.
+// waitProcIdle waits for the upstream request count to return to zero. HTTP and
+// WebSocket bookkeeping does not close Proc.Changes, so poll the public Idle
+// predicate on a short ticker under a bounded deadline.
 func (x *c2cHarness) waitProcIdle(id string) {
 	x.t.Helper()
 	hp := x.h.extensions.get(id)
@@ -130,6 +116,8 @@ func (x *c2cHarness) waitProcIdle(id string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		if hp.proc.Idle() {
 			return
@@ -137,13 +125,13 @@ func (x *c2cHarness) waitProcIdle(id string) {
 		select {
 		case <-ctx.Done():
 			x.t.Fatalf("extension %s still busy: %v", id, ctx.Err())
-		case <-hp.proc.Changes():
+		case <-ticker.C:
 		}
 	}
 }
 
 // c2cWaitReadError drains frames until the session closes or the deadline.
-func c2cWaitReadError(t *testing.T, sess *transcribeport.Session) {
+func c2cWaitReadError(t *testing.T, sess *wireTranscribeSession) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -162,7 +150,7 @@ func c2cUnixStatus(t *testing.T, socket, authHeader string) int {
 		return dialer.DialContext(ctx, "unix", socket)
 	}}
 	cl := &http.Client{Transport: tr}
-	req, err := http.NewRequest(http.MethodGet, "http://bridge"+transcribeport.PathInfo, nil)
+	req, err := http.NewRequest(http.MethodGet, "http://bridge"+wireTranscribePathInfo, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +250,6 @@ func TestTranscriptionBridgeConcurrentSessions(t *testing.T) {
 		t.Error(err)
 	}
 
-	x.waitActive(0)
 	x.waitProcIdle("tx")
 }
 
@@ -297,8 +284,8 @@ func TestTranscriptionBridgeDualProcessReplay(t *testing.T) {
 		"PERSONA_TEST_PLUGIN=c2ctranscript",
 		"C2C_MODE=replay",
 		"C2C_RESULT="+resultPath,
-		transcribeport.EnvSocket+"="+x.path,
-		transcribeport.EnvToken+"="+token,
+		wireTranscribeEnvSocket+"="+x.path,
+		wireTranscribeEnvToken+"="+token,
 	)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -337,7 +324,6 @@ func TestTranscriptionBridgeDualProcessReplay(t *testing.T) {
 		t.Error("did not receive the terminal done frame")
 	}
 
-	x.waitActive(0)
 	x.waitProcIdle("rp")
 }
 
@@ -355,7 +341,7 @@ func serveC2CTranscriptForTest() {
 		writeResult(c2cChildResult{OK: false, Err: err.Error()})
 		os.Exit(1)
 	}
-	cl, err := transcribeport.FromEnv()
+	cl, err := wireTranscribeFromEnv()
 	if err != nil {
 		fail(err)
 	}
@@ -554,7 +540,7 @@ func TestTranscriptionBridgeLifecycleReclaim(t *testing.T) {
 	x.waitReady("tx")
 	x.setTarget("tx/tx", "")
 
-	open := func(token string) *transcribeport.Session {
+	open := func(token string) *wireTranscribeSession {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -562,7 +548,12 @@ func TestTranscriptionBridgeLifecycleReclaim(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dial: %v", err)
 		}
-		x.waitActive(1)
+		// The opening "seen" frame is emitted only after the bridge registered
+		// and published the session, so it is the event-driven active-session
+		// barrier; no production test hook is needed.
+		if f, err := sess.Read(ctx); err != nil || f.Type != "seen" {
+			t.Fatalf("opening frame = %+v, %v; want seen", f, err)
+		}
 		return sess
 	}
 
@@ -573,7 +564,6 @@ func TestTranscriptionBridgeLifecycleReclaim(t *testing.T) {
 	if err := sessA.Close(); err != nil {
 		t.Fatalf("graceful close: %v", err)
 	}
-	x.waitActive(0)
 	x.waitProcIdle("tx")
 
 	tokA2 := x.grant("recording")
@@ -581,7 +571,6 @@ func TestTranscriptionBridgeLifecycleReclaim(t *testing.T) {
 	if err := sessA2.CloseNow(); err != nil {
 		t.Fatalf("force close: %v", err)
 	}
-	x.waitActive(0)
 	c2cWaitReadError(t, sessA2)
 	x.waitProcIdle("tx")
 
@@ -589,8 +578,7 @@ func TestTranscriptionBridgeLifecycleReclaim(t *testing.T) {
 	// residual in-flight stream is force-closed.
 	tokB := x.grant("recording")
 	sessB := open(tokB)
-	x.h.opts.Runtime.RevokeRun("recording")
-	x.waitActive(0)
+	x.h.opts.Runtime.RevokeRun("recording", 0)
 	c2cWaitReadError(t, sessB)
 	x.waitProcIdle("tx")
 	if code := c2cUnixStatus(t, x.path, "Bearer "+tokB); code == http.StatusOK {
@@ -601,7 +589,6 @@ func TestTranscriptionBridgeLifecycleReclaim(t *testing.T) {
 	tokC1 := x.grant("recording")
 	sessC := open(tokC1)
 	tokC2 := x.grant("recording") // rotates and revokes tokC1's grant
-	x.waitActive(0)
 	c2cWaitReadError(t, sessC)
 	x.waitProcIdle("tx")
 	if code := c2cUnixStatus(t, x.path, "Bearer "+tokC1); code == http.StatusOK {
@@ -623,8 +610,7 @@ func TestTranscriptionBridgeTargetFailClosed(t *testing.T) {
 	x.waitReady("tx")
 	x.waitReady("tx2")
 
-	res := &c2cResolver{}
-	x.svc.SetTarget(res.resolve)
+	res := x.res
 
 	token := x.grant("recording")
 	cl := x.client(token)
@@ -645,7 +631,6 @@ func TestTranscriptionBridgeTargetFailClosed(t *testing.T) {
 		t.Fatalf("tx seen: %+v %v", f, err)
 	}
 	sess.CloseNow()
-	x.waitActive(0)
 
 	res.set("tx2/tx2", "")
 	info, err = cl.Info(ctx)
@@ -660,15 +645,14 @@ func TestTranscriptionBridgeTargetFailClosed(t *testing.T) {
 		t.Fatalf("tx2 seen path: %s %v", raw, err)
 	}
 	sess2.CloseNow()
-	x.waitActive(0)
 
 	// Disabled provider: fail closed with 503 on info and handshake.
 	res.set("txoff/txoff", "")
-	if _, err := cl.Info(ctx); transcribeport.StatusCode(err) != http.StatusServiceUnavailable {
-		t.Errorf("disabled info status = %v, want 503", transcribeport.StatusCode(err))
+	if _, err := cl.Info(ctx); wireTranscribeStatusCode(err) != http.StatusServiceUnavailable {
+		t.Errorf("disabled info status = %v, want 503", wireTranscribeStatusCode(err))
 	}
-	if _, err := cl.Dial(ctx); transcribeport.StatusCode(err) != http.StatusServiceUnavailable {
-		t.Errorf("disabled dial status = %v, want 503", transcribeport.StatusCode(err))
+	if _, err := cl.Dial(ctx); wireTranscribeStatusCode(err) != http.StatusServiceUnavailable {
+		t.Errorf("disabled dial status = %v, want 503", wireTranscribeStatusCode(err))
 	}
 
 	// Install-pin mismatch: 409 before any upstream dial.
@@ -677,11 +661,11 @@ func TestTranscriptionBridgeTargetFailClosed(t *testing.T) {
 		t.Fatal("expected a stable install pin for tx/tx")
 	}
 	res.set("tx/tx", "a-different-install-identity")
-	if _, err := cl.Info(ctx); transcribeport.StatusCode(err) != http.StatusConflict {
-		t.Errorf("mismatch info status = %v, want 409", transcribeport.StatusCode(err))
+	if _, err := cl.Info(ctx); wireTranscribeStatusCode(err) != http.StatusConflict {
+		t.Errorf("mismatch info status = %v, want 409", wireTranscribeStatusCode(err))
 	}
-	if _, err := cl.Dial(ctx); transcribeport.StatusCode(err) != http.StatusConflict {
-		t.Errorf("mismatch dial status = %v, want 409", transcribeport.StatusCode(err))
+	if _, err := cl.Dial(ctx); wireTranscribeStatusCode(err) != http.StatusConflict {
+		t.Errorf("mismatch dial status = %v, want 409", wireTranscribeStatusCode(err))
 	}
 
 	// Correct pin is accepted.
@@ -692,8 +676,8 @@ func TestTranscriptionBridgeTargetFailClosed(t *testing.T) {
 
 	// No target resolvable: 503.
 	res.err = recordinghost.ErrBridgeTargetUnavailable
-	if _, err := cl.Info(ctx); transcribeport.StatusCode(err) != http.StatusServiceUnavailable {
-		t.Errorf("unavailable info status = %v, want 503", transcribeport.StatusCode(err))
+	if _, err := cl.Info(ctx); wireTranscribeStatusCode(err) != http.StatusServiceUnavailable {
+		t.Errorf("unavailable info status = %v, want 503", wireTranscribeStatusCode(err))
 	}
 }
 
@@ -722,8 +706,8 @@ func TestTranscriptionBridgeTokenRejection(t *testing.T) {
 	bad := x.client("not-the-token")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := bad.Dial(ctx); transcribeport.StatusCode(err) != http.StatusUnauthorized {
-		t.Errorf("bad dial status = %v, want 401 (%v)", transcribeport.StatusCode(err), err)
+	if _, err := bad.Dial(ctx); wireTranscribeStatusCode(err) != http.StatusUnauthorized {
+		t.Errorf("bad dial status = %v, want 401 (%v)", wireTranscribeStatusCode(err), err)
 	}
 
 	// Old generation token is rejected after rotation; current works.
@@ -749,8 +733,8 @@ func TestTranscriptionBridgeEndsJobsOfAnotherChoice(t *testing.T) {
 			x := newC2CHarness(t, c2cEchoConfig("tx"), c2cEchoConfig("tx2"))
 			x.waitReady("tx")
 			x.waitReady("tx2")
-			choice := &c2cResolver{ref: "tx/tx"}
-			x.svc.SetTarget(choice.resolve)
+			choice := x.res
+			choice.set("tx/tx", "")
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
 			cl := x.client(x.grant("recording"))
@@ -772,7 +756,6 @@ func TestTranscriptionBridgeEndsJobsOfAnotherChoice(t *testing.T) {
 				t.Fatalf("the extension was told %+v, %v; want end", f, err)
 			}
 			_ = sess.CloseNow()
-			x.waitActive(0)
 			again, err := cl.Dial(ctx)
 			if name != "another service" {
 				if err == nil {
@@ -827,9 +810,7 @@ func (txTestRelay) TranscriptionDial(context.Context, string) (*websocket.Conn, 
 func newTxTestService(t *testing.T, id string) (*recordinghost.Service, string) {
 	t.Helper()
 	dir := shortTempDir(t)
-	res := &c2cResolver{}
 	svc := recordinghost.New(id, dir,
-		recordinghost.WithTarget(res.resolve),
 		recordinghost.WithRelay(txTestRelay{}),
 		recordinghost.WithProvider(func() recordinghost.HostPorts { return txTestPorts{} }))
 	svc.Start()
@@ -849,7 +830,7 @@ func TestTranscriptionBridgeBindInjectsGrant(t *testing.T) {
 		t.Fatal("recording spec has no Observe")
 	}
 	env1 := spec.StartEnv()
-	sock1, tok1 := c2cEnvValue(env1, transcribeport.EnvSocket), c2cEnvValue(env1, transcribeport.EnvToken)
+	sock1, tok1 := c2cEnvValue(env1, wireTranscribeEnvSocket), c2cEnvValue(env1, wireTranscribeEnvToken)
 	if sock1 == "" || tok1 == "" {
 		t.Fatalf("first env missing grant: %v", env1)
 	}
@@ -858,7 +839,7 @@ func TestTranscriptionBridgeBindInjectsGrant(t *testing.T) {
 	}
 	// Each start mints a fresh generation and rotates the previous one.
 	env2 := spec.StartEnv()
-	tok2 := c2cEnvValue(env2, transcribeport.EnvToken)
+	tok2 := c2cEnvValue(env2, wireTranscribeEnvToken)
 	if tok2 == tok1 {
 		t.Fatal("StartEnv reused the same token across runs")
 	}
@@ -1041,52 +1022,6 @@ func TestTranscriptionBridgeUpgradeFailureClosesUpstream(t *testing.T) {
 	x.waitProcIdle("cw")
 }
 
-// TestTranscriptionBridgeDefaultTargetFailsClosedExternal locks the P2 left by
-// PR #36503: with no authoritative TranscriptionBridgeTarget injected, the bus
-// choice carries only the ref. The default resolver must NOT mint a pin from
-// the live registry via TranscriptionInstall(ref), because that self-stamps the
-// newest install identity and lets an uninstall/reinstall of the same id inherit
-// the owner's choice without re-selection. A non-empty external ref fails closed
-// even when the registry currently reports a non-empty pin; only the empty
-// built-in/device-default ref stays unpinned.
-func TestTranscriptionBridgeDefaultTargetFailsClosedExternal(t *testing.T) {
-	x := newC2CHarness(t, c2cEchoConfig("tx"))
-	x.waitReady("tx")
-	// Force the default resolver; the harness normally injects a target hook.
-	x.svc.SetTarget(nil)
-
-	// Setup sanity: the registry DOES have a current pin, so the fail-closed
-	// result below is a deliberate refusal, not a missing-install fallback.
-	currentPin := x.h.TranscriptionInstall("tx/tx")
-	if currentPin == "" {
-		t.Fatal("test setup: TranscriptionInstall(tx/tx) is empty")
-	}
-
-	choice := func(ext string) func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
-		return func(_ context.Context, method string, _ json.RawMessage) (json.RawMessage, error) {
-			if method != assistantwire.MethodMeetingTranscriptionChoice {
-				return nil, fmt.Errorf("unexpected assistant method %q", method)
-			}
-			return json.Marshal(assistantwire.MeetingTranscriptionChoice{Extension: ext})
-		}
-	}
-
-	// An installed external ref is refused at resolution even though the
-	// registry-derived pin is non-empty and would have been accepted by the
-	// old self-stamping path.
-	x.h.opts.Assistant = choice("tx/tx")
-	// End-to-end: an authorized run token still receives 503 (not the 200 the
-	// old path produced by stamping the current install pin).
-	token := x.grant("recording")
-	if code := c2cUnixStatus(t, x.path, "Bearer "+token); code != http.StatusServiceUnavailable {
-		t.Fatalf("default resolver external choice status = %d, want 503", code)
-	}
-
-	// The empty (built-in default) ref resolution is covered by the
-	// recordinghost unit test; here the external-ref 503 above is the end-to-end gate.
-	_ = choice
-}
-
 // TestTranscriptionBridgeSameIDReinstallStalePinRejected proves the install
 // isolation the fail-closed default protects: a same-id external reinstall
 // rotates the persisted installation identity, so the owner's pre-reinstall
@@ -1119,17 +1054,17 @@ func TestTranscriptionBridgeSameIDReinstallStalePinRejected(t *testing.T) {
 		t.Fatal("test setup: live tx pin empty")
 	}
 	// Over HTTP the stale persisted pin is a 409 before any upstream dial.
-	x.svc.SetTarget(func(context.Context) (string, string, error) { return "tx/tx", oldPin, nil })
+	x.res.set("tx/tx", oldPin)
 	token := x.grant("recording")
 	cl := x.client(token)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := cl.Info(ctx); transcribeport.StatusCode(err) != http.StatusConflict {
-		t.Fatalf("stale reinstall pin info status = %v, want 409", transcribeport.StatusCode(err))
+	if _, err := cl.Info(ctx); wireTranscribeStatusCode(err) != http.StatusConflict {
+		t.Fatalf("stale reinstall pin info status = %v, want 409", wireTranscribeStatusCode(err))
 	}
 
 	// The authoritative target supplying the live pin is accepted.
-	x.svc.SetTarget(func(context.Context) (string, string, error) { return "tx/tx", livePin, nil })
+	x.res.set("tx/tx", livePin)
 	if _, err := cl.Info(ctx); err != nil {
 		t.Fatalf("live pin info after re-pin: %v", err)
 	}
@@ -1143,4 +1078,190 @@ func tokenFromEnv(env []string, key string) string {
 		}
 	}
 	return ""
+}
+
+// stopTestID is a fictional extension id the runtime serves. The composition
+// root injects the real recording id, but the lifecycle wiring is id-neutral;
+// using a fictional id also proves no hardcoded id is required.
+const stopTestID = "generation-stop-plugin"
+
+// testRuntimeInstances adapts the manager's live process generation to the
+// module runtime for the stop-path tests.
+type testRuntimeInstances struct{ h *Manager }
+
+func (i testRuntimeInstances) InstanceGeneration(id string) uint64 {
+	return i.h.InstanceGeneration(id)
+}
+func (i testRuntimeInstances) InstanceStorageKey(id string) string { return id }
+func (i testRuntimeInstances) InstanceScopeGranted(string, string) bool {
+	return false
+}
+
+// revokeRecorder records generation-scoped RevokeRun calls while delegating to
+// the real recording runtime.
+type revokeRecorder struct {
+	inner RuntimeSeams
+
+	mu    sync.Mutex
+	calls []revokeCall
+}
+
+type revokeCall struct {
+	id         string
+	generation uint64
+}
+
+func (r *revokeRecorder) RevokeRun(id string, generation uint64) {
+	r.mu.Lock()
+	r.calls = append(r.calls, revokeCall{id: id, generation: generation})
+	r.mu.Unlock()
+	if r.inner != nil {
+		r.inner.RevokeRun(id, generation)
+	}
+}
+
+func (r *revokeRecorder) Start() func() (func(), bool) { return r.inner.Start() }
+func (r *revokeRecorder) Close()                       { r.inner.Close() }
+func (r *revokeRecorder) BindRun(id string, spec *host.Spec) {
+	r.inner.BindRun(id, spec)
+}
+func (r *revokeRecorder) RunCredential(id string, generation uint64) (string, string, bool) {
+	return r.inner.RunCredential(id, generation)
+}
+func (r *revokeRecorder) RunBinding(id string) (string, string) {
+	return r.inner.RunBinding(id)
+}
+func (r *revokeRecorder) ChoiceChanged() { r.inner.ChoiceChanged() }
+
+func (r *revokeRecorder) callsSnapshot() []revokeCall {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]revokeCall, len(r.calls))
+	copy(out, r.calls)
+	return out
+}
+
+type stopHarness struct {
+	h      *Manager
+	svc    *recordinghost.Service
+	socket string
+}
+
+func newStopGenerationHarness(t *testing.T) *stopHarness {
+	t.Helper()
+	h := newTestManager(t)
+	h.store = newExtensionStore()
+	res := &c2cResolver{}
+	svc := recordinghost.New(stopTestID, h.cfg.dir,
+		recordinghost.WithRelay(h),
+		recordinghost.WithInstances(testRuntimeInstances{h: h}),
+		recordinghost.WithProvider(func() recordinghost.HostPorts {
+			return c2cHostPorts{target: res.resolve}
+		}))
+	h.opts.Runtime = svc
+	if admission := svc.Start(); admission != nil {
+		h.opts.AudioStreamAdmission = admission
+	}
+	t.Cleanup(svc.Close)
+	startTestExtensions(t, h, c2cEchoConfig(stopTestID))
+
+	hp := h.extensions.get(stopTestID)
+	if hp == nil || hp.proc == nil {
+		t.Fatal("test extension process missing")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := hp.proc.Wait(ctx); err != nil {
+		t.Fatalf("test extension not ready: %v", err)
+	}
+	return &stopHarness{
+		h:      h,
+		svc:    svc,
+		socket: filepath.Join(h.cfg.dir, "transcription-bridge.sock"),
+	}
+}
+
+// grantToken mints a live bridge token through the production StartEnv path.
+func (x *stopHarness) grantToken(t *testing.T) string {
+	t.Helper()
+	var spec host.Spec
+	x.svc.BindRun(stopTestID, &spec)
+	token := tokenFromEnv(spec.StartEnv(), wireTranscribeEnvToken)
+	if token == "" {
+		t.Fatal("no transcription token minted for the run")
+	}
+	return token
+}
+
+func (x *stopHarness) attachRecorder(t *testing.T) *revokeRecorder {
+	t.Helper()
+	hp := x.h.extensions.get(stopTestID)
+	rec := &revokeRecorder{inner: x.svc}
+	hp.seams = rec
+	return rec
+}
+
+// TestStopPathsRevokeBoundGeneration proves every stop entry point (backup
+// stop, package drain compare-and-stop, and hub shutdown) funnels through the
+// generation-aware revoke and kills the live wire grant.
+func TestStopPathsRevokeBoundGeneration(t *testing.T) {
+	cases := []struct {
+		name string
+		stop func(x *stopHarness)
+	}{
+		{"upgrade backup calls hp.stop", func(x *stopHarness) {
+			x.h.extensions.get(stopTestID).stop()
+		}},
+		{"package drain Stop", func(x *stopHarness) {
+			hp := x.h.extensions.get(stopTestID)
+			// Gen 0 is the unconditional stop accepted by the drain wrapper; a
+			// live-generation drain uses StopIfGeneration and takes the same
+			// stopGeneration body.
+			if !(hubPackageWriter{hp: hp}).Stop(0) {
+				t.Fatal("package writer Stop refused gen 0")
+			}
+		}},
+		{"hub shutdown stopExtensions", func(x *stopHarness) {
+			x.h.stopExtensions()
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newStopGenerationHarness(t)
+			token := x.grantToken(t)
+			rec := x.attachRecorder(t)
+
+			tc.stop(x)
+
+			calls := rec.callsSnapshot()
+			if len(calls) != 1 || calls[0].id != stopTestID {
+				t.Fatalf("revoke calls = %+v, want one for %q", calls, stopTestID)
+			}
+			if code := c2cUnixStatus(t, x.socket, "Bearer "+token); code != 401 {
+				t.Fatalf("bridge grant status after stop = %d, want 401", code)
+			}
+		})
+	}
+}
+
+// TestStaleGenerationStopDoesNotRevokeNewRun proves the compare-and-stop gate
+// refuses a generation that is not the live one and never invokes the revoke
+// that could erase a newer run's credential. Generation-scoped deletion of a
+// stale credential is covered at the service level in recordinghost.
+func TestStaleGenerationStopDoesNotRevokeNewRun(t *testing.T) {
+	x := newStopGenerationHarness(t)
+	token := x.grantToken(t)
+	rec := x.attachRecorder(t)
+	current := x.h.InstanceGeneration(stopTestID)
+
+	hp := x.h.extensions.get(stopTestID)
+	if ok := hp.stopGeneration(current + 1); ok {
+		t.Fatal("stopGeneration accepted a non-live generation")
+	}
+	if calls := rec.callsSnapshot(); len(calls) != 0 {
+		t.Fatalf("stale compare-and-stop revoked: %+v", calls)
+	}
+	if code := c2cUnixStatus(t, x.socket, "Bearer "+token); code == 401 {
+		t.Fatal("a stale generation stop revoked the live grant")
+	}
 }

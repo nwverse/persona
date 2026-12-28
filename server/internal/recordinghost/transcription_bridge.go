@@ -75,8 +75,6 @@ type transcriptionBridge struct {
 	mu       sync.Mutex
 	grants   map[string]*bridgeGrant // token hash -> live grant
 	seqByExt map[string]uint64       // latest run sequence per extension id
-	active   int                     // live proxy sessions
-	change   chan struct{}           // closed and replaced on every active change
 	closed   bool
 }
 
@@ -185,7 +183,6 @@ func startTranscriptionBridge(path string, h Host, target func(context.Context) 
 		consumers: newBridgeConsumers(allowedConsumers...),
 		grants:    map[string]*bridgeGrant{},
 		seqByExt:  map[string]uint64{},
-		change:    make(chan struct{}),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/transcription/info", b.handleInfo)
@@ -427,14 +424,7 @@ func (b *transcriptionBridge) resolveTarget(ctx context.Context) (ref, pinnedIns
 	if b.target != nil {
 		return b.target(ctx)
 	}
-	choice, ok := b.h.MeetingChoice(ctx)
-	if !ok {
-		return "", "", ErrBridgeTargetUnavailable
-	}
-	if choice.Extension == "" {
-		return "", "", nil
-	}
-	return "", "", fmt.Errorf("%w: external transcription extension %q must be resolved with its persisted installation pin via the authoritative target", ErrBridgeTargetUnavailable, choice.Extension)
+	return "", "", ErrBridgeTargetUnavailable
 }
 
 // checkInstall enforces the pinned installation identity. An empty pin means
@@ -523,11 +513,9 @@ func (b *transcriptionBridge) handleWS(w http.ResponseWriter, r *http.Request) {
 		doneUp()
 		return
 	}
-	b.addActive()
 	defer func() {
 		doneUp()
 		g.remove(sess)
-		b.removeActive()
 	}()
 	sess.Run()
 }
@@ -553,45 +541,6 @@ func (b *transcriptionBridge) choiceChanged() {
 func (b *transcriptionBridge) chooses(ctx context.Context, ref, pinned string) bool {
 	nowRef, nowPinned, err := b.resolveTarget(ctx)
 	return err == nil && nowRef == ref && nowPinned == pinned && b.checkInstall(ref, pinned) == nil
-}
-
-func (b *transcriptionBridge) addActive() {
-	b.mu.Lock()
-	b.active++
-	b.broadcastLocked()
-	b.mu.Unlock()
-}
-
-func (b *transcriptionBridge) removeActive() {
-	b.mu.Lock()
-	b.active--
-	b.broadcastLocked()
-	b.mu.Unlock()
-}
-
-// broadcastLocked wakes waitActive; the caller holds b.mu.
-func (b *transcriptionBridge) broadcastLocked() {
-	close(b.change)
-	b.change = make(chan struct{})
-}
-
-// waitActive blocks until the live session count equals want or ctx ends. It is
-// event-driven (broadcast on every change), so tests need no fixed sleeps.
-func (b *transcriptionBridge) waitActive(ctx context.Context, want int) error {
-	for {
-		b.mu.Lock()
-		cur := b.active
-		ch := b.change
-		b.mu.Unlock()
-		if cur == want {
-			return nil
-		}
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
 }
 
 func writeBridgeError(w http.ResponseWriter, status int, code, msg string) {

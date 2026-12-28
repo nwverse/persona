@@ -7,18 +7,20 @@ import "github.com/nwverse/persona/server/internal/extension/host"
 // same process timings for every extension id; the implementation decides
 // whether it serves that id. The manager itself never names the module.
 //
+// RevokeRun is generation-aware: a nonzero generation revokes only that run,
+// so a late stop of an old process cannot erase a newer run's credential.
+// Generation 0 revokes every run of the id.
+//
 // Start returns the writer-lease admission gate for a migratable audio socket,
-// when the module provides one.
+// when the module provides one. ChoiceChanged ends live transcription jobs when
+// the chosen contribution changes.
 type RuntimeSeams interface {
 	Start() (audioAdmission func() (func(), bool))
 	Close()
 	BindRun(id string, spec *host.Spec)
-	RevokeRun(id string)
-	// RunCredential returns the live run credential for a process generation.
+	RevokeRun(id string, generation uint64)
 	RunCredential(id string, generation uint64) (runID, token string, ok bool)
-	// RunBinding returns the installed storage key and the session generation.
 	RunBinding(id string) (storageKey, generation string)
-	// ChoiceChanged ends jobs whose transcription choice changed.
 	ChoiceChanged()
 }
 

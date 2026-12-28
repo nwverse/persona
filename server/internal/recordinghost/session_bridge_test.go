@@ -18,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/meetingsessionwire"
-	"github.com/nwverse/persona/server/internal/recordinghost/sessionport"
 )
 
 type sessionBridgeHarness struct {
@@ -51,9 +50,9 @@ func newSessionBridgeHarness(t *testing.T) *sessionBridgeHarness {
 	return &sessionBridgeHarness{t: t, bridge: b, svc: svc, port: adapter, path: path, token: token}
 }
 
-func (h *sessionBridgeHarness) client(t *testing.T, token string) *sessionport.Client {
+func (h *sessionBridgeHarness) client(t *testing.T, token string) *wireSessionClient {
 	t.Helper()
-	c, err := sessionport.NewClient(h.path, token)
+	c, err := wireSessionNewClient(h.path, token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,8 +148,8 @@ func TestSessionBridgeAuthRotationAndRevocation(t *testing.T) {
 	if newPath != h.path || newToken == "" || newToken == h.token {
 		t.Fatalf("rotation returned path %q token len %d", newPath, len(newToken))
 	}
-	if _, err := oldClient.SessionTurnRunning(ctx, "m", "s"); err == nil || sessionport.AsError(err) == nil ||
-		!sessionport.AsError(err).Unauthorized() {
+	if _, err := oldClient.SessionTurnRunning(ctx, "m", "s"); err == nil || wireSessionAsError(err) == nil ||
+		!wireSessionAsError(err).Unauthorized() {
 		t.Fatalf("old token after rotation err = %v, want unauthorized", err)
 	}
 	newClient := h.client(t, newToken)
@@ -168,7 +167,7 @@ func TestSessionBridgeAuthRotationAndRevocation(t *testing.T) {
 		t.Fatalf("marks after revoke = %d, want 0", got)
 	}
 	if _, err := newClient.SessionTurnRunning(ctx, "m", "s"); err == nil ||
-		!sessionport.AsError(err).Unauthorized() {
+		!wireSessionAsError(err).Unauthorized() {
 		t.Fatalf("revoked token err = %v, want unauthorized", err)
 	}
 }
@@ -548,7 +547,7 @@ func TestSessionBridgeAllowlistAndRunObserver(t *testing.T) {
 	approved.Observe.Run(host.RunExit, "exit")
 	client := h.client(t, token)
 	if _, err := client.SessionTurnRunning(context.Background(), "m", "s"); err == nil ||
-		!sessionport.AsError(err).Unauthorized() {
+		!wireSessionAsError(err).Unauthorized() {
 		t.Fatalf("token after run exit err = %v, want unauthorized", err)
 	}
 }

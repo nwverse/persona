@@ -71,10 +71,12 @@ func NewRecordingRuntime(opts extmgr.Options, host func() *extmgr.Manager) extmg
 	}
 	provider := func() recordinghost.HostPorts {
 		var raw any
+		// Preserve the original rule: RecordingBridge is the only source when
+		// configured, including a nil result; RecordingCapture is used only
+		// when no bridge provider was configured at all.
 		if opts.RecordingBridge != nil {
 			raw = opts.RecordingBridge()
-		}
-		if raw == nil && opts.RecordingCapture != nil {
+		} else if opts.RecordingCapture != nil {
 			raw = opts.RecordingCapture()
 		}
 		if ports, ok := raw.(recordinghost.HostPorts); ok {

@@ -18,7 +18,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/recordinghost/audioport"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -55,9 +54,9 @@ func newAudioBridgeHarness(t *testing.T) *audioBridgeHarness {
 	return &audioBridgeHarness{t: t, b: b, st: st, token: token, path: path}
 }
 
-func (h *audioBridgeHarness) client(t *testing.T, token string) *audioport.Client {
+func (h *audioBridgeHarness) client(t *testing.T, token string) *wireAudioClient {
 	t.Helper()
-	c, err := audioport.New(h.path, token)
+	c, err := wireAudioNew(h.path, token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +233,7 @@ func TestAudioBridgeTypedRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = c.Append(ctx, id, 300, pcm(300, 1))
-	ae := audioport.AsError(err)
+	ae := wireAudioAsError(err)
 	if ae == nil || !ae.Final() {
 		t.Fatalf("append after final: %v, want classified final", err)
 	}
@@ -245,7 +244,7 @@ func TestAudioBridgeTypedRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = c.State(ctx, id)
-	ae = audioport.AsError(err)
+	ae = wireAudioAsError(err)
 	if ae == nil || !ae.Deleted() {
 		t.Fatalf("state after delete: %v, want classified deleted", err)
 	}
@@ -284,7 +283,7 @@ func TestAudioBridgeReadOnlyMapsToNonRetryable(t *testing.T) {
 	}
 	t.Cleanup(b.Close)
 	_, token := b.issue("recording")
-	c, err := audioport.New(path, token)
+	c, err := wireAudioNew(path, token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,9 +291,9 @@ func TestAudioBridgeReadOnlyMapsToNonRetryable(t *testing.T) {
 
 	assertReadOnly := func(t *testing.T, err error) {
 		t.Helper()
-		ae := audioport.AsError(err)
+		ae := wireAudioAsError(err)
 		if ae == nil {
-			t.Fatalf("want *audioport.Error, got %T %v", err, err)
+			t.Fatalf("want *wireAudioError, got %T %v", err, err)
 		}
 		if ae.Status() != http.StatusForbidden || ae.Code() != "kb_read_only" {
 			t.Fatalf("error = status %d code %q, want 403 kb_read_only", ae.Status(), ae.Code())
@@ -455,10 +454,10 @@ func TestAudioBridgeBindObserver(t *testing.T) {
 	env := spec.StartEnv()
 	var gotSocket, gotToken bool
 	for _, e := range env {
-		if e == audioport.EnvSocket+"="+h.path {
+		if e == wireAudioEnvSocket+"="+h.path {
 			gotSocket = true
 		}
-		if len(e) > len(audioport.EnvToken+"=") && e[:len(audioport.EnvToken)+1] == audioport.EnvToken+"=" {
+		if len(e) > len(wireAudioEnvToken+"=") && e[:len(wireAudioEnvToken)+1] == wireAudioEnvToken+"=" {
 			gotToken = true
 		}
 	}
@@ -466,7 +465,7 @@ func TestAudioBridgeBindObserver(t *testing.T) {
 		t.Fatalf("injected env missing socket/token: %v", env)
 	}
 	spec.Observe.Run(host.RunExit, "")
-	if _, ok := h.b.authenticate("Bearer " + tokenFromEnv(env, audioport.EnvToken)); ok {
+	if _, ok := h.b.authenticate("Bearer " + tokenFromEnv(env, wireAudioEnvToken)); ok {
 		t.Fatal("grant must be revoked on RunExit")
 	}
 
@@ -526,7 +525,7 @@ type audioChildResult struct {
 }
 
 // serveAudioClientForTest is the PERSONA_TEST_PLUGIN=audioclient child: it
-// drives the real audioport.Client over the granted Unix socket.
+// drives the real wireAudioClient over the granted Unix socket.
 func serveAudioClientForTest() {
 	resultPath := os.Getenv("AUDIO_RESULT")
 	mode := os.Getenv("AUDIO_MODE")
@@ -546,7 +545,7 @@ func serveAudioClientForTest() {
 
 	switch mode {
 	case "write":
-		cl, err := audioport.FromEnv()
+		cl, err := wireAudioFromEnv()
 		if err != nil {
 			fail(err)
 		}
@@ -589,16 +588,16 @@ func serveAudioClientForTest() {
 		writeResult(audioChildResult{OK: true, Mode: mode, Spans: st.Spans(), Next: r.Next(), EOF: r.EOF()})
 	case "rotate":
 		// The granted (now rotated) token must be rejected; the new token works.
-		old, err := audioport.FromEnv()
+		old, err := wireAudioFromEnv()
 		if err != nil {
 			fail(err)
 		}
 		if _, err := old.State(ctx, id); err == nil {
 			fail(errors.New("rotated token still accepted"))
-		} else if ae := audioport.AsError(err); ae == nil || !ae.Unauthorized() {
+		} else if ae := wireAudioAsError(err); ae == nil || !ae.Unauthorized() {
 			fail(fmt.Errorf("rotated token error = %v, want unauthorized", err))
 		}
-		newCl, err := audioport.New(os.Getenv(audioport.EnvSocket), os.Getenv("AUDIO_NEW_TOKEN"))
+		newCl, err := wireAudioNew(os.Getenv(wireAudioEnvSocket), os.Getenv("AUDIO_NEW_TOKEN"))
 		if err != nil {
 			fail(err)
 		}
@@ -612,7 +611,7 @@ func serveAudioClientForTest() {
 	}
 }
 
-// TestAudioBridgeDualProcess drives the real audioport.Client in a re-execed
+// TestAudioBridgeDualProcess drives the real wireAudioClient in a re-execed
 // extension test binary over the Unix socket: streaming writes, durable sync,
 // gap backfill, byte-exact readback and generation rotation rejection.
 func TestAudioBridgeDualProcess(t *testing.T) {
@@ -632,8 +631,8 @@ func TestAudioBridgeDualProcess(t *testing.T) {
 			"AUDIO_MODE="+mode,
 			"AUDIO_RESULT="+resultPath,
 			"AUDIO_ID="+audioBridgeTestID,
-			audioport.EnvSocket+"="+h.path,
-			audioport.EnvToken+"="+h.token,
+			wireAudioEnvSocket+"="+h.path,
+			wireAudioEnvToken+"="+h.token,
 		)
 		env = append(env, extra...)
 		cmd.Env = env

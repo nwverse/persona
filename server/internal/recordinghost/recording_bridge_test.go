@@ -365,10 +365,10 @@ func TestRecordingBridgesStartAndClose(t *testing.T) {
 	if svc.audio == nil || svc.transcription == nil || svc.session == nil {
 		t.Fatalf("bridges not started: audio=%v transcription=%v session=%v", svc.audio, svc.transcription, svc.session)
 	}
-	if svc.target == nil {
+	if svc.transcription.target == nil {
 		t.Fatal("authoritative transcription target was not installed")
 	}
-	ref, pin, err := svc.target(context.Background())
+	ref, pin, err := svc.transcription.target(context.Background())
 	if err != nil || ref != "transcribe.test" || pin != "install-1" {
 		t.Fatalf("target = %q, %q, %v", ref, pin, err)
 	}

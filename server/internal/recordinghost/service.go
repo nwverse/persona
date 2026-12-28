@@ -2,21 +2,18 @@ package recordinghost
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"path/filepath"
 	"sync"
 
 	"github.com/coder/websocket"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
-// captureHostProvider is the narrow set of Assistant-owned host capabilities
-// the recording seams need. The composition root supplies the Assistant's
-// ports; the extension manager itself never implements it.
+// HostPorts is the narrow set of Assistant-owned host capabilities the seams
+// need. The composition root supplies the Assistant's ports; extmgr does not.
 type HostPorts interface {
 	HostAudioStore() (any, error)
 	HostSessionPort() any
@@ -27,27 +24,25 @@ type capturePrivateRouteProvider interface {
 	HostSessionHandler() (prefix string, handler http.Handler)
 }
 
-// Deps are the typed, narrow capabilities the service needs. None is the whole
+// config holds the typed capabilities the service needs. None is the whole
 // manager: each is one host fact or one provider the composition root owns.
 type config struct {
 	// ID is the single extension this service serves. The host calls every id;
-	// the service compares against ID itself. Empty serves moduleID.
+	// the service compares against ID itself.
 	ID string
 	// Dir is the host's private state directory for sockets.
 	Dir string
 	// Logf writes host log lines.
 	Logf func(format string, args ...any)
-	// Target is the authoritative transcription-choice resolver (may be nil).
-	Target func(ctx context.Context) (ref, pinnedInstall string, err error)
-	// MeetingChoice is the assistant-bus fallback used when Target is nil.
-	MeetingChoice func(ctx context.Context) (assistantwire.MeetingTranscriptionChoice, bool)
 	// Relay dials the generic transcription extension point.
 	Relay TranscriptionRelay
 	// Instances reads running-instance facts.
 	Instances InstanceReader
 	// OwnerActions is the durable one-time grant store; nil fails closed.
 	OwnerActions OwnerActions
-	// Provider returns the Assistant host ports (nil when recording is absent).
+	// Provider returns the Assistant host ports. The composition root applies
+	// the original "RecordingBridge first, RecordingCapture only when Bridge
+	// is absent" selection rule before constructing the service.
 	Provider func() HostPorts
 	// CandidateSelected reports the C5d writer-selection seal for run env.
 	CandidateSelected func() bool
@@ -55,8 +50,8 @@ type config struct {
 	ActivateRun func(id, runID string)
 }
 
-// TranscriptionRelay is the generic transcription extension point implemented
-// by extmgr and shared with voice/meeting transcription.
+// TranscriptionRelay is the generic transcription extension point
+// implemented by extmgr and shared with voice/meeting transcription.
 type TranscriptionRelay interface {
 	TranscriptionInstall(ref string) string
 	TranscriptionInfo(ctx context.Context, ref string) (extwire.TranscriptionInfo, error)
@@ -70,11 +65,13 @@ type InstanceReader interface {
 	InstanceScopeGranted(id, scope string) bool
 }
 
-// runCredential is the current run's capture token and run id, kept per served
-// extension. It is replaced on every run and cleared on revoke.
+// runCredential is one run's capture token and run id. generation binds it to
+// the process generation that issued it; 0 means not yet bound and is bound
+// on the first validated read.
 type runCredential struct {
-	runID string
-	token string
+	runID      string
+	token      string
+	generation uint64
 }
 
 // Service owns the recording module's private bridges and run credentials.
@@ -86,56 +83,25 @@ type Service struct {
 	session       *sessionBridge
 
 	mu    sync.Mutex
-	creds map[string]runCredential
-
-	targetMu sync.RWMutex
-	target   func(ctx context.Context) (ref, pinned string, err error)
-}
-
-// SetTarget replaces the authoritative transcription resolver.
-func (s *Service) SetTarget(target func(context.Context) (string, string, error)) {
-	s.targetMu.Lock()
-	s.target = target
-	s.targetMu.Unlock()
-}
-
-func (s *Service) currentTarget(ctx context.Context) (string, string, error) {
-	s.targetMu.RLock()
-	t := s.target
-	mc := s.deps.MeetingChoice
-	s.targetMu.RUnlock()
-	if t != nil {
-		return t(ctx)
-	}
-	if mc == nil {
-		return "", "", ErrBridgeTargetUnavailable
-	}
-	choice, ok := mc(ctx)
-	if !ok {
-		return "", "", ErrBridgeTargetUnavailable
-	}
-	if choice.Extension == "" {
-		return "", "", nil
-	}
-	return "", "", fmt.Errorf("%w: external transcription extension %q must be resolved with its persisted installation pin via the authoritative target", ErrBridgeTargetUnavailable, choice.Extension)
+	creds map[string]*runCredential
 }
 
 // Option configures optional host capabilities.
 type Option func(*config)
 
 func WithLogf(f func(string, ...any)) Option { return func(c *config) { c.Logf = f } }
-func WithTarget(f func(context.Context) (string, string, error)) Option {
-	return func(c *config) { c.Target = f }
+func WithRelay(r TranscriptionRelay) Option  { return func(c *config) { c.Relay = r } }
+func WithInstances(i InstanceReader) Option {
+	return func(c *config) { c.Instances = i }
 }
-func WithMeetingChoice(f func(context.Context) (assistantwire.MeetingTranscriptionChoice, bool)) Option {
-	return func(c *config) { c.MeetingChoice = f }
+func WithOwnerActions(o OwnerActions) Option { return func(c *config) { c.OwnerActions = o } }
+func WithProvider(p func() HostPorts) Option { return func(c *config) { c.Provider = p } }
+func WithCandidateSelected(f func() bool) Option {
+	return func(c *config) { c.CandidateSelected = f }
 }
-func WithRelay(r TranscriptionRelay) Option           { return func(c *config) { c.Relay = r } }
-func WithInstances(i InstanceReader) Option           { return func(c *config) { c.Instances = i } }
-func WithOwnerActions(o OwnerActions) Option          { return func(c *config) { c.OwnerActions = o } }
-func WithProvider(p func() HostPorts) Option          { return func(c *config) { c.Provider = p } }
-func WithCandidateSelected(f func() bool) Option      { return func(c *config) { c.CandidateSelected = f } }
-func WithActivateRun(f func(id, runID string)) Option { return func(c *config) { c.ActivateRun = f } }
+func WithActivateRun(f func(id, runID string)) Option {
+	return func(c *config) { c.ActivateRun = f }
+}
 
 // New builds the service. Start launches the sockets before extension
 // processes are started.
@@ -144,7 +110,7 @@ func New(id, dir string, opts ...Option) *Service {
 	for _, o := range opts {
 		o(&cfg)
 	}
-	return &Service{deps: cfg, creds: map[string]runCredential{}, target: cfg.Target}
+	return &Service{deps: cfg, creds: map[string]*runCredential{}}
 }
 
 func (s *Service) serves(id string) bool { return id != "" && id == s.deps.ID }
@@ -157,13 +123,6 @@ func (s *Service) Logf(format string, args ...any) {
 	if s.deps.Logf != nil {
 		s.deps.Logf(format, args...)
 	}
-}
-
-func (s *Service) MeetingChoice(ctx context.Context) (assistantwire.MeetingTranscriptionChoice, bool) {
-	if s.deps.MeetingChoice != nil {
-		return s.deps.MeetingChoice(ctx)
-	}
-	return assistantwire.MeetingTranscriptionChoice{}, false
 }
 
 func (s *Service) TranscriptionInstall(ref string) string {
@@ -237,12 +196,8 @@ func (s *Service) Start() (admission func() (func(), bool)) {
 	if enter, ok := provider.(interface{ EnterAudioStream() (func(), bool) }); ok {
 		admission = enter.EnterAudioStream
 	}
-	target := s.deps.Target
-	if target == nil {
-		target = provider.HostTranscriptionTarget
-	}
-	s.SetTarget(target)
-	if b, err := startTranscriptionBridge("", s, s.currentTarget, s.deps.ID); err != nil {
+	target := provider.HostTranscriptionTarget
+	if b, err := startTranscriptionBridge("", s, target, s.deps.ID); err != nil {
 		s.Logf("recording transcription bridge: %v", err)
 	} else {
 		s.transcription = b
@@ -309,23 +264,42 @@ func (s *Service) BindRun(id string, spec *host.Spec) {
 	s.bindCaptureToken(id, spec)
 }
 
-// RevokeRun drops every grant and credential for one id. The manager calls it
-// both before and after stopping the process; the second call is the backstop
-// for tokens minted during shutdown.
-func (s *Service) RevokeRun(id string) {
+// RevokeRun drops grants and the credential for one id. When generation is
+// nonzero it only clears a credential bound to that generation: a late stop
+// of an old process must not erase a newer run's token. Generation 0 revokes
+// every generation (uninstall/disable/shutdown).
+func (s *Service) RevokeRun(id string, generation uint64) {
 	if s == nil || !s.serves(id) {
 		return
 	}
+	if generation == 0 {
+		if s.transcription != nil {
+			s.transcription.revokeExtension(id)
+		}
+		if s.audio != nil {
+			s.audio.revokeExtension(id)
+		}
+		if s.session != nil {
+			s.session.revokeExtension(id)
+		}
+		s.clearCredential(id)
+		return
+	}
 	if s.transcription != nil {
-		s.transcription.revokeExtension(id)
+		s.transcription.revokeExtensionRun(id, generation)
 	}
 	if s.audio != nil {
-		s.audio.revokeExtension(id)
+		s.audio.revokeExtensionRun(id, generation)
 	}
 	if s.session != nil {
-		s.session.revokeExtension(id)
+		s.session.revokeExtensionRun(id, generation)
 	}
-	s.clearCredential(id)
+	s.mu.Lock()
+	c := s.creds[id]
+	if c != nil && (c.generation == 0 || c.generation == generation) {
+		delete(s.creds, id)
+	}
+	s.mu.Unlock()
 }
 
 // ChoiceChanged ends transcription jobs whose contribution is no longer chosen.
@@ -335,20 +309,33 @@ func (s *Service) ChoiceChanged() {
 	}
 }
 
-// RunCredential returns the current run token for a live generation. It backs
-// the candidate admission path that still lives in the manager until the
-// writer-switch PR moves it here.
+// RunCredential returns the current run token only for a live, matching
+// generation. It backs the candidate admission path that still lives in the
+// manager until the writer-switch PR moves it here.
 func (s *Service) RunCredential(id string, generation uint64) (runID, token string, ok bool) {
-	if !s.serves(id) {
+	if !s.serves(id) || generation == 0 {
+		return "", "", false
+	}
+	current := s.InstanceGeneration(id)
+	if current == 0 || current != generation {
 		return "", "", false
 	}
 	s.mu.Lock()
 	c := s.creds[id]
-	s.mu.Unlock()
-	if c.runID == "" || c.token == "" || generation == 0 {
+	if c == nil || c.runID == "" || c.token == "" {
+		s.mu.Unlock()
 		return "", "", false
 	}
-	return c.runID, c.token, true
+	if c.generation != 0 && c.generation != generation {
+		s.mu.Unlock()
+		return "", "", false
+	}
+	if c.generation == 0 {
+		c.generation = generation
+	}
+	runID, token = c.runID, c.token
+	s.mu.Unlock()
+	return runID, token, true
 }
 
 // RunBinding returns the storage key and session generation for handoff refs.
@@ -360,8 +347,9 @@ func (s *Service) RunBinding(id string) (storageKey, generation string) {
 }
 
 func (s *Service) storeCredential(id, runID, token string) {
+	generation := s.InstanceGeneration(id)
 	s.mu.Lock()
-	s.creds[id] = runCredential{runID: runID, token: token}
+	s.creds[id] = &runCredential{runID: runID, token: token, generation: generation}
 	s.mu.Unlock()
 }
 
@@ -369,12 +357,4 @@ func (s *Service) clearCredential(id string) {
 	s.mu.Lock()
 	delete(s.creds, id)
 	s.mu.Unlock()
-}
-
-// WaitActive blocks until the transcription bridge has want live sessions.
-func (s *Service) WaitActive(ctx context.Context, want int) error {
-	if s.transcription == nil {
-		return nil
-	}
-	return s.transcription.waitActive(ctx, want)
 }

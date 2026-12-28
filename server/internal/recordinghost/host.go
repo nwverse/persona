@@ -13,7 +13,6 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
@@ -28,9 +27,6 @@ type Host interface {
 	DataDir() string
 	// Logf writes a host log line.
 	Logf(format string, args ...any)
-	// MeetingChoice is the assistant's fallback transcription choice when no
-	// authoritative target resolver is wired.
-	MeetingChoice(ctx context.Context) (assistantwire.MeetingTranscriptionChoice, bool)
 	// TranscriptionInstall returns the pinned installation identity of a ref.
 	TranscriptionInstall(ref string) string
 	// TranscriptionInfo reads a transcription contribution's metadata.

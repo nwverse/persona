@@ -17,7 +17,7 @@ type proxySeamsFake struct {
 func (proxySeamsFake) Start() func() (func(), bool) { return nil }
 func (proxySeamsFake) Close()                       {}
 func (proxySeamsFake) BindRun(string, *host.Spec)   {}
-func (proxySeamsFake) RevokeRun(string)             {}
+func (proxySeamsFake) RevokeRun(string, uint64)     {}
 func (p proxySeamsFake) RunCredential(string, uint64) (string, string, bool) {
 	return "run", p.token, p.token != ""
 }

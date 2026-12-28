@@ -228,6 +228,10 @@ func (p *hubExtension) stop() {
 // stopGeneration stops p only when it still runs gen (0 accepts any run). The package gate uses the compare-and-stop
 // form so a crash/restart between its receipt and the stop cannot leave an undrained new generation killed instead.
 func (p *hubExtension) stopGeneration(gen uint64) bool {
+	stoppedGen := uint64(0)
+	if p.proc != nil {
+		stoppedGen = p.proc.Generation()
+	}
 	if p.proc != nil && gen != 0 && !p.proc.StopIfGeneration(gen) {
 		return false
 	}
@@ -242,6 +246,12 @@ func (p *hubExtension) stopGeneration(gen uint64) bool {
 		}
 	}
 	p.closeIdle()
+	// Every stop path (reconcile, package swap, drain, shutdown) funnels through
+	// here. Revoke only the stopped generation's credential; a late old stop
+	// must not clear a newer run.
+	if p.seams != nil {
+		p.seams.RevokeRun(p.id, stoppedGen)
+	}
 	return true
 }
 
@@ -1309,6 +1319,10 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	old := ps.byID[id]
 	delete(ps.byID, id)
 	ps.mu.Unlock()
+	oldGen := uint64(0)
+	if old != nil && old.proc != nil {
+		oldGen = old.proc.Generation()
+	}
 	why := tokenStopReason(ps.reg.SnapshotExact(id))
 	if ps.h != nil {
 		ps.h.widgetsDropExtension(id)
@@ -1320,7 +1334,7 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 		// one comes with its next start.
 		ps.h.extTokens.revoke(id, why)
 		if ps.h.opts.Runtime != nil {
-			ps.h.opts.Runtime.RevokeRun(id)
+			ps.h.opts.Runtime.RevokeRun(id, oldGen)
 		}
 	}
 	ps.forgetEgress(id) // the same for its proxy credential (extension_sandbox.go)
@@ -1340,7 +1354,7 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 		// Stop waits for the old start/initialize callbacks too: a token minted during shutdown must not survive.
 		ps.h.extTokens.revoke(id, why)
 		if ps.h.opts.Runtime != nil {
-			ps.h.opts.Runtime.RevokeRun(id)
+			ps.h.opts.Runtime.RevokeRun(id, oldGen)
 		}
 	}
 	if restore != nil {
