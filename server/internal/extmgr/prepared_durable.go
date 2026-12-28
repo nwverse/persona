@@ -262,9 +262,7 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 		}
 		return "", applyErr
 	}
-	if !res.IsError {
-		sandboxmedia.Cleanup(canonicalArgs)
-	}
+	sandboxmedia.CleanupIf(!res.IsError, canonicalArgs)
 	if picked {
 		h.grantAutoAllow(applyCtx, meta.ConnectorID, d.ToolName(), d.CanonicalArgs(), d.InteractionID(), cmp.Or(meta.CardSummary, meta.ThroughSummary), pick)
 	}

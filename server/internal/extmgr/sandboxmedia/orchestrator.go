@@ -56,6 +56,16 @@ func PrepareCall(ctx context.Context, lang i18n.Lang, name string, args json.Raw
 	return relay.Args(), nil
 }
 
+// SweepAll removes stale relay copies for every installed extension.
+func SweepAll(reg *extension.Registry) {
+	if reg == nil {
+		return
+	}
+	for _, p := range reg.List() {
+		Sweep(reg.DataDir(p.Record.ID))
+	}
+}
+
 // ProvidingConnector finds the installed extension contributing connectorID.
 func ProvidingConnector(reg *extension.Registry, connectorID string) *extension.Extension {
 	for _, p := range reg.List() {
@@ -69,6 +79,22 @@ func ProvidingConnector(reg *extension.Registry, connectorID string) *extension.
 		}
 	}
 	return nil
+}
+
+// VerifyCleanup verifies and removes the relay on failure.
+func VerifyCleanup(lang i18n.Lang, args json.RawMessage) error {
+	if err := VerifyLocalized(lang, args); err != nil {
+		Cleanup(args)
+		return err
+	}
+	return nil
+}
+
+// CleanupIf removes a relay after a successful definite result.
+func CleanupIf(ok bool, args json.RawMessage) {
+	if ok {
+		Cleanup(args)
+	}
 }
 
 // MediaError is a model-facing refusal that must not open a confirmation card.

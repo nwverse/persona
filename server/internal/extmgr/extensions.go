@@ -768,11 +768,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	h.fixMachineSettings(ctx, reg) // machine names typed into settings become ids (extension_machines.go)
 	ps.mu.Lock()
 	ps.reg = reg
-	// Remove media relay copies left by a manager stop mid-card; live copies
-	// are at most the 15-minute approval TTL and are swept by the package too.
-	for _, p := range reg.List() {
-		sandboxmedia.Sweep(reg.DataDir(p.Record.ID))
-	}
+	sandboxmedia.SweepAll(reg)
 	ps.mu.Unlock()
 	if h.cfg != nil && h.cfg.ExtensionMemoryEngines != nil {
 		ps.memory.ReplaceEngines(h.cfg.ExtensionMemoryEngines)

@@ -1,6 +1,6 @@
 // Package sourceguard adapts the shared same-source guard to the manager.
 //
-//persona:layer application
+//persona:layer library
 package sourceguard
 
 import (

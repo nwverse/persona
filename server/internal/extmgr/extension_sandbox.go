@@ -133,13 +133,12 @@ func sandboxApplies(p *extension.Extension) bool {
 	return p != nil && p.Record.UsesPublicRuntime() && p.Record.Remote == nil && p.Manifest.Runtime != nil
 }
 
-// sandboxActive reports whether p is currently enabled and running in its sandbox.
+// sandboxOf is whether p runs in a sandbox, and why.
 func (ps *extensions) sandboxActive(ctx context.Context, p *extension.Extension) bool {
 	st := ps.sandboxOf(ctx, p)
 	return st.applies && st.Enabled && st.Active
 }
 
-// sandboxOf is whether p runs in a sandbox, and why.
 func (ps *extensions) sandboxOf(ctx context.Context, p *extension.Extension) sandboxState {
 	if p != nil && p.Manifest.Runtime.IsDeno() {
 		st := sandboxState{applies: true, SandboxView: SandboxView{Enabled: true, Default: true}}

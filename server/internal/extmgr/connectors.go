@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
 	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
+	"github.com/nwverse/persona/server/internal/extmgr/sourceguard"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -113,7 +114,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	// approval card is opened and nothing is sent twice (#35082). A textless
 	// image/file send is let through with the source topic backfilled, since the
 	// final answer cannot carry local media.
-	if res, blocked, guardedName, guardedArgs := h.sourceChatSendRefusal(ctx, by, name, args); blocked {
+	if res, blocked, guardedName, guardedArgs := sourceguard.Refusal(ctx, h.store, h.larkxPeerUser, by.session, name, args); blocked {
 		return res
 	} else {
 		name, args = guardedName, guardedArgs
@@ -138,9 +139,6 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	// The pending write must own its inputs across detachment. Neither the
 	// caller's buffer nor the displayed card can change the approved targets.
 	args = slices.Clone(args)
-	// A sandboxed extension cannot see host paths (/tmp is its own tmpfs, home is
-	// not mounted): validate and relay each declared file into its data dir,
-	// which the sandbox binds at the same path, before describe and the card.
 	if h.extensions != nil && h.extensions.reg != nil {
 		var relayErr error
 		args, relayErr = sandboxmedia.PrepareCall(ctx, h.userLang(), name, args, h.connectors, fromExtension, h.extensions.reg, h.extensions.sandboxActive)
@@ -181,10 +179,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			})
 		}
 	}
-	// A standing allow can execute the write inside PrepareCall, so verify the
-	// host files before that; a changed file never reaches the extension.
-	if err := sandboxmedia.VerifyLocalized(h.userLang(), args); err != nil {
-		sandboxmedia.Cleanup(args)
+	if err := sandboxmedia.VerifyCleanup(h.userLang(), args); err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
 	prep, immediate := h.connectors.PrepareCall(ctx, name, args)
@@ -192,9 +187,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		moveCall.seal() // the gate has decided: a move from here on runs only as the approval path prepared it
 	}
 	if immediate != nil {
-		if !immediate.IsError {
-			sandboxmedia.Cleanup(args)
-		}
+		sandboxmedia.CleanupIf(!immediate.IsError, args)
 		return *immediate
 	}
 	summary := prep.Summary()
@@ -332,9 +325,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			applyResult = &res
 			appliedOK = true
 			applyMu.Unlock()
-			if !res.IsError {
-				sandboxmedia.Cleanup(applyInput)
-			}
+			sandboxmedia.CleanupIf(!res.IsError, applyInput)
 			text, _ := toolText(res)
 			return text, nil
 		},
