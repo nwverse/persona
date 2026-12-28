@@ -141,17 +141,21 @@ export function CronScheduleFields({ cron, zone, readOptions, onChange, onProble
 
   // Mark an edit pending in the same React update as the value itself; a fast Save must not use the previous validation.
   const change = (next: string) => {
+    const nextExpr = next.trim();
+    const currentProblem = !expr ? "" : checking ? t("assistant-taskeditor.cron_checking") : error;
     if (next === cron) {
       if (timeDraft?.cron === cron) {
         setTimeDraft(null);
         currentTimeError.current = "";
-        onProblem(!expr ? "" : checking ? t("assistant-taskeditor.cron_checking") : validation.error);
+        onProblem(currentProblem);
       }
       return;
     }
     setTimeDraft(null);
     currentTimeError.current = "";
-    onProblem(next.trim() ? t("assistant-taskeditor.cron_checking") : "");
+    // A whitespace-only edit keeps the trimmed expression unchanged, so the validation effect will not rerun;
+    // keep the existing validation outcome instead of leaving the editor stuck on cron_checking.
+    onProblem(nextExpr === expr ? currentProblem : nextExpr ? t("assistant-taskeditor.cron_checking") : "");
     onChange(next);
   };
   const compile = (next: CronSchedule) => change(compileCronSchedule(next));

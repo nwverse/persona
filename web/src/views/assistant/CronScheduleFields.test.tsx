@@ -290,6 +290,40 @@ describe("structured Cron editor", () => {
     expect(save().disabled).toBe(false);
   });
 
+  it("preserves prior validation outcome on whitespace-only raw Cron edits instead of sticking on checking", async () => {
+    await open();
+    const title = document.querySelector<HTMLInputElement>('[role="dialog"] input:not([type])')!;
+    await change(title, "Review with spaces");
+    expect(save().disabled).toBe(false);
+
+    await click(advancedHeader());
+    const previewCallsBefore = vi.mocked(fetch).mock.calls.filter(([u]) => String(u).includes("/assistant/tasks/cron")).length;
+
+    // Leading/trailing whitespace leaves the trimmed expression unchanged; Save must stay enabled without hanging on checking.
+    await change(raw(), " 30 9 * * 1-5 ");
+    expect(save().disabled).toBe(false);
+    expect(document.body.textContent).not.toContain("Checking Cron");
+    await flush(40);
+    const previewCallsAfter = vi.mocked(fetch).mock.calls.filter(([u]) => String(u).includes("/assistant/tasks/cron")).length;
+    expect(previewCallsAfter).toBe(previewCallsBefore);
+
+    await click(save());
+    await flush();
+    expect(writes).toHaveLength(1);
+    expect(writes[0].cron).toBe("30 9 * * 1-5");
+
+    // On an invalid expression, whitespace-only edits must keep the validation error rather than switching to checking.
+    await change(raw(), "bad 1 2 3 4");
+    await flush(40);
+    expect(editor().textContent).toContain("Invalid Cron expression");
+    expect(save().disabled).toBe(true);
+
+    await change(raw(), " bad 1 2 3 4 ");
+    expect(editor().textContent).toContain("Invalid Cron expression");
+    expect(document.body.textContent).not.toContain("Checking Cron");
+    expect(save().disabled).toBe(true);
+  });
+
   it("aborts in-flight preview, clears stale hub preview, and re-validates on credential owner switch", async () => {
     vi.useFakeTimers();
     setToken("cron-owner-a");
