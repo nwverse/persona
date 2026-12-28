@@ -33,6 +33,14 @@
       "license_file": "assets/LICENSE",
       "attribution": "Original geometric artwork drawn for Knowledge Base Read-Only."
     },
+    "direction-workspace-original": {
+      "repository": "https://github.com/nwverse/persona",
+      "revision": "main",
+      "license": "MIT",
+      "license_url": "https://raw.githubusercontent.com/nwverse/persona/main/LICENSE",
+      "license_file": "assets/LICENSE",
+      "attribution": "Original folder and compass artwork drawn for Direction workspace."
+    },
     "model-vitals-original": {
       "repository": "https://github.com/nwverse/persona",
       "revision": "main",
@@ -232,6 +240,14 @@
       "license_url": "https://raw.githubusercontent.com/nwverse/persona/main/LICENSE",
       "license_file": "assets/LICENSE",
       "attribution": "Original geometric artwork drawn for Graft Conflict Radar."
+    },
+    "hub-backup-original": {
+      "repository": "https://github.com/nwverse/persona",
+      "revision": "main",
+      "license": "MIT",
+      "license_url": "https://raw.githubusercontent.com/nwverse/persona/main/LICENSE",
+      "license_file": "assets/LICENSE",
+      "attribution": "Original shield and database artwork for Hub Backup."
     }
   },
   "icons": {
@@ -1917,6 +1933,19 @@
       "trademark_owner": "None",
       "usage": "Original branching merge-radar icon for Graft Conflict Radar."
     },
+    "direction-workspace": {
+      "path": "assets/icon.png",
+      "source_id": "direction-workspace-original",
+      "source_url": "https://github.com/nwverse/persona/blob/main/extensions/direction-workspace/assets/icon-source.svg",
+      "source_sha256": "caf81eff76ebd619486aa9806877a1f9b8099aff63ef6b3067b7cefe1d3788a7",
+      "transformation": "Rasterized the original vector at 512 by 512 pixels.",
+      "sha256": "c75aaa0fb2f445d42b876121fbcdd6a2b0798c97c71cf29ac2f00b139b54be6f",
+      "format": "png",
+      "width": 512,
+      "height": 512,
+      "trademark_owner": "None",
+      "usage": "Original compass on a folder for Direction workspace."
+    },
     "model-vitals": {
       "path": "assets/icon.png",
       "source_id": "model-vitals-original",
@@ -1927,6 +1956,17 @@
       "height": 512,
       "trademark_owner": "None",
       "usage": "Original telemetry pulse and bar chart icon for Model Vitals."
+    },
+    "hub-backup": {
+      "path": "assets/icon.svg",
+      "source_id": "hub-backup-original",
+      "source_url": "https://github.com/nwverse/persona/blob/main/extensions/hub-backup/assets/icon.svg",
+      "sha256": "591d2063b336195c9ec5fbd55baa2c4b45902183895ce1653718cacbb61e1b3d",
+      "format": "svg",
+      "width": 256,
+      "height": 256,
+      "trademark_owner": "None",
+      "usage": "Original shield and database symbol for the Hub Backup extension."
     }
   }
 }

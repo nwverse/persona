@@ -6,6 +6,7 @@ import persona.core.contracts.AgentState
 import persona.core.contracts.ImagePayload
 import persona.core.contracts.InboxFolder
 import persona.core.contracts.InboxSuggestion
+import persona.core.contracts.Injected
 import persona.core.contracts.Interaction
 import persona.core.contracts.Item
 import persona.core.contracts.Machine
@@ -977,10 +978,20 @@ data class SpatialHistoryCursorProgress(
     val nextCursor: TodoHistoryCursor?,
 )
 
+/** Per-to-do on-demand detail read state so narrow Core task summaries never overwrite unknown notes. */
+data class SpatialTodoDetailEntry(
+    val loading: Boolean = false,
+    val loadedRevision: String? = null,
+    val error: String? = null,
+)
+
 /** State for Wave 35 Deep Todos Workbench (edit, priority, due, seen, delete, Done history, decisions, batch queue & watch controls). */
 data class SpatialTodosWorkbenchState(
     val mutatingTodoIds: Set<String> = emptySet(),
     val editSaveEpoch: Long = 0L,
+    val editSaveEpochsByTodoId: Map<String, Long> = emptyMap(),
+    val detailNeededTodoIds: Set<String> = emptySet(),
+    val detailByTodoId: Map<String, SpatialTodoDetailEntry> = emptyMap(),
     val historyTodos: List<Todo> = emptyList(),
     /** Client-side paging progress per manager key (`""` for default manager), bound to the server start cursor. */
     val historyCursorProgress: Map<String, SpatialHistoryCursorProgress> = emptyMap(),
@@ -2570,10 +2581,16 @@ fun projectTranscriptRows(
     val sorted = withoutFoldedCopies(inTranscriptOrder(visible))
     val attachedPhotosByTextIndex = HashMap<Int, AttachedUserPhotos>()
     val absorbedImageIndices = HashSet<Int>()
+    var legacySupervisionByIndex: HashMap<Int, Injected>? = null
     for (index in sorted.indices) {
         val item = sorted[index]
         if (item.role == "user" && item.kind == "text") {
-            if (item.injected?.isSupervisionNotice() == true) continue
+            if (item.isSpatialSupervisionNotice()) continue
+            val legacy = legacySupervisionNoticeOf(item)
+            if (legacy != null) {
+                (legacySupervisionByIndex ?: HashMap<Int, Injected>().also { legacySupervisionByIndex = it })[index] = legacy
+                continue
+            }
             val attached = collectAttachedUserPhotos(sorted, index, item.text.orEmpty())
             if (attached.count > 0 || attached.absorbedIndices.isNotEmpty()) {
                 attachedPhotosByTextIndex[index] = attached
@@ -2596,10 +2613,15 @@ fun projectTranscriptRows(
         when (item.kind) {
             "text", "notice", "recap" -> {
                 val isUser = item.role == "user"
-                val notice = item.injected
-                if (isUser && item.kind == "text" && notice?.isSupervisionNotice() == true) {
+                val legacyNotice = legacySupervisionByIndex?.get(index)
+                if (item.isSpatialSupervisionNotice() || legacyNotice != null) {
                     flushTools()
-                    rows += TranscriptRow.SupervisionRow(item.id, ProtocolCompatibility.stripSupervisionTags(notice.line).trim())
+                    val displayLine = if (legacyNotice != null) {
+                        ProtocolCompatibility.stripSupervisionTags(legacyNotice.line).trim()
+                    } else {
+                        item.spatialSupervisionDisplayLine()
+                    }
+                    rows += TranscriptRow.SupervisionRow(item.id, displayLine)
                     continue
                 }
                 val raw = item.text.orEmpty()
@@ -2611,7 +2633,7 @@ fun projectTranscriptRows(
                 flushTools()
                 val starEligible = item.kind == "text" &&
                     item.role in setOf("user", "assistant") &&
-                    item.injected == null &&
+                    item.effectiveSpatialInjected() == null &&
                     item.wake != true &&
                     item.narration != true &&
                     !item.id.startsWith("realtime-")

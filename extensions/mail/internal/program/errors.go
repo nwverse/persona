@@ -3,7 +3,18 @@ package program
 import (
 	"net/http"
 
+	portable "github.com/nwverse/persona-extensions/extensions/mail/internal/mail"
 	"github.com/nwverse/persona-extensions/extensions/mail/internal/program/internal/i18n"
+)
+
+var (
+	ErrMessageTooLarge    = portable.ErrMessageTooLarge
+	ErrUIDValidityChanged = portable.ErrUIDValidityChanged
+)
+
+type (
+	MessageTooLargeError = portable.MessageTooLargeError
+	UIDValidityError     = portable.UIDValidityError
 )
 
 // UnknownAccountError names an account that is no longer connected to this manager. It keeps the expected

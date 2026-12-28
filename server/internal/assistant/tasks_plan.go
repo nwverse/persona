@@ -291,6 +291,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		if err := s.normalizePlacementConstraints(ctx, t); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
+		if err := t.normalizeToolEnv(); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
 		if err := t.normalizeMachinePolicy(); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
@@ -609,6 +612,10 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		reused[t.ReuseTodo] = true
 		if t.Continues == "" {
 			if _, err := s.reusableTodo(ctx, sessionID, t.ReuseTodo, false); err != nil {
+				return "", fmt.Errorf("task %d: %v", i+1, err)
+			}
+		} else if todo, ok := s.todoNow(t.ReuseTodo); ok {
+			if err := s.heldByStart(ctx, todo, false); err != nil {
 				return "", fmt.Errorf("task %d: %v", i+1, err)
 			}
 		}
