@@ -827,51 +827,71 @@ func (c *Client) PrimaryCalendarIDAsUser(ctx context.Context, userToken string) 
 
 // UpcomingMeetingsAsUser lists Feishu VC meetings overlapping [from, to].
 func (c *Client) UpcomingMeetingsAsUser(ctx context.Context, userToken, calendarID string, from, to time.Time) ([]CalendarMeeting, error) {
-	path := fmt.Sprintf("/open-apis/calendar/v4/calendars/%s/events/instance_view?start_time=%d&end_time=%d",
+	basePath := fmt.Sprintf("/open-apis/calendar/v4/calendars/%s/events/instance_view?start_time=%d&end_time=%d",
 		url.PathEscape(calendarID), from.Unix(), to.Unix())
-	var out struct {
-		Items []struct {
-			EventID   string `json:"event_id"`
-			Summary   string `json:"summary"`
-			Status    string `json:"status"`
-			StartTime struct {
-				Timestamp string `json:"timestamp"`
-			} `json:"start_time"`
-			EndTime struct {
-				Timestamp string `json:"timestamp"`
-			} `json:"end_time"`
-			VChat struct {
-				VCType     string `json:"vc_type"`
-				MeetingURL string `json:"meeting_url"`
-			} `json:"vchat"`
-		} `json:"items"`
-	}
-	if err := c.callAsUser(ctx, userToken, "calendar_meetings", http.MethodGet, path, nil, &out); err != nil {
-		return nil, err
-	}
+	const maxCalendarPages = 20
+	seenTokens := map[string]struct{}{}
 	var meetings []CalendarMeeting
-	for _, item := range out.Items {
-		if strings.EqualFold(item.Status, "cancelled") {
-			continue
+	pageToken := ""
+	for range maxCalendarPages {
+		path := basePath
+		if pageToken != "" {
+			path += "&page_token=" + url.QueryEscape(pageToken)
 		}
-		startSec, _ := strconv.ParseInt(strings.TrimSpace(item.StartTime.Timestamp), 10, 64)
-		endSec, _ := strconv.ParseInt(strings.TrimSpace(item.EndTime.Timestamp), 10, 64)
-		if startSec <= 0 || endSec <= 0 {
-			continue
+		var out struct {
+			Items []struct {
+				EventID   string `json:"event_id"`
+				Summary   string `json:"summary"`
+				Status    string `json:"status"`
+				StartTime struct {
+					Timestamp string `json:"timestamp"`
+				} `json:"start_time"`
+				EndTime struct {
+					Timestamp string `json:"timestamp"`
+				} `json:"end_time"`
+				VChat struct {
+					VCType     string `json:"vc_type"`
+					MeetingURL string `json:"meeting_url"`
+				} `json:"vchat"`
+			} `json:"items"`
+			HasMore   bool   `json:"has_more"`
+			PageToken string `json:"page_token"`
 		}
-		meetingNo := ExtractMeetingNo(item.VChat.MeetingURL)
-		if meetingNo == "" {
-			continue
+		if err := c.callAsUser(ctx, userToken, "calendar_meetings", http.MethodGet, path, nil, &out); err != nil {
+			return nil, err
 		}
-		meetings = append(meetings, CalendarMeeting{
-			EventID:   item.EventID,
-			Summary:   strings.TrimSpace(item.Summary),
-			MeetingNo: meetingNo,
-			URL:       item.VChat.MeetingURL,
-			StartAt:   time.Unix(startSec, 0).UTC(),
-			EndAt:     time.Unix(endSec, 0).UTC(),
-			Status:    item.Status,
-		})
+		for _, item := range out.Items {
+			if strings.EqualFold(item.Status, "cancelled") {
+				continue
+			}
+			startSec, _ := strconv.ParseInt(strings.TrimSpace(item.StartTime.Timestamp), 10, 64)
+			endSec, _ := strconv.ParseInt(strings.TrimSpace(item.EndTime.Timestamp), 10, 64)
+			if startSec <= 0 || endSec <= 0 {
+				continue
+			}
+			meetingNo := ExtractMeetingNo(item.VChat.MeetingURL)
+			if meetingNo == "" {
+				continue
+			}
+			meetings = append(meetings, CalendarMeeting{
+				EventID:   item.EventID,
+				Summary:   strings.TrimSpace(item.Summary),
+				MeetingNo: meetingNo,
+				URL:       item.VChat.MeetingURL,
+				StartAt:   time.Unix(startSec, 0).UTC(),
+				EndAt:     time.Unix(endSec, 0).UTC(),
+				Status:    item.Status,
+			})
+		}
+		next := strings.TrimSpace(out.PageToken)
+		if !out.HasMore || next == "" {
+			break
+		}
+		if _, dup := seenTokens[next]; dup {
+			break
+		}
+		seenTokens[next] = struct{}{}
+		pageToken = next
 	}
 	return meetings, nil
 }
