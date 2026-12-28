@@ -71,6 +71,7 @@ func TestLarkSyncCallbackConsumesStateAtomically(t *testing.T) {
 
 		const workers = 4
 		errs := make([]error, workers)
+		attempted := make(chan struct{}, workers-1)
 		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() {
@@ -84,10 +85,14 @@ func TestLarkSyncCallbackConsumesStateAtomically(t *testing.T) {
 			go func(idx int) {
 				defer wg.Done()
 				errs[idx] = w.svc.callback(ctx, state, "c1")
+				attempted <- struct{}{}
 			}(i)
 		}
-		// Give concurrent callers a moment to hit callback while Exchange is still blocked.
-		time.Sleep(20 * time.Millisecond)
+		// Let every concurrent caller reach the callback (so it races the in-flight Exchange) before releasing the
+		// first one: a channel orders this deterministically instead of a fixed sleep.
+		for i := 1; i < workers; i++ {
+			<-attempted
+		}
 		close(release)
 		wg.Wait()
 
