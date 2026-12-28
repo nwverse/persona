@@ -815,12 +815,14 @@ func TestLeaderPendingClassificationRecall(t *testing.T) {
 			ctx := t.Context()
 			st := &infoCategoryMemStore{trackRegistryStore: &trackRegistryStore{memStore: &memStore{}}}
 			s := newKBServiceOn(t, claudeMDHub(Device{ID: "server", Name: "Server", Kind: "local"}), st)
-			setSettings(t, s, func(v *Settings) { v.Leaders = []string{sid} })
 			spaceSupervised(s, "qa-space", sid)
 			if tc.space != "" {
 				privateSpace(s, tc.space)
 			}
 			s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: sid, Space: tc.space}})
+			if !s.supervisionRoleOf(ctx, sid).IsLeader() {
+				t.Fatal("expected an active leader before testing recall")
+			}
 			if len(tc.cats) > 0 {
 				if err := st.AddInfoCategories(ctx, db.InfoCategoryConversation, sid, tc.cats, infoTaggedByModel, ""); err != nil {
 					t.Fatal(err)
