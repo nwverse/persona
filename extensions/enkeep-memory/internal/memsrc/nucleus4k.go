@@ -479,7 +479,6 @@ func nucleus4KResident(cands []Candidate, total int, asOfDay string, wantTrace b
 		if chosenIDs[c.ID] {
 			tr.Disposition = entry.ExitDispStanding
 			tr.Slot = Nucleus4KSlot
-			tr.ProvenanceStatus = c.ProvenanceStatus
 		} else if disp, ok := excludedDisp[c.ID]; ok {
 			tr.Disposition = disp
 			tr.ExcludeReason = excludedReason[c.ID]

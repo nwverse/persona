@@ -865,8 +865,7 @@ type Candidate struct {
 	GuardrailExempt         bool     // pure anti-misread guardrail exempt from sensitive eviction
 	HardReason              string   // user_confirmed | seed_hard | violation_promoted
 	ConfirmedBy             string   // user | seed | evidence_auto (projected from ResidentLedgerItem)
-	DirectEvidenceConfirmed bool     // hard rule backed by >=2 distinct days of strict direct user quotes (or retained incumbent)
-	ProvenanceStatus        string   // "" | entry.ProvenanceStatusPending (diagnostic only; never emitted in Text or 4KB budget)
+	DirectEvidenceConfirmed bool     // hard rule backed by >=2 distinct days of strict direct user quotes
 	Origin                  string   // ledger rule origin (projected from ResidentLedgerItem)
 	TraceKind               string   // ExitTraceItem.Kind hint: entry | ledger_rule | guardrail | portrait_claim
 
@@ -2193,12 +2192,11 @@ func residentWithinWithTrace(cands []Candidate, total, most int, wantTrace bool,
 		preview := tracePreview(c.Text)
 		if taken[c.ID] {
 			traces = append(traces, entry.ExitTraceItem{
-				ID:               c.ID,
-				Kind:             kind,
-				Text:             preview,
-				Disposition:      entry.ExitDispStanding,
-				Slot:             chosenSlot[c.ID],
-				ProvenanceStatus: c.ProvenanceStatus,
+				ID:          c.ID,
+				Kind:        kind,
+				Text:        preview,
+				Disposition: entry.ExitDispStanding,
+				Slot:        chosenSlot[c.ID],
 			})
 			continue
 		}
@@ -4410,7 +4408,6 @@ func core15Resident(cands []Candidate, asOfDay string, wantTrace bool, opts Resi
 		case chosenIDs[c.ID]:
 			tr.Disposition = entry.ExitDispStanding
 			tr.Slot = Core15Slot
-			tr.ProvenanceStatus = c.ProvenanceStatus
 		case blockedAdmitDisp[c.ID] != "":
 			tr.Disposition = blockedAdmitDisp[c.ID]
 			tr.ExcludeReason = blockedAdmitReason[c.ID]

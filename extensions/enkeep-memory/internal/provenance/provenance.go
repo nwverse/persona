@@ -300,17 +300,12 @@ func SessionClassMeta(in SessionClassInput) (cls entry.SessionClass, needsAgentL
 			return in.SeenClass, false
 		}
 		orig := strings.ToLower(strings.TrimSpace(TagValue(in.Tags, "hub_origin:")))
-		switch orig {
-		case "":
-			return "", false
-		case "user", "channel":
-			if in.S1Lines == S1LinesNotAllCron {
-				return entry.SessionDirectHuman, false
-			}
-			return "", false
-		default:
-			return entry.SessionDispatchedTask, false
+		if orig == "user" && in.S1Lines == S1LinesNotAllCron {
+			// Conversation origin supports only this unit's own evidence. It is not written
+			// back as a session-level mark that could reclassify older evidence.
+			return entry.SessionDirectHuman, false
 		}
+		return "", false
 	}
 	if src == entry.SrcTools || in.Kind == "segments" {
 		return entry.SessionCodingAgent, false

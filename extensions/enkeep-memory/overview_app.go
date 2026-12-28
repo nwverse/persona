@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
@@ -360,58 +359,6 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 	// the first real read; DrainPublish stays non-blocking while the worker runs.
 	if a.triggerRecallIndexBuild(st, true) == nil {
 		a.warmMemoryPoolForSnapshot(st)
-	}
-	if !startupInitial {
-		a.syncStandingRetention(st)
-	}
-}
-
-// syncStandingRetention records the actual effective standing membership and any
-// provenance_pending diagnostic state back onto ledger-state.json (no-op when unchanged
-// or read-only). This turns pre-upgrade LegacyStandingBootstrap off after the first
-// post-upgrade publish so future rules without StandingSince are evaluated strictly as
-// new entrants.
-func (a *app) syncStandingRetention(st *store.State) {
-	if a == nil || a.readOnly || st == nil || a.isClosed() {
-		return
-	}
-	h := a.ledgerHolder()
-	if h == nil {
-		return
-	}
-	cur := h.Snapshot()
-	if cur == nil || len(cur.Rules) == 0 {
-		return
-	}
-	_, traces := a.exitTraces(st)
-	standingIDs := make(map[string]bool)
-	pendingIDs := make(map[string]bool)
-	for _, ti := range traces {
-		if ti.ID == "" || ti.Disposition != entry.ExitDispStanding {
-			continue
-		}
-		standingIDs[ti.ID] = true
-		if ti.ProvenanceStatus == entry.ProvenanceStatusPending {
-			pendingIDs[ti.ID] = true
-		}
-	}
-	day := a.serviceAsOfDay()
-	if day == "" {
-		day = latestActiveDay(st)
-	}
-	updated := false
-	if err := h.Update(func(ls *ledger.State) (bool, error) {
-		if ls == nil || len(ls.Rules) == 0 {
-			return false, nil
-		}
-		updated = ls.RecordStandingOutcome(standingIDs, pendingIDs, day)
-		return updated, nil
-	}); err != nil {
-		log.Printf("enkeep-memory: standing retention sync: %v", err)
-		return
-	}
-	if updated {
-		a.invalidateLocalMemoryCaches()
 	}
 }
 

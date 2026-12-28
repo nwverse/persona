@@ -494,11 +494,6 @@ type ResidentLedgerItem struct {
 
 	StandingDisqualifiedReason string `json:"standing_disqualified_reason,omitempty"` // ExitReason* when StandingDisqualified; declared for a follow-up projection change
 
-	// Incumbent standing retention & provenance state (all omitempty; never emitted in model-facing text).
-	StandingSince           string `json:"standing_since,omitempty"`            // YYYY-MM-DD when this rule entered standing (written from actual standing outcome)
-	ProvenanceStatus        string `json:"provenance_status,omitempty"`         // "" | ProvenanceStatusPending ("provenance_pending")
-	LegacyStandingBootstrap bool   `json:"legacy_standing_bootstrap,omitempty"` // true only on first upgrade before standing_tracked_at is persisted
-
 	// Recall projection metadata (all omitempty). These fields enrich the on-demand
 	// recall channel without changing the wire contract or legacy JSON when unset.
 	RecallQualified bool     `json:"recall_qualified,omitempty"` // passes the Tier 1 evidence gate for active non-standing recall
@@ -669,20 +664,14 @@ const (
 	ExitReasonNoGroupUserRejected   = "no_group_user_rejected"
 )
 
-// ProvenanceStatusPending marks an incumbent standing rule that remains in standing only
-// by combining verified-owner and still-unverified days while provenance verification continues.
-// It is diagnostic/state metadata only: never emitted in model-facing text or counted in 4096 B budget.
-const ProvenanceStatusPending = "provenance_pending"
-
 // ExitTraceItem records the deterministic exit-routing decision for an important entry, ledger rule,
 // portrait claim, or person portrait during resident compilation.
 type ExitTraceItem struct {
-	ID               string `json:"id"`
-	Kind             string `json:"kind"`                        // entry | ledger_rule | guardrail | portrait_claim | person_portrait
-	Text             string `json:"text,omitempty"`              // compact display preview for status/UI reporting
-	Disposition      string `json:"disposition"`                 // ExitDisp*
-	Slot             string `json:"slot,omitempty"`              // band0_hot | band1_guardrail | band1_profile | band2_hard | band2_contract | band3_principle
-	CoveredBy        string `json:"covered_by,omitempty"`        // covering standing item ID when Disposition == covered_by_standing
-	ExcludeReason    string `json:"exclude_reason,omitempty"`    // ExitReason* when not standing
-	ProvenanceStatus string `json:"provenance_status,omitempty"` // "" | ProvenanceStatusPending when retained pending provenance verification
+	ID            string `json:"id"`
+	Kind          string `json:"kind"`                     // entry | ledger_rule | guardrail | portrait_claim | person_portrait
+	Text          string `json:"text,omitempty"`           // compact display preview for status/UI reporting
+	Disposition   string `json:"disposition"`              // ExitDisp*
+	Slot          string `json:"slot,omitempty"`           // band0_hot | band1_guardrail | band1_profile | band2_hard | band2_contract | band3_principle
+	CoveredBy     string `json:"covered_by,omitempty"`     // covering standing item ID when Disposition == covered_by_standing
+	ExcludeReason string `json:"exclude_reason,omitempty"` // ExitReason* when not standing
 }

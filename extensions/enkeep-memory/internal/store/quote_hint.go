@@ -119,28 +119,6 @@ func (s *State) QuoteHint(ref string) entry.SessionQuoteHint {
 	return out
 }
 
-// RecordNonUserAssistantSession records a non-user/non-channel Hub assistant
-// origin in SeenSessions without overwriting stronger existing marks.
-func (s *State) RecordNonUserAssistantSession(ref, origin string) {
-	orig := strings.ToLower(strings.TrimSpace(origin))
-	key := SeenSessionKeyFromRef(ref)
-	if s == nil || orig == "" || orig == "user" || orig == "channel" || !strings.HasPrefix(key, "persona-") {
-		return
-	}
-	if ex := s.QuoteHint(ref); ex.ByPersona || entry.SessionClassStrength(ex.SessionClass) >= entry.SessionClassStrength(entry.SessionDispatchedTask) {
-		return
-	}
-	if s.SeenSessions == nil {
-		s.SeenSessions = map[string]*SeenSession{}
-	}
-	ss := s.SeenSessions[key]
-	if ss == nil {
-		ss = &SeenSession{}
-		s.SeenSessions[key] = ss
-	}
-	ss.SessionClass, ss.SessionClassReason = entry.SessionDispatchedTask, "hub_conv_origin:"+orig
-}
-
 func sessionQuoteHintOf(ss *SeenSession) entry.SessionQuoteHint {
 	if ss == nil {
 		return entry.SessionQuoteHint{}

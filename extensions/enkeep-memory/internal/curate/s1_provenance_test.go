@@ -9,7 +9,6 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/convsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	srcs "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/sources"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -63,7 +62,8 @@ func TestS1IngestionProvenanceGuards(t *testing.T) {
 		t.Fatalf("其他会话 line authority = %q, want %q", evs[1].Authority, entry.AuthAutomatedDispatch)
 	}
 
-	// 3. S1 unit with hub_origin:spawned records dispatched_task in SeenSessions and stamps automated_dispatch.
+	// 3. A human_direct turn in a spawned conversation is still this message's owner evidence;
+	//    the conversation origin must not stamp the whole session as dispatched.
 	uSpawn := &Unit{
 		Ref:   "chats/persona-spawn-1",
 		Day:   "2026-12-20",
@@ -73,16 +73,76 @@ func TestS1IngestionProvenanceGuards(t *testing.T) {
 	evsSpawn := c.entryEvidenceWith(uSpawn, nil, nil, true, []obsEvidence{
 		{Evidence: store.Evidence{N: 1, Speaker: norm.Me, Role: voice.RoleUser, Quote: "Check build output"}, who: entry.WhoSelf},
 	}, nil)
-	if st.SeenSessions["persona-spawn-1"] == nil || st.SeenSessions["persona-spawn-1"].SessionClass != entry.SessionDispatchedTask {
-		t.Fatalf("spawned S1 session not recorded in SeenSessions: %+v", st.SeenSessions["persona-spawn-1"])
+	if st.SeenSessions["persona-spawn-1"] != nil {
+		t.Fatalf("message-level read must not write a persona session mark: %+v", st.SeenSessions["persona-spawn-1"])
 	}
-	if len(evsSpawn) != 1 || evsSpawn[0].SessionClass != entry.SessionDispatchedTask || evsSpawn[0].Authority != entry.AuthAutomatedDispatch {
-		t.Fatalf("spawned S1 evidence = %+v, want dispatched_task + automated_dispatch", evsSpawn)
+	if len(evsSpawn) != 1 || evsSpawn[0].SessionClass != "" || evsSpawn[0].Authority != entry.AuthDirectSelfCorrection || evsSpawn[0].Role != voice.RoleUser {
+		t.Fatalf("human_direct turn in spawned conversation = %+v, want owner evidence with no session-wide class", evsSpawn)
+	}
+}
+
+func TestNonUserOriginRereadDoesNotChangeOldEvidence(t *testing.T) {
+	for _, origin := range []string{"spawned", "aside", "extension"} {
+		t.Run(origin, func(t *testing.T) {
+			st := &store.State{SeenSessions: map[string]*store.SeenSession{}}
+			c := &Curator{St: &store.Store{S: st}}
+			ref := "chats/persona-existing-" + origin
+			oldEv := entry.Evidence{
+				Source: entry.SrcAssistant, Ref: ref, Day: "2026-12-19",
+				Who: entry.WhoSelf, Role: voice.RoleUser,
+				Authority: entry.AuthDirectSelfCorrection, SessionClass: entry.SessionDirectHuman,
+			}
+			if got := entry.ClassifyOwnerQuote(oldEv, st.QuoteHint(ref), entry.ProfileStrict); got != entry.OwnerQuoteDirect {
+				t.Fatalf("before reread: old evidence class = %v, want direct", got)
+			}
+			u := &Unit{
+				Ref: ref, Day: "2026-12-20",
+				Meta:  kbsrc.Meta{Kind: "assistant", Source: "persona", Tags: []string{"hub_origin:" + origin}},
+				Lines: []norm.Line{{N: 1, Speaker: srcs.SpeakerOther, Body: "Synthetic reread line"}},
+			}
+			c.entryEvidenceWith(u, nil, nil, true, []obsEvidence{
+				{Evidence: store.Evidence{N: 1, Speaker: srcs.SpeakerOther, Role: voice.RoleUser, Quote: "Synthetic reread line"}, who: entry.WhoSelf},
+			}, nil)
+			if st.SeenSessions["persona-existing-"+origin] != nil {
+				t.Fatalf("reread wrote a session-level mark for %s: %+v", origin, st.SeenSessions["persona-existing-"+origin])
+			}
+			if got := entry.ClassifyOwnerQuote(oldEv, st.QuoteHint(ref), entry.ProfileStrict); got != entry.OwnerQuoteDirect {
+				t.Fatalf("after %s reread: old evidence class = %v, want direct (retroactive change)", origin, got)
+			}
+		})
+	}
+}
+
+func TestOriginlessSpawnedTurnIsNotOwnerAndKeepsOldEvidence(t *testing.T) {
+	st := &store.State{SeenSessions: map[string]*store.SeenSession{}}
+	c := &Curator{St: &store.Store{S: st}}
+	ref := "chats/persona-originless-spawned"
+	oldEv := entry.Evidence{
+		Source: entry.SrcAssistant, Ref: ref, Day: "2026-12-19",
+		Who: entry.WhoSelf, Role: voice.RoleUser,
+		Authority: entry.AuthDirectSelfCorrection, SessionClass: entry.SessionDirectHuman,
+	}
+	u := &Unit{
+		Ref: ref, Day: "2026-12-20",
+		Meta:  kbsrc.Meta{Kind: "assistant", Source: "persona", Tags: []string{"hub_origin:spawned"}},
+		Lines: []norm.Line{{N: 1, Speaker: srcs.SpeakerOther, Body: "Synthetic originless turn"}},
+	}
+	evs := c.entryEvidenceWith(u, nil, nil, true, []obsEvidence{
+		{Evidence: store.Evidence{N: 1, Speaker: srcs.SpeakerOther, Role: voice.RoleUser, Quote: "Synthetic originless turn"}, who: entry.WhoSelf},
+	}, nil)
+	if len(evs) != 1 || evs[0].Role != voice.RoleOther || evs[0].Authority != entry.AuthAutomatedDispatch {
+		t.Fatalf("originless spawned turn = %+v, want definite non-owner line", evs)
+	}
+	if st.SeenSessions["persona-originless-spawned"] != nil {
+		t.Fatalf("originless turn wrote a session-level mark: %+v", st.SeenSessions["persona-originless-spawned"])
+	}
+	if got := entry.ClassifyOwnerQuote(oldEv, st.QuoteHint(ref), entry.ProfileStrict); got != entry.OwnerQuoteDirect {
+		t.Fatalf("old evidence changed after originless turn: class=%v", got)
 	}
 }
 
 // M-1 (fast lane): buildFastStagingStore shares quoteHints from a LazyLedgers base store
-// with empty SeenSessions; recording one non-user persona-* session via entryEvidenceWith
+// with empty SeenSessions; recording one new persona-* session in the staging pass
 // must NOT hide historical managed sessions for subsequent units in the same fast pass.
 func TestFastStagingStorePreservesSharedQuoteHintsAfterNonUserWrite(t *testing.T) {
 	dir := t.TempDir()
@@ -115,18 +175,15 @@ func TestFastStagingStorePreservesSharedQuoteHintsAfterNonUserWrite(t *testing.T
 	defer serveStore.Close()
 
 	staging := buildFastStagingStore(serveStore.S, time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC))
-	c := &Curator{St: staging}
 
-	// Unit 1: non-user assistant session triggers RecordNonUserAssistantSession on staging.S.
-	uSpawn := &Unit{
-		Ref:   "chats/persona-fast-spawn-1",
-		Day:   "2026-12-20",
-		Meta:  kbsrc.Meta{Kind: "assistant", Source: "persona", Tags: []string{"hub_origin:spawned"}},
-		Lines: []norm.Line{{N: 1, Speaker: norm.Me, Body: "Check CI status"}},
+	// A new persona-* session record appears during the staging pass.
+	if staging.S.SeenSessions == nil {
+		staging.S.SeenSessions = map[string]*store.SeenSession{}
 	}
-	_ = c.entryEvidenceWith(uSpawn, nil, nil, true, []obsEvidence{
-		{Evidence: store.Evidence{N: 1, Speaker: norm.Me, Role: voice.RoleUser, Quote: "Check CI status"}, who: entry.WhoSelf},
-	}, nil)
+	staging.S.SeenSessions["persona-fast-spawn-1"] = &store.SeenSession{
+		SessionClass:       entry.SessionDispatchedTask,
+		SessionClassReason: "synthetic_origin",
+	}
 
 	// Unit 2: historical managed session in shared quoteHints MUST still resolve as managed.
 	if h := staging.S.QuoteHint("agents/host-a/" + histUID); !h.ByPersona || h.SessionClass != entry.SessionDispatchedTask {
@@ -183,12 +240,10 @@ func (r feishuTopicStubReader) Messages(_ context.Context, id string, since, unt
 	return out, nil
 }
 
-// End-to-end regression: another human speaking in a Feishu topic (origin=channel_human,
-// sender_kind=human) across multiple days must NEVER count toward the 2-day direct-owner
-// standing threshold, even when combined with 1 genuine owner day. Reverting isDirectOwnerTurn
-// to accept channel_human makes this test fail because the rule enters standing with 3 days.
-func TestFeishuTopicOtherSpeakerChannelHumanNotCountedInOwnerDays(t *testing.T) {
-	memsrc.ClearPagePoolCache()
+// End-to-end regression: a channel_human turn is not verified as the owner, but it is also not
+// proof of another speaker or automation. It must stay unresolved instead of being persisted as
+// role=other plus automated_dispatch. A following human_direct turn keeps positive owner provenance.
+func TestChannelHumanTurnsStayUnresolvedOwnerProvenance(t *testing.T) {
 	day1 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 	day2 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
 	day3 := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
@@ -240,50 +295,18 @@ func TestFeishuTopicOtherSpeakerChannelHumanNotCountedInOwnerDays(t *testing.T) 
 	if len(collected) != 3 {
 		t.Fatalf("collected %d evidence rows, want 3", len(collected))
 	}
-	// Days 1 & 2 (channel_human) must NOT be user/direct_human/direct_self_correction.
+	// Days 1 & 2 (channel_human) are unresolved: no owner marker and no definitive non-owner marker.
 	for i := 0; i < 2; i++ {
-		if collected[i].Role == voice.RoleUser || collected[i].SessionClass == entry.SessionDirectHuman || collected[i].Authority == entry.AuthDirectSelfCorrection {
-			t.Errorf("Feishu channel_human day %d misattributed as direct owner: %+v", i+1, collected[i])
+		ev := collected[i]
+		if ev.Who != "" || ev.Role != "" || ev.Authority != "" || ev.SessionClass != "" {
+			t.Errorf("channel_human day %d = %+v, want unresolved provenance (empty who/role/authority/session_class)", i+1, ev)
+		}
+		if entry.ClassifyOwnerQuote(ev, st.QuoteHint(ev.Ref), entry.ProfileStrict) == entry.OwnerQuoteDirect {
+			t.Errorf("channel_human day %d counted as direct owner: %+v", i+1, ev)
 		}
 	}
-	// Day 3 (human_direct) IS direct owner.
-	if collected[2].Role != voice.RoleUser || collected[2].SessionClass != entry.SessionDirectHuman || collected[2].Authority != entry.AuthDirectSelfCorrection {
+	// Day 3 (human_direct) has positive owner attribution.
+	if collected[2].Role != voice.RoleUser || collected[2].Authority != entry.AuthDirectSelfCorrection {
 		t.Errorf("human_direct day 3 lost direct-owner attribution: %+v", collected[2])
-	}
-
-	// Compile standing under nucleus4k: 1 direct-owner day + 2 channel_human days must NOT enter standing.
-	st.Entries["i-feishu-topic"] = &entry.Entry{
-		ID:       "i-feishu-topic",
-		Facet:    entry.Interaction,
-		Status:   entry.Stable,
-		Last:     "2026-12-22",
-		Text:     "Keep deployment logs concise.",
-		Evidence: collected,
-	}
-	items := []entry.ResidentLedgerItem{
-		{
-			ID:             "lr-feishu-channel-human",
-			Kind:           entry.LedgerKindRule,
-			Status:         entry.LedgerStatusHard,
-			Origin:         "extracted",
-			ConfirmedBy:    "evidence_auto",
-			HardReason:     "violation_promoted",
-			Scope:          "global",
-			CoveredIDs:     []string{"i-feishu-topic"},
-			Text:           "Keep deployment logs concise.",
-			EvidenceCount:  6,
-			ViolationCount: 5,
-			LastEvidenceAt: "2026-12-22",
-		},
-	}
-	chosen, _ := memsrc.CompileResidentWithOptions(st, []memsrc.Extra{{LedgerItems: items}}, memsrc.Nucleus4KContentBudgetBytes, memsrc.CompileOptions{
-		AsOfDay:         "2026-12-26",
-		StandingProfile: memsrc.StandingProfileNucleus4K,
-		UnifiedLine:     true,
-	})
-	for _, it := range chosen {
-		if it.ID == "lr-feishu-channel-human" {
-			t.Fatalf("Feishu topic channel_human speaker days leaked into standing: %+v", it)
-		}
 	}
 }

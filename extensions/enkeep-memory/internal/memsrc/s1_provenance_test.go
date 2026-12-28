@@ -61,8 +61,9 @@ func TestHasVerifiedDirectOwnerEvidenceDaysBoundariesAndProvenance(t *testing.T)
 			"e-user-nonowner-auth": mkS1DirectCorrectionEntry("e-user-nonowner-auth", "chats/persona-"+userUUID, "2026-12-18", entry.SessionDirectHuman, entry.AuthAutomatedDispatch, "user"),
 			"e-user-nonowner-role": mkS1DirectCorrectionEntry("e-user-nonowner-role", "chats/persona-"+userUUID, "2026-12-19", entry.SessionDirectHuman, entry.AuthDirectSelfCorrection, "other"),
 
-			// #5: empty SessionClass (empty origin / unknown session) or revoked unverified session
-			"e-empty-sc": mkS1DirectCorrectionEntry("e-empty-sc", "chats/persona-empty-origin", "2026-12-20", "", entry.AuthDirectSelfCorrection, "user"),
+			// #5: unresolved S1 evidence has no positive owner authority; a revoked legacy session
+			// is explicitly unverified. The admission criterion itself stays as it is online.
+			"e-empty-sc": mkS1DirectCorrectionEntry("e-empty-sc", "chats/persona-empty-origin", "2026-12-20", "", "", ""),
 			"e-revoked":  mkS1DirectCorrectionEntry("e-revoked", "chats/persona-"+revokedUUID, "2026-12-21", entry.SessionDirectHuman, entry.AuthDirectSelfCorrection, "user"),
 
 			// S2 (SrcAsk) without SessionClass must remain eligible as before.

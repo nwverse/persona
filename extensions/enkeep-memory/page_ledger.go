@@ -120,9 +120,6 @@ func (a *app) ledgerPageCtx(ctx context.Context, t tr, st *store.State) *wire.Vi
 			} else if ti.ExcludeReason != "" {
 				slotText += " · " + t.exitReasonLabel(ti.ExcludeReason)
 			}
-			if ti.ProvenanceStatus == entry.ProvenanceStatusPending || (ti.Disposition == entry.ExitDispStanding && r.ProvenanceStatus == entry.ProvenanceStatusPending) {
-				slotText += " · " + t.s("来源待核实", "provenance pending")
-			}
 			subParts = append(subParts, slotText)
 		}
 		if basis := t.promotionBasisText(r); basis != "" {
@@ -286,14 +283,7 @@ func (a *app) ledgerRulePage(t tr, st *store.State, id string) *wire.View {
 			if ti.CoveredBy != "" {
 				line += " · " + t.s("覆盖项：", "covered by ") + ti.CoveredBy
 			}
-			provPending := ti.ProvenanceStatus == entry.ProvenanceStatusPending || (ti.Disposition == entry.ExitDispStanding && r.ProvenanceStatus == entry.ProvenanceStatusPending)
-			if provPending {
-				line += " · " + t.s("来源待核实", "provenance pending")
-			}
 			info = append(info, secondary(line))
-			if provPending {
-				info = append(info, secondary(t.s("当前来源待核实：暂留在常驻中继续查证；若查实非本人且不足门槛将移出。", "Provenance pending verification: retained in standing while under review; will be removed if proven non-owner and below threshold.")))
-			}
 			break
 		}
 	}

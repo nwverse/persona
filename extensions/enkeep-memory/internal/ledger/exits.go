@@ -245,9 +245,6 @@ func toResidentItemWithBatch(s *State, st *store.State, r *LedgerRule, asOfDay s
 		UserEdited:                 r.UserEdited,
 		StandingDisqualified:       standingDisqualified,
 		StandingDisqualifiedReason: standingDisqualifiedReason,
-		StandingSince:              strings.TrimSpace(r.StandingSince),
-		ProvenanceStatus:           strings.TrimSpace(r.ProvenanceStatus),
-		LegacyStandingBootstrap:    strings.TrimSpace(s.StandingTrackedAt) == "" && r.Status == StatusHard && !IsConfirmedHardRule(r) && !s.IsRuleTombstoned(r) && (strings.TrimSpace(r.ConfirmedAt) != "" || strings.TrimSpace(s.UpdatedAt) != ""),
 		HotSlotEligible:            hotEligible,
 		RankScore:                  rankScoreWith(s, r, st, asOfDay, batch),
 		PermissionPolarity:         effectivePermissionPolarityWith(r, st, batch),
@@ -321,66 +318,4 @@ func latestStateDay(s *State) string {
 		}
 	}
 	return best
-}
-
-// RecordStandingOutcome persists actual effective standing membership onto ledger rules.
-// Rules present in standingIDs (and still Active, unmerged, and untombstoned) record their
-// StandingSince date (preserving any existing entry date) and ProvenanceStatus
-// (entry.ProvenanceStatusPending when retained via combined verified+unverified days, else "").
-// Rules outside standingIDs or revoked/demoted/retired/tombstoned clear both fields.
-// State.StandingTrackedAt is stamped once so subsequent runs treat rules without StandingSince
-// strictly as new entrants. Returns true only when s was modified.
-func (s *State) RecordStandingOutcome(standingIDs, pendingIDs map[string]bool, day string) bool {
-	if s == nil {
-		return false
-	}
-	day = dayPrefix(day)
-	if day == "" {
-		day = latestStateDay(s)
-	}
-	if day == "" {
-		day = "1970-01-01"
-	}
-	changed := false
-	if strings.TrimSpace(s.StandingTrackedAt) == "" {
-		s.StandingTrackedAt = day
-		changed = true
-	}
-	for _, r := range s.Rules {
-		if r == nil {
-			continue
-		}
-		inStanding := standingIDs[r.ID] && r.Active() && !s.IsRuleTombstoned(r)
-		if inStanding {
-			wantSince := strings.TrimSpace(r.StandingSince)
-			if wantSince == "" {
-				wantSince = day
-			}
-			wantProv := ""
-			if pendingIDs[r.ID] {
-				wantProv = entry.ProvenanceStatusPending
-			}
-			if r.StandingSince != wantSince {
-				r.StandingSince = wantSince
-				changed = true
-			}
-			if r.ProvenanceStatus != wantProv {
-				r.ProvenanceStatus = wantProv
-				changed = true
-			}
-		} else {
-			if r.StandingSince != "" {
-				r.StandingSince = ""
-				changed = true
-			}
-			if r.ProvenanceStatus != "" {
-				r.ProvenanceStatus = ""
-				changed = true
-			}
-		}
-	}
-	if changed {
-		s.UpdatedAt = day
-	}
-	return changed
 }

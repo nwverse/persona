@@ -46,37 +46,6 @@ func TestSeenSessionKeyAndQuoteHintAssistantUUIDParity(t *testing.T) {
 	}
 }
 
-func TestRecordNonUserAssistantSessionNeverWritesUserAndKeepsStronger(t *testing.T) {
-	st := &State{
-		SeenSessions: map[string]*SeenSession{
-			"host-a/sched-uuid": {
-				SessionClass:       entry.SessionScheduled,
-				SessionClassReason: "scheduled_title",
-			},
-		},
-	}
-	st.RecordNonUserAssistantSession("chats/persona-u1", "user")
-	st.RecordNonUserAssistantSession("chats/persona-u2", "channel")
-	st.RecordNonUserAssistantSession("chats/persona-u3", "")
-	if st.SeenSessions["persona-u1"] != nil || st.SeenSessions["persona-u2"] != nil || st.SeenSessions["persona-u3"] != nil {
-		t.Fatalf("user/channel/empty origins must never be written to SeenSessions: %+v", st.SeenSessions)
-	}
-
-	st.RecordNonUserAssistantSession("chats/persona-sp1", "spawned")
-	if ss := st.SeenSessions["persona-sp1"]; ss == nil || ss.SessionClass != entry.SessionDispatchedTask || ss.SessionClassReason != "hub_conv_origin:spawned" {
-		t.Fatalf("spawned session = %+v, want dispatched_task hub_conv_origin:spawned", ss)
-	}
-
-	// Stronger existing scheduled mark on same UUID must not be downgraded or duplicated.
-	st.RecordNonUserAssistantSession("chats/persona-sched-uuid", "extension")
-	if st.SeenSessions["persona-sched-uuid"] != nil {
-		t.Fatalf("must not overwrite/duplicate stronger same-UUID scheduled mark: %+v", st.SeenSessions["persona-sched-uuid"])
-	}
-	if h := st.QuoteHint("chats/persona-sched-uuid"); h.SessionClass != entry.SessionScheduled {
-		t.Fatalf("stronger same-UUID mark lost: %+v", h)
-	}
-}
-
 // M-1 (serve / LazyLedgers): writing a new non-user persona-* session while SeenSessions
 // is unloaded must NEVER shadow the historical quoteHints map.
 func TestQuoteHintLazyLedgersPreservesHistoricalHintsAfterWrite(t *testing.T) {
@@ -121,8 +90,14 @@ func TestQuoteHintLazyLedgersPreservesHistoricalHintsAfterWrite(t *testing.T) {
 		t.Fatalf("pre-write QuoteHint(agents/managed) = %+v, want ByPersona+dispatched_task", h)
 	}
 
-	// Write a brand-new non-user persona-* session into SeenSessions (len 0 -> 1).
-	serveStore.S.RecordNonUserAssistantSession("chats/persona-other-spawn-1", "spawn")
+	// Write a brand-new persona-* session into SeenSessions (len 0 -> 1).
+	if serveStore.S.SeenSessions == nil {
+		serveStore.S.SeenSessions = map[string]*SeenSession{}
+	}
+	serveStore.S.SeenSessions["persona-other-spawn-1"] = &SeenSession{
+		SessionClass:       entry.SessionDispatchedTask,
+		SessionClassReason: "synthetic_origin",
+	}
 
 	// Historical managed sessions in quoteHints MUST still be visible under both prefixes.
 	if h := serveStore.S.QuoteHint("agents/host-a/" + managedUID); !h.ByPersona || h.SessionClass != entry.SessionDispatchedTask {

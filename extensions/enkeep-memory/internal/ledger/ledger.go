@@ -261,13 +261,6 @@ type LedgerRule struct {
 	// v0.7 (omitempty; ignored by 0.6 readers): up to MaxBoundClasses depth-1 classes the rule rests on in place of an
 	// abstract umbrella entry, each checked against the rule's wording on its own (BindClasses).
 	BoundClasses []string `json:"bound_classes,omitempty"`
-
-	// Standing retention & provenance metadata (all omitempty; ignored by older readers so downgrade+re-upgrade is lossless).
-	// StandingSince records the YYYY-MM-DD when this rule entered the actual effective standing set.
-	// ProvenanceStatus records "" or entry.ProvenanceStatusPending when an incumbent standing rule is retained
-	// via verified+unverified days while provenance verification continues; never emitted in model-facing text.
-	StandingSince    string `json:"standing_since,omitempty"`
-	ProvenanceStatus string `json:"provenance_status,omitempty"`
 }
 
 // EffectiveText returns CompactText when present, otherwise Text.
@@ -318,10 +311,6 @@ type State struct {
 	UpdatedAt              string                   `json:"updated_at,omitempty"`
 	RejectedLineages       []entry.LineageTombstone `json:"rejected_lineages,omitempty"`
 	ProvenanceCacheVersion int                      `json:"provenance_cache_version,omitempty"`
-	// StandingTrackedAt records the first date (YYYY-MM-DD) when actual standing membership was persisted onto rules
-	// via SyncStandingMembership. Empty means a pre-upgrade ledger-state.json that has not yet completed its first
-	// standing-membership sync, allowing the upgrade bootstrap to protect existing pre-upgrade hard rules from dropping out.
-	StandingTrackedAt string `json:"standing_tracked_at,omitempty"`
 }
 
 // NewState initializes an empty ledger State.

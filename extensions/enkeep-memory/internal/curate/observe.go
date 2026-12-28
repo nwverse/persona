@@ -511,11 +511,6 @@ func (c *Curator) entryEvidenceWith(u *Unit, k *known, w *verify.Window, isCorre
 	src := unitCode(u)
 	origin := unitOrigin(u.Ref)
 	st := c.state()
-	if st != nil && strings.HasPrefix(u.Ref, "chats/persona-") {
-		if orig := provenance.TagValue(u.Meta.Tags, "hub_origin:"); orig != "" {
-			st.RecordNonUserAssistantSession(u.Ref, orig)
-		}
-	}
 	sessionCls := UnitSessionClass(u, st)
 	hint := st.QuoteHint(u.Ref)
 	if !sessionCls.Valid() && hint.SessionClass.Valid() && (src != entry.SrcAssistant || hint.SessionClass != entry.SessionDirectHuman) {
@@ -553,6 +548,7 @@ func (c *Curator) entryEvidenceWith(u *Unit, k *known, w *verify.Window, isCorre
 		relayed := strings.HasPrefix(lineBody, relay.RelayedMark)
 		nonOwnerSpeaker := e.Speaker == srcs.SpeakerPersona || e.Speaker == srcs.SpeakerTest ||
 			e.Speaker == srcs.SpeakerOther || e.Speaker == "粘贴材料" || e.Speaker == "转达待核"
+		unverifiedSpeaker := e.Speaker == voice.UnverifiedSpeaker
 		if nonOwnerSpeaker {
 			x.Who = ""
 			if x.Role == "" || x.Role == voice.RoleUser {
@@ -562,9 +558,19 @@ func (c *Curator) entryEvidenceWith(u *Unit, k *known, w *verify.Window, isCorre
 				x.SessionClass = ""
 			}
 		}
+		if unverifiedSpeaker {
+			// The sender may be the owner or another channel human. Keep the row searchable but
+			// leave both positive ownership and definitive non-owner markers unset.
+			x.Who = ""
+			x.Role = ""
+			if x.SessionClass == entry.SessionDirectHuman {
+				x.SessionClass = ""
+			}
+		}
 		switch {
 		case nonOwnerSpeaker:
 			x.Authority = entry.AuthAutomatedDispatch
+		case unverifiedSpeaker:
 		case origin == entry.SelfReport:
 			x.Authority = entry.AuthDirectSelfStatement
 		case entry.IsAssistantNote(origin):
@@ -596,7 +602,7 @@ func (c *Curator) entryEvidenceWith(u *Unit, k *known, w *verify.Window, isCorre
 		case e.Role == voice.RoleAssistant || e.Role == voice.RoleAgentDraft || e.Role == voice.RoleBot:
 			x.Authority = entry.AuthAIInferred
 		}
-		if u != nil && x.Authority == "" && u.WhoAuthority != nil {
+		if u != nil && x.Authority == "" && !unverifiedSpeaker && u.WhoAuthority != nil {
 			if ua := u.WhoAuthority[e.N]; ua.Valid() {
 				x.Authority = ua
 				if ua == entry.AuthReportedByOther {

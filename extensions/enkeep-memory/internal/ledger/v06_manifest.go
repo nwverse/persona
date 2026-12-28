@@ -109,8 +109,6 @@ func (s *State) StepDownHard(id, at string) bool {
 	}
 	r.Status = StatusActive
 	r.HardReason = ""
-	r.StandingSince = ""
-	r.ProvenanceStatus = ""
 	if at != "" {
 		r.ConfirmedAt = at
 		s.UpdatedAt = at

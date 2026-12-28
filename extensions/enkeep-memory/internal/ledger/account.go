@@ -1342,8 +1342,6 @@ func (s *State) DemoteRule(id, at string) bool {
 		return false
 	}
 	r.Status = StatusDemoted
-	r.StandingSince = ""
-	r.ProvenanceStatus = ""
 	if at != "" {
 		s.UpdatedAt = at
 	}
