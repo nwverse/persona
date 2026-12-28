@@ -215,9 +215,13 @@ export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { 
   }, [scope, manager, sid, fresh, assistant]);
   const roster = useRoster();
   const routeHint = useStore((s) => s.startupMain);
-  const hinted = !sid && !fresh && !assistant && !cached
-    ? roster ? rosterMain(roster, manager) : routeHint && routeHint.owner === credentialOwner() && (!manager || routeHint.manager === manager) ? routeHint : null
-    : null;
+  // During a restart the first roster may know the manager but not its main yet.
+  // Keep the mounted transcript until a complete route or a different identity arrives.
+  const fallback = routeHint && routeHint.owner === credentialOwner()
+    && (!(manager || roster?.default) || routeHint.manager === (manager || roster?.default))
+    && (!roster || roster.managers.some((m) => m.id === routeHint.manager && m.online && (!m.main || m.main === routeHint.sessionID)))
+    ? routeHint : null;
+  const hinted = !sid && !fresh && !assistant && !cached ? rosterMain(roster, manager) ?? fallback : null;
   const main = assistant?.main ?? cached?.sessionID ?? hinted?.sessionID;
   // this tab cleared the main conversation's context (/clear, lib/main-clear.ts): until the next one starts, its page
   // keeps the conversation's layout
