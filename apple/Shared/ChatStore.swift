@@ -3368,7 +3368,23 @@ nonisolated enum ChatCache {
         return FileManager.default.fileExists(atPath: url.path)
     }
 
+    /// Optional slow-load telemetry callback (`source`, `start`, `end`, `bytes`, `itemCount`).
+    /// Stored inside a struct (never a bare closure in `OSAllocatedUnfairLock`, #36196).
+    nonisolated private struct SlowLoadObserver: Sendable {
+        var record: (@Sendable (String, Date, Date, Int, Int) -> Void)?
+    }
+
+    private static let slowLoadObserver = OSAllocatedUnfairLock(initialState: SlowLoadObserver())
+    static let slowLoadFloorMS: Double = 16
+
+    static var onSlowLoad: (@Sendable (String, Date, Date, Int, Int) -> Void)? {
+        get { slowLoadObserver.withLock { $0.record } }
+        set { slowLoadObserver.withLock { $0.record = newValue } }
+    }
+
     static func load(_ key: SessionKey, in root: URL? = nil) -> (items: [Item], hasMore: Bool, history: String?, covered: Int?, clearFloorSeq: Int?)? {
+        let observer = slowLoadObserver.withLock { $0.record }
+        let startedAt = observer != nil ? Date() : nil
         let location = CacheLocation(key: key, root: root)
         let (queued, removing) = pending.withLock {
             ($0.writes[location], $0.removals.values.contains { $0.matches(location) })
@@ -3377,12 +3393,24 @@ nonisolated enum ChatCache {
             let entry = queued.snapshot
             guard let clean = repaired(entry) else { return nil }
             if clean.items.isEmpty, clean.clearFloorSeq == nil { return nil }
+            if let observer, let startedAt {
+                let endedAt = Date()
+                if endedAt.timeIntervalSince(startedAt) * 1000 >= slowLoadFloorMS {
+                    observer("pending", startedAt, endedAt, 0, clean.items.count)
+                }
+            }
             return (clean.items, clean.hasMore, clean.history, clean.covered, clean.clearFloorSeq)
         }
         guard !removing, let url = url(key, in: root), let data = try? Data(contentsOf: url),
               let entry = try? JSON.decoder.decode(Entry.self, from: data),
               let clean = repaired(entry) else { return nil }
         if clean.items.isEmpty, clean.clearFloorSeq == nil { return nil }
+        if let observer, let startedAt {
+            let endedAt = Date()
+            if endedAt.timeIntervalSince(startedAt) * 1000 >= slowLoadFloorMS {
+                observer("disk", startedAt, endedAt, data.count, clean.items.count)
+            }
+        }
         return (clean.items, clean.hasMore, clean.history, clean.covered, clean.clearFloorSeq)
     }
 
@@ -3792,7 +3820,7 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
 
     /// Comparable form: what the transcript keeps of it — the phone's image note, pasted wrappers and Claude's
     /// "[Image #21]" placeholders removed, whitespace ignored, and a context or file block read under either
-    /// generation's tag name (a hub from before the rename keeps what `HubNaming.outbound` sent it).
+    /// generation's tag name (historical transcripts may keep the previous tag).
     private static let normalized = TextMemo<String>(limit: 512)
 
     static func normalize(_ s: String) -> String {

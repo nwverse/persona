@@ -1248,6 +1248,10 @@ final class AppModel {
          readHubRegistry: @escaping () -> HubStore.Loaded = { HubStore.read() }, hubSelectionDefaults: UserDefaults = .standard,
          homeDefaults: UserDefaults? = AppModel.savedPlace,
          deferBootDraftsLoad: Bool = false) {
+        let launchInitStart = stateFolder == nil ? Date() : nil
+        defer {
+            if let launchInitStart { SDKTelemetry.noteAppModelInit(start: launchInitStart, end: Date()) }
+        }
         self.stateFolder = stateFolder
         // Composer saved state (drafts, quotes, comments): read once per launch (never twice via stored property
         // initializers). Tests with an isolated `stateFolder` (#24231) load synchronously once unless exercising
@@ -8742,7 +8746,7 @@ final class AppModel {
         func encode(to encoder: Encoder) throws {
             var values = encoder.container(keyedBy: CodingKeys.self)
             try values.encode(machines, forKey: .machines)
-            try values.encode(sessions.map { NativeSessionEnvelope(session: $0) }, forKey: .sessions)
+            try values.encode(sessions, forKey: .sessions)
             try values.encode(interactions, forKey: .interactions)
             try values.encodeIfPresent(assistant?.strippingLiveFields(), forKey: .assistant)
             try values.encodeIfPresent(managers, forKey: .managers)
@@ -8777,6 +8781,10 @@ final class AppModel {
     private func restoreSnapshot() {
         isRestoringSnapshot = true
         defer { isRestoringSnapshot = false }
+        let launchSnapshotStart = stateFolder == nil ? Date() : nil
+        defer {
+            if let launchSnapshotStart { SDKTelemetry.noteSnapshotRestore(start: launchSnapshotStart, end: Date()) }
+        }
         var allMachines: [Machine] = [], allSessions: [Session] = [], allInteractions: [Interaction] = []
         // The immediate roster store is newer than the throttled snapshot and fills a group even when that group has no
         // snapshot yet (#42652). A legacy snapshot only supplies groups the dedicated store does not know.

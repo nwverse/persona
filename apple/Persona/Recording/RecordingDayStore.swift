@@ -2119,15 +2119,43 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
             return false
         }
         let writtenHash: UInt64
+        let writeStart = Date()
+        var writtenBytes = 0
         do {
             let data = try Self.dayEncoder().encode(record)
+            writtenBytes = data.count
             try makeFolder(id)
             try data.write(to: dayURL(id), options: Self.writing)
             writtenHash = Self.fnv1a64(data)
         } catch {
+            let writeEnd = Date()
+            let durationMS = writeEnd.timeIntervalSince(writeStart) * 1000
+            if durationMS >= SDKTelemetry.slowOperationFloorMS {
+                SDKTelemetry.recordSlowOperation(
+                    op: "storage.write",
+                    start: writeStart,
+                    end: writeEnd,
+                    words: ["chunks_bucket": SDKOperations.bucket(record.chunks.count, SDKOperations.rowEdges)],
+                    numbers: ["duration_ms": durationMS, "bytes": Double(writtenBytes)],
+                    flags: ["ok": false],
+                    failed: true
+                )
+            }
             return false
         }
         dayHashes[id] = writtenHash
+        let writeEnd = Date()
+        let durationMS = writeEnd.timeIntervalSince(writeStart) * 1000
+        if durationMS >= SDKTelemetry.slowOperationFloorMS {
+            SDKTelemetry.recordSlowOperation(
+                op: "storage.write",
+                start: writeStart,
+                end: writeEnd,
+                words: ["chunks_bucket": SDKOperations.bucket(record.chunks.count, SDKOperations.rowEdges)],
+                numbers: ["duration_ms": durationMS, "bytes": Double(writtenBytes)],
+                flags: ["ok": true]
+            )
+        }
         dirty.remove(id)
         syncDirty.remove(id)
         overlayPending.remove(id)
