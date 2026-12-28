@@ -392,6 +392,55 @@ struct HealthPlaceRoutingTests {
         #expect(probe.hasExtensionHome == false, "the reloaded catalog matches the direct fetch")
     }
 
+    @Test func sharedSlotsSyncBeforeNewDefaultProbeDoesNotClaimTheNewScope() async throws {
+        let hub = FakeHub()
+        let homePlace = try JSON.decoder.decode(
+            ExtensionUIPlace.self,
+            from: Data(#"{"id":"home","title":"Health","placement":"nav_page","extension":"health"}"#.utf8)
+        )
+        // Shared slots are scoped to the default Manager (manager == nil), which is why their Scope key cannot tell
+        // mgr-a from mgr-b: they still show the previous default's catalog right after a roster switch.
+        var sharedPages: [ExtensionUIPlace] = [homePlace]
+        var fetchCount = 0
+        let probe = HealthExtensionHomeProbe(deps: .init(
+            api: { hub.client },
+            slotsScope: { ExtensionSlots.Scope(hub: hub.url.absoluteString, group: "home", manager: nil) },
+            slotsPages: { sharedPages },
+            fetchDefaultNavPages: { _ in
+                fetchCount += 1
+                // The new default Manager (mgr-b) does not advertise health/home.
+                return []
+            }
+        ))
+
+        let scopeA = HealthExtensionHomeProbe.ScopeKey(
+            hubURL: hub.url.absoluteString, hubGroup: "home", hubHellos: 1,
+            isDemo: false, connected: true, slotsSupported: true, defaultManagerID: "mgr-a"
+        )
+        await probe.probe(scope: scopeA)
+        #expect(probe.matches(scopeA) == true)
+        #expect(probe.hasExtensionHome == true)
+        #expect(fetchCount == 0, "A reused the loaded shared catalog")
+
+        // The roster push switches the default to mgr-b, but RootView's probe for B has not started yet.
+        let scopeB = HealthExtensionHomeProbe.ScopeKey(
+            hubURL: hub.url.absoluteString, hubGroup: "home", hubHellos: 1,
+            isDemo: false, connected: true, slotsSupported: true, defaultManagerID: "mgr-b"
+        )
+        // A badge/catalog update arriving in this window must not write the old Manager's pages onto scope B.
+        probe.syncFromSharedSlots(scope: scopeB)
+        #expect(probe.probedScope?.normalizedDefaultManagerID == "mgr-a",
+                "the probe scope must not move to B before B is probed")
+        #expect(probe.matches(scopeB) == false, "the probe must not report ready for B from stale shared pages")
+        #expect(probe.hasExtensionHome == true, "A's result is not overwritten by the stale catalog")
+
+        // The real B probe runs and adopts B's own catalog.
+        await probe.probe(scope: scopeB)
+        #expect(fetchCount == 1, "B fetches its own default-Manager catalog instead of reusing stale shared pages")
+        #expect(probe.hasExtensionHome == false)
+        #expect(probe.matches(scopeB) == true)
+    }
+
     @Test func concurrentRootAndHealthProbesShareFetchWhenOneTaskIsCancelled() async throws {
         let hub = FakeHub()
         let homePlace = try JSON.decoder.decode(

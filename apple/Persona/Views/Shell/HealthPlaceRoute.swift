@@ -215,12 +215,14 @@ nonisolated enum HealthPlaceRouteResolver {
     }
 
     func syncFromSharedSlots(scope: ScopeKey) {
+        // A default-Manager replacement whose probe has not run yet must never adopt the previous Manager's shared
+        // catalog. This applies whether or not the shared-slot bypass is armed, so it is checked before both paths.
+        guard !hasPendingDefaultManagerSwitch(for: scope) else { return }
         if bypassSharedSlots {
             // `ExtensionSlots`' Source key omits the raw default Manager ID, so the catalog already loaded for the
             // previous default stays visible until a reload applies one. Lift the bypass only after such a reload
             // lands for this scope, never merely because the pages changed or a connection reopened.
             guard deps.slotsRevision() > bypassSetRevision,
-                  !hasPendingDefaultManagerSwitch(for: scope),
                   sharedSlotsScopeMatches(scope) else { return }
             bypassSharedSlots = false
         }
