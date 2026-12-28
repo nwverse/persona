@@ -25,12 +25,12 @@ const sourceEventReceipts = ".source-event-receipts"
 // a lost append. Only the active KB writer creates receipts. The DB relay
 // reads them in bounded pages and never carries this lock into a DB call.
 type sourceEventJournal struct {
-	mu         sync.Mutex
-	files      []string
-	byID       map[kbwire.SourceEventID]kbwire.EventPosition
-	stream     kbwire.EventStreamID
-	latestChat map[kbwire.SourceID]kbwire.DurableSourceRef
-	indexed    int
+	chatIndex chatEpochIndex
+
+	mu     sync.Mutex
+	files  []string
+	byID   map[kbwire.SourceEventID]kbwire.EventPosition
+	stream kbwire.EventStreamID
 }
 
 func sourceDigest(raw []byte) string {
@@ -220,7 +220,7 @@ func (s *Store) loadSourceEventsLocked() error {
 			j.stream = kbwire.EventStreamID(key)
 		}
 	}
-	j.latestChat, j.indexed = nil, 0
+	j.chatIndex = chatEpochIndex{}
 	j.files, j.byID = files, byID
 	return nil
 }

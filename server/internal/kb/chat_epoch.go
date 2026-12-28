@@ -7,6 +7,12 @@ import (
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
+// chatEpochIndex is protected by sourceEventJournal.mu.
+type chatEpochIndex struct {
+	latest  map[kbwire.SourceID]kbwire.DurableSourceRef
+	indexed int
+}
+
 // A downgraded PutChat wrote the old typed Chat back to meta.json,
 // dropping both revision fields. Recover only from the latest receipt for
 // the exact source, never from an earlier incarnation of a recreated chat.
@@ -19,22 +25,23 @@ func (s *Store) recoverChatEpoch(c *Chat) (kbwire.SourceEpoch, bool, error) {
 	if err := s.loadSourceEventsLocked(); err != nil {
 		return "", false, err
 	}
-	if j.latestChat == nil {
-		j.latestChat = make(map[kbwire.SourceID]kbwire.DurableSourceRef)
+	idx := &j.chatIndex
+	if idx.latest == nil {
+		idx.latest = make(map[kbwire.SourceID]kbwire.DurableSourceRef)
 	}
-	for j.indexed < len(j.files) {
-		event, err := s.readSourceEventLocked(kbwire.EventPosition(j.indexed + 1))
+	for idx.indexed < len(j.files) {
+		event, err := s.readSourceEventLocked(kbwire.EventPosition(idx.indexed + 1))
 		if err != nil {
 			return "", false, err
 		}
 		for _, ref := range event.SourceRefs {
-			if ref.Kind == "" && (ref.Day != "" || j.latestChat[ref.SourceID].SourceEpoch != ref.SourceEpoch) {
-				j.latestChat[ref.SourceID] = ref
+			if ref.Kind == "" && (ref.Day != "" || idx.latest[ref.SourceID].SourceEpoch != ref.SourceEpoch) {
+				idx.latest[ref.SourceID] = ref
 			}
 		}
-		j.indexed++
+		idx.indexed++
 	}
-	ref, ok := j.latestChat[ChatRetainSourceID(c)]
+	ref, ok := idx.latest[ChatRetainSourceID(c)]
 	if !ok || string(ref.ChatID) != c.ID || c.Created.IsZero() || c.Created.After(ref.ObservedAt) || ref.Day == "" {
 		return "", ok, nil
 	}
