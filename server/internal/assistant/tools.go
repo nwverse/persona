@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
@@ -275,7 +276,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	}
 	if requestrole.MarksNotOwner(name) { // what a conversation not the owner's asks of these is not the owner's either
 		notOwner, known := s.notOwnerSession(ctx, machine, self)
-		if !known && name != "kb_update" { // unknown: what it opens or schedules could not be noted; kb_update is not the owner's
+		if !known && name != "kb_update" && name != "kb_get" { // KB reads and updates can enforce non-owner limits themselves.
 			return "", i18n.Err("assistant-aside.source_unverified")
 		}
 		ctx = requestrole.WithNotOwner(ctx, notOwner || !known)
@@ -1126,8 +1127,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 					handed.said()+task.sent(ctx, s, a.Text))
 			}
 			if sent.Compacted {
-				return finish(lctx, fmt.Sprintf("Sent to %s on %s after compacting its nearly full context with its own /compact.",
-					agentLabel(c), am.Name)+handed.said()+task.sent(ctx, s, a.Text))
+				s.compactionCycles.RecordCompaction(am.ID, c.SessionID, time.Now())
+				reply := fmt.Sprintf("Sent to %s on %s after compacting its nearly full context with its own /compact.",
+					agentLabel(c), am.Name) + handed.said() + task.sent(ctx, s, a.Text)
+				return finish(lctx, agentdelivery.AppendCheckpointHandoffAdvice(reply, &s.compactionCycles, am.ID, c.SessionID))
 			}
 			if sent.Queued {
 				return finish(lctx, fmt.Sprintf("Queued for %s on %s: it is in the middle of a turn and reads the message once what it is doing now ends.",

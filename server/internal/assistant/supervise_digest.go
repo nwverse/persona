@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/bgjob"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/delivered"
@@ -559,7 +560,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	s.clearSentTodoReady(moot)
 	s.clearSentPRMerged(moot)
 	s.clearSentParentCloseout(moot)
-	s.turnsTold(ctx, moot) // what no longer holds is not told after a restart either (task_turns.go)
+	s.turnsOutdated(ctx, moot) // what no longer holds is not told after a restart either (task_turns.go)
 	s.discardFailedStartBatches(ctx, moot, now)
 	if len(entries) == 0 {
 		s.ackSupervisePending(moot)
@@ -1256,6 +1257,9 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	if s.ownerCardSuppressesIdle(t, g) {
 		return prompts.SuperviseEntry{}, false, false
 	}
+	if g.Rewound.IsZero() && s.turnSignalSuppressed(ctx, g) {
+		return prompts.SuperviseEntry{}, false, false
+	}
 	if g.Kind == sigReport && g.DeliveryAssociationPR != "" && s.deliveryAssociationResolved(ctx, t, g.DeliveryAssociationPR) {
 		return prompts.SuperviseEntry{}, false, false
 	}
@@ -1503,7 +1507,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	case sigOrphaned:
 		if g.Orphan == orphanQueued {
 			p, i, err := s.currentPlanAssignment(ctx, t)
-			if err != nil || queuedStartWaits(t) || s.taskStartOnWay(t.ID) {
+			if err != nil || queuedStartWaits(t) || s.taskStartInFlight(t.ID) {
 				return prompts.SuperviseEntry{}, false, false
 			}
 			if q, ok := queuedTaskOrphan(p.ID, p.Tasks[i], time.Now()); !ok || q.key != g.Key {
@@ -1820,6 +1824,23 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		e.Last = clipMiddle(text, 600)
 	} else if g.Machine != "" {
 		e.Machine = g.Machine
+	}
+	advice := ""
+	if last.SessionID != "" {
+		advice = s.compactionCycles.CheckpointHandoffAdvice(last.MachineID, last.SessionID)
+	}
+	detailBudget := agentdelivery.DefaultDiagnosticExcerptBytes
+	if advice != "" && detailBudget > len(advice)+128 {
+		detailBudget -= len(advice) + 1
+	}
+	e.Detail = agentdelivery.BoundDiagnosticExcerpt(e.Detail, "", "supervision detail", detailBudget)
+	if advice != "" {
+		e.Detail = agentdelivery.AppendCheckpointHandoffAdvice(e.Detail, &s.compactionCycles, last.MachineID, last.SessionID)
+	}
+	e.Said = agentdelivery.BoundDiagnosticExcerpt(e.Said, "", "agent report", agentdelivery.DefaultDiagnosticExcerptBytes)
+	e.DeliveryEvidence = agentdelivery.BoundDiagnosticExcerpt(e.DeliveryEvidence, "", "delivery evidence", 4000)
+	if e.Review != nil && e.Review.Findings != "" {
+		e.Review.Findings = agentdelivery.BoundDiagnosticExcerpt(e.Review.Findings, "", "review findings", 4000)
 	}
 	return e, true, false
 }

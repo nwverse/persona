@@ -6,7 +6,7 @@ import remarkMath from "remark-math";
 import type { Pluggable, PluggableList } from "unified";
 import { linkRoute, type LinkRoute } from "../lib/links";
 import { clickLink, linkHref, prefetchLink } from "../lib/link-more";
-import { isMachineRef, isWindowsDrivePath, resolveRef, windowsFilePath } from "../lib/files";
+import { isMachineRef, isWindowsDrivePath, resolveRef, windowsFilePath } from "../lib/machine-refs";
 import { linkLine } from "../lib/file-links";
 import { sameManager, useLinkManager } from "../lib/manager-choice";
 import { useReadOnlyFile } from "../lib/panel";
@@ -835,8 +835,8 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
         data-table-copy
         className={
           canShare
-            ? "pointer-events-none absolute top-0 right-0 flex h-9 items-center justify-end gap-1 rounded-tr-card bg-linear-to-r from-transparent to-inset to-30% pl-3 pr-1.5 opacity-0 transition-opacity duration-150 dark:to-hover [@media(hover:none)]:opacity-100"
-            : "pointer-events-none absolute top-0 right-0 flex h-9 w-9 items-center justify-end rounded-tr-card bg-linear-to-r from-transparent to-inset to-40% pr-1.5 opacity-0 transition-opacity duration-150 dark:to-hover [@media(hover:none)]:opacity-100"
+            ? "pointer-events-none absolute top-0 right-0 flex h-9 items-center justify-end gap-1 rounded-tr-card bg-linear-to-r from-transparent to-inset to-30% pl-3 pr-1.5 opacity-0 transition-opacity duration-150 select-none dark:to-hover [@media(hover:none)]:opacity-100"
+            : "pointer-events-none absolute top-0 right-0 flex h-9 w-9 items-center justify-end rounded-tr-card bg-linear-to-r from-transparent to-inset to-40% pr-1.5 opacity-0 transition-opacity duration-150 select-none dark:to-hover [@media(hover:none)]:opacity-100"
         }
       >
         {canShare && (

@@ -19,6 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [inbox-twin-computer-and-retry](#inbox-twin-computer-and-retry) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 | [workspace-project-groups](#workspace-project-groups) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [orca-bot-rows](#orca-bot-rows) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `gap` |
 | [reply-visualizations](#reply-visualizations) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
@@ -97,6 +98,26 @@
 | [queued-model-change](#queued-model-change) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 
 ## Item profiles
+
+### inbox-twin-computer-and-retry
+
+**Title:** Choose a computer for the AI twin and retry failed Inbox items · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Offer a computer and its connection status in AI twin settings, with a choice to follow the assistant default.
+   - Show Retry failed only for failed items in view or in the selection. Keep requests scoped to their manager.
+2. **Impact**: People using multiple computers can keep Inbox processing available and recover failed items together.
+3. **Rollout**: An unset computer follows the assistant default. Older clients can still retry individual items.
+4. **Client status**:
+   - **Server** (`shipped`): PR 1a adds live settings, owner confirmation, physical failover and visibility-checked bulk retry.
+   - **Web** (`shipped`): PR 1a adds the computer selector and contextual retry actions.
+   - **iOS** (`gap`): PR 1b will add native settings and retry actions with the existing bulk confirmation threshold.
+   - **Android** (`gap`): A follow-up slice will add native settings and bulk retry.
+   - **Harmony** (`gap`): A follow-up slice will add native settings and bulk retry.
+5. **Exit bar**: Each client can select or reset the computer and retry only eligible failed items.
+6. **Evidence**:
+   - Issues: [#45607](https://github.com/nwverse/persona/issues/45607)
+   - Paths: `server/internal/extmgr/inbox_twin_settings.go`, `server/internal/assistant/inbox_bulk.go`, `web/src/views/settings/InboxTwinSettings.tsx`, `web/src/views/inbox/InboxList.tsx`
 
 ### workspace-project-groups
 
@@ -1441,25 +1462,25 @@
 
 ### assistant-conversation-pins
 
-**Title:** Unified conversation pinning and resident direction membership · **Priority:** `P2` · **Kind:** `feature`
+**Title:** Unified conversation pinning, sidebar tag groups, and resident direction membership · **Priority:** `P2` · **Kind:** `feature`
 
 1. **Client changes** (`feature`):
-   - Resolve pins in manager order before Recent limits and show each chat once in a unified **Pinned** section (keeping separate sections only on pre-orthogonal hubs).
-   - Expose instant **Pin** / **Unpin** (`POST`/`PUT`/`DELETE /api/v1/assistant/conversations/{id}/pin`) with no confirmation dialog: pinning atomically syncs `pinned_conversations` and `assistant.leaders` (shared cap 100), and unpinning drops both without handing open tasks back to Main (live side supervision continues).
-   - Retire 3-state `Direction…` sheets/dialogs, `Move to direction…` menus on conversations and Agents, inline direction badges, and the All Chats `Directions` filter chip; show sidebar task-tree disclosure chevrons only when open work exists and omit taskless pinned chats from task-board groupings by default.
-2. **Impact**: Every Assistant conversation works equally; pinning is the single explicit resident switch without extra direction modals, badges, or destructive unpin handbacks.
-3. **Rollout**: Require `conversation_pins_supported: true` for writes and `conversation_pins_orthogonal: true` for the unified section. Keep legacy direction endpoints (`/directions/{id}/make`, `/end`, `/end-and-pin`) and read-only `direction_sessions` paths on the server for rolling-upgrade compatibility. Completed across all platforms under #44826.
+   - Resolve pins in manager order before Recent limits and show each chat in at most one sidebar slot: the built-in top **Pinned** quick group (keeping separate sections only on pre-orthogonal hubs), one custom sidebar tag group (`conversation_groups`), or **Recent**.
+   - Expose instant **Pin** / **Unpin** (`POST`/`PUT`/`DELETE /api/v1/assistant/conversations/{id}/pin`) and direct **Pinned ↔ custom group ↔ Recent** moves (menu and drag-and-drop, with no unpin-first hold or confirmation dialog): pinning atomically syncs `pinned_conversations` (pin cap 100), `assistant.leaders` (shared resident cap 200 across Pinned, custom sidebar groups, and outside directions), and strips sidebar group tags (preserving ordinary tags); moving a pinned chat into a custom group atomically unpins it while keeping resident status continuous; unpinning or leaving all sidebar groups drops `assistant.leaders` non-destructively (live side supervision continues).
+   - Protect active (unarchived) pinned and custom-group conversations from deletion (`conversation_protected` / `grouped_protected`, exempting archived chats); retire 3-state `Direction…` sheets/dialogs, `Move to direction…` menus on conversations and Agents, inline direction badges, and the All Chats `Directions` filter chip; show sidebar task-tree disclosure chevrons only when open work exists and omit taskless pinned chats from task-board groupings by default.
+2. **Impact**: Every Assistant conversation works equally; **Pinned** and custom sidebar tag groups share one frictionless single-slot resident grouping model without extra direction modals, unpin-first holds, badges, or destructive unpin/ungroup handbacks.
+3. **Rollout**: Require `conversation_pins_supported: true` for pin writes, `conversation_pins_orthogonal: true` for the unified Pinned section, and `conversation_groups_conditional: true` for atomic group writes. Keep legacy direction endpoints (`/directions/{id}/make`, `/end`, `/end-and-pin`) and read-only `direction_sessions` paths on the server for rolling-upgrade compatibility. Completed across all platforms under #44826 and #45539.
 4. **Client status**:
-   - **Server** (`shipped`): Atomically syncs `pinned_conversations` and `assistant.leaders` on `POST`/`PUT`/`DELETE /api/v1/assistant/conversations/{id}/pin` under a unified cap of 100, preserves live side supervision on unpin (`convpins.TaskKeepsConversation`), and retains legacy endpoints for rolling upgrades (#31313, #32533, #44914).
-   - **Web** (`shipped`): Unified instant Pin / Unpin across Sidebar, ChatView header, AllChatsPopover, and History; retired `MoveToDirectionDialog`, `DirectionAssignmentDialog` UI, direction-filing/leader menus, inline direction badges, All Chats `Directions` filter, and taskless Kanban columns (#31358, #44914).
-   - **iOS** (`shipped`): Unified instant Pin / Unpin on iPhone and iPad; deleted `DirectionMembershipSheet` / `DirectionRowIndicator` / `MoveToMenu`, removed All Chats `Directions Only` filter and role-confirmation dialogs, and gated disclosure chevrons and task-board columns on open tasks (#31365, #44883).
-   - **Android** (`shipped`): Unified instant Pin / Unpin; deleted `DirectionMembershipSheet`, `DirectionActionConfirmDialog`, and `MoveToDirectionSheet`, removed inline badges and All Chats `Directions` filter, gated disclosure on tasks, and preserved Core UI Governance visibility bindings (#31372, #44895, #44921).
-   - **Harmony** (`shipped`): Unified instant Pin / Unpin in a single `Pinned` section; deleted `DirectionMembershipSheet`, retired direction-filing menus/badges/filter chip, and filtered taskless pinned chats from task-board groupings (#31350, #44850).
-   - **Desktop**: Standalone macOS retired inline direction badges and aligned Loom sidebar disclosure and Pin / Unpin (#31365, #44883). Electron follows Web (#31358, #44914).
-5. **Exit bar**: All clients expose unified instant Pin / Unpin without manual direction-filing UI, unpinning preserves live side supervision, and legacy hubs/clients continue to interoperate during rolling upgrades.
+   - **Server** (`shipped`): Atomically syncs `pinned_conversations` (cap 100), `assistant.conversation_tags`, and `assistant.leaders` (`ResidentLimit = 200`, `SnapshotActiveConversationCap = 24`) across pin, group, bulk apply, tag, and filter-driven effective-group writes; enforces fail-closed active-group delete protection (`grouped_protected`), preserves live side supervision on unpin/ungroup (`convpins.TaskKeepsConversation`), and retains legacy endpoints for rolling upgrades (#31313, #32533, #44914, #45710, #45539).
+   - **Web** (`shipped`): Unified instant Pin / Unpin and direct Pinned ↔ custom group ↔ Recent menus and collision-free sidebar drag-and-drop (with rolling-upgrade unpin fallback), unified active-group delete protection, DirectionNotes inclusion of grouped residents, and retired legacy Direction dialogs/menus/badges/filters (#31358, #44914, #45710, #45539).
+   - **iOS** (`shipped`): Unified instant Pin / Unpin and single-slot Pinned ↔ custom group transitions on iPhone and iPad, unified active-group delete protection, deleted `DirectionMembershipSheet` / `DirectionRowIndicator` / `MoveToMenu`, removed All Chats `Directions Only` filter and role-confirmation dialogs, and gated disclosure chevrons and task-board columns on open tasks (#31365, #44883, #45609).
+   - **Android** (`shipped`): Unified instant Pin / Unpin and direct Pinned ↔ custom group moves (preserving group definitions/protection during search and verifying pin removal on rolling-upgrade hubs), deleted `DirectionMembershipSheet`, `DirectionActionConfirmDialog`, and `MoveToDirectionSheet`, removed inline badges and All Chats `Directions` filter, gated disclosure on tasks, and preserved Core UI Governance visibility bindings (#31372, #44895, #44921, #45586, #45601).
+   - **Harmony** (`shipped`): Unified instant Pin / Unpin and direct Pinned ↔ custom group transitions in a single `Pinned` quick group above custom tag groups, active-group delete protection exempting archived chats, deleted `DirectionMembershipSheet`, retired direction-filing menus/badges/filter chip, and filtered taskless pinned chats from task-board groupings (#31350, #44850, #45603, #45617).
+   - **Desktop**: Electron follows Web (#31358, #44914, #45710, #45539). The former Loom-based standalone macOS client was removed in #45641.
+5. **Exit bar**: All clients expose unified instant Pin / Unpin and direct Pinned ↔ custom group transitions without unpin-first holds or manual direction-filing UI, unpinning/ungrouping preserves live side supervision, active pinned/grouped chats are delete-protected, and legacy hubs/clients continue to interoperate during rolling upgrades.
 6. **Evidence**:
-   - Issues & PRs: [#31269](https://github.com/nwverse/persona/issues/31269), [#32533](https://github.com/nwverse/persona/issues/32533), [#44826](https://github.com/nwverse/persona/issues/44826), [#44914](https://github.com/nwverse/persona/pull/44914), [#44883](https://github.com/nwverse/persona/pull/44883), [#44895](https://github.com/nwverse/persona/pull/44895), [#44921](https://github.com/nwverse/persona/pull/44921), [#44850](https://github.com/nwverse/persona/pull/44850)
-   - Paths: `server/internal/assistant/convpins/integration/service_test.go`, `server/internal/assistant/convpins/integration/postgres_test.go`, `web/src/views/SidebarConversationPins.test.tsx`, `apple/PersonaTests/ConversationPinsTests.swift`, `apple/Mac/Tests/PersonaMacLoomTests/ConversationSidebarTests.swift`, `android/core/data/src/test/kotlin/persona/core/data/AssistantConversationPinsTest.kt`, `harmony/tests/conversation-pins.test.mjs`
+   - Issues: [#31269](https://github.com/nwverse/persona/issues/31269), [#32533](https://github.com/nwverse/persona/issues/32533), [#44826](https://github.com/nwverse/persona/issues/44826), [#44914](https://github.com/nwverse/persona/issues/44914), [#44883](https://github.com/nwverse/persona/issues/44883), [#44895](https://github.com/nwverse/persona/issues/44895), [#44921](https://github.com/nwverse/persona/issues/44921), [#44850](https://github.com/nwverse/persona/issues/44850), [#45539](https://github.com/nwverse/persona/issues/45539)
+   - Paths: `server/internal/assistant/convpins/integration/service_test.go`, `server/internal/assistant/convpins/integration/postgres_test.go`, `server/internal/assistant/convtags/residents_test.go`, `web/src/views/SidebarConversationPins.test.tsx`, `web/src/views/SidebarTagGroups.test.tsx`, `apple/PersonaTests/ConversationPinsTests.swift`, `android/core/data/src/test/kotlin/persona/core/data/AssistantConversationPinsTest.kt`, `android/feature/assistant/src/test/kotlin/persona/feature/assistant/SidebarConversationGroupsUiTest.kt`, `harmony/tests/conversation-pins.test.mjs`
 
 ### new-conversation-call
 

@@ -310,18 +310,16 @@ func unwrapCall(args []resolvedArg, calls *[]shellCall, depth int) bool {
 		return true
 
 	case "sh", "bash", "zsh", "dash", "ksh", "ash":
+		sawC := false
 		for i := 1; i < len(args); i++ {
 			if !args[i].static {
 				return false
 			}
 			flag := args[i].val
 			if flag == "--" {
-				break
-			}
-			if !strings.HasPrefix(flag, "-") {
-				break
-			}
-			if flag == "-c" || (len(flag) > 2 && flag[0] == '-' && flag[1] != '-' && strings.ContainsRune(flag[1:], 'c')) {
+				if !sawC {
+					return true
+				}
 				if i+1 >= len(args) || !args[i+1].static {
 					return false
 				}
@@ -332,8 +330,51 @@ func unwrapCall(args []resolvedArg, calls *[]shellCall, depth int) bool {
 				*calls = append(*calls, sub...)
 				return true
 			}
+			if len(flag) > 1 && (flag[0] == '-' || flag[0] == '+') {
+				if flag == "--rcfile" || flag == "--init-file" {
+					if i+1 >= len(args) {
+						return !sawC
+					}
+					if !args[i+1].static {
+						return false
+					}
+					i++
+					continue
+				}
+				if strings.HasPrefix(flag, "--") {
+					continue
+				}
+				takesVal := false
+				for _, r := range flag[1:] {
+					if flag[0] == '-' && r == 'c' {
+						sawC = true
+					}
+					if r == 'o' || r == 'O' {
+						takesVal = true
+					}
+				}
+				if takesVal {
+					if i+1 >= len(args) {
+						return !sawC
+					}
+					if !args[i+1].static {
+						return false
+					}
+					i++
+				}
+				continue
+			}
+			if !sawC {
+				return true
+			}
+			sub, ok := parseShellCalls(flag, depth+1)
+			if !ok {
+				return false
+			}
+			*calls = append(*calls, sub...)
+			return true
 		}
-		return true
+		return !sawC
 
 	case "env":
 		for i := 1; i < len(args); i++ {
@@ -341,6 +382,14 @@ func unwrapCall(args []resolvedArg, calls *[]shellCall, depth int) bool {
 				return false
 			}
 			v := args[i].val
+			if v == "--" {
+				if i+1 < len(args) {
+					rest := args[i+1:]
+					*calls = append(*calls, shellCall{args: rest})
+					return unwrapCall(rest, calls, depth+1)
+				}
+				return true
+			}
 			if v == "-S" || v == "--split-string" {
 				if i+1 >= len(args) || !args[i+1].static {
 					return false
@@ -360,9 +409,45 @@ func unwrapCall(args []resolvedArg, calls *[]shellCall, depth int) bool {
 				*calls = append(*calls, sub...)
 				return true
 			}
+			if strings.HasPrefix(v, "-") && !strings.HasPrefix(v, "--") && len(v) > 1 {
+				for j := 1; j < len(v); j++ {
+					switch v[j] {
+					case 'S':
+						split := v[j+1:]
+						if split == "" {
+							if i+1 >= len(args) || !args[i+1].static {
+								return false
+							}
+							split = args[i+1].val
+						}
+						sub, ok := parseShellCalls(split, depth+1)
+						if !ok {
+							return false
+						}
+						*calls = append(*calls, sub...)
+						return true
+					case 'u', 'C':
+						if j+1 == len(v) {
+							if i+1 < len(args) {
+								if !args[i+1].static {
+									return false
+								}
+								i++
+							}
+						}
+						j = len(v)
+					}
+				}
+				continue
+			}
 			if strings.HasPrefix(v, "-") {
-				if v == "-u" || v == "-C" || v == "--unset" || v == "--chdir" {
-					i++
+				if v == "--unset" || v == "--chdir" {
+					if i+1 < len(args) {
+						if !args[i+1].static {
+							return false
+						}
+						i++
+					}
 				}
 				continue
 			}
@@ -441,6 +526,13 @@ func execBaseName(cmd string) string {
 	return strings.TrimSuffix(b, ".exe")
 }
 
+// gitConfigEnvSetsAlias reports whether a --config-env value names a git alias.
+// Its single value has the form <name>=<envvar>.
+func gitConfigEnvSetsAlias(value string) bool {
+	name, _, found := strings.Cut(value, "=")
+	return found && strings.HasPrefix(strings.ToLower(name), "alias.")
+}
+
 // checkShellGitPushMerge returns (subject, true) if cmd executes or might execute
 // git push / git merge / PR merge (failing closed on unparseable or dynamic syntax).
 func checkShellGitPushMerge(cmd string) (string, bool) {
@@ -478,8 +570,23 @@ func checkGitCallPushMerge(args []resolvedArg) (string, bool) {
 		v := args[i].val
 		switch {
 		case v == "-C" || v == "--git-dir" || v == "--work-tree" || v == "--namespace" ||
-			v == "--super-prefix" || v == "--config-env" || v == "--exec-path" || v == "--attr-source":
+			v == "--super-prefix" || v == "--exec-path" || v == "--attr-source":
 			i++
+			continue
+		case v == "--config-env":
+			// --config-env takes one value of the form <name>=<envvar>.
+			if i+1 >= len(args) || !args[i+1].static {
+				return "git --config-env <dynamic>", true
+			}
+			if gitConfigEnvSetsAlias(args[i+1].val) {
+				return "git -c alias", true
+			}
+			i++
+			continue
+		case strings.HasPrefix(v, "--config-env="):
+			if gitConfigEnvSetsAlias(strings.TrimPrefix(v, "--config-env=")) {
+				return "git -c alias", true
+			}
 			continue
 		case v == "-c":
 			if i+1 >= len(args) || !args[i+1].static {
@@ -717,8 +824,23 @@ func checkGitCallOutward(args []resolvedArg) (string, bool) {
 		v := args[i].val
 		switch {
 		case v == "-C" || v == "--git-dir" || v == "--work-tree" || v == "--namespace" ||
-			v == "--super-prefix" || v == "--config-env" || v == "--exec-path" || v == "--attr-source":
+			v == "--super-prefix" || v == "--exec-path" || v == "--attr-source":
 			i++
+			continue
+		case v == "--config-env":
+			// --config-env takes one value of the form <name>=<envvar>.
+			if i+1 >= len(args) || !args[i+1].static {
+				return "git --config-env <dynamic>", true
+			}
+			if gitConfigEnvSetsAlias(args[i+1].val) {
+				return "git -c alias", true
+			}
+			i++
+			continue
+		case strings.HasPrefix(v, "--config-env="):
+			if gitConfigEnvSetsAlias(strings.TrimPrefix(v, "--config-env=")) {
+				return "git -c alias", true
+			}
 			continue
 		case v == "-c":
 			if i+1 >= len(args) || !args[i+1].static {
@@ -945,6 +1067,11 @@ func verifyStmtWritableRoots(stmt *syntax.Stmt, curCwd *string, wb writeboundary
 		}
 		return verifyStmtWritableRoots(x.Y, curCwd, wb)
 	case *syntax.CallExpr:
+		// A prefix assignment's value can contain a command substitution that
+		// writes before the traced command runs; inspect it before trusting args.
+		if assignmentHasSubstitution(x.Assigns) {
+			return "dynamic assignment", false
+		}
 		if len(x.Args) == 0 {
 			return "", true
 		}
@@ -974,6 +1101,29 @@ func isWriteRedir(op syntax.RedirOperator) bool {
 
 func staticLiteralWord(w *syntax.Word) (string, bool) {
 	return evalWord(w, nil)
+}
+
+// assignmentHasSubstitution reports whether a prefix assignment runs a nested
+// command or process substitution, whose side effects this proof cannot trace.
+func assignmentHasSubstitution(assigns []*syntax.Assign) bool {
+	for _, assign := range assigns {
+		if assign == nil {
+			continue
+		}
+		found := false
+		syntax.Walk(assign, func(n syntax.Node) bool {
+			switch n.(type) {
+			case *syntax.CmdSubst, *syntax.ProcSubst:
+				found = true
+				return false
+			}
+			return true
+		})
+		if found {
+			return true
+		}
+	}
+	return false
 }
 
 func verifySimpleCommandWritableRoots(args []string, curCwd *string, wb writeboundary.Boundary) (string, bool) {

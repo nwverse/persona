@@ -40,7 +40,7 @@ var destructive = map[string]bool{
 // arguments {} fail validation with invalid_params before touching imports.Store. The import tools are in imports.go.
 var table = []Tool{
 	{Name: "household_status", Read: true, Input: statusInput, Run: runStatus,
-		About: "Review household supplies, shopping, due chores and meals. To plan chore responsibilities, pass roster alone with available people and dates. Existing owners keep their work. Explain gaps and overloads before suggesting assignments. To compare actual stock with today's estimates, pass stocktake alone with absolute counts including zero. Never infer a delivery from a discrepancy."},
+		About: "Review household supplies, shopping, due chores and meals. Use roster alone to plan responsibilities. Use stocktake alone for absolute physical counts including zero, never inferred deliveries. Use checkout alone with actual quantities received for open shopping records. Review any overage, remaining amounts, expired stock and unlinked purchases before confirmation. Use supply alone to check routine use, planned meals, expiry and shortages before a shopping trip, with optional reserves and pack sizes."},
 	{Name: "household_list", Read: true, Input: listInput, Run: runList,
 		About: "列出一类记录：位置、物品、采购、家务、菜谱或餐食；可以只看标题里有某段文字的。物品带有估算数量、状态和所在位置。"},
 	{Name: "household_meal_suggest", Read: true, Input: suggestInput, Run: runSuggest,
@@ -50,9 +50,9 @@ var table = []Tool{
 	{Name: "household_use", Input: useInput, Run: runUse,
 		About: "用掉物品的一部分：估算数量减去这个数量，并把数量的记录日期设为今天。"},
 	{Name: "household_restock", Input: restockInput, Run: runRestock,
-		About: "一键补货：为每个需要买的物品（已过期、已用完、低库存或用量预警）建一条待买采购；已有待买采购的不重复建。"},
+		About: "With empty arguments, add the usual refill for each item needing restock without an open purchase. For a reviewed shopping trip, pass supply alone with the original dates, amounts, revision and selected IDs. Adds only approved pending quantities and never changes stock."},
 	{Name: "household_purchase", Input: purchaseInput, Run: runPurchase,
-		About: "关闭采购：bought 为真（默认）时标为已买，并把物品补进库存（物品已过期的，旧数量作废，只剩这次买的数量，过期日清掉）；为假时标为不买，库存不变。"},
+		About: "For whole lines, bought defaults to true and adds the requested amounts to stock. False skips them without changing stock. For actual receipts, omit bought and pass checkout with the original lines and revision from household_status plus its ordered ids. Keep shortages open unless explicitly declined. Past expiry dates are cleared and expired quantities replaced. Confirm all effects before writing."},
 	{Name: "household_chore_done", Input: choreInput, Run: runChoreDone,
 		About: "完成一次家务：记下今天完成，并按周期安排下一次；没有周期的家务完成后不再安排。"},
 	{Name: "household_remove", Input: removeInput, Run: runRemove,
@@ -90,10 +90,11 @@ var (
 
 // env is what a tool gets: the base, the time of the call and the hub's zone.
 type env struct {
-	b   *kernel.Base
-	now time.Time
-	loc *time.Location
-	imp *imports.Store
+	locale string
+	b      *kernel.Base
+	now    time.Time
+	loc    *time.Location
+	imp    *imports.Store
 	// after holds what a write tool runs once the records were saved (true) or not (false): the second phase of an
 	// import or an undo.
 	after *[]func(ok bool)
@@ -176,7 +177,7 @@ func typeProp(desc string) map[string]any {
 }
 
 func statusInput() map[string]any {
-	return object(map[string]any{"roster": rosterSchema(false), "stocktake": stocktakeSchema(false)})
+	return object(map[string]any{"roster": rosterSchema(false), "stocktake": stocktakeSchema(false), "checkout": checkoutSchema(false), "supply": supplySchema(false)})
 }
 
 func listInput() map[string]any {
@@ -215,10 +216,11 @@ func useInput() map[string]any {
 	}, "id", "amount")
 }
 
-func restockInput() map[string]any { return object(map[string]any{}) }
+func restockInput() map[string]any { return object(map[string]any{"supply": supplySchema(true)}) }
 
 func purchaseInput() map[string]any {
 	return object(map[string]any{
+		"checkout": checkoutSchema(true),
 		"ids": map[string]any{
 			"type": "array", "minItems": 1, "items": map[string]any{"type": "string"}, "description": "采购记录的编号",
 		},
@@ -550,6 +552,12 @@ func idsOf(es []*kernel.Entity) []string {
 // ---- status ----
 
 func runStatus(e env, raw json.RawMessage) (any, error) {
+	if hasSupply(raw) {
+		return runSupplyPreview(e, raw)
+	}
+	if hasCheckout(raw) {
+		return runCheckoutPreview(e, raw)
+	}
 	if hasStocktake(raw) {
 		return runStocktake(e, raw)
 	}
@@ -682,6 +690,9 @@ func runUse(e env, raw json.RawMessage) (any, error) {
 }
 
 func runRestock(e env, raw json.RawMessage) (any, error) {
+	if hasSupply(raw) {
+		return runSupplyAddition(e, raw)
+	}
 	if err := noArgs(raw); err != nil {
 		return nil, err
 	}
@@ -693,6 +704,9 @@ func runRestock(e env, raw json.RawMessage) (any, error) {
 }
 
 func runPurchase(e env, raw json.RawMessage) (any, error) {
+	if hasCheckout(raw) {
+		return runCheckout(e, raw)
+	}
 	var a struct {
 		IDs    []string `json:"ids"`
 		Bought *bool    `json:"bought"`

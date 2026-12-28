@@ -896,8 +896,9 @@ func (s *Service) retractStartUnknownLocked(ctx context.Context, todoID string) 
 }
 
 // retractSuperviseSignalLocked removes exactly g from pending and queue-admitted supervision. The caller holds
-// dedupMu, so no new digest can be admitted between the key scan and the queue write.
-func (s *Service) retractSuperviseSignalLocked(g superviseSignal) {
+// dedupMu, so no new digest can be admitted between the key scan and the queue write. unsent: a queued message that
+// carried g left its queue before any send of it began, and none whose send is under way or in doubt carried it too.
+func (s *Service) retractSuperviseSignalLocked(g superviseSignal) (unsent bool) {
 	b := &s.supervise
 	b.mu.Lock()
 	b.init()
@@ -936,8 +937,10 @@ func (s *Service) retractSuperviseSignalLocked(g superviseSignal) {
 	if len(conversations) == 0 {
 		s.updateSupervisePending(func(pending map[string]superviseSignal) { update(pending, nil, nil) })
 	}
+	left, open := 0, 0
 	for _, to := range conversations {
-		_, _ = s.dropQueuedSupervisionSignalAtomic(to, g, update)
+		n, taken := s.dropQueuedSupervisionSignalAtomic(to, g, update)
+		left, open = left+n, open+len(taken)-n // a struck message stays for the send under way (supervisequeue.Dropped)
 	}
 	b.mu.Lock()
 	for id, candidate := range replay {
@@ -949,13 +952,65 @@ func (s *Service) retractSuperviseSignalLocked(g superviseSignal) {
 		s.scheduleDigestLocked(time.Now())
 	}
 	b.mu.Unlock()
+	return left > 0 && open == 0
 }
 
-// retractSupervisedIdle retires every idle stretch that exists when an agent resumes. The turn-ledger receipt lands
-// before any other durable form is discarded, so a restart cannot replay an idle that was only recorded there. A later
-// idle has a new key and stays pending; mixed queue messages keep and regather their unrelated signals. False leaves
-// every durable form available for retry when the ledger cannot be read or written.
+func isTurnScopedReport(g superviseSignal) bool {
+	if g.Kind != sigReport || g.DeliveryAssociationPR != "" {
+		return false
+	}
+	for _, prefix := range []string{"missing-delivery-pr:", "promise:", "wait-until-dialog@", "agent-wait-linked@", "closeout-wait@"} {
+		if strings.HasPrefix(g.Key, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func isTurnScopedIdle(g superviseSignal) bool {
+	return g.Kind == sigIdle && !g.decisionHandback() && !g.supervisorFollowUp()
+}
+
+func parseSignalTimestamp(raw string) time.Time {
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+func signalTurnTime(g superviseSignal) time.Time {
+	if g.Kind == sigReport {
+		keyAt := parseSignalTimestamp(strings.TrimPrefix(g.Key, supervisequeue.ReadonlyStopKey))
+		if !g.LatestReportAt.IsZero() || !keyAt.IsZero() {
+			return maxTime(g.LatestReportAt, keyAt)
+		}
+		return g.At
+	}
+	if g.Kind == sigIdle {
+		if keyAt := parseSignalTimestamp(strings.TrimPrefix(g.Key, "supervisor-follow-up:")); !keyAt.IsZero() {
+			return keyAt
+		}
+		return g.At
+	}
+	return g.At
+}
+
+// retractSupervisedIdle retires every idle stretch and prior-turn report that exists when an agent resumes. The
+// turn-ledger receipt lands before any other durable form is discarded, so a restart cannot replay an idle or stale
+// report that was only recorded there. A later signal has a new key and stays pending; mixed queue messages keep and
+// regather their unrelated signals. False leaves every durable form available for retry when the ledger cannot be
+// read or written. What still waited is kept as taken back, not as told (turnSignal.TakenBack): a start heard late
+// leaves the same turn at rest, and its judgment, put back, tells the supervisor what nobody got (#42491).
 func (s *Service) retractSupervisedIdle(ctx context.Context, todoID string) bool {
+	return s.retractSupervisedTurnSignals(ctx, todoID, time.Time{}, false)
+}
+
+// retractSupervisedTurnSignals retracts pending/queued/outbox sigIdle and turn-scoped sigReport signals for todoID
+// belonging to the prior/same turn. When fromDirective is true, only signals emitted at or before cutoff are
+// retracted so newer reports emitted after the supervisor directive stay pending. When fromDirective is false (working
+// resume), reports emitted after the latest directive whose turn has not yet ended are preserved.
+func (s *Service) retractSupervisedTurnSignals(ctx context.Context, todoID string, cutoff time.Time, fromDirective bool) bool {
 	b := &s.supervise
 	// A restore holds pendingLoadMu from its durable snapshot through insertion. Take it before dedupMu, matching
 	// retractStartUnknowns and simulateSupervisionRestart, so an older snapshot cannot land after this retraction.
@@ -963,15 +1018,72 @@ func (s *Service) retractSupervisedIdle(ctx context.Context, todoID string) bool
 	defer b.pendingLoadMu.Unlock()
 	b.dedupMu.Lock()
 	defer b.dedupMu.Unlock()
-	keys := map[string]struct{}{}
-	collect := func(g superviseSignal) {
-		if g.Todo == todoID && g.Kind == sigIdle && !g.decisionHandback() {
-			keys[g.Key] = struct{}{}
-		}
+	turns := &s.tasks.turns
+	turns.mu.Lock()
+	if !s.turnsReadLocked(ctx) {
+		turns.mu.Unlock()
+		return false
 	}
+	directiveAt := turns.doc.Directives[todoID]
+	var ledgerSig *turnSignal
+	if entry, ok := turns.doc.Turns[todoID]; ok && entry.Signal != nil {
+		cp := *entry.Signal
+		ledgerSig = &cp
+	}
+	shouldRetract := func(g superviseSignal) bool {
+		if g.Todo != todoID {
+			return false
+		}
+		if g.Kind == sigIdle && !g.decisionHandback() {
+			if fromDirective && g.supervisorFollowUp() {
+				return false
+			}
+			if !cutoff.IsZero() {
+				sigTime := signalTurnTime(g)
+				if sigTime.IsZero() || sigTime.After(cutoff) {
+					return false
+				}
+			}
+			return true
+		}
+		if isTurnScopedReport(g) {
+			repAt := signalTurnTime(g)
+			if fromDirective {
+				return !cutoff.IsZero() && (repAt.IsZero() || !repAt.After(cutoff))
+			}
+			// On working resume, preserve a report emitted AFTER a supervisor directive if no turn has ended since
+			// that report (e.g. a delayed taskWorking callback for the turn initiated by the directive).
+			if !directiveAt.IsZero() && repAt.After(directiveAt) && !s.turnEndedSinceLocked(todoID, repAt) {
+				return false
+			}
+			return true
+		}
+		return false
+	}
+	type signalRef struct {
+		id  string
+		key string
+	}
+	collected := map[signalRef]superviseSignal{}
+	collect := func(g superviseSignal) bool {
+		if shouldRetract(g) {
+			collected[signalRef{id: g.id(), key: g.Key}] = g
+			return true
+		}
+		return false
+	}
+	if ledgerSig != nil {
+		collect(superviseSignal{Todo: todoID, Kind: ledgerSig.Kind, Key: ledgerSig.Key, Machine: ledgerSig.Machine, Recipient: ledgerSig.Recipient})
+	}
+	turns.mu.Unlock()
+	// waits are the signals that still gather: no digest took them, so no send of them is under way (a digest holds
+	// dedupMu, a leader's send in the background keeps its signals out of pending). Before the durable pending is
+	// merged nothing was sent by this manager, and the stored signals say the same.
+	waits := map[[2]string]bool{}
 	b.mu.Lock()
-	if g, ok := b.pending[todoID+"|"+sigIdle]; ok {
-		collect(g)
+	gathers := !b.pendingLoaded
+	for _, g := range b.pending {
+		waits[[2]string{g.Kind, g.Key}] = collect(g) || waits[[2]string{g.Kind, g.Key}]
 	}
 	for _, queue := range b.queued {
 		for _, g := range queue {
@@ -980,13 +1092,13 @@ func (s *Service) retractSupervisedIdle(ctx context.Context, todoID string) bool
 	}
 	b.mu.Unlock()
 	s.superviseOutbox().Read(context.Background(), func(queues map[string][]relayMsg, pending map[string]superviseSignal) {
-		if g, ok := pending[todoID+"|"+sigIdle]; ok {
-			collect(g)
+		for _, g := range pending {
+			waits[[2]string{g.Kind, g.Key}] = collect(g) && gathers || waits[[2]string{g.Kind, g.Key}]
 		}
 		for _, queue := range queues {
 			for _, msg := range queue {
 				signals, structured := decodeDigestSignals(msg.Signals)
-				if !structured && legacyIdleMessage(msg.Text, todoID) {
+				if !structured && legacyIdleMessage(msg.Text, todoID) && (cutoff.IsZero() || msg.At.IsZero() || !msg.At.After(cutoff)) {
 					collect(superviseSignal{Todo: todoID, Kind: sigIdle, Key: "legacy-idle@" + todoID, At: msg.At})
 				}
 				for _, g := range signals {
@@ -995,31 +1107,46 @@ func (s *Service) retractSupervisedIdle(ctx context.Context, todoID string) bool
 			}
 		}
 	})
-	turns := &s.tasks.turns
-	turns.mu.Lock()
-	if !s.turnsReadLocked(ctx) {
-		turns.mu.Unlock()
+	refs := make([]signalRef, 0, len(collected))
+	for ref := range collected {
+		refs = append(refs, ref)
+	}
+	slices.SortFunc(refs, func(a, b signalRef) int {
+		if c := strings.Compare(a.id, b.id); c != 0 {
+			return c
+		}
+		return strings.Compare(a.key, b.key)
+	})
+	// A directive or a verdict dealt with what it retires: told. A start only takes back what still waits, and leaves
+	// what was taken back before as nobody having got it.
+	var old, told, back []superviseSignal
+	for _, ref := range refs {
+		g := collected[ref]
+		switch old = append(old, g); {
+		case !fromDirective && waits[[2]string{g.Kind, g.Key}]:
+			back = append(back, g)
+		case fromDirective || ledgerSig == nil || !ledgerSig.TakenBack || !ledgerSig.matches(g):
+			told = append(told, g)
+		}
+	}
+	if !s.turnsToldDurably(ctx, told, back...) {
 		return false
 	}
-	if entry, ok := turns.doc.Turns[todoID]; ok && entry.Signal != nil {
-		sig := entry.Signal
-		collect(superviseSignal{Todo: todoID, Kind: sig.Kind, Key: sig.Key, Machine: sig.Machine})
-	}
-	turns.mu.Unlock()
-	ordered := make([]string, 0, len(keys))
-	for key := range keys {
-		ordered = append(ordered, key)
-	}
-	slices.Sort(ordered)
-	old := make([]superviseSignal, 0, len(ordered))
-	for _, key := range ordered {
-		old = append(old, superviseSignal{Todo: todoID, Kind: sigIdle, Key: key})
-	}
-	if !s.turnsToldDurably(ctx, old) {
-		return false
-	}
+	back = back[:0]
 	for _, g := range old {
-		s.retractSuperviseSignalLocked(g)
+		if s.retractSuperviseSignalLocked(g) && !fromDirective {
+			back = append(back, g)
+		}
+	}
+	if len(back) > 0 {
+		// Queued where a restart keeps it counted as told: taken out before any send began, nobody got it. Its
+		// reservation in the deduplication history goes first, or the same words would count as said when the
+		// judgment is put back; while that cannot be written the stop stays told, as the ledger has it.
+		if err := s.forgetWithdrawnStops(ctx, back); err != nil {
+			s.logf("task %s: could not release its queued stop's deduplication entry; it stays told: %v", todoID, err)
+		} else if !s.turnsWithdrawnDurably(ctx, back) {
+			s.logf("task %s: could not note that its queued stop was taken back; it stays told", todoID)
+		}
 	}
 	return true
 }
@@ -1203,6 +1330,9 @@ func (s *Service) signalReplacing(old *superviseSignal, g superviseSignal) bool 
 	}
 	if g.At.IsZero() {
 		g.At = time.Now()
+	}
+	if g.Rewound.IsZero() && s.turnSignalSuppressed(context.Background(), g) {
+		return false
 	}
 	s.restoreSupervisePending(context.Background())
 	g, allowed := s.taskResultReviewSignal(context.Background(), g)

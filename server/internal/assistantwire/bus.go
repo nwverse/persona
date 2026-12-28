@@ -12,6 +12,10 @@ import (
 // AssistantID is the bus identity the assistant connects as (a manager's token, hub/bustokens.go).
 const AssistantID = "assistant"
 
+// ConversationStartTimeout is the original budget for preparing and dispatching
+// a conversation. A hub that waits for a late receipt bounds the caller separately.
+const ConversationStartTimeout = 110 * time.Second
+
 // Capabilities a manager names in manager.hello's capabilities (stable names: never renamed or reused).
 const (
 	// CapabilitySessionHandoff prepares a side conversation from its source on the owning manager.
@@ -149,8 +153,10 @@ const (
 	// rows). The hub lists the todo_view feature only while every manager whose to-dos it merges names it; until then
 	// clients keep their own rules, and draw a row without `view` as before.
 	CapabilityTodoView = "todo_view"
-	// CapabilityTaskContracts names support for the Core Task wire contract. The manager reports its current
-	// experiment setting separately in Snapshot.TasksKernel.
+	// CapabilityTaskKernelReady seeds Snapshot.TasksKernel on a new connection.
+	// Managers with a conditional kernel must still wait for their first snapshot.
+	CapabilityTaskKernelReady = "tasks_kernel_ready_v1"
+	// CapabilityTaskContracts names support for the Core Task wire contract.
 	CapabilityTaskContracts = "tasks_contracts_v1"
 	// CapabilityTodoRevision: the manager answers GET /api/v1/todos/revision with a cheap validator for the full list's
 	// to-do writes and stable view classes (#13804). The hub lists todo_revision only while every manager whose to-dos it
@@ -455,11 +461,14 @@ type HTTPRequest struct {
 	// (WithHumanStart). Set by the hub on that route only, never from the request; an older hub never sends it.
 	Human bool `json:"human,omitempty"`
 	// ReplyInput marks a legacy authenticated app start for missing-reply recovery, as in SendParams.
-	ReplyInput bool                `json:"reply_input,omitempty"`
-	Method     string              `json:"method"`
-	Path       string              `json:"path"`
-	Query      string              `json:"query,omitempty"`
-	Header     map[string][]string `json:"header,omitempty"`
+	ReplyInput bool `json:"reply_input,omitempty"`
+	// WaitForStartReceipt tells the manager the hub owns the caller's deadline
+	// and can still record a late answer on this same relay. Older hubs omit it.
+	WaitForStartReceipt bool                `json:"wait_for_start_receipt,omitempty"`
+	Method              string              `json:"method"`
+	Path                string              `json:"path"`
+	Query               string              `json:"query,omitempty"`
+	Header              map[string][]string `json:"header,omitempty"`
 	// AcceptBodyGzip is set by the hub for buffered replies it can pass through to a gzip-capable app.
 	AcceptBodyGzip bool `json:"accept_body_gzip,omitempty"`
 	// BodyStream is set on MethodHTTPStreamed only, in place of Body: where the body comes from.
@@ -471,6 +480,9 @@ type HTTPRequest struct {
 // WithContext applies the trusted hub-authenticated fields of p onto ctx.
 func (p HTTPRequest) WithContext(ctx context.Context) context.Context {
 	ctx = WithHTTPRelayPrincipal(ctx, HTTPRelayPrincipal{Scopes: p.RouteScopes, ScopesKnown: p.RouteScopesKnown})
+	if p.WaitForStartReceipt {
+		ctx = WithStartReceiptWait(ctx)
+	}
 	if p.Caller != nil {
 		ctx = devicewire.WithCaller(ctx, *p.Caller)
 	}
