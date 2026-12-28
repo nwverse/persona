@@ -436,7 +436,7 @@ func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, liveIdx *recallLiveInver
 		// A changed catalog is itself a served-input revision. Its completion
 		// does not separately kick the publisher; changed already woke it.
 		if prevFP != nextFP {
-			a.changed(false, "recall_index_ready")
+			a.servedChanged(false, "recall_index_ready")
 		}
 	}
 	return shouldStore

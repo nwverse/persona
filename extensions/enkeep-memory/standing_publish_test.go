@@ -71,7 +71,7 @@ func publishServedState(a *app, c *curate.Curator, st *store.State) {
 }
 
 func (a *app) warmMemoryPoolForSnapshot(_ *store.State) {
-	a.changed(false, "test")
+	a.servedChanged(false, "test")
 	a.waitWarmPool()
 }
 
@@ -151,7 +151,7 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 	defer restore()
 
 	publishServedState(a, c, servedPublishState(9, "new"))
-	a.changed(false, "wire_places")
+	a.servedChanged(false, "wire_places")
 	select {
 	case <-entered:
 	case <-time.After(15 * time.Second):
@@ -200,7 +200,7 @@ func TestServedPublishInstallsBuiltSnapshotWhileBackgroundMoves(t *testing.T) {
 		<-release
 	}, nil)
 	defer restore()
-	a.changed(false, "curate")
+	a.servedChanged(false, "curate")
 	<-entered
 	publishServedState(a, c, servedPublishState(7, "newer-without-worker"))
 	close(release)
@@ -208,7 +208,7 @@ func TestServedPublishInstallsBuiltSnapshotWhileBackgroundMoves(t *testing.T) {
 	if got := a.publishedServed(""); got == nil || len(got.st.Entries) != 8 {
 		t.Fatalf("built background snapshot was not installed: %+v", got)
 	}
-	a.changed(false, "test")
+	a.servedChanged(false, "test")
 	a.waitWarmPool()
 	if got := a.publishedServed(""); got == nil || len(got.st.Entries) != 9 {
 		t.Fatalf("newer snapshot did not replace the installed one: %+v", got)
@@ -263,7 +263,7 @@ func TestServedPublishInvalidationBetweenVersionAndSnapshotAndBeforeSwap(t *test
 						a.invalidateMemoryCaches("mark_wrong")
 					}
 				})
-				a.changed(false, "test")
+				a.servedChanged(false, "test")
 				a.waitWarmPool()
 				restore()
 			}
@@ -295,7 +295,7 @@ func TestServedPublishInvalidationDuringBackgroundBuildNotInstalled(t *testing.T
 		}
 	}, nil)
 	defer restore()
-	a.changed(false, "curate")
+	a.servedChanged(false, "curate")
 	<-entered
 	a.invalidateMemoryCaches("mark_wrong")
 	readDone := make(chan struct{})
@@ -354,10 +354,10 @@ func TestServedPublishContinuousChangesInstallLatestAndNotifyOnce(t *testing.T) 
 			close(firstDone)
 		}
 	}
-	a.changed(false, "curate")
+	a.servedChanged(false, "curate")
 	<-entered
 	publishServedState(a, c, servedPublishState(6, "latest"))
-	a.changed(false, "curate")
+	a.servedChanged(false, "curate")
 	close(release)
 	select {
 	case <-firstDone:
@@ -448,7 +448,7 @@ func TestServedPublishRetriesAfterBuildFailure(t *testing.T) {
 		return fmt.Errorf("synthetic build failure")
 	}
 	publishServedState(a, c, servedPublishState(5, "retry"))
-	a.changed(false, "test")
+	a.servedChanged(false, "test")
 	select {
 	case <-first:
 	case <-time.After(5 * time.Second):
@@ -572,7 +572,7 @@ func TestRecallCatalogBuildsOnlyForItsOwnInputChanges(t *testing.T) {
 	if got := builds.Load(); got != 3 {
 		t.Fatalf("recall builds after three input changes = %d, want 3", got)
 	}
-	a.changed(false, "wire_places")
+	a.servedChanged(false, "wire_places")
 	a.scheduleRecallIndexBuild()
 	for i := 0; i < 5; i++ {
 		a.scheduleRecallIndexBuild()
@@ -809,7 +809,7 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 	}
 	storeVersion(0, 1)
 	storeVersion(1, 2)
-	a.changed(false, "test")
+	a.servedChanged(false, "test")
 	if a.publishedServed("") != old {
 		t.Fatal("catalog change dropped the published set before the background swap")
 	}
@@ -830,7 +830,7 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 	thirdFP := versionFPs[2]
 	publishServedState(a, c, servedPublishState(7, "latest-state"))
 	storeVersion(2, 3)
-	a.changed(false, "test")
+	a.servedChanged(false, "test")
 	close(release)
 	a.waitWarmPool()
 	latest := a.publishedServed("")

@@ -382,14 +382,14 @@ func (a *app) invalidateLocalMemoryCaches() {
 	if a == nil {
 		return
 	}
-	a.changed(true, "local")
+	a.servedChanged(true, "local")
 	a.logMemoryInvalidation("local", "local")
 }
 
 // changed is the only entry for served-input revisions. Immediate invalidation
 // clears every projection before dropping the published set; a background
 // refresh keeps that set readable until a newer candidate is installed.
-func (a *app) changed(invalidate bool, reason string) uint64 {
+func (a *app) servedChanged(invalidate bool, reason string) uint64 {
 	a.memCacheMu.Lock()
 	a.memCache.gen++
 	a.memCache.lastReason = normalizeInvalidationReason(reason)
@@ -442,7 +442,7 @@ func (a *app) invalidateMemoryCaches(reason ...string) {
 	if len(reason) > 0 {
 		why = reason[0]
 	}
-	version := a.changed(true, why)
+	version := a.servedChanged(true, why)
 	a.logMemoryInvalidation("memory", why)
 	// All local caches are invalidated before the hub event is queued. The notifier never calls
 	// Hub.Notify synchronously and never propagates a delivery failure.
@@ -2702,7 +2702,7 @@ func (a *app) markServedRefresh(reason string) {
 		return
 	}
 	a.logMemoryInvalidation("memory", reason)
-	a.changed(false, reason)
+	a.servedChanged(false, reason)
 }
 
 // frozenSelfCardSurface compiles the self-card/atlas surface for the current state and applies the
