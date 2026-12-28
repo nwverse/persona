@@ -676,6 +676,9 @@ func TestRecallCatalogBuildsOnlyForItsOwnInputChanges(t *testing.T) {
 	a.pubMu.Lock()
 	a.pubClosed = true
 	a.pubMu.Unlock()
+	if idx, live, _, _, _, status := a.buildRecallIndexFromSnapshotWithVersionCtx(context.Background()); idx == nil || live == nil {
+		t.Fatalf("direct recall build unusable: idx_nil=%t live_nil=%t status=%d", idx == nil, live == nil, status)
+	}
 	var builds atomic.Int32
 	a.onRecallIndexBuildStart = func() { builds.Add(1) }
 	waitForRecall := func(require bool) {
