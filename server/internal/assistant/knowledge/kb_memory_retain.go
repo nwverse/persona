@@ -338,6 +338,15 @@ func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, con
 	default:
 		return nil, kbwire.ErrSourceEventGap
 	}
+	if kind, id, ok := kb.SummarySourceEntity(string(ref.SourceID)); ok {
+		switch kind {
+		case kb.KindTopic, kb.KindDoc, kb.KindMeeting, kb.KindEvent, kb.KindRecording:
+			if e.ArchiveHidden(kind, id) || (pending != nil && pending.SharedWithWorkers) || kb.PrivateProfileLine(material.Content) || outboundtext.PrivacySignal(material.Content) || outboundtext.PrivacySignal(material.Context) {
+				c.retainStatus(position, "unavailable")
+				return nil, nil
+			}
+		}
+	}
 	if strings.ContainsRune(material.Content, 0) {
 		c.retainStatus(position, "invalid_content")
 		return nil, nil

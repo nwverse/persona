@@ -615,6 +615,9 @@ func (e *Engine) convergeHollowPair(kind, canonicalID, hollowID string, extra ..
 			st.invalidateItemAliases(next.Kind)
 		}
 		restoreWrittenEntity(after, &next)
+		if err := st.publishPrivateSummaryLocked(next.Kind, next.ID); err != nil {
+			return commit{}, err
+		}
 		removed := false
 		if hollow != nil {
 			pathHollow := st.entityPath(hollow.Kind, hollow.ID)

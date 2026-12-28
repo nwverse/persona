@@ -43,6 +43,23 @@ func TestProjectSummaryUpgradeUsesSeparateSharedSegment(t *testing.T) {
 	}
 }
 
+func TestPrivateSummaryRoutes(t *testing.T) {
+	grant := retainGrant{consumer: "writer", binding: &Binding{Contribution: "memory", Dataset: "default"}}
+	event, m := retainEvent(3, "third", "Text")
+	m.Ref.Kind, m.Ref.Day = kbwire.SourceSummary, ""
+	for source, topic := range map[kbwire.SourceID]string{"topic:atlas": "atlas", "doc:atlas": "", "event:atlas": "", "meeting:atlas": "", "recording:atlas": "", "other:atlas": ""} {
+		m.Ref.SourceID = source
+		p := retainParams(grant, event, m)
+		if p.Topic != topic || p.Project != "" || p.Visibility != "private" || p.Scope.Kind != "global" || p.SourceRef.ID != string(source) || p.SourceRef.Revision != 3 || p.OperationID != retainParams(grant, event, m).OperationID {
+			t.Fatal(p)
+		}
+	}
+	m.Ref.SourceID, m.Ref.Kind = "topic:atlas", ""
+	if p := retainParams(grant, event, m); p.Topic != "" {
+		t.Fatal(p)
+	}
+}
+
 func TestRetainSourceLabels(t *testing.T) {
 	grant := retainGrant{consumer: "example", binding: &Binding{Contribution: "memory", OwnerID: "test-owner", Dataset: "default"}}
 	event, m := retainEvent(1, "revision", "rule")

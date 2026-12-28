@@ -45,6 +45,11 @@ func (s *Store) retainClassification(material kbwire.RetainMaterial) ([]string, 
 		return item.SensitiveCategories, material.SharedWithWorkers == SharedRemember(item) && RememberSource(item) == string(ref.SourceID) && item.Revision == ref.Revision && sourceDigest([]byte(item.Content)) == ref.Digest, nil
 	case kbwire.SourceSummary:
 		kind, id, ok := SummarySourceEntity(string(ref.SourceID))
+		switch kind {
+		case KindDoc, KindMeeting, KindEvent, KindTopic, KindRecording:
+			current, err := s.currentSummaryLocked(ref)
+			return current.Categories, current.Ref.Equal(ref) && current.ArchiveSource == material.ArchiveSource && current.Connector == material.Connector && !material.SharedWithWorkers && material.Project == "", err
+		}
 		if !ok {
 			return nil, false, nil
 		}

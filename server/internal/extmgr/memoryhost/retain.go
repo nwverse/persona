@@ -167,6 +167,11 @@ func retainParams(grant retainGrant, event kbwire.DurableEvent, material kbwire.
 		project = slug
 	}
 	var topic string
+	if ref.Kind == kbwire.SourceSummary {
+		if slug, ok := strings.CutPrefix(source, "topic:"); ok {
+			topic = slug
+		}
+	}
 	if slug, ok := strings.CutPrefix(source, "entity:topics:"); ok {
 		topic = slug
 	}

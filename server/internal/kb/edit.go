@@ -282,6 +282,9 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 			entityHasStyle = entity.CommunicationStyle != ""
 		}
 		t.Persisted = true
+		if !manual && (kind == KindDoc || kind == KindMeeting || kind == KindEvent) {
+			err = s.publishPrivateSummaryLocked(kind, id)
+		}
 	}
 	return changed && err == nil, err
 }
@@ -509,6 +512,9 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 			// Count the write while metaMu is held so readers observing the new summary also see a newer MutationVersion.
 			s.bumpMutationVersion()
 		}
+	}
+	if err == nil && (kind == KindRecording || kind == KindTopic) {
+		err = s.publishPrivateSummaryLocked(kind, id)
 	}
 	metaChanged := false
 	if err == nil && changed && kind == KindProject {

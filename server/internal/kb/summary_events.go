@@ -15,7 +15,7 @@ import (
 // bytes, so the coordinate uses the singular kind and the canonical ID instead of the full summary path.
 func SummarySourceEntity(source string) (kind, id string, ok bool) {
 	prefix, id, ok := strings.Cut(source, ":")
-	if !ok || id == "" || SafeID(id) != id {
+	if len(source) > 128 || !ok || id == "" || SafeID(id) != id {
 		return "", "", false
 	}
 	switch prefix {
@@ -23,6 +23,9 @@ func SummarySourceEntity(source string) (kind, id string, ok bool) {
 		return KindProject, id, true
 	case "chat":
 		return KindChat, id, true
+	}
+	if kind := privateSummaryKind(prefix); kind != "" {
+		return kind, id, true
 	}
 	return "", "", false
 }
@@ -117,6 +120,8 @@ func (s *Store) readSummaryLocked(source string) (kbwire.RetainMaterial, error) 
 		material.Connector, material.ArchiveSource = chat.Connector, chat.Source
 		material.Context = kbwire.RetainContext("Conversation summary", chat.Name)
 		material.Categories = chat.SensitiveCategories
+	default:
+		return s.privateSummaryLocked(kind, id, ref)
 	}
 	path := s.path(kind, id, "summary.md")
 	raw, ok, err := readRegularFileStrict(path)
@@ -128,11 +133,15 @@ func (s *Store) readSummaryLocked(source string) (kbwire.RetainMaterial, error) 
 		return kbwire.RetainMaterial{}, err
 	}
 	ref.ObservedAt = info.ModTime().UTC()
+	return summaryRevision(material, ref, raw), nil
+}
+
+func summaryRevision(material kbwire.RetainMaterial, ref kbwire.DurableSourceRef, raw []byte) kbwire.RetainMaterial {
 	ref.Digest = sourceDigest(raw)
 	// An unchanged write keeps the file's revision. A later return to the same text is a new event.
 	ref.SourceRevision = kbwire.SourceRevision(fmt.Sprintf("%d-%s", ref.ObservedAt.UnixNano(), ref.Digest))
 	material.Ref, material.Content = ref, string(raw)
-	return material, nil
+	return material
 }
 
 // Publish only the body of the authenticated edit. Other timeline lines can

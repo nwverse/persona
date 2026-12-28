@@ -124,6 +124,14 @@ func (e *Engine) applyUser(kind, id string, u UserUpdate, retain bool) (string, 
 			return saved, fmt.Errorf("saved project log but its durable memory event failed: %w", err)
 		}
 	}
+	if err == nil && retain && !u.LocalOnly && (u.Note != "" || (kind == KindTopic && u.Name != "")) {
+		switch kind {
+		case KindTopic, KindDoc, KindMeeting, KindEvent:
+			if err := e.Store.publishPrivateEdit(kind, saved, u.Update); err != nil {
+				return saved, err
+			}
+		}
+	}
 	return saved, err
 }
 

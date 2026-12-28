@@ -1348,7 +1348,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			if err != nil {
 				return "", err
 			}
-			if err := e.Store.writeTopicSummary(t, f.Points); err != nil {
+			if err := e.Store.saveTopicSummary(t, f.Points); err != nil {
 				return "", err
 			}
 		}
