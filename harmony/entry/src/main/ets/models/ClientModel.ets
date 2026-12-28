@@ -17,7 +17,7 @@ import type { FollowUpDeliveryOptions, FollowUpSendPlan } from '../core/FollowUp
 import { turnChangesFromWork } from '../core/WorkPresentation';
 import type { HarmonyManagerCapabilitiesEntry } from '../core/IntegrationsV2';
 import type { ShareHandoffClaim, ShareHandoffEnvelope } from '../core/ShareExtensionFlow';
-import { PendingContinuationDraft, matchesPendingContinuationDraft, matchesPendingShareDraft, PhoneListRead, defaultClientTodosV2Prefs, emptyColdStartMetrics, formatColdStartMetricsSummary, managerHeaderMap, parseAssistantLabsSeen, resolveClientTodosV2Prefs } from './ClientBootstrap';
+import { PendingContinuationDraft, matchesPendingContinuationDraft, matchesPendingShareDraft, PhoneListRead, defaultClientTodosV2Prefs, emptyColdStartMetrics, formatColdStartMetricsSummary, managerHeaderMap, parseAssistantLabsSeen, resolveClientTodosV2Prefs, bindClientHook, subscribeClientHook } from './ClientBootstrap';
 import type { CachedComputerStatus, ClientTodosV2AttentionPrefs, ClientViewLease, ColdStartMetrics, DevicePreferenceChange, ExpandedAttachmentList, SidebarChatTotal, WidgetTodoToggleResult } from './ClientBootstrap';
 import type { BotmuxAttachmentMeta, BotmuxDisplayMode, BotmuxMessage } from '../core/BotmuxPresentation';
 import type { BackgroundRound } from '../core/BackgroundActivity';
@@ -254,25 +254,18 @@ export class ClientModel {
     return this.sessionPairing === undefined ? undefined : (this.sessionPairing === this.pairingRevision() ? this.sessionGeneration : '');
   }
   private static forgetHooks: Set<(hubId: string, context: common.Context) => Promise<void>> = new Set();
-  static registerForgetHook(hook: (hubId: string, context: common.Context) => Promise<void>): void {
-    ClientModel.forgetHooks.add(hook);
-  }
+  static registerForgetHook(hook: (hubId: string, context: common.Context) => Promise<void>): void { subscribeClientHook(ClientModel.forgetHooks, hook); }
   private static statusHooks: Set<(pendingCount: number, workingCount: number, context: common.Context) => void> = new Set();
-  static registerStatusHook(hook: (pendingCount: number, workingCount: number, context: common.Context) => void): void {
-    ClientModel.statusHooks.add(hook);
-  }
+  static registerStatusHook(hook: (pendingCount: number, workingCount: number, context: common.Context) => void): void { subscribeClientHook(ClientModel.statusHooks, hook); }
   private static memoryTrimHooks: Set<(level: number) => void> = new Set();
-  static registerMemoryTrimHook(hook: (level: number) => void): void {
-    ClientModel.memoryTrimHooks.add(hook);
-  }
+  static registerMemoryTrimHook(hook: (level: number) => void): void { subscribeClientHook(ClientModel.memoryTrimHooks, hook); }
   private static activePaneCountProvider: (() => number) | undefined = undefined;
   static registerActivePaneCountProvider(provider: (() => number) | undefined): void {
     ClientModel.activePaneCountProvider = provider;
+    if (provider) bindClientHook(provider, (): void => { if (ClientModel.activePaneCountProvider === provider) ClientModel.activePaneCountProvider = undefined; });
   }
   private static modelSyncHooks: Set<(model: ClientModel, context: common.Context) => void> = new Set();
-  static registerModelSyncHook(hook: (model: ClientModel, context: common.Context) => void): void {
-    ClientModel.modelSyncHooks.add(hook);
-  }
+  static registerModelSyncHook(hook: (model: ClientModel, context: common.Context) => void): void { subscribeClientHook(ClientModel.modelSyncHooks, hook); }
   private notifyModelSyncHooks(): void {
     if (!this.context || this.detached) return;
     for (const hook of ClientModel.modelSyncHooks) {
@@ -2985,6 +2978,7 @@ export class ClientModel {
   }
   updateDraft(text: string): void { this.messaging.updateDraft(text); }
   async persistDraft(): Promise<void> { return this.messaging.persistDraft(); }
+  queueDraftStore(): ChatDraftStore { return new ChatDraftStore(this.local); }
   async restoreLocalDelivery(): Promise<void> { return this.messaging.restoreLocalDelivery(); }
   private restoreOutbox(generation: number, scope: string): Promise<void> {
     return this.messaging.restoreOutbox(generation, scope);
@@ -3316,6 +3310,7 @@ export class ClientModel {
     const matched = this.localMessages.filter((entry: ChatOutboxEntry): boolean => entry.target === target &&
       (this.echoedMessages.has(entry.id) || echoedLower.has(entry.id.trim().toLowerCase()) || heldIds.has(entry.id)));
     this.publishMessages();
+    if (this.offlineQueueItems.length) void this.messaging.reconcileOfflineReceipts(scope, target, echoedLower, heldIds);
     if (matched.length) {
       Promise.all(matched.map((entry: ChatOutboxEntry): Promise<void> => this.completeLocalDelivery(entry, scope, repo, generation))).then(async (): Promise<void> => {
         if (!current()) return;
@@ -4129,10 +4124,7 @@ export class ClientModel {
   insertDraftText(snippet: string): void {
     const clean = (snippet || '').trim();
     if (!clean) return;
-    const next = this.draft.trim() ? (this.draft.trimEnd() + '\n' + clean) : clean;
-    if (utf8Bytes(next) > 100000) return;
-    this.draft = next;
-    this.draftRevision = util.generateRandomUUID();
+    this.updateDraft(this.draft.trim() ? (this.draft.trimEnd() + '\n' + clean) : clean);
   }
 
   async createTodoFromText(
@@ -4149,6 +4141,7 @@ export class ClientModel {
   async applyWidgetTodoToggle(todoId: string, done: boolean, manager: string = ''): Promise<WidgetTodoToggleResult> {
     return this.resources.applyWidgetTodoToggle(todoId, done, manager);
   }
+  async applyPendingWidgetTodoToggle(todoId: string, done: boolean, manager: string, claim: (proposed: string, replacing: string) => Promise<string>, admit?: () => boolean): Promise<WidgetTodoToggleResult> { return this.resources.applyWidgetTodoToggle(todoId, done, manager, claim, admit); }
   @Trace interruptPendingKey: string = '';
   private interruptIdentity(): string { return JSON.stringify([this.generation, this.target()]); }
   /** A turn is running. A row the hub reports as working only because of background work (background_working) has
@@ -4945,6 +4938,7 @@ export class ClientModel {
       try {
         const result = await repo.call('/api/v1/ops/' + segment(record.id));
         if (!current()) return;
+        if (record.path === '/api/v1/mail/send' && !repo.mutations?.ownsReceipt(record.id, record.path, result)) continue;
         const state = Wire.text(result, 'state');
         if (['done', 'failed', 'unknown', 'pending'].includes(state)) {
           const journal = repo.mutations;
@@ -4979,6 +4973,7 @@ export class ClientModel {
       try {
         const result = await repo.call('/api/v1/ops/' + segment(id)); if (!current()) return;
         const state = Wire.text(result, 'state'), record = repo.mutations?.blocked().find((item: MutationRecord): boolean => item.id === id);
+        if (record?.path === '/api/v1/mail/send' && !repo.mutations?.ownsReceipt(id, record.path, result)) return;
         if (state !== 'unknown') {
           if (record && ['done', 'failed', 'pending'].includes(state)) await repo.mutations?.finish(record, state);
           if (current() && (state === 'done' || state === 'failed')) await this.reconcileForwardReceipts(new Set<string>(), record ? [record] : []);
@@ -5049,27 +5044,41 @@ export class ClientModel {
   }
   private captureViewPath(path: string): ClientViewLease {
     const local = this.local, epoch = local.revision(path);
-    const valid = (): boolean => local.accepts(path, epoch);
+    let session: Object | undefined = local.storageSession?.();
+    const resolve = (): LocalStore => {
+      if (typeof local.storageSession !== 'function') return local;
+      const currentSession = local.storageSession();
+      if (session !== undefined && currentSession !== session) throw new Error('request_updated');
+      if (local.storageSession(true)) { session = local.storageSession(true); return local; }
+      const peer = typeof local.activeHandle === 'function' ? local.activeHandle() : undefined;
+      if (peer && peer.storageSession(true) && (session === undefined || peer.storageSession() === session)) {
+        session = peer.storageSession(true);
+        return peer;
+      }
+      throw new Error('storage_unavailable');
+    };
+    const valid = (): boolean => local.accepts(path, epoch) &&
+      (typeof local.storageSession !== 'function' || session === undefined || local.storageSession() === session);
     return { storageOwner: local.storageOwner?.() || local, storageKey: path, epoch: epoch, valid: valid,
       read: async (): Promise<string> => {
         if (!valid()) throw new Error('request_updated');
-        const result = await local.get(path);
+        const result = await resolve().get(path);
         if (!valid()) throw new Error('request_updated');
         return result;
       },
       write: async (value: string): Promise<void> => {
         if (!valid()) throw new Error('request_updated');
-        await local.put(path, value, epoch);
+        await resolve().put(path, value, epoch);
         if (!valid()) throw new Error('request_updated');
       },
       compareAndWrite: async (expected: string, value: string, guard?: () => boolean): Promise<void> => {
         const writes = new Map<string, string>(); writes.set(path, value);
         const prior = new Map<string, string>(); prior.set(path, expected);
         const admitted = (): boolean => valid() && (!guard || guard());
-        await local.updateRecords(path, epoch, writes, [], admitted, prior);
+        await resolve().updateRecords(path, epoch, writes, [], admitted, prior);
       },
       clearIfUnchanged: async (expected: string, guard?: () => boolean): Promise<void> => {
-        if (valid() && (!guard || guard())) await local.remove(path, epoch, expected, guard);
+        if (valid() && (!guard || guard())) await resolve().remove(path, epoch, expected, guard);
       } };
   }
   async saveView(key: string, value: string, expectedEpoch: number = this.viewRevision(key)): Promise<void> { await this.local.put(this.viewKey(key), value, expectedEpoch); }
@@ -5324,7 +5333,7 @@ export class ClientModel {
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       if (!row.id) continue;
-      const data = row.data();
+      const data = row.readData();
       const body = Wire.text(data, 'content') || Wire.text(data, 'summary') || Wire.text(data, 'body') || row.detail || '';
       items.push({
         itemId: row.id,
@@ -5339,12 +5348,13 @@ export class ClientModel {
   }
 
   async searchLocalArchive(query: string, scopeKind: 'chats' | 'agents' | 'all' = 'all'): Promise<ArchiveSearchHit[]> {
+    const generation = this.connectionGeneration(), modelScope = this.scope();
+    if (!this.archiveStore.isOpen() && typeof this.archiveStore.ensureOpen === 'function' && (!(await this.archiveStore.ensureOpen()) || !this.owns(generation, modelScope))) return [];
     const scope = this.archiveScope();
     if (!scope || !this.archiveStore.isOpen() || !this.archiveStore.isScopeCurrent(scope)) return [];
-    const kinds: ArchiveSearchKind[] = scopeKind === 'agents'
-      ? ['conversation', 'message']
-      : ['conversation', 'message', 'knowledge'];
+    const kinds: ArchiveSearchKind[] = scopeKind === 'agents' ? ['conversation', 'message'] : ['conversation', 'message', 'knowledge'];
     const hits = await this.archiveStore.search(scope, query, { kinds, limit: 30 });
+    if (!this.owns(generation, modelScope)) return [];
     if (scopeKind === 'all') return hits;
     return hits.filter((hit: ArchiveSearchHit): boolean => {
       if (hit.kind === 'knowledge') return scopeKind === 'chats';

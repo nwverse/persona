@@ -59,6 +59,18 @@ export class LocalStore {
     if (!epochs) { epochs = new Map<string, number>(); LocalStore.epochs.set(this.name, epochs); }
     return epochs;
   }
+  // Unlike the purge epochs, this identity expires when the last handle closes.
+  storageSession(requireOpenHandle: boolean = false): Object | undefined {
+    return requireOpenHandle && !this.store ? undefined : LocalStore.openStores.get(this.name);
+  }
+  // Return this handle while open, or another open handle sharing the same database session.
+  activeHandle(): LocalStore | undefined {
+    if (this.store) return this;
+    const open = LocalStore.openStores.get(this.name);
+    if (!open) return undefined;
+    for (const peer of open) if (peer.store) return peer;
+    return undefined;
+  }
   private pendingWrites(): Promise<void> { return LocalStore.writes.get(this.name) || Promise.resolve(); }
   private queue(action: () => Promise<void>): Promise<void> {
     const write = this.pendingWrites().then(action); LocalStore.writes.set(this.name, write.catch(() => {})); return write;
