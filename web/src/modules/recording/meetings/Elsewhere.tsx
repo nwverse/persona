@@ -96,6 +96,8 @@ export function endElsewhere(id: string, here = false): Promise<"ended" | "stopp
   const existing = endingRequests.get(id);
   if (existing) return existing;
   if (here) askTabToEnd(id);
+  // Registered before any settlement (including a synchronous throw inside the async body): the identity check in
+  // `finally` removes only this request, never a newer one registered for the same id.
   const req = (async (): Promise<"ended" | "stopping" | null> => {
     try {
       const r = await api<{ state?: string }>(`/recordings/${encodeURIComponent(id)}/stop`, { method: "POST" });
@@ -111,11 +113,12 @@ export function endElsewhere(id: string, here = false): Promise<"ended" | "stopp
       toast(t(stopUnknown(e) ? "recording.meet_end_old_hub" : "recording.meet_end_failed"), "error");
       rereads.forEach((f) => f());
       return null;
-    } finally {
-      if (endingRequests.get(id) === req) endingRequests.delete(id);
     }
   })();
   endingRequests.set(id, req);
+  void req.finally(() => {
+    if (endingRequests.get(id) === req) endingRequests.delete(id);
+  });
   return req;
 }
 

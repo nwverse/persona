@@ -248,6 +248,27 @@ describe("elsewhere polling and stop concurrency fencing", () => {
     expect(host.querySelector('[data-testid="meeting-elsewhere"]')).toBeNull();
   });
 
+  it("clears the in-flight entry once the stop settles so the same id can be ended again", async () => {
+    let resolveStop!: (v: unknown) => void;
+    hub.answer = (path: string) => {
+      if (path.endsWith("/stop")) return new Promise((resolve) => { resolveStop = resolve; });
+      return { now: [] };
+    };
+    const first = endElsewhere(phone.id);
+    expect(endElsewhere(phone.id)).toBe(first);
+    await act(async () => resolveStop({ state: "ended" }));
+    await act(async () => { await first; });
+    // the settled request must not linger in the map and dedupe later stops
+    const second = endElsewhere(phone.id);
+    expect(second).not.toBe(first);
+    const stops = hub.asked.filter((a) => (a as string[])[0].endsWith("/stop"));
+    expect(stops).toHaveLength(2);
+    await act(async () => resolveStop({ state: "ended" }));
+    await act(async () => { await second; });
+    // flush the reread timers scheduled by "ended" before later tests swap to fake timers
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+  });
+
   it("preserves monotonic latest-poll and stop-dedup invariants across bounded deterministic seeded interleavings", async () => {
     interface Deferred<T = unknown> {
       promise: Promise<T>;
