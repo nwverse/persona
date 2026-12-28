@@ -18,7 +18,8 @@ import (
 var strongSystems = []string{
 	"hive", "hadoop", "spark", "flink", "mapreduce", "yarn", "dorado", "airflow", "azkaban", "oozie",
 	"dolphinscheduler", "dagster", "prefect", "jenkins", "github actions", "gitlab ci", "circleci", "circle ci",
-	"teamcity", "buildkite", "azure pipelines", "codepipeline", "codebuild", "cloud build",
+	"teamcity", "buildkite", "azure pipelines",
+	"codepipeline", "codepipelines", "codebuild", "codebuilds", "cloud build", "cloud builds",
 	"argo workflow", "argo workflows",
 	"tekton", "cicd", "jira", "servicenow",
 	"external script", "external scripts", "external job", "external jobs", "external task", "external tasks",
@@ -38,7 +39,7 @@ var jobWords = []string{
 
 // waitMarkers frame the job as the thing being waited for.
 var waitMarkers = []string{
-	"wait for", "waits for", "waiting for", "waited for", "awaiting", "await ", "awaits",
+	"wait for", "waits for", "waiting for", "waited for", "awaiting", "await", "awaits", "awaited",
 	"blocked on", "blocked by", "pending", "waiting on", "waits on",
 	"wait until", "waits until", "waiting until", "wait till", "waits till", "waiting till",
 	"等待", "等", "待", "等候", // i18n-ignore: literal match data
@@ -55,9 +56,9 @@ var activeMarkers = []string{
 var terminalMarkers = []string{
 	"finish", "finishes", "finishing", "finished",
 	"complete", "completes", "completing", "completed",
-	"success", "successes", "successful", "successfully", "succeed", "succeeds", "succeeded",
+	"success", "successes", "successful", "successfully", "succeed", "succeeds", "succeeding", "succeeded",
 	"pass", "passes", "passing", "passed",
-	"green", "result", "results",
+	"green", "result", "results", "resulting", "resulted",
 	"完成", "结束", "跑完", "跑好", "通过", "成功", "结果", "就绪", // i18n-ignore: literal match data
 }
 

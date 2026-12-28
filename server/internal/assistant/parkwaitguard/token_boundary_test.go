@@ -108,6 +108,11 @@ func TestInflectedMarkersAndHTTPSPreserved(t *testing.T) {
 		{"https word", "Waiting for approval on the HTTPS portal", "", ""},
 		{"plural reviewers", "Waiting for approvals from reviewers", "", ""},
 		{"plural permissions", "Waiting for approval on the requested permissions", "", ""},
+		{"accessing database", "Waiting for approval for accessing the database", "", ""},
+		{"accessed resource", "Waiting for approval before the secret is accessed", "", ""},
+		{"ticketing system", "Waiting for approval in the ticketing queue", "", ""},
+		{"externally managed", "Waiting for approval from an externally managed flow", "", ""},
+		{"permissioning workflow", "Waiting for approval in the permissioning queue", "", ""},
 	}
 	for _, tc := range exempt {
 		t.Run(tc.name, func(t *testing.T) {
@@ -126,6 +131,10 @@ func TestInflectedMarkersAndHTTPSPreserved(t *testing.T) {
 		"Wait until tomorrow when the pipeline succeeds",
 		"Waiting for external jobs to finish",
 		"Waiting for argo workflows to complete",
+		"Waiting for cloud builds",
+		"Waiting for cloud builds to finish",
+		"Waiting for codebuilds to settle",
+		"Waiting for codepipelines to settle",
 	}
 	for _, text := range externalJobs {
 		if !ExternalJobText(text) {
@@ -137,7 +146,10 @@ func TestInflectedMarkersAndHTTPSPreserved(t *testing.T) {
 func TestLatinTokenBoundaryProperty(t *testing.T) {
 	latinStrong := []string{"hive", "spark", "flink", "yarn", "prefect", "jira", "oozie", "cicd"}
 	inflectedDecisions := []string{"approvals", "decisions", "rulings", "sign-offs", "signoffs"}
-	pluralExternals := []string{"tickets", "issues", "cards", "https://approvals.example.invalid/1", "permissions", "reviewers"}
+	pluralExternals := []string{
+		"tickets", "issues", "cards", "https://approvals.example.invalid/1",
+		"permissions", "reviewers", "accessing the database", "ticketing queue", "externally managed flow",
+	}
 	inflectedTerminals := []string{"finishes", "results", "completes", "passes", "succeeds"}
 	rapid.Check(t, func(rt *rapid.T) {
 		tok := rapid.SampledFrom(latinStrong).Draw(rt, "tok")
