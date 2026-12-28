@@ -43,6 +43,34 @@ func TailcatNode(dials *atomic.Int32) func(context.Context) (net.Conn, error) {
 	}
 }
 
+// Registration models an address-keyed client. A stale dial waits for its
+// deadline. Evicting an already empty cache has no effect.
+type Registration struct {
+	registered atomic.Bool
+	resets     atomic.Int32
+	Delay      DelayedWrites
+}
+
+func (r *Registration) Reset() {
+	if r.registered.Swap(false) {
+		r.resets.Add(1)
+	}
+}
+
+func (r *Registration) Resets() int32 { return r.resets.Load() }
+
+func (r *Registration) Dial(ctx context.Context, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	if r.registered.Swap(true) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	conn, err := dial(ctx)
+	if err != nil || r.Resets() != 0 {
+		return conn, err
+	}
+	return r.Delay.Wrap(conn), nil
+}
+
 // DelayedWrites models a nonzero scheduling delay after the heartbeat tick.
 type DelayedWrites struct {
 	enabled atomic.Bool

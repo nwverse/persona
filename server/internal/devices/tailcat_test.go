@@ -334,31 +334,21 @@ func TestBusyConnectionIsKept(t *testing.T) {
 // Model one cached registration per server lifetime. A stale dial gets no
 // reply until its deadline, even if the replacement is already serving.
 func TestTailcatRegistrationAfterLoss(t *testing.T) {
-	for _, loss := range []string{"restart", "missed heartbeats", "unannounced disconnect"} {
+	for _, loss := range []string{"restart", "missed heartbeats", "resumable silence", "unannounced disconnect"} {
 		t.Run(loss, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				d := newTestDevices(t)
 				m := newMachine(d, MachineConfig{ID: "probe", Kind: "tailcat", TailcatAddr: "tc-test"})
 				m.timings.checkEvery = 21 * time.Second // longer than the ping deadline
-				n := &residentNode{}
+				// A resumable peer's stale-frame monitor fires before the second ping.
+				n := &residentNode{noResume: loss == "missed heartbeats"}
+				d.jitterFn = func(time.Duration) time.Duration { return 0 }
 				connected, resumed := make(chan struct{}, 2), make(chan struct{}, 2)
 				d.opts.OnConnected = func(string) { connected <- struct{}{} }
 				d.opts.OnResumed = func(string) { resumed <- struct{}{} }
-				var registered atomic.Bool
-				var resets atomic.Int32
-				delay := &devicestest.DelayedWrites{}
-				m.resetTailcat = func() { resets.Add(1); registered.Store(false) }
-				m.dialTailcat = func(ctx context.Context) (net.Conn, error) {
-					if registered.Swap(true) {
-						<-ctx.Done()
-						return nil, ctx.Err()
-					}
-					if resets.Load() != 0 {
-						return n.dial(ctx)
-					}
-					conn, err := n.dial(ctx)
-					return delay.Wrap(conn), err
-				}
+				cache := &devicestest.Registration{}
+				m.resetTailcat = cache.Reset
+				m.dialTailcat = func(ctx context.Context) (net.Conn, error) { return cache.Dial(ctx, n.dial) }
 				d.addEntry(m)
 				t.Cleanup(func() {
 					n.mu.Lock()
@@ -388,9 +378,16 @@ func TestTailcatRegistrationAfterLoss(t *testing.T) {
 					peer.Close(net.ErrClosed)
 					n.cut()
 				case "missed heartbeats":
-					limit = 2*m.timings.checkEvery + 21*time.Second
+					ready, limit = connected, 2*m.timings.checkEvery+21*time.Second
+					n.mu.Lock()
+					old := n.conn
+					n.mu.Unlock()
+					defer old.Close() // a fresh peer does not retire the old node's silent reader
 					n.die()
-					delay.Enable()
+					cache.Delay.Enable()
+				case "resumable silence":
+					limit = 2 * m.timings.checkEvery
+					n.die()
 				case "unannounced disconnect":
 					n.cut()
 				}
@@ -403,11 +400,11 @@ func TestTailcatRegistrationAfterLoss(t *testing.T) {
 					t.Fatal(err)
 				}
 				attempts, fresh := n.counts()
-				if loss == "missed heartbeats" && delay.Count() < 2 {
+				if n.noResume && cache.Delay.Count() < 2 {
 					t.Fatal("expected two delayed probe writes")
 				}
-				if attempts != 2 || resets.Load() != 1 || (fresh == 2) != (loss == "restart") || time.Since(start) >= limit {
-					t.Fatalf("recovery took %s, transports=%d fresh=%d", time.Since(start), attempts, fresh)
+				if attempts != 2 || cache.Resets() != 1 || (fresh == 2) != (ready == connected) || time.Since(start) >= limit {
+					t.Fatalf("recovery took %s, transports=%d fresh=%d resets=%d", time.Since(start), attempts, fresh, cache.Resets())
 				}
 			})
 		})
