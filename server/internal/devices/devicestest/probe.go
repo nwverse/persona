@@ -40,13 +40,13 @@ type ProbeNode struct {
 	Dialer    *tunnel.Dialer
 }
 
-// The fixture owns every endpoint, session and receipt. It accepts no target
-// from the environment and never starts a launcher or installs a binary.
 type probeConnection struct {
 	*rpc.Peer
 	transport net.Conn
 }
 
+// The fixture owns every endpoint, session and receipt. It accepts no target
+// from the environment and never starts a launcher or installs a binary.
 type updateProbe struct {
 	node        ProbeNode
 	session     string

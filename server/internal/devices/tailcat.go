@@ -202,7 +202,7 @@ func (m *Machine) watchTailcat(ctx context.Context, c *nodeConn) {
 			}
 			if misses++; misses >= 2 {
 				m.tailcatReset()
-				if peer.Lose(errors.New("tailcat: no answer to two pings")) { // the node keeps the connection (resume.go)
+				if c.pipe().activity != activity || peer.Lose(errors.New("tailcat: no answer to two pings")) { // the node keeps the connection (resume.go)
 					m.d.logf("[%s] tailcat: no answer to two pings, resuming on a new transport", m.cfg.ID)
 					misses = 0
 					continue
