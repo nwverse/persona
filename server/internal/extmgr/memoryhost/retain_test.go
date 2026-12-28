@@ -122,16 +122,6 @@ func TestPrivateSummaryCoordinatesKeepTopicIsolated(t *testing.T) {
 	}
 }
 
-type supersedeGrantStore struct{}
-
-func (supersedeGrantStore) Setting(context.Context, string, any) (bool, error) {
-	return false, nil
-}
-
-func (supersedeGrantStore) UpdateSetting(context.Context, string, func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
-	return nil, fmt.Errorf("unexpected settings write during supersede")
-}
-
 func TestPrivateSummarySupersedeGrant(t *testing.T) {
 	const legacy, writer = "qa-legacy", "qa-withdraw"
 	f := newMemoryMethodFixture(t, map[string]string{
@@ -141,7 +131,7 @@ func TestPrivateSummarySupersedeGrant(t *testing.T) {
 	h := f.manager
 	h.started = func() bool { return true }
 	h.member = func() bool { return false }
-	h.store = supersedeGrantStore{}
+	h.store = readOnlyRetainStore{}
 	bind := func(id string, write bool) {
 		t.Helper()
 		f.replaceRuntime(id)
@@ -183,5 +173,66 @@ func TestPrivateSummarySupersedeGrant(t *testing.T) {
 	bind(writer, false)
 	if err := h.SupersedeMemorySummary(t.Context(), consumer, ev, ev.SourceRefs[0]); err == nil || calls != 1 {
 		t.Fatal("revoked grant accepted", err)
+	}
+}
+
+type readOnlyRetainStore struct{}
+
+func (readOnlyRetainStore) Setting(context.Context, string, any) (bool, error) { return false, nil }
+
+func (readOnlyRetainStore) UpdateSetting(context.Context, string, func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	panic("summary withdrawal must not modify purge settings")
+}
+
+func TestSupersedeSummaryRequiresDeclaredWriterAndSendsOnlyCoordinates(t *testing.T) {
+	for _, mode := range []string{"retain", "supersede"} {
+		t.Run(mode, func(t *testing.T) {
+			h := testService(t)
+			h.store = readOnlyRetainStore{}
+			methods := `["retain"]`
+			if mode == "supersede" {
+				methods = `["retain","experimental_supersede"]`
+			}
+			const id = "qa-memory"
+			h.sources.registry = memorySourceRegistry(t, map[string]string{
+				id: fmt.Sprintf(`{"memory_sources":[{"id":"memory","name":"Memory","methods":%s}]}`, methods),
+			})
+			record := h.sources.registry.SnapshotExact(id).Record
+			h.sources.tracker.ReplaceEngines(&Config{Primary: &Binding{
+				Extension: id, Contribution: "memory", Dataset: "sample", OwnerID: "example-owner",
+				MemoryInstallation: Installation{InstalledAt: record.InstalledAt, PermissionDigest: record.GrantedDigest},
+				Write:              true, Spaces: []string{"main"}, TimeoutMS: 1000,
+				WriteVisibility: []string{kbwire.RetainArchiveVisibility, kbwire.RetainWorkerVisibility},
+			}})
+			consumer := h.MemoryRetainConsumer()
+			event, m := retainEvent(7, "new", "blocked text")
+			ref := m.Ref
+			ref.Kind, ref.SourceID, ref.Day = kbwire.SourceSummary, "project:atlas", ""
+			event.SourceRefs[0] = ref
+			var calls []RetainParams
+			h.sources.tracker.BindCaller(func(string) Caller {
+				return memoryEngineCaller(func(_ context.Context, method string, params, out any) error {
+					p := params.(RetainParams)
+					if method != "memory.experimental_supersede" || p.Content != "" || p.Context != "" || p.Timestamp != "" || len(p.Categories) != 0 || p.SourceRef.ID != "project:atlas" || p.SourceRef.Revision != 7 {
+						t.Fatalf("unexpected withdrawal %s %+v", method, p)
+					}
+					calls = append(calls, p)
+					*out.(*json.RawMessage) = json.RawMessage(fmt.Sprintf(`{"operation_id":%q,"status":"complete","revision":7,"document_id":"doc"}`, p.OperationID))
+					return nil
+				})
+			})
+			if err := h.SupersedeMemorySummary(t.Context(), consumer, event, ref); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "retain" {
+				if len(calls) != 0 {
+					t.Fatal("probed an old writer")
+				}
+				return
+			}
+			if len(calls) != 2 || calls[0].Visibility != "private" || calls[1].Visibility != "shared" || calls[0].SourceRef.Segment == calls[1].SourceRef.Segment || calls[0].OperationID == calls[1].OperationID {
+				t.Fatal(calls)
+			}
+		})
 	}
 }
