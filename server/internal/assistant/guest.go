@@ -187,7 +187,7 @@ func (s *Service) outwardReader(ctx context.Context, machine, session string) bo
 		return false
 	}
 	o, known := s.originOf(ctx, session)
-	return !known || outwardOrigin(o) || o == nil && s.startingAssistants.Active(s.canonical(machine)) || s.visitor(ctx, machine, session) != ""
+	return !known || outwardOrigin(o) || o == nil && s.startingAssistants.OutwardPendingForContext(ctx, s.canonical(machine), session) || s.visitor(ctx, machine, session) != ""
 }
 
 // visitor is whose visitor's tree conversation or Agent session is, as its own record (a guest; convOrigin.DM, or its
@@ -257,7 +257,7 @@ func (s *Service) notOwnerSession(ctx context.Context, machine, session string) 
 }
 
 // withOutwardReader marks the context of a tool call from such a conversation (Tool); isOutwardReader reads the mark.
-var withOutwardReader, isOutwardReader = requestrole.WithOutward, requestrole.Outward
+var withOutwardReader, isOutwardReader, withTrustedStartContext = requestrole.WithOutward, requestrole.Outward, requestrole.WithTrustedStartContext
 
 // outwardText is text as a tool gives it to the conversation: without the private parts of profiles when outward.
 func outwardText(outward bool, text string) string {

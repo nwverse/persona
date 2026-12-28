@@ -494,12 +494,28 @@ type turnKey struct{}
 
 // WithTurn retains the resolved space on a first turn before the conversation
 // index knows the new session. An empty index result must never widen the scope.
-func WithTurn(ctx context.Context, space, query string) context.Context {
-	return context.WithValue(ctx, turnKey{}, [2]string{space, query})
+type turnFacts struct {
+	space string
+	query string
+	known bool
 }
+
+func WithTurn(ctx context.Context, space, query string) context.Context {
+	return context.WithValue(ctx, turnKey{}, turnFacts{space: space, query: query, known: space != ""})
+}
+
+func WithTurnKnown(ctx context.Context, space string, spaceKnown bool, query string) context.Context {
+	return context.WithValue(ctx, turnKey{}, turnFacts{space: space, query: query, known: space != "" || spaceKnown})
+}
+
 func Turn(ctx context.Context) (string, string) {
-	facts, _ := ctx.Value(turnKey{}).([2]string)
-	return facts[0], facts[1]
+	facts, _ := ctx.Value(turnKey{}).(turnFacts)
+	return facts.space, facts.query
+}
+
+func TurnKnown(ctx context.Context) (string, bool, string) {
+	facts, _ := ctx.Value(turnKey{}).(turnFacts)
+	return facts.space, facts.known, facts.query
 }
 
 // Searchable requires live, tagged query results. A provider fallback pool
