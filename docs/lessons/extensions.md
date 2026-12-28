@@ -39,6 +39,12 @@
   its own endpoint and deduplicate original commits across pull requests
   before counting authors. A committer alone cannot establish authorship.
 
+- Kimai's timesheet date filters both apply to the start (#45253).
+  To include an earlier entry that spans the period, order stopped
+  entries by end and check running timers separately. Test a compact
+  numeric UTC offset, a clock change and three overlapping intervals.
+  Excess elapsed time can exceed the time spent with overlapping timers.
+
 - Treat a two-album read as one operation for connection status (#45060).
   A successful first page must not erase a later denial or throttle.
   Test a failure at each request boundary and verify that a canceled or

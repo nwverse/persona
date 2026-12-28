@@ -100,7 +100,9 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 		a.install(newClient("", ""), hub, newWriteStore(""))
 		return nil, err
 	}
-	a.install(newClient(base, token), hub, store)
+	next := newClient(base, token)
+	next.locale = in.Hub.Locale
+	a.install(next, hub, store)
 	return nil, nil
 }
 

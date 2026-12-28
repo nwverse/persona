@@ -25,8 +25,8 @@ var (
 )
 
 type client struct {
-	base, token string
-	http        *http.Client
+	base, token, locale string
+	http                *http.Client
 }
 
 func newClient(base, token string) *client {
@@ -100,6 +100,10 @@ func transportError(ctx context.Context, err error, token string) error {
 // return an empty body or 204. JSON reads pass false and fail closed on an
 // empty, whitespace or literal-null body.
 func (c *client) do(ctx context.Context, method, path string, query url.Values, in, out any, acceptEmpty bool) error {
+	return c.request(ctx, method, path, query, in, out, acceptEmpty, nil)
+}
+
+func (c *client) request(ctx context.Context, method, path string, query url.Values, in, out any, acceptEmpty bool, page *auditPagination) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -152,6 +156,11 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 	trimmed := bytes.TrimSpace(data)
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusCreated:
+		if page != nil {
+			if res.StatusCode != http.StatusOK || !page.read(res.Header) {
+				return errAuditData
+			}
+		}
 		if out == nil {
 			return nil
 		}
@@ -162,6 +171,9 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 			return errEmptyJSON
 		}
 		if err := json.Unmarshal(data, out); err != nil {
+			if page != nil {
+				return errAuditData
+			}
 			return errors.New("Kimai returned invalid JSON")
 		}
 		return nil

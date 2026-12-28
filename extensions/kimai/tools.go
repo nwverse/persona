@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 type tool struct {
@@ -21,6 +22,7 @@ var readTools = []tool{
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}}},
 	{Name: "kimai_activities", Description: "List visible activities within a chosen Kimai project for confirmed time-entry creation.",
 		InputSchema: map[string]any{"type": "object", "required": []string{"project_id"}, "properties": map[string]any{"project_id": map[string]any{"type": "integer", "minimum": 1}}}},
+	timeReviewTool(),
 }
 
 var actionTools = []tool{
@@ -47,6 +49,8 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		return "", errors.New("Kimai API token is not configured")
 	}
 	switch name {
+	case auditTool:
+		return a.reviewTime(ctx, c, raw, time.Now())
 	case "kimai_timesheets":
 		var in timesheetArgs
 		if err := decodeStrictObject(raw, maxArgsBytes, &in, true, "view", "page"); err != nil {
