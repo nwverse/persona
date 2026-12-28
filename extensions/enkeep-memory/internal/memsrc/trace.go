@@ -604,6 +604,7 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 		wirePreExcludeAudit:         opts.wirePreExcludeAudit,
 		ExitQuarantine:              opts.ExitQuarantine,
 	}
+	supersededLedger := buildNonTombstonedSupersededSet(views.ledger, effOpts.Tombstones)
 	if effOpts.AllocMode == "" {
 		effOpts.AllocMode = views.allocMode
 	}
@@ -736,6 +737,26 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			recordPre(tr)
 			if isConfirmedHard && tr.ID != "" {
 				confirmedHardPreExcluded[tr.ID] = tr
+			}
+		}
+		rawID := strings.TrimSpace(r.ID)
+		stillSuperseded := supersededLedger[rawID] || supersededLedger[id]
+		if entry.IsResidentLedgerItemSuperseded(r, supersededLedger) {
+			if len(effOpts.Tombstones) == 0 || stillSuperseded {
+				recordLedgerPre(entry.ExitTraceItem{
+					ID: id, Kind: traceKind, Text: tracePreview(rawText),
+					Disposition: entry.ExitDispExcluded, ExcludeReason: entry.ExitReasonSupersededByAuthority,
+				})
+				continue
+			}
+			// Winner was removed by an external tombstone; clear stale conflict demotion
+			// and restore the 0.5x conflict-demoted RankScore before re-evaluating ordinary
+			// standing eligibility below.
+			if r.DemotedByConflict {
+				r.DemotedByConflict = false
+				if r.RankScore > 0 {
+					r.RankScore = min(1.0, r.RankScore*2)
+				}
 			}
 		}
 		effMemoryClass := strings.TrimSpace(r.MemoryClassV06)
@@ -933,7 +954,12 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 		// Band 0 Hot Slot ONLY when HotSlotEligible=true and passing the full hot-slot gate suite (including
 		// polarity, tombstone, and Hub rulebook dedup enforced inside residentWithinWithTrace).
 		disqReason := strings.TrimSpace(r.StandingDisqualifiedReason)
-		directStandingOK := directEvOK && disqReason != entry.ExitReasonLedgerTombstoned && disqReason != entry.ExitReasonAutoHardSafetyBlocked && disqReason != "inactive"
+		reopenedOK := false
+		effectiveDisqReason := disqReason
+		if len(effOpts.Tombstones) > 0 && disqReason == entry.ExitReasonSupersededByAuthority && !stillSuperseded {
+			reopenedOK, effectiveDisqReason = entry.CanReopenSupersededStanding(r)
+		}
+		directStandingOK := reopenedOK || (directEvOK && effectiveDisqReason != entry.ExitReasonLedgerTombstoned && effectiveDisqReason != entry.ExitReasonAutoHardSafetyBlocked && effectiveDisqReason != "inactive")
 		if r.StandingDisqualified && !directStandingOK {
 			if r.HotSlotEligible && hotPermOK {
 				inCands[id] = true
@@ -947,7 +973,7 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 				}
 				hotCands = append(hotCands, hc)
 			} else {
-				reason := strings.TrimSpace(r.StandingDisqualifiedReason)
+				reason := effectiveDisqReason
 				if reason == "" {
 					reason = entry.ExitReasonPendingUserConfirm
 				}
@@ -2733,6 +2759,94 @@ func mergeUniqueStrings(a, b []string) []string {
 		if s != "" && !seen[s] {
 			seen[s] = true
 			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func ledgerItemMatchesTombstone(r entry.ResidentLedgerItem, tombstones []entry.LineageTombstone) bool {
+	if len(tombstones) == 0 {
+		return false
+	}
+	id := strings.TrimSpace(r.ID)
+	if r.IsConfirmedHard() {
+		for _, ts := range tombstones {
+			if id != "" && entry.TombstoneBlocksConfirmedHard(ts, id) {
+				return true
+			}
+		}
+		return false
+	}
+	fp1 := norm.Q(StripStandingTag(r.EffectiveText()))
+	fp2 := norm.Q(StripStandingTag(r.Text))
+	for _, ts := range tombstones {
+		if ts.MatchesLineage(id, r.CoveredIDs) {
+			return true
+		}
+		if tfp := norm.Q(ts.TextFingerprint); tfp != "" && (tfp == fp1 || tfp == fp2) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildNonTombstonedSupersededSet(items []entry.ResidentLedgerItem, tombstones []entry.LineageTombstone) map[string]bool {
+	if len(items) == 0 {
+		return nil
+	}
+	if len(tombstones) == 0 {
+		return entry.BuildSupersededRuleSet(items)
+	}
+	live := make([]entry.ResidentLedgerItem, 0, len(items))
+	for _, it := range items {
+		if ledgerItemMatchesTombstone(it, tombstones) {
+			continue
+		}
+		live = append(live, it)
+	}
+	return entry.BuildSupersededRuleSet(live)
+}
+
+// reconcileLedgerItemsForTombstones removes tombstoned ledger items and, when a
+// conflict winner is removed, recomputes supersession and ordinary standing
+// eligibility on the surviving items so pool/standing projections stay aligned
+// with compileStandingWithOptions.
+func reconcileLedgerItemsForTombstones(items []entry.ResidentLedgerItem, tombstones []entry.LineageTombstone) []entry.ResidentLedgerItem {
+	if len(items) == 0 || len(tombstones) == 0 {
+		return items
+	}
+	out := make([]entry.ResidentLedgerItem, 0, len(items))
+	removedWinner := false
+	for _, it := range items {
+		if ledgerItemMatchesTombstone(it, tombstones) {
+			if len(it.AllSupersededRuleIDs()) > 0 {
+				removedWinner = true
+			}
+			continue
+		}
+		out = append(out, it)
+	}
+	if removedWinner && len(out) > 0 {
+		sup := entry.BuildSupersededRuleSet(out)
+		for i := range out {
+			stillSup := sup[strings.TrimSpace(out[i].ID)]
+			wasDemoted := out[i].DemotedByConflict
+			out[i].DemotedByConflict = stillSup
+			if wasDemoted && !stillSup && out[i].RankScore > 0 {
+				out[i].RankScore = min(1.0, out[i].RankScore*2)
+			}
+			if !stillSup && out[i].StandingDisqualifiedReason == entry.ExitReasonSupersededByAuthority {
+				if reopenOK, reopenReason := entry.CanReopenSupersededStanding(out[i]); reopenOK {
+					out[i].StandingDisqualified = false
+					out[i].StandingDisqualifiedReason = ""
+				} else {
+					out[i].StandingDisqualified = true
+					out[i].StandingDisqualifiedReason = reopenReason
+				}
+			}
+			if !stillSup {
+				out[i].ReopenStandingQualified = false
+			}
 		}
 	}
 	return out

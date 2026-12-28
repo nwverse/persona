@@ -419,7 +419,7 @@ function holdSeen(next: State, patch: Partial<State>): State {
 }
 
 let listedFull = new Map<string, Session>();
-const rowHints = new Map<string, Session>();
+export const rowHints = new Map<string, Session>();
 const ROW_HINT_LIMIT = 100;
 runtimeSessions.subscribe(() => {
   const { rows, counts } = runtimeSessions.getSnapshot();
@@ -2740,7 +2740,7 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   const solo = !last && dedupe && roster?.managers.length === 1 && roster.managers[0];
   const early = last?.owner === owner && last.roster && last.roster === rosterManagers()
     ? readClosedWindows(last.managers, dedupe)
-    : solo && solo.online && solo.tasks_contracts_v1 && !solo.installing && taskDomainBackboneEnabled(state.features, false)
+    : solo && solo.online && solo.tasks_contracts_v1 && !solo.installing && taskDomainBackboneEnabled(state.features)
       ? readClosedWindows([solo.id], true) : undefined;
   let cursor: string | undefined;
   // Page the active domain to the whole open list the legacy `/todos` backbone carried (the Core route caps one
@@ -2860,12 +2860,27 @@ let discoveredRead: { answer: Promise<boolean>; invalidate?: boolean; invalidate
 let finishTaskDiscovery: ((current: boolean) => void) | undefined;
 function beginTaskDiscovery() {
   taskDiscovery = new Promise((resolve) => {
-    // An older hub without a working socket must still get its HTTP fallback.
-    // Allow one extra interval only for a live socket waiting for the manager relay.
+    // Allow one extra interval only while the default manager is absent from the roster or offline there: the hub
+    // sends task flags only for a connected manager. Once it is online, an omitted contract flag is the
+    // authoritative "no contract" projection, so a legacy hub releases after the first interval.
     const release = () => finishTaskDiscovery?.(true);
-    let timer = setTimeout(() => {
-      if (state.assistant?.tasks_kernel && appSocketReady()) timer = setTimeout(release, 4_000);
-      else release();
+    // The extension is granted at most once, so an unadvertising legacy hub still releases after the first interval
+    // when its roster entry is already known, and after one bounded extra interval while registration is pending.
+    const contractStillPending = (): boolean => {
+      if (state.features.includes(TASK_CONTRACTS_FEATURE)) return false;
+      const roster = currentRoster();
+      const managerId = roster?.default || defaultManager();
+      if (!roster || !managerId) return true;
+      return !roster.managers.some((m) => m.id === managerId && m.online);
+    };
+    let extended = false;
+    let timer = setTimeout(function tick() {
+      if (!extended && contractStillPending() && appSocketReady()) {
+        extended = true;
+        timer = setTimeout(tick, 4_000);
+      } else {
+        release();
+      }
     }, 4_000);
     finishTaskDiscovery = (current) => {
       clearTimeout(timer);
@@ -2881,7 +2896,7 @@ async function readTodos(dedupe = false) {
   // Capability-gated strict domain cutover: hubs that advertise the Core Task contract (or the kernel profile) read
   // the split domains; an unadvertised/N-1 hub keeps the merged legacy transport. The domain reader itself performs
   // the one strict pre-handler fallback when the `/tasks` route is missing despite the advertisement.
-  if (taskDomainBackboneEnabled(state.features, state.assistant?.tasks_kernel)) {
+  if (taskDomainBackboneEnabled(state.features)) {
     return readTodosByDomains(dedupe, kept, owner);
   }
   return readTodosLegacy(dedupe, kept, owner);
@@ -3271,7 +3286,7 @@ export function todosPushed() {
     // Positional hooks keep their property names out of the first-screen chunk; the lazy module names the tuple.
     // The revision token and endpoint follow the active backbone domain: the strict `/tasks` domain reuses only the
     // Core snapshot (`X-Persona-Tasks-Revision`), while personal-side changes keep the coarse full-list refresh.
-    const domainBackbone = taskDomainBackboneEnabled(state.features, state.assistant?.tasks_kernel);
+    const domainBackbone = taskDomainBackboneEnabled(state.features);
     m.push([
       () => {
         if (!keptTodos || keptTodos.owner !== credentialOwner()) return "";

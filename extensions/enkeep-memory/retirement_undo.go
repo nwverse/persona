@@ -27,6 +27,7 @@ func toLedgerClaimOps(ops []portrait.ClaimOp) []ledger.ClaimOpRecord {
 			Dimension:         op.Dimension,
 			LedgerRef:         op.LedgerRef,
 			MatchedLedgerRefs: slices.Clone(op.MatchedLedgerRefs),
+			EvidenceIDs:       slices.Clone(op.EvidenceIDs),
 			Before: ledger.ClaimStateSnapshot{
 				Revision:     op.Before.Revision,
 				Status:       op.Before.Status,
@@ -63,6 +64,7 @@ func toPortraitClaimOps(recs []ledger.ClaimOpRecord) []portrait.ClaimOp {
 			Dimension:         rec.Dimension,
 			LedgerRef:         rec.LedgerRef,
 			MatchedLedgerRefs: slices.Clone(rec.MatchedLedgerRefs),
+			EvidenceIDs:       slices.Clone(rec.EvidenceIDs),
 			Before: portrait.ClaimSnapshot{
 				Revision:     rec.Before.Revision,
 				Status:       rec.Before.Status,
@@ -496,6 +498,28 @@ func (a *app) undoRetirementOperation(_ context.Context, opID string) (ledger.Un
 		phase, uerr = ls.BeginLedgerUndo(opID, now)
 		if uerr != nil {
 			return false, uerr
+		}
+		if phase.LedgerMutated && phase.Op.Kind == ledger.RetireOpConflictRetire && len(phase.RestoredLiveRules) > 0 {
+			for _, rec := range phase.Op.Rules {
+				if rec.Before.SupersedesRuleID == rec.After.SupersedesRuleID {
+					continue
+				}
+				r := ls.Rules[rec.RuleID]
+				if r == nil || len(r.SupersedesRuleIDs) == 0 || r.SupersedesRuleID != rec.Before.SupersedesRuleID {
+					continue
+				}
+				kept := make([]string, 0, len(r.SupersedesRuleIDs))
+				for _, tid := range r.SupersedesRuleIDs {
+					if phase.RestoredLiveRules[tid] {
+						continue
+					}
+					kept = append(kept, tid)
+				}
+				if rec.Before.SupersedesRuleID != "" && !slices.Contains(kept, rec.Before.SupersedesRuleID) {
+					kept = append(kept, rec.Before.SupersedesRuleID)
+				}
+				r.SetSupersededRuleIDs(kept)
+			}
 		}
 		return phase.LedgerMutated, nil
 	}); err != nil {

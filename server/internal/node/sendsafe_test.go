@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -47,6 +48,9 @@ type fakePane struct {
 	moved string
 	// readLines: the lines each read asked for, colored ones as negative numbers.
 	readLines []int
+	// sim: a live input box to serve instead of screens; paint: the color it draws its rules and suggestion in ("": none).
+	sim   *claudeBoxSim
+	paint string
 }
 
 // bottom is text's last n rows, blank ones included, as herdr's grid read gives them.
@@ -97,7 +101,15 @@ func (f *fakePane) serve(t *testing.T) *herdr.Client {
 				lines, _ := req.Params["lines"].(float64)
 				ansi := req.Params["format"] == "ansi"
 				f.readLines = append(f.readLines, map[bool]int{true: -int(lines), false: int(lines)}[ansi])
-				text := f.screens[f.state]
+				var text string
+				if f.sim == nil {
+					text = f.screens[f.state]
+				} else if text, _ = f.sim.Read(context.Background()); ansi && f.paint != "" {
+					text = strings.ReplaceAll(text, orcaRule, f.paint+orcaRule+"\x1b[0m")
+					if len(f.sim.typed) == 0 {
+						text = strings.Replace(text, f.sim.suggestion, f.paint+f.sim.suggestion+"\x1b[0m", 1)
+					}
+				}
 				if f.cutOver > 0 || f.plainCutOver > 0 {
 					if ansi && f.moved != "" {
 						text = f.moved
@@ -127,8 +139,15 @@ func (f *fakePane) serve(t *testing.T) *herdr.Client {
 					keys = append(keys, k.(string))
 				}
 				f.keys = append(f.keys, keys)
+				for i := 0; f.sim != nil && i < len(keys); i++ { // ctrl+k ctrl+u
+					_ = f.sim.Type(context.Background(), boxClearKeys[i])
+				}
 				if f.state+1 < len(f.screens) {
 					f.state++
+				}
+			case "pane.send_text":
+				if f.sim != nil {
+					_ = f.sim.Type(context.Background(), req.Params["text"].(string))
 				}
 			}
 			f.mu.Unlock()
@@ -203,6 +222,40 @@ func TestCheckPaneRefusesDraftAndClearsWhenAsked(t *testing.T) {
 	}
 }
 
+// Where colors cannot tell Claude's suggestion from a draft, the box is asked (#46483): drawn without any (NO_COLOR), or a
+// suggestion in a style unknown here that Clear and Send leaves in place. A draft stays as it was unless it was to be cleared.
+func TestCheckPaneAsksTheBoxWhenColorsCannotTell(t *testing.T) {
+	fastBoxProbe(t)
+	const hue, next = "\x1b[38;2;87;105;247m", "commit and push"
+	for _, c := range []struct {
+		name, paint, clear, clearable, left, typedKeys string
+		sim                                            *claudeBoxSim
+	}{
+		{name: "suggestion", sim: newBoxSim(next, ""), typedKeys: "z|\x7f"},
+		{name: "not a message", sim: newBoxSim(next, ""), clearable: next},
+		{name: "draft", sim: newBoxSim(next, "fix it"), clearable: "fix it", left: "fix it", typedKeys: "z|\x7f"},
+		{name: "draft cleared", sim: newBoxSim(next, "fix it"), clear: "fix it", typedKeys: "z|\x7f|\x0b|\x15|z|\x7f"},
+		{name: "accepted suggestion cleared", sim: newBoxSim(next, next), clear: next, typedKeys: "z|\x7f|\x0b|\x15|z|\x7f"},
+		{name: "unknown style", paint: hue, sim: newBoxSim(next, ""), clearable: next},
+		{name: "unknown style cleared", paint: hue, sim: newBoxSim(next, ""), clear: next, typedKeys: "\x0b|\x15|z|\x7f"},
+		{name: "keys ignored", paint: hue, sim: &claudeBoxSim{typed: []rune("fix it"), normal: true}, clear: "fix it", left: "fix it", typedKeys: "\x0b|\x15|z"},
+	} {
+		n, opts := &Node{hosts: herdrHosts((&fakePane{sim: c.sim, paint: c.paint}).serve(t))}, sendOpts{ClearDraft: c.clear, lockedSession: strings.TrimPrefix(c.name, "not a message")}
+		err := n.checkPaneFor(context.Background(), "w1:p1", "claude", opts)
+		if refused := c.clearable != "" || c.left != ""; (err != nil) != refused {
+			t.Errorf("%s: %v", c.name, err)
+		} else if refused {
+			code, data := refusalOf(t, err)
+			if got, _ := data["clearable"].(string); code != "input_draft" || got != c.clearable {
+				t.Errorf("%s: %s %v", c.name, code, data)
+			}
+		}
+		if got := strings.Join(c.sim.typedKeys, "|"); got != c.typedKeys || string(c.sim.typed) != c.left {
+			t.Errorf("%s: typed %q, left %q", c.name, got, string(c.sim.typed))
+		}
+	}
+}
+
 // Two quick sends: the second found the first still in the box (typed, Enter not yet taken) and was refused as a
 // draft, with an offer to clear it — the user's own first message. Now the sends to a session take turns and a box
 // showing what was just typed is waited out.
@@ -247,7 +300,7 @@ func TestCheckPaneRefusesDialog(t *testing.T) {
 func TestDialogKeysCheckRevision(t *testing.T) {
 	trust := screenFixture(t, "claude-2.1.312-trust-162.txt")
 	f := &fakePane{screens: []string{trust}}
-	n := &Node{hosts: herdrHosts(f.serve(t)), agents: map[string]host.Agent{"s1": {PaneID: "w1:p1"}}}
+	n := &Node{hosts: herdrHosts(f.serve(t)), panes: panes.PaneBookWithRows(map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, nil)}
 	ctx := context.Background()
 	rev := screenDialogRev(t, trust)
 	keys, pre, err := n.dialogKeys(ctx, "s1", rev, "2")
@@ -276,7 +329,7 @@ func TestDialogCardAndAnswerOnACutPane(t *testing.T) {
 	questions := screenFixture(t, "claude-2.1.318-questions-wrapped-100.txt")
 	cjk := strings.Repeat("一行很长的中文输出，说明这次发布要注意的事\n", 40)
 	f := &fakePane{screens: []string{cjk + questions}, plainCutOver: 30}
-	n := &Node{hosts: herdrHosts(f.serve(t)), agents: map[string]host.Agent{"s1": {PaneID: "w1:p1"}}}
+	n := &Node{hosts: herdrHosts(f.serve(t)), panes: panes.PaneBookWithRows(map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, nil)}
 	ctx := context.Background()
 	text, _, err := n.screen(ctx, "s1", screen.DialogLines, "", false) // what session.screen gives the hub for its card
 	if err != nil {
@@ -305,7 +358,7 @@ func TestDialogCardAndAnswerOnACutPane(t *testing.T) {
 	// no card is made from part of it, and an answer presses nothing, since another command could end the same way.
 	danger := screenFixture(t, "claude-2.1.316-danger-rm-120.txt")
 	g := &fakePane{screens: []string{cjk + danger}, plainCutOver: 12}
-	m := &Node{hosts: herdrHosts(g.serve(t)), agents: map[string]host.Agent{"s1": {PaneID: "w1:p1"}}}
+	m := &Node{hosts: herdrHosts(g.serve(t)), panes: panes.PaneBookWithRows(map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, nil)}
 	if text, _, err := m.screen(ctx, "s1", screen.DialogLines, "", false); err == nil {
 		t.Fatalf("a card's read of a cut permission: %q", text)
 	}
@@ -329,7 +382,7 @@ func TestDialogKeysAcrossWidths(t *testing.T) {
 	wide := screenFixture(t, "claude-2.1.318-questions-wrapped-100.txt")
 	f := &fakePane{screens: []string{wide}}
 	var logs bytes.Buffer
-	n := &Node{hosts: herdrHosts(f.serve(t)), agents: map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, logger: log.New(&logs, "", 0)}
+	n := &Node{hosts: herdrHosts(f.serve(t)), panes: panes.PaneBookWithRows(map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, nil), logger: log.New(&logs, "", 0)}
 	ctx := context.Background()
 	rev := dialogRev(wide, screen.DialogLines, "", "") // what session.screen gives the hub for its card
 	if rev == "" || rev != screenDialogRev(t, wide) {
@@ -377,7 +430,7 @@ func TestDialogKeysAcrossWidths(t *testing.T) {
 func TestDialogKeysWhileTheCountdownRuns(t *testing.T) {
 	wide := screenFixture(t, "claude-2.1.322-danger-shell-120.txt")
 	f := &fakePane{screens: []string{wide}}
-	n := &Node{hosts: herdrHosts(f.serve(t)), agents: map[string]host.Agent{"s1": {PaneID: "w1:p1"}}}
+	n := &Node{hosts: herdrHosts(f.serve(t)), panes: panes.PaneBookWithRows(map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, nil)}
 	ctx := context.Background()
 	rev := dialogRev(wide, screen.DialogLines, "", "") // the card's
 	for _, name := range []string{"later-120", "57", "later-57", "40"} {
@@ -410,7 +463,7 @@ func TestDialogKeysOnACutPromptWhileTheCountdownRuns(t *testing.T) {
 	card := head + screenFixture(t, "claude-2.1.337-danger-cut-127.txt")
 	later := head + screenFixture(t, "claude-2.1.337-danger-cut-later-127.txt")
 	f := &fakePane{screens: []string{card}, plainCutOver: 1000} // reads are the pane's last rows
-	n := &Node{hosts: herdrHosts(f.serve(t)), agents: map[string]host.Agent{"s1": {PaneID: "w1:p1"}}}
+	n := &Node{hosts: herdrHosts(f.serve(t)), panes: panes.PaneBookWithRows(map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, nil)}
 	ctx := context.Background()
 	text, _, err := n.screen(ctx, "s1", screen.DialogLines, "", false) // what session.screen gives the hub for its card
 	if err != nil {
@@ -464,7 +517,7 @@ func TestDialogKeysOnACutPromptWhileTheCountdownRuns(t *testing.T) {
 func TestDialogCardOfAPromptTallerThanTheBottomRows(t *testing.T) {
 	pane := screenFixture(t, "claude-2.1.337-danger-tall-120.txt")
 	f := &fakePane{screens: []string{pane}, plainCutOver: 1000} // reads are the pane's last rows
-	n := &Node{hosts: herdrHosts(f.serve(t)), agents: map[string]host.Agent{"s1": {PaneID: "w1:p1"}}}
+	n := &Node{hosts: herdrHosts(f.serve(t)), panes: panes.PaneBookWithRows(map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, nil)}
 	ctx := context.Background()
 	read := func(params map[string]any) (string, string) { // session.screen as a hub asks for a card's read
 		t.Helper()
