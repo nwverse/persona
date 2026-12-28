@@ -416,6 +416,7 @@ func TestStandingAutoPromoteSwitch(t *testing.T) {
 			EvidenceCount: 4, DistinctDays: []string{"2026-10-05"}, HydratedDays: []string{"2026-10-05", "2026-10-14", "2026-10-22"},
 			HydratedWeeks:      []string{"2026-W41", "2026-W42", "2026-W43"},
 			HydratedSceneTypes: []string{entry.SceneAssistantChat, entry.SceneHumanSession},
+			PromotionBasis:     &ledger.PromotionBasis{ISOWeeks: 3, SceneTypes: []string{entry.SceneAssistantChat, entry.SceneHumanSession}, QuoteIDs: []string{"i-h"}, Method: ledger.PromotionMethod1107Strict},
 			ViolationCount:     2, ViolationDays: []string{"2026-10-20", "2026-10-22"},
 			ViolationEvents: []ledger.SightingEvent{{ID: "vh1", Day: "2026-10-20"}, {ID: "vh2", Day: "2026-10-22"}},
 			RecentViol14d:   2, FirstSeen: "2026-10-05", LastEvidenceAt: "2026-10-22", LastViolationAt: "2026-10-22",
