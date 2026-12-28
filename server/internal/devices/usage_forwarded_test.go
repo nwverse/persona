@@ -82,7 +82,7 @@ func TestUsageForwardedCompatibility(t *testing.T) {
 			CodexAccountKey: "example-key", SampledAt: past, Windows: []proto.UsageWindow{uw("7d", 10080, 15, later)}}
 		local.ID = usageAccountID(local)
 		remote := proto.UsageAccount{Provider: local.Provider, Name: "Team seat", Sources: []string{"Pool"}, ID: "remote",
-			Forwarded: &proto.ForwardedUsage{ID: local.ID}, SampledAt: now, Windows: []proto.UsageWindow{uw("7d", 10080, 40, later)}}
+			Forwarded: &proto.ForwardedUsage{ID: proto.UsageRowID(local.ID)}, SampledAt: now, Windows: []proto.UsageWindow{uw("7d", 10080, 40, later)}}
 		return local, remote
 	}
 	for _, tc := range []struct {

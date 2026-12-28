@@ -27,7 +27,7 @@ func TestGenericForwardedMetadata(t *testing.T) {
 				if got != nil {
 					t.Fatalf("unexpected metadata: %+v", got)
 				}
-			} else if got == nil || got.ID != tc.wantID || got.AccountLabel != tc.wantLabel {
+			} else if got == nil || string(got.ID) != tc.wantID || got.AccountLabel != tc.wantLabel {
 				t.Fatalf("wrong forwarded metadata: %+v", got)
 			}
 		})

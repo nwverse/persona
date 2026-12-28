@@ -64,7 +64,7 @@ func (a genericAccount) forwarded(kept int) *proto.ForwardedUsage {
 	if string(a.Local) == "true" && a.ID != "" && a.SampledAt != nil && !a.SampledAt.IsZero() &&
 		a.Balance == nil && a.Problem == nil && a.ReadingSource == nil && kept == len(a.Windows) &&
 		(a.StaleAt == nil || json.Unmarshal(a.StaleAt, &f.StaleAt) == nil) {
-		f.ID = a.ID
+		f.ID = proto.UsageRowID(a.ID)
 		for _, w := range a.Windows {
 			if w.Group != nil || w.Exclusive != nil || w.ProtectPercent != nil {
 				f.ID = ""

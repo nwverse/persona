@@ -16,7 +16,10 @@ func reconcileForwardedUsage(accounts []proto.UsageAccount, now time.Time) []pro
 	if !slices.ContainsFunc(accounts, func(a proto.UsageAccount) bool { return a.Forwarded != nil }) {
 		return accounts
 	}
-	type key struct{ provider, id string }
+	type key struct {
+		provider string
+		id       proto.UsageRowID
+	}
 	local, forwarded := map[key]int{}, map[key]int{}
 	record := func(index map[key]int, k key, i int) {
 		if _, exists := index[k]; exists {
@@ -33,13 +36,13 @@ func reconcileForwardedUsage(accounts []proto.UsageAccount, now time.Time) []pro
 			}
 		} else if a.Local && a.CodexAccountKey != "" && len(a.Sources) == 0 && len(a.Windows) > 0 && a.ReadingSource == "" {
 			// Compare before collision suffixes so a numbered sibling also vetoes the match.
-			record(local, key{a.Provider, usageAccountID(a)}, i)
+			record(local, key{a.Provider, proto.UsageRowID(usageAccountID(a))}, i)
 		}
 	}
 	removed := make(map[int]bool)
 	for k, j := range forwarded {
 		i, ok := local[k]
-		if !ok || i < 0 || j < 0 || out[i].ID != k.id || k.provider == antigravityUsageProvider {
+		if !ok || i < 0 || j < 0 || proto.UsageRowID(out[i].ID) != k.id || k.provider == antigravityUsageProvider {
 			continue
 		}
 		a, b := &out[i], out[j]

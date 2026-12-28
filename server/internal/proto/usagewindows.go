@@ -170,10 +170,13 @@ type UsageAccount struct {
 	Origin string `json:"-"`
 }
 
+// UsageRowID is an opaque display row identifier, distinct from an upstream account key.
+type UsageRowID string
+
 // ForwardedUsage holds a generic feed's public label and, for a forwarded
 // local snapshot, the original row ID and freshness deadline.
 type ForwardedUsage struct {
-	ID           string
+	ID           UsageRowID
 	AccountLabel string
 	StaleAt      *time.Time
 }
