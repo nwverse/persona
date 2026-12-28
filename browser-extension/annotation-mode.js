@@ -703,25 +703,27 @@
         failPageChanged();
         return;
       }
-      const note = ta.value;
-      if (shotSettled) {
-        commitDraft(note);
+      if (!shotSettled) {
+        const note = ta.value;
+        composerSending = true;
+        setBarSending(true);
+        if (cancelBtn) cancelBtn.disabled = true;
+        destination.setDisabled(true);
+        sendBtn.disabled = addBtn.disabled = ta.disabled = true;
+        err.hidden = true;
+        void shotDone.finally(() => {
+          if (seq !== composerSeq || !box.isConnected) return;
+          if (location.href !== capturedUrl) {
+            failPageChanged();
+            return;
+          }
+          commitDraft(note);
+        });
         return;
       }
-      composerSending = true;
-      setBarSending(true);
-      if (cancelBtn) cancelBtn.disabled = true;
-      destination.setDisabled(true);
-      sendBtn.disabled = addBtn.disabled = ta.disabled = true;
-      err.hidden = true;
-      void shotDone.finally(() => {
-        if (seq !== composerSeq || !box.isConnected) return;
-        if (location.href !== capturedUrl) {
-          failPageChanged();
-          return;
-        }
-        commitDraft(note);
-      });
+      const failed = drafts.add({ kind, target, targets: list, comment: ta.value }, anchor, image);
+      if (failed) error(failed);
+      else stopAnnotation();
     });
     async function submit() {
       if (composerSending || sendBtn.disabled) return;
