@@ -2,6 +2,10 @@
 
 Hindsight Memory connects Persona to a self-managed [Hindsight](https://github.com/hindsightai/hindsight) service. The adapter is an opt-in memory source. It uses the Go extension runtime and Hindsight's HTTP API (verified against 1.3.3).
 
+## Reverting cross-day consolidation
+
+After 0.1.22 writes its ledger, keep the same package and switch on `document_only_observations` to revert the grouping policy. Older binaries discard generation and scope information when saving. Pause new submissions, drain outstanding receipts and intents, and take a matched backup of the ledger and provider before switching. Keep the endpoint, identity, grants and checkpoints unchanged. Verify the active setting, a single-document write and the visibility of its parents before resuming. The switch does not undo provider history or reprocess earlier documents. To resume grouping across days, follow the same procedure and switch the option off. Writes made in single-document mode retain their document boundary until replaced by a new revision.
+
 ## Configuration
 
 Install the extension and configure it in the host settings form.
@@ -11,6 +15,7 @@ Install the extension and configure it in the host settings form.
 - **API key** is a host-managed secret. It is passed only as a bearer header to the configured origin. Supply it when the service requires authentication.
 - **Owner namespace** is an opaque, stable installation-specific identifier. Choose a distinct value for each owner. The bank prefix defaults to `persona` and the legacy dataset defaults to `default`.
 - **Enable experimental writes** permits the host-only mutation RPCs. It defaults to off. For automatic archive delivery, the Persona manager must pin this installation as the primary writer, set `write: true`, grant the main archive space (`""`) and `private` write visibility, and use the same `owner_id` as the extension.
+- **Limit observations to one document** (`document_only_observations`, off by default) limits new consolidation to individual documents and filters multi-document observations on read. Existing document permissions, epoch fences and verified receipts still apply.
 - **Filter irrelevant memories** (`recall_rerank_prune`, on by default) asks a configured decision model to prune unhelpful hits. Without reranking, scored hits require a positive keyword score or a literal match for the full query of at least two characters. Older responses without scores retain their original order and eligibility.
 - **Minimum recall score** (`recall_min_score`, optional) sets the inclusive Hindsight `min_scores.final` floor. Leave it unset unless you have measured your model. A high floor can discard relevant memories.
 - **Operation timeout** bounds each operation attempt (120 seconds by default). A timed-out write has a pending receipt and can be resumed. Interactive `memory.entries` reads have a separate 1.5 s adapter ceiling; the host may impose a shorter deadline.

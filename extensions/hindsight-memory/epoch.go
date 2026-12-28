@@ -57,3 +57,18 @@ func (s bankState) retireEpochs() {
 		}
 	}
 }
+
+// A delayed snapshot can name a different day from every retired segment.
+// Check generation membership before it can advance the active fence.
+func (s bankState) retiredEpoch(d documentRecord) bool {
+	active := s.Epochs[d.Source.ID].Active
+	if d.Epoch == "" || active == "" || active == d.Epoch {
+		return false
+	}
+	for _, old := range s.Documents {
+		if old.Superseded && old.Source.ID == d.Source.ID && old.Epoch == d.Epoch {
+			return true
+		}
+	}
+	return false
+}

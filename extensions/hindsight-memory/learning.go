@@ -247,7 +247,7 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 			}
 		}
 	}
-	d := documentRecord{SourceScoped: true, Epoch: p.Epoch, Project: p.Project, Topic: p.Topic, Source: p.Source, Scope: p.Scope, Visibility: p.Visibility, Categories: p.Categories, Digest: fingerprint, ContentHash: fmt.Sprintf("%x", sha256.Sum256([]byte(p.Content)))}
+	d := documentRecord{DocumentOnly: b.client.documentOnly, SourceScoped: true, Epoch: p.Epoch, Project: p.Project, Topic: p.Topic, Source: p.Source, Scope: p.Scope, Visibility: p.Visibility, Categories: p.Categories, Digest: fingerprint, ContentHash: fmt.Sprintf("%x", sha256.Sum256([]byte(p.Content)))}
 	old, exists := b.state.Documents[id]
 	if exists && p.fromRPC && old.Digest != fingerprint && old.equivalentRevision(d) {
 		// Use the original identity even for a new operation key. A key bound
@@ -265,6 +265,11 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 	}
 	if r, replay, err := b.previous(key, fingerprint, p.Scope, p.Visibility); replay || err != nil {
 		return r, err
+	}
+	// A segment belongs to one generation. A retry may return its old
+	// receipt above, but a new operation cannot erase its retirement fence.
+	if (old.Epoch != "" && (old.Superseded || old.Epoch != d.Epoch)) || b.state.retiredEpoch(d) {
+		return receipt{}, errConflict
 	}
 	if b.state.Intent == nil {
 		d.Operations = old.Operations

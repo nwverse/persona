@@ -105,6 +105,8 @@ func sourceTag(id, epoch string) string {
 }
 
 type documentRecord struct {
+	// Freeze the scope with the intent so retries and readback agree after a mode switch.
+	DocumentOnly bool      `json:"document_only,omitempty"`
 	SourceScoped bool      `json:"source_scoped,omitempty"`
 	Epoch        string    `json:"epoch,omitempty"`
 	Project      string    `json:"project,omitempty"`
@@ -123,7 +125,7 @@ type documentRecord struct {
 
 func (d documentRecord) committed() bool { return !d.Uncommitted && !d.Purged && !d.Superseded }
 
-func (d documentRecord) observationTags() []string {
+func (d documentRecord) scopeTags() []string {
 	tags := []string{managedTag, d.Scope.tag(), visibilityTag(d.Visibility)}
 	if d.Project != "" {
 		tags = append(tags, projectTag(d.Project))
@@ -134,8 +136,15 @@ func (d documentRecord) observationTags() []string {
 	return tags
 }
 
+func (d documentRecord) observationTags() []string {
+	if d.DocumentOnly {
+		return d.tags()
+	}
+	return d.scopeTags()
+}
+
 func (d documentRecord) tags() []string {
-	tags := append(d.observationTags(), documentTag(d.Source.documentID()))
+	tags := append(d.scopeTags(), documentTag(d.Source.documentID()))
 	if d.Topic != "" {
 		tags = append(tags, topicTag(d.Topic))
 	}

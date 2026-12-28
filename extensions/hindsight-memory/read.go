@@ -116,6 +116,7 @@ func (b *bank) candidate(a access, m providerMemory, facts map[string]providerMe
 			return c, false
 		}
 		var first documentRecord
+		documentOnly := b.client != nil && b.client.documentOnly
 		for i, id := range parents {
 			fact, ok := facts[id]
 			if !ok || fact.ID != id || !providerIDPattern.MatchString(id) {
@@ -132,6 +133,9 @@ func (b *bank) candidate(a access, m providerMemory, facts map[string]providerMe
 				first = d
 				c.Project = d.projectID()
 				c.Topic, c.Scope, c.Visibility = d.knowledgeTopic(), d.Scope, d.Visibility
+			}
+			if (documentOnly || first.DocumentOnly || d.DocumentOnly) && first.Source.documentID() != fact.DocumentID {
+				return c, false
 			}
 			if first.SourceScoped != d.SourceScoped || d.SourceScoped && (first.Source.ID != d.Source.ID || first.Epoch != d.Epoch) {
 				return c, false
@@ -252,7 +256,7 @@ func (s bankState) observationFilter(a access, tags []string) any {
 	choices := []any{leaf}
 	seen := map[string]bool{}
 	for _, d := range s.Documents {
-		if !d.SourceScoped || !a.allowsDocument(d) || d.Project != "" && slices.Contains(tags, projectTag(d.Project)) {
+		if d.DocumentOnly || !d.SourceScoped || !a.allowsDocument(d) || d.Project != "" && slices.Contains(tags, projectTag(d.Project)) {
 			continue
 		}
 		scopeTags := d.observationTags()
