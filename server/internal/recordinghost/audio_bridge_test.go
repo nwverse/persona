@@ -1,4 +1,4 @@
-package extmgr
+package recordinghost
 
 import (
 	"bufio"
@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/extensions/recording/audioport"
+	"github.com/nwverse/persona/server/internal/recordinghost/audioport"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -447,9 +447,8 @@ func TestAudioBridgeDisconnectKeepsBridgeServing(t *testing.T) {
 // revocation through the Manager binding, and the consumer allowlist.
 func TestAudioBridgeBindObserver(t *testing.T) {
 	h := newAudioBridgeHarness(t)
-	mgr := &Manager{audioBridge: h.b}
 	spec := &host.Spec{}
-	mgr.bindAudioBridge("recording", spec)
+	h.b.bindRun(moduleID, spec)
 	if spec.StartEnv == nil || spec.Observe == nil {
 		t.Fatal("recording run must get env and observer")
 	}
@@ -472,13 +471,13 @@ func TestAudioBridgeBindObserver(t *testing.T) {
 	}
 
 	other := &host.Spec{}
-	mgr.bindAudioBridge("not-recording", other)
+	h.b.bindRun("not-recording", other)
 	if other.StartEnv != nil || other.Observe != nil {
 		t.Fatal("non-consumer extension must not receive an audio grant")
 	}
 
 	// Nil bridge is a no-op.
-	(&Manager{}).bindAudioBridge("recording", &host.Spec{})
+	(*audioBridge)(nil).bindRun(moduleID, &host.Spec{})
 }
 
 func TestAudioBridgeConsumersFailClosed(t *testing.T) {
@@ -490,7 +489,7 @@ func TestAudioBridgeConsumersFailClosed(t *testing.T) {
 	t.Cleanup(b.Close)
 
 	spec := &host.Spec{}
-	(&Manager{audioBridge: b}).bindAudioBridge("recording", spec)
+	b.bindRun(moduleID, spec)
 	if spec.StartEnv != nil || spec.Observe != nil {
 		t.Fatal("bridge without allowed consumers granted a token")
 	}

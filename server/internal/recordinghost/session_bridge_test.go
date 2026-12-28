@@ -1,4 +1,4 @@
-package extmgr
+package recordinghost
 
 import (
 	"bytes"
@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/extensions/recording/sessionport"
+	"github.com/nwverse/persona/server/internal/recordinghost/sessionport"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/meetingsessionwire"
@@ -499,7 +499,7 @@ func TestSessionBridgeConsumersFailClosed(t *testing.T) {
 	t.Cleanup(b.Close)
 
 	spec := host.Spec{}
-	(&Manager{sessionBridge: b}).bindSessionBridge("recording", &spec)
+	b.bindRun(moduleID, &spec)
 	if spec.StartEnv != nil || spec.Observe != nil {
 		t.Fatal("bridge without allowed consumers granted a token")
 	}
@@ -520,16 +520,15 @@ func TestBridgeConsumers(t *testing.T) {
 
 func TestSessionBridgeAllowlistAndRunObserver(t *testing.T) {
 	h := newSessionBridgeHarness(t)
-	m := &Manager{sessionBridge: h.bridge}
 
 	other := host.Spec{}
-	m.bindSessionBridge("other", &other)
+	h.bridge.bindRun("other", &other)
 	if other.StartEnv != nil || other.Observe != nil {
 		t.Fatal("non-recording extension received a session grant")
 	}
 
 	approved := host.Spec{}
-	m.bindSessionBridge("recording", &approved)
+	h.bridge.bindRun(moduleID, &approved)
 	if approved.StartEnv == nil || approved.Observe == nil {
 		t.Fatal("recording run was not bound")
 	}
