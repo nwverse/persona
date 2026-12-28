@@ -2,11 +2,14 @@ package kb
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"pgregory.net/rapid"
 )
 
 func TestFilterDetailScrubsTopicPointsOrganizingAndMergedInto(t *testing.T) {
@@ -319,6 +322,417 @@ func TestFilterDetailAndEntriesScrubHiddenRecordingMeetings(t *testing.T) {
 		// Original entries slice must stay intact.
 		if entries[0].MeetingID != "meet-secret" || entries[0].MeetingRef == nil {
 			t.Fatalf("scrubbing mutated caller entries slice: %+v", entries[0])
+		}
+	})
+}
+
+func TestFilterDetailScrubsPersonSummaryProfileSourcesAndLinkedEntities(t *testing.T) {
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		t.Run("mixed_hidden_and_visible_"+string(lang), func(t *testing.T) {
+			st, err := NewStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := &Engine{
+				Store:         st,
+				OwnerLanguage: func() i18n.Lang { return lang },
+				Owner:         "Example Owner",
+			}
+			const pid = "person-public"
+			if err := st.PutProject(&Project{Slug: "proj-public", Name: "Public Roadmap", Status: "active"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.PutProject(&Project{Slug: "proj-secret", Name: "Confidential Acquisition", Status: "active"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.PutChat(&Chat{ID: "chat-public", Name: "Engineering Sync", Kind: "group"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.PutChat(&Chat{ID: "chat-secret-grp", Name: "Restricted Board", Kind: "group"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.PutChat(&Chat{ID: "chat-secret-dm", Name: "Private Medical DM", Kind: "dm", OneLine: "Secret diagnosis headline"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.PutSummary(KindChat, "chat-secret-dm", "# Private Medical DM\n\nSecret clinic note\n\n## Followup\nConfidential lab result\n"); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.PutPerson(&Person{
+				ID:       pid,
+				Name:     "Example Contact",
+				Note:     "Public collaborator",
+				Projects: []string{"proj-public", "proj-secret"},
+				Chats:    []string{"chat-public", "chat-secret-grp", "chat-secret-dm"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.Apply(KindPerson, pid, Update{
+				Profile: &PersonProfile{
+					Facts: []ProfileItem{{
+						Text: "Leads reliability work",
+						Sources: []string{
+							"chats/chat-secret-dm/messages/2026-12-19.md",
+							"chats/chat-public/messages/2026-12-20.md",
+							"user",
+						},
+					}},
+					Views: []ProfileItem{{
+						Text:    "Clear communicator",
+						Sources: []string{"projects/proj-secret/summary.md", "https://example.com/public"},
+					}},
+					Inferences: []ProfileItem{{
+						Text:    "Prefers async updates",
+						Basis:   "Observed over recent weeks",
+						Sources: []string{"events/ev-secret.json", "meetings/meet-secret"},
+					}},
+					Commitments: []ProfileCommitment{{
+						Text:    "Deliver design notes",
+						Owes:    "them",
+						Sources: []string{"recordings/rec-secret/transcript.md", "recordings/rec-public"},
+					}},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			d, err := e.Get(KindPerson, pid, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hiddenSet := map[string]bool{
+				KindProject + "/proj-secret":  true,
+				KindChat + "/chat-secret-grp": true,
+				KindChat + "/chat-secret-dm":  true,
+				KindEvent + "/ev-secret":      true,
+				KindMeeting + "/meet-secret":  true,
+				KindRecording + "/rec-secret": true,
+			}
+			hidden := func(kind, id string) bool { return hiddenSet[kind+"/"+id] }
+
+			FilterDetail(d, hidden)
+
+			for _, leaked := range []string{
+				"proj-secret",
+				"Confidential Acquisition",
+				"chat-secret-grp",
+				"Restricted Board",
+				"chat-secret-dm",
+				"Private Medical DM",
+				"Secret diagnosis headline",
+				"Secret clinic note",
+				"Confidential lab result",
+				"ev-secret",
+				"meet-secret",
+				"rec-secret",
+				"（出处：）", // i18n-ignore: summary.md citation marker
+			} {
+				if strings.Contains(d.Summary, leaked) {
+					t.Fatalf("FilterDetail person Summary leaked %q:\n%s", leaked, d.Summary)
+				}
+			}
+			for _, want := range []string{
+				"Example Contact",
+				"Public collaborator",
+				"Leads reliability work",
+				"chats/chat-public/messages/2026-12-20.md",
+				"https://example.com/public",
+				"Prefers async updates",
+				"recordings/rec-public",
+				"Public Roadmap",
+				"projects/proj-public",
+				"Engineering Sync",
+				"chats/chat-public",
+			} {
+				if !strings.Contains(d.Summary, want) {
+					t.Fatalf("FilterDetail person Summary dropped visible %q:\n%s", want, d.Summary)
+				}
+			}
+			// Private profile markers must remain intact after scrubbing citations.
+			if !PrivateProfileLine(d.Summary) {
+				t.Fatalf("FilterDetail stripped private profile markers:\n%s", d.Summary)
+			}
+		})
+
+		t.Run("all_linked_hidden_removes_empty_headings_"+string(lang), func(t *testing.T) {
+			st, err := NewStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := &Engine{
+				Store:         st,
+				OwnerLanguage: func() i18n.Lang { return lang },
+				Owner:         "Example Owner",
+			}
+			const pid = "person-only-hidden-links"
+			if err := st.PutProject(&Project{Slug: "proj-secret", Name: "Hidden Project", Status: "active"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.PutChat(&Chat{ID: "chat-secret", Name: "Hidden Chat", Kind: "group"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.PutPerson(&Person{
+				ID:       pid,
+				Name:     "Example Contact",
+				Note:     "Visible note",
+				Projects: []string{"proj-secret"},
+				Chats:    []string{"chat-secret"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			e.WritePersonSummary(pid)
+
+			d, err := e.Get(KindPerson, pid, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			FilterDetail(d, func(kind, id string) bool {
+				return (kind == KindProject && id == "proj-secret") || (kind == KindChat && id == "chat-secret")
+			})
+			for _, unwanted := range []string{
+				"proj-secret",
+				"Hidden Project",
+				"chat-secret",
+				"Hidden Chat",
+				i18n.T(lang, "hub-kb.person_projects"),
+				i18n.T(lang, "hub-kb.person_chats"),
+			} {
+				if strings.Contains(d.Summary, unwanted) {
+					t.Fatalf("FilterDetail kept %q in empty section:\n%s", unwanted, d.Summary)
+				}
+			}
+			if !strings.Contains(d.Summary, "Visible note") {
+				t.Fatalf("FilterDetail dropped visible note:\n%s", d.Summary)
+			}
+		})
+	}
+
+	t.Run("hidden_group_chat_preserves_visible_dm_summary", func(t *testing.T) {
+		st, err := NewStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := &Engine{
+			Store:         st,
+			OwnerLanguage: func() i18n.Lang { return i18n.En },
+			Owner:         "Example Owner",
+		}
+		const pid = "person-visible-dm"
+		if err := st.PutChat(&Chat{ID: "grp-secret", Name: "Secret Group", Kind: "group"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PutChat(&Chat{ID: "dm-public", Name: "Visible DM", Kind: "dm", OneLine: "Public DM headline"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PutSummary(KindChat, "dm-public", "# Visible DM\n\nVisible direct context\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PutPerson(&Person{
+			ID:    pid,
+			Name:  "Example Contact",
+			Chats: []string{"grp-secret", "dm-public"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		e.WritePersonSummary(pid)
+
+		d, err := e.Get(KindPerson, pid, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		FilterDetail(d, func(kind, id string) bool { return kind == KindChat && id == "grp-secret" })
+		if strings.Contains(d.Summary, "grp-secret") || strings.Contains(d.Summary, "Secret Group") {
+			t.Fatalf("FilterDetail leaked hidden group chat:\n%s", d.Summary)
+		}
+		for _, want := range []string{"dm-public", "Public DM headline", "Visible direct context"} {
+			if !strings.Contains(d.Summary, want) {
+				t.Fatalf("FilterDetail dropped visible DM content %q:\n%s", want, d.Summary)
+			}
+		}
+	})
+}
+
+func TestFilterDetailPersonSummarySensitivityRapid(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		st, err := NewStore(t.TempDir())
+		if err != nil {
+			rt.Fatal(err)
+		}
+		lang := rapid.SampledFrom([]i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja}).Draw(rt, "lang")
+		e := &Engine{
+			Store:         st,
+			OwnerLanguage: func() i18n.Lang { return lang },
+			Owner:         "Owner",
+		}
+		hiddenSet := map[string]bool{}
+		var hiddenNeedles []string
+		var visibleProjectSlugs []string
+		var visibleChatIDs []string
+		var hiddenPrivateDM bool
+		var visibleDMSummaries []string
+
+		nProj := rapid.IntRange(0, 4).Draw(rt, "n_proj")
+		var projSlugs []string
+		for i := range nProj {
+			slug := fmt.Sprintf("proj-%d-%s", i, rapid.StringMatching(`[a-z0-9]{4}`).Draw(rt, fmt.Sprintf("pslug_%d", i)))
+			name := fmt.Sprintf("ProjName-%d-%s", i, rapid.StringMatching(`[a-z0-9]{4}`).Draw(rt, fmt.Sprintf("pname_%d", i)))
+			if err := st.PutProject(&Project{Slug: slug, Name: name, Status: "active"}); err != nil {
+				rt.Fatal(err)
+			}
+			projSlugs = append(projSlugs, slug)
+			if rapid.Bool().Draw(rt, fmt.Sprintf("phide_%d", i)) {
+				hiddenSet[KindProject+"/"+slug] = true
+				hiddenNeedles = append(hiddenNeedles, slug, name)
+			} else {
+				visibleProjectSlugs = append(visibleProjectSlugs, slug)
+			}
+		}
+
+		nChat := rapid.IntRange(0, 4).Draw(rt, "n_chat")
+		var chatIDs []string
+		for i := range nChat {
+			cid := fmt.Sprintf("chat-%d-%s", i, rapid.StringMatching(`[a-z0-9]{4}`).Draw(rt, fmt.Sprintf("cid_%d", i)))
+			cname := fmt.Sprintf("ChatName-%d-%s", i, rapid.StringMatching(`[a-z0-9]{4}`).Draw(rt, fmt.Sprintf("cname_%d", i)))
+			ckind := rapid.SampledFrom([]string{"group", "dm", "mail"}).Draw(rt, fmt.Sprintf("ckind_%d", i))
+			oneLine := fmt.Sprintf("OneLine-%d-%s", i, rapid.StringMatching(`[a-z0-9]{5}`).Draw(rt, fmt.Sprintf("col_%d", i)))
+			if err := st.PutChat(&Chat{ID: cid, Name: cname, Kind: ckind, OneLine: oneLine}); err != nil {
+				rt.Fatal(err)
+			}
+			dmBody := ""
+			if ckind != "group" && rapid.Bool().Draw(rt, fmt.Sprintf("cdmsum_%d", i)) {
+				dmBody = fmt.Sprintf("DMBody-%d-%s", i, rapid.StringMatching(`[a-z0-9]{6}`).Draw(rt, fmt.Sprintf("cdmbody_%d", i)))
+				if err := st.PutSummary(KindChat, cid, "# "+cname+"\n\n"+dmBody+"\n"); err != nil {
+					rt.Fatal(err)
+				}
+			}
+			chatIDs = append(chatIDs, cid)
+			if rapid.Bool().Draw(rt, fmt.Sprintf("chide_%d", i)) {
+				hiddenSet[KindChat+"/"+cid] = true
+				hiddenNeedles = append(hiddenNeedles, cid, cname)
+				if ckind != "group" {
+					hiddenPrivateDM = true
+					hiddenNeedles = append(hiddenNeedles, oneLine)
+					if dmBody != "" {
+						hiddenNeedles = append(hiddenNeedles, dmBody)
+					}
+				}
+			} else {
+				visibleChatIDs = append(visibleChatIDs, cid)
+				if dmBody != "" {
+					visibleDMSummaries = append(visibleDMSummaries, dmBody)
+				}
+			}
+		}
+
+		var visibleProfileSources []string
+		drawSources := func(tag string) []string {
+			count := rapid.IntRange(1, 4).Draw(rt, tag+"_n")
+			srcs := make([]string, 0, count)
+			for i := range count {
+				kind := rapid.SampledFrom([]string{KindChat, KindRecording, KindDoc, KindMeeting, KindEvent, KindProject, "literal"}).Draw(rt, fmt.Sprintf("%s_%d_k", tag, i))
+				if kind == "literal" {
+					s := "user"
+					srcs = append(srcs, s)
+					visibleProfileSources = append(visibleProfileSources, s)
+					continue
+				}
+				id := fmt.Sprintf("src-%s-%d-%s", tag, i, rapid.StringMatching(`[a-z0-9]{4}`).Draw(rt, fmt.Sprintf("%s_%d_id", tag, i)))
+				var ref string
+				switch kind {
+				case KindChat:
+					ref = kind + "/" + id + "/messages/2026-12-20.md"
+				case KindDoc:
+					suffix := rapid.SampledFrom([]string{"", ".json", ".md"}).Draw(rt, fmt.Sprintf("%s_%d_dsuf", tag, i))
+					ref = kind + "/" + id + suffix
+				case KindMeeting, KindEvent:
+					suffix := rapid.SampledFrom([]string{"", ".json"}).Draw(rt, fmt.Sprintf("%s_%d_msuf", tag, i))
+					ref = kind + "/" + id + suffix
+				default:
+					ref = kind + "/" + id
+				}
+				srcs = append(srcs, ref)
+				if rapid.Bool().Draw(rt, fmt.Sprintf("%s_%d_hide", tag, i)) {
+					hiddenSet[kind+"/"+id] = true
+					hiddenNeedles = append(hiddenNeedles, id)
+				} else {
+					visibleProfileSources = append(visibleProfileSources, ref)
+				}
+			}
+			return srcs
+		}
+
+		profile := &PersonProfile{
+			Facts:       []ProfileItem{{Text: "Fact item", Sources: drawSources("fact")}},
+			Views:       []ProfileItem{{Text: "View item", Sources: drawSources("view")}},
+			Inferences:  []ProfileItem{{Text: "Inference item", Basis: "Observed", Sources: drawSources("inf")}},
+			Commitments: []ProfileCommitment{{Text: "Commitment item", Owes: "them", Sources: drawSources("com")}},
+		}
+
+		const pid = "person-rapid"
+		if err := st.PutPerson(&Person{
+			ID:       pid,
+			Name:     "Rapid Person",
+			Projects: projSlugs,
+			Chats:    chatIDs,
+		}); err != nil {
+			rt.Fatal(err)
+		}
+		if _, err := e.Apply(KindPerson, pid, Update{Profile: profile}); err != nil {
+			rt.Fatal(err)
+		}
+
+		d, err := e.Get(KindPerson, pid, 0)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		hidden := func(kind, id string) bool { return hiddenSet[kind+"/"+id] }
+		FilterDetail(d, hidden)
+
+		metaStr := string(d.Meta)
+		profBytes, _ := json.Marshal(d.Profiles)
+		profStr := string(profBytes)
+		for _, needle := range hiddenNeedles {
+			if strings.Contains(d.Summary, needle) {
+				rt.Fatalf("Summary leaked hidden %q:\n%s", needle, d.Summary)
+			}
+			if strings.Contains(metaStr, needle) {
+				rt.Fatalf("Meta leaked hidden %q:\n%s", needle, metaStr)
+			}
+			if strings.Contains(profStr, needle) {
+				rt.Fatalf("Profiles leaked hidden %q:\n%s", needle, profStr)
+			}
+		}
+		if strings.Contains(d.Summary, "（出处：）") { // i18n-ignore: summary.md citation marker
+			rt.Fatalf("Summary contains empty citation:\n%s", d.Summary)
+		}
+		for _, slug := range visibleProjectSlugs {
+			if !strings.Contains(d.Summary, "projects/"+slug) {
+				rt.Fatalf("Summary dropped visible project %q:\n%s", slug, d.Summary)
+			}
+		}
+		for _, cid := range visibleChatIDs {
+			if !strings.Contains(d.Summary, "chats/"+cid) {
+				rt.Fatalf("Summary dropped visible chat %q:\n%s", cid, d.Summary)
+			}
+		}
+		for _, src := range visibleProfileSources {
+			if !strings.Contains(d.Summary, src) {
+				rt.Fatalf("Summary dropped visible profile source %q:\n%s", src, d.Summary)
+			}
+		}
+		if !hiddenPrivateDM {
+			for _, body := range visibleDMSummaries {
+				if !strings.Contains(d.Summary, body) {
+					rt.Fatalf("Summary dropped visible DM body %q:\n%s", body, d.Summary)
+				}
+			}
+		}
+
+		// Idempotency invariant.
+		summaryOnce := d.Summary
+		metaOnce := string(d.Meta)
+		FilterDetail(d, hidden)
+		if d.Summary != summaryOnce || string(d.Meta) != metaOnce {
+			rt.Fatalf("FilterDetail is not idempotent:\nonce=%q\ntwice=%q", summaryOnce, d.Summary)
 		}
 	})
 }
