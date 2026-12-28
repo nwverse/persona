@@ -179,7 +179,10 @@ describe("the admin page's markets", () => {
       const path = url.replace("/api/v1/admin", "").replace(/\?.*$/, "");
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
       const reply = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
-      if (path === "/extensions") return reply({ extensions: [] });
+      if (path === "/extensions") {
+        if (new Headers(init?.headers).get("X-Persona-Manager") === "!") return reply({ code: "invalid_manager" }, 400);
+        return reply({ extensions: [] });
+      }
       if (path === "/extensions/-/markets") return reply({ markets });
       if (path === "/extensions/-/catalog") return reply({ extensions: catalog });
       if (path === "/extensions/-/catalog/preview") {
@@ -282,5 +285,219 @@ describe("the admin page's markets", () => {
     await flush();
     expect(text()).toContain("fresh-market");
     expect(text()).not.toContain("stale-market");
+  });
+
+  it("ignores stale refreshMarket failure after switching assistant so old markets do not overwrite the new assistant", async () => {
+    const deferred = <T,>() => {
+      let resolve!: (v: T) => void;
+      const promise = new Promise<T>((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+    const refreshA = deferred<Response>();
+    const marketGetManagers: (string | null)[] = [];
+    const reply = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
+
+    setTransport(async (url, init) => {
+      const path = url.replace("/api/v1/admin", "").replace(/\?.*$/, "");
+      const mgr = new Headers(init?.headers).get("X-Persona-Manager");
+      if (path === "/extensions") {
+        if (new Headers(init?.headers).get("X-Persona-Manager") === "!") return reply({ code: "invalid_manager" }, 400);
+        return reply({ extensions: [] });
+      }
+      if (path === "/extensions/-/markets") {
+        marketGetManagers.push(mgr);
+        return reply({ markets: [github(mgr === "assistant-b" ? "market-b" : "market-a")] });
+      }
+      if (path === "/extensions/-/catalog") return reply({ extensions: [] });
+      if (path === "/extensions/-/markets/market-a/refresh" && init?.method === "POST") {
+        return refreshA.promise;
+      }
+      return reply({}, 404);
+    });
+
+    const settle = async () => {
+      for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
+    };
+    const { AdminExtensionAssistant } = await import("../extension-scope");
+    act(() =>
+      root.render(
+        <AdminExtensionAssistant.Provider value="assistant-a">
+          <ExtensionMarkets onChanged={() => {}} />
+        </AdminExtensionAssistant.Provider>,
+      ),
+    );
+    await settle();
+    expect(text()).toContain("market-a");
+
+    // Trigger refresh on assistant-a while leaving the request in flight.
+    const refreshBtn = host.querySelector<HTMLButtonElement>('button[aria-label*="market-a"]')!;
+    expect(refreshBtn).toBeTruthy();
+    act(() => refreshBtn.click());
+    await settle();
+
+    // Switch to assistant-b.
+    act(() =>
+      root.render(
+        <AdminExtensionAssistant.Provider value="assistant-b">
+          <ExtensionMarkets onChanged={() => {}} />
+        </AdminExtensionAssistant.Provider>,
+      ),
+    );
+    await settle();
+    expect(text()).toContain("market-b");
+    expect(text()).not.toContain("market-a");
+    expect(marketGetManagers).toEqual(["assistant-a", "assistant-b"]);
+
+    // Stale refresh for assistant-a fails: must not re-fetch assistant-a or overwrite assistant-b's markets.
+    act(() => refreshA.resolve(reply({ error: "boom-a" }, 500)));
+    await settle();
+    expect(text()).toContain("market-b");
+    expect(text()).not.toContain("market-a");
+    expect(marketGetManagers).toEqual(["assistant-a", "assistant-b"]);
+  });
+
+  it("closes TokenDialog and ignores stale token saves across assistant switches", async () => {
+    const deferred = <T,>() => {
+      let resolve!: (v: T) => void;
+      const promise = new Promise<T>((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+    const tokenSaveA = deferred<Response>();
+    const marketGetManagers: (string | null)[] = [];
+    const reply = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
+
+    setTransport(async (url, init) => {
+      const path = url.replace("/api/v1/admin", "").replace(/\?.*$/, "");
+      const mgr = new Headers(init?.headers).get("X-Persona-Manager");
+      if (path === "/extensions") {
+        if (new Headers(init?.headers).get("X-Persona-Manager") === "!") return reply({ code: "invalid_manager" }, 400);
+        return reply({ extensions: [] });
+      }
+      if (path === "/extensions/-/markets") {
+        marketGetManagers.push(mgr);
+        return reply({ markets: [github(mgr === "assistant-b" ? "team-b" : "team-a")] });
+      }
+      if (path === "/extensions/-/catalog") return reply({ extensions: [] });
+      if (path === "/extensions/-/markets/team-a/token" && init?.method === "PUT") {
+        return tokenSaveA.promise;
+      }
+      return reply({}, 404);
+    });
+
+    const settle = async () => {
+      for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
+    };
+    const { AdminExtensionAssistant } = await import("../extension-scope");
+    act(() =>
+      root.render(
+        <AdminExtensionAssistant.Provider value="assistant-a">
+          <ExtensionMarkets onChanged={() => {}} />
+        </AdminExtensionAssistant.Provider>,
+      ),
+    );
+    await settle();
+
+    // Open TokenDialog on assistant-a and start saving a token.
+    act(() => button("添加 token")!.click());
+    await settle();
+    const input = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    act(() => {
+      setter.call(input, "ghp_old_assistant");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const saveBtn = [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === "保存") as HTMLButtonElement;
+    act(() => saveBtn.click());
+    await settle();
+
+    // Switch to assistant-b while token save for assistant-a is still in flight.
+    act(() =>
+      root.render(
+        <AdminExtensionAssistant.Provider value="assistant-b">
+          <ExtensionMarkets onChanged={() => {}} />
+        </AdminExtensionAssistant.Provider>,
+      ),
+    );
+    await settle();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(text()).toContain("team-b");
+
+    // Late token save completion from assistant-a must not overwrite assistant-b's markets.
+    act(() => tokenSaveA.resolve(reply({ ...github("team-a"), has_token: true })));
+    await settle();
+    expect(text()).toContain("team-b");
+    expect(text()).not.toContain("team-a");
+    expect(marketGetManagers).toEqual(["assistant-a", "assistant-b"]);
+  });
+
+  it("fences KeysDialog mutations across closing and reopening on another market", async () => {
+    const deferred = <T,>() => {
+      let resolve!: (v: T) => void;
+      const promise = new Promise<T>((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+    const addKeyM1 = deferred<Response>();
+    const reply = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
+    const m1 = github("private-one");
+    const m2 = github("private-two");
+
+    setTransport(async (url, init) => {
+      const path = url.replace("/api/v1/admin", "").replace(/\?.*$/, "");
+      if (path === "/extensions") {
+        if (new Headers(init?.headers).get("X-Persona-Manager") === "!") return reply({ code: "invalid_manager" }, 400);
+        return reply({ extensions: [] });
+      }
+      if (path === "/extensions/-/markets") return reply({ markets: [m1, m2] });
+      if (path === "/extensions/-/catalog") return reply({ extensions: [] });
+      if (path === "/extensions/-/markets/private-one/keys" && init?.method === "POST") {
+        return addKeyM1.promise;
+      }
+      return reply({}, 404);
+    });
+
+    const settle = async () => {
+      for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
+    };
+    act(() => root.render(<ExtensionMarkets onChanged={() => {}} />));
+    await settle();
+
+    const keyButtons = [...host.querySelectorAll("button")].filter((b) => b.textContent?.includes("签名公钥"));
+    expect(keyButtons).toHaveLength(2);
+
+    // Open KeysDialog for private-one and start adding a key.
+    act(() => keyButtons[0].click());
+    await settle();
+    const input1 = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    act(() => {
+      setter.call(input1, "ed25519:" + "C".repeat(43) + "=");
+      input1.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const addBtn1 = [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === "添加") as HTMLButtonElement;
+    act(() => addBtn1.click());
+    await settle();
+
+    // Close dialog and open KeysDialog for private-two while private-one's request is still pending.
+    const doneBtn = [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === "完成") as HTMLButtonElement;
+    act(() => doneBtn.click());
+    await settle();
+    act(() => keyButtons[1].click());
+    await settle();
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("签名公钥 · private-two");
+
+    // Typing a key for private-two must enable the Add button (not stuck busy from private-one).
+    const input2 = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
+    act(() => {
+      setter.call(input2, "ed25519:" + "D".repeat(43) + "=");
+      input2.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const addBtn2 = [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === "添加") as HTMLButtonElement;
+    expect(addBtn2.disabled).toBe(false);
+
+    // Late failure from private-one must not leak into private-two's dialog.
+    act(() => addKeyM1.resolve(reply({ error: "m1-key-boom" }, 500)));
+    await settle();
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("签名公钥 · private-two");
+    expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain("m1-key-boom");
   });
 });
