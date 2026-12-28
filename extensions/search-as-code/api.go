@@ -168,12 +168,13 @@ func (a *app) apiSearch(w http.ResponseWriter, r *http.Request) {
 	if beforeRecordRun != nil {
 		beforeRecordRun()
 	}
-	err = a.db().update(func(st *State, now time.Time) error {
+	updateDB := a.db()
+	err = updateDB.update(func(st *State, now time.Time) error {
 		// As in the UI action, the in-callback check is the record commit point after all store waits and loading.
 		if err := r.Context().Err(); err != nil {
 			return err
 		}
-		if !st.sameSources(scan) {
+		if !st.sameSources(scan) || !updateDB.machinesAllowedLocked(f, res.Machines) {
 			return context.Canceled
 		}
 		st.recordRun(res, now)
@@ -354,17 +355,20 @@ func (c *hubClient) Machines(ctx context.Context) ([]hubMachine, error) {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/api/v1/machines", nil)
 	if err != nil {
-		return nil, err
+		return nil, wrapRedactedHTTPError("GET /api/v1/machines", err, c.token)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
-	resp, err := c.client.Do(req)
+	resp, err := ext.CloneNoRedirectClient(c.client).Do(req)
 	if err != nil {
-		return nil, err
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, wrapRedactedHTTPError("GET /api/v1/machines", err, c.token)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHubMachinesBody+1))
 	if err != nil {
-		return nil, fmt.Errorf("GET /api/v1/machines: read body: %w", err)
+		return nil, wrapRedactedHTTPError("GET /api/v1/machines: read body", err, c.token)
 	}
 	if len(raw) > maxHubMachinesBody {
 		return nil, fmt.Errorf("GET /api/v1/machines: response too large (>%d bytes)", maxHubMachinesBody)
@@ -375,5 +379,8 @@ func (c *hubClient) Machines(ctx context.Context) ([]hubMachine, error) {
 	var out struct {
 		Machines []hubMachine `json:"machines"`
 	}
-	return out.Machines, json.Unmarshal(raw, &out)
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, wrapRedactedHTTPError("GET /api/v1/machines", err, c.token)
+	}
+	return out.Machines, nil
 }

@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func (b *t3codeBridge) request(ctx context.Context, method string, params json.RawMessage) (any, error) {
@@ -57,10 +56,11 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 			if sid, threadID := b.known(p.Resume); threadID != "" {
 				return b.resumed(ctx, sid, threadID, p.Prompt, pics)
 			}
-			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: 只能接着 T3 Code 里还在的线程"}
+			return nil, refusal("unsupported", "unsupported: 只能接着 T3 Code 里还在的线程", nil)
 		}
 		asked := t3codeAsked{launcher: strings.TrimSpace(p.Launcher), kind: strings.TrimSpace(p.AgentType),
-			model: strings.TrimSpace(p.Model), effort: strings.TrimSpace(p.Effort), mode: strings.TrimSpace(p.Mode)}
+			model: strings.TrimSpace(p.Model), effort: strings.TrimSpace(p.Effort), mode: strings.TrimSpace(p.Mode),
+			title: t3codeExplicitTitle(p.Title)}
 		if strings.TrimSpace(p.Prompt) == "" && len(pics) == 0 {
 			return b.openWaiting(ctx, p.Cwd, asked) // T3 Code starts a thread only with its first message: it waits for one
 		}
@@ -75,7 +75,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		return b.waitingRequest(ctx, method, p.SessionID, p.Text, pics, p.Steer)
 	}
 	if threadID == "" {
-		return nil, &rpc.Error{Code: "session_gone", Message: "这个会话已经不在 T3 Code 里了"}
+		return nil, refusal("session_gone", "这个会话已经不在 T3 Code 里了", nil)
 	}
 
 	switch method {
@@ -114,7 +114,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		var signIn *t3codeSignInError
 		if errors.As(err, &signIn) || t3codeEscalationDenied(err) {
 			b.logf("t3code bridge: stopping thread %s: %v", threadID, err)
-			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: 这个线程的权限比 Persona 拿到的高，请在 T3 Code 里停下它"}
+			return nil, refusal("unsupported", "unsupported: 这个线程的权限比 Persona 拿到的高，请在 T3 Code 里停下它", nil)
 		}
 		if err != nil {
 			return nil, err
@@ -137,7 +137,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		var signIn *t3codeSignInError
 		if errors.As(err, &signIn) || t3codeEscalationDenied(err) {
 			b.logf("t3code bridge: closing thread %s: %v", threadID, err)
-			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: 这个线程的权限比 Persona 拿到的高，请在 T3 Code 里归档它"}
+			return nil, refusal("unsupported", "unsupported: 这个线程的权限比 Persona 拿到的高，请在 T3 Code 里归档它", nil)
 		}
 		if err != nil {
 			return nil, err
@@ -145,7 +145,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		b.wakeSoon()
 		return ok, nil
 	default:
-		return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: " + method}
+		return nil, refusal("unsupported", "unsupported: "+method, nil)
 	}
 }
 
@@ -379,7 +379,7 @@ func (b *t3codeBridge) startThread(ctx context.Context, cwd, prompt string, pics
 // errT3CodeOutsideProjects refuses a start in a folder no T3 project holds: T3 Code starts a thread only in one of its
 // projects.
 func errT3CodeOutsideProjects() error {
-	return &rpc.Error{Code: "unsupported", Message: "unsupported: 这个文件夹不在 T3 Code 的项目里，先在 T3 Code 里把它加成项目"}
+	return refusal("unsupported", "unsupported: 这个文件夹不在 T3 Code 的项目里，先在 T3 Code 里把它加成项目", nil)
 }
 
 // launch starts a thread in project p with its first message, with the provider, model, thinking effort and mode
@@ -387,8 +387,8 @@ func errT3CodeOutsideProjects() error {
 // its workspace, and answers the thread as the bridge knows it until T3 Code lists it. A start with no mode picked and
 // no linked worktree goes through `t3 thread start` (with its pictures, T3 Code's MCP tools) and gets T3 Code's
 // default mode for that project; one with a mode or linked worktree is launched through t3_thread_launch
-// (launchInMode). Each way it is launched under t3codeLaunchTitle and T3 Code is asked to name it
-// (t3codebridge_titles.go).
+// (launchInMode). When the caller gave an explicit title it is kept as-is; otherwise the thread launches under
+// t3codeLaunchTitle and T3 Code is asked to name it (t3codebridge_titles.go).
 func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, worktreePath, prompt string, pics []t3codePicture, asked t3codeAsked) (t3codeThreadListed, error) {
 	if worktreePath != "" && !b.workspaceAtLaunch {
 		return t3codeThreadListed{}, errT3CodeWorktreeUnsupported()
@@ -397,7 +397,8 @@ func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, worktreePath
 	if err != nil {
 		return t3codeThreadListed{}, err
 	}
-	st.generateTitle = b.namesAtLaunch
+	explicit := st.title != ""
+	st.generateTitle = !explicit && b.namesAtLaunch
 	st.worktreePath = worktreePath
 	var launched t3codeLaunched
 	switch {
@@ -411,7 +412,7 @@ func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, worktreePath
 		}
 	default:
 		// One argument: a title that starts with "-" (a message opening with a list) would read as a flag on its own.
-		args := []string{"thread", "start", "--json", "--title=" + t3codeLaunchTitle(prompt)}
+		args := []string{"thread", "start", "--json", "--title=" + st.launchTitle(prompt)}
 		if st.generateTitle {
 			args = append(args, "--generate-title")
 		}
@@ -423,6 +424,9 @@ func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, worktreePath
 		}
 		out, err := Run(ctx, prompt, append(args, p.ID, "-")...)
 		if err != nil {
+			if errors.Is(err, errT3CodeNoCLI) {
+				return t3codeThreadListed{}, refusal("unsupported", err.Error(), nil)
+			}
 			return t3codeThreadListed{}, err
 		}
 		_ = json.Unmarshal(out, &launched)
@@ -434,7 +438,7 @@ func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, worktreePath
 		return t3codeThreadListed{}, errors.New("T3 Code 给出的线程 id 用不了")
 	}
 	th := st.thread(launched, p, prompt)
-	if !st.generateTitle {
+	if !explicit && !st.generateTitle {
 		b.nameLater(ctx, th)
 	}
 	return th, nil
@@ -446,7 +450,7 @@ func (st t3codeStart) thread(launched t3codeLaunched, p t3codeProject, prompt st
 	if launched.RunID != nil {
 		status = "starting"
 	}
-	th := t3codeThreadListed{ThreadID: launched.ThreadID, ProjectID: p.ID, Title: t3codeLaunchTitle(prompt), Status: status,
+	th := t3codeThreadListed{ThreadID: launched.ThreadID, ProjectID: p.ID, Title: st.launchTitle(prompt), Status: status,
 		UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano), RuntimeMode: st.runtimeMode, InteractionMode: st.interactionMode,
 		effort: st.effort, worktreePath: st.worktreePath}
 	if st.sel != nil {
@@ -461,21 +465,66 @@ func (st t3codeStart) thread(launched t3codeLaunched, p t3codeProject, prompt st
 func (b *t3codeBridge) launchInMode(ctx context.Context, p t3codeProject, prompt string, st t3codeStart) (t3codeLaunched, error) {
 	var launched t3codeLaunched
 	args := st.launchArgs(p, prompt)
+	var err error
 	if st.runtimeMode == "approval-required" {
-		err := b.mcp.call(ctx, "t3_thread_launch", args, &launched)
-		return launched, err
+		err = b.mcp.call(ctx, "t3_thread_launch", args, &launched)
+	} else {
+		err = b.withFullAccess(ctx, "start", func(m *t3codeMCP) error {
+			return m.call(ctx, "t3_thread_launch", args, &launched)
+		})
 	}
-	err := b.withFullAccess(ctx, "start", func(m *t3codeMCP) error {
-		return m.call(ctx, "t3_thread_launch", args, &launched)
-	})
-	return launched, err
+	if err != nil {
+		return launched, b.launchAccessRefusal(p.ID, "start", err)
+	}
+	return launched, nil
+}
+
+// launchAccessRefusal translates guaranteed pre-dispatch refusals during thread launch into coded
+// delivered:"none" refusals so task-workspace launch receipts are cleared cleanly instead of staying
+// operation_unknown (#42397, #42593):
+//   - full-access sign-in failures (*t3codeSignInError) and mode-escalation denials (*_escalation_denied)
+//   - JSON-RPC protocol validation refusals (-32602 Invalid params, -32601 Method not found)
+//   - structured T3 Code MCP pre-dispatch validation / capability refusals
+//     ("invalid_request", "capability_denied", "model_unavailable", "provider_unavailable")
+//
+// Any other error (transport failures, EOF, timeouts, HTTP 5xx, orchestration_error, uncoded or
+// unrecognized tool errors, or other JSON-RPC errors) is returned unchanged so callers treat it as
+// uncertain (fail-closed) and never risk launching a duplicate thread.
+func (b *t3codeBridge) launchAccessRefusal(projectID, what string, err error) error {
+	var signIn *t3codeSignInError
+	if errors.As(err, &signIn) || t3codeEscalationDenied(err) {
+		if b.logf != nil {
+			b.logf("t3code bridge: launching thread in %s (%s): %v", projectID, what, err)
+		}
+		return refusal("unsupported", "unsupported: 无法为这次启动获取 T3 Code 的完整权限，请在 T3 Code 里直接启动或检查权限设置", nil)
+	}
+	var rpcErr *t3codeRPCError
+	if errors.As(err, &rpcErr) {
+		switch rpcErr.Code {
+		case -32602: // Invalid params — rejected before tool execution
+			return refusal("bad_request", err.Error(), nil)
+		case -32601: // Method not found — rejected before tool execution
+			return refusal("unsupported", err.Error(), nil)
+		}
+		return err
+	}
+	var te *t3codeToolError
+	if errors.As(err, &te) {
+		switch te.Code {
+		case "invalid_request", "model_unavailable", "provider_unavailable":
+			return refusal("bad_request", err.Error(), nil)
+		case "capability_denied":
+			return refusal("unsupported", err.Error(), nil)
+		}
+	}
+	return err
 }
 
 // launchArgs are t3_thread_launch's arguments for a thread in project p whose first message is text (may be empty): its
 // launch title, T3 Code asked to name it when st says so, st's provider, model and options, st's modes when it has
 // them, and st's existing_worktree workspaceStrategy when launching in a linked worktree.
 func (st t3codeStart) launchArgs(p t3codeProject, text string) agentjson.Object {
-	args := agentjson.Object{"projectId": p.ID, "title": t3codeLaunchTitle(text)}
+	args := agentjson.Object{"projectId": p.ID, "title": st.launchTitle(text)}
 	if st.generateTitle {
 		args["generateTitle"] = true
 	}

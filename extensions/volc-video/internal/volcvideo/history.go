@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/volc-video/internal/ark"
+	"github.com/nwverse/persona-extensions/pluginkit"
 )
 
 // historyFile is where the recent tasks are kept in the extension's data directory.
@@ -19,19 +20,21 @@ const historyMost = 50
 // Record is one task the extension made, as the page shows it. The API key is never part of it; a video link is, so
 // the owner can open the result while the link lasts.
 type Record struct {
-	ID            string    `json:"id"`
-	Model         string    `json:"model"`
-	Prompt        string    `json:"prompt"`
-	Resolution    string    `json:"resolution,omitempty"`
-	Ratio         string    `json:"ratio,omitempty"`
-	Duration      int       `json:"duration,omitempty"`
-	Seed          *int64    `json:"seed,omitempty"`
-	GenerateAudio *bool     `json:"generate_audio,omitempty"`
-	State         ark.State `json:"state"`
-	VideoURL      string    `json:"video_url,omitempty"`
-	Error         string    `json:"error,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	ID                 string    `json:"id"`
+	Model              string    `json:"model"`
+	Prompt             string    `json:"prompt"`
+	Resolution         string    `json:"resolution,omitempty"`
+	Ratio              string    `json:"ratio,omitempty"`
+	Duration           int       `json:"duration,omitempty"`
+	Seed               *int64    `json:"seed,omitempty"`
+	GenerateAudio      *bool     `json:"generate_audio,omitempty"`
+	State              ark.State `json:"state"`
+	VideoURL           string    `json:"video_url,omitempty"`
+	Error              string    `json:"error,omitempty"`
+	RequestID          string    `json:"request_id,omitempty"`
+	RequestFingerprint string    `json:"request_fingerprint,omitempty"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
 }
 
 // history is the recent tasks, newest first, kept on disk.
@@ -100,6 +103,18 @@ func (h *history) list() []Record {
 	return append([]Record(nil), h.records...)
 }
 
+// find returns a copy of the task record with id, if kept.
+func (h *history) find(id string) (Record, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, r := range h.records {
+		if r.ID == id {
+			return r, true
+		}
+	}
+	return Record{}, false
+}
+
 // unfinished are the tasks that may still change, newest first, at most n.
 func (h *history) unfinished(n int) []Record {
 	h.mu.Lock()
@@ -139,9 +154,7 @@ func (h *history) save() {
 	if err != nil {
 		return
 	}
-	tmp := h.path + ".tmp"
-	if os.WriteFile(tmp, raw, 0o600) != nil {
+	if err := pluginkit.WriteFileAtomic(h.path, raw, 0o600); err != nil {
 		return
 	}
-	_ = os.Rename(tmp, h.path)
 }

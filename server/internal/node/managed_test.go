@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -241,10 +242,17 @@ func TestLauncherEnvEffort(t *testing.T) {
 		{Name: "p-override", Kind: "api", Model: "m1", Models: models, Effort: "high"},
 		{Name: "p-pinned", Kind: "api", Model: "m1", Models: models, Env: "CLAUDE_CODE_EFFORT_LEVEL=xhigh"},
 	})
-	// Default model effort
+	// The default model's effort is sent as per-model defaults and reaches the session model through launchEffort.
 	e1 := n.launcherEnv("p-default")
-	if e1["effort"] != "medium" {
-		t.Fatalf("p-default effort: %v, want medium", e1["effort"])
+	if e1["effort"] != nil {
+		t.Fatalf("p-default effort: %v, want no launcher-wide effort", e1["effort"])
+	}
+	defs, _ := e1["model_default_efforts"].(modelswitch.ModelEffortDefaults)
+	if defs["m1"] != "medium" {
+		t.Fatalf("p-default model_default_efforts: %v, want m1=medium", e1["model_default_efforts"])
+	}
+	if got := launchEffort("", defs, nil, "m1"); got != "medium" {
+		t.Fatalf("p-default launchEffort: %q, want medium", got)
 	}
 	for _, kv := range e1["env"].([]string) {
 		if strings.HasPrefix(kv, "CLAUDE_CODE_EFFORT_LEVEL=") {
@@ -386,5 +394,9 @@ func TestLaunchArgsCodexBeforePromptSeparator(t *testing.T) {
 	got = launchArgv("codex", nil, []string{"--", "--model", "prompt-word"}, "", "gpt-x", nil, "")
 	if want := []string{"codex", "-m", "gpt-x", "--", "--model", "prompt-word"}; !slices.Equal(got, want) {
 		t.Fatalf("prompt model text: got %v, want %v", got, want)
+	}
+	got = launchArgv("codex", []string{"-c", `mcp_servers.persona_reports.command="/bin/p"`, "--", "Inspect"}, []string{"--"}, "", "gpt-x", nil, "")
+	if want := []string{"codex", "-m", "gpt-x", "-c", `mcp_servers.persona_reports.command="/bin/p"`, "--", "Inspect"}; !slices.Equal(got, want) {
+		t.Fatalf("caller flags before managed separator: got %v, want %v", got, want)
 	}
 }

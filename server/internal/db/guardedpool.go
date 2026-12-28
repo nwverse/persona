@@ -217,10 +217,13 @@ var (
 	// PoolExtension serves extension storage and what extension programs ask for, so a busy or slow extension can
 	// only make other extensions wait, never a request in PoolForeground.
 	PoolExtension = PoolRole{"ext"}
+	// PoolSend exclusively serves user message send receipts and send-path context preparation so
+	// saturated background, control, or general foreground pools cannot starve user message sends.
+	PoolSend = PoolRole{"send"}
 )
 
 // roleFallback is the role that serves another one a DB has no pool for; the primary pool serves the rest.
-var roleFallback = map[PoolRole]PoolRole{PoolLease: PoolControl, PoolExtension: PoolBackground}
+var roleFallback = map[PoolRole]PoolRole{PoolLease: PoolControl, PoolExtension: PoolBackground, PoolSend: PoolForeground}
 
 // String is the role's name ("" for PoolPrimary).
 func (r PoolRole) String() string { return r.name }
@@ -231,6 +234,9 @@ func Background(ctx context.Context) context.Context { return WithRole(ctx, Pool
 
 // Control marks ctx for the control pool (probes, pg_stat_activity, readiness refreshes).
 func Control(ctx context.Context) context.Context { return WithRole(ctx, PoolControl) }
+
+// Send marks ctx for the dedicated user-message send pool.
+func Send(ctx context.Context) context.Context { return WithRole(ctx, PoolSend) }
 
 // WithRole marks ctx for role's pool.
 func WithRole(ctx context.Context, role PoolRole) context.Context {
@@ -313,13 +319,50 @@ const (
 	hubMaxPrimaryConns     int32 = 64
 	hubDefaultControlConns int32 = 2
 	hubMaxControlConns     int32 = 16
+	hubDefaultSendConns    int32 = 4
+	hubMaxSendConns        int32 = 16
 )
+
+// ManagerPoolLimitsFromLookup reads the same limits for Manager startup and Hub update preflight.
+// The caller supplies the Manager's environment lookup, including compatibility names.
+func ManagerPoolLimitsFromLookup(getenv func(string) string) (map[PoolRole]int32, error) {
+	limits := make(map[PoolRole]int32)
+	for _, setting := range []struct {
+		name     string
+		role     PoolRole
+		fallback int32
+	}{
+		{"PERSONA_MANAGER_DB_FOREGROUND_CONNS", PoolForeground, 12},
+		{"PERSONA_MANAGER_DB_BACKGROUND_CONNS", PoolBackground, 6},
+		{"PERSONA_MANAGER_DB_CONTROL_CONNS", PoolControl, 2},
+		{"PERSONA_MANAGER_DB_LEASE_CONNS", PoolLease, 1},
+		{"PERSONA_MANAGER_DB_EXTENSION_CONNS", PoolExtension, 4},
+		{"PERSONA_MANAGER_DB_SEND_CONNS", PoolSend, 4},
+	} {
+		limit := setting.fallback
+		if value := strings.TrimSpace(getenv(setting.name)); value != "" {
+			size, err := strconv.ParseInt(value, 10, 32)
+			if err != nil || size < 1 {
+				return nil, fmt.Errorf("%s must be a positive integer", setting.name)
+			}
+			limit = int32(size)
+		}
+		limits[setting.role] = limit
+	}
+	return limits, nil
+}
 
 // HubPoolLimitsFromEnv parses and clamps the hub's primary and control connection pool limits from
 // PERSONA_HUB_DB_MAX_CONNS (default 8, ceiling 64) and PERSONA_HUB_DB_CONTROL_CONNS (default 2, ceiling 16).
 // Empty, unparseable, or non-positive values keep the defaults; values above the ceiling are clamped.
 func HubPoolLimitsFromEnv() (primary, control int32) {
 	return hubPoolLimitsFromLookup(os.Getenv)
+}
+
+// HubSendPoolLimitFromEnv parses and clamps the hub's dedicated user-message send connection pool limit from
+// PERSONA_HUB_DB_SEND_CONNS (default 4, ceiling 16).
+func HubSendPoolLimitFromEnv() int32 {
+	return parseClampedPoolLimit(os.Getenv("PERSONA_HUB_DB_SEND_CONNS"), hubDefaultSendConns, 1, hubMaxSendConns)
 }
 
 func hubPoolLimitsFromLookup(getenv func(string) string) (primary, control int32) {
@@ -346,13 +389,14 @@ func parseClampedPoolLimit(raw string, def, minVal, maxVal int32) int32 {
 	return int32(n)
 }
 
-// WithHubPoolLimitsFromEnv sizes the hub's primary pool and control-plane bulkhead from
-// PERSONA_HUB_DB_MAX_CONNS and PERSONA_HUB_DB_CONTROL_CONNS, clamping values to safe bounds.
+// WithHubPoolLimitsFromEnv sizes the hub's primary pool, control-plane bulkhead, and dedicated user-message send pool
+// from PERSONA_HUB_DB_MAX_CONNS, PERSONA_HUB_DB_CONTROL_CONNS, and PERSONA_HUB_DB_SEND_CONNS.
 func WithHubPoolLimitsFromEnv() OpenOption {
 	return func(c *openConfig) {
 		primary, control := HubPoolLimitsFromEnv()
 		WithMaxConns(primary)(c)
 		WithRolePool(PoolControl, control)(c)
+		WithRolePool(PoolSend, HubSendPoolLimitFromEnv())(c)
 	}
 }
 
@@ -1055,6 +1099,8 @@ func (g *guardedPool) txFunc(ctx context.Context, opts pgx.TxOptions, fn func(co
 
 // guardedTx releases its connection when the transaction ends.
 type guardedTx struct {
+	settings    *hubSettingCache
+	settingKeys []string
 	pgx.Tx
 	c    *pgxpool.Conn
 	once sync.Once
@@ -1065,6 +1111,9 @@ func (t *guardedTx) release() { t.once.Do(t.c.Release) }
 // Commit and Rollback end the transaction either way (as pgxpool's Tx does), so both release.
 func (t *guardedTx) Commit(ctx context.Context) error {
 	defer t.release()
+	if t.settings != nil {
+		defer t.settings.invalidate(t.settingKeys...)
+	}
 	return t.Tx.Commit(ctx)
 }
 

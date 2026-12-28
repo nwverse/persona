@@ -45,16 +45,14 @@ data class TimelineAssessment(
  * 3. Target conversation's history manager supports `fold_classes` (`assistant_timeline_v1`);
  * 4. An exact effective timeline bucket exists for the host scope chain (no client-side inheritance merge).
  *
- * When [valid] is false (for example, an unknown future scene leaf), [insideClasses] and [foldClasses] are empty so
- * every entry fails visible without reverting to legacy `fold_background=1`.
+ * When [valid] is false (for example, a blank scope or an unknown future scene value in `initial_disclosure`,
+ * `grouping`, or `style`), [insideClasses] is empty so every entry fails visible without reverting to legacy
+ * `fold_background=1`. Android currently consumes only per-class inside/outside positions and therefore does not
+ * store the unused scene fields after validating them.
  */
 data class TimelineReadPolicy(
     val scope: UIPlacementScope,
     val insideClasses: Set<TimelineEntryClass>,
-    val foldClasses: String,
-    val disclosure: UIPlacementTimelineDisclosure = UIPlacementTimelineDisclosure.Collapsed,
-    val grouping: UIPlacementTimelineGrouping = UIPlacementTimelineGrouping.Single,
-    val style: UIPlacementTimelineStyle = UIPlacementTimelineStyle.Card,
     val valid: Boolean = true,
 ) {
     fun includes(classId: TimelineEntryClass?): Boolean =
@@ -91,54 +89,23 @@ fun resolveTimelineReadPolicy(
 }
 
 internal fun resolveTimelineBucket(bucket: UIPlacementTimelineBucket): TimelineReadPolicy {
-    if (bucket.scope.raw.isBlank()) {
-        return TimelineReadPolicy(bucket.scope, emptySet(), "", valid = false)
-    }
-    var valid = true
-    val disclosure = when (val value = bucket.initialDisclosure) {
-        null -> UIPlacementTimelineDisclosure.Collapsed
-        UIPlacementTimelineDisclosure.Collapsed, UIPlacementTimelineDisclosure.Expanded -> value
-        is UIPlacementTimelineDisclosure.Unknown -> {
-            valid = false
-            UIPlacementTimelineDisclosure.Collapsed
-        }
-    }
-    val grouping = when (val value = bucket.grouping) {
-        null -> UIPlacementTimelineGrouping.Single
-        UIPlacementTimelineGrouping.Adjacent,
-        UIPlacementTimelineGrouping.SameClass,
-        UIPlacementTimelineGrouping.Single,
-        -> value
-        is UIPlacementTimelineGrouping.Unknown -> {
-            valid = false
-            UIPlacementTimelineGrouping.Single
-        }
-    }
-    val style = when (val value = bucket.style) {
-        null -> UIPlacementTimelineStyle.Card
-        UIPlacementTimelineStyle.Compact, UIPlacementTimelineStyle.Card -> value
-        is UIPlacementTimelineStyle.Unknown -> {
-            valid = false
-            UIPlacementTimelineStyle.Card
-        }
+    val hasUnknownScene =
+        bucket.initialDisclosure is UIPlacementTimelineDisclosure.Unknown ||
+            bucket.grouping is UIPlacementTimelineGrouping.Unknown ||
+            bucket.style is UIPlacementTimelineStyle.Unknown
+    if (bucket.scope.raw.isBlank() || hasUnknownScene) {
+        return TimelineReadPolicy(bucket.scope, emptySet(), valid = false)
     }
     val inside = LinkedHashSet<TimelineEntryClass>()
-    if (valid) {
-        for (entry in bucket.entries.orEmpty()) {
-            if (entry.position != UIPlacementTimelinePosition.Inside) continue
-            val classId = TimelineEntryClass.of(entry.classId.raw)
-            if (isMovableTimelineClass(classId)) inside += classId
-        }
+    for (entry in bucket.entries.orEmpty()) {
+        if (entry.position != UIPlacementTimelinePosition.Inside) continue
+        val classId = TimelineEntryClass.of(entry.classId.raw)
+        if (isMovableTimelineClass(classId)) inside += classId
     }
-    val foldClasses = inside.map { it.raw }.sorted().joinToString(",")
     return TimelineReadPolicy(
         scope = bucket.scope,
         insideClasses = inside,
-        foldClasses = foldClasses,
-        disclosure = disclosure,
-        grouping = grouping,
-        style = style,
-        valid = valid,
+        valid = true,
     )
 }
 
@@ -199,16 +166,4 @@ fun assessTimelineEntry(
         return TimelineAssessment(TimelineDisposition.Outside, TimelineSafetyReason.PositionOutside, classId)
     }
     return TimelineAssessment(TimelineDisposition.Inside, TimelineSafetyReason.Movable, classId)
-}
-
-/** Map a client-projected unified background round category to its canonical timeline class, or null if unknown. */
-internal fun timelineClassForUnifiedCategory(category: String?): TimelineEntryClass? = when (category) {
-    BackgroundFoldCategories.SUPERVISION -> TimelineEntryClass.Supervision
-    BackgroundFoldCategories.CONVERSATION -> TimelineEntryClass.ConversationRelay
-    BackgroundFoldCategories.PATROL -> TimelineEntryClass.PatrolFollowup
-    BackgroundFoldCategories.SCHEDULED_TASK -> TimelineEntryClass.ScheduledTask
-    BackgroundFoldCategories.SETTLED_APPROVAL -> TimelineEntryClass.SettledApproval
-    BackgroundFoldCategories.EXTENSION -> TimelineEntryClass.ExtensionInfo
-    BackgroundFoldCategories.NOTICE -> TimelineEntryClass.TaskDoneNotice
-    else -> null
 }

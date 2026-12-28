@@ -22,7 +22,7 @@ type IMAPHost interface {
 	Account(string) (*MailAccount, error)
 	Accounts() []*MailAccount
 	Grant(*MailAccount) (*Grant, error)
-	RecordLogin(*MailAccount, error) bool
+	RecordLogin(*MailAccount, *Grant, error) bool
 	Dial(context.Context, *MailAccount) (*imapclient.Client, error)
 	DialTCP(context.Context, *MailAccount, string) (net.Conn, error)
 	Authorize(context.Context, *MailAccount) (string, error)
@@ -99,9 +99,14 @@ func alive(ctx context.Context, c *imapclient.Client, wait time.Duration) bool {
 
 // GetConn returns a logged-in client while the caller holds the account turn.
 func (s *IMAP) GetConn(ctx context.Context, a *MailAccount) (*imapclient.Client, error) {
+	c, _, err := s.getConnGrant(ctx, a)
+	return c, err
+}
+
+func (s *IMAP) getConnGrant(ctx context.Context, a *MailAccount) (*imapclient.Client, *Grant, error) {
 	g, err := s.host.Grant(a)
 	if err != nil {
-		return nil, err
+		return nil, g, err
 	}
 	id, now := a.ID.String(), s.host.Now()
 	var cached Session
@@ -110,7 +115,7 @@ func (s *IMAP) GetConn(ctx context.Context, a *MailAccount) (*imapclient.Client,
 		cached = *entry
 	})
 	if err != nil {
-		return nil, err
+		return nil, g, err
 	}
 	if c := cached.client; c != nil {
 		idle, age := now.Sub(cached.lastUsed), now.Sub(cached.createdAt)
@@ -127,7 +132,7 @@ func (s *IMAP) GetConn(ctx context.Context, a *MailAccount) (*imapclient.Client,
 					}
 				})
 				if current {
-					return c, nil
+					return c, g, nil
 				}
 			} else {
 				s.host.Logf("mail: %s: the connection idle for %v did not answer a NOOP; reconnecting", id, idle.Round(time.Second))
@@ -138,10 +143,10 @@ func (s *IMAP) GetConn(ctx context.Context, a *MailAccount) (*imapclient.Client,
 			s.host.Logf("mail: %s: the cached connection had ended (%s); reconnecting", id, why)
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, g, err
 		}
 		if err := g.Check(); err != nil {
-			return nil, err
+			return nil, g, err
 		}
 	}
 	type result struct {
@@ -161,10 +166,10 @@ func (s *IMAP) GetConn(ctx context.Context, a *MailAccount) (*imapclient.Client,
 				r.c.Close()
 			}
 		}()
-		return nil, ctx.Err()
+		return nil, g, ctx.Err()
 	case r := <-ch:
 		if r.err != nil {
-			return nil, r.err
+			return nil, g, r.err
 		}
 		c = r.c
 	}
@@ -177,9 +182,9 @@ func (s *IMAP) GetConn(ctx context.Context, a *MailAccount) (*imapclient.Client,
 	})
 	if err != nil {
 		c.Close()
-		return nil, err
+		return nil, g, err
 	}
-	return c, nil
+	return c, g, nil
 }
 
 // ReleaseAccount does not charge active command time against the idle timeout.
@@ -206,8 +211,18 @@ func (s *IMAP) ReleaseAccount(id string, l AccountLock, used bool) {
 // ConnTries is the ordinary connection budget: the first try and one reconnect.
 const ConnTries = 2
 
-// reconnectForFallback lets a read change its request after a decoder failure even if a transport retry was used.
-// It grants at most one extra reconnect within the same operation deadline.
+// maxFallbackReconnects caps how many request-downgrade retries (BODYSTRUCTURE
+// omission, single-UID/batch preview isolation, and page-wide preview omission)
+// a single read operation may add on top of ConnTries within the same deadline.
+const maxFallbackReconnects = 3
+
+// maxFallbackTries caps total tries when a read retries after decoder or
+// bounded-section fallbacks within the same operation deadline.
+const maxFallbackTries = ConnTries + maxFallbackReconnects
+
+// reconnectForFallback lets a read change its request after a decoder failure
+// or preview section overflow even if a transport retry was used. It grants at
+// most maxFallbackReconnects extra reconnects within the same operation deadline.
 type reconnectForFallback struct{ error }
 
 func (e *reconnectForFallback) Unwrap() error { return e.error }
@@ -232,9 +247,19 @@ func (s *IMAP) withConnAt(ctx context.Context, a *MailAccount, op string, fn fun
 	return s.WithConnTimeoutRetry(ctx, a, op, NetworkTimeout, fn, nil)
 }
 
+func (s *IMAP) withConnTryAt(ctx context.Context, a *MailAccount, op string, fn func(c *imapclient.Client, deadline time.Time, try, maxTries int) error) error {
+	return s.withConnTimeoutRetry(ctx, a, op, NetworkTimeout, fn, nil)
+}
+
 // WithConnTimeoutRetry lets writes stop retries as soon as the first command
 // might have reached the server. Broken connections are always discarded.
 func (s *IMAP) WithConnTimeoutRetry(ctx context.Context, a *MailAccount, op string, timeout time.Duration, fn func(c *imapclient.Client, deadline time.Time) error, canRetry func() bool) error {
+	return s.withConnTimeoutRetry(ctx, a, op, timeout, func(c *imapclient.Client, deadline time.Time, _, _ int) error {
+		return fn(c, deadline)
+	}, canRetry)
+}
+
+func (s *IMAP) withConnTimeoutRetry(ctx context.Context, a *MailAccount, op string, timeout time.Duration, fn func(c *imapclient.Client, deadline time.Time, try, maxTries int) error, canRetry func() bool) error {
 	if timeout <= 0 {
 		timeout = NetworkTimeout
 	}
@@ -259,14 +284,15 @@ func (s *IMAP) WithConnTimeoutRetry(ctx context.Context, a *MailAccount, op stri
 		}
 		return ErrTimedOut
 	}
-	run := func(c *imapclient.Client) error {
+	run := func(c *imapclient.Client, try, maxTries int) error {
 		done := make(chan error, 1)
-		go func() { done <- fn(c, deadline) }()
+		go func() { done <- fn(c, deadline, try, maxTries) }()
 		select {
 		case err := <-done:
 			return err
 		case <-opCtx.Done():
 			s.Discard(a.ID.String(), c)
+			<-done
 			return timeoutError()
 		}
 	}
@@ -274,28 +300,36 @@ func (s *IMAP) WithConnTimeoutRetry(ctx context.Context, a *MailAccount, op stri
 	maxTries := ConnTries
 	for try := 1; ; try++ {
 		used = false
-		c, err := s.GetConn(opCtx, a)
+		c, g, err := s.getConnGrant(opCtx, a)
 		if opCtx.Err() != nil {
 			return timeoutError()
 		}
-		changed := s.host.RecordLogin(a, err)
+		changed := s.host.RecordLogin(a, g, err)
 		// lost: the server could not be reached, or the connection ended under fn; retryable: a new login might do
 		// better (as before, any connect failure that is not the server's answer).
 		step, why := "connect", ""
 		var lost, retryable bool
 		if err == nil {
 			used = true
-			err = run(c)
+			err = run(c, try, maxTries)
 			if err == nil {
 				return nil
 			}
 			step = ""
 			// A try past its time or given up on closed the connection itself: that is no news about the server.
-			if !errors.Is(err, ErrTimedOut) && ctx.Err() == nil && ConnEnded(c, err) {
+			// Intentional size-limit aborts (not requesting a fallback reconnect), size-probe protocol anomalies,
+			// and deterministic UIDVALIDITY conflicts also must not retry or mask the error as UnreachableError.
+			var fallback *reconnectForFallback
+			isFallback := errors.As(err, &fallback)
+			if errors.Is(err, ErrUIDValidityChanged) || errors.Is(err, ErrUnexpectedFetchResponse) {
+				if ConnEnded(c, err) {
+					why = s.Discard(a.ID.String(), c)
+				}
+			} else if !errors.Is(err, ErrTimedOut) && (!errors.Is(err, ErrMessageTooLarge) || isFallback) && ctx.Err() == nil && ConnEnded(c, err) {
 				why = s.Discard(a.ID.String(), c)
-				lost, retryable = true, true
-				var fallback *reconnectForFallback
-				if maxTries == ConnTries && errors.As(err, &fallback) {
+				retryable = true
+				lost = !errors.Is(err, ErrMessageTooLarge)
+				if isFallback && maxTries < maxFallbackTries {
 					maxTries++
 				}
 			}

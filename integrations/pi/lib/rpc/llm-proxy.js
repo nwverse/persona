@@ -4,6 +4,29 @@ import { Readable } from 'node:stream'
 
 const ROUTE_RE = /^\/p\/([^/]+)\/v1\/responses$/
 
+const HOP_BY_HOP = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-connection',
+  'transfer-encoding',
+  'te',
+  'trailer',
+  'upgrade',
+])
+
+function connectionTokens(headerValue) {
+  const tokens = new Set()
+  const values = Array.isArray(headerValue) ? headerValue : [headerValue]
+  for (const value of values) {
+    if (typeof value !== 'string') continue
+    for (const token of value.split(',')) {
+      const name = token.trim().toLowerCase()
+      if (name) tokens.add(name)
+    }
+  }
+  return tokens
+}
+
 function jsonError(res, status, message) {
   if (res.headersSent) {
     try { res.destroy() } catch {}
@@ -103,6 +126,10 @@ export function createLlmProxy({
   let server = null
   let port = 0
   let started = false
+  let startPromise = null
+  let closePromise = null
+  let lifecycleGen = 0
+  let cancelPendingStart = null
 
   function issueKey(sessionId, { epoch = null } = {}) {
     const key = randomBytes(32).toString('hex')
@@ -147,13 +174,33 @@ export function createLlmProxy({
   }
 
   function buildUpstreamUrl(baseUrl, search) {
-    const base = String(baseUrl).replace(/\/+$/, '')
-    const path = base.endsWith('/responses') ? base : `${base}/responses`
-    return search ? `${path}${search}` : path
+    let target
+    try {
+      target = new URL(baseUrl)
+    } catch {
+      return null
+    }
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') return null
+    const trimmedPath = target.pathname.replace(/\/+$/, '')
+    target.pathname = trimmedPath.endsWith('/responses') ? trimmedPath : `${trimmedPath}/responses`
+    if (search) {
+      const extra = new URLSearchParams(search)
+      for (const [key, value] of extra) {
+        target.searchParams.append(key, value)
+      }
+    }
+    target.hash = ''
+    return target.toString()
   }
 
   async function handle(req, res) {
-    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    let url
+    try {
+      url = new URL(req.url || '/', 'http://127.0.0.1')
+    } catch {
+      jsonError(res, 400, 'invalid request url')
+      return
+    }
     const route = ROUTE_RE.exec(url.pathname)
     if (!route) {
       jsonError(res, 404, 'not found')
@@ -171,7 +218,13 @@ export function createLlmProxy({
       return
     }
 
-    const providerId = decodeURIComponent(route[1])
+    let providerId
+    try {
+      providerId = decodeURIComponent(route[1])
+    } catch {
+      jsonError(res, 400, 'invalid provider id')
+      return
+    }
     let upstream
     try {
       upstream = typeof resolveUpstream === 'function'
@@ -191,6 +244,11 @@ export function createLlmProxy({
       : {}
     if (typeof baseUrl !== 'string' || !baseUrl) {
       jsonError(res, 502, 'upstream provider has no base url')
+      return
+    }
+    const upstreamUrl = buildUpstreamUrl(baseUrl, url.search)
+    if (!upstreamUrl) {
+      jsonError(res, 502, 'upstream provider has invalid base url')
       return
     }
 
@@ -226,15 +284,7 @@ export function createLlmProxy({
       if (!res.writableFinished) abortUpstream()
     })
 
-    const HOP_BY_HOP = new Set([
-      'connection',
-      'keep-alive',
-      'proxy-connection',
-      'transfer-encoding',
-      'te',
-      'trailer',
-      'upgrade',
-    ])
+    const reqHopByHop = connectionTokens(req.headers.connection)
     // Use a single case-insensitive Headers map so a child header (e.g.
     // "x-auth") and a provider header ("X-Auth") collapse to one value instead
     // of being concatenated by fetch into "child, parent".
@@ -242,7 +292,7 @@ export function createLlmProxy({
     for (const [name, value] of Object.entries(req.headers)) {
       const lower = name.toLowerCase()
       if (lower === 'host' || lower === 'authorization' || lower === 'content-length'
-        || lower === 'accept-encoding' || HOP_BY_HOP.has(lower)) {
+        || lower === 'accept-encoding' || HOP_BY_HOP.has(lower) || reqHopByHop.has(lower)) {
         continue
       }
       if (value === undefined) continue
@@ -272,7 +322,7 @@ export function createLlmProxy({
 
     let upstreamRes
     try {
-      upstreamRes = await fetch(buildUpstreamUrl(baseUrl, url.search), {
+      upstreamRes = await fetch(upstreamUrl, {
         method: 'POST',
         headers: forwardHeaders,
         body: requestBody,
@@ -294,10 +344,11 @@ export function createLlmProxy({
       return
     }
 
+    const resHopByHop = connectionTokens(upstreamRes.headers.get('connection'))
     const responseHeaders = {}
     upstreamRes.headers.forEach((value, name) => {
       const lower = name.toLowerCase()
-      if (lower === 'transfer-encoding' || lower === 'connection'
+      if (HOP_BY_HOP.has(lower) || resHopByHop.has(lower)
         || lower === 'content-encoding' || lower === 'content-length') {
         return
       }
@@ -329,40 +380,104 @@ export function createLlmProxy({
   }
 
   function start() {
-    if (started) return Promise.resolve({ port, address: `127.0.0.1:${port}` })
-    started = true
-    return new Promise((resolveStart, rejectStart) => {
-      server = http.createServer((req, res) => {
-        handle(req, res).catch((err) => {
-          log(`pi-companion proxy: handler error: ${err?.stack || err}`)
-          jsonError(res, 500, 'proxy internal error')
+    if (startPromise) return startPromise
+    if (started && server && !closePromise) return Promise.resolve({ port, address: `127.0.0.1:${port}` })
+    const myGen = ++lifecycleGen
+    const waitClose = closePromise
+    let pending = null
+    pending = (async () => {
+      if (waitClose) await waitClose
+      if (myGen !== lifecycleGen) throw new Error('llm_proxy_closed')
+      return await new Promise((resolveStart, rejectStart) => {
+        const srv = http.createServer((req, res) => {
+          handle(req, res).catch((err) => {
+            log(`pi-companion proxy: handler error: ${err?.stack || err}`)
+            jsonError(res, 500, 'proxy internal error')
+          })
+        })
+        server = srv
+        let settled = false
+        const fail = (err) => {
+          if (settled) return
+          settled = true
+          if (cancelPendingStart === cancel) cancelPendingStart = null
+          if (startPromise === pending) startPromise = null
+          const ownsServer = server === srv
+          if (ownsServer) {
+            server = null
+            started = false
+            port = 0
+            try { srv.close() } catch {}
+            try { srv.closeAllConnections?.() } catch {}
+          }
+          rejectStart(err)
+        }
+        const cancel = (err) => fail(err)
+        cancelPendingStart = cancel
+        srv.on('error', (err) => {
+          log(`pi-companion proxy: server error: ${err?.message || err}`)
+          if (!settled) fail(err)
+        })
+        srv.listen(0, '127.0.0.1', () => {
+          if (settled || myGen !== lifecycleGen) {
+            if (server === srv) {
+              server = null
+              started = false
+              port = 0
+            }
+            try { srv.close() } catch {}
+            try { srv.closeAllConnections?.() } catch {}
+            if (!settled) fail(new Error('llm_proxy_closed'))
+            return
+          }
+          settled = true
+          started = true
+          port = srv.address()?.port || 0
+          if (cancelPendingStart === cancel) cancelPendingStart = null
+          if (startPromise === pending) startPromise = null
+          resolveStart({ port, address: `127.0.0.1:${port}` })
         })
       })
-      server.on('error', (err) => {
-        started = false
-        rejectStart(err)
-      })
-      server.listen(0, '127.0.0.1', () => {
-        port = server.address()?.port || 0
-        resolveStart({ port, address: `127.0.0.1:${port}` })
-      })
+    })().finally(() => {
+      if (startPromise === pending) startPromise = null
     })
+    startPromise = pending
+    return pending
   }
 
-  async function close() {
-    if (!server) return
+  function close() {
+    ++lifecycleGen
+    const abortStart = cancelPendingStart
+    cancelPendingStart = null
+    startPromise = null
     const active = server
     server = null
     started = false
-    await new Promise((resolveClose) => {
-      active.close(() => resolveClose())
+    port = 0
+    keyByValue.clear()
+    sessionKeys.clear()
+    if (abortStart) abortStart(new Error('llm_proxy_closed'))
+    if (closePromise) return closePromise
+    if (!active) return Promise.resolve()
+    const closing = new Promise((resolveClose) => {
+      let finished = false
+      const done = () => {
+        if (finished) return
+        finished = true
+        if (closePromise === closing) closePromise = null
+        resolveClose()
+      }
+      try {
+        active.close(done)
+      } catch {
+        done()
+      }
       // Keep-alive sockets can outlive server.close()'s callback; force them
       // shut so teardown never hangs on an idle connection.
       try { active.closeAllConnections?.() } catch {}
     })
-    for (const key of keyByValue.keys()) keyByValue.delete(key)
-    sessionKeys.clear()
-    port = 0
+    closePromise = closing
+    return closing
   }
 
   function baseUrlFor(providerId) {

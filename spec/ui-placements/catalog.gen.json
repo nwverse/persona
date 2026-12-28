@@ -123,12 +123,12 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/conversation.terminal",
-              "core/conversation.new-chat",
-              "core/conversation.rename",
               "core/conversation.session-overview",
+              "core/conversation.new-chat",
               "core/conversation.share",
               "core/conversation.files",
+              "core/conversation.rename",
+              "core/conversation.terminal",
               "core/conversation.knowledge"
             ]
           },
@@ -150,10 +150,10 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/conversation.rename",
-              "core/conversation.share",
               "core/conversation.session-overview",
+              "core/conversation.share",
               "core/conversation.files",
+              "core/conversation.rename",
               "core/conversation.terminal",
               "core/conversation.knowledge"
             ]
@@ -362,7 +362,7 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "more",
                 "variant": "icon"
               },
               "recommended": {
@@ -549,7 +549,7 @@
             },
             "web:compact": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "more",
                 "variant": "icon"
               },
               "recommended": {
@@ -559,11 +559,11 @@
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "variant": "icon"
               },
               "recommended": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "variant": "icon"
               }
             }
@@ -1167,10 +1167,10 @@
             },
             "web:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "more"
+                "visibility": "hidden"
               }
             }
           }
@@ -1209,10 +1209,10 @@
             },
             "web:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "more"
+                "visibility": "hidden"
               }
             }
           }
@@ -3557,7 +3557,8 @@
               "core/conversation.task-tray-review",
               "core/conversation.task-tray-finished",
               "core/conversation.task-tray-wrapup",
-              "core/conversation.task-tray-summary"
+              "core/conversation.task-tray-summary",
+              "core/conversation.decision-reply-images"
             ]
           },
           "recommended": {
@@ -3571,7 +3572,8 @@
               "core/conversation.task-tray-review",
               "core/conversation.task-tray-finished",
               "core/conversation.task-tray-wrapup",
-              "core/conversation.task-tray-summary"
+              "core/conversation.task-tray-summary",
+              "core/conversation.decision-reply-images"
             ]
           }
         },
@@ -3587,7 +3589,8 @@
               "core/conversation.task-tray-review",
               "core/conversation.task-tray-finished",
               "core/conversation.task-tray-wrapup",
-              "core/conversation.task-tray-summary"
+              "core/conversation.task-tray-summary",
+              "core/conversation.decision-reply-images"
             ]
           },
           "recommended": {
@@ -3601,7 +3604,8 @@
               "core/conversation.task-tray-review",
               "core/conversation.task-tray-finished",
               "core/conversation.task-tray-wrapup",
-              "core/conversation.task-tray-summary"
+              "core/conversation.task-tray-summary",
+              "core/conversation.decision-reply-images"
             ]
           }
         }
@@ -3696,18 +3700,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -3738,18 +3742,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -3759,18 +3763,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -3780,18 +3784,39 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/conversation.decision-reply-images",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
               }
             }
           }
@@ -3901,18 +3926,18 @@
             "order": [
               "core/message.copy",
               "core/message.use-as-context",
+              "core/message.ask-on-side",
+              "core/message.send-to-main",
               "core/message.translate",
-              "core/message.turn-usage",
+              "core/message.select-text",
+              "core/message.quote",
               "core/message.edit",
+              "core/message.forward",
               "core/message.star",
               "core/message.fork",
               "core/message.rewind-conversation",
               "core/message.rewind-code",
-              "core/message.quote",
-              "core/message.forward",
-              "core/message.select-text",
-              "core/message.ask-on-side",
-              "core/message.send-to-main"
+              "core/message.turn-usage"
             ]
           },
           "recommended": {
@@ -3941,18 +3966,18 @@
             "order": [
               "core/message.copy",
               "core/message.use-as-context",
+              "core/message.ask-on-side",
+              "core/message.send-to-main",
               "core/message.translate",
-              "core/message.turn-usage",
+              "core/message.select-text",
+              "core/message.quote",
               "core/message.edit",
+              "core/message.forward",
               "core/message.star",
               "core/message.fork",
               "core/message.rewind-conversation",
               "core/message.rewind-code",
-              "core/message.quote",
-              "core/message.forward",
-              "core/message.select-text",
-              "core/message.ask-on-side",
-              "core/message.send-to-main"
+              "core/message.turn-usage"
             ]
           },
           "recommended": {
@@ -3980,20 +4005,20 @@
             "count_rule": "overflow",
             "order": [
               "core/message.copy",
-              "core/message.fork",
+              "core/message.select-text",
               "core/message.quote",
-              "core/message.translate",
-              "core/message.turn-usage",
               "core/message.forward",
               "core/message.share-image",
-              "core/message.star",
-              "core/message.react",
+              "core/message.translate",
+              "core/message.turn-usage",
               "core/message.edit",
-              "core/message.select-text",
               "core/message.rewind-conversation",
               "core/message.rewind-code",
+              "core/message.fork",
+              "core/message.star",
               "core/message.delete",
-              "core/message.select-messages"
+              "core/message.select-messages",
+              "core/message.react"
             ]
           },
           "recommended": {
@@ -4022,20 +4047,20 @@
             "count_rule": "overflow",
             "order": [
               "core/message.copy",
-              "core/message.fork",
+              "core/message.select-text",
               "core/message.quote",
-              "core/message.translate",
-              "core/message.turn-usage",
               "core/message.forward",
               "core/message.share-image",
-              "core/message.star",
-              "core/message.react",
+              "core/message.translate",
+              "core/message.turn-usage",
               "core/message.edit",
-              "core/message.select-text",
               "core/message.rewind-conversation",
               "core/message.rewind-code",
+              "core/message.fork",
+              "core/message.star",
               "core/message.delete",
-              "core/message.select-messages"
+              "core/message.select-messages",
+              "core/message.react"
             ]
           },
           "recommended": {
@@ -4068,21 +4093,21 @@
               "core/message.quote",
               "core/message.translate",
               "core/message.turn-usage",
+              "core/message.edit",
+              "core/message.scroll-to-top",
+              "core/message.star",
               "core/message.pin",
               "core/message.forward",
               "core/message.share-image",
-              "core/message.star",
-              "core/message.save-as-prompt",
-              "core/message.edit",
-              "core/message.select-text",
-              "core/message.scroll-to-top",
               "core/message.use-as-context",
+              "core/message.save-as-prompt",
+              "core/message.select-text",
               "core/message.rewind-conversation",
               "core/message.rewind-code",
               "core/message.rewind-fork",
+              "core/message.delete",
               "core/message.add-to-outline",
-              "core/message.react",
-              "core/message.delete"
+              "core/message.react"
             ]
           },
           "recommended": {
@@ -4093,21 +4118,21 @@
               "core/message.quote",
               "core/message.translate",
               "core/message.turn-usage",
+              "core/message.edit",
+              "core/message.scroll-to-top",
+              "core/message.star",
               "core/message.pin",
               "core/message.forward",
               "core/message.share-image",
-              "core/message.star",
-              "core/message.save-as-prompt",
-              "core/message.edit",
-              "core/message.select-text",
-              "core/message.scroll-to-top",
               "core/message.use-as-context",
+              "core/message.save-as-prompt",
+              "core/message.select-text",
               "core/message.rewind-conversation",
               "core/message.rewind-code",
               "core/message.rewind-fork",
+              "core/message.delete",
               "core/message.add-to-outline",
-              "core/message.react",
-              "core/message.delete"
+              "core/message.react"
             ]
           }
         },
@@ -4120,21 +4145,21 @@
               "core/message.quote",
               "core/message.translate",
               "core/message.turn-usage",
+              "core/message.edit",
+              "core/message.scroll-to-top",
+              "core/message.star",
               "core/message.pin",
               "core/message.forward",
               "core/message.share-image",
-              "core/message.star",
-              "core/message.save-as-prompt",
-              "core/message.edit",
-              "core/message.select-text",
-              "core/message.scroll-to-top",
               "core/message.use-as-context",
+              "core/message.save-as-prompt",
+              "core/message.select-text",
               "core/message.rewind-conversation",
               "core/message.rewind-code",
               "core/message.rewind-fork",
+              "core/message.delete",
               "core/message.add-to-outline",
-              "core/message.react",
-              "core/message.delete"
+              "core/message.react"
             ]
           },
           "recommended": {
@@ -4145,21 +4170,21 @@
               "core/message.quote",
               "core/message.translate",
               "core/message.turn-usage",
+              "core/message.edit",
+              "core/message.scroll-to-top",
+              "core/message.star",
               "core/message.pin",
               "core/message.forward",
               "core/message.share-image",
-              "core/message.star",
-              "core/message.save-as-prompt",
-              "core/message.edit",
-              "core/message.select-text",
-              "core/message.scroll-to-top",
               "core/message.use-as-context",
+              "core/message.save-as-prompt",
+              "core/message.select-text",
               "core/message.rewind-conversation",
               "core/message.rewind-code",
               "core/message.rewind-fork",
+              "core/message.delete",
               "core/message.add-to-outline",
-              "core/message.react",
-              "core/message.delete"
+              "core/message.react"
             ]
           }
         }
@@ -4495,21 +4520,21 @@
             "web:compact": {
               "released": {
                 "visibility": "pinned",
-                "variant": "summary"
+                "variant": "compact"
               },
               "recommended": {
                 "visibility": "pinned",
-                "variant": "summary"
+                "variant": "compact"
               }
             },
             "web:regular": {
               "released": {
                 "visibility": "pinned",
-                "variant": "summary"
+                "variant": "compact"
               },
               "recommended": {
                 "visibility": "pinned",
-                "variant": "summary"
+                "variant": "compact"
               }
             }
           }
@@ -5771,6 +5796,7 @@
             "count_rule": "none",
             "order": [
               "core/message.background-activity",
+              "core/message.turn-memory",
               "core/message.thinking-block",
               "core/message.work-steps",
               "core/message.answer-body",
@@ -5782,6 +5808,7 @@
             "count_rule": "none",
             "order": [
               "core/message.background-activity",
+              "core/message.turn-memory",
               "core/message.thinking-block",
               "core/message.work-steps",
               "core/message.answer-body",
@@ -5795,6 +5822,7 @@
             "count_rule": "none",
             "order": [
               "core/message.background-activity",
+              "core/message.turn-memory",
               "core/message.thinking-block",
               "core/message.work-steps",
               "core/message.answer-body",
@@ -5806,6 +5834,7 @@
             "count_rule": "none",
             "order": [
               "core/message.background-activity",
+              "core/message.turn-memory",
               "core/message.thinking-block",
               "core/message.work-steps",
               "core/message.answer-body",
@@ -5875,6 +5904,27 @@
                 "visibility": "hidden"
               }
             },
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/message.turn-memory",
+          "scopes": {
             "web:compact": {
               "released": {
                 "visibility": "hidden"
@@ -6213,18 +6263,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -6293,17 +6343,18 @@
             "count_rule": "overflow",
             "order": [
               "core/composer.open-attachments",
-              "core/composer.model",
-              "module/voice/dictation",
-              "core/composer.expand",
               "core/composer.attach-local",
-              "core/composer.reference-file",
-              "core/composer.reference-session",
               "core/composer.reference-knowledge",
               "core/composer.reference-todo",
               "core/composer.reference-inbox",
               "core/composer.ask-on-side",
-              "core/composer.mention"
+              "core/composer.mention",
+              "core/composer.reference-file",
+              "core/composer.reference-session",
+              "core/composer.model",
+              "module/voice/dictation",
+              "core/composer.expand",
+              "core/composer.pin-conversation-model"
             ]
           },
           "recommended": {
@@ -6320,7 +6371,8 @@
               "core/composer.reference-todo",
               "core/composer.reference-inbox",
               "core/composer.ask-on-side",
-              "core/composer.mention"
+              "core/composer.mention",
+              "core/composer.pin-conversation-model"
             ]
           }
         },
@@ -6329,17 +6381,18 @@
             "count_rule": "overflow",
             "order": [
               "core/composer.open-attachments",
-              "core/composer.model",
-              "module/voice/dictation",
-              "core/composer.expand",
               "core/composer.attach-local",
-              "core/composer.reference-file",
-              "core/composer.reference-session",
               "core/composer.reference-knowledge",
               "core/composer.reference-todo",
               "core/composer.reference-inbox",
               "core/composer.ask-on-side",
-              "core/composer.mention"
+              "core/composer.mention",
+              "core/composer.reference-file",
+              "core/composer.reference-session",
+              "core/composer.model",
+              "module/voice/dictation",
+              "core/composer.expand",
+              "core/composer.pin-conversation-model"
             ]
           },
           "recommended": {
@@ -6356,7 +6409,8 @@
               "core/composer.reference-todo",
               "core/composer.reference-inbox",
               "core/composer.ask-on-side",
-              "core/composer.mention"
+              "core/composer.mention",
+              "core/composer.pin-conversation-model"
             ]
           }
         },
@@ -6369,14 +6423,14 @@
               "module/voice/dictation",
               "core/composer.expand",
               "core/composer.attach-local",
+              "core/composer.camera",
+              "core/composer.scan-document",
+              "module/glasses/photo",
               "core/composer.reference-file",
               "core/composer.reference-session",
               "core/composer.reference-knowledge",
               "core/composer.reference-todo",
               "core/composer.reference-inbox",
-              "core/composer.camera",
-              "core/composer.scan-document",
-              "module/glasses/photo",
               "core/composer.extension-prompts",
               "module/voice/call",
               "core/composer.pin-conversation-model"
@@ -6413,14 +6467,14 @@
               "module/voice/dictation",
               "core/composer.expand",
               "core/composer.attach-local",
+              "core/composer.camera",
+              "core/composer.scan-document",
+              "module/glasses/photo",
               "core/composer.reference-file",
               "core/composer.reference-session",
               "core/composer.reference-knowledge",
               "core/composer.reference-todo",
               "core/composer.reference-inbox",
-              "core/composer.camera",
-              "core/composer.scan-document",
-              "module/glasses/photo",
               "core/composer.extension-prompts",
               "module/voice/call",
               "core/composer.pin-conversation-model"
@@ -6453,15 +6507,15 @@
             "count_rule": "overflow",
             "order": [
               "core/composer.open-attachments",
+              "core/composer.permission-mode",
               "core/composer.model",
-              "module/voice/dictation",
               "core/composer.context-meter",
+              "module/voice/dictation",
               "core/composer.attach-local",
               "core/composer.attach-plan",
               "core/composer.reference-file",
               "core/composer.reference-session",
               "core/composer.reference-skill",
-              "core/composer.permission-mode",
               "core/composer.follow-up-mode"
             ]
           },
@@ -6469,15 +6523,15 @@
             "count_rule": "overflow",
             "order": [
               "core/composer.open-attachments",
+              "core/composer.permission-mode",
               "core/composer.model",
-              "module/voice/dictation",
               "core/composer.context-meter",
+              "module/voice/dictation",
               "core/composer.attach-local",
               "core/composer.attach-plan",
               "core/composer.reference-file",
               "core/composer.reference-session",
               "core/composer.reference-skill",
-              "core/composer.permission-mode",
               "core/composer.follow-up-mode"
             ]
           }
@@ -6487,15 +6541,15 @@
             "count_rule": "overflow",
             "order": [
               "core/composer.open-attachments",
+              "core/composer.permission-mode",
               "core/composer.model",
-              "module/voice/dictation",
               "core/composer.context-meter",
+              "module/voice/dictation",
               "core/composer.attach-local",
               "core/composer.attach-plan",
               "core/composer.reference-file",
               "core/composer.reference-session",
               "core/composer.reference-skill",
-              "core/composer.permission-mode",
               "core/composer.follow-up-mode"
             ]
           },
@@ -6503,15 +6557,15 @@
             "count_rule": "overflow",
             "order": [
               "core/composer.open-attachments",
+              "core/composer.permission-mode",
               "core/composer.model",
-              "module/voice/dictation",
               "core/composer.context-meter",
+              "module/voice/dictation",
               "core/composer.attach-local",
               "core/composer.attach-plan",
               "core/composer.reference-file",
               "core/composer.reference-session",
               "core/composer.reference-skill",
-              "core/composer.permission-mode",
               "core/composer.follow-up-mode"
             ]
           }
@@ -6658,24 +6712,24 @@
               "released": {
                 "visibility": "pinned",
                 "slot": "in-composer-right",
-                "variant": "full"
+                "variant": "model"
               },
               "recommended": {
                 "visibility": "pinned",
                 "slot": "in-composer-right",
-                "variant": "full"
+                "variant": "model"
               }
             },
             "web:regular": {
               "released": {
                 "visibility": "pinned",
                 "slot": "in-composer-right",
-                "variant": "full"
+                "variant": "model"
               },
               "recommended": {
                 "visibility": "pinned",
                 "slot": "in-composer-right",
-                "variant": "full"
+                "variant": "model"
               }
             }
           }
@@ -6759,25 +6813,25 @@
             "web:compact": {
               "released": {
                 "visibility": "pinned",
-                "slot": "bottom-bar",
-                "variant": "bar"
+                "slot": "in-composer-right",
+                "variant": "ring"
               },
               "recommended": {
                 "visibility": "pinned",
-                "slot": "bottom-bar",
-                "variant": "bar"
+                "slot": "in-composer-right",
+                "variant": "ring"
               }
             },
             "web:regular": {
               "released": {
                 "visibility": "pinned",
-                "slot": "bottom-bar",
-                "variant": "bar"
+                "slot": "in-composer-right",
+                "variant": "ring"
               },
               "recommended": {
                 "visibility": "pinned",
-                "slot": "bottom-bar",
-                "variant": "bar"
+                "slot": "in-composer-right",
+                "variant": "ring"
               }
             }
           }
@@ -7549,6 +7603,32 @@
         {
           "id": "core/composer.pin-conversation-model",
           "scopes": {
+            "harmony:compact": {
+              "released": {
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "harmony:regular": {
+              "released": {
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
             "ios:compact": {
               "released": {
                 "visibility": "hidden",
@@ -7646,13 +7726,15 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "module/voice/call"
+              "module/voice/call",
+              "core/composer.quota-ring"
             ]
           },
           "recommended": {
             "count_rule": "overflow",
             "order": [
-              "module/voice/call"
+              "module/voice/call",
+              "core/composer.quota-ring"
             ]
           }
         },
@@ -7660,13 +7742,15 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "module/voice/call"
+              "module/voice/call",
+              "core/composer.quota-ring"
             ]
           },
           "recommended": {
             "count_rule": "overflow",
             "order": [
-              "module/voice/call"
+              "module/voice/call",
+              "core/composer.quota-ring"
             ]
           }
         }
@@ -7703,6 +7787,37 @@
               "recommended": {
                 "visibility": "hidden",
                 "slot": "in-composer-right"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/composer.quota-ring",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden",
+                "mounts": {
+                  "fixed": {
+                    "visibility": "pinned"
+                  }
+                }
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden",
+                "mounts": {
+                  "fixed": {
+                    "visibility": "pinned"
+                  }
+                }
+              },
+              "recommended": {
+                "visibility": "hidden"
               }
             }
           }
@@ -7930,24 +8045,24 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "slot": "bottom-bar",
                 "variant": "label"
               },
               "recommended": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "slot": "bottom-bar",
                 "variant": "label"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "slot": "bottom-bar",
                 "variant": "label"
               },
               "recommended": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "slot": "bottom-bar",
                 "variant": "label"
               }
@@ -7960,25 +8075,25 @@
             "web:compact": {
               "released": {
                 "visibility": "pinned",
-                "slot": "bottom-bar",
-                "variant": "workspace-branch"
+                "slot": "in-composer-left",
+                "variant": "branch"
               },
               "recommended": {
                 "visibility": "pinned",
-                "slot": "bottom-bar",
-                "variant": "workspace-branch"
+                "slot": "in-composer-left",
+                "variant": "branch"
               }
             },
             "web:regular": {
               "released": {
                 "visibility": "pinned",
-                "slot": "bottom-bar",
-                "variant": "workspace-branch"
+                "slot": "in-composer-left",
+                "variant": "branch"
               },
               "recommended": {
                 "visibility": "pinned",
-                "slot": "bottom-bar",
-                "variant": "workspace-branch"
+                "slot": "in-composer-left",
+                "variant": "branch"
               }
             }
           }
@@ -7988,24 +8103,24 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "slot": "bottom-bar",
                 "variant": "summary"
               },
               "recommended": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "slot": "bottom-bar",
                 "variant": "summary"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "slot": "bottom-bar",
                 "variant": "summary"
               },
               "recommended": {
-                "visibility": "pinned",
+                "visibility": "hidden",
                 "slot": "bottom-bar",
                 "variant": "summary"
               }
@@ -8024,8 +8139,8 @@
             "count_rule": "overflow",
             "order": [
               "core/files.view-mode",
-              "core/files.preview-reload",
-              "core/files.preview-share"
+              "core/files.preview-share",
+              "core/files.preview-reload"
             ]
           },
           "recommended": {
@@ -8042,8 +8157,8 @@
             "count_rule": "overflow",
             "order": [
               "core/files.view-mode",
-              "core/files.preview-reload",
-              "core/files.preview-share"
+              "core/files.preview-share",
+              "core/files.preview-reload"
             ]
           },
           "recommended": {
@@ -8103,11 +8218,11 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/files.view-mode",
-              "core/files.edit",
               "core/files.preview-reload",
-              "core/files.preview-port",
+              "core/files.edit",
               "core/files.archive-entry-download",
+              "core/files.view-mode",
+              "core/files.preview-port",
               "core/files.archive-filter"
             ]
           },
@@ -8127,11 +8242,11 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/files.view-mode",
-              "core/files.edit",
               "core/files.preview-reload",
-              "core/files.preview-port",
+              "core/files.edit",
               "core/files.archive-entry-download",
+              "core/files.view-mode",
+              "core/files.preview-port",
               "core/files.archive-filter"
             ]
           },
@@ -8357,7 +8472,12 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -8365,7 +8485,12 @@
             },
             "web:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -8410,7 +8535,12 @@
             },
             "web:compact": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "hidden"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -8418,7 +8548,12 @@
             },
             "web:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "hidden"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -8431,7 +8566,12 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "hidden"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -8439,7 +8579,12 @@
             },
             "web:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "hidden"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -8521,7 +8666,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -8529,7 +8679,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -8741,21 +8896,21 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "more",
                 "variant": "icon"
               },
               "recommended": {
-                "visibility": "pinned",
+                "visibility": "more",
                 "variant": "icon"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned",
+                "visibility": "more",
                 "variant": "icon"
               },
               "recommended": {
-                "visibility": "pinned",
+                "visibility": "more",
                 "variant": "icon"
               }
             }
@@ -9051,18 +9206,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -9282,18 +9437,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -9401,18 +9556,18 @@
             },
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -9550,18 +9705,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -9682,30 +9837,30 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/navigation.conversation-group",
               "core/navigation.conversation-mark-read",
+              "core/navigation.conversation-rename",
+              "core/navigation.conversation-group",
+              "core/navigation.conversation-move-direction",
               "core/navigation.conversation-compact",
               "core/navigation.conversation-clear",
               "core/navigation.conversation-new-main",
-              "core/navigation.conversation-move-direction",
-              "core/navigation.conversation-rename",
-              "core/navigation.conversation-archive",
               "core/navigation.conversation-copy-id",
+              "core/navigation.conversation-archive",
               "core/navigation.conversation-delete"
             ]
           },
           "recommended": {
             "count_rule": "overflow",
             "order": [
-              "core/navigation.conversation-group",
               "core/navigation.conversation-mark-read",
+              "core/navigation.conversation-rename",
+              "core/navigation.conversation-group",
+              "core/navigation.conversation-move-direction",
               "core/navigation.conversation-compact",
               "core/navigation.conversation-clear",
               "core/navigation.conversation-new-main",
-              "core/navigation.conversation-move-direction",
-              "core/navigation.conversation-rename",
-              "core/navigation.conversation-archive",
               "core/navigation.conversation-copy-id",
+              "core/navigation.conversation-archive",
               "core/navigation.conversation-delete"
             ]
           }
@@ -9714,30 +9869,30 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/navigation.conversation-group",
               "core/navigation.conversation-mark-read",
+              "core/navigation.conversation-rename",
+              "core/navigation.conversation-group",
+              "core/navigation.conversation-move-direction",
               "core/navigation.conversation-compact",
               "core/navigation.conversation-clear",
               "core/navigation.conversation-new-main",
-              "core/navigation.conversation-move-direction",
-              "core/navigation.conversation-rename",
-              "core/navigation.conversation-archive",
               "core/navigation.conversation-copy-id",
+              "core/navigation.conversation-archive",
               "core/navigation.conversation-delete"
             ]
           },
           "recommended": {
             "count_rule": "overflow",
             "order": [
-              "core/navigation.conversation-group",
               "core/navigation.conversation-mark-read",
+              "core/navigation.conversation-rename",
+              "core/navigation.conversation-group",
+              "core/navigation.conversation-move-direction",
               "core/navigation.conversation-compact",
               "core/navigation.conversation-clear",
               "core/navigation.conversation-new-main",
-              "core/navigation.conversation-move-direction",
-              "core/navigation.conversation-rename",
-              "core/navigation.conversation-archive",
               "core/navigation.conversation-copy-id",
+              "core/navigation.conversation-archive",
               "core/navigation.conversation-delete"
             ]
           }
@@ -9973,7 +10128,8 @@
               "core/navigation.sidebar-history",
               "core/navigation.sidebar-terminal",
               "core/navigation.sidebar-agents-mark-all-seen",
-              "core/navigation.sidebar-agents-archives"
+              "core/navigation.sidebar-agents-archives",
+              "core/navigation.sidebar-agents-snoozed"
             ]
           },
           "recommended": {
@@ -9987,7 +10143,8 @@
               "core/navigation.sidebar-history",
               "core/navigation.sidebar-terminal",
               "core/navigation.sidebar-agents-archives",
-              "core/navigation.sidebar-agents-mark-all-seen"
+              "core/navigation.sidebar-agents-mark-all-seen",
+              "core/navigation.sidebar-agents-snoozed"
             ]
           }
         },
@@ -10003,7 +10160,8 @@
               "core/navigation.sidebar-history",
               "core/navigation.sidebar-terminal",
               "core/navigation.sidebar-agents-mark-all-seen",
-              "core/navigation.sidebar-agents-archives"
+              "core/navigation.sidebar-agents-archives",
+              "core/navigation.sidebar-agents-snoozed"
             ]
           },
           "recommended": {
@@ -10017,7 +10175,8 @@
               "core/navigation.sidebar-history",
               "core/navigation.sidebar-terminal",
               "core/navigation.sidebar-agents-archives",
-              "core/navigation.sidebar-agents-mark-all-seen"
+              "core/navigation.sidebar-agents-mark-all-seen",
+              "core/navigation.sidebar-agents-snoozed"
             ]
           }
         }
@@ -10070,18 +10229,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -10133,18 +10292,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -10225,6 +10384,27 @@
                     "visibility": "pinned"
                   }
                 }
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/navigation.sidebar-agents-snoozed",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
               },
               "recommended": {
                 "visibility": "hidden"
@@ -10335,8 +10515,8 @@
             "count_rule": "none",
             "order": [
               "core/usage.refresh",
-              "core/usage.view-toggle",
               "core/usage.scale-toggle",
+              "core/usage.view-toggle",
               "core/usage.pinned-bar",
               "core/usage.reset-timeline",
               "core/usage.unconnected"
@@ -10359,8 +10539,8 @@
             "count_rule": "none",
             "order": [
               "core/usage.refresh",
-              "core/usage.view-toggle",
               "core/usage.scale-toggle",
+              "core/usage.view-toggle",
               "core/usage.pinned-bar",
               "core/usage.reset-timeline",
               "core/usage.unconnected"
@@ -10523,7 +10703,16 @@
               "core/usage.task-outcomes.filter-open",
               "core/usage.task-outcomes.nature-filter",
               "core/usage.task-outcomes.type-filter",
-              "core/usage.task-outcomes.open-detail"
+              "core/usage.task-outcomes.open-detail",
+              "core/usage.task-outcomes.project",
+              "core/usage.task-outcomes.model",
+              "core/usage.task-outcomes.sort",
+              "core/usage.task-outcomes.focus",
+              "core/usage.task-outcomes.search",
+              "core/usage.task-outcomes.rework",
+              "core/usage.task-outcomes.order",
+              "core/usage.task-outcomes.reset",
+              "core/usage.task-outcomes.original"
             ]
           },
           "recommended": {
@@ -10535,7 +10724,16 @@
               "core/usage.task-outcomes.filter-open",
               "core/usage.task-outcomes.nature-filter",
               "core/usage.task-outcomes.type-filter",
-              "core/usage.task-outcomes.open-detail"
+              "core/usage.task-outcomes.open-detail",
+              "core/usage.task-outcomes.project",
+              "core/usage.task-outcomes.model",
+              "core/usage.task-outcomes.sort",
+              "core/usage.task-outcomes.focus",
+              "core/usage.task-outcomes.search",
+              "core/usage.task-outcomes.rework",
+              "core/usage.task-outcomes.order",
+              "core/usage.task-outcomes.reset",
+              "core/usage.task-outcomes.original"
             ]
           }
         },
@@ -10549,7 +10747,16 @@
               "core/usage.task-outcomes.filter-open",
               "core/usage.task-outcomes.nature-filter",
               "core/usage.task-outcomes.type-filter",
-              "core/usage.task-outcomes.open-detail"
+              "core/usage.task-outcomes.open-detail",
+              "core/usage.task-outcomes.project",
+              "core/usage.task-outcomes.model",
+              "core/usage.task-outcomes.sort",
+              "core/usage.task-outcomes.focus",
+              "core/usage.task-outcomes.search",
+              "core/usage.task-outcomes.rework",
+              "core/usage.task-outcomes.order",
+              "core/usage.task-outcomes.reset",
+              "core/usage.task-outcomes.original"
             ]
           },
           "recommended": {
@@ -10561,7 +10768,16 @@
               "core/usage.task-outcomes.filter-open",
               "core/usage.task-outcomes.nature-filter",
               "core/usage.task-outcomes.type-filter",
-              "core/usage.task-outcomes.open-detail"
+              "core/usage.task-outcomes.open-detail",
+              "core/usage.task-outcomes.project",
+              "core/usage.task-outcomes.model",
+              "core/usage.task-outcomes.sort",
+              "core/usage.task-outcomes.focus",
+              "core/usage.task-outcomes.search",
+              "core/usage.task-outcomes.rework",
+              "core/usage.task-outcomes.order",
+              "core/usage.task-outcomes.reset",
+              "core/usage.task-outcomes.original"
             ]
           }
         }
@@ -10695,6 +10911,195 @@
         },
         {
           "id": "core/usage.task-outcomes.open-detail",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.project",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.model",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.sort",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.focus",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.search",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.rework",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.order",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.reset",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/usage.task-outcomes.original",
           "scopes": {
             "web:compact": {
               "released": {
@@ -10891,9 +11296,9 @@
           "released": {
             "count_rule": "truncate",
             "order": [
+              "core/inbox.source-scopes",
               "core/inbox.filters",
               "core/inbox.search",
-              "core/inbox.source-scopes",
               "core/inbox.selection-actions",
               "core/inbox.collaboration-groups"
             ]
@@ -10913,9 +11318,9 @@
           "released": {
             "count_rule": "truncate",
             "order": [
+              "core/inbox.source-scopes",
               "core/inbox.filters",
               "core/inbox.search",
-              "core/inbox.source-scopes",
               "core/inbox.selection-actions",
               "core/inbox.collaboration-groups"
             ]
@@ -10935,11 +11340,11 @@
           "released": {
             "count_rule": "truncate",
             "order": [
+              "core/inbox.history",
               "core/inbox.filters",
               "core/inbox.search",
-              "core/inbox.folders",
               "core/inbox.source-scopes",
-              "core/inbox.history",
+              "core/inbox.folders",
               "core/inbox.history-refresh",
               "core/inbox.selection-actions"
             ]
@@ -10961,11 +11366,11 @@
           "released": {
             "count_rule": "truncate",
             "order": [
+              "core/inbox.history",
               "core/inbox.filters",
               "core/inbox.search",
-              "core/inbox.folders",
               "core/inbox.source-scopes",
-              "core/inbox.history",
+              "core/inbox.folders",
               "core/inbox.history-refresh",
               "core/inbox.selection-actions"
             ]
@@ -10987,10 +11392,10 @@
           "released": {
             "count_rule": "truncate",
             "order": [
-              "core/inbox.filters",
-              "core/inbox.search",
-              "core/inbox.folders",
               "core/inbox.source-scopes",
+              "core/inbox.filters",
+              "core/inbox.folders",
+              "core/inbox.search",
               "core/inbox.history",
               "core/inbox.selection-actions"
             ]
@@ -11011,10 +11416,10 @@
           "released": {
             "count_rule": "truncate",
             "order": [
-              "core/inbox.filters",
-              "core/inbox.search",
-              "core/inbox.folders",
               "core/inbox.source-scopes",
+              "core/inbox.filters",
+              "core/inbox.folders",
+              "core/inbox.search",
               "core/inbox.history",
               "core/inbox.selection-actions"
             ]
@@ -11049,8 +11454,8 @@
           "released": {
             "count_rule": "truncate",
             "order": [
-              "core/inbox.filters",
               "core/inbox.search",
+              "core/inbox.filters",
               "core/inbox.folders",
               "core/inbox.source-scopes",
               "core/inbox.history",
@@ -11075,8 +11480,8 @@
           "released": {
             "count_rule": "truncate",
             "order": [
-              "core/inbox.filters",
               "core/inbox.search",
+              "core/inbox.filters",
               "core/inbox.folders",
               "core/inbox.source-scopes",
               "core/inbox.history",
@@ -11494,7 +11899,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "pinned",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "more"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "pinned"
@@ -11558,12 +11968,12 @@
           "released": {
             "count_rule": "overflow",
             "order": [
+              "core/agents.directory-new-agent",
               "core/agents.directory-search",
               "core/agents.directory-filters",
               "core/agents.directory-grouping",
               "core/agents.directory-sort",
               "core/agents.directory-style",
-              "core/agents.directory-new-agent",
               "core/agents.directory-terminal-history",
               "core/agents.directory-new-in-group",
               "core/agents.directory-group-actions",
@@ -11592,12 +12002,12 @@
           "released": {
             "count_rule": "overflow",
             "order": [
+              "core/agents.directory-new-agent",
               "core/agents.directory-search",
               "core/agents.directory-filters",
               "core/agents.directory-grouping",
               "core/agents.directory-sort",
               "core/agents.directory-style",
-              "core/agents.directory-new-agent",
               "core/agents.directory-terminal-history",
               "core/agents.directory-new-in-group",
               "core/agents.directory-group-actions",
@@ -11628,8 +12038,8 @@
             "order": [
               "core/agents.directory-search",
               "core/agents.directory-filters",
-              "core/agents.directory-grouping",
               "core/agents.directory-style",
+              "core/agents.directory-grouping",
               "core/agents.directory-new-agent",
               "core/agents.directory-new-in-group",
               "core/agents.directory-group-actions"
@@ -11676,12 +12086,12 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/agents.directory-search",
-              "core/agents.directory-filters",
               "core/agents.directory-grouping",
               "core/agents.directory-sort",
               "core/agents.directory-style",
               "core/agents.directory-new-agent",
+              "core/agents.directory-search",
+              "core/agents.directory-filters",
               "core/agents.directory-shell",
               "core/agents.directory-new-in-group",
               "core/agents.directory-group-actions"
@@ -11706,12 +12116,12 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/agents.directory-search",
-              "core/agents.directory-filters",
               "core/agents.directory-grouping",
               "core/agents.directory-sort",
               "core/agents.directory-style",
               "core/agents.directory-new-agent",
+              "core/agents.directory-search",
+              "core/agents.directory-filters",
               "core/agents.directory-shell",
               "core/agents.directory-new-in-group",
               "core/agents.directory-group-actions"
@@ -11736,8 +12146,8 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/agents.directory-search",
-              "core/agents.directory-filters"
+              "core/agents.directory-filters",
+              "core/agents.directory-search"
             ]
           },
           "recommended": {
@@ -11757,10 +12167,10 @@
               "core/agents.directory-grouping",
               "core/agents.directory-sort",
               "core/agents.directory-style",
+              "core/agents.directory-terminal-history",
               "core/agents.directory-new-agent",
               "core/agents.directory-new-terminal",
               "core/agents.directory-shell",
-              "core/agents.directory-terminal-history",
               "core/agents.directory-new-in-group",
               "core/agents.directory-group-actions"
             ]
@@ -11791,10 +12201,10 @@
               "core/agents.directory-grouping",
               "core/agents.directory-sort",
               "core/agents.directory-style",
+              "core/agents.directory-terminal-history",
               "core/agents.directory-new-agent",
               "core/agents.directory-new-terminal",
               "core/agents.directory-shell",
-              "core/agents.directory-terminal-history",
               "core/agents.directory-new-in-group",
               "core/agents.directory-group-actions"
             ]
@@ -11855,7 +12265,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -11863,7 +12278,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "hidden"
+                "visibility": "hidden",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "hidden"
@@ -12078,18 +12498,18 @@
             },
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "more"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "more"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "more"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "more"
               }
             }
           }
@@ -12510,11 +12930,13 @@
           "released": {
             "count_rule": "overflow",
             "order": [
+              "core/agents.row-share",
               "core/agents.row-pin",
               "core/agents.row-mute",
               "core/agents.row-link-todo",
               "core/agents.row-unlink-todo",
               "core/agents.row-attach",
+              "core/agents.row-fork",
               "core/agents.row-rename",
               "core/agents.row-hand-off",
               "core/agents.row-seen",
@@ -12522,9 +12944,7 @@
               "core/agents.row-copy-folder",
               "core/agents.row-close",
               "core/agents.row-delete",
-              "core/agents.row-archive",
-              "core/agents.row-share",
-              "core/agents.row-fork"
+              "core/agents.row-archive"
             ]
           },
           "recommended": {
@@ -12552,11 +12972,13 @@
           "released": {
             "count_rule": "overflow",
             "order": [
+              "core/agents.row-share",
               "core/agents.row-pin",
               "core/agents.row-mute",
               "core/agents.row-link-todo",
               "core/agents.row-unlink-todo",
               "core/agents.row-attach",
+              "core/agents.row-fork",
               "core/agents.row-rename",
               "core/agents.row-hand-off",
               "core/agents.row-seen",
@@ -12564,9 +12986,7 @@
               "core/agents.row-copy-folder",
               "core/agents.row-close",
               "core/agents.row-delete",
-              "core/agents.row-archive",
-              "core/agents.row-share",
-              "core/agents.row-fork"
+              "core/agents.row-archive"
             ]
           },
           "recommended": {
@@ -12594,10 +13014,10 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/agents.row-seen",
               "core/agents.row-pin",
-              "core/agents.row-rename",
               "core/agents.row-mute",
+              "core/agents.row-seen",
+              "core/agents.row-rename",
               "core/agents.row-close",
               "core/agents.row-delete"
             ]
@@ -12618,10 +13038,10 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/agents.row-seen",
               "core/agents.row-pin",
-              "core/agents.row-rename",
               "core/agents.row-mute",
+              "core/agents.row-seen",
+              "core/agents.row-rename",
               "core/agents.row-close",
               "core/agents.row-delete"
             ]
@@ -12642,15 +13062,15 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/agents.row-seen",
               "core/agents.row-attach",
-              "core/agents.row-pin",
+              "core/agents.row-seen",
               "core/agents.row-rename",
+              "core/agents.row-pin",
               "core/agents.row-mute",
-              "core/agents.row-hand-off",
               "core/agents.row-link-todo",
               "core/agents.row-unlink-todo",
               "core/agents.row-move-direction",
+              "core/agents.row-hand-off",
               "core/agents.row-copy-folder",
               "core/agents.row-copy-resume",
               "core/agents.row-close",
@@ -12680,15 +13100,15 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/agents.row-seen",
               "core/agents.row-attach",
-              "core/agents.row-pin",
+              "core/agents.row-seen",
               "core/agents.row-rename",
+              "core/agents.row-pin",
               "core/agents.row-mute",
-              "core/agents.row-hand-off",
               "core/agents.row-link-todo",
               "core/agents.row-unlink-todo",
               "core/agents.row-move-direction",
+              "core/agents.row-hand-off",
               "core/agents.row-copy-folder",
               "core/agents.row-copy-resume",
               "core/agents.row-close",
@@ -12727,6 +13147,7 @@
               "core/agents.row-select",
               "core/agents.row-rename",
               "core/agents.row-mute",
+              "core/agents.row-snooze",
               "core/agents.row-hand-off",
               "core/agents.row-link-todo",
               "core/agents.row-unlink-todo",
@@ -12750,6 +13171,7 @@
               "core/agents.row-select",
               "core/agents.row-rename",
               "core/agents.row-mute",
+              "core/agents.row-snooze",
               "core/agents.row-hand-off",
               "core/agents.row-link-todo",
               "core/agents.row-unlink-todo",
@@ -12775,6 +13197,7 @@
               "core/agents.row-select",
               "core/agents.row-rename",
               "core/agents.row-mute",
+              "core/agents.row-snooze",
               "core/agents.row-hand-off",
               "core/agents.row-link-todo",
               "core/agents.row-unlink-todo",
@@ -12798,6 +13221,7 @@
               "core/agents.row-select",
               "core/agents.row-rename",
               "core/agents.row-mute",
+              "core/agents.row-snooze",
               "core/agents.row-hand-off",
               "core/agents.row-link-todo",
               "core/agents.row-unlink-todo",
@@ -12849,7 +13273,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -12857,7 +13286,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -13034,7 +13468,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -13042,7 +13481,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -13124,7 +13568,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -13132,7 +13581,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -13221,6 +13675,27 @@
               },
               "recommended": {
                 "visibility": "more"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/agents.row-snooze",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
               }
             }
           }
@@ -13601,7 +14076,12 @@
             },
             "ios:compact": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -13609,7 +14089,12 @@
             },
             "ios:regular": {
               "released": {
-                "visibility": "more"
+                "visibility": "more",
+                "mounts": {
+                  "pre_adoption": {
+                    "visibility": "pinned"
+                  }
+                }
               },
               "recommended": {
                 "visibility": "more"
@@ -13776,6 +14261,7 @@
             "count_rule": "overflow",
             "order": [
               "core/agents.worktree-new-child",
+              "core/agents.worktree-project-groups",
               "core/agents.worktree-rename",
               "core/agents.worktree-copy-name",
               "core/agents.worktree-copy-path",
@@ -13786,6 +14272,7 @@
             "count_rule": "overflow",
             "order": [
               "core/agents.worktree-new-child",
+              "core/agents.worktree-project-groups",
               "core/agents.worktree-rename",
               "core/agents.worktree-copy-name",
               "core/agents.worktree-copy-path",
@@ -13798,6 +14285,7 @@
             "count_rule": "overflow",
             "order": [
               "core/agents.worktree-new-child",
+              "core/agents.worktree-project-groups",
               "core/agents.worktree-rename",
               "core/agents.worktree-copy-name",
               "core/agents.worktree-copy-path",
@@ -13808,6 +14296,7 @@
             "count_rule": "overflow",
             "order": [
               "core/agents.worktree-new-child",
+              "core/agents.worktree-project-groups",
               "core/agents.worktree-rename",
               "core/agents.worktree-copy-name",
               "core/agents.worktree-copy-path",
@@ -13821,11 +14310,11 @@
             "order": [
               "core/agents.worktree-open",
               "core/agents.worktree-new-agent",
+              "core/agents.worktree-copy-path",
+              "core/agents.worktree-copy-name",
+              "core/agents.worktree-parent",
               "core/agents.worktree-new-child",
               "core/agents.worktree-rename",
-              "core/agents.worktree-copy-name",
-              "core/agents.worktree-copy-path",
-              "core/agents.worktree-parent",
               "core/agents.worktree-delete",
               "core/agents.worktree-close-space"
             ]
@@ -13851,11 +14340,11 @@
             "order": [
               "core/agents.worktree-open",
               "core/agents.worktree-new-agent",
+              "core/agents.worktree-copy-path",
+              "core/agents.worktree-copy-name",
+              "core/agents.worktree-parent",
               "core/agents.worktree-new-child",
               "core/agents.worktree-rename",
-              "core/agents.worktree-copy-name",
-              "core/agents.worktree-copy-path",
-              "core/agents.worktree-parent",
               "core/agents.worktree-delete",
               "core/agents.worktree-close-space"
             ]
@@ -13883,8 +14372,8 @@
               "core/agents.worktree-new-agent",
               "core/agents.worktree-new-child",
               "core/agents.worktree-rename",
-              "core/agents.worktree-copy-name",
               "core/agents.worktree-copy-path",
+              "core/agents.worktree-copy-name",
               "core/agents.worktree-parent",
               "core/agents.worktree-delete"
             ]
@@ -13911,8 +14400,8 @@
               "core/agents.worktree-new-agent",
               "core/agents.worktree-new-child",
               "core/agents.worktree-rename",
-              "core/agents.worktree-copy-name",
               "core/agents.worktree-copy-path",
+              "core/agents.worktree-copy-name",
               "core/agents.worktree-parent",
               "core/agents.worktree-delete"
             ]
@@ -13938,6 +14427,7 @@
               "core/agents.worktree-open",
               "core/agents.worktree-new-agent",
               "core/agents.worktree-new-child",
+              "core/agents.worktree-project-groups",
               "core/agents.worktree-rename",
               "core/agents.worktree-copy-name",
               "core/agents.worktree-copy-path",
@@ -13953,6 +14443,7 @@
               "core/agents.worktree-open",
               "core/agents.worktree-new-agent",
               "core/agents.worktree-new-child",
+              "core/agents.worktree-project-groups",
               "core/agents.worktree-rename",
               "core/agents.worktree-copy-name",
               "core/agents.worktree-copy-path",
@@ -13970,6 +14461,7 @@
               "core/agents.worktree-open",
               "core/agents.worktree-new-agent",
               "core/agents.worktree-new-child",
+              "core/agents.worktree-project-groups",
               "core/agents.worktree-rename",
               "core/agents.worktree-copy-name",
               "core/agents.worktree-copy-path",
@@ -13985,6 +14477,7 @@
               "core/agents.worktree-open",
               "core/agents.worktree-new-agent",
               "core/agents.worktree-new-child",
+              "core/agents.worktree-project-groups",
               "core/agents.worktree-rename",
               "core/agents.worktree-copy-name",
               "core/agents.worktree-copy-path",
@@ -14168,6 +14661,43 @@
               },
               "recommended": {
                 "visibility": "more"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/agents.worktree-project-groups",
+          "scopes": {
+            "android:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "android:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
               }
             }
           }
@@ -15005,10 +15535,10 @@
             "count_rule": "overflow",
             "order": [
               "core/agents.board-select",
-              "core/agents.board-move",
-              "core/agents.board-pin",
               "core/agents.board-rename",
-              "core/agents.board-reorder"
+              "core/agents.board-pin",
+              "core/agents.board-reorder",
+              "core/agents.board-move"
             ]
           },
           "recommended": {
@@ -15027,10 +15557,10 @@
             "count_rule": "overflow",
             "order": [
               "core/agents.board-select",
-              "core/agents.board-move",
-              "core/agents.board-pin",
               "core/agents.board-rename",
-              "core/agents.board-reorder"
+              "core/agents.board-pin",
+              "core/agents.board-reorder",
+              "core/agents.board-move"
             ]
           },
           "recommended": {
@@ -15236,11 +15766,11 @@
     {
       "region_id": "core/agents.launch-bar",
       "domain": "agents",
-      "count_rule": "none",
+      "count_rule": "overflow",
       "scopes": {
         "web:compact": {
           "released": {
-            "count_rule": "none",
+            "count_rule": "overflow",
             "order": [
               "core/agents.launch-machine",
               "core/agents.launch-workspace",
@@ -15252,7 +15782,7 @@
             ]
           },
           "recommended": {
-            "count_rule": "none",
+            "count_rule": "overflow",
             "order": [
               "core/agents.launch-machine",
               "core/agents.launch-workspace",
@@ -15266,7 +15796,7 @@
         },
         "web:regular": {
           "released": {
-            "count_rule": "none",
+            "count_rule": "overflow",
             "order": [
               "core/agents.launch-machine",
               "core/agents.launch-workspace",
@@ -15278,7 +15808,7 @@
             ]
           },
           "recommended": {
-            "count_rule": "none",
+            "count_rule": "overflow",
             "order": [
               "core/agents.launch-machine",
               "core/agents.launch-workspace",
@@ -15450,16 +15980,16 @@
           "released": {
             "count_rule": "overflow",
             "order": [
+              "core/files.open-terminal-here",
+              "core/files.download-folder-zip",
               "core/files.hidden-files",
               "core/files.copy-path",
               "core/files.download",
+              "core/files.browser-share",
               "core/files.rename",
               "core/files.move",
-              "core/files.delete",
-              "core/files.open-terminal-here",
-              "core/files.download-folder-zip",
               "core/files.compress",
-              "core/files.browser-share"
+              "core/files.delete"
             ]
           },
           "recommended": {
@@ -15482,16 +16012,16 @@
           "released": {
             "count_rule": "overflow",
             "order": [
+              "core/files.open-terminal-here",
+              "core/files.download-folder-zip",
               "core/files.hidden-files",
               "core/files.copy-path",
               "core/files.download",
+              "core/files.browser-share",
               "core/files.rename",
               "core/files.move",
-              "core/files.delete",
-              "core/files.open-terminal-here",
-              "core/files.download-folder-zip",
               "core/files.compress",
-              "core/files.browser-share"
+              "core/files.delete"
             ]
           },
           "recommended": {
@@ -15514,16 +16044,16 @@
           "released": {
             "count_rule": "overflow",
             "order": [
+              "core/files.copy-path",
               "core/files.hidden-files",
-              "core/files.new-folder",
               "core/files.new-text",
+              "core/files.new-folder",
               "core/files.upload",
               "core/files.open",
+              "core/files.copy-to",
               "core/files.download",
               "core/files.rename",
               "core/files.move",
-              "core/files.copy-to",
-              "core/files.copy-path",
               "core/files.delete"
             ]
           },
@@ -15548,16 +16078,16 @@
           "released": {
             "count_rule": "overflow",
             "order": [
+              "core/files.copy-path",
               "core/files.hidden-files",
-              "core/files.new-folder",
               "core/files.new-text",
+              "core/files.new-folder",
               "core/files.upload",
               "core/files.open",
+              "core/files.copy-to",
               "core/files.download",
               "core/files.rename",
               "core/files.move",
-              "core/files.copy-to",
-              "core/files.copy-path",
               "core/files.delete"
             ]
           },
@@ -15582,15 +16112,15 @@
           "released": {
             "count_rule": "overflow",
             "order": [
+              "core/files.download",
+              "core/files.copy-path",
               "core/files.hidden-files",
               "core/files.new-folder",
               "core/files.new-text",
               "core/files.upload",
-              "core/files.download",
               "core/files.rename",
-              "core/files.move",
               "core/files.copy-to",
-              "core/files.copy-path",
+              "core/files.move",
               "core/files.delete"
             ]
           },
@@ -15614,15 +16144,15 @@
           "released": {
             "count_rule": "overflow",
             "order": [
+              "core/files.download",
+              "core/files.copy-path",
               "core/files.hidden-files",
               "core/files.new-folder",
               "core/files.new-text",
               "core/files.upload",
-              "core/files.download",
               "core/files.rename",
-              "core/files.move",
               "core/files.copy-to",
-              "core/files.copy-path",
+              "core/files.move",
               "core/files.delete"
             ]
           },
@@ -17408,13 +17938,13 @@
             "count_rule": "overflow",
             "order": [
               "core/terminal.new",
-              "core/terminal.history",
               "core/terminal.rename-tab",
               "core/terminal.close-tab",
-              "core/terminal.shortcuts",
-              "core/terminal.wrap",
               "core/terminal.settings",
-              "core/terminal.reconnect"
+              "core/terminal.wrap",
+              "core/terminal.history",
+              "core/terminal.reconnect",
+              "core/terminal.shortcuts"
             ]
           },
           "recommended": {
@@ -17436,13 +17966,13 @@
             "count_rule": "overflow",
             "order": [
               "core/terminal.new",
-              "core/terminal.history",
               "core/terminal.rename-tab",
               "core/terminal.close-tab",
-              "core/terminal.shortcuts",
-              "core/terminal.wrap",
               "core/terminal.settings",
-              "core/terminal.reconnect"
+              "core/terminal.wrap",
+              "core/terminal.history",
+              "core/terminal.reconnect",
+              "core/terminal.shortcuts"
             ]
           },
           "recommended": {
@@ -18060,8 +18590,8 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/inbox.hand-off",
               "core/inbox.detail-status",
+              "core/inbox.hand-off",
               "core/inbox.reply-quote"
             ]
           },
@@ -18078,8 +18608,8 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/inbox.hand-off",
               "core/inbox.detail-status",
+              "core/inbox.hand-off",
               "core/inbox.reply-quote"
             ]
           },
@@ -18096,9 +18626,9 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/inbox.create-todo",
-              "core/inbox.hand-off",
               "core/inbox.detail-status",
+              "core/inbox.hand-off",
+              "core/inbox.create-todo",
               "core/inbox.reply-quote"
             ]
           },
@@ -18116,9 +18646,9 @@
           "released": {
             "count_rule": "overflow",
             "order": [
-              "core/inbox.create-todo",
-              "core/inbox.hand-off",
               "core/inbox.detail-status",
+              "core/inbox.hand-off",
+              "core/inbox.create-todo",
               "core/inbox.reply-quote"
             ]
           },
@@ -18136,10 +18666,10 @@
           "released": {
             "count_rule": "overflow",
             "order": [
+              "core/inbox.detail-status",
               "core/inbox.create-todo",
               "core/inbox.open-source",
               "core/inbox.hand-off",
-              "core/inbox.detail-status",
               "core/inbox.reply-quote"
             ]
           },
@@ -18158,10 +18688,10 @@
           "released": {
             "count_rule": "overflow",
             "order": [
+              "core/inbox.detail-status",
               "core/inbox.create-todo",
               "core/inbox.open-source",
               "core/inbox.hand-off",
-              "core/inbox.detail-status",
               "core/inbox.reply-quote"
             ]
           },
@@ -18243,10 +18773,10 @@
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "more"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "more"
               }
             }
           }
@@ -19057,11 +19587,11 @@
           "released": {
             "count_rule": "overflow",
             "order": [
+              "core/tasks.handoff",
               "core/tasks.done-check",
               "core/tasks.quiet",
-              "core/tasks.delete",
               "core/tasks.open-deliverables",
-              "core/tasks.handoff"
+              "core/tasks.delete"
             ]
           },
           "recommended": {
@@ -19079,11 +19609,11 @@
           "released": {
             "count_rule": "overflow",
             "order": [
+              "core/tasks.handoff",
               "core/tasks.done-check",
               "core/tasks.quiet",
-              "core/tasks.delete",
               "core/tasks.open-deliverables",
-              "core/tasks.handoff"
+              "core/tasks.delete"
             ]
           },
           "recommended": {
@@ -19102,8 +19632,8 @@
             "count_rule": "overflow",
             "order": [
               "core/tasks.quiet",
-              "core/tasks.delete",
-              "core/tasks.handoff"
+              "core/tasks.handoff",
+              "core/tasks.delete"
             ]
           },
           "recommended": {
@@ -19120,8 +19650,8 @@
             "count_rule": "overflow",
             "order": [
               "core/tasks.quiet",
-              "core/tasks.delete",
-              "core/tasks.handoff"
+              "core/tasks.handoff",
+              "core/tasks.delete"
             ]
           },
           "recommended": {
@@ -20718,18 +21248,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }
@@ -20955,18 +21485,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "more"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "more"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "more"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "more"
               }
             }
           }
@@ -21224,18 +21754,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "more"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "more"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "more"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "more"
               }
             }
           }
@@ -21829,8 +22359,8 @@
             "count_rule": "overflow",
             "order": [
               "core/web-and-document-preview.copy-link",
-              "core/web-and-document-preview.open-tab",
               "core/web-and-document-preview.open-app",
+              "core/web-and-document-preview.open-tab",
               "core/web-and-document-preview.share"
             ]
           },
@@ -21849,8 +22379,8 @@
             "count_rule": "overflow",
             "order": [
               "core/web-and-document-preview.copy-link",
-              "core/web-and-document-preview.open-tab",
               "core/web-and-document-preview.open-app",
+              "core/web-and-document-preview.open-tab",
               "core/web-and-document-preview.share"
             ]
           },

@@ -100,6 +100,8 @@ func save(sp *kernel.Space, nb *kernel.Base, in kernel.EntityInput, now time.Tim
 	vals := make(map[string]any, len(in.Values)+1)
 	maps.Copy(vals, in.Values)
 	switch typ {
+	case model.TRecipeAmount:
+		return nil, model.InvalidParams(model.MealProblem("use_amounts"))
 	case model.TItem:
 		if vals["qty"] != nil {
 			if _, ok := vals["counted"]; !ok {
@@ -164,7 +166,7 @@ func isStatusTransitionConflict(sp *kernel.Space, old *kernel.Entity, in kernel.
 
 // Use takes n off the estimated quantity of an item and counts it today. The item must have a quantity.
 func Use(b *kernel.Base, itemID string, n float64, now time.Time, loc *time.Location) (*kernel.Entity, error) {
-	if !(n > 0) {
+	if !(n > 0) || math.IsInf(n, 0) {
 		return nil, model.InvalidParamsf("用掉的数量需要大于 0")
 	}
 	var out *kernel.Entity
@@ -273,12 +275,9 @@ func stock(nb *kernel.Base, sp *kernel.Space, buyID string, now time.Time, loc *
 	if !ok {
 		return model.NotFoundf("没有记录「%s」", buy.ItemID)
 	}
-	amount := buy.Amount
-	if amount == 0 {
-		amount = it.Refill
-	}
-	if amount == 0 {
-		amount = 1
+	amount, _ := rules.RequestedAmount(buy, it)
+	if !(amount > 0) || math.IsInf(amount, 0) || math.IsNaN(amount) {
+		return model.Conflictf("「%s」的采购量需要大于 0", buy.Title)
 	}
 	vals := stockValues(it, amount, false, today)
 	if len(vals) == 0 {
@@ -314,7 +313,7 @@ func stockValues(it model.Item, amount float64, track bool, today model.Day) map
 // quantity is the amount alone and the date is cleared. An item that had no quantity is tracked from now on, with the
 // amount. The amount must be above zero.
 func AddStock(b *kernel.Base, itemID string, amount float64, now time.Time, loc *time.Location) (*kernel.Entity, error) {
-	if !(amount > 0) {
+	if !(amount > 0) || math.IsInf(amount, 0) {
 		return nil, model.InvalidParamsf("放进去的数量需要大于 0")
 	}
 	var out *kernel.Entity
@@ -418,8 +417,21 @@ func MealClose(b *kernel.Base, mealID string, done bool, now time.Time, loc *tim
 // Remove deletes a record of the household space. Relations that pointed to it lose the id.
 func Remove(b *kernel.Base, id string, now time.Time) error {
 	return tx(b, now, nil, func(_ *kernel.Base, sp *kernel.Space, _ model.Day) error {
-		if !slices.ContainsFunc(sp.Entities, func(e *kernel.Entity) bool { return e != nil && e.ID == id }) {
+		i := slices.IndexFunc(sp.Entities, func(e *kernel.Entity) bool { return e != nil && e.ID == id })
+		if i < 0 {
 			return model.NotFoundf("没有记录「%s」", id)
+		}
+		switch sp.Entities[i].Type {
+		case model.TRecipeAmount:
+			return model.InvalidParams(model.MealProblem("use_amounts"))
+		case model.TRecipe, model.TItem:
+			for _, amount := range model.Load(sp, nil).Amounts {
+				if amount.RecipeID == id || amount.ItemID == id {
+					if _, err := sp.Drop(amount.ID); err != nil {
+						return err
+					}
+				}
+			}
 		}
 		_, err := sp.Drop(id)
 		return err

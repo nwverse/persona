@@ -32,6 +32,7 @@ func TestSupervisionPolicyUsesTaskKernelWithSavedOptOut(t *testing.T) {
 
 func TestSupervisionInstructionsDispatchIsolation(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
+	newClaimedHealthExt(s)
 	ctx := context.Background()
 	yes, no := true, false
 	setSettings(t, s, func(v *Settings) {
@@ -611,7 +612,7 @@ func TestGuidedSlimPreparesMainPolicyWithoutChangingAuthority(t *testing.T) {
 		}
 		params := f.prepared[len(f.prepared)-1]
 		ref, ok := params["supervision_reference"].(string)
-		if ok != slim || slim && ref != full || params["prompt_profile"] != nil {
+		if !ok || ref != full || params["prompt_profile"] != map[bool]any{false: "standard"}[slim] {
 			t.Fatalf("guided slim %v: reference %d bytes, profile %v", slim, len(ref), params["prompt_profile"])
 		}
 		requireSupervisionOK(t, s.call(t.Context(), "server", DeviceAssistantSend, map[string]any{"session_id": "conv1", "text": "status check"}, nil))

@@ -548,13 +548,13 @@ func TestRelayFailedReadWaitsForLateTranscript(t *testing.T) {
 	if got := triesOf(f, tries); len(got) != 1 || reads != 1 {
 		t.Fatalf("before the scheduled check: tries %v, transcript reads %d, want one of each", got, reads)
 	}
-	advanceRelayLook(t, s, "conv1", 1)
+	advanceRelayLook(t, s, "conv1", 0)
 	drainRelayTest(t, s, idle) // readable now, but the line has not been written yet
 	if got := triesOf(f, tries); len(got) != 1 {
 		t.Fatalf("retried after an early transcript miss: %v", got)
 	}
 	f.setItems([]proto.Item{{Role: "user", Kind: proto.KindText, Text: relayDeliveryText(msg, quoteWords{}), TS: time.Now()}}...)
-	advanceRelayLook(t, s, "conv1", 2)
+	advanceRelayLook(t, s, "conv1", 1)
 	drainRelayTest(t, s, idle)
 	if got := triesOf(f, tries); len(got) != 1 || s.queuedFor("conv1") != 0 {
 		t.Fatalf("late line did not settle the relay: tries %v, queue depth %d", got, s.queuedFor("conv1"))
@@ -575,11 +575,11 @@ func TestRelayRetriesAfterBoundedUnreadableTranscript(t *testing.T) {
 	f.mu.Lock()
 	f.failAssistant = nil
 	f.mu.Unlock()
-	for look := 1; look < relayLookLimit; look++ {
-		if got := triesOf(f, tries); len(got) != 1 {
-			t.Fatalf("retried before the look budget expired: %v", got)
+	for _, misses := range []int{0, 0, 0, 1, 2} { // two more failed reads, then three complete misses
+		if len(triesOf(f, tries)) != 1 {
+			t.Fatal("unreadable transcript counted as a miss")
 		}
-		advanceRelayLook(t, s, "conv1", look)
+		advanceRelayLook(t, s, "conv1", misses)
 		drainRelayTest(t, s, idle)
 	}
 	if got := triesOf(f, tries); len(got) != 2 || got[0] == "" || got[0] != got[1] || s.queuedFor("conv1") != 0 {
@@ -825,7 +825,7 @@ func TestWithdrawnRelayReplayRequiresRemovingSameHead(t *testing.T) {
 		t.Fatal("the persisted in-doubt original was not recognized after restart")
 	}
 	r.mu.Lock()
-	replay := s.takeRelayHeadLocked("conv1", msg, true)
+	_, replay, _, _ := s.retireRelayHeadLocked("conv1", msg, true, false)
 	queued := len(r.st.Queue["conv1"])
 	restored := r.st.SupervisePending[start.id()]
 	r.mu.Unlock()
@@ -839,7 +839,7 @@ func TestWithdrawnRelayReplayRequiresRemovingSameHead(t *testing.T) {
 		t.Fatal("the changed-head check discarded the durable delivery evidence before removal")
 	}
 	r.mu.Lock()
-	replay = s.takeRelayHeadLocked("conv1", updated, false)
+	_, replay, _, _ = s.retireRelayHeadLocked("conv1", updated, false, false)
 	queued = len(r.st.Queue["conv1"])
 	r.mu.Unlock()
 	if len(replay) != 0 || queued != 0 {
@@ -859,14 +859,14 @@ func TestSuccessfulRelayRemovalRequiresSameHead(t *testing.T) {
 	head := r.st.Queue["conv1"][0]
 	older := head
 	older.Text = "an older send"
-	replay := s.takeRelayHeadLocked("conv1", older, true)
+	_, replay, _, _ := s.retireRelayHeadLocked("conv1", older, true, false)
 	queued := len(r.st.Queue["conv1"])
 	r.mu.Unlock()
 	if len(replay) != 0 || queued != 1 {
 		t.Fatalf("a successful older send removed the current head: replay=%+v queued=%d", replay, queued)
 	}
 	r.mu.Lock()
-	replay = s.takeRelayHeadLocked("conv1", head, true)
+	_, replay, _, _ = s.retireRelayHeadLocked("conv1", head, true, false)
 	queued = len(r.st.Queue["conv1"])
 	r.mu.Unlock()
 	if len(replay) != 0 || queued != 0 {
@@ -888,7 +888,7 @@ func TestSuccessfulRelayRemovalAllowsOwnAttemptMetadata(t *testing.T) {
 	r.st.Queue["conv1"][0].Looks = 2
 	r.st.Queue["conv1"][0].LookAfter = time.Now().Add(time.Second).UTC()
 	r.st.Queue["conv1"][0].DoubtedAt = time.Now().UTC()
-	replay := s.takeRelayHeadLocked("conv1", sent, true)
+	_, replay, _, _ := s.retireRelayHeadLocked("conv1", sent, true, false)
 	queued := len(r.st.Queue["conv1"])
 	r.mu.Unlock()
 	if len(replay) != 0 || queued != 0 {
@@ -912,11 +912,11 @@ func TestSuccessfulRelayRemovalRejectsUncoveredSupervisionSignals(t *testing.T) 
 	r.st.Queue["conv1"][0].Withdrawn = true
 	r.st.Queue["conv1"][0].Signals = encodeDigestSignals([]superviseSignal{newSignal})
 	r.st.SupervisePending = map[string]superviseSignal{newSignal.id(): newSignal}
-	replay := s.takeRelayHeadLocked("conv1", sent, true)
+	taken, replay, _, err := s.retireRelayHeadLocked("conv1", sent, true, false)
 	queued := len(r.st.Queue["conv1"])
 	retained := r.st.SupervisePending[newSignal.id()]
 	r.mu.Unlock()
-	if len(replay) != 0 || queued != 1 || retained.Key != newSignal.Key {
+	if taken || err != nil || len(replay) != 0 || queued != 1 || retained.Key != newSignal.Key {
 		t.Fatalf("an uncovered new signal was acknowledged: replay=%+v queued=%d retained=%+v", replay, queued, retained)
 	}
 }

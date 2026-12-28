@@ -172,7 +172,8 @@ node web/e2e/sidebar-more.mjs <loopback-web-origin> <artifact-directory> [Chromi
 
 Against an exclusively owned mock-backed web server, in Simplified Chinese. More appears while it holds a page and hides
 when empty. A stored `more: false` choice from an older client is ignored, the page stays under More and opens from there,
-and a direct link still opens. Settings has no Show More switch. Light and dark screenshots of the wide sidebar, phone
+and a direct link still opens. Settings has no separate hide-More control; the unified Sidebar pages card only places
+each page in Sidebar, More or Hidden. Light and dark screenshots of the wide sidebar, phone
 drawer and setting, plus large text, and `results.json`, go to the artifact directory; a 180-second watchdog ends the run.
 
 ```sh
@@ -184,7 +185,7 @@ node web/e2e/sidebar-groups.mjs <loopback-web-origin> <artifact-directory> --old
 ```
 
 Against an exclusively owned mock-backed web server, in Simplified Chinese. Made-up extension pages name 工作台, 资产 and
-家里; the run checks that Today comes in under 工作台, then in Settings › General › Sidebar pages makes "Life" and renames
+家里; the run checks that Today comes in under 工作台, then in Settings › Appearance › Sidebar pages makes "Life" and renames
 it 生活, moves built-in and extension pages between groups (Calendar from its manifest's 工作台 to 生活), moves 生活 up and
 Pages to the end, and removes a group with Undo. It checks the sidebar's groups and their pages, that no page is lost, that
 the hub keeps the arrangement and that a second browser draws the same groups; `--old-hub` that the arrangement stays in

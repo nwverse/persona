@@ -124,7 +124,8 @@ export function resolveTimelinePolicy(bucket: UIPlacementTimelineBucket | undefi
       if (!value || !nonEmptyString(value['class_id'])) continue;
       const classId = value['class_id'];
       const position = value['position'];
-      if (position === 'inside' || position === 'outside') positions.set(classId, position);
+      if (position === 'inside') positions.set(classId, 'inside');
+      else if (position === 'outside') positions.set(classId, 'outside');
       else positions.set(classId, 'invalid');
     }
   }
@@ -211,9 +212,11 @@ export function isTimelineEligibleConversation(context: TimelineScopeContext): b
  *   2. `layout.timeline.adopted === true`
  *   3. Target session's history Manager supports `fold_classes`
  *   4. Surface is within main conversation or direction session scope (not full log or drawer)
- *   5. A valid resolved bucket exists in `effective_timeline` for this form factor
+ *   5. A resolved bucket exists in `effective_timeline` for this form factor
  *
- * Returns `undefined` when any condition is unmet so callers stay on the legacy `fold_background` path.
+ * Returns `undefined` when any prerequisite is unmet so callers stay on the legacy `fold_background` path.
+ * When a bucket exists but contains an unknown future scene leaf (`policy.valid === false`), keeps the
+ * adopted timeline query active with empty `foldClasses` (fail-visible, never reverting to `fold_background=1`).
  */
 export function resolveHarmonyTimelineReadPolicy(
   read: UIPlacementRead | undefined,
@@ -227,11 +230,11 @@ export function resolveHarmonyTimelineReadPolicy(
   const bucket = effectiveTimelineForFormFactor(read.effectiveTimeline, formFactor);
   if (!bucket) return undefined;
   const policy = resolveTimelinePolicy(bucket);
-  if (!policy || !policy.valid) return undefined;
+  if (!policy) return undefined;
   return {
     bucket,
     policy,
-    foldClasses: timelineFoldClasses(bucket),
+    foldClasses: policy.valid ? timelineFoldClasses(bucket) : '',
     key: timelinePolicyFingerprint(bucket, read.layout.owner, read.entryPresentation === true),
   };
 }

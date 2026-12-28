@@ -134,6 +134,7 @@ func (p *fakeSchedulePort) AuthorizeCollector(_ context.Context, key string, spe
 		AllowManual: spec.AllowManual,
 		Consumer:    okrCollectionSlot,
 		Generation:  cur.Generation,
+		Manifest:    spec.Manifest,
 	}
 	p.tasks[key] = cur
 	p.authorized[key] = spec
@@ -230,7 +231,7 @@ func reconcileFixture(t *testing.T, status okrwire.CycleStatus) (*okrStore, *fak
 	s, _, b := collectionStore(t, status)
 	port := newFakeSchedulePort()
 	lister := &reconcileDirectionLister{dirs: []modapi.WorkspaceDirection{{
-		ID: modapi.WorkspaceDirectionID(b.Direction), TenureID: modapi.WorkspaceTenureID(b.Tenure),
+		ID: modapi.WorkspaceDirectionID(b.Direction), TenureID: testScopeTenure,
 	}}}
 	s.directions = lister
 	s.directionLister = lister
@@ -249,7 +250,7 @@ func TestReconcileBindsBeforeArming(t *testing.T) {
 	if err := s.reconcileCollections(ctx); err != nil {
 		t.Fatal(err)
 	}
-	key := collectionKey(b.Direction, b.Tenure)
+	key := directionCollectionKey(b.Direction)
 	cur, err := port.Inspect(ctx, key)
 	if err != nil || !cur.Enabled {
 		t.Fatalf("task not armed: %+v err=%v", cur, err)
@@ -276,14 +277,14 @@ func TestReconcileBindsBeforeArming(t *testing.T) {
 
 // TestProofRestampPreservesBindingSortKey guards the authorization CAS: the
 // proof update must keep the "b/" sort index so reconcileCollections still
-// discovers the binding and does not disarm its task as an unknown tenure.
+// discovers the binding and does not disarm its task as an unknown direction.
 func TestProofRestampPreservesBindingSortKey(t *testing.T) {
 	ctx := t.Context()
 	s, port, _, _ := reconcileFixture(t, okrwire.CycleStatusActive)
 	if err := s.reconcileCollections(ctx); err != nil {
 		t.Fatal(err)
 	}
-	key := collectionKey("direction", "term")
+	key := directionCollectionKey("direction")
 	record, err := s.get(ctx, okrStateCollection, key)
 	if err != nil || record == nil {
 		t.Fatalf("binding missing before proof restamp: %v", err)
@@ -298,11 +299,12 @@ func TestProofRestampPreservesBindingSortKey(t *testing.T) {
 	}
 
 	// Production re-authorization re-stamps the proof through the CAS path.
-	view, err := s.activeCollectionCycle(ctx, binding.Direction, binding.Tenure)
+	view, err := s.activeCollectionCycle(ctx, binding.Direction, testScopeTenure)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.stampCollectionProof(ctx, binding, view); err != nil {
+	manifest := testApprovedManifestFor(t, view.snapshot.Measurement)
+	if err := s.stampCollectionProof(ctx, binding, view, manifest); err != nil {
 		t.Fatalf("stamp proof: %v", err)
 	}
 
@@ -340,7 +342,7 @@ func TestReconcileDoesNotArmWithoutGrant(t *testing.T) {
 	ctx := t.Context()
 	s, port, _, b := reconcileFixture(t, okrwire.CycleStatusActive)
 	if _, err := s.setControls(ctx, okrwire.ControlsPatch{
-		DirectionID: okrwire.DirectionID(b.Direction), TenureID: okrwire.TenureID(b.Tenure),
+		DirectionID: okrwire.DirectionID(b.Direction), TenureID: testScopeTenure,
 		CollectionAuthorized: okrBool(false),
 	}); err != nil {
 		t.Fatal(err)
@@ -348,10 +350,86 @@ func TestReconcileDoesNotArmWithoutGrant(t *testing.T) {
 	if err := s.reconcileCollections(ctx); err != nil {
 		t.Fatal(err)
 	}
-	key := collectionKey(b.Direction, b.Tenure)
+	key := directionCollectionKey(b.Direction)
 	cur, err := port.Inspect(ctx, key)
 	if err != nil || cur.Enabled {
 		t.Fatalf("task armed without collection grant: %+v err=%v", cur, err)
+	}
+}
+
+func TestReconcileSkipsTaskWithoutMeasurementAndRearmsAfterDefinition(t *testing.T) {
+	ctx := t.Context()
+	s, port, lister, b := reconcileFixture(t, okrwire.CycleStatusActive)
+	key := directionCollectionKey(b.Direction)
+	if err := s.reconcileCollections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first, err := port.Inspect(ctx, key)
+	if err != nil || !first.Enabled {
+		t.Fatalf("measured cycle task not armed: %+v err=%v", first, err)
+	}
+
+	other := modapi.WorkspaceDirectionID("other-no-measurement")
+	otherTenure := testScopeTenure
+	okrAuthorize(t, s, string(other), otherTenure)
+	otherReq := okrCycleRequest(string(other), otherTenure, "other-cycle", okrwire.CycleStatusActive)
+	if _, err := s.saveCycle(ctx, otherReq); err != nil {
+		t.Fatalf("save cycle without measurement: %v", err)
+	}
+	lister.dirs = append(lister.dirs, modapi.WorkspaceDirection{
+		ID: other, TenureID: modapi.WorkspaceTenureID(otherTenure),
+	})
+	otherKey := directionCollectionKey(string(other))
+
+	cycle, _, err := s.cycle(ctx, b.Direction, testScopeTenure, "cycle")
+	if err != nil || cycle.Cycle.ID == "" {
+		t.Fatalf("load cycle: %v", err)
+	}
+	measurement := cycle.Measurement
+	setCycleMeasurement := func(def *okrwire.MeasurementDefinition) {
+		t.Helper()
+		snapshot, cycleRecord, err := s.cycle(ctx, b.Direction, testScopeTenure, "cycle")
+		if err != nil || cycleRecord == nil {
+			t.Fatalf("reload cycle: %v", err)
+		}
+		snapshot.Measurement = def
+		op, err := okrPut(okrStateCollection, okrCycleKey(b.Direction, testScopeTenure, "cycle"),
+			revisionOf(cycleRecord), okrCycleSortKey(b.Direction, testScopeTenure, snapshot), snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.commit(ctx, []modapi.RecordOperation{op}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	setCycleMeasurement(nil)
+	if err := s.reconcileCollections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if cur, ok := port.tasks[otherKey]; ok {
+		t.Fatalf("direction without measurement created task %+v", cur)
+	}
+	if len(port.retired) != 1 || port.retired[0].key != key {
+		t.Fatalf("existing task not retired: %+v", port.retired)
+	}
+	if port.enabled[key] {
+		t.Fatal("task stayed enabled after measurement definition was removed")
+	}
+
+	setCycleMeasurement(measurement)
+	if err := s.reconcileCollections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := port.Inspect(ctx, key)
+	if err != nil || !restored.Enabled {
+		t.Fatalf("task not rearmed after measurement definition: %+v err=%v", restored, err)
+	}
+	if restored.TaskID != first.TaskID {
+		t.Fatalf("task id changed: before=%s after=%s", first.TaskID, restored.TaskID)
+	}
+	if _, ok := port.tasks[otherKey]; ok {
+		t.Fatalf("direction without measurement still got a task after another direction rearmed: %+v", port.tasks[otherKey])
 	}
 }
 
@@ -361,7 +439,7 @@ func TestReconcileRetiresEndedTenureByExactIdentity(t *testing.T) {
 	if err := s.reconcileCollections(ctx); err != nil {
 		t.Fatal(err)
 	}
-	key := collectionKey(b.Direction, b.Tenure)
+	key := directionCollectionKey(b.Direction)
 	taskID := port.tasks[key].TaskID
 
 	ended := lister.dirs[0]
@@ -374,7 +452,7 @@ func TestReconcileRetiresEndedTenureByExactIdentity(t *testing.T) {
 		t.Fatalf("retirements = %+v, want exact %s/%s", port.retired, key, taskID)
 	}
 	if port.enabled[key] {
-		t.Fatal("ended tenure task stayed enabled")
+		t.Fatal("ended direction task stayed enabled")
 	}
 }
 
@@ -384,10 +462,12 @@ func TestReconcileContinuesAfterPartialFailure(t *testing.T) {
 	other := modapi.WorkspaceDirection{ID: "other-dir", TenureID: "other-term"}
 	lister.dirs = append(lister.dirs, other)
 	okrAuthorize(t, s, string(other.ID), string(other.TenureID))
-	if _, err := s.saveCycle(ctx, okrCycleRequest(string(other.ID), string(other.TenureID), "other-cycle", okrwire.CycleStatusActive)); err != nil {
+	otherReq := okrCycleRequest(string(other.ID), string(other.TenureID), "other-cycle", okrwire.CycleStatusActive)
+	otherReq.Measurement = testMeasurementForMetrics(otherReq.Metrics)
+	if _, err := s.saveCycle(ctx, otherReq); err != nil {
 		t.Fatal(err)
 	}
-	otherKey := collectionKey(string(other.ID), string(other.TenureID))
+	otherKey := directionCollectionKey(string(other.ID))
 	port.ensureErrs[otherKey] = errors.New("store unavailable")
 
 	err := s.reconcileCollections(ctx)
@@ -397,10 +477,10 @@ func TestReconcileContinuesAfterPartialFailure(t *testing.T) {
 	if !errors.Is(err, port.ensureErrs[otherKey]) {
 		t.Fatalf("unexpected join: %v", err)
 	}
-	// The healthy tenure was still bound and armed.
-	key := collectionKey(b.Direction, b.Tenure)
+	// The healthy direction was still bound and armed.
+	key := directionCollectionKey(b.Direction)
 	cur, inspectErr := port.Inspect(ctx, key)
 	if inspectErr != nil || !cur.Enabled {
-		t.Fatalf("healthy tenure not reconciled: %+v %v", cur, inspectErr)
+		t.Fatalf("healthy direction not reconciled: %+v %v", cur, inspectErr)
 	}
 }

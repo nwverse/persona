@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -42,7 +43,7 @@ func (s *Service) InputQueued(raw json.RawMessage) { s.nodeEvent(assistantwire.Q
 func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool {
 	if event == "launchers.changed" {
 		s.models().LaunchersChanged(machine)
-		s.resumeSetupRelays(context.Background(), machine, "", false)
+		s.resumeSetupRelays(context.Background(), machine, "")
 		return false
 	}
 	if event == proto.EventTaintPivot {
@@ -79,7 +80,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 		// Reuse devices' decoded list instead of re-decoding the payload; nested slices are read-only.
 		if s.devs != nil {
 			if list, ok := s.devs.Sessions(machine); ok {
-				s.setSessionsFromNode(machine, list)
+				s.setSessionsFromNode(machine, list, logicalhistory.Projection{})
 				return false
 			}
 		}
@@ -202,6 +203,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 		ix := live.ix
 		prepared := live.prepared != nil
 		released := prepared && ix.Detachable && live.prepared.Waiting
+		live.inTerminal = live.inTerminal || !prepared && resolution != nil && resolution.AnsweredBy == proto.AnsweredByTerminal && (p.CreatedAt.IsZero() || p.CreatedAt.Equal(ix.CreatedAt))
 		s.fleet.mu.Unlock()
 		if released {
 			return // never wait for a clarification send on the node's event reader
@@ -423,9 +425,11 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		return out, true, err
 	case "interaction.create":
 		var p struct {
-			Interaction proto.Interaction `json:"interaction"`
-			Origin      string            `json:"origin"`
-			CodexParent string            `json:"codex_parent_session_id"`
+			Interaction       proto.Interaction `json:"interaction"`
+			Origin            string            `json:"origin"`
+			CodexParent       string            `json:"codex_parent_session_id"`
+			SupervisorAnswers bool              `json:"codex_supervisor_answers"`
+			SupervisorDecline *bool             `json:"codex_supervisor_decline"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, true, err
@@ -433,7 +437,6 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		p.Interaction.MachineID = machine
 		s.resetIdleObservation(machine, p.Interaction.SessionID)
 		s.placeCard(&p.Interaction)
-		// A write through a skill's gated command (node/larkgate.go): its plugin names what the ids are.
 		if sum, ok := s.assistantSummary(ctx, p.Interaction.ToolName, p.Interaction.Summary); ok {
 			p.Interaction.Summary = sum
 		}
@@ -441,9 +444,9 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			ctx = withInteractionOrigin(ctx, p.Origin)
 		}
 		var native *nativeCodexCard
-		if p.CodexParent != "" && p.CodexParent != p.Interaction.SessionID && p.Interaction.Agent == "codex" &&
-			p.Interaction.Kind == proto.IxPermission && strings.HasPrefix(p.Interaction.ID, "codex-") {
-			native = &nativeCodexCard{parent: p.CodexParent}
+		if (p.CodexParent != "" && p.CodexParent != p.Interaction.SessionID || p.SupervisorAnswers) &&
+			p.Interaction.Agent == "codex" && p.Interaction.Kind == proto.IxPermission && strings.HasPrefix(p.Interaction.ID, "codex-") {
+			native = &nativeCodexCard{parent: p.CodexParent, answerable: p.SupervisorAnswers, declineOkay: p.SupervisorDecline == nil || *p.SupervisorDecline}
 			ctx = context.WithValue(ctx, nativeCodexCardKey{}, native)
 		}
 		r, err := s.nodeInteraction(ctx, p.Interaction)
@@ -571,7 +574,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 					if !effectiveAssistant && !guest && session != "" {
 						mid := s.canonical(machine)
 						task, _ := s.taskOf(ctx, mid, session)
-						if policy := s.todoPolicy(ctx, task); !policy.HideFromExtensions && !policy.DenyMainRead {
+						if policy := s.todoPolicy(ctx, task); !policy.HidesFromExtensions() && !policy.DeniesMainRead() {
 							out["read_hints"] = readAccess(s).Hints(ctx, mid, session, tools, visibility)
 						}
 					}

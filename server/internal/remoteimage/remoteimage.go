@@ -138,10 +138,16 @@ type Fetcher struct {
 }
 
 type call struct {
-	done chan struct{}
-	img  *Image
-	src  []byte
-	err  error
+	done   chan struct{}
+	caller string
+	img    *Image
+	src    []byte
+	err    error
+}
+
+func isRateLimited(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Code == CodeRateLimited
 }
 
 type failure struct {
@@ -243,6 +249,9 @@ func (f *Fetcher) Make(ctx context.Context, caller, sub, name string, size int, 
 	if name == "" {
 		return nil, fail(CodeBadURL, http.StatusBadRequest, "no name")
 	}
+	if get == nil {
+		return nil, fail(CodeBadURL, http.StatusBadRequest, "no getter")
+	}
 	id := "\x00" + sub + "\x00" + name // never an address: those start with a scheme
 	return f.serve(ctx, caller, sub, id, size, func(ctx context.Context) ([]byte, error) { return f.given(ctx, get) })
 }
@@ -251,34 +260,39 @@ func (f *Fetcher) Make(ctx context.Context, caller, sub, name string, size int, 
 func (f *Fetcher) serve(ctx context.Context, caller, sub, id string, size int, fetch func(context.Context) ([]byte, error)) (*Image, error) {
 	size = f.o.Profile.Snap(size)
 	out := inSub(sub, key(f.version(), "out", strconv.Itoa(size), id))
-	if img := f.cache.image(out); img != nil {
-		return img, nil
-	}
-	if e := f.failedLately(id); e != nil {
-		return nil, e
-	}
-	f.mu.Lock()
-	c, joined := f.calls[out]
-	if !joined {
-		c = &call{done: make(chan struct{})}
-		f.calls[out] = c
-	}
-	f.mu.Unlock()
-	if !joined {
-		// Not tied to the first asker's request: those who joined it still wait for the answer.
-		go func() {
-			c.img, c.err = f.make(context.WithoutCancel(ctx), caller, sub, id, size, out, fetch)
-			f.mu.Lock()
-			delete(f.calls, out)
-			f.mu.Unlock()
-			close(c.done)
-		}()
-	}
-	select {
-	case <-c.done:
-		return c.img, c.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	for {
+		if img := f.cache.image(out); img != nil {
+			return img, nil
+		}
+		if e := f.failedLately(id); e != nil {
+			return nil, e
+		}
+		f.mu.Lock()
+		c, joined := f.calls[out]
+		if !joined {
+			c = &call{done: make(chan struct{}), caller: caller}
+			f.calls[out] = c
+		}
+		f.mu.Unlock()
+		if !joined {
+			// Not tied to the first asker's request: those who joined it still wait for the answer.
+			go func() {
+				c.img, c.err = f.make(context.WithoutCancel(ctx), caller, sub, id, size, out, fetch)
+				f.mu.Lock()
+				delete(f.calls, out)
+				f.mu.Unlock()
+				close(c.done)
+			}()
+		}
+		select {
+		case <-c.done:
+			if joined && isRateLimited(c.err) && c.caller != caller {
+				continue
+			}
+			return c.img, c.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }
 
@@ -333,30 +347,35 @@ func (f *Fetcher) make(ctx context.Context, caller, sub, id string, size int, ou
 // source is the bytes id names: from the disk cache, or fetched once however many sizes wait for them.
 func (f *Fetcher) source(ctx context.Context, caller, sub, id string, fetch func(context.Context) ([]byte, error)) ([]byte, error) {
 	k := inSub(sub, key(f.version(), "src", id))
-	if img := f.cache.image(k); img != nil {
-		return img.Data, nil
-	}
-	f.mu.Lock()
-	c, joined := f.sources[k]
-	if !joined {
-		c = &call{done: make(chan struct{})}
-		f.sources[k] = c
-	}
-	f.mu.Unlock()
-	if !joined {
-		c.src, c.err = f.fetchLimited(ctx, caller, fetch)
-		if c.err == nil {
-			f.cache.put(k, &Image{Type: "application/octet-stream", Data: c.src})
-		} else {
-			f.remember(id, c.err)
+	for {
+		if img := f.cache.image(k); img != nil {
+			return img.Data, nil
 		}
 		f.mu.Lock()
-		delete(f.sources, k)
+		c, joined := f.sources[k]
+		if !joined {
+			c = &call{done: make(chan struct{}), caller: caller}
+			f.sources[k] = c
+		}
 		f.mu.Unlock()
-		close(c.done)
+		if !joined {
+			c.src, c.err = f.fetchLimited(ctx, caller, fetch)
+			if c.err == nil {
+				f.cache.put(k, &Image{Type: "application/octet-stream", Data: c.src})
+			} else {
+				f.remember(id, c.err)
+			}
+			f.mu.Lock()
+			delete(f.sources, k)
+			f.mu.Unlock()
+			close(c.done)
+		}
+		<-c.done
+		if joined && isRateLimited(c.err) && c.caller != caller {
+			continue
+		}
+		return c.src, c.err
 	}
-	<-c.done
-	return c.src, c.err
 }
 
 // fetchLimited is fetch within the caller's limit and the fetch slots: the only place a picture costs the caller.
@@ -419,7 +438,8 @@ func (f *Fetcher) failedLately(addr string) *Error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if x, ok := f.failed[addr]; ok {
-		if f.o.now().Before(x.until) {
+		now := f.o.now()
+		if now.Before(x.until) && x.until.Sub(now) <= failedFor {
 			return x.err
 		}
 		delete(f.failed, addr)

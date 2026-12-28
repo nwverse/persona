@@ -24,9 +24,11 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -444,9 +446,7 @@ func agentExecutableOnDisk(bin string) string {
 		filepath.Join(home, ".volta", "bin", bin),
 	)
 	for _, dir := range nvmVersionsDirs(home) {
-		paths, _ := filepath.Glob(filepath.Join(dir, "*", "bin", bin))
-		slices.Reverse(paths)
-		candidates = append(candidates, paths...)
+		candidates = append(candidates, nvmBinPaths(dir, bin)...)
 	}
 	for _, np := range commonNodePaths() {
 		candidates = append(candidates, filepath.Join(filepath.Dir(np), bin))
@@ -535,17 +535,21 @@ func canProbeManagedDirectly(agent string) bool {
 type launcherEnvResponse struct {
 	// Local and Program: a launcher that is the computer's own CLI (proto.ManagedLauncher.Local) and the program it
 	// runs. An older node sends neither, and is never given one.
-	Local         bool              `json:"local"`
-	Program       string            `json:"program"`
-	Agent         string            `json:"agent"`
-	Model         string            `json:"model"`
-	Effort        string            `json:"effort"`
-	Env           []string          `json:"env"`
-	Clear         []string          `json:"clear"` // what to drop from the shell's env first (envClearFor)
-	Args          []string          `json:"args"`
-	Error         string            `json:"error"`
-	Config        string            `json:"config_fingerprint"`
-	ModelDefaults map[string]string `json:"model_defaults"`
+	Local   bool   `json:"local"`
+	Program string `json:"program"`
+	Agent   string `json:"agent"`
+	Model   string `json:"model"`
+	Effort  string `json:"effort"`
+	// ModelDefaultEfforts maps each declared model ID to its gateway-reported DefaultEffort; launchEffort uses the
+	// one for the model the session runs when Effort is empty. Its named type lives in modelswitch so the node root
+	// ratchet does not count the response DTO as root state.
+	ModelDefaultEfforts modelswitch.ModelEffortDefaults `json:"model_default_efforts"`
+	Env                 []string                        `json:"env"`
+	Clear               []string                        `json:"clear"` // what to drop from the shell's env first (envClearFor)
+	Args                []string                        `json:"args"`
+	Error               string                          `json:"error"`
+	Config              string                          `json:"config_fingerprint"`
+	ModelDefaults       map[string]string               `json:"model_defaults"`
 	// the provider's models that take no thinking level: Effort is not passed when the session runs one
 	// (launchEffort); and its models' reported reply limits, for the limit of the model the session runs
 	// (sessionOutput). An older node sends neither: Effort and Env as before.
@@ -581,8 +585,8 @@ func (resp *launcherEnvResponse) claudeArgs(args []string, nodeDir string, warn 
 	model := sessionModelFor(argv[1:], nil, env, resp.DisableOneMillionSuffix)
 	resp.Clear = withProviderToolSearch(resp.Clear, env)
 	resp.Env, resp.Clear = sessionOutput(env, resp.Clear, resp.MaxOutput, model)
-	effort := launchEffort(resp.Effort, resp.NoEffort, model)
-	return claudePowerShellArgs(context.Background(), nodeDir, claudeEffortArgs(argv, len(argv)-len(args), effort))
+	effort := launchEffort(resp.Effort, resp.ModelDefaultEfforts, resp.NoEffort, model)
+	return claudePowerShellArgs(context.Background(), nodeDir, claude.EffortArgs(argv, len(argv)-len(args), effort))
 }
 
 // localClaudeArgv is the command line of a local launcher: its program, the registered arguments, the registered
@@ -596,7 +600,14 @@ func (resp *launcherEnvResponse) localClaudeArgv(args, launcherArgs []string) []
 		argv = slices.Insert(argv, own, "--model", resp.Model)
 		own += 2
 	}
-	return claudeEffortArgs(argv, own, resp.Effort)
+	// A local launcher may carry its own model list and defaults (checkLocal does not reject Models): resolve the
+	// level for the model this start actually names, exactly as the managed path does. No tier alias is rewritten.
+	model := modelArg(argv[1:])
+	if model == "" {
+		model = resp.Model
+	}
+	effort := launchEffort(resp.Effort, resp.ModelDefaultEfforts, resp.NoEffort, model)
+	return claude.EffortArgs(argv, own, effort)
 }
 
 // localProgram is the file a local launcher runs: its program's name on this process's PATH, or the path given (a "~/"
@@ -925,72 +936,20 @@ func gatewayModelArgsFor(args, env []string, disableSuffix bool, warn func(strin
 // Launch leaves it out for a session model the gateway says takes none (launchEffort, #8798).
 // codexCatalog is the model catalog URL of a Codex provider's gateway, "" for none (codexProviderArgs).
 func launchArgv(agent string, args, respArgs []string, respEffort, respModel string, respEnv []string, codexCatalog string) []string {
-	if agent == agyAgent && slices.Equal(args, []string{"models"}) {
-		// Discovery needs the same provider settings as a start, with no model selected.
-		respArgs = agentexec.WithoutModelArgs(respArgs)
-		respModel = ""
-	}
-	hasModelArg := false
-	hasSettingsArg := false
-	cleanRespArgs := slices.Clone(respArgs)
-	for _, arg := range args {
-		if arg == "--" {
-			break
-		}
-		if arg == "-m" || arg == "--model" || strings.HasPrefix(arg, "--model=") {
-			hasModelArg = true
-			cleanRespArgs = agentexec.WithoutModelArgs(cleanRespArgs)
-		}
-		if arg == "--settings" || strings.HasPrefix(arg, "--settings=") {
-			hasSettingsArg = true
-		}
-	}
-	for _, arg := range cleanRespArgs {
-		if arg == "--" {
-			break
-		}
-		if arg == "-m" || arg == "--model" || strings.HasPrefix(arg, "--model=") {
-			hasModelArg = true
-		}
-		if arg == "--settings" || strings.HasPrefix(arg, "--settings=") {
-			hasSettingsArg = true
-		}
-	}
-	launchArgs := append([]string{agent}, cleanRespArgs...)
 	if agent == "claude" {
-		return claudeEffortArgs(append(launchArgs, args...), len(launchArgs), respEffort)
-	} else if agent == "codex" {
-		launchArgs = insertBeforeDashDash(launchArgs, codexProviderArgs(append(slices.Clone(cleanRespArgs), args...), respEnv, codexCatalog))
-		if respModel != "" && !hasModelArg {
-			launchArgs = insertBeforeDashDash(launchArgs, []string{"-m", respModel})
-		}
-	} else if agent == "agy" {
-		if respModel != "" && !hasModelArg {
-			launchArgs = append(launchArgs, "--model", respModel)
-		}
-		// The provider this launcher's channel implies goes to this process only, never to agy's settings.json; a
-		// --settings the arguments carry (a pane's own, or a model run's settings file, which names it) is kept.
-		if provider := agyLauncherProvider(respEnv); provider != "" && !hasSettingsArg {
-			launchArgs = append(launchArgs, "--settings", agyProviderSettings(provider))
-		}
+		launchArgs, _, _, _, _ := agentexec.PrepareManagedLaunchArgs(agent, args, respArgs, respModel, agentexec.WithoutModelArgs)
+		return claude.EffortArgs(append(launchArgs, args...), len(launchArgs), respEffort)
 	}
-	return append(launchArgs, args...)
-}
-
-func claudeEffortArgs(argv []string, callerStart int, effort string) []string {
-	if effort == "" {
-		return argv
-	}
-	for i, arg := range argv {
-		if arg == "--" {
-			callerStart = min(i, callerStart)
-			break
-		}
-		if arg == "--effort" || strings.HasPrefix(arg, "--effort=") {
-			return argv
-		}
-	}
-	return slices.Insert(argv, callerStart, "--effort", effort)
+	return codexstart.BuildManagedLaunchArgv(agent, args, respArgs, respEffort, respModel,
+		agentexec.WithoutModelArgs,
+		func(merged []string) []string { return codexProviderArgs(merged, respEnv, codexCatalog) },
+		codexValueFlags,
+		func() string {
+			if provider := agyLauncherProvider(respEnv); provider != "" {
+				return agyProviderSettings(provider)
+			}
+			return ""
+		})
 }
 
 // codexProviderArgs point a managed Codex launcher's codex at its gateway: a model provider of Persona's own, read
@@ -1003,19 +962,8 @@ func claudeEffortArgs(argv []string, callerStart int, effort string) []string {
 // what they always were.
 func codexProviderArgs(args, env []string, catalog string) []string {
 	base := envValue(env, "OPENAI_BASE_URL")
-	if base == "" {
+	if base == "" || modelpool.ChoosesProvider(args) {
 		return nil
-	}
-	if modelpool.ChoosesProvider(args) { // the same reading as a model run's (#37664)
-		return nil
-	}
-	q := func(s string) string { b, _ := json.Marshal(s); return string(b) } // a JSON string is a TOML basic string
-	provider := "{name=" + q("Persona launcher") + ",base_url=" + q(base) + `,wire_api="responses"`
-	if envValue(env, "OPENAI_API_KEY") != "" {
-		provider += `,env_key="OPENAI_API_KEY"`
-		if catalog != "" { // keyless, codex would not fetch it and would list nothing
-			provider += ",model_catalog_url=" + q(catalog)
-		}
 	}
 	bindings := codexHeaderBindings(env)
 	if modelhttp.OpenCodeGo(base) && envValue(env, openCodeSessionEnv) != "" {
@@ -1030,19 +978,7 @@ func codexProviderArgs(args, env []string, catalog string) []string {
 			bindings[modelhttp.OpenCodeSessionHeader] = openCodeSessionEnv
 		}
 	}
-	if len(bindings) > 0 {
-		names := make([]string, 0, len(bindings))
-		for name := range bindings {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		entries := make([]string, 0, len(names))
-		for _, name := range names {
-			entries = append(entries, q(name)+"="+q(bindings[name]))
-		}
-		provider += `,env_http_headers={` + strings.Join(entries, ",") + `}`
-	}
-	return []string{"-c", `model_provider="persona-launcher"`, "-c", "model_providers.persona-launcher=" + provider + "}"}
+	return codexstart.ProviderArgs(base, envValue(env, "OPENAI_API_KEY") != "", catalog, bindings)
 }
 
 // codexValueFlags are Codex's options that take the next argument as their value, so that value is no option itself.
@@ -1155,11 +1091,17 @@ func (n *Node) launcherEnv(name string) map[string]any {
 			out["disable_one_million_suffix"] = true
 		}
 	}
-	if effort := launcherDefaultEffort(l); effort != "" {
-		out["effort"] = effort
-		if ids := noEffortModels(l); len(ids) > 0 { // the models it is not passed for (launchEffort)
-			out["no_effort"] = ids
-		}
+	// The launcher's own effort is the default for every session model; an empty one follows the session model's
+	// DefaultEffort (model_default_efforts, launchEffort). Either can be withheld for a no_effort model.
+	modelEfforts := modelswitch.ModelEffortDefaultsFor(l)
+	if l.Effort != "" {
+		out["effort"] = l.Effort
+	}
+	if len(modelEfforts) > 0 {
+		out["model_default_efforts"] = modelEfforts
+	}
+	if (l.Effort != "" || len(modelEfforts) > 0) && len(noEffortModels(l)) > 0 { // the models it is not passed for (launchEffort)
+		out["no_effort"] = noEffortModels(l)
 	}
 	if limits := outputLimits(l); limits != nil && l.AgentType() == "claude" { // the session model's limit (sessionOutput)
 		out["max_output_tokens"] = limits
@@ -1194,7 +1136,7 @@ func (n *Node) launcherDefinition(ctx context.Context, name string) (string, err
 	if runtime.GOOS == "windows" {
 		script = "(Get-Command -Name " + powerShellQuote(name) + " -ErrorAction Stop).Definition"
 	}
-	out, err := loginShell(ctx, script).Output()
+	out, err := oneShot(loginShell(ctx, script)).Output()
 	if err != nil && len(out) == 0 {
 		return "", fmt.Errorf("no launcher %s on this machine", name)
 	}

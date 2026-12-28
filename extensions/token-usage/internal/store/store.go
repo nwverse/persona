@@ -17,8 +17,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"github.com/nwverse/persona-extensions/pluginkit"
 )
 
 const (
@@ -33,7 +34,36 @@ const (
 	// MinuteDays keeps minute resolution for the hub's rolling week of history. Seven 24-hour periods can
 	// touch nine calendar dates when the hub's clock moves forward for daylight saving time.
 	MinuteDays = 9
+
+	maxUsageBytes int64 = 64 << 20
+	maxMetaBytes  int64 = 64 << 10
 )
+
+// ErrFileTooLarge is returned by ReadFileBounded when a file exceeds its size limit.
+var ErrFileTooLarge = errors.New("file exceeds size limit")
+
+// ReadFileBounded reads at most maxBytes from path, rejecting larger files without unbounded allocation.
+func ReadFileBounded(path string, maxBytes int64) ([]byte, error) {
+	if maxBytes < 0 {
+		return nil, ErrFileTooLarge
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err == nil && info.Mode().IsRegular() && info.Size() > maxBytes {
+		return nil, ErrFileTooLarge
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, ErrFileTooLarge
+	}
+	return raw, nil
+}
 
 // Bucket counts the four kinds of tokens and the replies for one model and launcher on one machine.
 // Minute is the bucket's start in Unix seconds. On an hourly day it is the start of the clock-hour bucket.
@@ -126,18 +156,53 @@ func (s *Store) Merge(machine string, buckets []Bucket, loc *time.Location) (int
 	}
 	changed := 0
 	err := s.Update(loc, func(st *State) (bool, error) {
+		if len(buckets) == 0 {
+			return false, nil
+		}
 		oldest := windowStart(newestDay(st), KeepDays)
 		byDay := map[string]int{}
+		indexes := map[string]map[key]int{}
+		keyDates := map[key][]string{}
 		for i, d := range st.Days {
-			if d.Machine == machine {
-				byDay[d.Date] = i
+			if d.Machine != machine {
+				continue
 			}
+			byDay[d.Date] = i
+			if d.Hourly {
+				continue
+			}
+			idx := make(map[key]int, len(d.Buckets))
+			for j, stored := range d.Buckets {
+				sk := keyOf(stored)
+				idx[sk] = j
+				keyDates[sk] = append(keyDates[sk], d.Date)
+			}
+			indexes[d.Date] = idx
+		}
+		removeFromDay := func(dayDate string, k key) bool {
+			dayIdx, ok := byDay[dayDate]
+			if !ok || st.Days[dayIdx].Hourly {
+				return false
+			}
+			idx := indexes[dayDate]
+			pos, exists := idx[k]
+			if !exists {
+				return false
+			}
+			day := &st.Days[dayIdx]
+			day.Buckets = append(day.Buckets[:pos], day.Buckets[pos+1:]...)
+			delete(idx, k)
+			for storedKey, j := range idx {
+				if j > pos {
+					idx[storedKey] = j - 1
+				}
+			}
+			return true
 		}
 		last := make(map[key]int, len(buckets))
 		for i, b := range buckets {
 			last[keyOf(b)] = i
 		}
-		indexes := map[string]map[key]int{}
 		for i, b := range buckets {
 			k := keyOf(b)
 			if b.Minute <= 0 || last[k] != i {
@@ -147,47 +212,54 @@ func (s *Store) Merge(machine string, buckets []Bucket, loc *time.Location) (int
 			if date < oldest {
 				continue
 			}
+			if dayIdx, ok := byDay[date]; ok && st.Days[dayIdx].Hourly {
+				continue
+			}
+			bucketChanged := false
+			if prevDates := keyDates[k]; len(prevDates) > 0 {
+				for _, otherDate := range prevDates {
+					if otherDate == date {
+						continue
+					}
+					if removeFromDay(otherDate, k) {
+						bucketChanged = true
+					}
+				}
+				delete(keyDates, k)
+			}
 			zero := b.Total() == 0 && b.Requests == 0
 			dayIndex, ok := byDay[date]
 			if !ok {
 				if zero {
+					if bucketChanged {
+						changed++
+					}
 					continue
 				}
 				st.Days = append(st.Days, Day{Date: date, Machine: machine})
 				dayIndex = len(st.Days) - 1
 				byDay[date] = dayIndex
+				indexes[date] = map[key]int{}
 			}
 			d := &st.Days[dayIndex]
-			if d.Hourly {
-				continue
-			}
 			index := indexes[date]
-			if index == nil {
-				index = make(map[key]int, len(d.Buckets))
-				for j, stored := range d.Buckets {
-					index[keyOf(stored)] = j
-				}
-				indexes[date] = index
-			}
 			pos, exists := index[k]
 			switch {
 			case zero && exists:
-				d.Buckets = append(d.Buckets[:pos], d.Buckets[pos+1:]...)
-				delete(index, k)
-				for storedKey, j := range index {
-					if j > pos {
-						index[storedKey] = j - 1
-					}
+				if removeFromDay(date, k) {
+					bucketChanged = true
 				}
-				changed++
 			case zero:
 				// An empty correction for an unknown minute has nothing to delete.
 			case !exists:
 				index[k] = len(d.Buckets)
 				d.Buckets = append(d.Buckets, b)
-				changed++
+				bucketChanged = true
 			case d.Buckets[pos] != b:
 				d.Buckets[pos] = b
+				bucketChanged = true
+			}
+			if bucketChanged {
 				changed++
 			}
 		}
@@ -333,10 +405,12 @@ func (s *Store) read() (raw []byte, ok bool, err error) {
 	if s.dir == "" {
 		return s.mem, s.mem != nil, nil
 	}
-	raw, err = os.ReadFile(s.path())
+	raw, err = ReadFileBounded(s.path(), maxUsageBytes)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil, false, nil
+	case errors.Is(err, ErrFileTooLarge):
+		return nil, false, refuse(s.path(), "超过大小限制", nil)
 	case err != nil:
 		return nil, false, fmt.Errorf("无法读取用量文件 %s：%w", s.path(), err)
 	}
@@ -345,33 +419,11 @@ func (s *Store) read() (raw []byte, ok bool, err error) {
 
 // writeAtomic writes data to a temporary file beside path, syncs it and renames it over path. The file is created
 // with mode 0600.
-func writeAtomic(path string, data []byte) (err error) {
-	if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+func writeAtomic(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil {
-			_ = tmp.Close()
-			_ = os.Remove(tmp.Name())
-		}
-	}()
-	if _, err = tmp.Write(data); err != nil {
-		return err
-	}
-	if err = tmp.Sync(); err != nil {
-		return err
-	}
-	if err = tmp.Close(); err != nil {
-		return err
-	}
-	if err = os.Rename(tmp.Name(), path); err != nil {
-		return err
-	}
-	return nil
+	return pluginkit.WriteFileAtomic(path, data, 0o600)
 }
 
 // LockDir serializes usage and budget writers across processes. The lock file stays in place
@@ -387,24 +439,14 @@ func LockDir(dir string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := flock(f, syscall.LOCK_EX); err != nil {
+	if err := lockFile(f); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
 	return func() {
-		_ = flock(f, syscall.LOCK_UN)
+		_ = unlockFile(f)
 		_ = f.Close()
 	}, nil
-}
-
-// flock applies a flock operation and retries when a signal interrupts it.
-func flock(f *os.File, how int) error {
-	for {
-		err := syscall.Flock(int(f.Fd()), how)
-		if !errors.Is(err, syscall.EINTR) {
-			return err
-		}
-	}
 }
 
 func (s *Store) path() string { return filepath.Join(s.dir, fileName) }
@@ -451,7 +493,7 @@ func Resolve(flag string) (string, error) {
 	if loc == "" {
 		return "", errors.New(noConfig)
 	}
-	if raw, err := os.ReadFile(loc); err == nil {
+	if raw, err := ReadFileBounded(loc, maxMetaBytes); err == nil {
 		if dir := strings.TrimSpace(string(raw)); dir != "" {
 			if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
 				return dir, nil
@@ -461,7 +503,7 @@ func Resolve(flag string) (string, error) {
 	return filepath.Join(filepath.Dir(loc), dataSub), nil
 }
 
-// Remember writes the data directory to the locator file. It is best effort: failures are ignored.
+// Remember writes the data directory to the locator file atomically. It is best effort: failures are ignored.
 func Remember(dir string) {
 	loc := Locator()
 	if dir == "" || loc == "" {
@@ -470,11 +512,11 @@ func Remember(dir string) {
 	if err := os.MkdirAll(filepath.Dir(loc), 0o700); err != nil {
 		return
 	}
-	_ = os.WriteFile(loc, []byte(dir+"\n"), 0o600)
+	_ = pluginkit.WriteFileAtomic(loc, []byte(dir+"\n"), 0o600)
 }
 
-// RememberZone writes the IANA name of the hub's time zone to the zone file in dir, so that `token-usage mcp` counts
-// days the same way as the hub-run extension. It is best effort: failures are ignored.
+// RememberZone writes the IANA name of the hub's time zone to the zone file in dir atomically, so that
+// `token-usage mcp` counts days the same way as the hub-run extension. It is best effort: failures are ignored.
 func RememberZone(dir, name string) {
 	if dir == "" || name == "" {
 		return
@@ -482,12 +524,12 @@ func RememberZone(dir, name string) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
-	_ = os.WriteFile(filepath.Join(dir, zoneFile), []byte(name+"\n"), 0o600)
+	_ = pluginkit.WriteFileAtomic(filepath.Join(dir, zoneFile), []byte(name+"\n"), 0o600)
 }
 
 // Zone reads the hub's time zone from the zone file in dir. Without a readable record it is the local zone.
 func Zone(dir string) *time.Location {
-	raw, err := os.ReadFile(filepath.Join(dir, zoneFile))
+	raw, err := ReadFileBounded(filepath.Join(dir, zoneFile), maxMetaBytes)
 	if err != nil {
 		return time.Local
 	}

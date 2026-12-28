@@ -44,7 +44,14 @@ func sendTimeout(s *proto.Session) time.Duration {
 }
 
 func newHubClient(base, token string) *hubClient {
-	return &hubClient{url: strings.TrimRight(base, "/"), token: token, http: &http.Client{}}
+	// No Client.Timeout: calls are bounded by per-request context deadlines (callTimeout by default,
+	// up to sendTimeout for resuming conversations). Refuses redirects so the hub Bearer token is
+	// never forwarded across hosts; nil Transport uses http.DefaultTransport (proxy, dial/TLS/idle timeouts).
+	return &hubClient{
+		url:   strings.TrimRight(base, "/"),
+		token: token,
+		http:  &http.Client{CheckRedirect: ext.NoRedirectCheck},
+	}
 }
 
 // hubError is a call the hub refused: its status, and what its body says (apierr's error, code, delivered, and a

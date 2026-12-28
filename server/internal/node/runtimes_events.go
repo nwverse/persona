@@ -159,7 +159,7 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 		n.runtimeLiveEvent(h, params)
 	case "interaction.cancel":
 		if n.peer != nil {
-			_ = n.peer.Notify("interaction.cancel", params)
+			_ = n.peer.Notify("interaction.cancel", n.activeAskTable().CancelNotice(params))
 		}
 	}
 }
@@ -180,7 +180,7 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 	return (*Node)(nil).normalizeRuntimeRowsWithForkDenied(h, list, preview, nil)
 }
 
-func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.Session, preview func(id, text string) string, forkDenied map[string]bool) []proto.Session {
+func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.Session, preview func(id, text string) string, forkDenied map[string]bool) (rows []proto.Session) {
 	var prevUpdated map[string]time.Time
 	hasZeroUpdated := slices.ContainsFunc(list, func(s proto.Session) bool { return s.UpdatedAt.IsZero() })
 	h.mu.Lock()
@@ -193,6 +193,7 @@ func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.S
 	if label == "" {
 		label = rt
 	}
+	defer runtimeextras.IndependentTurns(list, !daemon && !caps.RemoteAgent && caps.CheckIdle).Apply(&rows)
 	noSendReason := label + " 没有开放从手机发消息"
 	_, engine := engineRuntimes[rt]
 	ownWorkspaces := engine && caps.Workspaces && !daemon
@@ -365,7 +366,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 		}
 	}
 	if h.assistantEnvironment() && ix.Kind == proto.IxPermission && strings.EqualFold(ix.ToolName, "Bash") && isAsstSession {
-		requestMode := runtimeextras.AssistantCommandRequestMode(rt == agyRuntimeID, ix.SessionID == assistantSid, interactionPermissionMode)
+		requestMode := runtimeextras.AssistantCommandRequestMode(localAgyCompactionRuntime(h), ix.SessionID == assistantSid, interactionPermissionMode)
 		if resAny, handled, err := n.runtimeAssistantCommandGate(ctx, ix, assistantSid, sessionCwd, execCwd, hasRow, s, requestMode); handled || err != nil {
 			res, _ := resAny.(proto.Resolution)
 			res, _, err = recheckRO(res, err)

@@ -69,8 +69,8 @@ function settingIcon(id:string):Resource {
     case 'phone_settings_advanced': return $r('sys.symbol.slider_horizontal_2');
     case 'storage': return $r('sys.symbol.doc_plaintext');
     case 'about': return $r('sys.symbol.info_circle');
-    case 'phone_knowledge_selection':
-    case 'memory': return $r('sys.symbol.book');
+    case 'phone_knowledge_selection': return $r('sys.symbol.book');
+    case 'memory': return $r('sys.symbol.lightbulb');
     case 'phone_meeting_options': return Symbols.calendar;
     case 'phone_agent_folders':
     case 'phone_claude_config':
@@ -339,7 +339,7 @@ export struct SettingsDirectory {
     return listed.concat(LOCAL_SEARCH_ROUTES.filter((id:string)=>!listed.includes(id) && settingLabel(id,this.label).toLocaleLowerCase()===query));
   }
   private rows(group:string):string[] {
-    const screens=this.model.machines.some((machine:ResourceRow):boolean=>{
+    const screens=this.model.screenShareModuleAllowed() && this.model.machines.some((machine:ResourceRow):boolean=>{
       const data=machine.data();
       return ['computer','browser'].some((service:string):boolean=>{
         const capability=Wire.object(data,service);
@@ -461,7 +461,7 @@ export struct SettingsDirectory {
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontWeight(FontWeight.Medium).fontColor(Colors.link).maxLines(1)
-          SymbolGlyph($r('sys.symbol.chevron_down')).fontSize('12vp').fontColor([Colors.tertiary]).accessibilityLevel('no')
+          SymbolGlyph($r('sys.symbol.chevron_down')).fontSize('12vp').fontColor([Colors.secondary]).accessibilityLevel('no')
         }
         .padding(this.environment.fontScale >= 1.3 ? {left:8,right:6,top:4,bottom:4} : {left:10,right:8,top:5,bottom:5})
         .backgroundColor(Colors.control)
@@ -665,7 +665,7 @@ export struct PhoneSettingsOptions {
   }
   build() {
     if (this.page === 'phone_agent_templates') {
-      PhoneAgentSettingsPage({ model: this.model, page: this.page, elevated: this.elevated, onTemplateApplied: () => this.onTemplateApplied() })
+      PhoneAgentSettingsPage({ model: this.model, page: this.page, elevated: this.elevated, onTemplateApplied: () => this.onTemplateApplied(), onOpenPage: (nextPage: string) => this.onOpen(nextPage) })
     } else List() {
       if (this.page === 'phone_agent_options') {
         PhoneDefaultPermissionSection({model:this.model,elevated:this.elevated,emptyInset:17.5})

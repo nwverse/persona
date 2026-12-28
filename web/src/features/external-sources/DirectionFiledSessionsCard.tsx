@@ -1,8 +1,8 @@
-// Lazy "Added here" card on DirectionDetail (#11516, #22441): reads GET /api/v1/assistant/directions/{id},
-// displays first 5 sessions + "Show all N", standing wording, source badge, deep links, and row actions with Undo.
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+// Lazy "Added here" card on DirectionDetail (#11516, #22441, #44826): reads GET /api/v1/assistant/directions/{id},
+// displays first 5 sessions + "Show all N", standing wording, source badge, and deep links (read-only after manual direction filing retirement).
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
-import { ApiError, errorText } from "../../lib/api";
+import { ApiError, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import {
   filedSessionRoute,
   filedSessionStanding,
@@ -13,7 +13,6 @@ import {
   type DirectionDetailRead,
   type FiledSessionStanding,
 } from "../../lib/direction-sessions";
-import type { DirectionFiledSession } from "../../lib/direction-tree";
 import { ago } from "../../lib/format";
 import { stampedHeaders } from "../../lib/manager-choice";
 import { href, onLinkClick } from "../../lib/router";
@@ -21,19 +20,13 @@ import { useAgentSessions } from "../../lib/sessions";
 import { stateName } from "../../lib/state-labels";
 import { onHubEvent, useStore } from "../../lib/store";
 import type { Session } from "../../lib/types";
-import { Button, cx, IconButton, Loading, Menu, useNow, type MenuItem } from "../../ui/atoms";
+import { Button, cx, IconButton, Loading, useNow } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
-import { lazyDialog } from "../../views/LazyOverlay";
-import { runDirectionMove } from "../../views/MoveToDirectionDialog";
 import { RowFailed } from "../../views/settings/SettingsParts";
 
 /** Matches iOS `DirectionPageLogic.firstCount = 5` (DESIGN_SYSTEM §3.4 long list on a detail page). */
 export const DIRECTION_FILED_FIRST_COUNT = 5;
-
-const MoveToDirectionDialog = memo(
-  lazyDialog(() => import("../../views/MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog)),
-);
 
 const NO_CONVERSATIONS: readonly Session[] = [];
 
@@ -80,17 +73,42 @@ export function DirectionFiledSessionsCard({
   const agentSessions = useAgentSessions();
   const conversations = useStore((s) => s.assistant?.conversations ?? NO_CONVERSATIONS);
   const now = useNow(60_000);
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const scope = `${owner}\0${id}\0${manager ?? ""}`;
 
-  const [detail, setDetail] = useState<DirectionDetailRead | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<unknown>(undefined);
-  const [gone, setGone] = useState(false);
-  const [showAll, setShowAll] = useState(false);
-  const [collapsed, setCollapsed] = useState(false);
-  const [rowMenu, setRowMenu] = useState<{ session: DirectionFiledSession; anchor: HTMLElement } | null>(null);
-  const [moveTarget, setMoveTarget] = useState<Pick<Session, "machine_id" | "session_id" | "title"> | null>(null);
+  const [readState, setReadState] = useState<{
+    scope: string;
+    detail: DirectionDetailRead | null;
+    loading: boolean;
+    error: unknown;
+    gone: boolean;
+  }>({ scope, detail: null, loading: true, error: undefined, gone: false });
+  const [uiState, setUiState] = useState<{ scope: string; showAll: boolean; collapsed: boolean }>({
+    scope,
+    showAll: false,
+    collapsed: false,
+  });
+
+  const detail = readState.scope === scope ? readState.detail : null;
+  const loading = readState.scope === scope ? readState.loading : true;
+  const error = readState.scope === scope ? readState.error : undefined;
+  const gone = readState.scope === scope ? readState.gone : false;
+  const showAll = uiState.scope === scope ? uiState.showAll : false;
+  const collapsed = uiState.scope === scope ? uiState.collapsed : false;
+  const setShowAll = (next: boolean | ((v: boolean) => boolean)) =>
+    setUiState((prev) => {
+      const base = prev.scope === scope ? prev : { scope, showAll: false, collapsed: false };
+      return { ...base, showAll: typeof next === "function" ? next(base.showAll) : next };
+    });
+  const setCollapsed = (next: boolean | ((v: boolean) => boolean)) =>
+    setUiState((prev) => {
+      const base = prev.scope === scope ? prev : { scope, showAll: false, collapsed: false };
+      return { ...base, collapsed: typeof next === "function" ? next(base.collapsed) : next };
+    });
 
   const seqRef = useRef(0);
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
   const abortRef = useRef<AbortController | null>(null);
   const onDetailLoadedRef = useRef(onDetailLoaded);
   onDetailLoadedRef.current = onDetailLoaded;
@@ -102,47 +120,68 @@ export function DirectionFiledSessionsCard({
     const ac = new AbortController();
     abortRef.current = ac;
     const seq = ++seqRef.current;
-    setLoading(true);
-    setError(undefined);
-    setGone(false);
+    const requestOwner = owner;
+    const requestScope = scope;
+    setReadState((prev) =>
+      prev.scope === requestScope
+        ? { ...prev, loading: true, error: undefined }
+        : { scope: requestScope, detail: null, loading: true, error: undefined, gone: false },
+    );
     const reader = readDetail
       ? readDetail(id, ac.signal)
       : readDirectionDetail(id, { signal: ac.signal, headers });
     reader.then(
       (res) => {
-        if (seq !== seqRef.current) return;
-        setDetail(res);
-        setLoading(false);
-        setError(undefined);
+        if (
+          ac.signal.aborted ||
+          seq !== seqRef.current ||
+          scopeRef.current !== requestScope ||
+          credentialOwner() !== requestOwner
+        ) {
+          return;
+        }
+        setReadState({ scope: requestScope, detail: res, loading: false, error: undefined, gone: false });
         onDetailLoadedRef.current?.(res);
       },
       (err: unknown) => {
-        if (ac.signal.aborted || seq !== seqRef.current) return;
-        setLoading(false);
+        if (
+          ac.signal.aborted ||
+          seq !== seqRef.current ||
+          scopeRef.current !== requestScope ||
+          credentialOwner() !== requestOwner
+        ) {
+          return;
+        }
         if (err instanceof ApiError && err.status === 404 && err.code === "direction_not_found") {
-          setGone(true);
+          setReadState({ scope: requestScope, detail: null, loading: false, error: undefined, gone: true });
           return;
         }
         if (isDirectionSessionsRouteMissing(err)) {
-          setError(undefined);
+          setReadState((prev) =>
+            prev.scope === requestScope
+              ? { ...prev, loading: false, error: undefined }
+              : { scope: requestScope, detail: null, loading: false, error: undefined, gone: false },
+          );
           return;
         }
-        setError(err);
+        setReadState((prev) =>
+          prev.scope === requestScope
+            ? { ...prev, loading: false, error: err }
+            : { scope: requestScope, detail: null, loading: false, error: err, gone: false },
+        );
       },
     );
-  }, [id, headers, readDetail]);
+  }, [id, owner, scope, headers, readDetail]);
 
   useEffect(() => {
-    setDetail(null);
-    setShowAll(false);
-    setCollapsed(false);
-    setRowMenu(null);
-    setMoveTarget(null);
+    setReadState({ scope, detail: null, loading: true, error: undefined, gone: false });
+    setUiState({ scope, showAll: false, collapsed: false });
     load();
     return () => {
+      seqRef.current += 1;
       abortRef.current?.abort();
     };
-  }, [load]);
+  }, [scope, load]);
 
   // Re-read on hub reconnect (hello) and after any move made in this browser that touches this direction.
   useEffect(() => {
@@ -164,34 +203,6 @@ export function DirectionFiledSessionsCard({
   const sessions = detail?.sessions ?? [];
   const ended = Boolean(detail?.ended_at);
   const visibleSessions = collapsed ? [] : showAll ? sessions : sessions.slice(0, DIRECTION_FILED_FIRST_COUNT);
-
-  const menuItems: MenuItem[] = useMemo(() => {
-    if (!rowMenu || ended) return [];
-    const s = rowMenu.session;
-    const live = liveByKey.get(`${s.machine_id}/${s.session_id}`) ?? conversations.find((c) => c.session_id === s.session_id);
-    const title = filedSessionTitle(s, live, t("direction-sessions.agent_fallback"));
-    return [
-      {
-        key: "move-other",
-        label: t("direction-sessions.move_to_other"),
-        icon: "folder",
-        onSelect: () => setMoveTarget({ machine_id: s.machine_id, session_id: s.session_id, title }),
-      },
-      {
-        key: "remove",
-        label: t("direction-sessions.remove_from_direction"),
-        icon: "x",
-        onSelect: () => {
-          void runDirectionMove({
-            machineId: s.machine_id,
-            sessionId: s.session_id,
-            target: "",
-            headers,
-          });
-        },
-      },
-    ];
-  }, [rowMenu, ended, liveByKey, conversations, headers]);
 
   if (gone) {
     return (
@@ -308,18 +319,6 @@ export function DirectionFiledSessionsCard({
                     )}
                   </span>
                 </a>
-                {!ended && (
-                  <IconButton
-                    icon="more"
-                    label={t("direction-sessions.row_actions", { title })}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const anchor = e.currentTarget;
-                      setRowMenu((cur) => (cur?.anchor === anchor ? null : { session: s, anchor }));
-                    }}
-                    className="mr-1 shrink-0"
-                  />
-                )}
               </li>
             );
           })}
@@ -340,23 +339,6 @@ export function DirectionFiledSessionsCard({
           </Button>
         </div>
       )}
-
-      {rowMenu && (
-        <Menu
-          anchor={rowMenu.anchor}
-          onClose={() => setRowMenu(null)}
-          align="right"
-          items={menuItems}
-        />
-      )}
-
-      <MoveToDirectionDialog
-        open={Boolean(moveTarget)}
-        session={moveTarget}
-        currentDirectionId={id}
-        headers={headers}
-        onClose={() => setMoveTarget(null)}
-      />
     </section>
   );
 }

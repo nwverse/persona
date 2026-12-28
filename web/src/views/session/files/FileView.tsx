@@ -6,16 +6,9 @@ import { api, ApiError, enc, errorText, fileDownloadURL, fileThumbURL, isAbort }
 import { downloadHubFile, isHubApiURL, useSignedURL } from "../../../lib/url-sign";
 import { moduleOn, useModuleStates } from "../../../core/module-host";
 import { ModuleFilePreview } from "../../../core/ModuleFilePreview";
-import {
-  dirName,
-  extOf,
-  fileName,
-  isMachineRef,
-  joinPath,
-  linkLine,
-  resolveRef,
-  type FileContent,
-} from "../../../lib/files";
+import { dirName, extOf, fileName, joinPath, type FileContent } from "../../../lib/files";
+import { isMachineRef, resolveRef } from "../../../lib/machine-refs";
+import { linkLine } from "../../../lib/file-links";
 import { markdownChunks, simplifyHTML } from "../../../lib/markdown-doc";
 import {
   base64Bytes,
@@ -26,7 +19,8 @@ import {
 } from "../../../lib/file-panels";
 import { extendStates, languageOf, lexLine, type Lang, type LexState, type Token } from "../../../lib/files-syntax";
 import { addCodeComment, commentKey, markedLines } from "../../../lib/comment-target";
-import { codeQuote, rangeLabel, relativeTo, type MarkdownAnchor } from "../../../lib/comments";
+import { rangeLabel, relativeTo, type MarkdownAnchor } from "../../../lib/comments";
+import { codeQuote } from "../../../lib/comments-code";
 import { useQuotes } from "../../../lib/drafts";
 import { bytes, shortPath, WINDOWS_PATH } from "../../../lib/format";
 import { Button, copyText, cx, IconButton, Loading, toast } from "../../../ui/atoms";
@@ -35,7 +29,7 @@ import { Markdown } from "../../../ui/Markdown";
 import { MarkdownFileImages, MarkdownFileLinks, type MarkdownImageProps } from "../../../ui/markdown-context";
 import { SignedImg } from "../../../ui/SignedImg";
 import { ImageViewer, type ViewerImage } from "../../chat/ImageViewer";
-import { useImagePinch, viewTransform } from "./image-pinch";
+import { useImagePinch, viewStyle } from "./image-pinch";
 import { PanelHeader, type PanelHeaderTitleButton } from "../../../ui/PanelHeader";
 import { TOKEN_CLASS } from "./file-data";
 import { GutterNumber, LineBox, useLinePick, type LinePick } from "./LineComment";
@@ -988,7 +982,7 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source, keep }: 
             {n}
           </span>
         ))}
-        {/* toggles wrapping within the current code preview */}
+        {/* Code previews share this wrapping preference in browser storage. */}
         <button
           type="button"
           aria-label={t("ui-markdown.toggle_wrap")}
@@ -1352,7 +1346,6 @@ export function ImageView({ file, src: original, fallback }: { file: FileContent
         style={{ backgroundImage: "conic-gradient(var(--field) 25%, var(--inset) 0 50%, var(--field) 0 75%, var(--inset) 0)", backgroundSize: "20px 20px" }}
         {...pinch.handlers}
       >
-        {/* opens the currently previewed image at full size */}
         <button
           type="button"
           // zoomed, a click ends a drag; at fit it opens the full-screen viewer as before
@@ -1369,7 +1362,7 @@ export function ImageView({ file, src: original, fallback }: { file: FileContent
               onLoad={(e) => setDims([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight])}
               onError={failed}
               className="block max-h-full max-w-full origin-top-left shadow-hairline"
-              style={{ ...(dims && scale > 1 ? { width: dims[0] * scale, imageRendering: "pixelated" as const } : {}), transform: viewTransform(pinch.view) }}
+              style={{ ...(dims && scale > 1 ? { width: dims[0] * scale, imageRendering: "pixelated" as const } : {}), ...viewStyle(pinch.view) }}
             />
           )}
         </button>

@@ -116,10 +116,10 @@ func (d *fleetDevs) add(id, name string) *fleetNode {
 func (d *fleetDevs) setSessions(id string, list []proto.Session) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for i := range list {
-		list[i].MachineID = id
+	d.machines[id].sessions = slices.Clone(list)
+	for i := range d.machines[id].sessions {
+		d.machines[id].sessions[i].MachineID = id
 	}
-	d.machines[id].sessions = list
 }
 
 func (d *fleetDevs) callsTo(id, method string) []json.RawMessage {
@@ -1102,16 +1102,8 @@ func (ft *fleetTest) pushesOf(kind string, n int, wait time.Duration) []Notifica
 	}
 }
 
-// endFleetQueue ends s's fleet queue (inOrder) when a synctest bubble's test ends, once the rest has settled: it lives
-// as long as the Service, and a bubble's goroutines must all end with its test.
-func endFleetQueue(t *testing.T, s *Service) {
-	t.Cleanup(func() {
-		synctest.Wait()
-		q := &s.fleet.q
-		q.once.Do(func() { q.ch = make(chan func()) }) // never started: none may start now
-		close(q.ch)
-	})
-}
+// The event worker exits on idle. Wait for the bubble's remaining activity.
+func endFleetQueue(t *testing.T, _ *Service) { t.Cleanup(synctest.Wait) }
 
 // fleetBubble runs fn on a newFleetTestNoStore in a synctest bubble, where the finished push's delay and the windows
 // pushesOf waits pass on the bubble's clock: a window that is to see no push ends only once nothing in the bubble can

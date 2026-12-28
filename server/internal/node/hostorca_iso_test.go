@@ -39,6 +39,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -205,7 +206,7 @@ func TestOrcaIsolatedWorktreeCreateRemove(t *testing.T) {
 	if w == nil {
 		t.Fatalf("Orca does not list the new worktree at %s as one Persona may remove", created.Path)
 	}
-	n := &Node{home: o.Home, paths: map[string]string{}, agents: map[string]host.Agent{}, panes: map[string]string{},
+	n := &Node{home: o.Home, paths: map[string]string{}, panes: panes.PaneBookWithRows(map[string]host.Agent{}, nil),
 		panePIDs: map[string]panePID{}, state: newState(), cdirs: newClaudeDirs()}
 	n.hosts = host.NewRegistry(o.h)
 	res, done, err := n.orcaAgentWorktreeRemove(ctx, o.h, w, false, false)
@@ -218,6 +219,14 @@ func TestOrcaIsolatedWorktreeCreateRemove(t *testing.T) {
 	if out := o.Git(t, o.Repo, "branch", "--list", "iso-wt"); !strings.Contains(out, "iso-wt") {
 		t.Fatalf("the branch was not kept: %q", out)
 	}
+}
+
+func TestOrcaIsolatedGroupedWorktree(t *testing.T) {
+	o := startOrcaIso(t)
+	n := o.node(t)
+	o.CheckGroupedWorktree(t, func(method string, p map[string]any) (map[string]any, error) {
+		return request(t, n, method, p)
+	}, func() map[string]proto.Workspace { return catalog(t, n) })
 }
 
 // #19323: a worktree pinned with Orca's own Pin (worktree.set {isPinned}, which the test sends as Orca's sidebar would)
@@ -277,7 +286,7 @@ func TestOrcaIsolatedFitAndGiveBack(t *testing.T) {
 	}
 
 	// Through the node: a drive fits it and keeps the record; letting go gives the size back and drops the record.
-	n := &Node{home: o.Home, dir: filepath.Join(o.Root, "node"), agents: map[string]host.Agent{}, state: newState()}
+	n := &Node{home: o.Home, dir: filepath.Join(o.Root, "node"), panes: panes.PaneBookWithRows(map[string]host.Agent{}, nil), state: newState()}
 	n.hosts = host.NewRegistry(o.h)
 	id := "pane:" + shell.Pane.String()
 	out, err := n.termManager().Fit(ctx, id, o.h, shell.Pane, termhost.NewControlRequest(60, 20, false, true))
@@ -398,7 +407,7 @@ func TestOrcaIsolatedFolderProjectWorktree(t *testing.T) {
 	}
 	o.terminalGone(t, "the task's terminal closed", func(term orcart.Terminal) bool { return term.PaneKey() == tab.Pane.ID })
 
-	n := &Node{home: o.Home, paths: map[string]string{}, agents: map[string]host.Agent{}, panes: map[string]string{},
+	n := &Node{home: o.Home, paths: map[string]string{}, panes: panes.PaneBookWithRows(map[string]host.Agent{}, nil),
 		panePIDs: map[string]panePID{}, state: newState(), cdirs: newClaudeDirs()}
 	n.hosts = host.NewRegistry(o.h)
 	res, err := n.worktreeRemove(ctx, "orca", created.Path, false, false)
@@ -439,7 +448,7 @@ func (o *orcaIso) node(t *testing.T, companion ...proto.Session) *Node {
 	}
 	n.hosts = host.NewRegistry(o.h)
 	n.eng.name = proto.EngineOrca
-	n.panes, n.panePIDs, n.modes, n.driving = map[string]string{}, map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
+	n.panePIDs, n.modes, n.driving = map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
 	n.files, n.metas, n.bgScans = map[string]*transcript.File{}, map[string]quickMeta{}, map[string]*bgScan{}
 	n.runtimes = newRuntimeRegistry()
 	c := n.runtimes.add(nil)

@@ -727,30 +727,23 @@ public nonisolated struct ExtensionNodeRuntime: Codable, Hashable, Sendable {
     }
 }
 
-/// What the program on computers asks for there: hosts it reaches, files outside its data directory, macOS's privacy
-/// permissions, or to register agents through the computer's runtime socket.
+/// What the program on computers asks for there: hosts it reaches, files outside its data directory, or macOS's
+/// privacy permissions.
 public nonisolated struct ExtensionNodePermissions: Codable, Hashable, Sendable {
     public var network: [String]?
     public var files: Bool?
     public var macosPrivacy: Bool?
-    /// Its program is an agent runtime that connects to this computer's node: the node creates a private 0600 relay
-    /// socket in the program's run directory and points PERSONA_RUNTIME_SOCKET at it, forwarding only to the node's
-    /// runtime.sock. The program must have a legal node.command. Without a signed relay ticket it is confined to an
-    /// extension-namespaced runtime id and cannot claim a built-in family.
-    public var agentRuntimes: Bool?
 
-    public init(network: [String]? = nil, files: Bool? = nil, macosPrivacy: Bool? = nil, agentRuntimes: Bool? = nil) {
+    public init(network: [String]? = nil, files: Bool? = nil, macosPrivacy: Bool? = nil) {
         self.network = network
         self.files = files
         self.macosPrivacy = macosPrivacy
-        self.agentRuntimes = agentRuntimes
     }
 
     enum CodingKeys: String, CodingKey {
         case network
         case files
         case macosPrivacy = "macos_privacy"
-        case agentRuntimes = "agent_runtimes"
     }
 
     public init(from decoder: Decoder) throws {
@@ -758,7 +751,6 @@ public nonisolated struct ExtensionNodePermissions: Codable, Hashable, Sendable 
         self.network = try? c.decodeIfPresent([String].self, forKey: .network)
         self.files = try? c.decodeIfPresent(Bool.self, forKey: .files)
         self.macosPrivacy = try? c.decodeIfPresent(Bool.self, forKey: .macosPrivacy)
-        self.agentRuntimes = try? c.decodeIfPresent(Bool.self, forKey: .agentRuntimes)
     }
 }
 
@@ -2245,7 +2237,11 @@ public nonisolated struct ExtensionRepositoryProviderItem: Codable, Hashable, Se
     /// control characters.
     public var name: String
     /// The exact host names whose addresses it reads (code.example.com): lowercase, no scheme, port, path or
-    /// wildcard, not an IP address, and not a host the built-in GitHub and GitLab read.
+    /// wildcard, not an IP address. The hosts the built-in GitHub and GitLab read are only for the extensions github
+    /// and gitlab, from the official market (the hub checks its signature). config:<field> is the host of the https
+    /// address the user writes in configuration field <field> (format uri, no default, also in permissions.network):
+    /// one that is reserved or that another extension claims is not saved, and changing the address deletes the
+    /// extension's secrets and switches it off until the user turns it on again. Hubs before it refuse the manifest.
     public var hosts: [String]
     /// What it calls the link kinds it names (each at most once; the others keep their usual words). Only relabels:
     /// the kinds stay issue and pull_request.

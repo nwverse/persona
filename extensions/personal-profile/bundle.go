@@ -177,8 +177,10 @@ func (app *vaultApp) bundleQuery(_ context.Context, r *ext.QueryRequest) (*wire.
 		return nil, err
 	}
 	// Background queries must not extend the idle unlock window.
-	if current, _ := app.snapshot(); current.service != open.service {
-		return nil, bundleError(store.ErrLocked)
+	if open.service != nil {
+		if current, _ := app.snapshot(); current.service != open.service {
+			return nil, bundleError(store.ErrLocked)
+		}
 	}
 	return &wire.UIQueryResult{Data: data}, nil
 }
@@ -241,7 +243,13 @@ func (app *vaultApp) bundleOverview(open openResult, l uiLang, rawLocale string)
 	}
 	for _, key := range []string{"name", "gender", "display_name", "phone", "email"} {
 		if f, ok := cardField(data.OwnerState, card, key); ok {
-			o.MyCard.Fields = append(o.MyCard.Fields, projectField(f, l, ""))
+			field := projectField(f, l, "")
+			// A masked name or display name still has a public greeting
+			// (display name, alias or salutation) shown as the card title.
+			if (key == "name" || key == "display_name") && field.Display == "****" && card.PublicName != "" {
+				field.Display = card.PublicName
+			}
+			o.MyCard.Fields = append(o.MyCard.Fields, field)
 		}
 	}
 	return o, nil

@@ -97,6 +97,8 @@ const {
   HTML_INLINE_MAX_IMPORT_DEPTH,
   HTML_INLINE_MAX_TOTAL_BYTES,
   inlineHTMLFileResources,
+  mimeTypeForResourcePath,
+  resolveRelativeResourcePath,
   wrapIsolatedHTMLFile
 } = await import('../entry/src/main/ets/core/HTMLFileResources.ts');
 
@@ -439,4 +441,111 @@ test('NotebookFile sanitizes HTML snippets against meta-refresh, active tags, an
   );
   assert.equal(stripNotebookHtmlToText('Visible<script>unclosed_secret()'), 'Visible');
   assert.equal(stripNotebookHtmlToText('Visible<!-- unclosed comment'), 'Visible');
+});
+
+test('HTMLFileResources handles unquoted self-closing attributes, unnormalized base dir, and decoded MIME paths', async () => {
+  assert.equal(resolveRelativeResourcePath('/workspace/sub/..', 'img/logo.png'), '/workspace/img/logo.png');
+  assert.equal(resolveRelativeResourcePath('/workspace/./sub', '../app.css'), '/workspace/app.css');
+
+  assert.equal(mimeTypeForResourcePath('/assets/logo#1.png'), 'image/png');
+  assert.equal(mimeTypeForResourcePath('/assets/logo?1.png'), 'image/png');
+  assert.equal(mimeTypeForResourcePath('/assets/v1.0/README'), 'application/octet-stream');
+  assert.equal(mimeTypeForResourcePath('/assets/.css'), 'application/octet-stream');
+
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+  const cssBytes = new TextEncoder().encode('body { color: red; }');
+  const files = new Map([
+    ['/workspace/img/logo.png', pngBytes],
+    ['/workspace/img/logo#1.png', pngBytes],
+    ['/workspace/app.css', cssBytes]
+  ]);
+  const html = '<link rel=stylesheet href=app.css/><img src=img/logo.png/><img src="img/logo%231.png?v=2"/>';
+  const res = await inlineHTMLFileResources(html, '/workspace/sub/..', async (path) => files.get(path));
+  assert.equal(res.loaded, 3);
+  assert.equal(res.missing, 0);
+  assert.ok(res.html.includes('<style>\nbody { color: red; }\n</style>'), res.html);
+  assert.ok(res.html.includes('<img src="data:image/png;base64,iVBORw=="/>'), res.html);
+  assert.equal(res.html.match(/data:image\/png;base64,iVBORw==/g)?.length, 2, res.html);
+});
+
+test('HTMLFileResources respects quoted attribute boundaries, preserves stylesheet/import media queries, and supports spaced @import paths', async () => {
+  const enc = new TextEncoder();
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+  const files = new Map([
+    ['/site/real.png', pngBytes],
+    ['/site/wrong.png', new Uint8Array([0, 0, 0, 0])],
+    ['/site/print.css', enc.encode('.only-print { display: block; }')],
+    ['/site/my styles/dark.css', enc.encode('body { background: #111; }')],
+    ['/site/main.css', enc.encode('@import "my styles/dark.css" (prefers-color-scheme: dark); @import url("print.css") print;')]
+  ]);
+
+  const html = [
+    '<link rel="stylesheet" media="print" href="print.css">',
+    '<link rel="stylesheet" href="main.css">',
+    '<img alt="fallback src=\'wrong.png\'" src="real.png">'
+  ].join('\n');
+
+  const res = await inlineHTMLFileResources(html, '/site', async (path) => files.get(path));
+  assert.equal(res.loaded, 4, res.html);
+  assert.equal(res.missing, 0, res.html);
+  // Quoted attribute value containing "src='...'" must remain untouched while the real src is inlined.
+  assert.ok(
+    res.html.includes('<img alt="fallback src=\'wrong.png\'" src="data:image/png;base64,iVBORw==">'),
+    res.html
+  );
+  // <link media="print"> preserves media on the replacement <style> tag.
+  assert.ok(res.html.includes('<style media="print">\n.only-print { display: block; }\n</style>'), res.html);
+  // Quoted @import paths with spaces load and preserve their media query via @media.
+  assert.ok(res.html.includes('@media (prefers-color-scheme: dark) {\nbody { background: #111; }\n}'), res.html);
+  assert.ok(res.html.includes('@media print {\n.only-print { display: block; }\n}'), res.html);
+});
+
+test('HTMLFileResources scans opening tags past quoted > in asset inlining and isolated CSP/viewport wrapping', async () => {
+  const enc = new TextEncoder();
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+  const files = new Map([
+    ['/site/wide.css', enc.encode('.wide { display: grid; }')],
+    ['/site/bg.png', pngBytes],
+    ['/site/chart.png', pngBytes]
+  ]);
+
+  const html = [
+    '<link rel="stylesheet" media="(width > 600px)" href="wide.css">',
+    '<style media="(width > 600px)">.bg { background: url("bg.png"); }</style>',
+    '<img alt="a > b" src="chart.png">'
+  ].join('\n');
+
+  const res = await inlineHTMLFileResources(html, '/site', async (path) => files.get(path));
+  assert.equal(res.loaded, 3, res.html);
+  assert.equal(res.missing, 0, res.html);
+  assert.ok(
+    res.html.includes('<style media="(width &gt; 600px)">\n.wide { display: grid; }\n</style>'),
+    'stylesheet <link> with media query containing > must inline'
+  );
+  assert.ok(
+    res.html.includes('<style media="(width > 600px)">.bg { background: url("data:image/png;base64,iVBORw=="); }</style>'),
+    '<style> with media attribute containing > must inline nested url()'
+  );
+  assert.ok(
+    res.html.includes('<img alt="a > b" src="data:image/png;base64,iVBORw==">'),
+    '<img> with alt containing > must inline src'
+  );
+
+  // wrapIsolatedHTMLFile must inject CSP after true closing > of <html>/<head>, never inside a quoted attribute
+  const quotedDoc =
+    '<html data-note="a > b"><head title="c > d"><meta data-note="e > f" name="viewport" content="width=device-width"></head><body>ok</body></html>';
+  const wrappedQuoted = wrapIsolatedHTMLFile(quotedDoc, false, false, false);
+  const headOpen = '<head title="c > d">';
+  const headEnd = wrappedQuoted.indexOf(headOpen) + headOpen.length;
+  assert.ok(wrappedQuoted.startsWith('<html data-note="a > b">' + headOpen), wrappedQuoted);
+  assert.equal(wrappedQuoted.indexOf('<meta charset="utf-8">'), headEnd, 'CSP/meta must be injected right after <head ...>');
+  assert.equal(wrappedQuoted.match(/name="viewport"/gi)?.length, 1, 'existing viewport meta after quoted > must not be duplicated');
+
+  // Existing meta description mentioning name="viewport" inside content must not suppress viewport injection
+  const descDoc = '<html><head><meta name="description" content="example name=\'viewport\'"></head><body>ok</body></html>';
+  const wrappedDesc = wrapIsolatedHTMLFile(descDoc, false, false, false);
+  assert.ok(
+    wrappedDesc.includes('<meta name="viewport" content="width=device-width,initial-scale=1">'),
+    'quoted viewport text in another meta attribute must not suppress viewport meta injection'
+  );
 });

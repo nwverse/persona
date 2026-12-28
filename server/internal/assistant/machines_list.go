@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -194,9 +193,7 @@ func (s *Service) machinePlacementReviewer(ctx context.Context, workload ...stri
 			exclusions = append(exclusions, placementrank.NewHit("machine_blocked_by_scheduler", nil))
 		}
 		lim := s.limitsForAt(ctx, now, id, "", "", cfg)
-		if len(workload) > 0 {
-			lim.Workload = workload[0]
-		}
+		lim.Workload = placementrank.ResolveWorkloadArg(workload...)
 		if !lim.MinMemoryExplicit {
 			lim.RaiseMinMemory(recommendMinMemoryBytes)
 		}
@@ -274,18 +271,4 @@ func (s *Service) MachineResources(ctx context.Context, query assistantwire.Mach
 	}
 	resources.Recommendations = s.machinePlacementRecommendations(ctx, snaps, query.ExcludeSpaces)
 	return assistantwire.MachineResourcesResult{Resources: resources}, nil
-}
-
-func (s *Service) toolMachinesList(ctx context.Context) (string, error) {
-	snaps, complete, excluded, err := s.collectMachineSnapshots(ctx, false)
-	if err != nil {
-		return "", err
-	}
-	rows := make([]machineFacts, 0, len(snaps))
-	for _, snap := range snaps {
-		rows = append(rows, snap.Facts())
-	}
-	recs := s.machinePlacementRecommendations(ctx, snaps, false)
-	out, err := json.Marshal(map[string]any{"machines": rows, "recommendations": recs, "complete": complete, "excluded_count": excluded})
-	return string(out), err
 }

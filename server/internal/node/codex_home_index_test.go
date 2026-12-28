@@ -20,6 +20,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
 	"github.com/nwverse/persona/server/internal/testhome"
@@ -255,8 +256,8 @@ func TestCodexFirstMessageFindsHealthyHomePastABlockedOne(t *testing.T) {
 				go func() {
 					defer close(done)
 					if waiting {
-						w := codexWait{pane: "pane", cwd: n.home, began: began}
-						for _, thread := range n.newCodexThreads(&w, codexHeld{}) {
+						w := panes.NewWait("", "pane", n.home, began, false, "")
+						for _, thread := range n.newCodexThreads(w, codexHeld{}) {
 							if thread.first == prompt {
 								result <- thread.id
 								return
@@ -311,9 +312,9 @@ func TestCodexListDoesNotBlockWhenMutexTakenAfterFreshIndex(t *testing.T) {
 
 	// Also place a live non-Herdr Codex pane on slowHome so sessionList exercises codexTitleIn/transcriptPathIn directly.
 	n.mu.Lock()
-	n.agents = map[string]host.Agent{
+	seedLiveAgentsLocked(n, map[string]host.Agent{
 		slowPublicID: {Agent: "codex", PaneID: "tmux:%1", Cwd: n.home, AgentStatus: proto.StatusIdle, Title: "slow pane"},
-	}
+	})
 	n.mu.Unlock()
 	cache := rolloutCacheFor(slowHome)
 	cache.lock("test-holder")
@@ -382,9 +383,9 @@ func TestCodexListKeepsLiveHerdrControlsDuringRolloutCacheContention(t *testing.
 		t.Fatalf("initial history list = %d rows, want 1", len(rows))
 	}
 	n.mu.Lock()
-	n.agents = map[string]host.Agent{
+	seedLiveAgentsLocked(n, map[string]host.Agent{
 		id: {Agent: "codex", PaneID: "w1:p1", Cwd: n.home, AgentStatus: proto.StatusIdle, Title: "live pane"},
-	}
+	})
 	n.mu.Unlock()
 	initial := n.sessionList(context.Background(), false)
 	if !slices.ContainsFunc(initial, func(s proto.Session) bool {
@@ -525,9 +526,9 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 
 			// 2. Healthy live ownership suppresses the history row via seen[id].
 			n.mu.Lock()
-			n.agents = map[string]host.Agent{
+			seedLiveAgentsLocked(n, map[string]host.Agent{
 				slowPublicID: {Agent: "codex", PaneID: "tmux:%1", Cwd: n.home, AgentStatus: proto.StatusIdle, Title: "live pane"},
-			}
+			})
 			n.mu.Unlock()
 			livePass := n.sessionList(context.Background(), false)
 			if !slices.ContainsFunc(livePass, func(s proto.Session) bool { return s.SessionID == slowPublicID && s.PaneID == "tmux:%1" }) {
@@ -536,7 +537,7 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 
 			// 3. Home stalls and the pane disappears.
 			n.mu.Lock()
-			n.agents = map[string]host.Agent{}
+			seedLiveAgentsLocked(n, map[string]host.Agent{})
 			n.mu.Unlock()
 			release := blockCodexIndexScanFor(t, n, slowHome)
 			stalled := n.sessionList(context.Background(), false)
@@ -611,9 +612,9 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 
 			// First observation is exclusively as a live pane (never seen as offline history before).
 			n.mu.Lock()
-			n.agents = map[string]host.Agent{
+			seedLiveAgentsLocked(n, map[string]host.Agent{
 				slowPublicID: {Agent: "codex", PaneID: "tmux:%2", Cwd: n.home, AgentStatus: proto.StatusIdle, Title: "live pane"},
-			}
+			})
 			n.mu.Unlock()
 			first := n.sessionList(context.Background(), false)
 			var liveTitle string
@@ -626,9 +627,9 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 				t.Fatalf("live-first row missing: %+v", first)
 			}
 
-			// Home stalls and pane drops from n.agents (as after a pane lookup timeout).
+			// Home stalls and pane drops from n.panes.AgentsSnapshot() (as after a pane lookup timeout).
 			n.mu.Lock()
-			n.agents = map[string]host.Agent{}
+			seedLiveAgentsLocked(n, map[string]host.Agent{})
 			n.mu.Unlock()
 			blockCodexIndexScanFor(t, n, slowHome)
 			stalled := n.sessionList(context.Background(), false)

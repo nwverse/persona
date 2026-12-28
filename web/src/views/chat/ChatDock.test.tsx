@@ -567,7 +567,7 @@ describe("QueuePanel (#5327, cindy's pending queue)", () => {
   it("gives own rows a drag handle, Edit and Delete, with Send now for Claude and pane Codex (#6088, #21916)", () => {
     const claude = panel({ session: { ...queued, agent: "claude" } });
     expect(claude.match(/data-queue-handle/g)).toHaveLength(2);
-    expect(claude.match(/data-send-now/g)).toHaveLength(2);
+    expect(claude.match(/data-send-now/g)).toHaveLength(1);
     expect(claude.match(/data-queue-edit/g)).toHaveLength(2);
     expect(claude.match(/data-queue-delete/g)).toHaveLength(2);
     expect(claude).toContain('aria-label="拖动第 2 条排队消息调整顺序"');
@@ -577,7 +577,7 @@ describe("QueuePanel (#5327, cindy's pending queue)", () => {
     expect(claude).toContain('aria-label="立即将所有排队消息发送给 Claude，无需等待下一步"');
     expect(claude).toMatch(/title="立即将所有排队消息发送给 Claude，无需等待下一步\nClaude 将立即收到这些消息，无需等待下一步。/);
     const codex = panel({ session: { ...queued, agent: "codex" } });
-    expect(codex.match(/data-send-now/g)).toHaveLength(2);
+    expect(codex.match(/data-send-now/g)).toHaveLength(1);
     expect(codex.match(/data-queue-edit/g)).toHaveLength(2);
     const opencode = panel({ session: { ...queued, agent: "opencode" } });
     expect(opencode.match(/data-queue-edit/g)).toHaveLength(2);
@@ -613,8 +613,8 @@ describe("QueuePanel (#5327, cindy's pending queue)", () => {
       session: { ...persona, queued: ["来自「日报」（不唤醒）：备忘"], queued_relayed: 1 },
       persona: "Nova",
     });
-    expect(quiet).toContain("1 条静默留档来自其他对话");
-    expect(quiet).toContain("免唤醒 · 下次对话自动带入");
+    expect(quiet).toContain("1 条暂存消息来自其他对话");
+    expect(quiet).toContain("未自动唤醒，你下次发消息时带上");
     expect(quiet).toMatch(/data-queue-deliver-now[^>]*class="[^"]*text-ink-2/);
 
     const deferred = panel({

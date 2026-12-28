@@ -683,9 +683,6 @@ func nodeLines(l i18n.Lang, r, old *NodeRuntime) []PermissionLine {
 	if r.Permissions.MacOSPrivacy && (old == nil || !old.Permissions.MacOSPrivacy) {
 		out = append(out, permissionLine(l, "node_macos_privacy"))
 	}
-	if r.Permissions.AgentRuntimes && (old == nil || !old.Permissions.AgentRuntimes) {
-		out = append(out, permissionLine(l, "node_agent_runtimes"))
-	}
 	return out
 }
 
@@ -796,7 +793,7 @@ func explainWith(l i18n.Lang, m *Manifest, config json.RawMessage, ts Translatio
 		out = append(out, larkTokenProviderLine(l, "lark_token_provider_title", kinds))
 	}
 	if hosts := newRepositoryHosts(nil, m); len(hosts) > 0 {
-		out = append(out, repositoryProviderLine(l, "repository_provider_title", hosts))
+		out = append(out, repositoryProviderLine(l, "repository_provider_title", repositoryHostTexts(l, m, hosts, config)))
 	}
 	if scopes := newDeploymentVerifierScopes(nil, m); len(scopes) > 0 {
 		out = append(out, deploymentVerifierLine(l, "deployment_verifier_title", scopes))
@@ -1039,7 +1036,7 @@ func addedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage, ts Transla
 		out = append(out, larkTokenProviderLine(l, "lark_token_provider_more_title", kinds))
 	}
 	if hosts := newRepositoryHosts(old, m); len(hosts) > 0 {
-		out = append(out, repositoryProviderLine(l, "repository_provider_more_title", hosts))
+		out = append(out, repositoryProviderLine(l, "repository_provider_more_title", repositoryHostTexts(l, m, hosts, config)))
 	}
 	if scopes := newDeploymentVerifierScopes(old, m); len(scopes) > 0 {
 		out = append(out, deploymentVerifierLine(l, "deployment_verifier_more_title", scopes))

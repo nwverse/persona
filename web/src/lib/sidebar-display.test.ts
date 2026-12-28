@@ -2,19 +2,25 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_ROW_DISPLAY,
+  ENABLED_NAV_PAGES_KEY,
   getHiddenNavPages,
+  getLocalEnabledNavPages,
   getSidebarRowDisplay,
   HIDDEN_NAV_PAGES_KEY,
   isDefaultRowDisplay,
   isNavPageHidden,
   isProtectedNavPage,
+  parseEnabledNavPages,
   parseHiddenNavPages,
   parseRowDisplay,
   resetHiddenNavPages,
+  resetLocalEnabledNavPages,
   resetSidebarRowDisplay,
   restoreHiddenNavPages,
+  restoreLocalEnabledNavPages,
   restoreSidebarRowDisplay,
   ROW_DISPLAY_KEY,
+  setLocalEnabledNavPage,
   setNavPageHidden,
   setSidebarRowDisplayOption,
   toggleNavPageHidden,
@@ -25,19 +31,20 @@ beforeEach(() => {
   localStorage.clear();
   resetSidebarRowDisplay();
   resetHiddenNavPages();
+  resetLocalEnabledNavPages();
 });
 
 afterEach(() => {
   localStorage.clear();
   resetSidebarRowDisplay();
   resetHiddenNavPages();
+  resetLocalEnabledNavPages();
 });
 
 describe("sidebar row display preferences", () => {
-  it("defaults to directionBadge enabled and machineBadge hidden without writing to localStorage", () => {
+  it("starts with the direction badge, origin mark and machine badge hidden without writing to localStorage", () => {
     expect(getSidebarRowDisplay()).toEqual(DEFAULT_ROW_DISPLAY);
-    expect(getSidebarRowDisplay().directionBadge).toBe(true);
-    expect(getSidebarRowDisplay().machineBadge).toBe(false);
+    expect(getSidebarRowDisplay()).toMatchObject({ directionBadge: false, originMark: false, machineBadge: false });
     expect(isDefaultRowDisplay(getSidebarRowDisplay())).toBe(true);
     expect(localStorage.getItem(ROW_DISPLAY_KEY)).toBeNull();
   });
@@ -46,26 +53,26 @@ describe("sidebar row display preferences", () => {
     toggleSidebarRowDisplayOption("machineBadge");
     expect(getSidebarRowDisplay()).toEqual({
       todoTag: true,
-      directionBadge: true,
+      directionBadge: false,
       machineBadge: true,
-      originMark: true,
+      originMark: false,
       timestamp: true,
       secondaryHints: true,
     });
     expect(localStorage.getItem(ROW_DISPLAY_KEY)).toBe('{"machineBadge":true}');
 
     toggleSidebarRowDisplayOption("directionBadge");
-    expect(getSidebarRowDisplay().directionBadge).toBe(false);
-    expect(localStorage.getItem(ROW_DISPLAY_KEY)).toBe('{"directionBadge":false,"machineBadge":true}');
+    expect(getSidebarRowDisplay().directionBadge).toBe(true);
+    expect(localStorage.getItem(ROW_DISPLAY_KEY)).toBe('{"directionBadge":true,"machineBadge":true}');
 
-    setSidebarRowDisplayOption("originMark", false);
+    setSidebarRowDisplayOption("originMark", true);
     setSidebarRowDisplayOption("timestamp", false);
     setSidebarRowDisplayOption("secondaryHints", false);
     expect(getSidebarRowDisplay()).toEqual({
       todoTag: true,
-      directionBadge: false,
+      directionBadge: true,
       machineBadge: true,
-      originMark: false,
+      originMark: true,
       timestamp: false,
       secondaryHints: false,
     });
@@ -73,9 +80,9 @@ describe("sidebar row display preferences", () => {
     const before = resetSidebarRowDisplay();
     expect(before).toEqual({
       todoTag: true,
-      directionBadge: false,
+      directionBadge: true,
       machineBadge: true,
-      originMark: false,
+      originMark: true,
       timestamp: false,
       secondaryHints: false,
     });
@@ -89,20 +96,20 @@ describe("sidebar row display preferences", () => {
   it("recovers safely from corrupted storage values and syncs across tabs", () => {
     expect(parseRowDisplay("not-json")).toEqual(DEFAULT_ROW_DISPLAY);
     expect(parseRowDisplay("null")).toEqual(DEFAULT_ROW_DISPLAY);
-    expect(parseRowDisplay('{"machineBadge":"nope","directionBadge":"nope","originMark":false}')).toEqual({
+    expect(parseRowDisplay('{"machineBadge":"nope","directionBadge":"nope","originMark":true}')).toEqual({
       todoTag: true,
-      directionBadge: true,
+      directionBadge: false,
       machineBadge: false,
-      originMark: false,
+      originMark: true,
       timestamp: true,
       secondaryHints: true,
     });
-    expect(parseRowDisplay('{"directionBadge":false}').directionBadge).toBe(false);
+    expect(parseRowDisplay('{"directionBadge":true}').directionBadge).toBe(true);
 
     localStorage.setItem(ROW_DISPLAY_KEY, '{"timestamp":false}');
     window.dispatchEvent(new StorageEvent("storage", { key: ROW_DISPLAY_KEY }));
     expect(getSidebarRowDisplay().timestamp).toBe(false);
-    expect(getSidebarRowDisplay().directionBadge).toBe(true);
+    expect(getSidebarRowDisplay().directionBadge).toBe(false);
     expect(getSidebarRowDisplay().machineBadge).toBe(false);
 
     localStorage.clear();
@@ -112,7 +119,7 @@ describe("sidebar row display preferences", () => {
 });
 
 describe("sidebar hidden navigation page preferences", () => {
-  it("hides and restores optional built-in and extension pages while protecting core Settings", () => {
+  it("hides and restores optional built-in and extension pages including the sidebar settings row", () => {
     expect(getHiddenNavPages().size).toBe(0);
     expect(localStorage.getItem(HIDDEN_NAV_PAGES_KEY)).toBeNull();
 
@@ -122,13 +129,14 @@ describe("sidebar hidden navigation page preferences", () => {
     expect(isNavPageHidden("p:demo/panel")).toBe(true);
     expect(localStorage.getItem(HIDDEN_NAV_PAGES_KEY)).toBe('["p:demo/panel","review-center"]');
 
-    // Core protected entry cannot be hidden through API or tampered storage
-    expect(isProtectedNavPage("settings")).toBe(true);
+    // Settings sidebar row is no longer locked in the sidebar list (#44362)
+    expect(isProtectedNavPage("settings")).toBe(false);
     setNavPageHidden("settings", true);
+    expect(isNavPageHidden("settings")).toBe(true);
+    expect(parseHiddenNavPages('["settings","review-center"]').has("settings")).toBe(true);
+    expect(parseHiddenNavPages('["settings","review-center"]').has("review-center")).toBe(true);
     toggleNavPageHidden("settings");
     expect(isNavPageHidden("settings")).toBe(false);
-    expect(parseHiddenNavPages('["settings","review-center"]').has("settings")).toBe(false);
-    expect(parseHiddenNavPages('["settings","review-center"]').has("review-center")).toBe(true);
 
     const before = resetHiddenNavPages();
     expect(before.sort()).toEqual(["p:demo/panel", "review-center"]);
@@ -136,7 +144,30 @@ describe("sidebar hidden navigation page preferences", () => {
     expect(localStorage.getItem(HIDDEN_NAV_PAGES_KEY)).toBeNull();
 
     restoreHiddenNavPages([...before, "settings"]);
-    expect([...getHiddenNavPages()].sort()).toEqual(["p:demo/panel", "review-center"]);
+    expect([...getHiddenNavPages()].sort()).toEqual(["p:demo/panel", "review-center", "settings"]);
+  });
+
+  it("stores local opt-in built-in page visibility and syncs across tabs", () => {
+    expect(getLocalEnabledNavPages().size).toBe(0);
+    expect(localStorage.getItem(ENABLED_NAV_PAGES_KEY)).toBeNull();
+
+    setLocalEnabledNavPage("home", true);
+    setLocalEnabledNavPage("settings", true);
+    expect([...getLocalEnabledNavPages()].sort()).toEqual(["home", "settings"]);
+    expect(localStorage.getItem(ENABLED_NAV_PAGES_KEY)).toBe('["home","settings"]');
+    expect(parseEnabledNavPages('["home","settings"]').has("settings")).toBe(true);
+
+    const before = resetLocalEnabledNavPages();
+    expect(before.sort()).toEqual(["home", "settings"]);
+    expect(getLocalEnabledNavPages().size).toBe(0);
+    expect(localStorage.getItem(ENABLED_NAV_PAGES_KEY)).toBeNull();
+
+    restoreLocalEnabledNavPages(before);
+    expect([...getLocalEnabledNavPages()].sort()).toEqual(["home", "settings"]);
+
+    localStorage.setItem(ENABLED_NAV_PAGES_KEY, '["inbox"]');
+    window.dispatchEvent(new StorageEvent("storage", { key: ENABLED_NAV_PAGES_KEY }));
+    expect([...getLocalEnabledNavPages()]).toEqual(["inbox"]);
   });
 
   it("syncs hidden navigation pages across tabs via storage events", () => {

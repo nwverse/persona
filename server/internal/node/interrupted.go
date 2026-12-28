@@ -72,7 +72,7 @@ func (n *Node) paneHostAnswered(pane string) bool {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	_, answered := n.hostAgents[kind]
+	answered := n.hostBook.HostAnswered(kind)
 	return answered
 }
 
@@ -84,8 +84,4 @@ func (n *Node) openClaudeSessions(pass *codexListPass) map[string]bool {
 		}
 	}
 	return open
-}
-
-func ranUntilRestart(ranAt int64, boot time.Time) bool {
-	return nodekit.RanUntilRestart(ranAt, boot, restartWindow)
 }

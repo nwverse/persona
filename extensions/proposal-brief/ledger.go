@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -47,11 +48,86 @@ func hash32(s string) string {
 	return hex.EncodeToString(sum[:])[:docKeyHashHexLen]
 }
 
+// trimCanonicalDocPath removes trailing slashes and trailing whitespace from a
+// normalized document path and defaults an empty path to "/", matching Core's
+// DocWriteLedger normalization.
+func trimCanonicalDocPath(rawPath string) string {
+	clean := strings.TrimRightFunc(rawPath, func(r rune) bool { return r == '/' || unicode.IsSpace(r) })
+	if clean == "" {
+		return "/"
+	}
+	return clean
+}
+
+// escapeCanonicalURLPath percent-encodes bytes that would otherwise collide
+// with canonical url: delimiters or control bytes ('%', '?', '#', <0x20, 0x7f),
+// matching Core's HashDocKey32 byte-for-byte.
+func escapeCanonicalURLPath(cleanPath string) string {
+	needsEscape := false
+	for i := 0; i < len(cleanPath); i++ {
+		if canonicalURLPathByteNeedsEscape(cleanPath[i]) {
+			needsEscape = true
+			break
+		}
+	}
+	if !needsEscape {
+		return cleanPath
+	}
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(cleanPath) + 8)
+	for i := 0; i < len(cleanPath); i++ {
+		c := cleanPath[i]
+		if canonicalURLPathByteNeedsEscape(c) {
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0f])
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func canonicalURLPathByteNeedsEscape(c byte) bool {
+	return c == '%' || c == '?' || c == '#' || c < 0x20 || c == 0x7f
+}
+
+// validCanonicalURLHost reports whether host is a lowercase, port-free host
+// with no whitespace, control characters or URL authority delimiters.
+func validCanonicalURLHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if strings.Count(host, ":") == 1 {
+		return false
+	}
+	for _, r := range host {
+		if r <= 0x20 || r == 0x7f || r == '?' || r == '#' || r == '@' || r == '\\' || r == '[' || r == ']' {
+			return false
+		}
+	}
+	return true
+}
+
+// validCanonicalURLPath reports whether rawPath carries no control characters
+// or query/fragment delimiters.
+func validCanonicalURLPath(rawPath string) bool {
+	for _, r := range rawPath {
+		if r < 0x20 || r == 0x7f || r == '?' || r == '#' {
+			return false
+		}
+	}
+	return true
+}
+
 // NormalizeDocKey normalizes a document URL or canonical doc reference into a
 // deterministic query/fragment-free key:
 //   - Feishu/Lark /docx/<token>, /docs/<token>, /wiki/<token> URLs normalize to
 //     feishu:docx/<token>, feishu:docs/<token>, or feishu:wiki/<token>;
 //   - existing canonical feishu:<kind>/<token> keys are preserved;
+//   - existing canonical url:<lower-host><clean-path> keys are validated and
+//     preserved cleanly;
 //   - other http(s) URLs normalize to url:<lower-host><clean-path>.
 func NormalizeDocKey(raw string) string {
 	s := strings.TrimSpace(raw)
@@ -68,21 +144,37 @@ func NormalizeDocKey(raw string) string {
 		}
 		return ""
 	}
+	if strings.HasPrefix(s, "url:") {
+		rest := strings.TrimPrefix(s, "url:")
+		host, restPath, ok := strings.Cut(rest, "/")
+		if !ok {
+			return ""
+		}
+		host = strings.ToLower(host)
+		rawPath := "/" + restPath
+		if !validCanonicalURLHost(host) || !validCanonicalURLPath(rawPath) {
+			return ""
+		}
+		cleanPath := trimCanonicalDocPath(rawPath)
+		if isLarkDocHost(host) {
+			if kind, token, ok := extractFeishuPathDocToken(cleanPath); ok {
+				return "feishu:" + kind + "/" + token
+			}
+		}
+		return "url:" + host + cleanPath
+	}
 	u, err := url.Parse(s)
 	if err != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Hostname() == "" {
 		return ""
 	}
 	host := strings.ToLower(u.Hostname())
-	cleanPath := strings.TrimRight(u.Path, "/")
+	cleanPath := trimCanonicalDocPath(u.Path)
 	if isLarkDocHost(host) {
 		if kind, token, ok := extractFeishuPathDocToken(cleanPath); ok {
 			return "feishu:" + kind + "/" + token
 		}
 	}
-	if cleanPath == "" {
-		cleanPath = "/"
-	}
-	return "url:" + host + cleanPath
+	return "url:" + host + escapeCanonicalURLPath(cleanPath)
 }
 
 func isLarkDocHost(host string) bool {
@@ -157,10 +249,12 @@ func cleanDocToken(raw string) string {
 
 func isLarkDocReservedSegment(seg string) bool {
 	switch strings.ToLower(strings.TrimSpace(seg)) {
-	case "v1", "v2", "v3", "v4",
+	case "_", "v1", "v2", "v3", "v4",
 		"space", "spaces", "settings", "blocks", "create", "documents",
 		"convert", "nodes", "get_node", "edit", "new", "list", "search",
-		"batch_update", "content", "meta", "raw_content":
+		"batch_update", "content", "meta", "raw_content",
+		"comments", "comment", "replies", "reply", "resolve", "share", "password", "table", "update",
+		"export", "import", "permissions", "copy", "move", "download":
 		return true
 	}
 	return false
@@ -208,8 +302,11 @@ func isASCIIAlphaByte(c byte) bool {
 }
 
 func isDocURLTerminator(r rune) bool {
+	if unicode.IsSpace(r) {
+		return true
+	}
 	switch r {
-	case ' ', '\t', '\n', '\r', '<', '>', '"', '\'', ')', ']', '}', '`',
+	case '<', '>', '"', '\'', ')', ']', '}', '`',
 		'。', '，', '、', '；', '：', '！', '？', '（', '）', '【', '】', '《', '》', '「', '」':
 		return true
 	}
@@ -286,6 +383,7 @@ type writeLedger struct {
 	maxCap  int
 	entries map[string]docWriteEntry
 	order   []string
+	head    int
 	total   int64
 }
 
@@ -308,12 +406,23 @@ func (l *writeLedger) Record(ref string, at time.Time) string {
 		return ""
 	}
 	if at.IsZero() {
-		at = l.now()
+		nowFn := l.now
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		at = nowFn()
 	}
 	at = at.UTC()
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.entries == nil {
+		l.entries = make(map[string]docWriteEntry)
+	}
+	maxCap := l.maxCap
+	if maxCap <= 0 {
+		maxCap = docLedgerMaxEntries
+	}
 	l.total++
 	if e, ok := l.entries[key]; ok {
 		e.count++
@@ -323,10 +432,17 @@ func (l *writeLedger) Record(ref string, at time.Time) string {
 		l.entries[key] = e
 		return key
 	}
-	if len(l.order) >= l.maxCap {
-		evict := l.order[0]
-		l.order = l.order[1:]
+	for len(l.order)-l.head >= maxCap {
+		evict := l.order[l.head]
+		l.order[l.head] = ""
+		l.head++
 		delete(l.entries, evict)
+	}
+	if l.head > 0 && (l.head >= maxCap || l.head*2 >= len(l.order)) {
+		n := copy(l.order, l.order[l.head:])
+		clear(l.order[n:])
+		l.order = l.order[:n]
+		l.head = 0
 	}
 	l.order = append(l.order, key)
 	l.entries[key] = docWriteEntry{count: 1, lastWrittenAt: at}
@@ -350,12 +466,9 @@ func (l *writeLedger) Lookup(ref string) (at time.Time, count int64, ok bool) {
 
 // LookupNormalized resolves a canonical NormalizeDocKey result (as extracted
 // from document text) against the ledger keyed by the same hash. The argument is
-// already normalized to a "feishu:..." or "url:..." key, so it must be hashed
+// already normalized to a "feishu:..." or "url:..." key, so it is hashed
 // directly with hash32, exactly as the write path hashes NormalizeDocKey's
-// result. Running it through HashDocKey32 would normalize a second time:
-// NormalizeDocKey only accepts http(s) URLs and "feishu:" keys, so a "url:" key
-// normalizes to "" and every Notion/Google Docs/generic /docs/ reference would
-// miss the ledger.
+// result, without a second normalization pass.
 func (l *writeLedger) LookupNormalized(normalizedKey string) (time.Time, int64, bool) {
 	if normalizedKey == "" {
 		return time.Time{}, 0, false

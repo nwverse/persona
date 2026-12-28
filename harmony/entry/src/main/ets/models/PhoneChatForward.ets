@@ -11,7 +11,7 @@ import { sessionSpaceSlotLabel } from './SessionSpace';
 import { tr } from '../design/Strings';
 import { parseMessageContent } from '../core/MessageContent';
 import { forwardLimit, forwardMaximum, forwardTimestamp, forwardedBody, makeForward } from '../core/ChatForwardWire';
-import { conversationPinsOrthogonal, effectiveConversationPins } from '../core/ConversationPins';
+import { effectiveConversationPins } from '../core/ConversationPins';
 import { withSourceContext } from './Compatibility';
 
 export class ForwardSection {
@@ -220,16 +220,6 @@ export class PhoneChatForward {
     if(recent.length)sections.push(new ForwardSection('recent',tr('chat_forward_recent'),recent));
     const placed=new Set<ResourceRow>(recent);
     const config=Wire.parse(source.forwardDirectory().sidebarConfig || '');
-    const orthogonal=conversationPinsOrthogonal(config);
-    if(!orthogonal){
-      const leaders=Wire.strings(config,'leaders');
-      const directions:ResourceRow[]=[];
-      for(const id of leaders){
-        const row=rows.find(r=>!placed.has(r) && (r.kind==='conversation'||Wire.bool(r.data(),'assistant')) && (r.session||r.id)===id);
-        if(row){directions.push(row);placed.add(row);}
-      }
-      if(directions.length)sections.push(new ForwardSection('directions',tr('phone_sidebar_directions'),directions));
-    }
     const pinned:ResourceRow[]=[];
     for(const pin of effectiveConversationPins(config)){
       const row=rows.find(r=>!placed.has(r) && (r.kind==='conversation'||Wire.bool(r.data(),'assistant')) &&
@@ -339,7 +329,7 @@ export class PhoneChatForward {
     const ready=this.newFor(owner);
     if(!ready)return note;
     if(ready.images.length)return '';
-    return withSourceContext(note,JSON.stringify(Wire.payload(['contexts'],[ready.refs])),owner.features).trimEnd();
+    return withSourceContext(note,JSON.stringify(Wire.payload(['contexts'],[ready.refs]))).trimEnd();
   }
   // An accepted launch may outlive its form. Deliver to that row without selecting
   // it, reading another form's forward tray or replacing the current chat draft.
@@ -350,7 +340,7 @@ export class PhoneChatForward {
     const images = ready.images.map((image: DraftForwardImage): Object => Wire.payload(['mime', 'data'], [image.mime, image.data]));
     let prompt: string;
     try {
-      prompt = withSourceContext(text, JSON.stringify(Wire.payload(['contexts'], [ready.refs])), owner.features);
+      prompt = withSourceContext(text, JSON.stringify(Wire.payload(['contexts'], [ready.refs])));
     } catch (_) { throw new Error('failed'); }
     const repo = owner.repo();
     // HubRepository awaits prepare() after durable journal admission, then runs synchronous valid()

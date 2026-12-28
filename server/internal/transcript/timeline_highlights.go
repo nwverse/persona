@@ -162,6 +162,20 @@ func nonUserTurnPreview(it proto.Item) string {
 	return inputIndexPreview(body)
 }
 
+// SessionUserInputs dispatches the session.items user_inputs variants (plain/compact, with/without highlights).
+func (f *File) SessionUserInputs(ctx context.Context, before int, metaOnly, highlights bool, pendingToolUseIDs, starredItemIDs []string) (proto.UserInputIndex, error) {
+	if highlights {
+		if metaOnly {
+			return f.CompactUserInputsWithHighlights(ctx, before, pendingToolUseIDs, starredItemIDs)
+		}
+		return f.UserInputsWithHighlights(ctx, before, pendingToolUseIDs, starredItemIDs)
+	}
+	if metaOnly {
+		return f.CompactUserInputs(ctx, before)
+	}
+	return f.UserInputs(ctx, before)
+}
+
 // CompactUserInputsWithHighlights returns the compact index plus deterministic turn highlights,
 // scanning any cold prefix into a dedicated lightweight structure without loading old bodies into the page cache.
 func (f *File) CompactUserInputsWithHighlights(ctx context.Context, before int, pendingToolUseIDs, starredItemIDs []string) (proto.UserInputIndex, error) {
@@ -446,7 +460,7 @@ func isNonOwnerOrUnansweredDecisionText(lower string) bool {
 
 func isUnansweredDismissReason(reason string) bool {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
-	case proto.DismissedWithdrawn, proto.DismissedCleared, proto.DismissedExpired, proto.DismissedInChat,
+	case proto.DismissedWithdrawn, proto.DismissedCleared, proto.DismissedUnreadable, proto.DismissedExpired, proto.DismissedInChat,
 		"cancelled", "canceled", "dismissed", "pending", "open", "defaulted", "auto_started":
 		return true
 	}

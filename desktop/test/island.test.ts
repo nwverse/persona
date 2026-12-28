@@ -5,6 +5,7 @@ import { registerHooks } from "node:module";
 import test from "node:test";
 import { ISLAND_ROWS, ISLAND_SIDE, ISLAND_WINDOW, LIST_WIDTH, NOTCH_WIDTH, ROW_HEIGHT, hasNotch, islandDisplay, islandRect, islandSides, islandState } from "../src/island-model.js";
 import { ISLAND_URL, islandFile } from "../src/island-page.js";
+import { MultiHubShellAggregator } from "../src/multi-hub.js";
 
 const row = (n: number, extra: Record<string, unknown> = {}) => ({ title: `Example agent ${n}`, state: "working", label: "Working", line: "", route: `/s/computer/session-${n}`, ...extra });
 
@@ -29,6 +30,20 @@ test("the island takes only a well-formed state from the web", () => {
   assert.equal(s.rows.length, ISLAND_ROWS);
   assert.deepEqual(s.rows[0], { title: "A question", state: "needs_you", label: "Working", line: "Has a question: which framework?", route: "/s/computer/session-1" });
   assert.deepEqual(s.rows.map(r => r.route), ["/s/computer/session-1", "/s/computer/session-6", "/s/computer/session-7", "/s/computer/session-8", "/s/computer/session-9"]);
+
+  // Truncation must keep surrogate pairs intact at field boundaries.
+  const emojiTitle = `${"t".repeat(199)}🚀extra`;
+  const emojiLabel = `${"l".repeat(59)}✨extra`;
+  const emojiSummary = `${"s".repeat(199)}🔥extra`;
+  const emojiState = islandState({
+    needsYou: 1,
+    summary: emojiSummary,
+    rows: [row(1, { title: emojiTitle, label: emojiLabel, line: emojiTitle })],
+  });
+  assert.equal(emojiState?.summary, `${"s".repeat(199)}🔥`);
+  assert.equal(emojiState?.rows[0]?.title, `${"t".repeat(199)}🚀`);
+  assert.equal(emojiState?.rows[0]?.label, `${"l".repeat(59)}✨`);
+  assert.equal(emojiState?.rows[0]?.line, `${"t".repeat(199)}🚀`);
 });
 
 test("the pill shows the most urgent category on the left and the next one on the right, as the iPhone's preset A", () => {
@@ -332,6 +347,28 @@ test("NotchIsland cancels a pending hover-close timer when a row is clicked", as
   assert.deepEqual(opened, ["/s/computer/session-1"]);
 });
 
+test("NotchIsland accepts a displayed collision route and rejects the ambiguous original", async t => {
+  const { island, ipcMain, windows, opened, ownEvent } = await createIslandHarness(t);
+  const shell = new MultiHubShellAggregator();
+  const route = "/inbox?filter=unread";
+  for (const key of ["a", "b"]) {
+    shell.setHubLabel(key, key);
+    shell.setIsland(key, { needsYou: 1, rows: [row(1, { route })] });
+  }
+  shell.setForeground("a");
+  const state = shell.islandSnapshot();
+  island.setState(state, 1);
+  island.applyPreference(islandChoice(true));
+  const window = windows[0];
+  const background = state.rows[1];
+  assert.ok(window && background);
+  ipcMain.emit("island:open", ownEvent(window), route);
+  assert.deepEqual(opened, []);
+  ipcMain.emit("island:open", ownEvent(window), background.route);
+  assert.deepEqual(opened, [background.route]);
+  assert.deepEqual(shell.resolveIslandRoute(background.route), { hubKey: "b", route });
+});
+
 test("NotchIsland rejects null and detached senderFrame on IPC channels", async (t) => {
   const { island, ipcMain, windows, opened, ownEvent } = await createIslandHarness(t);
   island.setState({ needsYou: 1, rows: [row(1)] }, 1);
@@ -451,4 +488,70 @@ test("island clicks use current session controls even with every shortcut off", 
   assert.deepEqual(actions, [["answer", ringing.id], ["open", undefined], ["pause-recording", undefined], ["stop-recording", undefined]]);
   island.applyPreference(islandChoice(false));
   assert.equal(click("open"), false);
+});
+
+test("open live rows forward only a currently present row kind", async t => {
+  const { island, windows, ipcMain, ownEvent, actions } = await createIslandHarness(t);
+  island.setLiveWords(liveWords);
+  island.setLive({ offers: { call: true, meeting: true }, call: { name: "Persona", muted: false }, recording: { name: "Meeting", paused: false } });
+  island.applyPreference(islandChoice(true));
+  const event = ownEvent(windows[0]!);
+  ipcMain.emit("island:live", event, "open", "recording");
+  ipcMain.emit("island:live", event, "open", "ring");
+  ipcMain.emit("island:live", event, "open", "unknown");
+  ipcMain.emit("island:live", event, "open");
+  assert.deepEqual(actions, [["open", "recording"], ["open", undefined]]);
+});
+
+test("answering or declining a ringing call cancels hover-close and collapses the island once the ring stops", async t => {
+  const timers: { cleared: boolean }[] = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  t.mock.method(globalThis, "setTimeout", ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms === 250) {
+      const entry = { cleared: false, unref() { return entry; } };
+      timers.push(entry);
+      return entry as unknown as ReturnType<typeof setTimeout>;
+    }
+    return origSetTimeout(fn, ms, ...args);
+  }) as typeof setTimeout);
+  t.mock.method(globalThis, "clearTimeout", ((handle: unknown) => {
+    if (handle && typeof handle === "object" && "cleared" in handle) {
+      (handle as { cleared: boolean }).cleared = true;
+      return;
+    }
+    origClearTimeout(handle as ReturnType<typeof setTimeout>);
+  }) as typeof clearTimeout);
+
+  const { island, windows, ipcMain, ownEvent, actions } = await createIslandHarness(t);
+  island.setState({ needsYou: 1, rows: [row(1)] }, 1);
+  island.setLiveWords(liveWords);
+  island.applyPreference(islandChoice(true));
+  const w = windows[0];
+  assert.ok(w);
+  const event = ownEvent(w);
+
+  for (const action of ["answer", "decline"] as const) {
+    island.setRings([ringing]);
+    // Moving onto the ringing island to click Answer/Decline sets hover-open; clicking must clear it.
+    ipcMain.emit("island:hover", event, true);
+    ipcMain.emit("island:live", event, action);
+    assert.deepEqual(actions.at(-1), [action, ringing.id]);
+
+    island.setRings([]);
+    const collapsed = w.views.at(-1) as ReturnType<typeof islandViewOf> | undefined;
+    assert.equal(w.visible, true);
+    assert.equal(collapsed?.open, false, `${action} must clear hover-open so the island collapses when the ring stops`);
+
+    // A pending hover-close timer must also be cancelled on Answer/Decline.
+    island.setRings([ringing]);
+    ipcMain.emit("island:hover", event, true);
+    ipcMain.emit("island:hover", event, false);
+    const pending = timers.at(-1);
+    assert.ok(pending && !pending.cleared);
+    ipcMain.emit("island:live", event, action);
+    assert.equal(pending.cleared, true, `${action} must cancel a pending hover-close timer`);
+    island.setRings([]);
+    assert.equal((w.views.at(-1) as ReturnType<typeof islandViewOf> | undefined)?.open, false);
+  }
 });

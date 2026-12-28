@@ -49,10 +49,11 @@ func TestInboxBulkDoesNotAcknowledgePendingFiling(t *testing.T) {
 					h, st := newBulkFailHub(t)
 					it := filingItem(h, "item")
 					filingConversation(h, it, "filing-session")
-					it.Agent.Pending, it.Agent.told = nil, 0
+					it.Agent.Pending = nil
+					it.Agent.UndoNotesTold(0)
 					if first.reopen {
-						h.Service.inbox.file(it, time.Now().Add(-time.Minute), "user")
-						h.Service.inbox.closeHandling(it, "user", time.Now().Add(-time.Minute))
+						h.Service.inbox.File(it, time.Now().Add(-time.Minute), "user")
+						h.Service.inbox.CloseHandling(it, "user", time.Now().Add(-time.Minute))
 						it.Agent.Pending = nil
 					}
 					if failed := h.Service.saveInbox(context.Background(), []*InboxItem{it}); len(failed) != 0 {
@@ -122,7 +123,7 @@ func TestInboxBulkDoesNotAcknowledgePendingFiling(t *testing.T) {
 					if !second.reopen {
 						wantNotes = 1
 					}
-					if it.open() != second.reopen || len(h.f.sentToAgents()) != wantNotes {
+					if it.Open() != second.reopen || len(h.f.sentToAgents()) != wantNotes {
 						t.Fatalf("retry final state/notes = %s / %q", stateOf(h, it), h.f.sentToAgents())
 					}
 					st.imu.Lock()
@@ -174,7 +175,7 @@ func TestInboxBulkPendingFilingDoesNotBlockOtherSuccesses(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("competing bulk did not finish")
 			}
-			if other.open() || other.DoneBy != "dismissed" || pending.open() != fail {
+			if other.Open() || other.DoneBy != "dismissed" || pending.Open() != fail {
 				t.Fatalf("mixed bulk changed the wrong rows: pending=%s other=%s", stateOf(h, pending), stateOf(h, other))
 			}
 			if fail {
@@ -195,8 +196,8 @@ func TestInboxBulkFilterIncludesPendingReopen(t *testing.T) {
 				t.Run(fmt.Sprintf("bulk=%v/action=%s/firstFail=%v", bulk, action, fail), func(t *testing.T) {
 					h, st := newBulkFailHub(t)
 					it := filingItem(h, "item")
-					h.Service.inbox.file(it, time.Now().Add(-time.Minute), "user")
-					h.Service.inbox.closeHandling(it, "user", time.Now().Add(-time.Minute))
+					h.Service.inbox.File(it, time.Now().Add(-time.Minute), "user")
+					h.Service.inbox.CloseHandling(it, "user", time.Now().Add(-time.Minute))
 					arrived, source, tier := filingItem(h, "arrived"), filingItem(h, "source"), filingItem(h, "tier")
 					for _, item := range []*InboxItem{it, arrived, source, tier} {
 						item.Tier, item.Last = TierFYI, "1"
@@ -234,11 +235,11 @@ func TestInboxBulkFilterIncludesPendingReopen(t *testing.T) {
 							if err != nil {
 								t.Fatal(err)
 							}
-							h.Service.inbox.mu.Lock()
+							h.Service.inbox.Hold()
 							arrived.Last = "2" // a listed row receives new content after that list
 							late = filingItem(h, "late")
 							late.Tier, late.Last, late.ArrivedOf, late.ArrivedAt = TierFYI, "1", "1", listedAt.Add(time.Second)
-							h.Service.inbox.mu.Unlock()
+							h.Service.inbox.Release()
 							body = fmt.Sprintf(`{"action":%q,"filter":{"source":"mail","tier":"fyi"},"as_of":%q}`, action, asOf)
 							code, competing = inboxCall(t, mux, "POST", "/api/v1/inbox/bulk", body)
 							if code != 200 {
@@ -279,8 +280,8 @@ func TestInboxBulkFilterIncludesPendingReopen(t *testing.T) {
 					if !fail && action == bulkDismiss {
 						wantBy = "dismissed"
 					}
-					if it.open() || it.DoneBy != wantBy || st.doneAt(it.ID) == nil || !arrived.open() || !late.open() || !source.open() || !tier.open() {
-						t.Fatalf("retry filed the wrong rows: item=%s, other open=%v/%v/%v/%v", stateOf(h, it), arrived.open(), late.open(), source.open(), tier.open())
+					if it.Open() || it.DoneBy != wantBy || st.doneAt(it.ID) == nil || !arrived.Open() || !late.Open() || !source.Open() || !tier.Open() {
+						t.Fatalf("retry filed the wrong rows: item=%s, other open=%v/%v/%v/%v", stateOf(h, it), arrived.Open(), late.Open(), source.Open(), tier.Open())
 					}
 					if st.doneAt(arrived.ID) != nil || st.doneAt(source.ID) != nil || st.doneAt(tier.ID) != nil || st.hasRow(late.ID) {
 						t.Fatal("a protected row was filed or written")

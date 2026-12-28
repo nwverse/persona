@@ -1,4 +1,5 @@
 import { onQuietSettingsSaved, refreshAgentsDisplay, resetAgentsDisplay } from "./agents-display";
+import { afterFirstMessages, isMainFirstScreenPending, startupSidebarRead } from "./first-screen-gate";
 import { setPublishedImageLimits } from "./image-limits";
 import { forgetSentHistory } from "./send-history";
 import { availableConversation, clearConversationDeletions, conversationDeleted, conversationKeyDeleted, deletedConversation, hasDeletedConversations, rememberConversationDeleted } from "./conversation-deleted";
@@ -23,11 +24,11 @@ import { carryGroupPreview, withRuntimeConversations, withSidebarCount } from ".
 import { SESSIONS_LIST_CHANGES_FEATURE, SESSIONS_LIST_FEATURE, type ListCounts } from "./session-list";
 import { requestHome, requestHomeMachine, SESSIONS_CROSS_MACHINE_HIERARCHY_FEATURE, SESSIONS_HIERARCHY_FEATURE } from "./child-sessions";
 import { SESSIONS_SIDE_FOLD_FEATURE, setSideFold } from "./side-fold";
-import { applySessionDelta, SESSIONS_DELTA_FEATURE, sessionRefreshed, sessionSnapshot } from "./sessions-delta";
+import { applySessionDelta, assistantSessionLookup, SESSIONS_DELTA_FEATURE, sessionRefreshed, sessionSnapshot } from "./sessions-delta";
 import { isCompleteSessionRow, markCompleteSessionRow } from "./complete-session-rows";
 import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
-import { probeEdge } from "./edge-auth";
+import { clearEdgeAuthReloadLock, probeEdge } from "./edge-auth";
 import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, enc, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
 import { ListBackoff } from "./read-backoff";
 import { takeEarlyAssistant } from "./early-reads";
@@ -61,6 +62,7 @@ import {
   taskSummaryToTodo,
   withLinkedAgents,
   type WaitingCard,
+  TASK_CONTRACTS_FEATURE,
   TASK_INCLUDE_OWNER_ROWS,
   TASK_OWNER_ROWS_HEADER,
   TASK_CLOSE_GUARD_HEADER,
@@ -162,6 +164,7 @@ export interface State {
   /** What the user changed a delegated answer to, by interaction id (interaction_reanswered or this page's own). */
   reanswered: Record<string, Reanswer>;
   assistant: AssistantInfo | null;
+  startupMain?: { sessionID: string; machineID: string; manager: string; owner: string };
   assistantError: string | null;
   /** Confirmed Labs receipts for the shown assistant. Null is an older hub, undefined is still loading. */
   labsSeen: string[] | null | undefined;
@@ -416,7 +419,7 @@ function holdSeen(next: State, patch: Partial<State>): State {
 }
 
 let listedFull = new Map<string, Session>();
-const rowHints = new Map<string, Session>();
+export const rowHints = new Map<string, Session>();
 const ROW_HINT_LIMIT = 100;
 runtimeSessions.subscribe(() => {
   const { rows, counts } = runtimeSessions.getSnapshot();
@@ -1097,7 +1100,7 @@ export function onPrivateUIStream(listener: (raw: string) => void) {
   privateStreamListeners.add(listener);
   return () => { privateStreamListeners.delete(listener); };
 }
-/** Public placement hello and invalidation frames belong to the authenticated socket's owner. */
+/** Public placement hello, features_changed and invalidation frames belong to the authenticated socket's owner. */
 export function onUIPlacementMessage(listener: HubListener) {
   uiPlacementListeners.add(listener);
   return () => { uiPlacementListeners.delete(listener); };
@@ -1233,6 +1236,10 @@ export function sayHello() {
   if (ws?.readyState === WebSocket.OPEN) sendHello(ws);
 }
 
+/** The event that replaces the hello's features when a manager connects, leaves or changes what it offers. Only the
+ *  socket declares it: a REST answer has no use for it. */
+const FEATURES_CHANGED = "features_changed";
+
 export function connect() {
   if (state.compatIssue) return;
   setCompatibilityFeatures([]);
@@ -1247,7 +1254,7 @@ export function connect() {
   if (probeAbort && probeOwner !== sockOwner) cancelLinkProbe();
   let refreshOnHello = refresh;
   directionTreeAwaitsHello(true); // its hello reads the direction tree: the screens wait for that read
-  const query = wsQuery(cursor, [SESSIONS_LIST_FEATURE, SESSIONS_LIST_CHANGES_FEATURE, SESSIONS_DELTA_FEATURE, SESSION_LIVE_FEATURE, ...CLIENT_FEATURES.slice(4, 7)]);
+  const query = wsQuery(cursor, [SESSIONS_LIST_FEATURE, SESSIONS_LIST_CHANGES_FEATURE, SESSIONS_DELTA_FEATURE, SESSION_LIVE_FEATURE, FEATURES_CHANGED, ...CLIENT_FEATURES.slice(4, 7)]);
   const sock = new WebSocket(`${proto}//${location.host}${BASE}/api/v1/ws?${query}`, wsAuthProtocols(socketToken));
   ws = sock;
   restartNotice = false;
@@ -1310,9 +1317,9 @@ export function connect() {
     pushing = true;
     try {
       onMessage(effectiveMsg, refreshAfterHello);
-      if (effectiveMsg.type === "hello") {
-        socketChanged(true);
-        if (appSocketReady() && sockOwner === credentialOwner()) uiPlacementListeners.forEach((listener) => listener(effectiveMsg));
+      if (effectiveMsg.type === "hello") socketChanged(true);
+      if ((effectiveMsg.type === "hello" || effectiveMsg.type === FEATURES_CHANGED) && appSocketReady() && sockOwner === credentialOwner()) {
+        uiPlacementListeners.forEach((listener) => listener(effectiveMsg));
       }
     } finally {
       pushing = false;
@@ -1389,11 +1396,15 @@ export function connect() {
   };
   if (cold && socketToken) {
     // A tunnel hello takes several round trips and arrives too late for a 250 ms head start to help.
-    // Start both reads now. Even an early hello adds at most one read per list.
+    // Start the assistant immediately. On the main screen, avoid a speculative legacy list before hello.
     // That read uses the ETag saved by a successful startup read when available and fetches the full list otherwise.
     const current = () => ws === sock && sockOwner === credentialOwner();
+    const main = isMainFirstScreenPending();
+    if (main) beginTaskDiscovery();
     const readAssistant = afterStartupRead(refreshAssistant({ coalesce: true }), refreshAssistant, current);
-    const readTodos = afterStartupRead(refreshTodos({ coalesce: true }), refreshTodos, current);
+    const readTodos = main
+      ? startupSidebarRead(current, () => refreshTodos({ coalesce: true }))
+      : afterStartupRead(refreshTodos({ coalesce: true }), refreshTodos, current);
     refreshOnHello = () => current() ? refreshState(readAssistant, readTodos) : refresh();
   }
 }
@@ -1467,6 +1478,7 @@ function networkUp(): boolean {
 setOfflineProbe(() => (!networkUp() ? "network" : state.conn !== "online" || drop ? "hub" : null));
 
 export function disconnect() {
+  finishTaskDiscovery?.(false);
   setCompatibilityFeatures([]);
   stopped = true;
   cancelLinkProbe();
@@ -1617,20 +1629,30 @@ export function syncCountsRoster(roster: { managers: readonly { id: string; onli
   }
 }
 
+/** The feature list of a hello, or of the features_changed that replaces it, for the readers outside the state. */
+function readFeatures(msg: Record<string, unknown>): string[] {
+  const features = Array.isArray(msg.features) ? msg.features as string[] : [];
+  // Manager settings can report a task kernel while the hub still rejects /tasks.
+  // Both hello and features_changed may be the first usable relay advertisement.
+  if (features.includes(TASK_CONTRACTS_FEATURE)) finishTaskDiscovery?.(true);
+  setCompatibilityFeatures(features);
+  // a hub that folds side sessions into their parent's chat (#7944): set before the features, which redraw the lists
+  setSideFold(features.includes(SESSIONS_SIDE_FOLD_FEATURE));
+  return features;
+}
+
 function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<void>) {
   cursor = msg.type === "hello" ? afterHello(cursor, msg) : afterEvent(cursor, msg);
   switch (msg.type) {
     case "hello": {
+      clearEdgeAuthReloadLock();
       noteSignInRecovered();
       receiptOwner = msg.message_send_state === 1 ? credentialOwner() : undefined;
       setPublishedImageLimits(msg.image_limits);
       // Manual mark as read (#7356): read the hub's switch again (another hub, or one that came back, may say otherwise)
       void import("./read-setting").then((m) => m.refreshReadSetting(), () => {});
-      const features = Array.isArray(msg.features) ? msg.features as string[] : [];
-      setCompatibilityFeatures(features);
+      const features = readFeatures(msg);
       const mesh = (msg.mesh as { hubs?: MeshHub[] } | undefined)?.hubs;
-      // a hub that folds side sessions into their parent's chat (#7944): set before the features, which redraw the lists
-      setSideFold(features.includes(SESSIONS_SIDE_FOLD_FEATURE));
       set({
         conn: "online",
         link: { ...state.link, nextTry: 0, restarting: false, networkUp: true, lastError: undefined },
@@ -1696,6 +1718,10 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       directionTreeAwaitsHello(false); // after followDirections started its read: those waiting share it
       break;
     }
+    case FEATURES_CHANGED:
+      // a manager connected, left or changed what it offers since this connection's hello
+      if (appSocketReady()) set({ features: readFeatures(msg) });
+      break;
     case "directions":
       // the direction tree changed (#4352): a leader made or ended anywhere, a name, a task's state. The sidebar's 常驻
       // follow at once (#4331: a sixth leader stayed hidden until a reload); a read already out may predate the change
@@ -2231,9 +2257,11 @@ function syncAssistant(mid: string, list: Session[]): Partial<State> {
     .filter((s) => rowBelongsToAssistant(a, s));
   if (!sameHost && !admitted.length) return {};
   askAboutUnlisted(admitted);
+  if (!a.conversations.length) return {};
+  const lookup = assistantSessionLookup(admitted);
   let changed = false;
   const convs = a.conversations.map((c) => {
-    const s = admitted.find((x) => x.session_id === c.session_id && (!x.machine_id || !c.machine_id || x.machine_id === c.machine_id));
+    const s = lookup(c);
     if (!s) return c;
     // a push carries its machine's whole list, parsed anew in a full snapshot: a conversation it leaves as it was keeps
     // its object (the sidebar's memoized rows compare by identity)
@@ -2582,7 +2610,10 @@ async function enrichDomainWaitingRows(
   const pending: NonNullable<DomainTasksPage["tasks"]> = [];
   for (const summary of candidates) {
     const kept = cache.get(summary.id);
-    if (kept && kept.updatedAt === summary.updated_at && now - kept.at < DOMAIN_DETAIL_REMEMBER_MS) {
+    // A clock boundary can change the decision group without a task edit.
+    if (kept && kept.updatedAt === summary.updated_at && kept.todo.freshness === summary.freshness &&
+        kept.todo.freshness_reason === summary.freshness_reason && kept.todo.freshness_checked_at === summary.freshness_checked_at &&
+        now - kept.at < DOMAIN_DETAIL_REMEMBER_MS) {
       details.set(summary.id, kept.todo);
     } else {
       cache.delete(summary.id);
@@ -2703,7 +2734,14 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   let counts: DomainTasksPage["counts"];
   const last = lastClosedWindows;
   lastClosedWindows = null; // until this read has gone well too
-  const early = last?.owner === owner && last.roster && last.roster === rosterManagers() ? readClosedWindows(last.managers, dedupe) : undefined;
+  // On startup a single advertised manager can serve both windows from one
+  // in-flight snapshot. The same count and manager checks below still guard reuse.
+  const roster = currentRoster();
+  const solo = !last && dedupe && roster?.managers.length === 1 && roster.managers[0];
+  const early = last?.owner === owner && last.roster && last.roster === rosterManagers()
+    ? readClosedWindows(last.managers, dedupe)
+    : solo && solo.online && solo.tasks_contracts_v1 && !solo.installing && taskDomainBackboneEnabled(state.features)
+      ? readClosedWindows([solo.id], true) : undefined;
   let cursor: string | undefined;
   // Page the active domain to the whole open list the legacy `/todos` backbone carried (the Core route caps one
   // page at 200). A safety bound keeps a pathological cursor from looping; the closed window stays bounded below.
@@ -2815,13 +2853,50 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   };
 }
 
+// Messages can paint before both hello and the assistant profile. Sidebar reconciliation,
+// foreground events and push invalidations all need the same transport decision (#44608).
+let taskDiscovery: Promise<boolean> | undefined;
+let discoveredRead: { answer: Promise<boolean>; invalidate?: boolean; invalidateDetails?: boolean } | undefined;
+let finishTaskDiscovery: ((current: boolean) => void) | undefined;
+function beginTaskDiscovery() {
+  taskDiscovery = new Promise((resolve) => {
+    // Allow one extra interval only while the default manager is absent from the roster or offline there: the hub
+    // sends task flags only for a connected manager. Once it is online, an omitted contract flag is the
+    // authoritative "no contract" projection, so a legacy hub releases after the first interval.
+    const release = () => finishTaskDiscovery?.(true);
+    // The extension is granted at most once, so an unadvertising legacy hub still releases after the first interval
+    // when its roster entry is already known, and after one bounded extra interval while registration is pending.
+    const contractStillPending = (): boolean => {
+      if (state.features.includes(TASK_CONTRACTS_FEATURE)) return false;
+      const roster = currentRoster();
+      const managerId = roster?.default || defaultManager();
+      if (!roster || !managerId) return true;
+      return !roster.managers.some((m) => m.id === managerId && m.online);
+    };
+    let extended = false;
+    let timer = setTimeout(function tick() {
+      if (!extended && contractStillPending() && appSocketReady()) {
+        extended = true;
+        timer = setTimeout(tick, 4_000);
+      } else {
+        release();
+      }
+    }, 4_000);
+    finishTaskDiscovery = (current) => {
+      clearTimeout(timer);
+      discoveredRead = taskDiscovery = finishTaskDiscovery = undefined;
+      resolve(current);
+    };
+  });
+}
+
 async function readTodos(dedupe = false) {
   const owner = credentialOwner();
   const kept = keptTodos?.owner === owner ? keptTodos : null;
   // Capability-gated strict domain cutover: hubs that advertise the Core Task contract (or the kernel profile) read
   // the split domains; an unadvertised/N-1 hub keeps the merged legacy transport. The domain reader itself performs
   // the one strict pre-handler fallback when the `/tasks` route is missing despite the advertisement.
-  if (taskDomainBackboneEnabled(state.features, state.assistant?.tasks_kernel)) {
+  if (taskDomainBackboneEnabled(state.features)) {
     return readTodosByDomains(dedupe, kept, owner);
   }
   return readTodosLegacy(dedupe, kept, owner);
@@ -2979,6 +3054,27 @@ async function refreshState(readAssistant: () => Promise<unknown> = refreshAssis
   await Promise.all([todosDone, assistantDone]);
 }
 
+const DECISION_CLEAR_KEYS = ["ask", "decision_review", "decision_later"] as const;
+
+/** A confirmed clear is the own `undefined` `putTodo` records on the row (reconcileTodoAnswerRow, DecisionLater.saved,
+ *  TaskDecision). A successful list read replaces the row with a bare Core task summary that structurally omits the
+ *  detail-only decision fields, so carry the clear across the replacement; otherwise a stale detail snapshot merged
+ *  while its refresh is in flight or after it failed could restore the cleared card. A row that states the key itself,
+ *  or a summary whose ask_pending says an ask is open, wins. */
+function keepDecisionClears(previous: Todo | undefined, next: Todo): Todo {
+  if (!previous) return next;
+  let row = next;
+  for (const key of DECISION_CLEAR_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(next, key) || !Object.prototype.hasOwnProperty.call(previous, key)
+      || previous[key] !== undefined || (key === "ask" && next.ask_pending === true)) continue;
+    if (row === next) row = { ...next };
+    if (key === "ask") row.ask = undefined;
+    else if (key === "decision_review") row.decision_review = undefined;
+    else row.decision_later = undefined;
+  }
+  return row;
+}
+
 function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boardReady, completeConversationFields }: TodosRead) {
   if (notModified) {
     if (revision && keptTodos && keptTodos.etag === etag) keptTodos.revision = revision;
@@ -2992,16 +3088,14 @@ function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boar
   const { olderClosedTodos, scopedTodoBoard } = state;
   const { settings_revision, settings_revisions_by_manager, todo_contract, count_revision, count_revisions_by_manager } = answer;
   const listed = new Set<string>();
-  const previousById = completeConversationFields
-    ? new Map(state.todos.map((todo) => [todo.id, todo]))
-    : undefined;
+  const previousById = new Map(state.todos.map((todo) => [todo.id, todo]));
   for (const t of list) {
     listed.add(t.id);
     if (t.manager) noteItemManager(`/todos/${encodeURIComponent(t.id)}`, t.manager);
-    const previous = previousById?.get(t.id);
+    const previous = previousById.get(t.id);
     // Only a relation-complete legacy refresh can disprove an old direct conversation. A narrow Core summary keeps
     // the overlay: its missing conversation_id is not a clear, and a global refresh must not drop scoped proofs.
-    if (previous) invalidateRemovedDirectConversations(previous, t);
+    if (previous && completeConversationFields) invalidateRemovedDirectConversations(previous, t);
   }
   const firstSeen = { ...state.todoFirstSeen };
   const refetchDone = { ...state.todoRefetchDone };
@@ -3011,8 +3105,9 @@ function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boar
   }
   // A fresh row replaces its history copy. Rows outside the bounded window stay until an explicit write.
   const older = olderClosedTodos.filter(({ id }) => !listed.has(id));
+  const rows = list.map((t) => keepDecisionClears(previousById.get(t.id), t));
   publishTodoCache({
-    todos: [...list, ...older],
+    todos: [...rows, ...older],
     olderClosedTodos: older,
     sharedBlockers: answer.shared_blockers ?? [],
     todoBoard: board,
@@ -3191,7 +3286,7 @@ export function todosPushed() {
     // Positional hooks keep their property names out of the first-screen chunk; the lazy module names the tuple.
     // The revision token and endpoint follow the active backbone domain: the strict `/tasks` domain reuses only the
     // Core snapshot (`X-Persona-Tasks-Revision`), while personal-side changes keep the coarse full-list refresh.
-    const domainBackbone = taskDomainBackboneEnabled(state.features, state.assistant?.tasks_kernel);
+    const domainBackbone = taskDomainBackboneEnabled(state.features);
     m.push([
       () => {
         if (!keptTodos || keptTodos.owner !== credentialOwner()) return "";
@@ -3218,6 +3313,20 @@ export function refreshTodos(opts?: { coalesce?: boolean; invalidate?: boolean; 
 
 /** The read result is for ensureTodo; the public refresh keeps its historical void result. */
 async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boolean; invalidateDetails?: boolean }): Promise<boolean> {
+  if (taskDiscovery) {
+    const owner = credentialOwner();
+    // All waiters precede dispatch. Preserve the strongest invalidation requested
+    // before discovery, then allow later writes to start a fresh read.
+    const pending: NonNullable<typeof discoveredRead> = discoveredRead ??= {
+      answer: taskDiscovery.then((current): boolean | Promise<boolean> =>
+        current && owner === credentialOwner() && refreshTodosApplied({
+          coalesce: true, invalidate: pending.invalidate, invalidateDetails: pending.invalidateDetails,
+        })),
+    };
+    pending.invalidate ||= opts?.invalidate;
+    pending.invalidateDetails ||= opts?.invalidateDetails;
+    return pending.answer;
+  }
   if (opts?.invalidate) {
     readBackoff.reset("/todos");
     todosAsked.forget();
@@ -3447,7 +3556,7 @@ function showAssistant(assistant: AssistantInfo | null, fetched = false, read?: 
     ? keepLabsSeen(mgr, shown.labs_seen)
     : fetched ? null : undefined;
   carryGroupPreview(state.assistant, shown);
-  set({ assistant: shown, assistantError: null, labsSeen });
+  set({ assistant: shown, startupMain: undefined, assistantError: null, labsSeen });
 }
 
 /** A different default owns every no-header answer still on its way. Retire those reads and ask once for the new one. */
@@ -3496,7 +3605,7 @@ async function readAssistant(from: string, coalesce: boolean, reconcile?: Assist
   const token = getToken();
   let status = 200;
   let etag: string | null | undefined;
-  const read = (dedupe: boolean, validator?: string) => api<AssistantInfo>("/assistant", {
+  const fetchProfile = (dedupe: boolean, validator?: string) => api<AssistantInfo>("/assistant", {
     dedupe,
     cache: "no-store",
     allowNotModified: true,
@@ -3510,15 +3619,36 @@ async function readAssistant(from: string, coalesce: boolean, reconcile?: Assist
       etag = headers?.get("ETag");
     },
   });
+  const read = (dedupe: boolean, validator?: string) => {
+    // A routed main can paint without the sidebar. Share the bounded first-message
+    // gate with tasks, including overlapping profile refreshes during hello.
+    if (!reconcile && state.startupMain?.owner === owner && isMainFirstScreenPending()) {
+      return afterFirstMessages().then(() => {
+        if (owner !== credentialOwner() || from !== pageOf()) throw new DOMException("Aborted", "AbortError");
+        return fetchProfile(true, validator);
+      });
+    }
+    return fetchProfile(dedupe, validator);
+  };
   // Only the first cold-start read can take the early answer, before the socket opens and while the page can
   // show only an older localStorage snapshot. It gets its read number now, so this relies on the post-hello
   // read in afterStartupRead to pick up changes since the early request.
   const early = !reconcile && takeEarlyAssistant({ owner, token, page: from, route });
-  const asked = assistantAsked.ask(() => {
+  const asked = assistantAsked.ask<AssistantInfo>(() => {
     if (!early) return read(coalesce, kept?.etag);
     return early.then((answer) => {
+      const hint = answer.body;
+      if (hint.startup_route) {
+        // A route can open the transcript, but has no authority over profile or sidebar state.
+        const manager = routedManager();
+        if (hint.main && hint.main_machine_id && hint.manager && (!manager || manager === hint.manager)
+            && fresh(false) && owner === credentialOwner()) {
+          set({ startupMain: { sessionID: hint.main, machineID: hint.main_machine_id, manager: hint.manager, owner } });
+        }
+        return read(true, kept?.etag);
+      }
       etag = answer.etag;
-      return answer.body;
+      return hint;
     }, () => read(coalesce, kept?.etag));
   });
   const fresh = (apply = true) => (!reconcile || (reconcile.current() && shownManager() === reconcile.manager))
@@ -3578,7 +3708,7 @@ async function readAssistant(from: string, coalesce: boolean, reconcile?: Assist
   } catch (err) {
     readBackoff.recordFailure("/assistant", err);
     if (fresh()) {
-      set({ assistantError: errorText(err) });
+      set({ assistantError: errorText(err), startupMain: undefined });
     }
     throw err;
   }
@@ -3895,6 +4025,7 @@ export function reset() {
     reanswered: {},
     assistant: null,
     assistantError: null,
+    startupMain: undefined,
     labsSeen: undefined,
     launches: {},
     outbox: {},

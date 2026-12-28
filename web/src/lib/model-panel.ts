@@ -12,7 +12,7 @@ import { isCurrentModel } from "./model-switch";
 import { familyBlocks, type PanelBlock } from "./model-families";
 import type { ModelGroupRule } from "./model-group-rules";
 import type { SpeedOption } from "./session-speed";
-import { defaultVariant, groupVariants, variantName } from "./model-variant-groups";
+import { defaultVariant, groupVariants, variantName } from "./model-variant-list";
 import { isAgyAccount, modelKey } from "./agy-account-group";
 
 export function speedLabel({ id, name }: SpeedOption): string {

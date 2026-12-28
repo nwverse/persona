@@ -244,16 +244,16 @@ func (n *Node) taskTerminalLocallyIdle(target devicewire.TaskTerminal, agent hos
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if current, ok := n.agents[id]; ok && current.PaneID != pane {
+	if current, ok := n.panes.AgentOK(id); ok && current.PaneID != pane {
 		return false
 	}
-	for sid, a := range n.agents {
+	for sid, a := range n.panes.Agents() {
 		if sid != id && a.PaneID == pane {
 			return false
 		}
 	}
 	_, kept := n.keptStarts[pane]
-	return !n.driving[id] && n.panes[pane] == id && !kept && n.codexWaiting[pane] == nil &&
+	return !n.driving[id] && n.panes.Session(pane) == id && !kept && n.panes.Wait(pane) == nil &&
 		n.terms[id] == nil && n.terms[panePrefix+pane] == nil
 }
 

@@ -58,21 +58,97 @@ enum LarkModule {
 }
 
 /// A settings page that belongs to a hub module which is off, reached by a link or a saved place: the page's own title
-/// and one calm line. It asks the hub nothing, so there is no error and no Retry that cannot succeed.
+/// and one calm line. When `installExtensionID` is given and the hub supports the extension marketplace, opens the
+/// existing official marketplace install page (which shows permissions and explicit confirmation) in place.
 struct ModuleOffPage: View {
+    @Environment(AppModel.self) private var model
     var title: String
     var line: String
+    var installExtensionID: String? = nil
+    var manager: String? = nil
 
     var body: some View {
-        SettingsForm {
-            Section {
-                Text(line).foregroundStyle(.secondary)
-                    .accessibilityIdentifier("module-off-line")
+        if let installExtensionID, model.hubFeatures.hasExtensionFeature("manager") {
+            MissingExtensionInstallHost(extensionID: installExtensionID, title: title, line: line, manager: manager)
+        } else {
+            SettingsForm {
+                Section {
+                    Text(line).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("module-off-line")
+                }
+            }
+            .themedPage()
+            .detailTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
+
+/// Resolves a missing extension in the official marketplace catalog and displays the existing install page
+/// (`MarketExtensionDetailView`) in place with the original explanation line preserved at the top,
+/// falling back to `ExtensionMarketView` (with the explanation) only when the catalog read succeeded with no
+/// official match, or showing only the explanation when the catalog could not be read.
+struct MissingExtensionInstallHost: View {
+    @Environment(AppModel.self) private var model
+    var extensionID: String
+    var title: String
+    var line: String
+    var manager: String? = nil
+    @State private var catalog: ExtensionCatalog?
+    @State private var loaded = false
+
+    private var presentation: MissingExtensionInstallPresentation {
+        MissingExtensionInstallRoute.presentation(
+            extensionID: extensionID,
+            features: model.hubFeatures,
+            catalog: catalog,
+            line: line,
+            manager: manager
+        )
+    }
+
+    var body: some View {
+        Group {
+            if !loaded {
+                SettingsForm {
+                    Section {
+                        Text(line).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("module-off-line")
+                    }
+                    Section { ProgressView() }
+                }
+                .themedPage()
+                .detailTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+            } else {
+                switch presentation {
+                case .marketExtension(let market, let id, let targetManager, let notice):
+                    MarketExtensionDetailView(market: market, id: id, manager: targetManager, notice: notice)
+                case .pluginMarket(let targetManager, let notice):
+                    ExtensionMarketView(manager: targetManager, notice: notice)
+                case .noticeOnly(let notice):
+                    SettingsForm {
+                        Section {
+                            Text(notice).foregroundStyle(.secondary)
+                                .accessibilityIdentifier("module-off-line")
+                        }
+                    }
+                    .themedPage()
+                    .detailTitle(title)
+                    .navigationBarTitleDisplayMode(.inline)
+                }
             }
         }
-        .themedPage()
-        .detailTitle(title)
-        .navigationBarTitleDisplayMode(.inline)
+        .task(id: "\(extensionID)|\(manager ?? "")") {
+            loaded = false
+            catalog = nil
+            defer { loaded = true }
+            guard model.hubFeatures.hasExtensionFeature("manager") else { return }
+            let trimmed = manager?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let api = trimmed?.isEmpty == false ? model.api?.manager(trimmed) : model.api?.currentAssistantSettings()
+            guard let api else { return }
+            catalog = try? await api.pluginCatalog(query: extensionID)
+        }
     }
 }
 

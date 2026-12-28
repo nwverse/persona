@@ -46,6 +46,18 @@ func (r *Registry) beginOperation() (func(), error) {
 	return sync.OnceFunc(r.operationMu.Unlock), nil
 }
 
+// WithOperationFence runs fn while holding the registry's operation fence (the same lock that serializes
+// installs, upgrades, rollbacks, uninstalls, and record updates). Callers must not invoke Registry mutators
+// from inside fn.
+func (r *Registry) WithOperationFence(fn func() error) error {
+	unlock, err := r.beginOperation()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn()
+}
+
 // PlanError identifies the failure boundary without claiming that a committed program's external effects can roll back.
 type PlanError struct {
 	Stage string
@@ -163,6 +175,12 @@ func (r *Registry) UpgradePlan(ctx context.Context, id, previewID, digest string
 // slot or configuration.
 func (r *Registry) AutoUpgradePlan(ctx context.Context, id, previewID, digest string, refs []PreviewRef, actor string) (*Extension, error) {
 	return r.applyPlan(ctx, id, previewID, digest, refs, actor, true, true)
+}
+
+// AutoAdoptPlan installs official package previewID over the row its built-in left behind on a build without it, with
+// nobody asked. adoptDormant refuses it for a row that is off or missing, or a package that asks for more.
+func (r *Registry) AutoAdoptPlan(ctx context.Context, previewID, digest, actor string) (*Extension, error) {
+	return r.applyPlan(ctx, "", previewID, digest, nil, actor, true, true)
 }
 
 func (r *Registry) applyPlan(ctx context.Context, id, previewID, digest string, refs []PreviewRef, actor string, complete, autoHandoff bool) (*Extension, error) {
@@ -441,7 +459,7 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		if _, err := CheckEngines(m, r.build); err != nil {
 			return nil, err
 		}
-		if err := r.checkTriageRules(m, pv.source, pv.source.Kind == "market" && IsOfficialMarket(pv.marketSpec) && pv.verifiedMarketKey == Official.SigningKey); err != nil {
+		if err := r.checkAdmission(m, pv.source, pv.source.Kind == "market" && IsOfficialMarket(pv.marketSpec) && pv.verifiedMarketKey == Official.SigningKey); err != nil {
 			return nil, err
 		}
 		if pv.source.Kind != "remote" {
@@ -567,9 +585,11 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 			row.DisabledContributions = m.StartsOff(nil, nil)
 			row.NewInstallation = !r.yielding(old)
 			if held, ok := r.dormantFor(m.ID); ok { // a row Load set aside: adopted in place, or refused (dormant.go)
-				if err := r.adoptDormant(ctx, held, pv, m, requested, &row); err != nil {
+				if err := r.adoptDormant(ctx, held, pv, m, requested, &row, autoHandoff); err != nil {
 					return nil, err
 				}
+			} else if autoHandoff {
+				return nil, ErrIdentity // nothing to continue: a new installation is the owner's to make
 			}
 		}
 		// Overwrite on every install/upgrade, including a return to unsigned code.
@@ -666,10 +686,14 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 	for key, p := range combined {
 		owners[key] = p.Full
 	}
+	held := repositoryHostsOf(combined)
 	for _, plan := range plans {
 		m := plan.preview.Manifest
 		if errs := claimClashes(m, owners); len(errs) > 0 {
 			return nil, errors.Join(errs...)
+		}
+		if err := checkRepositoryHostClash(m, combined[m.ID].Record.Config, held); err != nil {
+			return nil, err
 		}
 		if errs := r.mcpToolFamilyClashes(m); len(errs) > 0 {
 			return nil, errors.Join(errs...)

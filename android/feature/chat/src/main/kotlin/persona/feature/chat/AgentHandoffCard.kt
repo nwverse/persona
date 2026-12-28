@@ -168,12 +168,10 @@ internal fun AgentHandoffCard(handoff: AgentHandoff, host: AssistantTaskHost, mo
                 if (host.collaborationRolesEnabled) HandoffBindingLine(handoff, session)
                 HandoffMeta(handoff, session, agent, closed)
                 if (rolePipeline != null) {
-                    val pipelineStopped = todo?.let { current ->
-                        MainPipelineDockLogic.stoppedState(
-                            rolePipeline.state,
-                            current.triageStatus({ key -> host.sessions.firstOrNull { s -> s.key == key } }),
-                        )
-                    }
+                    val pipelineStopped = MainPipelineDockLogic.stoppedState(
+                        rolePipeline,
+                        todo?.triageStatus({ key -> host.sessions.firstOrNull { s -> s.key == key } }),
+                    )
                     PipelineLaunchReceipt(rolePipeline, pipelineStopped)
                 }
             }
@@ -396,13 +394,14 @@ internal fun interruptedWhy(error: String?): String {
 }
 
 @Composable
-private fun startFailureWhy(raw: String): String? = when (val plain = startFailurePlain(raw)) {
+internal fun startFailureWhy(raw: String): String? = when (val plain = startFailurePlain(raw)) {
     is StartFailurePlain.Known -> stringResource(when (plain.cause) {
         StartCause.ConnectionLost -> R.string.chat_start_cause_connection
         StartCause.Offline -> R.string.chat_start_cause_offline
         StartCause.TimedOut -> R.string.chat_start_cause_timeout
         StartCause.NotAllowed -> R.string.chat_start_cause_denied
         StartCause.NeedsUpdate -> R.string.chat_start_cause_update
+        StartCause.PermissionChanged -> R.string.chat_start_cause_permission
     })
     is StartFailurePlain.Sentence -> plain.text
     StartFailurePlain.Details -> null

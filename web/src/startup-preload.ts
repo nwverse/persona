@@ -13,7 +13,7 @@ import { brotliCompress, constants, gzip as gzipCompress } from "node:zlib";
 import { startupMatcher } from "./i18n/startup-keys";
 import { MODULE_SWITCH_KEY } from "./core/module-switch";
 import { MODULE_HUB_KEY_PREFIX } from "./core/module-hub-storage";
-import { CLIENT_FEATURES, CLIENT_HEADERS, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_PROTOCOL_HEADER, CLIENT_VERSION, DEV_MODE_KEY, MANAGER_CHOICE_KEY, MANAGER_HEADER, MIN_HUB_PROTOCOL, MIN_HUB_PROTOCOL_HEADER, READ_TIMEOUT_MS } from "./lib/early-contract";
+import { CLIENT_FEATURES, CLIENT_HEADER, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_PROTOCOL_HEADER, CLIENT_VERSION, DEV_MODE_KEY, MANAGER_CHOICE_KEY, MANAGER_HEADER, MIN_HUB_PROTOCOL, MIN_HUB_PROTOCOL_HEADER, READ_TIMEOUT_MS } from "./lib/early-contract";
 
 /** The languages under `dir` (src/i18n/locales): code → the language subtags its _meta.json matches. Build time only. */
 export function localeDirs(dir: string): Record<string, string[]> {
@@ -67,7 +67,7 @@ export function preloadAfterBase(html: string, script: string): string {
 /** Start the main conversation's read while the document is still being parsed. The module checks the inputs again. */
 export function earlyAssistantScript(): string {
   const client = JSON.stringify(CLIENT_PLATFORM + "/" + CLIENT_VERSION);
-  const clients = CLIENT_HEADERS.map((header) => JSON.stringify(header) + ": " + client).join(", ");
+  const clients = JSON.stringify(CLIENT_HEADER) + ": " + client;
   return `(function () {
     if (own) return;
     var apiBase = base.replace(/\\/+$/, "");
@@ -88,13 +88,13 @@ export function earlyAssistantScript(): string {
         "Authorization": "Bearer " + token,
         "Accept-Language": lang,
         ${clients},
-        ${JSON.stringify(CLIENT_HEADERS[0] + "-Instance")}: instance,
+        ${JSON.stringify(CLIENT_HEADER + "-Instance")}: instance,
         ${JSON.stringify(CLIENT_PROTOCOL_HEADER)}: ${JSON.stringify(String(CLIENT_PROTOCOL))},
         ${JSON.stringify(MIN_HUB_PROTOCOL_HEADER)}: ${JSON.stringify(String(MIN_HUB_PROTOCOL))},
         "X-Persona-Features": ${JSON.stringify(CLIENT_FEATURES.join(","))}
       };
       if (manager) headers[${JSON.stringify(MANAGER_HEADER)}] = manager;
-      var url = apiBase + "/api/v1/assistant";
+      var url = apiBase + "/api/v1/assistant?startup=1&view=main-route";
       var controller = new AbortController();
       var abort = function () { controller.abort(); };
       var at = Date.now();
@@ -831,7 +831,32 @@ export function earlyCatalogBytes(dir: string, catalogs: [string, string][]): Pr
 // (matching #38784/#40647's ~140 B margin): 494,400 -> 494,650 (+250). Accounting only;
 // the counting rule and every other threshold are unchanged. #18108 still owns broader
 // first-screen reclamation.
-export const FIRST_SCREEN_BUDGET = 494_650;
+// 2026-12-26 final paired Linux Node v22.16.0 production builds at main
+// 658642cf3e measure en 491,029 / ja 492,873 / zh-Hans 491,625 on main and
+// en 490,890 / ja 492,734 / zh-Hans 491,486 on the branch. The branch removes
+// a few first-screen bytes while upstream changes move the baseline. Set the
+// ceiling to measured branch ja plus the recent 250 B runner margin:
+// 494,650 -> 492,984. Accounting only; the counting rule is unchanged.
+// 2026-12-27 paired Linux production builds at main d9bad90d81 measure
+// en 491,003 / ja 492,835 / zh-Hans 491,600 on main (149 B headroom) and
+// en 491,264 / ja 493,096 / zh-Hans 491,861 on the #38509 Web Phase 1 branch
+// (+261 B for timeline placement, sentinel-time safety, and collapsed anchor
+// protection). Set ceiling to measured branch ja plus ~250 B runner margin:
+// 492,984 -> 493,350. Accounting only; the counting rule is unchanged.
+// #34740 / #43886: move non-first-screen UI off app-first and drop their 11
+// now-surplus startup i18n entries (chat-actionrow, chat-subagentcard.*,
+// lib-workflows.collapse_run/expand_run): ActionRow, WorkflowCallCard and
+// TaskCardGroup behind WorkGroup's collapsed summary (preloaded on header intent),
+// CardReplyNote switching PathText to PathTextOnDemand (keeping PathLinks off the
+// first screen), AssistantSwitcher lazy-loading DisconnectHost on Disconnect click,
+// TodosSplitGate delegating to lazy TodosSplitGateBody, and pure-marking
+// workspace-tabs-placements fallbacks so WorktreeActionsHost drops them.
+// Paired clean Linux Node v24.18.0 production builds at main 8158341dbe5 measure:
+//   - main:   en 491,339 B, ja 493,171 B, zh-Hans 491,936 B
+//   - branch: en 483,912 B, ja 485,710 B, zh-Hans 484,517 B (-7,461 B ja)
+// Restore FIRST_SCREEN_BUDGET to 488,583 B (493,350 -> 488,583, -4,767 B),
+// leaving 2,873 B of headroom.
+export const FIRST_SCREEN_BUDGET = 488_583;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;

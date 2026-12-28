@@ -118,12 +118,16 @@ class MergedChatsBackgroundFoldRoutingTest {
             assertEquals(persona.core.contracts.api.BackgroundFoldRequest.Legacy(true), policy[rawKey])
             assertNull("The merged suffixed key must not be stored downstream", policy[mergedKey])
 
+            val foldSet = setOf(
+                persona.core.contracts.generated.TimelineEntryClass.PatrolFollowup,
+                persona.core.contracts.generated.TimelineEntryClass.Supervision,
+            )
             merged.setBackgroundFoldPolicy(
                 mergedKey,
-                persona.core.contracts.api.BackgroundFoldRequest.Timeline("patrol_followup,supervision"),
+                persona.core.contracts.api.BackgroundFoldRequest.Timeline(foldSet),
             )
             assertEquals(
-                persona.core.contracts.api.BackgroundFoldRequest.Timeline("patrol_followup,supervision"),
+                persona.core.contracts.api.BackgroundFoldRequest.Timeline(foldSet),
                 policy[rawKey],
             )
 

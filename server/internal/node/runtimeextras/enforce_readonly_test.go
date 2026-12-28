@@ -173,39 +173,6 @@ func TestUseOSReadonlySandbox(t *testing.T) {
 	}
 }
 
-func TestMergeReadonlyBinding(t *testing.T) {
-	runtimeID := ""
-	sandbox := false
-	MergeReadonlyBinding(&runtimeID, &sandbox, "reviewbot", false)
-	if runtimeID != "reviewbot" || sandbox {
-		t.Fatalf("first binding = %q/%v", runtimeID, sandbox)
-	}
-	MergeReadonlyBinding(&runtimeID, &sandbox, "agy", true)
-	if runtimeID != "reviewbot" || sandbox {
-		t.Fatalf("different identity or false evidence changed binding: %q/%v", runtimeID, sandbox)
-	}
-	for _, tt := range []struct {
-		name            string
-		first, incoming bool
-		want            bool
-	}{
-		{name: "false then true stays false", first: false, incoming: true, want: false},
-		{name: "true then false becomes false", first: true, incoming: false, want: false},
-		{name: "true then true stays true", first: true, incoming: true, want: true},
-		{name: "false then false stays false", first: false, incoming: false, want: false},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			id := "reviewbot"
-			sb := tt.first
-			MergeReadonlyBinding(&id, &sb, "reviewbot", tt.incoming)
-			if sb != tt.want {
-				t.Fatalf("sandbox = %v, want %v", sb, tt.want)
-			}
-		})
-	}
-	MergeReadonlyBinding(&runtimeID, nil, "ignored", true)
-}
-
 func TestEnforceRuntimeDispatchReadonly(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -666,34 +633,6 @@ func TestPlainStartTaintDecision(t *testing.T) {
 				t.Fatalf("decision = (%v, %v), want (%v, %v)", blocked, clearable, tt.wantBlocked, tt.wantClear)
 			}
 		})
-	}
-}
-
-func TestPreserveReadonlyBinding(t *testing.T) {
-	dispatch := false
-	runtimeID := ""
-	sandbox := false
-	PreserveReadonlyBinding(&dispatch, &runtimeID, &sandbox, true, "ext-ro", true)
-	if !dispatch || runtimeID != "ext-ro" || !sandbox {
-		t.Fatalf("old binding not preserved: %v %q %v", dispatch, runtimeID, sandbox)
-	}
-
-	dispatch, runtimeID, sandbox = false, "other-ro", true
-	PreserveReadonlyBinding(&dispatch, &runtimeID, &sandbox, false, "ext-ro", false)
-	if runtimeID != "ext-ro" || sandbox {
-		t.Fatalf("old runtime/sandbox must win: %q %v", runtimeID, sandbox)
-	}
-
-	dispatch, runtimeID, sandbox = false, "ext-ro", true
-	PreserveReadonlyBinding(&dispatch, &runtimeID, &sandbox, false, "ext-ro", false)
-	if sandbox {
-		t.Fatal("sandbox evidence must be an intersection")
-	}
-
-	dispatch, runtimeID, sandbox = false, "", false
-	PreserveReadonlyBinding(&dispatch, &runtimeID, &sandbox, true, "", false)
-	if !dispatch || runtimeID != "" {
-		t.Fatalf("dispatch-only old mark must survive: %v %q", dispatch, runtimeID)
 	}
 }
 
@@ -1653,4 +1592,30 @@ func TestCommandGateOutcomeResolution(t *testing.T) {
 			t.Fatalf("unmatched outcome must not be handled: %#v", r)
 		}
 	})
+}
+
+func TestSupportsNegotiatedEnforcedReadonly(t *testing.T) {
+	tests := []struct {
+		name            string
+		rt, agent, la   string
+		sandboxOK       bool
+		checkNegotiated bool
+		sentRO, sentSB  bool
+		want            bool
+	}{
+		{"agy before hello check uses capability", "agy", "agy", "agy", true, false, false, false, true},
+		{"agy negotiated without enforce_readonly refused", "agy", "agy", "agy", true, true, false, false, false},
+		{"agy negotiated without sandbox refused", "agy", "agy", "agy", true, true, true, false, false},
+		{"agy negotiated with enforce_readonly and sandbox accepted", "agy", "agy", "agy", true, true, true, true, true},
+		{"external negotiated without enforce_readonly refused", "ext-ro", "reviewbot", "reviewbot", false, true, false, false, false},
+		{"external negotiated with enforce_readonly accepted", "ext-ro", "reviewbot", "reviewbot", false, true, true, false, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SupportsNegotiatedEnforcedReadonly(tc.rt, tc.agent, tc.la, "", false, true, false, tc.sandboxOK, tc.checkNegotiated, tc.sentRO, tc.sentSB)
+			if got != tc.want {
+				t.Fatalf("SupportsNegotiatedEnforcedReadonly() = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }

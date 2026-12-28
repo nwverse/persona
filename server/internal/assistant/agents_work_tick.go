@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -121,7 +122,7 @@ func (s *Service) workGuard(v *workView, e db.SessionWork, ownCard bool) (proto.
 	if err != nil {
 		return c, "todo state unavailable"
 	}
-	dirKey := func(dir string) string { return homeDirKey(dir, d.Home, d.HomeReal) }
+	dirKey := func(dir string) string { return managedworkspace.HomeDirKey(dir, d.Home, d.HomeReal) }
 	if closed || (ok && s.isSupersededWorkspaceOrphanWithKey(v.ctx, e.MachineID, c, dirKey)) {
 		return c, "task done"
 	}
@@ -223,7 +224,7 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 	retrySess := c
 	if e.Work.On == proto.WaitTransient {
 		if !c.Assistant && sw.transientOn() {
-			if todo, open := s.openTodoOfAgent(k[0], k[1]); open && s.taskStartOnWay(todo.ID) {
+			if todo, open := s.openTodoOfAgent(k[0], k[1]); open && s.tasks.starts.TaskStartOnWay(todo.ID) {
 				return
 			}
 			if e.Retries == 0 && !e.Turn1FailoverDone && len(c.Queued) == 0 && c.QueuedRelayed == 0 {
@@ -540,8 +541,7 @@ func (s *Service) cardTick(ctx context.Context, v *workView, k [2]string, now ti
 	s.putWork(ctx, e)
 }
 
-// backfillWork triages turns that ended unseen while the manager could not hear of them (unread, within a day), a
-// few per pass.
+// backfillWork catches up missed turns and retries failed triage, a few turns per pass.
 func (s *Service) backfillWork(ctx context.Context, v *workView, now time.Time) {
 	n := 0
 	settle := settleOf(s.triageCfg(ctx))
@@ -557,8 +557,7 @@ func (s *Service) backfillWork(ctx context.Context, v *workView, now time.Time) 
 			transient := turnErrorTransient(c)
 			_, _, turn1Eligible := agentdelivery.WorkTurn1SessionEligible(c, s.isReviewer(d.ID, c.SessionID), s.meetingHooks().TurnNow(d.ID, c.SessionID))
 			mechanical := transient || turn1Eligible || s.protectedQuotaWait(ctx, d.ID, c) || s.invalidArgumentRecovers(ctx, c)
-			stateOK := c.State == proto.StateUnread || (c.State == proto.StateIdle && (turn1Eligible || turnrecovery.CanBackfillIdle(c, mechanical)))
-			if c.HiddenByDirectory() || (c.Assistant && !mechanical) || !stateOK ||
+			if c.HiddenByDirectory() || (c.Assistant && !mechanical) || (c.State != proto.StateUnread && c.State != proto.StateIdle) ||
 				(c.Work != nil && !turnrecovery.PrematureDoneForLateTransient(c, c.Work, transient)) ||
 				now.Sub(c.UpdatedAt) > workBackfill || now.Sub(c.UpdatedAt) < settle || (!full && !mechanical) {
 				continue
@@ -571,15 +570,17 @@ func (s *Service) backfillWork(ctx context.Context, v *workView, now time.Time) 
 			premature := had && turnrecovery.PrematureDoneForLateTransient(c, &e.Work, transient)
 			alreadyTriaged := had && sameTurn(c, e.TurnAt) && (e.Work.Phase != "" || e.Work.By != "") && !premature
 			s.work.mu.Unlock()
+			// A stale goroutine could claim the session and block the next turn's triage.
 			if retired || alreadyTriaged {
-				// A retired turn (a detached retry, retireDetachedRetry) or already-triaged turn (including
-				// assistant rows whose Work is hidden from workOf) is never triaged again. Checked here, not only in
-				// triageTurn: a goroutine that starts after a new turn ends the retirement would triage this old snapshot,
-				// hold the session's triage, skip the new turn's triage and then drop its own as stale.
 				continue
 			}
-			if ok && sameTurn(c, tried.turn) && now.Sub(tried.at) < workRetryTriage && !premature {
-				continue // tried on this turn a moment ago (a failed model call is not retried every pass)
+			sameAttempt := ok && sameTurn(c, tried.turn)
+			if sameAttempt && now.Sub(tried.at) < workRetryTriage && !premature {
+				continue
+			}
+			retryModel := !mechanical && sameAttempt && tried.modelFailed
+			if c.State == proto.StateIdle && !retryModel && !turn1Eligible && !turnrecovery.CanBackfillIdle(c, mechanical) {
+				continue
 			}
 			if mechanical {
 				priorOwner := had && turnrecovery.PriorOwnerContinued(true, e.Work, e.OwnerContinued)

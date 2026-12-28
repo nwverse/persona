@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -720,47 +719,13 @@ func TestInvestigationFindingsParentDeleteBlockedUntilFollowUpResolved(t *testin
 	}
 }
 
-type investigationConnectedDevices struct {
-	*fakeDevices
-	mu   sync.Mutex
-	conn map[string]time.Time
-}
-
-func (d *investigationConnectedDevices) setConn(id string, at time.Time) {
-	d.mu.Lock()
-	if d.conn == nil {
-		d.conn = map[string]time.Time{}
-	}
-	d.conn[id] = at
-	d.mu.Unlock()
-}
-
-func (d *investigationConnectedDevices) ConnectedAt(id string) time.Time {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.conn[id]
-}
-
-func (d *investigationConnectedDevices) List() []devices.Summary {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	out := make([]devices.Summary, 0, len(d.conn))
-	for id := range d.conn {
-		out = append(out, devices.Summary{ID: id, Name: id, Online: true, Reachable: true})
-	}
-	return out
-}
-
-func (d *investigationConnectedDevices) Summary(id string) (devices.Summary, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if _, ok := d.conn[id]; !ok {
-		return devices.Summary{}, false
-	}
-	return devices.Summary{ID: id, Name: id, Online: true, Reachable: true}, true
-}
-
 func TestInvestigationFindingsWorkerGoneFailClosedOnUnknownAndReconnect(t *testing.T) {
+	connect := func(devs *fleetDevs, id string, at time.Time) {
+		node := devs.add(id, "Computer")
+		devs.mu.Lock()
+		node.connected = at
+		devs.mu.Unlock()
+	}
 	ctx := context.Background()
 
 	t.Run("unknown_machine_stays_fail_closed", func(t *testing.T) {
@@ -794,14 +759,14 @@ func TestInvestigationFindingsWorkerGoneFailClosedOnUnknownAndReconnect(t *testi
 	})
 
 	t.Run("recent_reconnect_grace_blocks_stale_orphan_recovery", func(t *testing.T) {
-		devs := &investigationConnectedDevices{fakeDevices: &fakeDevices{}}
+		devs := newFleetDevs()
 		s, f, todo := findingTaskWithOpts(t, nil, Options{Devices: devs})
 		worker := todo.Agents[0]
 		now := time.Now().UTC()
 		f.mu.Lock()
 		f.sessions[worker.MachineID] = []proto.Session{}
 		f.mu.Unlock()
-		devs.setConn(worker.MachineID, now.Add(-30*time.Second))
+		connect(devs, worker.MachineID, now.Add(-30*time.Second))
 		s.orphans.mu.Lock()
 		s.orphans.now = map[string]TodoOrphan{
 			todo.ID: {Reason: orphanClosed, Since: now.Add(-10 * time.Minute), observed: now.Add(-10 * time.Minute), key: "orphaned:" + worker.MachineID + "/" + worker.SessionID + "@2026-11-28T00:00:00Z"},
@@ -817,14 +782,14 @@ func TestInvestigationFindingsWorkerGoneFailClosedOnUnknownAndReconnect(t *testi
 	})
 
 	t.Run("cached_orphan_predating_reconnect_blocks_recovery", func(t *testing.T) {
-		devs := &investigationConnectedDevices{fakeDevices: &fakeDevices{}}
+		devs := newFleetDevs()
 		s, f, todo := findingTaskWithOpts(t, nil, Options{Devices: devs})
 		worker := todo.Agents[0]
 		now := time.Now().UTC()
 		f.mu.Lock()
 		f.sessions[worker.MachineID] = []proto.Session{}
 		f.mu.Unlock()
-		devs.setConn(worker.MachineID, now.Add(-5*time.Minute))
+		connect(devs, worker.MachineID, now.Add(-5*time.Minute))
 		s.orphans.mu.Lock()
 		s.orphans.now = map[string]TodoOrphan{
 			todo.ID: {Reason: orphanClosed, Since: now.Add(-10 * time.Minute), observed: now.Add(-10 * time.Minute), key: "orphaned:" + worker.MachineID + "/" + worker.SessionID + "@2026-11-28T00:00:00Z"},
@@ -863,14 +828,14 @@ func TestInvestigationFindingsWorkerGoneFailClosedOnUnknownAndReconnect(t *testi
 	})
 
 	t.Run("fresh_post_connect_orphan_allows_recovery", func(t *testing.T) {
-		devs := &investigationConnectedDevices{fakeDevices: &fakeDevices{}}
+		devs := newFleetDevs()
 		s, f, todo := findingTaskWithOpts(t, nil, Options{Devices: devs})
 		worker := todo.Agents[0]
 		now := time.Now().UTC()
 		f.mu.Lock()
 		f.sessions[worker.MachineID] = []proto.Session{}
 		f.mu.Unlock()
-		devs.setConn(worker.MachineID, now.Add(-10*time.Minute))
+		connect(devs, worker.MachineID, now.Add(-10*time.Minute))
 		s.orphanWatch(ctx, now.Add(orphanReconnectWait+time.Minute))
 		if o, ok := s.orphanOf(todo.ID); !ok || o.Reason != orphanClosed {
 			t.Fatalf("expected fresh orphanClosed, got %+v ok=%v", o, ok)
@@ -1872,7 +1837,7 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 			s, f, parent, child, reassigned := setup(t, "dir1", mode != "missing_side_session")
 			switch mode {
 			case "archived_direction":
-				_, err := s.setArchived(ctx, "server", "dir1", true, titleByUser)
+				_, err := s.archive().Set(ctx, "server", "dir1", true, titleByUser)
 				must(t, err)
 			case "deleted_direction":
 				s.refreshDurableConversationDeletion(ctx, "server", "dir1", deletedConversation{Machine: "server", ID: "dir1", At: time.Now().UTC()})
@@ -2124,5 +2089,101 @@ func TestReviewInvestigationFindingsCoalescesBoundCriteriaFeed(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("coalesced feedRouted body %q missing %q", body, want)
 		}
+	}
+}
+
+func TestCloseoutAutoBindRootWithChildrenSkipsPartOfAndBindsNote(t *testing.T) {
+	ctx := t.Context()
+	s, parent := findingTask(t, nil)
+	next := "Inspect missing logs"
+	report := reportFindings(t, s, parent, []investigationFinding{{ID: "f_root", Summary: "Log gap", Next: next, Source: "report#f_root"}})
+
+	rootTarget, err := s.newTodo(ctx, "Existing root task", "generic notes", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.superviseTodo(ctx, rootTarget.ID, "conv1", []string{"Finish root work"}, 0, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	child, err := s.newTodo(ctx, "Child piece", "", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.editTodo(ctx, child.ID, db.TodoEdit{PartOf: &rootTarget.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := confirmTestFindings(s, parent.ID, report.Version, findingDisposition{ID: "f_root", FollowUp: rootTarget.ID}); err != nil {
+		t.Fatalf("review findings targeting root with children failed: %v", err)
+	}
+	updatedRoot := todoNow(s, rootTarget.ID)
+	if updatedRoot.PartOf != "" {
+		t.Fatalf("root target PartOf = %q, want empty (must remain independent root)", updatedRoot.PartOf)
+	}
+	if !strings.Contains(updatedRoot.Notes, "Finding: "+next) {
+		t.Fatalf("root target Notes = %q, want fallback finding note %q", updatedRoot.Notes, next)
+	}
+	if !followUpFact(s, todoNow(s, parent.ID), updatedRoot).HandoffBound(next) {
+		t.Fatal("root target with fallback note must satisfy HandoffBound")
+	}
+	if _, err := reviewErr(s, parent.ID, map[string]any{
+		"verdict": reviewAccepted,
+		"note":    "Handed off to existing root task",
+	}); err != nil {
+		t.Fatalf("parent closeout with root-with-children follow-up failed: %v", err)
+	}
+}
+
+func TestCloseoutAutoBindConcurrentChildFallbackWritesNote(t *testing.T) {
+	ctx := t.Context()
+	s, parent := findingTask(t, nil)
+	next := "Audit retry backoff"
+	report := reportFindings(t, s, parent, []investigationFinding{{ID: "f_race", Summary: "Retry gap", Next: next, Source: "report#f_race"}})
+
+	target, err := s.newTodo(ctx, "Initially childless root", "initial notes", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.superviseTodo(ctx, target.ID, "conv1", []string{"Fix retries"}, 0, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	concurrentChild, err := s.newTodo(ctx, "Concurrently attached child", "", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hookFired := false
+	s.pieceWriteHook = func(id string) {
+		if id != target.ID {
+			return
+		}
+		hookFired = true
+		s.pieceWriteHook = nil
+		if _, err := s.editTodo(ctx, concurrentChild.ID, db.TodoEdit{PartOf: &target.ID}); err != nil {
+			t.Errorf("attach concurrent child: %v", err)
+		}
+	}
+
+	if _, err := confirmTestFindings(s, parent.ID, report.Version, findingDisposition{ID: "f_race", FollowUp: target.ID}); err != nil {
+		t.Fatalf("review findings should fall back to note bind after concurrent part_of rejection: %v", err)
+	}
+	if !hookFired {
+		t.Fatal("expected pieceWriteHook to fire on auto-bind PartOf attempt")
+	}
+	updatedTarget := todoNow(s, target.ID)
+	if updatedTarget.PartOf != "" {
+		t.Fatalf("target PartOf = %q, want empty after concurrent child rejection", updatedTarget.PartOf)
+	}
+	if !strings.Contains(updatedTarget.Notes, "Finding: "+next) {
+		t.Fatalf("target Notes = %q, want fallback finding note %q after PartOf rejection", updatedTarget.Notes, next)
+	}
+	if !followUpFact(s, todoNow(s, parent.ID), updatedTarget).HandoffBound(next) {
+		t.Fatal("target must satisfy HandoffBound via fallback note after concurrent PartOf rejection")
+	}
+	if _, err := reviewErr(s, parent.ID, map[string]any{
+		"verdict": reviewAccepted,
+		"note":    "Handed off via fallback note",
+	}); err != nil {
+		t.Fatalf("parent closeout after concurrent PartOf rejection fallback failed: %v", err)
 	}
 }

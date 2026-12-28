@@ -113,7 +113,6 @@ internal/modules/all
 internal/modules/all/node
 internal/modules/computer-use/nodebrowser
 internal/modules/computer-use/nodecua
-internal/modules/health
 internal/modules/lark
 internal/modules/lark/connector/larkcli
 internal/modules/lark/feishubot
@@ -212,7 +211,6 @@ internal/webpush
 internal/webpush/webpushtest
 internal/workspaceboard
 internal/workspacenaming
-plugins
 scripts/fleetsoak
 scripts/pushrec
 scripts/transcribelive

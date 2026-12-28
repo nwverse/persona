@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -39,18 +38,7 @@ var actionTools = []tool{
 }
 
 func decode(raw json.RawMessage, out any) error {
-	if len(raw) == 0 || string(raw) == "null" {
-		raw = json.RawMessage(`{}`)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
-		return fmt.Errorf("invalid arguments: %w", err)
-	}
-	if dec.More() {
-		return errors.New("invalid arguments: trailing JSON value")
-	}
-	return nil
+	return decodeStrictJSONObject(raw, maxArgsBytes, out)
 }
 
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
@@ -64,15 +52,19 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 	if in.Offset == 0 {
 		in.Offset = 1
 	}
+	c, _, _ := a.snapshot()
+	if c == nil {
+		return "", errors.New("OpenProject API token is not configured")
+	}
 	switch name {
 	case "openproject_work_packages":
-		me, err := a.client.currentUser(ctx)
+		me, err := c.currentUser(ctx)
 		if err != nil {
-			a.record(err)
+			a.record(c, err)
 			return "", err
 		}
-		page, err := a.client.workPackages(ctx, me.ID, in.Offset)
-		a.record(err)
+		page, err := c.workPackages(ctx, me.ID, in.Offset)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}
@@ -88,15 +80,15 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		}
 		return clipText(b.String(), 90000), nil
 	case "openproject_work_package":
-		item, err := a.client.workPackage(ctx, in.WorkPackageID)
-		a.record(err)
+		item, err := c.workPackage(ctx, in.WorkPackageID)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}
 		return clipText(formatWorkPackage(item, true), 90000), nil
 	case "openproject_projects":
-		page, err := a.client.projects(ctx, in.Offset)
-		a.record(err)
+		page, err := c.projects(ctx, in.Offset)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}
@@ -112,8 +104,8 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		}
 		return clipText(b.String(), 90000), nil
 	case "openproject_types":
-		page, err := a.client.types(ctx, in.Offset)
-		a.record(err)
+		page, err := c.types(ctx, in.Offset)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}

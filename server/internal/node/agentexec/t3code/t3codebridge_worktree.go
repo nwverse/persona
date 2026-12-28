@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/localpath"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Git linked worktrees (docs/integrations/engines.md "T3 Code"). Persona's concurrent tasks often run in an external
@@ -93,33 +92,39 @@ func (b *t3codeBridge) resolveWorkspace(ctx context.Context, cwd string) (projec
 }
 
 // matchT3CodeProject finds the T3 project whose workspace root is the deepest ancestor of target (or target itself).
-// When resolveLinks is true, both target and each project root are normalized through localpath.EvalPathLinks.
+// Containment is delegated to localpath.Within (cleaned, separator-safe, extended-path stripped, and case-insensitive
+// on Windows). When resolveLinks is true, both target and each project root are normalized through
+// localpath.EvalPathLinks.
 func matchT3CodeProject(projects []t3codeProject, target string, resolveLinks bool) (t3codeProject, bool) {
+	target = strings.TrimSpace(target)
 	if target == "" {
 		return t3codeProject{}, false
 	}
-	candidate := filepath.Clean(target)
+	candidate := filepath.Clean(localpath.StripWinExtendedPath(target))
 	if resolveLinks {
 		resolved, err := localpath.EvalPathLinks(candidate)
 		if err != nil {
 			return t3codeProject{}, false
 		}
-		candidate = filepath.Clean(resolved)
+		candidate = filepath.Clean(localpath.StripWinExtendedPath(resolved))
 	}
 	var best t3codeProject
 	bestLen := -1
 	for _, p := range projects {
+		if p.ID == "" {
+			continue
+		}
 		root := strings.TrimSpace(p.WorkspaceRoot)
 		if root == "" {
 			continue
 		}
-		root = filepath.Clean(root)
+		root = filepath.Clean(localpath.StripWinExtendedPath(root))
 		if resolveLinks {
 			if resolved, err := localpath.EvalPathLinks(root); err == nil {
-				root = filepath.Clean(resolved)
+				root = filepath.Clean(localpath.StripWinExtendedPath(resolved))
 			}
 		}
-		if !t3codePathWithin(candidate, root) {
+		if !localpath.Within(candidate, root) {
 			continue
 		}
 		if len(root) > bestLen || (len(root) == bestLen && (best.ID == "" || p.ID < best.ID)) {
@@ -127,18 +132,6 @@ func matchT3CodeProject(projects []t3codeProject, target string, resolveLinks bo
 		}
 	}
 	return best, best.ID != ""
-}
-
-// t3codePathWithin reports whether path is root or a descendant of root (both cleaned).
-func t3codePathWithin(path, root string) bool {
-	if path == root {
-		return true
-	}
-	sep := string(filepath.Separator)
-	if strings.HasSuffix(root, sep) {
-		return strings.HasPrefix(path, root)
-	}
-	return strings.HasPrefix(path, root+sep)
 }
 
 // t3codeLinkedWorktree inspects dir with Git to report whether it sits inside a Git linked worktree. When it does, it
@@ -203,10 +196,11 @@ func t3codeResolveGitPath(base, raw string) string {
 // errT3CodeWorktreeUnsupported refuses launching a thread in an external Git linked worktree when the running T3 Code
 // server does not advertise `workspaceStrategy` on `t3_thread_launch`, rather than silently starting in the project root.
 func errT3CodeWorktreeUnsupported() error {
-	return &rpc.Error{
-		Code:    "unsupported",
-		Message: "unsupported: 当前 T3 Code 版本不支持在外部 Git worktree 启动线程（t3_thread_launch 缺少 workspaceStrategy），请升级 T3 Code 或在主项目目录启动",
-	}
+	return refusal(
+		"unsupported",
+		"unsupported: 当前 T3 Code 版本不支持在外部 Git worktree 启动线程（t3_thread_launch 缺少 workspaceStrategy），请升级 T3 Code 或在主项目目录启动",
+		nil,
+	)
 }
 
 // rememberWorktreeLocked records the worktree path Persona launched th in so its row reflects the worktree even before

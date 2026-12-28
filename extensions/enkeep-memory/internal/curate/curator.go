@@ -63,7 +63,8 @@ type Curator struct {
 	// patterns first, internal/overview).
 	ProfileInput profile.InputProvider
 	// Workers > 1: the daily pass makes up to this many model calls at once (curate/prefetch.go); 0 or 1: one at a time.
-	Workers int
+	Workers   int
+	workersMu sync.RWMutex
 	// Pressure, when set, is the host's pressure: the daily pass gives way to it (curate/yield.go). nil: never.
 	Pressure pressure.Source
 	// TuneGovernor adjusts a pass's governor before it starts (tests replace its clock; nil in production).
@@ -130,6 +131,8 @@ type Curator struct {
 	// Stage1ReadTimeout overrides the 120s per-call timeout on Stage-1 platform
 	// reads (0 uses DefaultStage1ReadTimeout).
 	Stage1ReadTimeout time.Duration
+	// Stage1OptionalSourceTimeout overrides the 10m fallback ceiling per multi-page Stage-1 source or unit Day read.
+	Stage1OptionalSourceTimeout time.Duration
 
 	// runMu strictly serializes primary background write passes (RunDaily, RunWeekly, RunSynth, Forget, Revalidate,
 	// and LiveDelta drain commits) so releasing c.St.Lock() between weekly stages/batches never lets concurrent
@@ -159,6 +162,9 @@ type Curator struct {
 	// dailyCommitting mirrors DailyCheckpointMeta.Committing in memory for lock-free drain status polling.
 	dailyCommitting atomic.Bool
 	claimsReread    *claimsRereadPass
+	// Per-run watermark for Curator.batch: live digested count when the last all-400 batch was skipped.
+	all400Run      *store.Run
+	all400LastLive int
 	// bodyStateSkipMu tracks units skipped by KB completeness envelope (Contract 1)
 	// so terminal skip states are recorded without writing Done and clear automatically
 	// once the body arrives (body_state becomes complete/truncated or body_bytes > 0).
@@ -277,7 +283,7 @@ func (c *Curator) CloneForIsolatedRun(st *store.Store, src kbsrc.Source) *Curato
 		Logf:         c.Logf,
 		Extension:    c.Extension,
 		ProfileInput: c.ProfileInput,
-		Workers:      c.Workers,
+		Workers:      c.workers(),
 		Hub:          c.Hub,
 		Collect:      c.Collect,
 		PostWeekly:   c.PostWeekly,
@@ -316,17 +322,22 @@ func (c *Curator) BackgroundPaused() bool {
 	return c.Config().PauseBackground
 }
 
-// weeklyWorkers bounds concurrent model calls for weekly parallel stages (mergeClasses, reviewImpact) to [1, 4].
-func (c *Curator) weeklyWorkers() int {
-	w := c.Workers
-	if w < 1 {
-		w = 1
-	}
-	if w > model.LimitConcurrent {
-		w = model.LimitConcurrent
-	}
-	return w
+// SetWorkers updates the worker width used by subsequent curation stages.
+func (c *Curator) SetWorkers(n int) {
+	c.workersMu.Lock()
+	c.Workers = n
+	c.workersMu.Unlock()
 }
+
+// workers bounds concurrent curation model work to [1, model.LimitConcurrent].
+func (c *Curator) workers() int {
+	c.workersMu.RLock()
+	w := c.Workers
+	c.workersMu.RUnlock()
+	return min(max(w, 1), model.LimitConcurrent)
+}
+
+func (c *Curator) weeklyWorkers() int { return c.workers() }
 
 // Kinds of entities the daily pass reads. Every source goes through one pipeline: chats of any source (Lark, mail,
 // WeChat, GitHub…), documents, meetings, events and recordings, and the hub's other sources (internal/sources: agent
@@ -847,6 +858,7 @@ type stage1TimeoutItem struct {
 	fp         string
 	rec        *docObsRecord
 	isExtraRec bool
+	unverified bool
 }
 
 type stage1TimeoutState struct {
@@ -860,6 +872,10 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	if err != nil {
 		return nil, 0, err
 	}
+	if src := c.agentSource(); src != nil {
+		src.SetAgents(c.Config().AgentFilter())
+		defer src.LogItemReads(day)
+	}
 	// The next local midnight, not start+24h: a day is 23 or 25 hours long when daylight saving time changes.
 	end := start.AddDate(0, 0, 1)
 	var entries []wire.KBEntry
@@ -871,11 +887,16 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	if ctx != nil && ctx.Err() != nil {
 		return nil, 0, ctx.Err()
 	}
-	if errors.Is(callErr, ErrDailyStage1ReadTimeout) {
+	if errors.Is(callErr, ErrDailyStage1ReadTimeout) || errors.Is(callErr, ErrBackgroundPaused) || errors.Is(callErr, pressure.ErrSuspended) {
 		return nil, 0, callErr
 	}
 	if callErr != nil {
 		return nil, 0, fmt.Errorf("kb.recent: %w", callErr)
+	}
+	if _, ok := stage1ReadBudgetOf(ctx); ok {
+		if _, err := c.ensurePeopleNames(ctx, true); err != nil {
+			return nil, 0, err
+		}
 	}
 	tracker := stage1TrackerOf(ctx)
 	var out []Unit
@@ -978,6 +999,11 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 			if resolutions != nil && len(*resolutions) > resLen {
 				*resolutions = (*resolutions)[:resLen]
 			}
+			if kind == "chats" && e.Extra == "assistant:unverified" {
+				tracker.resolveUnit(unitRef)
+				tstate.items = append(tstate.items, stage1TimeoutItem{kind: kind, entry: e, unverified: true})
+				continue
+			}
 			if pickup && rec == nil {
 				pickupsReserved++
 			}
@@ -1017,6 +1043,7 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	if len(tstate.items) > 0 {
 		c.logf("daily %s stage S1 retrying %d timed-out unit(s)", day, len(tstate.items))
 		stillTimedOut := 0
+		unverifiedSkipped := 0
 		retryConsecutive := 0
 		for _, item := range tstate.items {
 			if err := yieldStep(ctx); err != nil {
@@ -1048,6 +1075,11 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 				if resolutions != nil && len(*resolutions) > resLen {
 					*resolutions = (*resolutions)[:resLen]
 				}
+				if item.unverified {
+					tracker.resolveUnit(unitRef)
+					unverifiedSkipped++
+					continue
+				}
 				stillTimedOut++
 				retryConsecutive++
 				if retryConsecutive >= stage1MaxConsecutiveTimeouts {
@@ -1055,7 +1087,9 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 				}
 				continue
 			}
-			retryConsecutive = 0
+			if !item.unverified {
+				retryConsecutive = 0
+			}
 			tracker.resolveUnit(unitRef)
 			if item.pickup && item.rec == nil && pickupsReserved > 0 {
 				pickupsReserved--
@@ -1079,6 +1113,9 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 			} else {
 				foldUnit(item.kind, item.pickup, item.fp, item.rec, u, ok)
 			}
+		}
+		if unverifiedSkipped > 0 {
+			c.logf("daily %s stage1 read: source=assistant.conversations unverified_skipped=%d", day, unverifiedSkipped)
 		}
 		if stillTimedOut > 0 {
 			return nil, refusedSkipped, fmt.Errorf("%w: daily %s stage-1 read timed out on %d unit(s) after retry (initial_timeouts=%d)",
@@ -1278,6 +1315,20 @@ func kbChatsSource(src kbsrc.Source) kbsrc.Source {
 		}
 	}
 	return cur
+}
+
+// agentSource is the source that reads the agent sessions, also under a trial's *kbsrc.DryRun; nil when there is none.
+func (c *Curator) agentSource() *srcs.Source {
+	cur := c.Src
+	for {
+		dry, ok := cur.(*kbsrc.DryRun)
+		if !ok || dry == nil {
+			break
+		}
+		cur = dry.Source
+	}
+	src, _ := cur.(*srcs.Source)
+	return src
 }
 
 // cachedChatMeta memoizes Get("chats", id) metadata across days within one rhythm pass.
@@ -2469,35 +2520,16 @@ func renderMetaEntity(d wire.KBDetail, loc *time.Location, attribute bool) ([]st
 
 func (c *Curator) resolveAttendeePeople(ctx context.Context, attendees, existing []string) []string {
 	out := slices.Clone(existing)
-	w := c.whoC()
-	w.mu.Lock()
-	needList := !w.listed
-	w.mu.Unlock()
-	if needList {
-		if src := c.src(ctx); src != nil {
-			if es, err := src.List(ctx, "people"); err == nil {
-				names := make(map[string]string, len(es))
-				for _, e := range es {
-					names[e.ID] = e.Name
-				}
-				w.mu.Lock()
-				w.names = names
-				w.listed = true
-				w.mu.Unlock()
-			} else {
-				// Never cache failed people list reads.
-				return out
-			}
-		}
+	names, err := c.ensurePeopleNames(ctx, false)
+	if err != nil || len(names) == 0 {
+		return out
 	}
-	w.mu.Lock()
 	byName := map[string][]string{}
-	for id, name := range w.names {
+	for id, name := range names {
 		if q := norm.Q(name); q != "" {
 			byName[q] = append(byName[q], id)
 		}
 	}
-	w.mu.Unlock()
 
 	for _, raw := range attendees {
 		clean := stripAttendeeTags(raw)

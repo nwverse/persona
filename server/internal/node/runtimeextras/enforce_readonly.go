@@ -57,6 +57,21 @@ func SupportsEnforcedReadonly(runtimeID, helloAgent, launcherAgent, daemon strin
 	return true
 }
 
+// SupportsNegotiatedEnforcedReadonly adds handshake truthfulness on top of SupportsEnforcedReadonly: once a
+// connection completed runtime.hello, it may claim or accept enforced read-only only when that handshake actually
+// negotiated the enforce_readonly feature (and delivered an OS sandbox for Antigravity).
+func SupportsNegotiatedEnforcedReadonly(runtimeID, helloAgent, launcherAgent, daemon string, remoteAgent, capEnforceReadonly, isEngine, agySandboxSupported, checkNegotiated, enforceReadonlySent, agySandboxSent bool) bool {
+	if checkNegotiated {
+		if !enforceReadonlySent {
+			return false
+		}
+		if cmp.Or(launcherAgent, helloAgent, runtimeID) == agyAgentID && !agySandboxSent {
+			return false
+		}
+	}
+	return SupportsEnforcedReadonly(runtimeID, helloAgent, launcherAgent, daemon, remoteAgent, capEnforceReadonly, isEngine, agySandboxSupported)
+}
+
 func compatibleLauncherAgent(connAgent, launcherAgent string) bool {
 	if connAgent == agyAgentID {
 		return launcherAgent == agyAgentID
@@ -152,24 +167,6 @@ func EnforceRuntimeDispatchReadonly(enforcedRuntime string, dispatchReadonly, fa
 func MergeBinding(dst *string, incoming string) {
 	if dst != nil && *dst == "" {
 		*dst = incoming
-	}
-}
-
-// MergeReadonlyBinding merges a sticky runtime ID and its durable OS-sandbox evidence. The first binding owns the
-// identity; sandbox evidence is an intersection so any copy reporting false can only keep the boundary closed.
-func MergeReadonlyBinding(runtimeID *string, sandbox *bool, incomingID string, incomingSandbox bool) {
-	if runtimeID == nil || incomingID == "" {
-		return
-	}
-	if *runtimeID == "" {
-		*runtimeID = incomingID
-		if sandbox != nil {
-			*sandbox = incomingSandbox
-		}
-		return
-	}
-	if *runtimeID == incomingID && sandbox != nil && !incomingSandbox {
-		*sandbox = false
 	}
 }
 
@@ -383,27 +380,6 @@ func BoundaryDecision(ctx context.Context, constraints *proto.BoundaryConstraint
 	decision := taskboundary.Evaluate(constraints, home, stateCwd, cwd, interaction.ToolName,
 		interaction.MCPServerName, interaction.ToolInput, nil, classifier, stateDirs...)
 	return nodekit.RuntimeBoundaryResolution(decision.Denied(), decision.Reason())
-}
-
-func PreserveReadonlyBinding(dstDispatch *bool, dstRuntime *string, dstSandbox *bool,
-	oldDispatch bool, oldRuntime string, oldSandbox bool,
-) {
-	if dstDispatch != nil && oldDispatch {
-		*dstDispatch = true
-	}
-	if oldRuntime == "" || dstRuntime == nil {
-		return
-	}
-	if *dstRuntime != oldRuntime {
-		*dstRuntime = oldRuntime
-		if dstSandbox != nil {
-			*dstSandbox = oldSandbox
-		}
-		return
-	}
-	if dstSandbox != nil {
-		*dstSandbox = oldSandbox && *dstSandbox
-	}
 }
 
 func ReadonlyLauncherRejected(wantEnforce, stickyBound, isEngine, daemon, launcherNonEmpty, launcherKnown, launcherSupported bool,

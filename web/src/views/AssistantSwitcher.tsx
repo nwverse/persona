@@ -4,7 +4,7 @@
 // while the roster loads or a temporary read fails. A hub without a roster keeps the earlier product row (AppMark,
 // Persona and the hub's connection status) and its original menu.
 // The current pick is kept per hub (lib/manager-choice.ts), including while its roster loads after a reload.
-import { memo, useId, useLayoutEffect, useRef, useState } from "react";
+import { memo, Suspense, useCallback, useId, useLayoutEffect, useRef, useState } from "react";
 import { t } from "../i18n";
 import { errorText } from "../lib/api";
 import { useAssistantIdentity } from "../lib/assistant-identity";
@@ -22,9 +22,11 @@ import { AssistantAvatar } from "../ui/AssistantAvatar";
 import { cx, Spinner, toast, useNow } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { useDeferredMenu } from "../ui/useDeferredMenu";
-import { useDisconnect } from "./DisconnectBrowser";
-import { hubMenuItems, useHubs } from "./hub-menu";
-import { lazyDialog, lazyOverlay } from "./LazyOverlay";
+import { lazyPage } from "../lib/lazy-page";
+import { hubMenuItems, useHubBadges, useHubs } from "./hub-menu";
+import { rosterForHub, useHubRosters } from "../lib/desktop-hub-rosters";
+import { here } from "../lib/hubs";
+import { lazyDialog, lazyOverlay, OverlayBoundary } from "./LazyOverlay";
 import type { ShownCode } from "./ManagerInstall";
 // Theme's system and cross-tab listeners are startup side effects; only the appearance rows move into the lazy chunk.
 import "./theme";
@@ -37,6 +39,8 @@ const NewManager = lazyDialog(() => import("./ManagerInstall").then((m) => m.New
 const CodeDialog = lazyDialog<CodeProps>(() => import("./ManagerInstall").then(({ CodeDialog: Code }) => ({ open: _open, ...rest }: CodeProps) => <Code {...rest} />));
 // Roster, appearance and hub rows load only when their menu opens; the eager owner below retains every dialog and action state.
 const SwitcherMenu = lazyOverlay(() => import("./AssistantSwitcherMenu").then((m) => m.AssistantSwitcherMenu));
+// DisconnectBrowser and lib/disconnect load only when Disconnect is picked from the switcher menu.
+const DisconnectHost = lazyPage(() => import("./DisconnectBrowser").then((m) => m.DisconnectHost));
 /** Its menu's code, fetched once the pointer is over its button (or a key or finger on it): loaded by the click, the
  *  menu opens on it rather than a beat later (#23823). A failed fetch is tried again on the open. */
 const preloadMenu = () => void SwitcherMenu.preload().catch(() => {});
@@ -148,8 +152,17 @@ const SwitcherRow = memo(function SwitcherRow({ phase, online, total, route, bad
   const roster = useRoster();
   const current = useShownManager();
   const hubs = useHubs();
-  const otherHubs = hubMenuItems(hubs);
-  const disconnect = useDisconnect();
+  const hubBadges = useHubBadges({ enabled: hubs.length > 1 });
+  const hubRosters = useHubRosters({ enabled: hubs.length > 1 });
+  const hubLabel = rosterForHub(here(), hubRosters)?.label;
+  const otherHubs = hubMenuItems(hubs, { badges: hubBadges });
+  const [disconnectTrigger, setDisconnectTrigger] = useState(0);
+  const [disconnectBusy, setDisconnectBusy] = useState(false);
+  const startDisconnect = useCallback(() => setDisconnectTrigger((n) => n + 1), []);
+  const resetDisconnect = useCallback(() => {
+    setDisconnectTrigger(0);
+    setDisconnectBusy(false);
+  }, []);
   const list = useAssistantList(Boolean(menu.anchor));
   const { now, asking } = list;
   const statusId = useId();
@@ -158,12 +171,13 @@ const SwitcherRow = memo(function SwitcherRow({ phase, online, total, route, bad
   const me = useAssistantIdentity();
   const hasAssistant = me !== null;
   const linked = phase === "online";
-  const othersWaiting = Object.entries(badges).some(([id, n]) => id !== current && n > 0);
+  const othersWaiting = Object.entries(badges).some(([id, n]) => id !== current && n > 0) ||
+    otherHubs.some((item) => (item.badge ?? 0) > 0);
 
   const name = me?.name ?? "Persona";
   const tone = known ? statusLine(known, now).tone : me?.tone;
   const hostName = useStore((s) => known ? managerHostName(known, s.machines) : undefined);
-  const assistantLine = known ? switcherLine(known, now, hostName) : me?.line;
+  const assistantLine = known ? switcherLine(known, now, hubLabel ? "" : hostName) : me?.line;
   const quiet = linked && !!assistantLine && tone === "green";
   // a page the menu holds is open (Settings, Machines…): the head is lit as the open row is, and its line names the page,
   // so the sidebar still says where you are; what is not as usual (offline, connecting) still takes the line first
@@ -186,16 +200,12 @@ const SwitcherRow = memo(function SwitcherRow({ phase, online, total, route, bad
           </span>
         )}
         {/* The online dot is enough when there is no computer name to show. */}
-        <span id={statusId} className={cx("flex items-center gap-1.5 truncate text-[11px] leading-tight text-ink-3", quiet && (openPage || !hostName) && "sr-only")}>
+        <span id={statusId} className={cx("flex items-center gap-1.5 truncate text-[11px] leading-tight text-ink-3", quiet && (openPage || !hostName) && !hubLabel && "sr-only")}>
           {/* the hub out of reach matters more than the assistant's own state: its line and dot take the place */}
-          {assistantLine && linked ? (
-            <span className="truncate">{assistantLine}</span>
-          ) : (
-            <>
-              <span aria-hidden data-conn-dot className={cx("size-1.5 shrink-0 rounded-full", phaseTone(phase).color)} style={phaseTone(phase).breathing ? BREATHING : undefined} />
-              <span className="truncate">{connStatus(phase, online, total)}</span>
-            </>
+          {(!assistantLine || !linked) && (
+            <span aria-hidden data-conn-dot className={cx("size-1.5 shrink-0 rounded-full", phaseTone(phase).color)} style={phaseTone(phase).breathing ? BREATHING : undefined} />
           )}
+          <span className="truncate">{linked && assistantLine ? assistantLine : connStatus(phase, online, total)}{hubLabel && ` · ${hubLabel}`}</span>
         </span>
       </span>
     </>
@@ -214,12 +224,12 @@ const SwitcherRow = memo(function SwitcherRow({ phase, online, total, route, bad
         aria-describedby={me ? statusId : undefined}
         data-assistant-switcher={me?.id ?? ""}
         aria-current={openPage ? "page" : undefined}
-        title={compact ? [name, openPage?.label, quiet && !hostName ? "" : assistantLine || connStatus(phase, online, total)].filter(Boolean).join(" · ") : undefined}
+        title={compact ? [name, openPage?.label, quiet && !hostName ? "" : assistantLine || connStatus(phase, online, total), hubLabel].filter(Boolean).join(" · ") : undefined}
         className={cx(compact ? "flex rounded-control p-0.5" : headClass, "transition-[background-color,transform] duration-100 hover:bg-hover active:scale-[0.98]", openPage ? "bg-hover-2" : menu.anchor && "bg-hover")}
       >
         {compact ? face : headBody}
         {/* the menu is gone while the hub revokes this browser's token or makes an install code: the row says it is busy */}
-        {compact ? null : disconnect.busy || asking ? <Spinner size={12} /> : <Icon name="chevron" size={12} stroke={2} className={cx("shrink-0 text-ink-3 transition-transform duration-200", menu.anchor && "rotate-180")} />}
+        {compact ? null : disconnectBusy || asking ? <Spinner size={12} /> : <Icon name="chevron" size={12} stroke={2} className={cx("shrink-0 text-ink-3 transition-transform duration-200", menu.anchor && "rotate-180")} />}
       </button>
       {menu.anchor && (
         <SwitcherMenu
@@ -239,10 +249,16 @@ const SwitcherRow = memo(function SwitcherRow({ phase, online, total, route, bad
           pages={pages}
           activeKey={activeKey}
           settingsInSidebar={settingsInSidebar}
-          onDisconnect={disconnect.start}
+          onDisconnect={startDisconnect}
         />
       )}
-      {disconnect.dialog}
+      {disconnectTrigger > 0 && (
+        <OverlayBoundary open onClose={resetDisconnect} resetKey={disconnectTrigger}>
+          <Suspense fallback={null}>
+            <DisconnectHost trigger={disconnectTrigger} onBusyChange={setDisconnectBusy} />
+          </Suspense>
+        </OverlayBoundary>
+      )}
       {list.dialogs}
     </>
   );

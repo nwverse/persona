@@ -26,6 +26,7 @@ extension MarkdownUI.Theme {
                 // (`runFonts`); its ink is `InlineCodeInk`'s. A thin space where it meets a CJK letter (`InlineCodeGap`).
                 FontFamilyVariant(.monospaced)
                 FontSize(.em(ReplyMetrics.inlineCode))
+                MarkdownTracking(points: 0) // monospace keeps neutral tracking, not the prose negative tracking
                 InlineCodeInk()
             }
             .strong { FontWeight(.semibold) }
@@ -113,23 +114,43 @@ extension MarkdownUI.Theme {
     /// The reply's paragraph (also `personaBilingual`'s, with a block's translation under it). Its words and headings',
     /// cells' and list items' (paragraphs too) are drawn with their inline formulas on the baseline (`formulaBaselines`).
     @MainActor static func personaParagraph(_ config: BlockConfiguration) -> some View {
-        // Words a reading surface makes tappable for lookup (#10977, `textLookupSurface`); as they were elsewhere.
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
+        let markdown = config.content.renderMarkdown()
+        // Wide screens cap plain prose at `MarkdownProse.measure`; image-bearing paragraphs opt out inside the helper.
+        return config.label
+            .inlineFormulaSizing(markdown: markdown)
+            .markdownMeasure(markdown)
+            .markdownTracking(.body)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
             .markdownMargin(top: 0, bottom: ReplyMetrics.paragraphBottom)
     }
 
     @MainActor static func personaHeading1(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading1.top, bottom: ReplyMetrics.heading1.bottom)
+        let markdown = config.content.renderMarkdown()
+        return config.label
+            .inlineFormulaSizing(markdown: markdown)
+            .markdownMeasure(markdown)
+            .markdownTracking(.title)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading1.top, bottom: ReplyMetrics.heading1.bottom)
             .markdownTextStyle { FontWeight(.bold); FontSize(.em(ReplyMetrics.heading1.size)) }
     }
 
     @MainActor static func personaHeading2(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading2.top, bottom: ReplyMetrics.heading2.bottom)
+        let markdown = config.content.renderMarkdown()
+        return config.label
+            .inlineFormulaSizing(markdown: markdown)
+            .markdownMeasure(markdown)
+            .markdownTracking(.heading)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading2.top, bottom: ReplyMetrics.heading2.bottom)
             .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
     }
 
     @MainActor static func personaHeading3(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading3.top, bottom: ReplyMetrics.heading3.bottom)
+        let markdown = config.content.renderMarkdown()
+        return config.label
+            .inlineFormulaSizing(markdown: markdown)
+            .markdownMeasure(markdown)
+            .markdownTracking(.heading)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading3.top, bottom: ReplyMetrics.heading3.bottom)
             .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
     }
 
@@ -137,7 +158,12 @@ extension MarkdownUI.Theme {
     /// below the third level (the secondary level's size), semibold in the quieter ink, more space above than below.
     /// Its label is built as heading1–3's are: a modifier theirs gains (the style's run fonts, say) belongs here too.
     @MainActor static func minorHeading(_ config: BlockConfiguration) -> some View {
-        config.label.lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading4.top, bottom: ReplyMetrics.heading4.bottom)
+        let markdown = config.content.renderMarkdown()
+        return config.label
+            .inlineFormulaSizing(markdown: markdown)
+            .markdownMeasure(markdown)
+            .markdownTracking(.secondary)
+            .lookUpWords(config.content).pressableLinks(config.content).runFonts().formulaBaselines(config.content).markdownMargin(top: ReplyMetrics.heading4.top, bottom: ReplyMetrics.heading4.bottom)
             .markdownTextStyle {
                 FontWeight(.semibold)
                 FontSize(.em(ReplyMetrics.heading4.size))
@@ -176,7 +202,7 @@ struct MaxWidthLayout: Layout {
 /// leading gutter aligned to the single-line center or multi-line last line, keeping bubble width and height invariant.
 struct UserBubbleGutterLayout: Layout {
     /// The room a bubble leaves on its left at least; a message's pictures leave it too (`MessagePictureBlock`).
-    static let gutter: CGFloat = 48
+    static let gutter: CGFloat = 36
     var gutterMinWidth: CGFloat = UserBubbleGutterLayout.gutter
     var lastLineAnchor: CGFloat = Theme.Space.l + Theme.Space.s
 
@@ -508,7 +534,8 @@ private struct SendingClockTaskKey: Equatable {
 
 /// A message just sent from this phone, before the transcript has it: drawn like a sent bubble right away, with a
 /// quiet delayed clock while sending (hidden once the hub accepts the message), the clock and "Sends when connected"
-/// immediately while waiting for the network (Outbox.swift), and a red "Resend" immediately when it failed. A long
+/// immediately while waiting for the network (Outbox.swift), and a red "Resend" immediately when it failed, with why
+/// under the bubble for as long as it stays. A long
 /// press gives an action bar like a sent message's, with Copy, Select Text and Share (#6427): one that never went out
 /// can be copied rather than typed again. One only on this phone (failed or waiting) ends the bar in Delete / Don't
 /// Send, as its mark's menu does (#4626).
@@ -529,6 +556,14 @@ struct PendingBubble: View {
         phase: ChatSendFeedback.Phase?
     ) -> ChatSendFeedback.Phase? {
         feedbackID == messageID ? phase : nil
+    }
+
+    /// Why a failed one did not go, as its notice said (`PendingMessage.failure`); nil while it is going out or waits, and
+    /// for a failed edit, whose line has it beside its Retry.
+    nonisolated static func shownReason(_ msg: PendingMessage) -> String? {
+        guard msg.state == .failed, msg.editGroupID == nil,
+              let reason = msg.failure?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty else { return nil }
+        return reason
     }
 
     var msg: PendingMessage
@@ -643,6 +678,9 @@ struct PendingBubble: View {
                     .themedButton()
                     .accessibilityIdentifier("chat.editRetrySend")
                 }
+            } else if let reason = Self.shownReason(msg) {
+                Text(reason).font(Theme.Font.label).foregroundStyle(Theme.danger).multilineTextAlignment(.trailing).lineLimit(4)
+                    .accessibilityIdentifier("chat.sendFailure")
             }
             if cardSource != nil {
                 Text("From a card").font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -1087,7 +1125,7 @@ struct AssistantText: View, Equatable {
     @Environment(\.assistantCardConversation) private var cardConversation
 
     /// In the new layout's box (not the words between an agent's steps).
-    private var boxed: Bool { layout.on && !quiet }
+    private var boxed: Bool { layout.on && !layout.reading && !quiet }
     /// Keep inline `persona-view` cards directly on the chat canvas instead of nesting them inside the prose box.
     private var splitsCardsOutOfBox: Bool {
         boxed && cardConversation != nil && !AssistantViewBlocks.parse(item.text ?? "").isEmpty

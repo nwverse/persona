@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -164,6 +165,7 @@ func (c *Client) Interrupt(ctx context.Context, ref SessionRef) error {
 type SessionInfo struct {
 	ID        string `json:"id"`
 	SessionID string `json:"session_id"`
+	MachineID string `json:"machine_id"`
 	Status    string `json:"status"`
 	State     string `json:"state"`
 	Starting  bool   `json:"starting"`
@@ -236,12 +238,12 @@ func (c *Client) lookupSessionFromList(ctx context.Context, ref SessionRef) (Ses
 		return SessionInfo{}, false
 	}
 	for _, s := range out.Sessions {
+		if s.MachineID != "" && s.MachineID != ref.MachineID {
+			continue
+		}
 		if s.SessionID == ref.SessionID || s.ID == ref.SessionID {
 			return s, true
 		}
-	}
-	if len(out.Sessions) > 0 {
-		return out.Sessions[0], true
 	}
 	return SessionInfo{}, false
 }
@@ -346,6 +348,20 @@ func (c *Client) NotifyOwner(ctx context.Context, title, body string) error {
 	}, nil)
 }
 
+const (
+	hubResponseLimit     = 4 << 20
+	maxHubErrorBodyRunes = 512
+)
+
+var hubLocalPathPattern = regexp.MustCompile(`(?i)(?:[a-z]:\\[^\s"'` + "`" + `<>]+|\\\\[^\s"'` + "`" + `<>]+|(?:\\?/)(?:home|Users|data00|root|tmp|var|private|etc|opt|srv|mnt|run|Library|Applications|Volumes|usr|bin|sbin|workspace|data|System)(?:\\?/)[^\s"'` + "`" + `<>]+)`)
+
+func (c *Client) redactToken(s string) string {
+	if c.token != "" {
+		return strings.ReplaceAll(s, c.token, "[REDACTED]")
+	}
+	return s
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path string, in, out any) error {
 	var bodyReader io.Reader
 	if in != nil {
@@ -367,15 +383,25 @@ func (c *Client) doJSON(ctx context.Context, method, path string, in, out any) e
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if c.token != "" && strings.Contains(err.Error(), c.token) {
+			return errors.New(c.redactToken(err.Error()))
+		}
 		return err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, hubResponseLimit+1))
 	if err != nil {
 		return err
 	}
+	if len(raw) > hubResponseLimit {
+		return fmt.Errorf("hub %s %s: response exceeded %d bytes", method, path, hubResponseLimit)
+	}
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("hub %s %s: HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(raw)))
+		snippet := hubLocalPathPattern.ReplaceAllString(c.redactToken(strings.TrimSpace(string(raw))), "[local-path]")
+		if runes := []rune(snippet); len(runes) > maxHubErrorBodyRunes {
+			snippet = strings.TrimSpace(string(runes[:maxHubErrorBodyRunes])) + "…"
+		}
+		return fmt.Errorf("hub %s %s: HTTP %d: %s", method, path, resp.StatusCode, snippet)
 	}
 	if out != nil && len(raw) > 0 {
 		return json.Unmarshal(raw, out)

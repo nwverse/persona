@@ -182,6 +182,7 @@ extension AppModel {
             store.pending[index].dispatched = true
             if news {
                 writeOutbox()
+                CacheWrites.hurry() // the request waits for it
                 await CacheWrites.drain()
             }
         }
@@ -595,6 +596,9 @@ extension AppModel {
 
     /// Flushes any coalesced draft, quote, or comment persistence before leaving the foreground or terminating.
     func flushDraftCaches() {
+        #if os(iOS)
+        phoneChats.starterWriter.flush()
+        #endif
         draftWriter.flush()
         contextWriter.flush()
         commentWriter.flush()

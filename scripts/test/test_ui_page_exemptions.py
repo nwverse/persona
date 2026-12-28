@@ -272,7 +272,7 @@ class PageTests(CommandCase):
                      "web/src/views/ChatView.tsx", "web/src/messages/Body.tsx", "web/src/MessageStream.tsx",
                      "web/src/ThreadTimeline.tsx", "web/src/NavigationBar.tsx", "web/src/RootShell.tsx",
                      "web/src/App.tsx", "web/src/Sidebar.tsx", "web/src/views/AgentsPage.tsx",
-                     "web/src/modules/health/Health.tsx"):
+                     "web/src/views/spaces/Space.tsx"):
             with self.subTest(path=path):
                 self.register(record(path))
                 self.commit("Attempt to exclude a shared surface")

@@ -368,3 +368,135 @@ func TestSpeakerEditAfterTrimRefusesImport(t *testing.T) {
 		t.Fatalf("import after trim = %v, want ErrTranscriptExpired", err)
 	}
 }
+
+// The timeline of the final pass comes with labels of its own. The names the owner gave and the speakers they merged
+// stay, and two voices never become one speaker.
+func TestFinalPassTimelineKeepsNamesAndMerges(t *testing.T) {
+	ctx := context.Background()
+	st, svc := newMemService(t)
+	seedHubSpeakerMeeting(t, st, ctx, svc, hubSpeakerID, standardSpeakerLines())
+	first := standardImport("run-first")
+	first.Turns[2].Cluster = "c3"
+	if _, err := svc.ImportSpeakerTurns(ctx, hubSpeakerID, first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.EditSpeakers(ctx, hubSpeakerID, docwriter.SpeakerEditRequest{Rev: 1, Ops: []docwriter.SpeakerEditOp{
+		{Op: "name", ID: "s1", Name: "Ada"}, {Op: "merge", From: "s3", Into: "s1"},
+	}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	final := standardImport("final 1")
+	final.Turns = []docwriter.RawSpeakerTurn{
+		{Start: 0, End: 34, Cluster: "1-1:0"}, {Start: 36, End: 72, Cluster: "1-1:1"}, // one try
+		{Start: 73, End: 90, Cluster: "2-1:0"}, {Start: 91, End: 110, Cluster: "2-1:1"}, // and the next
+	}
+	if _, err := svc.ImportSpeakerTurns(ctx, hubSpeakerID, final); err != nil {
+		t.Fatal(err)
+	}
+	d, err := svc.SpeakerDetail(ctx, hubSpeakerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.People) != 4 || d.People[0].Name != "Ada" || d.People[2].ID != "s3" || d.People[2].MergedInto != "s1" || d.People[3].Name != "" {
+		t.Fatalf("people = %+v", d.People)
+	}
+	seen := map[docwriter.SpeakerID]bool{}
+	for _, turn := range d.Spans {
+		if seen[turn.Speaker] {
+			t.Fatalf("two voices became %s: %+v", turn.Speaker, d.Spans)
+		}
+		seen[turn.Speaker] = true
+	}
+}
+
+func TestRecordingStateSaysTheSpeakersWereDeleted(t *testing.T) {
+	ctx := context.Background()
+	st, svc := newMemService(t)
+	seedHubSpeakerMeeting(t, st, ctx, svc, hubSpeakerID, standardSpeakerLines())
+	if _, err := svc.ImportSpeakerTurns(ctx, hubSpeakerID, standardImport("run")); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []bool{false, true} {
+		if state, err := svc.ReadRecordingState(ctx, hubSpeakerID); err != nil || state.SpeakersCleared != want || !state.SpeakerSupported {
+			t.Fatalf("state = %+v, %v, want speakers deleted %v", state, err, want)
+		}
+		if _, err := svc.EditSpeakers(ctx, hubSpeakerID, docwriter.SpeakerEditRequest{
+			Rev: pairRev(t, svc, hubSpeakerID), Ops: []docwriter.SpeakerEditOp{{Op: "clear"}}}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+type failAuxReadStore struct {
+	*memKBStore
+	failFile string
+	failErr  error
+}
+
+func (s *failAuxReadStore) AuxRead(ctx context.Context, id, file string) (bool, []byte, string, error) {
+	if s.failErr != nil && file == s.failFile {
+		return false, nil, "", s.failErr
+	}
+	return s.memKBStore.AuxRead(ctx, id, file)
+}
+
+func TestImportSpeakerTurnsFailsOnHubTranscriptReadError(t *testing.T) {
+	ctx := context.Background()
+	base := NewMemStore()
+	unavail := &kbdoc.Error{Code: kbdoc.CodeUnavailable, Message: "hub_segments read unavailable"}
+	wrapped := &failAuxReadStore{memKBStore: base}
+	svc := newTestService(t, wrapped)
+
+	// Seed a hub-transcribed meeting whose transcript lives solely in hub_segments.json.
+	u := meetingUpload()
+	u.Segments = nil
+	if _, err := svc.PutRecording(ctx, docwriter.PutRecordingRequest{
+		ID: docwriter.RecordID(hubSpeakerID), Upload: u, Duration: 120, Complete: true,
+	}); err != nil {
+		t.Fatalf("seed upload: %v", err)
+	}
+	meetingRaw, _ := json.MarshalIndent(map[string]any{
+		"transcription": map[string]any{"mode": "hub", "state": "final"},
+	}, "", "  ")
+	if _, err := base.Commit(ctx, kbdoc.Commit{
+		DomainID: did(hubSpeakerID), BaseRevision: 1,
+		Docs: []kbdoc.DocPart{{Kind: kbdoc.DocMeeting, Content: append(meetingRaw, '\n'), Revision: 0}},
+	}); err != nil {
+		t.Fatalf("seed meeting: %v", err)
+	}
+	lines := standardSpeakerLines()
+	hub := map[string]any{"rev": 1, "pass": "final", "timing": "exact", "segments": []map[string]any{}}
+	for _, l := range lines {
+		hub["segments"] = append(hub["segments"].([]map[string]any), map[string]any{
+			"start": l.Start, "end": l.End, "text": l.Text, "source": "hub",
+		})
+	}
+	hubRaw, _ := json.MarshalIndent(hub, "", "  ")
+	if _, _, err := base.AuxWrite(ctx, hubSpeakerID, "hub_segments.json", append(hubRaw, '\n'), "", true); err != nil {
+		t.Fatalf("seed hub segments: %v", err)
+	}
+
+	wrapped.failFile, wrapped.failErr = "hub_segments.json", unavail
+	req := standardImport("run-transient-hub-err")
+	changed, err := svc.ImportSpeakerTurns(ctx, hubSpeakerID, req)
+	if !errors.Is(err, unavail) || changed {
+		t.Fatalf("ImportSpeakerTurns during hub_segments failure = (changed=%v, err=%v), want (false, %v)", changed, err, unavail)
+	}
+	// Nothing should have been committed while hub_segments.json was unreadable.
+	wrapped.failErr = nil
+	if d, derr := svc.SpeakerDetail(ctx, hubSpeakerID); derr != nil || d != nil {
+		t.Fatalf("SpeakerDetail after failed import = (%+v, %v), want (nil, nil)", d, derr)
+	}
+	// Retrying the same run once the read recovers succeeds with accurate stats and quality.
+	changed, err = svc.ImportSpeakerTurns(ctx, hubSpeakerID, req)
+	if err != nil || !changed {
+		t.Fatalf("retry ImportSpeakerTurns = (changed=%v, err=%v), want (true, nil)", changed, err)
+	}
+	d, err := svc.SpeakerDetail(ctx, hubSpeakerID)
+	if err != nil || d == nil {
+		t.Fatalf("SpeakerDetail after recovery = (%+v, %v)", d, err)
+	}
+	if d.State != "ready" || d.Quality != "ok" || len(d.People) != 2 || d.People[0].Lines != 2 || d.People[1].Lines != 1 {
+		t.Fatalf("recovered SpeakerDetail = %+v, want ready/ok with 2 and 1 lines", d)
+	}
+}

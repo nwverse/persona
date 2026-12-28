@@ -12,16 +12,37 @@ import (
 )
 
 // Sidecar is disabled at its zero value. An adopter must explicitly enable it at the read boundary.
-type Sidecar struct{ enabled bool }
+type Sidecar struct {
+	enabled bool
+	extra   []assistantwire.SettingMetadata
+}
 
 func New(enabled bool) Sidecar { return Sidecar{enabled: enabled} }
+
+// NewWithRegistered enables the sidecar and appends metadata entries derived from module-registered settings. The
+// entries come from the same modapi.Setting.Meta the manager catalog uses, so a registered key is described once.
+func NewWithRegistered(enabled bool, registered []assistantwire.SettingMetadata) Sidecar {
+	return Sidecar{enabled: enabled, extra: slices.Clone(registered)}
+}
+
+// mergedCatalog returns the static catalog with the registered entries appended, sorted and rehashed. View and
+// Compare must use the same merged set so a client comparing a View's own keys and hash sees no drift.
+func (s Sidecar) mergedCatalog() assistantwire.SettingsMetadataCatalog {
+	view := catalog()
+	if len(s.extra) > 0 {
+		view.Entries = append(slices.Clone(view.Entries), s.extra...)
+		slices.SortFunc(view.Entries, func(a, b assistantwire.SettingMetadata) int { return cmp.Compare(a.Key, b.Key) })
+		view.CatalogHash = schemaHash(view.Entries)
+	}
+	return view
+}
 
 // View returns a detached copy of the catalog, or no view when disabled.
 func (s Sidecar) View() (assistantwire.SettingsMetadataCatalog, bool) {
 	if !s.enabled {
 		return assistantwire.SettingsMetadataCatalog{}, false
 	}
-	view := catalog()
+	view := s.mergedCatalog()
 	view.Entries = slices.Clone(view.Entries)
 	return view, true
 }
@@ -60,6 +81,8 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	}
 
 	add(followAccount, basic, low, "choice:default", settings.UIPlacementsKey, "web.fonts.sans", "web.fonts.mono")
+	add(account, basic, low, off, settings.HideDispatchedAgentsKey)
+	add(account, basic, low, off, settings.MemoryTurnDisplayKey)
 	add(account, advanced, medium, on, settings.EmptyTurnNudgeKey)
 	add(account, advanced, medium, "int:2", settings.EmptyTurnNudgeMaxAttemptsKey)
 	add(followAccount, advanced, medium, "empty:list", settings.UIPlacementsUsageKey)
@@ -81,7 +104,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	)
 	assistant(advanced, high, off, "agent_communication", "agent_cards_to_owner", "inbox_signals")
 	add(account, advanced, high, off,
-		settings.AgentNotesDispatchKey, settings.AgentBackgroundSearchKey, settings.CrossSpaceBorrowKey,
+		settings.AgentNotesDispatchKey, settings.AgentBackgroundSearchKey, settings.AgentMemorySearchKey, settings.CrossSpaceBorrowKey,
 		settings.DoneNeedsDeliveryKey, settings.ParkWatchAutoApproveKey, settings.VisualEvidenceAnyPathKey,
 	)
 	assistant(advanced, medium, on, "watch_stall_guard")
@@ -144,6 +167,8 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	assistant(advanced, medium, "int:20", "idle_release_minutes")
 	assistant(advanced, medium, "int:30", "done_close_minutes")
 	assistant(advanced, high, "choice:sandbox", "readonly_mode")
+	add(account, advanced, high, "choice:default", settings.PermissionTierKey)
+	add(account, advanced, high, off, settings.LarkxGuestFullSessionUnrestrictedKey)
 	assistant(advanced, high, "choice:guided", "orchestration_policy")
 	add(account, advanced, medium, "empty:overrides", settings.CapabilityPinningKey)
 	add(account, advanced, low, "none", settings.CapabilityUsageKey)
@@ -179,13 +204,14 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	add(account, advanced, medium, "int:15", modapi.OwnerWordsTriageEveryKey)
 	assistant(advanced, medium, off,
 		"follow_defaults_across_agents", "load_all_tools", "code_mode", "close_ended_terminals",
-		"background_supervisor_keeps_context", "main_handoff_skips_background",
+		"background_supervisor_keeps_context", "main_handoff_skips_background", "switch_reference_handoff",
 	)
 	assistant(advanced, high, "choice:exclude", "tool_folding_sensitive")
 	assistant(advanced, high, "choice:main_only", "agent_card_supervision")
 	assistant(advanced, medium, "choice:all", "auto_supervision_mode")
 	assistant(advanced, low, off, "main_supervises_own_tasks")
 	assistant(advanced, medium, "int:1440", "stale_todo_after_minutes")
+	add(account, advanced, medium, "int:360", settings.StaleTodoUnstartedAfterMinutesKey)
 	assistant(advanced, medium, "int:4320", "stale_todo_brief_after_minutes")
 	assistant(advanced, medium, "int:10080", "stale_todo_owner_after_minutes")
 	assistant(advanced, high, "int:0", "question_timeout_minutes")
@@ -207,6 +233,21 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	add(account, basic, high, "empty:list", settings.UrgentCallOncallTrustedSendersKey)
 	add(account, advanced, medium, "empty:list", settings.UrgentCallOncallTrustedChatsKey)
 	add(account, basic, medium, "empty:list", settings.UrgentCallAutoTighteningsKey)
+	add(account, advanced, medium, "choice:stable", settings.FeatureChannelKey)
+	add(account, basic, medium, "empty:text", settings.TimezoneKey)
+	add(account, basic, medium, off, settings.NextSuggestionsKey)
+	add(account, basic, medium, on, settings.WorkGuideKey, settings.AgentAutoNamingKey)
+	add(account, advanced, high, off, settings.RestartAutoResumeKey, settings.SchedulesPausedKey)
+	add(account, advanced, medium, "int:12", settings.IdleCloseHoursKey)
+	add(account, advanced, medium, "int:3", settings.ArchiveClosedDaysKey)
+	add(account, advanced, medium, on, settings.KeepOpenPRSessionsKey)
+	add(account, advanced, medium, "int:2", settings.ArchiveMergedPRHoursKey)
+	add(account, advanced, high, on, settings.ApprovalInlinePreviewKey)
+	add(account, advanced, high, "int:8000", settings.ApprovalInlinePreviewMaxCharsKey)
+	add(account, advanced, high, on, settings.InboxTriageEnabledKey, settings.InboxTranslateEnabledKey)
+	add(account, advanced, medium, off, settings.SupervisionDigestEnabledKey, settings.SupervisionDirectionDenoiseKey)
+	add(account, advanced, high, "policy:disabled_spending_cap", settings.SpendingCapSettingToolKey)
+	add(account, advanced, high, "policy:shadow_workflow_budget", settings.WorkflowBudgetSettingToolKey)
 
 	slices.SortFunc(entries, func(a, b assistantwire.SettingMetadata) int { return cmp.Compare(a.Key, b.Key) })
 	return assistantwire.SettingsMetadataCatalog{

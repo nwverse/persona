@@ -407,6 +407,10 @@ nonisolated struct APIClient: Sendable {
         comps.percentEncodedPath = base + Self.encodedPath(path)
         let items = query.filter { !$0.value.isEmpty }.map { URLQueryItem(name: $0.key, value: $0.value) }.sorted { $0.name < $1.name } + repeated
         if !items.isEmpty { comps.queryItems = items }
+        // URLQueryItem leaves literal plus signs intact, but the hub decodes them as spaces.
+        if query["machine_id"]?.contains("+") == true {
+            comps.percentEncodedQuery = comps.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
         return direct ? comps.url! : HubTransport.resolve(comps.url!, hub: config.url)
     }
 
@@ -482,7 +486,8 @@ nonisolated struct APIClient: Sendable {
     }
 
     /// Whether a request goes by the manager the Persona page shows: the assistant's routes (`/api/v1/assistant…`),
-    /// including per-manager ordinary conversation pins (`/api/v1/assistant/conversations/{id}/pin`), but not other
+    /// including per-manager ordinary conversation pins, groups, and projects
+    /// (`/api/v1/assistant/conversations/{id}/{pin,group,project}`), but not other
     /// single-conversation routes (`/api/v1/assistant/conversations/{id}…`), which the hub sends to the conversation's
     /// own manager and a named one would override, nor the health space's (`space`), which stays the default's.
     nonisolated static func assistantRoute(_ path: String, query: [String: String]) -> Bool {
@@ -490,7 +495,8 @@ nonisolated struct APIClient: Sendable {
         guard path == base || path.hasPrefix(base + "/") || path.hasPrefix(base + "?"),
               query["space"]?.isEmpty != false, !path.contains("space=") else { return false }
         let parts = path.dropFirst(base.count).split(separator: "?", maxSplits: 1).first?.split(separator: "/") ?? []
-        if parts.count == 3 && parts[0] == "conversations" && (parts[2] == "pin" || parts[2] == "project") { return true }
+        if parts.count == 3 && parts[0] == "conversations"
+            && (parts[2] == "pin" || parts[2] == "group" || parts[2] == "project") { return true }
         return !(parts.count > 1 && parts[0] == "conversations")
     }
 
@@ -1553,7 +1559,8 @@ nonisolated struct APIClient: Sendable {
     }
     /// The conversation follows Model configuration › Main chat again (DELETE …/conversations/{id}/model, #5033).
     func deleteConversationModel(machine: String, conversation: String) async throws {
-        try await delete("/api/v1/assistant/conversations/\(conversation.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? conversation)/model")
+        _ = try await request("DELETE", conversationSwitchPath(conversation, suffix: "model"),
+                              query: ["machine_id": machine])
     }
     private func conversationSwitchPath(_ conversation: String, suffix: String) -> String {
         let id = conversation.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? conversation
@@ -2619,8 +2626,13 @@ nonisolated struct APIClient: Sendable {
     /// background, a reply it writes starts again with the messages). 409 `nothing_queued`, `send_now_unsupported`,
     /// `send_now_unrecognized` (#2467), `send_now_in_doubt`; an older node `node_outdated`. The hub's words for them are
     /// in the reader's language.
-    func sendQueuedNow(_ k: SessionKey) async throws {
-        try await post(sp(k) + "/queue/send-now", timeout: 30)
+    func sendQueuedNow(_ k: SessionKey, stopBackground: Bool = false) async throws {
+        if stopBackground {
+            struct Body: Encodable, Sendable { let stop_background = true }
+            try await post(sp(k) + "/queue/send-now", body: Body(), timeout: 30)
+        } else {
+            try await post(sp(k) + "/queue/send-now", timeout: 30)
+        }
     }
 
     /// Response from `POST /api/v1/assistant/conversations/{id}/relays/deliver` (`assistantwire.RelaysDeliverReply`).
@@ -2766,6 +2778,16 @@ nonisolated struct APIClient: Sendable {
         var manager: String?
         /// The permission for new non-guest conversations without an explicit mode; existing conversations keep theirs.
         var defaultPermissionMode: String?
+        /// Unified global permission tier (`"default"`, `"acceptEdits"`, `"auto"`, `"bypassPermissions"`); nil from an older manager.
+        var permissionTier: String?
+        /// Whether the manager has an explicitly persisted unified permission tier; nil from older 3-tier or legacy managers.
+        var permissionTierExplicit: Bool?
+        /// Canonical global permission tiers advertised by the manager; nil from older 3-tier or intermediate 4-tier managers.
+        var permissionTiers: [String]?
+        /// Opt-in plain-language AI explanations for hard-to-summarize approval requests; nil from an older manager.
+        var approvalPlainExplain: Bool?
+        /// Whether Tier 1 internal reversible settings auto-approve; nil from an older manager.
+        var autoApproveReversibleSettings: Bool?
         // Settings › Assistant Profile › Agent Follow-Up (#7005; the web's Settings › Assistant, "Starting tasks" and
         // "Agent follow-up"): each the value in effect, nil from a hub without it, which hides its row.
         /// Start what the owner asked for in a chat right away (#2559). On by default.
@@ -2860,6 +2882,11 @@ nonisolated struct APIClient: Sendable {
         enum CodingKeys: String, CodingKey {
             case launcher, cwd, conversations, timezone, main, leaders, manager, dashboards, sidebar
             case defaultPermissionMode = "default_permission_mode"
+            case permissionTier = "permission_tier"
+            case permissionTierExplicit = "permission_tier_explicit"
+            case permissionTiers = "permission_tiers"
+            case approvalPlainExplain = "approval_plain_explain"
+            case autoApproveReversibleSettings = "auto_approve_reversible_settings"
             case agentCardSupervision = "agent_card_supervision"
             case agentCardsToOwner = "agent_cards_to_owner"
             case machineID = "machine_id", mainMachineID = "main_machine_id", notes = "notes_effective", mainTasksQuiet = "main_tasks_quiet"
@@ -3029,6 +3056,63 @@ nonisolated struct APIClient: Sendable {
         }
     }
 
+    /// Receipt returned by `PUT /api/v1/assistant/conversations/{id}/group` and `PUT /api/v1/assistant/conversation-groups` (#25940, #45539).
+    struct ConversationGroupAnswer: Decodable, Equatable, Sendable {
+        var ok: Bool
+        var changed: Bool
+    }
+
+    private struct ConversationGroupMoveBody: Encodable {
+        var group: String
+        var color: String?
+        var expectedConversationGroups: [ConversationGroup]
+
+        enum CodingKeys: String, CodingKey {
+            case group, color
+            case expectedConversationGroups = "expected_conversation_groups"
+        }
+    }
+
+    private struct ConversationGroupsUpdateBody: Encodable {
+        var conversationGroups: [ConversationGroup]
+        var expectedConversationGroups: [ConversationGroup]
+
+        enum CodingKeys: String, CodingKey {
+            case conversationGroups = "conversation_groups"
+            case expectedConversationGroups = "expected_conversation_groups"
+        }
+    }
+
+    /// Moves a conversation into `group` (empty string removes it from its current sidebar group) with CAS
+    /// `expected_conversation_groups` (`PUT /api/v1/assistant/conversations/{id}/group`, #25940, #45539).
+    /// Moving a pinned chat atomically unpins and groups it on the hub while preserving resident leader status.
+    @discardableResult
+    func moveConversationToGroup(
+        _ id: String,
+        group: String,
+        color: String? = nil,
+        expected: [ConversationGroup],
+        opID: UUID? = nil
+    ) async throws -> ConversationGroupAnswer {
+        let body = ConversationGroupMoveBody(group: group, color: color, expectedConversationGroups: expected)
+        let data = try await request("PUT", "/api/v1/assistant/conversations/\(TodosLogic.pathComponent(id))/group",
+                                     body: body, opID: opID)
+        return try JSON.decoder.decode(ConversationGroupAnswer.self, from: data)
+    }
+
+    /// Replaces the ordered sidebar conversation group list with CAS `expected_conversation_groups`
+    /// (`PUT /api/v1/assistant/conversation-groups`, #25940).
+    @discardableResult
+    func replaceConversationGroups(
+        _ groups: [ConversationGroup],
+        expected: [ConversationGroup],
+        opID: UUID? = nil
+    ) async throws -> ConversationGroupAnswer {
+        let body = ConversationGroupsUpdateBody(conversationGroups: groups, expectedConversationGroups: expected)
+        let data = try await request("PUT", "/api/v1/assistant/conversation-groups", body: body, opID: opID)
+        return try JSON.decoder.decode(ConversationGroupAnswer.self, from: data)
+    }
+
     /// Pins an ordinary conversation for navigation (`POST /api/v1/assistant/conversations/{id}/pin`, #31269).
     @discardableResult
     func pinConversation(_ id: String) async throws -> ConversationPinReceipt {
@@ -3143,6 +3227,11 @@ nonisolated struct APIClient: Sendable {
         var meetingGlossary: [String]?
         var meetingTranscriptionExtension: String?
         var defaultPermissionMode: String?
+        /// Unified global permission tier (`"default"`, `"acceptEdits"`, `"auto"`, `"bypassPermissions"`).
+        /// Escalating to `"bypassPermissions"` requires `confirmAutonomous = true`.
+        var permissionTier: String?
+        /// Opt-in plain-language AI explanations for approval cards.
+        var approvalPlainExplain: Bool?
         var nextSuggestions: Bool?
         var startRequestedTasks: Bool?
         var taskWorkspacePreference: String?
@@ -3211,6 +3300,8 @@ nonisolated struct APIClient: Sendable {
             case meetingTranscriptionDefault = "meeting_transcription_default", meetingGlossary = "meeting_glossary"
             case meetingTranscriptionExtension = "meeting_transcription_extension"
             case defaultPermissionMode = "default_permission_mode"
+            case permissionTier = "permission_tier"
+            case approvalPlainExplain = "approval_plain_explain"
             case agentCardSupervision = "agent_card_supervision"
             case agentCardsToOwner = "agent_cards_to_owner"
             case nextSuggestions = "next_suggestions", kbTopics = "kb_topics"
@@ -3339,6 +3430,17 @@ nonisolated struct APIClient: Sendable {
         var lastPhaseAt: Date?    // read-only timestamp of lastPhase while a run is unresolved
         var lastError: String?
         var nextRun: Date?
+        /// Raw RFC3339 timestamp string for `next_run` preserving fractional seconds verbatim for `POST .../skip-next`
+        /// compare-and-write (`server/internal/assistant/schedule/schedule_skip_next.go:129-131`, P0-6 #1).
+        var nextRunRaw: String? = nil
+        /// Whether the next scheduled run can be skipped (`can_skip_next`, matching Web `lib/routines.ts`).
+        var canSkipNext: Bool? = nil
+        /// ISO timestamp of the currently skipped next run (`skip_next_at`), if scheduled to skip.
+        var skipNextAt: String? = nil
+        /// Cancellation token for an active skip-next (`skip_next_token`).
+        var skipNextToken: String? = nil
+        /// Optional user tags on a scheduled task (`tags`), backward-compatible with older hubs.
+        var tags: [String]? = nil
         /// Read-only (#8045): the kinds of task this task's own runs start without the plan card. Only the owner adds to it,
         /// on one of its runs' cards; the editor shows it and removes kinds (`revokeStartGrant`), and never sends it.
         var startGrant: StartGrant?
@@ -3350,6 +3452,7 @@ nonisolated struct APIClient: Sendable {
             case lastStatus = "last_status", lastPhase = "last_phase", lastPhaseAt = "last_phase_at", lastError = "last_error"
             case runMachineID = "run_machine_id", runSessionID = "run_session_id"
             case cron, cronText = "cron_text", nextRuns = "next_runs"
+            case canSkipNext = "can_skip_next", skipNextAt = "skip_next_at", skipNextToken = "skip_next_token", tags
         }
         /// Push When Done is Only Its Alerts: a run's answer is not pushed, only what it sends with notify_user.
         var pushesOnlyAsked: Bool { push == Self.pushAsked }
@@ -3412,6 +3515,11 @@ nonisolated struct APIClient: Sendable {
             lastRun = date(.lastRun); lastSessionID = text(.lastSessionID); lastStatus = text(.lastStatus)
             lastPhase = text(.lastPhase); lastPhaseAt = date(.lastPhaseAt); lastError = text(.lastError)
             nextRun = date(.nextRun)
+            nextRunRaw = text(.nextRun)
+            canSkipNext = try? c.decodeIfPresent(Bool.self, forKey: .canSkipNext)
+            skipNextAt = text(.skipNextAt)
+            skipNextToken = text(.skipNextToken)
+            tags = try? c.decodeIfPresent([String].self, forKey: .tags)
             runMachineID = text(.runMachineID); runSessionID = text(.runSessionID)
             startGrant = (try? c.decodeIfPresent(StartGrant.self, forKey: .startGrant)) ?? nil
         }
@@ -3437,6 +3545,9 @@ nonisolated struct APIClient: Sendable {
                 }
             }
             try c.encodeIfPresent(inbox, forKey: .inbox)
+            if let tags {
+                try c.encode(tags, forKey: .tags)
+            }
             if includesModelSettings {
                 try c.encode(launcher ?? "", forKey: .launcher)
                 try c.encode(effort ?? "", forKey: .effort)
@@ -3494,20 +3605,71 @@ nonisolated struct APIClient: Sendable {
     }
     func deleteTask(_ id: String) async throws { try await delete("/api/v1/assistant/tasks/\(id)") }
 
+    /// Skips the next scheduled run of a routine (`POST /api/v1/assistant/tasks/{id}/skip-next`, matching Web `Routines.tsx`).
+    func skipNextTask(_ id: String, at: String) async throws -> ScheduledTask {
+        struct Body: Encodable { var at: String }
+        let data = try await request("POST", "/api/v1/assistant/tasks/\(Self.kbID(id))/skip-next", body: Body(at: at))
+        return try JSON.decoder.decode(TaskBody.self, from: data).task
+    }
+
+    /// Cancels a pending skip-next on a routine (`DELETE /api/v1/assistant/tasks/{id}/skip-next?at=...&token=...`).
+    func cancelSkipNextTask(_ id: String, at: String, token: String) async throws -> ScheduledTask {
+        let data = try await request("DELETE", "/api/v1/assistant/tasks/\(Self.kbID(id))/skip-next",
+                                     query: ["at": at, "token": token])
+        return try JSON.decoder.decode(TaskBody.self, from: data).task
+    }
+
     /// Hot-swaps the active role of a running role-orchestration pipeline (`POST /api/v1/tasks/{id}/pipeline/hot-swap`,
     /// falling back to the legacy `/todos/{id}/pipeline/hot-swap` twin only via `TaskRouteFallback.twinWrite`).
-    func hotSwapRolePipeline(todoID: String, manager: String?, role: String, reason: String? = nil) async throws {
+    func hotSwapRolePipeline(todoID: String, manager: String?, role: String, reason: String? = nil,
+                             expectedRevision: Int? = nil, idempotencyKey: String? = nil) async throws {
         struct Body: Encodable {
             let role: String
             let reason: String?
+            let expected_revision: Int?
+            let idempotency_key: String?
         }
+        let payload = Body(role: role, reason: reason, expected_revision: expectedRevision, idempotency_key: idempotencyKey)
+        try await pipelineWrite(todoID: todoID, manager: manager, tail: "hot-swap", payload: payload)
+    }
+
+    /// Applies one server-recommended recovery action (`POST /api/v1/tasks/{id}/pipeline/recover`, with the legacy
+    /// `/todos/{id}/pipeline/recover` twin), carrying the optimistic revision and idempotency key when known.
+    func recoverRolePipeline(todoID: String, manager: String?, action: RolePipelineRecoveryKind,
+                             expectedRevision: Int? = nil, idempotencyKey: String? = nil, note: String? = nil) async throws {
+        struct Body: Encodable {
+            let action: String
+            let expected_revision: Int?
+            let idempotency_key: String?
+            let note: String?
+        }
+        let payload = Body(action: action.rawValue, expected_revision: expectedRevision, idempotency_key: idempotencyKey, note: note)
+        try await pipelineWrite(todoID: todoID, manager: manager, tail: "recover", payload: payload)
+    }
+
+    /// Cancels a pipeline (`POST /api/v1/tasks/{id}/pipeline/cancel`, with the legacy twin).
+    func cancelRolePipeline(todoID: String, manager: String?, expectedRevision: Int? = nil, idempotencyKey: String? = nil) async throws {
+        struct Body: Encodable {
+            let expected_revision: Int?
+            let idempotency_key: String?
+        }
+        let payload = Body(expected_revision: expectedRevision, idempotency_key: idempotencyKey)
+        try await pipelineWrite(todoID: todoID, manager: manager, tail: "cancel", payload: payload)
+    }
+
+    /// Continues a blocked pipeline whose rework budget ran out (`POST /api/v1/tasks/{id}/pipeline/resume`, with the legacy twin).
+    func resumeRolePipeline(todoID: String, manager: String?) async throws {
+        struct Body: Encodable {}
+        try await pipelineWrite(todoID: todoID, manager: manager, tail: "resume", payload: Body())
+    }
+
+    private func pipelineWrite<Body: Encodable>(todoID: String, manager: String?, tail: String, payload: Body) async throws {
         let encoded = todoID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? todoID
         let extra = manager.flatMap { $0.isEmpty ? nil : [Self.managerHeader: $0] } ?? [:]
-        let payload = Body(role: role, reason: reason)
         _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteRoutes) {
-            try await self.request("POST", "/api/v1/tasks/\(encoded)/pipeline/hot-swap", body: payload, extraHeaders: extra)
+            try await self.request("POST", "/api/v1/tasks/\(encoded)/pipeline/\(tail)", body: payload, extraHeaders: extra)
         } legacy: {
-            try await self.request("POST", "/api/v1/todos/\(encoded)/pipeline/hot-swap", body: payload, extraHeaders: extra)
+            try await self.request("POST", "/api/v1/todos/\(encoded)/pipeline/\(tail)", body: payload, extraHeaders: extra)
         }
     }
     /// Stops one kind (a trust key) from starting without asking in task `id`'s runs (#8045); returns the task as the hub
@@ -3891,15 +4053,28 @@ nonisolated struct APIClient: Sendable {
 
     /// Settings › Claude Code › Live Replies (#1309, docs/integrations/claude-integration.md "Live replies (MessageDisplay)"):
     /// whether the Claude sessions Persona starts on the machine send their replies as Claude writes them. On unless
-    /// turned off; an older hub has no such route (404).
+    /// turned off. The general `live-replies` route also names the other engines; only `on` (Claude's choice) is read
+    /// here. A hub before v0.18.0 has only the old `claude-live-replies` route: when the new one is provably absent
+    /// (the router's pre-handler 404/405 signature, not a business refusal such as an unknown machine), the old route
+    /// is tried once.
     struct LiveReplies: Codable, Sendable, Equatable { var on: Bool }
-    func claudeLiveReplies(machine: String) async throws -> Bool {
-        try await get("/api/v1/machines/\(machine)/claude-live-replies", as: LiveReplies.self).on
+    func liveReplies(machine: String) async throws -> Bool {
+        do {
+            return try await get("/api/v1/machines/\(machine)/live-replies", as: LiveReplies.self).on
+        } catch let error as APIError where TaskRouteFallback.isPreHandlerRouteMissing(error) {
+            return try await get("/api/v1/machines/\(machine)/claude-live-replies", as: LiveReplies.self).on
+        }
     }
-    /// What the hub keeps after the change.
-    func setClaudeLiveReplies(machine: String, on: Bool) async throws -> Bool {
-        try JSON.decoder.decode(LiveReplies.self, from: try await request("PUT", "/api/v1/machines/\(machine)/claude-live-replies",
-            body: LiveReplies(on: on))).on
+    /// What the hub keeps after the change. PUT sends only `on`, which sets Claude's engine as the old route did.
+    func setLiveReplies(machine: String, on: Bool) async throws -> Bool {
+        let body = LiveReplies(on: on)
+        do {
+            return try JSON.decoder.decode(LiveReplies.self, from: try await request("PUT", "/api/v1/machines/\(machine)/live-replies",
+                body: body)).on
+        } catch let error as APIError where TaskRouteFallback.isPreHandlerRouteMissing(error) {
+            return try JSON.decoder.decode(LiveReplies.self, from: try await request("PUT", "/api/v1/machines/\(machine)/claude-live-replies",
+                body: body)).on
+        }
     }
 
     func interactions() async throws -> [Interaction] {
@@ -4080,26 +4255,34 @@ nonisolated struct APIClient: Sendable {
     }
     /// Every computer's tokens on each of the last `days` days (1–371) in the user's zone, oldest first, the last today
     /// (`GET /api/v1/usage/days`, docs/server/machines.md "Token usage history"): the assistant's on the Persona page.
-    /// 404 from a hub before it.
+    /// 404 from a hub before it. Decoded off the main actor so large histories do not stall tab switches.
     func usageDays(_ days: Int) async throws -> UsageDays {
-        struct Body: Decodable { var usage: UsageDays }
-        return try await currentAssistantSettings().get("/api/v1/usage/days", query: ["days": String(days)], as: Body.self).usage
+        nonisolated struct Body: Decodable, Sendable { var usage: UsageDays }
+        let response = try await currentAssistantSettings().getDecodedOffMain("/api/v1/usage/days", query: ["days": String(days)], as: Body.self)
+        try Task.checkCancellation()
+        return response.usage
     }
     /// The last `days` days (1–7) by the hour, each computer's share and the total (`GET /api/v1/usage/hours`).
     func usageHours(_ days: Int = 7) async throws -> UsageHours {
-        struct Body: Decodable { var usage: UsageHours }
-        return try await currentAssistantSettings().get("/api/v1/usage/hours", query: ["days": String(days)], as: Body.self).usage
+        nonisolated struct Body: Decodable, Sendable { var usage: UsageHours }
+        let response = try await currentAssistantSettings().getDecodedOffMain("/api/v1/usage/hours", query: ["days": String(days)], as: Body.self)
+        try Task.checkCancellation()
+        return response.usage
     }
     /// Today's, the last 3 and the last 7 days' tokens by project across computers (`GET /api/v1/usage/projects`, #16530,
     /// docs/server/machines.md "Token usage by project"). 404 from a hub before it.
     func usageProjects() async throws -> UsageProjects {
-        struct Body: Decodable { var usage: UsageProjects }
-        return try await currentAssistantSettings().get("/api/v1/usage/projects", as: Body.self).usage
+        nonisolated struct Body: Decodable, Sendable { var usage: UsageProjects }
+        let response = try await currentAssistantSettings().getDecodedOffMain("/api/v1/usage/projects", as: Body.self)
+        try Task.checkCancellation()
+        return response.usage
     }
     /// One project's breakdown for the same ranges (`GET /api/v1/usage/projects/detail`).
     func usageProjectDetail(_ key: String) async throws -> UsageProjectDetail {
-        struct Body: Decodable { var usage: UsageProjectDetail }
-        return try await currentAssistantSettings().get("/api/v1/usage/projects/detail", query: ["key": key], as: Body.self).usage
+        nonisolated struct Body: Decodable, Sendable { var usage: UsageProjectDetail }
+        let response = try await currentAssistantSettings().getDecodedOffMain("/api/v1/usage/projects/detail", query: ["key": key], as: Body.self)
+        try Task.checkCancellation()
+        return response.usage
     }
     /// Whether this device has the Home Screen widgets, alone: while its app is not open, the hub wakes it to write them
     /// again when the agents' counts change (#5721). An older hub keeps the field and does nothing with it.
@@ -4175,6 +4358,18 @@ extension Error {
 
     /// The message to show, or nil for a cancellation, a timeout or no network.
     nonisolated var shown: String? { isQuiet ? nil : localizedDescription }
+
+    /// Plain-language text for a Settings read or write failure. The hub's own `APIError` wording is kept when it
+    /// has one; any other error (a lost connection, a decode failure) gets one short generic sentence, because its
+    /// `localizedDescription` names technical domains such as `NSURLErrorDomain`. Callers that must stay silent on
+    /// cancellation check `isCancellation` first.
+    nonisolated var settingsFailureText: String {
+        if let api = self as? APIError,
+           let text = api.shown?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            return text
+        }
+        return String(localized: "Can't reach the hub")
+    }
 }
 
 /// Spaces ("machine/space name") and agents ("machine/session") kept at the top of Develop.

@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 )
@@ -26,6 +24,9 @@ var readTools = []tool{
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}}},
 	{Name: "immich_album", Description: "Read one Immich album and its asset metadata by UUID without downloading media.",
 		InputSchema: map[string]any{"type": "object", "required": []string{"album_id"}, "properties": map[string]any{"album_id": map[string]any{"type": "string", "format": "uuid"}}}},
+	timelineDefinition(),
+	coverageDefinition(),
+	connectionDefinition(),
 }
 
 var actionTools = []tool{
@@ -33,19 +34,64 @@ var actionTools = []tool{
 		InputSchema: map[string]any{"type": "object", "required": []string{"asset_id", "favorite"}, "properties": map[string]any{"asset_id": map[string]any{"type": "string", "format": "uuid"}, "favorite": map[string]any{"type": "boolean"}}}},
 }
 
-func decode(raw json.RawMessage, out any) error {
-	if len(raw) == 0 || string(raw) == "null" {
-		raw = json.RawMessage(`{}`)
+type searchArgs struct {
+	Query         string `json:"query"`
+	FavoritesOnly bool   `json:"favorites_only"`
+	Cursor        string `json:"cursor"`
+}
+
+type smartSearchArgs struct {
+	Query string `json:"query"`
+}
+
+type assetArgs struct {
+	AssetID string `json:"asset_id"`
+}
+
+type albumArgs struct {
+	AlbumID string `json:"album_id"`
+}
+
+// decodeToolArgs validates each tool against its own schema before the tool name
+// switch runs; an unknown tool name is rejected before any argument parsing.
+func decodeToolArgs(name string, raw json.RawMessage) (any, error) {
+	switch name {
+	case connectionTool:
+		return parseConnection(raw)
+	case coverageTool:
+		return parseCoverage(raw)
+	case timelineTool:
+		return parseTimeline(raw)
+	case "immich_search":
+		var in searchArgs
+		err := decodeStrictObject(raw, maxArgsBytes, &in, true, "query", "favorites_only", "cursor")
+		return in, wrapArgErr(err)
+	case "immich_smart_search":
+		var in smartSearchArgs
+		err := decodeStrictObject(raw, maxArgsBytes, &in, true, "query")
+		return in, wrapArgErr(err)
+	case "immich_asset":
+		var in assetArgs
+		err := decodeStrictObject(raw, maxArgsBytes, &in, true, "asset_id")
+		return in, wrapArgErr(err)
+	case "immich_albums":
+		var in struct{}
+		err := decodeStrictObject(raw, maxArgsBytes, &in, true)
+		return in, wrapArgErr(err)
+	case "immich_album":
+		var in albumArgs
+		err := decodeStrictObject(raw, maxArgsBytes, &in, true, "album_id")
+		return in, wrapArgErr(err)
+	default:
+		return nil, fmt.Errorf("no tool %s", name)
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
-		return fmt.Errorf("invalid arguments: %w", err)
+}
+
+func wrapArgErr(err error) error {
+	if err == nil {
+		return nil
 	}
-	if dec.More() {
-		return errors.New("invalid arguments: trailing JSON value")
-	}
-	return nil
+	return fmt.Errorf("invalid arguments: %w", err)
 }
 
 func formatAsset(item asset) string {
@@ -73,26 +119,44 @@ func formatAsset(item asset) string {
 }
 
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
-	var in struct {
-		AssetID       string `json:"asset_id"`
-		AlbumID       string `json:"album_id"`
-		Query         string `json:"query"`
-		Cursor        string `json:"cursor"`
-		FavoritesOnly bool   `json:"favorites_only"`
-	}
-	if err := decode(raw, &in); err != nil {
+	args, err := decodeToolArgs(name, raw)
+	if err != nil {
 		return "", err
 	}
+	c, _, _ := a.snapshot()
 	switch name {
-	case "immich_search", "immich_smart_search":
-		var page searchResponse
-		var err error
-		if name == "immich_search" {
-			page, err = a.client.search(ctx, in.Query, in.FavoritesOnly, in.Cursor)
-		} else {
-			page, err = a.client.smartSearch(ctx, in.Query)
+	case connectionTool:
+		return a.connectionCheck(ctx, c, args.(connectionInput))
+	case coverageTool:
+		return a.coverage(ctx, c, args.(coverageQuery))
+	case timelineTool:
+		return a.timeline(ctx, c, args.(timelineQuery))
+	case "immich_search":
+		in := args.(searchArgs)
+		page, err := c.search(ctx, in.Query, in.FavoritesOnly, in.Cursor)
+		a.record(c, err)
+		if err != nil {
+			return "", err
 		}
-		a.record(err)
+		var b strings.Builder
+		shown := 0
+		for _, item := range page.Assets.Items {
+			if !item.IsTrashed {
+				b.WriteString(formatAsset(item))
+				shown++
+			}
+		}
+		if shown == 0 {
+			b.WriteString("No assets matched.\n")
+		}
+		if page.Assets.NextCursor != nil && *page.Assets.NextCursor != "" {
+			b.WriteString("Next cursor: " + *page.Assets.NextCursor + "\n")
+		}
+		return clipText(b.String(), 90000), nil
+	case "immich_smart_search":
+		in := args.(smartSearchArgs)
+		page, err := c.smartSearch(ctx, in.Query)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}
@@ -112,15 +176,16 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		}
 		return clipText(b.String(), 90000), nil
 	case "immich_asset":
-		item, err := a.client.asset(ctx, in.AssetID)
-		a.record(err)
+		in := args.(assetArgs)
+		item, err := c.asset(ctx, in.AssetID)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}
 		return clipText(formatAsset(item), 90000), nil
 	case "immich_albums":
-		items, err := a.client.albums(ctx)
-		a.record(err)
+		items, err := c.albums(ctx)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}
@@ -130,8 +195,9 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		}
 		return clipText(b.String(), 90000), nil
 	case "immich_album":
-		item, err := a.client.album(ctx, in.AlbumID)
-		a.record(err)
+		in := args.(albumArgs)
+		item, err := c.album(ctx, in.AlbumID)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}
@@ -140,8 +206,8 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		if item.Description != "" {
 			b.WriteString("Description: " + clipText(item.Description, 5000) + "\n")
 		}
-		assets, err := a.client.albumAssets(ctx, in.AlbumID)
-		a.record(err)
+		assets, err := c.albumAssets(ctx, in.AlbumID)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}

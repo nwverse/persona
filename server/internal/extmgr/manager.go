@@ -25,16 +25,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/cliport"
-	"github.com/nwverse/persona/server/internal/collabwire"
-
 	"github.com/coder/websocket"
-
 	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/cliport"
+	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -42,6 +40,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
+	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lcuconfirm"
@@ -51,7 +50,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/remoteimage"
 	"github.com/nwverse/persona/server/internal/secretkey"
-	"github.com/nwverse/persona/server/internal/subscriptions"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -72,6 +70,8 @@ type Options struct {
 	BuiltinBootstraps    map[string]extension.BuiltinBootstrap
 	BuiltinModuleAliases []string
 	ModuleAliasesChanged func()
+	// EnableModule turns the owner's switch of one module on. A claim calls it for the module it claimed.
+	EnableModule func(ctx context.Context, id string) error
 	// Modules seeds this manager's effective module choices before the first live update. The zero value has every
 	// module on.
 	Modules moduleswitch.Set
@@ -128,8 +128,7 @@ type Options struct {
 	// AssistantEvent tells the assistant an event the hub used to send it (feishu.owner).
 	AssistantEvent func(event string, params json.RawMessage)
 	WorkspaceTurns func() WorkspaceTurns
-	// GuestDM is the neutral one-to-one visitor-DM service. The composition root
-	// injects the concrete extmgr/larkxdm service; nil uses a fail-closed nop.
+	// GuestDM is the host-assembled visitor policy registry.
 	GuestDM      guestdm.Service
 	ScopedReview scopedReviewer
 	// AssistantSocket serves the assistant's WebSocket routes (assistantwire.SocketRoutes: a meeting's audio socket),
@@ -216,11 +215,15 @@ type Manager struct {
 	meetingsL meetingsLayer
 	// handoffRulesMu: one change of the hand-off rules at a time (secret_handoff_rules.go).
 	handoffRulesMu sync.Mutex
+	// secretUnlockWaits deduplicates and bounds locked-provider unlock waits for browser_run (browser_secrets_wait.go).
+	secretUnlockWaits       browserSecretUnlockWaits
+	secretUnlockWaitTimeout time.Duration
+	secretUnlockNow         func() time.Time
 	// ownerUITokens are the one-use owner tokens ui.action hands extensions granted assistant.entries.write
 	// (rulebook_tokens.go).
 	ownerUITokens ownerUITokens
-	// inboxReads are each source's latest read by the Inbox, for the Inbox Sources pages (inbox_sources.go).
-	inboxReads sourceReads
+	// inboxReads are each source's latest read by the Inbox, for the Inbox Sources pages (sourcesubs/builtin.go).
+	inboxReads sourcesubs.Reads
 	// errReports: the error reports' pipeline (error_reports.go).
 	errReports errorReports
 	// webSpans: each device's web spans this minute (web_telemetry.go).
@@ -317,9 +320,9 @@ type Manager struct {
 	// counts restarts through it because a held (effective-off) connector's replacement process does not initialize
 	// until the hold releases.
 	imessageRestartTrace func(id string)
-	subs                 *subscriptions.Service // source subscriptions (subscriptions.go); nil until Run
-	// subsLive is subs once it runs, for the connectors' events, which start before it (connectorChanged).
-	subsLive      atomic.Pointer[subscriptions.Service]
+	// subs are the source subscriptions (subscriptions.go); not running until Run. The connectors' events start before
+	// them (connectorChanged).
+	subs          sourcesubs.Entry
 	connectorsOff sync.Map // connector ID -> true for connectors that default to off
 	migrated      sync.Map
 	githubExt     githubExtREST
@@ -360,9 +363,7 @@ type Manager struct {
 	collabLark collabLark
 	channels   channelsHub
 	chans      struct{ in inbound }
-	// guestDM is the domain-neutral visitor-DM port. The composition root
-	// injects the concrete extmgr/larkxdm service; the fail-closed nop keeps
-	// managers assembled without that component (tests, relayed managers) safe.
+	// guestDM is the host-assembled visitor policy registry.
 	guestDM guestdm.Service
 	// clarificationProofs are one-time owner-question attestations issued after
 	// a fresh channel action, never reusable approval capabilities.
@@ -378,6 +379,9 @@ type Manager struct {
 
 	// memorySourcesChangedCb notifies downstream memory caches of live memory.changed events (memory_sources.go).
 	memorySourcesChangedCb atomic.Pointer[func(context.Context)]
+	purgeMu                sync.Mutex
+	purgeOnce              sync.Once
+	purgeWake              chan struct{}
 
 	// kbPostsMu drains admitted connector posts before disabling ingestion and deleting saved content.
 	kbPostsMu sync.RWMutex
@@ -458,7 +462,7 @@ func New(opts Options) *Manager {
 	opts.Modules = moduleswitch.Set{}
 	guestDM := opts.GuestDM
 	if guestDM == nil {
-		guestDM = guestdm.NopService{}
+		guestDM = guestdm.NewRegistry(nil)
 	}
 	h := &Manager{opts: opts, cfg: cfg, version: opts.Build.Version, build: opts.Build, store: opts.Store,
 		logger: log.New(logWriter(opts.Logf), "", 0), guestDM: guestDM}
@@ -874,5 +878,6 @@ func (h *Manager) SyncModules(modules moduleswitch.Set) {
 		if (h.syncGitHubConnector() || mailChanged) && h.opts.MCPToolsChanged != nil {
 			h.opts.MCPToolsChanged()
 		}
+		h.notifyAssistantToolsNow() // the claimed module's tools come and go with its switch
 	}
 }

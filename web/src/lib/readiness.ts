@@ -6,7 +6,7 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { api, ApiError, credentialOwner, errorText, invalidateInFlightGets, isAbort, onCredentialChange, pastHub, subscribeCredentialOwner } from "./api";
-import { isMainFirstScreenPending, whenFirstMessages } from "./first-screen-gate";
+import { isMainFirstScreenPending, whenStartupSidebar } from "./first-screen-gate";
 import { onManagerChoice, shownManager } from "./manager-choice";
 import { navigate } from "./router";
 import { getState, hubHas, useStore } from "./store";
@@ -154,10 +154,6 @@ export function actionLabel(id: string): string {
   return id;
 }
 
-/** The hub's own admin page (served by the hub at /admin, its own sign-in): where adding a computer is on a hub where a
- *  signed-in device cannot add one itself (no `machines_add`, 5.3). */
-export const ADMIN_MACHINES = "/admin/machines";
-
 /** Settings › Model providers with the wizard open (`add=1`), or one provider's details (`launcher=`). */
 export function providersPath(launcher?: string): string {
   return launcher ? `/settings?tab=models&launcher=${encodeURIComponent(launcher)}` : "/settings?tab=models&add=1";
@@ -241,11 +237,6 @@ export function codedFailure(e: unknown): CodedFailure {
   if (!action && code === "node_unreachable") action = "wake_computer";
   if (!action && code === "no_machine") action = "add_computer";
   return { code, error: e.message, detail: str("detail"), action, machine: str("machine_name"), launcher: str("launcher"), requestId: str("request_id") ?? e.requestId, retryable: RETRYABLE_CODES.has(code) };
-}
-
-/** The assistant restarting or a computer's link reconnecting answers 503 for a few seconds: tried again quietly (4.6, principle 4). */
-export function passesBySelf(e: unknown): boolean {
-  return e instanceof ApiError && (e.code === "assistant_offline" || e.code === "node_reconnecting");
 }
 
 // ── turn errors (turn_error_code) ───────────────────────
@@ -534,18 +525,6 @@ export function currentReadiness(): Readiness | null {
   return rs.unsupported ? null : rs.readiness;
 }
 
-/** The main conversation already runs: its computer, Claude Code and model all check out (4.3 B.3). */
-export function claudeWorks(r: Readiness | null | undefined): boolean {
-  if (!r) return false;
-  const ok = (id: string) => r.steps.find((s) => s.id === id)?.state === "ok";
-  return ok("computer") && ok("claude") && ok("model");
-}
-
-/** The main conversation's computer has no Claude Code (4.3 B.4): a key alone does not make it answer. */
-export function claudeMissing(r: Readiness | null | undefined): boolean {
-  return !!r?.steps.some((s) => s.id === "claude" && s.code === "claude_missing" && (s.state === "problem" || s.state === "todo"));
-}
-
 /** For tests: forget everything. */
 export function resetReadiness(r: Readiness | null = null) {
   watchScope();
@@ -578,7 +557,7 @@ export function useReadiness(enabled = true): { readiness: Readiness | null; pro
     const scopeOnly = prev.current.mounted && prev.current.scope !== scope && prev.current.machines === machines;
     prev.current = { scope, machines, mounted: true };
     if (!supported) return;
-    return whenFirstMessages(() => { void refreshReadiness(scopeOnly ? {} : { force: true }); });
+    return whenStartupSidebar(() => { void refreshReadiness(scopeOnly ? {} : { force: true }); });
   }, [supported, machines, scope]);
   useEffect(() => {
     if (!supported) return;

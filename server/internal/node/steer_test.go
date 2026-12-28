@@ -148,7 +148,7 @@ func TestSteerRuntime(t *testing.T) {
 				if json.Unmarshal(calls[0], &sent) != nil || (sent["steer"] == true) != tc.wantNative || sent["context"] != nil || sent["text"] != "next" {
 					t.Fatalf("runtime input = %s", calls[0])
 				}
-				if !tc.wantNative && !tc.wantInterrupt && !runtimeAnswerFlag(out, "queued") {
+				if !tc.wantNative && !tc.wantInterrupt && string(out) != `{"ok":true,"queued":true}` {
 					t.Fatalf("queue receipt = %s", out)
 				}
 			}
@@ -240,7 +240,7 @@ func TestSteerClaudeAgent(t *testing.T) {
 			h := &steerHost{t: t, screenHost: screenHost{bareHost: bareHost{kind: host.Herdr}, screen: empty}}
 			n := remoteTestNode(t)
 			n.hosts = host.NewRegistry(h)
-			n.agents = map[string]host.Agent{"s1": {Agent: "claude", AgentStatus: proto.StatusWorking, PaneID: "w1:p1"}}
+			seedLiveAgentsLocked(n, map[string]host.Agent{"s1": {Agent: "claude", AgentStatus: proto.StatusWorking, PaneID: "w1:p1"}})
 			if tc.name != "unknown" {
 				h.path = writeRefusalTranscript(t, n, "s1", userLine("u", time.Now(), "start"), tc.output)
 			}

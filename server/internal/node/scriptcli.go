@@ -42,7 +42,7 @@ const (
 func (n *Node) scriptSession(pane, cwd string) (id, title string) {
 	if pane != "" {
 		n.mu.Lock()
-		id = n.panes[pane]
+		id = n.panes.Session(pane)
 		n.mu.Unlock()
 	}
 	if id != "" {
@@ -191,7 +191,7 @@ func cutRunes(s string, n int) string {
 // A resident node's outlives the command and the connection (hooks/notices.go).
 func (n *Node) handleNotify(ctx context.Context, req sockRequest) nodeclient.NotifyReply {
 	if n.spool != nil {
-		return n.hookOut.Notify(ctx, n.peer, n.spool, req, n.notifyCall)
+		return n.hookOut.Notify(ctx, n.peer, n.spool, req, n.replay())
 	}
 	ctx, cancel := context.WithTimeout(ctx, notifyTimeout)
 	defer cancel()

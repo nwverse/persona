@@ -616,6 +616,10 @@ const (
 	// overflow turn from the Claude Code transcript before a compaction. Like images_too_large it is a user error
 	// with no automatic Continue or retry.
 	TurnErrorContextTooLong = "context_too_long"
+	// TurnErrorRuntimeRetryStopped marks a transient failure whose runtime exhausted
+	// its retry budget or could not verify that continuing was safe. Only a new
+	// user action may resume it, even after the session is reloaded.
+	TurnErrorRuntimeRetryStopped = "runtime_retry_stopped"
 	// TurnErrorRuntimeStepDesync: the agent runtime itself cancelled the turn's queued tool steps and then failed on them
 	// (agy 1.5.19's "expected pending tool step at index N, got status CORTEX_STEP_STATUS_CANCELED" when another agy
 	// process revived the running conversation, #18239). The runtime sets it only when it did not cancel the turn itself
@@ -766,7 +770,8 @@ const (
 	// CodeModesNoComposer: Claude Code's input box / footer is not visible in the terminal (for example scrolled away
 	// or covered by a menu), so Persona pressed nothing.
 	CodeModesNoComposer = "modes_no_composer"
-	// CodeModesTUIFailed: cycling shift+tab in the terminal did not reach the requested permission mode.
+	// CodeModesTUIFailed: cycling shift+tab in the terminal did not reach the requested permission mode, or the effect of
+	// a key did not show in time (delivered "unknown": the terminal may be in another mode than it shows).
 	CodeModesTUIFailed = "modes_tui_failed"
 	// A Codex on the terminal route, whose model and effort the node types as `/model <model> --reasoning=<level>`
 	// (node/codex_terminal_modes.go, #12572). CodeModesCodexVersion: a Codex older than 0.169 started the session, and
@@ -1161,7 +1166,13 @@ func (r UndeliveredReason) Valid() bool {
 type QueueEdit struct {
 	Queue  []string  `json:"queue"`
 	Images [][]Image `json:"images,omitempty"`
+	// ClientMsgID names the message session.queue.withdraw took back, the only one in Queue.
+	ClientMsgID wireids.ClientMsgID `json:"client_msg_id,omitempty"`
 }
+
+// MethodSessionQueueWithdraw takes back one message by its client_msg_id. It is no form of session.queue.edit: a node
+// that knows positions only must refuse it, not read a missing keep list as an empty one.
+const MethodSessionQueueWithdraw = "session.queue.withdraw"
 
 // ServiceTier is an advertised running-session speed or a native Codex catalog tier.
 type ServiceTier struct {

@@ -21,16 +21,23 @@ const readonlyElsewhereMost = 8 * time.Second
 
 // readonlyElsewhere answers a refusal of a role that has no Agent enforcing read-only on its computer: the role on the
 // first stand-in there that does, is within quota and can start, with what it stands in for. When the computer's launchers
-// were read and none of them can, the refusal is a NoReadonlyAgentError. It stands as it is when somebody chose the Agent or
-// its model, when the launchers could not be read and when the time is up with some left. The draft stays read-only throughout.
+// were read and every one of them was tried with a definitive answer, the refusal is a NoReadonlyAgentError. It stands as
+// it is when somebody chose the Agent, and is a ReadonlySearchCutError when that is not sure, a read failed while a
+// launcher was tried or the time is up with launchers left. The draft stays read-only throughout.
 func (c *Component) readonlyElsewhere(ctx context.Context, req LaunchResolveReq, refusal error) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
 	refuse := func() (assistantwire.ResolvedLaunchWire, *TierPick, error) {
 		return assistantwire.ResolvedLaunchWire{}, nil, refusal
 	}
-	began := time.Now()
-	profile, err := c.ActiveTiers(ctx)
-	if err != nil || profile == nil || req.Draft.Machine == "" || req.Draft.Channel != "" {
+	cutShort := func(causes ...error) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
+		all := append([]error{refusal}, causes...)
+		return assistantwire.ResolvedLaunchWire{}, nil, &assistantwire.ReadonlySearchCutError{Refusal: errors.Join(all...)}
+	}
+	if req.Draft.Machine == "" || req.Draft.Channel != "" {
 		return refuse()
+	}
+	profile, err := c.ActiveTiers(ctx)
+	if err != nil || profile == nil {
+		return cutShort()
 	}
 	name, ok := profile.LookupTier(req.Draft.Preset)
 	if !ok {
@@ -38,6 +45,9 @@ func (c *Component) readonlyElsewhere(ctx context.Context, req LaunchResolveReq,
 	}
 	role, swapped := profile.Tiers[name].List(), hasLaunchSelection(req.Draft.Launcher, req.Draft.Runtime, "") || req.Draft.Model != ""
 	if swapped && !c.namesTheRole(ctx, req.Draft, name, role[0]) {
+		if req.Draft.Launcher == role[0].Launcher {
+			return cutShort() // an explicit model may differ from the role default; do not silently replace that choice
+		}
 		return refuse()
 	}
 	refused := c.refusedReadonly(ctx, req.Draft.Machine, refusal, role)
@@ -51,15 +61,22 @@ func (c *Component) readonlyElsewhere(ctx context.Context, req LaunchResolveReq,
 	}
 	launchers, known := c.readonlyStandIns(ctx, req.Draft.Machine)
 	if !known {
-		return refuse()
+		return cutShort()
 	}
+	// The budget is for trying stand-ins, not for reading the list or the role's own Agents after a swap: one slow query
+	// before the search must not leave the first stand-in untried. Each launch still ends on its own limits.
+	searchBegan := time.Now()
+	var readProblem error
 	for _, launcher := range launchers {
-		if time.Since(began) >= readonlyElsewhereMost {
-			return refuse()
+		if time.Since(searchBegan) >= readonlyElsewhereMost {
+			return cutShort()
 		}
 		req.Draft.Launcher = launcher
 		wire, pick, err := c.resolveReadonly(ctx, req)
 		if err != nil {
+			if cause := c.transientLauncherRead(ctx, req.Draft.Machine, err); cause != nil {
+				readProblem = cause
+			}
 			continue
 		}
 		of, by := KindName(c.LauncherAgent(WithUnhidden(ctx, refused), req.Draft.Machine, refused)), KindName(wire.Runtime)
@@ -70,9 +87,30 @@ func (c *Component) readonlyElsewhere(ctx context.Context, req LaunchResolveReq,
 		return wire, pick, nil
 	}
 	if ctx.Err() != nil { // the caller left: they were not all asked
-		return refuse()
+		return cutShort()
+	}
+	if readProblem != nil { // the computer stopped answering while launchers were tried: not an answer that none can
+		return cutShort(readProblem)
 	}
 	return assistantwire.ResolvedLaunchWire{}, nil, &assistantwire.NoReadonlyAgentError{Refusal: refusal}
+}
+
+// transientLauncherRead returns the error when trying a launcher failed because the computer or its launcher catalog
+// could not be read, and nil when the launcher gave a definitive answer. The resolver can swallow a failed catalog
+// refresh and answer from its last inventory, and a fresh or stale cached list can make MachineLaunchers return nil even
+// though that refresh failed. The cache remembers the failure for FailureTTL, so consult that record first; a direct
+// MachineLaunchers error is the fallback for a cache without a recorded failure.
+func (c *Component) transientLauncherRead(ctx context.Context, machine string, err error) error {
+	if IsLauncherQueryReconnecting(err) {
+		return err
+	}
+	if readErr := c.models.LauncherLists.RecentFailure(machine, "", c.DeviceConnectedAt(machine)); readErr != nil {
+		return readErr
+	}
+	if _, readErr := c.MachineLaunchers(ctx, machine); readErr != nil {
+		return readErr
+	}
+	return nil
 }
 
 // namesTheRole reports that a draft names the first candidate of its role and nothing else: the web's swap to a role

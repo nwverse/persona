@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { showFullSidebar } from "../test/placed-entries";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -67,6 +68,7 @@ async function dwell(ms = 250) {
 }
 
 beforeEach(() => {
+  showFullSidebar();
   vi.useFakeTimers();
   vi.setSystemTime(new Date(2026, 10, 25, 11, 15));
   localStorage.clear();
@@ -271,6 +273,21 @@ describe("sidebar row hover details", () => {
     expect(card()).not.toBeNull();
     act(() => { dismiss(row); });
     expect(card()).toBeNull();
+  });
+
+  it("cancels a pending dwell when the hover host unmounts", () => {
+    const row = render();
+    const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+    const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+    enter(row);
+    const dwellIndex = setTimeoutSpy.mock.calls.findIndex((call) => call[1] === 250);
+    expect(dwellIndex).toBeGreaterThanOrEqual(0);
+    const dwellTimer = setTimeoutSpy.mock.results[dwellIndex]?.value;
+    act(() => root.unmount());
+    expect(clearTimeoutSpy).toHaveBeenCalledWith(dwellTimer);
+    act(() => { vi.advanceTimersByTime(250); });
+    expect(card()).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("reads the personal agent's latest text only on dwell and cancels a pending read on leave", async () => {

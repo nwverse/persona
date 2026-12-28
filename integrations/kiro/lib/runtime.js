@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { createRuntime, interactionId, light, page, RpcError } from '../../runtime-sdk/index.js'
 import { extractShellGates, matchShellGate } from '../../runtime-sdk/lib/shell-gates.js'
 import { acpArgs, KiroAcp } from './acp.js'
-import { assistantMcpServers, hasCommandField, isAssistantCwd, isMemoryWrite, isReadOnlyKind, isShellKind, isWriteKind, personadBinary, shellCommand } from './assistant.js'
+import { assistantMcpServers, hasCommandField, isAssistantCwd, isFileWriteCommand, isMemoryWrite, isReadOnlyKind, isShellKind, isWriteKind, objectInput, personadBinary, shellCommand } from './assistant.js'
 import { effortsFor, listModels, listNativeSessions } from './catalog.js'
 import { identities, modeStore, nativeID, personaID, stateHome } from './identity.js'
 import { addItem, applyUpdate, creditNotice, flush, insertCreditNotices, isUserText, reconcileReplay, restoreFailures, toolInput, toolName, transcript, withFilePath } from './items.js'
@@ -778,17 +778,26 @@ export function createKiroRuntime({
     const loadUpdated = s.updated
     s.stale = false
     let token
+    const restoreStale = () => {
+      if (wasStale || (s.updated && (!loadUpdated || s.updated > loadUpdated))) s.stale = true
+    }
+    const assertOpen = () => {
+      if (stopped || s.closing) {
+        restoreStale()
+        throw new Error(stopped ? 'Kiro runtime has stopped' : 'Kiro session is closing')
+      }
+    }
     s.loading = (async () => {
       if (read) token = await readSlot(s)
       // A reading worker retired to make room may still hold the session; Kiro refuses a second process.
       if (s.evicting) await s.evicting
-      if (stopped) throw new Error('Kiro runtime has stopped')
+      assertOpen()
       // A supervised conversation started here moves to its policy agent before its first
       // prompt, when Kiro has its session but may not list it yet.
       const unsaved = !s.persisted && Boolean(s.raw && s.policyHash && nativeSessions.get(s.raw) === s)
       const before = await rt.visitorRun(s.id)
       if (!s.persisted && !unsaved) await scan()
-      if (stopped) throw new Error('Kiro runtime has stopped')
+      assertOpen()
       if (!s.persisted && !unsaved) throw new RpcError('Kiro has no saved transcript for this session', 'not_found')
       // Resolve Persona's MCP before spawning: a missing server must fail the assistant
       // conversation rather than silently run it without tools.
@@ -798,7 +807,7 @@ export function createKiroRuntime({
       if (!s.readonlyAgent) {
         const saved = await savedAgentName(s.raw)
         if (saved?.startsWith(READONLY_AGENT_PREFIX)) markReadonly(s, saved)
-        if (stopped) throw new Error('Kiro runtime has stopped')
+        assertOpen()
       }
       const acp = worker(s.cwd, s, before)
       // A worker started for a read holds one of the read slots until it runs a turn or exits.
@@ -828,12 +837,12 @@ export function createKiroRuntime({
         }
         adoptModels(s, result.models)
         await settleAgent(s, acp, result.modes)
-        if (stopped) throw new Error('Kiro runtime has stopped')
+        assertOpen()
         if (!acp.writable || s.acp !== acp) throw new Error('Kiro ACP disconnected')
         restoreContextUsage(s, await savedContextUsage(s.raw))
         flush(s.replay)
         const credits = await turnCredits(s.raw)
-        if (stopped) throw new Error('Kiro runtime has stopped')
+        assertOpen()
         if (!acp.writable || s.acp !== acp) throw new Error('Kiro ACP disconnected')
         if (insertCreditNotices(s.replay, credits) === false) {
           log('Kiro skipped credit notices: the saved turn count does not match the native transcript')
@@ -851,12 +860,12 @@ export function createKiroRuntime({
             !(await applyModel(s, acp, s.wantedModel))) {
           log('Kiro could not restore the selected model')
         }
-        if (stopped) throw new Error('Kiro runtime has stopped')
+        assertOpen()
         if (!acp.writable || s.acp !== acp) throw new Error('Kiro ACP disconnected')
         s.effort = effectiveEffort(s.model, s.effort)
         return acp
       } catch (error) {
-        if (wasStale || (s.updated && (!loadUpdated || s.updated > loadUpdated))) s.stale = true
+        restoreStale()
         discardWorker(s, acp)
         throw error
       } finally {
@@ -1027,14 +1036,6 @@ export function createKiroRuntime({
     if (s.content.items.length !== before) publish(s, before)
   }
 
-  function permissionInput(call, tracked) {
-    const input = {}
-    for (const value of [tracked?.item?.tool_input, call?.rawInput]) {
-      if (value && typeof value === 'object' && !Array.isArray(value)) Object.assign(input, value)
-    }
-    return input
-  }
-
   function allowOnce(options) {
     const allowed = options.find((option) => option.kind === 'allow_once')
     return allowed ? { outcome: 'selected', optionId: allowed.optionId } : cancelled
@@ -1111,11 +1112,9 @@ export function createKiroRuntime({
     }
     const kind = typeof call.kind === 'string' && call.kind ? call.kind : tracked?.kind
     const named = kind ? { ...call, kind } : call
-    const input = permissionInput(call, tracked)
-    const shell = isShellKind(kind)
-    // A command in the input meets the gates whatever the tool kind, so a request whose
-    // kind is unknown cannot slip a gated command past them.
-    const command = shellCommand(input)
+    const input = Object.assign({}, objectInput(tracked?.item?.tool_input), objectInput(call.rawInput))
+    const writeOp = isFileWriteCommand(kind, input)
+    const command = writeOp ? undefined : shellCommand(input)
     // Persona command gates deny first, in every mode, so a gated Lark command can never
     // be run through the shell. If the tool list is unavailable the command is not
     // auto-approved; it falls through to the phone.
@@ -1145,10 +1144,8 @@ export function createKiroRuntime({
     if (s.mode === 'auto' || s.mode === 'bypassPermissions') {
       // A node offering its command gate (assistant_command_gate) decides every shell command itself,
       // allowing an ungated one in bypassPermissions, as for Antigravity; the card goes to it.
-      const nodeGate = rt.nodeHas('assistant_command_gate') && (shell || hasCommandField(input))
-      // A shell tool, or any tool whose input carries a command, is auto-approved only when
-      // that command could be checked against a loaded gate list.
-      if (!nodeGate && (!(shell || hasCommandField(input)) || (command && gates.ready))) return allowOnce(options)
+      if (!isShellKind(kind) && (writeOp || !hasCommandField(input))) return allowOnce(options)
+      if (!rt.nodeHas('assistant_command_gate') && command && gates.ready) return allowOnce(options)
     }
     return askPermission(s, turn, named, call, input, options)
   }
@@ -1213,6 +1210,8 @@ export function createKiroRuntime({
     const mcpServers = mcpServersFor(s)
     const acp = worker(cwd, s, before, s.effort)
     s.acp = acp
+    let identitySaved = false
+    let modeSaved = false
     try {
       await acp.initialize()
       const result = await acp.call('session/new', { cwd, mcpServers })
@@ -1241,7 +1240,9 @@ export function createKiroRuntime({
       nativeSessions.set(s.raw, s)
       sessions.set(s.id, s)
       await saved.save(s.raw, s.id, { assistant: s.assistant, readonly: Boolean(s.readonlyAgent) })
+      identitySaved = true
       void savedModes.set(s.raw, s.mode)
+      modeSaved = true
       if (stopped || acp.closed) throw new Error('Kiro ACP disconnected during startup')
       s.content = transcript()
       adoptModels(s, result.models)
@@ -1285,10 +1286,14 @@ export function createKiroRuntime({
       const wasPublished = hadSession && !s.starting
       if (hadSession) sessions.delete(s.id)
       if (nativeSessions.get(s.raw) === s) nativeSessions.delete(s.raw)
+      const rollback = []
+      if (identitySaved) rollback.push(saved.remove(s.raw).catch(() => log('Could not remove a rolled-back Kiro session identity')))
+      if (modeSaved) rollback.push(savedModes.remove(s.raw))
       tellWorker(s, 0)
       if (wasPublished && !stopped) rt.sessionsChanged()
       if (s.raw && (s.policyHash || s.policyFailed)) removePolicyAgent({ env, rawId: s.raw })
       if (s.readonlyAgent) removeReadonlyAgent({ env, name: s.readonlyAgent })
+      if (rollback.length) await Promise.all(rollback)
       await acp.stop()
       if (s.acp && s.acp !== acp) await s.acp.stop()
       throw error
@@ -1587,20 +1592,71 @@ export function createKiroRuntime({
 
   // Kiro lists a session under the `title` at the top of its session file, and a process holding the session writes
   // its own copy back with each save (kiro-cli 3.14.0), so a rename is written only while no worker holds it. Only that
-  // string is replaced: the rest of the file stays exactly as Kiro wrote it.
+  // top-level value is replaced: the rest of the file stays exactly as Kiro wrote it.
+  function replaceTopLevelTitle(text, encodedTitle) {
+    const parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('unexpected session file layout')
+    const ws = (i) => {
+      while (i < text.length && ' \t\r\n'.includes(text[i])) i++
+      return i
+    }
+    const strEnd = (i) => {
+      for (i++; i < text.length; i++) {
+        if (text[i] === '\\') i++
+        else if (text[i] === '"') return i + 1
+      }
+      throw new Error('unexpected session file layout')
+    }
+    const valEnd = (i) => {
+      if (text[i] === '"') return strEnd(i)
+      if (text[i] === '{' || text[i] === '[') {
+        let depth = 0
+        for (; i < text.length; i++) {
+          if (text[i] === '"') i = strEnd(i) - 1
+          else if (text[i] === '{' || text[i] === '[') depth++
+          else if ((text[i] === '}' || text[i] === ']') && --depth === 0) return i + 1
+        }
+        throw new Error('unexpected session file layout')
+      }
+      while (i < text.length && !' \t\r\n,}]'.includes(text[i])) i++
+      return i
+    }
+    let i = ws(0)
+    if (text[i] !== '{') throw new Error('unexpected session file layout')
+    const open = i + 1
+    i = ws(open)
+    if (text[i] === '}') return `${text.slice(0, open)}"title":${encodedTitle}${text.slice(open)}`
+    let span
+    while (i < text.length && text[i] !== '}') {
+      const keyEnd = strEnd(i)
+      const key = JSON.parse(text.slice(i, keyEnd))
+      i = ws(keyEnd)
+      if (text[i] !== ':') throw new Error('unexpected session file layout')
+      const start = ws(i + 1)
+      const end = valEnd(start)
+      if (key === 'title') span = [start, end]
+      i = ws(end)
+      if (text[i] === ',') i = ws(i + 1)
+    }
+    return span
+      ? `${text.slice(0, span[0])}${encodedTitle}${text.slice(span[1])}`
+      : `${text.slice(0, open)}"title":${encodedTitle},${text.slice(open)}`
+  }
+
   function saveTitle(s) {
     if (!s.titleUnsaved || s.acp || s.loading) return s.titleSaving ?? Promise.resolve()
+    if (s.titleSaving) {
+      return s.titleSaving.catch(() => {}).then(() => saveTitle(s))
+    }
     s.titleUnsaved = false
     const saving = (async () => {
       const file = join(nativeSessionsDir, s.raw + '.json')
-      const title = JSON.stringify(s.manualTitle)
+      const expected = s.manualTitle
+      const title = JSON.stringify(expected)
       try {
         const text = await readFile(file, 'utf8')
-        const old = JSON.parse(text).title
-        const next = typeof old === 'string'
-          ? text.replace(new RegExp('("title"\\s*:\\s*)' + JSON.stringify(old).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), (_, key) => key + title)
-          : text.replace(/^\s*\{/, () => `{"title":${title},`)
-        if (JSON.parse(next).title !== s.manualTitle) throw new Error('unexpected session file layout')
+        const next = replaceTopLevelTitle(text, title)
+        if (JSON.parse(next).title !== expected) throw new Error('unexpected session file layout')
         const temporary = file + '.' + randomUUID() + '.tmp'
         try {
           await writeFile(temporary, next)
@@ -1640,14 +1696,26 @@ export function createKiroRuntime({
   // and the next message continues the conversation, rewriting the read-only agent first.
   async function close({ session_id }) {
     const s = await requireSession(session_id)
-    const turn = s.turn
-    turn?.abort.abort()
-    if (s.acp) await retireWorker(s, s.acp)
-    await turn?.done
-    await applyPolicy(s, { supervision_instructions: '' })
-    if (s.readonlyAgent) removeReadonlyAgent({ env, name: s.readonlyAgent })
-    s.status = 'idle'
-    rt.sessionsChanged()
+    s.closing = (s.closing ?? 0) + 1
+    try {
+      const turn = s.turn
+      turn?.abort.abort()
+      if (s.acp) await retireWorker(s, s.acp)
+      while (s.loading) {
+        jumpRead(s)
+        await s.loading.catch(() => {})
+      }
+      await turn?.done
+      if (s.acp) await retireWorker(s, s.acp)
+      if (s.evicting) await s.evicting
+      await applyPolicy(s, { supervision_instructions: '' })
+      if (s.acp) await retireWorker(s, s.acp)
+      if (s.readonlyAgent) removeReadonlyAgent({ env, name: s.readonlyAgent })
+      s.status = 'idle'
+      rt.sessionsChanged()
+    } finally {
+      s.closing = Math.max(0, (s.closing ?? 1) - 1)
+    }
   }
 
   // runtime.check_idle (the node's planned switches): a start in flight is left out of the session list, and a policy
@@ -1663,6 +1731,7 @@ export function createKiroRuntime({
       if (stopped) return
       try {
         const listed = await listModels({ bin: executable, env: childEnv(env) })
+        if (stopped) return
         if (listed.length > 0) {
           catalog = listed
           rt.launchersChanged(launcherList(catalog))
@@ -1670,6 +1739,7 @@ export function createKiroRuntime({
       } catch {
         log('Could not list Kiro models')
       }
+      if (stopped) return
       rt.start()
       sweepPolicies()
       policyTimer = setInterval(sweepPolicies, POLICY_SWEEP_MS)

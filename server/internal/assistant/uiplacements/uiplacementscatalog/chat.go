@@ -70,6 +70,26 @@ func webHeaderReleasedOrder(includeChatWidth bool) []assistantwire.UIPlacementID
 	return order
 }
 
+const composerActions assistantwire.UIPlacementRegionID = "core/composer.actions"
+
+// composerWebOrder is the input row from left to right, then what waits in its menu.
+func composerWebOrder() []assistantwire.UIPlacementID {
+	return []assistantwire.UIPlacementID{
+		"core/composer.open-attachments",
+		"core/composer.permission-mode",
+		"core/composer.status-workspace",
+		"core/composer.model",
+		"core/composer.context-meter",
+		"module/voice/dictation",
+		"core/composer.attach-local",
+		"core/composer.attach-plan",
+		"core/composer.reference-file",
+		"core/composer.reference-session",
+		"core/composer.reference-skill",
+		"core/composer.follow-up-mode",
+	}
+}
+
 func chatRegionDecls() []regionDecl {
 	return []regionDecl{
 		{
@@ -78,12 +98,13 @@ func chatRegionDecls() []regionDecl {
 				"web:compact": webHeaderReleasedOrder(false),
 				"web:regular": webHeaderReleasedOrder(true),
 				"ios:compact": {
-					ConversationTerminal, ConversationNewChat, "core/conversation.rename",
-					ConversationOverview, ConversationShare, ConversationFiles, "core/conversation.knowledge",
+					ConversationOverview, ConversationNewChat, ConversationShare,
+					ConversationFiles, "core/conversation.rename", ConversationTerminal,
+					"core/conversation.knowledge",
 				},
 				"ios:regular": {
-					"core/conversation.rename", ConversationShare, ConversationOverview,
-					ConversationFiles, ConversationTerminal, "core/conversation.knowledge",
+					ConversationOverview, ConversationShare, ConversationFiles,
+					"core/conversation.rename", ConversationTerminal, "core/conversation.knowledge",
 				},
 				"harmony:compact": {
 					ConversationNewChat, ConversationShare, "core/conversation.ask-on-side",
@@ -92,7 +113,7 @@ func chatRegionDecls() []regionDecl {
 			},
 			entries: []entryDecl{
 				webEntry(ConversationTasks, pinned).recAt("compact", more).webVariant("icon"),
-				webEntry(ConversationLocate, pinned).recAt("compact", more).releasedAt("web:compact", pinned).webVariant("icon"),
+				webEntry(ConversationLocate, pinned).recAt("compact", more).webVariant("icon"),
 				hostedEntry(ConversationOverview, pinned, "web", "android", "ios").
 					recAt("compact", more).releasedAt("web:compact", pinned).
 					recAt("android:regular", more).recAt("ios:compact", pinned).webVariant("icon"),
@@ -102,7 +123,7 @@ func chatRegionDecls() []regionDecl {
 					recAt("harmony:compact", more, "harmony").
 					recAt("ios:regular", more).webVariant("icon"),
 				hostedEntry(ConversationNewChat, pinned, "web", "android", "harmony").
-					recAt("compact", more).releasedAt("web:compact", pinned).
+					recAt("compact", more).web("web:regular", hidden).
 					recAt("android:compact", pinned).
 					recAt("harmony:compact", pinned).
 					recAt("ios:compact", pinned, "ios").webVariant("icon"),
@@ -125,9 +146,9 @@ func chatRegionDecls() []regionDecl {
 				webEntry("core/conversation.pin", more),
 				webEntry("core/conversation.group", hidden),
 				webEntry("core/conversation.mute", more),
-				webEntry("core/conversation.git", more),
+				webEntry("core/conversation.git", more).web("web:regular", hidden),
 				webEntry("core/conversation.review-changes", more),
-				webEntry("core/conversation.copy-session-id", more),
+				webEntry("core/conversation.copy-session-id", more).web("web:regular", hidden),
 				webEntry("core/conversation.delete", more),
 				webEntry("core/conversation.move-direction", more),
 				webEntry("core/conversation.background-activity", more),
@@ -242,15 +263,38 @@ func chatRegionDecls() []regionDecl {
 				webEntry("core/conversation.task-tray-needs", pinned),
 				webEntry("core/conversation.task-tray-running", pinned),
 				webEntry("core/conversation.task-tray-verify", pinned),
-				webEntry("core/conversation.task-tray-parked", pinned),
+				webEntry("core/conversation.task-tray-parked", pinned).webBoth(hidden),
 				webEntry("core/conversation.task-tray-review", pinned),
-				webEntry("core/conversation.task-tray-finished", pinned),
-				webEntry("core/conversation.task-tray-wrapup", pinned),
-				webEntry("core/conversation.task-tray-summary", pinned),
+				webEntry("core/conversation.task-tray-finished", pinned).webBoth(hidden),
+				webEntry("core/conversation.task-tray-wrapup", pinned).webBoth(hidden),
+				webEntry("core/conversation.task-tray-summary", pinned).webBoth(hidden),
+				webEntry("core/conversation.decision-reply-images", hidden),
 			},
 		},
 		{
 			id: MessageFooter, domain: "chat", countRule: CountRuleOverflow,
+			webOrder: []assistantwire.UIPlacementID{
+				"core/message.copy",
+				"core/message.fork",
+				"core/message.quote",
+				"core/message.translate",
+				"core/message.turn-usage",
+				"core/message.edit",
+				"core/message.scroll-to-top",
+				"core/message.star",
+				"core/message.pin",
+				"core/message.forward",
+				"core/message.share-image",
+				"core/message.use-as-context",
+				"core/message.save-as-prompt",
+				"core/message.select-text",
+				"core/message.rewind-conversation",
+				"core/message.rewind-code",
+				"core/message.rewind-fork",
+				"core/message.delete",
+				"core/message.add-to-outline",
+				"core/message.react",
+			},
 			releasedOrders: map[assistantwire.UIPlacementScope][]assistantwire.UIPlacementID{
 				"android:compact": {
 					MessageCopy, "core/message.translate", "core/message.select-text", MessageQuote,
@@ -267,28 +311,30 @@ func chatRegionDecls() []regionDecl {
 					"core/message.select-messages", "core/message.export-image",
 				},
 				"harmony:compact": {
-					MessageCopy, "core/message.use-as-context", "core/message.translate", "core/message.turn-usage",
-					MessageEdit, "core/message.star", MessageFork, "core/message.rewind-conversation",
-					"core/message.rewind-code", MessageQuote, "core/message.forward", "core/message.select-text",
-					"core/message.ask-on-side", "core/message.send-to-main",
+					MessageCopy, "core/message.use-as-context", "core/message.ask-on-side", "core/message.send-to-main",
+					"core/message.translate", "core/message.select-text", MessageQuote, MessageEdit,
+					"core/message.forward", "core/message.star", MessageFork, "core/message.rewind-conversation",
+					"core/message.rewind-code", "core/message.turn-usage",
 				},
 				"harmony:regular": {
-					MessageCopy, "core/message.use-as-context", "core/message.translate", "core/message.turn-usage",
-					MessageEdit, "core/message.star", MessageFork, "core/message.rewind-conversation",
-					"core/message.rewind-code", MessageQuote, "core/message.forward", "core/message.select-text",
-					"core/message.ask-on-side", "core/message.send-to-main",
+					MessageCopy, "core/message.use-as-context", "core/message.ask-on-side", "core/message.send-to-main",
+					"core/message.translate", "core/message.select-text", MessageQuote, MessageEdit,
+					"core/message.forward", "core/message.star", MessageFork, "core/message.rewind-conversation",
+					"core/message.rewind-code", "core/message.turn-usage",
 				},
 				"ios:compact": {
-					MessageCopy, MessageFork, MessageQuote, "core/message.translate", "core/message.turn-usage",
-					"core/message.forward", "core/message.share-image", "core/message.star", "core/message.react",
-					MessageEdit, "core/message.select-text", "core/message.rewind-conversation",
-					"core/message.rewind-code", "core/message.delete", "core/message.select-messages",
+					MessageCopy, "core/message.select-text", MessageQuote, "core/message.forward",
+					"core/message.share-image", "core/message.translate", "core/message.turn-usage",
+					MessageEdit, "core/message.rewind-conversation", "core/message.rewind-code",
+					MessageFork, "core/message.star", "core/message.delete", "core/message.select-messages",
+					"core/message.react",
 				},
 				"ios:regular": {
-					MessageCopy, MessageFork, MessageQuote, "core/message.translate", "core/message.turn-usage",
-					"core/message.forward", "core/message.share-image", "core/message.star", "core/message.react",
-					MessageEdit, "core/message.select-text", "core/message.rewind-conversation",
-					"core/message.rewind-code", "core/message.delete", "core/message.select-messages",
+					MessageCopy, "core/message.select-text", MessageQuote, "core/message.forward",
+					"core/message.share-image", "core/message.translate", "core/message.turn-usage",
+					MessageEdit, "core/message.rewind-conversation", "core/message.rewind-code",
+					MessageFork, "core/message.star", "core/message.delete", "core/message.select-messages",
+					"core/message.react",
 				},
 			},
 			entries: []entryDecl{
@@ -296,7 +342,7 @@ func chatRegionDecls() []regionDecl {
 				hostedEntry(MessageFork, pinned, "web", "android", "harmony", "ios").recAtBoth("harmony", more).recAtBoth("ios", more),
 				hostedEntry(MessageQuote, pinned, "web", "android", "harmony", "ios").recAtBoth("harmony", more).recAtBoth("ios", more),
 				hostedEntry("core/message.translate", pinned, "web", "android", "harmony", "ios").recAtBoth("android", hidden),
-				hostedEntry("core/message.turn-usage", pinned, "web", "android", "harmony", "ios").webVariant("summary"),
+				hostedEntry("core/message.turn-usage", pinned, "web", "android", "harmony", "ios").webVariant("compact"),
 				webEntry("core/message.pin", more),
 				hostedEntry("core/message.forward", more, "web", "android", "harmony", "ios"),
 				hostedEntry("core/message.share-image", more, "web", "android", "ios"),
@@ -340,8 +386,19 @@ func chatRegionDecls() []regionDecl {
 		},
 		{
 			id: MessageProcessBlocks, domain: "chat", countRule: CountRuleNone,
+			orderGroups: [][]assistantwire.UIPlacementID{
+				{
+					"core/message.turn-memory",
+					"core/message.thinking-block",
+					"core/message.work-steps",
+					"core/message.answer-body",
+					"core/message.turn-sources",
+					"core/message.turn-changes",
+				},
+			},
 			entries: []entryDecl{
 				hostedEntry(MessageBackgroundActivity, hidden, "web", "ios", "macos", "android", "harmony"),
+				webEntry("core/message.turn-memory", hidden),
 				hostedEntry("core/message.thinking-block", pinned, "web", "ios"),
 				hostedEntry("core/message.work-steps", pinned, "web", "ios"),
 				hostedEntry("core/message.answer-body", pinned, "web", "ios", "macos").withVisibilityLocked(),
@@ -356,11 +413,12 @@ func chatRegionDecls() []regionDecl {
 				webEntry("core/message.selection-share", pinned),
 				webEntry("core/message.selection-translate", pinned),
 				webEntry("core/message.selection-ask-on-side", pinned),
-				webEntry("core/message.selection-add-image", pinned),
+				webEntry("core/message.selection-add-image", pinned).webBoth(hidden),
 			},
 		},
 		{
-			id: "core/composer.actions", domain: "chat", countRule: CountRuleOverflow,
+			id: composerActions, domain: "chat", countRule: CountRuleOverflow,
+			webOrder: composerWebOrder(),
 			releasedOrders: map[assistantwire.UIPlacementScope][]assistantwire.UIPlacementID{
 				"android:compact": {
 					"core/composer.open-attachments", "core/composer.attach-local", "core/composer.reference-file",
@@ -372,12 +430,46 @@ func chatRegionDecls() []regionDecl {
 					"core/composer.reference-session", "core/composer.expand", "core/composer.model",
 					"module/voice/dictation",
 				},
+				"harmony:compact": {
+					"core/composer.open-attachments", "core/composer.attach-local",
+					"core/composer.reference-knowledge", "core/composer.reference-todo",
+					"core/composer.reference-inbox", "core/composer.ask-on-side", "core/composer.mention",
+					"core/composer.reference-file", "core/composer.reference-session",
+					"core/composer.model", "module/voice/dictation", "core/composer.expand",
+					"core/composer.pin-conversation-model",
+				},
+				"harmony:regular": {
+					"core/composer.open-attachments", "core/composer.attach-local",
+					"core/composer.reference-knowledge", "core/composer.reference-todo",
+					"core/composer.reference-inbox", "core/composer.ask-on-side", "core/composer.mention",
+					"core/composer.reference-file", "core/composer.reference-session",
+					"core/composer.model", "module/voice/dictation", "core/composer.expand",
+					"core/composer.pin-conversation-model",
+				},
+				"ios:compact": {
+					"core/composer.open-attachments", "core/composer.model", "module/voice/dictation",
+					"core/composer.expand", "core/composer.attach-local", "core/composer.camera",
+					"core/composer.scan-document", "module/glasses/photo",
+					"core/composer.reference-file", "core/composer.reference-session",
+					"core/composer.reference-knowledge", "core/composer.reference-todo",
+					"core/composer.reference-inbox", "core/composer.extension-prompts",
+					"module/voice/call", "core/composer.pin-conversation-model",
+				},
+				"ios:regular": {
+					"core/composer.open-attachments", "core/composer.model", "module/voice/dictation",
+					"core/composer.expand", "core/composer.attach-local", "core/composer.camera",
+					"core/composer.scan-document", "module/glasses/photo",
+					"core/composer.reference-file", "core/composer.reference-session",
+					"core/composer.reference-knowledge", "core/composer.reference-todo",
+					"core/composer.reference-inbox", "core/composer.extension-prompts",
+					"module/voice/call", "core/composer.pin-conversation-model",
+				},
 			},
 			entries: []entryDecl{
 				hostedEntry("core/composer.open-attachments", pinned, "web", "android", "harmony", "ios").webSlot("in-composer-left"),
-				hostedEntry("core/composer.model", pinned, "web", "android", "harmony", "ios").webSlot("in-composer-right").webVariant("full").mobileVariant("full"),
+				hostedEntry("core/composer.model", pinned, "web", "android", "harmony", "ios").webSlot("in-composer-right").webVariant("model").mobileVariant("full"),
 				hostedEntry("module/voice/dictation", pinned, "web", "android", "harmony", "ios").webSlot("in-composer-right"),
-				webEntry("core/composer.context-meter", pinned).webSlot("bottom-bar").webVariant("bar"),
+				webEntry("core/composer.context-meter", pinned).webSlot("in-composer-right").webVariant("ring"),
 				hostedEntry("core/composer.expand", pinned, "android", "harmony", "ios"),
 				hostedEntry("core/composer.attach-local", more, "web", "android", "harmony", "ios").webSlot("in-composer-right"),
 				webEntry("core/composer.attach-plan", more).webSlot("in-composer-right"),
@@ -396,7 +488,8 @@ func chatRegionDecls() []regionDecl {
 				hostedEntry("module/glasses/photo", hidden, "ios").hostPreAdoption("ios", more),
 				hostedEntry("core/composer.extension-prompts", hidden, "ios").hostPreAdoption("ios", more),
 				hostedEntry("module/voice/call", hidden, "ios").hostPreAdoption("ios", pinned),
-				hostedEntry("core/composer.pin-conversation-model", hidden, "ios").hostPreAdoption("ios", pinned),
+				hostedEntry("core/composer.pin-conversation-model", hidden, "ios", "harmony").
+					hostPreAdoption("ios", pinned).hostPreAdoption("harmony", pinned),
 			},
 		},
 		{
@@ -410,6 +503,7 @@ func chatRegionDecls() []regionDecl {
 			id: "core/composer.trailing-actions", domain: "chat", countRule: CountRuleOverflow,
 			entries: []entryDecl{
 				webEntry("module/voice/call", hidden).webSlot("in-composer-right").webFixedMount(pinned),
+				webEntry("core/composer.quota-ring", hidden).webFixedMount(pinned),
 			},
 		},
 		{
@@ -425,9 +519,9 @@ func chatRegionDecls() []regionDecl {
 			// Matches Web runtime composer-layout/resolve.ts (verified 600/600 parity with overflow).
 			id: "core/composer.status-bar", domain: "chat", countRule: CountRuleOverflow,
 			entries: []entryDecl{
-				webEntry("core/composer.status-source", pinned).webSlot("bottom-bar").webVariant("label"),
-				webEntry("core/composer.status-workspace", pinned).webSlot("bottom-bar").webVariant("workspace-branch"),
-				webEntry("core/composer.status-quota", pinned).webSlot("bottom-bar").webVariant("summary"),
+				webEntry("core/composer.status-source", pinned).webBoth(hidden).webSlot("bottom-bar").webVariant("label"),
+				webEntry("core/composer.status-workspace", pinned).webSlot("in-composer-left").webVariant("branch"),
+				webEntry("core/composer.status-quota", pinned).webBoth(hidden).webSlot("bottom-bar").webVariant("summary"),
 			},
 		},
 	}
@@ -442,7 +536,6 @@ func BuildPresentationRecommendation(
 	composerBaseline func([]assistantwire.UIPlacementBucket) []assistantwire.UIPlacementBucket,
 	canonicalComposerSlots func([]assistantwire.UIPlacementBucket) []assistantwire.UIPlacementBucket,
 ) assistantwire.UIPlacementRecommendation {
-	const composerRegion = "core/composer.actions"
 	rec := assistantwire.UIPlacementRecommendation{
 		Baseline:      composerBaseline(public.Baseline),
 		IndentChoices: NavigationIndentChoices(),
@@ -460,15 +553,32 @@ func BuildPresentationRecommendation(
 	if composerSlots {
 		docks = []assistantwire.UIPlacementSlotID{"in-composer-left", "in-composer-right", "bottom-bar"}
 	}
-	add := func(defaults *assistantwire.UIPlacementBucket, id assistantwire.UIPlacementID, slot assistantwire.UIPlacementSlotID,
-		visibilities []assistantwire.UIPlacementVisibility, variants ...assistantwire.UIPlacementEntryVariantID) {
-		entry := assistantwire.UIPlacementEntry{ID: id, Slot: slot}
-		if len(variants) != 0 {
-			entry.Variant = variants[0]
+	// A region can already hold what Web recommends at this width. Its entries gain their place and form there.
+	bucketAt := func(scope assistantwire.UIPlacementScope, region assistantwire.UIPlacementRegionID) *assistantwire.UIPlacementBucket {
+		at := slices.IndexFunc(rec.Baseline, func(bucket assistantwire.UIPlacementBucket) bool {
+			return bucket.Scope == scope && bucket.RegionID == region
+		})
+		if at < 0 {
+			at = len(rec.Baseline)
+			rec.Baseline = append(rec.Baseline, assistantwire.UIPlacementBucket{Scope: scope, RegionID: region})
 		}
-		defaults.Entries = append(defaults.Entries, entry)
+		return &rec.Baseline[at]
+	}
+	add := func(scope assistantwire.UIPlacementScope, region assistantwire.UIPlacementRegionID, id assistantwire.UIPlacementID, slot assistantwire.UIPlacementSlotID,
+		visibilities []assistantwire.UIPlacementVisibility, variants ...assistantwire.UIPlacementEntryVariantID) {
+		defaults := bucketAt(scope, region)
+		defaults.Entries = slices.Clone(defaults.Entries) // public still holds these
+		at := slices.IndexFunc(defaults.Entries, func(entry assistantwire.UIPlacementEntry) bool { return entry.ID == id })
+		if at < 0 {
+			at = len(defaults.Entries)
+			defaults.Entries = append(defaults.Entries, assistantwire.UIPlacementEntry{ID: id})
+		}
+		defaults.Entries[at].Slot = slot
+		if len(variants) != 0 {
+			defaults.Entries[at].Variant = variants[0]
+		}
 		choice := assistantwire.UIPlacementEntryChoices{
-			Scope: defaults.Scope, RegionID: defaults.RegionID, ID: id,
+			Scope: scope, RegionID: region, ID: id,
 			Variants: slices.Clone(variants), Visibilities: visibilities,
 		}
 		if choice.Variants == nil {
@@ -486,60 +596,46 @@ func BuildPresentationRecommendation(
 			RegionID: "core/navigation.sidebar-conversations",
 			Variants: sidebarVariants,
 		})
-		composer := assistantwire.UIPlacementBucket{Scope: scope, RegionID: composerRegion}
-		call := assistantwire.UIPlacementBucket{Scope: scope, RegionID: "core/composer.trailing-actions"}
+		bucketAt(scope, composerActions).Order = composerWebOrder()
 		if composerSlots {
-			add(&composer, "core/composer.open-attachments", "in-composer-left", menu)
-			add(&composer, "core/composer.model", "in-composer-right", menu, "full", "model", "compact")
-			add(&composer, "module/voice/dictation", "in-composer-right", menu)
-			add(&composer, "core/composer.context-meter", "bottom-bar", menu, "bar", "ring", "percent")
-			add(&composer, "core/composer.attach-local", "in-composer-right", menu)
-			add(&composer, "core/composer.attach-plan", "in-composer-right", menu)
-			add(&composer, "core/composer.reference-file", "in-composer-right", menu)
-			add(&composer, "core/composer.reference-session", "in-composer-right", menu)
-			add(&composer, "core/composer.reference-skill", "in-composer-right", menu)
-			add(&composer, "core/composer.status-quota", "bottom-bar", menu, "summary", "percent")
-			add(&composer, "core/composer.status-workspace", "bottom-bar", menu, "workspace-branch", "branch", "compact")
-			add(&composer, "core/composer.status-source", "bottom-bar", menu, "label", "icon")
-			add(&composer, "core/composer.permission-mode", "in-composer-left", menu, "label", "compact")
-			add(&composer, "core/composer.follow-up-mode", "in-composer-right", menu)
-			add(&call, "module/voice/call", "in-composer-right", menu)
+			add(scope, composerActions, "core/composer.open-attachments", "in-composer-left", menu)
+			add(scope, composerActions, "core/composer.model", "in-composer-right", menu, "model", "full", "compact")
+			add(scope, composerActions, "module/voice/dictation", "in-composer-right", menu)
+			add(scope, composerActions, "core/composer.context-meter", "in-composer-right", menu, "ring", "bar", "percent")
+			add(scope, composerActions, "core/composer.attach-local", "in-composer-right", menu)
+			add(scope, composerActions, "core/composer.attach-plan", "in-composer-right", menu)
+			add(scope, composerActions, "core/composer.reference-file", "in-composer-right", menu)
+			add(scope, composerActions, "core/composer.reference-session", "in-composer-right", menu)
+			add(scope, composerActions, "core/composer.reference-skill", "in-composer-right", menu)
+			add(scope, composerActions, "core/composer.status-quota", "bottom-bar", menu, "summary", "percent")
+			add(scope, composerActions, "core/composer.status-workspace", "in-composer-left", menu, "branch", "workspace-branch", "compact")
+			add(scope, composerActions, "core/composer.status-source", "bottom-bar", menu, "label", "icon")
+			add(scope, composerActions, "core/composer.permission-mode", "in-composer-left", menu, "label", "compact")
+			add(scope, composerActions, "core/composer.follow-up-mode", "in-composer-right", menu)
+			add(scope, "core/composer.trailing-actions", "module/voice/call", "in-composer-right", menu)
+			add(scope, "core/composer.trailing-actions", "core/composer.quota-ring", "", toggle)
 		} else {
-			add(&composer, "core/composer.context-meter", "bottom-bar", menu, "bar", "ring", "percent")
-			add(&composer, "core/composer.model", "in-composer", menu, "full", "model", "compact")
-			add(&composer, "core/composer.status-quota", "bottom-bar", menu, "summary", "percent")
-			add(&composer, "core/composer.status-workspace", "bottom-bar", menu, "workspace-branch", "branch", "compact")
-			add(&composer, "core/composer.status-source", "bottom-bar", menu, "label", "icon")
-			add(&composer, "core/composer.permission-mode", "in-composer", menu, "label", "compact")
+			add(scope, composerActions, "core/composer.context-meter", "in-composer", menu, "ring", "bar", "percent")
+			add(scope, composerActions, "core/composer.model", "in-composer", menu, "model", "full", "compact")
+			add(scope, composerActions, "core/composer.status-quota", "bottom-bar", menu, "summary", "percent")
+			add(scope, composerActions, "core/composer.status-workspace", "in-composer", menu, "branch", "workspace-branch", "compact")
+			add(scope, composerActions, "core/composer.status-source", "bottom-bar", menu, "label", "icon")
+			add(scope, composerActions, "core/composer.permission-mode", "in-composer", menu, "label", "compact")
+			add(scope, "core/composer.trailing-actions", "core/composer.quota-ring", "", toggle)
 		}
 
-		footer := assistantwire.UIPlacementBucket{Scope: scope, RegionID: MessageFooter}
-		add(&footer, "core/message.turn-usage", "", menu, "summary", "compact")
-		header := slices.IndexFunc(rec.Baseline, func(bucket assistantwire.UIPlacementBucket) bool {
-			return bucket.Scope == scope && bucket.RegionID == ConversationHeader
-		})
-		if header < 0 {
-			header = len(rec.Baseline)
-			rec.Baseline = append(rec.Baseline, assistantwire.UIPlacementBucket{Scope: scope, RegionID: ConversationHeader})
-		}
+		add(scope, MessageFooter, "core/message.turn-usage", "", menu, "compact", "summary")
 		for _, id := range []assistantwire.UIPlacementID{
 			ConversationTasks, ConversationLocate, ConversationOverview, ConversationFiles, ConversationNewChat, ConversationTerminal,
 		} {
-			add(&rec.Baseline[header], id, "", menu, "icon", "icon-label")
+			add(scope, ConversationHeader, id, "", menu, "icon", "icon-label")
 		}
-		sidebarHeader := assistantwire.UIPlacementBucket{Scope: scope, RegionID: "core/navigation.sidebar-header"}
-		add(&sidebarHeader, "core/navigation.search-chats", "", toggle, "icon", "icon-label")
-		add(&sidebarHeader, "core/navigation.open-split", "", toggle, "icon", "icon-label")
-		add(&sidebarHeader, "core/navigation.theme", "", menu, "icon", "icon-label")
-		add(&sidebarHeader, "core/navigation.fullscreen", "", menu, "icon", "icon-label")
-		sidebarFooter := assistantwire.UIPlacementBucket{Scope: scope, RegionID: "core/navigation.sidebar-footer"}
-		add(&sidebarFooter, "core/navigation.sidebar-spaces", "", toggle, "icon-label", "icon", "icon-badge")
-		add(&sidebarFooter, "core/navigation.sidebar-usage", "", toggle, "summary", "compact", "icon")
-		if composerSlots {
-			rec.Baseline = append(rec.Baseline, composer, call, footer, sidebarHeader, sidebarFooter)
-		} else {
-			rec.Baseline = append(rec.Baseline, composer, footer, sidebarHeader, sidebarFooter)
-		}
+		add(scope, "core/navigation.sidebar-header", "core/navigation.search-chats", "", toggle, "icon", "icon-label")
+		add(scope, "core/navigation.sidebar-header", "core/navigation.open-split", "", toggle, "icon", "icon-label")
+		add(scope, "core/navigation.sidebar-header", "core/navigation.theme", "", menu, "icon", "icon-label")
+		add(scope, "core/navigation.sidebar-header", "core/navigation.fullscreen", "", menu, "icon", "icon-label")
+		add(scope, "core/navigation.sidebar-footer", "core/navigation.sidebar-spaces", "", toggle, "icon-label", "icon", "icon-badge")
+		add(scope, "core/navigation.sidebar-footer", "core/navigation.sidebar-usage", "", toggle, "summary", "compact", "icon")
 	}
 	harmonySidebarVariants := []assistantwire.UIPlacementVariantID{"default", "three-column"}
 	for _, scope := range []assistantwire.UIPlacementScope{"harmony:compact", "harmony:regular"} {
@@ -553,7 +649,7 @@ func BuildPresentationRecommendation(
 		"android:compact", "android:regular", "harmony:compact", "harmony:regular", "ios:compact", "ios:regular",
 	} {
 		rec.EntryChoices = append(rec.EntryChoices, assistantwire.UIPlacementEntryChoices{
-			Scope: scope, RegionID: composerRegion, ID: "core/composer.model",
+			Scope: scope, RegionID: composerActions, ID: "core/composer.model",
 			Variants:     []assistantwire.UIPlacementEntryVariantID{"full", "compact"},
 			Visibilities: menu,
 		})

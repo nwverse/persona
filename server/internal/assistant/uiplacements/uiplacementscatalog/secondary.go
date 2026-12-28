@@ -1,9 +1,39 @@
 package uiplacementscatalog
 
+import "github.com/nwverse/persona/server/internal/assistantwire"
+
 func inboxListRegionDecls() []regionDecl {
+	webInboxListOrder := []assistantwire.UIPlacementID{
+		"core/inbox.search", "core/inbox.filters", "core/inbox.folders",
+		"core/inbox.source-scopes", "core/inbox.history", "core/inbox.history-refresh",
+		"core/inbox.selection-actions",
+	}
+	androidInboxListOrder := []assistantwire.UIPlacementID{
+		"core/inbox.source-scopes", "core/inbox.filters", "core/inbox.search",
+		"core/inbox.selection-actions", "core/inbox.collaboration-groups",
+	}
+	harmonyInboxListOrder := []assistantwire.UIPlacementID{
+		"core/inbox.history", "core/inbox.filters", "core/inbox.search",
+		"core/inbox.source-scopes", "core/inbox.folders", "core/inbox.history-refresh",
+		"core/inbox.selection-actions",
+	}
+	iosInboxListOrder := []assistantwire.UIPlacementID{
+		"core/inbox.source-scopes", "core/inbox.filters", "core/inbox.folders",
+		"core/inbox.search", "core/inbox.history", "core/inbox.selection-actions",
+	}
 	return []regionDecl{
 		{
 			id: "core/inbox.list-toolbar", domain: "secondary", countRule: CountRuleTruncate,
+			releasedOrders: map[assistantwire.UIPlacementScope][]assistantwire.UIPlacementID{
+				"web:compact":     webInboxListOrder,
+				"web:regular":     webInboxListOrder,
+				"android:compact": androidInboxListOrder,
+				"android:regular": androidInboxListOrder,
+				"harmony:compact": harmonyInboxListOrder,
+				"harmony:regular": harmonyInboxListOrder,
+				"ios:compact":     iosInboxListOrder,
+				"ios:regular":     iosInboxListOrder,
+			},
 			entries: []entryDecl{
 				hostedEntry("core/inbox.filters", pinned, "web", "android", "harmony", "ios"),
 				hostedEntry("core/inbox.search", pinned, "web", "android", "harmony", "ios"),
@@ -11,7 +41,10 @@ func inboxListRegionDecls() []regionDecl {
 				hostedEntry("core/inbox.source-scopes", pinned, "web", "android", "harmony", "ios"),
 				hostedEntry("core/inbox.history", pinned, "web", "harmony", "ios", "macos"),
 				hostedEntry("core/inbox.history-refresh", pinned, "web", "harmony"),
-				hostedEntry("core/inbox.selection-actions", pinned, "web", "android", "harmony", "ios"),
+				// iPhone phoneToolbar places selection-actions in moreMenu by default (InboxView.swift);
+				// iPad ordinaryToolbar keeps it pinned.
+				hostedEntry("core/inbox.selection-actions", pinned, "web", "android", "harmony", "ios").
+					scopePreAdoption("ios:compact", more),
 				hostedEntry("core/inbox.collaboration-groups", hidden, "android"),
 			},
 		},
@@ -19,11 +52,36 @@ func inboxListRegionDecls() []regionDecl {
 }
 
 func secondaryPageRegionDecls() []regionDecl {
+	androidInboxDetailOrder := []assistantwire.UIPlacementID{
+		"core/inbox.detail-status", "core/inbox.hand-off", "core/inbox.reply-quote",
+	}
+	harmonyInboxDetailOrder := []assistantwire.UIPlacementID{
+		"core/inbox.detail-status", "core/inbox.hand-off", "core/inbox.create-todo", "core/inbox.reply-quote",
+	}
+	iosInboxDetailOrder := []assistantwire.UIPlacementID{
+		"core/inbox.detail-status", "core/inbox.create-todo", "core/inbox.open-source",
+		"core/inbox.hand-off", "core/inbox.reply-quote",
+	}
+	harmonyTaskDetailOrder := []assistantwire.UIPlacementID{
+		"core/tasks.handoff", "core/tasks.done-check", "core/tasks.quiet",
+		"core/tasks.open-deliverables", "core/tasks.delete",
+	}
+	iosTaskDetailOrder := []assistantwire.UIPlacementID{
+		"core/tasks.quiet", "core/tasks.handoff", "core/tasks.delete",
+	}
 	return []regionDecl{
 		{
 			id: "core/inbox.detail-toolbar", domain: "secondary", countRule: CountRuleOverflow,
+			releasedOrders: map[assistantwire.UIPlacementScope][]assistantwire.UIPlacementID{
+				"android:compact": androidInboxDetailOrder,
+				"android:regular": androidInboxDetailOrder,
+				"harmony:compact": harmonyInboxDetailOrder,
+				"harmony:regular": harmonyInboxDetailOrder,
+				"ios:compact":     iosInboxDetailOrder,
+				"ios:regular":     iosInboxDetailOrder,
+			},
 			entries: []entryDecl{
-				webEntry("core/inbox.link-task", pinned).recAt("web:compact", more),
+				webEntry("core/inbox.link-task", pinned).recAt("web:compact", more).web("web:regular", more),
 				hostedEntry("core/inbox.create-todo", pinned, "web", "harmony", "ios").
 					recAt("web:compact", more).
 					recAtBoth("ios", more),
@@ -63,6 +121,12 @@ func secondaryPageRegionDecls() []regionDecl {
 		},
 		{
 			id: "core/tasks.detail-toolbar", domain: "secondary", countRule: CountRuleOverflow,
+			releasedOrders: map[assistantwire.UIPlacementScope][]assistantwire.UIPlacementID{
+				"harmony:compact": harmonyTaskDetailOrder,
+				"harmony:regular": harmonyTaskDetailOrder,
+				"ios:compact":     iosTaskDetailOrder,
+				"ios:regular":     iosTaskDetailOrder,
+			},
 			entries: []entryDecl{
 				webEntry("core/tasks.split", hidden).webPreAdoptionMount(more),
 				webEntry("core/tasks.merge", hidden).webPreAdoptionMount(more),
@@ -128,7 +192,7 @@ func secondaryPageRegionDecls() []regionDecl {
 			id: "core/devices.actions", domain: "secondary", countRule: CountRuleOverflow,
 			entries: []entryDecl{
 				webEntry("core/devices.view-mode", pinned),
-				webEntry("core/devices.load-definition", pinned),
+				webEntry("core/devices.load-definition", pinned).webBoth(hidden),
 				webEntry("core/devices.add-computer", pinned),
 				webEntry("core/devices.copy-setup", pinned),
 				webEntry("core/devices.share-setup", pinned),
@@ -141,7 +205,7 @@ func secondaryPageRegionDecls() []regionDecl {
 			entries: []entryDecl{
 				webEntry("core/projects.space-history", pinned),
 				webEntry("core/projects.space-new-chat", pinned),
-				webEntry("core/projects.space-refresh", pinned),
+				webEntry("core/projects.space-refresh", pinned).webBoth(more),
 				webEntry("core/projects.space-pin", more),
 				webEntry("core/projects.space-mute", more),
 				webEntry("core/projects.space-edit-readme", more),
@@ -154,7 +218,7 @@ func secondaryPageRegionDecls() []regionDecl {
 			id: "core/messages.workspace-toolbar", domain: "secondary", countRule: CountRuleOverflow,
 			entries: []entryDecl{
 				webEntry("core/messages.pin", pinned),
-				webEntry("core/messages.refresh", pinned),
+				webEntry("core/messages.refresh", pinned).webBoth(more),
 				hostedEntry("core/messages.new-collaboration", pinned, "web", "android").recAtBoth("android", hidden),
 				webEntry("core/messages.settings", pinned),
 				hostedEntry("core/messages.collaboration-mentions", pinned, "web", "android").recAtBoth("android", hidden),

@@ -86,7 +86,8 @@ type node struct {
 	// beatWG is the heartbeat ticker goroutine. cleanup joins it before it removes the heartbeat, so a beat
 	// already due cannot land during cleanup and recreate the file (a fresh heartbeat with the entry still in
 	// would keep answering allow after this program exited).
-	beatWG sync.WaitGroup
+	beatCancel context.CancelFunc
+	beatWG     sync.WaitGroup
 }
 
 // dirState is one config directory: its folded display settings path, whether the entry is in, and any controlled error summary.
@@ -144,69 +145,102 @@ func (n *node) program(id, version string) ext.Program {
 	}
 }
 
+func (n *node) stopHeartbeat() {
+	n.mu.Lock()
+	cancel := n.beatCancel
+	n.beatCancel = nil
+	n.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (n *node) init(ctx context.Context, in *ext.Init, _ *ext.Hub) (map[string]any, error) {
+	n.stopHeartbeat()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var c config
 	if err := in.Config(&c); err != nil {
 		return nil, errors.New("invalid configuration")
 	}
-	n.data = in.Info().DataDir
-	if n.data == "" {
-		n.data = ext.Env().Data
+	data := in.Info().DataDir
+	if data == "" {
+		data = ext.Env().Data
 	}
-	if n.data == "" {
+	if data == "" {
 		return nil, errors.New("no data directory")
 	}
-	n.configured = c.dirs()
-	n.agyConfigured = append([]string(nil), c.AgyDirs...)
-	n.codexConfigured = append([]string(nil), c.codexDirs()...)
-	n.traexConfigured = append([]string(nil), c.traexDirs()...)
+	profiles := ""
 	// <persona home>/node-plugins/<storage>/data identifies the same Persona
 	// home whose profiles/<launcher> directories the assistant selects. Do not
 	// infer it from HOME: PERSONA_HOME may point somewhere else.
-	if plugins := filepath.Dir(filepath.Dir(n.data)); filepath.Base(n.data) == "data" && filepath.Base(plugins) == "node-plugins" {
-		n.profiles = filepath.Join(filepath.Dir(plugins), "profiles")
+	if plugins := filepath.Dir(filepath.Dir(data)); filepath.Base(data) == "data" && filepath.Base(plugins) == "node-plugins" {
+		profiles = filepath.Join(filepath.Dir(plugins), "profiles")
 	}
-	if err := os.MkdirAll(n.data, 0o700); err != nil {
+	if err := os.MkdirAll(data, 0o700); err != nil {
 		return nil, sanitizeInitError("data directory unavailable", err)
 	}
-	if err := os.Chmod(n.data, 0o700); err != nil {
+	if err := os.Chmod(data, 0o700); err != nil {
 		return nil, sanitizeInitError("data directory unavailable", err)
 	}
-	n.loadCodexStates()
-	if n.bin == "" {
-		bin, err := os.Executable()
-		if err != nil {
-			return nil, sanitizeInitError("extension binary unavailable", err)
-		}
-		if real, err := filepath.EvalSymlinks(bin); err == nil {
-			bin = real
-		}
-		n.bin = bin
-	}
-	n.matcher = matcherFor(c.AssistantWrites)
-	n.agyMatcher = agyMatcherFor(c.AssistantWrites)
 	opts, err := json.Marshal(options{AllowDestructive: c.AllowDestructive, AssistantWrites: c.AssistantWrites, AssistantWriteDirs: c.AssistantDirs})
 	if err != nil {
 		return nil, errors.New("cannot encode options")
 	}
-	if err := writeFileAtomic(filepath.Join(n.data, optionsFile), opts); err != nil {
+	if err := writeFileAtomic(filepath.Join(data, optionsFile), opts); err != nil {
 		return nil, sanitizeInitError("cannot save options", err) // the hook must not read an old setting
 	}
-	n.refresh(ctx)
+
+	n.mu.Lock()
+	bin := n.bin
+	if bin == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			n.mu.Unlock()
+			return nil, sanitizeInitError("extension binary unavailable", err)
+		}
+		if real, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = real
+		}
+		bin = exe
+	}
+	n.data = data
+	n.configured = append([]string(nil), c.dirs()...)
+	n.agyConfigured = append([]string(nil), c.AgyDirs...)
+	n.codexConfigured = append([]string(nil), c.codexDirs()...)
+	n.traexConfigured = append([]string(nil), c.traexDirs()...)
+	n.profiles = profiles
+	n.bin = bin
+	n.matcher = matcherFor(c.AssistantWrites)
+	n.agyMatcher = agyMatcherFor(c.AssistantWrites)
+	n.loadCodexStates()
+	n.checkHookExecutable(ctx)
 	if err := ctx.Err(); err != nil {
+		n.mu.Unlock()
 		return nil, err
 	}
+	n.reconcileHooks()
+	beatCtx, beatCancel := context.WithCancel(ctx)
+	prevCancel := n.beatCancel
+	n.beatCancel = beatCancel
 	n.beatWG.Add(1)
+	n.mu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
 	go func() {
 		defer n.beatWG.Done()
+		defer beatCancel()
 		t := time.NewTicker(heartbeatEvery)
 		defer t.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-beatCtx.Done():
 				return
 			case <-t.C:
-				n.refresh(ctx)
+				n.refresh(beatCtx)
 			}
 		}
 	}()
@@ -246,9 +280,9 @@ func (n *node) reconcileHooks() {
 	}
 }
 
-// checkHookExecutable 返回是否从探测失败中恢复。
-// 调用方持有 n.mu。hook 入口收到空标准输入时会静默退出。
-func (n *node) checkHookExecutable(ctx context.Context) (recovered bool) {
+// checkHookExecutable probes the real binary with empty input under n.mu.
+// A recovered probe or a missing or stale link needs reconciliation even on a status request.
+func (n *node) checkHookExecutable(ctx context.Context) (needsSync bool) {
 	if n.bin == "" || ctx.Err() != nil {
 		return false
 	}
@@ -260,7 +294,11 @@ func (n *node) checkHookExecutable(ctx context.Context) (recovered bool) {
 	}
 	if err == nil {
 		if n.hookProblem == "" {
-			return false
+			if len(n.codexStates) == 0 {
+				return false
+			}
+			target, err := os.Readlink(filepath.Join(n.data, codexHookLink))
+			return err != nil || target != n.bin
 		}
 		n.hookProblem = ""
 		fmt.Fprintf(os.Stderr, "%s: hook executable self-test recovered\n", currentExtensionID)
@@ -283,7 +321,7 @@ func (n *node) checkHookExecutable(ctx context.Context) (recovered bool) {
 	for i := range n.dirs {
 		if s := &n.dirs[i]; s.settingsPath != "" {
 			previousError := s.Error
-			n.disableHook(s)
+			n.disableHook(s, n.hookProblem)
 			if s.Error != previousError {
 				logDirError(s.Dir, s.Error)
 			}
@@ -292,9 +330,9 @@ func (n *node) checkHookExecutable(ctx context.Context) (recovered bool) {
 	return false
 }
 
-func (n *node) disableHook(s *dirState) {
+func (n *node) disableHook(s *dirState, problem string) {
 	s.Installed = false
-	s.Error = n.hookProblem
+	s.Error = problem
 	if err := n.removeHook(*s); err != nil {
 		s.Error += "; cleanup failed: " + sanitizeDirError(err)
 	}
@@ -360,7 +398,7 @@ func (n *node) install(dirs []string) {
 			}
 			s.Settings = foldDisplayPath(abs, s.settingsPath)
 			if n.hookProblem != "" {
-				n.disableHook(&s)
+				n.disableHook(&s, n.hookProblem)
 			} else if _, err := installHookWith(s.settingsPath, cmp.Or(n.matcher, hookMatcher), hookCommand(n.bin, abs, n.data)); err != nil {
 				s.Error = sanitizeDirError(err)
 			} else {
@@ -455,7 +493,7 @@ func (n *node) installAgy(agyDirs []string) {
 			s.settingsPath = agyHooksPath(abs)
 			s.Settings = foldDisplayPath(abs, s.settingsPath)
 			if n.hookProblem != "" {
-				n.disableHook(&s)
+				n.disableHook(&s, n.hookProblem)
 			} else if _, err := installAgyHookWith(s.settingsPath, cmp.Or(n.agyMatcher, agyHookMatcher), agyHookCommand(n.bin, abs, n.data)); err != nil {
 				s.Error = sanitizeDirError(err)
 			} else {
@@ -517,8 +555,10 @@ func (n *node) installCodex(dirs []string, harness string, claimedHooks map[stri
 			claimedHooks[hooksPath] = harness
 			s.settingsPath = hooksPath
 			if n.hookProblem != "" {
-				n.disableHook(&s)
-			} else if _, err := installHookWith(s.settingsPath, codexHookMatcher, codexHookCommand(n.bin, harness, abs, n.data)); err != nil {
+				n.disableHook(&s, n.hookProblem)
+			} else if bin, err := n.ensureCodexHookLink(); err != nil {
+				n.disableHook(&s, "cannot update hook executable link")
+			} else if _, err := installHookWith(s.settingsPath, codexHookMatcher, codexHookCommand(bin, harness, abs, n.data)); err != nil {
 				s.Error = sanitizeDirError(err)
 			} else {
 				s.Installed = true
@@ -656,6 +696,7 @@ func (n *node) removeHook(s dirState) error {
 // then, so the run context is cancelled: join the ticker goroutine before taking the node lock (a due refresh may be
 // waiting for that lock), then remove the heartbeat and entries. No beat or refresh can afterwards resurrect them.
 func (n *node) cleanup() {
+	n.stopHeartbeat()
 	n.beatWG.Wait()
 	n.mu.Lock()
 	defer n.mu.Unlock()

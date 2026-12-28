@@ -106,6 +106,7 @@ export struct FoldInspectorPanel {
   @Param codeWindowPoppedOut: boolean = false;
   @Param screenWindowPoppedOut: boolean = false;
   @Param screenWindowMachineId: string = '';
+  @Param screenWindowScope: string = '';
   @Param showShortcutHints: boolean = false;
   @Param paneFocused: boolean = false;
   @Param isTriFold: boolean = false;
@@ -690,6 +691,12 @@ export struct FoldInspectorPanel {
       : this.model.machines;
   }
 
+  /** The open screen window is this computer's: same hub, assistant and id, with the owner togglePopOutWindow would use. */
+  private screenWindowIsFor(machine: ResourceRow): boolean {
+    const owner = this.model.directoryOwnerFor(machine) || this.detailModel || this.model;
+    return this.screenWindowPoppedOut && this.screenWindowMachineId === machine.id && this.screenWindowScope === owner.scope();
+  }
+
   private machineSummary(machine: ResourceRow): MachineSessionSummary {
     let needsYou = 0;
     let working = 0;
@@ -1053,12 +1060,15 @@ export struct FoldInspectorPanel {
         .minFontScale(Tokens.typeMinScale('label'))
         .maxFontScale(Tokens.typeMaxScale('label'))
         .fontColor(Colors.secondary)
-        .maxLines(1)
+        .textAlign(TextAlign.Center)
+        .maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .layoutWeight(1)
+    .constraintSize({ minHeight: 58 })
+    .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
-    .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, top: Tokens.spaceS, bottom: Tokens.spaceS })
+    .padding({ left: 2, right: 2, top: Tokens.spaceS, bottom: Tokens.spaceS })
     .backgroundColor(count > 0 && tint === Colors.needs ? Colors.needsWash : Colors.control)
     .borderRadius(Tokens.radiusControl)
     .accessibilityGroup(true)
@@ -1932,6 +1942,8 @@ export struct FoldInspectorPanel {
                         Haptics.selection();
                         this.onPopOutScreenWindow(machine);
                       })
+                      .visibility(this.model.screenShareAllowedFor(machine) || this.screenWindowIsFor(machine)
+                        ? Visibility.Visible : Visibility.None)
                       .id('fold.workbench.machine.popout.' + machine.id)
                     }
                   }.width('100%').alignItems(VerticalAlign.Center)

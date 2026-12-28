@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -74,22 +76,6 @@ func (s *Service) knownBefore(ctx context.Context, machine, prebound string) (fu
 	})
 }
 
-// sessionMatchesTaskDir reports whether sess runs in cwd on the target machine,
-// folding symlinked home spellings through dirKey.
-func sessionMatchesTaskDir(dirKey func(string) string, sess proto.Session, cwd string) bool {
-	if cwd == "" {
-		return false
-	}
-	want := dirKey(cwd)
-	if want == "" {
-		return false
-	}
-	if sess.Cwd != "" && dirKey(sess.Cwd) == want {
-		return true
-	}
-	return sess.WorkspaceCwd != "" && dirKey(sess.WorkspaceCwd) == want
-}
-
 // adoptStartedSession finds the session an unanswered start created.
 //
 // Match the assigned id first. A visitor's session can only be adopted this way.
@@ -122,7 +108,7 @@ func (s *Service) adoptStartedSession(ctx context.Context, m Device, launcher, c
 	// Use m's home directly without extra devices.list RPCs, and only resolve
 	// wantAgent lazily when matching a managed Antigravity launcher whose
 	// companion row reports launcher="agy".
-	dirKey := func(dir string) string { return homeDirKey(dir, m.Home, m.HomeReal) }
+	dirKey := func(dir string) string { return managedworkspace.HomeDirKey(dir, m.Home, m.HomeReal) }
 	wantAgentResolved := false
 	wantAgent := ""
 	for attempt := 0; attempt < 2; attempt++ {
@@ -172,7 +158,7 @@ func (s *Service) adoptStartedSession(ctx context.Context, m Device, launcher, c
 				launcherMatch = wantAgent == "agy"
 			}
 			if knownIDs[sess.SessionID] || !sess.StartedByPersona || sess.Assistant || !launcherMatch ||
-				!sessionMatchesTaskDir(dirKey, sess, cwd) || sess.UpdatedAt.IsZero() || startfailure.SessionBelongsToOtherTodo(sess, wantTodo, linked) {
+				!taskapp.SessionInDir(dirKey, sess, cwd) || sess.UpdatedAt.IsZero() || startfailure.SessionBelongsToOtherTodo(sess, wantTodo, linked) {
 				continue
 			}
 			if time.Since(sess.UpdatedAt) > agentStartAdoptWindow || found && !sess.UpdatedAt.After(best.UpdatedAt) {

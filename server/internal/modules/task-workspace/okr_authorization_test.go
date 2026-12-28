@@ -66,6 +66,11 @@ func TestLeadAuthorityGateRejectsEveryUnauthorizedCall(t *testing.T) {
 		args any
 	}{
 		{"workspace_okr_cycle_save", okrCycleRequest("dir-1", "tenure-1", "cycle-1", "active")},
+		{"workspace_okr_key_result_update", okrwire.KeyResultUpdateRequest{
+			DirectionID: "dir-1", TenureID: "tenure-1", CycleID: "cycle-1",
+			KeyResultID: "kr-1", ExpectedRevision: 1,
+			Status: keyResultStatusPtr(okrwire.KeyResultMet),
+		}},
 		{"workspace_okr_observation_record", okrObservationRequest("dir-1", "tenure-1", "cycle-1", "idem", "head", 1, 100)},
 		{"workspace_okr_artifact_ingest", okrwire.ArtifactIngestRequest{DirectionID: "dir-1", TenureID: "tenure-1", CycleID: "cycle-1"}},
 		{"workspace_okr_controls_set", okrwire.ControlsPatch{DirectionID: "dir-1", TenureID: "tenure-1"}},
@@ -319,14 +324,14 @@ func TestProtectionIsEnabledOnlyByBoundAdmission(t *testing.T) {
 	s, f, b := collectionStore(t, okrwire.CycleStatusActive)
 	ticket := bindForTest(t, s, f, b)
 
-	if state, _, err := s.protection(ctx, b.Direction, b.Tenure); err != nil || state != nil {
+	if state, _, err := s.protection(ctx, b.Direction, testScopeTenure); err != nil || state != nil {
 		t.Fatalf("protection before collection = %+v err=%v", state, err)
 	}
 	report := collectionBenchmark(s)
 	if _, err := s.ingestBoundArtifact(ctx, ticket, "occ-1", report); err != nil {
 		t.Fatalf("bound artifact: %v", err)
 	}
-	state, _, err := s.protection(ctx, b.Direction, b.Tenure)
+	state, _, err := s.protection(ctx, b.Direction, testScopeTenure)
 	if err != nil || state == nil || state.Cycle != "cycle" {
 		t.Fatalf("protection after bound ingest = %+v err=%v", state, err)
 	}
@@ -337,7 +342,7 @@ func TestProtectionIsEnabledOnlyByBoundAdmission(t *testing.T) {
 	if err != nil || !got.Replayed {
 		t.Fatalf("bound replay = %+v err=%v", got, err)
 	}
-	_, err = s.recordObservation(ctx, okrObservationRequest(b.Direction, b.Tenure, "cycle", "manual", "head", 3, 1))
+	_, err = s.recordObservation(ctx, okrObservationRequest(b.Direction, testScopeTenure, "cycle", "manual", "head", 3, 1))
 	if !errors.Is(err, errOKRProtected) {
 		t.Fatalf("manual observation after collection err = %v, want protected", err)
 	}

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -15,8 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
-
-const ArchiveKey = "assistant.archived"
 
 var (
 	ErrUnavailable = i18n.Err("http-status.unavailable")
@@ -35,17 +34,18 @@ type deletion struct {
 }
 
 type evidence struct {
-	archives    map[string]*struct{}
+	archives    archive.Snapshot
 	deleted     map[string]deletion
 	sameMachine func(string, string) bool
 }
 
 func readEvidence(ctx context.Context, read func(context.Context, string, any) error, sameMachine func(string, string) bool) (evidence, error) {
 	facts := evidence{sameMachine: sameMachine}
-	if err := read(ctx, ArchiveKey, &facts.archives); err != nil {
+	var err error
+	if facts.archives, err = archive.Read(ctx, read); err != nil {
 		return facts, err
 	}
-	err := read(ctx, db.ConversationDeletionsKey, &facts.deleted)
+	err = read(ctx, db.ConversationDeletionsKey, &facts.deleted)
 	return facts, err
 }
 
@@ -55,7 +55,7 @@ func (facts evidence) check(machine, id string) error {
 			return ErrDeleted
 		}
 	}
-	if facts.archives[id] != nil {
+	if facts.archives.Has(id) {
 		return ErrArchived
 	}
 	return nil
@@ -164,10 +164,19 @@ func ApplyLeaders(
 
 // Migrate appends existing direction chats in leader order. The manual limit
 // applies only to new pins. Offline leads keep their recorded computer.
+// Conversations already placed in a sidebar group stay in that single group slot
+// rather than being auto-pinned during first-time migration.
 func Migrate(ctx context.Context, write settings.ProfileEdit, pins *[]assistantwire.ConversationPin, leaders []string,
-	sameMachine func(string, string) bool, fallback func(string) string) error {
+	sameMachine func(string, string) bool, fallback func(string) string, grouped ...func() (func(string) bool, error)) error {
 	if len(leaders) == 0 {
 		return nil
+	}
+	var shouldSkip func(string) bool
+	if len(grouped) > 0 && grouped[0] != nil {
+		var err error
+		if shouldSkip, err = grouped[0](); err != nil {
+			return err
+		}
 	}
 	facts, err := readEvidence(ctx, write.ReadGuarded, sameMachine)
 	if err != nil {
@@ -192,7 +201,7 @@ func Migrate(ctx context.Context, write settings.ProfileEdit, pins *[]assistantw
 	next := slices.Clone(*pins)
 	for _, id := range leaders {
 		d := directions[id]
-		if _, external := outside[id]; external || d.EndedAt != nil || contains(next, id) {
+		if _, external := outside[id]; external || d.EndedAt != nil || contains(next, id) || (shouldSkip != nil && shouldSkip(id)) {
 			continue
 		}
 		machine := d.Machine
@@ -321,9 +330,28 @@ func EndDirectionForDelete(id string) Command {
 }
 
 func (cmd Command) IsInternal() bool { return cmd.internal }
+func (cmd Command) IsPin() bool      { return cmd.pin && !cmd.convert && !cmd.internal }
 
 func (cmd Command) Apply(ctx context.Context, write settings.ProfileEdit, pins *[]assistantwire.ConversationPin, leaders *[]string,
 	main, background string, sameMachine func(string, string) bool, resolve func(string) (string, error)) (assistantwire.ConversationPinReceipt, error) {
+	return cmd.ApplyTrackedWithLimit(ctx, write, pins, leaders, main, background, ResidentLimit, sameMachine, resolve, nil)
+}
+
+// ApplyTracked applies cmd and, when promoted is non-nil, records whether cmd newly added cmd.id to leaders.
+func (cmd Command) ApplyTracked(ctx context.Context, write settings.ProfileEdit, pins *[]assistantwire.ConversationPin, leaders *[]string,
+	main, background string, sameMachine func(string, string) bool, resolve func(string) (string, error), promoted *bool) (assistantwire.ConversationPinReceipt, error) {
+	return cmd.ApplyTrackedWithLimit(ctx, write, pins, leaders, main, background, ResidentLimit, sameMachine, resolve, promoted)
+}
+
+// ApplyTrackedWithLimit applies cmd using maxLeaders as the resident leader capacity limit.
+func (cmd Command) ApplyTrackedWithLimit(ctx context.Context, write settings.ProfileEdit, pins *[]assistantwire.ConversationPin, leaders *[]string,
+	main, background string, maxLeaders int, sameMachine func(string, string) bool, resolve func(string) (string, error), promoted *bool) (assistantwire.ConversationPinReceipt, error) {
+	if maxLeaders <= 0 {
+		maxLeaders = ResidentLimit
+	}
+	if promoted != nil {
+		*promoted = false
+	}
 	receipt := assistantwire.ConversationPinReceipt{ConversationID: wireids.ConversationID(cmd.id), Pinned: cmd.pin}
 	if cmd.endDelete {
 		outside := false
@@ -380,10 +408,27 @@ func (cmd Command) Apply(ctx context.Context, write settings.ProfileEdit, pins *
 	}
 	active := facts.visible(*pins)
 	if contains(active, cmd.id) {
-		// Legacy conversion still ends a pinned direction. A retry after it ended is a no-op.
-		ended := cmd.convert && End(leaders, cmd.id)
-		receipt.Changed = ended
-		receipt.Ended = ended
+		if cmd.convert {
+			// Legacy conversion still ends a pinned direction. A retry after it ended is a no-op.
+			ended := End(leaders, cmd.id)
+			receipt.Changed = ended
+			receipt.Ended = ended
+			return receipt, nil
+		}
+		// Unifying pin with resident leader: ensure an already-pinned eligible conversation is also in leaders.
+		if !slices.Contains(*leaders, cmd.id) {
+			if _, err := resolve(cmd.id); err != nil {
+				return receipt, err
+			}
+			if len(*leaders) >= maxLeaders {
+				return receipt, DirectionLimitError(maxLeaders)
+			}
+			*leaders = append(slices.Clone(*leaders), cmd.id)
+			if promoted != nil {
+				*promoted = true
+			}
+			receipt.Changed = true
+		}
 		return receipt, nil
 	}
 	if cmd.convert && !slices.Contains(*leaders, cmd.id) {
@@ -398,10 +443,50 @@ func (cmd Command) Apply(ctx context.Context, write settings.ProfileEdit, pins *
 	}
 	if cmd.convert {
 		receipt.Ended = End(leaders, cmd.id)
+	} else if !slices.Contains(*leaders, cmd.id) {
+		if len(*leaders) >= maxLeaders {
+			return receipt, DirectionLimitError(maxLeaders)
+		}
+		*leaders = append(slices.Clone(*leaders), cmd.id)
+		if promoted != nil {
+			*promoted = true
+		}
 	}
 	*pins = slices.Insert(active, 0, pinRef(cmd.id, machine))
 	receipt.Changed = true
 	return receipt, nil
+}
+
+// HandsBackOnEnd reports whether this command's leader removal should hand active tasks back to the main conversation.
+// Regular unpinning keeps open tasks supervised by the conversation under live side supervision; legacy end-and-pin
+// and delete-with-end still hand tasks back.
+func (cmd Command) HandsBackOnEnd() bool { return cmd.convert || cmd.endDelete }
+
+// FinishPin completes a committed pin/unpin command: running promote when newly added to leaders,
+// end (with handBack set only for legacy conversion / delete-with-end) when a leader ended, or publish otherwise.
+func (cmd Command) FinishPin(
+	receipt assistantwire.ConversationPinReceipt,
+	promoted bool,
+	promote func(string),
+	end func(id string, handBack bool),
+	settingsChanged func(),
+	publish func(),
+) {
+	if promoted {
+		promote(cmd.id)
+	}
+	if !receipt.Changed {
+		return
+	}
+	if cmd.convert || receipt.Ended {
+		end(cmd.id, cmd.HandsBackOnEnd())
+	} else if !cmd.internal {
+		if promoted {
+			settingsChanged()
+		} else {
+			publish()
+		}
+	}
 }
 
 func (cmd Command) Finish(receipt assistantwire.ConversationPinReceipt, end func(string), publish func()) {
@@ -424,27 +509,11 @@ func Save[T any](changed, migrated *bool) func(context.Context, settings.Profile
 	}
 }
 
-func Archives[T any](ctx context.Context, write settings.ProfileEdit, machine, id string, sameMachine func(string, string) bool) (map[string]*T, error) {
-	rows := map[string]*T{}
-	if err := write.ReadGuarded(ctx, ArchiveKey, &rows); err != nil {
-		return nil, err
-	}
+// CheckDeleted is ErrDeleted for a conversation deleted from machine, by the deletions write reads guarded.
+func CheckDeleted(ctx context.Context, write archive.Write, machine, id string, sameMachine func(string, string) bool) error {
 	facts := evidence{sameMachine: sameMachine}
 	if err := write.ReadGuarded(ctx, db.ConversationDeletionsKey, &facts.deleted); err != nil {
-		return nil, err
+		return err
 	}
-	if rows == nil {
-		rows = map[string]*T{}
-	}
-	return rows, facts.check(machine, id)
-}
-
-func SaveArchive(ctx context.Context, write settings.ProfileEdit, profile, archives any, changed, identityChanged bool) error {
-	if identityChanged {
-		return write.Put(ctx, map[string]any{settings.ProfileKey: profile, ArchiveKey: archives})
-	}
-	if changed {
-		return write.Put(ctx, map[string]any{ArchiveKey: archives})
-	}
-	return write.CheckGuards(ctx)
+	return facts.check(machine, id)
 }

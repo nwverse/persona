@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
@@ -302,7 +301,7 @@ func TestOrcaIsolatedBots(t *testing.T) {
 	}
 
 	// A bot's Home Chat whose last words are a plain question still asks nothing (#42034):
-	// no Asks on the row, no automatic StateUnread, and no AwaitsReply when decoded into proto.Session.
+	// no Asks on the row, and no unread mark or AwaitsReply when decoded into proto.Session.
 	send(helperChat, "Check the release branch.")
 	got(helper, "Check the release branch.")
 	helper.Reply(t, "The branch is clean. Should I merge it today?")
@@ -331,15 +330,12 @@ func TestOrcaIsolatedBots(t *testing.T) {
 	if b := sess.Bot(); b == nil || *b != (proto.BotRef{ID: helperID, Name: helperName, Home: true}) {
 		t.Fatalf("decoded proto.Session.Bot() = %+v", b)
 	}
-	sess.State = fleetstate.AgentState(sess, time.Time{})
-	fleetstate.DecorateAwaits(&sess, fleetstate.AskTextFunc(func(_, lastText string) string { return lastText }))
-	withCard := sess
-	withCard.PendingInteractions = 1
-	if sess.State != proto.StateIdle || sess.AwaitsReply || sess.Asks != "" ||
-		fleetstate.AgentState(withCard, time.Time{}) != proto.StateNeedsYou ||
-		fleetstate.PendingUnseenResult(&withCard, false, false) ||
-		len(fleetstate.AwaitingReplyRows([]proto.Session{sess})) != 0 {
-		t.Fatalf("bot Home Chat with question settled wrong: state=%q awaits=%v asks=%q", sess.State, sess.AwaitsReply, sess.Asks)
+	// What the hub settles the chat by. TestOrcaBotQuestionRowAwaitsNoReply (internal/assistant/fleetstate) takes a row
+	// like this one from here: idle, awaiting no reply.
+	if sess.Status != proto.StatusDone || sess.LastText != questionRow.LastText || sess.PendingInteractions != 0 ||
+		sess.RuntimeMarkedUnread() || sess.QuietEnd() || sess.AwaitsReply || sess.Asks != "" {
+		t.Fatalf("decoded question row: status=%q last_text=%q pending=%d marked_unread=%v quiet=%v awaits=%v asks=%q", sess.Status,
+			sess.LastText, sess.PendingInteractions, sess.RuntimeMarkedUnread(), sess.QuietEnd(), sess.AwaitsReply, sess.Asks)
 	}
 
 	// A turn with nothing to say, of a paused bot, written in pieces while its chat is open (session.watch, #41424).

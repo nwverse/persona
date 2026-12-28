@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
@@ -56,33 +57,17 @@ func (s *Service) addExpiredQuestionAsks(ctx context.Context, ids map[string]boo
 	}
 	b.Unlock()
 	for _, a := range records {
-		t, exists := s.todoNow(string(a.TodoID))
-		// A default reserves the answer even after its sending claim expires; DueAt alone may only mean a reminder.
-		if !exists || t.DoneAt != nil || a.ByDefault || !a.AnsweredAt.IsZero() || !a.DroppedAt.IsZero() || a.Held(time.Now()) || len(a.Questions) == 0 {
+		if _, has := out[string(a.TodoID)]; has || a.ByDefault || !a.AnsweredAt.IsZero() || !a.DroppedAt.IsZero() || a.Held(time.Now()) || len(a.Questions) == 0 {
 			continue
 		}
-		if _, has := out[string(a.TodoID)]; has {
+		// Open tasks stay resident. A retained question must not restore a closed task group.
+		t, exists := s.todos.resident(string(a.TodoID))
+		if !exists || t.DoneAt != nil {
 			continue
 		}
 		questions := s.askTodoQuestions(ctx, a)
-		ask := todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcomeDecide, Verdict: strings.Join(a.Questions, " / "),
-			Question: a.Questions[0], AskedAt: a.AskedAt, WhyOwner: a.WhyOwner()}, Questions: questions,
+		ask := todoAsk{TodoDecisionAsk: a.Decision(questions), Questions: questions, SourceCheck: a.SourceCheck(t.ReopenedAt),
 			AskConversation: string(a.SessionID)} // homes it in the asking conversation's Needs-you tray (#1617)
-		ask.Deadline, ask.Default = askround.ExpiredQuestionDeadline(a)
-		// Legacy rows mark their first option as recommended. Only use that contract for a real recommendation;
-		// the questions above always retain the original order and choices without inventing one.
-		if len(questions) == 1 && !questions[0].MultiSelect {
-			q := questions[0]
-			if i := slices.IndexFunc(q.Options, func(o proto.QuestionOption) bool { return o.Label == q.Recommend }); i >= 0 {
-				ask.Recommend = q.Recommend
-				ask.Options = append(ask.Options, DecisionOption{Label: q.Options[i].Label, LeadsTo: q.Options[i].Description})
-				for j, o := range q.Options {
-					if j != i {
-						ask.Options = append(ask.Options, DecisionOption{Label: o.Label, LeadsTo: o.Description})
-					}
-				}
-			}
-		}
 		out[string(a.TodoID)] = ask
 	}
 }
@@ -132,13 +117,17 @@ func (s *Service) answerExpiredQuestionAsk(ctx context.Context, ask ownAsk, in a
 	switch {
 	case in.Option != "":
 		result, err = s.chooseExpiredQuestion(withOwnerDecisionAnswer(ctx), ask.todo, ask.round, in.Option, nil)
-	case in.Text != "":
+	case in.Text != "" || len(in.Images) > 0:
 		questions := s.askTodoQuestions(ctx, a)
 		if len(questions) != 1 {
 			return errDecisionOption
 		}
+		choice := strings.TrimSpace(in.Text)
+		if choice == "" {
+			choice = taskapp.DecisionReplyChoice("", len(in.Images), decisionTextMax, s.botLang(ctx))
+		}
 		result, err = s.chooseExpiredQuestion(withOwnerDecisionAnswer(ctx), ask.todo, ask.round, "",
-			map[string]string{questions[0].Question: strings.TrimSpace(in.Text)})
+			map[string]string{questions[0].Question: choice})
 	default:
 		return errAnswerNeeded
 	}
@@ -243,6 +232,11 @@ func (s *Service) commitExpiredQuestionAnswer(ctx context.Context, st todoStore,
 	}
 	msg := relayMsg{From: string(a.TodoID), FromTitle: "待办「" + title + "」", Tool: askAnswerTool, // i18n-ignore: existing relay label
 		Text: askround.AnswerTo(a, s.location(ctx), choices, false, false, false), At: now, QueuedAt: now}
+	askKey := taskapp.DecisionReplyAskKey(a.AskedAt)
+	commitCtx, pendingImgs, needsSave := s.accept.replyImages.BindAnswerCommit(ctx, s.store(), askKey)
+	if len(pendingImgs) > 0 {
+		msg.DecisionImageRefs = taskapp.EncodeRelayImageRefs([][2]string{{string(a.TodoID), askKey}})
+	}
 	var inserted []db.TodoDecisionRow
 	var doneKeys [][2]string
 	err = func() error {
@@ -273,7 +267,7 @@ func (s *Service) commitExpiredQuestionAnswer(ctx context.Context, st todoStore,
 			return errors.Join(errAcceptStore, err)
 		}
 		values[askTodosKey] = records
-		row, added, err := st.CommitTodoAnswer(ctx, string(a.TodoID), decisions, values, now)
+		row, added, err := st.CommitTodoAnswer(commitCtx, string(a.TodoID), decisions, values, now)
 		if err != nil {
 			s.observeStoreWriteErr(err)
 			// A commit whose reply was lost may already be durable. Force subsequent readers to reload;
@@ -283,6 +277,11 @@ func (s *Service) commitExpiredQuestionAnswer(ctx context.Context, st todoStore,
 			s.todos.loaded = false
 			s.todos.unlockMutated()
 			return errors.Join(errAcceptStore, err)
+		}
+		if needsSave {
+			if saveErr := s.accept.replyImages.Save(ctx, s.store(), string(a.TodoID), askKey, pendingImgs); saveErr != nil {
+				return errors.Join(errAcceptStore, saveErr)
+			}
 		}
 		s.askTodos.SetList(records)
 		s.relays.st = relay

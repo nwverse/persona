@@ -24,6 +24,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -179,7 +180,7 @@ func fakeHubWith(t *testing.T, token *string, passwordSet bool, builtinOnline fu
 			w.WriteHeader(401)
 			return
 		}
-		writeJSON(w, map[string]any{"managers": []managerInfo{{ID: "assistant", Builtin: true, Online: builtinOnline(), Deploy: "service"}}})
+		writeJSON(w, map[string]any{"managers": []federation.ManagerInfo{{ID: "assistant", Builtin: true, Online: builtinOnline(), Deploy: "service"}}})
 	})
 	mux.HandleFunc("POST /api/v1/admin/setup-code", func(w http.ResponseWriter, r *http.Request) {
 		if passwordSet {
@@ -922,28 +923,6 @@ func TestSetupMacLaunchAgent(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "▀") && !strings.Contains(out.String(), "█") {
 		t.Fatalf("no QR code:\n%s", out)
-	}
-}
-
-// The socket unit is hub-systemd.sh's (keep the two in step); FreeBind only with an address-bound listener.
-func TestHubUnitsMatchHubSystemd(t *testing.T) {
-	want := "[Unit]\nDescription=Persona hub's listening sockets (docs/operations/hub-restart.md)\n\n[Socket]\nListenStream=18660\nListenStream=18662\n" +
-		"Backlog=4096\nNoDelay=true\nService=personad.service\n\n[Install]\nWantedBy=sockets.target\n"
-	if got := hubSocketUnit([]string{":18660", ":18662"}); got != want {
-		t.Fatalf("socket:\n%s", got)
-	}
-	svc := hubServiceUnit("/home/someone/.persona", false, true, false)
-	for _, line := range []string{"Description=Persona hub (personad)", `ExecStart="/home/someone/.persona/bin/personad" hub`, "Wants=personad.socket", `Environment="PERSONA_HOME=/home/someone/.persona"`, "Restart=always"} {
-		if !strings.Contains(svc, line+"\n") {
-			t.Fatalf("no %q in:\n%s", line, svc)
-		}
-	}
-	// hub-systemd.sh's for a unit that runs persona-hub.
-	svc = hubServiceUnit("/home/someone/.persona", true, true, false)
-	for _, line := range []string{"Description=Persona hub (persona-hub)", `ExecStart="/home/someone/.persona/bin/persona-hub" run`, "Wants=personad.socket"} {
-		if !strings.Contains(svc, line+"\n") {
-			t.Fatalf("no %q in:\n%s", line, svc)
-		}
 	}
 }
 

@@ -3,7 +3,7 @@ import { t } from "../../i18n";
 import { lineItemIds } from "../../lib/chat-search";
 import type { FeedItem } from "../../lib/feed";
 import { clock } from "../../lib/format";
-import { distinctReviewSources, parseInternalCardReview } from "../../lib/internal-card-review";
+import { parseInternalCardReview, type InternalCardReview } from "../../lib/internal-card-review";
 import type { BackgroundFoldCategory } from "../../lib/main-chat-fold";
 import type { ChatLine } from "../../lib/turns";
 import type { Item } from "../../lib/types";
@@ -16,6 +16,15 @@ import { useExpanded } from "./expanded";
 import { ChatLineView } from "./Lines";
 import { useReveal } from "./search-reveal";
 import type { ExpandedBackgroundFold } from "./useTranscript";
+
+/** Distinct card sources in first-seen order, for the aggregate bar's source summary. */
+export function distinctReviewSources(reviews: readonly InternalCardReview[]): string[] {
+  const sources: string[] = [];
+  for (const review of reviews) {
+    if (review.source && !sources.includes(review.source)) sources.push(review.source);
+  }
+  return sources;
+}
 
 const LazyServerFoldExpanded = lazy(() => import("./ServerFoldExpanded"));
 
@@ -109,7 +118,7 @@ function tallyBackgroundGroup(lines: FoldGroupLines, entries?: readonly Backgrou
     for (const entry of entries) {
       if (entry.kind === "chat" || entry.kind === "server_fold") count += addLine(entry.line);
       else if (entry.kind === "feed") {
-        bump(isInboxAutoForward(entry.item) ? "auto_forward" : entry.item.kind === "plan" || entry.item.kind === "task" ? "notice" : "auto_routed");
+        bump(isInboxAutoForward(entry.item) ? "auto_forward" : entry.item.kind === "routed" ? "auto_routed" : "notice");
         count++;
       }
     }

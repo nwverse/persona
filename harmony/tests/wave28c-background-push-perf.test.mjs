@@ -305,10 +305,10 @@ registerHooks({
           const s = globalThis.__wave28c;
           export const fileIo = {
             OpenMode: { CREATE: 1, WRITE_ONLY: 2, TRUNC: 4, READ_ONLY: 8 },
-            statSync() { return { size: 0 }; },
-            mkdirSync() {},
-            listFileSync() { return []; },
-            openSync() { return { fd: 42 }; },
+            async stat() { return { size: 0 }; },
+            async mkdir() {},
+            async listFile() { return []; },
+            async open() { return { fd: 42 }; },
             writeSync(_fd, buf) { s.recWriteSyncCalls++; return buf.byteLength || buf.length || 0; },
             async write(_fd, buf) {
               if (s.recWriteGate) await s.recWriteGate;
@@ -767,7 +767,8 @@ test('HubTransport applies API 26 rcp.sessionPathPreference safely with proxy gu
 
   // Fallback to default createSession() when sessionPathPreference config throws
   sdkState.rcpFailConfig = true;
-  await direct.request('/api/v1/health');
+  const fallbackTransport = new HubTransport(new EndpointConfig('https://hub.test/', 'hub1', 'tok', ''));
+  await fallbackTransport.request('/api/v1/health');
   assert.equal(sdkState.rcpConfigs[1], null);
   sdkState.rcpFailConfig = false;
 

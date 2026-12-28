@@ -47,6 +47,7 @@ internal data class AssistantConfigUpdateConversationGroup(
 @Serializable
 internal data class AssistantConfigUpdatePermissionsGroup(
     @SerialName("default_permission_mode") val defaultPermissionMode: String? = null,
+    @SerialName("permission_tier") val permissionTier: PermissionTier? = null,
     @SerialName("agent_card_supervision") val agentCardSupervision: String? = null,
     @SerialName("agent_cards_to_owner") val agentCardsToOwner: Boolean? = null,
     @SerialName("owner_reply_approval") val ownerReplyApproval: Boolean? = null,
@@ -81,8 +82,6 @@ internal data class AssistantConfigUpdateOrchestrationPromptsGroup(
 
 @Serializable
 internal data class AssistantConfigUpdateKernelHighlightsGroup(
-    @SerialName("tasks_kernel") val tasksKernel: FieldUpdate<Boolean>? = null,
-    @SerialName("expected_tasks_kernel") val expectedTasksKernel: Boolean? = null,
     @SerialName("timeline_highlights") val timelineHighlights: Boolean? = null,
     @SerialName("expected_timeline_highlights") val expectedTimelineHighlights: Boolean? = null,
     @SerialName("agents_highlights") val agentsHighlights: Boolean? = null,
@@ -282,6 +281,7 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
 
     private fun AssistantConfigUpdate.toPermissionsGroup(): AssistantConfigUpdatePermissionsGroup = AssistantConfigUpdatePermissionsGroup(
         defaultPermissionMode = this.defaultPermissionMode,
+        permissionTier = this.permissionTier,
         agentCardSupervision = this.agentCardSupervision,
         agentCardsToOwner = this.agentCardsToOwner,
         ownerReplyApproval = this.ownerReplyApproval,
@@ -313,8 +313,6 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
     )
 
     private fun AssistantConfigUpdate.toKernelHighlightsGroup(): AssistantConfigUpdateKernelHighlightsGroup = AssistantConfigUpdateKernelHighlightsGroup(
-        tasksKernel = this.tasksKernel,
-        expectedTasksKernel = this.expectedTasksKernel,
         timelineHighlights = this.timelineHighlights,
         expectedTimelineHighlights = this.expectedTimelineHighlights,
         agentsHighlights = this.agentsHighlights,
@@ -392,6 +390,7 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
         mainSupervisesOwnTasks = conversation.mainSupervisesOwnTasks,
         closeEndedTerminals = conversation.closeEndedTerminals,
         defaultPermissionMode = permissions.defaultPermissionMode,
+        permissionTier = permissions.permissionTier,
         agentCardSupervision = permissions.agentCardSupervision,
         agentCardsToOwner = permissions.agentCardsToOwner,
         ownerReplyApproval = permissions.ownerReplyApproval,
@@ -414,8 +413,6 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
         scheduleConclusionRelay = orchestrationPrompts.scheduleConclusionRelay,
         scheduleLauncherFallback = orchestrationPrompts.scheduleLauncherFallback,
         confirmAutonomous = orchestrationPrompts.confirmAutonomous,
-        tasksKernel = kernelHighlights.tasksKernel,
-        expectedTasksKernel = kernelHighlights.expectedTasksKernel,
         timelineHighlights = kernelHighlights.timelineHighlights,
         expectedTimelineHighlights = kernelHighlights.expectedTimelineHighlights,
         agentsHighlights = kernelHighlights.agentsHighlights,

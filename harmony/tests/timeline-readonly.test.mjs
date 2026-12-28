@@ -626,3 +626,194 @@ test('mismatched cached snapshot stays readable offline and is replaced wholesal
   );
   await foldOffModel.close();
 });
+
+test('unknown future disclosure, grouping, or style stays on adopted timeline query with empty fold_classes and never reverts to fold_background=1', async () => {
+  const unknownCases = [
+    { name: 'unknown initial_disclosure', patch: { initial_disclosure: 'peek_future' } },
+    { name: 'unknown grouping', patch: { grouping: 'semantic_cluster' } },
+    { name: 'unknown style', patch: { style: 'ribbon_v3' } },
+  ];
+
+  for (const tc of unknownCases) {
+    const read = adoptedRead({
+      effectiveTimeline: [
+        {
+          scope: 'harmony:compact',
+          initial_disclosure: 'collapsed',
+          grouping: 'adjacent',
+          style: 'compact',
+          ...tc.patch,
+          entries: [
+            { class_id: 'patrol_followup', position: 'inside' },
+            { class_id: 'scheduled_task', position: 'inside' },
+          ],
+        },
+      ],
+    });
+
+    const policy = resolveHarmonyTimelineReadPolicy(read, 'compact', true, MAIN_SCOPE);
+    assert.ok(policy, `${tc.name} must stay on adopted timeline policy instead of returning undefined`);
+    assert.equal(policy.policy.valid, false, `${tc.name} marks policy.valid = false`);
+    assert.equal(policy.foldClasses, '', `${tc.name} fails visible with empty foldClasses`);
+
+    const query = transcriptFoldQueryParams(true, {
+      foldClasses: policy.foldClasses,
+      timelineMeta: true,
+      policyKey: policy.key,
+    });
+    assert.equal(query, '&timeline_meta=1', `${tc.name} must send timeline_meta=1 without fold_background=1 or fold_classes`);
+
+    // End-to-end verification through TranscriptModel.latest().
+    const requests = [];
+    const model = new TranscriptModel(
+      { machine: 'm1', session: 'conv-unknown-scene', id: 'conv-unknown-scene', kind: 'conversation' },
+      {
+        transport: { send() {} },
+        async call(reqPath) {
+          requests.push(reqPath);
+          return { items: [], history: 'h1', to_seq: 0, has_more: false };
+        },
+      },
+      { async get() { return ''; }, async put() {}, async remove() {} },
+      'unknown-scene:' + tc.name,
+      () => {},
+      () => {},
+      () => {},
+      () => {},
+      false,
+      {
+        autoRetry: false,
+        backgroundFold: true,
+        timeline: { foldClasses: policy.foldClasses, timelineMeta: true, policyKey: policy.key },
+      },
+    );
+    await model.latest();
+    assert.equal(requests.length, 1);
+    assert.match(requests[0], /timeline_meta=1/);
+    assert.equal(requests[0].includes('fold_background'), false, `${tc.name} must never revert to fold_background=1`);
+    assert.equal(requests[0].includes('fold_classes'), false, `${tc.name} must not send non-empty fold_classes`);
+    await model.close();
+  }
+});
+
+test('fold-mode switch cancels deferred persist timers and blocks flush/close from writing stale rows under the new foldMode', async () => {
+  const store = new Map();
+  const puts = [];
+  const local = {
+    async get(k) { return store.get(k) || ''; },
+    async put(k, v) { puts.push({ key: k, payload: JSON.parse(v) }); store.set(k, v); },
+    async remove(k) { store.delete(k); },
+  };
+  const row = { machine: 'm1', session: 'conv-persist-race', id: 'conv-persist-race', kind: 'conversation' };
+
+  // Use a short throttle window to exercise the deferred persist timer deterministically.
+  const origThrottle = TranscriptModel.PERSIST_THROTTLE_MS;
+  TranscriptModel.PERSIST_THROTTLE_MS = 120;
+  try {
+    let phase = 1;
+    const model = new TranscriptModel(
+      row,
+      {
+        transport: { send() {} },
+        async call(reqPath) {
+          if (reqPath.includes('limit=80')) {
+            if (phase === 1) {
+              return {
+                items: [
+                  {
+                    id: 'fold:old#0', seq: 10, role: 'assistant', kind: 'fold',
+                    fold: { through_seq: 12, through_id: '12#0', scope: 'background', rounds: 1, categories: [{ kind: 'patrol', count: 1 }] },
+                  },
+                  { id: '20#0', seq: 20, role: 'assistant', kind: 'text', text: 'answer-1' },
+                ],
+                history: 'h1',
+                to_seq: 20,
+                has_more: false,
+              };
+            }
+            return {
+              items: [
+                { id: '11#0', seq: 11, role: 'assistant', kind: 'text', text: 'fresh-unfolded' },
+                { id: '20#0', seq: 20, role: 'assistant', kind: 'text', text: 'answer-1' },
+              ],
+              history: 'h1',
+              to_seq: 20,
+              has_more: false,
+            };
+          }
+          return { items: [], history: 'h1' };
+        },
+      },
+      local,
+      'persist-race-key',
+      () => {},
+      () => {},
+      () => {},
+      () => {},
+      true,
+      {
+        autoRetry: false,
+        backgroundFold: true,
+        timeline: { foldClasses: 'patrol_followup', timelineMeta: true, policyKey: 'k1' },
+      },
+    );
+
+    // 1. Initial load anchors and persists under k1 immediately.
+    await model.open();
+    assert.equal(puts.length, 1);
+    assert.equal(puts[0].payload.foldMode, 'timeline:k1:1');
+
+    // 2. Push an incremental WS item while within throttle window -> schedules deferred persistTimer (non-immediate emit).
+    model.receive({
+      type: 'items',
+      machine_id: 'm1',
+      session_id: 'conv-persist-race',
+      history: 'h1',
+      from_seq: 21,
+      to_seq: 21,
+      items: [{ id: '21#0', seq: 21, role: 'assistant', kind: 'text', text: 'live-under-k1' }],
+    });
+    assert.equal(puts.length, 1, 'deferred persist timer should not have fired yet');
+
+    // 3. Switch fold mode to k2 BEFORE the deferred timer fires.
+    model.setBackgroundFoldMode(true, { foldClasses: '', timelineMeta: true, policyKey: 'k2' });
+
+    // Wait past the old timer window AND call flush(): neither may write old k1 rows tagged as k2.
+    await new Promise(resolve => setTimeout(resolve, 180));
+    await model.flush();
+    assert.equal(puts.length, 1, 'deferred timer and flush() must NOT persist stale k1 rows tagged as k2');
+    assert.equal(JSON.parse(store.get('transcript:persist-race-key')).foldMode, 'timeline:k1:1');
+
+    // 4. Closing before reload completes must ALSO not write stale rows tagged as k2.
+    const modelBeforeReload = new TranscriptModel(
+      row,
+      { transport: { send() {} }, async call() { throw new Error('offline'); } },
+      local,
+      'persist-race-key',
+      () => {},
+      () => {},
+      () => {},
+      () => {},
+      true,
+      {
+        autoRetry: false,
+        backgroundFold: true,
+        timeline: { foldClasses: '', timelineMeta: true, policyKey: 'k2' },
+      },
+    );
+    await modelBeforeReload.open();
+    await modelBeforeReload.close();
+    assert.equal(puts.length, 1, 'close() during pendingAuthoritativeReplace must not tag stale cache with k2');
+
+    // 5. Once authoritative reload under k2 completes, new rows persist cleanly with k2.
+    phase = 2;
+    await model.latest();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(puts.length, 2, 'authoritative reload under k2 resumes persistence');
+    assert.equal(puts[1].payload.foldMode, 'timeline:k2:1');
+    assert.deepEqual(puts[1].payload.items.map(i => i.id), ['11#0', '20#0']);
+    await model.close();
+  } finally {
+    TranscriptModel.PERSIST_THROTTLE_MS = origThrottle;
+  }
+});

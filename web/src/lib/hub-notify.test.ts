@@ -12,7 +12,7 @@ describe("hubNotice", () => {
   it("a card of a conversation the page does not follow: Needs you, hushed in quiet hours, about the card", () => {
     expect(hubNotice(ask, nobody, [])).toEqual({
       title: "Persona is asking you", body: "Persona · hub\nMove the meeting?", tag: "server/main#needs", key: "server/main", card: "ask1",
-      path: "/s/server/main", needs: true, hush: true, manager: undefined,
+      path: "/s/server/main?view=chat", needs: true, hush: true, manager: undefined,
     });
   });
 
@@ -53,6 +53,7 @@ describe("hubNotice", () => {
     const n = hubNotice(told, nobody, [])!;
     expect(n).toMatchObject({ title: "Persona", body: "The report is ready", key: "server/main", path: "/s/server/main", needs: false, hush: false });
     expect(n.tag).toMatch(/^assistant:/);
+    expect(hubNotice({ ...told, quiet: true }, nobody, [])!.hush).toBe(true); // one that goes in a card's place, in quiet hours
     expect(hubNotice({ ...told }, nobody, [])!.tag).toBe(n.tag);
     expect(hubNotice({ ...told, body: "Another thing" }, nobody, [])!.tag).not.toBe(n.tag);
   });

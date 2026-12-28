@@ -1,7 +1,9 @@
 import { AGENT_SESSION, MACHINE, MAIN_SESSION, expect, test, type OpenAppFn } from "./fixtures/mock-hub";
+import { turnWheel } from "./helpers/wheel";
 
 // #23169: a trackpad pinch (ctrl + wheel in Chromium) on an image in the file workbench zooms the picture, not the page;
-// a plain wheel still scrolls, a drag moves the zoomed picture and a double click goes back to fit.
+// a plain wheel at fit still scrolls, a drag or a scroll moves the zoomed picture and a double click goes back to fit. The
+// full-screen viewer takes the same gestures (#42282).
 const folder = "/demo/designs";
 const file = "board.svg";
 const svg =
@@ -68,10 +70,39 @@ test("a pinch zooms the image in the file workbench, not the page", async ({ ope
   await expect.poll(async () => Math.round((await img.boundingBox())!.x)).not.toBe(Math.round(before.x));
   await expect(page.getByRole("dialog")).toHaveCount(0);
 
+  // so does a scroll, at the same size
+  let dragged = before;
+  await expect.poll(async () => {
+    const last = dragged.x;
+    dragged = (await img.boundingBox())!;
+    return dragged.x - last;
+  }, "the drag has ended").toBe(0);
+  await page.mouse.move(centre.x, centre.y);
+  const turned = await turnWheel(page, 20, 0);
+  await expect.poll(async () => (await img.boundingBox())!.x).toBeCloseTo(dragged.x - turned.x, 0);
+  expect((await img.boundingBox())!.width).toBeCloseTo(dragged.width);
+
   // a double click goes back to fit; a click then opens the viewer as before
   await page.mouse.dblclick(centre.x, centre.y);
   await expect(canvas).toHaveCount(0);
   await expect.poll(async () => Math.round((await img.boundingBox())!.width)).toBe(Math.round(box.width));
   await img.click();
-  await expect(page.getByRole("dialog")).toBeVisible();
+  const viewer = page.getByRole("dialog");
+  await expect(viewer).toBeVisible();
+
+  // there a scroll at fit does nothing, a pinch zooms and a scroll then moves the picture
+  const big = viewer.locator("img");
+  await expect.poll(async () => (await big.boundingBox())!.width).toBeGreaterThan(600);
+  await big.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+  const fit = (await big.boundingBox())!;
+  await page.mouse.move(fit.x + fit.width / 2, fit.y + fit.height / 2);
+  await turnWheel(page, 20, 60);
+  const pinched = await turnWheel(page, 0, -160, { steps: 10, ctrl: true });
+  await expect.poll(async () => (await big.boundingBox())!.width / fit.width).toBeCloseTo(Math.exp(-pinched.y / 100), 2);
+  const zoomed = (await big.boundingBox())!;
+  expect(zoomed.x + zoomed.width / 2, "zoomed where the pointer is, still centred").toBeCloseTo(fit.x + fit.width / 2, 0);
+  const moved = await turnWheel(page, 30, 40);
+  await expect.poll(async () => (await big.boundingBox())!.x).toBeCloseTo(zoomed.x - moved.x, 0);
+  expect((await big.boundingBox())!.y).toBeCloseTo(zoomed.y - moved.y, 0);
+  expect(await page.evaluate(() => visualViewport?.scale ?? 1)).toBe(1);
 });

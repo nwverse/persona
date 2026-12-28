@@ -16,34 +16,46 @@ export function stateHome(env) {
 // a send that carries no mode keeps the session on it. Kept for every session, started here or discovered.
 export function modeStore(home, log) {
   const file = join(home, 'modes.json')
-  let modes = {}
+  const modes = new Map()
   let writing = Promise.resolve()
+  const write = () => {
+    const text = JSON.stringify(Object.fromEntries(modes))
+    writing = writing.then(async () => {
+      await mkdir(home, { recursive: true, mode: 0o700 })
+      const temporary = file + '.' + randomUUID() + '.tmp'
+      try {
+        await writeFile(temporary, text, { mode: 0o600 })
+        await rename(temporary, file)
+      } finally {
+        await rm(temporary, { force: true })
+      }
+    }).catch(() => log('Could not save a Kiro session permission mode'))
+    return writing
+  }
   return {
-    get: (raw) => modes[raw],
+    get: (raw) => modes.get(raw),
     saved: () => writing,
     async load() {
       try {
         const value = JSON.parse(await readFile(file, 'utf8'))
-        if (value && typeof value === 'object' && !Array.isArray(value)) modes = value
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          modes.clear()
+          for (const [key, mode] of Object.entries(value)) {
+            if (typeof mode === 'string') modes.set(key, mode)
+          }
+        }
       } catch (error) {
         if (error.code !== 'ENOENT') log('Could not read the Kiro session permission modes')
       }
     },
     set(raw, mode) {
-      if (!raw || modes[raw] === mode) return writing
-      modes = { ...modes, [raw]: mode }
-      const text = JSON.stringify(modes)
-      writing = writing.then(async () => {
-        await mkdir(home, { recursive: true, mode: 0o700 })
-        const temporary = file + '.' + randomUUID() + '.tmp'
-        try {
-          await writeFile(temporary, text, { mode: 0o600 })
-          await rename(temporary, file)
-        } finally {
-          await rm(temporary, { force: true })
-        }
-      }).catch(() => log('Could not save a Kiro session permission mode'))
-      return writing
+      if (!raw || typeof mode !== 'string' || modes.get(raw) === mode) return writing
+      modes.set(raw, mode)
+      return write()
+    },
+    remove(raw) {
+      if (!raw || !modes.delete(raw)) return writing
+      return write()
     },
   }
 }
@@ -93,6 +105,11 @@ export function identities(home, log) {
         await rm(temporary, { force: true })
       }
       records.set(raw, { id, assistant: assistant === true, readonly: readonly === true })
+    },
+    async remove(raw) {
+      if (typeof raw !== 'string' || !nativeID.test(raw)) return
+      records.delete(raw)
+      await rm(join(dir, raw + '.json'), { force: true })
     },
   }
 }

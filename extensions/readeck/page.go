@@ -30,9 +30,13 @@ type pageState struct {
 	Marked   bool   `json:"f,omitempty"`
 }
 
+// maxDraftIDBytes keeps "ui-update:" + DraftID within maxRequestIDBytes, since
+// the page actions bypass the connector's request_id validation.
+const maxDraftIDBytes = maxRequestIDBytes - len("ui-update:")
+
 func readState(r *ext.UIRequest) (pageState, error) {
 	var st pageState
-	if err := r.DecodeState(&st); err != nil || st.Offset < 0 || st.Offset > 1000000 || len(st.ID) > 128 || len(st.DraftID) > 128 || len([]rune(st.Query)) > maxQueryChars || len([]rune(st.Title)) > maxTitleChars || len(st.URL) > 1100 || len([]rune(st.Labels)) > maxLabelsStateChars || st.Progress < 0 || st.Progress > 100 {
+	if err := r.DecodeState(&st); err != nil || st.Offset < 0 || st.Offset > 1000000 || len(st.ID) > 128 || len(st.DraftID) > maxDraftIDBytes || len([]rune(st.Query)) > maxQueryChars || len([]rune(st.Title)) > maxTitleChars || len(st.URL) > 1100 || len([]rune(st.Labels)) > maxLabelsStateChars || st.Progress < 0 || st.Progress > 100 {
 		return pageState{}, errors.New("invalid page state")
 	}
 	if st.View != "" && st.View != "unread" && st.View != "favorites" && st.View != "search" {
@@ -185,6 +189,11 @@ func clipLabelsField(raw string, limit int) string {
 // Load more answers the whole list, longer. It stops at maxViewRecords to keep the view within the SDK's component
 // limit, and HasMore (with NextPage) reports whether another batch can be loaded.
 func (a *app) collectBookmarks(ctx context.Context, view, query string, offset int) (bookmarkPage, error) {
+	c, _, _, _ := a.snapshot()
+	return collectBookmarksWithClient(ctx, c, view, query, offset)
+}
+
+func collectBookmarksWithClient(ctx context.Context, c *client, view, query string, offset int) (bookmarkPage, error) {
 	var out bookmarkPage
 	seenIDs := map[string]bool{}
 	seenOffsets := map[int]bool{}
@@ -196,7 +205,7 @@ func (a *app) collectBookmarks(ctx context.Context, view, query string, offset i
 		}
 		seenOffsets[pos] = true
 		pages++
-		batch, err := a.client.bookmarks(ctx, view, query, pos)
+		batch, err := c.bookmarks(ctx, view, query, pos)
 		if err != nil {
 			return bookmarkPage{}, err
 		}
@@ -204,19 +213,29 @@ func (a *app) collectBookmarks(ctx context.Context, view, query string, offset i
 			if !validBookmarkID(item.ID) || item.Title == "" || item.IsDeleted || seenIDs[item.ID] {
 				continue
 			}
+			if len(out.Items) >= maxViewRecords {
+				// A further renderable record exists past the component cap. Set
+				// the flag even when this is the server's last page so the view
+				// discloses the cut instead of silently dropping the remainder.
+				out.Truncated = true
+				continue
+			}
 			seenIDs[item.ID] = true
 			out.Items = append(out.Items, item)
-			if len(out.Items) >= maxViewRecords {
-				break
-			}
 		}
 		out.Total, out.HasMore, out.NextPage = batch.Total, batch.HasMore, batch.NextPage
+		if len(out.Items) >= maxViewRecords && batch.HasMore {
+			out.Truncated = true
+		}
 		if !batch.HasMore || pos >= offset {
 			break
 		}
 		pos = batch.NextPage
 	}
 	if len(out.Items) >= maxViewRecords || pages >= maxViewPages || seenOffsets[out.NextPage] {
+		if pages >= maxViewPages && out.HasMore {
+			out.Truncated = true
+		}
 		out.HasMore = false
 	}
 	return out, nil
@@ -224,7 +243,8 @@ func (a *app) collectBookmarks(ctx context.Context, view, query string, offset i
 
 func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.View, error) {
 	t := textsFor(r.Locale)
-	if a.client.base == "" || a.client.token == "" {
+	c, _, _, gen := a.snapshot()
+	if c == nil || c.base == "" || c.token == "" {
 		return &wire.View{Sections: []wire.Section{{Items: []wire.Component{{Type: wire.ComponentEmpty, Title: t.missingConfig}}}}}, nil
 	}
 	if st.Mode == "save" || st.Mode == "review-save" {
@@ -234,19 +254,19 @@ func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.V
 		return updateReviewView(r, st), nil
 	}
 	if st.Mode == "detail" {
-		item, err := a.client.bookmark(ctx, st.ID)
-		a.record(err)
+		item, err := c.bookmark(ctx, st.ID)
+		a.record(ctx, gen, err)
 		if err != nil {
 			return nil, err
 		}
 		var article string
 		if item.HasArticle {
-			article, err = a.client.article(ctx, item.ID)
+			article, err = c.article(ctx, item.ID)
 			if err != nil && !errors.Is(err, errNotFound) {
 				return nil, err
 			}
 		}
-		highlights, err := a.client.highlights(ctx, item.ID)
+		highlights, err := c.highlights(ctx, item.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -265,8 +285,8 @@ func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.V
 	var page bookmarkPage
 	if st.View != "search" || strings.TrimSpace(st.Query) != "" {
 		var err error
-		page, err = a.collectBookmarks(ctx, st.View, st.Query, st.Offset)
-		a.record(err)
+		page, err = collectBookmarksWithClient(ctx, c, st.View, st.Query, st.Offset)
+		a.record(ctx, gen, err)
 		if err != nil {
 			return nil, err
 		}
@@ -286,8 +306,18 @@ func (a *app) page(ctx context.Context, r *ext.UIRequest, st pageState) (*wire.V
 		}
 		section.Items = append(section.Items, wire.Component{Type: wire.ComponentRow, Key: bookmarkKey(item.ID), Title: clipText(item.Title, 1800), Subtitle: clipText(fmt.Sprintf("%s · %d%% · %s", item.SiteName, item.ReadProgress, strings.Join(item.Labels, ", ")), 1800), Action: &wire.Action{ID: "detail", Values: map[string]string{"id": item.ID}}})
 	}
-	if len(section.Items) == 0 {
+	shown := len(section.Items)
+	if shown == 0 {
 		section.Items = append(section.Items, wire.Component{Type: wire.ComponentEmpty, Title: t.noBookmarks})
+	}
+	if page.Truncated {
+		// Use the real row count captured before the empty placeholder is
+		// appended, so the notice never counts the placeholder as a bookmark.
+		if shown > 0 {
+			section.Footer = clipText(fmt.Sprintf(t.listTruncated, shown), 1800)
+		} else {
+			section.Footer = clipText(t.listTruncatedEmpty, 1800)
+		}
 	}
 	if page.HasMore {
 		section.More = &wire.More{Title: t.more, Action: wire.Action{ID: "more", Values: map[string]string{"offset": fmt.Sprint(page.NextPage)}}}

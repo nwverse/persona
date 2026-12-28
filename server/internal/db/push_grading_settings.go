@@ -23,11 +23,10 @@ func (d *DB) pushGradingWrite(ctx context.Context, write func(pgx.Tx) error) err
 	})
 }
 
-// PutPushGradingBase stores the owner's complete base configuration. Only an
-// explicit true or false enabled value updates the legacy switch, in the same
-// transaction. Omitted or null enabled preserves the existing switch, and layer
-// presence never contributes to this owner-controlled mirror.
+// PutPushGradingBase replaces the owner's rules. An omitted or null enabled
+// keeps the saved choice. Only a new boolean needs a rollback mirror write.
 func (d *DB) PutPushGradingBase(ctx context.Context, baseKey, _, mirrorKey string, value any) error {
+	defer d.hubSettings.invalidate(baseKey, mirrorKey)
 	raw, err := marshalSettingJSONB(baseKey, value)
 	if err != nil {
 		return err
@@ -39,45 +38,39 @@ func (d *DB) PutPushGradingBase(ctx context.Context, baseKey, _, mirrorKey strin
 		return err
 	}
 	return d.pushGradingWrite(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO `+d.settingsTable()+` (key, value, updated_at) VALUES ($1, $2::jsonb, now())
-			ON CONFLICT (key) DO UPDATE SET value = $2::jsonb, updated_at = now()`, baseKey, raw); err != nil {
+		_, err := tx.Exec(ctx, `INSERT INTO `+d.settingsTable()+` AS base (key, value) VALUES ($1, $2::jsonb)
+			ON CONFLICT (key) DO UPDATE SET updated_at = now(), value = CASE
+				WHEN EXCLUDED.value->>'enabled' IS NULL AND jsonb_typeof(base.value->'enabled') = 'boolean'
+				THEN jsonb_set(EXCLUDED.value, '{enabled}', base.value->'enabled')
+				ELSE EXCLUDED.value END`, baseKey, raw)
+		if err != nil || base.Enabled == nil {
 			return err
 		}
-		if base.Enabled == nil {
-			return nil
-		}
-		_, err = tx.Exec(ctx, `INSERT INTO `+d.settingsTable()+` (key, value, updated_at) VALUES ($1, $2::jsonb, now())
-			ON CONFLICT (key) DO UPDATE SET value = $2::jsonb, updated_at = now()`, mirrorKey, *base.Enabled)
-		return err
+		return d.PutSettingsTx(ctx, tx, map[string]any{mirrorKey: *base.Enabled})
 	})
 }
 
-// SetPushGradingSwitch atomically updates the owner's legacy switch and, when a
-// versioned base configuration row already exists, updates its enabled field in
-// the same advisory-locked transaction so both settings never diverge.
+// SetPushGradingSwitch creates a minimal base on first use and otherwise
+// changes just enabled. Keep the mirror in this transaction until every
+// supported rollback target reads the switch from the base.
 func (d *DB) SetPushGradingSwitch(ctx context.Context, baseKey, mirrorKey string, enabled bool) error {
+	defer d.hubSettings.invalidate(baseKey, mirrorKey)
 	return d.pushGradingWrite(ctx, func(tx pgx.Tx) error {
-		var existing []byte
-		err := tx.QueryRow(ctx, `SELECT value FROM `+d.settingsTable()+` WHERE key = $1`, baseKey).Scan(&existing)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		_, err := tx.Exec(ctx, `INSERT INTO `+d.settingsTable()+` AS base (key, value)
+			VALUES ($1, jsonb_build_object('version', 1, 'enabled', $2::boolean))
+			ON CONFLICT (key) DO UPDATE SET updated_at = now(),
+				value = jsonb_set(base.value, '{enabled}', EXCLUDED.value->'enabled')`, baseKey, enabled)
+		if err != nil {
 			return err
 		}
-		if err == nil {
-			if _, err := tx.Exec(ctx, `UPDATE `+d.settingsTable()+`
-				SET value = jsonb_set(value, '{enabled}', to_jsonb($2::boolean), true), updated_at = now()
-				WHERE key = $1`, baseKey, enabled); err != nil {
-				return err
-			}
-		}
-		_, err = tx.Exec(ctx, `INSERT INTO `+d.settingsTable()+` (key, value, updated_at) VALUES ($1, $2::jsonb, now())
-			ON CONFLICT (key) DO UPDATE SET value = $2::jsonb, updated_at = now()`, mirrorKey, enabled)
-		return err
+		return d.PutSettingsTx(ctx, tx, map[string]any{mirrorKey: enabled})
 	})
 }
 
 // PutPushGradingLayer claims or renews only the extension layer. A different
 // owner changes no row. Neither success nor conflict touches the legacy switch.
 func (d *DB) PutPushGradingLayer(ctx context.Context, _, layerKey, _, manager, source string, value any, out any) (bool, error) {
+	defer d.hubSettings.invalidate(layerKey)
 	raw, err := marshalSettingJSONB(layerKey, value)
 	if err != nil {
 		return false, err
@@ -111,6 +104,7 @@ func (d *DB) PutPushGradingLayer(ctx context.Context, _, layerKey, _, manager, s
 // DeletePushGradingLayer deletes only the still-matching owner/revision. It
 // never changes the legacy switch, including when no base row exists.
 func (d *DB) DeletePushGradingLayer(ctx context.Context, _, layerKey, _, manager, source string, revision int64) (bool, error) {
+	defer d.hubSettings.invalidate(layerKey)
 	deleted := false
 	err := d.pushGradingWrite(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `DELETE FROM `+d.settingsTable()+`
@@ -132,6 +126,7 @@ func (d *DB) DeletePushGradingLayer(ctx context.Context, _, layerKey, _, manager
 // the optional manager and source filters. It runs under the serialized push
 // grading write lock and never touches the owner-controlled legacy switch.
 func (d *DB) ClearPushGradingLayer(ctx context.Context, layerKey, manager, source string) (bool, error) {
+	defer d.hubSettings.invalidate(layerKey)
 	deleted := false
 	err := d.pushGradingWrite(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `DELETE FROM `+d.settingsTable()+`
@@ -155,6 +150,7 @@ func (d *DB) ClearPushGradingLayer(ctx context.Context, layerKey, manager, sourc
 // disable, uninstall, or push.grading scope removal). It never touches another
 // manager's layer or the owner-controlled legacy switch.
 func (d *DB) PrunePushGradingLayer(ctx context.Context, layerKey, manager string, keepSources []string) (bool, error) {
+	defer d.hubSettings.invalidate(layerKey)
 	if strings.TrimSpace(manager) == "" {
 		return false, errors.New("push grading layer prune requires a manager")
 	}

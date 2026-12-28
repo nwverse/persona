@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { api, enc, errorText, isAbort } from "../../lib/api";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { api, ApiError, credentialOwner, enc, errorText, isAbort, subscribeCredentialOwner } from "../../lib/api";
 import { fileOpenRoutePath, onDownloadLinkClick } from "../../lib/url-sign";
-import { bytes, clock, safeWebURL, tightCJK } from "../../lib/format";
+import { bytes, clock, safeWebURL } from "../../lib/format";
+import { tightCJK } from "../../lib/format-duration";
 import { itemKey, withToken, type InboxItem } from "../../lib/inbox";
 import { defaultManager, itemHeaders, useItemManager, withManager } from "../../lib/manager-choice";
 import { openLink } from "../../lib/links";
@@ -9,6 +10,7 @@ import { useMailAccounts } from "../../lib/mail";
 import { addressText } from "../../lib/mail-stored";
 import { isExactMailDeepLink, mailOpenURL, mailProviderName, replyAllDraft, replyDraft, setMailSeen, type ComposeDraft, type MailMessage } from "./mail";
 import { hubTranslation, isForeignCached, languageName, strippedHTML, translateMail, translatesMail, useTranslatePrefs, type MailTranslation } from "../../lib/translate";
+import { TRANSLATION_OFF } from "../../lib/translation-switch";
 import { t } from "../../i18n";
 import { Button, copyText, cx, Loading, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -31,15 +33,19 @@ export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: (
   const uidIndex = uid !== undefined ? uids.indexOf(uid) : -1;
   const mailbox = m.mailbox || "INBOX";
   const manager = useItemManager();
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const msgKey = uid !== undefined ? `${m.account_id}\u0000${mailbox}\u0000${uid}\u0000${manager ?? ""}` : "";
   const [loaded, setLoaded] = useState<{ key: string; msg: MailMessage } | null>(null);
   const [fetchError, setFetchError] = useState<{ key: string; text: string } | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
-  const [markingSeenKey, setMarkingSeenKey] = useState<string | null>(null);
+  const [markingSeenKeys, setMarkingSeenKeys] = useState<Record<string, boolean>>({});
   const [markedSeenKeys, setMarkedSeenKeys] = useState<Record<string, boolean>>({});
+  const mountedRef = useRef(true);
+  const markingSeenRef = useRef(new Set<string>());
+  const markedSeenRef = useRef(new Set<string>());
   const [preferPlainByKey, setPreferPlainByKey] = useState<Record<string, boolean>>({});
   // "Reply" open: its template & draft key captured on open so incoming thread updates never discard or reassign it (#4563).
-  const [replying, setReplying] = useState<{ item: string; draftKey: string; initial: ComposeDraft } | null>(null);
+  const [replying, setReplying] = useState<{ owner: string; item: string; draftKey: string; initial: ComposeDraft } | null>(null);
   const accounts = useMailAccounts();
   const prefs = useTranslatePrefs();
   const [translation, setTranslation] = useState<{ key: string; value: MailTranslation } | null>(null);
@@ -49,6 +55,13 @@ export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: (
   const path = uid !== undefined ? `/mail/messages/${enc(m.account_id)}/${uid}` : "";
   const msg = loaded?.key === msgKey ? loaded.msg : null;
   const error = fetchError?.key === msgKey ? fetchError.text : "";
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (uid === undefined || !path) return;
@@ -63,6 +76,8 @@ export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: (
         if (!live) return;
         setLoaded({ key: requestKey, msg: r.message });
         if (typeof r.message?.seen === "boolean") {
+          if (r.message.seen) markedSeenRef.current.add(requestKey);
+          else markedSeenRef.current.delete(requestKey);
           setMarkedSeenKeys((prev) => ({ ...prev, [requestKey]: r.message.seen === true }));
         }
         // Only register the newest thread UID for AI handoff (handoff-content indexes by item.mail.uids.at(-1)).
@@ -90,7 +105,8 @@ export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: (
     setTranslateError((prev) => (prev?.key === requestKey ? null : prev));
     translateMail(m.account_id, uid, mailbox, prefs.target, manager)
       .then((tr) => { if (live) setTranslation({ key: requestKey, value: tr }); })
-      .catch((e) => { if (live) setTranslateError({ key: requestKey, text: errorText(e) }); })
+      // Translation switched off for this assistant: the original, as with Auto-translate off here.
+      .catch((e) => { if (live && !(e instanceof ApiError && e.code === TRANSLATION_OFF)) setTranslateError({ key: requestKey, text: errorText(e) }); })
       .finally(() => { if (live) setTranslatingKey((cur) => (cur === requestKey ? null : cur)); });
     return () => {
       live = false;
@@ -98,10 +114,14 @@ export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: (
     };
   }, [msg, wants, prefs.target, m.account_id, uid, mailbox, manager, translationKey]);
 
+  useEffect(() => {
+    setReplying((current) => (current?.owner === owner ? current : null));
+  }, [owner]);
+
   const replyItem = itemKey({ id: item.id, manager: item.manager || defaultManager() });
-  const dialog = replying?.item === replyItem && (
+  const dialog = replying?.owner === owner && replying.item === replyItem && (
     <ComposeDialog
-      key={replying.draftKey}
+      key={`${owner}:${replying.draftKey}`}
       draftKey={replying.draftKey}
       initial={replying.initial}
       accounts={accounts}
@@ -185,29 +205,43 @@ export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: (
   const canToggleFormat = !shown && hasHTML && hasText;
   const markedSeen = msg.seen === true || Boolean(markedSeenKeys[msgKey]);
   const showMarkRead = msg.seen === false && !markedSeen;
-  const markingSeen = markingSeenKey === msgKey;
+  const markingSeen = Boolean(markingSeenKeys[msgKey]);
 
   const markRead = async () => {
     const targetKey = msgKey;
     const targetUid = uid;
-    if (markingSeenKey === targetKey) return;
-    setMarkingSeenKey(targetKey);
+    if (!targetKey || targetUid === undefined || markingSeenRef.current.has(targetKey) || markedSeenRef.current.has(targetKey)) return;
+    markingSeenRef.current.add(targetKey);
+    setMarkingSeenKeys((prev) => (prev[targetKey] ? prev : { ...prev, [targetKey]: true }));
     try {
       await setMailSeen(m.account_id, targetUid, mailbox, true, manager);
+      markedSeenRef.current.add(targetKey);
+      if (!mountedRef.current) return;
       setMarkedSeenKeys((prev) => ({ ...prev, [targetKey]: true }));
       toast(t("inbox-inboxbodies.marked_read"), "ok");
     } catch (e) {
+      if (!mountedRef.current) return;
       toast(t("inbox-inboxbodies.mark_read_failed", { error: errorText(e) }), "error");
     } finally {
-      setMarkingSeenKey((cur) => (cur === targetKey ? null : cur));
+      markingSeenRef.current.delete(targetKey);
+      if (mountedRef.current) {
+        setMarkingSeenKeys((prev) => {
+          if (!prev[targetKey]) return prev;
+          const next = { ...prev };
+          delete next[targetKey];
+          return next;
+        });
+      }
     }
   };
 
   const openReply = (mode: "reply" | "reply-all", initial: ComposeDraft) => {
+    const activeOwner = credentialOwner();
+    if (activeOwner !== owner) return;
     const draftKey = selectedUid !== null
       ? `${mode}:${replyItem}:${m.account_id}:${mailbox}:${uid}`
       : `${mode}:${replyItem}`;
-    setReplying({ item: replyItem, draftKey, initial });
+    setReplying({ owner: activeOwner, item: replyItem, draftKey, initial });
   };
 
   const copySubject = async () => {

@@ -28,8 +28,15 @@ type hubNotifier interface{ Invalidate(string) error }
 
 func newApp() *app { return &app{client: newClient("", ""), receipts: newWriteStore("")} }
 
+func (a *app) snapshot() (*client, hubNotifier, *writeStore) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.client, a.hub, a.receipts
+}
+
 func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
 	if strings.TrimSpace(in.Secrets["api_token"]) == "" {
+		a.clearCredential()
 		return nil, nil
 	}
 	store, err := openWriteStore(in.Info().DataDir)
@@ -37,14 +44,45 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 		return nil, err
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.client, a.hub, a.receipts = newClient("https://api.monday.com/v2", in.Secrets["api_token"]), hub, store
+	oldClient := a.client
+	a.client = newClient("https://api.monday.com/v2", in.Secrets["api_token"])
+	var notifier hubNotifier
+	if hub != nil {
+		notifier = hub
+	}
+	a.hub = notifier
+	a.receipts = store
+	a.lastOK = time.Time{}
+	a.lastErr = nil
+	a.mu.Unlock()
+	if oldClient != nil {
+		oldClient.http.CloseIdleConnections()
+	}
 	return nil, nil
 }
 
-func (a *app) record(err error) {
+func (a *app) clearCredential() {
+	a.mu.Lock()
+	oldClient := a.client
+	a.client = newClient("", "")
+	a.hub = nil
+	a.lastOK = time.Time{}
+	a.lastErr = nil
+	a.mu.Unlock()
+	if oldClient != nil {
+		oldClient.http.CloseIdleConnections()
+	}
+}
+
+func (a *app) record(c *client, err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if c != nil && a.client != c {
+		return
+	}
 	if err == nil {
 		a.lastOK, a.lastErr = time.Now(), nil
 	} else {
@@ -56,7 +94,7 @@ func (a *app) status() map[string]any {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	state := "ok"
-	if a.client.token == "" {
+	if a.client == nil || a.client.token == "" {
 		state = "not_configured"
 	}
 	out := map[string]any{"state": state, "account": "monday 个人工作项"}
@@ -85,7 +123,7 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 		RequestID    string          `json:"request_id"`
 	}
 	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &in); err != nil {
+		if err := decodeEnvelopeObject(raw, maxConnectorBytes, &in); err != nil {
 			return nil, &ext.Error{Code: "invalid", Message: "invalid connector parameters"}
 		}
 	}

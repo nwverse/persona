@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // Streaming PCM client, resampler, and 20 ms framer for the OpenAI-compatible TTS contract
@@ -105,6 +107,26 @@ type ttsClient struct {
 	languageRefused  atomic.Bool // the endpoint refused "language"; later pieces go without it
 }
 
+// newTTSHTTPClient builds the dedicated streaming pool for TTS. No whole-stream
+// Client.Timeout is set: long sentences keep streaming as long as bytes arrive
+// within idleTimeout. Only the TLS handshake is bounded; redirects are refused so
+// the Bearer API key and request body are never forwarded across hosts.
+func newTTSHTTPClient() *http.Client {
+	return &http.Client{
+		CheckRedirect: ext.NoRedirectCheck,
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			DialTLSContext:        dialTLS,
+			MaxIdleConns:          100,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: time.Second,
+		},
+	}
+}
+
 func newTTSClient(cfg ttsClientConfig) *ttsClient {
 	rate := cfg.defaultRate
 	if !validTTSRate(rate) {
@@ -128,19 +150,13 @@ func newTTSClient(cfg ttsClientConfig) *ttsClient {
 		// Mirror dial.go's directClient conventions (ProxyFromEnvironment, 30 s dial/keepalive,
 		// dialTLS, 90 s idle timeout) in a dedicated pool so ttsBridge.Close can close idle
 		// connections without affecting shared realtime sockets. No whole-stream Client.Timeout:
-		// long sentences keep streaming as long as bytes arrive within idleTimeout.
-		hc = &http.Client{
-			Transport: &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
-				DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-				DialTLSContext:        dialTLS,
-				MaxIdleConns:          100,
-				MaxIdleConnsPerHost:   16,
-				IdleConnTimeout:       90 * time.Second,
-				ExpectContinueTimeout: time.Second,
-			},
-		}
+		// long sentences keep streaming as long as bytes arrive within idleTimeout. Refuses
+		// redirects so the Bearer API key and request body are never forwarded across hosts.
+		hc = newTTSHTTPClient()
 		owned = true
+	} else {
+		// Shallow-copy caller-supplied clients with redirect refusal without mutating the caller's instance.
+		hc = ext.CloneNoRedirectClient(hc)
 	}
 	format, _ := normalizeSpeechFormat(cfg.format)
 	// DeepSeek's TTS request has no stream or language field: never send either.

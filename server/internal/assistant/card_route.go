@@ -182,54 +182,49 @@ func (s *Service) cardDispatch(ctx context.Context, ix proto.Interaction) string
 	return dispatch
 }
 
-// dispatchForCard reports the recorded dispatch and whether the Node requires an owner answer.
+// dispatchForCard reports the recorded dispatch, also of an owner's card, and whether only the owner answers.
 func (s *Service) dispatchForCard(ctx context.Context, ix proto.Interaction) (dispatch string, ownerOnly bool) {
 	machine, session := s.canonical(ix.MachineID), ix.SessionID
 	if session == "" || s.supervisorConversation(ctx, session) {
 		return "", false
 	}
-	parent := s.nativeCodexParent(ctx, ix)
-	// Shared requests use codex- IDs, while confirmPlan uses a stable ix_ ID.
-	unverifiedObserver := parent == "" && ix.Agent == "codex" && (strings.HasPrefix(ix.ID, "codex-") ||
-		ix.Kind == proto.IxPlan && ix.ToolName == "ExitPlanMode" && strings.HasPrefix(ix.ID, "ix_"))
-	if unverifiedObserver && ix.Kind == proto.IxPermission {
-		return "", true // Even a direct dispatch cannot deliver a supervisor decision without a native parent.
+	parent, answerable := s.nativeCodexRoute(ctx, ix)
+	// The node of a shared Codex takes a supervisor's decision for a permission that it verified or offered. Its questions and
+	// plans are the owner's: a supervisor's answer would look given here and never arrive (resolveAnswerAt refuses it).
+	ownerOnly = parent == "" && cardpolicy.CodexObserverCard(ix)
+	if ownerOnly && ix.Kind == proto.IxPermission && (!answerable || !s.dispatchedAgent(ctx, machine, session)) {
+		return "", true
 	}
+	ownerOnly = ownerOnly && (ix.Kind == proto.IxQuestion || ix.Kind == proto.IxPlan)
 	if s.dispatchedAgent(ctx, machine, session) {
-		return session, false
+		return session, ownerOnly
 	}
-	dispatch = cardpolicy.CodexDispatchAncestor(session, parent, custodyDepth, func(id string) (proto.Session, bool) {
+	return cardpolicy.CodexDispatchAncestor(session, parent, custodyDepth, func(id string) (proto.Session, bool) {
 		return s.nodeSession(machine, id)
 	}, func(id string) bool {
 		return s.ensureTodosLoaded(ctx) == nil && s.dispatchedAgent(ctx, machine, id)
-	})
-	if !unverifiedObserver || dispatch != "" {
-		return dispatch, unverifiedObserver
-	}
-	row, listed := s.nodeSession(machine, session)
-	return "", listed && row.Agent == "codex" && row.IsSubagent && !row.IsDeleted() && row.ParentMachineID() == "" &&
-		(row.SourceKind == "codex_app_server" || row.SourceKind == "codex_history")
+	}), ownerOnly
 }
 
 type nativeCodexCardKey struct{}
 
-// nativeCodexCard binds the parent and supervisor decision to one node request, outside the public Resolution.
+// nativeCodexCard binds route facts to one authenticated node request outside Resolution.
 type nativeCodexCard struct {
-	parent     string
-	supervised atomic.Bool
+	parent                  string
+	answerable, declineOkay bool
+	supervised              atomic.Bool
 }
 
-func (s *Service) nativeCodexParent(ctx context.Context, ix proto.Interaction) string {
+func (s *Service) nativeCodexRoute(ctx context.Context, ix proto.Interaction) (string, bool) {
 	if card, _ := ctx.Value(nativeCodexCardKey{}).(*nativeCodexCard); card != nil {
-		return card.parent
+		return card.parent, card.answerable
 	}
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
-	if p := s.fleet.interactions[ix.ID]; p != nil && p.nativeCodex != nil && p.ix.SessionID == ix.SessionID &&
-		p.ix.MachineID == ix.MachineID && p.ix.CreatedAt.Equal(ix.CreatedAt) {
-		return p.nativeCodex.parent
+	if p := s.fleet.interactions[ix.ID]; p != nil && p.nativeCodex != nil && p.ix.SessionID == ix.SessionID && p.ix.MachineID == ix.MachineID && p.ix.CreatedAt.Equal(ix.CreatedAt) {
+		return p.nativeCodex.parent, p.nativeCodex.answerable
 	}
-	return ""
+	return "", false
 }
 
 // routeCard announces a card after checking fixed routes and standing authorizations.

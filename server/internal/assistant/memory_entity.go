@@ -7,10 +7,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
-	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
-	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
+
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -23,7 +23,7 @@ import (
 // memoryMainEntityMax caps the non-sensitive local memory attached automatically to a main-chat turn when the
 // current user message mentions high-discriminability entities (projects, repos, people, machines, tools/services).
 const (
-	memoryMainEntityMax        = 1536
+	memoryMainEntityMax        = memoryapp.MainEntityMax
 	memoryMainKBStyleMaxCount  = 2
 	memoryMainKBStyleTimeLimit = 100 * time.Millisecond
 )
@@ -54,7 +54,7 @@ func (s *Service) standingTurnDedup(ctx context.Context, machine, session string
 	f := s.assembleForConversation(ctx, session, memoryapp.RoleStanding)
 	f.renderStanding = true
 	a := s.assembleExtension(ctx, f, b)
-	_, selected := memoryapp.Standing(a.Entries, f.MemoryLang, b.standingBudget(s.memoryExtensionStandingBytes(ctx)))
+	_, selected := memoryapp.StandingAll(a.Entries, f.MemoryLang)
 	for _, e := range selected {
 		d.Add(string(e.ID), normalizeMemoryLine(e.Text))
 	}
@@ -69,18 +69,18 @@ func (s *Service) memoryEntityNonMainOn(ctx context.Context) bool {
 }
 
 func (s *Service) entityMemorySection(ctx context.Context, machine, session, query string) string {
-	return s.entityMemorySectionWith(ctx, machine, session, query, nil)
+	return s.entityMemorySectionWith(ctx, machine, session, query, nil, s.canReadPersonalMemory(ctx, machine, session))
 }
 
-func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session, query string, dedup *memrecall.TurnDedup) string {
-	if strings.TrimSpace(query) == "" || !s.canReadPersonalMemory(ctx, machine, session) {
+func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session, query string, dedup *memrecall.TurnDedup, personal bool) string {
+	if !personal || memoryapp.TurnEntityQuery(query) == "" {
 		return ""
 	}
 	f := s.assembleForConversation(ctx, session, memoryapp.RoleRecall)
-	f.Scene = f.Scene.WithQuery(query)
+	f.Scene = f.Scene.WithQuery(memoryapp.TurnEntityQuery(query))
 	limit, legacyOpen := memoryMainEntityMax, f.Scene.InSpace() || memrecall.EntityRecallOpen(s.memoryEntityNonMainOn(ctx), s.isMain(ctx, session))
 	if f.Scene.InSpace() {
-		limit = 2560
+		limit = memoryapp.SpaceEntityMax
 	}
 	if !legacyOpen && !memrecall.MemoryRecallEnabled(os.Getenv) {
 		return ""
@@ -93,14 +93,7 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 	if !legacyOpen && len(recall.Lines()) == 0 {
 		return ""
 	}
-	var visible []memoryExtensionEntry
-	if legacyOpen && !recall.SuppressLegacy() {
-		if f.Scene.InSpace() {
-			b = s.sceneBatch(ctx, f.Scene, true, b)
-		}
-		visible = s.nonSensitiveExtensionEntries(ctx, session, b, f)
-	}
-	section, delivered := f.Scene.DynamicWithRecall(recall, visible, f.MemoryLang, limit, dedup, normalizeMemoryLine, func(e memoryExtensionEntry) string {
+	section, delivered := f.Scene.DynamicWithRecall(recall, nil, f.MemoryLang, limit, dedup, normalizeMemoryLine, func(e memoryExtensionEntry) string {
 		if !f.MemoryCheck {
 			return ""
 		}
@@ -109,7 +102,7 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 		if !legacyOpen {
 			return nil
 		}
-		return s.mainKBEntityStyleLines(ctx, machine, session, strings.ToLower(query), f.MemoryLang)
+		return s.mainKBEntityStyleLines(ctx, machine, session, strings.ToLower(memoryapp.TurnEntityQuery(query)), f.MemoryLang)
 	})
 	s.journalMemory(ctx, session, "", "entity", delivered)
 	return section
@@ -121,7 +114,7 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 	if s == nil || ctx.Err() != nil {
 		return nil
 	}
-	if s.meetingHooks().JustMeNow(machine, session) || s.sessionSpacePolicyBlocked(ctx, machine, session) || s.outwardReader(ctx, machine, session) {
+	if s.meetingHooks().JustMeNow(machine, session) || s.sessionSpacePolicyBlocked(ctx, machine, session) || s.outwardReader(memoryapp.WithTrustedStartContext(ctx), machine, session) {
 		return nil
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, memoryMainKBStyleTimeLimit)
@@ -136,92 +129,7 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 		// Authorization boundary: unknown visibility policy must fail closed.
 		return nil
 	}
-	visCfg := cfg.Visibility
-	deadline, hasDeadline := lookupCtx.Deadline()
-	if !hasDeadline {
-		deadline = time.Now().Add(memoryMainKBStyleTimeLimit)
-	}
-	peopleDeadline := deadline
-	if rem := time.Until(deadline); rem > 0 {
-		peopleDeadline = time.Now().Add(rem / 2)
-	}
-
-	var hits []memoryapp.StyleHit
-
-	for _, p := range e.Store.PeopleWithCommunicationStyle(peopleDeadline) {
-		if lookupCtx.Err() != nil || time.Now().After(peopleDeadline) {
-			break
-		}
-		if p == nil || p.Status == "ignored" || p.Status == "self" {
-			continue
-		}
-		hitLen, ok := memrecall.MatchEntityInQuery(queryLower, p.Name)
-		if !ok {
-			continue
-		}
-		if ownerstyle.PersonSiblingsSensitive(e, p) {
-			continue
-		}
-		style, safe := ownerstyle.ProfileContentSafe(p.CommunicationStyle)
-		if !safe {
-			continue
-		}
-		// Enforce visibility/privacy boundaries for the contact, sibling records, and linked chats.
-		personTarget := ownerstyle.Target{Source: ownerstyle.PersonConnector(p), Conversation: p.SourceID, ContactID: p.SourceID, IsDirect: true}
-		if s.ownerstyle().VisibilityExcluded(lookupCtx, personTarget, nil, ownerstyle.TargetIDs(personTarget, nil), visCfg) {
-			continue
-		}
-		if s.ownerstyle().PersonDMExcluded(lookupCtx, e, p, visCfg) {
-			continue
-		}
-		hits = append(hits, memoryapp.NewStyleHit(kb.KindPerson, p.ID, p.Name, style, hitLen, p.Relevance))
-	}
-
-	for _, c := range e.Store.ChatsWithCommunicationStyle(deadline) {
-		if lookupCtx.Err() != nil || time.Now().After(deadline) {
-			break
-		}
-		if c == nil || c.Ended() {
-			continue
-		}
-		hitLen, ok := memrecall.MatchEntityInQuery(queryLower, c.Name)
-		if !ok {
-			continue
-		}
-		if ownerstyle.EntitySensitive(e, c.Tagging, c.Projects) || ownerstyle.ChatDirectPersonSensitive(e, c) {
-			continue
-		}
-		style, safe := ownerstyle.ProfileContentSafe(c.CommunicationStyle)
-		if !safe {
-			continue
-		}
-		ct := ownerstyle.Target{Source: knowledge.ChatConnector(c), Conversation: c.SourceID, KbChat: c.ID, IsDirect: c.Kind != "group"}
-		chats, okChats := ownerstyle.ResolveChats(e, ct)
-		if !okChats {
-			continue
-		}
-		if len(chats) == 0 {
-			chats = []*kb.Chat{c}
-		}
-		peerBlocked := false
-		for _, pc := range chats {
-			if ownerstyle.EntitySensitive(e, pc.Tagging, pc.Projects) ||
-				ownerstyle.ChatDirectPersonSensitive(e, pc) ||
-				s.ownerstyle().ChatDirectPeopleExcluded(lookupCtx, e, pc, visCfg) {
-				peerBlocked = true
-				break
-			}
-		}
-		if peerBlocked {
-			continue
-		}
-		if s.ownerstyle().VisibilityExcluded(lookupCtx, ct, chats, ownerstyle.TargetIDs(ct, chats), visCfg) {
-			continue
-		}
-		hits = append(hits, memoryapp.NewStyleHit(kb.KindChat, c.ID, c.Name, style, hitLen, c.Relevance))
-	}
-
-	return memoryapp.FormatStyleHits(hits, memoryMainKBStyleMaxCount, lang)
+	return s.ownerstyle().EntityLines(lookupCtx, e, cfg.Visibility, queryLower, lang, memoryMainKBStyleMaxCount)
 }
 
 func appendSnapshotSection(snapshot, section string) string {
@@ -335,7 +243,7 @@ func (s *Service) checkDreamStyleOriginBlocked(
 		}
 		if len(cats) > 0 {
 			norm, _ := normalCategories(cats)
-			if pol := policyOf(infoUse{Categories: norm, Known: true}); pol.NoKBWrite || pol.Redact || pol.ConfirmOutbound {
+			if pol := usageTables.PolicyOf(infoUse{Categories: norm, Known: true}); pol.DeniesKBWrite() || pol.Redacts() || pol.ConfirmsOutbound() {
 				return true
 			}
 		}
@@ -433,6 +341,6 @@ func (s *Service) memoryDreamStyleKBWriteAllowed(ctx context.Context, text, sess
 	if tagState == privacy.TagTimedOut() {
 		return false
 	}
-	pol := policyOf(info)
-	return !pol.NoKBWrite && !pol.Redact
+	pol := usageTables.PolicyOf(info)
+	return !pol.DeniesKBWrite() && !pol.Redacts()
 }

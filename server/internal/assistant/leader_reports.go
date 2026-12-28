@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -380,25 +379,7 @@ func (s *Service) leaderPlans(ctx context.Context, main string, leads []string, 
 
 // openPlans are conversation's plans made since then that still wait for Start and have tasks, oldest first.
 func (s *Service) openPlans(ctx context.Context, conversation string, since time.Time) []*TaskPlan {
-	var all []*TaskPlan
-	if st := s.store(); st == nil {
-		s.tasks.mu.Lock()
-		for _, p := range s.tasks.plans {
-			if p.Conversation == conversation && p.State == planOpen {
-				cp := *p
-				cp.Tasks = slices.Clone(p.Tasks)
-				all = append(all, &cp)
-			}
-		}
-		s.tasks.mu.Unlock()
-	} else {
-		rows, err := db.OpenTaskPlansForConversation(ctx, st, conversation)
-		if err == nil {
-			for _, r := range rows {
-				all = append(all, planFromRow(r))
-			}
-		}
-	}
+	all, _ := plansFromRows(s.tasks.planBook.OpenFor(ctx, s.store(), conversation))
 	out := slices.DeleteFunc(all, func(p *TaskPlan) bool { return len(p.Tasks) == 0 || !p.CreatedAt.After(since) })
 	slices.SortFunc(out, func(a, b *TaskPlan) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	return out
@@ -525,12 +506,12 @@ func (h *directionIdleHost) Leads(ctx context.Context) ([]string, bool) {
 // Closed merges the archived-conversation and ended-direction checks. An unreadable archive set
 // or direction record returns ok=false, so that lead is skipped fail closed.
 func (h *directionIdleHost) Closed(ctx context.Context, lead string) (bool, bool) {
-	archived, err := h.s.archiveSnapshot(ctx)
+	archived, err := h.s.archive().Snapshot(ctx)
 	if err != nil {
 		h.Logf("direction idle: archive snapshot: %v", err)
 		return false, false
 	}
-	if archived[lead] != nil {
+	if archived.Has(lead) {
 		return true, true
 	}
 	d, _, loaded := h.s.directionSnapshot(ctx, lead)

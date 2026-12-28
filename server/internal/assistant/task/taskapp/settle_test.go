@@ -1,12 +1,14 @@
 package taskapp
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -754,6 +756,34 @@ func TestDistinctActiveAgentCount(t *testing.T) {
 	}
 }
 
+func TestDeferredStartPreservesNewSettleTimer(t *testing.T) {
+	var timers SettleTimers[string]
+	defer timers.Stop()
+	start := time.Now()
+	arm := func(end time.Time) {
+		timers.Arm(t.Context(), "agent", end, end.Add(time.Hour), time.Hour, nil, func(context.Context, string) {
+			t.Error("unexpected settle callback")
+		})
+	}
+	arm(start.Add(-time.Second))
+	timers.CancelBefore("agent", start)
+	if _, _, _, ok := timers.Lookup("agent"); ok {
+		t.Fatal("the previous turn's timer survived a new start")
+	}
+	// A deferred start has just seen an empty slot. Its turn ends before it can cancel.
+	for _, end := range []time.Time{start, start.Add(time.Second)} {
+		arm(end)
+		timers.CancelBefore("agent", start)
+		if _, got, _, ok := timers.Lookup("agent"); !ok || !got.Equal(end) {
+			t.Fatalf("lost the settle timer for the turn ending at %v", end)
+		}
+	}
+	timers.Cancel("agent")
+	if _, _, _, ok := timers.Lookup("agent"); ok {
+		t.Fatal("unconditional cancellation left a pending timer")
+	}
+}
+
 func TestStoppableTimerDisarmsAndDrainsWithoutRace(t *testing.T) {
 	var tm StoppableTimer
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -830,6 +860,19 @@ func TestTaskAgentSettledWithLeftOverShells(t *testing.T) {
 				t.Errorf("after a done report: settled %v, want %v", got, tc.onEarly)
 			}
 		})
+	}
+}
+
+// A rule may refuse a task's Agent something in the middle of its turn. Persona says so there, and the turn stays the task's.
+func TestTaskTurnSourceKeepsATurnWithARefusal(t *testing.T) {
+	own := func(proto.Item, *proto.MessageSource) bool { return false }
+	refused := proto.Item{ID: "u1#0", Seq: 1, Role: "system", Kind: proto.KindNotice, Text: transcript.RefusedNotice}
+	if from, src := TaskTurnSource("Lead", []proto.Item{refused}, own); from != "" || src != "" {
+		t.Errorf("the turn is (%q, %q)", from, src)
+	}
+	words := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: prompts.RenderRefusedByPersona("Read only."), From: "OtherAgent"}
+	if _, src := TaskTurnSource("Lead", []proto.Item{words}, own); src != "peer" {
+		t.Errorf("another Agent's message with the same words: %q", src)
 	}
 }
 

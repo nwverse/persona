@@ -281,6 +281,9 @@ func (c *Component) OwnService(ctx context.Context, machine, agent string) proto
 	if previous.Agent == "" {
 		previous.Agent = agent
 	}
+	if ctx.Err() != nil {
+		return previous // the caller is already gone: do not replace or renew the cached answer
+	}
 	st := proto.OwnServiceState{Agent: agent}
 	wait := ownServiceWait
 	if deadline, ok := ctx.Value(PickerDiscoveryDeadline{}).(time.Time); ok {
@@ -292,8 +295,8 @@ func (c *Component) OwnService(ctx context.Context, machine, agent string) proto
 	cctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	if err := c.host.Call(cctx, machine, DeviceLaunchersOwnService, map[string]any{"agent": agent}, &st); err != nil {
-		if wait < ownServiceWait && cctx.Err() != nil {
-			return previous // a picker giving up early must not replace or renew the cached answer
+		if ctx.Err() != nil || (wait < ownServiceWait && cctx.Err() != nil) {
+			return previous // the caller gave up: a cancelled probe must not replace or renew the cached answer
 		}
 		st = proto.OwnServiceState{Agent: agent}
 	}
@@ -556,17 +559,26 @@ func (c *Component) checkScope(ctx context.Context, in scopeInput) error {
 		}
 	}
 	named := []string{}
-	for m := range in.MachineBaseURLs {
-		named = append(named, m)
+	// Only a non-empty value writes a computer's entry, so it names a computer the hub must know. A nil, empty or
+	// whitespace value removes an entry, including one for a computer that has since left the inventory; the deletion
+	// must not be blocked by the existence check below.
+	for m, base := range in.MachineBaseURLs {
+		if keyGiven(base) {
+			named = append(named, m)
+		}
 	}
 	if in.ScopeMachines != nil {
 		named = append(named, *in.ScopeMachines...)
 	}
-	for m := range in.MachineKeys {
-		named = append(named, m)
+	for m, v := range in.MachineKeys {
+		if keyGiven(v) {
+			named = append(named, m)
+		}
 	}
-	for m := range in.MachineKeyReferences {
-		named = append(named, m)
+	for m, v := range in.MachineKeyReferences {
+		if keyGiven(v) {
+			named = append(named, m)
+		}
 	}
 	if len(named) == 0 {
 		return nil

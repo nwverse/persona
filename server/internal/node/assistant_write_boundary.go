@@ -11,6 +11,9 @@ import (
 	"time"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 )
@@ -61,18 +64,19 @@ func (n *Node) fileBoundaryDecision(ctx context.Context, session, cwd, tool stri
 	})
 }
 
-func (n *Node) hookWriteBoundary(ctx context.Context, in hookInput, ix proto.Interaction, raw json.RawMessage) (any, bool, error) {
+// hookWriteBoundary is zero when the write boundary has no say. A card that could not be asked is a refusal with the error.
+func (n *Node) hookWriteBoundary(ctx context.Context, in hookInput, ix proto.Interaction, raw json.RawMessage) (hooks.Decision, error) {
 	d := n.fileBoundaryDecision(ctx, string(in.SessionID), in.Cwd, in.ToolName, raw, nil)
 	if res, handled, err := n.resolveWriteBoundary(ctx, ix, d); handled || err != nil {
 		if res.Allow != nil && *res.Allow && in.PermissionMode != proto.ModePlan {
-			return preToolDecision("allow", ""), true, nil
+			return hooks.Allow(""), nil
 		}
-		return preToolDecision("deny", res.Message), true, err
+		return hooks.Deny(res.Message), err
 	}
 	if d.Action() == writeboundary.Allow && in.PermissionMode != proto.ModePlan {
-		return preToolDecision("allow", ""), true, nil
+		return hooks.Allow(""), nil
 	}
-	return nil, false, nil
+	return hooks.Decision{}, nil
 }
 
 func (n *Node) resolveWriteBoundary(ctx context.Context, ix proto.Interaction, decision writeboundary.Decision) (proto.Resolution, bool, error) {
@@ -143,20 +147,12 @@ func (n *Node) refreshRuntimeWriteProfiles(cfg proto.AssistantWriteBoundary, gen
 	if n.state == nil || !n.runtimeWriteProfilesConnected() {
 		return
 	}
-	n.state.mu.Lock()
-	main := make(map[string]sessionState)
-	for id, st := range n.state.Sessions {
-		if st.IsMain && st.RuntimeAssistant && st.Origin != originInbox && st.Guest == nil && !st.SegmentRetired {
-			main[id] = st
-		}
-	}
-	n.state.mu.Unlock()
-	for id, st := range main {
+	for id, stored := range n.state.mainRuntimeCwds() {
 		h := n.runtimes.ownerOf(id)
 		if h == nil || !h.supportsWriteProfiles() || h.agent() != agyAgent || !h.assistantEnvironment() {
 			continue
 		}
-		cwd := n.runtimeAssistantCwd(id, "", st)
+		cwd := n.runtimeAssistantCwd(id, stored, sessionState{})
 		sandbox, sandboxErr := n.agyWriteSandbox(cfg, cwd)
 		policy := writeboundary.NewRuntimeProfile(!cfg.IsZero(), true, generation, sandbox).
 			WithConfinementKey(writeboundary.ConfinementKey(n.home, !cfg.IsZero(), cfg.OSSandbox && len(sandbox) > 0, n.writeBoundaryRoots(cfg, cwd)))
@@ -243,7 +239,7 @@ func (n *Node) claudeWriteBoundarySettings(cwd, base string) (string, error) {
 		return "", errors.New("main conversation settings prevent the write boundary hook from running")
 	}
 	command := rootAssign(n.dir, shellQuote) + shellQuote(n.bin) + " hook"
-	entry := map[string]any{"matcher": claudeWriteMatcher, "hooks": []any{claudeNodeHook(runtime.GOOS, n.bin, n.dir, command, 86400)}}
+	entry := map[string]any{"matcher": claudeWriteMatcher, "hooks": []any{secgate.ClaudeNodeHook(runtime.GOOS, n.bin, n.dir, command, nodeclient.HomeFlag, 86400)}}
 	out, err := marshalJSON(mergeClaudeSettings(settings, map[string]any{"hooks": map[string]any{"PreToolUse": []any{entry}}}))
 	if err != nil {
 		return "", err

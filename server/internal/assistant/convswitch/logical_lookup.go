@@ -46,6 +46,22 @@ func SweepRows(ctx context.Context, store any) ([]db.LogicalConversation, error)
 	return st.LogicalConversations(ctx)
 }
 
+// NeedsSweep reports whether c has actionable work for logicalSweep: an unfinished switch before activation
+// (preparing, prepared, or in_doubt), undelivered input, or a retired segment waiting to close. An activated
+// zero-turn switch awaiting its first message (phase "active") has nothing to do until input arrives, so skipping
+// it prevents idle active switches from consuming logicalSweep's per-pass concurrency budget.
+func NeedsSweep(c db.LogicalConversation, hasPendingInput bool) bool {
+	if hasPendingInput || (c.Switch != nil && c.Switch.Phase != "active") {
+		return true
+	}
+	for _, seg := range c.Segments {
+		if seg.ClosePending {
+			return true
+		}
+	}
+	return false
+}
+
 // PickRows loads the conversations a session-only model-pick update may affect. Stores with the targeted read use
 // the session index; test stores keep the full read.
 func PickRows(ctx context.Context, store any, session string) ([]db.LogicalConversation, error) {
@@ -59,27 +75,34 @@ func PickRows(ctx context.Context, store any, session string) ([]db.LogicalConve
 	return st.LogicalConversations(ctx)
 }
 
-// PickRoot restricts edits to the requested or routed computer. The default
-// computer is not evidence of a route: an offline chat can have a different root.
-func PickRoot(ctx context.Context, st logicalStore, d conversationhistory.Computers, machine, session string, route func() (string, bool, error)) (*db.LogicalConversation, error) {
+// PickRoot returns the computer even when it has no logical root, so a reset
+// can check the original pick book. A default computer alone is not a route.
+func PickRoot(ctx context.Context, st logicalStore, d conversationhistory.Computers, machine, session string, route func() (string, bool, error)) (*db.LogicalConversation, string, error) {
 	if machine == "" {
 		m, found, err := route()
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if !found {
-			return uniquePickRoot(ctx, st, session)
+			root, err := uniquePickRoot(ctx, st, session)
+			if root == nil {
+				return nil, "", err
+			}
+			return root, root.MachineID, err
 		}
 		machine = m
 	}
+	if st == nil {
+		return nil, machine, nil
+	}
 	c, err := conversationhistory.PhysicalConversation(ctx, st.LogicalConversation, conversationhistory.PhysicalAliases(d, machine), session)
 	if err != nil || c == nil {
-		return nil, err
+		return nil, machine, err
 	}
 	if c.SessionID != session || !conversationhistory.SamePhysicalMachine(d, machine, c.MachineID) {
-		return nil, nil
+		return nil, machine, nil
 	}
-	return c, nil
+	return c, machine, nil
 }
 
 func uniquePickRoot(ctx context.Context, st logicalStore, session string) (*db.LogicalConversation, error) {

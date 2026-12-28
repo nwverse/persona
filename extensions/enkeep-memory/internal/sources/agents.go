@@ -3,25 +3,46 @@ package sources
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/hubapi"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/relay"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
+// AgentFilter says which other agents' sessions (S3) are read: none when Off, otherwise those of the machines (by id)
+// in Include (empty: every machine) that are not in Exclude.
+type AgentFilter struct {
+	Off     bool
+	Include []string
+	Exclude []string
+}
+
+// Allows says whether the sessions of a machine are read.
+func (f AgentFilter) Allows(machine string) bool {
+	return !f.Off && !slices.Contains(f.Exclude, machine) && (len(f.Include) == 0 || slices.Contains(f.Include, machine))
+}
+
+// SetAgents sets which agent sessions the passes read from now on.
+func (s *Source) SetAgents(f AgentFilter) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.agents = f
+}
+
 // agentEntries lists the agent sessions with activity on the day (S3): not the assistant's own (its words are S1,
 // through convsrc); every space's (0.2.0-beta.40), not one started after the day, nor before its first item.
 //
-// Three lists, together and each session once (by machine and session id). The hub's live list is what the runtimes
+// Three lists, merged at the public items address. The hub's live list is what the runtimes
 // list, which may be only their recent sessions (enkeep: active in the last 7 days, at most 80). The hub's session
 // history (nwverse/persona#11529, 0.2.0-beta.34) has the sessions active from the day's start on, archived, finished
 // and offline ones too; scheduled runs are left out. A hub without it, or a source that did not list the window in
@@ -32,6 +53,13 @@ import (
 // Every pass asks the history, the daily one too (decided as recommended): a session that started and was archived
 // within the day is in no live list by the next morning, and one request a day costs little.
 func (s *Source) agentEntries(ctx context.Context, since, end time.Time) []wire.KBEntry {
+	s.mu.Lock()
+	filter := s.agents
+	s.mu.Unlock()
+	if filter.Off {
+		s.off(entry.SrcAgent, KindAgents, "sources.agents")
+		return nil
+	}
 	ss, err := s.Hub.Sessions(ctx, since)
 	s.note(entry.SrcAgent, KindAgents, err)
 	if err != nil {
@@ -40,56 +68,78 @@ func (s *Source) agentEntries(ctx context.Context, since, end time.Time) []wire.
 	}
 	hist := s.history(ctx, since)
 	day := since.In(s.Loc).Format("2006-01-02")
-	var out []wire.KBEntry
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	listed := map[string]bool{}
-	add := func(id string, se hubapi.Session, updated time.Time) {
-		if f := s.seen[id].First; f != "" && day < f {
-			return // nothing of it before its first item
-		}
-		s.sessions[id] = se
-		out = append(out, wire.KBEntry{Kind: KindAgents, ID: id, Name: sessionName(se, s.Machine), Updated: updated, Source: "persona"})
-	}
-	for _, list := range [][]hubapi.Session{ss, hist} {
-		for _, se := range list {
-			id := se.Machine + "/" + se.ID
-			if listed[id] {
-				continue
-			}
-			listed[id] = true
-			if se.Assistant || (!se.Started.IsZero() && !se.Started.Before(end)) {
-				continue
-			}
-			s.listed[id] = seenOf(se, s.Loc)
-			add(id, se, se.Updated)
-		}
-	}
-	for _, se := range hist {
-		if id := se.Machine + "/" + se.ID; !slices.ContainsFunc(ss, func(x hubapi.Session) bool { return x.Machine+"/"+x.ID == id }) {
-			s.fromHist[id] = true // its items are readable for a day after the history listed it (persona#11529)
-		}
-	}
 	ids := make([]string, 0, len(s.seen))
 	for id := range s.seen {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	var remembered []hubapi.Session
 	for _, id := range ids {
 		k := s.seen[id]
-		if listed[id] || k.Last == "" || day > k.Last || (!k.Started.IsZero() && !k.Started.Before(end)) {
+		if k.Last == "" || day > k.Last || (!k.Started.IsZero() && !k.Started.Before(end)) {
 			continue
 		}
 		machine, session, _ := strings.Cut(id, "/")
-		se := hubapi.Session{Machine: machine, ID: session, Title: k.Title, Agent: k.Agent, Project: k.Project, Started: k.Started,
-			Updated: k.Updated, Ended: k.Ended, ByPersona: k.ByPersona}
-		updated := k.Updated
-		if updated.IsZero() {
+		if !filter.Allows(machine) {
+			continue
+		}
+		remembered = append(remembered, hubapi.Session{Machine: machine, ID: session, Title: k.Title, Agent: k.Agent, Project: k.Project, Cwd: k.Cwd,
+			Started: k.Started, Updated: k.Updated, Ended: k.Ended, ByPersona: k.ByPersona})
+	}
+	s.mu.Unlock()
+	rows, aliases := hubapi.SessionSources(ctx, s.Hub, ss, hist, remembered)
+
+	var out []wire.KBEntry
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id := range aliases {
+		s.agentAliases[id] = true
+	}
+	rules := s.currentProvenanceRules()
+	for _, row := range rows {
+		se, id := row.Session, row.Ref()
+		// A later listing can keep a segment whose root is no longer available for merging.
+		delete(s.agentAliases, id)
+		if se.Assistant || !filter.Allows(se.Machine) || (!se.Started.IsZero() && !se.Started.Before(end)) {
+			continue
+		}
+		if row.Listed {
+			s.listed[id] = seenOfWithRules(se, s.Loc, rules)
+			s.fromHist[id] = !row.Live // history reads have a time-limited grant
+			s.itemOrigins[id] = row.ItemsOrigin()
+		}
+		if f := s.seen[id].First; f != "" && day < f {
+			continue
+		}
+		s.sessions[id] = se
+		updated := se.Updated
+		if !row.Listed && updated.IsZero() {
 			updated = since
 		}
-		add(id, se, updated)
+		out = append(out, wire.KBEntry{Kind: KindAgents, ID: id, Name: sessionName(se, s.Machine), Updated: updated, Source: "persona"})
 	}
 	return out
+}
+
+// agentAlias checks an explicit ref that may predate the current listing.
+// Callers keep the old ref's identity and leave its items to the root entry.
+func (s *Source) agentAlias(ctx context.Context, id string) bool {
+	s.mu.Lock()
+	superseded := s.agentAliases[id]
+	_, listed := s.sessions[id]
+	s.mu.Unlock()
+	if superseded || listed {
+		return superseded
+	}
+	_, session, ok := strings.Cut(id, "/")
+	lookup, hasRoots := s.Hub.(hubapi.SessionRootsHub)
+	if !ok || !hasRoots {
+		return false
+	}
+	roots, err := lookup.SessionRoots(ctx, []string{session})
+	root := roots[session]
+	return err == nil && root != "" && root != session
 }
 
 // history is the hub's session history from since to now (nil when the hub has none or it failed), with how fully
@@ -188,20 +238,6 @@ func NormalizeExplicitOverrideReason(reason string) string {
 	return ReasonExplicitOverride + ":" + r
 }
 
-// IsStrongSessionReason reports whether reason is a strong sticky signal
-// allowed to lock SessionClass across subsequent reads.
-func IsStrongSessionReason(reason string) bool {
-	if IsProtectedCorrectionReason(reason) {
-		return true
-	}
-	switch strings.TrimSpace(reason) {
-	case ReasonByPersona, ReasonPlatformRegistry, ReasonFirstMsgNotice,
-		ReasonFirstMsgRelayStrong, ReasonScheduledTitle, ReasonScheduledLines:
-		return true
-	}
-	return false
-}
-
 // IsWeakSessionReason reports whether reason is a non-sticky secondary heuristic.
 func IsWeakSessionReason(reason string) bool {
 	switch strings.TrimSpace(reason) {
@@ -220,13 +256,35 @@ type AgentSessionClassification struct {
 	FirstMsgRelay  string // "persona_strong" | "persona_weak" | ""
 }
 
+func (s *Source) currentProvenanceRules() *entry.SessionProvenanceRules {
+	if s == nil || s.ProvenanceRules == nil {
+		return nil
+	}
+	return s.ProvenanceRules.Current()
+}
+
+func structuralInputOf(se hubapi.Session, origin, rel string) entry.SessionStructuralInput {
+	sid := se.ID
+	if se.Machine != "" && se.ID != "" {
+		sid = se.Machine + "/" + se.ID
+	}
+	return entry.SessionStructuralInput{
+		SessionID: sid, Title: se.Title, Project: se.Project, Cwd: se.Cwd,
+		FirstMsgOrigin: origin, FirstMsgRelay: rel, ByPersona: se.ByPersona,
+	}
+}
+
 // seenOf is what State.SeenSessions keeps of a listed session.
 func seenOf(se hubapi.Session, loc *time.Location) store.SeenSession {
+	return seenOfWithRules(se, loc, nil)
+}
+
+func seenOfWithRules(se hubapi.Session, loc *time.Location, rules *entry.SessionProvenanceRules) store.SeenSession {
 	last := ""
 	if !se.Updated.IsZero() {
 		last = se.Updated.In(loc).Format("2006-01-02")
 	}
-	cls, reason := initialSessionClassWithReason(se)
+	cls, reason := initialSessionClassWithRules(se, rules)
 	return store.SeenSession{
 		Title:              se.Title,
 		Agent:              se.Agent,
@@ -246,47 +304,32 @@ func seenOf(se hubapi.Session, loc *time.Location) store.SeenSession {
 func cursorKey(id string) string { return entry.SrcAgent + "/" + id }
 
 var (
-	agentScheduledTitleRe = regexp.MustCompile(`(?i)\bcron\b|\bscheduled\s+(job|task|run|patrol|export)\b|定时(任务|巡检|导出|拉取|同步|汇总|播报|推送)|每日(导出|巡检|拉取|同步|汇总|用量)`)
-	agentScheduledTextRe  = regexp.MustCompile(`(?i)\bcron(\s+(expression|job|trigger|schedule|task))?\b|\[scheduled\]|\[cron\]|\bscheduled\s+(run|trigger|job|task|patrol|export)\b|定时触发|定时任务触发|定时巡检|批量巡检|每日导出用量|(把|将).{0,24}(摘要|结果|报告|汇总).{0,12}(发给|发送给|推送给)用户`)
-	agentMetaDevRe        = regexp.MustCompile(`(?i)\b(persona-extension\.json|SKILL\.md|AGENTS\.md|CLAUDE\.md|daily\.md|daily\.schema\.json|v05_types\.go)\b|prompts/[a-z0-9._-]+\.(md|json)`)
-	agentBuildCmdRe       = regexp.MustCompile(`(?i)\b(go\s+(test|build|vet|run)|npm\s+(run|test|install)|pnpm\s+|cargo\s+(test|build)|pytest\b|xcodebuild\b|docker(\s+compose)?\b|git\s+(commit|push|rebase|merge|checkout)|gh\s+pr\b|make\b)`)
+	agentScheduledTextRe = regexp.MustCompile(`(?i)\bcron(\s+(expression|job|trigger|schedule|task))?\b|\[scheduled\]|\[cron\]|\bscheduled\s+(run|trigger|job|task|patrol|export)\b|定时触发|定时任务触发|定时巡检|批量巡检|每日导出用量|(把|将).{0,24}(摘要|结果|报告|汇总).{0,12}(发给|发送给|推送给)用户`)
+	agentMetaDevRe       = regexp.MustCompile(`(?i)\b(persona-extension\.json|SKILL\.md|AGENTS\.md|CLAUDE\.md|daily\.md|daily\.schema\.json|v05_types\.go)\b|prompts/[a-z0-9._-]+\.(md|json)`)
 )
 
-func initialSessionClassWithReason(se hubapi.Session) (entry.SessionClass, string) {
-	switch {
-	case agentScheduledTitleRe.MatchString(strings.TrimSpace(se.Title)):
-		return entry.SessionScheduled, ReasonScheduledTitle
-	case se.ByPersona:
-		return entry.SessionDispatchedTask, ReasonByPersona
-	default:
-		return "", ""
-	}
+func initialSessionClassWithRules(se hubapi.Session, rules *entry.SessionProvenanceRules) (entry.SessionClass, string) {
+	cls, reason, _ := entry.ResolveSessionProvenance("", "", false, structuralInputOf(se, "", ""), rules)
+	return cls, reason
 }
 
-func initialSessionClass(se hubapi.Session) entry.SessionClass {
-	cls, _ := initialSessionClassWithReason(se)
-	return cls
-}
-
-// ClassifyAgentSession classifies an S3 agent session using universal, structural signals only
-// (never hardcoded personal workspace or account names).
+// ClassifyAgentSession classifies an S3 agent session using universal, structural signals only.
 func ClassifyAgentSession(se hubapi.Session, items []hubapi.Item) entry.SessionClass {
-	return ClassifyAgentSessionDetailed(se, items).Class
+	return ClassifyAgentSessionWithRules(se, items, nil).Class
 }
 
-// ClassifyAgentSessionDetailed classifies an S3 agent session and returns its
-// SessionClass, reason code, and first-message origin/relay metadata. Only
-// strong signals set dispatched/scheduled classes; weak relay words record
-// FirstMsgRelay="persona_weak" without marking the session dispatched.
+// ClassifyAgentSessionDetailed classifies an S3 agent session and returns its SessionClass, reason, and first-message metadata.
 func ClassifyAgentSessionDetailed(se hubapi.Session, items []hubapi.Item) AgentSessionClassification {
+	return ClassifyAgentSessionWithRules(se, items, nil)
+}
+
+// ClassifyAgentSessionWithRules classifies an S3 agent session using the shared structural
+// classifier and optional local rules from stateDir. Unmatched sessions stay unverified ("").
+func ClassifyAgentSessionWithRules(se hubapi.Session, items []hubapi.Item, rules *entry.SessionProvenanceRules) AgentSessionClassification {
 	var out AgentSessionClassification
 	var (
-		userTurns       int
-		humanProseChars int
 		foldCalls       int
-		fileEdits       int
 		metaDevHits     int
-		hasBuildCmd     bool
 		firstUserSeen   bool
 		firstDispatched bool
 		firstByNotice   bool
@@ -316,14 +359,6 @@ func ClassifyAgentSessionDetailed(se hubapi.Session, items []hubapi.Item) AgentS
 			if agentMetaDevRe.MatchString(it.Text) {
 				metaDevHits++
 			}
-			isStrongRelay := strength == relay.StrengthStrong && (cls == relay.Persona || cls == relay.Test)
-			if !isStrongRelay && clean != "" {
-				userTurns++
-				humanProseChars += utf8.RuneCountInString(clean)
-				if agentBuildCmdRe.MatchString(clean) {
-					hasBuildCmd = true
-				}
-			}
 		case hubapi.KindNotice:
 			if !firstUserSeen && (it.Notice == "persona" || strings.HasPrefix(it.Notice, "injected:") || strings.HasPrefix(it.Notice, "source:")) {
 				cls, strength := relay.ClassifyStrength(it.Text)
@@ -345,7 +380,6 @@ func ClassifyAgentSessionDetailed(se hubapi.Session, items []hubapi.Item) AgentS
 		case hubapi.KindFold:
 			if it.Fold != nil {
 				foldCalls += it.Fold.Calls
-				fileEdits += len(it.Fold.Files)
 				for _, f := range it.Fold.Files {
 					if agentMetaDevRe.MatchString(f) {
 						metaDevHits++
@@ -354,15 +388,8 @@ func ClassifyAgentSessionDetailed(se hubapi.Session, items []hubapi.Item) AgentS
 			}
 		case hubapi.KindToolUse:
 			foldCalls++
-			tl := strings.ToLower(it.Tool)
-			if strings.Contains(tl, "edit") || strings.Contains(tl, "write") {
-				fileEdits++
-			}
 			if agentMetaDevRe.MatchString(it.Text) {
 				metaDevHits++
-			}
-			if agentBuildCmdRe.MatchString(it.Text) {
-				hasBuildCmd = true
 			}
 		case hubapi.KindAgent:
 			if agentMetaDevRe.MatchString(it.Text) {
@@ -370,161 +397,88 @@ func ClassifyAgentSessionDetailed(se hubapi.Session, items []hubapi.Item) AgentS
 			}
 		}
 	}
-	if agentScheduledTitleRe.MatchString(strings.TrimSpace(se.Title)) {
-		out.Class = entry.SessionScheduled
-		out.Reason = ReasonScheduledTitle
-		return out
-	}
-	if se.ByPersona {
-		out.Class = entry.SessionDispatchedTask
-		out.Reason = ReasonByPersona
-		return out
-	}
-	if totalUserLike > 0 && scheduledLines == totalUserLike {
-		out.Class = entry.SessionScheduled
-		out.Reason = ReasonScheduledLines
-		return out
-	}
-	if firstDispatched {
+	structCls, structReason := entry.ClassifySessionStructural(structuralInputOf(se, out.FirstMsgOrigin, out.FirstMsgRelay), rules)
+	switch {
+	case structCls == entry.SessionScheduled || structCls == entry.SessionDispatchedTask || structCls == entry.SessionMetaDev:
+		out.Class, out.Reason = structCls, structReason
+	case totalUserLike > 0 && scheduledLines == totalUserLike:
+		out.Class, out.Reason = entry.SessionScheduled, ReasonScheduledLines
+	case firstDispatched:
 		out.Class = entry.SessionDispatchedTask
 		if firstByNotice {
 			out.Reason = ReasonFirstMsgNotice
 		} else {
 			out.Reason = ReasonFirstMsgRelayStrong
 		}
-		return out
+	case structCls == entry.SessionDirectHuman:
+		out.Class, out.Reason = structCls, structReason
+	case metaDevHits > 0 && foldCalls >= 3:
+		out.Class, out.Reason = entry.SessionMetaDev, ReasonMetaDev
+	case structCls == entry.SessionCodingAgent:
+		out.Class, out.Reason = structCls, structReason
+	default:
+		out.Class, out.Reason = "", structReason
 	}
-	if metaDevHits > 0 && foldCalls >= 3 {
-		out.Class = entry.SessionMetaDev
-		out.Reason = ReasonMetaDev
-		return out
-	}
-	if userTurns >= 2 && fileEdits == 0 && !hasBuildCmd && float64(foldCalls)/float64(userTurns) < 1.5 {
-		avgLen := float64(humanProseChars) / float64(userTurns)
-		if avgLen >= 15 || (userTurns >= 3 && humanProseChars >= 30) {
-			out.Class = entry.SessionDirectHuman
-			out.Reason = ReasonDirectHuman
-			return out
-		}
-	}
-	out.Class = entry.SessionCodingAgent
-	out.Reason = ReasonCodingAgent
 	return out
 }
 
-func sameSessionTime(a, b time.Time) bool {
-	if a.IsZero() && b.IsZero() {
-		return true
+func fillSessionFromSeen(se hubapi.Session, seen store.SeenSession) hubapi.Session {
+	if se.Cwd == "" {
+		se.Cwd = seen.Cwd
 	}
-	return a.Equal(b)
+	if se.Project == "" {
+		se.Project = seen.Project
+	}
+	if se.Title == "" {
+		se.Title = seen.Title
+	}
+	se.ByPersona = se.ByPersona || seen.ByPersona
+	return se
 }
 
-func (s *Source) getFoldCache(id, cursor string, updated time.Time) *foldPage {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ent := s.foldCache[id]
-	if ent == nil || ent.page == nil || ent.page.base != 0 {
-		return nil
-	}
-	if ent.cursor != cursor || !sameSessionTime(ent.updated, updated) {
-		return nil
-	}
-	return ent.page
-}
-
-func (s *Source) putFoldCache(id, cursor string, updated time.Time, page *foldPage) {
-	if page == nil || page.base != 0 {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.foldCache == nil {
-		s.foldCache = map[string]*foldCacheEntry{}
-	}
-	if _, exists := s.foldCache[id]; !exists {
-		if len(s.foldCacheOrder) >= maxFoldCacheEntries {
-			evict := s.foldCacheOrder[0]
-			s.foldCacheOrder = s.foldCacheOrder[1:]
-			delete(s.foldCache, evict)
-		}
-		s.foldCacheOrder = append(s.foldCacheOrder, id)
-	}
-	s.foldCache[id] = &foldCacheEntry{cursor: cursor, updated: updated, page: page}
-}
-
-func (s *Source) dropFoldCache(id string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.foldCache[id]; !ok {
-		return
-	}
-	delete(s.foldCache, id)
-	s.foldCacheOrder = slices.DeleteFunc(s.foldCacheOrder, func(x string) bool { return x == id })
-}
-
-func (s *Source) fetchItems(ctx context.Context, machine, session string, q hubapi.ItemsQuery) (items []hubapi.Item, truncated bool, err error) {
-	if ph, ok := s.Hub.(hubapi.ItemsPagedHub); ok {
-		p, err := ph.ItemsPaged(ctx, machine, session, q)
-		return p.Items, p.Truncated, err
-	}
-	items, err = s.Hub.Items(ctx, machine, session, q)
-	return items, false, err
-}
-
-// folded is a session's folded page from the last seq read on: read once per pass (fold_work=1, after_seq), kept
-// for the days after. A day before the one the cursor was read through (a rerun) reads the page from the start
-// and reuses the bounded cross-day fold cache across multi-day reruns when session state is unchanged.
-func (s *Source) folded(ctx context.Context, machine, session, day string) (*foldPage, error) {
+// folded is a session's folded page from the last seq read on: read once per pass (through ItemsCache, so that a later
+// pass asks only for what came after), kept for the days after. A day before the one the cursor was read through (a
+// rerun) takes the page from the start.
+func (s *Source) folded(ctx context.Context, machine, session, day string) (*ItemsView, error) {
 	id := machine + "/" + session
 	s.mu.Lock()
 	page := s.folds[id]
 	curCursor := s.cursors[cursorKey(id)]
 	seq, through := cursorOf(curCursor)
-	se := s.sessions[id]
+	se := fillSessionFromSeen(s.sessions[id], s.seen[id])
+	origin := s.itemOrigins[id]
 	s.mu.Unlock()
 	after := seq
 	if through != "" && day <= through {
 		after = 0 // read before: the items of that day are behind the cursor
 	}
-	if page != nil && page.base <= after {
-		return page, nil
-	}
-	if after == 0 {
-		if cached := s.getFoldCache(id, curCursor, se.Updated); cached != nil {
-			det := ClassifyAgentSessionDetailed(se, cached.items)
-			emptyReason := ""
-			if len(cached.items) == 0 {
-				emptyReason = "no_items"
-				if se.Archived {
-					emptyReason = "archived_empty"
-				}
-			}
-			s.mu.Lock()
-			s.folds[id] = cached
-			s.diag[id] = sessionDiag{
-				sessionClass:       det.Class,
-				sessionClassReason: det.Reason,
-				firstMsgOrigin:     det.FirstMsgOrigin,
-				firstMsgRelay:      det.FirstMsgRelay,
-				fromStart:          true,
-				itemsRead:          len(cached.items),
-				hasItemsRead:       true,
-				truncated:          cached.truncated,
-				emptyReason:        emptyReason,
-			}
-			s.mu.Unlock()
-			return cached, nil
+	if page != nil && page.Base <= after {
+		retry, err := hubapi.ItemsRetry(s.Hub, machine, session, origin)
+		if err != nil {
+			return nil, err
 		}
-	} else {
-		s.dropFoldCache(id)
+		if !retry {
+			return page, nil
+		}
 	}
-	q := hubapi.ItemsQuery{Fold: true, After: after}
-	items, truncated, err := s.fetchItems(ctx, machine, session, q)
-	if err != nil && s.relist(ctx, id) { // a history row the hub forgot it gave: list it again, read once more
-		items, truncated, err = s.fetchItems(ctx, machine, session, q)
+	read := func() (ItemsView, error) {
+		v, err := s.items.Read(ctx, s.Hub, ItemsRead{By: s.reader, Machine: machine, Session: session,
+			Origin: origin, Updated: se.Updated, After: after, CursorSeq: seq, Cursor: curCursor})
+		s.mu.Lock()
+		s.itemsStats.Add(v.Stats)
+		s.mu.Unlock()
+		return v, err
+	}
+	v, err := read()
+	reason, _ := hubapi.ItemsFailure(err)
+	if err != nil && !hubapi.IsItemsOwnershipRefusal(reason) && s.relist(ctx, id) { // refresh a lost history grant
+		v, err = read()
 	}
 	if err != nil {
-		initCls, initReason := initialSessionClassWithReason(se)
+		if errors.Is(err, hubapi.ErrItemsDeferred) {
+			return nil, err
+		}
+		initCls, initReason := initialSessionClassWithRules(se, s.currentProvenanceRules())
 		s.mu.Lock()
 		s.diag[id] = sessionDiag{
 			sessionClass:       initCls,
@@ -535,44 +489,47 @@ func (s *Source) folded(ctx context.Context, machine, session, day string) (*fol
 		s.mu.Unlock()
 		return nil, err
 	}
-	raw, _ := json.Marshal(items)
-	s.addBytes(entry.SrcAgent, KindAgents, len(raw))
-	for _, it := range items {
+	if len(v.Fresh) > 0 {
+		raw, _ := json.Marshal(v.Fresh)
+		s.addBytes(entry.SrcAgent, KindAgents, len(raw))
+	}
+	for _, it := range v.Items {
 		if it.Kind == hubapi.KindFold && it.Fold != nil && !it.Fold.Known {
 			s.partial(entry.SrcAgent, KindAgents, "H3", "折叠的工作里还没有报错数和工具名（等 hub 的 H3），不顺信号只能靠文字和卡片")
 			break
 		}
 	}
-	det := ClassifyAgentSessionDetailed(se, items)
-	emptyReason := ""
-	if len(items) == 0 && after == 0 {
-		emptyReason = "no_items"
-		if se.Archived {
-			emptyReason = "archived_empty"
-		}
-	}
-	page = &foldPage{base: after, items: items, truncated: truncated}
+	det := ClassifyAgentSessionWithRules(se, v.Items, s.currentProvenanceRules())
 	diag := sessionDiag{
 		sessionClass:       det.Class,
 		sessionClassReason: det.Reason,
-		fromStart:          after == 0,
-		itemsRead:          len(items),
+		fromStart:          v.Base == 0,
+		itemsRead:          len(v.Items),
 		hasItemsRead:       true,
-		truncated:          truncated,
-		emptyReason:        emptyReason,
+		truncated:          v.Truncated,
 	}
-	if after == 0 {
+	if v.Base == 0 {
 		diag.firstMsgOrigin = det.FirstMsgOrigin
 		diag.firstMsgRelay = det.FirstMsgRelay
+		if len(v.Items) == 0 {
+			diag.emptyReason = "no_items"
+			if se.Archived {
+				diag.emptyReason = "archived_empty"
+			}
+		}
 	}
 	s.mu.Lock()
-	s.folds[id] = page
+	s.folds[id] = &v
 	s.diag[id] = diag
-	s.mu.Unlock()
-	if after == 0 {
-		s.putFoldCache(id, curCursor, se.Updated, page)
+	if v.Rewritten {
+		ck := cursorKey(id)
+		s.rewritten[ck] = true
+		if v.RewriteGen > 0 {
+			s.rewriteGen[ck] = v.RewriteGen
+		}
 	}
-	return page, nil
+	s.mu.Unlock()
+	return &v, nil
 }
 
 // agentDay reads an agent session's day: the user's words ("我"), the agent's (head and tail), what Persona sent it,
@@ -588,12 +545,16 @@ func (s *Source) agentDay(ctx context.Context, id, day string) ([]string, error)
 	}
 	page, err := s.folded(ctx, machine, session, day)
 	if err != nil {
+		// Leave the cursor in place so the next eligible attempt can read this day.
 		s.note(entry.SrcAgent, KindAgents, err)
-		return nil, nil // a session that cannot be read now is left out, not the day
+		if !errors.Is(err, hubapi.ErrItemsDeferred) {
+			s.logf("agent session %s not read for %s: %v", id, day, err)
+		}
+		return nil, kbsrc.ErrNotFound
 	}
-	if page.base == 0 { // read from the start: its first item dates the session (State.SeenSessions' First)
+	if page.Base == 0 { // read from the start: its first item dates the session (State.SeenSessions' First)
 		first := ""
-		for _, it := range page.items {
+		for _, it := range page.Items {
 			if d := it.At.In(s.Loc).Format("2006-01-02"); !it.At.IsZero() && (first == "" || d < first) {
 				first = d
 			}
@@ -609,12 +570,23 @@ func (s *Source) agentDay(ctx context.Context, id, day string) ([]string, error)
 		text string
 	}
 	s.mu.Lock()
-	se := s.sessions[id]
+	seen := s.seen[id]
+	se := fillSessionFromSeen(s.sessions[id], seen)
+	diagCls := s.diag[id].sessionClass
 	s.mu.Unlock()
+	_, _, managed := entry.ResolveSessionProvenance(
+		seen.SessionClass, seen.SessionClassReason, seen.ByPersona,
+		structuralInputOf(se, seen.FirstMsgOrigin, seen.FirstMsgRelay),
+		s.currentProvenanceRules(),
+	)
+	managed = managed || diagCls == entry.SessionDispatchedTask || diagCls == entry.SessionScheduled || diagCls == entry.SessionMetaDev
 	var ls []line
 	last := -1
 	prevAt := time.Time{} // the previous item's valid timestamp, for runtimes that omit ts on some records
-	for i, it := range page.items {
+	for i, it := range page.Items {
+		if page.After > 0 && it.Seq > page.After && (i == 0 || page.Items[i-1].Seq <= page.After) {
+			prevAt = time.Time{} // new since the cursor: the days before it were read without it
+		}
 		at := it.At
 		if at.IsZero() {
 			// A runtime may omit the timestamp on a record (e.g. a cursor-cli reply without ts): do not
@@ -632,16 +604,14 @@ func (s *Source) agentDay(ctx context.Context, id, day string) ([]string, error)
 		} else {
 			prevAt = at
 		}
-		if at.Before(start) || !at.Before(end) {
+		if !at.Before(end) {
 			continue
 		}
-		if it.Seq > last {
-			last = it.Seq
+		last = max(last, endSeq(it)) // a day without items moves the cursor too, never past the day's end
+		if at.Before(start) {
+			continue
 		}
-		if it.Fold != nil && it.Fold.To > last {
-			last = it.Fold.To // Fold.Seq is only the range's start: the next page must resume after Fold.To.
-		}
-		byPersona := se.ByPersona && (page.base == 0 && i == 0 || entry.On(s.switches, entry.K20PersonaSession))
+		byPersona := managed
 		lineItem := it
 		lineItem.At = at // the line's HH:MM prefix uses the resolved timestamp for zero-ts records
 		if t := s.itemLine(lineItem, byPersona); t != "" {
@@ -668,13 +638,23 @@ func (s *Source) agentDay(ctx context.Context, id, day string) ([]string, error)
 	for _, l := range ls {
 		out = append(out, l.text)
 	}
+	if last < 0 && page.Rewritten {
+		last = 0
+	}
 	if last >= 0 {
+		cur := fmt.Sprintf("%d|%s", last, day)
 		s.mu.Lock()
-		s.pending[cursorKey(id)] = fmt.Sprintf("%d|%s", last, day)
+		if later(cur, s.pending[cursorKey(id)]) { // a pass also looks back at the days before its own
+			s.pending[cursorKey(id)] = cur
+		}
 		s.mu.Unlock()
 	}
 	if len(out) > 0 { // the bytes were counted when the folded page was read
 		s.count(entry.SrcAgent, KindAgents, KindAgents+"/"+id, day, len(out), 0)
+	} else if !page.Truncated {
+		s.mu.Lock()
+		s.emptyAgent[KindAgents+"/"+id] = true
+		s.mu.Unlock()
 	}
 	return out, nil
 }

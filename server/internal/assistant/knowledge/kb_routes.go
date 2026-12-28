@@ -56,11 +56,11 @@ func (s *Component) routes() {
 		}
 		return hidden, false
 	}
-	s.host.RecordingRoutes(engine)
 	s.recordingResidentRoutes(engine)
 	s.kbSelectionRoutes()
 	s.kbOrganizingRoutes()
 	s.host.TaskLessonRoutes(engine)
+	s.kbMemoryRoutes(engine)
 	s.kbRecordingRoutes(engine)
 	s.kbRecordingMediaRoutes(engine)
 	s.kbStatsRoutes(engine)
@@ -150,6 +150,11 @@ func (s *Component) routes() {
 		}
 		kb.FilterDetail(d, hidden)
 		var detailPayload any = d
+		if d.Kind == kb.KindProject && s.full(r) && r.Header.Get(assistantwire.ExtensionHeader) == "" {
+			if rows := projectContext(r.Context(), s.workspaces, d.ID); len(rows) > 0 {
+				detailPayload = kbwire.ProjectDetail{Detail: d, WorkspaceContext: rows}
+			}
+		}
 		if d.Kind == kb.KindRecording && s.full(r) {
 			explanations, privateAsks := e.Store.ReadPrivateLive(d.ID)
 			if len(explanations) > 0 || len(privateAsks) > 0 {
@@ -273,7 +278,7 @@ func (s *Component) routes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := kb.ValidateTimelineAckPayload(payload); err != nil {
+		if err := kb.ValidateUserUpdatePayload(payload); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
@@ -297,7 +302,7 @@ func (s *Component) routes() {
 			apierr.WriteJSON(w, map[string]any{"id": kb.AgentPlacementID(machine, session), "projects": slugs})
 			return
 		}
-		if (u.ProjectMode != nil || u.SourceURLs != nil) && !s.full(r) {
+		if (u.ProjectMode != nil || u.SummaryPolicy != nil || u.SourceURLs != nil) && !s.full(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-kb_routes.source_settings_forbidden"))
 			return
 		}
@@ -515,6 +520,7 @@ func (s *Component) routes() {
 				return kbDocHiddenForGrant(searchGrant, sensitive, category)
 			})
 		}
+		messages := r.URL.Query().Get("messages") != "0"
 		if r.URL.Query().Get("results") == "1" {
 			type kbSearchResultsResponse struct {
 				Results          []kb.Result `json:"results"`
@@ -527,14 +533,12 @@ func (s *Component) routes() {
 				return filterKBMeetingNo(e, kind, r.URL.Query().Get("meeting_no"), res)
 			}
 			if r.URL.Query().Get("tiered") == "1" {
-				messages := r.URL.Query().Get("messages") != "0"
-				searchCtx, cancelSearch := s.searchContext(r.Context())
+				searchCtx := s.searchContext(r.Context())
 				res, stopReason, stopCause, searchErr := e.SearchTieredResultsContextOutcome(searchCtx, q, kind, messages, 80, skipPath)
 				stopReason = kbwire.NormalizeSearchStop(stopReason)
 				if stopCause != "" {
 					stopCause = kbwire.NormalizeSearchCause(stopCause)
 				}
-				cancelSearch()
 				if r.Context().Err() != nil {
 					return
 				}
@@ -561,7 +565,7 @@ func (s *Component) routes() {
 			}
 			var res []kb.Result
 			var stopReason, stopCause string
-			searchCtx, cancelSearch := s.searchContext(r.Context())
+			searchCtx := s.searchContext(r.Context())
 			if kind == "" && !isExt {
 				res, stopReason, stopCause = e.FindContextOutcome(searchCtx, q, 80)
 			} else { // ranked over every kind (Find's order does not depend on its limit), then filtered
@@ -580,7 +584,6 @@ func (s *Component) routes() {
 			if stopCause != "" {
 				stopCause = kbwire.NormalizeSearchCause(stopCause)
 			}
-			cancelSearch()
 			if r.Context().Err() != nil {
 				return
 			}
@@ -599,11 +602,10 @@ func (s *Component) routes() {
 			})
 			return
 		}
-		messages := r.URL.Query().Get("messages") != "0"
 		var hits []kb.Hit
 		var searchErr error
 		var stopReason, stopCause string
-		searchCtx, cancelSearch := s.searchContext(r.Context())
+		searchCtx := s.searchContext(r.Context())
 		if kind == "" {
 			hits, stopReason, stopCause, searchErr = e.SearchFilteredContextOutcome(searchCtx, q, messages, 60, skipPath)
 		} else {
@@ -613,7 +615,6 @@ func (s *Component) routes() {
 		if stopCause != "" {
 			stopCause = kbwire.NormalizeSearchCause(stopCause)
 		}
-		cancelSearch()
 		if r.Context().Err() != nil {
 			return
 		}

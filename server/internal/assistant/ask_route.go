@@ -55,6 +55,7 @@ type askRoute struct {
 	deliveryFailedAt time.Time // current rung's relay could not be queued; equal to held, so a new rung clears it
 	inTurn           time.Time // held when this rung was shown the card in its turn (cardShownInTurn): heldAsks leaves it out
 	wakeInFlight     bool      // true while an A2A assistant wake carrying this card in-turn is in flight
+	unattended       bool      // an unattended permission stays held through expiry unless its reviewer fails
 	standaloneUntil  time.Time // when a permission with no open to-do becomes answerable in the app
 	// A card that runs past its last rung goes back to its task's supervisor (reminded) and stays there (parked) until
 	reminded, parked bool
@@ -225,7 +226,6 @@ func (s *Service) wasEscalated(ctx context.Context, ix proto.Interaction) bool {
 func userApproval(ix proto.Interaction) string                 { return ownercard.Approval(ix) }
 func permissionClass(ix proto.Interaction) proto.DecisionClass { return ownercard.PermissionClass(ix) }
 func readOnlyCommand(ix proto.Interaction) bool                { return shellread.PermissionCard(ix) }
-func userScreen(ix proto.Interaction) string                   { return ownercard.Screen(ix) }
 func supervisedScreen(ix proto.Interaction) bool               { return ownercard.SupervisedScreen(ix) }
 func safeScreenDialog(ix proto.Interaction) bool               { return ownercard.SafeScreenDialog(ix) }
 
@@ -436,7 +436,7 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 		lead, _ = s.supervisorAboveTask(ctx, t)
 	}
 	if ix.Kind == proto.IxScreen {
-		if s.ixPolicy(ctx, ix).ConfirmOutbound || s.todoPolicy(ctx, t).ConfirmOutbound {
+		if s.ixPolicy(ctx, ix).ConfirmsOutbound() || s.todoPolicy(ctx, t).ConfirmsOutbound() {
 			return nil, "", "", false
 		}
 		if lead == "" || lead == cfg.Main {
@@ -475,7 +475,7 @@ func (s *Service) sideAskSupervisor(ctx context.Context, cfg Settings, t Todo, l
 	if machine == "" || !s.sideSupervisor(ctx, lead) || isFormerMain(cfg, lead) {
 		return false
 	}
-	if _, reports := s.reporterOf(ctx, lead); reports || s.isArchived(lead) {
+	if _, reports := s.reporterOf(ctx, lead); reports || s.archive().Has(lead) {
 		return false
 	}
 	inbox, known := s.inboxOrigin(ctx, machine, lead)
@@ -1253,7 +1253,7 @@ func (e *interactionExpectation) attribute() {
 	}
 }
 func (s *Service) resolveAttributed(ctx context.Context, ix proto.Interaction, r proto.Resolution, remember, steer bool) (bool, error) {
-	// A standalone receipt is itself a turn. Keep manager-only decisions local.
+	// A standalone receipt can start a turn. Keep manager-only decisions local.
 	if ix.ToolName == workCardTool && !workResolutionSends(ix, r) {
 		r.ReceiptMessage, r.AttachReceipt = "", false
 	}
@@ -1265,14 +1265,14 @@ func (s *Service) resolveAttributed(ctx context.Context, ix proto.Interaction, r
 		r.ReceiptMessage = cardreceipt.ForCard(ix, r.ReceiptMessage)
 		r.AttachReceipt = ix.CanAttachReceipt
 	}
-	if !steer || r.ReceiptMessage == "" || r.AttachReceipt {
+	if !steer || r.ReceiptMessage == "" || r.AttachReceipt || ix.Kind == proto.IxPermission && r.Allow != nil && *r.Allow {
 		err := resolve(nil)
-		return err == nil && r.ReceiptMessage != "", err
+		return err == nil && r.ReceiptMessage != "" && (!steer || r.AttachReceipt), err
 	}
 	return s.deliverAttribution(ctx, ix, r.ReceiptMessage, resolve)
 }
 
-// A hook can take the first attempt before release. Local actions and confirmed
+// Allowed tool resolutions stay on the decision; question and plan receipts may need a separate notice.
 func (s *Service) deliverAttribution(ctx context.Context, ix proto.Interaction, msg string, resolve func(func()) error) (bool, error) {
 	sent, err := cardreceipt.Deliver(ctx, ix, msg, resolve, s.call, writeDelivered)
 	if !sent && err == nil {
@@ -1315,6 +1315,10 @@ func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix pr
 		return false, err
 	}
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_supervisor_answered", map[string]any{"by": self, "todo": todo, "card": ix.ID, "kind": ix.Kind, "allow": allow})
+	// Routine permission grants are recorded in the work event audit trail, not todo_decisions.
+	if ix.Kind == proto.IxPermission {
+		return sent, nil
+	}
 	st := s.todoDB()
 	if st == nil || todo == "" {
 		return sent, nil
@@ -1344,6 +1348,10 @@ func (s *Service) answeredScreen(ctx context.Context, todo, self string, ix prot
 		return err
 	}
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_supervisor_answered", map[string]any{"by": self, "todo": todo, "card": ix.ID, "kind": ix.Kind, "option": o.Key})
+	// Only actual agent option questions on screen belong in todo_decisions; permission/trust/command dialogs do not.
+	if !(ownercard.TerminalQuestion(ix) && ownercard.AgentQuestionForOwner(ix)) {
+		return nil
+	}
 	st := s.todoDB()
 	if st == nil || todo == "" {
 		return nil

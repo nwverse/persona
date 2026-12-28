@@ -7,7 +7,7 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, Component, type ErrorInfo, type ReactNode } from "react";
 import { rolePipelineInConversation, rolePipelineVisibleInDock } from "./role-pipeline-open";
 import { assistantEntries, conversationHandedOutIds, entryStatus, isRunningItemActive } from "../../lib/assistant-entries";
-import { withTrayFinished, withTrayRunning } from "../../lib/conversation-tray";
+import { finishedLookups, withTrayFinished, withTrayRunning } from "../../lib/conversation-tray";
 import { tellHubOfKeptRestores } from "../../lib/todo-restore";
 import type { TaskCardMetadata } from "../../lib/task-cards";
 import { directUserInteraction, directUserWaiting, projectDirectWaiting, takeDirectWaitingRequest } from "../../lib/direct-waiting";
@@ -89,8 +89,6 @@ const PlanHandoffs = lazyPage(() => import("./HandoffGroup").then((m) => m.PlanH
 const LoadedTodayCard = lazyPage(() => import("./TodayCard").then((m) => m.TodayCardView));
 import { hasDeferredPlanTasks, type TaskWorkspace } from "../../lib/feed";
 import {} from "../chat/Ultracode";
-export const ParkedTasks = lazyPage(() => import("./ParkedTaskRow").then((m) => m.ParkedTaskRows));
-export const FinishedTasks = lazyPage(() => import("./ParkedTaskRow").then((m) => m.FinishedTaskRows));
 import {} from "../../lib/times";
 import { useStoreRows } from "../../lib/store-rows";
 import { decisionKey, type DecisionCard } from "../../lib/decision-pager";
@@ -100,6 +98,7 @@ import type { WaitReason } from "../../lib/state-labels";
 import { waitOf } from "../../lib/todo-wait-reason";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { useCloseOnBack } from "../../lib/back-close";
+import { rowLoading } from "../../ui/row-loading";
 import { NARROW, PHONE, useMedia } from "../../lib/viewport";
 import { projectConversationTaskTray } from "./conversation-task-tray-placements";
 
@@ -251,7 +250,7 @@ export function PlanCard({ plan }: { plan: TaskPlan }) {
   const [editing, setEditing] = useState(false);
   const [ultraChoice, setUltraChoice] = useState<Record<number, boolean>>({});
   const [workspaceChoice, setWorkspaceChoice] = useState<Record<number, TaskWorkspace>>({});
-  return <AssistantCardBoundary kind="plan" id={plan.id}><Suspense fallback={null}>
+  return <AssistantCardBoundary kind="plan" id={plan.id}><Suspense fallback={rowLoading}>
     <AssistantPlanCard
       plan={plan}
       remember={remember}
@@ -296,7 +295,7 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
     if (item.kind === "plan") {
       const shown = plan ?? itemPlan(item);
       if (!shown) return null;
-      return shown.state === "started" && !hasDeferredPlanTasks(shown) ? <Suspense fallback={null}><PlanHandoffs plan={shown} since={item.at} groupKey={item.id} /></Suspense> : <PlanCard plan={shown} />;
+      return shown.state === "started" && !hasDeferredPlanTasks(shown) ? <Suspense fallback={rowLoading}><PlanHandoffs plan={shown} since={item.at} groupKey={item.id} /></Suspense> : <PlanCard plan={shown} />;
     }
     if (item.kind === "task") return <HandoffFeedRun items={[item]} />;
     if (item.kind === "message" && !cardSent(item) && !cardFiled(item)) return null;
@@ -330,16 +329,16 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
     case "today":
       return <TodayCard body={item.body as unknown as TodayBody} conversation={item.conversation} at={item.at} />;
     case "brief":
-      return <Suspense fallback={null}><BriefCard item={item} /></Suspense>;
+      return <Suspense fallback={rowLoading}><BriefCard item={item} /></Suspense>;
     case "message":
       return item.ref && !isLater ? <MessageCard item={item} /> : null;
     case "inbox_suggestion":
-      return item.ref ? <Suspense fallback={null}><LazyHandoffCard item={item} /></Suspense> : null;
+      return item.ref ? <Suspense fallback={rowLoading}><LazyHandoffCard item={item} /></Suspense> : null;
     case "machine_handoff":
-      return <Suspense fallback={null}><LazyMachineHandoffLine item={item} /></Suspense>;
+      return <Suspense fallback={rowLoading}><LazyMachineHandoffLine item={item} /></Suspense>;
     case "urgent_call":
       // an urgent call (docs/assistant/urgent-call.md): its row, loaded with the first one
-      return <Suspense fallback={null}><LazyUrgentCallLine item={item} /></Suspense>;
+      return <Suspense fallback={rowLoading}><LazyUrgentCallLine item={item} /></Suspense>;
     case "notice": {
       const text = feedNotice(item);
       if (!text) return null;
@@ -576,7 +575,7 @@ function todayWaitingAsks(s: State, waiting: { id: string; title: string }[]): s
 function TodayCard({ body, conversation, at }: { body: TodayBody; conversation: string; at?: string }) {
   // one string, so useStore's compare keeps the card still while nothing it shows changes
   const asks = useStore((s) => (body.waiting?.length ? todayWaitingAsks(s, body.waiting).join(ASK_SEP) : ""));
-  return <AssistantCardBoundary kind="today" id={`${conversation}:${body.date}`}><Suspense fallback={null}>
+  return <AssistantCardBoundary kind="today" id={`${conversation}:${body.date}`}><Suspense fallback={rowLoading}>
     <LoadedTodayCard body={body} conversation={conversation} at={at} waitingAsks={asks ? asks.split(ASK_SEP) : []} />
   </Suspense></AssistantCardBoundary>;
 }
@@ -592,7 +591,7 @@ const LazyUrgentCallLine = lazy(() => import("./UrgentCallLine").then((m) => ({ 
 export const draftTasks = { useTodo, useTaskNow, progressOf, TaskMark, openTask };
 
 export function MessageCard({ item }: { item: FeedItem }) {
-  return <Suspense fallback={null}><LazyMessageDraft item={item} tasks={draftTasks} /></Suspense>;
+  return <Suspense fallback={rowLoading}><LazyMessageDraft item={item} tasks={draftTasks} /></Suspense>;
 }
 
 // ── above the composer ──
@@ -728,15 +727,21 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
     const ran = withTrayRunning(own, hubTray);
     return { ...ran, ...withTrayFinished(ran.entries, hubTray) };
   }, [own, hubTray]);
-  // a Finished row the hub lists whose to-do the bounded list lacks (closed today, made long ago) reads its own row
-  // once (lib/todo-lookup.ts, #32793), loaded off the first screen as the hand-off cards' reads are
-  const missingFinished = useMemo(() => {
+  const listReady = useStore((s) => s.todosLoaded);
+  const finishedOpen = !plain && tray === "finished" && trayAllowed("finished");
+  const pendingFinished = useMemo(() => {
     const known = new Set(todos.map((todo) => todo.id));
-    return unknownFinished.filter((id) => !known.has(id)).join(" ");
-  }, [unknownFinished, todos]);
+    return unknownFinished.some((id) => !clearedFinished.has(id) && !known.has(id));
+  }, [unknownFinished, todos, clearedFinished]);
+  const missingFinished = useMemo(() => finishedLookups(hubTray, unknownFinished, todos, listReady, finishedOpen).join(" "),
+    [hubTray, unknownFinished, todos, listReady, finishedOpen]);
   useEffect(() => {
     if (!missingFinished) return;
-    void import("../../lib/todo-lookup").then(({ lookUpTodo }) => { for (const id of missingFinished.split(" ")) lookUpTodo(id); }, () => {});
+    let cancelled = false;
+    void import("../../lib/todo-lookup").then(({ lookUpTodo }) => {
+      if (!cancelled) for (const id of missingFinished.split(" ")) lookUpTodo(id);
+    }, () => {});
+    return () => { cancelled = true; };
   }, [missingFinished]);
   const directWaiting = main === conversation;
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
@@ -851,7 +856,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   if (entries.verify.length > 0 || tray === "verify") eligible.add("verify");
   if (entries.parked.length > 0 || tray === "parked") eligible.add("parked");
   if (entries.review.length > 0 || tray === "review") eligible.add("review");
-  if (entries.finished.length > 0 || tray === "finished") eligible.add("finished");
+  if (entries.finished.length > 0 || pendingFinished || tray === "finished") eligible.add("finished");
   if (directWaiting && (wrapUp.length > 0 || tray === "wrapup")) eligible.add("wrapup");
   if (summary || tray === "summary") eligible.add("summary");
   const entryKeys: AssistantTray[] = !plain && trayPlacements.showBar

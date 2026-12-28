@@ -2,17 +2,21 @@ package cursor
 
 import (
 	"encoding/json"
+	"errors"
 	"github.com/nwverse/persona/server/internal/agentjson"
+	"io/fs"
 	"net"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 	"mvdan.cc/sh/v3/syntax"
@@ -145,7 +149,9 @@ func cursorACPIsReadonlyInternalReportTool(toolName string) bool {
 // cursorACPReadOnlyBash proves that a Bash command is strictly local and read-only.
 // It reuses inboxLocalReadOnlyBash directly and also permits two benign shell idioms
 // that Cursor models routinely chain with read-only checks: `cd <path-within-cwd>`
-// and literal-only `echo`/`printf` (no expansions, no file-writing redirects).
+// and literal-only `echo`/`printf` (no expansions, no printf -v variable writes, and
+// no file-writing redirects). Working-directory changes are tracked structurally over
+// the AST so commands are validated against every directory they can actually run in.
 func cursorACPReadOnlyBash(cmd, cwd, home string) bool {
 	if localBashReadOnly(home, cmd, cwd, cwd) {
 		return true
@@ -158,8 +164,7 @@ func cursorACPReadOnlyBash(cmd, cwd, home string) bool {
 		return false
 	}
 	astSafe := true
-	var calls []*syntax.CallExpr
-	pipedCalls := make(map[*syntax.CallExpr]bool)
+	callCount := 0
 	syntax.Walk(tree, func(node syntax.Node) bool {
 		if !astSafe || node == nil {
 			return false
@@ -192,17 +197,12 @@ func cursorACPReadOnlyBash(cmd, cwd, home string) bool {
 				astSafe = false
 				return false
 			}
-			if (x.Op == syntax.Pipe || x.Op == syntax.PipeAll) && x.Y != nil {
-				if c, ok := x.Y.Cmd.(*syntax.CallExpr); ok {
-					pipedCalls[c] = true
-				}
-			}
 		case *syntax.CallExpr:
 			if len(x.Assigns) != 0 || len(x.Args) == 0 {
 				astSafe = false
 				return false
 			}
-			calls = append(calls, x)
+			callCount++
 		case *syntax.Redirect:
 		default:
 			astSafe = false
@@ -210,44 +210,166 @@ func cursorACPReadOnlyBash(cmd, cwd, home string) bool {
 		}
 		return astSafe
 	})
-	if !astSafe || len(calls) == 0 || len(calls) > inboxReadOnlyMaxCmds {
+	if !astSafe || callCount == 0 || callCount > inboxReadOnlyMaxCmds {
 		return false
 	}
 
-	effCwd := cwd
-	for _, call := range calls {
-		words, ok := literalOnlyWords(call.Args)
-		if !ok || len(words) == 0 {
+	possibleCwds := []string{cwd}
+	for _, stmt := range tree.Stmts {
+		okCwds, errCwds, ok := cursorACPCheckReadOnlyCmd(stmt.Cmd, possibleCwds, cwd, home, false, false)
+		if !ok {
 			return false
 		}
+		possibleCwds, ok = mergeCursorCwds(okCwds, errCwds)
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+const cursorACPMaxTrackedCwds = 8
+
+func mergeCursorCwds(a, b []string) ([]string, bool) {
+	out := make([]string, 0, len(a)+len(b))
+	add := func(dir string) bool {
+		for _, existing := range out {
+			if existing == dir {
+				return true
+			}
+		}
+		if len(out) >= cursorACPMaxTrackedCwds {
+			return false
+		}
+		out = append(out, dir)
+		return true
+	}
+	for _, d := range a {
+		if !add(d) {
+			return nil, false
+		}
+	}
+	for _, d := range b {
+		if !add(d) {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+// cursorACPCheckReadOnlyCmd evaluates cmd against all possible runtime working
+// directories in inCwds and returns the sets of possible directories when cmd
+// succeeds (okCwds) or fails (errCwds). Pipelines run in subshells so `cd` is
+// rejected inside them; `&&`/`||` and sequential statements propagate both
+// success and failure directory sets so fallback/subsequent commands are checked
+// against every directory they can actually execute in.
+func cursorACPCheckReadOnlyCmd(cmd syntax.Command, inCwds []string, cwd, home string, inPipe, piped bool) (okCwds, errCwds []string, ok bool) {
+	switch x := cmd.(type) {
+	case *syntax.BinaryCmd:
+		if x.X == nil || x.Y == nil || x.X.Cmd == nil || x.Y.Cmd == nil {
+			return nil, nil, false
+		}
+		switch x.Op {
+		case syntax.Pipe, syntax.PipeAll:
+			if _, _, ok := cursorACPCheckReadOnlyCmd(x.X.Cmd, inCwds, cwd, home, true, false); !ok {
+				return nil, nil, false
+			}
+			if _, _, ok := cursorACPCheckReadOnlyCmd(x.Y.Cmd, inCwds, cwd, home, true, true); !ok {
+				return nil, nil, false
+			}
+			return inCwds, inCwds, true
+		case syntax.AndStmt:
+			xOk, xErr, ok := cursorACPCheckReadOnlyCmd(x.X.Cmd, inCwds, cwd, home, inPipe, false)
+			if !ok {
+				return nil, nil, false
+			}
+			yOk, yErr, ok := cursorACPCheckReadOnlyCmd(x.Y.Cmd, xOk, cwd, home, inPipe, false)
+			if !ok {
+				return nil, nil, false
+			}
+			errOut, ok := mergeCursorCwds(xErr, yErr)
+			if !ok {
+				return nil, nil, false
+			}
+			return yOk, errOut, true
+		case syntax.OrStmt:
+			xOk, xErr, ok := cursorACPCheckReadOnlyCmd(x.X.Cmd, inCwds, cwd, home, inPipe, false)
+			if !ok {
+				return nil, nil, false
+			}
+			yOk, yErr, ok := cursorACPCheckReadOnlyCmd(x.Y.Cmd, xErr, cwd, home, inPipe, false)
+			if !ok {
+				return nil, nil, false
+			}
+			okOut, ok := mergeCursorCwds(xOk, yOk)
+			if !ok {
+				return nil, nil, false
+			}
+			return okOut, yErr, true
+		default:
+			return nil, nil, false
+		}
+	case *syntax.CallExpr:
+		words, ok := literalOnlyWords(x.Args)
+		if !ok || len(words) == 0 {
+			return nil, nil, false
+		}
+		wrappedTimeout := false
 		if words[0] == "timeout" {
 			if len(words) < 3 || !timeoutArg.MatchString(words[1]) {
-				return false
+				return nil, nil, false
 			}
+			wrappedTimeout = true
 			words = words[2:]
 		}
 		switch words[0] {
 		case "cd":
-			if len(words) != 2 || strings.TrimSpace(cwd) == "" {
-				return false
+			// Reject timeout-wrapped cd, cd in a pipeline subshell, special/flag operands
+			// (`-` -> $OLDPWD, `--`/`-L`/`-P`/`-e` -> $HOME), and non-directory targets.
+			if wrappedTimeout || inPipe || len(words) != 2 || strings.TrimSpace(cwd) == "" || words[1] == "" || strings.HasPrefix(words[1], "-") {
+				return nil, nil, false
 			}
-			target := resolveCursorACPPath(words[1], effCwd, home)
-			if target == "" || !pathStrictlyWithinDir(target, cwd) || identity.InSpace(target) {
-				return false
+			var targets []string
+			for _, dir := range inCwds {
+				target, ok := resolveCursorWorkspacePath(words[1], dir, home)
+				if !ok || !pathWithinCanonicalDir(target, cwd) || identity.InSpace(target) {
+					return nil, nil, false
+				}
+				if !pathAllowed(home, target, cwd, false) {
+					return nil, nil, false
+				}
+				fi, err := os.Stat(target)
+				if err != nil || !fi.IsDir() {
+					return nil, nil, false
+				}
+				var mergedOK bool
+				targets, mergedOK = mergeCursorCwds(targets, []string{target})
+				if !mergedOK {
+					return nil, nil, false
+				}
 			}
-			if !pathAllowed(home, target, cwd, false) {
-				return false
-			}
-			effCwd = target
-		case "echo", "printf":
+			return targets, inCwds, true
+		case "echo":
 			// All arguments are already proven literal-only with no expansions or write redirects.
-		default:
-			if !localCommandAllowed(home, words[0], words[1:], effCwd, pipedCalls[call]) {
-				return false
+			return inCwds, inCwds, true
+		case "printf":
+			// Reject printf options (notably Bash builtin `printf -v VAR ...`, which assigns
+			// shell variables such as PATH, HOME, or CDPATH without an AST Assign node).
+			if len(words) >= 2 && strings.HasPrefix(words[1], "-") && words[1] != "--" {
+				return nil, nil, false
 			}
+			return inCwds, inCwds, true
+		default:
+			for _, dir := range inCwds {
+				if !localCommandAllowed(home, words[0], words[1:], dir, piped) {
+					return nil, nil, false
+				}
+			}
+			return inCwds, inCwds, true
 		}
+	default:
+		return nil, nil, false
 	}
-	return true
 }
 
 func cursorACPExtractBashCommand(toolInput json.RawMessage) string {
@@ -268,14 +390,8 @@ func cursorACPReadInWorkspaceSafe(toolInput json.RawMessage, cwd, home string) b
 	if rawPath == "" {
 		return false
 	}
-	absPath := resolveCursorACPPath(rawPath, cwd, home)
-	if absPath == "" {
-		return false
-	}
-	if !pathStrictlyWithinDir(absPath, cwd) {
-		return false
-	}
-	if identity.InSpace(absPath) {
+	absPath, ok := resolveCursorWorkspacePath(rawPath, cwd, home)
+	if !ok || !pathWithinCanonicalDir(absPath, cwd) || identity.InSpace(absPath) {
 		return false
 	}
 	return pathAllowed(home, absPath, cwd, false)
@@ -289,54 +405,202 @@ func cursorACPSearchInWorkspaceSafe(toolInput json.RawMessage, cwd, home string)
 	if rawPath == "" {
 		return pathAllowed(home, cwd, cwd, true)
 	}
-	absPath := resolveCursorACPPath(rawPath, cwd, home)
-	if absPath == "" || !pathStrictlyWithinDir(absPath, cwd) || identity.InSpace(absPath) {
+	absPath, ok := resolveCursorWorkspacePath(rawPath, cwd, home)
+	if !ok || !pathWithinCanonicalDir(absPath, cwd) || identity.InSpace(absPath) {
 		return false
 	}
 	return pathAllowed(home, absPath, cwd, true)
 }
 
-func resolveCursorACPPath(rawPath, cwd, home string) string {
+func joinRawPath(base, rel string) string {
+	if strings.HasSuffix(base, string(filepath.Separator)) || (runtime.GOOS == "windows" && strings.HasSuffix(base, "/")) {
+		return base + rel
+	}
+	return base + string(filepath.Separator) + rel
+}
+
+func expandHomeRaw(p, home string) string {
+	if home == "" {
+		return p
+	}
+	if p == "~" {
+		return home
+	}
+	if rest, ok := strings.CutPrefix(p, "~/"); ok {
+		return joinRawPath(home, rest)
+	}
+	if (runtime.GOOS == "windows" || proto.WindowsPath(home)) && strings.HasPrefix(p, `~\`) {
+		return joinRawPath(home, p[2:])
+	}
+	return p
+}
+
+func joinCursorACPRawPath(rawPath, cwd, home string) string {
 	p := strings.TrimSpace(rawPath)
 	if p == "" || truncatedCommandNoteRe.MatchString(p) || shellcmd.HostMisreads(p) { // Windows: /c/Users is not under cwd
 		return ""
 	}
-	p = proto.ExpandHome(p, home)
+	p = expandHomeRaw(p, home)
 	if !filepath.IsAbs(p) {
 		if strings.TrimSpace(cwd) == "" {
 			return ""
 		}
-		p = filepath.Join(cwd, p)
+		if runtime.GOOS == "windows" && localpath.IsWinDriveRooted(p) {
+			vol := filepath.VolumeName(cwd)
+			if vol == "" {
+				return ""
+			}
+			return vol + p
+		}
+		return joinRawPath(cwd, p)
+	}
+	return p
+}
+
+func resolveCursorACPPath(rawPath, cwd, home string) string {
+	p := joinCursorACPRawPath(rawPath, cwd, home)
+	if p == "" {
+		return ""
 	}
 	return filepath.Clean(p)
+}
+
+func resolveCursorWorkspacePath(rawPath, cwd, home string) (string, bool) {
+	raw := joinCursorACPRawPath(rawPath, cwd, home)
+	if raw == "" {
+		return "", false
+	}
+	return resolveCursorContainmentPath(raw)
+}
+
+func pathWithinCanonicalDir(resolvedTarget, dir string) bool {
+	if resolvedTarget == "" || dir == "" {
+		return false
+	}
+	realDir, ok := resolveCursorContainmentPath(dir)
+	if !ok {
+		return false
+	}
+	return localpath.Within(resolvedTarget, realDir)
 }
 
 func pathStrictlyWithinDir(target, dir string) bool {
 	if target == "" || dir == "" {
 		return false
 	}
-	cleanTarget := filepath.Clean(target)
-	cleanDir := filepath.Clean(dir)
-	rel, err := filepath.Rel(cleanDir, cleanTarget)
-	if err != nil {
+	realTarget, ok := resolveCursorContainmentPath(target)
+	if !ok {
 		return false
 	}
-	if rel == "." {
-		return true
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return false
-	}
-	// Also check symlink-resolved targets when both exist on disk.
-	realDir, err1 := filepath.EvalSymlinks(cleanDir)
-	realTarget, err2 := filepath.EvalSymlinks(cleanTarget)
-	if err1 == nil && err2 == nil {
-		r, rerr := filepath.Rel(realDir, realTarget)
-		if rerr != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) || filepath.IsAbs(r) {
-			return false
+	return pathWithinCanonicalDir(realTarget, dir)
+}
+
+func hasRemainingPathComponent(pending []string) bool {
+	for _, seg := range pending {
+		if seg != "" {
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+// resolveCursorContainmentPath walks raw component-by-component, following symlinks and Windows
+// directory junctions before applying ".." segments so lexical cleanup never disagrees with the OS
+// target. Once a component does not exist on disk, any subsequent ".." fails closed rather than
+// collapsing across an unresolved path. Link loops, non-directory traversal, unreadable components,
+// and NUL bytes also fail closed.
+func resolveCursorContainmentPath(raw string) (string, bool) {
+	if raw == "" || strings.ContainsRune(raw, 0) {
+		return "", false
+	}
+	p := raw
+	if runtime.GOOS == "windows" {
+		norm, ok := localpath.NormalizeWinLinkTarget(p)
+		if !ok {
+			return "", false
+		}
+		p = norm
+	}
+	if !filepath.IsAbs(p) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", false
+		}
+		if runtime.GOOS == "windows" && localpath.IsWinDriveRooted(p) {
+			vol := filepath.VolumeName(wd)
+			if vol == "" {
+				return "", false
+			}
+			p = vol + p
+		} else {
+			p = wd + string(filepath.Separator) + p
+		}
+	}
+	vol := filepath.VolumeName(p)
+	done := vol + string(filepath.Separator)
+	pending := localpath.SplitPath(p[len(vol):])
+	links := 0
+	unresolved := false
+	for len(pending) > 0 {
+		c := pending[0]
+		pending = pending[1:]
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			if unresolved {
+				return "", false
+			}
+			done = filepath.Dir(done)
+			continue
+		}
+		if unresolved {
+			done = filepath.Join(done, c)
+			continue
+		}
+		next := filepath.Join(done, c)
+		if runtime.GOOS == "windows" && strings.Contains(c, "~") {
+			next = localpath.LongPath(next)
+		}
+		st, err := os.Lstat(next)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				unresolved = true
+				done = next
+				continue
+			}
+			return "", false
+		}
+		target, isLink, err := localpath.ReadPathLink(next, st, len(pending) == 0)
+		if err != nil {
+			return "", false
+		}
+		if isLink {
+			if links++; links > localpath.MaxLinks {
+				return "", false
+			}
+			if filepath.IsAbs(target) {
+				if runtime.GOOS == "windows" {
+					normTarget, ok := localpath.NormalizeWinLinkTarget(target)
+					if !ok {
+						return "", false
+					}
+					target = normTarget
+				}
+				v := filepath.VolumeName(target)
+				done, target = v+string(filepath.Separator), target[len(v):]
+			} else if runtime.GOOS == "windows" && localpath.IsWinDriveRooted(target) {
+				done = filepath.VolumeName(done) + string(filepath.Separator)
+			}
+			pending = append(localpath.SplitPath(target), pending...)
+			continue
+		}
+		if !st.IsDir() && hasRemainingPathComponent(pending) {
+			return "", false
+		}
+		done = next
+	}
+	return filepath.Clean(localpath.StripWinExtendedPath(done)), true
 }
 
 func cursorCLIRulesMatch(rules []string, toolName string, toolInput json.RawMessage, cwd, home string, requireAllSegments bool) bool {

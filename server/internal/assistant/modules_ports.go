@@ -223,7 +223,7 @@ func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodo
 	for _, t := range p.s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil }) {
 		st := taskState(t, p.s.taskAgentsIn(ctx, t, lists))
 		out = append(out, modapi.BriefTodoProgress{
-			ID: t.ID, Title: t.Title, Stage: t.Stage, StageKind: t.StageKind,
+			ID: t.ID, Title: t.Title, Stage: t.displayStage(currentDelivery(t)), StageKind: t.StageKind,
 			CreatedAt: t.CreatedAt, Active: st == "working" || st == "waiting", // under way either way (#3274)
 		})
 	}
@@ -337,7 +337,7 @@ func (h secondOpinionHost) IsolatedSpace(ctx context.Context, machine, session s
 	space, ok := h.s.selfSpace(ctx, session)
 	_, guest, err := h.s.guestOf(ctx, machine, session)
 	p := h.s.trackPolicy(ctx, space)
-	return ok && space != "" && err == nil && !guest && h.s.spaceMachineAllowed(ctx, h.s.settings(ctx), machine, session) && p.NoKBWrite && p.ConfirmOutbound
+	return ok && space != "" && err == nil && !guest && h.s.spaceMachineAllowed(ctx, h.s.settings(ctx), machine, session) && p.DeniesKBWrite() && p.ConfirmsOutbound()
 }
 func (h secondOpinionHost) OwnerTurn(ctx context.Context, machine, session string) bool {
 	return h.s.verifiedOwnerRequestTurn(ctx, machine, session)
@@ -706,7 +706,7 @@ func (h webPublishHost) AgentTodoLinks(ctx context.Context, machine, session, cw
 			sup = t.Supervision.Supervisor
 		}
 		if t.PlanID != "" {
-			plans, err := h.s.taskPlanMap(ctx, []string{t.PlanID})
+			plans, err := h.s.planReads().byID(ctx, []string{t.PlanID})
 			if err != nil {
 				return nil, err
 			}

@@ -12,6 +12,7 @@ import {
   partitionPendingForRender,
   promoteDequeuedToHandoff,
   removeWithdrawnQueuedIds,
+  withWaitingInputs,
   setQueuedRemoving,
   type HandoffTrackable,
 } from "./queue-handoff";
@@ -265,7 +266,7 @@ describe("ChatView queue-to-turn handoff continuity", () => {
       capabilities: { send: true, queue_edit: true },
       queued: ["First"],
     } as Session;
-    const edit = vi.fn(async () => ({ queue: [] }));
+    const edit = vi.fn(async () => ({ queue: ["First"] }));
     await act(async () => root.render(
       <QueuePanel
         session={s}
@@ -465,5 +466,24 @@ describe("ChatView queue-to-turn handoff continuity", () => {
     expect(host.querySelectorAll("[data-queue-row]")).toHaveLength(0);
     expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(0);
     expect(host.querySelector("[data-message-feedback]")).toBeNull();
+  });
+});
+
+describe("withWaitingInputs", () => {
+  const waiting = [{ client_msg_id: "here", text: "A" }, { client_msg_id: "elsewhere", text: "B" }];
+  const here = { id: "here", raw: "A", posting: false }, typed = { id: "typed", raw: "T", posting: false }, next = { id: "next", raw: "N", posting: true };
+
+  it("lists what waits from another device, between what was typed and what is being sent", () => {
+    expect(withWaitingInputs([typed, here, next], waiting, new Set(["typed", "here", "next"])).map((p) => [p.id, p.raw]))
+      .toEqual([["typed", "T"], ["here", "A"], ["elsewhere", "B"], ["next", "N"]]);
+  });
+
+  it("marks a local row named by the server's waiting list as queued and adds nothing already drawn or taken back", () => {
+    const own = [typed, here];
+    const marked = withWaitingInputs(own, waiting, new Set(["here", "elsewhere"]));
+    expect(marked.map((p) => [p.id, p.raw, "queued" in p ? p.queued : undefined])).toEqual([["typed", "T", undefined], ["here", "A", true]]);
+    expect("queued" in here).toBe(false);
+    expect(withWaitingInputs(own, [{ client_msg_id: "elsewhere", text: "B" }], new Set(["here", "elsewhere"]))).toBe(own);
+    expect(withWaitingInputs(own, undefined, new Set())).toBe(own);
   });
 });

@@ -76,6 +76,7 @@ func (h knowledgeHost) PurposeModel(id string) *ai.Client { return h.s.models().
 func (h knowledgeHost) ExtensionGrant(ctx context.Context, ext string) knowledge.DocGrant {
 	return h.s.extensionGrantOf(ctx, ext)
 }
+
 func (h knowledgeHost) OpenTodoProjects(ctx context.Context) ([]string, error) {
 	return h.s.openTodoProjects(ctx)
 }
@@ -94,13 +95,15 @@ func (h knowledgeHost) EveningClock() (int, int) {
 	defer cancel()
 	return h.s.schedule().EveningClock(ctx)
 }
-func (h knowledgeHost) FinalPasses(ctx context.Context)               { h.s.finalPasses(ctx) }
-func (h knowledgeHost) HubSweep(*kb.Engine)                           {}
-func (h knowledgeHost) MeetingRoomsSweep(context.Context, *kb.Engine) {}
-func (h knowledgeHost) MinutesDaysNow() int                           { return h.s.minutesDaysNow() }
-func (h knowledgeHost) RecordingAudioDaysNow() int                    { return h.s.recordingAudioDaysNow() }
+func (h knowledgeHost) FinalPasses(ctx context.Context) { h.s.finalPasses(ctx) }
+func (h knowledgeHost) HubSweep(*kb.Engine)             {}
+func (h knowledgeHost) MeetingRoomsSweep(ctx context.Context, e *kb.Engine) {
+	h.s.RecordingRuntime().SweepRooms(ctx, e)
+}
+func (h knowledgeHost) MinutesDaysNow() int        { return h.s.minutesDaysNow() }
+func (h knowledgeHost) RecordingAudioDaysNow() int { return h.s.recordingAudioDaysNow() }
 func (h knowledgeHost) RecordingHook(e *kb.Engine) {
-	if h.s.recordingModuleOn() && e != nil {
+	if h.RecordingModuleOn() && e != nil {
 		// Candidate mode owns minutes, titles, recaps and meeting events in its own process. The provider still keeps
 		// Core summary/audio capabilities and gives KB a non-nil module-present state for retention semantics.
 		runtime := h.s.RecordingRuntime()
@@ -109,10 +112,10 @@ func (h knowledgeHost) RecordingHook(e *kb.Engine) {
 		})
 	}
 }
-func (h knowledgeHost) RecordingOn() bool                                                   { return h.s.recordingModuleOn() }
-func (h knowledgeHost) RecordingRoutes(func(http.ResponseWriter, *http.Request) *kb.Engine) {}
-func (h knowledgeHost) RecordingTextDaysNow() int                                           { return h.s.recordingTextDaysNow() }
-func (h knowledgeHost) RecordingWait(d time.Duration)                                       { h.s.recordingWait(d) }
+func (h knowledgeHost) RecordingOn() bool           { return h.s.recordingModuleOn() }
+func (h knowledgeHost) RecordingModuleOn() bool     { return h.s.RecordingRuntime().ModuleOn() }
+func (h knowledgeHost) RecordingTextDaysNow() int   { return h.s.recordingTextDaysNow() }
+func (h knowledgeHost) RecordingWait(time.Duration) {}
 func (h knowledgeHost) TranscriptionReadyCached() bool {
 	return h.s.transcriptionReady.CachedMeeting(h.s.transcriptionSource())
 }
@@ -138,15 +141,19 @@ func (h knowledgeHost) HistoryNotice(ctx context.Context, title, body string) {
 		held: res.Held, heldReason: res.Reason, deliveryFailed: err != nil, deliveryReason: reason})
 }
 func (h knowledgeHost) OutageNotice(ctx context.Context, id, title, body string) error {
-	cfg := h.s.settings(ctx)
-	res, err := h.s.pushResult(withCard(ctx, cardKBOutage), Notification{
+	return h.s.ownerNotice(ctx, cardKBOutage, id, title, body, "kb-outage:"+id, deeplink.Knowledge(""))
+}
+
+// ownerNotice pushes and records a P1 notice. An app that cannot open link opens the main conversation.
+func (s *Service) ownerNotice(ctx context.Context, source, id, title, body, related, link string) error {
+	cfg := s.settings(ctx)
+	res, err := s.pushResult(withCard(ctx, source), Notification{
 		ID: id, Subtitle: "Persona", DeviceID: cfg.MachineID, SessionID: cfg.Main,
-		Title: title, Body: body, Level: "P1", RelatedKey: "kb-outage:" + id,
-		Link: deeplink.Knowledge(""),
+		Title: title, Body: body, Level: "P1", RelatedKey: related, Link: link,
 	})
 	if err == nil {
-		h.s.recordNotification(ctx, notificationEntry{id: id, pushLevel: "P1", kind: assistantwire.NotificationKindNotifyUser,
-			source: cardKBOutage, title: title, body: body, machineID: cfg.MachineID, sessionID: cfg.Main,
+		s.recordNotification(ctx, notificationEntry{id: id, pushLevel: "P1", kind: assistantwire.NotificationKindNotifyUser,
+			source: source, title: title, body: body, machineID: cfg.MachineID, sessionID: cfg.Main,
 			held: res.Held, heldReason: res.Reason})
 	}
 	return err

@@ -95,6 +95,30 @@ func HandBackDirectionTasks[T any](
 	return moved
 }
 
+// RecordPromotedDirection updates the direction map entry for a newly promoted resident conversation,
+// returning the previously ended timestamp and updated view fields.
+func RecordPromotedDirection[D any](
+	m map[string]*D,
+	id, machine, project, title, by string,
+	now time.Time,
+	makeNew func() *D,
+	isOutside func(*D) bool,
+	fields func(*D) (machineID *string, endedAt, lastEndedAt **time.Time, at *time.Time, byField *string, convOnly *bool, proj, name, nameBy *string),
+	clipTitle func(string) string,
+) (prev time.Time, outProject, outBy string, outAt time.Time) {
+	if m[id] == nil {
+		m[id] = makeNew()
+	}
+	d := m[id]
+	machineID, endedAt, lastEndedAt, at, byField, convOnly, proj, name, nameBy := fields(d)
+	prev = PromoteDirectionRecord(isOutside(d), machineID, endedAt, lastEndedAt, at, byField, convOnly, machine, by, now)
+	*proj = cmp.Or(project, *proj)
+	if t := clipTitle(title); t != "" && *name == "" {
+		*name, *nameBy = t, by
+	}
+	return prev, *proj, *byField, *at
+}
+
 // ClearEndedDirectionLabels clears explicit direction_id labels left on open unsupervised to-dos after a direction ends.
 func ClearEndedDirectionLabels(ctx context.Context, id, shortID string, ops DirectionTodoOps) {
 	if ops.ensureLoaded(ctx) != nil {
@@ -184,6 +208,76 @@ func BackfillPromotedDirectionTodos(
 		}
 		ClaimPromotedDirectionTodos(ctx, id, shortID(id), prevEnded, at, true, ops)
 	}
+}
+
+// TaskKeepsConversation reports whether task t should stay grouped under live side conversation origin:
+// if origin still actively supervises t (e.g. after a non-destructive unpin) it stays; otherwise an ended
+// direction record hands older tasks back to main while allowing newer tasks from that chat to stay.
+func TaskKeepsConversation(
+	origin, taskOrigin, effectiveDir, main, owner string,
+	leads []string,
+	createdAt time.Time,
+	directionEnded func(id string) (hasRecord bool, endedAt *time.Time),
+) bool {
+	if owner == origin && origin != "" && origin != main {
+		return true
+	}
+	for _, id := range [...]string{origin, taskOrigin, effectiveDir} {
+		if id == "" || id == main || slicesContains(leads, id) {
+			continue
+		}
+		if has, endedAt := directionEnded(id); has && (endedAt == nil || !createdAt.After(*endedAt)) {
+			return false
+		}
+	}
+	return true
+}
+
+// OfferList builds the sorted active offer view slice for OfferRoutes.
+func OfferList[T any, V any](offers map[string]T, current func(T) bool, makeView func(string, T) V, compare func(V, V) int) []V {
+	list := make([]V, 0, len(offers))
+	for id, o := range offers {
+		if current(o) {
+			list = append(list, makeView(id, o))
+		}
+	}
+	slicesSortFunc(list, compare)
+	return list
+}
+
+func slicesSortFunc[S ~[]E, E any](x S, cmp func(a, b E) int) {
+	for i := 1; i < len(x); i++ {
+		for j := i; j > 0 && cmp(x[j], x[j-1]) < 0; j-- {
+			x[j], x[j-1] = x[j-1], x[j]
+		}
+	}
+}
+
+// FinishPinPromotion claims promoted to-dos and triggers tree and direction refreshes after pinning promotes a leader.
+func FinishPinPromotion(ctx context.Context, id, shortID string, prev time.Time, ops DirectionTodoOps, treeSoon, dirsSoon func()) {
+	ClaimPromotedDirectionTodos(ctx, id, shortID, prev, time.Time{}, false, ops)
+	treeSoon()
+	dirsSoon()
+}
+
+// PromoteDirectionRecord updates or initializes a direction record when promoted to a resident leader,
+// returning the prior EndedAt fence if it was previously ended.
+func PromoteDirectionRecord(
+	outside bool,
+	machine *string,
+	endedAt, lastEndedAt **time.Time,
+	at *time.Time,
+	by *string,
+	conversationOnly *bool,
+	newMachine, userBy string,
+	now time.Time,
+) time.Time {
+	if !outside && *machine == "" && newMachine != "" {
+		*machine = newMachine
+	}
+	prev := ReopenDirectionFence(endedAt, lastEndedAt, at, now, true)
+	*by, *conversationOnly = userBy, false
+	return prev
 }
 
 // ReopenDirectionFence updates a direction's prior-end fence and clears EndedAt when an ended direction becomes active

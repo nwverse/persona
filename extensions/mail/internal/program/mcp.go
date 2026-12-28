@@ -1,6 +1,7 @@
 package program
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -39,6 +40,12 @@ func textResult(text string, failed bool) toolResult {
 func (s *Service) Call(ctx context.Context, name string, args json.RawMessage, approve func(ctx context.Context, summary string, input json.RawMessage) bool) toolResult {
 	switch name {
 	case ToolAccounts:
+		if len(bytes.TrimSpace(args)) > 0 {
+			var req struct{}
+			if err := portable.DecodeStrictJSON(args, &req, true); err != nil {
+				return textResult("invalid arguments: "+err.Error(), true)
+			}
+		}
 		accounts, err := s.ListAccounts()
 		if err != nil {
 			return textResult(err.Error(), true)
@@ -51,6 +58,26 @@ func (s *Service) Call(ctx context.Context, name string, args json.RawMessage, a
 			fmt.Fprintf(&b, "- %s (%s), provider %s, address %s\n", a.Name, a.ID, a.Provider, a.Email)
 		}
 		return textResult(strings.TrimSpace(b.String()), false)
+
+	case ToolMailboxes:
+		var req struct {
+			AccountID string `json:"account_id"`
+		}
+		if err := portable.DecodeStrictJSON(args, &req, true); err != nil || strings.TrimSpace(req.AccountID) == "" {
+			return textResult("account_id is required", true)
+		}
+		boxes, err := s.Mailboxes(ctx, req.AccountID)
+		if err != nil {
+			return textResult(toolError(ctx, err), true)
+		}
+		if len(boxes) == 0 {
+			return textResult("No selectable mailboxes.", false)
+		}
+		var b strings.Builder
+		for _, box := range boxes {
+			fmt.Fprintf(&b, "- mailbox=%q role=%q unseen=%d total=%d\n", box.Name, box.Role, box.Unseen, box.Total)
+		}
+		return textResult(b.String(), false)
 
 	case ToolSearch:
 		res, err := s.search(ctx, args)
@@ -85,53 +112,33 @@ func (s *Service) Call(ctx context.Context, name string, args json.RawMessage, a
 			fmt.Fprintf(&b, "uid_validity=%d\n", res.UIDValidity)
 		}
 		if res.HeadersOnly {
-			b.WriteString("(The server's search found nothing for this query (some servers, such as NetEase 163, do not search " +
-				"at all), so subjects, senders and recipients were matched here instead; that does not look into message bodies.)\n")
+			b.WriteString("(For at least one mailbox, subjects, senders and recipients were matched here. This does not look into message bodies.)\n")
 		}
 		return textResult(b.String(), false)
 
 	case ToolRead:
 		var req struct {
-			AccountID string `json:"account_id"`
-			UID       uint32 `json:"uid"`
-			Mailbox   string `json:"mailbox"`
+			AccountID   string `json:"account_id"`
+			UID         uint32 `json:"uid"`
+			Mailbox     string `json:"mailbox"`
+			UIDValidity uint32 `json:"uid_validity"`
+			Part        string `json:"part"`
+			Offset      int    `json:"offset"`
 		}
-		if err := json.Unmarshal(args, &req); err != nil {
+		if err := portable.DecodeStrictJSON(args, &req, true); err != nil {
 			return textResult("invalid arguments: "+err.Error(), true)
 		}
-		msg, err := s.GetMessage(ctx, req.AccountID, req.UID, req.Mailbox)
+		if req.UID == 0 || strings.TrimSpace(req.AccountID) == "" {
+			return textResult("account_id and a positive uid are required", true)
+		}
+		if req.Part != "" && req.Part != "text" && req.Part != "html" {
+			return textResult("part must be text or html", true)
+		}
+		msg, err := s.GetMessageWithValidity(ctx, req.AccountID, req.UID, req.Mailbox, req.UIDValidity)
 		if err != nil {
 			return textResult(toolError(ctx, err), true)
 		}
-		var b strings.Builder
-		fmt.Fprintf(&b, "From: %s <%s>\n", msg.From.Name, msg.From.Email)
-		fmt.Fprintf(&b, "To: %s\n", formatAddresses(msg.To))
-		if len(msg.Cc) > 0 {
-			fmt.Fprintf(&b, "Cc: %s\n", formatAddresses(msg.Cc))
-		}
-		fmt.Fprintf(&b, "Date: %s\nSubject: %s\nMessage-ID: <%s>\n", msg.Date, msg.Subject, msg.MessageID)
-		if msg.InReplyTo != "" {
-			fmt.Fprintf(&b, "In-Reply-To: <%s>\n", msg.InReplyTo)
-		}
-		if len(msg.References) > 0 {
-			fmt.Fprintf(&b, "References: %s\n", strings.Join(wrapIDs(msg.References), " "))
-		}
-		if len(msg.Attachments) > 0 {
-			b.WriteString("Attachments:\n")
-			for _, att := range msg.Attachments {
-				fmt.Fprintf(&b, "- %s (%s, %d bytes) id=%s\n", att.Filename, att.Mime, att.Size, att.ID)
-			}
-		}
-		b.WriteString("\n")
-		body := msg.Text
-		if strings.TrimSpace(body) == "" {
-			body = stripHTML(msg.HTML)
-		}
-		b.WriteString(strings.TrimSpace(body))
-		if msg.HTML != "" && msg.Text != "" {
-			b.WriteString("\n\n[An HTML version of this message also exists.]")
-		}
-		return textResult(b.String(), false)
+		return readMessage(msg, req.Part, req.Offset)
 
 	case ToolSaveAttachment:
 		// Only a caller with no node of its own gets here (the node on the agent's machine answers it otherwise).
@@ -157,6 +164,20 @@ func toolError(ctx context.Context, err error) string {
 	if errors.As(err, &unreachable) {
 		return i18n.Localize(unreachable, i18n.From(ctx))
 	}
+	var tooLarge *MessageTooLargeError
+	if errors.As(err, &tooLarge) {
+		return i18n.Localize(localizedMessageTooLarge{tooLarge}, i18n.From(ctx))
+	}
+	if errors.Is(err, ErrMessageTooLarge) {
+		return i18n.Localize(localizedMessageTooLarge{&MessageTooLargeError{Limit: portable.MaxMessageBytes}}, i18n.From(ctx))
+	}
+	if errors.Is(err, ErrAttachmentTooLarge) {
+		return i18n.Localize(localizedAttachmentTooLarge{err}, i18n.From(ctx))
+	}
+	var validity *UIDValidityError
+	if errors.As(err, &validity) {
+		return validity.Code() + ": " + validity.Error()
+	}
 	return err.Error()
 }
 
@@ -172,7 +193,7 @@ func (s *Service) search(ctx context.Context, args json.RawMessage) (*ListResult
 		Limit     int    `json:"limit"`
 		BeforeUID uint32 `json:"before_uid"`
 	}
-	if err := json.Unmarshal(args, &req); err != nil {
+	if err := portable.DecodeStrictJSON(args, &req, true); err != nil {
 		return nil, fmt.Errorf("invalid arguments: %w", err)
 	}
 	if req.Limit == 0 {

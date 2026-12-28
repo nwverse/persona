@@ -43,7 +43,7 @@ import { machineStartBlocked, planOffersUltracode, ULTRACODE_FEATURE } from "../
 import { CardHead, CardQuestion } from "../../ui/CardHead";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
-import { UltracodeChip } from "../chat/Ultracode";
+import { UltracodeChip } from "../chat/UltracodeChip";
 import { formatList, t } from "../../i18n";
 import { lazyPage } from "../../lib/lazy-page";
 import { TaskWorkspaceEditor, TaskWorkspaceLine } from "./TaskWorkspace";

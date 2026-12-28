@@ -26,6 +26,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -137,7 +138,7 @@ func TestLiveWindowsHerdrStart(t *testing.T) {
 		n.home, n.dir, n.bin = home, dir, bin
 		n.hosts = herdrHosts(c)
 		n.shellSettled, n.readyPoll = false, 0 // the production waits for the fresh shell and for claude
-		n.panes, n.panePIDs, n.modes, n.driving = map[string]string{}, map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
+		n.panePIDs, n.modes, n.driving = map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
 		n.files, n.metas, n.bgScans = map[string]*transcript.File{}, map[string]quickMeta{}, map[string]*bgScan{}
 		ctx, cancel := context.WithCancel(context.Background())
 		n.firstPromptParent = ctx
@@ -278,7 +279,7 @@ func TestLiveWindowsHerdrStart(t *testing.T) {
 			}
 			settings, hooks := n.claudeStartSettings(ctx, "gw8107", "claude", cwd)
 			spec := claudeLaunch{Launcher: "gw8107", Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks), Plugins: n.claudeLoadsPlugins(ctx)}
-			line := n.claudeCommandLine(spec, "--session-id "+id, shellQuote)
+			line := termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, spec, "--session-id "+id, shellQuote)
 			shells := n.startPaneShells(ctx, launch, created)
 			t.Logf("pane shells: %q", shells)
 			if !powerShellPane(shells...) {

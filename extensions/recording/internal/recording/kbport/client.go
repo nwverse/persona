@@ -33,6 +33,7 @@ const (
 	pathReadPart     = "/recording/kbdoc/read-part"
 	pathReadBook     = "/recording/kbdoc/read-book"
 	pathList         = "/recording/kbdoc/list"
+	pathCalendar     = "/recording/kbdoc/calendar"
 	pathAuxRead      = "/recording/kbdoc/aux/read"
 	pathAuxWrite     = "/recording/kbdoc/aux/write"
 	pathDayAudioRead = "/recording/kbdoc/day-audio/read"
@@ -43,6 +44,12 @@ const (
 	defaultDialWait  = 5 * time.Second
 	defaultCallWait  = 30 * time.Second
 	bridgeHost       = "persona-recording-kb"
+)
+
+// What the owner set of the knowledge base, as the host tells it beside the store port's own codes.
+const (
+	CodeReadOnly = "kb_read_only"
+	CodeOff      = "kb_disabled"
 )
 
 // ErrConfigMissing means the run was not granted the KB bridge.
@@ -199,7 +206,9 @@ func (c *Client) call(ctx context.Context, path string, request, response any) e
 			status: res.StatusCode, code: wireErr.Error,
 			field: wireErr.Field, message: wireErr.Message,
 		}
-		switch kbdoc.ErrorCode(wireErr.Error) {
+		switch code := kbdoc.ErrorCode(wireErr.Error); code {
+		case CodeReadOnly, CodeOff:
+			typed.docErr = &kbdoc.Error{Code: kbdoc.CodeUnavailable, Message: wireErr.Message}
 		case kbdoc.CodeInvalidParams, kbdoc.CodeNotFound, kbdoc.CodeConflict, kbdoc.CodeUnavailable:
 			typed.docErr = &kbdoc.Error{
 				Code: kbdoc.ErrorCode(wireErr.Error), Field: wireErr.Field, Message: wireErr.Message,
@@ -328,6 +337,30 @@ func (c *Client) List(ctx context.Context, query kbdoc.ListQuery) (kbdoc.ListPag
 	var out kbdoc.ListPage
 	err := c.call(ctx, pathList, query, &out)
 	return out, err
+}
+
+// CalendarEntry is a calendar event or an imported meeting of the knowledge base.
+type CalendarEntry = recwire.CalendarEntry
+
+// CalendarReader is the optional read of the knowledge base's calendar. *Client implements it; an older host refuses.
+type CalendarReader interface {
+	// CalendarEntries lists the calendar events, then the imported meetings, that start in [from, to) or are still
+	// going on at from.
+	CalendarEntries(ctx context.Context, from, to time.Time) ([]CalendarEntry, error)
+}
+
+var _ CalendarReader = (*Client)(nil)
+
+// CalendarEntries reads the knowledge base's calendar.
+func (c *Client) CalendarEntries(ctx context.Context, from, to time.Time) ([]CalendarEntry, error) {
+	var out struct {
+		Entries []CalendarEntry `json:"entries"`
+	}
+	err := c.call(ctx, pathCalendar, struct {
+		From time.Time `json:"from"`
+		To   time.Time `json:"to"`
+	}{from, to}, &out)
+	return out.Entries, err
 }
 
 type auxRequest struct {

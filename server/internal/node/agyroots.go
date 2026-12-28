@@ -71,7 +71,7 @@ func (n *Node) localAgyRuntimes() []*runtimeConn {
 	var out []*runtimeConn
 	for _, h := range conns {
 		h.mu.Lock()
-		ok := h.ready && h.daemon == "" && !h.hello.Caps.RemoteAgent && (h.hello.Agent == agyAgent || (h.hello.Agent == "" && h.hello.Runtime == agyAgent))
+		ok := h.ready && agy.IsLocalCompactionRuntime(h.hello.Agent, h.hello.Runtime, h.daemon, h.hello.Caps.RemoteAgent)
 		h.mu.Unlock()
 		if ok {
 			out = append(out, h)
@@ -142,7 +142,7 @@ func (n *Node) agyRootKnownFor(conversation string) string {
 func (n *Node) agyScanRoots() bool {
 	var reported []agy.ReportedPane
 	n.mu.Lock()
-	for _, agents := range n.hostAgents {
+	for _, agents := range n.hostBook.AllAgents() {
 		for _, a := range agents {
 			if a.Agent != agyAgent || a.PaneID == "" {
 				continue

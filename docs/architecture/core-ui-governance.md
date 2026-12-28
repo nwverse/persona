@@ -232,6 +232,13 @@ extension commands use their host's existing registration and enablement mechani
 project a placement, require explicit enablement before exposing a new optional entry. Do not add a
 parallel preferences store, protocol or client state machine.
 
+One existing entry's default follows the user's computers instead of the catalog (#42489, an explicit default change under
+super rule 7). `core/agents.directory-bots`, the Bots section of the Agents list on Android, stays hidden in the catalog,
+and the server shows it to an owner who chose nothing for it while one of their computers lists a bot's chat
+([Optional UI placements](../protocol/protocol.md#optional-ui-placements)). It is content with a place of its own: it takes
+none of the toolbar places that its region's budget counts, and it draws nothing without a bot. This gives new entries no
+other start than hidden, and no control may use it.
+
 ### Parent gates
 
 A managed region, or one entry in a region, may declare the feature or optional module that currently keeps it
@@ -491,12 +498,11 @@ Apple shell placement is split into a pure value layer and an app wiring layer.
 [`AppleShellPlacements`](../../apple/Packages/PersonaModuleAPI/Sources/PersonaModuleAPI/ShellHosts.swift) is an
 `Equatable` / `Sendable` value projection over existing `UIPlacementProjection` snapshots, narrowed by region
 (header, messages, composer, sidebar, phone tabs). It holds no persistence, introduces no parallel state machine and
-preserves legacy or default visibility when a projection is absent. The per-hub readers live in the app layer:
-the iOS reader in [`HubLinks.swift`](../../apple/Persona/App/HubLinks.swift) and the macOS reader in
-[`AppController.swift`](../../apple/Mac/Sources/PersonaMac/AppController.swift) build the scoped
-`UIPlacementReader` and construct the region-narrow `AppleShellPlacements` views, so each SwiftUI host observes only
-the region it draws. [`parity.py`](../../scripts/ci/ui_governance/parity.py) pins both readers as the Apple host
-sources.
+preserves legacy or default visibility when a projection is absent. The per-hub reader lives in the app layer:
+[`HubLinks.swift`](../../apple/Persona/App/HubLinks.swift) builds the scoped
+`UIPlacementReader` and constructs the region-narrow `AppleShellPlacements` views, so each SwiftUI host observes only
+the region it draws. [`parity.py`](../../scripts/ci/ui_governance/parity.py) pins `HubLinks.swift` as the Apple host
+source for both iOS and the shared regular-width (`macos:regular`) placement contract.
 
 The native lexer in [`native_host_guard.py`](../../scripts/ci/ui_governance/native_host_guard.py) matches display
 calls structurally rather than by label text:
@@ -528,7 +534,7 @@ diff guard cannot prove, and they are deliberately not merged into one suite:
   manifest commands to the action registry, the exact ordered classic content-script subset, the absence of
   programmatic scripting permission and the shipped-file boundary.
 - **Apple:** [`apple/verify/shell_boundaries.py`](../../apple/verify/shell_boundaries.py) and its positive/negative
-  `test_shell_boundaries.py` check SwiftUI and Mac Loom shell module and import boundaries with the shared native
+  `test_shell_boundaries.py` check SwiftUI shell module and import boundaries with the shared native
   lexer and slot catalog. [`scripts/test/test_apple_shell_boundaries.py`](../../scripts/test/test_apple_shell_boundaries.py)
   bridges that suite into the Python scripts lane.
 - **HarmonyOS:** the node:test parity and placement suites under [`harmony/tests/`](../../harmony/tests/)

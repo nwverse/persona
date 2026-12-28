@@ -1621,7 +1621,9 @@ if os.environ.get("MOCK_TREE"):
                 TREE_MUTED.append("%s/%s" % (mid, sid))
 # "Show botmux sessions too" per machine (PUT /api/v1/machines/{mid}/botmux); unset is on, as on a real hub.
 BOTMUX_ON: dict = {}
-# Settings › Claude Code › Live replies per machine (PUT /api/v1/machines/{mid}/claude-live-replies, #1309); unset is on.
+# Settings › Claude Code › Live replies per machine (PUT /api/v1/machines/{mid}/live-replies, #1309/#26900); unset is on.
+# The old claude-live-replies route stays for hubs before v0.18.0; clients fall back to it once when the new route
+# is absent, which the client tests simulate with a router 404/405.
 LIVE_REPLIES_ON: dict = {}
 
 # MOCK_BOTMUX=1: a botmux session (docs/integrations/engines.md "botmux") that needs you, with botmux's reason and its Feishu topic
@@ -4896,10 +4898,34 @@ def minutes_lang(body):
 
 _MINUTES_CATALOGS = {}
 # The summary card's words in the hub's catalog (kb-minutes.json), for a tree whose catalog does not have them yet.
+# The recording extension owns these labels after the minutes migration. Keep who and photo in sync with
+# server/extensions/recording/summarywriter/labels.go, and untitled with
+# server/extensions/recording/docwriter/naming.go.
 _MINUTES_WORDS = {  # i18n-ignore: the hub's words
-    "en": {"conclusions": "Core conclusions", "decided": "Decided: ", "ai_note": "AI-generated from the recording. Check anything important."},
-    "zh-Hans": {"conclusions": "核心结论", "decided": "已决定：", "ai_note": "由 AI 根据录音生成，重要内容请核对。"},
-    "ja": {"conclusions": "主な結論", "decided": "決定：", "ai_note": "録音から AI が作成しました。重要な内容は確認してください。"},
+    "en": {
+        "untitled": "Recording {when}",
+        "conclusions": "Core conclusions",
+        "decided": "Decided: ",
+        "who": " ({who})",
+        "photo": " (photo {n})",
+        "ai_note": "AI-generated from the recording. Check anything important.",
+    },
+    "zh-Hans": {
+        "untitled": "录音 {when}",
+        "conclusions": "核心结论",
+        "decided": "已决定：",
+        "who": "（{who}）",
+        "photo": "（照片 {n}）",
+        "ai_note": "由 AI 根据录音生成，重要内容请核对。",
+    },
+    "ja": {
+        "untitled": "録音 {when}",
+        "conclusions": "主な結論",
+        "decided": "決定：",
+        "who": "（{who}）",
+        "photo": "（写真 {n}）",
+        "ai_note": "録音から AI が作成しました。重要な内容は確認してください。",
+    },
 }
 
 
@@ -27239,7 +27265,7 @@ MOCK_HELP = [
     "MOCK_MODELS_SECONDS=<秒>  新建 Agent 里列一个启动器的模型要多久（默认 0.8，CLI 起来回答的时间）",
     "MOCK_REPLY_CUT=1|error  The review chat's last turn stopped right after its first words (interrupted; =error: a model API error): its reply says it did not complete (#5314)",
     "MOCK_URGENT_CALL=1  Urgent calls on, and the call call_mock (GET /api/v1/assistant/calls/call_mock) about a pending ask_user card in Persona's main conversation, for the call page (-showUrgentCallSample YES; docs/assistant/urgent-call.md)",
-    "MOCK_LN=1  Low-distraction mode on (#7782); GET /mock/ln?on=0|1 or the apps' PUT /api/v1/push/ln-mode (#8157) switches it until /mock/reset. Either way /api/v1/push/intercepts has two P1 pushes and one P2 push held today, the first linking the /orders investigation to-do (todo_id), and one of yesterday that clients leave out",
+    "MOCK_LN=1  Low-distraction mode on (#7782); GET /mock/ln?on=0|1 or the apps' PUT /api/v1/push/grading (the legacy /api/v1/push/ln-mode stays accepted) (#8157) switches it until /mock/reset. Either way /api/v1/push/intercepts has two P1 pushes and one P2 push held today, the first linking the /orders investigation to-do (todo_id), and one of yesterday that clients leave out",
 ]
 
 _features_without_voice = features
@@ -27759,7 +27785,7 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"calls": [c for c in URGENT_CALLS if c["conversation_id"] == q.get("conversation", [""])[0]]})
         if p.startswith("/api/v1/assistant/calls/"):
             return self.send_json(URGENT_CALL)
-        if p == "/api/v1/push/ln-mode":
+        if p in ("/api/v1/push/ln-mode", "/api/v1/push/grading"):
             return self.send_json({"enabled": LN["on"]})
         if p == "/api/v1/push/intercepts":  # kept whether the mode is on or off, as the hub keeps them
             return self.send_json({"intercepts": [
@@ -28000,6 +28026,10 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"text": FAKE_SCREEN["clipboard"]})  # the Mac's clipboard through its node (#1343)
         if p.startswith("/api/v1/machines/") and p.endswith("/botmux"):  # "Show botmux sessions too" (#2575): on by default
             return self.send_json({"on": BOTMUX_ON.get(p.split("/")[4], True)})
+        if p.startswith("/api/v1/machines/") and p.endswith("/live-replies"):  # live replies (#26900): Claude on plus engines
+            mid = p.split("/")[4]
+            on = LIVE_REPLIES_ON.get(mid, True)
+            return self.send_json({"on": on, "engines": {"claude": on, "agy": on}})
         if p.startswith("/api/v1/machines/") and p.endswith("/claude-live-replies"):  # live replies (#1309): on by default
             return self.send_json({"on": LIVE_REPLIES_ON.get(p.split("/")[4], True)})
         if p.startswith("/api/v1/machines/") and p.endswith("/computer"):  # the plugin cua (MOCK_COMPUTER)
@@ -29718,6 +29748,12 @@ class H(BaseHTTPRequestHandler):
             if not isinstance(body.get("on"), bool): return self.send_json({"error": "需要 on"}, 400)
             BOTMUX_ON[p.split("/")[4]] = body["on"]
             return self.send_json({"on": body["on"]})
+        if self.command == "PUT" and p.startswith("/api/v1/machines/") and p.endswith("/live-replies"):
+            body = json.loads(self.last_body or b"{}")
+            if not isinstance(body.get("on"), bool): return self.send_json({"error": "on is required"}, 400)
+            mid = p.split("/")[4]
+            LIVE_REPLIES_ON[mid] = body["on"]
+            return self.send_json({"on": body["on"], "engines": {"claude": body["on"], "agy": body["on"]}})
         if self.command == "PUT" and p.startswith("/api/v1/machines/") and p.endswith("/claude-live-replies"):
             body = json.loads(self.last_body or b"{}")
             if not isinstance(body.get("on"), bool): return self.send_json({"error": "on is required"}, 400)
@@ -30827,7 +30863,7 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"devices": 1, "call": URGENT_CALL})
         if p.startswith("/api/v1/assistant/calls/") and p.endswith("/state") and self.command == "POST":
             return self.send_json(dict(URGENT_CALL, state=json.loads(self.last_body or b"{}").get("state", "")))
-        if p == "/api/v1/push/ln-mode" and self.command == "PUT":  # Settings › Notifications › Low-distraction mode (#8157)
+        if p in ("/api/v1/push/ln-mode", "/api/v1/push/grading") and self.command == "PUT":  # Settings › Notifications › Low-distraction mode (#8157)
             LN["on"] = json.loads(self.last_body or b"{}").get("enabled") is True
             return self.send_json({"enabled": LN["on"]})
         if p.startswith("/api/v1/devices/") and p.endswith("/prefs"):  # Settings › Notifications
@@ -31550,8 +31586,22 @@ def _channel_view(c, manager):
         return c
     prefs = CHANNEL_ROUTING.get((manager, c["id"]), {})
     inherit_topics = MANAGER_INTEGRATIONS_V2.get(manager, INTEGRATIONS_V2_DEFAULT) and c["capabilities"].get("threads")
-    return dict(c, thread_mode=prefs.get("thread_mode", "per_topic" if inherit_topics else "channel_default"),
-                **({"thread_idle_hours": prefs["thread_idle_hours"]} if prefs.get("thread_idle_hours") else {}))
+    mode = prefs.get("thread_mode", "per_topic" if inherit_topics else "channel_default")
+    view = dict(c, thread_mode=mode)
+    if prefs.get("private_policy") or prefs.get("group_policy") or prefs.get("group_overrides"):
+        view.update({k: prefs[k] for k in ("private_policy", "group_policy", "group_overrides") if k in prefs})
+    else:
+        # New hubs project the orthogonal policy from the legacy enum for the Settings form.
+        projected = {
+            "channel_default": ("target", "default"),
+            "per_group_and_topic": ("target", "hybrid"),
+            "per_topic": ("target", "topic"),
+            "per_chat_and_topic": ("per_chat", "hybrid"),
+        }.get(mode, ("target", "default"))
+        view["private_policy"], view["group_policy"] = projected
+    if prefs.get("thread_idle_hours"):
+        view["thread_idle_hours"] = prefs["thread_idle_hours"]
+    return view
 
 
 def _channel_detail(c, manager):
@@ -31591,14 +31641,41 @@ def channels_route(handler, p, body):
     if c.get("read_only") or c["source"] == "market":
         return handler.send_json({"error": c["name"] + " 不在这里设置", "code": "read_only"}, 409) or True
     if rest == [] and method == "PUT":
-        routing = {k: req[k] for k in ("thread_mode", "thread_idle_hours")
+        routing = {k: req[k] for k in ("thread_mode", "thread_idle_hours", "private_policy", "group_policy", "group_overrides")
                    if req.get(k) is not None and not os.environ.get("MOCK_LEGACY_HUB")}
         if routing and c["source"] != "plugin":
             return handler.send_json({"error": "Routing requires an extension channel", "code": "invalid"}, 400) or True
         if "thread_mode" in routing and routing["thread_mode"] not in ("channel_default", "per_group_and_topic", "per_topic", "per_chat_and_topic"):
             return handler.send_json({"error": "Invalid thread_mode", "code": "invalid"}, 400) or True
+        if "private_policy" in routing and routing["private_policy"] not in ("target", "per_chat"):
+            return handler.send_json({"error": "Invalid private_policy", "code": "invalid"}, 400) or True
+        if "group_policy" in routing and routing["group_policy"] not in ("default", "hybrid", "topic", "message", "shared"):
+            return handler.send_json({"error": "Invalid group_policy", "code": "invalid"}, 400) or True
+        if "group_overrides" in routing:
+            overrides = routing["group_overrides"]
+            if not isinstance(overrides, list) or len(overrides) > 100 or any(
+                not isinstance(o, dict)
+                or not isinstance(o.get("chat_id"), str) or not o["chat_id"].strip() or len(o["chat_id"]) > 256
+                or o.get("group_policy") not in ("default", "hybrid", "topic", "message", "shared")
+                for o in overrides
+            ):
+                return handler.send_json({"error": "Invalid group_overrides", "code": "invalid"}, 400) or True
+            seen = {}
+            for o in overrides:
+                seen[o["chat_id"].strip()] = o["group_policy"]
+            routing["group_overrides"] = [{"chat_id": chat, "group_policy": policy} for chat, policy in sorted(seen.items())]
         if "thread_idle_hours" in routing and (type(routing["thread_idle_hours"]) is not int or not 0 <= routing["thread_idle_hours"] <= 87600):
             return handler.send_json({"error": "Invalid thread_idle_hours", "code": "invalid"}, 400) or True
+        if any(k in routing for k in ("private_policy", "group_policy", "group_overrides")):
+            # The hub projects the legacy enum from the orthogonal policy so older managers keep working.
+            private = routing.get("private_policy") or CHANNEL_ROUTING.get((manager, c["id"]), {}).get("private_policy") or "target"
+            group = routing.get("group_policy") or CHANNEL_ROUTING.get((manager, c["id"]), {}).get("group_policy") or "default"
+            routing["thread_mode"] = (
+                "per_chat_and_topic" if private == "per_chat" else
+                "per_topic" if group == "topic" else
+                "per_group_and_topic" if group in ("hybrid", "message", "shared") else
+                "channel_default"
+            )
         if "enabled" in req:
             c["enabled"] = bool(req["enabled"])
             c["state"] = "disabled" if not c["enabled"] else ("connected" if c.get("account") else "not_connected")

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"cmp"
 	"encoding/json"
 	"slices"
 
@@ -55,10 +56,25 @@ func MergeNodeSession(newer *NodeSession, older NodeSession) {
 	mergedStartUnknown := olderStartUnknown && newer.StartedAt.IsZero()
 	newer.startUnknownOverride = &mergedStartUnknown
 
+	// Match the SQL conflict update. Only an omitted key inherits the previous snapshot.
+	newer.IsMain = cmp.Or(newer.IsMain, older.IsMain)
+	newer.PlanThen = cmp.Or(newer.PlanThen, older.PlanThen)
+	newer.TaskExecution = cmp.Or(newer.TaskExecution, older.TaskExecution)
+	newer.DesktopImportPlan = cmp.Or(newer.DesktopImportPlan, older.DesktopImportPlan)
+	newer.RetiredAtEpoch = max(newer.RetiredAtEpoch, older.RetiredAtEpoch)
+	newer.MinSegmentEpoch = max(newer.MinSegmentEpoch, older.MinSegmentEpoch)
+
 	newer.RemoteAgent = newer.RemoteAgent || older.RemoteAgent
 	newer.RuntimeAssistant = newer.RuntimeAssistant || older.RuntimeAssistant
 	newer.IsSubagent = newer.IsSubagent || older.IsSubagent
 	newer.Visitor = newer.Visitor || older.Visitor
+	newer.DispatchReadonly = newer.DispatchReadonly || older.DispatchReadonly
+	// Match the node's PreserveReadonlyBinding. Only the same runtime can narrow its sandbox evidence.
+	if older.EnforceReadonlyRuntime != "" {
+		newer.EnforceReadonlyOSSandbox = older.EnforceReadonlyOSSandbox &&
+			(newer.EnforceReadonlyRuntime != older.EnforceReadonlyRuntime || newer.EnforceReadonlyOSSandbox)
+		newer.EnforceReadonlyRuntime = older.EnforceReadonlyRuntime
+	}
 	// guest, guest_kind, guest_room_id and revoked_guest_room_id latch in lockstep with PutNodeSession: once revoked ([]),
 	// stay revoked permanently, clear guest_room_id, and preserve the earliest room tombstone in revoked_guest_room_id;
 	// an incoming nil cannot strip an existing guest allowlist; specific guest_kind (excluding fallback "revoked") and
@@ -216,8 +232,32 @@ func mergeOpeningFreeze(older, newer json.RawMessage) json.RawMessage {
 	if oh.Revision > nh.Revision {
 		return o
 	}
+	kept, other := n, o
 	if oh.NeedsRefresh && !nh.NeedsRefresh {
-		return o
+		kept, other = o, n
 	}
-	return n
+	return keepOpeningLists(kept, other)
+}
+
+// keepOpeningLists fills the lists kept lacks from the same revision of the record in other: a node older than the
+// lists rewrites the record without them.
+func keepOpeningLists(kept, other json.RawMessage) json.RawMessage {
+	var k, o map[string]json.RawMessage
+	if json.Unmarshal(kept, &k) != nil || json.Unmarshal(other, &o) != nil {
+		return kept
+	}
+	filled := false
+	for _, key := range []string{"tool_list", "tool_digest", "skill_list"} {
+		if _, has := k[key]; !has && o[key] != nil {
+			k[key], filled = o[key], true
+		}
+	}
+	if !filled {
+		return kept
+	}
+	out, err := json.Marshal(k)
+	if err != nil {
+		return kept
+	}
+	return out
 }

@@ -721,7 +721,6 @@ func newOwnerStyleHub(t *testing.T) (*inboxHub, *kb.Engine, *ownerStyleMemLedger
 	in.svc = s
 	setModel(t, s, models.PurposeTranslate, ModelBinding{Provider: "legacy.kb"})
 	h := &inboxHub{Service: s, f: f, in: in, st: mem}
-	h.Service.inbox.init()
 	e := kbEng(t, s)
 	return h, e, ledger
 }
@@ -1000,7 +999,7 @@ func ownerTurnTimes(t *testing.T, startWait, max time.Duration) {
 
 func stopHolds(t *testing.T, s *Service) {
 	t.Helper()
-	t.Cleanup(func() { stopRelayCallbacks(&s.relays) })
+	quiesceRelaysBeforeRestore(t, s)
 }
 
 func stopRelayCallbacks(b *relayBook) {

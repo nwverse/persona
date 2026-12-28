@@ -44,22 +44,7 @@ func (s *Service) memoryEntryUses(ctx context.Context, entries []proto.Assistant
 		floors[space] = floor{cats, ok}
 		return floors[space]
 	}
-	var sessions, untagged []string
-	seen, seenUntagged := map[string]bool{}, map[string]bool{}
-	for _, e := range entries {
-		sid := e.Source.Session
-		if sid == "" {
-			continue
-		}
-		if !seen[sid] {
-			seen[sid] = true
-			sessions = append(sessions, sid)
-		}
-		if len(e.Category) == 0 && !seenUntagged[sid] {
-			seenUntagged[sid] = true
-			untagged = append(untagged, sid)
-		}
-	}
+	sessions, untagged := memoryapp.EntrySessions(entries)
 	var spaces map[string]spaceTold
 	if len(sessions) > 0 {
 		spaces = s.conversationSpaces(ctx, sessions)
@@ -93,11 +78,16 @@ type memoryExtensionEntry = memoryapp.Entry
 
 // memoryExtensionBatch joins validated rows with per-source cache diagnostics.
 type memoryExtensionBatch struct {
-	Entries       []memoryExtensionEntry
-	Tagged        bool
-	Names         []string
-	StandingBytes int
-	Drops         map[string]int
+	Entries          []memoryapp.Entry
+	Tagged           bool
+	Names            []string
+	StandingBytes    int
+	Drops            map[string]int
+	SourceGeneration *uint64
+}
+
+func extensionBatch(m memoryapp.Merged) memoryExtensionBatch {
+	return memoryExtensionBatch{Entries: m.Entries(), Tagged: m.Tagged(), Names: m.Names(), StandingBytes: m.Budget(), Drops: m.Drops(), SourceGeneration: m.Generation()}
 }
 
 // standingBudget applies the pure memoryapp budget rule with this manager's choices (#15312).
@@ -127,17 +117,15 @@ func (s *Service) memoryExtensionEntries(ctx context.Context, personal bool) mem
 // memoryExtensionUses applies the same strict rules: tagged entries keep their track and inherit defaults; untagged ones are unknown-track and sensitive elsewhere; unknown category/track is not known.
 func (s *Service) memoryExtensionUses(ctx context.Context, tagged bool) func(proto.AssistantEntry) infoUse {
 	return func(e proto.AssistantEntry) infoUse {
-		cats, ok := normalCategories(e.Category)
-		if !tagged {
-			return infoUse{Categories: cats, SourceTrack: entryTrackUnknown}
-		}
-		floor, floorOK := s.trackFloor(ctx, e.OriginSpace)
-		cats, _ = normalCategories(append(cats, floor...))
-		return infoUse{Categories: cats, Known: ok && floorOK, SourceTrack: e.OriginSpace}
+		return memoryapp.ExtensionInfoUse(e, tagged, func(space string) ([]string, bool) { return s.trackFloor(ctx, space) }, normalCategories)
 	}
 }
 
 // memorySources are the assembler's sources together, oldest first: the memory extension's entries, then the ledger's. Each entry is seen by its own source's rules and spends its own source's budget (assembleEntries).
 func (s *Service) memorySources(ctx context.Context, ledger []proto.AssistantEntry, ext memoryExtensionBatch, f assembleFor) ([]proto.AssistantEntry, func(proto.AssistantEntry) infoUse) {
+	if cache, ok := s.memoryExtension.(*memoryExtensionCache); ok && ext.SourceGeneration != nil &&
+		*ext.SourceGeneration != cache.r.MemorySourcesGeneration() && cache.cache().Healthy() {
+		ext = memoryExtensionBatch{}
+	}
 	return memoryapp.Sources(ledger, ext.Entries, f.Scene, f.MemoryLang, s.memoryEntryUses(ctx, ledger), s.memoryExtensionUses(ctx, ext.Tagged))
 }

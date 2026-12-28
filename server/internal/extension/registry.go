@@ -237,6 +237,10 @@ type Registry struct {
 	// PlanCandidates gives the main preview the joint upgrade graph; PlanGuard keeps market trust unchanged while committing.
 	PlanCandidates func(context.Context, *Manifest, string) []*Manifest
 	PlanGuard      func(context.Context, []*Preview) (func(), error)
+	// HeldInstall says why package m may not be previewed for a new install while its module is switched off
+	// (HoldModule), nil when it may; the host then turns the module on before it commits. official: the official market
+	// signed the package. Nil refuses every one with ErrIdentity.
+	HeldInstall func(ctx context.Context, m *Manifest, official bool) error
 	// BoundSecrets names the secrets of p that hold only for its configuration old, so changing it to next deletes
 	// them (a direct usage source's key goes with its HTTPS address, docs/extensions/extensions.md "Usage extensions").
 	// Both are the configurations with the schema's defaults. SetConfig deletes them before it saves next, in the same
@@ -378,7 +382,7 @@ func (r *Registry) AddStandardBuiltin(m *Manifest, enabled bool, translations Tr
 	if _, err := CheckEngines(m, r.build); err != nil {
 		return err
 	}
-	if err := r.checkTriageRules(m, Source{Kind: SourceBuiltin}, false); err != nil {
+	if err := r.checkAdmission(m, Source{Kind: SourceBuiltin}, false); err != nil {
 		return err
 	}
 	return r.addBuiltin(m, "", enabled, translations, true)
@@ -448,6 +452,12 @@ func (r *Registry) Load(ctx context.Context) error {
 	r.bootstrapBuiltins(ctx)
 	if r.store == nil {
 		return nil
+	}
+	// Before reading rows, restore the row a removed default-on built-in would
+	// have had on a server that really ran it; Load then sets it aside as the
+	// orphan the existing takeover adopts (#45504).
+	if backfill, ok := r.store.(RetiredBuiltinBackfillStore); ok {
+		r.backfillRetiredBuiltins(ctx, backfill)
 	}
 	rows, err := r.store.Extensions(ctx)
 	if err != nil {
@@ -649,11 +659,17 @@ func (r *Registry) fromRow(row Record) *Extension {
 	row.ExpectedRetention = time.Time{}
 	row.ExpectedConfig, row.DeleteSecrets = nil, nil
 	p := &Extension{Record: row}
-	m, err := parseManifest(row.Manifest, restorePackage)
+	// An attached program is not the signed package (Attach refuses one that holds a reserved host).
+	official := row.Remote == nil && row.hasOfficialMarketKey()
+	m, err := ParseStored(row.Manifest)
+	if err == nil {
+		err = checkReservedRepositoryHosts(m, official)
+	}
 	if err != nil {
 		var loose Manifest
 		_ = json.Unmarshal(row.Manifest, &loose)
 		loose.ID = row.ID
+		dropReservedRepositoryItems(&loose, official)
 		p.Manifest, p.Full = &loose, &loose
 		p.problemErr = i18n.Err("extension-status.manifest_unreadable", i18n.Args{"err": err.Error()})
 		p.Problem = p.problemErr.Error()

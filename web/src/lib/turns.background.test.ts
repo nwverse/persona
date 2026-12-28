@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { needsYouBySupervisor, type NeedsYouItem } from "./assistant-entries";
+import { type NeedsYouItem } from "./assistant-entries";
+import { needsYouBySupervisor } from "./assistant-entries-tray";
 import { foldsBackgroundRounds, relayNeedsAttention } from "./background-fold";
 import { chatLines, type ChatLine } from "./turns";
 import type { Todo } from "./todos";

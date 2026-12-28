@@ -29,7 +29,7 @@ var standingMain = NewAssembly(Scene{}, RoleStanding, "").WithSource("", true, n
 
 func knownGeneral(proto.AssistantEntry) sceneuse.InfoUse { return sceneuse.InfoUse{Known: true} }
 func testUsage(info sceneuse.InfoUse, sc sceneuse.Scene) sceneuse.UsageRule {
-	return sceneuse.BaseUsage(info, sc, nil)
+	return sceneuse.BaseUsage(info, sc, sceneuse.Grant{})
 }
 
 type selectionTestResult struct {
@@ -161,6 +161,7 @@ func TestMemoryProvenanceTailSpendsBudget(t *testing.T) {
 	entries := []proto.AssistantEntry{{ID: "memory-extension:qa-tail", Text: "qa body", Where: where,
 		Scope: proto.AssistantEntryScope{Executor: "any", Personal: true}}}
 	f := standingMain
+	f.role = RoleHandOffRules
 	f.memoryCheck, f.memoryMain, f.memoryRole, f.memoryLang = true, true, "main", "en"
 	f.memoryPlace = CurrentPlace(SystemPersona, "", "", "qa-main")
 	f.extensionStanding = 20

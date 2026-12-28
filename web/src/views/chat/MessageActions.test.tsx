@@ -26,7 +26,7 @@ describe("the reply bar", () => {
   it("keeps the latest reply's row while its bar loads", () => {
     const html = render({ ...base, fork: () => {} }, "u1#0");
     expect(html).toContain('data-reply-bar="loading"');
-    expect(html).toMatch(/data-reply-bar="loading" class="mt-1\.5 hidden h-6 \[@media\(hover:hover\)\]:block"/);
+    expect(html).toMatch(/data-reply-bar="loading" class="mt-1\.5 hidden h-6 select-none \[@media\(hover:hover\)\]:block"/);
   });
   it("is not there without `bar` (narration, words still streaming): the menus only", () => {
     const html = render({ ...base, fork: () => {} }, "u1#0", false);
@@ -121,6 +121,22 @@ describe("rewindActions", () => {
     await choice.onSelect();
     expect(got).toEqual([["u2#0", "继续", "code_and_conversation"]]);
     expect(takeCheckpointTurn("m/s")).toBe(1);
+  });
+  it("opens the checkpoint preview dialog when checkpointPreview is provided", () => {
+    const previewed: unknown[] = [];
+    const [rewind] = rewindActions("u2#0", "继续", {
+      block: "",
+      checkpoint: { turn: 1, changed: 2 },
+      checkpointKey: "m/s",
+      checkpointPreview: (...args) => previewed.push(args),
+      run,
+    });
+    const [, choice] = rewind.children as { key: string; confirm?: string; inline?: boolean; onSelect: () => void }[];
+    expect(choice.key).toBe("rewind-code");
+    expect(choice.confirm).toBeUndefined();
+    expect(choice.inline).toBeUndefined();
+    choice.onSelect();
+    expect(previewed).toEqual([["u2#0", "继续", { turn: 1, changed: 2 }]]);
   });
   it("keeps the legacy code choice when the node has no checkpoint for the message", () => {
     const [rewind] = rewindActions("u1#0", "继续", { block: "", checkpoint: null, run });

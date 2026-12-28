@@ -1,6 +1,10 @@
 package assistantwire
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+	"sync"
+)
 
 // The admission settings API (#26889): a read-only view of the setting with each computer's effective lines and the
 // window in force now, and a write with optimistic concurrency. Both are owner routes: they carry no extension scope.
@@ -32,18 +36,27 @@ type AdmissionWindow struct {
 }
 
 // GatewayQuotaPool is an explicit operator assertion about the shared account pool behind the named launchers in a
-// group. Gateway IDs and provider names must agree with usage.gateway_accounts. Nothing is inferred from the engine.
+// group. Source is the ID of a configured usage source, or of a direct one an extension contributes
+// ("extension:<extension>/<contribution>"). Nothing is inferred from the engine.
 type GatewayQuotaPool struct {
 	Source   string `json:"source"`
 	Provider string `json:"provider"`
 }
 
+// extensionQuotaSource matches the ID the manager gives a direct usage contribution. Both parts follow the manifest's
+// ID rule (extension.ValidID). Compiled on first use with the standard library: a contract imports no internal/lazyre.
+var extensionQuotaSource = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^extension:[a-z0-9][a-z0-9_-]{0,31}/[a-z0-9][a-z0-9_-]{0,31}$`)
+})
+
 // Valid reports whether the pool names a usage source and a provider the gateways understand.
 func (p GatewayQuotaPool) Valid() bool {
-	return len(p.Source) <= 128 && p.Source != "" && strings.TrimSpace(p.Source) == p.Source &&
+	configured := len(p.Source) <= 128 && p.Source != "" &&
 		strings.IndexFunc(p.Source, func(r rune) bool {
 			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.')
-		}) < 0 && (p.Provider == "claude" || p.Provider == "codex" || p.Provider == "antigravity" || p.Provider == "auto")
+		}) < 0
+	return (configured || extensionQuotaSource().MatchString(p.Source)) &&
+		(p.Provider == "claude" || p.Provider == "codex" || p.Provider == "antigravity" || p.Provider == "auto")
 }
 
 // LauncherGroup is a set of launchers, by name, that share one budget, and the most tasks that may run on them at once
@@ -122,6 +135,26 @@ type AdmissionSettings struct {
 	// has both signals disabled. The node-local file paths are configured on each node; the Hub only resolves freshness
 	// and the host freeze threshold from this setting.
 	ExternalSignals map[string]ExternalSignalConfig `json:"external_signals,omitempty"`
+	// SlowCandidateBackoff configures optional per-(task, machine) short cooldown and safe failover across ranked
+	// candidates during automatic placement fallback. Nil or Enabled=false (the default) keeps the legacy behavior.
+	SlowCandidateBackoff *SlowCandidateBackoffConfig `json:"slow_candidate_backoff,omitempty"`
+}
+
+// SlowCandidateBackoffConfig controls optional per-(task, machine) short cooldown and read-only probe failover
+// during automatic placement fallback. Zero fields select built-in defaults; Enabled defaults to false.
+type SlowCandidateBackoffConfig struct {
+	// Enabled turns on per-candidate read-only probe timeouts, short (task, machine) cooldowns, and safe failover
+	// to the next healthy candidate before workspace preparation. False (the default) disables the feature.
+	Enabled bool `json:"enabled,omitempty"`
+	// ProbeTimeoutMS bounds one candidate's read-only placement probes in milliseconds when positive; zero uses the
+	// built-in default (2500 ms), always clamped to the remaining assignment budget.
+	ProbeTimeoutMS int `json:"probe_timeout_ms,omitempty"`
+	// CooldownSeconds is how long a timed-out candidate cools down for the same task before retrying; zero uses the
+	// built-in default (45 s).
+	CooldownSeconds int `json:"cooldown_seconds,omitempty"`
+	// MaxCandidates caps how many ranked candidates one fallback pass may probe within the assignment budget; zero
+	// leaves the pass bounded by the remaining assignment budget and the kernel's candidate limit.
+	MaxCandidates int `json:"max_candidates,omitempty"`
 }
 
 // ExternalSignalConfig is the Hub-side policy for the node-reported external signals. Zero durations select the

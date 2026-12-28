@@ -95,6 +95,15 @@ describe("RewindPicker", () => {
     expect(closed).toBe(1);
   });
 
+  it("says that what the messages told comes up again only when the hub does that", async () => {
+    preview = { target_item_id: "sup#0", turns: 1, supervision: 1, told_again: true };
+    await show(dialog());
+    await click(rows()[0].querySelector("button"));
+    const text = document.querySelector("[data-rewind-confirm]")!.textContent!;
+    expect(text).toContain([t("chat-rewind-list.supervision", { count: 1 }), t("chat-rewind-list.told_again")].join(" "));
+    expect(text).not.toContain(t("chat-rewind-list.not_sent_again"));
+  });
+
   it("hands the owner's words back only for the owner's message", async () => {
     const asked: RewindRequest[] = [];
     preview = { target_item_id: "own#0", turns: 2, supervision: 1 };
@@ -286,5 +295,28 @@ describe("RewindPicker", () => {
     expect(posts.at(-1)).toEqual({ target_item_id: "sup#0", restore: "preview" });
     await click(button(t("chat-rewind-list.rewind")));
     expect(asked).toMatchObject([{ itemId: "sup#0", text: "" }]);
+  });
+
+  it("blocks same-tick back/close while rewind is already submitted and ignores stale onRewind after unmount", async () => {
+    let resolveRewind!: () => void;
+    const onRewind = vi.fn(() => new Promise<void>((r) => { resolveRewind = r; }));
+    const onClose = vi.fn();
+    await show(dialog({ start: "sup#0", onRewind, onClose }));
+
+    const confirmBtn = document.querySelector<HTMLButtonElement>('[data-testid="rewind-confirm"]')!;
+    const backBtn = document.querySelector<HTMLButtonElement>('[data-testid="rewind-choose"]')!;
+    // Same-tick click on Rewind followed immediately by Choose another turn must keep confirmation mounted.
+    act(() => {
+      confirmBtn.click();
+      backBtn.click();
+    });
+    expect(onRewind).toHaveBeenCalledTimes(1);
+    expect(document.querySelector("[data-rewind-confirm]")).not.toBeNull();
+
+    // Unmount before onRewind settles: late resolution must NOT invoke onClose.
+    act(() => root.unmount());
+    await act(async () => { resolveRewind(); });
+    await settle();
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

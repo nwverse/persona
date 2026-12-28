@@ -9,10 +9,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // What a runtime that is a machine's engine needs beyond listing and driving its sessions (Paseo, docs/integrations/paseo.md):
@@ -164,16 +166,16 @@ func launcherModelsOf(h *runtimeConn, name string) (proto.LauncherModels, bool) 
 
 // runtimeStartParams are what session.start passes to a runtime.
 type runtimeStartParams struct {
-	Cwd, Prompt, Launcher         string
-	Model, PermissionMode, Effort string
-	PlanThen                      string // mode after approval for a Claude Desktop plan start
-	Orchestrator                  *proto.OrchestratorConfig
-	ModelSource                   modelhttp.Source
-	ClientMsgID                   string
-	Images                        []proto.Image
-	WorkspaceID                   string // a space of the runtime's to start in (one of its sessions' space_id)
-	DesktopProjectID              string // the exact native desktop project selected in the project board
-	Resume                        string // the Claude session to take over and continue (caps.resume)
+	Cwd, Prompt, Launcher                string
+	Model, PermissionMode, Effort, Title string // Title: explicit caller-supplied session title (omitted for placeholders)
+	PlanThen                             string // mode after approval for a Claude Desktop plan start
+	Orchestrator                         *proto.OrchestratorConfig
+	ModelSource                          modelhttp.Source
+	ClientMsgID                          string
+	Images                               []proto.Image
+	WorkspaceID                          string // a space of the runtime's to start in (one of its sessions' space_id)
+	DesktopProjectID                     string // the exact native desktop project selected in the project board
+	Resume                               string // the Claude session to take over and continue (caps.resume)
 	// SessionID: the id the hub named for a new session (session.start's session_id, #8130): the manager finds a
 	// start whose answer it lost by it. A runtime that can give its session that id does (Paseo); one that cannot
 	// picks its own, and the manager looks among the sessions Persona started instead (started_by_persona).
@@ -376,17 +378,15 @@ func (n *Node) continueInRuntime(ctx context.Context, id, text string, images []
 	}
 	cctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
-	sendParams := map[string]any{"session_id": to, "text": text, "client_msg_id": clientMsgID}
-	if len(images) > 0 {
-		sendParams["images"] = images
-	}
+	wireText := n.attachOriginalImageNotes(text, images)
+	req := agentexec.SendRequest{Delivery: agentexec.Delivery{ClientMsgID: wireids.ClientMsgID(clientMsgID), Text: wireText, Images: images}, EmptyID: true}
 	n.invalidateRuntimeReadFlights(to)
 	defer n.invalidateRuntimeReadFlights(to)
 	if id != "" && id != to {
 		n.invalidateRuntimeReadFlights(id)
 		defer n.invalidateRuntimeReadFlights(id)
 	}
-	err = h.peer.Call(runtimeextras.PropagateRuntimeTrace(cctx), "session.send", sendParams, nil)
+	_, err = h.sender().Send(runtimeextras.PropagateRuntimeTrace(cctx), agentexec.SessionBinding(to), req)
 	if err != nil {
 		if !isRPCError(err) {
 			err = fmt.Errorf("%s: %w", h.label(), err)

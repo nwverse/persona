@@ -527,3 +527,152 @@ func TestRecoverActiveMeetingsPreservesSummaryChatIDAcrossRestartAndStaleConverg
 		}
 	})
 }
+
+func TestSummaryDeliverySanitizesSecretsAndLocalPathsForGroup(t *testing.T) {
+	rawSummary := "结论：\n- @张三 检查配置 api_key=supersecretvalue12345 和 sk-abcdefghijklmnopqrstuv\n- 日志位于 /Users/dev/work/app.log"
+	fakeFeishu, fakeHub, sends, mu := newSummaryTestServers(t, rawSummary, false, nil)
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(st, hub.New(fakeHub.URL, "hub-tok"), nil)
+	mgr.summaryPollEvery = 10 * time.Millisecond
+
+	bot := store.BotConfig{
+		ID:          "bot1",
+		Name:        "Bot1",
+		OwnerOpenID: "ou_owner_1",
+	}
+	client := feishu.NewClient("cli_1", "sec_1", "feishu").WithBaseURL(fakeFeishu.URL)
+	dir := newParticipantDirectory()
+	dir.record("张三", "ou_zhangsan", "")
+
+	rec := store.MeetingRecord{
+		ID:            "mt_san_1",
+		BotID:         "bot1",
+		MeetingID:     "vc_sum_group_1",
+		Topic:         "排查 /home/ops/config.yaml",
+		SummaryChatID: "oc_shared_group_01",
+	}
+	sum, err := mgr.generateAndDeliverSummary(rec, bot, client, []string{"张三: 查一下配置"}, dir, "")
+	if err != nil || sum != rawSummary {
+		t.Fatalf("generateAndDeliverSummary failed: sum=%q err=%v", sum, err)
+	}
+
+	mu.Lock()
+	got := append([]capturedSend(nil), (*sends)...)
+	mu.Unlock()
+	if len(got) != 1 || got[0].ReceiveIDType != "chat_id" || got[0].ReceiveID != "oc_shared_group_01" {
+		t.Fatalf("expected 1 group send, got %+v", got)
+	}
+	content := got[0].Content
+	for _, leaked := range []string{"supersecretvalue12345", "sk-abcdefghijklmnopqrstuv", "/Users/dev/work/app.log", "/home/ops/config.yaml"} {
+		if strings.Contains(content, leaked) {
+			t.Fatalf("group summary card leaked %q: %s", leaked, content)
+		}
+	}
+	if !strings.Contains(content, "[REDACTED]") || !strings.Contains(content, "[local-path]") {
+		t.Fatalf("expected redaction markers in group summary card, got: %s", content)
+	}
+	if !strings.Contains(content, "<at id=ou_zhangsan></at>") {
+		t.Fatalf("expected native <at> mention preserved after sanitization, got: %s", content)
+	}
+}
+
+func TestConcurrentInFlightJoinPreservesBackfilledSummaryChatID(t *testing.T) {
+	joinStarted := make(chan struct{})
+	releaseJoin := make(chan struct{})
+
+	fakeFeishu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok_conc", "expire": 7200})
+		case r.URL.Path == "/open-apis/vc/v1/bots/join":
+			close(joinStarted)
+			<-releaseJoin
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]string{"meeting_id": "vc_conc_1"}})
+		case r.URL.Path == "/open-apis/vc/v1/bots/events":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{}}})
+		case r.URL.Path == "/open-apis/vc/v1/bots/leave":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer fakeFeishu.Close()
+
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(st, nil, nil)
+	mgr.pollInterval = time.Hour
+
+	bot1 := store.BotConfig{
+		ID:        "bot1",
+		Name:      "Bot1",
+		Enabled:   true,
+		AppID:     "cli_1",
+		AppSecret: "sec_1",
+		Meeting:   store.MeetingConfig{AutoJoin: true},
+	}
+	bot2 := store.BotConfig{
+		ID:        "bot2",
+		Name:      "Bot2",
+		Enabled:   true,
+		AppID:     "cli_2",
+		AppSecret: "sec_2",
+		Meeting:   store.MeetingConfig{AutoJoin: true},
+	}
+	client := feishu.NewClient("cli_1", "sec_1", "feishu").WithBaseURL(fakeFeishu.URL)
+
+	// Start first join without summary_chat_id; block inside BotJoinMeeting.
+	firstDone := make(chan ExternalAutoJoinResult, 1)
+	go func() {
+		firstDone <- mgr.AutoJoinExternal(context.Background(), ExternalAutoJoinRequest{
+			MeetingNo: "444555666",
+			Topic:     "并发入会测试",
+			EventKey:  "ev-conc-1",
+		}, []store.BotConfig{bot1, bot2}, func(store.BotConfig) *feishu.Client { return client })
+	}()
+
+	<-joinStarted
+
+	// While join #1 is still in flight (holding joiningByMeeting / joiningByBot),
+	// a second request arrives for the same meeting carrying summary_chat_id.
+	secondRes := mgr.AutoJoinExternal(context.Background(), ExternalAutoJoinRequest{
+		MeetingNo:     "444555666",
+		Topic:         "并发入会测试",
+		EventKey:      "ev-conc-2",
+		SummaryChatID: "oc_inflight_origin_group",
+	}, []store.BotConfig{bot1, bot2}, func(store.BotConfig) *feishu.Client { return client })
+	if secondRes.Joined || secondRes.Status != "already_joined" {
+		t.Fatalf("expected second overlapping request to report already_joined, got %+v", secondRes)
+	}
+
+	// A third overlapping request with another summary_chat_id must not overwrite the first recorded value.
+	_, _ = mgr.JoinByNumberWithOptions(context.Background(), bot1, client, "444555666", "", "并发入会测试", JoinOptions{
+		SummaryChatID: "oc_later_other_group",
+	})
+
+	// Unblock join #1 and verify it completes with the backfilled SummaryChatID persisted.
+	close(releaseJoin)
+	firstRes := <-firstDone
+	if !firstRes.Joined || firstRes.Meeting == nil || firstRes.Meeting.SummaryChatID != "oc_inflight_origin_group" {
+		t.Fatalf("expected first join to inherit backfilled SummaryChatID, got %+v", firstRes)
+	}
+
+	reloadedStore, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted, ok := reloadedStore.FindMeeting("bot1", firstRes.Meeting.ID)
+	if !ok || persisted.SummaryChatID != "oc_inflight_origin_group" {
+		t.Fatalf("expected backfilled SummaryChatID persisted on disk, got ok=%v rec=%+v", ok, persisted)
+	}
+
+	_ = mgr.Leave(context.Background(), "bot1", firstRes.Meeting.ID)
+	time.Sleep(30 * time.Millisecond)
+}

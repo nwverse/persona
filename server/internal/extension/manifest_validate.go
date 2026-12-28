@@ -218,6 +218,12 @@ func (m *Manifest) validate(installed bool) error {
 					claimed[h] = it.ID
 				}
 			}
+			if err := checkReservedRepositoryHosts(m, true); err != nil {
+				bad("contributes.%v", err)
+			}
+			for _, err := range m.checkRepositoryHostSettings() {
+				bad("contributes.%v", err)
+			}
 		}
 		if name == "deployment_verifiers" {
 			// One (environment, repository) or (environment, host) pair is one verifier's, within a manifest as
@@ -484,11 +490,6 @@ func (r *NodeRuntime) validate(m *Manifest) []error {
 		if !hostPattern.MatchString(h) || len(h) > 253 {
 			bad("node.permissions.network: %q is not a host name (lowercase, no scheme, port or path; *. allowed first)", h)
 		}
-	}
-	// agent_runtimes hands the program a relay to the machine's runtime socket, so it must be a real packaged program
-	// with a per-platform command the node can start; a built-in or commandless node cannot own that relay.
-	if r.Permissions.AgentRuntimes && (r.Builtin() || len(r.Command.ByPlatform) == 0) {
-		bad("node.permissions.agent_runtimes: requires a legal node.command with one program per platform (not builtin)")
 	}
 	f := m.NodeMachines()
 	switch {

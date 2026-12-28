@@ -23,9 +23,9 @@ import (
 // extwire.Routes (internal/extmgr: an extension's token is judged by their patterns there, extensions.authorize).
 func routePatterns(t *testing.T) []string {
 	seen := map[string]bool{}
-	// larksync's routes are mounted on extmgr's API mux (extmgr/bots.go larkSyncRoutes) since they moved to the module (#16357).
+	// larksync's routes are mounted on extmgr's API mux (extmgr/bots.go larkSyncRoutes) since they moved to the module (#16357); the source subscriptions' are in extmgr/sourcesubs (#44694).
 	// mountedRouteSourceDirs covers the hub root and every hub child whose registrars the root mounts directly.
-	dirs := slices.Concat(mountedRouteSourceDirs, []string{filepath.Join("..", "extmgr"), filepath.Join("..", "modules", "lark", "larksync")})
+	dirs := slices.Concat(mountedRouteSourceDirs, []string{filepath.Join("..", "extmgr"), filepath.Join("..", "extmgr", "sourcesubs"), filepath.Join("..", "modules", "lark", "larksync")})
 	for _, dir := range dirs {
 		for _, f := range parseGoSources(t, dir) {
 			ast.Inspect(f, func(n ast.Node) bool {
@@ -88,7 +88,7 @@ func patternOf(e ast.Expr) (string, bool) {
 func TestRouteScopes(t *testing.T) {
 	patterns := routePatterns(t)
 	t.Run("criterion_evidence_refresh_requires_full_credentials", func(t *testing.T) {
-		const pattern = "POST /api/v1/todos/{id}/evidence/refresh"
+		const pattern = "POST /api/v1/tasks/{id}/evidence/refresh"
 		if !slices.Contains(patterns, pattern) {
 			t.Fatalf("missing evidence refresh route: %s", pattern)
 		}

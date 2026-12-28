@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"pgregory.net/rapid"
 )
 
 type countingStore struct {
@@ -126,4 +127,152 @@ func TestProfileSourceRefreshKeepsThePairAndSeesPhoneEdits(t *testing.T) {
 	if c := read(); c.View() || c.Profile() || c.Context() {
 		t.Fatal("a read failure looked like an empty saved zone")
 	}
+}
+
+func TestSnapshotProfileResolution(t *testing.T) {
+	st := &countingStore{MemStore: new(platformtest.MemStore)}
+	var b settings.ProfileCache[string]
+	identity := func(v string, _ *int) string { return v }
+	preload := func() settings.ProfileSnapshotLoad[string] {
+		return b.Preload(t.Context(), func() platform.Store { return st }, identity, t.Logf)
+	}
+	check := func(pre settings.ProfileSnapshotLoad[string], want string, ok bool) {
+		t.Helper()
+		before := st.reads.Load()
+		saved, valid, last, has := b.ResolveForSnapshot(pre)
+		if valid != ok || (saved != nil) != ok || ok && saved != last ||
+			has != (want != "") || (last != nil) != has || has && *last != want || st.reads.Load() != before {
+			t.Fatalf("want %q valid=%v, got saved=%v valid=%v last=%v has=%v reads=%d", want, ok, saved, valid, last, has, st.reads.Load()-before)
+		}
+	}
+	st.FailSettings(context.DeadlineExceeded)
+	cold := preload()
+	check(cold, "", false)
+	st.FailSettings(nil)
+	st.SetRaw(settings.ProfileKey, []byte(`"first"`))
+	pre := preload()
+	// A failed cold preload must honor a newer confirmed read in the same generation.
+	check(cold, "first", true)
+	b.Expire() // Waiting for the build lock outlived the read's lease.
+	check(pre, "first", true)
+	check(cold, "first", true)
+	st.SetRaw(settings.ProfileKey, []byte(`"first-refreshed"`))
+	preload() // Same generation, fresher read landed after expiry: older pre must not roll it back.
+	check(pre, "first-refreshed", true)
+	st.FailSettings(context.DeadlineExceeded)
+	b.Expire()
+	failed := preload()
+	// Expiry alone without a newer confirmed read keeps a failed preload partial.
+	b.Expire()
+	check(failed, "first-refreshed", false)
+	// A newer concurrent paired read in the same generation confirms the cache even if expired before resolve.
+	_, _, _, publishPaired := b.PairedRead(true)
+	if p, ok := publishPaired(new("first-paired")); !ok || p == nil || *p != "first-paired" {
+		t.Fatalf("PairedRead publish failed: p=%v ok=%v", p, ok)
+	}
+	b.Expire()
+	check(failed, "first-paired", true)
+	b.Replace(new("second"), time.Now())
+	check(pre, "second", true)
+	check(failed, "second", true)
+	b.InstallGroup(new("third"), nil, nil, nil, identity)
+	check(pre, "third", true)
+	b.Invalidate(nil)
+	check(pre, "third", false)
+	st.FailSettings(nil)
+	st.SetRaw(settings.ProfileKey, []byte(`"fourth"`))
+	preload()
+	b.Expire() // Expiry after post-invalidation confirmed read does not unconfirm the new generation.
+	check(pre, "fourth", true)
+	b.Invalidate(new(int64(4)))
+	check(pre, "fourth", false)
+}
+
+func TestSnapshotProfileInterleavings(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		st := &countingStore{MemStore: new(platformtest.MemStore)}
+		var b settings.ProfileCache[int]
+		identity := func(v int, _ *int) int { return v }
+		type recordedLoad struct {
+			load          settings.ProfileSnapshotLoad[int]
+			gen           uint64
+			confirmedAtOp uint64
+			succeeded     bool
+		}
+		var loads []recordedLoad
+		var revision int
+		var curGen, curConfirmed, curConfirmedGen uint64
+		var hasCached bool
+		var cachedVal int
+		for step := range rapid.IntRange(1, 80).Draw(t, "steps") {
+			op := rapid.SampledFrom([]string{"read", "paired_read", "fail", "replace", "group", "invalidate", "expire", "resolve"}).Draw(t, "op")
+			switch op {
+			case "read", "fail":
+				beforeConfirmed := curConfirmed
+				readsBefore := st.reads.Load()
+				if op == "fail" {
+					b.Expire()
+					st.FailSettings(context.DeadlineExceeded)
+				}
+				load := b.Preload(context.Background(), func() platform.Store { return st }, identity, t.Logf)
+				st.FailSettings(nil)
+				succeeded := op == "read"
+				if succeeded && st.reads.Load() > readsBefore {
+					curConfirmed++
+					curConfirmedGen = curGen
+					hasCached, cachedVal = true, revision
+				}
+				loads = append(loads, recordedLoad{load: load, gen: curGen, confirmedAtOp: beforeConfirmed, succeeded: succeeded})
+			case "paired_read":
+				_, _, _, publish := b.PairedRead(true)
+				if _, ok := publish(new(revision)); ok {
+					curConfirmed++
+					curConfirmedGen = curGen
+					hasCached, cachedVal = true, revision
+				}
+			case "replace", "group":
+				revision++
+				if err := st.PutSetting(context.Background(), settings.ProfileKey, revision); err != nil {
+					t.Fatal(err)
+				}
+				if op == "group" {
+					b.InstallGroup(new(revision), nil, nil, nil, identity)
+				} else {
+					b.Replace(new(revision), time.Now())
+				}
+				curGen++
+				curConfirmed++
+				curConfirmedGen = curGen
+				hasCached, cachedVal = true, revision
+			case "invalidate":
+				b.Invalidate(nil)
+				curGen++
+			case "expire":
+				b.Expire()
+			case "resolve":
+				if len(loads) == 0 {
+					continue
+				}
+				entry := rapid.SampledFrom(loads).Draw(t, "publisher")
+				before := st.reads.Load()
+				saved, ok, last, has := b.ResolveForSnapshot(entry.load)
+				if st.reads.Load() != before || ok != (saved != nil) || has != (last != nil) ||
+					ok && saved != last || hasCached && (!has || *last != cachedVal) {
+					t.Fatalf("step %d lost confirmed value %d (has=%v last=%v) or read store", step, cachedVal, has, last)
+				}
+				wantOK := false
+				if entry.gen != curGen {
+					wantOK = hasCached && curConfirmed > 0 && curConfirmedGen == curGen
+				} else if entry.succeeded {
+					wantOK = true
+				} else {
+					wantOK = hasCached && curConfirmed > entry.confirmedAtOp
+				}
+				if ok != wantOK {
+					t.Fatalf("step %d savedOK=%v want=%v (entryGen=%d curGen=%d succeeded=%v entryConf=%d curConf=%d curConfGen=%d hasCached=%v)",
+						step, ok, wantOK, entry.gen, curGen, entry.succeeded, entry.confirmedAtOp, curConfirmed, curConfirmedGen, hasCached)
+				}
+			}
+		}
+	})
 }

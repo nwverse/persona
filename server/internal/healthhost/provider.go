@@ -2,12 +2,10 @@ package healthhost
 
 import (
 	"context"
-	"net/http"
 	"slices"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -58,31 +56,6 @@ func LegacyToolAvailable(name string, legacy bool) bool {
 	return name != Tool && name != StrengthTool || legacy
 }
 
-// GateLegacyRoutes wraps every route registered by the compiled module. The read-only history routes are registered
-// separately and deliberately stay available. LEGACY takes the original path unchanged.
-func GateLegacyRoutes(handle func(string, http.HandlerFunc), allowed func() bool) func(string, http.HandlerFunc) {
-	return GateHealthRoutes(handle, allowed, nil)
-}
-
-// GateHealthRoutes additionally keeps the legacy catalog-media handler available in CLAIMED. That handler only
-// validates an existing signed token and reads a local catalog image; it performs no Health business write and the
-// plugin cannot decrypt tokens issued before the claim.
-func GateHealthRoutes(handle func(string, http.HandlerFunc), legacyAllowed, claimedMediaAllowed func() bool) func(string, http.HandlerFunc) {
-	return func(pattern string, fn http.HandlerFunc) {
-		handle(pattern, func(w http.ResponseWriter, r *http.Request) {
-			if legacyAllowed() {
-				fn(w, r)
-				return
-			}
-			if pattern == assistantwire.RouteHealthCatalogMedia && claimedMediaAllowed != nil && claimedMediaAllowed() {
-				fn(w, r)
-				return
-			}
-			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
-		})
-	}
-}
-
 // Projector caches the authority read only briefly so per-request Health gates do not query PostgreSQL each time.
 // A failed read becomes an unknown authority and therefore denies writes until the next successful read.
 type Projector struct {
@@ -102,7 +75,8 @@ func WorkoutsBlocked(p Projection) bool {
 }
 
 // Project returns the current projection. Installations without an authority store or provider source are older
-// test/embedder setups and retain the legacy behavior; a present authority store that errors fails closed.
+// test/embedder setups and retain the legacy behavior; a present authority store that errors fails closed without
+// caching the failed read across unrelated healthy callers.
 func (p *Projector) Project(ctx context.Context, legacy bool, source ProviderSource, authority Authority, force bool) Projection {
 	if source == nil && authority == nil {
 		return ProjectProvider(ProviderStatus{Authority: AuthorityLegacy}, legacy)
@@ -110,7 +84,13 @@ func (p *Projector) Project(ctx context.Context, legacy bool, source ProviderSou
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if force || p.fetched.IsZero() || time.Since(p.fetched) >= healthProjectionTTL {
-		p.status = readProviderStatus(ctx, source, authority)
+		status, err := readProviderStatus(ctx, source, authority)
+		if err != nil {
+			p.status = ProviderStatus{}
+			p.fetched = time.Time{}
+			return ProjectProvider(ProviderStatus{}, legacy)
+		}
+		p.status = status
 		p.fetched = time.Now()
 	}
 	return ProjectProvider(p.status, legacy)
@@ -123,22 +103,25 @@ func (p *Projector) Invalidate() {
 	p.mu.Unlock()
 }
 
-func readProviderStatus(ctx context.Context, source ProviderSource, authority Authority) ProviderStatus {
+func readProviderStatus(ctx context.Context, source ProviderSource, authority Authority) (ProviderStatus, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	call, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	if err := call.Err(); err != nil {
+		return ProviderStatus{}, err
+	}
 	if source != nil {
 		status, err := source.ModuleProviderStatus(call)
 		if err != nil {
-			return ProviderStatus{}
+			return ProviderStatus{}, err
 		}
-		return status
+		return status, nil
 	}
 	state, epoch, err := authority.HealthAuthorityState(call)
 	if err != nil {
-		return ProviderStatus{}
+		return ProviderStatus{}, err
 	}
-	return ProviderStatus{Authority: state, Epoch: epoch}
+	return ProviderStatus{Authority: state, Epoch: epoch}, nil
 }
