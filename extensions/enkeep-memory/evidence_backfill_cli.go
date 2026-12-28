@@ -23,7 +23,6 @@ type EvidenceBackfillCLIOptions struct {
 	InputPath    string
 	BackupRoot   string
 	RestorePath  string
-	RuleCompare  string
 	DryRun, JSON bool
 	Out          io.Writer
 }
@@ -45,7 +44,6 @@ type EvidenceBackfillCLIReport struct {
 	Updated       int                           `json:"updated,omitempty"`
 	StoreCache    *store.ProvenanceCacheReport  `json:"store_cache,omitempty"`
 	LedgerCache   *ledger.ProvenanceCacheReport `json:"ledger_cache,omitempty"`
-	RuleCompare   string                        `json:"rule_compare,omitempty"`
 }
 
 func evidenceBackfillCmd(args []string) error {
@@ -54,7 +52,6 @@ func evidenceBackfillCmd(args []string) error {
 	inputPath := fs.String("input", "", "JSONL rows keyed by entry_id, qr, ref, day and n")
 	backupRoot := fs.String("backup-root", "", "backup directory (default: sibling of state)")
 	restorePath := fs.String("restore", "", "restore the exact state/ subdirectory from this backup root")
-	ruleCompare := fs.String("rule-compare", "", "write a content-free 964-rule before/after TSV to this path")
 	apply := fs.Bool("apply", false, "write state (default is dry-run); with -restore, replace the live directory")
 	asJSON := fs.Bool("json", false, "emit content-free JSON")
 	if err := fs.Parse(args); err != nil {
@@ -65,8 +62,8 @@ func evidenceBackfillCmd(args []string) error {
 	}
 	_, err := RunEvidenceBackfillCLI(EvidenceBackfillCLIOptions{
 		StateDir: *stateDir, InputPath: *inputPath, BackupRoot: *backupRoot,
-		RestorePath: *restorePath, RuleCompare: *ruleCompare,
-		DryRun: !*apply, JSON: *asJSON, Out: os.Stdout,
+		RestorePath: *restorePath,
+		DryRun:      !*apply, JSON: *asJSON, Out: os.Stdout,
 	})
 	return err
 }
@@ -142,15 +139,6 @@ func RunEvidenceBackfillCLI(opts EvidenceBackfillCLIOptions) (EvidenceBackfillCL
 		}
 	}
 
-	var beforeRules map[string]ruleComparisonRow
-	if !opts.DryRun && opts.RuleCompare != "" && ls != nil {
-		privIdx, err := stStore.EnsurePrivacyIndex(map[string]string{})
-		if err != nil {
-			return rep, fmt.Errorf("build before privacy index: %w", err)
-		}
-		beforeRules = collectRuleComparison(st, ls, privIdx.Lookup)
-	}
-
 	plan, err := store.PlanEvidenceBackfill(st, rows)
 	if err != nil {
 		return rep, err
@@ -213,18 +201,6 @@ func RunEvidenceBackfillCLI(opts EvidenceBackfillCLIOptions) (EvidenceBackfillCL
 			return rep, fmt.Errorf("save ledger (state saved; backup at %s): %w", backupRoot, err)
 		}
 	}
-	if opts.RuleCompare != "" && ls != nil {
-		privIdx, err := stStore.EnsurePrivacyIndex(map[string]string{})
-		if err != nil {
-			return rep, fmt.Errorf("build after privacy index: %w", err)
-		}
-		afterRules := collectRuleComparison(st, ls, privIdx.Lookup)
-		if err := writeRuleComparison(opts.RuleCompare, beforeRules, afterRules); err != nil {
-			return rep, err
-		}
-		rep.RuleCompare = opts.RuleCompare
-	}
-
 	if opts.JSON {
 		return rep, json.NewEncoder(opts.Out).Encode(rep)
 	}
