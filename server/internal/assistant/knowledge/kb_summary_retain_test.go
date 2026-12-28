@@ -71,14 +71,14 @@ func TestMemoryRetainSkipsClassifiedAndDeletedKBSummaries(t *testing.T) {
 	if _, err := e.DeleteProject("removed", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	stream := sourceEventHead(t, e, 3)
-	if n, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); n != 3 || err != nil {
+	stream := sourceEventHead(t, e, 5)
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); n != 5 || err != nil {
 		t.Fatalf("settle ineligible receipts: %d, %v", n, err)
 	}
 	if len(checked) != 2 || !slices.Equal(checked[0], []string{"health"}) || !slices.Equal(checked[1], []string{"finance"}) {
 		t.Fatalf("retain did not check the current classification: %v", checked)
 	}
-	if position, err := store.KBEventCheckpoint(t.Context(), stream, p.consumer); err != nil || position != 3 {
+	if position, err := store.KBEventCheckpoint(t.Context(), stream, p.consumer); err != nil || position != 5 {
 		t.Fatalf("ineligible receipts blocked the queue: %d, %v", position, err)
 	}
 }
@@ -369,7 +369,58 @@ func TestRetainPersonSummaryRechecksAccess(t *testing.T) {
 		return nil
 	}}
 	c.BindExtensions(p)
-	if n, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); n != 2 || err != nil || !dispatched {
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); n != 3 || err != nil || !dispatched {
 		t.Fatal(n, err, dispatched)
+	}
+}
+
+type retiringSummaryWriter struct {
+	*retainTestProvider
+	retired []kbwire.SourceID
+	fail    bool
+}
+
+func (p *retiringSummaryWriter) SupersedeMemorySummary(_ context.Context, _ kbwire.EventConsumer, event kbwire.DurableEvent, ref kbwire.DurableSourceRef) error {
+	if len(event.SourceRefs) != 1 || !event.SourceRefs[0].Equal(ref) {
+		return kbwire.ErrSourceEventGap
+	}
+	if p.fail {
+		return context.DeadlineExceeded
+	}
+	p.retired = append(p.retired, ref.SourceID)
+	return nil
+}
+
+func TestRetainWithdrawsBlockedAndDeletedSummaries(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	var writes int
+	p := &retiringSummaryWriter{retainTestProvider: &retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, _ kbwire.RetainMaterial) error { writes++; return nil }}}
+	c.BindExtensions(p)
+	putRetainSummary(t, e, "removed", "Before deletion", nil)
+	putRetainSummary(t, e, "classified", "Before classification", nil)
+	if err := e.Store.PutPerson(&kb.Person{ID: "editor", Name: "Editor"}); err != nil {
+		t.Fatal(err)
+	}
+	e.WritePersonSummary("editor")
+	consume := func() (int, error) { return consumeRetainTest(t, c, e, store, p.consumer, time.Now()) }
+	if n, err := consume(); n != 3 || err != nil || writes != 3 {
+		t.Fatal(n, err, writes)
+	}
+	if _, err := e.DeleteProject("removed", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplyUser(kb.KindProject, "classified", kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.PutSummary(kb.KindPerson, "editor", "[用户原话] Private view"); err != nil {
+		t.Fatal(err)
+	} // i18n-ignore: profile marker
+	p.fail = true
+	if n, err := consume(); n != 0 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(n, err)
+	}
+	p.fail = false
+	if n, err := consume(); n != 3 || err != nil || writes != 3 || !slices.Equal(p.retired, []kbwire.SourceID{"project:removed", "project:classified", "person:editor"}) {
+		t.Fatal(n, err, writes, p.retired)
 	}
 }

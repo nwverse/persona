@@ -282,6 +282,9 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 			entityHasStyle = entity.CommunicationStyle != ""
 		}
 		t.Persisted = true
+		if changed && exists && len(t.SensitiveCategories) > 0 && !bytes.Equal(current["sensitive_categories"], incoming["sensitive_categories"]) {
+			err = s.withdrawSummaryLocked(kind, id, "classified")
+		}
 	}
 	return changed && err == nil, err
 }

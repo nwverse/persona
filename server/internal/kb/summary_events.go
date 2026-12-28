@@ -42,25 +42,46 @@ func (s *Store) publishSummaryLocked(kind, id string, body []byte) error {
 	if !s.recordEvents() {
 		return nil
 	}
-	var source string
-	switch kind {
-	case KindProject:
-		source = "project:" + SafeID(id)
-	case KindPerson:
-		source = "person:" + SafeID(id)
-	case KindChat:
-		source = "chat:" + SafeID(id)
-	default:
+	source := summarySourceID(kind, id)
+	if source == "" {
 		return nil
 	}
 	material, err := s.readSummaryLocked(source)
 	if err != nil || material.Ref.SourceID == "" {
 		return err
 	}
-	if !bytes.Equal([]byte(material.Content), body) {
+	if material.Ref.Digest != sourceDigest(body) {
 		return nil
 	}
 	return s.publishSummaryRef(material.Ref)
+}
+
+func summarySourceID(kind, id string) string {
+	switch kind {
+	case KindProject:
+		return "project:" + SafeID(id)
+	case KindPerson:
+		return "person:" + SafeID(id)
+	case KindChat:
+		return "chat:" + SafeID(id)
+	}
+	return ""
+}
+
+// Classification can change after the original receipt was acknowledged,
+// without changing the file. Give the withdrawal its own journal identity.
+func (s *Store) withdrawSummaryLocked(kind, id string, reason string) error {
+	source := summarySourceID(kind, id)
+	if source == "" || !s.recordEvents() {
+		return nil
+	}
+	material, err := s.readSummaryLocked(source)
+	if err != nil || material.Ref.SourceID == "" {
+		return err
+	}
+	ref := material.Ref
+	ref.SourceRevision = kbwire.SourceRevision("withdraw-" + reason + "-" + string(ref.SourceRevision))
+	return s.publishSummaryRef(ref)
 }
 
 func (s *Store) publishSummaryRef(ref kbwire.DurableSourceRef) error {
@@ -78,6 +99,9 @@ func (s *Store) ReadSummaryRef(ref kbwire.DurableSourceRef) (kbwire.RetainMateri
 	}
 	if known, err := s.hasSourceRef(ref); !known || err != nil {
 		return kbwire.RetainMaterial{}, kbwire.SourceUnverified, err
+	}
+	if strings.HasPrefix(string(ref.SourceRevision), "withdraw-") {
+		return kbwire.RetainMaterial{}, kbwire.SourceUnavailable, nil
 	}
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
@@ -134,13 +158,8 @@ func (s *Store) readSummaryLocked(source string) (kbwire.RetainMaterial, error) 
 	}
 	path := s.path(kind, id, "summary.md")
 	raw, ok, err := readRegularFileStrict(path)
-	if err != nil || !ok || len(raw) > kbwire.RetainContentMost || !utf8.Valid(raw) || strings.TrimSpace(string(raw)) == "" {
+	if err != nil || !ok {
 		return kbwire.RetainMaterial{}, err
-	}
-	// A profile may quote a private chat or name a restricted project. Never send a redacted
-	// substitute under the original digest. Recheck these links again at dispatch.
-	if kind == KindPerson && filterPersonSummary(string(raw), nil, s.hiddenSummaryLink) != string(raw) {
-		return kbwire.RetainMaterial{}, nil
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -202,7 +221,19 @@ func (s *Store) currentSummaryLocked(ref kbwire.DurableSourceRef) (kbwire.Retain
 		})
 		return current, err
 	}
-	return s.readSummaryLocked(string(ref.SourceID))
+	material, err := s.readSummaryLocked(string(ref.SourceID))
+	if err != nil || material.Ref.SourceID == "" {
+		return kbwire.RetainMaterial{}, err
+	}
+	text := material.Content
+	// Keep a journal coordinate even when the replacement cannot be sent.
+	// Recheck embedded links before dispatch without rewriting the digest.
+	kind, _, _ := SummarySourceEntity(string(ref.SourceID))
+	if len(text) > kbwire.RetainContentMost || !utf8.ValidString(text) || strings.TrimSpace(text) == "" ||
+		kind == KindPerson && filterPersonSummary(text, nil, s.hiddenSummaryLink) != text {
+		return kbwire.RetainMaterial{}, nil
+	}
+	return material, nil
 }
 
 func (s *Store) projectLogMaterialLocked(id, tail string, revision kbwire.SourceRevision) (kbwire.RetainMaterial, error) {

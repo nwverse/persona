@@ -86,3 +86,19 @@ func TestPersonSummaryReplacesPrivateDocument(t *testing.T) {
 		}
 	}
 }
+
+func TestPrivateSummaryCoordinatesKeepTopicIsolated(t *testing.T) {
+	grant := retainGrant{consumer: "writer", binding: &Binding{Contribution: "memory", OwnerID: "test-owner", Dataset: "default"}}
+	for _, kind := range []string{"topic", "doc", "meeting", "event", "recording"} {
+		event, m := retainEvent(7, "current", "content")
+		m.Ref.Kind, m.Ref.SourceID, m.Ref.Day = kbwire.SourceSummary, kbwire.SourceID(kind+":atlas"), ""
+		p := retainParams(grant, event, m)
+		want := ""
+		if kind == "topic" {
+			want = "atlas"
+		}
+		if p.Topic != want || p.Project != "" || p.Visibility != "private" || p.Scope.Kind != "global" || p.Scope.ID != "main" || p.SourceRef.Segment == "" {
+			t.Fatal(p)
+		}
+	}
+}
