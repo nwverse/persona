@@ -26,6 +26,11 @@ import (
 // skew on either side of that minute, without prefix or fuzzy text matching.
 const kbSentSlack = 2 * time.Minute
 
+const (
+	githubConnector    = "github"
+	githubReviewAction = "github_review"
+)
+
 type kbSentStore interface {
 	SentAsUsersForArchive(context.Context, string, time.Time, time.Time) ([]connectorwire.SentAsUser, error)
 }
@@ -246,7 +251,7 @@ func (c kbSentChat) mark(lines []kbSentLine, rows []connectorwire.SentAsUser) {
 		}
 		if l.identity.Ref != "" {
 			byRef[l.identity.Ref] = append(byRef[l.identity.Ref], i)
-			if c.connector == "github" {
+			if c.connector == githubConnector {
 				if _, isEdit := githubEditBaseRef(l.identity.Ref); isEdit {
 					githubEditLines = append(githubEditLines, i)
 				}
@@ -255,7 +260,7 @@ func (c kbSentChat) mark(lines []kbSentLine, rows []connectorwire.SentAsUser) {
 		if l.body != "" {
 			byText[l.body] = append(byText[l.body], i)
 		}
-		if c.connector == "github" && l.reviewBody != "" {
+		if c.connector == githubConnector && l.reviewBody != "" {
 			byReviewText[l.reviewBody] = append(byReviewText[l.reviewBody], i)
 		}
 	}
@@ -328,12 +333,12 @@ func (c kbSentChat) mark(lines []kbSentLine, rows []connectorwire.SentAsUser) {
 		}
 		seen := map[int]bool{}
 		addFallback(byText[text], seen)
-		if c.connector == "github" && row.Action == "github_review" && text != "" {
+		if c.connector == githubConnector && row.Action == githubReviewAction && text != "" {
 			addFallback(byReviewText[text], seen)
 		}
 	}
 	match(fallback)
-	if c.connector == "github" && len(githubEditLines) > 0 {
+	if c.connector == githubConnector && len(githubEditLines) > 0 {
 		c.reconcileGitHubEdits(lines, rows, githubEditLines)
 	}
 }
@@ -438,11 +443,11 @@ func kbSentRef(row connectorwire.SentAsUser) string {
 	if row.MessageRef == "" {
 		return ""
 	}
-	if row.Connector == "github" {
+	if row.Connector == githubConnector {
 		switch row.Action {
 		case "github_comment":
 			return "c" + row.MessageRef
-		case "github_review":
+		case githubReviewAction:
 			return "r" + row.MessageRef
 		default:
 			return ""
@@ -502,7 +507,7 @@ func (c kbSentChat) exactTarget(row connectorwire.SentAsUser) bool {
 	switch {
 	case c.lark:
 		return larkfamily.IsSource(c.chat.Source) || c.target(row)
-	case c.connector == "github":
+	case c.connector == githubConnector:
 		return c.chat.Source == c.connector || c.target(row)
 	default:
 		return c.target(row)
