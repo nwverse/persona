@@ -287,14 +287,14 @@ func RemoveMachineEntry(dir, id string) (bool, error) {
 	return found, err
 }
 
-// ForwardedHTTPS reports whether a reverse proxy indicated the client spoke HTTPS to the edge proxy.
-// In chained reverse-proxy deployments (Browser --HTTPS--> Edge Proxy --HTTP--> Internal Proxy --HTTP--> Hub),
-// the leftmost entry carries the browser-facing scheme required by __Host- cookie isolation and proxy transport checks.
+// ForwardedHTTPS reports whether the immediate reverse proxy indicated the client spoke HTTPS to it.
+// Only the rightmost proxy-appended entry is trusted so an HTTP client cannot spoof an earlier hop,
+// and malformed RFC 7239 Forwarded quoting or duplicate proto parameters fail closed.
 func ForwardedHTTPS(r *http.Request) bool {
-	if proto, ok := firstHeaderListToken(r.Header.Values("X-Forwarded-Proto")); ok {
+	if proto, ok := lastHeaderListToken(r.Header.Values("X-Forwarded-Proto")); ok {
 		return strings.EqualFold(proto, "https")
 	}
-	element, ok := firstForwardedElement(r.Header.Values("Forwarded"))
+	element, ok := lastForwardedElement(r.Header.Values("Forwarded"))
 	if !ok {
 		return false
 	}
@@ -322,20 +322,22 @@ func ForwardedHTTPS(r *http.Request) bool {
 	return isHTTPS
 }
 
-func firstHeaderListToken(values []string) (string, bool) {
-	for _, raw := range values {
-		v := strings.TrimSpace(raw)
+func lastHeaderListToken(values []string) (string, bool) {
+	for i := len(values) - 1; i >= 0; i-- {
+		v := strings.TrimSpace(values[i])
 		if v == "" {
 			continue
 		}
-		first, _, _ := strings.Cut(v, ",")
-		return strings.TrimSpace(first), true
+		if comma := strings.LastIndexByte(v, ','); comma >= 0 {
+			return strings.TrimSpace(v[comma+1:]), true
+		}
+		return v, true
 	}
 	return "", false
 }
 
-func firstForwardedElement(values []string) (string, bool) {
-	var first string
+func lastForwardedElement(values []string) (string, bool) {
+	var last string
 	found := false
 	for _, raw := range values {
 		v := strings.TrimSpace(raw)
@@ -346,12 +348,10 @@ func firstForwardedElement(values []string) (string, bool) {
 		if !ok {
 			return "", false
 		}
-		if !found {
-			first = strings.TrimSpace(parts[0])
-			found = true
-		}
+		last = strings.TrimSpace(parts[len(parts)-1])
+		found = true
 	}
-	return first, found
+	return last, found
 }
 
 func splitUnquoted(s string, sep byte) ([]string, bool) {
