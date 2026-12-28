@@ -106,6 +106,12 @@ func (b *Occupancy) Drain(ctx context.Context, queue Queue, machine, cwd string)
 		}
 		if !w.task.SaveClaim(ctx) {
 			b.Release(w.id)
+			_, current := queue.WorkspaceWaiters(ctx, machine, cwd)
+			if !slices.ContainsFunc(current, func(other Waiter) bool {
+				return other.id == w.id && other.plan == w.plan && other.index == w.index
+			}) {
+				return
+			}
 			continue
 		}
 		b.mu.Lock()
