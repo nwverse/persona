@@ -151,10 +151,11 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 	st.Unlock()
 	a.DrainPublish()
 	a.waitRecallIndexBuild()
+	a.asOfDay = "2026-12-25"
 
 	warmRead := func(label string) {
 		t.Helper()
-		if _, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 50, AsOfDay: "2026-12-25"}); err != nil {
+		if _, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 50}); err != nil {
 			t.Fatalf("%s memoryPage: %v", label, err)
 		}
 	}
@@ -163,6 +164,7 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 	a.scheduleWirePlacesRefresh("init", false)
 	a.waitWirePlacesIdle(t)
 	warmRead("initial warm")
+	a.waitWarmPool()
 
 	genBefore := a.memCacheGeneration()
 	idxBefore := a.wirePlaceIndexSnapshot()
@@ -180,6 +182,7 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 	a.noteKBProjectsFetched(curProjs)
 	a.scheduleWirePlacesRefresh("unrelated-conv", false)
 	a.waitWirePlacesIdle(t)
+	a.waitWarmPool()
 
 	idxAfterUnrel := a.wirePlaceIndexSnapshot()
 	if idxAfterUnrel == idxBefore || idxAfterUnrel.Version == idxBefore.Version {

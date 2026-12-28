@@ -1140,6 +1140,8 @@ func TestAppWirePlaceIndexSwapAndOffModeByteIdentical(t *testing.T) {
 		t.Fatalf("UpdateConfig(true): %v", err)
 	}
 	a.setWirePlaceIndex(idx1)
+	a.servedChanged(false, "wire_places")
+	a.waitWarmPool()
 	res1, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 20})
 	if err != nil {
 		t.Fatalf("on idx1: %v", err)
@@ -1158,6 +1160,8 @@ func TestAppWirePlaceIndexSwapAndOffModeByteIdentical(t *testing.T) {
 
 	// Swap atomic WirePlaceIndex -> idx2 takes effect immediately on next page (cache key includes index version).
 	a.setWirePlaceIndex(idx2)
+	a.servedChanged(false, "wire_places")
+	a.waitWarmPool()
 	res2, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 20})
 	if err != nil {
 		t.Fatalf("on idx2: %v", err)

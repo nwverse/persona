@@ -145,6 +145,8 @@ func TestStandingWireNoSendCrossPathParityAndAuditStats(t *testing.T) {
 		{ID: "proj-unknown-shed", Name: "Shed"},
 	}, nil, nil, nil)
 	a.setWirePlaceIndex(idxAligned)
+	a.servedChanged(false, "wire_places")
+	a.waitWarmPool()
 	pageIDs2 := standingFromPage()
 	traceIDs2 := standingFromTraces()
 	if !slices.Equal(pageIDs2, []string{noSendEntry.ID}) {

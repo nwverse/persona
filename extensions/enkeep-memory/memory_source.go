@@ -375,8 +375,7 @@ func (a *app) logLedgerChangedEvent(statusClass string, rulebookEmpty bool) {
 	)
 }
 
-// servedChanged is the only served-input revision entry. Immediate invalidation
-// clears projections before dropping the published set; refresh keeps it readable.
+// servedChanged is the only revision entry: invalidate clears projections first; refresh keeps the old set readable.
 func (a *app) servedChanged(invalidate bool, reason string) uint64 {
 	if a == nil {
 		return 0
@@ -421,7 +420,9 @@ func (a *app) servedChanged(invalidate bool, reason string) uint64 {
 		logChannel = "local"
 	}
 	a.logMemoryInvalidation(logChannel, reason)
-	a.resumeServedWorker()
+	if !invalidate || a.c != nil && a.c.OnPublish != nil {
+		a.resumeServedWorker()
+	}
 	return version
 }
 
@@ -1663,8 +1664,7 @@ func (a *app) rememberServedView(room int, verified bool) {
 	}
 }
 
-// buildServedInputs is the only place that assembles the state, carriers,
-// claims, extras and applicability inputs used by both reads and warm-up.
+// buildServedInputs assembles state, carriers, claims, extras and applicability inputs once.
 func (a *app) buildServedInputs(snap *curate.Snapshot, asOfDay string) *servedInputs {
 	if a == nil || a.c == nil || snap == nil || snap.State == nil {
 		return nil

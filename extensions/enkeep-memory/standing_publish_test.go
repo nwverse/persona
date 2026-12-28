@@ -56,6 +56,7 @@ func newServedPublishApp(t *testing.T, n int) (*app, *curate.Curator, *time.Time
 	memsrc.ClearPagePoolCache()
 	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
 	a, _, c, _ := newWithdrawalTestApp(t, servedPublishState(n, "old"))
+	c.OnPublish = func(*store.State) {}
 	c.Now = func() time.Time { return now }
 	c.Cfg.StandingProfile = memsrc.StandingProfileApplicability
 	c.Cfg.ResidentBytes = memsrc.ApplicabilityMaxResidentBytes
@@ -70,8 +71,14 @@ func publishServedState(a *app, c *curate.Curator, st *store.State) {
 	c.Publish()
 }
 
-func (a *app) warmMemoryPoolForSnapshot(_ *store.State) {
-	a.servedChanged(false, "test")
+func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
+	a.pubMu.Lock()
+	s := a.servedPub.published
+	dirty := s == nil || s.snap.State != st || s.version < a.servedPub.want
+	a.pubMu.Unlock()
+	if dirty {
+		a.servedChanged(false, "test")
+	}
 	a.waitWarmPool()
 }
 
