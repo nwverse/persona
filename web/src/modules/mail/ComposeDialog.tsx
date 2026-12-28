@@ -2,7 +2,7 @@
 // with Re:, the thread ids and the start of the mail quoted (replyDraft). Sent by the hub (POST /mail/send).
 // "Cancel" drops the mail; closing it any other way (Esc, a click outside, the page under it going away) keeps it for the
 // next "New email" in this page.
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { credentialOwner, errorText, onCredentialChange, subscribeCredentialOwner } from "../../lib/api";
 import type { MailAccount } from "../../lib/inbox";
 import { badAddresses, newDraft, parseAddresses, sendMail, type ComposeDraft } from "./mail";
@@ -37,6 +37,12 @@ export function ComposeDialog(props: ComposeDialogProps) {
   // stamped default manager. Keep the item context unchanged for sends; resolve the default only for draft identity.
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const manager = useItemManager();
+  const previousOwner = useRef(owner);
+  useLayoutEffect(() => {
+    if (previousOwner.current === owner) return;
+    previousOwner.current = owner;
+    if (props.draftKey.startsWith("reply:") || props.draftKey.startsWith("reply-all:")) props.onClose();
+  }, [owner, props.draftKey, props.onClose]);
   const key = JSON.stringify([owner, manager || defaultManager(), props.draftKey]);
   return <OwnedComposeDialog key={key} {...props} draftKey={key} owner={owner} manager={manager} />;
 }
