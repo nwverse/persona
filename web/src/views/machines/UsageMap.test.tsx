@@ -414,6 +414,185 @@ describe("UsageMap", () => {
     click(chips[0]);
     expect(testId("usage-selection-rows")!.textContent).toContain("Movies");
   });
+
+  it("drops late trash settlement from a previous machine and keeps the new machine clean", async () => {
+    const mac2: Machine = { id: "mac2", name: "Mini", online: true, os: "darwin" };
+    let resolveTrash!: (resp: Response) => void;
+    const mac2Overview = (): UsageReport => ({ ...overview(), machine_id: "mac2" });
+    const calls: Call[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? "GET").toUpperCase();
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        calls.push({ method, url, body });
+        if (method === "GET" && /^\/api\/v1\/machines\/mac\/storage\/usage\?path=(&|$)/.test(url)) return Promise.resolve(json(overview()));
+        if (method === "GET" && /^\/api\/v1\/machines\/mac2\/storage\/usage\?path=(&|$)/.test(url)) return Promise.resolve(json(mac2Overview()));
+        if (url.startsWith("/api/v1/extensions/-/offload")) return Promise.resolve(json({ providers: [] }));
+        if (method === "POST" && url === "/api/v1/machines/mac/storage/trash") {
+          return new Promise<Response>((resolve) => {
+            resolveTrash = resolve;
+          });
+        }
+        return Promise.resolve(new Response("not found", { status: 404 }));
+      }),
+    );
+
+    render(<UsageMap machine={mac} pollMs={1} />);
+    click(testId("usage-start"));
+    await flush();
+
+    key(box("/Users/me/Movies"), "Delete");
+    click(testId("usage-trash-confirm"));
+    await flush(2);
+    expect(resolveTrash).toBeTypeOf("function");
+
+    // Switch to mac2 while mac's trash POST is still in flight.
+    render(<UsageMap machine={mac2} pollMs={1} />);
+    click(testId("usage-start"));
+    await flush();
+    expect(box("/Users/me/Movies")).toBeTruthy();
+
+    // Late trash response from mac must not attach mac's trash banner or remove mac2's files.
+    act(() => {
+      resolveTrash(
+        json({
+          dry_run: false,
+          freed_bytes: 0,
+          pending_bytes: 60 * GB,
+          items: [{ path: "/Users/me/Movies", display: "~/Movies", bytes: 60 * GB, status: "trashed", trash_id: "t-mac1" }],
+        }),
+      );
+    });
+    await flush();
+
+    expect(testId("usage-notice")).toBeNull();
+    expect(box("/Users/me/Movies")).toBeTruthy();
+    expect(calls.some((c) => c.url.includes("/machines/mac2/storage/trash"))).toBe(false);
+  });
+
+  it("drops late offload run responses after switching machines and never polls the old job on the new machine", async () => {
+    const mac2: Machine = { id: "mac2", name: "Mini", online: true, os: "darwin" };
+    let resolveRun!: (resp: Response) => void;
+    const calls: Call[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? "GET").toUpperCase();
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        calls.push({ method, url, body });
+        if (method === "GET" && /^\/api\/v1\/machines\/mac\/storage\/usage\?path=(&|$)/.test(url)) return Promise.resolve(json(overview()));
+        if (method === "GET" && /^\/api\/v1\/machines\/mac2\/storage\/usage\?path=(&|$)/.test(url)) return Promise.resolve(json({ ...overview(), machine_id: "mac2" }));
+        if (url.startsWith("/api/v1/extensions/-/offload")) return Promise.resolve(json({ providers: [provider] }));
+        if (url.startsWith("/api/v1/extensions/example/-/offload/cloud/inventory")) return Promise.resolve(json(inventory));
+        if (method === "POST" && url.endsWith("/offload/cloud/run")) {
+          return new Promise<Response>((resolve) => {
+            resolveRun = resolve;
+          });
+        }
+        return Promise.resolve(new Response("not found", { status: 404 }));
+      }),
+    );
+
+    render(<UsageMap machine={mac} pollMs={1} />);
+    click(testId("usage-start"));
+    await flush();
+
+    key(box("/Users/me/Movies"), " ");
+    click(testId("usage-tray-offload"));
+    click(testId("usage-offload-confirm"));
+    await flush(2);
+    expect(resolveRun).toBeTypeOf("function");
+
+    render(<UsageMap machine={mac2} pollMs={1} />);
+    click(testId("usage-start"));
+    await flush();
+
+    act(() => resolveRun(json({ job: "j-mac1" }, 202)));
+    await flush();
+
+    expect(testId("usage-job")).toBeNull();
+    expect(calls.some((c) => c.url.includes("/jobs/j-mac1"))).toBe(false);
+  });
+
+  it("closes open context menus when switching machines", async () => {
+    const mac2: Machine = { id: "mac2", name: "Mini", online: true, os: "darwin" };
+    await mapReady([usage([overview()]), providers([]), folder]);
+    contextMenu(box("/Users/me/Movies"));
+    expect(document.querySelectorAll('[role="menuitem"]').length).toBeGreaterThan(0);
+
+    render(<UsageMap machine={mac2} pollMs={1} />);
+    await flush(2);
+    expect(document.querySelectorAll('[role="menuitem"]')).toHaveLength(0);
+  });
+
+  it("prevents duplicate destructive trash and purge requests on rapid double-click before re-render", async () => {
+    let resolveTrash!: (resp: Response) => void;
+    let resolvePurge!: (resp: Response) => void;
+    let trashCount = 0;
+    let purgeCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (method === "GET" && /^\/api\/v1\/machines\/mac\/storage\/usage\?path=(&|$)/.test(url)) return Promise.resolve(json(overview()));
+        if (url.startsWith("/api/v1/extensions/-/offload")) return Promise.resolve(json({ providers: [] }));
+        if (method === "POST" && url === "/api/v1/machines/mac/storage/trash") {
+          trashCount++;
+          return new Promise<Response>((resolve) => {
+            resolveTrash = resolve;
+          });
+        }
+        if (method === "POST" && url === "/api/v1/machines/mac/storage/trash/purge") {
+          purgeCount++;
+          return new Promise<Response>((resolve) => {
+            resolvePurge = resolve;
+          });
+        }
+        return Promise.resolve(new Response("not found", { status: 404 }));
+      }),
+    );
+
+    render(<UsageMap machine={mac} pollMs={1} />);
+    click(testId("usage-start"));
+    await flush();
+
+    key(box("/Users/me/Movies"), "Delete");
+    const trashBtn = testId("usage-trash-confirm") as HTMLButtonElement;
+    act(() => {
+      trashBtn.click();
+      trashBtn.click();
+    });
+    expect(trashCount).toBe(1);
+
+    act(() => {
+      resolveTrash(
+        json({
+          dry_run: false,
+          freed_bytes: 0,
+          pending_bytes: 60 * GB,
+          items: [{ path: "/Users/me/Movies", display: "~/Movies", bytes: 60 * GB, status: "trashed", trash_id: "t1" }],
+        }),
+      );
+    });
+    await flush();
+
+    click(testId("usage-purge"));
+    const purgeBtn = testId("usage-purge-confirm") as HTMLButtonElement;
+    act(() => {
+      purgeBtn.click();
+      purgeBtn.click();
+    });
+    expect(purgeCount).toBe(1);
+
+    act(() => {
+      resolvePurge(json({ freed_bytes: 60 * GB, available_after: 84 * GB, items: [{ trash_id: "t1", status: "purged" }] }));
+    });
+    await flush();
+  });
 });
 
 describe("the map's menu rules", () => {
