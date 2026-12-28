@@ -443,7 +443,10 @@ func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, liveIdx *recallLiveInver
 		// stored catalog fingerprint changes (including initial nil -> ready,
 		// where prevFP is "" and nextFP is non-empty).
 		if prevFP != nextFP {
-			a.requestServedRefresh("recall_index_ready")
+			// Drop only the published input set; advancing memCache generation
+			// here would make an unchanged recall index look new to its builder.
+			a.served.Store(nil)
+			a.notifyMemoryChanged("recall_index_ready")
 		}
 	}
 	return shouldStore
@@ -850,7 +853,6 @@ func (a *app) waitRecallIndexBuild() {
 		done := a.recallBuildDone
 		a.recallBuildMu.Unlock()
 		if done == nil {
-			a.warmWG.Wait()
 			return
 		}
 		<-done

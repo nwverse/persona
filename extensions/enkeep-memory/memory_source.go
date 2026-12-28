@@ -1272,19 +1272,6 @@ func (a *app) buildExtrasWithSnapshots(st *store.State, includeAllLedger bool, a
 	})
 }
 
-// memoryExtras returns the extras passed into memsrc.HubPageWith for live memory.entries RPCs.
-func (a *app) memoryExtrasWithGenAndSnapshots(st *store.State, asOfDay string, profile string, memGen uint64, claimsIn sharedClaimsInput, snaps carrierSnapshots) ([]memsrc.Extra, uint64) {
-	isApp := isUnifiedStandingProfile(profile)
-	extras := a.buildExtrasWithSnapshots(st, false, asOfDay, isApp, isApp, memGen, claimsIn, snaps)
-	a.memCacheMu.RLock()
-	var gen uint64
-	if a.memCache.memValid && len(a.memCache.memExtras) == len(extras) && (len(extras) == 0 || &a.memCache.memExtras[0] == &extras[0]) {
-		gen = a.memCache.memExtrasGen
-	}
-	a.memCacheMu.RUnlock()
-	return extras, gen
-}
-
 func matchesAnyLineageTombstone(ledgerRef string, evIDs []string, texts []string, tombstones []entry.LineageTombstone) bool {
 	if len(tombstones) == 0 {
 		return false
@@ -1650,15 +1637,6 @@ func (a *app) rememberServedView(room int, verified bool) {
 		a.recentViews = append(a.recentViews, v)
 	}
 }
-func (a *app) recentServedViews(fallback int) []servedView {
-	a.viewMu.Lock()
-	views := slices.Clone(a.recentViews)
-	a.viewMu.Unlock()
-	if len(views) == 0 {
-		views = []servedView{{room: fallback}}
-	}
-	return views
-}
 
 // buildServedInputs is the only place that assembles the state, carriers,
 // claims, extras and applicability inputs used by both reads and warm-up.
@@ -1687,7 +1665,13 @@ func (a *app) buildServedInputs(memGen, epoch uint64, snap *curate.Snapshot, asO
 	}
 	active, reincluded := a.wireApplicabilityFlags()
 	cleanup := attachScopedClaimsCachesForMode(eff, &claimsIn, unified || active)
-	extras, extrasGen := a.memoryExtrasWithGenAndSnapshots(eff, asOfDay, profileName, memGen, claimsIn, snaps)
+	extras := a.buildExtrasWithSnapshots(eff, false, asOfDay, unified, unified, memGen, claimsIn, snaps)
+	a.memCacheMu.RLock()
+	var extrasGen uint64
+	if a.memCache.memValid && len(a.memCache.memExtras) == len(extras) && (len(extras) == 0 || &a.memCache.memExtras[0] == &extras[0]) {
+		extrasGen = a.memCache.memExtrasGen
+	}
+	a.memCacheMu.RUnlock()
 	cleanup()
 	wp := memsrc.Params{
 		Contribution: memorySourceID, AsOfDay: asOfDay, StandingProfile: profileName,
@@ -1724,6 +1708,9 @@ func (a *app) loadServedForRead(memGen, epoch uint64, requestedDay string) (*ser
 	}
 	if a.c == nil || a.c.Live == nil {
 		return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
+	}
+	if hook := a.onServedCheckpoint; hook != nil {
+		hook("snapshot")
 	}
 	snap := a.c.Live.Snapshot()
 	if snap == nil || snap.State == nil {
@@ -1806,10 +1793,17 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 	epoch := memsrc.PagePoolGeneration()
 	requestedDay := p.AsOfDay
 	if requestedDay == "" {
-		if cur := a.served.Load(); cur != nil && cur.epoch == epoch && cur.params.AsOfDay != a.serviceAsOfDay() {
-			// Date rollover is a background refresh. Keep answering the published
-			// day until the new set is ready instead of rebuilding in this request.
-			a.requestServedRefresh("day_change")
+		if cur := a.served.Load(); cur != nil && cur.epoch == epoch {
+			if day := a.serviceAsOfDay(); cur.params.AsOfDay != day {
+				// Keep answering the published day. One request covers the running
+				// build, pending latest state and exponential retry window.
+				a.pubMu.Lock()
+				busy := a.warmRunning || a.warmPending != nil || a.warmRetryDelay > 0
+				a.pubMu.Unlock()
+				if !busy {
+					a.requestServedRefresh("day_change")
+				}
+			}
 		}
 	}
 	cached := false
@@ -1856,7 +1850,13 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 func (a *app) warmServedViews(s *servedInputs) (memsrc.Counts, string, error) {
 	var first memsrc.Counts
 	var firstKey string
-	for i, v := range a.recentServedViews(s.params.ResidentBytes) {
+	a.viewMu.Lock()
+	views := slices.Clone(a.recentViews)
+	a.viewMu.Unlock()
+	if len(views) == 0 {
+		views = []servedView{{room: s.params.ResidentBytes}}
+	}
+	for i, v := range views {
 		claimsIn := s.claims
 		cleanup := attachScopedClaimsCachesForMode(s.st, &claimsIn, s.params.UnifiedLine || s.params.WireApplicability)
 		wp := a.servedParams(s, memsrc.Params{
@@ -1896,29 +1896,23 @@ func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 	}
 	if a.onWarmBuildError != nil {
 		if err := a.onWarmBuildError(); err != nil {
-			a.scheduleWarmRetry(st)
+			a.scheduleWarmRetry()
 			return
 		}
 	}
 	counts, auditKey, err := a.warmServedViews(s)
 	if err != nil {
 		log.Printf("enkeep-memory: background memory build failed; keeping the published set: %v", err)
-		a.scheduleWarmRetry(st)
+		a.scheduleWarmRetry()
 		return
 	}
-	if a.isClosed() || memsrc.PagePoolGeneration() != epoch || a.c.Live.Snapshot() != snap {
+	if a.isClosed() || memsrc.PagePoolGeneration() != epoch {
 		return
 	}
 	if s.params.WireApplicability && counts.WireAudit != nil && !(a.selfcardAtlasEnabled() && a.c.St != nil && strings.TrimSpace(a.c.St.Dir) != "") {
 		a.recordWireApplicabilityAudit(a.wireAuditEpoch.Load(), snap.Seq, auditKey, counts.WireAudit)
 	}
 	a.served.Store(s)
-	if reason := a.finishWarmSuccess(); reason != "" {
-		a.notifyMemoryChanged(reason)
-	}
-}
-
-func (a *app) finishWarmSuccess() string {
 	a.pubMu.Lock()
 	a.warmRetryDelay = 0
 	a.warmFirstFailure = time.Time{}
@@ -1927,10 +1921,12 @@ func (a *app) finishWarmSuccess() string {
 		a.warmReason = ""
 	}
 	a.pubMu.Unlock()
-	return reason
+	if reason != "" {
+		a.notifyMemoryChanged(reason)
+	}
 }
 
-func (a *app) scheduleWarmRetry(st *store.State) {
+func (a *app) scheduleWarmRetry() {
 	a.pubMu.Lock()
 	now := time.Now()
 	if a.warmFirstFailure.IsZero() {
@@ -1942,7 +1938,7 @@ func (a *app) scheduleWarmRetry(st *store.State) {
 	}
 	delay := a.warmRetryDelay
 	a.warmRetryDelay = min(delay*2, 5*time.Minute)
-	a.warmPending = st
+	a.warmRetryAt = now.Add(delay)
 	a.pubMu.Unlock()
 	if warn {
 		log.Printf("enkeep-memory: background memory build has not swapped for over 10 minutes")

@@ -623,7 +623,9 @@ func withBackgroundCuration(ctx context.Context) context.Context {
 
 func isBackgroundCuration(ctx context.Context) bool {
 	return ctx != nil && ctx.Value(backgroundCurationCtxKey{}) == true
-} // runOverview runs one overview pass of kind for period on the last snapshot.
+}
+
+// runOverview runs one overview pass of kind for period on the last snapshot.
 func (a *app) runOverview(ctx context.Context, kind, period string) error {
 	if a.ov == nil {
 		return errors.New("the overview is off (its state could not be read)")

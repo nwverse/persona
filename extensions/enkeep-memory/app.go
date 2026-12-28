@@ -163,6 +163,7 @@ type app struct {
 	warmPending            *store.State          // latest snapshot queued for standalone warmMemoryPoolAsync
 	warmReason             string                // Hub notification reason to use after the next successful publish
 	warmRetryDelay         time.Duration         // exponential retry delay after a failed background build
+	warmRetryAt            time.Time             // scheduled first/next retry time
 	warmFirstFailure       time.Time             // start of the current failure stretch
 	warmRunning            bool                  // singleflight guard for standalone warmMemoryPoolAsync
 	warmWG                 sync.WaitGroup        // tracks standalone warmMemoryPoolAsync worker
@@ -171,6 +172,7 @@ type app struct {
 	onCfgPublishSnap       func()                // optional test observer invoked under pubMu before config refresh reads Live.Snapshot
 	onWarmMemoryPoolDone   func()                // optional test hook invoked when warmMemoryPoolForSnapshot returns
 	onWarmBuildError       func() error          // optional test hook simulating a background build failure
+	onServedCheckpoint     func(stage string)    // optional test hook before the served snapshot read
 	idleReclaimMu          sync.Mutex            // protects one-shot idle memguard.Reclaim timer & shutdown flag
 	idleReclaimTimer       *time.Timer           // single-shot timer fired once after idleReclaimDelay of inactivity
 	idleReclaimClosed      bool                  // set by Close() under idleReclaimMu before waiting on idleReclaimWG
