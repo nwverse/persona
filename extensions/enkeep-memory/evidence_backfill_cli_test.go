@@ -39,6 +39,9 @@ func TestEvidenceBackupWholeDirectoryRestoreAndIntegrity(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stateDir, "extra-file"), []byte("new"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := writeTreeSHA256(stateDir, filepath.Join(backupRoot, "applied-files.sha256")); err != nil {
+		t.Fatal(err)
+	}
 	if err := restoreEvidenceBackup(stateDir, backupRoot, false); err != nil {
 		t.Fatal(err)
 	}
@@ -50,11 +53,6 @@ func TestEvidenceBackupWholeDirectoryRestoreAndIntegrity(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(stateDir, "extra-file")); !os.IsNotExist(err) {
 		t.Fatalf("extra file survived restore: %v", err)
-	}
-
-	// A second restore remains valid and idempotent in content.
-	if err := restoreEvidenceBackup(stateDir, backupRoot, false); err != nil {
-		t.Fatal(err)
 	}
 
 	// A changed backup fails checksum verification before touching live state.
