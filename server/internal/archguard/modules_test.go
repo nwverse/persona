@@ -177,6 +177,14 @@ func TestTrimmedCommandsExcludeOptionalPackages(t *testing.T) {
 	}
 }
 
+// portableExtensionsTestedElsewhere names the standalone server/extensions modules whose own test packages are
+// already executed by another step of the same daily server CI run. The node lane's "Core-only and module-less
+// builds" step runs `go test ... github.com/nwverse/persona/server/extensions/briefing/...` (scripts/ci/server.sh),
+// so this guard only compiles briefing's test packages here instead of running them a second time. The other modules
+// have no other go test step in the daily run (the PR-only Extensions CI tests the top-level extensions/ marketplace
+// modules, a different tree), so their tests stay executed by this guard.
+var portableExtensionsTestedElsewhere = map[string]bool{"briefing": true}
+
 // A nested Go module is outside the server's ./... pattern. Check its full
 // test dependency graph offline as well as the direct imports in every build.
 func TestStandardExtensionsArePortable(t *testing.T) {
@@ -203,6 +211,11 @@ func TestStandardExtensionsArePortable(t *testing.T) {
 			deps := run("list", "-mod=readonly", "-deps", "-test", "./...")
 			if strings.Contains(deps, modulePath+"internal/") {
 				t.Fatal("standalone extension depends on a private server package")
+			}
+			if portableExtensionsTestedElsewhere[filepath.Base(dir)] {
+				// Compile the test packages without running their tests: the node lane runs them in full.
+				run("test", "-mod=readonly", "-run", "^$", "-count=1", "./...")
+				return
 			}
 			run("test", "-mod=readonly", "-count=1", "./...")
 		})

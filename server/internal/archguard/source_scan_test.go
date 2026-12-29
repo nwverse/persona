@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -92,8 +93,52 @@ func (s sourceScan) read(path string) scannedFile {
 	if f.src, f.err = os.ReadFile(path); f.err != nil || s.holds != nil && !s.holds(f.src) {
 		return f
 	}
-	f.ast, f.err = parser.ParseFile(f.fset, path, f.src, s.mode)
+	if s.mode == parser.ImportsOnly || !underServerTree(path) {
+		// Imports-only scans (the once-cached serverGoFiles) and scans of temporary planted trees parse per call:
+		// the latter may rewrite the same path between scans and must never read a shared parse.
+		f.ast, f.err = parser.ParseFile(f.fset, path, f.src, s.mode)
+		return f
+	}
+	key, _ := filepath.Abs(path)
+	actual, _ := sourceParseCache.LoadOrStore(key, &sharedParse{fset: token.NewFileSet()})
+	entry := actual.(*sharedParse)
+	entry.once.Do(func() {
+		// The full mode is a superset of every full scan mode: comments and object resolution do not change the
+		// declarations and expressions the guards inspect.
+		entry.file, entry.err = parser.ParseFile(entry.fset, path, f.src,
+			parser.ParseComments|parser.SkipObjectResolution)
+	})
+	f.fset, f.ast, f.err = entry.fset, entry.file, entry.err
 	return f
+}
+
+// sharedParse is one real server file's syntax, parsed once for every sourceScan guard. The AST is read-only.
+type sharedParse struct {
+	once sync.Once
+	fset *token.FileSet
+	file *ast.File
+	err  error
+}
+
+// sourceParseCache keys parsed files by their path. Only files under the server tree are stored; temporary planted
+// directories parse per call.
+var sourceParseCache sync.Map
+
+var serverTreeAbs = sync.OnceValue(func() string {
+	abs, err := filepath.Abs(serverDir)
+	if err != nil {
+		return filepath.Clean(serverDir)
+	}
+	return abs
+})
+
+func underServerTree(path string) bool {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	root := serverTreeAbs()
+	return abs == root || strings.HasPrefix(abs, root+string(filepath.Separator))
 }
 
 // mentions is a sourceScan's holds for a guard that looks for identifiers: Go writes an identifier one way only, so a

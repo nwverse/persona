@@ -101,8 +101,8 @@ func inboxStepUses(f *ast.File) (uses []ast.Node) {
 // operation it needs.
 func TestInboxStepsAreTheSources(t *testing.T) {
 	t.Parallel()
-	fset := token.NewFileSet()
-	for name, f := range assistantFiles(t, fset) {
+	fset, files := assistantFiles(t)
+	for name, f := range files {
 		for _, n := range inboxStepUses(f) {
 			t.Errorf("%s opens a step of the ledger (%s): give %s the operation it needs instead", pos(fset, n), name, strings.Join(inboxStepPackages, ", "))
 		}

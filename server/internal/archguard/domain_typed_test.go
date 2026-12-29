@@ -104,10 +104,7 @@ func TestDomainTyped(t *testing.T) {
 		t.Fatal(err)
 	}
 	contracts := contractSet(serverModule, lists.Contracts)
-	pkgs, err := domainrules.Load(serverDir, serverModule)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pkgs := loadServerDomainPackages(t)
 	strict := map[string]bool{} // import paths of the cores the rules hold in full
 	seams := map[string]bool{}  // import paths of the application seams
 	for _, p := range pkgs {
