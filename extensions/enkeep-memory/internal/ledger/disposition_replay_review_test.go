@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
@@ -87,4 +88,31 @@ func slicesContainsString(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestUndoReplayMismatchRejectsWholeBatchWithoutChangingLedger(t *testing.T) {
+	r := dispLedgerRule("rule-replay-mismatch", StatusActive)
+	s := dispLedgerState(r)
+	before := s.Clone()
+	if !s.ConfirmSupervisorRule(r.ID, false, "2026-12-29") {
+		t.Fatal("supervisor catalog failed")
+	}
+	op := RetirementOperation{}
+	s.FinishDisposition(&op, before, nil)
+	e := replayReviewEntry("entry-unreproduced", "chats/synth-replay-mismatch", "2026-12-29", "2026-12-29")
+	st := &store.State{Entries: map[string]*entry.Entry{e.ID: e}}
+	// A raw entry ID resolves to the backing entry, but normal accounting emits a
+	// sighting ID with its evidence ref and day. The trial must reject that mismatch.
+	r.EvidenceIDs = append(r.EvidenceIDs, e.ID)
+	beforeAttempt := s.Clone()
+	_, err := s.UndoDisposition(op.ID, "2026-12-29T12:00:00Z", st)
+	if err == nil || !strings.Contains(err.Error(), "was not reproduced") {
+		t.Fatalf("undo mismatch error = %v", err)
+	}
+	if !reflect.DeepEqual(s, beforeAttempt) {
+		t.Fatal("rejected replay changed the live ledger")
+	}
+	if _, ok := s.DispositionOperation(op.ID); !ok || s.RetirementOps[0].UndoneAt != "" {
+		t.Fatal("rejected replay marked the operation undone")
+	}
 }

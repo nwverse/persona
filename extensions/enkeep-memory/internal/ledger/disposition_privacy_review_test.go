@@ -19,6 +19,36 @@ func TestComputeRulePrivacyTierUsesSupervisorDecisionOwnership(t *testing.T) {
 	}
 }
 
+func TestUserActionsClearSupervisorDecision(t *testing.T) {
+	for _, action := range []string{"confirm", "promote", "edit", "demote", "step-down", "restore"} {
+		t.Run(action, func(t *testing.T) {
+			r := dispLedgerRule("rule-user", StatusActive)
+			r.SupervisorDecidedAt = "2026-12-30T00:00:00Z"
+			s := dispLedgerState(r)
+			var ok bool
+			switch action {
+			case "confirm":
+				ok = s.ConfirmRule(r.ID, "user", "2026-12-30", false)
+			case "promote":
+				ok = s.PromoteHard(r.ID, HardUserConfirmed, "2026-12-30")
+			case "edit":
+				ok = s.EditRuleText(r.ID, "Synthetic user edit", "2026-12-30")
+			case "demote":
+				ok = s.DemoteRule(r.ID, "2026-12-30")
+			case "step-down":
+				r.Status = StatusHard
+				ok = s.StepDownHard(r.ID, "2026-12-30")
+			case "restore":
+				r.Status = StatusRetired
+				_, ok = s.RestoreRetiredRule(r.ID, StatusActive, "user", "2026-12-30")
+			}
+			if !ok || r.SupervisorDecidedAt != "" {
+				t.Fatalf("user action %s ok=%v decided_at=%q", action, ok, r.SupervisorDecidedAt)
+			}
+		})
+	}
+}
+
 func TestEvaluateCountersOnlyProposesForSupervisorDecision(t *testing.T) {
 	r := dispLedgerRule("rule-counter", StatusActive)
 	r.SupervisorDecidedAt = "2026-12-30T00:00:00Z"
