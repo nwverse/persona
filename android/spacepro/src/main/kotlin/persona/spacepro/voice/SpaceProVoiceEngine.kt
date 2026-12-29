@@ -44,7 +44,7 @@ object VoiceRmsMath {
     private const val MIN_DBFS = -54.0
     private const val MAX_DBFS = -6.0
     private const val MAX_PCM_AMPLITUDE = 32768.0
-    private const val SPEECH_THRESHOLD = 0.14f
+    const val SPEECH_THRESHOLD = 0.14f
 
     fun computeNormalizedRms(samples: ShortArray, count: Int): Float {
         if (count <= 0 || samples.isEmpty()) return 0f
@@ -258,6 +258,11 @@ class SpaceProVoiceEngine internal constructor(
     private var fallenBackToSystemRecognizer: Boolean = false
     private var fallenBackFromPipe: Boolean = false
     private var activeMicPlan: MicPlan? = null
+    private var activeHubDictationConfigured: Boolean = false
+    private var activeHandsFreeAutoStop: Boolean = false
+    private var pendingHandsFreeAutoStop: Boolean = false
+    /** Bumped per [startSpeechRecognizer] call so a superseded main-thread start cannot run twice. */
+    private var recognizerStartSeq: Long = 0L
     private var currentState: VoiceOrbState = VoiceOrbState()
 
     fun hasRecordAudioPermission(context: Context): Boolean =
@@ -269,6 +274,7 @@ class SpaceProVoiceEngine internal constructor(
         captureToken: Long = 0L,
         permissionRequestId: Long = 0L,
         isStillValid: () -> Boolean = { true },
+        handsFreeAutoStop: Boolean = false,
     ) {
         if (!isStillValid()) return
         val appContext = context.applicationContext
@@ -285,6 +291,7 @@ class SpaceProVoiceEngine internal constructor(
                 } else {
                     if (captureToken > highestCaptureToken) highestCaptureToken = captureToken
                     activeCaptureToken = captureToken
+                    pendingHandsFreeAutoStop = handsFreeAutoStop
                     true
                 }
             }
@@ -322,6 +329,9 @@ class SpaceProVoiceEngine internal constructor(
             fallenBackToSystemRecognizer = false
             fallenBackFromPipe = false
             activeMicPlan = null
+            activeHubDictationConfigured = false
+            activeHandsFreeAutoStop = handsFreeAutoStop
+            pendingHandsFreeAutoStop = handsFreeAutoStop
         }
         abandonFocusOffLock(priorFocus)
         if (!isStillValid() || !isCurrentGen(gen)) {
@@ -364,6 +374,7 @@ class SpaceProVoiceEngine internal constructor(
 
         val initialRoute = runCatching { audioFocusBridge.detectPrimaryInputRoute(appContext) }.getOrDefault("")
         val hubConfig = runCatching { hubDictationProvider() }.getOrNull()
+        synchronized(lock) { if (sessionGen == gen) activeHubDictationConfigured = hubConfig != null }
         val allowDevice = runCatching { allowDeviceFallbackProvider() }.getOrDefault(true)
         val hasStt = allowDevice && isAnyRecognizerAvailable(appContext)
         if (!isStillValid() || !isCurrentGen(gen)) {
@@ -653,6 +664,7 @@ class SpaceProVoiceEngine internal constructor(
                 captureToken = token,
                 permissionRequestId = permissionRequestId,
                 isStillValid = isStillValid,
+                handsFreeAutoStop = synchronized(lock) { pendingHandsFreeAutoStop },
             )
         } else {
             publishState {
@@ -757,6 +769,9 @@ class SpaceProVoiceEngine internal constructor(
                 var smoothedRms = 0f
                 var lastUiPublishNs = 0L
                 var audiblePublished = false
+                val handsFreeAutoStop = synchronized(lock) { activeHandsFreeAutoStop && sessionGen == gen }
+                val vad = if (handsFreeAutoStop) EndOfSpeechVad(VoiceRmsMath.SPEECH_THRESHOLD) else null
+                val captureTokenForAutoStop = synchronized(lock) { if (sessionGen == gen) activeCaptureToken else 0L }
 
                 while (isActive && isListeningForGen(gen)) {
                     val read = audioRecord.read(pcmShorts, 0, pcmShorts.size)
@@ -813,6 +828,19 @@ class SpaceProVoiceEngine internal constructor(
                     val _ = bargeIn?.onVoiceFrame(VoiceRmsMath.isSpeechEnergy(frameRms))
 
                     val nowNs = System.nanoTime()
+                    if (vad != null) {
+                        when (vad.onFrame(smoothedRms, nowNs / 1_000_000L)) {
+                            EndOfSpeechDecision.StopAndSend -> {
+                                stop(autoSend = true, expectedToken = captureTokenForAutoStop)
+                                break
+                            }
+                            EndOfSpeechDecision.StopNoSpeech -> {
+                                cancelIfToken(captureTokenForAutoStop)
+                                break
+                            }
+                            EndOfSpeechDecision.Continue -> Unit
+                        }
+                    }
                     if (nowNs - lastUiPublishNs >= UI_PUBLISH_INTERVAL_NS) {
                         lastUiPublishNs = nowNs
                         ring[ringWrite] = smoothedRms
@@ -975,8 +1003,16 @@ class SpaceProVoiceEngine internal constructor(
     }
 
     private fun startSpeechRecognizer(context: Context, gen: Long, useOnDevice: Boolean, usePipe: Boolean) {
+        // A stale queued start (still main-thread posted while a newer one was requested) must not run twice.
+        val startSeq = synchronized(lock) {
+            recognizerStartSeq += 1L
+            recognizerStartSeq
+        }
         mainHandler.post {
-            if (!isListeningForGen(gen)) return@post
+            val stillWanted = synchronized(lock) {
+                sessionGen == gen && currentState.isListening && recognizerStartSeq == startSeq
+            }
+            if (!stillWanted) return@post
             destroyRecognizerOnMain()
 
             val recognizer = runCatching {
@@ -986,7 +1022,9 @@ class SpaceProVoiceEngine internal constructor(
 
             if (recognizer == null) {
                 val retrySystem = synchronized(lock) {
-                    if (sessionGen == gen && currentState.isListening && useOnDevice && !fallenBackToSystemRecognizer && SpeechRecognizer.isRecognitionAvailable(context)) {
+                    if (sessionGen == gen && currentState.isListening && recognizerStartSeq == startSeq &&
+                        useOnDevice && !fallenBackToSystemRecognizer && SpeechRecognizer.isRecognitionAvailable(context)
+                    ) {
                         fallenBackToSystemRecognizer = true
                         true
                     } else false
@@ -1007,35 +1045,71 @@ class SpaceProVoiceEngine internal constructor(
                     writeFd = pipe[1]
                 }
             }
+
+            // The intent carries its own duplicate of the pipe read end. stop()/cancel() close the fields under
+            // [lock] from other threads, which used to make ParcelFileDescriptor.writeToParcel fail with
+            // "Bad file descriptor"; this private duplicate stays open until startListening() has returned.
             val langTag = synchronized(lock) { activeLanguageTag }
-            val intent = buildRecognizerIntent(langTag, readFd)
-            synchronized(lock) {
-                if (sessionGen != gen || !currentState.isListening) {
-                    ignoreError { recognizer.destroy() }
-                    ignoreError { readFd?.close() }
-                    ignoreError { writeFd?.close() }
-                    return@post
+            var intentReadFd: ParcelFileDescriptor? = null
+            val accepted = synchronized(lock) {
+                if (sessionGen != gen || !currentState.isListening || recognizerStartSeq != startSeq) {
+                    false
+                } else {
+                    closePipeLocked()
+                    speechRecognizer = recognizer
+                    audioPipeReadFd = readFd
+                    audioPipeWriteFd = writeFd
+                    audioPipeOutput = writeFd?.let {
+                        runCatching { ParcelFileDescriptor.AutoCloseOutputStream(it) }.getOrNull()
+                    }
+                    intentReadFd = readFd?.let { fd -> runCatching { fd.dup() }.getOrNull() }
+                    true
                 }
-                closePipeLocked()
-                speechRecognizer = recognizer
-                audioPipeReadFd = readFd
-                audioPipeWriteFd = writeFd
-                audioPipeOutput = writeFd?.let { ParcelFileDescriptor.AutoCloseOutputStream(it) }
             }
-            if (!isListeningForGen(gen)) {
+            if (!accepted) {
+                ignoreError { recognizer.destroy() }
+                ignoreError { readFd?.close() }
+                ignoreError { writeFd?.close() }
+                ignoreError { intentReadFd?.close() }
+                return@post
+            }
+            if (usePipe && readFd != null && intentReadFd == null) {
+                // Never hand a field-owned descriptor to the recognizer when the duplicate failed.
+                synchronized(lock) {
+                    if (sessionGen == gen) {
+                        speechRecognizer = null
+                        closePipeLocked()
+                    }
+                }
+                ignoreError { recognizer.destroy() }
+                handleRecognizerFallback(context, gen, useOnDevice, usingPipe = false)
+                return@post
+            }
+
+            var started = false
+            var stillListening = false
+            try {
+                val intent = buildRecognizerIntent(langTag, intentReadFd)
+                recognizer.setRecognitionListener(
+                    createRecognitionListener(context, gen, useOnDevice, intentReadFd != null),
+                )
+                synchronized(lock) {
+                    if (sessionGen == gen && currentState.isListening && recognizerStartSeq == startSeq) {
+                        stillListening = true
+                        started = runCatching {
+                            recognizer.startListening(intent)
+                            true
+                        }.getOrDefault(false)
+                    }
+                }
+            } finally {
+                ignoreError { intentReadFd?.close() }
+            }
+            if (!stillListening) {
                 destroyRecognizerOnMain()
                 return@post
             }
-            recognizer.setRecognitionListener(createRecognitionListener(context, gen, useOnDevice, readFd != null))
-            val started = runCatching {
-                if (!isListeningForGen(gen)) {
-                    destroyRecognizerOnMain()
-                    return@post
-                }
-                recognizer.startListening(intent)
-                true
-            }.getOrDefault(false)
-            if (!started) handleRecognizerFallback(context, gen, useOnDevice, readFd != null)
+            if (!started) handleRecognizerFallback(context, gen, useOnDevice, intentReadFd != null)
         }
     }
 
@@ -1165,15 +1239,51 @@ class SpaceProVoiceEngine internal constructor(
 
     /** Transitions cleanly to live-mic fallback and restarts AudioRecord if unpiped STT previously cancelled it. */
     private fun enterMicOnlyFallback(context: Context, gen: Long) {
-        val needRestartAudio = synchronized(lock) {
+        var focusToAbandon: Pair<Context, Any>? = null
+        var unavailableState: VoiceOrbState? = null
+        var needRestartAudio = false
+        synchronized(lock) {
             if (sessionGen != gen || !currentState.isListening) return
-            closePipeLocked()
-            captureJob?.isActive != true
+            if (!activeHubDictationConfigured) {
+                // No cloud dictation is configured, so a failed on-device recognizer (e.g. the PICO Qualcomm service
+                // crashing in onStartListening) leaves no usable transcription path. Surface clear guidance instead
+                // of silently staying in MicOnly with nothing recognized.
+                sessionGen += 1
+                autoSendWhenFinished = false
+                focusToAbandon = teardownLocked(destroyRecognizer = true)
+                statePublishSeq += 1L
+                currentState = currentState.copy(
+                    status = VoiceCaptureStatus.Error,
+                    isListening = false,
+                    aecAttached = false,
+                    isSpeechDetected = false,
+                    engineSource = VoiceEngineSource.None,
+                    partialTranscript = "",
+                    finalTranscript = "",
+                    errorMessage = DEVICE_RECOGNIZER_UNAVAILABLE,
+                    inputRouteLabel = "",
+                    stateSeq = statePublishSeq,
+                )
+                unavailableState = currentState
+            } else {
+                closePipeLocked()
+                needRestartAudio = captureJob?.isActive != true
+            }
+        }
+        val emitted = unavailableState
+        if (emitted != null) {
+            abandonFocusOffLock(focusToAbandon)
+            onMeterChanged(VoiceMeterFrame.Silent)
+            onStateChanged(emitted)
+            return
         }
         mainHandler.post { destroyRecognizerOnMain() }
         publishStateIfGen(gen) { it.copy(speechRecognizerAvailable = false, engineSource = VoiceEngineSource.MicOnly) }
         if (needRestartAudio) startAudioRecordLoop(context, gen)
     }
+
+    internal fun enterMicOnlyFallbackForTest(context: Context) =
+        enterMicOnlyFallback(context, synchronized(lock) { sessionGen })
 
     private fun finalizeToIdle(gen: Long, deliverAutoSend: Boolean) {
         var textToSend: Pair<String, Long>? = null
@@ -1268,6 +1378,9 @@ class SpaceProVoiceEngine internal constructor(
             speechRecognizer = null
             if (rec != null) mainHandler.post { ignoreError { rec.cancel() }; ignoreError { rec.destroy() } }
         }
+        activeHubDictationConfigured = false
+        activeHandsFreeAutoStop = false
+        pendingHandsFreeAutoStop = false
         return detachFocusLocked()
     }
 

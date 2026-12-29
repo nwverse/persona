@@ -6,6 +6,7 @@
     <string name="spacepro_voice_error_window_hidden">Persona のウィンドウが見えているときだけ音声を使えます。</string>
     <string name="spacepro_voice_error_streaming">以前パソコンの音声を中断したため、ストリーミング中は音声を使えません。</string>
     <string name="spacepro_voice_error_occupied">他のアプリがマイクを使っているため、音声を聞き取れませんでした。もう一度長押ししてください。</string>
+    <string name="spacepro_voice_error_device_recognizer_unavailable">ヘッドセットのローカル音声認識が使えません。Persona の設定でクラウド文字起こし（例：Volcengine 音声）を有効にしてください。</string>
     <string name="spacepro_resident_service_channel">ヘッドセットアシスタント</string>
     <string name="spacepro_resident_service_channel_description">ヘッドセットの装着中に Persona の接続を保ちます</string>
     <string name="spacepro_resident_service_starting">起動中</string>
@@ -32,7 +33,7 @@
     <string name="spacepro_resident_expand">開く</string>
     <string name="spacepro_resident_waiting_for_mic">マイクを待っています</string>
     <string name="spacepro_resident_listening">聞いています</string>
-    <string name="spacepro_resident_listening_shared">聞いています。他のアプリもマイクを使用中です。</string>
+    <string name="spacepro_resident_listening_shared">聞き取り中（共有マイク）</string>
     <string name="spacepro_resident_recognizing">認識中</string>
     <string name="spacepro_resident_checking">まだ対応待ちか確認中</string>
     <string name="spacepro_resident_pinch_only">音声で拒否できますが、承認はピンチのみです。</string>
