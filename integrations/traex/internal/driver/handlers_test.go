@@ -1351,3 +1351,58 @@ func TestHandleInterruptConfirmsOnlyARunningTurn(t *testing.T) {
 		}
 	})
 }
+
+func TestBackfillWatchRestartsAfterMidPageRewrite(t *testing.T) {
+	d, err := New(Config{Home: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	const sid = "watch"
+	d.watches[sid] = watchState{History: "first"}
+	var cursors []int64
+	read := func(_ string, p traexstore.PageParams) (traexstore.Page, string, *int64, error) {
+		after := *p.AfterSeq
+		cursors = append(cursors, after)
+		history := "first"
+		if len(cursors) > 1 {
+			history = "second"
+		}
+		return traexstore.Page{ToSeq: after + 1, MoreAfter: after == 3}, history, nil, nil
+	}
+	d.backfillPages(context.Background(), sid, 3, "first", read)
+	if len(cursors) != 3 || cursors[0] != 3 || cursors[1] != 4 || cursors[2] != 0 {
+		t.Fatalf("backfill reads = %v, want [3 4 0] after a mid-stream rewrite", cursors)
+	}
+	if history := d.watches[sid].History; history != "second" {
+		t.Fatalf("watch history = %q after reset", history)
+	}
+}
+
+func TestBackfillWatchBoundsRepeatedRewrites(t *testing.T) {
+	d, err := New(Config{Home: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	const sid = "watch"
+	d.watches[sid] = watchState{History: "a"}
+	resets := 0
+	var lastReset string
+	read := func(_ string, p traexstore.PageParams) (traexstore.Page, string, *int64, error) {
+		after := *p.AfterSeq
+		if after == 0 {
+			resets++
+			if resets > 2 {
+				t.Fatal("unbounded backfill restart")
+			}
+			lastReset = strings.Repeat("b", resets)
+			return traexstore.Page{ToSeq: 1, MoreAfter: true}, lastReset, nil, nil
+		}
+		return traexstore.Page{ToSeq: after + 1, MoreAfter: true}, strings.Repeat("b", resets+1), nil, nil
+	}
+	d.backfillPages(context.Background(), sid, 7, "a", read)
+	if resets != 2 || d.watches[sid].History != lastReset {
+		t.Fatalf("resets = %d, committed generation %q without a reset from zero", resets, d.watches[sid].History)
+	}
+}
