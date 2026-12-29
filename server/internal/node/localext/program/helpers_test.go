@@ -119,7 +119,7 @@ func waitWithin(t *testing.T, d time.Duration, what string, ok func() bool) {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond) // sleep-ok: deadline-bounded poll for a spawned plugin program's ready state, which exposes no signal channel
 	}
 }
 
