@@ -1,7 +1,8 @@
-package core
+package cloudkit
 
 import (
 	"context"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -29,6 +30,12 @@ type Options struct {
 	Redactor *Redactor
 	// Now is the clock (time.Now when nil).
 	Now func() time.Time
+	// Billing says the hub takes CloudInstance.billing (wire.HubCapabilityCloudLifecycle). Without it the field is
+	// left out of every answer: an older hub refuses an instance that carries a field it does not know.
+	Billing bool
+	// StateDir is the extension's own data directory. With it the creates whose outcome is unknown are remembered
+	// across a restart of the program; without it only while the program runs.
+	StateDir string
 }
 
 // Provider answers the cloud.* calls of one contribution from its Adapter.
@@ -46,6 +53,13 @@ type Provider struct {
 	listAt  time.Time
 	listGen uint64
 	records map[wire.CloudRequestID]*record
+	// lifecycles are the create and delete request ids, and maxManaged the instances made for Persona an account may
+	// hold (lifecycle.go).
+	lifecycles map[wire.CloudRequestID]*lifecycle
+	maxManaged int
+	accounts   accountLocks
+	journal    journal
+	billing    bool
 }
 
 // record is one request_id: what was asked, and its answer once done is closed.
@@ -61,6 +75,10 @@ type record struct {
 func NewProvider(adapter Adapter, o Options) *Provider {
 	p := &Provider{id: o.ID, adapter: adapter, custom: o.Custom, redact: o.Redactor, now: o.Now,
 		records: map[wire.CloudRequestID]*record{}}
+	p.billing = o.Billing
+	if o.StateDir != "" {
+		p.journal.path = filepath.Join(o.StateDir, "cloudkit-creates-"+o.ID+".json")
+	}
 	if p.redact == nil {
 		p.redact = &Redactor{}
 	}

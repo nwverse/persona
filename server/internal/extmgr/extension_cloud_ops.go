@@ -6,12 +6,10 @@ package extmgr
 // one place.
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"slices"
 	"strconv"
@@ -21,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/cloudhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -423,22 +422,22 @@ func (h *Manager) cloudAct(ctx context.Context, lang i18n.Lang, actor string, m 
 	}
 	if res.Status == wire.CloudActionStatusRefused {
 		f := cloudFail(http.StatusUnprocessableEntity, codeCloudRefused, cloudErr("refused", i18n.Args{"name": t.p.name}))
-		f.detail = cloudLine(res.Message, cloudProviderWordsMost)
+		f.detail = cloudhost.Line(res.Message, cloudProviderWordsMost)
 		return failed(f)
 	}
-	out := wire.CloudActionOutcome{Status: res.Status, Message: cloudLine(res.Message, cloudTextMost)}
+	out := wire.CloudActionOutcome{Status: res.Status, Message: cloudhost.Line(res.Message, cloudTextMost)}
 	if res.Instance != nil && res.Instance.Account == ref.Account && res.Instance.ID == ref.ID {
-		after := cloudCheckInstance(t.p, *res.Instance)
+		after := cloudhost.CheckInstance(t.p.customActions, *res.Instance)
 		host := cloudHostOf(t.p, after, mid)
 		out.Host = &host
 		h.cloudNoteSeen(wctx, []cloudSeenNote{{machineID: mid, p: t.p, inst: after}})
 	}
-	if cloudLink(res.URL) {
+	if cloudhost.Link(res.URL) {
 		out.URL, out.ExpiresAt = res.URL, res.ExpiresAt
 	}
 	if res.Snapshot != nil {
 		s := *res.Snapshot
-		s.Name = cloudLine(s.Name, cloudSnapshotNameMost)
+		s.Name = cloudhost.Line(s.Name, cloudSnapshotNameMost)
 		out.Snapshot = &s
 	}
 	switch {
@@ -484,7 +483,7 @@ func (h *Manager) cloudSnapshots(ctx context.Context, lang i18n.Lang, m *Machine
 	}
 	out := wire.CloudSnapshots{Snapshots: []wire.CloudSnapshot{}}
 	for _, s := range list.Snapshots {
-		s.Name = cloudLine(s.Name, cloudSnapshotNameMost)
+		s.Name = cloudhost.Line(s.Name, cloudSnapshotNameMost)
 		out.Snapshots = append(out.Snapshots, s)
 	}
 	return out, nil
@@ -532,20 +531,9 @@ func (h *Manager) cloudAuditOf(ctx context.Context, m *Machine, limit int) (wire
 	return out, nil
 }
 
-// cloudBody reads a request's body held to def (cloud.schema.json) into out.
-func cloudBody(w http.ResponseWriter, r *http.Request, def string, out any) bool {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, cloudBodyMost))
-	if err != nil || wire.ValidateJSON(def, raw) != nil {
-		return false
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	return dec.Decode(out) == nil
-}
-
 // getCloudMachine: GET /api/v1/machines/{mid}/cloud?refresh=1 → wire.CloudMachine.
 func (h *Manager) getCloudMachine(w http.ResponseWriter, r *http.Request, m *Machine) {
-	out, f := h.cloudMachineView(r.Context(), h.offloadLang(r), m, cloudRefresh(r))
+	out, f := h.cloudMachineView(r.Context(), h.offloadLang(r), m, cloudhost.Refresh(r))
 	if f != nil {
 		h.writeCloudErr(w, r, f)
 		return
@@ -556,7 +544,7 @@ func (h *Manager) getCloudMachine(w http.ResponseWriter, r *http.Request, m *Mac
 // putCloudMachine: PUT /api/v1/machines/{mid}/cloud wire.CloudBindRequest → wire.CloudMachine.
 func (h *Manager) putCloudMachine(w http.ResponseWriter, r *http.Request, m *Machine) {
 	var in wire.CloudBindRequest
-	if !cloudBody(w, r, "CloudBindRequest", &in) {
+	if !cloudhost.Body(w, r, "CloudBindRequest", &in) {
 		h.writeCloudErr(w, r, cloudFail(http.StatusBadRequest, codeCloudBadRequest, cloudErr("bad_request")))
 		return
 	}
@@ -582,7 +570,7 @@ func (h *Manager) deleteCloudMachine(w http.ResponseWriter, r *http.Request, m *
 // (done) or 202 (accepted).
 func (h *Manager) postCloudAction(w http.ResponseWriter, r *http.Request, m *Machine) {
 	var in wire.CloudActionRequest
-	if !cloudBody(w, r, "CloudActionRequest", &in) {
+	if !cloudhost.Body(w, r, "CloudActionRequest", &in) {
 		h.writeCloudErr(w, r, cloudFail(http.StatusBadRequest, codeCloudBadRequest, cloudErr("bad_request")))
 		return
 	}

@@ -1,4 +1,4 @@
-package core
+package cloudkit
 
 import (
 	"strings"
@@ -115,4 +115,18 @@ func CleanList(in []string) []string {
 		}
 	}
 	return out
+}
+
+// SameCredential names two accounts of tokens that hold the same credential. A provider refuses such a setup: its
+// accounts would be one account at the vendor under two names, and what is counted and serialized per account (the
+// instances made for Persona, one create at a time) would be counted and serialized twice.
+func SameCredential(tokens []NamedToken) (first, second string, same bool) {
+	seen := map[string]string{}
+	for _, t := range tokens {
+		if other, ok := seen[t.Token]; ok {
+			return other, t.Account, true
+		}
+		seen[t.Token] = t.Account
+	}
+	return "", "", false
 }

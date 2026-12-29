@@ -44,7 +44,7 @@ func serveCloudExtensionForTest() {
 			PublicIps:  []string{"203.0.113.10", "not-an-ip", "fe80::1%eth0", "203.0.113.10"},
 			ConsoleURL: "https://user:secret@console.example.com/i-spot", Lifecycle: &wire.CloudLifecycle{Spot: true},
 			Actions:       []wire.CloudActionKind{"start", "custom", "snapshot_list", "sync_ip", "console"},
-			CustomActions: []wire.CloudCustomActionID{"renew", "probe", "undeclared"}},
+			CustomActions: []wire.CloudCustomActionID{"renew", "probe", "wipe", "undeclared"}},
 		"i-run": {Account: "acct", ID: "i-run", State: wire.CloudInstanceStateRunning, PublicIps: []string{"198.51.100.7"},
 			ConsoleURL: "https://console.example.com/i-run",
 			Actions:    []wire.CloudActionKind{"stop", "reboot", "force_stop", "snapshot_create", "sync_ip", "console"}},
@@ -148,7 +148,7 @@ func cloudPackage(t *testing.T, out string) string {
 		"contributes": {"cloud_hosts": [
 			{"id": "main", "name": "Example Hosts", "vendor": "examplehosts", "custom_actions": [
 				{"id": "renew", "title": "Renew", "safety": "confirm", "confirm": "Renew this server for another term?"},
-				{"id": "probe", "title": "Keep-alive check", "safety": "read"}]},
+				{"id": "probe", "title": "Keep-alive check", "safety": "read"}, {"id": "wipe", "title": "Wipe", "safety": "destructive", "confirm": "Wipe this server?"}]},
 			{"id": "broken", "name": "Broken Hosts", "vendor": "brokenhosts"}]}}`,
 		runtime.GOOS+"-"+runtime.GOARCH, out)
 	_ = os.WriteFile(filepath.Join(dir, extension.ManifestFile), []byte(manifest), 0o644)
@@ -299,6 +299,14 @@ func TestCloudRoutes(t *testing.T) {
 		list, _ := body["hosts"].([]any)
 		return c == 200 && len(list) == 3
 	})
+	// The lifecycle routes reach the same programs (cloudhost): one without cloud.offers offers nothing and fails
+	// nothing, the one that fails is a problem, and a create is unsupported there.
+	if c, body := call(t, mux, "GET", "/api/v1/extensions/-/cloud/offers", master, ""); c != 200 || len(body["offers"].([]any)) != 0 || len(body["problems"].([]any)) != 1 {
+		t.Fatalf("offers %d %v", c, body)
+	}
+	if c, body := call(t, mux, "POST", "/api/v1/extensions/-/cloud/hosts", master, `{"extension": "example-hosts", "provider": "main", "account": "acct", "offer": "x", "cost": "free"}`); c != 422 || body["code"] != codeCloudUnsupported {
+		t.Fatalf("create %d %v", c, body)
+	}
 
 	// Providers: the enabled contributions, no program asked.
 	before := len(offloadCalls(t, out))
@@ -316,12 +324,12 @@ func TestCloudRoutes(t *testing.T) {
 	spot := hosts["hosts"].([]any)[0].(map[string]any)
 	inst := spot["instance"].(map[string]any)
 	if fmt.Sprint(inst["public_ips"]) != "[203.0.113.10]" || inst["console_url"] != nil || inst["display_name"] != "Spot box" ||
-		fmt.Sprint(inst["actions"]) != "[start snapshot_list sync_ip console]" || fmt.Sprint(inst["custom_actions"]) != "[renew probe]" {
+		fmt.Sprint(inst["actions"]) != "[start snapshot_list sync_ip console]" || fmt.Sprint(inst["custom_actions"]) != "[renew probe wipe]" {
 		t.Fatalf("re-checked instance %v", inst)
 	}
 	if got := fmt.Sprint(spot["actions"]); got != "[map[action:start safety:confirm] map[action:snapshot_list safety:read] map[action:sync_ip safety:read] "+
 		"map[action:console safety:read] map[action:custom confirm_text:Renew this server for another term? id:renew safety:confirm title:Renew] "+
-		"map[action:custom id:probe safety:read title:Keep-alive check]]" {
+		"map[action:custom id:probe safety:read title:Keep-alive check] map[action:custom confirm_text:Wipe this server? id:wipe safety:destructive title:Wipe]]" {
 		t.Fatalf("host actions %s", got)
 	}
 	if spot["machine_id"] != nil {
@@ -594,7 +602,9 @@ func TestCloudRoutes(t *testing.T) {
 	// Only a device with full credentials.
 	for _, p := range []principal{{ID: "watch", Role: roleAnswer}, {Role: roleFull, Extension: "example-hosts"}} {
 		for _, r := range []*http.Request{httptest.NewRequest("GET", "/api/v1/extensions/-/cloud", nil),
-			httptest.NewRequest("GET", "/api/v1/extensions/-/cloud/bindings", nil),
+			httptest.NewRequest("GET", "/api/v1/extensions/-/cloud/bindings", nil), httptest.NewRequest("GET", "/api/v1/extensions/-/cloud/offers", nil),
+			httptest.NewRequest("POST", "/api/v1/extensions/-/cloud/hosts", strings.NewReader(`{}`)), httptest.NewRequest("POST", "/api/v1/extensions/-/cloud/hosts/deletion", strings.NewReader(`{}`)),
+			httptest.NewRequest("POST", "/api/v1/extensions/-/cloud/hosts/delete", strings.NewReader(`{}`)),
 			httptest.NewRequest("GET", "/api/v1/machines/mac-run/cloud", nil),
 			httptest.NewRequest("POST", "/api/v1/machines/mac-run/cloud/actions", strings.NewReader(`{"action": "stop", "confirm": true}`))} {
 			rec := httptest.NewRecorder()
@@ -691,22 +701,5 @@ func TestCloudBindingRenamedExtension(t *testing.T) {
 	}
 	if _, ok := h.cloudProviderOf("other-hosts", "main"); ok {
 		t.Fatal("no such extension")
-	}
-}
-
-// A refused answer is logged by its definition and path, never by the value the validator found there.
-func TestCloudSchemaRuleSaysNoValue(t *testing.T) {
-	raw := []byte(`{"account": "acct", "id": "i-1", "state": "rebooting 203.0.113.7", "secret 198.51.100.1": 1}`)
-	err := wire.ValidateJSON("CloudInstance", raw)
-	if err == nil {
-		t.Fatal("the answer passed")
-	}
-	rule := cloudSchemaRule("CloudInstance", err)
-	if !strings.HasPrefix(rule, "does not match CloudInstance") || strings.Contains(rule, "203.0.113") || strings.Contains(rule, "198.51.100") ||
-		strings.Contains(rule, "rebooting") || strings.Contains(rule, "secret") {
-		t.Fatalf("rule %q (from %v)", rule, err)
-	}
-	if rule := cloudSchemaRule("CloudInstance", errors.New("203.0.113.7")); rule != "does not match CloudInstance" {
-		t.Fatalf("another error's rule %q", rule)
 	}
 }

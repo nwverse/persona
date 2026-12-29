@@ -10,23 +10,20 @@ package extmgr
 // Only a device with full credentials gets here. Core never names a vendor; logs say ids and outcomes, never addresses.
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/netip"
-	"net/url"
 	"slices"
-	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/cloudhost"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -39,34 +36,30 @@ var (
 )
 
 const (
-	// cloudBodyMost bounds a request's body.
-	cloudBodyMost = 16 << 10
 	// cloudInstancesMost and cloudSnapshotsMost are the most a list may hold (cloud.schema.json).
 	cloudInstancesMost = 500
 	cloudSnapshotsMost = 200
 
-	codeCloudBadRequest     = "bad_request"
-	codeCloudReadOnly       = "read_only"
-	codeCloudNotFound       = "not_found"
-	codeCloudNotBound       = "not_bound"
-	codeCloudAlreadyBound   = "already_bound"
-	codeCloudConfirmFirst   = "confirmation_required"
-	codeCloudAcknowledge    = "acknowledgement_required"
-	codeCloudUnsupported    = "unsupported"
-	codeCloudRefused        = "refused"
-	codeCloudProviderOff    = "provider_off"
-	codeCloudPluginFailed   = "plugin_failed"
-	codeCloudDeadline       = "deadline"
-	codeCloudNoDatabase     = "no_database"
-	cloudI18n               = "hub-extension_cloud."
-	cloudAuditReadDefault   = 50
-	cloudAuditReadMost      = 200
-	cloudTextMost           = 300
-	cloudShortTextMost      = 80
-	cloudDisplayNameMost    = 200
-	cloudProviderWordsMost  = 199
-	cloudSnapshotNameMost   = 200
-	cloudInstanceRefreshArg = "refresh"
+	codeCloudBadRequest    = "bad_request"
+	codeCloudReadOnly      = "read_only"
+	codeCloudNotFound      = "not_found"
+	codeCloudNotBound      = "not_bound"
+	codeCloudAlreadyBound  = "already_bound"
+	codeCloudConfirmFirst  = "confirmation_required"
+	codeCloudAcknowledge   = "acknowledgement_required"
+	codeCloudUnsupported   = "unsupported"
+	codeCloudRefused       = "refused"
+	codeCloudProviderOff   = "provider_off"
+	codeCloudPluginFailed  = "plugin_failed"
+	codeCloudDeadline      = "deadline"
+	codeCloudNoDatabase    = "no_database"
+	cloudI18n              = "hub-extension_cloud."
+	cloudAuditReadDefault  = 50
+	cloudAuditReadMost     = 200
+	cloudTextMost          = 300
+	cloudShortTextMost     = 80
+	cloudProviderWordsMost = 199
+	cloudSnapshotNameMost  = 200
 )
 
 // cloudProviderStatus is the route status of each code a provider may answer with that the routes pass on under the
@@ -90,6 +83,7 @@ type cloudFailure struct {
 	safety    wire.CloudSafety
 	detail    string
 	machineID wire.CloudMachineID
+	missing   bool // the provider's program has no such method
 }
 
 func cloudFail(status int, code string, err error) *cloudFailure {
@@ -158,6 +152,11 @@ func (h *Manager) cloudRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/extensions/-/cloud", h.cloudGate(h.getCloudProviders))
 	api.HandleFunc("GET /api/v1/extensions/-/cloud/instances", h.cloudGate(h.getCloudInstances))
 	api.HandleFunc("GET /api/v1/extensions/-/cloud/bindings", h.cloudGate(h.getCloudBindings))
+	life := cloudhost.New(cloudLifecycle{h})
+	api.HandleFunc("GET /api/v1/extensions/-/cloud/offers", h.cloudGate(life.GetOffers))
+	api.HandleFunc("POST /api/v1/extensions/-/cloud/hosts", h.cloudGate(life.PostCreate))
+	api.HandleFunc("POST /api/v1/extensions/-/cloud/hosts/deletion", h.cloudGate(life.PostDeletion))
+	api.HandleFunc("POST /api/v1/extensions/-/cloud/hosts/delete", h.cloudGate(life.PostDelete))
 }
 
 // cloudMachineRoutes registers a computer's cloud routes beside the computer, browser and iPhone ones.
@@ -208,12 +207,6 @@ func (h *Manager) writeCloudErr(w http.ResponseWriter, r *http.Request, f *cloud
 	writeCode(w, f.status, f.code, i18n.Localize(f.err, h.offloadLang(r)), extra)
 }
 
-// cloudRefresh reads ?refresh=1.
-func cloudRefresh(r *http.Request) bool {
-	v := r.URL.Query().Get(cloudInstanceRefreshArg)
-	return v == "1" || v == "true"
-}
-
 // getCloudProviders: GET /api/v1/extensions/-/cloud → wire.CloudProviders, the enabled providers. No program is asked.
 func (h *Manager) getCloudProviders(w http.ResponseWriter, _ *http.Request) {
 	out := wire.CloudProviders{Providers: []wire.CloudProvider{}}
@@ -225,7 +218,7 @@ func (h *Manager) getCloudProviders(w http.ResponseWriter, _ *http.Request) {
 
 // getCloudInstances: GET /api/v1/extensions/-/cloud/instances?refresh=1 → wire.CloudHosts.
 func (h *Manager) getCloudInstances(w http.ResponseWriter, r *http.Request) {
-	out, f := h.cloudHosts(r.Context(), h.offloadLang(r), cloudRefresh(r))
+	out, f := h.cloudHosts(r.Context(), h.offloadLang(r), cloudhost.Refresh(r))
 	if f != nil {
 		h.writeCloudErr(w, r, f)
 		return
@@ -338,12 +331,12 @@ func (h *Manager) cloudInstanceList(ctx context.Context, lang i18n.Lang, t cloud
 	if len(list.Instances) > cloudInstancesMost {
 		return wire.CloudInstanceList{}, h.badCloudAnswer(t, "cloud.instances", "more than 500 instances")
 	}
-	out := wire.CloudInstanceList{Partial: list.Partial, Detail: cloudLine(list.Detail, cloudTextMost), Instances: []wire.CloudInstance{}}
+	out := wire.CloudInstanceList{Partial: list.Partial, Detail: cloudhost.Line(list.Detail, cloudTextMost), Instances: []wire.CloudInstance{}}
 	for _, inst := range list.Instances {
 		if slices.ContainsFunc(out.Instances, func(o wire.CloudInstance) bool { return o.Account == inst.Account && o.ID == inst.ID }) {
 			continue
 		}
-		out.Instances = append(out.Instances, cloudCheckInstance(t.p, inst))
+		out.Instances = append(out.Instances, cloudhost.CheckInstance(t.p.customActions, inst))
 	}
 	return out, nil
 }
@@ -358,7 +351,7 @@ func (h *Manager) cloudInstance(ctx context.Context, lang i18n.Lang, t cloudTarg
 	if inst.Account != ref.Account || inst.ID != ref.ID {
 		return wire.CloudInstance{}, h.badCloudAnswer(t, "cloud.instance", "another instance than the one asked for")
 	}
-	return cloudCheckInstance(t.p, inst), nil
+	return cloudhost.CheckInstance(t.p.customActions, inst), nil
 }
 
 // cloudCall asks t's program within timeout and reads its answer into out after holding it to def
@@ -371,7 +364,7 @@ func (h *Manager) cloudCall(ctx context.Context, t cloudTarget, timeout time.Dur
 		return h.cloudCallFailure(ctx, t, method, err)
 	}
 	if err := wire.ValidateJSON(def, raw); err != nil {
-		return h.badCloudAnswer(t, method, cloudSchemaRule(def, err))
+		return h.badCloudAnswer(t, method, cloudhost.SchemaRule(def, err))
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
 		return h.badCloudAnswer(t, method, "undecodable as "+def)
@@ -392,10 +385,12 @@ func (h *Manager) cloudCallFailure(ctx context.Context, t cloudTarget, method st
 	case errors.Is(err, host.ErrNotRunning):
 		return cloudFail(http.StatusBadGateway, codeCloudPluginFailed, cloudErr("not_running", name))
 	case re != nil && (re.Code == extension.CodeUnknownMethod || re.Code == extension.CodeNoContribution):
-		return cloudFail(http.StatusBadGateway, codeCloudPluginFailed, cloudErr("not_provided", name))
+		f := cloudFail(http.StatusBadGateway, codeCloudPluginFailed, cloudErr("not_provided", name))
+		f.missing = re.Code == extension.CodeUnknownMethod
+		return f
 	case re != nil && cloudProviderStatus[wire.CloudErrorCode(re.Code)] != 0:
 		f := cloudFail(cloudProviderStatus[wire.CloudErrorCode(re.Code)], re.Code, cloudErr(re.Code, name))
-		f.detail = cloudLine(re.Message, cloudProviderWordsMost)
+		f.detail = cloudhost.Line(re.Message, cloudProviderWordsMost)
 		return f
 	}
 	why := err.Error()
@@ -404,7 +399,7 @@ func (h *Manager) cloudCallFailure(ctx context.Context, t cloudTarget, method st
 	}
 	h.extensions.logf("plugin %s: %s failed", t.p.extension, method)
 	f := cloudFail(http.StatusBadGateway, codeCloudPluginFailed, cloudErr("failed", name))
-	f.detail = cloudLine(why, cloudProviderWordsMost)
+	f.detail = cloudhost.Line(why, cloudProviderWordsMost)
 	return f
 }
 
@@ -414,59 +409,6 @@ func (h *Manager) cloudCallFailure(ctx context.Context, t cloudTarget, method st
 func (h *Manager) badCloudAnswer(t cloudTarget, method, rule string) *cloudFailure {
 	h.extensions.logf("plugin %s: %s answer refused: %s", t.p.extension, method, rule)
 	return cloudFail(http.StatusBadGateway, codeCloudPluginFailed, cloudErr("bad_answer", i18n.Args{"name": t.p.name}))
-}
-
-// cloudSchemaRule names where an answer broke def: the definition and the JSON path of the first error, never the
-// value found there.
-func cloudSchemaRule(def string, err error) string {
-	var ve *wire.ValidationError
-	if !errors.As(err, &ve) || len(ve.Errors) == 0 {
-		return "does not match " + def
-	}
-	path, _, _ := strings.Cut(ve.Errors[0], ": ")
-	if !strings.HasPrefix(path, "$") {
-		return "does not match " + def
-	}
-	return "does not match " + cmp.Or(ve.Def, def) + " at " + cloudLine(path, cloudTextMost)
-}
-
-// cloudCheckInstance is inst as the hub passes it on: text on one line and clipped, only plain IP addresses, the
-// console link only when it is https without credentials, only the standard actions (each once) and only the custom
-// actions p's manifest declares.
-func cloudCheckInstance(p cloudProvider, inst wire.CloudInstance) wire.CloudInstance {
-	inst.DisplayName = cloudLine(inst.DisplayName, cloudDisplayNameMost)
-	inst.StateDetail = cloudLine(inst.StateDetail, cloudTextMost)
-	inst.Region = cloudLine(inst.Region, cloudShortTextMost)
-	inst.Zone = cloudLine(inst.Zone, cloudShortTextMost)
-	inst.PublicIps = cloudIPs(inst.PublicIps)
-	inst.PrivateIps = cloudIPs(inst.PrivateIps)
-	if inst.Spec != nil {
-		s := *inst.Spec
-		s.Size, s.Arch, s.OS = cloudLine(s.Size, cloudShortTextMost), cloudLine(s.Arch, 20), cloudLine(s.OS, cloudShortTextMost)
-		inst.Spec = &s
-	}
-	if inst.Lifecycle != nil {
-		l := *inst.Lifecycle
-		inst.Lifecycle = &l
-	}
-	if !cloudLink(inst.ConsoleURL) {
-		inst.ConsoleURL = ""
-	}
-	var actions []wire.CloudActionKind
-	for _, a := range inst.Actions {
-		if slices.Contains(extension.CloudStandardActions, a) && !slices.Contains(actions, a) {
-			actions = append(actions, a)
-		}
-	}
-	inst.Actions = actions
-	var custom []wire.CloudCustomActionID
-	for _, id := range inst.CustomActions {
-		if _, ok := cloudCustomOf(p, id); ok && !slices.Contains(custom, id) {
-			custom = append(custom, id)
-		}
-	}
-	inst.CustomActions = custom
-	return inst
 }
 
 // cloudCustomOf is p's manifest declaration of the custom action id.
@@ -496,39 +438,67 @@ func cloudHostOf(p cloudProvider, inst wire.CloudInstance, machineID wire.CloudM
 		Actions: actions, MachineID: machineID}
 }
 
-// cloudIPs are the plain IPv4 and IPv6 addresses of list (no zone, no port, no name), each once, in their order.
-func cloudIPs(list []string) []string {
-	var out []string
-	for _, s := range list {
-		a, err := netip.ParseAddr(strings.TrimSpace(s))
-		if err != nil || a.Zone() != "" {
-			continue
-		}
-		if v := a.String(); !slices.Contains(out, v) {
-			out = append(out, v)
-		}
+// cloudLifecycle is the manager as cloudhost's lifecycle asks it (cloudhost.Host): creating and deleting live there.
+type cloudLifecycle struct{ h *Manager }
+
+func cloudOut(f *cloudFailure) *cloudhost.Failure {
+	if f == nil {
+		return nil
+	}
+	return cloudhost.Failed(f.status, f.code, f.err, f.detail, f.missing)
+}
+
+func (c cloudLifecycle) Providers() []cloudhost.Provider {
+	var out []cloudhost.Provider
+	for _, p := range c.h.cloudProvidersOn() {
+		out = append(out, cloudhost.ProviderOf(p.extension, p.contribution, p.name, p.vendor))
 	}
 	return out
 }
 
-// cloudLink reports whether s is an https address with a host and without credentials.
-func cloudLink(s string) bool {
-	if s == "" || strings.ContainsFunc(s, unicode.IsControl) {
-		return false
+func (c cloudLifecycle) Call(ctx context.Context, p cloudhost.Provider, timeout time.Duration, method string, params any, def string, out any) *cloudhost.Failure {
+	t, f := c.h.cloudTargetOf(p.Extension(), p.ID())
+	if f == nil {
+		f = c.h.cloudCall(ctx, t, timeout, method, params, def, out)
 	}
-	u, err := url.Parse(s)
-	return err == nil && u.Scheme == "https" && u.User == nil && u.Host != ""
+	return cloudOut(f)
 }
 
-// cloudLine is a provider's text on one line with no control characters, clipped to most.
-func cloudLine(s string, most int) string {
-	if s == "" {
-		return ""
-	}
-	return providerWords(strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return ' '
+func (c cloudLifecycle) View(ctx context.Context, p cloudhost.Provider, inst wire.CloudInstance) wire.CloudHost {
+	cp, _ := c.h.cloudProviderOf(p.Extension(), p.ID())
+	var mid wire.CloudMachineID
+	if list, err := c.h.cloudBindings(ctx); err == nil {
+		if b := c.h.cloudBindingFor(list, cp, inst.Account, inst.ID); b != nil {
+			mid = b.MachineID
 		}
-		return r
-	}, s), most)
+	}
+	return cloudHostOf(cp, cloudhost.CheckInstance(cp.customActions, inst), mid)
+}
+
+func (c cloudLifecycle) Bound(ctx context.Context, machine string) (wire.CloudHostRef, *cloudhost.Failure) {
+	m := c.h.machineByName(machine)
+	if m == nil {
+		return wire.CloudHostRef{}, cloudOut(cloudFail(http.StatusNotFound, codeCloudNotFound, cloudErr("no_machine")))
+	}
+	b, _, f := c.h.cloudBound(ctx, m)
+	return wire.CloudHostRef{Extension: c.h.cloudCanonical(b.Extension), Provider: b.Provider, Account: b.Account, Instance: b.Instance}, cloudOut(f)
+}
+
+func (c cloudLifecycle) Audit(ctx context.Context, event, actor string, p cloudhost.Provider, mid wire.CloudMachineID, instance wire.CloudInstanceID, action string, safety wire.CloudSafety, outcome string) {
+	c.h.cloudAudit(ctx, event, actor, p.Extension(), mid, p.ID(), instance, action, safety, outcome)
+	c.h.extensions.logf("plugin %s: cloud %s: %s", p.Extension(), action, outcome)
+}
+
+func (c cloudLifecycle) Approve(ctx context.Context, session string, mid wire.CloudMachineID, summary string, input json.RawMessage, class proto.DecisionClass) (bool, proto.ToolResult) {
+	ok, outcome := c.h.approveOutcomeWithClass(ctx, c.h.assistantAsker(session, string(mid)), toolCloudHostAction, summary, input, class)
+	return ok, notApproved(outcome)
+}
+
+func (c cloudLifecycle) Forget(mid wire.CloudMachineID) { c.h.cloudForgetRecovery(mid) }
+func (c cloudLifecycle) MachineName(mid wire.CloudMachineID) string {
+	return c.h.machineName(string(mid))
+}
+func (c cloudLifecycle) UserLang() i18n.Lang { return c.h.userLang() }
+func (c cloudLifecycle) Request(r *http.Request) (i18n.Lang, string) {
+	return c.h.offloadLang(r), actorOf(r.Context())
 }

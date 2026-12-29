@@ -3153,6 +3153,56 @@
       ]
     }
   },
+  "cloud-codespaces": {
+    "en": {
+      "name": "GitHub Codespaces",
+      "description": "Puts your GitHub Codespaces on the computers' page: lists them, shows whether each is running and who pays for it, starts and stops them, opens them in the browser, and creates and deletes 2-core ones after you confirm.",
+      "tags": [
+        "Cloud Hosts",
+        "Cloud",
+        "Sandbox",
+        "Codespaces",
+        "GitHub",
+        "Servers"
+      ]
+    },
+    "ja": {
+      "name": "GitHub Codespaces",
+      "description": "GitHub Codespaces をコンピューターページにまとめます。一覧表示、稼働状況と課金先の確認、起動と停止、ブラウザーで開く操作に加え、確認後に 2 コアの Codespace を作成・削除できます。",
+      "tags": [
+        "クラウドホスト",
+        "クラウド",
+        "サンドボックス",
+        "Codespaces",
+        "GitHub",
+        "サーバー"
+      ]
+    }
+  },
+  "cloud-instabox": {
+    "en": {
+      "name": "InstaBox",
+      "description": "Puts your InstaBox sandboxes on the computers' page: lists them, shows whether each is running and whether it is billed, starts and stops them, and creates and deletes one of the size your workspace allows after you confirm.",
+      "tags": [
+        "Cloud Hosts",
+        "Cloud",
+        "Sandbox",
+        "InstaBox",
+        "Servers"
+      ]
+    },
+    "ja": {
+      "name": "InstaBox",
+      "description": "InstaBox のサンドボックスをコンピューターページにまとめます。一覧表示、稼働状況と課金の有無の確認、起動と停止に加え、確認後にワークスペースで許可されたサイズのサンドボックスを作成・削除できます。",
+      "tags": [
+        "クラウドホスト",
+        "クラウド",
+        "サンドボックス",
+        "InstaBox",
+        "サーバー"
+      ]
+    }
+  },
   "project-hub": {
     "en": {
       "name": "Project Hub",

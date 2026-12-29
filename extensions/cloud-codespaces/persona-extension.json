@@ -1,0 +1,106 @@
+{
+  "manifest_version": 1,
+  "id": "cloud-codespaces",
+  "name": "GitHub Codespaces",
+  "version": "0.1.0",
+  "icon": "assets/icon.png",
+  "description": "Puts your GitHub Codespaces on the computers' page: lists them, shows whether each is running and who pays for it, starts and stops them, opens them in the browser, and creates and deletes 2-core ones after you confirm.",
+  "publisher": "nwverse",
+  "homepage": "https://github.com/nwverse/persona/blob/main/docs/extensions/cloud-providers.md",
+  "tags": [
+    "Cloud Hosts",
+    "cloud",
+    "sandbox",
+    "Codespaces",
+    "GitHub",
+    "servers"
+  ],
+  "engines": {
+    "persona": ">=202611270000",
+    "extension_protocol": 1
+  },
+  "activation_events": [
+    "on_startup"
+  ],
+  "runtime": {
+    "command": {
+      "linux-amd64": "bin/cloud-codespaces-linux-amd64",
+      "linux-arm64": "bin/cloud-codespaces-linux-arm64",
+      "darwin-arm64": "bin/cloud-codespaces-darwin-arm64",
+      "darwin-amd64": "bin/cloud-codespaces-darwin-amd64"
+    }
+  },
+  "contributes": {
+    "cloud_hosts": [
+      {
+        "id": "codespaces",
+        "name": "GitHub Codespaces",
+        "vendor": "github"
+      }
+    ]
+  },
+  "configuration": {
+    "type": "object",
+    "properties": {
+      "repository": {
+        "type": "string",
+        "title": "Repository for new codespaces",
+        "description": "The repository a new codespace is created from, as owner/name. Use a repository that holds nothing you would not hand to the codespace: GitHub puts a token for it inside. Leave empty to only manage the codespaces you already have.",
+        "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$",
+        "maxLength": 140
+      },
+      "ref": {
+        "type": "string",
+        "title": "Branch",
+        "description": "The branch a new codespace opens. Leave empty for the repository's default branch.",
+        "maxLength": 200
+      },
+      "idle_timeout_minutes": {
+        "type": "integer",
+        "title": "Stop after minutes without use",
+        "description": "GitHub stops a new codespace after this long without use: 5 to 240 minutes.",
+        "minimum": 5,
+        "maximum": 240,
+        "default": 30
+      },
+      "retention_days": {
+        "type": "integer",
+        "title": "Delete after days stopped",
+        "description": "GitHub deletes a new codespace this many days after it stopped, with whatever is on it: 1 to 30 days. (GitHub also takes 0, which deletes a codespace the moment it stops; that is not offered here.)",
+        "minimum": 1,
+        "maximum": 30,
+        "default": 7
+      },
+      "accounts_without_payment_method": {
+        "type": "array",
+        "title": "Accounts without a payment method",
+        "description": "The names of the accounts above whose GitHub account has no payment method: default for a single token, or the name before the = of a name=token line. Name an account only when that is true. For it GitHub blocks codespaces when the monthly included usage is used up instead of charging, and Persona shows a new 2-core codespace as free. For every account that is not named the cost is shown as unknown and the assistant creates none.",
+        "items": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,40}$"
+        },
+        "maxItems": 16,
+        "uniqueItems": true
+      },
+      "organization_paid": {
+        "type": "boolean",
+        "title": "Use codespaces an organization pays for",
+        "description": "Left off, a codespace paid for by an organization is listed but not started, and none is created.",
+        "default": false
+      }
+    }
+  },
+  "secrets": [
+    {
+      "name": "github_token",
+      "title": "GitHub token",
+      "description": "A fine-grained personal access token limited to the repository above, with the repository permissions Codespaces (read and write), Codespaces lifecycle admin (read and write) and Codespaces metadata (read). A classic token needs the codespace scope. For several accounts, one name=token per line.",
+      "hint": "last4"
+    }
+  ],
+  "permissions": {
+    "network": [
+      "api.github.com"
+    ]
+  }
+}

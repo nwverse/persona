@@ -2368,10 +2368,11 @@ const (
 	HubCapabilityExtensionDrain                = "extension_drain"
 	HubCapabilityQuickActions                  = "quick_actions"
 	HubCapabilityStorageRecords                = "storage_records"
+	HubCapabilityCloudLifecycle                = "cloud_lifecycle"
 )
 
 // HubCapabilities are the values of HubCapability, in order.
-var HubCapabilities = []string{"inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort", "appointment_calls", "model_cache_system", "extension_drain", "quick_actions", "storage_records"}
+var HubCapabilities = []string{"inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort", "appointment_calls", "model_cache_system", "extension_drain", "quick_actions", "storage_records", "cloud_lifecycle"}
 
 // InitializeParams: what the hub sends first. The extension is under extension; hubs before the rename (#1844) send
 // it as plugin, newer hubs send both.
@@ -14937,13 +14938,16 @@ type CloudLifecycle struct {
 // console_url is an https address of its page at the vendor, without credentials. actions are what can be asked of
 // this instance now (never custom; snapshot_list means cloud.snapshots answers), custom_actions the manifest's custom
 // actions that apply to it. observed_at is when the provider read it from the vendor. state_detail says more about
-// the state in the caller's language, one line.
+// the state in the caller's language, one line. billing says what running it costs the account, one line in the
+// caller's language (free inside which allowance, charged to whom); left out when the provider cannot say, which is
+// shown as an unknown cost. A hub without the cloud_lifecycle capability refuses an instance that carries it.
 type CloudInstance struct {
 	Account       CloudAccountID        `json:"account"`
 	ID            CloudInstanceID       `json:"id"`
 	DisplayName   string                `json:"display_name,omitempty"`
 	State         CloudInstanceState    `json:"state"`
 	StateDetail   string                `json:"state_detail,omitempty"`
+	Billing       string                `json:"billing,omitempty"`
 	Region        string                `json:"region,omitempty"`
 	Zone          string                `json:"zone,omitempty"`
 	PublicIps     []string              `json:"public_ips,omitempty"`
@@ -15221,13 +15225,233 @@ type CloudAudit struct {
 // such computer, provider or instance), not_bound, already_bound (machine_id: the computer that holds the instance),
 // confirmation_required and acknowledgement_required (safety says which gate), unsupported, invalid_state,
 // not_signed_in, rate_limited, capacity, refused, plugin_failed (detail: the provider's own words, one line),
-// provider_off, deadline, no_database.
+// provider_off, deadline, no_database, and from the create route cost_changed (the offer's cost is not the one the
+// request named), cost_not_accepted (an offer that is not free needs accept_cost) and offer_blocked (detail: why it
+// cannot be created from here), and from the delete route unsaved_not_accepted (the instance holds, or may hold,
+// unsaved work and the request did not accept losing it) and changed (the instance is not what the person was shown
+// any more).
 type CloudError struct {
 	Error     CloudMessage   `json:"error"`
 	Code      string         `json:"code"`
 	Safety    CloudSafety    `json:"safety,omitempty"`
 	Detail    string         `json:"detail,omitempty"`
 	MachineID CloudMachineID `json:"machine_id,omitempty"`
+}
+
+// CloudOfferID: what a provider can create, by the provider's own name for it: opaque to the hub.
+type CloudOfferID string
+
+// String returns the ID as it is on the wire.
+func (v CloudOfferID) String() string { return string(v) }
+
+// CloudCost: what creating and keeping an instance of an offer costs the account: free (inside an allowance the
+// vendor grants, nothing is charged), paid (it is charged, or would be once an allowance ends), unknown (the provider
+// cannot read it: never shown as free).
+// A value this side does not know keeps its raw string and is not Valid.
+type CloudCost string
+
+const (
+	CloudCostFree    CloudCost = "free"
+	CloudCostPaid    CloudCost = "paid"
+	CloudCostUnknown CloudCost = "unknown"
+)
+
+// CloudCosts are the values of CloudCost, in order.
+var CloudCosts = []CloudCost{CloudCostFree, CloudCostPaid, CloudCostUnknown}
+
+// Valid reports whether v is one of CloudCosts.
+func (v CloudCost) Valid() bool {
+	switch v {
+	case CloudCostFree, CloudCostPaid, CloudCostUnknown:
+		return true
+	}
+	return false
+}
+
+// CloudUnsaved: whether an instance holds work that exists nowhere else, as far as the provider can read: yes, no, or
+// unknown (it cannot tell: never shown as no).
+// A value this side does not know keeps its raw string and is not Valid.
+type CloudUnsaved string
+
+const (
+	CloudUnsavedYes     CloudUnsaved = "yes"
+	CloudUnsavedNo      CloudUnsaved = "no"
+	CloudUnsavedUnknown CloudUnsaved = "unknown"
+)
+
+// CloudUnsaveds are the values of CloudUnsaved, in order.
+var CloudUnsaveds = []CloudUnsaved{CloudUnsavedYes, CloudUnsavedNo, CloudUnsavedUnknown}
+
+// Valid reports whether v is one of CloudUnsaveds.
+func (v CloudUnsaved) Valid() bool {
+	switch v {
+	case CloudUnsavedYes, CloudUnsavedNo, CloudUnsavedUnknown:
+		return true
+	}
+	return false
+}
+
+// CloudOffer: one thing a provider can create now. account is the account it would be created in, id the provider's
+// name for it, title what people call it, spec its size. cost says whether it is charged (CloudCost) and cost_detail
+// what it draws on, in the caller's language (the allowance and what is left of it; say so when it cannot be read).
+// idle_stop_minutes: it stops by itself after that long without use. expires_after_minutes: the vendor deletes it
+// that long after it stopped (left out when it is kept). notes are limits a person should know before agreeing, one
+// line each. blocked says why it cannot be created from here (the vendor wants a payment card, creates only on its
+// site, refuses this network): such an offer is shown and never created, and url is the vendor's https page where the
+// person can do it themselves.
+type CloudOffer struct {
+	Account             CloudAccountID `json:"account"`
+	ID                  CloudOfferID   `json:"id"`
+	Title               string         `json:"title"`
+	Spec                *CloudSpec     `json:"spec,omitempty"`
+	Cost                CloudCost      `json:"cost"`
+	CostDetail          string         `json:"cost_detail,omitempty"`
+	IdleStopMinutes     int            `json:"idle_stop_minutes,omitempty"`
+	ExpiresAfterMinutes int            `json:"expires_after_minutes,omitempty"`
+	Notes               []string       `json:"notes,omitempty"`
+	Blocked             string         `json:"blocked,omitempty"`
+	URL                 string         `json:"url,omitempty"`
+}
+
+// CloudOffersParams: cloud.offers: what the provider can create now, for every account it is set up with. refresh
+// asks the vendor rather than the provider's cache.
+type CloudOffersParams struct {
+	Contribution string `json:"contribution"`
+	Locale       string `json:"locale"`
+	Refresh      bool   `json:"refresh,omitempty"`
+}
+
+// CloudOfferList: the provider's offers, at most 50. detail says what could not be read, in the caller's language.
+// offers may be left out when there are none.
+type CloudOfferList struct {
+	Offers []CloudOffer `json:"offers,omitempty"`
+	Detail string       `json:"detail,omitempty"`
+}
+
+// CloudCreateParams: cloud.create: create one instance of an offer in an account. cost is the cost the person agreed
+// to: a program whose own reading of the offer is another cost now creates nothing and answers refused. name is what
+// to call it (the provider may add to it). The hub's gate has passed before the program hears of it. request_id is
+// the same for a retry of the same request: a program that already created it answers that instance, and one whose
+// first answer was lost finds the instance it made instead of making another. With find_only the program creates
+// nothing: it answers the instance an earlier try of this request_id made, or refused when it finds none.
+type CloudCreateParams struct {
+	Contribution string         `json:"contribution"`
+	Locale       string         `json:"locale"`
+	Account      CloudAccountID `json:"account"`
+	Offer        CloudOfferID   `json:"offer"`
+	Cost         CloudCost      `json:"cost"`
+	Name         string         `json:"name,omitempty"`
+	RequestID    CloudRequestID `json:"request_id"`
+	FindOnly     bool           `json:"find_only,omitempty"`
+}
+
+// CloudCreateResult: cloud.create's answer (CloudActionStatus): done (the instance exists and instance says how it
+// is), accepted (the vendor took the request; instance names what is being made when the program knows it), refused
+// (nothing was created; message says why). message is one line for people in the caller's language.
+type CloudCreateResult struct {
+	Status   CloudActionStatus `json:"status"`
+	Instance *CloudInstance    `json:"instance,omitempty"`
+	Message  string            `json:"message,omitempty"`
+}
+
+// CloudDeletionParams: cloud.deletion: what deleting one instance would lose. It changes nothing.
+type CloudDeletionParams struct {
+	Contribution string           `json:"contribution"`
+	Locale       string           `json:"locale"`
+	Instance     CloudInstanceRef `json:"instance"`
+}
+
+// CloudDeletion: what a delete of an instance would lose, read from the vendor now. unsaved says whether it holds
+// work that exists nowhere else (CloudUnsaved); detail says what, in the caller's language (uncommitted or unpushed
+// changes, a disk that is not kept); warnings are further lines a person should read before agreeing.
+type CloudDeletion struct {
+	Unsaved  CloudUnsaved `json:"unsaved"`
+	Detail   string       `json:"detail,omitempty"`
+	Warnings []string     `json:"warnings,omitempty"`
+}
+
+// CloudDeleteParams: cloud.delete: delete one instance and what is stored on it. The hub's destructive gate has
+// passed before the program hears of it. request_id is the same for a retry of the same request. Answered with a
+// CloudActionResult: done (it is gone), accepted (the vendor is deleting it) or refused.
+type CloudDeleteParams struct {
+	Contribution string           `json:"contribution"`
+	Locale       string           `json:"locale"`
+	Instance     CloudInstanceRef `json:"instance"`
+	RequestID    CloudRequestID   `json:"request_id"`
+}
+
+// CloudHostOffer: one offer as the manager gives it to the apps: its provider (extension, provider, provider_name,
+// vendor) and the offer as the program answered it and the hub re-checked it.
+type CloudHostOffer struct {
+	Extension    string          `json:"extension"`
+	Provider     CloudProviderID `json:"provider"`
+	ProviderName string          `json:"provider_name"`
+	Vendor       string          `json:"vendor"`
+	Offer        CloudOffer      `json:"offer"`
+}
+
+// CloudOffers: GET /api/v1/extensions/-/cloud/offers: what every enabled provider can create now. A provider without
+// cloud.offers is left out; one that failed is in problems.
+type CloudOffers struct {
+	Offers   []CloudHostOffer       `json:"offers"`
+	Problems []CloudProviderProblem `json:"problems"`
+}
+
+// CloudCreateRequest: POST /api/v1/extensions/-/cloud/hosts: create an instance of a provider's offer. cost is the
+// cost the person was shown: when the offer's cost is another now, nothing is created (cost_changed). confirm: a
+// person agreed to exactly this (else confirmation_required). accept_cost: the person agreed to an offer that is not
+// free (else cost_not_accepted). request_id is the caller's own id for the request, the same for its retries; the
+// manager makes one when it is left out.
+type CloudCreateRequest struct {
+	Extension  string          `json:"extension"`
+	Provider   CloudProviderID `json:"provider"`
+	Account    CloudAccountID  `json:"account"`
+	Offer      CloudOfferID    `json:"offer"`
+	Name       string          `json:"name,omitempty"`
+	Cost       CloudCost       `json:"cost"`
+	Confirm    bool            `json:"confirm,omitempty"`
+	AcceptCost bool            `json:"accept_cost,omitempty"`
+	RequestID  CloudRequestID  `json:"request_id,omitempty"`
+}
+
+// CloudCreateOutcome: the create route's answer: status done or accepted (a refusal is a CloudError), the host that
+// was made when the program said, and the provider's one line (message).
+type CloudCreateOutcome struct {
+	Status  CloudActionStatus `json:"status"`
+	Host    *CloudHost        `json:"host,omitempty"`
+	Message string            `json:"message,omitempty"`
+}
+
+// CloudHostRef: POST /api/v1/extensions/-/cloud/hosts/deletion: one instance of a provider, bound to a computer or
+// not.
+type CloudHostRef struct {
+	Extension string          `json:"extension"`
+	Provider  CloudProviderID `json:"provider"`
+	Account   CloudAccountID  `json:"account"`
+	Instance  CloudInstanceID `json:"instance"`
+}
+
+// CloudDeletionView: what a delete of a host would lose: the host now, the provider's reading (deletion) and
+// machine_id when a computer is bound to it.
+type CloudDeletionView struct {
+	Host      CloudHost      `json:"host"`
+	Deletion  CloudDeletion  `json:"deletion"`
+	MachineID CloudMachineID `json:"machine_id,omitempty"`
+}
+
+// CloudDeleteRequest: POST /api/v1/extensions/-/cloud/hosts/delete: delete an instance. It is destructive: confirm (a
+// person agreed) and acknowledge equal to the instance's id are both needed, and accept_unsaved when the provider's
+// reading of unsaved work is yes or unknown (else unsaved_not_accepted): a client leaves it off until the person
+// chose to lose that work. Answered with a CloudActionOutcome.
+type CloudDeleteRequest struct {
+	Extension     string          `json:"extension"`
+	Provider      CloudProviderID `json:"provider"`
+	Account       CloudAccountID  `json:"account"`
+	Instance      CloudInstanceID `json:"instance"`
+	Confirm       bool            `json:"confirm,omitempty"`
+	Acknowledge   string          `json:"acknowledge,omitempty"`
+	AcceptUnsaved bool            `json:"accept_unsaved,omitempty"`
+	RequestID     CloudRequestID  `json:"request_id,omitempty"`
 }
 
 // CodeIntelMachineID: A computer's id at the hub.
@@ -18116,6 +18340,21 @@ var newDef = map[string]func() any{
 	"CloudAuditEntry":                     func() any { return new(CloudAuditEntry) },
 	"CloudAudit":                          func() any { return new(CloudAudit) },
 	"CloudError":                          func() any { return new(CloudError) },
+	"CloudOffer":                          func() any { return new(CloudOffer) },
+	"CloudOffersParams":                   func() any { return new(CloudOffersParams) },
+	"CloudOfferList":                      func() any { return new(CloudOfferList) },
+	"CloudCreateParams":                   func() any { return new(CloudCreateParams) },
+	"CloudCreateResult":                   func() any { return new(CloudCreateResult) },
+	"CloudDeletionParams":                 func() any { return new(CloudDeletionParams) },
+	"CloudDeletion":                       func() any { return new(CloudDeletion) },
+	"CloudDeleteParams":                   func() any { return new(CloudDeleteParams) },
+	"CloudHostOffer":                      func() any { return new(CloudHostOffer) },
+	"CloudOffers":                         func() any { return new(CloudOffers) },
+	"CloudCreateRequest":                  func() any { return new(CloudCreateRequest) },
+	"CloudCreateOutcome":                  func() any { return new(CloudCreateOutcome) },
+	"CloudHostRef":                        func() any { return new(CloudHostRef) },
+	"CloudDeletionView":                   func() any { return new(CloudDeletionView) },
+	"CloudDeleteRequest":                  func() any { return new(CloudDeleteRequest) },
 	"CodeIntelStaleData":                  func() any { return new(CodeIntelStaleData) },
 	"CodeIntelLanguage":                   func() any { return new(CodeIntelLanguage) },
 	"CodeIntelStatusParams":               func() any { return new(CodeIntelStatusParams) },
@@ -18347,6 +18586,10 @@ var Calls = map[string]Call{
 	"cloud.instance":                   {Name: "cloud.instance", From: "hub", Params: "CloudInstanceParams", Result: "CloudInstance"},
 	"cloud.action":                     {Name: "cloud.action", From: "hub", Params: "CloudActionParams", Result: "CloudActionResult"},
 	"cloud.snapshots":                  {Name: "cloud.snapshots", From: "hub", Params: "CloudSnapshotsParams", Result: "CloudSnapshotList"},
+	"cloud.offers":                     {Name: "cloud.offers", From: "hub", Params: "CloudOffersParams", Result: "CloudOfferList"},
+	"cloud.create":                     {Name: "cloud.create", From: "hub", Params: "CloudCreateParams", Result: "CloudCreateResult"},
+	"cloud.deletion":                   {Name: "cloud.deletion", From: "hub", Params: "CloudDeletionParams", Result: "CloudDeletion"},
+	"cloud.delete":                     {Name: "cloud.delete", From: "hub", Params: "CloudDeleteParams", Result: "CloudActionResult"},
 	"code_intel.status":                {Name: "code_intel.status", From: "hub", Params: "CodeIntelStatusParams", Result: "CodeIntelStatusResult"},
 	"code_intel.definition":            {Name: "code_intel.definition", From: "hub", Params: "CodeIntelPositionParams", Result: "CodeIntelLocationsResult"},
 	"code_intel.implementation":        {Name: "code_intel.implementation", From: "hub", Params: "CodeIntelPositionParams", Result: "CodeIntelLocationsResult"},

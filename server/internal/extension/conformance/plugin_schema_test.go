@@ -280,6 +280,14 @@ var goTypes = map[string]any{
 	"CloudActionResult":    wire.CloudActionResult{},
 	"CloudSnapshotsParams": wire.CloudSnapshotsParams{},
 	"CloudSnapshotList":    wire.CloudSnapshotList{},
+	// The optional calls that create and delete an instance (extmgr/cloudhost).
+	"CloudOffersParams":   wire.CloudOffersParams{},
+	"CloudOfferList":      wire.CloudOfferList{},
+	"CloudCreateParams":   wire.CloudCreateParams{},
+	"CloudCreateResult":   wire.CloudCreateResult{},
+	"CloudDeletionParams": wire.CloudDeletionParams{},
+	"CloudDeletion":       wire.CloudDeletion{},
+	"CloudDeleteParams":   wire.CloudDeleteParams{},
 
 	// The manager asks a code_intelligence provider with the generated wire params and reads its answers into the
 	// generated results (extmgr/code_intelligence.go), trimming each before the file viewer gets it.
@@ -483,7 +491,8 @@ var offloadCalls = []string{ext.OffloadNamespace + ".inventory", ext.OffloadName
 
 // The calls the manager makes to a cloud_hosts contribution's program (cloud.schema.json).
 var cloudCalls = []string{ext.CloudNamespace + ".instances", ext.CloudNamespace + ".instance", ext.CloudNamespace + ".action",
-	ext.CloudNamespace + ".snapshots"}
+	ext.CloudNamespace + ".snapshots", ext.CloudNamespace + ".offers", ext.CloudNamespace + ".create",
+	ext.CloudNamespace + ".deletion", ext.CloudNamespace + ".delete"}
 
 // The calls the manager makes to a code_intelligence contribution's program (code_intelligence.schema.json).
 var codeIntelCalls = []string{ext.CodeIntelNamespace + ".status", ext.CodeIntelNamespace + ".definition",

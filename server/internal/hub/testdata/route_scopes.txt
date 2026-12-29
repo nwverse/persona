@@ -438,6 +438,7 @@ machines.read        GET /api/v1/execution/topology
 -                    GET /api/v1/extensions/-/cloud
 -                    GET /api/v1/extensions/-/cloud/bindings
 -                    GET /api/v1/extensions/-/cloud/instances
+-                    GET /api/v1/extensions/-/cloud/offers
 -                    GET /api/v1/extensions/-/discover
 -                    GET /api/v1/extensions/-/notification-categories
 -                    GET /api/v1/extensions/-/offload
@@ -1117,6 +1118,9 @@ decisions.raise      POST /api/v1/decisions/{id}/withdraw
 agents.control       POST /api/v1/execution/pools/resolve
 -                    POST /api/v1/execution/pools/rollback
 -                    POST /api/v1/execution/validate
+-                    POST /api/v1/extensions/-/cloud/hosts
+-                    POST /api/v1/extensions/-/cloud/hosts/delete
+-                    POST /api/v1/extensions/-/cloud/hosts/deletion
 -                    POST /api/v1/extensions/-/dev
 -                    POST /api/v1/extensions/-/install
 -                    POST /api/v1/extensions/-/operations/{op}/retry

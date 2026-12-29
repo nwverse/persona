@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/extmgr/cloudhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -61,6 +62,9 @@ func (h *Manager) callCloudTool(ctx context.Context, sessionID, name string, arg
 	lang := i18n.From(ctx).Or(h.userLang())
 	if len(args) == 0 {
 		args = json.RawMessage(`{}`)
+	}
+	if res, handled := cloudhost.New(cloudLifecycle{h}).Tool(ctx, sessionID, name, args, lang); handled {
+		return res
 	}
 	var a struct {
 		Machine   string                   `json:"machine"`
@@ -120,9 +124,13 @@ func (h *Manager) callCloudTool(ctx context.Context, sessionID, name string, arg
 		return cloudToolErr(f, lang)
 	}
 	summary := h.cloudCardSummary(h.userLang(), m, b, t, in, safety) // the card is the user's, in their language
+	if in.Action == wire.CloudActionKindStart {                      // a start may cost: the card says what the provider says of that
+		inst, _ := h.cloudInstance(ctx, lang, t, wire.CloudInstanceRef{Account: b.Account, ID: b.Instance}, false)
+		summary += "\n" + cloudhost.BillingLine(h.userLang(), t.p.name, inst)
+	}
 	input, _ := json.Marshal(map[string]any{"machine": m.cfg.ID, "instance": b.Instance, "action": in.Action, "id": in.ID,
 		"name": in.Name, "reconnect": in.Reconnect, "safety": safety})
-	if ok, outcome := h.approveOutcomeWithClass(ctx, h.assistantAsker(sessionID, m.cfg.ID), toolCloudHostAction, summary, input, proto.DecisionIrreversible); !ok {
+	if ok, outcome := h.approveOutcomeWithClass(ctx, h.assistantAsker(sessionID, m.cfg.ID), toolCloudHostAction, summary, input, cloudhost.ActionClass(in.Action == wire.CloudActionKindCustom, safety)); !ok {
 		h.logf("[%s] cloud_host_action %s %s", m.cfg.ID, in.Action, refusalWord(outcome))
 		return notApproved(outcome)
 	}
@@ -178,7 +186,7 @@ func (h *Manager) cloudCardSummary(lang i18n.Lang, m *Machine, b wire.CloudBindi
 		key = "card_destructive"
 	}
 	lines := []string{i18n.T(lang, cloudI18n+key, i18n.Args{"instance": instance, "machine": m.name(), "action": action})}
-	if question = cloudLine(question, cloudTextMost); question != "" {
+	if question = cloudhost.Line(question, cloudTextMost); question != "" {
 		lines = append(lines, question)
 	}
 	if in.Reconnect {

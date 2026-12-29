@@ -94,6 +94,7 @@ project, a panel login) and never a secret.
 | `display_name` | What people call it. |
 | `state` | `running`, `stopped`, `starting`, `stopping`, `rebooting`, `preempted`, `terminated` or `unknown`. Required. |
 | `state_detail` | One line more about the state, in the caller's language. |
+| `billing` | What running it costs the account, one line in the caller's language. Left out when the provider cannot say. Only a hub with the `cloud_lifecycle` capability takes it; a provider leaves it out for any other. |
 | `region`, `zone` | Where it is, in the vendor's words. |
 | `public_ips`, `private_ips` | Plain IPv4 or IPv6 addresses, the one to reach it by first. |
 | `spec` | `size` (the vendor's name for the size), `cpu`, `memory_mb`, `disk_gb`, `arch`, `os`. |
@@ -132,6 +133,12 @@ The table is `extension.CloudActionSafety`. The gates:
 | `read` | Nothing. | Nothing. |
 | `confirm` | `confirm: true`: a person agreed to exactly this action. Otherwise 400 `confirmation_required`. | The user approves a card on their phone naming the action, the computer and the instance. |
 | `destructive` | `confirm: true` and `acknowledge` equal to the instance's id. Otherwise 400 `acknowledgement_required`. | The same card, worded as destructive. |
+
+Who answers the assistant's card is a second question, the card's decision class. A custom action its manifest
+declares `destructive` is the owner's in person: what it destroys is the extension's own word, so no mode of the
+assistant answers that card for the owner. The other `confirm` and `destructive` actions are `irreversible`, which a
+mode that lets the assistant act without a card may let through. A start's card says what running the instance costs:
+the provider's `billing` line, marked as the provider's, or that the cost is unknown.
 
 The clients turn the gate into interface: a `confirm` action opens a dialog that names the computer and what will
 happen; a `destructive` one a dialog in the danger tone that says what may be lost. One exception is deliberate: the
@@ -333,6 +340,119 @@ computer's page share one store of both); the instances are read only when the u
 opened, and an instance's state only when a computer's page or the offline sheet shows it. Any failure to read the
 providers or the bindings (an older hub's 404 included) reads as no cloud hosts, and nothing is drawn.
 
+## Creating and deleting
+
+Some providers rent machines that are made and thrown away in minutes: a hosted development environment, an agent
+sandbox. For them a provider may answer four more calls, all optional. A program without one answers `unknown_method`,
+and the manager offers nothing for it: no offer, no assistant action, no failure. Existing providers, older clients and
+older hubs are untouched; no existing type or enum changed.
+
+**Who can ask.** The owner on a device with full credentials, or the assistant after the owner approved a card on the
+phone. An extension's token, an answer-only device and a worker's Agent cannot.
+
+| Method | Parameters → answer | Bound | Notes |
+| --- | --- | --- | --- |
+| `cloud.offers` | `{refresh?}` → `CloudOfferList` `{offers, detail?}` | 20 s | What can be created now, at most 50. Each `CloudOffer` names its `account`, `id`, `title`, `spec`, `cost` (`free`, `paid` or `unknown`), `cost_detail` (the allowance it draws on and what is left, or that it cannot be read), `idle_stop_minutes`, `expires_after_minutes`, `notes` and, when it cannot be created from here, `blocked` with the vendor's `url`. |
+| `cloud.create` | `{account, offer, cost, name?, request_id, find_only?}` → `CloudCreateResult` `{status, instance?, message?}` | 45 s | After the gate. `cost` is what the person agreed to: a program that reads the offer as another cost now creates nothing. `done` when the instance exists, `accepted` when the vendor took the request. With `find_only` nothing is created: the answer is what an earlier try of the `request_id` made, or `refused`. |
+| `cloud.deletion` | `{instance}` → `CloudDeletion` `{unsaved, detail?, warnings?}` | 15 s | A read: whether the instance holds work that exists nowhere else (`yes`, `no`, `unknown`). |
+| `cloud.delete` | `{instance, request_id}` → `CloudActionResult` | 30 s | After the destructive gate. |
+
+**Cost is a closed word, never a price.** Core knows `free`, `paid` and `unknown`. A provider says `free` only when
+nothing can be charged; what it cannot read is `unknown`, which is never shown or treated as free. The assistant
+creates only `free` offers: for any other it is told to say what the offer costs and that the owner can create it
+themselves, and no card goes up. The routes create a `paid` or `unknown` offer only with `accept_cost`.
+
+**What a person agrees to is what is asked.** A create names the `cost` the person was shown. The manager reads the
+offer again before the gate: an offer that is gone is `not_found`, one that is `blocked` is `offer_blocked` (the detail
+is the provider's reason), and one whose cost is another now is `cost_changed`. Only then is `confirm` checked, so the
+assistant puts no card up for a create that would be refused. The agreed cost then goes to the program with the
+request, which reads the offer once more itself and creates nothing when it reads another cost: the seconds between
+the hub's read and the program's are covered too. A confirmed request that brings its own `request_id` may be a retry
+of one whose answer was lost, so what that made is asked for first (`find_only`): by then its offer may read as used
+up.
+
+**A provider's words stay a provider's.** Its notes and warnings are shown as "{provider} says: …", never as a line
+of their own, and every provider text loses the characters that are not seen but change what is (zero-width ones,
+those that turn the direction of the text around).
+
+**The cards.** Create, in the owner's language: the provider and account, the offer, the name, the size (CPUs, memory,
+disk), the cost word with the provider's `cost_detail`, when it stops by itself, when the vendor deletes it by itself
+(or that it is kept), and the provider's notes. Delete, worded as destructive: the instance and its provider, the
+computer bound to it, and the provider's reading of unsaved work. `unknown` reads "It may hold work that isn't saved
+anywhere else", never "none"; an unanswered or declined card deletes nothing.
+
+**Who answers the card.** Every delete, whatever the provider read of unsaved work, and a create of an offer that
+is not free carry the decision class `in_person`: no mode of the assistant answers such a card for the owner,
+autonomous mode included (`autonomy.EvaluateHubCard`, `TestCloudLifecycleCardsUnderAutonomousMode`). A delete cannot
+be taken back, and a provider's "no unsaved work" covers only what it can see. A create of a free offer is `money`;
+a mode that lets the assistant act without a card may let that through. The assistant cannot create an offer that is
+not free at all, so that card exists only as a guard.
+
+**Delete is destructive and says what is lost.** It needs `confirm` and `acknowledge` equal to the instance's id, as
+every destructive action, and `accept_unsaved` unless the provider read `no` unsaved work: `yes` and `unknown` are held
+alike (400 `unsaved_not_accepted`), so a client leaves the choice off until the person made it. Before the gate's
+verdict the instance and `cloud.deletion` are read from the provider, so an instance that is gone or a provider that
+cannot delete is refused without a card. The binding of a computer to a deleted instance stays, as the user's own
+statement; it then says the server is gone and offers Unlink.
+
+The assistant's delete is held to what its card showed. It accepts the loss of unsaved work only when the card said
+that it is, or may be, there. When the instance reads otherwise by the time the owner agreed (work appeared on it,
+its size, state or name is another, as when a vendor gave its name to a new machine), nothing is deleted (409
+`changed`) and the owner is asked again for what is there, three times at most. The routes carry no such view: a
+client shows what `…/hosts/deletion` answered and sends the delete.
+
+**Idempotency, a lost answer, a restart.** The manager passes a `request_id` with every create and delete (the
+caller's own when the route's body has one, so a client's retry is the same request). A provider answers the same id
+with what it answered. That alone does not survive a restart of the program, so a provider also stores a marker
+derived from the id with the instance at the vendor and, before it creates, reads the account's marked instances: one
+that carries this request's marker is the answer; an account that already holds its share (one by default) is refused,
+naming what is there; and when that read fails nothing is created, since "none" was not established. A provider runs
+one create per account at a time, from that read to the end of the create, so two requests cannot both find nothing.
+A create whose outcome is unknown (no answer, or one that says nothing) is never sent twice: asked again, the same
+request only looks, and answers that the outcome is still unknown while the vendor's list does not show the instance,
+since a list may lag behind a create; another request for that account waits ten minutes, after which the list is
+taken as the truth. The attempt is written to the extension's data directory before the vendor is asked, so a restart
+keeps it. A vendor that takes the request id as its own idempotency key is sent the same create again instead. A
+create that times out at the manager is answered 504 `deadline`; the assistant is told to read the hosts before
+anything else.
+
+**A create that failed halfway.** A provider removes a half-made instance only when the vendor's answer to that very
+create named it and a later step failed (it is not the size that was asked for, it would be billed). An instance found
+any other way, by its marker or by a search, is never removed: it stays listed for the owner to decide.
+
+**Expiry.** Only the vendor's own mechanism is used and shown (`expires_after_minutes` on the offer, `lifecycle.expires_at`
+on the instance). A provider runs no timer of its own; where the vendor has none the card says the instance is kept.
+
+Routes, for a device with full credentials only:
+
+| Method | Path | Answer |
+| --- | --- | --- |
+| GET | `/api/v1/extensions/-/cloud/offers?refresh=1` | `CloudOffers` `{offers, problems}`. A provider without `cloud.offers` is left out; one that failed is in `problems`. |
+| POST | `/api/v1/extensions/-/cloud/hosts` | `CloudCreateRequest` `{extension, provider, account, offer, name?, cost, confirm?, accept_cost?, request_id?}` → 200 `CloudCreateOutcome` (`done`) or 202 (`accepted`). |
+| POST | `/api/v1/extensions/-/cloud/hosts/deletion` | `CloudHostRef` `{extension, provider, account, instance}` → `CloudDeletionView` `{host, deletion, machine_id?}`. |
+| POST | `/api/v1/extensions/-/cloud/hosts/delete` | `CloudDeleteRequest` `{…, confirm?, acknowledge?, accept_unsaved?, request_id?}` → 200 or 202 `CloudActionOutcome`. |
+
+Further error codes: 409 `cost_changed`, `changed`; 400 `cost_not_accepted`, `unsaved_not_accepted`; 422 `offer_blocked`.
+A hub that does all of this says so with the capability `cloud_lifecycle` in `initialize`. A create
+and a delete that passed the gate are audited as `cloud_create` and `cloud_delete` with the actor, the provider, the
+instance, the safety level and the outcome; a bound computer's delete also shows in its `…/cloud/audit`.
+
+The assistant uses its two existing tools: `cloud_hosts {offers: true}` reads the offers, and `cloud_host_action` takes
+`action: "create"` (`provider`, `account`, `offer`, `name?`) and `action: "delete"` (`machine`, or `provider`,
+`account` and `instance`). Both go through the functions the routes use.
+
+Code: `server/internal/extmgr/cloudhost` (the lifecycle, its routes' handlers, the assistant's part and the cards,
+with the re-checks of a provider's answer the manager's own cloud code uses too); the manager answers its `Host` in
+`server/internal/extmgr/extension_cloud.go`. What providers share (the marker, the count, the one-at-a-time rule, the
+journal of unsettled creates, the rollback rule, redaction) is `pluginkit/cloudkit`
+(`docs/extensions/cloud-providers.md`). The web has no create or delete interface yet.
+
+**Providers that only show.** A provider whose machines belong to something else (an Agent that brings its own
+computer) answers `cloud.instances` and `cloud.instance` and offers `console`, with `start` where it can wake one:
+nothing here asks more of it. A machine that sleeps is `stopped` with the reason in `state_detail`; the closed
+`CloudInstanceState` has no word of its own for sleeping, and adding one is a change to every client's closed set, to
+be made when a second provider needs it.
+
 ## Writing a provider (Part 2)
 
 A provider is an ordinary extension with a program. In the Go SDK:
@@ -365,7 +485,8 @@ Test a provider with the SDK's fake hub (`exttest.Start`) and hold every answer 
 
 ## Not in this version
 
-- Creating, resizing or deleting instances, restoring or deleting snapshots, firewall rules and billing.
+- Resizing instances, restoring or deleting snapshots, firewall rules and billing. Creating and deleting are in
+  "Creating and deleting"; their interface on the web is not built.
 - Rewriting how the hub reaches a computer when its address changed (it is reported, not acted on).
 - The Apple, Android and HarmonyOS clients: the types are generated for them, the interface is the web's for now.
 - Moving work off a computer that is off, at once. The hand-off waits for the source because only the source can confirm

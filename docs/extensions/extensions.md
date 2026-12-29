@@ -1534,7 +1534,9 @@ are in `docs/server/machine-usage-map.md` "Extension point `disk_offload`".
 An extension that speaks for a cloud vendor or a hosting panel contributes `cloud_hosts`. Core never names a vendor:
 `vendor` is a free id the apps draw as text, and the vendor's API, accounts and credentials stay the extension's (its
 own `secrets`; no `cloud.` call or answer carries one). The manager asks the program (`cloud.instances`,
-`cloud.instance`, `cloud.action`, the optional `cloud.snapshots`; `schema/extension/cloud.schema.json`) with the
+`cloud.instance`, `cloud.action`, the optional `cloud.snapshots`, and the optional `cloud.offers`, `cloud.create`,
+`cloud.deletion` and `cloud.delete` of a provider that makes and removes instances;
+`schema/extension/cloud.schema.json`) with the
 contribution and the caller's language, and only for a device with full credentials. The user binds a computer to
 one instance; its page, the offline sheet (**Start and reconnect**) and the assistant's `cloud_hosts` and
 `cloud_host_action` tools then offer the actions that instance offers. A standard action's safety level is the hub's

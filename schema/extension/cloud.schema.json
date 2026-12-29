@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "cloud.schema.json",
   "title": "Cloud host provider protocol",
-  "description": "The cloud_hosts extension point's calls (version 1; docs/design/machine-cloud-ops.md): the manager asks a provider's program which instances its accounts hold (cloud.instances), how one is now (cloud.instance), to act on one (cloud.action: power, the address read back, a snapshot, a console link or a custom action the manifest declares; only after the gate of the action's safety level passed) and which snapshots it has (cloud.snapshots, optional). An action is a request: what follows is read from the instance's state, there are no jobs. Every params object carries contribution (the cloud_hosts item's id) and locale (the caller's language: the words the program writes, message and state_detail, are in it). The provider's credentials are its own secrets: no call carries one, and no answer may. The apps read the manager's routes' answers (CloudProviders, CloudHosts, CloudMachine, CloudBindings, CloudActionOutcome, CloudSnapshots, CloudAudit, CloudError).",
+  "description": "The cloud_hosts extension point's calls (version 1; docs/design/machine-cloud-ops.md): the manager asks a provider's program which instances its accounts hold (cloud.instances), how one is now (cloud.instance), to act on one (cloud.action: power, the address read back, a snapshot, a console link or a custom action the manifest declares; only after the gate of the action's safety level passed) and which snapshots it has (cloud.snapshots, optional). A provider that can make and remove instances also answers the optional cloud.offers (what can be created now, and at what cost), cloud.create, cloud.deletion (what a delete would lose) and cloud.delete; a program without them answers unknown_method and the manager offers neither. An action is a request: what follows is read from the instance's state, there are no jobs. Every params object carries contribution (the cloud_hosts item's id) and locale (the caller's language: the words the program writes, message and state_detail, are in it). The provider's credentials are its own secrets: no call carries one, and no answer may. The apps read the manager's routes' answers (CloudProviders, CloudHosts, CloudMachine, CloudBindings, CloudActionOutcome, CloudSnapshots, CloudAudit, CloudError).",
   "x-methods": {
     "cloud.instances": {
       "from": "hub",
@@ -23,6 +23,26 @@
       "from": "hub",
       "params": "CloudSnapshotsParams",
       "result": "CloudSnapshotList"
+    },
+    "cloud.offers": {
+      "from": "hub",
+      "params": "CloudOffersParams",
+      "result": "CloudOfferList"
+    },
+    "cloud.create": {
+      "from": "hub",
+      "params": "CloudCreateParams",
+      "result": "CloudCreateResult"
+    },
+    "cloud.deletion": {
+      "from": "hub",
+      "params": "CloudDeletionParams",
+      "result": "CloudDeletion"
+    },
+    "cloud.delete": {
+      "from": "hub",
+      "params": "CloudDeleteParams",
+      "result": "CloudActionResult"
     }
   },
   "$defs": {
@@ -220,7 +240,7 @@
       }
     },
     "CloudInstance": {
-      "description": "One instance as its provider reads it. account and id name it (CloudInstanceRef); display_name is what people call it. public_ips and private_ips are plain IPv4 or IPv6 addresses, the one to reach it by first. console_url is an https address of its page at the vendor, without credentials. actions are what can be asked of this instance now (never custom; snapshot_list means cloud.snapshots answers), custom_actions the manifest's custom actions that apply to it. observed_at is when the provider read it from the vendor. state_detail says more about the state in the caller's language, one line.",
+      "description": "One instance as its provider reads it. account and id name it (CloudInstanceRef); display_name is what people call it. public_ips and private_ips are plain IPv4 or IPv6 addresses, the one to reach it by first. console_url is an https address of its page at the vendor, without credentials. actions are what can be asked of this instance now (never custom; snapshot_list means cloud.snapshots answers), custom_actions the manifest's custom actions that apply to it. observed_at is when the provider read it from the vendor. state_detail says more about the state in the caller's language, one line. billing says what running it costs the account, one line in the caller's language (free inside which allowance, charged to whom); left out when the provider cannot say, which is shown as an unknown cost. A hub without the cloud_lifecycle capability refuses an instance that carries it.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -238,6 +258,10 @@
           "$ref": "#/$defs/CloudInstanceState"
         },
         "state_detail": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "billing": {
           "type": "string",
           "maxLength": 300
         },
@@ -951,7 +975,7 @@
       ]
     },
     "CloudError": {
-      "description": "A cloud route's error: error in the reader's language and a code: bad_request, read_only, not_found (no such computer, provider or instance), not_bound, already_bound (machine_id: the computer that holds the instance), confirmation_required and acknowledgement_required (safety says which gate), unsupported, invalid_state, not_signed_in, rate_limited, capacity, refused, plugin_failed (detail: the provider's own words, one line), provider_off, deadline, no_database.",
+      "description": "A cloud route's error: error in the reader's language and a code: bad_request, read_only, not_found (no such computer, provider or instance), not_bound, already_bound (machine_id: the computer that holds the instance), confirmation_required and acknowledgement_required (safety says which gate), unsupported, invalid_state, not_signed_in, rate_limited, capacity, refused, plugin_failed (detail: the provider's own words, one line), provider_off, deadline, no_database, and from the create route cost_changed (the offer's cost is not the one the request named), cost_not_accepted (an offer that is not free needs accept_cost) and offer_blocked (detail: why it cannot be created from here), and from the delete route unsaved_not_accepted (the instance holds, or may hold, unsaved work and the request did not accept losing it) and changed (the instance is not what the person was shown any more).",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -975,6 +999,457 @@
       "required": [
         "error",
         "code"
+      ]
+    },
+    "CloudOfferID": {
+      "description": "What a provider can create, by the provider's own name for it: opaque to the hub.",
+      "type": "string",
+      "x-id": "CloudOfferID",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "CloudCost": {
+      "description": "What creating and keeping an instance of an offer costs the account: free (inside an allowance the vendor grants, nothing is charged), paid (it is charged, or would be once an allowance ends), unknown (the provider cannot read it: never shown as free).",
+      "type": "string",
+      "enum": [
+        "free",
+        "paid",
+        "unknown"
+      ],
+      "x-enum": "closed"
+    },
+    "CloudUnsaved": {
+      "description": "Whether an instance holds work that exists nowhere else, as far as the provider can read: yes, no, or unknown (it cannot tell: never shown as no).",
+      "type": "string",
+      "enum": [
+        "yes",
+        "no",
+        "unknown"
+      ],
+      "x-enum": "closed"
+    },
+    "CloudOffer": {
+      "description": "One thing a provider can create now. account is the account it would be created in, id the provider's name for it, title what people call it, spec its size. cost says whether it is charged (CloudCost) and cost_detail what it draws on, in the caller's language (the allowance and what is left of it; say so when it cannot be read). idle_stop_minutes: it stops by itself after that long without use. expires_after_minutes: the vendor deletes it that long after it stopped (left out when it is kept). notes are limits a person should know before agreeing, one line each. blocked says why it cannot be created from here (the vendor wants a payment card, creates only on its site, refuses this network): such an offer is shown and never created, and url is the vendor's https page where the person can do it themselves.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "account": {
+          "$ref": "#/$defs/CloudAccountID"
+        },
+        "id": {
+          "$ref": "#/$defs/CloudOfferID"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 80,
+          "minLength": 1
+        },
+        "spec": {
+          "$ref": "#/$defs/CloudSpec"
+        },
+        "cost": {
+          "$ref": "#/$defs/CloudCost"
+        },
+        "cost_detail": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "idle_stop_minutes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 525600
+        },
+        "expires_after_minutes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5256000
+        },
+        "notes": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "type": "string",
+            "maxLength": 200
+          }
+        },
+        "blocked": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "url": {
+          "type": "string",
+          "maxLength": 2048
+        }
+      },
+      "required": [
+        "account",
+        "id",
+        "title",
+        "cost"
+      ]
+    },
+    "CloudOffersParams": {
+      "description": "cloud.offers: what the provider can create now, for every account it is set up with. refresh asks the vendor rather than the provider's cache.",
+      "type": "object",
+      "properties": {
+        "contribution": {
+          "$ref": "manifest.schema.json#/$defs/ID"
+        },
+        "locale": {
+          "type": "string"
+        },
+        "refresh": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "contribution",
+        "locale"
+      ]
+    },
+    "CloudOfferList": {
+      "description": "The provider's offers, at most 50. detail says what could not be read, in the caller's language. offers may be left out when there are none.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "offers": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "$ref": "#/$defs/CloudOffer"
+          }
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 300
+        }
+      }
+    },
+    "CloudCreateParams": {
+      "description": "cloud.create: create one instance of an offer in an account. cost is the cost the person agreed to: a program whose own reading of the offer is another cost now creates nothing and answers refused. name is what to call it (the provider may add to it). The hub's gate has passed before the program hears of it. request_id is the same for a retry of the same request: a program that already created it answers that instance, and one whose first answer was lost finds the instance it made instead of making another. With find_only the program creates nothing: it answers the instance an earlier try of this request_id made, or refused when it finds none.",
+      "type": "object",
+      "properties": {
+        "contribution": {
+          "$ref": "manifest.schema.json#/$defs/ID"
+        },
+        "locale": {
+          "type": "string"
+        },
+        "account": {
+          "$ref": "#/$defs/CloudAccountID"
+        },
+        "offer": {
+          "$ref": "#/$defs/CloudOfferID"
+        },
+        "cost": {
+          "$ref": "#/$defs/CloudCost"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "request_id": {
+          "$ref": "#/$defs/CloudRequestID"
+        },
+        "find_only": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "contribution",
+        "locale",
+        "account",
+        "offer",
+        "cost",
+        "request_id"
+      ]
+    },
+    "CloudCreateResult": {
+      "description": "cloud.create's answer (CloudActionStatus): done (the instance exists and instance says how it is), accepted (the vendor took the request; instance names what is being made when the program knows it), refused (nothing was created; message says why). message is one line for people in the caller's language.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/CloudActionStatus"
+        },
+        "instance": {
+          "$ref": "#/$defs/CloudInstance"
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 300
+        }
+      },
+      "required": [
+        "status"
+      ]
+    },
+    "CloudDeletionParams": {
+      "description": "cloud.deletion: what deleting one instance would lose. It changes nothing.",
+      "type": "object",
+      "properties": {
+        "contribution": {
+          "$ref": "manifest.schema.json#/$defs/ID"
+        },
+        "locale": {
+          "type": "string"
+        },
+        "instance": {
+          "$ref": "#/$defs/CloudInstanceRef"
+        }
+      },
+      "required": [
+        "contribution",
+        "locale",
+        "instance"
+      ]
+    },
+    "CloudDeletion": {
+      "description": "What a delete of an instance would lose, read from the vendor now. unsaved says whether it holds work that exists nowhere else (CloudUnsaved); detail says what, in the caller's language (uncommitted or unpushed changes, a disk that is not kept); warnings are further lines a person should read before agreeing.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "unsaved": {
+          "$ref": "#/$defs/CloudUnsaved"
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "warnings": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "type": "string",
+            "maxLength": 200
+          }
+        }
+      },
+      "required": [
+        "unsaved"
+      ]
+    },
+    "CloudDeleteParams": {
+      "description": "cloud.delete: delete one instance and what is stored on it. The hub's destructive gate has passed before the program hears of it. request_id is the same for a retry of the same request. Answered with a CloudActionResult: done (it is gone), accepted (the vendor is deleting it) or refused.",
+      "type": "object",
+      "properties": {
+        "contribution": {
+          "$ref": "manifest.schema.json#/$defs/ID"
+        },
+        "locale": {
+          "type": "string"
+        },
+        "instance": {
+          "$ref": "#/$defs/CloudInstanceRef"
+        },
+        "request_id": {
+          "$ref": "#/$defs/CloudRequestID"
+        }
+      },
+      "required": [
+        "contribution",
+        "locale",
+        "instance",
+        "request_id"
+      ]
+    },
+    "CloudHostOffer": {
+      "description": "One offer as the manager gives it to the apps: its provider (extension, provider, provider_name, vendor) and the offer as the program answered it and the hub re-checked it.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "extension": {
+          "type": "string"
+        },
+        "provider": {
+          "$ref": "#/$defs/CloudProviderID"
+        },
+        "provider_name": {
+          "type": "string"
+        },
+        "vendor": {
+          "type": "string"
+        },
+        "offer": {
+          "$ref": "#/$defs/CloudOffer"
+        }
+      },
+      "required": [
+        "extension",
+        "provider",
+        "provider_name",
+        "vendor",
+        "offer"
+      ]
+    },
+    "CloudOffers": {
+      "description": "GET /api/v1/extensions/-/cloud/offers: what every enabled provider can create now. A provider without cloud.offers is left out; one that failed is in problems.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "offers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CloudHostOffer"
+          }
+        },
+        "problems": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CloudProviderProblem"
+          }
+        }
+      },
+      "required": [
+        "offers",
+        "problems"
+      ]
+    },
+    "CloudCreateRequest": {
+      "description": "POST /api/v1/extensions/-/cloud/hosts: create an instance of a provider's offer. cost is the cost the person was shown: when the offer's cost is another now, nothing is created (cost_changed). confirm: a person agreed to exactly this (else confirmation_required). accept_cost: the person agreed to an offer that is not free (else cost_not_accepted). request_id is the caller's own id for the request, the same for its retries; the manager makes one when it is left out.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "extension": {
+          "type": "string",
+          "minLength": 1
+        },
+        "provider": {
+          "$ref": "#/$defs/CloudProviderID"
+        },
+        "account": {
+          "$ref": "#/$defs/CloudAccountID"
+        },
+        "offer": {
+          "$ref": "#/$defs/CloudOfferID"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "cost": {
+          "$ref": "#/$defs/CloudCost"
+        },
+        "confirm": {
+          "type": "boolean"
+        },
+        "accept_cost": {
+          "type": "boolean"
+        },
+        "request_id": {
+          "$ref": "#/$defs/CloudRequestID"
+        }
+      },
+      "required": [
+        "extension",
+        "provider",
+        "account",
+        "offer",
+        "cost"
+      ]
+    },
+    "CloudCreateOutcome": {
+      "description": "The create route's answer: status done or accepted (a refusal is a CloudError), the host that was made when the program said, and the provider's one line (message).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/CloudActionStatus"
+        },
+        "host": {
+          "$ref": "#/$defs/CloudHost"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status"
+      ]
+    },
+    "CloudHostRef": {
+      "description": "POST /api/v1/extensions/-/cloud/hosts/deletion: one instance of a provider, bound to a computer or not.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "extension": {
+          "type": "string",
+          "minLength": 1
+        },
+        "provider": {
+          "$ref": "#/$defs/CloudProviderID"
+        },
+        "account": {
+          "$ref": "#/$defs/CloudAccountID"
+        },
+        "instance": {
+          "$ref": "#/$defs/CloudInstanceID"
+        }
+      },
+      "required": [
+        "extension",
+        "provider",
+        "account",
+        "instance"
+      ]
+    },
+    "CloudDeletionView": {
+      "description": "What a delete of a host would lose: the host now, the provider's reading (deletion) and machine_id when a computer is bound to it.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "$ref": "#/$defs/CloudHost"
+        },
+        "deletion": {
+          "$ref": "#/$defs/CloudDeletion"
+        },
+        "machine_id": {
+          "$ref": "#/$defs/CloudMachineID"
+        }
+      },
+      "required": [
+        "host",
+        "deletion"
+      ]
+    },
+    "CloudDeleteRequest": {
+      "description": "POST /api/v1/extensions/-/cloud/hosts/delete: delete an instance. It is destructive: confirm (a person agreed) and acknowledge equal to the instance's id are both needed, and accept_unsaved when the provider's reading of unsaved work is yes or unknown (else unsaved_not_accepted): a client leaves it off until the person chose to lose that work. Answered with a CloudActionOutcome.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "extension": {
+          "type": "string",
+          "minLength": 1
+        },
+        "provider": {
+          "$ref": "#/$defs/CloudProviderID"
+        },
+        "account": {
+          "$ref": "#/$defs/CloudAccountID"
+        },
+        "instance": {
+          "$ref": "#/$defs/CloudInstanceID"
+        },
+        "confirm": {
+          "type": "boolean"
+        },
+        "acknowledge": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "accept_unsaved": {
+          "type": "boolean"
+        },
+        "request_id": {
+          "$ref": "#/$defs/CloudRequestID"
+        }
+      },
+      "required": [
+        "extension",
+        "provider",
+        "account",
+        "instance"
       ]
     }
   }

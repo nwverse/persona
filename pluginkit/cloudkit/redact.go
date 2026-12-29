@@ -1,4 +1,4 @@
-package core
+package cloudkit
 
 import (
 	"encoding/json"
@@ -108,11 +108,15 @@ func (r *Redactor) carriesSecret(s string) bool {
 	return false
 }
 
-// OneLine is s on one line without control characters, clipped to max runes (an ellipsis marks the cut).
+// OneLine is s on one line without control characters and without format characters (zero-width ones, and those
+// that turn the direction of text around), clipped to max runes (an ellipsis marks the cut).
 func OneLine(s string, max int) string {
 	var b strings.Builder
 	space := false
 	for _, c := range strings.TrimSpace(s) {
+		if unicode.Is(unicode.Cf, c) { // unseen, and may turn the text around: a provider's words are shown as they read
+			continue
+		}
 		if unicode.IsSpace(c) || unicode.IsControl(c) {
 			space = true
 			continue

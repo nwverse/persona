@@ -66,6 +66,9 @@ func TestCloudTools(t *testing.T) {
 		return h.callCloudTool(ctx, "conv1", name, json.RawMessage(args))
 	}
 	text := func(r proto.ToolResult) string { return r.Content[0].Text }
+	if res := tool("cloud_hosts", `{"offers": true}`); res.IsError || !strings.Contains(text(res), `"offers":[]`) {
+		t.Fatalf("offers %+v", res)
+	}
 
 	// cloud_hosts: every host, the bound ones with their computer's name; one computer's by its name.
 	res := tool("cloud_hosts", `{}`)
@@ -152,7 +155,7 @@ func TestCloudTools(t *testing.T) {
 	l := h.userLang()
 	want := i18n.T(l, "hub-extension_cloud.card_confirm", i18n.Args{"instance": "i-run", "machine": "Server mac-run",
 		"action": i18n.T(l, "hub-extension_cloud.action_stop")})
-	if card.ToolName != "cloud_host_action" || card.Summary != want || !strings.Contains(string(card.ToolInput), `"safety":"confirm"`) {
+	if card.ToolName != "cloud_host_action" || card.Summary != want || !strings.Contains(string(card.ToolInput), `"safety":"confirm"`) || card.DecisionClass != proto.DecisionIrreversible {
 		t.Fatalf("card %q %s", card.Summary, card.ToolInput)
 	}
 	if res := <-done; res.IsError || !strings.Contains(text(res), `"status":"accepted"`) || cloudToolActions(t, out) != before+1 {
@@ -196,7 +199,7 @@ func TestCloudTools(t *testing.T) {
 	card = answerCard(t, h, true, false)
 	want = i18n.T(l, "hub-extension_cloud.card_destructive", i18n.Args{"instance": "i-run", "machine": "Server mac-run",
 		"action": i18n.T(l, "hub-extension_cloud.action_force_stop")})
-	if card.Summary != want || !strings.Contains(string(card.ToolInput), `"safety":"destructive"`) {
+	if card.Summary != want || !strings.Contains(string(card.ToolInput), `"safety":"destructive"`) || card.DecisionClass != proto.DecisionIrreversible {
 		t.Fatalf("destructive card %q", card.Summary)
 	}
 	if res := <-done; res.IsError || !strings.Contains(text(res), `"status":"done"`) {
@@ -209,11 +212,15 @@ func TestCloudTools(t *testing.T) {
 	}()
 	card = answerCard(t, h, true, false)
 	if !strings.Contains(card.Summary, "Renew") || !strings.HasSuffix(card.Summary, "\nRenew this server for another term?") ||
-		!strings.Contains(card.Summary, "Spot box (i-spot)") {
+		!strings.Contains(card.Summary, "Spot box (i-spot)") || card.DecisionClass != proto.DecisionIrreversible {
 		t.Fatalf("custom card %q", card.Summary)
 	}
 	if res := <-done; res.IsError {
 		t.Fatalf("renew %+v", res)
+	}
+	go func() { done <- tool("cloud_host_action", `{"machine": "mac-spot", "action": "custom", "id": "wipe"}`) }()
+	if card, res := answerCard(t, h, false, false), <-done; card.DecisionClass != proto.DecisionInPerson || !res.IsError {
+		t.Fatalf("a destructive custom action's card must be the owner's in person: %+v", card)
 	}
 
 	// Start and reconnect: the card says so, and the recovery runs to the end.
@@ -221,7 +228,7 @@ func TestCloudTools(t *testing.T) {
 		done <- tool("cloud_host_action", `{"machine": "mac-spot", "action": "start", "reconnect": true}`)
 	}()
 	card = answerCard(t, h, true, false)
-	if !strings.HasSuffix(card.Summary, "\n"+i18n.T(l, "hub-extension_cloud.card_reconnect", i18n.Args{"machine": "Server mac-spot"})) {
+	if !strings.HasSuffix(card.Summary, "\n"+i18n.T(l, "hub-extension_cloud.card_reconnect", i18n.Args{"machine": "Server mac-spot"})+"\n"+i18n.T(l, "hub-extension_cloud.card_cost_unknown")) {
 		t.Fatalf("reconnect card %q", card.Summary)
 	}
 	if res := <-done; res.IsError || !strings.Contains(text(res), `"recovery"`) {

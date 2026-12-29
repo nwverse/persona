@@ -2331,8 +2331,8 @@ export interface SettingsCheckResult {
 export type HubRole = "center" | "member" | (string & {});
 export const HUB_ROLES = ["center", "member"] as const;
 
-export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | "memory_applicability" | "memory_applicability_reincluded" | "assistant_session_places" | "style_cards" | "appointments" | "model_candidate_effort" | "appointment_calls" | "model_cache_system" | "extension_drain" | "quick_actions" | "storage_records" | (string & {});
-export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort", "appointment_calls", "model_cache_system", "extension_drain", "quick_actions", "storage_records"] as const;
+export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | "memory_applicability" | "memory_applicability_reincluded" | "assistant_session_places" | "style_cards" | "appointments" | "model_candidate_effort" | "appointment_calls" | "model_cache_system" | "extension_drain" | "quick_actions" | "storage_records" | "cloud_lifecycle" | (string & {});
+export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort", "appointment_calls", "model_cache_system", "extension_drain", "quick_actions", "storage_records", "cloud_lifecycle"] as const;
 
 /**
  * What the hub sends first. The extension is under extension; hubs before the rename (#1844) send it as plugin, newer
@@ -15365,7 +15365,9 @@ export interface CloudLifecycle {
  * https address of its page at the vendor, without credentials. actions are what can be asked of this instance now
  * (never custom; snapshot_list means cloud.snapshots answers), custom_actions the manifest's custom actions that
  * apply to it. observed_at is when the provider read it from the vendor. state_detail says more about the state in
- * the caller's language, one line.
+ * the caller's language, one line. billing says what running it costs the account, one line in the caller's language
+ * (free inside which allowance, charged to whom); left out when the provider cannot say, which is shown as an unknown
+ * cost. A hub without the cloud_lifecycle capability refuses an instance that carries it.
  */
 export interface CloudInstance {
   account: CloudAccountID;
@@ -15373,6 +15375,7 @@ export interface CloudInstance {
   display_name?: string;
   state: CloudInstanceState;
   state_detail?: string;
+  billing?: string;
   region?: string;
   zone?: string;
   public_ips?: string[];
@@ -15696,7 +15699,11 @@ export interface CloudAudit {
  * computer, provider or instance), not_bound, already_bound (machine_id: the computer that holds the instance),
  * confirmation_required and acknowledgement_required (safety says which gate), unsupported, invalid_state,
  * not_signed_in, rate_limited, capacity, refused, plugin_failed (detail: the provider's own words, one line),
- * provider_off, deadline, no_database.
+ * provider_off, deadline, no_database, and from the create route cost_changed (the offer's cost is not the one the
+ * request named), cost_not_accepted (an offer that is not free needs accept_cost) and offer_blocked (detail: why it
+ * cannot be created from here), and from the delete route unsaved_not_accepted (the instance holds, or may hold,
+ * unsaved work and the request did not accept losing it) and changed (the instance is not what the person was shown
+ * any more).
  */
 export interface CloudError {
   error: CloudMessage;
@@ -15704,6 +15711,252 @@ export interface CloudError {
   safety?: CloudSafety;
   detail?: string;
   machine_id?: CloudMachineID;
+}
+
+/**
+ * What a provider can create, by the provider's own name for it: opaque to the hub.
+ */
+export type CloudOfferID = string & { readonly __brand: "CloudOfferID" };
+/** A CloudOfferID from its raw string. */
+export function cloudOfferID(raw: string): CloudOfferID {
+  return raw as CloudOfferID;
+}
+
+/**
+ * What creating and keeping an instance of an offer costs the account: free (inside an allowance the vendor grants,
+ * nothing is charged), paid (it is charged, or would be once an allowance ends), unknown (the provider cannot read
+ * it: never shown as free).
+ */
+export type CloudCost = "free" | "paid" | "unknown";
+export const CLOUD_COSTS: readonly CloudCost[] = ["free", "paid", "unknown"];
+
+/** A CloudCost this app does not know, kept as it came. */
+export interface UnknownCloudCost {
+  unknown: string;
+}
+
+/** A raw CloudCost: one this app knows, or UnknownCloudCost with the raw value. */
+export function parseCloudCost(raw: string): CloudCost | UnknownCloudCost {
+  const known = CLOUD_COSTS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCloudCost = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Whether an instance holds work that exists nowhere else, as far as the provider can read: yes, no, or unknown (it
+ * cannot tell: never shown as no).
+ */
+export type CloudUnsaved = "yes" | "no" | "unknown";
+export const CLOUD_UNSAVEDS: readonly CloudUnsaved[] = ["yes", "no", "unknown"];
+
+/** A CloudUnsaved this app does not know, kept as it came. */
+export interface UnknownCloudUnsaved {
+  unknown: string;
+}
+
+/** A raw CloudUnsaved: one this app knows, or UnknownCloudUnsaved with the raw value. */
+export function parseCloudUnsaved(raw: string): CloudUnsaved | UnknownCloudUnsaved {
+  const known = CLOUD_UNSAVEDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCloudUnsaved = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * One thing a provider can create now. account is the account it would be created in, id the provider's name for it,
+ * title what people call it, spec its size. cost says whether it is charged (CloudCost) and cost_detail what it draws
+ * on, in the caller's language (the allowance and what is left of it; say so when it cannot be read).
+ * idle_stop_minutes: it stops by itself after that long without use. expires_after_minutes: the vendor deletes it
+ * that long after it stopped (left out when it is kept). notes are limits a person should know before agreeing, one
+ * line each. blocked says why it cannot be created from here (the vendor wants a payment card, creates only on its
+ * site, refuses this network): such an offer is shown and never created, and url is the vendor's https page where the
+ * person can do it themselves.
+ */
+export interface CloudOffer {
+  account: CloudAccountID;
+  id: CloudOfferID;
+  title: string;
+  spec?: CloudSpec;
+  cost: CloudCost;
+  cost_detail?: string;
+  idle_stop_minutes?: number;
+  expires_after_minutes?: number;
+  notes?: string[];
+  blocked?: string;
+  url?: string;
+}
+
+/**
+ * cloud.offers: what the provider can create now, for every account it is set up with. refresh asks the vendor rather
+ * than the provider's cache.
+ */
+export interface CloudOffersParams {
+  contribution: string;
+  locale: string;
+  refresh?: boolean;
+}
+
+/**
+ * The provider's offers, at most 50. detail says what could not be read, in the caller's language. offers may be left
+ * out when there are none.
+ */
+export interface CloudOfferList {
+  offers?: CloudOffer[];
+  detail?: string;
+}
+
+/**
+ * cloud.create: create one instance of an offer in an account. cost is the cost the person agreed to: a program whose
+ * own reading of the offer is another cost now creates nothing and answers refused. name is what to call it (the
+ * provider may add to it). The hub's gate has passed before the program hears of it. request_id is the same for a
+ * retry of the same request: a program that already created it answers that instance, and one whose first answer was
+ * lost finds the instance it made instead of making another. With find_only the program creates nothing: it answers
+ * the instance an earlier try of this request_id made, or refused when it finds none.
+ */
+export interface CloudCreateParams {
+  contribution: string;
+  locale: string;
+  account: CloudAccountID;
+  offer: CloudOfferID;
+  cost: CloudCost;
+  name?: string;
+  request_id: CloudRequestID;
+  find_only?: boolean;
+}
+
+/**
+ * cloud.create's answer (CloudActionStatus): done (the instance exists and instance says how it is), accepted (the
+ * vendor took the request; instance names what is being made when the program knows it), refused (nothing was
+ * created; message says why). message is one line for people in the caller's language.
+ */
+export interface CloudCreateResult {
+  status: CloudActionStatus;
+  instance?: CloudInstance;
+  message?: string;
+}
+
+/**
+ * cloud.deletion: what deleting one instance would lose. It changes nothing.
+ */
+export interface CloudDeletionParams {
+  contribution: string;
+  locale: string;
+  instance: CloudInstanceRef;
+}
+
+/**
+ * What a delete of an instance would lose, read from the vendor now. unsaved says whether it holds work that exists
+ * nowhere else (CloudUnsaved); detail says what, in the caller's language (uncommitted or unpushed changes, a disk
+ * that is not kept); warnings are further lines a person should read before agreeing.
+ */
+export interface CloudDeletion {
+  unsaved: CloudUnsaved;
+  detail?: string;
+  warnings?: string[];
+}
+
+/**
+ * cloud.delete: delete one instance and what is stored on it. The hub's destructive gate has passed before the
+ * program hears of it. request_id is the same for a retry of the same request. Answered with a CloudActionResult:
+ * done (it is gone), accepted (the vendor is deleting it) or refused.
+ */
+export interface CloudDeleteParams {
+  contribution: string;
+  locale: string;
+  instance: CloudInstanceRef;
+  request_id: CloudRequestID;
+}
+
+/**
+ * One offer as the manager gives it to the apps: its provider (extension, provider, provider_name, vendor) and the
+ * offer as the program answered it and the hub re-checked it.
+ */
+export interface CloudHostOffer {
+  extension: string;
+  provider: CloudProviderID;
+  provider_name: string;
+  vendor: string;
+  offer: CloudOffer;
+}
+
+/**
+ * GET /api/v1/extensions/-/cloud/offers: what every enabled provider can create now. A provider without cloud.offers
+ * is left out; one that failed is in problems.
+ */
+export interface CloudOffers {
+  offers: CloudHostOffer[];
+  problems: CloudProviderProblem[];
+}
+
+/**
+ * POST /api/v1/extensions/-/cloud/hosts: create an instance of a provider's offer. cost is the cost the person was
+ * shown: when the offer's cost is another now, nothing is created (cost_changed). confirm: a person agreed to exactly
+ * this (else confirmation_required). accept_cost: the person agreed to an offer that is not free (else
+ * cost_not_accepted). request_id is the caller's own id for the request, the same for its retries; the manager makes
+ * one when it is left out.
+ */
+export interface CloudCreateRequest {
+  extension: string;
+  provider: CloudProviderID;
+  account: CloudAccountID;
+  offer: CloudOfferID;
+  name?: string;
+  cost: CloudCost;
+  confirm?: boolean;
+  accept_cost?: boolean;
+  request_id?: CloudRequestID;
+}
+
+/**
+ * The create route's answer: status done or accepted (a refusal is a CloudError), the host that was made when the
+ * program said, and the provider's one line (message).
+ */
+export interface CloudCreateOutcome {
+  status: CloudActionStatus;
+  host?: CloudHost;
+  message?: string;
+}
+
+/**
+ * POST /api/v1/extensions/-/cloud/hosts/deletion: one instance of a provider, bound to a computer or not.
+ */
+export interface CloudHostRef {
+  extension: string;
+  provider: CloudProviderID;
+  account: CloudAccountID;
+  instance: CloudInstanceID;
+}
+
+/**
+ * What a delete of a host would lose: the host now, the provider's reading (deletion) and machine_id when a computer
+ * is bound to it.
+ */
+export interface CloudDeletionView {
+  host: CloudHost;
+  deletion: CloudDeletion;
+  machine_id?: CloudMachineID;
+}
+
+/**
+ * POST /api/v1/extensions/-/cloud/hosts/delete: delete an instance. It is destructive: confirm (a person agreed) and
+ * acknowledge equal to the instance's id are both needed, and accept_unsaved when the provider's reading of unsaved
+ * work is yes or unknown (else unsaved_not_accepted): a client leaves it off until the person chose to lose that
+ * work. Answered with a CloudActionOutcome.
+ */
+export interface CloudDeleteRequest {
+  extension: string;
+  provider: CloudProviderID;
+  account: CloudAccountID;
+  instance: CloudInstanceID;
+  confirm?: boolean;
+  acknowledge?: string;
+  accept_unsaved?: boolean;
+  request_id?: CloudRequestID;
 }
 
 /**
@@ -17311,6 +17564,10 @@ export const CALLS: Record<string, Call> = {
   "cloud.instance": { from: "hub", params: "CloudInstanceParams", result: "CloudInstance" },
   "cloud.action": { from: "hub", params: "CloudActionParams", result: "CloudActionResult" },
   "cloud.snapshots": { from: "hub", params: "CloudSnapshotsParams", result: "CloudSnapshotList" },
+  "cloud.offers": { from: "hub", params: "CloudOffersParams", result: "CloudOfferList" },
+  "cloud.create": { from: "hub", params: "CloudCreateParams", result: "CloudCreateResult" },
+  "cloud.deletion": { from: "hub", params: "CloudDeletionParams", result: "CloudDeletion" },
+  "cloud.delete": { from: "hub", params: "CloudDeleteParams", result: "CloudActionResult" },
   "code_intel.status": { from: "hub", params: "CodeIntelStatusParams", result: "CodeIntelStatusResult" },
   "code_intel.definition": { from: "hub", params: "CodeIntelPositionParams", result: "CodeIntelLocationsResult" },
   "code_intel.implementation": { from: "hub", params: "CodeIntelPositionParams", result: "CodeIntelLocationsResult" },

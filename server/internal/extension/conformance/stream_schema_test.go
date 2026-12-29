@@ -25,8 +25,10 @@ func TestStreamContractsDoNotActivateRuntime(t *testing.T) {
 	// extension_drain enables optional process lifecycle calls independently of UI streaming.
 	// appointment_calls enables ringing and status for approved bookings. quick_actions advertises the generic
 	// scoped shortcut/ticket/receipt contract. storage_records advertises the three exact-grant record RPCs.
+	// cloud_lifecycle advertises the optional create and delete calls of cloud_hosts providers and the billing line
+	// of an instance.
 	// Other capabilities remain contract-only.
-	if !reflect.DeepEqual(extension.HubCapabilities(), []string{extension.HubInboxGroup, extension.HubInboxGroupState, extension.HubToolImages, extension.HubToolViews, extension.HubReleaseEntities, extension.HubMemoryApplicability, extension.HubMemoryApplicabilityReincluded, extension.HubAssistantSessionPlaces, extension.HubStyleCards, extension.HubAppointments, extension.HubModelCandidateEffort, extension.HubAppointmentCalls, extension.HubModelCacheSystem, extension.HubExtensionDrain, extension.HubQuickActions, extension.HubStorageRecords}) {
+	if !reflect.DeepEqual(extension.HubCapabilities(), []string{extension.HubInboxGroup, extension.HubInboxGroupState, extension.HubToolImages, extension.HubToolViews, extension.HubReleaseEntities, extension.HubMemoryApplicability, extension.HubMemoryApplicabilityReincluded, extension.HubAssistantSessionPlaces, extension.HubStyleCards, extension.HubAppointments, extension.HubModelCandidateEffort, extension.HubAppointmentCalls, extension.HubModelCacheSystem, extension.HubExtensionDrain, extension.HubQuickActions, extension.HubStorageRecords, extension.HubCloudLifecycle}) {
 		t.Fatalf("hub capabilities changed without an intentional runtime rollout: %v", extension.HubCapabilities())
 	}
 	for _, dir := range []string{"", "invalid"} {

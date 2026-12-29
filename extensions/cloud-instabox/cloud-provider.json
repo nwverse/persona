@@ -1,0 +1,18 @@
+{
+  "contract": 1,
+  "tier": "free_allowance",
+  "free": {
+    "summary": "The free plan holds one sandbox (4 vCPU, 8 GiB memory, 20 GiB disk) that is never billed and pauses after 30 idle minutes. A new account must put a payment card on file before it creates one; InstaBox says the card is not charged. The free plan creates only from the templates InstaBox names (agent-browser, android, omarchy, t3os, hermes, ci).",
+    "card": "yes",
+    "verified_on": "2026-12-27",
+    "sources": [
+      "https://instabox.sh/pricing",
+      "https://instabox.sh/docs/api.md",
+      "https://instabox.sh/docs/reference/errors.md",
+      "https://api.instabox.sh/v1/openapi.json"
+    ]
+  },
+  "capabilities": ["list", "start", "stop", "console", "offers", "create", "delete"],
+  "limits": ["idle_stop"],
+  "hosts": ["api.instabox.sh"]
+}

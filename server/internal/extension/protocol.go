@@ -203,12 +203,15 @@ const (
 	// HubStorageRecords advertises the three structured record RPCs and exact
 	// per-collection grants. It never implies KV, blob or queue access.
 	HubStorageRecords = "storage_records"
+	// HubCloudLifecycle: the manager asks cloud_hosts providers the optional cloud.offers, cloud.create,
+	// cloud.deletion and cloud.delete, and takes CloudInstance.billing (docs/design/machine-cloud-ops.md).
+	HubCloudLifecycle = "cloud_lifecycle"
 )
 
 // HubCapabilities are this hub's.
 func HubCapabilities() []string {
 	return []string{HubInboxGroup, HubInboxGroupState, HubToolImages, HubToolViews, HubReleaseEntities,
-		HubMemoryApplicability, HubMemoryApplicabilityReincluded, HubAssistantSessionPlaces, HubStyleCards, HubAppointments, HubModelCandidateEffort, HubAppointmentCalls, HubModelCacheSystem, HubExtensionDrain, HubQuickActions, HubStorageRecords}
+		HubMemoryApplicability, HubMemoryApplicabilityReincluded, HubAssistantSessionPlaces, HubStyleCards, HubAppointments, HubModelCandidateEffort, HubAppointmentCalls, HubModelCacheSystem, HubExtensionDrain, HubQuickActions, HubStorageRecords, HubCloudLifecycle}
 }
 
 // Drain is optional in protocol v1. Keep the process contract identical to the SDK.

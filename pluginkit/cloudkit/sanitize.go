@@ -1,4 +1,4 @@
-package core
+package cloudkit
 
 import (
 	"math"
@@ -117,6 +117,10 @@ func (p *Provider) cleanInstance(in wire.CloudInstance) wire.CloudInstance {
 		out.State = wire.CloudInstanceStateUnknown
 	}
 	out.StateDetail = OneLine(p.redact.Redact(in.StateDetail), maxStateDetail)
+	out.Billing = ""
+	if p.billing { // a hub that does not know the field refuses the whole instance for it
+		out.Billing = OneLine(p.redact.Redact(in.Billing), maxStateDetail)
+	}
 	out.Region = OneLine(p.redact.Redact(in.Region), maxPlace)
 	out.Zone = OneLine(p.redact.Redact(in.Zone), maxPlace)
 	out.PublicIps = PlainIPs(in.PublicIps...)

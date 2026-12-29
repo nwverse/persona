@@ -1,0 +1,21 @@
+{
+  "contract": 1,
+  "tier": "free_allowance",
+  "free": {
+    "summary": "GitHub Free personal accounts include 120 core-hours of compute and 15 GB-month of storage every month (GitHub Pro: 180 and 20). A 2-core codespace uses 2 core-hours per hour, about 60 hours a month. Storage is counted for as long as a codespace exists, also while it is stopped. Without a payment method on file, use is blocked when the allowance is used up.",
+    "card": "no",
+    "verified_on": "2026-12-27",
+    "sources": [
+      "https://docs.github.com/en/billing/concepts/product-billing/github-codespaces",
+      "https://docs.github.com/en/rest/codespaces/codespaces",
+      "https://docs.github.com/en/rest/codespaces/machines",
+      "https://docs.github.com/en/codespaces/about-codespaces/understanding-the-codespace-lifecycle",
+      "https://docs.github.com/en/codespaces/setting-your-user-preferences/setting-your-timeout-period-for-github-codespaces",
+      "https://docs.github.com/en/codespaces/setting-your-user-preferences/configuring-automatic-deletion-of-your-codespaces",
+      "https://docs.github.com/en/codespaces/reference/security-in-github-codespaces"
+    ]
+  },
+  "capabilities": ["list", "start", "stop", "console", "offers", "create", "delete"],
+  "limits": ["max_runtime", "idle_stop", "auto_delete"],
+  "hosts": ["api.github.com"]
+}

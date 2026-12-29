@@ -1,0 +1,65 @@
+{
+  "manifest_version": 1,
+  "id": "cloud-instabox",
+  "name": "InstaBox",
+  "version": "0.1.0",
+  "icon": "assets/icon.png",
+  "description": "Puts your InstaBox sandboxes on the computers' page: lists them, shows whether each is running and whether it is billed, starts and stops them, and creates and deletes one of the size your workspace allows after you confirm.",
+  "publisher": "nwverse",
+  "homepage": "https://github.com/nwverse/persona/blob/main/docs/extensions/cloud-providers.md",
+  "tags": ["Cloud Hosts", "cloud", "sandbox", "InstaBox", "servers"],
+  "engines": {"persona": ">=202611270000", "extension_protocol": 1},
+  "activation_events": ["on_startup"],
+  "runtime": {
+    "command": {
+      "linux-amd64": "bin/cloud-instabox-linux-amd64",
+      "linux-arm64": "bin/cloud-instabox-linux-arm64",
+      "darwin-arm64": "bin/cloud-instabox-darwin-arm64",
+      "darwin-amd64": "bin/cloud-instabox-darwin-amd64"
+    }
+  },
+  "contributes": {
+    "cloud_hosts": [
+      {"id": "instabox", "name": "InstaBox", "vendor": "instabox"}
+    ]
+  },
+  "configuration": {
+    "type": "object",
+    "properties": {
+      "workspace": {
+        "type": "string",
+        "title": "Workspace",
+        "description": "The id of the workspace a new sandbox is created in (org_…). Leave empty for your personal workspace.",
+        "pattern": "^org_[A-Za-z0-9_-]+$",
+        "maxLength": 80
+      },
+      "template": {
+        "type": "string",
+        "title": "Template",
+        "description": "The template a new sandbox starts from. The free plan creates only from the templates InstaBox names for it.",
+        "pattern": "^[a-z0-9][a-z0-9@._-]*$",
+        "maxLength": 80,
+        "default": "agent-browser"
+      },
+      "allowed_domains": {
+        "type": "array",
+        "title": "Allowed domains",
+        "description": "When set, a new sandbox may connect only to these names (your Persona server, the model service it uses): github.com is that name only, *.github.com every name under it. Leave empty for no limit.",
+        "items": {"type": "string", "pattern": "^(\\*\\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", "maxLength": 253},
+        "maxItems": 32,
+        "uniqueItems": true
+      }
+    }
+  },
+  "secrets": [
+    {
+      "name": "instabox_api_key",
+      "title": "InstaBox API key",
+      "description": "An API key (ibk_…) from the InstaBox dashboard, restricted to the scopes machines:read, machines:write and machines:delete. For several accounts, one name=key per line.",
+      "hint": "last4"
+    }
+  ],
+  "permissions": {
+    "network": ["api.instabox.sh"]
+  }
+}
