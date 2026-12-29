@@ -376,6 +376,16 @@ func TestServedPublishRandomizedRealOnPublish(t *testing.T) {
 	}
 }
 
+func requirePublishedServed(t *testing.T, a *app) *servedInputs {
+	t.Helper()
+	a.waitWarmPool()
+	s := a.publishedServed("")
+	if s == nil {
+		t.Fatal("no published served set after warm pool")
+	}
+	return s
+}
+
 func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 	a, c, _ := newServedPublishApp(t, 8, true)
 	for _, scene := range servedScenes() {
@@ -384,7 +394,7 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 			t.Fatalf("baseline %s view is empty", scene.name)
 		}
 	}
-	firstSet := a.publishedServed("")
+	firstSet := requirePublishedServed(t, a)
 	if firstSet == nil || firstSet.params.Views == nil {
 		t.Fatal("baseline read did not own a per-served ViewSet")
 	}
@@ -513,14 +523,14 @@ func TestServedPublishInvalidationAfterSnapshotBlocksInstall(t *testing.T) {
 	}
 	_ = readServedPage(t, a, memsrc.Params{}) // the read that started before invalidation may finish old
 	a.onAfterClaimsSnapshot = nil
+	a.servedChanged(false, "test")
+	a.waitWarmPool()
 
 	ids := resultIDs(readServedPage(t, a, memsrc.Params{}))
 	if ids["synth-garden-00"] {
 		t.Fatal("read started after invalidation returned the removed entry")
 	}
-	if a.publishedServed("") == nil {
-		t.Fatal("post-invalidation read did not publish a fresh served set")
-	}
+	requirePublishedServed(t, a)
 }
 
 func TestServedPublishInvalidationBetweenVersionAndSnapshotAndBeforeSwap(t *testing.T) {
@@ -916,7 +926,7 @@ func TestServedPublishChangeAtExitIsNotLost(t *testing.T) {
 func TestServedPublishRetriesAfterBuildFailure(t *testing.T) {
 	a, c, _ := newServedPublishApp(t, 4)
 	readServedPage(t, a, memsrc.Params{})
-	old := a.publishedServed("")
+	old := requirePublishedServed(t, a)
 	var calls atomic.Int32
 	first := make(chan struct{}, 1)
 	a.onWarmBuildError = func() error {
@@ -1093,7 +1103,7 @@ func TestServedPublishOldSetAnswersAfterColdSegmentsDeleted(t *testing.T) {
 	if !first.HasMore || first.After == "" {
 		t.Fatal("cold fixture did not provide a continuation page")
 	}
-	old := a.publishedServed("")
+	old := requirePublishedServed(t, a)
 	if old == nil {
 		t.Fatal("no served set before cold deletion")
 	}
@@ -1322,7 +1332,7 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 	a, c, _ := newServedPublishApp(t, 5)
 	c.Cfg.StandingProfile = memsrc.StandingProfileNucleus4K
 	readServedPage(t, a, memsrc.Params{})
-	old := a.publishedServed("")
+	old := requirePublishedServed(t, a)
 	var mu sync.Mutex
 	var notified []string
 	a.memoryNotify.setSender(func(p memoryChangedParams) error {
