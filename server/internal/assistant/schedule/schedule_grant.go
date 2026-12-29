@@ -721,6 +721,10 @@ func (c *Component) TurnProvenance(ctx context.Context, machine, session string)
 	if !ok {
 		return TurnUnknown
 	}
+	return classifyTurnPage(res)
+}
+
+func classifyTurnPage(res proto.TurnOriginPage) TurnProvenance {
 	if len(res.Items) == 0 {
 		return TurnUnknown
 	}

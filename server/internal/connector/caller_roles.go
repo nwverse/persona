@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
 )
@@ -26,7 +28,9 @@ func ValidCallerRole(role string) bool {
 		return true
 	}
 	want, ok := strings.CutPrefix(role, "leader:")
-	return ok && want != "" && len(want) <= callerRoleIDMost && !strings.ContainsAny(want, " \t\n/")
+	return ok && want != "" && len(want) <= callerRoleIDMost && strings.IndexFunc(want, func(r rune) bool {
+		return r == '/' || unicode.IsSpace(r) || unicode.IsControl(r)
+	}) < 0
 }
 
 // matchCallerRoles returns the first configured role held by the caller. The grants are exact strings resolved by the
@@ -40,13 +44,9 @@ func matchCallerRoles(want, have []string) (string, bool) {
 	return "", false
 }
 
-// VerifiedCallerRoles carries role grants only when the assistant established a trusted main-track caller. Every
-// untrusted or incompletely identified caller gets no grants and therefore cannot match a caller_roles rule.
-func VerifiedCallerRoles(trusted bool, roles []string) []string {
-	if !trusted {
-		return nil
-	}
-	return slices.Clone(roles)
+// NeedsCallerRoles avoids a transcript read when no configured gate needs one.
+func (r *Registry) NeedsCallerRoles() bool {
+	return r != nil && slices.ContainsFunc(r.rules, func(rule Rule) bool { return len(rule.CallerRoles) > 0 })
 }
 
 // CallerRoleAudit is the safe attribution of one role-based let-through, defined with the connector wire contracts so
@@ -55,20 +55,25 @@ func VerifiedCallerRoles(trusted bool, roles []string) []string {
 type CallerRoleAudit = connectorwire.CallerRoleAudit
 
 // CallerRoleAuditSink persists a role-based let-through in the platform audit store. It must not retain raw arguments.
-type CallerRoleAuditSink func(context.Context, CallerRoleAudit)
+type CallerRoleAuditSink func(context.Context, CallerRoleAudit) bool
 
-// emitCallerRoleAudit always writes a structured log record and additionally hands the same safe event to the
-// manager's persistent audit sink when one is configured.
-func emitCallerRoleAudit(ctx context.Context, sink CallerRoleAuditSink, a CallerRoleAudit) {
-	attrs := make([]slog.Attr, 0, len(a.Detail())+1)
+// A missing or failed audit store leaves the write on the confirmation path.
+// Only a persisted grant is logged as allowed. Never log a store error containing data.
+func emitCallerRoleAudit(ctx context.Context, sink CallerRoleAuditSink, a CallerRoleAudit) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if sink == nil || !sink(ctx, a) {
+		slog.WarnContext(ctx, "connector role audit unavailable", "connector", a.Text("connector"), "action", a.Text("action"))
+		return false
+	}
+	detail := a.Detail()
+	attrs := make([]slog.Attr, 0, len(detail)+1)
 	attrs = append(attrs, slog.String("event", CallerRoleAuditAction))
-	for k, v := range a.Detail() {
+	for k, v := range detail {
 		attrs = append(attrs, slog.Any(k, v))
 	}
 	slog.Default().LogAttrs(ctx, slog.LevelInfo, "connector caller role let-through", attrs...)
-	if sink != nil {
-		sink(ctx, a)
-	}
+	return true
 }
 
 // newCallerRoleAudit redacts the write to its action, top-level argument count and canonical payload hash.

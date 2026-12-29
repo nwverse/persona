@@ -83,25 +83,14 @@ func originCases() []originCase {
 			return connector.WithOwnerCaller(ctx)
 		}
 	}
+	owner := func(name string, categories []string, want *[]string) originCase {
+		from := serve.CallFrom{Track: "main", TrackKind: "main", Categories: want, ConversationID: "conv1", OriginDeviceID: "dev_phone"}
+		return originCase{name: name, ctx: full(categories), wantFrom: from, wantOwner: true}
+	}
 	return []originCase{
-		{
-			name:      "categories known",
-			ctx:       full([]string{"work", "family"}),
-			wantFrom:  serve.CallFrom{Track: "main", TrackKind: "main", Categories: cats("work", "family"), ConversationID: "conv1", OriginDeviceID: "dev_phone"},
-			wantOwner: true,
-		},
-		{
-			name:      "categories empty is general",
-			ctx:       full([]string{}),
-			wantFrom:  serve.CallFrom{Track: "main", TrackKind: "main", Categories: cats(), ConversationID: "conv1", OriginDeviceID: "dev_phone"},
-			wantOwner: true,
-		},
-		{
-			name:      "categories nil is not known",
-			ctx:       full(nil),
-			wantFrom:  serve.CallFrom{Track: "main", TrackKind: "main", ConversationID: "conv1", OriginDeviceID: "dev_phone"},
-			wantOwner: true,
-		},
+		owner("categories known", []string{"work", "family"}, cats("work", "family")),
+		owner("categories empty is general", []string{}, cats()),
+		owner("categories nil is not known", nil, nil),
 		{
 			// A background (unattended) owner call: no origin device, and it must stay without one.
 			name: "background call without origin device",
@@ -289,6 +278,13 @@ func TestConnectorDurableWithoutCallContextFieldsStaysEmpty(t *testing.T) {
 
 // The snapshot is a copy: a caller changing its categories slice after the call cannot change what is sent.
 func TestConnectorCallOriginSnapshotIsACopy(t *testing.T) {
+	ctx := connector.WithCallContext(t.Context(), connector.CallContext{CallerRoles: []string{"main"}})
+	snapshot := snapshotConnectorCallOrigin(ctx)
+	cc, _ := connector.CallContextOf(ctx)
+	cc.CallerRoles[0] = "leader"
+	if snapshot.cc.Categories != nil || !slices.Equal(snapshot.cc.CallerRoles, []string{"main"}) || snapshot.meta().origin().cc.CallerRoles != nil {
+		t.Fatal("unknown categories must preserve an isolated, non-durable role snapshot")
+	}
 	cats := []string{"work"}
 	o := snapshotConnectorCallOrigin(connector.WithCallContext(context.Background(), connector.CallContext{Categories: cats}))
 	m := o.meta()

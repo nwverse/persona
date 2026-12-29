@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestConnectorCallContextOriginDeviceLifecycle(t *testing.T) {
@@ -16,90 +19,97 @@ func TestConnectorCallContextOriginDeviceLifecycle(t *testing.T) {
 	s, _, _ := infoUseService(t)
 
 	// Initially empty
-	if got := s.connectorCallContext(ctx, "qa-main"); got.OriginDeviceID != "" {
-		t.Fatalf("initial OriginDeviceID = %q, want empty", got.OriginDeviceID)
+	send := func(text, device string) {
+		t.Helper()
+		params := map[string]any{}
+		if text != "" {
+			params["text"] = text
+		}
+		_, err := s.SendParams(ctx, SendParams{MachineID: "m1", SessionID: "qa-main", Params: params, Human: device != "", OriginDeviceID: device})
+		mustDo(t, err)
 	}
+	check := func(want string) {
+		t.Helper()
+		if got := s.connectorCallContext(ctx, "qa-main"); got.OriginDeviceID != want || got.Track != "main" {
+			t.Fatalf("call context = %+v, want main with device %q", got, want)
+		}
+	}
+	check("")
 
 	// Turn 1 from Android phone A via SendParams
-	if _, err := s.SendParams(ctx, SendParams{
-		MachineID:      "m1",
-		SessionID:      "qa-main",
-		Params:         map[string]any{"text": "check battery"},
-		Human:          true,
-		OriginDeviceID: "dev_android_a",
-	}); err != nil {
-		t.Fatalf("turn 1 SendParams: %v", err)
-	}
-	if got := s.connectorCallContext(ctx, "qa-main"); got.OriginDeviceID != "dev_android_a" || got.Track != "main" {
-		t.Fatalf("after turn 1: %+v", got)
-	}
+	send("check battery", "dev_android_a")
+	check("dev_android_a")
 
 	// Node empty-params probe (!said) must NOT clobber the current turn's origin device
-	if _, err := s.SendParams(ctx, SendParams{
-		MachineID: "m1",
-		SessionID: "qa-main",
-		Params:    map[string]any{},
-	}); err != nil {
-		t.Fatalf("probe SendParams: %v", err)
-	}
-	if got := s.connectorCallContext(ctx, "qa-main"); got.OriginDeviceID != "dev_android_a" {
-		t.Fatalf("empty probe clobbered OriginDeviceID: got %q, want dev_android_a", got.OriginDeviceID)
-	}
+	send("", "")
+	check("dev_android_a")
 
 	// Turn 2 from Android phone B replaces phone A immediately
-	if _, err := s.SendParams(ctx, SendParams{
-		MachineID:      "m1",
-		SessionID:      "qa-main",
-		Params:         map[string]any{"text": "take screenshot"},
-		Human:          true,
-		OriginDeviceID: "dev_android_b",
-	}); err != nil {
-		t.Fatalf("turn 2 SendParams: %v", err)
-	}
-	if got := s.connectorCallContext(ctx, "qa-main"); got.OriginDeviceID != "dev_android_b" {
-		t.Fatalf("after turn 2: got %q, want dev_android_b", got.OriginDeviceID)
-	}
+	send("take screenshot", "dev_android_b")
+	check("dev_android_b")
 
 	// Turn 3 from Web (paired non-Android device) replaces phone B so Android-only connectors fall back to default_device
-	if _, err := s.SendParams(ctx, SendParams{
-		MachineID:      "m1",
-		SessionID:      "qa-main",
-		Params:         map[string]any{"text": "run task on default phone"},
-		Human:          true,
-		OriginDeviceID: "dev_web_browser1",
-	}); err != nil {
-		t.Fatalf("turn 3 SendParams: %v", err)
-	}
-	if got := s.connectorCallContext(ctx, "qa-main"); got.OriginDeviceID != "dev_web_browser1" {
-		t.Fatalf("after turn 3: got %q, want dev_web_browser1", got.OriginDeviceID)
-	}
+	send("run task on default phone", "dev_web_browser1")
+	check("dev_web_browser1")
 
 	// Turn 4 from channel / non-device trigger (OriginDeviceID == "") clears previous device (zero staleness)
-	if _, err := s.SendParams(ctx, SendParams{
-		MachineID: "m1",
-		SessionID: "qa-main",
-		Params:    map[string]any{"text": "message from channel"},
-	}); err != nil {
-		t.Fatalf("turn 4 SendParams: %v", err)
-	}
-	if got := s.connectorCallContext(ctx, "qa-main"); got.OriginDeviceID != "" {
-		t.Fatalf("after channel turn: got %q, want empty", got.OriginDeviceID)
-	}
+	send("message from channel", "")
+	check("")
 
 	// Re-set to phone A, then simulate background/scheduled/supervision relay clearing it
 	s.setConversationOriginDevice("qa-main", "dev_android_a")
-	if got := s.connectorCallContext(ctx, "qa-main"); got.OriginDeviceID != "dev_android_a" {
-		t.Fatalf("re-set: got %q", got.OriginDeviceID)
-	}
+	check("dev_android_a")
 	s.clearConversationOriginDevice("qa-main")
-	if got := s.connectorCallContext(ctx, "qa-main"); got.OriginDeviceID != "" {
-		t.Fatalf("after clearConversationOriginDevice: got %q, want empty", got.OriginDeviceID)
-	}
+	check("")
 
 	// Unknown conversation still returns empty CallContext even if an ID was set
 	s.setConversationOriginDevice("qa-nowhere", "dev_android_a")
 	if got := s.connectorCallContext(ctx, "qa-nowhere"); got.Track != "" || got.OriginDeviceID != "" {
 		t.Fatalf("unknown conversation: %+v", got)
+	}
+}
+
+func TestConnectorCallerRoles(t *testing.T) {
+	s, f := directionRouteEnv(t, "lead", "closed")
+	ctx, now := t.Context(), time.Now()
+	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead", "closed"} })
+	s.directions.mu.Lock()
+	s.directions.loaded, s.directions.m = true, map[string]*direction{"lead": {MachineID: "server", Project: "alpha"}, "closed": {MachineID: "server", Project: "beta", EndedAt: &now}}
+	s.directions.mu.Unlock()
+	check := func(machine, id, origin string, mainTrack bool, want ...string) {
+		t.Helper()
+		if got := s.connectorCallerRoles(ctx, machine, id, origin, mainTrack); !slices.Equal(got, want) {
+			t.Fatalf("roles for %q on %q from %q = %v, want %v", id, machine, origin, got, want)
+		}
+	}
+	attestScheduleOwnerTurn(t, s, f, "server", "conv1", "Update the list")
+	check("server", "conv1", OriginUser, true, "main")
+	check("server", "conv1", OriginTask, true)
+	check("server", "conv1", "", false)
+	check("other", "conv1", "", true)
+	s.schedule().NoteRound("server", "conv1", "follow-up", "", now)
+	check("server", "conv1", "", true)
+	s.schedule().EndRound("server", "conv1", "follow-up")
+	check("server", "conv1", "", true, "main")
+	for _, source := range []string{OriginChannel, OriginLarkAgent, OriginInbox, OriginTask, OriginExtension, OriginMeeting, OriginWeeklyReview, OriginSpawned, OriginAside, OriginSubagent, "unknown"} {
+		s.originSet(ctx, "server", "conv1", source, "", "")
+		check("server", "conv1", "", true)
+	}
+	for _, id := range []string{"lead", "closed", "server/lead", " lead", "ordinary"} {
+		s.originSet(ctx, "server", id, OriginUser, "", "")
+	}
+	check("server", "lead", "", true, "leader", "leader:lead", "leader:alpha")
+	check("other", "lead", "", true)
+	for _, id := range []string{"closed", "server/lead", " lead", "ordinary", "missing"} {
+		check("server", id, "", true)
+	}
+	f.setItems()
+	check("server", "lead", "", true)
+	for _, o := range []convOrigin{{Ext: "sample"}, {Visitor: true}, {DM: "visitor"}} {
+		s, f = directionRouteEnv(t)
+		f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Update the list"})
+		mustDo(t, s.noteOrigin(ctx, "conv1", o))
+		check("server", "conv1", "", true)
 	}
 }
 
@@ -131,13 +141,9 @@ func TestDeliverKeptOriginDeviceIDExcludesPairingCode(t *testing.T) {
 
 	// 1. Paired device kept message: redelivery sets OriginDeviceID.
 	if _, err := s.keptMessages().KeepUndelivered(ctx, assistantwire.KeepUndeliveredParams{
-		MachineID:      "server",
-		SessionID:      "conv1",
-		Params:         map[string]any{"client_msg_id": "kept-dev-1", "text": "from paired phone"},
-		Human:          true,
-		CredentialID:   "dev_android_kept",
-		OriginDeviceID: "dev_android_kept",
-		Code:           assistantwire.CodeConversationBusy,
+		MachineID: "server", SessionID: "conv1", Human: true, Code: assistantwire.CodeConversationBusy,
+		Params:       map[string]any{"client_msg_id": "kept-dev-1", "text": "from paired phone"},
+		CredentialID: "dev_android_kept", OriginDeviceID: "dev_android_kept",
 	}); err != nil {
 		t.Fatalf("KeepUndelivered paired device: %v", err)
 	}
@@ -152,13 +158,9 @@ func TestDeliverKeptOriginDeviceIDExcludesPairingCode(t *testing.T) {
 	// 2. Pairing-code kept message (CredentialID = pair_..., OriginDeviceID = ""):
 	//    redelivery preserves revocation checks on CredentialID and clears OriginDeviceID.
 	if _, err := s.keptMessages().KeepUndelivered(ctx, assistantwire.KeepUndeliveredParams{
-		MachineID:      "server",
-		SessionID:      "conv1",
-		Params:         map[string]any{"client_msg_id": "kept-pair-1", "text": "from pairing token"},
-		Human:          true,
-		CredentialID:   "pair_deadbeef",
-		OriginDeviceID: "",
-		Code:           assistantwire.CodeConversationBusy,
+		MachineID: "server", SessionID: "conv1", Human: true, Code: assistantwire.CodeConversationBusy,
+		Params:       map[string]any{"client_msg_id": "kept-pair-1", "text": "from pairing token"},
+		CredentialID: "pair_deadbeef", OriginDeviceID: "",
 	}); err != nil {
 		t.Fatalf("KeepUndelivered pairing code: %v", err)
 	}
@@ -190,10 +192,7 @@ func TestScheduledTurnClearsOriginDeviceOnReusedConversation(t *testing.T) {
 	if got := s.connectorCallContext(ctx, "conv1"); got.OriginDeviceID != "dev_phone_a" {
 		t.Fatalf("setup OriginDeviceID = %q, want dev_phone_a", got.OriginDeviceID)
 	}
-	if err := s.schedule().ResumeOwn(ctx, "server", "conv1", map[string]any{
-		"session_id": "conv1",
-		"text":       "scheduled follow-up",
-	}, false); err != nil {
+	if err := s.schedule().ResumeOwn(ctx, "server", "conv1", map[string]any{"session_id": "conv1", "text": "scheduled follow-up"}, false); err != nil {
 		t.Fatalf("resumeOwn: %v", err)
 	}
 	if got := s.connectorCallContext(ctx, "conv1"); got.OriginDeviceID != "" {

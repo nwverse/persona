@@ -93,8 +93,8 @@ func writtenText(args json.RawMessage) string { return proto.WrittenText(args, S
 
 // SetSent sets what is told about every write that went out through Call (nil: nothing). It is called once the write
 // is done, in the call's goroutine and with its ctx, so keep it quick: what it does cannot undo the write, and its
-// failure is its own to deal with. The optional audit sink receives every caller_roles let-through before the write
-// runs; existing callers that pass only the sent callback keep their behavior.
+// failure is its own to deal with.
+// The optional audit sink must persist each caller_roles grant before the write runs.
 func (r *Registry) SetSent(f func(ctx context.Context, s Sent), audits ...CallerRoleAuditSink) {
 	r.mu.Lock()
 	r.sent = f

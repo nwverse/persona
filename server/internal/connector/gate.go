@@ -74,6 +74,9 @@ func ValidateRules(rules []Rule) error {
 			}
 		}
 		if r.Connector == Lark {
+			if len(r.CallerRoles) != 0 {
+				return fmt.Errorf("connector_gate[%d]: the lark command gate does not support caller_roles", i)
+			}
 			if _, ok := larkRule(r); !ok {
 				return fmt.Errorf("connector_gate[%d]: a lark action is \"<METHOD> <path>\" or \"*\", not %q", i, r.Action)
 			}
@@ -86,22 +89,7 @@ func ValidateRules(rules []Rule) error {
 // connector "lark" first, then hub.json's older lark_gate ones, which keep working as they are; the node puts its
 // built-in rules after them.
 func LarkRules(rules []Rule, larkGate []proto.LarkRule) []proto.LarkRule {
-	var out []proto.LarkRule
-	now := userRuleNow()
-	for _, r := range rules {
-		if r.Connector != Lark || r.scope != "" || len(r.CallerRoles) > 0 {
-			// A caller_roles condition cannot be evaluated by the node/extension gate, which receives no internal caller
-			// role claim. Omitting the rule keeps the phone confirmation instead of projecting an unconditional allow.
-			continue
-		}
-		if r.Decision == Allow && !r.use.available(now) {
-			continue
-		}
-		if lr, ok := larkRule(r); ok {
-			out = append(out, lr)
-		}
-	}
-	return append(out, larkGate...)
+	return append(GateRules(rules, Lark), larkGate...)
 }
 
 // GateRules are connector_gate's rules of connector id written as HTTP calls ("<METHOD> <path>" or "*"), for a
@@ -110,11 +98,12 @@ func GateRules(rules []Rule, id string) []proto.LarkRule {
 	var out []proto.LarkRule
 	now := userRuleNow()
 	for _, r := range rules {
-		if r.Connector != id || r.scope != "" || len(r.CallerRoles) > 0 {
-			// Role conditions stay in the hub/manager gate; a command gate outside it cannot prove the caller's role.
+		if r.Connector != id || r.scope != "" {
 			continue
 		}
-		if r.Decision == Allow && !r.use.available(now) {
+		// A command gate has no role claims. Omit conditional allows but
+		// preserve deny and confirm in order without the role condition.
+		if r.Decision == Allow && (len(r.CallerRoles) > 0 || !r.use.available(now)) {
 			continue
 		}
 		if lr, ok := larkRule(r); ok {
@@ -499,8 +488,8 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 		res := proto.ErrorResult(proto.ToolErrorDeclined, text, 0)
 		return gatePlan{result: &res}
 	case Allow:
-		if rule != nil && rule.matchedRole != "" {
-			emitCallerRoleAudit(ctx, pol.callerRoleAudit, newCallerRoleAudit(c, rule, cc, name, args))
+		if rule != nil && rule.matchedRole != "" && !emitCallerRoleAudit(ctx, pol.callerRoleAudit, newCallerRoleAudit(c, rule, cc, name, args)) {
+			return prepareCardFor(ctx, rule, nil, c, a, name, args, privacy, "")
 		}
 		if rule != nil && rule.scope != "" && pol.autoAllowed != nil {
 			pol.autoAllowed(ctx, rule.ruleID, c.ID(), name)
@@ -577,7 +566,7 @@ type gatePolicy struct {
 	batches *batchGrants
 	// autoAllowed is told of a write an auto-allow rule let through (Registry.SetAutoAllowed); nil tells nobody.
 	autoAllowed func(ctx context.Context, ruleID, connector, action string)
-	// callerRoleAudit persists the safe attribution of a caller_roles allow; the structured log record is emitted either way.
+	// callerRoleAudit persists the safe attribution of a caller_roles allow; only a durable grant can bypass the card.
 	callerRoleAudit CallerRoleAuditSink
 }
 

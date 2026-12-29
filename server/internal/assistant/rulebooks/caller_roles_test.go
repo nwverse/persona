@@ -1,36 +1,32 @@
 package rulebooks
 
 import (
-	"reflect"
+	"context"
+	"slices"
 	"testing"
 )
 
-func TestCallerRoleGrants(t *testing.T) {
-	tests := []struct {
-		name    string
-		session string
-		main    string
-		leader  bool
-		project string
-		want    []string
-	}{
-		{name: "main", session: "main-1", main: "main-1", want: []string{"main"}},
-		{name: "machine qualified main", session: "machine-a/main-1", main: "main-1", want: []string{"main"}},
-		{name: "leader id and project", session: "lead-1", leader: true, project: "alpha",
-			want: []string{"leader", "leader:lead-1", "leader:alpha"}},
-		{name: "leader without project", session: "lead-1", leader: true,
-			want: []string{"leader", "leader:lead-1"}},
-		{name: "project equal to id is not duplicated", session: "alpha", leader: true, project: "alpha",
-			want: []string{"leader", "leader:alpha"}},
-		{name: "ordinary side conversation", session: "side-1", main: "main-1", project: "alpha", want: nil},
-		{name: "empty identity", session: " ", main: "main-1", leader: true, project: "alpha", want: nil},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := callerRoleGrants(tc.session, tc.main, tc.leader, tc.project)
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("grants = %#v, want %#v", got, tc.want)
-			}
-		})
+type callerHost struct{ leaderHost }
+
+func (callerHost) MainConversation(context.Context) string { return "main-1" }
+
+func TestCallerRoles(t *testing.T) {
+	h := callerHost{leaderHost{
+		kept:    &leaderKept{},
+		leaders: map[string]bool{"lead-1": true, "solo": true, "alpha": true, "ended": true, "missing": true},
+		directions: map[string]leaderDirection{
+			"lead-1": {"alpha", true}, "solo": {"", true}, "alpha": {"alpha", true}, "ended": {"beta", false},
+		},
+	}}
+	c := &Component{host: h}
+	for session, want := range map[string][]string{
+		"main-1": {"main"}, "lead-1": {"leader", "leader:lead-1", "leader:alpha"},
+		"solo": {"leader", "leader:solo"}, "alpha": {"leader", "leader:alpha"},
+		"ended": nil, "missing": nil, "side": nil, "": nil, " main-1": nil, "main-1 ": nil,
+		"machine/main-1": nil, "machine/lead-1": nil, "/lead-1": nil, "lead-1\t": nil, "Main-1": nil,
+	} {
+		if got := c.CallerRoles(t.Context(), session); !slices.Equal(got, want) {
+			t.Errorf("roles for %q = %v, want %v", session, got, want)
+		}
 	}
 }

@@ -15,8 +15,14 @@ func (a CallerRoleAudit) Text(key string) string {
 // adds the redaction marker; raw arguments are never part of this value.
 func (a CallerRoleAudit) Detail() map[string]any {
 	d := make(map[string]any, len(a)+1)
-	for k, v := range a {
-		d[k] = v
+	for _, key := range []string{
+		"conversation_id", "source", "matched_role", "rule_id", "rule_hash", "connector", "action",
+		"payload_hash", "argument_fields", "write_summary", "origin_device_id", "track",
+		"extension", "extension_version", "extension_source",
+	} {
+		if value, ok := a[key]; ok {
+			d[key] = value
+		}
 	}
 	d["redacted"] = true
 	return d

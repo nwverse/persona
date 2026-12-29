@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCallerRolesDecisionMatrix(t *testing.T) {
@@ -98,7 +99,7 @@ func TestCallerRoleValidation(t *testing.T) {
 			t.Errorf("valid role %q rejected: %v", role, err)
 		}
 	}
-	for _, role := range []string{"", "MAIN", "leader:", "leader:a/b", "leader:a b", "supervisor", "leader:" + strings.Repeat("a", 129)} {
+	for _, role := range []string{"", "MAIN", "leader:", "leader:a/b", "leader:a b", "leader:a\rb", "leader:a\x00", "leader:a\u00a0b", "leader:a\x7f", "supervisor", "leader:" + strings.Repeat("a", 129)} {
 		r := Rule{Connector: "*", Action: "*", Decision: Allow, CallerRoles: []string{role}}
 		if err := ValidateRules([]Rule{r}); err == nil {
 			t.Errorf("invalid role %q accepted", role)
@@ -109,6 +110,9 @@ func TestCallerRoleValidation(t *testing.T) {
 func TestCallerRolesAreNotProjectedToExternalGates(t *testing.T) {
 	roleRule := Rule{Connector: Lark, Action: "*", Decision: Allow, CallerRoles: []string{"main"}}
 	plainRule := Rule{Connector: Lark, Action: "*", Decision: Confirm}
+	if err := ValidateRules([]Rule{roleRule}); err == nil {
+		t.Fatal("lark allow cannot use caller_roles")
+	}
 	if got := LarkRules([]Rule{roleRule, plainRule}, nil); len(got) != 1 || got[0].Action != Confirm {
 		t.Fatalf("lark rules = %+v, want only the unconditional confirm", got)
 	}
@@ -116,6 +120,19 @@ func TestCallerRolesAreNotProjectedToExternalGates(t *testing.T) {
 	extensionPlainRule := Rule{Connector: "example", Action: "*", Decision: Deny}
 	if got := GateRules([]Rule{extensionRoleRule, extensionPlainRule}, "example"); len(got) != 1 || got[0].Action != Deny {
 		t.Fatalf("plugin gate rules = %+v, want only the unconditional deny", got)
+	}
+	for _, decision := range []string{Deny, Confirm} {
+		roleRule.Decision, plainRule.Decision = decision, Allow
+		if err := ValidateRules([]Rule{roleRule}); err == nil || !strings.Contains(err.Error(), "caller_roles") {
+			t.Fatalf("lark role rule accepted or unclear error: %v", err)
+		}
+		if got := LarkRules([]Rule{roleRule, plainRule}, nil); len(got) != 2 || got[0].Action != decision || got[1].Action != Allow {
+			t.Fatalf("lark lost %s before allow: %+v", decision, got)
+		}
+		extensionRoleRule.Decision, extensionPlainRule.Decision = decision, Allow
+		if got := GateRules([]Rule{extensionRoleRule, extensionPlainRule}, "example"); len(got) != 2 || got[0].Action != decision || got[1].Action != Allow {
+			t.Fatalf("command gate lost %s before allow: %+v", decision, got)
+		}
 	}
 }
 
@@ -126,7 +143,7 @@ func TestCallerRoleAllowEmitsRedactedAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	var audits []CallerRoleAudit
-	r.SetSent(func(context.Context, Sent) {}, func(_ context.Context, a CallerRoleAudit) { audits = append(audits, a) })
+	r.SetSent(func(context.Context, Sent) {}, func(_ context.Context, a CallerRoleAudit) bool { audits = append(audits, a); return true })
 	asks := 0
 	ask := func(context.Context, string, json.RawMessage) bool { asks++; return false }
 	args := json.RawMessage(`{"text":"safe note","token":"sentinel-token-value","password":"sentinel-password-value"}`)
@@ -171,5 +188,49 @@ func TestCallerRoleAllowEmitsRedactedAudit(t *testing.T) {
 	res = r.Call(mismatch, exNote, args, ask)
 	if !res.IsError || asks != 1 || c.runs() != 1 || len(audits) != 1 {
 		t.Fatalf("mismatched role: res=%+v asks=%d runs=%d audits=%d", res, asks, c.runs(), len(audits))
+	}
+}
+
+func TestCallerRolesRequireBoundedAuditBeforeBypass(t *testing.T) {
+	c := newPolicyFake()
+	r := NewRegistry([]Rule{{Connector: c.ID(), Action: exNote, Decision: Allow, CallerRoles: []string{"main"}}})
+	if err := r.Add(c); err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithCallContext(WithOwnerCaller(t.Context()), CallContext{ConversationID: "owner", CallerRoles: []string{"main"}})
+	for _, sink := range []CallerRoleAuditSink{nil, func(auditCtx context.Context, _ CallerRoleAudit) bool {
+		deadline, ok := auditCtx.Deadline()
+		if !ok || time.Until(deadline) > 5*time.Second || auditCtx.Err() != nil {
+			t.Fatal("audit needs a live, bounded context")
+		}
+		return false
+	}} {
+		r.SetSent(nil, sink)
+		asked := false
+		result := r.Call(ctx, exNote, json.RawMessage(`{}`), func(context.Context, string, json.RawMessage) bool {
+			asked = true
+			return false
+		})
+		if !asked || !result.IsError || c.runs() != 0 {
+			t.Fatal("an unavailable audit store must leave the write awaiting confirmation")
+		}
+	}
+}
+
+func TestCallerRolesKeepStricterChecks(t *testing.T) {
+	c := newPolicyFake()
+	r := NewRegistry([]Rule{{Connector: c.ID(), Action: exNote, Decision: Allow, CallerRoles: []string{"main"}}})
+	if err := r.Add(c); err != nil {
+		t.Fatal(err)
+	}
+	r.SetSent(nil, func(context.Context, CallerRoleAudit) bool {
+		t.Fatal("no role audit for a write requiring approval")
+		return false
+	})
+	ctx := WithCallContext(WithOwnerCaller(t.Context()), CallContext{ConversationID: "owner", CallerRoles: []string{"main"}})
+	for _, restricted := range []context.Context{ConfirmEach(ctx), WithOutboundPrivacy(ctx, func(context.Context) bool { return true })} {
+		if !r.Call(restricted, exNote, json.RawMessage(`{}`), nil).IsError || c.runs() != 0 {
+			t.Fatal("role bypassed a mandatory confirmation")
+		}
 	}
 }

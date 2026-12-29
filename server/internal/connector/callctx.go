@@ -68,7 +68,7 @@ type CallContext struct {
 	ConversationID string
 	// CallerRoles are the authoritative main/leader grants the assistant resolved for this call. They are used only
 	// inside the hub/manager write gate and are never written to the extension-facing CallFrom wire message.
-	CallerRoles []string
+	CallerRoles []string `json:"-"`
 	// OriginDeviceID is the hub-authenticated paired device ID (for example "dev_...") that originated the current
 	// user turn, or "" when the turn was not initiated by a paired user device (scheduled task, channel, extension,
 	// or legacy master token). Set exclusively by the hub/manager from verified credentials; never client-supplied.
