@@ -422,7 +422,7 @@ func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
 	if !verifiedPlace {
 		for _, p := range g.P {
 			ref := strings.ToLower(claimCoordRef(p))
-			if p.S == entry.SrcAgent || strings.HasPrefix(ref, "agents/") {
+			if strings.HasPrefix(ref, "agents/") {
 				agentGroup = true
 			}
 			ev := entry.Evidence{
@@ -452,6 +452,9 @@ func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
 		Reach:               g.K.R,
 		Corrections:         claimGroupCorrections(g, ctx.Corrections),
 		Evidence:            make([]entry.Evidence, 0, len(g.P)),
+	}
+	if !verifiedPlace {
+		in.Reach = ""
 	}
 	for i, s := range g.K.Sc {
 		if !verifiedPlace {

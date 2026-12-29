@@ -13,12 +13,14 @@ func TestClaimGroupInputUnverifiedCoordsDoNotBindPlace(t *testing.T) {
 	tests := []struct {
 		name        string
 		personFact  bool
+		reach       string
 		coord       entry.ClaimCoord
 		wantPlace   TriState
 		wantLimited int
 	}{
 		{name: "unverified without person fact", coord: coord, wantPlace: TriUnstated},
 		{name: "stale person fact cannot widen", personFact: true, coord: coord, wantPlace: TriUnstated},
+		{name: "one-off reach cannot narrow", reach: entry.ReachOneOff, coord: coord, wantPlace: TriUnstated},
 		{
 			name: "non-owner",
 			coord: func() entry.ClaimCoord {
@@ -48,7 +50,7 @@ func TestClaimGroupInputUnverifiedCoordsDoNotBindPlace(t *testing.T) {
 			g := entry.ClaimGroup{
 				ID: "g1-synthetic",
 				K: entry.ClaimKey{
-					Ss: entry.ClaimLegacy,
+					Ss: entry.ClaimLegacy, R: tc.reach,
 					Sc: []entry.ClaimScope{{K: entry.ScopeProject, N: "project-alpha"}},
 				},
 				P: []entry.ClaimCoord{tc.coord},
