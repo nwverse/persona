@@ -5,7 +5,7 @@ import Testing
 @testable import Persona
 
 /// Regression and contract tests for Track D UI primitive consolidation:
-/// - Unified `ChromeCircleLabel` / `chromeCircleControl` across the 5 circular button suites and inline copies.
+/// - Unified `ChromeCircleLabel` / `ChromeCircleButton` across the 5 circular button suites and inline copies.
 struct SharedChromeConsolidationTests {
     private static var appleRoot: URL {
         URL(fileURLWithPath: #filePath)
@@ -131,6 +131,64 @@ struct SharedChromeConsolidationTests {
                 #expect(source.contains(snippet), "\(path) should contain \(snippet)")
             }
         }
+    }
+
+    @Test func duoSplitChromeLogicManagesSearchToggleAndTopInset() {
+        var isOpen = false
+        var query = ""
+        #expect(!DuoSplitChromeLogic.showsSearchField(showsSearch: true, isOpen: isOpen, query: query))
+
+        DuoSplitChromeLogic.toggleSearch(isOpen: &isOpen, query: &query)
+        #expect(isOpen)
+        #expect(DuoSplitChromeLogic.showsSearchField(showsSearch: true, isOpen: isOpen, query: query))
+        #expect(!DuoSplitChromeLogic.showsSearchField(showsSearch: false, isOpen: isOpen, query: query))
+
+        query = "roadmap"
+        DuoSplitChromeLogic.toggleSearch(isOpen: &isOpen, query: &query)
+        #expect(!isOpen)
+        #expect(query.isEmpty, "closing split search clears query")
+        #expect(!DuoSplitChromeLogic.showsSearchField(showsSearch: true, isOpen: isOpen, query: query))
+
+        query = "persisted"
+        #expect(DuoSplitChromeLogic.showsSearchField(showsSearch: true, isOpen: false, query: query))
+
+        #expect(DuoSplitChromeLogic.detailActionsTopInset(active: false, reservesTopInset: true) == 0)
+        #expect(DuoSplitChromeLogic.detailActionsTopInset(active: true, reservesTopInset: false) == 0)
+        #expect(DuoSplitChromeLogic.detailActionsTopInset(active: true, reservesTopInset: true) == Theme.Size.tapTarget + Theme.Space.s)
+    }
+
+    @Test func duoMasterDetailPagesAndDirectionPageShareConsolidatedPrimitives() throws {
+        let masterFiles = [
+            "Persona/Features/TasksKernel/CoreTasksListView.swift",
+            "Persona/Features/TasksKernel/PersonalTodosView.swift",
+            "Persona/Views/Knowledge/KnowledgeView.swift",
+            "Persona/Views/Inbox/InboxView.swift",
+        ]
+        for path in masterFiles {
+            let source = try String(contentsOf: Self.appleRoot.appending(path: path), encoding: .utf8)
+            #expect(source.contains("DuoSearchableMasterColumn("), "\(path) should use DuoSearchableMasterColumn")
+            #expect(!source.contains("@State private var splitSearchOpen"), "\(path) should not duplicate splitSearchOpen state")
+        }
+
+        let detailFiles = [
+            "Persona/Features/TasksKernel/CoreTaskDetailView.swift",
+            "Persona/Features/TasksKernel/PersonalTodosView.swift",
+            "Persona/Views/Knowledge/KnowledgeView.swift",
+            "Persona/Views/Todos/TodoDetailView.swift",
+        ]
+        for path in detailFiles {
+            let source = try String(contentsOf: Self.appleRoot.appending(path: path), encoding: .utf8)
+            #expect(source.contains(".duoSplitDetailChrome("), "\(path) should use .duoSplitDetailChrome")
+        }
+
+        let inboxSource = try String(contentsOf: Self.appleRoot.appending(path: "Persona/Views/Inbox/InboxView.swift"), encoding: .utf8)
+        #expect(inboxSource.contains(".duoSplitDetailHeaderChrome("))
+
+        let directionSource = try String(contentsOf: Self.appleRoot.appending(path: "Persona/Views/Assistant/DirectionPage.swift"), encoding: .utf8)
+        #expect(directionSource.contains("private func directionList("))
+        #expect(!directionSource.contains("private func compactListContent("))
+        let listMatches = directionSource.components(separatedBy: "List {").count - 1
+        #expect(listMatches == 1, "DirectionPage should declare a single unified List, found \(listMatches)")
     }
 }
 #endif
