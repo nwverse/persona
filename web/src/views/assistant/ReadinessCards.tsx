@@ -50,7 +50,7 @@ export function ReadinessCard({ gate }: { gate: ReadinessGate }) {
   }, [machineId, step?.code]);
 
   if (!step) return null;
-  const act = (id: string) => runAction(id, { launcher: step.launcher, code: step.code, onHelp: gate.help, onConfirm: gate.confirm, onPickModel: gate.onPickModel });
+  const runStepAction = (id: string) => runAction(id, { launcher: step.launcher, code: step.code, onHelp: gate.help, onConfirm: gate.confirm, onPickModel: gate.onPickModel });
   const [main, alts] = stepActions(step, gate.picked);
   const problem = step.state === "problem";
   const probe = gate.readiness?.probe;
@@ -133,6 +133,26 @@ export function ReadinessCard({ gate }: { gate: ReadinessGate }) {
   };
 
   const showAutoPrimary = canAutoInstallClaude && main === "install_claude" && !autoUnsupported;
+  const MANUAL_HELP_ID = "install_claude_manual";
+  const act = (id: string) => {
+    if (id === MANUAL_HELP_ID) {
+      runStepAction("install_claude");
+      return;
+    }
+    if (showAutoPrimary && id === "install_claude") {
+      void runAutoInstallClaude();
+      return;
+    }
+    runStepAction(id);
+  };
+  const labelFor = (id: string) => {
+    if (id === MANUAL_HELP_ID) return actionLabel("install_claude");
+    if (!showAutoPrimary || id !== "install_claude") return actionLabel(id);
+    if (installing) return t("assistant-readiness.auto_installing_claude");
+    if (installState?.state === "failed") return t("assistant-readiness.auto_install_claude_retry");
+    return t("assistant-readiness.auto_install_claude");
+  };
+  const shownAlts = showAutoPrimary ? [MANUAL_HELP_ID, ...alts] : alts;
 
   return (
     <div
@@ -185,35 +205,20 @@ export function ReadinessCard({ gate }: { gate: ReadinessGate }) {
         )}
         {(main || alts.length > 0) && (
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            {showAutoPrimary ? (
-              <>
-                <Button
-                  testId="readiness-auto-install-claude"
-                  tone="primary"
-                  busy={installing}
-                  disabled={installed}
-                  onClick={() => void runAutoInstallClaude()}
-                >
-                  {installing
-                    ? t("assistant-readiness.auto_installing_claude")
-                    : installState?.state === "failed"
-                      ? t("assistant-readiness.auto_install_claude_retry")
-                      : t("assistant-readiness.auto_install_claude")}
-                </Button>
-                <Button tone="quiet" onClick={() => act("install_claude")}>
-                  {actionLabel("install_claude")}
-                </Button>
-              </>
-            ) : (
-              main && (
-                <Button tone="primary" busy={main === "test_assistant" && gate.probing} onClick={() => act(main)}>
-                  {actionLabel(main)}
-                </Button>
-              )
+            {main && (
+              <Button
+                testId={showAutoPrimary ? "readiness-auto-install-claude" : undefined}
+                tone="primary"
+                busy={(main === "test_assistant" && gate.probing) || (showAutoPrimary && installing)}
+                disabled={showAutoPrimary && installed}
+                onClick={() => act(main)}
+              >
+                {labelFor(main)}
+              </Button>
             )}
-            {alts.map((id) => (
+            {shownAlts.map((id) => (
               <Button key={id} tone="quiet" busy={id === "test_assistant" && gate.probing} onClick={() => act(id)}>
-                {actionLabel(id)}
+                {labelFor(id)}
               </Button>
             ))}
           </div>

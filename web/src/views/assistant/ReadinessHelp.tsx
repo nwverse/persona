@@ -21,7 +21,7 @@ const HELP_INSTALL_POLL_MS = 2_000;
 /** A command to copy in the help (what to type on that computer). */
 function Command({ text }: { text: string }) {
   return (
-    <div className="mt-2 flex items-center gap-2 rounded-control bg-inset px-2.5 py-1.5 shadow-hairline">
+    <div className="mt-2 flex items-center gap-2 rounded-[8px] bg-inset px-2.5 py-1.5 shadow-hairline">
       <code className="min-w-0 flex-1 font-mono text-label break-all text-ink">{text}</code>
       <IconButton icon="copy" label={t("assistant-readiness.copy")} onClick={() => void copyText(text)} size={24} iconSize={12} />
     </div>
@@ -32,7 +32,7 @@ function P({ children }: { children: React.ReactNode }) {
   return <p className="text-meta leading-relaxed text-ink-2">{children}</p>;
 }
 
-/** How to install Claude Code on that computer: one-click auto-install when machineId is known, with manual command fallback. */
+/** How to install Claude Code on that computer: one-click recovery install when machineId is known, with manual command fallback. */
 export function InstallClaudeHelp({ machine, machineId, onInstalled }: { machine: string; machineId?: string; onInstalled?: () => void }) {
   const where = machine || t("assistant-readiness.that_computer");
   const [state, setState] = useState<AgentCLIInstallState | null>(null);
@@ -99,38 +99,41 @@ export function InstallClaudeHelp({ machine, machineId, onInstalled }: { machine
     pollRef.current = setTimeout(() => void tick(), HELP_INSTALL_POLL_MS);
   };
 
-  const startInstall = async () => {
+  const onRecover = () => {
     if (!machineId || state?.state === "installing") return;
     stopPoll();
     setError("");
     setUnsupported(false);
     setState({ cli: "claude", state: "installing", step: "starting" });
-    try {
-      const st = await startAgentCLIInstall(machineId, "claude");
-      setState(st);
-      if (st.state === "installed") {
-        void refreshReadiness({ changed: true });
-        onInstalled?.();
-      } else if (st.state === "failed") {
-        setError(st.error || "");
+    void startAgentCLIInstall(machineId, "claude").then(
+      (st) => {
+        setState(st);
+        if (st.state === "installed") {
+          void refreshReadiness({ changed: true });
+          onInstalled?.();
+        } else if (st.state === "failed") {
+          setError(st.error || "");
+          setShowManual(true);
+        } else {
+          pollStatus(machineId);
+        }
+      },
+      (err) => {
+        const unavail = classifyAgentCLIUnavailable(err);
+        if (unavail === "old_node" || unavail === "old_hub") {
+          setUnsupported(true);
+          setState(null);
+          setShowManual(true);
+          return;
+        }
+        setState({ cli: "claude", state: "failed" });
+        setError(agentCLIErrorText(err));
         setShowManual(true);
-      } else {
-        pollStatus(machineId);
-      }
-    } catch (err) {
-      const unavail = classifyAgentCLIUnavailable(err);
-      if (unavail === "old_node" || unavail === "old_hub") {
-        setUnsupported(true);
-        setState(null);
-        setShowManual(true);
-        return;
-      }
-      setState({ cli: "claude", state: "failed" });
-      setError(agentCLIErrorText(err));
-      setShowManual(true);
-    }
+      },
+    );
   };
 
+  const toggleExpanded = () => setShowManual((v) => !v);
   const installing = state?.state === "installing";
   const installed = state?.state === "installed";
 
@@ -144,7 +147,7 @@ export function InstallClaudeHelp({ machine, machineId, onInstalled }: { machine
               tone="primary"
               busy={installing}
               disabled={installed}
-              onClick={() => void startInstall()}
+              onClick={onRecover}
             >
               {installing
                 ? t("assistant-readiness.auto_installing_claude")
@@ -154,7 +157,7 @@ export function InstallClaudeHelp({ machine, machineId, onInstalled }: { machine
             </Button>
             <button
               type="button"
-              onClick={() => setShowManual((v) => !v)}
+              onClick={toggleExpanded}
               className="inline-flex items-center gap-1 text-label text-ink-2 transition-colors hover:text-ink"
             >
               <Icon name={showManual ? "chevron" : "chevronRight"} size={12} />
