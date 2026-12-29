@@ -348,6 +348,9 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		return *res
 	}
 	prep.Discard()
+	if err != nil {
+		h.logf("connector %s did not run: %v", name, err)
+	}
 	if err == nil && strings.HasPrefix(outcome.Text, op.Denied) {
 		return proto.ErrorResult(proto.ToolErrorDeclined, outcome.Text, 0)
 	}
