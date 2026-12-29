@@ -480,7 +480,6 @@ func (a *app) undoDispositionLocked(h *ledger.Holder, id string) (string, error)
 		}
 		op, _ = h.Snapshot().DispositionOperation(id)
 	}
-	st := a.c.St.S
 	for _, cid := range op.Disposition.CorrectionIDs {
 		e := a.c.St.MutateEntry(cid)
 		if e == nil {
