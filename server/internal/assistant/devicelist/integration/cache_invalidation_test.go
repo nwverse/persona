@@ -41,10 +41,10 @@ func TestBusEventInvalidatedCachesAndSingleflight(t *testing.T) {
 	defer cancel()
 
 	var (
-		mu          sync.Mutex
-		phoneTool   = "phone_notify"
-		deviceName  = "workstation-a"
-		phoneOnline = true
+		mu            sync.Mutex
+		phoneTool     = "phone_notify"
+		deviceName    = "workstation-a"
+		phoneOnline   = true
 		phoneGate     chan struct{}
 		deviceGate    chan struct{}
 		phoneStarted  = make(chan struct{}, 1)

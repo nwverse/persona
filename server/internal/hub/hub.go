@@ -467,12 +467,12 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.userLoc = h.userLocation
 	h.defaultOwnerForBroadcast(ctx) // whose time zone that is: read once now, for two seconds at most, afterwards only in the background (lastDefaultOwner)
 	h.push.attention = h.attentionMode
-	h.push.privateOnly = cfg.Security.PrivateNetworkOnly          // own APNs key only, sealed (push.go relayed, push_send.go)
+	h.push.privateOnly = cfg.Security.PrivateNetworkOnly // own APNs key only, sealed (push.go relayed, push_send.go)
 	h.push.devicesChanged = func() {
 		go h.fleetClientsChanged()
 		h.phoneToolsChanged()
 	} // a phone that takes MCP forms by push (fleet_link.go)
-	h.push.onZeroAccepted = h.pushZeroAccepted                    // zero-acceptance alert push report to originating manager
+	h.push.onZeroAccepted = h.pushZeroAccepted // zero-acceptance alert push report to originating manager
 	h.push.drQuarantined = h.drQuarantined
 	go h.projectReviewOwnerLoop(ctx)
 	go h.push.maintenanceLoop(ctx)
