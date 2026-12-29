@@ -306,8 +306,8 @@ func TestRapidSeatbeltProfileSpellingsAndDeterminism(t *testing.T) {
 	}
 
 	checkOne := func(t *rapid.T, label, root string) []string {
-		profile := seatbeltProfile([]string{root})
-		if again := seatbeltProfile([]string{root}); profile != again {
+		profile := seatbeltProfile([]string{root}, nil)
+		if again := seatbeltProfile([]string{root}, nil); profile != again {
 			t.Fatalf("%s: profile not deterministic:\n%s\nvs\n%s", label, profile, again)
 		}
 		if bal := balancedParens(profile); bal != 0 {
@@ -396,8 +396,8 @@ func TestRapidSeatbeltProfileSpellingsAndDeterminism(t *testing.T) {
 				wantRules = append(wantRules, spelling)
 			}
 		}
-		profile := seatbeltProfile(roots)
-		if again := seatbeltProfile(roots); profile != again {
+		profile := seatbeltProfile(roots, nil)
+		if again := seatbeltProfile(roots, nil); profile != again {
 			t.Fatalf("combo profile not deterministic for roots %q", roots)
 		}
 		if bal := balancedParens(profile); bal != 0 {

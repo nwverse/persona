@@ -88,68 +88,79 @@ func rapidDecodeSeatbeltString(literal string) (string, bool) {
 	return b.String(), true
 }
 
-func rapidParseSeatbeltProfile(profile string) ([]string, bool) {
+func rapidParseSeatbeltProfile(profile string) ([]string, []string, bool) {
 	const header = "(version 1)\n(allow default)\n(deny file-write*)\n" +
 		"(allow file-write-data (literal \"/dev/null\" \"/dev/tty\" \"/dev/ptmx\"))\n" +
 		"(allow file-write-data (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))\n"
 	if !strings.HasPrefix(profile, header) {
-		return nil, false
+		return nil, nil, false
 	}
 	body := profile[len(header):]
 	if body == "" {
-		return []string{}, true
+		return []string{}, nil, true
 	}
 	if !strings.HasSuffix(body, "\n") {
-		return nil, false
+		return nil, nil, false
 	}
-	const rulePrefix = "(allow file-write* (subpath "
+	const rootRulePrefix = "(allow file-write* (subpath "
+	const fileRulePrefix = "(allow file-write-data (literal "
 	lines := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
 	rules := make([]string, 0, len(lines))
+	var writeDataFiles []string
 	for _, line := range lines {
-		if !strings.HasPrefix(line, rulePrefix) || !strings.HasSuffix(line, "))") {
-			return nil, false
+		switch {
+		case strings.HasPrefix(line, rootRulePrefix) && strings.HasSuffix(line, "))"):
+			decoded, ok := rapidDecodeSeatbeltString(line[len(rootRulePrefix) : len(line)-2])
+			if !ok {
+				return nil, nil, false
+			}
+			rules = append(rules, decoded)
+		case strings.HasPrefix(line, fileRulePrefix) && strings.HasSuffix(line, "))"):
+			decoded, ok := rapidDecodeSeatbeltString(line[len(fileRulePrefix) : len(line)-2])
+			if !ok {
+				return nil, nil, false
+			}
+			writeDataFiles = append(writeDataFiles, decoded)
+		default:
+			return nil, nil, false
 		}
-		decoded, ok := rapidDecodeSeatbeltString(line[len(rulePrefix) : len(line)-2])
-		if !ok {
-			return nil, false
-		}
-		rules = append(rules, decoded)
 	}
-	return rules, true
+	return rules, writeDataFiles, true
 }
 
 // rapidExtractSandboxPrefix parses the shared /usr/bin/env TMPDIR=... wrapper produced by
-// BuildSandboxPrefix and AgyReadonlySandboxPrefix and returns its writable roots and TMPDIR.
-func rapidExtractSandboxPrefix(prefix []string) (roots []string, tmpdir string, err error) {
+// BuildSandboxPrefix and AgyReadonlySandboxPrefix and returns its writable roots, literal
+// file-write-data files, and TMPDIR.
+func rapidExtractSandboxPrefix(prefix []string) (roots []string, writeDataFiles []string, tmpdir string, err error) {
 	if len(prefix) < 4 || prefix[0] != "/usr/bin/env" {
-		return nil, "", fmt.Errorf("unexpected sandbox wrapper prefix: %q", prefix)
+		return nil, nil, "", fmt.Errorf("unexpected sandbox wrapper prefix: %q", prefix)
 	}
 	tmpdir, ok := strings.CutPrefix(prefix[1], "TMPDIR=")
 	if !ok {
-		return nil, "", fmt.Errorf("sandbox wrapper missing TMPDIR argument: %q", prefix)
+		return nil, nil, "", fmt.Errorf("sandbox wrapper missing TMPDIR argument: %q", prefix)
 	}
 	rest := prefix[2:]
 	switch runtime.GOOS {
 	case "darwin":
 		if len(rest) != 3 || rest[0] != "/usr/bin/sandbox-exec" || rest[1] != "-p" {
-			return nil, "", fmt.Errorf("unexpected darwin sandbox prefix: %q", prefix)
+			return nil, nil, "", fmt.Errorf("unexpected darwin sandbox prefix: %q", prefix)
 		}
-		rules, ok := rapidParseSeatbeltProfile(rest[2])
+		rules, files, ok := rapidParseSeatbeltProfile(rest[2])
 		if !ok {
-			return nil, "", fmt.Errorf("malformed seatbelt profile: %q", rest[2])
+			return nil, nil, "", fmt.Errorf("malformed seatbelt profile: %q", rest[2])
 		}
-		return rules, tmpdir, nil
+		return rules, files, tmpdir, nil
 	case "linux":
 		if len(rest) != 4 || !filepath.IsAbs(rest[0]) || rest[1] != ossandbox.Command || rest[3] != "--" {
-			return nil, "", fmt.Errorf("unexpected linux sandbox prefix: %q", prefix)
+			return nil, nil, "", fmt.Errorf("unexpected linux sandbox prefix: %q", prefix)
 		}
 		var parsed []string
 		if err := json.Unmarshal([]byte(rest[2]), &parsed); err != nil {
-			return nil, "", fmt.Errorf("linux sandbox roots not JSON: %w", err)
+			return nil, nil, "", fmt.Errorf("linux sandbox roots not JSON: %w", err)
 		}
-		return parsed, tmpdir, nil
+		return parsed, nil, tmpdir, nil
 	default:
-		return nil, "", fmt.Errorf("unsupported platform %s", runtime.GOOS)
+		return nil, nil, "", fmt.Errorf("unsupported platform %s", runtime.GOOS)
 	}
 }
 
@@ -201,9 +212,12 @@ func TestRapidBuildSandboxPrefixRootAndQuotingFidelity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: BuildSandboxPrefix: %v", label, err)
 			}
-			roots, tmpOut, err := rapidExtractSandboxPrefix(prefix)
+			roots, writeDataFiles, tmpOut, err := rapidExtractSandboxPrefix(prefix)
 			if err != nil {
 				t.Fatalf("%s: %v", label, err)
+			}
+			if len(writeDataFiles) != 0 {
+				t.Fatalf("%s: generic BuildSandboxPrefix unexpectedly emitted write-data files: %v", label, writeDataFiles)
 			}
 			if tmpOut != tmpDir {
 				t.Fatalf("%s: TMPDIR = %q, want raw %q", label, tmpOut, tmpDir)
@@ -362,15 +376,22 @@ func TestRapidAgyReadonlySandboxPrefixFidelity(t *testing.T) {
 				{name: "home", dir: "", home: homeDir},
 				{name: "random", dir: "", home: ""},
 			}
+			var wantWriteDataFiles []string
+			if lockFile := darwinAgyMDSLockFile(); lockFile != "" {
+				wantWriteDataFiles = []string{lockFile}
+			}
 			for _, tk := range tmpKinds {
 				hits["tmp:"+tk.name]++
 				prefix, err := AgyReadonlySandboxPrefix(bin, tk.dir, tk.home, []string{agyDir1, agyDir2}, extras)
 				if err != nil {
 					t.Fatalf("%s: AgyReadonlySandboxPrefix: %v", tk.name, err)
 				}
-				roots, tmpOut, err := rapidExtractSandboxPrefix(prefix)
+				roots, writeDataFiles, tmpOut, err := rapidExtractSandboxPrefix(prefix)
 				if err != nil {
 					t.Fatalf("%s: %v", tk.name, err)
+				}
+				if !slices.Equal(writeDataFiles, wantWriteDataFiles) {
+					t.Fatalf("%s: writeDataFiles = %v, want %v", tk.name, writeDataFiles, wantWriteDataFiles)
 				}
 				rawTmp := tmpOut
 				switch {
@@ -426,7 +447,7 @@ func TestRapidAgyReadonlySandboxPrefixFidelity(t *testing.T) {
 				if err != nil {
 					t.Fatalf("random second call: %v", err)
 				}
-				_, tmpOut2, err := rapidExtractSandboxPrefix(prefix2)
+				_, _, tmpOut2, err := rapidExtractSandboxPrefix(prefix2)
 				if err != nil {
 					t.Fatalf("random second call prefix: %v", err)
 				}
@@ -441,9 +462,12 @@ func TestRapidAgyReadonlySandboxPrefixFidelity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("alias dedupe call: %v", err)
 			}
-			aliasRoots, _, err := rapidExtractSandboxPrefix(aliasPrefix)
+			aliasRoots, aliasWriteDataFiles, _, err := rapidExtractSandboxPrefix(aliasPrefix)
 			if err != nil {
 				t.Fatalf("alias dedupe prefix: %v", err)
+			}
+			if !slices.Equal(aliasWriteDataFiles, wantWriteDataFiles) {
+				t.Fatalf("alias writeDataFiles = %v, want %v", aliasWriteDataFiles, wantWriteDataFiles)
 			}
 			aliasWant := rapidOracleCanonicalRoots(homeDir, []string{agyDir1, aliasAgy, filepath.Join(nodeDir, "agy-readonly-tmp"), validExtra, validExtra})
 			if !slices.Equal(aliasRoots, aliasWant) {
