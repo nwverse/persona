@@ -486,6 +486,9 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                 .accessibilityHidden(page)
             HStack(spacing: Theme.Space.xs) {
                 if (expanded || !onPhone), !page, showsModel, let modesTitle {
+                    #if os(iOS)
+                    ComposerQuotaRing()
+                    #endif
                     ComposerModesSlot(title: modesTitle, disclosure: modesDisclosure, expanded: expanded, modes: modes)
                         .layoutPriority(0)
                 }
@@ -1914,6 +1917,9 @@ private struct DictationBarOrder: Hashable {
 #endif
 
 extension EnvironmentValues {
+    #if os(iOS)
+    @Entry var composerQuotaSelection: ComposerQuotaSelection? = nil
+    #endif
     @Entry var composerPlacement: UIPlacementProjection? = nil
     /// A list over the composer that takes a hardware keyboard's ↑ ↓ Return, Tab and Escape (the @ list's
     /// `MentionMenuKeys`), set only while it is up: the field hands it those keys first, and Return Key Sends waits.

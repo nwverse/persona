@@ -186,6 +186,98 @@ nonisolated struct UsageProtectZone: Shape {
     }
 }
 
+#if os(iOS)
+struct ComposerQuotaSelection: Equatable, Sendable {
+    let group: String
+    let multi: Bool
+    let target: ComposerQuotaTarget
+}
+
+struct ComposerQuotaRing: View {
+    @Environment(\.composerQuotaSelection) private var selection
+    @State private var showingDetails = false
+
+    private var live: [UsageAccount] {
+        guard let selection else { return [] }
+        return UsageWindows.live(UsageWindowsStore.shared.accounts(group: selection.group, multi: selection.multi))
+    }
+
+    private func expand() {
+        showingDetails = true
+    }
+
+    private func colors(_ tone: UsageWindows.Tone) -> (bar: Color, text: Color) {
+        switch tone {
+        case .calm: (Theme.positive, .secondary)
+        case .caution: (Theme.caution, Theme.cautionText)
+        case .danger: (Theme.danger, Theme.danger)
+        }
+    }
+
+    var body: some View {
+        let accounts = live
+        if let reading = selection?.target.reading(in: accounts) {
+            let value = reading.remaining
+            let palette = colors(reading.tone)
+            Button(action: expand) {
+                VStack(spacing: Theme.Space.flush) {
+                    ZStack {
+                        Circle().stroke(value == 0 ? palette.bar : Theme.Fill.chip, lineWidth: Theme.Size.rule)
+                        Circle().trim(from: 0, to: CGFloat(UsageWindows.fraction(value)))
+                            .stroke(palette.bar, style: StrokeStyle(lineWidth: Theme.Size.rule, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                    }
+                    .frame(width: Theme.Size.icon, height: Theme.Size.icon)
+                    Text(UsageWindows.percentText(value)).font(Theme.Font.label.monospacedDigit())
+                        .foregroundStyle(palette.text)
+                        .lineLimit(1).minimumScaleFactor(0.75)
+                }
+                .tapTargetFrame()
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Remaining quota")
+            .accessibilityValue(Text(verbatim: reading.account.name + " " + UsageWindows.percentText(value)))
+            .sheet(isPresented: $showingDetails) {
+                NavigationStack {
+                    List(accounts) { account in
+                        VStack(alignment: .leading, spacing: Theme.Space.s) {
+                            Text(account.name).font(Theme.Font.secondaryStrong)
+                            ForEach(account.windows, id: \.key) { window in
+                                windowRow(window)
+                            }
+                        }
+                        .opacity(account.stale ? 0.6 : 1)
+                        .listRowBackground(account.id == reading.account.id ? Theme.positive.opacity(0.12) : Color.clear)
+                    }
+                    .navigationTitle("Remaining quota")
+                    .navigationBarTitleDisplayMode(.inline)
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            }
+        }
+    }
+
+    private func windowRow(_ window: UsageWindow) -> some View {
+        let remaining = UsageWindows.remainingPercent(window.usedPercent)
+        let palette = colors(UsageWindows.windowTone(window))
+        let reset = UsageWindows.resetLabel(window.resetsAt)
+        return VStack(spacing: Theme.Space.xs) {
+            HStack {
+                Text([window.model, window.label].compactMap { $0 }.joined(separator: " "))
+                Spacer(minLength: Theme.Space.xs)
+                Text(UsageWindows.percentText(remaining)).foregroundStyle(palette.text)
+                Text(reset).foregroundStyle(.secondary)
+            }
+            .font(Theme.Font.label.monospacedDigit())
+            ProgressView(value: UsageWindows.fraction(remaining)).tint(palette.bar)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+#endif
+
 /// One account, window by window: its name and the sample's age, plan and sources, how it is used now (#34632), what the
 /// gateway could not read, then a row per window (length, used, pace, reset, bar).
 struct UsageAccountBlock: View {
