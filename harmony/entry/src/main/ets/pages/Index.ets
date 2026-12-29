@@ -2375,7 +2375,7 @@ struct Index {
       'core/conversation.screen') !== 'hidden';
   }
   @Builder chatActionsMenu() {
-    TitleSessionActionsMenu({ model: this.detailModel, reviewMenu: this.sessionReviewMenu, actions: this.placedChatMenuActions, revision: this.chatMenuRevision })
+    TitleSessionActionsMenu({ model: this.detailModel, placementFormFactor: this.placementFormFactor(), reviewMenu: this.sessionReviewMenu, actions: this.placedChatMenuActions, revision: this.chatMenuRevision })
   }
   private closeChatActions(revision: number): void {
     if (revision !== this.chatMenuRevision) return;
@@ -2678,7 +2678,7 @@ struct Index {
   }
   @Builder phoneMachineDirectory(selected:ResourceRow | undefined) {
     IndexPhoneMachineDirectoryHost({
-      model: this.model,
+      model: this.model, placementFormFactor: this.placementFormFactor(),
       selected: selected,
       active: this.phoneSettingsShown && this.phoneSettingsMachine === selected,
       onMachine: (row: ResourceRow) => this.routes.enterPhoneSettingsMachine(row),
@@ -2794,7 +2794,7 @@ struct Index {
     }.width('100%').height('100%').backgroundColor(Colors.sheetBackground).id('settings.sheet')
   } }
   @Builder private settingsRoot(elevated: boolean) {
-    SettingsV2Home({ elevated, model: this.model, initialQuery: elevated ? this.phoneSettingsQuery : '', showDismissSearch: elevated, onQueryChange: (v: string) => { if (elevated) this.phoneSettingsQuery = v; }, onDismissSearch: () => { if (elevated) { this.phoneSettingsQuery = ''; this.phoneSettingsShown = false; } }, onStartFirstChat: () => { this.phoneSettingsShown = false; this.openSpace('persona'); }, onPair: () => this.pairFromSettings(), onDemo: () => { this.phoneSettingsQuery = ''; this.phoneSettingsShown = false; this.model.useDemo(); }, onExitDemo: () => { this.phoneSettingsQuery = ''; this.phoneSettingsShown = false; void this.exitDemoMode(); }, label: (k: string): string => this.routes.settingsLabel(k), onOpen: (k: string) => { if (elevated) this.openFromPhoneSettings(k); else this.openSettings(k); } })
+    SettingsV2Home({ elevated, active: elevated ? this.phoneSettingsShown && !this.phoneSettingsPage : this.activeChild === this.childKey('settings_root', ''), model: this.model, initialQuery: elevated ? this.phoneSettingsQuery : '', showDismissSearch: elevated, onQueryChange: (v: string) => { if (elevated) this.phoneSettingsQuery = v; }, onDismissSearch: () => { if (elevated) { this.phoneSettingsQuery = ''; this.phoneSettingsShown = false; } }, onStartFirstChat: () => { this.phoneSettingsShown = false; this.openSpace('persona'); }, onPair: () => this.pairFromSettings(), onDemo: () => { this.phoneSettingsQuery = ''; this.phoneSettingsShown = false; this.model.useDemo(); }, onExitDemo: () => { this.phoneSettingsQuery = ''; this.phoneSettingsShown = false; void this.exitDemoMode(); }, label: (k: string): string => this.routes.settingsLabel(k), onOpen: (k: string) => { if (elevated) this.openFromPhoneSettings(k); else this.openSettings(k); } })
   }
   @Builder settingsList() { this.settingsRoot(false) }
   // Selection marks the detail open beside the repository column. A stack navigation has no adjacent detail.
@@ -3551,10 +3551,10 @@ struct Index {
         OverviewPage({ model: this.model, overviewModel: this.hoistedOverview, active: this.activeChild === this.childKey(name, param),
           onNavigate: (k: string, a: string, b: string) => { if (this.activeChild === this.childKey(name, param)) this.routes.routeOverview(k, a, b); } })
       } else if (name === 'resources_hub') {
-        ResourcesPage({ model: this.model, resourcesModel: this.hoistedResources, initialSection: typeof param === 'string' ? param : 'usage', active: this.activeChild === this.childKey(name, param),
+        ResourcesPage({ model: this.model, placementFormFactor: this.placementFormFactor(), resourcesModel: this.hoistedResources, initialSection: typeof param === 'string' ? param : 'usage', active: this.activeChild === this.childKey(name, param),
           onMachineAction: (k: string, row?: ResourceRow) => this.routes.routeResourcesMachine(name, param, k, row) })
       } else if (name === 'machine_agents' || name === 'settings' && this.settingsKind(param) === 'machines') {
-        MachineDirectory({model:this.model,settingsScope:this.model.section === 3 || this.routes.phoneSettingsDepth >= 0, selected:name === 'machine_agents' ? this.routeRow(param) : undefined, active:this.activeChild === this.childKey(name,param),
+        MachineDirectory({model:this.model,placementFormFactor:this.placementFormFactor(),settingsScope:this.model.section === 3 || this.routes.phoneSettingsDepth >= 0, selected:name === 'machine_agents' ? this.routeRow(param) : undefined, active:this.activeChild === this.childKey(name,param),
           onMachine:(row:ResourceRow) => this.routes.routeResourcesMachine(name,param,'machine',row), onDetails:(row:ResourceRow) => this.routes.routeResourcesMachine(name,param,'details',row),
           onComputer:(row:ResourceRow) => this.routes.routeResourcesMachine(name,param,'computer',row), onComputerUnlock:(row:ResourceRow) => this.routes.routeResourcesMachine(name,param,'computer_unlock',row),
           onManage:() => this.routes.routeResourcesMachine(name,param,'manage'), onSession:(row:ResourceRow) => this.routes.routeResourcesMachine(name,param,'session',row),

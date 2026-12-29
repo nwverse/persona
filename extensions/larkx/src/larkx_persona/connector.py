@@ -24,8 +24,8 @@ from .guest_rules import GuestRules
 from .hooks import delivery_id
 from .perspective import PerspectiveConfig, append_perspective_to_prompt, build_perspective_section
 from .real import (
-    TYPING_REACTION, HistoryUnreadableError, RateLimitedError, SendPreparationError, SendRejectedError,
-    UploadError, _post_blocks, owner_reaction_keys, parse_markdown_rich_text,
+    PinPreparationError, TYPING_REACTION, HistoryUnreadableError, RateLimitedError, SendPreparationError,
+    SendRejectedError, UploadError, _post_blocks, owner_reaction_keys, parse_markdown_rich_text,
 )
 from .render import HookConfigChanged
 from .routes import DIRECT_KINDS, Route, load_route_config, route_file_signature, routes_path
@@ -145,6 +145,7 @@ SIGNED_OUT_ERROR = "还没登录飞书"
 # A reply on a route whose outbound hook came from a routes.json that has since changed and could not be reloaded.
 ROUTES_CHANGED_ERROR = "routes.json 已修改但没能重新加载，这条回复没有发出；改好 routes.json 后重试。"
 SIGN_IN_GUIDE = ["在连接器设置里打开「飞书（LarkAgentX）」，用飞书 App 扫码登录。"]
+FORWARD_TARGETS_MOST = 5
 SEND_SCHEMA = {
     "type": "object",
     "properties": {
@@ -159,6 +160,17 @@ SEND_SCHEMA = {
         "file": {"type": "string", "description": "Absolute path of a local file on the hub's machine (at most 30 MB), sent as its own Feishu file message after the text and the picture."},
     },
     "required": ["chat"],
+}
+FORWARD_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "chat": {"type": "string", "description": "The source chat's id, from larkx_chats or an inbox item."},
+        "message_id": {"type": "string", "description": "The id of the known message to forward, from larkx_messages."},
+        "to": {"type": "array", "minItems": 1, "maxItems": FORWARD_TARGETS_MOST,
+               "items": {"type": "string", "description": "A target chat's id, from larkx_chats."},
+               "description": "The target chat ids from larkx_chats: 1 to 5 distinct chats."},
+    },
+    "required": ["chat", "message_id", "to"],
 }
 SEND_DM_SCHEMA = {
     "type": "object",
@@ -190,6 +202,18 @@ ACTIONS = [
          "text": {"type": "string", "description": "The updated message text (plain text or Markdown)."},
          "mentions": SEND_SCHEMA["properties"]["mentions"]},
          "required": ["chat", "message_id", "text"]}},
+    {"name": "larkx_pin", "description": "Pin a known message in a Feishu chat after phone confirmation. System, recalled and deleted messages cannot be pinned.",
+     "input_schema": {"type": "object", "properties": {
+         "chat": {"type": "string", "description": "The chat id."},
+         "message_id": {"type": "string", "description": "The id of the known message to pin."}},
+         "required": ["chat", "message_id"]}},
+    {"name": "larkx_unpin", "description": "Unpin a pinned message in a Feishu chat after phone confirmation.",
+     "input_schema": {"type": "object", "properties": {
+         "chat": {"type": "string", "description": "The chat id."},
+         "message_id": {"type": "string", "description": "The id of the known message to unpin."}},
+         "required": ["chat", "message_id"]}},
+    {"name": "larkx_forward", "input_schema": FORWARD_SCHEMA,
+     "description": "Forward a known Feishu message into 1 to 5 other known chats as the user themself, not a bot. The user confirms the source sender and excerpt and every target chat title on the phone first; nothing is forwarded before that."},
 ]
 TOOLS = [
     {"name": "larkx_status", "description": "Say whether the user's Feishu account is signed in and its messages are being received.",
@@ -203,6 +227,11 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {
          "chat": {"type": "string"},
          "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, "required": ["chat"]}},
+    {"name": "larkx_pinned", "description": "List a Feishu chat's pinned messages, newest first, with each message's id, sender, time and text.",
+     "input_schema": {"type": "object", "properties": {
+         "chat": {"type": "string", "description": "The chat id."},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum number of pins to return (default 20)."}},
+         "required": ["chat"]}},
     {"name": "larkx_history", "description": "Read up to 50 older timeline positions in a known chat, oldest first. Pass the returned before cursor to continue.",
      "input_schema": {"type": "object", "properties": {
          "chat": {"type": "string"}, "before": {"type": "integer", "minimum": 1},
@@ -863,10 +892,11 @@ class Connector:
         self.store.index_sent_messages()
 
     def _tracks_sends(self):
-        """Whether posts without the AI-answer mark come back as the user's own messages: local routes' answers and
-        command hook answers. Their copies are then recognized by id (or, while sending, by chat and text)."""
+        """Whether posts without the AI-answer mark need the local route and command hook reply heuristics (ack
+        texts, suffixes and in-flight sends by chat and text). Durable sent ids and awaited forwarded echoes are
+        recognized regardless."""
         hooks = self.hooks
-        return bool(self.routes) or (hooks is not None and hooks.replies)
+        return bool(self.routes) or (hooks is not None and hooks.replies) or bool(self._pending_forward_echoes)
 
     def _has_reply_suffix(self, text):
         # Both kinds of answer come back under the signed-in account.
@@ -876,21 +906,36 @@ class Connector:
         text = (message.get("text") or "").rstrip()
         if self._has_reply_suffix(text):
             return True
+        if self._consume_forward_echo(message):
+            return True
+        # A consumed or reported send id stays outgoing across repeated checks of the same message, even when no
+        # local route or hook reply currently tracks sends (an echo consumed by one check must hold for the next).
+        sender, ident = message.get("sender"), message.get("id")
+        if sender and ident and self.store.sent_message(ident, sender):
+            return True
         if not self._tracks_sends():
             return False
         if self.routes and (text in self._acks or text.endswith(self._suffixes)):
             return True
-        return (any((message["chat"], source.rstrip()) in self._sending for source in _command_texts(message))
-                or self.store.sent_message(message["id"], message.get("sender"))
-                or self._consume_forward_echo(message))
+        return any((message["chat"], source.rstrip()) in self._sending for source in _command_texts(message))
+
+    def _remember_forward_echo(self, entry):
+        """Keeps an awaited forwarded copy recognized while its live echo may still arrive."""
+        now = time.time()
+        with self._lock:
+            self._pending_forward_echoes = [
+                e for e in self._pending_forward_echoes if e["expires"] is None or e["expires"] > now
+            ][-255:]
+            self._pending_forward_echoes.append(entry)
 
     def _consume_forward_echo(self, message):
-        """Recognize an echoed copy of a forwarded message whose id Feishu did not report, and record its id durably."""
+        """Recognize an echoed copy of a forwarded message: by its reported id when known, else by account, chat
+        and text, and record its id durably."""
         sender = message.get("sender")
         chat = message.get("chat")
-        texts = {source.rstrip() for source in _command_texts(message) if source.rstrip()}
-        if not sender or not chat or not texts:
+        if not sender or not chat or not self._pending_forward_echoes:
             return False
+        texts = {source.rstrip() for source in _command_texts(message) if source.rstrip()}
         now = time.time()
         matched = False
         with self._lock:
@@ -898,7 +943,13 @@ class Connector:
             for entry in self._pending_forward_echoes:
                 if entry["expires"] is not None and entry["expires"] <= now:
                     continue
-                if not matched and entry["account"] == sender and entry["chat"] == chat and (texts & entry["texts"]):
+                expected = entry.get("id") or ""
+                same_target = entry["account"] == sender and entry["chat"] == chat
+                hit = (same_target and (
+                    (expected and str(message.get("id") or "") == expected)
+                    or (not expected and texts & entry["texts"])
+                ))
+                if not matched and hit:
                     entry["matched"] = True
                     matched = True
                     continue
@@ -2669,6 +2720,8 @@ class Connector:
                 return {"text": "这个会话还没有消息。"}
             reactions = self._owner_reactions_for_messages(rows)
             return {"text": "\n".join(_message_line(m, reactions.get(m["id"], ())) for m in rows)}
+        if name == "larkx_pinned":
+            return {"text": self._tool_pinned(args)}
         if name == "larkx_history":
             with self._history_lock:
                 self._need_signed_in()
@@ -3107,6 +3160,45 @@ class Connector:
             "unread_users": unread_users,
         }, ensure_ascii=False)
 
+    def _tool_pinned(self, args):
+        self._need_signed_in()
+        chat = _required(args, "chat")
+        limit = self._bounded_int(args.get("limit"), 20, 1, 100)
+        fn = getattr(self.backend, "pins", None)
+        if not fn:
+            raise RpcError("当前飞书连接不支持查看置顶消息。")
+        try:
+            pins = fn(chat, limit) or []
+        except RateLimitedError as e:
+            raise RpcError("飞书置顶消息接口限流中，请稍后重试。", "rate_limited") from e
+        except Exception as e:
+            self._log("fetching pinned messages failed: %s" % type(e).__name__)
+            raise RpcError("读取置顶消息失败，请稍后重试。") from e
+        ordered = sorted(
+            (pin for pin in pins if isinstance(pin, dict)),
+            key=lambda pin: self._bounded_int(pin.get("create_time"), 0, 0, 10 ** 15),
+            reverse=True,
+        )
+        lines = []
+        for pin in ordered[:limit]:
+            mid = str(pin.get("message_id") or "").strip()
+            if not mid:
+                continue
+            row = self._same_chat_message(chat, mid)
+            sender = str(pin.get("sender") or pin.get("sender_id") or (row["sender"] if row else "") or "").strip()
+            mine = bool(pin.get("mine")) or bool(row and row["mine"]) or bool(
+                sender and self._account_id and sender == self._account_id)
+            name = "我" if mine else (
+                pin.get("sender_name") or (row["sender_name"] if row else "")
+                or self.store.name(sender) or UNKNOWN_SENDER)
+            text = str(pin.get("text") or (row["text"] if row else "") or "[消息]")
+            at = self._bounded_int(pin.get("create_time"), 0, 0, 10 ** 15)
+            if not at and row:
+                at = self._bounded_int(row.get("at"), 0, 0, 10 ** 15)
+            when = local_time(at) if at else ""
+            lines.append("[id=%s] %s（%s）：%s" % (mid, _plain_name(str(name)) or UNKNOWN_SENDER, when, text))
+        return "\n".join(lines) or "这个会话还没有置顶消息。"
+
     # actions: only actions.do writes, and only after the hub's gate
 
     def actions_list(self, _):
@@ -3128,6 +3220,30 @@ class Connector:
             raise RpcError("Invalid reaction target.", "invalid_params")
         return row, kind, args["active"]
 
+    def _forward_target(self, args):
+        self._need_signed_in()
+        chat, mid = _required(args, "chat"), _required(args, "message_id")
+        row = self._same_chat_message(chat, mid)
+        if (not row or row["id"] != mid or row["type"] == "SYSTEM"
+                or row.get("recalled") or row.get("deleted")):
+            raise RpcError("只能转发这个会话里已知的、未撤回未删除的普通消息。", "invalid_params")
+        raw = args.get("to")
+        if not isinstance(raw, list) or not 1 <= len(raw) <= FORWARD_TARGETS_MOST:
+            raise RpcError("to 要是 1 到 %d 个不同的目标会话 id。" % FORWARD_TARGETS_MOST, "invalid_params")
+        targets, seen = [], set()
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                raise RpcError("to 里的目标会话 id 不能为空。", "invalid_params")
+            ident = item.strip()
+            if ident in seen:
+                raise RpcError("to 里有重复的目标会话 id。", "invalid_params")
+            chat_row = self.store.chat(ident)
+            if chat_row is None:
+                raise RpcError("未知的目标会话。", "invalid_params")
+            seen.add(ident)
+            targets.append((ident, _title(chat_row)))
+        return row, targets
+
     def _edit_target(self, args):
         self._need_signed_in()
         chat, mid, text = _required(args, "chat"), _required(args, "message_id"), _required(args, "text")
@@ -3136,6 +3252,16 @@ class Connector:
         if not row or not row["mine"] or row["type"] == "SYSTEM" or row.get("recalled"):
             raise RpcError("只能编辑本人发出且未撤回的已知消息。", "invalid_params")
         return row, text, mentions
+
+    def _pin_target(self, args):
+        self._need_signed_in()
+        chat, mid = _required(args, "chat"), _required(args, "message_id")
+        row = self._same_chat_message(chat, mid)
+        if not row or row["id"] != mid:
+            raise RpcError("这个会话里没有这条已知消息，无法置顶或取消置顶。", "invalid_params")
+        if row["type"] == "SYSTEM" or row.get("recalled") or row.get("deleted"):
+            raise RpcError("系统消息、已撤回或已删除的消息不能置顶或取消置顶。", "invalid_params")
+        return row
 
     def _preview_common(
         self,
@@ -3253,6 +3379,21 @@ class Connector:
                     title, (row["text"] or "")[:120], text),
                 "preview": self._edit_preview(row, chat_row, title, text, args),
             }
+        if name == "larkx_forward":
+            row, targets = self._forward_target(args)
+            source_title = _title(self.store.chat(row["chat"]) or {})
+            sender = row.get("sender_name") or ("我" if row.get("mine") else UNKNOWN_SENDER)
+            body = row["text"] or "[消息]"
+            lines = "\n".join("『%s』（%s）" % (title, ident) for ident, title in targets)
+            summary = "以你本人的身份转发『%s』里的消息\n原消息（%s）：%s\n目标（%d 个）：\n%s" % (
+                source_title, sender, body[:200], len(targets), lines)
+            preview = self._preview_common(
+                "larkx_forward", "forward", body,
+                target_name="、".join(title for _, title in targets),
+                target_id=",".join(ident for ident, _ in targets),
+            )
+            visible = "转发到" + "、".join("『%s』" % title for _, title in targets)
+            return {"action": {"name": name, "visible": visible}, "summary": summary, "preview": preview}
         if name == "larkx_mark_read":
             row = self._read_target(args)
             title = _title(self.store.chat(row["chat"]))
@@ -3263,6 +3404,13 @@ class Connector:
             title = _title(self.store.chat(row["chat"]))
             summary = "以你本人的身份在『%s』%s表情回应 %s\n消息：%s 的「%s」" % (
                 title, "添加" if active else "取消", kind, row["sender_name"], row["text"][:200])
+            return {"action": {"name": name, "visible": title}, "summary": summary}
+        if name in ("larkx_pin", "larkx_unpin"):
+            row = self._pin_target(args)
+            title = _title(self.store.chat(row["chat"]))
+            verb = "置顶" if name == "larkx_pin" else "取消置顶"
+            summary = "以你本人的身份在『%s』%s消息。\n消息：%s（%s）：%s" % (
+                title, verb, row["sender_name"] or UNKNOWN_SENDER, local_time(row["at"]), (row["text"] or "")[:200])
             return {"action": {"name": name, "visible": title}, "summary": summary}
         text, specs = _content(args)
         quoted = ""
@@ -3393,6 +3541,84 @@ class Connector:
                 result = "已编辑（%s）。" % row["id"]
                 self.store.finish_send(key, result)
                 return {"text": result, "message_ref": row["id"]}
+        if name == "larkx_forward":
+            with self._session_lock:
+                row, targets = self._forward_target(args)
+                done = self._claim(key)
+                if done:
+                    return _forward_action_result(done)
+                if not callable(getattr(self.backend, "forward_message", None)):
+                    self.store.release_send(key)
+                    raise RpcError("当前飞书连接不支持转发消息。")
+                me = self._account_id
+                if not me:
+                    self.store.release_send(key)
+                    raise RpcError(SIGNED_OUT_ERROR)
+                texts = frozenset(source.rstrip() for source in _command_texts(row) if source.rstrip())
+                forwarded, rejected, uncertain = [], [], []
+                for ident, title in targets:
+                    echo_entry = None
+                    if texts:
+                        echo_entry = {"account": me, "chat": ident, "texts": texts,
+                                      "matched": False, "expires": None}
+                        self._remember_forward_echo(echo_entry)
+                    try:
+                        out = self.forward_message(
+                            row["id"], ident, cid=_forward_cid(request_id, row["id"], ident))
+                    except (SendPreparationError, SendRejectedError) as error:
+                        if echo_entry is not None:
+                            with self._lock:
+                                self._pending_forward_echoes = [
+                                    e for e in self._pending_forward_echoes if e is not echo_entry
+                                ]
+                        if isinstance(error, SendRejectedError):
+                            reason = "飞书拒收（%s），没有转发" % error
+                        else:
+                            reason = "无法转发（%s），没有转发" % error
+                        self._log("forward rejected: %s" % type(error).__name__)
+                        rejected.append((ident, title, reason))
+                        continue
+                    except Exception as error:
+                        if echo_entry is not None and not echo_entry["matched"]:
+                            with self._lock:
+                                echo_entry["expires"] = time.time() + AGENT_FRESH_SECONDS
+                        self._log("forward result unknown: %s" % type(error).__name__)
+                        uncertain.append((ident, title))
+                        continue
+                    new_id = str((out or {}).get("message_id") or "").strip() if isinstance(out, dict) else ""
+                    if new_id:
+                        self.store.record_sent_message("forward-echo:" + new_id, new_id, me)
+                    if echo_entry is not None and not echo_entry["matched"]:
+                        with self._lock:
+                            if new_id:
+                                echo_entry["id"] = new_id
+                            echo_entry["expires"] = time.time() + AGENT_FRESH_SECONDS
+                    elif echo_entry is None and new_id:
+                        self._remember_forward_echo({
+                            "account": me, "chat": ident, "texts": texts, "matched": False,
+                            "expires": time.time() + AGENT_FRESH_SECONDS, "id": new_id,
+                        })
+                    forwarded.append((ident, title, new_id))
+                parts = []
+                for ident, title, new_id in forwarded:
+                    if new_id:
+                        parts.append("已转发到『%s』（%s），新消息（%s）" % (title, ident, new_id))
+                    else:
+                        parts.append("已转发到『%s』（%s），飞书未返回新消息 id" % (title, ident))
+                for ident, title, reason in rejected:
+                    parts.append("『%s』（%s）%s" % (title, ident, reason))
+                for ident, title in uncertain:
+                    parts.append("『%s』（%s）结果不确定，可能已经转发，不要重试，请先到飞书里确认" % (title, ident))
+                if not forwarded and uncertain:
+                    parts.insert(0, "没有确认的转发")
+                report = "；".join(parts) + "。"
+                if not forwarded and not uncertain:
+                    self.store.release_send(key)
+                    raise RpcError("这次转发没有成功：" + report)
+                message_ref = forwarded[0][2] if len(targets) == 1 and len(forwarded) == 1 else ""
+                stored = _forward_send_record(report, message_ref)
+                self.store.finish_send(key, stored)
+                return _forward_action_result(stored)
         if name == "larkx_mark_read":
             with self._session_lock:
                 row = self._read_target(args)
@@ -3418,6 +3644,40 @@ class Connector:
                     raise RpcError("Reaction change not confirmed.")
                 self.store.set_owner_reactions(mid, current, time.time())
                 result = "Reaction added" if active else "Reaction removed"
+                self.store.finish_send(key, result)
+                return {"text": result}
+        if name in ("larkx_pin", "larkx_unpin"):
+            with self._session_lock:
+                row = self._pin_target(args)
+                done = self._claim(key)
+                if done:
+                    return {"text": done}
+                adding = name == "larkx_pin"
+                verb = "置顶" if adding else "取消置顶"
+                fn = getattr(self.backend, "pin_add" if adding else "pin_remove", None)
+                if not fn:
+                    self.store.release_send(key)
+                    raise RpcError("当前飞书连接不支持置顶或取消置顶消息。")
+                try:
+                    ok = fn(row["chat"], row["id"])
+                except SendRejectedError as e:
+                    self.store.release_send(key)
+                    raise RpcError("飞书拒绝了这次%s（%s）。" % (verb, e)) from e
+                except SendPreparationError as e:
+                    self.store.release_send(key)
+                    raise RpcError("无法%s这条消息（%s）。" % (verb, e), "invalid_params") from e
+                except RateLimitedError as e:
+                    self.store.release_send(key)
+                    raise RpcError("飞书置顶消息接口限流中，请稍后重试。", "rate_limited") from e
+                except PinPreparationError as e:
+                    self.store.release_send(key)
+                    raise RpcError("无法%s这条消息（读取置顶信息失败，尚未修改）。" % verb) from e
+                except Exception as e:
+                    self._log("pin action failed: %s" % type(e).__name__)
+                    ok = False
+                if ok is False:
+                    raise RpcError("%s结果不确定，请先去飞书确认，不要重复操作。" % verb)
+                result = "已%s（%s）。" % (verb, row["id"])
                 self.store.finish_send(key, result)
                 return {"text": result}
         if name == "larkx_send":
@@ -4841,6 +5101,40 @@ def _preview_mentions(args):
             if isinstance(name, str) and name.strip():
                 out.append(name.strip())
     return out
+
+
+def _forward_cid(request_id, message_id, target_chat_id):
+    """A stable request cid per target so a retried forward cannot copy the message twice."""
+    raw = "larkx_forward|%s|%s|%s" % (request_id, message_id, target_chat_id)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+
+
+FORWARD_RESULT_TAG = "larkx-forward:"
+
+
+def _forward_send_record(text, message_ref=""):
+    """The send ledger's forward record: the report plus a single forwarded target's message id, if any. The
+    structured record keeps a replayed request_id on its original answer, whatever its args say now."""
+    record = {"text": text}
+    if message_ref:
+        record["message_ref"] = message_ref
+    return FORWARD_RESULT_TAG + json.dumps(record, ensure_ascii=False)
+
+
+def _forward_action_result(stored):
+    """actions.do's forward answer from the send ledger's record; plain legacy text keeps no message_ref."""
+    if isinstance(stored, str) and stored.startswith(FORWARD_RESULT_TAG):
+        try:
+            record = json.loads(stored[len(FORWARD_RESULT_TAG):])
+        except ValueError:
+            record = None
+        if isinstance(record, dict) and isinstance(record.get("text"), str):
+            out = {"text": record["text"]}
+            ref = record.get("message_ref")
+            if isinstance(ref, str) and ref:
+                out["message_ref"] = ref
+            return out
+    return {"text": stored}
 
 
 def _send_action_result(text):

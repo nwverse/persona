@@ -28,7 +28,8 @@ from larkx_persona.connector import (  # noqa: E402
     mention_request,
     normalize_retention_days,
 )
-from larkx_persona.real import SendRejectedError, normalize  # noqa: E402
+from larkx_persona.hooks import Hooks  # noqa: E402
+from larkx_persona.real import SendPreparationError, SendRejectedError, normalize  # noqa: E402
 from larkx_persona.store import Store  # noqa: E402
 from larkx_persona.wire import RpcError  # noqa: E402
 
@@ -70,6 +71,9 @@ class Backend:
         self.members = {}
         self.chat_members_calls = []
         self.chat_info_calls = []
+        self.pinned = []
+        self.pin_calls = []
+        self.pin_error = None
         self.older = {}
         self.restored = []
         self.restore_error = None
@@ -158,6 +162,24 @@ class Backend:
         self.chat_members_calls.append((chat, limit))
         return list(self.members.get(chat, []))[:limit]
 
+    def pins(self, chat, limit):
+        self.pin_calls.append(("pins", chat, limit))
+        if self.pin_error:
+            raise self.pin_error
+        return list(self.pinned)
+
+    def pin_add(self, chat, message_id):
+        self.pin_calls.append(("pin", chat, message_id))
+        if self.pin_error:
+            raise self.pin_error
+        return True
+
+    def pin_remove(self, chat, message_id):
+        self.pin_calls.append(("unpin", chat, message_id))
+        if self.pin_error:
+            raise self.pin_error
+        return True
+
     def download(self, msg_id, chat, key, most):
         return "image/png", b"png"
 
@@ -168,8 +190,12 @@ class Hub:
         self.deleted = False
         self.events = []
         self.logs = []
+        self.received = []
 
     def call(self, method, params):
+        if method == "channel.receive":
+            self.received.append(params)
+            return {}
         if method.endswith("load"):
             return {"data": self.saved} if self.saved else {}
         if method.endswith("save"):
@@ -379,6 +405,343 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(self.backend.reactions, [("+", "m1", "OK"), ("-", "m1", "OK")])
         with self.assertRaises(RpcError):
             self.c.actions_do(dict(p, request_id="r3"))
+
+    def seed_forward(self):
+        self.sign_in()
+        for cid, name in (("g1", "源群"), ("g2", "目标群"), ("g3", "另一个群"),
+                          ("g4", "拒收群"), ("g5", "无法转发群")):
+            self.backend.chats[cid] = {"name": name, "last_position": 0}
+        self.c.on_message(message("m1", "g1", 1, kind="group", sender="u_a", text="周五发布"))
+        for index, extra in enumerate(({"type": "SYSTEM", "text": "系统消息"},
+                                       {"text": "撤回的消息", "recalled": True},
+                                       {"text": "删除的消息", "deleted": True}), start=2):
+            bad = message("m_bad%d" % index, "g1", index, kind="group")
+            bad.update(extra)
+            self.c.on_message(bad)
+        for cid in ("g2", "g3", "g4", "g5"):
+            self.c.on_message(message("seed_" + cid, cid, 1, kind="group", sender="u_b", text="旧消息"))
+
+    def test_forward_describe_shows_source_and_targets_and_validates(self):
+        self.seed_forward()
+        args = {"chat": "g1", "message_id": "m1", "to": ["g2", "g3"]}
+        out = self.c.actions_describe({"name": "larkx_forward", "args": args})
+        self.assertEqual(out["action"]["name"], "larkx_forward")
+        self.assertIn("目标群", out["action"]["visible"])
+        self.assertIn("另一个群", out["action"]["visible"])
+        self.assertIn("源群", out["summary"])
+        self.assertIn("小明", out["summary"])
+        self.assertIn("周五发布", out["summary"])
+        self.assertIn("目标群", out["summary"])
+        self.assertIn("g2", out["summary"])
+        self.assertIn("另一个群", out["summary"])
+        self.assertIn("g3", out["summary"])
+        preview = out["preview"]
+        self.assertEqual(preview["channel"], "larkx_forward")
+        self.assertEqual(preview["operation"], "forward")
+        self.assertEqual(preview["body"], "周五发布")
+        self.assertEqual(preview["sender_identity"], "user")
+        self.assertEqual(preview["target_id"], "g2,g3")
+        self.assertFalse(preview["truncated"])
+        for invalid in (
+            {"chat": "g2", "message_id": "m1", "to": ["g2"]},
+            {"chat": "g1", "message_id": "missing", "to": ["g2"]},
+            {"chat": "g1", "message_id": "m_bad2", "to": ["g2"]},
+            {"chat": "g1", "message_id": "m_bad3", "to": ["g2"]},
+            {"chat": "g1", "message_id": "m_bad4", "to": ["g2"]},
+            {"chat": "g1", "message_id": "m1", "to": []},
+            {"chat": "g1", "message_id": "m1", "to": ["g2", "g3", "g4", "g5", "g2", "g3"]},
+            {"chat": "g1", "message_id": "m1", "to": ["g2", "g2"]},
+            {"chat": "g1", "message_id": "m1", "to": ["unknown"]},
+            {"chat": "g1", "message_id": "m1", "to": [""]},
+            {"chat": "g1", "message_id": "m1", "to": "g2"},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(RpcError) as e:
+                self.c.actions_describe({"name": "larkx_forward", "args": invalid})
+            self.assertEqual(e.exception.code, "invalid_params")
+        self.assertEqual(self.c.actions_list({})["tools"][-1]["name"], "larkx_forward")
+
+    def test_forward_happy_path_calls_backend_once_and_returns_message_ref(self):
+        self.seed_forward()
+        calls = []
+
+        def forward(message_id, target_chat_id, *, thread_id=None, cid=None):
+            calls.append((message_id, target_chat_id, thread_id, cid))
+            return {"message_id": "n_" + target_chat_id, "status": 0}
+
+        self.backend.forward_message = forward
+        p = {"name": "larkx_forward", "request_id": "fwd1",
+             "args": {"chat": "g1", "message_id": "m1", "to": ["g2"]}}
+        first = self.c.actions_do(p)
+        again = self.c.actions_do(p)
+        self.assertEqual(first, again)
+        self.assertEqual(calls, [("m1", "g2", None, calls[0][3])])
+        self.assertRegex(calls[0][3], r"^[A-Za-z0-9]{10}$")
+        self.assertEqual(first["message_ref"], "n_g2")
+        self.assertIn("已转发到『目标群』（g2）", first["text"])
+        self.assertIn("n_g2", first["text"])
+        # The echoed copy is recognized by its returned id; a later genuine message is not suppressed.
+        self.assertTrue(self.c._is_outgoing(message("n_g2", "g2", 5, kind="group", sender=ME, text="周五发布")))
+        self.assertFalse(self.c._is_outgoing(message("n_other", "g2", 6, kind="group", sender=ME, text="周五发布")))
+
+    def test_forward_multiple_targets_omits_message_ref_and_suppresses_echo_by_text_without_id(self):
+        self.seed_forward()
+        calls = []
+
+        def forward(message_id, target_chat_id, *, thread_id=None, cid=None):
+            calls.append((message_id, target_chat_id, cid))
+            return {"message_id": "", "status": 0}
+
+        self.backend.forward_message = forward
+        res = self.c.actions_do({"name": "larkx_forward", "request_id": "fwd2",
+                                 "args": {"chat": "g1", "message_id": "m1", "to": ["g2", "g3"]}})
+        self.assertNotIn("message_ref", res)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("目标群", res["text"])
+        self.assertIn("另一个群", res["text"])
+        self.assertIn("飞书未返回新消息 id", res["text"])
+        self.assertTrue(self.c._is_outgoing(message("echo2", "g2", 5, kind="group", sender=ME, text="周五发布")))
+        self.assertTrue(self.c.store.sent_message("echo2", ME))
+        self.assertTrue(self.c._is_outgoing(message("echo3", "g3", 6, kind="group", sender=ME, text="周五发布")))
+        self.assertFalse(self.c._is_outgoing(message("real", "g2", 7, kind="group", sender=ME, text="周五发布")))
+
+    def test_forward_partial_failure_reports_each_target_and_never_retries_uncertain(self):
+        self.seed_forward()
+        calls = []
+
+        def forward(message_id, target_chat_id, *, thread_id=None, cid=None):
+            calls.append(target_chat_id)
+            if target_chat_id == "g2":
+                return {"message_id": "n_g2", "status": 0}
+            if target_chat_id == "g3":
+                raise SendRejectedError(code=230001, message="not allowed")
+            if target_chat_id == "g4":
+                raise TimeoutError("gateway")
+            raise SendPreparationError("target_chat_id must be a non-empty numeric string")
+
+        self.backend.forward_message = forward
+        p = {"name": "larkx_forward", "request_id": "fwd3",
+             "args": {"chat": "g1", "message_id": "m1", "to": ["g2", "g3", "g4", "g5"]}}
+        first = self.c.actions_do(p)
+        again = self.c.actions_do(p)
+        self.assertEqual(first, again)
+        self.assertEqual(calls, ["g2", "g3", "g4", "g5"])
+        self.assertIn("已转发到『目标群』（g2），新消息（n_g2）", first["text"])
+        self.assertIn("『另一个群』（g3）飞书拒收（code=230001，not allowed），没有转发", first["text"])
+        self.assertIn("『无法转发群』（g5）无法转发（target_chat_id must be a non-empty numeric string），没有转发", first["text"])
+        self.assertIn("『拒收群』（g4）结果不确定，可能已经转发，不要重试，请先到飞书里确认", first["text"])
+        self.assertNotIn("message_ref", first)
+        # The uncertain target's echo is still suppressed by chat and text; certain rejections are not.
+        self.assertTrue(self.c._is_outgoing(message("uncertain_echo", "g4", 9, kind="group", sender=ME, text="周五发布")))
+        self.assertFalse(self.c._is_outgoing(message("other_echo", "g5", 10, kind="group", sender=ME, text="周五发布")))
+
+    def test_forward_all_targets_rejected_releases_claim_for_retry(self):
+        self.seed_forward()
+        self.backend.forward_message = mock.Mock(side_effect=SendRejectedError(code=230001, message="nope"))
+        p = {"name": "larkx_forward", "request_id": "fwd_rej",
+             "args": {"chat": "g1", "message_id": "m1", "to": ["g2"]}}
+        with self.assertRaises(RpcError) as e:
+            self.c.actions_do(p)
+        self.assertIn("飞书拒收", e.exception.message)
+        self.assertIn("没有转发", e.exception.message)
+        self.assertFalse(self.c.store.claimed("action:fwd_rej"))
+        self.backend.forward_message = mock.Mock(return_value={"message_id": "n_ok", "status": 0})
+        self.assertEqual(self.c.actions_do(p)["message_ref"], "n_ok")
+
+    def test_forwarded_echo_never_dispatches_agent_when_hooks_are_enabled_without_reply(self):
+        self.seed_forward()
+        fetched = []
+
+        def fetch(*args, **kwargs):
+            fetched.append(args)
+            return 200, "application/json", b"{}"
+
+        self.c.hooks = Hooks(targets=['{"command":"/todo","url":"http://127.0.0.1:8080/hook"}'], fetch=fetch)
+        self.assertFalse(self.c.hooks.replies)
+        self.c.on_message(message("m_src", "g1", 5, kind="group", sender="u_a", text="/agent do something"))
+        self.backend.forward_message = mock.Mock(return_value={"message_id": "n_g2", "status": 0})
+        self.c.actions_do({"name": "larkx_forward", "request_id": "fwd_hook",
+                           "args": {"chat": "g1", "message_id": "m_src", "to": ["g2"]}})
+        with mock.patch.object(self.c.hooks, "dispatch") as dispatch:
+            echo = message("n_g2", "g2", 2, kind="group", sender=ME, text="/agent do something")
+            self.c._on_live(echo)
+            time.sleep(0.1)
+            self.assertEqual(self.hub.received, [])
+            self.assertEqual(fetched, [])
+            dispatch.assert_not_called()
+        self.assertTrue(self.c._is_outgoing(echo))
+        self.assertTrue(self.c._is_outgoing(echo))
+
+    def test_consumed_forward_echo_never_counts_as_guest_human_reply_with_hooks_and_no_routes(self):
+        self.seed_forward()
+        self.c.hooks = Hooks(targets=['{"command":"/todo","url":"http://127.0.0.1:8080/hook"}'])
+        self.c.on_message(message("m_src", "g1", 5, kind="group", sender="u_a", text="/agent do something"))
+        self.backend.forward_message = mock.Mock(return_value={"message_id": "n_g2", "status": 0})
+        self.c.actions_do({"name": "larkx_forward", "request_id": "fwd_guest",
+                           "args": {"chat": "g1", "message_id": "m_src", "to": ["g2"]}})
+        self.c.on_message(message("n_g2", "g2", 20, kind="group", sender=ME,
+                                  text="/agent do something", root="q_root", parent="q_root"))
+        request = message("req_guest", "g2", 19, kind="dm", sender="u_guest", text="/agent q",
+                          root="q_root", parent="q_root")
+        self.assertFalse(self.c._guest_human_reply_exists(request, "q_root", ME))
+        self.assertFalse(self.c._guest_human_reply_exists(request, "q_root", ME))
+
+    def test_forward_replay_keeps_original_message_ref_when_request_id_is_reused_with_other_targets(self):
+        self.seed_forward()
+        calls = []
+
+        def forward(message_id, target_chat_id, *, thread_id=None, cid=None):
+            calls.append(target_chat_id)
+            return {"message_id": "n_" + target_chat_id, "status": 0}
+
+        self.backend.forward_message = forward
+        multi = self.c.actions_do({"name": "larkx_forward", "request_id": "fwd_reuse_multi",
+                                   "args": {"chat": "g1", "message_id": "m1", "to": ["g2", "g3"]}})
+        self.assertNotIn("message_ref", multi)
+        replay_single = self.c.actions_do({"name": "larkx_forward", "request_id": "fwd_reuse_multi",
+                                           "args": {"chat": "g1", "message_id": "m1", "to": ["g2"]}})
+        self.assertEqual(replay_single, multi)
+        self.assertNotIn("message_ref", replay_single)
+        single = self.c.actions_do({"name": "larkx_forward", "request_id": "fwd_reuse_single",
+                                    "args": {"chat": "g1", "message_id": "m1", "to": ["g2"]}})
+        self.assertEqual(single["message_ref"], "n_g2")
+        replay_multi = self.c.actions_do({"name": "larkx_forward", "request_id": "fwd_reuse_single",
+                                          "args": {"chat": "g1", "message_id": "m1", "to": ["g2", "g3"]}})
+        self.assertEqual(replay_multi, single)
+        self.assertEqual(replay_multi["message_ref"], "n_g2")
+        self.assertEqual(calls, ["g2", "g3", "g2"])
+    def test_pinned_tool_lists_newest_first_with_local_fallbacks_and_limit(self):
+        tools = {t["name"]: t for t in self.c.tools_list({})["tools"]}
+        schema = tools["larkx_pinned"]["input_schema"]
+        self.assertEqual(schema["required"], ["chat"])
+        self.assertEqual((schema["properties"]["limit"]["minimum"], schema["properties"]["limit"]["maximum"]), (1, 100))
+        with self.assertRaises(RpcError):
+            self.c.tools_call({"name": "larkx_pinned", "args": {"chat": "c1"}})
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1, sender="u_a", text="旧消息", at=1700000150))
+        self.backend.pinned = [
+            {"pin_id": "1", "message_id": "m1", "sender": "u_a", "sender_name": "", "text": "", "create_time": 1700000150},
+            {"pin_id": "2", "message_id": "m2", "sender": ME, "sender_name": "我", "text": "最新置顶", "create_time": 1700000100, "mine": True},
+            {"pin_id": "3", "message_id": "m3", "sender": "u_b", "sender_name": "", "text": "没有本地记录", "create_time": 1700000050},
+            {"pin_id": "4", "message_id": "m4", "sender": "u_other", "sender_name": "小红", "text": "其他会话", "create_time": 1700000200},
+        ]
+        text = self.c.tools_call({"name": "larkx_pinned", "args": {"chat": "c1"}})["text"]
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertEqual([line.split("]")[0] for line in lines], ["[id=m4", "[id=m1", "[id=m2", "[id=m3"])
+        self.assertEqual(lines[0], "[id=m4] 小红（%s）：其他会话" % connector_mod.local_time(1700000200))
+        self.assertEqual(lines[1], "[id=m1] 小明（%s）：旧消息" % connector_mod.local_time(1700000150))
+        self.assertEqual(lines[2], "[id=m2] 我（%s）：最新置顶" % connector_mod.local_time(1700000100))
+        self.assertEqual(lines[3], "[id=m3] 飞书用户（%s）：没有本地记录" % connector_mod.local_time(1700000050))
+        self.assertEqual(self.backend.pin_calls[-1], ("pins", "c1", 20))
+
+        limited = self.c.tools_call({"name": "larkx_pinned", "args": {"chat": "c1", "limit": 2}})["text"].splitlines()
+        self.assertEqual([line.split("]")[0] for line in limited], ["[id=m4", "[id=m1"])
+        self.c.tools_call({"name": "larkx_pinned", "args": {"chat": "c1", "limit": 500}})
+        self.assertEqual(self.backend.pin_calls[-1], ("pins", "c1", 100))
+
+        self.backend.pinned = []
+        self.assertEqual(self.c.tools_call({"name": "larkx_pinned", "args": {"chat": "c1"}})["text"], "这个会话还没有置顶消息。")
+        self.backend.pin_error = RuntimeError("upstream failed")
+        with self.assertRaises(RpcError):
+            self.c.tools_call({"name": "larkx_pinned", "args": {"chat": "c1"}})
+
+    def test_pin_and_unpin_actions_validate_describe_and_are_idempotent(self):
+        args = {"chat": "c1", "message_id": "m1"}
+        pin = {"name": "larkx_pin", "args": args, "request_id": "pin1"}
+        with self.assertRaises(RpcError):
+            self.c.actions_do(pin)
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1, sender="u_a", text="周五开会吗", kind="group"))
+        self.c.on_message(message("m2", "c2", 1, sender="u_a", text="别的会话"))
+        self.c.on_message(message("m_sys", "c1", 2, msg_type="SYSTEM", text="加入了会话", kind="group"))
+        recalled = message("m_rec", "c1", 3, text="已撤回", kind="group")
+        recalled["recalled"] = True
+        self.c.on_message(recalled)
+        deleted = message("m_del", "c1", 4, text="已删除", kind="group")
+        deleted["deleted"] = True
+        self.c.on_message(deleted)
+        self.c.store.name_chat("c1", "项目群")
+
+        actions = {a["name"]: a for a in self.c.actions_list({})["tools"]}
+        for name in ("larkx_pin", "larkx_unpin"):
+            self.assertEqual(actions[name]["input_schema"]["required"], ["chat", "message_id"])
+
+        card = self.c.actions_describe(pin)
+        self.assertEqual(card["action"], {"name": "larkx_pin", "visible": "项目群"})
+        self.assertIn("项目群", card["summary"])
+        self.assertIn("周五开会吗", card["summary"])
+        self.assertIn("置顶", card["summary"])
+        unpin = {"name": "larkx_unpin", "args": args, "request_id": "unpin1"}
+        unpin_card = self.c.actions_describe(unpin)
+        self.assertEqual(unpin_card["action"], {"name": "larkx_unpin", "visible": "项目群"})
+        self.assertIn("取消置顶", unpin_card["summary"])
+        self.assertEqual(self.backend.pin_calls, [])
+
+        for bad in ({"chat": "c2"}, {"message_id": "missing"}, {"chat": "c2", "message_id": "m1"},
+                    {"message_id": "m_sys"}, {"message_id": "m_rec"}, {"message_id": "m_del"}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(RpcError):
+                    self.c.actions_describe(dict(pin, args=dict(args, **bad)))
+                with self.assertRaises(RpcError):
+                    self.c.actions_do(dict(pin, args=dict(args, **bad)))
+        with self.assertRaises(RpcError):
+            self.c.actions_do(dict(pin, request_id=""))
+        self.assertEqual(self.backend.pin_calls, [])
+
+        res = self.c.actions_do(pin)
+        self.assertEqual(res, {"text": "已置顶（m1）。"})
+        self.assertEqual(self.backend.pin_calls, [("pin", "c1", "m1")])
+        self.assertEqual(self.c.actions_do(pin), res)
+        self.assertEqual(self.backend.pin_calls, [("pin", "c1", "m1")])
+
+        res = self.c.actions_do(unpin)
+        self.assertEqual(res, {"text": "已取消置顶（m1）。"})
+        self.assertEqual(self.backend.pin_calls, [("pin", "c1", "m1"), ("unpin", "c1", "m1")])
+        self.assertEqual(self.c.actions_do(unpin), res)
+        self.assertEqual(len(self.backend.pin_calls), 2)
+
+    def test_pin_releases_claim_on_refusal_and_keeps_it_when_uncertain(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1, sender="u_a", text="周五开会吗"))
+        pin = {"name": "larkx_pin", "args": {"chat": "c1", "message_id": "m1"}, "request_id": "pin_retry"}
+        self.backend.pin_error = SendRejectedError(status=400)
+        with self.assertRaises(RpcError):
+            self.c.actions_do(pin)
+        self.backend.pin_error = None
+        self.assertEqual(self.c.actions_do(pin), {"text": "已置顶（m1）。"})
+        self.assertEqual(self.backend.pin_calls, [("pin", "c1", "m1"), ("pin", "c1", "m1")])
+
+        uncertain = dict(pin, request_id="pin_uncertain")
+        self.backend.pin_error = RuntimeError("request outcome unknown")
+        with self.assertRaises(RpcError):
+            self.c.actions_do(uncertain)
+        self.backend.pin_error = None
+        with self.assertRaises(RpcError):
+            self.c.actions_do(uncertain)
+        self.assertEqual(len(self.backend.pin_calls), 3)
+
+    def test_pin_rate_limit_and_lookup_failure_release_the_claim(self):
+        from larkx_persona.real import PinPreparationError, RateLimitedError
+
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1, sender="u_a", text="周五开会吗"))
+        pin = {"name": "larkx_pin", "args": {"chat": "c1", "message_id": "m1"}, "request_id": "pin_limited"}
+        self.backend.pin_error = RateLimitedError("rate limited", 2000)
+        with self.assertRaises(RpcError) as raised:
+            self.c.actions_do(pin)
+        self.assertEqual(raised.exception.code, "rate_limited")
+        self.backend.pin_error = None
+        self.assertEqual(self.c.actions_do(pin), {"text": "已置顶（m1）。"})
+
+        unpin = {"name": "larkx_unpin", "args": {"chat": "c1", "message_id": "m1"}, "request_id": "unpin_lookup"}
+        self.backend.pin_error = PinPreparationError("could not read the message's pin")
+        with self.assertRaises(RpcError) as raised:
+            self.c.actions_do(unpin)
+        self.assertNotIn("不确定", raised.exception.message)
+        self.backend.pin_error = None
+        self.assertEqual(self.c.actions_do(unpin), {"text": "已取消置顶（m1）。"})
+        self.assertEqual(self.backend.pin_calls,
+                         [("pin", "c1", "m1"), ("pin", "c1", "m1"), ("unpin", "c1", "m1"), ("unpin", "c1", "m1")])
 
     def test_my_reaction_on_the_last_message_is_reported_as_evidence(self):
         self.sign_in()
