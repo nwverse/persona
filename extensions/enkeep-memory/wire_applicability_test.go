@@ -43,6 +43,7 @@ func newWireApplicabilityTestApp(t *testing.T, count int, hubCaps []string, read
 	a.setHubCapabilities(hubCaps)
 	a.wireReader = reader
 	a.wireReaderKey = readerKey
+	t.Cleanup(a.waitWarmPool)
 	t.Cleanup(a.Close)
 	a.c = &curate.Curator{
 		St:   st,
