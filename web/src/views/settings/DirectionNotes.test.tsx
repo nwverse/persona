@@ -360,4 +360,500 @@ describe("DirectionNotes", () => {
 
     expect(toast).not.toHaveBeenCalled();
   });
+
+  it("surfaces /assistant load failure with Retry instead of silently dropping pinned and group chats, then recovers on Retry", async () => {
+    const { ApiError, errorText } = await import("../../lib/api");
+    const err = new ApiError(500, "assistant store unavailable", {});
+    let assistantCalls = 0;
+    const fake = (async (path: string) => {
+      if (path === "/assistant/leaders") return { leaders: LEADERS };
+      if (path === "/assistant") {
+        assistantCalls += 1;
+        if (assistantCalls === 1) {
+          throw err;
+        }
+        return {
+          main: "main-1",
+          background_supervisor: "bg-1",
+          pinned_conversations: [{ conversation_id: "pin_ops", machine_id: "hub" }],
+          conversation_groups: [{ tag: "release-group", color: "blue" }],
+          conversations: [
+            { session_id: "pin_ops", machine_id: "hub", title: "Release checklist", status: "idle", assistant: true },
+            { session_id: "grp_ops", machine_id: "hub", title: "Ops group chat", tags: ["release-group"], status: "idle", assistant: true },
+          ],
+        };
+      }
+      if (path === "/assistant/directions/pin_ops") {
+        return { name: "Release checklist", project: "ops", notes: "Verify canary before rollout" };
+      }
+      if (path === "/assistant/directions/grp_ops") {
+        return { name: "Ops group chat", project: "ops", notes: "Group escalation playbook" };
+      }
+      throw new ApiError(404, "not found", {});
+    }) as unknown as Parameters<typeof directionNotesDeps>[0];
+
+    await mount(directionNotesDeps(fake));
+
+    const alert = host.querySelector('[role="alert"]');
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).toContain(t("settings-directionnotes.load_failed", { error: errorText(err) }));
+    // Loaded leaders stay visible/editable while the error alert + Retry surfaces the /assistant failure.
+    expect([...host.querySelectorAll<HTMLElement>("[data-direction]")].map((el) => el.dataset.direction)).toEqual([
+      "conv_a",
+      "conv_b",
+    ]);
+    await expect(
+      directionNotesDeps((async (path: string) => {
+        if (path === "/assistant/leaders") return { leaders: LEADERS };
+        if (path === "/assistant") throw err;
+        throw new ApiError(404, "not found", {});
+      }) as unknown as Parameters<typeof directionNotesDeps>[0]).list(),
+    ).rejects.toThrow("assistant store unavailable");
+
+    const retryBtn = [...alert!.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === t("sidebar.retry"),
+    );
+    expect(retryBtn).toBeDefined();
+
+    await act(async () => {
+      retryBtn!.click();
+    });
+
+    expect(assistantCalls).toBe(2);
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect([...host.querySelectorAll<HTMLElement>("[data-direction]")].map((el) => el.dataset.direction)).toEqual([
+      "conv_a",
+      "conv_b",
+      "pin_ops",
+      "grp_ops",
+    ]);
+    expect(area("pin_ops").value).toBe("Verify canary before rollout");
+    expect(area("grp_ops").value).toBe("Group escalation playbook");
+  });
+
+  it("deduplicates same-tick duplicate clicks on list Retry and row Retry", async () => {
+    const retryPending = deferred<DirectionNotesEntry[]>();
+    let listCalls = 0;
+    const list = vi.fn(() => {
+      listCalls += 1;
+      if (listCalls === 1) return Promise.reject(new Error("temporary 500"));
+      return retryPending.promise;
+    });
+    const reloadPending = deferred<DirectionNotesEntry>();
+    const reload = vi.fn(() => reloadPending.promise);
+
+    await mount({ list, save: vi.fn(), reload });
+    const alert = host.querySelector('[role="alert"]')!;
+    expect(alert).not.toBeNull();
+    const listRetryBtn = [...alert.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === t("sidebar.retry"),
+    )!;
+    expect(listRetryBtn).toBeDefined();
+
+    await act(async () => {
+      listRetryBtn.click();
+      listRetryBtn.click();
+    });
+    expect(list).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      retryPending.resolve([{ id: "pin_err", title: "Pinned", load_error: "row 500" }]);
+      await retryPending.promise;
+    });
+
+    const rowRetryBtn = host.querySelector<HTMLButtonElement>('[data-direction-retry="pin_err"]')!;
+    expect(rowRetryBtn).not.toBeNull();
+    await act(async () => {
+      rowRetryBtn.click();
+      rowRetryBtn.click();
+    });
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      reloadPending.resolve({ id: "pin_err", title: "Pinned", notes: "recovered note" });
+      await reloadPending.promise;
+    });
+    expect(area("pin_err").value).toBe("recovered note");
+  });
+
+  it("aborts in-flight requests and ignores stale errors or responses when switching deps scope", async () => {
+    const signalsA: AbortSignal[] = [];
+    const pendingA = deferred<DirectionNotesEntry[]>();
+    const depsA: DirectionNotesDeps = {
+      list: (opts) => {
+        if (opts?.signal) signalsA.push(opts.signal);
+        return pendingA.promise;
+      },
+      save: vi.fn(),
+    };
+    const depsB: DirectionNotesDeps = {
+      list: async () => [{ id: "dir_b", name: "Assistant B", notes: "fresh B notes" }],
+      save: vi.fn(),
+    };
+
+    await mount(depsA);
+    expect(signalsA).toHaveLength(1);
+    expect(signalsA[0].aborted).toBe(false);
+
+    await mount(depsB);
+    expect(signalsA[0].aborted).toBe(true);
+    expect(area("dir_b").value).toBe("fresh B notes");
+
+    await act(async () => {
+      pendingA.reject(new Error("stale assistant A error"));
+      await Promise.allSettled([pendingA.promise]);
+    });
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(area("dir_b").value).toBe("fresh B notes");
+
+    const pendingA2 = deferred<DirectionNotesEntry[]>();
+    const depsA2: DirectionNotesDeps = {
+      list: () => pendingA2.promise,
+      save: vi.fn(),
+    };
+    await mount(depsA2);
+    await mount(depsB);
+    await act(async () => {
+      pendingA2.resolve([{ id: "stale_a", name: "Stale A", notes: "wrong scope" }]);
+      await pendingA2.promise;
+    });
+    expect(host.querySelector('[data-direction="stale_a"]')).toBeNull();
+    expect(area("dir_b").value).toBe("fresh B notes");
+  });
+
+  it("aborts in-flight load on unmount and does not issue follow-up /assistant requests", async () => {
+    const leadersPending = deferred<{ leaders: DirectionNotesEntry[] }>();
+    const paths: string[] = [];
+    const signals: AbortSignal[] = [];
+    const fake = ((path: string, init?: { signal?: AbortSignal }) => {
+      paths.push(path);
+      if (init?.signal) signals.push(init.signal);
+      if (path === "/assistant/leaders") return leadersPending.promise;
+      if (path === "/assistant") return Promise.resolve({ main: "main-1", conversations: [] });
+      return Promise.resolve({});
+    }) as unknown as Parameters<typeof directionNotesDeps>[0];
+
+    await mount(directionNotesDeps(fake));
+    expect(paths).toEqual(["/assistant/leaders"]);
+    expect(signals).toHaveLength(1);
+    expect(signals[0].aborted).toBe(false);
+
+    act(() => root.unmount());
+    expect(signals[0].aborted).toBe(true);
+
+    await act(async () => {
+      leadersPending.resolve({ leaders: LEADERS });
+      await leadersPending.promise;
+    });
+    expect(paths).toEqual(["/assistant/leaders"]);
+  });
+
+  it("re-runs full list via reloadTick when a row fails without deps.reload", async () => {
+    let calls = 0;
+    const deps: DirectionNotesDeps = {
+      list: async () => {
+        calls += 1;
+        if (calls === 1) return [{ id: "pin_fallback", title: "Fallback row", load_error: "transient read" }];
+        return [{ id: "pin_fallback", title: "Fallback row", notes: "loaded via list" }];
+      },
+      save: vi.fn(),
+    };
+
+    await mount(deps);
+    const rowRetry = host.querySelector<HTMLButtonElement>('[data-direction-retry="pin_fallback"]')!;
+    expect(rowRetry).not.toBeNull();
+    await act(async () => {
+      rowRetry.click();
+    });
+    expect(calls).toBe(2);
+    expect(area("pin_fallback").value).toBe("loaded via list");
+  });
+
+  it("shows error with Retry instead of empty state when leaders is empty and /assistant fails", async () => {
+    const { ApiError } = await import("../../lib/api");
+    let assistantCalls = 0;
+    const fake = (async (path: string) => {
+      if (path === "/assistant/leaders") return { leaders: [] };
+      if (path === "/assistant") {
+        assistantCalls += 1;
+        if (assistantCalls === 1) throw new ApiError(500, "assistant read timeout", {});
+        return {
+          main: "main-1",
+          pinned_conversations: [{ conversation_id: "pin_only", machine_id: "hub" }],
+          conversations: [{ session_id: "pin_only", machine_id: "hub", title: "Pinned Only", status: "idle", assistant: true }],
+        };
+      }
+      if (path === "/assistant/directions/pin_only") {
+        return { name: "Pinned Only", notes: "Recovered pinned note" };
+      }
+      throw new ApiError(404, "not found", {});
+    }) as unknown as Parameters<typeof directionNotesDeps>[0];
+
+    await mount(directionNotesDeps(fake));
+    expect(host.textContent).not.toContain(t("settings-directionnotes.empty"));
+    const alert = host.querySelector('[role="alert"]');
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).toContain("assistant read timeout");
+
+    const retryBtn = [...alert!.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === t("sidebar.retry"),
+    )!;
+    expect(retryBtn).toBeDefined();
+    await act(async () => {
+      retryBtn.click();
+    });
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(area("pin_only").value).toBe("Recovered pinned note");
+  });
+
+  it("keeps rows mounted and preserves unsaved drafts during and after list Retry while syncing unmodified rows", async () => {
+    const { ApiError } = await import("../../lib/api");
+    let leadersCalls = 0;
+    let assistantCalls = 0;
+    const retryAssistant = deferred<{
+      main: string;
+      background_supervisor: string;
+      pinned_conversations: { conversation_id: string; machine_id: string }[];
+      conversations: { session_id: string; machine_id: string; title: string; status: string; assistant: boolean }[];
+    }>();
+
+    const fake = (async (path: string) => {
+      if (path === "/assistant/leaders") {
+        leadersCalls += 1;
+        if (leadersCalls === 1) return { leaders: LEADERS };
+        return {
+          leaders: [
+            { id: "conv_a", name: "Weather", project: "weather-app", notes: "Server updated Weather", notes_at: new Date().toISOString() },
+            { id: "conv_b", title: "Infra", notes: "Server updated Infra", notes_at: new Date().toISOString() },
+          ],
+        };
+      }
+      if (path === "/assistant") {
+        assistantCalls += 1;
+        if (assistantCalls === 1) throw new ApiError(500, "assistant store unavailable", {});
+        return retryAssistant.promise;
+      }
+      if (path === "/assistant/directions/pin_ops") {
+        return { name: "Release checklist", project: "ops", notes: "Verify canary" };
+      }
+      throw new ApiError(404, "not found", {});
+    }) as unknown as Parameters<typeof directionNotesDeps>[0];
+
+    await mount(directionNotesDeps(fake));
+
+    const areaABefore = area("conv_a");
+    await act(async () => setValue(areaABefore, "Draft kept across retry"));
+    expect(area("conv_a").value).toBe("Draft kept across retry");
+    expect(button("conv_a", t("common.save")).disabled).toBe(false);
+
+    const getRetryBtn = () =>
+      [...host.querySelectorAll<HTMLButtonElement>('[role="alert"] button')].find(
+        (b) => b.textContent?.trim() === t("sidebar.retry"),
+      )!;
+
+    await act(async () => {
+      getRetryBtn().click();
+    });
+
+    // While Retry is in flight: rows stay mounted, draft stays intact, no Loading replaces them, and Retry is busy/disabled.
+    expect(host.querySelector('[role="status"]')).toBeNull();
+    expect(area("conv_a")).toBe(areaABefore);
+    expect(area("conv_a").value).toBe("Draft kept across retry");
+    expect(button("conv_a", t("common.save")).disabled).toBe(false);
+    expect(getRetryBtn().disabled).toBe(true);
+    expect(getRetryBtn().getAttribute("aria-busy")).toBe("true");
+
+    // Clicking disabled/busy Retry again does not trigger a duplicate fetch.
+    await act(async () => {
+      getRetryBtn().click();
+    });
+    expect(leadersCalls).toBe(2);
+    expect(assistantCalls).toBe(2);
+
+    await act(async () => {
+      retryAssistant.resolve({
+        main: "main-1",
+        background_supervisor: "bg-1",
+        pinned_conversations: [{ conversation_id: "pin_ops", machine_id: "hub" }],
+        conversations: [
+          { session_id: "pin_ops", machine_id: "hub", title: "Release checklist", status: "idle", assistant: true },
+        ],
+      });
+      await retryAssistant.promise;
+    });
+
+    // After Retry succeeds: banner clears, edited row stays mounted with its unsaved draft, clean row updates, new row mounts.
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(area("conv_a")).toBe(areaABefore);
+    expect(area("conv_a").value).toBe("Draft kept across retry");
+    expect(button("conv_a", t("common.save")).disabled).toBe(false);
+    expect(area("conv_b").value).toBe("Server updated Infra");
+    expect(area("pin_ops").value).toBe("Verify canary");
+
+    // Reverting the dirty row restores the reconciled server baseline from the retry.
+    await act(async () => button("conv_a", t("settings-assistantsettings.revert")).click());
+    expect(area("conv_a").value).toBe("Server updated Weather");
+    expect(button("conv_a", t("common.save")).disabled).toBe(true);
+  });
+
+  it("preserves mounted rows and unsaved drafts when list Retry fails completely, then recovers on a subsequent Retry", async () => {
+    const secondAttempt = deferred<{ entries: DirectionNotesEntry[]; error?: string }>();
+    let calls = 0;
+    const listDetailed = vi.fn(() => {
+      calls += 1;
+      if (calls === 1) return Promise.resolve({ entries: LEADERS, error: "assistant store down" });
+      if (calls === 2) return secondAttempt.promise;
+      return Promise.resolve({
+        entries: [
+          ...LEADERS,
+          { id: "pin_after", name: "Recovered chat", notes: "Ready" },
+        ],
+      });
+    });
+
+    await mount({ list: vi.fn(), listDetailed, save: vi.fn() });
+
+    const areaABefore = area("conv_a");
+    await act(async () => setValue(areaABefore, "Unsaved across failed retry"));
+
+    const getRetryBtn = () =>
+      [...host.querySelectorAll<HTMLButtonElement>('[role="alert"] button')].find(
+        (b) => b.textContent?.trim() === t("sidebar.retry"),
+      )!;
+
+    await act(async () => {
+      getRetryBtn().click();
+    });
+    expect(getRetryBtn().disabled).toBe(true);
+
+    await act(async () => {
+      secondAttempt.reject(new Error("leaders endpoint 503"));
+      await Promise.allSettled([secondAttempt.promise]);
+    });
+
+    expect(area("conv_a")).toBe(areaABefore);
+    expect(area("conv_a").value).toBe("Unsaved across failed retry");
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("leaders endpoint 503");
+    expect(getRetryBtn().disabled).toBe(false);
+
+    await act(async () => {
+      getRetryBtn().click();
+    });
+    expect(calls).toBe(3);
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(area("conv_a")).toBe(areaABefore);
+    expect(area("conv_a").value).toBe("Unsaved across failed retry");
+    expect(area("pin_after").value).toBe("Ready");
+  });
+
+  it("clears previous rows and drafts immediately when switching deps scope even with unsaved drafts or retry in flight", async () => {
+    const signalsA: AbortSignal[] = [];
+    const retryA = deferred<{ entries: DirectionNotesEntry[]; error?: string }>();
+    let callsA = 0;
+    const depsA: DirectionNotesDeps = {
+      list: vi.fn(),
+      listDetailed: (opts) => {
+        if (opts?.signal) signalsA.push(opts.signal);
+        callsA += 1;
+        if (callsA === 1) return Promise.resolve({ entries: LEADERS, error: "assistant A error" });
+        return retryA.promise;
+      },
+      save: vi.fn(),
+    };
+    const pendingB = deferred<{ entries: DirectionNotesEntry[]; error?: string }>();
+    const depsB: DirectionNotesDeps = {
+      list: vi.fn(),
+      listDetailed: () => pendingB.promise,
+      save: vi.fn(),
+    };
+
+    await mount(depsA);
+    await act(async () => setValue(area("conv_a"), "Assistant A unsaved draft"));
+    const retryBtn = [...host.querySelectorAll<HTMLButtonElement>('[role="alert"] button')].find(
+      (b) => b.textContent?.trim() === t("sidebar.retry"),
+    )!;
+    await act(async () => {
+      retryBtn.click();
+    });
+    expect(signalsA[1]?.aborted).toBe(false);
+
+    // Switching assistant/credential scope immediately clears old rows/drafts/errors and aborts the previous retry.
+    await mount(depsB);
+    expect(signalsA[1]?.aborted).toBe(true);
+    expect(host.querySelector('[data-direction="conv_a"]')).toBeNull();
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.querySelector('[role="status"]')).not.toBeNull();
+
+    // Even if the new scope has a direction with the same id, the old draft never leaks into it.
+    await act(async () => {
+      pendingB.resolve({
+        entries: [{ id: "conv_a", name: "Assistant B Weather", notes: "Assistant B server note" }],
+      });
+      await pendingB.promise;
+    });
+    expect(area("conv_a").value).toBe("Assistant B server note");
+
+    // Switching to a third scope whose initial load fails clears the previous scope's rows rather than keeping them.
+    const depsC: DirectionNotesDeps = {
+      list: async () => { throw new Error("assistant C down"); },
+      save: vi.fn(),
+    };
+    await mount(depsC);
+    expect(host.querySelectorAll("[data-direction]")).toHaveLength(0);
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("assistant C down");
+  });
+
+  it("keeps an unsaved draft editable if list Retry reports a transient row load_error and protects in-flight saves", async () => {
+    const savePending = deferred<string>();
+    const save = vi.fn(() => savePending.promise);
+    let calls = 0;
+    const listDetailed = vi.fn(() => {
+      calls += 1;
+      if (calls === 1) {
+        return Promise.resolve({
+          entries: [{ id: "conv_a", name: "Weather", notes: "Original" }],
+          error: "partial failure",
+        });
+      }
+      if (calls === 2) {
+        return Promise.resolve({
+          entries: [{ id: "conv_a", name: "Weather", load_error: "row read 500" }],
+          error: "partial failure 2",
+        });
+      }
+      return Promise.resolve({
+        entries: [{ id: "conv_a", name: "Weather", notes: "Original" }],
+      });
+    });
+
+    await mount({ list: vi.fn(), listDetailed, save });
+    await act(async () => setValue(area("conv_a"), "Local edit"));
+
+    const getRetryBtn = () =>
+      [...host.querySelectorAll<HTMLButtonElement>('[role="alert"] button')].find(
+        (b) => b.textContent?.trim() === t("sidebar.retry"),
+      )!;
+
+    // A transient per-row load_error on list Retry must not replace the dirty textarea and discard the draft.
+    await act(async () => {
+      getRetryBtn().click();
+    });
+    expect(host.querySelector('[data-direction-load-error="conv_a"]')).toBeNull();
+    expect(area("conv_a").value).toBe("Local edit");
+
+    // Start saving while clicking list Retry; stale GET must not overwrite the in-flight save baseline.
+    await act(async () => {
+      button("conv_a", t("common.save")).click();
+      getRetryBtn().click();
+    });
+    expect(save).toHaveBeenCalledWith("conv_a", "Local edit");
+    expect(area("conv_a").value).toBe("Local edit");
+
+    await act(async () => {
+      savePending.resolve("Local edit");
+      await savePending.promise;
+    });
+    expect(area("conv_a").value).toBe("Local edit");
+    expect(button("conv_a", t("common.save")).disabled).toBe(true);
+  });
 });
