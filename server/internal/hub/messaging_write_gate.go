@@ -43,8 +43,16 @@ func userDeviceWrite(p principal) bool {
 }
 
 // refuseMessagingWrite answers 403 when r is an outward messaging write p may not make, and says whether it did.
+// A voice-originated outward write is refused even from a user's device: voice may not send as the owner.
 func refuseMessagingWrite(w http.ResponseWriter, r *http.Request, p principal) bool {
-	if !messagingOutwardWrite(r.Method, r.URL.Path) || userDeviceWrite(p) {
+	if !messagingOutwardWrite(r.Method, r.URL.Path) {
+		return false
+	}
+	if voiceRequestSource(r, nil) {
+		refuseVoiceGesture(w)
+		return true
+	}
+	if userDeviceWrite(p) {
 		return false
 	}
 	writeErrCode(w, http.StatusForbidden, codeMessagingWriteNeedsDevice, errMessagingWriteNeedsDevice)

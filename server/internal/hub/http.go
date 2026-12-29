@@ -2557,6 +2557,16 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		AfterSeq      int             `json:"after_seq"`
 		Manual        bool            `json:"manual"` // seen: the user pressed Mark as read (#7356)
 		ObservedAt    time.Time       `json:"observed_at,omitzero"`
+		// interaction_seen: occurrence, surface and engagement for XR display confirmation (headset_presence.go).
+		CreatedAt  time.Time `json:"created_at"`
+		Surface    string    `json:"surface"`
+		Engagement string    `json:"engagement"`
+		// wearing_state: XR headset presence heartbeat (headset_presence.go).
+		State      string `json:"state"`
+		CanPresent bool   `json:"can_present"`
+		Seq        int64  `json:"seq"`
+		TTLMS      int64  `json:"ttl_ms"`
+		Source     string `json:"source"`
 
 		RequestID      string `json:"request_id"`
 		LocalMachineID string `json:"local_machine_id"`
@@ -2750,8 +2760,15 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 			h.markSeen(m.cfg.ID, msg.SessionID, msg.Manual, msg.ObservedAt)
 		}
 	case "interaction_seen":
-		if c.role == roleFull && !c.runtimeCLI && msg.InteractionID != "" {
-			h.markInteractionSeen(msg.InteractionID)
+		if msg.InteractionID != "" {
+			h.xrOnInteractionSeen(c, msg.InteractionID, msg.CreatedAt, msg.Surface, msg.Engagement)
+			if c.role == roleFull && !c.runtimeCLI {
+				h.markInteractionSeen(msg.InteractionID)
+			}
+		}
+	case "wearing_state":
+		if (c.role == roleFull || c.role == "") && !c.runtimeCLI {
+			h.onXRWearingState(c, xrWearingState{State: msg.State, CanPresent: msg.CanPresent, Seq: msg.Seq, TTLMS: msg.TTLMS, Source: msg.Source})
 		}
 	case "tool_result":
 		if c.role != roleFull {

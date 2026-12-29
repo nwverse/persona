@@ -15,13 +15,14 @@ import (
 // clientMeta is what a client says about itself in client_hello. A zero value is a legacy iOS client.
 // All access is protected by client.mu; identity here never replaces the authenticated device or role.
 type clientMeta struct {
-	DeviceID       string          `json:"device_id"`
-	Instance       string          `json:"instance"`
-	Platform       string          `json:"platform"`
-	Version        string          `json:"version"`
-	Build          json.RawMessage `json:"build"`
-	ClientProtocol int             `json:"client_protocol"`
-	MinHubProtocol int             `json:"min_hub_protocol"`
+	DeviceID         string          `json:"device_id"`
+	Instance         string          `json:"instance"`
+	Platform         string          `json:"platform"`
+	DeviceFormFactor string          `json:"device_form_factor"`
+	Version          string          `json:"version"`
+	Build            json.RawMessage `json:"build"`
+	ClientProtocol   int             `json:"client_protocol"`
+	MinHubProtocol   int             `json:"min_hub_protocol"`
 	// Locale: the interface language the client shows (zh-Hans / en / ja, docs/protocol/i18n.md); kept when a later hello omits it.
 	Locale string `json:"locale"`
 	OS     struct {
@@ -37,6 +38,7 @@ type clientMeta struct {
 
 func (meta *clientMeta) fillVersion(previous clientMeta) {
 	meta.Platform = cmp.Or(meta.Platform, previous.Platform)
+	meta.DeviceFormFactor = cmp.Or(meta.DeviceFormFactor, previous.DeviceFormFactor)
 	meta.Version = cmp.Or(meta.Version, previous.Version)
 	meta.ClientProtocol = cmp.Or(meta.ClientProtocol, previous.ClientProtocol)
 	meta.MinHubProtocol = cmp.Or(meta.MinHubProtocol, previous.MinHubProtocol)

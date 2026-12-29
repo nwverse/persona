@@ -67,6 +67,7 @@ func interactionResolvedEvent(ix proto.Interaction) proto.InteractionResolvedEve
 // classifier to inspect. Pass their display-only identity explicitly so both
 // live delivery and event-log replay retain the approval_mirrors capability fence.
 func (h *Hub) broadcastInteractionResolved(ix proto.Interaction, event proto.InteractionResolvedEvent) {
+	h.xrEndLease(ix.ID, ix.CreatedAt) // a resolved/withdrawn card ends its XR alert lease without ringing the phone
 	b, err := json.Marshal(event)
 	if err != nil {
 		return
@@ -1054,6 +1055,9 @@ func (h *Hub) fleetRoutesRelayed(api *http.ServeMux) {
 		var res proto.Resolution
 		if err := json.Unmarshal(body, &res); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if !h.voiceL2Gate(w, r, r.PathValue("id"), res, body) { // voice may never approve/send L2 actions (headset_presence.go)
 			return
 		}
 		r, ok := h.handoffGate(w, r, r.PathValue("id"), res) // who may approve a hand-off card (secret_handoff.go)

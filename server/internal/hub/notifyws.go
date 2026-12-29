@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -178,7 +179,11 @@ func (h *Hub) notifyDecideFor(owner, notificationID, machineID, machine, session
 	wants := pushWants{Kind: "input"}
 	sum := sha256.Sum256([]byte("todo_decide\x00" + todo.ID))
 	policy := pushPolicy{kind: assistantwire.NotifyDecide, level: assistantwire.LevelP0, relatedKey: key, notificationID: notificationID, title: title, body: text, gateClass: assistantwire.PushGateDecision}
-	return h.notifyAcrossTransports(owner, "assistant", build, policy, "td_"+hex.EncodeToString(sum[:12]), card, wants).held
+	collapse := "td_" + hex.EncodeToString(sum[:12])
+	if h.xrNotifyDecide(owner, card, build, policy, collapse, wants.fn(), wants.quiet()) {
+		return ""
+	}
+	return h.notifyAcrossTransports(owner, "assistant", build, policy, collapse, card, wants).held
 }
 
 func (h *Hub) notifyInteractionFor(owner, notificationID string, ix proto.Interaction, machine string, linkCovered bool, level, key, depth, track string, gateClass assistantwire.PushGateClass) (out pushOutcome) {
@@ -216,12 +221,21 @@ func (h *Hub) notifyInteractionFor(owner, notificationID string, ix proto.Intera
 		fn = alertWanted(fn, linkCovered && h.linkDesktopOnline(owner))
 	}
 	policy := pushPolicy{kind: assistantwire.NotifyInput, level: level, relatedKey: key, notificationID: notificationID, title: summary, depth: depth, track: track, gateClass: gateClass}
+	if out, taken := h.xrNotifyInteraction(owner, ix, build, policy, fn, quiet, only, features); taken {
+		return out
+	}
 	selected, reachable, held, tracker, burstRes := h.push.sendCardTracked(owner, policy, build, ix.ID, fn, quiet, only, true, h.pushZeroAccepted)
 	return h.finishNotify(owner, "interaction", build, fn, quiet, selected, reachable, held, tracker, burstRes, features...)
 }
 
 // notifyWSFrom applies per-device preferences to sockets, offline rings and Web Push.
 func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(NotifyPrefs) bool, rule quietRule, required ...string) wsReach {
+	return h.notifyWSFromFiltered(manager, kind, build, wants, rule, notifyRecipientFilter{}, required...)
+}
+
+// notifyWSFromFiltered is notifyWSFrom limited to the recipients pick accepts (XR headset-first arbitration,
+// headset_presence.go). The zero pick keeps every recipient, exactly as notifyWSFrom.
+func (h *Hub) notifyWSFromFiltered(manager, kind string, build localized, wants func(NotifyPrefs) bool, rule quietRule, pick notifyRecipientFilter, required ...string) wsReach {
 	msgs := map[i18n.Lang]map[string]any{}
 	msgIn := func(l i18n.Lang) map[string]any {
 		if m, ok := msgs[l]; ok {
@@ -271,6 +285,7 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 	}
 	var reach wsReach
 	web := h.push.webPusher()
+	activeXR := h.xrActiveHeadsetClient() // a wearing headset only; an off_head/expired headset lets the phone take the alert
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	capability := ""
@@ -279,14 +294,33 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 	}
 	replaySockets := map[string]bool{}
 	for c := range h.clients {
+		if pick.acceptClient != nil && !pick.acceptClient(c) {
+			continue
+		}
+		if pick.acceptClient == nil && c.isXRHeadset() && c != activeXR {
+			continue
+		}
 		if c.takesNotify(capability) && c.has(proto.FeatureNotifyReplay) {
 			replaySockets[c.device] = true
 		}
 	}
 	pending := h.notifyRingCandidates(capability, replaySockets)
+	if pick.noRings || pick.acceptDevice != nil {
+		for device := range pending {
+			if pick.noRings || pick.acceptDevice != nil && !pick.acceptDevice(device) {
+				delete(pending, device)
+			}
+		}
+	}
 	live := map[string]bool{} // devices whose ws_notify socket accepted this event
 	for c := range h.clients {
 		if !c.takesNotify(capability) {
+			continue
+		}
+		if pick.acceptClient != nil && !pick.acceptClient(c) {
+			continue
+		}
+		if pick.acceptClient == nil && c.isXRHeadset() && c != activeXR {
 			continue
 		}
 		event := pending[c.device]
@@ -330,6 +364,13 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 		}
 	}
 	browsers := web.list()
+	if pick.noWeb {
+		browsers = nil
+	} else if pick.acceptDevice != nil {
+		browsers = slices.DeleteFunc(slices.Clone(browsers), func(s webSub) bool {
+			return !pick.acceptDevice(s.Device) && (s.Credential == "" || !pick.acceptDevice(s.Credential))
+		})
+	}
 	var open map[string]bool
 	if len(browsers) != 0 {
 		open = h.openWebDevicesLocked()
@@ -393,6 +434,9 @@ func notifyMessage(kind string, payload map[string]any) map[string]any {
 		if value, ok := payload[key]; ok {
 			msg[key] = value
 		}
+	}
+	if kind == "interaction" {
+		msg["proactive_surface"] = "card"
 	}
 	return msg
 }
