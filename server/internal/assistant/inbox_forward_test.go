@@ -1157,8 +1157,7 @@ func TestInboxTodoForwardLedgerFailureWakesNeedsUserSupervisor(t *testing.T) {
 				defer s.supervise.mu.Unlock()
 				n := 0
 				for _, p := range s.supervise.pending {
-					if p.Kind == sigNeedsUserExternalInfo && p.Inbox != nil && p.Inbox.Item == it.ID &&
-						strings.HasPrefix(p.Key, "inbox:"+it.ID+"@") {
+					if p.Inbox != nil && p.Inbox.Item == it.ID {
 						n++
 					}
 				}
@@ -1189,10 +1188,25 @@ func TestInboxTodoForwardLedgerFailureWakesNeedsUserSupervisor(t *testing.T) {
 				t.Fatalf("first pass: %d distinct executor messages, want 1", got)
 			}
 
+			if !bound {
+				// The first pass left the item unlinked because the record write failed; bind it and let the ordinary
+				// supervisor pass see the same item. Its wake must replace the forward wake, not add a second one.
+				s.inbox.Hold()
+				it.Agent.TodoID = todo.ID
+				s.inbox.Release()
+				s.superviseInbox(ctx, []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+				if n := wakes(); n != 1 {
+					t.Fatalf("supervisor pass after rebind: %d wakes for the item, want the same single one", n)
+				}
+				if got := clientIDs(); got != 1 {
+					t.Fatalf("supervisor pass after rebind: %d distinct executor messages, want 1", got)
+				}
+			}
+
 			ledger.mu.Lock()
 			ledger.failPut = false
 			ledger.mu.Unlock()
-			s.forwardInboxToTodos(ctx) // ledger written; normal path links the item and emits the same key
+			s.forwardInboxToTodos(ctx) // ledger written; normal path emits the same key
 			if n := wakes(); n != 1 {
 				t.Fatalf("second pass: %d supervisor wakes, want the same single deduplicated one", n)
 			}
