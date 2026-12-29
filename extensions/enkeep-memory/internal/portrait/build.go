@@ -1255,10 +1255,11 @@ func hydrateQuotesForClaim(st *store.State, evIDs []string, n int) []PortraitQuo
 				continue
 			}
 			pq := PortraitQuote{
-				Text:   cleaned,
-				Ref:    ev.Ref,
-				Day:    ev.Day,
-				Source: ev.Source,
+				Text:     cleaned,
+				Ref:      ev.Ref,
+				Day:      ev.Day,
+				Source:   ev.Source,
+				Evidence: ev,
 			}
 			if idx, dup := seenNorm[nq]; dup {
 				// Keep the higher-priority tier or newer day for the same normalized quote.
@@ -1887,4 +1888,24 @@ func clipRunesSentence(s string, n int) string {
 func EntryMayClaim(st *store.State, e *entry.Entry, lang string) bool {
 	_, _, _, ok := claimFromEntry(st, e, lang)
 	return ok
+}
+
+// ResolveQuoteEvidence matches a displayed portrait quote through the same cleaning,
+// 180-rune clipping, direct/member traversal and deduplication used to generate it.
+func ResolveQuoteEvidence(st *store.State, evIDs []string, q PortraitQuote) (entry.Evidence, bool) {
+	want := norm.Q(cleanLine(clipRunes(q.Text, 180)))
+	if want == "" {
+		return entry.Evidence{}, false
+	}
+	for _, pq := range hydrateQuotesForClaim(st, evIDs, 1_000_000) {
+		if norm.Q(pq.Text) != want || (q.Ref != "" && pq.Ref != q.Ref) {
+			continue
+		}
+		ev := pq.Evidence
+		if ev.Ref == "" {
+			ev = entry.Evidence{Source: pq.Source, Ref: pq.Ref, Day: pq.Day, Role: "unverified"}
+		}
+		return ev, true
+	}
+	return entry.Evidence{}, false
 }

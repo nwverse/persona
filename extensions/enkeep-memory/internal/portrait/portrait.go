@@ -208,6 +208,8 @@ type PortraitQuote struct {
 	Ref    string `json:"ref,omitempty"`
 	Day    string `json:"day,omitempty"`
 	Source string `json:"source,omitempty"`
+	// Evidence carries the non-persisted speaker/provenance used by page rendering.
+	Evidence entry.Evidence `json:"-"`
 }
 
 // BioSentence binds one sentence of BioOverview to the 1-3 confirmed general claim IDs that support it.

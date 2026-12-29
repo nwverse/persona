@@ -169,7 +169,6 @@ func (a *app) facetPage(t tr, st *store.State, s page) ([]wire.Section, *wire.Fi
 	filter := &wire.Filter{Name: "facet", Title: t.s("方面", "Facet"), Choices: choices, Value: string(f), Action: wire.Action{ID: "facet"}}
 	exits := exitIndex(a.exitsDir())
 	back := s
-	back.Open = ""
 	var out []wire.Section
 	head := []wire.Component{}
 	var typeRow *wire.Component
@@ -274,7 +273,6 @@ func (a *app) deletedPage(t tr, st *store.State, s page) []wire.Section {
 		}
 	}
 	back := s
-	back.Open = ""
 	out := []wire.Section{{Items: []wire.Component{
 		text(t.s("已删除的记忆", "Deleted memories")),
 		secondary(t.s("删掉的留着记号，同样的内容再抽出来会直接丢掉；打开一条可以恢复。", "Deleted entries leave a mark; open one to restore it.")),
@@ -546,7 +544,6 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 			continue
 		}
 		back := state
-		back.Open = ""
 		title := group.title + t.f("（%d）", " (%d)", len(related))
 		v.Sections = append(v.Sections, pagedEntrySections(t, related, state, back, nil, title, group.scope, 40)...)
 	}
@@ -1274,7 +1271,7 @@ func cardPartMatches(e *entry.Entry, filter string) bool {
 	case "reported":
 		return e.ReportedOnly
 	default:
-		return e.Part == filter
+		return !e.ReportedOnly && e.Part == filter
 	}
 }
 
@@ -1415,10 +1412,10 @@ func (a *app) cardPage(t tr, st *store.State, s page, who string) *wire.View {
 			entry.PartFact: {"事实", "fact"}, entry.PartInferred: {"推断（仅供参考）", "inferred, for reference"},
 			entry.PartUserEval: {"你的评价", "your evaluation"}, entry.PartCommitment: {"承诺", "commitment"},
 		}
-		if e.ReportedOnly {
-			r.Subtitle = t.s("他人转述", "reported by others") + " · " + r.Subtitle
-		} else if n := partNames[e.Part]; n[0] != "" {
-			r.Subtitle = t.s(n[0], n[1]) + " · " + r.Subtitle
+		if !e.ReportedOnly {
+			if n := partNames[e.Part]; n[0] != "" {
+				r.Subtitle = t.s(n[0], n[1]) + " · " + r.Subtitle
+			}
 		}
 		if dim := t.peopleDimLabel(e.Type); dim != e.Type && dim != t.fieldLabel(e.Type) {
 			r.Subtitle = dim + " · " + r.Subtitle

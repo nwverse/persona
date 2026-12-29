@@ -603,23 +603,46 @@ func (a *app) runPage(s page) *wire.View {
 }
 
 func pushFrom(dest, from page) page {
-	depth := 1
-	for p := &from; p.From != nil && depth < 8; p = p.From {
-		depth++
+	var chain []page
+	for p := &from; p != nil && len(chain) < 8; p = p.From {
+		chain = append(chain, *p)
 	}
-	if depth >= 8 {
-		from.From = nil
+	if len(chain) == 8 {
+		chain = chain[:7] // keep the seven nearest layers; drop only the oldest.
 	}
-	dest.From = &from
+	for i := len(chain) - 1; i >= 0; i-- {
+		if i == len(chain)-1 {
+			chain[i].From = nil
+		} else {
+			chain[i].From = &chain[i+1]
+		}
+	}
+	if len(chain) > 0 {
+		dest.From = &chain[0]
+	}
 	return dest
+}
+
+func popPage(s *page) bool {
+	if s == nil || s.From == nil {
+		return false
+	}
+	prev := *s.From
+	*s = prev
+	return true
+}
+
+var browsingActions = map[string]bool{
+	"facet": true, "facet:chart": true, "check": true,
+	"people:search": true, "entry:search": true, "card:search": true, "card:filter": true,
 }
 
 func isReadOnlyPageAction(act string) bool {
 	switch act {
-	case "", "tab", "back", "facet", "facet:chart", "check", "people:search", "entry:search", "card:search":
+	case "", "tab", "back":
 		return true
 	}
-	return isAnyPagerAction(act) || isRulebookAction(act) || isReviewBrowseAction(act)
+	return browsingActions[act] || browsingPageSize(pagerScope(act)) > 0 || isRulebookAction(act) || isReviewBrowseAction(act)
 }
 
 func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult, error) {
@@ -681,8 +704,7 @@ func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionRes
 		s.Batch, s.BID, s.TID, s.BatchAct, s.ReturnGroup, s.BaseSub = "", "", "", "", "", ""
 		s = page{Tab: tab}
 	case act == "back":
-		if s.From != nil {
-			s = *s.From
+		if popPage(&s) {
 			break
 		}
 		switch {
@@ -726,7 +748,7 @@ func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionRes
 		toast = "记下了"
 	case strings.HasPrefix(act, "own:"):
 		toast, err = c.Own(strings.TrimPrefix(s.Open, "e:"), strings.TrimPrefix(act, "own:"), r.Values["text"])
-		if err == nil && strings.HasSuffix(act, ":delete") {
+		if err == nil && strings.HasSuffix(act, ":delete") && !popPage(&s) {
 			s.Open = ""
 		}
 	case act == "ack":

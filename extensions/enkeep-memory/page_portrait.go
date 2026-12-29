@@ -331,24 +331,12 @@ func (a *app) portraitClaimPage(t tr, st *store.State, id string, states ...page
 	}
 	v.Sections = append(v.Sections, wire.Section{Title: t.s("操作", "Actions"), Items: acts})
 
-	byRef := map[string]entry.Evidence{}
-	if st != nil {
-		for _, eid := range cl.EvidenceIDs {
-			if e := st.Entries[eid]; e != nil {
-				for _, ev := range entryEvidence(st, e) {
-					if ev.Ref != "" {
-						byRef[ev.Ref+"\x00"+st.QuoteOf(ev)] = ev
-					}
-				}
-			}
-		}
-	}
 	var evidence []entry.Evidence
 	for _, q := range cl.Quotes {
 		if strings.TrimSpace(q.Text) == "" {
 			continue
 		}
-		ev, ok := byRef[q.Ref+"\x00"+q.Text]
+		ev, ok := portrait.ResolveQuoteEvidence(st, cl.EvidenceIDs, q)
 		if !ok {
 			ev = entry.Evidence{Source: q.Source, Ref: q.Ref, Day: q.Day, Role: "unverified"}
 		}
@@ -357,11 +345,15 @@ func (a *app) portraitClaimPage(t tr, st *store.State, id string, states ...page
 	}
 	v.Sections = append(v.Sections, evidenceSections(t, st, evidence, evidenceOffset, t.s("原话出处", "Original quotes"))...)
 
+	back := page{Tab: tabFacets, Facet: string(entry.People)}
+	if len(states) > 0 {
+		back = states[0]
+	}
 	if len(cl.EvidenceIDs) > 0 && st != nil {
 		var refs []wire.Component
 		for _, eid := range cl.EvidenceIDs {
 			if e := st.Entries[eid]; e != nil {
-				refs = append(refs, entryRow(t, e, nil, page{Tab: tabFacets, Facet: string(e.Facet)}))
+				refs = append(refs, entryRow(t, e, nil, back))
 				if len(refs) >= 10 {
 					break
 				}

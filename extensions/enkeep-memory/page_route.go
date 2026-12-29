@@ -56,7 +56,7 @@ func (a *app) v4Open(ctx context.Context, t tr, s page) *wire.View {
 	case s.Open == "ledger":
 		return a.ledgerPageCtx(ctx, t, st)
 	case strings.HasPrefix(s.Open, "lr:"):
-		return a.ledgerRulePage(t, st, strings.TrimPrefix(s.Open, "lr:"))
+		return a.ledgerRulePage(t, st, strings.TrimPrefix(s.Open, "lr:"), s)
 	case s.Open == "people:manage":
 		return a.peopleManagePage(t, st)
 	case s.Open == "manage":
