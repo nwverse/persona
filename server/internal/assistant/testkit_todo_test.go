@@ -786,13 +786,7 @@ func directionEnv(t *testing.T, st *memStore) *todoEventEnv {
 }
 
 func (e *todoEventEnv) title(id, title string) {
-	b := &e.s.titles
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !e.s.titlesLocked(context.Background()) {
-		e.t.Fatal("titles not readable")
-	}
-	b.m[id] = &convTitle{MachineID: "m", Title: title, By: titleByUser, Started: time.Now()}
+	e.s.titleSet("m", id, title, titleByUser)
 }
 
 func (e *todoEventEnv) leaders(ids ...string) {
@@ -3304,7 +3298,7 @@ func waitForTodoRelayDrain(t testing.TB, s *Service) {
 		r := &s.relays
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		for to := range r.draining {
+		for to := range r.sending.All() {
 			if q := r.st.Queue[to]; len(q) > 0 && q[0].TodoDeliveryID != "" {
 				return false
 			}

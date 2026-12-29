@@ -175,7 +175,7 @@ func (s *Service) workTurnEnded(ctx context.Context, machine, sid string) {
 	}
 	s.wakeWaitersOn(machine, sid)
 	// On a timer: a goroutine asleep through the window would hold a stack per pending turn end (#2472).
-	s.afterTurnCompletion(settleOf(s.triageCfg(ctx)), func() { s.workTurnSettled(ctx, machine, sid) })
+	s.fleet.delayer.arm(settleOf(s.triageCfg(ctx)), func() { s.workTurnSettled(ctx, machine, sid) })
 }
 
 // workTurnSettled checks the turn after the settle window.
@@ -211,6 +211,7 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 			tried := triedTurn{turn: c.UpdatedAt, at: time.Now()}
 			if was, ok := s.work.tried[k]; ok && sameTurn(c, was.turn) {
 				tried.read = was.read
+				tried.modelFailed = was.modelFailed // a retry that cannot finish leaves the failed attempt retryable
 			}
 			s.work.tried[k] = tried
 		})
@@ -221,13 +222,17 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 		}
 		return
 	}
-	var revisitSettle, modelFailed bool
+	var revisitSettle, modelFailed, triaged bool
 	defer func() {
 		s.work.mu.Lock()
 		delete(s.work.triaging, k)
 		delete(s.work.generation, k)
 		if t, ok := s.work.tried[k]; ok && sameTurn(c, t.turn) {
-			t.modelFailed = modelFailed
+			if triaged {
+				t.modelFailed = false // a saved result clears the failed attempt
+			} else if modelFailed {
+				t.modelFailed = true
+			}
 			if e := s.work.entries[k]; e != nil && sameTurn(c, e.TurnAt) {
 				t.read = nil // a settled turn no longer needs its cached transcript
 			}
@@ -394,16 +399,19 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 		if !s.putTriageWork(e, generation) {
 			return
 		}
+		triaged = true
 	} else if tryBackup || stoppedOnTransientRateLimit(c, e.Work) {
 		if !s.putTriageWork(e, generation) {
 			return
 		}
+		triaged = true
 		if tryBackup {
 			s.tryGatewayFallback(ctx, machine, c)
 		}
 		s.settleRateLimitStop(ctx, c, e)
 	} else {
 		s.putWork(ctx, e)
+		triaged = true
 	}
 	if personWait && backgroundRunning(c) {
 		// Its turn end was put off for the background work (taskAgentSettled): settle it now that its state says why

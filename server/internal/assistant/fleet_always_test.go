@@ -625,7 +625,7 @@ func TestReportOnlyStopDedupesWithoutMarkingHooks(t *testing.T) {
 }
 func TestDecorateTodosConversationWork(t *testing.T) {
 	s := &Service{}
-	s.todos.todos = map[string]*Todo{"t1": {Origin: "conv"}}
+	s.accept, s.todos.todos = newAcceptance(s), map[string]*Todo{"t1": {Origin: "conv"}}
 	rows := []proto.Session{{SessionID: "conv", Subagents: []proto.Subagent{{Running: true}}}}
 	s.decorateTodos("machine", rows)
 	s.decorateConversationWork("machine", rows)
@@ -655,5 +655,5 @@ func (s *Service) completionChildrenRunning(machine string, root proto.Session) 
 }
 
 func (s *Service) stopDuplicate(machine, sid string) bool {
-	return s.fleet.stopSigs.StopDuplicate(machine, sid)
+	return s.fleet.done.FinishedDuplicate(machine, proto.Session{SessionID: sid})
 }

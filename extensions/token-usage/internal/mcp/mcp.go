@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/token-usage/internal/budget"
 	"github.com/nwverse/persona-extensions/extensions/token-usage/internal/store"
+	"github.com/nwverse/persona-extensions/extensions/token-usage/internal/usage"
 )
 
 const (
@@ -37,8 +38,8 @@ type Tool struct {
 }
 
 func usageRangeProp() map[string]any {
-	return enumProp("Use month_to_date for this month through today and last_month for the previous calendar month in the reporting time zone. 30d is a rolling window.",
-		[]string{"today", "7d", "30d", monthToDate, lastMonth})
+	return enumProp("Use yesterday for the previous calendar day, month_to_date for this month through today and last_month for the previous month in the reporting time zone. 30d is a rolling window.",
+		[]string{"today", yesterday, "7d", "30d", monthToDate, lastMonth})
 }
 
 func usageFilterProp() map[string]any {
@@ -57,10 +58,11 @@ func Tools() []Tool {
 				"filter":   usageFilterProp(),
 				"group_by": enumProp("Return just this breakdown", []string{"model", "machine", "launcher", "day"}),
 			}, "range")},
-		{Name: "usage_top", Read: true, About: "Rank recorded token usage by model, machine or launcher. Use usage_summary for all ties.",
+		{Name: "usage_top", Read: true, About: "Rank models, machines or launchers by recorded counts in the selected period. Use usage_summary for all groups and usage_changes for differences between periods.",
 			Schema: object(map[string]any{
 				"range":  usageRangeProp(),
 				"filter": usageFilterProp(),
+				"metric": enumProp("Rank by total tokens (default), input, output, cache writes, cache reads or request count. Equal counts sort by name.", usage.ChangeMetrics()),
 				"dim":    enumProp("Rank by this dimension", []string{"model", "machine", "launcher"}),
 				"n":      map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum entries to return (default 8)"},
 			}, "range", "dim")},

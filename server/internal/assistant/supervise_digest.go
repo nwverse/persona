@@ -1030,7 +1030,7 @@ type supersedingDigest struct {
 // Blocked: a withdrawn, tried, or doubtful supervision relay still owns the outcome of its original send. drainRelays
 // reconciles and removes it before a replacement can replay any of the same signals under a new message id (#5732).
 func (r supersedingDigest) Blocked(m relayMsg) bool {
-	return m.unresolvedSupervision() || m.Tool == superviseTool && !r.s.relays.doubted[relayMsgID(r.to, m)].IsZero()
+	return m.unresolvedSupervision() || m.Tool == superviseTool && r.s.relays.tries.InDoubt(relayMsgID(r.to, m))
 }
 
 func (r supersedingDigest) Over(m relayMsg) (relayMsg, bool) {
@@ -1300,7 +1300,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		return prompts.SuperviseEntry{}, false, false
 	}
 	var estimateBrief *TaskBrief
-	var outageRecoveryText string
+	var outageRecoveryText, needs string
 	switch g.Kind {
 	case sigParkedSummary:
 		r := v.parking()
@@ -1410,8 +1410,19 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false, false
 		}
 	case sigNeedsYou:
-		if !s.taskWaits(ctx, t) {
-			return prompts.SuperviseEntry{}, false, false // answered meanwhile
+		if t.Quiet {
+			needs = supervisequeue.WaitingCards(s.fleet.activeCardViews(), time.Now(), func(machine, session string) bool {
+				_, linked := findActiveLinkedAgent(t, machine, session)
+				return linked
+			}, noticeAsk)
+		}
+		if needs == "" && (strings.HasPrefix(g.Key, "ask@") || !s.taskWaits(ctx, t)) {
+			return prompts.SuperviseEntry{}, false, false
+		}
+		if !t.Quiet {
+			s.supervise.mu.Lock()
+			needs = cmp.Or(g.Ask, s.supervise.asks[t.ID])
+			s.supervise.mu.Unlock()
 		}
 	case sigDecide:
 		if g.Unreachable {
@@ -1637,7 +1648,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{ID: t.ID, Kind: g.Kind, Title: s.privateSpaceName(ctx), Detail: g.Kind, SupervisorGone: g.Unreachable}, true, false
 		}
 	}
-	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: g.Kind, Detail: g.Detail, Minutes: g.Minutes, DoneWhen: v.DoneWhen,
+	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: g.Kind, Detail: g.Detail, Minutes: g.Minutes, DoneWhen: v.DoneWhen, Ask: needs,
 		Round: v.Round, Link: todoLink(web, t.ID), Quiet: t.Quiet, DriftCheck: driftCheck, UserStopped: g.UserStopped}
 	if g.Kind == sigOutageRecovery {
 		e.Detail = ""
@@ -1772,13 +1783,6 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		in := *g.Inbox
 		e.Inbox = &in
 	}
-	b := &s.supervise
-	b.mu.Lock()
-	e.Ask = cmp.Or(g.Ask, b.asks[t.ID])
-	b.mu.Unlock()
-	if g.Kind != sigNeedsYou {
-		e.Ask = ""
-	}
 	if g.Kind == sigAllStopped || len(g.Unlinked) > 0 {
 		// An unlinked terminal has no verified reply: its listed preview can be from an earlier binding.
 		return e, true, false
@@ -1899,8 +1903,8 @@ func (s *Service) originDisplayName(ctx context.Context, cfg Settings, id string
 			return name
 		}
 	}
-	if titles, ok := s.conversationTitles(); ok {
-		if title := strings.TrimSpace(titles[id].title); title != "" {
+	if titles, ok := s.titles.Snapshot(); ok {
+		if title := strings.TrimSpace(titles[id].Title()); title != "" {
 			return title
 		}
 	}
