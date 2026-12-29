@@ -48,6 +48,9 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		return toast, true, err
 	}
 	c := a.c
+	if fn := browsingActions[act]; fn != nil {
+		return fn(a, s, values, t)
+	}
 	switch {
 	case browsingPageSize(pagerScope(act)) > 0:
 		scope := pagerScope(act)
@@ -57,27 +60,6 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		}
 		current := fmt.Sprint(s.Pos[scope])
 		s.Pos[scope] = parseOffset(pagerTarget(current, values, strings.HasSuffix(act, ":next"), size))
-		return "", true, nil
-	case act == "facet":
-		*s = page{Tab: tabFacets, Facet: values["facet"]}
-		return "", true, nil
-	case act == "facet:chart":
-		mode := chartModeCount
-		if values["chart_mode"] == chartModeShare {
-			mode = chartModeShare
-		}
-		*s = page{Tab: tabFacets, Class: mode}
-		return "", true, nil
-	case act == "check":
-		*s = page{Tab: tabCheck, Check: values["check"]}
-		return "", true, nil
-	case act == "card:filter":
-		s.PartFilter = values["part"]
-		s.Pos = nil
-		return "", true, nil
-	case act == "people:search" || act == "entry:search" || act == "card:search":
-		s.Query = strings.TrimSpace(values["q"])
-		s.Pos, s.FB = nil, ""
 		return "", true, nil
 	}
 	write := func(f func(st *store.State) (bool, error)) error {

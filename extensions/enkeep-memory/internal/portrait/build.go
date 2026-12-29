@@ -1892,12 +1892,12 @@ func EntryMayClaim(st *store.State, e *entry.Entry, lang string) bool {
 
 // ResolveQuoteEvidence matches a displayed portrait quote through the same cleaning,
 // 180-rune clipping, direct/member traversal and deduplication used to generate it.
-func ResolveQuoteEvidence(st *store.State, evIDs []string, q PortraitQuote) (entry.Evidence, bool) {
+func ResolveQuoteEvidence(st *store.State, cl PortraitClaim, q PortraitQuote) (entry.Evidence, bool) {
 	want := norm.Q(cleanLine(clipRunes(q.Text, 180)))
 	if want == "" {
 		return entry.Evidence{}, false
 	}
-	for _, pq := range hydrateQuotesForClaim(st, evIDs, 1_000_000) {
+	for _, pq := range hydrateQuotesForClaim(st, claimLookupIDs(cl), 1_000_000) {
 		if norm.Q(pq.Text) != want || (q.Ref != "" && pq.Ref != q.Ref) {
 			continue
 		}

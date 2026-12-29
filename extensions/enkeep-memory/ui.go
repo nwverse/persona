@@ -632,9 +632,36 @@ func popPage(s *page) bool {
 	return true
 }
 
-var browsingActions = map[string]bool{
-	"facet": true, "facet:chart": true, "check": true,
-	"people:search": true, "entry:search": true, "card:search": true, "card:filter": true,
+type browsingAction func(a *app, s *page, values map[string]string, t tr) (string, bool, error)
+
+var browsingActions = map[string]browsingAction{
+	"facet": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
+		*s = page{Tab: tabFacets, Facet: v["facet"]}
+		return "", true, nil
+	},
+	"facet:chart": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
+		mode := chartModeCount
+		if v["chart_mode"] == chartModeShare {
+			mode = chartModeShare
+		}
+		*s = page{Tab: tabFacets, Class: mode}
+		return "", true, nil
+	},
+	"check": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
+		*s = page{Tab: tabCheck, Check: v["check"]}
+		return "", true, nil
+	},
+	"people:search": browseSearch, "entry:search": browseSearch, "card:search": browseSearch,
+	"card:filter": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
+		s.PartFilter, s.Pos = v["part"], nil
+		return "", true, nil
+	},
+}
+
+func browseSearch(_ *app, s *page, values map[string]string, _ tr) (string, bool, error) {
+	s.Query = strings.TrimSpace(values["q"])
+	s.Pos, s.FB = nil, ""
+	return "", true, nil
 }
 
 func isReadOnlyPageAction(act string) bool {
@@ -642,7 +669,7 @@ func isReadOnlyPageAction(act string) bool {
 	case "", "tab", "back":
 		return true
 	}
-	return browsingActions[act] || browsingPageSize(pagerScope(act)) > 0 || isRulebookAction(act) || isReviewBrowseAction(act)
+	return browsingActions[act] != nil || browsingPageSize(pagerScope(act)) > 0 || isRulebookAction(act) || isReviewBrowseAction(act)
 }
 
 func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult, error) {

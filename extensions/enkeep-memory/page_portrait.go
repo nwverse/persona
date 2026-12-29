@@ -336,7 +336,7 @@ func (a *app) portraitClaimPage(t tr, st *store.State, id string, states ...page
 		if strings.TrimSpace(q.Text) == "" {
 			continue
 		}
-		ev, ok := portrait.ResolveQuoteEvidence(st, cl.EvidenceIDs, q)
+		ev, ok := portrait.ResolveQuoteEvidence(st, *cl, q)
 		if !ok {
 			ev = entry.Evidence{Source: q.Source, Ref: q.Ref, Day: q.Day, Role: "unverified"}
 		}
