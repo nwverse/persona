@@ -120,14 +120,19 @@ it.each([["/persona", 1], ["/settings", 0]] as const)(
 
     vi.doMock("./App", () => ({ App: () => null }));
     vi.doMock("./lib/error-reports-start", () => ({ startDiagnostics: () => {} }));
+    const committed = vi.fn();
+    vi.stubGlobal("__personaBootOk", committed);
     const main = import("./main");
     try {
       await Promise.race([called, main.then(() => { throw new Error("main finished without starting the catalog"); })]);
       expect(i18n.startI18n).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(document.querySelector("#root .boot-shell")).not.toBeNull());
+      expect(committed).not.toHaveBeenCalled();
       expect(posted.mock.calls.filter(([path]) => path === "/assistant?startup=1&view=main-route")).toHaveLength(expected);
     } finally {
       finishCatalog?.();
       await main;
+      await vi.waitFor(() => expect(committed).toHaveBeenCalled());
     }
   },
 );
