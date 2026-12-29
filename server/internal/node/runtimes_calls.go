@@ -926,8 +926,8 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 					return err
 				}
 				if enforceRO && h.agent() != agyAgent {
-					input.EnforceReadonly = true
-					input.Mode = h.enforcedReadonlyMode(launcher)
+					l, _ := h.launcherNamed(cmp.Or(launcher, h.helloLauncher()))
+					input.EnforceReadonly, input.Mode = true, runtimeextras.EnforcedReadonlyMode(h.agent(), l.PermissionModes)
 				}
 				if h.agent() == cursorAgent && n.state != nil {
 					row, hasRow := h.row(p.SessionID)
