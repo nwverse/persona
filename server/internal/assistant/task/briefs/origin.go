@@ -11,14 +11,10 @@ import (
 // ExternalSupervisionPrefix marks an outside supervisor's message prefix. TEMPORARY stopgap.
 const ExternalSupervisionPrefix = "<外部督办>" // i18n-ignore: the literal prefix of that message
 
-// nonIMOriginChannels are built-in or non-IM channel prefixes that never identify an external IM DM origin.
-var nonIMOriginChannels = []string{
-	channel.App,
-	channel.LarkAgent,
-	"web",
-	"voice",
-	"siri",
-	"watch",
+// isNonIMOriginChannel reports whether id is a built-in reserved non-IM channel prefix (every entry in
+// channel.Reserved other than channel.Feishu) that never identifies an external IM DM origin.
+func isNonIMOriginChannel(id string) bool {
+	return id != channel.Feishu && slices.Contains(channel.Reserved, id)
 }
 
 // OwnerAsked reports whether the owner themselves started the work described by b.
@@ -35,7 +31,7 @@ func KnownOriginChannels(views []channel.View) []string {
 		if v.Source != channel.SourcePlugin || v.Kind != channel.KindIM {
 			continue
 		}
-		if !channel.ValidID(v.ID) || slices.Contains(nonIMOriginChannels, v.ID) || slices.Contains(out, v.ID) {
+		if !channel.ValidID(v.ID) || isNonIMOriginChannel(v.ID) || slices.Contains(out, v.ID) {
 			continue
 		}
 		out = append(out, v.ID)
@@ -65,7 +61,7 @@ func ParseOriginChannel(clientMsgID string, known []string) (ch, msgID string) {
 		return "", ""
 	}
 	ch = channel.FromClientMsgID(trimmed, known)
-	if ch == "" || slices.Contains(nonIMOriginChannels, ch) {
+	if ch == "" || isNonIMOriginChannel(ch) {
 		return "", ""
 	}
 	msgID = strings.TrimSpace(strings.TrimPrefix(trimmed, ch+"-"))
@@ -110,7 +106,7 @@ func OriginChannel(b TaskBrief) (ch, msgID string) {
 	}
 	ch = strings.TrimSpace(b.Request.Channel)
 	msgID = strings.TrimSpace(b.Request.ChannelMessageID)
-	if ch == "" || slices.Contains(nonIMOriginChannels, ch) {
+	if ch == "" || isNonIMOriginChannel(ch) {
 		return "", ""
 	}
 	return ch, msgID
