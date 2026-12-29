@@ -137,8 +137,6 @@ func (d w123SendNowDeps) RefreshQueue(thread string) {
 	d.n.refreshAssistantCodexQueue(d.c, thread)
 }
 
-func (d w123SendNowDeps) NotifySessions() { d.n.notifySessions() }
-
 func (d w123SendNowDeps) SendNowDoubt(thread string) (submissionID, clientMsgID string, steerUnknown bool) {
 	d.c.mu.Lock()
 	defer d.c.mu.Unlock()
@@ -162,7 +160,7 @@ func (d w123SendNowDeps) SetSendNowDoubt(thread, submissionID, clientMsgID strin
 
 // assistantCodexEditQueue applies the same keep-index contract as
 // assistantEditQueue against the Codex persistent queue: omitted entries are
-// deleted by stable submission ID only after a matching revision.
+// deleted by stable submission ID after validating the client snapshot.
 func (n *Node) assistantCodexEditQueue(ctx context.Context, p *assistantProc, keep []int, expected []string, revision string) (proto.QueueEdit, error) {
 	c := p.cx
 	if c == nil {
@@ -174,5 +172,9 @@ func (n *Node) assistantCodexEditQueue(ctx context.Context, p *assistantProc, ke
 	if thread == "" {
 		return proto.QueueEdit{}, refusal("nothing_queued", "nothing is queued for the conversation any more", nil)
 	}
-	return nodeassistant.CodexEditQueue(ctx, w123QueueCall(c), w123SendNowDeps{n: n, c: c, p: p}, thread, keep, expected, revision)
+	answer, err := nodeassistant.CodexEditQueue(ctx, w123QueueCall(c), w123SendNowDeps{n: n, c: c, p: p}, thread, keep, expected, revision)
+	if err == nil {
+		n.notifySessions()
+	}
+	return answer, err
 }

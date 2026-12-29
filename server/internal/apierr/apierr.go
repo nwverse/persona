@@ -915,7 +915,9 @@ var rpcFailureKeys = map[string]string{
 	"t3code_send_now_unchecked": "rpc-errors.t3code_send_now_unchecked",
 	"t3code_send_now_access":    "rpc-errors.t3code_send_now_access",
 	// queued messages edited where no pane takes the keys: a Claude in its desktop app, a background one (#12789)
-	"queue_edit_unsupported": "rpc-errors.queue_edit_unsupported",
+	"queue_edit_unsupported":             "rpc-errors.queue_edit_unsupported",
+	"queue_edit_in_doubt":                "rpc-errors.queue_edit_in_doubt",
+	"queue_attachment_identity_required": "rpc-errors.queue_attachment_identity_required",
 	// a new agent's worktree (#6115)
 	"not_a_repository":  "rpc-errors.not_a_repository",
 	"not_our_worktree":  "rpc-errors.not_our_worktree",

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
@@ -31,6 +32,9 @@ func wireEntry(tag, text string) CodexQueueEntry {
 }
 
 func wireTag(e CodexQueueEntry) string {
+	if e.TextOnly() {
+		return strings.TrimPrefix(e.ID(), "id-")
+	}
 	var in struct{ URL string }
 	_ = json.Unmarshal(e.Inputs()[0], &in)
 	return in.URL
@@ -46,21 +50,23 @@ func wireTags(entries []CodexQueueEntry) []string {
 
 func (w *codexWire) call(_ context.Context, method string, params json.RawMessage, out any) error {
 	var p struct {
-		ID    string            `json:"queuedSubmissionId"`
-		Input []json.RawMessage `json:"input"`
+		Client string            `json:"clientUserMessageId"`
+		ID     string            `json:"queuedSubmissionId"`
+		Input  []json.RawMessage `json:"input"`
 	}
 	_ = json.Unmarshal(params, &p)
 	switch method {
 	case "thread/queue/list":
 		type item struct {
-			ID    string            `json:"id"`
-			Input []json.RawMessage `json:"input"`
+			Client string            `json:"clientUserMessageId"`
+			ID     string            `json:"id"`
+			Input  []json.RawMessage `json:"input"`
 		}
 		page := struct {
 			Data []item `json:"data"`
 		}{Data: []item{}}
 		for _, e := range w.entries {
-			page.Data = append(page.Data, item{e.ID(), e.Inputs()})
+			page.Data = append(page.Data, item{e.ClientUserMessageID(), e.ID(), e.Inputs()})
 		}
 		raw, _ := json.Marshal(page)
 		return json.Unmarshal(raw, out)
@@ -72,8 +78,9 @@ func (w *codexWire) call(_ context.Context, method string, params json.RawMessag
 	case "thread/queue/add":
 		w.writes = append(w.writes, "add")
 		w.added++
-		w.entries = append(w.entries, NewCodexQueueEntry(fmt.Sprint("again-", w.added), "", p.Input))
-		return nil
+		id := fmt.Sprint("again-", w.added)
+		w.entries = append(w.entries, NewCodexQueueEntry(id, p.Client, p.Input))
+		return json.Unmarshal(fmt.Appendf(nil, `{"queuedSubmission":{"id":%q}}`, id), out)
 	}
 	return errors.New("unknown method " + method)
 }
@@ -114,9 +121,9 @@ func TestCodexQueueEditLeavesUnlistedMessages(t *testing.T) {
 		want     []string // tags
 	}{
 		{"delete the only listed one", []string{"", "A"}, []int{}, []string{"A"}, []string{"0"}},
-		{"delete the only listed one, without expected text", []string{"", "A"}, []int{}, nil, []string{"0"}},
+		{"delete the only listed one, an older client", []string{"", "A"}, []int{}, nil, []string{"0"}},
 		{"delete before a picture", []string{"A", "", "B"}, []int{1}, []string{"A", "B"}, []string{"1", "2"}},
-		{"delete after a picture, without expected text", []string{"A", "", "B"}, []int{0}, nil, []string{"0", "1"}},
+		{"delete after a picture, an older client", []string{"A", "", "B"}, []int{0}, nil, []string{"0", "1"}},
 		{"keep all", []string{"", "A", "", "B"}, []int{0, 1}, []string{"A", "B"}, []string{"0", "1", "2", "3"}},
 		{"reorder around a picture", []string{"A", "", "B"}, []int{1, 0}, []string{"A", "B"}, []string{"2", "1", "0"}},
 		{"reorder and delete", []string{"A", "", "B", "C"}, []int{2, 1}, []string{"A", "B", "C"}, []string{"1", "3", "2"}},
@@ -124,17 +131,19 @@ func TestCodexQueueEditLeavesUnlistedMessages(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			w := &codexWire{}
 			for i, text := range c.queue {
-				w.entries = append(w.entries, wireEntry(fmt.Sprint(i), text))
+				entry := wireEntry(fmt.Sprint(i), text)
+				if c.expected == nil && text != "" {
+					// Legacy deletes target plain text. Keep the fixture tag off the input.
+					entry = NewCodexQueueEntry(entry.ID(), "", entry.Inputs()[1:])
+				}
+				w.entries = append(w.entries, entry)
 			}
 			listed, _ := w.listed()
-			before := wireTags(w.entries)
-			edit, err := CodexEditQueue(t.Context(), w.call, w, "thread", c.keep, c.expected, CodexQueueRevision("thread", w.entries))
-			if !slices.IsSorted(c.keep) {
-				if refusalCode(err) != "queue_edit_unsupported" || len(w.writes) > 0 || !slices.Equal(before, wireTags(w.entries)) {
-					t.Fatalf("unsafe reorder: %v, writes %v", err, w.writes)
-				}
-				return
+			revision := CodexQueueRevision("thread", w.entries)
+			if c.expected == nil {
+				revision = ""
 			}
+			edit, err := CodexEditQueue(t.Context(), w.call, w, "thread", c.keep, c.expected, revision)
 			if got := wireTags(w.entries); err != nil || !slices.Equal(got, c.want) {
 				t.Fatalf("edit = %v, queue %q; want %q", err, got, c.want)
 			}
@@ -216,8 +225,6 @@ func TestCodexQueueEditProperty(t *testing.T) {
 			want = "nothing_queued"
 		} else if refusedEdit(listed, keep, expected) {
 			want = "queue_changed"
-		} else if !slices.IsSorted(keep) {
-			want = "queue_edit_unsupported"
 		}
 		if want != "" {
 			if refusalCode(err) != want || len(w.writes) != 0 {
