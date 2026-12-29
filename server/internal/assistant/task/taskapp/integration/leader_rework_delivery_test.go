@@ -90,3 +90,29 @@ func TestLeaderAcceptanceCancelsUnwrittenRework(t *testing.T) {
 		t.Fatal(r)
 	}
 }
+
+func TestLeaderReworkRetryAtRestartTime(t *testing.T) {
+	calls := 0
+	fx := leaderReworkFixture(t, func(context.Context) error { calls++; return nil })
+	fx.store.mu.Lock()
+	row := fx.store.todos["todo_worker"]
+	at := row.UpdatedAt.Truncate(time.Microsecond)
+	row.ReopenedAt = &at
+	fx.store.todos[row.ID] = row
+	sup := fx.store.sups[row.ID]
+	sup.State, sup.Round = "rework", 1
+	raw, err := json.Marshal([]map[string]any{{"at": at, "round": 1, "verdict": "rework", "note": "Fix the totals", "rework_delivery": map[string]string{"attempt": "once", "state": "not_sent"}}})
+	sup.Reviews = raw
+	fx.store.sups[row.ID] = sup
+	fx.store.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := json.RawMessage(`{"todo_id":"todo_worker","verdict":"rework","retry_rework":"once"}`)
+	for _, wantError := range []bool{false, true} {
+		res := callAgentTool(t, fx.s, "box", "lead_sess", "task_review", args)
+		if res.IsError != wantError || calls != 1 {
+			t.Fatalf("leader retry: %+v, sends=%d", res, calls)
+		}
+	}
+}

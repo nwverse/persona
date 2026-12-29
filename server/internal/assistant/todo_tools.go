@@ -1194,10 +1194,7 @@ func (s *Service) reworkReceipts(ctx context.Context, t Todo, warning bool) stri
 	}
 	var b strings.Builder
 	for i, r := range t.Supervision.Reviews {
-		if r.Delivery.State == "" {
-			continue
-		}
-		retry := i == len(t.Supervision.Reviews)-1 && t.DoneAt == nil && t.Supervision.State == reviewRework && (t.ReopenedAt == nil || r.At.After(*t.ReopenedAt))
+		retry := i == len(t.Supervision.Reviews)-1 && t.DoneAt == nil && t.Supervision.State == reviewRework && r.Round == t.Supervision.Round && (t.ReopenedAt == nil || !r.At.Before(*t.ReopenedAt))
 		b.WriteString(reworkescalation.ReworkReceipt(s.lang(ctx), r.Round, r.Delivery, retry, warning))
 	}
 	return b.String()

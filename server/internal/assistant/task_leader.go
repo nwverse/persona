@@ -853,7 +853,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		if a.Verdict != reviewRework || t.Supervision == nil {
 			return "", db.ErrTodoSupervisionChanged
 		}
-		return s.sendReviewRework(ctx, turn, t, *t.Supervision, a.RetryRework, true)
+		return s.sendReviewRework(ctx, turn, t, *t.Supervision, a.RetryRework, true, "", nil)
 	}
 	if a.Verdict == taskapp.ReviewStageResult {
 		return rolepipeline.SupervisorResult(ctx, s.rolePipelineManagerHost(), t.ID, lead.SessionID, a.StageResult, func() bool { cur, ok := s.todoNow(t.ID); return ok && leads(cur) }, time.Now())
@@ -1142,7 +1142,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		return fmt.Sprintf("Worker task %s waits for a decision, which went up to whoever handed you your task. You are told what "+
 			"they decide; no card went to the user.", t.ID), nil
 	}
-	return s.sendReviewRework(ctx, turn, t, v, "", true)
+	return s.sendReviewRework(ctx, turn, t, v, "", true, note, checks)
 }
 
 // agentSupervisedSession: the open task agent machine/session works for is supervised by a task leader's agent.

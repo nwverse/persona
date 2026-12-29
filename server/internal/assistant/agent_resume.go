@@ -364,6 +364,9 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		return "", task.sendFailed(sctx, s, err)
 	}
 	startParams["model_source"] = models.ResumeModelSource(s.conversationModelSource(sctx, am.ID, c.SessionID), resumeTodoID)
+	if !compact && !durable {
+		codereview.MarkReworkWrite(sctx)
+	}
 	err = agentdelivery.StartDecisionSession(sctx, am.ID, DeviceSessionStart, startParams, compact, s.call, answerResumeUncertain, afterNodeWrite)
 	if err != nil {
 		if full && !durable && sendUnknown(err) {
@@ -397,6 +400,7 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 			err = owner.guard()
 		}
 		if err == nil {
+			codereview.MarkReworkWrite(sctx)
 			err = agentdelivery.SendTaskMessageWithReceipt(sctx, am.ID, DeviceSessionSend, send, &sent, s.call, afterNodeWrite)
 		}
 		sendNote.sent(sctx, err)

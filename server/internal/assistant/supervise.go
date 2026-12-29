@@ -918,6 +918,9 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 		park.ExternalPR.PendingSince = v.UpdatedAt.Truncate(time.Microsecond)
 	}
 	sg.ClearStartFailureAt = taskapp.ClearStartFailureForState(sg.ClearStartFailureAt, v.State)
+	if v.State == reviewRework && (t.Supervision == nil || t.Supervision.Round != v.Round) {
+		s.accept.CancelRework(id)
+	}
 	if closing != nil && !t.isConcern() {
 		var err error
 		closing.expected.PriorSupervisionAt = &priorAt
@@ -971,9 +974,6 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 		}
 		if direction != nil && (!sg.DirectionIfEmpty || cur.DirectionID == "") {
 			cur.DirectionID, cur.directionStored = *direction, true
-		}
-		if v.State == reviewRework && (cur.Supervision == nil || cur.Supervision.Round != v.Round) {
-			s.accept.CancelRework(id)
 		}
 		cur.Supervision = next
 		if sg.ExternalRun != nil {

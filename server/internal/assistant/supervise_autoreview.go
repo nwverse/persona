@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -957,38 +958,40 @@ func (s *Service) updateReviewRework(ctx context.Context, todoID string, change 
 	}
 }
 
-func (s *Service) sendReviewRework(ctx context.Context, turn *acceptance.Turn, t Todo, v Supervision, retry string, leader bool) (string, error) {
+func (s *Service) sendReviewRework(ctx context.Context, turn *acceptance.Turn, t Todo, v Supervision, retry string, leader bool, note string, checks []ReviewCheck) (string, error) {
 	if t.DoneAt != nil || len(v.Reviews) == 0 {
 		return "", db.ErrTodoCompleted
 	}
 	r := v.Reviews[len(v.Reviews)-1]
 	if v.State != reviewRework || r.Verdict != reviewRework || r.Round != v.Round ||
 		r.Delivery.State != "not_sent" || r.Delivery.Attempt == "" || retry != "" && retry != r.Delivery.Attempt ||
-		t.ReopenedAt != nil && !r.At.After(*t.ReopenedAt) {
+		t.ReopenedAt != nil && r.At.Before(*t.ReopenedAt) {
 		return "", db.ErrTodoSupervisionChanged
 	}
 	ctx, stop := s.accept.StartRework(ctx, t.ID)
 	defer stop()
+	if retry != "" {
+		var err error
+		note, checks, err = records.ReworkInstructions(ctx, s.store(), t.ID, r.At, r.Round, r.Note, r.Checks)
+		if err != nil {
+			return "", reworkescalation.DeliveryError(s.lang(ctx), r.Round, err, false, retry)
+		}
+	}
 	token := randomHex(12)
 	edit := func(c context.Context, key string, active bool, change func(*assistantwire.ManualRework, *assistantwire.ReworkState, string, int) bool) error {
 		_, ok, err := s.updateSupervisionGuarded(c, t.ID, func(cur Todo) bool {
 			return !active || cur.DoneAt == nil && c.Err() == nil && taskapp.SameOptionalTime(t.ReopenedAt, cur.ReopenedAt)
 		}, func(cur *Supervision) bool {
-			for i := len(cur.Reviews) - 1; i >= 0; i-- {
-				d := &cur.Reviews[i].Delivery
-				if d.Attempt != key {
-					continue
-				}
-				current := cur.State == reviewRework && cur.Round == r.Round && i == len(cur.Reviews)-1
-				if active && !current {
-					return false
-				}
-				if a := cur.AutoReview; current && a != nil && cur.Round > a.Round && (a.State == autoBlocking || a.State == autoFailed) {
-					return change(d, &a.ReworkState, a.ID, a.Round)
-				}
-				return change(d, nil, "", 0)
+			i := slices.IndexFunc(cur.Reviews, func(r TaskReview) bool { return r.Delivery.Attempt == key })
+			current := cur.State == reviewRework && cur.Round == r.Round && i == len(cur.Reviews)-1
+			if i < 0 || active && !current {
+				return false
 			}
-			return false
+			d := &cur.Reviews[i].Delivery
+			if a := cur.AutoReview; current && a != nil && cur.Round > a.Round && (a.State == autoBlocking || a.State == autoFailed) {
+				return change(d, &a.ReworkState, a.ID, a.Round)
+			}
+			return change(d, nil, "", 0)
 		})
 		if !ok {
 			return cmp.Or(err, db.ErrTodoSupervisionChanged)
@@ -999,11 +1002,8 @@ func (s *Service) sendReviewRework(ctx context.Context, turn *acceptance.Turn, t
 		return "", err
 	}
 	cap, modelLed := s.maxReworkRounds(ctx), s.modelLedOrchestration(ctx)
-	text := agentdelivery.ReworkText(r.Round, cap, maxTotalReworkRounds, r.ReworkKind, r.Checks, r.Note, leader)
-	reply := reworkescalation.Reply
-	if leader {
-		reply = reworkescalation.LeaderReply
-	}
+	text := agentdelivery.ReworkText(r.Round, cap, maxTotalReworkRounds, r.ReworkKind, checks, note, leader)
+	reply := reworkescalation.ManualReply(leader)
 	if retry == "" {
 		action, handled, retryCtx := s.reworkEscalate(ctx, t, v, reworkescalation.LadderKind(r.ReworkKind, r.QualityDefect), text)
 		if handled {

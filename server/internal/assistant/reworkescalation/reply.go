@@ -62,6 +62,14 @@ func IsStalledKind(kind string) bool {
 	return kind != "external_input" && kind != "substantive_new"
 }
 
+// ManualReply selects the receipt for the caller who recorded the review.
+func ManualReply(leader bool) func(int, int, int, string, string, int, bool) string {
+	if leader {
+		return LeaderReply
+	}
+	return Reply
+}
+
 // LeaderReply renders the task-leader agent's tool result after sending a worker rework. Moved from the root
 // task_leader.go to keep the root OnlyShrinks line budget neutral.
 func LeaderReply(round, cap, maxTotal int, sent, kind string, stalled int, modelLed bool) string {
@@ -90,6 +98,9 @@ func ReworkReceipt(lang i18n.Lang, round int, d assistantwire.ManualRework, retr
 		return " " + i18n.T(lang, "assistant-tasks.rework_delivery_warning", args)
 	}
 	receipt := fmt.Sprintf("rework_delivery: %s (round %d)", d.State, round)
+	if d.State == "unknown" {
+		receipt += " " + i18n.T(lang, "assistant-tasks.rework_delivery_warning", args)
+	}
 	if d.Session != "" {
 		receipt += fmt.Sprintf(" %s/%s", d.Machine, d.Session)
 	}

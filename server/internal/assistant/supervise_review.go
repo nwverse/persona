@@ -408,7 +408,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if a.Verdict != reviewRework || t.Supervision == nil {
 			return "", db.ErrTodoSupervisionChanged
 		}
-		return s.sendReviewRework(context.WithValue(ctx, reworkReviewerKey{}, beginResumeReview(self)), turn, t, *t.Supervision, a.RetryRework, false)
+		return s.sendReviewRework(context.WithValue(ctx, reworkReviewerKey{}, beginResumeReview(self)), turn, t, *t.Supervision, a.RetryRework, false, "", nil)
 	}
 	if a.Verdict == taskapp.ReviewStageResult {
 		return rolepipeline.SupervisorResult(ctx, s.rolePipelineManagerHost(), t.ID, self, a.StageResult, s.reviewsNow(ctx, self, t.ID), time.Now())
@@ -1636,7 +1636,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	// The task's origin still owns delivery. Attribute an owner-only refusal to the supervisor who tried this rework.
 	deliveryCtx := context.WithValue(ctx, reworkReviewerKey{}, beginResumeReview(self))
-	return s.sendReviewRework(deliveryCtx, turn, t, v, "", false)
+	return s.sendReviewRework(deliveryCtx, turn, t, v, "", false, note, checks)
 }
 
 // reworkEscalate reports the ladder action taken, whether it handled delivery or an owner handoff,
@@ -1941,6 +1941,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 		item := feedwindow.FeedRowOfItem(*d.notice)
 		notice = &item
 	}
+	s.accept.CancelRework(id)
 	if persisted {
 		var review *db.TodoSupervisionRow
 		if ledger != nil {
@@ -2097,9 +2098,6 @@ func (s *Service) sendTaskInput(ctx context.Context, t Todo, text string, wait b
 		return "", err // rework pending registration failed: never send unregistered
 	}
 	if resumeStopped {
-		if _, ok, err := s.deviceWithErr(ctx, c.MachineID); err != nil || !ok {
-			return "", cmp.Or(err, errors.New("its machine is offline"))
-		}
 		sent, err := s.resumeStoppedTaskAgent(ctx, t, c, text, "")
 		if err == nil {
 			codereview.NotifyReworkDelivered(ctx, c)
@@ -2139,6 +2137,7 @@ func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, 
 				return nil
 			}
 		}
+		codereview.MarkReworkWrite(ctx)
 		if err := s.call(ctx, c.MachineID, DeviceSessionSend, map[string]any{"session_id": c.SessionID, "text": text, "message_source": prompts.TaskInputSource(cmp.Or(t.Origin, supervisorOf(t)), text)}, nil); err != nil { // Persona's words, not the owner typing there (#28883)
 			return err
 		}

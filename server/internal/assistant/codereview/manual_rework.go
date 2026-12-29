@@ -6,12 +6,23 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // editManual changes exactly one persisted attempt. Binding also requires the
 // current, open round. A late receipt can only settle its own history entry.
 type editManual func(context.Context, string, bool, func(*assistantwire.ManualRework, *assistantwire.ReworkState, string, int) bool) error
+
+type manualWriteKey struct{}
+
+// MarkReworkWrite marks the first transport call carrying the instructions.
+// Target registration, device lookup and a promptless resume cannot deliver them.
+func MarkReworkWrite(ctx context.Context) {
+	if attempted, ok := ctx.Value(manualWriteKey{}).(*bool); ok {
+		*attempted = true
+	}
+}
 
 // DeliverManual records uncertainty before any possible write. Only a definite
 // refusal issues a fresh retry key, so replaying an old retry cannot send twice.
@@ -53,10 +64,13 @@ func DeliverManual(ctx context.Context, token, next string, edit editManual, sen
 	}
 	confirmed := false
 	ctx = WithReworkDelivered(ctx, func(context.Context, proto.Session) { confirmed = true; finish("sent", "") })
-	receipt, err := send(ctx)
+	var attempted bool
+	receipt, err := send(context.WithValue(ctx, manualWriteKey{}, &attempted))
 	if !confirmed && err != nil {
 		state := "not_sent"
-		if unknown(err) {
+		if !attempted {
+			err = rpc.NotSent(err)
+		} else if unknown(err) {
 			state = "unknown"
 		}
 		finish(state, err.Error())
@@ -71,7 +85,7 @@ func ClaimManual(ctx context.Context, key, token string, edit editManual) error 
 		if d.State != "not_sent" {
 			return false
 		}
-		d.State, d.Attempt, d.Reason = "unknown", token, ""
+		*d = assistantwire.ManualRework{State: "unknown", Attempt: token}
 		return true
 	})
 }
