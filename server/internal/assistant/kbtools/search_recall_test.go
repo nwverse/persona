@@ -1670,7 +1670,7 @@ func TestKBSearchStructuredMemoryInCodeExec(t *testing.T) {
 		exec := codemode.NewExecutor(call, []codemode.ToolSpec{codemode.NewToolSpec("kb_search", codemode.AccessRead, "Search")})
 		req := codemode.NewRequest(`
 			const params = {query: "warehouse", limit: 1};
-			const text = tools.kb_search(params);
+			const text = tools.kb_search({...params, format: "text"});
 			const header = JSON.parse(text.split("\n")[0]);
 			const result = tools.kb_search({...params, format: "structured"});
 			if (!Array.isArray(result.hits)) throw Error("missing hits");
