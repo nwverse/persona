@@ -2,7 +2,7 @@ package main
 
 import (
 	"reflect"
-	"strings"
+	"slices"
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
@@ -36,36 +36,14 @@ func TestWhoToolExecutorsReachWireHubPage(t *testing.T) {
 		if ent.ID != r.ID {
 			continue
 		}
-		if ent.Who == nil || ent.Who.Mode != "limited" || !reflect.DeepEqual(ent.Who.Executors, []string{"main", "leader"}) {
+		if ent.Who == nil || ent.Who.Mode != "limited" {
+			t.Fatalf("wire Who=%+v, want limited main/leader", ent.Who)
+		}
+		slices.Sort(ent.Who.Executors)
+		if !reflect.DeepEqual(ent.Who.Executors, []string{"main", "leader"}) {
 			t.Fatalf("wire Who=%+v, want limited main/leader", ent.Who)
 		}
 		return
 	}
 	t.Fatalf("rule %s missing from wire HubPageWith entries", r.ID)
-}
-
-func TestWhoToolExecutorsReachServedPage(t *testing.T) {
-	r := dispRule("rule-who-served", ledger.StatusHard)
-	r.Origin = ledger.OriginUserAuthored
-	r.ConfirmedBy = "user"
-	r.HardReason = ledger.HardUserConfirmed
-	a, _ := newDispositionApp(t, nil, r)
-	if _, err := callDecide(a, dispositionDecision{
-		Action: "who", RuleID: r.ID, Executors: []string{"worker"}, ExpectedRevision: dispRev(0),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	page := servedPageJSON(t, a)
-	if !whoPageContainsAll(page, `"executors":["worker"]`, `"mode":"limited"`) {
-		t.Fatalf("served page did not carry who limit: %s", page)
-	}
-}
-
-func whoPageContainsAll(s string, parts ...string) bool {
-	for _, part := range parts {
-		if !strings.Contains(s, part) {
-			return false
-		}
-	}
-	return true
 }

@@ -109,7 +109,7 @@ func TestMergeResolvesAliasesForWhoComparisonAndDedup(t *testing.T) {
 		if err := ls.MergeRules(middle.ID, []string{keep.ID}, "", "", "", nil, "2026-12-30"); err != nil {
 			return false, err
 		}
-		ls.Rules[keep.ID].Executors = []string{"main"}
+		ls.Rules[middle.ID].Executors = []string{"main"}
 		return true, nil
 	}); err != nil {
 		t.Fatal(err)
