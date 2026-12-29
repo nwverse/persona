@@ -777,7 +777,7 @@ extension APIClient {
             if taskWriteRoutes {
                 return try await TaskRouteFallback.twinWrite(canonical: true) {
                     let data = try await request("POST", "/api/v1/tasks", body: body)
-                    return try JSON.decoder.decode(CoreTaskWriteReplyWire.self, from: data).task.todo()
+                    return try JSON.decoder.decode(CoreTaskWriteReply.self, from: data).task.todo()
                 } legacy: {
                     try await post("/api/v1/todos", body: body, as: TodoResponse.self).todo
                 }
@@ -796,7 +796,7 @@ extension APIClient {
             let personal = PersonalBody(title: body.title, notes: body.notes, dueAt: body.dueAt, dueDate: body.dueDate)
             return try await TaskRouteFallback.personalWrite(api: self) {
                 let data = try await request("POST", "/api/v1/modules/personal-todos/items", body: personal)
-                return try JSON.decoder.decode(PersonalTodoReplyWire.self, from: data).item.todo(manager: managerID)
+                return try JSON.decoder.decode(PersonalTodoReply.self, from: data).item.todo(manager: managerID)
             } legacy: {
                 try await post("/api/v1/todos", body: body, as: TodoResponse.self).todo
             }
@@ -828,7 +828,7 @@ extension APIClient {
             if taskWriteRoutes {
                 return try await TaskRouteFallback.twinWrite(canonical: true) {
                     let data = try await request("PATCH", "/api/v1/tasks/\(encId)", body: body, timeout: timeout, opID: opID)
-                    let reply = try JSON.decoder.decode(CoreTaskWriteReplyWire.self, from: data)
+                    let reply = try JSON.decoder.decode(CoreTaskWriteReply.self, from: data)
                     let todo = try checkedTodoIdentity(reply.task.todo(), expected: id)
                     return TodoWriteReply(todo: todo, stillRunning: reply.stillRunning)
                 } legacy: {
@@ -844,7 +844,7 @@ extension APIClient {
             return try await TaskRouteFallback.personalWrite(api: self) {
                 let data = try await request("PATCH", "/api/v1/modules/personal-todos/items/\(encId)", body: body,
                                              timeout: timeout, opID: opID)
-                let item = try JSON.decoder.decode(PersonalTodoReplyWire.self, from: data).item
+                let item = try JSON.decoder.decode(PersonalTodoReply.self, from: data).item
                 let todo = try checkedTodoIdentity(item.todo(manager: managerID), expected: id)
                 return TodoWriteReply(todo: todo, stillRunning: nil)
             } legacy: {
@@ -909,7 +909,7 @@ extension APIClient {
             if taskWriteRoutes {
                 return try await TaskRouteFallback.twinWrite(canonical: true) {
                     let data = try await request("PATCH", "/api/v1/tasks/\(encId)", body: change)
-                    return try checkedTodoIdentity(try JSON.decoder.decode(CoreTaskWriteReplyWire.self, from: data).task.todo(), expected: id)
+                    return try checkedTodoIdentity(try JSON.decoder.decode(CoreTaskWriteReply.self, from: data).task.todo(), expected: id)
                 } legacy: {
                     let data = try await request("PATCH", "/api/v1/todos/\(encId)", body: change)
                     return try checkedTodoIdentity(try JSON.decoder.decode(TodoResponse.self, from: data).todo, expected: id)
@@ -924,7 +924,7 @@ extension APIClient {
             if taskRouteFeatures.personalTodosRoute != .legacy { personalChange.project = nil }
             return try await TaskRouteFallback.personalWrite(api: self) {
                 let data = try await request("PATCH", "/api/v1/modules/personal-todos/items/\(encId)", body: personalChange)
-                let item = try JSON.decoder.decode(PersonalTodoReplyWire.self, from: data).item
+                let item = try JSON.decoder.decode(PersonalTodoReply.self, from: data).item
                 return try checkedTodoIdentity(item.todo(manager: managerID), expected: id)
             } legacy: {
                 let data = try await request("PATCH", "/api/v1/todos/\(encId)", body: change)
