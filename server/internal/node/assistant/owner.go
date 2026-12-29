@@ -6,18 +6,23 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 )
+
+// SpareMaxAge is how long a warm spare may sit before the sweep lets it go.
+const SpareMaxAge = 10 * time.Minute
 
 // Owner has the assistant processes of one connection: the conversations' index, the provisional keys a process has
 // before its thread is named, and the warm spare. The zero Owner has none.
 //
 // Whoever changes the tables holds the Node's mutex too, so a caller that has it sees them stand still between a check
 // and what it does next. Reading does without that mutex. mu covers one look or one change, with what a process says of
-// itself (Process.mu) when the answer puts it beside a name from the tables: read apart, a name taken away meanwhile
-// would stand beside an id the process got after. Nothing else is locked, called or waited for under it.
+// itself (Process.mu) when the answer puts it beside a name from the tables. Atomic removals hold it across
+// Process.mu, CodexConn.mu and the idle-commit callback; that callback does no I/O or wait. No other call or wait
+// is made under it.
 type Owner struct {
 	mu        sync.Mutex
 	bySession map[string]*Process
@@ -99,6 +104,32 @@ func (o *Owner) Take(id string) *Process {
 	}
 	o.Forget(id, key, p)
 	return p
+}
+
+// ReleaseIdle re-checks that p still has conversation id and asks p whether it may be let go now. A different process
+// under the id answers the zero release, whose LetGo is false. The Node's mutex is held by the caller.
+func (o *Owner) ReleaseIdle(id string, p *Process, now time.Time, subagent, held, skipped bool) IdleRelease {
+	if o.Session(id) != p {
+		return IdleRelease{}
+	}
+	return p.ReleaseIdle(now, subagent, held, skipped)
+}
+
+// TakeStaleSpare takes the warm spare when it has outlived SpareMaxAge; nil when there is none or it is still fresh.
+func (o *Owner) TakeStaleSpare(now time.Time) *Process {
+	o.mu.Lock()
+	s := o.spare
+	o.mu.Unlock()
+	if s == nil || now.Sub(s.StartedWith().Born) <= SpareMaxAge {
+		return nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.spare != s {
+		return nil
+	}
+	o.spare = nil
+	return s
 }
 
 // Session is conversation id's own process, nil for none.
@@ -237,14 +268,26 @@ func (o *Owner) Read(ref Ref) (agentexec.ProcessIdentity, bool) {
 	return identityOf(ref.p, key)
 }
 
-// ProvisionalIdentities are the processes under a provisional key.
-func (o *Owner) ProvisionalIdentities() []agentexec.ProcessIdentity {
+// ProvisionalIdentity is one keyed process read in the same table snapshot as its identity.
+type ProvisionalIdentity struct {
+	identity agentexec.ProcessIdentity
+	ref      Ref
+}
+
+// Identity is the process identity read in that snapshot.
+func (p ProvisionalIdentity) Identity() agentexec.ProcessIdentity { return p.identity }
+
+// Ref names the process generation from that snapshot.
+func (p ProvisionalIdentity) Ref() Ref { return p.ref }
+
+// ProvisionalIdentities are the processes under a provisional key, each with its generation ref from the same lock.
+func (o *Owner) ProvisionalIdentities() []ProvisionalIdentity {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	out := []agentexec.ProcessIdentity{}
+	out := []ProvisionalIdentity{}
 	for key, p := range o.byKey {
 		if idn, ok := identityOf(p, key); ok {
-			out = append(out, idn)
+			out = append(out, ProvisionalIdentity{identity: idn, ref: Ref{p}})
 		}
 	}
 	return out

@@ -52,6 +52,43 @@ func TestForgetProcGoesByIdentity(t *testing.T) {
 	}
 }
 
+// A spare that becomes a conversation's is known as an assistant's at every moment. Run with -race.
+func TestAdoptedSpareIsKnownAtEveryMoment(t *testing.T) {
+	var o Owner
+	start := agentexec.ProcessStart{ID: "spare", Agent: "dsh", Launcher: "dsh", Cmd: &exec.Cmd{Process: &os.Process{Pid: 7100}}}
+	o.KeepSpare(newProcess(start))
+	done := make(chan struct{})
+	var readers sync.WaitGroup
+	var lost atomic.Int64
+	for range 4 {
+		readers.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if _, known := o.Local("spare"); !known || len(o.PIDRoots()) == 0 {
+					lost.Add(1)
+				}
+			}
+		})
+	}
+	for range 500 {
+		o.AdoptSpare()
+		if o.Session("spare") == nil {
+			t.Fatal("the spare was not adopted")
+		}
+		o.KeepSpare(newProcess(start)) // the next one, before the last leaves
+		o.Forget("spare", "", o.Session("spare"))
+	}
+	close(done)
+	readers.Wait()
+	if lost.Load() > 0 {
+		t.Fatalf("nobody knew the process %d times", lost.Load())
+	}
+}
+
 // A process that lost its key before its conversation was named is not found under both: a sweep would take the
 // conversation for one that runs. Run with -race.
 func TestAKeyNeverStandsBesideALaterName(t *testing.T) {
@@ -77,7 +114,7 @@ func TestAKeyNeverStandsBesideALaterName(t *testing.T) {
 				default:
 				}
 				for _, idn := range o.ProvisionalIdentities() {
-					look(idn, true)
+					look(idn.Identity(), true)
 				}
 				look(o.Local("key"))
 				look(o.Read(RefTo(p.Load())))

@@ -69,7 +69,7 @@ func TestAssistantAccessSnapshotsRunningProcess(t *testing.T) {
 		t.Fatal("Local resolved an unknown key")
 	}
 	for _, provisional := range n.node.Assistants().ProvisionalIdentities() {
-		if provisional.ID == agentexec.SessionID(id) {
+		if provisional.Identity().ID == agentexec.SessionID(id) {
 			t.Fatalf("a Claude session has no provisional key, got %+v", provisional)
 		}
 	}
