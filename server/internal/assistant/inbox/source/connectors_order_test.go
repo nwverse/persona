@@ -159,3 +159,93 @@ func TestConnectorLaterReplyFirstInBatch(t *testing.T) {
 		t.Fatal("later reply did not settle the earlier request")
 	}
 }
+
+func TestConnectorUnclassifiedMoveKeepsActionUntilTriage(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Minute)
+	for _, at := range []time.Time{now, {}} {
+		t.Run(at.String(), func(t *testing.T) {
+			b := orderDesk()
+			first := orderMove("om_101", now)
+			first.Kind, first.Why = "mention", "needs review"
+			it := b.Things("example", "", []connector.InboxThing{first}, nil, now)[0]
+			next := first
+			next.Last, next.At, next.Tier, next.Why = "om_102", at, "", ""
+			next.Preview, next.Context = "Another request", "Please check the revision"
+			next.Extra = &connectorwire.ThingExtra{RuleTier: record.TierAction}
+			for _, want := range []int{1, 0} {
+				changed := b.Things("example", "", []connector.InboxThing{next}, nil, now)
+				if len(changed) != want || it.Last != next.Last || it.Preview != next.Preview || it.Context != next.Context ||
+					it.Count != 2 || it.Tiered() || !it.Open() || it.Tier != record.TierAction || it.Reason != first.Why {
+					t.Fatalf("changed=%d last=%s count=%d tier=%s tiered=%t open=%t", len(changed), it.Last, it.Count, it.Tier, it.Tiered(), it.Open())
+				}
+			}
+			next.Tier, next.Why = connector.TierFYI, "reviewed"
+			b.Things("example", "", []connector.InboxThing{next}, nil, now)
+			if !it.Tiered() || it.Tier != record.TierFYI || it.Count != 2 {
+				t.Fatal("the classification for the new position did not take effect")
+			}
+		})
+	}
+}
+
+func TestConnectorSameTimeOwnerReply(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, tc := range []struct {
+		name, request, reply, target string
+		settles                      bool
+	}{
+		{"later position", "99", "100", "", true},
+		{"earlier position", "100", "99", "", false},
+		{"explicit target", "om_101", "om_102", "om_101", true},
+		{"other target", "101", "102", "100", false},
+		{"opaque positions", "om_101", "om_102", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := orderDesk()
+			request := orderMove(tc.request, now)
+			request.Kind = "dm"
+			it := b.Things("example", "", []connector.InboxThing{request}, nil, now)[0]
+			reply := request
+			reply.Last, reply.Tier, reply.Done = tc.reply, "", connector.DoneReplied
+			if tc.target != "" {
+				reply.OwnerResponse = &connectorwire.OwnerResponse{Kind: connectorwire.OwnerResponseReply, On: tc.target, At: now}
+			}
+			for i := range 2 {
+				changed := b.Things("example", "", []connector.InboxThing{reply}, nil, now)
+				if it.Open() == tc.settles || tc.settles && it.DoneBy != connector.DoneReplied ||
+					it.Count != 1 || len(ledgertest.Look(b.book).Items()) != 1 || i == 1 && len(changed) != 0 {
+					t.Fatalf("delivery %d: open=%t done=%s count=%d changes=%d", i, it.Open(), it.DoneBy, it.Count, len(changed))
+				}
+			}
+		})
+	}
+}
+
+func TestConnectorSameTimeReplyEvidenceRespectsSettlement(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, tc := range []struct {
+		name, position, target string
+		at                     time.Time
+		wantEvidence           bool
+	}{
+		{"later reply position", "102", "", now, true},
+		{"explicit target", "opaque", "101", now, true},
+		{"other target", "102", "100", now, false},
+		{"earlier time", "102", "101", now.Add(-time.Second), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := orderDesk()
+			request := orderMove("101", now)
+			it := b.Things("example", "", []connector.InboxThing{request}, nil, now)[0]
+			reply := orderMove("outgoing", now)
+			reply.Done = connector.DoneReplied
+			reply.OwnerResponse = &connectorwire.OwnerResponse{Kind: connectorwire.OwnerResponseReply, Position: tc.position, On: tc.target, At: tc.at}
+			for i := range 2 {
+				changed := b.Things("example", "", []connector.InboxThing{reply}, nil, now)
+				if !it.Open() || (it.OwnerResponse != nil) != tc.wantEvidence || i == 1 && len(changed) != 0 {
+					t.Fatalf("delivery %d: open=%t evidence=%v changes=%d", i, it.Open(), it.OwnerResponse, len(changed))
+				}
+			}
+		})
+	}
+}

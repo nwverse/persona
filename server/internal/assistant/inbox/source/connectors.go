@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
 // applyConnector turns a connector's things into items: one open item per thread gathers its later
@@ -322,16 +323,30 @@ func replyApplies(open *record.InboxItem, t connector.InboxThing) bool {
 	if open.UpdatedAt.IsZero() {
 		return false
 	}
-	return at.After(open.UpdatedAt) || at.Equal(open.UpdatedAt) && t.Last != "" && open.HoldsLast(t.Last)
+	if !at.Equal(open.UpdatedAt) {
+		return at.After(open.UpdatedAt)
+	}
+	// A coarse clock can put an inbound message and the owner's answer in
+	// the same second. Prefer the explicit target over a thread position.
+	if r := t.OwnerResponse; r != nil && r.Kind == connectorwire.OwnerResponseReply {
+		if r.On != "" {
+			return open.HoldsLast(r.On)
+		}
+		if inboxcontext.PositionAfter(r.Position, open.Last) {
+			return true
+		}
+	}
+	return t.Last != "" && (open.HoldsLast(t.Last) || inboxcontext.PositionAfter(t.Last, open.Last))
 }
 
 // Compare distinct moves only. When their order is unknown, keep a request
-// over a lower tier and leave equal-priority activity to normal collection.
+// over a lower tier. An empty tier still needs triage. FillConnector advances
+// Last without replacing the existing tier until that decision arrives.
 func moveApplies(open *record.InboxItem, t connector.InboxThing) bool {
 	if !t.At.IsZero() && !open.UpdatedAt.IsZero() && !t.At.Equal(open.UpdatedAt) {
 		return t.At.After(open.UpdatedAt)
 	}
-	return open.Tier != record.TierAction || t.Tier == connector.TierAction
+	return open.Tier != record.TierAction || t.Tier == "" || t.Tier == connector.TierAction
 }
 
 func (b *Pass) applyConnectorTerminalEntityLocked(rc EntityStates, id string, open, done *record.InboxItem, t connector.InboxThing, now time.Time, changed []*record.InboxItem) []*record.InboxItem {
