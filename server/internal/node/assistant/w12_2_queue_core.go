@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"context"
-	"errors"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -208,7 +207,9 @@ func W122QueueEdit(d W122QueueDeps, ctx context.Context, id string, keep []int, 
 			continue // it went in already: never twice
 		}
 		if err := d.W122WriteAgain(ctx, p.Raw(), queue[i]); err != nil {
-			writeErr = errors.Join(writeErr, err)
+			if writeErr == nil {
+				writeErr = err
+			}
 			continue
 		}
 		if cancelErr == nil {
