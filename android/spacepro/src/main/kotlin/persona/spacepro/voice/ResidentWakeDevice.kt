@@ -128,9 +128,10 @@ private class AndroidWakeMicrophone(private val context: Context) : WakeMicropho
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     override fun isFree(ownSessionId: Int?): Boolean = runCatching {
-        val sessions = manager.activeRecordingConfigurations.map { it.clientAudioSessionId }
-        !manager.isMicrophoneMute &&
-            !MicSituationProbe.concurrentCapture(manager.mode, MicSituationProbe.foreignToWake(sessions, ownSessionId))
+        // PICO OS keeps system room-capture and wake services in activeRecordingConfigurations continuously while
+        // still sharing the mic with VOICE_RECOGNITION (isClientSilenced == false). Only hard-block on system mute
+        // or active call mode; real exclusive grabs surface via AudioRecord.isClientSilenced.
+        !manager.isMicrophoneMute && !MicSituationProbe.isCallMode(manager.mode)
     }.getOrDefault(false)
 
     override fun watch(onChanged: () -> Unit) {

@@ -33,8 +33,11 @@ internal object MicSituationProbe {
 
     /** Pure decision shared with JVM tests. */
     fun concurrentCapture(audioMode: Int, activeRecordings: Int): Boolean =
-        activeRecordings > 0 ||
-            audioMode == AudioManager.MODE_IN_COMMUNICATION ||
+        activeRecordings > 0 || isCallMode(audioMode)
+
+    /** True while the headset is in a voice call or VoIP communication session. */
+    fun isCallMode(audioMode: Int): Boolean =
+        audioMode == AudioManager.MODE_IN_COMMUNICATION ||
             audioMode == AudioManager.MODE_IN_CALL
 }
 
