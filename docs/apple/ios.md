@@ -2745,9 +2745,10 @@ built in stages behind the hub's `todo_view`; this section grows with it.
   `tasks-kernel` (Core Tasks `/tasks` + Personal To-dos `/todos`, #19908). On DEBUG/non-Release builds it remains
   iPhone and iPad only (`TodosV1.platform`): visionOS keeps today's To-dos. The data
   and model files under `apple/Persona/Features/Todos/` compile on every platform, since `TodoStore` (shared with
-  visionOS) names them; the V1 views are iOS only (`List/`). The socket reads the hub's `todo_send_state` marker
+  visionOS) names them; the legacy V1 list views have been retired (#48641) in favor of `apple/Persona/Features/TasksKernel/`.
+  The socket reads the hub's `todo_send_state` marker
   ("Send receipts", below).
-- **The list** (`apple/Persona/Features/Todos/List/`, iOS only; DESIGN_SYSTEM 3.4 "To-dos list"). `TodosListModel`
+- **The list** (retired on iOS in #48641; historical V1 behavior, DESIGN_SYSTEM 3.4 "To-dos list"). `TodosListModel`
   (`Deps`: the store, the hub, the clock, the projects' names) follows the store and lays the list out once per change
   (`TodosListLayout`, pure): the sections for the Filter's choice (`TodosFilter`, `TodosChoice`), the search's words and
   the sort, from `countsSource.filed`, less the steps their parents carry; with ⋯'s Group by Project, a group per
@@ -3950,7 +3951,7 @@ group's. With one installed manager, or a hub without a roster, nothing below sh
   An older hub answers yes and keeps nothing: the list read after it still says shown, the switch goes back and a toast says to
   update the hub. While the hub marks it `hidden` its row in the list carries a Hidden chip. Tests `ManagersModelTests`.
 - **Push grading** (#8157): the last section of Settings › Notifications, after this device's own rows, is the hub's
-  push grading switch (`APIClient.pushLnMode` / `setPushLnMode`, `GET` / `PUT /api/v1/push/ln-mode`, the legacy wire route); its footer says it holds
+  push grading switch (`APIClient.pushLnMode` / `setPushLnMode`, `GET` / `PUT /api/v1/push/grading`; `/api/v1/push/ln-mode` remains a legacy alias); its footer says it holds
   for every device, that it is on by default, and what still notifies (the web's words). The hub turns it on unless the owner
   saved off (#22449), so the page never makes a value up (`LowDistractionModel`): no section until the hub answers, none on a
   hub without the route or with no answer, and then the hub's on or off; a change shows at once, and a refusal puts it back and

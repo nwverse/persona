@@ -13,7 +13,7 @@ import { brotliCompress, constants, gzip as gzipCompress } from "node:zlib";
 import { startupMatcher } from "./i18n/startup-keys";
 import { MODULE_SWITCH_KEY } from "./core/module-switch";
 import { MODULE_HUB_KEY_PREFIX } from "./core/module-hub-storage";
-import { CLIENT_FEATURES, CLIENT_HEADERS, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_PROTOCOL_HEADER, CLIENT_VERSION, DEV_MODE_KEY, MANAGER_CHOICE_KEY, MANAGER_HEADER, MIN_HUB_PROTOCOL, MIN_HUB_PROTOCOL_HEADER, READ_TIMEOUT_MS } from "./lib/early-contract";
+import { CLIENT_FEATURES, CLIENT_HEADER, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_PROTOCOL_HEADER, CLIENT_VERSION, DEV_MODE_KEY, MANAGER_CHOICE_KEY, MANAGER_HEADER, MIN_HUB_PROTOCOL, MIN_HUB_PROTOCOL_HEADER, READ_TIMEOUT_MS } from "./lib/early-contract";
 
 /** The languages under `dir` (src/i18n/locales): code → the language subtags its _meta.json matches. Build time only. */
 export function localeDirs(dir: string): Record<string, string[]> {
@@ -56,6 +56,21 @@ export function standalonePages(dir = fileURLToPath(new URL("./modules/", import
     });
 }
 
+/** The files main.tsx loads before it draws that no tag or preload list names, for the service worker to keep with the
+ *  shell (src/lib/sw-routes.ts bootTag): its lazy imports that bring nothing beyond the files already started (Rolldown's
+ *  small chunks that only re-export a startup chunk: react, the client, the PWA helper, App…), and the early part of each
+ *  language's catalog, which the main conversation waits for (src/i18n/index.ts loadEarly). */
+export function bootFiles(
+  main: { dynamicImports: readonly string[] },
+  chunks: readonly { fileName: string; imports: readonly string[] }[],
+  started: ReadonlySet<string>,
+  earlyCatalogs: readonly string[],
+): string[] {
+  const lazy = main.dynamicImports.flatMap((file) => chunks.find((c) => c.fileName === file) ?? []);
+  const reexports = lazy.filter((c) => !started.has(c.fileName) && c.imports.every((name) => started.has(name)));
+  return [...new Set([...reexports.map((c) => c.fileName), ...earlyCatalogs])];
+}
+
 /** Keep the hub's <base> verbatim and run the classic script before any stylesheet can block it. */
 export function preloadAfterBase(html: string, script: string): string {
   const base = /<base(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/i.exec(html);
@@ -67,7 +82,7 @@ export function preloadAfterBase(html: string, script: string): string {
 /** Start the main conversation's read while the document is still being parsed. The module checks the inputs again. */
 export function earlyAssistantScript(): string {
   const client = JSON.stringify(CLIENT_PLATFORM + "/" + CLIENT_VERSION);
-  const clients = CLIENT_HEADERS.map((header) => JSON.stringify(header) + ": " + client).join(", ");
+  const clients = JSON.stringify(CLIENT_HEADER) + ": " + client;
   return `(function () {
     if (own) return;
     var apiBase = base.replace(/\\/+$/, "");
@@ -88,7 +103,7 @@ export function earlyAssistantScript(): string {
         "Authorization": "Bearer " + token,
         "Accept-Language": lang,
         ${clients},
-        ${JSON.stringify(CLIENT_HEADERS[0] + "-Instance")}: instance,
+        ${JSON.stringify(CLIENT_HEADER + "-Instance")}: instance,
         ${JSON.stringify(CLIENT_PROTOCOL_HEADER)}: ${JSON.stringify(String(CLIENT_PROTOCOL))},
         ${JSON.stringify(MIN_HUB_PROTOCOL_HEADER)}: ${JSON.stringify(String(MIN_HUB_PROTOCOL))},
         "X-Persona-Features": ${JSON.stringify(CLIENT_FEATURES.join(","))}
@@ -179,11 +194,13 @@ export function preloadScript(files: PreloadFiles, { earlyAssistant = false } = 
 })();`;
 }
 
-/** Font registration and the Hub read are deferred until after the app commits and the browser has painted it. */
-export function fontStartupScript(module: string): string {
+/** Font registration, the Hub read, and optional post-paint idle chunk prefetch are deferred until after the app
+ *  commits and the browser has painted it. */
+export function fontStartupScript(module: string, prefetch: readonly string[] = []): string {
+  const warmSet = prefetch.length ? `\n  window.__personaWarm = ${JSON.stringify(prefetch)};` : "";
   return `(function () {
   var root = document.getElementById("root");
-  if (/^screen\\/[^/]/.test(location.pathname.slice(new URL(document.baseURI).pathname.length))) return;
+  if (/^screen\\/[^/]/.test(location.pathname.slice(new URL(document.baseURI).pathname.length))) return;${warmSet}
   function start() {
     requestAnimationFrame(function () {
       requestAnimationFrame(function () {

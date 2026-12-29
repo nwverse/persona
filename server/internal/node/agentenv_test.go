@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -64,7 +65,7 @@ func TestGeneratedConfigNamesTheNodesDirectory(t *testing.T) {
 	}
 	bin := filepath.Join(home, "bin dir", "personad") // quoted in the hook commands
 	fakeProgram(t, bin, `printf '%s' "${PERSONA_HOME-unset}"`)
-	if err := writeGeneratedConfig(dir, bin, true); err != nil {
+	if err := (&Node{dir: dir, bin: bin}).writeClaudeConfig(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -79,10 +80,8 @@ func TestGeneratedConfigNamesTheNodesDirectory(t *testing.T) {
 	if err != nil || json.Unmarshal(b, &mcp) != nil {
 		t.Fatalf("mcp.json: %v %s", err, b)
 	}
-	for _, name := range []string{"persona", compat.MCPServer} {
-		if s := mcp.MCPServers[name]; s.Command != bin || s.Env["PERSONA_HOME"] != dir {
-			t.Fatalf("mcp.json %s: %+v", name, s)
-		}
+	if s := mcp.MCPServers["persona"]; len(mcp.MCPServers) != 1 || s.Command != bin || s.Env["PERSONA_HOME"] != dir {
+		t.Fatal(mcp.MCPServers)
 	}
 	t.Setenv("PERSONA_HOME", mcp.MCPServers["persona"].Env["PERSONA_HOME"])
 	if got := nodeclient.SocketPath(); got != filepath.Join(dir, "node.sock") {
@@ -256,7 +255,7 @@ func TestAgentStartInRealShellsHasTheNodesDirectoryOnly(t *testing.T) {
 				for _, resume := range []bool{false, true} {
 					spec := claudeLaunch{Launcher: l}
 					line := n.agentCommand(withHerdrAgent(typedHerdrAgent(&herdrHost{}, "claude", bin),
-						n.claudeCommandLine(spec, "--session-id "+startID, shellQuote)), shellQuote, bin)
+						termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, spec, "--session-id "+startID, shellQuote)), shellQuote, bin)
 					if resume {
 						argv, ok := n.claudeResumeArgv(spec, startID)
 						if !ok {

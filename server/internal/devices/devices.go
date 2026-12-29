@@ -1024,12 +1024,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 	}
 	d.observeQuotaCheck(p.Method, out)
 	if p.Method == "sessions.list" { // the hub had the node list them again (its agent filters): the manager's list
-		var list struct {
-			Sessions   []proto.Session `json:"sessions"`
-			Incomplete bool            `json:"incomplete"`
-		}
-		if json.Unmarshal(out, &list) == nil && list.Sessions != nil {
-			sessions, accepted := m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, !list.Incomplete, true)
+		var list devicewire.SessionsListReply
+		if json.Unmarshal(out, &list) == nil && list.SessionsPresent {
+			sessions, accepted := m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, list.Complete(), true)
 			if accepted && m.hasRouteLeaseAnnotations() {
 				if raw, merr := json.Marshal(map[string]any{"sessions": sessions}); merr == nil {
 					out = raw
@@ -1083,8 +1080,8 @@ func wireError(err error) error {
 		return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 	case errors.Is(err, rpc.ErrNotSent):
 		switch {
-		case errors.Is(err, context.DeadlineExceeded):
-			return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
+		case apierr.NodeCode(err) == "timeout":
+			return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error(), Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}
 		case errors.Is(err, context.Canceled):
 			return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 		case errors.Is(err, errOffline), errors.Is(err, rpc.ErrClosed), isTransportError(err):
@@ -1094,13 +1091,9 @@ func wireError(err error) error {
 		return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 	case errors.Is(err, errOffline), errors.Is(err, rpc.ErrClosed): // closed before it went out
 		return &rpc.Error{Code: devicewire.CodeMachineOffline, Message: err.Error()}
-	case errors.Is(err, context.DeadlineExceeded):
+	case apierr.NodeCode(err) == "timeout":
 		return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
 	case isTransportError(err):
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
-		}
 		// Any raw transport write/stream failure not marked ErrNotSent may have partially reached the node.
 		return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 	}
@@ -1180,6 +1173,7 @@ func (d *Devices) summaryOf(m *Machine) Summary {
 		TodoCreationID:      m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.TodoCreationID),
 		BoundaryConstraints: m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.BoundaryConstraints),
 		GoalSync:            m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.GoalSync)}
+	s.StatusTimedOut = !s.Online && proto.MachineStatusTimedOut(m.err)
 	m.mu.Unlock()
 	s.Reachable = m.reachable()
 	s.HubOwn = d.hubOwn(m)
@@ -1270,15 +1264,12 @@ func (d *Devices) Relist(ctx context.Context, id string) error {
 	if m == nil {
 		return ErrNoMachine
 	}
-	var list struct {
-		Sessions   []proto.Session `json:"sessions"`
-		Incomplete bool            `json:"incomplete"`
-	}
+	var list devicewire.SessionsListReply
 	snapshot := new(sessionSnapshot)
 	if err := m.callWithSnapshot(ctx, "sessions.list", json.RawMessage(`{}`), &list, snapshot); err != nil {
 		return err
 	}
-	m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, !list.Incomplete, true)
+	m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, list.Complete(), true)
 	return nil
 }
 
@@ -1292,6 +1283,7 @@ type Summary struct {
 	// the Agents there without asking the node again (assistant/task_handoff.go, nodeExecutable).
 	Executable          string
 	Online, Reachable   bool
+	StatusTimedOut      bool
 	RepoAdapters        bool // the online node advertised a local repository adapter
 	TodoCreationID      bool
 	BoundaryConstraints bool

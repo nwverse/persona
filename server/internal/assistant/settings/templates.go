@@ -212,7 +212,7 @@ func OwnSettingCardTitle(key, fallbackTitle string, cardTitle func(i18n.Lang) st
 	if cardTitle != nil {
 		return cardTitle(l)
 	}
-	if k, ok := CardTitleKeys[key]; ok {
+	if k := CardTitleKey(key); k != "" {
 		return i18n.T(l, "assistant-settings_tool."+k)
 	}
 	return fallbackTitle
@@ -225,8 +225,6 @@ func MissingManagedSettingError(k *kernel.Kernel, key string, errUIUnavailable, 
 	switch {
 	case key == UIPlacementsKey:
 		return errUIUnavailable
-	case key == RetiredModelLedBundleKey:
-		return ErrModelLedBundleRetired
 	}
 	if _, ok := DirectionPromptID(key); ok {
 		return errNoDirection

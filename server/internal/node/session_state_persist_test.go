@@ -19,6 +19,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"pgregory.net/rapid"
@@ -172,7 +176,7 @@ func TestStatePersistenceOrdersActualRPCNotifications(t *testing.T) {
 	const id = "00000000-0000-4000-8000-000000000001"
 	n.state.Sessions[id] = sessionState{Launcher: "initial", Cwd: "/tmp", StartedAt: time.Now()}
 	old := sessionState{Launcher: "claude", Model: "claude-sonnet-5-5", Cwd: "/tmp", StartedAt: time.Now(),
-		PendingHandoff: &pendingHandoff{Text: strings.Repeat("handoff", 4<<20)}}
+		PendingHandoff: &recordwire.Handoff{Text: strings.Repeat("handoff", 4<<20)}}
 	oldDone := make(chan struct{})
 	go func() {
 		n.state.put(id, old)
@@ -292,15 +296,22 @@ func TestStatePersistenceNeverLoosensRestrictions(t *testing.T) {
 		v.EnforceReadonlyOSSandbox = v.EnforceReadonlyRuntime != "" && rapid.Bool().Draw(t, "sandbox")
 		return v
 	})
+	startOf := func(v sessionState) acceptedStart {
+		return acceptedStart{launcher: "agy", remote: v.RemoteAgent, dispatch: v.DispatchReadonly, runtime: v.EnforceReadonlyRuntime, sandbox: v.EnforceReadonlyOSSandbox}
+	}
 	writes := map[string]func(s *stateFile, id, other string, v sessionState){
 		"load":     func(s *stateFile, id, _ string, v sessionState) { s.merge(map[string]sessionState{id: v}) },
 		"put":      func(s *stateFile, id, _ string, v sessionState) { s.put(id, v) },
 		"put back": func(s *stateFile, id, _ string, v sessionState) { s.putBack(id, v, v.Visitor) },
-		"update": func(s *stateFile, id, _ string, v sessionState) {
-			s.update(id, func(r *sessionState) bool { *r = v; return true })
+		"start":    func(s *stateFile, id, _ string, v sessionState) { s.acceptStart(id, startOf(v), "", "") },
+		"agy start": func(s *stateFile, id, _ string, v sessionState) {
+			s.acceptAgyStart(id, startOf(v), "", false, false, modelhttp.Source{}, v.Visitor)
 		},
-		"create": func(s *stateFile, id, _ string, v sessionState) {
-			s.updateOrCreate(id, v, func(r *sessionState) bool { *r = v; return true })
+		"agy resume": func(s *stateFile, id, _ string, v sessionState) {
+			s.acceptAgyResume(id, startOf(v), modelhttp.Source{})
+		},
+		"assistant": func(s *stateFile, id, _ string, v sessionState) {
+			s.acceptReadonlyAssistant(id, startOf(v), true, "", false)
 		},
 		"claim":           func(s *stateFile, id, _ string, _ sessionState) { s.claimVisitorThread(id, "/w", "codex") },
 		"boundary":        func(s *stateFile, id, _ string, v sessionState) { s.setBoundaryConstraints(id, v.BoundaryConstraints) },
@@ -373,7 +384,7 @@ func loosened(old, v sessionState) (fields []string) {
 		"RemoteAgent":              old.RemoteAgent && !v.RemoteAgent,
 		"Visitor":                  old.Visitor && !v.Visitor,
 		"Guest":                    old.Guest != nil && (v.Guest == nil || len(old.Guest) == 0 && len(v.Guest) > 0),
-		"GuestKind":                old.GuestKind != "" && v.GuestKind == "" || specificGuestKind(old.GuestKind) != "" && specificGuestKind(v.GuestKind) == "",
+		"GuestKind":                old.GuestKind != "" && v.GuestKind == "" || record.SpecificGuestKind(old.GuestKind) != "" && record.SpecificGuestKind(v.GuestKind) == "",
 	} {
 		if loose {
 			fields = append(fields, field)
@@ -395,9 +406,9 @@ func combinedRestrictions(op string, cur, v sessionState) sessionState {
 	if op == "adopt" || op == "restore" {
 		return cur // the switch's own guest marks are not taken
 	}
-	cur.GuestKind = cmp.Or(specificGuestKind(cur.GuestKind, v.GuestKind), cur.GuestKind, v.GuestKind)
+	cur.GuestKind = cmp.Or(record.SpecificGuestKind(cur.GuestKind, v.GuestKind), cur.GuestKind, v.GuestKind)
 	if op == "load" && v.Guest != nil && len(v.Guest) == 0 {
-		cur.Guest, cur.GuestKind = v.Guest, cmp.Or(specificGuestKind(cur.GuestKind), "revoked")
+		cur.Guest, cur.GuestKind = v.Guest, cmp.Or(record.SpecificGuestKind(cur.GuestKind), "revoked")
 	} else if cur.Guest == nil {
 		cur.Guest = v.Guest
 	}
@@ -460,12 +471,12 @@ func TestRestartRestoresTheBindings(t *testing.T) {
 						old, st := fmt.Sprintf("pi-%d", step), sessionState{Launcher: "pi", Pane: pane, StartedAt: clock(), DispatchReadonly: rapid.Bool().Draw(t, "readonly"),
 							BoundaryConstraints: rapid.SampledFrom([]*proto.BoundaryConstraints{nil, {NoOutwardSend: true}, {NoGitPushMerge: true}}).Draw(t, "boundary")}
 						n.state.put(old, st)
-						n.panes.Relabel(pane, old)
+						relabelPaneLocked(n, pane, old)
 						start = new(st)
 						st.keepRestrictions(handed[id])
 						handed[id] = st
 					}
-					left := n.panes.Relabel(pane, id)
+					left := relabelPaneLocked(n, pane, id)
 					late = append(late, write{pane, id, func() { n.savePaneMove(pane, id, clock, start, left) }})
 				}
 			}
@@ -489,6 +500,87 @@ func TestRestartRestoresTheBindings(t *testing.T) {
 				}
 				n.bindPane(pane, id)
 			}
+		}
+	})
+}
+
+// Wherever the scan that names a start's session falls among what the start writes, also at the same moment, the session has
+// all that the start and its own record before restrict, in memory and as the hub was sent it last.
+func TestStartWritesFollowTheScan(t *testing.T) {
+	limits := []*proto.BoundaryConstraints{nil, {NoOutwardSend: true}, {NoGitPushMerge: true}, {NoFileWrites: true, NoOutwardSend: true}}
+	taints := []*proto.ContentTaint{nil, {SourceClass: proto.TaintSourceWeb}}
+	rapid.Check(t, func(t *rapid.T) {
+		const pane, fallback, real = "w1:p2", "omp-w1-p2", sidA
+		sent := map[string]sessionState{}
+		n := &Node{state: newState()}
+		n.state.persist = func(id string, v sessionState) { sent[id] = v }
+		row := func(name string) sessionState {
+			return sessionState{Launcher: name, Pane: pane, StartedAt: time.Unix(1e9, 0), DispatchReadonly: rapid.Bool().Draw(t, name+" readonly"),
+				Visitor: rapid.Bool().Draw(t, name+" visitor"), BoundaryConstraints: rapid.SampledFrom(limits).Draw(t, name+" limits")}
+		}
+		var want []sessionState
+		if rapid.Bool().Draw(t, "known") {
+			known := row("known")
+			n.state.put(real, known)
+			want = append(want, known)
+		}
+		start, visitor, limit, taint := row("omp"), rapid.Bool().Draw(t, "marked"), rapid.SampledFrom(limits).Draw(t, "limits"), rapid.SampledFrom(taints).Draw(t, "taint")
+		want = append(want, start, sessionState{Visitor: visitor, BoundaryConstraints: limit})
+		var late func()
+		scan := func() {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			left := n.panes.Session(pane)
+			plan := panes.NewScanPlan(
+				map[string]host.Agent{real: {PaneID: pane}},
+				map[string]bool{},
+			).WithRelabel(pane, real).WithAlias(fallback, panes.NewAlias(real, pane))
+			n.panes.CommitScan(nil, plan)
+			var found *sessionState
+			if st, ok := n.state.get(fallback); ok {
+				found = &st
+			}
+			late = func() { n.savePaneMove(pane, real, time.Now, found, fallback, left) }
+		}
+		asked := &proto.Session{SessionID: fallback}
+		writes := []func(){
+			func() { n.state.startTerminal(t.Context(), fallback, n.resolveAlias, startPlace{pane: pane}, start) },
+			func() {
+				_ = n.noteUnisolatedVisitorStart(map[string]bool{}, visitor, &proto.Session{SessionID: fallback}, nil, "omp")
+			},
+			func() { n.applySessionContentTaint(fallback, taint, false) },
+			func() { n.applySessionBoundaryConstraints(fallback, limit) },
+			func() { n.state.identifyStart(asked, n.resolveAlias, "op") },
+			func() { n.state.confirmCreation(asked, n.resolveAlias, "creation", "incarnation", "todo_1") },
+			func() { n.state.attachParent(asked, n.resolveAlias, sidB, "", "dispatch") },
+		}
+		at, written := rapid.IntRange(0, len(writes)-1).Draw(t, "scan at"), rapid.IntRange(0, len(writes)).Draw(t, "written after")
+		for i, write := range writes {
+			var both sync.WaitGroup
+			if i == at {
+				both.Go(scan)
+			}
+			both.Go(write)
+			both.Wait()
+			if late != nil && written <= i {
+				late()
+				late = nil
+			}
+		}
+		if late != nil {
+			late()
+		}
+		got, _ := n.state.get(real)
+		for _, w := range want {
+			if lost := loosened(w, got); len(lost) > 0 {
+				t.Fatalf("lost %v of %+v", lost, w)
+			}
+		}
+		if got.StartOpID != "op" || got.CreationID != "creation" || got.TodoCreationID != "todo_1" || got.ParentSessionID != sidB {
+			t.Fatalf("lost who asked for the start: %+v", got)
+		}
+		if got.Launcher != "omp" || taint.Active() && !got.ContentTaint.Active() || !reflect.DeepEqual(got, sent[real]) {
+			t.Fatalf("recorded %+v, sent %+v", got, sent[real])
 		}
 	})
 }

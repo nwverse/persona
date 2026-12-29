@@ -48,7 +48,7 @@ class HttpAssistantManagement private constructor(
     /** Asking a node to start a CLI and list its models allows up to 70 s on the hub (`models_launchers_routes.go`). */
     private val modelsHttp = http.newBuilder().readTimeout(MODELS_TIMEOUT_SECONDS, TimeUnit.SECONDS).build()
 
-    override fun forManager(manager: String?): AssistantManagement =
+    override fun forManager(manager: String?): HttpAssistantManagement =
         HttpAssistantManagement(base.toString(), token, http, isCurrent, manager.orEmpty())
 
     private fun checkScope() { if (!isCurrent()) throw CancellationException("Pairing changed") }
@@ -765,9 +765,42 @@ class HttpAssistantManagement private constructor(
         // A refusal could carry more history than the bounded error body. Read the authoritative result.
         if (failure.status == 409) memoryDreams() ?: throw failure else throw failure
     }
+    override suspend fun memoryDreamProposals(): MemoryDreamProposalsResponse? = try {
+        JsonCodec.decodeFromJsonElement(assistant("GET", "memory", "dreams", "proposals"))
+    } catch (failure: HubFailure) {
+        if (failure.status == 404 || failure.status == 403 || failure.status == 405) null else throw failure
+    } catch (_: SerializationException) {
+        // A malformed payload cannot be shown safely; hide the section instead of failing the memory page.
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+    override suspend fun approveMemoryDreamProposal(id: String): MemoryDreamProposalDecisionResponse? =
+        decideMemoryDreamProposal(id, "approve")
+    override suspend fun rejectMemoryDreamProposal(id: String): MemoryDreamProposalDecisionResponse? =
+        decideMemoryDreamProposal(id, "reject")
+    private suspend fun decideMemoryDreamProposal(id: String, action: String): MemoryDreamProposalDecisionResponse? = try {
+        JsonCodec.decodeFromJsonElement(
+            assistant("POST", "memory", "dreams", "proposals", proposalId(id), action, body = buildJsonObject { }),
+        )
+    } catch (failure: HubFailure) {
+        when {
+            failure.status == 404 || failure.status == 405 -> null
+            failure.status == 403 -> throw MemoryDreamProposalForbiddenException(failure.message)
+            failure.status == 409 -> throw MemoryDreamProposalConflictException(failure.code, failure.message)
+            failure.status == 422 -> throw MemoryDreamProposalDeniedException(failure.message)
+            else -> throw failure
+        }
+    } catch (error: SerializationException) {
+        throw HubFailure(HubError.Protocol, "invalid memory suggestion response", cause = error, retryable = false)
+    }
     private fun memoryName(name: String): String {
         require(name.isNotBlank() && name != "." && name != ".." && '/' !in name && '\\' !in name)
         return name
+    }
+    private fun proposalId(id: String): String {
+        require(id.isNotBlank() && id != "." && id != "..")
+        return id
     }
     override suspend fun saveMemory(name: String, content: String) {
         assistant("PUT", "memory", memoryName(name), body = buildJsonObject { put("content", content) })
@@ -809,6 +842,16 @@ class HttpAssistantManagement private constructor(
         if ((failure.status == 409 || (failure.status ?: 0) >= 500) && !code.isNullOrBlank()) throw AssistantRefused(code, failure.message)
         throw failure
     }
+
+    override suspend fun agentHighlights() = try {
+        request("GET", listOf("api", "v1", "agents", "highlights")).highlightSections()
+    } catch (error: HubFailure) {
+        if (error.status == 404 || error.status == 405) throw UnsupportedOperationException(error)
+        throw error
+    }
+
+    override suspend fun knowledgeOverview() =
+        request("GET", listOf("api", "v1", "kb", "stats")).knowledgeOverview()
 
     override suspend fun usageDays(days: Int): UsageDays {
         require(days in 1..371) { "days is 1 to 371" }

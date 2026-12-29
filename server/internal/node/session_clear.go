@@ -337,10 +337,10 @@ func (n *Node) restartClearedSession(ctx context.Context, p *sessionClearLaunch,
 		addCleared(p.agyConversation)
 		addCleared(reportedAgyConversation(a))
 		addCleared(n.agyReports[a.PaneID].conversation)
-		for _, byPane := range n.hostAgyRaw {
-			addCleared(byPane[a.PaneID])
+		for raw := range n.hostBook.AgyRawForPane(a.PaneID) {
+			addCleared(raw)
 		}
-		for _, agents := range n.hostAgents {
+		for _, agents := range n.hostBook.AllAgents() {
 			for _, raw := range agents {
 				if raw.PaneID == a.PaneID {
 					addCleared(reportedAgyConversation(raw))
@@ -464,18 +464,6 @@ func (n *Node) restoreClearedSession(ctx context.Context, p *sessionClearLaunch,
 		_, err := n.startOnce(ctx, p.cwd, p.launcher, "", p.id, a.WorkspaceID, p.mode, p.effort, "", "", p.engine, p.execution)
 		n.state.putBack(p.id, p.previous, p.previous.Launcher != "")
 		return err
-	}
-}
-
-// keepClearMetadata preserves the Agent's identity in Persona without copying conversational state or history.
-func keepClearMetadata(ctx context.Context, st *sessionState) {
-	if p := clearingSession(ctx); p != nil {
-		old := p.previous
-		st.InheritedTitle = p.title
-		st.PersonaTab, st.DispatchReadonly, st.BoundaryConstraints = old.PersonaTab, st.DispatchReadonly || old.DispatchReadonly, proto.MergeBoundaryConstraints(st.BoundaryConstraints, old.BoundaryConstraints)
-		st.TaskID, st.WorkspaceID, st.WorkspaceHost, st.WorkspaceLabel = old.TaskID, old.WorkspaceID, old.WorkspaceHost, old.WorkspaceLabel
-		st.SideOf, st.IsSubagent = old.SideOf, old.IsSubagent
-		st.ParentSessionID, st.ParentMachineID, st.SubagentOrigin = old.ParentSessionID, old.ParentMachineID, old.SubagentOrigin
 	}
 }
 

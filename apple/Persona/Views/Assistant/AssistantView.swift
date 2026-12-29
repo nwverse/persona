@@ -34,6 +34,7 @@ struct AssistantView: View {
     #if os(iOS)
     /// The iPad's tabs omit Inbox and Settings: the sidebar column lists them as the shell's does.
     @Environment(\.padRouter) private var padRouter
+    @StoredValue(CompactFloatingChromePrefs.enabledKey) private var compactFloatingChrome = CompactFloatingChromePrefs.enabledByDefault
     #endif
     @State private var pending: PendingStart?
     /// This page's id for a call from its new conversation (`StarterCall.page`) where there is no Sidebar layout around
@@ -352,6 +353,23 @@ struct AssistantView: View {
         return shell?.drawer ?? drawer
     }
 
+    private struct ChatVisit: Hashable {
+        let key: SessionKey
+        let readingOwner: String?
+    }
+
+    private func readingOwner(for key: SessionKey) -> String? {
+        #if os(iOS)
+        guard model.usesPhoneChats, let scope = model.phoneChats.scope else { return nil }
+        if let other = model.otherAssistant(of: key) {
+            return PhoneChatResume.Scope(group: scope.group, account: scope.account, assistant: other.id).suffix
+        }
+        return scope.suffix
+        #else
+        return nil
+        #endif
+    }
+
     /// The stack's root page. Each branch is erased in an `@inline(never) -> AnyView` helper so cold first-render
     /// metadata never combines `ChatView` + `ShellHome` + `AssistantHome` on one stack frame (`MainPagesStackTests`).
     @inline(never) private func buildRoot() -> AnyView {
@@ -375,8 +393,10 @@ struct AssistantView: View {
 
     @inline(never) private func buildRootChat(_ key: SessionKey) -> AnyView {
         // Another assistant's conversation not listed yet: read through the manager it was opened for.
-        ChatView(key: key, style: .assistant, itemManager: model.assistantItemManagers[key])
-            .id(key)
+        let visit = ChatVisit(key: key, readingOwner: readingOwner(for: key))
+        return ChatView(key: key, style: .assistant, itemManager: model.assistantItemManagers[key],
+                        readingOwner: visit.readingOwner)
+            .id(visit)
             #if os(iOS)
             .environment(\.messageLiftHost, liftHost)
             .background {
@@ -488,13 +508,25 @@ struct AssistantView: View {
         // header. Match `ChatView.sideHeaderTopInset` (`Theme.Space.s`) by clearing the container top inset so
         // Persona and Agent capsules share one baseline flush with the left sidebar header.
         let pinDuoSideTop = widthClass == .regular && split?.sideBars == true
+        let topBarFloatingCorner = CompactFloatingChromeState.showsAssistantCompactFloatingTopBar(
+            preferenceEnabled: compactFloatingChrome,
+            isCompactWidth: widthClass == .compact,
+            sidebarIsColumn: widthClass == .regular,
+            hasConversationKey: pending == nil && current != nil
+        )
         #endif
         return buildRoot()
             .modifier(TopExtraBesideStatusBar(extra: currentSpace == nil ? 0 : categoriesHeight))
         // No system bar: the top bar floats over the conversation with a fog under it (it scrolls beneath).
         .toolbarVisibility(.hidden, for: .navigationBar)
         .background { RootBarHidden(atRoot: atRoot, roots: embedded ? unified : nil) }
-        .overlay(alignment: .top) {
+        .overlay(alignment: {
+            #if os(iOS)
+            topBarFloatingCorner ? .topLeading : .top
+            #else
+            .top
+            #endif
+        }()) {
             AssistantTopBar(key: pending == nil ? current : nil,
                             sidebarIsColumn: widthClass == .regular,
                             sidebarShown: sidebarColumnShown,
@@ -504,12 +536,15 @@ struct AssistantView: View {
                             openSidebar: toggleSidebar,
                             // In a health conversation New opens Health's new conversation page, whose list has the
                             // space's past ones (#4329); elsewhere the assistant's.
-                            newConversation: newFromTopBar,
+                            newConversation: shell?.phoneChats == true ? newConversation : newFromTopBar,
                             openKnowledge: { if placesByValue { show(.knowledge) } else { showKnowledge = true } },
                             openProfile: { if placesByValue { show(.profile) } else { navPath.wrappedValue.append(AssistantProfileRootRoute()) } })
             .modifier(BesideStatusBar())
             #if os(iOS)
             .liftBlur(host: liftHost)
+            .opacity(shell?.phoneEditorOpen == true ? 0 : 1)
+            .allowsHitTesting(shell?.phoneEditorOpen != true)
+            .accessibilityHidden(shell?.phoneEditorOpen == true)
             #endif
         }
         // A space conversation's categories under the bar (#13500); the conversation leaves their height free.
@@ -1381,7 +1416,8 @@ struct AssistantView: View {
         // From an open conversation, New chat is the welcome page. The empty page after Clear context stays only
         // when New chat is tapped from that page (nothing is open) (#5100).
         model.forgetMainClearForNewChat(from: current)
-        withAnimation(Theme.Motion.standard) {
+        if shell?.phoneChats == true { model.noteNewAssistantChat() }
+        withAnimation(Theme.Motion.reduced ? nil : Theme.Motion.standard) {
             starterEffort = nil
             model.assistantCurrent = nil
             pending = nil
@@ -2541,6 +2577,8 @@ struct StarterComposer: View {
                     #endif
                 }
                 #if os(iOS)
+                .modifier(StarterPhoneEffort(modes: shell, starter: starterModels, disabled: disabled, gated: gate != nil,
+                                             source: { effortSource }))
                 .environment(\.composerPlacement, composerPlacement)
                 #endif
                 .environment(\.composerListKeys, activeListKeys)
@@ -2600,7 +2638,11 @@ struct StarterComposer: View {
                 Task {
                     let movies = items.filter(PickedMovie.isVideo) // sent as files (VideoAttach.swift)
                     if !movies.isEmpty { videos.start(movies, machine: machine, model: model) }
-                    await MessagePhotos.load(items.filter { !PickedMovie.isVideo($0) }, model: model) { add($0) }
+                    let currentLimits = limits
+                    await MessagePhotos.loadEncoded(items.filter { !PickedMovie.isVideo($0) }, maxSide: CGFloat(currentLimits.maxSide), model: model) { original, encoded in
+                        MessagePhotos.addPreencoded(encoded, original: original, to: &draft.held.images, model: model, limits: currentLimits,
+                                                    spill: MessagePhotos.spill(into: files, machine: machine, model: model, dest: uploadDest))
+                    }
                     picks = []
                 }
             }

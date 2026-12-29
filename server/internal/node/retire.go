@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -671,10 +672,11 @@ func (n *Node) confirmHerdrPaneGone(ctx context.Context, id, pane string) error 
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if _, running := n.agents[id]; running {
+	if _, running := n.panes.AgentOK(id); running {
 		return orca.TerminalChangedRefusal()
 	}
-	for _, p := range n.layouts[h.Kind()].panes {
+	l, _ := n.hostBook.LayoutOf(h.Kind())
+	for p := range l.Panes() {
 		if p.PaneID == pane {
 			return orca.TerminalChangedRefusal()
 		}
@@ -1134,7 +1136,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 	// In an Orca terminal the resumed Codex keeps that terminal's hooks, as a new start there does (codex_start.go).
 	owner, _ := launch.(interface{ Kind() string })
 	isolateHooks := owner != nil && owner.Kind() == host.Orca
-	b, _ := json.Marshal(codexStartFile{Visitor: st.Visitor, Source: sourceSession(st.ModelSource, id), SourceHosts: sourceHostsFor(st.ModelSource), Argv: argv, Prompt: prompt, Agent: herdrAgentFor(launch, "codex"), IsolateHooks: isolateHooks, Dir: st.Cwd, ReadonlyReportToken: reportToken})
+	b, _ := json.Marshal(codexStartFile{Visitor: st.Visitor, Source: sourceSession(st.ModelSource, id), SourceHosts: modelswitch.SourceHostsFor(st.ModelSource), Argv: argv, Prompt: prompt, Agent: herdrAgentFor(launch, "codex"), IsolateHooks: isolateHooks, Dir: st.Cwd, ReadonlyReportToken: reportToken})
 	if err := os.WriteFile(file, b, 0o600); err != nil {
 		return err
 	}

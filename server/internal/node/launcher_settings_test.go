@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -234,58 +235,6 @@ func TestClaudeSettingsMergesTheLaunchers(t *testing.T) {
 			t.Errorf("%s: %s, want %s", launcher, got, ours)
 		}
 	}
-}
-
-func TestPluginWorktreeCwd(t *testing.T) {
-	home := t.TempDir()
-	n := &Node{home: home, dir: filepath.Join(home, "state")}
-	root := filepath.Join(n.dir, nodePluginsDir)
-	cwd := mkdir(t, filepath.Join(root, "plugin", "worktree"))
-	outside := mkdir(t, filepath.Join(home, "project"))
-	outsideChild := mkdir(t, filepath.Join(outside, "child"))
-	escapeChild := filepath.Join(root, "escape-child")
-	links := map[string]string{
-		filepath.Join(root, "escape"): outside,
-		filepath.Join(home, "alias"):  cwd,
-		filepath.Join(home, "root"):   root,
-		escapeChild:                   outsideChild,
-	}
-	for name, target := range links {
-		if err := os.Symlink(target, name); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, tc := range []struct {
-		name, cwd string
-		want      bool
-	}{
-		{"empty", "", false},
-		{"inside", cwd, true},
-		{"root itself", root, false},
-		{"symlink to root itself", filepath.Join(home, "root"), false},
-		{"prefix sibling", filepath.Join(root+"-backup", "plugin"), false},
-		{"ordinary directory", outside, false},
-		{"symlink out of root", filepath.Join(root, "escape"), false},
-		{"parent segment after a symlink", escapeChild + string(filepath.Separator) + filepath.FromSlash("../child"), false},
-		{"symlink into root", filepath.Join(home, "alias"), true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := n.pluginWorktreeCwd(tc.cwd); got != tc.want {
-				t.Errorf("pluginWorktreeCwd(%q) = %v, want %v", tc.cwd, got, tc.want)
-			}
-		})
-	}
-	t.Run("symlinked plugin root and data directory fallback", func(t *testing.T) {
-		state := mkdir(t, filepath.Join(home, "fallback"))
-		t.Setenv("PERSONA_HOME", state)
-		if err := os.Symlink(root, filepath.Join(state, nodePluginsDir)); err != nil {
-			t.Fatal(err)
-		}
-		n := &Node{home: home}
-		if !n.pluginWorktreeCwd(cwd) || n.pluginWorktreeCwd(root) {
-			t.Error("resolved plugin root must contain its descendants and exclude itself")
-		}
-	})
 }
 
 func TestClaudePluginWorktreeSettingsWithoutHooksPlugin(t *testing.T) {
@@ -518,7 +467,7 @@ func TestManagedGatewaySettingsMaskInheritedModels(t *testing.T) {
 		"CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_CUSTOM_MODEL_OPTION", "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME",
 		"ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION", "CLAUDE_CODE_MODEL_CAPABILITIES",
 	}
-	userEnv := map[string]string{gatewayDiscoveryVar: "1"}
+	userEnv := map[string]string{modelswitch.GatewayDiscoveryVar: "1"}
 	for _, key := range modelVars {
 		userEnv[key] = "other-gateway-model"
 	}
@@ -588,7 +537,7 @@ func TestManagedGatewaySettingsMaskInheritedModels(t *testing.T) {
 					t.Errorf("modelPicker = %s, want an empty options array (error: %v)", raw, err)
 				}
 			}
-			if _, set := env[gatewayDiscoveryVar]; set {
+			if _, set := env[modelswitch.GatewayDiscoveryVar]; set {
 				t.Error("settings unexpectedly overrode gateway discovery")
 			}
 			if hooks := hookCommands(t, s, "Stop"); !slices.Equal(hooks, []string{"personad hook"}) {

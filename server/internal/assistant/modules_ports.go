@@ -88,7 +88,7 @@ func (p briefTaskPort) BoardRows(ctx context.Context, lang, web string, now time
 }
 
 func (p briefTaskPort) AskCopy(todoID, lang string) (modapi.BriefAsk, bool) {
-	a, ok := p.s.askCopy(todoID)
+	a, ok := p.s.accept.Ask(todoID)
 	if !ok {
 		return modapi.BriefAsk{}, false
 	}
@@ -100,7 +100,7 @@ func (p briefTaskPort) AskCopy(todoID, lang string) (modapi.BriefAsk, bool) {
 	return modapi.BriefAsk{
 		Links: append([]visualLink(nil), a.Links...), Changed: a.Changed, Conclusion: a.Conclusion,
 		Outcome: a.Outcome, Recommend: a.Recommend, Verdict: clip(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes),
-		RecommendText: recommendText(l, &a), Decide: decideAsk(&a),
+		RecommendText: recommendText(l, &a), Decide: a.IsDecision(),
 	}, true
 }
 
@@ -706,7 +706,7 @@ func (h webPublishHost) AgentTodoLinks(ctx context.Context, machine, session, cw
 			sup = t.Supervision.Supervisor
 		}
 		if t.PlanID != "" {
-			plans, err := h.s.taskPlanMap(ctx, []string{t.PlanID})
+			plans, err := h.s.planReads().byID(ctx, []string{t.PlanID})
 			if err != nil {
 				return nil, err
 			}

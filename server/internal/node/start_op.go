@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/startreceipt"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,12 +34,6 @@ func init() {
 func (n *Node) resumeSessionOnce(ctx context.Context, raw json.RawMessage) (any, error) {
 	return n.switches().starts.Resume(ctx, n.dir, raw, func(raw json.RawMessage) (any, error) { return n.handleMethod(ctx, "session.start", raw) })
 }
-
-// The state behind Node.startOps and Node.workspaceStarts is sessionexec's; this file reads and writes the session records.
-type (
-	startOpLog          = sessionexec.StartOps
-	workspaceStartGuard = sessionexec.Queue
-)
 
 // beginStartOp guards a new-Agent start carrying opID against duplicates on this node (#10674). If a session for opID
 // already exists (in memory or loaded from state.load), existing is returned and no new start should run. Otherwise finish
@@ -60,7 +53,7 @@ func (n *Node) beginStartOp(ctx context.Context, opID string) (existing *proto.S
 		return existing, nil, err
 	}
 	return nil, func(s *proto.Session) {
-		n.recordStartOpState(s, opID) // before a waiting call or start.status reads the end
+		n.state.identifyStart(s, n.resolveAlias, opID) // before a waiting call or start.status reads the end
 		end(s)
 	}, nil
 }
@@ -74,32 +67,6 @@ func (n *Node) reconciledSession(sid string, st sessionState) proto.Session {
 		Launcher:  st.Launcher,
 		Cwd:       st.Cwd,
 		Status:    proto.StatusIdle,
-	}
-}
-
-// recordStartOpState persists opID on the started session's state record so start.status still finds it after a node
-// restart (#10674).
-func (n *Node) recordStartOpState(s *proto.Session, opID string) {
-	if n.state == nil || s == nil || s.SessionID == "" || opID == "" {
-		return
-	}
-	updated := n.state.update(s.SessionID, func(v *sessionState) bool {
-		if v.StartOpID == opID {
-			return false
-		}
-		if v.StartOpID == "" {
-			v.StartOpID = opID
-			return true
-		}
-		return false
-	})
-	if !updated {
-		n.state.put(s.SessionID, sessionState{
-			Launcher:  s.Launcher,
-			Cwd:       s.Cwd,
-			StartedAt: time.Now().UTC(),
-			StartOpID: opID,
-		})
 	}
 }
 
@@ -186,7 +153,7 @@ func (n *Node) liveSessionInWorkspace(cwd string) (proto.Session, bool) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for sid, a := range n.agents {
+	for sid, a := range n.panes.Agents() {
 		if a.AgentStatus == proto.StatusOffline {
 			continue
 		}
@@ -525,7 +492,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		_, onRuntime := engineRuntimes[cmp.Or(p.Host, n.defaultKind())]
 		runtime, _ := n.startRuntimeIn(withStartHost(ctx, p.Host), p.Launcher)
 		if p.ResumeSessionID != "" || onRuntime || runtime != nil || isDesktopLauncher(p.Launcher) ||
-			isCodexAppLauncher(p.Launcher) || n.startAgentType(p.Launcher, p.AgentType) != "claude" {
+			isCodexAppLauncher(p.Launcher) || !n.claudeOwner(n.startAgentType(p.Launcher, p.AgentType)).modelAliases() {
 			return nil, refusal("model_aliases_unsupported", "model_aliases require a new Claude Code terminal session", nil)
 		}
 		modelAliases = &p.ModelAliases
@@ -596,8 +563,9 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		parentSID, parentMID := strings.TrimSpace(p.ParentSessionID), strings.TrimSpace(p.ParentMachineID)
 		origin := cmp.Or(strings.TrimSpace(p.SubagentOrigin), proto.SubagentOriginDispatch)
 		defer func() {
-			if sess := nodekit.StartResultSession(result, resultErr); sess != nil {
-				n.recordStartSubagent(sess, parentSID, parentMID, origin)
+			if sess := nodekit.StartResultSession(result, resultErr); sess != nil && sess.SessionID != "" {
+				n.state.attachParent(sess, n.resolveAlias, parentSID, parentMID, origin)
+				n.applySubagentState(sess, parentSID, parentMID, origin)
 			}
 		}()
 	}
@@ -799,7 +767,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 			return nil, nodekit.ErrVisitorSecret
 		}
 		p.PlanThen, rp.PlanThen, rp.Visitor = "", "", true
-		if n.startAgentType(p.Launcher, p.AgentType) == "claude" {
+		if n.claudeOwner(n.startAgentType(p.Launcher, p.AgentType)).visitorDefaultMode() {
 			p.PermissionMode, rp.PermissionMode = proto.ModeDefault, proto.ModeDefault
 		}
 	}
@@ -821,7 +789,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 	}
 	if work.runtime != nil {
 		rp.Model = work.runtimeModel
-		if !p.Orchestrator.Empty() && work.runtime.agent() != agyAgent {
+		if !p.Orchestrator.Empty() && !workAgentFamily(work.runtime.agent()).Orchestrator {
 			return nil, refusal("orchestrator_unsupported", "Orchestrator settings require an Antigravity launcher", nil)
 		}
 		s, instead, err := n.runtimeStartOn(ctx, work.runtime, rp)
@@ -883,11 +851,11 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 	// The terminal worker owns the echo, including when the RPC returns before it starts.
 	terminalEcho := echo
 	echo = nil
-	if n.startAgentType(p.Launcher, p.AgentType) == agyAgent &&
+	if workAgentFamily(n.startAgentType(p.Launcher, p.AgentType)).ReadonlyStartUnsupported &&
 		(p.EnforceReadonly || (p.ResumeSessionID != "" && n.isDispatchReadonly(p.ResumeSessionID))) {
 		return nil, readonlyStartUnsupported()
 	}
-	if p.Async && p.ResumeSessionID == "" && n.startAgentType(p.Launcher, p.AgentType) == "claude" {
+	if p.Async && p.ResumeSessionID == "" && n.claudeOwner(n.startAgentType(p.Launcher, p.AgentType)).asyncStart() {
 		s, err := n.startAsyncIn(p.Host, p.SessionID, p.Cwd, p.Launcher, p.Prompt, p.WorkspaceID, p.PermissionMode, p.Effort, tab, modelExecution{startEcho: terminalEcho, ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Visitor: visitor, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace})
 		return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 	}

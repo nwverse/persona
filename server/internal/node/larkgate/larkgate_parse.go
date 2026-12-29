@@ -1878,7 +1878,7 @@ func HasCurlDataFile(val string) bool {
 }
 
 // IsLarkFilter reports whether words invokes a pure output-only filter from LarkFilters, rejecting
-// flags that write files, execute programs, or mutate system state (#8413).
+// flags that write files, execute programs, read arbitrary files, or mutate system state (#8413).
 func IsLarkFilter(words []string) bool {
 	if len(words) == 0 {
 		return false
@@ -1889,8 +1889,12 @@ func IsLarkFilter(words []string) bool {
 	case "head":
 		// Gate projections also accept a leading plus in a head count.
 		return shellread.StdinHeadTailArgs(words[1:])
-	case "sed", "awk", "cat", "jq", "grep", "fgrep":
+	case "tail", "sed", "awk", "cat", "jq", "grep", "egrep", "fgrep", "column":
 		return shellread.StreamFilter(words)
+	case "cut":
+		return isStdinCutArgs(words[1:])
+	case "wc":
+		return isSafeWCArgs(words[1:])
 	case "yq":
 		return shellread.YqQuery(words)
 	}
@@ -1899,18 +1903,320 @@ func IsLarkFilter(words []string) bool {
 	return LarkFilters[words[0]] && IsSafeFilterInvocation(words[0], words[1:])
 }
 
+// isStdinCutArgs accepts cut invocations that read strictly from stdin with no file operands.
+func isStdinCutArgs(args []string) bool {
+	hasSelector := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return hasSelector && i == len(args)-1
+		}
+		if strings.HasPrefix(a, "--") {
+			key, val, inline := strings.Cut(a, "=")
+			switch key {
+			case "--complement", "--only-delimited", "--zero-terminated":
+				if inline {
+					return false
+				}
+			case "--bytes", "--characters", "--fields":
+				if !inline {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+					val = args[i]
+				}
+				if val == "" {
+					return false
+				}
+				hasSelector = true
+			case "--delimiter", "--output-delimiter":
+				if !inline {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+				}
+			default:
+				return false
+			}
+			continue
+		}
+		if !strings.HasPrefix(a, "-") || len(a) < 2 {
+			return false
+		}
+		for j := 1; j < len(a); j++ {
+			switch a[j] {
+			case 's', 'n', 'z':
+			case 'b', 'c', 'f':
+				val := a[j+1:]
+				if val == "" {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+					val = args[i]
+				}
+				if val == "" {
+					return false
+				}
+				hasSelector = true
+				j = len(a)
+			case 'd':
+				if j+1 == len(a) {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+				}
+				j = len(a)
+			default:
+				return false
+			}
+		}
+	}
+	return hasSelector
+}
+
+// isSafeWCArgs accepts wc invocations with known count flags and optional safe read-only
+// file operands, rejecting --files0-from, unknown flags, and sensitive credential paths.
+func isSafeWCArgs(args []string) bool {
+	afterEnd := false
+	for _, a := range args {
+		if !afterEnd && a == "--" {
+			afterEnd = true
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(a, "--") {
+			switch a {
+			case "--bytes", "--lines", "--words", "--chars", "--max-line-length":
+				continue
+			default:
+				return false
+			}
+		}
+		if !afterEnd && strings.HasPrefix(a, "-") && len(a) > 1 {
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'c', 'l', 'w', 'm', 'L':
+				default:
+					return false
+				}
+			}
+			continue
+		}
+		if a == "-" && !afterEnd {
+			continue
+		}
+		if !larkgateport.SafeReadOnlyPath(a) {
+			return false
+		}
+	}
+	return true
+}
+
 func IsSafeFilterInvocation(base string, args []string) bool {
 	switch base {
 	case "sort":
 		writesFile, runsProgram := InspectSortArgs(args)
-		return !writesFile && !runsProgram
+		return !writesFile && !runsProgram && isSafeSortFilterArgs(args)
 	case "date":
-		return secgate.SafeDateArgs(args)
+		return secgate.SafeDateArgs(args) && isSafeDateFilterArgs(args)
 	case "uniq":
-		return larkgateport.SafeUniqArgs(args)
+		return larkgateport.SafeUniqArgs(args) && isSafeUniqFilterArgs(args)
 	default:
 		return true
 	}
+}
+
+func isSafeSortFilterArgs(args []string) bool {
+	afterEnd := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !afterEnd && arg == "--" {
+			afterEnd = true
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(arg, "--") {
+			key, _, inline := strings.Cut(arg, "=")
+			if key != "--field-separator" && IsLongFlagPrefix(arg, "--files0-from", 4) {
+				return false
+			}
+			if key != "--random-sort" && IsLongFlagPrefix(arg, "--random-source", 4) {
+				return false
+			}
+			if !inline {
+				switch key {
+				case "--key", "--field-separator", "--temporary-directory", "--buffer-size",
+					"--batch-size", "--parallel", "--sort":
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+				}
+			}
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			for j := 1; j < len(arg); j++ {
+				switch arg[j] {
+				case 'k', 't', 'T', 'S':
+					if j+1 == len(arg) {
+						if i+1 >= len(args) {
+							return false
+						}
+						i++
+					}
+					j = len(arg)
+				}
+			}
+			continue
+		}
+		if afterEnd || arg != "-" {
+			if !larkgateport.SafeReadOnlyPath(arg) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isSafeUniqFilterArgs(args []string) bool {
+	afterEnd := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !afterEnd && arg == "--" {
+			afterEnd = true
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(arg, "--") {
+			if !strings.Contains(arg, "=") {
+				switch arg {
+				case "--skip-fields", "--skip-chars", "--check-chars":
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+				}
+			}
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			for j := 1; j < len(arg); j++ {
+				switch arg[j] {
+				case 'f', 's', 'w':
+					if j+1 == len(arg) {
+						if i+1 >= len(args) {
+							return false
+						}
+						i++
+					}
+					j = len(arg)
+				}
+			}
+			continue
+		}
+		if afterEnd || arg != "-" {
+			if !larkgateport.SafeReadOnlyPath(arg) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isSafeDateFilterArgs(args []string) bool {
+	afterEnd := false
+	noSet := false
+	hasShortF := false
+	nonFormatPos := 0
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !afterEnd && arg == "--" {
+			afterEnd = true
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(arg, "--") {
+			key, val, inline := strings.Cut(arg, "=")
+			if IsLongFlagPrefix(arg, "--file", 3) {
+				return false
+			}
+			if IsLongFlagPrefix(arg, "--reference", 4) {
+				if !inline {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+					val = args[i]
+				}
+				if val == "" || (val != "-" && !larkgateport.SafeReadOnlyPath(val)) {
+					return false
+				}
+				continue
+			}
+			if !inline {
+				switch key {
+				case "--date", "--rfc-3339":
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+				}
+			}
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			for j := 1; j < len(arg); j++ {
+				switch arg[j] {
+				case 'j':
+					noSet = true
+				case 'd', 'v', 'z':
+					if j+1 == len(arg) {
+						if i+1 >= len(args) {
+							return false
+						}
+						i++
+					}
+					j = len(arg)
+				case 'I':
+					j = len(arg)
+				case 'f':
+					hasShortF = true
+					if j+1 == len(arg) {
+						if i+1 >= len(args) {
+							return false
+						}
+						i++
+					}
+					j = len(arg)
+				case 'r':
+					var val string
+					if j+1 < len(arg) {
+						val = arg[j+1:]
+					} else {
+						if i+1 >= len(args) {
+							return false
+						}
+						i++
+						val = args[i]
+					}
+					if val == "" || (val != "-" && !larkgateport.SafeReadOnlyPath(val)) {
+						return false
+					}
+					j = len(arg)
+				}
+			}
+			continue
+		}
+		if !strings.HasPrefix(arg, "+") {
+			nonFormatPos++
+		}
+	}
+	// Reject GNU `date -f <file>` batch file reading; only BSD `date -j -f <strptime-fmt> <value>` uses -f as a format.
+	if hasShortF && !(noSet && nonFormatPos == 1) {
+		return false
+	}
+	return true
 }
 
 func SortExecutesProgram(words []string) bool {

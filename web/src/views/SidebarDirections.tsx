@@ -107,9 +107,10 @@ function StoreSidebarDirectionRow(p: Omit<Props, "directionTree">) {
 }
 
 function SidebarDirectionRowInner({ id, row, directionTree, agentSessions, dragHeaderProps, reserveSlot, ...p }: Omit<Props, "directionTree"> & { directionTree: DirectionTree | null }) {
+  const convPlacement = useSidebarConversationsPlacement();
   const node = useMemo(() => directionTree?.directions.find((d) => d.id === id && !d.secretary), [directionTree, id]);
   if (!node) {
-    const content = typeof row === "function" ? row(reserveSlot ? CONVERSATION_SPACER : null) : row;
+    const content = typeof row === "function" ? row(convPlacement.showDirectionTodos && reserveSlot ? CONVERSATION_SPACER : null) : row;
     return dragHeaderProps ? <div data-direction-drag-handle={id} {...dragHeaderProps}>{content}</div> : <>{content}</>;
   }
   return <DirectionTasks key={id} id={id} row={row} node={node} agentSessions={agentSessions} dragHeaderProps={dragHeaderProps} reserveSlot={reserveSlot} {...p} />;
@@ -117,13 +118,14 @@ function SidebarDirectionRowInner({ id, row, directionTree, agentSessions, dragH
 
 type MainChatTasksProps = Pick<Props, "row" | "reg" | "hover" | "go" | "onNavigate" | "isHiddenFiledSession">;
 
-function hasVisibleDirectionChildren(
+export function hasVisibleDirectionChildren(
   node: Direction | undefined,
   isHiddenFiledSession?: (filed: Pick<DirectionFiledSession, "machine_id" | "session_id" | "assistant">) => boolean,
+  includeFiledSessions = true,
 ): node is Direction {
   if (!node) return false;
   if (node.tasks?.length) return true;
-  if (!node.sessions?.length) return false;
+  if (!includeFiledSessions || !node.sessions?.length) return false;
   return isHiddenFiledSession ? node.sessions.some((s) => !isHiddenFiledSession(s)) : true;
 }
 
@@ -143,7 +145,8 @@ function drawRow(row: Props["row"], leading: React.ReactNode) {
 }
 
 export function SidebarConversationRow({ node, reserveSlot, isHiddenFiledSession, ...p }: Omit<Props, "directionTree" | "features" | "dragHeaderProps"> & { node?: Direction; reserveSlot: boolean }) {
-  if (!hasVisibleDirectionChildren(node, isHiddenFiledSession)) return <>{drawRow(p.row, reserveSlot ? CONVERSATION_SPACER : null)}</>;
+  const convPlacement = useSidebarConversationsPlacement();
+  if (!hasVisibleDirectionChildren(node, isHiddenFiledSession)) return <>{drawRow(p.row, convPlacement.showDirectionTodos && reserveSlot ? CONVERSATION_SPACER : null)}</>;
   return <DirectionTasks key={p.id} node={node} mode="conversation" isHiddenFiledSession={isHiddenFiledSession} {...p} />;
 }
 
@@ -187,6 +190,8 @@ export type SidebarDirectionsSectionProps = {
   createPlacementId?: string;
   /** Optional controlled public UI placements snapshot (skips global store in tests). */
   placements?: PublicPlacements;
+  /** Optional `data-arrange-group` / `data-arrange-group-head` key so hold-arrange can drag chats into or out of Pinned. */
+  arrangeGroup?: string;
 };
 
 /** Controlled pinned-directions section reusable across default sidebar and web_shells hosts. */
@@ -215,6 +220,7 @@ export function SidebarDirectionsSection({
   onCreateDirection,
   createPlacementId,
   placements,
+  arrangeGroup,
 }: SidebarDirectionsSectionProps) {
   const publicPlacements = usePublicUIPlacements();
   const narrow = useMedia(NARROW);
@@ -270,6 +276,22 @@ export function SidebarDirectionsSection({
       setDrop(null);
     }
   }, [canReorder]);
+  useEffect(() => {
+    if (!drop) return;
+    const clear = () => {
+      if (!dropRef.current) return;
+      dropRef.current = null;
+      setDrop(null);
+    };
+    // Bubble-phase fallback: item onDrop runs first to apply the reorder, while drops elsewhere or
+    // dragends that bypass the source handle still clear the dimmed state.
+    window.addEventListener("dragend", clear);
+    window.addEventListener("drop", clear);
+    return () => {
+      window.removeEventListener("dragend", clear);
+      window.removeEventListener("drop", clear);
+    };
+  }, [drop]);
   const createAction = createAllowed && convPlacement.showCreateDirection ? (
     <button
       type="button"
@@ -284,8 +306,8 @@ export function SidebarDirectionsSection({
     </button>
   ) : undefined;
   if (directions.length === 0) return createAction ? (
-    <div {...(dataAttr === "pinned" ? { "data-pinned-conversations": "" } : { "data-directions-section": "" })}>
-      <div data-conv-heading="" className="flex items-center gap-1 px-2 py-0.5">
+    <div {...(dataAttr === "pinned" ? { "data-pinned-conversations": "" } : { "data-directions-section": "" })} data-arrange-group={arrangeGroup}>
+      <div data-conv-heading="" data-arrange-group-head={arrangeGroup} className="flex items-center gap-1 rounded-control px-2 py-0.5">
         <div role="heading" aria-level={3} className="min-w-0 flex-1 truncate text-submeta font-semibold text-ink-3">
           {label}
         </div>
@@ -298,8 +320,10 @@ export function SidebarDirectionsSection({
     ? <StateTally chats counts={sectionCounts} />
     : undefined;
   return (
-    <div {...(dataAttr === "pinned" ? { "data-pinned-conversations": "" } : { "data-directions-section": "" })}>
-      <SubHeading label={label} folded={sectionFolded} onToggle={toggleSection} tally={sectionTally} trailing={createAction} />
+    <div {...(dataAttr === "pinned" ? { "data-pinned-conversations": "" } : { "data-directions-section": "" })} data-arrange-group={arrangeGroup}>
+      <div data-arrange-group-head={arrangeGroup} className="rounded-control">
+        <SubHeading label={label} folded={sectionFolded} onToggle={toggleSection} tally={sectionTally} trailing={createAction} />
+      </div>
       <Collapse open={!sectionFolded} sidebarFold>
         <div
           className="sidebar-indent"
@@ -339,6 +363,7 @@ export function SidebarDirectionsSection({
             const dragHeaderProps: DragHeaderProps = {
               draggable: true,
               onDragStart: (e) => {
+                if (e.defaultPrevented) return;
                 const target = e.target as HTMLElement | null;
                 if (target?.closest("button")) {
                   e.preventDefault();
@@ -481,7 +506,7 @@ const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, nod
     </button>
   ) : reserveSlot !== false ? (
     // nothing to open: the name stays in the column of the others
-    <span aria-hidden className={cx(chevron, "invisible")} />
+    <span aria-hidden data-conversation-slot="spacer" className={cx(chevron, "invisible")} />
   ) : null;
   const header = drawRow(row, disclosure);
   return (

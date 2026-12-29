@@ -81,13 +81,41 @@ type developmentState struct {
 	RequiresCurrent bool `json:"requires_current,omitempty"`
 }
 
+func loadDevelopmentState(path string) (developmentState, bool, error) {
+	var s developmentState
+	found, err := update.Load(path, &s)
+	return s, found, err
+}
+
+// reconcileDevelopmentState aligns loaded state with the running launcher.
+// A launcher change discards an ordinary follow selection so the newly
+// installed binary can serve directly, whereas a RequiresCurrent state keeps
+// its migrated worker and advances only the recorded launcher identity so
+// multi-generation handoff checks match the supervising launcher.
+func reconcileDevelopmentState(found bool, s developmentState, launcher string) (next developmentState, persistLauncher bool) {
+	if !found || (s.Launcher != launcher && !s.RequiresCurrent) {
+		return developmentState{Launcher: launcher}, false
+	}
+	if s.Launcher != launcher {
+		s.Launcher = launcher
+		return s, s.Current != nil
+	}
+	return s, false
+}
+
 func developmentStatePath(dir string) string { return filepath.Join(developmentDir(dir), "state.json") }
 
-const developmentRetryDelay = 20 * time.Second
+const (
+	developmentRetryDelay    = 20 * time.Second
+	maxDevelopmentRetryDelay = 6 * time.Hour
+	retryBeforeStop          = false
+	retryAfterStop           = true
+)
 
 type developmentRetry struct {
-	SHA256 string    `json:"sha256"`
-	Until  time.Time `json:"until"`
+	SHA256           string    `json:"sha256"`
+	Until            time.Time `json:"until"`
+	PostStopFailures int       `json:"post_stop_failures,omitempty"`
 }
 
 func developmentRetryPath(dir string) string { return filepath.Join(developmentDir(dir), "retry.json") }
@@ -98,9 +126,34 @@ func (i *DevelopmentImage) retryDeferred(dir string, now time.Time) (bool, error
 	return ok && retry.SHA256 == i.SHA256 && now.Before(retry.Until), err
 }
 
-// The serving worker and its supervisor share the deadline. Neither needs to edit the other's program state.
-func (i *DevelopmentImage) deferRetry(dir string) error {
-	return update.Save(developmentRetryPath(dir), developmentRetry{i.SHA256, time.Now().Add(developmentRetryDelay)})
+// A failed online check keeps the short delay and preserves the post-stop failure count.
+func (r developmentRetry) next(sha256 string, stopped bool, now time.Time) developmentRetry {
+	if r.SHA256 != sha256 {
+		r = developmentRetry{SHA256: sha256}
+	}
+	delay := developmentRetryDelay
+	if stopped {
+		r.PostStopFailures++
+		for n := 1; n < r.PostStopFailures && delay < maxDevelopmentRetryDelay; n++ {
+			delay = min(delay*6, maxDevelopmentRetryDelay)
+		}
+	}
+	r.Until = now.Add(delay)
+	return r
+}
+
+// The serving worker and its supervisor share the deadline across restarts.
+func (i *DevelopmentImage) deferRetry(dir string, stopped bool, cause error) error {
+	path := developmentRetryPath(dir)
+	var retry developmentRetry
+	if _, err := update.Load(path, &retry); err != nil {
+		return errors.Join(cause, err)
+	}
+	retry = retry.next(i.SHA256, stopped, time.Now())
+	if err := update.Save(path, retry); err != nil {
+		return errors.Join(cause, err)
+	}
+	return fmt.Errorf("%w (retry at %s)", cause, retry.Until.Format(time.RFC3339Nano))
 }
 
 func DevelopmentTried(dir string, t devicewire.DevelopmentTarget) (bool, error) {
@@ -208,8 +261,7 @@ func RunDevelopment(ctx context.Context, dir string, build update.Build, log io.
 	// must still start with the supervisor's original host environment.
 	env := os.Environ()
 	statePath := developmentStatePath(dir)
-	var s developmentState
-	found, err := update.Load(statePath, &s)
+	s, found, err := loadDevelopmentState(statePath)
 	if err != nil {
 		return err
 	}
@@ -217,9 +269,7 @@ func RunDevelopment(ctx context.Context, dir string, build update.Build, log io.
 	if standalone {
 		env = append(env, chainLauncherEnv+"="+launcher)
 	}
-	if !found || (s.Launcher != launcher && !s.RequiresCurrent) {
-		s = developmentState{Launcher: launcher}
-	}
+	s, _ = reconcileDevelopmentState(found, s, launcher)
 	var recovering bool
 	if standalone {
 		var installedCandidate bool
@@ -252,14 +302,22 @@ func RunDevelopment(ctx context.Context, dir string, build update.Build, log io.
 	defer unlock()
 	// A concurrent service start may have completed an update since the
 	// original process first read the state, before it became idle.
-	if found, err = update.Load(statePath, &s); err != nil {
+	s, found, err = loadDevelopmentState(statePath)
+	if err != nil {
 		return err
 	}
-	if !found || (s.Launcher != launcher && !s.RequiresCurrent) {
-		s = developmentState{Launcher: launcher}
-	}
+	var persistLauncher bool
+	s, persistLauncher = reconcileDevelopmentState(found, s, launcher)
 	if standalone && recovering {
 		if err := recoverDevelopmentCutover(dir, s); err != nil {
+			return err
+		}
+	}
+	if persistLauncher && (s.Current.check(dir) == nil || (s.Previous != nil && s.Previous.check(dir) == nil)) {
+		if err := update.Save(statePath, s); err != nil {
+			return err
+		}
+		if err := secretkey.SyncDir(filepath.Dir(statePath)); err != nil {
 			return err
 		}
 	}
@@ -281,7 +339,7 @@ func RunDevelopment(ctx context.Context, dir string, build update.Build, log io.
 						}
 					}
 					if ctx.Err() == nil {
-						err = errors.Join(err, image.deferRetry(dir))
+						err = image.deferRetry(dir, retryAfterStop, err)
 					}
 					fmt.Fprintf(log, "manager update: controlled cutover of %s could not start: %v\n", image.Target.Version, err)
 					continue
@@ -336,7 +394,7 @@ func RunDevelopment(ctx context.Context, dir string, build update.Build, log io.
 			workerFailed = workerFailed && cutover.crossedCommitBoundary()
 			fenceErr = cutover.rollbackUnconfirmed()
 			if fenceErr == nil && ctx.Err() == nil {
-				err = errors.Join(err, image.deferRetry(dir))
+				err = image.deferRetry(dir, retryAfterStop, err)
 			}
 		}
 		if trial && !promoted && workerFailed && ctx.Err() == nil {

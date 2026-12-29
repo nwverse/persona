@@ -45,8 +45,8 @@ func (s *Service) resumePrecheck(ctx context.Context, self string, am Device, c 
 	if review.reviewer != "" {
 		s.todos.noteResumeCheck(self, review, am.ID, c, (c.Capabilities == nil && !c.Archived) || c.Archived && !cause.AllowsSupervisorResume() || !cause.SupervisorMayResume())
 	}
-	d, ok := s.device(ctx, am.ID)
-	return taskapp.CheckResumePrecheck(c, agentLabel(c), am.Name, cause, why, ok && d.Reachable, machineOffline(am.Name), codexAppSpace, stoppedAgent(c))
+	_, lookupErr := s.taskDevice(ctx, am.ID)
+	return taskapp.CheckResumePrecheck(c, agentLabel(c), am.Name, cause, why, lookupErr == nil, lookupErr, codexAppSpace, stoppedAgent(c))
 }
 
 type inboxAgentResumeKey struct{}
@@ -340,6 +340,9 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		// The text goes through Persona's route with its source, as an A2A start's: never the owner typing (#26538).
 		id, _ := params["client_msg_id"].(string)
 		startParams["client_msg_id"], startParams["message_source"] = cmp.Or(id, "agent-resume:"+randomHex(16)), params["message_source"]
+		if imgs, ok := params["images"]; ok {
+			startParams["images"] = imgs
+		}
 	}
 	s.autonomyEngine().ForwardContentTaintParam(startParams, params)
 	resumeTodoID := ""

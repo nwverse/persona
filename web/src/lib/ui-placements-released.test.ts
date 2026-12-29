@@ -138,6 +138,27 @@ import { projectUsagePopover } from "../views/usage-popover-placements";
 import { projectWorkspaceBoard } from "../views/workspace-board/workspace-board-placements";
 import { projectWorkspaceNewTab } from "../views/workspace-new-tab-placements";
 import { projectWorktreeActions } from "../views/worktree-actions-placements";
+import { projectFixedPlacements, type FixedPlacementBinding } from "./ui-placements-fixed";
+import { attachmentActionsPlacementBinding, attachmentPreviewToolsPlacementBinding } from "../views/chat/attachment-tools-placements";
+import { sideChatActionsPlacementBinding } from "../views/chat/side-chat-placements";
+import { pinnedMessagePlacementBinding } from "../views/chat/pinned-message-placements";
+import { publishedPagesPlacementBinding } from "../views/artifacts/published-pages-placements";
+import { knowledgeToolbarPlacementBinding } from "../views/knowledge/knowledge-toolbar-placements";
+import { poolStudioPlacementBinding } from "../views/settings/pool-studio-placements";
+import { screenSharingPlacementBinding } from "../views/machines/screen-sharing-placements";
+import { desktopChromePlacementBinding } from "../views/shell/overlays/desktop-chrome-placements";
+
+const FIXED_BINDINGS: readonly FixedPlacementBinding[] = [
+  attachmentPreviewToolsPlacementBinding,
+  attachmentActionsPlacementBinding,
+  sideChatActionsPlacementBinding,
+  pinnedMessagePlacementBinding,
+  publishedPagesPlacementBinding,
+  knowledgeToolbarPlacementBinding,
+  poolStudioPlacementBinding,
+  screenSharingPlacementBinding,
+  desktopChromePlacementBinding,
+];
 
 const SCOPES = ["web:regular", "web:compact"] as const;
 type WebScope = (typeof SCOPES)[number];
@@ -360,7 +381,7 @@ describe("Web hand-written released specs vs ui-placements-released.gen.ts (21 s
   });
 });
 
-describe("Web secondary placement projectors (placements = undefined) vs ui-placements-released.gen.ts (33 regions)", () => {
+describe("Web secondary placement projectors (placements = undefined) vs ui-placements-released.gen.ts (secondary regions)", () => {
   function checkSecondary(
     regionId: string,
     verify: (params: {
@@ -454,21 +475,25 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     const capsuleIds = res.capsuleOrder.map((k) => `core/conversation.task-tray-${k}`);
     assertBooleanVisibility(gen, {
       "core/conversation.task-tray-bar": res.showBar,
+      "core/conversation.decision-reply-images": res.showDecisionReplyImages,
       ...Object.fromEntries(
         gen.entries
-          .filter((e) => e.id !== "core/conversation.task-tray-bar")
+          .filter((e) => e.id !== "core/conversation.task-tray-bar" && e.id !== "core/conversation.decision-reply-images")
           .map((e) => [e.id, capsuleIds.includes(e.id)]),
       ),
     });
     expect(capsuleIds).toEqual(
-      gen.entries.filter((e) => e.id !== "core/conversation.task-tray-bar" && e.visibility !== "hidden").map((e) => e.id),
+      gen.entries
+        .filter((e) => e.id !== "core/conversation.task-tray-bar" && e.id !== "core/conversation.decision-reply-images" && e.visibility !== "hidden")
+        .map((e) => e.id),
     );
     const lim = projectConversationTaskTray(limitProbe, formFactor);
     // Catalog retains count_rule="truncate" (guarded), while Web intentionally ignores limit on this no-More region (#42371).
     expect(gen.count_rule).toBe("truncate");
-    // The probe pins every capsule.
+    // The probe pins every capsule and the decision-reply image button.
+    expect(lim.showDecisionReplyImages).toBe(true);
     expect(lim.capsuleOrder.map((k) => `core/conversation.task-tray-${k}`)).toEqual(
-      gen.entries.map((e) => e.id).filter((id) => id !== "core/conversation.task-tray-bar"),
+      gen.entries.map((e) => e.id).filter((id) => id !== "core/conversation.task-tray-bar" && id !== "core/conversation.decision-reply-images"),
     );
   });
 
@@ -694,6 +719,7 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     assertBooleanVisibility(gen, {
       "core/tasks.board-find": res.showBoardFind,
       "core/tasks.open-detail": res.showOpenDetail,
+      "module/task-workspace/board-mode": res.showBoardMode,
     });
     expect(res.visible).toEqual(gen.entries.filter((e) => e.visibility === "pinned").map((e) => e.id));
     const lim = projectTasksBoardToolbar(limitProbe, formFactor);
@@ -823,6 +849,15 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     const lim = projectWebPreviewToolbar(limitProbe, formFactor);
     assertObservedCountRule(gen.count_rule, lim.pinned.length === 0 && lim.more.length === gen.entries.length ? "overflow" : "none");
   });
+
+  // 34-42. controls that keep their place
+  for (const binding of FIXED_BINDINGS) {
+    checkSecondary(binding.region, ({ formFactor, gen, limitProbe }) => {
+      assertBooleanVisibility(gen, projectFixedPlacements(binding, undefined, formFactor));
+      const lim = projectFixedPlacements(binding, limitProbe, formFactor);
+      assertObservedCountRule(gen.count_rule, Object.values(lim).every(Boolean) ? "none" : "truncate");
+    });
+  }
 });
 
 function buildAllReleasedRegions(scope: WebScope): UIPlacementResolvedBucket[] {
@@ -911,9 +946,11 @@ const SECONDARY_PROJECTORS: ReadonlyArray<
   ["core/media.online-meetings", projectOnlineMeetings],
   ["core/media.health-starter", projectHealthStarter],
   ["core/web-and-document-preview.toolbar", projectWebPreviewToolbar],
+  ...FIXED_BINDINGS.map((binding): [string, (p: PublicPlacements | undefined, f: UIPlacementFormFactor) => unknown] =>
+    [binding.region, (placements, formFactor) => projectFixedPlacements(binding, placements, formFactor)]),
 ];
 
-describe("All-released server resolved vs placements = undefined across all 54 regions × regular/compact", () => {
+describe("All-released server resolved vs placements = undefined across all regions × regular/compact", () => {
   const RESOLVED_COVERED_REGIONS = new Set<string>();
 
   function makeAllReleasedResolvedSnapshot(scope: WebScope): PublicPlacements {
@@ -1095,7 +1132,7 @@ describe("All-released server resolved vs placements = undefined across all 54 r
     expect(projectSidebarHoverCard(snapshot, formFactor)).toEqual(projectSidebarHoverCard(undefined, formFactor));
   });
 
-  // 33 secondary regions
+  // secondary regions
   for (const [regionId, projector] of SECONDARY_PROJECTORS) {
     checkAllReleased(regionId, ({ formFactor, snapshot }) => {
       expect(projector(snapshot, formFactor)).toEqual(projector(undefined, formFactor));
@@ -1110,14 +1147,14 @@ describe("All-released server resolved vs placements = undefined across all 54 r
   });
 });
 
-describe("Fresh-install real default response (UpgradeBaseline) with resolved vs without resolved across all 54 regions × regular/compact", () => {
+describe("Fresh-install real default response (UpgradeBaseline) with resolved vs without resolved across all regions × regular/compact", () => {
   const FRESH_COVERED_REGIONS = new Set<string>();
 
   /**
    * Mirrors `uiplacementscatalog.UpgradeBaseline()` (#42226): on a fresh install with no user edits,
    * `core/conversation.tasks` in `core/conversation.header` is adopted in `layout.baseline` (pinned on
    * regular, more on compact) and arrives with `source: "adopted"` in `resolved`, while every other
-   * entry across all 54 regions has `source: "released"`.
+   * entry across all regions has `source: "released"`.
    */
   function makeFreshInstallPair(scope: WebScope, includeEffective: boolean): {
     withResolved: PublicPlacements;

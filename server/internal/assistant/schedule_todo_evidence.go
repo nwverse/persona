@@ -11,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/db"
@@ -260,7 +262,7 @@ func (s *Service) scheduleAskAfter(t Todo) time.Duration {
 // the conversation above its task leader, which reviewed it. told: the answer is already in the Agent's chat (the
 // owner named the option there, or a conversation passed it on: decisionTold), and the supervisor hears that instead of
 // "not told". The caller records the decision and ends the ask.
-func (s *Service) checkDecided(ctx context.Context, t Todo, a *acceptAsk, label string, told bool) error {
+func (s *Service) checkDecided(ctx context.Context, t Todo, a *acceptance.Ask, label string, told bool) error {
 	if a.Check == parkDelayCheck {
 		return s.decideParkDelay(ctx, t, a, label, told)
 	}
@@ -270,6 +272,9 @@ func (s *Service) checkDecided(ctx context.Context, t Todo, a *acceptAsk, label 
 	g := superviseSignal{Todo: t.ID, Kind: sigCheck, Report: checkDecidedReport,
 		Key: checkDecidedReport + "@" + a.AskedAt.UTC().Format(time.RFC3339Nano), Detail: label,
 		Decision: s.signalDecision(ctx, a), Told: told}
+	if imgs, _, _ := taskapp.DecisionReplyImagesFromContext(ctx); len(imgs) > 0 {
+		g.DecisionImageAskKey = taskapp.DecisionReplyAskKey(a.AskedAt)
+	}
 	if ag := scheduleAgent(t); ag.SessionID != "" {
 		g.Machine, g.Session = ag.MachineID, ag.SessionID
 	}

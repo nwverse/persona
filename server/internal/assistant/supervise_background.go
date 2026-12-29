@@ -285,7 +285,7 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 			}
 		}
 		// Sample EVERY draining head, ordinary card=="" relays included: the same instance is deferred so the in-flight send is not double-migrated. Cards pin CreatedAt for occurrence matching.
-		if r.draining[old] && len(r.st.Queue[old]) > 0 {
+		if r.sending.Sending(old) && len(r.st.Queue[old]) > 0 {
 			head := r.st.Queue[old][0]
 			deferOcc = goneCardOccurrence{sampled: true, card: head.Card, at: head.At, routed: head.CardRouted, createdAt: head.CardCreatedAt}
 			if head.Card != "" && head.CardCreatedAt.IsZero() {
@@ -355,7 +355,7 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 			deferHead := false
 			if len(r.st.Queue[old]) > 0 {
 				oldQ := r.st.Queue[old]
-				if deferOcc.sampled && r.draining[old] {
+				if deferOcc.sampled && r.sending.Sending(old) {
 					head := oldQ[0]
 					deferHead = head.Card == deferOcc.card && head.At.Equal(deferOcc.at) && head.CardRouted == deferOcc.routed
 				}
@@ -379,12 +379,7 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 					}
 					if msg.Handover != "" {
 						handovers = append(handovers, msg.Handover)
-					}
-					if to != "" {
-						msg.OnceID = ""
-						msg.TriedAt, msg.Looks, msg.LookAfter = time.Time{}, 0, time.Time{}
-						moved++
-					} else if msg.Handover == "" {
+					} else if to == "" {
 						retained = append(retained, msg)
 					}
 				}
@@ -423,6 +418,11 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 							keptOld = append(keptOld, msg)
 							continue
 						}
+						if !msg.RetryStopped && !msg.Withdrawn { // Only live sends start a new attempt at the new destination.
+							msg.OnceID = ""
+							msg.clearAttemptState()
+						}
+						moved++
 						r.st.Queue[d.to] = append(r.st.Queue[d.to], msg)
 						if d.to != to {
 							extraDrain[d.to] = d.machine

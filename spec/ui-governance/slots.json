@@ -482,7 +482,10 @@
       "surface": "conversation-row",
       "adapter": "swiftui",
       "binding": {
-        "apple/Persona/Views/Assistant/AssistantSidebar.swift": {"bindings": ["row"]},
+        "apple/Persona/Views/Assistant/AssistantSidebar.swift": {
+          "builders": ["ConversationCommand"],
+          "bindings": ["row"]
+        },
         "apple/Persona/Views/Assistant/AutoConversationsView.swift": {"bindings": ["row"]}
       }
     },
@@ -491,8 +494,18 @@
       "surface": "navigation",
       "adapter": "swiftui",
       "binding": {
-        "apple/Persona/DesignSystem/ShellTabBar.swift": {"containers": ["ShellSystemTabs"]},
-        "apple/Persona/Views/Assistant/AssistantSidebar.swift": {"containers": ["topBar", "unifiedHeader"]},
+        "apple/Persona/DesignSystem/ShellTabBar.swift": {
+          "containers": ["ShellSystemTabs", "PhoneChatTabs", "PhoneBarStrip", "PhoneBarMenu"],
+          "builders": ["messagesPlacement", "showsMessages", "PhoneBarCatalog", "project", "showsBar", "active", "pinStack", "choice"],
+          "bindings": ["follow", "open", "revealDropTarget", "edit", "unpin", "confirm", "commit"]
+        },
+        "apple/Persona/Views/Shell/ShellView.swift": {"containers": ["content", "pages", "ShellMovingBar"], "builders": ["phoneChats", "tabBar", "showsMessages"]},
+        "apple/Persona/Views/Shell/MoreTab.swift": {
+          "containers": ["MoreTab", "MorePage", "MoreCard", "PhoneMorePage", "PhoneBarEditActions"],
+          "builders": ["cards", "visibleCards", "matching", "navigationButtons", "scrollableCards", "header", "footer", "badge", "adjustmentActions", "Adjustment"],
+          "bindings": ["go", "destination", "grid", "standard", "button", "cardActions", "MoreReorder", "pinAction", "unpinAction", "reorder", "canStep", "step", "remove", "history", "searchField", "searchInput", "search", "searchActive", "editing", "editButton"]
+        },
+        "apple/Persona/Views/Assistant/AssistantSidebar.swift": {"containers": ["topBar", "unifiedHeader", "history"], "bindings": ["historyRows"]},
         "apple/Persona/Views/Shell/UnifiedSidebar.swift": {"containers": ["UnifiedSidebarColumn"], "bindings": ["SidebarUsageStrip"]}
       }
     },
@@ -509,7 +522,22 @@
       "surface": "settings-appearance",
       "adapter": "swiftui",
       "binding": {
-        "apple/Persona/Views/Settings/AppearanceSettingsView.swift": {"containers": ["AppearanceSection"], "bindings": ["hideInlinePaste"]}
+        "apple/Persona/Views/Settings/AppearanceSettingsView.swift": {"containers": ["AppearanceSection"], "bindings": ["hideInlinePaste"]},
+        "apple/Persona/Views/Settings/LabsSettingsView.swift": {"containers": ["LabsSettingsView"], "bindings": ["phoneChatsTrial"]},
+        "apple/Persona/Views/Settings/SettingsView.swift": {"bindings": ["SettingsSwitchRow"]}
+      }
+    },
+    {
+      "client": "ios",
+      "surface": "settings-navigation",
+      "adapter": "swiftui",
+      "binding": {
+        "apple/Persona/Views/Settings/SettingsV2View.swift": {
+          "containers": ["SettingsV2Home", "SettingsHomeToolbar"],
+          "builders": ["phoneLabsAndAbout", "homeSections", "visibleSearchResults"],
+          "bindings": ["PhoneSettingsPage", "categoryRow", "entryRow", "searchResultsSections", "filter", "info"]
+        },
+        "apple/Persona/Views/Settings/SettingsView.swift": {"containers": ["SettingsDestinations"], "bindings": ["SettingsListLink"]}
       }
     },
     {
@@ -536,7 +564,7 @@
       "adapter": "swiftui",
       "binding": {
         "apple/Persona/Features/TasksKernel/CoreTaskDetailView.swift": {"containers": ["quickActionsBar", "toolbar"], "bindings": ["toolbarContent"]},
-        "apple/Persona/Features/TasksKernel/CoreTasksListView.swift": {"containers": ["pageToolbar", "toolbar"]},
+        "apple/Persona/Features/TasksKernel/CoreTasksListView.swift": {"containers": ["pageToolbar", "toolbar"], "bindings": ["taskList"]},
         "apple/Persona/Views/Todos/TodoDetailView.swift": {"containers": ["pageToolbar", "toolbar"], "bindings": ["bottomButtons"]}
       }
     },
@@ -546,9 +574,9 @@
       "adapter": "swiftui",
       "binding": {
         "apple/Persona/Views/Assistant/AssistantTopBar.swift": {
-          "containers": ["bar", "body", "classicBar", "shellBar", "shellRow"],
-          "builders": ["menuItems", "sessionActions"],
-          "bindings": ["knowledgeShortcut", "menu", "namePill", "newChatShortcut", "sidebarFace"]
+          "containers": ["bar", "body", "classicBar", "phoneChatRow", "shellBar", "shellRow"],
+          "builders": ["menuItems", "sessionActions", "phoneChatActions", "availableSessionActions"],
+          "bindings": ["knowledgeShortcut", "menu", "namePill", "newChatShortcut", "sidebarFace", "moshiCenter", "moshiTrailing", "MoshiTopBarDrawerFace", "AssistantTopBarMenuView", "sessionAction", "copySessionIDMenuItem", "PhoneHeaderVisibility"]
         },
         "apple/Persona/Views/Chat/ChatView.swift": {
           "containers": ["devChrome", "headerRowOne", "sideHeader", "sideHeaderRows", "toolbar"],
@@ -581,7 +609,9 @@
       "surface": "context-menu",
       "adapter": "swiftui",
       "binding": {
-        "apple/Persona/Views/Chats/AgentActionMenu.swift": {"containers": ["AgentActionMenu"], "builders": ["items"]}
+        "apple/Persona/Views/Chats/AgentActionMenu.swift": {"containers": ["AgentActionMenu"], "builders": ["items"]},
+        "apple/Persona/Views/Assistant/MainConversationActionsView.swift": {"bindings": ["CompactContextMenuItem", "MainConversationMenu"]},
+        "apple/Persona/Views/Assistant/AssistantSidebar.swift": {"builders": ["ConversationRoleMenuItems"], "bindings": ["SidebarRowMenu"]}
       }
     },
     {
@@ -600,12 +630,13 @@
       "adapter": "swiftui",
       "binding": {
         "apple/Persona/DesignSystem/ShellComposerBar.swift": {
-          "builders": ["moreTools"],
-          "bindings": ["plus", "plusMenu"]
+          "containers": ["ComposerModesSlot", "PhoneEffortPanel"],
+          "builders": ["moreTools", "overflowTools", "showsModel", "visibility", "PhoneEffortChoice"],
+          "bindings": ["plus", "plusMenu", "ComposerModesMenu", "previewEffort", "ComposerSendSlot"]
         },
         "apple/Persona/Views/Chat/ChatView.swift": {
-          "builders": ["moduleMenuItems", "extensionPrompts", "quickCommands"],
-          "bindings": ["voiceMenuItem", "mentionMenuItem", "composerNotes"]
+          "builders": ["moduleMenuItems", "extensionPrompts", "quickCommands", "PhoneEffortSource", "phoneEffortSource", "phoneEffort"],
+          "bindings": ["voiceMenuItem", "mentionMenuItem", "composerNotes", "StarterPhoneEffort", "PhoneEffortMenu", "applyPhoneEffort"]
         },
         "apple/Persona/Views/Chat/ComposerParts.swift": {"containers": ["ComposerRow"]},
         "apple/Persona/Views/Chat/SessionReviewMenu.swift": {"containers": ["SessionReviewMenu"]}
@@ -740,7 +771,9 @@
         "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsDirectoryBar.kt": {"builders": ["agentsDirectoryBarItem"], "bindings": ["AgentsDirectoryBar"]},
         "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsBots.kt": {"builders": ["agentsBotsItems"], "bindings": ["BotRow"]},
         "android/feature/agents/src/main/kotlin/persona/feature/agents/OrcaWorktreeUi.kt": {"builders": ["menuActions"], "bindings": ["WorktreeMenuSheet", "OrcaWorktreeDialogs"]},
-        "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsScreen.kt": {"builders": ["AgentsListSettingsMenu"]}
+        "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsScreen.kt": {"builders": ["AgentsListSettingsMenu"]},
+        "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentHighlights.kt": {"builders": ["groupingChoices"], "bindings": ["HighlightHeading"]},
+        "android/feature/assistant/src/main/kotlin/persona/feature/assistant/overview/OverviewTiles.kt": {"bindings": ["OverviewTiles", "AgendaRow"]}
       }
     },
     {
@@ -902,7 +935,7 @@
           "bindings": ["ContextPaneRow", "OverviewWindowButton", "VisionNeedsYouOrnament"]
         },
         "android/spacepro/src/main/kotlin/persona/spacepro/ui/SpatialQuickSwitcher.kt": {"bindings": ["QuickSwitchRow"]},
-        "android/spacepro/src/main/kotlin/persona/spacepro/ui/AgentsPane.kt": {"containers": ["AgentsPane"], "bindings": ["LauncherPicker"]},
+        "android/spacepro/src/main/kotlin/persona/spacepro/ui/AgentsPane.kt": {"containers": ["AgentsPane"], "bindings": ["AgentsEmptyState", "AgentSessionRow", "LauncherPicker"]},
         "android/spacepro/src/main/kotlin/persona/spacepro/ui/DetachedAgentWindow.kt": {"containers": ["DetachedAgentWindow"]},
         "android/spacepro/src/main/kotlin/persona/spacepro/ui/OverviewGlanceWindow.kt": {"bindings": ["NeedsYouCard"]}
       }
@@ -981,7 +1014,7 @@
         },
         "harmony/entry/src/main/ets/components/PhoneSessionHeading.ets": {"containers": ["build"], "bindings": ["compactTitle"]},
         "harmony/entry/src/main/ets/components/RemovalActions.ets": {"builders": ["buildWave40ChatActions"]},
-        "harmony/entry/src/main/ets/components/SessionReviewMenu.ets": {"bindings": ["TitleSessionActionsMenu"]},
+        "harmony/entry/src/main/ets/components/SessionReviewMenu.ets": {"bindings": ["TitleSessionActionsMenu", "SessionActionsMenu", "SessionActionsChooserList"]},
         "harmony/entry/src/main/ets/core/ConversationPlacements.ts": {"bindings": ["headerPlacements"]}
       }
     },
@@ -1212,6 +1245,16 @@
         "apple/Persona/Views/NewChat/AgyAccountPicker.swift": {"containers": ["AgyAccountPicker"]},
         "apple/Persona/Views/NewChat/NewChatView.swift": {"containers": ["LauncherPicker"]},
         "apple/Persona/Views/Settings/AgySchedulingSection.swift": {"containers": ["AgySchedulingSection"]}
+      }
+    },
+    {
+      "client": "harmony",
+      "surface": "model-picker",
+      "adapter": "arkui",
+      "binding": {
+        "harmony/entry/src/main/ets/components/AssistantModelSheet.ets": {
+          "containers": ["build"]
+        }
       }
     }
   ],

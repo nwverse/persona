@@ -214,6 +214,9 @@ func TestAgyAfterUseFollowsProfileTurnEnds(t *testing.T) {
 	if got := queued(); !slices.Equal(got, []string{"agy@home", "agy@work"}) {
 		t.Fatalf("queued after the turns ended: %v", got)
 	}
+	n.noteAgyProfileTurns(h, []proto.Session{
+		row("s1", "agy@work", proto.StatusIdle),
+	}) // duplicate end event: the working entry is already consumed
 	n.noteAgyProfileTurns(&runtimeConn{hello: runtimeHello{Runtime: "pi", Agent: "pi"}}, nil)
 	n.noteAgyProfileTurns(other, []proto.Session{row("s5", "agy@spare", proto.StatusIdle)})
 	if got := queued(); !slices.Equal(got, []string{"agy@home", "agy@spare", "agy@work"}) {
@@ -262,7 +265,7 @@ func TestAgyAfterUseIsQueuedWhereProfilesAreUsed(t *testing.T) {
 	h := &runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}}
 	n.publishRuntimeList(h, nil, []proto.Session{{SessionID: "s1", Launcher: "agy@work", Agent: agyAgent, Status: proto.StatusWorking}}, nil, nil, nil)
 	n.publishRuntimeList(h, nil, []proto.Session{{SessionID: "s1", Launcher: "agy@work", Agent: agyAgent, Status: proto.StatusIdle}}, nil, nil, nil)
-	_, _ = n.RunAgyModel(t.Context(), proto.ModelRunParams{Launcher: "agy@missing", Prompt: "hi"}, false, context.DeadlineExceeded)
+	_, _ = invokeModel(t.Context(), n, agyAgent, proto.ModelRunParams{Launcher: "agy@missing", Prompt: "hi"})
 	n.usageWin.mu.Lock()
 	defer n.usageWin.mu.Unlock()
 	q := n.usageWin.afterUseQueue()

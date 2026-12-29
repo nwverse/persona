@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
@@ -139,24 +140,20 @@ func codexOwnProcess(argv []string) string { return codexstart.OwnProcess(argv) 
 // A managed launcher's -- can precede every caller argument. Defer injection until Launch has assembled its argv.
 const codexBypassEnv = "PERSONA_CODEX_BYPASS_PERMISSIONS"
 
-func codexBypassArgs(argv []string) []string {
-	return codexstart.BypassArgs(argv, codexValueFlags)
-}
-
 // codexBypassArgv is launcher's words argv with the flag that runs Codex without approvals or sandbox, for a start in
 // bypassPermissions: a managed launcher whose own arguments end in "--" gets it through Launch (codexBypassEnv).
 func (n *Node) codexBypassArgv(launcher string, argv []string) []string {
 	if managed, ok := n.managedLauncher(launcher); ok && len(argv) >= 3 && slices.Equal(argv[:3], []string{n.bin, "launch", launcher}) {
 		// Only this wrapper executes managed Args; a same-name shell alias takes precedence.
 		args := append(slices.Clone(managed.Args), argv[3:]...)
-		if len(codexBypassArgs(args)) == len(args) {
+		if len(codexstart.BypassArgs(args, codexstart.ValueFlags)) == len(args) {
 			return argv
 		}
 		if slices.Contains(managed.Args, "--") {
 			return append([]string{codexBypassEnv + "=1"}, argv...)
 		}
 	}
-	return codexBypassArgs(argv)
+	return codexstart.BypassArgs(argv, codexstart.ValueFlags)
 }
 
 // insertBeforeDashDash puts extra in the option region of args, leaving the separator and prompt suffix in place.
@@ -166,7 +163,7 @@ func insertBeforeDashDash(args, extra []string) []string {
 
 // codexArgvHasModelOrProfile reports whether argv specifies a model, profile, or local-provider flag before "--".
 func codexArgvHasModelOrProfile(argv []string) bool {
-	return codexstart.HasModelOrProfile(argv, codexValueFlags)
+	return codexstart.HasModelOrProfile(argv, codexstart.ValueFlags)
 }
 
 func (n *Node) codexConfigHomeForArgv(argv []string) (codexHome string, plainCodex bool) {
@@ -354,7 +351,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	file := filepath.Join(dir, "start.json")
 	owner, _ := launch.(interface{ Kind() string })
 	isolateHooks := owner != nil && owner.Kind() == host.Orca
-	b, _ := json.Marshal(codexStartFile{Visitor: execution.Visitor, Source: execution.Source, SourceHosts: sourceHostsFor(execution.Source), Argv: argv, Prompt: filePrompt, Agent: herdrAgentFor(launch, "codex"), IsolateHooks: isolateHooks, Dir: cwd, ReadonlyReportToken: fileReportToken})
+	b, _ := json.Marshal(codexStartFile{Visitor: execution.Visitor, Source: execution.Source, SourceHosts: modelswitch.SourceHostsFor(execution.Source), Argv: argv, Prompt: filePrompt, Agent: herdrAgentFor(launch, "codex"), IsolateHooks: isolateHooks, Dir: cwd, ReadonlyReportToken: fileReportToken})
 	if err := os.WriteFile(file, b, 0o600); err != nil {
 		return nil, err
 	}
@@ -477,22 +474,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	}
 	n.bindPane(pane, id)
 	n.namePersonaTab(ctx, pane, id) // the tab was marked before the thread was known (personatab.go)
-	st := sessionState{Visitor: execution.Visitor, ModelSource: execution.Source, Pane: pane, Launcher: launcher, Cwd: cwd, StartedAt: began.UTC(), Model: execution.Model, ModelEffort: execution.Effort, CodexStartTier: execution.ServiceTier, DispatchReadonly: execution.EnforceReadonly, TaskInstructions: execution.TaskInstructions}
-	if dedicatedInstructions {
-		st.TaskInstructionChannel = "codex"
-	}
-	switch {
-	case codexModeIsReadOnly(mode):
-		st.AppMode, st.PlanThen = proto.ModePlan, proto.PlanAfterMode(execution.PlanThen)
-	case mode == proto.ModeBypass:
-		// Kept, so Clear Context restarts it the same way: the bypass flag is on Codex's command line
-		// (codexBypassArgv). Any other mode leaves the launcher's own permissions, so none is kept, as on a resume.
-		st.AppMode = mode
-	}
-	if legs, ok := engineHistoryOf(ctx); ok { // a switch from Claude Code starts it (engine_switch.go)
-		st.EngineHistory = legs
-	}
-	n.putAgentState(ctx, launch, id, st)
+	n.state.startCodex(ctx, id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, mode, execution, began, dedicatedInstructions)
 	n.bindReadonlyReports(reportToken, pane, id)
 	reportKeep = reportToken != "" && prepared == nil
 	_ = n.refreshHosts(ctx)
@@ -809,10 +791,10 @@ func codexRunnerPorts() codexstart.RunnerPorts {
 		OpGuardCarrier:         func() string { return secgate.OpGuardBinCarrierEnv },
 		OpGuardBinDir:          secgate.OpGuardBinDir,
 		NodeDataDir:            nodeclient.DataDir,
-		ModelSourceEnv:         modelSourceEnvironment,
-		AdoptSourceHosts:       adoptSourceHosts,
+		ModelSourceEnv:         modelswitch.ModelSourceEnvironment,
+		AdoptSourceHosts:       modelswitch.AdoptSourceHosts,
 		EnvNames:               envNames,
-		CodexModelSource:       codexModelSource,
+		CodexModelSource:       modelswitch.CodexModelSource,
 		GuardSymlinks:          guardCodexWritableSymlinks,
 		IdentityDataDir:        identity.DataDir,
 		InnerSandboxReason:     codexInnerReason,

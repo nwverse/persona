@@ -67,9 +67,9 @@ func (s *Service) Methods(rawManifest []byte) ext.Handler {
 			raw, ok, err := s.CallJSON(ctx, p.Name, p.Args)
 			return mailwire.JSONResult{Data: raw, Available: ok}, err
 		}),
-		"actions.describe": strictMethod(false, true, func(ctx context.Context, p mailwire.Call) (mailwire.Approval, error) {
+		"actions.describe": strictMethod(false, true, func(ctx context.Context, p mailwire.Call) (describeApproval, error) {
 			ctx = i18n.With(ctx, i18n.Lang(p.Language))
-			out := mailwire.Approval{Action: wire.ConnectorAction{Name: p.Name}}
+			out := describeApproval{Approval: mailwire.Approval{Action: wire.ConnectorAction{Name: p.Name}}}
 			switch p.Name {
 			case ToolMove:
 				summary, apply, err := s.PrepareMove(ctx, p.Args)
@@ -83,6 +83,7 @@ func (s *Service) Methods(rawManifest []byte) ext.Handler {
 					return out, err
 				}
 				out.Summary = portable.SendSummary(d)
+				out.Preview = sendPreviewFor(d)
 				if len(d.Attachments) > 0 {
 					out.Files = attachmentSummary(ctx, d)
 				}
@@ -137,7 +138,12 @@ func (s *Service) Methods(rawManifest []byte) ext.Handler {
 			if isAttachmentRequest(r) {
 				limit = maxAttachmentHTTPResponseBytes
 			}
+			recLang := lang
+			if recLang == "" {
+				recLang = i18n.FromRequest(r)
+			}
 			w := newBoundedResponseRecorder(limit, r.Method == http.MethodHead)
+			w.lang = recLang
 			handler.ServeHTTP(localWriter{w, lang}, r)
 			return w.response(), nil
 		}),
@@ -213,6 +219,7 @@ var errHTTPResponseTooLarge = errors.New("response too large")
 type boundedResponseRecorder struct {
 	limit       int64
 	isHead      bool
+	lang        i18n.Lang
 	code        int
 	header      http.Header
 	snapHeader  http.Header
@@ -282,7 +289,18 @@ func (r *boundedResponseRecorder) response() mailwire.HTTPResponse {
 		h.Set("X-Content-Type-Options", "nosniff")
 		var body []byte
 		if !r.isHead {
-			body = []byte(`{"code":"mail_response_too_large","error":"response too large"}` + "\n")
+			lang := r.lang
+			if lang == "" {
+				lang = i18n.En
+			}
+			var buf bytes.Buffer
+			enc := json.NewEncoder(&buf)
+			enc.SetEscapeHTML(false)
+			_ = enc.Encode(map[string]string{
+				"code":  "mail_response_too_large",
+				"error": i18n.T(lang, "mail-errors.response_too_large"),
+			})
+			body = buf.Bytes()
 		}
 		return mailwire.HTTPResponse{
 			Code:   http.StatusRequestEntityTooLarge,

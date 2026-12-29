@@ -1,5 +1,25 @@
 # Lessons: Android
 
+## Check the drawer key and the organizer key together (#48633)
+
+A route can open the right checklist while its shortcut edits a different page on another device. Test with
+the key the other client sends, then with both spellings, an omission and an older server. Include a hide,
+reload and restore. A fixture that enables every built-in page hides this failure.
+
+## Exercise the drawer with the older server’s own response (#48458)
+
+A test that sets both `pages.shown` and `sidebar_enabled` can pass even when no real phone on a v1 server can
+reach Overview. Replay the advertised features and navigation response through the repository into the drawer.
+Check the first row, expand More and open the destination. An empty v2 opt-in list has a different meaning
+from a v1 server that has never supported the field. Write permission cannot distinguish the two.
+
+## Check both ends of a scoped read (#47544)
+
+The Labs switch could round-trip a value without a corresponding grouping in the list. The raw HTTP client also
+implemented token history while the routed client lost that capability before it reached the page. Exercise the menu
+with the flag both ways, follow a tap into detail and test the selected manager after a switch. A passing decoder
+test alone cannot cover the wiring.
+
 ## Keep the distinguishing text in the action label (#43704)
 
 The worktree parent picker uses `JActionSheet`, which draws only the action label. A folder path in the

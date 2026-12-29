@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -110,13 +111,8 @@ func TestBriefDirectionsListStoppedWork(t *testing.T) {
 
 	capacity := task("No execution capacity")
 	queuedAt, nextAt := now.Add(-40*time.Minute), now.Add(5*time.Minute)
-	e.s.tasks.mu.Lock()
-	if e.s.tasks.plans == nil {
-		e.s.tasks.plans = map[string]*TaskPlan{}
-	}
-	e.s.tasks.plans["plan-capacity"] = &TaskPlan{ID: "plan-capacity", State: planStarted, Tasks: []PlanTask{{TodoID: capacity,
-		Queue: &TaskQueue{Reason: "direction cap", QueuedAt: queuedAt, NextAt: nextAt, Attempt: 1}}}}
-	e.s.tasks.mu.Unlock()
+	mustSaveTestPlan(t, e.s, &TaskPlan{ID: "plan-capacity", State: planStarted, Tasks: []PlanTask{{TodoID: capacity,
+		Queue: &TaskQueue{Reason: "direction cap", QueuedAt: queuedAt, NextAt: nextAt, Attempt: 1}}}})
 
 	orphaned := task("Agent closed on a quota error")
 	link(orphaned, "s-orphan", proto.Session{Status: proto.StatusOffline, State: proto.StateOffline, UpdatedAt: now.Add(-time.Hour), TurnError: "quota"})
@@ -315,6 +311,10 @@ func TestBriefTaskWaitUsesLatestAgentActivity(t *testing.T) {
 		now, waits, nil, nil); stopped {
 		t.Fatalf("an old agent hid the newer agent's activity: %+v", w)
 	}
+	task := Todo{ID: "unknown", Agents: []TodoAgent{{MachineID: "box", SessionID: "session"}}}
+	if w, _ := s.briefTaskWait(context.Background(), task, nil, nil, nil, now, waits, nil, nil); w.Kind != "status_unknown" {
+		t.Fatalf("missing inventory must leave status unknown: %+v", w)
+	}
 	agents[1].UpdatedAt = now.Add(-2 * time.Hour)
 	w, stopped := s.briefTaskWait(context.Background(), Todo{ID: "todo-stopped", Title: "Both stopped"}, agents, nil, nil,
 		now, waits, nil, nil)
@@ -384,7 +384,7 @@ func TestBriefingWaitsSettingUsesSupervisionDefaultsAndApprovalChange(t *testing
 			break
 		}
 	}
-	if registered == nil || settingTitles["assistant.briefing_waits"] != "title_briefing_waits" {
+	if registered == nil || settings.CardTitleKey("assistant.briefing_waits") != "title_briefing_waits" {
 		t.Fatal("assistant.briefing_waits is not registered in persona_settings")
 	}
 	inForce := func() briefingWaitsJSON {

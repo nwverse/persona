@@ -203,6 +203,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 		ix := live.ix
 		prepared := live.prepared != nil
 		released := prepared && ix.Detachable && live.prepared.Waiting
+		live.inTerminal = live.inTerminal || !prepared && resolution != nil && resolution.AnsweredBy == proto.AnsweredByTerminal && (p.CreatedAt.IsZero() || p.CreatedAt.Equal(ix.CreatedAt))
 		s.fleet.mu.Unlock()
 		if released {
 			return // never wait for a clarification send on the node's event reader
@@ -544,12 +545,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			return out, true, nil
 		}
 		cfg := s.settings(ctx)
-		tools, full, guest := exttools.DiscoveryToolsWithLevel(out, out["tools"], s.ext, exttools.CodeModeLevel(string(cfg.CodeModeLevel), cfg.CodeMode),
+		tools, full, guest := exttools.DiscoveryToolsWithLevel(out, out["tools"], s.ext, cfg.Tools.CodeMode(),
 			p.Assistant && s.assistantDiscovery(ctx, machine, session), p.Guest || s.isGuest(ctx, machine, session), toolSetOf(ctx), exttools.WorkerCodeModeCheck(ctx, machine, session, s.conversationAgyRestriction, s.conversationOriginOf, s.session))
 		if p.ToolSet == assistantwire.ToolSetDesktop || p.ToolSet == assistantwire.ReadonlyReportsToolSet {
 			return out, true, nil
 		}
-		folding := s.ToolFoldingOn(ctx)
+		folding := cfg.Tools.Folds()
 		// A side chat lists its source's tools, so it is folded as its source too (#33555).
 		listCtx, listed, side := s.toolListingSource(ctx, machine, session, p.Assistant && !guest)
 		effectiveAssistant := p.Assistant && s.assistantDiscovery(listCtx, machine, listed)

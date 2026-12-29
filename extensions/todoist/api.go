@@ -141,17 +141,20 @@ func addProxySecrets(dst *[]string, p *url.URL) {
 
 // redact removes the API token, its Bearer/Basic encodings, and any proxy or
 // URL userinfo credentials from error strings before returning or storing them.
+// It also applies the stricter output redaction (credential headers, key=value
+// secrets and credential URLs) so transport errors never leak credentials.
 func (c *client) redact(text string) string {
 	text = redactURLUserinfo(text)
-	if c == nil {
-		return text
-	}
-	for _, s := range c.secrets {
-		if s != "" {
-			text = strings.ReplaceAll(text, s, "[redacted]")
+	token := ""
+	if c != nil {
+		for _, s := range c.secrets {
+			if s != "" {
+				text = strings.ReplaceAll(text, s, "[redacted]")
+			}
 		}
+		token = c.token
 	}
-	return text
+	return redactSecrets(text, token)
 }
 
 // redactURLUserinfo scrubs scheme://userinfo@ segments (including token-only
@@ -172,18 +175,21 @@ func redactURLUserinfo(text string) string {
 		authStart := i + idx + 3
 		out.WriteString(text[i:authStart])
 		rest := text[authStart:]
-		end := strings.IndexAny(rest, "/?# \t\r\n\"'<>()")
+		end := strings.IndexAny(rest, "/?#\\ \t\r\n\v\f\"<>")
 		if end < 0 {
 			end = len(rest)
+		}
+		if end > 0 && end < len(rest) && rest[end-1] == ':' && strings.HasPrefix(rest[end:], "//") {
+			end--
 		}
 		authority := rest[:end]
 		if at := strings.LastIndexByte(authority, '@'); at >= 0 {
 			out.WriteString("[redacted]@")
 			out.WriteString(authority[at+1:])
+			i = authStart + end
 		} else {
-			out.WriteString(authority)
+			i = authStart
 		}
-		i = authStart + end
 	}
 	return out.String()
 }
@@ -249,6 +255,9 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	res, err := c.http.Do(req)
 	if err != nil {
+		if res != nil && res.Body != nil {
+			_ = res.Body.Close()
+		}
 		if cerr := ctx.Err(); cerr != nil {
 			return fmt.Errorf("%w: %w", errUnavailable, cerr)
 		}
@@ -338,32 +347,41 @@ const maxTaskPages = 6
 
 // tasks reports whether another cursor remains after the requested pages.
 func (c *client) tasks(ctx context.Context, projectID string, pages int) ([]task, bool, error) {
+	out, more, _, err := c.tasksPages(ctx, projectID, pages)
+	return out, more, err
+}
+
+// tasksPages is tasks with the number of service pages actually read, so a
+// bounded scan can report how many pages it scanned.
+func (c *client) tasksPages(ctx context.Context, projectID string, pages int) ([]task, bool, int, error) {
 	q := url.Values{}
 	if projectID != "" {
 		if err := validID(projectID); err != nil {
-			return nil, false, err
+			return nil, false, 0, err
 		}
 		q.Set("project_id", projectID)
 	}
 	var out []task
 	cursor, seen := "", map[string]bool{}
+	scanned := 0
 	for n := 0; n < max(1, min(pages, maxTaskPages)); n++ {
 		var batch []task
 		var err error
 		cursor, err = c.page(ctx, "/tasks", cursor, q, &batch)
 		if err != nil {
-			return nil, false, err
+			return nil, false, scanned, err
 		}
+		scanned++
 		out = append(out, batch...)
 		if cursor == "" {
-			return out, false, nil
+			return out, false, scanned, nil
 		}
 		if seen[cursor] {
-			return nil, false, errors.New("Todoist repeated its pagination cursor")
+			return nil, false, scanned, errors.New("Todoist repeated its pagination cursor")
 		}
 		seen[cursor] = true
 	}
-	return out, true, nil
+	return out, true, scanned, nil
 }
 
 func (c *client) context(ctx context.Context) (contextData, error) {

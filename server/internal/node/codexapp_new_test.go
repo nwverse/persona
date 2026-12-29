@@ -228,7 +228,7 @@ func TestCodexAppSettingsFailureRetriesOnCreatedSession(t *testing.T) {
 		t.Fatalf("unconfirmed settings were reported as applied: %+v", s)
 	}
 	// The shared creation response and a node restart must keep setup intent on this native ID.
-	_, _ = n.creationResult(s, err, "", "creation", "incarnation")
+	_, _ = n.creationResultWithTodo(s, err, "", "creation", "incarnation", "")
 	var saved sessionState
 	if err := json.Unmarshal(persisted, &saved); err != nil {
 		t.Fatal(err)
@@ -283,6 +283,30 @@ func TestCodexAppSettingsFailureRetriesOnCreatedSession(t *testing.T) {
 	}
 	if pick := n.codexAppPickOf(s.SessionID); pick == nil || pick.model != "gpt-x" || pick.effort != "high" {
 		t.Fatalf("confirmed settings were not exposed: %+v", pick)
+	}
+}
+
+// A confirmation for the pair read before a newer pending selection was recorded must not erase that selection. The
+// driver reads the pair first and applies settings outside the record lock, so a late answer can meet a newer row.
+func TestCodexAppConfirmationKeepsANewerPendingSelection(t *testing.T) {
+	n, _, _, _ := codexAppNode(t)
+	id := newUUID()
+	n.state.put(id, sessionState{Launcher: codexAppLauncher, Cwd: t.TempDir(),
+		DesktopPendingModel: "gpt-y", DesktopPendingEffort: "low"})
+	st := &cdxState{s: n.state}
+
+	// Late confirmation of the previous pair (gpt-x/high).
+	st.ConfirmSettings(id, "gpt-x", "high")
+	got, _ := n.state.get(id)
+	if got.DesktopPendingModel != "gpt-y" || got.DesktopPendingEffort != "low" || got.DesktopSeedRetry != nil {
+		t.Fatalf("stale confirmation erased the newer selection: %+v", got)
+	}
+
+	// The confirmation matching the current pair clears it.
+	st.ConfirmSettings(id, "gpt-y", "low")
+	got, _ = n.state.get(id)
+	if got.DesktopPendingModel != "" || got.DesktopPendingEffort != "" {
+		t.Fatalf("matching confirmation left the pending pair: %+v", got)
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -612,17 +613,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		startAutoDegraded := false
 		var onROAccepted func(*proto.Session)
 		if newRO && n.state != nil {
-			acceptedSandbox := isAgy && turn.ReadonlySandbox != nil
 			onROAccepted = func(accepted *proto.Session) {
-				if accepted == nil || accepted.SessionID == "" {
-					return
-				}
-				now := time.Now().UTC()
-				n.state.updateOrCreate(accepted.SessionID, sessionState{
-					RuntimeAssistant: true, IsMain: main, Launcher: effectiveROLauncher, Cwd: cwd, Origin: origin, OriginKnown: originKnown, StartedAt: now}, func(st *sessionState) bool {
-					return runtimeextras.ApplyROAssistantAccept(&st.DispatchReadonly, &st.EnforceReadonlyRuntime, &st.EnforceReadonlyOSSandbox, &st.RuntimeAssistant, &st.IsMain, &st.Launcher, &st.Cwd, &st.Origin, &st.OriginKnown, &st.StartedAt,
-						h.id(), acceptedSandbox, main, effectiveROLauncher, cwd, origin, originKnown, now)
-				})
+				n.state.acceptReadonlyAssistant(accepted.SessionID, acceptedStart{launcher: effectiveROLauncher, cwd: cwd,
+					dispatch: true, runtime: h.id(), sandbox: isAgy && turn.ReadonlySandbox != nil}, main, origin, originKnown)
 			}
 		}
 		s, routerIsolated, err := n.runtimeStartWithAck(ctx, h, startParams, before, effectiveROLauncher, roGen, roCapGen, onROAccepted)
@@ -744,7 +737,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			}
 		}
 		if !noOwnerData && nextOpening != nil {
-			st.Opening = nodeassistant.MergeOpening(st.Opening, nextOpening)
+			st.Opening = record.MergeOpening(st.Opening, nextOpening)
 		}
 	}
 	if remote {
@@ -1208,7 +1201,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		n.state.update(id, func(cur *sessionState) bool {
 			nodekit.ApplyRuntimePostSendState(supportsPolicy, router, roleKnown, policy, style, customPrompt, role, &cur.SupervisionInstructions, &cur.StyleInstructions, &cur.SystemPrompt, &cur.SupervisionRole, &cur.SessionProfile)
 			if openingChanged && cur.Guest == nil && !cur.Visitor {
-				cur.Opening = nodeassistant.MergeOpening(cur.Opening, nextOpening)
+				cur.Opening = record.MergeOpening(cur.Opening, nextOpening)
 			}
 			return true
 		})
