@@ -2184,11 +2184,11 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 	}
 	s.todos.indexTodoLocked(t, false)
 	s.todos.history.RowWritten(id, t.Supervision != nil)
-	t.Title = row.Title
-	t.Notes = row.Notes
+	t.Title, t.Notes = row.Title, row.Notes
 	becameDone := t.DoneAt == nil && row.DoneAt != nil
 	cancelled := row.DoneBy == db.DoneByCancelled && t.DoneBy != db.DoneByCancelled
-	becameTerminal := becameDone || (t.DoneAt != nil && t.StartError != "" && !t.Cancelled() && row.DoneAt != nil && (row.StartError == "" || row.DoneBy == db.DoneByCancelled))
+	wasFailed := t.failedStart()
+	becameTerminal := becameDone || (wasFailed && row.DoneAt != nil && (row.StartError == "" || row.DoneBy == db.DoneByCancelled))
 	if becameDone {
 		// A stopped Agent can keep the same binding when its task is closed and later reopened.
 		now := time.Now()
@@ -2244,6 +2244,9 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 		}
 		if becameTerminal {
 			s.notifyInboxTaskTerminal(todoTerminalEvent(out))
+		}
+		if wasFailed && (reopened || becameTerminal || cancelled) {
+			s.resolveCard(taskFailedCardID(id))
 		}
 		if reopened {
 			// its new round starts where its links are now
@@ -2654,8 +2657,10 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 		}
 	}
 
+	recoveredFailed := false
 	if target, ok := s.todos.todos[todoID]; ok {
 		if mode.recoverStartFailed && startError == "" && target.failedStart() {
+			recoveredFailed = true
 			s.todos.applyStartFailureLocked(target, nil, "", now, target.StateRevision+1)
 		}
 		if r := mode.replacement; r != nil {
@@ -2672,15 +2677,9 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 				target.Agents[i].Source = source
 				target.Agents[i].Via = via
 				target.Agents[i].LinkedAt = linkedAt
-				if title != "" {
-					target.Agents[i].Title = title
-				}
-				if cwd != "" {
-					target.Agents[i].Cwd = cwd
-				}
-				if agent != "" {
-					target.Agents[i].Agent = agent
-				}
+				target.Agents[i].Title = cmp.Or(title, target.Agents[i].Title)
+				target.Agents[i].Cwd = cmp.Or(cwd, target.Agents[i].Cwd)
+				target.Agents[i].Agent = cmp.Or(agent, target.Agents[i].Agent)
 				target.Agents[i].StartError = startError
 				found = true
 				break
@@ -2712,6 +2711,9 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 		}
 	}
 	s.todos.unlockMutated(todoID)
+	if recoveredFailed {
+		s.resolveCard(taskFailedCardID(todoID))
+	}
 
 	return nil
 }
@@ -3069,7 +3071,6 @@ func (s *Service) reopenFailedTodo(ctx context.Context, id string, failureAt ...
 	s.resetTodoReadyWake(ctx, id)
 	s.resetParentCloseoutWake(ctx, id)
 	s.clearDriftCheck(id)
-	s.resolveCard(taskFailedCardID(id)) // started again: the failure's push is over
 	return out, run, true, nil
 }
 
