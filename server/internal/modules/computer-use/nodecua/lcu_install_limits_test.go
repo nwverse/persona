@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -260,6 +261,168 @@ func TestLCUReleaseAssetRejectsHTTPDowngradeFromHTTPS(t *testing.T) {
 		}
 		if string(body) != "secure-ok" {
 			t.Fatalf("body = %q, want secure-ok", string(body))
+		}
+	})
+
+	t.Run("fetchLimited refuses http -> https -> http multi-hop downgrade", func(t *testing.T) {
+		var upgradeSrv *httptest.Server
+		upgradeSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, httpsSrv.URL+"/redirect-to-http", http.StatusFound)
+		}))
+		t.Cleanup(upgradeSrv.Close)
+
+		if body, err := fetchLimited(context.Background(), upgradeSrv.URL+"/start", 1024, ""); err == nil {
+			t.Fatalf("fetchLimited followed http -> https -> http downgrade and returned %q", strings.TrimSpace(string(body)))
+		}
+	})
+
+	t.Run("fetchLimited enforces redirect count boundary", func(t *testing.T) {
+		hopSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var remain int
+			if _, err := fmt.Sscanf(r.URL.Path, "/hop/%d", &remain); err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			if remain <= 0 {
+				_, _ = w.Write([]byte("hop-ok"))
+				return
+			}
+			http.Redirect(w, r, fmt.Sprintf("/hop/%d", remain-1), http.StatusFound)
+		}))
+		t.Cleanup(hopSrv.Close)
+
+		prevTransport := http.DefaultTransport
+		http.DefaultTransport = hopSrv.Client().Transport
+		t.Cleanup(func() { http.DefaultTransport = prevTransport })
+
+		body, err := fetchLimited(context.Background(), fmt.Sprintf("%s/hop/%d", hopSrv.URL, lcuMaxRedirects-1), 1024, "")
+		if err != nil || string(body) != "hop-ok" {
+			t.Fatalf("lcuMaxRedirects-1 hops: body=%q err=%v, want hop-ok / nil", string(body), err)
+		}
+		if _, err := fetchLimited(context.Background(), fmt.Sprintf("%s/hop/%d", hopSrv.URL, lcuMaxRedirects), 1024, ""); err == nil {
+			t.Fatalf("fetchLimited allowed %d redirects (cap is %d)", lcuMaxRedirects, lcuMaxRedirects)
+		}
+	})
+}
+
+func TestLCURedirectPolicyRegressions(t *testing.T) {
+	reqWith := func(scheme, host string) *http.Request {
+		r := &http.Request{
+			URL:    &url.URL{Scheme: scheme, Host: host, Path: "/lcu.tar.gz"},
+			Header: make(http.Header),
+		}
+		r.Header.Set("Authorization", "Bearer tok")
+		r.Header.Set("Cookie", "sid=1")
+		return r
+	}
+
+	t.Run("initial HTTP then mixed-case HTTPS then HTTP is rejected", func(t *testing.T) {
+		via := []*http.Request{reqWith("HTTP", "cdn-a.example.com"), reqWith("HtTpS", "cdn-a.example.com")}
+		if err := lcuCheckRedirect("HTTP", reqWith("hTtP", "cdn-a.example.com"), via); err == nil {
+			t.Fatal("expected HTTPS downgrade after earlier HTTPS hop to be rejected")
+		}
+	})
+
+	t.Run("redirect count boundary allows max-1 and rejects max", func(t *testing.T) {
+		viaAllowed := make([]*http.Request, lcuMaxRedirects-1)
+		for i := range viaAllowed {
+			viaAllowed[i] = reqWith("https", "cdn-a.example.com")
+		}
+		if err := lcuCheckRedirect("https", reqWith("HTTPS", "cdn-a.example.com"), viaAllowed); err != nil {
+			t.Fatalf("expected %d prior hops to be allowed, got %v", len(viaAllowed), err)
+		}
+		viaBlocked := append(viaAllowed, reqWith("https", "cdn-a.example.com"))
+		if err := lcuCheckRedirect("https", reqWith("https", "cdn-a.example.com"), viaBlocked); err == nil {
+			t.Fatalf("expected %d prior hops to be rejected", len(viaBlocked))
+		}
+	})
+
+	t.Run("unsupported target schemes and empty host are rejected", func(t *testing.T) {
+		via := []*http.Request{reqWith("http", "cdn-a.example.com")}
+		for _, tc := range []struct {
+			scheme, host string
+		}{
+			{"file", "cdn-a.example.com"},
+			{"ftp", "cdn-a.example.com"},
+			{"javascript", "cdn-a.example.com"},
+			{"", "cdn-a.example.com"},
+			{"https", ""},
+		} {
+			if err := lcuCheckRedirect("http", reqWith(tc.scheme, tc.host), via); err == nil {
+				t.Fatalf("expected scheme=%q host=%q to be rejected", tc.scheme, tc.host)
+			}
+		}
+	})
+
+	t.Run("cross-host redirect strips auth and cookie headers while same-host preserves them", func(t *testing.T) {
+		via := []*http.Request{reqWith("https", "cdn-a.example.com")}
+		sameHost := reqWith("https", "CDN-A.EXAMPLE.COM")
+		if err := lcuCheckRedirect("https", sameHost, via); err != nil {
+			t.Fatalf("same-host redirect failed: %v", err)
+		}
+		if sameHost.Header.Get("Authorization") == "" || sameHost.Header.Get("Cookie") == "" {
+			t.Fatal("same-host redirect stripped Authorization or Cookie")
+		}
+
+		otherHost := reqWith("https", "cdn-b.example.com")
+		if err := lcuCheckRedirect("https", otherHost, via); err != nil {
+			t.Fatalf("cross-host redirect failed: %v", err)
+		}
+		if otherHost.Header.Get("Authorization") != "" || otherHost.Header.Get("Cookie") != "" {
+			t.Fatal("cross-host redirect retained Authorization or Cookie")
+		}
+	})
+}
+
+func TestRapidLCURedirectPolicyInvariant(t *testing.T) {
+	initialSchemes := []string{"http", "HTTP", "Http", "https", "HTTPS", "HtTpS"}
+	viaSchemes := []string{"http", "HTTP", "Http", "https", "HTTPS", "HtTpS"}
+	nextSchemes := []string{"https", "HTTPS", "HtTpS", "http", "HTTP", "HtTp", "file", "ftp", "javascript", "data", ""}
+	viaHosts := []string{"cdn-a.example.com", "CDN-A.EXAMPLE.COM", "cdn-b.example.com"}
+	nextHosts := []string{"cdn-a.example.com", "CDN-A.EXAMPLE.COM", "cdn-b.example.com", ""}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		initialScheme := rapid.SampledFrom(initialSchemes).Draw(rt, "initialScheme")
+		viaLen := rapid.IntRange(0, lcuMaxRedirects+3).Draw(rt, "viaLen")
+		via := make([]*http.Request, viaLen)
+		seenHTTPS := strings.EqualFold(initialScheme, "https")
+		for i := range viaLen {
+			s := rapid.SampledFrom(viaSchemes).Draw(rt, fmt.Sprintf("viaScheme_%d", i))
+			h := rapid.SampledFrom(viaHosts).Draw(rt, fmt.Sprintf("viaHost_%d", i))
+			if strings.EqualFold(s, "https") {
+				seenHTTPS = true
+			}
+			via[i] = &http.Request{URL: &url.URL{Scheme: s, Host: h, Path: "/hop"}}
+		}
+		nextScheme := rapid.SampledFrom(nextSchemes).Draw(rt, "nextScheme")
+		nextHost := rapid.SampledFrom(nextHosts).Draw(rt, "nextHost")
+		next := &http.Request{
+			URL:    &url.URL{Scheme: nextScheme, Host: nextHost, Path: "/lcu.tar.gz"},
+			Header: make(http.Header),
+		}
+		next.Header.Set("Authorization", "Bearer secret")
+		next.Header.Set("Cookie", "session=1")
+
+		err := lcuCheckRedirect(initialScheme, next, via)
+		nextLower := strings.ToLower(nextScheme)
+		wantOK := viaLen < lcuMaxRedirects &&
+			nextHost != "" &&
+			(nextLower == "https" || (nextLower == "http" && !seenHTTPS))
+
+		if (err == nil) != wantOK {
+			rt.Fatalf("lcuCheckRedirect(init=%q, viaLen=%d, seenHTTPS=%v, next=%q://%q) err=%v, wantOK=%v",
+				initialScheme, viaLen, seenHTTPS, nextScheme, nextHost, err, wantOK)
+		}
+		if wantOK && viaLen > 0 {
+			crossHost := !strings.EqualFold(via[viaLen-1].URL.Host, nextHost)
+			hasAuth := next.Header.Get("Authorization") != ""
+			hasCookie := next.Header.Get("Cookie") != ""
+			if crossHost && (hasAuth || hasCookie) {
+				rt.Fatalf("cross-host redirect %q -> %q retained sensitive headers", via[viaLen-1].URL.Host, nextHost)
+			}
+			if !crossHost && (!hasAuth || !hasCookie) {
+				rt.Fatalf("same-host redirect %q -> %q stripped sensitive headers", via[viaLen-1].URL.Host, nextHost)
+			}
 		}
 	})
 }

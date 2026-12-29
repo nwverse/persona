@@ -213,26 +213,7 @@ func fetchLimited(ctx context.Context, rawURL string, most int64, accept string)
 	client := &http.Client{
 		Transport: http.DefaultTransport,
 		CheckRedirect: func(next *http.Request, via []*http.Request) error {
-			if len(via) >= lcuMaxRedirects {
-				return errors.New("too many redirects")
-			}
-			scheme := strings.ToLower(next.URL.Scheme)
-			if scheme != "https" && scheme != "http" {
-				return errors.New("redirect to unsupported URL scheme")
-			}
-			if initialScheme == "https" && scheme != "https" {
-				return errors.New("refusing HTTPS downgrade redirect")
-			}
-			for _, prev := range via {
-				if strings.EqualFold(prev.URL.Scheme, "https") && scheme != "https" {
-					return errors.New("refusing HTTPS downgrade redirect")
-				}
-			}
-			if len(via) > 0 && !strings.EqualFold(via[len(via)-1].URL.Host, next.URL.Host) {
-				next.Header.Del("Authorization")
-				next.Header.Del("Cookie")
-			}
-			return nil
+			return lcuCheckRedirect(initialScheme, next, via)
 		},
 	}
 	res, err := client.Do(req)
@@ -251,6 +232,33 @@ func fetchLimited(ctx context.Context, rawURL string, most int64, accept string)
 		return nil, errors.New("下载超过了大小限制")
 	}
 	return body, nil
+}
+
+func lcuCheckRedirect(initialScheme string, next *http.Request, via []*http.Request) error {
+	if len(via) >= lcuMaxRedirects {
+		return errors.New("too many redirects")
+	}
+	if next == nil || next.URL == nil || next.URL.Host == "" {
+		return errors.New("redirect to invalid URL")
+	}
+	scheme := strings.ToLower(next.URL.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return errors.New("redirect to unsupported URL scheme")
+	}
+	if strings.EqualFold(initialScheme, "https") && scheme != "https" {
+		return errors.New("refusing HTTPS downgrade redirect")
+	}
+	for _, prev := range via {
+		if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") && scheme != "https" {
+			return errors.New("refusing HTTPS downgrade redirect")
+		}
+	}
+	if len(via) > 0 && via[len(via)-1] != nil && via[len(via)-1].URL != nil &&
+		!strings.EqualFold(via[len(via)-1].URL.Host, next.URL.Host) {
+		next.Header.Del("Authorization")
+		next.Header.Del("Cookie")
+	}
+	return nil
 }
 
 func checkSHA256(archive, sidecar []byte) error {
