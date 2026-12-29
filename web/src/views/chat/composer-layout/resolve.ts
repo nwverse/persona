@@ -7,7 +7,7 @@ import {
   releasedComposerDraftToolsSpec,
   releasedComposerStatusBarSpec,
   releasedComposerTrailingSpec,
-} from "../../ui-placements-released";
+} from "../../../lib/ui-placements-released";
 import {
   findResolvedRegion,
   resolvedRegionsOf,

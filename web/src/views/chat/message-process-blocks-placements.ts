@@ -7,7 +7,7 @@ import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
 import {
   releasedBackgroundActivitySpec,
   releasedMessageProcessBlocksSpec,
-} from "../ui-placements-released";
+} from "../../lib/ui-placements-released";
 import { resolveRegionPlacements } from "../../lib/ui-placements-resolve";
 import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
