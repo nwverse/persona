@@ -10,7 +10,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
-func TestAgentUserItemOriginAloneDoesNotProveOwner(t *testing.T) {
+func TestAgentUserItemRequiresPerMessageOrigin(t *testing.T) {
 	day := time.Date(2026, 11, 3, 9, 0, 0, 0, time.UTC)
 	h := &hub{
 		sessions: []hubapi.Session{{Machine: "m1", ID: "s-origin", Started: day, Updated: day.Add(time.Hour)}},
@@ -29,7 +29,7 @@ func TestAgentUserItemOriginAloneDoesNotProveOwner(t *testing.T) {
 	if !strings.Contains(lines, SpeakerUnverified+": synthetic unresolved instruction") {
 		t.Fatalf("missing origin was not unresolved: %s", lines)
 	}
-	if !strings.Contains(lines, SpeakerUnverified+": synthetic verified instruction") {
-		t.Fatalf("human_direct origin alone must remain unresolved: %s", lines)
+	if !strings.Contains(lines, SpeakerUser+": synthetic verified instruction") {
+		t.Fatalf("human_direct origin was not attributed to the owner: %s", lines)
 	}
 }

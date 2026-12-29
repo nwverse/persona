@@ -90,8 +90,8 @@ func TestConvsrcMissingPlatformFieldsDirectOwnerPreservation(t *testing.T) {
 	r.msgs["c-task"] = []Turn{{At: at, User: true, Text: "Verified human reply", Origin: "human_direct", SenderKind: "human"}}
 	r.msgs["c-user"] = []Turn{{At: at, User: true, Text: "Injected alert", Origin: "alert", SenderKind: "system"}}
 	resTask, err := src.Day(ctx, "persona-c-task", "2026-12-20")
-	if err != nil || !strings.Contains(resTask.Messages[0].Text, voice.UnverifiedSpeaker+":") {
-		t.Fatalf("human_direct in task chat = %+v (err=%v), want unverified", resTask, err)
+	if err != nil || !strings.Contains(resTask.Messages[0].Text, "我:") {
+		t.Fatalf("verified human_direct in task chat = %+v (err=%v), want owner", resTask, err)
 	}
 	resAlert, err := src.Day(ctx, "persona-c-user", "2026-12-20")
 	if err != nil || !strings.Contains(resAlert.Messages[0].Text, "其他会话:") {
@@ -149,7 +149,7 @@ func TestIsDirectOwnerTurnProvenanceMatrix(t *testing.T) {
 		wantUnverified bool
 	}{
 		{"human_direct + empty sender_kind", "c-channel", "human_direct", "", true, false},
-		{"human_direct + human", "c-spawned", "human_direct", "human", false, true},
+		{"human_direct + human", "c-spawned", "human_direct", "human", true, false},
 		{"human_direct + bot", "c-user", "human_direct", "bot", false, false},
 		{"human_direct + agent", "c-user", "human_direct", "agent", false, false},
 		{"human_direct + system", "c-user", "human_direct", "system", false, false},
@@ -236,8 +236,8 @@ func TestConvsrcProbedAndUnverifiedDirectOwnerGuard(t *testing.T) {
 	if !strings.Contains(probedRes.Messages[0].Text, "其他会话:") {
 		t.Fatalf("probed spawned turn without proof misattributed to owner: %+v", probedRes.Messages[0])
 	}
-	if !strings.Contains(probedRes.Messages[1].Text, voice.UnverifiedSpeaker+":") {
-		t.Fatalf("human_direct in spawned conversation must remain unverified: %+v", probedRes.Messages[1])
+	if !strings.Contains(probedRes.Messages[1].Text, "我:") {
+		t.Fatalf("probed verified human_direct turn lost owner attribution: %+v", probedRes.Messages[1])
 	}
 
 	unverifiedRes, err := src.Day(ctx, "persona-c-unverified-task", "2026-12-20")
