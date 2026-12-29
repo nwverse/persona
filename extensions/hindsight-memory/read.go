@@ -330,7 +330,7 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 		slices.Sort(excluded)
 		groups = append(groups, map[string]any{"not": map[string]any{"tags": slices.Compact(excluded), "match": "any_strict"}})
 	}
-	if !p.allTopics {
+	if !p.allTopics && !p.allSharedProjects {
 		groups = append(groups, map[string]any{"tags": scopeTags, "match": "any_strict"})
 	}
 	groups = append(groups, map[string]any{"tags": visibilityTags, "match": "any_strict"})
@@ -675,6 +675,10 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	if v2 {
 		out.ContractVersion, out.DatasetID = 2, cfg.DatasetID
 	}
+	if p.AllSharedProjects && !validSharedRequest(env) {
+		return out, errDenied
+	}
+	out.AllSharedProjects = p.AllSharedProjects
 	if p.Domain != "" && p.Domain != "work" && p.Domain != "general" {
 		return out, nil
 	}
@@ -755,6 +759,9 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	}
 	start := 0
 	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels})
+	if p.AllSharedProjects {
+		fingerprint = digest([]any{fingerprint, "all_shared_projects"})
+	}
 	if p.After != "" {
 		version, offset, ok := strings.Cut(p.After, ":")
 		n, err := strconv.Atoi(offset)
@@ -790,6 +797,12 @@ func validEntryLayer(layer string) bool {
 	return false
 }
 
+func validSharedRequest(env entriesEnvelope) bool {
+	return env.ContractVersion == 2 && (env.Space == "" || env.Space == "main") &&
+		(env.SpaceID == "" || env.SpaceID == "main") && env.Scope == "worker" && env.Visibility == "shared" &&
+		!env.IncludeAssistantOnly && env.Project == "" && len(env.Projects) == 0 && env.Topic == ""
+}
+
 // entriesAccess derives the grant once for both v2 read methods.
 func (e *engine) entriesAccess(env entriesEnvelope) (access, error) {
 	p := env.MemoryEntriesParams
@@ -822,6 +835,12 @@ func (e *engine) entriesAccess(env entriesEnvelope) (access, error) {
 	}
 	mainSpaceGranted := spaceID == "main"
 	a := access{partition: e.configuredPartition(spaceID), Visibility: []string{"shared"}, topic: env.Topic}
+	if p.AllSharedProjects {
+		if !validSharedRequest(env) {
+			return access{}, errDenied
+		}
+		a.allSharedProjects = true
+	}
 	a.separate = env.Project != "" || env.Visibility != ""
 	if a.separate && !v2 {
 		return access{}, errDenied
@@ -855,7 +874,7 @@ func (e *engine) entriesAccess(env entriesEnvelope) (access, error) {
 	}
 	if a.separate {
 		a.projects = p.Projects
-		a.globalOnly = !owner && len(a.projects) == 0
+		a.globalOnly = !owner && !a.allSharedProjects && len(a.projects) == 0
 		a.allTopics = owner && len(a.projects) == 0
 	} else if env.Scope != "" {
 		a.allTopics = len(p.Projects) == 0 && env.Topic == ""
@@ -936,7 +955,7 @@ func (e *engine) recallRPC(ctx context.Context, raw json.RawMessage) (any, error
 		return e.recall(ctx, legacy.recallRequest)
 	}
 	var env entriesEnvelope
-	if json.Unmarshal(raw, &env) != nil || env.DatasetID != cfg.DatasetID || env.Visibility == "" {
+	if json.Unmarshal(raw, &env) != nil || env.AllSharedProjects || env.DatasetID != cfg.DatasetID || env.Visibility == "" {
 		return nil, errDenied
 	}
 	a, err := e.entriesAccess(env)

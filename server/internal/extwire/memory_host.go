@@ -57,6 +57,8 @@ const (
 
 // MemoryReadBounds bound a complete read of one memory_sources contribution.
 type MemoryReadBounds struct {
+	// Local fallback for a worker read against a peer without all_shared_projects.
+	WorkerFallbackProject string `json:"-"`
 	// PageLimit is the limit each call asks for. MaxPages (when > 0), ReadTimeout and TotalMost bound the complete read, never a prefix.
 	PageLimit   int
 	MaxPages    int

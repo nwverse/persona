@@ -37,7 +37,8 @@ Version `0.1.18` separates project membership from topic labels. The trusted hos
 | Field | Storage and read behavior |
 | --- | --- |
 | `space` | Empty and `main` select the same bank. Each other space selects its own bank under the configured owner and dataset. Conflicting `space_id` or audience coordinates are rejected. |
-| `project` | Optional Persona project slug, stored as `persona-project:<digest>`. Owners requesting a project see only that project. Shared reads also admit uncategorized global shares without a project. Unbound shared reads see only global shares. |
+| `project` | Optional Persona project slug, stored as `persona-project:<digest>`. Owners requesting a project see only that project. Shared reads also admit uncategorized global shares without a project. Unbound shared reads default to global shares. |
+| `all_shared_projects` | Optional boolean for v2 `memory.entries`. True requires main space, worker scope, shared visibility, no owner hint and no project or topic filters. It includes shared project and global records in one recall. The adapter checks each parent, binds the grant into the cursor and echoes true on every page. Older hosts omit this field. |
 | `topic` | Optional Persona topic slug, stored as `persona-topic:<digest>`. A supplied topic must match even on a global share. |
 | `visibility` | New writes use `persona-visibility:private` or `persona-visibility:shared`. The host grants `private` to the owner for both kinds of records. A `shared` grant excludes private and categorized records. |
 

@@ -78,6 +78,8 @@ func memoryAudience(space string, private bool) string {
 	return ext.MemoryScopeWorker
 }
 
+var errSharedProjectsUnsupported = errors.New("shared project read not acknowledged")
+
 type memoryV2Caller struct {
 	Caller
 	dataset              string
@@ -101,6 +103,9 @@ func (c memoryV2Caller) Call(ctx context.Context, method string, params, out any
 		MemoryEntriesParams: p, ContractVersion: ContractVersion, Dataset: c.dataset,
 		IncludeAssistantOnly: private,
 	}, out)
+	if err != nil && p.AllSharedProjects && p.After == "" && ctx.Err() == nil {
+		return errSharedProjectsUnsupported
+	}
 	if err != nil {
 		return err
 	}
@@ -109,14 +114,18 @@ func (c memoryV2Caller) Call(ctx context.Context, method string, params, out any
 		return ErrMemoryResponseTooLarge
 	}
 	var ack struct {
-		Version int    `json:"contract_version"`
-		Dataset string `json:"dataset_id"`
+		Version           int    `json:"contract_version"`
+		AllSharedProjects bool   `json:"all_shared_projects"`
+		Dataset           string `json:"dataset_id"`
 	}
 	if err := json.Unmarshal(raw, &ack); err != nil {
 		return errors.New("invalid memory contract response")
 	}
 	if ack.Version != ContractVersion || ack.Dataset != c.dataset {
 		return errors.New("memory response does not match its negotiated contract or dataset")
+	}
+	if p.AllSharedProjects && !ack.AllSharedProjects {
+		return errSharedProjectsUnsupported
 	}
 	return nil
 }
@@ -136,10 +145,23 @@ func readMemoryEngine(ctx context.Context, caller Caller, capabilities negotiati
 	p := scene.MemoryEntriesParams
 	memoryrpc.PrepareSceneParams(&p, binding.Contribution)
 	if !binding.ShareQuery {
-		p.Query, p.Projects = "", nil
+		p.Query, p.Projects, p.AllSharedProjects = "", nil, false
+	}
+	if p.AllSharedProjects && (scene.includeAssistantOnly || mainSpace(p.Space) != "" || len(p.Projects) != 0 || p.Query == "") {
+		r.Err = ErrReadNotGranted
+		return false
 	}
 	v2 := memoryV2Caller{Caller: caller, dataset: binding.Dataset, answerMost: b.AnswerMost, includeAssistantOnly: scene.includeAssistantOnly}
 	r.Pages, r.Err = readMemoryQuery(ctx, v2, &p, b, &r.Drops)
+	// Retry only an unsupported first page, under the original lease and deadline.
+	// Discard even a nonempty global-only response from a legacy v2 peer.
+	if p.AllSharedProjects && p.After == "" && errors.Is(r.Err, errSharedProjectsUnsupported) && ctx.Err() == nil {
+		p.AllSharedProjects = false
+		if b.WorkerFallbackProject != "" {
+			p.Projects = []string{b.WorkerFallbackProject}
+		}
+		r.Pages, r.Err = readMemoryQuery(ctx, v2, &p, b, &r.Drops)
+	}
 	r.SceneMatched = r.Err == nil && strings.TrimSpace(p.Query) != ""
 	return true
 }
