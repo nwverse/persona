@@ -52,8 +52,21 @@ func (s *Service) blockerWaitQueue(ctx context.Context, refs []string) *TaskQueu
 	}
 }
 
-// TaskQueue keeps the specialized wait payloads in their owning packages.
-type TaskQueue = admissionline.TaskQueue[taskGatewayWait, taskWorkspaceWait, taskPlacementWait]
+// TaskQueue persists an admission wait across hub restarts.
+type TaskQueue struct {
+	Reason           string             `json:"reason"`          // Localized refusal shown on the task card.
+	Key              string             `json:"key,omitempty"`   // Stable refusal key, when known.
+	Attempt          int                `json:"attempt"`         // Refusals in this queue episode.
+	QueuedAt         time.Time          `json:"queued_at"`       // First refusal in this episode.
+	NextAt           time.Time          `json:"next_at"`         // Retry deadline or ordinary claim acquisition time.
+	Retry            bool               `json:"retry,omitempty"` // A retry has already reported its first failure.
+	Claimed          bool               `json:"claimed,omitempty"`
+	Blockers         []string           `json:"blockers,omitempty"`
+	Gateway          *taskGatewayWait   `json:"gateway_wait,omitempty"`
+	Workspace        *taskWorkspaceWait `json:"workspace_wait,omitempty"`
+	Placement        *taskPlacementWait `json:"placement_wait,omitempty"`
+	ReconnectMachine string             `json:"reconnect_machine,omitempty"`
+}
 
 // queueAdmissionRefusal parks a task the admission gate refused instead of failing it. The claim held by the start
 // is released in runPlanTaskStart's defer, so a queued task holds no machine or direction slot while it waits.
@@ -377,13 +390,12 @@ func (s *Service) admissionLineClear(ctx context.Context, now time.Time, pt Plan
 	direction := s.taskDirection(ctx, &pt)
 	gateOff := s.devs == nil || cfg.Enabled != nil && !*cfg.Enabled
 	switch q.Key {
-	case admissionGroupFullKey:
+	case admissionGroupFullKey, admissionRuntimePoolFullKey:
 		if gateOff {
 			return true
 		}
-		// A start-defaults rule with presets chooses a tier dynamically at dispatch time, so a task with no stored
-		// launcher, tier, model or pool cannot be matched to one launcher group here without rolling a preset.
-		if pt.Launcher == "" && pt.Tier == "" && pt.Model == "" && pt.Pool == "" {
+		// A dynamic preset does not identify a launcher group until dispatch.
+		if q.Key == admissionGroupFullKey && pt.Launcher == "" && pt.Tier == "" && pt.Model == "" && pt.Pool == "" {
 			if defaults, _, ok := s.taskStartDefaults(ctx, &pt); ok && len(defaults.Presets) > 0 {
 				return false
 			}
@@ -393,19 +405,10 @@ func (s *Service) admissionLineClear(ctx context.Context, now time.Time, pt Plan
 			return false
 		}
 		launcher = s.models().StartLauncher(ctx, launcher)
-		lim := s.withPoolLimit(ctx,
-			s.limitsForAt(ctx, now, pt.Machine, direction, pt.Project, cfg).withLauncher(cfg, launcher),
-			pt.Pool, launcher)
-		return s.groupViolation(lim) == nil
-	case admissionRuntimePoolFullKey:
-		if gateOff {
-			return true
+		lim := s.limitsForAt(ctx, now, pt.Machine, direction, pt.Project, cfg).withLauncher(cfg, launcher)
+		if q.Key == admissionGroupFullKey {
+			return s.groupViolation(s.withPoolLimit(ctx, lim, pt.Pool, launcher)) == nil
 		}
-		launcher, err := s.fallbackTaskLauncher(ctx, pt, pt.Machine)
-		if err != nil {
-			return false
-		}
-		lim := s.limitsForAt(ctx, now, pt.Machine, direction, pt.Project, cfg).withLauncher(cfg, s.models().StartLauncher(ctx, launcher))
 		lim.Workload = placementrank.TaskWorkload(pt.PlacementConstraints)
 		return s.machineViolation(ctx, pt.Machine, lim) == nil
 	case "assistant-tasks.admission_direction_full":
@@ -659,7 +662,7 @@ func (t PlanTask) guardAdmission(ctx context.Context, linking bool) context.Cont
 	if !t.ordinaryAdmissionClaim() {
 		return ctx
 	}
-	machine, since := t.Queue.ClaimTarget(t.sentAdmission(), t.Machine, time.Now())
+	machine, since := taskapp.ClaimTarget(t.sentAdmission(), cmp.Or(t.Queue.ReconnectMachine, t.Machine), t.Queue.NextAt, t.Queue.QueuedAt, time.Now())
 	return db.WithPlanClaimCheck(ctx, machine, since, func(raw json.RawMessage) bool {
 		var stored storedPlanTask
 		if json.Unmarshal(raw, &stored) != nil {

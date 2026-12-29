@@ -108,3 +108,15 @@ func SettleAdmission(ctx, running context.Context, claimed bool, timeout time.Du
 		}
 	}
 }
+
+// ClaimTarget bounds the search for a link to this launch. Legacy claims
+// may still carry a future retry deadline instead of an acquisition time.
+func ClaimTarget(sent bool, machine string, since, queued, now time.Time) (string, time.Time) {
+	if !sent {
+		return "", time.Time{}
+	}
+	if since.IsZero() || since.After(now) {
+		since = queued
+	}
+	return machine, since
+}
