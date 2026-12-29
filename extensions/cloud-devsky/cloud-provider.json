@@ -1,0 +1,30 @@
+{
+  "contract": 1,
+  "tier": "free_allowance",
+  "free": {
+    "summary": "One small machine (4 vCPU, 8 GB, 30 GB disk) is free per account and IP address, cannot start from a VPN, proxy or datacenter, and is removed after 30 idle minutes (median CPU under 0.2%) unless the account has an active subscription or Priority pass. A stopped, deleted or suspended machine loses its disk, with no backup. For short tasks, not for a machine that stays.",
+    "card": "unknown",
+    "verified_on": "2026-12-27",
+    "sources": [
+      "https://devsky.cloud/pricing",
+      "https://devsky.cloud/legal/terms",
+      "https://devsky.cloud/legal/notice",
+      "https://devsky.cloud/llms.txt",
+      "https://devsky.cloud/agent-openapi.json"
+    ]
+  },
+  "capabilities": [
+    "list",
+    "console",
+    "offers",
+    "delete"
+  ],
+  "limits": [
+    "stop_destroys_disk",
+    "no_datacenter_start",
+    "idle_delete"
+  ],
+  "hosts": [
+    "devsky.cloud"
+  ]
+}

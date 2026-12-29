@@ -1,0 +1,54 @@
+{
+  "manifest_version": 1,
+  "id": "cloud-devsky",
+  "name": "Devsky",
+  "version": "0.1.0",
+  "icon": "assets/icon.png",
+  "description": "Puts your Devsky machines on the computers' page: lists them, shows whether each is the free one and when Devsky removes an idle one, and opens your Devsky account. A machine is deleted only after you confirm in person that its disk is lost. Nothing is started from here.",
+  "publisher": "nwverse",
+  "homepage": "https://github.com/nwverse/persona/blob/main/docs/extensions/cloud-providers.md",
+  "tags": [
+    "Cloud Hosts",
+    "cloud",
+    "sandbox",
+    "Devsky",
+    "servers"
+  ],
+  "engines": {
+    "persona": ">=202611270000",
+    "extension_protocol": 1
+  },
+  "activation_events": [
+    "on_startup"
+  ],
+  "runtime": {
+    "command": {
+      "linux-amd64": "bin/cloud-devsky-linux-amd64",
+      "linux-arm64": "bin/cloud-devsky-linux-arm64",
+      "darwin-arm64": "bin/cloud-devsky-darwin-arm64",
+      "darwin-amd64": "bin/cloud-devsky-darwin-amd64"
+    }
+  },
+  "contributes": {
+    "cloud_hosts": [
+      {
+        "id": "devsky",
+        "name": "Devsky",
+        "vendor": "devsky"
+      }
+    ]
+  },
+  "secrets": [
+    {
+      "name": "devsky_api_key",
+      "title": "Devsky API key",
+      "description": "An Agent API key (dv_sk_…) with the scopes vm:read and vm:write. Devsky's keys last 30 days by default and 90 at most, so it has to be replaced. For several accounts, one name=key per line.",
+      "hint": "last4"
+    }
+  ],
+  "permissions": {
+    "network": [
+      "devsky.cloud"
+    ]
+  }
+}

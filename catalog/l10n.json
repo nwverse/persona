@@ -3203,6 +3203,54 @@
       ]
     }
   },
+  "cloud-kibotos": {
+    "en": {
+      "name": "Kibotos",
+      "description": "Puts your Kibotos workspaces on the computers' page: lists them, shows whether each is running and when Kibotos stops it, and starts and stops them. Kibotos is paid, so nothing is created from here.",
+      "tags": [
+        "Cloud Hosts",
+        "Cloud",
+        "Sandbox",
+        "Kibotos",
+        "Servers"
+      ]
+    },
+    "ja": {
+      "name": "Kibotos",
+      "description": "Kibotos のワークスペースをコンピューターページにまとめます。一覧表示、稼働状況と自動停止時刻の確認、起動と停止ができます。Kibotos は有料のため、ここからは作成しません。",
+      "tags": [
+        "クラウドホスト",
+        "クラウド",
+        "サンドボックス",
+        "Kibotos",
+        "サーバー"
+      ]
+    }
+  },
+  "cloud-devsky": {
+    "en": {
+      "name": "Devsky",
+      "description": "Puts your Devsky machines on the computers' page: lists them, shows whether each is the free one and when Devsky removes an idle one, and opens your Devsky account. A machine is deleted only after you confirm in person that its disk is lost. Nothing is started from here.",
+      "tags": [
+        "Cloud Hosts",
+        "Cloud",
+        "Sandbox",
+        "Devsky",
+        "Servers"
+      ]
+    },
+    "ja": {
+      "name": "Devsky",
+      "description": "Devsky のマシンをコンピューターページにまとめます。一覧表示、無料枠かどうかと、使われていないマシンが削除されるまでの時間の確認、Devsky アカウントを開く操作ができます。マシンの削除は、ディスクが失われることを本人が確認した場合だけ行います。ここからは起動しません。",
+      "tags": [
+        "クラウドホスト",
+        "クラウド",
+        "サンドボックス",
+        "Devsky",
+        "サーバー"
+      ]
+    }
+  },
   "project-hub": {
     "en": {
       "name": "Project Hub",

@@ -209,6 +209,61 @@ and [the pricing page](https://instabox.sh/pricing):
 - **Known limit.** An account with more than 500 sandboxes gets no new one from here.
 - **Not used.** `deleteAfterSeconds` (at most 24 hours from creation): a new sandbox is kept until it is deleted.
 
+## Kibotos (`cloud-kibotos`)
+
+Lists the workspaces of each API key and starts, stops and force-stops them. Checked on 2026-12-27 against
+[the pricing page](https://kibo.to/pricing), [the API reference](https://docs.kibo.to/en/docs/api/), the
+[lifecycle](https://docs.kibo.to/en/docs/docs/lifecycle/) and [timeouts](https://docs.kibo.to/en/docs/docs/timeouts/)
+pages and the [OpenAPI description](https://api.kibo.to/v1/openapi.json):
+
+- **Paid.** No free compute and no credit; only the first 10 GiB of a workspace's root disk is not charged. The one
+  offer says `paid` and is blocked with a link to Kibotos's dashboard: nothing is created from here, by the assistant
+  or by a person. The API has no call that reports usage or quota, so no amount is shown.
+- **Start and stop.** A start names how long the workspace runs (a setting, an hour by default), since Kibotos stops
+  a started workspace after an hour when the start says nothing. Only the seconds are sent, not what happens when
+  they are up: `WorkspaceTimeoutInput.action` is optional and "defaults to `stop`", and Kibotos does not say whether
+  naming an action on a start replaces one the workspace already has (a `delete` that "stays armed while stopped").
+  Whether a start's default itself replaces it is not stated either; a workspace with such a timeout shows when
+  Kibotos deletes it. Force stop is Kibotos's stop "at once", after which
+  recent writes may be lost. The hub's request id is the `Idempotency-Key`.
+- **States.** `failed` and a status the adapter does not know are unknown, with Kibotos's own word; Kibotos starts a
+  workspace from `stopped` or `failed`.
+- **API key.** An organization key with the `workspaces` scope, read and write, for the zones in use.
+- **Not found on the vendor's site.** A terms of service page, and whether sign-up needs a payment card.
+
+## Devsky (`cloud-devsky`)
+
+Lists the machines of each API key and opens the Devsky account. Checked on 2026-12-27 against
+[the terms](https://devsky.cloud/legal/terms), [the legal notice](https://devsky.cloud/legal/notice),
+[the pricing page](https://devsky.cloud/pricing), [llms.txt](https://devsky.cloud/llms.txt) and the
+[Agent API description](https://devsky.cloud/agent-openapi.json) (version 1.4.0):
+
+- **A stop loses the disk.** The terms say "A stopped, deleted or suspended machine takes its disk with it" and "We do
+  not back up your disk". So the provider offers no stop, start or restart, and declares no action of its own: a
+  custom action would be a second way to lose a disk. The one write is the hub's delete, which the owner answers in
+  person in every mode of the assistant, and whose card says the contents are unknown and the disk is not kept.
+- **A machine is told apart by its name only.** Devsky names machines itself and does not say whether a name is used
+  again. A delete is therefore held to the machine that was shown: the hub compares its size and state with the card,
+  and the provider reads it once more and deletes nothing when its size, status or free flag is another. A call of
+  the delete route without a card has only the provider's check.
+- **Nothing is started from here.** The free machine "cannot start from a VPN, proxy or datacenter", and Devsky does
+  not say whose address that is: the browser's, the API caller's, the one the account signed up from. A Persona
+  server often runs in a datacenter. The offer is therefore always blocked, with Devsky's account page: the person
+  starts the machine there and it then shows here. The provider does not try a start to find out, and does not work
+  around the rule.
+- **Cost.** Unknown: an account's first small machine is free and a second is charged, and Devsky decides which when
+  it starts.
+- **Idle removal, free and paid apart.** "A free VM that stays idle for 30 minutes (median CPU below 0.2% of its
+  vCPUs) is removed automatically, unless the account has an active monthly subscription or Priority pass." A running
+  paid machine "can be removed without a snapshot if its 24 h average CPU is below 0.2% of its vCPUs". Each machine
+  says which applies to it. The provider keeps nothing alive. A free machine is for a short task, not for a computer
+  that stays.
+- **Who runs it.** A sole trader in France, on one server on their own premises, without a service level; the free
+  machine comes from a shared pool. Use it for work that may be lost.
+- **API key.** An Agent API key with the scopes `vm:read` and `vm:write`; keys last 30 days by default and 90 at most.
+- **Not in the API description.** A call that starts a saved machine again by its name, and calls for snapshots:
+  neither is offered. Whether the free machine needs a payment card is not stated on Devsky's pages.
+
 ## A sandbox as a worker
 
 A sandbox is a computer someone else runs. Treat it as untrusted: it gets work, never the keys to anything else.

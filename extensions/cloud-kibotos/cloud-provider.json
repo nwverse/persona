@@ -1,0 +1,19 @@
+{
+  "contract": 1,
+  "tier": "paid",
+  "free": {
+    "summary": "No free compute and no credit: a workspace is charged per second while it runs, and for its root disk beyond the first 10 GiB also while it is stopped. Sign-up goes through an application form. The site has no terms of service page, and the API has no call that reports usage or quota.",
+    "card": "unknown",
+    "verified_on": "2026-12-27",
+    "sources": [
+      "https://kibo.to/pricing",
+      "https://docs.kibo.to/en/docs/api/",
+      "https://docs.kibo.to/en/docs/docs/lifecycle/",
+      "https://docs.kibo.to/en/docs/docs/timeouts/",
+      "https://api.kibo.to/v1/openapi.json"
+    ]
+  },
+  "capabilities": ["list", "start", "stop", "console", "offers"],
+  "limits": ["max_runtime"],
+  "hosts": ["api.kibo.to"]
+}

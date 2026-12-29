@@ -1,0 +1,67 @@
+{
+  "manifest_version": 1,
+  "id": "cloud-kibotos",
+  "name": "Kibotos",
+  "version": "0.1.0",
+  "icon": "assets/icon.png",
+  "description": "Puts your Kibotos workspaces on the computers' page: lists them, shows whether each is running and when Kibotos stops it, and starts and stops them. Kibotos is paid, so nothing is created from here.",
+  "publisher": "nwverse",
+  "homepage": "https://github.com/nwverse/persona/blob/main/docs/extensions/cloud-providers.md",
+  "tags": [
+    "Cloud Hosts",
+    "cloud",
+    "sandbox",
+    "Kibotos",
+    "servers"
+  ],
+  "engines": {
+    "persona": ">=202611270000",
+    "extension_protocol": 1
+  },
+  "activation_events": [
+    "on_startup"
+  ],
+  "runtime": {
+    "command": {
+      "linux-amd64": "bin/cloud-kibotos-linux-amd64",
+      "linux-arm64": "bin/cloud-kibotos-linux-arm64",
+      "darwin-arm64": "bin/cloud-kibotos-darwin-arm64",
+      "darwin-amd64": "bin/cloud-kibotos-darwin-amd64"
+    }
+  },
+  "contributes": {
+    "cloud_hosts": [
+      {
+        "id": "kibotos",
+        "name": "Kibotos",
+        "vendor": "kibotos"
+      }
+    ]
+  },
+  "configuration": {
+    "type": "object",
+    "properties": {
+      "run_seconds": {
+        "type": "integer",
+        "title": "Run time after a start, in seconds",
+        "description": "Kibotos stops a started workspace after this long: 60 to 86400 seconds, within your organization's own limit. It stops one after an hour when a start says nothing.",
+        "minimum": 60,
+        "maximum": 86400,
+        "default": 3600
+      }
+    }
+  },
+  "secrets": [
+    {
+      "name": "kibotos_api_key",
+      "title": "Kibotos API key",
+      "description": "An organization API key (kb_…) from the Kibotos dashboard with the workspaces scope, read and write, for the zones you use. For several organizations, one name=key per line.",
+      "hint": "last4"
+    }
+  ],
+  "permissions": {
+    "network": [
+      "api.kibo.to"
+    ]
+  }
+}
