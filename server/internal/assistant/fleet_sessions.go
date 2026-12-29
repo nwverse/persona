@@ -887,6 +887,7 @@ func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
 		return proto.Session{}, false
 	}
 	row.SetHiddenByDirectory(s.hiddenByDirectory(machine, row))
+	s.agentPrefs().ApplyHiddenSession(machine, &row)
 	one := []proto.Session{row}
 	s.decorateSubagents(context.Background(), machine, one)
 	s.models().DecorateReportedModels(context.Background(), one)
@@ -918,6 +919,7 @@ func (s *Service) listedRowLedger(ctx context.Context, machine string, row proto
 	}
 	row = list[0]
 	row.SetHiddenByDirectory(s.hiddenByDirectory(machine, row))
+	s.agentPrefs().ApplyHiddenSession(machine, &row)
 	return row, true, err
 }
 
@@ -976,6 +978,7 @@ func (s *Service) listedSessions(ctx context.Context, machine string) ([]proto.S
 	for i := range list {
 		list[i].SetHiddenByDirectory(s.hiddenByDirectory(m.ID, list[i]))
 	}
+	s.agentPrefs().ApplyHiddenSessions(m.ID, list)
 	s.foldSubset(m.ID, list) // never stored: the fold is the complete list's, archive rows and all (foldInventory)
 	s.decorateConversationWork(m.ID, list)
 	return list, nil
@@ -996,12 +999,8 @@ func todoWorkSource(todos map[string]*Todo, held func(string) (bool, time.Time))
 			if t == nil {
 				continue
 			}
-			supervision := ""
-			if t.Supervision != nil {
-				supervision = t.Supervision.State
-			}
 			h, until := held(t.ID)
-			yield(t.ID, t.Origin, t.DoneAt, t.StartError, t.WaitState, t.DoneBy, t.CancelledAt, t.Phase, supervision, h, until)
+			yield(supervisorOf(*t), t.Origin, t.DoneAt, t.StartError, t.WaitState, t.DoneBy, t.CancelledAt, t.Phase, t.Supervision.state(*t), h, until)
 		}
 	}
 }
