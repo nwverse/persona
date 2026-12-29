@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -162,6 +163,7 @@ type twinTestHub struct {
 	helloModels    w.HubModels
 	sessions       []proto.Session
 	onInboxChanged func(w.InboxChanged)
+	afterConfig    func() // runs once the Inbox settings are read, before they are handed over
 }
 
 func (h *twinTestHub) notifyChanged() {
@@ -200,8 +202,14 @@ func (h *twinTestHub) Hello(context.Context) (w.Hello, error) {
 
 func (h *twinTestHub) AppCall(_ context.Context, call w.AppCall) (json.RawMessage, error) {
 	if call.Method == w.InboxConfigMethod {
-		if len(h.inboxConfigRaw) > 0 {
-			return h.inboxConfigRaw, nil
+		h.mu.Lock()
+		raw, after := h.inboxConfigRaw, h.afterConfig
+		h.mu.Unlock()
+		if after != nil {
+			after()
+		}
+		if len(raw) > 0 {
+			return raw, nil
 		}
 		return json.RawMessage(`{"agent":{"enabled":true,"concurrency":4}}`), nil
 	}
@@ -996,8 +1004,8 @@ func TestTwinTaskLinkCombinedHandoffAtomicityAndSessionMismatch(t *testing.T) {
 			if !res.IsError {
 				t.Fatalf("session mismatch with %s unexpectedly succeeded: %s", tc.name, textOf(res))
 			}
-			if strings.Contains(textOf(res), "suggestion is in the user's inbox") {
-				t.Fatalf("session mismatch lied about suggestion submission: %s", textOf(res))
+			if got := textOf(res); strings.Contains(got, "suggestion is in the user's inbox") || !strings.Contains(got, "The link stands") {
+				t.Fatalf("session mismatch lied about suggestion submission or the link: %s", got)
 			}
 		})
 	}
@@ -1117,5 +1125,75 @@ func TestTwinTaskLinkOriginFailClosedBeforeReplyPolicyLLM(t *testing.T) {
 	}
 	if got := llmCalls.Load(); got == 0 {
 		t.Fatal("expected valid OriginInbox session to reach reply-policy LLM classifier")
+	}
+
+	// The user asks for another answer right after the next call's link is written: the link stays, the old answer is not
+	// taken, and the caller hears of both.
+	if err := store.CreateTodo(ctx, db.TodoRow{ID: "task_next", Title: "Next Task", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	nextLink := func() (db.TaskLinkRow, bool) {
+		t.Helper()
+		row, found, err := store.TaskLinks().GetInboxTaskLinkState(ctx, "task_next", taskapp.InboxLinkID("task_next", w.ExternalInboxItemID(validCase.itemID)), validCase.itemID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row, found
+	}
+	var asked atomic.Bool
+	hub.mu.Lock()
+	hub.onInboxChanged = func(w.InboxChanged) {
+		if !asked.Swap(true) {
+			request[any](t, svc, "POST", "/api/v1/inbox/"+validCase.itemID+"/suggestion", "full", map[string]any{"version": 1, "action": "instruct", "text": "Say no instead"}, 200)
+		}
+	}
+	hub.mu.Unlock()
+	raw, _ = json.Marshal(map[string]any{
+		"processing_turn": "turn_1",
+		"task_link":       map[string]any{"action": "confirm", "task_id": "task_next"},
+		"kind":            "reply",
+		"text":            "The answer to the old question.",
+	})
+	// But first the reply policy changes after the text was judged: not even the link is written.
+	hub.mu.Lock()
+	told := hub.onInboxChanged
+	hub.onInboxChanged = nil
+	hub.afterConfig = func() {
+		if strings.Contains(string(debug.Stack()), "(*suggesting).judged") {
+			hub.mu.Lock()
+			hub.inboxConfigRaw = json.RawMessage(strings.Replace(string(hub.inboxConfigRaw), "rev-1", "rev-2", 1))
+			hub.mu.Unlock()
+		}
+	}
+	hub.mu.Unlock()
+	res = svc.Tool(ctx, assistant.ToolCall{MachineID: "dev-box", SessionID: validCase.sessID, Name: "inbox_suggest", Arguments: raw})
+	if !res.IsError || !strings.Contains(res.Content[0].Text, "stale reply policy snapshot") {
+		t.Fatalf("a text judged under the old policy: %+v", res)
+	}
+	if _, found := nextLink(); found {
+		t.Fatal("the link was written for a text judged under the old policy")
+	}
+	hub.mu.Lock()
+	hub.onInboxChanged, hub.afterConfig = told, nil
+	hub.mu.Unlock()
+
+	res = svc.Tool(ctx, assistant.ToolCall{MachineID: "dev-box", SessionID: validCase.sessID, Name: "inbox_suggest", Arguments: raw})
+	if !asked.Load() || !res.IsError {
+		t.Fatalf("asked %v, result %+v", asked.Load(), res)
+	}
+	said := res.Content[0].Text
+	for _, want := range []string{"Task link updated: ", "task_next", "The link stands", "were not submitted", "end this turn"} {
+		if !strings.Contains(said, want) {
+			t.Fatalf("the refusal does not say %q: %s", want, said)
+		}
+	}
+	if strings.Contains(said, "nothing was written") {
+		t.Fatalf("the refusal denies the link: %s", said)
+	}
+	if row, found := nextLink(); !found || row.State != db.TaskLinkStateConfirmed {
+		t.Fatalf("the link is gone: found=%t row=%+v", found, row)
+	}
+	if got := request[record.InboxItem](t, svc, "GET", "/api/v1/inbox/"+validCase.itemID, "full", nil, 200); got.Suggestion != nil {
+		t.Fatalf("the old answer was taken: %+v", got.Suggestion)
 	}
 }

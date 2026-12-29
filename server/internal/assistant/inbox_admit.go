@@ -91,16 +91,8 @@ func (s *Service) admit(ctx context.Context, batch *ledger.Round, todo []*record
 	}
 	in := a.Writes()
 	failed := s.inbox.SaveWrites(ctx, in, "its admission")
-	saved := make([]*ledger.Write, 0, len(in))
-	for _, w := range in {
-		if !failed[w.Item().ID] {
-			saved = append(saved, w)
-		}
-	}
-	if len(saved) > 0 {
-		// Triage may have used a model, but this evidence projection itself starts no model, Agent turn or supervision signal.
-		s.observeCriterionInboxEvents(ctx, ledger.ItemsOf(saved))
-	}
+	// Triage may have used a model, but this evidence projection itself starts no model, Agent turn or supervision signal.
+	s.observeCriterionInboxEvents(ctx, s.inbox.SavedItems(ledger.ItemsOf(in), failed))
 	if a.HeldChanged() && len(in) == 0 {
 		s.inboxChanged(ctx, nil) // nothing came in, but the triage status moved (saveInbox tells otherwise)
 	}

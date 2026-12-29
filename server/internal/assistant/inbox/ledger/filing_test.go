@@ -68,6 +68,26 @@ func (b *Book) sameAsRow(t *testing.T, st *rowStore, it *item) {
 	}
 }
 
+// What was saved is looked at without the lock, while the user files the same item: the look has copies of its own. Run with
+// -race.
+func TestSavedItemsAreReadWhileTheUserFiles(t *testing.T) {
+	filed(t, func(t *testing.T, file func(*Book, *item) bool) {
+		it, failed, bare := handled("item"), handled("failed"), handled("bare")
+		it.Connector, failed.Connector = &assistantwire.InboxConnector{ThreadState: "merged"}, &assistantwire.InboxConnector{}
+		b, _, _ := loaded(t, it, failed, bare)
+		saved := b.SavedItems([]*item{it, failed, bare, {ID: "item", Connector: it.Connector}}, map[string]bool{"failed": true})
+		if len(saved) != 1 || saved[0].ID != "item" || saved[0] == it || saved[0].Connector == it.Connector {
+			t.Fatalf("saved %+v", saved)
+		}
+		done := make(chan bool)
+		go func() { done <- file(b, it) }()
+		open := saved[0].DoneAt == nil && saved[0].Agent.State == record.AgentDrafted
+		if failed := <-done; failed || !open || saved[0].DoneAt != nil {
+			t.Fatalf("filing failed %v, copy open %v, then done at %v", failed, open, saved[0].DoneAt)
+		}
+	})
+}
+
 // A failed filing is undone before the save queued behind it is written: undone later, that save would store the
 // filing and memory would be behind the row until a restart (#4924).
 func TestInboxFilingRollbackPrecedesQueuedHandlingSave(t *testing.T) {

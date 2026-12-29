@@ -114,9 +114,6 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 	var oncallInputs []assistantwire.UrgentCallOncallInput
 	var oncallCandidates []connectorwire.OncallSourceCandidate
 	for _, it := range saved {
-		if it == nil || it.Connector == nil {
-			continue
-		}
 		if it.Connector.OncallCandidate != nil {
 			oncallCandidates = append(oncallCandidates, *it.Connector.OncallCandidate)
 		}
@@ -464,7 +461,7 @@ func (s *Service) publishSyntheticInbox(ctx context.Context, from, kind, identit
 	if failed := s.inbox.SaveUndo(ctx, changed, s.inbox.UndoWrites(writes, "synthetic Inbox item")); len(failed) != 0 {
 		return false, fmt.Errorf("synthetic Inbox item could not be saved")
 	}
-	s.observeCriterionInboxEvents(ctx, changed)
+	s.observeCriterionInboxEvents(ctx, s.inbox.SavedItems(changed, nil))
 	if err := st.PutSetting(ctx, key, thing.At); err != nil {
 		return false, err
 	}

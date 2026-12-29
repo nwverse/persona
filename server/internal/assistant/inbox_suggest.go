@@ -78,6 +78,10 @@ func (e errSuggestion) Error() string { return e.msg }
 
 var errStaleInboxTurn = errSuggestion{"this Inbox processing turn has been superseded or its processing_turn is missing; nothing was written; end this turn"}
 
+// errReplyPolicyMoved: the turn stands, but its text was judged under a reply policy, or a decision by it, that is not the
+// item's any more. Handing it in again has it judged again.
+var errReplyPolicyMoved = replyPolicySuggestionErr(nil, record.ErrReplyPolicyStaleSnapshot)
+
 var errSuggestFiled = errSuggestion{"this inbox item is already filed, so the suggestion was not submitted and the user cannot see it; end this turn"}
 var errReportedFiled = errSuggestion{"this inbox item is already filed, so the reported step was not recorded; end this turn"}
 var errTodoFromHandoff = errSuggestion{"a to-do is suggested by the conversation that processes the item, not one it was handed to"}
@@ -145,36 +149,67 @@ type suggesting struct {
 
 // suggestGrounds is what the judgements of a hand-in went by that are made once, before it is taken: a model, or a gate
 // whose answer the text was judged with. An item that moves is looked at again, but these are not made again: when one of
-// them would be about something else now, the conversation has to look at the item itself.
+// them would be about something else now, the hand-in is not taken.
 type suggestGrounds struct {
-	applies     bool // under a reply policy
-	policy      *assistantwire.InboxReplyPolicyConfig
+	ruled policyGrounds
+	asked askedGrounds // counts only under a reply policy
+	read  readGrounds
+}
+
+// policyGrounds is the reply policy the text was judged under, and what was decided by it about the item.
+type policyGrounds struct {
+	applies  bool
+	policy   *assistantwire.InboxReplyPolicyConfig
+	review   bool // the text is still to be judged with the user's instruction
+	category [4]string
+	reviewed bool
+	decision *record.InboxReplyPolicySnapshot // without the time it was made: the same decision made again is no other one
+}
+
+// askedGrounds is what the text answers.
+type askedGrounds struct {
 	version     string                  // of the item's text
 	instruction *record.InboxChainEntry // the user's, not answered yet
-	review      bool                    // the text is still to be judged with it
-	category    [4]string
-	reviewed    bool
-	decision    *record.InboxReplyPolicySnapshot
-	options     []assistantwire.DocRow // what the changes of a document's status were chosen from
-	seq         int                    // of the suggestion the composer wrote after, with what it read
-	last, text  string
+}
+
+type readGrounds struct {
+	options    []assistantwire.DocRow // what the changes of a document's status were chosen from
+	seq        int                    // of the suggestion the composer wrote after, with what it read
+	last, text string
 }
 
 func (x *suggesting) grounds() (g suggestGrounds) {
 	it, cfg := x.it, x.cfg.ReplyPolicy
-	if (x.in.Kind == record.SuggestReply || x.in.Kind == SuggestAgent) && (record.ReplyPolicyApplies(cfg, it) || x.policy.AppliesTo(it)) {
-		g.applies, g.policy, g.version = true, cfg, record.ReplyPolicyContentVersion(it)
-		g.instruction, g.review = record.ReplyInstructionForSuggestion(it, x.in.Text, cfg)
-		g.category, g.reviewed = [4]string{it.ReplyCategory, it.ReplyMode, it.ReplyClassifiedOf, it.ReplyPolicyRev}, it.ReplyReviewed
-		g.decision = it.ReplyPolicy
+	if x.in.Kind == record.SuggestReply || x.in.Kind == SuggestAgent {
+		instruction, review := record.ReplyInstructionForSuggestion(it, x.in.Text, cfg)
+		g.asked = askedGrounds{record.ReplyPolicyContentVersion(it), instruction}
+		if record.ReplyPolicyApplies(cfg, it) || x.policy.AppliesTo(it) {
+			g.ruled = policyGrounds{true, cfg, review, [4]string{it.ReplyCategory, it.ReplyMode, it.ReplyClassifiedOf, it.ReplyPolicyRev},
+				it.ReplyReviewed, record.CloneReplyPolicySnapshot(it.ReplyPolicy)}
+			if g.ruled.decision != nil {
+				g.ruled.decision.At = time.Time{}
+			}
+		}
 	}
 	if len(x.in.Changes) > 0 && it.Doc != nil {
-		g.options = it.Doc.Rows
+		g.read.options = it.Doc.Rows
 	}
 	if x.written {
-		g.seq, g.last, g.text = it.SuggestSeq, it.Last, it.Context
+		g.read.seq, g.read.last, g.read.text = it.SuggestSeq, it.Last, it.Context
 	}
 	return g
+}
+
+// moved is why a hand-in judged by g is not taken when now is what it would be judged by. The conversation has to look at
+// an item that says or asks something else; when only the policy moved, its answer still is one to what it read.
+func (g suggestGrounds) moved(now suggestGrounds) error {
+	switch {
+	case !reflect.DeepEqual(g.read, now.read), g.ruled.applies && !reflect.DeepEqual(g.asked, now.asked):
+		return errStaleInboxTurn
+	case !reflect.DeepEqual(g.ruled, now.ruled):
+		return errReplyPolicyMoved
+	}
+	return nil
 }
 
 // hold holds the hand-in to cfg. Every publication observes the source-privacy boundary; actionable cards also need the
@@ -229,13 +264,38 @@ func (x *suggesting) find(ctx context.Context) error {
 	if !waited {
 		return nil
 	}
-	// The settings were read before the wait. Read them again, and the item after them.
+	return x.anew(ctx)
+}
+
+// anew reads the settings again, and the item after them. It goes between the last wait and a write: settings that change
+// on their own move no item, so the ledger would not tell.
+func (x *suggesting) anew(ctx context.Context) error {
 	cfg, err := x.s.inboxConfigFresh(ctx)
 	if err != nil {
 		return record.ErrReplyPolicyDenied
 	}
 	x.hold(cfg)
 	return x.same(ctx)
+}
+
+// recheck is anew with the checks a hand-in passed before.
+func (x *suggesting) recheck(ctx context.Context, to suggestTarget) error {
+	err := x.anew(ctx)
+	if err == nil {
+		return cmp.Or(x.check(), x.aimed(to))
+	}
+	if x.from != nil && !settingsMoved(err) {
+		if it, ok := x.s.inbox.ItemCopy(x.it.ID); !ok || !it.Open() || it.ExternalReview == nil {
+			return errStaleInboxTurn
+		}
+		return err
+	}
+	return x.lost(err)
+}
+
+// settingsMoved reports whether err is about the settings a hand-in is held to, not about its item.
+func settingsMoved(err error) bool {
+	return errors.Is(err, errReplyPolicyMoved) || errors.Is(err, record.ErrReplyPolicyDenied)
 }
 
 // same looks at the item again; it must still be this one, answered by this conversation. Every look goes through here, so
@@ -251,8 +311,8 @@ func (x *suggesting) same(ctx context.Context) error {
 		return errNotProcessing
 	}
 	x.see(v)
-	if x.judgedBy != nil && x.it.Open() && !x.superseded() && !reflect.DeepEqual(*x.judgedBy, x.grounds()) {
-		return errStaleInboxTurn
+	if x.judgedBy != nil && x.it.Open() && !x.superseded() {
+		return x.judgedBy.moved(x.grounds())
 	}
 	return nil
 }
@@ -275,6 +335,8 @@ func (x *suggesting) again(ctx context.Context) error {
 func (x *suggesting) lost(err error) error {
 	it, ok := x.s.inbox.ItemCopy(x.it.ID)
 	switch {
+	case settingsMoved(err):
+		return err
 	case x.from == nil && ok && it.Agent != nil && it.Agent.SessionID == x.session:
 		return errStaleInboxTurn // still its conversation: someone outside reviews the item now
 	case x.from == nil || !ok:
@@ -361,11 +423,7 @@ func (x *suggesting) compose(ctx context.Context, owner string) (res outboundcom
 			}
 		}
 	}
-	cfg, err := x.s.inboxConfigFresh(ctx)
-	if err != nil {
-		return res, applied, record.ErrReplyPolicyDenied
-	}
-	if err := x.same(ctx); err != nil {
+	if err := x.anew(ctx); err != nil {
 		return res, applied, err
 	}
 	if x.overtaken() || x.it.SuggestSeq != before.SuggestSeq || x.it.Last != before.Last || x.it.Context != before.Context {
@@ -377,8 +435,7 @@ func (x *suggesting) compose(ctx context.Context, owner string) (res outboundcom
 	if err := x.fits(); err != nil {
 		return res, applied, err
 	}
-	x.hold(cfg)
-	if x.v.Hidden(cfg.Visibility) {
+	if x.v.Hidden(x.cfg.Visibility) {
 		return res, applied, record.ErrCannotReply
 	}
 	return res, applied, nil
@@ -439,17 +496,19 @@ func (x *suggesting) judged(ctx context.Context) (snap *record.InboxReplyPolicyS
 	if it, ok := x.s.inbox.ItemCopy(x.it.ID); !ok || !it.Open() {
 		return nil, "", errSuggestFiled
 	}
-	if err := x.again(ctx); err != nil {
-		if x.from == nil && errors.Is(err, errNotProcessing) {
-			err = errStaleInboxTurn
-		}
-		return nil, "", err
+	moved := x.again(ctx)
+	switch {
+	case moved == nil || errors.Is(moved, errReplyPolicyMoved):
+	case x.from == nil && errors.Is(moved, errNotProcessing):
+		return nil, "", errStaleInboxTurn
+	default:
+		return nil, "", moved
 	}
 	if x.v.Hidden(cfg.Visibility) {
 		return nil, "", record.ErrCannotReply
 	}
 	version := record.ReplyPolicyContentVersion(x.it)
-	if !x.policy.AppliesTo(x.it) || x.policy.Revision() != policy.Revision() || version != subject.ContentVersion() || x.policy.AllowsOwnerDraft(snap, version) != nil {
+	if moved != nil || !x.policy.AppliesTo(x.it) || x.policy.Revision() != policy.Revision() || version != subject.ContentVersion() || x.policy.AllowsOwnerDraft(snap, version) != nil {
 		return nil, "", replyPolicySuggestionErr(snap, record.ErrReplyPolicyStaleSnapshot)
 	}
 	return snap, instructionID, nil
@@ -552,7 +611,7 @@ func (x *suggesting) link(ctx context.Context, follow *InboxFollow, to suggestTa
 	switch err := x.same(ctx); {
 	case err != nil && !more:
 		return &linked, true, nil
-	case errors.Is(err, errStaleInboxTurn):
+	case errors.Is(err, errStaleInboxTurn), errors.Is(err, errReplyPolicyMoved):
 		return &linked, true, err
 	case err != nil:
 		return &linked, true, errNotProcessing
@@ -566,6 +625,16 @@ func (x *suggesting) link(ctx context.Context, follow *InboxFollow, to suggestTa
 		return &linked, true, errHandoffTaskChanged
 	}
 	return &linked, !more, nil
+}
+
+// afterLink is err for a hand-in whose task link is made: the link stays, and only the rest was refused.
+func afterLink(linked *assistantwire.TwinTaskLinkResult, err error) error {
+	if linked == nil || err == nil {
+		return err
+	}
+	ends := errors.Is(err, errStaleInboxTurn) || errors.Is(err, errSuggestFiled) || errors.Is(err, errReportedFiled) ||
+		errors.Is(err, errNotProcessing) || errors.Is(err, record.ErrCannotReply)
+	return taskapp.NewLinkedRefusal(linked, err, !ends)
 }
 
 // composedSuggestion is the reply as the composer wrote it.
@@ -621,7 +690,7 @@ func (x *suggesting) card(ctx context.Context, in *suggestIn, to suggestTarget, 
 
 func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in suggestIn) (string, *DocChange, *SessionRef, bool, bool, *assistantwire.TwinTaskLinkResult, error) {
 	refuse := func(id string, linked *assistantwire.TwinTaskLinkResult, err error) (string, *DocChange, *SessionRef, bool, bool, *assistantwire.TwinTaskLinkResult, error) {
-		return id, nil, nil, false, false, linked, err
+		return id, nil, nil, false, false, linked, afterLink(linked, err)
 	}
 	suggested := time.Now()
 	if err := in.check(); err != nil {
@@ -717,6 +786,14 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 	}
 	var linkRes *assistantwire.TwinTaskLinkResult
 	if in.TaskLink != nil {
+		if err = x.anew(ctx); err != nil {
+			err = x.lost(err)
+		} else {
+			err = x.check() // not where it goes: that is about the item as linked
+		}
+		if err != nil {
+			return refuse("", nil, err)
+		}
 		var done bool
 		if linkRes, done, err = x.link(ctx, follow, to); err != nil || done {
 			return refuse(x.it.ID, linkRes, err)
@@ -746,6 +823,13 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 			x.it.Describe(out.Recap, out.Title, out.Summary) // the title its text is checked against
 			g := x.card(ctx, &out, to, composedSuggestion{mode: mode, res: &composed, applied: composeApplied})
 			g.ReplyInstruction, g.DraftSeq, g.DraftSeqKnown = instructionID, draftSeq, draftSeqKnown
+			shown := x.v
+			if err := x.recheck(ctx, to); err != nil {
+				return refuse("", linkRes, err)
+			}
+			if !x.v.SameState(shown) || !x.v.SameReview(shown) {
+				continue
+			}
 			answer = answer.WithSuggestion(g, out.Outcome, inboxreconcile.SuggestionChainText(s.inbox.UserLang(), out.Kind, out.Handback, to.handoff.Main, to.handoff.Title, g.SessionID, g.TargetTitle),
 				ledger.NewReplyRules(x.cfg.ReplyPolicy, x.cfg.Visibility), decision).WithAutoStart(x.cfg.Agent, loc)
 		}
@@ -757,19 +841,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		}
 		done, err := x.v.Take(ctx, answer, suggested)
 		if errors.Is(err, ledger.ErrViewMoved) {
-			cfg, err := s.inboxConfigFresh(ctx)
-			if err != nil {
-				return refuse("", linkRes, record.ErrReplyPolicyDenied)
-			}
-			x.hold(cfg)
-			if err = x.same(ctx); err == nil {
-				err = cmp.Or(x.check(), x.aimed(to))
-			} else if it, ok := s.inbox.ItemCopy(x.it.ID); x.from == nil {
-				err = x.lost(err)
-			} else if !ok || !it.Open() || it.ExternalReview == nil {
-				err = errStaleInboxTurn
-			}
-			if err != nil {
+			if err := x.recheck(ctx, to); err != nil {
 				return refuse("", linkRes, err)
 			}
 			continue
@@ -777,6 +849,8 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		if err == nil {
 			s.outboundComposers().RecordFrozenRendered(&composed, out.Text)
 			err = s.suggestionTaken(ctx, x, done, out, owner, mode, !review)
+		} else {
+			err = afterLink(linkRes, err)
 		}
 		return x.it.ID, nil, x.from, titleIgnored, to.cwdFallback, linkRes, err
 	}
