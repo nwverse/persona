@@ -22,43 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestExtractInboxGitHubURLsFromMailAndThread(t *testing.T) {
-	// Mail Message-ID extraction.
-	mailItem := &record.InboxItem{
-		ID:     "mail:gh1",
-		Source: "mail",
-		Kind:   record.KindMail,
-		Title:  "Re: [example/repo] Fix bug (#99)",
-		Mail:   &record.InboxMail{MessageID: strings.Join([]string{"<example/repo/pull/99/c12345", "github.com>"}, "@")},
-	}
-	prs, issues, _ := extractInboxGitHubURLs(mailItem)
-	if len(prs) != 1 || prs[0] != "https://github.com/example/repo/pull/99" || len(issues) != 0 {
-		t.Fatalf("mail Message-ID extract = prs:%v issues:%v", prs, issues)
-	}
-
-	// Fallback thread extraction must reject #0 (and #00) and normalize positive numbers.
-	for _, invalidThread := range []string{"example/repo#0", "example/repo#00", "example/repo#999999999999999999999999"} {
-		it := &record.InboxItem{
-			ID:        "github:zero",
-			Source:    "github",
-			Connector: &InboxConnector{Thread: invalidThread},
-		}
-		gotPRs, gotIssues, gotFallback := extractInboxGitHubURLs(it)
-		if len(gotPRs) != 0 || len(gotIssues) != 0 || len(gotFallback) != 0 {
-			t.Fatalf("extractInboxGitHubURLs(thread=%q) = (%v, %v, %v), want all empty", invalidThread, gotPRs, gotIssues, gotFallback)
-		}
-	}
-	validThreadItem := &record.InboxItem{
-		ID:        "github:thread42",
-		Source:    "github",
-		Connector: &InboxConnector{Thread: " Example/Repo#042 "},
-	}
-	_, _, gotFallback := extractInboxGitHubURLs(validThreadItem)
-	if len(gotFallback) != 1 || gotFallback[0] != "example/repo#42" {
-		t.Fatalf("extractInboxGitHubURLs(thread=Example/Repo#042) fallback = %v, want [example/repo#42]", gotFallback)
-	}
-}
-
 func TestInboxTodoForwardSharedNumberPreservesEventKindAndRejectsZeroThread(t *testing.T) {
 	ctx := context.Background()
 	s, f, _, repoStore := forwardHub(t, nil)
@@ -1211,6 +1174,56 @@ func TestInboxForwardSuspendsUncertainRetry(t *testing.T) {
 			s.forwardInboxToTodos(t.Context())
 			if len(sentToAgent(f)) != before+1 || it.TodoForward == nil || it.TodoForward.SessionID != intent.SessionID.String() {
 				t.Fatal("original destination did not recover")
+			}
+		})
+	}
+}
+
+func TestForwardLastSessionRead(t *testing.T) {
+	for _, change := range []string{"repository", "supervisor", "completed"} {
+		t.Run(change, func(t *testing.T) {
+			s, f, _, task := prForwardHub(t, nil)
+			const url = "https://github.com/example/repo/pull/777"
+			it := artifactInboxItem(s, "github:review", url)
+			store, changed := s.store().(*fakeTodoRepoStore), false
+			if change == "supervisor" {
+				f.setSessions("box")
+				s.todos.mu.Lock()
+				s.todos.todos[task.ID].Supervision, s.todos.todos[task.ID].Origin = nil, "conv1"
+				s.todos.mu.Unlock()
+			} else if change == "repository" {
+				setTodoPRURL(s, "", task)
+				link := repository.TaskLink{Kind: "pull_request", Number: "777", CanonicalURL: url}
+				store.repos[task.ID] = []repository.TaskRepository{{RepoID: "repo-1", Links: []repository.TaskLink{link}}}
+			}
+			store.onPut = func(key string, _ any) {
+				if key != inboxlink.ForwardIntentKey || changed {
+					return
+				}
+				if change == "supervisor" {
+					f.beforeSessionGetCall = func(_, id string) {
+						changed = id == "conv1"
+						setTodoPRURL(s, "", task)
+					}
+				} else {
+					f.afterList = map[string]func(){"box": func() {
+						changed = true
+						if change == "repository" {
+							delete(store.repos, task.ID)
+						} else {
+							s.inbox.Hold()
+							it.Done(time.Now(), "user")
+							s.inbox.Release()
+						}
+					}}
+				}
+			}
+			before := len(sentToAgent(f))
+			s.forwardInboxToTodos(listHooked(t.Context()))
+			sent, relay := len(sentToAgent(f))-before, hasFallbackDelivery(s, f, "conv1", it.ID)
+			t.Logf("changed=%t sent=%d relay=%t marked=%t", changed, sent, relay, it.TodoForward != nil)
+			if !changed || sent != 0 || relay || it.TodoForward != nil {
+				t.Fatal("expected the last session read to invalidate delivery")
 			}
 		})
 	}

@@ -680,7 +680,12 @@ func sameForwardOwner(now, t Todo) bool {
 }
 
 // Budgeting and persistence can outlast a connection or a session.
-func (s *Service) forwardTargetCurrent(ctx context.Context, t Todo, want proto.Session) bool {
+func (s *Service) forwardTargetCurrent(ctx context.Context, t Todo, want proto.Session, check func() bool) bool {
+	// A session can disappear during the repository read, and the item or
+	// its repository-only link can change while listing sessions.
+	if !check() {
+		return false
+	}
 	current := s.resolveLatestBoundAgent(ctx, t)
 	// Listing sessions can itself race a local unlink or release.
 	now, ok := s.todoNow(t.ID)
@@ -689,7 +694,7 @@ func (s *Service) forwardTargetCurrent(ctx context.Context, t Todo, want proto.S
 	}
 	stopped := func(c proto.Session) bool { return c.Status == proto.StatusOffline || c.ReadOnlyReason == "stopped" }
 	return current.found && current.session.MachineID == want.MachineID && current.session.SessionID == want.SessionID &&
-		stopped(current.session) == stopped(want)
+		stopped(current.session) == stopped(want) && check()
 }
 
 type todoForwardDelivery struct {
@@ -722,7 +727,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 	}
 	if !claimed {
 		if pending != nil && s.forwardStillCurrent(ctx, f, m, m.todo) {
-			s.noticeUnconfirmedForward(ctx, m.todo, &snap, *pending, m.canonicalURL)
+			s.noticeUnconfirmedForward(ctx, m.todo, &snap, *pending, m.canonicalURL, func() bool { return s.forwardStillCurrent(ctx, f, m, m.todo) })
 		}
 		return
 	}
@@ -1045,7 +1050,7 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.Inbo
 		InboxItemID: wireids.InboxItemID(it.ID), TodoID: wireids.TodoID(t.ID), Last: it.Last, CanonicalURL: canonicalURL,
 		Status: todoForwardUncertain, MachineID: wireids.MachineID(c.MachineID), SessionID: wireids.SessionID(c.SessionID), ClientMsgID: wireids.ClientMsgID(clientMsgID), ForwardedAt: time.Now().UTC(),
 	}
-	if !s.beginForward(ctx, intent, func() bool { return check() && s.forwardTargetCurrent(ctx, t, c) }) {
+	if !s.beginForward(ctx, intent, func() bool { return s.forwardTargetCurrent(ctx, t, c, check) }) {
 		return todoForwardDelivery{}
 	}
 	if err := s.call(sctx, c.MachineID, DeviceSessionSend, params, nil); err != nil {
@@ -1080,7 +1085,7 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.Inbo
 
 // A verification notice is not an event delivery. Its identity follows the
 // event across changes of task, supervisor and manager restarts.
-func (s *Service) noticeUnconfirmedForward(ctx context.Context, t Todo, it *record.InboxItem, pending inboxTodoForwardRecord, url string) {
+func (s *Service) noticeUnconfirmedForward(ctx context.Context, t Todo, it *record.InboxItem, pending inboxTodoForwardRecord, url string, check func() bool) {
 	_, conv := s.resolveFallbackSupervisorConversation(ctx, t)
 	if conv == "" {
 		return
@@ -1088,6 +1093,9 @@ func (s *Service) noticeUnconfirmedForward(ctx context.Context, t Todo, it *reco
 	id := namedClientID("inbox verify\n" + it.ID + "\n" + pending.Last)
 	_, _, sourceURL, _ := inboxlink.RefOf(it).Parts()
 	text := i18n.T(s.lang(ctx), "assistant-conversations.inbox_verify_delivery", i18n.Args{"url": cmp.Or(sourceURL, url, pending.CanonicalURL)})
+	if !check() {
+		return
+	}
 	if _, err := s.appendFeedOnce(ctx, id, conv, feedNotice, t.ID, noticeBody{Text: text}); err != nil {
 		s.logf("inbox: append verification notice: %v", err)
 	}
@@ -1109,8 +1117,8 @@ func (s *Service) retryUncertainInboxForward(ctx context.Context, it *record.Inb
 	}
 
 	wait := func(reason string, temporary bool) todoForwardDelivery {
-		if (!temporary || time.Since(pending.ForwardedAt) >= 3*time.Minute) && check() {
-			s.noticeUnconfirmedForward(ctx, t, it, pending, canonicalURL)
+		if !temporary || time.Since(pending.ForwardedAt) >= 3*time.Minute {
+			s.noticeUnconfirmedForward(ctx, t, it, pending, canonicalURL, check)
 		}
 		return stayUncertain(reason)
 	}
@@ -1156,7 +1164,7 @@ func (s *Service) retryUncertainInboxForward(ctx context.Context, it *record.Inb
 			"text":          envelope,
 			"client_msg_id": clientMsgID,
 		}
-		if !check() || !s.forwardTargetCurrent(ctx, t, matched) {
+		if !s.forwardTargetCurrent(ctx, t, matched, check) {
 			return stayUncertain("task changed before resume")
 		}
 		if _, err := s.resumeAndSend(ctx, supervisorSelf, am, matched, params, resumeWhy, envelope, "", nil); err != nil {
@@ -1179,7 +1187,7 @@ func (s *Service) retryUncertainInboxForward(ctx context.Context, it *record.Inb
 		"text":          envelope,
 		"client_msg_id": clientMsgID,
 	}
-	if !check() || !s.forwardTargetCurrent(ctx, t, matched) {
+	if !s.forwardTargetCurrent(ctx, t, matched, check) {
 		return stayUncertain("task changed before retry")
 	}
 	if err := s.call(sctx, matched.MachineID, DeviceSessionSend, params, nil); err != nil {
@@ -1272,11 +1280,12 @@ func formatInboxTodoForwardFallbackNotice(it *record.InboxItem, t Todo, canonica
 }
 
 func (s *Service) deliverFallbackRelay(ctx context.Context, machineID, convID string, msg relayMsg, check func() bool) (accepted bool, failReason string, ambiguous bool) {
+	c, ok := s.session(ctx, machineID, convID)
+	queue := !ok || c.Starting || s.relayReplacing(convID) || c.Status == proto.StatusWorking || s.relayWaits(convID, msg)
 	if !check() {
 		return false, "", false
 	}
-	c, ok := s.session(ctx, machineID, convID)
-	if !ok || c.Starting || s.relayReplacing(convID) || c.Status == proto.StatusWorking || s.relayWaits(convID, msg) {
+	if queue {
 		n, err := s.queueRelayDurable(convID, msg)
 		if err != nil || n == 0 {
 			return false, "supervisor queue unavailable", false
@@ -1295,6 +1304,9 @@ func (s *Service) deliverFallbackRelay(ctx context.Context, machineID, convID st
 		if s.refusedDirect(ctx, machineID, convID, msg, err) {
 			return false, "supervisor delivery refused", false
 		}
+		if !check() {
+			return false, "", sendUnknown(err)
+		}
 		s.logf("inbox: todo forward fallback to %s: %v; queueing", short(convID), err)
 		n, qerr := s.queueRelayDurable(convID, msg)
 		if qerr != nil || n == 0 {
@@ -1311,9 +1323,7 @@ func (s *Service) fallbackInboxForwardToSupervisor(ctx context.Context, it *reco
 	reason = clip(oneLine(reason), 240)
 	machineID, convID := s.resolveFallbackSupervisorConversation(ctx, t)
 	if pending != nil && (pending.SessionID.String() != convID || pending.MachineID.String() != machineID) {
-		if check() {
-			s.noticeUnconfirmedForward(ctx, t, it, *pending, canonicalURL)
-		}
+		s.noticeUnconfirmedForward(ctx, t, it, *pending, canonicalURL, check)
 		return todoForwardDelivery{}
 	}
 	if machineID == "" || convID == "" {
