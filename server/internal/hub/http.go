@@ -2807,7 +2807,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		if c.role != roleFull {
 			return
 		}
-		h.toolResult(msg.CallID, proto.ToolResult{Content: msg.Content, IsError: msg.IsError})
+		h.phoneReplies.Deliver(msg.CallID, proto.ToolResult{Content: msg.Content, IsError: msg.IsError})
 	case "device_relay_register":
 		h.onDeviceRelayRegister(c, data)
 	case "device_relay_unregister":
