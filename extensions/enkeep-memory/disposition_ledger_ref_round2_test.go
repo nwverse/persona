@@ -178,3 +178,65 @@ func TestDispositionRefChainUndoMiddleOfThree(t *testing.T) {
 	}
 	f.assertOriginalAndCanHardenAgain(t)
 }
+
+func refChainNoopRule(id string) *ledger.LedgerRule {
+	r := dispRule(id, ledger.StatusHard)
+	r.ConfirmedBy = ledger.ConfirmedBySupervisor
+	r.HardReason = ledger.HardSupervisorConfirmed
+	return r
+}
+
+func decideRefChainHarden(t *testing.T, a *app, r *ledger.LedgerRule, e *entry.Entry, drops ...string) string {
+	t.Helper()
+	out, err := callDecide(a, dispositionDecision{Action: "harden", RuleID: r.ID,
+		CorrectionIDs: []string{e.ID}, DropIDs: drops,
+		ExpectedRevision: dispRev(a.ledgerSnapshot().Rules[r.ID].Revision)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out["op_id"].(string)
+}
+
+func TestDispositionRefChainSameRuleTwiceUsesBatchOrder(t *testing.T) {
+	r := refChainNoopRule("rule-r1")
+	e := dispEntry("entry-a", "2026-12-28")
+	a, st := newDispositionApp(t, map[string]*entry.Entry{e.ID: e}, r)
+	opA := decideRefChainHarden(t, a, r, e)
+	opB := decideRefChainHarden(t, a, r, e)
+	if err := callUndo(a, opA); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.S.Entries[e.ID].LedgerRef; got != r.ID {
+		t.Fatalf("undo A while B remains active changed ref to %q, want %q", got, r.ID)
+	}
+	op, _ := a.ledgerSnapshot().DispositionOperation(opB)
+	if got := op.Disposition.LedgerRefs[e.ID]; got != "" {
+		t.Fatalf("B previous ref=%q after detaching A, want empty", got)
+	}
+	if err := callUndo(a, opB); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.S.Entries[e.ID].LedgerRef; got != "" {
+		t.Fatalf("final ref=%q after both undos, want empty", got)
+	}
+}
+
+func TestDispositionRefChainReturnToSameValueUsesLatestWriter(t *testing.T) {
+	r1 := refChainNoopRule("rule-r1")
+	r2 := refChainNoopRule("rule-r2")
+	e := dispEntry("entry-a", "2026-12-28")
+	a, st := newDispositionApp(t, map[string]*entry.Entry{e.ID: e}, r1, r2)
+	opA := decideRefChainHarden(t, a, r1, e)
+	opB := decideRefChainHarden(t, a, r2, e, r1.ID)
+	_ = decideRefChainHarden(t, a, r1, e, r2.ID)
+	if err := callUndo(a, opA); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.S.Entries[e.ID].LedgerRef; got != r1.ID {
+		t.Fatalf("undo A while C is the latest writer restored %q, want %q", got, r1.ID)
+	}
+	op, _ := a.ledgerSnapshot().DispositionOperation(opB)
+	if got := op.Disposition.LedgerRefs[e.ID]; got != "" {
+		t.Fatalf("B previous ref=%q after detaching A, want empty", got)
+	}
+}

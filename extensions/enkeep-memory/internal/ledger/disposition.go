@@ -176,38 +176,42 @@ func resolveReplayEvidence(st *store.State, id, rel string) (replayEvidence, err
 	return replayEvidence{}, fmt.Errorf("backing evidence row for %s not found", id)
 }
 
+// LatestActiveDispositionRefWriter returns the newest un-undone batch that wrote cid's ref.
+func (s *State) LatestActiveDispositionRefWriter(cid string) string {
+	latest := ""
+	for _, op := range s.RetirementOps {
+		if op.Kind != DispositionKind || op.Disposition == nil || op.UndoneAt != "" {
+			continue
+		}
+		if _, ok := op.Disposition.LedgerRefWrites[cid]; ok {
+			latest = op.ID
+		}
+	}
+	return latest
+}
+
 // detachDispositionRefChain removes the undone batch from each correction's live
 // link chain. A later active operation inherits the undone batch's previous ref;
 // the entry itself stays at the later batch's current target.
-func (s *State) detachDispositionRefChain(idx int, st *store.State) {
-	if st == nil || idx < 0 || idx >= len(s.RetirementOps) {
+func (s *State) detachDispositionRefChain(idx int) {
+	if idx < 0 || idx >= len(s.RetirementOps) {
 		return
 	}
 	op := &s.RetirementOps[idx]
-	for cid, written := range op.Disposition.LedgerRefWrites {
-		e := st.Entries[cid]
-		if e == nil || e.LedgerRef == written {
-			continue
-		}
+	for cid := range op.Disposition.LedgerRefWrites {
 		nextIdx := -1
-		currentInLaterBatch := false
 		for j := idx + 1; j < len(s.RetirementOps); j++ {
 			later := &s.RetirementOps[j]
 			if later.Kind != DispositionKind || later.Disposition == nil || later.UndoneAt != "" {
 				continue
 			}
-			target, linked := later.Disposition.LedgerRefWrites[cid]
-			if !linked {
+			if _, linked := later.Disposition.LedgerRefWrites[cid]; !linked {
 				continue
 			}
-			if nextIdx < 0 {
-				nextIdx = j
-			}
-			if target == e.LedgerRef {
-				currentInLaterBatch = true
-			}
+			nextIdx = j
+			break
 		}
-		if nextIdx < 0 || !currentInLaterBatch {
+		if nextIdx < 0 {
 			continue
 		}
 		next := &s.RetirementOps[nextIdx]
@@ -292,7 +296,7 @@ func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error
 			}
 		}
 	}
-	s.detachDispositionRefChain(idx, st)
+	s.detachDispositionRefChain(idx)
 	op.LedgerUndoneAt = at
 	op.UndoneAt = at
 	op.UndoResult = &UndoSummary{OperationID: op.ID, UndoneAt: at, RestoredRules: restored}
