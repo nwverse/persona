@@ -157,7 +157,7 @@ func (p personalTodoPort) project(ctx context.Context, rows []Todo, snapshot map
 		if !class.HasPersonal() {
 			continue
 		}
-		item, err := class.Project(personalTodoItem(t), fields)
+		item, err := class.Project(personalTodoItem(formatOwnedTodo(t)), fields)
 		if err != nil {
 			return nil, err
 		}
@@ -218,7 +218,7 @@ func (p personalTodoPort) projectOne(ctx context.Context, t Todo, snapshot map[s
 }
 
 func personalTodoItem(t Todo) modapi.PersonalTodo {
-	return modapi.PersonalTodo{ID: modapi.PersonalTodoID(t.ID), StateRevision: t.StateRevision, Title: t.Title, Notes: t.Notes, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, DoneAt: modapi.PersonalTodoTimeOf(t.DoneAt), DueAt: modapi.PersonalTodoTimeOf(t.DueAt), DueDate: t.DueDate, RemindAt: modapi.PersonalTodoTimeOf(t.RemindAt),
+	return modapi.PersonalTodo{ID: modapi.PersonalTodoID(t.ID), StateRevision: t.StateRevision, Title: t.Title, Notes: t.Notes, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, DoneAt: modapi.PersonalTodoTimeOf(t.DoneAt), DoneBy: t.DoneBy, DoneReason: t.DoneReason, CancelledAt: modapi.PersonalTodoTimeOf(t.CancelledAt), CancelledReason: t.CancelledReason, ReopenedAt: modapi.PersonalTodoTimeOf(t.ReopenedAt), Project: t.Project, DueAt: modapi.PersonalTodoTimeOf(t.DueAt), DueDate: t.DueDate, RemindAt: modapi.PersonalTodoTimeOf(t.RemindAt),
 		RemindedAt: modapi.PersonalTodoTimeOf(t.RemindedAt), Priority: t.Priority, SomedayUntil: modapi.PersonalTodoTimeOf(t.SomedayUntil), RestoredAt: modapi.PersonalTodoTimeOf(t.RestoredAt)}
 }
 

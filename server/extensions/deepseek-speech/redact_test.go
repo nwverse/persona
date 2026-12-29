@@ -1,13 +1,20 @@
 package deepseekspeech
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"pgregory.net/rapid"
 )
 
 func TestFailureErrorRedactsCredentials(t *testing.T) {
@@ -98,4 +105,496 @@ func TestCloseResponseBodyIsNilSafeAndClosesOnce(t *testing.T) {
 	}
 	closeResponseBody(nil)
 	closeResponseBody(&http.Response{})
+}
+
+func TestRedactSecretsClosesBlindSpots(t *testing.T) {
+	t.Run("URL passwords with parens/brackets and malformed authority overlap", func(t *testing.T) {
+		cases := map[string]string{
+			`Post "https://user:p)ss@proxy.example:8080/v1"`:          "p)ss",
+			`Post "https://user:p]ss@proxy.example:8080/v1"`:          "p]ss",
+			`proxy(https://user:p)ss@proxy.example:8080/v1)`:          "p)ss",
+			`https://host]https://user:overlap_secret@proxy.example/`: "overlap_secret",
+		}
+		for in, secret := range cases {
+			out := redactSecrets(in, "")
+			if strings.Contains(out, secret) {
+				t.Errorf("input %q leaked %q in %q", in, secret, out)
+			}
+		}
+	})
+
+	t.Run("query credentials and nested query URLs preserve non-secret params", func(t *testing.T) {
+		cases := []struct {
+			in     string
+			secret string
+			keep   string
+		}{
+			{"https://api.example/v1?key=qsec123&mode=live", "qsec123", "mode=live"},
+			{"https://api.example/v1?api_key=aksec123&ok=1", "aksec123", "ok=1"},
+			{"https://api.example/v1?signature=sigsec123&id=9", "sigsec123", "id=9"},
+			{"https://api.example/v1?next=https://x.example?key=nestedsec123&keep=yes", "nestedsec123", "keep=yes"},
+		}
+		for _, tc := range cases {
+			out := redactSecrets(tc.in, "")
+			if strings.Contains(out, tc.secret) {
+				t.Errorf("input %q leaked %q in %q", tc.in, tc.secret, out)
+			}
+			if !strings.Contains(out, tc.keep) {
+				t.Errorf("input %q lost non-secret %q in %q", tc.in, tc.keep, out)
+			}
+		}
+	})
+
+	t.Run("quoted keys/values, JSON, env names, bare Basic and auth schemes", func(t *testing.T) {
+		cases := map[string]string{
+			`{"api_key":"jsonsec123"}`:                              "jsonsec123",
+			`{"password": "pwsec123"}`:                              "pwsec123",
+			`api_key="quotedsec123"`:                                "quotedsec123",
+			`Authorization: "Bearer qtok123"`:                       "qtok123",
+			`"Authorization" : "Basic dXNlcjpwYXNz"`:                "dXNlcjpwYXNz",
+			`DEEPSEEK_API_KEY=envsec123`:                            "envsec123",
+			`proxy rejected Basic dXNlcjpwYXNz`:                     "dXNlcjpwYXNz",
+			`Authorization: Token toksec123`:                        "toksec123",
+			`Authorization: Digest username="u", response="digsec"`: "digsec",
+			`Authorization: OAuth oauth_token="osecret"`:            "osecret",
+			`Authorization: CustomV2 csec123`:                       "csec123",
+			`Authorization: Basic   dXNlcjpwYXNz`:                   "dXNlcjpwYXNz",
+		}
+		for in, secret := range cases {
+			out := redactSecrets(in, "")
+			if strings.Contains(out, secret) {
+				t.Errorf("input %q leaked %q in %q", in, secret, out)
+			}
+		}
+		// Ordinary prose containing "basically" must not be corrupted.
+		if got := redactSecrets("basically fine", ""); got != "basically fine" {
+			t.Errorf("ordinary word corrupted: %q", got)
+		}
+		// Already-redacted markers and compound names must stay idempotent without trailing ']'.
+		for _, tc := range []struct {
+			in, tok, want string
+		}{
+			{"Authorization: Bearer sk-abc123", "sk-abc123", "Authorization: Bearer [REDACTED]"},
+			{"access_token=tok123&ok=1", "", "access_token=[REDACTED]&ok=1"},
+			{"Authorization: Bearer [REDACTED]leaked_suffix", "", "Authorization: Bearer [REDACTED]"},
+			{"https://api.example/v1?key=[REDACTED]&mode=00", "", "https://api.example/v1?key=[REDACTED]&mode=00"},
+			{"https://api.example/v1?key=[REDACTED]leaked_suffix&mode=00", "", "https://api.example/v1?key=[REDACTED]&mode=00"},
+			{"[https://api.example/v1?key=sec123]", "", "[https://api.example/v1?key=[REDACTED]]"},
+		} {
+			if got := redactSecrets(tc.in, tc.tok); got != tc.want {
+				t.Errorf("redactSecrets(%q, %q) = %q, want %q", tc.in, tc.tok, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("path-escaped token and proxy env password", func(t *testing.T) {
+		tok := "custom+tok/abc=1"
+		escaped := url.PathEscape(tok)
+		if out := redactSecrets("path /v1/"+escaped+"/err", tok); strings.Contains(out, escaped) {
+			t.Errorf("path-escaped token leaked: %q", out)
+		}
+		t.Setenv("HTTPS_PROXY", "http://proxyuser:envProxyPass99@127.0.0.1:8080")
+		if out := redactSecrets("proxy failed with envProxyPass99", ""); strings.Contains(out, "envProxyPass99") {
+			t.Errorf("HTTPS_PROXY password leaked: %q", out)
+		}
+	})
+
+	t.Run("non-sk candidate key does not leak in checkSettings logs or upstream errors", func(t *testing.T) {
+		origTTS := deepSeekTTSURL
+		origASR := deepSeekASRURL
+		t.Cleanup(func() {
+			deepSeekTTSURL = origTTS
+			deepSeekASRURL = origASR
+		})
+
+		const customKey = "opaque_candidate_key_98765"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"rejected ` + customKey + `"}}`))
+		}))
+		defer srv.Close()
+		deepSeekTTSURL = srv.URL + "/v1/tools/tts"
+		deepSeekASRURL = srv.URL + "/v1/tools/asr"
+
+		var logBuf bytes.Buffer
+		pl := newPlugin(settingsForm{}, "active-different-key", "en", log.New(&logBuf, "", 0))
+		res := pl.checkSettings(t.Context(), settingsForm{}, customKey, srv.Client())
+		if res.Ok {
+			t.Fatal("expected checkSettings failure")
+		}
+		if strings.Contains(logBuf.String(), customKey) {
+			t.Fatalf("checkSettings log leaked candidate key: %q", logBuf.String())
+		}
+		_, err := transcribeWAV(t.Context(), srv.Client(), deepSeekASRURL, customKey, make([]byte, bytesPerSec/2), 0)
+		if err == nil || strings.Contains(err.Error(), customKey) {
+			t.Fatalf("transcribeWAV error leaked request key: %v", err)
+		}
+		err = synthesize(t.Context(), srv.Client(), deepSeekTTSURL, customKey, voiceStella, "hi", func(int, []byte) error { return nil })
+		if err == nil || strings.Contains(err.Error(), customKey) {
+			t.Fatalf("synthesize error leaked request key: %v", err)
+		}
+	})
+
+	t.Run("validSecret rejects C1 control characters", func(t *testing.T) {
+		if validSecret("sk-ok\u009b31m") {
+			t.Fatal("validSecret accepted C1 CSI control character")
+		}
+	})
+}
+
+func TestScrubErrorRedactsDelimiterRequestKeysBeforeGenericPass(t *testing.T) {
+	sentinel := errors.New("upstream sentinel")
+
+	t.Run("failure msg and wrapped err with ampersand keys", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			key    string
+			suffix string
+			err    error
+			keep   string
+		}{
+			{
+				name:   "sk-prefixed key in failure msg",
+				key:    "sk-prefix123&tailSecret999",
+				suffix: "tailSecret999",
+				err: &failure{
+					service: serviceTTS,
+					kind:    failForbidden,
+					status:  http.StatusUnauthorized,
+					msg:     "rejected sk-prefix123&tailSecret999",
+				},
+			},
+			{
+				name:   "opaque key in bearer error",
+				key:    "opaquePrefix&suffixSecret888",
+				suffix: "suffixSecret888",
+				err: &failure{
+					service: serviceASR,
+					kind:    failNetwork,
+					err:     fmt.Errorf("Authorization: Bearer opaquePrefix&suffixSecret888: %w", sentinel),
+				},
+			},
+			{
+				name:   "opaque key in query URL error",
+				key:    "qPrefix&qSuffixSecret777",
+				suffix: "qSuffixSecret777",
+				err: &failure{
+					service: serviceASR,
+					kind:    failNetwork,
+					err:     fmt.Errorf(`Post "https://api.example/v1?key=qPrefix&qSuffixSecret777&mode=live": %w`, sentinel),
+				},
+				keep: "mode=live",
+			},
+			{
+				name:   "wrapped failure preserves unwrap and scrubs key first",
+				key:    "sk-wrapPrefix&wrapTail666",
+				suffix: "wrapTail666",
+				err: fmt.Errorf("outer context: %w", &failure{
+					service: serviceTTS,
+					kind:    failForbidden,
+					status:  http.StatusForbidden,
+					msg:     "invalid key sk-wrapPrefix&wrapTail666",
+					err:     sentinel,
+				}),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if !validSecret(tc.key) {
+					t.Fatalf("test key %q should be validSecret", tc.key)
+				}
+				scrubbed := scrubError(tc.err, tc.key)
+				got := scrubbed.Error()
+				if strings.Contains(got, tc.key) || strings.Contains(got, tc.suffix) {
+					t.Fatalf("scrubError leaked key/suffix %q in %q", tc.suffix, got)
+				}
+				if tc.keep != "" && !strings.Contains(got, tc.keep) {
+					t.Fatalf("scrubError dropped %q from %q", tc.keep, got)
+				}
+				var f *failure
+				if !errors.As(scrubbed, &f) {
+					t.Fatalf("scrubError broke errors.As(*failure) on %T", scrubbed)
+				}
+				if errors.Is(tc.err, sentinel) && !errors.Is(scrubbed, sentinel) {
+					t.Fatalf("scrubError broke errors.Is(sentinel)")
+				}
+			})
+		}
+	})
+
+	t.Run("plugin redactErrorWith and end-to-end requests scrub ampersand keys", func(t *testing.T) {
+		const activeKey = "sk-activePart&activeTail555"
+		const candidateKey = "sk-candPart&candTail444"
+		if !validSecret(activeKey) || !validSecret(candidateKey) {
+			t.Fatal("test keys must be validSecret")
+		}
+
+		rawFailure := &failure{
+			service: serviceTTS,
+			kind:    failForbidden,
+			status:  http.StatusUnauthorized,
+			msg:     "rejected " + activeKey + " and " + candidateKey,
+		}
+		pl := newPlugin(settingsForm{}, activeKey, "en", log.New(io.Discard, "", 0))
+		got := pl.redactErrorWith(rawFailure, candidateKey)
+		for _, leaked := range []string{"activeTail555", "candTail444", activeKey, candidateKey} {
+			if strings.Contains(got, leaked) {
+				t.Fatalf("redactErrorWith leaked %q in %q", leaked, got)
+			}
+		}
+
+		origTTS := deepSeekTTSURL
+		origASR := deepSeekASRURL
+		t.Cleanup(func() {
+			deepSeekTTSURL = origTTS
+			deepSeekASRURL = origASR
+		})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"rejected ` + candidateKey + `"}}`))
+		}))
+		defer srv.Close()
+		deepSeekTTSURL = srv.URL + "/v1/tools/tts"
+		deepSeekASRURL = srv.URL + "/v1/tools/asr"
+
+		var logBuf bytes.Buffer
+		pl2 := newPlugin(settingsForm{}, activeKey, "en", log.New(&logBuf, "", 0))
+		res := pl2.checkSettings(t.Context(), settingsForm{}, candidateKey, srv.Client())
+		if res.Ok {
+			t.Fatal("expected checkSettings failure")
+		}
+		if strings.Contains(logBuf.String(), "candTail444") || strings.Contains(logBuf.String(), candidateKey) {
+			t.Fatalf("checkSettings log leaked key suffix: %q", logBuf.String())
+		}
+		_, err := transcribeWAV(t.Context(), srv.Client(), deepSeekASRURL, candidateKey, make([]byte, bytesPerSec/2), 0)
+		if err == nil || strings.Contains(err.Error(), "candTail444") || kindOf(err) != failForbidden || statusOf(err) != http.StatusUnauthorized {
+			t.Fatalf("transcribeWAV error leaked or misclassified: %v (kind=%s status=%d)", err, kindOf(err), statusOf(err))
+		}
+		err = synthesize(t.Context(), srv.Client(), deepSeekTTSURL, candidateKey, voiceStella, "hi", func(int, []byte) error { return nil })
+		if err == nil || strings.Contains(err.Error(), "candTail444") || kindOf(err) != failForbidden || statusOf(err) != http.StatusUnauthorized {
+			t.Fatalf("synthesize error leaked or misclassified: %v (kind=%s status=%d)", err, kindOf(err), statusOf(err))
+		}
+	})
+}
+
+func TestRedactQuerySecretsHandlesEmbeddedClosingDelimiters(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"https://api.example/v1?signature=abc)def&id=9", "https://api.example/v1?signature=[REDACTED]&id=9"},
+		{"https://api.example/v1?signature=abc]def&id=9", "https://api.example/v1?signature=[REDACTED]&id=9"},
+		{"https://api.example/v1?token=a)b]c)d&mode=live", "https://api.example/v1?token=[REDACTED]&mode=live"},
+		{"https://api.example/v1?signature=abc)&id=9", "https://api.example/v1?signature=[REDACTED]&id=9"},
+		{"https://api.example/v1?signature=abc]&id=9", "https://api.example/v1?signature=[REDACTED]&id=9"},
+		{"https://api.example/v1?key=abc)def", "https://api.example/v1?key=[REDACTED]"},
+		{"https://api.example/v1?key=abc]def", "https://api.example/v1?key=[REDACTED]"},
+		{"(https://api.example/v1?key=abc)def)", "(https://api.example/v1?key=[REDACTED])"},
+		{"[https://api.example/v1?key=abc]def]", "[https://api.example/v1?key=[REDACTED]]"},
+		{"[https://api.example/v1?token=abc)def]", "[https://api.example/v1?token=[REDACTED]]"},
+		{"[https://api.example/v1?token=secret]", "[https://api.example/v1?token=[REDACTED]]"},
+		{"([https://api.example/v1?token=abc)def])", "([https://api.example/v1?token=[REDACTED]])"},
+		{"(https://api.example/v1?key=secret)", "(https://api.example/v1?key=[REDACTED])"},
+		{"[https://api.example/v1?key=secret]", "[https://api.example/v1?key=[REDACTED]]"},
+		{"([https://api.example/v1?key=secret])", "([https://api.example/v1?key=[REDACTED]])"},
+		{"see (https://api.example/v1?key=secret) failed", "see (https://api.example/v1?key=[REDACTED]) failed"},
+		{`"(https://api.example/v1?key=abc)def)"`, `"(https://api.example/v1?key=[REDACTED])"`},
+	}
+	for _, tc := range cases {
+		got := redactSecrets(tc.in, "")
+		if got != tc.want {
+			t.Errorf("redactSecrets(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if again := redactSecrets(got, ""); again != got {
+			t.Errorf("redactSecrets not idempotent on %q: %q -> %q", tc.in, got, again)
+		}
+	}
+}
+
+func TestRedactLowercaseCustomAuthorizationSchemes(t *testing.T) {
+	cases := []struct {
+		in     string
+		secret string
+		want   string
+	}{
+		{"Authorization: hmac cred_secret_123", "cred_secret_123", "Authorization: [REDACTED]"},
+		{`Authorization: hawk id="u1", mac="hawk_secret_456"`, "hawk_secret_456", "Authorization: [REDACTED]"},
+		{"Proxy-Authorization: custom proxy_secret_789", "proxy_secret_789", "Proxy-Authorization: [REDACTED]"},
+		{"Authorization: customscheme part1 part2", "part2", "Authorization: [REDACTED]"},
+		{"Authorization: hmac cred_secret_123\nX-Trace: ok", "cred_secret_123", "Authorization: [REDACTED]\nX-Trace: ok"},
+		{"Authorization: [REDACTED]", "", "Authorization: [REDACTED]"},
+		{"Authorization: [REDACTED] while retrying", "", "Authorization: [REDACTED] while retrying"},
+		{"Authorization: Bearer [REDACTED] while retrying", "", "Authorization: Bearer [REDACTED] while retrying"},
+		{"(Authorization: tok123) trailing prose", "tok123", "(Authorization: [REDACTED]) trailing prose"},
+		{`Authorization: "hmac cred_secret_123" trailing prose`, "cred_secret_123", `Authorization: "[REDACTED]" trailing prose`},
+		{"hmac check failed", "", "hmac check failed"},
+	}
+	for _, tc := range cases {
+		got := redactSecrets(tc.in, "")
+		if tc.secret != "" && strings.Contains(got, tc.secret) {
+			t.Errorf("redactSecrets(%q) leaked %q in %q", tc.in, tc.secret, got)
+		}
+		if got != tc.want {
+			t.Errorf("redactSecrets(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if again := redactSecrets(got, ""); again != got {
+			t.Errorf("redactSecrets not idempotent on %q: %q -> %q", tc.in, got, again)
+		}
+	}
+}
+
+func TestRapidRedactSecretsInvariants(t *testing.T) {
+	secretQueryNames := []string{
+		"key", "token", "access_token", "api_key", "api-key",
+		"secret", "signature", "password", "refresh_token",
+	}
+	nonSecretQueryNames := []string{"mode", "id", "lang", "ok"}
+	assignNames := []string{
+		"api_key", "api-key", "access_token", "password", "secret", "DEEPSEEK_API_KEY",
+	}
+
+	var checked int
+	rapid.Check(t, func(rt *rapid.T) {
+		left := rapid.StringMatching(`[a-zA-Z0-9]{4,8}`).Draw(rt, "left")
+		right := rapid.StringMatching(`[a-zA-Z0-9]{4,8}`).Draw(rt, "right")
+		delim := rapid.SampledFrom([]string{"", ")", "]"}).Draw(rt, "url_delim")
+		urlPass := left + delim + right
+		plainSec := left + "_" + right
+
+		// 1. URL userinfo password (including ')' and ']') is scrubbed and idempotent.
+		urlIn := `Post "https://user:` + urlPass + `@proxy.example:8080/v1"`
+		urlOut := redactSecrets(urlIn, "")
+		if strings.Contains(urlOut, urlPass) {
+			rt.Fatalf("URL userinfo leaked %q in %q", urlPass, urlOut)
+		}
+		if again := redactSecrets(urlOut, ""); again != urlOut {
+			rt.Fatalf("redactSecrets not idempotent on URL: %q -> %q", urlOut, again)
+		}
+
+		// 2. Credential query params are scrubbed while unrelated params stay intact.
+		secParam := rapid.SampledFrom(secretQueryNames).Draw(rt, "sec_param")
+		keepParam := rapid.SampledFrom(nonSecretQueryNames).Draw(rt, "keep_param")
+		keepVal := rapid.StringMatching(`[a-z0-9]{2,6}`).Draw(rt, "keep_val")
+		keepPair := keepParam + "=" + keepVal
+		qIn := "https://api.example/v1?" + secParam + "=" + plainSec + "&" + keepPair
+		qOut := redactSecrets(qIn, "")
+		if strings.Contains(qOut, plainSec) {
+			rt.Fatalf("query secret leaked %q in %q", plainSec, qOut)
+		}
+		if !strings.Contains(qOut, keepPair) {
+			rt.Fatalf("non-secret query param %q lost in %q", keepPair, qOut)
+		}
+		if again := redactSecrets(qOut, ""); again != qOut {
+			rt.Fatalf("redactSecrets not idempotent on query: %q -> %q", qOut, again)
+		}
+
+		// 3. Named assignments (JSON, quoted, env) and bare auth schemes are scrubbed.
+		aName := rapid.SampledFrom(assignNames).Draw(rt, "assign_name")
+		for _, sample := range []string{
+			`{"` + aName + `":"` + plainSec + `"}`,
+			aName + `="` + plainSec + `"`,
+			aName + `=` + plainSec,
+			"Basic " + plainSec,
+			"Bearer " + plainSec,
+		} {
+			out := redactSecrets(sample, "")
+			if strings.Contains(out, plainSec) {
+				rt.Fatalf("sample %q leaked %q in %q", sample, plainSec, out)
+			}
+			if again := redactSecrets(out, ""); again != out {
+				rt.Fatalf("redactSecrets not idempotent on %q: %q -> %q", sample, out, again)
+			}
+		}
+
+		// 4. Request-scoped token is scrubbed verbatim and path/query-escaped.
+		tok := left + "+/" + right
+		esc := url.PathEscape(tok)
+		tokIn := "upstream rejected " + tok + " at /v1/" + esc
+		tokOut := redactSecrets(tokIn, tok)
+		if strings.Contains(tokOut, tok) || strings.Contains(tokOut, esc) {
+			rt.Fatalf("token leaked in %q", tokOut)
+		}
+
+		// 5. Request key containing '&' is scrubbed from failure before generic redaction.
+		secLeft := "kL" + left
+		secRight := "kR" + right
+		ampPrefix := rapid.SampledFrom([]string{"sk-", ""}).Draw(rt, "amp_prefix")
+		ampKey := ampPrefix + secLeft + "&" + secRight
+		sentinel := errors.New("rapid sentinel")
+		failErr := &failure{
+			service: serviceTTS,
+			kind:    failForbidden,
+			status:  http.StatusUnauthorized,
+			msg:     "rejected " + ampKey,
+			err:     fmt.Errorf("Authorization: Bearer %s: %w", ampKey, sentinel),
+		}
+		scrubbed := scrubError(failErr, ampKey)
+		scrubbedText := scrubbed.Error()
+		if strings.Contains(scrubbedText, ampKey) || strings.Contains(scrubbedText, secLeft) || strings.Contains(scrubbedText, secRight) {
+			rt.Fatalf("scrubError leaked key %q (suffix %q) in %q", ampKey, secRight, scrubbedText)
+		}
+		var unwrapFailure *failure
+		if !errors.As(scrubbed, &unwrapFailure) || !errors.Is(scrubbed, sentinel) {
+			rt.Fatalf("scrubError broke unwrap chain for %T", scrubbed)
+		}
+		if again := redactSecrets(scrubbedText, ampKey); again != scrubbedText {
+			rt.Fatalf("scrubError output not idempotent: %q -> %q", scrubbedText, again)
+		}
+
+		// 6. Query credentials containing ')' or unpaired ']' scrub without leaking suffix
+		// while preserving outer wrappers and non-secret parameters.
+		qDelim := rapid.SampledFrom([]string{")", "]", ")]", "])"}).Draw(rt, "q_delim")
+		qSec := secLeft + qDelim + secRight
+		qDelimIn := "https://api.example/v1?" + secParam + "=" + qSec + "&" + keepPair
+		qDelimOut := redactSecrets(qDelimIn, "")
+		if strings.Contains(qDelimOut, secLeft) || strings.Contains(qDelimOut, secRight) {
+			rt.Fatalf("query credential with delimiter %q leaked in %q", qSec, qDelimOut)
+		}
+		if !strings.Contains(qDelimOut, keepPair) {
+			rt.Fatalf("non-secret query param %q lost in %q", keepPair, qDelimOut)
+		}
+		if again := redactSecrets(qDelimOut, ""); again != qDelimOut {
+			rt.Fatalf("query delimiter redaction not idempotent: %q -> %q", qDelimOut, again)
+		}
+		wrapOpen, wrapClose := "(", ")"
+		if rapid.Bool().Draw(rt, "bracket_wrap") {
+			wrapOpen, wrapClose = "[", "]"
+		}
+		wrappedIn := wrapOpen + "https://api.example/v1?" + secParam + "=" + qSec + wrapClose
+		wrappedOut := redactSecrets(wrappedIn, "")
+		wantWrapped := wrapOpen + "https://api.example/v1?" + secParam + "=[REDACTED]" + wrapClose
+		if wrappedOut != wantWrapped {
+			rt.Fatalf("wrapped query redaction = %q, want %q", wrappedOut, wantWrapped)
+		}
+		if again := redactSecrets(wrappedOut, ""); again != wrappedOut {
+			rt.Fatalf("wrapped query redaction not idempotent: %q -> %q", wrappedOut, again)
+		}
+
+		// 7. Lowercase custom Authorization / Proxy-Authorization schemes scrub credentials
+		// while keeping already-redacted trailing prose intact and idempotent.
+		authHeader := rapid.SampledFrom([]string{"Authorization", "Proxy-Authorization"}).Draw(rt, "auth_header")
+		customScheme := rapid.StringMatching(`[a-z]{2,10}`).Filter(func(s string) bool {
+			return !isKnownAuthScheme(s)
+		}).Draw(rt, "custom_scheme")
+		authIn := authHeader + ": " + customScheme + " " + secLeft + " " + secRight
+		authOut := redactSecrets(authIn, "")
+		if strings.Contains(authOut, secLeft) || strings.Contains(authOut, secRight) {
+			rt.Fatalf("lowercase custom auth scheme %q leaked credential in %q", authIn, authOut)
+		}
+		if again := redactSecrets(authOut, ""); again != authOut {
+			rt.Fatalf("lowercase custom auth redaction not idempotent: %q -> %q", authOut, again)
+		}
+		proseIn := authHeader + ": [REDACTED] retry " + keepVal
+		if proseOut := redactSecrets(proseIn, ""); proseOut != proseIn {
+			rt.Fatalf("already-redacted auth prose mutated: %q -> %q", proseIn, proseOut)
+		}
+		checked++
+	})
+	minChecks := 50
+	if testing.Short() {
+		minChecks = 10
+	}
+	if checked < minChecks {
+		t.Fatalf("anti-vacuity: checked=%d", checked)
+	}
 }
