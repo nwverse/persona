@@ -3,6 +3,7 @@ LarkAgentX, so the whole of it runs against a fixture backend in the tests."""
 import base64
 import errno
 import hashlib
+import inspect
 import json
 import os
 import queue
@@ -12,7 +13,8 @@ import socket
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from . import calendar_card, feed, outbound, transport
 from .agent_trusted import (
@@ -25,7 +27,8 @@ from .hooks import delivery_id
 from .perspective import PerspectiveConfig, build_perspective_section
 from .real import (
     PinPreparationError, TYPING_REACTION, HistoryUnreadableError, RateLimitedError, SendPreparationError,
-    SendRejectedError, UploadError, _post_blocks, owner_reaction_keys, parse_markdown_rich_text,
+    SendRejectedError, UploadError, AT_ALL_NAME, _post_blocks, normalize_at_all_text, owner_reaction_keys,
+    parse_markdown_rich_text,
 )
 from .render import HookConfigChanged
 from .routes import DIRECT_KINDS, Route, load_route_config, route_file_signature, routes_path
@@ -86,6 +89,14 @@ HISTORY_PAGE_DEFAULT = 50
 HISTORY_PAGE_MOST = 200
 HISTORY_CHATS_CACHE_SECONDS = 60
 SNAPSHOT_CHATS_MOST = 20
+# Knowledge-base calendar items (all kind events): busy occurrences from yesterday through 8 days ahead, and the
+# latest occurrences from the 90 days behind that.
+CALENDAR_EVENTS_BEHIND_HOURS = 24
+CALENDAR_EVENTS_AHEAD_DAYS = 8
+CALENDAR_EVENTS_MOST = 200
+CALENDAR_MEETINGS_DAYS = 90
+CALENDAR_MEETINGS_MOST = 30
+_UNSAFE_KB_ID = re.compile(r"[^A-Za-z0-9._-]")
 RECALL_WINDOW_SECONDS = 86400
 RECALL_ACTIONS = frozenset(("larkx_send", "larkx_send_dm", "inbox.reply", "channel.send", "outbound.send"))
 CHAT_KINDS = frozenset(("dm", "group", "bot", "official", "system"))
@@ -156,6 +167,7 @@ SEND_SCHEMA = {
                      "items": {"type": "object", "additionalProperties": False, "required": ["id", "name"],
                                "properties": {"id": {"type": "string", "description": "The person or bot numeric id from larkx_members or larkx_search."},
                                               "name": {"type": "string", "description": "The exact display name from larkx_members or larkx_search."}}}},
+        "at_all": {"type": "boolean", "description": "Explicitly notify everyone in a group or topic group. Defaults to false. The literal text @所有人 or @All alone never notifies anyone. Cannot be used in a direct chat or with larkx_send_dm."},
         "reply_to": {"type": "string", "description": "A message's id (from larkx_messages), to answer in its topic; the picture and file go into the topic too."},
         "reply_in_thread": {"type": "boolean", "description": "With reply_to, true (the default when omitted) answers as a native topic reply; false sends a quoted reply in the main chat stream instead, and image and file follow the same placement."},
         "image": {"type": "string", "description": "Absolute path of a local picture on the hub's machine (PNG, JPEG, GIF, WebP or BMP, at most 10 MB), sent as its own Feishu image message after the text."},
@@ -186,7 +198,7 @@ SEND_DM_SCHEMA = {
 }
 ACTIONS = [
     {"name": "larkx_send", "input_schema": SEND_SCHEMA,
-     "description": "Send a Feishu message to a chat as the user themself, not a bot. To really @ a person or bot, pass their id and exact name from larkx_members or larkx_search in mentions and write @name in text; @name alone is ordinary text. reply_to answers in that message's topic by default; pass reply_in_thread=false to send a quoted reply in the main chat stream instead. image and file send a local picture or file (absolute path) as messages of their own after the text. The user confirms the full text and each file's name, type and size on the phone first; nothing is uploaded before that."},
+     "description": "Send a Feishu message to a chat as the user themself, not a bot. To really @ a person or bot, pass their id and exact name from larkx_members or larkx_search in mentions and write @name in text; @name alone is ordinary text. Set at_all=true only after the user explicitly asks to notify everyone in a group; it is forbidden in direct chats and adds or converts one @所有人 node. reply_to answers in that message's topic by default; pass reply_in_thread=false to send a quoted reply in the main chat stream instead. image and file send a local picture or file (absolute path) as messages of their own after the text. The user confirms the full text and each file's name, type and size on the phone first; nothing is uploaded before that."},
     {"name": "larkx_send_dm", "input_schema": SEND_DM_SCHEMA,
      "description": "Send a Feishu direct message to a person as the user themself, not a bot. image and file send a local picture or file (absolute path) as messages of their own after the text. The user confirms the full text and each file's name, type and size on the phone first; nothing is uploaded before that."},
     {"name": "larkx_react", "description": "Add or remove the signed-in user's reaction on a known message after confirmation.",
@@ -202,7 +214,8 @@ ACTIONS = [
          "chat": {"type": "string", "description": "The chat id."},
          "message_id": {"type": "string", "description": "The message id of your own message to edit."},
          "text": {"type": "string", "description": "The updated message text (plain text or Markdown)."},
-         "mentions": SEND_SCHEMA["properties"]["mentions"]},
+         "mentions": SEND_SCHEMA["properties"]["mentions"],
+         "at_all": SEND_SCHEMA["properties"]["at_all"]},
          "required": ["chat", "message_id", "text"]}},
     {"name": "larkx_pin", "description": "Pin a known message in a Feishu chat after phone confirmation. System, recalled and deleted messages cannot be pinned.",
      "input_schema": {"type": "object", "properties": {
@@ -225,7 +238,7 @@ TOOLS = [
          "limit": {"type": "integer", "minimum": 1, "maximum": 50},
          "query": {"type": "string", "description": "Only chats whose name contains this."},
          "unread_only": {"type": "boolean", "description": "Only chats that currently have unread messages."}}}},
-    {"name": "larkx_messages", "description": "Read the latest messages of one Feishu chat, oldest first, with each message's id, non-empty topic root/parent ids (pass an id to larkx_send's reply_to to answer in that topic), and the signed-in user's own reaction keys (my_reactions=...) when present. ids returns specific messages of that chat (fetching missing ones from Feishu); unread returns only the chat's unread non-system messages; thread_reply_count adds replies=N to topic roots when known. For aggregate reaction counts or older messages' reactions use larkx_message_emotions; for message search use larkx_search_messages or kb_search.",
+    {"name": "larkx_messages", "description": "Read the latest messages of one Feishu chat, oldest first, with each message's id, non-empty topic root/parent ids (pass an id to larkx_send's reply_to to answer in that topic), recalled=true for recalled messages, and the signed-in user's own reaction keys (my_reactions=...) when present. ids returns specific messages of that chat (fetching missing ones from Feishu); unread returns only the chat's unread non-system messages; thread_reply_count adds replies=N to topic roots when known. For aggregate reaction counts or older messages' reactions use larkx_message_emotions; for message search use larkx_search_messages or kb_search.",
      "input_schema": {"type": "object", "properties": {
          "chat": {"type": "string"},
          "limit": {"type": "integer", "minimum": 1, "maximum": 50},
@@ -247,7 +260,7 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {
          "chat": {"type": "string"}, "before": {"type": "integer", "minimum": 1},
          "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, "required": ["chat"]}},
-    {"name": "larkx_context", "description": "Read messages before and after a specific message (or position) in a Feishu chat, backfilling missing positions from Feishu on demand, with each message's id, topic linkage, and the signed-in user's own reaction keys (my_reactions=...) when present.",
+    {"name": "larkx_context", "description": "Read messages before and after a specific message (or position) in a Feishu chat, backfilling missing positions from Feishu on demand, with each message's id, topic linkage, recalled=true for recalled messages, and the signed-in user's own reaction keys (my_reactions=...) when present.",
      "input_schema": {"type": "object", "properties": {
          "chat": {"type": "string", "description": "The chat id."},
          "message_id": {"type": "string", "description": "Anchor message id (optional when position is given)."},
@@ -294,6 +307,12 @@ TOOLS = [
          "url": {"type": "string", "description": "Full Feishu / Lark document link (https://<tenant>.feishu.cn/docx/... or /wiki/... or /docs/...)."},
          "max_chars": {"type": "integer", "minimum": 500, "maximum": 40000, "description": "Maximum Markdown characters to return (default 12000)."}},
          "required": ["url"]}},
+    {"name": "larkx_calendar_events", "description": "Read the calendar's events in a window, oldest first: id, title, start, end, all-day and the event's link. Defaults to the next 7 days.",
+     "input_schema": {"type": "object", "properties": {
+         "start": {"type": "string", "description": "Optional window start, YYYY-MM-DD or RFC3339 (default: now)."},
+         "end": {"type": "string", "description": "Optional window end, YYYY-MM-DD or RFC3339 (default: start plus days)."},
+         "days": {"type": "integer", "minimum": 1, "maximum": 90, "description": "How many days from start when end is not given (default 7)."},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 500}}}},
     {"name": "larkx_thread", "description": "Read replies inside a Feishu topic or thread (fetches missing replies from Feishu by thread id or root message id).",
      "input_schema": {"type": "object", "properties": {
          "chat": {"type": "string", "description": "The chat id."},
@@ -310,11 +329,11 @@ TOOLS = [
 ]
 
 
-def _mentions(args, text):
-    if not args.get("mentions"):
+def _mentions(args, text, at_all=False):
+    if not args.get("mentions") and not at_all:
         return []
     try:
-        parse_markdown_rich_text(text, args.get("mentions") or [])
+        parse_markdown_rich_text(text, args.get("mentions") or [], at_all)
     except ValueError as e:
         raise RpcError(str(e), "invalid_params") from e
     return args.get("mentions") or []
@@ -330,12 +349,113 @@ def _reply_in_thread(args):
     return value
 
 
+def _at_all_arg(args):
+    value = args.get("at_all", False)
+    if type(value) is not bool:
+        raise RpcError("at_all 必须是布尔值（true 或 false）。", "invalid_params")
+    return value
+
+
+def _action_text(args, text):
+    at_all = _at_all_arg(args)
+    try:
+        return normalize_at_all_text(text, at_all), at_all
+    except (TypeError, ValueError) as e:
+        raise RpcError(str(e), "invalid_params") from e
+
+
+AT_ALL_CONFIRM_LINE = ("📣 提醒：@所有人（全体成员都会收到强提醒） / "
+                       "Notify everyone (all members) / 全員に通知（メンバー全員に強い通知が届きます）\n")
+
+
 def rfc3339(at):
     return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def local_time(at):
     return datetime.fromtimestamp(at).strftime("%m-%d %H:%M")
+
+
+def normalize_timezone(value):
+    """The hub's time zone (canonical timezone name from `hub.timezone`), or None to use local time when absent or unknown."""
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if not name:
+        return None
+    try:
+        return ZoneInfo(name)
+    except (KeyError, ValueError, OSError):
+        return None
+
+
+def _parse_when(value, tz=None):
+    """A tool's date: a day (YYYY-MM-DD, the day's start in the hub's time zone) or a full time (RFC3339)."""
+    text = str(value).strip()
+    if not text:
+        return None
+    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        when = datetime.fromisoformat(normalized)
+        if when.tzinfo is not None:
+            return when
+    except ValueError:
+        pass
+    try:
+        day = datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return day.replace(tzinfo=tz) if tz is not None else day.astimezone()
+
+
+def _when_label(at, all_day, tz=None):
+    """An event's time as a reader says it: the day for an all-day event, the hub's local time otherwise."""
+    if at <= 0:
+        return ""
+    when = datetime.fromtimestamp(at, tz) if tz is not None else datetime.fromtimestamp(at).astimezone()
+    if all_day:
+        return when.strftime("%Y-%m-%d")
+    label = when.isoformat(timespec="seconds")
+    return label[:-6] + "Z" if label.endswith("+00:00") else label
+
+
+def _kb_id(value):
+    """An id as the knowledge base's file names hold it (the hub's SafeID)."""
+    text = _UNSAFE_KB_ID.sub("_", str(value or "")).strip("._")
+    return text[:120]
+
+
+def _calendar_item(kind, ev):
+    """One calendar instance as the knowledge base's item: the instance's start and end, and its calendar as where."""
+    item = {
+        "kind": kind,
+        "id": _kb_id(ev.get("id")),
+        "title": str(ev.get("title") or "").strip(),
+    }
+    url = str(ev.get("url") or "").strip()
+    if url:
+        item["url"] = url
+    where = str(ev.get("calendar") or "").strip()
+    if where:
+        item["where"] = where
+    start = _parse_int(ev.get("start"))
+    end = _parse_int(ev.get("end"))
+    if start > 0:
+        item["at"] = rfc3339(start)
+        if end > start:
+            item["end_at"] = rfc3339(end)
+    return item
+
+
+SUPPORTED_LOCALES = ("zh-Hans", "en", "ja")
+DEFAULT_LOCALE = "zh-Hans"
+
+
+def normalize_locale(value):
+    """The user's hub language (hub.locale); absent or unknown values keep DEFAULT_LOCALE."""
+    if isinstance(value, str) and value in SUPPORTED_LOCALES:
+        return value
+    return DEFAULT_LOCALE
 
 
 def normalize_retention_days(value):
@@ -428,6 +548,87 @@ def media_ref(msg_id, key):
     return "m:%s:%s" % (msg_id, key)
 
 
+MIME_TYPE = re.compile(r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$")
+GENERIC_MIME_TYPES = frozenset(("application/octet-stream", "binary/octet-stream"))
+
+
+def mime_type(value):
+    """A syntactically valid MIME type without parameters or uppercase, or "" when value is not one."""
+    if not isinstance(value, str):
+        return ""
+    token = value.split(";", 1)[0].strip().lower()
+    return token if MIME_TYPE.fullmatch(token) else ""
+
+
+def _looks_like_bmp(data):
+    """Whether the bytes begin with a plausible BMP file header, not just the two letters that spell "BM"."""
+    if len(data) < 26 or not data.startswith(b"BM") or data[6:10] != b"\x00\x00\x00\x00":
+        return False
+    header = int.from_bytes(data[14:18], "little")
+    if header == 12:
+        return int.from_bytes(data[18:22], "little") != 0
+    if header not in (40, 52, 56, 64, 108, 124):
+        return False
+    width = int.from_bytes(data[18:22], "little", signed=True)
+    height = int.from_bytes(data[22:26], "little", signed=True)
+    return width != 0 and height != 0
+
+
+def sniff_media_mime(data):
+    """A MIME type read from the downloaded bytes, or "" when they are not a type we know."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if _looks_like_bmp(data):
+        return "image/bmp"
+    if data.startswith(b"%PDF-"):
+        return "application/pdf"
+    if data.startswith(b"OggS"):
+        return "audio/ogg"
+    if data.startswith((b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")):
+        return "audio/mpeg"
+    if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+        return "audio/wav"
+    if data.startswith(b"#!AMR"):
+        return "audio/amr"
+    if data.startswith(b"\x1aE\xdf\xa3"):
+        return "video/webm"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        brand = data[8:12]
+        if brand == b"qt  ":
+            return "video/quicktime"
+        if brand in (b"heic", b"heif", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"):
+            return "image/heic"
+        if brand == b"avif":
+            return "image/avif"
+        if brand in (b"M4A ", b"M4B ", b"M4P "):
+            return "audio/mp4"
+        return "video/mp4"
+    if data.startswith(b"PK\x03\x04"):
+        return "application/zip"
+    return ""
+
+
+def media_mime(kind, data, hint="", fallback=""):
+    """Serves downloaded media with a sensible MIME type: a specific valid hint first (message metadata, then the
+    download header), then bytes sniffed when they are a known format, then a kind default. Generic binary types and
+    malformed values never reach the Content-Type header."""
+    for value in (hint, fallback):
+        mime = mime_type(value)
+        if mime and mime not in GENERIC_MIME_TYPES:
+            return mime
+    sniffed = sniff_media_mime(data)
+    if sniffed:
+        return sniffed
+    default = {"voice": "audio/ogg", "audio": "audio/ogg", "video": "video/mp4"}.get(kind or "", "")
+    return mime_type(default) or "application/octet-stream"
+
+
 def _reply_suffix(value, fallback):
     # Trim again after truncation so the marker still matches an echo with trailing whitespace removed.
     suffix = (value or "").strip()[:AGENT_SUFFIX_MOST].rstrip()
@@ -457,8 +658,13 @@ def _append_reply_suffix(raw, suffix):
 
 class Connector:
     def __init__(self, backend, store, hub, rules="", suffix="", prefix="", retention_days=KEEP_DAYS, command_threads=(),
-                 trusted_rules=(), *, guest_suffix=""):
+                 trusted_rules=(), *, guest_suffix="", tz=None, locale=DEFAULT_LOCALE):
         self.backend = backend
+        # The user's time zone from the hub (`hub.timezone`); None keeps local time for date-only calendar input and
+        # displayed event times.
+        self.tz = normalize_timezone(tz)
+        # The user's language from hub.locale at startup; localized human-facing copy (messaging notices) follows it.
+        self.locale = normalize_locale(locale)
         # The user's own triage rules (setting triage_rules): handed over with every inbox item, the hub uses them
         # instead of its global ones. The hub reads at most 4000 characters.
         self.rules = (rules or "").strip()[:4000]
@@ -478,6 +684,8 @@ class Connector:
         self.inbox_exclude_direct_chats = False
         self.auto_react_enabled = False
         self.auto_react_emoji = "OK"
+        # Whether the messaging API exposes the retained body of a recalled message (setting keep_recalled_messages).
+        self.keep_recalled_messages = False
         self.suffix = _reply_suffix(suffix, AGENT_SUFFIX)
         self.guest_suffix = _reply_suffix(guest_suffix, self.suffix)
         # A fresh message from the signed-in user with a real AT element for that same account is also a request.
@@ -2735,6 +2943,8 @@ class Connector:
             return {"text": self._tool_doc_titles(args)}
         if name == "larkx_read_doc":
             return {"text": self._tool_read_doc(args)}
+        if name == "larkx_calendar_events":
+            return {"text": self._tool_calendar_events(args)}
         if name == "larkx_thread":
             return {"text": self._tool_thread(args)}
         if name == "larkx_read_state":
@@ -2837,6 +3047,7 @@ class Connector:
         unread = max(0, int(row.get("unread") or 0))
         last_pos = int(row.get("last_position") or 0)
         if last_pos <= 0:
+
             try:
                 last_pos = int((self.backend.chat_info(chat) or {}).get("last_position") or 0)
             except Exception:
@@ -3329,6 +3540,71 @@ class Connector:
             out["permission"] = pm["authority"]
         return json.dumps(out, ensure_ascii=False)
 
+    def _refresh_tz(self):
+        """Pick up the hub's current time zone at a calendar operation boundary (hub.context); keep the last zone
+        when an older hub does not answer it."""
+        call = getattr(self.hub, "call", None)
+        if not callable(call):
+            return
+        try:
+            info = call("hub.context", {})
+        except Exception:
+            return
+        if isinstance(info, dict) and isinstance(info.get("timezone"), str):
+            self.tz = normalize_timezone(info["timezone"])
+
+    def _tool_calendar_events(self, args):
+        self._need_signed_in()
+        self._refresh_tz()
+        fn = getattr(self.backend, "calendar_events", None)
+        if not fn:
+            raise RpcError("当前飞书连接不支持读取日历。", "unavailable")
+        start = datetime.now(self.tz) if self.tz is not None else datetime.now().astimezone()
+        raw = str(args.get("start") or "").strip()
+        if raw:
+            when = _parse_when(raw, self.tz)
+            if when is None:
+                raise RpcError("start is not a date (YYYY-MM-DD) or a time (RFC3339): " + raw, "invalid_params")
+            start = when
+        end = start + timedelta(days=self._bounded_int(args.get("days"), 7, 1, 90))
+        raw = str(args.get("end") or "").strip()
+        if raw:
+            when = _parse_when(raw, self.tz)
+            if when is None:
+                raise RpcError("end is not a date (YYYY-MM-DD) or a time (RFC3339): " + raw, "invalid_params")
+            end = when
+        if end <= start:
+            raise RpcError("end must be after start.", "invalid_params")
+        limit = self._bounded_int(args.get("limit"), 100, 1, 500)
+        try:
+            events = fn(int(start.timestamp()), int(end.timestamp()), limit) or []
+        except RateLimitedError as e:
+            raise RpcError("飞书日历接口限流中，请稍后重试。", "rate_limited") from e
+        except Exception as e:
+            expired = getattr(self.backend, "Expired", None)
+            if isinstance(expired, type) and isinstance(e, expired):
+                raise RpcError("飞书登录已过期，请重新扫码登录。", "not_signed_in") from e
+            raise RpcError("The calendar did not answer; try again later.", "unavailable") from e
+        lines = []
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            all_day = bool(ev.get("all_day"))
+            line = "\t".join([
+                str(ev.get("id") or ""),
+                str(ev.get("title") or ""),
+                _when_label(_parse_int(ev.get("start")), all_day, self.tz),
+                _when_label(_parse_int(ev.get("end")), all_day, self.tz),
+            ])
+            calendar = str(ev.get("calendar") or "").strip()
+            if calendar:
+                line += "\t" + calendar
+            url = str(ev.get("url") or "").strip()
+            if url:
+                line += "\t" + url
+            lines.append(line)
+        return "\n".join(lines) or "No events in that window."
+
     def _tool_thread(self, args):
         chat = _required(args, "chat")
         thread_id = _required(args, "thread_id")
@@ -3472,14 +3748,37 @@ class Connector:
             targets.append((ident, _title(chat_row)))
         return row, targets
 
+    def _require_group_for_at_all(self, chat, enabled):
+        if not enabled:
+            return
+        try:
+            info = self.backend.chat_info(chat) or {}
+        except Exception as e:
+            raise RpcError("无法确认这是群聊；@所有人 只允许用于已确认的群聊，本次没有构造确认卡或发送消息。", "cannot_send") from e
+        kind = info.get("kind") or ("dm" if info.get("chat_kind") == "dm" else "group" if info.get("chat_kind") == "group" else "")
+        if not kind and info.get("scope") == "group":
+            kind = "group"
+        if not kind:
+            raise RpcError("无法确认这是群聊；@所有人 只允许用于已确认的群聊，本次没有构造确认卡或发送消息。", "cannot_send")
+        if kind != "group":
+            raise RpcError("@所有人 只能用于群聊或话题群，不能用于私聊；本次没有构造确认卡或发送消息。", "invalid_params")
+
     def _edit_target(self, args):
         self._need_signed_in()
         chat, mid, text = _required(args, "chat"), _required(args, "message_id"), _required(args, "text")
-        mentions = _mentions(args, text)
+        text, at_all = _action_text(args, text)
+        self._require_group_for_at_all(chat, at_all)
+        mentions = _mentions(args, text, at_all)
         row = self._same_chat_message(chat, mid)
         if not row or not row["mine"] or row["type"] == "SYSTEM" or row.get("recalled"):
             raise RpcError("只能编辑本人发出且未撤回的已知消息。", "invalid_params")
-        return row, text, mentions
+        return row, text, mentions, at_all
+
+    def _replay_existing_claim(self, key):
+        """Replay a completed or uncertain request before live destination verification."""
+        if not self.store.claimed(key):
+            return False, ""
+        return True, self._claim(key)
 
     def _pin_target(self, args):
         self._need_signed_in()
@@ -3598,13 +3897,14 @@ class Connector:
     def actions_describe(self, p):
         name, args = p.get("name"), p.get("args") or {}
         if name == "larkx_edit":
-            row, text, _ = self._edit_target(args)
+            row, text, _, at_all = self._edit_target(args)
             chat_row = self.store.chat(row["chat"]) or {}
             title = _title(chat_row)
+            warning = AT_ALL_CONFIRM_LINE if at_all else ""
             return {
                 "action": {"name": name, "visible": title},
-                "summary": "以你的身份编辑『%s』里你发出的消息。\n原内容：%s\n\n修改后（全文）：\n%s" % (
-                    title, (row["text"] or "")[:120], text),
+                "summary": "以你的身份编辑『%s』里你发出的消息。\n%s原内容：%s\n\n修改后（全文）：\n%s" % (
+                    title, warning, (row["text"] or "")[:120], text),
                 "preview": self._edit_preview(row, chat_row, title, text, args),
             }
         if name == "larkx_forward":
@@ -3641,6 +3941,7 @@ class Connector:
                 title, verb, row["sender_name"] or UNKNOWN_SENDER, local_time(row["at"]), (row["text"] or "")[:200])
             return {"action": {"name": name, "visible": title}, "summary": summary}
         text, specs = _content(args)
+        text, at_all = _action_text(args, text)
         quoted = ""
         reply_to = ""
         reply_preview = ""
@@ -3651,6 +3952,7 @@ class Connector:
             row = self.store.chat(chat) or {}
             kind = row.get("kind") or "group"
             title = row.get("name") or (DM_UNKNOWN if kind == "dm" and row else chat)
+            self._require_group_for_at_all(chat, at_all)
             if kind == "dm" and not row.get("name"):
                 where = "这个私聊里的对方（还不知道是谁）"
             else:
@@ -3663,6 +3965,8 @@ class Connector:
                 reply_to, reply_preview, quote_trunc, quote_runes = self._quoted_preview(args["reply_to"])
         elif name == "larkx_send_dm":
             user = _required(args, "user")
+            if _at_all_arg(args):
+                raise RpcError("@所有人 不能用于私聊；请改用群聊的 larkx_send。", "invalid_params")
             title = self.store.name(user) or user
             where = "『%s』一个人" % title
             target = "%s〔私聊〕" % title
@@ -3670,8 +3974,9 @@ class Connector:
         else:
             raise RpcError("没有这个操作：%s" % name)
         mentions = _preview_mentions(args)
+        warning = AT_ALL_CONFIRM_LINE if at_all else ""
         if not specs:
-            summary = "以你本人的身份发飞书消息\n发给：%s\n%s内容（全文）：\n%s" % (target, quoted, text)
+            summary = "以你本人的身份发飞书消息\n发给：%s\n%s%s内容（全文）：\n%s" % (target, quoted, warning, text)
             preview = self._preview_common(
                 name, "send", text,
                 target_name=target_name, target_id=target_id, target_kind=target_kind,
@@ -3687,7 +3992,7 @@ class Connector:
         lines.append("按%s的顺序发，每样各是一条消息" % "、".join(order) if len(order) > 1 else "只发这一条消息")
         # The text comes last, as without media: nothing it says can pass for a line above it.
         body = "内容（全文）：\n%s" % text if text else "内容：没有文字"
-        summary = "以你本人的身份发飞书消息\n发给：%s\n%s%s\n%s" % (target, quoted, "\n".join(lines), body)
+        summary = "以你本人的身份发飞书消息\n发给：%s\n%s%s%s\n%s" % (target, quoted, warning, "\n".join(lines), body)
         preview = self._preview_common(
             name, "send", text,
             target_name=target_name, target_id=target_id, target_kind=target_kind,
@@ -3749,7 +4054,13 @@ class Connector:
         key = "action:" + request_id
         if name == "larkx_edit":
             with self._session_lock:
-                row, text, mentions = self._edit_target(args)
+                _required(args, "chat")
+                mid = _required(args, "message_id")
+                _required(args, "text")
+                replayed, done = self._replay_existing_claim(key)
+                if replayed:
+                    return {"text": done, "message_ref": mid}
+                row, text, mentions, at_all = self._edit_target(args)
                 done = self._claim(key)
                 if done:
                     return {"text": done, "message_ref": row["id"]}
@@ -3758,7 +4069,10 @@ class Connector:
                     self.store.release_send(key)
                     raise RpcError("当前飞书连接不支持编辑消息。")
                 try:
-                    ok = edit_fn(row["chat"], row["id"], text, mentions=mentions)
+                    edit_kwargs = {"mentions": mentions}
+                    if at_all:
+                        edit_kwargs["at_all"] = True
+                    ok = edit_fn(row["chat"], row["id"], text, **edit_kwargs)
                 except SendRejectedError as e:
                     self.store.release_send(key)
                     raise RpcError("飞书拒收了这条编辑（%s）。" % e) from e
@@ -3913,17 +4227,24 @@ class Connector:
         if name == "larkx_send":
             chat = _required(args, "chat")
             text, specs = _content(args)
-            mentions = _mentions(args, text)
+            text, at_all = _action_text(args, text)
+            replayed, done = self._replay_existing_claim(key)
+            if replayed:
+                return _send_action_result(done)
+            self._require_group_for_at_all(chat, at_all)
+            mentions = _mentions(args, text, at_all)
             reply_in_thread = _reply_in_thread(args)
             if not specs:
-                return _send_action_result(self._send_once(key, chat, text, args.get("reply_to"), mentions,
+                return _send_action_result(self._send_once(key, chat, text, args.get("reply_to"), mentions, at_all,
                                                            reply_in_thread=reply_in_thread))
             self._need_signed_in()
             media, card = self._confirmed(name, args, specs, key)
             return _send_action_result(self._claim(key) or self._send(key, chat, text, args.get("reply_to"), mentions,
-                                                                    media, card, reply_in_thread=reply_in_thread))
+                                                                    media, card, at_all, reply_in_thread=reply_in_thread))
         if name == "larkx_send_dm":
             self._need_signed_in()
+            if _at_all_arg(args):
+                raise RpcError("@所有人 不能用于私聊；请改用群聊的 larkx_send。", "invalid_params")
             user = _required(args, "user")
             text, specs = _content(args)
             media, card = self._confirmed(name, args, specs, key) if specs else ([], None)
@@ -3987,9 +4308,10 @@ class Connector:
         with self._session_lock:
             return transport.send(self, p)
 
-    def _send_once(self, key, chat, text, reply_to, mentions=(), reply_in_thread=None):
+    def _send_once(self, key, chat, text, reply_to, mentions=(), at_all=False, reply_in_thread=None):
         self._need_signed_in()
-        return self._claim(key) or self._send(key, chat, text, reply_to, mentions, reply_in_thread=reply_in_thread)
+        return self._claim(key) or self._send(key, chat, text, reply_to, mentions, at_all=at_all,
+                                              reply_in_thread=reply_in_thread)
 
     def _claim(self, key):
         """Takes key for one send: "" when it is this one's to do, else what the first one ended with."""
@@ -4000,7 +4322,7 @@ class Connector:
             return result
         raise RpcError(_UNKNOWN_SEND)
 
-    def _send(self, key, chat, text, reply_to, mentions=(), media=(), card=None, reply_in_thread=None):
+    def _send(self, key, chat, text, reply_to, mentions=(), media=(), card=None, at_all=False, reply_in_thread=None):
         root = reply_to or None
         if reply_to and reply_in_thread is not False:
             quoted = self.store.message(reply_to) or {}
@@ -4023,7 +4345,10 @@ class Connector:
         sent = []
         if text:
             try:
-                msg_id = self.backend.send(chat, text, root, mentions=mentions, **thread_kwargs)
+                send_kwargs = dict(thread_kwargs)
+                if at_all:
+                    send_kwargs["at_all"] = True
+                msg_id = self.backend.send(chat, text, root, mentions=mentions, **send_kwargs)
             except SendRejectedError as e:
                 self._log("send rejected: %s" % e)
                 self.store.release_send(key)
@@ -4492,6 +4817,8 @@ class Connector:
         out = {"id": m["id"], "at": rfc3339(m["at"]), "sender": {"id": m["sender"], "name": m["sender_name"]}}
         if m["mine"]:
             out["mine"] = True
+        if m.get("recalled"):
+            out["recalled"] = True
         media = [_thread_media(m["id"], x) for x in m["media"]]
         if media:
             out["media"] = media
@@ -4523,8 +4850,21 @@ class Connector:
         m = self.store.message(parts[1])
         if m is None:
             raise RpcError("没有这个附件")
+        entry = next((x for x in m["media"] if x.get("key") == parts[2]), None)
+        cover = False
+        if entry is None:
+            entry = next((x for x in m["media"] if x.get("cover") == parts[2]), None)
+            cover = entry is not None
+        entry = entry or {}
         mime, data = self.backend.download(m["id"], m["chat"], parts[2], most)
-        return {"mime": mime, "data": base64.b64encode(data).decode()}
+        if cover:
+            # The entry describes its video; the cover ref itself is a picture, so a non-image header (or the
+            # video's own MIME) is not its hint.
+            header = mime_type(mime)
+            served = media_mime("image", data, "", header if header.startswith("image/") else "")
+        else:
+            served = media_mime(entry.get("kind") or "", data, entry.get("mime") or "", mime)
+        return {"mime": served, "data": base64.b64encode(data).decode()}
 
     # archive
 
@@ -4904,48 +5244,121 @@ class Connector:
             out["more"] = False
         return out
 
-    # items (docs / wiki discovery for Persona knowledge base)
+    # items (docs / wiki / calendar discovery for Persona knowledge base)
 
     def items_list(self, _):
-        """Return recent Feishu cloud docs and Wiki items for Persona's knowledge base."""
+        """Return recent Feishu cloud docs, Wiki and calendar items for Persona's knowledge base."""
         if not self._signed_in:
             return {"items": []}
+        items = []
         search_fn = getattr(self.backend, "search_docs", None)
-        if not search_fn:
-            return {"items": []}
+        if search_fn:
+            try:
+                res = search_fn("", limit=30) or {}
+            except Exception as e:
+                self._log("listing doc items failed: %s" % type(e).__name__)
+                res = {}
+            me = str(self._account_id or "")
+            seen = set()
+            for h in res.get("hits") or []:
+                token = str(h.get("token") or "").strip()
+                title = str(h.get("title") or "").strip()
+                if not token or not title or token in seen:
+                    continue
+                seen.add(token)
+                entry = {
+                    "kind": "docs",
+                    "id": token,
+                    "title": title,
+                    "canonical_key": "feishu_doc:" + token,
+                }
+                if h.get("url"):
+                    entry["url"] = h["url"]
+                at = float(h.get("update_at") or h.get("last_open_at") or 0)
+                if at > 0:
+                    entry["at"] = rfc3339(at)
+                signals = []
+                if me and str(h.get("owner_id") or "") == me:
+                    signals.append("authored")
+                if float(h.get("last_open_at") or 0) > 0:
+                    signals.append("viewed")
+                if signals:
+                    entry["signals"] = signals
+                items.append(entry)
         try:
-            res = search_fn("", limit=30) or {}
+            items.extend(self._calendar_items())
         except Exception as e:
-            self._log("listing doc items failed: %s" % type(e).__name__)
-            return {"items": []}
-        me = str(self._account_id or "")
-        items, seen = [], set()
-        for h in res.get("hits") or []:
-            token = str(h.get("token") or "").strip()
-            title = str(h.get("title") or "").strip()
-            if not token or not title or token in seen:
-                continue
-            seen.add(token)
-            entry = {
-                "kind": "docs",
-                "id": token,
-                "title": title,
-                "canonical_key": "feishu_doc:" + token,
-            }
-            if h.get("url"):
-                entry["url"] = h["url"]
-            at = float(h.get("update_at") or h.get("last_open_at") or 0)
-            if at > 0:
-                entry["at"] = rfc3339(at)
-            signals = []
-            if me and str(h.get("owner_id") or "") == me:
-                signals.append("authored")
-            if float(h.get("last_open_at") or 0) > 0:
-                signals.append("viewed")
-            if signals:
-                entry["signals"] = signals
-            items.append(entry)
+            self._log("listing calendar items failed: %s" % type(e).__name__)
         return {"items": items}
+
+    def _calendar_items(self):
+        """Calendar items for the knowledge base: busy occurrences from yesterday through 8 days ahead, then the
+        latest occurrences from the 90 days behind. Every occurrence is emitted under the one stable kind "events",
+        because the hub keys its records by (kind, id): an occurrence that changed kind as it aged would otherwise
+        leave a second record behind forever.
+
+        Calendar problems never cost the docs items: each read soft-fails to no items and logs only the error type.
+        """
+        fn = getattr(self.backend, "calendar_events", None)
+        if not fn or not callable(fn):
+            return []
+        self._refresh_tz()
+        now = time.time()
+        from_ts = int(now - CALENDAR_EVENTS_BEHIND_HOURS * 3600)
+        ahead = int(now + CALENDAR_EVENTS_AHEAD_DAYS * 86400)
+        items, seen = [], set()
+        # Read both ends of the window: one answer alone would drop the other end of a busy calendar.
+        for order in ("oldest", "newest"):
+            try:
+                events = self._calendar_call(fn, from_ts, ahead, CALENDAR_EVENTS_MOST, order)
+            except Exception as e:
+                self._log("listing calendar events failed: %s" % type(e).__name__)
+                continue
+            for ev in events:
+                if not isinstance(ev, dict):
+                    continue
+                event_id = str(ev.get("id") or "").strip()
+                title = str(ev.get("title") or "").strip()
+                start = _parse_int(ev.get("start"))
+                if not event_id or not title or not _kb_id(event_id) or event_id in seen:
+                    continue
+                if start < from_ts or start >= ahead:
+                    continue
+                seen.add(event_id)
+                items.append(_calendar_item("events", ev))
+        meetings_from = int(now - CALENDAR_MEETINGS_DAYS * 86400)
+        try:
+            meetings = self._calendar_call(fn, meetings_from, from_ts, CALENDAR_MEETINGS_MOST, "newest")
+        except Exception as e:
+            self._log("listing calendar meetings failed: %s" % type(e).__name__)
+            meetings = []
+        for ev in meetings:
+            if not isinstance(ev, dict):
+                continue
+            event_id = str(ev.get("id") or "").strip()
+            title = str(ev.get("title") or "").strip()
+            start = _parse_int(ev.get("start"))
+            if not event_id or not title or not _kb_id(event_id):
+                continue
+            if start < meetings_from or start >= from_ts or event_id in seen:
+                continue
+            seen.add(event_id)
+            items.append(_calendar_item("events", ev))
+        return items
+
+    def _calendar_call(self, fn, start, end, limit, order):
+        """Ask the backend for one end of a window; older backends take no order and answer oldest first."""
+        if order == "newest":
+            accepts_order = False
+            try:
+                params = list(inspect.signature(fn).parameters.values())
+                accepts_order = any(p.name == "order" or p.kind == p.VAR_KEYWORD for p in params)
+            except (TypeError, ValueError):
+                pass
+            if accepts_order:
+                return fn(start, end, limit, order=order) or []
+            return list(reversed(fn(start, end, limit) or []))
+        return fn(start, end, limit) or []
 
     def items_doc_title(self, p):
         """Resolve a Feishu/Lark document or Wiki link title read-only."""
@@ -5338,6 +5751,8 @@ def _kind_label(kind):
 
 def _preview_mentions(args):
     out = []
+    if _at_all_arg(args):
+        out.append(AT_ALL_NAME)
     for item in args.get("mentions") or []:
         if isinstance(item, dict):
             name = item.get("name")
@@ -5489,13 +5904,16 @@ def _mention_marks(m, me):
 
 def _message_line(m, owner_reactions=(), replies=None):
     """One larkx_messages / larkx_context line: prefixes message id, non-empty topic root/parent ids for reply_to,
-    thread reply count when known, and the signed-in user's own reaction keys when present."""
+    recalled=true for recalled messages, thread reply count when known, and the signed-in user's own reaction keys when
+    present."""
     msg_id = m.get("id") or ""
     root = m.get("root") or ""
     parent = m.get("parent") or ""
     meta = []
     if msg_id:
         meta.append("id=%s" % msg_id)
+    if m.get("recalled"):
+        meta.append("recalled=true")
     if root and root != "0" and root != msg_id:
         meta.append("root=%s" % root)
     if parent and parent != "0" and parent != root and parent != msg_id:
@@ -5513,11 +5931,29 @@ def _message_line(m, owner_reactions=(), replies=None):
 
 
 def _thread_media(msg_id, media):
-    out = {"kind": media.get("kind") or "file"}
-    if media.get("key"):
+    kind = media.get("kind") or "file"
+    out = {"kind": kind}
+    # The thread-media contract keeps Ref for pictures and static stickers: a video shows only its cover Thumb,
+    # and file and voice entries are descriptions (name, size, mime, duration) without a fetchable ref.
+    if media.get("key") and kind in ("image", "sticker"):
         out["ref"] = media_ref(msg_id, media["key"])
+    if media.get("cover"):
+        out["thumb"] = media_ref(msg_id, media["cover"])
     if media.get("name"):
         out["name"] = media["name"]
+    mime = mime_type(media.get("mime"))
+    if mime:
+        out["mime"] = mime
+    if isinstance(media.get("size"), int) and not isinstance(media["size"], bool) and media["size"] > 0:
+        out["size"] = media["size"]
+    duration = media.get("duration_ms")
+    if isinstance(duration, int) and not isinstance(duration, bool) and duration > 0:
+        # Whole seconds, rounded down, and at least 1 so a positive sub-second clip is not reported as 0.
+        out["duration"] = max(1, duration // 1000)
+    if media.get("kind") == "video":
+        width, height = media.get("cover_width"), media.get("cover_height")
+        if isinstance(width, int) and width > 0 and isinstance(height, int) and height > 0:
+            out["width"], out["height"] = width, height
     return out
 
 

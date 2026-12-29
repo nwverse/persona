@@ -378,7 +378,6 @@ Lives at the root of the extension package. Example (a connector for a fictional
 | `permissions` | No | See "Permissions" |
 | `tools` | No | Command-line programs it needs (#4507); the hub installs them in the extension's own directory and puts them on its `PATH`, see "Command-line programs (tools)"; requires `runtime` |
 | `auth` | No | `{title, description?, page?}`: the extension needs a sign-in (#4507); the program implements `auth.*`, see "Sign-in (auth)"; requires a `runtime` that speaks the protocol |
-| `host_integrations` | No | `[{id, version}]`: a configured host CLI integration, by its closed ID and a semantic-version range. At most one; requires an RPC runtime. The program calls `cli.call`, see "Host CLI integrations". This grants no shell, arbitrary command, write or credential access |
 | `upgrade` | No | `{backup?, prepare?, health_check?, writer_drain?}`: what the extension asks of the hub around an automatic upgrade (#15238). `backup`: `auto` (default) / `required`; `prepare`: the hub calls the installed program's `upgrade.prepare` before backing up its data; `health_check`: the hub calls the new program's `upgrade.health` once it is up; `writer_drain`: the program persists writes, cursors or a computer lease and must finish draining before its package is replaced. `prepare` and `health_check` require a runtime that speaks the protocol. `prepare`, storage, connector inbox/event/archive/action, channel, memory-source and node declarations, write/mixed MCP tools and mutating API routes imply `writer_drain`; see "Replacing a stateful writer". Every marketplace extension is backed up before an automatic upgrade whether or not it has this; see "Backup before an upgrade". Hubs from before this field read manifests strictly, so extensions using it ask for a newer hub in `engines` |
 
 Manifests are at most 256 KB and are read strictly: an unknown field at any level means it can't be installed (a misspelled `permission` is not silently ignored).
@@ -2967,29 +2966,6 @@ The extension guest-conversation probe still answers at the catalog path for sco
 access. The schemas for the full-access catalog and detail are in
 [`schema/wire/capabilities-catalog.schema.json`](../../schema/wire/capabilities-catalog.schema.json).
 
-### Host CLI integrations
-
-`tools` installs a program for an extension. `host_integrations` instead names a command-line integration that the owner has already configured on the manager. It is not an alternative way to write an executable or a shell command: the closed integration ID is resolved by the manager, and the extension gets no binary path, profile, configuration or credential.
-
-```json
-"host_integrations": [{"id": "lark-cli", "version": ">=1.0.72 <2.0.0"}]
-```
-
-The supported integration is `lark-cli`, configured by the manager's `lark.cli` section. The owner must additionally set `lark.cli.extensions: true`; without it every request is refused. A configured binary and the manager's effective profile stay in the manager. Installing or upgrading an extension with a newly declared integration requires consent. The integration is optional: a connector can continue serving its own transport when the CLI is unavailable, but must not pretend its auxiliary reads succeeded.
-
-An RPC-speaking program calls the hub with `cli.call`. It must name exactly one declared integration in its manifest; a missing declaration, disabled integration or incompatible installed version fails closed. Input is an object with one `operation` and the bounded fields below. The answer is `{integration, result}`.
-
-| Operation | Input | Result |
-| --- | --- | --- |
-| `auth_status` | None | `{logged_in, expired, user_name?}`; no app binding, tokens or profile configuration |
-| `chats` | `limit?` (0–50; 0 uses the adapter default) | The adapter's bounded chat list |
-| `messages` | `chat_id` or `thread`, `before?`, `limit?` (0–50) | A page of messages |
-| `search` | `query`, `kind`: `messages` / `chats` / `docs` / `people`, `limit?` | `{data}`: the adapter's read-only normalized result; at most 1 MiB |
-
-`query`, chat and thread identifiers and cursors have input bounds. Unknown operations, unsupported search kinds and extra input beyond these contracts are refused. Every invocation has the adapter's bounded timeout. Errors carry only a generic code and category (`permission_denied`, `unsupported`, `rate_limited`, `timeout`, `unavailable` or `invalid_params`): raw command lines, stderr, paths and configuration never enter logs or replies.
-
-This RPC is **read-only**. Message sends and other writes remain connector actions or gated assistant commands, with their existing confirmations. Go SDK programs can call `hub.Call(ctx, "cli.call", params, &result)`.
-
 ### Sign-in (auth)
 
 When an extension needs the user to sign in to some service (scan a QR code, device code, enter a token), the manifest has `auth` and the program implements three methods; the hub turns this into the extension's sign-in state, and every client signs in with the same UI (#4507).
@@ -4004,8 +3980,8 @@ The [source handler contract](source-api-handlers.md) defines the separate typed
 
 - `skills`: skill directories in the package (each with a `SKILL.md`). The hub brings them in `assistant.prepare` to the computer that runs the assistant (each skill's files only once per computer, after that only a digest;
   those the node reports as "missing" are brought again next time). The assistant's check of its directories every minute compares the skills' digests as well as the CLAUDE.md, so a skill that an upgrade changes reaches that computer within a minute even when the CLAUDE.md stays the same (#4256); other computers with an open conversation in the assistant's directory are checked the same way. The node puts them in `~/.persona/plugin-skills/<name>` and copies them into the assistant directory like built-in skills; the user's own skill with the same name takes precedence; they are removed from the assistant directory when the extension is disabled or uninstalled.
-  A skill named like a built-in that does not give way to extensions (`persona-office`) is not sent, with one exception: the
-  official office package's skill, which the hub sends with `granted` and which then takes the place of the built-in and of a
+  A skill named like a built-in that does not give way to extensions or a host-reserved name (`persona-office`) is not sent, with one exception: the
+  official office package's skill, which the hub sends with `granted` and which claims `persona-office` over any
   user's skill of that name (`docs/assistant/office.md` "From the office extension").
   In the skill list their source is `plugin`. One extension's skills total at most 8 MB.
   **Write a skill's approval wording tier-neutral**: a `SKILL.md` describes how to use its tools, what each write does and
@@ -4255,12 +4231,12 @@ skills; nothing else changes for them.
 - **Which Agents**: only Claude Code 2.1 and later started by Persona in herdr or Orca, the same as the built-in plugin.
   Codex, pi, opencode and Paseo Agents get none, nor do sessions the user opens themselves. The skills are not in the
   session skill catalog (`session.skills`), which reads only the Agent's own skill directories.
-- **Names**: a skill named like a built-in skill that does not give way to extensions (for example `persona-office`)
-  is left out, so the built-in keeps its name and its no-ask rule. Between extensions, the first in the registry's
+- **Names**: a skill named like a built-in skill that does not give way to extensions or a host-reserved name (for example `persona-office`)
+  is left out, so ungranted extensions cannot claim the name or inherit no-ask rules. Between extensions, the first in the registry's
   order keeps a name and the others' skill of that name is left out (logged). An extension's skill never gets a no-ask
-  rule: its commands ask like any other. The one exception is a built-in's place the host's own table grants
+  rule: its commands ask like any other. The one exception is a reserved name the host's own table grants
   (`assistantskills` `builtinRules`, not the manifest): the official office package's `persona-office`, with its
-  program `office`, takes the built-in's place (sent with `granted`), and that program runs without a card at the path
+  program `office`, is delivered with `granted`, and that program runs without a card at the path
   the node wrote it to; every other skill of the name is left out
   (`docs/assistant/office.md` "From the office extension").
 - **Delivery**: the manager sends each computer the whole set with `agent.skills.apply`
@@ -6264,12 +6240,55 @@ Extensions contribute `events` to subscribe to things happening on the hub. Thes
 | `todo.decision` | `id`, `title`, `thread?`, `decision`: a decision was written on a to-do (needs `todos.read`, see below; never of a to-do it is not shown) |
 | `leader.changed` | `id`, `title`, `project?`, `ended?`: a direction was made, retitled, filed under another project, ended or made current again (needs `leaders.read`, see "Leader events") |
 | `leader.report` | `id`, `leader`, `kind`, `todo`, `text`, `link?`, `at`: a direction's task reached its goal, needs the owner's decision or is stuck, or the direction reported progress (needs `leaders.read`) |
+| `phone.tools.ready` | `device_id`, `device_type`, `ready_at`, `event_id` when a physical device starts offering phone tools. Requires an explicit `device.relay:phone_tools_ready` grant. See [Phone tool readiness](#phone-tool-readiness). |
 | `placement.pending` | `plan_id`, `todo_id`, `batch_size`: one-way wake notification that a planned task is awaiting machine placement (needs `tasks.schedule`, granted by name only; carries no prompts or private fields and is never emitted for hidden privacy-space tasks) |
 | `lark.messages` | `binding`, `page`, `pages`, `total`, `messages`: batched metadata for new Lark messages committed to the sync outbox in a round (`messages[]` carries `chat_id`, `message_id`, `sender_open_id?`, `at`, `type?`, never message bodies; needs `lark.messages.read`, granted by name only; see "Lark message events") |
 
 SDK programs receive them in `Namespaces["event"]` (method name is the event name).
 
 An event listed with a scope (`extension.EventScopes`) needs one of its scopes besides the subscription: an extension subscribed without one is told nothing, and the hub's manifest check warns of it (`contributes.events: <topic> needs … under permissions.hub; a new install or an update without one is not told it`) without refusing the package. The grant is what counts, not the declaration; the legacy `hub_api` grant covers every scope in every scope, as on the routes, while hidden-space and private-card filtering still applies to every extension regardless of token or grant (legacy `hub_api`, `manager.json`-configured extensions, and `trust: owner` included; see "Never shown to extensions", #12216).
+
+### Phone tool readiness
+
+Extension authors can wait for a paired device to offer tools even when another app is already online. Include this
+fragment in the manifest and handle `event.phone.tools.ready` in the running program.
+
+```json
+{
+  "activation_events": ["on_startup"],
+  "permissions": {"hub": ["device.relay:phone_tools_ready"]},
+  "contributes": {"events": [{"id": "phones", "subscribe": ["phone.tools.ready"]}]}
+}
+```
+
+The owner must approve both the subscription and the exact named channel. Neither legacy full access nor another
+channel qualifies. The grant retains the usual relay rights on that channel alone. This event registers no relay
+endpoint and gives no permission to invoke phone tools or read their results. The manager applies the same grant
+check to [durable subscriptions](hostmodule/eventbus.md).
+
+| Field | Meaning |
+| --- | --- |
+| `device_id` | Opaque authenticated device credential ID, matching `device_sessions.device_id` and `phone_tools.credential_id`. Re-pairing can change it. The app's push ID is excluded. |
+| `device_type` | `iphone`, `ipad` or `android`. Filter by both ID and type to follow one device. |
+| `ready_at` | UTC timestamp in RFC 3339 format with optional fractional seconds, taken by the hub when it recognizes readiness. |
+| `event_id` | Opaque ID shared across deliveries of this transition. Deduplicate retries by this ID. |
+| `unlocked` | Reserved optional boolean, currently absent. Absence means unknown. Neither `client_hello` nor `register_phone` reports lock state. |
+
+A full-access device socket must explicitly report `simulator: false` and register at least one device-eligible
+`phone_*` tool beyond the runtime CLI. The hub uses this socket's `client_hello.os.name` for iOS and iPadOS.
+Both can use platform `ios` and push kind `iphone`. An ambiguous Apple registration waits for its OS declaration.
+Android can also identify itself with the registration platform. These are client declarations, without hardware
+attestation. Names, tool lists and tool data stay out of the event.
+
+The first eligible socket triggers delivery immediately, independently of session logging and asynchronous tool
+persistence. Replacements and parallel sockets share one episode. Withdrawing the last tool or losing the last
+eligible socket starts a ten-second grace period. A return within it continues the episode. A later return gets a
+new ID. This state is local to one hub process and resets on restart. Readiness does not guarantee foreground use,
+an unlocked screen, access to a particular tool, or success of a later call.
+
+Only connected managers advertising `phone_tools_ready` in their extension report receive the live signal.
+There is no hub replay for a disconnected manager. Upgrade the hub and manager before adding the subscription.
+An older manager may reject the unknown topic. A durable subscription can replay only events its manager received.
 
 ### Events that gained a scope (#19435)
 
@@ -6588,6 +6607,7 @@ Extensions add avatars to Persona: name, avatar image (multisize PNG, optional S
   remove other elements (`script`, `foreignObject`, `style`, `image`, `a`, `animate`…) with their content; remove `on*` attributes, external `href`s, `url()` other than `url(#…)`, `javascript:`, comments and DOCTYPE; reject entities; root must be `<svg>` with `viewBox` or width/height.
   Responses also carry `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox`; web renders through `<img>`.
 - **Cache**: as with avatar packages, clients cache by `rev` (including synthesized persona.json and sanitized SVG); file URLs with the current `?rev=` return `Cache-Control: private, max-age=31536000, immutable`.
+- **On-demand manager transport**: when the hub advertises `assistantwire.Hello.look_bundles`, `extensions.report` carries only lightweight `LookRef` descriptors (metadata, content digest, and tiered marker) without inline file bytes; the hub pulls each look's validated files on demand over `HubLookBundle` (`look.bundle`) and caches the opened package in memory by digest, while stripping any legacy inline `looks[].files` before persisting `hub.extensions_report`. Older hubs without `look_bundles` continue receiving inline `Report.looks` (see [rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibility.md#extension-look-bundles-49279)).
 - Installing, uninstalling, upgrading or disabling an extension with avatars broadcasts `personas`.
 
 **The selected avatar is stored on the hub** (setting `look`); one hub belongs to one person, and clients follow it: `PUT /api/v1/looks/current {"id"}`, broadcasting `look` on change.

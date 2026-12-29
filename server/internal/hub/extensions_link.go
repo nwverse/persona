@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/federation/voice"
+	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -75,6 +76,9 @@ type extLink struct {
 	// relays are the relay streams kept open to each manager between requests (extensions_relays.go).
 	relays               relayPools
 	webBundleOwnerProofs sync.Map // proof -> webBundleOwnerAdmission
+	looks                personas.LookCache[*personaPackage]
+	// Hub.mu serializes this event with phone registration and disconnect.
+	phoneReady taskcaps.PhoneReadiness[*client]
 }
 type keptAnswer struct {
 	header http.Header
@@ -111,7 +115,7 @@ func init() {
 		if old == nil || !slices.Equal(before.Features, after.Features) || !machineExtrasEqual(before.Machines, after.Machines) {
 			h.broadcastMachines()
 		}
-		h.looksReported(before.Looks, after.Looks) // the extensions' looks (looks.go)
+		h.looksReported(before, after) // the extensions' looks (looks.go)
 		if r.PushGradingDeclared {
 			h.reconcilePushGradingLayer(from, r.PushGradingExtensions)
 		}
@@ -139,6 +143,7 @@ const extReportStoreTimeout = deviceStoreTimeout
 // made in the bus loop. While a write is out, every report replaces the one pending behind it: N reports make at most
 // that write and one trailing write. A failure is logged and dropped, not retried in a loop; the next report tries.
 func (h *Hub) queueExtReportSave(r extwire.Report) {
+	r = personas.StripExtReportLooksForStore(r)
 	h.ext.saveMu.Lock()
 	h.ext.savePending = &r
 	if h.ext.saveRunning {
@@ -175,7 +180,7 @@ func (h *Hub) saveExtReports() {
 				return
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), extReportStoreTimeout)
-			err := h.store.PutSetting(ctx, extReportKey, *r)
+			err := h.store.PutSetting(ctx, extReportKey, personas.StripExtReportLooksForStore(*r))
 			cancel()
 			h.quiesce.end()
 			if err != nil {
@@ -445,6 +450,25 @@ func callExtensionManager(ctx context.Context, c buswire.Caller, method string, 
 		return err
 	}
 	return json.Unmarshal(reply, out)
+}
+
+// phoneReadyLocked runs on registration and on a late hello. Only the live
+// socket matters here. Storage and manager writes stay off the socket reader.
+func (h *Hub) phoneReadyLocked(c *client, platform string) {
+	physical := c.phonePhysical && !clientClosed(c) && !h.socketUnavailableLocked(c)
+	if event := h.ext.phoneReady.Register(c, c.device, c.osName(), platform, physical, c.phoneToolNames, time.Now(), randomHex); event != nil {
+		go h.emitPhoneToolsReady(event)
+	}
+}
+
+func (h *Hub) emitPhoneToolsReady(event map[string]string) {
+	for _, peer := range h.busRoster() {
+		if r := h.extReportOf(peer.ID); peer.Role == bus.RoleManager && r != nil && r.PhoneToolsReady {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			h.emitToExtensionsContext(ctx, peer.ID, "phone.tools.ready", event)
+			cancel()
+		}
+	}
 }
 
 // emitToExtensions tells manager owner's extensions something the hub saw about one of its sessions (agent.finished,

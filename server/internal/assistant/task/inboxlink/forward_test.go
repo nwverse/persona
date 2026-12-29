@@ -18,7 +18,7 @@ func TestForwardsLeaveClaimedCIFailures(t *testing.T) {
 	} {
 		ledgertest.Look(book).Items()[it.ID] = it
 	}
-	got := NewLinker(book).Forwards(func(*record.InboxItem, []string) bool { return true })
+	got := NewLinker(book).Forwards("", func(Subject) bool { return true })
 	if len(got) != 1 || got[0].Item().ID != "notified" {
 		t.Fatalf("%d items go to the task, want the connector's notification alone", len(got))
 	}

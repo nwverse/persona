@@ -187,7 +187,6 @@ type Options struct {
 	// RemoteImageCache is where the remote image route keeps the pictures it fetched (remoteimagehttp; a cache the
 	// directory of which may be deleted at any time); "" keeps them in no file (tests).
 	RemoteImageCache string
-	HealthCatalogDir string // Manager-owned directory for the optional public exercise library.
 	// DecisionScratchRoot is the manager-host directory whose images a decision may read when the request targets
 	// this manager. Production sets it under HostDataDir; "" disables the scratch allowance.
 	DecisionScratchRoot string
@@ -440,8 +439,9 @@ type Service struct {
 	born              time.Time // backgroundSignedOut distinguishes logins from before this boot.
 	pubMu             struct {
 		sync.Mutex
-		build sync.Mutex
-	} // build orders snapshots; Mutex orders card reconciliation.
+		build  sync.Mutex
+		sender fleetinventory.SnapshotPublisher
+	} // build orders snapshots; Mutex orders card reconciliation; sender delivers RPCs lock-free.
 	seq                 uint64
 	urgentcallComponent atomic.Pointer[urgentcall.Component]
 	// calls are the calls going on now on the owner's devices (live_calls.go).
@@ -827,7 +827,6 @@ func New(o Options) *Service {
 	s.fleet.telemetry = tooltelemetry.New(s.id, func() tooltelemetry.Database { return tooltelemetry.DatabaseOf(s.store()) }, s.logf).WithToolBudgets(func(ctx context.Context) assistantwire.ToolBudgets { return s.settings(ctx).ToolBudgets })
 	s.prefs.mcpLanguage = s.toolLanguage(context.Background())
 	s.commandGate = commandgate.New(commandGateHost{s}, s.mcpChanges.Notify)
-	s.expireSupervisionHolds(context.Background(), time.Now())
 	// The kept old keys too while a rotation keeps them (keyrotate.go).
 	s.models().SetModelsSecret(secretkey.NewWithFallback(o.SecretKey))
 	convpins.ArchiveRoutes(s.handle, validSessionID, func(ctx context.Context, id string, on bool) error {
@@ -981,6 +980,7 @@ func New(o Options) *Service {
 	wireCoreComponents(s)
 	// Core routes form the reserved namespace for module routes. Runtime module access starts only after New returns.
 	s.loadModules(o.Modules, o.ModulesOff)
+	s.expireSupervisionHolds(context.Background(), time.Now())
 	return s
 }
 
@@ -1102,10 +1102,11 @@ func (s *Service) owner(ctx context.Context) string {
 
 // hello is the hub's answer to manager.hello (Hub.Hello); an error or nil hub leaves it empty.
 func (s *Service) hello(ctx context.Context) Hello {
-	if s.hub == nil {
+	hub := s.currentHub()
+	if hub == nil {
 		return Hello{}
 	}
-	h, err := s.hub.Hello(ctx)
+	h, err := hub.Hello(ctx)
 	if err != nil {
 		s.logf("assistant: hello: %v", err)
 		rejectTodoListCache(ctx)
@@ -1732,17 +1733,17 @@ func (s *Service) broadcastEvent(ctx context.Context, ev any) {
 }
 
 // publish reports the whole snapshot (manager.snapshot) after a change.
-func (s *Service) publish(ctx context.Context) { s.publishSnapshot(ctx, true) }
-func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
+func (s *Service) publish(ctx context.Context)                 { s.publishSnapshot(ctx, true) }
+func (s *Service) publishSnapshot(ctx context.Context, d bool) { s.publishSnapshotMode(ctx, d, false) }
+func (s *Service) publishSnapshotMode(ctx context.Context, directions, force bool) {
 	s.seedFleetSessionViews(fleetinventory.WithDeferredSeedTagRefresh(ctx))
-	// A first load of the to-dos or the work writes, and a write publishes: it runs here, never under pubMu.build.
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		s.logf("assistant: snapshot: to-dos: %v", err)
 	}
 	s.loadWorkReport(ctx)
 	pre := s.prefs.profile.Preload(ctx, s.store, withProfileDigest, s.logf)
 	s.pubMu.build.Lock()
-	snap := s.snapshotWith(ctx, pre)
+	snap, slim := s.snapshotWith(ctx, pre), s.hello(ctx).SlimSnapshot
 	s.pubMu.Lock()
 	snap = s.addSnapshotCards(ctx, snap)
 	s.seq++
@@ -1751,16 +1752,18 @@ func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
 	if finishFleet != nil {
 		snap.Interactions = nil
 	} else if s.fleetOn() {
-		// A stale sequence skips the fleet update, but the seed may still have marked machines for refresh.
 		finishFleet = s.refreshUnknownTagMachines
 	}
 	if directions {
 		s.directionTreeSoon()
 	}
-	_, err := s.currentHub().Snapshot(ctx, snap)
+	ticket := s.pubMu.sender.Enqueue(fleetinventory.SlimSnapshot(snap, slim), force)
 	s.pubMu.Unlock()
 	s.pubMu.build.Unlock()
-	if err != nil && !errors.Is(err, ErrStaleSnapshot) {
+	if err := s.pubMu.sender.Deliver(ctx, ticket, func(ctx context.Context, out Snapshot) error {
+		_, err := s.currentHub().Snapshot(ctx, out)
+		return err
+	}); err != nil && !errors.Is(err, ErrStaleSnapshot) {
 		s.logf("assistant: snapshot: %v", err)
 	}
 	if finishFleet != nil {
@@ -1772,7 +1775,7 @@ func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
 	}
 }
 func (s *Service) Resync(ctx context.Context) {
-	s.publish(ctx)
+	s.publishSnapshotMode(ctx, true, true)
 	s.fleet.sidebar.PublishObserved(s.managerIdentity(), func(event assistantwire.SidebarEvent) {
 		s.broadcastEvent(ctx, assistantwire.SidebarEvent{Type: "assistant_settings", Manager: event.Manager, Sidebar: event.Sidebar})
 	})
@@ -1989,6 +1992,7 @@ func (s *Service) turnStartedObserved(ctx context.Context, r SessionRef, newTurn
 // TurnEnded: a task's agent may be done (in the background: it waits for the agents to settle), an agent's turn is
 // triaged; a new conversation is named after its first turn.
 func (s *Service) TurnEnded(ctx context.Context, r SessionRef) {
+	ctx = s.observeEnd(ctx, r.MachineID, time.Now())
 	s.todoListResponses.sessions.Invalidate(r.MachineID)
 	s.clearDeliveryFollowupTurn(r.SessionID)
 	s.a2aRecipientIdle(ctx, a2aRef{r.MachineID, r.SessionID})
@@ -1997,9 +2001,15 @@ func (s *Service) TurnEnded(ctx context.Context, r SessionRef) {
 		s.autonomyEngine().ClearExternalDataTurnOnTurnEnded(s.canonical(r.MachineID), r.SessionID)
 	}
 	meeting := s.meetingHooks().TurnEnded(r.MachineID, r.SessionID)
-	if !meeting && ctx.Value(supervisionEndKey{}) == nil {
-		end := s.remedyTurnEnded(ctx, r.SessionID)
-		ctx = context.WithValue(ctx, supervisionEndKey{}, end)
+	if !meeting {
+		end, known := ctx.Value(supervisionEndKey{}).(supervisionEnd)
+		if !known {
+			end = s.remedyTurnEnded(ctx, r.SessionID)
+		}
+		end.resolved(func(done supervisionEnd) {
+			s.turnEnded(context.WithValue(ctx, supervisionEndKey{}, done), r, false)
+		})
+		return
 	}
 	s.turnEnded(ctx, r, meeting)
 }

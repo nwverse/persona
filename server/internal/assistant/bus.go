@@ -165,6 +165,7 @@ func (b *BusHub) CallRing(ctx context.Context, c assistantwire.CallRing) (assist
 }
 
 type busEvent struct {
+	end    *endObservation
 	name   string
 	params json.RawMessage
 	conn   uint64 // the connection it came on (BusHub.conns as it was read)
@@ -587,6 +588,7 @@ func (b *BusHub) afterHelloStageB(ctx context.Context, conn uint64, svc *Service
 	reported.seal()
 	b.status.AfterHello(ctx, liveStatus)
 	if svc != nil {
+		svc.pubMu.sender.Reset()
 		svc.workReconnected() // turns that ended while it was away are looked for at the next tick (agents_work.go)
 		go func() {
 			if b.client.Wait(ctx) == nil && conn == b.conns.Load() {
@@ -602,7 +604,7 @@ func (b *BusHub) afterHelloStageB(ctx context.Context, conn uint64, svc *Service
 		}()
 		go svc.channelsReconnected(context.WithoutCancel(ctx))
 		go svc.kernel.Helloed(context.WithoutCancel(ctx))
-		if h.SessionsPatch {
+		if h.SessionsPatch || h.ArchivedPatch {
 			svc.fleet.sentMu.Lock()
 			svc.fleet.sent.Reset()
 			svc.fleet.sentMu.Unlock()
@@ -1448,7 +1450,12 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		if err := decode(&p); err != nil {
 			return err
 		}
-		go s.TurnEnded(ctx, p)
+		if ev.end != nil {
+			obs := *ev.end
+			obs.machine = p.MachineID
+			ctx = context.WithValue(ctx, endObservationKey{}, obs)
+		}
+		go s.TurnEnded(s.observeEnd(ctx, p.MachineID, time.Now()), p)
 	case assistantwire.EventSessionsChanged:
 		var p DeviceSessions
 		if err := decode(&p); err != nil {
@@ -1525,7 +1532,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		if ev.conn == 0 || ev.conn == b.conns.Load() {
 			go s.Resync(ctx)
 		}
-	case assistantwire.EventFleetSessionsResync:
+	case assistantwire.EventFleetSessionsResync, assistantwire.EventFleetArchivedResync:
 		if ev.conn == 0 || ev.conn == b.conns.Load() {
 			s.FleetEvent(ctx, ev.name, ev.params)
 		}
