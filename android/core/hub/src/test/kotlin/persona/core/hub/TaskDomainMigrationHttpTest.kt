@@ -375,13 +375,16 @@ class TaskDomainMigrationHttpTest {
                 "/api/v1/tasks" -> when {
                     upgraded && request.requestUrl?.queryParameter("filter") == "closed" -> {
                         closedCalls++
-                        if (closedCalls == 1) {
-                            json(
-                                """{"tasks":[{"id":"hist","done_at":"2026-12-01T00:00:00Z"}],"next_cursor":"new-next"}""",
+                        when (closedCalls) {
+                            1 -> json(
+                                """{"tasks":[{"id":"hist1","done_at":"2026-12-01T00:00:00Z"}],"next_cursor":"new-next"}""",
                                 ownerRows = true,
                             )
-                        } else {
-                            json("""{"tasks":[]}""", ownerRows = true)
+                            2 -> json(
+                                """{"tasks":[{"id":"hist2","done_at":"2026-11-30T00:00:00Z"}]}""",
+                                ownerRows = true,
+                            )
+                            else -> json("""{"tasks":[]}""", ownerRows = true)
                         }
                     }
                     upgraded -> json("""{"tasks":[]}""", ownerRows = true)
@@ -404,13 +407,28 @@ class TaskDomainMigrationHttpTest {
             features.value = setOf("todo_revision", "tasks_contracts_v1")
             val requestsBeforeUpgrade = seen.size
 
-            // The legacy cursor must not be replayed against the task history endpoint, and the old revision probe
-            // must not run before the new list is fetched.
-            val history = api.todoHistory(TodoHistoryCursor(null, "old-cursor"))
-            assertEquals(listOf("hist"), history.todos.map { row -> row.id })
-            val historyRequest = seen.last { it.path.startsWith("/api/v1/tasks") }
-            assertEquals("closed", historyRequest.path.substringAfter("filter=", "").substringBefore("&"))
-            assertFalse(historyRequest.path.contains("cursor="))
+            // The legacy cursor must not be replayed against the task history endpoint: the first page restarts
+            // from scratch and issues a new cursor.
+            val firstPage = api.todoHistory(TodoHistoryCursor(null, "old-cursor"))
+            assertEquals(listOf("hist1"), firstPage.todos.map { row -> row.id })
+            assertEquals("new-next", firstPage.nextCursor)
+            val firstHistoryRequest = seen.last { it.path.startsWith("/api/v1/tasks") }
+            assertEquals("closed", firstHistoryRequest.path.substringAfter("filter=", "").substringBefore("&"))
+            assertFalse(firstHistoryRequest.path.contains("cursor="))
+
+            // The Core-issued cursor is honored on the next page even though the cached ledger is still legacy:
+            // otherwise the first page would be re-read and its cursor repeated, dropping older history.
+            val secondPage = api.todoHistory(TodoHistoryCursor(null, requireNotNull(firstPage.nextCursor)))
+            assertEquals(listOf("hist2"), secondPage.todos.map { row -> row.id })
+            assertNull(secondPage.nextCursor)
+            val secondHistoryRequest = seen.last {
+                it.path.startsWith("/api/v1/tasks") && it.path.contains("cursor=new-next")
+            }
+            assertEquals("new-next", secondHistoryRequest.path.substringAfter("cursor=", "").substringBefore("&"))
+            assertEquals(
+                listOf("hist1", "hist2"),
+                (firstPage.todos + secondPage.todos).map { it.id },
+            )
             assertTrue(
                 seen.drop(requestsBeforeUpgrade).none { it.path.startsWith("/api/v1/todos") },
             )
@@ -474,6 +492,78 @@ class TaskDomainMigrationHttpTest {
             assertTrue(seen.any { it.method == "GET" && it.path == "/api/v1/tasks/old1" })
             assertTrue(seen.any { it.method == "PATCH" && it.path == "/api/v1/tasks/old1" })
             assertTrue(seen.none { it.path.startsWith("/api/v1/todos/") })
+        }
+    }
+
+    @Test fun declaredContractsWithoutOwnerRowsKeepsLegacyRevisionValidation() = runBlocking {
+        // v0.18-v0.22 advertise tasks_contracts_v1 but never honor include=owner_rows, so the list falls back to
+        // the legacy ledger. That post-declaration fallback is authoritative and must keep revision/304 behavior.
+        val features = MutableStateFlow(setOf("todo_revision", "tasks_contracts_v1"))
+        var legacyListCalls = 0
+        val (server, seen) = RecordingServer { request ->
+            when (path(request)) {
+                "/api/v1/tasks" -> json("""{"tasks":[]}""") // no owner_rows marker
+                "/api/v1/todos" -> {
+                    legacyListCalls++
+                    json("""{"todos":[{"id":"old1","title":"Old"}]}""")
+                        .setHeader("X-Persona-Todos-Revision", "rev-old")
+                }
+                "/api/v1/todos/revision" -> {
+                    val response = MockResponse().setHeader("X-Persona-Todos-Revision", "rev-old")
+                    if (request.getHeader("If-None-Match") == "rev-old") response.setResponseCode(304)
+                    else response.setBody("""{"revision":"rev-new"}""")
+                    response
+                }
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it, features)
+            api.todoList()
+            assertEquals(1, legacyListCalls)
+
+            val beforeSecond = seen.size
+            api.todoList()
+
+            assertEquals("the legacy ledger must not be refetched wholesale", 1, legacyListCalls)
+            val secondRound = seen.drop(beforeSecond)
+            assertEquals(1, secondRound.size)
+            assertEquals("/api/v1/todos/revision", secondRound.single().path)
+            assertTrue(secondRound.none { it.path.startsWith("/api/v1/tasks") })
+            assertTrue(secondRound.none { it.path.startsWith("/api/v1/todos?") })
+        }
+    }
+
+    @Test fun staleLegacyMarkProbesOnceThenWritesLegacyWithoutReProbing() = runBlocking {
+        // The legacy mark was read before the contracts hello. The first write reads the new detail once; a real
+        // router miss confirms the legacy home, and later writes reuse that confirmation instead of probing again.
+        val features = MutableStateFlow(setOf("todo_revision"))
+        var upgraded = false
+        val (server, seen) = RecordingServer { request ->
+            when {
+                path(request) == "/api/v1/tasks" -> json("""{"tasks":[]}""")
+                path(request) == "/api/v1/todos" -> json(
+                    """{"todos":[{"id":"old1","title":"Old"}]}""",
+                ).setHeader("X-Persona-Todos-Revision", "rev-old")
+                upgraded && request.method == "GET" && path(request) == "/api/v1/tasks/old1" ->
+                    error(404, "not_found", "Not Found")
+                path(request) == "/api/v1/todos/old1" && request.method == "PATCH" ->
+                    json("""{"todo":{"id":"old1","title":"Renamed"}}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it, features)
+            api.todoList()
+            upgraded = true
+            features.value = setOf("todo_revision", "tasks_contracts_v1")
+
+            assertEquals("Renamed", api.patchTodo("old1", title = "Renamed").title)
+            assertEquals("Renamed", api.patchTodo("old1", title = "Renamed").title)
+
+            assertEquals(1, seen.count { it.method == "GET" && it.path == "/api/v1/tasks/old1" })
+            assertEquals(2, seen.count { it.method == "PATCH" && it.path == "/api/v1/todos/old1" })
+            assertTrue(seen.none { it.method == "PATCH" && it.path.startsWith("/api/v1/tasks/") })
         }
     }
 
