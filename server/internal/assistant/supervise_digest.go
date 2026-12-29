@@ -374,6 +374,9 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 		if to == here.BackgroundSupervisor && to != here.Main && g.Kind != sigAgentSendReplies {
 			to, g = s.applyBackgroundBreaker(ctx, here, to, g, now)
 			if to == "" {
+				if g.NotBefore.After(now) {
+					wait = append(wait, g)
+				}
 				continue
 			}
 		}
@@ -474,6 +477,9 @@ func (s *Service) routeTo(ctx context.Context, here Settings, g superviseSignal,
 		}
 	}
 	if to != here.Main && !there(to) {
+		if s.independentFollowup(here, g) {
+			return ""
+		}
 		to = here.Main
 	}
 	if to == "" {
@@ -875,7 +881,7 @@ func digestRelayMsg(kept []superviseSignal, now time.Time) relayMsg {
 // directRelayBlocked reports whether msg can't go into conversation to directly now and has to queue instead: c is
 // the node's session for to (listed: it has one).
 func (s *Service) directRelayBlocked(ctx context.Context, machine string, c proto.Session, listed bool, to string, msg relayMsg) bool {
-	return !listed || c.Starting || s.conversationExecutionView(machine, to, c, false).SuppressDirectSend() || supervisequeue.HoldForSession(&c, msg.Tool == superviseTool, msg.Continuation) ||
+	return !listed || c.Starting || s.conversationExecutionView(machine, to, c, false).SuppressDirectOrYield(msg.Interject || c.Status == proto.StatusWorking, func() bool { return s.convswitch().YieldsToPendingBatch(to) }) || supervisequeue.HoldForSession(&c, msg.Tool == superviseTool, msg.Continuation) ||
 		s.relayReplacing(to) || s.relayHasUnresolvedSupervision(to) || !msg.fromPerson() && s.refusalClosesRow(machine, c) || s.logicalHistory().DirectionClearInProgress(ctx, machine, to) ||
 		!msg.Interject && (c.Status == proto.StatusWorking || s.relayWaits(to, msg))
 }

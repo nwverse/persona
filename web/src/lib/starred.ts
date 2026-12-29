@@ -3,12 +3,13 @@ import { t } from "../i18n";
 import { toast } from "../ui/atoms";
 import { api, ApiError, credentialOwner, errorText, fullItem, getToken, subscribeCredentialOwner } from "./api";
 import { chosenManager, defaultKnown, onDefaultManager, onManagerChoice, shownManager, stampedHeaders } from "./manager-choice";
-import { setStarredRows, starKey, starProof, type Star, type StarInput, type StarSource } from "./starred-rows";
+import { numericInputID, setStarredRows, starKey, starProof, type Star, type StarInput, type StarSource } from "./starred-rows";
+import { starSnapshot } from "./star-snapshot";
 import { setStarredSummary } from "./starred-summary";
 import { onHubEvent } from "./store";
 
 const PATH = "/assistant/starred";
-const MAX_TEXT = 4000;
+
 type Ref = StarSource & { id: string; seq?: number };
 type List = { stars: readonly Star[]; status: "loading" | "ready" | "unsupported" | "failed"; error: string; canWrite: boolean };
 
@@ -24,6 +25,7 @@ let stop: (() => void)[] | undefined;
 let detailUsers = 0;
 let generation = 0;
 let indexRead = 0;
+const legacyReads = new Set<string>();
 let detailRead = 0;
 let manager = "";
 
@@ -70,6 +72,7 @@ async function readIndex() {
   try {
     const result = await api<{ refs: Ref[]; can_write: boolean }>(PATH + "?index=1", owner.options);
     if (n !== indexRead || !owner.current()) return;
+    legacyReads.clear();
     index = new Map(result.refs.map((ref) => [starKey(ref), ref]));
     indexState = "ready";
     indexWrite = result.can_write;
@@ -77,6 +80,34 @@ async function readIndex() {
   } catch (error) {
     if (n !== indexRead || !owner.current()) return;
     if (error instanceof ApiError && (error.status === 404 || error.status === 403)) clearIndex("unavailable");
+  }
+}
+
+/** Only a visible numeric user block can ask for the missing metadata.
+ * Discard the text immediately and recheck both the owner and the index. */
+export async function loadLegacyStarRefs(mid: string, sid: string) {
+  const session = mid + "/" + sid;
+  if (legacyReads.has(session) || !knowsManager() || !getToken() || ![...index.values()].some((ref) =>
+    ref.machine_id === mid && ref.session_id === sid && !ref.role && !ref.input_generation && numericInputID(ref.item_id))) return;
+  legacyReads.add(session);
+  const owner = request();
+  const n = indexRead;
+  try {
+    const { stars } = await api<{ stars: Star[] }>(PATH + "?session=" + encodeURIComponent(session), owner.options);
+    if (n !== indexRead || !owner.current()) return;
+    for (const star of stars) {
+      if (star.machine_id !== mid || star.session_id !== sid || star.conversation !== "agent" ||
+          star.role !== "user" || !numericInputID(star.item_id)) continue;
+      const bare = starKey({ machine_id: mid, session_id: sid, item_id: star.item_id, conversation: "agent" });
+      const ref = index.get(bare);
+      if (ref?.id !== star.id || ref.role || ref.input_generation) continue;
+      const next = { ...ref, role: star.role, written_at: star.written_at, input_generation: star.input_generation };
+      index.delete(bare);
+      index.set(starKey(next), next);
+    }
+    publishRows();
+  } catch {
+    // A missing or retired source does not take down the compact index.
   }
 }
 
@@ -150,14 +181,8 @@ export function useStarredList(): List {
 }
 
 function bounded(input: StarInput): StarInput {
-  // Code points keep emoji and CJK intact, and match the manager's rune limit.
-  let text = "";
-  let length = 0;
-  for (const point of input.text) {
-    if (length++ < MAX_TEXT) text += point;
-  }
   const seq = typeof input.seq === "number" && Number.isSafeInteger(input.seq) && input.seq > 0 ? input.seq : undefined;
-  return { ...input, seq, text, omitted_chars: (input.omitted_chars ?? 0) + Math.max(0, length - MAX_TEXT) };
+  return { ...input, seq, ...starSnapshot(input.text, input.omitted_chars) };
 }
 
 /** Preflight positional originals before leaving the snapshot page. The destination checks again when landing. */
@@ -207,7 +232,7 @@ export async function addStar(input: StarInput, loadText?: () => Promise<string>
 }
 
 export async function removeStar(ref: Ref): Promise<boolean> {
-  const key = starKey(ref);
+  const key = [...index].find(([, saved]) => saved.id === ref.id)?.[0] ?? starKey(ref);
   if (pending.has(key) || !knowsManager() || !getToken()) return false;
   const owner = request();
   pending.set(key, "remove");
