@@ -6,6 +6,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // AdmissionRecovery remembers only failed claims across startup passes.
@@ -68,6 +71,34 @@ func (r *AdmissionRecovery) Loop(ctx context.Context, interval, timeout time.Dur
 				cancel()
 			}
 			sweep(ctx)
+		}
+	}
+}
+
+// SettleAdmission keeps the node reply in the caller while the store is
+// unavailable. Each attempt releases its locks before backing off. A stopped
+// manager leaves the durable launch marker for the next startup pass.
+func SettleAdmission(ctx, running context.Context, claimed bool, timeout time.Duration, missing error, logf func(string, ...any), settle func(context.Context) error) error {
+	if !claimed {
+		return settle(ctx)
+	}
+	for delay := 25 * time.Millisecond; ; delay = min(2*delay, 5*time.Second) {
+		// Give an in-flight reply one bounded write even during shutdown.
+		// Only scheduling another attempt requires a running manager.
+		attempt, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		err := settle(attempt)
+		cancel()
+		_, rejected := errors.AsType[*i18n.Message](err)
+		if err == nil || rejected || errors.Is(err, missing) || errors.Is(err, db.ErrStartAttemptSuperseded) ||
+			errors.Is(err, db.ErrTodoCompleted) || errors.Is(err, db.ErrTodoRunChanged) || errors.Is(err, db.ErrTodoNotFound) ||
+			errors.Is(err, db.ErrTodoPutOff) || errors.Is(err, db.ErrTodoStateConflict) {
+			return err
+		}
+		select {
+		case <-running.Done():
+			return running.Err()
+		case <-time.After(delay):
+			logf("admission: retry settlement after %v: %v", delay, err)
 		}
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // An admission-gate refusal parks the task: it is not failed, gets no failure receipt, and the plan carries the queue.
@@ -1035,31 +1036,16 @@ func TestAdmissionQueueEarlyReturnReleasesClaim(t *testing.T) {
 // so hub restarts can be exercised deterministically across fresh Service instances without Postgres.
 type admissionQueueRestartStore struct {
 	*heldRestartStore
-	book *admissionQueueTestStore
+	platformtest.RestartPlans
 }
 
 func newAdmissionQueueRestartStore() *admissionQueueRestartStore {
-	return &admissionQueueRestartStore{heldRestartStore: newHeldRestartStore(), book: newAdmissionQueueTestStore()}
+	return &admissionQueueRestartStore{heldRestartStore: newHeldRestartStore(), RestartPlans: newAdmissionQueueTestStore()}
 }
 
-func (st *admissionQueueRestartStore) CreateTaskPlan(ctx context.Context, p db.TaskPlanRow) error {
-	return st.book.CreateTaskPlan(ctx, p)
-}
-func (st *admissionQueueRestartStore) TaskPlan(ctx context.Context, id string) (*db.TaskPlanRow, error) {
-	return st.book.TaskPlan(ctx, id)
-}
-func (st *admissionQueueRestartStore) TaskPlansByID(ctx context.Context, ids []string) ([]db.TaskPlanRow, error) {
-	return st.book.TaskPlansByID(ctx, ids)
-}
-func (st *admissionQueueRestartStore) UpdateTaskPlan(ctx context.Context, id, from, to string, tasks json.RawMessage, at time.Time) (bool, error) {
-	return st.book.UpdateTaskPlan(ctx, id, from, to, tasks, at)
-}
 func (st *admissionQueueRestartStore) TaskPlans(ctx context.Context, conversation string) ([]db.TaskPlanRow, error) {
-	rows, err := st.book.TaskPlansQueued(ctx, time.Time{})
+	rows, err := st.TaskPlansQueued(ctx, time.Time{})
 	return slices.DeleteFunc(rows, func(row db.TaskPlanRow) bool { return row.Conversation != conversation }), err
-}
-func (st *admissionQueueRestartStore) TaskPlansQueued(ctx context.Context, at time.Time) ([]db.TaskPlanRow, error) {
-	return st.book.TaskPlansQueued(ctx, at)
 }
 func (*admissionQueueRestartStore) AppendFeed(context.Context, db.FeedRow) error { return nil }
 
@@ -1074,18 +1060,14 @@ func TestAdmissionQueueRecoversStaleClaimAfterRestart(t *testing.T) {
 		busyOverloaded(d1)
 
 		todo, err := old.createTodo(ctx, "Queued task", "Do work", "conv1", "plan_restart_claim")
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		task := admissionPlanTask("busy", machineFixed)
 		task.TodoID = todo.ID
 		p := &TaskPlan{
 			ID: "plan_restart_claim", Conversation: "conv1", State: planStarted, Tasks: []PlanTask{*task},
 			CreatedAt: time.Now().UTC().Add(-2 * time.Minute), UpdatedAt: time.Now().UTC().Add(-2 * time.Minute),
 		}
-		if err := old.savePlan(ctx, p); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, old.savePlan(ctx, p))
 		old.startPlanTask(p.ID, p.Conversation, 0, *task, false)
 		if q := loadedQueue(t, old, p.ID); q == nil || q.Key != "assistant-tasks.admission_load" || q.Claimed {
 			t.Fatalf("precondition: parked unclaimed on load line: %+v", q)
@@ -1104,9 +1086,7 @@ func TestAdmissionQueueRecoversStaleClaimAfterRestart(t *testing.T) {
 		restarted, f2, d2 := admissionHubWithStore(t, st)
 		busyHealthy(d2)
 
-		if err := restarted.recoverTaskStarts(ctx, restarted.tasks.recoverBefore); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, restarted.recoverTaskStarts(ctx, restarted.tasks.recoverBefore))
 		q := loadedQueue(t, restarted, p.ID)
 		if q == nil || q.Claimed || q.Attempt != 1 {
 			t.Fatalf("startup recovery must unclaim stale admission-queue entry: %+v", q)
@@ -1139,9 +1119,7 @@ func TestAdmissionQueueRecoversStaleClaimAfterRestart(t *testing.T) {
 		busyOverloaded(d1)
 
 		todo, err := old.createTodo(ctx, "Queued due task", "Do work", "conv1", "plan_restart_due")
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		task := admissionPlanTask("busy", machineFixed)
 		task.TodoID = todo.ID
 		nextAt := time.Now().UTC().Add(30 * time.Second)
@@ -1153,16 +1131,12 @@ func TestAdmissionQueueRecoversStaleClaimAfterRestart(t *testing.T) {
 			ID: "plan_restart_due", Conversation: "conv1", State: planStarted, Tasks: []PlanTask{*task},
 			CreatedAt: time.Now().UTC().Add(-time.Minute), UpdatedAt: time.Now().UTC().Add(-time.Second),
 		}
-		if err := old.savePlan(ctx, p); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, old.savePlan(ctx, p))
 
 		restarted, f2, d2 := admissionHubWithStore(t, st)
 		busyOverloaded(d2)
 
-		if err := restarted.recoverTaskStarts(ctx, restarted.tasks.recoverBefore); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, restarted.recoverTaskStarts(ctx, restarted.tasks.recoverBefore))
 		q := loadedQueue(t, restarted, p.ID)
 		if q == nil || q.Claimed || !q.NextAt.Equal(nextAt) {
 			t.Fatalf("startup recovery must unclaim while preserving in-interval NextAt: %+v", q)
@@ -1253,9 +1227,7 @@ func TestAdmissionQueueRecoversStaleClaimAfterRestart(t *testing.T) {
 
 		for _, tc := range cases {
 			todo, err := old.createTodo(ctx, "No-replay "+tc.name, "Do work", "conv1", tc.plan)
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, err)
 			task := admissionPlanTask("busy", machineFixed)
 			task.TodoID = todo.ID
 			tc.make(task)
@@ -1263,17 +1235,13 @@ func TestAdmissionQueueRecoversStaleClaimAfterRestart(t *testing.T) {
 				ID: tc.plan, Conversation: "conv1", State: planStarted, Tasks: []PlanTask{*task}, CreatedAt: now.Add(-time.Minute),
 				UpdatedAt: now.Add(-time.Second),
 			}
-			if err := old.savePlan(ctx, p); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, old.savePlan(ctx, p))
 		}
 
 		restarted, f2, d2 := admissionHubWithStore(t, st)
 		busyHealthy(d2)
 
-		if err := restarted.recoverTaskStarts(ctx, restarted.tasks.recoverBefore); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, restarted.recoverTaskStarts(ctx, restarted.tasks.recoverBefore))
 		restarted.sweepAdmissionQueue(ctx)
 		queueSettle(t, restarted)
 
@@ -1295,12 +1263,8 @@ func TestAdmissionQueueRecoversStaleClaimAfterRestart(t *testing.T) {
 		now := time.Now().UTC()
 
 		todo, err := old.createTodo(ctx, "Already linked", "Do work", "conv1", "plan_restart_linked")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := old.linkTodoAgent(ctx, todo.ID, "busy", "existing-agent", todo.Title, "/home/me/code/app", "claude"); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
+		mustDo(t, old.linkTodoAgent(ctx, todo.ID, "busy", "existing-agent", todo.Title, "/home/me/code/app", "claude"))
 		task := admissionPlanTask("busy", machineFixed)
 		task.TodoID = todo.ID
 		task.Queue = &TaskQueue{
@@ -1311,16 +1275,12 @@ func TestAdmissionQueueRecoversStaleClaimAfterRestart(t *testing.T) {
 			ID: "plan_restart_linked", Conversation: "conv1", State: planStarted, Tasks: []PlanTask{*task},
 			CreatedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Second),
 		}
-		if err := old.savePlan(ctx, p); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, old.savePlan(ctx, p))
 
 		restarted, f2, d2 := admissionHubWithStore(t, st)
 		busyHealthy(d2)
 
-		if err := restarted.recoverTaskStarts(ctx, restarted.tasks.recoverBefore); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, restarted.recoverTaskStarts(ctx, restarted.tasks.recoverBefore))
 		restarted.sweepAdmissionQueue(ctx)
 		queueSettle(t, restarted)
 
@@ -1376,9 +1336,7 @@ func queuedHandoffStart(t *testing.T, s *Service, d *resourceDevs, planID string
 	ctx := context.Background()
 	busyOverloaded(d)
 	todo, err := s.createTodo(ctx, "Handoff queued task", "Continue work", "conv1", planID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	s.superviseTodo(ctx, todo.ID, "conv1", nil, 0, "")
 	saved, created, err := s.persistTodoContextHandoff(ctx, TodoContextHandoff{
 		ID: assistantwire.TodoHandoffID("handoff_" + planID), OperationID: assistantwire.TodoHandoffOperationID("op_" + planID),
@@ -1399,14 +1357,10 @@ func queuedHandoffStart(t *testing.T, s *Service, d *resourceDevs, planID string
 		ID: planID, Conversation: "conv1", State: planStarted, Tasks: []PlanTask{*task}, CreatedAt: time.Now().UTC(),
 		UpdatedAt: time.Now().UTC(),
 	}
-	if err := s.savePlan(ctx, p); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.savePlan(ctx, p))
 	s.startPlanTask(p.ID, p.Conversation, 0, *task, false)
 	loaded, err := s.loadPlan(ctx, p.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	q := loaded.Tasks[0].Queue
 	if q == nil || q.Key != "assistant-tasks.admission_load" || q.Claimed {
 		t.Fatalf("precondition: handoff task parked unclaimed on load line: %+v", q)
@@ -1467,13 +1421,9 @@ func TestAdmissionQueueHandoffEarlyReturnReleasesClaim(t *testing.T) {
 		s, f, d := admissionHubWithStore(t, st)
 
 		root, err := s.createTodo(ctx, "Request root", "Root work", "conv1", "")
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		prereq, err := s.createTodo(ctx, "Prereq piece", "First step", "conv1", "")
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		done := true
 		if _, err := s.editTodo(ctx, prereq.ID, db.TodoEdit{Done: &done}); err != nil {
 			t.Fatal(err)
@@ -1724,5 +1674,59 @@ func TestAdmissionRestartRecoveryWriteFaultPG(t *testing.T) {
 		if !s.tasks.admissionClaimsRecovered.Load() || replaced && (q == nil || !q.Claimed || n != 0) || !replaced && (q != nil || n != 1) {
 			t.Fatalf("replaced=%v queue=%+v starts=%d", replaced, q, n)
 		}
+	}
+}
+
+func queuedSettlement(t *testing.T) (*platformtest.SettlementFaults, *Service, *fakeHub, *TaskPlan, Todo) {
+	st := &platformtest.SettlementFaults{DB: managerDB(t)}
+	s, f, d := admissionHubWithStore(t, st)
+	holdDigest(s)
+	busyOverloaded(d)
+	p, td := queuedStart(t, s, "busy")
+	busyHealthy(d)
+	return st, s, f, p, td
+}
+
+func TestAdmissionReplyReadFaultPG(t *testing.T) {
+	st, s, f, p, td := queuedSettlement(t)
+	f.onStart = func(*fakeHub, map[string]any) { st.Reads.Store(3) }
+	s.sweepAdmissionQueue(t.Context())
+	queueSettle(t, s)
+	if n := len(todoNow(s, td.ID).Agents); n != 1 || st.Reads.Load() != 0 || len(taskStartMachines(f)) != 1 || loadedQueue(t, s, p.ID) != nil {
+		t.Fatalf("links=%d remaining faults=%d starts=%v", n, st.Reads.Load(), taskStartMachines(f))
+	}
+}
+
+func TestAdmissionBusyWriteFaultPG(t *testing.T) {
+	st, s, f, p, td := queuedSettlement(t)
+	st.Writes.Store(3)
+	f.setFailStart(&rpc.Error{Code: proto.CodeAgyPoolFull, Message: "pool full", Data: json.RawMessage(`{"delivered":"none","retryable":true}`)})
+	s.sweepAdmissionQueue(t.Context())
+	queueSettle(t, s)
+	plan, err := s.loadPlan(t.Context(), p.ID)
+	mustDo(t, err)
+	pt := plan.Tasks[0]
+	if pt.Queue == nil || pt.Queue.Claimed || pt.Queue.Key != runtimeBusyQueueKey || pt.StartOpID != "" || st.Writes.Load() != 0 || len(taskStartMachines(f)) != 1 || failedSignalled(s, td.ID) {
+		t.Fatalf("queue=%+v remaining faults=%d op=%q", pt.Queue, st.Writes.Load(), pt.StartOpID)
+	}
+}
+
+func TestAdmissionRecoveryClaimSwapPG(t *testing.T) {
+	st, old, _, p, td := queuedSettlement(t)
+	ctx := t.Context()
+	mustDo(t, old.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) { pt.Queue.Claimed = true; pt.Queue.ReconnectMachine = "busy"; pt.StartOpID = "old" }))
+	s, _, _ := admissionHubWithStore(t, st)
+	holdDigest(s)
+	swapped := false
+	st.BeforeFail = func() {
+		mustDo(t, old.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) { pt.Queue.NextAt = time.Now().UTC().Add(time.Hour); pt.StartOpID = "new" }))
+		swapped = true
+	}
+	mustDo(t, s.recoverTaskStarts(ctx, s.tasks.recoverBefore))
+	plan, err := s.loadPlan(ctx, p.ID)
+	mustDo(t, err)
+	pt := plan.Tasks[0]
+	if !swapped || pt.Queue == nil || !pt.Queue.Claimed || pt.StartOpID != "new" || todoNow(s, td.ID).StartError != "" || failedSignalled(s, td.ID) {
+		t.Fatalf("swapped=%v failure=%q receipt=%v", swapped, todoNow(s, td.ID).StartError, failedSignalled(s, td.ID))
 	}
 }

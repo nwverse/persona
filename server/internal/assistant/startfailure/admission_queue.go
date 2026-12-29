@@ -3,8 +3,10 @@ package startfailure
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // ReleasedDeadline pulls forward legacy max-wait claims and prerequisite
@@ -37,4 +39,22 @@ func SameQueue[T any](current, expected *T) bool {
 	a, err := json.Marshal(current)
 	b, otherErr := json.Marshal(expected)
 	return err == nil && otherErr == nil && bytes.Equal(a, b)
+}
+
+// RuntimeBusyReason words the wait on the task's card in the owner's language.
+func RuntimeBusyReason(l i18n.Lang, machine, code, key string, limit time.Duration) string {
+	why := "assistant-tasks.runtime_busy_other"
+	switch code {
+	case proto.CodeAgyPoolFull:
+		why = "assistant-tasks.runtime_busy_pool_full"
+	case proto.CodeAgyUpgrading:
+		why = "assistant-tasks.runtime_busy_upgrading"
+	}
+	if machine == "" {
+		machine = i18n.T(l, "assistant-tasks.runtime_busy_this_computer")
+	}
+	return i18n.T(l, key, i18n.Args{
+		"why":   i18n.T(l, why, i18n.Args{"machine": machine}),
+		"limit": WaitWords(l, limit), // "1 hour", never "1h0m0s" (#24265)
+	})
 }

@@ -243,7 +243,7 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 					continue
 				}
 				pt.planID, pt.planIndex = p.ID, i
-				snapshot, _ := json.Marshal([2]any{q, pt.run})
+				snapshot, _ := json.Marshal([3]any{q, pt.run, pt.StartOpID})
 				visit(p.ID, i, pt.TodoID, string(snapshot), func() bool {
 					if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) || pt.hasOtherAgent(todo) || s.planRequestGate(pt) != "" {
 						return s.replaceTaskQueue(ctx, pt, nil, queueCAS)
@@ -522,6 +522,12 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 	}
 	if todo, _ := s.todoNow(pt.TodoID); err == nil && pt.hasOtherAgent(todo) {
 		err = db.ErrTodoStateConflict // linked meanwhile: not a failed start
+	} else if err == nil && pt.ordinaryAdmissionClaim() {
+		var superseded bool
+		superseded, err = s.failStartAttempt(ctx, p.ID, i, pt, reason)
+		if superseded {
+			return true
+		}
 	} else if err == nil {
 		err = s.failTodo(ctx, pt.TodoID, reason, pt.run) // whatever the to-do waits on by now
 	}
@@ -634,7 +640,17 @@ func (t PlanTask) ordinaryAdmissionClaim() bool {
 }
 
 func sameAdmissionClaim(current, attempt PlanTask) bool {
-	return !attempt.ordinaryAdmissionClaim() || current.TodoID == attempt.TodoID && startfailure.SameQueue(current.Queue, attempt.Queue)
+	return !attempt.ordinaryAdmissionClaim() || current.TodoID == attempt.TodoID && (attempt.Queue.ReconnectMachine == "" || current.StartOpID == attempt.StartOpID) && startfailure.SameQueue(current.Queue, attempt.Queue)
+}
+
+func (t PlanTask) guardAdmission(ctx context.Context) context.Context {
+	if !t.ordinaryAdmissionClaim() {
+		return ctx
+	}
+	return db.WithPlanClaimCheck(ctx, func(raw json.RawMessage) bool {
+		var current PlanTask
+		return json.Unmarshal(raw, &current) == nil && current.StartOpID == t.StartOpID && sameAdmissionClaim(current, t)
+	})
 }
 
 func (s *Service) recordAdmissionLaunch(ctx context.Context, t *PlanTask, machine string) error {

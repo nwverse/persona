@@ -1195,17 +1195,26 @@ func (d *DB) FailTodoForPlanTask(ctx context.Context, id, startError string, at 
 	return row, err
 }
 
+type planClaimCheckKey struct{}
+
+// WithPlanClaimCheck adds a pure comparison against the locked plan task.
+// A retry can acquire a different queue claim within the same to-do run.
+func WithPlanClaimCheck(ctx context.Context, check func(json.RawMessage) bool) context.Context {
+	return context.WithValue(ctx, planClaimCheckKey{}, check)
+}
+
 func checkPlanTaskSettlementTx(ctx context.Context, tx pgx.Tx, planID string, index int, todoID, attemptKey string, run *TodoRun) (bool, error) {
 	if planID == "" {
 		return false, nil
 	}
+	check, _ := ctx.Value(planClaimCheckKey{}).(func(json.RawMessage) bool)
 	var state string
 	var raw json.RawMessage
 	err := tx.QueryRow(ctx, `SELECT state, tasks->$2::integer FROM task_plans WHERE id = $1 FOR UPDATE`, planID, index).Scan(&state, &raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// A missing plan supersedes only a keyed attempt (startAttemptSuperseded): an unkeyed start has no newer
 		// attempt that could settle its to-do, so its definite failure or its link must still land.
-		if attemptKey == "" {
+		if attemptKey == "" && check == nil {
 			return false, nil
 		}
 		return false, ErrStartAttemptSuperseded
@@ -1215,6 +1224,9 @@ func checkPlanTaskSettlementTx(ctx context.Context, tx pgx.Tx, planID string, in
 	}
 	if err := checkPlanTaskSettlementRaw(state, index, raw, todoID, attemptKey, run); err != nil {
 		return false, err
+	}
+	if check != nil && !check(raw) {
+		return false, ErrStartAttemptSuperseded
 	}
 	return true, nil
 }

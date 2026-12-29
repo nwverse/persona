@@ -1577,7 +1577,9 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		s.logf("task %s: queued launch eligibility unconfirmed: %v", t.TodoID, quotaState)
 		return
 	}
-	if s.startAttemptSuperseded(ctx, planID, i, t) {
+	if taskapp.SettleAdmission(ctx, s.runCtx(), t.ordinaryAdmissionClaim(), taskFailTimeout, errPlanNotFound, s.logf, func(check context.Context) error {
+		return s.checkStartSettlement(check, planID, i, t)
+	}) != nil {
 		return
 	}
 	planUpdate := t
@@ -1649,8 +1651,13 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			// or missing read-only launch scope right after the Agent is linked (#26261).
 			s.restage(linkCtx, t.TodoID, markLaunchedStage)
 		}
-		err = s.linkPlanAgent(linkCtx, t, mid, sid, false)
+		err = taskapp.SettleAdmission(linkCtx, s.runCtx(), t.ordinaryAdmissionClaim(), taskFailTimeout, errPlanNotFound, s.logf, func(write context.Context) error {
+			return s.linkPlanAgent(write, t, mid, sid, false)
+		})
 		linkCancel()
+		if t.ordinaryAdmissionClaim() && err != nil && errors.Is(err, s.runCtx().Err()) {
+			return
+		}
 		if errors.Is(err, db.ErrStartAttemptSuperseded) || errors.Is(err, startfailure.ErrAttemptSuperseded) {
 			return
 		}

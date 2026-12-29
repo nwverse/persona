@@ -1,13 +1,16 @@
 package platformtest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/db"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 // RestartTodos shares task state between successive managers in tests.
@@ -163,4 +166,48 @@ func (st *QueueReleaseFault) CompareTaskQueue(ctx context.Context, id string, in
 		return false, errors.New("temporary queue write failure")
 	}
 	return st.DB.CompareTaskQueue(ctx, id, index, todoID, before, after, placement, run, at, gate)
+}
+
+// SettlementFaults injects failures after launch, or a competing writer just before settlement.
+type SettlementFaults struct {
+	*db.DB
+	Reads, Writes atomic.Int32
+	BeforeFail    func()
+}
+
+func (s *SettlementFaults) TaskPlan(ctx context.Context, id string) (*db.TaskPlanRow, error) {
+	if s.Reads.Load() > 0 && s.Reads.Add(-1) >= 0 {
+		return nil, errors.New("temporary read failure")
+	}
+	return s.DB.TaskPlan(ctx, id)
+}
+func (s *SettlementFaults) EditStartedPlanTask(ctx context.Context, id string, i int, edit func(json.RawMessage) (json.RawMessage, error)) (*db.TaskPlanRow, bool, error) {
+	return s.DB.EditStartedPlanTask(ctx, id, i, func(raw json.RawMessage) (json.RawMessage, error) {
+		out, err := edit(raw)
+		if bytes.Contains(out, []byte("assistant-tasks.runtime_busy_queued")) && s.Writes.Load() > 0 && s.Writes.Add(-1) >= 0 {
+			return nil, errors.New("temporary write failure")
+		}
+		return out, err
+	})
+}
+func (s *SettlementFaults) FailTodo(c context.Context, id, msg string, at time.Time, runs ...*db.TodoRun) (*db.TodoRow, error) {
+	if s.BeforeFail != nil {
+		s.BeforeFail()
+	}
+	return s.DB.FailTodo(c, id, msg, at, runs...)
+}
+func (s *SettlementFaults) FailTodoForPlanTask(c context.Context, id, msg string, at time.Time, plan string, i int, key string, runs ...*db.TodoRun) (*db.TodoRow, error) {
+	if s.BeforeFail != nil {
+		s.BeforeFail()
+	}
+	return s.DB.FailTodoForPlanTask(c, id, msg, at, plan, i, key, runs...)
+}
+
+// RestartPlans exposes just plan persistence when sharing a test store across managers.
+type RestartPlans interface {
+	CreateTaskPlan(context.Context, db.TaskPlanRow) error
+	TaskPlan(context.Context, string) (*db.TaskPlanRow, error)
+	TaskPlansByID(context.Context, []string) ([]db.TaskPlanRow, error)
+	UpdateTaskPlan(context.Context, string, string, string, json.RawMessage, time.Time) (bool, error)
+	TaskPlansQueued(context.Context, time.Time) ([]db.TaskPlanRow, error)
 }
