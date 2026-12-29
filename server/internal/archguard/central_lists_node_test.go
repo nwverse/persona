@@ -436,7 +436,6 @@ func nodeBindingProblems(tree *sourceTree, dir string, f *ast.File) []string {
 }
 
 func TestPlantedNodeRPCBindings(t *testing.T) {
-	t.Parallel()
 	const dir = "internal/nodecmd"
 	const path = dir + "/planted.go"
 	tree := newSourceTree(nil)

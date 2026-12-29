@@ -160,7 +160,6 @@ func executionImportProblems(files []goFile) []string {
 }
 
 func TestExecutionDomainsDoNotImportNode(t *testing.T) {
-	t.Parallel()
 	for _, path := range executionImportProblems(serverGoFiles(t)) {
 		t.Errorf("execution domain imports a node or management package: %s; depend on contracts and inject implementations from nodecmd", path)
 	}

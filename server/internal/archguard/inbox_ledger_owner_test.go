@@ -212,7 +212,6 @@ func TestInboxItemsStayOutOfTheRootsFunctions(t *testing.T) {
 }
 
 func TestInboxLedgerStaysWithItsOwner(t *testing.T) {
-	t.Parallel()
 	const fix = "the ledger decides what of an item is kept: call it, or give it the operation (docs/plans/plan-inbox-vertical-slice.md)"
 	inboxOwnerFiles(t, "", func(name string, f *ast.File) {
 		for _, finding := range inboxLedgerFindings(name, f) {
@@ -479,7 +478,6 @@ func inboxLedgerAllowedToUse(rel string) bool {
 // allowlisted importers from reaching its transitional lock entries. They call self-locking named operations or
 // value-snapshot queries instead.
 func TestInboxLedgerStaysOutOfSubpackages(t *testing.T) {
-	t.Parallel()
 	root := filepath.Join(serverDir, "internal")
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
