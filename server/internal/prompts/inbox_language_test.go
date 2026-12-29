@@ -8,26 +8,33 @@ import (
 )
 
 func TestInboxReplyFormattingByChannel(t *testing.T) {
-	for _, tc := range []struct {
-		locale, language string
-		want             []string
-	}{
-		{"zh-Hans", "", []string{"飞书", "微信", "短信", "公司圈", "纯文本", "换行", "简单编号", "不要使用 Markdown", "邮件用自然正文", "GitHub 评论可以使用 Markdown"}},
-		{"en", "English", []string{"Lark", "WeChat", "SMS", "Moments", "plain text", "line breaks", "simple numbering", "Do not use Markdown", "natural prose for email", "GitHub comments may use Markdown"}},
-		{"ja", "日本語", []string{"Lark", "WeChat", "SMS", "Moments", "プレーンテキスト", "改行", "簡単な番号", "Markdown は使わない", "メールは自然な文章", "GitHub のコメントでは Markdown を使ってよい"}},
+	rule := render("inbox/reply_format", nil)
+	for _, want := range []string{
+		"Lark", "WeChat", "iMessage", "SMS", "WhatsApp", "Moments", "plain text", "line breaks", "simple numbering",
+		"Do not use Markdown", "**bold**", "*italic*", "`code`", "# headings", "```", "[text](url)",
+		"natural prose for email", "GitHub comments may use Markdown",
 	} {
-		t.Run(tc.locale, func(t *testing.T) {
-			item := InboxItem{Language: tc.language, Kind: "dm"}
+		if !strings.Contains(rule, want) {
+			t.Errorf("missing reply formatting guidance %q", want)
+		}
+	}
+	for locale, language := range map[string]string{"zh-Hans": "", "en": "English", "ja": "日本語"} {
+		t.Run(locale, func(t *testing.T) {
+			item := InboxItem{Language: language, Kind: "dm"}
+			update := ExternalInboxUpdate{Language: language, Item: "sample"}
+			if strings.Contains(RenderExternalInboxUpdate(update), rule) {
+				t.Error("ordinary forwarded update includes reply drafting instructions")
+			}
+			update.ProcessingTurn = "turn-1"
 			for name, text := range map[string]string{
-				"draft":       RenderInboxDraft(InboxDraft{Language: tc.language}),
-				"draft_agent": RenderInboxDraftAgent(InboxDraftAgent{Language: tc.language, Item: item}),
-				"agent":       RenderInboxAgent(InboxAgent{Language: tc.language, Item: item}),
-				"handoff":     RenderInboxHandoff(InboxHandoff{Language: tc.language}),
+				"draft":           RenderInboxDraft(InboxDraft{Language: language}),
+				"draft_agent":     RenderInboxDraftAgent(InboxDraftAgent{Language: language, Item: item}),
+				"agent":           RenderInboxAgent(InboxAgent{Language: language, Item: item}),
+				"handoff":         RenderInboxHandoff(InboxHandoff{Language: language}),
+				"external_update": RenderExternalInboxUpdate(update),
 			} {
-				for _, want := range append(tc.want, "iMessage", "WhatsApp", "**bold**", "*italic*", "`code`", "# ", "```", "[text](url)") {
-					if !strings.Contains(text, want) {
-						t.Errorf("%s: missing reply formatting guidance %q", name, want)
-					}
+				if count := strings.Count(text, rule); count != 1 {
+					t.Errorf("%s: got %d copies of the shared reply rule, want one", name, count)
 				}
 			}
 		})
