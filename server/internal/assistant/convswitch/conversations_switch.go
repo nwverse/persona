@@ -1033,7 +1033,11 @@ func (c *Component) executeConversationSwitches(ctx context.Context, a Conversat
 		return ConversationSwitchReport{}, "", err
 	}
 	if err := c.Advance(ctx, &state); err != nil {
-		return ConversationSwitchReport{}, "", err
+		saved := state.batch(batch.ID)
+		if saved == nil {
+			saved = &batch
+		}
+		return makeConversationSwitchReport(*saved, false), "", err
 	}
 	saved := state.batch(batch.ID)
 	if saved == nil {

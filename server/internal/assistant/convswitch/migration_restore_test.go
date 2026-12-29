@@ -2,6 +2,7 @@ package convswitch
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -9,6 +10,34 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func TestMigrationStartKeepsBatchAfterAdvanceWriteFailure(t *testing.T) {
+	base := platformtest.NewBase(t)
+	row := proto.Session{SessionID: "side", Assistant: true, MachineID: "server", Status: proto.StatusIdle}
+	base.SetSessions("server", row)
+	injected := errors.New("progress write failed")
+	switches := batchObserver{ConversationSwitch: newStatefulSingleSwitch(), observe: func(key OperationKey) Receipt {
+		base.MemStore().FailPuts(injected)
+		return key.Accepted(proto.SwitchHandoff)
+	}}
+	component := New(chatHost{fakeHost{base}, switches})
+	report, err := component.Start(t.Context(), ConversationsSwitchArgs{
+		Machine: "server", TargetMachine: "box", ConversationIDs: []string{"side"},
+		Launcher: proto.ExternalLauncherPrefix + strings.Repeat("a", 32),
+	}, func(context.Context, string, string) (proto.Session, error) { return row, nil })
+	base.MemStore().FailPuts(nil)
+	if !errors.Is(err, injected) || report.BatchID == "" || len(report.Items) != 1 {
+		t.Fatalf("start after failed progress write: %+v, %v", report, err)
+	}
+	state, _, err := component.Load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := state.batch(report.BatchID)
+	if saved == nil || len(saved.Items) != 1 || report.Items[0].OperationID == "" || saved.Items[0].OperationID != report.Items[0].OperationID {
+		t.Fatalf("report does not identify committed operation: %+v, saved %+v", report, saved)
+	}
+}
 
 func TestMigrationStartAndNativeRestoreUseProductionResolver(t *testing.T) {
 	base := platformtest.NewBase(t)

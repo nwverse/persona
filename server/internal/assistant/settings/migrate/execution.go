@@ -167,6 +167,12 @@ func (s *Service) runForwardStep(ctx context.Context, b *batch, st *step) error 
 	case assistantwire.AssistantMigrationConversation:
 		nativeBatches, results, execErr = s.ports.StartConversations(ctx, b.SourceMachineID,
 			b.TargetMachineID, b.Plan.Target.LauncherName, append([]string(nil), st.Resources...))
+		if execErr != nil && len(nativeBatches) > 0 {
+			return s.finishForward(ctx, b.ID, st.ID, attempt, finishValues{
+				status: assistantwire.AssistantMigrationInDoubt, reason: "outcome_unknown", err: execErr,
+				nativeBatches: nativeBatches, results: results,
+			})
+		}
 		if execErr == nil {
 			pending, failed := conversationStartDisposition(st.Resources, results)
 			switch {

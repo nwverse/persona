@@ -293,11 +293,11 @@ func (s *Service) startConversationUndo(ctx context.Context, b *batch, st *step)
 			return nil, nil
 		}
 		target.UndoBatches = appendUnique(target.UndoBatches, reverseIDs...)
-		if restoreErr != nil {
+		if len(reverseIDs) > 0 {
+			target.UndoStatus = assistantwire.AssistantMigrationRunning
+		} else if restoreErr != nil {
 			target.UndoStatus = assistantwire.AssistantMigrationRestoreFailed
 			target.UndoError = restoreErr.Error()
-		} else if len(reverseIDs) > 0 {
-			target.UndoStatus = assistantwire.AssistantMigrationRunning
 		} else if restorePending || restoreFailed {
 			target.UndoStatus = assistantwire.AssistantMigrationRestoreFailed
 			target.UndoError = "native restore has no successful proof for every applied conversation"

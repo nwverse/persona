@@ -153,6 +153,64 @@ func TestPreviewIsReadOnlyAndHappyPathRestoresSnapshots(t *testing.T) {
 	}
 }
 
+type restoreProgressFailure struct{ *fakePorts }
+
+func (ports restoreProgressFailure) RestoreConversations(ctx context.Context, source string, ids []string) (
+	[]string, []assistantwire.AssistantMigrationItem, error) {
+	batches, items, err := ports.fakePorts.RestoreConversations(ctx, source, ids)
+	if err == nil {
+		err = errors.New("reverse progress write failed")
+	}
+	return batches, items, err
+}
+
+func TestCommittedConversationProgressFailureReconcilesWithoutReplay(t *testing.T) {
+	svc, store, ports := newTestService()
+	ports.queueConversation = true
+	ports.convFault = fakeFault{commit: true, err: Temporary(errors.New("progress write failed"))}
+	req := migrationRequest()
+	id := confirmMigration(t, svc, req, previewMigration(t, svc, req))
+	current := storedBatch(t, store, id)
+	var conversation *step
+	for _, candidate := range current.Steps {
+		if candidate.Kind == assistantwire.AssistantMigrationConversation {
+			conversation = candidate
+			break
+		}
+	}
+	if conversation == nil {
+		t.Fatal("missing conversation step")
+	}
+	if err := svc.runForwardStep(t.Context(), current, conversation); err != nil {
+		t.Fatal(err)
+	}
+	saved := findStep(storedBatch(t, store, id), conversation.ID)
+	if saved.Status != assistantwire.AssistantMigrationInDoubt || saved.Retryable ||
+		len(saved.NativeBatches) != 1 || saved.NativeBatches[0] != "native-1" || len(saved.Operations) == 0 ||
+		saved.Operations[0].NativeBatchID != "native-1" || saved.Operations[0].OperationID == "" {
+		t.Fatalf("committed switch was not retained for reconciliation: %+v", saved)
+	}
+	if _, err := svc.Retry(t.Context(), id); !errors.Is(err, ErrNotRetryable) {
+		t.Fatalf("retry of committed switch: %v", err)
+	}
+	ports.settleOnStatus = true
+	restarted := New(store, restoreProgressFailure{ports})
+	restarted.async = false
+	restarted.pollInterval = time.Millisecond
+	if got := runBatch(t, restarted, id); got.State != assistantwire.AssistantMigrationBatchCompleted || ports.calls["conversation-start"] != 1 {
+		t.Fatalf("forward recovery: %+v, calls %v", got, ports.calls)
+	}
+	if _, err := restarted.Undo(t.Context(), id, ""); err != nil {
+		t.Fatal(err)
+	}
+	got := runBatch(t, restarted, id)
+	saved = findStep(storedBatch(t, store, id), conversation.ID)
+	if got.State != assistantwire.AssistantMigrationBatchUndone || ports.calls["conversation-restore"] != 1 ||
+		len(saved.UndoBatches) != 1 || saved.UndoBatches[0] != "reverse-1" || !saved.UndoDone {
+		t.Fatalf("reverse recovery: %+v, calls %v", saved, ports.calls)
+	}
+}
+
 func TestBusyConversationRetryOnlySendsRemainingIDs(t *testing.T) {
 	svc, _, ports := newTestService()
 	ports.convCount = 3

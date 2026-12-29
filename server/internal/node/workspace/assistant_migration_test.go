@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/localpath"
@@ -151,7 +152,7 @@ func TestRenameUploadNoReplaceDoesNotOverwriteSwappedTarget(t *testing.T) {
 		t.Fatalf("no-create selection reserved %s: %v", freeTo, statErr)
 	}
 	err = RenameUpload(freeFrom, freeTo, true)
-	if errors.Is(err, ErrNoReplaceRename) {
+	if errors.Is(err, ErrNoReplaceRename) && runtime.GOOS != "windows" {
 		assertMigrationFileContent(t, freeFrom, "free")
 		if _, statErr := os.Lstat(freeTo); !errors.Is(statErr, fs.ErrNotExist) {
 			t.Fatalf("target exists after unsupported no-replace rename: %v", statErr)

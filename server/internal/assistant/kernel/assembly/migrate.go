@@ -336,7 +336,7 @@ func (a *migrationAdapter[S]) StartConversations(ctx context.Context, source, ta
 	}
 	items := migrationConversationItems(report)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
+		if report.BatchID != "" || errors.Is(err, context.DeadlineExceeded) {
 			err = migrate.Uncertain(err)
 		} else {
 			err = migrate.Temporary(err)
