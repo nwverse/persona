@@ -622,6 +622,7 @@ func (s *Service) attachChainRoute(ctx context.Context, ix proto.Interaction, la
 // its hold runs even while the rung looks busy and then hands the card up.
 func (s *Service) relayChainCard(ctx context.Context, ix proto.Interaction, to, machine string, held time.Time) {
 	if s.relays.setup.Unreachable().Has(to) { // it takes no message: the card moves on now instead (askTick, #38697)
+		s.tellCardsRefused(ctx, machine, to, proto.CodeAgyChannelRequired, []proto.Interaction{ix})
 		go s.askTick(time.Now())
 		return
 	}

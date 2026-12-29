@@ -481,6 +481,7 @@ func (s *Service) repeatToOwner(ix proto.Interaction) {
 // signalAsk tells conversation to that task todo's card ix (step: the rung it reached) waits for it: in its turn at its
 func (s *Service) signalAsk(todo, to string, ix proto.Interaction, step int) {
 	if s.relays.setup.Unreachable().Has(to) { // as relayChainCard (#38697)
+		s.tellCardsRefused(context.Background(), s.conversationMachine(context.Background(), to, ""), to, proto.CodeAgyChannelRequired, []proto.Interaction{ix})
 		go s.askTick(time.Now())
 		return
 	}

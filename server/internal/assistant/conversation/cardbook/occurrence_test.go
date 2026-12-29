@@ -130,6 +130,27 @@ func TestAnotherOccurrenceCannotJoin(t *testing.T) {
 	}
 }
 
+// Only the card a message carried counts as still with its conversation: not a newer one under the same ID, one that
+// moved on, or one that is being answered.
+func TestStillWithIsTheCardTheMessageCarried(t *testing.T) {
+	var b Book
+	for _, id := range []string{"here", "moved", "claimed"} {
+		ix := permission(id)
+		put(&b, ix)
+		b.RouteAsk(ix, "task", NewLadder("mac", []string{"mac", "mac"}, []string{"lead", "main"}), start)
+	}
+	moved, _ := b.View("moved")
+	b.MoveWaiting(moved.Ix(), "lead", NewReviewer("main", "mac", ""))
+	b.EndSession("run", func(string) bool { return true }, []string{"claimed"})
+	ids := []string{"here", "moved", "claimed", "gone"}
+	if got := b.StillWith("lead", ids, start); len(got) != 1 || got[0].ID != "here" {
+		t.Errorf("with lead: %+v", got)
+	}
+	if got := b.StillWith("lead", ids, start.Add(-time.Minute)); len(got) != 0 {
+		t.Errorf("an older card's message found %+v", got)
+	}
+}
+
 // Two cards that came at once share every time a message is bound to: only the ID tells the message's own.
 func TestWaitingAtLeavesOutOnlyTheMessagesCard(t *testing.T) {
 	var b Book

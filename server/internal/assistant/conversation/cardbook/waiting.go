@@ -79,6 +79,24 @@ func (b *Book) RungOf(id, to string) (held time.Time, machine string, ok bool) {
 	return time.Time{}, "", false
 }
 
+// StillWith are the cards among ids that wait with conversation to. raised, when known, is when the card was raised: a
+// newer one under the same ID is not it.
+func (b *Book) StillWith(to string, ids []string, raised time.Time) []proto.Interaction {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []proto.Interaction
+	for _, id := range ids {
+		c := b.cards[id]
+		if c == nil || c.claimed || !raised.IsZero() && !c.isOccurrence(raised) {
+			continue
+		}
+		if _, _, waits := c.route.RelayBinding(to); waits {
+			out = append(out, c.displayLocked())
+		}
+	}
+	return out
+}
+
 // TaskAt is the A2A task an agent rung is asked on, for the stay that began at held.
 func (b *Book) TaskAt(id string, held time.Time) string {
 	b.mu.Lock()
