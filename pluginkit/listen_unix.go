@@ -53,7 +53,14 @@ func listenUnix(path string) (net.Listener, error) {
 		return nil, fmt.Errorf("pluginkit: %q is not a unix socket (mode %v)", path, fi.Mode())
 	}
 	if err := listenUnixChmod(path, 0o600); err != nil {
+		// Disable automatic unlink on Close and only remove path if it still
+		// refers to the exact socket inode we bound, avoiding unlinking a
+		// replacement file swapped in after the initial Lstat.
+		disableUnixUnlink(ln)
 		_ = ln.Close()
+		if cur, lerr := listenUnixLstat(path); lerr == nil && cur.Mode()&os.ModeSocket != 0 && os.SameFile(fi, cur) {
+			_ = os.Remove(path)
+		}
 		return nil, fmt.Errorf("pluginkit: chmod unix socket %q: %w", path, err)
 	}
 	return ln, nil

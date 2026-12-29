@@ -352,6 +352,34 @@ func TestListenUnixFailClosedOnChmodAndNonSocket(t *testing.T) {
 		}
 	})
 
+	t.Run("chmod_error_preserves_replacement_file_swapped_after_lstat", func(t *testing.T) {
+		sock := filepath.Join(shortSocketDir(t), "c-swap.sock")
+		prevChmod := listenUnixChmod
+		listenUnixChmod = func(p string, _ os.FileMode) error {
+			// Substitute a regular file at the socket pathname before failing chmod.
+			if err := os.Remove(p); err != nil {
+				return err
+			}
+			if err := os.WriteFile(p, []byte("replacement"), 0o600); err != nil {
+				return err
+			}
+			return errors.New("injected chmod error after swap")
+		}
+		t.Cleanup(func() { listenUnixChmod = prevChmod })
+
+		ln, err := listenUnix(sock)
+		if err == nil || !strings.Contains(err.Error(), "injected chmod error after swap") {
+			if ln != nil {
+				_ = ln.Close()
+			}
+			t.Fatalf("listenUnix = (%v, %v), want injected chmod error after swap", ln, err)
+		}
+		got, readErr := os.ReadFile(sock)
+		if readErr != nil || string(got) != "replacement" {
+			t.Fatalf("replacement file at swapped path was unexpectedly removed or altered: (%q, %v)", string(got), readErr)
+		}
+	})
+
 	t.Run("non_socket_lstat_fails_closed_without_unlinking_foreign_file", func(t *testing.T) {
 		dir := shortSocketDir(t)
 		sock := filepath.Join(dir, "s.sock")
