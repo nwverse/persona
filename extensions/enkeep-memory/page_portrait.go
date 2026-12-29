@@ -278,10 +278,10 @@ func findPortraitClaim(pt *portrait.Portrait, id string) (*portrait.PortraitClai
 
 // portraitClaimPage renders one portrait claim with editable text, original quote provenance,
 // linked L0 entries, and Right/Wrong/Edit actions (Open: "pt:<claimID>").
-func (a *app) portraitClaimPage(t tr, st *store.State, id string, sub ...string) *wire.View {
-	evidenceOffset := ""
-	if len(sub) > 0 {
-		evidenceOffset = sub[0]
+func (a *app) portraitClaimPage(t tr, st *store.State, id string, states ...page) *wire.View {
+	evidenceOffset := "0"
+	if len(states) > 0 {
+		evidenceOffset = fmt.Sprint(states[0].Pos["evidence"])
 	}
 	pt := a.portraitSnapshot(st)
 	cl, sec := findPortraitClaim(pt, id)
@@ -337,7 +337,7 @@ func (a *app) portraitClaimPage(t tr, st *store.State, id string, sub ...string)
 			if e := st.Entries[eid]; e != nil {
 				for _, ev := range entryEvidence(st, e) {
 					if ev.Ref != "" {
-						byRef[ev.Ref] = ev
+						byRef[ev.Ref+"\x00"+st.QuoteOf(ev)] = ev
 					}
 				}
 			}
@@ -348,10 +348,11 @@ func (a *app) portraitClaimPage(t tr, st *store.State, id string, sub ...string)
 		if strings.TrimSpace(q.Text) == "" {
 			continue
 		}
-		ev, ok := byRef[q.Ref]
+		ev, ok := byRef[q.Ref+"\x00"+q.Text]
 		if !ok {
-			ev = entry.Evidence{Source: q.Source, Ref: q.Ref, Day: q.Day, Quote: q.Text, Role: "unverified"}
+			ev = entry.Evidence{Source: q.Source, Ref: q.Ref, Day: q.Day, Role: "unverified"}
 		}
+		ev.Quote, ev.QuoteRef = q.Text, ""
 		evidence = append(evidence, ev)
 	}
 	v.Sections = append(v.Sections, evidenceSections(t, st, evidence, evidenceOffset, t.s("原话出处", "Original quotes"))...)

@@ -97,7 +97,7 @@ func curationStatusAt(t tr, st *store.State, dailyAt string, paused, running boo
 		state = t.s("自动整理现在暂停着", "automatic curation is paused")
 	case dailyAt == "":
 		state = t.s("自动整理现在关着", "automatic curation is off")
-	case st != nil && st.ModelPause != nil:
+	case modelPauseActive(st):
 		state = t.s("自动整理在等模型恢复", "automatic curation is waiting for the model")
 	case day == "":
 		state = t.s("还没整理过，等下一次自动整理", "no daily run yet; waiting for the next automatic run")

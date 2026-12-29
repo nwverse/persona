@@ -23,18 +23,18 @@ const reviewPriority = "priority"
 
 // page is the main page's state.
 type page struct {
-	Tab   string `json:"tab,omitempty"`   // the v4 tabs (page_v4.go), or an older one: rules | judgement | memory | fact | knowledge | graph
-	Open  string `json:"open,omitempty"`  // a proposal (K-…), an item (i-…), a node (n-… / me), a run; v4: e:<entry>, card:<person>, types:<facet>, onboarding, rulebooks, rb:<slug>[:new|:preview|:history], rbe:<slug>/<id>
-	Class string `json:"class,omitempty"` //
-	Facet string `json:"facet,omitempty"` // the facets tab's facet
-	Check string `json:"check,omitempty"` // the check page's part: u1…u8, f1
-	Sub   string `json:"sub,omitempty"`   // check detail/source, or the current list's pagination offset
-	FSub  string `json:"fsub,omitempty"`  // focus-contact pagination, separate from standard contacts
-	ESub  string `json:"esub,omitempty"`  // evidence pagination, separate from the underlying list
-	RSub  string `json:"rsub,omitempty"`  // related-entry pagination, separate from evidence and the list
-	Show  string `json:"show,omitempty"`  // "reported": a card with its reported-only lines unfolded; rulebook filter, or "priority" on Review
-	Query string `json:"q,omitempty"`     // people tab or rulebook search query
-	FB    string `json:"fb,omitempty"`    // transient in-memory feedback ID for managed rulebook or review batch actions
+	Tab        string         `json:"tab,omitempty"`   // the v4 tabs (page_v4.go), or an older one: rules | judgement | memory | fact | knowledge | graph
+	Open       string         `json:"open,omitempty"`  // a proposal (K-…), an item (i-…), a node (n-… / me), a run; v4: e:<entry>, card:<person>, types:<facet>, onboarding, rulebooks, rb:<slug>[:new|:preview|:history], rbe:<slug>/<id>
+	Class      string         `json:"class,omitempty"` //
+	Facet      string         `json:"facet,omitempty"` // the facets tab's facet
+	Check      string         `json:"check,omitempty"` // the check page's part: u1…u8, f1
+	Sub        string         `json:"sub,omitempty"`   // check detail/source and review-only offsets
+	Pos        map[string]int `json:"pos,omitempty"`   // list name -> offset; each list owns its position
+	From       *page          `json:"from,omitempty"`  // previous browsing layer for old clients
+	PartFilter string         `json:"pf,omitempty"`    // person-card part filter
+	Show       string         `json:"show,omitempty"`  // "reported": a card with its reported-only lines unfolded; rulebook filter, or "priority" on Review
+	Query      string         `json:"q,omitempty"`     // people tab or rulebook search query
+	FB         string         `json:"fb,omitempty"`    // transient in-memory feedback ID for managed rulebook or review batch actions
 	// PR 2 review queue. Batch is "" (group list), "select" (multi-choice picker)
 	// or "confirm" (change list before apply). The selected ids and their content
 	// fingerprints live in an in-memory session keyed by BID: the 16 KiB state cap
@@ -602,6 +602,18 @@ func (a *app) runPage(s page) *wire.View {
 	return &wire.View{Title: "不见了", Sections: []wire.Section{{Items: []wire.Component{{Type: wire.ComponentEmpty, Title: "这次运行不见了"}}}}}
 }
 
+func pushFrom(dest, from page) page {
+	depth := 1
+	for p := &from; p.From != nil && depth < 8; p = p.From {
+		depth++
+	}
+	if depth >= 8 {
+		from.From = nil
+	}
+	dest.From = &from
+	return dest
+}
+
 func isReadOnlyPageAction(act string) bool {
 	switch act {
 	case "", "tab", "back", "facet", "facet:chart", "check", "people:search", "entry:search", "card:search":
@@ -669,6 +681,10 @@ func (a *app) homeAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionRes
 		s.Batch, s.BID, s.TID, s.BatchAct, s.ReturnGroup, s.BaseSub = "", "", "", "", "", ""
 		s = page{Tab: tab}
 	case act == "back":
+		if s.From != nil {
+			s = *s.From
+			break
+		}
 		switch {
 		case s.Open == "health" && legacyUI(r.UIVersion):
 			s = page{Tab: tabStart, Open: "manage"}

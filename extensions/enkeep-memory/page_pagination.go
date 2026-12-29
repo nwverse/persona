@@ -129,9 +129,23 @@ func isPagerAction(act, scope string) bool {
 	return act == scope+":prev" || act == scope+":next"
 }
 
+var browsingPageSizes = map[string]int{
+	"facet": 40, "deleted": 40, "people": 40, "people-focus": 40, "people-entries": 40,
+	"card": 40, "evidence": 20, "related-counters": 40, "related-members": 40,
+}
+
+func browsingPageSize(scope string) int { return browsingPageSizes[scope] }
+
 func isAnyPagerAction(act string) bool {
 	i := strings.LastIndex(act, ":")
 	return i > 0 && (act[i+1:] == "prev" || act[i+1:] == "next")
+}
+
+func pagerScope(act string) string {
+	if !isAnyPagerAction(act) {
+		return ""
+	}
+	return strings.TrimSuffix(strings.TrimSuffix(act, ":prev"), ":next")
 }
 
 // pagerDirection reports whether a pager action moves forward.

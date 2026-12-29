@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -592,7 +593,7 @@ func (c *pr1Client) want(t *testing.T, want page) {
 	if err := json.Unmarshal([]byte(c.view.State), &got); err != nil {
 		t.Fatalf("v%d %s: %v", c.params.UIVersion, c.view.Title, err)
 	}
-	if got != want || c.view.Title == "不见了" {
+	if !reflect.DeepEqual(got, want) || c.view.Title == "不见了" {
 		t.Fatalf("v%d got %+v, want %+v", c.params.UIVersion, got, want)
 	}
 }

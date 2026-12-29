@@ -52,7 +52,7 @@ func (a *app) v4Open(ctx context.Context, t tr, s page) *wire.View {
 	case s.Open == "portrait":
 		return a.portraitPage(t, st)
 	case strings.HasPrefix(s.Open, "pt:"):
-		return a.portraitClaimPage(t, st, strings.TrimPrefix(s.Open, "pt:"), s.ESub)
+		return a.portraitClaimPage(t, st, strings.TrimPrefix(s.Open, "pt:"), s)
 	case s.Open == "ledger":
 		return a.ledgerPageCtx(ctx, t, st)
 	case strings.HasPrefix(s.Open, "lr:"):
@@ -160,12 +160,14 @@ func (a *app) headItems(t tr, st *store.State) []wire.Component {
 	return out
 }
 
+func modelPauseActive(st *store.State) bool { return st != nil && st.ModelPause != nil }
+
 // pauseLine says, while the passes wait for the model (State.ModelPause), why, since when and when they try again.
 // After curate.PausedAfter failures in a row it says the curator is paused; before, that the model is briefly
 // unavailable. "" when nothing waits.
 // st is the state the page is drawn from (the caller holds its lock).
 func (a *app) pauseLine(t tr, st *store.State, now time.Time) (string, string) {
-	if st == nil || st.ModelPause == nil {
+	if !modelPauseActive(st) {
 		return "", ""
 	}
 	cp := *st.ModelPause

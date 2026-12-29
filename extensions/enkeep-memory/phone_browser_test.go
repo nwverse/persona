@@ -64,7 +64,7 @@ func viewItems(v *wire.View) []wire.Component {
 func TestPhoneListReachesLastAndSearches(t *testing.T) {
 	a := v4App(t)
 	addSyntheticEntries(a, 32001)
-	last := page{Tab: tabFacets, Facet: string(entry.Workflow), Sub: "32000"}
+	last := page{Tab: tabFacets, Facet: string(entry.Workflow), Pos: map[string]int{"facet": 32000}}
 	v, _ := render(t, a, last, "en")
 	found := false
 	for _, it := range viewItems(v) {
@@ -303,16 +303,16 @@ func TestPhoneActionsFromClickKeepNavigationState(t *testing.T) {
 	addSyntheticEntries(a, 120)
 	start := page{Tab: tabFacets, Facet: string(entry.Workflow)}
 	_, p := act(t, a, start, "entry:search", map[string]string{"q": "synthetic"}, "en")
-	if p.Query != "synthetic" || p.Sub != "" {
+	if p.Query != "synthetic" || len(p.Pos) != 0 {
 		t.Fatalf("search state = %+v", p)
 	}
 	_, p = act(t, a, p, "facet:next", nil, "en")
-	if p.Sub != "40" {
+	if p.Pos["facet"] != 40 {
 		t.Fatalf("facet next fallback offset = %q, want 40", p.Sub)
 	}
-	deleted := page{Tab: tabFacets, Show: "deleted", Query: "private", Sub: "80", FSub: "40", ESub: "20"}
+	deleted := page{Tab: tabFacets, Show: "deleted", Query: "private", Pos: map[string]int{"deleted": 80, "people-focus": 40, "evidence": 20}}
 	_, p = act(t, a, deleted, "tab", map[string]string{"tab": tabFacets}, "en")
-	if p.Show != "" || p.Query != "" || p.Sub != "" || p.FSub != "" || p.ESub != "" {
+	if p.Show != "" || p.Query != "" || len(p.Pos) != 0 {
 		t.Fatalf("tab switch carried stale state: %+v", p)
 	}
 	v, _ := render(t, a, p, "en")
@@ -333,8 +333,8 @@ func TestPhoneEvidenceNextFromDetailReaches45(t *testing.T) {
 	s := page{Tab: tabFacets, Facet: string(entry.Interaction), Open: "e:e-evidence"}
 	for _, want := range []string{"20", "40"} {
 		_, s = act(t, a, s, "evidence:next", nil, "en")
-		if s.ESub != want || s.Sub != "" {
-			t.Fatalf("evidence state = %+v, want ESub %s and list Sub untouched", s, want)
+		if s.Pos["evidence"] != 20 && want == "20" || s.Pos["evidence"] != 40 && want == "40" {
+			t.Fatalf("evidence state = %+v, want position %s", s, want)
 		}
 	}
 	v, _ := render(t, a, s, "en")
@@ -438,7 +438,7 @@ func TestPhoneCard300EntriesReachLastAndSearch(t *testing.T) {
 	v, _ := render(t, a, s, "en")
 	raw, _ := json.Marshal(v)
 	if !strings.Contains(string(raw), "e-card-299") {
-		t.Fatalf("last card entry missing at offset %q", s.Sub)
+		t.Fatalf("last card entry missing at offset %v", s.Pos)
 	}
 	_, s = act(t, a, s, "card:search", map[string]string{"q": "e-card-299"}, "en")
 	v, _ = render(t, a, s, "en")

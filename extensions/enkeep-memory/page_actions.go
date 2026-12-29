@@ -49,21 +49,14 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 	}
 	c := a.c
 	switch {
-	case isAnyPagerAction(act):
-		scope := strings.TrimSuffix(strings.TrimSuffix(act, ":prev"), ":next")
-		size := 40
-		offset := &s.Sub
-		if scope == "evidence" {
-			size = 20
-			offset = &s.ESub
-		} else if scope == "related" {
-			offset = &s.RSub
-		} else if scope == "people-entries" {
-			offset = &s.ESub
-		} else if scope == "people-focus" {
-			offset = &s.FSub
+	case browsingPageSize(pagerScope(act)) > 0:
+		scope := pagerScope(act)
+		size := browsingPageSize(scope)
+		if s.Pos == nil {
+			s.Pos = map[string]int{}
 		}
-		*offset = pagerTarget(*offset, values, strings.HasSuffix(act, ":next"), size)
+		current := fmt.Sprint(s.Pos[scope])
+		s.Pos[scope] = parseOffset(pagerTarget(current, values, strings.HasSuffix(act, ":next"), size))
 		return "", true, nil
 	case act == "facet":
 		*s = page{Tab: tabFacets, Facet: values["facet"]}
@@ -78,9 +71,13 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 	case act == "check":
 		*s = page{Tab: tabCheck, Check: values["check"]}
 		return "", true, nil
+	case act == "card:filter":
+		s.PartFilter = values["part"]
+		s.Pos = nil
+		return "", true, nil
 	case act == "people:search" || act == "entry:search" || act == "card:search":
 		s.Query = strings.TrimSpace(values["q"])
-		s.Sub, s.FSub, s.FB = "", "", ""
+		s.Pos, s.FB = nil, ""
 		return "", true, nil
 	}
 	write := func(f func(st *store.State) (bool, error)) error {
