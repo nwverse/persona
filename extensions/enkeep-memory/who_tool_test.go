@@ -84,6 +84,21 @@ func TestWhoRejectsInvalidTargetsAndArguments(t *testing.T) {
 	}
 }
 
+func TestMergeRequiresMatchingWhoLimits(t *testing.T) {
+	keep := dispRule("rule-keep", ledger.StatusActive)
+	drop := dispRule("rule-drop", ledger.StatusActive)
+	drop.Executors = []string{"main"}
+	a, _ := newDispositionApp(t, nil, keep, drop)
+	_, err := callDecide(a, dispositionDecision{Action: "merge", KeepID: keep.ID, DropIDs: []string{drop.ID},
+		ExpectedRevisions: map[string]uint64{keep.ID: 0, drop.ID: 0}})
+	if err == nil || !strings.Contains(err.Error(), "different who limits") {
+		t.Fatalf("merge with mismatched who error=%v", err)
+	}
+	if a.ledgerSnapshot().Rules[drop.ID].Status == ledger.StatusRetired {
+		t.Fatal("rejected merge retired the drop")
+	}
+}
+
 func TestWhoRefusesUserEditedRule(t *testing.T) {
 	r := dispRule("rule-who", ledger.StatusActive)
 	r.UserEdited = true
