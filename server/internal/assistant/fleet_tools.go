@@ -477,7 +477,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			cc := s.connectorCallContext(ctx, session)
 			if assistant && machine != "" && session != "" && !s.isRoom(session) && guestErr == nil && !callerGuest && visitor == "" {
 				if !s.isBackgroundSession(ctx, session) && (ctx.Value(asideCallerKey{}) == nil || connector.WorkspaceOperation(name) == "") {
-					cc.ConversationID = session
+					cc.ConversationID, cc.CallerRoles = session, connector.VerifiedCallerRoles(ctx.Value(asideCallerKey{}) == nil && !s.isInboxSession(ctx, session) && !s.runsScheduledTask(ctx, session) && !s.schedule().CleanRoundSession(session) && spaceKnown && callerSpace == "" && (origin == "" || origin == OriginUser || origin == OriginTask), s.rulebooks().CallerRoles(ctx, session))
 				}
 				ctx = connector.WithOwnerCaller(ctx)
 			} else {

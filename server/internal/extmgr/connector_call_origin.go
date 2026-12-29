@@ -26,7 +26,7 @@ type connectorCallOrigin struct {
 func snapshotConnectorCallOrigin(ctx context.Context) connectorCallOrigin {
 	cc, ok := connector.CallContextOf(ctx)
 	if ok && cc.Categories != nil {
-		cc.Categories = slices.Clone(cc.Categories)
+		cc.Categories, cc.CallerRoles = slices.Clone(cc.Categories), slices.Clone(cc.CallerRoles)
 	}
 	return connectorCallOrigin{cc: cc, hasCC: ok, owner: connector.OwnerCallerOf(ctx)}
 }
@@ -82,10 +82,7 @@ func (m connectorCallOriginMeta) origin() connectorCallOrigin {
 		return o
 	}
 	o.hasCC = true
-	o.cc = connector.CallContext{
-		Track: m.CallTrack, TrackKind: m.CallTrackKind,
-		ConversationID: m.CallConversationID, OriginDeviceID: m.CallOriginDeviceID,
-	}
+	o.cc = connector.CallContext{Track: m.CallTrack, TrackKind: m.CallTrackKind, ConversationID: m.CallConversationID, OriginDeviceID: m.CallOriginDeviceID}
 	if m.CallCategories != nil {
 		o.cc.Categories = append([]string{}, *m.CallCategories...)
 	}

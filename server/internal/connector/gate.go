@@ -29,13 +29,19 @@ type Rule struct {
 	Connector string         `json:"connector"`
 	Action    string         `json:"action"`
 	Match     map[string]any `json:"match,omitempty"`
-	Decision  string         `json:"decision"`
+	// CallerRoles, when nonempty, also requires one of the caller's verified main/leader role grants.
+	CallerRoles []string `json:"caller_roles,omitempty"`
+	Decision    string   `json:"decision"`
 
 	// fromUser marks a rule the user made from the ledger (SetUserRules), so a write it let through is told apart from one a
 	// hand-written rule did (LetThrough.UserRule). Not in the JSON: no file can say it.
 	fromUser bool
 	ruleID   string
-	use      *userRuleUse
+	// matchedRole is the configured caller role that made this rule match, for the structured audit. ruleIndex names a
+	// hand-written rule's position in the combined gate list.
+	matchedRole string
+	ruleIndex   int
+	use         *userRuleUse
 	// scope and conversation are an auto-allow rule's (autoallow.go): such a rule matches only an owner caller, and a
 	// conversation one only in its conversation (matchAutoAllow).
 	scope        string
@@ -62,6 +68,11 @@ func ValidateRules(rules []Rule) error {
 				return fmt.Errorf("connector_gate[%d]: bad pattern %q", i, p)
 			}
 		}
+		for _, role := range r.CallerRoles {
+			if !ValidCallerRole(role) {
+				return fmt.Errorf("connector_gate[%d]: caller role %q is main, leader or leader:<conversation id or project>", i, role)
+			}
+		}
 		if r.Connector == Lark {
 			if _, ok := larkRule(r); !ok {
 				return fmt.Errorf("connector_gate[%d]: a lark action is \"<METHOD> <path>\" or \"*\", not %q", i, r.Action)
@@ -78,7 +89,9 @@ func LarkRules(rules []Rule, larkGate []proto.LarkRule) []proto.LarkRule {
 	var out []proto.LarkRule
 	now := userRuleNow()
 	for _, r := range rules {
-		if r.Connector != Lark || r.scope != "" {
+		if r.Connector != Lark || r.scope != "" || len(r.CallerRoles) > 0 {
+			// A caller_roles condition cannot be evaluated by the node/extension gate, which receives no internal caller
+			// role claim. Omitting the rule keeps the phone confirmation instead of projecting an unconditional allow.
 			continue
 		}
 		if r.Decision == Allow && !r.use.available(now) {
@@ -97,7 +110,8 @@ func GateRules(rules []Rule, id string) []proto.LarkRule {
 	var out []proto.LarkRule
 	now := userRuleNow()
 	for _, r := range rules {
-		if r.Connector != id || r.scope != "" {
+		if r.Connector != id || r.scope != "" || len(r.CallerRoles) > 0 {
+			// Role conditions stay in the hub/manager gate; a command gate outside it cannot prove the caller's role.
 			continue
 		}
 		if r.Decision == Allow && !r.use.available(now) {
@@ -136,6 +150,16 @@ func Decide(rules []Rule, m Manifest, id, name string, args json.RawMessage) str
 	return d
 }
 
+// DecideContext is Decide with the call's verified internal caller context. Rules with caller_roles match only here;
+// the context-free Decide deliberately evaluates them as non-matching, which fails closed for an Allow.
+func DecideContext(ctx context.Context, rules []Rule, m Manifest, id, name string, args json.RawMessage) string {
+	cc, _ := CallContextOf(ctx)
+	d, _, _ := decide(rules, m, id, name, args, false, gateCall{
+		conversation: cc.ConversationID, owner: OwnerCallerOf(ctx), roles: cc.CallerRoles,
+	})
+	return d
+}
+
 // decide is Decide and the rule that said so: nil when no rule did (Confirm because none matched, or because
 // ConfirmAlways turned an Allow into one; Deny because args give a field more than once). When consume is true, a
 // matching Allow rule with a turn limit atomically consumes one turn; if it is already exhausted or expired, decide
@@ -147,13 +171,26 @@ func decide(rules []Rule, m Manifest, id, name string, args json.RawMessage, con
 	var fields map[string]any
 	_ = json.Unmarshal(args, &fields)
 	now := userRuleNow()
-	for _, r := range rules {
+	for i, r := range rules {
+		r.ruleIndex = i
 		if r.scope != "" {
 			if !matchAutoAllow(r, call, id, name, args, fields) {
 				continue
 			}
 		} else if !matchRule(r, id, name, fields) {
 			continue
+		}
+		if len(r.CallerRoles) > 0 {
+			// A role rule never matches an anonymous, non-owner or unresolved caller. Unknown roles and missing identity
+			// simply do not match, so the gate reaches later rules or its default: phone confirmation.
+			if !call.owner || call.conversation == "" {
+				continue
+			}
+			matched, ok := matchCallerRoles(r.CallerRoles, call.roles)
+			if !ok {
+				continue
+			}
+			r.matchedRole = matched
 		}
 		if r.Decision == Allow && !r.use.available(now) {
 			continue
@@ -432,7 +469,7 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 	each := confirmsEach(ctx)
 	privacy := outboundPrivacy(ctx)
 	cc, _ := CallContextOf(ctx)
-	call := gateCall{conversation: cc.ConversationID, owner: OwnerCallerOf(ctx)}
+	call := gateCall{conversation: cc.ConversationID, owner: OwnerCallerOf(ctx), roles: cc.CallerRoles}
 	d, rule, used := decide(rules, c.Manifest(), c.ID(), name, args, !each && privacy == nil, call)
 	if d == Allow && each {
 		d = Confirm
@@ -460,6 +497,9 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 		res := proto.ErrorResult(proto.ToolErrorDeclined, text, 0)
 		return gatePlan{result: &res}
 	case Allow:
+		if rule != nil && rule.matchedRole != "" {
+			emitCallerRoleAudit(ctx, pol.callerRoleAudit, newCallerRoleAudit(c, rule, cc, name, args))
+		}
 		if rule != nil && rule.scope != "" && pol.autoAllowed != nil {
 			pol.autoAllowed(ctx, rule.ruleID, c.ID(), name)
 		}
@@ -535,6 +575,8 @@ type gatePolicy struct {
 	batches *batchGrants
 	// autoAllowed is told of a write an auto-allow rule let through (Registry.SetAutoAllowed); nil tells nobody.
 	autoAllowed func(ctx context.Context, ruleID, connector, action string)
+	// callerRoleAudit persists the safe attribution of a caller_roles allow; the structured log record is emitted either way.
+	callerRoleAudit CallerRoleAuditSink
 }
 
 // prepareCardFor evaluates guarded auto-confirm and otherwise describes the action for an approval card.

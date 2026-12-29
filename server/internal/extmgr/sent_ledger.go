@@ -76,7 +76,9 @@ func (h *Manager) newConnectors(rules []connector.Rule) *connector.Registry {
 			h.logf("connector_auto_confirm: %v", err)
 		}
 	}
-	r.SetSent(h.recordSent)
+	r.SetSent(h.recordSent, func(ctx context.Context, a connector.CallerRoleAudit) {
+		h.audit(ctx, a.Text("connector"), connector.CallerRoleAuditAction, "conversation:"+a.Text("conversation_id"), a.Detail())
+	})
 	r.SetUserRuleUsed(h.recordUserRuleUsed)
 	r.SetAutoAllowed(h.recordAutoAllowed)
 	r.SetLedgerGuard(h.ledgerGuard)
