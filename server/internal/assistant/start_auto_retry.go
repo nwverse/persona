@@ -259,11 +259,6 @@ func (s *Service) autoRetryStart(ctx context.Context, t *PlanTask, retry bool, m
 	return ctx, mid, sid, err
 }
 
-type planTaskSettlementStore interface {
-	FailTodoForPlanTask(context.Context, string, string, time.Time, string, int, string, ...*db.TodoRun) (*db.TodoRow, error)
-	LinkTodoAgentForPlanTask(context.Context, string, string, string, string, string, string, string, string, string, bool, time.Time, string, int, string, ...*db.TodoRun) ([]string, error)
-}
-
 // Take the to-do write before settling the plan, matching authorizeTaskTerminal and the database.
 func (s *Service) withTodoWritePlanLock(planID string, lock func() error, fn func()) error {
 	if lock != nil {
@@ -281,7 +276,7 @@ func (s *Service) withTodoWritePlanLock(planID string, lock func() error, fn fun
 func (s *Service) failStartAttempt(ctx context.Context, planID string, i int, t PlanTask, reason string) (bool, error) {
 	var superseded bool
 	var storeFail func(time.Time) (*db.TodoRow, error)
-	if fs, ok := s.store().(planTaskSettlementStore); ok && planID != "" {
+	if fs, ok := s.store().(taskapp.PlanTaskSettlementStore); ok && planID != "" {
 		storeFail = func(now time.Time) (*db.TodoRow, error) {
 			return fs.FailTodoForPlanTask(t.guardAdmission(ctx, false), t.TodoID, reason, now, planID, i, t.startAttempt.KeyString(), t.run)
 		}
