@@ -1380,11 +1380,25 @@ func TestBackfillWatchRestartsAfterMidPageRewrite(t *testing.T) {
 }
 
 func TestBackfillWatchBoundsRepeatedRewrites(t *testing.T) {
-	d, err := New(Config{Home: t.TempDir()})
+	sockDir, err := os.MkdirTemp("/tmp", "traex-replay-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	node := fakenode.Start(t, fakenode.Options{Dir: sockDir})
+	d, err := New(Config{Home: t.TempDir(), SocketPath: node.SocketPath})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer d.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := d.rt.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
 	const sid = "watch"
 	d.watches[sid] = watchState{History: "a"}
 	resets := 0
@@ -1401,8 +1415,27 @@ func TestBackfillWatchBoundsRepeatedRewrites(t *testing.T) {
 		}
 		return traexstore.Page{ToSeq: after + 1, MoreAfter: true}, strings.Repeat("b", resets+1), nil, nil
 	}
-	d.backfillPages(context.Background(), sid, 7, "a", read)
+	d.backfillPages(ctx, sid, 7, "a", read)
 	if resets != 2 || d.watches[sid].History != lastReset {
 		t.Fatalf("resets = %d, committed generation %q without a reset from zero", resets, d.watches[sid].History)
+	}
+	// A round trip flushes all earlier notifications on this connection.
+	if err := node.Call(ctx, "session.list", map[string]any{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	events := node.EventsNamed(runtimesdk.EventSessionItems)
+	if len(events) != resets {
+		t.Fatalf("got %d replay events for %d resets", len(events), resets)
+	}
+	for i, ev := range events {
+		var page watchItemsEvent
+		if err := json.Unmarshal(ev.Params, &page); err != nil {
+			t.Fatal(err)
+		}
+		last := i == len(events)-1
+		if page.FromSeq == nil || *page.FromSeq != 0 || page.ToSeq != 1 ||
+			!page.BatchMore || page.MoreAfter != last {
+			t.Fatalf("replay page %d = %s, want a reset and continuation only on the last page", i, ev.Params)
+		}
 	}
 }

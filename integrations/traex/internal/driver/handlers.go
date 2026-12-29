@@ -636,7 +636,7 @@ func (d *Driver) backfillPages(ctx context.Context, sid string, since int64, kno
 		historyChanged := history != "" && knownHistory != "" && history != knownHistory
 		if historyChanged && after > 0 {
 			// Never publish the new generation at the old generation's cursor.
-			if restarts == maxRestarts || ctx.Err() != nil {
+			if ctx.Err() != nil {
 				return
 			}
 			restarts++
@@ -659,6 +659,9 @@ func (d *Driver) backfillPages(ctx context.Context, sid string, since int64, kno
 		if items == nil {
 			items = []runtimesdk.SessionItem{}
 		}
+		// End on a page with a valid cursor. Waiting for another rewrite
+		// before stopping would leave the last batch_more without more_after.
+		lastPage := i == 7 || restarts == maxRestarts
 		if len(items) > 0 || page.ToSeq != after || historyChanged || after == 0 {
 			from := int(after)
 			ev := watchItemsEvent{
@@ -669,11 +672,11 @@ func (d *Driver) backfillPages(ctx context.Context, sid string, since int64, kno
 				ToSeq:          page.ToSeq,
 				CommittedToSeq: committedToSeq,
 				BatchMore:      page.MoreAfter,
-				MoreAfter:      i == 7 && page.MoreAfter,
+				MoreAfter:      lastPage && page.MoreAfter,
 			}
 			_ = d.rt.Notify(runtimesdk.EventSessionItems, ev)
 		}
-		if !page.MoreAfter {
+		if lastPage || !page.MoreAfter {
 			return
 		}
 		after = page.ToSeq
