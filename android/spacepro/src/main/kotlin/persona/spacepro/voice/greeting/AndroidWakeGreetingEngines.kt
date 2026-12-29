@@ -2,26 +2,25 @@ package persona.spacepro.voice.greeting
 
 import android.content.Context
 import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
-import com.k2fsa.sherpa.onnx.GeneratedAudio
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** All blocking native calls run on IO; completion listeners only update the state machine. */
@@ -226,7 +225,8 @@ private fun speechAudioAttributes(): AudioAttributes = AudioAttributes.Builder()
 
 /**
  * On-device Chinese TTS backed by the bundled sherpa-onnx VITS model, for headsets like PICO Space Pro
- * that ship without an Android system TTS engine. Falls back to Android TextToSpeech if assets are absent.
+ * that ship without an Android system TTS engine. Renders to a cached WAV file and plays via MediaPlayer
+ * so PICO's spatial audio pipeline handles resampling cleanly.
  */
 internal class SherpaOnnxOfflineGreetingEngine(
     context: Context,
@@ -237,7 +237,7 @@ internal class SherpaOnnxOfflineGreetingEngine(
     private val finished = AtomicBoolean(false)
     @Volatile
     private var stopped = false
-    private var track: AudioTrack? = null
+    private var player: MediaPlayerGreetingEngine? = null
     private var fallbackTts: AndroidTextToSpeechGreetingEngine? = null
     private var completion: ((Boolean) -> Unit)? = null
 
@@ -245,68 +245,33 @@ internal class SherpaOnnxOfflineGreetingEngine(
         completion = onFinished
         val _ = scope.launch(Dispatchers.IO) {
             if (stopped || finished.get()) return@launch
-            val generated = runCatching {
-                SherpaOnnxTtsRuntime.synthesize(applicationContext, text)
+            val wavFile = runCatching {
+                SherpaOnnxTtsRuntime.synthesizeToWav(applicationContext, text)
             }.onFailure { error ->
                 val _ = runCatching { Log.w(TAG, "sherpa_tts_failed: ${error.message ?: error.javaClass.simpleName}") }
             }.getOrNull()
 
             if (stopped || finished.get()) return@launch
-            if (generated == null || generated.samples.isEmpty() || generated.sampleRate <= 0) {
+            if (wavFile == null || !wavFile.isFile || wavFile.length() <= 44L) {
                 startAndroidFallback(text, onReady, onFinished)
                 return@launch
             }
 
-            val pcm = floatToPcm16(generated.samples)
-            val byteSize = pcm.size * 2
-            val audioTrack = runCatching {
-                AudioTrack.Builder()
-                    .setAudioAttributes(speechAudioAttributes())
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(generated.sampleRate)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                            .build(),
-                    )
-                    .setBufferSizeInBytes(byteSize.coerceAtLeast(4_096))
-                    .setTransferMode(AudioTrack.MODE_STATIC)
-                    .build()
-            }.getOrNull()
-            if (audioTrack == null || audioTrack.state != AudioTrack.STATE_INITIALIZED) {
-                val _ = runCatching { audioTrack?.release() }
-                complete(false)
-                return@launch
-            }
-
+            val mediaEngine = MediaPlayerGreetingEngine(scope)
             val accepted = synchronized(lock) {
                 if (stopped || finished.get()) return@synchronized false
-                track = audioTrack
+                player = mediaEngine
                 true
             }
             if (!accepted) {
-                releaseAsync(audioTrack)
+                mediaEngine.stop()
                 return@launch
             }
 
-            val written = runCatching { audioTrack.write(pcm, 0, pcm.size) }.getOrDefault(-1)
-            if (written <= 0) {
-                complete(false)
-                return@launch
-            }
             onReady()
-            val started = runCatching {
-                audioTrack.play()
-                true
-            }.getOrDefault(false)
-            if (!started) {
-                complete(false)
-                return@launch
-            }
-
-            val durationMs = ((pcm.size * 1_000L) / generated.sampleRate).coerceIn(200L, 7_500L) + 180L
-            delay(durationMs)
-            complete(true)
+            val _ = runCatching { Log.i(TAG, "sherpa_tts_play file=${wavFile.name} bytes=${wavFile.length()}") }
+            val started = mediaEngine.start(wavFile) { success -> complete(success) }
+            if (!started) complete(false)
         }
         return true
     }
@@ -336,32 +301,20 @@ internal class SherpaOnnxOfflineGreetingEngine(
     override fun stop() {
         stopped = true
         if (!finished.compareAndSet(false, true)) return
-        val (activeTrack, activeFallback) = synchronized(lock) {
-            val t = track.also { track = null }
+        val (activePlayer, activeFallback) = synchronized(lock) {
+            val p = player.also { player = null }
             val f = fallbackTts.also { fallbackTts = null }
-            t to f
+            p to f
         }
-        activeTrack?.let(::releaseAsync)
+        activePlayer?.stop()
         activeFallback?.stop()
     }
 
     private fun complete(success: Boolean) {
         if (!finished.compareAndSet(false, true)) return
-        val activeTrack = synchronized(lock) { track.also { track = null } }
-        activeTrack?.let(::releaseAsync)
+        val activePlayer = synchronized(lock) { player.also { player = null } }
+        activePlayer?.stop()
         completion?.invoke(success)
-    }
-
-    private fun releaseAsync(audioTrack: AudioTrack) {
-        val _ = scope.launch(Dispatchers.IO) {
-            val _ = runCatching { audioTrack.stop() }
-            val _ = runCatching { audioTrack.release() }
-        }
-    }
-
-    private fun floatToPcm16(samples: FloatArray): ShortArray = ShortArray(samples.size) { index ->
-        val clamped = samples[index].coerceIn(-1.0f, 1.0f)
-        (clamped * Short.MAX_VALUE).toInt().toShort()
     }
 
     private companion object {
@@ -371,30 +324,89 @@ internal class SherpaOnnxOfflineGreetingEngine(
 
 private object SherpaOnnxTtsRuntime {
     private const val ASSET_DIR = "tts/vits-icefall-zh-aishell3" // i18n-ignore: asset path
-    private const val CACHE_DIR = "tts/vits-icefall-zh-aishell3-v1" // i18n-ignore: asset path
+    private const val MODEL_CACHE_DIR = "tts/vits-icefall-zh-aishell3-v1" // i18n-ignore: asset path
+    private const val WAV_CACHE_DIR = "tts-wav-48k-v2" // i18n-ignore: cache path
+    private const val OUTPUT_SAMPLE_RATE = 48_000
+    private const val OUTPUT_CHANNELS = 2
     private const val DEFAULT_SPEAKER_ID = 10
     private const val DEFAULT_SPEED = 1.05f
-    private const val MAX_CACHE_ENTRIES = 16
 
     private val initLock = Any()
     private val genLock = Any()
     @Volatile
     private var tts: OfflineTts? = null
-    private val audioCache = ConcurrentHashMap<String, GeneratedAudio>()
 
-    fun synthesize(context: Context, text: String): GeneratedAudio? {
-        audioCache[text]?.let { return it }
+    fun synthesizeToWav(context: Context, text: String): File? {
+        val cacheDir = File(context.cacheDir, WAV_CACHE_DIR).apply { val _ = mkdirs() }
+        val target = File(cacheDir, "${sha256Prefix(text)}.wav")
+        if (target.isFile && target.length() > 44L) return target
+
         val engine = getOrCreate(context) ?: return null
-        val generated = synchronized(genLock) {
-            audioCache[text]?.let { return@synchronized it }
-            engine.generate(text = text, sid = DEFAULT_SPEAKER_ID, speed = DEFAULT_SPEED)
+        return synchronized(genLock) {
+            if (target.isFile && target.length() > 44L) return@synchronized target
+            val generated = engine.generate(text = text, sid = DEFAULT_SPEAKER_ID, speed = DEFAULT_SPEED)
+            if (generated.samples.isEmpty() || generated.sampleRate <= 0) return@synchronized null
+            val temp = File(cacheDir, "${target.name}.tmp")
+            val saved = runCatching {
+                writeStereo48kWav(temp, generated.samples, generated.sampleRate)
+                true
+            }.getOrDefault(false)
+            if (!saved || !temp.isFile || temp.length() <= 44L) {
+                val _ = temp.delete()
+                return@synchronized null
+            }
+            if (!temp.renameTo(target)) {
+                val _ = target.delete()
+                if (!temp.renameTo(target)) {
+                    val _ = temp.delete()
+                    return@synchronized null
+                }
+            }
+            target
         }
-        if (generated.samples.isNotEmpty() && generated.sampleRate > 0) {
-            if (audioCache.size >= MAX_CACHE_ENTRIES) audioCache.clear()
-            audioCache[text] = generated
-            return generated
+    }
+
+    /** Resamples mono float PCM to 48 kHz stereo 16-bit WAV to match PICO's spatial audio pipeline. */
+    private fun writeStereo48kWav(dest: File, samples: FloatArray, srcRate: Int) {
+        val outFrames = ((samples.size.toLong() * OUTPUT_SAMPLE_RATE) / srcRate).toInt().coerceAtLeast(1)
+        val dataBytes = outFrames * OUTPUT_CHANNELS * 2
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII))
+            putInt(36 + dataBytes)
+            put("WAVE".toByteArray(Charsets.US_ASCII))
+            put("fmt ".toByteArray(Charsets.US_ASCII))
+            putInt(16)
+            putShort(1) // PCM
+            putShort(OUTPUT_CHANNELS.toShort())
+            putInt(OUTPUT_SAMPLE_RATE)
+            putInt(OUTPUT_SAMPLE_RATE * OUTPUT_CHANNELS * 2)
+            putShort((OUTPUT_CHANNELS * 2).toShort())
+            putShort(16)
+            put("data".toByteArray(Charsets.US_ASCII))
+            putInt(dataBytes)
+        }.array()
+        val body = ByteBuffer.allocate(dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val ratio = srcRate.toDouble() / OUTPUT_SAMPLE_RATE.toDouble()
+        val maxIdx = samples.size - 1
+        for (i in 0 until outFrames) {
+            val pos = i * ratio
+            val idx = pos.toInt().coerceIn(0, maxIdx)
+            val next = (idx + 1).coerceAtMost(maxIdx)
+            val frac = (pos - idx).toFloat()
+            val v = (samples[idx] * (1f - frac) + samples[next] * frac).coerceIn(-1f, 1f)
+            val s = (v * Short.MAX_VALUE).toInt().toShort()
+            body.putShort(s)
+            body.putShort(s)
         }
-        return null
+        FileOutputStream(dest).use { out ->
+            out.write(header)
+            out.write(body.array())
+        }
+    }
+
+    private fun sha256Prefix(text: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        return digest.take(12).joinToString("") { byte -> "%02x".format(byte) }
     }
 
     private fun getOrCreate(context: Context): OfflineTts? {
@@ -422,7 +434,7 @@ private object SherpaOnnxTtsRuntime {
         val names = context.assets.list(ASSET_DIR)?.toSet().orEmpty()
         val required = listOf("model.onnx", "lexicon.txt", "tokens.txt") // i18n-ignore: asset names
         if (!required.all { it in names }) return null
-        val destination = File(context.filesDir, CACHE_DIR).apply { val _ = mkdirs() }
+        val destination = File(context.filesDir, MODEL_CACHE_DIR).apply { val _ = mkdirs() }
         for (name in required) {
             val target = File(destination, name)
             if (target.isFile && target.length() > 0L) continue
