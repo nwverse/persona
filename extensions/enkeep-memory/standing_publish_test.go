@@ -286,12 +286,14 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var once sync.Once
+	var buildCalls atomic.Int32
 	var builds atomic.Int32
 	restore := memsrc.SetStandingBuildHooksForTest(func() {
 		builds.Add(1)
-		once.Do(func() { close(entered) })
-		<-release
+		if buildCalls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
 	}, nil)
 	defer restore()
 
