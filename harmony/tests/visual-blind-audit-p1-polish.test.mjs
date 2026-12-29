@@ -61,8 +61,8 @@ function extractMethods(src, methodNames, bindings = {}) {
 test('P1-1: Inbox splits filter choiceBar onto full-width row at >=1.25x compact, guards empty toolbar, refines folder bar & bottom scrim', () => {
   const src = readEts('components/InboxWorkspacePage.ets');
   assert.match(src, /private splitFilterToolbar\(\): boolean \{\s*return this\.environment\.fontScale >= 1\.25 && \(this\.phoneList \|\| this\.listCompact\(\)\);/);
-  assert.match(src, /if \(!this\.splitFilterToolbar\(\) \|\| this\.inboxListControlShown\('core\/inbox\.filters'\) \|\| this\.hasInboxToolbarActions\(\)\)/);
-  assert.match(src, /if \(this\.splitFilterToolbar\(\)\) \{[\s\S]*?this\.choiceBar\(\)[\s\S]*?this\.inboxToolbarActions\(true\)/);
+  assert.match(src, /private hasInboxToolbarChrome\(\): boolean \{\s*return !this\.splitFilterToolbar\(\) \|\| this\.inboxListControlShown\('core\/inbox\.filters'\) \|\| this\.hasInboxToolbarActions\(\);/);
+  assert.match(src, /wrap:\s*this\.splitFilterToolbar\(\)\s*\?\s*FlexWrap\.Wrap\s*:\s*FlexWrap\.NoWrap[\s\S]*?if \(this\.splitFilterToolbar\(\)\) \{[\s\S]*?this\.choiceBar\(\)[\s\S]*?\.id\('inbox\.toolbar\.select'\)/);
   assert.equal((src.match(/\.id\('inbox\.toolbar\.select'\)/g) || []).length, 1, 'unique inbox.toolbar.select id');
 
   const folderStart = src.indexOf('@Builder folderTreeBar()');

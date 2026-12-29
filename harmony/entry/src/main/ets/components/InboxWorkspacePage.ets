@@ -883,6 +883,9 @@ export struct InboxWorkspacePage {
     return this.inboxListPlacement.visibility.get('core/inbox.selection-actions') === 'pinned' ||
       this.inboxListControlShown('core/inbox.filters');
   }
+  private hasInboxToolbarChrome(): boolean {
+    return !this.splitFilterToolbar() || this.inboxListControlShown('core/inbox.filters') || this.hasInboxToolbarActions();
+  }
   private inboxColumns(): number {
     return workspaceGridColumns(this.paneWidth, this.environment.fontScale, 2);
   }
@@ -2418,61 +2421,72 @@ export struct InboxWorkspacePage {
       }
 
       if (shouldShowInboxSearchAndActions(this.activeTab)) {
-      if (!this.splitFilterToolbar() || this.inboxListControlShown('core/inbox.filters') || this.hasInboxToolbarActions()) {
       Column() {
-        if (this.splitFilterToolbar()) {
-          Column({ space: 0 }) {
-            if (this.inboxListControlShown('core/inbox.filters')) {
+        Flex({
+          direction: FlexDirection.Row,
+          wrap: this.splitFilterToolbar() ? FlexWrap.Wrap : FlexWrap.NoWrap,
+          alignItems: ItemAlign.Center
+        }) {
+          if (this.inboxListControlShown('core/inbox.filters')) {
+            if (this.splitFilterToolbar()) {
               Row({ space: 0 }) {
                 this.choiceBar()
               }
               .width('100%')
               .height(PhoneStyle.sidebarMetric(44, this.environment.fontScale))
               .alignItems(VerticalAlign.Center)
-              if (this.hasInboxToolbarActions()) {
-                Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceM, right: Tokens.spaceM })
-              }
-            }
-            if (this.hasInboxToolbarActions()) {
-              Row({ space: Tokens.spaceXs }) {
-                this.inboxToolbarActions(true)
-              }
-              .width('100%')
-              .constraintSize({ minHeight: PhoneStyle.sidebarMetric(40, this.environment.fontScale) })
-              .padding({ left: Tokens.spaceS, right: Tokens.spaceXs, top: 2, bottom: 2 })
-              .alignItems(VerticalAlign.Center)
-            }
-          }
-          .width('100%')
-          .borderRadius(PhoneStyle.cardRadius)
-          .clip(true)
-          .backgroundColor(Colors.surface)
-          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.divider, radius: PhoneStyle.cardRadius })
-        } else {
-          Row({ space: 0 }) {
-            if (this.inboxListControlShown('core/inbox.filters')) {
-              this.choiceBar()
             } else {
-              Blank().layoutWeight(1)
+              this.choiceBar()
             }
-            if (this.inboxListControlShown('core/inbox.filters')) {
+          } else if (!this.splitFilterToolbar()) {
+            Blank().layoutWeight(1)
+          }
+          if (this.inboxListControlShown('core/inbox.filters')) {
+            if (this.splitFilterToolbar()) {
+              if (this.hasInboxToolbarActions()) {
+                Divider().strokeWidth(Tokens.divider).color(Colors.divider).width('100%').margin({ left: Tokens.spaceM, right: Tokens.spaceM })
+              }
+            } else {
               Divider().vertical(true).strokeWidth(0.75).height(22).color(Colors.divider)
             }
-            this.inboxToolbarActions(false)
           }
-          .width('100%')
-          .height(PhoneStyle.sidebarMetric(44, this.environment.fontScale))
-          .padding({ right: Tokens.spaceXs })
-          .borderRadius(Tokens.radiusCapsule)
-          .clip(true)
-          .backgroundColor(Colors.surface)
-          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.divider, radius: Tokens.radiusCapsule })
-          .alignItems(VerticalAlign.Center)
+          if (this.inboxListPlacement.visibility.get('core/inbox.selection-actions') === 'pinned') Button({ type: ButtonType.Capsule }) {
+            Text(tr(this.workspace.selecting ? 'done' : 'batch_select_toggle'))
+              .fontSize(Tokens.typeSize('caption', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.workspace.selecting ? Colors.onAction : Colors.link)
+              .maxLines(1)
+          }
+          .constraintSize({ minHeight: 34 })
+          .responseRegion(ButtonStyles.barTouchRegion(34))
+          .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
+          .margin({ left: this.splitFilterToolbar() ? Tokens.spaceS : 2, top: this.splitFilterToolbar() ? 2 : 0, bottom: this.splitFilterToolbar() ? 2 : 0 })
+          .backgroundColor(this.workspace.selecting ? Colors.action : Color.Transparent)
+          .accessibilityText(tr('batch_select_toggle'))
+          .onClick(() => this.toggleSelection())
+          .id('inbox.toolbar.select')
+          if (this.splitFilterToolbar() && this.hasInboxToolbarActions()) {
+            Blank().flexGrow(1)
+          }
+          if (this.inboxListControlShown('core/inbox.filters') && !['done','working'].includes(this.workspace.statusFilter)) this.groupingButton()
+          if (this.inboxListControlShown('core/inbox.filters')) this.inboxActions()
         }
+        .width('100%')
+        .constraintSize({ minHeight: this.hasInboxToolbarChrome() ? PhoneStyle.sidebarMetric(44, this.environment.fontScale) : 0 })
+        .padding({ right: this.hasInboxToolbarChrome() ? Tokens.spaceXs : 0 })
+        .borderRadius(this.splitFilterToolbar() ? PhoneStyle.cardRadius : Tokens.radiusCapsule)
+        .clip(true)
+        .backgroundColor(this.hasInboxToolbarChrome() ? Colors.surface : Color.Transparent)
+        .border({
+          width: this.hasInboxToolbarChrome() ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
+          color: Colors.divider,
+          radius: this.splitFilterToolbar() ? PhoneStyle.cardRadius : Tokens.radiusCapsule
+        })
       }
       .width('100%')
-      .padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding(), top: 4 })
-      }
+      .padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding(), top: this.hasInboxToolbarChrome() ? 4 : 0 })
       ForEach(this.pinnedInboxFilters(), (item: SecondaryAction) => {
         if (item.id === 'core/inbox.folders') this.folderTreeBar()
         else Column() { this.sourceBar() }.width('100%').margin({top:2})
@@ -2705,31 +2719,6 @@ export struct InboxWorkspacePage {
       .alignItems(HorizontalAlign.Center)
     }
     }.width('100%').height('100%')
-  }
-
-  @Builder private inboxToolbarActions(expandedRow: boolean = false) {
-    if (this.inboxListPlacement.visibility.get('core/inbox.selection-actions') === 'pinned') Button({ type: ButtonType.Capsule }) {
-      Text(tr(this.workspace.selecting ? 'done' : 'batch_select_toggle'))
-        .fontSize(Tokens.typeSize('caption', this.listCompact()))
-        .minFontScale(Tokens.typeMinScale('caption'))
-        .maxFontScale(Tokens.typeMaxScale('caption'))
-        .fontWeight(FontWeight.Medium)
-        .fontColor(this.workspace.selecting ? Colors.onAction : Colors.link)
-        .maxLines(1)
-    }
-    .constraintSize({ minHeight: 34 })
-    .responseRegion(ButtonStyles.barTouchRegion(34))
-    .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-    .margin({ left: expandedRow ? 0 : 2 })
-    .backgroundColor(this.workspace.selecting ? Colors.action : Color.Transparent)
-    .accessibilityText(tr('batch_select_toggle'))
-    .onClick(() => this.toggleSelection())
-    .id('inbox.toolbar.select')
-    if (expandedRow) {
-      Blank().layoutWeight(1)
-    }
-    if (this.inboxListControlShown('core/inbox.filters') && !['done','working'].includes(this.workspace.statusFilter)) this.groupingButton()
-    if (this.inboxListControlShown('core/inbox.filters')) this.inboxActions()
   }
 
   @Builder header() {
