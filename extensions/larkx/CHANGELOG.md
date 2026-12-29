@@ -2,7 +2,7 @@
 
 ## 0.23.1 - 2026-12-29
 
-- Allow the owner to post an ordinary Inbox reply when the source verifies the numeric conversation ID, even if the chat falls outside the recent list or its metadata omits the open ID. The extension rechecks the exact chat before sending and never interprets this ID as a person.
+- Replace hardcoded light-mode inline-code RGB colors (`#eff0f1` / `#1f2329`) in `@mention` and rich-text `POST` rendering with native `CODE` (`tag=30`, `CodeProperty`) elements wrapping `TEXT(1)` children, keep code-formatted links on theme-safe `A(6)` elements, emit native `QUOTE` (`tag=29`, `QuoteProperty`) blocks for `@mention` quote lines, and decode `CODE(30)` child text on Markdown read-back.
 
 ## 0.23.0 - 2026-12-29
 
