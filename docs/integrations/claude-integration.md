@@ -35,7 +35,7 @@ Node's `session.start`:
      dialog is answered; the node looks at the pane every second for up to 30 minutes and types it once Claude's input box is back and empty, then checks the transcript as
      in step 5. A message that reaches the session first (from the phone or the computer), claude leaving the pane (the dialog's "exit") or the 30 minutes end the wait.
 4. Record pane → session, `agent rename j-<first 6 characters of id>`, send first message (`agent prompt`).
-5. Confirm first message reached the transcript (`node/firstprompt.go`): a visible composer does not mean Claude has finished drawing startup auto-update notices or Auto mode explanations. Text typed then may be swallowed, leaving the Agent idle. A send counts only when the matching user message appears in a full incremental `promptWatch` from the byte offset captured before typing. The quick metadata head/tail is insufficient: a multi-megabyte image line can exceed both reads and hide an already-submitted first prompt, causing duplicate re-pastes (#4794). If the file does not exist before typing, attach when it appears and filter older rows by the send time. If the owned draft remains after `submitGrace`, retry only Enter with another grace between attempts, within the 15-second confirmation window. Image and long-text placeholders (`[Image #1][Pasted text #2 +26 lines]`) use the same `pendingPrompt` match as ordinary sends, not a visible-text-only comparison (#4794). Startup also pins the placeholder IDs before recovery; fresh sessions expect the image chips followed by their first text chip, and later or changed placeholders are left alone. Once a recovery Enter has been attempted, never paste the first message again: even an empty composer without a transcript receipt is ambiguous. Only a message dropped before any recovery Enter can be retyped after `waitReady` confirms an empty composer and Claude is not working, up to 3 attempts. If still unsuccessful, a dialog is open, or other input exists, mark the session Needs you (`blocked` + explanatory `attention_reason`), not silently idle. Any later message entering the transcript, from phone or computer, restores normal state.
+5. Confirm first message reached the transcript (`node/firstprompt.go`): a visible composer does not mean Claude has finished drawing startup auto-update notices or Auto mode explanations. Text typed then may be swallowed, leaving the Agent idle. A send counts only when the matching user message appears in a full incremental `promptWatch` from the byte offset captured before typing. The quick metadata head/tail is insufficient: a multi-megabyte image line can exceed both reads and hide an already-submitted first prompt, causing duplicate re-pastes (#4794). If the file does not exist before typing, attach when it appears and filter older rows by the send time. If the owned draft remains after `claudeTiming.Grace`, retry only Enter with another grace between attempts, within the 15-second confirmation window. Image and long-text placeholders (`[Image #1][Pasted text #2 +26 lines]`) use the same `pendingPrompt` match as ordinary sends, not a visible-text-only comparison (#4794). Startup also pins the placeholder IDs before recovery; fresh sessions expect the image chips followed by their first text chip, and later or changed placeholders are left alone. Once a recovery Enter has been attempted, never paste the first message again: even an empty composer without a transcript receipt is ambiguous. Only a message dropped before any recovery Enter can be retyped after `waitReady` confirms an empty composer and Claude is not working, up to 3 attempts. If still unsuccessful, a dialog is open, or other input exists, mark the session Needs you (`blocked` + explanatory `attention_reason`), not silently idle. Any later message entering the transcript, from phone or computer, restores normal state.
    Confirmation runs in the background; launch still returns immediately. Messages sent meanwhile queue behind it under the same typing lock, without mixing with first-message retries.
    This marker exists only in node memory; after node restart, herdr state is shown.
    The first message was not made a `claude` argument: launchers may be zsh functions / aliases / `personad launch`, with inconsistent argument forwarding. Variable-length options such as `--allowedTools` can swallow later positional arguments, and long messages would enter the shell command line. Transcript verification works for every launcher.
@@ -247,8 +247,10 @@ still asked for the process's value. The reserve below the window is the same fo
 the value does not move where Claude Code compacts.
 
 **Thinking levels.** The provider's default level reaches an Agent as `--effort` from `personad launch` (the `effort`
-field in `docs/integrations/launchers.md`). `launcher.env` now also lists the provider's models marked `no_effort`, and `personad launch` leaves the provider's
-level out when the session starts on one of them (`launchEffort`, the session's model read as above). That does not
+field in `docs/integrations/launchers.md`): the launcher's own `effort` wins; when it is empty, the session model's
+`default_effort` (sent per model in `launcher.env`'s `model_default_efforts`) is used. `launcher.env` also lists the
+provider's models marked `no_effort`, and `personad launch` leaves the level out when the session starts on one of
+them (`launchEffort`, the session's model read as above). That does not
 make Claude Code send no level: to a model it does not know it still sends its own default (`output_config.effort:
 high` with no `--effort`; `low`, `xhigh` and `max` are sent as given). The start decides it once: a `/model` switch
 later in the session, to or from such a model, keeps the level the session has. When the
@@ -418,16 +420,12 @@ below its own task, its `task_review` reaches only its direct workers), and a ca
 the Agent's own bookkeeping.
 
 - **How**: the start and herdr's resume command of every Claude Agent Persona starts carry `--allowedTools` with exactly
-  these tools under the namespace(s) the shared `~/.persona/mcp.json` registers for the current hub negotiation
-  (`node/agentplugin.go` `agentAllowedToolsWith`, beside the office skill's rule). The Agent and the headless
-  assistant share one rule: when the hub announces `persona_contracts_v1`, the start boundary rewrites the shared
-  `mcp.json` to the single `persona` server and the allow list names only `mcp__persona__<tool>`; with an old or
-  unknown hub, or before the capabilities arrive, both the `persona` and the pre-rename namespace (`compat.MCPServer`) stay registered and
-  both spellings are allowed, preserving rolling-upgrade compatibility. The file path is unchanged, so OffLauncher
+  these tools under the `persona` namespace in the shared `~/.persona/mcp.json` (`node/agentplugin.go`,
+  `agentAllowedToolsWith`). Every launch uses `mcp__persona__<tool>`. The file path is unchanged, so OffLauncher
   detection and automatic resumes are unaffected. The `--allowedTools` list is Claude Code's own rule for that process only: it is not written to the machine's Claude settings, so Claude sessions the user starts themselves ask as before, and a deny rule
   of the user's still wins. The Paseo bridge is given the Agent's own tool names (`--allow-tools`) and answers them itself for the
   Agents it created, whatever their provider (#8141, `docs/integrations/paseo.md` "Mapping"); it reads the same
-  shared `mcp.json`, and its allow list keeps both spellings, which is inert when only `persona` is registered; an agent made in Paseo's own
+  shared `mcp.json`, and uses the same current names. An agent made in Paseo's own
   app still asks.
 - **Still asked**: the phone's tools (`phone_*`) and the connectors' (mail and others), which act outside Persona, and
   `dispatch_start` / `dispatch_read`, which start an Agent on another computer on its model and read that computer's
@@ -464,7 +462,7 @@ usage record is bypassed — the MCP server unpacks the envelope and runs the or
 `mcp.call` chain under its real name.
 
 - **The card shows the real action.** The node hook unpacks the meta-call before building the card
-  (`node/hooks.go`, shared pure mapping in `server/internal/compat/mcp.go`): the card title, summary and risk
+  (`node/hook_permission.go`, shared pure mapping in `server/internal/compat/mcp.go`): the card title, summary and risk
   classification use the inner tool name and arguments (for example `mail_send` with its recipients), and the same
   canonical name drives tool-view correlation, runtime permission cards and the Codex live-tool status row. A
   malformed envelope or empty inner name falls back to the meta name instead of guessing.
@@ -477,13 +475,9 @@ usage record is bypassed — the MCP server unpacks the envelope and runs the or
   bounded, and is cleared when the session is cleared/retired or by stale eviction; it dies with the node process.
   The assistant conversation is unchanged: its `--allowedTools mcp__persona` already allows the whole Persona
   server and its "Always" choices stay the hub-remembered `AlwaysKeys` governed by revocation.
-- **Legacy alias namespace is fold-only.** For an old or not-yet-negotiated hub the shared `mcp.json` still
-  registers both `persona` and the pre-rename server whose wire name is the `compat.MCPServer` constant; that alias
-  entry's process environment carries
-  `PERSONA_MCP_ALIAS=1`, and that `personad mcp` process advertises exactly the two meta-tools instead of duplicating
-  the full catalog under the old namespace. The canonical `persona` entry is never marked. A SIGHUP/deploy restart
-  seeds the namespace snapshot from the node-local `~/.persona/hub-capabilities.json` cache so the startup rewrite
-  of `mcp.json` does not briefly revert to the dual file; the fresh handshake refreshes the cache. See
+- **Older alias processes remain fold-only.** An existing registration can launch `personad mcp` with
+  `PERSONA_MCP_ALIAS=1`. That process advertises only the two meta-tools. Current nodes write a single
+  built-in registration from startup and leave any old capability cache untouched. See
   [rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibility.md), "MCP namespace / tools".
 
 ## Independent ultracode switch (#3427)
@@ -766,7 +760,7 @@ engine: the same pick, the same message that carries it out, the same time bound
   does not keep the handoff for the next message. The late-Codex watcher belongs to its connection's Node: a resident
   node that reconnects within those five minutes loses the late join, and the conversation is two rows. A hidden
   earlier Codex thread still takes a message sent to its id directly (the web opens the conversation's row instead).
-  While the watcher looks, its pane counts as a Codex starting (`codexStarting`: a node self-update waits) and it
+  While the watcher looks, its pane counts as a Codex starting (`PaneBook.MarkStarting`: a node self-update waits) and it
   answers Codex's trust and update screens there, for up to five minutes.
 
 ## Live status and model retries (#887)
@@ -1113,7 +1107,7 @@ It also lists the transcript every unarchived session of the index runs, however
 
 ### Unread when a turn ends unseen (#6477)
 
-A desktop app session's finished turn is Unread on the phone, and its finished push follows the hub's usual rules, as for a Codex App chat or a Claude in Tern (`node/claudedesktop_unread.go`).
+A desktop app session's finished turn is Unread on the phone, and its finished push follows the hub's usual rules, as for a Codex App chat or a Claude in Tern (`node/agentexec/claude/desktop/seen.go`).
 Before, its status file's `idle` was listed `idle`, which the hub takes as seen: no Unread, no push.
 
 - **What the app keeps:** no read state on disk. Its index records when it last brought a session into view (`lastFocusedAt`) and when a turn of it last began or ended (`lastTurnEdgeAt`).
@@ -1257,6 +1251,14 @@ Test results:
   Node therefore follows the pane after every allow it hands a hook; a dialog still there lists the Agent as blocked and the phone gets the
   dialog itself as a screen card (`docs/protocol/agent-states.md`, "An allow Claude did not take"). The screen card's `rev` leaves the
   countdown out (#571), so the answer holds while it ticks.
+- **Ordinary `PermissionRequest` allows must omit unmodified `updatedInput`** (#43204, measured on 2.1.353 with isolated `CLAUDE_CONFIG_DIR`):
+  when a `PermissionRequest` hook returns `decision: {behavior: "allow", updatedInput: <same tool_input>}`, Claude Code treats the call as a
+  rewritten input and re-runs `safetyCheck` / `circuitBreaker: "dangerousRemoval"` (for example zsh `${(f)x}` expansion or `false && rm -rf <workspace>`),
+  immediately rejecting the already-approved call (`is_error: true`, `toolDenialKind: "permission-rule"`). Returning plain `{behavior: "allow"}`
+  (plus `updatedPermissions` when Always Allow is chosen) lets Claude Code accept the hook decision directly for both safety checks and
+  default-mode built-in / MCP / folded `persona_tool_call` calls. Keep `updatedInput` only where the hook genuinely supplies or rewrites input:
+  `AskUserQuestion` (`updatedInput.answers`), `ExitPlanMode` (`updatedInput` + `setMode`), and edited `PreToolUse` Lark sends. The `#3752`
+  terminal screen-card fallback (`allowwatch.go`) stays in place for dialogs Claude still does not release via hook allow.
 - **ExitPlanMode uses PermissionRequest, not PreToolUse** (PreToolUse matcher does not trigger in bypass mode).
   - Approval: `decision: {behavior: "allow", updatedInput: <original input>, updatedPermissions: [{type: "setMode", mode: "bypassPermissions", destination: "session"}]}`. **Plain `{behavior: "allow"}` does not work; TUI still asks “Would you like to proceed?”**
   - **The mode after the plan (#3784)**: a session started in plan mode records the mode it goes on in once its plan is approved (`plan_then` on `session.start`, kept in the node's session state): what a writable start with no mode of its own would run in (the assistant's default permission mode, else the computer's Claude Code `permissions.defaultMode`, else Ask every step), filled in by the manager for the apps' New Agent, `task_plan`, `agent_start` and dispatched tasks. The plan interaction carries the recorded mode as `plan_then`; the card shows that one following mode, and the manager and node both prefer it over a mode sent by an older client, so the answer's history and Claude's `setMode` agree (Allow All when none was recorded and the answer names no mode, as before). The terminal's own dialog may decide the plan while the card still waits, so the node watches the footer from the moment the card is raised until the card is answered, for at most 10 minutes (a plan approved there with "manually approve" is followed at once by a permission dialog that hides the footer until it is answered): once the footer shows a mode other than plan, the plan was approved there, and the node presses the session over to the recorded mode when the dialog picked another (`server/internal/node/planthen.go`). A plan sent back stays in plan mode and is left alone. When the recorded mode is Allow All the session is started with `--allow-dangerously-skip-permissions` beside `--permission-mode plan`, so that mode is in its shift+tab cycle: the hook's `setMode`, the correction above and a later `…/modes` call can all reach it. The same watch runs for every plan card, with or without a recorded mode: the plan dialog hides the footer, so once the footer is back the terminal decided the plan (approved or sent back) and the card that still waited is withdrawn as `dismissed` (decided on the computer), where a hook that merely went away is `cancelled`. So a plan's history says where it was decided: `resolved` with the user's answer on a card, `dismissed` with `answered_by: "terminal"` when the terminal decided it (approved or sent back), and `answered_by: "assistant"` when a supervising conversation answered.
@@ -1272,15 +1274,8 @@ Test results:
 Hooks, MCP, and skill-plugin files are generated at node startup; damage gives no warning (hook cannot connect to node and falls back to TUI; see the deleted `node.sock` entry in `docs/lessons/server.md`).
 
 The generated `mcp.json` is the shared `~/.persona/mcp.json` that every Claude Agent start and herdr resume loads.
-It follows the same `persona_contracts_v1` negotiation as the headless assistant's per-process configuration: a
-Claude Agent start rewrites this file from the node's current hub-capability snapshot and builds `--allowedTools`
-from the same selection, so a hub that announced the capability yields one `persona` namespace while an old or
-unknown hub keeps both `persona` and the pre-rename namespace; the legacy alias entry carries
-`PERSONA_MCP_ALIAS=1` and its server advertises only the two fold meta-tools (see "Folded MCP tools and their
-approval cards" above). A cold Node startup writes the dual file before the hub handshake; across a SIGHUP/deploy
-restart the replacement seeds the snapshot from `~/.persona/hub-capabilities.json` so the startup rewrite keeps the
-confirmed policy. The in-node doctor check and `--fix` use the live snapshot. Standalone `personad node doctor` accepts
-either generated form byte for byte. Its `--fix` writes the dual form when `mcp.json` is missing or matches neither.
+Claude Agent starts, resumes and the headless assistant use the same `persona` namespace and matching grants.
+Both forms of doctor check a single expected file. Repair writes that file if missing or stale.
 The namespace rule is
 documented in [rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibility.md), "MCP namespace / tools".
 
@@ -1451,7 +1446,7 @@ Multiselect example (`server/internal/screen/testdata/claude-2.1.316-*`, recorde
 - Single-choice among multiple questions: no checkboxes, `Type something.` has a period, number selects and advances. Revisiting an answered question shows ` ✔` after selected option.
 - One single-choice question has no tab bar, with ` ☐ 环境` (“environment”) at top. Custom text replaces `Type something.`; Enter submits.
 
-Node answers (`node/dialogmulti.go`) by rereading screen at each step and computing exactly one key: toggle mismatched choices by number (first move Up to an option if cursor is on custom answer / Submit), then clear custom answer (`ctrl+e`, `ctrl+u`), type text, move to Submit / Next and Enter. On review, submit only if all questions answered and confirm review closes.
+Node answers (`node/agentexec/claude/dialoganswer.go`) by rereading screen at each step and computing exactly one key, pressed only once the screen shows the effect of the one before (#45688): toggle mismatched choices by number (first move Up to an option if cursor is on custom answer / Submit), then clear custom answer (`ctrl+e`, `ctrl+u`), type text, move to Submit / Next and Enter. On review, submit only if all questions answered and confirm review closes. A review page that does not show up within the answer's 14 s is an error with `delivered: "unknown"`, never success.
 Respect existing computer selections and mid-list / Submit cursor positions. Multiple-question single-choice still uses numbers; final review is submitted too.
 
 ## Questions with previews (2026-11-04, tested 2.1.303)
@@ -1499,7 +1494,7 @@ Assistant does not enter herdr: node directly launches `zsh -ic 'CLAUDE_CONFIG_D
   A new explicit choice does not end the old hold or marker until its input is actually delivered, so preflight rejection leaves the old chain intact. Each busy process also retains its own chain when a newer request cancels or replaces the conversation-map entry: an explicit pick gets its first same-model retry, while an older `from` or `to` turn keeps its original used and retry budgets, including when newer input joins the busy process. Completing or exhausting the old chain releases that per-process ownership before a queued turn can inherit it. Returning, reset and probe return rules stay unchanged, and releasing unavailable-model evidence is scoped to the recovery's launcher.
 - Hooks trigger normally, but **AskUserQuestion is unavailable in -p mode** (No such tool available … nobody in this session can answer it; PreToolUse cannot run). Assistant uses MCP `ask_user` (`docs/assistant/assistant.md`).
 - Per-process inline MCP JSON (`--mcp-config '{…}'`), carrying `PERSONA_ASSISTANT=1` and PERSONA_SESSION_ID. `personad mcp` marks the Persona tools the manager did not defer `_meta: {"anthropic/alwaysLoad": true}` for assistant processes, so they load up front while the rarely used ones (with `assistant.tool_folding` off, all but `toolfold.LegacyCoreTools`, `server/internal/toolfold/core.go`; none while `assistant.load_all_tools` is on) and other MCP servers keep normal ToolSearch deferral (#5838, #7317); `ToolSearch` is in the built-in `--tools` list, which filters it too, so those deferred tools can still be loaded (#5839); the process carries `ENABLE_TOOL_SEARCH=true` on Anthropic's own API, which lifts Claude Code's hold-off for a conversation that ran without ToolSearch, `false` behind a gateway, where `true` would lift Claude Code's own rule that keeps tool search off there, and nothing where the start cannot tell ([Tool search behind a gateway](#tool-search-behind-a-gateway-10365)); `--append-system-prompt` is hub's live snapshot.
-- New assistant and guest sessions register only the `persona` MCP namespace when the hub advertises `persona_contracts_v1`; old or unknown hubs and resumed sessions keep both compatibility namespaces. The allow list uses the same selection. Claude Code Agents share the identical negotiation for the shared `~/.persona/mcp.json` and their `--allowedTools` (see "Persona tools Agents call without a card" and the doctor self-check above; #23568). Historical tool-name readers continue accepting both names ([rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibility.md), "MCP namespace / tools"). Folded-call card equivalence: meta-call cards show the unpacked original tool, "Always" grants that original name per session in node memory without any meta-tool `addRules`, and the legacy alias entry runs `PERSONA_MCP_ALIAS=1` with exactly the two meta-tools advertised; a `hub-capabilities.json` seed prevents a HUP restart from briefly rewriting the dual file.
+- Assistant, guest and Agent launches and resumes register the built-in server only as `persona`. Historical tool names remain readable ([rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibility.md), "MCP namespace / tools"). Folded cards still show the inner tool. An "Always" grant names that tool within one session and never grants a meta-tool rule.
 - Spare: Claude waits on stdin for first message, so can launch ahead; new chats use its session ID.
 - Launcher change kills process and resumes with new launcher. Idle 20-minute processes are reclaimed; next message resumes automatically.
 - Interrupt: no stdin interrupt in -p; terminate process, resume next message.
@@ -1570,30 +1565,11 @@ After a turn, Claude Code may draw a dim (SGR 2) next-message suggestion in an e
 - Node (`node/suggestion.go`): on Claude working / blocked → idle / done, read visible screen at 0 / 2 / 5 / 10 seconds (2.1.312 suggestions usually appear within seconds). Stop once found, store `proto.Session.Suggestion`; stop if draft exists. Clear on working again or Persona send / key input. No extra high-frequency screen reads.
 - Short replies such as “ok” may lack suggestions; replies outlining next steps usually have one (tested “add all three to the README”).
 
-## Expired prompt cache (#18249)
+## Expired prompt cache (#18249, UI removed in #41029)
 
-Claude Code's prompt cache lasts five minutes or an hour after the request that last read or wrote it. An Agent idle
-longer than that writes its whole context to the cache again with the next message: at the built-in catalog's prices
-a cache write is 1.25 times (five minutes) or twice (an hour) the input price, a cache hit a twentieth to a tenth of
-it, so a one-line follow-up into a large idle session costs many times a normal turn.
+The client composer notice originally introduced in #18249 has been removed from all clients (Web, Apple iOS/macOS, and HarmonyOS; Android never shipped it) in #41029.
 
-- Node (`transcript.Meta.ContextAt` / `CacheTTL`, `node/contextwindow.go`): the latest main-thread reply's time and the
-  lifetime the latest reply that wrote to the cache reports in `message.usage.cache_creation` (any
-  `ephemeral_1h_input_tokens`: an hour; a split with none: five minutes; no split, as through some gateways:
-  `unreported`, taken as an hour). With a context of at least 100,000 tokens the session carries `prompt_cache`
-  (`docs/protocol/protocol.md`, `schema/wire/prompt-cache.schema.json`). Claude Code writes the hour only for
-  subscribers or with `ENABLE_PROMPT_CACHING_1H` (#13879); an API key or a gateway gets five minutes.
-- Clients (`web/src/views/chat/PromptCacheNotice.tsx`, `apple/Persona/Views/Chat/PromptCacheNote.swift`): in an Agent's
-  chat, never the assistant's conversations (their cache keepalive refreshes the main and lead conversations, #12786),
-  once `expires_at` has passed and the Agent is not working: one line over the composer that says how long it idled,
-  about how many tokens the next message rewrites and, when the catalog prices the model, about how much more it costs
-  (the rewrite at the lifetime's write price minus the same tokens read; an unreported lifetime at the cheaper
-  five-minute price). Nothing blocks sending. Continue in a new chat (`POST …/continue-in-new-chat`, no model call) is
-  the cheapest way on; Compact first sends `/compact`, which reads the whole context once too and pays off over a long
-  continuation; × hides the line on that device until a later reply's cache expires. `spec/fixtures/prompt-cache` pins
-  the expiry and the estimate for both clients. It replaces the context restart notice while it shows.
-- Later runtimes: a node that reads another agent's cache lifetime (Codex's `cached_input_tokens` and its own expiry)
-  fills the same `prompt_cache`; the clients need no change.
+- Node (`transcript.Meta.ContextAt` / `CacheTTL`, `node/contextwindow.go`) and Hub (`Session.prompt_cache`, `schema/wire/prompt-cache.schema.json`) retain `prompt_cache` emission and pass-through solely as a deprecated rolling-upgrade compatibility field for older supported clients until those clients are retired (`docs/protocol/protocol.md`).
 
 ## Refusal fallback notices and unavailable models (#2203)
 

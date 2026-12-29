@@ -65,7 +65,14 @@ type visitorNodeHarness struct {
 	mu          sync.Mutex
 	savedStates map[string]json.RawMessage
 	statePuts   []string
+	eventHooks  []func(string, json.RawMessage)
 	bindings    map[string]string
+	ctx         context.Context
+	serve       func(net.Conn)
+	conns       chan net.Conn // a resident node's hub connections
+
+	pullArrived chan struct{}
+	pullGate    chan struct{}
 }
 
 func (h *visitorNodeHarness) checkBinding(key, id string) {
@@ -85,6 +92,13 @@ func (h *visitorNodeHarness) state(id string) json.RawMessage {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return append(json.RawMessage(nil), h.savedStates[id]...)
+}
+
+// addEventHook registers an event observer after Serve started without racing the peer's handler field.
+func (h *visitorNodeHarness) addEventHook(hook func(string, json.RawMessage)) {
+	h.mu.Lock()
+	h.eventHooks = append(h.eventHooks, hook)
+	h.mu.Unlock()
 }
 
 func visitorTestSockDir(t *testing.T) string {
@@ -153,6 +167,13 @@ done
 
 func newVisitorNodeHarness(t *testing.T, existingHome string, initialStates map[string]json.RawMessage) *visitorNodeHarness {
 	t.Helper()
+	return newVisitorNodeHarnessOn(t, existingHome, initialStates, false)
+}
+
+// newVisitorNodeHarnessOn is newVisitorNodeHarness, on a resident node when resident: it goes on, its sockets too, while
+// no hub is connected (disconnect, connect).
+func newVisitorNodeHarnessOn(t *testing.T, existingHome string, initialStates map[string]json.RawMessage, resident bool) *visitorNodeHarness {
+	t.Helper()
 	var home string
 	if existingHome != "" {
 		home = existingHome
@@ -202,11 +223,10 @@ func newVisitorNodeHarness(t *testing.T, existingHome string, initialStates map[
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", filepath.Join(home, "plugin-skills"))
 
 	logBuf := &syncLogBuffer{}
-	n, err := node.New("0.15.0-test", func(_ *node.Methods, _, _ string, l *log.Logger) {
-		l.SetOutput(logBuf)
-	})
-	if err != nil {
-		t.Fatalf("node.New: %v", err)
+	newNode := func() (*node.Node, error) {
+		return node.New("0.15.0-test", func(_ *node.Methods, _, _ string, l *log.Logger) {
+			l.SetOutput(logBuf)
+		})
 	}
 
 	h := &visitorNodeHarness{
@@ -225,22 +245,78 @@ func newVisitorNodeHarness(t *testing.T, existingHome string, initialStates map[
 		h.savedStates[k] = append(json.RawMessage(nil), v...)
 	}
 
-	cNode, cHub := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
-	h.cancel = cancel
+	h.ctx, h.cancel = ctx, cancel
 	cfg := node.LocalConfig{
 		DataDir:     h.dir,
 		AttachPath:  filepath.Join(sockDir, "a.sock"),
 		HookPath:    filepath.Join(sockDir, "n.sock"),
 		RuntimePath: filepath.Join(sockDir, "r.sock"),
 	}
-	go func() {
-		h.serveErr <- node.ServeStandalone(ctx, n, cfg, cNode, cNode)
-	}()
+	if resident {
+		transport, err := node.OpenResidentTransport(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.conns = make(chan net.Conn)
+		go func() {
+			h.serveErr <- node.AttachWithTransport(ctx, newNode, h.conns, node.NewRuntimeHost("0.15.0-test", cfg.DataDir, cfg.RuntimePath), transport)
+			transport.Close()
+		}()
+	} else {
+		n, err := newNode()
+		if err != nil {
+			t.Fatalf("node.New: %v", err)
+		}
+		h.serve = func(c net.Conn) { h.serveErr <- node.ServeStandalone(ctx, n, cfg, c, c) }
+	}
+	t.Cleanup(h.close)
+	h.connect()
+	return h
+}
 
+// disconnect ends the hub's connection; a resident node goes on.
+func (h *visitorNodeHarness) disconnect() { h.peer.Close(nil) }
+
+// connect connects a hub to the node, and returns once the node has its records.
+func (h *visitorNodeHarness) connect() {
+	t := h.t
+	t.Helper()
+	ctx := h.ctx
+	cNode, cHub := net.Pipe()
+	if h.conns != nil {
+		h.conns <- cNode
+	} else {
+		go h.serve(cNode)
+	}
 	peer := rpc.New("hub", cHub)
-	peer.OnRequest = func(_ context.Context, method string, data json.RawMessage) (any, error) {
+	peer.OnRequest = func(ctx context.Context, method string, data json.RawMessage) (any, error) {
 		switch method {
+		case "launchers.pull":
+			var q struct {
+				Name string `json:"name"`
+			}
+			_ = json.Unmarshal(data, &q)
+			h.mu.Lock()
+			arrived := h.pullArrived
+			gate := h.pullGate
+			h.mu.Unlock()
+			if arrived != nil {
+				select {
+				case arrived <- struct{}{}:
+				default:
+				}
+			}
+			if gate != nil {
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return map[string]any{"launcher": map[string]any{
+				"name": q.Name, "agent": "agy", "rev": "r1",
+			}}, nil
 		case "visitor.bind":
 			var q struct {
 				Start   string `json:"start"`
@@ -283,26 +359,27 @@ func newVisitorNodeHarness(t *testing.T, existingHome string, initialStates map[
 		return map[string]any{}, nil
 	}
 	peer.OnEvent = func(event string, raw json.RawMessage) {
-		if event != "state.put" {
-			return
+		if event == "state.put" {
+			var put struct {
+				SessionID string          `json:"session_id"`
+				State     json.RawMessage `json:"state"`
+			}
+			if json.Unmarshal(raw, &put) == nil && put.SessionID != "" {
+				h.mu.Lock()
+				h.savedStates[put.SessionID] = append(json.RawMessage(nil), put.State...)
+				h.statePuts = append(h.statePuts, put.SessionID)
+				h.mu.Unlock()
+			}
 		}
-		var put struct {
-			SessionID string          `json:"session_id"`
-			State     json.RawMessage `json:"state"`
-		}
-		if json.Unmarshal(raw, &put) == nil && put.SessionID != "" {
-			h.mu.Lock()
-			h.savedStates[put.SessionID] = append(json.RawMessage(nil), put.State...)
-			h.statePuts = append(h.statePuts, put.SessionID)
-			h.mu.Unlock()
+		h.mu.Lock()
+		hooks := append([]func(string, json.RawMessage){}, h.eventHooks...)
+		h.mu.Unlock()
+		for _, hook := range hooks {
+			hook(event, raw)
 		}
 	}
 	go func() { _ = peer.Serve(ctx, cHub) }()
 	h.peer = peer
-
-	t.Cleanup(func() {
-		h.close()
-	})
 
 	// Configure hub features and wait for node.info (proving state.load completed).
 	callCtx, callCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -315,8 +392,11 @@ func newVisitorNodeHarness(t *testing.T, existingHome string, initialStates map[
 		t.Fatalf("node.info did not announce %s: %v", nodeproto.VisitorIsolation, info.Capabilities)
 	}
 	var cfgRes map[string]any
-	_ = peer.Call(callCtx, "node.configure", map[string]any{"hub_features": []string{"persona_contracts_v1"}}, &cfgRes)
-	return h
+	_ = peer.Call(callCtx, "node.configure", map[string]any{
+		"hub_features": []string{"persona_contracts_v1"},
+		// The test machine may run real Codex processes; /proc discovery would register their homes and scan MBs of real transcripts.
+		"codex": map[string]any{"discovery": false},
+	}, &cfgRes)
 }
 
 func (h *visitorNodeHarness) close() {
@@ -358,6 +438,19 @@ func (h *visitorNodeHarness) call(method string, params any) (json.RawMessage, e
 	var out json.RawMessage
 	err := h.peer.Call(ctx, method, params, &out)
 	return out, err
+}
+
+// blockLaunchersPull arms a gate that stalls the next launchers.pull request until the returned channel closes. The
+// returned arrived channel is closed when the pull reaches the hub handler.
+func (h *visitorNodeHarness) blockLaunchersPull() (arrived <-chan struct{}, release chan struct{}) {
+	h.t.Helper()
+	a := make(chan struct{}, 1)
+	g := make(chan struct{})
+	h.mu.Lock()
+	h.pullArrived = a
+	h.pullGate = g
+	h.mu.Unlock()
+	return a, g
 }
 
 type claudeInvocation struct {
@@ -692,6 +785,7 @@ func TestVisitorRefusesDisallowedOperationsAndLogsUnisolatedRuntimes(t *testing.
 		{"session.switch", "session.switch", map[string]any{"session_id": visID, "launcher": "codex", "from": "claude"}},
 		{"session.modes launcher", "session.modes", map[string]any{"session_id": visID, "launcher": "codex"}},
 		{"session.modes bypass", "session.modes", map[string]any{"session_id": visID, "permission_mode": "bypassPermissions"}},
+		{"checkpoint.preview", "checkpoint.preview", map[string]any{"session_id": visID, "turn": 1, "cwd": h.cwd}},
 		{"checkpoint.restore", "checkpoint.restore", map[string]any{"session_id": visID, "turn": 1, "cwd": h.cwd}},
 		{"checkpoint.fork", "checkpoint.fork", map[string]any{"session_id": visID, "turn": 1, "cwd": h.cwd, "branch": "b"}},
 	}
@@ -710,11 +804,10 @@ func TestVisitorRefusesDisallowedOperationsAndLogsUnisolatedRuntimes(t *testing.
 	}
 }
 
-// Verifies that a companion runtime WITHOUT caps.guest_isolation is NOT refused for visitor sessions:
-// it starts the visitor session anyway, persists visitor=true, logs one clear line naming the session
-// and runtime ("visitor session runs without isolation: runtime pac has none"), and still hides & refuses
-// memory_read / memory_write MCP tools for visitor sessions while keeping owner parity.
-func TestVisitorUnisolatedCompanionStartsLogsAndBlocksMemoryTools(t *testing.T) {
+// A visitor's start that does not name a companion runtime without caps.guest_isolation is refused, and the companion is not
+// asked. For a visitor's session that is there, memory_read / memory_write MCP tools stay hidden and refused, while the
+// owner's sessions keep theirs.
+func TestVisitorUnisolatedCompanionRefusesStartsAndBlocksMemoryTools(t *testing.T) {
 	const (
 		visSess   = "pac-vis-1"
 		ownerSess = "pac-own-1"
@@ -779,50 +872,32 @@ func TestVisitorUnisolatedCompanionStartsLogsAndBlocksMemoryTools(t *testing.T) 
 		},
 	})
 
-	// 1. Visitor assistant.send and session.start targeting an unisolated companion runtime SUCCEED
-	// (no runtime-kind refusal), persist visitor=true, and log the unisolated runtime warning line.
-	asstRaw, err := h.call("assistant.send", map[string]any{
-		"cwd": assistantCwd, "launcher": "pac", "text": "hello", "visitor": true, "origin_known": true,
-	})
-	if err != nil {
-		t.Fatalf("visitor assistant.send on unisolated companion failed: %v", err)
-	}
-	var asstRes struct {
-		SessionID string `json:"session_id"`
-	}
-	_ = json.Unmarshal(asstRaw, &asstRes)
-	if asstRes.SessionID == "" {
-		t.Fatalf("visitor assistant.send returned empty session_id: %s", string(asstRaw))
-	}
-	if !strings.Contains(string(h.state(asstRes.SessionID)), `"visitor":true`) {
-		t.Fatalf("unisolated companion visitor session %s missing persisted visitor=true: %s", asstRes.SessionID, string(h.state(asstRes.SessionID)))
-	}
-	if !strings.Contains(h.logs(), "visitor session runs without isolation: runtime pac has none (session "+asstRes.SessionID+")") {
-		t.Fatalf("node logs missing unisolated visitor warning for %s:\n%s", asstRes.SessionID, h.logs())
-	}
-
-	agentRaw, err := h.call("session.start", map[string]any{
-		"cwd": h.cwd, "launcher": "pac", "prompt": "hello", "visitor": true,
-	})
-	if err != nil {
-		t.Fatalf("visitor session.start on unisolated companion failed: %v", err)
-	}
-	var agentRes struct {
-		SessionID string `json:"session_id"`
-		Session   struct {
-			SessionID string `json:"session_id"`
-		} `json:"session"`
-	}
-	_ = json.Unmarshal(agentRaw, &agentRes)
-	agentSID := agentRes.SessionID
-	if agentSID == "" {
-		agentSID = agentRes.Session.SessionID
-	}
-	if agentSID == "" {
-		t.Fatalf("visitor session.start returned empty session_id: %s", string(agentRaw))
-	}
-	if !strings.Contains(h.logs(), "visitor session runs without isolation: runtime pac has none (session "+agentSID+")") {
-		t.Fatalf("node logs missing unisolated visitor warning for agent %s:\n%s", agentSID, h.logs())
+	// 1. A visitor's start that does not name the companion is refused, saying why, and the companion is not asked. The
+	// owner's starts there go on.
+	for method, p := range map[string]map[string]any{
+		"assistant.send": {"cwd": assistantCwd, "launcher": "pac", "text": "hello", "origin_known": true},
+		"session.start":  {"cwd": h.cwd, "launcher": "pac", "prompt": "hello"},
+	} {
+		p["visitor"] = true
+		_, err := h.call(method, p)
+		if re := (*rpc.Error)(nil); !errors.As(err, &re) || re.Code != "visitor_unsupported" || !strings.Contains(re.Message, "nothing was started") {
+			t.Errorf("a visitor's %s on a companion it does not name: %v", method, err)
+		}
+		rtMu.Lock()
+		if startCalls != 0 {
+			t.Errorf("the companion was asked for a visitor's %s", method)
+		}
+		rtMu.Unlock()
+		delete(p, "visitor")
+		if _, err := h.call(method, p); err != nil {
+			t.Errorf("the owner's %s on the companion: %v", method, err)
+		}
+		rtMu.Lock()
+		if startCalls != 1 {
+			t.Errorf("the companion was asked %d times for the owner's %s", startCalls, method)
+		}
+		startCalls = 0
+		rtMu.Unlock()
 	}
 
 	// 2. Memory tools (memory_read / memory_write) are hidden & refused for visitor sessions,
@@ -1531,8 +1606,8 @@ func TestVisitorAgyAgentStartSendAndResumeIsolated(t *testing.T) {
 	assertIsolated("post-reload agy visitor Agent session.send", postSends[0])
 }
 
-// MF-2: when a runtime answers a visitor start under an existing owner session_id, the node must
-// refuse with visitor_session_mismatch and never mark the owner's session as a visitor.
+// A visitor's start that does not name the runtime is refused before a runtime that would answer it as the owner's session
+// is asked, and that session stays the owner's. (TestAVisitorsStartAnsweredUnderAnotherIDIsStopped has one that names it.)
 func TestVisitorRuntimeAnswerUnderOwnerSessionRefusedWithoutMarking(t *testing.T) {
 	const own = "pac-own-mf2"
 	first := newVisitorNodeHarness(t, "", nil)
@@ -1552,6 +1627,7 @@ func TestVisitorRuntimeAnswerUnderOwnerSessionRefusedWithoutMarking(t *testing.T
 			peer := rpc.New("pac", conn)
 			peer.OnRequest = func(_ context.Context, m string, _ json.RawMessage) (any, error) {
 				if m == "session.start" {
+					t.Error("the runtime was asked")
 					return map[string]any{"session": proto.Session{SessionID: own, Agent: "pac", Cwd: asst, Status: proto.StatusIdle}}, nil
 				}
 				return map[string]any{"ok": true}, nil
@@ -1577,8 +1653,8 @@ func TestVisitorRuntimeAnswerUnderOwnerSessionRefusedWithoutMarking(t *testing.T
 			}
 			_, err = h.call(method, params)
 			var re *rpc.Error
-			if !errors.As(err, &re) || re.Code != "visitor_session_mismatch" {
-				t.Fatalf("%s answered under owner session err = %v, want visitor_session_mismatch", method, err)
+			if !errors.As(err, &re) || re.Code != "visitor_unsupported" {
+				t.Fatalf("%s naming no runtime err = %v, want visitor_unsupported", method, err)
 			}
 			if st := string(h.state(own)); strings.Contains(st, `"visitor":true`) {
 				t.Fatalf("%s permanently marked owner session %s as visitor: %s", method, own, st)

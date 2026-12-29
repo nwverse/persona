@@ -1,5 +1,5 @@
 import { t } from "../i18n";
-import { cleanWorkerTitle, isAtsTaskSession } from "./agent-groups";
+import { isAtsTaskSession } from "./agent-groups";
 import { autoOrigin, type TaskChatFallback } from "./conversation-origins";
 import { conversationPage, spacePage } from "./conversation-page";
 import { conversationTitle } from "./conversations";
@@ -8,6 +8,23 @@ import type { Route } from "./router";
 import { timeMs } from "./times";
 import type { Todo } from "./todos";
 import type { Session } from "./types";
+
+/** Strip noisy ATS / prompt boilerplate prefixes so worker titles stay readable in compact navigation controls. */
+export function cleanWorkerTitle(title: string | undefined, fallback?: string): string {
+  let text = (title ?? "").replace(/\s+/g, " ").trim();
+  text = text.replace(/^ATS\s*·\s*/i, "").trim();
+  const boilerplate = /^(?:你是《[^》]+》(?:\s*[（(]todo_[^）)]+[）)])?\s*(?:的)?|\[To-do context handoff[^\]]*\]\s*)/i;
+  if (boilerplate.test(text)) {
+    const stripped = text.replace(boilerplate, "").replace(/^[：:·\-\s]+/, "").trim();
+    const cleanFallback = (fallback ?? "").replace(/^ATS\s*·\s*/i, "").trim();
+    if (cleanFallback && !boilerplate.test(cleanFallback) && (!stripped || stripped.length > 48)) {
+      text = cleanFallback;
+    } else if (stripped) {
+      text = stripped;
+    }
+  }
+  return text || (fallback ?? "").trim();
+}
 
 interface SessionAddress {
   sid: string;
@@ -161,20 +178,30 @@ function resolveDownwardDerived(
   if (!current.assistant) {
     return { derivedTodos: [], derivedTotal: 0, derivedActiveCount: 0, derivedRecentAndActive: [], derivedOlder: [] };
   }
+  const todoDirection = (td: Todo): string => td.effective_direction_id?.trim() || td.direction_id?.trim() || "";
   const directOwned = todos.filter(
     (td) => td.origin === current.session_id || td.conversation_id === current.session_id ||
       td.supervision?.supervisor === current.session_id || scopedTaskIds?.has(td.id),
   );
-  const directOwnedIds = new Set(directOwned.map((td) => td.id));
+  const directOwnedById = new Map(directOwned.map((td) => [td.id, td]));
+  const currentIsDirection = todos.some(
+    (td) => td.effective_direction_id?.trim() === current.session_id || td.direction_id?.trim() === current.session_id,
+  );
   const parentIdsFromDirect = new Set(
     directOwned.map((td) => td.part_of?.trim()).filter((id): id is string => Boolean(id)),
   );
-  const ownedTodos = todos.filter(
-    (td) =>
-      directOwnedIds.has(td.id) ||
-      (td.part_of && directOwnedIds.has(td.part_of)) ||
-      (parentIdsFromDirect.has(td.id) && resolveTodoOriginSid(td, todos) === current.session_id),
-  );
+  const ownedTodos = todos.filter((td) => {
+    if (directOwnedById.has(td.id)) return true;
+    const parentId = td.part_of?.trim();
+    const parent = parentId ? directOwnedById.get(parentId) : undefined;
+    if (parent) {
+      const childDir = todoDirection(td);
+      if (!childDir || childDir === current.session_id || (!currentIsDirection && childDir === todoDirection(parent))) {
+        return true;
+      }
+    }
+    return parentIdsFromDirect.has(td.id) && resolveTodoOriginSid(td, todos) === current.session_id;
+  });
   const ownedTodoIds = new Set(ownedTodos.map((td) => td.id));
   const ownedTodoTitleById = new Map(ownedTodos.map((td) => [td.id, td.title]));
   const derivedMap = new Map<string, Session>();

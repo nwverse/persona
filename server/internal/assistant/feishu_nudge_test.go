@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -123,14 +125,9 @@ func TestNudgeSkipsCardsThatAreOver(t *testing.T) {
 	// Answered: the card is closed and forgotten (feishuInteractionDone: answered, dismissed, expired and withdrawn all end there).
 	r.s.feishuInteractionDone(proto.Interaction{ID: "ix_answered", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion}, "answered")
 	// The agent went away while its interaction was still queued.
-	r.s.fleet.mu.Lock()
-	p := r.s.fleet.interactions["ix_goneagent"]
-	p.ix.SessionID = "gone"
-	r.s.fleet.mu.Unlock()
+	cardbooktest.Change(t, &r.s.fleet.cards, "ix_goneagent", func(ix *proto.Interaction) { ix.SessionID = "gone" })
 	// No longer pending, not yet cleaned from the chat's record.
-	r.s.fleet.mu.Lock()
-	delete(r.s.fleet.interactions, "ix_notpending")
-	r.s.fleet.mu.Unlock()
+	r.s.fleet.cards.TakeID("ix_notpending")
 	r.tick(r.s, 31*time.Minute)
 	got := wantNudges(t, r, 1, "after 61 minutes")
 	if got[0]["reply_to"] != "om_ix_waiting" {
@@ -143,7 +140,7 @@ func TestNudgeNotSentForACardAnsweredBeforeTheSweep(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	r := newNudgeRig(t)
 	ix := r.ask(r.s, "ix_a", "")
-	r.now = r.now.Add(59 * time.Minute)
+	r.now.Store(new(r.now.Load().Add(59 * time.Minute)))
 	r.s.feishuInteractionDone(ix, "answered")
 	r.tick(r.s, 2*time.Minute)
 	wantNudges(t, r, 0, "a card answered before it was due")
@@ -331,7 +328,7 @@ func TestNudgeLetsGoOfAnOldCard(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	r := newNudgeRig(t)
 	r.ask(r.s, "ix_a", "")
-	r.now = r.now.Add(25 * time.Hour)
+	r.now.Store(new(r.now.Load().Add(25 * time.Hour)))
 	r.tick(r.s, time.Minute)
 	wantNudges(t, r, 0, "a day old")
 }
@@ -465,9 +462,9 @@ func TestNudgeNotSentForACardAnsweredDuringTheSweep(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	r := newNudgeRig(t)
 	ix := r.ask(r.s, "ix_a", "")
-	r.onSessions = func() { r.s.feishuInteractionDone(ix, "answered") }
+	r.onSessions.Store(new(func() { r.s.feishuInteractionDone(ix, "answered") }))
 	r.tick(r.s, 61*time.Minute)
-	if r.onSessions != nil {
+	if r.onSessions.Load() != nil {
 		t.Fatal("the answer never came in the sweep")
 	}
 	wantNudges(t, r, 0, "answered during the sweep")
@@ -569,7 +566,7 @@ func TestNudgeDeadlineNeverSendsAPrivateCard(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	r := newNudgeRig(t)
 	r.askWith(r.s, proto.Interaction{ID: "ix_private", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion, Private: true,
-		Questions: []proto.Question{{Question: "private content that must stay out of Lark"}}, ExpiresAt: r.now.Add(15 * time.Minute)}, "")
+		Questions: []proto.Question{{Question: "private content that must stay out of Lark"}}, ExpiresAt: r.now.Load().Add(15 * time.Minute)}, "")
 	r.tick(r.s, 8*time.Minute)
 	for _, n := range wantNudges(t, r, 0, "an anomalous record for a private card") {
 		if strings.Contains(n["text"].(string), "private content") {
@@ -581,20 +578,17 @@ func TestNudgeDeadlineNeverSendsAPrivateCard(t *testing.T) {
 func TestNudgeDeadlineWaitsForResume(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	r := newNudgeRig(t)
-	r.askExpiring(r.s, "ix_paused", 15*time.Minute)
-	r.s.fleet.mu.Lock()
-	p := r.s.fleet.interactions["ix_paused"]
-	p.prepared = &approvaldurable.Prepared{Paused: true}
-	r.s.fleet.mu.Unlock()
+	ix := r.askExpiring(r.s, "ix_paused", 15*time.Minute)
+	ix.CanClarify = true
+	pendCard(r.s, cardbooktest.Card{Ix: ix, Prepared: cardbook.NewPrepared(t.Context(), approvalops.Operation{}, false)})
+	cardbooktest.Pause(t, &r.s.fleet.cards, ix.ID, cardSessions{r.s}, r.s.approvalWindows())
 	r.tick(r.s, 8*time.Minute)
 	wantNudges(t, r, 0, "the original deadline passed during a question pause")
 
-	r.s.fleet.mu.Lock()
-	// Production resume publishes the decision deadline moved by the completed pause.
-	p.ix.ExpiresAt = p.ix.ExpiresAt.Add(10 * time.Minute)
-	p.prepared.Paused = false
-	p.prepared.PausedTotal = 10 * time.Minute
-	r.s.fleet.mu.Unlock()
+	// Production resume publishes the decision deadline moved by the completed pause. The approval's own clock is the
+	// computer's, not the rig's, so the card is put back as a ten minute pause leaves it.
+	ix.ExpiresAt = ix.ExpiresAt.Add(10 * time.Minute)
+	pendCard(r.s, cardbooktest.Card{Ix: ix, Prepared: cardbook.NewPrepared(t.Context(), approvalops.Operation{}, false)})
 	r.tick(r.s, 4*time.Minute)
 	wantNudges(t, r, 0, "before half of the effective twenty-five minute window")
 	r.tick(r.s, 30*time.Second)
@@ -605,12 +599,9 @@ func TestNudgeDeadlineFollowsExtendedApprovalWindow(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	r := newNudgeRig(t)
 	r.setAfter(100000) // keep the independent ordinary nudge out of this long-window check
-	r.askExpiring(r.s, "ix_extended", 15*time.Minute)
-	r.s.fleet.mu.Lock()
-	p := r.s.fleet.interactions["ix_extended"]
-	p.prepared = &approvaldurable.Prepared{}
-	p.ix.ExpiresAt = r.now.Add(24 * time.Hour)
-	r.s.fleet.mu.Unlock()
+	ix := r.askExpiring(r.s, "ix_extended", 15*time.Minute)
+	ix.ExpiresAt = r.now.Load().Add(24 * time.Hour)
+	pendCard(r.s, cardbooktest.Card{Ix: ix, Prepared: cardbook.NewPrepared(t.Context(), approvalops.Operation{}, false)})
 
 	r.tick(r.s, 8*time.Minute)
 	wantNudges(t, r, 0, "the stored fifteen minute deadline is obsolete")

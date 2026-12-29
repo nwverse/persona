@@ -4,9 +4,12 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
 import { AssistantTimezone, useAssistantTimezone } from "../settings/AssistantTimezone";
-import { api, credentialOwner, errorText, isAbort, subscribeCredentialOwner } from "../../lib/api";
+import { api, credentialOwner, isAbort, subscribeCredentialOwner } from "../../lib/api";
 import { mainRuntimeDetails, type MainExecution } from "../../lib/main-runtime";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
+import { onDemand } from "../../lib/on-demand";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { useMedia, NARROW } from "../../lib/viewport";
 import { Button, Loading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { PersonaAvatar, usePersona } from "../assistant/Persona";
@@ -15,7 +18,13 @@ import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { ManagersSettings } from "../settings/ManagersSettings";
 import { AssistantMachineControl, useAssistantMachine, useAssistantMachines } from "../settings/AssistantMachine";
 import { Group, Pill, Row } from "../settings/SettingsParts";
+import { plainErrorText } from "./plain-error-text";
 import { QuickStartSetupSection } from "./QuickStartSetupSection";
+import { ASSISTANT_MIGRATION_ENTRY, projectAssistantMigration } from "./assistant-migration-placements";
+import type { CategoryNavigationOptions } from "./CategoryContent";
+import type { V2CategoryId } from "./registry";
+
+const migrationWizard = onDemand(() => import("./AssistantMigrationWizard"));
 
 interface AssistantOverviewState {
   manager?: string;
@@ -29,10 +38,12 @@ interface AssistantOverviewState {
 
 export interface AssistantPageProps {
   manager?: string;
+  phone?: boolean;
   onIntegrations: () => void;
+  onNavigate?: (cat: V2CategoryId, opts?: CategoryNavigationOptions) => void;
 }
 
-export function AssistantPage({ manager, onIntegrations }: AssistantPageProps) {
+export function AssistantPage({ manager, phone, onIntegrations, onNavigate }: AssistantPageProps) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner);
   return (
     <ConfigurationManager manager={manager}>
@@ -41,7 +52,9 @@ export function AssistantPage({ manager, onIntegrations }: AssistantPageProps) {
           key={JSON.stringify([target, owner])}
           manager={target}
           linkedManager={manager}
+          phone={phone}
           onIntegrations={onIntegrations}
+          onNavigate={onNavigate}
         />
       )}
     </ConfigurationManager>
@@ -51,17 +64,27 @@ export function AssistantPage({ manager, onIntegrations }: AssistantPageProps) {
 function AssistantPageInner({
   manager,
   linkedManager,
+  phone,
   onIntegrations,
+  onNavigate,
 }: {
   manager: string;
   linkedManager?: string;
+  phone?: boolean;
   onIntegrations: () => void;
+  onNavigate?: (cat: V2CategoryId, opts?: CategoryNavigationOptions) => void;
 }) {
   const [info, setInfo] = useState<AssistantOverviewState | null>(null);
   const [execution, setExecution] = useState<MainExecution | null>(null);
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [migrationOpen, setMigrationOpen] = useState(false);
+  const placements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const migrationShown = projectAssistantMigration(placements, narrow ? "compact" : "regular").shown;
   const persona = usePersona();
   const machines = useAssistantMachines(manager);
+  const migration = migrationWizard.useModule(migrationOpen);
   const readAbort = useRef<AbortController | null>(null);
 
   const scopedApi: typeof api = useCallback(
@@ -79,14 +102,21 @@ function AssistantPageInner({
     readAbort.current?.abort();
     const ac = new AbortController();
     readAbort.current = ac;
-    setError("");
+    setLoading(true);
+    // Keep a previous error banner mounted while a retry is in flight so the page structure does not
+    // collapse to the full-page loader; the retry button itself shows busy feedback.
     const accept = startProfileRead();
     scopedApi<AssistantOverviewState>("/assistant", { signal: ac.signal }).then(
       (r) => {
-        if (!ac.signal.aborted) accept(r);
+        if (ac.signal.aborted) return;
+        accept(r);
+        setError("");
+        setLoading(false);
       },
       (e) => {
-        if (!ac.signal.aborted && !isAbort(e)) setError(errorText(e));
+        if (ac.signal.aborted) return;
+        if (!isAbort(e)) setError(plainErrorText(e));
+        setLoading(false);
       },
     );
     scopedApi<MainExecution>("/assistant?view=main-runtime", { signal: ac.signal }).then(
@@ -104,14 +134,23 @@ function AssistantPageInner({
     return () => readAbort.current?.abort();
   }, [load]);
 
-  const machineSave = useAssistantMachine({ manager, info, setInfo, scopedApi, setError, onSaved: load });
+  // The machine picker templates the hub error itself; strip the technical status tail at the page boundary.
+  const reportMachineError = useCallback((message: string) => setError(plainErrorText(message)), []);
+  const machineSave = useAssistantMachine({
+    manager,
+    info,
+    setInfo,
+    scopedApi,
+    setError: reportMachineError,
+    onSaved: load,
+  });
   const machine = machines.find((m) => m.id === info?.machine_id);
   const machineName = machine?.name || info?.machine_id || "";
   // A report routed through another node than the main chat's is not this main chat's.
   const routed = Boolean(info?.main_machine_id && execution?.machine_id && execution.machine_id !== info.main_machine_id);
   const runtime = routed ? {} : mainRuntimeDetails(info?.main, execution ?? undefined);
 
-  if (!info && !error) return <Loading />;
+  if (loading && !info && !error) return <Loading />;
 
   return (
     <>
@@ -144,7 +183,7 @@ function AssistantPageInner({
           <p role="alert" className="min-w-0 flex-1 break-words text-meta text-red">
             {error}
           </p>
-          <Button icon="retry" onClick={load}>
+          <Button icon="retry" busy={loading} onClick={() => void load()}>
             {t("settings-assistantsettings.retry")}
           </Button>
         </div>
@@ -153,7 +192,10 @@ function AssistantPageInner({
       <QuickStartSetupSection
         manager={manager}
         linkedManager={linkedManager}
+        phone={phone}
+        mainChat={info?.main ? { sid: info.main, mid: info.main_machine_id || info.machine_id } : undefined}
         onIntegrations={onIntegrations}
+        onNavigate={onNavigate}
       />
 
       <Group anchor="avatar" title={t("settings.avatar")}>
@@ -181,6 +223,25 @@ function AssistantPageInner({
             onChange={(nextId) => void machineSave.save(nextId)}
           />
         </Row>
+        {migrationShown && (
+          <Row
+            anchor="runs-on-move"
+            data-ui-placement={ASSISTANT_MIGRATION_ENTRY}
+            label={t("settings-assistantsettings.migration_entry")}
+            hint={t("settings-assistantsettings.migration_entry_hint")}
+            wrapHint
+          >
+            <Button
+              className="touch-hit"
+              aria-expanded={migrationOpen}
+              aria-haspopup="dialog"
+              testId="assistant-migration-open"
+              onClick={() => setMigrationOpen(true)}
+            >
+              {t("settings-assistantsettings.migration_entry_action")}
+            </Button>
+          </Row>
+        )}
         {runtime.place && (
           <Row label={t("settings-assistantsettings.main_place")}>
             <span data-main-runtime-place className="max-w-56 truncate" title={runtime.place}>
@@ -202,6 +263,16 @@ function AssistantPageInner({
         </Row>
         {info && <AssistantTimezone profile={info} timezone={timezone} />}
       </Group>
+      {migrationOpen && migrationShown && migration && (
+        <migration.AssistantMigrationWizard
+          manager={manager}
+          scopedApi={scopedApi}
+          machines={machines}
+          sourceMachineId={info?.machine_id ?? ""}
+          onClose={() => setMigrationOpen(false)}
+          onDefaultMachineChanged={load}
+        />
+      )}
     </>
   );
 }

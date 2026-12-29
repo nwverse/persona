@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/routeowner/setuproutestest"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -95,18 +96,18 @@ func TestRestoreModelRefusalsAndOldNodes(t *testing.T) {
 
 // The route is registered on the hub's mux, as a relay with the session ops (session_routes.go).
 func TestRestoreModelRouteRegistered(t *testing.T) {
-	data, err := os.ReadFile("session_routes.go")
+	data, err := os.ReadFile("httpauth/session_routes.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), `"POST /api/v1/sessions/{mid}/{sid}/restore-model", h.withClientOp("restore_model", h.withMachine(h.restoreSessionModel))`) {
+	if !strings.Contains(string(data), `"POST /api/v1/sessions/{mid}/{sid}/restore-model", d.WithClientOp("restore_model", d.RestoreSessionModel)`) {
 		t.Fatal("restore-model is not registered as a relay of restoreSessionModel")
 	}
 }
 
 func TestPrivateOutboxPermissions(t *testing.T) {
 	rn := newRestoreNode(t)
-	setuproutestest.CheckPrivatePermissions(t, sessionRoutesAs(rn.hub), rn.calls, roleFull, "", roleAnswer, roleExtension, roleReadOnly, roleScoped, roleLink, roleLinkPair, rolePeer, rolePeerPair)
+	setuproutestest.CheckPrivatePermissions(t, sessionRoutesAs(rn.hub), rn.calls, roleFull, "", roleAnswer, roleExtension, roleReadOnly, roleScoped, roleLink, roleLinkPair, federation.RolePeer, federation.RolePeerPair)
 }
 
 func sessionRoutesAs(h *Hub) http.Handler {

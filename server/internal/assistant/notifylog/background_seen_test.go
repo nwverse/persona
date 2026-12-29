@@ -158,7 +158,7 @@ func TestMarkBackgroundSeenDoesNotPublishUncommittedWatermarkOnWriteFailure(t *t
 func TestListNotificationsReportsRoutineUnhandledSeparatelyAndMarksScheduleIncomplete(t *testing.T) {
 	tl := newTestLog(t)
 	// Add a non-routine unhandled notify_user: UnhandledCount=1, UnhandledRoutineCount=0.
-	*tl.items = append(*tl.items, assistantwire.NotificationRecord{
+	tl.items = append(tl.items, assistantwire.NotificationRecord{
 		ID:    "n-chat-1",
 		Kind:  assistantwire.NotificationKindNotifyUser,
 		Title: "Ordinary chat alert",
@@ -240,7 +240,7 @@ func TestListNotificationsPreservesUnhandledRoutineAcrossTruncationAndReconciles
 	tl := newTestLog(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	// Seed 1 older unhandled routine failure and 3 newer handled notifications.
-	*tl.items = append(*tl.items,
+	tl.items = append(tl.items,
 		assistantwire.NotificationRecord{
 			ID: "n-fail-old", Kind: assistantwire.NotificationKindRoutinePush, Source: "schedule_failed",
 			TaskID: "t1", RunID: "run-fail-old", RunStatus: assistantwire.NotificationRunStatus(schedule.RunFailed),
@@ -345,7 +345,7 @@ func TestHandledProgressAlertDoesNotHideSubsequentFailedRunAndAckFailureIsAtomic
 	now := time.Now().UTC().Truncate(time.Second)
 	// Seed an expired item (which pruning drops during Save), a handled progress alert for run-prog-fail,
 	// and a subsequent terminal failure on run-prog-fail (R09 + R10).
-	*tl.items = append(*tl.items,
+	tl.items = append(tl.items,
 		assistantwire.NotificationRecord{
 			ID: "n-expired", Kind: assistantwire.NotificationKindNotifyUser,
 			Title: "Ancient", At: now.Add(-maxNotificationAge - time.Hour), Ack: assistantwire.HandledNotificationAck(now),
@@ -445,7 +445,7 @@ func TestHandledProgressAlertDoesNotHideSubsequentFailedRunAndAckFailureIsAtomic
 			Phase: assistantwire.ScheduleFailed, Error: "timeout", At: now.Add(-10 * time.Minute),
 		}},
 	}
-	*tl2.items = append(*tl2.items, assistantwire.NotificationRecord{
+	tl2.items = append(tl2.items, assistantwire.NotificationRecord{
 		ID: "ntf-fail-1", Kind: assistantwire.NotificationKindRoutinePush, Source: "schedule_failed",
 		TaskID: "t-evict", RunID: "run-evict-fail", RunStatus: assistantwire.NotificationRunStatus(schedule.RunFailed),
 		Title: "Nightly backup failed", At: now.Add(-9 * time.Minute), Ack: assistantwire.UnhandledNotificationAck(),
@@ -458,7 +458,7 @@ func TestHandledProgressAlertDoesNotHideSubsequentFailedRunAndAckFailureIsAtomic
 	if ackNtf.Code != http.StatusOK {
 		t.Fatalf("ack recorded failure status = %d body=%s", ackNtf.Code, ackNtf.Body.String())
 	}
-	// Evict ntf-fail-1 from *tl2.items by replacing with 200 newer handled ordinary notices.
+	// Evict ntf-fail-1 from tl2.items by replacing with 200 newer handled ordinary notices.
 	tl2.mu.Lock()
 	evicted := make([]assistantwire.NotificationRecord, 0, maxNotificationRecords)
 	for i := 0; i < maxNotificationRecords; i++ {
@@ -467,7 +467,7 @@ func TestHandledProgressAlertDoesNotHideSubsequentFailedRunAndAckFailureIsAtomic
 			Title: "Info", At: now.Add(time.Duration(i) * time.Millisecond), Ack: assistantwire.HandledNotificationAck(now),
 		})
 	}
-	*tl2.items = evicted
+	tl2.items = evicted
 	tl2.publishViewLocked()
 	tl2.mu.Unlock()
 
@@ -499,7 +499,7 @@ func TestHandledProgressAlertDoesNotHideSubsequentFailedRunAndAckFailureIsAtomic
 			Ack: assistantwire.UnhandledNotificationAck(),
 		})
 	}
-	*tl3.items = unhandledMany
+	tl3.items = unhandledMany
 	tl3.loaded = true
 	tl3.publishViewLocked()
 	rrTrunc := tl3.serve(httptest.NewRequest(http.MethodGet, "/api/v1/assistant/notifications?limit=200&surface=routines", nil))
@@ -619,7 +619,7 @@ func TestHandledProgressAlertDoesNotHideSubsequentFailedRunAndAckFailureIsAtomic
 	failSt := &failingPutStore{MemStore: &platformtest.MemStore{}, onPut: func() error { return errors.New("write failed") }}
 	tl7.h.SetStore(failSt)
 	oldAt := now.Add(-maxNotificationAge - time.Hour)
-	*tl7.items = []assistantwire.NotificationRecord{{ID: "old-item", Kind: assistantwire.NotificationKindRoutinePush, Title: "Old", At: oldAt}}
+	tl7.items = []assistantwire.NotificationRecord{{ID: "old-item", Kind: assistantwire.NotificationKindRoutinePush, Title: "Old", At: oldAt}}
 	tl7.ackedRuns = map[string]time.Time{"run-old-ack": oldAt}
 	tl7.loaded = true
 	rrFailSeen := tl7.serve(httptest.NewRequest(http.MethodPost, "/api/v1/assistant/notifications/seen",
@@ -627,8 +627,8 @@ func TestHandledProgressAlertDoesNotHideSubsequentFailedRunAndAckFailureIsAtomic
 	if rrFailSeen.Code != http.StatusServiceUnavailable {
 		t.Fatalf("P2-13: expected 503 on failed seen write, got %d", rrFailSeen.Code)
 	}
-	if len(*tl7.items) != 1 || tl7.ackedRuns["run-old-ack"].IsZero() {
-		t.Fatalf("P2-13: failed Mark seen pruned live memory: items=%d acked=%+v", len(*tl7.items), tl7.ackedRuns)
+	if len(tl7.items) != 1 || tl7.ackedRuns["run-old-ack"].IsZero() {
+		t.Fatalf("P2-13: failed Mark seen pruned live memory: items=%d acked=%+v", len(tl7.items), tl7.ackedRuns)
 	}
 
 	// M06 + M02: brief_fallback failure notice covers its failed run without creating a duplicate synthetic row,

@@ -3,19 +3,28 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona-extensions/pluginkit"
+)
+
+var (
+	errLedgerPath    = errors.New("ledger path is unsafe")
+	errLedgerInvalid = errors.New("ledger file is too large or invalid")
 )
 
 // ledger is the extension's own record in its data directory: today's allowance used, the orders it placed, and each
 // write's result by the hub's request_id (so a repeated actions.do answers the first result and sends nothing).
 type ledger struct {
-	mu   sync.Mutex
-	path string
-	st   ledgerState
+	mu      sync.Mutex
+	path    string
+	st      ledgerState
+	writeFn func(path string, data []byte) error // test seam: force a persist failure
 }
 
 type ledgerState struct {
@@ -91,22 +100,82 @@ func openNamedLedger(dir, name string) (*ledger, error) {
 	if dir == "" {
 		return l, nil
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	cleanDir := filepath.Clean(dir)
+	if err := ensureSafeDir(cleanDir); err != nil {
 		return nil, err
 	}
-	l.path = filepath.Join(dir, name)
-	b, err := os.ReadFile(l.path)
+	l.path = filepath.Join(cleanDir, name)
+
+	info, err := os.Lstat(l.path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		// Return before opening: a symlink planted in the Lstat-to-Open gap
+		// must not be followed.
+		return l, nil
+	case err != nil:
+		return nil, err
+	case info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular():
+		return nil, errLedgerPath
+	case info.Size() > maxLedgerBytes:
+		return nil, errLedgerInvalid
+	}
+
+	f, err := os.Open(l.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return l, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(b, &l.st); err != nil {
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	// Compare the open descriptor to the identity observed by Lstat to close
+	// the TOCTOU window; a swapped or symlinked inode is rejected.
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return nil, errLedgerPath
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxLedgerBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxLedgerBytes {
+		return nil, errLedgerInvalid
+	}
+	if err := decodeStrictJSONObject(data, &l.st, maxLedgerBytes,
+		strictJSONOptions{exactStructKeys: true}); err != nil {
 		return nil, errors.New(name + " is damaged; move it away to start over")
 	}
 	normalizeLedgerState(&l.st)
 	return l, nil
+}
+
+// ensureSafeDir rejects a symlinked or non-directory data path before any
+// ledger file is created or replaced, creating the directory with 0700.
+func ensureSafeDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return errLedgerPath
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	info, err = os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return errLedgerPath
+	}
+	return nil
 }
 
 func emptyState() ledgerState {
@@ -189,15 +258,61 @@ func (l *ledger) update(fn func(st *ledgerState) error) error {
 	return err
 }
 
-// prune keeps 30 days of results, the last 300 orders and 120 days of snapshots.
+const maxRetainedPlaced = 300
+
+// pinnedInLedger reports whether an order must never be evicted by history pruning:
+// open/pending/unknown orders are required for overnight USDT allowance carry,
+// in-flight request recovery, and fill monitoring; recent NOT_FOUND orders remain
+// under late-observation polling for 10 minutes.
+func (o placedOrder) pinnedInLedger(now time.Time) bool {
+	return o.open() || (o.Status == "NOT_FOUND" && !o.At.IsZero() && now.Sub(o.At) < 10*time.Minute)
+}
+
+// prune keeps 30 days of results, all pinned (open/pending/late-observation) orders plus the newest
+// closed orders up to maxRetainedPlaced, Notified entries for retained orders, and 120 days of snapshots.
 func (l *ledger) prune(now time.Time) {
 	for k, r := range l.st.Results {
 		if now.Sub(r.At) > 30*24*time.Hour {
 			delete(l.st.Results, k)
 		}
 	}
-	if n := len(l.st.Placed); n > 300 {
-		l.st.Placed = append([]placedOrder(nil), l.st.Placed[n-300:]...)
+	if n := len(l.st.Placed); n > maxRetainedPlaced {
+		pinned := make([]bool, n)
+		pinnedCount := 0
+		for i, o := range l.st.Placed {
+			if o.pinnedInLedger(now) {
+				pinned[i] = true
+				pinnedCount++
+			}
+		}
+		closedBudget := max(0, maxRetainedPlaced-pinnedCount)
+		keep := make([]bool, n)
+		for i := n - 1; i >= 0; i-- {
+			if pinned[i] {
+				keep[i] = true
+			} else if closedBudget > 0 {
+				keep[i] = true
+				closedBudget--
+			}
+		}
+		kept := make([]placedOrder, 0, max(maxRetainedPlaced, pinnedCount))
+		for i, o := range l.st.Placed {
+			if keep[i] {
+				kept = append(kept, o)
+			}
+		}
+		l.st.Placed = kept
+	}
+	if len(l.st.Notified) > 0 {
+		retained := make(map[string]struct{}, len(l.st.Placed))
+		for _, o := range l.st.Placed {
+			retained[o.key()] = struct{}{}
+		}
+		for k := range l.st.Notified {
+			if _, ok := retained[k]; !ok {
+				delete(l.st.Notified, k)
+			}
+		}
 	}
 	if len(l.st.Snap) > 120 {
 		days := make([]string, 0, len(l.st.Snap))
@@ -212,18 +327,27 @@ func (l *ledger) prune(now time.Time) {
 }
 
 func (l *ledger) save() error {
-	if l.path == "" {
+	if l.path == "" && l.writeFn == nil {
 		return nil
 	}
 	b, err := json.MarshalIndent(l.st, "", " ")
 	if err != nil {
 		return err
 	}
-	tmp := l.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
+	if l.path != "" {
+		// Re-validate the directory immediately before replacing the file so
+		// a directory swapped for a symlink after startup is still refused.
+		if err := ensureSafeDir(filepath.Dir(l.path)); err != nil {
+			return err
+		}
+		if len(b) > maxLedgerBytes {
+			return errLedgerInvalid
+		}
 	}
-	return os.Rename(tmp, l.path)
+	if l.writeFn != nil {
+		return l.writeFn(l.path, b)
+	}
+	return pluginkit.WriteFileAtomic(l.path, b, 0o600)
 }
 
 // snapshot reads a copy of the state.

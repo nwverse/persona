@@ -29,6 +29,9 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 )
 
 // TestCodexStartWindowsLive starts real Codex Agents the way a node on Windows does, and checks what Codex recorded
@@ -83,7 +86,7 @@ func TestCodexStartWindowsLive(t *testing.T) {
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	n := &Node{dir: root, home: home, bin: bin, agents: map[string]host.Agent{}, panes: map[string]string{},
+	n := &Node{dir: root, home: home, bin: bin, panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil),
 		paths: map[string]string{}, state: newState()}
 
 	prompt := codexLivePrompt()
@@ -310,7 +313,7 @@ func startLiveCodex(t *testing.T, n *Node, bin, cwd, prompt, name string, gitBas
 		if failure := n.codexStartupFailure(context.Background(), "", text, nil); failure != nil {
 			t.Fatalf("%s: codex-start failed: %v\n%s", name, failure, text)
 		}
-		if codexSignInScreen(text) {
+		if codexstart.SignInScreen(text) {
 			t.Fatalf("%s: the node reads Codex's sign-in screen\n%s", name, text)
 		}
 		if code, ended := c.wait(0); ended {
@@ -323,7 +326,7 @@ func startLiveCodex(t *testing.T, n *Node, bin, cwd, prompt, name string, gitBas
 			t.Logf("%s: answering the folder trust dialog with %v", name, keys)
 			c.keys(t, keys...)
 			answered = time.Now()
-		} else if keys := codexSkipUpdateKeys(text); keys != nil {
+		} else if keys := codexask.SkipUpdateKeys(text); keys != nil {
 			t.Logf("%s: skipping the update offer with %v", name, keys)
 			c.keys(t, keys...)
 			answered = time.Now()

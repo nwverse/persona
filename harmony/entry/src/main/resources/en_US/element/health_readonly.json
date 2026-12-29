@@ -1,0 +1,108 @@
+{
+  "string": [
+    {
+      "name": "health_history_records_title",
+      "value": "Saved health history"
+    },
+    {
+      "name": "health_history_records_desc",
+      "value": "Browse and export your stored intake, strength, and health records at any time."
+    },
+    {
+      "name": "health_history_tab_intake",
+      "value": "Intake"
+    },
+    {
+      "name": "health_history_tab_strength",
+      "value": "Strength"
+    },
+    {
+      "name": "health_history_tab_samples",
+      "value": "Samples"
+    },
+    {
+      "name": "health_history_empty_intake",
+      "value": "No intake history recorded yet."
+    },
+    {
+      "name": "health_history_empty_strength",
+      "value": "No strength training history recorded yet."
+    },
+    {
+      "name": "health_history_empty_samples",
+      "value": "No health samples archived yet."
+    },
+    {
+      "name": "health_history_export",
+      "value": "Export"
+    },
+    {
+      "name": "health_history_exporting",
+      "value": "Exporting…"
+    },
+    {
+      "name": "health_history_exported",
+      "value": "Exported {name}"
+    },
+    {
+      "name": "health_history_export_failed",
+      "value": "Could not export health history."
+    },
+    {
+      "name": "health_history_load_more",
+      "value": "Load more"
+    },
+    {
+      "name": "health_history_loading_more",
+      "value": "Loading…"
+    },
+    {
+      "name": "health_history_load_failed",
+      "value": "Could not load health history."
+    },
+    {
+      "name": "health_history_unavailable",
+      "value": "Health history is currently unavailable."
+    },
+    {
+      "name": "health_history_unsupported",
+      "value": "Update your Hub to browse permanent health history."
+    },
+    {
+      "name": "health_history_removed",
+      "value": "Removed"
+    },
+    {
+      "name": "health_history_warmup",
+      "value": "Warm-up"
+    },
+    {
+      "name": "health_history_strength_set",
+      "value": "{weight} kg × {reps}"
+    },
+    {
+      "name": "health_route_tab_home",
+      "value": "Health"
+    },
+    {
+      "name": "health_route_tab_workspace",
+      "value": "Reports & Chat"
+    },
+    {
+      "name": "health_route_tab_history",
+      "value": "History"
+    },
+    {
+      "name": "health_readonly_archived_title",
+      "value": "Health is turned off"
+    },
+    {
+      "name": "health_readonly_archived_body",
+      "value": "Your saved health records remain readable and exportable even when Health is disabled or uninstalled."
+    },
+    {
+      "name": "health_kit_sync_manage_settings",
+      "value": "Manage Huawei Health sync in Device Settings"
+    }
+  ]
+}

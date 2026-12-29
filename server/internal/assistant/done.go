@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
@@ -21,7 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 )
@@ -83,6 +83,7 @@ func doneSignals(replies []taskDoneReply) taskDoneSignals {
 type taskDoneCheck struct {
 	run                        *db.TodoRun     // the execution observed before judging
 	claimCurrent, claimEarlier []string        // before display clipping; current closeouts win over earlier ones
+	freshDeliveryGate          bool            // the owner explicitly requested a re-check
 	Verdict                    string          `json:"verdict"`
 	Reason                     string          `json:"reason"`
 	WouldClose                 bool            `json:"would_close"`
@@ -101,6 +102,7 @@ type taskDoneCheck struct {
 	// a deterministic, model-free classification used by the bounded sentinel-recovery planner; it is deliberately not
 	// part of the persisted TodoCheck wire verdict (the check stays not_done with the interrupted reason).
 	sentinelTurn bool
+	work         time.Time // the start of the work it judges (applyTaskDone)
 	// A supervisor can look up candidates for these panes when it receives the notice.
 	unlinked []unlinkedPane
 }
@@ -170,6 +172,7 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 			unlinked = append(unlinked, unlinkedPane{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: a.LinkedAt})
 			continue // the list's preview can predate the loss of the pane's binding
 		}
+		earlier, items = turnread.Answering(earlier, items)
 		ask, text := turnread.Exchange(items)
 		text = s.taskAnswer(ctx, m.ID, a.SessionID, items, text)
 		from, source := taskTurnSource(t, items)
@@ -244,16 +247,7 @@ func (s *Service) lastTwoTurns(ctx context.Context, machine, sid string) (earlie
 }
 
 func fetchLastTurns(ctx context.Context, s *Service, machine, sid string, turns int) ([]proto.Item, []proto.Item, error) {
-	var res struct {
-		Items []proto.Item `json:"items"`
-	}
-	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "turns": turns}, &res); err != nil {
-		return nil, nil, err
-	}
-	earlier, last := splitLastTurn(res.Items)
-	return earlier, last, nil
+	return turnread.FetchLastTurns(ctx, s, machine, sid, turns)
 }
 
 var splitLastTurn = turnread.SplitLastTurn
@@ -268,7 +262,7 @@ func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (taskDoneCheck, err
 	if current, ok := s.todoNow(t.ID); ok {
 		t = current
 	}
-	brief, hasBrief := s.committedBriefOfTodo(t.ID)
+	brief, hasBrief := s.tbriefs.CommittedOfTodo(s, t.ID)
 	requiresDeployment := s.deliveryGateForMode(ctx, brief.CompletionModeNow) == deliveryGateLive
 	if t.Phase == assistantwire.TaskPhaseWaiting && (requiresDeployment || !t.observedDeploymentWait()) {
 		c := taskDoneCheck{Verdict: verdictWaiting}
@@ -364,15 +358,15 @@ type jsonModel interface {
 // taskDoneInput is everything the done judge decides on, read from the todo, its agents and the assistant's
 // settings (judgeTaskDone) or written out by a test.
 type taskDoneInput struct {
-	Owner    string          // how the prompt names the user
-	Language string          // the user's language for the reason ("" Chinese, answerLanguage)
-	Delivery bool            // assistant.done_needs_delivery
-	Title    string          // the todo's title
-	Notes    string          // what it was handed out with (clipped here)
-	Criteria []string        // a supervised task's done_when
-	Replies  []taskDoneReply // its agents' last replies
-	Checks   bool            // also check each criterion and the delivery (supervise_sample.go)
-	Brief    *TaskBrief      // what was asked when the work was handed out (task_brief.go); nil: none
+	Owner    string            // how the prompt names the user
+	Language string            // the user's language for the reason ("" Chinese, answerLanguage)
+	Delivery bool              // assistant.done_needs_delivery
+	Title    string            // the todo's title
+	Notes    string            // what it was handed out with (clipped here)
+	Criteria []string          // a supervised task's done_when
+	Replies  []taskDoneReply   // its agents' last replies
+	Checks   bool              // also check each criterion and the delivery (supervise_sample.go)
+	Brief    *briefs.TaskBrief // what was asked when the work was handed out (task_brief.go); nil: none
 	// Deployed checks a delivery said live against the running hub (gateDelivery); nil: as judged.
 	Deployed func(TodoDelivery) TodoDelivery
 	// RuntimeDelivery is the objective delivery for structured tasks.
@@ -421,7 +415,7 @@ func judgeTaskDoneWith(ctx context.Context, m jsonModel, in taskDoneInput) (task
 		if b.Request != nil {
 			din.Asked, din.AskedAt = clipMiddle(b.Request.Text, 600), b.Request.At.UTC().Format("2006-01-02")
 		}
-		for _, d := range (&taskBrief{rec: b.briefRecord, st: briefState{Log: b.Log}}).dropped() {
+		for _, d := range b.Dropped() {
 			din.Dropped = append(din.Dropped, d.Criterion)
 		}
 	}
@@ -489,15 +483,10 @@ func judgeTaskDoneWith(ctx context.Context, m jsonModel, in taskDoneInput) (task
 // autoFinishTask: t's receipt went out (its agents all stopped). work is when one of them last started a turn. The
 // judge records delivery and waiting state when it finds the work finished; it never closes the todo.
 func (s *Service) autoFinishTask(t Todo, work time.Time, worked bool) {
-	s.autoFinishTaskMode(t, work, worked, true, nil)
+	s.autoFinishTaskMode(context.Background(), t, work, worked, true, nil)
 }
 
-// autoFinishTaskRetry is the supervision sweep's deferred pass. Its backoff replaces another inline three-second wait.
-func (s *Service) autoFinishTaskRetry(t Todo, work time.Time, worked bool) {
-	s.autoFinishTaskMode(t, work, worked, false, nil)
-}
-
-func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immediateRetry bool, recovery *taskTurn) {
+func (s *Service) autoFinishTaskMode(parent context.Context, t Todo, work time.Time, worked bool, immediateRetry bool, recovery *taskTurn) {
 	// The sweep leaves a turn alone while it is judged (resumeTurn). A service stopped for good judges nothing (the next
 	// one judges the turn), and stopped meanwhile, its writes and model calls fail with base (stopTasks).
 	base, leave, ok := s.tasks.turns.judging.Track(context.Background(), t.ID)
@@ -533,6 +522,10 @@ func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immedi
 		return
 	}
 	if s.tasks.turns.judging.Stopped() { // closed meanwhile: no model is asked, and the next service judges the turn
+		return
+	}
+	allowed, immediateRetry := roundbind.TakeJudgeAttempt(parent, immediateRetry)
+	if !allowed {
 		return
 	}
 	judgeCtx, j := s.models().BeginJudge(ctx, "done_auto", models.DoneRound(e.JudgeFailures, recovery != nil))
@@ -627,7 +620,7 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 		s.keepTaskCheck(ctx, t, work, c) // why it is (not) done, on the todo (task_check.go)
 	}
 	if err == nil && c.Delivery != nil && c.Verdict != verdictNotDone {
-		if brief, _ := s.committedBriefOfTodo(t.ID); !t.hasStructuredDelivery(brief) {
+		if brief, _ := s.tbriefs.CommittedOfTodo(s, t.ID); !t.hasStructuredDelivery(brief) {
 			s.writeTaskDelivery(ctx, t.ID, *c.Delivery, true)
 		}
 	}
@@ -728,17 +721,19 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 	if c.Verdict == verdictNeedsUser && !s.noteOwnerWait(ctx, t, work, c.Reason, c.run) {
 		// Do not mark the turn judged before its owner wait exists: recovery must apply this same work again after
 		// the supervision store returns. A successful write makes the second note below idempotent, push included.
-		return
+		return true
 	}
 	if c.DeliveryVerification != nil {
 		keepTaskCheckLocked(ctx, s, t, checkWork, c)
 	}
-	if cur, ok := s.todoNow(t.ID); ok && t.Supervision != nil && cur.Supervision != nil && (cur.Supervision.Round != t.Supervision.Round ||
-		!slices.EqualFunc(cur.Supervision.Reviews, t.Supervision.Reviews, func(x, y TaskReview) bool { return x.At.Equal(y.At) })) {
+	if cur, ok := s.todoNow(t.ID); ok && t.Supervision != nil && cur.Supervision != nil && (cur.Supervision.Round != t.Supervision.Round || !roundbind.SameReviewTimes(cur.Supervision.Reviews, t.Supervision.Reviews, func(r TaskReview) time.Time { return r.At })) {
 		return true // a review came since the task was read for this judgment (a rework, a park): its round is over
 	}
+	c.work = work
 	if closed, stored = s.turnJudged(ctx, t.ID, c, err, ""); stored { // on its ledger before its signal: judged once, told once
-		s.superviseJudged(ctx, t, work, c, err) // never closed here: its supervisor reviews it (supervise.go)
+		if s.tellJudged(ctx, t, work, c, err) { // never closed here: its supervisor reviews it (supervise.go)
+			s.judgmentFollowed(ctx, t.ID, time.Time{})
+		}
 	}
 	return !stored
 }
@@ -826,6 +821,7 @@ func (s *Service) doneCheckRoute() {
 			}
 			if s.taskCompletionCurrent(ctx, t, since) && !s.tasks.turns.judging.Stopped() { // nothing started or changed while it was judged
 				actx, release := s.tasks.turns.judging.Detach(ctx, taskDoneTimeout) // not ended by the request's end, only by a stop
+				c.freshDeliveryGate = true
 				applied = !s.applyTaskDone(actx, t, since, worked, c, nil)
 				release()
 			}
@@ -843,7 +839,7 @@ func (s *Service) doneCheckRoute() {
 			Stage   string `json:"stage,omitempty"`
 		}{taskDoneCheck: c, Applied: applied}
 		if cur, ok := s.todoNow(id); ok {
-			out.Stage = cur.Stage
+			out.Stage = cur.displayStage(currentDelivery(cur))
 		}
 		apierr.WriteJSON(w, out)
 	})

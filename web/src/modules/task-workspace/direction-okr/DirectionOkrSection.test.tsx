@@ -1,18 +1,14 @@
 // @vitest-environment jsdom
-// Direction OKR & Effect Attribution board tests (#39544):
-// Covers all 4 scenarios (A: refactoring/slimming, B: P95 & noise band, C: ratio scope &
-// definition migration + collaboration, D: independent business/freshness/collection status),
-// 3-state attribution, 4-way proposal decisions, rollover, 4-way independent controls,
-// lightweight empty state, silent 503 degradation, and DOM priority below conflicts/decisions.
+// Direction OKR board tests: judgment-first layout, guidance, rollover, controls, empty and collection states.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { initI18n, t } from "../../../i18n";
+import { initI18n } from "../../../i18n";
 import enTaskWorkspace from "../locales/en/task-workspace.json";
 import zhTaskWorkspace from "../locales/zh-Hans/task-workspace.json";
 import jaTaskWorkspace from "../locales/ja/task-workspace.json";
 import { TaskWorkspaceCanvas } from "../TaskWorkspaceCanvas";
-import type { OkrBoard, OkrGuidanceStatus, OkrHistoryPage } from "../api";
+import type { OkrBoard, OkrGuidanceStatus } from "../api";
 import { DirectionOkrSection } from "./DirectionOkrSection";
 import { DirectionOkrSlot } from "./DirectionOkrSlot";
 
@@ -43,7 +39,6 @@ function setInputValue(el: HTMLInputElement, value: string) {
 }
 
 const NOW_ISO = new Date().toISOString();
-const STALE_ISO = new Date(Date.now() - 8 * 60 * 60 * 1000).toISOString();
 
 const SCENARIO_A_BOARD: OkrBoard = {
   direction_id: "dir_refactor",
@@ -108,64 +103,40 @@ const SCENARIO_A_BOARD: OkrBoard = {
           baseline: 48200,
           current: 29400,
           net_change: -18800,
-          verified_self: -21100,
-          verified_external: 2300,
-          unverified: 0,
-          progress_ratio: 0.8663,
           change_rate: -0.39,
           measurement_trust: "trusted",
           target_status: "not_achieved",
-          budget_status: "not_configured",
-          change_significance: "no_change",
-          attribution_status: "mixed",
           baseline_observation_id: "obs_0",
           current_observation_id: "obs_3",
-          noise: { state: "no_change", exceeds_band: false, consecutive_windows: 0, required_windows: 0 },
+          last_measured_at: NOW_ISO,
+          freshness_state: "fresh",
+          collection_state: "active",
           recent_entries: [
             {
               id: "e1",
               from_obs_id: "obs_0",
               to_obs_id: "obs_1",
               delta: -12000,
-              state: "verified_self",
-              source_refs: ["PR #39010"],
+              to_measured_at: NOW_ISO,
             },
             {
               id: "e2",
               from_obs_id: "obs_1",
               to_obs_id: "obs_2",
               delta: 2300,
-              state: "verified_external",
-              source_refs: ["PR #39112"],
+              to_measured_at: NOW_ISO,
             },
             {
               id: "e3",
               from_obs_id: "obs_2",
               to_obs_id: "obs_3",
               delta: -9100,
-              state: "verified_self",
-              source_refs: ["PR #39405"],
+              to_measured_at: NOW_ISO,
             },
           ],
           updated_at: NOW_ISO,
         },
       ],
-    },
-  ],
-};
-
-const SCENARIO_A_HISTORY: OkrHistoryPage = {
-  direction_id: "dir_refactor",
-  tenure_id: "tenure_1",
-  cycles: [],
-  entries: SCENARIO_A_BOARD.metrics[0]!.series[0]!.recent_entries,
-  evidence: [
-    {
-      id: "ms_1",
-      kind: "milestone",
-      occurred_at: NOW_ISO,
-      title: "Root handler extraction complete",
-      detail: "All 14 legacy routes moved into domain adapters",
     },
   ],
 };
@@ -227,340 +198,6 @@ describe("DirectionOkrSection", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders Scenario A with four distinct numeric dimensions, 3-state attribution, and history disclosure", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
-      const url = String(input);
-      if (url.includes("/okr/directions/dir_refactor/guidance")) return json(makeGuidance(SCENARIO_A_BOARD));
-      if (url.includes("/okr/directions/dir_refactor/history")) return json(SCENARIO_A_HISTORY);
-      if (url.includes("/okr/directions/dir_refactor")) return json(SCENARIO_A_BOARD);
-      return json({}, 404);
-    });
-
-    await act(async () => {
-      root.render(
-        <DirectionOkrSection
-          directionId="dir_refactor"
-          manager="assistant"
-          owner="owner-1"
-          canWrite
-          refreshTick={0}
-        />,
-      );
-    });
-    await flush();
-
-    expect(host.querySelector('[data-testid="tw-okr-cycle-title"]')?.textContent).toBe("Wave F6 · Core Slimming");
-    // Dimension 1: Target completion (87%) strictly distinct from Actual change rate (−39.0%)
-    expect(host.querySelector('[data-testid="tw-okr-target-progress"]')?.textContent).toContain("87%");
-    expect(host.querySelector('[data-testid="tw-okr-actual-rate"]')?.textContent).toContain("−39.0%");
-
-    // Three-state attribution breakdown
-    expect(host.querySelector('[data-testid="tw-okr-attr-self"]')?.textContent).toContain("−21,100 LOC");
-    expect(host.querySelector('[data-testid="tw-okr-attr-external"]')?.textContent).toContain("+2,300 LOC");
-    expect(host.querySelector('[data-testid="tw-okr-attr-unverified"]')?.textContent).toContain("0 LOC");
-    expect(host.querySelector('[data-testid="tw-okr-attr-net"]')?.textContent).toContain("−18,800 LOC");
-
-    // Dimension 2: order-only ledgers cannot invent timed windows; all remains available and
-    // uses the full-series reconciliation totals instead of an event-count tail.
-    const win24h = host.querySelector<HTMLButtonElement>('[data-testid="tw-okr-window-24h"]')!;
-    expect(win24h.disabled).toBe(true);
-    expect(win24h.getAttribute("data-available")).toBe("false");
-    expect(host.querySelector('[data-testid="tw-okr-window-unavailable-note"]')).not.toBeNull();
-    await act(async () => {
-      win24h.click();
-    });
-    await flush();
-    expect(host.querySelector('[data-testid="tw-okr-window-delta"]')?.textContent).toContain("−18,800 LOC");
-
-    // Dimension 3 & 4: SVG trend chart & selected point bucket value + single-event delta
-    expect(host.querySelector('[data-testid="tw-okr-trend-chart"] svg')).not.toBeNull();
-    expect(host.querySelector('[data-testid="tw-okr-point-detail"]')?.textContent).toContain("29,400 LOC");
-    expect(host.querySelector('[data-testid="tw-okr-point-detail"]')?.textContent).toContain("−9,100 LOC");
-
-    // Expand milestones disclosure -> fetches /history lazily
-    const msBtn = host.querySelector<HTMLButtonElement>('[data-testid="tw-okr-toggle-milestones"]')!;
-    await act(async () => {
-      msBtn.click();
-    });
-    await flush();
-    expect(fetchSpy.mock.calls.some(([u]) => String(u).includes("/history"))).toBe(true);
-    expect(host.querySelector('[data-testid="tw-okr-milestones-list"]')?.textContent).toContain(
-      "Root handler extraction complete",
-    );
-  });
-
-  it("renders Scenario B (P95 budget line, noise band, pending retest, unverified change preserved)", async () => {
-    const boardB: OkrBoard = {
-      direction_id: "dir_perf",
-      tenure_id: "tenure_1",
-      controls: { ui_visible: true, target_accepted: true, collection_authorized: true, alerts_subscribed: true },
-      controls_revision: 1,
-      cycle: {
-        cycle: {
-          id: "c_perf",
-          direction_id: "dir_perf",
-          tenure_id: "tenure_1",
-          title: "Web Cold Start P95",
-          phase: "tracking",
-          period_start: "2026-12-01T00:00:00Z",
-          period_end: "2026-12-31T00:00:00Z",
-          status: "active",
-          revision: 1,
-        },
-        metrics: [],
-        revision: 1,
-        updated_at: NOW_ISO,
-      },
-      metrics: [
-        {
-          metric: {
-            id: "m_p95",
-            direction_id: "dir_perf",
-            title: "Cold start P95",
-            unit: "ms",
-            statistic: "P95",
-            direction: "lower_is_better",
-            baseline: 1400,
-            target: 700,
-            budget_limit: 1000,
-            definition_version: "v1",
-            noise_policy: { absolute_threshold: 45, confirmation_windows: 3 },
-          },
-          primary_series_id: "s_p95",
-          series: [
-            {
-              series: { id: "s_p95", metric_id: "m_p95", env_fingerprint: "chrome-desktop", role: "primary" },
-              baseline: 1400,
-              current: 870,
-              net_change: -530,
-              verified_self: -690,
-              verified_external: 0,
-              unverified: 160,
-              progress_ratio: 0.757,
-              change_rate: -0.3786,
-              measurement_trust: "trusted",
-              target_status: "not_achieved",
-              budget_status: "within",
-              change_significance: "pending_retest",
-              attribution_status: "unverified",
-              noise: { state: "pending_retest", exceeds_band: true, consecutive_windows: 1, required_windows: 3 },
-              recent_entries: [
-                { id: "p1", from_obs_id: "o0", to_obs_id: "o1", delta: -690, state: "verified_self" },
-                { id: "p2", from_obs_id: "o1", to_obs_id: "o2", delta: 160, state: "unverified" },
-              ],
-              updated_at: NOW_ISO,
-            },
-          ],
-        },
-      ],
-    };
-
-    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
-      const url = String(input);
-      if (url.includes("/guidance")) return json(makeGuidance(boardB));
-      return json(boardB);
-    });
-
-    await act(async () => {
-      root.render(
-        <DirectionOkrSection directionId="dir_perf" owner="o1" canWrite refreshTick={0} />,
-      );
-    });
-    await flush();
-
-    expect(host.querySelector('[data-testid="tw-okr-noise-band"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="tw-okr-budget-line"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="tw-okr-noise-status"]')?.textContent).toContain("1/3");
-    // Unverified +160 ms is preserved explicitly as pending verification, not attributed externally
-    expect(host.querySelector('[data-testid="tw-okr-attr-unverified"]')?.textContent).toContain("+160 ms");
-    expect(host.querySelector('[data-testid="tw-okr-unverified-hint"]')).not.toBeNull();
-  });
-
-  it("renders Scenario C (ratio scope, definition migration notice, and cross-direction collaboration)", async () => {
-    const boardC: OkrBoard = {
-      direction_id: "dir_core",
-      tenure_id: "tenure_1",
-      controls: { ui_visible: true, target_accepted: true, collection_authorized: true, alerts_subscribed: false },
-      controls_revision: 1,
-      cycle: {
-        cycle: {
-          id: "c_core",
-          direction_id: "dir_core",
-          tenure_id: "tenure_1",
-          title: "Minimal Core Evolution",
-          phase: "tracking",
-          period_start: "2026-10-01T00:00:00Z",
-          period_end: "2026-12-31T00:00:00Z",
-          status: "active",
-          revision: 1,
-        },
-        metrics: [],
-        revision: 1,
-        updated_at: NOW_ISO,
-      },
-      metrics: [
-        {
-          metric: {
-            id: "m_plug",
-            direction_id: "dir_core",
-            title: "Plugin migration rate",
-            unit: "%",
-            direction: "higher_is_better",
-            baseline: 25,
-            target: 85,
-            definition_version: "v2",
-            ratio_scope: {
-              numerator_id: "migrated_domains",
-              denominator_id: "non_core_domains_v2",
-              population_id: "server_modules",
-            },
-          },
-          primary_series_id: "s_plug",
-          series: [
-            {
-              series: { id: "s_plug", metric_id: "m_plug", env_fingerprint: "repo-head", role: "primary" },
-              baseline: 25,
-              current: 75,
-              net_change: 50,
-              verified_self: 40,
-              verified_external: 10,
-              unverified: 0,
-              progress_ratio: 0.833,
-              change_rate: 2.0,
-              measurement_trust: "definition_changed",
-              target_status: "incomparable",
-              budget_status: "not_configured",
-              change_significance: "incomparable",
-              attribution_status: "mixed",
-              noise: { state: "incomparable", exceeds_band: false, consecutive_windows: 0, required_windows: 0 },
-              migration: {
-                from_obs_id: "o1",
-                to_obs_id: "o2",
-                from_definition_version: "v1",
-                to_definition_version: "v2",
-                from_denominator_id: "non_core_domains_v1",
-                to_denominator_id: "non_core_domains_v2",
-              },
-              recent_entries: [
-                { id: "c1", from_obs_id: "o0", to_obs_id: "o1", delta: 40, state: "verified_self" },
-                { id: "c2", from_obs_id: "o1", to_obs_id: "o2", delta: 10, state: "verified_external" },
-              ],
-              updated_at: NOW_ISO,
-            },
-          ],
-        },
-      ],
-    };
-
-    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
-      if (String(input).includes("/guidance")) return json(makeGuidance(boardC));
-      return json(boardC);
-    });
-
-    await act(async () => {
-      root.render(<DirectionOkrSection directionId="dir_core" owner="o1" canWrite refreshTick={0} />);
-    });
-    await flush();
-
-    expect(host.querySelector('[data-testid="tw-okr-ratio-scope"]')?.textContent).toContain("migrated_domains");
-    expect(host.querySelector('[data-testid="tw-okr-migration-banner"]')?.textContent).toContain("non_core_domains_v1");
-    expect(host.querySelector('[data-testid="tw-okr-migration-line"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="tw-okr-attr-external"]')?.textContent).toContain(
-      t("task-workspace.okr_attr_external_collab"),
-    );
-  });
-
-  it("renders Scenario D with three strictly independent status axes (over budget + stale + offline)", async () => {
-    const boardD: OkrBoard = {
-      direction_id: "dir_node",
-      tenure_id: "tenure_1",
-      controls: { ui_visible: true, target_accepted: true, collection_authorized: true, alerts_subscribed: true },
-      controls_revision: 1,
-      cycle: {
-        cycle: {
-          id: "c_node",
-          direction_id: "dir_node",
-          tenure_id: "tenure_1",
-          title: "Node Memory Hygiene",
-          phase: "tracking",
-          period_start: "2026-12-01T00:00:00Z",
-          period_end: "2026-12-31T00:00:00Z",
-          status: "active",
-          revision: 1,
-        },
-        metrics: [],
-        revision: 1,
-        updated_at: STALE_ISO,
-      },
-      metrics: [
-        {
-          metric: {
-            id: "m_rss",
-            direction_id: "dir_node",
-            title: "Peak RSS",
-            unit: "MB",
-            direction: "lower_is_better",
-            baseline: 220,
-            target: 160,
-            budget_limit: 180,
-            definition_version: "v1",
-          },
-          primary_series_id: "s_rss",
-          series: [
-            {
-              series: {
-                id: "s_rss",
-                metric_id: "m_rss",
-                env_fingerprint: "node-mac-arm64",
-                role: "primary",
-                expected_cadence: 60 * 60 * 1_000_000_000, // 1h in ns -> 8h old is stale & offline
-              },
-              baseline: 220,
-              current: 188,
-              net_change: -32,
-              verified_self: -32,
-              verified_external: 0,
-              unverified: 0,
-              progress_ratio: 0.533,
-              change_rate: -0.145,
-              measurement_trust: "trusted",
-              target_status: "not_achieved",
-              budget_status: "exceeded",
-              change_significance: "no_change",
-              attribution_status: "verified_self",
-              noise: { state: "no_change", exceeds_band: false, consecutive_windows: 0, required_windows: 0 },
-              last_measured_at: STALE_ISO,
-              freshness_state: "stale",
-              collection_state: "offline",
-              // A record update must not make a stale measurement look fresh.
-              updated_at: NOW_ISO,
-            },
-          ],
-        },
-      ],
-    };
-
-    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
-      if (String(input).includes("/guidance")) return json(makeGuidance(boardD));
-      return json(boardD);
-    });
-
-    await act(async () => {
-      root.render(<DirectionOkrSection directionId="dir_node" owner="o1" canWrite refreshTick={0} />);
-    });
-    await flush();
-
-    expect(host.querySelector('[data-testid="tw-okr-axis-business"]')?.textContent).toContain("8 MB");
-    expect(host.querySelector('[data-testid="tw-okr-axis-freshness"]')?.textContent).toContain(
-      t("task-workspace.okr_data_stale"),
-    );
-    expect(host.querySelector('[data-testid="tw-okr-axis-collection"]')?.textContent).toContain(
-      t("task-workspace.okr_collection_offline"),
-    );
-    expect(host.querySelector('[data-testid="tw-okr-stale-timestamp"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="tw-okr-current-value"]')?.getAttribute("data-stale")).toBe("true");
-  });
-
   it("handles proactive proposal 4-way decision choices and 4-way independent permission switches", async () => {
     const emptyBoard: OkrBoard = {
       direction_id: "dir_prop",
@@ -620,6 +257,9 @@ describe("DirectionOkrSection", () => {
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null;
       calls.push({ url, method, body });
       if (url.includes("/controls") && method === "PUT") {
+        emptyBoard.controls = { ...emptyBoard.controls, collection_authorized: false };
+        emptyBoard.controls_revision = 5;
+        emptyBoard.collection_binding = { state: "off" };
         return json({
           direction_id: "dir_prop",
           tenure_id: "tenure_1",
@@ -698,6 +338,11 @@ describe("DirectionOkrSection", () => {
     expect(controlCall?.body).not.toHaveProperty("ui_visible");
     expect(controlCall?.body).not.toHaveProperty("target_accepted");
     expect(controlCall?.body).not.toHaveProperty("alerts_subscribed");
+    const controlIndex = calls.findIndex((c) => c.url.includes("/controls") && c.method === "PUT");
+    const reload = calls.slice(controlIndex + 1);
+    expect(reload.some((c) => c.url.split("?")[0]?.endsWith("/okr/directions/dir_prop"))).toBe(true);
+    expect(reload.some((c) => c.url.includes("/guidance"))).toBe(true);
+    expect(reload.every((c) => c.method === "GET")).toBe(true);
   });
 
   it("renders a restrained one-line empty state when no cycle/proposal exists and degrades silently on 503", async () => {
@@ -946,6 +591,196 @@ describe("DirectionOkrSection", () => {
     await flush();
     expect(host.querySelector('[data-testid="tw-okr-hidden-bar"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="tw-okr-section"]')).toBeNull();
+  });
+
+  it("keeps the collection action hidden by default and absent on old servers", async () => {
+    const boundBoard: OkrBoard = {
+      ...SCENARIO_A_BOARD,
+      collection_binding: { state: "bound", manual_allowed: true, last_measured_at: NOW_ISO },
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      if (String(input).includes("/guidance")) return json(makeGuidance(boundBoard));
+      return json(boundBoard);
+    });
+
+    // Default: no opt-in placement, so the post-upgrade board is unchanged.
+    await act(async () => {
+      root.render(<DirectionOkrSection directionId="dir_refactor" owner="o1" canWrite refreshTick={0} />);
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="tw-okr-collection-panel"]')).toBeNull();
+
+    // Opt-in enabled, but an older hub does not publish collection_binding.
+    const oldBoard: OkrBoard = { ...SCENARIO_A_BOARD, collection_binding: undefined };
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      if (String(input).includes("/guidance")) return json(makeGuidance(oldBoard));
+      return json(oldBoard);
+    });
+    await act(async () => {
+      root.render(
+        <DirectionOkrSection
+          directionId="dir_refactor"
+          owner="o1"
+          canWrite
+          refreshTick={1}
+          collectionVisible
+          collectionPlacement="module/task-workspace/direction-okr-collection"
+        />,
+      );
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="tw-okr-collection-panel"]')).toBeNull();
+  });
+
+  it("shows collection status and the empty measurement state only when opted in", async () => {
+    const unmeasuredBoard: OkrBoard = {
+      ...SCENARIO_A_BOARD,
+      collection_binding: { state: "bound", manual_allowed: true },
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      if (String(input).includes("/guidance")) return json(makeGuidance(unmeasuredBoard));
+      return json(unmeasuredBoard);
+    });
+    await act(async () => {
+      root.render(
+        <DirectionOkrSection
+          directionId="dir_refactor"
+          owner="o1"
+          canWrite
+          refreshTick={0}
+          collectionVisible
+          collectionPlacement="module/task-workspace/direction-okr-collection"
+        />,
+      );
+    });
+    await flush();
+
+    const panel = host.querySelector('[data-testid="tw-okr-collection-panel"]');
+    expect(panel?.getAttribute("data-ui-placement")).toBe("module/task-workspace/direction-okr-collection");
+    expect(panel?.textContent).toContain("No measurement recorded yet.");
+    expect(host.querySelector('[data-testid="tw-okr-collection-run"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tw-okr-collection-measured"]')).toBeNull();
+  });
+
+  it("runs a manual measurement with a client identity and reloads the board", async () => {
+    const boundBoard: OkrBoard = {
+      ...SCENARIO_A_BOARD,
+      collection_binding: { state: "bound", manual_allowed: true },
+    };
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      calls.push({ url, init });
+      if (url.includes("/collection/run")) {
+        return json({
+          request_id: "web-test",
+          state: "committed",
+          last_measured_at: NOW_ISO,
+        });
+      }
+      if (url.includes("/guidance")) return json(makeGuidance(boundBoard));
+      return json({ ...boundBoard, collection_binding: { ...boundBoard.collection_binding!, last_measured_at: NOW_ISO, manual_state: "committed" } });
+    });
+
+    await act(async () => {
+      root.render(
+        <DirectionOkrSection
+          directionId="dir_refactor"
+          owner="o1"
+          canWrite
+          refreshTick={0}
+          collectionVisible
+        />,
+      );
+    });
+    await flush();
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="tw-okr-collection-run"]')!.click();
+    });
+    await flush();
+
+    const runCall = calls.find((c) => c.url.includes("/collection/run"));
+    expect(runCall).toBeDefined();
+    expect(runCall?.init?.method).toBe("POST");
+    const body = JSON.parse(String(runCall?.init?.body));
+    expect(String(body.request_id)).toMatch(/^web-[A-Za-z0-9_-]+$/);
+
+    // The board is re-read after completion rather than trusting the run acknowledgement.
+    const boardGets = calls.filter((c) => c.url.includes("/okr/directions/dir_refactor") && !c.url.includes("/collection/")).length;
+    expect(boardGets).toBeGreaterThanOrEqual(2);
+    expect(host.querySelector('[data-testid="tw-okr-collection-measured"]')?.textContent).toContain("Last measured");
+  });
+
+  it("offers collector authorization when the task is bound but manual runs are not approved", async () => {
+    const pendingBoard: OkrBoard = {
+      ...SCENARIO_A_BOARD,
+      collection_binding: { state: "bound", manual_allowed: false },
+    };
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      calls.push({ url, init });
+      if (url.includes("/collection/authorize")) return json(pendingBoard.collection_binding);
+      if (url.includes("/guidance")) return json(makeGuidance(pendingBoard));
+      return json(pendingBoard);
+    });
+
+    await act(async () => {
+      root.render(
+        <DirectionOkrSection
+          directionId="dir_refactor"
+          owner="o1"
+          canWrite
+          refreshTick={0}
+          collectionVisible
+        />,
+      );
+    });
+    await flush();
+
+    expect(host.querySelector('[data-testid="tw-okr-collection-run"]')).toBeNull();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="tw-okr-collection-authorize"]')!.click();
+    });
+    await flush();
+    const authorizeCall = calls.find((c) => c.url.includes("/collection/authorize"));
+    expect(authorizeCall?.init?.method).toBe("POST");
+  });
+
+  it("surfaces a failed manual request reason without another execution", async () => {
+    const boundBoard: OkrBoard = {
+      ...SCENARIO_A_BOARD,
+      collection_binding: { state: "bound", manual_allowed: true, manual_state: "failed" },
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.includes("/collection/run")) {
+        return json({ request_id: "web-test", state: "failed", reason: "not_eligible" });
+      }
+      if (url.includes("/guidance")) return json(makeGuidance(boundBoard));
+      return json(boundBoard);
+    });
+
+    await act(async () => {
+      root.render(
+        <DirectionOkrSection
+          directionId="dir_refactor"
+          owner="o1"
+          canWrite
+          refreshTick={0}
+          collectionVisible
+        />,
+      );
+    });
+    await flush();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="tw-okr-collection-run"]')!.click();
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="tw-okr-collection-outcome"]')?.textContent).toContain(
+      "no longer valid",
+    );
   });
 
   it("keeps en, zh-Hans, and ja task-workspace OKR locale keys in exact parity", () => {

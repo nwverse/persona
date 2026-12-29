@@ -221,20 +221,7 @@ func (n *Node) codexCanonicalResumeTarget() (unsafe bool, nativeBin string) {
 // codexResumeSafeArgv rewrites bare "codex" in argv to a verified native Codex binary when
 // canonical PATH codex is an unsafe wrapper, preserving leading assignments and trailing args.
 func (n *Node) codexResumeSafeArgv(argv []string) ([]string, error) {
-	if nodekit.CodexArgvUsesUnsafeLookup(argv) {
-		return nil, refusal(codexResumeRefused, "Cannot resume Codex thread safely: the launcher uses a relative Codex path or overrides PATH.", nil)
-	}
-	if !nodekit.CodexArgvInvokesBareCodex(argv) {
-		return argv, nil
-	}
-	unsafe, nativeBin := n.codexCanonicalResumeTarget()
-	if !unsafe {
-		return argv, nil
-	}
-	if nativeBin == "" {
-		return nil, refusal(codexResumeRefused, "Cannot resume Codex thread safely: the codex wrapper cannot be verified or overrides CODEX_HOME/--remote and no verified native Codex binary was found.", nil)
-	}
-	return nodekit.CodexArgvReplaceCommand(argv, nativeBin), nil
+	return nodekit.CodexResumeSafeArgv(argv, n.codexCanonicalResumeTarget, scriptShown(n.codexCanonicalBin(), n.home))
 }
 
 // codexResumeLauncher is the launcher a thread started outside Persona is resumed with: the caller's when it runs
@@ -287,9 +274,7 @@ func (n *Node) codexResumeLauncher(ctx context.Context, launcher string) string 
 
 // paneOf is the pane bound to session id, "" for none.
 func (n *Node) paneOf(id string) string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for pane, sid := range n.panes {
+	for pane, sid := range n.panes.View().All() {
 		if sid == id {
 			return pane
 		}
@@ -337,7 +322,7 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 		}
 		st.Launcher = n.codexResumeLauncher(ctx, launcher)
 		if st.Launcher == "" {
-			return refusal(codexResumeRefused, "Cannot resume Codex thread safely: the codex wrapper overrides CODEX_HOME or --remote and no verified native Codex binary was found.", nil)
+			return nodekit.CodexWrapperError(codexResumeRefused, nodekit.CodexWrapperResume, scriptShown(n.codexCanonicalBin(), n.home), "")
 		}
 		st.Cwd = metaOf(src.home, path).cwd
 	}
@@ -358,14 +343,11 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 		codexResumes.Delete(id)
 	}
 	if (!complete || st.AppMode != previousMode) && (err == nil || maybeDelivered(err)) {
-		st.ExternalResume = !n.state.ownsLaunch(id)
-		// Kept even when the start was not confirmed: the Codex may be up in its tab by now, and it is Persona's.
+		pane := n.paneOf(id)
 		if a, ok := n.agent(id); ok {
-			st.Pane = a.PaneID
-		} else {
-			st.Pane = n.paneOf(id)
+			pane = a.PaneID
 		}
-		n.state.put(id, st)
+		n.state.resumeCodex(id, st.Launcher, st.Cwd, st.AppMode, pane)
 	}
 	return err
 }

@@ -485,9 +485,16 @@ func TestUIBotTabPrefillEditRulesMeetingAndDeleteFallback(t *testing.T) {
 			t.Fatalf("prefill field %q = %+v, want Value=%q", name, f, want)
 		}
 	}
-	// Console link and scoped meeting list (ops-bot only, not second-bot).
+	// Console link, tp=vc launcher links, and scoped meeting list (ops-bot only, not second-bot).
 	if findComponentByKey(resSelect.View, "bot-console-ops-bot") == nil {
 		t.Fatal("expected Feishu console link for bound bot")
+	}
+	wantOpsVC := "https://open.larkoffice.com/page/launcher?clientID=cli_ops_1&tp=vc"
+	if vcTop := findComponentByKey(resSelect.View, "bot-vc-launcher-ops-bot"); vcTop == nil || vcTop.Type != wire.ComponentLink || vcTop.URL != wantOpsVC {
+		t.Fatalf("expected overview tp=vc launcher link, got %+v", vcTop)
+	}
+	if vcMt := findComponentByKey(resSelect.View, "mt-vc-launcher-ops-bot"); vcMt == nil || vcMt.Type != wire.ComponentLink || vcMt.URL != wantOpsVC {
+		t.Fatalf("expected meeting config tp=vc launcher link, got %+v", vcMt)
 	}
 	if findComponentByKey(resSelect.View, "bot-meetings-ops-bot-mt-mt-ops") == nil {
 		t.Fatal("expected ops-bot's own meeting record")
@@ -679,4 +686,182 @@ func TestUIBotTabPrefillEditRulesMeetingAndDeleteFallback(t *testing.T) {
 	if st := decodeStateFromView(t, resDelLast.View); st.Tab != tabSettings {
 		t.Fatalf("expected fallback to settings tab after deleting last bot, got %+v", st)
 	}
+}
+
+func TestUICompletedRegistrationShowsVCLauncherLinkAndLarkRegion(t *testing.T) {
+	svc, page, ctx := newTestUIService(t, "")
+	if _, err := svc.store.UpsertBot(store.BotConfig{
+		ID:        "lark-meet",
+		Name:      "Lark Meet Bot",
+		AppID:     "cli_lark_vc_1",
+		AppSecret: "sec_lark_vc_1",
+		Domain:    "lark",
+		Enabled:   false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.store.SaveRegistration(store.PendingRegistration{
+		BotID:         "lark-meet",
+		Region:        "lark",
+		Status:        store.RegStatusCompleted,
+		AppID:         "cli_lark_vc_1",
+		EnableMeeting: true,
+		ConfigureNote: "已自动配置权限、WebSocket 长连接事件并提交发布。",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	view, err := page.Render(ctx, &ext.UIRequest{UIParams: wire.UIParams{Contribution: ExtensionID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertValidSplitView(t, view)
+
+	wantLarkVC := "https://open.larksuite.com/page/launcher?clientID=cli_lark_vc_1&tp=vc"
+	for _, key := range []string{"bot-vc-launcher-lark-meet", "reg-vc-launcher-lark-meet", "mt-vc-launcher-lark-meet"} {
+		link := findComponentByKey(view, key)
+		if link == nil || link.Type != wire.ComponentLink || link.URL != wantLarkVC || link.Title != "一键开通飞书会议能力 (tp=vc)" {
+			t.Fatalf("component %q = %+v, want ComponentLink with URL=%q", key, link, wantLarkVC)
+		}
+	}
+}
+
+func TestUIConcurrentActiveMeetingsRenderAndPreciseLeave(t *testing.T) {
+	fakeFeishu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok_ui", "expire": 7200})
+		case "/open-apis/vc/v1/bots/join":
+			var body struct {
+				JoinIdentify struct {
+					MeetingNo string `json:"meeting_no"`
+				} `json:"join_identify"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]string{"meeting_id": "vc_ui_" + body.JoinIdentify.MeetingNo}})
+		case "/open-apis/vc/v1/bots/events":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"events": []any{}}})
+		case "/open-apis/vc/v1/bots/leave":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		}
+	}))
+	defer fakeFeishu.Close()
+
+	svc, page, ctx := newTestUIService(t, "")
+	svc.WithFeishuClientFactory(func(appID, appSecret, domain string) *feishu.Client {
+		return feishu.NewClient(appID, appSecret, domain).WithBaseURL(fakeFeishu.URL)
+	})
+
+	bot, err := svc.store.UpsertBot(store.BotConfig{
+		ID:        "multi-ui-bot",
+		Name:      "Multi UI Bot",
+		Enabled:   true,
+		AppID:     "cli_ui",
+		AppSecret: "sec_ui",
+		Meeting:   store.MeetingConfig{AutoJoin: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := feishu.NewClient(bot.AppID, bot.AppSecret, "feishu").WithBaseURL(fakeFeishu.URL)
+	rec1, err := svc.meeting.JoinByNumber(ctx, bot, client, "111222333", "", "UI Meeting One")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec2, err := svc.meeting.JoinByNumber(ctx, bot, client, "444555666", "", "UI Meeting Two")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	view, err := page.Render(ctx, &ext.UIRequest{UIParams: wire.UIParams{
+		Contribution: ExtensionID,
+		State:        ext.EncodeState(pageState{Tab: tabBot, BotID: bot.ID}),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertValidSplitView(t, view)
+
+	mtSec := findSection(view, "bot-meetings-"+bot.ID)
+	if mtSec == nil {
+		t.Fatal("missing bot meetings section")
+	}
+	if !strings.Contains(mtSec.Title, "进行中 2 场") {
+		t.Fatalf("expected meetings section title to show 2 active meetings, got %q", mtSec.Title)
+	}
+	row1 := findComponentByKey(view, "bot-meetings-"+bot.ID+"-mt-"+rec1.ID)
+	row2 := findComponentByKey(view, "bot-meetings-"+bot.ID+"-mt-"+rec2.ID)
+	if row1 == nil || row2 == nil {
+		t.Fatalf("expected both concurrent active meeting rows rendered, got row1=%v row2=%v", row1 != nil, row2 != nil)
+	}
+	if len(row1.Actions) != 1 || row1.Actions[0].Action.ID != "leave_meeting" || row1.Actions[0].Action.Values["meeting_id"] != rec1.MeetingID {
+		t.Fatalf("unexpected row1 leave action: %+v", row1.Actions)
+	}
+	if len(row2.Actions) != 1 || row2.Actions[0].Action.ID != "leave_meeting" || row2.Actions[0].Action.Values["meeting_id"] != rec2.MeetingID {
+		t.Fatalf("unexpected row2 leave action: %+v", row2.Actions)
+	}
+
+	// Verify MCP feishubots_list also reports both active meetings cleanly.
+	listRes, err := svc.toolList(json.RawMessage(`{"bot_id":"multi-ui-bot"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listOut struct {
+		Bots []struct {
+			MeetingStatus struct {
+				ActiveMeetingsCount int                   `json:"active_meetings_count"`
+				ActiveMeetings      []store.MeetingRecord `json:"active_meetings"`
+			} `json:"meeting_status"`
+		} `json:"bots"`
+	}
+	if err := json.Unmarshal([]byte(listRes.Text), &listOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(listOut.Bots) != 1 || listOut.Bots[0].MeetingStatus.ActiveMeetingsCount != 2 || len(listOut.Bots[0].MeetingStatus.ActiveMeetings) != 2 {
+		t.Fatalf("unexpected MCP list active meetings: %s", listRes.Text)
+	}
+
+	// Trigger precise leave on Meeting One via UI action; Meeting Two must remain active.
+	actRes, err := page.Action(ctx, &ext.UIRequest{UIParams: wire.UIParams{
+		Contribution: ExtensionID,
+		Action:       "leave_meeting",
+		State:        view.State,
+		Values: map[string]string{
+			"bot_id":     bot.ID,
+			"meeting_id": rec1.MeetingID,
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertValidSplitView(t, actRes.View)
+
+	// Leave cancels a watcher. It leaves the active set after saving its final record.
+	waitActive := func(want int) []store.MeetingRecord {
+		t.Helper()
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		timeout := time.After(2 * time.Second)
+		for {
+			active := svc.meeting.ActiveMeetings(bot.ID)
+			if len(active) == want {
+				return active
+			}
+			select {
+			case <-tick.C:
+			case <-timeout:
+				t.Fatalf("got %d active meetings, want %d", len(active), want)
+			}
+		}
+	}
+	remaining := waitActive(1)
+	if len(remaining) != 1 || remaining[0].MeetingID != rec2.MeetingID {
+		t.Fatalf("expected only Meeting Two to remain active after UI leave on Meeting One, got %+v", remaining)
+	}
+	if err := svc.meeting.Leave(ctx, bot.ID, rec2.MeetingID); err != nil {
+		t.Fatal(err)
+	}
+	waitActive(0)
 }

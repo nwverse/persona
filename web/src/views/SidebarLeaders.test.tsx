@@ -5,6 +5,7 @@
 // its `running`, #6626), then "最近", the newest of the user's other chats
 // (#4873; 5 by default, a setting, with Show more, #5146; the scheduled tasks' chats stay out of it, #6228); every chat is under 全部对话. The hub's `directions` message makes an open sidebar read the tree
 // again (a leader made or ended anywhere).
+import { showFullSidebar } from "../test/placed-entries";
 import { act } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
@@ -73,6 +74,7 @@ const recentHeading = () => [...host.querySelectorAll<HTMLButtonElement>('[role=
 const recentHelp = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("ui-atoms.about", { name: t("sidebar.recent_chats") })}"]`);
 
 beforeEach(() => {
+  showFullSidebar();
   localStorage.clear();
   writeSidebarDerivedNav(false);
   conversations = base;
@@ -179,7 +181,7 @@ describe("the leader conversations in the sidebar", () => {
       help.click();
       await vi.dynamicImportSettled();
     });
-    expect(document.getElementById(help.getAttribute("aria-describedby")!)?.textContent).toContain("不含主对话、方向、置顶");
+    expect(document.getElementById(help.getAttribute("aria-describedby")!)?.textContent).toContain("不含主对话、置顶");
     expect(recentHeading().getAttribute("aria-expanded")).toBe("true");
   });
 
@@ -295,7 +297,8 @@ describe("the leader conversations in the sidebar", () => {
     expect(localStorage.getItem("fold:direction:direction-outside")).toBe("0");
     expect(localStorage.getItem("fold:direction:agent-7")).toBeNull();
     await act(async () => { await vi.dynamicImportSettled(); });
-    expect(outside.querySelector('a[href^="/todos?id=todo-outside"]')?.getAttribute("href")).toBe("/todos?id=todo-outside&standalone=1");
+    expect(outside.querySelector('[data-direction-queued-task="todo-outside"]')).not.toBeNull();
+    expect(outside.querySelector('a[href^="/todos?id=todo-outside"]')).toBeNull();
     act(() => outsideLink.click());
     await flush();
     expect(location.pathname).toBe("/s/mac/agent-7");
@@ -435,6 +438,7 @@ describe("the leader conversations in the sidebar", () => {
     });
 
     it("lists as many as the setting says", async () => {
+      showFullSidebar("not_ready");
       setRecentCount(10);
       await renderSidebar();
       expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 10)]);
@@ -464,6 +468,7 @@ describe("the leader conversations in the sidebar", () => {
 
     it("lists a working or unread chat once, the open one too, and only the count with the setting's number (#28535)", async () => {
       withStates({ c12: unread, c11: working });
+      showFullSidebar("not_ready");
       setRecentCount(10);
       await renderSidebar({ name: "persona", sid: "c12" });
       expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 10), "c12", "c11"]);
@@ -594,6 +599,7 @@ describe("the leader conversations in the sidebar", () => {
 
     it("has no Show more when the count covers every Recent chat", async () => {
       conversations = [...base, ...older.slice(0, 13)];
+      showFullSidebar("not_ready");
       setRecentCount(25);
       await renderSidebar();
       expect(rowIds()).toHaveLength(2 + 15);
@@ -641,29 +647,20 @@ describe("the leader conversations in the sidebar", () => {
     expect(link!.parentElement!.textContent).toContain(t("sidebar.persona_chats"));
   });
 
-  it("are made and ended from the menu through the hub: 结束方向… asks again, and legacy hubs hide 置顶 (#6214, #31269)", async () => {
+  it("retires legacy direction menu items and hides Pin on legacy hubs (#44826)", async () => {
     await renderSidebar();
     act(() => row("lead-a").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 10, clientY: 10 })));
     await flush();
-    const endDir = () => [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')]
-      .find((el) => el.textContent?.includes("结束方向…"));
-    // The row menu is lazy; wait for its module before exercising the same two-step action.
-    await vi.waitFor(() => expect(endDir()).toBeDefined());
-    // Legacy hub (conversation_pins_supported omitted) hides Convert to pin…
-    expect([...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')]
-      .some((el) => el.textContent?.includes("置顶"))).toBe(false);
-    // the first tap only arms the row and says what happens; nothing has reached the hub
-    act(() => endDir()!.click());
-    await flush();
-    const asking = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')]
-      .find((el) => el.textContent?.includes("确认结束方向"));
-    expect(asking).toBeTruthy();
-    expect(asking!.textContent).toContain("尝试交回主对话");
-    expect(posts).toEqual([]);
-    // the second tap runs the end call
-    act(() => asking!.click());
-    await flush();
-    expect(posts).toEqual(["/api/v1/assistant/directions/lead-a/end"]);
+    const rename = () => [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')]
+      .find((el) => el.textContent?.includes("重命名…"));
+    // The row menu is lazy; wait for its module before inspecting menu items.
+    await vi.waitFor(() => expect(rename()).toBeDefined());
+    const labels = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')].map((el) => el.textContent ?? "");
+    expect(labels.some((txt) => txt.includes("结束方向"))).toBe(false);
+    expect(labels.some((txt) => txt.includes("转为普通置顶"))).toBe(false);
+    expect(labels.some((txt) => txt.includes("方向归属"))).toBe(false);
+    // Legacy hub (conversation_pins_supported omitted) hides Pin / Unpin.
+    expect(labels.some((txt) => txt.includes("置顶"))).toBe(false);
   });
 
   it("does not reread the assistant solely for a permanent external direction id", async () => {
@@ -710,9 +707,14 @@ describe("the leader conversations in the sidebar", () => {
     expect(row("mine").textContent).toContain("Docs sync");
     expect(row("mine").querySelector('[data-shape="arc"][data-state="working"]')).not.toBeNull();
     expect(row("lead-a").textContent).toContain(t("sidebar.leader_needs_you", { count: 3 }));
-    // the secretary group's counts are never a lead's
+    // the secretary group's counts are never a lead's; with conversation trees on by default they appear on the main chat row
     expect(host.querySelector("[data-direction-counts]")?.textContent).toBe(t("sidebar.leader_needs_you", { count: 3 }));
+    expect(host.querySelector("[data-main-chat-row]")?.getAttribute("data-main-waiting")).toBe("9");
+    writeSidebarConversationTreeEnabled(false);
+    await flush();
     expect(host.querySelector("[data-main-chat-row]")?.hasAttribute("data-main-waiting")).toBe(false);
+    writeSidebarConversationTreeEnabled(true);
+    await flush();
     named = { leaders: [{ id: "mine", name: "Docs sync", counts: { working: 1, needs_you: 0 }, running: true }] };
     push({ type: "directions" });
     await flush();

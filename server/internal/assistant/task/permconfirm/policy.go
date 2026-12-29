@@ -85,12 +85,20 @@ func PermissionWorkspace(r *assistantwire.TaskWorkspaceResolved, machine, cwd st
 // external wrapper and a runtime engine's provider are the exceptions: they are offered only the modes their own list
 // proves they take.
 func SupportsConfirmedMode(machineEngine string, launch assistantwire.ResolvedLaunchWire, fit models.StartAgent, mode string) bool {
-	if mode == "" || fit.Snapshot == "" || fit.Snapshot != fit.Agent || !fit.SupportsPermissionMode(mode) {
+	if mode == "" || fit.Snapshot == "" || fit.Snapshot != fit.Agent || fit.StartMode(mode) == "" {
 		return false
 	}
 	host := cmp.Or(launch.Host, machineEngine)
 	isExternal := externalLauncher(launch, fit)
 	listed := fit.PermissionModes.Has(mode)
+	// A pi or kiro runtime advertises its own modes. Neither a shell wrapper nor a runtime host alone
+	// proves that the launcher passes them. Generic auto can degrade to Allow all, and non-assistant
+	// Kiro sessions do not implement acceptEdits.
+	if advertisedRuntimeModesAgent(fit.Agent) {
+		return listed && !isExternal && models.RuntimeSource(fit.Source) &&
+			mode != "auto" && (fit.Agent != "kiro" || mode != "acceptEdits") &&
+			(!fit.AutoAccept || mode == proto.ModeBypass)
+	}
 	// A wrapper (#38042), or a runtime engine's provider, takes only what its own list proves.
 	if (isExternal || proto.RuntimeEngine(host)) && fit.PermissionModes != 0 && !listed {
 		return false
@@ -103,12 +111,27 @@ func SupportsConfirmedMode(machineEngine string, launch assistantwire.ResolvedLa
 	orca := fit.Source == proto.EngineOrca && (listed || fit.Agent == "claude" && fit.PermissionModes == 0)
 	if mode == proto.ModeBypass {
 		return fit.AutoAccept || orca || terminal && slices.Contains([]string{"claude", "codex", "agy", "cursor"}, fit.Agent) || agyHost ||
-			proto.RuntimeEngine(host) && models.StartTakesModes(fit.Agent)
+			proto.RuntimeEngine(host)
 	}
 	// agy's companion applies the mode; a pane passes a flag only for accept-edits (AgyModeFlags passes none for default).
 	// Its auto can turn into Allow all (#35900).
 	agy := fit.Agent == "agy" && mode != "auto" && (agyHost || terminal && mode == "acceptEdits")
 	return !fit.AutoAccept && (agy || orca || terminal && fit.Agent == "claude")
+}
+
+// advertisedRuntimeModesAgent reports whether an agent's runtime proves its supported
+// permission modes through its advertised permission_modes list rather than a terminal pane
+// or runtime-host assumption.
+func advertisedRuntimeModesAgent(agent string) bool {
+	return agent == "pi" || agent == "kiro"
+}
+
+// A listed pi or kiro plan mode can enforce readonly without providing a writable ExitPlanMode phase.
+func supportsPlanStart(engine string, r assistantwire.ResolvedLaunchWire, fit models.StartAgent) bool {
+	if advertisedRuntimeModesAgent(fit.Agent) {
+		return r.Capability == "readonly" && SupportsConfirmedMode(engine, r, fit, proto.ModePlan)
+	}
+	return fit.StartMode(proto.ModePlan) != ""
 }
 
 // externalLauncher reports whether the launch runs a local external wrapper (#38042).
@@ -189,14 +212,15 @@ func BuildExecutionOffer(preview assistantwire.TaskPermissionPreview, sessionID 
 		Mode: cmp.Or(preview.Effective, preview.Requested, proto.ModeDefault), Source: preview.Source,
 		RoleLabel: preview.RoleLabel, RoleHandle: preview.RoleHandle, Machine: preview.Machine, Launcher: preview.Launcher,
 		Agent: preview.Agent, Host: preview.Host, Workspace: preview.Workspace, Reason: preview.Reason,
-		AllowedModes: preview.AllowedModes,
+		AllowedModes: preview.AllowedModes, UnverifiedCause: offerCause(unverifiedCause(preview)),
 	}
 	switch {
 	case preview.Source == "native":
 		// A new writable grant always needs a verifiable explicit mode.
 		offer.Reason, offer.AllowedModes = "unverified", []string{}
+		offer.UnverifiedCause = cmp.Or(offerCause(preview.UnverifiedCause), assistantwire.OfferUnverifiedCauseAgentSettings)
 	case offer.Mode == proto.ModePlan || offer.Reason == "readonly":
-		offer.Reason, offer.AllowedModes = "readonly", []string{}
+		offer.Reason, offer.AllowedModes, offer.UnverifiedCause = "readonly", []string{}, ""
 	case offer.Reason == "unsupported" && slices.Contains(offer.AllowedModes, proto.ModeDefault):
 		// A narrower alternative requires its own explicit selection.
 		offer.AllowedModes = []string{proto.ModeDefault}
@@ -222,7 +246,7 @@ func RefreshAskOptionOffers(ctx context.Context, todo string, options []assistan
 	for i, o := range cloned {
 		if o.ExecutionPermission != nil {
 			if offer == nil || offer.Workspace != o.ExecutionPermission.Workspace {
-				cloned[i].ExecutionPermission = &assistantwire.TodoExecutionPermission{Mode: proto.ModeDefault, Source: "device", Reason: "unverified", AllowedModes: []string{}}
+				cloned[i].ExecutionPermission = &assistantwire.TodoExecutionPermission{Mode: proto.ModeDefault, Source: "device", Reason: "unverified", UnverifiedCause: assistantwire.OfferUnverifiedCauseCardOutdated, AllowedModes: []string{}}
 			} else {
 				cloned[i].ExecutionPermission = offer
 			}
@@ -332,14 +356,14 @@ func ValidateTaskPermissionStart(p *assistantwire.TaskPermissionPreview, readonl
 	}
 	if p.Effective == proto.ModePlan {
 		if r.Capability != dispatchcap.PlanLaunchCapability(readonly, permission, capability) ||
-			!fit.SupportsPermissionMode(proto.ModePlan) || !models.StartTakesModes(fit.Agent) || fit.Snapshot == "" {
+			!supportsPlanStart(machineEngine, r, fit) || fit.Snapshot == "" {
 			return ErrExecutionPermissionChanged
 		}
 		return nil
 	}
 	if readonly || r.Capability == "readonly" || r.LegacyMode != permission ||
-		!SupportsConfirmedMode(machineEngine, r, fit, permission) && !(ownerConfirmed(*p) && fit.SupportsPermissionMode(permission)) ||
-		ownerConfirmed(*p) && overWorkspaceCeiling(permission, capability, r) {
+		!SupportsConfirmedMode(machineEngine, r, fit, permission) && !(ownerConfirmed(*p) && !advertisedRuntimeModesAgent(fit.Agent) && fit.StartMode(permission) != "") ||
+		(ownerConfirmed(*p) || advertisedRuntimeModesAgent(fit.Agent)) && overWorkspaceCeiling(permission, capability, r) {
 		return ErrExecutionPermissionChanged
 	}
 	return nil
@@ -401,9 +425,10 @@ func EvaluateResolvedPermission(
 		// (OwnerConfirmable), not a default guessed from the unproven agent; a read-only task's stays as it was.
 		if agentManagedFn() {
 			MarkAgentManaged(p)
+			p.UnverifiedCause = assistantwire.PlanUnverifiedCauseAgentUnknown // a plan row starts as it is; a decision card's offer says why it cannot
 			return
 		}
-		if *p = Unverified(*p, CauseAgentUnknown); !readonlyIntent {
+		if *p = Unverified(*p, assistantwire.PlanUnverifiedCauseAgentUnknown); !readonlyIntent {
 			p.Requested = cmp.Or(taskPerm, dispatchcap.TaskWorkspaceMode(taskCap, r, callerPerm, false), r.ConfiguredLegacyMode())
 		}
 		// A mode no start would take reads unsupported, as on the verified path below, so the owner is never offered a
@@ -415,7 +440,7 @@ func EvaluateResolvedPermission(
 		}
 		return
 	}
-	if !models.StartTakesModes(fit.Agent) && !dispatchcap.IsPlanCapability(taskCap) {
+	if !fit.TakesModes() && !dispatchcap.IsPlanCapability(taskCap) {
 		// It starts in no mode whatever the task says (task_plan saves none): its own settings decide, and a read-only
 		// task is held to reading by its first message.
 		MarkAgentManaged(p)
@@ -428,7 +453,7 @@ func EvaluateResolvedPermission(
 			return
 		}
 		p.Requested = proto.ModePlan
-		if !fit.SupportsPermissionMode(proto.ModePlan) || !models.StartTakesModes(fit.Agent) {
+		if !supportsPlanStart(machineEngine, r, fit) {
 			p.Reason = "unsupported"
 			return
 		}
@@ -472,12 +497,24 @@ func EvaluateResolvedPermission(
 }
 
 // RefuseUnstartable is task_plan's refusal, when the plan is submitted, of a task whose resolved target can never be
-// confirmed in the mode it would run: its preview's reason is unsupported, which the owner's Start card could only
-// show as a pending item that nobody can start or clear. accepted (acceptedModes) is what the target does take, named
-// with the capability that asks for each so the calling model can correct the task; nothing is downgraded for it.
-// capability is the one the task named, placed that the card chose its computer, outcome what became of the plan
-// (OutcomeNotSaved and the others). An unverified target is not refused: the owner may still confirm it on the card.
+// confirmed in the mode it would run: its preview's reason is unsupported, or launch resolution failed on an explicit
+// online computer (unverified with cause launch_failed), which the owner's Start card could only show as a pending item
+// that nobody can start or clear. accepted (acceptedModes) is what the target does take, named with the capability that
+// asks for each so the calling model can correct the task; nothing is downgraded for it. capability is the one the task
+// named, placed that the card chose its computer, outcome what became of the plan (OutcomeNotSaved and the others).
+// Other unverified targets (unproven wrapper, offline computer, unresolved auto-placement/pool) are not refused: the
+// owner may still confirm or wait for them on the card.
 func RefuseUnstartable(p assistantwire.TaskPermissionPreview, accepted []string, capability string, placed bool, outcome string) error {
+	if p.Reason == "unverified" && p.UnverifiedCause == assistantwire.PlanUnverifiedCauseLaunchFailed && !placed {
+		target := cmp.Or(p.Machine, "the selected machine")
+		if p.Launcher != "" {
+			target = fmt.Sprintf("%s on %s", p.Launcher, target)
+		}
+		if detail := strings.TrimRight(strings.TrimSpace(p.UnverifiedDetail), "."); detail != "" {
+			return unstartable{fmt.Errorf("%s could not resolve its launch configuration (%s), %s; fix the machine, runtime, launcher or model and resubmit", target, detail, outcome)}
+		}
+		return unstartable{fmt.Errorf("%s could not resolve its launch configuration, %s; fix the machine, runtime, launcher or model and resubmit", target, outcome)}
+	}
 	if p.Reason != "unsupported" {
 		return nil
 	}
@@ -586,7 +623,7 @@ func acceptedCapabilities(modes []string) string {
 // UnverifiedPreview builds an unverified preview for a task whose target cannot be verified ahead of start.
 func UnverifiedPreview(title, prompt, machine, cwd string, workspace any, launcher, runDir, requested string, rolePipeline any) assistantwire.TaskPermissionPreview {
 	return assistantwire.TaskPermissionPreview{
-		Requested: requested, Reason: "unverified", UnverifiedCause: CauseTargetUnresolved, Machine: machine,
+		Requested: requested, Reason: "unverified", UnverifiedCause: assistantwire.PlanUnverifiedCauseTargetUnresolved, Machine: machine,
 		Launcher: launcher, Workspace: runDir, AllowedModes: []string{},
 		Revision: Revision([]any{title, prompt, machine, cwd, workspace, launcher, requested, rolePipeline}),
 	}
@@ -724,9 +761,9 @@ func samePreviewSlice(a, b []assistantwire.TaskPermissionPreview) bool {
 		if ownerConfirms(pa, pb) {
 			pa.Source = pb.Source // the owner's confirmation marks the row it confirms, nothing else differs
 		}
-		// owner_confirmable and unverified_cause are the server's own notes on the row, derived from the rest of it: a
-		// client from before a note drops it when it sends the preview back, and ownerConfirms reads the fresh row only.
-		pa.OwnerConfirmable, pb.OwnerConfirmable, pa.UnverifiedCause, pb.UnverifiedCause = false, false, "", ""
+		// owner_confirmable, unverified_cause and unverified_detail are the server's own notes on the row, derived from
+		// the rest of it: a client from before a note drops it when it sends the preview back, and ownerConfirms reads the fresh row only.
+		pa.OwnerConfirmable, pb.OwnerConfirmable, pa.UnverifiedCause, pb.UnverifiedCause, pa.UnverifiedDetail, pb.UnverifiedDetail = false, false, "", "", "", ""
 		if len(pa.AllowedModes) == 0 && len(pb.AllowedModes) == 0 {
 			pa.AllowedModes, pb.AllowedModes = nil, nil
 		}

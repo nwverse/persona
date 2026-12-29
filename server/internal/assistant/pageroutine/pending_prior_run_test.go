@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
@@ -34,15 +33,14 @@ func (s *grantTestPageStore) HasAssistantPageDataGrant(_ context.Context, page, 
 	return s.grants[page+"\x00"+kind+"\x00"+ref], nil
 }
 
-type grantTestViewsHost struct {
-	views.Host
-	store platform.Store
+type grantTestPages struct {
+	Pages
+	store views.PageStore
 }
 
-func (h grantTestViewsHost) AssistantID() string                    { return "" }
-func (h grantTestViewsHost) DashboardsSetting(context.Context) bool { return true }
-func (h grantTestViewsHost) Store() platform.Store                  { return h.store }
-func (h grantTestViewsHost) Logf(string, ...any)                    {}
+func (p grantTestPages) PagesManager() bool                 { return true }
+func (p grantTestPages) PageStore() (views.PageStore, bool) { return p.store, p.store != nil }
+func (p grantTestPages) DashboardsOn(context.Context) bool  { return true }
 
 type grantTestScheduleHost struct {
 	scheduleOn
@@ -52,10 +50,10 @@ func (grantTestScheduleHost) Logf(string, ...any) {}
 
 type grantTestHost struct {
 	*startingHost
-	views *views.Component
+	pages Pages
 }
 
-func (h *grantTestHost) Views() *views.Component { return h.views }
+func (h *grantTestHost) Pages() Pages { return h.pages }
 
 func newPendingGrantTestFixture(t *testing.T, routine, pageID string) (*Component, *grantTestHost, *grantTestPageStore) {
 	t.Helper()
@@ -82,7 +80,7 @@ func newPendingGrantTestFixture(t *testing.T, routine, pageID string) (*Componen
 	}
 	h := &grantTestHost{
 		startingHost: sh,
-		views:        views.New(grantTestViewsHost{store: st}),
+		pages:        grantTestPages{store: st},
 	}
 	return New(h), h, st
 }

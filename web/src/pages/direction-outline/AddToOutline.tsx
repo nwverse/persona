@@ -1,12 +1,11 @@
 // "+ Add to outline" (#38708): a message the automatic summary missed goes into its direction's outline by hand, with
 // its exact ?at= anchor, a self-contained title the owner can adjust and an optional group. The manager stores it as
 // added and locked, so no later summary changes or clears it. A message already in the outline says "✓ In outline".
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
-import { navigate } from "../../lib/router";
 import { outlineClient, outlineLeaves, type OutlineClient } from "../../lib/overview-outline";
 import { useOutlineDirection } from "./outline-direction";
-import { openOutlineDirection } from "./outline-routes";
+import { openMessageOutline, outlineChanged } from "./outline-pin";
 
 export { useOutlineDirection };
 
@@ -17,6 +16,7 @@ const loading = new Map<string, Promise<void>>();
 const settled = new Set<string>();
 const listeners = new Set<() => void>();
 let version = 0;
+let anchorEpoch = 0;
 
 function changed() {
   version++;
@@ -25,13 +25,16 @@ function changed() {
 
 function loadAnchors(client: OutlineClient, direction: string): void {
   if (anchors.has(direction) || loading.has(direction)) return;
+  const epoch = anchorEpoch;
   const p = client.list({ direction, groupBy: "direction", view: "all" }).then((a) => {
-    const set = new Set<string>();
+    if (epoch !== anchorEpoch) return;
+    const set = new Set<string>(anchors.get(direction));
     for (const s of a.sections) for (const n of outlineLeaves(s.nodes)) if (n.sourceMessageAnchor) set.add(n.sourceMessageAnchor);
     anchors.set(direction, set);
     changed();
   }, () => undefined).finally(() => {
-    loading.delete(direction);
+    if (epoch !== anchorEpoch) return;
+    if (loading.get(direction) === p) loading.delete(direction);
     settled.add(direction);
     changed();
   });
@@ -68,6 +71,7 @@ export function outlineAnchorsRead(direction: string): boolean {
 
 /** Tests only. */
 export function resetOutlineAnchorsForTest(): void {
+  anchorEpoch++;
   anchors.clear();
   loading.clear();
   settled.clear();
@@ -99,15 +103,26 @@ export function AddToOutlineForm({ direction, conversation, anchor, text, onDone
   const [title, setTitle] = useState(() => draftOutlineTitle(text));
   const [group, setGroup] = useState("");
   const [state, setState] = useState<"idle" | "saving" | "failed">("idle");
+  const savingRef = useRef(false);
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => { aliveRef.current = false; };
+  }, []);
   const add = async () => {
-    if (!title.trim()) return;
+    if (!title.trim() || savingRef.current) return;
+    savingRef.current = true;
     setState("saving");
     try {
       await client.add({ directionId: direction, title: title.trim(), groupTitle: group, sourceConversationId: conversation, sourceMessageAnchor: anchor, sourceKind: "chat", kind: "question", status: "concluded" });
       markInOutline(direction, anchor);
-      onDone();
+      // The conversation's pinned outline (the Labs switch) reads again, so it never opens on the rows before this add.
+      outlineChanged(conversation);
+      if (aliveRef.current) onDone();
     } catch {
-      setState("failed");
+      if (aliveRef.current) setState("failed");
+    } finally {
+      savingRef.current = false;
     }
   };
   return (
@@ -143,9 +158,7 @@ export function MessageOutlineAction({ conversation, anchor, text, client = outl
   if (adding) return <div className="mt-1"><AddToOutlineForm direction={direction} conversation={conversation} anchor={anchor} text={text} onDone={() => setAdding(false)} client={client} /></div>;
   return (
     <div data-outline-message={inOutline ? "in" : "out"} className={`mt-0.5 flex ${inOutline ? "" : "opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100"}`}>
-      <button type="button" onClick={() => (inOutline
-        ? (direction ? openOutlineDirection(direction) : navigate({ name: "home" }))
-        : setAdding(true))}
+      <button type="button" onClick={() => (inOutline ? openMessageOutline(conversation, direction) : setAdding(true))}
         className={`rounded-control px-1 py-0.5 text-submeta transition-colors hover:bg-hover ${inOutline ? "text-accent" : "text-ink-3 hover:text-ink"}`}>
         {inOutline ? `✓ ${t("direction-outline.in_outline")}` : `+ ${t("direction-outline.add")}`}
       </button>

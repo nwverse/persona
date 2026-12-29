@@ -107,7 +107,7 @@ struct RowStateMark: View {
     }
 }
 
-/// Machine glyph inside a soft tinted squircle with the state dot in the corner.
+/// Machine glyph inside a soft tinted squircle with the state dot in the corner. Thin wrapper over `AgentAvatarSurface`.
 struct SessionAvatar: View {
     var machine: Machine?
     var state: AgentState
@@ -119,22 +119,22 @@ struct SessionAvatar: View {
 
     var body: some View {
         let tint: Color = state == .idle || state == .offline || state == .unknown ? .secondary : state.color
-        ZStack(alignment: .bottomTrailing) {
-            RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
-                .fill(Theme.Fill.chip)
-                .frame(width: size, height: size)
-                .overlay {
-                    ThemedIcon(symbol ?? machine?.symbol ?? Theme.Icon.terminal)
-                        .font(.system(size: size * 0.42, weight: .medium))
-                        .foregroundStyle(tint)
-                }
-            if dot, state != .offline {
-                StatusDot(state: state, size: size * 0.24)
-                    .padding(2.5)
-                    .background(Circle().fill(Color(.systemBackground)))
-                    .offset(x: 3, y: 3)
-            }
-        }
+        AgentAvatarSurface(
+            content: .symbol(name: symbol ?? machine?.symbol ?? Theme.Icon.terminal, tint: tint),
+            side: size,
+            scaledFrame: false,
+            backdrop: .squircle,
+            statusOverlay: dot && state != .offline
+                ? .init(
+                    status: CodingAgentAvatar.Status(state: state, size: size * 0.24, waiting: false, justFinished: false),
+                    alignment: .bottomTrailing,
+                    ringColor: Color(.systemBackground),
+                    ringPadding: Theme.Size.ruleWide,
+                    offset: CGSize(width: Theme.Size.bar, height: Theme.Size.bar),
+                    decorative: false
+                )
+                : nil
+        )
     }
 }
 
@@ -347,6 +347,8 @@ struct Chip: View {
 /// `dimmed`: it is not there any more (a stopped server), in secondary words on the gray chip fill.
 struct LinkBadge: View {
     var symbol: String
+    /// The symbol's own color (a file's kind, `FileGlyph.tint`); nil takes the chip's.
+    var symbolTint: Color? = nil
     var text: String
     var detail: String? = nil
     var dimmed = false
@@ -356,7 +358,11 @@ struct LinkBadge: View {
 
     var body: some View {
         HStack(spacing: Theme.Space.xs) {
-            ThemedIcon(symbol).font(Theme.Font.label)
+            if let symbolTint {
+                ThemedIcon(symbol).font(Theme.Font.label).foregroundStyle(symbolTint)
+            } else {
+                ThemedIcon(symbol).font(Theme.Font.label)
+            }
             Text(text).font(Theme.Font.labelMedium).lineLimit(1)
             if let detail, !detail.isEmpty {
                 Text(detail).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
@@ -468,17 +474,19 @@ struct CountBadge: View {
 struct SegmentedChoice<Value: Hashable>: View {
     var title: String
     var options: [(value: Value, label: String)]
+    var fills = true
     @Binding var selection: Value
 
-    init(_ title: String, _ options: [(value: Value, label: String)], selection: Binding<Value>) {
+    init(_ title: String, _ options: [(value: Value, label: String)], fills: Bool = true, selection: Binding<Value>) {
         self.title = title
         self.options = options
+        self.fills = fills
         _selection = selection
     }
 
     var body: some View {
         if AppStyle.current.usesBeautifulUI {
-            BUISegmented(options.map { .init($0.value, $0.label) }, selection: $selection, fills: true)
+            BUISegmented(options.map { .init($0.value, $0.label) }, selection: $selection, fills: fills)
         } else {
             Picker(title, selection: $selection) {
                 ForEach(options.indices, id: \.self) { i in Text(options[i].label).tag(options[i].value) }
@@ -970,41 +978,6 @@ struct LoadableContent<Value, Content: View>: View {
                 }
             }
         }
-    }
-}
-
-/// Chips in a row that wrap when they do not fit (a row can have several status columns).
-struct FlowLayoutRow: Layout {
-    var spacing: CGFloat = Theme.Space.sm
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? .greatestFiniteMagnitude
-        var x: CGFloat = 0, y: CGFloat = 0, line: CGFloat = 0, widest: CGFloat = 0
-        for s in subviews {
-            let size = Self.size(s, within: width)
-            if x > 0 && x + size.width > width { y += line + spacing; x = 0; line = 0 }
-            x += size.width + spacing
-            line = max(line, size.height)
-            widest = max(widest, x - spacing)
-        }
-        return CGSize(width: min(widest, width), height: y + line)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX, y = bounds.minY, line: CGFloat = 0
-        for s in subviews {
-            let size = Self.size(s, within: bounds.width)
-            if x > bounds.minX && x + size.width > bounds.maxX { y += line + spacing; x = bounds.minX; line = 0 }
-            s.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-            x += size.width + spacing
-            line = max(line, size.height)
-        }
-    }
-
-    /// Its ideal size, or the line's width if that is narrower (a subview that can shrink, like `Chip(shrinks:)`).
-    private static func size(_ s: LayoutSubview, within width: CGFloat) -> CGSize {
-        let ideal = s.sizeThatFits(.unspecified)
-        return ideal.width <= width ? ideal : s.sizeThatFits(ProposedViewSize(width: width, height: nil))
     }
 }
 

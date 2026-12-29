@@ -103,30 +103,40 @@ func (c *Curator) ledgerQuotes(ctx context.Context) []string {
 	}
 	lc := c.ledger
 	whoInit.Unlock()
+
+	lc.mu.Lock()
+	if !lc.at.IsZero() && time.Since(lc.at) < ledgerFresh {
+		quotes := lc.quotes
+		lc.mu.Unlock()
+		return quotes
+	}
+	lc.mu.Unlock()
+
+	es, err := c.readLedger(ctx, lr, hubapi.LedgerQuery{By: "user"})
+	var denied *hubapi.LedgerDenied
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
-	if !lc.at.IsZero() && time.Since(lc.at) < ledgerFresh {
-		return lc.quotes
-	}
-	lc.at, lc.quotes = time.Now(), nil
-	es, err := lr.Ledger(ctx, hubapi.LedgerQuery{By: "user"})
-	var denied *hubapi.LedgerDenied
 	switch {
 	case errors.As(err, &denied):
+		lc.at, lc.quotes = time.Now(), nil
 		lc.state = "the hub answers that the ledger needs the grant " + denied.Scope + " (not declared yet: read nothing)"
 		return nil
 	case errors.Is(err, hubapi.ErrWaitingHub):
+		lc.at, lc.quotes = time.Now(), nil
 		lc.state = "the hub has no ledger yet (assistant.entries.list)"
 		return nil
 	case err != nil:
+		// Never cache failed or timed-out ledger reads.
 		lc.state = "the last read failed: " + err.Error()
 		return nil
 	}
+	quotes := make([]string, 0, len(es))
 	for _, e := range es {
 		if e.By == "user" && e.Quote != "" && !e.Superseded() {
-			lc.quotes = append(lc.quotes, e.Quote)
+			quotes = append(quotes, e.Quote)
 		}
 	}
+	lc.at, lc.quotes = time.Now(), quotes
 	// No entry at all is normal: the hub shows personal entries only to an extension it can prove runs on the
 	// assistant's computer, and one in a hub container cannot (persona #13106).
 	lc.state = fmt.Sprintf("read %d entr(ies) by the user with a quote (%d listed; personal entries are visible only on the assistant's computer)", len(lc.quotes), len(es))

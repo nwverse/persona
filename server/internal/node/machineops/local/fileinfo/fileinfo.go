@@ -6,6 +6,8 @@
 package fileinfo
 
 import (
+	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"os/user"
@@ -14,8 +16,8 @@ import (
 	"time"
 )
 
-// MaxItems bounds the count of a folder's entries (a folder of millions is "more than 10 000").
-const MaxItems = 10000
+// maxItems bounds the count of a folder's entries (a folder of millions is "more than 10 000").
+const maxItems = 10000
 
 // Owner is the uid, gid and the times only the system's own stat has. Fields are unexported so the
 // application package adds no exported-field record; callers read them through accessors.
@@ -61,7 +63,7 @@ func UnixMode(m fs.FileMode) int {
 	return bits
 }
 
-// CountItems counts a folder's entries, up to MaxItems; more is true when the cap was exceeded.
+// CountItems counts a folder's entries, up to maxItems; more is true when the cap was exceeded.
 func CountItems(dir string) (*int, bool) {
 	f, err := os.Open(dir)
 	if err != nil {
@@ -69,19 +71,24 @@ func CountItems(dir string) (*int, bool) {
 	}
 	defer f.Close()
 	count := 0
-	for count <= MaxItems {
+	for count <= maxItems {
 		names, err := f.Readdirnames(1000)
 		count += len(names)
 		if err != nil {
-			break
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, false
 		}
 	}
-	if count > MaxItems {
-		c := MaxItems
+	if count > maxItems {
+		c := maxItems
 		return &c, true
 	}
 	return &count, false
 }
+
+const maxCachedNames = 4096
 
 var (
 	namesMu sync.Mutex
@@ -89,37 +96,51 @@ var (
 	groups  = map[int]string{}
 )
 
+func lookupCached(cache map[int]string, id int, lookup func() string) string {
+	namesMu.Lock()
+	if name, ok := cache[id]; ok {
+		namesMu.Unlock()
+		return name
+	}
+	namesMu.Unlock()
+
+	name := lookup()
+
+	namesMu.Lock()
+	if existing, ok := cache[id]; ok {
+		namesMu.Unlock()
+		return existing
+	}
+	if len(cache) < maxCachedNames {
+		cache[id] = name
+	}
+	namesMu.Unlock()
+	return name
+}
+
 // UserName is a uid's name: this process's own user from user.Current (works without cgo), others
 // from the system tables, else the number. Results are cached.
 func UserName(uid int) string {
-	namesMu.Lock()
-	defer namesMu.Unlock()
-	if name, ok := users[uid]; ok {
-		return name
-	}
-	name := strconv.Itoa(uid)
-	if uid == os.Getuid() {
-		if u, err := user.Current(); err == nil && u.Username != "" {
-			name = u.Username
+	return lookupCached(users, uid, func() string {
+		name := strconv.Itoa(uid)
+		if uid == os.Getuid() {
+			if u, err := user.Current(); err == nil && u.Username != "" {
+				return u.Username
+			}
+		} else if u, err := user.LookupId(name); err == nil && u.Username != "" {
+			return u.Username
 		}
-	} else if u, err := user.LookupId(name); err == nil && u.Username != "" {
-		name = u.Username
-	}
-	users[uid] = name
-	return name
+		return name
+	})
 }
 
 // GroupName is a gid's group name from the system tables, else the number; cached.
 func GroupName(gid int) string {
-	namesMu.Lock()
-	defer namesMu.Unlock()
-	if name, ok := groups[gid]; ok {
+	return lookupCached(groups, gid, func() string {
+		name := strconv.Itoa(gid)
+		if g, err := user.LookupGroupId(name); err == nil && g.Name != "" {
+			return g.Name
+		}
 		return name
-	}
-	name := strconv.Itoa(gid)
-	if g, err := user.LookupGroupId(name); err == nil && g.Name != "" {
-		name = g.Name
-	}
-	groups[gid] = name
-	return name
+	})
 }

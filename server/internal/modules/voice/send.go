@@ -126,10 +126,10 @@ func (c *conversation) handOverBoundAs(name, kind, task, rest, delegation string
 			task = c.lastUserLine()
 		}
 		recent := c.recent(recentLines)
-		anyway := c.sendsAnyway
+		anyway, sure := c.sendsAnyway, c.sure()
 		// The soft gate (#33179): the app's audio had a voice in it after the agent words and before the model acted,
 		// but neither their caption nor their own voice (clear of the model's speech) counted in time.
-		soft := !spoken && c.softGate() && !c.gate.echoes && voiced.After(at)
+		soft := !spoken && sure && c.softGate() && !c.gate.echoes && voiced.After(at)
 		if continuousMeeting {
 			if spoken && task != "" {
 				c.armMeetingHoldingLocked(acted, time.Now())
@@ -140,19 +140,14 @@ func (c *conversation) handOverBoundAs(name, kind, task, rest, delegation string
 		c.mu.Unlock()
 		r := c.newBoundRun(task, delegation, gen)
 		c.logf("run %s: for %s, in session %d", r.ID, name, sessionNo(gen))
-		switch {
+		switch unprompted := (sendFail{state: runRefused, code: "unprompted", prompt: "unprompted"}); {
 		case !spoken && task != "" && (anyway || soft) && r.task == strings.TrimSpace(task):
-			// Kept as it would have gone: the user may send it anyway (the app's Send Anyway, #5904), their own
-			// confirmation past the gate. An app from before it has no such button: nothing kept, nothing said of it.
-			// Only a task the run shows whole (taskMost): the app quotes the run's task beside the button, and the
-			// user must see all of what they confirm; a longer one is only said again.
-			// Kept too for the user's words that come late (the soft gate, #33179): their caption after the agent words,
-			// within lateWordsMost, sends it as their resend would (tracker.lateWords).
+			// Kept for Send Anyway (#5904, only when the run shows the task whole) and for a soft-gate late caption (#33179).
 			r.message = c.message(task, recent)
-			c.runs.notSent(r, sendFail{state: runRefused, code: "unprompted", prompt: "unprompted", resendable: anyway, kept: true,
-				lateAfter: at})
+			unprompted.resendable, unprompted.kept, unprompted.lateAfter = anyway, soft, at
+			fallthrough
 		case !spoken:
-			c.runs.notSent(r, sendFail{state: runRefused, code: "unprompted", prompt: "unprompted"})
+			c.runs.notSent(r, unprompted)
 		case task == "":
 			c.runs.notSent(r, sendFail{state: runRefused, code: "empty", prompt: "empty"})
 		default:
@@ -216,13 +211,9 @@ func (c *conversation) waitingCards(ctx context.Context, kinds ...string) []prot
 	if err != nil {
 		return nil
 	}
-	var out []proto.Interaction
-	for _, ix := range ixs {
-		if ix.MachineID == c.target.MachineID && ix.SessionID == c.target.SessionID && slices.Contains(kinds, ix.Kind) {
-			out = append(out, ix)
-		}
-	}
-	return out
+	return slices.DeleteFunc(ixs, func(ix proto.Interaction) bool {
+		return ix.MachineID != c.target.MachineID || ix.SessionID != c.target.SessionID || !slices.Contains(kinds, ix.Kind)
+	})
 }
 
 // cardsWaiting says whether a card of one of kinds waits in the bound conversation (false when the hub cannot say).
@@ -273,12 +264,10 @@ func (t *tracker) notSent(r *voiceRun, f sendFail) {
 	c.cancelMeetingHoldingLocked()
 	c.cancelUnvoicedHoldingTurnLocked()
 	c.mu.Unlock()
-	r.Code, r.Message, r.Draft, r.Clearable = f.code, f.reason, f.draft, f.clearable
-	r.resendable = f.resendable
+	r.Code, r.Message, r.Draft, r.Clearable, r.resendable = f.code, f.reason, f.draft, f.clearable, f.resendable
 	notify := func() {
 		t.set(r, f.state)
-		c.tell(r, plainWords(prompts.RenderVoiceRefused(prompts.VoiceRefused{Lang: string(c.language()), Code: f.prompt, Task: r.task,
-			Reason: f.reason, Plan: f.plan, To: c.target.to(), Resend: f.resendable})), true, false)
+		c.tell(r, plainWords(prompts.RenderVoiceRefused(prompts.VoiceRefused{Lang: string(c.language()), Code: f.prompt, Task: r.task, Reason: f.reason, Plan: f.plan, To: c.target.to(), Resend: f.resendable})), true, false)
 	}
 	if !f.resendable && !f.kept {
 		notify()
@@ -293,32 +282,38 @@ func (t *tracker) notSent(r *voiceRun, f sendFail) {
 			}
 		}
 		t.refused[r.ID] = r
-		if f.kept {
-			// Not said yet: the user's late caption sends it instead (lateWords); without one by lateWordsMost the
-			// refusal is said as ever.
-			t.lateMu.Lock()
-			t.late = lateRun{id: r.ID, after: f.lateAfter, until: clock().Add(lateWordsMost)}
-			t.lateMu.Unlock()
-			time.AfterFunc(lateWordsMost, func() {
-				t.lateMu.Lock()
-				still := t.late.id == r.ID
-				if still {
-					t.late = lateRun{}
-				}
-				t.lateMu.Unlock()
-				if !still {
-					return
-				}
-				select {
-				case t.ops <- notify:
-				case <-c.ctx.Done():
-				}
-			})
+		if !f.kept {
+			// A tap can arrive as soon as the refusal is visible; publish on t.ops so resend cannot overtake it.
+			notify()
 			return
 		}
-		// A tap can arrive as soon as the refusal is visible. Publish it on the same
-		// queue that owns the run so resend cannot overtake registration or delivery.
-		notify()
+		// Hold refusal until lateWordsMost so a late caption can send it; flush any displaced kept run immediately.
+		finish := func() {
+			if !f.resendable {
+				delete(t.refused, r.ID)
+			}
+			notify()
+		}
+		t.lateMu.Lock()
+		prev := t.late
+		t.late = lateRun{id: r.ID, after: f.lateAfter, until: clock().Add(lateWordsMost), finish: finish}
+		t.lateMu.Unlock()
+		if prev.finish != nil {
+			prev.finish()
+		}
+		time.AfterFunc(lateWordsMost, func() {
+			t.lateMu.Lock()
+			if t.late.id != r.ID {
+				t.lateMu.Unlock()
+				return
+			}
+			t.late = lateRun{}
+			t.lateMu.Unlock()
+			select {
+			case t.ops <- finish:
+			case <-c.ctx.Done():
+			}
+		})
 	}:
 	case <-c.ctx.Done():
 	}
@@ -345,16 +340,11 @@ func (t *tracker) sendBound(r *voiceRun, opts sendOpts, approval bool) {
 			if waiting := c.waitingCards(ctx, approvalCards...); len(waiting) > 0 {
 				c.logf("run %s: only an approval word while a card waits: not sent", r.ID)
 				r.State = "" // a resend's run was refused already: the app is told it is now on_screen
+				f := sendFail{state: runRefused, code: "on_screen", prompt: "on_screen"}
 				if slices.ContainsFunc(waiting, requiresScreenConfirm) {
-					t.notSent(r, sendFail{
-						state:  runRefused,
-						code:   "on_screen",
-						reason: i18n.T(c.language(), "voice-session.outbound_approval_on_screen"),
-						prompt: "failed",
-					})
-					return
+					f.prompt, f.reason = "failed", i18n.T(c.language(), "voice-session.outbound_approval_on_screen")
 				}
-				t.notSent(r, sendFail{state: runRefused, code: "on_screen", prompt: "on_screen"})
+				t.notSent(r, f)
 				return
 			}
 		}
@@ -467,6 +457,7 @@ func optsLog(o sendOpts) string {
 type lateRun struct {
 	id           string
 	after, until time.Time
+	finish       func()
 }
 
 // lateWords: a caption of the user's came at at (mu of the conversation held): the run the gate refused for want of

@@ -7,13 +7,9 @@ This updates the executable used by the resident node; it does not update the co
 
 ### Runner nodes and Hub self-update
 
-During a blue-green Hub switch, sessions on a remote resident node (`node_update: true`)
-that explicitly announces the optional `node_runner_v1` capability do not block Hub self-update,
-including when automatic node updates are enabled. A deploying computer still blocks. Local
-nodes, ephemeral nodes, missing capabilities and non-slot restarts keep their existing policy.
-This does not authorize a node hot update: that separately requires `node_hot_update_v1`.
-There is no protocol-floor change; older hubs ignore the optional capability and newer hubs
-keep the conservative behavior for older nodes.
+For a blue-green Hub switch, check the [Hub update rules](hub-update.md#runner-nodes-and-hub-self-update).
+To update the node itself, follow [Hot update](#hot-update) for `session_host_v1` or the
+[older Runner contract](#capability-gated-runner-handover) for `node_hot_update_v1`.
 
 
 ## Usage
@@ -89,7 +85,7 @@ Windows release downloads keep `.exe` before `.gz` (`personad-windows-amd64.exe.
 
 ### Redeploy and automatic updates
 
-When the web Machines page or machine detail shows a version mismatch, click **Redeploy**. The page then shows **Waiting for idle**, **Transferring**, **Waiting to restart**, **Restarting**, **Confirming** in turn. Finishing the file transfer does not mean success: a fresh redeploy never short-circuits before installing, and the hub confirms completion only after a replacement node process comes up and reports the exact non-empty target version (requiring a new `node_instance_v1` `instance.id` whenever the previous process reported one, and rejecting pre-deploy connections or unreplaced residents on both RPC and SSH / tailcat deploys). Over slow links, `node.update.begin` and each `node.update.chunk` carry a per-step progress timeout rather than a short total transfer deadline, `node.update.commit` keeps its full `nodeupdate.CommitWait` budget independently, and SSH / tailcat uploads are bounded by byte-transfer inactivity rather than a fixed wall-clock cutoff.
+When the web Machines page or machine detail shows a version mismatch, click **Redeploy**. The page then shows **Waiting for idle**, **Transferring**, **Waiting to restart**, **Restarting**, **Confirming** in turn. Finishing the file transfer does not mean success: a fresh redeploy never short-circuits before installing, and the hub confirms completion only after a replacement node process comes up and reports the exact non-empty target version (requiring a new `node_instance_v1` `instance.id` whenever the previous process reported one, and rejecting pre-deploy connections or unreplaced residents on both RPC and SSH / tailcat deploys). Over slow links, `node.update.begin` and each `node.update.chunk` carry a per-step progress timeout rather than a short total transfer deadline, `node.update.commit` keeps its full `nodeupdate.CommitWait` budget independently, and SSH / tailcat uploads are bounded by byte-transfer inactivity rather than a fixed wall-clock cutoff. The SSH upload is additionally shaped by a token bucket that starts at a gentle rate, rises while `ssh` drains the stdin pipe, and backs off to a share of the observed capacity when the link backs up, so the bulk stream leaves room for the computer's live requests and ping instead of filling the shared queue (#35787).
 
 The assistant's `machine_redeploy` tool starts this same operation for one machine and waits for its confirmed success or failure. Its wait is separate from the job: canceling the tool call does not cancel the deployment, and the machine card keeps the same phases and result as a button-started update. The tool refuses to target the machine running its own conversation, since that conversation would keep the node busy while waiting for the result; use a conversation on another machine.
 
@@ -118,6 +114,14 @@ A new protocol cannot make an old node that does not know it update itself. When
 4. Go back to the Machines page and confirm the node is connected and supports remote updates; later upgrades can then be done from the client.
 
 Reinstalling the independent Persona Link helpers on Mac does not replace an installed resident node automatically; upgrading the connector does not count as doing this step. The first migration should use a node artifact that includes this capability.
+
+### Pre-512 MiB `personad` bootstrap size cliff
+
+Older `personad` builds compiled before the 512 MiB `nodeupdate.MaxSize` increase enforce a 256 MiB executable limit inside `node.update.begin`. When the manager pushes a `> 256 MiB` `personad` package over RPC and receives that size-cap rejection (either the legacy `invalid node executable size, sha256, or version` message with valid metadata or a detailed size-limit error for `<= 256 MiB`), it classifies the failure as `node_update_bootstrap_size_cliff`:
+
+- It never replaces a `personad` installation with `persona-node` over RPC (older `personad` binaries reject program substitution in both `update.CheckReplace` and resident preflight).
+- For a machine configured with a direct SSH channel (`kind: "ssh"`), the manager automatically falls back to its existing SSH deploy path (respecting `remote_bin` wrapper guards and embedded runtime-package checks) to move the node past the 256 MiB limit in one step.
+- For RPC-only machines (such as Persona Link or service connectors) or when SSH fallback fails, the manager records the size-cliff state so `auto_update_nodes` stops retrying on subsequent Hub updates and reconnects, surfaces the `node_update_bootstrap_size_cliff` guidance on the machine card, still permits manual **Redeploy**, and automatically resumes RPC upgrades once the node connects on a newer build past the 256 MiB cap.
 
 Updates are offered only for resident nodes with a supported way to recover the process: systemd or launchd, recognized by the environment they set (`INVOCATION_ID`, `XPC_SERVICE_NAME`), or another supervisor that starts the node again whenever it exits and says so by running it as `node --attach --supervised` (a container's entry script, supervisord, runit, s6 on Linux and macOS, [link.md](link.md) "Without systemd"; persona-link's scheduled-task supervisor on Windows, [windows.md](windows.md) "Updates through the hub"). A stdio node run directly, or a resident process started by hand with nothing to restart it (nohup, cron `@reboot`), shows why it cannot be updated remotely. On macOS under launchd, in-place single-binary updates are refused when the executable runs inside a `.app` bundle (which would break the bundle code seal). Instead, `Persona Link.app`-bundled nodes advertise `mac_bundle_update_v1` and `update_managed_by: "persona_link_app"`, skip automatic Hub single-binary redeploys, and support `node.update.trigger_bundle`, which opens `persona://check-updates` on `Persona Link.app`; Sparkle 2 then performs an atomic bundle update (automatic by default with a menu opt-out, using rolling stable/beta repository appcast feeds) coordinated with `node.sock` `bundle_update.prepare` (60 s park TTL, bounded idle retries) / `bundle_update.commit_exit` (with busy retry/re-park recovery and bundled `persona-node version` check) / `bundle_update.cancel` (`server/internal/node/bundle_update.go`). An old hub lacks the new orchestration logic and must also first be upgraded through its original channel.
 
@@ -464,33 +468,9 @@ Audience: maintainers of the node's handover (`server/internal/node/runner_hando
 
 ### Capability-gated Runner handover
 
-All additions are optional and leave the node protocol floor unchanged. Old nodes keep
-`waiting_idle` and, when supported, `draining`; missing capabilities never authorize a hot switch.
-A node may announce `node_hot_update_v1` only when its commit path bounds starting work to
-30 seconds and admitted RPCs to 10 seconds, returning `node_update_busy` before switching
-if either cannot safely finish. The hub skips its idle polling only for that capability.
-It transfers the package, commits, and displays `deploy_phase: switching` through confirmation.
-
-`node.info.runners` optionally lists `{session, runner_version, protocol, since}`; `since` is
-UTC. A node advertising the capability supplies complete inventory and associates handover
-evidence with its pending update transaction. It also refuses `node.update.confirm` until that
-transaction's Runner handover is complete, so an older hub cannot confirm it prematurely.
-The node reports optional integer `runners_before` and `runners_reattached` after handover,
-including explicit zeroes for an empty inventory. These count the committed transaction's
-Runner inventory, not just processes found by a later scan. A node must retain both counts
-until that update is confirmed or rolled back. Runners that finish during handover must still
-be accounted for as successfully reattached before their idle retirement. The new instance must
-have a different `instance.id`; missing counters, negative counts or unequal counts never
-confirm. The hub persists its pre-transfer count and instance with the deployment and requires
-the handover inventory to cover that count. It withholds `node.update.confirm` on incomplete
-evidence, reports `not_confirmed`, and leaves the existing node watchdog to restore the old binary.
-An eager reconnect must never bypass this check. While reattachment is incomplete, the hub
-refreshes `node.info` within the existing confirmation deadline so progress after the first
-handshake can be confirmed. No new rollback RPC is introduced.
-
-Machine snapshots optionally carry `legacy_runners`, the number of distinct conversations in
-reported Runners whose nonempty version differs from the current node version. Offline inventory
-is hidden. Machines explains that these conversations continue on the previous version and
-switch after finishing; it does not imply that the node update is still waiting for them.
-Old clients ignore added fields and unknown phases; new clients keep their generic deployment
-fallback for unknown phases. Capability production and Runner retirement are separate node work.
+For an [older node](../../server/internal/devices/deploy_legacy.go) using `node_hot_update_v1`, check the
+new instance ID during `switching`. Compare the reported `runners_before` and `runners_reattached`
+counts with the deployment record. Missing or inconsistent evidence leaves the update unconfirmed so the
+watchdog can restore the old binary. A nonzero [`legacy_runners` count](../../server/internal/devices/machine.go) means
+some conversations still run on a version different from the node's current version. See the [Runner handover contract](../protocol/protocol.md#capability-gated-runner-handover)
+for admission limits, inventory, retries and confirmation.

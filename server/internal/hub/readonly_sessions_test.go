@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 func readOnlyFakeNode(t *testing.T, baseTS time.Time) *Machine {
@@ -167,34 +168,7 @@ func (s *readOnlyTestStore) insertRawToken(tok string, dt db.DeviceToken) {
 	s.tokensByHash[hashToken(tok)] = dt
 }
 
-func doReadOnlyReq(t *testing.T, handler http.Handler, method, path, tok, body, remoteAddr string, headers map[string]string, cookies []*http.Cookie) *httptest.ResponseRecorder {
-	t.Helper()
-	var rBody io.Reader
-	if body != "" {
-		rBody = strings.NewReader(body)
-	}
-	req := httptest.NewRequest(method, path, rBody)
-	if remoteAddr != "" {
-		req.RemoteAddr = remoteAddr
-	} else {
-		req.RemoteAddr = "127.0.0.1:43210"
-	}
-	if tok != "" {
-		req.Header = http.Header{"Authorization": {"Bearer " + tok}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
-	}
-	if body != "" {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	for _, ck := range cookies {
-		req.AddCookie(ck)
-	}
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	return rec
-}
+var doReadOnlyReq = testkit.ReadOnlyRequest
 
 func mintReadOnlySession(t *testing.T, handler http.Handler, masterTok, body string) readOnlySessionCreated {
 	t.Helper()
@@ -426,10 +400,7 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 	h.byID["m1"] = m
 	// Advertise a third-party extension prefix and a migratable prefix to verify h.auth blocks them before extensionAPIs.
 	h.keepExtReport("extmgr", &extwire.Report{
-		APIs: []extwire.APIPrefix{
-			{Prefix: "acme-ext"},
-			{Prefix: "lark"},
-		},
+		APIs: []extwire.APIPrefix{{Prefix: "acme-ext"}, {Prefix: "lark"}},
 	})
 	mux := h.routes()
 	srv := httptest.NewServer(mux)
@@ -439,10 +410,22 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 	var relayMu sync.Mutex
 	var lastRelayed map[string][]string
 	quotaUnsupportedBody := []byte(`{"machine":"m1","checked_at":"2026-11-30T00:00:00Z","error":"这个启动器没有设网关地址（用的是默认的官方接口）","unsupported":true}`)
-	relayHTTP := func(raw json.RawMessage) (any, error) {
+	const companions = "/api/v1/assistant/feishu/companions"
+	ext := fakeExtOf(h)
+	relayHTTP := func(method string, raw json.RawMessage) (any, error) {
+		if method == extwire.MethodAuthorize {
+			reply, _, err := ext.Request(t.Context(), method, raw)
+			return reply, err
+		}
+		if method != assistantwire.MethodHTTP {
+			return nil, fmt.Errorf("test manager does not open stream for %s", method)
+		}
 		var req assistantwire.HTTPRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
+		}
+		if req.Path == companions && !slices.Equal(req.Header[assistantwire.RoleHeader], []string{roleFull}) {
+			t.Error("companion list relayed without a single full role")
 		}
 		relayMu.Lock()
 		lastRelayed = req.Header
@@ -454,33 +437,13 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 		}
 		return assistantwire.HTTPResponse{Status: http.StatusOK, Header: map[string][]string{"Content-Type": {"application/json"}}, Body: []byte(`{"ok":true}`)}, nil
 	}
-	connectGuardManager(t, h, srv.URL, "assistant", func(method string, raw json.RawMessage) (any, error) {
-		if method == assistantwire.MethodHTTP {
-			return relayHTTP(raw)
-		}
-		return nil, fmt.Errorf("test manager does not open stream for %s", method)
-	})
-	connectGuardManager(t, h, srv.URL, "devices", func(method string, raw json.RawMessage) (any, error) {
-		if method == assistantwire.MethodHTTP {
-			return relayHTTP(raw)
-		}
-		return nil, fmt.Errorf("test manager does not open stream for %s", method)
-	})
+	connectGuardManager(t, h, srv.URL, "assistant", relayHTTP)
+	connectGuardManager(t, h, srv.URL, "devices", relayHTTP)
 
 	// 1. Every pattern in the read-only policy must match a real route registered on h.apiMux.
-	samplePathForPattern := func(pattern string) string {
-		path := strings.TrimPrefix(pattern, "GET ")
-		r := strings.NewReplacer(
-			"{mid}", "m1",
-			"{sid}", "s1",
-			"{iid}", "i1",
-			"{id}", "id1",
-			"{name}", "claude",
-		)
-		return r.Replace(path)
-	}
+	samples := strings.NewReplacer("{mid}", "m1", "{sid}", "s1", "{iid}", "i1", "{id}", "id1", "{name}", "claude")
 	for pattern := range httpauth.ReadOnlyRoutes() {
-		req := httptest.NewRequest(http.MethodGet, samplePathForPattern(pattern), nil)
+		req := httptest.NewRequest(http.MethodGet, samples.Replace(strings.TrimPrefix(pattern, "GET ")), nil)
 		_, matched := h.apiMux.Handler(req)
 		if matched != pattern {
 			t.Fatalf("allowlist pattern %q matched %q on h.apiMux", pattern, matched)
@@ -491,12 +454,22 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 	healthRO := mintReadOnlySession(t, mux, h.cfg.Token, `{"label":"health-ro","scopes":["health"]}`)
 	usageRO := mintReadOnlySession(t, mux, h.cfg.Token, `{"label":"usage-ro","scopes":["usage"]}`)
 
+	// Only the authenticated full role may reach the manager's companion list.
+	store.insertRawToken("jd_watch", db.DeviceToken{ID: "watch", Kind: "watch", Role: roleAnswer})
+	extension := ext.issue("example", "Example", []string{"agents.read", "agents.control"})
+	for token, want := range map[string]int{"": 401, extension: 403, "jd_watch": 403, baseRO.Token: 403, h.cfg.Token: 200} {
+		code, body := call(t, mux, http.MethodGet, companions, token, "")
+		if code != want || (want == http.StatusOK && body["ok"] != true) {
+			t.Fatalf("companion list status = %d, want %d with only the full request relayed", code, want)
+		}
+	}
+
 	// 2. All Group A & Group B routes pass h.auth on GET (and HEAD except /api/v1/ws).
 	for pattern, scope := range httpauth.ReadOnlyRoutes() {
 		if scope != "" {
 			continue
 		}
-		path := samplePathForPattern(pattern)
+		path := samples.Replace(strings.TrimPrefix(pattern, "GET "))
 		if pattern == "GET /api/v1/ws" {
 			// HEAD on /api/v1/ws must be rejected with 403.
 			rec := doReadOnlyReq(t, mux, http.MethodHead, path, baseRO.Token, "", "127.0.0.1:41000", nil, nil)
@@ -972,6 +945,7 @@ func TestReadOnlySuppressesFiveSideEffectsAndFiltersData(t *testing.T) {
 	noScopeClient := &client{hub: h, role: roleReadOnly}
 	healthScopeClient := &client{hub: h, role: roleReadOnly, scopes: []string{readOnlyScopeHealth}}
 	for _, dropped := range []string{
+		`{"type":"assistant_message_reactions","machine_id":"m1","session_id":"sh"}`,
 		`{"type":"tool_call","call_id":"1"}`,
 		`{"type":"notify","title":"x"}`,
 		`{"type":"extension_ui_stream","request_id":"1"}`,
@@ -1005,6 +979,7 @@ func TestReadOnlySuppressesFiveSideEffectsAndFiltersData(t *testing.T) {
 	}
 	// Allowlisted core view events pass unchanged, and sessions_list strips any changed/since keys.
 	for _, allowed := range []string{
+		`{"type":"assistant_message_reactions","machine_id":"m1","session_id":"s1"}`,
 		`{"type":"todos"}`,
 		`{"type":"directions"}`,
 		`{"type":"inbox"}`,
@@ -1380,5 +1355,29 @@ func TestReadOnlyWebSocketDefaultDenyCustomExtensionEventsLiveAndReplay(t *testi
 		if slices.Contains(roReplayTypes, forbidden) {
 			t.Fatalf("readonly replay WS received forbidden event %q: got %v", forbidden, roReplayTypes)
 		}
+	}
+}
+
+func TestReactionOwnerOriginAndReadOnlyVisibility(t *testing.T) {
+	h := newTestHub(t)
+	mux := http.NewServeMux()
+	h.assistantRoutesRelayed(mux)
+	for _, p := range []principal{
+		{Role: roleFull}, {Role: roleFull, ID: "master"}, {Role: roleFull, PairHash: "pair", ID: "paired", registeredDevice: true},
+		{Role: roleFull, ID: "ext", registeredDevice: true, Extension: "example"}, {Role: roleExtension, ID: "ext"}, {Role: roleReadOnly, ID: "guest", registeredDevice: true},
+	} {
+		for _, method := range []string{"PUT", "DELETE"} {
+			req := httptest.NewRequest(method, "/api/v1/sessions/m1/s1/reactions", nil)
+			req.Header.Set(assistantwire.RoleHeader, roleFull)
+			req.Header.Set(assistantwire.DeviceIDHeader, "spoofed")
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, req.WithContext(context.WithValue(t.Context(), principalKey{}, p)))
+			if w.Code != 403 {
+				t.Fatal(method, p.Role, w.Code)
+			}
+		}
+	}
+	if !userDeviceWrite(principal{Role: roleFull, ID: "phone", registeredDevice: true}) || !managerMessageTypes["assistant_message_reactions"] {
+		t.Fatal("reaction admission missing")
 	}
 }

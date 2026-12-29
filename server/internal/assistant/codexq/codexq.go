@@ -45,7 +45,8 @@ func StripNodeOwnedFields(ix proto.Interaction) proto.Interaction {
 
 // StripCardFields discards policy and display metadata before a card is routed.
 func StripCardFields(ix proto.Interaction) proto.Interaction {
-	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified = false, false, false
+	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false
+	ix.PlanSelfEntered = false
 	ix.MirrorOf, ix.MirrorMain = "", false
 	ix.TodoID = ""
 	ix.Delegating, ix.Delegate, ix.PushLevel = false, nil, ""
@@ -53,6 +54,7 @@ func StripCardFields(ix proto.Interaction) proto.Interaction {
 	ix.OwnerProposal, ix.NoExpiry = false, false
 	ix.OwnerApprovalPhrases = nil
 	ix.NoHandBack = false
+	ix.RequiresReview = false
 	ix.OutwardWrite = ix.OutwardWrite && ix.Kind == proto.IxPermission
 	if ix.Kind != proto.IxPermission {
 		ix.GatedCommand, ix.MessagePreview = nil, nil
@@ -119,12 +121,14 @@ func ResolveCollisions(
 }
 
 // Outcome is the resolved terminal state of a native Codex question: derived from node rollout facts
-// (EvaluateResult) or from an answer the node confirmed (Settled). The zero Outcome has no status.
+// (EvaluateResult), from an answer the node confirmed (Settled), its session ending (SessionOver), or expiry. The
+// zero Outcome has no status.
 type Outcome struct {
 	status      string
 	by          string
 	res         *proto.Resolution
 	turnAborted bool
+	yields      bool // SessionOver: waits out a delivery attempt that is at the node
 }
 
 // Settled is the outcome of an answer the node confirmed: its end status, who answered, and the answer kept.
@@ -132,7 +136,7 @@ func Settled(status, by string, res *proto.Resolution) Outcome {
 	return Outcome{status: status, by: by, res: res}
 }
 
-// Status is the interaction's end status, "resolved" or "cancelled".
+// Status is the interaction's end status, "resolved", "cancelled" or "expired".
 func (o Outcome) Status() string { return o.status }
 
 // By is the end attribution recorded with the outcome.
@@ -196,11 +200,12 @@ func EvaluateResult(ix proto.Interaction, intent *db.CodexQuestionIntent, facts 
 
 // DisplayInteraction overlays manager-owned delivery/source status onto a pending interaction copy.
 func DisplayInteraction(ix proto.Interaction, delivery proto.AnswerDelivery, terminalOnly, sourceUnknown bool, waitReason string, interruptRequested, canSkip bool) proto.Interaction {
-	if ix.IsNativeCodexQuestion() {
-		ix.CanCancel = canSkip
-	}
 	ix.AnswerState = delivery
 	ix.TerminalOnly = ix.TerminalOnly || terminalOnly
+	if ix.IsNativeCodexQuestion() {
+		// A terminal-only card refuses every answer but a hand-back, a skip included: offer none.
+		ix.CanCancel = canSkip && !ix.TerminalOnly
+	}
 	ix.QuestionSourceUnavailable = sourceUnknown || ix.QuestionSourceUnavailable
 	ix.AnswerWaitReason = waitReason
 	ix.CanInterruptAnswer = ix.CanInterruptAnswer && delivery.IsQueued() && !interruptRequested
@@ -281,6 +286,9 @@ type DeliveryHooks interface {
 	MarkFailure(ctx context.Context, code string)
 	// Finish ends the card with the answer, who gave it, and the failure code ("" once delivered).
 	Finish(r proto.Resolution, by, failure string)
+	// Rested is called after each attempt, once the card's slot is free again: an end that waited for the attempt's
+	// result (SessionOver) can be asked for now.
+	Rested()
 }
 
 const (
@@ -307,11 +315,13 @@ func (p *retryPace) next(reason string, changed bool) time.Duration {
 	return p.last
 }
 
-// Recheck tells a waiting delivery to ask its node again now. One pending signal is enough.
-func Recheck(ch chan<- struct{}) {
-	select {
-	case ch <- struct{}{}:
-	default:
+// Recheck tells each waiting delivery to ask its node again now. One pending signal is enough.
+func Recheck(chs ...chan<- struct{}) {
+	for _, ch := range chs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -330,79 +340,100 @@ func RecheckOnIdle(ch chan<- struct{}, ix *proto.Interaction, machine, previous,
 	}
 }
 
-// Deliver owns one occurrence's answer delivery loop until confirmed, gone, or unconfirmed.
+// Deliver owns one occurrence's answer delivery loop until confirmed, gone, or unconfirmed. slot is the card's
+// attempt slot (NewAttemptSlot), or nil when nothing can skip the card.
 func Deliver(ctx context.Context, ix proto.Interaction, r proto.Resolution, by string, timeout time.Duration,
-	interruptCh, recheckCh <-chan struct{}, h DeliveryHooks) {
+	interruptCh, recheckCh <-chan struct{}, slot chan struct{}, h DeliveryHooks) {
 	ctx, cancel := context.WithDeadline(ctx, ix.ExpiresAt)
 	defer cancel()
 	h.Show()
 	params := DeliveryParams(ix, r)
 	var pace retryPace
 	for {
-		if !h.IsCurrent() {
+		reason, changed, retry := attempt(ctx, ix, r, by, timeout, slot, params, h)
+		h.Rested()
+		if !retry {
 			return
 		}
-		if ctx.Err() != nil {
-			h.Finish(r, by, proto.CodexAnswerGone)
-			return
-		}
-		attempt, stop := context.WithTimeout(ctx, timeout)
-		err := h.CallNode(attempt, params)
-		stop()
-		if err == nil {
-			h.Finish(r, by, "")
-			return
-		}
-		var re *rpc.Error
-		code := proto.AnswerUnconfirmed
-		if errors.As(err, &re) {
-			code = re.Code
-		}
-		switch code {
-		case proto.CodexAnswerBusy:
-			reason := WaitReason(ix, re)
-			changed := h.SetWait(reason)
-			if changed {
-				h.LogWait(reason)
-				h.Show()
-			}
-			timer := time.NewTimer(pace.next(reason, changed))
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-			case <-timer.C:
-			case <-recheckCh:
-				timer.Stop()
-				// The session list can turn idle just before the rollout or send lock
-				// catches up. Don't carry the busy turn's full delay across that edge.
-				if ix.IsNativeCodexQuestion() {
-					pace = retryPace{}
-				}
-			case <-interruptCh:
-				timer.Stop()
-				pace = retryPace{}
-				r.Action = "interrupt_and_deliver"
-				params["resolution"] = r
-				h.Show()
-			}
-		case proto.CodexAnswerGone, screen.PromptChanged:
+		timer := time.NewTimer(pace.next(reason, changed))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		case <-recheckCh:
+			timer.Stop()
+			// The session list can turn idle just before the rollout or send lock
+			// catches up. Don't carry the busy turn's full delay across that edge.
 			if ix.IsNativeCodexQuestion() {
-				// The native receipt, not the disappearance of the prompt, determines the outcome.
-				h.MarkFailure(ctx, proto.AnswerUnconfirmed)
-				h.Show()
-				return
+				pace = retryPace{}
 			}
-			h.Finish(r, by, code)
-			return
-		default:
-			if code != screen.InputDraft && code != screen.DialogOpen {
-				code = proto.AnswerUnconfirmed
-			}
-			h.MarkFailure(ctx, code)
+		case <-interruptCh:
+			timer.Stop()
+			pace = retryPace{}
+			r.Action = "interrupt_and_deliver"
+			params["resolution"] = r
 			h.Show()
-			return
 		}
 	}
+}
+
+// attempt makes one codex.answer call and applies its result, all while it holds the card's slot: a skip is
+// never saved between the last check that the card is current and the card settling on what the node answered.
+// retry is false when the loop is over. Otherwise the node refused before typing: reason says why, and changed
+// whether that is new.
+func attempt(ctx context.Context, ix proto.Interaction, r proto.Resolution, by string, timeout time.Duration,
+	slot chan struct{}, params map[string]any, h DeliveryHooks) (reason string, changed, retry bool) {
+	if !takeSlot(ctx, slot) {
+		if h.IsCurrent() {
+			h.Finish(r, by, proto.CodexAnswerGone)
+		}
+		return "", false, false
+	}
+	defer freeSlot(slot)
+	if !h.IsCurrent() {
+		return "", false, false
+	}
+	if ctx.Err() != nil {
+		h.Finish(r, by, proto.CodexAnswerGone)
+		return "", false, false
+	}
+	call, stop := context.WithTimeout(ctx, timeout)
+	err := h.CallNode(call, params)
+	stop()
+	if err == nil {
+		h.Finish(r, by, "")
+		return "", false, false
+	}
+	var re *rpc.Error
+	code := proto.AnswerUnconfirmed
+	if errors.As(err, &re) {
+		code = re.Code
+	}
+	switch code {
+	case proto.CodexAnswerBusy:
+		reason = WaitReason(ix, re)
+		changed = h.SetWait(reason)
+		if changed {
+			h.LogWait(reason)
+			h.Show()
+		}
+		return reason, changed, true
+	case proto.CodexAnswerGone, screen.PromptChanged:
+		if ix.IsNativeCodexQuestion() {
+			// The native receipt, not the disappearance of the prompt, determines the outcome.
+			h.MarkFailure(ctx, proto.AnswerUnconfirmed)
+			h.Show()
+			return "", false, false
+		}
+		h.Finish(r, by, code)
+	default:
+		if code != screen.InputDraft && code != screen.DialogOpen {
+			code = proto.AnswerUnconfirmed
+		}
+		h.MarkFailure(ctx, code)
+		h.Show()
+	}
+	return "", false, false
 }
 
 // LocalHooks is what one direct (non-queued) Codex card answer asks of the manager.

@@ -15,8 +15,7 @@ import (
 
 // followAcrossAgents: assistant.follow_defaults_across_agents is on.
 func (s *Service) followAcrossAgents(ctx context.Context) bool {
-	v := s.settings(ctx).FollowDefaultsAcrossAgents
-	return v != nil && *v
+	return s.settings(ctx).Following.AcrossAgents()
 }
 
 // followHandoffOn: a conversation on another kind of agent can be handed off to its defaults' launcher, which takes
@@ -45,7 +44,7 @@ func (s *Service) followHandoff(ctx context.Context, machine, sid string, p map[
 	row, known := s.session(ctx, machine, sid)
 	text, _ := p["text"].(string)
 	now := time.Now()
-	handoffs := s.logicalHistory().FollowHandoffs()
+	handoffs := s.convswitch().FollowHandoffs()
 	req, ok := convswitch.PlanFollowHandoffWithSource(machine, sid, row, known, c, binding.Effective(), sharedelegation.HasOwnerMessageContent(text, p["images"]), now, handoffs,
 		func(on, l string) string { return s.models().LauncherAgent(models.WithUnhidden(ctx, l), on, l) },
 		func(on, l string) string { return s.models().LauncherRuntimeSource(models.WithUnhidden(ctx, l), on, l) })
@@ -71,7 +70,7 @@ func (s *Service) followHandoffEnded(c *db.LogicalConversation, op *db.Conversat
 		return
 	}
 	if target, ok := convswitch.FollowHandoffEndedTarget(op); ok {
-		s.logicalHistory().FollowHandoffs().Note(c.SessionID, target, time.Now(), true)
+		s.convswitch().FollowHandoffs().Note(c.SessionID, target, time.Now(), true)
 		s.logf("assistant: %s keeps its agent: handing it off to %s ended: %s", short(c.SessionID), target, strings.TrimSpace(reason))
 	}
 }

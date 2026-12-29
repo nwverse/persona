@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"pgregory.net/rapid"
 )
 
 func TestSetupDelayExponentialAndCapped(t *testing.T) {
@@ -92,16 +93,16 @@ func TestSetupTrackerFakeClockAndClear(t *testing.T) {
 func TestRefusalNoticeFoldsChannelRequiredUntilClear(t *testing.T) {
 	var tr supervisequeue.SetupTracker
 	code := proto.CodeAgyChannelRequired
-	if !tr.RefusalNoticeDue("conv-a", code) || tr.RefusalNoticeDue("conv-a", code) || tr.RefusalNoticeDue("conv-a", code) {
+	if !tr.RefusalNoticeDue("box", "conv-a", code, time.Time{}) || tr.RefusalNoticeDue("box", "conv-a", code, time.Time{}) || tr.RefusalNoticeDue("box", "conv-a", code, time.Time{}) {
 		t.Fatal("channel_required must be pushed once per conversation")
 	}
-	if !tr.RefusalNoticeDue("conv-b", code) {
+	if !tr.RefusalNoticeDue("box", "conv-b", code, time.Time{}) {
 		t.Fatal("another conversation's refusal is news")
 	}
-	if !tr.RefusalNoticeDue("conv-a", "not_allowed") || !tr.RefusalNoticeDue("conv-a", "not_allowed") {
+	if !tr.RefusalNoticeDue("box", "conv-a", "not_allowed", time.Time{}) || !tr.RefusalNoticeDue("box", "conv-a", "not_allowed", time.Time{}) {
 		t.Fatal("a refusal that does not refuse every message is pushed each time")
 	}
-	if tr.Clear("conv-a") || !tr.RefusalNoticeDue("conv-a", code) {
+	if tr.Clear("conv-a") || !tr.RefusalNoticeDue("box", "conv-a", code, time.Time{}) {
 		t.Fatal("after a message went in (Clear), the next channel_required is pushed again; Clear reports setup state only")
 	}
 	if key := supervisequeue.RefusedBodyKey("task_notice", "supervise", code, false); key != "assistant-conversations.relay_sign_in_changed" {
@@ -230,59 +231,6 @@ func TestSetupHeldNoticeLocalesAndDedup(t *testing.T) {
 	}
 }
 
-// Tools that did not load (#31628) are retried the way the relay drain does (recordSetupFailureLocked): a backoff capped
-// at ToolSetupBackoffMax, quiet at first, the owner told once at the ToolSetupNoticeAfter-th failure in a row, and a
-// delivery clearing both the backoff and the notice. A missing launcher keeps its hour cap and is told at once.
-func TestToolSetupFailureRetriesQuietlyThenTellsOnce(t *testing.T) {
-	const code, conv, base = "agy_mcp_unavailable", "side1", 30 * time.Second
-	now := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
-	maxCap := supervisequeue.SetupBackoffMaxFor(code, supervisequeue.SetupBackoffMax)
-	if maxCap != supervisequeue.ToolSetupBackoffMax {
-		t.Fatalf("tool-setup backoff cap %v, want %v", maxCap, supervisequeue.ToolSetupBackoffMax)
-	}
-	if got := supervisequeue.SetupBackoffMaxFor(proto.CodeLauncherMissing, supervisequeue.SetupBackoffMax); got != supervisequeue.SetupBackoffMax {
-		t.Fatalf("launcher_missing backoff cap %v, want %v", got, supervisequeue.SetupBackoffMax)
-	}
-	if !supervisequeue.SetupNoticeDue(proto.CodeLauncherMissing, 1) {
-		t.Fatal("a missing launcher is told at its first failure")
-	}
-	var tr supervisequeue.SetupTracker
-	var notified map[string][]string
-	toldAt := 0
-	for i, want := range []time.Duration{base, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 10 * time.Minute, 10 * time.Minute} {
-		if got := tr.Record(conv, "box", code, base, maxCap, now); got != want {
-			t.Fatalf("failure %d: backoff %v, want %v", i+1, got, want)
-		}
-		if tr.Remaining(conv, now.Add(want)) != 0 {
-			t.Fatalf("failure %d: still held after its backoff", i+1)
-		}
-		now = now.Add(want)
-		if !supervisequeue.SetupNoticeDue(code, tr.Fails(conv)) {
-			continue
-		}
-		var newly bool
-		if notified, newly = supervisequeue.MarkSetupNotice(notified, conv, code); newly {
-			if toldAt != 0 {
-				t.Fatalf("told again at failure %d", i+1)
-			}
-			toldAt = i + 1
-		}
-	}
-	if toldAt != supervisequeue.ToolSetupNoticeAfter {
-		t.Fatalf("told at failure %d, want %d", toldAt, supervisequeue.ToolSetupNoticeAfter)
-	}
-	// The message goes in: the drain clears the backoff and the notice, so a later failure starts quiet again.
-	tr.Clear(conv)
-	notified, cleared := supervisequeue.ClearSetupNotice(notified, conv)
-	if !cleared || tr.Fails(conv) != 0 || supervisequeue.SetupNoticeRecorded(notified, conv, code) {
-		t.Fatalf("after delivery: cleared %v, %d failures, notice recorded %v", cleared, tr.Fails(conv),
-			supervisequeue.SetupNoticeRecorded(notified, conv, code))
-	}
-	if tr.Record(conv, "box", code, base, maxCap, now); supervisequeue.SetupNoticeDue(code, tr.Fails(conv)) {
-		t.Fatal("the first failure after a delivery told the owner")
-	}
-}
-
 func TestClassifyUncodedUnavailableSetupRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -323,6 +271,17 @@ func TestClassifyUncodedUnavailableSetupRefusals(t *testing.T) {
 			name:        "explicit agy_signin_timeout code",
 			err:         &rpc.Error{Code: "agy_signin_timeout", Message: "agy models did not answer within 15s (sign-in may have expired)"},
 			wantCode:    "agy_signin_timeout",
+			wantClass:   supervisequeue.FailureSetup,
+			wantNotTake: true,
+		},
+		{
+			name: "explicit codex_default_model_unavailable code",
+			err: &rpc.Error{
+				Code:    "codex_default_model_unavailable",
+				Message: "launcher has no usable default model",
+				Data:    json.RawMessage(`{"launcher":"relay-codex","retryable":false,"delivered":"none"}`),
+			},
+			wantCode:    "codex_default_model_unavailable",
 			wantClass:   supervisequeue.FailureSetup,
 			wantNotTake: true,
 		},
@@ -387,19 +346,14 @@ func TestClassifyUncodedUnavailableSetupRefusals(t *testing.T) {
 			var tr supervisequeue.SetupTracker
 			now := time.Date(2026, 12, 17, 10, 55, 0, 0, time.UTC)
 			const base = 30 * time.Second
-			if d1 := tr.Record("conv-1", "box", tc.wantCode, base, supervisequeue.SetupBackoffMaxFor(tc.wantCode, supervisequeue.SetupBackoffMax), now); d1 != base {
+			if d1 := tr.Record("conv-1", "box", tc.wantCode, base, supervisequeue.SetupBackoffMax, now); d1 != base {
 				t.Fatalf("1st backoff = %v, want %v", d1, base)
 			}
-			if d2 := tr.Record("conv-1", "box", tc.wantCode, base, supervisequeue.SetupBackoffMaxFor(tc.wantCode, supervisequeue.SetupBackoffMax), now.Add(base)); d2 != time.Minute {
+			if d2 := tr.Record("conv-1", "box", tc.wantCode, base, supervisequeue.SetupBackoffMax, now.Add(base)); d2 != time.Minute {
 				t.Fatalf("2nd backoff = %v, want 1m", d2)
 			}
-			if gotNotice := supervisequeue.SetupNoticeDue(tc.wantCode, 1); tc.wantCode == proto.TurnErrorUsageLimit {
-				if gotNotice {
-					t.Fatalf("SetupNoticeDue(%q, 1) = true, want false so usage limits do not trigger launcher-failure notices", tc.wantCode)
-				}
-				return
-			} else if !gotNotice {
-				t.Fatalf("SetupNoticeDue(%q, 1) = false, want true", tc.wantCode)
+			if tc.wantCode == proto.TurnErrorUsageLimit {
+				return // the limit itself is reported elsewhere
 			}
 			var notified map[string][]string
 			var added bool
@@ -410,7 +364,7 @@ func TestClassifyUncodedUnavailableSetupRefusals(t *testing.T) {
 				t.Fatal("expected MarkSetupNotice to deduplicate repeated notice")
 			}
 			notice := supervisequeue.SetupHeldNotice(i18n.En, "box", "conv-1", "Main", tc.wantCode, "")
-			if !strings.Contains(notice.Body, "Main") || notice.RelatedKey != "relay.setup.conv-1."+tc.wantCode {
+			if !strings.Contains(notice.Body, "Main") || notice.RelatedKey != "relay.setup.box.."+tc.wantCode {
 				t.Fatalf("unexpected SetupHeldNotice: %+v", notice)
 			}
 			if tc.wantCode == "assistant_auth_required" {
@@ -434,7 +388,7 @@ func TestBroadResumeKeepsToolSetupBackoff(t *testing.T) {
 	const base = 30 * time.Second
 	now := time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC)
 	var tr supervisequeue.SetupTracker
-	tool := supervisequeue.SetupBackoffMaxFor(proto.CodeAgyMCPUnavailable, supervisequeue.SetupBackoffMax)
+	tool := supervisequeue.ToolSetupBackoffMax
 	for range 3 {
 		tr.Record("agy-chat", "box", proto.CodeAgyMCPUnavailable, base, tool, now)
 	}
@@ -451,5 +405,93 @@ func TestBroadResumeKeepsToolSetupBackoff(t *testing.T) {
 	}
 	if convs, machines := tr.ClearMatching("agy-chat", func(conv, _ string) bool { return conv == "agy-chat" }); !slices.Equal(convs, []string{"agy-chat"}) || machines[0] != "box" || tr.Len() != 0 {
 		t.Fatalf("a resume naming the conversation = (%v, %v), %d left", convs, machines, tr.Len())
+	}
+}
+
+func TestUnsentSupervisionModelSetup(t *testing.T) {
+	const code = "supervision_model_incompatible"
+	err := rpc.NotSent(&rpc.Error{Code: code})
+	failure := supervisequeue.ClassifyRelayFailure(err, code, true, "", "", "")
+	if !supervisequeue.Paced(failure) || supervisequeue.HeldCode(err) != code {
+		t.Fatalf("unsent mismatch is not held for its own reason (class %d)", failure)
+	}
+	if uncoded := rpc.NotSent(errors.New("supervision model is incompatible with this conversation")); supervisequeue.HeldCode(uncoded) == code {
+		t.Fatal("uncoded pre-write failure was treated as a configuration error")
+	}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		n := supervisequeue.SetupHeldNotice(lang, "server", "chat", "Research", code, "active-launcher")
+		if !strings.Contains(n.Body, "Research") || !strings.Contains(n.Body, "assistant.supervise") || strings.Contains(n.Body, "active-launcher") {
+			t.Errorf("%s: expected supervision settings guidance, got %q", lang, n.Body)
+		}
+	}
+}
+
+func TestOrdinaryDeliveryPreservesPersistedSupervisionNotice(t *testing.T) {
+	const code = "supervision_model_incompatible"
+	var tracker supervisequeue.SetupTracker // The manager restarted with only the durable notices.
+	notified := map[string][]string{"chat": {code, proto.CodeLauncherMissing}}
+	next, changed := tracker.Delivered(notified, "chat", false)
+	if !changed || !slices.Equal(next["chat"], []string{code}) || len(notified["chat"]) != 2 {
+		t.Fatalf("ordinary delivery cleared the wrong notices: before=%v after=%v", notified, next)
+	}
+}
+
+// Minimized by rapid with the old unconditional clear on delivery.
+func TestOrdinaryDeliveryKeepsSupervisionBackoff(t *testing.T) {
+	checkSupervisionSetup(t, []string{"mismatch", "ordinary"})
+}
+
+func TestSupervisionSetupTransitions(t *testing.T) {
+	event := rapid.SampledFrom([]string{"mismatch", "ordinary", "supervised", "profile", "reload", "tick"})
+	rapid.Check(t, func(t *rapid.T) {
+		checkSupervisionSetup(t, rapid.SliceOfN(event, 1, 60).Draw(t, "events"))
+	})
+}
+
+// A profile refresh or manager reload forgets the timer. Only a successful
+// supervision delivery proves the owner can be notified of a new mismatch.
+func checkSupervisionSetup(t rapid.TB, events []string) {
+	const code = "supervision_model_incompatible"
+	now := time.Unix(0, 0)
+	var tracker supervisequeue.SetupTracker
+	var notices map[string][]string
+	var notified bool
+	var delay, remaining time.Duration
+	for i, event := range events {
+		switch event {
+		case "mismatch", "supervised":
+			now = now.Add(remaining) // The next eligible supervision attempt.
+			if event == "supervised" {
+				notices, _ = tracker.Delivered(notices, "chat", true)
+				notified, delay, remaining = false, 0, 0
+				break
+			}
+			tracker.Record("chat", "server", code, 30*time.Second, time.Hour, now)
+			delay = min(time.Hour, max(30*time.Second, 2*delay))
+			remaining = delay
+			var added bool
+			notices, added = supervisequeue.MarkSetupNotice(notices, "chat", code)
+			if added == notified {
+				t.Fatalf("step %d: new notice = %t, previously notified = %t", i, added, notified)
+			}
+			notified = true
+		case "ordinary":
+			notices, _ = tracker.Delivered(notices, "chat", false)
+		case "profile":
+			tracker.ClearMatching("", func(string, string) bool { return true })
+			delay, remaining = 0, 0
+		case "reload":
+			tracker = supervisequeue.SetupTracker{}
+			delay, remaining = 0, 0
+		case "tick":
+			now = now.Add(15 * time.Second)
+			remaining = max(0, remaining-15*time.Second)
+		}
+		ordinary := tracker.RemainingForRelay("chat", now, false)
+		supervised := tracker.RemainingForRelay("chat", now, true)
+		if ordinary != 0 || supervised != remaining || supervisequeue.SetupNoticeRecorded(notices, "chat", code) != notified {
+			t.Fatalf("step %d (%s): ordinary=%v supervised=%v notices=%v, want 0, %v, notified=%t",
+				i, event, ordinary, supervised, notices, remaining, notified)
+		}
 	}
 }

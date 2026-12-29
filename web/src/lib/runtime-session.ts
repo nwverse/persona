@@ -1,17 +1,13 @@
 // Complete metadata for one active chat. List projection/cursors never become chat detail state.
-import { useEffect, useState } from "react";
-import { api, ApiError, enc, errorText, sessionPath } from "./api";
-import { noteArchived } from "./agent-archives";
+import { useEffect, useMemo, useState } from "react";
+import { api, ApiError, errorText, sessionPath } from "./api";
+import { noteArchived } from "./agent-archive-state";
 import { applyCompleteSessions, getSession, getState, markConversationDeleted, onHubEvent, subscribe, useStore } from "./store";
 import { MANAGER_HEADER } from "./manager-choice";
-import { navigate } from "./router";
 import { SESSIONS_LOOKUP_FEATURE } from "./runtime-list";
-import { MIN_PREFIX } from "./session-link";
 import { AWAY_HINT_MS, pageAway, type ListPage } from "./session-list";
 import type { Session } from "./types";
 import { t } from "../i18n";
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function normalizeArchivedRow(row: Session): Session {
   if (!row.agent && !row.agent_label && !row.source_kind && !row.launcher) row.agent = "Agent";
@@ -21,18 +17,20 @@ function normalizeArchivedRow(row: Session): Session {
 
 export class UnsupportedSessionLookup extends Error {}
 
-export async function exactSession(mid: string, sid: string, signal?: AbortSignal, manager?: string): Promise<Session | undefined> {
-  return (await exactLookup(mid, sid, signal, manager)).row;
+export async function exactSession(mid: string, sid: string, signal?: AbortSignal, manager?: string, mode: "detail" | "delivery" = "detail"): Promise<Session | undefined> {
+  return (await exactLookup(mid, sid, signal, manager, mode === "delivery")).row;
 }
 
 /** Only a fresh, exact answer can authorize a send. A missing row must never open an archived prefix match. */
 export async function deliverySession(mid: string, sid: string, manager: string): Promise<Session | undefined> {
-  return (await exactLookup(mid, sid, undefined, manager, true)).row;
+  return exactSession(mid, sid, undefined, manager, "delivery");
 }
 
 /** exactSession's row, the revision of the index it was read at, and whether `/info` proved a live unlisted session. */
 async function exactLookup(mid: string, sid: string, signal?: AbortSignal, manager?: string, delivery = false): Promise<{ row: Session | undefined; revision: string; liveUnlisted?: boolean }> {
-  const archives = getState().features.includes("agent_session_archives");
+  const { features } = getState();
+  const archives = features.includes("agent_session_archives");
+  const lookup = features.includes(SESSIONS_LOOKUP_FEATURE);
   const params = new URLSearchParams({ summary: "0", limit: "50", machine_id: mid, session_id: sid, ...(archives ? { include_archived: "1" } : {}) });
   let page: ListPage<Session>;
   try { page = await api<ListPage<Session>>(`/sessions?${params}`, { signal, dedupe: !delivery, ...(manager && { headers: { [MANAGER_HEADER]: manager } }) }); }
@@ -50,34 +48,9 @@ async function exactLookup(mid: string, sid: string, signal?: AbortSignal, manag
   if (row && (row.machine_id !== mid || row.session_id !== sid || typeof row.waiting === "boolean")) throw new UnsupportedSessionLookup(t("runtime-session.invalid_lookup"));
   if (delivery) return { row, revision: page.revision };
   if (row?.archived) return { row: normalizeArchivedRow(row), revision: page.revision };
-  if (!row && archives) {
-    let infoMissing = false;
-    try {
-      const info = await api<Session & { deleted?: boolean }>(`${sessionPath(mid, sid)}/info`, { signal, ...(manager && { headers: { [MANAGER_HEADER]: manager } }) });
-      if (info?.archived) return { row: normalizeArchivedRow(info), revision: page.revision };
-      // HTTP 200 from /info without `archived` or `deleted` proves the session exists live on the node even though
-      // the hub's full sessions.list index has not received it yet (e.g. slow initial sessions.list after reconnect).
-      if (info && typeof info === "object" && !info.deleted) {
-        return { row: undefined, revision: page.revision, liveUnlisted: true };
-      }
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 404) infoMissing = true;
-      else if (!(error instanceof ApiError && [405, 501].includes(error.status))) throw error;
-    }
-    // Short-prefix `/s/<mid>/<8-char-prefix>` links to archived sessions resolve via the machine's archived list.
-    if (infoMissing && sid.length >= MIN_PREFIX && !UUID_RE.test(sid) && !sid.includes("/")) {
-      try {
-        const res = await api<{ sessions?: Session[] }>(`/sessions/archived?machine_id=${enc(mid)}`, { signal });
-        const matches = (res.sessions ?? []).filter((s) => s.machine_id === mid && s.session_id.startsWith(sid));
-        if (matches.length === 1) {
-          const hit = normalizeArchivedRow({ ...matches[0], archived: true });
-          navigate({ name: "session", mid, sid: hit.session_id }, true);
-          return { row: hit, revision: page.revision };
-        }
-      } catch {
-        // Leave the ordinary missing state if the archived list is unavailable.
-      }
-    }
+  if (!row && (archives || lookup)) {
+    const { resolveMissingSession } = await import("./session-info-fallback");
+    return { ...await resolveMissingSession(mid, sid, { signal, manager, archives, lookup }), revision: page.revision };
   }
   return { row, revision: page.revision };
 }
@@ -149,15 +122,19 @@ export class SessionDetailLoader {
           if (this.lookup() && !this.legacy) {
             const { row, revision, liveUnlisted } = await exactLookup(this.mid, this.sid, this.controller.signal);
             if (this.stopped || generation !== this.generation) return;
-            if (row) this.commit(row);
+            const cached = this.cache();
+            const stale = Boolean(row?.unlisted && (this.queued || (cached && !cached.unlisted)));
+            if (stale && this.queued) continue;
+            if (row && !stale) this.commit(row);
             if (this.stopped || generation !== this.generation) return;
+            const out = stale ? (cached?.deleted ? undefined : cached) : row;
             this.answered();
             this.at = revision;
-            this.gone = !row && !liveUnlisted;
-            this.last = row || liveUnlisted ? "" : t("runtime-session.missing");
-            if (row) this.ready = true;
-            this.emit({ loading: false, error: this.last, missing: this.gone, legacy: false, ready: this.ready, snapshot: { row, revision } });
-            if (row) {
+            this.gone = !stale && !out && !liveUnlisted;
+            this.last = stale || out || liveUnlisted ? "" : t("runtime-session.missing");
+            if (out) this.ready = true;
+            this.emit({ loading: false, error: this.last, missing: this.gone, legacy: false, ready: this.ready, snapshot: { row: out, revision } });
+            if (stale || out) {
               this.misses = 0;
               this.liveSyncAttempts = 0;
             } else if (liveUnlisted) {
@@ -204,6 +181,7 @@ export class SessionDetailLoader {
     this.gone = false;
     this.failures = 0;
     clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
   }
   /** No row this time: the chat may be back in a moment (a runtime reconnecting), so ask again a few times. */
   private missed() {
@@ -216,10 +194,19 @@ export class SessionDetailLoader {
     this.retryTimer = setTimeout(() => void this.load(), detailRetryMs(++this.liveSyncAttempts));
   }
   private failed(error: unknown, legacy: boolean) {
-    if (error instanceof ApiError && error.code === "conversation_deleted") {
-      markConversationDeleted(this.mid, this.sid);
-      this.stop();
-      return;
+    if (
+      error instanceof ApiError
+      && (error.status === 404 || error.status === 410)
+      && error.isJson
+      && !error.bodyReadFailed
+      && error.code === "conversation_deleted"
+    ) {
+      const b = error.body;
+      if ((b.session_id == null || b.session_id === this.sid) && (b.machine_id == null || b.machine_id === "" || b.machine_id === this.mid)) {
+        markConversationDeleted(this.mid, this.sid);
+        this.stop();
+        return;
+      }
     }
     this.last = errorText(error);
     this.emit({ loading: false, error: this.last, missing: this.gone, legacy, ready: this.ready });
@@ -231,6 +218,7 @@ export class SessionDetailLoader {
    *  (#6685). A hint without them (an older hub, a change too big to list), a gap, or a read still out reads: at once
    *  after a quiet DETAIL_HINT_MS, else once when it ends, not once per hint while the chat's agent works (#36064). */
   hint(msg?: ListHint) {
+    if (this.stopped) return;
     if (!this.inFlight && this.at !== "" && msg?.since === this.at && typeof msg.revision === "string" && Array.isArray(msg.changed)
       && !msg.changed.some((id) => Array.isArray(id) && id[0] === this.mid && id[1] === this.sid)) {
       this.at = msg.revision;
@@ -239,6 +227,7 @@ export class SessionDetailLoader {
     if (this.paced) return;
     const read = () => {
       this.paced = undefined;
+      if (this.stopped) return;
       this.hintedAt = Date.now();
       void this.load();
     };
@@ -250,7 +239,7 @@ export class SessionDetailLoader {
   /** The person's Retry: read now, and give a chat that is still missing its few quiet retries again. */
   /** The page is looked at again: a hint's read waiting out the away wait goes at the shown pace. */
   back() {
-    if (!this.paced) return;
+    if (this.stopped || !this.paced) return;
     clearTimeout(this.paced);
     this.paced = undefined;
     this.hint();
@@ -258,6 +247,7 @@ export class SessionDetailLoader {
   retry() {
     if (this.stopped) return Promise.resolve();
     clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
     this.misses = 0;
     this.liveSyncAttempts = 0;
     return this.load();
@@ -270,6 +260,7 @@ export class SessionDetailLoader {
     if (this.stopped) return;
     this.generation++;
     clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
     clearTimeout(this.paced);
     this.paced = undefined;
     this.failures = 0;
@@ -285,6 +276,9 @@ export class SessionDetailLoader {
     this.stopped = true;
     this.generation++;
     clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+    clearTimeout(this.paced);
+    this.paced = undefined;
     this.queued = false;
     this.controller?.abort();
   }
@@ -294,11 +288,20 @@ export function useRuntimeSession(mid: string, sid: string, enabled = true) {
   const session = useStore(() => getSession(mid, sid));
   const lookup = useStore((state) => state.features.includes(SESSIONS_LOOKUP_FEATURE));
   const online = useStore((state) => state.conn === "online");
-  const [detail, setDetail] = useState<DetailState>({ loading: false, error: "", missing: false, legacy: !lookup });
+  const targetKey = `${mid}\0${sid}`;
+  const [detailEntry, setDetailEntry] = useState<{ key: string; state: DetailState }>(() => ({
+    key: targetKey,
+    state: { loading: false, error: "", missing: false, legacy: !lookup },
+  }));
+  const detail = useMemo<DetailState>(
+    () => (detailEntry.key === targetKey ? detailEntry.state : { loading: false, error: "", missing: false, legacy: !lookup }),
+    [detailEntry, targetKey, lookup],
+  );
   const [retry, setRetry] = useState<() => void>(() => () => {});
   useEffect(() => {
     if (!online || !enabled) return;
-    const loader = new SessionDetailLoader(mid, sid, () => getState().features.includes(SESSIONS_LOOKUP_FEATURE), () => getSession(mid, sid), (row) => applyCompleteSessions([row]), setDetail);
+    const emitDetail = (next: DetailState) => setDetailEntry({ key: targetKey, state: next });
+    const loader = new SessionDetailLoader(mid, sid, () => getState().features.includes(SESSIONS_LOOKUP_FEATURE), () => getSession(mid, sid), (row) => applyCompleteSessions([row]), emitDetail);
     let live = true;
     const read = () => { if (live && document.visibilityState !== "hidden") void loader.load(); };
     setRetry(() => () => { if (live) void loader.retry(); });

@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todo/journey"
 	"github.com/nwverse/persona/server/internal/assistant/todo/mergetrain"
@@ -47,12 +48,45 @@ func (h taskWorkspaceHost) TodosUnavailable() error { return errTodosUnavailable
 func (h taskWorkspaceHost) TodosHidden(ctx context.Context, ids []string, read map[[2]string]proto.Session) map[string]bool {
 	return h.s.todosHidden(ctx, ids, read)
 }
-func (h taskWorkspaceHost) TodoViewNow() time.Time { return h.s.todoViewNow() }
+func (h taskWorkspaceHost) TodoViewNow() time.Time { return h.s.viewBook.Now() }
 func (h taskWorkspaceHost) ListTodoBlockers(ctx context.Context, id string) ([]db.TodoBlockerRow, error) {
 	return h.s.listTodoBlockers(ctx, id)
 }
 func (h taskWorkspaceHost) RunSessions(ctx context.Context, machine string, want map[string]bool) ([]proto.Session, error) {
 	return h.s.todoRunSessions(ctx, machine, want)
+}
+
+// decisionStoryNoticeFor projects a's just-prepared round as the owner's list does (projectTodoAsk), so the card's story and the Web's keep one revision before and after the round's claim is saved.
+func (s *Service) decisionStoryNoticeFor(ctx context.Context, t Todo, a *acceptance.Ask) *workspace.StoryNotice {
+	round := awaitingAccept{todo: t.ID, title: t.Title, machine: a.MachineID, session: a.SessionID,
+		since: a.AskedAt, ask: *a, delivery: currentDelivery(t)}
+	if r := triageLatestReview(t.Supervision); t.Supervision.state(t) == reviewUserCheck && r != nil && r.Verdict == reviewAccepted {
+		round.review = r
+	}
+	return taskWorkspaceOf(s).DecisionStoryNotice(ctx, journeyTodo{t: s.withBrief(t)},
+		journey.PendingDecision(s.projectTodoAsk(ctx, s.location(ctx), round)), a.AskedAt, a.CostOfWaiting)
+}
+
+// prepareAskCard persists the current story before the privacy gate can permit any visual read or upload.
+func (s *Service) prepareAskCard(ctx context.Context, t Todo, a *acceptance.Ask) (bool, error) {
+	s.prepareDecisionTodoImages(t, a)
+	if a.IsDecision() {
+		a.Story = s.decisionStoryNoticeFor(ctx, t, a)
+		if err := s.accept.SaveStory(ctx, t.ID, a, taskFacts(s.withReviewsNow(t))); err != nil {
+			return false, err
+		}
+	}
+	return s.prepareVisualEvidence(ctx, t, a), nil
+}
+
+// withReviewsNow is t with its reviews as they stand. Who raises a decision read t before the review that raised it, and
+// by an old park still on top there the new question would be stale (acceptance.Ask.Stale). The reviews alone: a question of a
+// to-do closed or reopened meanwhile is kept, and over for whoever reads it (its Ended and Stale).
+func (s *Service) withReviewsNow(t Todo) Todo {
+	if cur, ok := s.todoNow(t.ID); ok {
+		t.Supervision = cur.Supervision
+	}
+	return t
 }
 
 type mergeTrainTiming struct {
@@ -194,6 +228,7 @@ type journeyTodo struct {
 func (j journeyTodo) ID() string    { return j.t.ID }
 func (j journeyTodo) Title() string { return j.t.Title }
 func (j journeyTodo) DTO() any {
+	j.t.Stage = j.t.displayStage(currentDelivery(j.t))
 	return struct {
 		Todo
 		CategoryKnown bool `json:"category_known"`
@@ -244,18 +279,18 @@ func (h taskWorkspaceHost) todoOf(task workspace.TraceTask) (Todo, bool) {
 	return h.s.todoNow(task.ID())
 }
 
-// AskWaiting preserves the next-action wait and returns full answerable details only when asked; known covers both ask stores.
-func (h taskWorkspaceHost) AskWaiting(ctx context.Context, task workspace.TraceTask, full bool) (bool, time.Time, *assistantwire.TodoStoryPendingDecision, bool) {
+// AskWaiting preserves the next-action wait and returns full answerable details only when asked, plus whether the waiting ask is a cannot conclusion; known covers both ask stores.
+func (h taskWorkspaceHost) AskWaiting(ctx context.Context, task workspace.TraceTask, full bool) (bool, time.Time, *assistantwire.TodoStoryPendingDecision, bool, bool) {
 	todo, ok := h.todoOf(task)
 	if !ok {
-		return false, time.Time{}, nil, full
+		return false, time.Time{}, nil, full, false
 	}
 	s := h.s
-	ask, readable, found := s.askCopyReadable(todo.ID)
+	ask, readable, found := s.accept.Read(todo.ID)
 	question, questionFound, questionErr := askround.FindAskTodoRecordChecked(ctx, s, &s.askTodos, todo.ID)
-	waiting, since := false, time.Time{}
-	if found && (decisionOpen(&ask, todo) || answerBlocked(&ask) && todo.DoneAt == nil && !acceptAskStale(&ask, todo) || s.outsideBackingPending(todo.ID)) {
-		waiting, since = true, ask.AskedAt
+	waiting, cannotWaiting, since := false, false, time.Time{}
+	if found && (ask.Open(taskFacts(todo)) || ask.Conclusion && ask.Outcome == acceptance.OutcomeCannot && ask.AcceptedAt.IsZero() && ask.Waits(taskFacts(todo), s.settings(ctx).OrchestrationPolicy, false) || ask.Blocked() && todo.DoneAt == nil && !ask.Stale(taskFacts(todo)) || s.accept.OutsideWaits(todo.ID)) {
+		waiting, since, cannotWaiting = true, ask.AskedAt, found && ask.Conclusion && ask.Outcome == acceptance.OutcomeCannot
 	}
 	if !waiting && questionErr == nil && questionFound && todo.DoneAt == nil && !question.ByDefault && question.AnsweredAt.IsZero() && question.DroppedAt.IsZero() && !question.Held(time.Now()) {
 		waiting, since = true, question.AskedAt
@@ -265,7 +300,7 @@ func (h taskWorkspaceHost) AskWaiting(ctx context.Context, task workspace.TraceT
 		pending = journey.PendingDecision(s.todoAsksInZone(ctx, s.location(ctx), map[string]bool{todo.ID: true})[todo.ID])
 	}
 	known := full && readable && questionErr == nil && (!waiting || pending != nil || todo.DoneAt != nil)
-	return waiting, since, pending, known
+	return waiting, since, pending, known, cannotWaiting
 }
 
 func (h taskWorkspaceHost) Neighbors(task workspace.TraceTask) []workspace.TraceTask {

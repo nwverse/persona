@@ -11,7 +11,9 @@ import (
 	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The assistant's live snapshot (the time, agents waiting, unread chats, today's meetings…) goes at the start of each
@@ -39,7 +41,7 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 		c = n.assistantContext(id)
 	}
 	n.mu.Lock()
-	seen, openIndex := n.ctxSent[id], n.ctxOpenTodoIndex[id]
+	seen, openIndex := n.ctxSent[id], n.assistantState.ctxOpenTodoIndex[id]
 	n.mu.Unlock()
 	block, next, _ := assistant.DeliveryBlock(seen, openIndex, c.Text)
 	snapshot := block != ""
@@ -53,7 +55,14 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 	if c.ViewErrors != "" {
 		block = strings.TrimSpace(block + "\n" + c.ViewErrors)
 	}
+	scope := id
+	if c.clientMsgID != "" {
+		scope, _, _, _ = n.runtimeEchoOrigin(id)
+	}
 	return block, func() {
+		if c.clientMsgID != "" {
+			n.echoes.memories.Record(scope, c.clientMsgID, c.MemoryInjections, time.Now())
+		}
 		n.state.update(id, func(v *sessionState) bool {
 			changed := false
 			if c.Recovery != "" && c.RecoveryID != "" && v.RecoveryPending == c.RecoveryID {
@@ -81,7 +90,7 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 			return
 		}
 		n.mu.Lock()
-		n.ctxSent, n.ctxOpenTodoIndex = assistant.CommitDelivery(n.ctxSent, n.ctxOpenTodoIndex, id, next)
+		n.ctxSent, n.assistantState.ctxOpenTodoIndex = assistant.CommitDelivery(n.ctxSent, n.assistantState.ctxOpenTodoIndex, id, next)
 		n.mu.Unlock()
 	}
 }
@@ -118,9 +127,11 @@ func (n *Node) contextOlder(id string, answer contextAnswer) bool {
 	return answer.Revision < n.ctxRev[id]
 }
 
-// contextCompacted forgets what conversation id has seen: its old blocks were summarized away.
+// contextCompacted forgets what conversation id has seen: its old blocks were summarized away,
+// and marks its frozen opening record for replacement on the next start/resume/send.
 func (n *Node) contextCompacted(id string) {
 	n.state.update(id, func(v *sessionState) bool {
+		v.Opening = record.MarkOpeningCompacted(v.Opening, v.Guest != nil || v.Visitor)
 		if v.RecoveryHookPending {
 			v.RecoveryHookPending = false
 			return true
@@ -150,16 +161,18 @@ func (n *Node) contextCompacted(id string) {
 func (n *Node) toolsAtStart(id string, tools []string, eligible, space bool) string {
 	notice := n.missingPersonaMCP.ObserveStart(id, tools, eligible, space, n.logf)
 	n.mu.Lock()
-	added, gone := mcpcatalog.SwapTools(&n.ctxTools, id, tools)
+	added, gone := mcpcatalog.SwapTools(&n.assistantState.ctxTools, id, tools)
 	n.mu.Unlock()
 	if len(added)+len(gone) > 0 {
-		n.logger.Printf("assistant %s: tools changed since its last start (+%v -%v): its prompt cache starts over", short(id), added, gone)
+		n.logger.Printf("assistant %s: tool catalog attribution event=catalog_change added_count=%d gone_count=%d added=%v gone=%v: its prompt cache starts over", short(id), len(added), len(gone), added, gone)
 	}
 	return notice
 }
 
 // contextAnswer is the hub's assistant.context answer (assistantwire.ContextResult).
 type contextAnswer struct {
+	clientMsgID      string
+	MemoryInjections proto.TurnMemoryInjections `json:"memory_injections,omitempty"`
 	// Local request provenance: intentionally empty guest/public input must never trigger a context fetch.
 	requested           bool
 	requestedRecoveryID string
@@ -188,7 +201,7 @@ func (n *Node) assistantContextFor(id, query string) contextAnswer {
 // assistantContextForCwd is assistantContextFor with the conversation's launch directory cwd (falling back to persisted
 // session state when cwd is empty) so a new space conversation gets its space context on the very first turn, before
 // assistant.send returns or sessions.changed publishes the session (#17557).
-func (n *Node) assistantContextForCwd(id, cwd, query string) contextAnswer {
+func (n *Node) assistantContextForCwd(id, cwd, query string, clientMsgID ...string) contextAnswer {
 	if n.peer == nil {
 		return contextAnswer{}
 	}
@@ -197,6 +210,13 @@ func (n *Node) assistantContextForCwd(id, cwd, query string) contextAnswer {
 	st, _ := n.state.get(id)
 	res := contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
 	params := map[string]any{"session_id": id, "recovery_id": st.RecoveryPending, "prepare_recovery": true}
+	cid := ""
+	if len(clientMsgID) > 0 {
+		cid = strings.TrimSpace(clientMsgID[0])
+		if cid != "" {
+			params["client_msg_id"] = cid
+		}
+	}
 	if st.RecoveryPending != "" {
 		params["checkpoint"] = compaction.Recovery(n.dir, id, st.CompactProfile, st.DiscussionLedger)
 	}
@@ -216,6 +236,7 @@ func (n *Node) assistantContextForCwd(id, cwd, query string) contextAnswer {
 		n.logger.Printf("assistant context: %v", err)
 		return contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
 	}
+	res.clientMsgID = cid
 	if res.CompactInstructions != nil {
 		n.state.update(id, func(v *sessionState) bool {
 			if v.CompactProfile == res.CompactProfile && v.CompactInstructions == *res.CompactInstructions {

@@ -155,7 +155,7 @@ func TestRapidUsageLineFilterGrammar(t *testing.T) {
 				words = append(words, "-"+count)
 			}
 		}
-		got := GateUsageLineFilter(words)
+		got := gateUsageLineFilter(words)
 		want := tool == "head" || tool == "tail"
 		if count == "" && len(words) > 1 {
 			want = false
@@ -164,13 +164,13 @@ func TestRapidUsageLineFilterGrammar(t *testing.T) {
 			want = false
 		}
 		if got != want {
-			t.Fatalf("GateUsageLineFilter(%v) = %v, want %v", words, got, want)
+			t.Fatalf("gateUsageLineFilter(%v) = %v, want %v", words, got, want)
 		}
 	})
 }
 
-// TestRapidVerdictEligibilityExactlyOneCall pins the display-only eligibility
-// predicate against structurally generated verdicts.
+// TestRapidVerdictEligibilityExactlyOneCall pins which structurally generated
+// verdicts may have a message preview.
 func TestRapidVerdictEligibilityExactlyOneCall(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		calls := rapid.IntRange(0, 3).Draw(t, "calls")

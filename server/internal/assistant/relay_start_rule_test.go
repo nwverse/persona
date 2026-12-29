@@ -183,8 +183,8 @@ func TestARefusedHandoverLeavesNoMark(t *testing.T) {
 			}
 			refuseSendsTo(d.f, d.leaderID, &rpc.Error{Code: proto.CodeNodeOutdated, Message: "update Persona on this computer"})
 			d.f.setItems(ownerItem("m-owner-2", "and the import as well"))
-			if res := d.tool(t, d.mainID, "conversation_send", `{"id":"`+d.leaderID+`","text":"and the import","quote":"latest"}`); !res.IsError {
-				t.Fatalf("the refused send went: %s", res.Content[0].Text)
+			if res := d.tool(t, d.mainID, "conversation_send", `{"id":"`+d.leaderID+`","text":"and the import","quote":"latest"}`); res.IsError || d.s.queuedFor(d.leaderID) != 1 {
+				t.Fatalf("the refused send: %s", res.Content[0].Text)
 			}
 			refuseSendsTo(d.f, d.leaderID, nil)
 			if got := d.s.handedOver(d.leaderID); got != before {
@@ -276,7 +276,7 @@ func TestAContinuationStartsTheCurrentRelayedWordsAtOnce(t *testing.T) {
 		t.Fatal("the original plan on the owner's direct words waits for Start")
 	}
 	todo := onlyTodo(d.s)
-	before, ok := d.s.briefOfTodo(todo.ID)
+	before, ok := d.s.tbriefs.OfTodo(d.s, todo.ID)
 	if !ok || before.Request == nil || before.Request.MessageID != "m-earlier" {
 		t.Fatalf("original brief = %+v", before)
 	}
@@ -300,7 +300,7 @@ func TestAContinuationStartsTheCurrentRelayedWordsAtOnce(t *testing.T) {
 	if continued == nil || !continued.Tasks[0].UserRequested {
 		t.Fatalf("continuation = %+v", continued)
 	}
-	after, ok := d.s.briefOfTodo(todo.ID)
+	after, ok := d.s.tbriefs.OfTodo(d.s, todo.ID)
 	if !ok || after.ID != before.ID || after.Request == nil || after.Request.MessageID != before.Request.MessageID {
 		t.Fatalf("continuation replaced the original brief: before %+v, after %+v", before, after)
 	}

@@ -819,7 +819,7 @@ func (h *Manager) startExtensionNode(ctx context.Context, p *extension.Extension
 		keep = extension.KeepLease
 	}
 	start := proto.PluginNodeStart{ID: proto.PluginNodeExtensionID(id), StorageID: proto.PluginNodeStorageID(p.Record.StorageID), Revision: extensionNodeRevision(p), Name: p.Manifest.Name, Version: p.Record.Version, Command: cmd, Args: n.Args, Env: n.Env,
-		RPC: n.SpeaksRPC(), HTTP: n.HTTP, AgentRuntimes: n.Permissions.AgentRuntimes, Keep: keep, LeaseSeconds: int(extensionLease / time.Second), Init: proto.PluginNodeInitPayload(init)}
+		RPC: n.SpeaksRPC(), HTTP: n.HTTP, Keep: keep, LeaseSeconds: int(extensionLease / time.Second), Init: proto.PluginNodeInitPayload(init)}
 	granted := h.leaseNow().Add(extensionLease)
 	if err := m.call(ctx, "plugin.node.start", start, &st); err != nil {
 		st.Version = p.Record.Version
@@ -1074,16 +1074,21 @@ func (h *Manager) forgetLeaseGrant(machine, id string) {
 	delete(pn.grants[id], machine)
 }
 
-// refreshLeaseReadiness reads the registry's readiness again after a change, so the next lease round answers from
+// startLeaseReadinessRefresh reads the registry's readiness again after a change, so the next lease round answers from
 // memory (best effort, bounded, on the control pool).
-func (ps *extensions) refreshLeaseReadiness(base context.Context) {
+func (ps *extensions) startLeaseReadinessRefresh(base context.Context) {
+	// Capture the current registry before starting the worker, even when a fixture replaces it right after attach.
+	ps.mu.Lock()
 	reg := ps.reg
+	ps.mu.Unlock()
 	if reg == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(db.Control(context.WithoutCancel(base)), extensionReadinessWait)
-	defer cancel()
-	_ = reg.RefreshLeaseReadiness(ctx)
+	go func() {
+		ctx, cancel := context.WithTimeout(db.Control(context.WithoutCancel(base)), extensionReadinessWait)
+		defer cancel()
+		_ = reg.RefreshLeaseReadiness(ctx)
+	}()
 }
 
 // extensionNodeEvent takes what a machine says of a plugin's program: its state, or an event for the plugin's program on
@@ -1272,6 +1277,7 @@ func (h *Manager) serveNodeExtensionHTTP(w http.ResponseWriter, r *http.Request)
 	}
 	w.Header().Del("Cache-Control")
 	h.setCallerHeaders(r) // who is calling, as for the extension on the hub's machine (extension_caller.go)
+	_ = http.NewResponseController(w).EnableFullDuplex()
 	proxy.ServeHTTP(w, r)
 }
 

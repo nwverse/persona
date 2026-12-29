@@ -54,11 +54,13 @@ internal fun rememberAssistantConversationPreparation(
     toast: JToastState,
     managerKey: String,
     groupController: SidebarConversationGroupController? = null,
+    mutations: AssistantConversationMutations? = null,
 ): AssistantConversationPreparation {
     val orderedSnapshot = if (conversationArrangeUi.arranging || conversationArrangeUi.pending > 0) {
         snapshot.copy(conversationOrder = conversationArrangeUi.order)
     } else snapshot
-    val previewedSnapshot = groupController?.applyPreview(orderedSnapshot) ?: orderedSnapshot
+    val groupPreviewed = groupController?.applyPreview(orderedSnapshot) ?: orderedSnapshot
+    val previewedSnapshot = mutations?.applyPreview(groupPreviewed) ?: groupPreviewed
     val conversationTreeEnabled = sidebarConversationTreeEnabled()
     val groups = remember(conversationTreeEnabled, previewedSnapshot, query, ended, archived, history.deleted, words, history.titles, history.tagEdits, history.activeTag) {
         orthogonalConversationGroups(previewedSnapshot.copy(conversations = history.tagged(previewedSnapshot.conversations.filter {
@@ -101,7 +103,7 @@ internal fun rememberAssistantConversationPreparation(
     }
     val searchOn = pageManagement != null && !demo && AssistantSearchFeature in LocalHubFeatures.current
     val knownChats = remember(snapshot.conversations, ended, archived, history.deleted, history.titles, history.tagEdits, history.archived, history.restoring) {
-        val listed = snapshot.conversations.filter { !it.deleted && it.key !in archived && it.key !in history.deleted }.map {
+        val listed = snapshot.conversations.filter { !it.deleted && !it.isSideChat && it.key !in archived && it.key !in history.deleted }.map {
             if (it.key in ended) it.copy(status = "offline", state = "offline") else it
         }
         history.tagged((listed + history.shownArchived(openKeys(listed))).distinctBy { it.sessionId })

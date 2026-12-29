@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -21,26 +20,11 @@ import (
 // events were its (assistant_channels.go there). The assistant's conversations' answers that carry a view
 // (```persona-view) are handed over too, followed or not.
 
-// fleetQueue runs what the nodes' events start for the assistant one at a time, in the order they came.
 type fleetQueue struct {
-	once  sync.Once
-	ch    chan func()
-	lists coalesce.Latest[string, DeviceSessions] // the session lists waiting for SessionsChanged: the newest per machine
+	lists coalesce.Latest[string, DeviceSessions]
 }
 
-// inOrder runs fn after what came before it (on the queue's own goroutine).
-func (s *Service) inOrder(fn func()) {
-	q := &s.fleet.q
-	q.once.Do(func() {
-		q.ch = make(chan func(), 4096)
-		go func() {
-			for f := range q.ch {
-				f()
-			}
-		}()
-	})
-	q.ch <- fn
-}
+func (s *Service) inOrder(fn func()) { s.logicalHistory().InOrder(fn) }
 
 // follow has the manager follow machine's session (or stop): device.call session.follow / session.unfollow. The mark
 // is what the manager wants whatever the devices answer (the items a reconnect's watch brings are for the channels
@@ -156,7 +140,7 @@ func (s *Service) followedItems(machine string, params json.RawMessage) {
 			return
 		}
 		conversation, known := s.nodeSession(machine, p.SessionID)
-		if !known || !m.isAssistant(conversation) {
+		if !known || !fleetIsAssistant(m, conversation) {
 			return
 		}
 		var cards []proto.Item

@@ -16,7 +16,7 @@ import (
 )
 
 // Change describes a persisted entity change, without exposing its contents.
-// What is metadata, summary, messages, or log.
+// What is metadata, summary, messages, log, memory, or link_backfill.
 type Change struct {
 	Kind string `json:"kind"`
 	ID   string `json:"id"`
@@ -73,21 +73,41 @@ func taggingFieldLocked(t *Tagging, field string) bool { return kbwire.TaggingFi
 // putEntity rereads protected fields while holding the metadata lock. A stale pipeline object cannot
 // restore locked links or overwrite a hand edit made while a model or connector was running.
 func (s *Store) putEntity(kind, id string, v any, t *Tagging, manual bool, replay ...replayMetadataEdit) error {
-	return s.putEntityOverlay(kind, id, v, t, manual, nil, replay...)
+	_, err := s.putEntityOverlayWithWhat(kind, id, v, t, manual, "metadata", nil, replay...)
+	return err
+}
+
+// putEntityWritten is putEntity that also reports whether the file on disk was actually written.
+func (s *Store) putEntityWritten(kind, id string, v any, t *Tagging, manual bool, replay ...replayMetadataEdit) (bool, error) {
+	return s.putEntityOverlayWithWhat(kind, id, v, t, manual, "metadata", nil, replay...)
+}
+
+// putEntityWithWhat is putEntity with a specific change-feed kind (empty defaults to "metadata").
+func (s *Store) putEntityWithWhat(kind, id string, v any, t *Tagging, manual bool, what string, replay ...replayMetadataEdit) error {
+	_, err := s.putEntityOverlayWithWhat(kind, id, v, t, manual, what, nil, replay...)
+	return err
 }
 
 // putEntityOverlay is putEntity with a final chance to preserve a dedupe merge's protected-field union after
 // the ordinary pipeline protection has restored the current values. The overlay receives the encoded incoming
 // fields and the current on-disk object and must not remove current user data.
 func (s *Store) putEntityOverlay(kind, id string, v any, t *Tagging, manual bool, overlay func(incoming, current map[string]json.RawMessage), replay ...replayMetadataEdit) (err error) {
+	_, err = s.putEntityOverlayWithWhat(kind, id, v, t, manual, "metadata", overlay, replay...)
+	return err
+}
+
+func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, manual bool, what string, overlay func(incoming, current map[string]json.RawMessage), replay ...replayMetadataEdit) (written bool, err error) {
+	if what == "" {
+		what = "metadata"
+	}
 	if s.readOnly {
-		return ErrReadOnly
+		return false, ErrReadOnly
 	}
 	if kind == KindRecording {
 		s.recFilesMu.Lock()
 		if err := s.recoverRecordingLocked(id); err != nil {
 			s.recFilesMu.Unlock()
-			return err
+			return false, err
 		}
 	}
 	s.metaMu.Lock()
@@ -110,7 +130,7 @@ func (s *Store) putEntityOverlay(kind, id string, v any, t *Tagging, manual bool
 			s.noteCommunicationStyle(kind, id, entityHasStyle)
 		}
 		if err == nil && changed {
-			s.notify(kind, id, "metadata")
+			s.notify(kind, id, what)
 		}
 		if err == nil && summaryChanged {
 			s.notify(kind, id, "summary")
@@ -118,7 +138,7 @@ func (s *Store) putEntityOverlay(kind, id string, v any, t *Tagging, manual bool
 	}()
 	if kind == KindChat {
 		if err := s.pendingIngestLocked(id); err != nil {
-			return err
+			return false, err
 		}
 	}
 	path := s.entityPath(kind, id)
@@ -133,7 +153,7 @@ func (s *Store) putEntityOverlay(kind, id string, v any, t *Tagging, manual bool
 	}
 	exists, err := read(path, &current)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if applied, err := replayEdit.applied(current); err != nil || applied {
 		skipped = applied
@@ -142,10 +162,10 @@ func (s *Store) putEntityOverlay(kind, id string, v any, t *Tagging, manual bool
 			restoreWrittenEntity(raw, v)
 			t.Persisted = true
 		}
-		return err
+		return false, err
 	}
 	if !exists && t.Persisted {
-		return nil
+		return false, nil
 	} // forgotten during an external call
 	switch entity := v.(type) {
 	case *Chat:
@@ -154,9 +174,6 @@ func (s *Store) putEntityOverlay(kind, id string, v any, t *Tagging, manual bool
 		entity.CommunicationStyle = SanitizeCommunicationStyle(entity.CommunicationStyle)
 	}
 	incoming := protectedEntity(v, t, current, manual)
-	if overlay != nil {
-		overlay(incoming, current)
-	}
 	if item, ok := v.(*Item); ok && item.contentOmitted {
 		// A list copy has no Content by design. Preserve the body and every field that identifies its revision from the
 		// current file, not just Content: a body update may have landed after the list read, and pairing the new body
@@ -177,7 +194,7 @@ func (s *Store) putEntityOverlay(kind, id string, v any, t *Tagging, manual bool
 		// Other project writers may have read their copy while a digest was running.
 		keys := []string{"field_coverage", "one_line_needs_summary_review", "one_line"}
 		if !manual {
-			keys = append(keys, "summary_origin", "project_mode", "source_urls")
+			keys = append(keys, "summary_origin", "project_mode", "summary_policy", "source_urls")
 			if string(current["project_mode"]) == `"reference-only"` {
 				keys = append(keys, "goal", "my_role", "note", "keywords", "status", "kind")
 			}
@@ -213,10 +230,13 @@ func (s *Store) putEntityOverlay(kind, id string, v any, t *Tagging, manual bool
 			}
 		}
 	}
+	if overlay != nil {
+		overlay(incoming, current)
+	}
 	if replayEdit.opID != "" {
 		summaryChanged, err = s.prepareReplayMetadata(kind, id, replayEdit, incoming)
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 	before, _ := json.Marshal(current)
@@ -229,6 +249,11 @@ func (s *Store) putEntityOverlay(kind, id string, v any, t *Tagging, manual bool
 			incoming["updated"] = stamp
 		}
 	}
+	// Automatic person metadata refreshes decouple timestamp-only churn (tagged_at and sub-interval last_seen)
+	// from real content updates so an unchanged person never rewrites meta.json, bumps mtime, or advances MutationVersion.
+	if kind == KindPerson && !manual && exists {
+		decouplePersonTimestamps(current, incoming, before)
+	}
 	after, _ := json.Marshal(incoming)
 	changed = !exists || !bytes.Equal(before, after)
 	if changed {
@@ -237,6 +262,9 @@ func (s *Store) putEntityOverlay(kind, id string, v any, t *Tagging, manual bool
 			// Count the write while metaMu is held: a reader taking the lock next must not see the new file under the
 			// old MutationVersion (notify bumps it again after the unlock).
 			s.bumpMutationVersion()
+			if !exists || entityUpdateAffectsCounts(kind, current, incoming) {
+				s.bumpCountsVersion()
+			}
 		}
 	}
 	if err == nil {
@@ -247,6 +275,11 @@ func (s *Store) putEntityOverlay(kind, id string, v any, t *Tagging, manual bool
 			}
 		}
 		restoreWrittenEntity(after, v)
+		if !manual && (kind == KindDoc || kind == KindMeeting || kind == KindEvent) {
+			err = s.publishPrivateSummaryLocked(kind, id)
+		} else if len(t.SensitiveCategories) > 0 {
+			err = s.withdrawPrivateSummaryLocked(kind, id)
+		}
 		switch entity := v.(type) {
 		case *Chat:
 			entityHasStyle = entity.CommunicationStyle != ""
@@ -254,8 +287,45 @@ func (s *Store) putEntityOverlay(kind, id string, v any, t *Tagging, manual bool
 			entityHasStyle = entity.CommunicationStyle != ""
 		}
 		t.Persisted = true
+		if changed && exists && len(t.SensitiveCategories) > 0 && !bytes.Equal(current["sensitive_categories"], incoming["sensitive_categories"]) {
+			err = s.withdrawSummaryLocked(kind, id, "classified")
+		}
 	}
-	return err
+	return changed && err == nil, err
+}
+
+// decouplePersonTimestamps preserves current non-zero tagged_at and sub-interval last_seen when no substantive person
+// field changed. A zero tagged_at on disk is never decoupled so first-time tagging persists. If any other field
+// differs, the incoming timestamps are kept untouched.
+func decouplePersonTimestamps(current, incoming map[string]json.RawMessage, before []byte) {
+	savedTagged, restoreTagged := incoming["tagged_at"], false
+	if curRaw, incRaw := current["tagged_at"], incoming["tagged_at"]; curRaw != nil && incRaw != nil {
+		var curTagged time.Time
+		if json.Unmarshal(curRaw, &curTagged) == nil && !curTagged.IsZero() {
+			incoming["tagged_at"] = curRaw
+			restoreTagged = true
+		}
+	}
+	savedSeen, restoreSeen := incoming["last_seen"], false
+	if curRaw, incRaw := current["last_seen"], incoming["last_seen"]; curRaw != nil && incRaw != nil {
+		var curSeen, incSeen time.Time
+		if json.Unmarshal(curRaw, &curSeen) == nil && json.Unmarshal(incRaw, &incSeen) == nil &&
+			!curSeen.IsZero() && !incSeen.Before(curSeen) && incSeen.Sub(curSeen) < personLastSeenRefreshInterval {
+			incoming["last_seen"] = curRaw
+			restoreSeen = true
+		}
+	}
+	if !restoreTagged && !restoreSeen {
+		return
+	}
+	if same, _ := json.Marshal(incoming); !bytes.Equal(before, same) {
+		if restoreTagged {
+			incoming["tagged_at"] = savedTagged
+		}
+		if restoreSeen {
+			incoming["last_seen"] = savedSeen
+		}
+	}
 }
 
 func hasCanonicalKey(fields map[string]json.RawMessage) bool {
@@ -320,6 +390,16 @@ func (s *Store) editChatAs(id string, manual bool, edit func(c *Chat), replay ..
 // protectedEntity merges fields held by a person or extension into a pipeline write.
 func protectedEntity(v any, t *Tagging, current map[string]json.RawMessage, manual bool) map[string]json.RawMessage {
 	incoming := entityMap(v)
+	if _, ok := v.(*Chat); ok {
+		// Only the archive intent may issue a source revision or epoch.
+		for _, key := range []string{"source_revision", "source_epoch"} {
+			if raw, ok := current[key]; ok {
+				incoming[key] = raw
+			} else {
+				delete(incoming, key)
+			}
+		}
+	}
 	if applied := current[replayMetadataKey]; applied != nil {
 		incoming[replayMetadataKey] = applied
 	}
@@ -377,6 +457,10 @@ func protectedEntity(v any, t *Tagging, current map[string]json.RawMessage, manu
 }
 
 func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string) error {
+	return s.saveSummary(kind, id, text, manual, !manual, writer...)
+}
+
+func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer ...string) error {
 	if s.readOnly {
 		return ErrReadOnly
 	}
@@ -396,8 +480,9 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 	s.metaMu.Lock()
 	var t struct {
 		Tagging
-		Status string `json:"status"`
-		Mode   string `json:"project_mode"`
+		Status        string `json:"status"`
+		Mode          string `json:"project_mode"`
+		SummaryPolicy string `json:"summary_policy"`
 	}
 	exists, err := readJSON(s.entityPath(kind, id), &t)
 	if err != nil {
@@ -407,6 +492,12 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 	if kind == KindProject && t.Mode == referenceOnly {
 		unlock()
 		return fmt.Errorf("%w: cannot save summary", ErrReferenceOnly)
+	}
+	if !manual && kind == KindProject {
+		if err := validateSummaryPolicy(t.SummaryPolicy); err != nil || t.SummaryPolicy == summaryOff {
+			unlock()
+			return err
+		}
 	}
 	if !manual && (!exists || taggingFieldLocked(&t.Tagging, "summary") || (kind == KindPerson && t.Status == "ignored")) {
 		unlock()
@@ -426,6 +517,13 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 	}
 	if err == nil && changed {
 		err = writeFile(path, next)
+		if err == nil {
+			// Count the write while metaMu is held so readers observing the new summary also see a newer MutationVersion.
+			s.bumpMutationVersion()
+		}
+	}
+	if err == nil && (kind == KindRecording || kind == KindTopic) {
+		err = s.publishPrivateSummaryLocked(kind, id)
 	}
 	metaChanged := false
 	if err == nil && changed && kind == KindProject {
@@ -450,12 +548,19 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 			metaChanged = err == nil
 		}
 	}
+	var eventErr error
+	if err == nil && changed && retain {
+		eventErr = s.publishSummaryLocked(kind, id, next)
+	}
 	unlock()
 	if err == nil && changed {
 		s.notify(kind, id, "summary")
 	}
 	if metaChanged {
 		s.notify(kind, id, "metadata")
+	}
+	if eventErr != nil {
+		return fmt.Errorf("saved %s/%s but its durable memory event failed: %w", kind, id, eventErr)
 	}
 	return err
 }

@@ -26,6 +26,23 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// PageRoutines is the page-routine collaborator consumed by views: routine identification and data-grant
+// authorization, lifecycle notifications when a page is kept, removed, restored, deleted, or paused/resumed,
+// schedule display metadata, and active-run lookup for manual refresh.
+type PageRoutines interface {
+	AccessChanged(ctx context.Context)
+	Arm(ctx context.Context, id string, routineID string, now time.Time)
+	BusyRun(ctx context.Context, id string, err error) (proto.Session, bool)
+	Deleted(ctx context.Context, id string, routineID string)
+	Grant(ctx context.Context, machine string, session string, id string, routinePage string, action string, pageID string, listing bool) (*db.AssistantPageRow, string, string, string, error)
+	Of(ctx context.Context, machine string, session string) (string, string, bool, error)
+	Removed(ctx context.Context, id string, routineID string)
+	Restored(ctx context.Context, id string, routineID string)
+	RoutineConversation(ctx context.Context, machine string, session string) (bool, error)
+	Rule(ctx context.Context, id string, l i18n.Lang) string
+	Times(ctx context.Context, id string) (time.Time, time.Time, time.Time, bool)
+}
+
 // Host is what the views take from the rest of the assistant: the platform's base, and what they ask of the other
 // parts, each the root Service's member or helper it names (docs/server/architecture.md "The assistant root
 // package"). The assembly package's viewsHost implements it from typed root function ports.
@@ -36,14 +53,10 @@ type Host interface {
 
 	// AgentCallerSpace is Service.agentCallerSpace.
 	AgentCallerSpace(ctx context.Context, machine string, self string) string
-	// ArmPageRoutine is the page routines' Arm (pageroutine.Component).
-	ArmPageRoutine(ctx context.Context, id string, routineID string, now time.Time)
 	// AssistantID is Service.id.
 	AssistantID() string
 	// BroadcastFeedItem is Service.broadcastFeedItem.
 	BroadcastFeedItem(ctx context.Context, conversation string, item assistantwire.FeedItem)
-	// BusyTaskRun is the page routines' BusyRun (pageroutine.Component).
-	BusyTaskRun(ctx context.Context, id string, err error) (proto.Session, bool)
 	// CanonicalMachine returns the machine ID used by the manager.
 	CanonicalMachine(machine string) string
 	// ConfirmOutboundOrErr is Service.confirmOutboundOrErr.
@@ -64,7 +77,7 @@ type Host interface {
 	ExitRedacts(ctx context.Context, text string, sid string, space string) bool
 	// GuestOf is Service.guestOf.
 	GuestOf(ctx context.Context, machine string, session string) ([]string, bool, error)
-	// HealthCardAction is Service.healthCardAction.
+	// HealthCardAction is healthtell.Component.CardAction.
 	HealthCardAction(w http.ResponseWriter, r *http.Request, st ViewActionStore, conversation string, key string, in wire.ViewActionInput)
 	// IsBackground is Service.isBackground.
 	IsBackground(ctx context.Context, id string) bool
@@ -84,20 +97,8 @@ type Host interface {
 	OwnerInterjects(id string, params map[string]any)
 	// OwnerWordsProgress is Service.ownerWordsProgress.
 	OwnerWordsProgress() modapi.OwnerWordsProgressPort
-	// PageRoutineDeleted is the page routines' Deleted (pageroutine.Component).
-	PageRoutineDeleted(ctx context.Context, id string, routineID string)
-	// PageRoutineGrant is the page routines' Grant (pageroutine.Component), including the exact current-run identity.
-	PageRoutineGrant(ctx context.Context, machine string, session string, id string, routinePage string, action string, pageID string, listing bool) (*db.AssistantPageRow, string, string, string, error)
-	// PageRoutineOf is the page routines' Of (pageroutine.Component).
-	PageRoutineOf(ctx context.Context, machine string, session string) (string, string, bool, error)
-	// PageRoutineRemoved is the page routines' Removed (pageroutine.Component).
-	PageRoutineRemoved(ctx context.Context, id string, routineID string)
-	// PageRoutineRestored is the page routines' Restored (pageroutine.Component).
-	PageRoutineRestored(ctx context.Context, id string, routineID string)
-	// PageRoutineRule is the page routines' Rule (pageroutine.Component).
-	PageRoutineRule(ctx context.Context, id string, l i18n.Lang) string
-	// PageRoutineTimes is the page routines' Times (pageroutine.Component).
-	PageRoutineTimes(ctx context.Context, id string) (time.Time, time.Time, time.Time, bool)
+	// PageRoutines returns the explicit page-routine collaborator (pageroutine.Component with request-scoped capture).
+	PageRoutines() PageRoutines
 	// PendingInteractionsForSession is Service.pendingInteractionsForSession.
 	PendingInteractionsForSession(machine string, session string) []proto.Interaction
 	// PushPageAlert is Service.pushPageAlert.
@@ -106,8 +107,6 @@ type Host interface {
 	ReadTimelineImportanceItems(ctx context.Context, machine string, sid string, wantHistory string, wantTurns int, allowLiveFallback bool) (string, []proto.Item, bool)
 	// RedactedNotice is Service.redactedNotice.
 	RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string)
-	// RoutineConversation is the page routines' RoutineConversation (pageroutine.Component).
-	RoutineConversation(ctx context.Context, machine string, session string) (bool, error)
 	// RunTaskNow is Service.runTaskNow.
 	RunTaskNow(ctx context.Context, id string, now time.Time) (proto.Session, error)
 	// SameMachine is Service.sameMachine.
@@ -118,6 +117,8 @@ type Host interface {
 	SendOnce(ctx context.Context, machine string, params map[string]any) error
 	// ShowInSidebar is Service.showInSidebar.
 	ShowInSidebar(ctx context.Context, keys []string) error
+	// StartingPageScope reports whether a starting conversation is outward or a scheduled routine while tools are listed.
+	StartingPageScope(ctx context.Context, machine string, session string) (outward, routine, starting bool)
 	// SupervisionHoldKey is Service.supervisionHoldKey.
 	SupervisionHoldKey(ctx context.Context, self string) string
 	// TimelineHighlightsEnabled is Service.timelineHighlightsEnabled.
@@ -161,4 +162,9 @@ type Component struct {
 }
 
 // New is the views component on h, its books empty as the Service's were.
-func New(h Host) *Component { return &Component{host: h} }
+func New(h Host) *Component {
+	if h == nil {
+		panic("views.New: nil Host")
+	}
+	return &Component{host: h}
+}

@@ -140,7 +140,7 @@ func (s *Service) pageRoutine() *pageroutine.Component {
 		DiscoveryChanged: s.pageRoutineDiscoveryChanged,
 		SameMachine:      s.sameMachine,
 		Schedule:         s.schedule,
-		Views:            s.viewsComp,
+		Pages:            func() pageroutine.Pages { return s.viewsComp() },
 		SessionOrigin: func(ctx context.Context, machine, session string) (origin, originMachine, ref string, found bool, err error) {
 			origin, ref, _, originMachine, found, err = s.conversationOriginOf(ctx, machine, session)
 			return origin, originMachine, ref, found, err
@@ -416,13 +416,7 @@ type originEvidence struct {
 
 // gatherOriginEvidence reads the inbox's agents and the tasks' conversations (their own, and those in the history).
 func (s *Service) gatherOriginEvidence(ctx context.Context) originEvidence {
-	ev := originEvidence{inbox: map[string]*InboxItem{}, tasks: s.schedule().OwnConversations(ctx)}
-	if b := &s.inbox; b.loaded.Load() {
-		b.mu.Lock()
-		ev.inbox = b.originAgentCopiesLocked()
-		b.mu.Unlock()
-	}
-	return ev
+	return originEvidence{inbox: s.inboxOriginAgentCopies(), tasks: s.schedule().OwnConversations(ctx)}
 }
 
 func guessOrigin(id, title, by string, ev originEvidence) (origin, ref string) {
@@ -520,7 +514,7 @@ func (s *Service) backfillOrigins(ctx context.Context, machine string, list []pr
 	main := s.settings(ctx).Main
 	guesses := make([]originGuess, 0, len(todo))
 	for _, c := range todo {
-		by, _ := s.titleOf(c.SessionID)
+		by, _ := s.titles.Of(c.SessionID)
 		origin, ref := guessOrigin(c.SessionID, c.Title, by, ev)
 		if c.SessionID == main {
 			origin, ref = OriginUser, ""
@@ -539,7 +533,10 @@ func (s *Service) backfillOrigins(ctx context.Context, machine string, list []pr
 		guesses = append(guesses, originGuess{c, origin, ref})
 	}
 	offlineSubagents := conversationhistory.FindOfflineSubagents(ctx, main, offlineTodo,
-		func(id string) bool { by, _ := s.titleOf(id); return by != "" },
+		func(id string) bool {
+			by, _ := s.titles.Of(id)
+			return by != ""
+		},
 		func(ctx context.Context, machine, id string) bool {
 			_, subagent, ok := s.firstMessage(ctx, machine, id)
 			return ok && subagent
@@ -643,7 +640,7 @@ func inboxTitles(gs []originGuess, ev originEvidence) []inboxTitle {
 // those nobody named.
 func (s *Service) backfillInboxTitles(list []inboxTitle) {
 	for _, t := range list {
-		if by, _ := s.titleOf(t.id); by != "" {
+		if by, _ := s.titles.Of(t.id); by != "" {
 			continue
 		}
 		s.titleFixed(t.machine, t.id, t.started, titleInbox, t.topic)
@@ -752,27 +749,6 @@ func (s *Service) originRoutes() {
 		}
 		apierr.WriteJSON(w, res)
 	})
-}
-
-// originRecord is one conversation's origin as originsOf lists it.
-type originRecord struct{ session, machine, ref string }
-
-// originsOf are the conversations of origin, by session id (ordered); none while the book cannot be read.
-func (s *Service) originsOf(ctx context.Context, origin string) []originRecord {
-	b := &s.origins
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.originsLocked(ctx) {
-		return nil
-	}
-	var out []originRecord
-	for id, o := range b.m {
-		if o.Origin == origin {
-			out = append(out, originRecord{session: id, machine: o.MachineID, ref: o.Ref})
-		}
-	}
-	slices.SortFunc(out, func(a, b originRecord) int { return strings.Compare(a.session, b.session) })
-	return out
 }
 
 // originRelease ends a start's hold on id, whose origin it noted before its computer was asked (startConversationOn):

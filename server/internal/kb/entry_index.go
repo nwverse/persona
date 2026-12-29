@@ -18,7 +18,7 @@ import (
 const (
 	defaultEntryIndexCacheBytes = int64(32 << 20)
 	entryIndexEnvBytes          = "KB_ENTRY_INDEX_CACHE_BYTES"
-	entryIndexRowFixedBytes     = int64(256)
+	entryIndexRowFixedBytes     = int64(272) // includes ranked and selected pointers
 	entryFileFixedBytes         = int64(48)
 )
 
@@ -30,12 +30,21 @@ type entryIndex struct {
 	rows         map[string]*indexedEntry
 	order        *list.List // entity IDs, most recently used first
 	bytes        int64
-	maxBytes     atomic.Int64 // 0: defaultEntryIndexCacheBytes
+	maxBytes     atomic.Int64 // fallback when budget is nil (standalone tests)
+	budget       *entryIndexBudget
 	ranked       []*Entry
+	selection    *atomic.Pointer[entrySelection]
 	complete     bool // true only when every live ID is retained in rows and ranked
 	catalog      []entryFile
 	catalogBytes int64
 	zone         *time.Location
+}
+
+// entryIndexBudget is the single byte ceiling shared by the project and people indexes. The configured value is a
+// total for both, not a separate allowance for each.
+type entryIndexBudget struct {
+	charge   cacheCharge
+	maxBytes atomic.Int64 // 0: defaultEntryIndexCacheBytes
 }
 
 type indexedEntry struct {
@@ -49,6 +58,7 @@ type indexedEntry struct {
 type entryFile struct {
 	path  string
 	stamp metaStamp
+	dir   bool
 }
 
 func (idx *entryIndex) configureFromEnv() {
@@ -56,32 +66,134 @@ func (idx *entryIndex) configureFromEnv() {
 }
 
 func (idx *entryIndex) byteLimit() int64 {
+	if idx.budget != nil {
+		if limit := idx.budget.maxBytes.Load(); limit > 0 {
+			return limit
+		}
+		return defaultEntryIndexCacheBytes
+	}
 	if limit := idx.maxBytes.Load(); limit > 0 {
 		return limit
 	}
 	return defaultEntryIndexCacheBytes
 }
 
-// SetEntryIndexCacheBytes sets the byte-level LRU cap for the Store's people and project listing caches,
-// immediately evicting excess rows. Non-positive values restore the default.
+// otherEntryIndex returns the other half of the shared budget. s.metaMu is held by the caller.
+func (s *Store) otherEntryIndex(idx *entryIndex) *entryIndex {
+	if idx == &s.projectList {
+		return &s.peopleList
+	}
+	return &s.projectList
+}
+
+// trimEntryCatalogsLocked keeps the two catalog snapshots within their shared reserve (at most half the total
+// budget). Larger catalogs are dropped first; they are only caches and are rebuilt on the next projection.
+func (s *Store) trimEntryCatalogsLocked(total int64) {
+	for s.projectList.catalogBytes+s.peopleList.catalogBytes > total/2 {
+		idx := &s.projectList
+		if s.peopleList.catalogBytes > idx.catalogBytes {
+			idx = &s.peopleList
+		}
+		if idx.catalogBytes == 0 {
+			return
+		}
+		idx.catalog = nil
+		idx.catalogBytes = 0
+	}
+}
+
+// evictEntryRowsToLocked evicts rows from idx down to rowBudget and invalidates its published ranking when rows go.
+func (idx *entryIndex) evictEntryRowsToLocked(rowBudget int64) {
+	if rowBudget < 0 {
+		rowBudget = 0
+	}
+	if idx.evictRowsLocked(rowBudget) {
+		idx.selection = nil
+		idx.complete = false
+		idx.ranked = nil
+	}
+}
+
+// balanceEntryRowsLocked shrinks the larger side toward its fair half until both row sets fit their shared budget.
+// Shrinking the larger side first prevents an index that filled the cache earlier from permanently starving the
+// other one. s.metaMu is held.
+func (s *Store) balanceEntryRowsLocked(rowBudget int64) {
+	if rowBudget < 0 {
+		rowBudget = 0
+	}
+	for s.projectList.bytes+s.peopleList.bytes > rowBudget {
+		idx, other := &s.projectList, &s.peopleList
+		if other.bytes > idx.bytes {
+			idx, other = other, idx
+		}
+		if idx.bytes == 0 {
+			return
+		}
+		target := rowBudget / 2
+		if idx.bytes <= target {
+			target = rowBudget - other.bytes
+		}
+		if target < 0 {
+			target = 0
+		}
+		before := idx.bytes
+		idx.evictEntryRowsToLocked(target)
+		if idx.bytes == before {
+			other.evictEntryRowsToLocked(0)
+		}
+	}
+}
+
+// prepareEntryRowsForUpdateLocked makes room for an update to idx. If the other index exceeds its fair half, it
+// gives LRU rows back before idx is bounded, so a full first index cannot pin the second one at zero. It returns
+// the resulting byte allowance for idx. s.metaMu is held.
+func (s *Store) prepareEntryRowsForUpdateLocked(idx *entryIndex, rowBudget int64) int64 {
+	other := s.otherEntryIndex(idx)
+	fair := rowBudget / 2
+	if other.bytes > fair {
+		other.evictEntryRowsToLocked(fair)
+	}
+	ownBudget := rowBudget - other.bytes
+	if ownBudget < 0 {
+		ownBudget = 0
+	}
+	if idx.bytes > ownBudget {
+		idx.evictEntryRowsToLocked(ownBudget)
+	}
+	return ownBudget
+}
+
+// Reconcile both indexes as one owner under metaMu. A ranking already
+// assembled for the current caller remains complete even after eviction.
+func (s *Store) accountEntryIndexesLocked() {
+	bytes := func() int64 {
+		return s.projectList.bytes + s.peopleList.bytes + s.projectList.catalogBytes + s.peopleList.catalogBytes
+	}
+	want := bytes()
+	if grant := s.entryBudget.charge.reserve(cacheIndex, want); grant < want {
+		s.trimEntryCatalogsLocked(grant)
+		s.balanceEntryRowsLocked(grant - s.projectList.catalogBytes - s.peopleList.catalogBytes)
+		s.entryBudget.charge.reserve(cacheIndex, bytes())
+	}
+}
+
+// SetEntryIndexCacheBytes sets the shared byte-level LRU cap for the Store's people and project listing caches,
+// immediately evicting excess catalogs and rows. Non-positive values restore the default.
 func (s *Store) SetEntryIndexCacheBytes(maxBytes int64) {
 	if maxBytes <= 0 {
 		maxBytes = defaultEntryIndexCacheBytes
 	}
+	s.entryBudget.maxBytes.Store(maxBytes)
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
-	for _, idx := range []*entryIndex{&s.projectList, &s.peopleList} {
-		idx.maxBytes.Store(maxBytes)
-		if idx.catalogBytes > maxBytes/2 {
-			idx.catalog = nil
-			idx.catalogBytes = 0
-		}
-		rowBudget := maxBytes - idx.catalogBytes
-		if idx.evictRowsLocked(rowBudget) {
-			idx.complete = false
-			idx.ranked = nil
-		}
-	}
+	// Both indexes read their budget while metaMu is held; publishing the pointers inside the same critical
+	// section avoids a race with an in-flight indexedEntries call.
+	s.projectList.budget = &s.entryBudget
+	s.peopleList.budget = &s.entryBudget
+	s.trimEntryCatalogsLocked(maxBytes)
+	rowBudget := maxBytes - s.projectList.catalogBytes - s.peopleList.catalogBytes
+	s.balanceEntryRowsLocked(rowBudget)
+	s.accountEntryIndexesLocked()
 }
 
 func entryBytes(en *Entry) int64 {
@@ -167,9 +279,29 @@ func entryStamp(path string) metaStamp {
 	return stampOf(info)
 }
 
+func entryDirStamp(path string) metaStamp {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return metaStamp{size: -1}
+	}
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return metaStamp{size: -2}
+	}
+	return stampOf(info)
+}
+
 func filesCurrent(files []entryFile) bool {
 	for _, f := range files {
-		if f.stamp.size == -2 || entryStamp(f.path) != f.stamp {
+		if f.stamp.size == -2 {
+			return false
+		}
+		if f.dir {
+			if entryDirStamp(f.path) != f.stamp {
+				return false
+			}
+			continue
+		}
+		if entryStamp(f.path) != f.stamp {
 			return false
 		}
 	}
@@ -189,15 +321,22 @@ func (s *Store) catalogVersion(ctx context.Context, old []entryFile) ([]entryFil
 			break
 		}
 		path := s.entityPath(KindChat, id)
-		files = append(files, entryFile{path, entryStamp(path)})
+		files = append(files, entryFile{path: path, stamp: entryStamp(path)})
 	}
 	return files, true
 }
 
 func (s *Store) projectInputs(row *indexedEntry, p *Project) {
-	add := func(path string) { row.files = append(row.files, entryFile{path, entryStamp(path)}) }
+	add := func(path string) { row.files = append(row.files, entryFile{path: path, stamp: entryStamp(path)}) }
 	for _, name := range []string{"summary.md", "log.md", "memory.jsonl"} {
 		add(s.path(KindProject, p.Slug, name))
+	}
+	logsDir := s.path(KindProject, p.Slug, projectLogArchiveDir)
+	row.files = append(row.files, entryFile{path: logsDir, stamp: entryDirStamp(logsDir), dir: true})
+	if shards, err := s.projectLogShardPaths(p.Slug); err == nil {
+		for _, shard := range shards {
+			add(shard)
+		}
 	}
 	for _, id := range p.Chats {
 		add(s.entityPath(KindChat, id))
@@ -214,6 +353,13 @@ func (s *Store) projectInputs(row *indexedEntry, p *Project) {
 }
 
 func (e *Engine) indexedEntries(ctx context.Context, kind string) ([]*Entry, error) {
+	rows, _, err := e.entryRanking(ctx, kind)
+	return rows, err
+}
+
+// A selection belongs to exactly one immutable stable ordering. Readers
+// finishing after eviction can only populate their detached snapshot.
+func (e *Engine) entryRanking(ctx context.Context, kind string) ([]*Entry, *atomic.Pointer[entrySelection], error) {
 	s := e.Store
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
@@ -221,9 +367,12 @@ func (e *Engine) indexedEntries(ctx context.Context, kind string) ([]*Entry, err
 	if kind == KindProject {
 		idx = &s.projectList
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	ids, err := s.entityIDs(kind)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	zone := s.Zone()
 	var catalog []entryFile
@@ -247,7 +396,7 @@ func (e *Engine) indexedEntries(ctx context.Context, kind string) ([]*Entry, err
 	usesCatalog := false
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		old := idx.rows[id]
 		if old != nil && zone == idx.zone && !(old.usesCatalog && catalogChanged) && filesCurrent(old.files) {
@@ -255,7 +404,7 @@ func (e *Engine) indexedEntries(ctx context.Context, kind string) ([]*Entry, err
 			continue
 		}
 		path := s.entityPath(kind, id)
-		row := &indexedEntry{files: []entryFile{{path, entryStamp(path)}}}
+		row := &indexedEntry{files: []entryFile{{path: path, stamp: entryStamp(path)}}}
 		if kind == KindPerson {
 			if p, ok := s.Person(id); ok && p.Status != "ignored" {
 				row.entry = Entry{Kind: kind, ID: p.ID, Name: p.Name, OneLine: p.Note, Importance: p.Importance, Relevance: p.Relevance, Tags: p.Tags, Updated: p.LastSeen}
@@ -282,18 +431,13 @@ func (e *Engine) indexedEntries(ctx context.Context, kind string) ([]*Entry, err
 		catalog, _ = s.catalogVersion(ctx, nil)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(changes) == 0 && len(ids) == len(idx.rows) && idx.complete && zone == idx.zone {
-		for _, id := range ids {
-			if row := idx.rows[id]; row != nil && row.elem != nil && idx.order != nil {
-				idx.order.MoveToFront(row.elem)
-			}
-		}
-		return idx.ranked, nil
+		return idx.ranked, idx.selection, nil
 	}
 	if idx.rows == nil {
-		idx.rows = make(map[string]*indexedEntry, len(ids))
+		idx.rows = make(map[string]*indexedEntry)
 		idx.order = list.New()
 	}
 	present := make(map[string]struct{}, len(ids))
@@ -306,9 +450,11 @@ func (e *Engine) indexedEntries(ctx context.Context, kind string) ([]*Entry, err
 		}
 	}
 	maxBytes := idx.byteLimit()
+	other := s.otherEntryIndex(idx)
+	s.trimEntryCatalogsLocked(maxBytes)
 	if usesCatalog {
 		catBytes := entryFilesBytes(catalog)
-		if catBytes <= maxBytes/2 {
+		if catBytes <= maxBytes/2-other.catalogBytes {
 			idx.catalog = catalog
 			idx.catalogBytes = catBytes
 		} else {
@@ -319,7 +465,9 @@ func (e *Engine) indexedEntries(ctx context.Context, kind string) ([]*Entry, err
 		idx.catalog = nil
 		idx.catalogBytes = 0
 	}
-	rowBudget := maxBytes - idx.catalogBytes
+	// Both indexes share row room after their catalog reserves. The other index cannot change during this function
+	// because s.metaMu is held, so budgeting against its current bytes keeps their sum under maxBytes.
+	rowBudget := maxBytes - idx.catalogBytes - other.catalogBytes
 	ranked := make([]*Entry, 0, len(ids))
 	for _, id := range ids {
 		row := changes[id]
@@ -331,31 +479,37 @@ func (e *Engine) indexedEntries(ctx context.Context, kind string) ([]*Entry, err
 		}
 	}
 	sort.SliceStable(ranked, func(i, j int) bool { return rankedBefore(ranked[i], ranked[j]) })
+	// Make room only after the returned ranking was assembled: eviction may drop rows from the cache, not from this
+	// answer's complete page. The other index gives back excess above its fair half instead of starving this one.
+	ownBudget := s.prepareEntryRowsForUpdateLocked(idx, rowBudget)
 	for _, id := range ids {
 		if row := changes[id]; row != nil {
 			idx.removeRowLocked(id)
 			size := indexedEntryBytes(id, row)
-			if size <= rowBudget {
+			if size <= ownBudget {
 				row.size = size
 				row.elem = idx.order.PushFront(id)
 				idx.rows[id] = row
 				idx.bytes += size
-				idx.evictRowsLocked(rowBudget)
+				idx.evictRowsLocked(ownBudget)
 			}
 		} else if row := idx.rows[id]; row != nil && row.elem != nil {
 			idx.order.MoveToFront(row.elem)
 		}
 	}
-	idx.evictRowsLocked(rowBudget)
+	idx.evictRowsLocked(ownBudget)
 	idx.zone = zone
+	idx.selection = nil
 	if len(idx.rows) == len(ids) {
 		idx.complete = true
 		idx.ranked = ranked
+		idx.selection = new(atomic.Pointer[entrySelection])
 	} else {
 		idx.complete = false
 		idx.ranked = nil
 	}
-	return ranked, nil
+	s.accountEntryIndexesLocked()
+	return ranked, idx.selection, nil
 }
 
 // CloneEntry returns an isolated deep copy of en without reflection overhead.
@@ -366,6 +520,10 @@ func CloneEntry(en Entry) Entry {
 func copyEntry(en *Entry) Entry {
 	out := *en
 	out.Tags = slices.Clone(en.Tags)
+	if en.MeetingRef != nil {
+		ref := *en.MeetingRef
+		out.MeetingRef = &ref
+	}
 	if en.Sources != nil {
 		sources := make([]kbwire.ProjectSource, len(en.Sources))
 		for i, src := range en.Sources {
@@ -416,14 +574,44 @@ func (e *Engine) copyIndexedEntries(ctx context.Context, kind string, has func([
 	return out, nil
 }
 
+type entryVisibility struct {
+	sensitive bool
+	category  string
+}
+
+// Only the last filter is retained. The index has one fixed sort order;
+// body state and untitled options only affect non-indexed kinds.
+type entrySelection struct {
+	tag             string
+	since, observed time.Time
+	hidden          map[entryVisibility]bool
+	rows            []*Entry
+	tags            []string
+}
+
+func (v *entrySelection) matches(tag string, since, observed time.Time, hide func(bool, string) bool) bool {
+	if v == nil || v.tag != tag || !v.since.Equal(since) || v.since.IsZero() != since.IsZero() ||
+		!v.observed.Equal(observed) || v.observed.IsZero() != observed.IsZero() {
+		return false
+	}
+	// Never retain a grant or call its predicate under metaMu.
+	for key, hidden := range v.hidden {
+		if (hide != nil && hide(key.sensitive, key.category)) != hidden {
+			return false
+		}
+	}
+	return true
+}
+
 // ListPage counts tags over the visible kind before applying query filters.
 // Only page rows leave the index. Evidence is scrubbed by the request's reader.
 func (e *Engine) ListPage(ctx context.Context, kind, tag string, untitled bool, states []string, since, observed time.Time, offset, limit int, hide func(bool, string) bool) ([]Entry, []string, int, error) {
 	var indexed []*Entry
+	var cache *atomic.Pointer[entrySelection]
 	var rows []Entry
 	var err error
 	if kind == KindPerson || kind == KindProject {
-		indexed, err = e.indexedEntries(ctx, kind)
+		indexed, cache, err = e.entryRanking(ctx, kind)
 	} else {
 		rows, err = e.ListByBodyStateContext(ctx, kind, "", untitled, states)
 	}
@@ -432,6 +620,21 @@ func (e *Engine) ListPage(ctx context.Context, kind, tag string, untitled bool, 
 	}
 	counts := map[string]int{}
 	page := make([]Entry, 0, min(max(limit, 0), len(rows)+len(indexed)))
+	var selection *entrySelection
+	// Archive exclusions depend on individual sources, not the cached category grant.
+	if cache != nil && len(indexed) > 0 && len(tag) <= 256 && (e.ArchiveFence == nil || len(e.ArchiveFence()) == 0) {
+		if v := cache.Load(); v.matches(tag, since, observed, hide) {
+			start, end, _ := Page(len(v.rows), max(0, offset), max(0, limit))
+			for _, row := range v.rows[start:end] {
+				if err := ctx.Err(); err != nil {
+					return nil, nil, 0, err
+				}
+				page = append(page, copyEntry(row))
+			}
+			return page, slices.Clone(v.tags), len(v.rows), nil
+		}
+		selection = &entrySelection{tag: strings.Clone(tag), since: since, observed: observed, hidden: make(map[entryVisibility]bool), rows: make([]*Entry, 0, len(indexed))}
+	}
 	total := 0
 	for i := range len(indexed) + len(rows) {
 		if err := ctx.Err(); err != nil {
@@ -443,7 +646,20 @@ func (e *Engine) ListPage(ctx context.Context, kind, tag string, untitled bool, 
 		} else {
 			en = &rows[i]
 		}
-		if hide != nil && hide(en.Sensitive, en.Category) {
+		if e.ArchiveHidden(en.Kind, en.ID) {
+			selection = nil
+			continue
+		}
+		hidden := hide != nil && hide(en.Sensitive, en.Category)
+		if selection != nil {
+			key := entryVisibility{en.Sensitive, en.Category}
+			if old, ok := selection.hidden[key]; ok && old != hidden || !ok && len(selection.hidden) >= 32 {
+				selection = nil
+			} else {
+				selection.hidden[key] = hidden
+			}
+		}
+		if hidden {
 			continue
 		}
 		for _, t := range en.Tags {
@@ -452,10 +668,24 @@ func (e *Engine) ListPage(ctx context.Context, kind, tag string, untitled bool, 
 		if tag != "" && !slices.Contains(en.Tags, tag) || !since.IsZero() && !e.EntryInRange(*en, false, since, time.Time{}) || !observed.IsZero() && EntryObservedAt(*en).Before(observed) {
 			continue
 		}
+		if selection != nil {
+			selection.rows = append(selection.rows, en)
+		}
 		if total >= offset && len(page) < limit {
 			page = append(page, copyEntry(en))
 		}
 		total++
 	}
-	return page, rankedTags(counts, 30), total, nil
+	tags := rankedTags(counts, 30)
+	if selection != nil {
+		// Clip limits appends but retains the backing array. Copy sparse
+		// matches so a narrow filter does not pin a full directory of slots.
+		if len(selection.rows)*2 < cap(selection.rows) {
+			selection.rows = slices.Clone(selection.rows)
+		}
+		selection.rows = slices.Clip(selection.rows)
+		selection.tags = slices.Clone(tags)
+		cache.Store(selection)
+	}
+	return page, tags, total, nil
 }

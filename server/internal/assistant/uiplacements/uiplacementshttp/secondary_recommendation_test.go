@@ -1,6 +1,7 @@
 package uiplacementshttp
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementscatalog"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -34,18 +36,20 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 			core/agents.directory-terminal-history=pinned core/agents.directory-new-in-group=pinned
 			core/agents.directory-group-actions=more`, `
 			core/agents.directory-search=pinned core/agents.directory-filters=pinned core/agents.directory-grouping=pinned
-			core/agents.directory-sort=pinned core/agents.directory-style=more core/agents.directory-new-agent=more
+			core/agents.directory-sort=more core/agents.directory-style=more core/agents.directory-new-agent=more
 			core/agents.directory-new-terminal=more core/agents.directory-shell=more
 			core/agents.directory-terminal-history=pinned core/agents.directory-new-in-group=pinned
 			core/agents.directory-group-actions=more`},
 		{"core/agents.row-menu", `
 			core/agents.row-seen=more core/agents.row-promote-unread=hidden core/agents.row-attach=more core/agents.row-open-spatial=more
 			core/agents.row-open-split=more core/agents.row-pin=more core/agents.row-select=hidden core/agents.row-rename=more core/agents.row-mute=more
+			core/agents.row-snooze=hidden
 			core/agents.row-hand-off=more core/agents.row-link-todo=more core/agents.row-unlink-todo=more
 			core/agents.row-move-direction=more core/agents.row-copy-folder=more core/agents.row-copy-resume=more
 			core/agents.row-archive=more core/agents.row-close=more core/agents.row-delete=more`, ""},
 		{"core/agents.worktree-actions", `
 			core/agents.worktree-open=more core/agents.worktree-new-agent=more core/agents.worktree-new-child=more
+			core/agents.worktree-project-groups=hidden
 			core/agents.worktree-rename=more core/agents.worktree-copy-name=more core/agents.worktree-copy-path=more
 			core/agents.worktree-parent=more core/agents.worktree-close=more core/agents.worktree-delete=more
 			core/agents.worktree-close-space=more`, ""},
@@ -85,15 +89,19 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 			core/inbox.filters=pinned core/inbox.search=pinned core/inbox.folders=pinned core/inbox.source-scopes=pinned
 			core/inbox.history=pinned core/inbox.history-refresh=pinned core/inbox.selection-actions=pinned`, ""},
 		{"core/overview.header", "core/overview.follow-all=pinned", ""},
-		{"core/tasks.board-toolbar", "core/tasks.board-find=pinned core/tasks.open-detail=pinned", ""},
-		{"core/tasks.direction-okr", "module/task-workspace/direction-okr=pinned", ""},
+		{"core/tasks.board-toolbar", "core/tasks.board-find=pinned core/tasks.open-detail=pinned module/task-workspace/board-mode=hidden", ""},
+		{"core/tasks.direction-okr", "module/task-workspace/direction-okr=pinned module/task-workspace/direction-okr-collection=hidden", ""},
 		{"core/tasks.detail-toolbar", `
 			core/tasks.split=hidden core/tasks.merge=hidden core/tasks.parent=hidden
 			core/tasks.subtask=hidden core/tasks.trace=hidden core/tasks.add-gate=hidden
 			core/tasks.add-decision=hidden core/tasks.external-run=hidden
 			core/tasks.done-check=more core/tasks.quiet=more core/tasks.refresh=more core/tasks.delete=more
 			core/tasks.open-deliverables=pinned core/tasks.handoff=pinned core/tasks.watch-info=pinned
-			core/tasks.role-pipeline=hidden`, ""},
+			core/tasks.role-pipeline=hidden core/tasks.story-diagram=hidden core/tasks.story-claim-link=hidden core/tasks.story-latest-claim=hidden
+				core/tasks.story-recorded-claim=hidden core/tasks.story-reported-claim=hidden core/tasks.story-summary-change=hidden
+				core/tasks.story-scene-change=hidden core/tasks.story-event-evidence=hidden
+				core/tasks.story-history-events=hidden core/tasks.story-origin-event=hidden core/tasks.story-prior-decisions=hidden
+				core/tasks.story-journey-body=hidden core/tasks.story-scene-journey=hidden core/tasks.story-shared-journey=hidden`, ""},
 		{"core/schedules.automation-toolbar", `
 			core/schedules.new-routine=pinned core/schedules.run-routine=more core/schedules.skip-next=more
 			core/schedules.edit-routine=more core/schedules.delete-routine=more core/schedules.remove-watch=pinned
@@ -102,16 +110,49 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 		{"core/devices.actions", `
 			core/devices.view-mode=pinned core/devices.load-definition=pinned core/devices.add-computer=pinned
 			core/devices.copy-setup=pinned core/devices.share-setup=pinned core/devices.connection-details=pinned
-			core/devices.paired-devices=pinned`, ""},
+			core/devices.paired-devices=pinned`, `
+			core/devices.view-mode=pinned core/devices.load-definition=hidden core/devices.add-computer=pinned
+			core/devices.copy-setup=pinned core/devices.share-setup=pinned core/devices.connection-details=pinned
+			core/devices.paired-devices=pinned`},
 		{"core/projects.spaces-actions", `
 			core/projects.space-history=pinned core/projects.space-new-chat=pinned core/projects.space-refresh=pinned
 			core/projects.space-pin=more core/projects.space-mute=more core/projects.space-edit-readme=more
-			core/projects.space-archive=more core/projects.space-link-todo=pinned core/projects.space-unlink-todo=more`, ""},
+			core/projects.space-archive=more core/projects.space-link-todo=pinned core/projects.space-unlink-todo=more`, `
+			core/projects.space-history=pinned core/projects.space-new-chat=pinned core/projects.space-refresh=more
+			core/projects.space-pin=more core/projects.space-mute=more core/projects.space-edit-readme=more
+			core/projects.space-archive=more core/projects.space-link-todo=pinned core/projects.space-unlink-todo=more`},
 		{"core/messages.workspace-toolbar", `
 			core/messages.pin=pinned core/messages.refresh=pinned core/messages.new-collaboration=pinned
 			core/messages.settings=pinned core/messages.collaboration-mentions=pinned
-			core/messages.collaboration-quarantine=pinned`, ""},
-		{"core/web-and-document-preview.toolbar", "core/web-and-document-preview.copy-link=more core/web-and-document-preview.open-tab=pinned", ""},
+			core/messages.collaboration-quarantine=pinned core/messages.collaboration-next-round=hidden
+			core/messages.collaboration-chair-advice=hidden core/messages.collaboration-result-links=hidden`, `
+			core/messages.pin=pinned core/messages.refresh=more core/messages.new-collaboration=pinned
+			core/messages.settings=pinned core/messages.collaboration-mentions=pinned
+			core/messages.collaboration-quarantine=pinned core/messages.collaboration-next-round=hidden
+			core/messages.collaboration-chair-advice=hidden core/messages.collaboration-result-links=hidden`},
+		{"core/web-and-document-preview.toolbar", `
+			core/web-and-document-preview.copy-link=more core/web-and-document-preview.open-tab=pinned
+			core/web-and-document-preview.reload=hidden core/web-and-document-preview.outline=hidden
+			core/web-and-document-preview.comments=hidden`, ""},
+		{"core/composer.attachment-preview-tools", `
+			core/composer.attachment-annotate-box=hidden core/composer.attachment-annotate-pen=hidden
+			core/composer.attachment-crop=hidden`, ""},
+		{"core/message.attachment-actions", `
+			core/message.attachment-edit=hidden core/message.attachment-download=hidden
+			core/message.attachment-comment=hidden core/message.attachment-open-in-files=hidden`, ""},
+		{"core/conversation.side-chat-actions", `
+			core/conversation.side-chat-new=hidden core/conversation.side-chat-history=hidden
+			core/conversation.derived-chat-search=hidden core/conversation.derived-chat-filter=hidden`, ""},
+		{"core/conversation.search-topics-and-pins", "core/conversation.pins-share=hidden", ""},
+		{"core/extensions.published-pages-toolbar", `
+			core/extensions.published-refresh=hidden core/extensions.published-filter=hidden
+			core/extensions.published-sign-out=hidden core/extensions.published-delete=hidden`, ""},
+		{"core/knowledge.toolbar", "core/knowledge.search=hidden core/knowledge.filter-kind=hidden", ""},
+		{"core/execution.pool-studio-actions", `
+			core/execution.pool-usage=hidden core/execution.pool-definitions=hidden
+			core/execution.topology-zones=hidden`, ""},
+		{"core/devices.screen-sharing-toolbar", "core/devices.screen-share-mode=hidden", ""},
+		{"core/shell.desktop-and-spatial-chrome", "core/shell.desktop-search=hidden core/shell.split-stage-presets=hidden", ""},
 	} {
 		t.Run(tc.region.String(), func(t *testing.T) {
 			// A shared bucket serves Web regular. Only Web compact can inherit the phone menu defaults.
@@ -168,21 +209,27 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 		{
 			region:  "core/tasks.board-toolbar",
 			android: "board-find=pinned open-detail=pinned open-workspace=hidden",
-			harmony: "board-find=pinned open-detail=pinned",
-			ios:     "board-find=pinned open-detail=pinned",
+			harmony: "board-find=pinned open-detail=pinned create=hidden board-refresh=hidden",
+			ios:     "board-find=pinned open-detail=pinned create=hidden",
+		},
+		{
+			region: "core/tasks.list-toolbar",
+			ios:    "list-complete=hidden list-delete=hidden list-open=hidden",
 		},
 		{
 			region:  "core/tasks.detail-toolbar",
 			android: "done-check=pinned quiet=more delete=more",
-			harmony: "done-check=pinned quiet=pinned delete=pinned open-deliverables=pinned handoff=pinned",
-			ios:     "quiet=more delete=more handoff=pinned",
+			harmony: "add-gate=hidden external-run=hidden done-check=pinned quiet=pinned delete=pinned open-deliverables=pinned handoff=pinned mark-seen=hidden",
+			ios: `
+				add-gate=hidden quiet=more delete=more handoff=pinned edit=hidden rename=hidden
+				link-agent=hidden mark-seen=hidden`,
 		},
 		{
 			region: "core/agents.directory-actions",
 			android: `
 				directory-search=more directory-filters=pinned directory-grouping=pinned directory-sort=more
 				directory-style=more directory-new-agent=pinned directory-terminal-history=more
-				directory-new-in-group=pinned directory-group-actions=more directory-include-hidden=hidden`,
+				directory-new-in-group=pinned directory-group-actions=more directory-include-hidden=hidden directory-bots=hidden`,
 			harmony: `
 				directory-search=more directory-filters=pinned directory-grouping=pinned directory-style=more
 				directory-new-agent=pinned directory-new-in-group=more directory-group-actions=more`,
@@ -210,7 +257,7 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 		{
 			region: "core/agents.worktree-actions",
 			android: `
-				worktree-new-child=more worktree-rename=more worktree-copy-name=more worktree-copy-path=more
+				worktree-new-child=more worktree-project-groups=hidden worktree-rename=more worktree-copy-name=more worktree-copy-path=more
 				worktree-delete=more`,
 			harmony: `
 				worktree-open=more worktree-new-agent=more worktree-new-child=more worktree-rename=more
@@ -281,11 +328,15 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 		{region: "core/overview.header"},
 		{region: "core/schedules.automation-toolbar"},
 		{region: "core/devices.actions"},
-		{region: "core/projects.spaces-actions"},
+		{region: "core/projects.spaces-actions", android: "space-edit-readme=hidden space-archive=hidden"},
 		{region: "core/messages.workspace-toolbar", android: "new-collaboration=hidden collaboration-mentions=hidden"},
 		{region: "core/todos.calendar-options", android: "device-events=hidden"},
 		{region: "core/published.card-actions", android: "manage-data=hidden permanent-delete=hidden"},
 		{region: "core/conversation.delivery-actions", android: "stop-background-and-send=hidden"},
+		{region: "core/conversation.header-overflow", android: `
+			todo-detail=hidden attach-live=hidden side-sessions=hidden resume-terminal=hidden take-over=hidden
+			continue-takeover=hidden review-session=hidden review-session-with=hidden peers=hidden fork-session=hidden`,
+			harmony: "review-session=hidden review-session-with=hidden"},
 	} {
 		t.Run(tc.region.String(), func(t *testing.T) {
 			harmonyRegular := tc.harmony
@@ -425,5 +476,65 @@ func TestAndroidWorkspaceReviewAdoptionIsScoped(t *testing.T) {
 		if got := placementsOn(after.Effective, scope, region, host); !slices.Equal(got, want) {
 			t.Errorf("%s got %v, want %v", scope, got, want)
 		}
+	}
+}
+
+// Android pre-adoption entries must stay visible even after the same shared leaf is adopted and hidden
+// on Web, and adopting a different Android entry must not activate or hide the others (#45619).
+func TestAndroidHeaderOverflowPreAdoptionIsScoped(t *testing.T) {
+	const hub = "example-hub"
+	region := assistantwire.UIPlacementRegionID("core/conversation.header-overflow")
+	attach := assistantwire.UIPlacementID("core/conversation.attach-live")
+	todo := assistantwire.UIPlacementID("core/conversation.todo-detail")
+	owner := assistantwire.UIPlacementOwnerRef{
+		Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: hub, ManagerID: "carrier",
+	}
+
+	// A Web adoption/hide lives in the web scope; an Android adoption of a different entry lives in the
+	// android scope. Neither may activate or hide the unadopted Android pre-adoption entries.
+	layout := assistantwire.UIPlacementLayout{Owner: owner, Revision: "seeded-cross-scope", Baseline: []assistantwire.UIPlacementBucket{
+		{Scope: "web:compact", RegionID: region, Entries: []assistantwire.UIPlacementEntry{
+			hostedPlacement(attach, hidden, "web"),
+		}},
+		{Scope: "android:compact", RegionID: region, Entries: []assistantwire.UIPlacementEntry{
+			hostedPlacement(todo, hidden, "android"),
+		}},
+	}}
+	store := &platformtest.MemStore{}
+	key, original := settingKey(owner), encode(t, layout)
+	store.SetRaw(key, original)
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, nil, nil,
+		WithReleasedCatalog(uiplacementscatalog.DefaultReleasedSource()))
+	get := func() assistantwire.UIPlacementState {
+		return response[assistantwire.UIPlacementState](t,
+			uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPath+"?view="+assistantwire.CapabilityUIPlacementsEntryPresentationV1+"&resolved=android", hub, "full", nil), http.StatusOK)
+	}
+	find := func(buckets []assistantwire.UIPlacementResolvedBucket, scope assistantwire.UIPlacementScope,
+		id assistantwire.UIPlacementID) assistantwire.UIPlacementResolvedEntry {
+		for _, b := range buckets {
+			if b.Scope == scope && b.RegionID == region && b.Mount == "" {
+				for _, e := range b.Entries {
+					if e.ID == id {
+						return e
+					}
+				}
+			}
+		}
+		t.Fatalf("missing %s in %s resolved buckets", id, scope)
+		return assistantwire.UIPlacementResolvedEntry{}
+	}
+
+	got := get()
+	for _, scope := range []assistantwire.UIPlacementScope{"android:compact", "android:regular"} {
+		if e := find(got.Resolved, scope, attach); e.Visibility != more {
+			t.Fatalf("%s attach resolved = %+v, want pre-adoption more despite Web hide", scope, e)
+		}
+	}
+	if e := find(got.Resolved, "android:compact", todo); e.Visibility != hidden {
+		t.Fatalf("android-adopted todo resolved = %+v, want hidden", e)
+	}
+	if raw, _ := store.Raw(key); !bytes.Equal(raw, original) {
+		t.Fatal("resolved read rewrote the stored layout")
 	}
 }

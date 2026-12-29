@@ -1,7 +1,12 @@
 // Pure runtime projection for `core/devices.actions` (#28869 Phase 5-4).
 // Kept minimal because `ConnectionPill` and `AddComputerEntry` sit on the initial Web bundle path.
 import type { PublicPlacements } from "../../lib/ui-placements-client";
-import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import {
+  releasedSpecFromDefaults,
+  resolveRegionPlacements,
+  type ReleasedRegionSpec,
+} from "../../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../../lib/ui-placements-registry";
 import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
@@ -19,7 +24,7 @@ export const devicesActionsPlacementBinding = {
   region: DEVICES_ACTIONS_REGION,
   entries: {
     [DEVICES_VIEW_MODE]: { defaultVisibility: "pinned" as UIPlacementVisibility },
-    [DEVICES_LOAD_DEFINITION]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [DEVICES_LOAD_DEFINITION]: { defaultVisibility: "hidden" as UIPlacementVisibility },
     [DEVICES_ADD_COMPUTER]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [DEVICES_COPY_SETUP]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [DEVICES_SHARE_SETUP]: { defaultVisibility: "pinned" as UIPlacementVisibility },
@@ -35,15 +40,13 @@ const KNOWN_ENTRIES = new Set<string>(ALL_ENTRIES);
 
 const BUNDLED_VISIBILITY: Readonly<Record<DevicesActionsEntryID, UIPlacementVisibility>> = {
   [DEVICES_VIEW_MODE]: "pinned",
-  [DEVICES_LOAD_DEFINITION]: "pinned",
+  [DEVICES_LOAD_DEFINITION]: "hidden",
   [DEVICES_ADD_COMPUTER]: "pinned",
   [DEVICES_COPY_SETUP]: "pinned",
   [DEVICES_SHARE_SETUP]: "pinned",
   [DEVICES_CONNECTION_DETAILS]: "pinned",
   [DEVICES_PAIRED_DEVICES]: "pinned",
 };
-
-const EMPTY_HIDDEN: ReadonlySet<DevicesActionsEntryID> = new Set<DevicesActionsEntryID>();
 
 export interface ProjectedDevicesActions {
   pinned: readonly DevicesActionsEntryID[];
@@ -54,34 +57,39 @@ export interface ProjectedDevicesActions {
 }
 
 const BUNDLED_RESULT: ProjectedDevicesActions = {
-  pinned: ALL_ENTRIES,
+  pinned: ALL_ENTRIES.filter((id) => BUNDLED_VISIBILITY[id] === "pinned"),
   more: [],
-  hidden: EMPTY_HIDDEN,
+  hidden: new Set(ALL_ENTRIES.filter((id) => BUNDLED_VISIBILITY[id] === "hidden")),
   visibility: BUNDLED_VISIBILITY,
 };
+
+export function releasedDevicesActionsSpec(): ReleasedRegionSpec<DevicesActionsEntryID> {
+  return releasedSpecFromDefaults(
+    DEVICES_ACTIONS_REGION,
+    "overflow",
+    ALL_ENTRIES,
+    BUNDLED_VISIBILITY,
+  );
+}
 
 export function projectDevicesActions(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): ProjectedDevicesActions {
   if (!placements) return BUNDLED_RESULT;
-  const bucket = projectUIPlacements(
-    placements.layout,
-    placements.recommendation,
-    webUIPlacementScope(formFactor),
-  ).find((item) => item.region_id === DEVICES_ACTIONS_REGION);
-  if (!bucket) return BUNDLED_RESULT;
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedDevicesActionsSpec());
+  if (!resolved.fromServerResolved && !resolved.hasBucket) return BUNDLED_RESULT;
 
   const rawPinned: DevicesActionsEntryID[] = [];
   const rawMore: DevicesActionsEntryID[] = [];
-  for (const entry of bucket.entries ?? []) {
-    if (!entry.binding?.hosts.includes("web") || !KNOWN_ENTRIES.has(entry.id)) continue;
+  for (const entry of resolved.entries) {
+    if (!KNOWN_ENTRIES.has(entry.id)) continue;
     const id = entry.id as DevicesActionsEntryID;
     if (entry.visibility === "pinned") rawPinned.push(id);
     else if (entry.visibility === "more") rawMore.push(id);
   }
 
-  const cap = bucket.limit !== undefined && bucket.limit >= 0 ? bucket.limit : undefined;
+  const cap = resolved.limit !== undefined && resolved.limit >= 0 ? resolved.limit : undefined;
   const pinned = cap !== undefined ? rawPinned.slice(0, cap) : rawPinned;
   const spilled = cap !== undefined ? rawPinned.slice(cap) : [];
   const more = [...spilled, ...rawMore];
@@ -101,5 +109,5 @@ export function projectDevicesActions(
     hidden.delete(id);
   }
 
-  return { pinned, more, hidden, visibility, limit: bucket.limit };
+  return { pinned, more, hidden, visibility, limit: resolved.limit };
 }

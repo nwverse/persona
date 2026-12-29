@@ -3,7 +3,7 @@
 import "./admission.css";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
-import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
+import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
 import { useStore } from "../../lib/store";
 import { Button, IconButton, Loading, Pill, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -12,6 +12,16 @@ import { scrollBehavior } from "../../ui/stream/motion";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { Group, RowFailed, SettingsHint, settingsInputClass } from "../settings/SettingsParts";
 import { SETTINGS_TOC_REVEAL_EVENT } from "../settings/SettingsToc";
+import { plainErrorText } from "./plain-error-text";
+import {
+  canReloadAdmissionLatest,
+  canStartAdmissionRefresh,
+  initialAdmissionMachineState,
+  shouldApplyAdmissionRead,
+  stepAdmissionMachine,
+  type AdmissionMachineEvent,
+  type AdmissionMachineState,
+} from "./admission-settings-machine";
 import {
   buildValidatedSettings,
   createWindowDraft,
@@ -144,6 +154,10 @@ function defaultProcsForMachine(defaults: AdmissionDefaults, machine?: Admission
   return defaults.max_claude_procs;
 }
 
+function serializeGlobalDraft(global: AdmissionDraft["global"]): string {
+  return serializeDraftForCompare({ global, machines: {} });
+}
+
 function serializeMachineDrafts(machines: AdmissionDraft["machines"]): string {
   return serializeDraftForCompare({ global: emptyMachineDraft(), machines });
 }
@@ -164,36 +178,36 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
   const [view, setView] = useState<AdmissionView | null>(null);
   const [draft, setDraft] = useState<AdmissionDraft>(() => settingsToDraft(null));
   const [savedSnapshot, setSavedSnapshot] = useState<string>(() => serializeDraftForCompare(settingsToDraft(null)));
+  const [savedGlobalSnapshot, setSavedGlobalSnapshot] = useState<string>(() => serializeGlobalDraft(emptyMachineDraft()));
   const [savedMachineSnapshot, setSavedMachineSnapshot] = useState<string>(() => serializeMachineDrafts({}));
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [saveError, setSaveError] = useState("");
-  const [conflict, setConflict] = useState(false);
   const [selectedMachineId, setSelectedMachineId] = useState<string>("");
-
-  const mountedRef = useRef(true);
-  const loadGenRef = useRef(0);
-  const activeAbortRef = useRef<AbortController | null>(null);
+  const [machine, setMachine] = useState<AdmissionMachineState>(() => initialAdmissionMachineState());
+  const machineRef = useRef<AdmissionMachineState>(machine);
   const machineSectionRef = useRef<HTMLDivElement>(null);
   const tabsId = useId();
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      activeAbortRef.current?.abort();
-    };
+  const dispatch = useCallback((event: AdmissionMachineEvent): AdmissionMachineState => {
+    const next = stepAdmissionMachine(machineRef.current, event);
+    machineRef.current = next;
+    setMachine(next);
+    return next;
   }, []);
+
+  const loading = machine.flags.loading;
+  const refreshing = machine.flags.refreshing;
+  const saving = machine.flags.saving;
+  const conflict = machine.conflict;
+  const busy = machine.phase !== "idle";
 
   const applyView = useCallback((next: AdmissionView) => {
     const nextDraft = settingsToDraft(next.settings);
     setView(next);
     setDraft(nextDraft);
     setSavedSnapshot(serializeDraftForCompare(nextDraft));
+    setSavedGlobalSnapshot(serializeGlobalDraft(nextDraft.global));
     setSavedMachineSnapshot(serializeMachineDrafts(nextDraft.machines));
-    setConflict(false);
     setSaveError("");
     setLoadError("");
     setSelectedMachineId((cur) => {
@@ -208,43 +222,59 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
 
   const load = useCallback(
     async (mode: "initial" | "refresh" | "reload") => {
-      activeAbortRef.current?.abort();
       const controller = new AbortController();
-      activeAbortRef.current = controller;
-      const gen = ++loadGenRef.current;
+      const started = dispatch({
+        type: "start",
+        operation: mode,
+        controller,
+        context: { dirty: machineRef.current.dirty },
+      });
+      if (started.active?.controller !== controller) return;
+      const generation = started.generation;
 
-      if (mode === "initial") setLoading(true);
-      else setRefreshing(true);
-      setLoadError("");
-
+      // Keep a previous load error mounted while a retry/refresh is in flight; applyView clears it on success.
       try {
         const next = await fetchAdmissionView(manager, { signal: controller.signal, dedupe: false });
-        if (!mountedRef.current || controller.signal.aborted || gen !== loadGenRef.current) return;
-        applyView(next);
+        const beforeResolve = machineRef.current;
+        const afterResolve = dispatch({ type: "resolve", generation });
+        if (afterResolve === beforeResolve) return;
+        if (shouldApplyAdmissionRead(beforeResolve, mode)) applyView(next);
       } catch (err) {
-        if (!mountedRef.current || controller.signal.aborted || gen !== loadGenRef.current) return;
-        setLoadError(errorText(err));
-      } finally {
-        if (mountedRef.current && gen === loadGenRef.current) {
-          setLoading(false);
-          setRefreshing(false);
-        }
+        const beforeFail = machineRef.current;
+        const afterFail = dispatch({ type: "fail", generation });
+        if (afterFail === beforeFail) return;
+        setLoadError(plainErrorText(err));
       }
     },
-    [manager, applyView],
+    [manager, applyView, dispatch],
   );
 
   useEffect(() => {
+    dispatch({ type: "mount" });
     void load("initial");
-  }, [load]);
+    return () => {
+      const next = stepAdmissionMachine(machineRef.current, { type: "unmount" });
+      machineRef.current = next;
+    };
+  }, [load, dispatch]);
 
   const validation = useMemo(() => buildValidatedSettings(view?.settings, draft), [view?.settings, draft]);
   const dirty = useMemo(() => serializeDraftForCompare(draft) !== savedSnapshot, [draft, savedSnapshot]);
+  const globalDirty = useMemo(
+    () => serializeGlobalDraft(draft.global) !== savedGlobalSnapshot,
+    [draft.global, savedGlobalSnapshot],
+  );
   const machineDirty = useMemo(
     () => serializeMachineDrafts(draft.machines) !== savedMachineSnapshot,
     [draft.machines, savedMachineSnapshot],
   );
+
+  useEffect(() => {
+    dispatch({ type: "sync", dirty });
+  }, [dirty, dispatch]);
+  const globalHasOverrides = machineHasOverrides(draft.global);
   const anyMachineHasOverrides = Object.values(draft.machines).some(machineHasOverrides);
+  const hasGlobalIssues = validation.issues.some((issue) => issue.scope === "global");
   const hasMachineIssues = validation.issues.some((issue) => issue.scope !== "global");
 
   const machineEntries = useMemo(() => {
@@ -265,71 +295,92 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
     ? (draft.machines[activeMachineId] ?? emptyMachineDraft())
     : emptyMachineDraft();
 
-  const updateGlobal = useCallback((updater: (cur: MachineDraft) => MachineDraft) => {
-    setSaveError("");
-    setDraft((prev) => ({ ...prev, global: updater(prev.global) }));
-  }, []);
+  const updateGlobal = useCallback(
+    (updater: (cur: MachineDraft) => MachineDraft) => {
+      if (machineRef.current.phase !== "idle") return;
+      dispatch({ type: "edit" });
+      setSaveError("");
+      setDraft((prev) => ({ ...prev, global: updater(prev.global) }));
+    },
+    [dispatch],
+  );
 
-  const updateMachine = useCallback((machineId: string, updater: (cur: MachineDraft) => MachineDraft) => {
-    setSaveError("");
-    setDraft((prev) => {
-      const current = prev.machines[machineId] ?? emptyMachineDraft();
-      return {
-        ...prev,
-        machines: {
-          ...prev.machines,
-          [machineId]: updater(current),
-        },
-      };
-    });
-  }, []);
+  const updateMachine = useCallback(
+    (machineId: string, updater: (cur: MachineDraft) => MachineDraft) => {
+      if (machineRef.current.phase !== "idle") return;
+      dispatch({ type: "edit" });
+      setSaveError("");
+      setDraft((prev) => {
+        const current = prev.machines[machineId] ?? emptyMachineDraft();
+        return {
+          ...prev,
+          machines: {
+            ...prev.machines,
+            [machineId]: updater(current),
+          },
+        };
+      });
+    },
+    [dispatch],
+  );
 
-  const clearMachineOverrides = useCallback((machineId: string) => {
-    setSaveError("");
-    setDraft((prev) => {
-      const nextMachines = { ...prev.machines };
-      delete nextMachines[machineId];
-      return { ...prev, machines: nextMachines };
-    });
-  }, []);
+  const clearMachineOverrides = useCallback(
+    (machineId: string) => {
+      if (machineRef.current.phase !== "idle") return;
+      dispatch({ type: "edit" });
+      setSaveError("");
+      setDraft((prev) => {
+        const nextMachines = { ...prev.machines };
+        delete nextMachines[machineId];
+        return { ...prev, machines: nextMachines };
+      });
+    },
+    [dispatch],
+  );
 
   const handleDiscard = () => {
-    if (!view || saving) return;
+    if (!view) return;
+    const beforeDiscard = machineRef.current;
+    const afterDiscard = dispatch({ type: "discard" });
+    if (afterDiscard === beforeDiscard) return;
     const reset = settingsToDraft(view.settings);
     setDraft(reset);
     setSavedSnapshot(serializeDraftForCompare(reset));
+    setSavedGlobalSnapshot(serializeGlobalDraft(reset.global));
     setSavedMachineSnapshot(serializeMachineDrafts(reset.machines));
     setSaveError("");
-    setConflict(false);
   };
 
   const handleSave = async () => {
-    if (!view || saving || readOnly || !dirty) return;
+    if (!view || readOnly) return;
     const { settings, issues } = buildValidatedSettings(view.settings, draft);
     if (issues.length > 0) return;
 
-    const gen = ++loadGenRef.current;
     const controller = new AbortController();
-    activeAbortRef.current = controller;
-    setSaving(true);
+    const started = dispatch({
+      type: "start",
+      operation: "save",
+      controller,
+      context: { dirty, readOnly, valid: issues.length === 0 },
+    });
+    if (started.active?.controller !== controller) return;
+    const generation = started.generation;
     setSaveError("");
-    setConflict(false);
 
     try {
       const updated = await saveAdmissionSettings(manager, view.revision, settings, controller.signal);
-      if (!mountedRef.current || controller.signal.aborted || gen !== loadGenRef.current) return;
+      const beforeResolve = machineRef.current;
+      const afterResolve = dispatch({ type: "resolve", generation });
+      if (afterResolve === beforeResolve) return;
       applyView(updated);
       toast(t("settings-admission.saved"), "ok");
     } catch (err) {
-      if (!mountedRef.current || controller.signal.aborted || gen !== loadGenRef.current) return;
-      if (isAdmissionConflictError(err)) {
-        setConflict(true);
-      } else {
-        setSaveError(t("settings-admission.save_failed", { error: errorText(err) }));
-      }
-    } finally {
-      if (mountedRef.current && gen === loadGenRef.current) {
-        setSaving(false);
+      const beforeFail = machineRef.current;
+      const conflictError = isAdmissionConflictError(err);
+      const afterFail = dispatch({ type: "fail", generation, conflict: conflictError });
+      if (afterFail === beforeFail) return;
+      if (!conflictError) {
+        setSaveError(t("settings-admission.save_failed", { error: plainErrorText(err) }));
       }
     }
   };
@@ -344,7 +395,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
     });
   };
 
-  if (loading && !view) {
+  if (loading && !view && !loadError) {
     return (
       <div className="sv2-admission-page px-1 py-4" data-settings-v2-page="automation-admission">
         <Loading />
@@ -359,6 +410,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
           <RowFailed
             text={t("settings-admission.load_failed", { error: loadError })}
             retry={t("settings-admission.refresh")}
+            busy={loading}
             onRetry={() => void load("initial")}
           />
         </Group>
@@ -408,7 +460,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
             tone="secondary"
             icon="retry"
             busy={refreshing}
-            disabled={refreshing}
+            disabled={!canReloadAdmissionLatest(machine)}
             testId="admission-reload-btn"
             onClick={() => void load("reload")}
           >
@@ -428,7 +480,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
             tone="secondary"
             icon="retry"
             busy={refreshing}
-            disabled={refreshing || saving}
+            disabled={!canStartAdmissionRefresh(machine, { dirty })}
             testId="admission-refresh-btn"
             onClick={() => void load("refresh")}
           >
@@ -512,11 +564,13 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
         title={t("settings-admission.section_global")}
         anchor="admission-global"
         footer={t("settings-admission.section_global_footer")}
+        collapsible
+        reveal={globalHasOverrides || globalDirty || hasGlobalIssues}
       >
         <ThresholdFieldsGrid
           scope="global"
           draft={draft.global}
-          disabled={readOnly || saving}
+          disabled={readOnly || busy}
           placeholders={{
             minMemoryGiB: t("settings-admission.default_placeholder", {
               value: formatBytesAsGiB(view.defaults.min_memory_bytes),
@@ -544,7 +598,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
         <WindowListEditor
           scope="global"
           windows={draft.global.windows}
-          disabled={readOnly || saving}
+          disabled={readOnly || busy}
           issues={globalIssues}
           onChange={(windows) => updateGlobal((cur) => ({ ...cur, windows }))}
         />
@@ -575,7 +629,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
                       <Button
                         size="sm"
                         tone="quiet"
-                        disabled={readOnly || saving}
+                        disabled={readOnly || busy}
                         testId="admission-clear-machine-btn"
                         onClick={() => clearMachineOverrides(activeMachineId)}
                       >
@@ -589,7 +643,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
               <ThresholdFieldsGrid
                 scope={`machine-${activeMachineId}`}
                 draft={activeMachineDraft}
-                disabled={readOnly || saving}
+                disabled={readOnly || busy}
                 placeholders={{
                   minMemoryGiB: t("settings-admission.default_placeholder", {
                     value: formatBytesAsGiB(defaultMemoryForMachine(view.defaults, activeMachineMeta?.live)),
@@ -618,7 +672,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
               <WindowListEditor
                 scope={`machine-${activeMachineId}`}
                 windows={activeMachineDraft.windows}
-                disabled={readOnly || saving}
+                disabled={readOnly || busy}
                 issues={machineIssues}
                 onChange={(windows) => updateMachine(activeMachineId, (cur) => ({ ...cur, windows }))}
               />
@@ -647,7 +701,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
           <Button
             size="sm"
             tone="secondary"
-            disabled={!dirty || saving}
+            disabled={!dirty || busy}
             testId="admission-discard-btn"
             onClick={handleDiscard}
           >
@@ -657,7 +711,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
             size="sm"
             tone="primary"
             busy={saving}
-            disabled={!dirty || saving || readOnly || validation.issues.length > 0}
+            disabled={!dirty || busy || readOnly || validation.issues.length > 0}
             testId="admission-save-btn"
             onClick={() => void handleSave()}
           >

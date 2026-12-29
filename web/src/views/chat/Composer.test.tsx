@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 // Pictures stay with their conversation. Their object URLs are freed when the pictures are discarded or sent.
+import { placeEntries } from "../../test/placed-entries";
 import { pinDraftPreview } from "../../test/composer-placements";
 import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -314,6 +315,7 @@ describe("inline selection comment images", () => {
   });
 
   it("picks an image, keeps its preview when reopening the draft, and revokes removed and cancelled previews", async () => {
+    placeEntries({ "core/message.selection-add-image": "pinned" });
     renderChat();
     await comment();
     attach(screenshot());
@@ -354,6 +356,7 @@ describe("inline selection comment images", () => {
   });
 
   it("sends composer images first and numbers each comment's images in payload order", async () => {
+    placeEntries({ "core/message.selection-add-image": "pinned" });
     const onSend = vi.fn(async (_m: Outgoing) => true);
     renderChat(onSend);
     putImage(key);
@@ -1461,7 +1464,7 @@ describe("the / palette", () => {
     typeInto("/co");
     await until(() => expect(rows()).toEqual(["compact", "context"]));
     typeInto("/");
-    expect(rows()).toHaveLength(10); // with /workflows (#5421) and /permissions (#6476)
+    expect(rows()).toHaveLength(11); // with /workflows (#5421), /permissions (#6476), and /goal
     expect(palette()!.textContent).not.toContain("Esc");
   });
 
@@ -1476,6 +1479,17 @@ describe("the / palette", () => {
     key("Enter");
     expect(box().value).toBe("/compact");
     expect(palette()).toBeNull();
+  });
+
+  it("fills '/goal ' without sending when /goal is picked from the palette", async () => {
+    const onSend = vi.fn(async () => true);
+    render("p", onSend);
+    typeInto("/go");
+    await until(() => expect(rows()).toEqual(["goal"]));
+    key("Enter");
+    expect(box().value).toBe("/goal ");
+    expect(palette()).toBeNull();
+    expect(onSend).not.toHaveBeenCalled();
   });
 
   it("Tab picks too, and a text command puts its words in the box", async () => {

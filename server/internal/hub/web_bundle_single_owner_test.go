@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 )
 
 func TestWebBundleSingleOwnerAPI(t *testing.T) {
@@ -122,7 +123,7 @@ func TestWebBundleSingleOwnerAPI(t *testing.T) {
 	for _, kind := range []string{"link", "peer", "pair", "master", "manager", "extension"} {
 		refused[kind], _ = makeDevice(roleFull, kind)
 	}
-	for _, role := range []string{roleScoped, roleExtension, rolePeer, roleAnswer, roleLink} {
+	for _, role := range []string{roleScoped, roleExtension, federation.RolePeer, roleAnswer, roleLink} {
 		refused[role+" role"], _ = makeDevice(role, "other")
 	}
 	assertRefused := func(method, path, token string) {
@@ -153,13 +154,9 @@ func TestWebBundleSingleOwnerAPI(t *testing.T) {
 		if resp.Code != http.StatusForbidden || !strings.Contains(resp.Body.String(), extwire.CodeWebBundleOwner) {
 			t.Fatalf("forwarded member request: got %d %s", resp.Code, resp.Body.String())
 		}
-		h.mesh.mu.Lock()
-		h.mesh.running, h.mesh.group.Center = true, "fixture-other-center"
-		h.mesh.mu.Unlock()
+		h.peerComponent().SetRunningGroup(true, federation.Group{Center: "fixture-other-center"})
 		defer func() {
-			h.mesh.mu.Lock()
-			h.mesh.running, h.mesh.group.Center = false, ""
-			h.mesh.mu.Unlock()
+			h.peerComponent().SetRunningGroup(false, federation.Group{})
 		}()
 		assertRefused(http.MethodGet, ownerPath, deviceToken)
 		assertRefused(http.MethodGet, ownerPath, h.cfg.Token)

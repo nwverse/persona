@@ -12,7 +12,7 @@ import { RpcError } from '../../runtime-sdk/index.js'
 import { MCP_SERVER_NAMES } from '../../runtime-sdk/lib/compat.js'
 import { AgyAcpClient } from '../lib/acp.js'
 import { toPersonaId } from '../lib/map.js'
-import { createAgyRuntime } from '../lib/runtime.js'
+import { createAgyRuntime } from './fast-timing.mjs'
 import { unknownOutcomeText } from '../lib/work-progress.js'
 
 const FAKE = fileURLToPath(new URL('./fake-acp-cancel.mjs', import.meta.url))
@@ -377,7 +377,7 @@ test('queue edits preserve photos and send-now cancels just the active prompt', 
 })
 
 for (const failPreparation of [false, true]) {
-  test(`send-now skips a preparing turn and ${failPreparation ? 'reports a successor preparation error' : 'starts the queued prompt'}`, async (t) => {
+  test(`send-now goes ahead of a preparing turn and ${failPreparation ? 'reports a successor preparation error' : 'starts the queued prompt, then the one it cut'}`, async (t) => {
     const { n, record, start } = await agyRuntime(t)
     const session_id = await start()
     const gate = Promise.withResolvers()
@@ -401,16 +401,39 @@ for (const failPreparation of [false, true]) {
     }
 
     const row = () => n.last('runtime.sessions')?.sessions.find((session) => session.session_id === session_id)
+    const prompts = () => received(record).filter((call) => call.method === 'session/prompt').map((call) => call.params.prompt[0].text)
     if (failPreparation) {
       await until('successor preparation error published', () => row()?.turn_error === 'Queued turn could not load its session', SLOW)
+      assert.deepEqual(row().queued, ['reply', 'hold'])
     } else {
-      await until('queued prompt completes', () => row()?.last_text === 'Finished.', SLOW)
+      await until('the prompt that was cut before it was written follows', () => prompts().length === 2, SLOW)
     }
-    assert.equal(loads, 2)
-    const prompts = received(record).filter((call) => call.method === 'session/prompt')
-    assert.deepEqual(prompts.map((call) => call.params.prompt), failPreparation ? [] : [[{ type: 'text', text: 'reply' }]])
+    assert.equal(loads, failPreparation ? 2 : 3)
+    assert.deepEqual(prompts(), failPreparation ? [] : ['reply', 'hold'])
   })
 }
+
+test('requests that wait after a cut go out in their order', async () => {
+  const client = new AgyAcpClient({ agyBin: '/usr/bin/false', log() {} })
+  const sent = new Map()
+  client.notify = () => {}
+  client.call = async (_, { sessionId, prompt }) => { sent.set(sessionId, (sent.get(sessionId) ?? '') + prompt) }
+  await Promise.all(Array.from({ length: 300 }, async (_, i) => {
+    const id = `s${i}`, waits = [], later = ms => new Promise(resolve => setTimeout(resolve, ms)), at = performance.now()
+    client.cancel(id)
+    if (i % 3 === 0) setTimeout(() => client.cancel(id), i % 50)
+    for (const text of ['A', 'B', 'C', 'D']) {
+      waits.push(client.prompt(id, text))
+      await later((i * 7) % 45)
+    }
+    await Promise.all(waits)
+    assert.equal(sent.get(id), 'ABCD')
+    assert.ok(performance.now() - at >= 95)
+  }))
+  const at = performance.now()
+  await client.prompt('never cut', 'A')
+  assert.ok(performance.now() - at < 50)
+})
 
 test('start with empty image entries opens an idle session without prompting', async (t) => {
   const { n, record, idle } = await agyRuntime(t)
@@ -1239,6 +1262,30 @@ test('permission cards forward always_label, honor always responses, and never s
     const row = () => n.last('runtime.sessions')?.sessions.find((s) => s.session_id === pid)
     await until('clarification answer completed', () => row()?.last_text === 'Finished.', SLOW)
     assert.equal(row()?.turn_error, undefined)
+  })
+
+  await t.test('supervisor permissions keep allows quiet and deliver the attributed denial once', async (t) => {
+    const { n, record, start, replied } = await agyRuntime(t)
+    const toolCall = { name: 'run_command', rawInput: { CommandLine: 'pwd' } }
+    const reason = 'Use the saved report.'
+    const receipt = 'The supervising conversation declined. Feedback: ' + reason
+    let calls = 0
+    n.resolve = () => ++calls <= 2
+      ? { allow: true, answered_by: 'assistant', receipt_message: 'The supervisor allowed this call.' }
+      : { allow: false, answered_by: 'assistant', message: reason, reason, receipt_message: receipt }
+    const spec = {
+      asks: ['first', 'second', 'third'].map(toolCallId => ({ toolCallId, toolCall })),
+      options: fullOptions,
+      endOnAnswer: true,
+      followUps: [{ reply: 'Understood.' }],
+    }
+    const pid = await start(`ask-full ${JSON.stringify(spec)}`)
+    await until('three permissions answered', () => permissionAnswers(record).length === 3, SLOW)
+    await until('reviewer feedback received', () => replied(pid, 'Understood.'), SLOW)
+    const prompts = received(record).filter(m => m.method === 'session/prompt')
+    assert.equal(prompts.length, 2)
+    assert.deepEqual(prompts[1].params.prompt, [{ type: 'text', text: autoContinue + '（没有执行）' + receipt }])
+    assert.equal(n.last('runtime.sessions')?.sessions.find(s => s.session_id === pid)?.queued, undefined)
   })
 
   await t.test('explicit deny with owner note delivers refusal follow-up after turn ends while plain denies do not', async (t) => {

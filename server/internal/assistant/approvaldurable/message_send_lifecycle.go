@@ -12,6 +12,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -771,13 +772,17 @@ func (c *Component) WithdrawLive(ctx context.Context, id string, ix proto.Intera
 			if err != nil {
 				return false, db.PreparedApprovalLifecycle{}, false, err
 			}
-			if found && (state != db.PreparedApprovalPending || !expiresAt.After(now)) {
-				return false, db.PreparedApprovalLifecycle{InteractionID: id, CreatedAt: createdAt, ExpiresAt: expiresAt, State: state, Envelope: env}, true, nil
-			}
-			if found {
+			sameOcc := ix.CreatedAt.IsZero() || sameTimestampMicro(createdAt, ix.CreatedAt)
+			if found && sameOcc {
+				if state != db.PreparedApprovalPending || (!expiresAt.IsZero() && !expiresAt.After(now)) {
+					return false, db.PreparedApprovalLifecycle{InteractionID: id, CreatedAt: createdAt, ExpiresAt: expiresAt, State: state, Envelope: env}, true, nil
+				}
 				writeCtx, wCancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
-				_ = st.FinishPreparedApproval(writeCtx, id, createdAt, db.PreparedApprovalCancelled)
+				finErr := st.FinishPreparedApproval(writeCtx, id, createdAt, db.PreparedApprovalCancelled)
 				wCancel()
+				if finErr != nil {
+					return false, db.PreparedApprovalLifecycle{}, false, finErr
+				}
 			}
 		}
 	}
@@ -798,6 +803,9 @@ func (c *Component) AuthorizeMessageSendWithdraw(
 		return db.PreparedApprovalLifecycle{}, false, nil, err
 	}
 	if hasRow && !MessageSendDurableRow(row) {
+		return db.PreparedApprovalLifecycle{}, false, nil, fmt.Errorf("interaction %s is not an ask_user or message_send card; only the user can decide it", id)
+	}
+	if liveIx != nil && !MessageSendOwnCard(*liveIx) {
 		return db.PreparedApprovalLifecycle{}, false, nil, fmt.Errorf("interaction %s is not an ask_user or message_send card; only the user can decide it", id)
 	}
 	if liveIx == nil && !hasRow {
@@ -1014,7 +1022,7 @@ func (c *Component) WithdrawMessageSend(
 	aliases func(string) []string,
 	liveIx *proto.Interaction,
 	releaseAdmission func(),
-	acquireLive func() (action string, ix proto.Interaction, hasDurable bool, wait <-chan struct{}, commit func(), rollback func()),
+	p ResolvePort,
 	abortJournal func(context.Context, proto.Interaction),
 	onNonLiveFinalized func(proto.Interaction, proto.Resolution),
 ) (string, error) {
@@ -1023,11 +1031,12 @@ func (c *Component) WithdrawMessageSend(
 		return "", err
 	}
 	for {
-		action, ix, hasDurable, wait, commit, rollback := acquireLive()
-		switch action {
-		case "none":
+		held := p.Cards().HoldToWithdraw(id)
+		wait := held.Wait()
+		switch held.Found() {
+		case cardbook.WithdrawNone:
 			return c.WithdrawNonLiveMessageSend(ctx, id, reason, rec, time.Now().UTC(), abortJournal, onNonLiveFinalized)
-		case "settled":
+		case cardbook.WithdrawSettled:
 			if releaseAdmission != nil {
 				releaseAdmission()
 			}
@@ -1056,20 +1065,18 @@ func (c *Component) WithdrawMessageSend(
 				rowPtr = &row
 			}
 			return c.ClassifyEndedMessageSend(ctx, id, rowPtr, rec, time.Now().UTC())
-		case "wait":
+		case cardbook.WithdrawWait:
 			select {
 			case <-wait:
 			case <-ctx.Done():
 				return "", ctx.Err()
 			}
-		case "owner_engaged":
+		case cardbook.WithdrawEngaged:
 			return FormatWithdrawOutcome(id, WithdrawStatusOwnerEngaged, "", "", false), nil
-		case "fenced":
-			won, casRow, casFound, casErr := c.WithdrawLive(ctx, id, ix, hasDurable, reason, time.Now().UTC())
+		case cardbook.WithdrawHeld:
+			won, casRow, casFound, casErr := c.WithdrawLive(ctx, id, held.Interaction(), held.Durable(), reason, time.Now().UTC())
 			if casErr != nil || !won {
-				if rollback != nil {
-					rollback()
-				}
+				p.Cards().KeepAsked(held)
 				if casErr != nil {
 					return "", casErr
 				}
@@ -1079,10 +1086,9 @@ func (c *Component) WithdrawMessageSend(
 				}
 				return c.ClassifyEndedMessageSend(ctx, id, rowPtr, rec, time.Now().UTC())
 			}
-			c.ClearCardNotice(id, ix.CreatedAt)
-			if commit != nil {
-				commit()
-			}
+			c.ClearCardNotice(id, held.Interaction().CreatedAt)
+			card := p.Cards().WithdrawNow(held, WithdrawnPreparedOutcomeText(id, reason))
+			_ = ResolveFlow{}.Publish(p, card, "cancelled")
 			return FormatWithdrawOutcome(id, WithdrawStatusWithdrawn, reason, "", false), nil
 		default:
 			return "", fmt.Errorf("interaction %s is not a withdrawable message_send card", id)

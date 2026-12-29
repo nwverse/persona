@@ -15,7 +15,7 @@ import { SUPERVISE_PURPOSE } from "../../lib/background-supervisor";
 import { api, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { applyAssistantDictationConfig, type DictationMode } from "../../lib/dictation-config";
 import type { HubExtension } from "../../lib/extensions";
-import { MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
+import { MANAGER_HEADER, sameManager, shownManager, useKnownDefault } from "../../lib/manager-choice";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
 import { WORKSPACE_NAMING_VERSION } from "../../lib/workspace-naming";
 import { mainRuntimeDetails, type MainExecution } from "../../lib/main-runtime";
@@ -32,11 +32,13 @@ import { aboutMeSaves } from "./about-me-saves";
 import { memoryEntries, type MemoryEntry, type MemoryFile } from "../../lib/memory";
 import { navigate } from "../../lib/router";
 import { momentLabel, upcoming, type Task } from "../../lib/routines";
-import { refreshAssistant, useStore } from "../../lib/store";
+import { patchAssistant, refreshAssistant, useStore } from "../../lib/store";
+import { useManagerTaskContracts } from "../../lib/todos-split";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Disclosure, Group, Pill, Row, settingsFieldClass, settingsInputClass, Switch, SettingMetaBadge } from "./SettingsParts";
 import { MeetingGlossaryRow, MeetingServiceRow } from "./MeetingTranscriptionRows";
+import { hasMeetingCompanionFields, MeetingCompanionRows, type MeetingCompanionPatch } from "./MeetingCompanionRows";
 import { SettingsChapter } from "./SettingsToc";
 import { SkillsGroup } from "./Skills";
 import { lazyPage } from "../../lib/lazy-page";
@@ -50,7 +52,7 @@ import { DirectionNotes, directionNotesDeps } from "./DirectionNotes";
 import { PageBoundary } from "../PageBoundary";
 import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPolicy } from "./OrchestrationPolicyControl";
 import { hasPromptSlim, PromptSlimRows, promptSlimOf, type PromptSlimField, type PromptSlimInfo } from "./PromptSlimSwitches";
-import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow } from "./WorkspaceCleanupRetention";
+import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow, type WorkspaceCleanupPolicyPatch } from "./WorkspaceCleanupRetention";
 import { ParkWatchAutoApprove } from "./ParkWatchAutoApprove";
 import { WatchStallSettings } from "./WatchStallSettings";
 import { SupervisionDigestRows, supportsSupervisionDigest, type SupervisionDigestPatch } from "./SupervisionDigestRows";
@@ -97,7 +99,10 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   start_requested_tasks?: boolean;
   workspace_naming_version?: string;
   task_workspace_preference?: "prefer-existing" | "prefer-new";
+  agent_reply_wake_default?: "immediate" | "deferred" | "none";
   workspace_cleanup_retention?: string;
+  workspace_reclaim_on_pr_merged?: boolean;
+  workspace_reclaim_on_archive?: boolean;
   /** "Fold background rounds" (#4314, docs/assistant/assistant.md "Background rounds"): on by default; unset from a hub before it (on). */
   main_background_folded?: boolean;
   /** "Show scheduled task chats" in the sidebar's Recent (#8324): off by default, one value for all of the user's
@@ -111,6 +116,10 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   meeting_transcription_extension?: string;
   meeting_glossary?: string[];
   meeting_transcription_ready?: boolean;
+  meeting_live_explainer?: boolean;
+  meeting_live_explainer_context?: string;
+  meeting_private_ask_enabled?: boolean;
+  meeting_private_ask_mode?: string;
   /** The reminders while a meeting records (#22603): minutes (0: never) and the auto-end; only from a hub that has them. */
   meeting_quiet_minutes?: number;
   meeting_limit_minutes?: number;
@@ -150,8 +159,6 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
    *  default; unset from a hub before it. */
   inbox_todo_forward?: boolean;
   /** Unified Integrations & Extensions Labs trial (#14802): off by default; unset from a hub before it. */
-  /** Modular Task Kernel Labs trial (#19908): off by default; unset from a hub before it. */
-  tasks_kernel?: boolean;
   /** "The main chat supervises its own tasks" (#4927, #5082, docs/assistant/unified-entry.md "Background supervisor"):
    *  off by default, which means the built-in background supervisor follows up the tasks no leader supervises; unset
    *  from a hub before it. */
@@ -185,6 +192,8 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   /** Days a closed session stays listed before it archives itself (#3618, docs/assistant/todos.md "Closed sessions
    *  archive themselves"): 0 is never, at most 3650; unset from a hub before it. */
   archive_closed_days?: number;
+  keep_open_pr_sessions?: boolean;
+  archive_merged_pr_hours?: number;
   /** "Suggest the next message" (#4644, docs/assistant/assistant.md "Next-message suggestions"): off by default; unset
    *  from a hub before it. */
   next_suggestions?: boolean;
@@ -209,12 +218,16 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   /** Consolidate durable preferences and explicit corrections from the idle main chat into dreaming.md (#18472):
    *  off by default (or follows manager.json); unset from a hub before it. */
   memory_dreaming?: boolean;
+  /** Show per-turn automatically injected reference memories above assistant replies (default true). */
+  memory_turn_display?: boolean;
   /** "Follow-up messages while replying" (#3278, #23266): false = queue (default), true = send immediately; omitted on older hubs. */
   interject_background?: boolean;
 }
 
 /** `archive_closed_days`' upper bound, the hub's (assistant/profile_write.go). */
 const MAX_ARCHIVE_DAYS = 3650;
+/** `archive_merged_pr_hours`' upper bound, the hub's (assistant/profile_write.go). */
+const MAX_MERGED_PR_HOURS = 8760;
 /** `idle_close_hours`' upper bound, the hub's (assistant/tasks_idle.go). */
 const MAX_IDLE_HOURS = 8760;
 /** `done_close_minutes`' upper bound, one year in minutes. */
@@ -306,7 +319,8 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const loadGeneration = useRef(0);
   const timezone = useAssistantTimezone(manager, scopedApi, setInfo);
   const githubAuthStatus = useDeliveryGateAuthStatus(manager, info, scopedApi);
-  const workspaceSettingsInModule = info?.tasks_kernel === true && moduleOn("task-workspace", undefined, manager);
+  const taskContracts = useManagerTaskContracts(manager);
+  const workspaceSettingsInModule = taskContracts && moduleOn("task-workspace", undefined, manager);
   const taskWorkspaceHref = integrationHref({ kind: "builtin_module", id: "task-workspace" }, manager);
   const [dictationBusy, setDictationBusy] = useState(false);
   const [speechServices, setSpeechServices] = useState<HubExtension[]>([]);
@@ -387,6 +401,19 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const [permissionBusy, setPermissionBusy] = useState(false);
   const [readonlyBusy, setReadonlyBusy] = useState(false);
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
+  const [replyWakeBusy, setReplyWakeBusy] = useState(false);
+  const setReplyWakeDefault = async (value: "immediate" | "deferred" | "none") => {
+    setReplyWakeBusy(true);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { agent_reply_wake_default: value } });
+      if (r.manager !== manager || r.agent_reply_wake_default !== value) {
+        throw new Error(t("settings-assistantsettings.reply_wake_unconfirmed"));
+      }
+      setInfo((i) => i ? { ...i, agent_reply_wake_default: r.agent_reply_wake_default } : i);
+    } catch (e) {
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally { setReplyWakeBusy(false); }
+  };
   const [workspaceRetentionBusy, setWorkspaceRetentionBusy] = useState(false);
   const setWorkspacePreference = async (value: "prefer-existing" | "prefer-new") => {
     setWorkspaceBusy(true);
@@ -414,6 +441,28 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     } catch (e) {
       if (!mountedRef.current) return;
       setInfo((i) => i ? { ...i, workspace_cleanup_retention: previous } : i);
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      if (mountedRef.current) setWorkspaceRetentionBusy(false);
+    }
+  };
+  const setWorkspaceCleanupPolicy = async (patch: WorkspaceCleanupPolicyPatch) => {
+    if (!info || info.manager !== manager || workspaceRetentionBusy) return;
+    const key = "workspace_reclaim_on_pr_merged" in patch ? "workspace_reclaim_on_pr_merged" : "workspace_reclaim_on_archive";
+    const value = patch[key as keyof WorkspaceCleanupPolicyPatch];
+    const previous = info[key];
+    setWorkspaceRetentionBusy(true);
+    setInfo((i) => (i ? { ...i, ...patch } : i));
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
+      if (!mountedRef.current) return;
+      if (r.manager !== manager || r[key] !== value) {
+        throw new Error(t("settings-assistantsettings.workspace_reclaim_policy_unconfirmed"));
+      }
+      setInfo((i) => (i ? { ...i, [key]: r[key] } : i));
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setInfo((i) => (i ? { ...i, [key]: previous } : i));
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally {
       if (mountedRef.current) setWorkspaceRetentionBusy(false);
@@ -630,6 +679,47 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     } catch (e) {
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setMeetingBusy(false); }
+  };
+
+  const [meetingCompanionBusy, setMeetingCompanionBusy] = useState(false);
+  const saveMeetingCompanion = async (patch: MeetingCompanionPatch): Promise<boolean> => {
+    setMeetingCompanionBusy(true);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
+      if (r.manager !== manager) throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed"));
+      if (patch.meeting_live_explainer !== undefined && r.meeting_live_explainer !== patch.meeting_live_explainer) {
+        throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed"));
+      }
+      if (
+        patch.meeting_live_explainer_context !== undefined &&
+        (r.meeting_live_explainer_context ?? "") !== patch.meeting_live_explainer_context
+      ) {
+        throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed"));
+      }
+      if (patch.meeting_private_ask_enabled !== undefined && r.meeting_private_ask_enabled !== patch.meeting_private_ask_enabled) {
+        throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed"));
+      }
+      if (patch.meeting_private_ask_mode !== undefined && r.meeting_private_ask_mode !== patch.meeting_private_ask_mode) {
+        throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed"));
+      }
+      setInfo((i) =>
+        i
+          ? {
+              ...i,
+              meeting_live_explainer: r.meeting_live_explainer,
+              meeting_live_explainer_context: r.meeting_live_explainer_context,
+              meeting_private_ask_enabled: r.meeting_private_ask_enabled,
+              meeting_private_ask_mode: r.meeting_private_ask_mode,
+            }
+          : i,
+      );
+      return true;
+    } catch (e) {
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      return false;
+    } finally {
+      setMeetingCompanionBusy(false);
+    }
   };
 
   const [standingBusy, setStandingBusy] = useState(false);
@@ -913,6 +1003,25 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     }
   };
 
+  const [turnDisplayBusy, setTurnDisplayBusy] = useState(false);
+  const setMemoryTurnDisplay = async (on: boolean) => {
+    const before = info?.memory_turn_display;
+    setTurnDisplayBusy(true);
+    setInfo((i) => (i ? { ...i, memory_turn_display: on } : i));
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { memory_turn_display: on } });
+      if (r.manager !== manager || r.memory_turn_display !== on) throw new Error(t("settings-assistantsettings.memory_turn_display_unconfirmed"));
+      setInfo((i) => (i ? { ...i, memory_turn_display: r.memory_turn_display } : i));
+      if (sameManager(manager, shownManager())) patchAssistant({ memory_turn_display: r.memory_turn_display });
+      void Promise.resolve(refreshAssistant()).catch(() => {});
+    } catch (e) {
+      setInfo((i) => (i && typeof before === "boolean" ? { ...i, memory_turn_display: before } : i));
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      setTurnDisplayBusy(false);
+    }
+  };
+
   const [rotationBusy, setRotationBusy] = useState(false);
   const setRotation = async (field: RotationField, value: boolean | number) => {
     const before = info?.[field];
@@ -944,16 +1053,16 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
 
   const [agentsBusy, setAgentsBusy] = useState(false);
   // One field of the Agents group (#3617, #3618, #4293, #5082, #12492): shown as chosen at once, taken back with the reason when the hub refuses.
-  const setAgents = async (patch: { agent_tasks: boolean } | { close_ended_terminals: boolean } | { inbox_signals: boolean } | { inbox_todo_forward: boolean } | { main_supervises_own_tasks: boolean } | { archive_closed_days: number } | { idle_close_hours: number } | { done_close_minutes: number }) => {
+  const setAgents = async (patch: { agent_tasks: boolean } | { close_ended_terminals: boolean } | { inbox_signals: boolean } | { inbox_todo_forward: boolean } | { main_supervises_own_tasks: boolean } | { archive_closed_days: number } | { keep_open_pr_sessions: boolean } | { archive_merged_pr_hours: number } | { idle_close_hours: number } | { done_close_minutes: number }) => {
     const before = info;
     setAgentsBusy(true);
     setInfo((i) => (i ? { ...i, ...patch } : i));
     try {
       const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
       // what the hub saved, when it says
-      setInfo((i) => (i ? { ...i, agent_tasks: r.agent_tasks ?? i.agent_tasks, close_ended_terminals: r.close_ended_terminals ?? i.close_ended_terminals, inbox_signals: r.inbox_signals ?? i.inbox_signals, inbox_todo_forward: r.inbox_todo_forward ?? i.inbox_todo_forward, main_supervises_own_tasks: r.main_supervises_own_tasks ?? i.main_supervises_own_tasks, archive_closed_days: r.archive_closed_days ?? i.archive_closed_days, idle_close_hours: r.idle_close_hours ?? i.idle_close_hours, done_close_minutes: r.done_close_minutes ?? i.done_close_minutes } : i));
+      setInfo((i) => (i ? { ...i, agent_tasks: r.agent_tasks ?? i.agent_tasks, close_ended_terminals: r.close_ended_terminals ?? i.close_ended_terminals, inbox_signals: r.inbox_signals ?? i.inbox_signals, inbox_todo_forward: r.inbox_todo_forward ?? i.inbox_todo_forward, main_supervises_own_tasks: r.main_supervises_own_tasks ?? i.main_supervises_own_tasks, archive_closed_days: r.archive_closed_days ?? i.archive_closed_days, keep_open_pr_sessions: r.keep_open_pr_sessions ?? i.keep_open_pr_sessions, archive_merged_pr_hours: r.archive_merged_pr_hours ?? i.archive_merged_pr_hours, idle_close_hours: r.idle_close_hours ?? i.idle_close_hours, done_close_minutes: r.done_close_minutes ?? i.done_close_minutes } : i));
     } catch (e) {
-      setInfo((i) => (i && before ? { ...i, agent_tasks: before.agent_tasks, close_ended_terminals: before.close_ended_terminals, inbox_signals: before.inbox_signals, inbox_todo_forward: before.inbox_todo_forward, main_supervises_own_tasks: before.main_supervises_own_tasks, archive_closed_days: before.archive_closed_days, idle_close_hours: before.idle_close_hours, done_close_minutes: before.done_close_minutes } : i));
+      setInfo((i) => (i && before ? { ...i, agent_tasks: before.agent_tasks, close_ended_terminals: before.close_ended_terminals, inbox_signals: before.inbox_signals, inbox_todo_forward: before.inbox_todo_forward, main_supervises_own_tasks: before.main_supervises_own_tasks, archive_closed_days: before.archive_closed_days, keep_open_pr_sessions: before.keep_open_pr_sessions, archive_merged_pr_hours: before.archive_merged_pr_hours, idle_close_hours: before.idle_close_hours, done_close_minutes: before.done_close_minutes } : i));
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally {
       setAgentsBusy(false);
@@ -1027,6 +1136,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const hasMeetingsOrRecordings =
     typeof info?.dictation_transcription_mode === "string" || typeof info?.meeting_attendance_default === "string" ||
     typeof info?.meeting_transcription_extension === "string" || Array.isArray(info?.meeting_glossary) ||
+    hasMeetingCompanionFields(info) ||
     (typeof info?.recording_text_days === "number" && typeof info.recording_audio_days === "number") ||
     typeof info?.recording_days === "number";
   const cacheKeepaliveCustomized = info?.cache_keepalive === true ||
@@ -1194,10 +1304,29 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
             <option value="prefer-new">{t("settings-assistantsettings.workspace_prefer_new")}</option>
           </select>
         </Row>
+        {info?.agent_reply_wake_default && (
+          <Row label={t("settings-assistantsettings.reply_wake_default")} hint={t("settings-assistantsettings.reply_wake_default_hint")} wrapHint stackOnNarrow anchor="reply-wake-default">
+            <select aria-label={t("settings-assistantsettings.reply_wake_default")}
+              value={info.agent_reply_wake_default}
+              disabled={!info || info.manager !== manager || replyWakeBusy}
+              className={cx(settingsFieldClass, "w-full sm:w-auto")}
+              onChange={(e) => void setReplyWakeDefault(e.target.value as "immediate" | "deferred" | "none")}>
+              <option value="immediate">{t("settings-assistantsettings.reply_wake_immediate")}</option>
+              <option value="deferred">{t("settings-assistantsettings.reply_wake_deferred")}</option>
+              <option value="none">{t("settings-assistantsettings.reply_wake_none")}</option>
+            </select>
+          </Row>
+        )}
         <WorkspaceCleanupRetentionRow
           value={info?.workspace_cleanup_retention}
+          reclaimOnPRMerged={info?.workspace_reclaim_on_pr_merged}
+          reclaimOnArchive={info?.workspace_reclaim_on_archive}
           disabled={!info || info.manager !== manager || workspaceRetentionBusy}
+          policyDisabled={!info || info.manager !== manager || workspaceRetentionBusy}
+          manager={manager}
+          machines={machines}
           onChange={(val) => void setWorkspaceCleanupRetention(val)}
+          onPolicyChange={(patch) => void setWorkspaceCleanupPolicy(patch)}
         />
         <TaskTrust manager={manager} machineName={(id) => machines.find((machine) => machine.id === id)?.name || id} />
       </Group>
@@ -1251,7 +1380,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
       )}
 
       {/* Everyday Agent follow-up and retention. Internal supervision and orchestration controls live below in Advanced automation. */}
-      {(supportsAgentAutoNaming(info) || typeof info?.agent_tasks === "boolean" || typeof info?.close_ended_terminals === "boolean" || agentCardSupervision !== undefined || typeof info?.inbox_signals === "boolean" || typeof info?.inbox_todo_forward === "boolean" || typeof info?.idle_close_hours === "number" || typeof info?.done_close_minutes === "number" || typeof info?.archive_closed_days === "number") && info && (
+      {(supportsAgentAutoNaming(info) || typeof info?.agent_tasks === "boolean" || typeof info?.close_ended_terminals === "boolean" || agentCardSupervision !== undefined || typeof info?.inbox_signals === "boolean" || typeof info?.inbox_todo_forward === "boolean" || typeof info?.idle_close_hours === "number" || typeof info?.done_close_minutes === "number" || typeof info?.archive_closed_days === "number" || typeof info?.keep_open_pr_sessions === "boolean" || typeof info?.archive_merged_pr_hours === "number") && info && (
         <Group anchor="agents" title={t("settings-assistantsettings.agents_title")}>
           {supportsAgentAutoNaming(info) && <AgentAutoNaming info={info} manager={manager} owner={owner}
             onSaved={(patch) => setInfo((current) => current ? { ...current, ...patch } : current)} />}
@@ -1331,6 +1460,17 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
             <Row label={t("settings-assistantsettings.archive_closed")} hint={t("settings-assistantsettings.archive_closed_hint")} wrapHint>
               <IntegerSettingField value={info.archive_closed_days} disabled={agentsBusy} label={t("settings-assistantsettings.archive_closed")} onCommit={(days) => void setAgents({ archive_closed_days: days })} />
               <span className="whitespace-nowrap">{t("settings-assistantsettings.archive_closed_unit")}</span>
+            </Row>
+          )}
+          {typeof info.keep_open_pr_sessions === "boolean" && (
+            <Row label={t("settings-assistantsettings.keep_open_pr_sessions")} hint={t("settings-assistantsettings.keep_open_pr_sessions_hint")} wrapHint>
+              <Switch on={info.keep_open_pr_sessions} onChange={(on) => void setAgents({ keep_open_pr_sessions: on })} disabled={agentsBusy} label={t("settings-assistantsettings.keep_open_pr_sessions")} />
+            </Row>
+          )}
+          {typeof info.archive_merged_pr_hours === "number" && (
+            <Row label={t("settings-assistantsettings.archive_merged_pr")} hint={t("settings-assistantsettings.archive_merged_pr_hint")} wrapHint>
+              <IntegerSettingField value={info.archive_merged_pr_hours} max={MAX_MERGED_PR_HOURS} disabled={agentsBusy} label={t("settings-assistantsettings.archive_merged_pr")} onCommit={(hours) => void setAgents({ archive_merged_pr_hours: hours })} />
+              <span className="whitespace-nowrap">{t("settings-assistantsettings.archive_merged_pr_unit")}</span>
             </Row>
           )}
         </Group>
@@ -1588,6 +1728,18 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
               )}
             </Group>
           )}
+          {hasMeetingCompanionFields(info) && (
+            <Group anchor="meeting-companion" title={t("settings-assistantsettings.meeting_companion_title")} footer={t("settings-assistantsettings.meeting_companion_models_hint")}>
+              <MeetingCompanionRows
+                liveExplainer={info?.meeting_live_explainer}
+                liveExplainerContext={info?.meeting_live_explainer_context}
+                privateAskEnabled={info?.meeting_private_ask_enabled}
+                privateAskMode={info?.meeting_private_ask_mode}
+                disabled={info?.manager !== manager || meetingCompanionBusy}
+                onSave={saveMeetingCompanion}
+              />
+            </Group>
+          )}
           {/* the reminders while a meeting records (#22603): hub transcription bills by the second */}
           {typeof info?.meeting_quiet_minutes === "number" && typeof info.meeting_limit_minutes === "number" && (
             <Group anchor="meeting-reminders" title={t("settings-assistantsettings.meeting_reminders_title")} footer={t("settings-assistantsettings.meeting_reminders_footer")}>
@@ -1652,6 +1804,19 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
         )}
       </Group>
 
+      {typeof info?.memory_turn_display === "boolean" && (
+        <Group anchor="memory-turn-display">
+          <Row label={t("settings-assistantsettings.memory_turn_display")} hint={t("settings-assistantsettings.memory_turn_display_hint")} wrapHint>
+            <Switch
+              on={info.memory_turn_display}
+              onChange={(on) => void setMemoryTurnDisplay(on)}
+              disabled={turnDisplayBusy || info.manager !== manager}
+              label={t("settings-assistantsettings.memory_turn_display")}
+            />
+          </Row>
+        </Group>
+      )}
+
       {typeof info?.memory_dreaming === "boolean" && (
         <Group anchor="memory-dreaming" footer={t("settings-assistantsettings.memory_dreaming_footer")}>
           <Row label={t("settings-assistantsettings.memory_dreaming")} hint={t("settings-assistantsettings.memory_dreaming_hint")} wrapHint>
@@ -1714,7 +1879,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
           />
         </Suspense>
       </PageBoundary>
-      {!workspaceSettingsInModule && typeof info?.tasks_kernel === "boolean" && (
+      {!workspaceSettingsInModule && taskContracts && (
         <Group anchor="task-workspace-enable">
           <a
             data-task-workspace-enable-cta=""

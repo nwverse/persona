@@ -72,7 +72,7 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"agent_autoname_receipt", "agent_read", "agents_list", "machines_list", "task_start_screen",
 		// assistant
 		"conversation_read", "conversations_list", "expand_event", "extension_discover",
-		"direction_get", "external_sources_read", "model_profile_get", "model_profiles_list", "owner_messages",
+		"direction_get", "external_sources_read", "model_profile_get", "model_profiles_list", "outbound_doc_prepare", "owner_messages",
 		"repositories_list", "repository_get", "view_get",
 		// browser, cloud, computer, dispatch, entries, fold
 		"browser_fetch_download", "browser_look",
@@ -90,13 +90,14 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"kb_agent_read", "kb_agent_search", "kb_folder_read", "kb_folder_search",
 		"kb_get", "kb_graph", "kb_history_status", "kb_list", "kb_search",
 		"larkcli_chats", "larkcli_messages", "larkcli_search",
-		"mail_accounts", "mail_read", "mail_search",
+		"mail_accounts", "mail_mailboxes", "mail_read", "mail_search",
 		"meeting_artifacts", "meeting_earlier", "meeting_lines", "meeting_read_doc",
 		"meeting_bookings", "meeting_upcoming",
 		"lark_image",
 		"orca_bot_list", "orca_bot_read",
-		// personal-todos, phone, places, resource, schedule, space, subscriptions
+		// personal-todos, health device reads, phone, places, resource, schedule, space, subscriptions
 		"personal_todo_list",
+		"health_devices_query", "health_tell_list", "health_workout_receipt",
 		"phone_write_queue_list",
 		"list_places",
 		"resource_get", "resource_status",
@@ -168,12 +169,13 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"ask_user", "ask_user_withdraw",
 		"conversation_archive", "conversation_new", "conversation_rename",
 		"conversation_send", "conversation_tags_set", "conversation_unarchive",
-		"inbox_reconcile", "notify_user", "page", "urgent_call", "view_show", "view_update",
+		"inbox_reconcile", "message_react", "notify_user", "page", "urgent_call", "view_show", "view_update",
 		// entries, health, inbox, kb, mail, meeting, personal-todos, places, space
 		"decision_record",
 		"health_intake", "health_strength",
+		"health_tell_receive", "health_workout_report",
 		"inbox_move", "inbox_post",
-		"kb_update", "kb_relations",
+		"kb_update", "memory_remember", "kb_relations",
 		"mail_move",
 		"meeting_highlights_set", "meeting_photo_note", "meeting_topics_set",
 		"personal_todo_complete", "personal_todo_create", "personal_todo_delegate", "personal_todo_update",
@@ -182,7 +184,7 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		// task-workspace, task, todo, voice
 		"workspace_decisions_batch", "workspace_directions", "workspace_hierarchy_set",
 		"workspace_merge", "workspace_okr_artifact_ingest", "workspace_okr_controls_set", "workspace_okr_cycle_rollover", "workspace_okr_cycle_save",
-		"workspace_okr_guidance_propose", "workspace_okr_observation_record", "workspace_okr_proposal_decide",
+		"workspace_okr_guidance_propose", "workspace_okr_key_result_update", "workspace_okr_observation_record", "workspace_okr_proposal_decide",
 		"workspace_reorganize", "workspace_retitle", "workspace_split",
 		"task_complete", "task_create", "task_decisions", "task_delete", "task_reopen", "task_update",
 		"concern_report", "todo_complete", "todo_create", "todo_decision_add",
@@ -208,6 +210,12 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"phone_call_start",
 		"phone_contacts_create",
 		"phone_contacts_update",
+		"phone_photos_favorite",
+		"phone_photos_album_create",
+		"phone_photos_album_add",
+		"phone_photos_album_remove",
+		"phone_photos_delete",
+		"phone_photos_review_create",
 		"phone_notify",
 		"phone_clipboard_set",
 	)

@@ -1,5 +1,7 @@
 import {
   askHasExecutionOffer,
+  BlockedOfferGuidanceItem,
+  collectBlockedOfferGuidance,
   ExecutionPermissionChoice,
   parseExecutionPermission,
   permissionModeKey,
@@ -27,6 +29,7 @@ import {
   resolveBlockedDecisionRound,
   resolveDecisionCardActions
 } from '../core/CardActions';
+import { sharedMinuteTicker } from '../core/SharedMinuteTicker';
 import { assistantCardResource } from '../models/AssistantCardLinks';
 import { ComposeListItemV2, ContentItemV2, LengthMetrics } from '@kit.ArkUI';
 import {
@@ -83,6 +86,7 @@ import type { ConversationTray } from '../models/ConversationTrayWire';
 import {
   acceptConversationTray,
   assistantBoardRows,
+  needsTrayCount,
   parseConversationTray,
   projectTrayWithServerEntries,
   TaskTrayRow,
@@ -812,7 +816,7 @@ export struct AssistantCards {
     if (!this.active || !this.trayOpen || this.trayBucket!=='needs' ||
       this.trayOwner!==this.trayScope() || !this.expandedEntry.startsWith('plan:')) return undefined;
     return this.trayRows.find((row: TaskTrayRow) => row.kind==='plan' && row.bucket==='needs' &&
-      row.key()===this.expandedEntry && this.feed.planState(row.id)==='open');
+      row.key()===this.expandedEntry && this.feed.planIsPendingStart(row.id));
   }
   private alignOpenedTrayPlan(entry:TaskTrayRow, area:Area): void {
     if (!this.planScrollKey || this.planScrollKey!==entry.key() || this.pinnedTrayPlan?.id!==entry.id) return;
@@ -955,16 +959,20 @@ export struct AssistantCards {
 
   @Local private editorReady: boolean = false;
   @Local private needsTimeNow: number = Date.now();
-  private needsTickTimer: number = -1;
+  private stopNeedsTicker: (() => void) | undefined = undefined;
   aboutToAppear(): void {
     this.images.decisionImagesUnmounted = false;
     this.syncRequests();
     if (this.dockOnly) this.onDockVisibility(this.visibleDock);
     this.needsTimeNow = Date.now();
-    this.needsTickTimer = setInterval(() => { this.needsTimeNow = Date.now(); }, 60000);
+    this.stopNeedsTicker?.();
+    this.stopNeedsTicker = sharedMinuteTicker.subscribe((nowMs: number): void => {
+      this.needsTimeNow = nowMs;
+    });
   }
   aboutToDisappear():void {
-    if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; }
+    this.stopNeedsTicker?.();
+    this.stopNeedsTicker = undefined;
     this.images.decisionImagesUnmounted = true;
     this.setWaveTrayInputFocus(false);
     this.images.releaseDecisionImages();
@@ -1345,7 +1353,7 @@ export struct AssistantCards {
       Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
         outlineOpenTaskContent(this.environment)
       }
-        .constraintSize({ minHeight: Tokens.touch }).padding({ left: 34, right: 12 }).backgroundColor(Color.Transparent)
+        .constraintSize({ minHeight: Tokens.touch }).padding({ left: 42, right: Tokens.page }).backgroundColor(Color.Transparent)
         .accessibilityText(tr('card_action_open_task') + ' ' + entry.title)
         .onClick(() => { this.trayOpen = false; this.onOpenTodo(entry.resource!); })
         .id('action-tray.open-task.' + entry.id)
@@ -1440,6 +1448,19 @@ export struct AssistantCards {
         })
         .id('tray.decision.option.' + String(idx) + '.' + entry.id)
     }, (opt: Record<string, Object>, idx: number) => String(idx) + ':' + Wire.text(opt, 'label'))
+
+    ForEach(collectBlockedOfferGuidance(todoDecisionOptions(todo), (machine: string): string => this.machineLabel(machine), tr), (note: BlockedOfferGuidanceItem) => {
+      Column({ space: Tokens.spaceXxs }) {
+        Text(note.why)
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(note.unverified ? Colors.working : Colors.danger).wordBreak(WordBreak.BREAK_WORD).width('100%')
+        if (note.next) {
+          Text(note.next)
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary).wordBreak(WordBreak.BREAK_WORD).width('100%')
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start)
+    }, (note: BlockedOfferGuidanceItem) => note.key)
 
     if (this.decisionActionsFor(todo, true).writeOther &&
       !this.feed.isDecisionReplyOpen(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))) {
@@ -1835,14 +1856,6 @@ export struct AssistantCards {
       this.actionBarContentWidth - (Tokens.spaceXl + Tokens.gap) - this.actionBarScrollX > this.actionBarViewportWidth + 1;
   }
 
-  private trayDotColor(bucket: string): ResourceColor {
-    if (bucket === 'needs') return Colors.needsMark;
-    if (bucket === 'verify') return Colors.link;
-    if (bucket === 'review') return Colors.ai;
-    if (bucket === 'parked') return Colors.secondary;
-    if (bucket === 'done') return Colors.positive;
-    return Colors.workingMark;
-  }
   private trayCountBadgeShown(bucket: string): boolean {
     if (bucket === 'progress') return this.trayProjection.running.fromServer || !this.model.supportsAssistantTray();
     return true;
@@ -1877,6 +1890,7 @@ export struct AssistantCards {
     await presentation.performPageAction(found.key, spec.id, found.page, false).catch(() => {});
   }
   private trayCount(bucket: string): number {
+    if (bucket === 'needs') return needsTrayCount(this.trayRows);
     if (bucket === 'progress' && this.trayProjection.running.fromServer) return this.trayProjection.running.n;
     if (bucket === 'verify' && this.trayProjection.verify.fromServer) return this.trayProjection.verify.n;
     if (bucket === 'parked' && this.trayProjection.parked.fromServer) return this.trayProjection.parked.n;
@@ -1993,41 +2007,29 @@ export struct AssistantCards {
             if (this.decisionPager && this.decisionIds.length) this.decisionEntryButton()
             ForEach(['needs','progress','verify','parked','review','done'],(bucket:string) => {
               if (bucket==='needs' || bucket==='progress' || this.trayBucket===bucket && this.trayOpen || this.trayRows.some((r:TaskTrayRow) => r.bucket===bucket)) Button({type:ButtonType.Capsule}) {
-                Row({space:4}) {
-                  Circle()
-                    .width(7.5)
-                    .height(7.5)
-                    .fill(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayDotColor(bucket))
-                    .opacity(this.trayOpen && this.trayBucket===bucket || this.trayCount(bucket) > 0 ? 1 : 0.45)
-                    .accessibilityLevel('no')
+                Row({space:5}) {
                   Text(this.trayLabel(bucket))
                     .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
                     .minFontScale(Tokens.typeMinScale('caption'))
                     .maxFontScale(Tokens.typeMaxScale('caption'))
-                    .fontWeight(FontWeight.Medium)
+                    .fontWeight(this.trayOpen && this.trayBucket===bucket ? 600 : FontWeight.Medium)
                     .fontColor(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayCount(bucket) > 0 ? Colors.ink : Colors.secondary)
-                  if (this.trayCountBadgeShown(bucket)) Text(String(this.trayCount(bucket)))
-                    .fontSize(Tokens.typeSize('badge', this.environment.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('badge'))
-                    .maxFontScale(Tokens.typeMaxScale('badge'))
+                  if (this.trayCountBadgeShown(bucket) && this.trayCount(bucket) > 0) Text(String(this.trayCount(bucket)))
+                    .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
                     .fontFeature(Tokens.tabularNumerals)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : this.trayCount(bucket) > 0 ? trayColor(bucket) : Colors.secondary)
-                    .padding({left:5,right:5,top:1,bottom:1}).borderRadius(Tokens.radiusCapsule)
-                    .backgroundColor(this.trayOpen && this.trayBucket===bucket
-                      ? Colors.onActionWash
-                      : this.trayCount(bucket) > 0 && bucket === 'needs'
-                        ? Colors.accentWell
-                        : Colors.pressOverlay)
+                    .fontWeight(600)
+                    .fontColor(this.trayOpen && this.trayBucket===bucket ? Colors.onAction : bucket === 'needs' ? Colors.needsMark : Colors.secondary)
                 }
-              }.constraintSize({minHeight:32}).flexShrink(0).padding({left:9,right:7,top:5,bottom:5})
-                .backgroundColor(this.trayOpen && this.trayBucket===bucket ? Colors.action : (Colors.styleCard || Colors.sheetBackground))
+              }.constraintSize({minHeight:32}).flexShrink(0).padding({left:12,right:12,top:5,bottom:5})
+                .backgroundColor(this.trayOpen && this.trayBucket===bucket ? Colors.action : Colors.control)
                 .border({
-                  width: PhoneStyle.surfaceEdgeWidth(0.5),
-                  color: PhoneStyle.cardBorder(this.environment.dark),
+                  width: this.trayOpen && this.trayBucket===bucket ? 0 : PhoneStyle.surfaceEdgeWidth(0.5),
+                  color: this.trayOpen && this.trayBucket===bucket ? Color.Transparent : PhoneStyle.cardBorder(this.environment.dark),
                   radius: Tokens.radiusCapsule
                 })
-                .shadow(PhoneStyle.cardElevation(this.environment.dark))
+                .shadow(this.trayOpen && this.trayBucket===bucket ? PhoneStyle.cardElevation(this.environment.dark) : { radius: 0, color: Color.Transparent })
                 .scale({
                   x: this.pressedTrayChip === bucket ? MotionTokens.pressScale : 1,
                   y: this.pressedTrayChip === bucket ? MotionTokens.pressScale : 1
@@ -2062,13 +2064,13 @@ export struct AssistantCards {
             const h=Number(area.height);if (h>0 && Math.abs(h-this.actionBarHeight)>0.5) this.actionBarHeight=h;
           })
         Row()
-          .width(Tokens.spaceXl)
+          .width(36)
           .height(this.actionBarHeight)
           .linearGradient({
             direction: GradientDirection.Right,
             colors: [
               [Colors.canvasFogStart, 0],
-              [Colors.canvasFogEnd, 1]
+              [Colors.canvas, 1]
             ]
           })
           .opacity(!Colors.stylePage && this.actionBarHasOverflow() ? 1 : 0)
@@ -2441,13 +2443,13 @@ export struct AssistantCards {
           })
       } else if (this.item) {
         if (this.detailOnly) {
-          Column() { this.activity() }.width('100%')
+          Column() { this.activity() }.width('100%').alignItems(HorizontalAlign.Start)
             .bindSheet($$this.feed.editing, this.planEditor(), {
               title: { title: tr('assistant_feed_edit_plan') }, height: SheetSize.LARGE, showClose: true,
               onAppear: () => { this.editorReady = true; }, onDisappear: () => this.editorReady = false,
             onWillDismiss: () => this.feed.cancelPlanEdit()
             })
-        } else this.activity()
+        } else Column() { this.activity() }.width('100%').alignItems(HorizontalAlign.Start)
       }
       Column().width(0).height(0).bindSheet($$this.boardOpen,this.renderTaskBoard(),{height:'97.4%',preferType:SheetType.BOTTOM,
         dragBar:false,showClose:false,onDisappear:()=>this.boardClosed()})

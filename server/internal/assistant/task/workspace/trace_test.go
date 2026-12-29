@@ -102,8 +102,8 @@ func TestJourneyRouteServesTheVisualAndTheJourneyOnTheViewsClock(t *testing.T) {
 	h.tasks["t1"] = newTask("t1", "Ship the report")
 	New(h).JourneyRoutes()
 	if got := base.Patterns(); !slices.Equal(got, []string{
-		assistantwire.RouteTodoVisual, assistantwire.RouteTodoJourney,
-		assistantwire.RouteTaskVisual, assistantwire.RouteTaskJourney,
+		assistantwire.RouteTaskVisual, assistantwire.RouteTodoJourney,
+		assistantwire.RouteTaskJourney,
 	}) {
 		t.Fatalf("routes %v", got)
 	}
@@ -144,6 +144,43 @@ func TestJourneyRouteScopedWithholdsStoryDetailsAndFullReads(t *testing.T) {
 	for _, private := range []string{"private-category", "private goal", "private criterion", "private progress", "private owner reason", "private-session", "private-message", "private-finding"} {
 		if strings.Contains(w.Body.String(), private) {
 			t.Errorf("scoped response contains %q: %s", private, w.Body)
+		}
+	}
+}
+
+func TestJourneyRouteClosedCannotKeepsAnswerDecisionAcrossRoles(t *testing.T) {
+	base := platformtest.NewBase(t)
+	h := newHost(base)
+	done := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	h.tasks["t1"] = fakeTask{id: "t1", title: "Closed cannot", dto: map[string]any{"id": "t1", "title": "Closed cannot",
+		"created_at": done.Add(-time.Hour), "updated_at": done, "done_at": done, "done_by": "review"}}
+	h.waitingSince = map[string]time.Time{"t1": done.Add(time.Second)}
+	h.cannotWaiting = map[string]bool{"t1": true}
+	New(h).JourneyRoutes()
+	for _, role := range []string{"", "scoped", "extension"} {
+		w := traceRequest(t, base, assistantwire.RouteTodoJourney, "t1", role)
+		var got assistantwire.TodoJourney
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK || got.Story == nil {
+			t.Fatalf("role %q journey = %d %s, %v", role, w.Code, w.Body, err)
+		}
+		if got.NextAction.Action != assistantwire.TodoJourneyActionAnswerDecision || got.Story.NextAction.Action != assistantwire.TodoJourneyActionAnswerDecision ||
+			got.NextAction.AgeSeconds != got.Story.NextAction.AgeSeconds {
+			t.Fatalf("role %q next action = %+v / %+v", role, got.NextAction, got.Story.NextAction)
+		}
+		if role != "" && (got.Story.PendingDecisionKnown || got.Story.PendingDecision != nil ||
+			slices.ContainsFunc(got.Story.NextAction.Evidence, func(evidence assistantwire.TodoStoryEvidence) bool {
+				return evidence.Kind == assistantwire.TodoStoryEvidenceAsk
+			})) {
+			t.Fatalf("role %q leaked withheld decision details: %s", role, w.Body)
+		}
+	}
+	h.cannotWaiting = map[string]bool{"t1": false}
+	h.waitingSince = nil
+	for _, role := range []string{"", "scoped", "extension"} {
+		w := traceRequest(t, base, assistantwire.RouteTodoJourney, "t1", role)
+		var got assistantwire.TodoJourney
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK || got.NextAction.Action != assistantwire.TodoJourneyActionClosed {
+			t.Fatalf("plain closed role %q journey = %d %s", role, w.Code, w.Body)
 		}
 	}
 }

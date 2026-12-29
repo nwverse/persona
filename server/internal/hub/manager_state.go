@@ -73,6 +73,7 @@ func (h *Hub) forgetManagerState(id string) {
 	s.mu.Lock()
 	delete(s.by, id)
 	s.mu.Unlock()
+	h.clearModuleHold(id, false)
 	h.takeTodoReport(id, &assistantwire.TodoReport{})
 	h.ext.reportsMu.Lock()
 	delete(h.ext.reports, id)
@@ -203,6 +204,7 @@ func (h *Hub) extReportOf(id string) *extwire.Report {
 
 // keepExtReport keeps manager id's report; the one it replaces.
 func (h *Hub) keepExtReport(id string, r *extwire.Report) *extwire.Report {
+	defer h.featuresChanged() // the extensions' features are in the hello's (hello.go)
 	if id == assistantwire.AssistantID {
 		return h.ext.report.Swap(r)
 	}

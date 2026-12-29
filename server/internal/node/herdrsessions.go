@@ -21,16 +21,11 @@ import (
 // and the herdr.sessions.list RPC; blocked panes are skipped and their IDs remembered so transcripts stay off the
 // offline list; assistant and kept sessions are exempt.
 
-const blockedHerdrSessionsFile = termherdr.BlockedSessionsFile
-
-const maxHerdrBlockedIDs = termherdr.MaxBlockedIDs
-
-type blockedHerdrSessionsDisk = termherdr.BlockedSessionsDisk
-
 // setBlockedHerdrSessions applies the hub's blocked named herdr sessions list.
 func (n *Node) setBlockedHerdrSessions(names []string) {
 	clean := proto.CleanBlockedHerdrSessions(names)
 	n.mu.Lock()
+	v := n.panes.View()
 	before := n.herdrSessionsBlocked
 	newlyBlocked := map[string]bool{}
 	for _, name := range clean {
@@ -43,17 +38,17 @@ func (n *Node) setBlockedHerdrSessions(names []string) {
 		if n.herdrBlockedIDs == nil {
 			n.herdrBlockedIDs = map[string]string{}
 		}
-		for sid, a := range n.agents {
+		for sid, a := range v.Agents() {
 			if sess := n.paneHerdrSession(a.PaneID); newlyBlocked[sess] {
 				n.herdrBlockedIDs[sid] = sess
 			}
 		}
-		for pane, sid := range n.panes {
+		for pane, sid := range v.All() {
 			if sess := n.paneHerdrSession(pane); newlyBlocked[sess] && sid != "" {
 				n.herdrBlockedIDs[sid] = sess
 			}
 		}
-		trimHerdrBlockedIDsLocked(n.herdrBlockedIDs)
+		termherdr.TrimBlockedIDs(n.herdrBlockedIDs)
 	}
 	n.herdrSessionsBlocked = clean
 	changed := !slices.Equal(before, clean)
@@ -87,6 +82,7 @@ func (n *Node) syncHerdrHostBlocked() {
 
 func (n *Node) endBlockedHerdrStreams(blocked map[string]bool) {
 	n.mu.Lock()
+	v := n.panes.View()
 	var toEnd []struct {
 		id string
 		s  *termStream
@@ -95,7 +91,7 @@ func (n *Node) endBlockedHerdrStreams(blocked map[string]bool) {
 		sess := ""
 		if pane, ok := strings.CutPrefix(id, "pane:"); ok {
 			sess = n.paneHerdrSession(pane)
-		} else if a, ok := n.agents[id]; ok {
+		} else if a, ok := v.AgentOK(id); ok {
 			sess = n.paneHerdrSession(a.PaneID)
 		} else if mapped := n.herdrBlockedIDs[id]; mapped != "" {
 			sess = mapped
@@ -168,7 +164,7 @@ func (n *Node) noteHerdrSessionID(sid, sess string) {
 		return
 	}
 	n.herdrBlockedIDs[sid] = sess
-	trimHerdrBlockedIDsLocked(n.herdrBlockedIDs)
+	termherdr.TrimBlockedIDs(n.herdrBlockedIDs)
 	n.mu.Unlock()
 	n.saveBlockedHerdrSessions()
 	forgetOfflineScan()
@@ -210,20 +206,18 @@ func (n *Node) claudeProcHerdrSession(c claudeProc) string {
 	return herdr.EnvSession(func(name string) string { return env[name] })
 }
 
-func trimHerdrBlockedIDsLocked(m map[string]string) { termherdr.TrimBlockedIDs(m) }
-
 func (n *Node) loadBlockedHerdrSessions() {
 	if n.dir == "" {
 		return
 	}
-	b, err := os.ReadFile(filepath.Join(n.dir, blockedHerdrSessionsFile))
+	b, err := os.ReadFile(filepath.Join(n.dir, termherdr.BlockedSessionsFile))
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			n.logger.Printf("blocked herdr sessions: %v", err)
 		}
 		return
 	}
-	var disk blockedHerdrSessionsDisk
+	var disk termherdr.BlockedSessionsDisk
 	if err := json.Unmarshal(b, &disk); err != nil {
 		n.logger.Printf("blocked herdr sessions: %v", err)
 		return
@@ -238,7 +232,7 @@ func (n *Node) saveBlockedHerdrSessions() {
 		return
 	}
 	n.mu.Lock()
-	disk := blockedHerdrSessionsDisk{
+	disk := termherdr.BlockedSessionsDisk{
 		Blocked:  slices.Clone(n.herdrSessionsBlocked),
 		Sessions: make(map[string]string, len(n.herdrBlockedIDs)),
 	}
@@ -250,7 +244,7 @@ func (n *Node) saveBlockedHerdrSessions() {
 		disk.Blocked = []string{}
 	}
 	b, _ := json.Marshal(disk)
-	if err := writeFileAtomic(filepath.Join(n.dir, blockedHerdrSessionsFile), b); err != nil {
+	if err := writeFileAtomic(filepath.Join(n.dir, termherdr.BlockedSessionsFile), b); err != nil {
 		n.logger.Printf("blocked herdr sessions: %v", err)
 	}
 }

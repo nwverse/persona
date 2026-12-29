@@ -367,7 +367,7 @@ func FallbackConclusionBody(
 
 // SplitLastTurn splits items at the last non-queued user prompt.
 func sameCoalescedUserEntry(prev, cur proto.Item) bool {
-	if prev.Role != "user" || prev.Kind == proto.KindToolResult {
+	if prev.Role != "user" || prev.Kind == proto.KindToolResult || prev.ToolUseID != "" {
 		return false
 	}
 	if cur.Seq > 0 && prev.Seq == cur.Seq {
@@ -381,11 +381,18 @@ func sameCoalescedUserEntry(prev, cur proto.Item) bool {
 	return false
 }
 
-// SplitLastTurn splits items at the last non-queued user prompt, preserving earlier coalesced blocks of the same
-// transcript entry so mixed owner+automated entries cannot lose owner provenance (B01).
+func isUserPromptItem(it proto.Item) bool {
+	if it.Role != "user" || it.ToolUseID != "" || it.Task != nil {
+		return false
+	}
+	return it.Kind == proto.KindImage || it.Kind == proto.KindText && strings.TrimSpace(it.Text) != ""
+}
+
+// SplitLastTurn splits items at the last non-queued user prompt (words, pictures or files), preserving earlier
+// coalesced blocks of the same transcript entry so mixed owner+automated entries cannot lose owner provenance (B01).
 func SplitLastTurn(items []proto.Item) (earlier, last []proto.Item) {
 	for i := len(items) - 1; i > 0; i-- {
-		if it := items[i]; it.Role == "user" && it.Kind == proto.KindText && !it.Queued && strings.TrimSpace(it.Text) != "" {
+		if it := items[i]; isUserPromptItem(it) && !it.Queued {
 			for i > 0 && sameCoalescedUserEntry(items[i-1], items[i]) {
 				i--
 			}
@@ -1012,6 +1019,15 @@ func CollectConclusionOnceIDs[T any](items []T, toolOf, onceOf func(T) string) [
 		}
 	}
 	return out
+}
+
+// ConsumeConclusions is RecordConsumedConclusions for the conclusions among items, and cur itself when there is none.
+func ConsumeConclusions[T any](cur map[string]time.Time, items []T, toolOf, onceOf func(T) string, now, cutoff time.Time) map[string]time.Time {
+	onceIDs := CollectConclusionOnceIDs(items, toolOf, onceOf)
+	if len(onceIDs) == 0 {
+		return cur
+	}
+	return RecordConsumedConclusions(cur, onceIDs, now, cutoff)
 }
 
 // MarkConsumedConclusionRuns marks each conclusion relay's run ID (routine_done or schedule_failed) via mark

@@ -13,7 +13,8 @@ import {
   parseAvatarAudioFrame, parseAvatarVideoFrame, type AvatarMediaStamp,
 } from "./avatar-wire";
 import {
-  AVATAR_CLEAR_IDLE_MS, AVATAR_FADE_MS, AVATAR_STALL_MS, AVATAR_VIEW_WAIT_MS, drawPictureAspectFit, type AvatarSocketLike,
+  AVATAR_CLEAR_IDLE_MS, AVATAR_FADE_MS, AVATAR_RETRY_DELAYS_MS, AVATAR_STALL_MS, AVATAR_VIEW_WAIT_MS,
+  VoiceAvatarController, drawPictureAspectFit, type AvatarSocketLike,
 } from "./avatar";
 import type { AvatarDisplayMode } from "./avatar-layout";
 import { resetAvatarPosterCache, type AvatarPosterFetch } from "./avatar-poster";
@@ -545,6 +546,49 @@ describe("audio-clock avatar frame scheduler", () => {
     expect(nextGen.closed).toBe(true);
     expect(sched.pendingCount).toBe(0);
   });
+
+  it("clears a superseded awaiting generation when a newer reply plays and ignores late voiceArrived from older generations", () => {
+    const sched = new AvatarSchedule<FakePicture>();
+    const g2 = new FakePicture("g2");
+    const idleAfter = new FakePicture("idleAfter");
+
+    sched.add({ gen: 2, ptsUs: 8_000_000 }, g2);
+    sched.add({ gen: 0, ptsUs: 8_100_000 }, idleAfter);
+
+    // Reply gen 1 audio arrives first and arms `awaiting`, then gen 2 starts playing directly.
+    sched.voiceArrived({ gen: 1, ptsUs: 5_000_000 }, 1000);
+    const d1 = sched.next({ gen: 2, ptsUs: 8_000_000 }, 1100);
+    expect(d1.show?.picture.id).toBe("g2");
+    expect(d1.clock).toEqual({ kind: "voice", stamp: { gen: 2, ptsUs: 8_000_000 } });
+
+    // Once gen 2 finishes, the idle clock must continue forward from 8s rather than jumping back to gen 1's 5s.
+    const d2 = sched.next(null, 1200);
+    expect(d2.clock).toEqual({ kind: "idle", ptsUs: 8_100_000 });
+    expect(d2.show?.picture.id).toBe("idleAfter");
+
+    // A late voiceArrived for superseded gen 1 must not re-arm awaiting or pull the idle clock backward.
+    sched.voiceArrived({ gen: 1, ptsUs: 4_000_000 }, 1250);
+    const idleLater = new FakePicture("idleLater");
+    sched.add({ gen: 0, ptsUs: 8_200_000 }, idleLater);
+    const d3 = sched.next(null, 1300);
+    expect(d3.clock).toEqual({ kind: "idle", ptsUs: 8_200_000 });
+    expect(d3.show?.picture.id).toBe("idleLater");
+
+    sched.reset();
+  });
+
+  it("advances newestGen from active voice playhead so clear() without explicit gen drops late decoded frames", () => {
+    const sched = new AvatarSchedule<FakePicture>();
+
+    // Active reply gen 3 audio is heard before any decoded video frame arrives.
+    sched.next({ gen: 3, ptsUs: 1_000_000 }, 1000);
+    sched.clear();
+    expect(sched.cut).toBe(3);
+
+    const lateFrame = new FakePicture("lateGen3");
+    expect(sched.add({ gen: 3, ptsUs: 1_040_000 }, lateFrame)).toBe(false);
+    expect(lateFrame.closed).toBe(true);
+  });
 });
 
 // ── 4. Opus & H.264 decoder lifecycle ──
@@ -702,6 +746,96 @@ describe("Opus and H.264 WebCodecs wrappers", () => {
     const late = new FakePicture("late", 512, 512, 160_000);
     emitFrame(late);
     expect(late.closed).toBe(true);
+  });
+
+  it("recreates and decodes a same-SPS keyframe immediately after the underlying VideoDecoder closes", () => {
+    const received: { stamp: AvatarMediaStamp; pic: FakePicture }[] = [];
+    const created: { state: string; emit: (f: AvatarPicture) => void; decoded: number[] }[] = [];
+    const dec = new AvatarVideoDecoder(
+      (stamp, pic) => received.push({ stamp, pic: pic as FakePicture }),
+      (output) => {
+        const entry = { state: "unconfigured", emit: output, decoded: [] as number[] };
+        created.push(entry);
+        return {
+          get state() {
+            return entry.state;
+          },
+          decodeQueueSize: 0,
+          configure() {
+            entry.state = "configured";
+          },
+          decode(chunk) {
+            entry.decoded.push(chunk.timestamp);
+            output(new FakePicture(`${chunk.type}@${chunk.timestamp}`, 512, 512, chunk.timestamp));
+          },
+          close() {
+            entry.state = "closed";
+          },
+        };
+      },
+      () => {},
+    );
+
+    dec.decode({ key: true, stamp: { gen: 1, ptsUs: 40_000 }, data: SYNTHETIC_KEY_AU });
+    expect(created).toHaveLength(1);
+    expect(received.map((r) => r.stamp.ptsUs)).toEqual([40_000]);
+
+    // Simulate OS/browser reclaiming the hardware VideoDecoder behind the wrapper's back.
+    created[0]!.state = "closed";
+
+    // Arriving same-SPS IDR keyframe must recreate the decoder and decode immediately instead of dropping a GOP.
+    dec.decode({ key: true, stamp: { gen: 1, ptsUs: 80_000 }, data: SYNTHETIC_KEY_AU });
+    expect(created).toHaveLength(2);
+    expect(received.map((r) => r.stamp.ptsUs)).toEqual([40_000, 80_000]);
+
+    // If closed before a delta frame, stale pending state is cleared and the delta waits for the next keyframe.
+    created[1]!.state = "closed";
+    dec.decode({ key: false, stamp: { gen: 1, ptsUs: 120_000 }, data: SYNTHETIC_DELTA_AU });
+    expect(created).toHaveLength(2);
+    dec.decode({ key: true, stamp: { gen: 1, ptsUs: 160_000 }, data: SYNTHETIC_KEY_AU });
+    expect(created).toHaveLength(3);
+    expect(received.map((r) => r.stamp.ptsUs)).toEqual([40_000, 80_000, 160_000]);
+  });
+
+  it("handles synchronous makeDecoder throws without escaping decode() and closes VideoFrame when onFrame throws", () => {
+    const logs: string[] = [];
+    const emitted: FakePicture[] = [];
+    let attempts = 0;
+    const dec = new AvatarVideoDecoder(
+      (_stamp, pic) => {
+        emitted.push(pic as FakePicture);
+        throw new Error("canvas consumer failed");
+      },
+      (output) => {
+        attempts++;
+        if (attempts === 1) throw new DOMException("decoder unavailable", "NotSupportedError");
+        let state = "unconfigured";
+        return {
+          get state() {
+            return state;
+          },
+          decodeQueueSize: 0,
+          configure() {
+            state = "configured";
+          },
+          decode(chunk) {
+            output(new FakePicture(`key@${chunk.timestamp}`, 512, 512, chunk.timestamp));
+          },
+          close() {
+            state = "closed";
+          },
+        };
+      },
+      (line) => logs.push(line),
+    );
+
+    expect(() => dec.decode({ key: true, stamp: { gen: 1, ptsUs: 40_000 }, data: SYNTHETIC_KEY_AU })).not.toThrow();
+    expect(logs).toHaveLength(1);
+
+    // Next keyframe constructs the decoder cleanly; throwing onFrame must still close the GPU VideoFrame.
+    expect(() => dec.decode({ key: true, stamp: { gen: 1, ptsUs: 80_000 }, data: SYNTHETIC_KEY_AU })).not.toThrow();
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.closed).toBe(true);
   });
 });
 
@@ -1492,6 +1626,252 @@ describe("signed socket compatibility for /avatar/ws?call=", () => {
       expect(new URL(signed).searchParams.has("token")).toBe(false);
     } finally {
       Object.defineProperty(globalThis, "location", { configurable: true, value: origLocation });
+    }
+  });
+});
+
+describe("VoiceAvatarController openSocket throws and tick-loop transitions", () => {
+  it("closes the decoder and retries when openAvatarSocket throws synchronously", () => {
+    const clock = new Clock();
+    const decoders: { closed: boolean }[] = [];
+    const sockets: FakeSocket[] = [];
+    let shouldThrow = true;
+
+    const ctrl = new VoiceAvatarController({
+      avatarSocketURL: (token) => `ws://127.0.0.1/avatar?call=${token}`,
+      openAvatarSocket: (url) => {
+        if (shouldThrow) throw new Error("socket security error");
+        const s = new FakeSocket(url);
+        sockets.push(s);
+        return s;
+      },
+      sendControl: () => {},
+      playhead: () => null,
+      makeVideoDecoder: () => {
+        const d = { closed: false, decode: () => {}, close: () => { d.closed = true; } };
+        decoders.push(d);
+        return d;
+      },
+      now: () => clock.now,
+      setTimer: clock.set,
+      clearTimer: clock.clear,
+      reducedMotion: () => false,
+      readMode: () => "side",
+      writeMode: () => {},
+      onChange: () => {},
+      log: () => {},
+    });
+
+    ctrl.setSurface("main", true, null, null);
+    ctrl.onReady({
+      protocol: 2,
+      features: ["target", AVATAR_FEATURE],
+      inputRate: 16000,
+      outputRate: 24000,
+      avatar: { state: "live", token: "tok1" },
+    });
+
+    // Synchronous throw must not leak the decoder and must arm retry instead of stranding the controller.
+    expect(ctrl.socketOpen).toBe(false);
+    expect(decoders).toHaveLength(1);
+    expect(decoders[0]!.closed).toBe(true);
+
+    shouldThrow = false;
+    clock.advance(AVATAR_RETRY_DELAYS_MS[0] + 10);
+    expect(ctrl.socketOpen).toBe(true);
+    expect(sockets).toHaveLength(1);
+    expect(decoders).toHaveLength(2);
+    expect(decoders[1]!.closed).toBe(false);
+
+    ctrl.onEnded();
+    expect(decoders[1]!.closed).toBe(true);
+  });
+
+  it("falls back to timer ticks when a rAF window disappears or throws, and preserves active fallback timers across surface updates", () => {
+    const clock = new Clock();
+    const sockets: FakeSocket[] = [];
+    let ticks = 0;
+    const rafCallbacks = new Map<number, () => void>();
+    let nextRafId = 1;
+    let throwOnRaf = false;
+    const fakeWin = {
+      requestAnimationFrame: (cb: () => void) => {
+        if (throwOnRaf) throw new Error("PiP window closing");
+        const id = nextRafId++;
+        rafCallbacks.set(id, cb);
+        return id;
+      },
+      cancelAnimationFrame: (id: number) => {
+        rafCallbacks.delete(id);
+      },
+    } as unknown as Window;
+
+    const ctrl = new VoiceAvatarController({
+      avatarSocketURL: (token) => `ws://127.0.0.1/avatar?call=${token}`,
+      openAvatarSocket: (url) => {
+        const s = new FakeSocket(url);
+        sockets.push(s);
+        return s;
+      },
+      sendControl: () => {},
+      playhead: () => {
+        ticks++;
+        return null;
+      },
+      makeVideoDecoder: () => ({ decode: () => {}, close: () => {} }),
+      now: () => clock.now,
+      setTimer: clock.set,
+      clearTimer: clock.clear,
+      reducedMotion: () => false,
+      readMode: () => "side",
+      writeMode: () => {},
+      onChange: () => {},
+      log: () => {},
+    });
+
+    // Start with PiP owning a rAF window and main visible without a window.
+    ctrl.setSurface("main", true, null, null);
+    ctrl.setSurface("pip", true, null, fakeWin);
+    ctrl.onReady({
+      protocol: 2,
+      features: ["target", AVATAR_FEATURE],
+      inputRate: 16000,
+      outputRate: 24000,
+      avatar: { state: "live", token: "tok2" },
+    });
+    expect(rafCallbacks.size).toBe(1);
+
+    // Next rAF fires after PiP's requestAnimationFrame begins throwing -> must fall back to timer ticks.
+    throwOnRaf = true;
+    const [firstId, firstCb] = [...rafCallbacks.entries()][0]!;
+    rafCallbacks.delete(firstId);
+    firstCb();
+    expect(ticks).toBe(1);
+    clock.advance(40);
+    expect(ticks).toBeGreaterThanOrEqual(2);
+
+    // Detach PiP window while main remains visible (no rAF window): repeated surface updates every 20ms must not starve the 33ms fallback timer.
+    ctrl.setSurface("pip", false, null, null);
+    const ticksBefore = ticks;
+    clock.advance(20);
+    ctrl.setSurface("pip", false, { width: 0, height: 0 } as HTMLCanvasElement, null);
+    clock.advance(20);
+    ctrl.setSurface("pip", false, null, null);
+    clock.advance(20);
+    expect(ticks).toBeGreaterThan(ticksBefore);
+
+    ctrl.onEnded();
+  });
+
+  it("keeps decoder cleanup and tick-loop liveness intact across bounded seeded lifecycle interleavings", () => {
+    for (let seed = 1; seed <= 40; seed++) {
+      let s = seed >>> 0;
+      const rand = () => {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        return s;
+      };
+      const clock = new Clock();
+      const decoders: { closed: boolean }[] = [];
+      let openThrows = false;
+      const openedSockets: FakeSocket[] = [];
+      let ticks = 0;
+      let rafThrow = false;
+      const rafs = new Map<number, () => void>();
+      let rafSeq = 1;
+      const win = {
+        requestAnimationFrame: (cb: () => void) => {
+          if (rafThrow) throw new Error("closed window");
+          const id = rafSeq++;
+          rafs.set(id, cb);
+          return id;
+        },
+        cancelAnimationFrame: (id: number) => {
+          rafs.delete(id);
+        },
+      } as unknown as Window;
+
+      const ctrl = new VoiceAvatarController({
+        avatarSocketURL: (token) => `ws://127.0.0.1/avatar?call=${token}`,
+        openAvatarSocket: (url) => {
+          if (openThrows) throw new Error("ws fail");
+          const sock = new FakeSocket(url);
+          openedSockets.push(sock);
+          return sock;
+        },
+        sendControl: () => {},
+        playhead: () => {
+          ticks++;
+          return null;
+        },
+        makeVideoDecoder: () => {
+          const d = { closed: false, decode: () => {}, close: () => { d.closed = true; } };
+          decoders.push(d);
+          return d;
+        },
+        now: () => clock.now,
+        setTimer: clock.set,
+        clearTimer: clock.clear,
+        reducedMotion: () => false,
+        readMode: () => "side",
+        writeMode: () => {},
+        onChange: () => {},
+        log: () => {},
+      });
+
+      ctrl.onReady({
+        protocol: 2,
+        features: ["target", AVATAR_FEATURE],
+        inputRate: 16000,
+        outputRate: 24000,
+        avatar: { state: "live", token: `tok-${seed}` },
+      });
+
+      for (let step = 0; step < 25; step++) {
+        const op = rand() % 7;
+        const latestSock = openedSockets.at(-1);
+        if (op === 0) {
+          openThrows = (rand() & 1) === 1;
+        } else if (op === 1) {
+          rafThrow = (rand() & 1) === 1;
+        } else if (op === 2) {
+          const kind = (rand() & 1) === 0 ? "main" : "pip";
+          const vis = (rand() & 1) === 1;
+          const useWin = vis && (rand() & 1) === 1 ? win : null;
+          ctrl.setSurface(kind, vis, null, useWin);
+        } else if (op === 3 && rafs.size > 0) {
+          const [id, cb] = [...rafs.entries()][0]!;
+          rafs.delete(id);
+          cb();
+        } else if (op === 4) {
+          clock.advance(40);
+        } else if (op === 5 && latestSock && !latestSock.closed) {
+          latestSock.closed = true;
+          latestSock.onclose?.({ code: 1006, reason: "" });
+        } else if (op === 6) {
+          ctrl.onStatus({ state: (rand() & 1) === 0 ? "live" : "starting" });
+        }
+
+        // Invariant: at most one decoder is open, and zero decoders are open whenever no socket is open.
+        const openDecoders = decoders.filter((d) => !d.closed).length;
+        expect(openDecoders).toBe(ctrl.socketOpen ? 1 : 0);
+      }
+
+      // If socket is open at the end of the sequence, advancing timers or firing rAF must still drive tick().
+      if (ctrl.socketOpen) {
+        ctrl.onStatus({ state: "live" });
+        const before = ticks;
+        if (rafs.size > 0) {
+          const [id, cb] = [...rafs.entries()][0]!;
+          rafs.delete(id);
+          cb();
+        } else {
+          clock.advance(50);
+        }
+        expect(ticks).toBeGreaterThan(before);
+      }
+
+      ctrl.onEnded();
+      expect(decoders.every((d) => d.closed)).toBe(true);
     }
   });
 });

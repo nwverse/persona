@@ -12,7 +12,7 @@ import (
 // unstartedTodo uses durable state, not the old process's retrying, reusing or receipt maps. Even a released
 // agent means this task has run before; a user-completed or cancelled task must stay closed.
 func unstartedTodo(t Todo) bool {
-	return t.Origin != "" && t.DoneAt == nil && !t.Cancelled() && t.StartError == "" && len(t.Agents) == 0
+	return t.Origin != "" && t.DoneAt == nil && !t.Cancelled() && t.StartError == "" && len(t.Agents) == 0 && (t.SomedayUntil == nil || !t.SomedayUntil.After(time.Now()))
 }
 
 // recoverTaskStarts resolves starts left without a result by the previous process.
@@ -67,7 +67,7 @@ func (s *Service) recoverTaskStarts(ctx context.Context, before time.Time) error
 			if pt.TodoID == "" || pt.Error != "" || pt.Start != nil && pt.startAttempt == nil || pt.Queue != nil {
 				continue
 			}
-			if (pt.startAttempt == nil && p.UpdatedAt.Before(before.Add(-pt.planStartTimeout()))) || s.taskStartOnWay(pt.TodoID) {
+			if (pt.startAttempt == nil && p.UpdatedAt.Before(before.Add(-pt.planStartTimeout()))) || s.taskStartInFlight(pt.TodoID) {
 				continue
 			}
 			if pt.startAttempt != nil {

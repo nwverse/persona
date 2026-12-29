@@ -2,6 +2,16 @@
 
 Pitfalls, unusual behavior, and the trade-offs made at the time (originally in "Lessons" in `CLAUDE.md`; see the index in `docs/lessons/README.md`). Add new lessons to the relevant section, or start a section if none fits.
 
+## A history token must not depend on how much of the file was read
+
+A big Claude transcript is opened by its end, and the token names its branches and its latest withdrawn message. With
+one of those before the window, a cold open and a whole read of the same file gave different tokens. The durable history
+sync took that for a rewrite, read page one (which parses the whole file and gives the first token back), stored it and
+asked for the end again. With more live sessions than parsed transcripts the node keeps, each of those reads was a cold
+open, so the rounds went on for minutes at a time: about four seconds of parsing every few seconds for a file nobody had written to in days.
+Keep whatever the token is made of for the whole file (`branch_record.go`), test the token of a cold open against that of
+a whole read, and let a cache that pins some entries still hold a few of the others.
+
 ## Anchor trailers belong to the wire body (#15410)
 
 An inline reference's trailer ends one text item. A forward can join another item after it, and a paged transcript
@@ -16,6 +26,12 @@ compared the two forms item by item, each refresh looked like a rewrite and repl
 the closing reply and explicit receipts, not from what started the round, and compare a placeholder with the range it
 stands for. An app already installed cannot learn a new rule: give it a field it already obeys, on the display copy only.
 Such a field cannot be taken back, so set it only on a round that has ended, and never send it behind the app's cursor.
+
+The same gap hid failures twice (#45094). A page says why a round is locked, and the web first folded failed rounds by an
+older, looser rule of its own. Relying on the hub's verdict instead still hid them: the startup read, an `after_seq`
+catch-up and the last round of a `before_seq` page carry neither verdict nor mark. The raw items say on every path that a
+round failed, so the web now reads that from them, and shared cases hold both sides to one rule. The whole-page test had
+passed because its mock hub always sent a verdict. A mock must leave out what the real answer leaves out.
 
 ## Inline HTML is not one Markdown node (#9420)
 
@@ -117,7 +133,7 @@ Use synthetic conversations for screenshots, not the user's real main conversati
   extraction cannot remove a reply already copied from a frozen segment's tail.
 - Codex commentary is assistant text, not `Reasoning` (#5853). Keep an internal-only `Narration` marker so folding can handle completed narration without exposing a new wire kind or counting it as thinking. Only the latest page leaves the newest commentary visible until a final answer follows; a historical page may end before a final answer stored on the next page. Changing only the item kind let 110 commentary rows escape the fold and broke the long-session 40-item / 32 KB budget; cover real running pages, completed folds, expansion merging and golden output together.
 - The App requests `fold_work`. Pages read backward from the end replace each work segment with one `kind: fold` entry (counts and ranges only). Expanding a work row fetches it with `from_seq` / `through_seq`
-  (`docs/protocol/protocol.md`, "Folded work"). `after_seq` catch-up and live pushes are not folded. Neither are tool_use entries still running or tool_result entries whose other half is outside the page, or they cannot be paired.
+  (`docs/protocol/protocol.md`, "Folded work"). Live pushes and a chat's `after_seq` catch-up are not folded; an `after_seq` read that itself asks for `fold_work` is, with all commentary kept, and never enters the hub's chat cache. Also not folded are tool_use entries still running or tool_result entries whose other half is outside the page, or they cannot be paired.
 - Claude Code writes `&gt;`, `&lt;`, and `&amp;` itself into the summary / event / result of background task notifications (`<task-notification>`); decode them during parsing. For background commands without a description,
   the summary is the whole command (a heredoc can span dozens of lines). Do not use the summary as notice text: the node parses it into `Item.task`, and the App renders a single tool-style row (`TaskNoteRow`).
   Monitor events carry only task-id; map them back to the call using the tool_result `Monitor started (task <id>` (`TaskIndex`).
@@ -331,6 +347,15 @@ A view that fetches once per id cannot recover when the store puts the same id b
 
 ## A rollout line is told by its own top-level type (#3159)
 
+- A Claude response can span a round boundary (#41076). Keep its report row alongside its running
+  token counts. Otherwise a notice between two blocks can receive the later output even though it
+  made no model call. Compare the streamed report with one containing just the final block.
+- Apply the same Claude usage rules as the node meter before remembering a message ID (#41065).
+  Error replies can carry nonzero counts, and a zero placeholder before the report window can hide
+  real usage after the cutoff. A cache read alone still counts as usage.
+- When adding a message source, check the Assistant token report against the hub's message-source
+  template (#41009). Six known sources were grouped under `other`, hiding the cost of scheduled tasks
+  and extension events. Keep unknown labels out of the report because they can contain private text.
 - Codex rollouts can include `cache_write_input_tokens` in the last request's usage. Counting those tokens as
   fresh input inflated the Assistant report. Check the same request against `CodexCounts.Tokens` and distinguish
   an explicit zero from an omitted count (#39675).
@@ -399,7 +424,7 @@ A view that fetches once per id cannot recover when the store puts the same id b
 
 ## The background scan never sees a long line (2026-11-13, #6003)
 
-- The node's background scan (`node/bgscan.go`) parses only lines of at most 64 KiB that name a marker: request blobs
+- The node's background scan (`node/assistant/background_scan.go`) parses only lines of at most 64 KiB that name a marker: request blobs
   repeat the whole conversation, markers included, and are 100–500 KB each. Lines over its 256 KiB buffer come in
   pieces and are skipped too. Anything the session list needs from that scan has to be readable from a short line.
 - A Workflow call carries its script inline (`input.script`), so the call is as long as the script: a 42 KB script
@@ -516,6 +541,11 @@ advance `LastActivity` or `updated_at`: doing so makes a finished, seen turn loo
 read starts after the turn closed, recover its state from the previous read or bounded lookback before using the
 command's timestamp.
 
+A command killed on shutdown ends behind `turn_aborted` too, with exit code -1. Restart recovery must not take that
+end for new work. Its recorded duration shows that it began before the interruption, and its outcome stays unknown.
+One continuation goes on with the turn and names the command, so the model checks its effect before repeating it.
+Judge how recent the turn is by the interruption. A command can run for longer than the idle limit with no other line.
+
 ## Antigravity background results can complete in place (#13594)
 
 The CLI exports parallel tool results by completion order. Match each result to the planner call by its step index.
@@ -533,6 +563,13 @@ step's creation time for completion. Cron iterations and heartbeat messages leav
   previous turn. Verify the active continuation, desktop process, and recent activity in that turn before sending
   stored assistant text. Stopped turns can remain indexed as running. At the live preview limit, keep the newest
   text. The completed transcript uses the ordinary append path (#33662).
+- Paginated Codex Desktop histories (continuations created by message edit/revert and rolloutless paginated chats)
+  must project completed items of a trailing `inProgress` turn incrementally in place rather than dropping the open
+  turn or rewriting multi-megabyte projections every second. Record an open-turn prefix cursor (highest projected item
+  ordinal, count, and digest) plus any immediately preceding unsettled turn in `<file>.mark` so new items and turn
+  completion append without rotating the file inode, while edits, earlier insertions, deletions, or rollbacks fail
+  closed to a full rewrite before any byte is written. Keep continuation lineage resolution fail-closed when the
+  continuation rollout is missing so abandoned pre-revert turns never leak (#42359).
 
 ## Antigravity can defer task completions until the next turn (#25468)
 
@@ -548,6 +585,16 @@ after the input. The CLI shows `⚠ <message>` and `Error ID: <conversation>-<st
 503 capacity retries are exported as `API error (attempt N)` steps. A turn with nothing after its input is therefore not
 proof that the model returned nothing: read the screen's `Error ID` block before calling it empty, and accept it only for
 the pane's own conversation and an index after the input.
+
+## A message missing from Antigravity's export can still be in the conversation (#42471)
+
+A message that is cut within some 20 ms of being sent never gets into `transcript.jsonl` or `transcript_full.jsonl`, and its
+request is answered `cancelled`. It looks as if Antigravity never took it. It did: `conversations/<id>.db` has it as a step
+(`step_type` 14), the export skips that step number, and the next request to the model carries it. Sending it again makes the
+model read it twice. So never conclude from the export alone that a message was not read, and check such a rule against the
+real program: a fake that writes only what the test tells it to agrees with any theory. The CLI runs without a sign-in and
+without a network: an empty `HOME` with `{"modelProvider":"gemini"}` in `.gemini/antigravity-cli/settings.json`, any
+`GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL` at a small local stand-in for the model, all under `sandbox-exec`.
 
 ## Antigravity's live steps and its export do not line up step for step (#35542)
 
@@ -601,3 +648,26 @@ below the watermark (or continues such a read page by page) is complete for its 
 push above the watermark and an empty answer change nothing. Never cache the synthetic tail as committed history: an
 Android cache stores only the prefix up to the watermark, and a cache from an older build that holds two copies of one
 user message is cut before that line so catch-up reads it again.
+
+## What an engine writes around a message is not the owner's (#41190)
+
+Orca hands its agents one text: its own context, a run's or another agent's words, and the owner's. Read as typed, a
+scheduled run answered questions, opened titles and was reported to the manager as the owner's words, and
+nothing looked broken: every bubble had text in it.
+
+- A line that reads as the owner's can decide things (a pending decision, a question, a task). So the owner's is the last
+  reading, not the first: only when the whole line was read and nothing in it names another writer. What does not read to
+  its end is kept as written, under anybody's name but theirs. Never cut context off at a guess; a rule about hiding
+  nothing and a rule about attributing nothing pull in different directions there, and only "keep it, folded" satisfies both.
+- Decide whose session it is by what its transcript says on disk (Claude Code's `entrypoint`, a rollout's `originator`), not
+  by whether the engine runs: history is read when it does not.
+- The chats on disk hold most of what an engine writes, not all of it. A chat that changed its agent, a group room and the
+  prompts after a restart were in none of those at hand. List every place in the engine that sends a message, then play
+  the scenes in a throwaway one and read what the agent was really given.
+- "Nothing to say" is a state of the turn, not a text. As a text it became the last words, a finished turn, a push, a
+  task's answer and an unread mark, each in its own place; as a flag on the item and the row, each of them asks once.
+  What stands is what was said before, and `updated_at` must stay the truth, or archiving and idle rules misfire.
+- A read mark kept by turn (#41291) says nothing about the answer before a turn with nothing to say. Carry how far the
+  session was read, and remember it when the other app takes its mark away.
+- A reader that searches for an end mark from every start is quadratic on text with many starts and no end. Look for the
+  one end the format allows once.

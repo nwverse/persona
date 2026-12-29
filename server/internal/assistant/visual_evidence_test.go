@@ -3,15 +3,11 @@
 package assistant
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"html"
-	"image"
-	"image/color"
-	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,6 +19,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
@@ -30,17 +28,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/decisioncard"
 )
-
-func visualTestPNG(t *testing.T) []byte {
-	t.Helper()
-	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
-	img.Set(0, 0, color.RGBA{R: 20, G: 130, B: 240, A: 255})
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		t.Fatalf("png.Encode: %v", err)
-	}
-	return buf.Bytes()
-}
 
 type uploadTimeoutHub struct {
 	Hub         Hub
@@ -143,8 +130,7 @@ func testDecisionScratchScreenshotHTTP(t *testing.T, alias bool) {
 	}
 }
 
-// TestVisualEvidenceDecisionCardEndToEndAllLocales exercises localized decision cards
-// with uploaded images, private image reads, upload fallback, metrics, and preview links.
+// TestVisualEvidenceDecisionCardEndToEndAllLocales exercises localized decision cards with uploaded images, private image reads, upload fallback, metrics, and preview links.
 func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 	needsLarkLayer(t)
 	pngBytes := visualTestPNG(t)
@@ -346,7 +332,7 @@ func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 				}
 			}
 
-			// Verify uploaded img_keys were persisted onto acceptAsk so subsequent renders do not re-upload them.
+			// Verify uploaded img_keys were persisted onto acceptance.Ask so subsequent renders do not re-upload them.
 			a := askOf(s, todo.ID)
 			if a == nil || a.VisualEvidence == nil || len(a.VisualEvidence.Screenshots) != 4 {
 				t.Fatalf("persisted ask VisualEvidence = %+v", a)
@@ -362,7 +348,8 @@ func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 			mu.Lock()
 			beforeCount := len(uploadedNames)
 			mu.Unlock()
-			cp := copyAcceptAsk(a)
+			cp := *a
+			cp.VisualEvidence = cp.VisualEvidence.Clone()
 			cp.VisualEvidence.Screenshots[3].Path = "" // only test already-resolved 0..2
 			if changed := s.prepareVisualEvidence(context.Background(), todoNow(s, todo.ID), &cp); changed {
 				t.Fatal("prepareVisualEvidence should be a no-op when all screenshots have img_keys")
@@ -418,16 +405,13 @@ func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 	}
 }
 
-// TestVisualEvidencePrivacyGateFailClosed verifies P0-2: Health space, Redact track, content-level
-// exitPolicy match (including visual evidence text), and private "Just me" turns MUST block
-// prepareVisualEvidence BEFORE any file.chunk RPC or FeishuUploadImage call, AND suppress visual
-// evidence from Feishu decision cards.
+// TestVisualEvidencePrivacyGateFailClosed verifies P0-2: Health space, Redact track, content-level exitPolicy match (including visual evidence text), and private "Just me" turns MUST block prepareVisualEvidence BEFORE any file.chunk RPC or FeishuUploadImage call, AND suppress visual evidence from Feishu decision cards.
 func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 	needsLarkLayer(t)
 	needsRecordingModule(t)
 	pngBytes := visualTestPNG(t)
 
-	runBlockedCase := func(t *testing.T, st Store, setup func(t *testing.T, s *Service, f *fakeHub, todo *Todo, ask *acceptAsk)) {
+	runBlockedCase := func(t *testing.T, st Store, setup func(t *testing.T, s *Service, f *fakeHub, todo *Todo, ask *acceptance.Ask)) {
 		t.Helper()
 		s, f, todo, _, _ := conclusionServiceOn(t, st, true)
 		f.setLocale(string(i18n.En))
@@ -449,10 +433,10 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 		})
 
 		cur := todoNow(s, todo.ID)
-		ask := acceptAsk{
+		ask := acceptance.Ask{
 			AskedAt:       time.Now().UTC(),
 			Conclusion:    true,
-			Outcome:       outcomeDecide,
+			Outcome:       acceptance.OutcomeDecide,
 			WhyOwner:      whyIrreversible,
 			Headline:      "Approve update?",
 			Reason:        "Approve update?",
@@ -464,13 +448,13 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 				{Label: "Approve", LeadsTo: "Continues."},
 				{Label: "Hold", LeadsTo: "Waits."},
 			},
-			VisualEvidence: &visualEvidence{
-				Screenshots: []visualScreenshot{
+			VisualEvidence: &acceptance.VisualEvidence{
+				Screenshots: []acceptance.VisualScreenshot{
 					{Label: "Private capture", Path: "private.png"},
 					{Label: "Remote private capture", Path: "/code/app/private.png", MachineID: "box"},
 					{Label: "Preuploaded private", ImgKey: "img_v3_pre_private01"},
 				},
-				Metrics: []visualMetricRow{{Metric: "Private metric", Before: "10", After: "20", Delta: "+10"}},
+				Metrics: []acceptance.VisualMetricRow{{Metric: "Private metric", Before: "10", After: "20", Delta: "+10"}},
 				Links:   []visualLink{{Label: "Private preview", URL: "https://preview.example.com/private"}},
 			},
 		}
@@ -495,7 +479,7 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 	}
 
 	t.Run("health space", func(t *testing.T) {
-		runBlockedCase(t, nil, func(_ *testing.T, _ *Service, _ *fakeHub, todo *Todo, _ *acceptAsk) {
+		runBlockedCase(t, nil, func(_ *testing.T, _ *Service, _ *fakeHub, todo *Todo, _ *acceptance.Ask) {
 			todo.Spaces = append(todo.Spaces, TodoSpace{MachineID: "box", Space: SpaceHealth})
 		})
 	})
@@ -539,10 +523,10 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 
 		cur := todoNow(s, todo.ID)
 		cur.Spaces = append(cur.Spaces, TodoSpace{MachineID: "box", Space: "qa-vis-redact"})
-		ask := acceptAsk{
+		ask := acceptance.Ask{
 			AskedAt:       time.Now().UTC(),
 			Conclusion:    true,
-			Outcome:       outcomeDecide,
+			Outcome:       acceptance.OutcomeDecide,
 			WhyOwner:      whyIrreversible,
 			Headline:      "Approve update?",
 			Reason:        "Approve update?",
@@ -554,13 +538,13 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 				{Label: "Approve", LeadsTo: "Continues."},
 				{Label: "Hold", LeadsTo: "Waits."},
 			},
-			VisualEvidence: &visualEvidence{
-				Screenshots: []visualScreenshot{
+			VisualEvidence: &acceptance.VisualEvidence{
+				Screenshots: []acceptance.VisualScreenshot{
 					{Label: "Private capture", Path: "private.png"},
 					{Label: "Remote private capture", Path: "/code/app/private.png", MachineID: "box"},
 					{Label: "Preuploaded private", ImgKey: "img_v3_pre_private01"},
 				},
-				Metrics: []visualMetricRow{{Metric: "Private metric", Before: "10", After: "20", Delta: "+10"}},
+				Metrics: []acceptance.VisualMetricRow{{Metric: "Private metric", Before: "10", After: "20", Delta: "+10"}},
 				Links:   []visualLink{{Label: "Private preview", URL: "https://preview.example.com/private"}},
 			},
 		}
@@ -579,7 +563,7 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 	})
 
 	t.Run("exitPolicy matches sensitive visual evidence text", func(t *testing.T) {
-		runBlockedCase(t, nil, func(_ *testing.T, s *Service, f *fakeHub, _ *Todo, _ *acceptAsk) {
+		runBlockedCase(t, nil, func(_ *testing.T, s *Service, f *fakeHub, _ *Todo, _ *acceptance.Ask) {
 			s.noInfoTag = false
 			f.mu.Lock()
 			f.infoTag = `{"categories":["finance"]}`
@@ -588,18 +572,14 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 	})
 
 	t.Run("justMeNow private turn on task agent", func(t *testing.T) {
-		runBlockedCase(t, nil, func(_ *testing.T, s *Service, _ *fakeHub, _ *Todo, _ *acceptAsk) {
+		runBlockedCase(t, nil, func(_ *testing.T, s *Service, _ *fakeHub, _ *Todo, _ *acceptance.Ask) {
 			s.meetingHooks().JustMeSent("box", "s1")
 			s.meetingHooks().JustMeStarted("box", "s1", true, false)
 		})
 	})
 }
 
-// TestVisualEvidenceRemoteWorkspaceContainment verifies P0-3:
-//   - Home-relative (~) and paths outside the bound agent's Cwd (including sibling-prefix paths like
-//     /code/app-other/...) are rejected before file.chunk;
-//   - Tasks without a bound agent workspace cannot escalate to hubMachine;
-//   - Setting machine_id to hubMachine cannot bypass visualEvidenceRoot.
+// TestVisualEvidenceRemoteWorkspaceContainment verifies P0-3:   - Home-relative (~) and paths outside the bound agent's Cwd (including sibling-prefix paths like     /code/app-other/...) are rejected before file.chunk;   - Tasks without a bound agent workspace cannot escalate to hubMachine;   - Setting machine_id to hubMachine cannot bypass visualEvidenceRoot.
 func TestVisualEvidenceRemoteWorkspaceContainment(t *testing.T) {
 	needsLarkLayer(t)
 	pngBytes := visualTestPNG(t)
@@ -634,9 +614,9 @@ func TestVisualEvidenceRemoteWorkspaceContainment(t *testing.T) {
 			"/code/app/../other/escape.png",
 		}
 		for _, p := range badPaths {
-			ask := acceptAsk{
-				VisualEvidence: &visualEvidence{
-					Screenshots: []visualScreenshot{{Label: "Bad", Path: p, MachineID: "box"}},
+			ask := acceptance.Ask{
+				VisualEvidence: &acceptance.VisualEvidence{
+					Screenshots: []acceptance.VisualScreenshot{{Label: "Bad", Path: p, MachineID: "box"}},
 				},
 			}
 			s.prepareVisualEvidence(ctx, cur, &ask)
@@ -650,9 +630,9 @@ func TestVisualEvidenceRemoteWorkspaceContainment(t *testing.T) {
 	})
 
 	t.Run("allows canonical path strictly inside bound agent cwd", func(t *testing.T) {
-		ask := acceptAsk{
-			VisualEvidence: &visualEvidence{
-				Screenshots: []visualScreenshot{{Label: "Good", Path: "/code/app/out/chart.png", MachineID: "box"}},
+		ask := acceptance.Ask{
+			VisualEvidence: &acceptance.VisualEvidence{
+				Screenshots: []acceptance.VisualScreenshot{{Label: "Good", Path: "/code/app/out/chart.png", MachineID: "box"}},
 			},
 		}
 		s.prepareVisualEvidence(ctx, cur, &ask)
@@ -665,9 +645,9 @@ func TestVisualEvidenceRemoteWorkspaceContainment(t *testing.T) {
 		beforeNode := nodeCalls.Load()
 		noAgentTodo := cur
 		noAgentTodo.Agents = nil
-		ask := acceptAsk{
-			VisualEvidence: &visualEvidence{
-				Screenshots: []visualScreenshot{{Label: "Hub LFI", Path: "/tmp/hub-secret.png"}},
+		ask := acceptance.Ask{
+			VisualEvidence: &acceptance.VisualEvidence{
+				Screenshots: []acceptance.VisualScreenshot{{Label: "Hub LFI", Path: "/tmp/hub-secret.png"}},
 			},
 		}
 		s.prepareVisualEvidence(ctx, noAgentTodo, &ask)
@@ -688,9 +668,9 @@ func TestVisualEvidenceRemoteWorkspaceContainment(t *testing.T) {
 		// Even if an agent were bound on hubMachine, visualEvidenceRoot must remain mandatory.
 		hubBoundTodo := cur
 		hubBoundTodo.Agents = []TodoAgent{{MachineID: hubMachine, SessionID: "s_hub", Cwd: "/tmp"}}
-		ask := acceptAsk{
-			VisualEvidence: &visualEvidence{
-				Screenshots: []visualScreenshot{{Label: "Bypass attempt", Path: "/tmp/outside-root.png", MachineID: hubMachine}},
+		ask := acceptance.Ask{
+			VisualEvidence: &acceptance.VisualEvidence{
+				Screenshots: []acceptance.VisualScreenshot{{Label: "Bypass attempt", Path: "/tmp/outside-root.png", MachineID: hubMachine}},
 			},
 		}
 		s.prepareVisualEvidence(ctx, hubBoundTodo, &ask)
@@ -700,9 +680,7 @@ func TestVisualEvidenceRemoteWorkspaceContainment(t *testing.T) {
 	})
 }
 
-// TestVisualEvidencePostAskPreparedNoDataRace verifies P0-4 under -race: postAsk deep-copies
-// c.prepared and prepareVisualEvidence mutates only a cloned VisualEvidence, so concurrent
-// saveAcceptErrLocked (JSON-marshaling c.prepared) never races with in-flight image preparation.
+// TestVisualEvidencePostAskPreparedNoDataRace verifies P0-4 under -race: postAsk deep-copies c.prepared and prepareVisualEvidence mutates only a cloned VisualEvidence, so concurrent saves (JSON-marshaling c.prepared) never races with in-flight image preparation.
 func TestVisualEvidencePostAskPreparedNoDataRace(t *testing.T) {
 	needsLarkLayer(t)
 	pngBytes := visualTestPNG(t)
@@ -724,15 +702,12 @@ func TestVisualEvidencePostAskPreparedNoDataRace(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	s.accept.mu.Lock()
-	s.loadAcceptLocked(ctx)
-	s.accept.asks[todo.ID] = &acceptAsk{} // active claim like askConclusion
-	s.accept.mu.Unlock()
+	acceptancetest.Claim(s.accept, todo.ID) // active claim like askConclusion
 
-	ask := acceptAsk{
+	ask := acceptance.Ask{
 		AskedAt:       time.Now().UTC(),
 		Conclusion:    true,
-		Outcome:       outcomeDecide,
+		Outcome:       acceptance.OutcomeDecide,
 		WhyOwner:      whyIrreversible,
 		Headline:      "Race test decision?",
 		Reason:        "Race test decision?",
@@ -742,8 +717,8 @@ func TestVisualEvidencePostAskPreparedNoDataRace(t *testing.T) {
 			{Label: "Ship", LeadsTo: "Ships."},
 			{Label: "Hold", LeadsTo: "Holds."},
 		},
-		VisualEvidence: &visualEvidence{
-			Screenshots: []visualScreenshot{{Label: "Race shot", Path: "race.png"}},
+		VisualEvidence: &acceptance.VisualEvidence{
+			Screenshots: []acceptance.VisualScreenshot{{Label: "Race shot", Path: "race.png"}},
 		},
 	}
 
@@ -764,9 +739,7 @@ func TestVisualEvidencePostAskPreparedNoDataRace(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for range 20 {
-			s.accept.mu.Lock()
-			_ = s.saveAcceptErrLocked(ctx)
-			s.accept.mu.Unlock()
+			s.accept.Briefed(ctx, nil, false)
 		}
 	}()
 	close(gh.release)
@@ -781,9 +754,7 @@ func TestVisualEvidencePostAskPreparedNoDataRace(t *testing.T) {
 	}
 }
 
-// TestVisualEvidenceContainedLocalRootSymlinkAlias verifies P1-3: when visualEvidenceRoot itself
-// traverses a symlink (such as macOS /var -> /private/var), an absolute path using the aliased
-// root prefix is accepted while symlink escapes outside the root are still blocked by os.OpenRoot.
+// TestVisualEvidenceContainedLocalRootSymlinkAlias verifies P1-3: when visualEvidenceRoot itself traverses a symlink (such as macOS /var -> /private/var), an absolute path using the aliased root prefix is accepted while symlink escapes outside the root are still blocked by os.OpenRoot.
 func TestVisualEvidenceContainedLocalRootSymlinkAlias(t *testing.T) {
 	pngBytes := visualTestPNG(t)
 	realDir := t.TempDir()
@@ -814,9 +785,7 @@ func TestVisualEvidenceContainedLocalRootSymlinkAlias(t *testing.T) {
 	}
 }
 
-// TestVisualEvidenceRetryPersistsImgKeyOnTransientPostError verifies P2-1: when retryAcceptance
-// uploads a screenshot and FeishuPost fails transiently, the newly obtained img_key is persisted
-// immediately so the next retry tick posts without re-uploading.
+// TestVisualEvidenceRetryPersistsImgKeyOnTransientPostError verifies P2-1: when retryAcceptance uploads a screenshot and FeishuPost fails transiently, the newly obtained img_key is persisted immediately so the next retry tick posts without re-uploading.
 func TestVisualEvidenceRetryPersistsImgKeyOnTransientPostError(t *testing.T) {
 	needsLarkLayer(t)
 	pngBytes := visualTestPNG(t)
@@ -889,9 +858,7 @@ func TestVisualEvidenceRetryPersistsImgKeyOnTransientPostError(t *testing.T) {
 	}
 }
 
-// TestVisualEvidenceValidationAndSecurityNegativeCases verifies both strict task_review input
-// rejection and fail-open runtime guards (symlink escape, directory, oversize, fake-PNG SVG,
-// foreign machine_id, upload timeout, and Markdown/table injection escaping).
+// TestVisualEvidenceValidationAndSecurityNegativeCases verifies both strict task_review input rejection and fail-open runtime guards (symlink escape, directory, oversize, fake-PNG SVG, foreign machine_id, upload timeout, and Markdown/table injection escaping).
 func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 	needsLarkLayer(t)
 	pngBytes := visualTestPNG(t)
@@ -989,10 +956,10 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 			return proto.FileChunk{}, nil
 		})
 
-		a := acceptAsk{
+		a := acceptance.Ask{
 			AskedAt:       time.Now().UTC(),
 			Conclusion:    true,
-			Outcome:       outcomeDecide,
+			Outcome:       acceptance.OutcomeDecide,
 			WhyOwner:      whyIrreversible,
 			Headline:      "Approve visual security verification?",
 			Reason:        "Approve visual security verification?",
@@ -1002,23 +969,20 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 				{Label: "Approve", LeadsTo: "Continues."},
 				{Label: "Reject", LeadsTo: "Stops."},
 			},
-			VisualEvidence: &visualEvidence{
-				Screenshots: []visualScreenshot{
+			VisualEvidence: &acceptance.VisualEvidence{
+				Screenshots: []acceptance.VisualScreenshot{
 					{Label: "Symlink escape", Path: "escape-link.png", PreviewURL: "https://preview.example.com/safe-fallback"},
 					{Label: "Dir file", Path: "dir-not-file.png"},
 					{Label: "Oversize", Path: "huge.png"},
 					{Label: "Fake PNG", Path: "fake.png"},
 				},
-				// Defense-in-depth: unsafe links directly injected onto acceptAsk must be stripped at render time.
+				// Defense-in-depth: unsafe links directly injected onto acceptance.Ask must be stripped at render time.
 				Links: []visualLink{
 					{Label: "Bad JS", URL: "javascript:alert(1)", Kind: "preview"},
 					{Label: "Good Preview", URL: "https://preview.example.com/ok", Kind: "preview"},
 				},
 			},
 		}
-		s.accept.mu.Lock()
-		s.loadAcceptLocked(context.Background())
-		s.accept.mu.Unlock()
 		if ok := s.postAsk(context.Background(), todoNow(s, todo.ID), a); !ok {
 			t.Fatal("postAsk failed; security degradation must remain fail-open and still post the decision card")
 		}
@@ -1044,8 +1008,8 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 
 		// Also verify unauthorized foreign machine_id is blocked without touching node RPC.
 		foreignAsk := a
-		foreignAsk.VisualEvidence = &visualEvidence{
-			Screenshots: []visualScreenshot{{Label: "Foreign", Path: "/code/app/secret.png", MachineID: "untrusted-box"}},
+		foreignAsk.VisualEvidence = &acceptance.VisualEvidence{
+			Screenshots: []acceptance.VisualScreenshot{{Label: "Foreign", Path: "/code/app/secret.png", MachineID: "untrusted-box"}},
 		}
 		s.prepareVisualEvidence(context.Background(), todoNow(s, todo.ID), &foreignAsk)
 		if nodeCalls.Load() != 0 {
@@ -1077,10 +1041,10 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, "slow.png"), pngBytes, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		a := acceptAsk{
+		a := acceptance.Ask{
 			AskedAt:       time.Now().UTC(),
 			Conclusion:    true,
-			Outcome:       outcomeDecide,
+			Outcome:       acceptance.OutcomeDecide,
 			WhyOwner:      whyIrreversible,
 			Headline:      "Ship despite slow image upload?",
 			Reason:        "Ship despite slow image upload?",
@@ -1090,15 +1054,12 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 				{Label: "Ship", LeadsTo: "Ships."},
 				{Label: "Hold", LeadsTo: "Holds."},
 			},
-			VisualEvidence: &visualEvidence{
-				Screenshots: []visualScreenshot{
+			VisualEvidence: &acceptance.VisualEvidence{
+				Screenshots: []acceptance.VisualScreenshot{
 					{Label: "Slow shot", Path: "slow.png", PreviewURL: "https://preview.example.com/slow"},
 				},
 			},
 		}
-		s.accept.mu.Lock()
-		s.loadAcceptLocked(context.Background())
-		s.accept.mu.Unlock()
 		if ok := s.postAsk(context.Background(), todoNow(s, todo.ID), a); !ok {
 			t.Fatal("postAsk must succeed even when image upload times out")
 		}
@@ -1179,27 +1140,24 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 	})
 }
 
-// TestVisualEvidenceCardComponentAndByteCapStress verifies that a maximum-density visual decision
-// card (6 screenshots capped to 4, 12 metrics capped to 8, 6 links capped to 4, 4 verbose options,
-// long evidence_detail) strictly obeys Feishu's 200-component cap, MaxBytes, nesting invariant,
-// overflow invariant, and M2 first-screen pre-button budget.
+// TestVisualEvidenceCardComponentAndByteCapStress verifies that a maximum-density visual decision card (6 screenshots capped to 4, 12 metrics capped to 8, 6 links capped to 4, 4 verbose options, long evidence_detail) strictly obeys Feishu's 200-component cap, MaxBytes, nesting invariant, overflow invariant, and M2 first-screen pre-button budget.
 func TestVisualEvidenceCardComponentAndByteCapStress(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, _, _ := conclusionService(t, true)
 	f.setLocale(string(i18n.En))
 
-	screenshots := make([]visualScreenshot, 6)
+	screenshots := make([]acceptance.VisualScreenshot, 6)
 	for i := range screenshots {
-		screenshots[i] = visualScreenshot{
+		screenshots[i] = acceptance.VisualScreenshot{
 			Label:      "Screenshot capture view with descriptive name",
 			Caption:    strings.Repeat("Verified visual layout alignment and color contrast. ", 3),
 			ImgKey:     "img_v3_stress_0000" + string(rune('a'+i)),
 			PreviewURL: "https://preview.example.com/shot/" + string(rune('a'+i)),
 		}
 	}
-	metrics := make([]visualMetricRow, 12)
+	metrics := make([]acceptance.VisualMetricRow, 12)
 	for i := range metrics {
-		metrics[i] = visualMetricRow{
+		metrics[i] = acceptance.VisualMetricRow{
 			Metric: "Verification metric " + string(rune('A'+i)),
 			Before: "1,234 ms (baseline)",
 			After:  "456 ms (candidate)",
@@ -1216,10 +1174,10 @@ func TestVisualEvidenceCardComponentAndByteCapStress(t *testing.T) {
 		}
 	}
 
-	a := acceptAsk{
+	a := acceptance.Ask{
 		AskedAt:        time.Now().UTC(),
 		Conclusion:     true,
-		Outcome:        outcomeDecide,
+		Outcome:        acceptance.OutcomeDecide,
 		WhyOwner:       whyIrreversible,
 		Headline:       "All visual regression checks and benchmarks completed — approve rollout?",
 		Reason:         "All visual regression checks and benchmarks completed — approve rollout?",
@@ -1233,7 +1191,7 @@ func TestVisualEvidenceCardComponentAndByteCapStress(t *testing.T) {
 			{Label: "Request visual polish", LeadsTo: "Returns task to agent with spacing adjustment notes."},
 			{Label: "Abort release", LeadsTo: "Closes release branch without deploying changes."},
 		},
-		VisualEvidence: &visualEvidence{
+		VisualEvidence: &acceptance.VisualEvidence{
 			Screenshots: screenshots,
 			Metrics:     metrics,
 			Links:       links,
@@ -1250,10 +1208,7 @@ func TestVisualEvidenceCardComponentAndByteCapStress(t *testing.T) {
 	}
 }
 
-// TestVisualEvidenceExtremeChineseAndLongLinkFitsMaxBytes verifies P1-1: dynamic exact tail
-// measurement keeps a multi-byte Chinese decision card with a 2,048-byte a.Link, full visual
-// evidence, 2,000-rune Chinese evidence_detail, AND a simulated extmgr workbench stamp strictly
-// within botcard.MaxBytes (24,000 B), <= 200 components, and valid Card JSON 2.0 nesting.
+// TestVisualEvidenceExtremeChineseAndLongLinkFitsMaxBytes verifies P1-1: dynamic exact tail measurement keeps a multi-byte Chinese decision card with a 2,048-byte a.Link, full visual evidence, 2,000-rune Chinese evidence_detail, AND a simulated extmgr workbench stamp strictly within botcard.MaxBytes (24,000 B), <= 200 components, and valid Card JSON 2.0 nesting.
 func TestVisualEvidenceExtremeChineseAndLongLinkFitsMaxBytes(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, _, _ := conclusionService(t, true)
@@ -1264,18 +1219,18 @@ func TestVisualEvidenceExtremeChineseAndLongLinkFitsMaxBytes(t *testing.T) {
 		longLink = longLink[:2048]
 	}
 
-	screenshots := make([]visualScreenshot, 4)
+	screenshots := make([]acceptance.VisualScreenshot, 4)
 	for i := range screenshots {
-		screenshots[i] = visualScreenshot{
+		screenshots[i] = acceptance.VisualScreenshot{
 			Label:      "看板核心图表变更后全屏截图验证视图" + string(rune('一'+i)),
 			Caption:    strings.Repeat("移动端与桌面端视觉回归核对通过，文字与间距对齐无截断。", 4),
 			ImgKey:     "img_v3_zh_extreme_0" + string(rune('1'+i)),
 			PreviewURL: "https://preview.example.com/zh-shot/" + string(rune('1'+i)) + "?env=staging&viewport=mobile",
 		}
 	}
-	metrics := make([]visualMetricRow, 8)
+	metrics := make([]acceptance.VisualMetricRow, 8)
 	for i := range metrics {
-		metrics[i] = visualMetricRow{
+		metrics[i] = acceptance.VisualMetricRow{
 			Metric: "核心性能与一致性指标项" + string(rune('甲'+i)),
 			Before: "基准值 2,480 毫秒（旧版）",
 			After:  "候选值 890 毫秒（新版）",
@@ -1292,10 +1247,10 @@ func TestVisualEvidenceExtremeChineseAndLongLinkFitsMaxBytes(t *testing.T) {
 		}
 	}
 
-	a := acceptAsk{
+	a := acceptance.Ask{
 		AskedAt:        time.Now().UTC(),
 		Conclusion:     true,
-		Outcome:        outcomeDecide,
+		Outcome:        acceptance.OutcomeDecide,
 		WhyOwner:       whyIrreversible,
 		Headline:       "新版看板可视化验收截图与八项核心指标均已达标，是否立即推送至全量生产环境？",
 		Reason:         "新版看板可视化验收截图与八项核心指标均已达标，是否立即推送至全量生产环境？",
@@ -1309,7 +1264,7 @@ func TestVisualEvidenceExtremeChineseAndLongLinkFitsMaxBytes(t *testing.T) {
 			{Label: "打回调整移动端样式", LeadsTo: "保持旧版不变，并让 Agent 按意见微调移动端字号与留白。"},
 			{Label: "暂不发布维持现状", LeadsTo: "关闭本次发布窗口，保留代码等待下一轮迭代。"},
 		},
-		VisualEvidence: &visualEvidence{
+		VisualEvidence: &acceptance.VisualEvidence{
 			Screenshots: screenshots,
 			Metrics:     metrics,
 			Links:       links,
@@ -1341,22 +1296,16 @@ func TestVisualEvidenceExtremeChineseAndLongLinkFitsMaxBytes(t *testing.T) {
 	}
 }
 
-// TestVisualEvidenceM2bBatchCompatibilityAndLegacyIdentity verifies:
-//   - A reversible P1 priority decision WITH visual_evidence is excluded from M2b batch auto-collapse
-//     (requiring individual visual inspection) with localized batch_reason_visual_evidence.
-//   - askRisk marks visual-evidence decisions as OwnerAskRiskOpen (P2-2).
-//   - Visual evidence text is inspected by batchTodoPolicyBlocked / askPolicyBlocked (exitPolicy).
-//   - A legacy decision WITHOUT visual_evidence remains 100% backward-compatible (legacy panel title,
-//     visual_evidence omitted from JSON, still M2b batch-eligible, risk=safe).
+// TestVisualEvidenceM2bBatchCompatibilityAndLegacyIdentity verifies:   - A reversible P1 priority decision WITH visual_evidence is excluded from M2b batch auto-collapse     (requiring individual visual inspection) with localized batch_reason_visual_evidence.   - askRisk marks visual-evidence decisions as OwnerAskRiskOpen (P2-2).   - Visual evidence text is inspected by batchTodoPolicyBlocked / askPolicyBlocked (exitPolicy).   - A legacy decision WITHOUT visual_evidence remains 100% backward-compatible (legacy panel title,     visual_evidence omitted from JSON, still M2b batch-eligible, risk=safe).
 func TestVisualEvidenceM2bBatchCompatibilityAndLegacyIdentity(t *testing.T) {
 	needsLarkLayer(t)
 	s, _, todos := newLarkBatchDecisionEnv(t, 2)
 	ctx := context.Background()
 
-	legacyAsk := &acceptAsk{
+	legacyAsk := &acceptance.Ask{
 		AskedAt:       time.Now().UTC(),
 		Conclusion:    true,
-		Outcome:       outcomeDecide,
+		Outcome:       acceptance.OutcomeDecide,
 		WhyOwner:      whyPriority,
 		Reversible:    true,
 		Headline:      "Ship routine refactor?",
@@ -1368,12 +1317,13 @@ func TestVisualEvidenceM2bBatchCompatibilityAndLegacyIdentity(t *testing.T) {
 			{Label: "Wait", LeadsTo: "Waits."},
 		},
 	}
-	visualAsk := copyAcceptAsk(legacyAsk)
+	visualAsk := *legacyAsk
+	visualAsk.VisualEvidence = visualAsk.VisualEvidence.Clone()
 	visualAsk.Headline = "Approve updated chart layout?"
 	visualAsk.Reason = "Approve updated chart layout?"
-	visualAsk.VisualEvidence = &visualEvidence{
-		Screenshots: []visualScreenshot{{Label: "Chart", ImgKey: "img_v3_batch_check01"}},
-		Metrics:     []visualMetricRow{{Metric: "LCP", Before: "2.4s", After: "1.1s", Delta: "-54%", Status: "improved"}},
+	visualAsk.VisualEvidence = &acceptance.VisualEvidence{
+		Screenshots: []acceptance.VisualScreenshot{{Label: "Chart", ImgKey: "img_v3_batch_check01"}},
+		Metrics:     []acceptance.VisualMetricRow{{Metric: "LCP", Before: "2.4s", After: "1.1s", Delta: "-54%", Status: "improved"}},
 	}
 
 	if !batchRecommendEligible(todos[0], legacyAsk) {
@@ -1382,8 +1332,8 @@ func TestVisualEvidenceM2bBatchCompatibilityAndLegacyIdentity(t *testing.T) {
 	if batchRecommendEligible(todos[1], &visualAsk) {
 		t.Fatal("decision with visual_evidence must be excluded from M2b batch auto-collapse")
 	}
-	if got := batchIneligibleReasonKey(todos[1], &visualAsk); got != "assistant-reports.batch_reason_visual_evidence" {
-		t.Fatalf("batchIneligibleReasonKey = %q, want assistant-reports.batch_reason_visual_evidence", got)
+	if got, grant := batchIneligibleReasonKey(todos[1], &visualAsk), batchIneligibleReasonKey(todos[1], &acceptance.Ask{Recommend: "Allow", Options: []DecisionOption{{Label: "Allow", GrantsExecute: true}}}); got != "assistant-reports.batch_reason_visual_evidence" || grant != "assistant-reports.batch_reason_owner_knows" {
+		t.Fatalf("batchIneligibleReasonKey = %q and, for a grant, %q", got, grant)
 	}
 	if got := askRisk(legacyAsk, nil); got != assistantwire.OwnerAskRiskSafe {
 		t.Fatalf("legacy askRisk = %q, want %q", got, assistantwire.OwnerAskRiskSafe)
@@ -1420,13 +1370,7 @@ func TestVisualEvidenceM2bBatchCompatibilityAndLegacyIdentity(t *testing.T) {
 		t.Fatalf("legacy card unexpectedly rendered visual blocks: imgs=%d metricRows=%d", len(legacyImgs), len(legacyMetricRows))
 	}
 
-	s.accept.mu.Lock()
-	if s.accept.asks == nil {
-		s.accept.asks = map[string]*acceptAsk{}
-	}
-	s.accept.loaded = true
-	s.accept.asks[todos[0].ID] = legacyAsk
-	s.accept.mu.Unlock()
+	acceptancetest.Put(s.accept, todos[0].ID, *legacyAsk)
 	listed := listedAsk(t, s, todos[0].ID)
 	if _, exists := listed["visual_evidence"]; exists {
 		t.Fatalf("legacy todoAsk unexpectedly included visual_evidence: %+v", listed)
@@ -1478,10 +1422,10 @@ func attachTodoImages(s *Service, todoID string, png []byte, count int) {
 	}
 }
 
-func todoImageDecisionAsk() acceptAsk {
-	return acceptAsk{
+func todoImageDecisionAsk() acceptance.Ask {
+	return acceptance.Ask{
 		Conclusion: true,
-		Outcome:    outcomeDecide,
+		Outcome:    acceptance.OutcomeDecide,
 		WhyOwner:   whyIrreversible,
 		Headline:   "Choose the release path",
 		Reason:     "Choose the release path",
@@ -1519,13 +1463,7 @@ func TestDecisionTodoImagesUploadAndRender(t *testing.T) {
 	})
 
 	a := todoImageDecisionAsk()
-	s.accept.mu.Lock()
-	if s.accept.asks == nil {
-		s.accept.asks = map[string]*acceptAsk{}
-	}
-	s.accept.asks[todo.ID] = &acceptAsk{}
-	s.accept.loaded = true
-	s.accept.mu.Unlock()
+	acceptancetest.Claim(s.accept, todo.ID)
 	if !s.postAsk(context.Background(), todoNow(s, todo.ID), a) {
 		t.Fatal("decision card did not post")
 	}
@@ -1594,13 +1532,7 @@ func TestDecisionTodoImageUploadFailureStillPostsCard(t *testing.T) {
 	})
 
 	a := todoImageDecisionAsk()
-	s.accept.mu.Lock()
-	if s.accept.asks == nil {
-		s.accept.asks = map[string]*acceptAsk{}
-	}
-	s.accept.asks[todo.ID] = &acceptAsk{}
-	s.accept.loaded = true
-	s.accept.mu.Unlock()
+	acceptancetest.Claim(s.accept, todo.ID)
 	if !s.postAsk(context.Background(), todoNow(s, todo.ID), a) {
 		t.Fatal("decision card did not post")
 	}
@@ -1637,13 +1569,7 @@ func TestDecisionTodoImagesPrivacyGateReadsAndUploadsNothing(t *testing.T) {
 	s.meetingHooks().JustMeStarted("box", "s1", true, false)
 
 	a := todoImageDecisionAsk()
-	s.accept.mu.Lock()
-	if s.accept.asks == nil {
-		s.accept.asks = map[string]*acceptAsk{}
-	}
-	s.accept.asks[todo.ID] = &acceptAsk{}
-	s.accept.loaded = true
-	s.accept.mu.Unlock()
+	acceptancetest.Claim(s.accept, todo.ID)
 	if !s.postAsk(context.Background(), todoNow(s, todo.ID), a) {
 		t.Fatal("decision card did not post")
 	}
@@ -1656,9 +1582,7 @@ func TestDecisionTodoImagesPrivacyGateReadsAndUploadsNothing(t *testing.T) {
 	}
 }
 
-// TestPrepareDecisionTodoImagesKeepsWireViewClean covers the Web projection: stored attachments
-// already have their own Todo.images entry, so the decision's visual_evidence must not duplicate
-// them or turn an unuploaded manager reference into an "unavailable" screenshot.
+// TestPrepareDecisionTodoImagesKeepsWireViewClean covers the Web projection: stored attachments already have their own Todo.images entry, so the decision's visual_evidence must not duplicate them or turn an unuploaded manager reference into an "unavailable" screenshot.
 func TestPrepareDecisionTodoImagesKeepsWireViewClean(t *testing.T) {
 	png := visualTestPNG(t)
 	s, _, todo, _, _ := conclusionService(t, true)
@@ -1671,7 +1595,7 @@ func TestPrepareDecisionTodoImagesKeepsWireViewClean(t *testing.T) {
 	if got := a.VisualEvidence.Screenshots[0].Label; got != "capture.png" {
 		t.Fatalf("to-do image label = %q, want its basename only", got)
 	}
-	view := a.VisualEvidence.ToTodoView()
+	view := visualEvidenceView(a.VisualEvidence)
 	if view != nil {
 		t.Fatalf("to-do-only images must stay in Todo.images, got visual_evidence %+v", view)
 	}

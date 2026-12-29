@@ -277,7 +277,8 @@ type TodoRunRef struct {
 
 // OwnerAskKind: what an ask wants from the owner. The to-do's own asks: decision, verify (Check the result), retry (a
 // start that failed), signin, steps_proposed, duplicate. A run's asks: question, plan, tool (an approval), secret,
-// form. Open: a newer hub may send other values.
+// form, terminal (it waits, no card can be answered here and it did not say what it asks: its terminal does). Open: a
+// newer hub may send other values.
 const (
 	OwnerAskKindDecision      = "decision"
 	OwnerAskKindVerify        = "verify"
@@ -290,10 +291,11 @@ const (
 	OwnerAskKindTool          = "tool"
 	OwnerAskKindSecret        = "secret"
 	OwnerAskKindForm          = "form"
+	OwnerAskKindTerminal      = "terminal"
 )
 
 // OwnerAskKinds are the values of OwnerAskKind, in order.
-var OwnerAskKinds = []string{"decision", "verify", "retry", "signin", "steps_proposed", "duplicate", "question", "plan", "tool", "secret", "form"}
+var OwnerAskKinds = []string{"decision", "verify", "retry", "signin", "steps_proposed", "duplicate", "question", "plan", "tool", "secret", "form", "terminal"}
 
 // OwnerAskHome: where the ask's full card lives (proposal 3.7): todo, on the to-do's page under its state line; run,
 // at the foot of the run's session. Every other place that shows the ask is a door to that home.
@@ -333,6 +335,35 @@ const (
 // OwnerAskLockscreens are the values of OwnerAskLockscreen, in order.
 var OwnerAskLockscreens = []string{"answer", "open_only"}
 
+// OfferUnverifiedCause: why a decision card's offer whose reason is unverified could not be verified, so the card can
+// say what to do: agent_unknown, computer_offline, launch_failed and target_unresolved as on a plan's row
+// (PlanUnverifiedCause); agent_settings, the agent's own settings decide its permission, so there is no mode Persona
+// could grant; card_outdated, the task's conversation or folder is no longer the one the card was raised for. Closed:
+// a client decodes a value a newer hub sends as unknown and shows its generic sentence.
+// A value this side does not know keeps its raw string and is not Valid.
+type OfferUnverifiedCause string
+
+const (
+	OfferUnverifiedCauseAgentUnknown     OfferUnverifiedCause = "agent_unknown"
+	OfferUnverifiedCauseAgentSettings    OfferUnverifiedCause = "agent_settings"
+	OfferUnverifiedCauseComputerOffline  OfferUnverifiedCause = "computer_offline"
+	OfferUnverifiedCauseLaunchFailed     OfferUnverifiedCause = "launch_failed"
+	OfferUnverifiedCauseTargetUnresolved OfferUnverifiedCause = "target_unresolved"
+	OfferUnverifiedCauseCardOutdated     OfferUnverifiedCause = "card_outdated"
+)
+
+// OfferUnverifiedCauses are the values of OfferUnverifiedCause, in order.
+var OfferUnverifiedCauses = []OfferUnverifiedCause{OfferUnverifiedCauseAgentUnknown, OfferUnverifiedCauseAgentSettings, OfferUnverifiedCauseComputerOffline, OfferUnverifiedCauseLaunchFailed, OfferUnverifiedCauseTargetUnresolved, OfferUnverifiedCauseCardOutdated}
+
+// Valid reports whether v is one of OfferUnverifiedCauses.
+func (v OfferUnverifiedCause) Valid() bool {
+	switch v {
+	case OfferUnverifiedCauseAgentUnknown, OfferUnverifiedCauseAgentSettings, OfferUnverifiedCauseComputerOffline, OfferUnverifiedCauseLaunchFailed, OfferUnverifiedCauseTargetUnresolved, OfferUnverifiedCauseCardOutdated:
+		return true
+	}
+	return false
+}
+
 // TodoExecutionPermission: the manager's permission offer for a writable continuation of this specific read-only
 // assignment. An empty allowed_modes blocks execution. Only the owner's explicit selection can authorize a new mode.
 type TodoExecutionPermission struct {
@@ -346,8 +377,10 @@ type TodoExecutionPermission struct {
 	Source       string   `json:"source"`
 	AllowedModes []string `json:"allowed_modes"`
 	Reason       string   `json:"reason,omitempty"`
-	Workspace    string   `json:"workspace,omitempty"`
-	RoleLabel    string   `json:"role_label,omitempty"`
+	// Why an offer whose reason is unverified could not be verified; omitted for any other reason.
+	UnverifiedCause OfferUnverifiedCause `json:"unverified_cause,omitempty"`
+	Workspace       string               `json:"workspace,omitempty"`
+	RoleLabel       string               `json:"role_label,omitempty"`
 }
 
 // OwnerAskOption: one option of a decision, as its card lists it.
@@ -415,6 +448,23 @@ type OwnerAsk struct {
 	Interaction wireids.InteractionID `json:"interaction,omitempty"`
 }
 
+// TodoCloseGuardCode: server guard blocking completion of an open to-do. Open: a newer hub may send other values.
+const (
+	TodoCloseGuardCodeOutsideDecisionPending      = "outside_decision_pending"
+	TodoCloseGuardCodeInvestigationReviewRequired = "investigation_review_required"
+	TodoCloseGuardCodeInvestigationFindingsOpen   = "investigation_findings_open"
+	TodoCloseGuardCodeInvestigationHandoffOpen    = "investigation_handoff_open"
+)
+
+// TodoCloseGuardCodes are the values of TodoCloseGuardCode, in order.
+var TodoCloseGuardCodes = []string{"outside_decision_pending", "investigation_review_required", "investigation_findings_open", "investigation_handoff_open"}
+
+// TodoCloseGuard: A server guard blocking completion of an open to-do; absent when completion is allowed or closed.
+type TodoCloseGuard struct {
+	// Machine-readable reason code matching the server close guard.
+	Code string `json:"code"`
+}
+
 // TodoSummary: the view of a to-do: the row's `view` on GET /api/v1/todos and GET /api/v1/todos/{id}. The manager
 // works it out from the to-do, its runs' sessions, its asks and the time, so every client draws the same row without
 // rules of its own (proposal 6.1, 6.3). A row without it comes from an older manager and is drawn as before; so is a
@@ -444,6 +494,8 @@ type TodoSummary struct {
 	Asks []OwnerAsk `json:"asks,omitempty"`
 	// Its steps; absent when it has none.
 	Steps *TodoStepCount `json:"steps,omitempty"`
+	// Server close blocker; absent when completion is allowed or the to-do is closed.
+	CloseGuard *TodoCloseGuard `json:"close_guard,omitempty"`
 }
 
 // TodoPlaceKind: what kind of place a To-dos place is (proposal 3.3): all (All To-dos), today, upcoming, or a
@@ -811,10 +863,21 @@ const (
 // TodoAskAnswerOutcomes are the values of TodoAskAnswerOutcome, in order.
 var TodoAskAnswerOutcomes = []string{"later", "decline", "undo"}
 
+// TodoAskAnswerImage: one image attached to the owner's custom decision reply (TodoAskAnswer.images): base64-encoded
+// image bytes and their declared MIME type, validated by the manager before persistence and delivery.
+type TodoAskAnswerImage struct {
+	// Declared MIME type of the image (image/png, image/jpeg, image/webp or image/gif).
+	Mime string `json:"mime"`
+	// Standard base64-encoded image bytes.
+	Data string `json:"data"`
+	// Optional filename supplied by the client for display and fallback notes.
+	Name string `json:"name,omitempty"`
+}
+
 // TodoAskAnswer: the body of POST /api/v1/todos/{id}/asks/{ask}/answer (#10465), the answer to one of the to-do's own
-// asks, named by its view's ask id: at most one of option, response, text and outcome. None is the ask's one action:
-// a failed start started again, a conclusion that says the work cannot be done acknowledged. A run's ask is answered
-// at its card, not here. The operation's id is the X-Persona-Op-Id header, never the body.
+// asks, named by its view's ask id: at most one of option, response, text/images (custom reply) and outcome. None is
+// the ask's one action: a failed start started again, a conclusion that says the work cannot be done acknowledged. A
+// run's ask is answered at its card, not here. The operation's id is the X-Persona-Op-Id header, never the body.
 type TodoAskAnswer struct {
 	// The label of one of a decision's options, as its ask lists it; the recommended one takes the recommendation.
 	Option string `json:"option,omitempty"`
@@ -828,8 +891,11 @@ type TodoAskAnswer struct {
 	// The owner's own words answering a decision, at most 4000 characters (400 beyond): sent to the to-do's Agent as
 	// they are, and kept with its decisions.
 	Text string `json:"text,omitempty"`
-	// With a text answer and collaboration roles enabled, the runtime explicitly requested for a new worker if the
-	// existing session cannot continue. Does not switch a live or resumed session.
+	// Optional images attached to a custom decision reply (alone or with text; mutually exclusive with option, response
+	// and outcome). Requires the decision_reply_images capability.
+	Images []TodoAskAnswerImage `json:"images,omitempty"`
+	// With a custom reply (text and/or images) and collaboration roles enabled, the runtime explicitly requested for a
+	// new worker if the existing session cannot continue. Does not switch a live or resumed session.
 	SuccessorRuntime string `json:"successor_runtime,omitempty"`
 	Outcome          string `json:"outcome,omitempty"`
 	// With outcome undo: the receipt the decline answered.
@@ -925,6 +991,7 @@ var todoViewDefs = map[string]func() any{
 	"OwnerAskOption":          func() any { return new(OwnerAskOption) },
 	"OwnerAskLink":            func() any { return new(OwnerAskLink) },
 	"OwnerAsk":                func() any { return new(OwnerAsk) },
+	"TodoCloseGuard":          func() any { return new(TodoCloseGuard) },
 	"TodoSummary":             func() any { return new(TodoSummary) },
 	"TodoPlace":               func() any { return new(TodoPlace) },
 	"TodoCounts":              func() any { return new(TodoCounts) },
@@ -936,6 +1003,7 @@ var todoViewDefs = map[string]func() any{
 	"TodoResult":              func() any { return new(TodoResult) },
 	"TodoRecap":               func() any { return new(TodoRecap) },
 	"TodoDecidePush":          func() any { return new(TodoDecidePush) },
+	"TodoAskAnswerImage":      func() any { return new(TodoAskAnswerImage) },
 	"TodoAskAnswer":           func() any { return new(TodoAskAnswer) },
 	"TodoStillRunning":        func() any { return new(TodoStillRunning) },
 	"TodoAskAnswered":         func() any { return new(TodoAskAnswered) },

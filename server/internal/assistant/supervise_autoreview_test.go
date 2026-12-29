@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -57,8 +58,10 @@ func TestAutoReviewSkipsUnattributedCheckout(t *testing.T) {
 		task.Workspace.Existing = "/code/app"
 		task.WorkspaceResolved.Path = "/code/app"
 	})
-	s.releaseWorkspaceClaimsOnly(todo.ID)
-	failSupervisionIf(t, !s.preclaimWorkspace(t.Context(), "box", "/code/app", todo.ID), "could not claim the main checkout for the fixture")
+	s.tasks.workspaces.Release(todo.ID)
+	if id, _, _ := s.tasks.workspaces.Reserve(t.Context(), s, "box", "/code/app", todo.ID, false); id != "" {
+		t.Fatalf("could not claim the main checkout for the fixture")
+	}
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", WorkspaceCwd: "/code/app",
 		RepoRoot: "/projects/app", Worktree: "/code/app", Status: proto.StatusIdle})
 	s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Work reported complete"}, nil)
@@ -181,8 +184,12 @@ func bindExistingReviewTree(t *testing.T, s *Service, todo Todo, claim bool) {
 		p.WorkspaceInferred = false
 		p.WorkspaceResolved = &TaskWorkspaceResolved{Machine: "box", Path: reviewWork}
 	})
-	s.releaseWorkspaceClaimsOnly(todo.ID)
-	failSupervisionIf(t, claim && !s.preclaimWorkspace(t.Context(), "box", reviewWork, todo.ID), "could not claim the existing worktree")
+	s.tasks.workspaces.Release(todo.ID)
+	if claim {
+		if id, _, _ := s.tasks.workspaces.Reserve(t.Context(), s, "box", reviewWork, todo.ID, false); id != "" {
+			t.Fatal("could not claim the existing worktree")
+		}
+	}
 }
 
 func parkReviewTask(t *testing.T, s *Service, todo Todo, evidence *ParkEvidence) {
@@ -260,7 +267,7 @@ func TestAutoReviewRechecksBeforeRework(t *testing.T) {
 				worker.Cwd, worker.WorkspaceCwd, worker.Worktree = "/wt/app/replacement", "/wt/app/replacement", "/wt/app/replacement"
 				f.setSessions("box", worker)
 			case "claim lost":
-				s.releaseWorkspaceClaimsOnly(todo.ID)
+				s.tasks.workspaces.Release(todo.ID)
 			case "loop started":
 				worker.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: time.Now().Add(time.Hour)}
 				f.setSessions("box", worker)
@@ -624,19 +631,12 @@ func TestAutoReviewBlockedFastFailAndCleanup(t *testing.T) {
 		a := autoReviewOf(s, todo.ID)
 
 		// Hook-paused permission prompt: node status is still working, while manager holds an unclaimed card.
-		cardDone := make(chan proto.Resolution, 1)
-		s.fleet.mu.Lock()
-		if s.fleet.interactions == nil {
-			s.fleet.interactions = map[string]*pending{}
-		}
-		s.fleet.interactions["ix_rev_perm"] = &pending{
-			ix: proto.Interaction{
+		cardDone := cardbooktest.AnswersTo(t, &s.fleet.cards, pendCard(s, cardbooktest.Card{
+			Ix: proto.Interaction{
 				ID: "ix_rev_perm", MachineID: "box", SessionID: a.SessionID, Kind: proto.IxPermission,
 				ToolName: "Bash", CreatedAt: a.StartedAt,
 			},
-			done: cardDone,
-		}
-		s.fleet.mu.Unlock()
+		}))
 
 		f.setSessions("box",
 			reviewWorker(proto.StatusIdle),
@@ -662,10 +662,7 @@ func TestAutoReviewBlockedFastFailAndCleanup(t *testing.T) {
 			closed, removed := n.cleaned(f)
 			return slices.Equal(closed, []string{a.SessionID}) && len(removed) == 1
 		})
-		s.fleet.mu.Lock()
-		_, stillPending := s.fleet.interactions["ix_rev_perm"]
-		s.fleet.mu.Unlock()
-		failSupervisionIf(t, stillPending, "pending permission card for closed hidden reviewer was not cancelled")
+		failSupervisionIf(t, s.fleet.cards.Has("ix_rev_perm"), "pending permission card for closed hidden reviewer was not cancelled")
 		select {
 		case res := <-cardDone:
 			failSupervisionIf(t, (res.Allow != nil && *res.Allow) || (res.Approve != nil && *res.Approve), "hidden reviewer permission card must never be auto-approved: %+v", res)
@@ -1024,17 +1021,12 @@ func TestAutoReviewTurnEndedYieldsWhenReviewerBlocked(t *testing.T) {
 		ctx := context.Background()
 		a := autoReviewOf(s, todo.ID)
 
-		s.fleet.mu.Lock()
-		if s.fleet.interactions == nil {
-			s.fleet.interactions = map[string]*pending{}
-		}
-		s.fleet.interactions["ix_rev_turn_end"] = &pending{
-			ix: proto.Interaction{
+		pendCard(s, cardbooktest.Card{
+			Ix: proto.Interaction{
 				ID: "ix_rev_turn_end", MachineID: "box", SessionID: a.SessionID, Kind: proto.IxPermission,
 				ToolName: "Bash", CreatedAt: a.StartedAt,
 			},
-		}
-		s.fleet.mu.Unlock()
+		})
 
 		f.setSessions("box",
 			reviewWorker(proto.StatusIdle),
@@ -1202,8 +1194,8 @@ func TestAutoReviewGovernancePR2(t *testing.T) {
 			t.Fatalf("expected budget_exceeded: state=%q review=%+v", v.State, v.AutoReview)
 		}
 		e := directionFilingEnv(t, nil)
-		if code, _ := doRoute(t, e.s, http.MethodPut, "/api/v1/assistant/directions/conv_lead_a/auto-review-policy", `{"auto_review_policy":"before_leader"}`, roleFull); code != http.StatusOK || e.s.directionOf("conv_lead_a").AutoReviewPolicy != assistantwire.AutoReviewPolicyBeforeLeader {
-			t.Fatalf("PUT policy failed: code=%d policy=%q", code, e.s.directionOf("conv_lead_a").AutoReviewPolicy)
+		if code, _ := doRoute(t, e.s, http.MethodPut, "/api/v1/assistant/directions/conv_lead_a/auto-review-policy", `{"auto_review_policy":"before_leader"}`, roleFull); code != http.StatusOK || e.s.directions().Of("conv_lead_a").AutoReviewPolicy != assistantwire.AutoReviewPolicyBeforeLeader {
+			t.Fatalf("PUT policy failed: code=%d policy=%q", code, e.s.directions().Of("conv_lead_a").AutoReviewPolicy)
 		}
 		if res := e.s.toolPersonaSettings(ctx, ToolCall{MachineID: "box", SessionID: "conv_lead_a"}, json.RawMessage(`{"action":"set","key":"direction.conv_lead_a.auto_review_policy","value":"off"}`)); !res.IsError {
 			t.Fatalf("direction lead must not set own auto_review_policy: %+v", res)

@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/node/workspace/deliveryrepo"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -146,7 +147,7 @@ func (n *Node) deliveryGateStatus(ctx context.Context, p repositorywire.Delivery
 	defer releaseDeliveryVerifySlot()
 	verifier := n.deliveryVerifiers.match(p.Repository, p.RepositoryURL)
 	if verifier == nil {
-		return repositorywire.DeliveryGateStatusResult{}, &rpc.Error{Code: "not_configured", Message: "no delivery gate verifier is configured for this repository"}
+		return repositorywire.DeliveryGateStatusResult{}, &rpc.Error{Code: repositorywire.DeliveryGateNotConfigured, Message: "no delivery gate verifier is configured for this repository"}
 	}
 	repo := deliveryrepo.Requested(p.Repository, p.RepositoryURL)
 	return verifier.run(ctx, n.deliveryVerifiers.dir, repo.Path(), sha)
@@ -231,7 +232,7 @@ func (n *Node) deliveryCommitExists(ctx context.Context, p repositorywire.Delive
 		return out, err
 	}
 	if origin, err := git(ctx, root, "config", "--get", "remote.origin.url"); err == nil {
-		canonical := canonicalGitOrigin(strings.TrimSpace(origin), root)
+		canonical := workspace.CanonicalGitOrigin(strings.TrimSpace(origin), root)
 		if !strings.HasPrefix(canonical, "file:") {
 			out.Origin = canonical
 		}

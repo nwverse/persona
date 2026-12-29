@@ -44,6 +44,9 @@ import { resetDirectionNames } from "../lib/direction-names";
 import { resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
 import { getState, patchAssistant, refreshAssistant, reset, upsertSession } from "../lib/store";
 import { sidebarDerivedNav, writeSidebarDerivedNav } from "../lib/labs";
+import { setLook } from "../lib/looks";
+import { resetSidebarPrefs, setPageGroup } from "../lib/sidebar-pages";
+import { addPageGroup } from "../lib/sidebar-page-more";
 import { clearSidebarLocate, locateInSidebar } from "../lib/sidebar-api";
 import { resetSidebarTimeSort, setSidebarTimeSort } from "../lib/sidebar-time-sort";
 import { t } from "../i18n";
@@ -203,7 +206,7 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
     act(() => { setSidebarTimeSort("off"); });
     await flush();
     expect(order()).toEqual(["/persona/older", "/persona/lead"]);
-    expect(recent.querySelectorAll("[data-arrange-row]")).toHaveLength(1);
+    expect([...recent.querySelectorAll("[data-arrange-row]")].map((row) => row.getAttribute("data-arrange-row"))).toEqual(["older", "lead"]);
   });
 
   it("preserves classic when unset and toggles cleanly between classic Sidebar and 3-tab SidebarDerived", async () => {
@@ -234,7 +237,7 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
     expect(host.querySelectorAll("[data-primary-tab]").length).toBe(0);
   });
 
-  it("follows assistant.sidebar_derived_nav from the server over stale localStorage", async () => {
+  it("preserves three-column when either server sidebar_derived_nav or legacy localStorage was enabled, defaulting to single-column when neither is set", async () => {
     await refreshAssistant();
     writeSidebarDerivedNav(true);
 
@@ -243,9 +246,12 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
       root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
     });
     await flush();
-    expect(host.querySelectorAll("[data-primary-tab]").length).toBe(0);
+    expect([...host.querySelectorAll<HTMLElement>("[data-primary-tab]")].map((el) => el.getAttribute("data-primary-tab"))).toEqual([
+      "chats", "dispatched", "local",
+    ]);
 
     await act(async () => {
+      writeSidebarDerivedNav(null);
       patchAssistant({ sidebar_derived_nav: true });
     });
     await flush();
@@ -479,11 +485,11 @@ describe("SidebarDerived pinned directions and expansion", () => {
     // Pinned continuation stays under Mine -> Pinned rather than spawning a Continuations tab.
     expect(chatsPanel.querySelector('[data-chat-sub-tab="continuations"]')).toBeNull();
 
-    // Disclosure button on the pinned direction expands inline to show tasks and launched agents without opening popover.
+    // Disclosure button on the pinned direction expands inline to show flattened sub-Agents directly without opening popover.
     const dir = chatsPanel.querySelector<HTMLElement>('[data-direction="lead-1"]')!;
     const expandBtn = dir.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
     expect(expandBtn.getAttribute("aria-expanded")).toBe("false");
-    expect(dir.querySelector('a[href^="/todos?id="]')).toBeNull();
+    expect(dir.querySelector("[data-conversation-agent]")).toBeNull();
 
     act(() => {
       expandBtn.click();
@@ -491,17 +497,11 @@ describe("SidebarDerived pinned directions and expansion", () => {
     await settle();
 
     expect(expandBtn.getAttribute("aria-expanded")).toBe("true");
-    expect(dir.querySelector('a[href^="/todos?id=todo-1"]')?.getAttribute("href")).toBe("/todos?id=todo-1&standalone=1");
+    expect(dir.querySelector('a[href^="/todos?id="]')).toBeNull();
+    expect(dir.querySelector("[data-direction-view-all]")).toBeNull();
     expect(document.body.querySelector('[aria-haspopup="dialog"][aria-expanded="true"]')).toBeNull();
-
-    const taskExpandBtn = dir.querySelector<HTMLButtonElement>(`button[aria-label="${t("sidebar.task_agents", { name: "Rebalance ETFs" })}"]`)!;
-    act(() => {
-      taskExpandBtn.click();
-    });
-    await settle();
-
-    expect(dir.querySelector('a[href="/s/mac/agent-1"]')?.textContent).toContain("Portfolio worker");
-    expect(dir.querySelector('a[href="/s/mac/agent-2"]')?.textContent).toContain("Sub analyst");
+    expect(dir.querySelector('[data-conversation-agent][href="/s/mac/agent-1"]')?.textContent).toContain("Portfolio worker");
+    expect(dir.querySelector('[data-conversation-agent][href="/s/mac/agent-2"]')?.textContent).toContain("Sub analyst");
 
     // Clicking the pinned conversation row link itself still toggles DerivedChatsPopover on desktop.
     const convLink = dir.querySelector<HTMLAnchorElement>('a[href="/persona/lead-1"]')!;
@@ -902,9 +902,9 @@ describe("SidebarDerived View all chats footer", () => {
 
     const titles = [...document.body.querySelectorAll('[data-all-chats] [role="option"]')].map((el) => el.querySelector(".truncate")?.textContent);
     expect(titles).toEqual([t("sidebar.main_chat"), ...(ordinary ? ["Project notes"] : [])]);
-    // and with the count its sidebar row shows (#38161)
+    // and with the count its sidebar row shows (#38161): with conversation trees enabled by default, the main row uses its direction hint
     expect(host.querySelector("[data-main-chat-row]")?.getAttribute("data-main-waiting")).toBe("1");
-    expect(document.body.querySelector('[data-all-chats] [role="option"] .rounded-full [aria-hidden]')?.textContent).toBe("1");
+    expect(document.body.querySelector('[data-all-chats] [role="option"]')?.textContent).toContain(t("sidebar.leader_needs_you", { count: 1 }));
   });
 
   it("renders View all chats with unarchived count across chat sub-tabs and when Mine is empty", async () => {
@@ -1076,5 +1076,45 @@ describe("SidebarDerived View all chats footer", () => {
     await settle();
 
     expect(document.body.querySelector("[data-all-chats]")).toBeNull();
+  });
+
+  it("hides the Dispatched tab in running-only mode and falls back to Local Agents when Agents-only hides Chats (#40459)", async () => {
+    setLook("agents_view", "active");
+    await mountDerived({ unarchivedCount: 4 });
+
+    // Running-only mode with Chats still visible offers only Chats + Local Agents (no non-functional Dispatched tab).
+    expect(host.querySelector('[data-primary-tab="chats"]')).not.toBeNull();
+    expect(host.querySelector('[data-primary-tab="local"]')).not.toBeNull();
+    expect(host.querySelector('[data-primary-tab="dispatched"]')).toBeNull();
+
+    // Switching to Agents-only while Chats was selected hides the tab bar and renders the Local Agents list (not Dispatched).
+    await act(async () => {
+      setLook("agents_view", "full");
+      setLook("sidebar_view", "agents");
+    });
+    await settle();
+    expect(host.querySelector("[data-primary-tabs]")).toBeNull();
+    expect(host.querySelector("[data-sidebar-chats-panel]")).toBeNull();
+    expect(host.querySelector("[data-sidebar-agents]")).not.toBeNull();
+    expect(host.querySelector("[data-dispatched-tasks]")).toBeNull();
+  });
+
+  it("hides user custom u: page groups in Agents-only mode on both wide and narrow derived sidebars (#40459)", async () => {
+    const work = addPageGroup([""], "CustomWork");
+    setPageGroup("kb", work);
+    setLook("sidebar_view", "agents");
+
+    try {
+      await mountDerived({ unarchivedCount: 2 });
+      expect(host.querySelector(`[data-page-group="${work}"]`)).toBeNull();
+      expect(host.textContent).not.toContain("CustomWork");
+
+      testEnv.narrow = true;
+      await mountDerived({ unarchivedCount: 2 });
+      expect(host.textContent).not.toContain("CustomWork");
+    } finally {
+      testEnv.narrow = false;
+      resetSidebarPrefs();
+    }
   });
 });

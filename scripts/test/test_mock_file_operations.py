@@ -7,6 +7,7 @@ Run on a disposable mock hub:
 import http.client
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -34,6 +35,7 @@ class MockFileOperationTests(unittest.TestCase):
     def setUpClass(cls):
         cls.port = free_port()
         cls.home = tempfile.mkdtemp(prefix="mock-file-operations-")
+        cls.addClassCleanup(shutil.rmtree, cls.home, ignore_errors=True)
         env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
         env.update(HOME=cls.home, PORT=str(cls.port), MOCK_FILES="1", MOCK_FILE_OPS="1", MOCK_FILE_MOVE="1",
                    MOCK_FILE_OP_DELAY="3")

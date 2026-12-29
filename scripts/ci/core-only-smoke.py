@@ -138,8 +138,13 @@ _STANDARD_MODULE_LITERAL_RE = re.compile(r'\bModule:\s*"([a-z0-9-]+)"')
 MODULE_ROUTES = {"mail": "/api/v1/mail/accounts", "recording": "/api/v1/recordings"}
 
 
+# Modules whose module.<id> flag only an extension that claimed them announces (healthhost.ProjectModuleFeatures). The
+# smoke's hub has no claimed extension, so the flag stays absent even while the module is switched on.
+CLAIMED_MODULES = {"health"}
+
+
 # The recordings the knowledge base holds before the hub starts
-# (server/internal/modules/all/recording_writers_recording_fixture_test.go writes them with the knowledge base and the
+# (server/internal/modules/all/recording_fixture_test.go writes them with the knowledge base and the
 # recording module's writers, as a hub with the recording module leaves them): a meeting with its transcript
 # and minutes, and one whose minutes were still to be written. KEPT_WORDS are found by search: a word of the transcript
 # and one of the minutes.
@@ -335,12 +340,46 @@ def module_ids(server=SERVER):
     return sorted(manifests | builtin_module_ids(server))
 
 
-def opt_in_ids():
-    """The opt-in modules (modapi.OptInModules): off on a new hub until the modules row's enabled list names them."""
-    src = (SERVER / "internal/modapi/modapi.go").read_text()
+def _settings_opt_in_ids(server=SERVER):
+    """Built-in module ids declared default-off via settings.ModuleOptIns in assistant/settings/module_switch.go."""
+    path = Path(server) / "internal/assistant/settings/module_switch.go"
+    src = path.read_text(encoding="utf-8")
+    consts = {}
+    for block in re.finditer(r"\bconst\s*\((.*?)\)", src, re.S):
+        for name, value in re.findall(r'\b([A-Za-z_]\w*)\s*=\s*"([a-z0-9-]+)"', block.group(1)):
+            consts[name] = value
+    for name, value in re.findall(r'\bconst\s+([A-Za-z_]\w*)\s*=\s*"([a-z0-9-]+)"', src):
+        consts[name] = value
+    body = re.search(
+        r"func ModuleOptIns\([^)]*\)\s*\[\]string\s*\{[^}]*append\(\[\]string\{([^}]*)\}\s*,\s*modapi\.OptInModules\(\)\.\.\.\)",
+        src,
+        re.S,
+    )
+    check(body, "no ModuleOptIns list in internal/assistant/settings/module_switch.go")
+    ids = set()
+    for raw in body.group(1).split(","):
+        token = raw.strip()
+        if not token:
+            continue
+        literal = re.fullmatch(r'"([a-z0-9-]+)"', token)
+        if literal:
+            ids.add(literal.group(1))
+        elif token in consts:
+            ids.add(consts[token])
+        else:
+            check(False, f"internal/assistant/settings/module_switch.go: unresolvable ModuleOptIns entry {token!r}")
+    return ids
+
+
+def opt_in_ids(server=SERVER):
+    """The opt-in built-in modules: off on a new hub until the modules row's enabled list names them."""
+    src = (Path(server) / "internal/modapi/modapi.go").read_text(encoding="utf-8")
     body = re.search(r"func OptInModules\(\) \[\]string \{\s*return \[\]string\{([^}]*)\}", src)
     check(body, "no OptInModules list in internal/modapi/modapi.go")
-    return re.findall(r'"([a-z0-9-]+)"', body.group(1))
+    ids = set(re.findall(r'"([a-z0-9-]+)"', body.group(1)))
+    builtin = set(module_ids(server))
+    ids.update(_settings_opt_in_ids(server) & builtin)
+    return sorted(ids)
 
 
 def modules_row(off):
@@ -517,14 +556,15 @@ def observe(base, token):
 
 def expect(base, token, loaded, present, absent, programs, connectors, module_exts, flags=True):
     """Every module in present is there (loaded, its flag, programs' extensions and routes, connectors) and every one in
-    absent is not. flags: check every built-in module's module.<id> flag (a core-only hub announces none of them, but
+    absent is not; a module of CLAIMED_MODULES never has its flag here. flags: check every built-in module's module.<id> flag (a core-only hub announces none of them, but
     still announces the `modules` marker every client reads; docs/architecture/core-and-modules.md "Hub flags")."""
     features, extensions, listed = observe(base, token)
     for want, ids in ((True, present), (False, absent)):
         what = "missing" if want else "present"
         for id in ids:
             check((id in loaded) == want, f"module {id} {what} in the manager's modules: loaded {loaded}")
-            check(("module." + id in features) == want, f"flag module.{id} {what} in the hub's features")
+            flag = want and id not in CLAIMED_MODULES
+            check(("module." + id in features) == flag, f"flag module.{id} {'missing' if flag else 'present'} in the hub's features")
         for name in flat(programs, ids):
             check((name in extensions) == want, f"extension {name} {what}: {sorted(extensions)}")
             status, _ = http(f"{base}/api/v1/extensions/{name}/-/assistant-data", token)

@@ -17,7 +17,6 @@ import type { ApprovalDecisionLike } from '../core/ApprovalWait';
 import type { HeldMessageStatusInput, UndeliveredBackgroundTask } from '../core/HeldMessagePresentation';
 
 export class Wire {
-  static readonly legacyStartedBy: string = 'started_by_jarvis';
   static payload(keys: string[], values: Object[]): Record<string, Object> {
     const result: Record<string, Object> = {}; keys.forEach((key: string, index: number) => result[key] = values[index]); return result;
   }
@@ -59,6 +58,15 @@ export class Wire {
     const result = value[key];
     if (!Array.isArray(result)) return [];
     return (result as Object[]).filter((item: Object) => typeof item === 'string').map((item: Object) => item as string);
+  }
+  static stringMap(value: Record<string, Object>, key: string): Record<string, string> {
+    const obj = Wire.object(value, key);
+    const out: Record<string, string> = {};
+    for (const k of Object.keys(obj)) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim()) out[k] = v.trim();
+    }
+    return out;
   }
 }
 
@@ -224,7 +232,8 @@ export class ResourceRow {
   private cachedData(): Record<string, Object> {
     const cached = parsedRowCache.get(this);
     if (cached && cached.raw === this.raw) return cached.parsed;
-    const parsed = Wire.parse(this.raw);
+    const trimmed = this.raw.trim();
+    const parsed: Record<string, Object> = trimmed ? Wire.record(JSON.parse(trimmed) as Object) : Wire.payload([], []);
     parsedRowCache.set(this, new ParsedRowCache(this.raw, parsed));
     return parsed;
   }
@@ -342,10 +351,10 @@ export class ResourceRow {
     row.machine = Wire.text(data, 'machine_id', Wire.text(data, 'machine'));
     row.session = Wire.text(data, 'session_id', kind === 'session' ? row.id : '');
     row.path = Wire.text(data, 'cwd', Wire.text(data, 'path'));
-    row.raw = JSON.stringify(data);
-    const snapshot = cloneJsonRecord(data);
-    parsedRowCache.set(row, new ParsedRowCache(row.raw, snapshot));
-    if (kind === 'session') sessionBadgeFields.set(row, new SessionBadgeFields(row.raw, snapshot));
+    const raw = JSON.stringify(data);
+    row.raw = raw;
+    const parsed = cloneJsonRecord(Wire.record(data));
+    parsedRowCache.set(row, new ParsedRowCache(raw, parsed));
     return row;
   }
   isInstallingManager(): boolean {
@@ -566,8 +575,35 @@ export class HubProfile {
   addresses: string[] = [];
   manualAddressOrder: boolean = false;
   viaAddresses: string[] = [];
+  viaPins: Record<string, string> = {};
+  viaPinNexts: Record<string, string> = {};
   hubId: string = '';
   pin: string = '';
+  pinNext: string = '';
+  tlsPort: number = 0;
   manager: string = '';
   constructor(id: string = '', name: string = '', baseUrl: string = '') { this.id = id; this.name = name; this.baseUrl = baseUrl; }
+  clone(manager?: string): HubProfile {
+    const copy = new HubProfile(this.id, this.name, this.baseUrl);
+    copy.debugMock = this.debugMock;
+    copy.addresses = this.addresses.slice();
+    copy.manualAddressOrder = this.manualAddressOrder;
+    copy.viaAddresses = (this.viaAddresses || []).slice();
+    const clonedPins: Record<string, string> = {};
+    if (this.viaPins) {
+      for (const key of Object.keys(this.viaPins)) clonedPins[key] = this.viaPins[key];
+    }
+    copy.viaPins = clonedPins;
+    const clonedPinNexts: Record<string, string> = {};
+    if (this.viaPinNexts) {
+      for (const key of Object.keys(this.viaPinNexts)) clonedPinNexts[key] = this.viaPinNexts[key];
+    }
+    copy.viaPinNexts = clonedPinNexts;
+    copy.hubId = this.hubId;
+    copy.pin = this.pin;
+    copy.pinNext = this.pinNext || '';
+    copy.tlsPort = this.tlsPort || 0;
+    copy.manager = manager !== undefined ? manager : this.manager;
+    return copy;
+  }
 }

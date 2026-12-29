@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -57,6 +58,23 @@ func TestOrcaCreateTerminalInRegisteredWorktree(t *testing.T) {
 	}
 	if !strings.Contains(createCalls[0], `"worktree":"id:wt-proj"`) {
 		t.Errorf("expected terminal.create for wt-proj, got %s", createCalls[0])
+	}
+}
+
+// A start finds its folder's workspace by the folder, not by what a folder workspace is called in Orca: one that has the
+// folder's name but is kept elsewhere is not it.
+func TestOrcaFolderWorkspaceIsFoundByItsFolder(t *testing.T) {
+	n, _, o, _, _ := orcaNode(t)
+	elsewhere := orcarttest.Worktree("folder:a", "/home/example/.orca/bots/bot", "")
+	elsewhere["workspaceKind"], elsewhere["displayName"] = "folder-workspace", "app"
+	notes := orcarttest.Worktree("folder:n", "/home/example/notes", "")
+	notes["workspaceKind"], notes["displayName"] = "folder-workspace", "Week notes"
+	o.SetWorktrees(elsewhere, notes)
+	launch := n.hosts.Get(host.Orca).(host.Launcher)
+	for cwd, want := range map[string]string{"/code/app": "", "/home/example/notes": "folder:n"} {
+		if ws, err := n.workspaceFor(t.Context(), launch, cwd); err != nil || ws != want {
+			t.Errorf("the workspace for %s: %q %v, want %q", cwd, ws, err, want)
+		}
 	}
 }
 
@@ -267,7 +285,7 @@ func TestOrcaFindsANewTerminalOrcaReKeyed(t *testing.T) {
 		t.Fatalf("typed %+v", w)
 	}
 
-	procs.set(created.Pane.ID, orcaProc{pid: 4242, agent: "claude", cwd: outside})
+	procs.set(created.Pane.ID, orca.NewProc(4242, "claude", outside, time.Time{}, ""))
 	o.SetScreen(handle, "? for shortcuts\n")
 	a, err := n.waitReady(context.Background(), created.Pane.String(), nil)
 	if err != nil || a.Agent != "claude" {
@@ -275,7 +293,7 @@ func TestOrcaFindsANewTerminalOrcaReKeyed(t *testing.T) {
 	}
 
 	procs.set(created.Pane.ID)
-	procs.set(newKey, orcaProc{pid: 4242, agent: "claude", cwd: outside})
+	procs.set(newKey, orca.NewProc(4242, "claude", outside, time.Time{}, ""))
 	h.mu.Lock()
 	h.procsAt = time.Time{}
 	h.mu.Unlock()

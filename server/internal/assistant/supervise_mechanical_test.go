@@ -27,6 +27,10 @@ func setMechanicalTodo(s *Service, todo Todo) {
 }
 
 func TestMechanicalSignalTable(t *testing.T) {
+	putWake := func(s *Service, c *proto.Session, turnAt, wakeAt time.Time) {
+		s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: turnAt, WakeAt: &wakeAt,
+			Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: wakeAt}})
+	}
 	for _, tc := range []struct {
 		name         string
 		setup        func(*testing.T, *Service, *fakeHub, *Todo, *proto.Session, time.Time)
@@ -41,33 +45,29 @@ func TestMechanicalSignalTable(t *testing.T) {
 			mechanicalPR(f, todo.PRURL, "MERGED", "passing", true, true, true, []any{})
 		}},
 		{name: "current future wake defers", setup: func(t *testing.T, s *Service, _ *fakeHub, _ *Todo, c *proto.Session, now time.Time) {
-			at := now.Add(time.Hour)
-			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt, WakeAt: &at,
-				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: at}})
+			putWake(s, c, c.UpdatedAt, now.Add(time.Hour))
 		}},
 		{name: "native scheduled wake defers with triage wake disabled", setup: func(_ *testing.T, s *Service, f *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
 			todo.Delivery = nil
 			c.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(time.Hour)}
 			f.setSessions("box", *c)
+			s.work.mu.Lock()
 			s.work.switches = &TriageSwitches{Enabled: true, Wake: false}
+			s.work.mu.Unlock()
 		}},
 		{name: "expired wake does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
-			at := now.Add(-time.Minute)
-			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt, WakeAt: &at,
-				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: at}})
+			putWake(s, c, c.UpdatedAt, now.Add(-time.Minute))
 			todo.Delivery = nil
 		}},
 		{name: "stale wake does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
-			at := now.Add(time.Hour)
-			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt.Add(-time.Hour), WakeAt: &at,
-				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: at}})
+			putWake(s, c, c.UpdatedAt.Add(-time.Hour), now.Add(time.Hour))
 			todo.Delivery = nil
 		}},
 		{name: "wake disabled does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
-			at := now.Add(time.Hour)
-			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt, WakeAt: &at,
-				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: at}})
+			putWake(s, c, c.UpdatedAt, now.Add(time.Hour))
+			s.work.mu.Lock()
 			s.work.switches = &TriageSwitches{Enabled: true, Wake: false}
+			s.work.mu.Unlock()
 			todo.Delivery = nil
 		}},
 	} {
@@ -487,4 +487,22 @@ func TestAskingAnswersWhatRaisingDoes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The queue marks a cue it takes as told. Whatever became of the task since, that changes nothing for the queue's own copy.
+func TestAQueuedEstimateCueIsJudgedAsBeforeItsMark(t *testing.T) {
+	s, _, todo, brief := startEstimateTask(t, nil, map[string]any{"expect_minutes": 30})
+	key, told := estimateDueKey(brief), brief
+	told.EstimateDueToldAt = &todo.CreatedAt
+	failSupervisionIf(t, !s.estimateDueCurrent(todo, told, key, true), "the queue's own copy is dropped")
+	rapid.Check(t, func(r *rapid.T) {
+		task, b, v, key := todo, brief, *todo.Supervision, rapid.SampledFrom([]string{key, "of another estimate", ""}).Draw(r, "key")
+		task.Supervision, v.State = &v, rapid.SampledFrom([]string{"", reviewPending, reviewNeedsUser, reviewParked, reviewUserCheck}).Draw(r, "state")
+		task.DoneAt, b.EstimateSourceNow = rapid.SampledFrom([]*time.Time{nil, &todo.CreatedAt}).Draw(r, "done"), rapid.SampledFrom([]string{brief.EstimateSourceNow, "learned"}).Draw(r, "source")
+		before := s.estimateDueCurrent(task, b, key, false)
+		b.EstimateDueToldAt = &todo.CreatedAt
+		if own, other := s.estimateDueCurrent(task, b, key, true), s.estimateDueCurrent(task, b, key, false); own != before || other {
+			r.Fatalf("before the mark %v, after it the queue's copy %v, any other %v", before, own, other)
+		}
+	})
 }

@@ -101,7 +101,8 @@ private fun SupervisionActivityDetails(activity: SupervisionActivity, images: (@
         verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
     ) {
         if (parsed == null) {
-            val text = message.plain.ifBlank { injectedOf(item)?.line.orEmpty() }
+            val text = stripSupervisionMarkers(message.plain)
+                .ifBlank { stripSupervisionMarkers(injectedOf(item)?.line.orEmpty()) }
             if (text.isNotBlank()) ReplyMarkdown(keepLineBreaks(text), "supervision/${item.id}", ownReply = false, selectable = true)
         } else {
             SupervisionTasks(parsed, currentConversation = host?.conversation, id = item.id)

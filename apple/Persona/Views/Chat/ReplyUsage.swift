@@ -29,6 +29,7 @@ struct ReplyUsageView: Equatable {
 struct ReplyUsageFooter: View {
     var item: Item
     @Environment(\.replyUsage) private var usage
+    @Environment(\.chatLayout) private var layout
     @Environment(\.replyAnswers) private var answers
     @Environment(\.replyTranslationGroup) private var group
     @Environment(\.rowMemoScope) private var memoScope
@@ -49,7 +50,8 @@ struct ReplyUsageFooter: View {
         let view = usage[item.id]
         if let group, answers.contains(item.id), let text = item.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            case let row = ReplyTranslations.shared.row(RowMemo.renderKey(memoScope, item)),
-           (showsTranslate && ReplyLanguage.offersTranslation(item.textLang, target: ReplyTranslations.target)) || row.translating(text) {
+           (showsTranslate && !layout.reading && !TranslationSwitch.shared.isOff(group)
+            && ReplyLanguage.offersTranslation(item.textLang, target: ReplyTranslations.target)) || row.translating(text) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 ReplyTranslationStatus(row: row, text: text)
                 HStack(spacing: Theme.Space.sm) {
@@ -124,7 +126,7 @@ extension ReplyTranslations {
     func menuAction(for bar: MessageBarInfo, in env: EnvironmentValues?, includesFooter: Bool = false) -> (() -> Void)? {
         guard let env else { return nil }
         return menuAction(for: bar, group: env.replyTranslationGroup, memoScope: env.rowMemoScope,
-                          finished: env.replyAnswers.contains(bar.id), includesFooter: includesFooter)
+                          finished: env.replyAnswers.contains(bar.id), includesFooter: includesFooter || env.chatLayout.reading)
     }
 
     func menuAction(for bar: MessageBarInfo, group: String?, memoScope: String, finished: Bool,
@@ -132,6 +134,7 @@ extension ReplyTranslations {
         guard !bar.isUser, !bar.pending, let item = bar.starItem, let group, finished,
               let text = item.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let key = RowMemo.renderKey(memoScope, item)
+        guard !TranslationSwitch.shared.isOff(group) || row(key).translating(text) else { return nil }
         if !includesFooter {
             guard !ReplyLanguage.offersTranslation(item.textLang, target: Self.target), !row(key).translating(text) else { return nil }
         }
@@ -297,7 +300,7 @@ enum ReplyUsageText {
         lines.map { line in
             switch line.content {
             case .row(.user): ReplyTiming(isUser: true)
-            case .row(.assistant(let item)): ReplyTiming(replyID: item.id)
+            case .row(let row) where row.isAnswer: ReplyTiming(replyID: row.id)
             case .answerPart(let item, _, let index, let count) where index == count - 1: ReplyTiming(replyID: item.id)
             case .work(_, _, let live, let start, let end): ReplyTiming(live: live, workStart: start, workEnd: end)
             default: ReplyTiming()

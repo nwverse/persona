@@ -39,7 +39,7 @@ const (
 )
 
 // foldAliasMode reports whether this process is the legacy alias MCP registration
-// (the node injects compat.FoldAliasEnv=1 only on the alias entry, #23568).
+// (older nodes inject compat.FoldAliasEnv=1 only on the alias entry, #23568).
 // In alias mode tools/list advertises exactly the two meta-tools and every
 // permitted tool is kept in the local fold snapshot, so the old namespace never
 // duplicates the full catalog while search/call by original name still work.
@@ -94,6 +94,9 @@ func foldGroup(name string) string {
 		return "imessage"
 	case strings.HasPrefix(name, "kb_"):
 		return "knowledge"
+	case strings.HasPrefix(name, "repository") || strings.HasPrefix(name, "repositories_") ||
+		strings.HasPrefix(name, "todo_repository") || strings.HasPrefix(name, "todo_repositories"):
+		return "repositories"
 	case strings.HasPrefix(name, "personal_todo_") || strings.HasPrefix(name, "todo_") || name == "concern_report":
 		return "todo"
 	case strings.HasPrefix(name, "task_"):
@@ -103,14 +106,12 @@ func foldGroup(name string) string {
 	case strings.HasPrefix(name, "conversation"):
 		return "conversations"
 	case strings.HasPrefix(name, "schedule_") || strings.HasSuffix(name, "_followup") ||
-		name == "list_followups" || name == "cancel_followup":
+		name == "list_followups" || name == "cancel_followup" || name == "delete_routine":
 		return "schedule"
 	case strings.HasPrefix(name, "a2a_"):
 		return "a2a"
 	case strings.HasPrefix(name, "resource_"):
 		return "resources"
-	case strings.HasPrefix(name, "repository") || strings.HasPrefix(name, "todo_repository"):
-		return "repositories"
 	case strings.HasPrefix(name, "agent"):
 		return "agents"
 	case strings.HasPrefix(name, "dispatch_"):
@@ -148,7 +149,7 @@ func foldGroup(name string) string {
 		name == "propose_external_actions" || name == "ask_user" || name == "ask_user_withdraw" || name == "notify_user" || name == "ask_escalate" ||
 		name == "bot_group_reply" || name == "expand_event":
 		return "assistant"
-	case name == "search_knowledge" || name == "list_agents" || name == "send_to_agent" ||
+	case strings.HasPrefix(name, "voice_") || name == "search_knowledge" || name == "list_agents" || name == "send_to_agent" ||
 		name == "ask_persona" || name == "delegate_task":
 		return "voice"
 	default:
@@ -357,7 +358,6 @@ func withSearchableCore(st *foldState, tools []map[string]any) *foldState {
 type foldRoute struct {
 	matched        bool           // the request name is a fold meta-tool or accepted alias
 	answer         map[string]any // a complete tool result (search output or a refusal)
-	deferredAnswer bool           // the connection renders the search result after fencing the promotion
 	rpcErr         *rpcError      // a JSON-RPC invalid-params error (-32602)
 	inner          string         // validated original tool name to continue the ordinary mcp.call chain
 	args           json.RawMessage
@@ -418,17 +418,11 @@ func foldSearchRoute(ctx context.Context, rawArgs json.RawMessage, alias bool) f
 	}
 	searched := st
 	if len(in.Names) > 0 || strings.TrimSpace(in.Query) != "" {
-		searched = withSearchableCore(st, snap.Tools)
+		searched = withSearchableCore(st, snap.direct())
 	}
-	render := func(promoted []string) map[string]any {
-		result := renderFoldSearchWithPromotion(searched, in.Query, in.Names, in.Limit, compact, promoted)
-		stageSearch(ctx, result, snap.SOTA != nil)
-		return result
-	}
-	if stageFoldPromotion(ctx, snap, searched, in.Query, in.Names, in.Limit, compact, render) {
-		return foldRoute{matched: true, deferredAnswer: true}
-	}
-	return foldRoute{matched: true, answer: render(nil)}
+	result := renderFoldSearch(searched, in.Query, in.Names, in.Limit, compact)
+	stageSearch(ctx, result, snap.SOTA != nil)
+	return foldRoute{matched: true, answer: result}
 }
 
 const foldCallEnvelopeExample = `{"name": "<tool_name>", "arguments": {...}}`
@@ -470,8 +464,10 @@ func formatFoldEnvelopeKeys(keys []string) string {
 // foldEnvelopeNameAliases and foldEnvelopeArgsAliases are the keys models send for the envelope's name and arguments:
 // Antigravity's own call_mcp_tool spelling (#35463) and the snake-case and short forms seen after it (#36517).
 var (
-	foldEnvelopeNameAliases = []string{"Name", "ToolName", "tool_name", "tool"}
-	foldEnvelopeArgsAliases = []string{"Arguments", "args"}
+	foldEnvelopeNameAliases      = []string{"Name", "ToolName", "tool_name", "tool"}
+	foldEnvelopeArgsAliases      = []string{"Arguments", "args"}
+	foldEnvelopeNamedArgsAliases = []string{"params", "parameters", "input"}
+	foldEnvelopeAllAliases       = slices.Concat(foldEnvelopeNameAliases, foldEnvelopeArgsAliases, foldEnvelopeNamedArgsAliases)
 )
 
 func normalizeFoldCallEnvelope(rawArgs json.RawMessage) (json.RawMessage, string) {
@@ -483,7 +479,7 @@ func normalizeFoldCallEnvelope(rawArgs json.RawMessage) (json.RawMessage, string
 	if err := json.Unmarshal(trimmed, &top); err != nil {
 		return rawArgs, ""
 	}
-	if !slices.ContainsFunc(append(slices.Clone(foldEnvelopeNameAliases), foldEnvelopeArgsAliases...), func(k string) bool {
+	if !slices.ContainsFunc(foldEnvelopeAllAliases, func(k string) bool {
 		_, ok := top[k]
 		return ok
 	}) {
@@ -504,23 +500,36 @@ func normalizeFoldCallEnvelope(rawArgs json.RawMessage) (json.RawMessage, string
 		}
 		delete(top, alias)
 	}
-	for _, alias := range foldEnvelopeArgsAliases {
+	normalizeArgsAlias := func(alias string, requireObjectOrString bool) string {
 		capArgsRaw, ok := top[alias]
-		if v := bytes.TrimSpace(capArgsRaw); !ok || alias == "args" && (len(v) == 0 || v[0] != '{' && v[0] != '"') {
-			continue // a non-object args is a flattened tool parameter, refused as an extra key below
+		if v := bytes.TrimSpace(capArgsRaw); !ok || requireObjectOrString && (len(v) == 0 || v[0] != '{' && v[0] != '"') {
+			return "" // a non-object alias is a flattened tool parameter, refused as an extra key below
 		}
 		unwrapped, errMsg := unwrapFoldEnvelopeArguments(capArgsRaw)
 		if errMsg != "" {
-			return nil, alias + strings.TrimPrefix(errMsg, "Arguments")
+			return alias + strings.TrimPrefix(errMsg, "Arguments")
 		}
 		if lowerArgsRaw, hasLower := top["arguments"]; hasLower {
 			if !foldEnvelopeJSONEqual(lowerArgsRaw, unwrapped) {
-				return nil, `conflicting top-level arguments keys (` + alias + ` vs arguments)`
+				return `conflicting top-level arguments keys (` + alias + ` vs arguments)`
 			}
 		} else {
 			top["arguments"] = unwrapped
 		}
 		delete(top, alias)
+		return ""
+	}
+	for _, alias := range foldEnvelopeArgsAliases {
+		if errMsg := normalizeArgsAlias(alias, alias == "args"); errMsg != "" {
+			return nil, errMsg
+		}
+	}
+	if hasCanonName {
+		for _, alias := range foldEnvelopeNamedArgsAliases {
+			if errMsg := normalizeArgsAlias(alias, true); errMsg != "" {
+				return nil, errMsg
+			}
+		}
 	}
 	norm, err := json.Marshal(top)
 	if err != nil {
@@ -633,6 +642,9 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 			Message: metaName + ": invalid arguments: " + err.Error() + "; expected " + foldCallEnvelopeExample}}
 	}
 	inner := strings.TrimSpace(env.Name)
+	if inner != "" {
+		inner = normalizeFoldInnerName(inner)
+	}
 	if inner == "" && (!allowQuery || len(extraKeys) > 0) {
 		msg := metaName + ": name is required"
 		if len(extraKeys) > 0 {
@@ -647,8 +659,9 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 	}
 	if inner != "" && len(extraKeys) > 0 {
 		quotedName, _ := json.Marshal(inner)
-		msg := metaName + ": unexpected top-level keys " + formatFoldEnvelopeKeys(extraKeys) +
-			`; nest tool parameters inside "arguments", expected {"name": ` + string(quotedName) + `, "arguments": {...}}.`
+		keysFormatted := formatFoldEnvelopeKeys(extraKeys)
+		msg := metaName + ": unexpected top-level keys " + keysFormatted +
+			`; nest tool parameters inside "arguments", expected {"name": ` + string(quotedName) + `, "arguments": {...}}. Move ` + keysFormatted + ` inside "arguments".`
 		return foldRoute{matched: true, rpcErr: &rpcError{Code: -32602, Message: msg}}
 	}
 	innerArgs := bytes.TrimSpace(env.Arguments)
@@ -660,8 +673,12 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 			quotedName, _ := json.Marshal(inner)
 			example = `{"name": ` + string(quotedName) + `, "arguments": {...}}`
 		}
+		detail := ""
+		if innerArgs[0] == '"' {
+			detail = " (pass an unquoted JSON object, not a string)"
+		}
 		return foldRoute{matched: true, rpcErr: &rpcError{Code: -32602,
-			Message: metaName + ": arguments must be a JSON object; expected " + example}}
+			Message: metaName + ": arguments must be a JSON object" + detail + "; expected " + example}}
 	}
 	snap, err := resolveFoldSnapshot(ctx)
 	if err != nil {
@@ -679,7 +696,7 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 				inner+" is a discovery or dispatch meta-tool and cannot be invoked through persona_tool_call; call it directly.", true))}
 		}
 		if hasAdvertisedTool(snap.Tools, inner) {
-			return foldRoute{matched: true, inner: inner, args: innerArgs, schema: advertisedSchema(snap.Tools, inner), via: assistantwire.MCPCallViaFold,
+			return foldRoute{matched: true, inner: inner, args: innerArgs, schema: advertisedSchema(snap.direct(), inner), via: assistantwire.MCPCallViaFold,
 				compactSurface: snap.SOTA != nil}
 		}
 		return foldRoute{matched: true, answer: toolResult(proto.TextResult(
@@ -688,7 +705,7 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 	if inner == "" {
 		searched := st
 		if strings.TrimSpace(env.Query) != "" {
-			searched = withSearchableCore(st, snap.Tools)
+			searched = withSearchableCore(st, snap.direct())
 		}
 		result := renderFoldSearch(searched, env.Query, nil, 0, true)
 		stageSearch(ctx, result, snap.SOTA != nil)
@@ -706,7 +723,7 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 			inner+" is a core tool advertised directly in tools/list; call "+inner+" directly instead of through persona_tool_call. "+
 				"Search results mark it \"direct\": true; a wrapper retry is refused again.", true))}
 	} else if st.core[inner] {
-		return foldRoute{matched: true, inner: inner, args: innerArgs, schema: advertisedSchema(snap.Tools, inner), via: assistantwire.MCPCallViaFold,
+		return foldRoute{matched: true, inner: inner, args: innerArgs, schema: advertisedSchema(snap.direct(), inner), via: assistantwire.MCPCallViaFold,
 			compactSurface: snap.SOTA != nil}
 	}
 	// ③ The inner name must be in this session's permitted folded set.
@@ -715,16 +732,52 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 		return foldRoute{matched: true, answer: toolResult(proto.TextResult("Read-only tool "+inner+" is not granted to this worker. Ask your supervisor for read_scopes on a new task. Do not search local credentials or scripts.", true))}
 	}
 	if !ok {
-		return foldRoute{matched: true, answer: toolResult(proto.TextResult(
-			"Unknown folded tool "+inner+": it is not in this session's permitted folding set. Use persona_tools_search to discover available tools.", true))}
+		msg := "Unknown folded tool " + inner + ": it is not in this session's permitted folding set. Use persona_tools_search to discover available tools."
+		if suggestions := foldSuggestPermitted(st, inner); len(suggestions) > 0 {
+			msg += " Closest permitted tools: " + strings.Join(suggestions, ", ") + "."
+		}
+		return foldRoute{matched: true, answer: toolResult(proto.TextResult(msg, true))}
 	}
 	return foldRoute{matched: true, inner: inner, args: innerArgs, schema: entry.Schema(), via: assistantwire.MCPCallViaFold,
 		compactSurface: snap.SOTA != nil}
 }
 
-// appendFoldParams adds a bounded signature to unclassified tool errors. Many
-// handlers return argument validation as plain text with no structured code.
-func appendFoldParams(res *proto.ToolResult, rawSchema []byte) {
+// normalizeFoldInnerName strips Persona MCP namespace prefixes that models sometimes copy from
+// tool-call syntax (for example "mcp__persona__task_get", "mcp_persona_task_get",
+// "persona:task_get", or "persona.task_get") while leaving non-Persona namespaces intact.
+func normalizeFoldInnerName(name string) string {
+	name = compat.MCPToolIdentity(name)
+	for _, sep := range []string{":", "."} {
+		if server, tool, ok := strings.Cut(name, sep); ok && tool != "" && compat.IsMCPServer(server) {
+			return compat.Tool(tool)
+		}
+	}
+	return name
+}
+
+// foldSuggestPermitted returns up to 3 closest tool names strictly from this session's permitted fold state.
+func foldSuggestPermitted(st *foldState, query string) []string {
+	if st == nil || len(st.entries) == 0 {
+		return nil
+	}
+	q := strings.ReplaceAll(strings.TrimSpace(query), "-", "_")
+	if q == "" {
+		return nil
+	}
+	hits := toolfold.SearchCompact(st.entries, q, nil, 3)
+	out := make([]string, 0, len(hits))
+	for _, h := range hits {
+		if h.Name() != "" && h.Name() != query && !slices.Contains(out, h.Name()) {
+			out = append(out, h.Name())
+		}
+	}
+	return out
+}
+
+// appendFoldParams adds a bounded signature (plus missing required parameters and a minimal example
+// when applicable) to unclassified tool errors. Many handlers return argument validation as plain
+// text with no structured code.
+func appendFoldParams(res *proto.ToolResult, toolName string, innerArgs json.RawMessage, rawSchema []byte) {
 	if !res.IsError || res.ErrorKind != "" || len(rawSchema) == 0 {
 		return
 	}
@@ -762,6 +815,9 @@ func appendFoldParams(res *proto.ToolResult, rawSchema []byte) {
 			hint += ", "
 		}
 	}
+	if missingHint := foldMissingRequiredHint(toolName, innerArgs, schema.Required, schema.Properties); missingHint != "" {
+		hint += "\n" + missingHint
+	}
 	for i := len(res.Content) - 1; i >= 0; i-- {
 		if res.Content[i].Type == "text" {
 			res.Content[i].Text += "\n" + hint
@@ -770,23 +826,110 @@ func appendFoldParams(res *proto.ToolResult, rawSchema []byte) {
 	}
 }
 
+func foldMissingRequiredHint(toolName string, innerArgs json.RawMessage, required []string, props map[string]json.RawMessage) string {
+	if len(required) == 0 {
+		return ""
+	}
+	var supplied map[string]json.RawMessage
+	if trimmed := bytes.TrimSpace(innerArgs); len(trimmed) > 0 && trimmed[0] == '{' {
+		if json.Unmarshal(trimmed, &supplied) != nil {
+			return ""
+		}
+	}
+	var missing []string
+	seen := make(map[string]bool, len(required))
+	for _, name := range required {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		raw, ok := supplied[name]
+		if !ok || isNull(raw) {
+			missing = append(missing, name)
+			continue
+		}
+		if propType(props[name]) == "string" {
+			var s string
+			if json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) == "" {
+				missing = append(missing, name)
+			}
+		}
+	}
+	if len(missing) == 0 {
+		return ""
+	}
+	line := "missing required: " + strings.Join(missing, ", ")
+	if toolName != "" {
+		sampleArgs := make(map[string]any, len(required))
+		for _, name := range required {
+			sampleArgs[name] = schemaSampleValue(props[name])
+		}
+		if ex, err := json.Marshal(struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+		}{Name: toolName, Arguments: sampleArgs}); err == nil && len(line)+len(ex)+12 <= 320 {
+			line += "; example: " + string(ex)
+		}
+	}
+	return line
+}
+
+func propType(raw json.RawMessage) string {
+	var p struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &p) != nil {
+		return ""
+	}
+	return p.Type
+}
+
+func schemaSampleValue(raw json.RawMessage) any {
+	var p struct {
+		Type       string                     `json:"type"`
+		Enum       []any                      `json:"enum"`
+		Required   []string                   `json:"required"`
+		Properties map[string]json.RawMessage `json:"properties"`
+		Items      json.RawMessage            `json:"items"`
+	}
+	if json.Unmarshal(raw, &p) != nil {
+		return "..."
+	}
+	if len(p.Enum) > 0 {
+		return p.Enum[0]
+	}
+	switch p.Type {
+	case "integer", "number":
+		return 1
+	case "boolean":
+		return false
+	case "array":
+		if len(p.Items) > 0 {
+			return []any{schemaSampleValue(p.Items)}
+		}
+		return []any{}
+	case "object":
+		obj := make(map[string]any, len(p.Required))
+		for _, k := range p.Required {
+			obj[k] = schemaSampleValue(p.Properties[k])
+		}
+		return obj
+	default:
+		return "..."
+	}
+}
+
 // renderFoldSearch produces the persona_tools_search tool result. An empty query with no names returns the bounded
 // group index; otherwise it returns ranked tools with either compact top-level schema summaries (<= 8 KiB, default for
 // query discovery so runtime ~10 KB output caps do not spill to disk) or exact Portable schemas (<= 24 KiB, default
 // for exact names lookup or when full=true).
 func renderFoldSearch(st *foldState, query string, names []string, limit int, compact bool) map[string]any {
-	return renderFoldSearchWithPromotion(st, query, names, limit, compact, nil)
-}
-
-func renderFoldSearchWithPromotion(st *foldState, query string, names []string, limit int, compact bool, promoted []string) map[string]any {
-	result, _ := renderFoldSearchReply(st, query, names, limit, compact, promoted)
+	result, _ := renderFoldSearchReply(st, query, names, limit, compact)
 	return result
 }
 
-// renderFoldSearchReply returns the reply and the folded tool names that survive its limit and byte cap. Promotion
-// must use these names, not a separate search over the folded entries: direct core hits share the same limit and
-// budget, and a promoted tool must always be one the reply actually returned.
-func renderFoldSearchReply(st *foldState, query string, names []string, limit int, compact bool, promoted []string) (map[string]any, []string) {
+// renderFoldSearchReply returns the reply and the folded tool names that survive its limit and byte cap.
+func renderFoldSearchReply(st *foldState, query string, names []string, limit int, compact bool) (map[string]any, []string) {
 	q := strings.TrimSpace(query)
 	if len(names) == 0 && q == "" {
 		// Deterministic group -> names index, bounded to GroupIndexMaxBytes by the library (whole groups drop last).
@@ -820,7 +963,7 @@ func renderFoldSearchReply(st *foldState, query string, names []string, limit in
 	if len(names) == 0 {
 		more = max(0, toolfold.MatchCount(st.entries, query)-len(hits))
 	}
-	encoded, kept := encodeFoldSearchReply(tools, more, compact, maxBytes, promoted...)
+	encoded, kept := encodeFoldSearchReply(tools, more, compact, maxBytes)
 	folded := make([]string, 0, kept)
 	for _, e := range hits[:kept] {
 		if st == nil || !st.core[e.Name()] {
@@ -830,28 +973,13 @@ func renderFoldSearchReply(st *foldState, query string, names []string, limit in
 	return toolResult(proto.TextResult(encoded, false)), folded
 }
 
-// foldSearchPromotionCandidates accounts for the promoted field itself before staging. The accepted promotion is a
-// subset of the first candidate list, so its field is no larger than the trial render; any folded hit retained by that
-// render therefore remains in the final reply. A second expansion is never requested for an unreturned tool.
-func foldSearchPromotionCandidates(st *foldState, query string, names []string, limit int, compact bool) []string {
-	_, candidates := renderFoldSearchReply(st, query, names, limit, compact, nil)
-	if len(candidates) == 0 {
-		return nil
-	}
-	_, returned := renderFoldSearchReply(st, query, names, limit, compact, candidates)
-	return returned
-}
-
 // encodeFoldSearchReply marshals the {"tools":[…],"more":n} text (with "compact":true in compact mode) and trims
 // trailing entries if the framing ever exceeds maxBytes. It also reports how many leading entries remain.
-func encodeFoldSearchReply(tools []map[string]any, more int, compact bool, maxBytes int, promoted ...string) (string, int) {
+func encodeFoldSearchReply(tools []map[string]any, more int, compact bool, maxBytes int) (string, int) {
 	build := func(items []map[string]any, remaining int) map[string]any {
 		m := map[string]any{"tools": items, "more": remaining}
 		if compact {
 			m["compact"] = true
-		}
-		if len(promoted) > 0 {
-			m["promoted"] = promoted
 		}
 		return m
 	}

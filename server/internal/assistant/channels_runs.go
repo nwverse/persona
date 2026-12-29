@@ -16,6 +16,8 @@ type channelSink interface {
 	answer(ctx context.Context, r *channel.Run, answer, note string, took time.Duration, final, quiet bool, end channel.End) error
 }
 type channelProgress interface {
+	// draws: the channel shows r's progress; one that cannot only has "typing".
+	draws(ctx context.Context, r *channel.Run) bool
 	progress(ctx context.Context, r *channel.Run, took time.Duration, steps []string, live string)
 	// folded reports o went into a later run; owner is its detached live state.
 	folded(ctx context.Context, o *channel.Run, owner *chanLive)
@@ -41,6 +43,7 @@ type chanLive struct {
 	from, upTo                                   int // run's own message seq once found (0: not yet); upTo last noted
 	notes                                        turnread.Progress
 	dirty, finished                              bool
+	turnWait, shared                             bool // waits for another run's ask; its turn took in another destination's message
 	notFound, queued, notified, inFlightNoted    bool // located/missing-receipt/contradiction flags
 	updated, checked, failing, unsettled, looked time.Time
 }
@@ -113,6 +116,12 @@ func (c *channelsBook) detachFoldedChannelRuns(folded []*channel.Run) map[string
 		}
 	}
 	return gone
+}
+
+// nextTurn forgets the turn followed so far: the run waits for another one. Under c.mu.
+func (p *chanLive) nextTurn() {
+	p.steps, p.items, p.live, p.notes = nil, nil, "", turnread.Progress{}
+	p.from, p.upTo, p.queued, p.shared, p.dirty = 0, 0, false, false, false
 }
 func (p *chanLive) stop() bool {
 	p.mu.Lock()
@@ -249,7 +258,7 @@ func (p channelPorts) SaveForget(_ context.Context, id string, runs []*channel.R
 	}
 	c.st = state
 	c.bindings.Invalidate(id)
-	c.mem.DeleteLastEnded(id)
+	c.mem.ForgetEnded(id, nil)
 	c.list, c.listAt = nil, time.Now()
 	return nil
 }

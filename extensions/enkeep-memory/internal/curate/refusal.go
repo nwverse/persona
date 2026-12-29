@@ -1,6 +1,7 @@
 package curate
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 
@@ -22,7 +23,7 @@ const (
 // inBatches calls call with d's lines, splitting unreadable responses into smaller batches and skipping
 // refused batches without retrying. part names the batch ("" for all of d's lines; "12-40" for lines 12
 // to 40) so that the batches' results do not overwrite each other. The error is call's other errors (the
-// model unavailable, the context ended); a refusal or unreadable output is not one.
+// model unavailable, the context ended, or an unreadable daily leaf needing a later pass).
 func (c *Curator) inBatches(step string, u *Unit, d triage.Decision, run *store.Run, call func(d triage.Decision, part string) error) error {
 	return c.batch(step, u, d, "", 0, run, call)
 }
@@ -33,12 +34,17 @@ func (c *Curator) batch(step string, u *Unit, d triage.Decision, part string, de
 	if maxDepth <= 0 {
 		maxDepth = -1
 	}
-	first := true
-	refusedInTree := 0
-	unreadableInTree := 0
+	if c.all400Run != run {
+		c.all400Run, c.all400LastLive = run, 0
+	}
+	first, refusedInTree, unreadableInTree := true, 0, 0
+	refusalsBefore := len(run.Refusals)
+	batchCallSucceeded := false
+	var first400 error
+	var pendingOutput error
+	non400Skip := false
 	calls, err := model.SplitOn(lines, model.SplitPolicy{MinBatch: minRefusedBatch, MaxDepth: maxDepth}, func(ns []int) error {
-		pd := d
-		p := part
+		pd, p := d, part
 		if first {
 			first = false
 		} else {
@@ -48,19 +54,39 @@ func (c *Curator) batch(step string, u *Unit, d triage.Decision, part string, de
 			}
 			p = fmt.Sprintf("%d-%d", ns[0], ns[len(ns)-1])
 		}
-		return call(pd, p)
+		cerr := call(pd, p)
+		if cerr == nil {
+			batchCallSucceeded = true
+		}
+		return cerr
 	}, func(ns []int, cause string, outcome model.SplitOutcome, ferr error) {
 		r := c.batchFailure(step, u, ns, cause, ferr)
-		if cause == model.SplitCauseUnreadable {
+		if cause != model.SplitCauseRefused {
 			unreadableInTree++
 		} else {
 			refusedInTree++
 			run.Counts[step+"_refused"]++
 		}
 		if outcome == model.SplitOutcomeSkipped {
+			if step == "daily" && cause == model.SplitCauseUnreadable {
+				if pendingOutput == nil {
+					pendingOutput = ferr
+				}
+				run.Counts["daily_unreadable_pending"]++
+				c.logf("%s %s %s lines %d-%d awaiting retry: %s", step, u.Ref, u.Day, r.From, r.To, r.Reason)
+				return
+			}
+			var ie *model.InputError
+			if errors.As(ferr, &ie) && (ie.StatusCode == 400 || ie.StatusCode == 0) {
+				if first400 == nil {
+					first400 = ferr
+				}
+			} else {
+				non400Skip = true
+			}
 			r.Outcome = store.RefusalSkipped
 			run.Refusals = append(run.Refusals, r)
-			if cause != model.SplitCauseUnreadable {
+			if cause == model.SplitCauseRefused {
 				run.Counts[step+"_refused_skipped"]++
 				run.Counts[step+"_refused_lines"] += len(ns)
 			}
@@ -70,16 +96,29 @@ func (c *Curator) batch(step string, u *Unit, d triage.Decision, part string, de
 		r.Outcome = store.RefusalSplit
 		run.Refusals = append(run.Refusals, r)
 	})
+	// HTTP 400 / invalid_params does not prove oversized content: allow skipping an all-400 batch
+	// only if live digested calls advanced past the last skipped all-400 batch in this run.
+	if err == nil && first400 != nil && !non400Skip && !batchCallSucceeded {
+		live := run.Counts["digested"] - run.Counts["digest_raw_reused"]
+		if live <= c.all400LastLive {
+			run.Refusals = run.Refusals[:refusalsBefore]
+			return first400
+		}
+		c.all400LastLive = live
+	}
 	if refusedInTree > 0 || unreadableInTree > 0 {
 		run.Counts[step+"_split_calls"] += calls
 		c.logf("%s %s %s split tree: calls=%d refused=%d unreadable=%d", step, u.Ref, u.Day, calls, refusedInTree, unreadableInTree)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return pendingOutput
 }
 
 func (c *Curator) batchFailure(step string, u *Unit, lines []int, cause string, err error) store.Refusal {
 	r := store.Refusal{Step: step, Unit: u.Ref, Name: u.Meta.Name, Day: u.Day, Lines: len(lines), Reason: model.SplitReason(cause, err)}
-	if cause == model.SplitCauseUnreadable {
+	if cause != model.SplitCauseRefused {
 		r.Cause = store.RefusalCauseUnreadable
 	}
 	if len(lines) > 0 {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -265,5 +266,59 @@ func TestClaudeSettingsDefaultMode(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(path); string(b) != `{"permissions":"odd"}` {
 		t.Fatalf("file changed: %s", b)
+	}
+}
+
+func TestResolveSettingsFile(t *testing.T) {
+	dir := t.TempDir()
+	wantMissing := filepath.Join(dir, "settings.json")
+	if got := ResolveSettingsFile(dir); got != wantMissing {
+		t.Fatalf("missing settings.json = %q, want %q", got, wantMissing)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	dotfiles := t.TempDir()
+	target := filepath.Join(dotfiles, "claude-settings.json")
+	if err := os.WriteFile(target, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, wantMissing); err != nil {
+		t.Fatal(err)
+	}
+	wantReal, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolveSettingsFile(dir); got != wantReal {
+		t.Fatalf("symlinked settings.json = %q, want %q", got, wantReal)
+	}
+}
+
+func TestSettingViewsBOMWhitespaceAndNull(t *testing.T) {
+	views, err := SettingViews([]byte("\xef\xbb\xbf{\"effortLevel\":\"high\",\"permissions\":{\"defaultMode\":\"plan\"}}\n"), i18n.En)
+	if err != nil {
+		t.Fatalf("SettingViews(BOM): %v", err)
+	}
+	if got := findSettingView(t, views, "effortLevel").Value(); got != "high" {
+		t.Fatalf("effortLevel = %v, want high", got)
+	}
+	if got := findSettingView(t, views, proto.ClaudeDefaultModeSetting).Value(); got != "plan" {
+		t.Fatalf("permissions.defaultMode = %v, want plan", got)
+	}
+	for name, doc := range map[string]string{
+		"whitespace":     " \r\n\t ",
+		"bom_only":       "\xef\xbb\xbf",
+		"bom_whitespace": "\xef\xbb\xbf \n",
+		"null":           "null",
+		"bom_null":       "\xef\xbb\xbf null ",
+	} {
+		views, err := SettingViews([]byte(doc), i18n.En)
+		if err != nil {
+			t.Fatalf("SettingViews(%s): %v", name, err)
+		}
+		if got := findSettingView(t, views, "effortLevel").Value(); got != nil {
+			t.Fatalf("SettingViews(%s) effortLevel = %v, want nil", name, got)
+		}
 	}
 }

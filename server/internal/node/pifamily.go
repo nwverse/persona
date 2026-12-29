@@ -16,15 +16,6 @@ const (
 	ompAgent = light.AgentOmp
 )
 
-// piFamily says whether agent is one Persona reads as pi.
-func piFamily(agent string) bool { return light.IsPiFamily(agent) }
-
-// piFamilyNoExtension is what a running agent of the family says without Persona's extension.
-func piFamilyNoExtension(agent string) string { return light.NoExtensionNotice(agent) }
-
-// piFamilyCode is the code a refused send to a running agent of the family carries without its extension.
-func piFamilyCode(agent string) string { return light.NoExtensionCode(agent) }
-
 // familyNote is an omp pane in this pass and the session it reports, empty while it is listed by its fallback id.
 type familyNote struct {
 	pane    string
@@ -87,7 +78,7 @@ func (n *Node) ompFallbackPanes() []familyPane {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	var out []familyPane
-	for id, a := range n.agents {
+	for id, a := range n.panes.View().Agents() {
 		if a.PaneID == "" || a.Agent != ompAgent || validID(id) {
 			continue // a real session: its row is the session's, not the pane's
 		}
@@ -101,21 +92,16 @@ func (n *Node) ompFallbackPanes() []familyPane {
 // host has reported its pane: without one the pane's fallback id (omp-w1-p2) is returned instead.
 var piFamilyIDGrace = 8 * time.Second
 
-// paneAlias is a fallback row id (omp-w1-p2) and the pane it is the row of.
-type paneAlias struct{ id, pane string }
-
 // resolveAlias turns a fallback row id a client opened (or sent to) into the session its pane turned out to run.
 func (n *Node) resolveAlias(id string) string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if a, ok := n.idAlias[id]; ok {
-		return a.id
+	if resolved, ok := n.panes.View().Alias(id); ok {
+		return resolved
 	}
 	return id
 }
 
 // resolveSessionAlias extends resolveAlias for gone agy pane placeholder rows (agy-<workspace>-<pane>): once the pane
-// is no longer live in n.agents, reads/sends/watch/info resolve via n.agyShown to the companion's agy-<conversation>
+// is no longer a live row, reads/sends/watch/info resolve via n.agyShown to the companion's agy-<conversation>
 // row. Close/retire/stop stay on the gone pane id so they never archive the companion conversation by accident.
 func (n *Node) resolveSessionAlias(method, id string) string {
 	if resolved := n.resolveAlias(id); resolved != id {
@@ -130,11 +116,11 @@ func (n *Node) resolveSessionAlias(method, id string) string {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if _, live := n.agents[id]; live {
+	if _, live := n.panes.View().AgentOK(id); live {
 		return id
 	}
-	if shown, ok := n.agyShown[id]; ok && shown.conversation != "" {
-		return agyAgent + "-" + shown.conversation
+	if shown, ok := n.agyShown[id]; ok && shown.Conversation() != "" {
+		return agyAgent + "-" + shown.Conversation()
 	}
 	return id
 }

@@ -26,16 +26,17 @@ func (h *runtimeConn) canPreparePiVisitor(launcher string) bool {
 	return launcher == "pi-web" && h.agent() == piAgent && h.id() == "pi-files" && !h.remoteAgent() && !h.isDaemon()
 }
 
-// Reserve a fresh Pi ID under the state writer lock. Check both the initial
-// snapshot and any record written while Pi was preparing the empty session.
-func (n *Node) claimPiVisitor(before map[string]bool, id string) error {
+// claimVisitor reserves a fresh ID for a visitor's session, kept as st says, under the state writer lock. It checks both
+// the initial snapshot and any record written while the session was prepared.
+func (n *Node) claimVisitor(before map[string]bool, id string, st sessionState) error {
 	if before == nil || before[id] || !runtimeIDRe.MatchString(id) || n.state == nil {
 		return nodekit.ErrVisitorMismatch
 	}
-	s := n.state
+	s, claimed := n.state, st
+	claimed.Visitor = true
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
-	if _, exists := s.get(id); exists || !s.updateRecordPersistLocked(id, &sessionState{Visitor: true}, func(*sessionState) bool { return true }) {
+	if _, exists := s.get(id); exists || !s.updateRecordPersistLocked(id, &claimed, func(*sessionState) bool { return true }) {
 		return nodekit.ErrVisitorMismatch
 	}
 	return nil
@@ -43,9 +44,6 @@ func (n *Node) claimPiVisitor(before map[string]bool, id string) error {
 
 // piResumeWait is how long a resume in the engine waits for the pi it started to list the session (its extension).
 var piResumeWait = 30 * time.Second
-
-// validPane: a pane id a runtime may name.
-func validPane(p string) bool { return light.ValidPane(p) }
 
 // piSession is the session the pi in pane a runs: what herdr's pi integration reported (its session file), else what
 // the extension in it said (the pane in its list), else the pane a resume of ours started it in.
@@ -56,9 +54,7 @@ func (n *Node) piSession(a host.Agent) string {
 	if id := n.runtimes.sessionInPane(a.PaneID, n.ownPane); id != "" {
 		return id
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.panes[a.PaneID]
+	return n.panes.View().Session(a.PaneID)
 }
 
 func (n *Node) mergePiRow(s *proto.Session) {
@@ -99,7 +95,7 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 	}
 	defer os.RemoveAll(dir)
 	file := filepath.Join(dir, "start.json")
-	b, _ := json.Marshal(codexStartFile{Argv: argv})
+	b, _ := json.Marshal(codexStartFile{Argv: nodekit.VisitorArgv(n.bin, id, argv, n.isVisitorSession)})
 	if err := os.WriteFile(file, b, 0o600); err != nil {
 		return nil, err
 	}
@@ -135,7 +131,7 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 		n.closeNewTab(ctx, launch, created, ws)
 		return nil, fmt.Errorf("run %s: %w", argv[0], err)
 	}
-	n.bindPane(pane, id) // the pane is this session's before herdr or the extension says so
+	n.bindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane is this session's before herdr or the extension says so
 	owner, err := light.WaitForExtension(ctx, piResumeWait, func() (*runtimeConn, bool) {
 		r, owner, ok := n.runtimes.rowOf(id)
 		return owner, ok && isNewOwner(owner) && r.Status != proto.StatusOffline

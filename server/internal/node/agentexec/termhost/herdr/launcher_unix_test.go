@@ -16,7 +16,7 @@ import (
 )
 
 // These are the deep platform tests for the systemd/process launcher. They
-// live in package herdr (internal) so they can inject LauncherOps whose fields
+// live in package herdr (internal) so they can inject launcherOps whose fields
 // are unexported; the node package only exercises the launcher through its
 // exported seams.
 
@@ -46,7 +46,7 @@ type fakeHerdrLauncher struct {
 	lookPathQueries []string
 }
 
-func (f *fakeHerdrLauncher) ops() LauncherOps {
+func (f *fakeHerdrLauncher) ops() launcherOps {
 	ops := f.baseOps()
 	if f.version != 0 {
 		ops.systemdVersion = func() int { return f.version }
@@ -54,8 +54,8 @@ func (f *fakeHerdrLauncher) ops() LauncherOps {
 	return ops
 }
 
-func (f *fakeHerdrLauncher) baseOps() LauncherOps {
-	return LauncherOps{
+func (f *fakeHerdrLauncher) baseOps() launcherOps {
+	return launcherOps{
 		hasSystemdUser: func() bool { return f.hasSystemdUser },
 		lookPath: func(file string) (string, error) {
 			f.mu.Lock()
@@ -194,7 +194,7 @@ func TestParseSystemdUnitState(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			st, ok := ParseSystemdUnitState(tc.out)
+			st, ok := parseSystemdUnitState(tc.out)
 			if ok != tc.wantOK {
 				t.Fatalf("ok = %v, want %v", ok, tc.wantOK)
 			}
@@ -204,8 +204,8 @@ func TestParseSystemdUnitState(t *testing.T) {
 			if got := st.Managed(); got != tc.wantManaged {
 				t.Fatalf("Managed() = %v, want %v (state=%+v)", got, tc.wantManaged, st)
 			}
-			if got := st.ActiveOrStarting(); got != tc.wantActiveOrInit {
-				t.Fatalf("ActiveOrStarting() = %v, want %v (state=%+v)", got, tc.wantActiveOrInit, st)
+			if got := st.activeOrStarting(); got != tc.wantActiveOrInit {
+				t.Fatalf("activeOrStarting() = %v, want %v (state=%+v)", got, tc.wantActiveOrInit, st)
 			}
 		})
 	}
@@ -238,9 +238,9 @@ func TestLaunchServerWithDelegatesToManagedSystemdUnit(t *testing.T) {
 					return nil, nil
 				},
 			}
-			exited, err := LaunchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops())
+			exited, err := launchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops())
 			if err != nil {
-				t.Fatalf("LaunchServerWith: %v", err)
+				t.Fatalf("launchServerWith: %v", err)
 			}
 			if exited != nil {
 				t.Fatalf("exited channel = %v, want nil when delegated to systemd unit", exited)
@@ -252,11 +252,11 @@ func TestLaunchServerWithDelegatesToManagedSystemdUnit(t *testing.T) {
 			if len(calls) != 2 {
 				t.Fatalf("systemctl calls = %+v, want 2 (show + start)", calls)
 			}
-			wantShow := []string{"--user", "show", "-p", "LoadState", "-p", "UnitFileState", "-p", "ActiveState", "--", ServiceUnit}
+			wantShow := []string{"--user", "show", "-p", "LoadState", "-p", "UnitFileState", "-p", "ActiveState", "--", serviceUnit}
 			if !slices.Equal(calls[0].args, wantShow) {
 				t.Fatalf("show args = %q, want %q", calls[0].args, wantShow)
 			}
-			wantStart := []string{"--user", "start", ServiceUnit}
+			wantStart := []string{"--user", "start", serviceUnit}
 			if !slices.Equal(calls[1].args, wantStart) {
 				t.Fatalf("start args = %q, want %q", calls[1].args, wantStart)
 			}
@@ -294,9 +294,9 @@ func TestLaunchServerWithSkipsAlreadyActiveOrActivatingUnit(t *testing.T) {
 					return nil, nil
 				},
 			}
-			exited, err := LaunchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops())
+			exited, err := launchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops())
 			if err != nil {
-				t.Fatalf("LaunchServerWith: %v", err)
+				t.Fatalf("launchServerWith: %v", err)
 			}
 			if exited != nil {
 				t.Fatalf("exited channel = %v, want nil", exited)
@@ -327,11 +327,11 @@ func TestLaunchServerWithManagedUnitErrorsDoNotFallback(t *testing.T) {
 				return []byte("Job for persona-herdr.service failed: start-limit-hit\n"), errors.New("exit status 1")
 			},
 		}
-		_, err := LaunchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops())
+		_, err := launchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops())
 		if err == nil {
 			t.Fatal("expected error from systemctl start failure")
 		}
-		if !strings.Contains(err.Error(), ServiceUnit) || !strings.Contains(err.Error(), "start-limit-hit") {
+		if !strings.Contains(err.Error(), serviceUnit) || !strings.Contains(err.Error(), "start-limit-hit") {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if starts := fake.starts(); len(starts) != 0 {
@@ -353,7 +353,7 @@ func TestLaunchServerWithManagedUnitErrorsDoNotFallback(t *testing.T) {
 				return nil, ctx.Err()
 			},
 		}
-		_, err := LaunchServerWith(ctx, "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops())
+		_, err := launchServerWith(ctx, "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops())
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
@@ -376,15 +376,15 @@ func TestLaunchServerWithFallbacks(t *testing.T) {
 				return []byte("LoadState=not-found\nUnitFileState=\nActiveState=inactive\n"), nil
 			},
 		}
-		exited, err := LaunchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops())
+		exited, err := launchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops())
 		if err != nil || exited == nil {
-			t.Fatalf("LaunchServerWith: exited=%v err=%v", exited, err)
+			t.Fatalf("launchServerWith: exited=%v err=%v", exited, err)
 		}
 		starts := fake.starts()
 		if len(starts) != 1 || !starts[0].viaSystemd {
 			t.Fatalf("starts = %+v, want 1 viaSystemd start", starts)
 		}
-		wantPrefix := []string{"/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--unit=" + Unit}
+		wantPrefix := []string{"/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--unit=" + unit}
 		if len(starts[0].argv) < len(wantPrefix) || !slices.Equal(starts[0].argv[:len(wantPrefix)], wantPrefix) {
 			t.Fatalf("argv = %q, want prefix %q", starts[0].argv, wantPrefix)
 		}
@@ -402,8 +402,8 @@ func TestLaunchServerWithFallbacks(t *testing.T) {
 				return []byte("LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\n"), nil
 			},
 		}
-		if _, err := LaunchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops()); err != nil {
-			t.Fatalf("LaunchServerWith: %v", err)
+		if _, err := launchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops()); err != nil {
+			t.Fatalf("launchServerWith: %v", err)
 		}
 		starts := fake.starts()
 		if len(starts) != 1 || !starts[0].viaSystemd || starts[0].argv[0] != "/usr/bin/systemd-run" {
@@ -423,8 +423,8 @@ func TestLaunchServerWithFallbacks(t *testing.T) {
 				return []byte("Failed to connect to bus\n"), errors.New("exit status 1")
 			},
 		}
-		if _, err := LaunchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops()); err != nil {
-			t.Fatalf("LaunchServerWith: %v", err)
+		if _, err := launchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops()); err != nil {
+			t.Fatalf("launchServerWith: %v", err)
 		}
 		starts := fake.starts()
 		if len(starts) != 1 || !starts[0].viaSystemd {
@@ -441,8 +441,8 @@ func TestLaunchServerWithFallbacks(t *testing.T) {
 				"systemd-run": "/usr/bin/systemd-run",
 			},
 		}
-		if _, err := LaunchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops()); err != nil {
-			t.Fatalf("LaunchServerWith: %v", err)
+		if _, err := launchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops()); err != nil {
+			t.Fatalf("launchServerWith: %v", err)
 		}
 		if calls := fake.calls(); len(calls) != 0 {
 			t.Fatalf("systemctl called without systemd user manager: %+v", calls)
@@ -459,8 +459,8 @@ func TestLaunchServerWithFallbacks(t *testing.T) {
 			hasSystemdUser: true,
 			bins:           map[string]string{},
 		}
-		if _, err := LaunchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops()); err != nil {
-			t.Fatalf("LaunchServerWith: %v", err)
+		if _, err := launchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops()); err != nil {
+			t.Fatalf("launchServerWith: %v", err)
 		}
 		starts := fake.starts()
 		if len(starts) != 1 || starts[0].viaSystemd || starts[0].argv[0] != "/usr/bin/env" {
@@ -478,14 +478,14 @@ func TestLaunchServerWithFallbacks(t *testing.T) {
 				"systemd-run": "/usr/bin/systemd-run",
 			},
 		}
-		if _, err := LaunchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops()); err != nil {
-			t.Fatalf("LaunchServerWith: %v", err)
+		if _, err := launchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops()); err != nil {
+			t.Fatalf("launchServerWith: %v", err)
 		}
 		if calls := fake.calls(); len(calls) != 0 {
 			t.Fatalf("default systemd service queried for custom session: %+v", calls)
 		}
 		starts := fake.starts()
-		if len(starts) != 1 || !starts[0].viaSystemd || !slices.Contains(starts[0].argv, "--unit="+UnitOf("custom-ws")) {
+		if len(starts) != 1 || !starts[0].viaSystemd || !slices.Contains(starts[0].argv, "--unit="+unitOf("custom-ws")) {
 			t.Fatalf("starts = %+v, want transient unit for custom session", starts)
 		}
 	})
@@ -500,8 +500,8 @@ func TestLaunchServerWithFallbacks(t *testing.T) {
 				"systemd-run": "/usr/bin/systemd-run",
 			},
 		}
-		if _, err := LaunchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/custom-herdr.sock", fake.ops()); err != nil {
-			t.Fatalf("LaunchServerWith: %v", err)
+		if _, err := launchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/custom-herdr.sock", fake.ops()); err != nil {
+			t.Fatalf("launchServerWith: %v", err)
 		}
 		if calls := fake.calls(); len(calls) != 0 {
 			t.Fatalf("default systemd service queried with explicit HERDR_SOCKET_PATH: %+v", calls)
@@ -522,7 +522,7 @@ func TestLaunchServerWithTransientUnitOOMPolicy(t *testing.T) {
 			version:        version,
 			bins:           map[string]string{"systemd-run": "/usr/bin/systemd-run"},
 		}
-		if _, err := LaunchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops()); err != nil {
+		if _, err := launchServerWith(context.Background(), "/opt/bin/herdr", "/tmp/herdr.sock", fake.ops()); err != nil {
 			t.Fatalf("systemd %d: %v", version, err)
 		}
 		starts := fake.starts()
@@ -530,7 +530,7 @@ func TestLaunchServerWithTransientUnitOOMPolicy(t *testing.T) {
 			t.Fatalf("systemd %d: starts = %+v", version, starts)
 		}
 		argv := starts[0].argv
-		wantPrefix := []string{"/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--unit=" + Unit}
+		wantPrefix := []string{"/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--unit=" + unit}
 		if want {
 			wantPrefix = append(wantPrefix, "-p", "OOMPolicy=continue")
 		}
@@ -540,7 +540,7 @@ func TestLaunchServerWithTransientUnitOOMPolicy(t *testing.T) {
 	}
 }
 
-// TestRapidSystemdUnitStateClassification drives ParseSystemdUnitState with
+// TestRapidSystemdUnitStateClassification drives parseSystemdUnitState with
 // random show output and checks the managed/active predicates against the
 // explicit state model.
 func TestRapidSystemdUnitStateClassification(t *testing.T) {
@@ -560,7 +560,7 @@ func TestRapidSystemdUnitStateClassification(t *testing.T) {
 		// A garbage line must be ignored.
 		b.WriteString("GarbageLineWithoutEquals\n")
 
-		st, seen := ParseSystemdUnitState(b.String())
+		st, seen := parseSystemdUnitState(b.String())
 		if !seen {
 			t.Fatalf("expected seen=true for well-formed fields")
 		}
@@ -568,8 +568,8 @@ func TestRapidSystemdUnitStateClassification(t *testing.T) {
 			t.Fatalf("parsed state mismatch: %+v", st)
 		}
 		wantActive := as == "active" || as == "activating" || as == "reloading" || as == "refreshing"
-		if st.ActiveOrStarting() != wantActive {
-			t.Fatalf("ActiveOrStarting=%v want %v for %s", st.ActiveOrStarting(), wantActive, as)
+		if st.activeOrStarting() != wantActive {
+			t.Fatalf("activeOrStarting=%v want %v for %s", st.activeOrStarting(), wantActive, as)
 		}
 		wantManaged := ls == "loaded" && (wantActive ||
 			us == "enabled" || us == "enabled-runtime" || us == "static" ||
@@ -578,4 +578,23 @@ func TestRapidSystemdUnitStateClassification(t *testing.T) {
 			t.Fatalf("Managed=%v want %v (load=%s active=%s unit=%s)", st.Managed(), wantManaged, ls, as, us)
 		}
 	})
+}
+
+func TestHarmonyFallbackShell(t *testing.T) {
+	found := map[string]bool{"/usr/bin/zsh": true, "/home/me/.harmonybrew/bin/bash": true, "/bin/bash": true}
+	lookup := func(path string) (string, error) {
+		if found[path] {
+			return path, nil
+		}
+		return "", os.ErrNotExist
+	}
+	if got := fallbackShell("/home/me", false, lookup); got != "/bin/bash" {
+		t.Fatal(got)
+	}
+	for _, want := range []string{"/usr/bin/zsh", "/home/me/.harmonybrew/bin/bash", "/bin/bash", "/bin/sh"} {
+		if got := fallbackShell("/home/me", true, lookup); got != want {
+			t.Fatalf("got %s, want %s", got, want)
+		}
+		delete(found, want)
+	}
 }

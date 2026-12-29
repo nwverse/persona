@@ -30,7 +30,9 @@ shared product truth and must keep every client deriving the same answer.
   switched off. Extensions never import `server/internal` or sibling extensions.
 
 For new or changed invariants in these packages or in hub/node state machines, require negative
-fail-closed and boundary tests, not only happy-path coverage.
+fail-closed and boundary tests, not only happy-path coverage. A new concurrency protocol or critical UX
+state machine, or added transitions or invariants on one, also needs a matching executable verification
+artifact in the same PR (root `REVIEW.md`, section 1, New-FSM anti-rot); review-rule only, no new hosted CI.
 
 ## Extension-First smuggling check
 
@@ -51,9 +53,10 @@ constraint and `builtin_standard` registration. Do not duplicate the ladder in t
   that moves at least as many root files and `Service` fields out into the component keeps the net counts
   flat and is allowed without an allowance row, as are the pre-reserved `issue-22393` rows for the
   ownerwords wiring file and `Service` field
-  (`server/internal/archguard/testdata/assistant_root_pending.txt`); other new code belongs in a subpackage
-  such as `server/internal/node/nodekit` or an assistant component package (`docs/server/architecture.md`,
-  "Where new code goes"). Equal-count wiring passes; the same addition without the equal moves is
+  (`server/internal/archguard/testdata/assistant_root_pending.txt`); other new code belongs in the domain
+  package that owns it: under `server/internal/node`, never the catch-all `nodekit` or `runtimeextras`
+  (`docs/server/architecture.md`, "The node root package"), or an assistant component package (the same
+  document, "Where new code goes"). Equal-count wiring passes; the same addition without the equal moves is
   unauthorized net growth and P1, and a newly manufactured allowance or exemption row or a raised baseline is
   P1 even when the counts would pass.
 - Core never references a module; modules reach Core only through `modapi` and declared contract packages.

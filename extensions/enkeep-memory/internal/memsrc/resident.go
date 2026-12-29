@@ -553,6 +553,7 @@ type ResidentOptions struct {
 	// candidates pre-excluded as NoSend (deduplicated by ID) so StandingEntriesWith
 	// reports complete NoSend counts/IDs/reasons alongside standingItems.
 	wirePreExcludeAudit *WireApplicabilityAudit
+	ExitQuarantine      *entry.ExitQuarantine
 }
 
 type polarityTextKey struct {
@@ -853,19 +854,20 @@ type Candidate struct {
 	Group string
 
 	// v0.5 semantic coverage, ledger priority, guardrail, and ExitTrace metadata (all optional).
-	CoveredIDs      []string // L0/seed IDs explicitly covered by this L1 pattern or ledger rule (may be lineage-expanded for L0 dedup)
-	ReadingIDs      []string // unflattened backing IDs passed to exitline.ReadingFromEntriesResolved under claims_read=on
-	wireBackingIDs  []string // raw backing IDs matching evalWirePoolItemCore (r.CoveredIDs / cl.EvidenceIDs / x.Evidence)
-	wireBackingSet  bool     // distinguishes explicit empty wireBackingIDs from direct ResidentWithinWithOptions callers
-	ViolationCount  int      // cumulative recorded violation count
-	RecentViol14d   int      // violations in the last 14 days (promotes to Band 0 when >= 2)
-	SeedConfirmed   bool     // user-confirmed seed (eligible for uncovered L1 fallback)
-	FromLedger      bool     // compiled from ledger-state.json (ResidentLedgerItem)
-	GuardrailExempt bool     // pure anti-misread guardrail exempt from sensitive eviction
-	HardReason      string   // user_confirmed | seed_hard | violation_promoted
-	ConfirmedBy     string   // user | seed | evidence_auto (projected from ResidentLedgerItem)
-	Origin          string   // ledger rule origin (projected from ResidentLedgerItem)
-	TraceKind       string   // ExitTraceItem.Kind hint: entry | ledger_rule | guardrail | portrait_claim
+	CoveredIDs              []string // L0/seed IDs explicitly covered by this L1 pattern or ledger rule (may be lineage-expanded for L0 dedup)
+	ReadingIDs              []string // unflattened backing IDs passed to exitline.ReadingFromEntriesResolved under claims_read=on
+	wireBackingIDs          []string // raw backing IDs matching evalWirePoolItemCore (r.CoveredIDs / cl.EvidenceIDs / x.Evidence)
+	wireBackingSet          bool     // distinguishes explicit empty wireBackingIDs from direct ResidentWithinWithOptions callers
+	ViolationCount          int      // cumulative recorded violation count
+	RecentViol14d           int      // violations in the last 14 days (promotes to Band 0 when >= 2)
+	SeedConfirmed           bool     // user-confirmed seed (eligible for uncovered L1 fallback)
+	FromLedger              bool     // compiled from ledger-state.json (ResidentLedgerItem)
+	GuardrailExempt         bool     // pure anti-misread guardrail exempt from sensitive eviction
+	HardReason              string   // user_confirmed | seed_hard | violation_promoted
+	ConfirmedBy             string   // user | seed | evidence_auto (projected from ResidentLedgerItem)
+	DirectEvidenceConfirmed bool     // hard rule backed by >=2 distinct days of strict direct user quotes
+	Origin                  string   // ledger rule origin (projected from ResidentLedgerItem)
+	TraceKind               string   // ExitTraceItem.Kind hint: entry | ledger_rule | guardrail | portrait_claim
 
 	// v0.6 lineage penetration, MemoryClassV06, permission polarity, conflict ranking, and violation days (optional).
 	LedgerRef          string   // canonical ledger rule ID (e.g. "lg-..." or "lr-...")
@@ -986,6 +988,9 @@ func (c Candidate) isWorkflowPolicy() bool {
 func (c Candidate) IsConfirmedHard() bool {
 	if !c.FromLedger || !c.Hard {
 		return false
+	}
+	if c.DirectEvidenceConfirmed {
+		return true
 	}
 	return entry.IsConfirmedHardLedger(entry.LedgerStatusHard, c.Origin, c.ConfirmedBy, c.HardReason, c.UserOwned)
 }
@@ -1109,6 +1114,7 @@ func isAllowedConfirmedHardAbsence(disp, reason, coveredBy string) bool {
 	switch reason {
 	case entry.ExitReasonLedgerTombstoned,
 		entry.ExitReasonSupersededByHard,
+		entry.ExitReasonSupersededByAuthority,
 		entry.ExitReasonSensitiveSceneGated:
 		return true
 	}
@@ -1151,6 +1157,15 @@ func ResidentWithinWithOptions(cands []Candidate, total, most int, opts Resident
 }
 
 func residentWithinWithTrace(cands []Candidate, total, most int, wantTrace bool, opts ResidentOptions) ([]Candidate, []entry.ExitTraceItem) {
+	if opts.ExitQuarantine != nil {
+		filtered := make([]Candidate, 0, len(cands))
+		for _, c := range cands {
+			if !opts.ExitQuarantine.Has(c.ID) {
+				filtered = append(filtered, c)
+			}
+		}
+		cands = filtered
+	}
 	if total <= 0 {
 		total = ResidentBytes
 	}

@@ -85,10 +85,10 @@ func kbdocCommitTouchedFilesWithAux(c kbdoc.Commit, coreChanged bool, aux []AuxC
 		case kbdoc.DocSummary:
 			add("summary.md")
 		case kbdoc.DocRecap:
-			// A DocRecap part writes recap.json only; recap.md is the module
-			// day-recap writer's companion and is removed with the DocRecap
-			// delete set below.
+			// The pair the module's day-recap writer keeps: recap.md is what
+			// search reads.
 			add("recap.json")
+			add("recap.md")
 		}
 	}
 	for _, kind := range c.DeleteDocs {
@@ -186,6 +186,7 @@ func beginKBDocCommitGroupWithAux(st *Store, rid string, files []string, aux []A
 	if err != nil {
 		return nil, err
 	}
+	st.journalVersion++
 	if err := archiveWrite(st.path(KindRecording, rid, kbdocCommitJournalFile), append(raw, '\n')); err != nil {
 		return nil, err
 	}
@@ -221,11 +222,14 @@ func (g *kbdocCommitGroup) rollback() error {
 		}
 	}
 	if rollbackErr == nil {
+		st.journalVersion++
 		if err := os.Remove(st.path(KindRecording, g.rid, kbdocCommitJournalFile)); err != nil && !os.IsNotExist(err) {
 			rollbackErr = errors.Join(rollbackErr, err)
 		}
 	}
 	syncRecordingDir(st.path(KindRecording, g.rid))
+	st.bumpMutationVersion()
+	st.bumpCountsVersion()
 	return rollbackErr
 }
 
@@ -235,10 +239,13 @@ func (g *kbdocCommitGroup) rollback() error {
 func (g *kbdocCommitGroup) finish() error {
 	g.st.recFilesMu.Lock()
 	defer g.st.recFilesMu.Unlock()
+	g.st.journalVersion++
 	if err := os.Remove(g.st.path(KindRecording, g.rid, kbdocCommitJournalFile)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	syncRecordingDir(g.st.path(KindRecording, g.rid))
+	g.st.bumpMutationVersion()
+	g.st.bumpCountsVersion()
 	return nil
 }
 
@@ -281,10 +288,13 @@ func (s *Store) recoverKBDocGroupLocked(id string) error {
 			return err
 		}
 	}
+	s.journalVersion++
 	if err := os.Remove(journalPath); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	syncRecordingDir(s.path(KindRecording, id))
+	s.bumpMutationVersion()
+	s.bumpCountsVersion()
 	return nil
 }
 

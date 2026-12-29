@@ -2,16 +2,18 @@
 // High-attention Persona Tools & External MCP management with Tabs, sticky search/filter/sort,
 // explicit default_state distinction, S2 high-sensitivity lock, tool-visibility toggle,
 // custom/extension MCP maintenance, and bounded internal scroll.
-import { useId, useMemo, useState } from "react";
+import { useContext, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
+import { plainErrorText } from "./plain-error-text";
 import { bytes, when, whenExact } from "../../lib/format";
 import { Button, Collapse, Dialog, IconButton, Loading, SECRET_INPUT, Switch } from "../../ui/atoms";
+import { DisclosureBody, DisclosureHeader } from "../../ui/DisclosureSection";
 import { ErrorNotice } from "../../ui/ErrorNotice";
 import { Icon } from "../../ui/icons";
 import { SearchField } from "../../ui/SearchField";
 import { onSegmentKey, SegmentedTrack } from "../../ui/Segmented";
 import { TabPanel, Tabs } from "../../ui/Tabs";
-import { Group, Pill, RowConfirm, RowFailed, SettingsHint } from "../settings/SettingsParts";
+import { Group, Pill, RowConfirm, RowFailed, SettingsAdvancedReveal, SettingsHint } from "../settings/SettingsParts";
 import {
   resolveExtensionDetailJump,
   type ManagerExtensionCatalog,
@@ -57,9 +59,11 @@ export interface PersonaToolsMcpSectionProps {
   mcpUnsupported: boolean;
   installedExtensions?: ManagerExtensionCatalog | null;
   busyKey: string | null;
+  /** Per-row in-flight keys; a Set lets independent rows stay locked at the same time. */
+  busyKeys?: ReadonlySet<string>;
   onSetToolPin: (toolName: string, mode: CapabilityPinMode) => Promise<void>;
   onToggleToolVisibility: (toolName: string, enabled: boolean) => Promise<void>;
-  onSaveMCPServer: (update: MCPServerUpdate, clearOverride?: boolean) => Promise<void>;
+  onSaveMCPServer: (update: MCPServerUpdate, clearOverride?: boolean, options?: { silent?: boolean }) => Promise<void>;
   onOpenIntegration?: OpenIntegrationHandler;
   onInspectTool?: (toolName: string) => void;
   onRetryUsage: () => void;
@@ -123,6 +127,7 @@ export function PersonaToolsMcpSection({
   mcpUnsupported,
   installedExtensions,
   busyKey,
+  busyKeys,
   onSetToolPin,
   onToggleToolVisibility,
   onSaveMCPServer,
@@ -133,14 +138,19 @@ export function PersonaToolsMcpSection({
   onSelectEditableScene,
 }: PersonaToolsMcpSectionProps) {
   const readOnly = scene === "all";
+  const busyFor = (key: string) => Boolean(busyKeys?.has(key)) || busyKey === key;
+  const revealModified = useContext(SettingsAdvancedReveal);
   const tabBase = useId();
   const [activeTab, setActiveTab] = useState<InnerTab>("tools");
   const [toolQuery, setToolQuery] = useState("");
   const [toolFilter, setToolFilter] = useState<ToolFilter>("all");
   const [toolSort, setToolSort] = useState<ToolSort>("calls");
   const [expandedTool, setExpandedTool] = useState<string | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const handledAdvancedHash = useRef("");
 
   const [mcpQuery, setMcpQuery] = useState("");
+  const [expandedMcp, setExpandedMcp] = useState<string | null>(null);
   const [deletingMcp, setDeletingMcp] = useState<string | null>(null);
   const [editingMcp, setEditingMcp] = useState<{ open: boolean; server: ManagedMCPServer | null; nonce: number }>({
     open: false,
@@ -185,6 +195,44 @@ export function PersonaToolsMcpSection({
       return hay.includes(q);
     });
   }, [mcpQuery, mcpServers]);
+
+  const revealAdvanced = revealModified || Boolean(
+    usageError || toolQuery.trim() || (!readOnly && toolFilter !== "all") || toolSort !== "calls" ||
+    toolEntries.some((entry) => entry.calls_error > 0 || entry.error_rate > 0 || entry.pin_override !== "default"),
+  );
+  const automaticTool = toolQuery.trim() || usageError
+    ? filteredTools[0]?.name
+    : filteredTools.find((entry) => entry.calls_error > 0 || entry.error_rate > 0)?.name
+      ?? filteredTools.find((entry) => entry.pin_override !== "default")?.name;
+  const automaticMcp = mcpQuery.trim() || mcpError
+    ? filteredMcp[0]?.name
+    : filteredMcp.find((srv) => (mcpUsageByName.get(srv.name)?.calls_error ?? 0) > 0)?.name
+      ?? filteredMcp.find((srv) => effectiveMCPPinMode(srv) !== "default")?.name;
+
+  // Reveal only when a condition becomes active. A steady refresh must not undo a later manual fold.
+  useLayoutEffect(() => {
+    if (revealAdvanced) setAdvancedOpen(true);
+  }, [revealAdvanced]);
+  useLayoutEffect(() => {
+    if (automaticTool) setExpandedTool(automaticTool);
+  }, [automaticTool]);
+  useLayoutEffect(() => {
+    if (automaticMcp) setExpandedMcp(automaticMcp);
+  }, [automaticMcp]);
+
+  // The outer Group stays open because it holds the core switches. Only the sibling advanced toolbar
+  // follows the existing group anchor, once per hash target, rather than nesting another fold in the rows.
+  useLayoutEffect(() => {
+    if (typeof window === "undefined") return;
+    const target = window.location.hash.slice(1);
+    if (target !== "tools-mcp") {
+      handledAdvancedHash.current = "";
+      return;
+    }
+    if (handledAdvancedHash.current === target) return;
+    handledAdvancedHash.current = target;
+    setAdvancedOpen(true);
+  });
 
   const openAddMcp = () => setEditingMcp((cur) => ({ open: true, server: null, nonce: cur.nonce + 1 }));
   const openEditMcp = (server: ManagedMCPServer) =>
@@ -234,7 +282,7 @@ export function PersonaToolsMcpSection({
                 <Loading />
               </div>
             ) : usageError && toolEntries.length === 0 ? (
-              <RowFailed text={usageError} retry={t("settings-skills.retry")} onRetry={onRetryUsage} />
+              <RowFailed text={usageError} retry={t("settings-skills.retry")} busy={usageLoading} onRetry={onRetryUsage} />
             ) : (
               <div className="sv2-cap-scroll-box" data-cap-tools-scroll="">
                 {readOnly && (
@@ -257,60 +305,18 @@ export function PersonaToolsMcpSection({
                       tone="inset"
                       className="min-w-0 flex-1"
                     />
-                    <label className="sv2-cap-sort-wrap">
-                      <span className="sr-only">{t("settings-v2.cap_sort_label")}</span>
-                      <select
-                        aria-label={t("settings-v2.cap_sort_label")}
-                        data-cap-tool-sort=""
-                        value={toolSort}
-                        onChange={(e) => setToolSort(e.target.value as ToolSort)}
-                        className="sv2-cap-select"
-                      >
-                        <option value="calls">{t("settings-v2.cap_sort_calls")}</option>
-                        <option value="fold_rate">{t("settings-v2.cap_sort_fold_rate")}</option>
-                        <option value="size">{t("settings-v2.cap_sort_size")}</option>
-                        <option value="name">{t("settings-v2.cap_sort_name")}</option>
-                      </select>
-                    </label>
                   </div>
 
                   <div className="sv2-cap-filter-row">
-                    {!readOnly && (
-                      <SegmentedTrack
-                        role="radiogroup"
-                        label={t("settings-v2.cap_filter_label")}
-                        className="sv2-cap-seg sv2-cap-seg-scroll"
-                        thumbClassName="sv2-cap-seg-thumb"
-                      >
-                        {TOOL_FILTERS.map((f, idx) => {
-                          const selected = toolFilter === f;
-                          return (
-                            <button
-                              key={f}
-                              type="button"
-                              role="radio"
-                              aria-checked={selected}
-                              data-selected={selected ? "true" : undefined}
-                              data-cap-filter={f}
-                              tabIndex={selected ? 0 : -1}
-                              onClick={() => setToolFilter(f)}
-                              onKeyDown={(e) =>
-                                onSegmentKey(e, idx, TOOL_FILTERS.length, (j) => setToolFilter(TOOL_FILTERS[j]))
-                              }
-                              className="sv2-cap-seg-btn"
-                            >
-                              {f === "all"
-                                ? t("settings-v2.cap_filter_all")
-                                : f === "eager"
-                                  ? t("settings-v2.cap_filter_eager")
-                                  : f === "recommended"
-                                    ? t("settings-v2.cap_filter_recommended")
-                                    : t("settings-v2.cap_filter_disabled")}
-                            </button>
-                          );
-                        })}
-                      </SegmentedTrack>
-                    )}
+                    <DisclosureHeader
+                      open={advancedOpen}
+                      onToggle={() => setAdvancedOpen((open) => !open)}
+                      controls={`${tabBase}-tools-advanced`}
+                      testId="cap-tools-advanced-toggle"
+                      className="touch-hit flex min-w-0 items-center gap-2 text-submeta font-medium text-ink-2 hover:text-ink"
+                    >
+                      {t("settings-v2.cap_filter_label")} · {t("settings-v2.cap_sort_label")}
+                    </DisclosureHeader>
                     <span className="sv2-cap-count-label tabular-nums">
                       {t("settings-v2.cap_showing_count", {
                         shown: filteredTools.length,
@@ -318,6 +324,61 @@ export function PersonaToolsMcpSection({
                       })}
                     </span>
                   </div>
+                  <DisclosureBody open={advancedOpen} id={`${tabBase}-tools-advanced`}>
+                    <div className="sv2-cap-filter-row" data-cap-tools-advanced="">
+                      {!readOnly && (
+                        <SegmentedTrack
+                          role="radiogroup"
+                          label={t("settings-v2.cap_filter_label")}
+                          className="sv2-cap-seg sv2-cap-seg-scroll"
+                          thumbClassName="sv2-cap-seg-thumb"
+                        >
+                          {TOOL_FILTERS.map((f, idx) => {
+                            const selected = toolFilter === f;
+                            return (
+                              <button
+                                key={f}
+                                type="button"
+                                role="radio"
+                                aria-checked={selected}
+                                data-selected={selected ? "true" : undefined}
+                                data-cap-filter={f}
+                                tabIndex={selected ? 0 : -1}
+                                onClick={() => setToolFilter(f)}
+                                onKeyDown={(e) =>
+                                  onSegmentKey(e, idx, TOOL_FILTERS.length, (j) => setToolFilter(TOOL_FILTERS[j]))
+                                }
+                                className="sv2-cap-seg-btn"
+                              >
+                                {f === "all"
+                                  ? t("settings-v2.cap_filter_all")
+                                  : f === "eager"
+                                    ? t("settings-v2.cap_filter_eager")
+                                    : f === "recommended"
+                                      ? t("settings-v2.cap_filter_recommended")
+                                      : t("settings-v2.cap_filter_disabled")}
+                              </button>
+                            );
+                          })}
+                        </SegmentedTrack>
+                      )}
+                      <label className="sv2-cap-sort-wrap">
+                        <span className="sr-only">{t("settings-v2.cap_sort_label")}</span>
+                        <select
+                          aria-label={t("settings-v2.cap_sort_label")}
+                          data-cap-tool-sort=""
+                          value={toolSort}
+                          onChange={(e) => setToolSort(e.target.value as ToolSort)}
+                          className="sv2-cap-select"
+                        >
+                          <option value="calls">{t("settings-v2.cap_sort_calls")}</option>
+                          <option value="fold_rate">{t("settings-v2.cap_sort_fold_rate")}</option>
+                          <option value="size">{t("settings-v2.cap_sort_size")}</option>
+                          <option value="name">{t("settings-v2.cap_sort_name")}</option>
+                        </select>
+                      </label>
+                    </div>
+                  </DisclosureBody>
                 </div>
 
                 {filteredTools.length === 0 ? (
@@ -327,8 +388,8 @@ export function PersonaToolsMcpSection({
                     {filteredTools.map((entry) => {
                       const expanded = expandedTool === entry.name;
                       const isDisabled = entry.visibility === "disabled";
-                      const pinBusy = busyKey === `pin:tool:${entry.name}`;
-                      const visBusy = busyKey === `vis:${entry.name}`;
+                      const pinBusy = busyFor(`pin:tool:${entry.name}`);
+                      const visBusy = busyFor(`vis:${entry.name}`);
                       const stateBadgeText =
                         entry.effective_state === "aggregate"
                           ? defaultStateShort(entry.effective_state)
@@ -387,36 +448,18 @@ export function PersonaToolsMcpSection({
                                 {isDisabled && (
                                   <Pill tone="red">{t("settings-v2.cap_disabled_badge")}</Pill>
                                 )}
-                              </div>
-
-                              <div className="sv2-cap-metrics tabular-nums">
-                                <span>
-                                  {t("settings-v2.cap_metric_calls", {
-                                    total: entry.calls_total,
-                                    direct: entry.calls_direct,
-                                    folded: entry.calls_folded,
-                                  })}
-                                </span>
-                                <span>
-                                  {t("settings-v2.cap_metric_fold_rate", {
-                                    rate: formatRatePercent(entry.fold_rate),
-                                  })}
-                                </span>
-                                <span className={entry.error_rate > 0 ? "text-red" : undefined}>
-                                  {t("settings-v2.cap_metric_error_rate", {
-                                    rate: formatRatePercent(entry.error_rate),
-                                  })}
-                                </span>
-                                <span>
-                                  {entry.loading_reason
-                                    ? t("settings-v2.cap_weighted_tool_size", { bytes: entry.schema_bytes })
-                                    : bytes(entry.schema_bytes)}
-                                </span>
+                                {entry.error_rate > 0 && (
+                                  <span className="text-red text-submeta tabular-nums" data-cap-tool-attention={entry.name}>
+                                    {t("settings-v2.cap_metric_error_rate", {
+                                      rate: formatRatePercent(entry.error_rate),
+                                    })}
+                                  </span>
+                                )}
                                 <Icon
                                   name="chevron"
                                   size={11}
                                   stroke={2.2}
-                                  className="sv2-skill-chevron"
+                                  className="sv2-skill-chevron shrink-0"
                                   style={{ transform: expanded ? "rotate(180deg)" : "none" }}
                                 />
                               </div>
@@ -473,6 +516,30 @@ export function PersonaToolsMcpSection({
                               ) : (
                                 <p className="sv2-skill-detail-empty">{t("settings-v2.cap_no_description")}</p>
                               )}
+                              <div className="sv2-cap-metrics tabular-nums" data-cap-tool-metrics={entry.name}>
+                                <span>
+                                  {t("settings-v2.cap_metric_calls", {
+                                    total: entry.calls_total,
+                                    direct: entry.calls_direct,
+                                    folded: entry.calls_folded,
+                                  })}
+                                </span>
+                                <span>
+                                  {t("settings-v2.cap_metric_fold_rate", {
+                                    rate: formatRatePercent(entry.fold_rate),
+                                  })}
+                                </span>
+                                <span className={entry.error_rate > 0 ? "text-red" : undefined}>
+                                  {t("settings-v2.cap_metric_error_rate", {
+                                    rate: formatRatePercent(entry.error_rate),
+                                  })}
+                                </span>
+                                <span>
+                                  {entry.loading_reason
+                                    ? t("settings-v2.cap_weighted_tool_size", { bytes: entry.schema_bytes })
+                                    : bytes(entry.schema_bytes)}
+                                </span>
+                              </div>
                               <dl className="sv2-skill-meta">
                                 <dt>{t("settings-v2.cap_detail_last_used")}</dt>
                                 <dd title={whenExact(entry.last_used_at) || undefined}>
@@ -533,7 +600,7 @@ export function PersonaToolsMcpSection({
                 <Loading />
               </div>
             ) : mcpError && !mcpState ? (
-              <RowFailed text={mcpError} retry={t("settings-skills.retry")} onRetry={onRetryMcp} />
+              <RowFailed text={mcpError} retry={t("settings-skills.retry")} busy={mcpLoading} onRetry={onRetryMcp} />
             ) : (
               <div className="sv2-cap-scroll-box" data-cap-mcp-scroll="">
                 <div className="sv2-cap-sticky-toolbar">
@@ -569,9 +636,10 @@ export function PersonaToolsMcpSection({
                   <div className="divide-y divide-line">
                     {filteredMcp.map((srv) => {
                       const stats = mcpUsageByName.get(srv.name);
+                      const expanded = expandedMcp === srv.name;
                       const pinValue = effectiveMCPPinMode(srv);
                       const isCustom = srv.source === "custom";
-                      const busy = busyKey === `mcp:${srv.source}:${srv.name}`;
+                      const busy = busyFor(`mcp:${srv.source}:${srv.name}`);
                       const endpoint = srv.transport === "http" ? srv.url_host : srv.command;
                       const extensionJump =
                         !isCustom && srv.enabled && onOpenIntegration
@@ -588,7 +656,13 @@ export function PersonaToolsMcpSection({
                           data-disabled={!srv.enabled ? "true" : undefined}
                         >
                           <div className="sv2-cap-row">
-                            <div className="sv2-cap-row-main sv2-cap-row-static">
+                            <button
+                              type="button"
+                              aria-expanded={expanded}
+                              data-cap-mcp-expand={srv.name}
+                              onClick={() => setExpandedMcp((cur) => (cur === srv.name ? null : srv.name))}
+                              className="sv2-cap-row-main"
+                            >
                               <div className="sv2-cap-title-line">
                                 <span className="sv2-cap-name font-mono truncate">{srv.name}</span>
                                 <Pill tone={isCustom ? "accent" : undefined}>
@@ -598,44 +672,28 @@ export function PersonaToolsMcpSection({
                                       ? t("settings-v2.cap_mcp_source_extension_id", { id: srv.extension_id })
                                       : t("settings-v2.cap_mcp_source_extension")}
                                 </Pill>
-                                <Pill tone="outline">{srv.transport}</Pill>
                                 {srv.has_secrets && (
                                   <Pill tone="green" data-mcp-has-secrets={srv.name}>
                                     {t("settings-v2.cap_mcp_secrets_saved")}
                                   </Pill>
                                 )}
                                 {!srv.enabled && <Pill tone="red">{t("settings-v2.cap_disabled_badge")}</Pill>}
-                              </div>
-
-                              <div className="sv2-cap-metrics tabular-nums">
-                                {endpoint && <span className="font-mono truncate">{endpoint}</span>}
-                                {stats && (
-                                  <span>
-                                    {t("settings-v2.cap_metric_calls_short", { total: stats.calls_total })}
-                                  </span>
-                                )}
                                 {stats && stats.calls_error > 0 && (
-                                  <span className="text-red">
+                                  <span className="text-red text-submeta tabular-nums" data-cap-mcp-attention={srv.name}>
                                     {t("settings-v2.cap_metric_error_rate", {
                                       rate: formatRatePercent(stats.error_rate),
                                     })}
                                   </span>
                                 )}
-                                {!isCustom && (
-                                  <span>{t("settings-v2.cap_mcp_extension_readonly_note")}</span>
-                                )}
+                                <Icon
+                                  name="chevron"
+                                  size={11}
+                                  stroke={2.2}
+                                  className="sv2-skill-chevron shrink-0"
+                                  style={{ transform: expanded ? "rotate(180deg)" : "none" }}
+                                />
                               </div>
-
-                              {srv.env_keys.length > 0 && (
-                                <div className="sv2-cap-env-pills">
-                                  {srv.env_keys.map((k) => (
-                                    <span key={k} className="sv2-cap-env-chip font-mono">
-                                      {k}
-                                    </span>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
+                            </button>
 
                             {(!readOnly || extensionJump) && (
                             <div className="sv2-cap-row-actions">
@@ -685,7 +743,7 @@ export function PersonaToolsMcpSection({
                                         name: srv.name,
                                         source: "custom",
                                         enabled: nextOn ? "enabled" : "disabled",
-                                      })
+                                      }).catch(() => undefined)
                                     }
                                   />
                                   <Button
@@ -703,13 +761,12 @@ export function PersonaToolsMcpSection({
                                     confirm={t("settings-v2.cap_mcp_delete_confirm")}
                                     busy={busy}
                                     onCancel={() => setDeletingMcp(null)}
-                                    onConfirm={async () => {
-                                      await onSaveMCPServer({
+                                    onConfirm={() => {
+                                      void onSaveMCPServer({
                                         name: srv.name,
                                         source: "custom",
                                         delete: true,
-                                      });
-                                      setDeletingMcp(null);
+                                      }).then(() => setDeletingMcp(null), () => undefined);
                                     }}
                                     trigger={
                                       <Button
@@ -731,6 +788,38 @@ export function PersonaToolsMcpSection({
                             </div>
                             )}
                           </div>
+                          <Collapse open={expanded} lazy>
+                            <div className="sv2-skill-detail" data-cap-mcp-detail={srv.name}>
+                              <div className="sv2-cap-metrics tabular-nums">
+                                <Pill tone="outline">{srv.transport}</Pill>
+                                {endpoint && <span className="font-mono truncate">{endpoint}</span>}
+                                {stats && (
+                                  <span>
+                                    {t("settings-v2.cap_metric_calls_short", { total: stats.calls_total })}
+                                  </span>
+                                )}
+                                {stats && stats.calls_error > 0 && (
+                                  <span className="text-red">
+                                    {t("settings-v2.cap_metric_error_rate", {
+                                      rate: formatRatePercent(stats.error_rate),
+                                    })}
+                                  </span>
+                                )}
+                              </div>
+                              {!isCustom && (
+                                <p className="text-submeta text-ink-3">{t("settings-v2.cap_mcp_extension_readonly_note")}</p>
+                              )}
+                              {srv.env_keys.length > 0 && (
+                                <div className="sv2-cap-env-pills">
+                                  {srv.env_keys.map((k) => (
+                                    <span key={k} className="sv2-cap-env-chip font-mono">
+                                      {k}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          </Collapse>
                         </div>
                       );
                     })}
@@ -748,7 +837,7 @@ export function PersonaToolsMcpSection({
         server={editingMcp.server}
         onClose={() => setEditingMcp((cur) => ({ ...cur, open: false }))}
         onSubmit={async (update) => {
-          await onSaveMCPServer(update);
+          await onSaveMCPServer(update, undefined, { silent: true });
           setEditingMcp((cur) => ({ ...cur, open: false }));
         }}
       />
@@ -851,6 +940,7 @@ function CustomMCPDialog({
   const [removedEnvKeys, setRemovedEnvKeys] = useState<string[]>([]);
   const [newEnvRows, setNewEnvRows] = useState<Array<{ key: string; value: string }>>([]);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [formError, setFormError] = useState("");
 
   const toggleRemoveExistingKey = (key: string) => {
@@ -858,6 +948,7 @@ function CustomMCPDialog({
   };
 
   const handleSave = async () => {
+    if (savingRef.current) return;
     setFormError("");
     const trimmedName = (server ? server.name : name).trim();
     if (!isEdit && !isValidMCPServerName(trimmedName)) {
@@ -922,12 +1013,14 @@ function CustomMCPDialog({
     };
     const payload = buildCustomMCPServerUpdate(input, server);
 
+    savingRef.current = true;
     setSaving(true);
     try {
       await onSubmit(payload);
     } catch (e) {
-      setFormError(e instanceof Error ? e.message : String(e));
+      setFormError(plainErrorText(e));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };

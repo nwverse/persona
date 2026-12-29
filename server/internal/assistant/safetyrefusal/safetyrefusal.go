@@ -1,7 +1,7 @@
 // Package safetyrefusal recognizes provider safety refusals so blind background auto-retries (such as WaitTransient
 // "Continue" or scheduled provider recovery) never replay a refused turn. Explicit switch, mode-change, continuation,
 // predecessor-release, and to-do recovery paths are not blocked by provider safety refusals, while refusal notices and
-// Session.ModelFallback stay visible.
+// Session.ModelFallback stay visible. Its Gate (gate.go) keeps automatic messages out of a refused conversation.
 //
 //persona:layer library
 package safetyrefusal
@@ -36,6 +36,7 @@ func Text(text string) bool {
 		strings.Contains(t, "flagged for possible biological risk") || // Codex bio_policy
 		strings.Contains(t, "limited access to this content for safety reasons") || // Codex invalid_prompt
 		strings.Contains(t, "safeguards sometimes flag") || // Claude Code 2.1.353 "can't respond to your last message"
+		strings.Contains(t, "prohibited content guidelines") || // Gemini content safety filter
 		strings.Contains(t, `"stop_reason":"refusal"`) ||
 		strings.Contains(t, `"stop_reason": "refusal"`)
 }

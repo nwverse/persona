@@ -6,12 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -276,11 +275,11 @@ func TestRecoveryChoiceProvenanceMatrix(t *testing.T) {
 	t.Run("unavailable evidence remains launcher scoped", func(t *testing.T) {
 		n, _ := recoveryTestNode(t, recoveryChoiceProvenanceID, true, false)
 		n.putModelRecovery(recoveryChoiceProvenanceID, recoveryChoiceRecord(n, false))
-		n.unavailable = map[string]time.Time{unavailableKey("claude", "primary-model"): now.Add(time.Hour), unavailableKey("codex", "primary-model"): now.Add(time.Hour)}
+		n.unavailable = map[string]time.Time{assistantrecovery.UnavailableKey("claude", "primary-model"): now.Add(time.Hour), assistantrecovery.UnavailableKey("codex", "primary-model"): now.Add(time.Hour)}
 		n.releaseModelRecovery(recoveryChoiceProvenanceID, "primary-model")
 		n.mu.Lock()
-		_, claude := n.unavailable[unavailableKey("claude", "primary-model")]
-		codexUntil, codex := n.unavailable[unavailableKey("codex", "primary-model")]
+		_, claude := n.unavailable[assistantrecovery.UnavailableKey("claude", "primary-model")]
+		codexUntil, codex := n.unavailable[assistantrecovery.UnavailableKey("codex", "primary-model")]
 		n.mu.Unlock()
 		if claude {
 			t.Fatal("the recovered launcher's unavailable evidence was not released")
@@ -362,9 +361,7 @@ while IFS= read -r line; do
   esac
 done
 `
-			if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+script), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			replaceFakeClaude(t, script)
 			models, send, probe := assistantRecoveryModels, assistantRecoverySend, assistantModelProbe
 			t.Cleanup(func() { assistantRecoveryModels, assistantRecoverySend, assistantModelProbe = models, send, probe })
 			assistantRecoveryModels = func(context.Context, *Node, string) (proto.LauncherModels, error) {
@@ -448,9 +445,7 @@ while IFS= read -r line; do
   esac
 done
 `
-		if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+script), 0o700); err != nil {
-			t.Fatal(err)
-		}
+		replaceFakeClaude(t, script)
 		models, send, probe := assistantRecoveryModels, assistantRecoverySend, assistantModelProbe
 		t.Cleanup(func() { assistantRecoveryModels, assistantRecoverySend, assistantModelProbe = models, send, probe })
 		// Both models were used by the older chain. Its next step must exhaust, never wrap to primary or retry fallback.

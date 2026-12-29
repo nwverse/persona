@@ -10,18 +10,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The supervisor's pass settles the work, not the telling (#9253). A done or cannot conclusion its supervisor checked
-// is passed as it is asked (BySupervisor), before its card goes out, and a "Please verify" it passes may still be
-// waiting for its card: either way a card that failed to go out is a card for later, posted by the next tick under the
-// round's key, once, within acceptPostWindow, and never for an ask that has no card due or whose acceptance no longer
-// stands.
+// The supervisor's pass settles the work, not the telling (#9253). A done or cannot conclusion its supervisor checked is passed as it is asked (BySupervisor), before its card goes out, and a "Please verify" it passes may still be waiting for its card: either way a card that failed to go out is a card for later, posted by the next tick under the round's key, once, within acceptPostWindow, and never for an ask that has no card due or whose acceptance no longer stands.
 
-// supervisorConclusion has the main conversation accept todo, done, with every criterion met, and returns its ask:
-// passed by the supervisor and, its first card having failed, waiting for one.
-func supervisorConclusion(t *testing.T, s *Service, todo string) *acceptAsk {
+// supervisorConclusion has the main conversation accept todo, done, with every criterion met, and returns its ask: passed by the supervisor and, its first card having failed, waiting for one.
+func supervisorConclusion(t *testing.T, s *Service, todo string) *acceptance.Ask {
 	t.Helper()
 	reviewTask(t, s, todo, map[string]any{"verdict": "accepted", "outcome": "done", "reason": "Review complete",
 		"checks": completeReviewChecks(todoNow(s, todo))})
@@ -33,10 +30,7 @@ func supervisorConclusion(t *testing.T, s *Service, todo string) *acceptAsk {
 	return a
 }
 
-// The reporter's regression (#9253, TestSupervisorConclusionRetryAfterSendFailure there): the task is accepted and
-// closed through task_review, its conclusion's first send fails, and a sweep within the window posts it once, under
-// the round's key, saying the supervisor checked it, and keeps its message id. A later sweep posts nothing more, and
-// the card is not redrawn: it said so as it went out.
+// The reporter's regression (#9253, TestSupervisorConclusionRetryAfterSendFailure there): the task is accepted and closed through task_review, its conclusion's first send fails, and a sweep within the window posts it once, under the round's key, saying the supervisor checked it, and keeps its message id. A later sweep posts nothing more, and the card is not redrawn: it said so as it went out.
 func TestSupervisorCheckedConclusionRetriedAfterAFailedSend(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, _, _ := conclusionService(t, true)
@@ -50,7 +44,7 @@ func TestSupervisorCheckedConclusionRetriedAfterAFailedSend(t *testing.T) {
 	s.retryAcceptance(a.AskedAt.Add(10 * time.Minute))
 	s.retryAcceptance(a.AskedAt.Add(20 * time.Minute))
 	cards, keys := lark.sent()
-	if len(cards) != 1 || len(keys) != 2 || keys[1] != acceptCardKey(todo.ID, a.AskedAt) || keys[0] != keys[1] {
+	if len(cards) != 1 || len(keys) != 2 || keys[1] != acceptance.CardKey(todo.ID, a.AskedAt) || keys[0] != keys[1] {
 		t.Fatalf("cards %d, keys %q: want one card, two sends under the round's key", len(cards), keys)
 	}
 	if !strings.Contains(cards[0], "督办已核对证据") || strings.Contains(cards[0], `"a":"accept"`) {
@@ -86,9 +80,7 @@ func TestSupervisorCheckedConclusionSentOnceIsNotSentAgain(t *testing.T) {
 	}
 }
 
-// A claim (an ask with no time yet: its card is going out) is never posted by a sweep, nor touched by it. While the
-// conclusion's first send is under way the sweep sends nothing, and once that send fails the next sweep posts the card,
-// once; a new round claimed while a sweep looks at the passed one is neither posted as it nor given up.
+// A claim (an ask with no time yet: its card is going out) is never posted by a sweep, nor touched by it. While the conclusion's first send is under way the sweep sends nothing, and once that send fails the next sweep posts the card, once; a new round claimed while a sweep looks at the passed one is neither posted as it nor given up.
 func TestSupervisorCheckedConclusionNotRetriedWhileAClaimIsInFlight(t *testing.T) {
 	needsLarkLayer(t)
 	t.Run("its first send under way", func(t *testing.T) {
@@ -168,43 +160,44 @@ func TestSupervisorCheckedConclusionNotRetriedWhileAClaimIsInFlight(t *testing.T
 		s, f, todo, _, _ := conclusionService(t, true)
 		lark := newCardLark(f, "结论：", acceptSend{err: errLarkDown})
 		a := supervisorConclusion(t, s, todo.ID)
-		claim := &acceptAsk{Earlier: []string{"om_old"}}
+		claim := &acceptance.Ask{Earlier: []string{"om_old"}}
 		s.acceptSweepHook = func(id string) { // the sweep chose the passed ask and read its todo; the book is unlocked
 			if id != todo.ID {
 				return
 			}
 			s.acceptSweepHook = nil
-			s.accept.mu.Lock()
-			s.accept.asks[id] = claim
-			s.accept.mu.Unlock()
+			acceptancetest.Put(s.accept, id, *claim)
 		}
 		s.retryAcceptance(a.AskedAt.Add(10 * time.Minute))
 		if _, keys := lark.sent(); len(keys) != 1 {
 			t.Fatalf("%d sends: the sweep posted the round the claim replaced", len(keys))
 		}
-		if got := askOf(s, todo.ID); got == nil || !got.AskedAt.IsZero() || got.NoCard || got.MessageID != "" || len(got.Earlier) != 1 {
+		if got := askOf(s, todo.ID); got == nil || !got.AskedAt.IsZero() {
 			t.Fatalf("the sweep touched the claim: %+v", got)
+		}
+		s.accept.Keep(context.Background(), todo.ID, acceptance.Ask{AskedAt: time.Now()}, acceptance.Task{})
+		if got := askOf(s, todo.ID); got.NoCard || got.MessageID != "" || len(got.Earlier) != 1 {
+			t.Fatalf("the round after the claim: %+v", got)
 		}
 	})
 }
 
-// Every retry is bounded by acceptPostWindow from the ask, as a "Please verify" card's is: past it nothing is sent and
-// the conclusion stays card-less (NoCard).
+// Every retry is bounded by acceptPostWindow from the ask, as a "Please verify" card's is: past it nothing is sent and the conclusion stays card-less (NoCard).
 func TestSupervisorCheckedConclusionRetryIsBounded(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, _, _ := conclusionService(t, true)
 	lark := newCardLark(f, "结论：", acceptSend{err: errLarkDown}, acceptSend{err: errLarkDown}, acceptSend{err: errLarkDown})
 	a := supervisorConclusion(t, s, todo.ID)
 	s.retryAcceptance(a.AskedAt.Add(10 * time.Minute))
-	s.retryAcceptance(a.AskedAt.Add(acceptPostWindow - time.Minute))
+	s.retryAcceptance(a.AskedAt.Add(acceptancetest.PostWindow - time.Minute))
 	if got := askOf(s, todo.ID); got.NoCard || got.MessageID != "" {
 		t.Fatalf("given up within the window: %+v", got)
 	}
 	if _, keys := lark.sent(); len(keys) != 3 {
 		t.Fatalf("%d sends within the window, want 3", len(keys))
 	}
-	s.retryAcceptance(a.AskedAt.Add(acceptPostWindow + time.Minute))
-	s.retryAcceptance(a.AskedAt.Add(acceptPostWindow + 11*time.Minute))
+	s.retryAcceptance(a.AskedAt.Add(acceptancetest.PostWindow + time.Minute))
+	s.retryAcceptance(a.AskedAt.Add(acceptancetest.PostWindow + 11*time.Minute))
 	if cards, keys := lark.sent(); len(cards) != 0 || len(keys) != 3 {
 		t.Fatalf("past the window: cards %d, sends %d", len(cards), len(keys))
 	}
@@ -213,9 +206,7 @@ func TestSupervisorCheckedConclusionRetryIsBounded(t *testing.T) {
 	}
 }
 
-// What no retry posts: an ask with no card due, at the ask or at the retry; one the owner passed themselves; and a
-// supervisor's pass that no longer stands, the review cancelled or the task reopened since (dropped, as a reminder
-// drops an ended round).
+// What no retry posts: an ask with no card due, at the ask or at the retry; one the owner passed themselves; and a supervisor's pass that no longer stands, the review cancelled or the task reopened since (dropped, as a reminder drops an ended round).
 func TestSupervisorCheckedConclusionRetryExclusions(t *testing.T) {
 	needsLarkLayer(t)
 	ctx := context.Background()
@@ -306,9 +297,7 @@ func TestSupervisorCheckedConclusionRetryExclusions(t *testing.T) {
 	})
 }
 
-// A "Please verify" whose card failed to go out and that its supervisor then passes (verifyBySupervisor) is posted by
-// the next tick the same, saying the supervisor checked it; one passed while its retried card was going out is redrawn
-// to say so, once.
+// A "Please verify" whose card failed to go out and that its supervisor then passes (verifyBySupervisor) is posted by the next tick the same, saying the supervisor checked it; one passed while its retried card was going out is redrawn to say so, once.
 func TestSupervisorPassedPleaseVerifyRetried(t *testing.T) {
 	needsLarkLayer(t)
 	t.Run("passed before the retry", func(t *testing.T) {
@@ -355,9 +344,7 @@ func TestSupervisorPassedPleaseVerifyRetried(t *testing.T) {
 		deployedCardless(t, s, f, id)
 		a := waitingForCard(t, s, id)
 		lark.then(acceptSend{during: func() { // as the owner's Pass writes it, while the book is unlocked
-			s.accept.mu.Lock()
-			s.accept.asks[id].AcceptedAt = time.Now().UTC()
-			s.accept.mu.Unlock()
+			acceptancetest.Edit(s.accept, id, func(a *acceptance.Ask) { a.AcceptedAt = time.Now().UTC() })
 		}})
 		s.retryAcceptance(a.AskedAt.Add(10 * time.Minute))
 		cards, _ := lark.sent()
@@ -370,28 +357,28 @@ func TestSupervisorPassedPleaseVerifyRetried(t *testing.T) {
 	})
 }
 
-// acceptCardDue, ask by ask: a card is due for an ask waiting for its first card that nobody but the supervisor passed.
+// Ask.CardDue, ask by ask: a card is due for an ask waiting for its first card that nobody but the supervisor passed.
 func TestAcceptCardDue(t *testing.T) {
 	at := time.Date(2026, 11, 16, 9, 0, 0, 0, time.UTC)
 	for _, c := range []struct {
 		name string
-		a    *acceptAsk
+		a    *acceptance.Ask
 		want bool
 	}{
 		{"none", nil, false},
-		{"waiting for its card", &acceptAsk{AskedAt: at}, true},
-		{"a claim in flight", &acceptAsk{Earlier: []string{"om_old"}}, false},
-		{"its card went out", &acceptAsk{AskedAt: at, MessageID: "om_1", Messages: []string{"om_1"}}, false},
-		{"no card due", &acceptAsk{AskedAt: at, NoCard: true}, false},
-		{"passed by the owner", &acceptAsk{AskedAt: at, AcceptedAt: at}, false},
-		{"passed by the supervisor", &acceptAsk{AskedAt: at, AcceptedAt: at, BySupervisor: true}, true},
-		{"a conclusion the supervisor checked", &acceptAsk{AskedAt: at, AcceptedAt: at, BySupervisor: true, Conclusion: true, Outcome: outcomeDone}, true},
-		{"passed by the supervisor, card-less", &acceptAsk{AskedAt: at, AcceptedAt: at, BySupervisor: true, NoCard: true}, false},
-		{"passed by the supervisor, its card out", &acceptAsk{AskedAt: at, AcceptedAt: at, BySupervisor: true, MessageID: "om_1"}, false},
-		{"passed by the assistant", &acceptAsk{AskedAt: at, AcceptedAt: at, ByAssistant: true, NoCard: true}, false},
-		{"a decision settled", &acceptAsk{AskedAt: at, AcceptedAt: at, Conclusion: true, Outcome: outcomeDecide}, false},
+		{"waiting for its card", &acceptance.Ask{AskedAt: at}, true},
+		{"a claim in flight", &acceptance.Ask{Earlier: []string{"om_old"}}, false},
+		{"its card went out", &acceptance.Ask{AskedAt: at, MessageID: "om_1", Messages: []string{"om_1"}}, false},
+		{"no card due", &acceptance.Ask{AskedAt: at, NoCard: true}, false},
+		{"passed by the owner", &acceptance.Ask{AskedAt: at, AcceptedAt: at}, false},
+		{"passed by the supervisor", &acceptance.Ask{AskedAt: at, AcceptedAt: at, BySupervisor: true}, true},
+		{"a conclusion the supervisor checked", &acceptance.Ask{AskedAt: at, AcceptedAt: at, BySupervisor: true, Conclusion: true, Outcome: acceptance.OutcomeDone}, true},
+		{"passed by the supervisor, card-less", &acceptance.Ask{AskedAt: at, AcceptedAt: at, BySupervisor: true, NoCard: true}, false},
+		{"passed by the supervisor, its card out", &acceptance.Ask{AskedAt: at, AcceptedAt: at, BySupervisor: true, MessageID: "om_1"}, false},
+		{"passed by the assistant", &acceptance.Ask{AskedAt: at, AcceptedAt: at, ByAssistant: true, NoCard: true}, false},
+		{"a decision settled", &acceptance.Ask{AskedAt: at, AcceptedAt: at, Conclusion: true, Outcome: acceptance.OutcomeDecide}, false},
 	} {
-		if got := acceptCardDue(c.a); got != c.want {
+		if got := c.a.CardDue(); got != c.want {
 			t.Errorf("%s: acceptCardDue = %v, want %v", c.name, got, c.want)
 		}
 	}

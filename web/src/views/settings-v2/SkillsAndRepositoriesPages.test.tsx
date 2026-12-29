@@ -100,6 +100,7 @@ function installHubFetch(opts?: {
   onLaunchers?: (count: number, machineId: string) => Promise<Response> | Response | undefined;
   onSkills?: (launcher: string | null, machineId: string | null) => Promise<Response> | Response | undefined;
   onUsage?: (window: string | null, scene: string | null) => Promise<Response> | Response | undefined;
+  onMcpGet?: (callCount: number) => Promise<Response> | Response | undefined;
   onToolSurface?: (body?: Record<string, unknown>) => Response;
   onPinningPut?: (body: Record<string, unknown>) => Promise<Response> | Response | undefined;
   onVisibilityPut?: (body: Record<string, unknown>) => Promise<Response> | Response | undefined;
@@ -113,6 +114,7 @@ function installHubFetch(opts?: {
   const requests: { method: string; path: string; manager: string | null; body?: Record<string, unknown> }[] = [];
   let assistantCalls = 0;
   let launcherCalls = 0;
+  let mcpGets = 0;
 
   let mcpServers = [
     {
@@ -448,6 +450,9 @@ function installHubFetch(opts?: {
           }
           return json({ mcp_servers: mcpServers, extensions_available: true });
         }
+        mcpGets += 1;
+        const customMcp = await opts?.onMcpGet?.(mcpGets);
+        if (customMcp) return customMcp;
         return json({ mcp_servers: mcpServers, extensions_available: true });
       }
       if (url.pathname.endsWith("/assistant/cli-capabilities")) {
@@ -540,7 +545,7 @@ function installHubFetch(opts?: {
         }
         if (launcher === "codex") {
           if (opts?.failCodex) {
-            return json({ error: "codex runtime offline" }, 503);
+            return json({ user_message: "codex runtime offline" }, 503);
           }
           return json({
             catalog_version: 1,
@@ -760,11 +765,24 @@ describe("Settings v2 SkillsPage", () => {
     );
     expect(anchors).toEqual(["context-budget", "tools-mcp", "skills", "saved-prompts", "cli-skills"]);
 
-    for (const anchor of ["context-budget", "tools-mcp", "skills", "saved-prompts"]) {
+    // tools/MCP and shared skills keep their plain Group headings; the context budget and saved prompts are the
+    // single-layer subtraction folds with a disclosure toggle in the heading.
+    for (const anchor of ["tools-mcp", "skills"]) {
       const group = host.querySelector<HTMLElement>(`[data-settings-group="${anchor}"]`)!;
       expect(group.querySelector('[data-group-title] button[aria-expanded]'), anchor).toBeNull();
-      expect(group.querySelector(".rounded-card")?.closest("[inert]"), anchor).toBeNull();
     }
+    const budgetGroup = host.querySelector<HTMLElement>('[data-settings-group="context-budget"]')!;
+    const budgetToggle = budgetGroup.querySelector<HTMLButtonElement>('[data-group-title] button[aria-expanded]')!;
+    expect(budgetToggle).not.toBeNull();
+    // The fixture pins manual_pinned_tool, a non-default override, so the budget reveals rather than staying folded.
+    expect(budgetToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(budgetGroup.querySelector(".rounded-card")?.closest("[inert]"), "context-budget").toBeNull();
+    const promptsGroup = host.querySelector<HTMLElement>('[data-settings-group="saved-prompts"]')!;
+    const promptsToggle = promptsGroup.querySelector<HTMLButtonElement>('[data-group-title] button[aria-expanded]')!;
+    expect(promptsToggle).not.toBeNull();
+    // The fixture stores one template, so saved prompts reveal by default instead of hiding the list.
+    expect(promptsToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(promptsGroup.querySelector(".rounded-card")?.closest("[inert]"), "saved-prompts").toBeNull();
     expectCliCapabilitiesOpen(false);
     await expandCliCapabilities();
 
@@ -1049,7 +1067,7 @@ describe("Settings v2 SkillsPage", () => {
     const retryFetch = deferred<Response>();
     installHubFetch({
       onAssistant: (count) => {
-        if (count === 1) return json({ error: "assistant unavailable" }, 503);
+        if (count === 1) return json({ user_message: "assistant unavailable" }, 503);
         return retryFetch.promise;
       },
     });
@@ -1073,7 +1091,11 @@ describe("Settings v2 SkillsPage", () => {
     await act(async () => retryBtn.click());
     await flush();
 
-    expect(group.querySelector('[role="status"]')).not.toBeNull();
+    // The error row stays mounted and its Retry button carries the busy state while the slow read is pending.
+    expect(group.querySelector('[role="alert"]')?.textContent).toContain("assistant unavailable");
+    const busyRetry = [...group.querySelectorAll("button")].find((b) => b.textContent?.includes("Try again"))!;
+    expect(busyRetry.disabled).toBe(true);
+    expect(busyRetry.getAttribute("aria-busy")).toBe("true");
     expect(group.textContent).not.toContain("No computer is assigned");
 
     retryFetch.resolve(
@@ -1420,6 +1442,262 @@ describe("Settings v2 SkillsPage", () => {
     );
   });
 
+  it("shows a custom MCP dialog save failure as one plain inline error without a duplicate toast", async () => {
+    vi.mocked(toast).mockClear();
+    let fail!: (response: Response) => void;
+    installHubFetch({
+      onMcpPut: () => new Promise<Response>((resolve) => { fail = resolve; }),
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-mcp-edit-figma-mcp"]')!.click());
+    await flush();
+    const saveBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="cap-mcp-dialog-save"]')!;
+    await act(async () => saveBtn.click());
+    await flush();
+    // The request is held: the dialog stays open and nothing raw is shown while it runs.
+    expect(document.body.querySelector('[data-testid="cap-mcp-dialog-save"]')).not.toBeNull();
+    fail(json({ code: "internal", error: "panic: nil pointer" }, 500));
+    await flush();
+    const alert = document.body.querySelector<HTMLElement>('[role="dialog"] [role="alert"]')!;
+    expect(alert).not.toBeNull();
+    expect(alert.textContent).toContain("The service ran into a problem");
+    expect(alert.textContent).not.toContain("HTTP 500");
+    expect(alert.textContent).not.toContain("panic");
+    expect(vi.mocked(toast).mock.calls.filter((call) => call[1] === "error")).toHaveLength(0);
+  });
+
+  it("serializes concurrent MCP row saves and keeps each row busy until its own save settles", async () => {
+    const pending: Array<{ body: Record<string, unknown>; resolve: (response: Response) => void }> = [];
+    installHubFetch({
+      onMcpPut: (body) => new Promise<Response>((resolve) => { pending.push({ body, resolve }); }),
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+    await flush();
+    const figmaRow = () => host.querySelector<HTMLElement>('[data-cap-mcp-row="figma-mcp"]')!;
+    const extRow = () => host.querySelector<HTMLElement>('[data-cap-mcp-row="ext-search"]')!;
+    const figmaSwitch = () => figmaRow().querySelector<HTMLButtonElement>('button[role="switch"]')!;
+    const extPin = () => extRow().querySelector<HTMLButtonElement>('[data-cap-pin-opt="ext-search:folded"]')!;
+
+    await act(async () => figmaSwitch().click());
+    await flush();
+    expect(pending).toHaveLength(1);
+    expect(figmaSwitch().disabled).toBe(true);
+    // A second row clicked while the first is still saving queues behind it and both rows stay busy.
+    await act(async () => extPin().click());
+    await flush();
+    expect(pending).toHaveLength(1);
+    expect(figmaSwitch().disabled).toBe(true);
+    expect(extPin().disabled).toBe(true);
+
+    const listResponse = json({
+      extensions_available: true,
+      mcp_servers: [
+        { name: "figma-mcp", source: "custom", transport: "stdio", command: "npx", enabled: false, pin_mode: "default", env_keys: [], has_secrets: true },
+        { name: "ext-search", source: "extension", extension_id: "search-pack", transport: "stdio", command: "search-mcp", enabled: true, pin_mode: "folded", env_keys: [], has_secrets: false },
+      ],
+    });
+    await act(async () => pending[0]!.resolve(listResponse));
+    await flush();
+    expect(pending).toHaveLength(2);
+    expect(figmaSwitch().disabled).toBe(false);
+    expect(extPin().disabled).toBe(true);
+
+    await act(async () => pending[1]!.resolve(listResponse));
+    await flush();
+    expect(extPin().disabled).toBe(false);
+  });
+
+  it("finishes queued MCP writes after leaving the Skills page", async () => {
+    const pending: Array<{ body: Record<string, unknown>; resolve: (response: Response) => void }> = [];
+    installHubFetch({
+      onMcpPut: (body) => new Promise<Response>((resolve) => { pending.push({ body, resolve }); }),
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-cap-mcp-row="figma-mcp"] button[role="switch"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-cap-pin-opt="ext-search:folded"]')!.click());
+    await flush();
+    expect(pending).toHaveLength(1);
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    const listResponse = json({
+      extensions_available: true,
+      mcp_servers: [
+        { name: "figma-mcp", source: "custom", transport: "stdio", command: "npx", enabled: false, pin_mode: "default", env_keys: [], has_secrets: true },
+        { name: "ext-search", source: "extension", extension_id: "search-pack", transport: "stdio", command: "search-mcp", enabled: true, pin_mode: "folded", env_keys: [], has_secrets: false },
+      ],
+    });
+    await act(async () => pending[0]!.resolve(listResponse));
+    await flush();
+    expect(pending).toHaveLength(2);
+    expect(pending[1]!.body).toEqual({ name: "ext-search", source: "extension", extension_id: "search-pack", pin_mode: "folded" });
+    await act(async () => pending[1]!.resolve(listResponse));
+    await flush();
+  });
+
+  it("keeps a completed MCP save visible when an older reset refresh returns old data and a follow-up read fails", async () => {
+    const pendingPuts: Array<{ body: Record<string, unknown>; resolve: (response: Response) => void }> = [];
+    let resolveReset!: (response: Response) => void;
+    let resolveOldRead!: (response: Response) => void;
+    let oldReadStarted = false;
+    let mcpGets = 0;
+    installHubFetch({
+      onPinningPut: (body) => body.reset_all
+        ? new Promise<Response>((resolve) => { resolveReset = resolve; })
+        : undefined,
+      onMcpPut: (body) => new Promise<Response>((resolve) => { pendingPuts.push({ body, resolve }); }),
+      onMcpGet: () => {
+        mcpGets += 1;
+        if (mcpGets === 1) return undefined;
+        if (mcpGets === 2) {
+          oldReadStarted = true;
+          return new Promise<Response>((resolve) => { resolveOldRead = resolve; });
+        }
+        return json({ user_message: "MCP servers could not be loaded." }, 503);
+      },
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-reset-defaults"]')!.click());
+    await flush();
+    const confirmReset = [...document.body.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Reset all")!;
+    await act(async () => confirmReset.click());
+    await flush();
+    // Queue the MCP save behind the reset write, then let reset finish so its refresh read starts.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-cap-mcp-row="figma-mcp"] button[role="switch"]')!.click());
+    await flush();
+    expect(pendingPuts).toHaveLength(0);
+    await act(async () => resolveReset(json({ overrides: [] })));
+    await flush();
+    expect(pendingPuts).toHaveLength(1);
+    expect(oldReadStarted).toBe(true);
+
+    const newList = json({
+      extensions_available: true,
+      mcp_servers: [
+        { name: "figma-mcp", source: "custom", transport: "stdio", command: "npx", enabled: false, pin_mode: "default", env_keys: [], has_secrets: true },
+        { name: "ext-search", source: "extension", extension_id: "search-pack", transport: "stdio", command: "search-mcp", enabled: true, pin_mode: "default", env_keys: [], has_secrets: false },
+      ],
+    });
+    await act(async () => pendingPuts[0]!.resolve(newList));
+    await flush();
+    expect(host.querySelector('[data-cap-mcp-row="figma-mcp"] button[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+
+    // The refresh read started before the save finishes, and returns the old enabled list; it must not win.
+    await act(async () => resolveOldRead(json({
+      extensions_available: true,
+      mcp_servers: [
+        { name: "figma-mcp", source: "custom", transport: "stdio", command: "npx", enabled: true, pin_mode: "default", env_keys: [], has_secrets: true },
+        { name: "ext-search", source: "extension", extension_id: "search-pack", transport: "stdio", command: "search-mcp", enabled: true, pin_mode: "default", env_keys: [], has_secrets: false },
+      ],
+    })));
+    await flush();
+    expect(host.querySelector('[data-cap-mcp-row="figma-mcp"] button[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+    expect(host.textContent).not.toContain("MCP servers could not be loaded.");
+  });
+
+  it("waits for an in-flight MCP save before resetting defaults", async () => {
+    const events: string[] = [];
+    let resolveSave!: (response: Response) => void;
+    installHubFetch({
+      onMcpPut: () => {
+        events.push("mcp-start");
+        return new Promise<Response>((resolve) => { resolveSave = resolve; });
+      },
+      onPinningPut: (body) => {
+        if (body.reset_all) {
+          events.push("reset");
+          return json({ overrides: [] });
+        }
+        return undefined;
+      },
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-cap-mcp-row="figma-mcp"] button[role="switch"]')!.click());
+    await flush();
+    expect(events).toEqual(["mcp-start"]);
+    const resetTrigger = host.querySelector<HTMLButtonElement>('[data-testid="cap-reset-defaults"]')!;
+    await act(async () => resetTrigger.click());
+    await flush();
+    const confirm = [...document.body.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Reset all")!;
+    await act(async () => confirm.click());
+    await flush();
+    expect(events).toEqual(["mcp-start"]);
+    await act(async () => resolveSave(json({
+      extensions_available: true,
+      mcp_servers: [{ name: "figma-mcp", source: "custom", transport: "stdio", command: "npx", enabled: false, pin_mode: "default", env_keys: [], has_secrets: true }],
+    })));
+    await flush();
+    expect(events).toEqual(["mcp-start", "reset"]);
+  });
+
+  it("catches rejected MCP switch and delete saves without unhandled rejections and strips the HTTP tail", async () => {
+    const unhandled: Event[] = [];
+    const onUnhandled = (event: Event) => {
+      unhandled.push(event);
+      event.preventDefault();
+    };
+    window.addEventListener("unhandledrejection", onUnhandled);
+    vi.mocked(toast).mockClear();
+    try {
+      installHubFetch({
+        onMcpPut: () => json({ user_message: "MCP server could not be saved." }, 500),
+      });
+      history.replaceState(null, "", "/settings?tab=skills");
+      await act(async () => {
+        root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+      });
+      await flush();
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+      await flush();
+      const figmaRow = () => host.querySelector<HTMLElement>('[data-cap-mcp-row="figma-mcp"]')!;
+      await act(async () => figmaRow().querySelector<HTMLButtonElement>('button[role="switch"]')!.click());
+      await flush();
+      expect(unhandled).toEqual([]);
+      const errorCalls = vi.mocked(toast).mock.calls.filter((call) => call[1] === "error");
+      expect(errorCalls.length).toBeGreaterThan(0);
+      expect(String(errorCalls[0][0])).toContain("MCP server could not be saved.");
+      expect(String(errorCalls[0][0])).not.toMatch(/HTTP\s*\d{3}/);
+
+      await act(async () => figmaRow().querySelector<HTMLButtonElement>('[data-testid="cap-mcp-delete-figma-mcp"]')!.click());
+      await flush();
+      const confirm = [...figmaRow().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Delete" && b.getAttribute("data-testid") !== "cap-mcp-delete-figma-mcp")!;
+      await act(async () => confirm.click());
+      await flush();
+      expect(unhandled).toEqual([]);
+    } finally {
+      window.removeEventListener("unhandledrejection", onUnhandled);
+    }
+  });
+
   it("reports a failed MCP pin-clear PUT and skips the success-only usage refresh", async () => {
     const unhandled: Event[] = [];
     const onUnhandled = (event: Event) => {
@@ -1430,7 +1708,7 @@ describe("Settings v2 SkillsPage", () => {
     try {
       const { requests } = installHubFetch({
         extPinOverride: "pinned",
-        onPinningPut: (body) => body.kind === "mcp_server" ? json({ error: "pin clear failed" }, 500) : undefined,
+        onPinningPut: (body) => body.kind === "mcp_server" ? json({ user_message: "pin clear failed" }, 500) : undefined,
       });
       history.replaceState(null, "", "/settings?tab=skills");
       await act(async () => {
@@ -1455,6 +1733,82 @@ describe("Settings v2 SkillsPage", () => {
     } finally {
       window.removeEventListener("unhandledrejection", onUnhandled);
     }
+  });
+
+  it("strips the half-width HTTP status tail from the capability usage error", async () => {
+    installHubFetch({
+      onUsage: () => json({ user_message: "Usage could not be loaded" }, 500),
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+
+    const alert = [...host.querySelectorAll<HTMLElement>('[role="alert"]')].find((node) =>
+      node.textContent?.includes("Usage could not be loaded"),
+    );
+    expect(alert).not.toBeUndefined();
+    expect(alert!.textContent).not.toMatch(/HTTP\s*\d{3}/);
+  });
+
+  it("strips the HTTP status tail from the external MCP load error", async () => {
+    installHubFetch({
+      onMcpGet: () => json({ user_message: "MCP servers could not be loaded" }, 500),
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+    await flush();
+
+    const alert = host.querySelector<HTMLElement>('[data-cap-panel="mcp"] [role="alert"]');
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).toContain("MCP servers could not be loaded");
+    expect(alert!.textContent).not.toMatch(/HTTP\s*\d{3}/);
+  });
+
+  it("strips the full-width HTTP status tail from the assistant info error in zh-Hans", async () => {
+    await initI18n("zh-Hans");
+    installHubFetch({ onAssistant: () => json({}, 500) });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    const group = host.querySelector('[data-settings-group="cli-skills"]')!;
+    await expandCliCapabilities();
+
+    const alert = [...group.querySelectorAll<HTMLElement>('[role="alert"]')].find((node) =>
+      node.textContent?.includes("服务出现异常"),
+    );
+    expect(alert).not.toBeUndefined();
+    expect(alert!.textContent).not.toMatch(/HTTP\s*\d{3}/);
+  });
+
+  it("strips the HTTP status tail from a failed capability pin toast", async () => {
+    installHubFetch({
+      extPinOverride: "pinned",
+      onPinningPut: (body) =>
+        body.kind === "mcp_server" ? json({ user_message: "Pin could not be saved" }, 500) : undefined,
+    });
+    history.replaceState(null, "", "/settings?tab=skills");
+    await act(async () => {
+      root.render(<Suspense fallback={null}><SettingsV2Shell onToggleSidebar={() => {}} /></Suspense>);
+    });
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="cap-tab-mcp"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-cap-pin-opt="ext-search:folded"]')!.click());
+    await flush();
+
+    const errorCalls = vi.mocked(toast).mock.calls.filter((call) => call[1] === "error");
+    expect(errorCalls.length).toBeGreaterThan(0);
+    const message = String(errorCalls[0][0]);
+    expect(message).toContain("Pin could not be saved");
+    expect(message).not.toMatch(/HTTP\s*\d{3}/);
   });
 
   it("renders shared skill pinned summaries and CLI 3 sub-views (Skills / Built-in Tools / Local MCP) with search", async () => {

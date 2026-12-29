@@ -47,6 +47,9 @@
     <string name="notify_resume">Resume</string>
     <string name="notify_public_title">New message from Persona</string>
     <string name="notify_question_more_options">and %1$d more</string>
+    <string name="notify_answer_in_app">Answer it in %1$s, on the computer or in its phone app.</string>
+    <string name="notify_terminal_only">Answer it on the computer.</string>
+    <string name="notify_terminal_only_hooks">Review the hooks in the original Codex terminal.</string>
     <string name="notify_extension_action_done_title">Extension action done</string>
     <string name="notify_extension_action_failed_title">Extension action didn\'t finish</string>
     <string name="notify_extension_action_expired_title">Notification expired</string>

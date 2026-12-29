@@ -30,8 +30,6 @@ def make_run(run_id, sha, *, branch="main", status="completed", conclusion="succ
 
 def make_full_green_jobs(*, omit_platform=None, skip_optional_ios=True, fail_job=None):
     jobs = [{"name": name, "status": "completed", "conclusion": "success"} for name in selector.REQUIRED_JOBS]
-    # A run with server_tests also lists the routine dispatch's compile-only jobs, skipped.
-    jobs.append({"name": "server / Server ${{ matrix.shard }} (no tests)", "status": "completed", "conclusion": "skipped"})
     if skip_optional_ios:
         jobs.append({
             "name": "iOS and Watch / iOS 18.6 compatibility (Xcode 26.3)",
@@ -160,6 +158,78 @@ class SelectGreenCommitTests(unittest.TestCase):
             with self.assertRaises(selector.GreenCommitError):
                 selector.candidate_commits(c1, c3, cwd=repo)
 
+    def test_candidate_commits_accepts_a_diverged_release_branch_pin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            env = {
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+
+            def commit(name):
+                (repo / "f.txt").write_text(name + "\n")
+                subprocess.run(["git", "add", "f.txt"], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-m", name], cwd=repo, env=env,
+                                check=True, capture_output=True)
+                return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            base = commit("base")
+            subprocess.run(["git", "switch", "-c", "release/v1.0.0"], cwd=repo,
+                           check=True, capture_output=True)
+            previous = commit("release-only fix")
+            subprocess.run(["git", "switch", "main"], cwd=repo, check=True, capture_output=True)
+            main_one = commit("main one")
+            head = commit("main two")
+
+            self.assertEqual(selector.candidate_commits(head, previous, cwd=repo), [head, main_one])
+            self.assertEqual(selector.candidate_commits(head, previous, max_commits=1, cwd=repo), [head])
+            subjects = subprocess.check_output(
+                ["git", "log", "--format=%s", "--no-merges", f"{previous}..{head}"],
+                cwd=repo, text=True,
+            ).splitlines()
+            self.assertEqual(subjects, ["main two", "main one"])
+            self.assertNotIn("release-only fix", subjects)
+            self.assertNotIn("base", subjects)
+            self.assertEqual(
+                subprocess.check_output(["git", "merge-base", previous, head], cwd=repo, text=True).strip(),
+                base,
+            )
+
+    def test_candidate_commits_rejects_unrelated_missing_and_malformed_previous_commits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            env = {
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            (repo / "f.txt").write_text("main\n")
+            subprocess.run(["git", "add", "f.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "main"], cwd=repo, env=env,
+                            check=True, capture_output=True)
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            subprocess.run(["git", "checkout", "--orphan", "unrelated"], cwd=repo,
+                           check=True, capture_output=True)
+            subprocess.run(["git", "rm", "-rf", "."], cwd=repo, check=True, capture_output=True)
+            (repo / "other.txt").write_text("other\n")
+            subprocess.run(["git", "add", "other.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "unrelated"], cwd=repo, env=env,
+                            check=True, capture_output=True)
+            unrelated = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            with self.assertRaisesRegex(selector.GreenCommitError, "no common git history"):
+                selector.candidate_commits(head, unrelated, cwd=repo)
+            with self.assertRaisesRegex(selector.GreenCommitError, "not present"):
+                selector.candidate_commits(head, SHA_PREV, cwd=repo)
+            with self.assertRaisesRegex(selector.GreenCommitError, "full 40-character"):
+                selector.candidate_commits(head, SHA_PREV[:-1], cwd=repo)
+
     def test_cli_writes_json_when_found_and_removes_stale_file_when_none(self):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory) / "green.json"
@@ -187,6 +257,110 @@ class SelectGreenCommitTests(unittest.TestCase):
                 ])
             self.assertEqual(rc, 0)
             self.assertFalse(out.exists())
+
+    def test_fetch_run_jobs_fails_closed_on_truncated_pagination_and_accepts_exact_page_boundary(self):
+        page1 = [{"name": f"job-{i}", "status": "completed", "conclusion": "success"} for i in range(100)]
+
+        # Truncated with explicit total_count > fetched jobs.
+        with self.assertRaisesRegex(selector.GreenCommitError, "truncated"):
+            selector.fetch_run_jobs(
+                "nwverse/persona",
+                901,
+                max_pages=1,
+                runner=lambda cmd, **kw: json.dumps({"total_count": 101, "jobs": page1}),
+            )
+
+        # Truncated when final page is full and total_count is absent.
+        with self.assertRaisesRegex(selector.GreenCommitError, "truncated"):
+            selector.fetch_run_jobs(
+                "nwverse/persona",
+                902,
+                max_pages=1,
+                runner=lambda cmd, **kw: json.dumps({"jobs": page1}),
+            )
+
+        # Truncated when a short page returns fewer items than total_count.
+        with self.assertRaisesRegex(selector.GreenCommitError, "truncated"):
+            selector.fetch_run_jobs(
+                "nwverse/persona",
+                903,
+                max_pages=2,
+                runner=lambda cmd, **kw: json.dumps({"total_count": 50, "jobs": page1[:10]}),
+            )
+
+        # Exact boundary (100 of 100) succeeds without requesting an extra page.
+        calls = []
+        def exact_runner(cmd, **kw):
+            calls.append(cmd)
+            return json.dumps({"total_count": 100, "jobs": page1})
+
+        got = selector.fetch_run_jobs("nwverse/persona", 904, max_pages=1, runner=exact_runner)
+        self.assertEqual(len(got), 100)
+        self.assertEqual(len(calls), 1)
+
+    def test_fetch_rejects_invalid_workflow_pages_run_id_and_malformed_payloads(self):
+        for bad_workflow in ("", "../other.yml", "ci.yml?branch=evil", "dir/ci.yml", "ci.yml#frag"):
+            with self.subTest(workflow=bad_workflow):
+                with self.assertRaises(selector.GreenCommitError):
+                    selector.fetch_successful_runs("nwverse/persona", workflow=bad_workflow, runner=lambda *a, **kw: "{}")
+
+        with self.assertRaises(selector.GreenCommitError):
+            selector.fetch_successful_runs("nwverse/persona", max_pages=0, runner=lambda *a, **kw: "{}")
+        with self.assertRaises(selector.GreenCommitError):
+            selector.fetch_run_jobs("nwverse/persona", 0, runner=lambda *a, **kw: "{}")
+        with self.assertRaises(selector.GreenCommitError):
+            selector.fetch_run_jobs("nwverse/persona", True, runner=lambda *a, **kw: "{}")
+        with self.assertRaises(selector.GreenCommitError):
+            selector.fetch_run_jobs("nwverse/persona", 500, max_pages=0, runner=lambda *a, **kw: "{}")
+
+        for bad_raw in ("not json", "[]", json.dumps({"workflow_runs": "bad"})):
+            with self.subTest(runs_raw=bad_raw):
+                with self.assertRaises(selector.GreenCommitError):
+                    selector.fetch_successful_runs("nwverse/persona", runner=lambda *a, **kw: bad_raw)
+
+        for bad_raw in ("not json", "[]", json.dumps({"jobs": "bad"}), json.dumps({"jobs": [], "total_count": "5"})):
+            with self.subTest(jobs_raw=bad_raw):
+                with self.assertRaises(selector.GreenCommitError):
+                    selector.fetch_run_jobs("nwverse/persona", 500, runner=lambda *a, **kw: bad_raw)
+
+    def test_select_green_commit_skips_runs_with_missing_or_invalid_id(self):
+        candidates = [SHA_NEW_GREEN, SHA_OLD_GREEN]
+        runs = [
+            {"head_sha": SHA_NEW_GREEN, "head_branch": "main", "status": "completed", "conclusion": "success"},
+            make_run(None, SHA_NEW_GREEN),
+            make_run("abc", SHA_NEW_GREEN),
+            make_run(True, SHA_NEW_GREEN),
+            make_run(0, SHA_NEW_GREEN),
+            make_run(-5, SHA_NEW_GREEN),
+            make_run(701, SHA_OLD_GREEN),
+        ]
+        selected = selector.select_green_commit(
+            candidates,
+            runs,
+            lambda run_id: make_full_green_jobs() if run_id == 701 else [],
+        )
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected["commit"], SHA_OLD_GREEN)
+        self.assertEqual(selected["ci_run_id"], 701)
+
+    def test_cli_out_write_is_atomic_and_cleans_up_temp_file_on_replace_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "green.json"
+            original = json.dumps({"commit": SHA_OLD_GREEN, "ci_run_id": 100}) + "\n"
+            out.write_text(original)
+            with patch.object(selector, "candidate_commits", return_value=[SHA_NEW_GREEN]), \
+                 patch.object(selector, "fetch_successful_runs", return_value=[make_run(600, SHA_NEW_GREEN)]), \
+                 patch.object(selector, "fetch_run_jobs", return_value=make_full_green_jobs()), \
+                 patch.object(selector.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    selector.main([
+                        "--repository", "nwverse/persona",
+                        "--head", SHA_NEW_GREEN,
+                        "--out", str(out),
+                    ])
+            # Existing output remains intact and no sibling temporary file is leaked.
+            self.assertEqual(out.read_text(), original)
+            self.assertEqual([p.name for p in Path(directory).iterdir()], ["green.json"])
 
 
 if __name__ == "__main__":

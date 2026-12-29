@@ -55,10 +55,10 @@ func (e *codePlanTestConnector) CallTool(ctx context.Context, machine, session, 
 func TestCodePlanSingleCardStopsAfterFirstFailedItem(t *testing.T) {
 	const machine, session = "server", "m1"
 	store := newDurableBatchMemStore()
-	if err := store.PutSetting(t.Context(), "assistant", assistant.Settings{
-		MachineID: machine, Main: session, CodeModeLevel: assistantwire.CodeModeLevelWrite,
-		OwnerReplyApproval: new(true), OwnerApprovalPhrases: []string{"Yes"},
-	}); err != nil {
+	if err := store.PutSetting(t.Context(), "assistant", json.RawMessage(`{
+		"machine_id":"server","main":"m1","code_mode_level":"write",
+		"owner_reply_approval":true,"owner_reply_approval_phrases":["Yes"]
+	}`)); err != nil {
 		t.Fatal(err)
 	}
 	hub := newFleetTestHub(false, assistant.Device{ID: machine, Name: "Computer", Online: true, Reachable: true})
@@ -134,11 +134,10 @@ func TestCodePlanSingleCardStopsAfterFirstFailedItem(t *testing.T) {
 func TestCodeModeTaskUpdateFromAdvertisedCatalog(t *testing.T) {
 	const machine, session = "server", "m1"
 	store := newDurableBatchMemStore()
-	if err := store.PutSetting(t.Context(), "assistant", assistant.Settings{
-		MachineID: machine, Main: session, CodeModeLevel: assistantwire.CodeModeLevelPrimary,
-		ToolSurface:        assistantwire.ToolSurfaceCompact,
-		OwnerReplyApproval: new(true), OwnerApprovalPhrases: []string{"Yes"},
-	}); err != nil {
+	if err := store.PutSetting(t.Context(), "assistant", json.RawMessage(`{
+		"machine_id":"server","main":"m1","code_mode_level":"primary","sota_tool_surface":"compact",
+		"owner_reply_approval":true,"owner_reply_approval_phrases":["Yes"]
+	}`)); err != nil {
 		t.Fatal(err)
 	}
 	hub := newFleetTestHub(false, assistant.Device{ID: machine, Name: "Computer", Online: true, Reachable: true})
@@ -167,6 +166,13 @@ func TestCodeModeTaskUpdateFromAdvertisedCatalog(t *testing.T) {
 	}
 	if access := directory.Tools[taskIndex].Access; access != proto.ToolAccessWrite {
 		t.Fatalf("task_update access = %q, want write", access)
+	}
+	if directory.CodeModeWriteTools == nil || !slices.Contains(*directory.CodeModeWriteTools, "task_update") {
+		t.Fatalf("code_mode_write_tools = %#v, want task_update", directory.CodeModeWriteTools)
+	}
+	if directory.CodeModePlanTools == nil || !slices.Contains(*directory.CodeModePlanTools, "task_update") ||
+		slices.Contains(*directory.CodeModePlanTools, "message_send") {
+		t.Fatalf("code_mode_plan_tools = %#v, want task_update and no message_send", directory.CodeModePlanTools)
 	}
 
 	call := func(op, name string, args any, codeWrite bool) proto.ToolResult {

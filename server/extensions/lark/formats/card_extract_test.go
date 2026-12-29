@@ -477,3 +477,274 @@ func TestExtractCardNestedInlineFlushAndTableNestedText(t *testing.T) {
 		}
 	})
 }
+
+func TestExtractCardUserDSLButtonsAndCardLink(t *testing.T) {
+	innerCard := map[string]any{
+		"schema": "2.0",
+		"header": map[string]any{
+			"title":    map[string]any{"tag": "plain_text", "content": "Deployment Approval"},
+			"subtitle": map[string]any{"tag": "plain_text", "content": "Production Cluster"},
+		},
+		"body": map[string]any{
+			"elements": []any{
+				map[string]any{"tag": "markdown", "content": "Release v2.4 is ready."},
+				map[string]any{
+					"tag":  "button",
+					"text": map[string]any{"tag": "plain_text", "content": "Open Runbook"},
+					"behaviors": []any{
+						map[string]any{"type": "open_url", "default_url": "https://docs.example.com/runbook?id=7"},
+					},
+				},
+				map[string]any{
+					"tag":  "button",
+					"text": map[string]any{"tag": "plain_text", "content": "Approve Now"},
+					"behaviors": []any{
+						map[string]any{"type": "callback", "value": map[string]any{"secret": "DO_NOT_LEAK"}},
+					},
+				},
+				map[string]any{
+					"tag": "action",
+					"actions": []any{
+						map[string]any{
+							"tag":  "button",
+							"text": map[string]any{"tag": "plain_text", "content": "View PR"},
+							"url":  "https://code.example.com/pr/42",
+						},
+						map[string]any{
+							"tag":       "button",
+							"text":      map[string]any{"tag": "plain_text", "content": "Logs"},
+							"multi_url": map[string]any{"url": "https://logs.example.com/job/9"},
+						},
+						map[string]any{
+							"tag":  "button",
+							"text": map[string]any{"tag": "plain_text", "content": "CallbackOnly"},
+						},
+					},
+				},
+			},
+		},
+	}
+	innerBytes, err := json.Marshal(innerCard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	formatBBytes, err := json.Marshal(map[string]any{"user_dsl": string(innerBytes)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	formatA := `{"title":"Deployment Approval","card_link":{"url":"https://status.example.com/deploy/42"},"elements":[[{"tag":"text","text":"请升级至最新版本客户端，以查看内容"}]]}` // i18n-ignore: Feishu third-party card upgrade fallback fixture
+
+	merged := MergeCardLink(string(formatBBytes), formatA)
+	text, cov, reason := ExtractCardText(json.RawMessage(merged))
+	if cov != CardCoverageFull || reason != "" {
+		t.Fatalf("coverage = (%q, %q), want (full, \"\")", cov, reason)
+	}
+	want := strings.Join([]string{
+		"Deployment Approval",
+		"Production Cluster",
+		"Release v2.4 is ready.",
+		"Open Runbook (https://docs.example.com/runbook?id=7)",
+		"View PR (https://code.example.com/pr/42)",
+		"Logs (https://logs.example.com/job/9)",
+		"https://status.example.com/deploy/42",
+	}, "\n")
+	if text != want {
+		t.Fatalf("extracted text mismatch:\ngot:\n%s\n\nwant:\n%s", text, want)
+	}
+	for _, hidden := range []string{"Approve Now", "DO_NOT_LEAK", "CallbackOnly"} {
+		if strings.Contains(text, hidden) {
+			t.Fatalf("unexpected callback button payload leaked: %s", hidden)
+		}
+	}
+}
+
+func TestIsCardUpgradeFallback(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{
+			name: "simplified chinese json card",
+			raw:  `{"elements":[[{"tag":"text","text":"请升级至最新版本客户端，以查看内容"}]]}`, // i18n-ignore: Feishu third-party card upgrade fallback fixture
+			want: true,
+		},
+		{
+			name: "simplified chinese card with leading image",
+			raw:  `{"elements":[[{"tag":"img","image_key":"img_1"},{"tag":"text","text":"请升级至最新版本客户端，以查看内容"}]]}`, // i18n-ignore: Feishu third-party card upgrade fallback fixture
+			want: true,
+		},
+		{
+			name: "unicode escaped chinese notice",
+			raw:  `{"elements":[[{"tag":"text","text":"\u8bf7\u5347\u7ea7\u81f3\u6700\u65b0\u7248\u672c\u5ba2\u6237\u7aef"}]]}`,
+			want: true,
+		},
+		{
+			name: "user_dsl wrapped upgrade notice",
+			raw:  `{"user_dsl":"{\"elements\":[[{\"tag\":\"text\",\"text\":\"请升级至最新版本客户端，以查看内容\"}]]}"}`, // i18n-ignore: Feishu third-party card upgrade fallback fixture
+			want: true,
+		},
+		{
+			name: "plain text with media placeholder prefix",
+			raw:  `[图片]请升级至最新版本客户端，以查看内容`, // i18n-ignore: Feishu third-party card upgrade fallback fixture
+			want: true,
+		},
+		{
+			name: "english upgrade fallback notice",
+			raw:  `{"elements":[[{"tag":"text","text":"Please upgrade to the latest version of the client to view the content."}]]}`,
+			want: true,
+		},
+		{
+			name: "authored card discussing the upgrade fallback phrase",
+			raw:  `{"header":{"title":{"content":"Bug Report"}},"elements":[{"tag":"markdown","content":"Fixed the 请升级至最新版本客户端 card fallback issue."}]}`, // i18n-ignore: Feishu third-party card upgrade fallback fixture
+			want: false,
+		},
+		{
+			name: "authored sentence starting with the phrase",
+			raw:  `{"elements":[[{"tag":"text","text":"请升级至最新版本客户端后，可在历史页查看审批详情"}]]}`, // i18n-ignore: Feishu third-party card upgrade fallback fixture
+			want: false,
+		},
+		{
+			name: "empty or image only card is not an upgrade notice",
+			raw:  `{"elements":[{"tag":"img","img_key":"img_v2_abc"}]}`,
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsCardUpgradeFallback(tc.raw); got != tc.want {
+				t.Fatalf("IsCardUpgradeFallback(%s) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMergeCardLinkAndResolveCardText(t *testing.T) {
+	t.Run("preserves existing valid Format B card_link", func(t *testing.T) {
+		formatB := `{"schema":"2.0","card_link":{"url":"https://b.example.com/item"},"body":{"elements":[{"tag":"markdown","content":"Body B"}]}}`
+		formatA := `{"card_link":{"url":"https://a.example.com/item"}}`
+		merged := MergeCardLink(formatB, formatA)
+		if merged != formatB {
+			t.Fatalf("merged = %s, want unchanged Format B", merged)
+		}
+	})
+
+	t.Run("replaces empty Format B card_link placeholder with Format A pc_url", func(t *testing.T) {
+		formatB := `{"schema":"2.0","card_link":{"url":""},"body":{"elements":[{"tag":"markdown","content":"Body B"}]}}`
+		formatA := `{"card_link":{"url":"","pc_url":"https://a.example.com/article?k=1"}}`
+		merged := MergeCardLink(formatB, formatA)
+		text, _, _ := ExtractCardText(json.RawMessage(merged))
+		if !strings.Contains(text, "Body B") || !strings.Contains(text, "https://a.example.com/article?k=1") {
+			t.Fatalf("unexpected merged text: %q", text)
+		}
+	})
+
+	t.Run("ignores non-http card_link in Format A", func(t *testing.T) {
+		formatB := `{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"Body B"}]}}`
+		formatA := `{"card_link":{"url":"javascript:alert(1)"}}`
+		if merged := MergeCardLink(formatB, formatA); merged != formatB {
+			t.Fatalf("merged = %s, want unchanged Format B", merged)
+		}
+	})
+
+	t.Run("ResolveCardText falls back to Format A when Format B is upgrade fallback or empty", func(t *testing.T) {
+		formatA := `{"title":"Incident","card_link":{"url":"https://inc.example.com/9"},"elements":[[{"tag":"text","text":"DB CPU at 98%"}]]}`
+		fallbackB := `{"elements":[[{"tag":"text","text":"请升级至最新版本客户端，以查看内容"}]]}` // i18n-ignore: Feishu third-party card upgrade fallback fixture
+		got := ResolveCardText(fallbackB, formatA)
+		if !strings.Contains(got, "Incident") || !strings.Contains(got, "DB CPU at 98%") || !strings.Contains(got, "https://inc.example.com/9") {
+			t.Fatalf("ResolveCardText fallback = %q", got)
+		}
+		if gotEmpty := ResolveCardText("", formatA); gotEmpty != got {
+			t.Fatalf("ResolveCardText empty B = %q, want %q", gotEmpty, got)
+		}
+	})
+
+	t.Run("ReplaceMentionKeys respects whole-key boundaries", func(t *testing.T) {
+		got := ReplaceMentionKeys("Hi @_user_1 and @_user_10", [][2]string{{"@_user_1", "Alice"}, {"@_user_10", "Bob"}})
+		if got != "Hi @Alice and @Bob" {
+			t.Fatalf("ReplaceMentionKeys = %q", got)
+		}
+	})
+
+	t.Run("IsCardUpgradeFallback ignores root card_link", func(t *testing.T) {
+		raw := `{"card_link":{"url":"https://app.example.com/item/1"},"elements":[[{"tag":"text","text":"请升级至最新版本客户端，以查看内容"}]]}` // i18n-ignore: Feishu third-party card upgrade fallback fixture
+		if !IsCardUpgradeFallback(raw) {
+			t.Fatalf("IsCardUpgradeFallback(%s) = false, want true", raw)
+		}
+	})
+
+	t.Run("ResolveCardText falls back to Format A when Format B has only visual blocks plus card_link", func(t *testing.T) {
+		formatB := `{"schema":"2.0","card_link":{"url":"https://charts.example.com/q1"},"body":{"elements":[{"tag":"chart","chart_spec":{"type":"bar"}}]}}`
+		formatA := `{"title":"Quarterly Metrics","elements":[[{"tag":"text","text":"DAU grew 14% WoW"}]]}`
+		got := ResolveCardText(formatB, formatA)
+		want := "Quarterly Metrics\nDAU grew 14% WoW\nhttps://charts.example.com/q1"
+		if got != want {
+			t.Fatalf("ResolveCardText visual-only B = %q, want %q", got, want)
+		}
+
+		userDSLB := `{"user_dsl":"{\"schema\":\"2.0\",\"card_link\":{\"url\":\"https://charts.example.com/dsl\"},\"body\":{\"elements\":[{\"tag\":\"chart\"}]}}"}`
+		gotDSL := ResolveCardText(userDSLB, formatA)
+		wantDSL := "Quarterly Metrics\nDAU grew 14% WoW\nhttps://charts.example.com/dsl"
+		if gotDSL != wantDSL {
+			t.Fatalf("ResolveCardText user_dsl visual-only B = %q, want %q", gotDSL, wantDSL)
+		}
+
+		if gotOnlyLink := ResolveCardText(formatB, ""); gotOnlyLink != "https://charts.example.com/q1" {
+			t.Fatalf("ResolveCardText visual-only B without A = %q, want card_link preserved", gotOnlyLink)
+		}
+	})
+
+	t.Run("ResolveCardText merges Format B card_link when Format B is upgrade fallback with card_link", func(t *testing.T) {
+		formatB := `{"card_link":{"url":"https://app.example.com/card/7"},"elements":[[{"tag":"text","text":"请升级至最新版本客户端，以查看内容"}]]}` // i18n-ignore: Feishu third-party card upgrade fallback fixture
+		formatA := `{"title":"Release Note","elements":[[{"tag":"text","text":"Shipped v3.1"}]]}`
+		got := ResolveCardText(formatB, formatA)
+		want := "Release Note\nShipped v3.1\nhttps://app.example.com/card/7"
+		if got != want {
+			t.Fatalf("ResolveCardText upgrade B with card_link = %q, want %q", got, want)
+		}
+	})
+}
+
+func TestExtractMessageTextWithMentionsResolvesAtNodes(t *testing.T) {
+	mentions := [][4]string{
+		{"@_user_1", "ou_alice", "open_id", "Alice"},
+		{"@_user_2", "u_bob", "user_id", "Bob"},
+		{"@_user_3", "on_carol", "union_id", "@Carol"},
+	}
+
+	t.Run("resolves user_id open_id union_id id and key on at nodes", func(t *testing.T) {
+		raw := json.RawMessage(`{"content":[[
+			{"tag":"at","user_id":"ou_alice"},
+			{"tag":"at","open_id":"u_bob"},
+			{"tag":"at","union_id":"on_carol"},
+			{"tag":"at","id":"ou_alice"},
+			{"tag":"at","key":"@_user_2"},
+			{"tag":"at","id":"all"}
+		]]}`)
+		got := extractMessageTextWithMentions(raw, mentions)
+		want := "@Alice @Bob @Carol @Alice @Bob @all"
+		if got != want {
+			t.Fatalf("extractMessageTextWithMentions = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("explicit user_name overrides mention lookup and unknown id emits nothing", func(t *testing.T) {
+		raw := json.RawMessage(`{"content":[[
+			{"tag":"at","user_id":"ou_alice","user_name":"Alice Lin"},
+			{"tag":"at","user_id":"ou_unknown"}
+		]]}`)
+		got := extractMessageTextWithMentions(raw, mentions)
+		if got != "@Alice Lin" {
+			t.Fatalf("extractMessageTextWithMentions = %q, want %q", got, "@Alice Lin")
+		}
+	})
+
+	t.Run("resolves at-only interactive card and table cell mentions", func(t *testing.T) {
+		rawCard := `{"schema":"2.0","body":{"elements":[{"tag":"at","user_id":"ou_alice"},{"tag":"table","columns":[{"name":"owner","display_name":"Owner"}],"rows":[{"owner":{"tag":"at","open_id":"u_bob"}}]}]}}`
+		got := resolveCardTextWithMentionMap(rawCard, "", buildMentionByID(mentions))
+		want := "@Alice\nOwner\n@Bob"
+		if got != want {
+			t.Fatalf("resolveCardTextWithMentionMap = %q, want %q", got, want)
+		}
+	})
+}

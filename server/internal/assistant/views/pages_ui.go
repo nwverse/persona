@@ -519,7 +519,7 @@ func (r *pageRequest) ownerAction(ctx context.Context, from, action, id string) 
 		})
 		if err == nil {
 			if changed {
-				r.s.host.PageRoutineRemoved(ctx, id, p.RoutineID)
+				r.s.host.PageRoutines().Removed(ctx, id, p.RoutineID)
 				r.s.pageOverviewChanged(p)
 			}
 			r.s.pagesTold(ctx, id, changed)
@@ -534,7 +534,7 @@ func (r *pageRequest) ownerAction(ctx context.Context, from, action, id string) 
 			return again(toast("title_taken"))
 		case err == nil:
 			if changed {
-				r.s.host.PageRoutineRestored(ctx, id, p.RoutineID)
+				r.s.host.PageRoutines().Restored(ctx, id, p.RoutineID)
 				r.s.pageOverviewChanged(p)
 			}
 			r.s.pagesTold(ctx, id, changed)
@@ -546,7 +546,7 @@ func (r *pageRequest) ownerAction(ctx context.Context, from, action, id string) 
 		if err == nil {
 			if changed {
 				r.s.cancelPageRefresh(id)
-				r.s.host.PageRoutineDeleted(ctx, id, routine)
+				r.s.host.PageRoutines().Deleted(ctx, id, routine)
 				r.s.PageChanged(OverviewCardID(id), PageContent)
 			}
 			r.s.pagesTold(ctx, id, changed)

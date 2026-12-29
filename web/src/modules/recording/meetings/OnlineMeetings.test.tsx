@@ -12,7 +12,8 @@ import { t } from "../../../i18n";
 import { ApiError } from "../../../lib/api";
 import { oauthRedirectURI } from "../../../lib/lark-sync";
 import { getState } from "../../../lib/store";
-import type { MeetingBooking, MeetingOccurrence, MeetingsUpcoming } from "../../../lib/meetings-wire";
+import { meetingEventID, meetingProviderID, type MeetingBooking, type MeetingOccurrence, type MeetingsUpcoming } from "../../../lib/meetings-wire";
+import { acceptCandidate } from "../../../test/ime";
 
 type Route = (body: Record<string, unknown> | undefined, query: URLSearchParams) => unknown;
 type Call = { method: string; path: string; query: URLSearchParams; body?: Record<string, unknown> };
@@ -36,7 +37,6 @@ vi.mock("../../../lib/api", async (orig) => ({
       return out;
     }
     if (path === "/assistant") return { meeting_transcription_ready: true };
-    if (path === "/extensions/-/speech-setup") throw new Error("404 page not found");
     if (path === "/kb/recordings") return { items: [] };
     if (path === "/recordings") return { now: [] };
     return {};
@@ -64,7 +64,7 @@ vi.mock("../../../lib/router", async (orig) => ({ ...(await orig<typeof import("
 vi.mock("../../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../../ui/atoms")>()), toast: (text: string) => void toasts.push(text) }));
 
 const { MeetingsPage } = await import("./MeetingsPage");
-const { resetMeetingsForTest } = await import("./meeting-join");
+const { resetMeetingsForTest, storeKeptJoin } = await import("./meeting-join");
 const { resetLarkForTest } = await import("./lark-join");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -470,6 +470,21 @@ describe("a pasted meeting", () => {
     expect(q('[data-testid="meeting-join"]')).toBeNull();
   });
 
+  it("joins on Enter, but not on the Enter that accepts an input method's candidate", async () => {
+    answer("POST /meetings/join", refusal(400, "invalid_request"));
+    await open();
+    await type('[data-testid="meetings-input"]', "周会");
+    const input = q('[data-testid="meetings-input"]')!;
+    await acceptCandidate(input);
+    await flush();
+    expect(calls("POST", "/meetings/join")).toHaveLength(0);
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(calls("POST", "/meetings/join")).toHaveLength(1);
+  });
+
   it("books it for the time typed beside it, with its passcode", async () => {
     answer("POST /meetings/bookings", { ...ONCE, overlaps: [] });
     await open();
@@ -528,6 +543,21 @@ describe("the join card", () => {
     await flush();
     expect(calls("DELETE", "/meetings/joins/j2")).toHaveLength(1);
     expect(q('[data-testid="meeting-join"]')).toBeNull();
+  });
+
+  it("says the meeting's AI Summary is off in the hub's words, with Try again for when the host turned it on", async () => {
+    const message = "AI Summary is off in this meeting, so Persona can't join. Ask the host to turn on AI Summary in the meeting, then try again.";
+    answer("POST /meetings/join", { provider: "feishu", state: "failed", reason: "ai_summary_off", message, retryable: true, action: "none" });
+    await open();
+    await click(row("ev_live").querySelector<HTMLElement>('[data-testid="meeting-row-join"]')!);
+    await flush();
+    expect(q('[data-testid="meeting-join"]')?.getAttribute("data-phase")).toBe("failed");
+    expect(q('[data-testid="meeting-join-message"]')?.textContent).toBe(message);
+    expect(q('[data-testid="meeting-join-passcode"]')).toBeNull();
+    answer("POST /meetings/join", { provider: "feishu", join_id: "j3", state: "joined", recording_id: "rec-3" });
+    await click(q<HTMLButtonElement>('[data-testid="meeting-join-retry"]')!);
+    await flush();
+    expect(q('[data-testid="meeting-join"]')?.getAttribute("data-phase")).toBe("joined");
   });
 
   it("says a failure in the hub's words and offers what the hub says: the passcode and Try again", async () => {
@@ -932,9 +962,9 @@ describe("each write is sent once, on what the owner was shown", () => {
 
   it("offers Join now again as soon as a waiting join is cancelled, though the meetings were read while it waited", async () => {
     // a reload while the assistant waits: the join is kept, and the hub's list says it waits for that meeting
-    localStorage.setItem("persona.meetings.join", JSON.stringify({
-      request: { provider: "feishu", event_id: "ev_live" }, title: "Weekly sync", provider: "feishu", join_id: "j_kept",
-    }));
+    storeKeptJoin({
+      request: { provider: meetingProviderID("feishu"), event_id: meetingEventID("ev_live") }, title: "Weekly sync", provider: "feishu", join_id: "j_kept",
+    });
     const other = ev({ event_id: "ev_other_live", title: "Retro", start: at(-5), end: at(40), in_progress: true });
     answer("GET /meetings/upcoming", { ...UPCOMING, events: [{ ...LIVE, join_state: "waiting" }, other] });
     answer("GET /meetings/joins/j_kept", { provider: "feishu", join_id: "j_kept", state: "waiting" });
@@ -956,9 +986,9 @@ describe("each write is sent once, on what the owner was shown", () => {
   });
 
   it("offers Join now again once the hub says a waiting join failed, and reads the meetings again", async () => {
-    localStorage.setItem("persona.meetings.join", JSON.stringify({
-      request: { provider: "feishu", event_id: "ev_live" }, title: "Weekly sync", provider: "feishu", join_id: "j_kept",
-    }));
+    storeKeptJoin({
+      request: { provider: meetingProviderID("feishu"), event_id: meetingEventID("ev_live") }, title: "Weekly sync", provider: "feishu", join_id: "j_kept",
+    });
     const other = ev({ event_id: "ev_other_live", title: "Retro", start: at(-5), end: at(40), in_progress: true });
     let waits = true;
     answer("GET /meetings/upcoming", () => ({ ...UPCOMING, events: [waits ? { ...LIVE, join_state: "waiting" } : LIVE, other] }));
@@ -1082,9 +1112,9 @@ describe("each write is sent once, on what the owner was shown", () => {
   });
 
   it("keeps Cancel busy and sends one cancel when a read of the waiting join comes back while the cancel is out", async () => {
-    localStorage.setItem("persona.meetings.join", JSON.stringify({
-      request: { provider: "feishu", event_id: "ev_live" }, title: "Weekly sync", provider: "feishu", join_id: "j_kept",
-    }));
+    storeKeptJoin({
+      request: { provider: meetingProviderID("feishu"), event_id: meetingEventID("ev_live") }, title: "Weekly sync", provider: "feishu", join_id: "j_kept",
+    });
     const poll = hold("GET /meetings/joins/j_kept"); // read at once after the reload
     await open();
     expect(calls("GET", "/meetings/joins/j_kept")).toHaveLength(1);
@@ -1103,9 +1133,9 @@ describe("each write is sent once, on what the owner was shown", () => {
   });
 
   it("never brings the wait back when a read of the join sent before a late cancel answers after it", async () => {
-    localStorage.setItem("persona.meetings.join", JSON.stringify({
-      request: { provider: "feishu", event_id: "ev_live" }, title: "Weekly sync", provider: "feishu", join_id: "j_late",
-    }));
+    storeKeptJoin({
+      request: { provider: meetingProviderID("feishu"), event_id: meetingEventID("ev_live") }, title: "Weekly sync", provider: "feishu", join_id: "j_late",
+    });
     const poll = hold("GET /meetings/joins/j_late"); // read at once after the reload
     answer("DELETE /meetings/joins/j_late", { provider: "feishu", join_id: "j_late", state: "joined", recording_id: "rec-late" });
     await open();
@@ -1122,9 +1152,9 @@ describe("each write is sent once, on what the owner was shown", () => {
   });
 
   it("still takes a read of the join that answers after a cancel the hub answered still waiting", async () => {
-    localStorage.setItem("persona.meetings.join", JSON.stringify({
-      request: { provider: "feishu", event_id: "ev_live" }, title: "Weekly sync", provider: "feishu", join_id: "j_wait",
-    }));
+    storeKeptJoin({
+      request: { provider: meetingProviderID("feishu"), event_id: meetingEventID("ev_live") }, title: "Weekly sync", provider: "feishu", join_id: "j_wait",
+    });
     const poll = hold("GET /meetings/joins/j_wait"); // read at once after the reload
     answer("DELETE /meetings/joins/j_wait", { provider: "feishu", join_id: "j_wait", state: "waiting" });
     await open();

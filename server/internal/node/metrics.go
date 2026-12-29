@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sysmon"
 )
@@ -33,12 +34,12 @@ func (n *Node) sampleMetrics(ctx context.Context) {
 	for i := 1; ; i++ {
 		start := time.Now()
 		s := c.Sample(start.Round(time.Second))
-		if procs, ok := claudeProcessCount(); ok { // nil off Linux: the hub then skips its process cap, never reads zero
+		if procs, ok := hostproc.CountUserProcesses(isClaudeCmd); ok { // nil off Linux: the hub then skips its process cap, never reads zero
 			s.ClaudeProcs = &procs
 		}
-		s.Problems = n.machineProblems(start)      // read again at most every healthEvery (machine_health.go)
-		s.Disks = n.machineDisks()                 // the writable disks that read saw, for the hub's free-disk line
-		s.RuntimePools = n.runtimes.runtimePools() // the runtimes' worker pools, for the hub's admission gate (#23413)
+		s.Problems, s.Disks = n.health.Problems(start, n.home, n.dir, n.logf), n.health.Disks() // local health and writable disks
+		s.RuntimePools = n.runtimes.runtimePools()
+		s.FrameGateBackpressure = n.termManager().FrameGateBackpressureSample() // lock-free local terminal totals
 		took += time.Since(start)
 		if i == 30 { // the cost, once per node start (docs/server/machines.md "Overhead")
 			n.logger.Printf("metrics: a sample takes %v on average", (took / 30).Round(10*time.Microsecond))

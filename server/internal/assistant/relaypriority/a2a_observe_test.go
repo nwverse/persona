@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 type observationResult struct {
@@ -294,6 +295,18 @@ func TestA2AObserveToolResultImageAndMultipartInputs(t *testing.T) {
 		}
 	})
 
+	t.Run("a_turn_with_nothing_to_say_is_no_result", func(t *testing.T) {
+		items := []proto.Item{
+			{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, ClientMsgID: "input-1", Text: "check the page"},
+			{ID: "a1", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "Opening the page."},
+			{ID: "a2", Seq: 3, Role: "assistant", Kind: proto.KindText, Text: "Nothing to report.", CodexHeartbeatQuiet: true},
+			{ID: "end1", Seq: 4, Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{TurnID: "turn-1", UserItemID: "u1#0"}},
+		}
+		if state, text, _, _, _ := ObserveTask("working", "task-1", "input-1", items, idleSess, attempted, false, "", time.Time{}, false, nil, 10*time.Second); state != "failed" || !strings.Contains(text, "without a result") {
+			t.Fatalf("ObserveTask = (%q, %q), want a turn without a result", state, text)
+		}
+	})
+
 	t.Run("tool_result_image_preserves_episode_and_auth_card_ids", func(t *testing.T) {
 		items := []proto.Item{
 			{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, ClientMsgID: "input-1", Text: "check"},
@@ -400,4 +413,17 @@ func TestA2AObserveToolResultImageAndMultipartInputs(t *testing.T) {
 			t.Fatal("coalesced image with Source when opening has none must end episode")
 		}
 	})
+}
+
+// Why an action was refused ends no turn of the receiving session.
+func TestA2ABoundaryPassesARefusal(t *testing.T) {
+	said := proto.Item{ID: "r", Role: "system", Kind: proto.KindNotice, Text: transcript.RefusedNotice}
+	other := proto.Item{ID: "o", Role: "user", Kind: proto.KindText, Text: "Something else."}
+	for i, items := range [][]proto.Item{{said}, {other}} {
+		for _, episode := range []bool{false, true} {
+			if got := a2aBoundary(items, 0, episode); got != (i == 1) {
+				t.Errorf("%d, episode %v: a boundary %v", i, episode, got)
+			}
+		}
+	}
 }

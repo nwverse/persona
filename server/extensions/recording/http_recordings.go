@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/kbdoc"
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/extensions/recording/docwriter"
+	"github.com/nwverse/persona/server/extensions/recording/kbport"
 	"github.com/nwverse/persona/server/extensions/recording/livealgo"
 	recwire "github.com/nwverse/persona/server/extensions/recording/materialalgo/wire"
 )
@@ -20,6 +21,7 @@ import (
 const (
 	maxRecordingJSON = 16 << 20
 	maxSegmentsBody  = 1 << 20
+	maxTitleBody     = 4 << 10 // 200 characters with room for JSON's escapes
 )
 
 // recordingDocs is the document operations used by the public HTTP API. The
@@ -55,6 +57,7 @@ func (a *recordingAPI) routes() {
 	a.mux.HandleFunc("GET "+root+"/{id}/live", a.handleLiveGet)
 	a.mux.HandleFunc("POST "+root+"/{id}/ask", a.handleAsk)
 	a.mux.HandleFunc("PUT "+root+"/{id}/private", a.handlePrivate)
+	a.mux.HandleFunc("PUT "+root+"/{id}/explainer", a.handleExplainerPut)
 	a.mux.HandleFunc("POST "+root+"/{id}/just-me", a.handleJustMe)
 	a.mux.HandleFunc("POST "+root+"/{id}/followup", a.handleFollowup)
 	a.mux.HandleFunc("POST "+root+"/{id}/handoff", a.handleHandoff)
@@ -88,6 +91,7 @@ type recordingUploadWire struct {
 	Room             json.RawMessage              `json:"room,omitempty"`
 	Transcription    json.RawMessage              `json:"transcription,omitempty"`
 	Timeline         json.RawMessage              `json:"timeline,omitempty"`
+	Explainer        json.RawMessage              `json:"explainer,omitempty"`
 	Day              string                       `json:"day,omitempty"`
 	TZ               string                       `json:"tz,omitempty"`
 	Part             int                          `json:"part,omitempty"`
@@ -169,21 +173,37 @@ func (a *recordingAPI) handlePut(w http.ResponseWriter, r *http.Request) {
 		writeRecordingError(w, err)
 		return
 	}
+	if out.Status == docwriter.StatusExpired { // nothing was stored, so nothing follows from it
+		writeJSON(w, http.StatusOK, putRecordingResponse{ID: r.PathValue("id"), Revision: out.MetaRevision, Status: string(out.Status),
+			Attendance: "off", Stop: out.Stopped, Base: out.Base, Next: out.Next})
+		return
+	}
 	if tl, ok := docwriter.ParseTimeline(in.Timeline); ok {
 		if writer, ok := a.app.docs.(audioTranscriptionWriter); ok && writer != nil {
 			_ = writer.MergeTranscriptionTimeline(r.Context(), r.PathValue("id"), &tl)
 		}
+		if a.app.capture != nil {
+			a.app.capture.TimelineTold(r.Context(), r.PathValue("id"), tl, true)
+		}
 	}
+	if a.app.capture != nil && out.Status == docwriter.StatusStored && out.Transcription == docwriter.TranscriptionHub {
+		a.app.capture.DeviceUploaded(r.Context(), r.PathValue("id"))
+	}
+	a.applyInitialExplainer(r.Context(), r.PathValue("id"), in.Explainer)
 	if out.MinutesDue || out.TitleDue || out.DayRecapDue {
 		if a.app.background != nil {
 			a.app.background.wakeUp()
 		}
 	}
 	if out.Complete {
+		a.app.stopExplainer(r.PathValue("id"))
 		a.app.kickFinal(r.Context(), r.PathValue("id"))
+	} else if len(in.Segments) > 0 {
+		a.app.onLiveLines(r.PathValue("id"))
 	}
+	a.app.trackGuard(out)
 	if out.Room {
-		a.app.queuePhotoForward(r.PathValue("id"))
+		a.app.kickRoom(r.PathValue("id"))
 	}
 	response := putRecordingResponse{
 		ID: r.PathValue("id"), Revision: out.MetaRevision, Status: string(out.Status),
@@ -192,10 +212,7 @@ func (a *recordingAPI) handlePut(w http.ResponseWriter, r *http.Request) {
 		Transcription: out.Transcription, TranscriptionProblem: out.TranscriptionProblem,
 	}
 	if st, serr := a.app.recordingState(r.Context(), r.PathValue("id")); serr == nil && st != nil && st.Meta != nil {
-		if src := docwriter.NameSourceOf(st.Meta); src != "" {
-			response.Name = st.Meta.Name
-			response.NameSource = src
-		}
+		response.Name, response.NameSource = shownName(st.Meta)
 		if out.Room {
 			room := &putRoomWire{State: "none"}
 			if st.Room != nil {
@@ -302,7 +319,7 @@ func (a *recordingAPI) handleRename(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in renameRequest
-	if !decodeRecordingJSON(w, r, &in, 64<<10) {
+	if !decodeRecordingJSON(w, r, &in, maxTitleBody) {
 		return
 	}
 	if in.Title == nil {
@@ -317,10 +334,27 @@ func (a *recordingAPI) handleRename(w http.ResponseWriter, r *http.Request) {
 		writeRecordingError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, struct {
-		ID       string `json:"id"`
-		Revision int64  `json:"revision"`
-	}{ID: r.PathValue("id"), Revision: out.Revision})
+	response := struct {
+		ID         string `json:"id"`
+		Revision   int64  `json:"revision"`
+		Name       string `json:"name,omitempty"`
+		NameSource string `json:"name_source,omitempty"`
+	}{ID: r.PathValue("id"), Revision: out.MetaRevision}
+	if st, err := a.app.recordingState(r.Context(), response.ID); err == nil && st != nil {
+		response.Name, response.NameSource = shownName(st.Meta)
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+// shownName is what the hub calls a recording and why: nothing while it is named only by its start.
+func shownName(m *docwriter.Meta) (name, source string) {
+	if m == nil {
+		return "", ""
+	}
+	if source = docwriter.NameSourceOf(m); source == "" {
+		return "", ""
+	}
+	return m.Name, source
 }
 
 type appendRecordingRequest struct {
@@ -430,11 +464,9 @@ func (a *recordingAPI) handlePhotoAdd(w http.ResponseWriter, r *http.Request) {
 			revs["photos"] = photos
 		}
 		a.app.publishLiveEvent(id, []string{"photos"}, revs)
-		if a.app.background != nil {
-			a.app.background.wakeUp()
-		}
+		a.app.materialChanged(r.Context(), id)
 		if queued {
-			a.app.goPhotoForward(id)
+			a.app.kickRoom(id)
 		}
 	}
 	writeJSON(w, http.StatusOK, struct {
@@ -463,10 +495,8 @@ func (a *recordingAPI) handlePhotoDelete(w http.ResponseWriter, r *http.Request)
 			revs["photos"] = photos
 		}
 		a.app.publishLiveEvent(id, []string{"photos"}, revs)
-		if a.app.background != nil {
-			a.app.background.wakeUp()
-		}
-		a.app.goPhotoForward(id)
+		a.app.materialChanged(r.Context(), id)
+		a.app.kickRoom(id)
 	}
 	writeJSON(w, http.StatusOK, struct {
 		Deleted bool `json:"deleted"`
@@ -535,7 +565,29 @@ func writeAPIError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, newRecordingAPIError(code, message))
 }
 
+// writeOwnerSetError answers a knowledge base the owner made read-only or switched off, which the phone stops sending to
+// and says so; false for any other error. Only the host's code tells: one from before the codes answers a read-only
+// knowledge base and a failure that passes with the same words, so it stays unavailable and the phone tries again.
+func writeOwnerSetError(w http.ResponseWriter, err error) bool {
+	code := ""
+	if bridge := kbport.AsError(err); bridge != nil {
+		code = bridge.Code()
+	}
+	switch {
+	case code == kbport.CodeOff:
+		writeAPIError(w, http.StatusServiceUnavailable, kbport.CodeOff, "the knowledge base is off")
+	case code == kbport.CodeReadOnly, errors.Is(err, docwriter.ErrReadOnly):
+		writeAPIError(w, http.StatusForbidden, kbport.CodeReadOnly, "knowledge base is read-only")
+	default:
+		return false
+	}
+	return true
+}
+
 func writeRecordingError(w http.ResponseWriter, err error) {
+	if writeOwnerSetError(w, err) {
+		return
+	}
 	var baseChanged docwriter.BaseChangedError
 	var gap docwriter.SegmentsGapError
 	var full docwriter.DayFullError
@@ -560,6 +612,8 @@ func writeRecordingError(w http.ResponseWriter, err error) {
 		writeAPIError(w, http.StatusConflict, "transcript_expired", "recording transcript has expired")
 	case errors.Is(err, docwriter.ErrNotMeeting):
 		writeAPIError(w, http.StatusConflict, "not_meeting", "this recording is not a meeting")
+	case errors.Is(err, docwriter.ErrPhotoNotFound):
+		writeAPIError(w, http.StatusNotFound, "photo_not_found", "this meeting has no such photo")
 	case errors.Is(err, docwriter.ErrPhotoDeleted):
 		writeAPIError(w, http.StatusGone, "photo_deleted", "this photo was deleted")
 	case errors.Is(err, docwriter.ErrOpIDReused), errors.Is(err, docwriter.ErrIdempotencyConflict):
@@ -581,7 +635,7 @@ func writeRecordingError(w http.ResponseWriter, err error) {
 		body.Field = field
 		writeJSON(w, http.StatusConflict, body)
 	case kbdoc.ErrorCodeOf(err) == kbdoc.CodeUnavailable:
-		writeAPIError(w, http.StatusServiceUnavailable, "kb_unavailable", "knowledge base is read-only or unavailable")
+		writeAPIError(w, http.StatusServiceUnavailable, "kb_unavailable", "knowledge base is unavailable")
 	default:
 		writeAPIError(w, http.StatusInternalServerError, "recording_write_failed", "recording operation failed")
 	}
@@ -714,26 +768,32 @@ func viewAsk(a docwriter.LiveAsk) askView {
 }
 
 type liveResponse struct {
-	Next             int                          `json:"next"`
-	Attendance       string                       `json:"attendance"`
-	AttendingSession *attendeeView                `json:"attending_session,omitempty"`
-	Fed              int                          `json:"fed"`
-	Problem          string                       `json:"problem,omitempty"`
-	Asks             *[]askView                   `json:"asks,omitempty"`
-	Private          *bool                        `json:"private,omitempty"`
-	Room             *docwriter.RoomView          `json:"room,omitempty"`
-	Followup         *docwriter.FollowupView      `json:"followup,omitempty"`
-	Revs             map[string]int64             `json:"revs,omitempty"`
-	Lines            *[]liveLine                  `json:"lines,omitempty"`
-	More             bool                         `json:"more,omitempty"`
-	Topics           *[]docwriter.LiveTopic       `json:"topics,omitempty"`
-	TopicsAt         *time.Time                   `json:"topics_at,omitempty"`
-	Highlights       *[]docwriter.LiveHighlight   `json:"highlights,omitempty"`
-	HighlightsAt     *time.Time                   `json:"highlights_at,omitempty"`
-	Transcription    *docwriter.TranscriptionView `json:"transcription,omitempty"`
-	Interim          *interimView                 `json:"interim,omitempty"`
-	CanSpeak         bool                         `json:"can_speak,omitempty"`
-	SpeakUnavailable string                       `json:"speak_unavailable,omitempty"`
+	Next              int                          `json:"next"`
+	Attendance        string                       `json:"attendance"`
+	AttendingSession  *attendeeView                `json:"attending_session,omitempty"`
+	Fed               int                          `json:"fed"`
+	Problem           string                       `json:"problem,omitempty"`
+	Asks              *[]askView                   `json:"asks,omitempty"`
+	Private           *bool                        `json:"private,omitempty"`
+	Room              *docwriter.RoomView          `json:"room,omitempty"`
+	Followup          *docwriter.FollowupView      `json:"followup,omitempty"`
+	Revs              map[string]int64             `json:"revs,omitempty"`
+	Lines             *[]liveLine                  `json:"lines,omitempty"`
+	More              bool                         `json:"more,omitempty"`
+	Topics            *[]docwriter.LiveTopic       `json:"topics,omitempty"`
+	TopicsAt          *time.Time                   `json:"topics_at,omitempty"`
+	Highlights        *[]docwriter.LiveHighlight   `json:"highlights,omitempty"`
+	HighlightsAt      *time.Time                   `json:"highlights_at,omitempty"`
+	Transcription     *docwriter.TranscriptionView `json:"transcription,omitempty"`
+	Interim           *interimView                 `json:"interim,omitempty"`
+	CanSpeak          bool                         `json:"can_speak,omitempty"`
+	SpeakUnavailable  string                       `json:"speak_unavailable,omitempty"`
+	Explainer         *explainerView               `json:"explainer,omitempty"`
+	Explanations      *[]docwriter.LiveExplanation `json:"explanations,omitempty"`
+	ExplanationsAt    *time.Time                   `json:"explanations_at,omitempty"`
+	PrivateAsks       *[]docwriter.PrivateAsk      `json:"private_asks,omitempty"`
+	PrivateAskEnabled *bool                        `json:"private_ask_enabled,omitempty"`
+	PrivateAskMode    string                       `json:"private_ask_mode,omitempty"`
 }
 
 // buildLiveResponse mirrors the legacy liveView for one read model.
@@ -783,8 +843,37 @@ func (a *recordingAPI) buildLiveResponse(ctx context.Context, id string, lc *doc
 			at := lc.Live.HighlightsAt
 			out.HighlightsAt = &at
 		}
+		snap, policyErr := a.app.readCompanionPolicy(ctx, id)
+		if policyErr == nil && snap.LiveExplainerSupported {
+			expView := resolveExplainerView(lc.Live.Explainer, snap)
+			out.Explainer = &expView
+		} else {
+			delete(out.Revs, "explainer")
+		}
+		explanations := lc.Live.Explanations
+		if explanations == nil {
+			explanations = []docwriter.LiveExplanation{}
+		}
+		out.Explanations = &explanations
+		if !lc.Live.ExplanationsAt.IsZero() {
+			at := lc.Live.ExplanationsAt
+			out.ExplanationsAt = &at
+		}
+		privateAsks := lc.Live.PrivateAsks
+		if privateAsks == nil {
+			privateAsks = []docwriter.PrivateAsk{}
+		}
+		out.PrivateAsks = &privateAsks
+		if policyErr == nil {
+			paEnabled := privateAskEnabledFromPolicy(snap)
+			out.PrivateAskEnabled = &paEnabled
+			out.PrivateAskMode = privateAskModeFromPolicy(snap)
+		}
+		if a.app.capture != nil {
+			out.CanSpeak, out.SpeakUnavailable, _ = a.app.capture.Speech(id)
+		}
 		if lc.Transcription != nil && lc.Transcription.Mode == "hub" && a.app.capture != nil {
-			if in := a.app.capture.Interim(id); in != nil && time.Since(in.At) <= 10*time.Second {
+			if in := a.app.capture.Interim(id); in != nil && time.Since(in.At) <= 10*time.Second && lc.RoleAt(in.Start, info.Attendance) != "off" {
 				out.Interim = &interimView{Start: in.Start, Text: in.Text}
 				if in.Rev > 0 {
 					out.Revs["interim"] = in.Rev
@@ -912,6 +1001,27 @@ func filterLiveResponse(view liveResponse, parts []string) map[string]any {
 			if view.Interim != nil {
 				out[p] = view.Interim
 			}
+		case "explainer":
+			if view.Explainer != nil {
+				out[p] = view.Explainer
+			}
+		case "explanations":
+			if view.Explanations != nil {
+				out[p] = *view.Explanations
+			}
+			if view.ExplanationsAt != nil {
+				out["explanations_at"] = view.ExplanationsAt
+			}
+		case "private_asks":
+			if view.PrivateAsks != nil {
+				out[p] = *view.PrivateAsks
+			}
+			if view.PrivateAskEnabled != nil {
+				out["private_ask_enabled"] = *view.PrivateAskEnabled
+			}
+			if view.PrivateAskMode != "" {
+				out["private_ask_mode"] = view.PrivateAskMode
+			}
 		default:
 			continue
 		}
@@ -1007,6 +1117,7 @@ func (a *recordingAPI) handleLiveAppend(w http.ResponseWriter, r *http.Request) 
 	}
 	// Publish the projection only after the durable Aux CAS write succeeded.
 	a.app.publishLiveEvent(id, []string{"lines"}, map[string]int64{"lines": int64(len(l.Segments))})
+	a.app.onLiveLines(id)
 	lc, err := store.ReadLiveContext(r.Context(), id)
 	if err != nil {
 		writeMeetingRouteError(w, err)
@@ -1038,6 +1149,7 @@ func (a *recordingAPI) handleLiveGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.settleStaleAsks(r.Context(), id, &lc.Live)
+	a.settleStalePrivateAsks(r.Context(), id, &lc.Live)
 	asks := make([]askView, 0, len(lc.Live.Asks))
 	for _, ask := range lc.Live.Asks {
 		if ask.Captions && ask.State != "answered" {
@@ -1059,15 +1171,7 @@ func writeMeetingRouteError(w http.ResponseWriter, err error) {
 	if err == nil {
 		return
 	}
-	var kbErr interface {
-		Code() string
-	}
-	switch {
-	case errors.As(err, &kbErr) && kbErr.Code() == "kb_read_only":
-		writeAPIError(w, http.StatusForbidden, "kb_read_only", "knowledge base is read-only")
-		return
-	case strings.Contains(strings.ToLower(err.Error()), "read-only"):
-		writeAPIError(w, http.StatusForbidden, "kb_read_only", "knowledge base is read-only")
+	if writeOwnerSetError(w, err) {
 		return
 	}
 	switch {
@@ -1089,8 +1193,6 @@ func writeMeetingRouteError(w http.ResponseWriter, err error) {
 		writeAPIError(w, http.StatusConflict, "transcription_final", "the final pass has started")
 	case errors.Is(err, docwriter.ErrRecordingStopped):
 		writeAPIError(w, http.StatusConflict, "recording_stopped", "the recording was stopped by the hub")
-	case errors.Is(err, docwriter.ErrReadOnly):
-		writeAPIError(w, http.StatusForbidden, "kb_read_only", "knowledge base is read-only")
 	case errors.Is(err, docwriter.ErrLiveFull):
 		writeAPIError(w, http.StatusRequestEntityTooLarge, "live_full", "the live log of this recording is full")
 	case errors.Is(err, docwriter.ErrBadLive):
@@ -1108,7 +1210,7 @@ func writeMeetingRouteError(w http.ResponseWriter, err error) {
 	case kbdoc.ErrorCodeOf(err) == kbdoc.CodeConflict, errors.Is(err, docwriter.ErrConflictExhausted):
 		writeAPIError(w, http.StatusConflict, "recording_conflict", "recording revision conflict")
 	case kbdoc.ErrorCodeOf(err) == kbdoc.CodeUnavailable:
-		writeAPIError(w, http.StatusServiceUnavailable, "kb_unavailable", "knowledge base is read-only or unavailable")
+		writeAPIError(w, http.StatusServiceUnavailable, "kb_unavailable", "knowledge base is unavailable")
 	case kbdoc.ErrorCodeOf(err) == kbdoc.CodeInvalidParams:
 		writeAPIError(w, http.StatusBadRequest, "bad_recording_request", "recording request was rejected")
 	default:

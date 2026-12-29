@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { AssistantEntries, FinishedItem, RunningItem } from "./assistant-entries";
-import { newerTray, withTrayFinished, withTrayRunning } from "./conversation-tray";
+import { finishedLookups, newerTray, withTrayFinished, withTrayRunning } from "./conversation-tray";
+import { sessionRowKey } from "./child-sessions";
 import type { ConversationTray, ConversationTrayEntry } from "./conversation-tray-wire";
 import type { Todo } from "./todos";
+import type { Session } from "./types";
 
 const at = "2026-12-08T09:00:00Z";
 const task = (id: string, partOf?: string): RunningItem => {
@@ -11,6 +13,11 @@ const task = (id: string, partOf?: string): RunningItem => {
 };
 const entries = (patch: Partial<AssistantEntries>): AssistantEntries => ({
   needsYou: [], verify: [], running: [], runningRoots: new Map(), shelved: [], parked: [], review: [], finished: [], ...patch,
+});
+const agent = (mid: string, sid: string): Extract<RunningItem, { kind: "agent" }> => ({
+  kind: "agent",
+  key: sessionRowKey(mid, sid, "agent:"),
+  session: { machine_id: mid, session_id: sid, title: sid, cwd: "", status: "working", state: "working", updated_at: at } as Session,
 });
 const tray = (running: ConversationTrayEntry, rev = 1, epoch = "e1"): ConversationTray =>
   ({ epoch, rev, as_of: 0, entries: { running } }) as ConversationTray;
@@ -59,6 +66,39 @@ describe("a conversation's tray", () => {
     expect(got.running).toBe(1);
   });
 
+  it("matches slash-containing agent rows by the hub's agent:<machine>/<session> key, keeping its order and no duplicate", () => {
+    const slashMachine = agent("box/eu", "worker-1"), slashSession = agent("box", "worker/2"), a = task("a");
+    expect(slashMachine.key).not.toBe(slashSession.key);
+    const own = entries({ running: [a, slashMachine, slashSession] });
+    const got = withTrayRunning(own, tray({
+      n: 3,
+      rows: [{ key: "agent:box/worker/2" }, { key: "task:a" }, { key: "agent:box/eu/worker-1" }] as ConversationTrayEntry["rows"],
+    }));
+    expect(got.running).toBe(3);
+    expect(got.entries.running.map((item) => item.key)).toEqual([slashSession.key, a.key, slashMachine.key]);
+  });
+
+  it("keeps a slash-containing agent filed under Needs you out of In progress", () => {
+    const slash = agent("box/eu", "worker-1");
+    const own = entries({
+      needsYou: [{ kind: "agent", key: slash.key, session: slash.session, asks: [] }],
+      running: [slash],
+    });
+    const got = withTrayRunning(own, tray({ n: 1, rows: [{ key: "agent:box/eu/worker-1" }] as ConversationTrayEntry["rows"] }));
+    expect(got.entries.running).toEqual([]);
+  });
+
+  it("takes slash-containing parked and review agents out of their lists by the tray key", () => {
+    const parked = agent("box/eu", "worker-1"), reviewed = agent("box", "eu/worker-2");
+    const got = withTrayRunning(entries({ parked: [parked], review: [reviewed] }), tray({
+      n: 2,
+      rows: [{ key: "agent:box/eu/worker-1" }, { key: "agent:box/eu/worker-2" }] as ConversationTrayEntry["rows"],
+    }));
+    expect(got.entries.running.map((item) => item.key)).toEqual([parked.key, reviewed.key]);
+    expect(got.entries.parked).toEqual([]);
+    expect(got.entries.review).toEqual([]);
+  });
+
   const done = (id: string, fresh: boolean): FinishedItem => {
     const todo: Todo = { id, title: id, origin: "main", created_at: at, updated_at: at, done_at: at };
     return { kind: "task", key: `task:${id}`, card: { id: `task:${id}`, todo_id: id, state: "accepted", at, updated_at: at }, todo, status: "done", fresh, at: Date.parse(at) };
@@ -83,5 +123,15 @@ describe("a conversation's tray", () => {
     expect(arrived.entries.finished.map((item) => item.key)).toEqual(["task:long", "task:recent"]);
     expect(arrived.finished).toBe(2);
     expect(arrived.unknown).toEqual([]);
+  });
+
+  it("defers closed history until the tray opens and skips rows in the list", () => {
+    const ids = Array.from({ length: 134 }, (_, i) => String(i));
+    const rows = ids.map((id) => ({ key: `task:${id}`, fresh: Number(id) < 2 }));
+    const hub = finishedTray({ n: 2, rows } as ConversationTrayEntry);
+    const known = [{ id: "0" }];
+    expect(finishedLookups(hub, ids, known, false, false)).toEqual([]);
+    expect(finishedLookups(hub, ids, known, true, false)).toEqual(["1"]);
+    expect(finishedLookups(hub, ids, known, true, true)).toEqual(ids.slice(1));
   });
 });

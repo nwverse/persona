@@ -201,9 +201,50 @@ func TestNegotiatedPresentationCatalog(t *testing.T) {
 	if legacy.Recommendation.EntryChoices != nil {
 		t.Fatal("V1 advertised presentation choices")
 	}
+	// The fixture lists every dock and form. What Web recommends of them since the Standard template (#44011) is here.
+	standard := func(scope assistantwire.UIPlacementScope, want assistantwire.UIPlacementEntry, left, right assistantwire.UIPlacementSlotID) assistantwire.UIPlacementEntry {
+		switch want.ID {
+		case modelID:
+			want.Variant = "model"
+		case meterID:
+			want.Slot, want.Variant = right, "ring"
+		case workspaceID:
+			want.Slot, want.Variant = left, "branch"
+		case sourceID, quotaID:
+			want.Visibility = hidden
+		case "core/message.turn-usage":
+			want.Variant = "compact"
+		case "core/navigation.theme":
+			want.Visibility = more
+		case "core/conversation.new-chat":
+			if scope == "web:regular" {
+				want.Visibility = hidden
+			}
+		}
+		return want
+	}
+	// A choice names its default form first, so only the set of forms is the fixture's.
+	defaultFirst := func(t *testing.T, rec assistantwire.UIPlacementRecommendation) {
+		t.Helper()
+		for _, choice := range rec.EntryChoices {
+			if !strings.HasPrefix(choice.Scope.String(), "web:") || len(choice.Variants) == 0 {
+				continue
+			}
+			if got := composerEntry(composerBucket(rec.Baseline, choice.Scope, choice.RegionID), choice.ID).Variant; got != choice.Variants[0] {
+				t.Errorf("%s %s recommends %q but offers %v", choice.Scope, choice.ID, got, choice.Variants)
+			}
+		}
+	}
 	requireChoice := func(t *testing.T, rec assistantwire.UIPlacementRecommendation, want assistantwire.UIPlacementEntryChoices) {
 		t.Helper()
-		if !slices.ContainsFunc(rec.EntryChoices, func(choice assistantwire.UIPlacementEntryChoices) bool { return reflect.DeepEqual(choice, want) }) {
+		sorted := func(choice assistantwire.UIPlacementEntryChoices) assistantwire.UIPlacementEntryChoices {
+			choice.Variants = slices.Clone(choice.Variants)
+			slices.Sort(choice.Variants)
+			return choice
+		}
+		if !slices.ContainsFunc(rec.EntryChoices, func(choice assistantwire.UIPlacementEntryChoices) bool {
+			return reflect.DeepEqual(sorted(choice), sorted(want))
+		}) {
 			t.Errorf("missing choice: %+v", want)
 		}
 	}
@@ -228,7 +269,11 @@ func TestNegotiatedPresentationCatalog(t *testing.T) {
 		for _, choice := range fixture.Web.EntryChoices {
 			choice.Scope = scope
 			requireChoice(t, rec, choice)
-			want := assistantwire.UIPlacementEntry{ID: choice.ID, Variant: choice.Variants[0]}
+			wantEntry := assistantwire.UIPlacementEntry{ID: choice.ID}
+			if len(choice.Variants) != 0 {
+				wantEntry.Variant = choice.Variants[0]
+			}
+			want := standard(scope, wantEntry, "", "")
 			if got := composerEntry(composerBucket(rec.Baseline, scope, choice.RegionID), choice.ID); !reflect.DeepEqual(got, want) {
 				t.Errorf("%s default = %+v, want %+v", scope, got, want)
 			}
@@ -246,7 +291,7 @@ func TestNegotiatedPresentationCatalog(t *testing.T) {
 			for _, choice := range fixture.Web.Choices {
 				requireChoice(t, rec, assistantwire.UIPlacementEntryChoices{Scope: scope, RegionID: actionsRegion, ID: choice.ID,
 					Slots: fixture.Web.Slots, Variants: choice.Variants, Visibilities: fixture.Visibilities})
-				want := assistantwire.UIPlacementEntry{ID: choice.ID, Slot: choice.Slot, Variant: choice.Variants[0]}
+				want := standard(scope, assistantwire.UIPlacementEntry{ID: choice.ID, Slot: choice.Slot, Variant: choice.Variants[0]}, "in-composer", "in-composer")
 				if got := composerEntry(composerBucket(rec.Baseline, scope, actionsRegion), choice.ID); !reflect.DeepEqual(got, want) {
 					t.Errorf("%s default = %+v, want %+v", scope, got, want)
 				}
@@ -267,6 +312,7 @@ func TestNegotiatedPresentationCatalog(t *testing.T) {
 			}
 		}
 		checkSharedChoices(t, rec)
+		defaultFirst(t, rec)
 	})
 	t.Run("negotiated composer slots", func(t *testing.T) {
 		negotiated := client.get(t, composerSlotsPath)
@@ -297,6 +343,7 @@ func TestNegotiatedPresentationCatalog(t *testing.T) {
 				if len(variants) != 0 {
 					want.Variant = variants[0]
 				}
+				want = standard(scope, want, "in-composer-left", "in-composer-right")
 				if got := composerEntry(composerBucket(rec.Baseline, scope, choice.RegionID), choice.ID); !reflect.DeepEqual(got, want) {
 					t.Errorf("%s %s default = %+v, want %+v", scope, choice.ID, got, want)
 				}
@@ -304,6 +351,7 @@ func TestNegotiatedPresentationCatalog(t *testing.T) {
 			checkEntryChoices(t, rec, scope)
 		}
 		checkSharedChoices(t, rec)
+		defaultFirst(t, rec)
 	})
 }
 
@@ -311,6 +359,9 @@ func TestWebVariantAdoptsOnlyItsBinding(t *testing.T) {
 	fixture := readComposerBehavior(t)
 	for _, scope := range fixture.Web.Scopes {
 		for _, choice := range fixture.Web.EntryChoices {
+			if len(choice.Variants) == 0 {
+				continue
+			}
 			t.Run(scope.String()+"/"+choice.ID.String(), func(t *testing.T) {
 				client := composerFixture(t, []assistantwire.UIPlacementBucket{}...)
 				before := client.get(t, presentationPath)
@@ -815,4 +866,23 @@ func TestComposerAfterManagerRollback(t *testing.T) {
 	if source.Slot != "in-composer" || source.Variant != "icon" {
 		t.Fatalf("could not recover the new leaves: %+v", source)
 	}
+}
+
+func TestComposerModelVariantAcceptedOnWebRejectedOnMobile(t *testing.T) {
+	client := composerFixture(t)
+	state := client.get(t, composerSlotsPath)
+	modelVariant := assistantwire.UIPlacementEntryVariantID("model")
+
+	webTarget := assistantwire.UIPlacementTarget{Scope: "web:regular", RegionID: actionsRegion, ID: modelID}
+	layout := client.patch(t, composerSlotsPath, state.Layout.Revision, http.StatusOK, assistantwire.UIPlacementOp{
+		Op: "set_entry_variant", Target: &webTarget, EntryVariant: &modelVariant,
+	})
+	if got := composerEntry(composerBucket(client.get(t, composerSlotsPath).Effective, "web:regular", actionsRegion), modelID); got.Variant != modelVariant {
+		t.Fatalf("web:regular model variant = %q, want %q", got.Variant, modelVariant)
+	}
+
+	mobileTarget := assistantwire.UIPlacementTarget{Scope: "ios:compact", RegionID: actionsRegion, ID: modelID}
+	client.patch(t, composerSlotsPath, layout.Revision, http.StatusBadRequest, assistantwire.UIPlacementOp{
+		Op: "set_entry_variant", Target: &mobileTarget, EntryVariant: &modelVariant,
+	})
 }

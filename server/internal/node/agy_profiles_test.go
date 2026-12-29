@@ -5,6 +5,8 @@ package node
 import (
 	"bytes"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -92,7 +95,7 @@ printf '{"status":"SUCCESS","command":{"name":"usage","data":{"buckets":[{"windo
 	for id, used := range map[string]float64{"alpha": 75, "beta": 25} {
 		key := "agy-profile:" + id
 		sample := found[key]
-		if sample.SourceKey != key || sample.AccountKey != agyAccountKey(id+"@example.com") || sample.AccountLabel != id+"@example.com" || len(sample.Windows) != 1 ||
+		if sample.SourceKey != key || sample.AccountKey != usagequota.AgyAccountKey(id+"@example.com") || sample.AccountLabel != id+"@example.com" || len(sample.Windows) != 1 ||
 			sample.Windows[0].UsedPercent != used || !reflect.DeepEqual(sample.Launchers, []string{"agy@" + id}) {
 			t.Errorf("profile %s sample = %+v", id, sample)
 		}
@@ -190,7 +193,7 @@ func TestAgyProfileWarmWorkersUseIndependentHomes(t *testing.T) {
 			mustAgyWarmRun(t, fx.node, proto.ModelRunParams{Launcher: "agy@" + id, Prompt: "hello"})
 		}
 	}
-	pool := fx.node.agyPool()
+	pool := fx.node.agyRuns().agyPool()
 	seen := map[string]string{}
 	for launcherKey, w := range pool.WorkersByLauncher() {
 		worker := agyWarmWorkerFromMP(w)
@@ -206,5 +209,28 @@ func TestAgyProfileWarmWorkersUseIndependentHomes(t *testing.T) {
 	if len(seen) != 2 || seen["agy-profile:alpha"] == "" || seen["agy-profile:beta"] == "" ||
 		seen["agy-profile:alpha"] == seen["agy-profile:beta"] {
 		t.Fatalf("warm worker homes = %v", seen)
+	}
+}
+
+// A request on one account that fails is that account's failure: the user's own agy is not asked instead.
+func TestModelRunAgyProfileFailureStaysOnItsAccount(t *testing.T) {
+	// `acp --help` only asks what the CLI supports; it is no request.
+	const script = `[ "$2" = --help ] && exit 1; echo "${PERSONA_AGY_PROFILE:-default}" >> "$ACCOUNTS"; echo "quota exhausted" >&2; exit 1` + "\n"
+	home := fakeModelRunCLIHome(t, "agy", "agy", script)
+	asked := filepath.Join(home, "accounts")
+	t.Setenv("ACCOUNTS", asked)
+	addAgyProfileFixture(t, home, "work")
+	writeAgyProfileFixture(t, filepath.Join(agyProfileData(agyProfileHome(home, "work")), agyProfileToken), `{"refresh_token":"fixture-work"}`)
+	oldFind := findAgyExecutable
+	findAgyExecutable = func() string { return filepath.Join(home, "bin", "agy") }
+	t.Cleanup(func() { findAgyExecutable = oldFind })
+	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
+	t.Cleanup(n.agyRuns().close)
+	if ans, err := invokeModel(t.Context(), n, agyAgent, proto.ModelRunParams{Launcher: "agy@work", Prompt: "hi"}); err == nil || !strings.Contains(err.Error(), "quota exhausted") {
+		t.Fatalf("got %+v, %v, want the account's own error", ans, err)
+	}
+	data, err := os.ReadFile(asked)
+	if err != nil || strings.Trim(strings.ReplaceAll(string(data), "work\n", ""), "\n") != "" {
+		t.Fatalf("accounts asked: %q, %v, want only work", data, err)
 	}
 }

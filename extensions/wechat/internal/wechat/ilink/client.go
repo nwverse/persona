@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // AuthOrigin is where QR authorization starts; a confirmed authorization names the base URL for everything else.
@@ -73,12 +75,13 @@ func New(o Options) (*Client, error) {
 	}
 	h := o.HTTP
 	if h == nil {
-		h = &http.Client{}
+		// No client timeout: long polls use longPollTimeout through the request context.
+		// The explicit guard makes the outbound policy visible to the static ratchet.
+		h = &http.Client{CheckRedirect: ext.NoRedirectCheck}
 	}
 	// Never follow a redirect: the token must not leave Tencent's origin.
-	hc := *h
-	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &Client{base: base, token: strings.TrimSpace(o.Token), agent: sanitizeAgent(o.Agent), http: &hc}, nil
+	// CloneNoRedirectClient copies the caller's client and leaves it untouched.
+	return &Client{base: base, token: strings.TrimSpace(o.Token), agent: sanitizeAgent(o.Agent), http: ext.CloneNoRedirectClient(h)}, nil
 }
 
 const (
@@ -299,6 +302,15 @@ func (c *Client) call(ctx context.Context, method, path string, body any, authed
 		return nil, &Error{Code: CodeNetwork, Msg: "iLink call failed", Retry: true, err: err}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, cdnAnswerMost))
+		return nil, &Error{
+			Code:   CodeHTTP,
+			Msg:    fmt.Sprintf("iLink answered HTTP %d", resp.StatusCode),
+			Retry:  resp.StatusCode >= 500 || resp.StatusCode == 429,
+			status: resp.StatusCode,
+		}
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil {
 		switch {
@@ -313,14 +325,6 @@ func (c *Client) call(ctx context.Context, method, path string, body any, authed
 	}
 	if len(data) > maxResponse {
 		return nil, &Error{Code: CodeBadResponse, Msg: "iLink answer too large", Retry: true}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, &Error{
-			Code:   CodeHTTP,
-			Msg:    fmt.Sprintf("iLink answered HTTP %d", resp.StatusCode),
-			Retry:  resp.StatusCode >= 500 || resp.StatusCode == 429,
-			status: resp.StatusCode,
-		}
 	}
 	var out map[string]any
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -433,7 +437,10 @@ func (c *Client) clock() time.Time {
 	return time.Now()
 }
 
-func (c *Client) isLongPollTimeout(err error, elapsed time.Duration) bool {
+func (c *Client) isLongPollTimeout(ctx context.Context, err error, elapsed time.Duration) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
 	var e *Error
 	if !errors.As(err, &e) {
 		return false
@@ -456,13 +463,22 @@ func (c *Client) GetUpdates(ctx context.Context, cursor string) (Poll, error) {
 	out, err := c.call(ctx, http.MethodPost, "ilink/bot/getupdates",
 		map[string]any{"get_updates_buf": cursor, "base_info": c.baseInfo()}, true, longPollTimeout, nil)
 	if err != nil {
-		if c.isLongPollTimeout(err, c.clock().Sub(start)) {
+		if c.isLongPollTimeout(ctx, err, c.clock().Sub(start)) {
 			return Poll{Cursor: cursor}, nil
 		}
 		return Poll{}, err
 	}
-	if code, ok := responseInt(out["errcode"]); ok && code == -14 {
-		return Poll{}, &Error{Code: CodeReplaced, Msg: "the iLink token is no longer active"}
+	if v, ok := out["errcode"]; ok {
+		code, isNum := responseInt(v)
+		if !isNum {
+			return Poll{}, &Error{Code: CodeBadResponse, Msg: "iLink answered an invalid errcode for the poll", Retry: true}
+		}
+		if code == -14 {
+			return Poll{}, &Error{Code: CodeReplaced, Msg: "the iLink token is no longer active"}
+		}
+		if code != 0 {
+			return Poll{}, &Error{Code: CodeProtocol, Msg: fmt.Sprintf("iLink rejected the poll (%d)", code), Retry: true}
+		}
 	}
 	if err := ret(out, "the poll"); err != nil {
 		return Poll{}, err
@@ -472,6 +488,10 @@ func (c *Client) GetUpdates(ctx context.Context, cursor string) (Poll, error) {
 		p.Cursor = s
 	}
 	if ms, ok := responseInt(out["longpolling_timeout_ms"]); ok && ms > 0 {
+		const maxPollTimeoutMS = int64(24 * time.Hour / time.Millisecond)
+		if ms > maxPollTimeoutMS {
+			ms = maxPollTimeoutMS
+		}
 		p.Timeout = time.Duration(ms) * time.Millisecond
 	}
 	raw, err := json.Marshal(out["msgs"])

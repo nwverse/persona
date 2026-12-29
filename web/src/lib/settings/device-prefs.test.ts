@@ -65,7 +65,7 @@ it.each([
   ["device.sidebar_icons", "monochrome"],
   ["device.phone_nav", "switch"],
   ["device.nav_rail_side", "right"],
-  ["device.sidebar_conversation_tree", "off"],
+  ["device.sidebar_conversation_tree", "on"],
   ["device.sidebar_directions_order", "manual"],
   ["device.sidebar_time_sort", "off"],
   ["device.sidebar_usage_mode", "attention"],
@@ -92,7 +92,7 @@ it.each([
   ["device.terminal_watch", "off"],
   ["device.terminal_mouse", "local"],
   ["device.sidebar_terminals", "off"],
-  ["device.sidebar_shell", "on"],
+  ["device.sidebar_shell", "off"],
   ["device.put_in_terminal", "on"],
   ["device.agent_details", "off"],
   ["device.botmux_transcript_mode", "decode"],
@@ -154,13 +154,31 @@ it("toggles active browser-local lab device.labs.terminal_local_output and keeps
   expect(localStorage.getItem("persona.labs.staged_new_agent")).toBeNull();
 });
 
+it("keeps withdrawn browser-local Health labs readable as off without touching storage", () => {
+  const { receive, send } = client();
+  for (const key of ["device.labs.health_workspace", "device.labs.health_dashboard"] as const) {
+    receive(command(key));
+    expect(send.mock.lastCall?.[0].result).toEqual({ status: "ok", value: "off", default: "off" });
+    receive(command(key, { before: "off", after: "off" }));
+    expect(send.mock.lastCall?.[0].result).toEqual({ status: "ok", value: "off" });
+    receive(command(key, { before: "on", after: "off" }));
+    expect(send.mock.lastCall?.[0].result).toEqual({ status: "conflict" });
+    receive(command(key, { before: "off", after: "on" }));
+    expect(send.mock.lastCall?.[0].result).toEqual({ status: "unconfirmed" });
+    receive({ ...command(key), query: { key, change: { before: "off", after: "bogus" } } });
+    expect(send.mock.lastCall?.[0].result).toEqual({ status: "invalid" });
+  }
+  expect(localStorage.getItem("persona.labs.health_workspace")).toBeNull();
+  expect(localStorage.getItem("persona.labs.health_dashboard")).toBeNull();
+});
+
 it("round-trips representative local labs and settings with exact storage formats", () => {
   const { receive, send } = client();
 
-  receive(command("device.labs.health_dashboard", { before: "off", after: "on" }));
-  expect(localStorage.getItem("persona.labs.health_dashboard")).toBe("1");
-  receive(command("device.labs.health_dashboard", { before: "on", after: "off" }));
-  expect(localStorage.getItem("persona.labs.health_dashboard")).toBe("0");
+  receive(command("device.labs.selection_autofocus", { before: "off", after: "on" }));
+  expect(localStorage.getItem("persona.labs.selection_autofocus")).toBe("1");
+  receive(command("device.labs.selection_autofocus", { before: "on", after: "off" }));
+  expect(localStorage.getItem("persona.labs.selection_autofocus")).toBe("0");
 
   receive(command("device.tray_height", { before: "pct70", after: "pct80" }));
   expect(localStorage.getItem("persona.tray-height")).toBe("80");
@@ -181,6 +199,19 @@ it("round-trips representative local labs and settings with exact storage format
   expect(localStorage.getItem("persona.agent-engine-badge")).toBe("0");
   receive(command("device.agent_engine_badge", { before: "off", after: "on" }));
   expect(localStorage.getItem("persona.agent-engine-badge")).toBeNull();
+});
+
+it("preserves pre-upgrade sidebar conversation tree opt-out through device_pref_request", () => {
+  const { receive, send } = client();
+  localStorage.setItem("persona.theme", "dark");
+  receive(command("device.sidebar_conversation_tree"));
+  expect(send.mock.lastCall?.[0].result).toEqual({ status: "ok", value: "off", default: "on" });
+  expect(localStorage.getItem("persona.sidebar-conversation-tree")).toBe("0");
+
+  receive(command("device.sidebar_conversation_tree", { before: "off", after: "on" }));
+  expect(send.mock.lastCall?.[0].result).toEqual({ status: "ok", value: "on" });
+  expect(localStorage.getItem("persona.sidebar-conversation-tree")).toBeNull();
+  expect(localStorage.getItem("persona.sidebar-conversation-tree.v2")).toBe("1");
 });
 
 it("preserves custom shortcut overrides when toggling device.shortcuts_enabled", () => {
@@ -266,4 +297,32 @@ it.each(["device.pwa_install", "device.notification_permission"] as const)("repo
   expect(writeTheme).not.toHaveBeenCalled();
   expect(writeTextSize).not.toHaveBeenCalled();
   expect(followLanguage).not.toHaveBeenCalled();
+});
+
+it("reads and updates device.agent_default_view with default chat, CAS validation, and StorageEvent", () => {
+  const { receive, send } = client();
+  const storageEvents: (string | null)[] = [];
+  const onStorage = (event: StorageEvent) => { storageEvents.push(event.key); };
+  window.addEventListener("storage", onStorage);
+  try {
+    receive({ type: "device_pref_request", call_id: callID, query: { key: "device.agent_default_view" } });
+    expect(send.mock.lastCall?.[0].result).toEqual({ status: "ok", value: "chat", default: "chat" });
+
+    receive({ type: "device_pref_request", call_id: callID, query: { key: "device.agent_default_view", change: { before: "term", after: "chat" } } });
+    expect(send.mock.lastCall?.[0].result).toEqual({ status: "conflict" });
+
+    receive({ type: "device_pref_request", call_id: callID, query: { key: "device.agent_default_view", change: { before: "chat", after: "invalid" } } });
+    expect(send.mock.lastCall?.[0].result).toEqual({ status: "invalid" });
+
+    receive({ type: "device_pref_request", call_id: callID, query: { key: "device.agent_default_view", change: { before: "chat", after: "term" } } });
+    expect(send.mock.lastCall?.[0].result).toEqual({ status: "ok", value: "term" });
+    expect(localStorage.getItem("persona.agentDefaultView")).toBe("term");
+
+    receive({ type: "device_pref_request", call_id: callID, query: { key: "device.agent_default_view", change: { before: "term", after: "chat" } } });
+    expect(send.mock.lastCall?.[0].result).toEqual({ status: "ok", value: "chat" });
+    expect(localStorage.getItem("persona.agentDefaultView")).toBeNull();
+    expect(storageEvents).toContain("persona.agentDefaultView");
+  } finally {
+    window.removeEventListener("storage", onStorage);
+  }
 });

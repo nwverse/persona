@@ -76,6 +76,10 @@ test('policy and MCP configuration are private per worker and preserve user inst
   assert.deepEqual(firstConfig.instructions, ['existing-policy.md', first.file])
   assert.deepEqual(firstConfig.mcp.persona, route.remoteConfig)
   assert.deepEqual(firstConfig.mcp.unrelated, JSON.parse(f.env.OPENCODE_CONFIG_CONTENT).mcp.unrelated)
+  const own = JSON.parse((await f.store.verify(first, {})).OPENCODE_CONFIG_CONTENT)
+  assert.deepEqual(own.mcp, { unrelated: firstConfig.mcp.unrelated }, 'a conversation with tools of its own inherits none')
+  const servers = { OPENCODE_CONFIG_CONTENT: JSON.stringify({ mcp: { servers: { persona: { type: 'local' }, other: {} } } }) }
+  assert.deepEqual(JSON.parse(policyEnvironment(servers, null, {}).OPENCODE_CONFIG_CONTENT).mcp, { servers: { other: {} } }, 'nor in the 2.x form')
   assert.equal(JSON.stringify(firstConfig).includes(second.file), false)
   assert.equal(await readFile(agents, 'utf8'), 'shared workspace instructions')
   await f.store.remove(first)
@@ -288,4 +292,20 @@ test('ensureRoot does not permanently cache a transient failure', async (t) => {
   await rm(f.root)
   const record = await f.store.create('recovered policy')
   assert.equal(await readFile(record.file, 'utf8'), 'recovered policy')
+})
+
+test('removeNative deletes the session mapping in memory and on disk', async (t) => {
+  const f = await fixture(t)
+  const fp = policyFingerprint('POLICY_A')
+  await f.store.setNative('ses-a', 'nat-a', fp)
+  await f.store.setNative('ses-b', 'nat-b', fp)
+  await f.store.removeNative('ses-a')
+  assert.equal(f.store.nativeOf('ses-a'), 'ses-a')
+  assert.equal(f.store.absorbed().has('nat-a'), false)
+  assert.equal(f.store.nativeOf('ses-b'), 'nat-b')
+
+  const reloaded = createSupervisionStore({ home: f.home, directory: f.root, bin: 'unused', env: {} })
+  await reloaded.loadNatives()
+  assert.equal(reloaded.nativeOf('ses-a'), 'ses-a')
+  assert.equal(reloaded.nativeOf('ses-b'), 'nat-b')
 })

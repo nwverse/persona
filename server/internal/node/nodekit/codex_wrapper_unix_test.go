@@ -4,6 +4,7 @@ package nodekit_test
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -867,6 +868,7 @@ func TestBuiltinCodexPathWrapperConflictAndRemoteGuards(t *testing.T) {
 		name           string
 		wrapperBody    string
 		wantReadonlyNo bool
+		reason         string // "" for wrapper_permissions
 	}{
 		{
 			name:           "yolo flag",
@@ -912,21 +914,25 @@ func TestBuiltinCodexPathWrapperConflictAndRemoteGuards(t *testing.T) {
 			name:           "remote flag",
 			wrapperBody:    "#!/bin/sh\nexec \"$REAL_CODEX\" --remote ws://example.invalid \"$@\"\n",
 			wantReadonlyNo: true,
+			reason:         "wrapper_remote",
 		},
 		{
 			name:           "remote auth token env flag",
 			wrapperBody:    "#!/bin/sh\nexec \"$REAL_CODEX\" --remote-auth-token-env MY_TOK \"$@\"\n",
 			wantReadonlyNo: true,
+			reason:         "wrapper_remote",
 		},
 		{
 			name:           "variable indirect remote call",
 			wrapperBody:    "#!/bin/sh\nC=\"$REAL_CODEX\"\n\"$C\" --remote ws://example.invalid \"$@\"\n",
 			wantReadonlyNo: true,
+			reason:         "wrapper_remote",
 		},
 		{
 			name:           "unverified dynamic call",
 			wrapperBody:    "#!/bin/sh\nexec \"$UNKNOWN_CODEX\" \"$@\"\n",
 			wantReadonlyNo: true,
+			reason:         "wrapper_lookup",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -958,10 +964,7 @@ func TestBuiltinCodexPathWrapperConflictAndRemoteGuards(t *testing.T) {
 				"permission_mode": "plan",
 				"prompt":          "inspect project",
 			}, &startRes)
-			var rpcErr *rpc.Error
-			if err == nil || !asRPCError(err, &rpcErr) || rpcErr.Code != "readonly_unsupported" {
-				t.Fatalf("session.start(codex, plan) err=%v, want readonly_unsupported", err)
-			}
+			wantWrapperRefusal(t, err, "readonly_unsupported", cmp.Or(tc.reason, "wrapper_permissions"), "~/.local/bin/codex")
 		})
 	}
 }
@@ -974,6 +977,23 @@ func asRPCError(err error, target **rpc.Error) bool {
 	return false
 }
 
+// wantWrapperRefusal checks that a start was refused for the wrapper script (or launcher) named, with that reason.
+func wantWrapperRefusal(t *testing.T, err error, code, reason, script string) {
+	t.Helper()
+	var re *rpc.Error
+	if !asRPCError(err, &re) {
+		t.Fatalf("err = %v, want a %s refusal", err, code)
+	}
+	var data struct {
+		Reason string `json:"reason"`
+		Script string `json:"script"`
+	}
+	_ = json.Unmarshal(re.Data, &data)
+	if re.Code != code || data.Reason != reason || !strings.HasPrefix(data.Script, script) || !strings.Contains(re.Message, data.Script) {
+		t.Fatalf("refusal = %s %s %q, want %s with reason %s naming %s", re.Code, re.Data, re.Message, code, reason, script)
+	}
+}
+
 func keysSorted[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
@@ -984,12 +1004,13 @@ func keysSorted[V any](m map[string]V) []string {
 }
 
 type testFakeHerdr struct {
-	sock       string
-	mu         sync.Mutex
-	tabCreates int
-	startArgvs [][]string
-	onStart    func(argv []string)
-	hideAgent  bool
+	sock        string
+	mu          sync.Mutex
+	tabCreates  int
+	startArgvs  [][]string
+	onStart     func(argv []string)
+	hideAgent   bool
+	paneThreads map[string]string
 }
 
 var testCodexStartFileRE = regexp.MustCompile(` codex-start '?([^' \n]+?)'?(?:\s|$)`)
@@ -1001,7 +1022,10 @@ func startTestFakeHerdr(t *testing.T, cwd, resumeThread string) *testFakeHerdr {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	f := &testFakeHerdr{sock: filepath.Join(sockDir, "h.sock")}
+	f := &testFakeHerdr{
+		sock:        filepath.Join(sockDir, "h.sock"),
+		paneThreads: make(map[string]string),
+	}
 	ln, err := herdr.Listen(f.sock)
 	if err != nil {
 		t.Fatal(err)
@@ -1009,7 +1033,6 @@ func startTestFakeHerdr(t *testing.T, cwd, resumeThread string) *testFakeHerdr {
 	t.Cleanup(func() { _ = ln.Close() })
 	t.Setenv("HERDR_SOCKET_PATH", f.sock)
 
-	started := false
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -1034,21 +1057,26 @@ func startTestFakeHerdr(t *testing.T, cwd, resumeThread string) *testFakeHerdr {
 				case "workspace.list":
 					result = map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}}
 				case "session.snapshot":
-					f.mu.Lock()
-					s := started && !f.hideAgent
-					f.mu.Unlock()
 					agents := []any{}
-					if s && resumeThread != "" {
-						agents = []any{map[string]any{
-							"agent":         "codex",
-							"agent_status":  "idle",
-							"agent_session": map[string]any{"kind": "id", "value": resumeThread},
-							"pane_id":       "w1:p2",
-							"tab_id":        "w1:t2",
-							"workspace_id":  "w1",
-							"cwd":           cwd,
-						}}
+					f.mu.Lock()
+					if !f.hideAgent {
+						for _, paneID := range keysSorted(f.paneThreads) {
+							tid := f.paneThreads[paneID]
+							if tid == "" {
+								continue
+							}
+							agents = append(agents, map[string]any{
+								"agent":         "codex",
+								"agent_status":  "idle",
+								"agent_session": map[string]any{"kind": "id", "value": tid},
+								"pane_id":       paneID,
+								"tab_id":        strings.Replace(paneID, ":p", ":t", 1),
+								"workspace_id":  "w1",
+								"cwd":           cwd,
+							})
+						}
 					}
+					f.mu.Unlock()
 					result = map[string]any{"snapshot": map[string]any{
 						"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}},
 						"tabs":       []any{},
@@ -1058,18 +1086,30 @@ func startTestFakeHerdr(t *testing.T, cwd, resumeThread string) *testFakeHerdr {
 				case "tab.create":
 					f.mu.Lock()
 					f.tabCreates++
+					n := f.tabCreates + 1
 					f.mu.Unlock()
-					result = map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}}
+					result = map[string]any{
+						"tab":       map[string]any{"tab_id": fmt.Sprintf("w1:t%d", n)},
+						"root_pane": map[string]any{"pane_id": fmt.Sprintf("w1:p%d", n)},
+					}
 				case "pane.read":
+					paneID, _ := req.Params["pane_id"].(string)
+					if paneID == "" {
+						paneID = "w1:p2"
+					}
 					f.mu.Lock()
-					s := started
+					_, s := f.paneThreads[paneID]
 					f.mu.Unlock()
-					text := ""
+					text := "$ " // a shell at rest, or a start waits for one
 					if s {
 						text = "\u203a Ask Codex to do anything\n\n  example-model high \u00b7 " + cwd + "\n"
 					}
 					result = map[string]any{"read": map[string]any{"text": text}}
 				case "pane.send_input":
+					paneID, _ := req.Params["pane_id"].(string)
+					if paneID == "" {
+						paneID = "w1:p2"
+					}
 					txt, _ := req.Params["text"].(string)
 					if _, file, ok := strings.Cut(txt, " "); ok && (strings.HasPrefix(txt, ". ") || strings.HasPrefix(txt, "source ")) {
 						if b, err := os.ReadFile(strings.Trim(strings.TrimSpace(file), "'\"")); err == nil {
@@ -1082,9 +1122,20 @@ func startTestFakeHerdr(t *testing.T, cwd, resumeThread string) *testFakeHerdr {
 							Argv []string `json:"argv"`
 						}
 						if b, err := os.ReadFile(m[1]); err == nil && json.Unmarshal(b, &sf) == nil {
+							tid := resumeThread
+							if i := slices.Index(sf.Argv, "resume"); i >= 0 && i+1 < len(sf.Argv) {
+								tid = sf.Argv[i+1]
+							}
 							f.mu.Lock()
 							f.startArgvs = append(f.startArgvs, sf.Argv)
-							started = true
+							if tid != "" {
+								for oldPane, oldTID := range f.paneThreads {
+									if oldTID == tid {
+										delete(f.paneThreads, oldPane)
+									}
+								}
+							}
+							f.paneThreads[paneID] = tid
 							cb := f.onStart
 							f.mu.Unlock()
 							if cb != nil {
@@ -1105,6 +1156,7 @@ func TestCanonicalCodexRemoteStartRefusedWithAndWithoutHook(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		wrapper string
+		reason  string // "" for wrapper_remote
 	}{
 		{
 			name:    "direct --remote",
@@ -1129,6 +1181,7 @@ func TestCanonicalCodexRemoteStartRefusedWithAndWithoutHook(t *testing.T) {
 		{
 			name:    "unverified dynamic command invocation",
 			wrapper: "#!/bin/sh\nexec \"$UNKNOWN_CODEX\" \"$@\"\n",
+			reason:  "wrapper_lookup",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1169,9 +1222,7 @@ func TestCanonicalCodexRemoteStartRefusedWithAndWithoutHook(t *testing.T) {
 				"launcher": "codex",
 				"prompt":   "hello",
 			}, &startRes)
-			if err == nil || !strings.Contains(err.Error(), "--remote") {
-				t.Fatalf("start(no hook) err=%v, want --remote refusal", err)
-			}
+			wantWrapperRefusal(t, err, "codex_launcher", cmp.Or(tc.reason, "wrapper_remote"), "~/.local/bin/codex:")
 			fh.mu.Lock()
 			tabs := fh.tabCreates
 			fh.mu.Unlock()
@@ -1685,6 +1736,7 @@ func TestCodexAliasCanonicalWrapperStartResumeAndArchive(t *testing.T) {
 		name      string
 		wrapper   string
 		checkHook bool
+		ordinary  bool // an ordinary start goes through
 	}{
 		{
 			name:      "canonical remote wrapper blocks alias start",
@@ -1697,9 +1749,10 @@ func TestCodexAliasCanonicalWrapperStartResumeAndArchive(t *testing.T) {
 			checkHook: true,
 		},
 		{
-			name:      "canonical unaudited wrapper blocks alias start",
+			name:      "canonical unaudited wrapper blocks alias readonly and hooked start",
 			wrapper:   "#!/bin/sh\n. /dev/null\nexec \"$REAL_CODEX\" \"$@\"\n",
 			checkHook: true,
+			ordinary:  true,
 		},
 		{
 			name:      "canonical yolo wrapper blocks alias readonly start",
@@ -1755,13 +1808,13 @@ func TestCodexAliasCanonicalWrapperStartResumeAndArchive(t *testing.T) {
 				}
 
 				t.Setenv("PERSONA_LAUNCH_EXEC_HOOK", "")
-				err = peer.Call(ctx, "session.start", map[string]any{
-					"cwd":      proj,
-					"launcher": "cx",
-					"prompt":   "hello",
-				}, &startRes)
-				if err == nil || !strings.Contains(err.Error(), "--remote") {
-					t.Fatalf("session.start(cx, no hook) err=%v, want --remote refusal", err)
+				if !tc.ordinary {
+					err = peer.Call(ctx, "session.start", map[string]any{
+						"cwd":      proj,
+						"launcher": "cx",
+						"prompt":   "hello",
+					}, &startRes)
+					wantWrapperRefusal(t, err, "codex_launcher", "wrapper_remote", "~/.local/bin/codex:2")
 				}
 			}
 			fh.mu.Lock()
@@ -1769,6 +1822,11 @@ func TestCodexAliasCanonicalWrapperStartResumeAndArchive(t *testing.T) {
 			fh.mu.Unlock()
 			if tabs != 0 {
 				t.Fatalf("refused alias start opened %d tab(s)", tabs)
+			}
+			if tc.ordinary {
+				if err := peer.Call(ctx, "session.start", map[string]any{"cwd": proj, "launcher": "cx"}, &startRes); err != nil {
+					t.Fatalf("session.start(cx, ordinary): %v", err)
+				}
 			}
 		})
 	}
@@ -2124,9 +2182,7 @@ func TestCodexWrapperRelativeTargetAndPathOverrideEndToEnd(t *testing.T) {
 			"launcher": badAlias,
 			"prompt":   "hello",
 		}, &startRes)
-		if err == nil || !strings.Contains(err.Error(), "--remote") {
-			t.Fatalf("session.start(%s) err=%v, want fail-closed refusal", badAlias, err)
-		}
+		wantWrapperRefusal(t, err, "codex_launcher", "wrapper_lookup", badAlias)
 	}
 
 	var managedOut map[string]any
@@ -2172,9 +2228,7 @@ func TestCodexWrapperRelativeTargetAndPathOverrideEndToEnd(t *testing.T) {
 					"launcher": launcher,
 					"prompt":   "hello",
 				}, &startRes)
-				if err == nil || !strings.Contains(err.Error(), "--remote") {
-					t.Fatalf("session.start(%s) under %s err=%v, want fail-closed refusal", launcher, tc.name, err)
-				}
+				wantWrapperRefusal(t, err, "codex_launcher", "wrapper_lookup", "~/")
 			}
 			for _, launcher := range []string{"codex", "managed-team"} {
 				var runRes proto.ModelRunAnswer

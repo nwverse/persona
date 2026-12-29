@@ -1,6 +1,9 @@
 package remotedriver
 
 import (
+	"encoding/json"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 )
@@ -37,29 +40,29 @@ type sessionStartResultWire struct {
 	Instead *proto.StartInstead `json:"instead,omitempty"`
 }
 
-// sendWire is the flat session.send request. session_id and text are always
-// present; images and the idempotency key are added only when set.
-type sendWire struct {
-	SessionID   string        `json:"session_id"`
-	Text        string        `json:"text"`
-	Images      []proto.Image `json:"images,omitempty"`
-	ClientMsgID string        `json:"client_msg_id,omitempty"`
+// interruptWire is the flat session.interrupt request. interactive is sent only
+// for a person's Stop: older runtimes read its absence as "wait for the turn".
+// source and reason name the initiator; an older runtime ignores them.
+type interruptWire struct {
+	Interactive bool   `json:"interactive,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	SessionID   string `json:"session_id"`
+	Source      string `json:"source,omitempty"`
 }
 
-// sendResultWire is the session.send reply ({ok?, queued, context_reset}).
-// OK is a pointer so the bridge can distinguish an explicit false from an
-// omitted ok field. The runtime protocol treats a successful object that
-// omits ok (for example {queued:true}) as success; only an explicit
-// ok:false is a rejection, matching node/runtimes_calls.go's answer-flag
-// handling.
-type sendResultWire struct {
-	OK           *bool `json:"ok,omitempty"`
-	Queued       bool  `json:"queued,omitempty"`
-	ContextReset bool  `json:"context_reset,omitempty"`
+// interruptOutcome reads a session.interrupt reply. A runtime that waited for
+// the turn to end says settled:true; any other accepted reply, whatever its
+// shape, only acknowledges the cancel.
+func interruptOutcome(answer json.RawMessage) agentexec.InterruptOutcome {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(answer, &fields) == nil && string(fields["settled"]) == "true" {
+		return agentexec.InterruptSettled
+	}
+	return agentexec.InterruptCancelling
 }
 
-// sessionIDWire is the flat {session_id} payload for session.interrupt and
-// session.close (and the per-session driver.checkpoint SPI).
+// sessionIDWire is the flat {session_id} payload for the per-session driver.checkpoint SPI. session.close has its own
+// closeWire because it carries the close fields.
 type sessionIDWire struct {
 	SessionID string `json:"session_id"`
 }
@@ -68,6 +71,7 @@ type sessionIDWire struct {
 // modeled by runtime-sdk-go's DriverInvokeRequest. It carries no plan/params
 // nesting and no local-only execution flags.
 type invokeWire struct {
+	Launcher  string `json:"launcher,omitempty"`
 	Model     string `json:"model,omitempty"`
 	Prompt    string `json:"prompt"`
 	System    string `json:"system,omitempty"`

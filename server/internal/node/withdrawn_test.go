@@ -107,7 +107,7 @@ func withdrawNode(t *testing.T, sim *withdrawSim, lines []string) (*Node, string
 	n := remoteTestNode(t)
 	n.hosts, n.firstPromptParent = host.NewRegistry(sim), t.Context()
 	t.Cleanup(n.firstWait.Wait)
-	n.agents = map[string]host.Agent{withdrawID: {Agent: sim.agent, PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: sim.status, RawTitle: sim.title}}
+	seedLiveAgents(n, map[string]host.Agent{withdrawID: {Agent: sim.agent, PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: sim.status, RawTitle: sim.title}})
 	return n, writeRefusalTranscript(t, n, withdrawID, lines...)
 }
 
@@ -150,12 +150,12 @@ func TestWithdrawnTurnIsOverForTheStatus(t *testing.T) {
 	at := time.Now().Add(-2 * time.Second)
 	sim := newWithdrawSim("按这个做")
 	n, _ := withdrawNode(t, sim, withdrawLines(at))
-	a := n.agents[withdrawID]
-	if got := n.claudeStatus(withdrawID, a, time.Now()); got != proto.StatusWorking {
+	a := n.panes.View().Agent(withdrawID)
+	if got := n.liveStatus(withdrawID, a, time.Now()); got != proto.StatusWorking {
 		t.Fatalf("before the look: %q", got)
 	}
 	eventually(t, "the status starts the look and it decides", func() bool { return n.isWithdrawn(t, "u2") })
-	if got := n.claudeStatus(withdrawID, a, time.Now()); got != proto.StatusIdle {
+	if got := n.liveStatus(withdrawID, a, time.Now()); got != proto.StatusIdle {
 		t.Fatalf("after the verdict: %q, want the host's idle", got)
 	}
 }
@@ -219,8 +219,8 @@ func TestWithdrawnOnlyForClaude(t *testing.T) {
 	sim := newWithdrawSim("按这个做")
 	sim.agent = "codex"
 	n, _ := withdrawNode(t, sim, withdrawLines(at))
-	a := n.agents[withdrawID]
-	if n.claudeStatus(withdrawID, a, time.Now()) != a.AgentStatus || !n.withdraws.first(withdrawID, at) ||
+	a := n.panes.View().Agent(withdrawID)
+	if n.liveStatus(withdrawID, a, time.Now()) != a.AgentStatus || !n.withdraws.first(withdrawID, at) ||
 		n.withdraws.covers(withdrawID, at) || sim.pressed() != "" {
 		t.Fatal("a Codex session was touched")
 	}
@@ -282,7 +282,7 @@ func TestSendAfterWithdrawnEmptiesTheBox(t *testing.T) {
 			case "new identical turn":
 				appendEchoTestLine(t, path, userLine("u3", time.Now(), "go"))
 			case "rebound":
-				delete(n.agents, withdrawID)
+				deleteLiveAgent(n, withdrawID)
 			default:
 				sim.box = cmp.Or(tc.edit, sim.box)
 			}
@@ -311,12 +311,12 @@ func TestSendAfterWithdrawnEmptiesTheBox(t *testing.T) {
 // #38633: once all the scheduled looks miss, the next send holds the very lock
 // that prevented a background look. It must decide for itself before typing.
 func TestWithdrawnOnSend(t *testing.T) {
-	withSubmitGrace(t, 0)
 	for _, name := range []string{"locked", "too early"} {
 		t.Run(name, func(t *testing.T) {
 			at := time.Now().Add(-2 * time.Second)
 			sim := newWithdrawSim("")
 			n, _ := withdrawNode(t, sim, withdrawLines(at))
+			n.claudeTiming.Grace = 0
 			n.echoes.expect(echoRecord{SessionID: withdrawID, ClientMsgID: "cid", Text: "按这个做", SentAt: at, Line: "u2", In: echoInTranscript})
 			n.withdraws.first(withdrawID, at)
 			next := "按这个做" // an intentional resend
@@ -325,7 +325,7 @@ func TestWithdrawnOnSend(t *testing.T) {
 				release = n.execution().Writes().Take(withdrawID)
 				sim.box, next = next, "next"
 			}
-			n.lookForWithdrawn(withdrawID, "w1:p1")
+			n.lookForWithdrawn(t.Context(), withdrawID, "w1:p1")
 			release()
 			sim.box = "按这个做"
 			if n.isWithdrawn(t, "u2") || n.withdraws.first(withdrawID, at) {
@@ -342,20 +342,26 @@ func TestWithdrawnOnSend(t *testing.T) {
 	}
 }
 
+// A Stop looks for the returned prompt again. While the host still says idle, only the Stop itself can bring that about:
+// reading a working status does it too.
 func TestWithdrawnAfterStop(t *testing.T) {
-	at := time.Now().Add(-time.Second)
-	sim := newWithdrawSim("")
-	sim.status = proto.StatusWorking
-	n, _ := withdrawNode(t, sim, withdrawLines(at))
-	n.withdraws.first(withdrawID, at)
-	if _, err := request(t, n, "session.interrupt", map[string]any{"session_id": withdrawID}); err != nil {
-		t.Fatal(err)
-	}
-	sim.set(func(s *withdrawSim) { s.status, s.box = proto.StatusIdle, "按这个做" })
-	a, _ := sim.Agent(t.Context(), host.PaneRef{})
-	n.claudeStatus(withdrawID, *a, time.Now())
-	eventually(t, "Stop detects the returned prompt", func() bool { return n.isWithdrawn(t, "u2") })
-	if sim.pressed() != "esc" || len(sim.sent) != 0 || sim.box == "" {
-		t.Fatal("Stop resubmitted or cleared the prompt")
+	for _, status := range []string{proto.StatusWorking, proto.StatusIdle} {
+		t.Run(status, func(t *testing.T) {
+			at := time.Now().Add(-time.Second)
+			sim := newWithdrawSim("")
+			sim.status = status
+			n, _ := withdrawNode(t, sim, withdrawLines(at))
+			n.withdraws.first(withdrawID, at)
+			if _, err := request(t, n, "session.interrupt", map[string]any{"session_id": withdrawID}); err != nil {
+				t.Fatal(err)
+			}
+			sim.set(func(s *withdrawSim) { s.status, s.box = proto.StatusIdle, "按这个做" })
+			a, _ := sim.Agent(t.Context(), host.PaneRef{})
+			n.liveStatus(withdrawID, *a, time.Now())
+			eventually(t, "Stop detects the returned prompt", func() bool { return n.isWithdrawn(t, "u2") })
+			if sim.pressed() != "esc" || len(sim.sent) != 0 || sim.box == "" {
+				t.Fatal("Stop resubmitted or cleared the prompt")
+			}
+		})
 	}
 }

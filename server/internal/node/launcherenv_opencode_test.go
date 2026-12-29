@@ -12,6 +12,10 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -50,9 +54,9 @@ func TestCodexManagedEnvAndLaunchArgsStripLegacyResponsesSuffix(t *testing.T) {
 		t.Fatalf("codexCatalogInputOf = %+v, %v", catIn, ok)
 	}
 
-	piProv, ok := piProviderOf(legacy)
+	piProv, ok := light.ProviderOf(legacy)
 	if !ok || piProv.BaseURL != "https://gw.example/v1" {
-		t.Fatalf("piProviderOf = %+v, %v", piProv, ok)
+		t.Fatalf("light.ProviderOf = %+v, %v", piProv, ok)
 	}
 }
 
@@ -69,13 +73,13 @@ func TestCodexOpenCodeGoSessionHeaderInLaunchCatalogAndPi(t *testing.T) {
 	wantEnv := []string{
 		"OPENAI_BASE_URL=https://opencode.ai/inference/go/openai/v1",
 		"OPENAI_API_KEY=sk-codex",
-		openCodeSessionEnv + "=" + wantSession,
+		codexstart.OpenCodeSessionEnv + "=" + wantSession,
 	}
 	if !slices.Equal(env, wantEnv) {
 		t.Fatalf("managedEnv = %v, want %v", env, wantEnv)
 	}
-	if !slices.Contains(envClearFor(oc), openCodeSessionEnv) {
-		t.Fatalf("envClearFor missing %s: %v", openCodeSessionEnv, envClearFor(oc))
+	if !slices.Contains(modelswitch.EnvClearFor(oc), codexstart.OpenCodeSessionEnv) {
+		t.Fatalf("envClearFor missing %s: %v", codexstart.OpenCodeSessionEnv, modelswitch.EnvClearFor(oc))
 	}
 
 	argv := launchArgv("codex", []string{"exec", "hi"}, nil, "", "gpt-5.4", env, "")
@@ -93,7 +97,7 @@ func TestCodexOpenCodeGoSessionHeaderInLaunchCatalogAndPi(t *testing.T) {
 	// Explicit x-opencode-session in custom Headers overrides the derived ID.
 	withHdr := oc
 	withHdr.Headers = "X-OpenCode-Session: ses-explicit"
-	if got := envValue(managedEnv(withHdr), openCodeSessionEnv); got != "ses-explicit" {
+	if got := envValue(managedEnv(withHdr), codexstart.OpenCodeSessionEnv); got != "ses-explicit" {
 		t.Fatalf("explicit header session = %q, want ses-explicit", got)
 	}
 
@@ -118,7 +122,7 @@ func TestCodexOpenCodeGoSessionHeaderInLaunchCatalogAndPi(t *testing.T) {
 		}
 		return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
 	})
-	catalogURL, sure := probeCodexCatalog(context.Background(), catIn.base, catIn.key, "0.169.0", catIn.env)
+	catalogURL, sure := codexmodel.ProbeGatewayCatalog(context.Background(), (&Node{}).codexCatalogProbe(), catIn.base, catIn.key, "0.169.0", catIn.env)
 	if catalogURL != "https://opencode.ai/inference/go/openai/v1/models" || !sure {
 		t.Fatalf("probeCodexCatalog = (%q, %v)", catalogURL, sure)
 	}
@@ -131,8 +135,8 @@ func TestCodexOpenCodeGoSessionHeaderInLaunchCatalogAndPi(t *testing.T) {
 	}
 
 	// pi provider registration also carries x-opencode-session on OpenCode Go Codex and Claude entries.
-	piProv, ok := piProviderOf(oc)
+	piProv, ok := light.ProviderOf(oc)
 	if !ok || piProv.Headers[modelhttp.OpenCodeSessionHeader] != wantSession {
-		t.Fatalf("piProviderOf = %+v, %v", piProv, ok)
+		t.Fatalf("light.ProviderOf = %+v, %v", piProv, ok)
 	}
 }

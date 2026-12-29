@@ -53,6 +53,7 @@ func TestDefaultPermissionNewConversationInheritance(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			f := newFakeHub().withMachine()
 			s := newTestService(t, f)
+			newClaimedHealthExt(s)
 			setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = mode })
 			wantMode := mode
 			if wantMode == "" {

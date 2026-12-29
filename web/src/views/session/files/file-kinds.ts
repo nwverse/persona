@@ -1,6 +1,7 @@
 // What a file's name says it is: the one table behind FileGlyph (file-glyph.tsx), so a file has the same icon and color
 // in a message's link, the files panel, a file card and a search result. It loads after the first screen.
-import { DELIMITED_EXTS, extOf, IMAGE_EXTS, WORKBOOK_EXTS } from "../../../lib/files";
+import { extOf, IMAGE_EXTS } from "../../../lib/files";
+import { DELIMITED_EXTS, WORKBOOK_EXTS } from "../../../lib/file-links";
 import type { IconName } from "../../../ui/icons";
 
 /** `color` only for what people look for among other files; without one the icon takes the color of its place. */
@@ -39,7 +40,8 @@ const KINDS: [FileKind, string[]][] = [
     ...["mod", "sol", "nix", "csproj", "sln", "xcconfig", "pbxproj"],
   ]],
 ];
-const BY_EXT = new Map(KINDS.flatMap(([kind, exts]) => exts.map((ext) => [ext, kind] as const)));
+/** Every extension the table knows; the test holds them to the list the iPhone reads too. */
+export const BY_EXT = new Map(KINDS.flatMap(([kind, exts]) => exts.map((ext) => [ext, kind] as const)));
 
 /** The kind of a file by its name. A plain file is never wrong, so it is what an unknown extension gets, and `.key`, which
  *  is a Keynote deck or a private key. */

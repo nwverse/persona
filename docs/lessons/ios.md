@@ -88,6 +88,10 @@ archives), and give each value the App cannot work without a release check that 
   the hash, so `native/app-core/scripts/build-apple.sh`'s input hash held each worktree's root and no worktree could use
   another's build. Hash `< <file>`, name each file by its path in the checkout, and add what the environment changes
   about the output (SDKs, `RUSTFLAGS`, deployment targets) before sharing the result.
+- **Sharing a compiler cache does not make absolute paths interchangeable.** Xcode can show the checkout under
+  `/tmp` while a local Swift package reaches the scanner under `/private/tmp`. Map the real worktree path for both
+  Swift and Clang, and map external build and package directories too. Check hits from a second clean worktree, not
+  from reusing DerivedData (`docs/operations/testing.md`, "Shared Xcode compilation cache", #48777).
 - **A slice-only framework in the worktree breaks the next build for another platform.** After `sim.sh` asked for the
   Rust core's simulator slice only, Xcode building for a phone or "My Mac (Designed for iPad)" stopped with "no library
   for this platform was found in PersonaCoreC.xcframework", which reads like a broken build. Every way the builder leaves
@@ -485,6 +489,12 @@ steady typing.
   with ⌘← / ⌘→ (osascript to System Events, to Device Hub's window for that simulator), each a quarter turn from where it
   is. XCUITest's synthetic drags do not reach it either; a mouse drag in its window does (`CGEvent` left-button events at
   the screen's place in the window, found from `screencapture -l <window id>` and the device's bezel).
+- **With Xcode 27.3 a UI test folds and turns the Duo itself** (#7682): `XCUIDevice.shared.hinge?.angle` (radians: `.pi` open,
+  0 closed), then `orientation`, on the simulator. `.portrait` is the open Duo on its side (951 × 669 pt), `.landscapeLeft` upright.
+  A sidebar column folded by one run stays folded in the next: uninstall the app between runs that look for the column.
+- **A view SwiftUI hosts has no safe area, and `UIView.LayoutRegion` read on it is wrong** (#7682): in a `UIViewRepresentable`
+  behind a page, `safeAreaInsets.top` was 0 where the page's was 82, and the top bar's region ran on under the clock. Ask the
+  enclosing view controller's view for the layout guide and the insets (`StatusBarRow`).
 
 ## Tab selection and targeted opens are different navigation intents (#5641)
 
@@ -619,6 +629,17 @@ flat `/assistant/leaders` answer supplies outside-direction names and targets bu
 after `/assistant/directions/tree` replaced the tree entry and intermittently removed the row's counts and running mark.
 Merge newly announced fallback rows with the held tree rows, and let the tree win per direction. Test the inverted order
 with a gated FakeHub response: a fixed sleep makes this race look random and misses the actual state transition.
+
+## A message's words do not say whether it arrived (2026-12-25, #41383)
+
+The outbox took a line with the same words for a message's own copy. That lost messages: one written offline, one whose
+request failed after an older line had taken its bubble, one sent in the first seconds of an outage. Only the hub's receipt
+says what became of an id, and "no answer" is not "no such id". Retry read a failed check (`try?` gave nil) as "never seen",
+took a new id, and the message arrived twice. Keep the id until the hub has answered.
+
+Three reviews each found another such case. What found the rest was a table: what became of the request, by where the message
+was then or what the person did next, one test case per cell, against a fake hub that counts what it typed
+(`EchoedSendFailureTests.everyEndOfASend`). Write that table before the fix.
 
 ## State keyed by the hub's address must wait for the request's route (#25125)
 
@@ -805,7 +826,21 @@ from colliding with its buttons.
   `shouldBreakLineByWordBeforeCharacterAt` holds TextKit to those places (`WordBreaks`, `LiftLayout.follow`).
 - **MarkdownUI draws every font at a whole point.** It sizes a run as `round(size × scale)`, so inline code at 0.88 em of 17 is 15, not
   14.96, and the first heading at 1.3 em is 22. A text view laid out to match it at the unrounded size ended a line of code most of a
-  point short. Size em values with `ReplyMetrics.points`.
+  point short. Size em values with `ReplyMetrics.points`. Nested ems multiply first and round once: code at 0.94 em in a cell at
+  0.88 em is `round(size × 0.88 × 0.94)`, not 0.94 of the rounded cell size (1 pt apart at the smallest text size).
+- **A table that fits gets exact column widths, measured as drawn** (#39801). `FittedTable` planned "fits" when the
+  columns' narrowest added up to the width and gave each column a range, its narrowest to its widest, for the Grid to share.
+  It does not share it: with a column of one long code word, the Grid drew a short label column near its widest (111 pt
+  where its share was 28 pt), and the table ran past the reply's right edge, clipped, with no fade and nothing to scroll
+  (400 pt drawn in a 330 pt reply). Narrowest widths shared out by the plan alone did not help while a range was left. Now a
+  table that fits has each column's width fixed at its share of the width (`TablePlan.shared`), and short of room no column of
+  words goes under about four characters (`readableLine`; a label column two characters a line read worse than scrolling):
+  the table scrolls instead. Inline code was also measured
+  in the body font while drawn monospaced at 0.94 em; cells are measured run by run in their drawn faces (`CellFonts`).
+  MarkdownUI spaces and pads the Grid by the border width it reads above the table, not the one the theme's table sets on
+  its label: 1 pt (its default) where the plan counted the 0.5 pt rule, so every fitting table ran 2 pt past (`gridGap`).
+  Never add a margin instead. `TableWidthTests` checks a table's drawn bounds (a lifted copy reports them, `LiftTables`)
+  against the reply's width in a plain reply, a quote, a list and Persona's box.
 - **A `Markdown` inside another's block loses the em around it and in its theme's `text`.** Its root reads the size its text style
   arrives at, scales that with the text size, and sets it in points (scale back to 1), after its theme's `text`. A reply's
   translation under each block (#20951) set `FontSize(.em(0.94))` in `text` and drew at the reply's full size, a table cell's
@@ -1519,6 +1554,9 @@ Use an invalidation revision as the task key and handle the flag after completio
   inside code (fences under list items and in quotes included) or a formula, and a bracket only with its partner: moving the `）` of
   `**方案（推荐）：**` alone bolded half a bracket. Check a parsing claim against cmark-gfm itself (the swift-cmark checkout builds
   `cmark-gfm-bin`), not against the spec from memory.
+- MarkdownUI 2.4.1 with `markdownSoftBreakMode(.lineBreak)` drops the spaces the next *text* starts with after a line break, not those of the next line: a
+  line that starts with bold, code or a link lost the space behind it ("**Check** landscape" read "Checklandscape"). After a hard break it drops none. Parse such a page's Markdown with
+  `MarkdownContent(lines:)`, never `MarkdownContent(_:)`, and never on a page that draws a line break as a space.
 - Link endings have one rule (`Links`): stop at whitespace or any non-ASCII (Chinese / fullwidth punctuation), strip trailing `.,;:!?` and unmatched `)` / `]`.
   MarkdownUI cmark-gfm autolinks stop only at whitespace, swallowing Chinese paragraphs after URLs (2026-10-30). Run all MarkdownUI text through
   `Links.markdown` (bare links become `<url>`): replies, plans, files, Lark messages, knowledge. `FilePaths` also stops at non-ASCII.
@@ -1732,6 +1770,12 @@ Use an invalidation revision as the task key and handle the flag after completio
   callbacks ran in background, and reading `AppModel` triggered isolation checks, crashing every launch (`dispatch_assert_queue_fail`,
   2026-11-06, introduced #4725, fixed #4777). Unit callbacks only modified locals and all passed. Test such helpers from
   `Task.detached`, asserting `Thread.isMainThread` or `MainActor.assertIsolated()` in callback (`HubFanOutTests`), then really launch on simulator.
+- Never return a tuple from both arms of a `do`/`catch` in a task-group child, as in `group.addTask { do { return (id, try await load(id)) }
+  catch { return (id, nil) } }`. Swift 6.4 (Xcode 27.1) at `-O` / `-Osize` drops the child's last stores when the `do` throws and suspends
+  (swiftlang/swift#94708, fixed only in 6.5). Debug builds are correct. Release lost tuple elements, or corrupted the group so the app crashed in
+  `swift::TaskGroup::offer` after Test Availability (#44905). Move the `do`/`catch` into a function that returns the value, a `Result` or a
+  load enum, and build the tuple outside it: `group.addTask { (id, await checked(id)) }`. Check such code in a release build:
+  PersonaIntegrations' `swift test -c release` failed on the old shape.
 - In `[String: Any]` literals, `arr.last ?? 0` on Swift 6.2 / Xcode 26.0 can resolve `arr.last` as `last(where:)`, storing a closure;
   `JSONSerialization` throws `Invalid type in JSON write (__SwiftValue)` and crashes. `FrameStats.stop` crashed every 26.0 build,
   preventing any `-showPagePerf` round (2026-11-03, #674), unlike #343's 27.x measurements. First assign `Any`-bound values to typed constants
@@ -2287,6 +2331,14 @@ Formulas / diagrams (`MarkdownRenderer`, `docs/apple/ios.md` ("Math and diagrams
 - **Offscreen Mac windows have no `requestAnimationFrame`**: waiting two frames before measuring never finishes, leaving spinners. Race frame waits against short `setTimeout`; snapshots use `afterScreenUpdates = false`.
 - Version snapshot cache keys (`MarkdownRenderer.version`): bad images already in simulator caches persist unless key changes.
 - **A picture in a line of `Text` stands on the baseline by its bottom** (2026-12-20, #36057): the descendant-union crop above is the page's line box, so every inline formula rode about half an em high and stretched its line; the export's fixed "0.2 of its height" offset was a guess that still left it high. Measure instead: an empty inline-block's bottom is the baseline, the `.strut` rects are the TeX box. Then the one that cost three rounds: SwiftUI ignores `UIImage.withBaselineOffset(fromBottom:)` and `withAlignmentRectInsets` in `Text(Image)`, and an `Image(size:renderer:)` drawing below its own size is cut off. What works through MarkdownUI's bare `Text(image)` is a `TextRenderer` that draws the formula's run lower (`InlineFormulaBaselines`), found by its size, with `displayPadding` for what lands under the line; only on messages that hold a formula, since any custom `TextRenderer` made a long paragraph about 2.5 times as slow to draw. A pixel test through `ImageRenderer` (an upright `H` in front of the formula against the words' `H`) caught the ignored baseline before any screenshot did.
+
+## A place for a drawn icon inside a line of `Text` (2026-12-24, #40074)
+
+- An icon drawn by a `TextRenderer` needs a place in the words. **EM QUAD (U+2001) lets the line break after it**, so an icon ended a line with its name on the next; FIGURE SPACE (U+2007) does not break on either side, and two are about as wide as the text is high in SF Pro and SF Rounded. New York has neither and falls back to another face, without changing the line's height (measured with CoreText on a Mac). `CTTypesetterSuggestLineBreak` answers this in a second, without a build.
+- **`Text.Layout.CharacterIndex` counts what MarkdownUI drew**, which is neither the block's `renderMarkdown()` nor its `renderPlainText()`: headings lose their `#`s, `  \n` and `<br>` become one line break and eat the space after them, an inline picture is one character only once it is loaded. Counting in the Markdown drew icons in paragraphs and lists and left blanks in headings and table cells; sample every kind of block, not only the paragraph (`iconsAreDrawnInEveryKindOfBlock`).
+- **The offsets start from 0 again after every line break**, though the `Text` is one; an empty line is a layout line without runs, and a line that only wraps goes on counting. An icon after a break was missing, or drawn in another word's place when the numbers happened to meet. A few lines of `swiftc` with a `TextRenderer` that prints each run's offsets, drawn by `ImageRenderer` on the Mac, show it in seconds (`DrawnPlaces`).
+- Text laid out elsewhere to lie over the chat's (Select Text) needs the same places, or its lines drift from the ones on screen.
+- **Characters that only make room leave with the words.** Copy was covered; a selected table (copied from the linked Markdown), the sentence sent with a looked-up word, the system's Share and Translate, a drag, and one `textSelection` were not. When words get a character nobody wrote, list every reader of what is drawn (`textSelection`, `renderPlainText()`, `UITextView.text`, `text(in:)`), not only the app's own Copy. A one-file app in the simulator that calls `_share:`, `_translate:` and `_define:` on a `UITextView` shows in a minute that all three read the selection through `text(in:)`, Look Up the words before and after it as well, and that dragging is on on the iPhone too.
 
 ## Live-view invalid token: `URLComponents.fragment` double-encodes percent (2026-11-04, #1498)
 
@@ -3719,8 +3771,8 @@ if context.date >= expiry { … } }`, and showed right after a reply although th
 comparison was true from the first frame. Comparing the real clock instead (`Date() >= expiry`), or putting
 `Date.distantPast` first in the schedule, drew nothing at first, but in a hosted probe on the iOS 26.0 simulator neither
 was drawn again at the expiry, so the line never came. A `.task(id: expiry)` that sleeps until the expiry and then sets
-state (as the web's timer does) shows it on time, and a later expiry restarts the task; `PersonaTests/PromptCacheNoteTests`
-hosts the note in a window and checks all three. A view that must change at a moment in time: sleep to it in a task
+state (as the web's timer does) shows it on time, and a later expiry restarts the task (verified in a hosted window
+test). A view that must change at a moment in time: sleep to it in a task
 keyed by that moment, and test the hosted view, since a check of the expiry logic alone passed throughout.
 
 ## Room for a bar drawn on the window: the page's own frame, not padding around it (2026-12-07, #24480)
@@ -3946,3 +3998,36 @@ says Not Turned On, and the main screen shows no outage notice (`PushHealth.stat
 device has registered (`PushRegistrar.refreshRoute` waits for an APNs token and no registration on its way): a
 never-asked device has none, and the read records a missing route that shows as an outage the moment the user allows.
 The first Allow also forgets a missing route read before, which an older version's Settings page wrote.
+
+## A page without its doctype first is as tall as its window (#41217)
+
+WebKit lays a document out in quirks mode when anything stands before its doctype, such as the policy's `<meta>` that the HTML
+cards' sandbox puts first. Its body then fills the window: a page of 310 px in a web view of 640 measures 640, and the card had an
+empty half. A table's text also falls back to 16 px. `SandboxedHTMLView(standards: true)` puts a doctype before the policy; the
+height is then the root element's, which has the body's margins in it. A web view's process can also take seconds to start (18 on
+a hosted simulator): count what a page should do in time from `onStart`, not from when the view is made.
+
+## A layout owner that leaves takes its capabilities with it (#28869)
+
+When the assistant that keeps the public layout goes away, `features_changed` (or a hello) still names it as the owner but
+lists none of its `ui_placements_*` features. `UIPlacementReader` must not take that as a different view: it keeps the last
+layout on screen, read-only, and compares the view again when the owner is back. Test it with every placement feature, not
+only `ui_placements_v1`: with that one alone nothing about the view changes, and the reset does not show.
+
+## Medications are read per object (#70)
+
+`HKUserAnnotatedMedicationType` and `HKMedicationDoseEventType` never go into `requestAuthorization(toShare:read:)`, however
+convenient `HealthTool.readTypes` looks. HealthKit raises an Objective-C exception ("Authorization to read the following types is
+disallowed") that Swift cannot catch, and the app exits. `PhoneToolsTests.medicationTypesNeverGoInTheBatchAuthorization` pins this.
+
+- The async form of `requestPerObjectReadAuthorization` throws when the user closes the list without choosing, because the completion
+  reports `success: false` with no error. Use the handler form and throw only when an error comes back.
+- Its header and Apple's page say the user is always prompted again. In the iOS 27.2 simulator they are not once they have
+  answered the list, Allow or Don't Allow alike: the handler gets `success: true`, no error, 3 to 5 ms after the call, and no list
+  appears. An iPhone with iOS 27.2.1 also showed no list, and success came within a second. A button that only calls it looks dead from
+  then on. Tell the two apart by the time taken, and name the way in iOS Settings. An empty simulator hides this, because with no
+  medications in Health the (empty) list does come up every time: add one in the simulator's Health app first.
+- An app cannot create `HKUserAnnotatedMedication` or `HKMedicationDoseEvent` objects. The tool reads them through a small store protocol
+  and its tests use a fake, so check the real queries on a device.
+- `HKHealthConceptIdentifier` has no text form. A dose finds its medication by the identifier object, and the tool's `id` is a hash
+  of its secure-coded archive.

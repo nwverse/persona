@@ -51,13 +51,7 @@ func TestOutboundOwnerApprovalCardShowsScopeAndDoesNotSelfApprove(t *testing.T) 
 	// no waiter or closure from the old one. Only the database is shared.
 	restarted, _ := newTaskServiceOn(t, database)
 	restarted.restoreInteractions(t.Context())
-	t.Cleanup(func() {
-		restarted.fleet.mu.Lock()
-		defer restarted.fleet.mu.Unlock()
-		if p := restarted.fleet.interactions[card.ID]; p != nil && p.orphaned != nil {
-			p.orphaned.Stop()
-		}
-	})
+	t.Cleanup(func() { restarted.fleet.cards.TakeID(card.ID) }) // with its timer
 	back, ok := restarted.pendingIx(card.ID)
 	if !ok || back.Summary != card.Summary {
 		t.Fatalf("pending scope was lost on restart: %+v", back)
@@ -124,9 +118,7 @@ func TestOutboundSettingsOnlyAdvertisesAnswerableCards(t *testing.T) {
 	s, _ := newTaskServiceOn(t, database)
 	first := postOutboundSettingsCard(t, s, outboundScopeRequest)
 	latest := postOutboundSettingsCard(t, s, `{"identity":"user"}`)
-	s.fleet.mu.Lock()
-	s.fleet.interactions[latest.ID].claimed = true
-	s.fleet.mu.Unlock()
+	claimAnswer(t, s, latest.ID, proto.Resolution{Allow: proto.Bool(true)}, true)
 	w := serve(s, "GET", outboundSettingsPath, "")
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), first.ID) || strings.Contains(w.Body.String(), latest.ID) {
 		t.Fatalf("should return only the answerable card: %d %s", w.Code, w.Body)
@@ -178,8 +170,7 @@ func TestOutboundPrivacySettingsRequireOwnerAndPersist(t *testing.T) {
 
 // A tone card proposal (style.propose) is the owner's settings card (ix_tone_proposal_): nothing changes until the
 // owner allows it on a device of their own; no extension token, internal answer or node can; a denied one changes
-// nothing; an allowed one commits the next revision; one planned on an older revision fails. Only the proposing
-// extension follows it (style.proposal).
+// nothing; an allowed one commits the next revision; one planned on an older revision fails. Only the proposing extension follows it (style.proposal).
 func TestToneProposalCardCommitsOnlyOnTheOwnersAllow(t *testing.T) {
 	s, _ := newTaskServiceOn(t, taskRecoveryDatabase(t))
 	ctx := assistantwire.WithToneCaller(t.Context(), "example-style")
@@ -195,23 +186,18 @@ func TestToneProposalCardCommitsOnlyOnTheOwnersAllow(t *testing.T) {
 	other := assistantwire.WithToneCaller(t.Context(), "example-other")
 	propose := func(ctx context.Context, name string, use assistantwire.ToneDefaultUse, class proto.DecisionClass) proto.Interaction {
 		t.Helper()
-		out, err := call(ctx, assistantwire.MethodStylePropose, assistantwire.ToneProposal{Cards: []assistantwire.ToneCardDraft{{
+		s.titleSet("server", "conv_known", "Project review", "user")
+		out, err := call(ctx, assistantwire.MethodStylePropose, assistantwire.ToneProposal{Conversation: "conv_known", Cards: []assistantwire.ToneCardDraft{{
 			Name: name, Rules: "Short sentences, no emoji.", Source: assistantwire.ToneCardSourceHandWritten, DefaultUse: use}}})
 		status, _ := out.(assistantwire.ToneProposalStatus)
 		if err != nil || status.State != assistantwire.ToneProposalPending || !strings.HasPrefix(string(status.Approval), toneProposalCardPrefix) {
 			t.Fatalf("propose %s: %+v %v", name, out, err)
 		}
 		card, ok := s.pendingIx(string(status.Approval))
-		if !ok || !outboundSettingsCard(card) || card.DecisionClass != class || card.Summary == "" || card.ExpiresAt.Sub(card.CreatedAt) != outboundSettingsCardTTL {
+		if title, known := s.toneConversationTitle(ctx, "missing-session"); known || title != "" || !ok || !outboundSettingsCard(card) || card.DecisionClass != class || !card.RequiresReview || card.Summary == "" || !strings.Contains(card.Summary, "Project review") || strings.Contains(card.Summary, "conv_known") || card.ExpiresAt.Sub(card.CreatedAt) != outboundSettingsCardTTL {
 			t.Fatalf("missing owner card for %s: %+v", name, card)
 		}
-		t.Cleanup(func() {
-			s.fleet.mu.Lock()
-			defer s.fleet.mu.Unlock()
-			if p := s.fleet.interactions[card.ID]; p != nil && p.orphaned != nil {
-				p.orphaned.Stop()
-			}
-		})
+		t.Cleanup(func() { s.fleet.cards.TakeID(card.ID) }) // with its timer
 		return card
 	}
 	state := func(ctx context.Context, card proto.Interaction) assistantwire.ToneProposalStatus {

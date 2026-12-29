@@ -2,7 +2,7 @@
 // Assistant, Agents, and Settings remain host-protected and always reachable; optional tabs
 // (`core/navigation.phone-messages`, `core/navigation.phone-external-chats`) honor `web:compact` visibility, order, and Limit (default 4).
 import type { PublicPlacements } from "../lib/ui-placements-client";
-import { projectUIPlacements, scopeLayers, webUIPlacementScope } from "../lib/ui-placements-projection";
+import { resolveRegionPlacements, type ReleasedRegionSpec } from "../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../lib/ui-placements-registry";
 import type { UIPlacementVisibility } from "../lib/ui-placements-wire";
 
@@ -18,6 +18,20 @@ export const mobileTabBarPlacementBinding = {
     [PHONE_EXTERNAL_CHATS_TAB]: { defaultVisibility: "pinned" as UIPlacementVisibility },
   },
 } as const;
+
+export type MobileTabBarEntryID = keyof typeof mobileTabBarPlacementBinding.entries;
+
+// Kept here, not in lib/ui-placements-released.ts, which would bring this file onto the first screen.
+export function releasedMobileTabBarSpec(): ReleasedRegionSpec<MobileTabBarEntryID> {
+  return {
+    regionId: MOBILE_TAB_BAR_REGION,
+    countRule: "protected_total",
+    entries: [
+      { id: PHONE_MESSAGES_TAB, visibility: mobileTabBarPlacementBinding.entries[PHONE_MESSAGES_TAB].defaultVisibility },
+      { id: PHONE_EXTERNAL_CHATS_TAB, visibility: mobileTabBarPlacementBinding.entries[PHONE_EXTERNAL_CHATS_TAB].defaultVisibility },
+    ],
+  };
+}
 
 export type OptionalPhoneTab = "messages" | "external";
 
@@ -42,69 +56,53 @@ export function projectMobileTabBar(
   },
 ): ProjectedMobileTabBar {
   const { hasExternal, legacyMessagesHome, activeOptionalTab } = options;
-  if (!placements) {
+  const fallback = (): ProjectedMobileTabBar => {
     const optionalTabs: OptionalPhoneTab[] = [];
     if (legacyMessagesHome) optionalTabs.push("messages");
     if (hasExternal || activeOptionalTab === "external") optionalTabs.push("external");
     return { optionalTabs, allowMessagesRoute: legacyMessagesHome };
-  }
+  };
+  if (!placements) return fallback();
 
-  const scope = webUIPlacementScope("compact");
-  const bucket = projectUIPlacements(
-    placements.layout,
-    placements.recommendation,
-    scope,
-  ).find((item) => item.region_id === MOBILE_TAB_BAR_REGION);
+  let messagesEligible = false;
+  const spec = releasedMobileTabBarSpec();
+  // First resolve raw eligibility so we know whether activeOptionalTab === "messages" may stay on its route.
+  const precheck = resolveRegionPlacements(placements, "compact", spec);
+  if (!precheck.fromServerResolved && !precheck.hasBucket) return fallback();
 
-  if (!bucket) {
-    const optionalTabs: OptionalPhoneTab[] = [];
-    if (legacyMessagesHome) optionalTabs.push("messages");
-    if (hasExternal || activeOptionalTab === "external") optionalTabs.push("external");
-    return { optionalTabs, allowMessagesRoute: legacyMessagesHome };
-  }
-
-  const layers = scopeLayers(scope);
-  const hasMessagesOverride = placements.layout.overrides.some(
-    (b) =>
-      b.region_id === MOBILE_TAB_BAR_REGION &&
-      layers.includes(b.scope) &&
-      (b.entries ?? []).some((e) => e.id === PHONE_MESSAGES_TAB && e.visibility !== undefined),
+  const messagesEntry = precheck.byId.get(PHONE_MESSAGES_TAB);
+  messagesEligible = Boolean(
+    messagesEntry && (messagesEntry.visibility === "pinned" || (messagesEntry.source !== "override" && legacyMessagesHome)),
   );
 
-  const candidates: OptionalPhoneTab[] = [];
-  let messagesEligible = false;
+  const currentPageId =
+    activeOptionalTab === "external"
+      ? PHONE_EXTERNAL_CHATS_TAB
+      : activeOptionalTab === "messages" && (messagesEligible || legacyMessagesHome)
+        ? PHONE_MESSAGES_TAB
+        : undefined;
 
-  for (const entry of bucket.entries ?? []) {
-    if (!entry.binding?.hosts.includes("web")) continue;
-    if (entry.id === PHONE_MESSAGES_TAB) {
-      const enabled = entry.visibility === "pinned" || (!hasMessagesOverride && legacyMessagesHome);
-      if (enabled) {
-        messagesEligible = true;
-        candidates.push("messages");
-      }
-    } else if (entry.id === PHONE_EXTERNAL_CHATS_TAB) {
-      if (entry.visibility === "pinned" && hasExternal) {
-        candidates.push("external");
-      }
-    }
-  }
+  const resolved = resolveRegionPlacements(placements, "compact", spec, {
+    effectiveVisibility: (entry) =>
+      entry.id === PHONE_MESSAGES_TAB && entry.source !== "override" && legacyMessagesHome
+        ? "pinned"
+        : entry.visibility,
+    isAvailable: (id) => (id === PHONE_EXTERNAL_CHATS_TAB ? hasExternal : true),
+    protectedCount: PROTECTED_PHONE_TAB_COUNT,
+    currentPageId,
+  });
 
+  const optionalTabs: OptionalPhoneTab[] = resolved.pinned.map((id) =>
+    id === PHONE_MESSAGES_TAB ? "messages" : "external",
+  );
   const maxOptional =
-    bucket.limit !== undefined && bucket.limit > 0
-      ? Math.max(0, bucket.limit - PROTECTED_PHONE_TAB_COUNT)
+    resolved.limit !== undefined && resolved.limit > 0
+      ? Math.max(0, resolved.limit - PROTECTED_PHONE_TAB_COUNT)
       : Number.MAX_SAFE_INTEGER;
-  const optionalTabs = candidates.slice(0, maxOptional);
-
-  // Keep the current destination visible even when its source has gone or limit tightened while on that route.
-  if (activeOptionalTab && !optionalTabs.includes(activeOptionalTab)) {
-    if (activeOptionalTab === "external" || (activeOptionalTab === "messages" && (messagesEligible || legacyMessagesHome))) {
-      optionalTabs.push(activeOptionalTab);
-    }
-  }
 
   return {
     optionalTabs,
     allowMessagesRoute: optionalTabs.includes("messages") || (messagesEligible && maxOptional > 0),
-    limit: bucket.limit,
+    limit: resolved.limit,
   };
 }

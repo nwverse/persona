@@ -1,11 +1,10 @@
 // Package apitest is a fake DingTalk open platform for tests: the access token, Stream mode (a WebSocket the test
-// pushes frames into), sending to one person, downloads and session webhooks. Everything in it is synthetic.
+// pushes frames into), sending to one person, interactive cards, downloads and session webhooks. Everything in it is synthetic.
 package apitest
 
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -13,7 +12,12 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/nwverse/persona/sdk/go/ext"
 )
+
+// maxWebhookBody bounds the JSON request bodies the fake platform accepts so
+// a runaway client cannot make the test server buffer an unbounded body.
+const maxWebhookBody = 4 << 20
 
 // The fake app's credentials.
 const (
@@ -62,6 +66,8 @@ type Fake struct {
 	conn           *websocket.Conn
 	connCtx        context.Context
 	up             chan struct{}
+	topics         []string
+	cards          cards
 }
 
 // New starts a fake that closes with the test.
@@ -75,6 +81,8 @@ func New(t testing.TB) *Fake {
 	mux.HandleFunc("POST /v1.0/robot/messageFiles/download", f.download)
 	mux.HandleFunc("GET /files/{code}", f.file)
 	mux.HandleFunc("POST /webhook/{id}", f.webhook)
+	mux.HandleFunc("POST /v1.0/card/instances/createAndDeliver", f.createCard)
+	mux.HandleFunc("PUT /v1.0/card/instances", f.drawCard)
 	f.Server = httptest.NewTLSServer(mux)
 	t.Cleanup(func() {
 		f.mu.Lock()
@@ -95,7 +103,7 @@ func (f *Fake) Client() *http.Client { return f.Server.Client() }
 func (f *Fake) Webhook(id string) string { return f.Server.URL + "/webhook/" + id }
 
 func readJSON(r *http.Request, v any) bool {
-	data, err := io.ReadAll(r.Body)
+	data, err := ext.ReadBounded(r.Body, maxWebhookBody)
 	return err == nil && json.Unmarshal(data, v) == nil
 }
 
@@ -132,10 +140,12 @@ func (f *Fake) open(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.mu.Lock()
-	f.opens++
-	f.mu.Unlock()
-	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.opens++
+	f.topics = nil
+	for _, s := range in.Subscriptions {
+		f.topics = append(f.topics, s.Topic)
+	}
 	host := r.Host
 	if f.EndpointHost != "" {
 		host = f.EndpointHost

@@ -9,7 +9,9 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -68,7 +70,7 @@ var listUserProcessArgv = userProcessArgv
 // paneForegroundProcesser is an optional host capability (herdr) that returns raw foreground process entries
 // including full argv and how the host's Linux PID namespace relates to this node's.
 type paneForegroundProcesser interface {
-	PaneForegroundProcesses(ctx context.Context, pane host.PaneRef) ([]herdr.Process, pidNSState, string, error)
+	PaneForegroundProcesses(ctx context.Context, pane host.PaneRef) ([]herdr.Process, classic.PIDNSState, string, error)
 }
 
 // liveClaudeProc identifies a running Claude Code process for a session.
@@ -92,7 +94,7 @@ func (p liveClaudeProc) canBypass() bool {
 	if p.pid > 0 && claudeCanBypass(p.pid) {
 		return true
 	}
-	return argsCanBypass(p.argv)
+	return modelpool.ArgsCanBypass(p.argv)
 }
 
 // modeRestart is a restart of a session in mode that waits for its turn to end, for the claude process pid (started
@@ -340,7 +342,7 @@ func (n *Node) agentProcessIn(id string, pass *codexListPass) (pid int, start st
 		return r.PID, r.Start
 	}
 	n.mu.Lock()
-	a, ok := n.agents[id]
+	a, ok := n.panes.View().AgentOK(id)
 	var cached int
 	if ok && a.PaneID != "" {
 		cached = n.panePIDs[a.PaneID].pid
@@ -376,42 +378,43 @@ func rawHerdrProcessIsClaude(p herdr.Process) bool {
 	return claude.RawHerdrProcessIsClaude(p, isClaudeCmd)
 }
 
-func (n *Node) paneForegroundProcesses(ctx context.Context, pane string) ([]herdr.Process, pidNSState, string, error) {
+func (n *Node) paneForegroundProcesses(ctx context.Context, pane string) ([]herdr.Process, classic.PIDNSState, string, error) {
 	h, ref, err := n.paneHost(pane)
 	if err != nil {
-		return nil, pidNSUnknown, "", err
+		return nil, classic.PIDNSUnknown, "", err
 	}
 	fp, ok := h.(paneForegroundProcesser)
 	if !ok {
-		return nil, pidNSUnknown, "", host.ErrUnsupported
+		return nil, classic.PIDNSUnknown, "", host.ErrUnsupported
 	}
 	return fp.PaneForegroundProcesses(ctx, ref)
 }
 
 // paneFromMetadata looks up a pane belonging to session id across cached terminal layouts, pane bindings,
-// and persisted state when n.agents[id] has not mapped it yet.
+// and persisted state when the live rows has not mapped it yet.
 func (n *Node) paneFromMetadata(id string) string {
 	if !validID(id) {
 		return ""
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for _, layout := range n.layouts {
-		for _, p := range layout.panes {
-			if p.PaneID != "" && (p.SessionID() == id || p.Tokens[personaTabToken] == id || n.panes[p.PaneID] == id) {
+	v := n.panes.View()
+	for _, layout := range v.Layouts() {
+		for p := range layout.Panes() {
+			if p.PaneID != "" && (p.SessionID() == id || p.Tokens[personaTabToken] == id || v.Session(p.PaneID) == id) {
 				return p.PaneID
 			}
 		}
 	}
-	for pane, sid := range n.panes {
+	for pane, sid := range v.All() {
 		if sid == id && pane != "" {
 			return pane
 		}
 	}
 	if n.state != nil {
 		if st, ok := n.state.get(id); ok && st.Pane != "" {
-			for _, layout := range n.layouts {
-				for _, p := range layout.panes {
+			for _, layout := range v.Layouts() {
+				for p := range layout.Panes() {
 					if p.PaneID == st.Pane {
 						return st.Pane
 					}
@@ -671,9 +674,9 @@ func (p modePort) ProcessAlive(pid int, start string) bool { return processAlive
 
 func (p modePort) ProcStartMark(pid int) string { return procStartMark(pid) }
 
-func (p modePort) ProcHasOpenFile(pid int, path string) bool { return procHasOpenFile(pid, path) }
+func (p modePort) ProcHasOpenFile(pid int, path string) bool { return hostproc.HasOpenFile(pid, path) }
 
-func (p modePort) ProcPIDNSOf(pid int) string { return procPIDNSOf(pid) }
+func (p modePort) ProcPIDNSOf(pid int) string { return hostproc.ProcPIDNSOf(pid) }
 
 func (p modePort) TranslateNSPID(nsPID int, targetNS string) int {
 	return translateNSPID(nsPID, targetNS)
@@ -705,7 +708,7 @@ func (p modePort) ReadPane(ctx context.Context, pane, source string, lines int) 
 
 func (p modePort) AllShells(names []string) bool { return allShells(names) }
 
-func (p modePort) TUIComposerVisible(text string) bool { return tuiComposerVisible(text) }
+func (p modePort) TUIComposerVisible(text string) bool { return modelpool.TuiComposerVisible(text) }
 
 func (p modePort) Logf(format string, args ...any) { p.n.logf(format, args...) }
 

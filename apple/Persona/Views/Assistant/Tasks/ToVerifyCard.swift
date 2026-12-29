@@ -211,9 +211,9 @@ struct ToVerifyCardView: View {
                             openedDetails = .file(file.ref)
                         } label: {
                             HStack(spacing: Theme.Space.xs) {
-                                ThemedIcon(Theme.Icon.file)
+                                ThemedIcon(FileViewer.symbol(for: file.ref.path))
                                     .font(Theme.Font.labelStrong)
-                                    .foregroundStyle(Theme.accent)
+                                    .foregroundStyle(FileGlyph(file.ref.path).tint ?? Theme.accent)
                                 Text(file.label)
                                     .font(Theme.Font.captionMedium)
                                     .foregroundStyle(.primary)
@@ -324,7 +324,7 @@ struct ToVerifyCardView: View {
 
     private var openButton: some View {
         Button {
-            if let open { open() } else { TasksStore.shared.detailTask = todo.id }
+            if let open { open() } else { TaskNavigationRouter.shared.detailTask = todo.id }
         } label: {
             Text("Open").lineLimit(1).buttonLabelHeight()
         }

@@ -5,6 +5,8 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import ungrouped from "../../../../../spec/fixtures/overview-digest/ungrouped.json";
+import { t } from "../../../i18n";
 import { OverviewDigest } from "./OverviewDigest";
 import type { OverviewDigest as DigestData } from "./digest-types";
 
@@ -82,6 +84,31 @@ afterEach(() => {
 });
 
 describe("OverviewDigest", () => {
+  it("shows the latest source verdict and check time instead of a conflicting status or wait badge", async () => {
+    const checkedAt = "2026-12-05T11:00:00Z";
+    const outcomes = ["source_valid", "source_unknown", "source_superseded", "source_check_due"];
+    fetchMock.mockResolvedValue({
+      top_n: outcomes.map((source, i) => ({
+        id: source, kind: "ask", score: 10, board_bucket: "needs_you", recheck: i > 0,
+        observed_at: "2026-11-30T10:00:00Z", waiting_seconds: 435600,
+        reasons: [{ code: "p0_card" }, { code: "owner_decision_waiting_age", params: { source, review_at: checkedAt } }],
+      })),
+    } satisfies DigestData);
+    act(() => root.render(<OverviewDigest />));
+    await flush();
+    const rows = [...host.querySelectorAll("[data-digest-item]")];
+    expect(rows).toHaveLength(4);
+    const labels = ["仍需你决定", "未能核实是否仍需处理", "已有后续结果", "上次核实已过期"];
+    rows.forEach((row, i) => {
+      expect(row.textContent).toContain(labels[i]);
+      expect(row.textContent).toContain("核实于");
+      expect(row.querySelector("time")?.dateTime).toBe(checkedAt);
+      expect(row.textContent).not.toMatch(/观测时间|等你决策|当前：待你处理|可能已过时/);
+      expect(Boolean(row.closest("ol"))).toBe(i === 0);
+      expect(row.textContent?.includes("P0 卡片")).toBe(i === 0);
+    });
+  });
+
   it("shows each row's current status and owner direction chat apart from its reasons, and marks a possibly stale one", async () => {
     fetchMock.mockResolvedValue({
       ...fixture,
@@ -103,6 +130,11 @@ describe("OverviewDigest", () => {
     expect(old.getAttribute("data-digest-recheck-row")).toBe("true");
     expect(old.querySelector("[data-digest-recheck]")?.textContent).toContain("可能已过时");
     expect(old.querySelector("[data-digest-owner]")).toBeNull();
+    expect(old.closest("ol")).toBeNull();
+    expect(old.closest("[data-digest-rechecks]")).not.toBeNull();
+    expect(old.querySelector("[data-digest-status]")).toBeNull();
+    expect(host.querySelector("ol")?.textContent).not.toContain("Old approval");
+    expect(host.querySelector(`[title="${t("overview-digest.title")}: 1"]`)).not.toBeNull();
     // the server's order is kept: the stale card stays reachable after the current one
     const order = [...host.querySelectorAll("[data-digest-item]")].map((el) => el.getAttribute("data-digest-item"));
     expect(order).toEqual(["todo_live", "todo_old"]);
@@ -122,6 +154,7 @@ describe("OverviewDigest", () => {
     expect(host.textContent).toContain("观测时间");
     expect(host.querySelector('time[datetime="2026-12-05T11:00:00Z"]')).not.toBeNull();
     expect(host.textContent).toContain("Engineering");
+    expect(host.textContent).toContain(t("overview-digest.cluster_ungrouped"));
     expect(host.textContent).toContain("1 活跃");
     expect(host.textContent).toContain("2 项");
     expect(host.querySelector('[data-testid="digest-charts"]')).not.toBeNull();
@@ -136,9 +169,11 @@ describe("OverviewDigest", () => {
     expect(fetchMock).toHaveBeenLastCalledWith("direction", 10);
   });
 
-  it("refetches after todo hub events settle and unsubscribes on unmount", async () => {
+  it("restores groups after a todo event and unsubscribes on unmount", async () => {
+    fetchMock.mockResolvedValueOnce(ungrouped);
     act(() => root.render(<OverviewDigest />));
     await flush();
+    expect(host.querySelector('[role="group"]')).toBeNull();
     const before = fetchMock.mock.calls.length;
     const listeners = hubListeners.get("todos");
     expect(listeners?.size).toBe(1);
@@ -147,6 +182,7 @@ describe("OverviewDigest", () => {
       await new Promise((resolve) => setTimeout(resolve, 300));
     });
     expect(fetchMock.mock.calls.length).toBe(before + 1);
+    expect(host.textContent).toContain("Engineering");
     act(() => root.unmount());
     expect(hubListeners.get("todos")?.size).toBe(0);
   });
@@ -259,20 +295,71 @@ describe("OverviewDigest", () => {
     expect(host.textContent).not.toContain("Historical project");
   });
 
-  it("suppresses a category chart with only one ungrouped cluster", async () => {
-    fetchMock.mockResolvedValue({ axis: "category", top_n: [], clusters: [{ key: "ungrouped", total: 3, open: 1 }] });
+  it("hides the entire cluster section when all axes are ungrouped, keeping the quiet priority list", async () => {
+    fetchMock.mockResolvedValue(ungrouped as DigestData);
     act(() => root.render(<OverviewDigest />));
     await flush();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain(t("overview-digest.topn_empty"));
+    expect(host.textContent).not.toContain(t("overview-digest.clusters_title"));
+    expect(host.querySelector('[role="group"]')).toBeNull();
+    expect(host.textContent).not.toContain(t("overview-digest.cluster_ungrouped"));
     expect(host.querySelector('[data-testid="digest-charts"]')).toBeNull();
   });
 
-  it("suppresses a direction chart with only one ungrouped cluster", async () => {
+  it("keeps ranked items when all axes are ungrouped", async () => {
+    fetchMock.mockResolvedValue({ ...ungrouped, top_n: fixture.top_n });
+    act(() => root.render(<OverviewDigest />));
+    await flush();
+    expect(host.querySelector('[data-digest-item="todo_ask_1"]')).not.toBeNull();
+    expect(host.textContent).not.toContain(t("overview-digest.clusters_title"));
+    expect(host.textContent).not.toContain(t("overview-digest.cluster_ungrouped"));
+    expect(host.querySelector('[data-testid="digest-charts"]')).toBeNull();
+  });
+
+  it.each(["present", undefined])("keeps a single named project reachable with ungrouped categories (named_clusters=%s)", async (coverage) => {
+    fetchMock.mockImplementation(async (axis: string) => ({
+      ...ungrouped, axis, named_clusters: coverage,
+      clusters: axis === "project" ? [{ key: "garden", label: "Garden", total: 1, open: 1 }] : ungrouped.clusters,
+    }));
+    act(() => root.render(<OverviewDigest />));
+    await flush();
+    expect(host.textContent).not.toContain(t("overview-digest.cluster_ungrouped"));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const project = [...host.querySelectorAll("button")].find((b) => b.textContent === t("overview-digest.axis_project"));
+    await act(async () => { project!.click(); });
+    expect(host.textContent).toContain("Garden");
+    expect(host.querySelector('[data-testid="digest-charts"]')).not.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    fetchMock.mockResolvedValue({ ...ungrouped, axis: "project" });
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        hubListeners.get("todos")?.forEach((listener) => listener());
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(host.textContent).not.toContain(t("overview-digest.clusters_title"));
+      expect(host.querySelector('[role="group"]')).toBeNull();
+      expect(host.querySelector('[data-testid="digest-charts"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the switch back to Category on an ungrouped legacy direction digest", async () => {
     act(() => root.render(<OverviewDigest />));
     await flush();
     fetchMock.mockResolvedValue({ axis: "direction", top_n: [], clusters: [{ key: "ungrouped", total: 3, open: 1 }] });
     const direction = [...host.querySelectorAll("button")].find((button) => button.textContent?.includes("方向"));
     await act(async () => { direction!.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(host.textContent).not.toContain(t("overview-digest.cluster_ungrouped"));
     expect(host.querySelector('[data-testid="digest-charts"]')).toBeNull();
+    const category = [...host.querySelectorAll("button")].find((b) => b.textContent === t("overview-digest.axis_category"));
+    fetchMock.mockResolvedValue(fixture);
+    await act(async () => { category!.click(); });
+    expect(host.textContent).toContain("Engineering");
   });
 
   it("renders acceptance as verification, not an owner decision, and keeps its to-do deep link", async () => {

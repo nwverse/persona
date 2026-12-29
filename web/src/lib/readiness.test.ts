@@ -10,10 +10,8 @@ import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "./manager-cho
 import { parseAPIError } from "./api-errors";
 import { providerName } from "./model-config";
 import { initI18n } from "../i18n";
-import {
-  actionLabel, blockingStep, claudeMissing, currentReadiness, readinessChanged, readinessPending, refreshReadiness, resetReadiness, retryWhileBlocked, claudeWorks, codedFailure, helpTopic, knownAction, passesBySelf, providersPath, runAction, sendLabel, turnErrorFix, type Readiness,
-  type ReadinessStep,
-} from "./readiness";
+import { actionLabel, blockingStep, currentReadiness, readinessChanged, readinessPending, refreshReadiness, resetReadiness, retryWhileBlocked, codedFailure, helpTopic, knownAction, providersPath, runAction, sendLabel, turnErrorFix, type Readiness, type ReadinessStep } from "./readiness";
+import { claudeMissing, claudeWorks, passesBySelf } from "./readiness-claude";
 
 const step = (id: string, state: string, o: Partial<ReadinessStep> = {}): ReadinessStep => ({ id, state, ...o });
 const ready = (mode: string, steps: ReadinessStep[], next: string | null = null): Readiness => ({
@@ -189,6 +187,30 @@ describe("turn errors", () => {
       expect(location.pathname + location.search).toBe(providersPath("team-relay"));
       runAction("connect_model", { launcher: "   ", onHelp: () => {} });
       expect(location.pathname + location.search).toBe(providersPath());
+    } finally {
+      history.replaceState(null, "", "/");
+    }
+  });
+
+  it("opens the Add Provider wizard for connect_model on built-in claude or missing launchers (#48913)", () => {
+    history.replaceState(null, "", "/");
+    try {
+      // Built-in `claude` (uninstalled or signed out) has no editable key; connecting a model opens ?add=1.
+      runAction("connect_model", { launcher: "claude", onHelp: () => {} });
+      expect(location.pathname + location.search).toBe("/settings?tab=models&add=1");
+      runAction("connect_model", { launcher: " Claude ", code: "not_logged_in", onHelp: () => {} });
+      expect(location.pathname + location.search).toBe("/settings?tab=models&add=1");
+      runAction("connect_model", { launcher: "claude", code: "claude_missing", onHelp: () => {} });
+      expect(location.pathname + location.search).toBe("/settings?tab=models&add=1");
+      // A removed custom launcher (`launcher_missing`) also opens ?add=1 instead of 404ing on its detail dialog.
+      runAction("connect_model", { launcher: "cc_gone", code: "launcher_missing", onHelp: () => {} });
+      expect(location.pathname + location.search).toBe("/settings?tab=models&add=1");
+      // Existing custom launchers keep scoped repair navigation (#7540).
+      runAction("connect_model", { launcher: "team-relay", code: "not_logged_in", onHelp: () => {} });
+      expect(location.pathname + location.search).toBe("/settings?tab=models&launcher=team-relay");
+      // edit_provider still targets the named provider directly.
+      runAction("edit_provider", { launcher: "team-relay", onHelp: () => {} });
+      expect(location.pathname + location.search).toBe("/settings?tab=models&launcher=team-relay");
     } finally {
       history.replaceState(null, "", "/");
     }

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // The site, read gently: one request at a time and at least requestGap apart (a burst gets a 429 from its
@@ -44,7 +46,7 @@ type site struct {
 	base string
 	http *http.Client
 
-	gate   sync.Mutex // one request at a time
+	gate   chan struct{} // one request at a time
 	last   time.Time
 	paused time.Time // no requests before this (after a 429)
 
@@ -58,7 +60,12 @@ type cached struct {
 }
 
 func newSite(base string) *site {
-	return &site{base: base, http: &http.Client{Timeout: 20 * time.Second}, cache: map[string]cached{}}
+	return &site{
+		base:  base,
+		http:  ext.NewSafeHTTPClient(20 * time.Second),
+		gate:  make(chan struct{}, 1),
+		cache: map[string]cached{},
+	}
 }
 
 // get reads path, from the cache when it is younger than fresh (fresh 0 reads it again). When the read fails
@@ -117,8 +124,18 @@ func (s *site) prune(now time.Time) {
 }
 
 func (s *site) fetch(ctx context.Context, path string) ([]byte, error) {
-	s.gate.Lock()
-	defer s.gate.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case s.gate <- struct{}{}:
+		defer func() { <-s.gate }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if time.Now().Before(s.paused) {
 		return nil, errRateLimited
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 
@@ -12,6 +13,22 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// A visitor's start on a runtime is sent only to a node that announced it for that runtime.
+func TestAVisitorsRuntimeNeedsItsOwnCapability(t *testing.T) {
+	older := proto.NodeInfo{Protocol: nodeproto.Version, Capabilities: []string{nodeproto.VisitorIsolation, nodeproto.VisitorBinding, nodeproto.VisitorGivenID}}
+	newer := older
+	newer.Capabilities = append(slices.Clone(older.Capabilities), nodeproto.VisitorOpencode)
+	for runtime, want := range map[string]string{"": "", "kiro": "", "hermes": "", "opencode": nodeproto.VisitorOpencode} {
+		p := map[string]any{"visitor": true, "visitor_runtime": runtime}
+		if got := proto.MissingVisitorCapability(older, p); got != want {
+			t.Errorf("%q on an older node lacks %q, want %q", runtime, got, want)
+		}
+		if got := proto.MissingVisitorCapability(newer, p); got != "" {
+			t.Errorf("%q on this node lacks %q", runtime, got)
+		}
+	}
+}
 
 func TestDevicesVisitorIsolationCapabilityGate(t *testing.T) {
 	// nodeHas fails closed for pre-handshake and older nodes, and allows nodes announcing VisitorIsolation.

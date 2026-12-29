@@ -48,16 +48,17 @@ type BuildDeps interface {
 	PSPane(shells ...string) bool
 
 	ValidModes(mode, effort string) error
-	ModeFlags(mode, effort string) string
 	PlanThenFlags(mode, then string) string
 
 	OmpKnownFile(id string) string
 	LocalInvocation(program string, q func(string) string) string
-	CodexLauncher(name string, q func(string) string) string
+	CodexLauncher(spec Launch, q func(string) string) string
 	CodexTaskFlags(text string, q func(string) string) string
 	WorkAgent(kind string) (name, program string, ok bool)
 	WorkAgentCommand(launcher, program, model, effort, mode string) string
 	WorkAgentResume(kind, cmd, id string) string
+	// VisitorCommand is command, which runs program, as it is typed for the visitor's session.
+	VisitorCommand(session, command, program string, q func(string) string) string
 	AgyPaneLauncherQ(launcher string, q func(string) string) string
 	AgyRuntimeModelEffort(launcher, model, effort string) (string, string)
 	HerdrAgentName(kind string) string
@@ -179,7 +180,7 @@ func ClaudeResumeArgv(d BuildDeps, spec Launch, id string) (argv []string, ok bo
 	if !ValidID(id) || d.ValidModes(spec.Mode, spec.Effort) != nil || d.ValidModes(spec.PlanThen, "") != nil {
 		return nil, false
 	}
-	args := "--resume " + id + d.ModeFlags(spec.Mode, spec.Effort) + d.PlanThenFlags(spec.Mode, spec.PlanThen)
+	args := "--resume " + id + ModeFlags(spec.Mode, spec.Effort) + d.PlanThenFlags(spec.Mode, spec.PlanThen)
 	return ResumeArgv(d, func(q func(string) string) string {
 		return d.WithHerdrAgent(ResumeHerdrAgent(d, "claude"),
 			WithVisitorEnv(d, WithDispatchReadonlyEnv(d, ClaudeCommandLine(d, spec, args, q), spec.DispatchReadonly), spec.Visitor))
@@ -234,7 +235,7 @@ func AgentResumeArgv(d BuildDeps, spec Launch, id string) (argv []string, ok boo
 	return ResumeArgv(d, func(q func(string) string) string {
 		if kind == "codex" {
 			return d.LocalInvocation(d.Bin(), q) + " codex-start --herdr-resume " +
-				d.CodexLauncher(spec.Launcher, q) + d.CodexTaskFlags(spec.TaskInstructions, q) + " resume " + id
+				d.CodexLauncher(spec, q) + d.CodexTaskFlags(spec.TaskInstructions, q) + " resume " + id
 		}
 		if _, program, ok := d.WorkAgent(kind); ok {
 			launcher := spec.Launcher
@@ -250,8 +251,11 @@ func AgentResumeArgv(d BuildDeps, spec Launch, id string) (argv []string, ok boo
 					effort = ""
 				}
 			}
-			return d.WithHerdrAgent(ResumeHerdrAgent(d, kind),
-				d.WorkAgentResume(kind, d.WorkAgentCommand(launcher, program, model, effort, spec.Mode), resumeID))
+			command := d.WorkAgentResume(kind, d.WorkAgentCommand(launcher, program, model, effort, spec.Mode), resumeID)
+			if spec.Visitor && kind == "pi" {
+				command = d.VisitorCommand(id, command, program, q)
+			}
+			return d.WithHerdrAgent(ResumeHerdrAgent(d, kind), command)
 		}
 		return d.WithHerdrAgent(ResumeHerdrAgent(d, kind),
 			d.LauncherQ(spec.Launcher, q)+d.CodexTaskFlags(spec.TaskInstructions, q)+" resume "+id)

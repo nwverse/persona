@@ -391,21 +391,14 @@ data class ExtensionNodeRuntime(
 )
 
 /**
- * What the program on computers asks for there: hosts it reaches, files outside its data directory, macOS's privacy
- * permissions, or to register agents through the computer's runtime socket.
+ * What the program on computers asks for there: hosts it reaches, files outside its data directory, or macOS's
+ * privacy permissions.
  */
 @Serializable
 data class ExtensionNodePermissions(
     val network: List<String>? = null,
     val files: Boolean? = null,
     @SerialName("macos_privacy") val macosPrivacy: Boolean? = null,
-    /**
-     * Its program is an agent runtime that connects to this computer's node: the node creates a private 0600 relay
-     * socket in the program's run directory and points PERSONA_RUNTIME_SOCKET at it, forwarding only to the node's
-     * runtime.sock. The program must have a legal node.command. Without a signed relay ticket it is confined to an
-     * extension-namespaced runtime id and cannot claim a built-in family.
-     */
-    @SerialName("agent_runtimes") val agentRuntimes: Boolean? = null,
 )
 
 @Serializable
@@ -1321,7 +1314,11 @@ data class ExtensionRepositoryProviderItem(
     val name: String = "",
     /**
      * The exact host names whose addresses it reads (code.example.com): lowercase, no scheme, port, path or wildcard,
-     * not an IP address, and not a host the built-in GitHub and GitLab read.
+     * not an IP address. The hosts the built-in GitHub and GitLab read are only for the extensions github and gitlab,
+     * from the official market (the hub checks its signature). config:<field> is the host of the https address the
+     * user writes in configuration field <field> (format uri, no default, also in permissions.network): one that is
+     * reserved or that another extension claims is not saved, and changing the address deletes the extension's
+     * secrets and switches it off until the user turns it on again. Hubs before it refuse the manifest.
      */
     val hosts: List<String> = emptyList(),
     /**
@@ -2005,6 +2002,12 @@ data class ExtensionConnectorItem(
     @SerialName("agent_tools") val agentTools: List<String>? = null,
     val unlisted: List<String>? = null,
     @SerialName("confirm_always") val confirmAlways: List<String>? = null,
+    /**
+     * Action argument names holding an absolute path on the hub machine (for example "image" or "file"). When the
+     * connector runs in the extension sandbox, the hub validates that host file and relays only it into the extension
+     * data directory, which the sandbox mounts at the same path. At most 4 flat argument names.
+     */
+    @SerialName("local_file_args") val localFileArgs: List<String>? = null,
     /**
      * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
      * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
@@ -4166,7 +4169,8 @@ object ExtensionLarkTokenTypeSerializer : KSerializer<ExtensionLarkTokenType> {
 /**
  * lark_tokens.tenant's parameters: the app whose tenant access token the hub needs now (it keeps the answer until
  * expires_in runs out, then asks again). Only the manager calls it. domain is the open platform's base URL the hub
- * calls with the token: https://open.feishu.cn, https://open.larksuite.com or a private deployment's.
+ * calls with the token: https://open.feishu.cn/ or https://open.larksuite.com/ for the public endpoints, or a private
+ * deployment URL.
  */
 @Serializable
 data class ExtensionLarkTenantTokenParams(

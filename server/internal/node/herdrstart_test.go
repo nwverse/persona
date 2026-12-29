@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -262,15 +263,15 @@ func TestHerdrServerOfACustomDataDirIsItsOwn(t *testing.T) {
 		t.Fatalf("default alive %v, custom alive %v", herdrAlive(context.Background(), def.Socket), herdrAlive(context.Background(), a.Socket))
 	}
 	// What the server of the custom directory starts with.
-	env := withHerdrSession(herdrServerEnv(append(os.Environ(), "ANTHROPIC_API_KEY=sk-test"), "/bin/sh", nil), a.Session)
+	env := termherdr.WithSession(termherdr.ServerEnv(append(os.Environ(), "ANTHROPIC_API_KEY=sk-test"), "/bin/sh", nil), a.Session)
 	if !slices.Contains(env, "HERDR_SESSION="+a.Session) || slices.Contains(env, "ANTHROPIC_API_KEY=sk-test") {
 		t.Fatalf("server env %q", env)
 	}
-	if got := withHerdrSession([]string{"HOME=/h"}, ""); !slices.Equal(got, []string{"HOME=/h"}) {
+	if got := termherdr.WithSession([]string{"HOME=/h"}, ""); !slices.Equal(got, []string{"HOME=/h"}) {
 		t.Fatalf("default server env changed: %q", got)
 	}
 	for _, own := range []string{"HERDR_SESSION=mine", "HERDR_SOCKET_PATH=/s/h.sock"} { // what the user set stands
-		if got := withHerdrSession([]string{own}, a.Session); !slices.Equal(got, []string{own}) {
+		if got := termherdr.WithSession([]string{own}, a.Session); !slices.Equal(got, []string{own}) {
 			t.Fatalf("%s overridden: %q", own, got)
 		}
 	}
@@ -281,9 +282,9 @@ func TestHerdrAtNodeStartWaitsForTheHub(t *testing.T) {
 	n, _ := downHerdrNode(t)
 	fl := &fakeLaunch{}
 	withLaunchHerdr(t, fl)
-	prev := herdrStartWait
-	herdrStartWait = time.Hour
-	t.Cleanup(func() { herdrStartWait = prev })
+	prev := termherdr.StartWait
+	termherdr.StartWait = time.Hour
+	t.Cleanup(func() { termherdr.StartWait = prev })
 	done := make(chan struct{})
 	go func() { n.herdrAtStart(context.Background()); close(done) }()
 	// A hub that never answers leaves the start blocked until its timeout; no fixed sleep is needed to check this.
@@ -302,7 +303,7 @@ func TestHerdrAtNodeStartWaitsForTheHub(t *testing.T) {
 	}
 
 	n2, _ := downHerdrNode(t)
-	herdrStartWait = 10 * time.Millisecond // an older hub never says: on
+	termherdr.StartWait = 10 * time.Millisecond // an older hub never says: on
 	n2.herdrAtStart(context.Background())
 	if fl.starts.Load() != 1 {
 		t.Fatalf("%d starts", fl.starts.Load())

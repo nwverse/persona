@@ -15,7 +15,4 @@ type Request = requestType
 type BackfillFile = backfillFile
 type Limiter = limiter
 type LimitedReader = limitedReader
-type OpencodeQuery = opencodeQuery
-type ResplitStatus = resplitStatus
-type GitPlace = gitPlace
 type HostPorts = hostPorts

@@ -54,6 +54,8 @@ data class PlanTask(
     val permission: String? = null,
     /** Read-only permission deferral metadata returned when a batch plan partially starts. */
     @SerialName("permission_deferred") val permissionDeferred: Boolean? = null,
+    /** Settled without a start: the owner dropped this task or existing work covers it. Read-only. */
+    val skipped: Boolean? = null,
     @SerialName("permission_confirmation") val permissionConfirmation: TaskPermissionPreview? = null,
     @SerialName("native_permission") val nativePermission: String? = null,
     val readonly: Boolean? = null,
@@ -61,6 +63,13 @@ data class PlanTask(
     @SerialName("todo_id") val todoId: String? = null,
     /** Hub to-do write high-water mark when this task acquired [todoId]; absent from older hubs. */
     @SerialName("todo_write_seq") val todoWriteSeq: Long? = null,
+    /**
+     * The to-do this task carries on in or runs on instead of a new one, and the id the hub kept for the one it makes.
+     * All three stay when a later plan carries that to-do on and the hub clears [todoId] (#11854). Read-only.
+     */
+    val continues: String? = null,
+    @SerialName("reuse_todo") val reuseTodo: String? = null,
+    @SerialName("reserved_todo_id") val reservedTodoId: String? = null,
     val error: String? = null,
     /** Why the start failed; its arguments carry a launcher name or a terminal question. */
     @SerialName("error_code") val errorCode: String? = null,
@@ -136,7 +145,7 @@ data class TaskPlan(
 ) {
     /** True when a started plan still holds tasks deferred by a partial permission start. */
     val hasDeferredTasks: Boolean
-        get() = state == "started" && tasks.any { it.permissionDeferred == true && it.todoId.isNullOrBlank() }
+        get() = state == "started" && tasks.any { it.permissionDeferred == true }
 
     /** True while a plan is open or still has deferred tasks waiting for confirmation on this card. */
     val isPendingStart: Boolean
@@ -144,7 +153,11 @@ data class TaskPlan(
 
     /** Number of tasks waiting to start on this plan card. */
     val pendingTaskCount: Int
-        get() = if (state == "open") tasks.size else tasks.count { it.permissionDeferred == true && it.todoId.isNullOrBlank() }
+        get() = if (state == "open") tasks.size else tasks.count { it.permissionDeferred == true }
+
+    /** The tasks a started plan dispatched. A deferred or skipped task can name a to-do of another plan. */
+    val dispatchedTasks: List<PlanTask>
+        get() = tasks.filter { it.permissionDeferred != true && it.skipped != true }
 }
 
 /** A message card's reply that went out: when, and what it said. */
@@ -311,6 +324,8 @@ data class Todo(
     @WireTime @SerialName("seen_at") val seenAt: String? = null,
     /** Why the task's agent did not start (#1077): the hub ended the todo with it; "Retry" clears it (#1396). */
     @SerialName("start_error") val startError: String? = null,
+    /** Authoritative superseded state for this failed start; absent from older managers. */
+    @SerialName("failed_start_superseded") val failedStartSuperseded: Boolean? = null,
     /** Opened from the main conversation while "Notify main-chat tasks only in the main chat" was on (#1731): not in the to-dos badge. */
     val quiet: Boolean = false,
     val agents: List<TodoAgent> = emptyList(),
@@ -338,6 +353,8 @@ data class Todo(
     /** An open task whose latest review waits on the owner: that review's time, and the owner's Don't handle for exactly
      *  that review (web #4874, docs/protocol/protocol.md `GET /api/v1/todos`); null otherwise and from an older hub. */
     @SerialName("decision_review") val decisionReview: DecisionReview? = null,
+    /** A decision the owner put off on the hub (`decision_later`); null on older hubs or when not deferred. */
+    @SerialName("decision_later") val decisionLater: TodoDecisionLater? = null,
     @SerialName("pr_url") val prUrl: String? = null,
     @SerialName("pr_status") val prStatus: TodoPRStatus? = null,
     @SerialName("other_prs") val otherPrs: List<TodoPRStatus>? = null,
@@ -461,6 +478,15 @@ data class TodoOrphaned(val reason: String? = null, @WireTime val since: String?
 data class DecisionReview(
     @WireTime @SerialName("review_at") val reviewAt: String? = null,
     @SerialName("dismissal_id") val dismissalId: String? = null,
+)
+
+/** A decision the owner put off on the hub (`decision_later` on a task row): the round it covers and when it returns.
+ *  Null on older hubs and once the round changed. */
+@Serializable
+data class TodoDecisionLater(
+    @WireTime @SerialName("round_at") val roundAt: String? = null,
+    @WireTime @SerialName("later_until") val laterUntil: String? = null,
+    val receipt: String? = null,
 )
 
 /**
@@ -888,8 +914,12 @@ object PlanTaskSerializer : WireSerializer<PlanTask>(PlanTask.generatedSerialize
             resolved = null,
             dispatch = null,
             todoWriteSeq = null,
+            continues = null,
+            reuseTodo = null,
+            reservedTodoId = null,
             prerequisites = null,
             permissionDeferred = null,
+            skipped = null,
             permissionConfirmation = null,
             nativePermission = null,
             rolePipeline = null,

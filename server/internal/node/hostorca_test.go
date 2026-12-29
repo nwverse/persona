@@ -23,7 +23,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
-	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
@@ -58,6 +59,8 @@ func isolateNodeTestHome() (string, func()) {
 		panic(err)
 	}
 	codexhome.RemoveStaleTempDirs(dir, "cxbus", time.Now())
+	// Homes left by killed runs (test timeout, SIGKILL) never reach the exit cleanup; sweep those older than a day.
+	codexhome.RemoveStaleTempDirs(dir, "persona-node-test-home-", time.Now())
 	if resolved, err := filepath.EvalSymlinks(home); err == nil {
 		home = resolved
 	}
@@ -80,11 +83,25 @@ func isolateNodeTestHome() (string, func()) {
 	return home, func() { _ = os.RemoveAll(home) }
 }
 
+// nodeTestHomeCleanup removes this process's throw-away home. Test helper processes (fake CLIs, adapters, plugins)
+// call os.Exit from inside m.Run, which skips the cleanup TestMain runs after m.Run returns; exitNodeTest runs the
+// closure first so those processes do not leave a persona-node-test-home-* directory behind (#40717). It is a no-op
+// for partition/child processes that inherited the marker and reuse the parent's home.
+var nodeTestHomeCleanup func()
+
+func exitNodeTest(code int) {
+	if nodeTestHomeCleanup != nil {
+		nodeTestHomeCleanup()
+	}
+	os.Exit(code)
+}
+
 func TestMain(m *testing.M) {
 	if len(os.Args) == 2 && (os.Args[1] == "mcp" || os.Args[1] == "readonly-reports-mcp-test") {
 		os.Exit(runReadonlyReportsMCP())
 	}
 	_, cleanupHome := isolateNodeTestHome()
+	nodeTestHomeCleanup = cleanupHome
 	code, done := nodeTestModes()
 	if !done {
 		// A plain run of the whole package: its tests in concurrent processes of this binary (partition_test.go, #5734).
@@ -152,7 +169,7 @@ func nodeTestModes() (code int, done bool) {
 	}
 	if os.Getenv("GO_WANT_FAKE_CURSOR_ACP") == "1" { // fake cursor-agent acp before TestMain unsets PERSONA_HOME
 		runFakeCursorACPServer()
-		os.Exit(0)
+		exitNodeTest(0)
 	}
 	if os.Getenv("NODE_TEST_PREFLIGHT") == "1" { // the test binary as the preflight's child (preflight_test.go)
 		// NODE_TEST_PREFLIGHT_SLOW: start that much later, as on a busy machine; NODE_TEST_PREFLIGHT_STARTED: a file
@@ -233,12 +250,6 @@ func nodeTestMain(m *testing.M) int {
 	// (herdrstart_windows.go): a restored pane runs herdrPaneShell's shell, as on macOS and Linux. A test that wants
 	// Windows' sets it (withWindowsRestore).
 	herdrRestoreShells = func(string) []string { return []string{herdrPaneShell()} }
-	// A send looks at the box once after typing and confirms nothing: most fakes never write what was typed into the
-	// transcript, and would wait out the window (#6428). sendconfirm_test.go turns it on (withSubmitWindow).
-	submitWindow = 0
-	// A Codex send goes in through the host's prompt on every system the tests run on: on Windows it would wait for a
-	// box that most fakes never draw (codex_windows_send.go). codex_windows_send_test.go turns it on.
-	codexWaitsForPaste = func() bool { return false }
 	return m.Run()
 }
 
@@ -268,10 +279,10 @@ func TestOrcaListsClaudeTerminals(t *testing.T) {
 		orcarttest.Agent("tab1:leaf2", "claude", "waiting"),
 		orcarttest.Agent("tab2:leaf4", "claude", "done"),
 	))
-	procs.set("tab1:leaf1", orcaProc{pid: 4242, agent: "claude"})
-	procs.set("tab1:leaf2", orcaProc{pid: 4343, agent: "claude"})
-	procs.set("tab2:leaf3", orcaProc{pid: 4444, agent: "claude"})
-	procs.set("tabR:leafR", orcaProc{pid: 4545, agent: "claude"}) // cannot happen, but must not matter
+	procs.set("tab1:leaf1", orca.NewProc(4242, "claude", "", time.Time{}, ""))
+	procs.set("tab1:leaf2", orca.NewProc(4343, "claude", "", time.Time{}, ""))
+	procs.set("tab2:leaf3", orca.NewProc(4444, "claude", "", time.Time{}, ""))
+	procs.set("tabR:leafR", orca.NewProc(4545, "claude", "", time.Time{}, "")) // cannot happen, but must not matter
 
 	list := listSessions(t, n)
 	m := byID(list)
@@ -313,8 +324,8 @@ func TestOrcaListsClaudeTerminals(t *testing.T) {
 // hostorca_sendbox_test.go), checks the claude is in front, pastes the text (our own bracketed paste, no enter), checks
 // again and submits with a separate carriage return; nothing after.
 func TestOrcaSendChecksForADialogThenPrompts(t *testing.T) {
-	withSubmitGrace(t, 50*time.Millisecond)
 	n, o, _ := orcaSession(t)
+	n.claudeTiming.Grace = 50 * time.Millisecond
 	o.SetScreen("term_1", orcaClaudeScreen(orcaManualFooter))
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "hello"}); err != nil {
 		t.Fatal(err)
@@ -371,7 +382,7 @@ func TestOrcaSendsToForegroundTraeCLI(t *testing.T) {
 			setProcess := func(state string) {
 				args := fmt.Sprintf("%d %s 01:00 %s", pid, state, command)
 				env := fmt.Sprintf("%d %s ORCA_PANE_KEY=%s", pid, command, pane)
-				procs.set(pane, parseOrcaPSEnv(env, parseOrcaPSArgs(args, time.Now()), nil)[pane]...)
+				procs.set(pane, orca.ParsePSEnv(env, orca.ParsePSArgs(args, time.Now()), nil)[pane]...)
 			}
 			setProcess("S+")
 			if s := byID(listSessions(t, n))[threadMain]; s.Agent != traexAgent || s.PaneID != "orca:"+pane {
@@ -430,16 +441,14 @@ func TestOrcaSendsToForegroundAgy(t *testing.T) {
 	setProcess := func(state string) {
 		args := fmt.Sprintf("%d %s 01:00 %s", pid, state, command)
 		env := fmt.Sprintf("%d %s ORCA_PANE_KEY=%s", pid, command, pane)
-		procs.set(pane, parseOrcaPSEnv(env, parseOrcaPSArgs(args, time.Now()), nil)[pane]...)
+		procs.set(pane, orca.ParsePSEnv(env, orca.ParsePSArgs(args, time.Now()), nil)[pane]...)
 	}
 	setProcess("S+")
 	if r := n.hookReport(paneID, "PreInvocation", agyTestID); r["ok"] != true {
 		t.Fatalf("hook report refused: %v", r)
 	}
-	n.mu.Lock() // older than agyReportGrace: only a pane listed as running agy keeps it
-	r := n.agyReports[paneID]
-	r.at = time.Now().Add(-time.Minute)
-	n.agyReports[paneID] = r
+	n.mu.Lock() // older than panes.AgyReportGrace: only a pane listed as running agy keeps it
+	seedAgyReport(n, paneID, panes.NewAgyReport(agyTestID, "", "PreInvocation", time.Now().Add(-time.Minute)))
 	n.mu.Unlock()
 
 	paneRow := otherSession(host.Agent{Agent: agyAgent, PaneID: paneID})
@@ -583,7 +592,7 @@ func TestOrcaKeysAndText(t *testing.T) {
 }
 
 // A colored screen read gets the plain rows (CRLF-ended like colored ones); "recent" asks for Orca's output tail
-// first (hostorca_scrollback.go), and reads the screen when Orca answers with the screen (nothing above it).
+// first (hostorca_launch.go), and reads the screen when Orca answers with the screen (nothing above it).
 func TestOrcaScreenIsPlain(t *testing.T) {
 	n, o, _ := orcaSession(t)
 	o.SetScreen("term_1", "line one\nline two\n")
@@ -689,7 +698,7 @@ func TestOrcaAbsentOrGone(t *testing.T) {
 	writeClaudePID(t, home, 4242, sidB)
 	writeTranscript(t, home, orcaCwd, sidB, time.Now().Add(-time.Minute), `{"type":"custom-title","customTitle":"x"}`)
 	o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "claude"))
-	procs.set("tab1:leaf1", orcaProc{pid: 4242, agent: "claude"})
+	procs.set("tab1:leaf1", orca.NewProc(4242, "claude", "", time.Time{}, ""))
 	if err := n.refreshHosts(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -759,7 +768,7 @@ func TestOrcaEngineUse(t *testing.T) {
 	o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "claude"))
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "", orcarttest.Agent("tab1:leaf1", "claude", "working")))
 	procs := &fakeProcs{}
-	procs.set("tab1:leaf1", orcaProc{pid: 4242, agent: "claude"})
+	procs.set("tab1:leaf1", orca.NewProc(4242, "claude", "", time.Time{}, ""))
 	old := orcaScan
 	orcaScan = procs.scan
 	t.Cleanup(func() { orcaScan = old })
@@ -782,26 +791,6 @@ func TestOrcaEngineUse(t *testing.T) {
 	}
 	if _, ok := n.agent(sidB); ok {
 		t.Error("Orca's session kept after switching back")
-	}
-}
-
-func TestHookPaneOrca(t *testing.T) {
-	env := func(kv map[string]string) func(string) string { return func(k string) string { return kv[k] } }
-	for _, c := range []struct {
-		env  map[string]string
-		want string
-	}{
-		{map[string]string{"ORCA_PANE_KEY": "tab1:leaf1"}, "orca:tab1:leaf1"},
-		{map[string]string{"ORCA_AGENT_PANE": "tab1:leaf1"}, "orca:tab1:leaf1"},
-		{map[string]string{"HERDR_PANE_ID": "w1:p2", "ORCA_PANE_KEY": "tab1:leaf1"}, "w1:p2"},
-		{map[string]string{"HC_TERMINAL_ID": "t7", "ORCA_PANE_KEY": "tab1:leaf1"}, "herdr-core:t7"},
-	} {
-		if got := nodeclient.HookPane(env(c.env)); got != c.want {
-			t.Errorf("%v: HookPane = %q, want %q", c.env, got, c.want)
-		}
-	}
-	if r := host.ParsePane("orca:tab1:leaf1"); r != (host.PaneRef{Kind: host.Orca, ID: "tab1:leaf1"}) {
-		t.Errorf("ParsePane = %+v", r)
 	}
 }
 
@@ -1036,8 +1025,8 @@ func TestOrcaStatusFallbackAndStaleRows(t *testing.T) {
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "", old))
 	o.SetAgentStatus("term_1", true, "permission")
 	o.SetAgentStatus("term_2", true, "idle")
-	procs.set("tab1:leaf1", orcaProc{pid: 4242, agent: "claude", start: time.Now().Add(-time.Minute)})
-	procs.set("tab2:leaf2", orcaProc{pid: 4343, agent: "claude", start: time.Now().Add(-time.Minute)})
+	procs.set("tab1:leaf1", orca.NewProc(4242, "claude", "", time.Now().Add(-time.Minute), ""))
+	procs.set("tab2:leaf2", orca.NewProc(4343, "claude", "", time.Now().Add(-time.Minute), ""))
 	m := byID(listSessions(t, n))
 	if m[sidA].Status != proto.StatusBlocked || m[sidB].Status != proto.StatusDone {
 		t.Errorf("states %s %s", m[sidA].Status, m[sidB].Status)
@@ -1092,23 +1081,28 @@ func TestOrcaPollingCost(t *testing.T) {
 
 // A hook reporting an Orca pane is bound only on a machine whose engine is Orca; a herdr machine stays as it was.
 func TestOrcaHookPaneBinding(t *testing.T) {
+	const pane = "orca:tab1:leaf1"
 	n, _, _ := herdrNode(t)
 	_, _ = hubPipe(t, n), 0
-	in, _ := json.Marshal(hookInput{SessionID: wireids.SessionID(sidA), HookEventName: "Notification"})
-	_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: in, Pane: "orca:tab1:leaf1"})
-	n.mu.Lock()
-	_, bound := n.panes["orca:tab1:leaf1"]
-	n.mu.Unlock()
-	if bound {
+	hook := func(id string) {
+		in, _ := json.Marshal(hookInput{SessionID: wireids.SessionID(id), HookEventName: "Notification"})
+		_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: in, Pane: pane})
+	}
+	if hook(sidA); boundTo(n, pane) != "" {
 		t.Error("an Orca pane bound on a herdr machine")
 	}
 	n.eng.name = proto.EngineOrca
-	_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: in, Pane: "orca:tab1:leaf1"})
-	n.mu.Lock()
-	_, bound = n.panes["orca:tab1:leaf1"]
-	n.mu.Unlock()
-	if !bound {
+	if hook(sidA); boundTo(n, pane) != sidA {
 		t.Error("an Orca pane not bound on an Orca machine")
+	}
+	receipt := func() bool { st, _ := n.state.get(sidA); return st.OrcaTerminal != nil }
+	n.state.put(sidA, sessionState{Pane: pane, OrcaTerminal: &orcaTerminalOwner{}})
+	token := bindReadonlyReport(t, n, pane, sidA)
+	if hook(sidA); !receipt() || !n.readonlyReports.Make().Has(token) {
+		t.Error("a repeated hook ended the pane's grant or its terminal receipt")
+	}
+	if hook(sidB); receipt() || n.readonlyReports.Make().Has(token) {
+		t.Error("another session's hook left the pane's old grant or terminal receipt")
 	}
 }
 
@@ -1125,7 +1119,7 @@ func TestOrcaChildWorktreeNamesItsParent(t *testing.T) {
 	self := orcarttest.Worktree("repo::/code/self", "/code/self", "refs/heads/self")
 	self["parentWorktreeId"] = "repo::/code/self"
 	o.SetWorktrees(parent, child, self)
-	procs.set("tab1:leaf1", orcaProc{pid: 4242, agent: "claude"})
+	procs.set("tab1:leaf1", orca.NewProc(4242, "claude", "", time.Time{}, ""))
 
 	if s := byID(listSessions(t, n))[sidA]; s.SpaceID != "repo::"+orcaCwd || s.ParentSpaceID != "repo::/code/main" {
 		t.Errorf("child session: space %q parent %q", s.SpaceID, s.ParentSpaceID)
@@ -1196,10 +1190,10 @@ func TestOrcaWorkersFoldUnderTheirCoordinator(t *testing.T) {
 		stale,
 	))
 	for i, pane := range []string{"tab1:leaf1", "tab2:leaf2", "tab2:leaf3", "tab3:leaf4", "tab4:leaf5"} {
-		procs.set(pane, orcaProc{pid: 5000 + i, agent: "claude"})
+		procs.set(pane, orca.NewProc(5000+i, "claude", "", time.Time{}, ""))
 	}
 	// Started after the row was last updated (updatedAt 1): the row is the earlier agent's.
-	procs.set("tab5:leaf6", orcaProc{pid: 5005, agent: "claude", start: time.Now()})
+	procs.set("tab5:leaf6", orca.NewProc(5005, "claude", "", time.Now(), ""))
 
 	m := byID(listSessions(t, n))
 	type place struct {

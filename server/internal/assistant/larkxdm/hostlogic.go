@@ -23,11 +23,17 @@ func newGuestSessionID() string {
 // GuestSessionEntry is the minimal guest-book projection needed to verify narrow DM session ownership and
 // runtime session-ID adoption without coupling larkxdm to the meetingsession package.
 type GuestSessionEntry struct {
-	MachineID      string
-	Kind           string
-	LarkxDM        string
-	RuntimeSession string
-	Tools          []string
+	machineID      string
+	kind           string
+	larkxDM        string
+	runtimeSession string
+	tools          []string
+}
+
+// NewGuestSessionEntry is the guest book's record of a session of kind on machine: the DM it answers (key), the id its
+// runtime took on ("" for none) and the tools it was given.
+func NewGuestSessionEntry(machine, kind, key, runtimeSession string, tools []string) GuestSessionEntry {
+	return GuestSessionEntry{machineID: machine, kind: kind, larkxDM: key, runtimeSession: runtimeSession, tools: tools}
 }
 
 // GuestSessionLookup reads one guest-book entry by session ID.
@@ -58,10 +64,10 @@ func KnowsGuestSession(key, requestSession, session string, lookup GuestSessionL
 	if lookup == nil {
 		return false
 	}
-	if rec, ok := lookup(requestSession); ok && SessionMatches(key, requestSession, session, rec.Kind, rec.LarkxDM, rec.RuntimeSession) {
+	if rec, ok := lookup(requestSession); ok && SessionMatches(key, requestSession, session, rec.kind, rec.larkxDM, rec.runtimeSession) {
 		return true
 	}
-	if rec, ok := lookup(session); ok && SessionMatches(key, session, requestSession, rec.Kind, rec.LarkxDM, rec.RuntimeSession) {
+	if rec, ok := lookup(session); ok && SessionMatches(key, session, requestSession, rec.kind, rec.larkxDM, rec.runtimeSession) {
 		return true
 	}
 	return false
@@ -76,10 +82,10 @@ func GuestRuntimeAdopted(machine, key, placeholderID, runtimeID string, tools []
 	placeholder, pOK := lookup(placeholderID)
 	runtimeRec, rOK := lookup(runtimeID)
 	return pOK && rOK &&
-		placeholder.MachineID == machine && placeholder.Kind == GuestKind && placeholder.LarkxDM == key &&
-		placeholder.RuntimeSession == runtimeID && slices.Equal(placeholder.Tools, tools) &&
-		runtimeRec.MachineID == machine && runtimeRec.Kind == GuestKind && runtimeRec.LarkxDM == key &&
-		runtimeRec.RuntimeSession == "" && slices.Equal(runtimeRec.Tools, tools)
+		placeholder.machineID == machine && placeholder.kind == GuestKind && placeholder.larkxDM == key &&
+		placeholder.runtimeSession == runtimeID && slices.Equal(placeholder.tools, tools) &&
+		runtimeRec.machineID == machine && runtimeRec.kind == GuestKind && runtimeRec.larkxDM == key &&
+		runtimeRec.runtimeSession == "" && slices.Equal(runtimeRec.tools, tools)
 }
 
 // AuditPayload builds the metadata-only audit params for the manager.
@@ -96,14 +102,15 @@ const (
 )
 
 // SendPayload builds the channel send params for a reviewed DM answer or the one-time hold notice. The class picks a
-// distinct ref so the extension's per-ref send ledger never collapses the placeholder into the approved draft; the
-// extension resolves the visitor chat from reply_to (the original guest request id).
+// distinct ref so the extension's per-ref send ledger never collapses the placeholder into the approved draft. The
+// channel is intentionally omitted: the manager resolves it from the receive-time source (or the sole policy after a
+// restart) and refuses an ambiguous source.
 func SendPayload(chatID, requestID, text, class string) map[string]any {
 	ref := "larkxdm:" + requestID
 	if class == SendClassHoldNotice {
 		ref = "larkxdm-hold:" + requestID
 	}
-	return map[string]any{"channel": "larkx", "ref": ref, "text": text,
+	return map[string]any{"ref": ref, "text": text,
 		"kind": "answer", "reply_to": requestID}
 }
 

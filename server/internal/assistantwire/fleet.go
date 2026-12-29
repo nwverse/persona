@@ -185,6 +185,10 @@ type FleetSessions struct {
 	Sessions  []proto.Session   `json:"sessions"`
 	Muted     []string          `json:"muted,omitempty"`
 	Spaces    []FleetSpace      `json:"spaces,omitempty"`
+	// Incomplete is true when the machine's physical session list is missing one or more sources (such as an unlisted
+	// runtime or unavailable Codex home). Hubs merge listed rows without evicting previously known sessions until a
+	// complete snapshot arrives.
+	Incomplete bool `json:"incomplete,omitempty"`
 	// TodosTold are the to-dos of these rows and of the computer's pending cards that extensions may be told of by name,
 	// by id in order. Any other is not named to them, and none is when a manager does not say.
 	TodosTold []wireids.TodoID `json:"todos_told,omitempty"`
@@ -231,10 +235,12 @@ type FleetSpace struct {
 	Key   string `json:"key"`
 }
 
-// FleetArchived is EventFleetArchived's params: all of the machine's archived rows, replacing the ones told before.
+// FleetArchived is EventFleetArchived's params: all of the machine's archived rows, replacing the ones told before
+// unless Incomplete is true, in which case the hub merges listed rows without evicting previously known archived rows.
 type FleetArchived struct {
-	MachineID wireids.MachineID `json:"machine_id"`
-	Sessions  []proto.Session   `json:"sessions"`
+	MachineID  wireids.MachineID `json:"machine_id"`
+	Sessions   []proto.Session   `json:"sessions"`
+	Incomplete bool              `json:"incomplete,omitempty"`
 }
 
 // FleetInteraction is EventFleetInteraction's params.
@@ -461,7 +467,11 @@ type FleetItem struct {
 	Progress             *FleetProgress `json:"progress,omitempty"`
 	Interaction          string         `json:"interaction,omitempty"`          // what "Allow" / "Deny" / "Approve" resolve
 	InteractionCreatedAt string         `json:"interactionCreatedAt,omitempty"` // exact occurrence those buttons displayed
-	Since                float64        `json:"since,omitempty"`
+	// AllowBlocked withholds quick Allow / Approve on the Live Activity because the card needs in-app input or
+	// full-card review (apple/Shared/FleetState.swift allowBlocked; Interaction.requiresInput). The interaction id
+	// stays for review-gated cards so permission rows keep Deny; omitted when false.
+	AllowBlocked bool    `json:"allowBlocked,omitempty"`
+	Since        float64 `json:"since,omitempty"`
 }
 
 // FleetProgress is a background workflow's agents done of those it started so far, as Detail prints them ("169/185"):

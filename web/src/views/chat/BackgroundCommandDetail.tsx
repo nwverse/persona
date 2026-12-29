@@ -4,6 +4,7 @@ import { apiBlob, credentialOwner, enc, errorText, getToken, isAbort, subscribeC
 import { boundedBlobReader } from "../../lib/bounded-blob";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { composing } from "../../lib/send-history";
+import { overlayAbove } from "../../lib/overlay-open";
 import { getSession, useStore } from "../../lib/store";
 import { backgroundDurationMs, backgroundStatus, backgroundTitle } from "../../lib/task-more";
 import type { BackgroundTask } from "../../lib/types";
@@ -132,8 +133,7 @@ export function BackgroundCommandDetail({ mid, sid, cwd, task, running, focus, o
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-bg-command-detail={task.id} onKeyDown={event => {
       if (event.key === "Escape" && composing(event.nativeEvent)) { event.stopPropagation(); return; }
-      if (event.key !== "Escape" || event.defaultPrevented
-        || document.querySelector("[role=menu],[role=dialog]")) return;
+      if (event.key !== "Escape" || event.defaultPrevented || overlayAbove(event.currentTarget)) return;
       event.preventDefault(); event.stopPropagation(); back();
     }}>
       <div ref={bar} className="flex shrink-0 items-center gap-1.5 border-b border-line px-2 py-1.5">

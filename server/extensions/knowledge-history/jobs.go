@@ -26,19 +26,18 @@ func (s *Driver) JobSnapshots(ctx context.Context) []bgjobwire.JobSnapshot {
 	lease, _ := readLease(data)
 	stop, stopped := readStop(e)
 	sel := e.Selection()
-	d := historyDriver{data: data}
 	out := make([]bgjobwire.JobSnapshot, 0, len(cfg.Sources))
 	for _, src := range cfg.Sources {
 		if ctx.Err() != nil {
 			return nil
 		}
-		why, p := d.historyBlock(src, nil, e, sel)
+		why, p := historyBlock(data, src, nil, e, sel)
 		st := status[src.Name]
 		// Without connector metadata historyBlock only proves that the listed
 		// chats finished. A terminal observation stops the watcher permanently.
 		now := time.Now()
 		j := jobSnapshot(why, st, stopped, lease.Heartbeat, now, stop)
-		if j.State == bgjobwire.StateCompleted && anchorsPending(data, src.Name, p, sel) {
+		if j.State == bgjobwire.StateCompleted && anchorsPending(e, src.Name, p, sel) {
 			j = jobSnapshot("", st, stopped, lease.Heartbeat, now, stop)
 		}
 		j.JobKey = src.Name
@@ -50,10 +49,11 @@ func (s *Driver) JobSnapshots(ctx context.Context) []bgjobwire.JobSnapshot {
 	return out
 }
 
-func anchorsPending(data, source string, p Plan, sel Rules) bool {
-	if p == nil || sel == nil {
+func anchorsPending(e Assets, source string, p Plan, sel Rules) bool {
+	if e == nil || p == nil || sel == nil {
 		return false
 	}
+	data := e.DataDir()
 	personal := false
 	for _, r := range planReading(p, sel) {
 		if !r.need.Whole {
@@ -67,11 +67,16 @@ func anchorsPending(data, source string, p Plan, sel Rules) bool {
 	}
 	// The loader synthesizes an unfinished cache for a missing file. Sources
 	// without anchor search may never create one.
-	if _, err := os.Stat(historyAnchorsPath(data, source)); errors.Is(err, os.ErrNotExist) {
+	path := historyAnchorsPath(data, source)
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		defaultAnchorSummaryCache.invalidate(path)
 		return false
 	}
 	summary, err := loadHistoryAnchorsSummary(data, source)
 	if err != nil || !summary.Done {
+		return true
+	}
+	if u.Read && u.Days > 0 && !summary.since().IsZero() && !summary.covers(e.CutoffFor(u.Days)) {
 		return true
 	}
 	return u.Read && len(summary.unlistedChats(p)) > 0

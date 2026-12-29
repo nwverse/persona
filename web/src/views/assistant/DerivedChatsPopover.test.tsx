@@ -10,10 +10,12 @@ import {
   resetScopedConversationMemberships,
   TODO_RELATED_CONVERSATION_FEATURE,
 } from "../../features/tasks/closed-history";
+import { sessionRowKey } from "../../lib/child-sessions";
 import { resetRoster, setRoster } from "../../lib/managers";
 import { applyCompleteSessions, getState, refreshTodos, reset, updateTodoCache } from "../../lib/store";
 import type { Todo } from "../../lib/todos";
 import type { Session } from "../../lib/types";
+import { placedEntries, placeEntries } from "../../test/placed-entries";
 import { DerivedChatsPopover } from "./DerivedChatsPopover";
 import { POPOVER_POINTER_LEAVE_MS } from "./usePopoverPointerLeave";
 
@@ -136,6 +138,26 @@ describe("DerivedChatsPopover", () => {
     const tabs = dialog()?.querySelector<HTMLElement>("[data-derived-filter-tabs]");
     expect(tabs?.className).toContain("overflow-x-auto");
     expect(tabs?.className).toContain("min-w-0");
+  });
+
+  it("marks the current slash-containing worker row with aria-current and the active style", async () => {
+    const conv = conversation("conv_slash", "Slash direction");
+    const worker: Session = {
+      ...conversation("w/1", "Slash worker"),
+      machine_id: "box/eu",
+      assistant: false,
+      parent_session_id: conv.session_id,
+      parent_machine_id: conv.machine_id,
+      state: "working",
+      status: "working",
+    };
+    applyCompleteSessions([worker]);
+    await render(conv, true, { activeKey: sessionRowKey(worker.machine_id, worker.session_id) });
+
+    const row = dialog()?.querySelector(`[data-derived-worker="${worker.machine_id}/${worker.session_id}"]`);
+    expect(row).not.toBeNull();
+    expect(row?.getAttribute("aria-current")).toBe("page");
+    expect(row?.className).toContain("bg-hover-2");
   });
 
   it("removes a stale scoped todo from an open popover as soon as its membership is invalidated", async () => {
@@ -476,5 +498,36 @@ describe("DerivedChatsPopover", () => {
       act(() => { vi.advanceTimersByTime(POPOVER_POINTER_LEAVE_MS + 100); });
       expect(onClose).not.toHaveBeenCalled();
     });
+  });
+
+  it("lists all the work when the filter is hidden, and still answers the keyboard without the search box", async () => {
+    const read = placeEntries({});
+    const conv = conversation("conv_layout");
+    applyCompleteSessions([
+      { ...conversation("busy", "Busy worker"), assistant: false, parent_session_id: conv.session_id, state: "working", status: "working" },
+      { ...conversation("finished", "Finished worker"), assistant: false, parent_session_id: conv.session_id, state: "idle" },
+    ]);
+    const search = () => dialog()!.querySelector("input");
+    const filter = () => dialog()!.querySelector("[data-derived-filter-tabs]");
+    await render(conv);
+    expect(search()).not.toBeNull();
+    expect(filter()).not.toBeNull();
+    expect(dialog()!.textContent).not.toContain("Finished worker");
+
+    read.mockReturnValue(placedEntries({ "core/conversation.derived-chat-filter": "hidden" }));
+    await render(conv);
+    expect(filter()).toBeNull();
+    expect(search()).not.toBeNull();
+    expect(dialog()!.textContent).toContain("Busy worker");
+    expect(dialog()!.textContent).toContain("Finished worker");
+
+    read.mockReturnValue(placedEntries({ "core/conversation.derived-chat-search": "hidden" }));
+    await render(conv, false);
+    const onClose = await render(conv);
+    expect(search()).toBeNull();
+    expect(filter()).not.toBeNull();
+    expect(document.activeElement).toBe(dialog());
+    act(() => { dialog()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(onClose).toHaveBeenCalled();
   });
 });

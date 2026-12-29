@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -53,7 +52,7 @@ func writeSendTargetConflict(w http.ResponseWriter) {
 // The early read keeps retries out of manager preparation. A concurrent winner
 // of ClaimSend must pass the same target check.
 func (h *Hub) replaySend(w http.ResponseWriter, r *http.Request, m *Machine, sid, id string, claim bool) bool {
-	state, err := clientop.SendReceipt(r.Context(), h.store, id, m.cfg.ID, sid, claim)
+	state, err := clientop.SendReceipt(db.Send(r.Context()), h.store, id, m.cfg.ID, sid, claim)
 	switch {
 	case errors.Is(err, clientop.ErrSendTarget):
 		writeSendTargetConflict(w)
@@ -92,11 +91,10 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	if !ok {
 		return
 	}
-	if raw, present := p["steer"]; present {
-		if _, ok := raw.(bool); !ok {
-			writeErrCode(w, http.StatusBadRequest, "invalid_steer", i18n.Err("hub-send.invalid_steer"))
-			return
-		}
+	allowMigrate := !annotationSend(r) && !terminalAgentSend(r.Context()) && !answerOnly(r) && personSent(r.Context())
+	if st, code, key := clientop.ValidateSendControls(p, allowMigrate); st != 0 {
+		writeCode(w, st, code, i18n.T(h.requestLang(r), key), map[string]any{"delivered": "none", "retryable": false})
+		return
 	}
 	if id, _ := p["client_msg_id"].(string); strings.HasPrefix(id, assistantwire.FirstMessageIDPrefix) || strings.HasPrefix(id, proto.A2ADeliveryPrefix) || strings.HasPrefix(id, proto.SegmentOnceIDPrefix) {
 		// Reserve first-message and internal relay IDs for server delivery.
@@ -270,12 +268,12 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	if clientMsgID != "" && h.store != nil && h.replaySend(w, r, m, sid, clientMsgID, false) {
 		return
 	}
-	if !terminal && !strict && channel.FromClientMsgID(clientMsgID, []string{"voice"}) == "voice" {
+	if !terminal && !strict && channel.FromClientMsgID(clientMsgID, []string{string(channel.KindVoice)}) == string(channel.KindVoice) {
 		r = h.withVerifiedVoiceOrigin(r)
 	}
 	indirect := viaMarked(p["via"]) // Siri or the share sheet: delivered, but not the owner's own input (project review, user_spoke)
 	if !terminal && !indirect && (isText && strings.TrimSpace(text) != "" || p["images"] != nil) {
-		r = h.sharing().CaptureHumanSubmission(r, text)
+		r = h.captureHumanSubmission(r.WithContext(db.Send(r.Context())), text)
 	}
 	stripReservedSendFields(p)
 	var start freshStart
@@ -368,36 +366,21 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		if p["steer"] == false {
 			p["interject_background"] = false
 		}
-		asSent = clientop.KeepableMessage(p)
+		asSent = clientop.KeepableMessage(r.Context(), p, personSent(r.Context()))
 		sendCtx := r.Context()
-		if !h.isMember() && !strict && !answerOnly(r) && !indirect && personSent(sendCtx) && !legacyAppOwner(sendCtx) && clientMsgID != "" {
+		if !h.peerComponent().IsMember() && !strict && !answerOnly(r) && !indirect && personSent(sendCtx) && !legacyAppOwner(sendCtx) && clientMsgID != "" {
 			if caller := devicewire.CallerOf(sendCtx); caller.Kind == devicewire.CallerKindDevice &&
 				caller.OwnerSubject != "" && caller.CredentialID != "" && caller.BindingRevision >= 1 && caller.AdmissionID != "" {
-				if delStore := h.shareDelegationStore(); delStore != nil {
-					shareTurnTok := rand.Text() + rand.Text()
-					if putErr := delStore.PutShareDelegationTurn(sendCtx, shareTurnTok, db.ShareDelegationTurn{
-						ManagerID:           expectedOwner,
-						ConversationMachine: m.cfg.ID,
-						ConversationSession: sid,
-						ClientMsgID:         clientMsgID,
-						Issuer:              caller.Issuer,
-						CredentialID:        string(caller.CredentialID),
-						OwnerSubject:        caller.OwnerSubject,
-						BindingRevision:     caller.BindingRevision,
-						AdmissionID:         string(caller.AdmissionID),
-						MaxClaims:           shareDelegationMaxClaims,
-						ExpiresAt:           time.Now().UTC().Add(shareDelegationTurnTTL),
-					}); putErr == nil {
-						tokToRevoke := shareTurnTok
-						defer func() {
-							if !shareTurnDelivered {
-								revCtx, revCancel := context.WithTimeout(context.Background(), 5*time.Second)
-								defer revCancel()
-								_ = delStore.RevokeShareDelegationTurn(revCtx, tokToRevoke)
-							}
-						}()
-						sendCtx = withShareTurnToken(sendCtx, shareTurnTok)
-					}
+				if shareTurnTok := h.sharing().MintDelegationTurn(db.Send(sendCtx), expectedOwner, m.cfg.ID, sid, clientMsgID, caller); shareTurnTok != "" {
+					tokToRevoke := shareTurnTok
+					defer func() {
+						if !shareTurnDelivered {
+							revCtx, revCancel := context.WithTimeout(context.Background(), 5*time.Second)
+							defer revCancel()
+							h.sharing().RevokeDelegationTurn(db.Send(revCtx), tokToRevoke)
+						}
+					}()
+					sendCtx = withShareTurnToken(sendCtx, shareTurnTok)
 				}
 			}
 		}
@@ -411,7 +394,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 			// Older owner messages to it are kept undelivered: this one is kept behind them, never sent first.
 			if id, _ := asSent["client_msg_id"].(string); !strict && id != "" && rpcCodeOf(err) == assistantwire.CodeUndeliveredAhead {
 				if status, body, ok := h.keepUndeliveredWithBody(r.Context(), expectedOwner, m, sid, asSent, assistantwire.CodeUndeliveredAhead, "", nil); ok {
-					h.recordAcceptedProjectReviewInput(r.Context(), r, m.cfg.ID, sid, id, nil, indirect)
+					h.recordAcceptedProjectReviewInput(db.Send(r.Context()), r, m.cfg.ID, sid, id, nil, indirect)
 					writeRaw(w, status, body)
 					return
 				}
@@ -429,6 +412,10 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		}
 		if kept, _ := p["model"].(string); strings.TrimSpace(asked) != "" && kept == strings.TrimSpace(asked) {
 			picked = kept
+		}
+		// Only what a person's own app sent: scripts and Persona's own commands hold the hub's token.
+		if !strict && !indirect && todoID == "" && personSent(r.Context()) {
+			clientop.RecoverOwnerInput(p, asSent)
 		}
 	} else if l, _ := p["launcher"].(string); l == "" && known && clientop.ResumesWithoutLauncher(s) {
 		h.applyResumeLauncher(r.Context(), expectedOwner, m, sid, p) // the manager's (agents_link.go)
@@ -458,7 +445,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		ctx = context.WithValue(ctx, contentTaintAttestedKey{}, true)
 	}
 	id, _ := p["client_msg_id"].(string)
-	if ch := channel.FromClientMsgID(id, []string{"voice"}); ch != "" {
+	if ch := channel.FromClientMsgID(id, []string{string(channel.KindVoice)}); ch != "" {
 		h.channelNoted(ch, m.cfg.ID, sid) // a voice conversation's errand (docs/extensions/channels.md "Source markers")
 	}
 	l := h.requestLang(r)
@@ -471,7 +458,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		callErr(w, r, &rpc.Error{Code: "codex_send_guard", Message: i18n.T(l, "hub-send.guard_need_id"), Data: json.RawMessage(`{"delivered":"none"}`)})
 		return
 	}
-	if apply, _ := p["apply_switch"].(bool); id != "" && known && !assistantConv && todoID == "" && !fresh && !apply &&
+	if apply, _ := p["apply_switch"].(bool); id != "" && known && !assistantConv && todoID == "" && !fresh && !apply && p["migrate_auth_mode"] == nil &&
 		personSent(r.Context()) {
 		// The owner's message to an Agent the hub lists (#10661), from a person's own full device: the row draws a held
 		// one as the owner's bubble and only a full device can Retry or Delete it. Not a to-do's hand-off, an Agent's
@@ -579,7 +566,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		shareTurnDelivered = true
 	}
 	if h.store != nil {
-		commit := context.WithoutCancel(ctx)
+		commit := db.Send(context.WithoutCancel(ctx))
 		recorded, err := h.settleProjectReviewOwner(commit, r, m.cfg.ID, sid, id, outcome, indirect)
 		if recorded && err != nil {
 			// The receipt outranks the review notice: left in "sending", a retry of this id would be answered
@@ -757,28 +744,7 @@ func (h *Hub) conversationSent(owner, mid, sid, id string, status int, body []by
 	h.asstOf(owner).notify(assistantwire.EventConversationSent, r)
 }
 
-// sendOutcome reads a node call's error: what may have reached the terminal.
-func sendOutcome(err error) string {
-	if err == nil {
-		return sendDelivered
-	}
-	if errors.Is(err, errOffline) {
-		return ""
-	}
-	var re *rpc.Error
-	if errors.As(err, &re) { // the node answered: it marks failures after typing began
-		var d struct {
-			Delivered string `json:"delivered"`
-		}
-		_ = json.Unmarshal(re.Data, &d)
-		if d.Delivered == sendUnknown || re.Code == devicewire.CodeDeadline && d.Delivered != "none" {
-			return sendUnknown
-		}
-		return ""
-	}
-	// No answer (the connection closed, the deadline passed): the node had the request and may have typed it.
-	return sendUnknown
-}
+func sendOutcome(err error) string { return clientop.SendOutcome(err) }
 
 func hasDelivered(err error) bool {
 	var re *rpc.Error
@@ -854,14 +820,10 @@ func (h *Hub) keepUndeliveredWithBody(ctx context.Context, owner string, m *Mach
 	if credential == "" && originDev != "" {
 		credential = originDev
 	}
-	var blocker proto.UndeliveredBlocker
-	var bgTasks []proto.BlockingBackgroundTask
-	var bgCount int
-	if code == assistantwire.CodeConversationBusy {
-		blocker, bgTasks, bgCount = clientop.ParseBackgroundTasksBlocker(errBody)
-	}
+	busyReason, blocker, bgTasks, bgCount := clientop.ParseBusyRefusal(code, errBody)
 	res, err := callAssistant(kctx, h.asstOf(owner), assistantwire.KeepUndeliveredMethod, assistantwire.KeepUndeliveredParams{
-		MachineID: m.cfg.ID, SessionID: sid, Params: msg, Human: personSent(ctx), Lang: string(h.contextLang(ctx)), Code: code, Error: why, Launcher: clientop.KeepLauncher(errBody, msg), TriedAt: tried,
+		MachineID: m.cfg.ID, SessionID: sid, Params: msg, Human: personSent(ctx), Lang: string(h.contextLang(ctx)), Code: code, Error: why,
+		Reason: busyReason, Launcher: clientop.KeepLauncher(errBody, msg), TriedAt: tried,
 		CredentialID: credential, OriginDeviceID: wireids.DeviceID(originDev),
 		Blocker: blocker, BackgroundTasks: bgTasks, BackgroundTasksCount: bgCount,
 	})
@@ -929,19 +891,7 @@ func writeSendAssistantErr(w http.ResponseWriter, r *http.Request, err error) {
 	writeAssistantErr(w, r, err)
 }
 
-func rpcCodeOf(err error) string {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		return re.Code
-	}
-	return ""
-}
+func rpcCodeOf(err error) string { return clientop.RPCCodeOf(err) }
 
 // errorCodeOf is an error answer's code ("" for none).
-func errorCodeOf(body []byte) string {
-	var e struct {
-		Code string `json:"code"`
-	}
-	_ = json.Unmarshal(body, &e)
-	return e.Code
-}
+func errorCodeOf(body []byte) string { return clientop.ErrorCodeOf(body) }

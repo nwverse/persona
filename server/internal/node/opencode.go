@@ -34,9 +34,7 @@ func (n *Node) opencodeSession(a host.Agent) string {
 	if id := n.runtimes.sessionInPane(a.PaneID, n.ownPane); id != "" {
 		return id
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.panes[a.PaneID]
+	return n.panes.View().Session(a.PaneID)
 }
 
 // mergeOpencodeRow completes a herdr opencode row with what the plugin lists for the same session.
@@ -52,12 +50,8 @@ func (n *Node) mergeOpencodeRow(s *proto.Session) {
 
 const opencodeNoPlugin = "这个 opencode 没有装 Persona 的插件：手机上只能看终端。把插件装进 opencode（见 docs/integrations/opencode.md）并重启 opencode 服务，就能看对话、发消息"
 
-// otherNoReader is what a pane of an agent Persona cannot read says.
-func otherNoReader(agent string) string { return light.OtherNoReader(agent) }
-
 // otherAgent: an agent herdr reports that no branch of setAgents reads (gemini, amp…): listed with its terminal only.
-// A work agent is read elsewhere (pi through its extension, cursor and agy through the pane herdr drives), so it is not
-// one of these.
+// A work agent (pi through its extension, cursor and agy through the pane herdr drives) is read elsewhere, so not here.
 func otherAgent(a host.Agent) bool {
 	switch a.Agent {
 	case "", "claude", "codex", traexAgent, piAgent, ompAgent, opencodeAgent, cursorAgent, agyAgent:
@@ -78,12 +72,12 @@ func (n *Node) terminalOnly(id string) (reader terminalReader, ok bool) {
 		return terminalReader{}, false
 	}
 	switch {
-	case piFamily(a.Agent):
-		return terminalReader{kind: a.Agent, notice: piFamilyNoExtension(a.Agent), code: piFamilyCode(a.Agent)}, true
+	case light.IsPiFamily(a.Agent):
+		return terminalReader{kind: a.Agent, notice: light.NoExtensionNotice(a.Agent), code: light.NoExtensionCode(a.Agent)}, true
 	case a.Agent == opencodeAgent:
 		return terminalReader{kind: opencodeAgent, notice: opencodeNoPlugin, code: "opencode_no_extension"}, true
 	case otherAgent(a):
-		return terminalReader{kind: a.Agent, notice: otherNoReader(a.Agent), code: "terminal_only"}, true
+		return terminalReader{kind: a.Agent, notice: light.OtherNoReader(a.Agent), code: "terminal_only"}, true
 	}
 	return terminalReader{}, false
 }
@@ -107,7 +101,8 @@ func (n *Node) terminalOnlyCalls(ctx context.Context, method, id string, r termi
 		return nil, refusal(r.code, r.notice+"。这次没有发送。", nil), true
 	case "session.interrupt":
 		a, _ := n.agent(id)
-		return okResult(n.sendKeys(ctx, a.PaneID, "escape")), nil, true
+		err := n.sendKeys(ctx, a.PaneID, "escape")
+		return okResult(err), err, true
 	case "session.modes", "session.queue.edit", "session.queue.send_now":
 		return nil, refusal("unsupported", r.kind+" 没有这个操作", nil), true
 	}

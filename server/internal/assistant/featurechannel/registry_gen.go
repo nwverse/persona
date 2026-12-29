@@ -48,6 +48,12 @@ func FeatureMainContextMenu() Feature {
 	return Feature{feature: "main_context_menu"}
 }
 
+// FeatureMainTrayExcludeDirections is main_tray_exclude_directions: Hide tasks owned by resident directions from the
+// main conversation's task tray while keeping owner escalations visible.
+func FeatureMainTrayExcludeDirections() Feature {
+	return Feature{feature: "main_tray_exclude_directions"}
+}
+
 // FeatureHideLeaderViewBar is hide_leader_view_bar: The direction timeline bar hide switch, retired with the bar.
 func FeatureHideLeaderViewBar() Feature {
 	return Feature{feature: "hide_leader_view_bar"}
@@ -168,12 +174,14 @@ func FeatureStagedNewAgent() Feature {
 	return Feature{feature: "staged_new_agent"}
 }
 
-// FeatureHealthWorkspace is health_workspace: Keep Health conversations beside the dashboard.
+// FeatureHealthWorkspace is health_workspace: Keep Health conversations beside the dashboard, withdrawn after
+// built-in Web Health retirement.
 func FeatureHealthWorkspace() Feature {
 	return Feature{feature: "health_workspace"}
 }
 
-// FeatureHealthDashboard is health_dashboard: A new Health dashboard layout.
+// FeatureHealthDashboard is health_dashboard: A new Health dashboard layout, withdrawn after built-in Web Health
+// retirement.
 func FeatureHealthDashboard() Feature {
 	return Feature{feature: "health_dashboard"}
 }
@@ -248,6 +256,7 @@ func RegistryAll() Registry {
 		NewEntry(FeatureTaskDetailTabs(), StageBeta()),
 		NewEntry(FeatureRPGRoleIcons(), StageBeta()),
 		NewEntry(FeatureMainContextMenu(), StageBeta()),
+		NewEntry(FeatureMainTrayExcludeDirections(), StageDev()),
 		NewEntry(FeatureHideLeaderViewBar(), StageRemoved(ToggleOn())),
 		NewEntry(FeatureHealthMainChat(), StageBeta()).NeedingModule(ModuleHealth()),
 		NewEntry(FeatureTimelineHighlights(), StageBeta()),
@@ -259,8 +268,8 @@ func RegistryAll() Registry {
 		NewEntry(FeatureReadableWorkRows(), StageBeta()),
 		NewEntry(FeatureSwitchReferenceHandoff(), StageDev()),
 		NewEntry(FeatureCoveredByTask(), StageBeta()),
-		NewEntry(FeatureHealthStrengthAtlas(), StageBeta()).NeedingModule(ModuleHealth()),
-		NewEntry(FeatureSidebarDerivedNav(), StageBeta()),
+		NewEntry(FeatureHealthStrengthAtlas(), StageRemoved(ToggleOn())),
+		NewEntry(FeatureSidebarDerivedNav(), StageRemoved(ToggleOn())),
 		NewEntry(FeatureIntelligentUIV1(), StageBeta()),
 		NewEntry(FeatureVisualAnswersLane2B(), StageDev()),
 		NewEntry(FeatureTerminalWebGL(), StageRemoved(ToggleOn())),
@@ -271,8 +280,8 @@ func RegistryAll() Registry {
 		NewEntry(FeatureSelectionMenu(), StageBeta()),
 		NewEntry(FeatureSessionInsights(), StageBeta()),
 		NewEntry(FeatureStagedNewAgent(), StageRemoved(ToggleOn())),
-		NewEntry(FeatureHealthWorkspace(), StageBeta()),
-		NewEntry(FeatureHealthDashboard(), StageBeta()).Needing(FeatureHealthWorkspace()).NeedingModule(ModuleHealth()),
+		NewEntry(FeatureHealthWorkspace(), StageRemoved(ToggleOff())),
+		NewEntry(FeatureHealthDashboard(), StageRemoved(ToggleOff())),
 		NewEntry(FeatureTerminalNativeVT(), StageBeta()),
 		NewEntry(FeatureMeetingEchoWithSpeaker(), StageBeta()),
 		NewEntry(FeatureMemoryDreaming(), StageBeta()),

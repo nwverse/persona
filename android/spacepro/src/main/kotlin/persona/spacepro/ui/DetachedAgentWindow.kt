@@ -85,15 +85,17 @@ fun DetachedAgentWindow(
     val binding = remember(controller, bundleMachineId, bundleSessionId) {
         DetachedWindowBinding.resolve(bundleMachineId, bundleSessionId, controller.state.value.poppedAgentWindowKey)
     }
-    val targetKey = binding.key
-    val initialSlice = remember(controller, targetKey, bundleFocusEpoch) {
-        controller.state.value.toDetachedAgentWindowSlice(targetKey, bundleFocusEpoch)
+    val requestedTargetKey = binding.key
+    val initialSlice = remember(controller, requestedTargetKey, bundleFocusEpoch) {
+        controller.state.value.toDetachedAgentWindowSlice(requestedTargetKey, bundleFocusEpoch)
     }
-    val sliceFlow = remember(controller, targetKey, bundleFocusEpoch) {
-        controller.state.map { it.toDetachedAgentWindowSlice(targetKey, bundleFocusEpoch) }.distinctUntilChanged()
+    val sliceFlow = remember(controller, requestedTargetKey, bundleFocusEpoch) {
+        controller.state.map { it.toDetachedAgentWindowSlice(requestedTargetKey, bundleFocusEpoch) }.distinctUntilChanged()
     }
     val slice by sliceFlow.collectAsState(initial = initialSlice)
+    val targetKey = slice.targetKey ?: requestedTargetKey
     val state = remember(slice) { slice.toScopedUiState() }
+    val answerDrafts = rememberSpatialAnswerDrafts(state)
     val palette = LocalSpatialPalette.current
     val context = LocalContext.current
     val hostView = LocalView.current
@@ -438,7 +440,7 @@ fun DetachedAgentWindow(
             title = {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = session?.displayTitle ?: stringResource(R.string.spacepro_nav_agents),
+                        text = session?.spatialDisplayTitle() ?: stringResource(R.string.spacepro_nav_agents),
                         style = spatialTitleStyle(),
                         maxLines = 1,
                     )
@@ -467,18 +469,19 @@ fun DetachedAgentWindow(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
+                            val rowState = state.agentRowState(s)
                             StatusDot(
-                                color = agentStateDotColor(s.foldedState),
-                                size = 9.dp,
+                                color = agentStateDotColor(rowState),
+                                size = SpatialTokens.StatusDotSize,
                             )
                             Text(
-                                text = stringResource(agentStateLabelRes(s.foldedState)),
+                                text = stringResource(agentStateLabelRes(rowState)),
                                 style = spatialMetaStyle(),
-                                color = agentStateColor(s.foldedState),
+                                color = agentStateColor(rowState),
                                 maxLines = 1,
                             )
                         }
-                        val machine = computer?.takeIf { AgentToolbar.Detached.remoteScreen }
+                        val machine = computer?.takeIf { !it.pending && AgentToolbar.Detached.remoteScreen && state.screenShareAllowed }
                         if (machine != null && machine.online) {
                             SpatialSecondaryIconButton(
                                 onClick = {
@@ -617,10 +620,9 @@ fun DetachedAgentWindow(
                 if (pendingForSession.isNotEmpty()) {
                     Box(modifier = Modifier.weight(0.45f).fillMaxWidth()) {
                         PendingApprovalList(
+                            state = state,
+                            drafts = answerDrafts,
                             interactions = pendingForSession,
-                            reviewedPlanIds = state.reviewedPlanIds,
-                            resolvingInteractionIds = state.resolvingInteractionIds,
-                            interactionAckResetGenerations = state.interactionAckResetGenerations,
                             onMarkPlanRead = { id ->
                                 activeAttachGen?.let { gen ->
                                     controller.markPlanReviewed(id, expectedHubGen = gen)
@@ -710,6 +712,9 @@ fun DetachedAgentWindow(
                                 },
                                 onExpandFullItem = { key, itemId ->
                                     activeAttachGen?.let { gen -> controller.expandFullItem(key, itemId, expectedHubGen = gen) }
+                                },
+                                onWorkPage = { key, request ->
+                                    activeAttachGen?.let { gen -> controller.loadWorkPage(key, request, gen) }
                                 },
                             )
                         },

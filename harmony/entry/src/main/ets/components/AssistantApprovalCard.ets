@@ -1,5 +1,6 @@
 import { ContentItemV2 } from '@kit.ArkUI';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
+import { PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
 import { AgentDecisionQueue, AgentDecisionCard } from '../models/AgentDecisionQueue';
 import { InteractionDecisionForm } from './InteractionDecisionForm';
@@ -25,6 +26,7 @@ import { DecisionPager } from '../models/DecisionPager';
 import { Decision, ResourceRow, Wire } from '../models/Wire';
 import { MarkdownText } from './MarkdownText';
 import { Tokens } from '../design/Tokens';
+import { plainPreview } from '../core/AgentRowPreview';
 import { Colors } from '../design/Colors';
 import { projectCarryoverTask } from '../core/PinnedProgressModel';
 import { tr } from '../design/Strings';
@@ -52,10 +54,21 @@ export class TaskQuestionRow {
 export function taskQuestionRows(feed: AssistantFeedModel, model: ClientModel, requests: AgentDecisionQueue): TaskQuestionRow[] {
   const questions:TaskQuestionRow[]=[];
   if (!feed.todosReady || feed.owner!==model.profile.manager) return questions;
+  const openCards=requests.cards.filter((card:AgentDecisionCard): boolean =>
+    !card.supervisorHeld && card.owner===model && card.manager===feed.owner);
+  if (!openCards.length) return questions;
+  const cardsBySession=new Map<string,AgentDecisionCard[]>();
+  for (const card of openCards) {
+    const key=card.machine+'\0'+card.session;
+    const list=cardsBySession.get(key);
+    if (list) list.push(card);
+    else cardsBySession.set(key,[card]);
+  }
   const tasks=feed.todos.filter((todo:Record<string,Object>): boolean =>
     Wire.text(todo,'origin')===feed.conversationId && Wire.text(todo,'manager',feed.owner)===feed.owner);
   tasks.sort((a:Record<string,Object>,b:Record<string,Object>): number =>
     (Date.parse(Wire.text(b,'created_at')) || 0) - (Date.parse(Wire.text(a,'created_at')) || 0));
+  let sessionIndex:Map<string,ResourceRow>|undefined=undefined;
   for (const todo of tasks) {
     const todoId=Wire.text(todo,'id');
     if (!todoId) continue;
@@ -64,11 +77,22 @@ export function taskQuestionRows(feed: AssistantFeedModel, model: ClientModel, r
     for (const agent of Wire.rows(todo,'agents')) {
       if (Wire.text(agent,'released_at') || Wire.text(agent,'dismissed_at')) continue;
       const machine=Wire.text(agent,'machine_id'), session=Wire.text(agent,'session_id');
-      const row=model.sessions.find((candidate:ResourceRow): boolean => candidate.manager===feed.owner &&
-        (!candidate.group || candidate.group===model.profile.id) && candidate.machine===machine && (candidate.session || candidate.id)===session);
-      if (!row) continue;
-      for (const card of requests.forSession(model,row)) {
-        if (seen.has(card.key) || card.owner!==model) continue;
+      const agentKey=machine+'\0'+session;
+      const matchingCards=cardsBySession.get(agentKey);
+      if (!matchingCards || !matchingCards.length) continue;
+      if (!sessionIndex) {
+        sessionIndex=new Map<string,ResourceRow>();
+        for (const candidate of model.sessions) {
+          if (candidate.manager===feed.owner && (!candidate.group || candidate.group===model.profile.id)) {
+            const candidateKey=candidate.machine+'\0'+(candidate.session || candidate.id);
+            if (!sessionIndex.has(candidateKey)) sessionIndex.set(candidateKey,candidate);
+          }
+        }
+      }
+      const row=sessionIndex.get(agentKey);
+      if (!row || model.directoryOwnerFor(row)!==model) continue;
+      for (const card of matchingCards) {
+        if (seen.has(card.key)) continue;
         seen.add(card.key);
         questions.push(new TaskQuestionRow(todoId,Wire.text(todo,'title'),row,card,card.since));
       }
@@ -447,26 +471,39 @@ export function receiptSummaryContent(projection: AssistantReceiptProjection, en
     SymbolGlyph(projection.outcome === 'done' ? Symbols.check : Symbols.document).fontSize(Tokens.symbolFont)
       .fontColor([receiptTone(projection)])
     Column({ space: Tokens.fine }) {
-      Row({ space: Tokens.gap }) {
-        Text(projection.title || tr('assistant_feed_receipt'))
-          .fontSize(Tokens.typeSize('cardTitle', environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('cardTitle'))
-          .maxFontScale(Tokens.typeMaxScale('cardTitle'))
-          .fontWeight(FontWeight.Medium).fontColor(Colors.ink).layoutWeight(1)
-        Text(tr('assistant_detail_receipt_' + projection.outcome))
-          .fontSize(Tokens.typeSize('secondary', environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('secondary'))
-          .maxFontScale(Tokens.typeMaxScale('secondary'))
-          .fontColor(receiptTone(projection))
-      }.width('100%')
-      if (projection.summary) Text(projection.summary)
+      Text(plainPreview(projection.title) || tr('assistant_feed_receipt'))
+        .fontSize(Tokens.typeSize('cardTitle', environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+        .fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%')
+        .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+      Text(tr('assistant_detail_receipt_' + projection.outcome))
+        .fontSize(Tokens.typeSize('secondary', environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(receiptTone(projection))
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      if (projection.summary) Text(plainPreview(projection.summary))
         .fontSize(Tokens.typeSize('bodyUi', environment.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('bodyUi'))
         .maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .fontColor(Colors.secondary).width('100%').maxLines(3)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
     }.layoutWeight(1).alignItems(HorizontalAlign.Start)
     SymbolGlyph(Symbols.expand).fontSize(Tokens.cappedFontVp('secondary', environment.fontScale, environment.isCompactSlab)).fontColor([Colors.secondary])
   }.width('100%')
+}
+
+function reviewVerdictText(rawVerdict: string): string {
+  const verdict = (rawVerdict || '').trim().toLowerCase();
+  if (['accepted', 'rejected', 'pass', 'fail', 'unknown'].includes(verdict)) {
+    return tr('assistant_feed_review_' + verdict);
+  }
+  if (verdict === 'parked') return tr('todo_wait_kind_parked');
+  if (verdict === 'rework') return tr('todo_wait_blocker_changes_requested');
+  if (verdict === 'needs_user') return tr('phone_todo_review_needs_user');
+  if (verdict === 'cancelled') return tr('phone_todo_row_cancelled');
+  return tr('assistant_feed_review_unknown');
 }
 
 @Builder
@@ -701,7 +738,9 @@ export struct AssistantActivityCards {
         .fontColor(Colors.secondary).width('100%')
       this.receiptActions(item, projection, todoId, todo)
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor(Colors.grouped)
+      .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
   }
 
   @Computed get answerRows(): Record<string, Object>[] {
@@ -744,7 +783,9 @@ export struct AssistantActivityCards {
         }.width('100%').alignItems(HorizontalAlign.Start)
       }, (_entry: Record<string, Object>, index: number): string => String(index))
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor($r('sys.color.comp_background_tertiary'))
+      .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
   }
 
   private formatFeedMarkdown(text: string, outward: boolean): string {
@@ -758,18 +799,81 @@ export struct AssistantActivityCards {
     return Wire.rows(this.body, 'checks');
   }
 
+  private reviewVerdictGlyph(verdict: string): Resource {
+    switch (verdict.trim().toLowerCase()) {
+      case 'accepted':
+      case 'pass':
+        return $r('sys.symbol.checkmark_circle_fill');
+      case 'rejected':
+      case 'fail':
+        return $r('sys.symbol.xmark_circle_fill');
+      case 'needs_user':
+        return $r('sys.symbol.exclamationmark_circle_fill');
+      case 'rework':
+        return $r('sys.symbol.arrow_clockwise');
+      default:
+        return $r('sys.symbol.clock');
+    }
+  }
+
+  private reviewVerdictInk(verdict: string): ResourceColor {
+    switch (verdict.trim().toLowerCase()) {
+      case 'accepted':
+      case 'pass':
+        return Colors.positive;
+      case 'rejected':
+      case 'fail':
+        return Colors.danger;
+      case 'needs_user':
+        return Colors.needs;
+      case 'rework':
+        return Colors.working;
+      default:
+        return Colors.secondary;
+    }
+  }
+
+  private reviewVerdictWash(verdict: string): ResourceColor {
+    switch (verdict.trim().toLowerCase()) {
+      case 'accepted':
+      case 'pass':
+        return Colors.positiveWash;
+      case 'rejected':
+      case 'fail':
+        return Colors.dangerWash;
+      case 'needs_user':
+        return Colors.needsWash;
+      case 'rework':
+        return Colors.workingWash;
+      default:
+        return Colors.control;
+    }
+  }
+
   @Builder review() {
     Column({ space: Tokens.gap }) {
+      Row({ space: Tokens.spaceXs }) {
+        SymbolGlyph(this.reviewVerdictGlyph(Wire.text(this.body, 'verdict', 'unknown')))
+          .fontSize('12vp')
+          .fontColor([this.reviewVerdictInk(Wire.text(this.body, 'verdict', 'unknown'))])
+          .accessibilityLevel('no')
+        Text(reviewVerdictText(Wire.text(this.body, 'verdict', 'unknown')))
+          .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.reviewVerdictInk(Wire.text(this.body, 'verdict', 'unknown')))
+          .maxLines(1)
+      }
+      .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: 3, bottom: 3 })
+      .backgroundColor(this.reviewVerdictWash(Wire.text(this.body, 'verdict', 'unknown')))
+      .borderRadius(Tokens.radiusCapsule)
       Text(Wire.text(this.body, 'title', tr('assistant_feed_review')))
         .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('cardTitle'))
         .maxFontScale(Tokens.typeMaxScale('cardTitle'))
         .fontWeight(FontWeight.Medium)
-      Text(tr('assistant_feed_review_' + Wire.text(this.body, 'verdict', 'unknown')))
-        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('secondary'))
-        .maxFontScale(Tokens.typeMaxScale('secondary'))
-        .fontColor($r('sys.color.font_secondary'))
+        .fontColor(Colors.ink)
       if (Wire.text(this.body, 'note')) {
         MarkdownText({
           text: foldCardText(this.formatFeedMarkdown(Wire.text(this.body, 'note'), Wire.bool(this.body, 'outward_write')), { maxLines: 6 }).text,
@@ -831,7 +935,9 @@ export struct AssistantActivityCards {
         })
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor($r('sys.color.comp_background_tertiary'))
+      .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
   }
 
   @Builder routed() {
@@ -848,7 +954,9 @@ export struct AssistantActivityCards {
         .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('sys.color.font_secondary'))
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor($r('sys.color.comp_background_tertiary'))
+      .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
   }
 
   @Builder report() {
@@ -887,7 +995,9 @@ export struct AssistantActivityCards {
         .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('sys.color.font_secondary'))
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor($r('sys.color.comp_background_tertiary'))
+      .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
   }
 
   // Only the message ID is fixed for this mount. All mutable fields come from the live parameter.
@@ -981,18 +1091,57 @@ export struct AssistantActivityCards {
           this.inboxButton(this.item)
         }, (revision: number): string => String(revision))
       }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-        .backgroundColor($r('sys.color.comp_background_tertiary'))
+        .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius).clip(true)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.environment.dark))
+    }
+  }
+
+  @Builder notice() {
+    if (Wire.text(this.body, 'text').trim()) {
+      Text(Wire.text(this.body, 'text').trim())
+        .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontColor(Colors.secondary)
+        .textAlign(TextAlign.Center)
+        .width('100%')
+        .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+        .id('feed.notice')
+    }
+  }
+
+  @Builder inboxSuggestion() {
+    if (Wire.text(this.body, 'text').trim() || Wire.text(this.body, 'summary').trim() || Wire.text(this.body, 'draft').trim()) {
+      Column({ space: Tokens.gap }) {
+        if (Wire.text(this.body, 'sender') || Wire.text(this.body, 'chat')) {
+          Text([Wire.text(this.body, 'sender'), Wire.text(this.body, 'chat')].filter((value: string): boolean => !!value).join(' · '))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor($r('sys.color.font_secondary'))
+            .width('100%')
+        }
+        MarkdownText({
+          text: foldCardText(
+            this.formatFeedMarkdown(
+              Wire.text(this.body, 'summary') || Wire.text(this.body, 'text') || Wire.text(this.body, 'draft'),
+              Wire.bool(this.body, 'outward_write')
+            ),
+            { maxLines: 5 }
+          ).text,
+          onLink: (address: string): void => this.onLink(address)
+        })
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius).clip(true)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.environment.dark))
     }
   }
 
   @Builder unsupported() {
-    Column({ space: Tokens.gap }) {
-      Text(tr('assistant_feed_unsupported_activity'))
-        .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('bodyUi'))
-        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-    }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor($r('sys.color.comp_background_tertiary'))
+    // Match iOS FeedLine (`case .unknown: EmptyView()`): never pollute the live chat stream with a grey fallback box.
   }
 
   @Computed get directStartReceipt(): DirectStartPresentation | undefined {
@@ -1050,6 +1199,8 @@ export struct AssistantActivityCards {
     else if (Wire.text(item, 'kind') === 'review') this.review()
     else if (Wire.text(item, 'kind') === 'routed') this.routed()
     else if (Wire.text(item, 'kind') === 'report') this.report()
+    else if (Wire.text(item, 'kind') === 'notice') this.notice()
+    else if (Wire.text(item, 'kind') === 'inbox_suggestion') this.inboxSuggestion()
     else if (Wire.text(item, 'kind') === 'message' || Wire.text(item, 'kind') === 'write_back') this.message(item)
     else this.unsupported()
   }

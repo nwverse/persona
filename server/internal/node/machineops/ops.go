@@ -27,26 +27,26 @@ import (
 
 // Read-only MCP tool names exposed by `personad ops mcp`.
 const (
-	ToolStorage         = "machine_ops_storage"
-	ToolStorageHotspots = "machine_ops_storage_hotspots"
-	ToolToolchain       = "machine_ops_toolchain"
-	ToolNetwork         = "machine_ops_network"
-	ToolPorts           = "machine_ops_ports"
-	ToolProcesses       = "machine_ops_processes"
-	ToolServices        = "machine_ops_services"
-	ToolServiceLogs     = "machine_ops_service_logs"
+	toolStorage         = "machine_ops_storage"
+	toolStorageHotspots = "machine_ops_storage_hotspots"
+	toolToolchain       = "machine_ops_toolchain"
+	toolNetwork         = "machine_ops_network"
+	toolPorts           = "machine_ops_ports"
+	toolProcesses       = "machine_ops_processes"
+	toolServices        = "machine_ops_services"
+	toolServiceLogs     = "machine_ops_service_logs"
 )
 
-// ReadOnlyToolNames is the closed, ordered allowlist of tools exposed by `personad ops mcp`.
-var ReadOnlyToolNames = []string{
-	ToolStorage,
-	ToolStorageHotspots,
-	ToolToolchain,
-	ToolNetwork,
-	ToolPorts,
-	ToolProcesses,
-	ToolServices,
-	ToolServiceLogs,
+// readOnlyToolNames is the closed, ordered allowlist of tools exposed by `personad ops mcp`.
+var readOnlyToolNames = []string{
+	toolStorage,
+	toolStorageHotspots,
+	toolToolchain,
+	toolNetwork,
+	toolPorts,
+	toolProcesses,
+	toolServices,
+	toolServiceLogs,
 }
 
 const (
@@ -60,9 +60,9 @@ const (
 	serviceLogsTimeout     = 20 * time.Second
 )
 
-// Provider is the strictly read-only diagnostic backend used by both the ops CLI
+// provider is the strictly read-only diagnostic backend used by both the ops CLI
 // and the ops MCP server.
-type Provider interface {
+type provider interface {
 	Storage(ctx context.Context) (proto.MachineStorageReport, error)
 	StorageHotspots(ctx context.Context, params proto.StorageHotspotsParams) (proto.MachineStorageHotspotsReport, error)
 	Toolchain(ctx context.Context, params proto.MachineToolchainParams) (proto.MachineToolchainReport, error)
@@ -73,8 +73,8 @@ type Provider interface {
 	ServiceLogs(ctx context.Context, params proto.MachineServiceLogsParams) (proto.MachineServiceLogsResult, error)
 }
 
-// NewLocalProvider returns the real read-only diagnostics provider for this machine.
-func NewLocalProvider() Provider {
+// newLocalProvider returns the real read-only diagnostics provider for this machine.
+func newLocalProvider() provider {
 	home, _ := os.UserHomeDir()
 	return probe.NewLocal(home, identity.DataDir(home), nil)
 }

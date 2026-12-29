@@ -13,6 +13,7 @@ import (
 const (
 	// AutonomousMaxReworkRounds is assistant.max_rework_rounds when unset (guided: the caller's default, 2).
 	AutonomousMaxReworkRounds = 5
+	DefaultRelayMaxHops       = 3
 	// AutonomousRelayMaxHops is how far a cross-conversation relay may go from the owner's message (guided: 3). The
 	// back-and-forth cap and per-pair, per-sender and once-per-message limits stay as they are.
 	AutonomousRelayMaxHops = 5
@@ -163,6 +164,13 @@ func RelayMaxHops(policy string, base int) int {
 	return base
 }
 
+func EffectiveRelayMaxHops(policy string, saved int) int {
+	if settings.ValidRelayMaxHops(saved) {
+		return saved
+	}
+	return RelayMaxHops(policy, DefaultRelayMaxHops)
+}
+
 // SnapshotBudget is the context snapshot budget: AutonomousSnapshotBudget under autonomous, else base.
 func SnapshotBudget(policy string, base int) int {
 	if autonomous(policy) {
@@ -177,4 +185,11 @@ func SnapshotBudget(policy string, base int) int {
 // owner, or with no keep_waiting policy, asks the owner as before.
 func StallStaysWithSupervisor(policy, stallPolicy, waiting string) bool {
 	return autonomous(policy) && stallPolicy == stallPolicyKeepWaiting && waiting == waitingKindExternal
+}
+
+// ParkedStallStaysWithSupervisor reports whether a scheduled check's no-progress streak stays with the supervisor
+// because it already parked the to-do on something external (parkedExternally): under autonomous, whatever the
+// schedule's stall policy. Asking the owner would also replace that park, and so end the wait it reports on.
+func ParkedStallStaysWithSupervisor(policy string, parkedExternally bool) bool {
+	return autonomous(policy) && parkedExternally
 }

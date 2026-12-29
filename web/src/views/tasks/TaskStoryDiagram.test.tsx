@@ -4,7 +4,10 @@ import { useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../../i18n";
+import type { PublicPlacements } from "../../lib/ui-placements-client";
+import { uIPlacementID, uIPlacementRegionID, uIPlacementScope, type UIPlacementBucket } from "../../lib/ui-placements-wire";
 import { TaskStoryDiagram } from "./TaskStoryDiagram";
+import { TASKS_DETAIL_TOOLBAR_REGION, TASKS_STORY_DIAGRAM } from "./tasks-detail-toolbar-placements";
 import type {
   TaskStoryDiagramSelection,
   TaskStoryDiagramSlot,
@@ -13,6 +16,20 @@ import type {
 import { linearStory, qualifyingStory, reportedMergeStory, storyStep } from "./task-story-diagram.test-fixtures";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const placementsState = vi.hoisted(() => ({ value: undefined as PublicPlacements | undefined }));
+vi.mock("../../lib/ui-placements-client", async (original) => ({
+  ...(await original<typeof import("../../lib/ui-placements-client")>()),
+  usePublicUIPlacements: () => placementsState.value,
+}));
+
+const visiblePlacementSnapshot = {
+  effective: ["web:regular", "web:compact"].map((scope): UIPlacementBucket => ({
+    scope: uIPlacementScope(scope),
+    region_id: uIPlacementRegionID(TASKS_DETAIL_TOOLBAR_REGION),
+    entries: [{ id: uIPlacementID(TASKS_STORY_DIAGRAM), visibility: "pinned", binding: { hosts: ["web"] } }],
+  })),
+} as unknown as PublicPlacements;
 
 let host: HTMLDivElement;
 let root: Root;
@@ -37,6 +54,7 @@ function Scene({ story, onSelect, narrow = false }: {
 
 beforeEach(async () => {
   await initI18n("en");
+  placementsState.value = visiblePlacementSnapshot;
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -55,6 +73,7 @@ describe("TaskStoryDiagram", () => {
     ));
 
     expect(host.querySelectorAll("[data-story-node]")).toHaveLength(6);
+    expect(host.querySelectorAll(`[data-ui-placement="${TASKS_STORY_DIAGRAM}"]`)).toHaveLength(6);
     expect(host.querySelectorAll("[data-current-focus]")).toHaveLength(1);
     expect(one("[data-current-focus]").getAttribute("data-story-node")).toBe("blocker");
     expect(host.textContent).toContain("2 parallel workers");
@@ -128,6 +147,22 @@ describe("TaskStoryDiagram", () => {
     expect(host.textContent).toContain("Updated");
   });
 
+  it("stays hidden by default and renders only after the registered placement is visible", async () => {
+    placementsState.value = undefined;
+    await act(async () => root.render(
+      <TaskStoryDiagram story={qualifyingStory()} connected onSelectNode={() => {}} />,
+    ));
+    expect(host.querySelector("[data-task-story-diagram]")).toBeNull();
+    expect(host.textContent).toBe("");
+
+    placementsState.value = visiblePlacementSnapshot;
+    await act(async () => root.render(
+      <TaskStoryDiagram story={qualifyingStory()} connected onSelectNode={() => {}} />,
+    ));
+    expect(host.querySelector("[data-task-story-diagram]")).not.toBeNull();
+    expect(host.querySelectorAll(`[data-ui-placement="${TASKS_STORY_DIAGRAM}"]`)).toHaveLength(6);
+  });
+
   it("retains a complete text flow for simple tasks and narrow layouts", async () => {
     await act(async () => root.render(
       <TaskStoryDiagram story={linearStory()} connected onSelectNode={() => {}} />,
@@ -143,6 +178,7 @@ describe("TaskStoryDiagram", () => {
       <TaskStoryDiagram story={qualifyingStory()} connected narrow onSelectNode={() => {}} />,
     ));
     expect(host.querySelector("[data-task-story-diagram-graph]")).toBeNull();
+    expect(host.querySelectorAll(`[data-ui-placement="${TASKS_STORY_DIAGRAM}"]`)).toHaveLength(6);
     expect(one("[data-task-story-diagram-text]").getAttribute("data-fallback-reason")).toBe("narrow");
     expect(host.textContent).toContain("Ship the production fix");
     expect(host.textContent).toContain("Approve the rollout");

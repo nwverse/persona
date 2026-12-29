@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/bgjob"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -148,7 +150,7 @@ func (s *Service) extensionEvent(ctx context.Context, req assistantwire.Extensio
 	} else {
 		targetID := string(ev.ConversationID)
 		machine, c, ok = s.findSession(ctx, targetID, here.mainRouteMachine())
-		if !ok || machine == "" || !c.Assistant || c.IsDeleted() || c.Archived || s.isArchived(targetID) ||
+		if !ok || machine == "" || !c.Assistant || c.IsDeleted() || c.Archived || s.archive().Has(targetID) ||
 			s.isRoom(targetID) || s.isBackgroundSession(ctx, targetID) {
 			return assistantwire.AssistantEventResult{}, &rpc.Error{
 				Code:    assistantwire.CodeConversationNotFound,
@@ -230,7 +232,7 @@ func (s *Service) deliverObservedEvent(ctx context.Context, machine, to string, 
 			s.logf("%s: event %q: %v; dropped", opts.logFrom, msg.Key, err)
 			return "", &rpc.Error{Code: cmp.Or(opts.goneCode, assistantwire.CodeConversationNotFound), Message: opts.method + ": " + err.Error()}
 		}
-		directFailed, directErr = true, err
+		directFailed, directErr = !errors.Is(err, safetyrefusal.ErrWaits), err // waiting is no failure
 		s.logf("%s: event %q: %v; queued", opts.logFrom, msg.Key, err)
 	}
 	bg := backgroundRunning(c)
@@ -275,6 +277,7 @@ func (s *Service) queueObservedEvent(machine, to string, msg relayMsg, directFai
 
 	var queuedCopy relayMsg
 	q := b.st.Queue[to]
+	sending := b.sending.Sending(to)
 	entries := make([]assistantwire.DaemonAlertQueueEntry, 0, len(q))
 	for i := range q {
 		if q[i].Tool != msg.Tool || (opts.countFrom != "" && q[i].From != opts.countFrom) {
@@ -282,7 +285,7 @@ func (s *Service) queueObservedEvent(machine, to string, msg relayMsg, directFai
 		}
 		entries = append(entries, assistantwire.DaemonAlertQueueEntry{
 			Index: i, Source: q[i].From, Key: q[i].Key, Tried: !q[i].TriedAt.IsZero(),
-			Head: i == 0, Draining: b.draining[to],
+			Head: i == 0, Draining: sending,
 		})
 	}
 	decision := daemonalert.EvaluateQueue(entries, msg.From, msg.Key, opts.queueMost, opts.replace)
@@ -308,34 +311,17 @@ func (s *Service) queueObservedEvent(machine, to string, msg relayMsg, directFai
 
 	if directFailed {
 		q := b.st.Queue[to]
-		if !b.draining[to] && len(q) > 0 && sameRelayValue(q[0], queuedCopy) {
+		if !b.sending.Sending(to) && len(q) > 0 && sameRelayValue(q[0], queuedCopy) {
 			wait := relayRetryGap
 			if relayInDoubt(directErr) || directErr == errRelayQueued {
 				wait = relayLookGap
-				delete(b.stuck, to)
-				delete(b.failedAt, to)
-				delete(b.msgFailedAt, to)
-				delete(b.roleChange, to)
+				b.tries.Woken(to)
 			} else {
-				now := time.Now()
-				if b.failedAt != nil {
-					b.failedAt[to] = now
-				}
-				b.recordMsgFailedLocked(to, queuedCopy, now)
-				if b.stuck != nil {
-					b.stuck[to] = queuedCopy
-				}
-				if b.roleChange != nil {
-					if roleChangeBusy(directErr) {
-						b.roleChange[to] = background
-					} else {
-						delete(b.roleChange, to)
-					}
-				}
+				b.tries.HeadMissed(to, relayMsgID(to, queuedCopy), queuedCopy, time.Now(), roleChangeBusy(directErr), background)
 			}
 			s.drainAfterLocked(machine, to, wait)
 		} else {
-			shouldDrain = !b.draining[to]
+			shouldDrain = !b.sending.Sending(to)
 		}
 	} else {
 		shouldDrain = true

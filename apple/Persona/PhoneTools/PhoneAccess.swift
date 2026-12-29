@@ -174,8 +174,8 @@ final class LocationAuthorizationWaiter: NSObject, CLLocationManagerDelegate {
 /// so the best we can do is remember that the user was asked. A denied read
 /// permission shows up later as empty results, not as an error.
 enum HealthAccess {
-    nonisolated private static let askedKey = "phoneAuth.health.asked"
-    private static let store = HKHealthStore()
+    nonisolated private static let askedKey = PrefKey.phoneAuthHealthAsked.name
+    private static var store: HKHealthStore { HealthStoreShared.shared }
     private static let recoveryLock = OSAllocatedUnfairLock(initialState: false)
     private static var recoveryTask: Task<Void, Never>?
 
@@ -185,7 +185,7 @@ enum HealthAccess {
     /// actor via `startLostFlagRecoveryIfNeeded()`.
     static func cachedStatus() -> PhoneAuthStatus {
         guard healthDataAvailable() else { return .unavailable }
-        if UserDefaults.standard.bool(forKey: askedKey) { return .granted }
+        if UserDefaults.standard.pref(.phoneAuthHealthAsked) { return .granted }
         startLostFlagRecoveryIfNeeded()
         return .notDetermined
     }
@@ -205,7 +205,7 @@ enum HealthAccess {
     /// while HealthKit still remembers Persona's write authorization prompts.
     static func startLostFlagRecoveryIfNeeded() {
         guard healthDataAvailable(),
-              !UserDefaults.standard.bool(forKey: askedKey)
+              !UserDefaults.standard.pref(.phoneAuthHealthAsked)
         else { return }
         let shouldStart = recoveryLock.withLock { started in
             if started { return false }
@@ -217,7 +217,10 @@ enum HealthAccess {
             defer { recoveryTask = nil }
             guard await recoverLostFlag() else { return }
             NotificationCenter.default.post(name: .phoneAccessAnswered, object: nil)
-            await HealthTool.refreshSnapshot()
+            #if os(iOS)
+            HealthSummaryObserver.shared.sync()
+            #endif
+            _ = await HealthTool.refreshSnapshot(allowPrompt: false)
         }
     }
 
@@ -226,7 +229,7 @@ enum HealthAccess {
     @discardableResult
     static func recoverLostFlag() async -> Bool {
         guard healthDataAvailable(),
-              !UserDefaults.standard.bool(forKey: askedKey)
+              !UserDefaults.standard.pref(.phoneAuthHealthAsked)
         else { return false }
         let probe = askedByHealthKit
         let writeTypes = HealthTool.writeTypes
@@ -235,7 +238,7 @@ enum HealthAccess {
                 if let probe {
                     continuation.resume(returning: probe())
                 } else {
-                    let healthStore = HKHealthStore()
+                    let healthStore = HealthStoreShared.shared
                     continuation.resume(
                         returning: writeTypes.contains { healthStore.authorizationStatus(for: $0) != .notDetermined }
                     )
@@ -243,7 +246,7 @@ enum HealthAccess {
             }
         }
         guard !Task.isCancelled, asked else { return false }
-        UserDefaults.standard.set(true, forKey: askedKey)
+        UserDefaults.standard.setPref(true, for: .phoneAuthHealthAsked)
         return true
     }
 
@@ -260,9 +263,12 @@ enum HealthAccess {
         do {
             // The AI write tool only: intake sync requests its own two write types when explicitly enabled.
             _ = try await store.requestAuthorization(toShare: HealthTool.writeTypes, read: read)
-            UserDefaults.standard.set(true, forKey: askedKey)
+            UserDefaults.standard.setPref(true, for: .phoneAuthHealthAsked)
             recoveryTask?.cancel()
             recoveryTask = nil
+            #if os(iOS)
+            HealthSummaryObserver.shared.sync()
+            #endif
         } catch {
             // Leave the flag alone so the settings screen can offer to try again.
         }
@@ -276,7 +282,7 @@ enum HealthAccess {
         guard PhoneDataSource.health.isEnabled else { return .denied }
         let available = isHealthDataAvailable?() ?? HKHealthStore.isHealthDataAvailable()
         guard available else { return .unavailable }
-        return UserDefaults.standard.bool(forKey: askedKey) ? .granted : .unknown
+        return UserDefaults.standard.pref(.phoneAuthHealthAsked) ? .granted : .unknown
     }
 
     static func requireAccess() throws {

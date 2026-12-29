@@ -77,6 +77,16 @@ func LinkedAt(at iter.Seq[time.Time], made time.Time) time.Time {
 	return latest
 }
 
+// DispatchedSource reports whether a TodoAgent source string indicates a conversation/task-dispatched launch rather
+// than a standalone manually opened session linked to a todo later.
+func DispatchedSource(source string) bool {
+	switch source {
+	case "assistant_start", "spawned", "leader", "worker", "review", "dispatched", "role-stage", "role-seat":
+		return true
+	}
+	return false
+}
+
 // BySession are sessions by computer and id, nil for none.
 func BySession(sessions []proto.Session) map[[2]string]proto.Session {
 	if len(sessions) == 0 {
@@ -87,4 +97,58 @@ func BySession(sessions []proto.Session) map[[2]string]proto.Session {
 		out[[2]string{c.MachineID, c.SessionID}] = c
 	}
 	return out
+}
+
+// TaskSpaceRoots indexes the eligible sessions of one canonical machine for a single reconciliation.
+type TaskSpaceRoots struct {
+	machine, only string
+	roots         map[string]string
+}
+
+// NewTaskSpaceRoots restricts a resume to only one session, or includes the whole machine for a snapshot.
+func NewTaskSpaceRoots(machine, only string) *TaskSpaceRoots {
+	return &TaskSpaceRoots{machine: machine, only: only, roots: make(map[string]string)}
+}
+
+// Record adds an active link. An open task takes precedence over a completed one.
+func (r *TaskSpaceRoots) Record(machine, session, source, task, via string, done bool) {
+	if machine != r.machine || session == "" || r.only != "" && r.only != session {
+		return
+	}
+	var root string
+	switch source {
+	case "leader":
+		root = task
+	case "worker":
+		root = via
+	}
+	if root != "" && (!done || r.roots[session] == "") {
+		r.roots[session] = root
+	}
+}
+
+// Root returns the leader's task ID, or an empty string for an unrelated session.
+func (r *TaskSpaceRoots) Root(session string) string { return r.roots[session] }
+
+// ReportSessions indexes leader report rows by machine and session for both projection and triage.
+type ReportSessions map[[2]string]proto.Session
+
+func IndexReportSessions(lists map[string][]proto.Session) ReportSessions {
+	n := 0
+	for _, list := range lists {
+		n += len(list)
+	}
+	rows := make(ReportSessions, n)
+	for machine, list := range lists {
+		for _, row := range list {
+			row.MachineID = machine
+			rows[[2]string{machine, row.SessionID}] = row
+		}
+	}
+	return rows
+}
+
+func (rows ReportSessions) Lookup(machine, id string) (proto.Session, bool) {
+	row, ok := rows[[2]string{machine, id}]
+	return row, ok
 }

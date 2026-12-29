@@ -3,26 +3,47 @@ package ui
 import (
 	"fmt"
 	"math"
-	"strings"
+	"math/bits"
+	"strconv"
 )
 
-// formatTokens writes a token count the way the apps do (apple/Shared/TokenUsage.swift's TokenFormat): K / M / B,
-// three significant digits, no trailing zeros, below 1,000 as is, and a value that rounds to 1,000 of a unit steps up
-// to the next (999,500 is 1M).
-func formatTokens(n int64) string {
-	sign := ""
-	if n < 0 {
-		sign, n = "-", -n
+// satAddInt64 adds two signed 64-bit counts, clamping at the range instead of wrapping.
+func satAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
 	}
-	return sign + formatPositive(n)
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+// satAddInt adds two signed counts, clamping at the int range instead of wrapping.
+func satAddInt(a, b int) int {
+	if b > 0 && a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	if b < 0 && a < math.MinInt-b {
+		return math.MinInt
+	}
+	return a + b
+}
+
+// formatTokens follows spec/fixtures/token-count. Counts below 1,000 stay as is.
+// A count that rounds to 1,000 of a unit steps up to the next unit (999,500 is 1M).
+func formatTokens(n int64) string {
+	if n < 0 {
+		return "-" + formatPositive(uint64(-(n+1))+1)
+	}
+	return formatPositive(uint64(n))
 }
 
 // formatPositive formats a non-negative count. Each step returns when the number is below the following unit, so a
 // value that rounds to 1,000 of one unit falls through to the next.
-func formatPositive(n int64) string {
+func formatPositive(n uint64) string {
 	switch {
 	case n < 1_000:
-		return fmt.Sprintf("%d", n)
+		return strconv.FormatUint(n, 10)
 	case n < 999_500:
 		return digits(n, 1_000) + "K"
 	case n < 999_500_000:
@@ -34,8 +55,8 @@ func formatPositive(n int64) string {
 	}
 }
 
-// digits writes n/unit with three significant digits and no trailing zeros.
-func digits(n, unit int64) string {
+// digits rounds n/unit to three significant digits and drops only fractional trailing zeros.
+func digits(n, unit uint64) string {
 	x := float64(n) / float64(unit)
 	pow := 100.0
 	switch {
@@ -44,8 +65,7 @@ func digits(n, unit int64) string {
 	case x >= 10:
 		pow = 10
 	}
-	s := fmt.Sprintf("%g", math.Round(x*pow)/pow)
-	return strings.TrimRight(strings.TrimRight(s, "0"), ".")
+	return strconv.FormatFloat(math.Round(x*pow)/pow, 'f', -1, 64)
 }
 
 // formatChange writes the change of now against before as a signed percent. A before of zero has no percent.
@@ -79,12 +99,18 @@ func formatRatio(used, limit int64) (text, tone string) {
 	pct := float64(used) / float64(limit) * 100
 	tone = "positive"
 	switch {
-	case pct >= 100:
+	case used >= limit:
 		tone = "danger"
-	case pct >= 80:
+	case used >= 0 && crossedFourFifths(used, limit):
 		tone = "caution"
 	}
 	return fmt.Sprintf("%.0f%%", math.Min(pct, 999)), tone
+}
+
+func crossedFourFifths(used, limit int64) bool {
+	uhi, ulo := bits.Mul64(uint64(used), 5)
+	lhi, llo := bits.Mul64(uint64(limit), 4)
+	return uhi > lhi || (uhi == lhi && ulo >= llo)
 }
 
 // launcherName is how a launcher with no name is shown: a session opened straight from a terminal (the skill's

@@ -1362,7 +1362,7 @@ func (e *Engine) repairLarkSyncSenders(src Source, sc SourceChat, cut time.Time,
 					ds.rows[dl.first] = newPrefix + ds.rows[dl.first][len(oldPrefix):]
 					newText := strings.Join(ds.rows[dl.first:dl.last+1], "\n")
 					newBody := newSender + ": " + t[6+len(unknownSender+": "):]
-					r.Lines[m.ID] = messageReceiptLine{Hash: receiptBodyHash(newBody), Mine: false}
+					r.Lines[m.ID] = messageReceiptLine{Hash: receiptBodyHash(newBody), Mine: false, AuthorType: r.Lines[m.ID].AuthorType}
 					if hasLedger && lerr == nil {
 						if rule, ok := ledger.Lines[day][dl.key]; ok {
 							delete(ledger.Lines[day], dl.key)
@@ -1468,6 +1468,9 @@ func (e *Engine) repairLarkSyncSenders(src Source, sc SourceChat, cut time.Time,
 	}
 	if finalChat.ID != "" {
 		e.index(KindChat, finalChat.ID, finalChat.Name, finalChat.Tagging, finalChat.OneLine, finalChat.LastAt)
+	}
+	if nameFilled && finalChat.Kind == "group" && finalChat.Name != "" {
+		e.refreshGroupMemberSummaries(finalChat.People)
 	}
 	if refsRemoved {
 		s.syncIndexIfExists()

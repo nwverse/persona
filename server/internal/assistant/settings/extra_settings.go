@@ -29,6 +29,8 @@ const (
 	RestartAutoResumeKey              = "assistant.restart_auto_resume"
 	IdleCloseHoursKey                 = "assistant.idle_close_hours"
 	ArchiveClosedDaysKey              = "assistant.archive_closed_days"
+	KeepOpenPRSessionsKey             = "assistant.keep_open_pr_sessions"
+	ArchiveMergedPRHoursKey           = "assistant.archive_merged_pr_hours"
 	StaleTodoUnstartedAfterMinutesKey = "assistant.stale_todo_unstarted_after_minutes"
 	ApprovalInlinePreviewKey          = "assistant.approval_inline_preview"
 	ApprovalInlinePreviewMaxCharsKey  = "assistant.approval_inline_preview_max_chars"
@@ -36,6 +38,7 @@ const (
 	InboxTriageEnabledKey             = "assistant.inbox_triage_enabled"
 	InboxTranslateEnabledKey          = "assistant.inbox_translate_enabled"
 	SchedulesPausedKey                = "assistant.schedules_paused"
+	RuleSuggestionsEnabledKey         = "assistant.rule_suggestions_enabled"
 	SupervisionDigestEnabledKey       = "assistant.supervision_digest_enabled"
 	SupervisionDirectionDenoiseKey    = "assistant.supervision_direction_denoise"
 	SpendingCapSettingToolKey         = "assistant.spending_cap"
@@ -43,13 +46,17 @@ const (
 )
 
 // AllLabsWithProfile builds every manager-scoped Lab entry, all extra user-visible profile settings,
-// plus spending_cap and workflow_budget, returning the adapted slice directly so the root package stays flat.
+// plus spending_cap, workflow_budget and outbound_user_confirm, returning the adapted slice directly so the root
+// package stays flat.
 func BindAllLabsAndExtra[P, C, T any](
 	c LabCatalog[P, C],
 	uiLabs func(*P) *assistantwire.UILabs,
 	bools func(string, *P) **bool,
 	strs func(string, *P) *string,
+	ownerAliases func(*P) *[]string,
 	ints func(string, *P) **int,
+	ownedInts map[string]OwnedField[P, int],
+	ownedBools map[string]OwnedField[P, bool],
 	store func() platform.Store,
 	budget func() *workflowbudget.Controller,
 	adapt func(string, func(i18n.Lang) string, func(context.Context) (string, error), error) (C, error),
@@ -73,11 +80,14 @@ func BindAllLabsAndExtra[P, C, T any](
 		c.Approval(b("auto_approve_reversible_settings")),
 		c.featureChannelEntry(s("feature_channel")),
 		c.timezoneEntry(s("timezone"), b("timezone_picked")),
+		c.ownerAliasesEntry(ownerAliases),
 		c.profileBoolEntry(NextSuggestionsKey, "next_suggestions", b("next_suggestions"), false),
 		c.profileBoolEntry(WorkGuideKey, "work_guide", b("work_guide"), true),
 		c.profileBoolEntry(RestartAutoResumeKey, "restart_auto_resume", b("restart_auto_resume"), false),
-		c.profileIntEntry(IdleCloseHoursKey, "idle_close_hours", i("idle_close_hours"), idleclose.DefaultIdleCloseHours, 0, idleclose.MaxIdleCloseHours),
-		c.profileIntEntry(ArchiveClosedDaysKey, "archive_closed_days", i("archive_closed_days"), 3, 0, 3650),
+		c.ownedIntEntry(IdleCloseHoursKey, "idle_close_hours", ownedInts["idle_close_hours"], idleclose.DefaultIdleCloseHours, 0, idleclose.MaxIdleCloseHours),
+		c.ownedIntEntry(ArchiveClosedDaysKey, "archive_closed_days", ownedInts["archive_closed_days"], 3, 0, 3650),
+		c.ownedBoolEntry(KeepOpenPRSessionsKey, "keep_open_pr_sessions", ownedBools["keep_open_pr_sessions"], true),
+		c.ownedIntEntry(ArchiveMergedPRHoursKey, "archive_merged_pr_hours", ownedInts["archive_merged_pr_hours"], 2, 0, 8760),
 		c.profileIntEntry(StaleTodoUnstartedAfterMinutesKey, "stale_todo_unstarted_after_minutes", i("stale_todo_unstarted_after_minutes"), 360, radar.MinThresholdMinutes, radar.MaxThresholdMinutes),
 		c.profileBoolEntry(ApprovalInlinePreviewKey, "approval_inline_preview", b("approval_inline_preview"), true),
 		c.approvalPreviewMaxCharsEntry(i("approval_inline_preview_max_chars")),
@@ -85,10 +95,11 @@ func BindAllLabsAndExtra[P, C, T any](
 		c.profileBoolEntry(InboxTriageEnabledKey, "inbox_triage_enabled", b("inbox_triage_enabled"), true),
 		c.profileBoolEntry(InboxTranslateEnabledKey, "inbox_translate_enabled", b("inbox_translate_enabled"), true),
 		c.profileBoolEntry(SchedulesPausedKey, "schedules_paused", b("schedules_paused"), false),
+		c.profileBoolEntry(RuleSuggestionsEnabledKey, "rule_suggestions_enabled", b("rule_suggestions_enabled"), true),
 		c.profileBoolEntry(SupervisionDigestEnabledKey, "supervision_digest_enabled", b("supervision_digest_enabled"), false),
 		c.profileBoolEntry(SupervisionDirectionDenoiseKey, "supervision_direction_denoise", b("supervision_direction_denoise"), false),
 	)
-	out := make([]T, 0, len(entries)+2)
+	out := make([]T, 0, len(entries)+3)
 	for _, entry := range entries {
 		out = append(out, BindLab(entry, bind))
 	}
@@ -96,6 +107,7 @@ func BindAllLabsAndExtra[P, C, T any](
 	out = append(out,
 		bind(ManagerEntry(SpendingCapSettingToolKey, getSet), nil, nil, SpendingCapGet(nil), SpendingCapSet(store, nil, adapt)),
 		bind(ManagerEntry(WorkflowBudgetSettingToolKey, getSet), nil, nil, WorkflowBudgetGet(budget), WorkflowBudgetSet(store, budget, adapt)),
+		bind(ManagerEntry(OutboundUserConfirmKey, getSet), nil, nil, OutboundUserConfirmGet(store), OutboundUserConfirmSet(store, adapt)),
 	)
 	return out
 }
@@ -243,51 +255,60 @@ func (c LabCatalog[P, C]) approvalPreviewMaxCharsEntry(field func(*P) **int) Lab
 }
 
 func (c LabCatalog[P, C]) profileBoolEntry(key, msgSuffix string, field func(*P) **bool, fallback bool) Lab[P, C] {
-	title := func(l i18n.Lang) string { return i18n.T(l, "assistant-settings_tool.title_"+msgSuffix) }
-	effective := func(p *bool) bool {
-		if p == nil {
-			return fallback
-		}
-		return *p
-	}
-	return Lab[P, C]{
-		spec:  ManagerEntry(key, []string{"get", "set"}),
-		title: title,
-		get: func(ctx context.Context) (string, error) {
-			v, ok := c.read(ctx)
-			if !ok {
-				return "", c.unread
-			}
-			return strconv.FormatBool(effective(*field(&v))), nil
-		},
-		set: func(ctx context.Context, raw json.RawMessage) (C, error) {
-			trimmed := bytes.TrimSpace(raw)
-			if !bytes.Equal(trimmed, []byte("true")) && !bytes.Equal(trimmed, []byte("false")) {
-				var zero C
-				return zero, fmt.Errorf("%s must be true or false", key)
-			}
-			nextVal, _ := strconv.ParseBool(string(trimmed))
-			v, ok := c.saved(ctx)
-			if !ok {
-				var zero C
-				return zero, c.unread
-			}
-			before := effective(*field(&v))
-			nextPtr := &nextVal
-			return c.prepare(newLabChange(key, fieldValue(field), v, nextPtr,
-				func(p *P) { *field(p) = nextPtr }, before, nextVal, false, title))
-		},
-	}
+	return c.ownedBoolEntry(key, msgSuffix, pointerField(field), fallback)
 }
 
 func (c LabCatalog[P, C]) profileIntEntry(key, msgSuffix string, field func(*P) **int, fallback, lo, hi int) Lab[P, C] {
-	title := func(l i18n.Lang) string { return i18n.T(l, "assistant-settings_tool.title_"+msgSuffix) }
-	effective := func(p *int) int {
-		if p == nil {
-			return fallback
-		}
-		return *p
+	return c.ownedIntEntry(key, msgSuffix, pointerField(field), fallback, lo, hi)
+}
+
+// OwnedField is a profile member its own package keeps: its saved JSON, null when never set, and how to save it.
+type OwnedField[P, V any] struct {
+	image func(P) json.RawMessage
+	write func(*P, V)
+}
+
+func NewOwnedField[P, V any](image func(P) json.RawMessage, write func(*P, V)) OwnedField[P, V] {
+	return OwnedField[P, V]{image: image, write: write}
+}
+
+func pointerField[P, V any](field func(*P) **V) OwnedField[P, V] {
+	return NewOwnedField(fieldValue(field), func(p *P, v V) { *field(p) = &v })
+}
+
+// saved is the stored value as it is, even one out of range, or fallback when there is none.
+func (f OwnedField[P, V]) saved(p P, fallback V) V {
+	var v *V
+	if json.Unmarshal(f.image(p), &v) != nil || v == nil {
+		return fallback
 	}
+	return *v
+}
+
+func (c LabCatalog[P, C]) ownedBoolEntry(key, msgSuffix string, field OwnedField[P, bool], fallback bool) Lab[P, C] {
+	return ownedEntry(c, key, msgSuffix, field, fallback, strconv.FormatBool, func(raw json.RawMessage) (bool, error) {
+		switch string(bytes.TrimSpace(raw)) {
+		case "true":
+			return true, nil
+		case "false":
+			return false, nil
+		}
+		return false, fmt.Errorf("%s must be true or false", key)
+	})
+}
+
+func (c LabCatalog[P, C]) ownedIntEntry(key, msgSuffix string, field OwnedField[P, int], fallback, lo, hi int) Lab[P, C] {
+	return ownedEntry(c, key, msgSuffix, field, fallback, strconv.Itoa, func(raw json.RawMessage) (int, error) {
+		var n int
+		if err := json.Unmarshal(raw, &n); err != nil || n < lo || n > hi {
+			return 0, fmt.Errorf("%s must be an integer from %d to %d", key, lo, hi)
+		}
+		return n, nil
+	})
+}
+
+func ownedEntry[P, C, V any](c LabCatalog[P, C], key, msgSuffix string, field OwnedField[P, V], fallback V, show func(V) string, parse func(json.RawMessage) (V, error)) Lab[P, C] {
+	title := func(l i18n.Lang) string { return i18n.T(l, "assistant-settings_tool.title_"+msgSuffix) }
 	return Lab[P, C]{
 		spec:  ManagerEntry(key, []string{"get", "set"}),
 		title: title,
@@ -296,23 +317,19 @@ func (c LabCatalog[P, C]) profileIntEntry(key, msgSuffix string, field func(*P) 
 			if !ok {
 				return "", c.unread
 			}
-			return strconv.Itoa(effective(*field(&v))), nil
+			return show(field.saved(v, fallback)), nil
 		},
 		set: func(ctx context.Context, raw json.RawMessage) (C, error) {
-			var nextVal int
-			if err := json.Unmarshal(raw, &nextVal); err != nil || nextVal < lo || nextVal > hi {
-				var zero C
-				return zero, fmt.Errorf("%s must be an integer from %d to %d", key, lo, hi)
+			var zero C
+			next, err := parse(raw)
+			if err != nil {
+				return zero, err
 			}
 			v, ok := c.saved(ctx)
 			if !ok {
-				var zero C
 				return zero, c.unread
 			}
-			before := effective(*field(&v))
-			nextPtr := &nextVal
-			return c.prepare(newLabChange(key, fieldValue(field), v, nextPtr,
-				func(p *P) { *field(p) = nextPtr }, before, nextVal, false, title))
+			return c.prepare(newLabChange(key, field.image, v, next, func(p *P) { field.write(p, next) }, field.saved(v, fallback), next, false, title))
 		},
 	}
 }

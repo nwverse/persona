@@ -43,6 +43,25 @@ type fleetLivePorts struct {
 
 // NewFleetLive constructs the live-content component on the root's narrow fleet ports.
 func NewFleetLive(base platform.Base, p FleetLivePorts) *fleetlive.Component {
+	requirePorts("NewFleetLive",
+		portCheck{"Base", base != nil},
+		portCheck{"Computers", p.Computers != nil},
+		portCheck{"Cutoffs", p.Cutoffs != nil},
+		portCheck{"DecoratedInto", p.DecoratedInto != nil},
+		portCheck{"FleetMachines", p.FleetMachines != nil},
+		portCheck{"FleetOn", p.FleetOn != nil},
+		portCheck{"ForgetCountsTold", p.ForgetCountsTold != nil},
+		portCheck{"HideAgentIntroducedUnread", p.HideAgentIntroducedUnread != nil},
+		portCheck{"Hub", p.Hub != nil},
+		portCheck{"MachineName", p.MachineName != nil},
+		portCheck{"MutedAs", p.MutedAs != nil},
+		portCheck{"PruneRemovedFoldMachines", p.PruneRemovedFoldMachines != nil},
+		portCheck{"TellCounts", p.TellCounts != nil},
+		portCheck{"TellTrays", p.TellTrays != nil},
+		portCheck{"TodoCounts", p.TodoCounts != nil},
+		portCheck{"TurnStarts", p.TurnStarts != nil},
+		portCheck{"VisiblePendingCards", p.VisiblePendingCards != nil},
+	)
 	return fleetlive.New(fleetLiveHost{Base: base, fleetLivePorts: p})
 }
 
@@ -111,6 +130,21 @@ type readinessPorts struct {
 
 // NewReadiness constructs the main-conversation readiness component.
 func NewReadiness(base platform.Base, routes platform.Routes, p ReadinessPorts) *readiness.Component {
+	requirePorts("NewReadiness",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"HistoryTimeout", p.HistoryTimeout != nil},
+		portCheck{"LatestTurnError", p.LatestTurnError != nil},
+		portCheck{"MainChat", p.MainChat != nil},
+		portCheck{"MainLauncherNow", p.MainLauncherNow != nil},
+		portCheck{"MainSession", p.MainSession != nil},
+		portCheck{"Models", p.Models != nil},
+		portCheck{"NodeAnnounced", p.NodeAnnounced != nil},
+		portCheck{"PendingAssistantMachine", p.PendingAssistantMachine != nil},
+		portCheck{"SendModel", p.SendModel != nil},
+		portCheck{"SessionTurnErrorCode", p.SessionTurnErrorCode != nil},
+		portCheck{"TurnErrorCode", p.TurnErrorCode != nil},
+	)
 	return readiness.New(readinessHost{Base: base, Routes: routes, readinessPorts: p})
 }
 
@@ -168,6 +202,23 @@ type agentNamingPorts struct {
 
 // NewAgentNaming constructs the session-naming component on the root's narrow ports.
 func NewAgentNaming(base platform.Base, routes platform.Routes, sessions platform.SessionLookup, p AgentNamingPorts) *agentnaming.Component {
+	requirePorts("NewAgentNaming",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"SessionLookup", sessions != nil},
+		portCheck{"ArchivedRow", p.ArchivedRow != nil},
+		portCheck{"Ask", p.Ask != nil},
+		portCheck{"FindAgent", p.FindAgent != nil},
+		portCheck{"FleetMachine", p.FleetMachine != nil},
+		portCheck{"FleetOn", p.FleetOn != nil},
+		portCheck{"InteractionPages", p.InteractionPages != nil},
+		portCheck{"IsMain", p.IsMain != nil},
+		portCheck{"Models", p.Models != nil},
+		portCheck{"NamingPrefs", p.NamingPrefs != nil},
+		portCheck{"PublishSessions", p.PublishSessions != nil},
+		portCheck{"UseHerdrTabName", p.UseHerdrTabName != nil},
+		portCheck{"UserSpoke", p.UserSpoke != nil},
+	)
 	return agentnaming.New(agentNamingHost{Base: base, Routes: routes, SessionLookup: sessions, agentNamingPorts: p})
 }
 
@@ -223,6 +274,17 @@ type suggestNextPorts struct {
 
 // NewSuggestNext constructs the next-message suggestion component.
 func NewSuggestNext(base platform.Base, p SuggestNextPorts) *suggestnext.Component {
+	requirePorts("NewSuggestNext",
+		portCheck{"Base", base != nil},
+		portCheck{"DeliveryCloseout", p.DeliveryCloseout != nil},
+		portCheck{"FullItem", p.FullItem != nil},
+		portCheck{"LastTurn", p.LastTurn != nil},
+		portCheck{"Models", p.Models != nil},
+		portCheck{"NextSuggestionsOn", p.NextSuggestionsOn != nil},
+		portCheck{"PublishSessions", p.PublishSessions != nil},
+		portCheck{"SessionWatched", p.SessionWatched != nil},
+		portCheck{"TurnFailed", p.TurnFailed != nil},
+	)
 	return suggestnext.New(suggestNextHost{Base: base, suggestNextPorts: p})
 }
 

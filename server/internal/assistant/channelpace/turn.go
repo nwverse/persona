@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/channelimages"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -48,20 +49,20 @@ type StartTurn struct {
 	defaultTags   []string
 	pick          any
 	purpose       string
-	modelOverride *channel.ModelOverride
+	modelOverride *wire.ChannelModelOverride
 }
 
-func NewStartTurn(text string, images []proto.Image, main, public bool, defaultTags []string, pick any, purpose string, modelOverride *channel.ModelOverride) *StartTurn {
+func NewStartTurn(text string, images []proto.Image, main, public bool, defaultTags []string, pick any, purpose string, modelOverride *wire.ChannelModelOverride) *StartTurn {
 	return &StartTurn{text: text, images: images, main: main, public: public, defaultTags: defaultTags, pick: pick, purpose: purpose, modelOverride: modelOverride}
 }
-func (s *StartTurn) Text() string                          { return s.text }
-func (s *StartTurn) Images() []proto.Image                 { return s.images }
-func (s *StartTurn) Main() bool                            { return s.main }
-func (s *StartTurn) Public() bool                          { return s.public }
-func (s *StartTurn) DefaultTags() []string                 { return s.defaultTags }
-func (s *StartTurn) Pick() any                             { return s.pick }
-func (s *StartTurn) Purpose() string                       { return s.purpose }
-func (s *StartTurn) ModelOverride() *channel.ModelOverride { return s.modelOverride }
+func (s *StartTurn) Text() string                              { return s.text }
+func (s *StartTurn) Images() []proto.Image                     { return s.images }
+func (s *StartTurn) Main() bool                                { return s.main }
+func (s *StartTurn) Public() bool                              { return s.public }
+func (s *StartTurn) DefaultTags() []string                     { return s.defaultTags }
+func (s *StartTurn) Pick() any                                 { return s.pick }
+func (s *StartTurn) Purpose() string                           { return s.purpose }
+func (s *StartTurn) ModelOverride() *wire.ChannelModelOverride { return s.modelOverride }
 
 // SendSpec is the typed source of the session.send parameter map the root adapter encodes.
 type SendSpec struct {
@@ -70,18 +71,30 @@ type SendSpec struct {
 	clientMsgID   string
 	public        bool
 	images        []proto.Image
-	modelOverride *channel.ModelOverride
+	modelOverride *wire.ChannelModelOverride
 }
 
-func NewSendSpec(sessionID, text, clientMsgID string, public bool, images []proto.Image, modelOverride *channel.ModelOverride) *SendSpec {
+func NewSendSpec(sessionID, text, clientMsgID string, public bool, images []proto.Image, modelOverride *wire.ChannelModelOverride) *SendSpec {
 	return &SendSpec{sessionID: sessionID, text: text, clientMsgID: clientMsgID, public: public, images: images, modelOverride: modelOverride}
 }
-func (s *SendSpec) SessionID() string                     { return s.sessionID }
-func (s *SendSpec) Text() string                          { return s.text }
-func (s *SendSpec) ClientMsgID() string                   { return s.clientMsgID }
-func (s *SendSpec) Public() bool                          { return s.public }
-func (s *SendSpec) Images() []proto.Image                 { return s.images }
-func (s *SendSpec) ModelOverride() *channel.ModelOverride { return s.modelOverride }
+func (s *SendSpec) SessionID() string     { return s.sessionID }
+func (s *SendSpec) Text() string          { return s.text }
+func (s *SendSpec) ClientMsgID() string   { return s.clientMsgID }
+func (s *SendSpec) Public() bool          { return s.public }
+func (s *SendSpec) Images() []proto.Image { return s.images }
+
+// ModelParams are the model parameters of session.send that the message's override sets.
+func (s *SendSpec) ModelParams() map[string]any {
+	params := map[string]any{}
+	if o := s.modelOverride; o != nil {
+		for name, value := range map[string]string{"launcher": o.Launcher, "runtime": o.Runtime, "model": o.Model, "effort": o.Effort, "channel": o.Channel} {
+			if value != "" {
+				params[name] = value
+			}
+		}
+	}
+	return params
+}
 
 // Turn is a prepared channel turn: the run identity always, and either a StartTurn (new conversation) or a SendSpec
 // (an existing one). A nil Turn means the message carried nothing renderable.
@@ -107,7 +120,7 @@ func BuildChannelTurn(ctx context.Context, p TurnPort, binding Binding, v channe
 	if v.ID == "" {
 		return nil, fmt.Errorf("no channel %s", id)
 	}
-	if v.Kind == channel.KindMention && m.Owner == nil {
+	if notOwners(m) || v.Kind == channel.KindMention && !m.VerifiedOwner() {
 		return nil, errors.New(i18n.T(p.BotLang(ctx), "assistant-channels_plugin.mention_owner_required"))
 	}
 	caps := v.Capabilities.Normalized()
@@ -115,6 +128,7 @@ func BuildChannelTurn(ctx context.Context, p TurnPort, binding Binding, v channe
 	if err != nil {
 		return nil, err
 	}
+	watchContext(ctx, rt.Machine())
 	locale, owner, assistantName := p.Hello(ctx)
 	lang := i18n.Lang(locale)
 	// Files are offered where an answer's are read: in a private reply, from a conversation in the assistant directory
@@ -173,7 +187,7 @@ func BuildChannelTurn(ctx context.Context, p TurnPort, binding Binding, v channe
 		(m.TargetOverride.Kind == channel.TargetMain ||
 			m.TargetOverride.Kind == channel.TargetConversation ||
 			(m.TargetOverride.Kind == channel.TargetNew && !binding.IsThread()))
-	override := m.ModelOverride.Normalized()
+	override := channel.NormalizedModelOverride(m.ModelOverride)
 	if rt.IsNew() {
 		var pick any
 		purpose := ""
@@ -197,7 +211,9 @@ func BuildChannelTurn(ctx context.Context, p TurnPort, binding Binding, v channe
 	if !p.ThreadBindingCurrent(binding) {
 		return nil, ErrAdmissionChanged
 	}
-	p.UserSpoke(ctx, rt.Machine(), sid) // unarchived, and its title the user's to keep
+	if m.VerifiedOwner() {
+		p.UserSpoke(ctx, rt.Machine(), sid) // unarchived, and its title the user's to keep
+	}
 	send := NewSendSpec(sid, text, cid, v.Kind == channel.KindMention, images, override)
 	return &Turn{run: run, send: send, transientTarget: transientTarget}, nil
 }

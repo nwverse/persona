@@ -320,7 +320,7 @@ func buildBackfillFixture(t *testing.T, fallback []string) (*Curator, *model.Rou
 				Candidate string        `json:"candidate,omitempty"`
 				Attempts  []attemptWire `json:"attempts,omitempty"`
 			}{
-				ModelCompleteResult: wire.ModelCompleteResult{Text: replyText, Model: cand, StopReason: "end_turn"},
+				ModelCompleteResult: wire.ModelCompleteResult{Text: replyText, JSON: json.RawMessage(replyText), Model: cand, StopReason: "end_turn"},
 				Candidate:           cand,
 				Attempts:            attempts,
 			}
@@ -841,7 +841,8 @@ func TestForcedRerunCrossPromptBackfillOnlyRefusedLeafAndSignals(t *testing.T) {
 						Candidate string `json:"candidate,omitempty"`
 					}{
 						ModelCompleteResult: wire.ModelCompleteResult{
-							Text: `{"summary":[],"facts":[],"mentions":[],"assertions":[],"observations":[]}`, Model: cand, StopReason: "end_turn",
+							Text: `{"summary":[],"facts":[],"mentions":[],"assertions":[],"observations":[]}`,
+							JSON: json.RawMessage(`{"summary":[],"facts":[],"mentions":[],"assertions":[],"observations":[]}`), Model: cand, StopReason: "end_turn",
 						},
 						Candidate: cand,
 					}
@@ -1004,7 +1005,8 @@ func TestForcedRerunCrossPromptBackfillOnlyRefusedLeafAndSignals(t *testing.T) {
 						Candidate string `json:"candidate,omitempty"`
 					}{
 						ModelCompleteResult: wire.ModelCompleteResult{
-							Text: `{"summary":[],"facts":[],"mentions":[],"assertions":[],"observations":[]}`, Model: cand, StopReason: "end_turn",
+							Text: `{"summary":[],"facts":[],"mentions":[],"assertions":[],"observations":[]}`,
+							JSON: json.RawMessage(`{"summary":[],"facts":[],"mentions":[],"assertions":[],"observations":[]}`), Model: cand, StopReason: "end_turn",
 						},
 						Candidate: cand,
 					}
@@ -1052,7 +1054,7 @@ func TestForcedRerunCrossPromptBackfillOnlyRefusedLeafAndSignals(t *testing.T) {
 		}
 		b := c.builder(dayDelta, []string{"Synth Owner"})
 		emptySnap := ""
-		reqSnap, _ := c.digestRequestWithLexiconAndLedger(b, uDelta, dLeaf, []string{"Synth Owner"}, nil, nil, &emptySnap)
+		reqSnap, _ := c.digestRequestWithLexiconAndLedger(b, uDelta, dLeaf, []string{"Synth Owner"}, nil, nil, &emptySnap, "")
 		reqLive, _ := c.digestRequestWithLexicon(b, uDelta, dLeaf, []string{"Synth Owner"}, nil, nil)
 		if !strings.Contains(reqLive.User, `"ledger_digest"`) {
 			t.Fatal("expected un-snapshotted request for 13..16 to include ledger_digest after 1..8 replay")
@@ -1156,7 +1158,8 @@ func TestForcedRerunCrossPromptBackfillOnlyRefusedLeafAndSignals(t *testing.T) {
 						Candidate string `json:"candidate,omitempty"`
 					}{
 						ModelCompleteResult: wire.ModelCompleteResult{
-							Text: `{"summary":[],"facts":[],"mentions":[],"assertions":[],"observations":[]}`, Model: cand, StopReason: "end_turn",
+							Text: `{"summary":[],"facts":[],"mentions":[],"assertions":[],"observations":[]}`,
+							JSON: json.RawMessage(`{"summary":[],"facts":[],"mentions":[],"assertions":[],"observations":[]}`), Model: cand, StopReason: "end_turn",
 						},
 						Candidate: cand,
 					}

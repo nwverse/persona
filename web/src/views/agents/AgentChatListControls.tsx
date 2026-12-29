@@ -20,9 +20,10 @@ import { awaitsReply, justFinished, sessionSource, sourceName, type AgentMutes }
 import { activityOf, backgroundWaiting, sessionPreview, sessionTitle, stateOf, tabLabel } from "../../lib/format";
 import { rowCards } from "../../lib/supervisor-held";
 import { ownRow } from "../../lib/folded-rows";
+import { useComposition } from "../../lib/ime";
 import { machineWithHub } from "../../lib/mesh";
 import { plainMarkdown } from "../../lib/plain-markdown";
-import { openPaletteWith } from "../../lib/palette";
+import { openPaletteWith } from "../../lib/palette-state";
 import { href, type Route } from "../../lib/router";
 import { draftLine, rowLine } from "../../lib/row-line";
 import { useLeftDraft } from "../../lib/drafts";
@@ -33,6 +34,7 @@ import { ultracodeMarkShown } from "../../lib/ultracode";
 import { PHONE, useMedia } from "../../lib/viewport";
 import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { BackgroundStallHint } from "../../ui/BackgroundStallHint";
+import { BotMark } from "../../ui/ChannelMark";
 import { cx } from "../../ui/atoms";
 import { contextMenuProps } from "../../ui/context-menu";
 import { Icon } from "../../ui/icons";
@@ -62,6 +64,7 @@ export function AgentFilterChips({
   plan?: SearchPlan;
 }) {
   const [editingPlan, setEditingPlan] = useState(false);
+  const planIme = useComposition();
   const publicPlacements = usePublicUIPlacements();
   const formFactor = useMedia(PHONE) ? "compact" : "regular";
   const dirPlacements = useMemo(() => projectAgentsDirectory(publicPlacements, formFactor), [publicPlacements, formFactor]);
@@ -152,8 +155,10 @@ export function AgentFilterChips({
               aria-label={t("lib-agent-filter.search_plan")}
               value={filters.customPlanCode ?? plan.code}
               onChange={(e) => onChange({ ...filters, customPlanCode: e.target.value })}
-              onBlur={() => setEditingPlan(false)}
+              {...planIme.handlers}
+              onBlur={() => { planIme.onBlur(); setEditingPlan(false); }}
               onKeyDown={(e) => {
+                if (planIme.busy(e.nativeEvent)) return;
                 if (e.key === "Enter" || e.key === "Escape") setEditingPlan(false);
               }}
               className="min-w-0 flex-1 bg-transparent font-mono text-ink outline-none"
@@ -347,6 +352,7 @@ export const AgentChatListRow = memo(function AgentChatListRow({
             >
               {title}
             </span>
+            {s.bot && <BotMark />}
             {ultra && <UltraMark size={10} />}
           </span>
 
@@ -408,7 +414,7 @@ export const AgentChatListRow = memo(function AgentChatListRow({
                 <span className="truncate">{modelLabel}</span>
               </span>
             )}
-            {source && (
+            {!s.bot && source && (
               <span className="inline-flex items-center rounded bg-inset px-1 py-px" title={sourceName(source)}>
                 {sourceName(source)}
               </span>

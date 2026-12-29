@@ -2,6 +2,9 @@ package turnerr_test
 
 import (
 	"testing"
+	"time"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -229,5 +232,70 @@ func TestClassifyUpstreamErrorPrecedenceAndBoundaries(t *testing.T) {
 	}
 	if got := turnerr.TurnErrorCode("API Error: 503 no_account"); got != proto.TurnErrorUpstreamUnavailable {
 		t.Fatalf("TurnErrorCode(503 no_account) = %q, want %q", got, proto.TurnErrorUpstreamUnavailable)
+	}
+}
+
+// A row with no error text is answered before any text is read (every session of a list round is asked). Whatever
+// else the row says, the answers are the ones the rules give without a text: a throttle only by its code, outside the
+// kinds and resets that are not one, and transient only as a throttle or by the runtime's own kind.
+func TestTransientWithoutErrorText(t *testing.T) {
+	if turnerr.TransientError("") {
+		t.Error("TransientError(\"\") = true")
+	}
+	rapid.Check(t, func(t *rapid.T) {
+		kind := rapid.SampledFrom([]string{"", proto.TurnErrorTransient, proto.TurnErrorUser, proto.TurnErrorUsageLimit,
+			proto.TurnErrorNoOutput, proto.TurnErrorStopped, proto.TurnErrorUnrecoverable}).Draw(t, "kind")
+		code := rapid.SampledFrom([]string{"", proto.TurnErrorRateLimited, proto.TurnErrorAuthFailed,
+			proto.TurnErrorContextTooLong}).Draw(t, "code")
+		c := proto.Session{SessionID: "s1", Status: proto.StatusDone, TurnErrorKind: kind, TurnErrorCode: code,
+			TurnErrorResumes: rapid.Bool().Draw(t, "resumes"), LastText: rapid.SampledFrom([]string{"", "All tests pass."}).Draw(t, "last")}
+		if rapid.Bool().Draw(t, "resets") {
+			at := time.Unix(1_800_000_000, 0)
+			c.TurnErrorResetsAt = &at
+		}
+		ordinaryKind := kind == "" || kind == proto.TurnErrorTransient
+		limited := code == proto.TurnErrorRateLimited && ordinaryKind && !c.TurnErrorResumes && c.TurnErrorResetsAt == nil
+		if got := turnerr.TransientRateLimited(c); got != limited {
+			t.Fatalf("TransientRateLimited(%+v) = %v, want %v", c, got, limited)
+		}
+		withText := c
+		withText.TurnError = " "
+		if got, want := turnerr.TransientRateLimited(c), turnerr.TransientRateLimited(withText); got != want {
+			t.Fatalf("TransientRateLimited(%+v) = %v, and %v once a blank text makes it read", c, got, want)
+		}
+		if got, want := turnerr.TurnErrorTransient(c), turnerr.TurnErrorTransient(withText); got != want {
+			t.Fatalf("TurnErrorTransient(%+v) = %v, and %v once a blank text makes it read", c, got, want)
+		}
+	})
+}
+
+func TestBareNotFoundRecovery(t *testing.T) {
+	const bare = "NOT_FOUND (code 404): Requested entity was not found."
+	for _, text := range []string{bare, "⚠ " + bare, "API Error: " + bare} {
+		if !modelretry.Temporary(text) || modelretry.Permanent(text) || !turnerr.TurnErrorTransient(proto.Session{TurnError: text, TurnErrorKind: proto.TurnErrorTransient}) {
+			t.Errorf("transient error blocked: %q", text)
+		}
+		if turnerr.TurnErrorTransient(proto.Session{TurnError: text, TurnErrorKind: proto.TurnErrorUser}) {
+			t.Errorf("explicit user error retried: %q", text)
+		}
+	}
+	for _, text := range []string{bare + " (MODEL_NOT_FOUND)", "404 not found", "HTTP 401\n" + bare, "⚠ NOT_FOUND (code 404): Model not available.", bare + "\n403 forbidden"} {
+		if modelretry.Temporary(text) || !modelretry.Permanent(text) || turnerr.TurnErrorTransient(proto.Session{TurnError: text, TurnErrorKind: proto.TurnErrorTransient}) {
+			t.Errorf("permanent evidence ignored: %q", text)
+		}
+	}
+}
+
+func TestRuntimeRetryStopped(t *testing.T) {
+	for _, after := range []bool{false, true} {
+		c := proto.Session{TurnError: "NOT_FOUND (code 404): Requested entity was not found.",
+			TurnErrorKind: proto.TurnErrorTransient, TurnErrorCode: proto.TurnErrorRuntimeRetryStopped, TurnErrorAfterWork: after}
+		if turnerr.TurnErrorTransient(c) {
+			t.Errorf("manager may continue after runtime stopped recovery (after work = %v)", after)
+		}
+		c.TurnErrorCode = turnerr.SessionTurnErrorCode(c)
+		if c.TurnErrorCode != proto.TurnErrorRuntimeRetryStopped || turnerr.TurnErrorTransient(c) {
+			t.Error("session decoration lost the runtime's final decision")
+		}
 	}
 }

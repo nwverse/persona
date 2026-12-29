@@ -4,38 +4,25 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func usageGit(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com",
-		"-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
-	}
-	return strings.TrimSpace(string(out))
-}
 
 // usageTempRootsAre makes roots (and their physical paths) the temporary folders while the test runs: t.TempDir is in
 // the system's own, so a test of anything else says there are none.
 func usageTempRootsAre(t *testing.T, roots ...string) {
 	t.Helper()
-	old := usageTempRoots
+	old := usageledger.TempRoots
 	var all []string
 	for _, r := range roots {
 		all = append(all, r, realPath(r))
 	}
-	usageTempRoots = func() []string { return all }
-	t.Cleanup(func() { usageTempRoots = old })
+	usageledger.TempRoots = func() []string { return all }
+	t.Cleanup(func() { usageledger.TempRoots = old })
 }
 
 func usageMkdir(t *testing.T, parts ...string) string {
@@ -45,36 +32,6 @@ func usageMkdir(t *testing.T, parts ...string) string {
 		t.Fatal(err)
 	}
 	return p
-}
-
-// A temporary folder is :temp for an older manager, and named by its path for one that takes them (temp_dirs, #16827).
-func TestUsageDirKey(t *testing.T) {
-	home := "/home/tester" // not under the temporary folder, as a home is (t.TempDir is)
-	n := &Node{home: home}
-	inTemp := filepath.Join(os.TempDir(), "y")
-	for cwd, want := range map[string][2]string{
-		home:                               {"~", "~"},
-		filepath.Join(home, "code", "app"): {"~/code/app", "~/code/app"},
-		"~/code/app":                       {"~/code/app", "~/code/app"},
-		"/srv/work":                        {"/srv/work", "/srv/work"},
-		"/tmp/x":                           {proto.UsageDirTemp, "/tmp/x"},
-		"/tmp/x/../x/sub/":                 {proto.UsageDirTemp, "/tmp/x/sub"},
-		inTemp:                             {proto.UsageDirTemp, filepath.Clean(inTemp)},
-		"":                                 {proto.UsageDirUnknown, proto.UsageDirUnknown},
-		"relative/path":                    {proto.UsageDirUnknown, proto.UsageDirUnknown},
-	} {
-		for i, temps := range []bool{false, true} {
-			if got := n.usageDirKey(cwd, temps); got != want[i] {
-				t.Errorf("%q (temps %v) = %q, want %q", cwd, temps, got, want[i])
-			}
-		}
-	}
-	for dir, want := range map[string]bool{"/tmp/x": true, proto.UsageDirTemp: true, "~/code/app": false, "/srv/work": false,
-		proto.UsageDirAssistant: false, "": false} {
-		if n.usageTempKey(dir) != want {
-			t.Errorf("usageTempKey(%q) = %v", dir, !want)
-		}
-	}
 }
 
 // The meter asks the manager whether it keeps directories: one that does gets each bucket's start directory (where
@@ -116,12 +73,12 @@ func TestUsageMeterAsksTheManager(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatalf("keeps=%v: no report", keeps)
 		}
-		if keeps != (n.usageDirs.get() != nil) {
-			t.Errorf("keeps=%v: resolver %v", keeps, n.usageDirs.get())
+		if keeps != (n.usageDirs.p.Load() != nil) {
+			t.Errorf("keeps=%v: resolver %v", keeps, n.usageDirs.p.Load())
 		}
 		cancel()
 		<-done
-		if n.usageDirs.get() != nil {
+		if n.usageDirs.p.Load() != nil {
 			t.Error("the resolver outlived its connection")
 		}
 	}
@@ -165,7 +122,7 @@ func TestUsageMeterTempDirs(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatalf("temps=%v: no report", temps)
 		}
-		dirs := n.usageDirs.get()
+		dirs := n.usageDirs.p.Load()
 		dirs.Mu.Lock()
 		asked := dirs.Asked[want]
 		dirs.Mu.Unlock()
@@ -174,26 +131,5 @@ func TestUsageMeterTempDirs(t *testing.T) {
 		}
 		cancel()
 		<-done
-	}
-}
-
-// A backfill request carries what its buckets' directories resolve to, each resolved once a run; tokens and
-// directories that are gone carry nothing.
-func TestBackfillDirs(t *testing.T) {
-	usageTempRootsAre(t)
-	home := t.TempDir()
-	usageMkdir(t, home, "Notes")
-	n := &Node{home: home}
-	resolved := map[string]*proto.UsageDir{}
-	buckets := []proto.UsageBucket{{Dir: "~/Notes"}, {Dir: "~/Notes"}, {Dir: "~/gone"}, {Dir: proto.UsageDirAssistant}, {}}
-	got := n.backfillDirs(context.Background(), buckets, resolved)
-	if len(got) != 1 || got[0].Project != "folder:notes" || len(resolved) != 2 || resolved["~/gone"] != nil {
-		t.Fatalf("dirs = %+v, resolved = %v", got, resolved)
-	}
-	if err := os.RemoveAll(filepath.Join(home, "Notes")); err != nil {
-		t.Fatal(err)
-	}
-	if again := n.backfillDirs(context.Background(), buckets[:1], resolved); len(again) != 1 || again[0].Name != "Notes" {
-		t.Fatalf("not resolved again: %+v", again)
 	}
 }

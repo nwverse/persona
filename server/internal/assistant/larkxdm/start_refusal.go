@@ -22,6 +22,8 @@ func startRefusalKey(code string) string {
 	case codeVisitorUnsupported, proto.CodeLauncherIncompatible, proto.CodeLauncherKindMissing,
 		proto.CodeLauncherOutOfScope, proto.CodeLauncherOwnService:
 		return "assistant-feishu.larkx_dm_start_refused_launcher"
+	case codeVisitorSystem:
+		return "assistant-feishu.larkx_dm_start_refused_system"
 	case ErrOwnershipUnavailable.Code:
 		return "assistant-feishu.larkx_dm_start_refused_records"
 	case codeVisitorUnconfirmed, "visitor_session_mismatch":
@@ -32,8 +34,8 @@ func startRefusalKey(code string) string {
 
 // launcherRefusals are the messages, which carry no code, that say the launcher set for visitors cannot run their
 // conversation on that computer.
-var launcherRefusals = []string{"assistant-start.launcher_no_substitute", "assistant-start.launcher_not_main_chat",
-	"assistant-start.launcher_not_main_chat_instead", "external-adapter.scope_required", "external-adapter.purpose_unsupported",
+var launcherRefusals = []string{"assistant-start.launcher_no_substitute", "assistant-start.launcher_no_substitute_own",
+	"assistant-start.launcher_not_main_chat", "assistant-start.launcher_not_main_chat_instead", "external-adapter.scope_required", "external-adapter.purpose_unsupported",
 	"assistant-models.err_not_launcher", "assistant-models.err_api_as_launcher"}
 
 // refusalCode is the code err was refused with, also when no launcher for visitors can run ("" none).

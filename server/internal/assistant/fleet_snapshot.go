@@ -43,7 +43,18 @@ func (s *Service) seedFleetSessionViews(ctx context.Context) {
 	r := &s.fleet.rep
 	r.mu.RLock()
 	ready := r.got || r.seedComplete
+	needTodos := !r.got && r.links == nil && r.completed == nil && r.quiet == nil && r.originWork == nil
 	r.mu.RUnlock()
+	if needTodos && fleetinventory.SeedLinksNow(ctx, s.todosLoaded) && s.ensureTodosLoaded(ctx) == nil {
+		if report := s.loadedTodoReport(); report != nil {
+			r.mu.Lock()
+			if !r.got {
+				r.links, r.completed, r.quiet, r.originWork, _ = fleetinventory.SeedTodoLinks(report, r.links, r.completed, r.quiet, r.originWork)
+				r.rev.Add(1)
+			}
+			r.mu.Unlock()
+		}
+	}
 	if ready {
 		return
 	}
@@ -58,6 +69,7 @@ func (s *Service) seedFleetSessionViews(ctx context.Context) {
 		next, tagChanged := fleetinventory.SeedSessionViews(views, r.sessions, partial)
 		r.sessions, r.seedComplete = next, !partial // #29441
 		r.unknownTags.MarkAll(tagChanged)
+		r.rev.Add(1)
 	}
 	if !fleetinventory.SeedTagRefreshDeferred(ctx) {
 		refresh = r.unknownTags.Pending(r.got || r.seedComplete)
@@ -85,6 +97,7 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 	oldWork, oldOn, oldLinks, oldQuiet, oldMarks, oldCompleted, oldOrigins := r.work, r.workOn, r.links, r.quiet, r.marks, r.completed, r.originWork
 	oldProfile, oldInbox, oldReady := r.profile, r.inbox, r.got && !r.stalePartial
 	r.stalePartial = snap.Partial
+	r.rev.Add(1)
 	var changed []string
 	// An empty cache can use provisional views until the first complete report.
 	if !snap.Partial || !r.got && len(r.sessions) == 0 {
@@ -96,24 +109,13 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 		r.sessions, r.got = views, !snap.Partial
 	}
 	if w := snap.Work; w != nil {
-		r.work = make(map[[2]string]proto.WorkState, len(w.Sessions))
-		for _, sw := range w.Sessions {
-			r.work[[2]string{sw.MachineID, sw.SessionID}] = sw.Work
-		}
-		r.workOn = w.On
+		r.work, r.workOn = fleetinventory.IndexWorkSnapshot(w)
 	}
 	if t := snap.Todos; t != nil {
 		r.links, r.completed, r.quiet, r.originWork = fleetinventory.IndexTodoSnapshot(t)
 	}
 	if c := snap.Channels; c != nil {
-		r.marks = make(map[[2]string][]string, len(c.Marks))
-		for _, m := range c.Marks {
-			r.marks[[2]string{m.MachineID, m.SessionID}] = m.Channels
-		}
-		r.turns = make(map[[2]string]time.Time, len(c.Turns))
-		for _, t := range c.Turns {
-			r.turns[[2]string{t.MachineID, t.SessionID}] = t.Answered
-		}
+		r.marks, r.turns = fleetinventory.IndexChannelSnapshot(c)
 	}
 	if snap.Tasks != nil {
 		r.tasks = snap.Tasks
@@ -122,10 +124,7 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 		r.profile = snap.Profile
 	}
 	if in := snap.Inbox; in != nil {
-		r.inbox = map[string]bool{}
-		for _, a := range in.Agents {
-			r.inbox[a.SessionID] = true
-		}
+		r.inbox = fleetinventory.IndexInboxAgents(in)
 	}
 	add := func(mid string) {
 		if !slices.Contains(changed, mid) {
@@ -136,7 +135,7 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 		add(mid)
 	}
 	if oldOn != r.workOn || fleetinventory.UnreadInputsChanged(s.agentPrefs().UnreadQuietPolicy().Any(), oldReady, r.got && !r.stalePartial, oldProfile, r.profile, oldInbox, r.inbox) {
-		for _, m := range s.fleetMachines() {
+		for _, m := range s.listFleetMachines(true) {
 			add(m.ID)
 		}
 	}
@@ -173,19 +172,13 @@ func (s *Service) quietSession(mid, sid string) bool {
 }
 
 func (s *Service) pendingInteractionsForSession(machine, session string) []proto.Interaction {
-	s.fleet.mu.Lock()
-	raw := make([]proto.Interaction, 0, len(s.fleet.interactions))
-	for _, p := range s.fleet.interactions {
-		if p == nil || p.claimed || p.graceEnded || p.expired || p.route != nil {
+	var raw []proto.Interaction
+	for _, v := range s.fleet.cards.ViewsOf(session) {
+		if v.Claimed() || v.GraceEnded() || v.Expired() || v.Routed() || v.MachineID() != machine {
 			continue
 		}
-		ix := p.displayInteraction()
-		if ix.MachineID != machine || ix.SessionID != session {
-			continue
-		}
-		raw = append(raw, ix)
+		raw = append(raw, v.Display())
 	}
-	s.fleet.mu.Unlock()
 
 	reviewCards, _ := s.sessionReviewInteractions(context.Background())
 	reviewCurrent := make(map[string]bool, len(reviewCards))

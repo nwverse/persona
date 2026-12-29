@@ -417,22 +417,52 @@ interface WorkspaceSnapshot {
   fetchedAt: number;
 }
 
-const snapshots = new Map<string, WorkspaceSnapshot>();
+type SnapshotField = "board" | "directions" | "repositories";
 
-onCredentialChange(() => {
+interface SnapshotWriteTicket {
+  owner: string;
+  manager: string | undefined;
+  field: SnapshotField;
+  epoch: number;
+  seq: number;
+}
+
+let snapshotEpoch = 0;
+let snapshotSeq = 0;
+const snapshots = new Map<string, WorkspaceSnapshot>();
+const snapshotFieldSeq = new Map<string, number>();
+
+function resetSnapshots(): void {
+  snapshotEpoch += 1;
   snapshots.clear();
-});
+  snapshotFieldSeq.clear();
+}
+
+onCredentialChange(resetSnapshots);
 
 export function clearWorkspaceCache(): void {
-  snapshots.clear();
+  resetSnapshots();
 }
 
 export function getCachedWorkspaceSnapshot(owner: string, manager?: string): WorkspaceSnapshot | undefined {
   return snapshots.get(scopeKey(owner, manager));
 }
 
-function mergeSnapshot(owner: string, manager: string | undefined, patch: Partial<WorkspaceSnapshot>): void {
-  const key = scopeKey(owner, manager);
+function beginSnapshotWrite(owner: string, manager: string | undefined, field: SnapshotField): SnapshotWriteTicket {
+  return { owner, manager, field, epoch: snapshotEpoch, seq: ++snapshotSeq };
+}
+
+function commitSnapshotWrite(
+  ticket: SnapshotWriteTicket,
+  patch: Partial<WorkspaceSnapshot>,
+  signal?: AbortSignal,
+): void {
+  if (signal?.aborted || ticket.epoch !== snapshotEpoch || ticket.owner !== credentialOwner()) return;
+  const key = scopeKey(ticket.owner, ticket.manager);
+  const fieldKey = `${key}\u0000${ticket.field}`;
+  const applied = snapshotFieldSeq.get(fieldKey) ?? 0;
+  if (ticket.seq < applied) return;
+  snapshotFieldSeq.set(fieldKey, ticket.seq);
   const prev = snapshots.get(key);
   snapshots.set(key, {
     ...prev,
@@ -517,17 +547,19 @@ export async function fetchWorkspaceBoard(opts: WorkspaceBoardQuery = {}): Promi
       params.set("stale_hours", String(opts.staleHours));
     }
   }
+  const owner = opts.owner ?? credentialOwner();
+  const cacheable = !dir && selectedRepos.length === 0 && !opts.stale && includeOpenChildren;
+  const writeTicket = cacheable ? beginSnapshotWrite(owner, opts.manager, "board") : null;
   const qs = params.toString();
   const raw = await api<TodoBoardProjection>(qs ? `${PREFIX}/board?${qs}` : `${PREFIX}/board`, {
     headers: managerHeaders(opts.manager),
     signal: opts.signal,
     dedupe: false,
-    isAuthContextCurrent: authFence(opts.owner),
+    isAuthContextCurrent: authFence(owner),
   });
   const board = normalizeBoard(raw);
-  const owner = opts.owner ?? credentialOwner();
-  if (!dir && selectedRepos.length === 0 && !opts.stale && includeOpenChildren && owner === credentialOwner()) {
-    mergeSnapshot(owner, opts.manager, { board });
+  if (writeTicket) {
+    commitSnapshotWrite(writeTicket, { board }, opts.signal);
   }
   return board;
 }
@@ -645,36 +677,34 @@ export async function fetchWorkspaceHistory(opts: WorkspaceHistoryQuery = {}): P
 export async function fetchWorkspaceDirections(
   opts: { manager?: string; signal?: AbortSignal; owner?: string } = {},
 ): Promise<WorkspaceDirectionItem[]> {
+  const owner = opts.owner ?? credentialOwner();
+  const writeTicket = beginSnapshotWrite(owner, opts.manager, "directions");
   const res = await api<{ directions?: WorkspaceDirectionItem[] }>(`${PREFIX}/directions`, {
     headers: managerHeaders(opts.manager),
     signal: opts.signal,
-    isAuthContextCurrent: authFence(opts.owner),
+    isAuthContextCurrent: authFence(owner),
   });
   const directions = Array.isArray(res.directions) ? res.directions : [];
-  const owner = opts.owner ?? credentialOwner();
-  if (owner === credentialOwner()) {
-    mergeSnapshot(owner, opts.manager, { directions });
-  }
+  commitSnapshotWrite(writeTicket, { directions }, opts.signal);
   return directions;
 }
 
 export async function fetchWorkspaceRepositories(
   opts: { manager?: string; signal?: AbortSignal; owner?: string } = {},
 ): Promise<WorkspaceRepositoryItem[]> {
+  const owner = opts.owner ?? credentialOwner();
+  const writeTicket = beginSnapshotWrite(owner, opts.manager, "repositories");
   // Unverified references can also be bound to tasks.
   const res = await api<{ repositories?: WorkspaceRepositoryItem[] }>(
     "/assistant/repositories?include_references=true",
     {
       headers: managerHeaders(opts.manager),
       signal: opts.signal,
-      isAuthContextCurrent: authFence(opts.owner),
+      isAuthContextCurrent: authFence(owner),
     },
   );
   const repositories = Array.isArray(res.repositories) ? res.repositories : [];
-  const owner = opts.owner ?? credentialOwner();
-  if (owner === credentialOwner()) {
-    mergeSnapshot(owner, opts.manager, { repositories });
-  }
+  commitSnapshotWrite(writeTicket, { repositories }, opts.signal);
   return repositories;
 }
 
@@ -1445,12 +1475,10 @@ export type OkrCycleStatus = "draft" | "active" | "paused" | "completed" | "arch
 export type OkrMetricDirection = "lower_is_better" | "higher_is_better";
 export type OkrSeriesRole = "primary" | "control" | "history";
 export type OkrObservationQuality = "" | "verified" | "provisional" | "suspect" | "invalid";
-export type OkrAttributionState = "verified_self" | "verified_external" | "unverified";
 export type OkrMeasurementTrust = "missing" | "trusted" | "provisional" | "untrusted" | "definition_changed";
 export type OkrFreshnessState = "fresh" | "stale" | "missing";
 export type OkrCollectionState = "active" | "unauthorized" | "offline" | "unconfigured";
 export type OkrArtifactKind = "code_scale_report" | "benchmark_report";
-export type OkrBudgetAnomaly = "not_configured" | "unknown" | "none" | "pending_retest" | "persistent_exceeded";
 export type OkrWindowName = "24h" | "7d" | "30d" | "all";
 export type OkrTargetStatus =
   | "not_configured"
@@ -1459,16 +1487,7 @@ export type OkrTargetStatus =
   | "achieved"
   | "not_achieved"
   | "incomparable";
-export type OkrBudgetStatus = "not_configured" | "unknown" | "within" | "exceeded";
-export type OkrChangeSignificance =
-  | "observing"
-  | "normal_jitter"
-  | "pending_retest"
-  | "confirmed_change"
-  | "no_change"
-  | "incomparable";
-export type OkrAttributionStatus = "none" | "verified_self" | "verified_external" | "mixed" | "unverified";
-export type OkrEvidenceKind = "change" | "milestone";
+export type OkrEvidenceKind = "milestone";
 export type OkrGuidanceState =
   | "silent_observing"
   | "draft_ready"
@@ -1502,13 +1521,6 @@ export interface OkrCycle {
   revision?: number;
 }
 
-export interface OkrNoisePolicy {
-  absolute_threshold?: number;
-  relative_threshold?: number;
-  min_sample_count?: number;
-  confirmation_windows?: number;
-}
-
 export interface OkrRatioScope {
   numerator_id: string;
   denominator_id: string;
@@ -1524,11 +1536,9 @@ export interface OkrMetricSpec {
   direction: OkrMetricDirection;
   baseline?: number;
   target?: number;
-  budget_limit?: number;
   definition_version: string;
   measurement_scope?: string;
   ratio_scope?: OkrRatioScope;
-  noise_policy?: OkrNoisePolicy;
 }
 
 export interface OkrMetricSeries {
@@ -1572,49 +1582,22 @@ export interface OkrObservation {
   measurement_scope?: string;
 }
 
-export interface OkrChange {
-  id: string;
-  state: OkrAttributionState;
-  direction_id?: string;
-  order: number;
-  parent_order?: number;
-  commit?: string;
-  parent_commit?: string;
-  source_refs?: string[];
-  reverts_change_id?: string;
-  indivisible?: boolean;
-}
-
-export interface OkrAttributionEntry {
+export interface OkrTrendEntry {
   id: string;
   from_obs_id: string;
   to_obs_id: string;
-  /** Real measured_at of the interval boundaries, when the ledger has them. */
+  delta: number;
   from_measured_at?: string;
   to_measured_at?: string;
-  delta: number;
-  state: OkrAttributionState;
-  source_refs?: string[];
-  change_ids?: string[];
-  reverts_entry_id?: string;
-  reverts_change_ids?: string[];
 }
 
 export interface OkrReconciliation {
   baseline: number;
-  current: number;
-  net_change: number;
-  verified_self: number;
-  verified_external: number;
-  unverified: number;
-  progress_ratio?: number;
-  change_rate?: number;
+  current?: number | null;
+  net_change?: number | null;
+  change_rate?: number | null;
   measurement_trust: OkrMeasurementTrust;
-  target_status: OkrTargetStatus;
-  budget_status: OkrBudgetStatus;
-  budget_anomaly?: OkrBudgetAnomaly;
-  change_significance: OkrChangeSignificance;
-  attribution_status: OkrAttributionStatus;
+  target_status?: OkrTargetStatus;
   baseline_observation_id?: string;
   current_observation_id?: string;
 }
@@ -1628,13 +1611,6 @@ export interface OkrDefinitionMigration {
   to_denominator_id?: string;
   from_population_id?: string;
   to_population_id?: string;
-}
-
-export interface OkrNoiseReport {
-  state: OkrChangeSignificance;
-  exceeds_band: boolean;
-  consecutive_windows: number;
-  required_windows: number;
 }
 
 export interface OkrControls {
@@ -1662,8 +1638,30 @@ export interface OkrControlsState extends OkrControls {
   revision: number;
 }
 
+export type OkrKeyResultStatus = "met" | "partial" | "not_met" | "paused";
+
+export interface OkrKeyResultEvidence {
+  title: string;
+  url: string;
+}
+
+export interface OkrKeyResult {
+  id: string;
+  title: string;
+  status: OkrKeyResultStatus;
+  acceptance: string;
+  reason: string;
+  gap?: string;
+  next?: string;
+  evidence?: OkrKeyResultEvidence[];
+  verified_commit?: string;
+  verified_at?: string;
+  metric_ids?: string[];
+}
+
 export interface OkrCycleSnapshot {
   cycle: OkrCycle;
+  key_results?: OkrKeyResult[];
   metrics: OkrMetricSpec[];
   series?: OkrMetricSeries[];
   revision: number;
@@ -1671,6 +1669,7 @@ export interface OkrCycleSnapshot {
 }
 
 export interface OkrCycleInput extends OkrCycle {
+  key_results?: OkrKeyResult[];
   metrics?: OkrMetricSpec[];
   series?: OkrMetricSeries[];
 }
@@ -1699,7 +1698,6 @@ export interface OkrObservationWriteRequest {
 export interface OkrObservationWriteResult extends OkrReconciliation {
   observation_id: string;
   replayed?: boolean;
-  noise: OkrNoiseReport;
 }
 
 export interface OkrWindowSummary {
@@ -1709,17 +1707,13 @@ export interface OkrWindowSummary {
   has_timestamps: boolean;
   /** Authoritative net change over the full ledger for this window. */
   delta: number;
-  verified_self: number;
-  verified_external: number;
-  unverified: number;
   event_count: number;
 }
 
 export interface OkrSeriesState extends OkrReconciliation {
   series: OkrMetricSeries;
-  noise: OkrNoiseReport;
   migration?: OkrDefinitionMigration;
-  recent_entries?: OkrAttributionEntry[];
+  recent_entries?: OkrTrendEntry[];
   /** Latest real observation measured_at; never the record's updated_at. */
   last_measured_at?: string;
   freshness_state?: OkrFreshnessState;
@@ -1737,21 +1731,75 @@ export interface OkrMetricBoard {
   series: OkrSeriesState[];
 }
 
+export type OkrManualCollectionState =
+  | "accepted"
+  | "execution"
+  | "committed"
+  | "failed"
+  | "unknown";
+
+export interface OkrCollectionBinding {
+  state: "off" | "unbound" | "unavailable" | "bound";
+  next_run_at?: string;
+  last_attempt_at?: string;
+  last_measured_at?: string;
+  /** True only after the live, digest-approved collector allows manual runs. */
+  manual_allowed?: boolean;
+  manual_state?: "" | OkrManualCollectionState;
+  manual_request_id?: string;
+  manual_updated_at?: string;
+}
+
+export interface OkrCollectionRunResult {
+  request_id: string;
+  state: OkrManualCollectionState;
+  reason?: string;
+  /** Present only when the ledger batch committed a measurement. */
+  last_measured_at?: string;
+}
+
+export type OkrPresentationKind = "table" | "matrix_grid" | "chart";
+export type OkrPresentationStatus =
+  | "active"
+  | "unconfigured"
+  | "contract_changed"
+  | "coherence_conflict"
+  | "no_facts"
+  | "view_too_large";
+
+export interface OkrPresentationView {
+  status: OkrPresentationStatus;
+  reason?: string;
+  layout_revision?: number;
+  schema_version?: string;
+  contract_fingerprint?: string;
+  observation_id?: string;
+  fact_digest?: string;
+  measured_at?: string;
+  freshness_state?: OkrFreshnessState;
+  kind?: OkrPresentationKind;
+  page?: number;
+  page_size?: number;
+  total_rows?: number;
+  has_more?: boolean;
+  view?: unknown;
+}
+
 export interface OkrBoard {
+  collection_binding?: OkrCollectionBinding;
   direction_id: string;
   tenure_id: string;
   controls: OkrControls;
   controls_revision: number;
   cycle?: OkrCycleSnapshot;
   metrics: OkrMetricBoard[];
-  recent_changes?: OkrAttributionEntry[];
+  presentation?: OkrPresentationView;
 }
 
 export interface OkrEvidence {
   id: string;
   kind: OkrEvidenceKind;
   occurred_at?: string;
-  change?: OkrChange;
   title?: string;
   detail?: string;
   reference?: string;
@@ -1765,7 +1813,7 @@ export interface OkrHistoryPage {
   direction_id: string;
   tenure_id: string;
   cycles: OkrCycleHistory[];
-  entries?: OkrAttributionEntry[];
+  entries?: OkrTrendEntry[];
   evidence?: OkrEvidence[];
   next_cursor?: string;
   has_more?: boolean;
@@ -1920,6 +1968,106 @@ export interface OkrDirectionQueryOptions extends WorkspaceRequestOptions {
   tenureId?: string;
 }
 
+export interface OkrBoardQueryOptions extends OkrDirectionQueryOptions {
+  /** Opt-in custom presentation projection (`presentation=view`); omitted on default board reads. */
+  presentation?: "view";
+  /** 1-indexed page number; only sent when `presentation === "view"`. */
+  page?: number;
+  /** Pinned observation identity echoed from page 1 to keep pagination within one snapshot. */
+  observationId?: string;
+}
+
+const OKR_PRESENTATION_STATUSES: ReadonlySet<string> = new Set<OkrPresentationStatus>([
+  "active",
+  "unconfigured",
+  "contract_changed",
+  "coherence_conflict",
+  "no_facts",
+  "view_too_large",
+]);
+
+const OKR_PRESENTATION_KINDS: ReadonlySet<string> = new Set<OkrPresentationKind>([
+  "table",
+  "matrix_grid",
+  "chart",
+]);
+
+const OKR_FRESHNESS_STATES: ReadonlySet<string> = new Set<OkrFreshnessState>([
+  "fresh",
+  "stale",
+  "missing",
+]);
+
+function nonNegInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : undefined;
+}
+
+function posInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1
+    ? Math.floor(value)
+    : undefined;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+/** Decodes and normalizes the optional server-projected `presentation` payload from an OKR board response. */
+export function decodeOkrPresentation(raw: unknown): OkrPresentationView | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.status !== "string" || !OKR_PRESENTATION_STATUSES.has(obj.status)) {
+    return undefined;
+  }
+
+  let view: unknown = obj.view;
+  if (typeof view === "string") {
+    try {
+      view = JSON.parse(view);
+    } catch {
+      view = undefined;
+    }
+  }
+  if (view !== undefined && (typeof view !== "object" || view === null || Array.isArray(view))) {
+    view = undefined;
+  }
+
+  const out: OkrPresentationView = {
+    status: obj.status as OkrPresentationStatus,
+  };
+  const reason = nonEmptyString(obj.reason);
+  if (reason) out.reason = reason;
+  const layoutRevision = nonNegInt(obj.layout_revision);
+  if (layoutRevision !== undefined && layoutRevision > 0) out.layout_revision = layoutRevision;
+  const schemaVersion = nonEmptyString(obj.schema_version);
+  if (schemaVersion) out.schema_version = schemaVersion;
+  const contractFingerprint = nonEmptyString(obj.contract_fingerprint);
+  if (contractFingerprint) out.contract_fingerprint = contractFingerprint;
+  const observationId = nonEmptyString(obj.observation_id);
+  if (observationId) out.observation_id = observationId;
+  const factDigest = nonEmptyString(obj.fact_digest);
+  if (factDigest) out.fact_digest = factDigest;
+  const measuredAt = nonEmptyString(obj.measured_at);
+  if (measuredAt) out.measured_at = measuredAt;
+  if (typeof obj.freshness_state === "string" && OKR_FRESHNESS_STATES.has(obj.freshness_state)) {
+    out.freshness_state = obj.freshness_state as OkrFreshnessState;
+  }
+  if (typeof obj.kind === "string" && OKR_PRESENTATION_KINDS.has(obj.kind)) {
+    out.kind = obj.kind as OkrPresentationKind;
+  }
+  const page = posInt(obj.page);
+  if (page !== undefined) out.page = page;
+  const pageSize = posInt(obj.page_size);
+  if (pageSize !== undefined) out.page_size = pageSize;
+  const totalRows = nonNegInt(obj.total_rows);
+  if (totalRows !== undefined) out.total_rows = totalRows;
+  if (typeof obj.has_more === "boolean") out.has_more = obj.has_more;
+  if (view !== undefined) out.view = view;
+  return out;
+}
+
 export interface OkrHistoryQueryOptions extends OkrDirectionQueryOptions {
   cycleId?: string;
   seriesId?: string;
@@ -1943,15 +2091,24 @@ function okrQueryParams(params: Record<string, string | number | undefined>): Re
 
 export async function fetchDirectionOkrBoard(
   directionId: string,
-  opts: OkrDirectionQueryOptions = {},
+  opts: OkrBoardQueryOptions = {},
 ): Promise<OkrBoard> {
+  const optInPresentation = opts.presentation === "view";
+  const page = optInPresentation ? posInt(opts.page) : undefined;
+  const observationId = optInPresentation ? opts.observationId?.trim() || undefined : undefined;
   const res = await api<Partial<OkrBoard>>(`${PREFIX}/okr/directions/${enc(directionId)}`, {
-    query: okrQueryParams({ tenure_id: opts.tenureId }),
+    query: okrQueryParams({
+      tenure_id: opts.tenureId,
+      presentation: optInPresentation ? "view" : undefined,
+      page,
+      observation_id: observationId,
+    }),
     headers: managerHeaders(opts.manager),
     signal: opts.signal,
     dedupe: false,
     isAuthContextCurrent: authFence(opts.owner),
   });
+  const presentation = decodeOkrPresentation(res.presentation);
   return {
     direction_id: res.direction_id || directionId,
     tenure_id: res.tenure_id || "",
@@ -1962,9 +2119,10 @@ export async function fetchDirectionOkrBoard(
       alerts_subscribed: false,
     },
     controls_revision: typeof res.controls_revision === "number" ? res.controls_revision : 0,
+    collection_binding: res.collection_binding,
     cycle: res.cycle,
     metrics: Array.isArray(res.metrics) ? res.metrics : [],
-    recent_changes: Array.isArray(res.recent_changes) ? res.recent_changes : [],
+    ...(presentation ? { presentation } : {}),
   };
 }
 
@@ -1994,6 +2152,40 @@ export async function updateDirectionOkrControls(
     signal: opts.signal,
     isAuthContextCurrent: authFence(opts.owner),
   });
+}
+
+export async function authorizeDirectionOkrCollection(
+  directionId: string,
+  opts: OkrDirectionQueryOptions = {},
+): Promise<OkrCollectionBinding> {
+  return api<OkrCollectionBinding>(
+    `${PREFIX}/okr/directions/${enc(directionId)}/collection/authorize`,
+    {
+      method: "POST",
+      query: okrQueryParams({ tenure_id: opts.tenureId }),
+      headers: managerHeaders(opts.manager),
+      signal: opts.signal,
+      isAuthContextCurrent: authFence(opts.owner),
+    },
+  );
+}
+
+export async function runDirectionOkrCollection(
+  directionId: string,
+  requestId: string,
+  opts: OkrDirectionQueryOptions = {},
+): Promise<OkrCollectionRunResult> {
+  return api<OkrCollectionRunResult>(
+    `${PREFIX}/okr/directions/${enc(directionId)}/collection/run`,
+    {
+      method: "POST",
+      json: { request_id: requestId },
+      query: okrQueryParams({ tenure_id: opts.tenureId }),
+      headers: managerHeaders(opts.manager),
+      signal: opts.signal,
+      isAuthContextCurrent: authFence(opts.owner),
+    },
+  );
 }
 
 export async function recordDirectionOkrObservation(

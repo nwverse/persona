@@ -52,7 +52,7 @@ const flush = async () => {
   for (let i = 0; i < 5; i++) await act(async () => { await Promise.resolve(); });
 };
 const reads = (key: string) => draftReads.get(key) ?? 0;
-const mainRow = () => host.querySelector<HTMLAnchorElement>(`a[aria-description="${t("sidebar.persona_main")}"]`)!;
+const mainRow = () => host.querySelector<HTMLAnchorElement>("[data-main-chat-row]")!;
 const row = (sid: string) => host.querySelector<HTMLAnchorElement>(`a[href="/persona/${sid}"]`)!;
 const menu = () => document.querySelector('[role="menu"]');
 const push = (mid: string, sid: string, change: Partial<Session>) => {
@@ -143,7 +143,7 @@ describe("the Persona conversation rows", () => {
 
     push("hub", "main", { status: "working", state: "working" });
     await flush();
-    expect(mainRow().querySelector('[data-state="working"]')).not.toBeNull();
+    expect(mainRow().querySelector("[data-persona-orbit]")).not.toBeNull();
     expect(reads("hub/main")).toBeGreaterThan(0);
     expect(reads("hub/pinned")).toBe(0);
   });
@@ -198,7 +198,7 @@ describe("the Persona conversation rows", () => {
     await flush();
     await vi.waitFor(() => expect(menu()).not.toBeNull());
     expect(menu()?.textContent).toContain(t("conversation-menu.copy_id"));
-    expect(menu()?.textContent).not.toContain(t("conversation-menu.make_leader"));
+    expect(menu()?.textContent).not.toContain(t("conversation-menu.rename"));
     expect(menu()?.textContent).toContain(t("conversation-menu.end"));
     await close();
 
@@ -219,8 +219,8 @@ describe("the Persona conversation rows", () => {
     act(() => row("pinned").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })));
     await flush();
     await vi.waitFor(() => expect(menu()).not.toBeNull());
-    expect(menu()?.textContent).toContain(t("conversation-menu.end_leader"));
     expect(menu()?.textContent).toContain(t("conversation-menu.rename"));
+    expect(menu()?.textContent).toContain(t("conversation-menu.archive"));
     expect(menu()?.textContent).not.toContain(t("conversation-menu.end"));
   });
 });

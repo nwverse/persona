@@ -233,9 +233,10 @@ struct PromptComposer: View {
 enum PromptItems {
     /// `modules`: the active modules' composer actions (`Modules.registry.composerActions`), after the camera; a source's
     /// id is the action's id.
-    static func attachments(camera: Bool, modules: [ModuleComposerAction] = []) -> [PromptSource] {
+    static func attachments(camera: Bool, scan: Bool = false, modules: [ModuleComposerAction] = []) -> [PromptSource] {
         var out = [PromptSource(id: "photo", name: String(localized: "Photos"), detail: String(localized: "Photos or videos"), icon: .symbol(Theme.Icon.photos), kind: .attach)]
         if camera { out.append(PromptSource(id: "camera", name: String(localized: "Take Photo [Chat View 6e3a10]"), detail: String(localized: "Take one with the camera"), icon: .symbol("camera"), kind: .attach)) }
+        if scan { out.append(PromptSource(id: "scan", name: String(localized: "Scan Document"), detail: "", icon: .symbol(Theme.Icon.scanDocument), kind: .attach)) }
         out += modules.map { PromptSource(id: $0.id, name: String(localized: $0.title), detail: String(localized: $0.detail), icon: .symbol($0.symbol), kind: .attach) }
         out.append(PromptSource(id: "file", name: String(localized: "Files"), detail: String(localized: "Uploads to that computer and inserts the path"), icon: .symbol("doc"), kind: .attach))
         return out
@@ -359,7 +360,7 @@ enum PromptItems {
             let name = (rel as NSString).lastPathComponent
             let dir = (rel as NSString).deletingLastPathComponent
             return PromptSource(id: "file:" + path, name: name, detail: dir.isEmpty ? String(localized: "Used in this session") : dir,
-                                icon: .symbol(Theme.Icon.document), insert: "@\(rel) ")
+                                icon: .symbol(FileViewer.symbol(for: name)), insert: "@\(rel) ")
         }
     }
 
@@ -407,11 +408,11 @@ final class Dictation {
     @ObservationIgnored private var request: SFSpeechAudioBufferRecognitionRequest?
     @ObservationIgnored private var task: SFSpeechRecognitionTask?
     @ObservationIgnored private var update: ((String) -> Void)?
-    @ObservationIgnored private let microphoneOwner = UUID()
-    @ObservationIgnored private var listeningRun = UUID()
+    @ObservationIgnored private lazy var microphoneOwner = UUID()
+    @ObservationIgnored private var listeningRun: UUID?
     /// The newest start's turn, taken when it was asked for: a start whose turn has passed (a newer start, or `stop()`,
     /// while it waited for permission) ends without listening (#3407).
-    @ObservationIgnored private var startTurn = UUID()
+    @ObservationIgnored private var startTurn: UUID?
     /// Stands in for asking the person for the microphone and speech recognition (tests hold a start inside that wait);
     /// nil asks the system.
     @ObservationIgnored var permission: (() async -> Bool)?
@@ -421,12 +422,17 @@ final class Dictation {
     /// Why a start now would be refused at once (the call is on), for the mic's tap and hold to say before anything opens.
     var callRefusal: String? { callGate() }
     #if DEBUG
+    @ObservationIgnored private var customSample: String??
     /// `-showDictationSample "<words>"`: hears these words, one every beat, instead of the microphone (simulators
     /// may have none), for screenshots and recordings of the composer's mic. Without `permission` nothing is asked.
-    @ObservationIgnored var sample = UserDefaults.standard.string(forKey: "showDictationSample")
+    var sample: String? {
+        get { customSample ?? UserDefaults.standard.string(forKey: "showDictationSample") }
+        set { customSample = .some(newValue) }
+    }
     #endif
     /// The microphone's loudness, for the dictation bar's wave; nothing observes it (`DictationMeter`).
-    @ObservationIgnored let meter = DictationMeter()
+    @ObservationIgnored private lazy var meterStorage = DictationMeter()
+    var meter: DictationMeter { meterStorage }
     /// Everything heard so far in this run, as the last update gave it.
     @ObservationIgnored private(set) var heard = ""
     /// `finish()` is waiting for the recognizer's last words; set when they came.
@@ -561,7 +567,8 @@ final class Dictation {
         self.update = update
         audioLease = AudioSessionBroker.shared.acquire(id: "core.dictation", kind: .meetingRecording)
         isListening = true
-        listeningRun = UUID(); let run = listeningRun
+        let run = UUID()
+        listeningRun = run
         if pump != nil { hub?.open() } else { self.hub = nil } // no audio for the hub: the device's words alone
         task = Self.recognize(recognizer, request) { [weak self] heard, done in
             Task { @MainActor in
@@ -617,7 +624,8 @@ final class Dictation {
         self.update = update
         meter.reset(synthetic: true)
         isListening = true
-        listeningRun = UUID(); let run = listeningRun
+        let run = UUID()
+        listeningRun = run
         // The sample stands in for the device's recognizer; a hub (a test's socket) still answers as it would.
         makeHub()?.open()
         let words = sample.split(separator: " ").map(String.init)
@@ -758,10 +766,10 @@ private struct PromptComposerPasteHost<Content: View>: View {
     var pasteText: (String) -> Void
     var pasteImage: ((UIImage) -> Void)?
     @ViewBuilder var content: (String) -> Content
-    @State private var board = PasteboardImages.shared
 
     private var offersPaste: Bool {
-        ComposerPastePlaceholder.activeOffer(focused: focused, offer: board.offer, supportsImage: pasteImage != nil) != nil
+        ComposerPastePlaceholder.activeOffer(focused: focused, offer: PasteboardImages.shared.offer,
+                                             supportsImage: pasteImage != nil) != nil
     }
 
     var body: some View {

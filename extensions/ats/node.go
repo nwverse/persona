@@ -48,6 +48,12 @@ const (
 var safeIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,80}$`)
 var errInvalidRef = errors.New("invalid_ref: " + invalidRefMessage)
 
+type runningAccept struct {
+	cancel   context.CancelFunc
+	done     chan struct{}
+	released bool
+}
+
 type nodeWorker struct {
 	data                string
 	launcherSettingsDir string
@@ -56,7 +62,7 @@ type nodeWorker struct {
 
 	mu       sync.Mutex
 	repos    []string
-	running  map[string]context.CancelFunc
+	running  map[string]*runningAccept
 	writable map[string]bool // prepare-time grants, including those from older managers
 }
 
@@ -131,7 +137,7 @@ type releaseResult struct {
 func newNodeWorker(data string, repos []string, notify func(string, any)) *nodeWorker {
 	return &nodeWorker{
 		data: data, repos: repos, notify: notify,
-		running: map[string]context.CancelFunc{}, writable: map[string]bool{},
+		running: map[string]*runningAccept{}, writable: map[string]bool{},
 	}
 }
 
@@ -237,6 +243,21 @@ func (n *nodeWorker) probeLauncher(ctx context.Context, p probeLauncherParams) (
 	return res, nil
 }
 
+// newModelsProbeClient builds the bounded client used for the read-only models
+// probe. The handshake timeout protects against a half-open TLS handshake; the
+// whole-request timeout bounds the short probe itself.
+func newModelsProbeClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DisableKeepAlives:   true,
+			TLSHandshakeTimeout: 10 * time.Second,
+		},
+		// Probe credentials are sent only to the configured gateway.
+		CheckRedirect: hubCheckRedirect,
+	}
+}
+
 func (n *nodeWorker) probeLauncherModels(ctx context.Context, baseURL *url.URL, authToken, apiKey string) ([]string, bool) {
 	path := "v1/models"
 	if strings.HasSuffix(strings.TrimRight(baseURL.Path, "/"), "/v1") {
@@ -262,14 +283,7 @@ func (n *nodeWorker) probeLauncherModels(ctx context.Context, baseURL *url.URL, 
 			req.Header.Set("Authorization", "Bearer "+apiKey)
 		}
 	}
-	client := &http.Client{
-		Timeout:   timeout,
-		Transport: &http.Transport{DisableKeepAlives: true},
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			// 探测凭据只发送给配置的网关。
-			return http.ErrUseLastResponse
-		},
-	}
+	client := newModelsProbeClient(timeout)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, false
@@ -618,14 +632,29 @@ func (n *nodeWorker) accept(ctx context.Context, p acceptParams) error {
 		n.mu.Unlock()
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	n.running[key] = cancel
+	actx, cancel := context.WithTimeout(context.Background(), timeout)
+	job := &runningAccept{cancel: cancel, done: make(chan struct{})}
+	n.running[key] = job
 	n.mu.Unlock()
 	_ = os.Remove(n.resultFile(key))
 
 	go func() {
-		defer cancel()
-		res := runAcceptance(ctx, dir, p.Command)
+		defer func() {
+			cancel()
+			n.mu.Lock()
+			if n.running[key] == job {
+				delete(n.running, key)
+			}
+			n.mu.Unlock()
+			close(job.done)
+		}()
+		res := runAcceptance(actx, dir, p.Command)
+		n.mu.Lock()
+		released := job.released
+		n.mu.Unlock()
+		if released {
+			return
+		}
 		res.TaskID, res.Attempt, res.Done = p.TaskID, p.Attempt, true
 		gctx, gcancel := context.WithTimeout(context.Background(), 10*time.Second)
 		if sha, err := git(gctx, dir, "rev-parse", "HEAD"); err == nil {
@@ -637,14 +666,23 @@ func (n *nodeWorker) accept(ctx context.Context, p acceptParams) error {
 			res.Error = cmpOr(res.Error, "check worktree: "+err.Error())
 		}
 		gcancel()
+		n.mu.Lock()
+		released = job.released
+		n.mu.Unlock()
+		if released {
+			return
+		}
 		if raw, err := json.Marshal(res); err == nil {
 			_ = os.MkdirAll(filepath.Dir(n.resultFile(key)), 0o755)
 			_ = os.WriteFile(n.resultFile(key), raw, 0o600)
 		}
 		n.mu.Lock()
-		delete(n.running, key)
+		released = job.released
+		if n.running[key] == job {
+			delete(n.running, key)
+		}
 		n.mu.Unlock()
-		if n.notify != nil {
+		if !released && n.notify != nil {
 			n.notify("ats.accepted", res)
 		}
 	}()
@@ -723,6 +761,7 @@ func (n *nodeWorker) release(ctx context.Context, p releaseParams) (releaseResul
 	if err != nil {
 		return releaseResult{}, err
 	}
+	var job *runningAccept
 	n.mu.Lock()
 	if writable, known := n.writable[key]; known && !writable {
 		p.Readonly = true
@@ -730,10 +769,19 @@ func (n *nodeWorker) release(ctx context.Context, p releaseParams) (releaseResul
 	if p.Readonly {
 		n.writable[key] = false
 	}
-	if cancel, busy := n.running[key]; busy {
-		cancel()
+	if active, busy := n.running[key]; busy {
+		active.released = true
+		active.cancel()
+		job = active
 	}
 	n.mu.Unlock()
+	if job != nil {
+		select {
+		case <-job.done:
+		case <-ctx.Done():
+			return releaseResult{}, ctx.Err()
+		}
+	}
 	// A retained checkout must keep its original restrictions on a later release.
 	forget := func() {
 		n.mu.Lock()

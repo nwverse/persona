@@ -97,7 +97,7 @@ func LimitWork(c proto.Session, reset time.Time, hasReset bool, now time.Time, l
 }
 
 // TriageRules settles stopped turns that need no model call. skip reports that the agent waits on
-// its own card or dialog.
+// its own card or dialog, or that its turn ended with nothing to say: what it asked before stands on its row (Asks).
 func TriageRules(c proto.Session, loc *time.Location, l i18n.Lang, now time.Time,
 	errorCode string, transient, rateLimited, capacityUnavailable, desync, invalidArg bool,
 	reset time.Time, hasReset bool, skipLabel, handledLabel, retryLabel string) (w *proto.WorkState, by string, skip bool) {
@@ -110,6 +110,15 @@ func TriageRules(c proto.Session, loc *time.Location, l i18n.Lang, now time.Time
 				Line: workText(l, "conversation_invalid")}, "rule", false
 		}
 		if proto.SilentTurnKind(c.TurnErrorKind) || CleanWorkerProcessExit(c) {
+			return nil, "", true
+		}
+		// An unconfirmed foreground result (#39600) is not a model service failure: with background work left it waits on
+		// that work (below), and with none it waits for the owner with no model-error card.
+		if c.TurnErrorCode == proto.TurnErrorForegroundUnconfirmed && c.TurnErrorKind == proto.TurnErrorUser {
+			if n := RunningInBackground(c); n > 0 {
+				return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: workText(l, "background_running", i18n.Args{"n": n})},
+					"rule", false
+			}
 			return nil, "", true
 		}
 		if errorCode == proto.TurnErrorModelFallbackUnavailable {
@@ -154,7 +163,7 @@ func TriageRules(c proto.Session, loc *time.Location, l i18n.Lang, now time.Time
 		}
 		return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: line}, "rule", false
 	}
-	return nil, "", false
+	return nil, "", c.QuietEnd()
 }
 
 // ActOnLimit decides whether a usage-limit wait schedules an automatic continue after reset or

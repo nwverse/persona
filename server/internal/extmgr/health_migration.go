@@ -41,7 +41,7 @@ func (h *Manager) InspectClaimedMigrationTarget(ctx context.Context, contract mo
 		return out, fmt.Errorf("claimed module %s is not installed", contract.ID)
 	}
 	out.Problem = p.Problem
-	out.Official = officialPackage(p.Record, h.signedMarketSpec(ctx))
+	out.Official = h.installedOfficialPackage(ctx, p.Record)
 	out.Signed = out.Official
 	out.Remote = p.Record.Remote != nil
 	out.ConverterSupported = p.Full.Runtime.SpeaksRPC()
@@ -244,6 +244,26 @@ func (p *OfflineMigrationProcess) Convert(ctx context.Context, domain string, ro
 			SortKey: sortKey, Value: value, SourceSeq: op.SourceSeq})
 	}
 	return out, nil
+}
+
+// ConvertMigrationDomain converts a snapshot domain through the isolated converter and returns persistence-layer seed ops.
+func (p *OfflineMigrationProcess) ConvertMigrationDomain(ctx context.Context, domain string,
+	rows json.RawMessage) (db.HealthMigrationDomainResult, error) {
+	result, err := p.Convert(ctx, domain, rows)
+	if err != nil {
+		return db.HealthMigrationDomainResult{}, err
+	}
+	ops := make([]db.HealthMigrationSeedOp, 0, len(result.Ops))
+	for _, op := range result.Ops {
+		ops = append(ops, db.HealthMigrationSeedOp{
+			Collection: op.Collection, Key: op.Key, SortKey: op.SortKey,
+			Value: op.Value, SourceSeq: op.SourceSeq,
+		})
+	}
+	return db.HealthMigrationDomainResult{
+		Version: result.Version, Counts: result.Counts, MaxSeq: result.MaxSeq,
+		Digest: result.Digest, Ops: ops,
+	}, nil
 }
 
 // Close terminates the isolated process and waits for it.

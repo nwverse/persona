@@ -1,27 +1,63 @@
 // Loopback HTTP MCP proxy owned by the opencode runtime: exposes Persona MCP tools per session without passing hub credentials.
 
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
+import { RpcError } from '../../runtime-sdk/index.js'
+import { extractShellGates, matchShellGate } from '../../runtime-sdk/lib/shell-gates.js'
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024
 
-export { shellWordsRe, extractShellGates, matchShellGate } from '../../runtime-sdk/lib/shell-gates.js'
+export { extractShellGates, matchShellGate }
+
+// The commands the assistant's tools gate, as the node (runtime: its connection) last listed them; not ready until they
+// are read, and again once the hub has been away. An empty list is no answer: the node gives one while it cannot tell whose
+// the request is.
+export function createGateRules(runtime, log) {
+  let rules = [], ready = false, epoch = 0
+  const unread = () => { rules = []; ready = false }
+  const gates = {
+    get ready() { return ready },
+    match: (command) => matchShellGate(command, rules),
+    reset() { epoch++; unread() },
+    async tools() {
+      const at = epoch, list = await runtime().tools({ assistant: true })
+      if (list.length && runtime().hubConnected && epoch === at) {
+        rules = extractShellGates(list)
+        ready = true
+      }
+      return list
+    },
+    async refresh({ throwOnError = false } = {}) {
+      const at = epoch
+      try {
+        if (runtime().hubConnected) await gates.tools()
+        if (!runtime().hubConnected) throw new Error('Persona tool rules are unavailable')
+      } catch (err) {
+        if (epoch === at) unread()
+        log(`persona: opencode assistant tools: ${err.message}`)
+        if (throwOnError) throw new RpcError(`获取助手工具策略失败：${err.message}`, 'opencode')
+      }
+    },
+    async ensure() { if (!ready) await gates.refresh({ throwOnError: runtime().hubConnected }) },
+  }
+  return gates
+}
 
 export function createMcpProxy({ tools, call, log = () => {} }) {
-  const token = randomBytes(32).toString('hex')
-  const expectedAuth = Buffer.from(`Bearer ${token}`)
+  const secret = randomBytes(32)
+  const authorization = (pathname) => `Bearer ${createHmac('sha256', secret).update(pathname).digest('hex')}`
   const routes = new Map() // pathname -> binding object
   let starting
   let abortStarting
   let closed = false
 
   const server = createServer(async (req, res) => {
-    const supplied = Buffer.from(String(req.headers.authorization || ''))
-    if (supplied.length !== expectedAuth.length || !timingSafeEqual(supplied, expectedAuth)) {
+    const pathname = (req.url || '').split('?')[0]
+    const supplied = Buffer.from(String(req.headers.authorization || '')), expected = Buffer.from(authorization(pathname))
+    if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
       res.writeHead(401).end()
       return
     }
-    const pathname = (req.url || '').split('?')[0]
     const binding = routes.get(pathname)
     if (!binding) {
       res.writeHead(404).end()
@@ -120,15 +156,24 @@ export function createMcpProxy({ tools, call, log = () => {} }) {
         }))
         return
       }
-      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
-        jsonrpc: '2.0',
-        id: msg.id,
-        result,
-      }))
+      if (closed || routes.get(pathname) !== binding) {
+        if (!res.headersSent && !res.destroyed && !res.writableEnded) res.writeHead(404).end()
+        return
+      }
+      if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result,
+        }))
+      }
     } catch (err) {
       log(`persona: opencode mcp request failed: ${err?.message ?? err}`)
+      if (res.destroyed || res.writableEnded) return
       if (!res.headersSent) {
-        if (reqId !== undefined) {
+        if (closed || routes.get(pathname) !== binding) {
+          res.writeHead(404).end()
+        } else if (reqId !== undefined) {
           res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
             jsonrpc: '2.0',
             id: reqId,
@@ -160,6 +205,7 @@ export function createMcpProxy({ tools, call, log = () => {} }) {
       }
       const onListening = () => {
         server.off('error', onError)
+        server.on('error', (err) => log(`persona: opencode mcp server error: ${err?.message ?? err}`))
         server.unref?.()
         if (closed) {
           try { server.closeAllConnections?.() } catch {}
@@ -185,26 +231,27 @@ export function createMcpProxy({ tools, call, log = () => {} }) {
   }
 
   function makeEndpoint(port, pathname) {
+    const url = `http://127.0.0.1:${port}${pathname}`, value = authorization(pathname), headers = { Authorization: value }
     return {
-      url: `http://127.0.0.1:${port}${pathname}`,
-      headers: [{ name: 'Authorization', value: `Bearer ${token}` }],
-      headersObject: { Authorization: `Bearer ${token}` },
+      url,
+      path: pathname,
+      headersObject: headers,
+      acpServer: { type: 'http', name: 'persona', url, headers: [{ name: 'Authorization', value }] },
+      remoteConfig: { type: 'remote', url, headers },
     }
   }
 
   return {
     async allocate(initial = {}) {
       const port = await ensureListening()
+      if (closed) throw new Error('MCP proxy closed')
       const pathname = `/mcp/${randomUUID()}`
       const binding = { ...initial, session: initial.session ?? null }
       routes.set(pathname, binding)
-      const ep = makeEndpoint(port, pathname)
       return {
-        ...ep,
-        path: pathname,
-        acpServer: { type: 'http', name: 'persona', url: ep.url, headers: ep.headers },
-        remoteConfig: { type: 'remote', url: ep.url, headers: ep.headersObject },
+        ...makeEndpoint(port, pathname),
         bind(session) {
+          if (closed || routes.get(pathname) !== binding) return
           binding.session = session
           if (session?.id) binding.sessionId = session.id
           if (typeof session?.assistant === 'boolean') binding.assistant = session.assistant
@@ -217,16 +264,13 @@ export function createMcpProxy({ tools, call, log = () => {} }) {
 
     async forSession(session) {
       const port = await ensureListening()
+      if (closed) throw new Error('MCP proxy closed')
       const key = encodeURIComponent(String(session?.id || randomUUID()))
       const pathname = `/mcp/session/${key}`
       const binding = { session, sessionId: session?.id || '', assistant: Boolean(session?.assistant) }
       routes.set(pathname, binding)
-      const ep = makeEndpoint(port, pathname)
       return {
-        ...ep,
-        path: pathname,
-        acpServer: { type: 'http', name: 'persona', url: ep.url, headers: ep.headers },
-        remoteConfig: { type: 'remote', url: ep.url, headers: ep.headersObject },
+        ...makeEndpoint(port, pathname),
         release() {
           if (routes.get(pathname) === binding) routes.delete(pathname)
         },

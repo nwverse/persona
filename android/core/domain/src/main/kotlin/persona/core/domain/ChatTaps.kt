@@ -39,7 +39,7 @@ data class ChatTaps(
 
     /** Whether [interaction]'s answer buttons work at [now]. */
     fun answerable(interaction: Interaction, now: Instant): Boolean =
-        busyId == null && !interaction.answerLocked && !interaction.isSupervisorHeld && interaction.id !in resolved &&
+        busyId == null && !interaction.answerLocked && !interaction.isSupervisorHeld && !interaction.isTerminalOnly && interaction.id !in resolved &&
             (interaction.answerDeliveryState != null || interaction.id !in uncertain) &&
             !RequestExpiry.expired(interaction.expiresAt, now)
 
@@ -49,7 +49,7 @@ data class ChatTaps(
 
     /** Whether [interaction] can send `interrupt_and_deliver` at [now] while its answer waits in the queue. */
     fun canInterrupt(interaction: Interaction, pending: List<Interaction>, now: Instant): Boolean =
-        busyId == null && interaction.canInterruptQueuedAnswer && !interaction.isSupervisorHeld &&
+        busyId == null && interaction.canInterruptQueuedAnswer && !interaction.isSupervisorHeld && !interaction.isTerminalOnly &&
             interaction.id !in resolved && !RequestExpiry.expired(interaction.expiresAt, now) &&
             pending.any { it == interaction }
 

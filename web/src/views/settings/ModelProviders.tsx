@@ -1,10 +1,12 @@
 import { managedProvider } from "../../lib/compatibility";
 import { formatTokens } from "../../lib/tokens";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { api, enc, errorText } from "../../lib/api";
+import { api, ApiError, enc, errorText } from "../../lib/api";
+import { plainErrorText } from "../settings-v2/plain-error-text";
 import { agentName, isTraeCli } from "../../lib/agent-kind";
+import { agentApprovalModeTitle, codingAgentPermissionHref } from "../../lib/agent-permission-copy";
 import { modeTitle } from "../../lib/session-actions";
-import { useStore } from "../../lib/store";
+import { hubHas, useStore } from "../../lib/store";
 import { Button, cx, Dialog, EASE, IconButton, Loading, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Group, Pill } from "./SettingsParts";
@@ -12,11 +14,13 @@ import { MODELS_VIEW_PARAM } from "./models-pages";
 import { ChannelAliasNote, ChannelAliasPill, editInChannels, launcherWriteFailed } from "./ChannelAliasNote";
 import { LauncherQuota } from "./LauncherQuota";
 import { hubHasExt } from "../../lib/extension-api";
+import { LAUNCHER_SCOPE_FEATURE } from "../../lib/provider-scope";
 import { hostOf, type ProviderView } from "../../lib/providers";
 import { referenceState } from "../../lib/secret-reference";
 import { forgetProviderNames, providerIdNote, providerTitle } from "../../lib/provider-names";
 import { harnessGroups, harnessLabel, scopeSummary } from "../../lib/provider-scope";
 import { foundAliases, type EditDraft, type FoundAlias } from "../../lib/provider-paste";
+import { localMachines, registrable, type RegisterFrom } from "../../lib/local-launcher";
 import { dropImportLink, importLinkHeld, onImportLink } from "../../lib/import-link";
 import { linkable } from "../../lib/provider-link";
 import { ProviderLinkCopy } from "./ProviderLinkCopy";
@@ -74,9 +78,12 @@ interface LauncherCheck {
   answer?: string;
   millis: number;
   error?: string;
+  /** A registered CLI on a computer whose Persona is too old for it (`node_outdated`): update Persona there. */
+  outdated?: boolean;
 }
 
 const enLauncher = (n: string) => `/launchers/${enc(n)}`;
+const machinePage = (mid: string) => ({ name: "machine", mid, subview: "management" }) as const;
 const host = hostOf;
 
 const LauncherExtensionSections = lazyPage(() => import("./ExtensionView").then((m) => m.LauncherExtensionSections));
@@ -108,7 +115,11 @@ export function Models() {
   // (StrictMode runs this twice), then forgotten there once mounted; closing the wizard forgets it here too.
   const [link, setLink] = useState(importLinkHeld);
   // `?add=1` opens the wizard, `?launcher=<name>` one provider: where "Connect a model" / "Change the key" lead (lib/readiness.ts)
-  const [open, setOpen] = useState<string | null>(() => (link ? null : new URLSearchParams(location.search).get("launcher")));
+  const [open, setOpen] = useState<string | null>(() => (link ? null : new URLSearchParams(location.search).get("launcher")?.trim() || null));
+  // set for a computer's own launcher whose name is also registered for other computers: which computer's to read
+  const [openOn, setOpenOn] = useState<string | null>(null);
+  // the launcher found on a computer that is being registered as its own CLI
+  const [register, setRegister] = useState<RegisterFrom | null>(null);
   const [editing, setEditing] = useState<LauncherView | "new" | null>(() => (link || new URLSearchParams(location.search).get("add") === "1" ? "new" : null));
   // the provider whose import link is being copied (#5420)
   const [copying, setCopying] = useState<LauncherView | null>(null);
@@ -126,6 +137,7 @@ export function Models() {
   const takeLink = (l: string) => {
     dropImportLink();
     setOpen(null);
+    setRegister(null);
     setImportAlias(null);
     setEditDraft(null);
     setLink(l);
@@ -141,7 +153,7 @@ export function Models() {
   }, [busy]);
 
   // the list read again; rejects when it couldn't be
-  const refresh = () => loadLaunchers<LauncherView>().then((r) => (setList(r.launchers), setSync(r.sync ?? []), r.launchers));
+  const refresh = () => loadLaunchers<LauncherView>(undefined, true).then((r) => (setList(r.launchers), setSync(r.sync ?? []), r.launchers));
   const load = () => {
     setLoading(true);
     setError("");
@@ -151,7 +163,7 @@ export function Models() {
   };
   useEffect(() => void load(), []);
   const found = useMemo(() => foundAliases(list ?? [], machines), [list, machines]);
-  const closeWizard = () => (setEditing(null), setEditDraft(null), setLink(null), dropLinkParams());
+  const closeWizard = () => (setEditing(null), setEditDraft(null), setLink(null), setRegister(null), dropLinkParams());
   // The wizard swaps to a stored provider the paste matched; one added since this list loaded is in a fresh one.
   const editWith = async (name: string, draft: EditDraft) => {
     const find = (ls?: LauncherView[] | null) => ls?.find((l) => managedProvider(l.source) && l.name === name);
@@ -188,12 +200,25 @@ export function Models() {
   const staleMark = (ids?: string[]) =>
     ids?.length ? <Pill tone="orange">{t("settings.stale", { machines: formatList(ids.map(name), { type: "conjunction", style: "narrow" }) })}</Pill> : null;
 
+  // a name registered as a computer's own CLI may be listed twice: the registration, and the other computers' own
+  const registered = useMemo(() => new Set((list ?? []).filter((l) => managedProvider(l.source)).map((l) => l.name)), [list]);
+  const openRow = (l: LauncherView) => {
+    const own = !managedProvider(l.source) && registered.has(l.name);
+    setOpenOn(own ? l.machines?.find((id) => machines.some((m) => m.id === id && m.online)) ?? l.machines?.[0] ?? null : null);
+    setOpen(l.name);
+  };
+  const onComputers = (l: LauncherView) => (l.local && l.share === "selected" ? l.scope_machines : l.machines);
+  const computerNames = (l: LauncherView) => formatList((onComputers(l) ?? []).map(name), { type: "conjunction", style: "narrow" });
+  // a registration and the computers' own of its name look alike: only the computer tells them apart
+  const sameNamed = (l: LauncherView) => !!onComputers(l)?.length && (l.local || (!managedProvider(l.source) && registered.has(l.name)));
+
   const row = (l: LauncherView) => (
-    <button key={l.name} type="button" onClick={() => setOpen(l.name)} className="flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover">
+    <button key={`${managedProvider(l.source) ? "persona" : "computer"}/${l.name}`} type="button" onClick={() => openRow(l)} className="flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover">
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           <span className={cx("truncate text-[13px] font-medium text-ink", !l.display_name && providerTitle(l) === l.name && "font-mono")}>{providerTitle(l)}</span>
           {managedProvider(l.source) && <Pill tone="accent">Persona</Pill>}
+          {l.local && <Pill>{t("settings-providerlocal.title")}</Pill>}
           {l.channel && <ChannelAliasPill channel={l.channel} />}
           {managedProvider(l.source) && l.pi && <span title={t("settings.pi_too_title")}><Pill>{t("settings.pi_too")}</Pill></span>}
           {l.source === "agy" && <Pill>Antigravity Runtime</Pill>}
@@ -202,11 +227,13 @@ export function Models() {
         </div>
         <div className="mt-0.5 flex min-w-0 items-center gap-2 text-[11.5px] text-ink-3">
           {l.display_name && l.name !== "traex" && <span className="shrink-0 font-mono">{l.name}</span>}
+          {l.local && <span className="truncate font-mono">{l.program || "claude"}</span>}
           {l.model && <span className="truncate font-mono text-ink-2">{l.model}</span>}
           {host(l.base_url) && <span className="truncate">{host(l.base_url)}</span>}
+          {sameNamed(l) && <span data-testid="launcher-computers" className="max-w-[60%] shrink-0 truncate sm:hidden">{computerNames(l)}</span>}
         </div>
       </div>
-      {l.machines && l.machines.length > 0 && <span className="hidden max-w-[200px] shrink-0 truncate text-[11.5px] text-ink-3 sm:block">{formatList(l.machines.map(name), { type: "conjunction", style: "narrow" })}</span>}
+      {!!onComputers(l)?.length && <span className="hidden max-w-[200px] shrink-0 truncate text-[11.5px] text-ink-3 sm:block">{computerNames(l)}</span>}
       <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
     </button>
   );
@@ -247,7 +274,7 @@ export function Models() {
         <Group title={t("settings.builtin_title")} footer={t("settings.builtin_footer")}>
           {builtin.map((b) => (
             // its page tests it and hides it in Persona (#4384), as an rc-file launcher's does
-            <button key={`${b.name}/${b.machine}`} type="button" onClick={() => setOpen(b.name)} className="flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover">
+            <button key={`${b.name}/${b.machine}`} type="button" onClick={() => (setOpenOn(null), setOpen(b.name))} className="flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover">
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   <span className="truncate text-[13px] font-medium text-ink">{t("settings.builtin_row", { name: b.name, machine: name(b.machine) })}</span>
@@ -293,7 +320,18 @@ export function Models() {
       )}
       <LauncherDetailDialog
         name={open}
+        machine={open === null ? null : openOn}
         onClose={() => (setOpen(null), dropLinkParams())}
+        onAddProvider={() => {
+          setOpen(null);
+          dropLinkParams();
+          setEditing("new");
+        }}
+        onRegister={(l) => {
+          setOpen(null);
+          setRegister({ name: l.name, machines: l.machines ?? [], shell: l.source === "zshrc" });
+          setEditing("new");
+        }}
         onChanged={() => void load()}
         onEdit={(l) => {
           setOpen(null);
@@ -305,7 +343,7 @@ export function Models() {
           setCopying(l);
         }}
       />
-      {wizardOpened && <ProviderWizard open={editing !== null} existing={editing} draft={editDraft} link={link} found={found} onClose={closeWizard} onSaved={() => void load()}
+      {wizardOpened && <ProviderWizard open={editing !== null} existing={editing} draft={editDraft} link={link} found={found} register={register} onClose={closeWizard} onSaved={() => void load()}
         onImportAlias={(a) => (closeWizard(), setImportAlias(a), setImporting(true))} onEditWith={(name, draft) => void editWith(name, draft)} />}
       <ProviderImport open={importing} machine={importAlias?.machine} alias={importAlias?.name} onClose={() => setImporting(false)} onImported={() => void load()} />
       <ProviderLinkCopy provider={copying} onClose={() => (setCopying(null), dropLinkParams())} />
@@ -314,18 +352,29 @@ export function Models() {
   );
 }
 
-export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyLink }: {
+export function LauncherDetailDialog({ name, machine = null, onClose, onChanged, onEdit, onAddProvider, onCopyLink, onRegister }: {
   name: string | null;
+  /** Read that computer's own launcher of the name, not the registration of it for other computers. */
+  machine?: string | null;
   onClose: () => void;
   onChanged: () => void;
   onEdit: (l: LauncherView) => void;
+  /** Fallback when `?launcher=<name>` returns 404: close the dead-end detail dialog and open the Add Provider wizard. */
+  onAddProvider?: () => void;
   /** "Copy import link" in its ⋯ (#5420): this dialog closes and the copy dialog opens for the provider. */
   onCopyLink?: (l: LauncherView) => void;
+  /** "Register as local launcher" on a launcher found on a computer. */
+  onRegister?: (l: LauncherView) => void;
 }) {
   const machines = useStore((s) => s.machines);
+  const assistantTier = useStore((s) => s.assistant?.permission_tier);
+  const assistantTierExplicit = useStore((s) => s.assistant?.permission_tier_explicit);
+  const unifiedManager = useStore((s) => s.assistant?.manager);
+  const [persistedModelTier, setPersistedModelTier] = useState<string | undefined>(undefined);
   const more = useMenu();
   const [l, setL] = useState<LauncherView | null>(null);
   const [error, setError] = useState("");
+  const [notFound, setNotFound] = useState(false);
   const [checks, setChecks] = useState<Record<string, LauncherCheck | null>>({});
   const [confirm, setConfirm] = useState(false);
   // what still names an rc-file launcher, asked when its Hide is confirmed: they keep running on it (#4661)
@@ -334,18 +383,35 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [modelRefreshFailed, setModelRefreshFailed] = useState(false);
   const [savingDefaultMode, setSavingDefaultMode] = useState(false);
+  const [busyEntries, setBusyEntries] = useState<ReadonlySet<string>>(() => new Set());
+  const actionInflight = useRef(new Map<string, Promise<void>>());
+  const alive = useRef(true);
+  const openSeq = useRef(0);
+  const openToken = useRef(0);
   const modelRefresh = useRef<AbortController | null>(null);
   const mname = (id: string) => machines.find((m) => m.id === id)?.name ?? id;
   // extensions draw a section here (docs/extensions/extensions.md "Declarative UI" launcher_section)
   const hasExtensions = useStore((s) => hubHasExt(s.features, "manager"));
+  // a registration needs a device scope (lib/provider-scope.ts)
+  const scoped = useStore((s) => hubHas(s.features, LAUNCHER_SCOPE_FEATURE));
 
   // The dialog stays mounted from one launcher to the next: an answer or a test result for a name it no longer shows
   // is dropped, or the body (and Delete) would be another launcher's under this one's title (#5374).
-  const shown = useRef(name);
-  shown.current = name;
+  const entry = machine ? `${name}?machine=${enc(machine)}` : name;
+  const actionBusy = entry !== null && busyEntries.has(entry);
+  const shown = useRef(entry);
+  shown.current = entry;
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+  useEffect(() => {
+    openToken.current = entry === null ? 0 : ++openSeq.current;
+  }, [entry]);
   useEffect(() => {
     setL(null);
     setError("");
+    setNotFound(false);
     setChecks({});
     setConfirm(false);
     setUses(null);
@@ -353,24 +419,49 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
     setRefreshingModels(false);
     setModelRefreshFailed(false);
     setSavingDefaultMode(false);
+    setPersistedModelTier(undefined);
     more.close();
     if (!name) return;
     let live = true;
-    api<{ launcher: LauncherView }>(enLauncher(name))
-      .then((r) => live && setL(r.launcher))
-      .catch((e) => live && setError(errorText(e)));
+    api<{ launcher: LauncherView }>(`${enLauncher(name)}${machine ? `?machine=${enc(machine)}` : ""}`)
+      .then((r) => {
+        if (!live) return;
+        setL(r.launcher);
+        if (r.launcher.agent === "cursor" && !assistantTierExplicit && assistantTier) {
+          // Older 3-tier managers omit permission_tier_explicit on /assistant; /model-config only projects
+          // permission_tier when explicitly persisted, distinguishing configured vs unconfigured managers.
+          api<{ permission_tier?: string }>("/model-config")
+            .then((mc) => {
+              if (live && typeof mc.permission_tier === "string" && mc.permission_tier !== "") {
+                setPersistedModelTier(mc.permission_tier);
+              }
+            })
+            .catch(() => {});
+        }
+      })
+      .catch((e) => {
+        if (!live) return;
+        if (e instanceof ApiError && e.status === 404) {
+          setNotFound(true);
+          dropLinkParams();
+          return;
+        }
+        setError(errorText(e));
+      });
     return () => {
       live = false;
       modelRefresh.current?.abort();
       modelRefresh.current = null;
     };
-  }, [name]);
+  }, [name, machine, assistantTier, assistantTierExplicit]);
+
+  const unifiedTier = assistantTierExplicit ? assistantTier : persistedModelTier;
 
   const refreshModels = async () => {
     if (!l?.model_sync || modelRefresh.current) return;
     const controller = new AbortController();
     modelRefresh.current = controller;
-    const current = () => modelRefresh.current === controller && shown.current === l.name;
+    const current = () => modelRefresh.current === controller && shown.current === entry;
     setRefreshingModels(true);
     setModelRefreshFailed(false);
     try {
@@ -391,7 +482,7 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
 
   const saveCursorDefaultMode = async (next: string) => {
     if (!l || savingDefaultMode) return;
-    const asked = l.name;
+    const asked = entry;
     setSavingDefaultMode(true);
     setError("");
     try {
@@ -421,11 +512,14 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
     return out;
   }, [l]);
 
-  const testOn = managedProvider(l?.source) ? [""] : (l?.machines ?? []).filter((id) => machines.find((m) => m.id === id)?.online !== false);
+  // a registration is tested on the computers it is registered for: elsewhere the name is the computer's own launcher
+  const testOn = l?.local ? localMachines(l, machines) : managedProvider(l?.source) ? [""] : (l?.machines ?? []).filter((id) => machines.find((m) => m.id === id)?.online !== false);
+  // found on a computer, under a name registered for others: by name, a delete or a quota would reach the registration
+  const twin = !!l && !!machine && !managedProvider(l.source);
   const running = Object.values(checks).some((c) => c === null);
   const check = async () => {
     if (!l) return;
-    const asked = name;
+    const asked = entry;
     setChecks(Object.fromEntries(testOn.map((id) => [id, null])));
     await Promise.all(
       testOn.map(async (id) => {
@@ -433,7 +527,7 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
         try {
           c = (await api<{ check: LauncherCheck }>(`${enLauncher(l.name)}/check${id ? `?machine=${enc(id)}` : ""}`, { method: "POST" })).check;
         } catch (e) {
-          c = { ok: false, millis: 0, error: errorText(e) };
+          c = { ok: false, millis: 0, error: errorText(e), outdated: l.local && e instanceof ApiError && e.code === "node_outdated" };
         }
         if (shown.current === asked) setChecks((x) => ({ ...x, [id]: c }));
       }),
@@ -441,37 +535,75 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
   };
 
   const askRemove = () => {
+    if (actionBusy) return;
     setConfirm((c) => !c);
     if (!l || !name || managedProvider(l.source) || uses !== null) return;
-    const asked = name;
+    const asked = entry;
     api<{ uses?: string[] }>(`${enLauncher(name)}/uses`)
       .then((r) => shown.current === asked && setUses(r.uses ?? []))
       .catch(() => {}); // an older hub: the plain confirmation, as before
   };
 
-  const remove = async () => {
-    if (!l) return;
-    try {
-      await api(enLauncher(l.name), { method: "DELETE" });
-      forgetProviderNames();
-      toast(managedProvider(l.source) ? t("settings.deleted", { name: providerTitle(l) }) : t("settings.hid", { name: providerTitle(l) }), "ok");
-      onChanged();
-      onClose();
-    } catch (e) {
-      launcherWriteFailed(e, l.channel);
-    }
+  const runAction = (target: string, action: (token: number) => Promise<void>): Promise<void> => {
+    const existing = actionInflight.current.get(target);
+    if (existing) return existing;
+    const token = openToken.current;
+    const mark = (busy: boolean) => {
+      if (!alive.current) return;
+      setBusyEntries((prev) => {
+        if (prev.has(target) === busy) return prev;
+        const next = new Set(prev);
+        if (busy) next.add(target);
+        else next.delete(target);
+        return next;
+      });
+    };
+    mark(true);
+    let task: Promise<void>;
+    task = action(token).finally(() => {
+      if (actionInflight.current.get(target) === task) {
+        actionInflight.current.delete(target);
+        mark(false);
+      }
+    });
+    actionInflight.current.set(target, task);
+    return task;
   };
-  const restore = async () => {
-    if (!l) return;
-    try {
-      await api(`${enLauncher(l.name)}/restore`, { method: "POST" });
-      forgetProviderNames();
-      toast(t("settings.restored", { name: providerTitle(l) }), "ok");
-      onChanged();
-      onClose();
-    } catch (e) {
-      toast(errorText(e), "error");
-    }
+  const remove = () => {
+    if (!l || !entry) return Promise.resolve();
+    const target = entry;
+    const existing = actionInflight.current.get(target);
+    if (existing) return existing;
+    return runAction(target, async (token) => {
+      try {
+        await api(enLauncher(l.name), { method: "DELETE" });
+        forgetProviderNames();
+        onChanged();
+        if (shown.current !== target || openToken.current !== token) return;
+        toast(managedProvider(l.source) ? t("settings.deleted", { name: providerTitle(l) }) : t("settings.hid", { name: providerTitle(l) }), "ok");
+        onClose();
+      } catch (e) {
+        launcherWriteFailed(e, l.channel);
+      }
+    });
+  };
+  const restore = () => {
+    if (!l || !entry) return Promise.resolve();
+    const target = entry;
+    const existing = actionInflight.current.get(target);
+    if (existing) return existing;
+    return runAction(target, async (token) => {
+      try {
+        await api(`${enLauncher(l.name)}/restore`, { method: "POST" });
+        forgetProviderNames();
+        onChanged();
+        if (shown.current !== target || openToken.current !== token) return;
+        toast(t("settings.restored", { name: providerTitle(l) }), "ok");
+        onClose();
+      } catch (e) {
+        toast(plainErrorText(e), "error");
+      }
+    });
   };
 
   return (
@@ -482,22 +614,22 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
       // a provider's display name with its startup ID after it (#5029); an rc alias, or one not read yet, by its ID
       title={l && providerIdNote(l) ? <>{providerTitle(l)} <span className="font-mono text-[11.5px] font-normal text-ink-3">{providerIdNote(l)}</span></> : <span className="font-mono">{name ? providerTitle(l ?? { name }) : name}</span>}
       footer={
-        l && (
+        l ? (
           <>
-            {l.channel ? null : l.hidden ? (
-              <Button tone="secondary" onClick={() => void restore()}>
+            {l.channel || (twin && !l.hidden) ? null : l.hidden ? (
+              <Button tone="secondary" busy={actionBusy} disabled={actionBusy} onClick={() => void restore()}>
                 {t("settings.restore")}
               </Button>
             ) : (
               <span className="relative">
-                <Button tone="quiet" icon={managedProvider(l.source) ? "x" : undefined} onClick={askRemove} className="text-red enabled:hover:text-red">
+                <Button tone="quiet" icon={managedProvider(l.source) ? "x" : undefined} disabled={actionBusy} onClick={askRemove} className="text-red enabled:hover:text-red">
                   {managedProvider(l.source) ? t("settings.delete_provider") : t("settings.hide_in_persona")}
                 </Button>
                 {/* the confirmation comes up right at the button (like the app), not as another dialog */}
                 {confirm && (
                   <span className="absolute bottom-full left-0 mb-1.5 flex flex-col items-start gap-1 rounded-[12px] bg-surface p-1 shadow-overlay" style={{ animation: `pop-in 160ms ${EASE} both` }}>
                     {!managedProvider(l.source) && !!uses?.length && <span className="w-72 px-1 text-[12px] text-ink-2">{t("settings.hide_uses", { uses: uses.join(", ") })}</span>}
-                    <Button tone="danger" onClick={() => void remove()}>
+                    <Button tone="danger" busy={actionBusy} disabled={actionBusy} onClick={() => void remove()}>
                       {managedProvider(l.source) ? t("settings.confirm_delete") : t("settings.confirm_hide")}
                     </Button>
                   </span>
@@ -515,51 +647,112 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
               </>
             )}
             {managedProvider(l.source) && !l.channel && (
-              <Button tone="secondary" onClick={() => onEdit(l)}>
+              <Button tone="secondary" disabled={actionBusy} onClick={() => onEdit(l)}>
                 {t("settings.edit")}
               </Button>
             )}
-            <Button tone="primary" icon={running ? undefined : "run"} busy={running} disabled={testOn.length === 0} onClick={() => void check()}>
+            <Button tone="primary" icon={running ? undefined : "run"} busy={running} disabled={testOn.length === 0 || actionBusy} onClick={() => void check()}>
               {Object.keys(checks).length ? t("settings.test_again") : t("settings.test")}
             </Button>
           </>
-        )
+        ) : notFound ? (
+          <>
+            <span className="flex-1" />
+            <Button tone="quiet" onClick={onClose}>
+              {t("ui-atoms.close")}
+            </Button>
+            {onAddProvider && (
+              <Button tone="primary" icon="plus" onClick={onAddProvider}>
+                {t("settings.add_provider")}
+              </Button>
+            )}
+          </>
+        ) : null
       }
     >
-      {!l && !error && <Loading />}
+      {!l && !error && !notFound && <Loading />}
+      {notFound && name && (
+        <p className="text-meta leading-relaxed text-ink-2" data-testid="launcher-not-found">
+          {name.trim().toLowerCase() === "claude"
+            ? t("settings.launcher_claude_not_found")
+            : t("settings.launcher_not_found", { name })}
+        </p>
+      )}
       {error && <p className="text-meta text-red">{error}</p>}
       {l && (
         <div className="flex max-h-[62vh] flex-col gap-4 overflow-y-auto pr-1">
           {l.channel && <ChannelAliasNote channel={l.channel} onLeave={onClose} />}
+          {twin && <p className="rounded-card bg-inset p-3 text-submeta leading-relaxed text-ink-2 shadow-hairline">{t("settings-providerlocal.twin_note", { name: l.name, machine: formatList((l.machines ?? []).map(mname), { type: "conjunction", style: "narrow" }) })}</p>}
           <div className="flex flex-wrap items-center gap-1.5">
-            <Pill tone={managedProvider(l.source) ? "accent" : undefined}>{managedProvider(l.source) ? t("settings.managed") : l.source === "agy" ? "Antigravity Runtime (agy acp)" : l.source === "path" ? t("settings.path_script") : t("settings.zshrc_function", { file: rcFilesOf(l).join(" / ") })}</Pill>
+            <Pill tone={managedProvider(l.source) ? "accent" : undefined}>
+              {managedProvider(l.source) ? t("settings.managed")
+                : l.source === "agy" ? "Antigravity Runtime (agy acp)"
+                : l.source === "path" ? t("settings.path_script")
+                : l.source === "builtin" ? t("settings.builtin_launcher")
+                : l.source === "zshrc" ? t("settings.zshrc_function", { file: rcFilesOf(l).join(" / ") })
+                : t("settings.unknown_launcher_source")}
+            </Pill>
             {(l.machines ?? []).map((id) => (
               <Pill key={id} tone={l.stale?.includes(id) ? "orange" : undefined}>{l.stale?.includes(id) ? `${mname(id)} · ${t("settings.stale_mark")}` : mname(id)}</Pill>
             ))}
             {l.hidden && <Pill>{t("settings.hidden")}</Pill>}
           </div>
 
+          {onRegister && scoped && !twin && registrable(l) && (
+            <div className="flex flex-wrap items-center gap-2 rounded-card bg-inset p-3 shadow-hairline">
+              <p className="min-w-0 flex-1 basis-52 text-submeta leading-relaxed text-ink-2">{t("settings-providerlocal.register_hint")}</p>
+              <Button tone="secondary" className="whitespace-nowrap" disabled={actionBusy} onClick={() => onRegister(l)}>
+                {t("settings-providerlocal.register")}
+              </Button>
+            </div>
+          )}
+
           {l.agent === "cursor" && (
             <KV title={t("settings.cursor_default_permission_mode_title")}>
-              <div className="flex flex-wrap items-center justify-between gap-2 py-1.5">
-                <label htmlFor="cursor-default-permission-mode" className="text-submeta text-ink-2">
-                  {t("settings.cursor_default_permission_mode_label")}
-                </label>
-                <select
-                  id="cursor-default-permission-mode"
-                  value={l.default_permission_mode ?? "bypassPermissions"}
-                  disabled={savingDefaultMode}
-                  onChange={(e) => void saveCursorDefaultMode(e.target.value)}
-                  className="rounded-control border border-hairline bg-surface px-2.5 py-1.5 text-submeta text-ink"
-                >
-                  {(["bypassPermissions", "acceptEdits", "plan", "default"] as const).map((m) => (
-                    <option key={m} value={m}>{modeTitle(m)}</option>
-                  ))}
-                </select>
-              </div>
-              <p className="pb-1.5 text-submeta leading-relaxed text-ink-3">
-                {t("settings.cursor_default_permission_mode_hint")}
-              </p>
+              {unifiedTier ? (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 py-1.5">
+                    <span className="text-submeta text-ink-2">
+                      {t("settings.cursor_default_permission_mode_label")}
+                    </span>
+                    <span className="text-submeta font-medium text-ink">
+                      {agentApprovalModeTitle(l.default_permission_mode ?? unifiedTier)}
+                    </span>
+                  </div>
+                  <p className="pb-1.5 text-submeta leading-relaxed text-ink-3">
+                    {t("settings-agent-permissions.unified_cursor_hint")}{" "}
+                    <button
+                      type="button"
+                      className="text-accent-ink underline hover:opacity-80"
+                      onClick={() => { onClose(); navigate(codingAgentPermissionHref(unifiedManager)); }}
+                    >
+                      {t("settings-agent-permissions.open_settings")}
+                    </button>
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 py-1.5">
+                    <label htmlFor="cursor-default-permission-mode" className="text-submeta text-ink-2">
+                      {t("settings.cursor_default_permission_mode_label")}
+                    </label>
+                    <select
+                      id="cursor-default-permission-mode"
+                      value={l.default_permission_mode ?? "bypassPermissions"}
+                      disabled={savingDefaultMode}
+                      onChange={(e) => void saveCursorDefaultMode(e.target.value)}
+                      className="rounded-control border border-hairline bg-surface px-2.5 py-1.5 text-submeta text-ink"
+                    >
+                      {(["bypassPermissions", "acceptEdits", "plan", "default"] as const).map((m) => (
+                        <option key={m} value={m}>{modeTitle(m)}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <p className="pb-1.5 text-submeta leading-relaxed text-ink-3">
+                    {t("settings.cursor_default_permission_mode_hint")}
+                  </p>
+                </>
+              )}
             </KV>
           )}
 
@@ -598,7 +791,7 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
           )}
 
           {/* how much is left comes before trying it, as in the app */}
-          {l.kind !== "api" && (managedProvider(l.source) || l.source === "zshrc" || l.source === "path") && <LauncherQuota name={l.name} />}
+          {l.kind !== "api" && !l.local && !twin && (managedProvider(l.source) || l.source === "zshrc" || l.source === "path") && <LauncherQuota name={l.name} />}
 
           {Object.keys(checks).length > 0 && (
             <KV title={t("settings.availability")}>
@@ -614,6 +807,14 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
                       <div className="text-submeta text-ink-3">{t("settings.requesting")}</div>
                     ) : c.ok ? (
                       <div className="truncate text-submeta text-ink-3">{[c.model, c.answer && t("settings.answered", { answer: c.answer })].filter(Boolean).join(" · ")}</div>
+                    ) : c.outdated ? (
+                      <div className="text-submeta leading-relaxed text-red">
+                        <p>{t("settings-providerlocal.node_outdated", { machine: mname(id) })}</p>
+                        <a href={href(machinePage(id))} className="touch-hit inline-block text-accent-ink hover:underline"
+                          onClick={(e) => (e.preventDefault(), onClose(), navigate(routePath(machinePage(id))))}>
+                          {t("settings-providerlocal.open_computer", { machine: mname(id) })}
+                        </a>
+                      </div>
                     ) : (
                       <pre className="mt-0.5 whitespace-pre-wrap break-all font-mono text-[11px] text-red">{c.error}</pre>
                     )}
@@ -623,11 +824,40 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
             </KV>
           )}
 
-          {managedProvider(l.source) && (
+          {l.local && (
+            <KV title={t("settings.config")}>
+              <KVRow k={t("settings.access")} v={t("settings-providerlocal.title")} />
+              <KVRow k={t("settings-providerlocal.program")} v={l.program || "claude"} mono />
+              <KVRow k={t("settings.model")} v={l.model} mono />
+              {l.args?.length ? <KVRow k={t("settings-providerlocal.args")} v={l.args.join(" ")} mono /> : null}
+              {l.has_env && <KVRow k={t("settings.env")} v={t("settings.key_set_hidden")} />}
+              {l.share && <KVRow k={t("settings.devices")} v={l.share === "selected" ? formatList((l.scope_machines ?? []).map(mname), { type: "conjunction", style: "narrow" }) : l.share === "none" ? t("lib-provider-scope.summary_none") : t("lib-provider-scope.summary_all")} />}
+            </KV>
+          )}
+
+          {managedProvider(l.source) && !l.local && (
             <KV title={t("settings.config")}>
               <KVRow k={t("settings.access")} v={l.kind === "api" ? t("settings.direct_api") : l.agent === "codex" ? "Codex" : l.agent === "agy" ? "Antigravity (agy)" : t("settings.launcher")} />
               {l.kind === "api" && <KVRow k={t("settings.protocol")} v={l.api === "chat" ? t("settings-providerwizard.protocol_chat") : l.api === "responses" ? "Responses" : "Messages"} />}
               {l.base_url && <KVRow k="Base URL" v={l.base_url} mono />}
+              {l.remote_base_url && <KVRow k={t("settings.remote_base_url")} v={l.remote_base_url} mono />}
+              {l.machine_base_urls && Object.keys(l.machine_base_urls).length > 0 && (
+                <KVRow
+                  k={t("settings.machine_base_urls")}
+                  v={
+                    <div className="flex flex-col gap-0.5">
+                      {Object.entries(l.machine_base_urls)
+                        .sort(([a], [b]) => a.localeCompare(b))
+                        .map(([id, url]) => (
+                          <div key={id} className="break-all">
+                            <span className="font-sans text-ink-2">{mname(id)}</span>: {url}
+                          </div>
+                        ))}
+                    </div>
+                  }
+                  mono
+                />
+              )}
               <KVRow k={t("settings.model")} v={l.model} mono />
               {l.kind !== "api" && (!l.agent || l.agent === "claude") && l.small_model && <KVRow k={t("settings.small_model")} v={l.small_model} mono />}
               {l.kind !== "api" && (!l.agent || l.agent === "claude") && l.subagent_model && <KVRow k={t("settings.subagent_model")} v={l.subagent_model} mono />}

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 )
 
 // RetryFileName is the companion's bounded list of automatic retry markers.
@@ -17,18 +18,18 @@ const (
 	maxRetries       = 64
 	maxRetryInput    = 1_000_000
 	maxRetryTimeMs   = 8.64e15
-	transient401RE   = `(?i)\b401\b.*\bUNAUTHENTICATED\b|\bUNAUTHENTICATED\b.*\b401\b`
 	missingCredsRE   = `(?i)missing (?:the )?(?:required )?(?:authentication |auth )?credentials?\b`
 	signInRequiredRE = `(?i)\b(?:signed out|logged out|not signed in|not logged in|(?:log|sign)[ -]?in required|please (?:sign|log)[ -]?in|invalid_grant)\b`
 )
 
 var (
-	transient401Code = lazyre.New(transient401RE)
-	missingCreds     = lazyre.New(missingCredsRE)
-	signInRequired   = lazyre.New(signInRequiredRE)
+	unauthenticated = lazyre.New(`(?i)\bUNAUTHENTICATED\b`)
+	missingCreds    = lazyre.New(missingCredsRE)
+	signInRequired  = lazyre.New(signInRequiredRE)
 )
 
 type retryMarkerJSON struct {
+	Recovery   string          `json:"recovery"`
 	Base       *int            `json:"base"`
 	InputCount *int            `json:"inputCount"`
 	Text       *string         `json:"text"`
@@ -39,12 +40,33 @@ type retryMarkerJSON struct {
 
 // RetryMarker is one persisted automatic retry marker from the companion.
 type RetryMarker struct {
+	recovery   string
 	base       int
 	inputCount int
 	text       string
 	startedAt  float64
 	retriedAt  float64
 	endedAt    float64
+}
+
+// IsNotFound identifies the recovery markers which may own a streamed 404.
+func (m RetryMarker) IsNotFound() bool { return m.recovery != "" }
+
+// FollowsWork permits a continuation or final notice to follow completed tools.
+func (m RetryMarker) FollowsWork() bool { return m.recovery == "continue" || m.recovery == "stop" }
+
+// MatchesRetry checks the second input inside the marker's time window.
+func (m RetryMarker) MatchesRetry(raw, comparable string) bool {
+	switch m.recovery {
+	case "stop":
+		return false
+	case "continue":
+		// The exported USER_REQUEST can wrap the companion's internal instruction.
+		const continuation = "<persona-context>Continue from the last tool result. Do not repeat completed actions.</persona-context>"
+		return comparable == "" && strings.Contains(raw, continuation)
+	default:
+		return comparable == m.text
+	}
 }
 
 // Base returns the transcript step index before the retried input.
@@ -133,7 +155,12 @@ func ReadRetries(root *os.Root) *Retries {
 			}
 			endedAt = value
 		}
-		markers = append(markers, RetryMarker{base: *parsed.Base, inputCount: *parsed.InputCount, text: *parsed.Text,
+		switch parsed.Recovery {
+		case "", "replay", "continue", "stop":
+		default:
+			continue
+		}
+		markers = append(markers, RetryMarker{recovery: parsed.Recovery, base: *parsed.Base, inputCount: *parsed.InputCount, text: *parsed.Text,
 			startedAt: *parsed.StartedAt, retriedAt: *parsed.RetriedAt, endedAt: endedAt})
 	}
 	if len(markers) == 0 {
@@ -156,5 +183,10 @@ func Transient401(errorText, content string) bool {
 	if text == "" || signInRequired.MatchString(text) {
 		return false
 	}
-	return transient401Code.MatchString(text) && missingCreds.MatchString(text)
+	for line := range strings.Lines(text) {
+		if httpstatus.Has(line, "401") && unauthenticated.MatchString(line) {
+			return missingCreds.MatchString(text)
+		}
+	}
+	return false
 }

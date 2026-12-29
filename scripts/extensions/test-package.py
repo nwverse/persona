@@ -117,6 +117,36 @@ class PackageJunkTests(unittest.TestCase):
         for rel in JUNK:
             self.assertTrue((self.tmp / 'extensions' / EXT_ID / rel).is_file(), rel)
 
+    def test_package_version_override_updates_both_manifests_and_archive_name(self):
+        source_manifest = json.loads(
+            (self.tmp / 'extensions' / EXT_ID / manifest.NEW).read_text())
+        self.assertNotEqual(source_manifest['version'], '0.1.99')
+        env = dict(os.environ)
+        env['PERSONA_PACKAGE_VERSION'] = '0.1.99'
+        result = subprocess.run([host_bash.bash(), 'scripts/extensions/package.sh', EXT_ID],
+                                cwd=self.tmp, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        tarball = self.tmp / 'dist' / f'{EXT_ID}-0.1.99.tar.gz'
+        self.assertTrue(tarball.is_file())
+        with tarfile.open(tarball, 'r:gz') as t:
+            for member_name in (manifest.NEW, manifest.OLD):
+                member = t.extractfile(f'{EXT_ID}/{member_name}')
+                packaged = json.loads(member.read().decode('utf-8'))
+                self.assertEqual(packaged['version'], '0.1.99')
+                self.assertNotIn('tags', packaged)
+        # The tracked source manifest is untouched; the override is build-time only.
+        unchanged = json.loads(
+            (self.tmp / 'extensions' / EXT_ID / manifest.NEW).read_text())
+        self.assertEqual(unchanged['version'], source_manifest['version'])
+
+    def test_invalid_package_version_override_is_rejected_before_packaging(self):
+        env = dict(os.environ)
+        env['PERSONA_PACKAGE_VERSION'] = '1.2'
+        result = subprocess.run([host_bash.bash(), 'scripts/extensions/package.sh', EXT_ID],
+                                cwd=self.tmp, env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.tmp / 'dist' / f'{EXT_ID}-1.2.tar.gz').exists())
+
 
 class MontereyPackageTests(unittest.TestCase):
     def test_darwin_hook_manager_and_worker_use_a_monterey_toolchain(self):
@@ -241,6 +271,111 @@ class SkillProgramsPackageTests(unittest.TestCase):
         binary.write_bytes(members['bin/tool-linux-amd64'][1])
         binary.chmod(0o755)
         return subprocess.check_output([str(binary)], text=True, timeout=30).strip()
+
+
+class GoVersionOverlayTests(unittest.TestCase):
+    """A PERSONA_PACKAGE_VERSION override reaches both Go embed loops via -overlay, never $src."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='persona-package-overlay-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.root = self.tmp / 'checkout'
+        (self.root / 'scripts' / 'extensions').mkdir(parents=True)
+        for name in PACKAGING_FILES:
+            shutil.copy2(REPO / 'scripts' / 'extensions' / name,
+                         self.root / 'scripts' / 'extensions' / name)
+        self.src = self.root / 'extensions' / 'embedcheck'
+        (self.src / 'skills' / 'tool').mkdir(parents=True)
+        (self.src / 'go.mod').write_text(
+            'module example.invalid/embedcheck\n\ngo 1.22\n')
+        self.embedded = '''package main
+
+import (
+    _ "embed"
+    "encoding/json"
+    "fmt"
+)
+
+//go:embed persona-extension.json
+var raw string
+
+func main() {
+    var m struct {
+        Version string `json:"version"`
+    }
+    if err := json.Unmarshal([]byte(raw), &m); err != nil { panic(err) }
+    fmt.Println("root:" + m.Version)
+}
+'''
+        (self.src / 'main.go').write_text(self.embedded)
+        (self.src / 'skills' / 'tool' / 'SKILL.md').write_text(
+            '---\nname: tool\ndescription: Synthetic.\n---\nRun bin/tool.\n')
+        system, machine = platform.system(), platform.machine()
+        if system == 'Linux':
+            goos, goarch = 'linux', {'x86_64': 'amd64', 'amd64': 'amd64', 'aarch64': 'arm64'}[machine]
+        elif system == 'Darwin':
+            goos, goarch = 'darwin', {'x86_64': 'amd64', 'arm64': 'arm64'}[machine]
+        else:
+            self.skipTest('host platform is not a declared Go target')
+        self.platform = f'{goos}-{goarch}'
+        self.manifest = {
+            'manifest_version': 1, 'id': 'embedcheck', 'name': 'Embed check',
+            'version': '1.0.0', 'publisher': 'nwverse',
+            'description': 'Preserve every source field but the version.',
+            'runtime': {'command': {self.platform: 'bin/embedcheck'}},
+            'contributes': {'skills': [{
+                'id': 'tool', 'dir': 'skills/tool', 'agents': True,
+                'programs': {'tool': {self.platform: 'bin/tool'}},
+            }]},
+        }
+        self.manifest_path = self.src / manifest.NEW
+        self.manifest_path.write_text(json.dumps(self.manifest))
+        self.source_bytes = self.manifest_path.read_bytes()
+        self.dist = self.tmp / 'dist'
+        self.dist.mkdir()
+
+    def temp_dirs(self):
+        base = pathlib.Path(os.environ.get('TMPDIR', '/tmp'))
+        return {p.name for p in base.glob('persona-package.*')}
+
+    def test_override_is_embedded_in_runtime_and_skill_programs_and_source_stays_clean(self):
+        if not shutil.which('go'):
+            self.skipTest('real Go toolchain required')
+        before = self.temp_dirs()
+        env = dict(os.environ)
+        env.update({'PERSONA_PACKAGE_DIST': str(self.dist),
+                    'PERSONA_PACKAGE_VERSION': '1.0.1',
+                    'GOTOOLCHAIN': 'local', 'GOPROXY': 'off', 'GOSUMDB': 'off'})
+        result = subprocess.run(
+            [host_bash.bash(), 'scripts/extensions/package.sh', 'embedcheck'],
+            cwd=self.root, env=env, capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # The private overlay manifest is removed by the EXIT trap.
+        self.assertFalse(self.temp_dirs() - before)
+        # The tracked source manifest is byte-for-byte untouched.
+        self.assertEqual(self.manifest_path.read_bytes(), self.source_bytes)
+        archive = self.dist / 'embedcheck-1.0.1.tar.gz'
+        self.assertTrue(archive.is_file())
+        files = {}
+        with tarfile.open(archive, 'r:gz') as package:
+            for member in package.getmembers():
+                if member.isfile():
+                    rel = member.name.split('/', 1)[1]
+                    files[rel] = package.extractfile(member).read()
+        packaged = json.loads(files[manifest.NEW].decode())
+        self.assertEqual(packaged['version'], '1.0.1')
+        self.assertEqual(packaged['description'], self.manifest['description'])
+        self.assertEqual(packaged['runtime']['command'], self.manifest['runtime']['command'])
+        self.assertEqual(packaged['contributes']['skills'][0]['programs'],
+                         self.manifest['contributes']['skills'][0]['programs'])
+        for rel in ('bin/embedcheck', 'bin/tool'):
+            binary = self.tmp / pathlib.Path(rel).name
+            binary.write_bytes(files[rel])
+            binary.chmod(0o755)
+            output = subprocess.check_output([str(binary)], text=True, timeout=30).strip()
+            self.assertEqual(output, 'root:1.0.1', rel)
+        # The archive manifest and shipped binaries are self-consistent with the catalog gate.
+        self.assertEqual(publish_oci.check_archive(archive.read_bytes(), packaged), [])
 
 
 FAKE_GO_SOURCE = r'''
@@ -426,6 +561,46 @@ if 'build:source' in sys.argv:
         _, result = self.package('reader', self.source, self.dist, check=False)
         self.assertNotEqual(result.returncode, 0)
 
+    def test_version_override_rewrites_deno_bundle_and_syncs_its_digest(self):
+        path = self.src / manifest.NEW
+        source = {'entry': 'src/index.ts', 'bundle': 'build/reader.mjs', 'sha256': '0' * 64}
+        original = json.dumps(dict(self.source, runtime={'mode': 'deno', 'source': source}))
+        path.write_text(original)
+        fake_exe.write(self.tmp / 'fake-bin' / 'npm', fake_exe.PYTHON + """
+import json, pathlib, sys
+if 'build:source' in sys.argv:
+    root = pathlib.Path(sys.argv[2])
+    manifest = json.loads((root / 'persona-extension.json').read_bytes())
+    source = manifest['runtime']['source']
+    bundle = root / source['bundle']
+    bundle.parent.mkdir(parents=True, exist_ok=True)
+    bundle.write_text("export const version = '%s';\\n" % manifest['version'])
+""")
+        _, result = self.package(
+            'reader', self.source, self.dist,
+            extra_env={'PERSONA_PACKAGE_VERSION': '0.1.99'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # The tracked source manifest and its reference digest are untouched.
+        self.assertEqual(path.read_text(), original)
+        archive = self.dist / 'reader-0.1.99.tar.gz'
+        files = self.archive_files(archive)
+        bundle = files[source['bundle']][1]
+        self.assertIn(b"version = '0.1.99'", bundle)
+        expected_sha = hashlib.sha256(bundle).hexdigest()
+        for manifest_name in (manifest.NEW, manifest.OLD):
+            packaged = json.loads(files[manifest_name][1].decode())
+            self.assertEqual(packaged['version'], '0.1.99')
+            self.assertEqual(packaged['runtime']['source']['sha256'], expected_sha)
+        packaged = self.packaged_manifest(files)
+        # The catalog manifest carries the resolved override version but keeps the tracked
+        # reference digest; strict equality ignores only that derived field, while the shipped
+        # bundle must match the archive manifest's own (synced) digest.
+        catalog_manifest = dict(json.loads(original), version='0.1.99')
+        differences = publish_oci.check_archive(archive.read_bytes(), catalog_manifest, strict=True)
+        self.assertEqual(differences, [])
+        self.assertEqual(
+            publish_oci.check_archive(archive.read_bytes(), packaged, strict=True), [])
+
 
 class ReproduciblePackageTests(GoPackageFixture):
     def reader_manifest(self):
@@ -511,6 +686,53 @@ class PlatformClosurePackageTests(GoPackageFixture):
         self.assertEqual(packaged['node']['command'], source['node']['command'])
         for path in set(source['runtime']['command'].values()) | set(source['node']['command'].values()):
             self.assert_program(files, path)
+
+    def test_a_server_only_extension_also_gets_one_package_per_platform(self):
+        source = self.real_manifest('briefing')
+        self.write_extension('briefing', source)
+        dist = self.tmp / 'briefing-dist'
+        archive, _ = self.package('briefing', source, dist)
+        whole = self.archive_files(archive)
+        self.assert_closure(archive, whole)
+        self.assertEqual(len(self.go_builds()), 4)
+
+        command = source['runtime']['command']
+        for platform, own in command.items():
+            with self.subTest(platform=platform):
+                split = dist / f"briefing-{source['version']}__{platform}.tar.gz"
+                data = split.read_bytes()
+                files = self.archive_files(split)
+                others = set(command.values()) - {own}
+                # Everything but the other platforms' programs, the manifest included, is the same.
+                self.assertEqual({name: body for name, (_, body) in files.items()},
+                                 {name: body for name, (_, body) in whole.items() if name not in others})
+                self.assert_program(files, own)
+                self.assertEqual(publish_oci.check_archive(data, self.packaged_manifest(files), strict=True,
+                                                           platform=platform), [])
+                self.assertEqual(split.with_name(split.name + '.sha256').read_text(encoding='ascii'),
+                                 f'{hashlib.sha256(data).hexdigest()}  {split.name}\n')
+
+    def test_a_symlink_at_a_platform_package_path_is_rejected(self):
+        source = self.real_manifest('briefing')
+        self.write_extension('briefing', source)
+        dist = self.tmp / 'briefing-dist'
+        dist.mkdir()
+        outside = self.tmp / 'outside'
+        outside.write_text('keep')
+        (dist / f"briefing-{source['version']}__linux-amd64.tar.gz.tmp").symlink_to(outside)
+        _, result = self.package('briefing', source, dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(outside.read_text(), 'keep')
+        self.assertEqual(self.go_builds(), [])
+
+    def test_node_client_and_page_programs_keep_one_package(self):
+        for extension_id in ('imessage', 'office'):
+            source = self.real_manifest(extension_id)
+            self.write_extension(extension_id, source, copy_skills=extension_id == 'office')
+            dist = self.tmp / f'{extension_id}-one-dist'
+            self.package(extension_id, source, dist)
+            self.assertEqual([path.name for path in dist.glob('*.tar.gz')],
+                             [f"{extension_id}-{source['version']}.tar.gz"])
 
     def test_office_six_platform_skill_programs_form_a_complete_archive(self):
         source = self.real_manifest('office')
@@ -861,6 +1083,99 @@ class WebBundlePackageTests(unittest.TestCase):
         with tarfile.open(tmp / 'dist' / f'{self.EXT_ID}-1.0.0.tar.gz', 'r:gz') as t:
             names = [n.name for n in t.getmembers()]
         self.assertFalse([n for n in names if '/web/' in n or n.endswith('/web')])
+
+
+class PackageSupplyChainHardeningTests(GoPackageFixture):
+    def setUp(self):
+        super().setUp()
+        self.source = {'id': 'reader', 'version': '1.0.0'}
+        self.src = self.write_extension('reader', self.source)
+        self.dist = self.tmp / 'output' / 'dist'
+        self.dist.mkdir(parents=True)
+
+    def test_rejects_symlinks_in_extra_directories_and_python_extensions(self):
+        outside = self.tmp / 'outside'
+        outside.mkdir()
+        (outside / 'secret.txt').write_text('secret')
+
+        # Top-level extra directory as symlink.
+        (self.src / 'assets').symlink_to(outside, target_is_directory=True)
+        _, result = self.package('reader', self.source, self.dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('symlink', result.stderr + result.stdout)
+        (self.src / 'assets').unlink()
+
+        # Nested file symlink inside l10n/.
+        (self.src / 'l10n').mkdir()
+        (self.src / 'l10n' / 'en.json').symlink_to(outside / 'secret.txt')
+        _, result = self.package('reader', self.source, self.dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('symlink', result.stderr + result.stdout)
+        shutil.rmtree(self.src / 'l10n')
+
+        # Python extension with symlinked requirements.txt or src entry.
+        (self.src / 'requirements.txt').symlink_to(outside / 'secret.txt')
+        _, result = self.package('reader', self.source, self.dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('symlink', result.stderr + result.stdout)
+        (self.src / 'requirements.txt').unlink()
+
+        (self.src / 'requirements.txt').write_text('')
+        (self.src / 'bin').mkdir()
+        (self.src / 'src').mkdir()
+        (self.src / 'src' / 'leak.py').symlink_to(outside / 'secret.txt')
+        _, result = self.package('reader', self.source, self.dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('symlink', result.stderr + result.stdout)
+
+    def test_rejects_command_and_skill_program_path_traversal_and_unsafe_names(self):
+        bad_manifests = (
+            ('runtime traversal', dict(self.source, runtime={'command': {'linux-amd64': '../../pwned'}})),
+            ('runtime absolute', dict(self.source, runtime={'command': {'linux-amd64': '/tmp/pwned'}})),
+            ('runtime manifest clobber', dict(self.source, runtime={'command': {'linux-amd64': 'persona-extension.json'}})),
+            ('runtime bad platform', dict(self.source, runtime={'command': {'linux-amd64 extra': 'bin/a'}})),
+            ('node traversal', dict(self.source, node={'command': {'linux-amd64': '../escape'}})),
+            ('skill program traversal name', dict(self.source, contributes={'skills': [{
+                'id': 's', 'dir': 'skills/s', 'programs': {'../escape': {'linux-amd64': 'bin/tool'}},
+            }]})),
+            ('skill program traversal output', dict(self.source, contributes={'skills': [{
+                'id': 's', 'dir': 'skills/s', 'programs': {'tool': {'linux-amd64': '../../escape'}},
+            }]})),
+        )
+        for label, bad_manifest in bad_manifests:
+            with self.subTest(label=label):
+                (self.src / manifest.NEW).write_text(json.dumps(bad_manifest))
+                _, result = self.package('reader', self.source, self.dist, check=False)
+                self.assertNotEqual(result.returncode, 0, f'{label} unexpectedly succeeded')
+                self.assertFalse((self.tmp / 'output' / 'pwned').exists())
+                self.assertEqual(self.go_builds(), [])
+
+    def test_rejects_deno_source_build_output_symlink(self):
+        outside = self.tmp / 'outside.mjs'
+        outside.write_text('export const leaked = true;\n')
+        sha = hashlib.sha256(outside.read_bytes()).hexdigest()
+        source = {'entry': 'src/index.ts', 'bundle': 'build/reader.mjs', 'sha256': sha}
+        (self.src / manifest.NEW).write_text(json.dumps(dict(self.source, runtime={'mode': 'deno', 'source': source})))
+        fake_exe.write(self.tmp / 'fake-bin' / 'npm', fake_exe.PYTHON + f"""
+import pathlib, sys
+if 'build:source' in sys.argv:
+    root = pathlib.Path(sys.argv[2])
+    bundle = root / 'build' / 'reader.mjs'
+    bundle.parent.mkdir(parents=True, exist_ok=True)
+    bundle.symlink_to({str(outside)!r})
+""")
+        _, result = self.package('reader', self.source, self.dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('symlink', result.stderr + result.stdout)
+
+    def test_sha256_sidecar_written_atomically_without_tmp_leftover(self):
+        archive, result = self.package('reader', self.source, self.dist)
+        self.assertEqual(result.returncode, 0)
+        sha_file = archive.with_name(archive.name + '.sha256')
+        self.assertTrue(sha_file.is_file())
+        self.assertFalse(archive.with_name(archive.name + '.sha256.tmp').exists())
+        expected = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.assertEqual(sha_file.read_text(encoding='ascii'), f'{expected}  {archive.name}\n')
 
 
 if __name__ == '__main__':

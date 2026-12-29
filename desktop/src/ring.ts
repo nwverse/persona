@@ -8,7 +8,9 @@ import type { DesktopRing, DesktopRingAction } from "../../spec/desktop-bridge.j
 const ID = /^[A-Za-z0-9_-]{1,100}$/;
 
 function text(value: unknown, most: number): string {
-  return typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, most) : "";
+  if (typeof value !== "string") return "";
+  const clean = value.replace(/\s+/g, " ").trim();
+  return clean.length <= most ? clean : [...clean.slice(0, most * 2)].slice(0, most).join("");
 }
 
 /** What the page sent, kept to the bridge's shape; undefined when it is not a ring this app can show. */
@@ -51,17 +53,30 @@ export class DesktopRinger {
       if (action !== "decline") this.deps.focus();
       this.deps.send(r.id, action);
     };
-    const shown = this.deps.notify({ title: r.title, body: r.body, buttons: [r.answer, r.decline] }, {
-      action: index => answered(index === 0 ? "answer" : "decline"),
-      click: () => answered("open"),
-    });
-    const stopAttention = this.deps.attention();
-    this.deps.showInactive();
+    let notification: { close(): void };
+    try {
+      const shown = this.deps.notify({ title: r.title, body: r.body, buttons: [r.answer, r.decline] }, {
+        action: index => answered(index === 0 ? "answer" : "decline"),
+        click: () => answered("open"),
+      });
+      notification = shown;
+    } catch {
+      return;
+    }
+    let stopAttention: (() => void) | undefined;
+    try {
+      stopAttention = this.deps.attention();
+      this.deps.showInactive();
+    } catch {
+      try { notification.close(); } catch {}
+      try { stopAttention?.(); } catch {}
+      return;
+    }
     entry = {
       ring: r,
       stop: () => {
-        shown.close();
-        stopAttention();
+        try { notification.close(); } catch {}
+        try { stopAttention?.(); } catch {}
       },
       act: answered,
     };
@@ -85,7 +100,7 @@ export class DesktopRinger {
     const ring = this.rings.get(id);
     if (!ring) return;
     this.rings.delete(id);
-    ring.stop();
+    try { ring.stop(); } catch {}
     this.changed(this.now());
   }
 

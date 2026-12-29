@@ -43,6 +43,8 @@ enum PersonaHostApp: ModuleHost {
         case chatFooter
         /// Under a tool call (`ModuleSlot.chatCardKinds`).
         case toolCall
+        /// Inside Settings › Health (`ModuleSlot.settings`).
+        case healthSettings
     }
 
     /// What the core hands a view at a place: whichever of these the place has.
@@ -64,12 +66,10 @@ enum PersonaHostApp: ModuleHost {
         case .chatMenu: .toolbarItems
         case .chatFooter: .chatAccessories
         case .toolCall: .chatCardKinds
+        case .healthSettings: .settings
         }
     }
 }
-
-/// A view of an active module at one of the app's places.
-typealias ModulePlaceView = ModuleView<PersonaHostApp>
 
 /// A page of an active module in the app's shell (`ModuleSlot.shellPlaces`).
 typealias ModuleShellPlace = ModuleShellPage<PersonaHostApp>

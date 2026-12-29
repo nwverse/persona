@@ -437,9 +437,8 @@ func TestLeaderReportsParkedInsideWindowIsNotStuck(t *testing.T) {
 			t.Fatalf("an in-window parked to-do produced a leader stuck report: %+v", r)
 		}
 	}
-	e.s.lreports.mu.Lock()
-	_, told := e.s.lreports.told.Stuck[id]
-	e.s.lreports.mu.Unlock()
+	stuck, _ := e.s.directions().Reported(t.Context())
+	_, told := stuck[id]
 	if told {
 		t.Fatal("an in-window parked to-do recorded a stuck tell, which also raises sigLeaderStuck")
 	}
@@ -529,35 +528,6 @@ func TestNativeLoopNoopKeepsParkingAndDeadline(t *testing.T) {
 		t.Fatalf("native turn not recorded as no-change: %+v", turn)
 	}
 	checkPark()
-}
-
-// pending_since is set on the way into pending_review, kept by every write while the review waits, and gone in every
-// other state. A review that waited before the hub kept the time gets none from a later write.
-func TestPendingSinceFollowsTheReviewState(t *testing.T) {
-	t0 := time.Date(2026, 11, 15, 8, 0, 0, 0, time.UTC)
-	t1 := t0.Add(20 * time.Minute)
-	for _, c := range []struct {
-		name          string
-		before, after string
-		since         *time.Time
-		want          *time.Time
-	}{
-		{"judged finished", "", reviewPending, nil, &t1},
-		{"finished after a rework", reviewRework, reviewPending, nil, &t1},
-		{"finished again after it was accepted and reopened", reviewAccepted, reviewPending, nil, &t1},
-		{"another write while the review waits", reviewPending, reviewPending, &t0, &t0},
-		{"a review that waited with no time recorded", reviewPending, reviewPending, nil, nil},
-		{"accepted", reviewPending, reviewAccepted, &t0, nil},
-		{"sent back", reviewPending, reviewRework, &t0, nil},
-		{"for the owner", reviewPending, reviewNeedsUser, &t0, nil},
-		{"its agent works again", reviewPending, "", &t0, nil},
-		{"never waited", "", "", nil, nil},
-	} {
-		got := pendingSince(c.before, c.after, c.since, t1)
-		if (got == nil) != (c.want == nil) || got != nil && !got.Equal(*c.want) {
-			t.Errorf("%s: pending_since = %v, want %v", c.name, got, c.want)
-		}
-	}
 }
 
 // A task judged finished carries when its review began, on the ledger and on the wire. Handing the review to another
@@ -693,7 +663,7 @@ func TestAcceptedReviewDeferredScope(t *testing.T) {
 			before := todoNow(s, todo.ID)
 			result, err := s.runTool(ctx, "server", "conv1", "task_review", reviewRaw(t, todo.ID, fields))
 			cur := todoNow(s, todo.ID)
-			ask, hasAsk := s.askCopy(todo.ID)
+			ask, hasAsk := s.accept.Ask(todo.ID)
 			switch route {
 			case "bare", "unlinked", "closed", "user_check":
 				if err == nil {
@@ -717,7 +687,7 @@ func TestAcceptedReviewDeferredScope(t *testing.T) {
 				}
 			case "existing_decide":
 				if err != nil || cur.Supervision.State != reviewNeedsUser || len(cur.Supervision.Reviews) != len(before.Supervision.Reviews) ||
-					!hasAsk || !decisionOpen(&ask, cur) {
+					!hasAsk || !ask.Open(taskFacts(cur)) {
 					t.Fatalf("acceptance displaced the existing decision: %s, %v, %+v", result, err, ask)
 				}
 			}

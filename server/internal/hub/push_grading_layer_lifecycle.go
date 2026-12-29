@@ -75,12 +75,11 @@ func (h *Hub) withPushGradingLayerWrite(ctx context.Context, fn func(context.Con
 	if store == nil {
 		return errors.New("push grading storage is not available")
 	}
-	if !quiesceHeld(ctx) {
-		if !h.quiesce.begin() {
-			return i18n.Err("hub-selfupdate.err_quiesced")
-		}
-		defer h.quiesce.end()
+	release, ok := h.quiesce.writeGate().Acquire(ctx)
+	if !ok {
+		return i18n.Err("hub-selfupdate.err_quiesced")
 	}
+	defer release()
 	h.gradingReconcile.writeMu.Lock()
 	defer h.gradingReconcile.writeMu.Unlock()
 	wctx, cancel := context.WithTimeout(ctx, h.pushGradingStoreTimeout())
@@ -172,11 +171,12 @@ func (h *Hub) runPushGradingLayerReconcile() {
 		}
 		rec.mu.Unlock()
 
-		if !h.quiesce.beginOrDefer(func() {
+		release, ok := h.quiesce.writeGate().AcquireOrDefer(context.Background(), func() {
 			rec.mu.Lock()
 			rec.stopLocked()
 			rec.mu.Unlock()
-		}) {
+		})
+		if !ok {
 			return
 		}
 
@@ -254,7 +254,7 @@ func (h *Hub) runPushGradingLayerReconcile() {
 			rec.mu.Unlock()
 		}
 
-		h.quiesce.end()
+		release()
 		if retryDelay > 0 {
 			go h.waitAndResumePushGradingLayerReconcile(retryDelay)
 		}

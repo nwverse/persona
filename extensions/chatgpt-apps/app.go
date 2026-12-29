@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -46,16 +47,18 @@ type App struct {
 	beforeCompleteLogin func()
 	afterPoll           func()
 
-	mu      sync.Mutex
-	ctx     context.Context // the program's, from Init
-	hub     *ext.Hub
-	text    texts
-	dataDir string
-	loaded  chan struct{} // closed once the stored tokens were asked for
-	tok     *tokens       // nil: not signed in
-	expired bool          // the last sign-in stopped working (refresh refused)
-	login   *deviceLogin  // the sign-in in progress, if any
-	authGen uint64        // monotonic counter for local auth mutations (guards late loadTokens)
+	mu         sync.Mutex
+	ctx        context.Context // the program's, from Init
+	hub        *ext.Hub
+	text       texts
+	dataDir    string
+	loaded     chan struct{} // closed once the stored tokens were asked for
+	tok        *tokens       // nil: not signed in
+	expired    bool          // the last sign-in stopped working (refresh refused)
+	login      *deviceLogin  // the sign-in in progress, if any
+	authGen    uint64        // monotonic counter for local auth mutations (guards late loadTokens)
+	initGen    uint64        // monotonic counter for init reloads
+	refreshing *refreshFlight
 
 	refreshMu sync.Mutex // one refresh at a time: a refresh token works once
 
@@ -75,8 +78,14 @@ type App struct {
 
 func newApp(ep endpoints) *App {
 	return &App{
-		ep:          ep,
-		http:        &http.Client{Timeout: 110 * time.Second}, // HTTPS_PROXY from the environment: the hub's egress
+		ep: ep,
+		http: &http.Client{
+			Timeout: 110 * time.Second, // HTTPS_PROXY from the environment: the hub's egress
+			// The shared client only fetches unauthenticated plugin packages from the CDN, which
+			// may answer 3xx; follow them with the stdlib policy. Credentialed calls use
+			// authHTTP(), a copy that refuses redirects via ext.CloneNoRedirectClient.
+			CheckRedirect: followRedirects,
+		},
 		now:         time.Now,
 		loadTimeout: 8 * time.Second,
 		answerMost:  maxAnswer,
@@ -87,6 +96,48 @@ func newApp(ep endpoints) *App {
 		listings:    map[string]*listing{},
 		hosts:       map[string]bool{},
 	}
+}
+
+// errRedirectTooMany keeps the historical ten-hop error for the unauthenticated CDN client.
+var errRedirectTooMany = errors.New("stopped after 10 redirects")
+
+// cdnRedirectCheck is the shared platform policy for unauthenticated CDN package downloads.
+// Cross-origin GET/HEAD redirects are allowed because the package CDN is a different origin, but
+// Authorization/Cookie/Proxy-Authorization and the signed-URL Referer are stripped there; HTTPS
+// downgrade, write-method replay and userinfo are refused with http.ErrUseLastResponse so the
+// caller receives the 3xx response instead of a transport error.
+var cdnRedirectCheck = ext.NewRedirectCheck(ext.RedirectPolicy{
+	MaxRedirects:         10,
+	AllowCrossOrigin:     true,
+	AllowCrossOriginHead: true,
+	ErrorOnReject:        http.ErrUseLastResponse,
+	ErrorOnTooMany:       errRedirectTooMany,
+})
+
+// followRedirects delegates to the shared policy. net/http never invokes CheckRedirect with a nil
+// request, but tests and the outbound guard probe the installed function as CheckRedirect(nil, nil),
+// which historically returned nil; keep that compatibility and the ten-hop cap.
+func followRedirects(req *http.Request, via []*http.Request) error {
+	if req == nil {
+		if len(via) >= 10 {
+			return errRedirectTooMany
+		}
+		return nil
+	}
+	return cdnRedirectCheck(req, via)
+}
+
+// authHTTP is a shallow copy of the shared client for requests that carry the sign-in
+// credentials: the backend API (Bearer token and chatgpt-account-id header) and the
+// OAuth token exchange (refresh_token or code_verifier in the form). It answers a 3xx
+// response as-is instead of following it, so those credentials are never replayed to
+// a redirect target. The shared a.http is left untouched and keeps following redirects
+// for unauthenticated downloads, such as plugin packages on a CDN.
+func (a *App) authHTTP() *http.Client {
+	if a.http == nil {
+		return ext.NewSafeHTTPClient(110 * time.Second)
+	}
+	return ext.CloneNoRedirectClient(a.http)
 }
 
 func (a *App) program() ext.Program {
@@ -126,9 +177,12 @@ func (a *App) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	}
 	a.ledger = newLedger(a.dataDir)
 	a.loaded = loaded
+	a.initGen++
+	initGen := a.initGen
+	startAuthGen := a.authGen
 	a.mu.Unlock()
 	// The stored sign-in comes from the hub (connector.secrets.load), asked once initialize is answered.
-	go a.loadTokensWith(ctx, hub, loaded)
+	go a.loadTokensWith(ctx, hub, loaded, initGen, startAuthGen)
 	// The connector as the manifest has it, so the hub does not log that the program does not say it has one.
 	var m struct {
 		Contributes struct {
@@ -149,12 +203,12 @@ func (a *App) getLedger() *ledger {
 
 func (a *App) loadTokens(ctx context.Context) {
 	a.mu.Lock()
-	hub, loaded := a.hub, a.loaded
+	hub, loaded, initGen := a.hub, a.loaded, a.initGen
 	a.mu.Unlock()
-	a.loadTokensWith(ctx, hub, loaded)
+	a.loadTokensWith(ctx, hub, loaded, initGen, 0)
 }
 
-func (a *App) loadTokensWith(ctx context.Context, hub *ext.Hub, loaded chan struct{}) {
+func (a *App) loadTokensWith(ctx context.Context, hub *ext.Hub, loaded chan struct{}, initGen, startAuthGen uint64) {
 	defer close(loaded)
 	if hub == nil {
 		return
@@ -170,7 +224,7 @@ func (a *App) loadTokensWith(ctx context.Context, hub *ext.Hub, loaded chan stru
 		return
 	}
 	a.mu.Lock()
-	if a.authGen == 0 {
+	if a.initGen == initGen && a.authGen == startAuthGen {
 		a.tok = t
 	}
 	a.mu.Unlock()

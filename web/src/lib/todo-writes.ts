@@ -5,17 +5,18 @@ import { api, credentialOwner, enc } from "./api";
 import { invalidateDomainDetailCache } from "./domain-detail-cache";
 import { currentHeaders, MANAGER_HEADER, noteItemManager, sameManager } from "./manager-choice";
 import { acceptTodoWrite, getState } from "./store";
-import { forgetScopedTaskMembership, invalidateScopedTaskMembership } from "./task-conversation-memberships";
+import { forgetScopedTaskMembership } from "./task-conversation-memberships";
+import { invalidateScopedTaskMembership } from "./conversation-task-scope";
 import { apiTaskTwin, taskOwnerHeaders } from "./task-twin";
 import { normalizeTaskWriteReply } from "./task-write-ack";
 import type { TodoWriteDelta } from "./todo-board-wire";
 import {
   isPersonalDomainRow,
   personalItemToTodo,
-  splitTodoPatchByDomain,
   taskDomainBackboneEnabled,
   type PersonalItemLike,
 } from "./todo-domain-wire";
+import { splitTodoPatchByDomain } from "./todo-patch-split";
 import type { TodoStillRunning } from "./todo-view-wire";
 import type { Todo, TodoCreateOptions, TodoImage, TodoMergeTrainResponse, TodoPatch } from "./todos";
 
@@ -102,7 +103,7 @@ export async function confirmCoreTaskCreate(
 
 /** Whether the strict domain backbone should create through Core `/tasks` (advertised contract or kernel). */
 function taskCreateDomainEnabled(): boolean {
-  return taskDomainBackboneEnabled(getState().features, getState().assistant?.tasks_kernel);
+  return taskDomainBackboneEnabled(getState().features);
 }
 
 /** Fold a Core `{task: TaskWritten}` create reply (or a legacy `{todo}` reply) into the wide Todo cache row. */
@@ -204,7 +205,7 @@ export async function updateTodoReply(id: string, patch: TodoPatch, manager?: st
 
   // Personal-domain rows write through the Personal To-dos module item route. The module owns the day/reminder
   // schedule fields; its `{item}` reply is adapted back to the wide Todo cache shape.
-  if (taskDomainBackboneEnabled(getState().features, getState().assistant?.tasks_kernel) && isPersonalDomainRow(known)) {
+  if (taskDomainBackboneEnabled(getState().features) && isPersonalDomainRow(known)) {
     const headers = manager ? { [MANAGER_HEADER]: manager } : taskOwnerHeaders(enc(id), manager);
     const res = await api<{ item?: PersonalItemLike }>(`/modules/personal-todos/items/${enc(id)}`, {
       method: "PATCH",
@@ -218,7 +219,7 @@ export async function updateTodoReply(id: string, patch: TodoPatch, manager?: st
 
   // Core path: never forward personal-only schedule scalars (`due_date`, `remind_at`) into PATCH /tasks/{id}. Those
   // keys are split out; the legacy /todos twin below still accepts the full patch for N-1 hubs.
-  const corePatch = taskDomainBackboneEnabled(getState().features, getState().assistant?.tasks_kernel)
+  const corePatch = taskDomainBackboneEnabled(getState().features)
     ? domainSplit.core as TodoPatch
     : patch;
   const raw = await taskWriteTwin<unknown>(id, manager, "", "PATCH", { json: corePatch });
@@ -232,8 +233,26 @@ export async function updateTodoReply(id: string, patch: TodoPatch, manager?: st
   // relations still named by the known row and the requested target.
   if (owner === credentialOwner() && Object.prototype.hasOwnProperty.call(patch, "conversation_id")) {
     const requested = (patch as { conversation_id?: string | null }).conversation_id?.trim();
-    const keep = [known?.origin, known?.supervision?.supervisor, requested].filter((id): id is string => Boolean(id));
+    const keep = [
+      known?.origin,
+      known?.supervision?.supervisor,
+      known?.effective_direction_id,
+      known?.direction_id,
+      requested,
+    ].filter((cid): cid is string => Boolean(cid));
     invalidateScopedTaskMembership(id, keep);
+  }
+  if (owner === credentialOwner() && Object.prototype.hasOwnProperty.call(patch, "direction_id")) {
+    const requested = (patch as { direction_id?: string | null }).direction_id?.trim() || "";
+    const retained = new Set(
+      [known?.origin, known?.conversation_id, known?.supervision?.supervisor, requested]
+        .map((cid) => cid?.trim())
+        .filter((cid): cid is string => Boolean(cid)),
+    );
+    const removed = [known?.effective_direction_id, known?.direction_id]
+      .map((cid) => cid?.trim())
+      .filter((cid): cid is string => typeof cid === "string" && cid.length > 0 && !retained.has(cid));
+    if (removed.length) forgetScopedTaskMembership(id, removed);
   }
   // The write may change projections that do not move `updated_at`; drop the enriched detail before the next read.
   invalidateDomainDetailCache(id);

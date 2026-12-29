@@ -1,7 +1,8 @@
 // The Persona right-hand workspace's Agent roster (#40267): cancelled tasks leave the picker, open workers sort ahead
 // of finished history and the history is capped while the shown Agent stays reachable.
 import { describe, expect, it } from "vitest";
-import { chatAgents, pickerChatAgents, RECENT_DONE_AGENT_LIMIT } from "./workspace-chat";
+import { chatAgents } from "./workspace-chat";
+import { pickerChatAgents, RECENT_DONE_AGENT_LIMIT } from "./workspace-chat-picker";
 import type { Todo } from "./todos";
 import type { Session } from "./types";
 

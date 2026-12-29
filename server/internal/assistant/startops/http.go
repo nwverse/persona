@@ -15,13 +15,18 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth/sessionprofile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/causaltrace"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // OpIDHeader is the client operation id header forwarded by the hub on POST /api/v1/assistant/conversations.
@@ -113,6 +118,27 @@ func Digest(payload any) (string, error) {
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// NewTurn encodes the queued input and digests the request before admission metadata is added.
+func NewTurn(id string, input, digestInput any, handoff *assistantwire.QueuedHandoff, startMain bool) (db.AssistantTurn, error) {
+	digest, err := Digest(digestInput)
+	if err != nil {
+		return db.AssistantTurn{}, err
+	}
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return db.AssistantTurn{}, err
+	}
+	// Keep durable turn admission ordered by destination and replayable.
+	var targetKey string
+	switch {
+	case handoff != nil && handoff.Session != nil:
+		targetKey = handoff.Session.MachineID + "/" + handoff.Session.SessionID
+	case startMain || handoff != nil && handoff.Main:
+		targetKey = "main"
+	}
+	return db.AssistantTurn{ID: id, Digest: digest, Input: raw, TargetKey: targetKey}, nil
 }
 
 // ValidateStart checks the request validation rules on POST /api/v1/assistant/conversations.
@@ -296,6 +322,61 @@ func success(lang i18n.Lang, value any) Outcome {
 	return Done(status, body)
 }
 
+// LogFailure follows the dispatch decision even when the HTTP status is
+// ambiguous. Never copy RPC codes, parameters or error text into this log.
+func (a *Attempt) LogFailure(ctx context.Context, logf func(string, ...any), started time.Time, err error) {
+	if err == nil {
+		return
+	}
+	stage, delivered := "dispatch", "unknown"
+	switch a.result {
+	case decision{}:
+		stage, delivered = "prepare", "none"
+		if a.bindErr != nil {
+			stage = "bind_receipt"
+		}
+		if evidence := callerror.Delivered(err); evidence != "" && evidence != "none" {
+			delivered = "unknown"
+		}
+	case retry, correct, wait, stop:
+		delivered = "none"
+	case observe:
+		delivered = "yes"
+	case replay:
+		stage = "after_dispatch"
+	}
+	logStartFailure(ctx, logf, started, stage, startFailureCode(err), delivered)
+}
+
+func startFailureCode(err error) string {
+	switch {
+	case errors.Is(err, rpc.ErrDropped):
+		return "disconnected"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, apierr.ErrOffline), errors.Is(err, bus.ErrOffline):
+		return "offline"
+	}
+	if re, ok := errors.AsType[*rpc.Error](err); ok {
+		switch re.Code {
+		case devicewire.CodeMachineOffline, devicewire.CodeNoDevice, proto.CodeNoMachine:
+			return "offline"
+		case devicewire.CodeNodeClosed:
+			return "disconnected"
+		case devicewire.CodeDeadline:
+			return "timeout"
+		case proto.CodeLauncherMissing, assistantwire.CodeBadRequest:
+			return "invalid_request"
+		}
+	}
+	return apierr.NodeCode(err)
+}
+
+func logStartFailure(ctx context.Context, logf func(string, ...any), started time.Time, stage, code, delivered string) {
+	logf("conversation_start_failure trace_id=%s stage=%s code=%s delivered=%s elapsed_ms=%d",
+		causaltrace.TraceIDOf(ctx), stage, code, delivered, time.Since(started).Milliseconds())
+}
+
 // EncodeResult projects the decision taken at dispatch onto the existing
 // receipt and response. HTTP wording and retry hints cannot prove delivery.
 func (a *Attempt) EncodeResult(lang i18n.Lang, value any, explicitStatus int, err error) Outcome {
@@ -337,6 +418,13 @@ func (a *Attempt) EncodeResult(lang i18n.Lang, value any, explicitStatus int, er
 	}
 	if string(fields["retryable"]) == "true" {
 		fields["retryable"] = json.RawMessage("false")
+		body, _ = json.Marshal(fields)
+	}
+	// Each of these was decided before anything was sent (NotSent): say that nothing was started, so a definite
+	// refusal is not read as a doubt (#42570). A retained start site, and a cause that already speaks of delivery,
+	// keep what they say.
+	if _, said := fields["delivered"]; !said && (result == retry || result == correct || result == wait || result == stop) {
+		fields["delivered"] = json.RawMessage(`"none"`)
 		body, _ = json.Marshal(fields)
 	}
 	return Failed(status, body)

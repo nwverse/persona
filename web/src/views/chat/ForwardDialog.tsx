@@ -9,8 +9,9 @@
 // it and starts picking there with that message picked (lib/message-pick.ts, views/shell/chat/Picking.tsx: they come with this
 // dialog, so the chat draws them at once); opened for the picked ones, it shows them as
 // one card, and each goes as a block of its own, in the chat's order, each cut at its share (forward-block.ts forwardLimit).
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
+import { useComposition } from "../../lib/ime";
 import { useCanPickMessages } from "../shell/chat/message-action-model";
 import { errorText, fullItem, imageURL } from "../../lib/api";
 import { fetchWithAuth } from "../../lib/url-sign";
@@ -21,7 +22,7 @@ import type { ForwardBatch, ForwardDraft } from "../../lib/forward";
 import { forwardDraftOf } from "../../lib/forward-draft";
 import { forwardRuns } from "../../lib/forward-group";
 import { forwardLimit, forwardRef, forwardRoute } from "../../lib/forward-block";
-import { forwardBlocks, keyOf, targetDetail, targetTitle, type TargetBlock, type TargetGroup } from "../../lib/forward-targets";
+import { forwardBlocks, keyOf, orderKey, targetDetail, targetTitle, type TargetBlock, type TargetGroup } from "../../lib/forward-targets";
 import { useHubAgentSearch } from "../palette/hub-agent-search";
 import { HubSearchStatus, hubSettled } from "../palette/HubSearchStatus";
 import { agentRowOrder } from "../../lib/agent-row-order";
@@ -66,13 +67,13 @@ import { readPhoto } from "./queue-restore";
 
 type Target = { kind: "persona" } | { kind: "new" } | { kind: "session"; s: Session };
 
-const targetId = (x: Target) => (x.kind === "session" ? keyOf(x.s) : x.kind);
+const targetId = (x: Target) => (x.kind === "session" ? orderKey(x.s) : x.kind);
 
 /** Every chat this page holds: the Agents list's rows and the chats opened here, and Persona's conversations. Send To
  *  (views/settings/DevExportDialog.tsx) lists the same. */
 export function heldSessions(): Session[] {
   const st = getState();
-  const rows = st.features.includes(SESSIONS_LIST_FEATURE) ? [...st.sessionSummaries, ...Object.values(st.sessions).flat()] : Object.values(st.sessions).flat();
+  const rows = (st.features.includes(SESSIONS_LIST_FEATURE) ? [...st.sessionSummaries, ...Object.values(st.sessions).flat()] : Object.values(st.sessions).flat()).filter((s) => !s.unlisted);
   // a child session is no chat to forward to (#5120): it folds into its parent
   return [...foldRows(rows).filter((s) => !s.assistant), ...(st.assistant?.conversations ?? [])];
 }
@@ -188,15 +189,33 @@ function StartNow({ batch, onClose }: { batch: ForwardBatch; onClose: () => void
 
 function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: boolean; onClose: () => void }) {
   const [query, setQuery] = useState("");
+  const ime = useComposition();
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const mountedRef = useRef(true);
+  const epochRef = useRef(0);
+  const busyRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      epochRef.current += 1;
+    };
+  }, []);
+  useEffect(() => {
+    epochRef.current += 1;
+    busyRef.current = false;
+    setBusy("");
+    setError("");
+    setQuery("");
+  }, [open, batch]);
   const drafts = useMemo(() => batch.drafts ?? batch.from?.picks.map((p) => forwardDraftOf(batch.from!.chat, p)) ?? [], [batch]);
   const draft = drafts[0];
   // what the page holds as it opens (iOS reads the list once): rows don't move under the pointer while it is open
   const held = useMemo(() => ({ sessions: heldSessions(), machines: getState().machines, assistant: getState().assistant, order: sidebarOrderNow() }), [batch]);
-  const from = `${draft.source.mid}/${draft.source.sid}`;
+  const from = orderKey({ machine_id: draft.source.mid, session_id: draft.source.sid });
   const a = held.assistant;
-  const main = a?.main ? `${a.machine_id}/${a.main}` : undefined;
+  const main = a?.main ? orderKey({ machine_id: a.machine_id, session_id: a.main }) : undefined;
   const preview = useMemo(() => {
     const refs = drafts.map((d) => forwardRef(d.raw, d.source, forwardLimit(drafts.length)));
     return forwardRuns(refs).map((run) => run.map((i) => refs[i]));
@@ -224,17 +243,24 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
   const machineOf = rowMachine(held.machines);
 
   const pick = async (target: Target) => {
-    if (busy) return;
+    if (!open || busyRef.current) return;
+    const epoch = epochRef.current;
+    busyRef.current = true;
     setBusy(targetId(target));
     setError("");
     let done: Awaited<ReturnType<typeof complete>>;
     try {
       done = await complete(drafts);
     } catch (e) {
+      if (!mountedRef.current || epochRef.current !== epoch) return;
+      busyRef.current = false;
       setBusy("");
       setError(t("chat-forwardto.failed", { error: errorText(e) }));
       return;
     }
+    if (!mountedRef.current || epochRef.current !== epoch) return;
+    busyRef.current = false;
+    setBusy("");
     onClose();
     deliver(target, done.refs, done.images, done.lost);
     batch.sent?.();
@@ -247,18 +273,20 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
   return (
     <Dialog open={open} onClose={onClose} title={t("chat-forwardto.title")} width={480}>
       <div className="flex flex-col gap-2.5" data-forward-dialog aria-busy={Boolean(busy) || undefined}>
-        <SearchField
-          autoFocus={hasFinePointer()}
-          value={query}
-          onChange={setQuery}
-          placeholder={t("chat-forwardto.search")}
-          tone="inset"
-          onKeyDown={(e) => {
-            if (e.key !== "Enter" || e.nativeEvent.isComposing || !first) return;
-            e.preventDefault();
-            void pick(first);
-          }}
-        />
+        <div className="contents" {...ime.handlers} onBlur={ime.onBlur}>
+          <SearchField
+            autoFocus={hasFinePointer()}
+            value={query}
+            onChange={setQuery}
+            placeholder={t("chat-forwardto.search")}
+            tone="inset"
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" || ime.busy(e.nativeEvent) || !first) return;
+              e.preventDefault();
+              void pick(first);
+            }}
+          />
+        </div>
         <div aria-label={t("chat-forwardto.preview")} role="group" className="flex flex-col gap-1.5">
           {preview.map((g) => (g.length > 1 ? <ForwardGroupBar key={g[0].id} forwards={g} /> : <ForwardBar key={g[0].id} forward={g[0]} />))}
         </div>
@@ -292,7 +320,7 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
             <Block key={block.id} block={block}>
               {(group) => group.sessions.map((s) => (
                 <TargetRow
-                  key={keyOf(s)}
+                  key={orderKey(s)}
                   s={s}
                   title={targetTitle(s, held.order.conversationTitle)}
                   machine={machineOf(s, group)}
@@ -370,7 +398,7 @@ export function FixedRow({ icon, title, detail, busy, disabled, onClick, id }: {
 export function TargetRow({ s, title, machine, busy, disabled, onClick }: { s: Session; title?: string; machine?: string; busy: boolean; disabled: boolean; onClick: () => void }) {
   const st = stateOf(s);
   return (
-    <button type="button" className={ROW} disabled={disabled && !busy} onClick={onClick} data-forward-target={keyOf(s)}>
+    <button type="button" className={ROW} disabled={disabled && !busy} onClick={onClick} data-forward-target={orderKey(s)}>
       <span aria-hidden className={cx("flex size-7 shrink-0 items-center justify-center rounded-control", s.assistant ? "bg-accent-tint text-accent-ink" : "bg-field shadow-hairline")}>
         {s.assistant ? <Icon name="spark" size={14} /> : <SessionMark s={s} size={14} decorative />}
       </span>

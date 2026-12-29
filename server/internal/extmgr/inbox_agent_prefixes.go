@@ -3,20 +3,20 @@ package extmgr
 import (
 	"cmp"
 	"encoding/json"
-	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/agentprefix"
 )
 
-// inboxAgentPrefixes returns the active trigger prefixes configured on enabled Lark extensions
-// (agent_prefix, agent_prefix_aliases and agent_prefix_routes when Agent prefix triggering is enabled).
+// inboxAgentPrefixes returns the active trigger prefixes configured on enabled connector extensions
+// that declare /agent trigger configuration (agent_prefix, agent_prefix_aliases, agent_prefix_routes,
+// and agent_model_aliases when Agent prefix triggering is enabled).
 //
-// When no Lark extension is installed/enabled or its Agent trigger is off, it returns (nil, false),
+// When no matching extension is installed/enabled or its Agent trigger is off, it returns (nil, false),
 // preserving default "/agent" blocking. When extension state cannot be loaded or parsed, it returns
 // (nil, true) so callers fail closed.
 func (h *Manager) inboxAgentPrefixes() (prefixes []string, unreadable bool) {
@@ -35,7 +35,7 @@ func (h *Manager) inboxAgentPrefixes() (prefixes []string, unreadable bool) {
 	var out []string
 	seen := map[string]bool{}
 	for _, p := range h.extensions.reg.Snapshots() {
-		if !p.Record.Enabled || p.Problem != "" || !isLarkAgentExtension(p) {
+		if !p.Record.Enabled || p.Problem != "" || !agentprefix.IsExtension(p) {
 			continue
 		}
 		var saved, effective json.RawMessage
@@ -80,32 +80,4 @@ func (h *Manager) inboxAgentPrefixes() (prefixes []string, unreadable bool) {
 		return cmp.Compare(out[i], out[j]) < 0
 	})
 	return out, false
-}
-
-// isLarkAgentExtension reports whether p contributes the Lark connector, API prefix or messaging source.
-func isLarkAgentExtension(p *extension.Extension) bool {
-	if p == nil {
-		return false
-	}
-	m := p.Full
-	if m == nil {
-		m = p.Manifest
-	}
-	if m == nil {
-		return false
-	}
-	if slices.Contains(m.Items("connectors"), connector.Lark) {
-		return true
-	}
-	for _, api := range m.APIs() {
-		if api.Prefix == connector.Lark {
-			return true
-		}
-	}
-	for _, ms := range m.Messaging() {
-		if ms.ID == connector.Lark {
-			return true
-		}
-	}
-	return false
 }

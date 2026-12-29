@@ -10,6 +10,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 )
 
 func TestHookConnVerifiesPIDNamespace(t *testing.T) {
@@ -69,15 +71,16 @@ func TestTranslatedHookPIDChecksReportedStart(t *testing.T) {
 	pid := os.Getpid()
 	start := procStartMark(pid)
 	const inner = 42
-	oldSelf, oldNS, oldPIDs, oldRunning := readSelfPIDNS, readProcPIDNS, readProcNSpids, runningPIDs
-	readSelfPIDNS = func() string { return "host" }
-	readProcPIDNS = func(int) string { return "child" }
-	readProcNSpids = func(int) []int { return []int{pid, inner} }
+	restorePIDNS := hostproc.SetPIDNSReadersForTest(
+		func() string { return "host" },
+		func(int) string { return "child" },
+		func(int) []int { return []int{pid, inner} },
+	)
+	oldRunning := runningPIDs
 	runningPIDs = func() map[int]bool { return map[int]bool{pid: true} }
-	resetNSPIDCache()
 	t.Cleanup(func() {
-		readSelfPIDNS, readProcPIDNS, readProcNSpids, runningPIDs = oldSelf, oldNS, oldPIDs, oldRunning
-		resetNSPIDCache()
+		runningPIDs = oldRunning
+		restorePIDNS()
 	})
 	oldArgv := processArgv
 	reads := 0

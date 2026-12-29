@@ -211,12 +211,6 @@ nonisolated enum RecordingDayRuns {
     func beginGrant(named name: String, onExpiry: @escaping @MainActor () -> Void) -> RecordingDayGrant?
 }
 
-/// Always in front: the Mac, and tests.
-@MainActor final class RecordingDayForeground: RecordingDayAppState {
-    var inForeground: Bool { true }
-    func beginGrant(named name: String, onExpiry: @escaping @MainActor () -> Void) -> RecordingDayGrant? { nil }
-}
-
 /// The app's real state.
 @MainActor enum RecordingDaySystemState {
     static let shared: RecordingDayAppState = {
@@ -280,7 +274,9 @@ nonisolated enum RecordingDayRuns {
 /// on the moment that time ends; what it was cut short of goes again only when it may work again: the app in front, a
 /// chunk arriving (a grant of its own), or the next catch-up.
 @MainActor @Observable final class RecordingDayTranscriber {
-    static let shared = RecordingDayTranscriber(allowsRecording: { RecordingModule.allowance.offersWrites })
+    /// Works through what the phone already holds: with the live grant, or before this launch's hello with the one this
+    /// hub last gave (`RecordingBacklog`); the hub's HTTP answer decides from there.
+    static let shared = RecordingDayTranscriber(allowsRecording: { RecordingModule.backlog.offersCatchUp })
     @ObservationIgnored private let allowsRecording: () -> Bool
 
     typealias Engine = @Sendable (_ urls: [URL], _ durations: [Double], _ locale: Locale, _ priority: TaskPriority,

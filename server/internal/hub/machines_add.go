@@ -418,7 +418,7 @@ func (h *Hub) addComputer(ctx context.Context, mc *MachineConfig, owner, by stri
 // revokeComputer revokes every Persona Link credential of computer id and its pairing codes not used yet, closing what
 // they have open; how many credentials it revoked. A store that keeps no credentials has none to revoke.
 func (h *Hub) revokeComputer(ctx context.Context, id string) (int, error) {
-	if err := h.sharing().RetireShareMachine(ctx, id); err != nil {
+	if err := h.retireShareMachine(ctx, id); err != nil {
 		return 0, err
 	}
 	cr, _ := h.store.(credentialRevoker)
@@ -480,25 +480,8 @@ func (h *Hub) notifyComputerCode(by principal, machine string) {
 		if device == "" { // never the credential id: ids only go in `pair`
 			device = i18n.T(l, "hub-pairing.some_device")
 		}
-		return computerCodePayload(l, device, name, by.ID, machine)
+		return pushburst.ComputerCodePayload(l, device, name, by.ID, machine)
 	}, "", "alert", "10", func(d Device) bool { return d.Credential != by.ID && d.CredentialID != by.ID }, nil)
-}
-
-// Pairing receipts (docs/protocol/protocol.md "Computer pairing codes"): aps.category picks the notification's buttons
-// ("Not you? Revoke", "My computer" / "Not mine"), and the ids those buttons act on are only in `pair`, never in the alert text.
-const (
-	pairCategoryReceipt = pushburst.PairCategoryReceipt
-	pairCategoryJoining = pushburst.PairCategoryJoining
-)
-
-func computerCodePayload(l i18n.Lang, device, name, credential, machine string) map[string]any {
-	return pushburst.ComputerCodePayload(l, device, name, credential, machine)
-}
-func computerJoiningPayload(l i18n.Lang, name, machine string) map[string]any {
-	return pushburst.ComputerJoiningPayload(l, name, machine)
-}
-func devicePairedPayload(l i18n.Lang, name, credential string) map[string]any {
-	return pushburst.DevicePairedPayload(l, name, credential)
 }
 
 // notifyComputerJoining tells the devices a pending computer's Persona Link just traded its code: it is the one to
@@ -513,6 +496,6 @@ func (h *Hub) notifyComputerJoining(machine string) {
 		return
 	}
 	h.push.sendLocalized(func(l i18n.Lang) map[string]any {
-		return computerJoiningPayload(l, name, machine)
+		return pushburst.ComputerJoiningPayload(l, name, machine)
 	}, "", nil)
 }

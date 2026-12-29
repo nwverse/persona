@@ -119,13 +119,15 @@ export function effortTitle(id?: string): string {
  *  iOS and Android (`canChangeModes`). */
 export function hasModes(s: Session | undefined): boolean {
   if (!s || s.assistant) return false;
-  if (typeof s.capabilities?.modes === "boolean") return s.capabilities.modes;
+  const c = s.capabilities;
+  if (c && c.send === false && !c.terminal) return false;
+  if (typeof c?.modes === "boolean") return c.modes;
   const live = lookupActiveDescriptor(s);
   if (s.source_kind) return live ? Boolean(live.dispatch?.companion) : s.agent === "agy";
   return live ? live.family?.toLowerCase() === "claude" : (!s.agent || s.agent === "claude");
 }
 
-/** A session's own approval, the first of the modes a session lists (`listedModesOf`): "Launcher default", not "Ask",
+/** A session's own approval, the first of the modes a session lists (`listedModesOf`): "Computer's setting", not "Ask",
  *  since the agent's own settings may already approve everything (#8261). */
 function launcherDefault(): ModeOption {
   return { id: "default", title: t("lib-session-actions.mode_launcher_default"), detail: t("lib-session-actions.mode_launcher_default_detail") };
@@ -165,7 +167,7 @@ export function listedModeNow(s: Session, listed: string[]): string {
   return s.permission_mode && listed.includes(s.permission_mode) ? s.permission_mode : "default";
 }
 
-/** A listed mode's name and description: its own approval is "Launcher default", Full access says it can be switched
+/** A listed mode's name and description: its own approval is "Computer's setting", Full access says it can be switched
  *  back (a switch, unlike Claude Code's start-only Full access), the rest as Claude Code names them. */
 export function sessionModeOption(id: string, session?: Session): ModeOption {
   if (id === "default" && session && nativeCodexModes(session)) {

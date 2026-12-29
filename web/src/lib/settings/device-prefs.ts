@@ -1,4 +1,6 @@
 import { DEFAULT_LANGUAGE_PREFERENCE, languagePreference, setLanguagePreference } from "../../i18n";
+import { AGENT_DEFAULT_VIEW_KEY, DEFAULT_AGENT_VIEW, type AgentDefaultView } from "../agent-default-view";
+import { readSidebarConversationTreeEnabled, writeSidebarConversationTreeEnabled } from "../sidebar-conversation-tree";
 import { DEFAULT_TEXT_SIZE, DEFAULT_THEME } from "./appearance-prefs";
 import { devicePrefCallID, parseDevicePrefKey, type DevicePrefKey, type DevicePrefReceipt, type DevicePrefResult, type DevicePrefValue } from "./device-prefs-wire";
 import { DEFAULT_SETTINGS_SCROLL_MODE, readSettingsScrollMode, writeSettingsScrollMode } from "./scroll-mode";
@@ -26,10 +28,11 @@ const TONE_VALUES = ["default", "graphite", "dimmed", "warm", "midnight", "oled"
 const CHAT_WIDTH_VALUES = ["focus", "comfort", "wide"] as const;
 const CHAT_COMPOSER_WIDTH_VALUES = ["match", "wide"] as const;
 const TRAY_HEIGHT_VALUES = ["pct50", "pct60", "pct70", "pct80", "pct90"] as const;
+const AGENT_DEFAULT_VIEW_VALUES: readonly AgentDefaultView[] = ["chat", "term"];
 
 const onOffValue = (enabled: boolean): OnOff => (enabled ? "on" : "off");
 
-interface LocalSetting<T extends DevicePrefValue> {
+interface LocalSetting<T extends string> {
   read: () => string;
   write: (value: T) => void;
 }
@@ -100,7 +103,7 @@ function flagDefaultOn(key: string, opts?: { explicitOn?: string; extraEvents?: 
 }
 
 /** Local closed enum stored directly under key, removed when equal to defaultValue (unless keepDefault is true). */
-function localEnum<T extends DevicePrefValue>(
+function localEnum<T extends string>(
   key: string,
   values: readonly T[],
   defaultValue: T,
@@ -118,7 +121,7 @@ function localEnum<T extends DevicePrefValue>(
   };
 }
 
-function preference<T extends DevicePrefValue>(values: readonly T[], defaultValue: T, setting: LocalSetting<T>) {
+function preference<T extends string>(values: readonly T[], defaultValue: T, setting: LocalSetting<T>) {
   const accepts = (value: unknown): value is T => values.some((allowed) => allowed === value);
   const read = () => {
     const value = setting.read();
@@ -127,13 +130,13 @@ function preference<T extends DevicePrefValue>(values: readonly T[], defaultValu
   return (change: unknown): DevicePrefResult => {
     const before = read();
     if (before === undefined) return { status: "unconfirmed" };
-    if (change === undefined) return { status: "ok", value: before, default: defaultValue };
+    if (change === undefined) return { status: "ok", value: before as DevicePrefValue, default: defaultValue as DevicePrefValue };
     if (!record(change) || !accepts(change.before) || !accepts(change.after)) return { status: "invalid" };
     if (before !== change.before) return { status: "conflict" };
     setting.write(change.after);
     const value = read();
     if (value !== change.after) return { status: "unconfirmed" };
-    return { status: "ok", value };
+    return { status: "ok", value: value as DevicePrefValue };
   };
 }
 
@@ -233,11 +236,26 @@ export function devicePrefReceiver(setters: DevicePrefSetters, send: (receipt: D
     "device.labs.selection_autofocus": preference(ON_OFF, "off", flagOn1("persona.labs.selection_autofocus", { explicitOff: "0" })),
     "device.labs.direction_outline": preference(ON_OFF, "off", flagOn1("persona.labs.direction_outline")),
     "device.labs.session_insights": preference(ON_OFF, "off", flagOn1("persona.labs.session_insights")),
-    "device.labs.health_workspace": preference(ON_OFF, "off", flagOn1("persona.labs.health_workspace")),
-    "device.labs.health_dashboard": preference(ON_OFF, "off", flagOn1("persona.labs.health_dashboard", {
-      explicitOff: "0",
-      extraEvents: ["persona:health-dashboard"],
-    })),
+    // Withdrawn browser-local Health Labs kept on the wire for A6 rolling-upgrade compatibility (#41609).
+    // Always reports "off" (default "off") without touching localStorage so older hubs/CLIs never receive invalid.
+    "device.labs.health_workspace": (change: unknown): DevicePrefResult => {
+      if (change === undefined) return { status: "ok", value: "off", default: "off" };
+      if (!record(change) || !ON_OFF.some((v) => v === change.before) || !ON_OFF.some((v) => v === change.after)) {
+        return { status: "invalid" };
+      }
+      if (change.before !== "off") return { status: "conflict" };
+      if (change.after === "off") return { status: "ok", value: "off" };
+      return { status: "unconfirmed" };
+    },
+    "device.labs.health_dashboard": (change: unknown): DevicePrefResult => {
+      if (change === undefined) return { status: "ok", value: "off", default: "off" };
+      if (!record(change) || !ON_OFF.some((v) => v === change.before) || !ON_OFF.some((v) => v === change.after)) {
+        return { status: "invalid" };
+      }
+      if (change.before !== "off") return { status: "conflict" };
+      if (change.after === "off") return { status: "ok", value: "off" };
+      return { status: "unconfirmed" };
+    },
 
     // Appearance, layout, and typography local preferences.
     "device.settings_focus_mode": preference(ON_OFF, "off", flagOn1("persona.settings.focus_mode")),
@@ -269,7 +287,12 @@ export function devicePrefReceiver(setters: DevicePrefSetters, send: (receipt: D
     "device.sidebar_icons": preference(["monochrome", "colored"] as const, "monochrome", localEnum("persona.sidebar-icons", ["monochrome", "colored"] as const, "monochrome")),
     "device.phone_nav": preference(["switch", "tabs"] as const, "switch", localEnum("persona.phone-nav", ["switch", "tabs"] as const, "switch")),
     "device.nav_rail_side": preference(["right", "left"] as const, "right", localEnum("persona.nav-rail-side", ["right", "left"] as const, "right")),
-    "device.sidebar_conversation_tree": preference(ON_OFF, "off", flagOn1("persona.sidebar-conversation-tree")),
+    "device.sidebar_conversation_tree": preference(ON_OFF, "on", {
+      read: () => onOffValue(readSidebarConversationTreeEnabled()),
+      write: (value) => {
+        if (!writeSidebarConversationTreeEnabled(value === "on")) throw new Error("storage write unconfirmed");
+      },
+    }),
     "device.sidebar_directions_order": preference(["manual", "recent"] as const, "manual", localEnum("persona.sidebar-directions-order", ["manual", "recent"] as const, "manual")),
     "device.sidebar_time_sort": preference(["off", "minute", "hour", "day"] as const, "off", localEnum("persona.sidebar-time-sort", ["off", "minute", "hour", "day"] as const, "off")),
     "device.sidebar_usage_mode": preference(["off", "attention", "always"] as const, "attention", {
@@ -332,7 +355,7 @@ export function devicePrefReceiver(setters: DevicePrefSetters, send: (receipt: D
     "device.terminal_watch": preference(ON_OFF, "off", flagOn1("persona.terminal.watch")),
     "device.terminal_mouse": preference(["local", "program"] as const, "local", localEnum("persona.terminal.mouse", ["local", "program"] as const, "local")),
     "device.sidebar_terminals": preference(ON_OFF, "off", flagOn1("sidebar.terminals")),
-    "device.sidebar_shell": preference(ON_OFF, "on", flagDefaultOn("sidebar.shell")),
+    "device.sidebar_shell": preference(ON_OFF, "off", flagOn1("sidebar.shell")),
     "device.put_in_terminal": preference(ON_OFF, "on", flagDefaultOn("chat.putInTerminal")),
     "device.agent_details": preference(ON_OFF, "off", flagOn1("agent.details")),
     "device.botmux_transcript_mode": preference(["decode", "all"] as const, "decode", localEnum("persona.agentBotmuxMode", ["decode", "all"] as const, "decode", {
@@ -359,15 +382,26 @@ export function devicePrefReceiver(setters: DevicePrefSetters, send: (receipt: D
     "device.diff_whitespace": preference(ON_OFF, "off", flagOn1("persona.diff.whitespace", { explicitOff: "0" })),
   } satisfies Record<DevicePrefKey, (change: unknown) => DevicePrefResult>;
 
+  // Browser-local preferences not yet in the server wire schema (#40706).
+  const webLocalExecute: Record<string, (change: unknown) => DevicePrefResult> = {
+    "device.agent_default_view": preference(
+      AGENT_DEFAULT_VIEW_VALUES,
+      DEFAULT_AGENT_VIEW,
+      localEnum(AGENT_DEFAULT_VIEW_KEY, AGENT_DEFAULT_VIEW_VALUES, DEFAULT_AGENT_VIEW),
+    ),
+  };
+
   return (msg: unknown) => {
     if (!record(msg) || msg.type !== "device_pref_request" || typeof msg.call_id !== "string" || !/^[a-f0-9]{24}$/.test(msg.call_id)) return;
     const query = msg.query;
-    const key = parseDevicePrefKey(record(query) && typeof query.key === "string" ? query.key : "");
+    const rawKey = record(query) && typeof query.key === "string" ? query.key : "";
+    const key = parseDevicePrefKey(rawKey);
+    const handler = typeof key === "string" ? execute[key] : Object.hasOwn(webLocalExecute, rawKey) ? webLocalExecute[rawKey] : undefined;
     let result: DevicePrefResult = { status: "invalid" };
     followLanguage = false;
-    if (typeof key === "string" && record(query)) {
+    if (handler && record(query)) {
       try {
-        result = execute[key](query.change);
+        result = handler(query.change);
       } catch {
         result = { status: "unconfirmed" };
       }

@@ -12,12 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The "Please verify" ask is a fact the hub keeps whenever a to-do's work is deployed; the Lark card is one way of
-// showing it. These tests cover an ask that has no card (NoCard): the bot is not set up, or its task reports are off.
+// The "Please verify" ask is a fact the hub keeps whenever a to-do's work is deployed; the Lark card is one way of showing it. These tests cover an ask that has no card (NoCard): the bot is not set up, or its task reports are off.
 
 const cardlessWeb = "https://hub.example.com"
 
@@ -36,7 +37,7 @@ func cardlessService(t *testing.T, st FeishuStatus) (*Service, *fakeHub, func() 
 var botNotSetUp = FeishuStatus{}
 
 // deployedCardless runs the deploying turn and waits for the ask the hub keeps.
-func deployedCardless(t *testing.T, s *Service, f *fakeHub, id string) *acceptAsk {
+func deployedCardless(t *testing.T, s *Service, f *fakeHub, id string) *acceptance.Ask {
 	t.Helper()
 	turnWithRecordedDeployment(t, s, f)
 	waitFor(t, "the ask", func() bool { a := askOf(s, id); return a != nil && !a.AskedAt.IsZero() })
@@ -156,9 +157,7 @@ func TestAcceptanceWithABotKeepsItsCard(t *testing.T) {
 	}
 }
 
-// A bot status that cannot be read (the manager away) is a card for later, not a card never due: the ask is kept
-// waiting for its card, not card-less, and the next tick posts it once the status reads (acceptance_retry_test.go). A
-// card whose send failed is the same (TestAcceptanceCardRetriedAfterAFailedSend).
+// A bot status that cannot be read (the manager away) is a card for later, not a card never due: the ask is kept waiting for its card, not card-less, and the next tick posts it once the status reads (acceptance_retry_test.go). A card whose send failed is the same (TestAcceptanceCardRetriedAfterAFailedSend).
 func TestAcceptanceStatusErrorIsNotNoCard(t *testing.T) {
 	needsLarkLayer(t)
 	waiting := func(t *testing.T, s *Service, id string, posts func() []string) {
@@ -194,9 +193,7 @@ func TestCardlessAskIsNotReminded(t *testing.T) {
 		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_me", PublicURL: cardlessWeb, Features: FeishuFeatures{Main: true, Cards: true, Reports: true}}, nil
 	})
 	s.larkModule().ForgetStatus()
-	s.accept.mu.Lock()
-	s.accept.asks[id].AskedAt = time.Now().Add(-30 * time.Hour)
-	s.accept.mu.Unlock()
+	acceptancetest.Edit(s.accept, id, func(a *acceptance.Ask) { a.AskedAt = time.Now().Add(-30 * time.Hour) })
 	loc := s.location(ctx)
 	now := time.Now().In(loc)
 	s.remindAcceptance(time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, loc))
@@ -268,10 +265,7 @@ func TestCardlessAcceptSaysSoInTheTopic(t *testing.T) {
 	ctx := context.Background()
 	e := newPostEnv(t)
 	id := e.bound("验收", testThread)
-	e.s.accept.mu.Lock()
-	e.s.loadAcceptLocked(ctx)
-	e.s.accept.asks[id] = &acceptAsk{AskedAt: time.Now(), NoCard: true}
-	e.s.accept.mu.Unlock()
+	acceptancetest.Put(e.s.accept, id, acceptance.Ask{AskedAt: time.Now(), NoCard: true})
 	if !e.s.accepted(ctx, id, "") {
 		t.Fatal("not accepted")
 	}
@@ -291,13 +285,7 @@ func TestCardlessAcceptPlansTheSourceReport(t *testing.T) {
 		if _, ok := e.s.applyTodoRow(ctx, id, db.TodoRow{ID: id, Title: "修登录崩溃", DoneAt: &done, UpdatedAt: done}, nil); !ok {
 			t.Fatal("not applied")
 		}
-		e.s.accept.mu.Lock()
-		e.s.loadAcceptLocked(ctx)
-		if e.s.accept.asks == nil {
-			e.s.accept.asks = map[string]*acceptAsk{}
-		}
-		e.s.accept.asks[id] = &acceptAsk{AskedAt: time.Now(), NoCard: true}
-		e.s.accept.mu.Unlock()
+		acceptancetest.Put(e.s.accept, id, acceptance.Ask{AskedAt: time.Now(), NoCard: true})
 		if !e.s.accepted(ctx, id, "") {
 			t.Fatal("not accepted")
 		}
@@ -308,15 +296,11 @@ func TestCardlessAcceptPlansTheSourceReport(t *testing.T) {
 	})
 }
 
-// The claim a deploy turn puts in the book while it works out the lines and posts is not an ask yet: it has no time, so it
-// is neither listed nor accepted. (A card-less ask has no message id either; the time is what tells them apart.)
+// The claim a deploy turn puts in the book while it works out the lines and posts is not an ask yet: it has no time, so it is neither listed nor accepted. (A card-less ask has no message id either; the time is what tells them apart.)
 func TestAcceptanceClaimInFlightIsNotAnAsk(t *testing.T) {
 	ctx := context.Background()
 	s, _, _, id := cardlessService(t, botNotSetUp)
-	s.accept.mu.Lock()
-	s.loadAcceptLocked(ctx)
-	s.accept.asks[id] = &acceptAsk{}
-	s.accept.mu.Unlock()
+	acceptancetest.Claim(s.accept, id)
 	if rows := s.awaitingAcceptance(ctx); len(rows) != 0 {
 		t.Fatalf("awaiting: %+v", rows)
 	}

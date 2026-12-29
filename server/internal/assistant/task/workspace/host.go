@@ -29,7 +29,7 @@ type Host interface {
 	TodosUnavailable() error
 	// TodosHidden are the to-dos among ids an extension may not see, by id (Service.todosHidden).
 	TodosHidden(ctx context.Context, ids []string, read map[[2]string]proto.Session) map[string]bool
-	// TodoViewNow is the to-do views' clock (Service.todoViewNow).
+	// TodoViewNow is the to-do views' clock (revision.View.Now).
 	TodoViewNow() time.Time
 	// TaskNow is to-do id as the to-do book has it now. Full reads hydrate its complete history and owner-only Story metadata.
 	TaskNow(ctx context.Context, id string, full bool) (TraceTask, bool, error)
@@ -39,8 +39,9 @@ type Host interface {
 	ListTodoBlockers(ctx context.Context, id string) ([]db.TodoBlockerRow, error)
 	// RunSessions are machine's sessions among want, for the runs a journey observes (Service.todoRunSessions).
 	RunSessions(ctx context.Context, machine string, want map[string]bool) ([]proto.Session, error)
-	// AskWaiting preserves the existing next-action read. Full controls answerable details; known is false on store failure or withholding.
-	AskWaiting(ctx context.Context, task TraceTask, full bool) (bool, time.Time, *assistantwire.TodoStoryPendingDecision, bool)
+	// AskWaiting preserves the existing next-action read. Full controls answerable details; known is false on store
+	// failure or withholding; the last value says the waiting ask is a cannot conclusion, kept when details are withheld.
+	AskWaiting(ctx context.Context, task TraceTask, full bool) (bool, time.Time, *assistantwire.TodoStoryPendingDecision, bool, bool)
 	// Neighbors are to-do task's current one-hop relations, sorted by id. A task the Host did not hand out is read
 	// from the to-do book by its id; one the book does not have has none.
 	Neighbors(task TraceTask) []TraceTask

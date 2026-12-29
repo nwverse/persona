@@ -13,6 +13,8 @@ sealed interface TrayDraft {
     val id: String
     val title: String
     val text: String
+    /** Every tray Send is outward; the full body is confirmed in a dialog or shown on the card before sending. */
+    val requiresFullBodyConfirmation: Boolean get() = true
     data class Inbox(val draft: AssistantInboxDraft) : TrayDraft {
         override val id get() = draft.itemId
         override val title get() = draft.title
@@ -32,7 +34,7 @@ fun trayDrafts(inbox: List<AssistantInboxDraft>, feed: List<FeedItem>): List<Tra
 
 /** The sessions of [conversation]'s open tasks' Agents, in [conversation]'s group: their cards are its tray's too. */
 fun conversationTaskKeys(todos: List<Todo>, conversation: SessionKey): Set<SessionKey> =
-    todos.filter { it.origin == conversation.sessionId && it.doneAt == null }
+    todos.filter { it.belongsToConversation(conversation.sessionId, everyTodo = false) && it.doneAt == null }
         .flatMap { t -> t.activeAgents.map { GroupKeys.key(SessionKey(it.machineId, it.sessionId), GroupKeys.namespaceOf(conversation.machineId)) } }
         .toSet()
 

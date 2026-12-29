@@ -77,6 +77,34 @@ func TestMessagePreviewMentionsBounded(t *testing.T) {
 	}
 }
 
+// A mention of everyone keeps its mark however long the name it goes by, so the card and the hub can tell (#40356).
+func TestMessagePreviewKeepsTheMarkOfEveryone(t *testing.T) {
+	for _, n := range []int{1, 74, 75, 80} {
+		name := strings.Repeat("n", n)
+		c := larkCall{Method: "POST", Path: "/conversations/oc_1/messages", Body: `{"text":"hi","mentions":[{"userId":"all","name":"` + name + `"}]}`}
+		p := previewOf(t, c, larkCardContext{})
+		if p == nil || len(p.Mentions) != 1 {
+			t.Fatalf("%d: preview = %+v", n, p)
+		}
+		got := p.Mentions[0]
+		if !strings.HasSuffix(got, " (all)") || !strings.HasPrefix(got, name[:min(n, 74)]) || len([]rune(got)) > larkPreviewMaxMentionRunes+1 {
+			t.Errorf("%d: label = %q", n, got)
+		}
+	}
+}
+
+// The hub takes a preview without a chat for a reply to the message the command names.
+func TestMessagePreviewReplyByMessageHasNoChat(t *testing.T) {
+	for name, c := range map[string]larkCall{
+		"HTTP": {Method: "POST", Path: "/messages/om_1/replies", Body: `{"text":"on it"}`},
+		"CLI":  {CLI: true, Path: "/im/+messages-reply", Args: []string{"--message-id", "om_1", "--text", "on it"}},
+	} {
+		if p := previewOf(t, c, larkCardContext{}); p == nil || p.TargetID != "" || p.TargetName != "" || p.Body != "on it" {
+			t.Errorf("%s: preview = %+v", name, p)
+		}
+	}
+}
+
 func TestMessagePreviewKeepsNewlinesAndNormalizesCRLF(t *testing.T) {
 	body, trunc := larkPreviewBody("  a\r\n\r\nb\rc  ", larkPreviewMaxBodyRunes)
 	if body != "a\n\nb\nc" || trunc {
@@ -96,6 +124,8 @@ func TestMessagePreviewTruncatedFlagAtCap(t *testing.T) {
 	c := larkCall{Method: "POST", Path: "/conversations/oc_1/messages", Body: `{"text":"` + strings.Repeat("x", larkPreviewMaxBodyRunes+10) + `"}`}
 	if p := previewOf(t, c, larkCardContext{}); p == nil || !p.Truncated {
 		t.Errorf("over-cap send must be Truncated: %+v", p)
+	} else if p.TruncationReason != proto.MessagePreviewTruncationPreview || p.OriginalRunes != larkPreviewMaxBodyRunes+10 {
+		t.Errorf("truncated preview metadata = reason %q original %d, want preview_cap/%d", p.TruncationReason, p.OriginalRunes, larkPreviewMaxBodyRunes+10)
 	}
 }
 
@@ -244,7 +274,7 @@ func TestMessagePreviewForCallsNeedsExactlyOneCall(t *testing.T) {
 	}
 }
 
-// The preview is display-only: computing it must not change the verdict that decides the gate.
+// Computing the preview must not change the verdict that decides the gate.
 func TestMessagePreviewNeverChangesVerdict(t *testing.T) {
 	cmd := `lark-cli im +messages-send --chat-id oc_1 --text "hi"`
 	before := classifyLark(cmd, nil, "", nil)

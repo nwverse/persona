@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -91,8 +92,8 @@ func (n *Node) desktopWorkspaces() ([]proto.Workspace, int, []proto.WorkspaceSou
 		}
 	}
 
-	for _, dir := range claudeDesktopDirs(n.home) {
-		environments, err := readClaudeDesktopEnvironments(dir)
+	for _, dir := range desktop.DefaultDirs(n.home) {
+		environments, err := desktop.ReadEnvironments(dir)
 		if err != nil {
 			failures = append(failures, proto.WorkspaceSourceError{Source: proto.SourceClaudeDesktop, Error: err.Error()})
 			continue
@@ -102,7 +103,7 @@ func (n *Node) desktopWorkspaces() ([]proto.Workspace, int, []proto.WorkspaceSou
 		}
 		sources++
 		for i, environment := range environments {
-			id := claudeDesktopEnvironmentID(dir, environment.AccountID, environment.ID)
+			id := desktop.EnvironmentID(dir, environment.AccountID, environment.ID)
 			seenRoots := map[string]bool{}
 			for _, root := range append([]string{environment.Cwd}, environment.AdditionalFolders...) {
 				if !filepath.IsAbs(root) || inICloud(root) || n.cwdBlocked(root) {
@@ -125,7 +126,7 @@ func (n *Node) desktopWorkspaces() ([]proto.Workspace, int, []proto.WorkspaceSou
 		}
 	}
 	claudeSource := false
-	for _, dir := range claudeDesktopDirs(n.home) {
+	for _, dir := range desktop.DefaultDirs(n.home) {
 		if st, err := os.Stat(filepath.Join(dir, "claude-code-sessions")); err == nil && st.IsDir() {
 			claudeSource = true
 			break
@@ -133,7 +134,7 @@ func (n *Node) desktopWorkspaces() ([]proto.Workspace, int, []proto.WorkspaceSou
 	}
 	if claudeSource {
 		sources++
-		index := readClaudeDesktopIndex(n.home)
+		index := desktop.ReadIndex(n.home)
 		projects := map[string]string{}
 		roots := map[string]string{}
 		for _, about := range index.About {
@@ -184,13 +185,9 @@ func claudeDesktopDirectoryProject(root, home string) (id, name string) {
 	return rows[0].SpaceID, rows[0].SpaceName
 }
 
-func claudeDesktopEnvironmentID(profile, account, id string) string {
-	return "claude-environment:" + codexHomeTag(folderKey(filepath.Clean(profile))+"\x00"+account) + ":" + id
-}
-
 // decorateClaudeDesktop uses the same project identity for live and offline chats. The original folder survives a
 // desktop-created worktree or a later cwd change; the session's own working directory and transcript identity stay.
-func (n *Node) decorateClaudeDesktop(s *proto.Session, index claudeDesktopIndex, projects map[string]string) {
+func (n *Node) decorateClaudeDesktop(s *proto.Session, index desktop.ClaudeDesktopIndex, projects map[string]string) {
 	if n.sessionScope != nil || s.PaneID != "" || s.SpaceID != "" || s.Assistant || s.Agent != "claude" ||
 		(s.SourceKind != "" && s.SourceKind != proto.SourceClaudeDesktop) {
 		return
@@ -255,7 +252,7 @@ func claudeDesktopCapabilities(canSend bool) *proto.SessionCapabilities {
 
 // pendingClaudeDesktopImport reports whether session id is a persisted claude-desktop launch awaiting import
 // that ensureDesktopImport will still accept (not deleted, archived, or already replaced).
-func (n *Node) pendingClaudeDesktopImport(id string, index claudeDesktopIndex) bool {
+func (n *Node) pendingClaudeDesktopImport(id string, index desktop.ClaudeDesktopIndex) bool {
 	if !claudeDesktopOpens || n.sessionScope != nil || n.state == nil || index.About[id].Local != "" {
 		return false
 	}
@@ -274,7 +271,7 @@ func (n *Node) pendingClaudeDesktopImport(id string, index claudeDesktopIndex) b
 
 // offlineClaudeDesktopCapabilities advertises Send only when this node can wake and deliver to the resting
 // session through sendThroughDesktopApp or desktopWentOn.
-func (n *Node) offlineClaudeDesktopCapabilities(id string, index claudeDesktopIndex, pendingImport bool) *proto.SessionCapabilities {
+func (n *Node) offlineClaudeDesktopCapabilities(id string, index desktop.ClaudeDesktopIndex, pendingImport bool) *proto.SessionCapabilities {
 	caps := claudeDesktopCapabilities(false)
 	if !claudeDesktopOpens || n.sessionScope != nil {
 		return caps

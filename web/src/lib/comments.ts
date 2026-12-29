@@ -2,15 +2,13 @@
 // each with a note of the reader's. A comment is one more entry in the composer's quote list (lib/drafts.ts DraftQuote
 // with `comment`), not a second mechanism: it waits as a card above the input and goes out in the same `> ` block in
 // front of the message, so the agent gets the location, the code and the note in one message. The pure parts live
-// here: the caps, line ranges, the block as written into the message and read back (an edit, a sent bubble).
+// here: the note's cap, the block as written into the message and read back (an edit, a sent bubble). What a comment
+// on lines is made of (their cap, ranges and quotes) is in comments-code.ts.
 import type { DraftQuote } from "./drafts";
-import type { DiffLine } from "./files";
 import type { Panel } from "./panel";
 
 /** A comment's note is cut at this many characters. */
 export const MAX_COMMENT_CHARS = 4000;
-/** At most this many lines of code go with a code comment; the rest is counted, not sent. */
-export const MAX_CODE_LINES = 60;
 
 /** What a diff shows: the staged changes, the unstaged ones, or one commit; or what a review of the session's changes
  *  compares the files on disk with (lib/session-review.ts, #151): HEAD, where the branch left the default branch, a
@@ -68,7 +66,7 @@ export interface CodeSpot {
   mid?: string;
   sid?: string;
   cwd?: string;
-  /** The lines carried (at most MAX_CODE_LINES) and how many more there were. */
+  /** The lines carried (at most comments-code.ts MAX_CODE_LINES) and how many more there were. */
   omitted: number;
 }
 
@@ -114,21 +112,6 @@ export interface QuoteComment {
   element?: ElementSpot;
 }
 
-/** Rows `a`..`b` (either order) of a parsed diff as a code comment's lines: the first and last line numbers (the new file's,
- *  the old file's when only removed lines are picked), and the rows with their `+` / `-` / space marks. Hunk headers and
- *  notes in between are left out; null when no code row is in the range. */
-export function diffPick(rows: readonly DiffLine[], a: number, b: number): { from: number; to: number; old: boolean; lines: string[] } | null {
-  const { from: lo, to: hi } = lineRange(a, b);
-  const code = rows.slice(Math.max(0, lo), hi + 1).filter((r) => r.kind === "add" || r.kind === "del" || r.kind === "context");
-  if (!code.length) return null;
-  const old = code.every((r) => r.kind === "del");
-  const num = (r: DiffLine) => (old ? r.old : (r.new ?? r.old)) ?? 0;
-  const nums = code.map(num).filter((n) => n > 0);
-  if (!nums.length) return null;
-  const mark = (r: DiffLine) => (r.kind === "add" ? "+" : r.kind === "del" ? "-" : " ");
-  return { from: Math.min(...nums), to: Math.max(...nums), old, lines: code.map((r) => mark(r) + r.text) };
-}
-
 /** The note cut to its cap, never in the middle of a surrogate pair. */
 export function clampComment(s: string): string {
   if (s.length <= MAX_COMMENT_CHARS) return s;
@@ -137,20 +120,9 @@ export function clampComment(s: string): string {
   return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
 }
 
-/** Two clicked lines as a range, whichever came first. */
-export function lineRange(a: number, b: number): { from: number; to: number } {
-  return a <= b ? { from: a, to: b } : { from: b, to: a };
-}
-
 /** `12` or `12-14`. */
 export function rangeLabel(from: number, to: number): string {
   return from === to ? String(from) : `${from}-${to}`;
-}
-
-/** The first MAX_CODE_LINES lines and how many were left out. */
-export function truncateLines(lines: readonly string[], max = MAX_CODE_LINES): { lines: string[]; omitted: number } {
-  if (lines.length <= max) return { lines: [...lines], omitted: 0 };
-  return { lines: lines.slice(0, max), omitted: lines.length - max };
 }
 
 /** `staged`, `unstaged` or `commit <first 8 of the hash>`; a review's `uncommitted`, `branch since <hash>`,
@@ -223,24 +195,6 @@ export function relativeTo(cwd: string | undefined, path: string): string {
   if (!cwd) return path;
   const root = cwd.replace(/\/+$/, "");
   return root && path.startsWith(root + "/") ? path.slice(root.length + 1) : path;
-}
-
-/** A code comment's quote: the lines (`lines` is everything in the range), cut to MAX_CODE_LINES. */
-export function codeQuote(a: { file: string; path: string; from: number; to: number; lines: readonly string[]; old?: boolean; diff?: DiffScope; lang?: string; mid?: string; sid?: string; cwd?: string }): DraftQuote {
-  const cut = truncateLines(a.lines);
-  const spot: CodeSpot = { file: a.file, path: a.path, from: a.from, to: a.to, omitted: cut.omitted };
-  if (a.old) spot.old = true;
-  if (a.diff) spot.diff = a.diff;
-  if (a.lang) spot.lang = a.lang;
-  if (a.mid) spot.mid = a.mid;
-  if (a.sid !== undefined) spot.sid = a.sid;
-  if (a.cwd) spot.cwd = a.cwd;
-  return { text: cut.lines.join("\n"), comment: { body: "", spot } };
-}
-
-/** The words picked in the transcript as a quote (untrimmed to match anchorOf's exact slice). */
-export function textQuote(words: string, anchor: TextAnchor | undefined, from?: string, ts?: string): DraftQuote {
-  return { text: words, from, ts, comment: { body: "", ...(anchor ? { anchor } : {}) } };
 }
 
 // i18n-ignore: the block below is written into the message for the agent and read back by parseCommentBlock
