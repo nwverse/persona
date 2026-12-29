@@ -1,7 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
 import { api, credentialOwner, subscribeCredentialOwner } from "../../lib/api";
-import { chosenManager, MANAGER_HEADER } from "../../lib/manager-choice";
+import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { refreshAssistant } from "../../lib/store";
 import type { AssistantInfo, AutoFreshSegmentSettings } from "../../lib/types";
 import { Button, cx } from "../../ui/atoms";
@@ -48,7 +48,11 @@ export function AutoFreshSegmentControl({ value, manager, disabled, onSaved }: A
 
   useLayoutEffect(() => {
     mountedRef.current = true;
-    return () => { mountedRef.current = false; };
+    return () => {
+      mountedRef.current = false;
+      scopeEpochRef.current++;
+      busyRef.current = false;
+    };
   }, []);
 
   useLayoutEffect(() => {
@@ -92,40 +96,40 @@ export function AutoFreshSegmentControl({ value, manager, disabled, onSaved }: A
 
   const save = async (next: SettingPatch) => {
     const saveOwner = credentialOwner();
-    if (busyRef.current || controlsDisabled || saveOwner !== owner) return;
+    if (!mountedRef.current || busyRef.current || controlsDisabled || saveOwner !== owner) return;
     const saveEpoch = scopeEpochRef.current;
+    const saveScope = scopeKey;
     const saveManager = manager;
-    const saveChosen = chosenManager();
     busyRef.current = true;
-    const sameScope = () =>
-      scopeEpochRef.current === saveEpoch
-      && credentialOwner() === saveOwner
-      && chosenManager() === saveChosen;
-    const stillMountedInScope = () => mountedRef.current && sameScope();
+    const isCurrent = () =>
+      mountedRef.current
+      && scopeEpochRef.current === saveEpoch
+      && prevScopeRef.current === saveScope
+      && credentialOwner() === saveOwner;
     setResult(undefined);
     setSaving(next);
     try {
       const reply = await api<AssistantInfo>("/assistant", {
         method: "PUT", headers: { [MANAGER_HEADER]: saveManager }, json: { auto_fresh_segment: next },
       });
-      if (!sameScope()) return;
+      if (!isCurrent()) return;
       const confirmed = reply.auto_fresh_segment;
       if (reply.manager !== saveManager || !confirmed || Object.entries(next).some(([key, v]) => confirmed[key as keyof SettingPatch] !== v)) {
         throw new Error("Assistant settings reply did not confirm the update");
       }
       onSavedRef.current(confirmed);
-      if (mountedRef.current) {
+      if (isCurrent()) {
         if (next.enabled === undefined) setDraft({});
         setResult("saved");
+        void refreshAssistant().catch(() => {});
       }
-      void refreshAssistant().catch(() => {});
     } catch {
-      if (stillMountedInScope()) setResult("failed");
+      if (isCurrent()) setResult("failed");
     } finally {
-      if (scopeEpochRef.current === saveEpoch && credentialOwner() === saveOwner) {
+      if (scopeEpochRef.current === saveEpoch && prevScopeRef.current === saveScope && credentialOwner() === saveOwner) {
         busyRef.current = false;
       }
-      if (stillMountedInScope()) setSaving(undefined);
+      if (isCurrent()) setSaving(undefined);
     }
   };
 

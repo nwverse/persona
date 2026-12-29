@@ -157,48 +157,97 @@ describe("AutoFreshSegmentControl fencing", () => {
     expect(getStatus()).toBeNull();
   });
 
-  it("delivers same-scope onSaved and refreshAssistant after local unmount while suppressing cross-manager keyed unmounts", async () => {
-    await act(async () => setToken("afs-owner-same"));
-    chooseManager("mgr-a");
+  it("completes explicit-manager saves even when the global pick differs or changes mid-flight", async () => {
+    await act(async () => setToken("afs-explicit-pick"));
+    chooseManager("work");
     const onSaved = vi.fn();
-    const initial = mkSettings({ enabled: false });
+    const initial = mkSettings({ enabled: true, idle_minutes: 30 });
 
-    await act(async () => root.render(<AutoFreshSegmentControl manager="mgr-a" value={initial} disabled={false} onSaved={onSaved} />));
-    await act(async () => getSwitch()!.click());
+    await act(async () => root.render(<AutoFreshSegmentControl manager="home" value={initial} disabled={false} onSaved={onSaved} />));
+    await enterIdle("45");
+    await act(async () => getSaveButton()!.click());
     expect(calls).toHaveLength(1);
-    const putSame = calls[0];
+    const putOk = calls[0];
+    expect(putOk).toMatchObject({ manager: "home", patch: { idle_minutes: 45 } });
+    expect(getStatus()?.textContent).toBe("Saving…");
+    expect(getSwitch()?.disabled).toBe(true);
 
-    // Local unmount on the SAME (manager, owner) (e.g. closing a collapsible section).
-    await act(async () => root.unmount());
-    const confirmed = mkSettings({ enabled: true });
-    await act(async () => putSame.resolve({ manager: "mgr-a", auto_fresh_segment: confirmed }));
+    // Global chosenManager drifts to another manager and back to default while explicit manager="home" stays mounted.
+    chooseManager("other");
+    chooseManager(null);
+
+    const confirmed = mkSettings({ enabled: true, idle_minutes: 45 });
+    await act(async () => putOk.resolve({ manager: "home", auto_fresh_segment: confirmed }));
     expect(onSaved).toHaveBeenCalledTimes(1);
     expect(onSaved).toHaveBeenCalledWith(confirmed);
     expect(refreshAssistantMock).toHaveBeenCalledTimes(1);
+    expect(getStatus()?.textContent).toBe("Saved");
+    expect(getSwitch()?.disabled).toBe(false);
 
-    // Keyed unmount because chosenManager switched to mgr-b must suppress onSaved and refreshAssistant.
-    root = createRoot(host);
-    onSaved.mockClear();
-    refreshAssistantMock.mockClear();
-    await act(async () => root.render(<AutoFreshSegmentControl key="mgr-a" manager="mgr-a" value={initial} disabled={false} onSaved={onSaved} />));
+    // Failed save under a drifting global pick must also clear Saving… and surface failure so retries remain possible.
+    await act(async () => root.render(<AutoFreshSegmentControl manager="home" value={confirmed} disabled={false} onSaved={onSaved} />));
     await act(async () => getSwitch()!.click());
-    const putOldMgr = calls[1];
-    chooseManager("mgr-b");
-    await act(async () => root.render(<AutoFreshSegmentControl key="mgr-b" manager="mgr-b" value={initial} disabled={false} onSaved={onSaved} />));
-    await act(async () => putOldMgr.resolve({ manager: "mgr-a", auto_fresh_segment: confirmed }));
+    expect(calls).toHaveLength(2);
+    const putFail = calls[1];
+    chooseManager("work");
+    await act(async () => putFail.reject(new Error("home-save-failed")));
+    expect(getAlert()?.textContent).toContain("Couldn’t save");
+    expect(getSwitch()?.disabled).toBe(false);
+
+    // Subsequent retry succeeds immediately (busyRef was cleared).
+    await act(async () => getSwitch()!.click());
+    expect(calls).toHaveLength(3);
+  });
+
+  it("drops stale saves across explicit manager switches (keyed and in-place) even when global pick is unchanged, and on unmount", async () => {
+    await act(async () => setToken("afs-explicit-switch"));
+    chooseManager("unrelated");
+    const onSaved = vi.fn();
+    const initial = mkSettings({ enabled: false });
+
+    // Keyed manager switch (e.g. ?manager=home -> ?manager=work) while global chosenManager stays "unrelated".
+    await act(async () => root.render(<AutoFreshSegmentControl key="home" manager="home" value={initial} disabled={false} onSaved={onSaved} />));
+    await act(async () => getSwitch()!.click());
+    expect(calls).toHaveLength(1);
+    const putHomeKeyed = calls[0];
+    await act(async () => root.render(<AutoFreshSegmentControl key="work" manager="work" value={initial} disabled={false} onSaved={onSaved} />));
+    await act(async () => putHomeKeyed.resolve({ manager: "home", auto_fresh_segment: mkSettings({ enabled: true }) }));
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(refreshAssistantMock).not.toHaveBeenCalled();
+
+    // In-place manager switch while global chosenManager is null (default assistant).
+    chooseManager(null);
+    await act(async () => root.render(<AutoFreshSegmentControl manager="home" value={initial} disabled={false} onSaved={onSaved} />));
+    await act(async () => getSwitch()!.click());
+    expect(calls).toHaveLength(2);
+    const putHomeInPlace = calls[1];
+    await act(async () => root.render(<AutoFreshSegmentControl manager="work" value={initial} disabled={false} onSaved={onSaved} />));
+    await act(async () => putHomeInPlace.resolve({ manager: "home", auto_fresh_segment: mkSettings({ enabled: true }) }));
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(refreshAssistantMock).not.toHaveBeenCalled();
+
+    // Unmount drops late settlement even when global pick and credential owner did not change.
+    await act(async () => getSwitch()!.click());
+    expect(calls).toHaveLength(3);
+    const putBeforeUnmount = calls[2];
+    await act(async () => root.unmount());
+    await act(async () => putBeforeUnmount.resolve({ manager: "work", auto_fresh_segment: mkSettings({ enabled: true }) }));
     expect(onSaved).not.toHaveBeenCalled();
     expect(refreshAssistantMock).not.toHaveBeenCalled();
   });
 
-  it("bounded seeded interleaving property holds across manager/owner switches, double-clicks, and local unmount", async () => {
+  it("bounded seeded interleaving property holds across explicit manager switches, global pick drift, owner switches, double-clicks, and unmount", async () => {
     const seeds = [29, 59, 89, 113, 157];
     const managers = ["mgr-a", "mgr-b"] as const;
+    const picks: readonly (string | null)[] = [null, "mgr-a", "mgr-b", "unrelated"];
     const tokens = ["afs-tok-a", "afs-tok-b"] as const;
     const hits = {
       ownerSwitchSameManager: 0,
-      managerSwitch: 0,
-      sameScopeUnmountedOnSaved: 0,
-      crossScopeOnSavedBlocked: 0,
+      managerSwitchInPlace: 0,
+      managerSwitchKeyed: 0,
+      globalPickDriftDuringSave: 0,
+      unmountDrop: 0,
+      crossScopeDropped: 0,
       liveWriteSucceeded: 0,
       liveWriteFailed: 0,
       doubleClickBlocked: 0,
@@ -213,7 +262,8 @@ describe("AutoFreshSegmentControl fencing", () => {
       await act(async () => setPairedToken(`afs-init-s${seed}`));
       let curOwner = credentialOwner();
       let curManager: string = managers[0];
-      chooseManager(curManager);
+      let curKey = "shared";
+      chooseManager(rng.pick(picks));
       let mounted = true;
       let scopeEpoch = 1;
       let mountToken = 1;
@@ -239,17 +289,26 @@ describe("AutoFreshSegmentControl fencing", () => {
         call: ApiCall;
         scopeEpoch: number;
         mountToken: number;
+        pickDrifted: boolean;
       }
       const tracked = new Map<number, Tracked>();
       const syncNewCalls = () => {
         for (const c of calls) {
-          if (!tracked.has(c.id)) tracked.set(c.id, { call: c, scopeEpoch, mountToken });
+          if (!tracked.has(c.id)) tracked.set(c.id, { call: c, scopeEpoch, mountToken, pickDrifted: false });
         }
       };
 
       const renderCurrent = async () => {
         await act(async () =>
-          root.render(<AutoFreshSegmentControl manager={curManager} value={values[curManager]} disabled={false} onSaved={onSaved} />),
+          root.render(
+            <AutoFreshSegmentControl
+              key={curKey}
+              manager={curManager}
+              value={values[curManager]}
+              disabled={false}
+              onSaved={onSaved}
+            />,
+          ),
         );
       };
       await renderCurrent();
@@ -259,6 +318,10 @@ describe("AutoFreshSegmentControl fencing", () => {
           (r) => !r.call.settled && mounted && r.scopeEpoch === scopeEpoch && r.mountToken === mountToken,
         );
         expect(livePuts.length).toBeLessThanOrEqual(1);
+        for (const r of livePuts) {
+          expect(r.call.owner).toBe(curOwner);
+          expect(r.call.manager).toBe(curManager);
+        }
         expect(onSaved).toHaveBeenCalledTimes(model.expectedOnSaved);
         expect(refreshAssistantMock).toHaveBeenCalledTimes(model.expectedOnSaved);
 
@@ -277,30 +340,26 @@ describe("AutoFreshSegmentControl fencing", () => {
         }
       };
 
-      for (let step = 0; step < 48; step++) {
+      for (let step = 0; step < 56; step++) {
         assertInvariants();
         const pending = [...tracked.values()].filter((r) => !r.call.settled);
         const livePut = pending.find((r) => mounted && r.scopeEpoch === scopeEpoch && r.mountToken === mountToken);
-        const otherPuts = pending.filter((r) => r !== livePut);
+        const stalePuts = pending.filter((r) => r !== livePut);
         const action = rng.int(100);
 
         if (!mounted) {
-          if (otherPuts.length > 0 && action < 55) {
-            const req = rng.pick(otherPuts);
-            const sameScope = req.call.manager === curManager && req.call.owner === curOwner;
-            if (rng.bool(0.65)) {
-              const saved = mkSettings({ ...values[req.call.manager], ...req.call.patch });
-              if (sameScope) {
-                model.expectedOnSaved++;
-                hits.sameScopeUnmountedOnSaved++;
+          if (stalePuts.length > 0 && action < 55) {
+            const req = rng.pick(stalePuts);
+            hits.unmountDrop++;
+            hits.crossScopeDropped++;
+            await act(async () => {
+              if (rng.bool(0.65)) {
+                const saved = mkSettings({ ...values[req.call.manager], ...req.call.patch });
+                req.call.resolve({ manager: req.call.manager, auto_fresh_segment: saved });
               } else {
-                hits.crossScopeOnSavedBlocked++;
+                req.call.reject(new Error(`unm-err-${req.call.id}`));
               }
-              await act(async () => req.call.resolve({ manager: req.call.manager, auto_fresh_segment: saved }));
-            } else {
-              if (!sameScope) hits.crossScopeOnSavedBlocked++;
-              await act(async () => req.call.reject(new Error(`unm-err-${req.call.id}`)));
-            }
+            });
           } else if (action < 70) {
             const tok = rng.pick(tokens);
             await act(async () => setPairedToken(`${tok}-unm-s${seed}-${step}`));
@@ -318,7 +377,8 @@ describe("AutoFreshSegmentControl fencing", () => {
           continue;
         }
 
-        if (action < 28 && livePut) {
+        if (action < 24 && livePut) {
+          if (livePut.pickDrifted) hits.globalPickDriftDuringSave++;
           if (rng.bool(0.6)) {
             const saved = mkSettings({ ...values[livePut.call.manager], ...livePut.call.patch });
             model.savingEnabled = undefined;
@@ -333,26 +393,18 @@ describe("AutoFreshSegmentControl fencing", () => {
             hits.liveWriteFailed++;
             await act(async () => livePut.call.reject(new Error(`put-err-${livePut.call.id}`)));
           }
-        } else if (action < 48 && otherPuts.length > 0) {
-          const req = rng.pick(otherPuts);
-          const sameScope = req.mountToken !== mountToken
-            ? req.call.manager === curManager && req.call.owner === curOwner
-            : req.scopeEpoch === scopeEpoch && req.call.owner === curOwner;
-          if (rng.bool(0.6)) {
-            const saved = mkSettings({ ...values[req.call.manager], ...req.call.patch });
-            if (sameScope) {
-              model.expectedOnSaved++;
-              hits.sameScopeUnmountedOnSaved++;
+        } else if (action < 40 && stalePuts.length > 0) {
+          const req = rng.pick(stalePuts);
+          hits.crossScopeDropped++;
+          await act(async () => {
+            if (rng.bool(0.6)) {
+              const saved = mkSettings({ ...values[req.call.manager], ...req.call.patch });
+              req.call.resolve({ manager: req.call.manager, auto_fresh_segment: saved });
             } else {
-              hits.crossScopeOnSavedBlocked++;
+              req.call.reject(new Error(`stale-err-${req.call.id}`));
             }
-            await act(async () => req.call.resolve({ manager: req.call.manager, auto_fresh_segment: saved }));
-            if (sameScope) await renderCurrent();
-          } else {
-            if (!sameScope) hits.crossScopeOnSavedBlocked++;
-            await act(async () => req.call.reject(new Error(`stale-err-${req.call.id}`)));
-          }
-        } else if (action < 68 && model.savingEnabled === undefined) {
+          });
+        } else if (action < 58 && model.savingEnabled === undefined) {
           const sw = getSwitch()!;
           const before = calls.length;
           const doDouble = rng.bool(0.45);
@@ -365,7 +417,11 @@ describe("AutoFreshSegmentControl fencing", () => {
           expect(calls.length - before).toBe(1);
           if (doDouble) hits.doubleClickBlocked++;
           syncNewCalls();
-        } else if (action < 75) {
+        } else if (action < 68) {
+          // Drift global chosenManager independently of explicit manager prop.
+          chooseManager(rng.pick(picks));
+          if (livePut) livePut.pickDrifted = true;
+        } else if (action < 76) {
           const tok = rng.pick(tokens);
           await act(async () => setPairedToken(`${tok}-s${seed}-${step}`));
           curOwner = credentialOwner();
@@ -373,16 +429,27 @@ describe("AutoFreshSegmentControl fencing", () => {
           model.savingEnabled = undefined;
           model.result = undefined;
           hits.ownerSwitchSameManager++;
-        } else if (action < 84) {
+        } else if (action < 85) {
+          // Explicit manager switch in place without changing global chosenManager.
           curManager = curManager === managers[0] ? managers[1] : managers[0];
-          chooseManager(curManager);
           scopeEpoch++;
           model.savingEnabled = undefined;
           model.result = undefined;
-          hits.managerSwitch++;
+          hits.managerSwitchInPlace++;
+          await renderCurrent();
+        } else if (action < 93) {
+          // Explicit manager switch via keyed remount without changing global chosenManager.
+          curManager = curManager === managers[0] ? managers[1] : managers[0];
+          curKey = `${curManager}-${step}`;
+          scopeEpoch++;
+          mountToken++;
+          model.savingEnabled = undefined;
+          model.result = undefined;
+          hits.managerSwitchKeyed++;
           await renderCurrent();
         } else {
           mounted = false;
+          scopeEpoch++;
           model.savingEnabled = undefined;
           model.result = undefined;
           await act(async () => root.unmount());
@@ -397,9 +464,11 @@ describe("AutoFreshSegmentControl fencing", () => {
     }
 
     expect(hits.ownerSwitchSameManager).toBeGreaterThan(0);
-    expect(hits.managerSwitch).toBeGreaterThan(0);
-    expect(hits.sameScopeUnmountedOnSaved).toBeGreaterThan(0);
-    expect(hits.crossScopeOnSavedBlocked).toBeGreaterThan(0);
+    expect(hits.managerSwitchInPlace).toBeGreaterThan(0);
+    expect(hits.managerSwitchKeyed).toBeGreaterThan(0);
+    expect(hits.globalPickDriftDuringSave).toBeGreaterThan(0);
+    expect(hits.unmountDrop).toBeGreaterThan(0);
+    expect(hits.crossScopeDropped).toBeGreaterThan(0);
     expect(hits.liveWriteSucceeded).toBeGreaterThan(0);
     expect(hits.liveWriteFailed).toBeGreaterThan(0);
     expect(hits.doubleClickBlocked).toBeGreaterThan(0);
