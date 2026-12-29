@@ -30,7 +30,7 @@ func newDispositionApp(t *testing.T, entries map[string]*entry.Entry, rules ...*
 	if entries == nil {
 		entries = map[string]*entry.Entry{}
 	}
-	a, st, c, dir := newWithdrawalTestApp(t, &store.State{Entries: entries})
+	a, st, c, dir := newWithdrawalTestApp(t, &store.State{Entries: entries}, serveStoreOpenOptions())
 	c.Now = func() time.Time { return time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC) }
 	ls := ledger.NewState()
 	for _, r := range rules {

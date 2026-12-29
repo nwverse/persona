@@ -479,7 +479,7 @@ func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.
 		if !r.UserEdited && r.Exception == "" && strings.TrimSpace(ev.Exception) != "" {
 			r.Exception = strings.TrimSpace(ev.Exception)
 		}
-		if !r.UserEdited && r.CompactText == "" && strings.TrimSpace(ev.CompactText) != "" {
+		if !r.UserEdited && !isSupervisorOwned(r) && r.CompactText == "" && strings.TrimSpace(ev.CompactText) != "" {
 			r.CompactText = strings.TrimSpace(ev.CompactText)
 		}
 		if !r.UserEdited && strings.TrimSpace(r.Situation) == "" && strings.TrimSpace(ev.Situation) != "" {
@@ -495,16 +495,16 @@ func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.
 		}
 		// A user-confirmed seed or direct user confirmation upgrades a matched proposed/active rule.
 		if origin == OriginSeedConfirmed || origin == OriginUserAuthored || ev.UserConfirmed {
-			supervisorRouted := r.Status == StatusDemoted && r.ConfirmedBy == ConfirmedBySupervisor
-			if !supervisorRouted && (r.Status == StatusProposed || r.Status == StatusDemoted) {
+			supervisorOwned := isSupervisorOwned(r)
+			if !supervisorOwned && (r.Status == StatusProposed || r.Status == StatusDemoted) {
 				r.Status = StatusActive
 				res.Promoted = true
 			}
-			if !supervisorRouted && ev.Hard && r.Status != StatusHard {
+			if !supervisorOwned && ev.Hard && r.Status != StatusHard {
 				r.Status = StatusHard
 				res.Promoted = true
 			}
-			if !supervisorRouted {
+			if !supervisorOwned {
 				applyAuthorityMetadata(r, origin, ev.Hard, ev.UserConfirmed, day)
 			}
 		}
@@ -1335,7 +1335,9 @@ func accountFromEntryWithPolicyOpts(s *State, st *store.State, e *entry.Entry, r
 		}
 	}
 	day := dayPrefix(e.Last)
-	if day == "" {
+	if override.evidence != nil && dayPrefix(latestEv.Day) != "" {
+		day = dayPrefix(latestEv.Day)
+	} else if day == "" {
 		day = dayPrefix(latestEv.Day)
 	}
 	datelessMultiRow := st.EntryEvidenceCount(e) > 1 && dayPrefix(latestEv.Day) == "" && dayPrefix(e.Last) != ""
@@ -1681,6 +1683,10 @@ func (s *State) ConfirmSupervisorRule(id string, hard bool, at string) bool {
 	return true
 }
 
+func isSupervisorOwned(r *LedgerRule) bool {
+	return r != nil && r.ConfirmedBy == ConfirmedBySupervisor
+}
+
 func supervisorPriorUser(r *LedgerRule) bool {
 	if r.ConfirmedBy == ConfirmedBySupervisor || r.HardReason == HardSupervisorConfirmed {
 		return false
@@ -1742,7 +1748,7 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 	supervisor := opt.Actor == ConfirmedBySupervisor
 	keepOldText, keepOldUser := keep.Text, supervisorPriorUser(keep)
 	keepOldHard := keep.Status == StatusHard
-	if !supervisor && keep.ConfirmedBy == ConfirmedBySupervisor {
+	if !supervisor && isSupervisorOwned(keep) {
 		return nil
 	}
 	mergedCount := 0
@@ -1755,7 +1761,7 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 			continue
 		}
 		if d == nil || d.ID == keep.ID || d.Status == StatusRetired || d.UserEdited ||
-			(!supervisor && d.ConfirmedBy == ConfirmedBySupervisor) {
+			(!supervisor && isSupervisorOwned(d)) {
 			continue
 		}
 		droppedSet[d.ID] = true

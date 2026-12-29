@@ -146,10 +146,11 @@ func newSightingIDs(current, after []string) []string {
 }
 
 type replayEvidence struct {
-	entry *entry.Entry
-	ev    *entry.Evidence
-	quote string
-	rel   string
+	entry        *entry.Entry
+	ev           *entry.Evidence
+	quote        string
+	rel          string
+	targetRuleID string
 }
 
 func resolveReplayEvidence(st *store.State, id, rel string) (replayEvidence, error) {
@@ -244,30 +245,70 @@ func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error
 		}
 	}
 	type replay struct {
-		ruleID string
-		items  []replayEvidence
+		items []replayEvidence
+	}
+	beforeByID := map[string]*LedgerRule{}
+	for _, obj := range op.Disposition.Rules {
+		if obj.Before != nil {
+			beforeByID[obj.ID] = obj.Before
+		}
+	}
+	futureRule := func(id string) *LedgerRule {
+		if before, ok := beforeByID[id]; ok {
+			return before
+		}
+		return s.Rules[id]
 	}
 	var replays []replay
 	for _, obj := range op.Disposition.Rules {
 		current, after := s.Rules[obj.ID], obj.After
+		violations := map[string]bool{}
+		for _, id := range newSightingIDs(current.ViolationIDs, after.ViolationIDs) {
+			violations[id] = true
+		}
 		var ids []struct{ id, rel string }
 		for _, id := range newSightingIDs(current.EvidenceIDs, after.EvidenceIDs) {
-			ids = append(ids, struct{ id, rel string }{id, RelReinforce})
+			if !violations[id] {
+				ids = append(ids, struct{ id, rel string }{id, RelReinforce})
+			}
 		}
-		for _, id := range newSightingIDs(current.ViolationIDs, after.ViolationIDs) {
+		for id := range violations {
 			ids = append(ids, struct{ id, rel string }{id, RelViolation})
 		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i].id < ids[j].id })
 		for _, id := range newSightingIDs(current.CounterIDs, after.CounterIDs) {
 			ids = append(ids, struct{ id, rel string }{id, RelCounter})
 		}
 		if obj.Before == nil && len(ids) > 0 {
 			return nil, fmt.Errorf("undo blocked: new rule %s has later evidence; route or catalog it instead", obj.ID)
 		}
-		rp := replay{ruleID: obj.ID}
+		rp := replay{}
 		for _, id := range ids {
 			item, err := resolveReplayEvidence(st, id.id, id.rel)
 			if err != nil {
 				return nil, err
+			}
+			if item.ev != nil {
+				day := dayPrefix(item.ev.Day)
+				if day == "" {
+					day = dayPrefix(item.entry.Last)
+				}
+				scene := strings.TrimSpace(item.ev.Ref)
+				if scene == "" && entryScopeString(item.entry) != "global" {
+					scene = entryScopeString(item.entry)
+				}
+				if computed := CanonicalSightingID(item.entry.ID, day, scene); computed != "" && computed != id.id {
+					return nil, fmt.Errorf("undo blocked: evidence id mismatch on rule %s: stored %s computed %s", obj.ID, id.id, computed)
+				}
+			}
+			item.targetRuleID = obj.ID
+			if ref := strings.TrimSpace(item.entry.LedgerRef); ref != "" {
+				if target := futureRule(ref); target != nil && target.Status != StatusRetired && target.MergedInto == "" {
+					item.targetRuleID = target.ID
+				}
+			}
+			if futureRule(item.targetRuleID) == nil {
+				return nil, fmt.Errorf("undo blocked: replay target rule %s is missing", item.targetRuleID)
 			}
 			rp.items = append(rp.items, item)
 		}
@@ -285,9 +326,9 @@ func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error
 	for _, rp := range replays {
 		for _, item := range rp.items {
 			if item.ev == nil {
-				AccountEntryToRuleWithPolicy(s, st, item.entry, item.rel, at, DefaultPolicy(), rp.ruleID)
+				AccountEntryToRuleWithPolicy(s, st, item.entry, item.rel, at, DefaultPolicy(), item.targetRuleID)
 			} else {
-				AccountEvidenceToRuleWithPolicy(s, st, item.entry, *item.ev, item.quote, item.rel, at, rp.ruleID)
+				AccountEvidenceToRuleWithPolicy(s, st, item.entry, *item.ev, item.quote, item.rel, at, item.targetRuleID)
 			}
 		}
 	}
