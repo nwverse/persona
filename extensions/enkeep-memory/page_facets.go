@@ -1187,10 +1187,10 @@ func (a *app) peopleManagePage(t tr, st *store.State) *wire.View {
 }
 
 // formatReportedAttribution formats the mandatory reported-speech attribution tag:
-// "[转述 · 来自 <说话人> · <来源> <日期>]" (EN: "[Reported · from <Speaker> · <Source> <Date>]").
+// "[他人转述 · 来自 <说话人> · <来源> <日期>]" (EN: "[Reported · from <Speaker> · <Source> <Date>]").
 func formatReportedAttribution(t tr, st *store.State, e *entry.Entry) string {
 	if e == nil {
-		return t.s("[转述 · 来源未知]", "[Reported · unknown source]")
+		return t.s("[他人转述 · 来源未知]", "[Reported · unknown source]")
 	}
 	var speakers []string
 	src, day := "", ""
@@ -1218,9 +1218,9 @@ func formatReportedAttribution(t tr, st *store.State, e *entry.Entry) string {
 	}
 	srcDay := strings.TrimSpace(strings.Join(nonEmpty(src, day), " "))
 	if srcDay == "" {
-		return t.f("[转述 · 来自 %s]", "[Reported · from %s]", whoLabel)
+		return t.f("[他人转述 · 来自 %s]", "[Reported · from %s]", whoLabel)
 	}
-	return t.f("[转述 · 来自 %s · %s]", "[Reported · from %s · %s]", whoLabel, srcDay)
+	return t.f("[他人转述 · 来自 %s · %s]", "[Reported · from %s · %s]", whoLabel, srcDay)
 }
 
 func formatRhythmSummary(t tr, r *people.Rhythm) string {
@@ -1256,7 +1256,7 @@ func medianInt(xs []int) int {
 //  4. Communication & decision style (Inferred profile · "for reference only" + communication tip);
 //  5. My own words about them (UserEval);
 //  6. Bidirectional commitments (with overdue highlight);
-//  7. Reported mentions independent section (folded by default; mandatory [转述 · 来自 <说话人> · <来源> <日期>]).
+//  7. Reported mentions independent section (folded by default; mandatory [他人转述 · 来自 <说话人> · <来源> <日期>]).
 func cardPartMatches(e *entry.Entry, filter string) bool {
 	switch filter {
 	case "", "all":

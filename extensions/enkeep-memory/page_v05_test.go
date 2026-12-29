@@ -308,7 +308,9 @@ func TestV05StartPortraitLedgerPeoplePagesBothLanguages(t *testing.T) {
 		t.Error("unified card list lost reported-only quote")
 	}
 	_, cardOpen := render(t, a, page{Tab: tabPeople, Open: "card:person:lark-u2", PartFilter: "reported"}, "zh-Hans")
-	if !strings.Contains(cardOpen, "[转述 · 来自 user-b · chats/g 2026-11-05]") || !strings.Contains(cardOpen, "据说周五去集市卖果酱") {
+	if !strings.Contains(cardOpen, "他人转述 · 来自 user-b") || !strings.Contains(cardOpen, "消息来源") ||
+		!strings.Contains(cardOpen, "2026-11-05") || strings.Contains(cardOpen, "chats/g") ||
+		!strings.Contains(cardOpen, "据说周五去集市卖果酱") {
 		t.Errorf("unfolded card missing mandatory reported attribution: %s", cardOpen)
 	}
 

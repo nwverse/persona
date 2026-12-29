@@ -204,15 +204,15 @@ func TestR3PortraitQuotesResolveAllEvidenceFromClick(t *testing.T) {
 		got[quote] = items[i+1].Text
 	}
 	want := map[string]string{
-		"同一句话之一：本人":          "你",
-		"同一句话之二：别人":          "甲",
-		"同一句话之三：自动":          "自动派发，不是你说的",
-		"同句冲突":               "来源待核",
-		"生成后才到的同句新证据":       "自动派发，不是你说的",
-		"生成后另一个出处出现同句":      "你",
-		"没有编号的本人原话":          "你",
-		"没有编号但不得借别的出处":      "来源待核",
-		"自动派发原话":             "自动派发，不是你说的",
+		"同一句话之一：本人":    "你",
+		"同一句话之二：别人":    "甲",
+		"同一句话之三：自动":    "自动派发，不是你说的",
+		"同句冲突":         "来源待核",
+		"生成后才到的同句新证据":  "自动派发，不是你说的",
+		"生成后另一个出处出现同句": "你",
+		"没有编号的本人原话":    "你",
+		"没有编号但不得借别的出处": "来源待核",
+		"自动派发原话":       "自动派发，不是你说的",
 	}
 	for quote, speaker := range want {
 		if !strings.Contains(got[quote], speaker) {
@@ -376,7 +376,8 @@ func TestR3TenPushesDropOnlyEarliestLayer(t *testing.T) {
 	}
 }
 
-func TestR3SplitReturnsToSearchedFilteredPeopleList(t *testing.T) {	a := v4App(t)
+func TestR3SplitReturnsToSearchedFilteredPeopleList(t *testing.T) {
+	a := v4App(t)
 	a.c.St.Lock()
 	a.c.St.S.PersonMerges = []entry.PersonMerge{{ID: "pm-r3", Persons: []string{"person:lark-u2", "person:lark-u3"}}}
 	a.c.St.Unlock()
