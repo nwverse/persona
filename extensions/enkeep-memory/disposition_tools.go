@@ -76,8 +76,10 @@ func ruleForCorrection(ls *ledger.State, e *entry.Entry) *ledger.LedgerRule {
 		return r
 	}
 	for _, r := range ls.Rules {
-		if slices.Contains(r.EvidenceIDs, e.ID) {
-			return r
+		for _, evidenceID := range r.EvidenceIDs {
+			if evidenceID == e.ID || ledger.BaseEntryID(evidenceID) == e.ID {
+				return r
+			}
 		}
 	}
 	return nil
@@ -370,10 +372,20 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 		return "", err
 	}
 	before := h.Snapshot().Clone()
+	originalRefs := map[string]string{}
+	for _, d := range in.Decisions {
+		for _, cid := range d.CorrectionIDs {
+			id := correctionEntryID(cid)
+			if e := st.Entries[id]; e != nil {
+				originalRefs[id] = e.LedgerRef
+			}
+		}
+	}
 	now, day := a.localNow().Format(time.RFC3339Nano), a.localDay()
 	op := ledger.RetirementOperation{ID: ledger.NewLocalRetirementOpID(0), At: now}
 	results := []map[string]any{}
 	var whoEvents []settle.ApplicabilityLogEvent
+	links := map[string]string{}
 	err := h.Update(func(ls *ledger.State) (bool, error) {
 		for _, d := range in.Decisions {
 			rid := d.RuleID
@@ -453,11 +465,15 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 				}
 			}
 			r = ls.Resolve(r.ID)
+			for _, cid := range d.CorrectionIDs {
+				links[correctionEntryID(cid)] = r.ID
+			}
 			results = append(results, map[string]any{"action": d.Action, "rule_id": r.ID, "revision": r.Revision, "confirmed_by": r.ConfirmedBy})
 		}
 		op.TargetRuleID = resultsFirstRule(results)
 		ls.FinishDisposition(&op, before, allCorrectionIDs(in.Decisions))
 		op.Disposition.Events = append(op.Disposition.Events, whoEvents...)
+		op.Disposition.LedgerRefs = originalRefs
 		return true, nil
 	})
 	if err != nil {
@@ -483,6 +499,9 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 			}
 			one := *rec
 			one.PendingDay = correctionPendingDay(e)
+			if target := links[e.ID]; target != "" {
+				e.LedgerRef = target
+			}
 			e.Flags = slices.DeleteFunc(e.Flags, func(f string) bool { return strings.HasPrefix(f, entry.FlagFastHot) })
 			e.Verdicts = append(e.Verdicts, entry.Verdict{Mark: entry.DispositionVerdictMark, By: ledger.ConfirmedBySupervisor, At: now, Note: one.Reason, Disposition: &one})
 		}
@@ -555,6 +574,9 @@ func (a *app) undoDispositionLocked(h *ledger.Holder, id string) (string, error)
 			kept = append(kept, v)
 		}
 		e.Verdicts = kept
+		if ref, ok := op.Disposition.LedgerRefs[cid]; ok {
+			e.LedgerRef = ref
+		}
 		if !hadFast && pendingDay != "" {
 			entry.SetFastHot(e, pendingDay)
 		}

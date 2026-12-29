@@ -94,7 +94,14 @@ func hardBadge(t tr, r *ledger.LedgerRule, standing bool) *wire.Badge {
 
 // hardOriginLine explains where a required rule came from on the detail page.
 func (t tr) hardOriginLine(r *ledger.LedgerRule) string {
-	if r == nil || r.Status != ledger.StatusHard {
+	if r == nil {
+		return ""
+	}
+	if r.Status != ledger.StatusHard {
+		if r.UserConfirmedText != "" && r.Text == r.UserConfirmedText {
+			return t.s("用户确认过这句，主管改过它的级别；当前正文不是用户亲自编辑。",
+				"User confirmed this wording; a supervisor changed its required level. The text was not personally edited by the user.")
+		}
 		return ""
 	}
 	if isViolationPromotedHard(r) {
@@ -103,6 +110,10 @@ func (t tr) hardOriginLine(r *ledger.LedgerRule) string {
 	}
 	if r.ConfirmedBy == ledger.ConfirmedBySupervisor || r.HardReason == ledger.HardSupervisorConfirmed {
 		if r.UserConfirmedText != "" {
+			if r.Text == r.UserConfirmedText {
+				return t.s("用户确认过这句，主管改过它的级别；当前正文不是用户亲自编辑。",
+					"User confirmed this wording; a supervisor changed its required level. The text was not personally edited by the user.")
+			}
 			return t.s("用户确认过原文，主管改过措辞；当前正文不是用户亲自编辑。",
 				"User confirmed the original wording; a supervisor revised it. The current text was not personally edited by the user.")
 		}

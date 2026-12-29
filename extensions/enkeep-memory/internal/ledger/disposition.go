@@ -29,6 +29,7 @@ type DispositionState struct {
 	Rules         []DispositionRule              `json:"rules,omitempty"`
 	CorrectionIDs []string                       `json:"correction_ids,omitempty"`
 	Events        []settle.ApplicabilityLogEvent `json:"events,omitempty"`
+	LedgerRefs    map[string]string              `json:"ledger_refs,omitempty"`
 }
 
 func cloneDispositionRule(r *LedgerRule) *LedgerRule {
@@ -46,6 +47,12 @@ func cloneDispositionState(in *DispositionState) *DispositionState {
 		return nil
 	}
 	out := &DispositionState{CorrectionIDs: append([]string(nil), in.CorrectionIDs...), Events: append([]settle.ApplicabilityLogEvent(nil), in.Events...)}
+	if len(in.LedgerRefs) > 0 {
+		out.LedgerRefs = make(map[string]string, len(in.LedgerRefs))
+		for id, ref := range in.LedgerRefs {
+			out.LedgerRefs[id] = ref
+		}
+	}
 	for _, r := range in.Rules {
 		out.Rules = append(out.Rules, DispositionRule{ID: r.ID, Before: cloneDispositionRule(r.Before), After: cloneDispositionRule(r.After)})
 	}

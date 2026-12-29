@@ -521,12 +521,17 @@ func (a *app) describe(name string, raw json.RawMessage) (string, error) {
 			return "", err
 		}
 		if in.UndoOpID != "" {
-			return "Undo the selected supervisor disposition batch, restoring only fields changed by that batch.", nil
+			return "撤回这一批主管决定：放回这一批之前的样子，期间新来的证据保留。", nil
 		}
 		if err := a.validateDispositions(a.ledgerSnapshot(), a.dispositionSnapshot(), in.Decisions); err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Apply %d supervisor correction decisions to your enkeep memory, with before-images for undo. Nothing is sent to other people.", len(in.Decisions)), nil
+		counts := map[string]int{}
+		for _, d := range in.Decisions {
+			counts[d.Action]++
+		}
+		return fmt.Sprintf("enkeep 记忆：本批共 %d 项——定成必须遵守 %d、定成日常目录 %d、改写 %d、合并 %d、归到空间/项目/知识库 %d、写明理由丢弃 %d。只改你的记忆，可用操作编号撤回。",
+			len(in.Decisions), counts["harden"], counts["catalog"], counts["rewrite"], counts["merge"], counts["route"], counts["discard"]), nil
 	case "enkeep_mark_wrong":
 		ids, reason, err := markArgs(raw)
 		if err != nil {
