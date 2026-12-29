@@ -3217,7 +3217,7 @@ func applyRuleExecutorAllowlist(ent Entry) (Entry, bool) {
 	}
 	who := cloneWireWho(*ent.Who)
 	who.Executors = executors
-	ent.Who = &who
+	ent.Who = who
 	return ent, true
 }
 

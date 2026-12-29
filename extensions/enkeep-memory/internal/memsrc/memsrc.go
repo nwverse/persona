@@ -1116,6 +1116,7 @@ type Entry struct {
 	SpeakerVerified *bool             `json:"speaker_verified,omitempty"`
 	Supersedes      string            `json:"supersedes,omitempty"`
 	PrivacyTier     entry.PrivacyTier `json:"-"`
+	ruleExecutors   []string
 }
 
 // ErrBadAfter is an after this source did not give.

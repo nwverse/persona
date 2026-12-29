@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
@@ -61,7 +62,8 @@ func TestWhoToolStoresFieldAndUndoRestoresIt(t *testing.T) {
 func TestWhoRejectsInvalidTargetsAndArguments(t *testing.T) {
 	r := dispRule("rule-who", ledger.StatusActive)
 	retired := dispRule("rule-retired", ledger.StatusRetired)
-	a, _ := newDispositionApp(t, nil, r, retired)
+	e := dispEntry("entry-a", "2026-12-28")
+	a, _ := newDispositionApp(t, map[string]*entry.Entry{e.ID: e}, r, retired)
 	_, err := callDecide(a, dispositionDecision{Action: "who", RuleID: r.ID, CorrectionIDs: []string{"entry-a"},
 		Executors: []string{"main"}, ExpectedRevision: dispRev(0)})
 	if err == nil || !strings.Contains(err.Error(), "correction_ids") {
