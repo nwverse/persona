@@ -1383,7 +1383,11 @@ export class AssistantFeedModel {
       this.lastTodosReadAt = Date.now();
       this.todosReady = true;
       await this.refreshBriefDecisions(run,(): boolean => current() && this.routeIsCurrent(route));
-      if (current()) await this.todoController.ensureRecoveryDetails();
+      if (current()) {
+        // Recovery detail fetching must not hold the directory refresh; failures retry on the next refresh.
+        this.todoController.beginDirectoryRecovery();
+        void this.todoController.ensureRecoveryDetails();
+      }
       return current() && this.routeIsCurrent(route);
     } catch (error) { if (current()) { this.todoError = this.errorKey(error as Error); this.todosReady = false; } }
     return false;
