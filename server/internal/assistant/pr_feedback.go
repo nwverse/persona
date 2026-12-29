@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/coalesce"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/prfacts"
 )
@@ -70,13 +71,7 @@ type prFeedbackQueue struct {
 	Delivering *prFeedbackDelivery `json:"delivering,omitempty"`
 }
 
-type prFeedbackRecord struct {
-	ID         string    `json:"id"`
-	Author     string    `json:"author"`
-	URL        string    `json:"url"`
-	Preview    string    `json:"preview"`
-	ObservedAt time.Time `json:"observed_at"`
-}
+type prFeedbackRecord = inboxcontext.PRFeedbackRecord
 
 // A sealed delivery keeps its membership and receipt ID through retries.
 type prFeedbackDelivery struct {
@@ -92,10 +87,6 @@ type prFeedbackCandidate struct {
 	suppressed bool
 }
 
-func (r prFeedbackRecord) isIssueComment() bool {
-	return strings.HasPrefix(r.ID, "issue_comment:")
-}
-
 func (q *prFeedbackQueue) setHead(head string) bool {
 	if q.HeadSHA == head {
 		return false
@@ -104,12 +95,12 @@ func (q *prFeedbackQueue) setHead(head string) bool {
 	q.Suppressed = nil
 	// Undelivered discussion follows a PR across commits. Reviews refer to the old diff.
 	q.Actionable = slices.DeleteFunc(q.Actionable, func(r prFeedbackRecord) bool {
-		return head == "" || !r.isIssueComment()
+		return head == "" || !r.IsIssueComment()
 	})
 	if len(q.Actionable) == 0 {
 		q.BatchAt = nil
 	}
-	if d := q.Delivering; d != nil && (head == "" || d.Fallback || !slices.ContainsFunc(d.Records, prFeedbackRecord.isIssueComment)) {
+	if d := q.Delivering; d != nil && (head == "" || d.Fallback || !slices.ContainsFunc(d.Records, prFeedbackRecord.IsIssueComment)) {
 		q.Delivering = nil
 	}
 	return true

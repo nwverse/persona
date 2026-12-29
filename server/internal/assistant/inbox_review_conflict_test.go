@@ -6,13 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -314,24 +313,7 @@ func TestReviewConflictInboxScope(t *testing.T) {
 }
 
 func TestGitHubConflictObservationIncludesOwnerAndBase(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/repos/example/repo/pulls/304":
-			fmt.Fprint(w, `{"state":"open","mergeable":false,"mergeable_state":"dirty","user":{"login":"owner"},"head":{"sha":"head"},"base":{"sha":"base"}}`)
-		case "/user":
-			fmt.Fprint(w, `{"login":"owner"}`)
-		case "/repos/example/repo/pulls/304/reviews":
-			fmt.Fprint(w, `[]`)
-		case "/repos/example/repo/commits/head/status":
-			fmt.Fprint(w, `{"total_count":0}`)
-		case "/repos/example/repo/commits/head/check-runs":
-			fmt.Fprint(w, `{"check_runs":[]}`)
-		default:
-			t.Errorf("unexpected request %s", r.URL)
-			http.Error(w, "unexpected", 404)
-		}
-	}))
+	srv := platformtest.ConflictServer(t)
 	defer srv.Close()
 	st, err := (githubForge{base: srv.URL, client: srv.Client()}).PRStatus(context.Background(), "example/repo", 304)
 	if err != nil {
@@ -424,5 +406,137 @@ func TestReviewConflictProviderFactsSeam(t *testing.T) {
 	got, err := otherPRStatus(context.Background(), conflictFactsHost{want}, "https://gitlab.com/example/repo/-/merge_requests/7")
 	if err != nil || got != want {
 		t.Fatalf("provider facts lost: %+v %v", got, err)
+	}
+}
+
+func TestInboxOwnedCIFailureDelivery(t *testing.T) {
+	for _, mode := range []string{"direct", "forward", "mute", "retry", "new-head", "recovered", "parked", "stopped", "shared", "external", "upgrade", "wait"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			st := newInboxMemStore()
+			agent := prWorker("worker-ci")
+			if mode == "stopped" {
+				agent = prWorker("worker-ci", proto.StopUser)
+			}
+			s, f, task := newBoundPRTask(t, st, agent)
+			in := newFakeInbox()
+			f.inbox, in.svc = in, s
+			if mode != "forward" {
+				turnPREventsRouteOn(t, s)
+			}
+			if mode != "direct" {
+				turnInboxTodoForwardOn(t, s)
+			}
+			if err := s.inboxReady(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "parked" {
+				if _, err := reviewErr(s, task.ID, mergePark(task.PRURL)); err != nil {
+					t.Fatal(err)
+				}
+				task = todoNow(s, task.ID)
+			}
+			p := TodoPRStatus{URL: task.PRURL, State: "open", Own: true, HeadOID: "head", Checks: "failure", CheckedAt: time.Now().UTC(), failingCheck: prFailingCheck{Name: "unit", Branch: "feature"}}
+			forge := &statusForge{status: p}
+			s.deploy.forge = forge
+			want := 1
+			switch mode {
+			case "mute":
+				if _, _, err := s.inbox.AddMute(ctx, InboxMute{Source: "github", Tag: "repo", Value: "example/app", Name: "app"}); err != nil {
+					t.Fatal(err)
+				}
+				want = 0
+			case "new-head":
+				forge.status.HeadOID = "next"
+				want = 0
+			case "recovered":
+				forge.status.Checks = "success"
+				want = 0
+			case "stopped":
+				want = 0
+			case "retry":
+				st.imu.Lock()
+				st.down = fmt.Errorf("offline")
+				st.imu.Unlock()
+				if err := s.applyPRStatus(ctx, task, p); err == nil || len(sentToAgent(f)) != 0 {
+					t.Fatal("failed write advanced delivery")
+				}
+				st.imu.Lock()
+				st.down = nil
+				st.imu.Unlock()
+				if err := s.replayPRStatusClaims(ctx); err != nil {
+					t.Fatal(err)
+				}
+			case "external":
+				if err := s.applyPRStatusClaim(ctx, prStatusClaim{TodoID: task.ID, Status: p, ExternalOnly: true}); err != nil {
+					t.Fatal(err)
+				}
+				if len(sentToAgent(f)) != 0 {
+					t.Fatal("wait-only claim routed")
+				}
+			case "upgrade":
+				feedbackTestSendReceipt(f, agentSendReply{OK: true, Queued: true})
+				old := p
+				old.Own = false
+				if err := s.applyPRStatus(ctx, task, old); err != nil {
+					t.Fatal(err)
+				}
+			case "wait":
+				if err := s.forwardInboxFailure(ctx, task, &TaskReview{AgentWait: &agentWaitState{}}, p, nil); err != nil {
+					t.Fatal(err)
+				}
+				if len(sentToAgent(f)) != 0 {
+					t.Fatal("worker wait bypassed")
+				}
+			}
+			observe := func(task Todo) {
+				p.CheckedAt = p.CheckedAt.Add(time.Second)
+				if err := s.applyPRStatus(ctx, todoNow(s, task.ID), p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			observe(task)
+			if mode == "shared" {
+				other := supervisedTodo(t, s, "second task")
+				s.setTaskStage(ctx, other.ID, "review", task.PRURL)
+				observe(other)
+				if _, ok := pendingPREventSignal(s, other.ID, p.URL, prEventKindCIFailure); ok {
+					t.Fatal("second task woke")
+				}
+			}
+			if mode == "direct" {
+				turnInboxTodoForwardOn(t, s)
+			}
+			observe(task)
+			s.forwardInboxToTodos(ctx)
+			check := func(count, sends int) {
+				t.Helper()
+				s.inbox.Hold()
+				defer s.inbox.Release()
+				if got := len(s.inbox.look().Items()); got != count {
+					t.Fatalf("items=%d want %d", got, count)
+				}
+				for _, it := range s.inbox.look().Items() {
+					if it.Kind != "ci_failed" || it.Open() || (it.NowKey() == NowDoneMuted) != (mode == "mute") {
+						t.Fatalf("kind=%s state=%s", it.Kind, it.NowKey())
+					}
+				}
+				if got := len(sentToAgent(f)); got != sends {
+					t.Fatalf("sends=%d want %d", got, sends)
+				}
+			}
+			check(1, want)
+			if _, ok := pendingPREventSignal(s, task.ID, p.URL, prEventKindCIFailure); ok != (mode == "stopped") {
+				t.Fatalf("fallback=%v", ok)
+			}
+			if mode == "forward" {
+				p.Checks = "success"
+				observe(task)
+				p.Checks = "failure"
+				observe(task)
+				observe(task)
+				check(2, 2)
+			}
+		})
 	}
 }

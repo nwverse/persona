@@ -646,3 +646,11 @@ func waitOnPR(s *Service, id, pr string, since time.Time) {
 	w.Phase, w.runtimeAt = assistantwire.TaskPhaseWaiting, since
 	w.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: "pr", Ref: pr}}
 }
+
+func pendingPREventSignal(s *Service, todoID, url, kind string) (superviseSignal, bool) {
+	b := &s.supervise
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	g, ok := b.pending[(superviseSignal{Todo: todoID, Kind: sigPREvent, PRURL: url, Report: kind}).id()]
+	return g, ok
+}

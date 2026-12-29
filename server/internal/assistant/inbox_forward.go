@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
+	"github.com/nwverse/persona/server/internal/assistant/prfacts"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -863,6 +864,9 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 		}
 	}
 	for _, it := range b.Held().Items() {
+		if it.Kind == "ci_failed" && strings.HasPrefix(it.Last, "pr-ci:") {
+			continue
+		}
 		if it.VisibilityExcluded || (!it.Open() && it.NowKey() != NowDoneMuted) || it.ExternallyRouted() || it.CommandFYI() {
 			continue
 		}
@@ -1582,4 +1586,79 @@ func (s *Service) recordTodoForwardAudit(ctx context.Context, it *InboxItem, t T
 	if _, err := s.appendFeed(ctx, conv, feedRouted, t.ID, body); err != nil {
 		s.logf("task %s: todo forward audit feed: %v", t.ID, err)
 	}
+}
+
+// forwardInboxFailure runs synchronously under the durable observation claim.
+// A single Inbox receipt selects the task. The PR outbox continues to own the
+// transport, including receipts from before Inbox forwarding was enabled.
+func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskReview, p TodoPRStatus, previous *TodoPRStatus) error {
+	identity, link, err := repository.ParseTaskLink(p.URL)
+	if err != nil || link.Kind != "pull_request" {
+		return err
+	}
+	f := p.failingCheck
+	key := "inbox.ci_failed." + namedClientID(link.CanonicalURL+"\n"+p.HeadOID+"\n"+prfacts.CIFailureEventID(f.Digest, f.ID, f.Name, time.Time{}))
+	s.prEventLocks.acquire(key)
+	defer s.prEventLocks.release(key)
+	st := s.store()
+	if st == nil {
+		return errors.New("missing CI receipt store")
+	}
+	var prior prfacts.FailureReceipt
+	if _, err := st.Setting(ctx, key, &prior); err != nil {
+		return err
+	}
+	if p.CheckedAt.Before(prior.First) {
+		return nil
+	}
+	var recovered time.Time
+	if previous != nil && previous.Checks != "" && previous.Checks != "failure" {
+		recovered = previous.CheckedAt
+	}
+	r := prior.Observe(p.CheckedAt, recovered)
+	if r.HandedOff {
+		return nil
+	}
+	forward := s.inboxTodoForwardOn(ctx)
+	parked := parkedPREvent(held, p)
+	waiting := held != nil && held.AgentWait != nil && held.AgentWait.Outcome == ""
+	eligible := t.Supervision != nil && !waiting && !needsUserWakeEligible(t) && (forward || parked || s.prEventsRouteToAgentOn(ctx)) && (forward || parked || p.URL == t.PRURL)
+	if !r.Filed {
+		// Reserve the row identity before its independent write. A later poll
+		// can retry it even if the first claim has not been replayed yet.
+		if err := st.PutSetting(ctx, key, r); err != nil {
+			return err
+		}
+		thing := inboxcontext.FailureNotice(s.lang(ctx), link.CanonicalURL, identity.Path, f.Branch, cmp.Or(p.Title, p.URL), p.HeadOID, f.Name, namedClientID(key+r.First.UTC().Format(time.RFC3339Nano)), r.First)
+		it := &InboxItem{ID: connectorInboxItemID(identity.Provider, thing.Thread, thing.Last), Source: identity.Provider, Account: identity.Provider, StartedAt: thing.At, Count: 1}
+		fillConnectorItem(it, thing)
+		r.Muted, err = s.inbox.RecordActivity(ctx, it, eligible || waiting)
+		if err != nil {
+			return err
+		}
+		r.Filed = true
+		r.HandedOff = forward && r.Muted
+	}
+	if eligible && r.Owner == "" && !(forward && r.Muted) {
+		r.Owner = t.ID
+	}
+	if r != prior {
+		if err := st.PutSetting(ctx, key, r); err != nil {
+			return err
+		}
+	}
+	if !eligible || r.Owner != t.ID || forward && r.Muted {
+		return nil
+	}
+	ev := p.failureEvent(t.ID, parked, held)
+	ev.Inbox = forward
+	answer, err := s.routePREvent(ctx, t, ev, held)
+	if err == nil && answer.cause != nil {
+		err = s.queuePRFallback(ctx, t, ev, answer)
+	}
+	if err != nil {
+		return err
+	}
+	r.HandedOff = true
+	return st.PutSetting(ctx, key, r)
 }
