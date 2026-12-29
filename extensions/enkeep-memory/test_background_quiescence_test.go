@@ -10,5 +10,6 @@ func waitForTestBackground(a *app) {
 	}
 	a.DrainPublish()
 	a.waitRecallIndexBuild()
+	a.waitWirePlaces()
 	a.DrainPublish()
 }
