@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // InboxExternalReview is stored with a source move and omitted from client lists. Before recipient resolution
@@ -229,15 +230,15 @@ type InboxSuggestionLink struct {
 // InboxForwardReceipt is the stored value in the Inbox forwarding ledger and pending map.
 // It is never included in a client response or sent to the node.
 type InboxForwardReceipt struct {
-	InboxItemID  string    `json:"inbox_item_id"`
-	TodoID       string    `json:"todo_id"`
-	Last         string    `json:"last,omitempty"`
-	CanonicalURL string    `json:"canonical_url,omitempty"`
-	Status       string    `json:"status"`
-	MachineID    string    `json:"machine_id,omitempty"`
-	SessionID    string    `json:"session_id,omitempty"`
-	ClientMsgID  string    `json:"client_msg_id,omitempty"`
-	WasResume    bool      `json:"was_resume,omitempty"`
-	Reason       string    `json:"reason,omitempty"`
-	ForwardedAt  time.Time `json:"forwarded_at"`
+	InboxItemID  wireids.InboxItemID `json:"inbox_item_id"`
+	TodoID       wireids.TodoID      `json:"todo_id"`
+	Last         string              `json:"last,omitempty"`
+	CanonicalURL string              `json:"canonical_url,omitempty"`
+	Status       string              `json:"status"`
+	MachineID    wireids.MachineID   `json:"machine_id,omitempty"`
+	SessionID    wireids.SessionID   `json:"session_id,omitempty"`
+	ClientMsgID  wireids.ClientMsgID `json:"client_msg_id,omitempty"`
+	WasResume    bool                `json:"was_resume,omitempty"`
+	Reason       string              `json:"reason,omitempty"`
+	ForwardedAt  time.Time           `json:"forwarded_at"`
 }

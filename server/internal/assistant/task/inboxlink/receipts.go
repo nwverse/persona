@@ -96,7 +96,7 @@ func (b *ForwardLedger) Claim(ctx context.Context, st ForwardStore, item, task, 
 		return false, nil, nil
 	}
 	same := func(r ForwardRecord) bool {
-		return r.InboxItemID == item && (last == "" || r.Last == "" || r.Last == last)
+		return r.InboxItemID.String() == item && (last == "" || r.Last == "" || r.Last == last)
 	}
 	for _, r := range b.receipts {
 		if same(r) && Terminal(r.Status) {
@@ -108,7 +108,7 @@ func (b *ForwardLedger) Claim(ctx context.Context, st ForwardStore, item, task, 
 		if !same(r) {
 			continue
 		}
-		if r.TodoID != task || r.SessionID == "" || r.MachineID == "" {
+		if r.TodoID.String() != task || r.SessionID == "" || r.MachineID == "" {
 			return false, nil, nil
 		}
 		retry = &r
@@ -122,7 +122,7 @@ func (b *ForwardLedger) Claim(ctx context.Context, st ForwardStore, item, task, 
 func (b *ForwardLedger) Intent(ctx context.Context, st ForwardStore, r ForwardRecord, keep bool) error {
 	b.writes.Lock()
 	defer b.writes.Unlock()
-	key := ForwardKey(r.InboxItemID, r.TodoID)
+	key := ForwardKey(r.InboxItemID.String(), r.TodoID.String())
 	next := maps.Clone(b.pending)
 	if keep {
 		if next == nil {
@@ -146,7 +146,7 @@ func (b *ForwardLedger) Intent(ctx context.Context, st ForwardStore, r ForwardRe
 // Finish publishes a receipt only after storage accepts it. A failed write
 // leaves the original intent available to the next pass, including on restart.
 func (b *ForwardLedger) Finish(ctx context.Context, st ForwardStore, r ForwardRecord, persist bool) error {
-	defer func() { b.mu.Lock(); delete(b.active, r.InboxItemID); b.mu.Unlock() }()
+	defer func() { b.mu.Lock(); delete(b.active, r.InboxItemID.String()); b.mu.Unlock() }()
 	if !persist {
 		return nil
 	}
@@ -155,7 +155,7 @@ func (b *ForwardLedger) Finish(ctx context.Context, st ForwardStore, r ForwardRe
 	if b.receipts == nil {
 		return errors.New("todo forward ledger not loaded")
 	}
-	key := ForwardKey(r.InboxItemID, r.TodoID)
+	key := ForwardKey(r.InboxItemID.String(), r.TodoID.String())
 	next := maps.Clone(b.receipts)
 	next[key] = r
 	if len(next) > receiptLimit {

@@ -106,10 +106,10 @@ func TestInboxTodoForwardLedgerSerializedAndFailedLoadDoesNotClobber(t *testing.
 	var wg sync.WaitGroup
 	recA := ForwardRecord{InboxItemID: "github:a", TodoID: "todo_a", Last: "1", Status: "forwarded", ForwardedAt: time.Now().UTC()}
 	recB := ForwardRecord{InboxItemID: "github:b", TodoID: "todo_b", Last: "1", Status: "forwarded", ForwardedAt: time.Now().UTC()}
-	if ok, _, err := book.Claim(ctx, st, recA.InboxItemID, recA.TodoID, recA.Last); err != nil || !ok {
+	if ok, _, err := book.Claim(ctx, st, recA.InboxItemID.String(), recA.TodoID.String(), recA.Last); err != nil || !ok {
 		t.Fatalf("claim A failed: ok=%v err=%v", ok, err)
 	}
-	if ok, _, err := book.Claim(ctx, st, recB.InboxItemID, recB.TodoID, recB.Last); err != nil || !ok {
+	if ok, _, err := book.Claim(ctx, st, recB.InboxItemID.String(), recB.TodoID.String(), recB.Last); err != nil || !ok {
 		t.Fatalf("claim B failed: ok=%v err=%v", ok, err)
 	}
 	wg.Add(2)
@@ -148,7 +148,7 @@ func TestForwardIntentSurvivesReceiptLoss(t *testing.T) {
 			st := &receiptStore{}
 			r := ForwardRecord{InboxItemID: "event", TodoID: "owner", Last: "a", MachineID: "node", SessionID: "worker", ClientMsgID: "original", Status: "uncertain"}
 			var before, after ForwardLedger
-			if won, _, err := before.Claim(ctx, st, r.InboxItemID, r.TodoID, r.Last); !won || err != nil {
+			if won, _, err := before.Claim(ctx, st, r.InboxItemID.String(), r.TodoID.String(), r.Last); !won || err != nil {
 				t.Fatalf("initial claim: %v", err)
 			}
 			if mode == "legacy timeout" {
@@ -169,10 +169,10 @@ func TestForwardIntentSurvivesReceiptLoss(t *testing.T) {
 					st.failPut = false
 				}
 			}
-			if won, _, err := after.Claim(ctx, st, r.InboxItemID, "other", r.Last); won || err != nil {
+			if won, _, err := after.Claim(ctx, st, r.InboxItemID.String(), "other", r.Last); won || err != nil {
 				t.Fatalf("another task could claim pending delivery: %v", err)
 			}
-			won, retry, err := after.Claim(ctx, st, r.InboxItemID, r.TodoID, r.Last)
+			won, retry, err := after.Claim(ctx, st, r.InboxItemID.String(), r.TodoID.String(), r.Last)
 			if !won || err != nil || retry == nil || *retry != r {
 				t.Fatalf("lost original destination or message ID: %+v, %v", retry, err)
 			}
@@ -180,12 +180,24 @@ func TestForwardIntentSurvivesReceiptLoss(t *testing.T) {
 			if err := after.Finish(ctx, st, r, true); err != nil {
 				t.Fatal(err)
 			}
-			if won, _, err := after.Claim(ctx, st, r.InboxItemID, "other", r.Last); won || err != nil {
+			if won, _, err := after.Claim(ctx, st, r.InboxItemID.String(), "other", r.Last); won || err != nil {
 				t.Fatal("terminal receipt did not follow the event")
 			}
-			if won, retry, err := after.Claim(ctx, st, r.InboxItemID, "other", "b"); !won || retry != nil || err != nil {
+			if won, retry, err := after.Claim(ctx, st, r.InboxItemID.String(), "other", "b"); !won || retry != nil || err != nil {
 				t.Fatal("new cursor blocked")
 			}
 		})
+	}
+}
+
+func TestForwardLegacyJSONRoundTrip(t *testing.T) {
+	const old = `{"inbox_item_id":"item","todo_id":"task","last":"a","canonical_url":"https://example.com/review","status":"uncertain","machine_id":"node","session_id":"agent","client_msg_id":"original","was_resume":true,"reason":"timeout","forwarded_at":"2026-01-02T03:04:05Z"}`
+	var rec ForwardRecord
+	if err := json.Unmarshal([]byte(old), &rec); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil || string(raw) != old {
+		t.Fatalf("stored receipt changed: %s, %v", raw, err)
 	}
 }

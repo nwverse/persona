@@ -1192,7 +1192,7 @@ func TestInboxForwardSuspendsUncertainRetry(t *testing.T) {
 			s.todos.todos[task.ID].Agents[0].ReleasedAt = nil
 			s.todos.mu.Unlock()
 			s.forwardInboxToTodos(t.Context())
-			if len(sentToAgent(f)) != before+1 || it.TodoForward == nil || it.TodoForward.SessionID != intent.SessionID {
+			if len(sentToAgent(f)) != before+1 || it.TodoForward == nil || it.TodoForward.SessionID != intent.SessionID.String() {
 				t.Fatal("original destination did not recover")
 			}
 		})
