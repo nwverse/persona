@@ -540,6 +540,11 @@ func TestOutwardWriteCardIsLintedOverEveryVisibleField(t *testing.T) {
 // already running in its conversation, else as taken at once (queued: false); with fail, it fails each with that
 // error (an answer lost in doubt). With queuedLine, the transcript shows the last message sent as a line still queued
 // (Claude Code's queued_command). With hold, each answer waits until hold is closed.
+type relaySendRecord struct {
+	onceID string
+	text   string
+}
+
 type relayHub struct {
 	*autonomyTestHub
 	sent       chan string
@@ -552,6 +557,7 @@ type relayHub struct {
 	mu         sync.Mutex
 	last       string
 	onceIDs    []string // the once_id of each message sent, in order
+	sends      []relaySendRecord
 }
 
 // onceID is the once_id the nth message sent went under ("" before it was sent).
@@ -562,6 +568,29 @@ func (h *relayHub) onceID(n int) string {
 		return ""
 	}
 	return h.onceIDs[n]
+}
+
+// sendRecords returns every assistant send in order, including a repeat of the same OnceID with its regenerated text.
+func (h *relayHub) sendRecords() []relaySendRecord {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.sends)
+}
+
+// waitSendAfter waits for the send record after n existing records, or ctx cancellation.
+func (h *relayHub) waitSendAfter(ctx context.Context, n int) (relaySendRecord, bool) {
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if records := h.sendRecords(); len(records) > n {
+			return records[n], true
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			return relaySendRecord{}, false
+		}
+	}
 }
 
 func (h *relayHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
@@ -578,6 +607,8 @@ func (h *relayHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (j
 			h.last = p.Text
 			repeat = p.OnceID != "" && slices.Contains(h.onceIDs, p.OnceID)
 			h.onceIDs = append(h.onceIDs, p.OnceID)
+			record := relaySendRecord{onceID: p.OnceID, text: p.Text}
+			h.sends = append(h.sends, record)
 			h.mu.Unlock()
 			select {
 			case h.sent <- p.Text:
