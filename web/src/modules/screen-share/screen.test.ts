@@ -18,7 +18,7 @@ describe("the live screen's page", () => {
 
   it("preserves bare anchor fragments without appending equals signs in rest", () => {
     expect(screenTarget("http://hub.example:18660/screen/macbook#display", () => "stored")).toEqual({
-      target: { mid: "macbook", token: "stored", embedded: false, name: "macbook", keep: "", unlock: false },
+      target: { mid: "macbook", token: "stored", embedded: false, name: "macbook", keep: "", unlock: false, retry: true },
       rest: "/screen/macbook#display",
     });
     expect(screenTarget("http://hub.example:18660/screen/macbook#token=t0k&embed=1&display", () => "stored")).toEqual({
@@ -49,11 +49,13 @@ describe("the live screen's page", () => {
     expect(rest).toBe("/screen/macbook");
     expect(screenTarget("http://hub.example/screen/macbook#panel=1&embed=1&token=t", () => "stored").target?.panel).toBeUndefined();
     expect(screenTarget("http://hub.example/screen/macbook", () => "stored").target?.panel).toBeUndefined();
-    // under the panel's workspace tabs (#30419) a dropped connection is tried again; only there
+    // in the panel a dropped connection is tried again only under its workspace tabs (#30419)
     const retry = screenTarget("http://hub.example/screen/macbook#panel=1&retry=1&name=Mac", () => "stored");
     expect(retry.target).toMatchObject({ panel: true, retry: true });
     expect(retry.rest).toBe("/screen/macbook");
-    expect(screenTarget("http://hub.example/screen/macbook#retry=1", () => "stored").target?.retry).toBeUndefined();
+    // a tab of its own always is; an app's web view never
+    expect(screenTarget("http://hub.example/screen/macbook", () => "stored").target?.retry).toBe(true);
+    expect(screenTarget("http://hub.example/screen/macbook#embed=1&token=t&retry=1", () => "stored").target?.retry).toBeUndefined();
   });
 
   // #1322: the app that remembers the Mac's sign-in says so; a browser never does.
@@ -95,7 +97,7 @@ describe("the live screen's page", () => {
   });
 
   it("uses the browser's own token without one", () => {
-    expect(screenTarget("https://hub.example/screen/macbook", () => "stored").target).toEqual({ mid: "macbook", token: "stored", embedded: false, name: "macbook", keep: "", unlock: false });
+    expect(screenTarget("https://hub.example/screen/macbook", () => "stored").target).toEqual({ mid: "macbook", token: "stored", embedded: false, name: "macbook", keep: "", unlock: false, retry: true });
     expect(screenTarget("https://hub.example/inbox#token=x", () => "stored").target).toBeNull();
   });
 
