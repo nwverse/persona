@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/hub/push/headsetalert"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,6 +21,7 @@ type clientMeta struct {
 	Instance       string          `json:"instance"`
 	Platform       string          `json:"platform"`
 	Channel        string          `json:"channel,omitempty"`
+	FormFactor     string          `json:"device_form_factor"`
 	Version        string          `json:"version"`
 	Build          json.RawMessage `json:"build"`
 	ClientProtocol int             `json:"client_protocol"`
@@ -40,6 +42,7 @@ type clientMeta struct {
 func (meta *clientMeta) fillVersion(previous clientMeta) {
 	meta.Platform = cmp.Or(meta.Platform, previous.Platform)
 	meta.Channel = cmp.Or(meta.Channel, previous.Channel)
+	meta.FormFactor = cmp.Or(meta.FormFactor, previous.FormFactor)
 	meta.Version = cmp.Or(meta.Version, previous.Version)
 	meta.ClientProtocol = cmp.Or(meta.ClientProtocol, previous.ClientProtocol)
 	meta.MinHubProtocol = cmp.Or(meta.MinHubProtocol, previous.MinHubProtocol)
@@ -72,6 +75,13 @@ func (c *client) has(feature string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.meta.features[feature]
+}
+
+// isHeadset: an XR headset that reports whether it is worn (hub/push/headsetalert).
+func (c *client) isHeadset() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.meta.features[headsetalert.Feature] && headsetalert.IsHeadset(c.meta.FormFactor)
 }
 
 // wants reports whether the client asked for feature on the WebSocket URL (?features=) or in client_hello: the
@@ -169,15 +179,13 @@ func (h *Hub) onClientHello(c *client, data []byte) {
 	c.meta = msg.clientMeta
 	c.mu.Unlock()
 	ring := h.rememberNotify(c, msg.features)
-	h.mu.Unlock()
 	if osName := strings.TrimSpace(msg.OS.Name); osName != "" && c.device != "" && !strings.HasPrefix(c.device, "pair_") {
-		h.mu.Lock()
-		if h.clientOS == nil {
-			h.clientOS = map[string]string{}
+		putEntry(&h.clientOS, c.device, osName)
+		if c.phonePhysical {
+			h.phoneReadyLocked(c, msg.Platform)
 		}
-		h.clientOS[c.device] = osName
-		h.mu.Unlock()
 	}
+	h.mu.Unlock()
 	// The initial snapshot can precede client_hello. Refresh only affected
 	// lists on a locale change, after releasing the client and hub locks.
 	if lang := c.lang(); lang != wasLang && !c.listMode && (c.role == roleFull || c.role == roleReadOnly) {

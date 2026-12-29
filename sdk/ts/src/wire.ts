@@ -7118,6 +7118,8 @@ export interface ConnectorAction {
    * Empty or any other value: the text as written.
    */
   format?: string;
+  /** Optional canonical outbound message preview for the approval card. */
+  preview?: ApprovalMessagePreview;
 }
 
 /**
@@ -7127,11 +7129,74 @@ export interface ConnectorAction {
 export interface ConnectorDescribeResult {
   action: ConnectorAction;
   summary: string;
+  /** Optional canonical outbound message preview for the approval card. */
+  preview?: ApprovalMessagePreview;
   /**
    * Optional short-lived single-use credential returned only when approval_protocol was negotiated and the
    * extension's own guard checks passed. Ignored unless the hub also authorizes guarded auto-confirm for this call.
    */
   auto_confirm?: ConnectorAutoConfirm;
+}
+
+/**
+ * Canonical preview of the message an outward write sends; all fields are optional and an older hub ignores them.
+ */
+export interface ApprovalMessagePreview {
+  channel?: string;
+  operation?: string;
+  /** Resolved chat, group or DM name when available. */
+  target_name?: string;
+  target_id?: ApprovalMessageTargetID;
+  target_kind?: ApprovalMessageTargetKind;
+  subject?: string;
+  reply_to?: string;
+  reply_preview?: string;
+  mentions?: string[];
+  /** Attachment names when present. */
+  attachments?: string[];
+  sender_key?: string;
+  sender_label?: string;
+  sender_identity?: string;
+  body_format?: string;
+  /** Message body preserving newlines. */
+  body?: string;
+  body_sha256?: string;
+  editable?: boolean;
+  /** True only if body exceeded the transport cap. */
+  truncated?: boolean;
+  truncation_reason?: string;
+  original_runes?: number;
+}
+
+/**
+ * The chat an outward approval message goes to: a conversation_id or a receive_id.
+ */
+export type ApprovalMessageTargetID = string & { readonly __brand: "ApprovalMessageTargetID" };
+/** A ApprovalMessageTargetID from its raw string. */
+export function approvalMessageTargetID(raw: string): ApprovalMessageTargetID {
+  return raw as ApprovalMessageTargetID;
+}
+
+/**
+ * What kind of chat an outward approval message goes to. Empty or unrecognized values decode as unknown and never
+ * reject the whole preview.
+ */
+export type ApprovalMessageTargetKind = "group" | "dm" | "topic";
+export const APPROVAL_MESSAGE_TARGET_KINDS: readonly ApprovalMessageTargetKind[] = ["group", "dm", "topic"];
+
+/** A ApprovalMessageTargetKind this app does not know, kept as it came. */
+export interface UnknownApprovalMessageTargetKind {
+  unknown: string;
+}
+
+/** A raw ApprovalMessageTargetKind: one this app knows, or UnknownApprovalMessageTargetKind with the raw value. */
+export function parseApprovalMessageTargetKind(raw: string): ApprovalMessageTargetKind | UnknownApprovalMessageTargetKind {
+  const known = APPROVAL_MESSAGE_TARGET_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownApprovalMessageTargetKind = { unknown: raw };
+  return unknown;
 }
 
 /**
@@ -9635,6 +9700,8 @@ export interface KBDetail {
   project_mode?: string;
   freshness?: KBProjectFreshness;
   sources?: KBProjectSource[];
+  /** How project summaries update; omitted when they update automatically. */
+  summary_policy?: string;
 }
 
 /**

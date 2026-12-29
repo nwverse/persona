@@ -126,11 +126,12 @@ type Todo struct {
 	DoneReason string     `json:"done_reason,omitempty"`
 	ReopenedAt *time.Time `json:"reopened_at,omitempty"`
 	// CancelledAt: when the task was cancelled; CancelledReason: why it was cancelled (#2272).
-	CancelledAt     *time.Time  `json:"cancelled_at,omitempty"`
-	CancelledReason string      `json:"cancelled_reason,omitempty"`
-	directCancel    bool        // raw DoneBy was db.DoneByCancelled before wire DoneBy rewrite
-	Spaces          []TodoSpace `json:"spaces"`
-	Agents          []TodoAgent `json:"agents"`
+	CancelledAt        *time.Time  `json:"cancelled_at,omitempty"`
+	CancelledReason    string      `json:"cancelled_reason,omitempty"`
+	directCancel       bool        // raw DoneBy was db.DoneByCancelled before wire DoneBy rewrite
+	hasDismissedAgents bool        // soft-unlinked agent rows stripped by formatTodo
+	Spaces             []TodoSpace `json:"spaces"`
+	Agents             []TodoAgent `json:"agents"`
 	// Quiet: a task from the main conversation while assistant.main_tasks_quiet was on (#1731,
 	// docs/assistant/unified-entry.md "Quiet tasks"): no pushes, Live Activity or task badges for its agents; the main
 	// conversation is told instead (quiet.go). Set when it is made, never changed.
@@ -287,7 +288,7 @@ type todoStore interface {
 	ListTodoDecisions(ctx context.Context, todoID string, all bool) ([]db.TodoDecisionRow, error)
 	InsertTodoDecision(ctx context.Context, r db.TodoDecisionRow) (bool, error)
 	CommitTodoAnswer(ctx context.Context, id string, decisions []db.TodoDecisionRow, settings map[string]any, at time.Time) (*db.TodoRow, []db.TodoDecisionRow, error)
-	SetTodoDecisionSupersedes(ctx context.Context, todoID, id, supersedesID string, at time.Time) (*db.TodoDecisionRow, error)
+	SetTodoDecisionSupersedes(ctx context.Context, todoID, id, supersedesID string, at time.Time) (*db.TodoDecisionRow, time.Time, error)
 	ReportConcern(ctx context.Context, r db.TodoDecisionRow, reason string) (*db.TodoRow, bool, error)
 	ListTodoThreads(ctx context.Context) (map[string]db.TodoThread, error)
 	SetTodoThread(ctx context.Context, todoID string, th db.TodoThread, at time.Time) error
@@ -351,8 +352,9 @@ type todoBook struct {
 	tokens   map[string]*tokenSync // by machine (todo_sessions.go)
 	linked   map[[2]string]string  // the links the marks were last synced for: todo id and title, by agent
 
-	titling   sync.WaitGroup // the model naming tasks' todos (todo_titles.go)
-	taskFiles taskFileBook   // files handed over by each task (task_files.go)
+	titling      sync.WaitGroup            // the model naming tasks' todos (todo_titles.go)
+	taskFiles    taskFileBook              // files handed over by each task (task_files.go)
+	deliverables taskapp.DeliverableFlight // coalesces concurrent deliverable transcript reads by task snapshot
 
 	// reporting are the todos whose report back to their source is waiting for the outcome (todo_source.go).
 	reportMu  sync.Mutex
@@ -1100,14 +1102,8 @@ func copyTodoLocked(t *Todo) Todo {
 
 // formatTodo is a todo as the apps get it: no dismissed agents, the active ones first (newest link first), then those
 // that worked for it (latest released first).
-func formatTodo(t Todo) Todo {
-	return formatTodoWithSupervision(t, t.Supervision.view())
-}
-
-// formatOwnedTodo formats a snapshot from copyTodoLocked, taking ownership of its supervision ledger.
-func formatOwnedTodo(t Todo) Todo {
-	return formatTodoWithSupervision(t, t.Supervision)
-}
+func formatTodo(t Todo) Todo      { return formatTodoWithSupervision(t, t.Supervision.view()) }
+func formatOwnedTodo(t Todo) Todo { return formatTodoWithSupervision(t, t.Supervision) }
 
 func formatTodoWithSupervision(t Todo, supervision *Supervision) Todo {
 	out := t
@@ -1145,7 +1141,7 @@ func formatTodoWithSupervision(t Todo, supervision *Supervision) Todo {
 		out.Spaces = []TodoSpace{}
 	}
 	// Dismissed rows are not returned by the API (#762)
-	out.Agents = todolist.OrderAgents(t.Agents, func(a TodoAgent) bool { return a.DismissedAt != nil },
+	out.Agents, out.hasDismissedAgents = todolist.OrderAgentsWithDismissed(t.Agents, func(a TodoAgent) bool { return a.DismissedAt != nil },
 		func(a TodoAgent) time.Time { return a.LinkedAt }, func(a TodoAgent) *time.Time { return a.ReleasedAt })
 	out.Supervision = supervision
 	if out.Supervision != nil && out.Supervision.State == reviewNeedsUser && triageReviewState(out) != reviewNeedsUser {
@@ -2686,9 +2682,7 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 				if agent != "" {
 					target.Agents[i].Agent = agent
 				}
-				if startError != "" {
-					target.Agents[i].StartError = startError
-				}
+				target.Agents[i].StartError = startError
 				found = true
 				break
 			}

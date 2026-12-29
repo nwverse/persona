@@ -428,7 +428,20 @@ def _markdown(rich):
                     out += piece
             return out if out.endswith("\n") else out + "\n"
         if tag == 30:  # CODE
-            return _inline_code(_string(prop, 1) if prop else "") + render_children()
+            own = _string(prop, 1) if prop else ""
+            if own or not children:
+                return _inline_code(own) + render_children()
+            code_parts = []
+            for child in children:
+                if child in seen or child not in dictionary:
+                    continue
+                target = dictionary[child]
+                if isinstance(target, dict) and target.get("tag") == 1 and not target.get("childIds"):
+                    seen.add(child)
+                    code_parts.append(_string(target.get("property"), 1))
+                else:
+                    code_parts.append(render(child, depth))
+            return _inline_code("".join(code_parts))
         if tag == 31:  # CODE_BLOCK
             # A fence is only a fence at the start of a line, including when the preceding element was plain text.
             return "\n" + _code_block(_string(prop, 1) if prop else "") + "\n\n" + render_children()
@@ -479,7 +492,7 @@ def _markdown(rich):
         if not piece:
             continue
         tag = dictionary[key].get("tag")
-        if previous_tag == _PARAGRAPH and tag == _MARKDOWN_TAG and piece.startswith("\n"):
+        if previous_tag in (_PARAGRAPH, 29) and tag == _MARKDOWN_TAG and piece.startswith("\n"):
             piece = piece[1:]
         pieces.append(piece)
         previous_tag = tag
@@ -511,6 +524,57 @@ def _clean_id(value):
     return "" if s == "0" else s
 
 
+def _positive_int(value):
+    if isinstance(value, bool):
+        return 0
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
+def _meta_text(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _video_cover(data):
+    """A video message's cover picture: the best image variant Feishu carries."""
+    image = data.get("image") if isinstance(data.get("image"), dict) else {}
+    for name in ("cover", "origin", "thumbnail"):
+        variant = image.get(name) if isinstance(image.get(name), dict) else {}
+        if variant.get("key"):
+            return variant
+    if image.get("key") or image.get("imageKey"):
+        return {"key": image.get("key") or image.get("imageKey"),
+                "width": image.get("width"), "height": image.get("height")}
+    return {}
+
+
+def _media_entry(kind, name, data, key):
+    """One inbound media entry: the resource key and the metadata Feishu provides, without empty fields."""
+    out = {"kind": kind}
+    if name is not None:
+        out["name"] = _meta_text(name)
+    if key:
+        out["key"] = key
+    for field, source in (("size", "size"), ("mime", "mime"), ("duration_ms", "duration")):
+        if field == "mime":
+            value = _meta_text(data.get(source))
+        else:
+            value = _positive_int(data.get(source))
+        if value:
+            out[field] = value
+    if kind == "video":
+        cover = _video_cover(data)
+        if cover.get("key"):
+            out["cover"] = cover["key"]
+            width, height = _positive_int(cover.get("width")), _positive_int(cover.get("height"))
+            if width and height:
+                out["cover_width"], out["cover_height"] = width, height
+    return out
+
+
 def normalize(msg, extract_key):
     """A message of LarkAgentX's, live or from history, as the connector keeps it. Pure, for the tests."""
     msg_type = msg.get("msg_type") or 0
@@ -518,6 +582,9 @@ def normalize(msg, extract_key):
     data = msg.get("content_data") or {}
     key = extract_key(msg_type, data) if isinstance(data, dict) else ""
     text = msg.get("content") or ""
+    if key and name in ("FILE", "AUDIO", "MEDIA") and isinstance(text, str):
+        # LarkAgentX's summary of these messages ends with `key=<resource key>`; keep the key out of the text.
+        text = re.sub(r",\s*key=%s(?=[)\s]|$)" % re.escape(key), "", text)
     if name == "CARD" and isinstance(data, dict):
         from .cards import summary
         text = summary(data, text)
@@ -541,11 +608,11 @@ def normalize(msg, extract_key):
     if name in ("IMAGE", "STICKER") and key:
         media = [{"kind": name.lower(), "key": key}]
     elif name == "FILE":
-        media = [{"kind": "file", "name": data.get("name") or ""}]
+        media = [_media_entry("file", data.get("name") or "", data, key)]
     elif name == "MEDIA":
-        media = [{"kind": "video", "name": data.get("name") or ""}]
+        media = [_media_entry("video", data.get("name") or "", data, key)]
     elif name == "AUDIO":
-        media = [{"kind": "voice"}]
+        media = [_media_entry("voice", None, data, key)]
     at = float(msg.get("create_time") or 0)
     if at > 1e12:
         at /= 1000
@@ -911,6 +978,21 @@ def _pulled_messages(response):
             if value is not None:
                 items.append(_message_dict(value))
     return items
+
+
+def _int_value(value):
+    """A calendar timestamp or limit as an int; bools and non-numbers count as zero."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, float):
+        try:
+            return int(value)
+        except (OverflowError, ValueError):
+            return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 def _i18n_text(value):
@@ -2034,6 +2116,74 @@ class RealBackend:
         resp = self._api_call("usearch.UniversalSearchRequest", req)
         return parse_doc_search_response(resp, req.get("header"))
 
+    def calendar_events(self, start, end, limit=100, order="oldest"):
+        """The account's busy calendar events overlapping [start, end), oldest first (or newest first).
+
+        calendars.ListCalendarListRequest names every calendar the account can see (shared and subscribed ones too),
+        paged with syncToken/requireMore. calendarevents.QueryInstanceRequest answers the instances overlapping the
+        window and, in `events`, the event each instance belongs to; an instance's own times are the occurrence's,
+        unlike a recurring event's series start. Deleted, free and untitled entries are left out.
+        """
+        calendar_ids, names, sync_token = [], {}, ""
+        for _ in range(10):
+            params = {"syncToken": sync_token} if sync_token else {}
+            resp = self._api_call("calendars.ListCalendarListRequest", params) or {}
+            for cal in resp.get("calendars") or []:
+                if not isinstance(cal, dict) or cal.get("isDeleted"):
+                    continue
+                calendar_id = str(cal.get("id") or "")
+                if not calendar_id or calendar_id in names:
+                    continue
+                calendar_ids.append(calendar_id)
+                names[calendar_id] = str(cal.get("summary") or "").strip()
+            token = str(resp.get("syncToken") or "")
+            if not resp.get("requireMore") or not token or token == sync_token:
+                break
+            sync_token = token
+        if not calendar_ids:
+            return []
+        resp = self._api_call("calendarevents.QueryInstanceRequest", {
+            "calendarIds": calendar_ids,
+            "startTime": int(start),
+            "endTime": int(end),
+            "needsBriefEvents": True,
+        }) or {}
+        events = resp.get("events") or {}
+        if isinstance(events, list):
+            events = {str(e.get("id") or e.get("eventRefId") or ""): e for e in events if isinstance(e, dict)}
+        instances = resp.get("calendarEventInstance") or []
+        if isinstance(instances, dict):
+            instances = list(instances.values())
+        out = []
+        for inst in instances:
+            if not isinstance(inst, dict):
+                continue
+            event = events.get(str(inst.get("eventRefId") or "")) or {}
+            if not isinstance(event, dict) or event.get("isDeleted") or event.get("isFree"):
+                continue
+            title = str(event.get("summary") or "").strip()
+            begin = _int_value(inst.get("beginTime"))
+            instance_id = str(inst.get("id") or "")
+            if not title or not begin or not instance_id:
+                continue
+            calendar_id = str(inst.get("calendarId") or event.get("calendarId") or "")
+            out.append({
+                "id": instance_id,
+                "ref": str(inst.get("eventRefId") or ""),
+                "calendar_id": calendar_id,
+                "calendar": names.get(calendar_id, ""),
+                "title": title,
+                "start": begin,
+                "end": _int_value(inst.get("endTime")) or _int_value(event.get("end")),
+                "all_day": bool(event.get("isAllDay")),
+                "url": str(event.get("url") or ""),
+            })
+        out.sort(key=lambda e: e["start"], reverse=(order == "newest"))
+        try:
+            limit = max(0, int(limit))
+        except (TypeError, ValueError):
+            limit = 100
+        return out[:limit]
     def doc_titles(self, urls):
         """Titles of Feishu document links: {url: title}. Unknown or unreadable links are left out; a failure is an
         empty map, never an error."""
@@ -2379,11 +2529,13 @@ class RealBackend:
             scope = "group"
         proof = {"scope": scope, "name": info.get("name") or ""}
         # Only a regular group or a direct chat can receive a plain cross-connector post.
-        if scope != "unknown" and info.get("openChatId"):
+        if scope != "unknown":
             from .feed import classify_chat
             chat_kind, _, topic = classify_chat(info)
             if chat_kind in ("dm", "group") and not topic and info.get("chatMode") in (None, 0, 1, "0", "1", "DEFAULT"):
-                proof["open_chat_id"] = info["openChatId"]
+                proof["plain_chat"] = True
+                if info.get("openChatId"):
+                    proof["open_chat_id"] = info["openChatId"]
         return proof
 
     def outbound_user_dm(self, user):
@@ -3343,7 +3495,6 @@ _INLINE_RE = re.compile(
     r"|(?<![A-Za-z0-9_])_(?P<italic_under>[^\s_\n](?:[^_\n]*[^\s_\n])?)_(?![A-Za-z0-9_])"
     r"|~~(?P<strike>[^\s~\n](?:[^~\n]*[^\s~\n])?)~~"
 )
-_INLINE_CODE_STYLE = {"backgroundColor": "#eff0f1", "color": "#1f2329"}
 
 
 def _is_fence_open(line):
@@ -3804,7 +3955,8 @@ def _rich_text_emitters(req, L, ids, as_post=False):
         element = rich.elements.dictionary[element_id]
         element.tag = tag
         # Feishu's server-side proto2 schema requires RichTextElement.property to be present on the wire even when
-        # the serialized property message is empty (e.g. ParagraphProperty) or a MARKDOWN(49) payload.
+        # the serialized property message is empty (e.g. ParagraphProperty, QuoteProperty, CodeProperty) or a
+        # MARKDOWN(49) payload.
         if prop_bytes is not None:
             element.property = prop_bytes
         if style:
@@ -3849,11 +4001,13 @@ def _rich_text_emitters(req, L, ids, as_post=False):
                 top=top,
             )
         if kind == "code":
-            return add_element(1, rte.TextProperty(content=node[1]).SerializeToString(), style=_INLINE_CODE_STYLE, top=top)
+            child_id = add_element(1, rte.TextProperty(content=node[1]).SerializeToString(), top=False)
+            return add_element(30, rte.CodeProperty().SerializeToString(), child_ids=[child_id], top=top)
         if kind == "badge":
             return add_element(1, rte.TextProperty(content=node[1]).SerializeToString(), style=_BADGE_TONES[node[2]], top=top)
         if kind == "styled":
             st = {}
+            has_code = False
             for name in node[2]:
                 if name == "bold":
                     st["fontWeight"] = "bold"
@@ -3864,13 +4018,16 @@ def _rich_text_emitters(req, L, ids, as_post=False):
                 elif name == "lineThrough":
                     st["textDecoration"] = "lineThrough"
                 elif name == "code":
-                    st.update(_INLINE_CODE_STYLE)
+                    has_code = True
+            if has_code:
+                child_id = add_element(1, rte.TextProperty(content=node[1]).SerializeToString(), style=st or None, top=False)
+                return add_element(30, rte.CodeProperty().SerializeToString(), child_ids=[child_id], top=top)
             return add_element(1, rte.TextProperty(content=node[1]).SerializeToString(), style=st or None, top=top)
         if kind == "link":
             label, url = node[1], node[2]
             styles = {"bold": {"fontWeight": "bold"}, "italic": {"fontStyle": "italic"},
                       "bold_italic": {"fontWeight": "bold", "fontStyle": "italic"},
-                      "strike": {"textDecoration": "lineThrough"}, "code": _INLINE_CODE_STYLE}
+                      "strike": {"textDecoration": "lineThrough"}}
             style = styles.get(node[3]) if len(node) > 3 else None
             eid = add_element(6, rte.AnchorProperty(href=url, content=label, textContent=label).SerializeToString(),
                               style=style, top=top)
@@ -3965,13 +4122,17 @@ def _populate_markdown_rich_text(req, text, mentions, inner_text, L, ids, at_all
         flush_separator_for_p()
         prev_p_id = wrap_paragraph(nodes, top=True)
 
+    def emit_quote(nodes):
+        nonlocal prev_p_id
+        flush_separator_for_p()
+        p_id = wrap_paragraph(nodes, top=False)
+        add_element(29, rte.QuoteProperty().SerializeToString(), child_ids=[p_id], top=True)
+        prev_p_id = None
+
     def render_mention_line(line):
         hm = _HEADING_RE.match(line)
         if hm:
             return parse_inline(hm.group(1), default_style="bold")
-        qm = _QUOTE_RE.match(line)
-        if qm:
-            return [("text", "> ")] + parse_inline(qm.group(1))
         if not _HR_RE.match(line):
             um = _UL_RE.match(line)
             if um:
@@ -4011,7 +4172,11 @@ def _populate_markdown_rich_text(req, text, mentions, inner_text, L, ids, at_all
             i = j
             continue
         if _line_has_mention(line, mention_re):
-            emit_p(render_mention_line(line))
+            qm = _QUOTE_RE.match(line)
+            if qm:
+                emit_quote(parse_inline(qm.group(1)))
+            else:
+                emit_p(render_mention_line(line))
         else:
             md_lines.append(line)
         i += 1

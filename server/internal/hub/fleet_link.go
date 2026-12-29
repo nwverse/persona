@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/push/headsetalert"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -26,26 +27,16 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// What comes from the nodes is the manager's (internal/assistant fleet_*.go; docs/server/machines.md "Who handles computer events"):
-// the interactions, each Agent's state, which pushes go and when, the Live Activity's content, the nodes' MCP tools,
-// the machines' monitoring. The hub shows and delivers what it reports:
-//
-//   - fleet.sessions: a machine's session list as the apps get it — kept on the machine (its sessions), sent to the
-//     apps (broadcastSessions), answered on GET /api/v1/sessions;
-//   - fleet.interaction / fleet.interaction_resolved / fleet.interactions: the pending interactions, kept here,
-//     sent to the apps, answered on GET /api/v1/interactions and to a connecting app;
-//   - fleet.live: the Live Activity's content and the island's numbers (liveactivity.go pushes it per device);
-//   - notify.request: a push to deliver (push_send.go, notifyws.go): which devices take it is each device's settings.
-//
-// What is kept stays while the manager is away (the apps see the last of it); answers to the cards need it (the
-// relayed routes answer 503 assistant_offline). The hub tells it what of the apps it needs (fleet.clients, fleet.seen,
-// fleet.mutes), and still runs the phone's tools, the connectors', Cua's and ego's for it (app.call phone, hub).
+// Fleet events from nodes are owned by the manager (internal/assistant fleet_*.go; docs/server/machines.md).
+// The hub caches and delivers what the manager reports (fleet.sessions, fleet.archived, fleet.interaction*,
+// fleet.live, notify.request) and notifies the manager of app state (fleet.clients, fleet.seen, fleet.mutes).
 
 // fleetCache is what the manager last told of the interactions and the fleet.
 type fleetCache struct {
 	told        extsocket.ToldBook // the to-dos extensions may be told of by name, with a lock of its own (extension_private.go)
 	mu          sync.Mutex
 	cards       sessioncache.PendingCards
+	headsets    headsetalert.Arbiter[*client]       // the cards leased to a worn headset; has a lock of its own
 	muted       map[string][]string                 // machine → its sessions whose pushes are off, as the manager said
 	live        *assistantwire.FleetLive            // the assistant's
 	lives       map[string]*assistantwire.FleetLive // the other managers' (manager_state.go)
@@ -66,6 +57,7 @@ type fleetCache struct {
 // classifier to inspect. Pass their display-only identity explicitly so both
 // live delivery and event-log replay retain the approval_mirrors capability fence.
 func (h *Hub) broadcastInteractionResolved(ix proto.Interaction, event proto.InteractionResolvedEvent) {
+	h.reported.headsets.End(ix.ID, ix.CreatedAt)
 	b, err := json.Marshal(event)
 	if err != nil {
 		return
@@ -77,18 +69,8 @@ func (h *Hub) broadcastInteractionResolved(ix proto.Interaction, event proto.Int
 func init() {
 	handleBusEvent(assistantwire.EventFleetSessions, (*Hub).busFleetSessions)
 	handleBusEvent(assistantwire.EventFleetSessionsPatch, (*Hub).busFleetSessionsPatch)
-	// A machine's archived rows told apart from its list (assistantwire.Hello.ArchivedApart, #6836): kept for lookups
-	// by session only. They change nothing the apps get, so nothing is pushed.
-	handleBusEvent(assistantwire.EventFleetArchived, func(h *Hub, c *busConn, params json.RawMessage) {
-		var p assistantwire.FleetArchived
-		if json.Unmarshal(params, &p) != nil || h.ownsMachine(c, string(p.MachineID)) != nil {
-			return
-		}
-		if m := h.localMachine(string(p.MachineID)); m != nil {
-			m.setArchivedList(c.managerID(), p.Sessions, p.Incomplete)
-			h.listCache.RecentStarts().ReconcileListed(m.cfg.ID, p.Sessions)
-		}
-	})
+	handleBusEvent(assistantwire.EventFleetArchived, (*Hub).busFleetArchived)
+	handleBusEvent(assistantwire.EventFleetArchivedPatch, (*Hub).busFleetArchivedPatch)
 	handleBusEvent(assistantwire.EventFleetInteraction, func(h *Hub, c *busConn, params json.RawMessage) {
 		var p assistantwire.FleetInteraction
 		if json.Unmarshal(params, &p) != nil || p.Interaction.ID == "" || sessioncache.ReservedOriginal(p.Interaction) {
@@ -846,6 +828,7 @@ func (h *Hub) fleetRoutesRelayed(api *http.ServeMux) {
 			p := principalOf(r.Context())
 			return httpauth.Principal{ID: p.ID, Role: p.Role}
 		},
+		Spoken:                          func(r *http.Request, body []byte) bool { return h.spoken(principalOf(r.Context()), r, body) },
 		HandoffGate:                     h.handoffGate,
 		ArtifactInteractionGate:         h.artifactInteractionGate,
 		AnswerOnly:                      answerOnly,
@@ -1079,7 +1062,7 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 		if assistantwire.PushLinkOK(n.Link) {
 			policy.link = n.Link // anything else is dropped: the push opens what it would without one
 		}
-		o := h.notifyDoneUnder(from, "assistant", n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, wants, managerPushCollapseID(from, n.ID),
+		o := h.notifyDoneUnder(from, "assistant", n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, wants, pushburst.ManagerCollapseID(from, n.ID),
 			pushburst.RecordingID(n.RecordingID), policy)
 		out = &o
 	case assistantwire.NotifyDone:

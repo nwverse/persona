@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { defineConfig, minify, normalizePath, type Logger, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import { brotliCopies, earlyCatalogBytes, EARLY_CATALOG_BUDGET, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes, IDLE_TIER_BUDGET, idleImports, bootFiles, localeDirs, preloadAfterBase, preloadScript, standalonePages, startupGaps, startupSurplus, stylesheetScript, type PreloadFiles } from "./src/startup-preload";
+import { afterPaintFiles, brotliCopies, chatSlotModules, earlyCatalogBytes, EARLY_CATALOG_BUDGET, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes, IDLE_TIER_BUDGET, idleImports, bootFiles, localeDirs, preloadAfterBase, preloadScript, standalonePages, STARTUP_AFTER_PAINT, startupGaps, startupSurplus, stylesheetScript, type PreloadFiles } from "./src/startup-preload";
 import { codeSplitting } from "./src/chunk-groups";
 import { preloadLists } from "./src/preload-lists";
 import { firstScreenCss, FRAMES } from "./src/first-screen-css";
@@ -113,9 +113,11 @@ function startupPreload(idle: Set<string>): Plugin {
   let coalescedFiles: string[] = []; // post-paint coalesced chunks (chat-rare) that also get .br copies
   let earlyCatalogs: [string, string][] = [];
   let idleFiles: string[] = []; // their files beyond the first screen's, set by transformIndexHtml
-  // What src/views/after-paint.tsx loads (app-after-render.ts asks for it right after the first render): the service
-  // worker keeps its files with the shell (src/lib/sw-routes.ts afterPaintTag), so a page opened offline has them too.
+  // Lazy chunks `/` loads right after its first render (views/after-paint.tsx, startup lazy entries, and chat-slot
+  // feature modules): the service worker keeps them with the shell (src/lib/sw-routes.ts afterPaintTag) so a kept
+  // shell opens `/` offline or with static assets unreachable (#48635).
   const afterPaint = new Set<string>();
+  const chatSlotCode = new Set<string>();
   let partCss: { file: string; whole: string; css: string } | undefined; // the first screen's part of the stylesheet
   let logger: Logger | undefined;
   return {
@@ -143,9 +145,24 @@ function startupPreload(idle: Set<string>): Plugin {
       if (!building || error) return;
       // read from the module graph, so it holds however the imports are written, and anew on every build
       afterPaint.clear();
+      chatSlotCode.clear();
+      const slotDescriptors = CORE_ONLY ? [] : chatSlotModules().map((id) => `/src/modules/${id}/module.ts`);
       for (const id of this.getModuleIds()) {
-        if (id.endsWith(AFTER_PAINT)) for (const target of this.getModuleInfo(id)?.dynamicallyImportedIds ?? []) afterPaint.add(target);
+        if (id.endsWith(AFTER_PAINT)) {
+          for (const target of this.getModuleInfo(id)?.dynamicallyImportedIds ?? []) afterPaint.add(target);
+        }
+        if (slotDescriptors.some((suffix) => id.endsWith(suffix))) {
+          for (const target of this.getModuleInfo(id)?.dynamicallyImportedIds ?? []) {
+            afterPaint.add(target);
+            if (!target.startsWith("\0i18n-catalog:")) chatSlotCode.add(target);
+          }
+        }
       }
+      if (slotDescriptors.length) {
+        afterPaint.add(MODULE_CODE);
+        chatSlotCode.add(MODULE_CODE);
+      }
+      for (const id of STARTUP_AFTER_PAINT_IDS) afterPaint.add(id);
       for (const id of earlyEntryIds) {
         if (!this.getModuleInfo(id)?.dynamicImporters.length) {
           this.error(`startup-preload: ${id} is no longer a lazy entry; remove it from src/i18n/early-entries.json`);
@@ -265,7 +282,12 @@ function startupPreload(idle: Set<string>): Plugin {
         }
         const early = new Set(group([...earlyEntryIds].map(find), new Set(first)));
         earlyFiles = [...early];
-        const earlyGaps = startupGaps(chunks.filter((c) => early.has(c.fileName)).map((c) => c.code), keys, [...startupKeys, ...earlyEntries(meta("en"))]);
+        const chatSlotFiles = new Set(afterPaintFiles(chatSlotCode, chunks, first));
+        const earlyGaps = startupGaps(
+          chunks.filter((c) => early.has(c.fileName) || chatSlotFiles.has(c.fileName)).map((c) => c.code),
+          keys,
+          [...startupKeys, ...earlyEntries(meta("en"))],
+        );
         if (earlyGaps.length) {
           throw new Error(`startup-preload: the main conversation's early entries read ${earlyGaps.join(", ")} before the rest of the catalog is in: add them to src/i18n/early-namespaces.json (a key there takes every key that begins with it, a namespace all of it)`);
         }
@@ -338,7 +360,8 @@ function startupPreload(idle: Set<string>): Plugin {
         // which cannot start offline without them
         const boot = bootFiles(ctx.chunk, chunks, new Set([...entry, ...shared, ...files.app]), Object.values(earlyCatalogFiles));
         if (boot.length) html = html.replace("</head>", () => `${bootTag(boot)}</head>`);
-        const later = group([...afterPaint].map(find), new Set([...first, ...startup]));
+        const cachedUpFront = new Set([...entry, ...shared, ...files.app, ...own, ...Object.values(files.catalogs), ...Object.values(earlyCatalogFiles), file, ...boot]);
+        const later = afterPaintFiles(afterPaint, chunks, cachedUpFront);
         if (later.length) html = html.replace("</head>", () => `${afterPaintTag(later)}</head>`);
         return {
           html: preloadAfterBase(html, await compact(preloadScript(files, { earlyAssistant: true }))),
@@ -402,6 +425,8 @@ const IDLE_PAGES = new Set<string>();
 // The module whose lazy imports app-after-render.ts asks for right after the first render (startupPreload keeps their
 // files with the service worker's shell).
 const AFTER_PAINT = "/src/views/after-paint.tsx";
+const MODULE_CODE = src("core/module-code.ts");
+const STARTUP_AFTER_PAINT_IDS = STARTUP_AFTER_PAINT.map(src);
 // Heavy or Markdown-parser early entries that stay in their own chunks rather than coalescing into chat-early.
 const HEAVY_EARLY_EXCLUDES = [
   src("ui/Markdown.tsx"),
@@ -440,6 +465,51 @@ const CHAT_RARE_ROOTS = [
   "views/chat/SourceMessage.tsx",
   "views/ConversationGroupEditor.tsx",
 ].map(src);
+
+// Heavy or isolated modules that must never be absorbed into (or statically pulled by) lightweight shared buckets.
+const SHARED_HEAVY_RE = /\/node_modules\/|\/src\/(?:admin\/|lib\/(?:html-runtime|sentry|lowlight|markdown-|mermaid-|code-view|password|pptx|video-compress|selection-snapshot|ui-placements-)|ui\/(?:Markdown|markdown-|stream\/|HtmlCard|AssistantCard|model-panel\/)|views\/extensions\/(?:ViewMarkdown|CodeViews|DiffReview|ExtensionWebBundleHost)|views\/settings-v2\/(?:interface-layout-|layout-workbench\/)|views\/tasks\/TaskDetailView|views\/session\/files\/(?:FileView|FilesPanel)|views\/session\/terminal\/TerminalPanel|views\/inbox\/LarkThread|modules\/recording\/MeetingsPage)/;
+const LIB_AGENTS_RE = /\/src\/lib\/(?:agent|session|launcher|model|worktree|terminal|runtime|execution|provider|quota|usage|agy|codex|claude|paseo|opencode|herdr|engine|permission)[^/]*\.tsx?$/;
+const LIB_CHAT_RE = /\/src\/lib\/(?:conversation|chat|assistant|reply|rewind|comment|handoff|forward|tool|approval|answer|background|card|stream|transcript|message|turn|context|composer|attachment|prompt|starred|pinned|draft|fold|quote|timeline|mention|voice)[^/]*\.tsx?$/;
+const LIB_WORK_RE = /\/src\/lib\/(?:task|todo|inbox|lark|mail|routine|schedule|brief|review|subscription|capture|direction|meeting|recap|alarm)[^/]*\.tsx?$/;
+const LIB_PLATFORM_RE = /\/src\/lib\/(?:machine|extension|settings|workspace|file|git|diff|code|knowledge|kb|memory|space|share|link|dev|hub|node|plugin|mcp|auth|ssh|cloud|update|mirror|backup|deploy|diagnostic|browser|desktop|push)[^/]*\.tsx?$/;
+const LIB_COMMON_RE = /\/src\/(?:lib\/[^/]+\.tsx?$|lib\/configuration\/|lib\/rum\/|core\/|i18n\/|text-lookup\/)/;
+const MODULE_SHARED_RE = /\/src\/modules\/([^/]+)\//;
+
+function matchDomainViewShared(id: string): string | null {
+  const mod = MODULE_SHARED_RE.exec(id);
+  if (mod) return `module-${mod[1]}-shared`;
+  if (id.includes("/src/views/settings/") || id.includes("/src/views/settings-v2/") || id.includes("/src/lib/settings/")) return "views-settings-shared";
+  if (id.includes("/src/views/assistant/")) return "views-assistant-shared";
+  if (id.includes("/src/views/agents/")) return "views-agents-shared";
+  if (id.includes("/src/views/machines/")) return "views-machines-shared";
+  if (id.includes("/src/views/session/")) return "views-session-shared";
+  if (id.includes("/src/views/tasks/") || id.includes("/src/features/tasks/") || id.includes("/src/views/todos/")) return "views-tasks-shared";
+  if (id.includes("/src/views/inbox/") || id.includes("/src/views/messages/")) return "views-inbox-shared";
+  if (id.includes("/src/views/knowledge/")) return "views-knowledge-shared";
+  if (id.includes("/src/views/extensions/")) return "views-extensions-shared";
+  if (id.includes("/src/views/link/") || id.includes("/src/views/spaces/") || id.includes("/src/views/terminal/")) return "views-workspace-shared";
+  if (id.includes("/src/features/external-sources/")) return "external-sources-shared";
+  if (id.includes("/src/sharing/")) return "sharing-shared";
+  if (id.includes("/src/pages/")) return "pages-shared";
+  return null;
+}
+
+const SHARED_STRICT_PROTECTED_ROOTS = [
+  src("lib/pwa.ts"),
+  src("lib/back-close.ts"),
+  src("lib/error-reports-start.ts"),
+  ...(CORE_ONLY ? [] : standalonePages().map((p) => src(`modules/${p.module}/standalone.tsx`))),
+];
+const SHARED_PROTECTED_ROOTS = [
+  ...earlyEntryIds,
+  ...STARTUP_AFTER_PAINT_IDS,
+  MODULE_CODE,
+  src("views/after-paint.tsx"),
+];
+const SHARED_PROTECTED_DYNAMIC_ROOTS = [
+  src("views/after-paint.tsx"),
+  ...(CORE_ONLY ? [] : chatSlotModules().map((id) => src(`modules/${id}/module.ts`))),
+];
 
 export default defineConfig({
   // Under Vitest the catalogs reach the tests' module runner as files it reads (web/i18n-catalogs.ts, the file form).
@@ -543,9 +613,62 @@ export default defineConfig({
             "chat-early": { roots: CHAT_EARLY_ROOTS, excludeRoots: HEAVY_EARLY_EXCLUDES },
             "chat-rare": { roots: CHAT_RARE_ROOTS, excludeRoots: [...earlyEntryIds] },
           },
+          sharedExcludes: {
+            strictProtectedRoots: SHARED_STRICT_PROTECTED_ROOTS,
+            protectedRoots: SHARED_PROTECTED_ROOTS,
+            protectedDynamicRoots: SHARED_PROTECTED_DYNAMIC_ROOTS,
+            heavyIds: HEAVY_EARLY_EXCLUDES,
+            heavyTest: (id) => SHARED_HEAVY_RE.test(id) || markdownParser.test(id),
+          },
+          sharedTiers: [
+            // Tiers 0-1: non-heavy static helpers already inside `earlyEntryIds` (loaded with client-early and cached
+            // right after first paint, so later routes reuse them in 2 chunks instead of ~150 tiny files).
+            {
+              onlyWithinRoots: [...earlyEntryIds],
+              match: (id) => (/\/src\/(?:lib|core|i18n|text-lookup)\//.test(id) ? "early-lib-shared" : null),
+            },
+            {
+              onlyWithinRoots: [...earlyEntryIds],
+              match: (id) => (/\/src\/(?:ui|views|features|modules|sharing|pages)\//.test(id) ? "early-ui-shared" : null),
+              allowGroups: ["parts", "image-fit", "agent-embed"],
+            },
+            // Tier 2: pure leaf utility helpers beyond early (zero UI or heavy dependencies).
+            {
+              match: (id) => (LIB_COMMON_RE.test(id) && !LIB_AGENTS_RE.test(id) && !LIB_CHAT_RE.test(id) && !LIB_WORK_RE.test(id) && !LIB_PLATFORM_RE.test(id) ? "lib-common-shared" : null),
+            },
+            // Tiers 3-6: domain-scoped lib helpers ordered along their dependency DAG.
+            { match: (id) => (LIB_PLATFORM_RE.test(id) ? "lib-platform-shared" : null) },
+            { match: (id) => (LIB_AGENTS_RE.test(id) ? "lib-agents-shared" : null) },
+            { match: (id) => (LIB_CHAT_RE.test(id) ? "lib-chat-shared" : null) },
+            { match: (id) => (LIB_WORK_RE.test(id) ? "lib-work-shared" : null) },
+            // Tier 7: lightweight shared UI primitives.
+            {
+              match: (id) => (id.includes("/src/ui/") ? "ui-shared" : null),
+              allowGroups: ["parts", "image-fit", "agent-embed"],
+            },
+            // Tier 8: shared chat subcomponents.
+            {
+              match: (id) => (id.includes("/src/views/chat/") ? "views-chat-shared" : null),
+              allowGroups: ["parts", "image-fit", "agent-embed"],
+            },
+            // Tier 9: cross-view shell helpers (top-level views/*.tsx and views/shell/*).
+            {
+              match: (id) => (/\/src\/views\/(?:[^/]+\.tsx?$|shell\/)/.test(id) ? "views-shell-shared" : null),
+              allowGroups: ["parts", "image-fit", "agent-embed"],
+            },
+            // Tier 10: domain view & per-module shared helpers.
+            {
+              match: matchDomainViewShared,
+              allowGroups: ["parts", "image-fit", "agent-embed"],
+            },
+          ],
         }),
         assetFileNames: (asset) => ((asset.names ?? []).some((n) => n.startsWith("admin")) ? "admin/assets/[name]-[hash][extname]" : "assets/[name]-[hash][extname]"),
       },
     },
   },
+  // Module workers (all workers in src/ use `{ type: "module" }` or AudioWorklet) emit ES chunks so dynamic
+  // `import()` calls inside `markdown.worker.ts` (KaTeX, mhchem, core/extended highlight grammars, rehype-highlight)
+  // load on demand instead of inlining into one monolithic worker bundle.
+  worker: { format: "es" },
 });
