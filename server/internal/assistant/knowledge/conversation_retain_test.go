@@ -248,7 +248,7 @@ func TestConversationLongHistoryProgress(t *testing.T) {
 		w := kbwire.ConversationWindow{End: start}
 		for i := start.After + 1; i <= min(count, start.After+12); i++ {
 			w.End.After = i
-			w.Lines = append(w.Lines, kbwire.ConversationLine{At: time.Unix(int64(i), 0), ID: fmt.Sprint(i), Text: strings.Repeat("x", 1100), User: true, Cursor: w.End})
+			w.Lines = append(w.Lines, kbwire.ConversationLine{At: time.Unix(int64(i), 0), ID: kbwire.ConversationLineID(fmt.Sprint(i)), Text: strings.Repeat("x", 1100), User: true, Cursor: w.End})
 		}
 		w.More = w.End.After < count
 		return w

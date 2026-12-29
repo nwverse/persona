@@ -52,7 +52,7 @@ func taskCardLine(id, title string, ask acceptance.Ask, row db.TodoDecisionRow) 
 	if !safeConversationText(text) {
 		return empty, false
 	}
-	return kbwire.ConversationLine{ID: "decision:" + id + ":" + row.AskID, At: ask.AcceptedAt, Text: text, Card: true, User: true}, true
+	return kbwire.ConversationLine{ID: kbwire.ConversationLineID("decision:" + id + ":" + row.AskID), At: ask.AcceptedAt, Text: text, Card: true, User: true}, true
 }
 
 func conversationTaskCards(ctx context.Context, store any, book *acceptance.Book, titles func(map[string]bool) (map[string]string, error), since time.Time) ([]kbwire.ConversationLine, error) {

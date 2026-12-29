@@ -44,6 +44,7 @@ func TestConversationLogicalHistoryResumesAfterCompaction(t *testing.T) {
 	r := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{{ClientMsgID: "h1", ContentDigest: digest}, {ClientMsgID: "h2", ContentDigest: digest}})
 	var w kbwire.ConversationWindow
 	var got []int
+	var texts []string
 	for _, after := range []int{0, 6, 6} {
 		page, err := history.Page(t.Context(), st, &lc, durablehistory.Params{After: &after, Limit: 3})
 		if err != nil {
@@ -54,11 +55,15 @@ func TestConversationLogicalHistoryResumesAfterCompaction(t *testing.T) {
 		}
 		for _, l := range w.Lines {
 			got = append(got, l.Cursor.After)
+			texts = append(texts, l.Text)
 		}
 		w = kbwire.ConversationWindow{End: w.End}
 	}
-	if !slices.Equal(got, []int{1, 6, 7, 9}) {
-		t.Fatal(got)
+	if !slices.Equal(got, []int{1, 6, 6, 7, 9, 9}) || !slices.Equal(texts, []string{
+		"User: Question", "Action: read", "Assistant: Answer",
+		"User: Question", "Action: read", "Assistant: Answer",
+	}) {
+		t.Fatal(got, texts)
 	}
 }
 
@@ -74,8 +79,34 @@ func (memoryPageHost) HistoryAnswer(_ context.Context, _, _ string, raw json.Raw
 	items := []proto.Item{
 		{ID: "u", ClientMsgID: history, Seq: 1, TS: time.Unix(int64(base+1), 0), Role: "user", Kind: proto.KindText, Text: "Question"},
 		{ID: "c", Seq: 2, TS: time.Unix(int64(base+2), 0), Role: "assistant", Kind: proto.KindText, Compact: &proto.Compact{}, Text: "Summary"},
-		{ID: "a", Seq: last, TS: time.Unix(int64(base+last), 0), Role: "assistant", Kind: proto.KindText, Text: "Answer"},
+		{ID: "a#0", Seq: last, TS: time.Unix(int64(base+last), 0), Role: "assistant", Kind: proto.KindToolUse, ToolName: "read"},
+		{ID: "a#1", Seq: last, TS: time.Unix(int64(base+last), 0), Role: "assistant", Kind: proto.KindText, Text: "Answer"},
 	}
 	data, err := json.Marshal(map[string]any{"history": history, "from_seq": 0, "to_seq": last, "items": items})
 	return data, true, err
+}
+
+func TestConversationWaitsForAllBlocksInWorkingSequence(t *testing.T) {
+	w := kbwire.ConversationWindow{End: kbwire.ConversationCursor{After: 4, OwnerTurn: true}, Working: true}
+	page := durablehistory.Page{Items: []proto.Item{
+		{ID: "a#0", Seq: 5, TS: time.Unix(5, 0), Role: "assistant", Kind: proto.KindText, Text: "First"},
+		{ID: "a#1", Seq: 5, TS: time.Unix(5, 0), Role: "assistant", Kind: proto.KindText, RuntimePlaceholder: true},
+	}}
+	read := func() {
+		t.Helper()
+		if err := appendConversationPage(&w, page, time.Time{}, conversationhistory.OwnerReceipts{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read()
+	if w.End.After != 4 || len(w.Lines) != 0 {
+		t.Fatal("partial sequence advanced the cursor")
+	}
+	page.Items[1].RuntimePlaceholder = false
+	page.Items[1].Text = "Second"
+	read()
+	read()
+	if w.End.After != 5 || len(w.Lines) != 2 || w.Lines[0].Text != "Assistant: First" || w.Lines[1].Text != "Assistant: Second" {
+		t.Fatal(w)
+	}
 }

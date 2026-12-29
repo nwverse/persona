@@ -3,6 +3,7 @@ package kbtools
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -124,32 +125,49 @@ func appendConversationPage(w *kbwire.ConversationWindow, page durablehistory.Pa
 	}
 	c.History = page.History
 	before := c.After
-	for _, it := range page.Items {
-		if it.Seq <= c.After {
+	// A sequence is a group of blocks. The next read starts strictly
+	// after the group, so never checkpoint just its first block.
+	for items := page.Items; len(items) > 0; {
+		seq := items[0].Seq
+		n := 1
+		for n < len(items) && items[n].Seq == seq {
+			n++
+		}
+		group := items[:n]
+		items = items[n:]
+		if seq <= c.After {
 			continue
 		}
-		if w.Working && (it.Queued || it.RuntimePlaceholder) || page.CommittedToSeq != nil && it.Seq > *page.CommittedToSeq {
+		if page.CommittedToSeq != nil && seq > *page.CommittedToSeq || w.Working && slices.ContainsFunc(group, func(it proto.Item) bool {
+			return it.Queued || it.RuntimePlaceholder
+		}) {
 			w.Working = true
 			w.More = false
 			return nil
 		}
-		c.After = it.Seq
-		first := !c.SeenUser && it.Role == "user" && it.Kind == proto.KindText
-		c.SeenUser = c.SeenUser || first
-		if it.TS.IsZero() || it.TS.Before(since) {
-			c.OwnerTurn = false
-			continue
+		start := len(w.Lines)
+		for _, it := range group {
+			first := !c.SeenUser && it.Role == "user" && it.Kind == proto.KindText
+			c.SeenUser = c.SeenUser || first
+			if it.TS.IsZero() || it.TS.Before(since) {
+				c.OwnerTurn = false
+				continue
+			}
+			w.Last = it.TS
+			if text := conversationLine(it, receipts, first, &c.OwnerTurn); text != "" {
+				id := it.ID
+				if _, physical, ok := proto.ParseSegmentItemID(id); ok {
+					id = physical
+				}
+				if it.ClientMsgID != "" && it.Role == "user" {
+					id = it.ClientMsgID
+				}
+				w.Lines = append(w.Lines, kbwire.ConversationLine{ID: kbwire.ConversationLineID(id), At: it.TS, Text: text, User: it.Role == "user"})
+			}
 		}
-		w.Last = it.TS
-		if text := conversationLine(it, receipts, first, &c.OwnerTurn); text != "" {
-			id := it.ID
-			if _, physical, ok := proto.ParseSegmentItemID(id); ok {
-				id = physical
-			}
-			if it.ClientMsgID != "" && it.Role == "user" {
-				id = it.ClientMsgID
-			}
-			w.Lines = append(w.Lines, kbwire.ConversationLine{ID: id, At: it.TS, Text: text, User: it.Role == "user", Cursor: *c})
+		c.After = seq
+		for i := start; i < len(w.Lines); i++ {
+			w.Lines[i].Cursor = *c
 		}
 	}
 	if page.ToSeq != nil {
@@ -234,7 +252,7 @@ func MemoryWindow(ctx context.Context, machine, session string, since time.Time,
 				ix := rec.Interaction
 				if ix.MachineID == q.Machine && ix.SessionID == q.Session && !ix.CreatedAt.Before(since) {
 					if text := ownerCardText(rec); text != "" {
-						cards = append(cards, kbwire.ConversationLine{ID: "card:" + ix.ID, At: *rec.ResolvedAt, Text: text, Card: true, User: true})
+						cards = append(cards, kbwire.ConversationLine{ID: kbwire.ConversationLineID("card:" + ix.ID), At: *rec.ResolvedAt, Text: text, Card: true, User: true})
 					}
 				}
 			}

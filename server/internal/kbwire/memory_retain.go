@@ -112,8 +112,10 @@ type ConversationCursor struct {
 	OwnerTurn bool
 }
 
+type ConversationLineID string
+
 type ConversationLine struct {
-	ID     string
+	ID     ConversationLineID
 	At     time.Time
 	Text   string
 	User   bool
