@@ -128,6 +128,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/writerlease"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/captureshost"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/execpoolhost"
@@ -187,7 +188,6 @@ type Options struct {
 	// RemoteImageCache is where the remote image route keeps the pictures it fetched (remoteimagehttp; a cache the
 	// directory of which may be deleted at any time); "" keeps them in no file (tests).
 	RemoteImageCache string
-	HealthCatalogDir string // Manager-owned directory for the optional public exercise library.
 	// DecisionScratchRoot is the manager-host directory whose images a decision may read when the request targets
 	// this manager. Production sets it under HostDataDir; "" disables the scratch allowance.
 	DecisionScratchRoot string
@@ -355,7 +355,7 @@ type Service struct {
 	humanSent humanSends
 	// originDevices tracks the hub-authenticated paired device ID of the latest user turn per conversation
 	// (connector_context.go).
-	originDevices  conversationOriginDevices
+	originDevices  connector.OriginDevices
 	storeApprovals secrets.Approvals
 	ownerWaits     ownerActionWaits
 	durables       approvalDurableRef // the durable prepared approvals, made on first use (approvaldurable_wire.go)
@@ -440,8 +440,9 @@ type Service struct {
 	born              time.Time // backgroundSignedOut distinguishes logins from before this boot.
 	pubMu             struct {
 		sync.Mutex
-		build sync.Mutex
-	} // build orders snapshots; Mutex orders card reconciliation.
+		build  sync.Mutex
+		sender fleetinventory.SnapshotPublisher
+	} // build orders snapshots; Mutex orders card reconciliation; sender delivers RPCs lock-free.
 	seq                 uint64
 	urgentcallComponent atomic.Pointer[urgentcall.Component]
 	// calls are the calls going on now on the owner's devices (live_calls.go).
@@ -1410,7 +1411,8 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		defer unlock()
 	}
 	assignmentAt := time.Now().UTC()
-	params = memoryapp.ResolveDispatch(ctx, params)
+	_, bus := s.hub.(*BusHub)
+	ctx, params = memoryapp.DeferDispatchOrResolve(ctx, params, bus)
 	ctx, wireParams := agyRelayWireParams(ctx, device, method, params)
 	raw, err := json.Marshal(larkxComponent(s).PrepareVisitorStart(kept, wireParams))
 	if err != nil {
@@ -1450,12 +1452,13 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	res, err := larkxComponent(s).FirstMessage(device, method, params, s.nodeSession, func() (json.RawMessage, error) {
 		res, err := s.callDevice(cctx, p)
 		if err == nil && (sessionSend || agentnaming.StartsSession(method)) {
-			s.tasks.sendsTaken.Took(device, params, time.Now()) // before any bookkeeping of the answer (agentSendNote.sent)
+			s.tasks.sendsTaken.Took(device, memoryapp.SyncDispatch(ctx, params), time.Now()) // before any bookkeeping of the answer (agentSendNote.sent)
 		}
 		pass.Used(err == nil || relayInDoubt(err) || sendUnknown(err))
 		return res, err
 	})
 	res, err = larkxComponent(s).KeepAnswer(ctx, kept, device, method, params, res, err, before) // answered under another id: kept theirs too, stopped, or refused (larkxdm/visitor_starts.go; FirstMessage: a waiting Codex's first message, the owner's start)
+	params = memoryapp.SyncDispatch(ctx, params)
 	if err != nil && sessionSend {
 		if sent, ok := params.(map[string]any); ok {
 			id, _ := sent["session_id"].(string)
@@ -1550,7 +1553,7 @@ func (s *Service) sessionsMuted(ctx context.Context, machine string) ([]proto.Se
 	return list, muted, err
 }
 func (s *Service) sessionsMutedWithCompleteness(ctx context.Context, machine string) ([]proto.Session, map[string]bool, bool, error) {
-	if list, muted, complete, ok, err := s.localSessionsComplete(machine); ok {
+	if list, muted, complete, ok, err := s.localSessionsComplete(ctx, machine); ok {
 		return list, muted, complete, err
 	}
 	var res struct {
@@ -1733,17 +1736,17 @@ func (s *Service) broadcastEvent(ctx context.Context, ev any) {
 }
 
 // publish reports the whole snapshot (manager.snapshot) after a change.
-func (s *Service) publish(ctx context.Context) { s.publishSnapshot(ctx, true) }
-func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
+func (s *Service) publish(ctx context.Context)                 { s.publishSnapshot(ctx, true) }
+func (s *Service) publishSnapshot(ctx context.Context, d bool) { s.publishSnapshotMode(ctx, d, false) }
+func (s *Service) publishSnapshotMode(ctx context.Context, directions, force bool) {
 	s.seedFleetSessionViews(fleetinventory.WithDeferredSeedTagRefresh(ctx))
-	// A first load of the to-dos or the work writes, and a write publishes: it runs here, never under pubMu.build.
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		s.logf("assistant: snapshot: to-dos: %v", err)
 	}
 	s.loadWorkReport(ctx)
 	pre := s.prefs.profile.Preload(ctx, s.store, withProfileDigest, s.logf)
 	s.pubMu.build.Lock()
-	snap := s.snapshotWith(ctx, pre)
+	snap, slim := s.snapshotWith(ctx, pre), s.hello(ctx).SlimSnapshot
 	s.pubMu.Lock()
 	snap = s.addSnapshotCards(ctx, snap)
 	s.seq++
@@ -1752,16 +1755,18 @@ func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
 	if finishFleet != nil {
 		snap.Interactions = nil
 	} else if s.fleetOn() {
-		// A stale sequence skips the fleet update, but the seed may still have marked machines for refresh.
 		finishFleet = s.refreshUnknownTagMachines
 	}
 	if directions {
 		s.directionTreeSoon()
 	}
-	_, err := s.currentHub().Snapshot(ctx, snap)
+	ticket := s.pubMu.sender.Enqueue(fleetinventory.SlimSnapshot(snap, slim), force)
 	s.pubMu.Unlock()
 	s.pubMu.build.Unlock()
-	if err != nil && !errors.Is(err, ErrStaleSnapshot) {
+	if err := s.pubMu.sender.Deliver(ctx, ticket, func(ctx context.Context, out Snapshot) error {
+		_, err := s.currentHub().Snapshot(ctx, out)
+		return err
+	}); err != nil && !errors.Is(err, ErrStaleSnapshot) {
 		s.logf("assistant: snapshot: %v", err)
 	}
 	if finishFleet != nil {
@@ -1773,7 +1778,7 @@ func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
 	}
 }
 func (s *Service) Resync(ctx context.Context) {
-	s.publish(ctx)
+	s.publishSnapshotMode(ctx, true, true)
 	s.fleet.sidebar.PublishObserved(s.managerIdentity(), func(event assistantwire.SidebarEvent) {
 		s.broadcastEvent(ctx, assistantwire.SidebarEvent{Type: "assistant_settings", Manager: event.Manager, Sidebar: event.Sidebar})
 	})

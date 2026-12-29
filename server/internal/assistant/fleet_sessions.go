@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/convattention"
@@ -153,11 +154,11 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 			s.clearDeliveryFollowupTurn(sess.SessionID)
 			s.turnEndSeen(endCtx, machine, sess, now, after)
 			s.applyReplyWakes(nil, s.tasks.replyWaits.Observe(machine, sess, now, s.logf))
-		case (sess.Status == proto.StatusDone || sess.Status == proto.StatusIdle) &&
-			(sess.Status != prev || sess.Rev != was.Rev || sess.LastText != was.LastText || !sess.UpdatedAt.Equal(was.UpdatedAt)) &&
-			s.takeTaskAnswerRetry(machine, sess.SessionID):
-			ref := SessionRef{MachineID: machine, SessionID: sess.SessionID}
-			after(func() { s.scheduleTaskTurnSettle(context.Background(), ref.MachineID, ref.SessionID) })
+		case sess.Status == proto.StatusDone || sess.Status == proto.StatusIdle:
+			s.suggestNext().ObserveSession(machine, sess)
+			if (sess.Status != prev || sess.Rev != was.Rev || sess.LastText != was.LastText || !sess.UpdatedAt.Equal(was.UpdatedAt)) && s.takeTaskAnswerRetry(machine, sess.SessionID) {
+				after(func() { s.scheduleTaskTurnSettle(context.Background(), machine, sess.SessionID) })
+			}
 		}
 		s.autonomyEngine().NoteExternalDataQueue(s.canonical(machine), sess.SessionID, sess.Status, len(sess.Queued)-int(sess.QueuedRelayed)) // autonomy/taint
 		if !wasWorking && prev != "" && fleetstate.TurnEnded(&sess) && !was.LateRecovery && lateRecovery {
@@ -556,7 +557,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 		return nil, false, false
 	}
 	admitted = true
-	archivedOK := !apart || delivery.TellArchived(archived, hide, s.attachArchivedViews, s.hub.Tell)
+	archivedOK := !apart || delivery.TellArchivedPatch(archived, hide, hello.ArchivedPatch, s.attachArchivedViews, s.hub.Tell)
 	settleDue := s.attachViews(machine, list) // Session.view (fleet_views.go)
 	justFinishedDur := justFinishedFor(s.triageCfg(context.Background()))
 	due := fleetinventory.EarliestDue(fleetstate.FinishedDue(list, justFinishedDur), settleDue)
@@ -886,6 +887,7 @@ func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
 		return proto.Session{}, false
 	}
 	row.SetHiddenByDirectory(s.hiddenByDirectory(machine, row))
+	s.agentPrefs().ApplyHiddenSession(machine, &row)
 	one := []proto.Session{row}
 	s.decorateSubagents(context.Background(), machine, one)
 	s.models().DecorateReportedModels(context.Background(), one)
@@ -917,6 +919,7 @@ func (s *Service) listedRowLedger(ctx context.Context, machine string, row proto
 	}
 	row = list[0]
 	row.SetHiddenByDirectory(s.hiddenByDirectory(machine, row))
+	s.agentPrefs().ApplyHiddenSession(machine, &row)
 	return row, true, err
 }
 
@@ -975,6 +978,7 @@ func (s *Service) listedSessions(ctx context.Context, machine string) ([]proto.S
 	for i := range list {
 		list[i].SetHiddenByDirectory(s.hiddenByDirectory(m.ID, list[i]))
 	}
+	s.agentPrefs().ApplyHiddenSessions(m.ID, list)
 	s.foldSubset(m.ID, list) // never stored: the fold is the complete list's, archive rows and all (foldInventory)
 	s.decorateConversationWork(m.ID, list)
 	return list, nil
@@ -995,12 +999,8 @@ func todoWorkSource(todos map[string]*Todo, held func(string) (bool, time.Time))
 			if t == nil {
 				continue
 			}
-			supervision := ""
-			if t.Supervision != nil {
-				supervision = t.Supervision.State
-			}
 			h, until := held(t.ID)
-			yield(t.ID, t.Origin, t.DoneAt, t.StartError, t.WaitState, t.DoneBy, t.CancelledAt, t.Phase, supervision, h, until)
+			yield(supervisorOf(*t), t.Origin, t.DoneAt, t.StartError, t.WaitState, t.DoneBy, t.CancelledAt, t.Phase, t.Supervision.state(*t), h, until)
 		}
 	}
 }
@@ -1121,15 +1121,13 @@ func (w cardWaits) WaitFacts(machine, session string) (cards []string, state str
 	return w.s.fleet.cards.WaitingOf(machine, session, cardSessions(w))
 }
 
-func (w cardWaits) ManagerCardsOf(machine, id string) (n int, only bool) {
-	for _, v := range w.s.fleet.cards.ViewsOn(machine) {
-		if v.SessionID() != id {
-			continue
-		}
-		if !managerOwnedQuestion(v.Ix()) {
-			return 0, false
-		}
-		n++
-	}
-	return n, true
+func (w cardWaits) ManagerCardsOf(machine, id string) (int, bool) {
+	views := w.s.fleet.cards.ViewsOn(machine)
+	b := &w.s.questions
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return askround.ScheduleCards(views, id, func(ix proto.Interaction) bool {
+		q := b.m[ix.ID]
+		return q != nil && q.later && !q.telling && !q.releasing && askround.SameOccurrence(q.ix, ix)
+	})
 }

@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 import WebKit
 
@@ -111,7 +112,7 @@ nonisolated enum StorageUsage {
     /// every other app, so only the folders Persona writes count there.
     static func owned(cachesEntry name: String, sandboxed: Bool, bundleID: String) -> Bool {
         sandboxed || name == bundleID || ChatCache.isFolder(name)
-            || ["chat-images", "lark-media", "state", "attached-videos"].contains(name)
+            || ["chat-images", "lark-media", "state", "attached-videos", "file-thumbnails", "markdown-render"].contains(name)
     }
 
     /// Whether an entry of the temp folder is Persona's: all of it in a sandbox; outside one $TMPDIR is the user's
@@ -144,7 +145,10 @@ nonisolated enum StorageUsage {
     }
 
     /// Removes the files of one kind. Folders stay (the loaders write into them without creating them again).
-    static func clear(_ kind: StorageKind) {
+    static func clear(_ kind: StorageKind) async {
+        if kind == .pageState {
+            await CacheWrites.drain()
+        }
         for url in ownCaches() {
             let name = url.lastPathComponent
             if name == bundleID {
@@ -159,6 +163,9 @@ nonisolated enum StorageUsage {
             for url in ownTemp() where url.lastPathComponent.hasPrefix("lark-") == (kind == .feishuMedia) {
                 remove(url)
             }
+        }
+        if kind == .pageState {
+            StateCacheMigration.resetBuffer()
         }
     }
 
@@ -343,8 +350,8 @@ struct StorageView: View {
                                           WKWebsiteDataTypeOfflineWebApplicationCache]
                 await WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast)
             }
-            await Task.detached(priority: .userInitiated) { StorageUsage.clear(kind) }.value
-            forgetInMemory(kind)
+            await Task.detached(priority: .userInitiated) { await StorageUsage.clear(kind) }.value
+            Self.forgetInMemory(kind)
         }
         clearing = nil
         Haptics.success()
@@ -352,12 +359,15 @@ struct StorageView: View {
     }
 
     /// What was cleared from disk is also dropped from memory, and the background syncs fetch it again.
-    private func forgetInMemory(_ kind: StorageKind) {
+    static func forgetInMemory(_ kind: StorageKind) {
         switch kind {
         case .agentChats: AgentSync.shared.forget()
         case .chatImages: ChatImageLoader.clearMemory()
         case .feishuMedia: LarkMedia.shared.clearMemory()
         case .pageState: LarkSync.shared.forget()
+        case .other:
+            FileThumbnails.shared.clearMemory()
+            MarkdownRenderer.shared.clearMemory()
         default: break
         }
     }

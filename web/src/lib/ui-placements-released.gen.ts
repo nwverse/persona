@@ -1446,6 +1446,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/tasks.board-find", visibility: "pinned" },
         { id: "core/tasks.open-detail", visibility: "pinned" },
         { id: "module/task-workspace/board-mode", visibility: "pinned" },
+        { id: "module/task-workspace/panorama", visibility: "hidden" },
       ],
     },
     "web:regular": {
@@ -1456,6 +1457,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/tasks.board-find", visibility: "pinned" },
         { id: "core/tasks.open-detail", visibility: "pinned" },
         { id: "module/task-workspace/board-mode", visibility: "pinned" },
+        { id: "module/task-workspace/panorama", visibility: "hidden" },
       ],
     },
   },
@@ -1515,6 +1517,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/tasks.story-journey-body", visibility: "hidden" },
         { id: "core/tasks.story-scene-journey", visibility: "hidden" },
         { id: "core/tasks.story-shared-journey", visibility: "hidden" },
+        { id: "core/tasks.agent-steps", visibility: "hidden" },
       ],
     },
     "web:regular": {
@@ -1552,6 +1555,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/tasks.story-journey-body", visibility: "hidden" },
         { id: "core/tasks.story-scene-journey", visibility: "hidden" },
         { id: "core/tasks.story-shared-journey", visibility: "hidden" },
+        { id: "core/tasks.agent-steps", visibility: "hidden" },
       ],
     },
   },

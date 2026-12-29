@@ -826,6 +826,7 @@ go server/internal/extmgr/mailhost core
 go server/internal/extmgr/memoryhost core
 go server/internal/extmgr/memoryrpc core
 go server/internal/extmgr/nodecallback core
+go server/internal/extmgr/outboundhooks core
 go server/internal/extmgr/owneraction core
 go server/internal/extmgr/procdrain core
 go server/internal/extmgr/settingspatch core
@@ -870,6 +871,7 @@ go server/internal/hub/inboxdelta/deltatest core
 go server/internal/hub/jsoncut core
 go server/internal/hub/lookupload core
 go server/internal/hub/machinecards core
+go server/internal/hub/machinecards/assignment core
 go server/internal/hub/machinecards/keptentry core
 go server/internal/hub/machineremove core
 go server/internal/hub/peercount core
