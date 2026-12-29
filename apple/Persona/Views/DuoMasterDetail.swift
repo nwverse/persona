@@ -25,10 +25,16 @@ enum DuoSplitRowHighlight: Equatable, Sendable {
     case roundedBackground
 }
 
-/// Canonical styling tokens for `DuoMasterDetail` master-column rows.
+/// Canonical styling and haptic selection helpers for `DuoMasterDetail` master-column rows.
 enum DuoSplitRowStyle {
     /// Unified selection tint (`Theme.accentTint`) shared across all split master-column rows.
     static var selectionTint: Color { Theme.accentTint }
+
+    /// Triggers standard split-row haptic feedback before applying selection.
+    static func select(_ action: () -> Void) {
+        Haptics.tap()
+        action()
+    }
 }
 
 extension View {
@@ -46,75 +52,26 @@ extension View {
     }
 }
 
-/// Wraps row content with an invisible `NavigationLink(value:)` for compact rows that omit a system disclosure chevron.
-struct DuoHiddenValueNavigationLink<Value: Hashable, Label: View>: View {
-    var value: Value
-    @ViewBuilder var label: () -> Label
-
-    var body: some View {
-        label()
-            .background { NavigationLink(value: value) { EmptyView() }.opacity(0) }
-    }
-}
-
-/// Bridges a master-column row between side-by-side `DuoMasterDetail` split mode (haptic tap + `Theme.accentTint`
-/// selection highlight) and compact navigation (`compact` builder, typically a `NavigationLink`).
-struct DuoSplitRowLink<Label: View, Compact: View>: View {
+/// Bridges a master-column row between side-by-side `DuoMasterDetail` split mode (`inDuoSplitMaster == true`,
+/// applying `.buttonStyle(.plain)` and unified `Theme.accentTint` selection highlight) and compact navigation.
+///
+/// Callers supply the split trigger (`split`) and compact link (`compact`) so each page retains its governed
+/// navigation surface while sharing the split environment read, selection highlight, and haptic selection contract.
+struct DuoSplitRowLink<Split: View, Compact: View>: View {
     @Environment(\.inDuoSplitMaster) private var inSplit
     var isSelected: Bool
     var highlight: DuoSplitRowHighlight = .listRow
-    var onSelect: (() -> Void)?
-    @ViewBuilder var label: () -> Label
-    @ViewBuilder var compact: (Label) -> Compact
+    var splitEnabled: Bool = true
+    @ViewBuilder var split: () -> Split
+    @ViewBuilder var compact: () -> Compact
 
     var body: some View {
-        if inSplit, let onSelect {
-            Button {
-                Haptics.tap()
-                onSelect()
-            } label: {
-                label()
-            }
-            .buttonStyle(.plain)
-            .duoSplitRowSelected(isSelected, style: highlight)
+        if inSplit && splitEnabled {
+            split()
+                .buttonStyle(.plain)
+                .duoSplitRowSelected(isSelected, style: highlight)
         } else {
-            compact(label())
-        }
-    }
-}
-
-extension DuoSplitRowLink {
-    /// Convenience initializer for rows that push a `Hashable` route via a hidden `NavigationLink(value:)` on compact screens.
-    init<Value: Hashable>(
-        value: Value,
-        isSelected: Bool,
-        highlight: DuoSplitRowHighlight = .roundedBackground,
-        onSelect: (() -> Void)?,
-        @ViewBuilder label: @escaping () -> Label
-    ) where Compact == DuoHiddenValueNavigationLink<Value, Label> {
-        self.isSelected = isSelected
-        self.highlight = highlight
-        self.onSelect = onSelect
-        self.label = label
-        self.compact = { content in
-            DuoHiddenValueNavigationLink(value: value) { content }
-        }
-    }
-
-    /// Convenience initializer for rows that push a destination view via `NavigationLink` on compact screens.
-    init<Destination: View>(
-        isSelected: Bool,
-        highlight: DuoSplitRowHighlight = .listRow,
-        onSelect: (() -> Void)?,
-        @ViewBuilder destination: @escaping () -> Destination,
-        @ViewBuilder label: @escaping () -> Label
-    ) where Compact == NavigationLink<Label, Destination> {
-        self.isSelected = isSelected
-        self.highlight = highlight
-        self.onSelect = onSelect
-        self.label = label
-        self.compact = { content in
-            NavigationLink(destination: destination) { content }
+            compact()
         }
     }
 }
