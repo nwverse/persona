@@ -196,8 +196,7 @@ func TestInboxItemsStayOutOfTheRootsFunctions(t *testing.T) {
 	if !slices.Contains(callbacks, "AnyRelated") || !slices.Contains(callbacks, "Kept") {
 		t.Fatalf("the ledger's own callbacks are not found: %q", callbacks)
 	}
-	fset := token.NewFileSet()
-	files := assistantFiles(t, fset)
+	fset, files := assistantFiles(t)
 	for _, f := range files {
 		for _, d := range f.Decls {
 			if fn, ok := d.(*ast.FuncDecl); ok && takesInboxItem(fn.Type) {
