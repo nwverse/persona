@@ -511,3 +511,49 @@ esac
 		}
 	})
 }
+
+func TestSwitchNodeNotification(t *testing.T) {
+	t.Setenv("PERSONA_LANG", "en")
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(t.TempDir(), "personad")
+	if err := os.WriteFile(other, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	build := update.Build{Version: "v2", Number: 2, Channel: update.Dev}
+	for _, tc := range []struct {
+		name, binary, version string
+		number                int64
+		notify                bool
+	}{
+		{"different file", other, "v2", 2, false},
+		{"external slot", "", "v2", 2, false},
+		{"different version", self, "v1", 2, false},
+		{"different build", self, "v2", 1, false},
+		{"matching file", self, "v2", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out strings.Builder
+			calls := 0
+			syncNode := switchNodeSync(build, &out, func(_ context.Context, got update.Build) error {
+				calls++
+				if got != build {
+					t.Fatalf("unexpected build %v", got)
+				}
+				return nil
+			})
+			if err := syncNode(t.Context(), tc.binary, tc.version, tc.number); err != nil {
+				t.Fatal(err)
+			}
+			wantCalls, wantOutput := 1, ""
+			if !tc.notify {
+				wantCalls, wantOutput = 0, i18n.T(i18n.Terminal(), "hub-cli.switch_node_deferred")+"\n"
+			}
+			if calls != wantCalls || out.String() != wantOutput {
+				t.Fatalf("got %d notifications and %q, want %d and %q", calls, out.String(), wantCalls, wantOutput)
+			}
+		})
+	}
+}

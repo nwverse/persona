@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/hub"
 	"github.com/nwverse/persona/server/internal/hubedge"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -27,11 +29,25 @@ func (e exitNoEdgeError) Error() string { return e.msg }
 // runHubSwitch is `personad hub switch`: the running edge starts a binary next to the hub serving and switches to it
 // once it is up (docs/operations/hub-restart.md "Blue-green switching: the hub's edge"). One line per phase, then one with the outcome.
 func runHubSwitch(args []string, build update.Build) error {
-	err := runHubSwitchWith(args, func(ctx context.Context, binary, version string, number int64) error {
+	err := runHubSwitchWith(args, switchNodeSync(build, os.Stderr, hub.SyncLocalNode))
+	var ne exitNoEdgeError
+	if errors.As(err, &ne) {
+		fmt.Println(ne)
+		os.Exit(exitNoEdge)
+	}
+	return err
+}
+
+func switchNodeSync(build update.Build, out io.Writer, notify func(context.Context, update.Build) error) func(context.Context, string, string, int64) error {
+	deferred := func() error {
+		fmt.Fprintln(out, i18n.T(i18n.Terminal(), "hub-cli.switch_node_deferred"))
+		return nil
+	}
+	return func(ctx context.Context, binary, version string, number int64) error {
 		// The edge reports no channel. Only the deploy that switched to this
 		// very executable knows it. Otherwise let the serving Hub's watcher sync.
 		if binary == "" || version != build.Version || number != build.Number {
-			return nil
+			return deferred()
 		}
 		self, err := os.Executable()
 		if err != nil {
@@ -46,16 +62,10 @@ func runHubSwitch(args []string, build update.Build) error {
 			return err
 		}
 		if !os.SameFile(current, target) {
-			return nil
+			return deferred()
 		}
-		return hub.SyncLocalNode(ctx, build)
-	})
-	var ne exitNoEdgeError
-	if errors.As(err, &ne) {
-		fmt.Println(ne)
-		os.Exit(exitNoEdge)
+		return notify(ctx, build)
 	}
-	return err
 }
 
 func runHubSwitchWith(args []string, syncNode func(context.Context, string, string, int64) error) error {
