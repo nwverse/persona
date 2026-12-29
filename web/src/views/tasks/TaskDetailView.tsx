@@ -49,6 +49,7 @@ import { stateName } from "../../lib/state-labels";
 import type { AgentState } from "../../lib/types";
 import { HandoverDialog } from "../../features/tasks/lazy-task-dialog";
 import { ownerDeliveryApproval } from "../../lib/todo-triage";
+import { planSteps } from "../../lib/assistant-overview";
 import { taskDecisionCue } from "./task-decision-cue";
 import { coreTaskGlance } from "../../features/tasks/glance";
 import { useReachableTask } from "../../features/tasks/todo-reads";
@@ -58,6 +59,7 @@ import { acceptanceRecheckText } from "../assistant/acceptance-recheck";
 import { TaskGlanceCard } from "../assistant/TaskGlance";
 import RolePipelineUpgradeDialog from "../assistant/RolePipelineUpgradeDialog";
 import { FindingDropScope } from "../assistant/FindingDropScope";
+import { PlanStepRows, planStepsHeading } from "../assistant/PlanStepRows";
 import { EvidenceLinks } from "../assistant/EvidenceLink";
 import { TaskStoryDiagramScene, TaskStoryJourney, TaskStoryJourneyProvider, TaskStoryServedCriteria, TaskStorySummary, taskDetailStoryTodo } from "../assistant/TaskStory";
 import { taskStory } from "../../lib/task-story";
@@ -161,6 +163,7 @@ import {
 } from "./task-external-links";
 import {
   projectTasksDetailToolbar,
+  TASKS_AGENT_STEPS,
   TASKS_DELETE,
   TASKS_DONE_CHECK,
   TASKS_HANDOFF,
@@ -2051,6 +2054,7 @@ export function TaskDetailView({
   }
   const storyTodo = taskDetailStoryTodo(task);
   const legacyStory = taskStory({ todo: storyTodo, glance, now });
+  const agentSteps = detailPlacement.showAgentSteps ? planSteps(storyTodo, lead, agentLookup) : undefined;
   const saidWait = WAIT_SAID.has(glance.state) || (tabbed && showProgressTimeline && progress?.latest.trim() === waitReasonText);
 
   const briefWords = <>
@@ -2511,6 +2515,14 @@ export function TaskDetailView({
               <TaskStorySummary todo={storyTodo} glance={glance} />
             </>}
             storyDiagram={<TaskStoryDiagramScene todo={storyTodo} />}
+            steps={agentSteps?.planItems && (
+              <section className="tasks-core-section flex flex-col gap-1.5" data-ui-placement={TASKS_AGENT_STEPS} data-testid="task-agent-steps">
+                <div className="tasks-core-section-heading">{planStepsHeading(agentSteps.planItems)}</div>
+                <div>
+                  <PlanStepRows steps={agentSteps.planItems} stopped={agentSteps.stopped} />
+                </div>
+              </section>
+            )}
             attention={<>
             {/* Keep failures and pending questions actionable above every tab. */}
             {task.start_error && (

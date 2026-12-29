@@ -90,6 +90,7 @@ import {
 } from "./tasks-board-toolbar-placements";
 import {
   projectTasksDetailToolbar,
+  TASKS_AGENT_STEPS,
   TASKS_DELETE,
   TASKS_DETAIL_TOOLBAR_REGION,
   TASKS_DONE_CHECK,
@@ -138,6 +139,7 @@ const defaultDetailBucket: UIPlacementBucket = {
     webEntry(TASKS_WATCH_INFO, "pinned"),
     webEntry(TASKS_ROLE_PIPELINE, "hidden"),
     webEntry(TASKS_STORY_DIAGRAM, "hidden"),
+    webEntry(TASKS_AGENT_STEPS, "hidden"),
   ],
 };
 
@@ -246,6 +248,21 @@ describe("Tasks board & detail toolbar projections", () => {
     }]), "regular");
     expect(shown.showStoryDiagram).toBe(true);
     expect([...shown.pinnedHeader, ...shown.moreHeader]).not.toContain(TASKS_STORY_DIAGRAM);
+  });
+
+  it.each(["regular", "compact"] as const)("keeps the Steps section hidden until chosen, and never counts it as a header action (%s, #49376)", (form) => {
+    const hidden = projectTasksDetailToolbar(undefined, form);
+    expect(hidden.showAgentSteps).toBe(false);
+    expect(hidden.visibility[TASKS_AGENT_STEPS]).toBe("hidden");
+    const shown = projectTasksDetailToolbar(makeSnapshot([{
+      scope: uIPlacementScope(`web:${form}`),
+      region_id: uIPlacementRegionID(TASKS_DETAIL_TOOLBAR_REGION),
+      limit: 1,
+      entries: [webEntry(TASKS_AGENT_STEPS, "pinned"), webEntry(TASKS_HANDOFF, "pinned")],
+    }]), form);
+    expect(shown.showAgentSteps).toBe(true);
+    expect(shown.pinnedHeader).toEqual([TASKS_HANDOFF]);
+    expect(shown.moreHeader).toEqual(hidden.moreHeader);
   });
 
   it("projects core/tasks.detail-toolbar defaults, pins, hides, and reorders", () => {

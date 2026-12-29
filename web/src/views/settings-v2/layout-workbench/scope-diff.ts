@@ -483,7 +483,7 @@ export function planCopyScopeDiff(
 
     // 6. Relative order of compatible entries
     if (supportsWorkbenchReorder(regionId) && compatibleEntries.length > 1) {
-      const desiredOrder = compatibleEntries.map(({ id }) => id);
+      const desiredOrder = compatibleEntries.map(({ id }) => id).filter((id) => !catalogById.get(id)?.unordered);
       const common = new Set<UIPlacementID>(desiredOrder);
       const currentOrder = [...targetSupported.keys()].filter((id) => common.has(id));
       const orderOps = placementOrderEdits(regionId, currentOrder, desiredOrder);

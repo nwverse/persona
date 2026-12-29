@@ -449,6 +449,15 @@ function stoppedState(status: string | undefined): StoppedState | undefined {
   return status === "interrupted" || status === "failed" ? status : undefined;
 }
 
+/** The checklist of a task's own Agent and whether it stopped (#24551); empty when the Agent reports none.
+ *  `status` is the row's own, where the caller has one. */
+export function planSteps(todo: Todo, lead: Session | undefined, lookup: SessionLookup, status?: string): Pick<RowSteps, "planItems" | "stopped"> {
+  const planItems = extractPlanItems(lead?.plan);
+  if (!planItems.length) return {};
+  const stopped = isTodoDone(todo) || isCancelled(todo) ? undefined : stoppedState(status ?? todoStatus(todo, lookup));
+  return { planItems, ...(stopped ? { stopped } : {}) };
+}
+
 interface StepContext {
   byId: ReadonlyMap<string, Todo>;
   runningByTodoId: ReadonlyMap<string, Extract<RunningItem, { kind: "task" }>>;
@@ -543,10 +552,7 @@ export function buildRowSteps({ running, shelved = [], todos, sessions, lookup: 
       const timeDiff = (Date.parse(byId.get(a.todoId)?.created_at ?? "") || 0) - (Date.parse(byId.get(b.todoId)?.created_at ?? "") || 0);
       return timeDiff || a.todoId.localeCompare(b.todoId);
     });
-    const planItems = steps.length ? [] : extractPlanItems(liveLeadSession(todo, lookup)?.plan);
-    const stopped = planItems.length && !isTodoDone(todo) && !isCancelled(todo)
-      ? stoppedState(runningByTodoId.get(id)?.status ?? todoStatus(todo, lookup)) : undefined;
-    out.set(id, { steps, ...(planItems.length ? { planItems } : {}), ...(stopped ? { stopped } : {}) });
+    out.set(id, { steps, ...(steps.length ? {} : planSteps(todo, liveLeadSession(todo, lookup), lookup, runningByTodoId.get(id)?.status)) });
   }
   return out;
 }

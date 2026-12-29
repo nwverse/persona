@@ -348,6 +348,11 @@ a limit, a stop reason) stay on the line as before. A parent row says how many o
 displayed subtasks are complete. Its open steps include nested subtasks and link to each task and its live worker.
 Steps: `buildRowSteps` in
 `web/src/lib/assistant-overview.ts`; the opened part: `web/src/views/assistant/RowSteps.tsx`.
+Task detail can show the same checklist (web, #49376): **Agent steps** (`core/tasks.agent-steps` in Settings › Interface
+layout, under Advanced options, hidden by default) adds a Steps section under the glance card, above the brief and the tabs. It draws
+the plan of the Agent that Open goes to (`planSteps`; the rows, shared with the tray: `PlanStepRows.tsx`) and nothing when that session is gone or reports no
+checklist. The section has one place: Interface layout shows or hides it, and no reorder writes to it (`unordered` in
+`interface-layout-catalog.ts`).
 iOS does the same since #25668 (`RowSteps` / `RowStepsView` in `apple/Persona/Views/Assistant/Tasks/`, drawn by
 `AssistantActionBar`): the line leads with "Step n/m" from the Agent's latest progress report (the owner's 7c, 2026-12-07),
 else from its checklist, or "Subtasks n/m", then the hub's `activity_summary`; a row with subtasks, a checklist or an

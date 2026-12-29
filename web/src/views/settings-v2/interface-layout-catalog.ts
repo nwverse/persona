@@ -104,6 +104,8 @@ export interface WorkbenchItemDef {
   menuOnly?: boolean;
   /** Drawn in its own place whenever it is shown, never in the overflow menu. */
   neverInMenu?: boolean;
+  /** Drawn at one place whatever the region's order: shown or hidden only, never dragged and never given a position. */
+  unordered?: boolean;
   formFactors?: readonly UIPlacementFormFactor[];
   management?: WorkbenchManagementLink;
   /**
@@ -2631,6 +2633,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       { id: "core/tasks.story-journey-body", titleKey: "settings-ui-layout.item_tasks_story_journey_body", descKey: "settings-ui-layout.item_tasks_story_desc", icon: "workflow", defaultVisibility: "hidden" },
       { id: "core/tasks.story-scene-journey", titleKey: "settings-ui-layout.item_tasks_story_scene_journey", descKey: "settings-ui-layout.item_tasks_story_desc", icon: "workflow", defaultVisibility: "hidden" },
       { id: "core/tasks.story-shared-journey", titleKey: "settings-ui-layout.item_tasks_story_shared_journey", descKey: "settings-ui-layout.item_tasks_story_desc", icon: "workflow", defaultVisibility: "hidden" },
+      { id: "core/tasks.agent-steps", titleKey: "settings-ui-layout.item_tasks_agent_steps", descKey: "settings-ui-layout.item_tasks_agent_steps_desc", icon: "checklist", defaultVisibility: "hidden", neverInMenu: true, unordered: true },
       {
         id: "protected/tasks.toggle-done",
         hostProtected: true,

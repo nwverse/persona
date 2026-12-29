@@ -69,7 +69,7 @@ import {
   dismissRecommendationDigest,
   useDismissedRecommendationDigest,
 } from "./overall-adoption-dismiss";
-import { reorderableOrderOf } from "./projection";
+import { orderedLiveIdsOf, reorderableOrderOf } from "./projection";
 import { planCopyScopeDiff, type CopyScopeDiffPlan } from "./scope-diff";
 import {
   buildCanvasComposerDropOps,
@@ -237,7 +237,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       const undoLabel = entry
         ? t("settings-ui-layout.undo_reordered_item", { item: t(entry.item.titleKey) })
         : t("settings-ui-layout.undo_saved_generic");
-      const liveIds = resolved.liveEntryIds;
+      const liveIds = orderedLiveIdsOf(resolved);
       const liveIdx = liveIds.indexOf(targetId);
       const liveNextIdx = stepFrom(liveIds, liveIdx);
       // When moving a live entry within live entries, emit pure move_before without adopting unrelated entries.
@@ -276,8 +276,9 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       const undoLabel = entry
         ? t("settings-ui-layout.undo_reordered_item", { item: t(entry.item.titleKey) })
         : t("settings-ui-layout.undo_saved_generic");
-      if (resolved.liveEntryIds.includes(fromPid) && resolved.liveEntryIds.includes(toPid)) {
-        const ops = buildReorderOps(regionId, resolved.liveEntryIds, fromPid, toPid, pos);
+      const liveIds = orderedLiveIdsOf(resolved);
+      if (liveIds.includes(fromPid) && liveIds.includes(toPid)) {
+        const ops = buildReorderOps(regionId, liveIds, fromPid, toPid, pos);
         if (ops.length) void runPlacementPatch(ops, { undoLabel, singleEdit: true });
         return;
       }
