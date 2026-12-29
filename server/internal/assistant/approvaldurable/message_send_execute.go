@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
@@ -293,8 +294,18 @@ func (f messageSendFlow) Apply(p MessageSendPort,
 	}
 	allowUserAutonomous := !settings.OutboundUserConfirm(applyCtx, p.Store()) && !prepared.HasAllMention()
 	identityAllowed := meta.Identity == "bot" || (allowUserAutonomous && meta.Identity == "user")
+	preview := proto.ApprovalMessagePreview{
+		Channel: "message_send", Operation: "send",
+		Body: prepared.EditableText, OriginalRunes: utf8.RuneCountInString(prepared.EditableText),
+	}
+	if len(prepared.MentionLabels) > 0 {
+		preview.Mentions = append([]string(nil), prepared.MentionLabels...)
+	}
+	if prepared.HasAllMention() {
+		preview.Mentions = append(preview.Mentions, "\u6240\u6709\u4eba") // i18n-ignore: canonical everyone label
+	}
 	autonomousSend := !meta.NeedsPrivacyReview && identityAllowed &&
-		proto.AutonomousAllowedWithUserSender(outboundvoice.MessageSendAutonomousInteraction(meta.NeedsPrivacyReview, meta.PrepOptions, meta.DefaultSender), res, time.Now(), allowUserAutonomous)
+		proto.AutonomousAllowedWithUserSender(outboundvoice.MessageSendAutonomousInteraction(meta.NeedsPrivacyReview, meta.PrepOptions, meta.DefaultSender, preview), res, time.Now(), allowUserAutonomous)
 	if (!res.UserAllowed() && !autonomousSend) || (meta.NeedsPrivacyReview && res.Remembered) {
 		err := errors.New("the owner did not approve: nothing was sent.")
 		fail(err)
@@ -333,8 +344,20 @@ func (f messageSendFlow) Apply(p MessageSendPort,
 	if !legacyNoHash {
 		initialMentions = slices.Clone(meta.FrozenDraftMentions)
 	}
+	// Version 1 did not record how to render an owner edit. Unedited
+	// approvals always use the verified snapshot, including pre-upgrade data.
+	inline := chosen == nil
+	if chosen != nil {
+		if meta.PayloadHashVersion < 2 {
+			inline = chosen.Connector == "larkcli"
+		} else {
+			inline = slices.ContainsFunc(meta.ApprovedOptions, func(opt outboundvoice.FrozenOptionPayload) bool {
+				return opt.OptionKey() == string(chosen.Key) && opt.RendererVersion() == connectorwire.InlineAtVersion
+			})
+		}
+	}
 	finalEditableText, finalWireText, survivingMentions, edited, editErr := outboundvoice.ApplyMessageSendEdit(
-		prepared, baselineEditable, initialMentions, chosen, res.EditedText,
+		prepared, baselineEditable, initialMentions, inline, res.EditedText,
 		res.Remembered, res.PlainAllowWithEditedText(), ErrInvalidEditedAnswer,
 	)
 	if editErr != nil {
@@ -416,9 +439,13 @@ func (f messageSendFlow) Apply(p MessageSendPort,
 				return "", fmt.Errorf("%w: %w", approvalops.ErrStale, staleErr)
 			}
 		}
+		original, body := baselineEditable, finalEditableText
+		if inline {
+			original, body = prepared.WireText, finalWireText
+		}
 		sendReplyTo, sendReplyInThread, dispatchTarget, sendText, auditText, editedFrom, sendMentions, rendererVer, approvedHash, editedUnresolved, dErr := outboundvoice.ResolvePreparedMessageSendDelivery(
 			legacyNoHash, in.Channel, in.Target, in.ReplyTo, in.ReplyInThread, meta.Identity, in.SourceAccount,
-			chosen, prepared, baselineEditable, finalEditableText, finalWireText, survivingMentions, edited, meta.ApprovedOptions,
+			chosen, original, body, survivingMentions, edited, meta.ApprovedOptions,
 		)
 		if dErr != nil {
 			fail(dErr)
@@ -516,6 +543,11 @@ func (f messageSendFlow) ExecuteDurable(p MessageSendPort, ctx context.Context, 
 	prepared, err := outboundtext.Prepare(in.Text, in.Mentions)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
+	}
+	// Older descriptors may have been prepared by a different renderer.
+	// Version 2 binds the reviewed draft as well as its selected representation.
+	if meta.PayloadHashVersion >= 2 && (prepared.EditableText != meta.FrozenEditableText || !slices.Equal(outboundtext.PreparedMentions(prepared.Bindings), meta.FrozenDraftMentions)) {
+		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, outboundvoice.ErrApprovedTextMismatch)
 	}
 	return f.Apply(p, ctx, d.MachineID(), d.SessionID(), d.InteractionID(), in, meta, prepared, r, false, nil)
 }

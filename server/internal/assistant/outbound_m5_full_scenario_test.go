@@ -102,7 +102,7 @@ func TestMessageSendM5DMAndSecretGroupFeedIDApprovalEditAndRecallSettlement(t *t
 				Op:            "answer",
 				InteractionID: card.ID,
 				Answer: standingJSON(t, proto.Resolution{
-					Allow: &yes, SelectedSender: "extim:acct:1", EditedText: "Quick sync at 4pm?",
+					Allow: &yes, SelectedSender: "extim:acct:1", EditedText: "Quick sync at 4pm?", ApprovedTextSHA256: proto.DraftSHA256("Quick sync at 4pm?"),
 				}),
 			}); err != nil {
 				t.Fatalf("DM approve failed: %v", err)
@@ -1178,9 +1178,9 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		f.answerApp(AppInbox, assistantwire.InboxConfigMethod, func(json.RawMessage) (any, error) {
 			return nil, errors.New("inbox visibility config unavailable")
 		})
-		f.answerApp(AppInbox, assistantwire.InboxOutboundPrepare, func(json.RawMessage) (any, error) {
+		f.prepareOutbound = func(context.Context, assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
 			return assistantwire.InboxOutboundPrepareResult{}, nil
-		})
+		}
 		sends := 0
 		f.answerApp(AppInbox, assistantwire.InboxReply, func(json.RawMessage) (any, error) {
 			sends++
@@ -1220,9 +1220,9 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		f.answerApp(AppInbox, assistantwire.InboxConfigMethod, func(json.RawMessage) (any, error) {
 			return assistantwire.InboxConfig{}, nil
 		})
-		f.answerApp(AppInbox, assistantwire.InboxOutboundPrepare, func(json.RawMessage) (any, error) {
-			return nil, errors.New("outbound prepare RPC timeout")
-		})
+		f.prepareOutbound = func(_ context.Context, p assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
+			return assistantwire.InboxOutboundPrepareResult{}, errors.New("outbound prepare timeout")
+		}
 		f.answerApp(AppInbox, assistantwire.InboxMessagePolicy, func(json.RawMessage) (any, error) {
 			return map[string]bool{"sender_identity": true}, nil
 		})
