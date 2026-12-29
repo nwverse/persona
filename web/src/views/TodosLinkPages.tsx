@@ -127,17 +127,12 @@ function useTodoLinkRows({ route, manager, relatedRead }: { route: TasksRoute | 
   const calendar = route.name === "todos" && route.view === "calendar";
   return useCallback(async (signal: AbortSignal): Promise<LinkPageData> => {
     const headers = stampedHeaders(manager);
-    // The Core contract is authoritative for a target that reached this page. The conversation query is only sent when
-    // that manager's own roster flag (or the aggregate hello while its row is offline/unknown) proves the server filters
-    // before pagination; otherwise read the Core list without the parameter and filter locally, never detouring to the
-    // legacy ledger. A manager with `tasks_contracts_v1 === false` never reaches this page (its split gate shows the
-    // existing legacy/closed state).
-    const serverConversationFilter = Boolean(conversation) &&
-      taskConversationFilterEnabled(getState().features, entry?.online, entry?.tasks_conversation_filter_v1);
-    const core = contracts === true;
+    const core = conversation
+      ? taskConversationFilterEnabled(getState().features, entry?.online, entry?.tasks_conversation_filter_v1) && contracts !== false
+      : contracts === true;
     const load = async (useCore: boolean, cursor: string, seen: Set<string>, signal: AbortSignal): Promise<LinkPageData> => {
       const query: Record<string, string> = useCore ? { limit: "200", include: "owner_rows" } : { fields: "list", limit: "50" };
-      if (conversation && (!useCore || serverConversationFilter)) query.related_conversation_id = conversation;
+      if (conversation) query.related_conversation_id = conversation;
       if (cursor) query.cursor = cursor;
       let page: CursorPage;
       let rows: Todo[];
@@ -165,11 +160,7 @@ function useTodoLinkRows({ route, manager, relatedRead }: { route: TasksRoute | 
       if ((!next && page.has_more) || (next && seen.has(next))) throw new Error("incomplete_todo_list");
       const more = next ? (signal: AbortSignal) => load(useCore, next, new Set(seen).add(next), signal) : undefined;
       return { rows: rows.filter((row) => {
-        // A Core page read without the server-side conversation parameter is filtered locally. The same tie check
-        // applies to legacy reads unless the hub's related-conversation capability guarantees that server filtering.
-        const localConversationFilter = conversation &&
-          (useCore ? !serverConversationFilter : !relatedRead);
-        if (localConversationFilter && !taskInConversation(row, conversation) &&
+        if (conversation && !useCore && !relatedRead && !taskInConversation(row, conversation) &&
             row.conversation_id !== conversation) return false;
         return !direction || (row.effective_direction_id || row.direction_id) === direction;
       }), more };

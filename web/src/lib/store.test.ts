@@ -587,10 +587,9 @@ describe("strict /tasks backbone owner_rows and closed cursors (#34745 review re
     expect(getState().todos.map((t) => t.id)).toEqual(expect.arrayContaining(["todo_p1", "todo_p2"]));
   });
 
-  it("restarts the Core closed walk instead of replaying a legacy cursor after the /todos backbone fallback", async () => {
-    // Real legacy /todos cursors are base64 JSON {created_at,id}. The backbone fell back to the full /todos envelope
-    // because the /tasks active page omitted the owner_rows marker, but the contract is still advertised: history
-    // drops that legacy position and reads the Core closed window from page one.
+  it("falls back to the full /todos ledger once when the owner_rows honor marker is absent", async () => {
+    // Real legacy /todos cursors are base64 JSON {created_at,id}; the dialect detector routes them to /todos even
+    // though the capability gate advertises the strict domain.
     const legacyCursor = Buffer.from(JSON.stringify({ created_at: "2026-10-01T00:00:00Z", id: "todo_boundary" })).toString("base64url");
     const requested: string[] = [];
     const fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
@@ -600,10 +599,10 @@ describe("strict /tasks backbone owner_rows and closed cursors (#34745 review re
         // An N-1 hub ignores include and answers the default pure projection without the marker.
         return Response.json({ tasks: [taskRow("todo_pure_only")] });
       }
-      if (u.pathname === "/api/v1/tasks" && u.searchParams.get("filter") === "closed") {
-        return Response.json({ tasks: [taskRow("todo_core_closed", "assistant", "done")], next_cursor: undefined }, { headers: ownerMarker });
-      }
       if (u.pathname === "/api/v1/todos") {
+        if (u.searchParams.get("cursor") === legacyCursor) {
+          return Response.json({ todos: [{ id: "todo_legacy_older", title: "older", created_at: "", updated_at: "", done_at: "2026-10-01T00:00:00Z" }], has_more: false });
+        }
         return Response.json({ todos: [
           { id: "todo_pure_only", title: "pure", created_at: "", updated_at: "" },
           { id: "todo_concern_legacy", title: "concern", kind: "concern", created_at: "", updated_at: "" },
@@ -623,16 +622,15 @@ describe("strict /tasks backbone owner_rows and closed cursors (#34745 review re
     expect(ids).toContain("todo_concern_legacy");
     expect(ids).toContain("todo_ask_legacy");
     expect(ids).toContain("todo_pure_only");
+    // The fallback seeds legacy-dialect cursors; history must replay them on /todos, never /tasks.
     expect(getState().closedCursors.assistant).toEqual({ next_cursor: legacyCursor, has_more: true });
 
     await loadOlderClosed("assistant");
-    // The legacy cursor is never replayed against /todos; the Core closed first page is used instead.
-    expect(requested.some((q) => q.includes(`cursor=${legacyCursor}`))).toBe(false);
-    const closedPage = requested.find((q) => q.includes("/api/v1/tasks?") && q.includes("filter=closed"));
-    expect(closedPage).toBeTruthy();
-    expect(closedPage).not.toContain("cursor=");
-    expect(getState().todos.map((t) => t.id)).toContain("todo_core_closed");
-    expect(getState().closedCursors.assistant).toEqual({ next_cursor: "", has_more: false });
+    const history = requested.find((q) => q.includes(`cursor=${legacyCursor}`));
+    expect(history).toBeTruthy();
+    expect(history).toContain("/api/v1/todos?");
+    expect(history).not.toContain("/api/v1/tasks");
+    expect(getState().todos.map((t) => t.id)).toContain("todo_legacy_older");
   });
 
   it("seeds per-manager closed cursors from stamped closed windows and lets loadOlderClosed page them", async () => {

@@ -7,6 +7,7 @@ import { getState, setClosedHistoryLoading, updateTodoCache, type State } from "
 import { taskInConversation } from "../../lib/task-cards";
 import { isClosedForHistory, type Todo } from "../../lib/todos";
 import {
+  TASK_OWNER_ROWS_HEADER,
   taskDomainBackboneEnabled,
   taskSummaryToTodo,
 } from "../../lib/todo-domain-wire";
@@ -122,26 +123,37 @@ async function readOlderClosed(
   const domainGate = taskDomainBackboneEnabled(getState().features, getState().assistant?.tasks_kernel);
   for (const [manager, start] of starts) {
     delete errors[manager];
-    let cursor = start.next_cursor;
-    // The Core capability is live: a cursor minted by the legacy /todos ledger (created_at dialect) cannot be replayed
-    // against /tasks. Drop it and walk the Core closed window from its first page instead; already displayed rows are
-    // skipped by the id dedupe below, so nothing is lost or duplicated.
-    let restartedFromFirstPage = false;
-    if (domainGate && cursorTransport(cursor, domainGate) === "legacy") {
-      cursor = "";
-      restartedFromFirstPage = true;
-    }
-    for (let page = 0; (cursor || (page === 0 && restartedFromFirstPage)) && page < 3; page++) {
+    const heldPosition = start.next_cursor;
+    // A cursor minted by the legacy /todos ledger (created_at dialect) cannot be replayed against /tasks. While the
+    // Core capability is live, restart the Core closed window from its first page — but keep the legacy position until
+    // that first page is authoritatively honored (the owner_rows header). A server that ignores include=owner_rows
+    // (v0.18–v0.22) or a first-page 503/timeout leaves the original legacy walk intact: the position is written
+    // back and the error stays visible, so a retry resumes the same recovery and no older row is lost.
+    const restart = domainGate && cursorTransport(heldPosition, domainGate) === "legacy";
+    let cursor = restart ? "" : heldPosition;
+    let coreConfirmed = !restart;
+    for (let page = 0; page < 3 && (cursor || (page === 0 && restart)); page++) {
       try {
         const domain = cursorTransport(cursor, domainGate) === "tasks";
         if (domain) {
           // The backbone seeds these cursors from an include=owner_rows closed window; the server binds the cursor to
           // that projection and rejects a replay without the same include.
+          let honoredOwnerRows = false;
           const query = new URLSearchParams({ filter: "closed", limit: "50", include: "owner_rows" });
           if (cursor) query.set("cursor", cursor);
-          const answer = await api<TaskClosedPageAnswer>(`/tasks?${query}`, { headers: stampedHeaders(manager) });
+          const answer = await api<TaskClosedPageAnswer>(`/tasks?${query}`, {
+            headers: stampedHeaders(manager),
+            onResponse: (headers) => { honoredOwnerRows = headers?.get(TASK_OWNER_ROWS_HEADER) === "1"; },
+          });
           const known = currentIds();
           if (!known) return;
+          if (restart && !coreConfirmed && !honoredOwnerRows) {
+            // This server answered the Core list without the owner_rows projection: do not use the page (it omits
+            // standalone concern/ask rows), and continue the original legacy walk from its held position.
+            cursor = heldPosition;
+            continue;
+          }
+          coreConfirmed = true;
           const before = added.size;
           for (const summary of answer.tasks ?? []) {
             const todo = taskSummaryToTodo(summary);
@@ -163,6 +175,14 @@ async function readOlderClosed(
         }
       } catch (reason) {
         if (!currentIds()) return;
+        if (restart && !coreConfirmed && isPreHandlerRouteAbsent(reason)) {
+          // The Core route is absent before its handler ran on this manager: fall through to the legacy ledger once.
+          cursor = heldPosition;
+          continue;
+        }
+        // A transient failure (503/timeout) or a business refusal on the first Core page must not drop the held
+        // position: restore it so the next click retries the same recovery and the error remains associated with it.
+        if (restart && !coreConfirmed) cursor = heldPosition;
         errors[manager] = { cursor, message: errorText(reason) };
         break;
       }
