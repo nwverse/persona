@@ -40,6 +40,7 @@ func newDispositionApp(t *testing.T, entries map[string]*entry.Entry, rules ...*
 		t.Fatalf("save initial ledger: %v", err)
 	}
 	a.openLedger(dir)
+	t.Cleanup(a.waitWarmPool)
 	return a, st
 }
 
