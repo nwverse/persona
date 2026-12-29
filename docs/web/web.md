@@ -552,8 +552,9 @@ A cold visit to the main conversation downloads the part's rules twice, about 26
 messages. The second file is not cut down to the rules the first one lacks: rules with equal weight are decided by their
 order, so the part's rules that must win over a later-loaded one would have to be found and repeated, and the result
 would no longer be the stylesheet that was tested. The offline shell keeps both files, since `index.html` names them. On
-a navigation the service worker leaves the whole file to the page for up to 15 seconds (`laterIn` and `broughtByPage` in
-`src/lib/`), so it does not download beside the first screen after a deploy. A worker that installs (a first visit, or a
+a navigation the service worker leaves the whole file to the page for up to 15 seconds, the files the page is downloading
+until they arrive, and the shell's other files until the page has gone 2 seconds without asking for one (`laterIn` in `src/lib/sw-routes.ts`, `pageFirst` in
+`src/lib/sw-shell.ts`), so it does not download beside the first screen after a deploy. A worker that installs (a first visit, or a
 new `sw.js`) fetches both at once.
 
 ## Subpaths (#2563)
@@ -1513,9 +1514,8 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   Those last two poll every `interval` seconds with the same `step` and no values until a different step or `done` comes back. `extension_auth` updates the details and list in place (unsigned-in entries append "· Not signed in" to their status). `auth.page` (the sign-in page for old clients) is not listed under Pages.
   About lists the command-line tools and versions used by this release (reused tools marked as already on the machine). Install progress adds an Install command-line tools step, with one row per program (reused ones say they use the copy on this machine); the current download has a progress bar, and `tools_failed` says "Command-line tools couldn't be installed: …".
   Once installed, `next: "auth"` opens the extension details and immediately opens sign-in.
-  **New and old APIs** (#1845, `lib/extension-api.ts`, [extensions.md](../extensions/extensions.md) ("Naming and compatibility")): when hello features contain `extensions`, request `/api/v1/extensions/…` (fields `extensions` / `extension` / `extension_name`);
-  otherwise (old hub, or before hello) request `/api/v1/plugins/…` (`plugins` / `plugin` / `plugin_name`). Read both field sets; market previews send both keys in `{market, extension, plugin}`.
-  Listen for `extension_ui`; a hub with the new API also sends the old `plugin_ui` for old Apps, and the web only reads `plugin_ui` on old hubs. Market signature status (#1848's `signature`) appears in the market row ("Signature verified", "Unsigned", and so on).
+  **New and old APIs** (#1845, `lib/extension-api.ts`, [extensions.md](../extensions/extensions.md) ("Naming and compatibility")): the web requests only `/api/v1/extensions/…` (fields `extensions` / `extension` / `extension_name`), which every stable hub release serves.
+  Listen for `extension_ui`; the hub also sends the old `plugin_ui` for old Apps, and the web ignores it. Market signature status (#1848's `signature`) appears in the market row ("Signature verified", "Unsigned", and so on).
   **Chat channels** appear in the Integrations & Extensions filter when the hub serves them ([channels.md](../extensions/channels.md)). Old Channels bookmarks still open the matching filter or detail. Each detail shows its state, account, and last message when available. Editable channels can be enabled, bound by fields, QR or a pairing code, unbound with confirmation, and given a default destination. The detail also shows active routing overrides and feature controls supplied by the hub. A connected channel can send a test where supported. Read-only channels show their status and can link to the integration where they are configured.
   Channel controls live in `settings/integrations/ChannelControls.tsx`. When an extension contributes several channels, its detail opens the others using the same assistant. A conversation still shows its channel's source mark in the chat and chat list (`lib/channel-source.ts`). The browser fixture uses `MOCK_CHANNELS=1`.
 

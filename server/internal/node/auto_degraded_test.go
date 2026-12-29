@@ -9,6 +9,46 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// A Cursor runtime modes readback applies model and effort independently: a
+// model-only report clears the effort, an effort-only report keeps the model.
+func TestCursorPartialSelection(t *testing.T) {
+	n, _ := runtimeNode(t)
+	hello := assistantRuntimeHello()
+	hello["runtime"], hello["name"], hello["launcher"], hello["agent"] = "cursor-cli", "Cursor CLI", "cursor", cursorAgent
+	hello["caps"].(map[string]any)["modes"] = true
+	hello["caps"].(map[string]any)["model"] = true
+	host := dialRuntime(t, n, hello)
+	id := "cursor-rt-partial"
+	n.state.put(id, sessionState{Launcher: cursorAgent, Cwd: "/tmp/proj", AppMode: proto.ModeDefault, Model: "m1", ModelEffort: "high"})
+	host.answer = func(method string, _ json.RawMessage) (any, error) {
+		if method == "session.modes" {
+			return map[string]any{"model": "m2"}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	conn := n.runtimes.ready()[0]
+	call := func(params map[string]any) {
+		b, _ := json.Marshal(params)
+		if _, err, handled := n.runtimeHandle(t.Context(), conn, "session.modes", b); !handled || err != nil {
+			t.Fatalf("runtimeHandle session.modes = handled=%v err=%v", handled, err)
+		}
+	}
+	call(map[string]any{"session_id": id, "model": "m2"})
+	if st, ok := n.state.get(id); !ok || st.Model != "m2" || st.ModelEffort != "" {
+		t.Fatalf("model-only readback = %+v ok=%v", st, ok)
+	}
+	host.answer = func(method string, _ json.RawMessage) (any, error) {
+		if method == "session.modes" {
+			return map[string]any{"effort": "low"}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	call(map[string]any{"session_id": id, "effort": "low"})
+	if st, ok := n.state.get(id); !ok || st.Model != "m2" || st.ModelEffort != "low" {
+		t.Fatalf("effort-only readback = %+v ok=%v", st, ok)
+	}
+}
+
 func TestAutoDegradedEndToEnd(t *testing.T) {
 	t.Run("assistant start auto degraded vs native bypass and mode clear", func(t *testing.T) {
 		n, hub := runtimeNode(t)
@@ -102,29 +142,8 @@ func TestAutoDegradedEndToEnd(t *testing.T) {
 		}
 	})
 
-	t.Run("recordAgyRuntimeStart and external session non-fabrication", func(t *testing.T) {
+	t.Run("external session non-fabrication", func(t *testing.T) {
 		n, _ := runtimeNode(t)
-		h := &runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}}
-
-		nativeBypass := &proto.Session{SessionID: "agy-rt-native", Agent: agyAgent, PermissionMode: proto.ModeBypass}
-		n.recordAgyRuntimeStart(h, nativeBypass, runtimeStartParams{Cwd: "/tmp/proj", Launcher: agyAgent, PermissionMode: proto.ModeBypass}, readonlyStartEvidence{})
-		if nativeBypass.AutoDegraded || n.autoDegradedOf(nativeBypass.SessionID) {
-			t.Fatalf("native bypass runtime start unexpectedly flagged auto_degraded")
-		}
-
-		degraded := &proto.Session{SessionID: "agy-rt-degraded", Agent: agyAgent, PermissionMode: proto.ModeBypass}
-		n.recordAgyRuntimeStart(h, degraded, runtimeStartParams{Cwd: "/tmp/proj", Launcher: agyAgent, PermissionMode: "auto"}, readonlyStartEvidence{})
-		if !degraded.AutoDegraded || !n.autoDegradedOf(degraded.SessionID) {
-			t.Fatalf("degraded auto runtime start was not flagged auto_degraded")
-		}
-		// Reset in-memory n.modes to simulate restart: persisted state still reports auto_degraded=true.
-		n.mu.Lock()
-		n.modes = map[string]sessionModes{}
-		n.mu.Unlock()
-		if !n.autoDegradedOf(degraded.SessionID) {
-			t.Fatalf("auto_degraded did not survive in-memory n.modes reset")
-		}
-
 		// External session without state record stays in-memory only (no fabricated personaStart).
 		n.setAutoDegraded("agy-external-1", true)
 		if !n.autoDegradedOf("agy-external-1") {

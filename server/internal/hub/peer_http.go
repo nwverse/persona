@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/artifactrules"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/federation/voice"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/peercount"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
@@ -42,7 +43,6 @@ const (
 	hdrPeerLocal = "X-Persona-Peer-Local"
 )
 
-type meshTTLKey struct{}
 type incomingPeerKey struct{}
 
 // Only acceptPeerStream can put a connection on the peer listener.
@@ -194,7 +194,7 @@ func (h *Hub) setupPeerHTTP(l *federation.Link) {
 		BufferPool: &peerCopyBuffers,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme, pr.Out.URL.Host, pr.Out.Host = "http", "peer", "peer"
-			compat.SetHeader(pr.Out.Header, hdrPeerTTL, strconv.Itoa(meshTTLOf(pr.In.Context())-1))
+			pr.Out.Header.Set(hdrPeerTTL, strconv.Itoa(federation.TTL(pr.In.Context())-1))
 			pr.Out.Header.Del("X-Forwarded-For")
 		},
 		Transport:      l.Transport,
@@ -230,35 +230,26 @@ func (h *Hub) meshLoopError(w http.ResponseWriter, r *http.Request) {
 	writeCode(w, http.StatusLoopDetected, "mesh_loop", i18n.T(h.requestLang(r), "hub-peer_http.loop"), nil)
 }
 
-func meshTTLOf(ctx context.Context) int {
-	if n, ok := ctx.Value(meshTTLKey{}).(int); ok {
-		return n
-	}
-	return federation.MeshTTL
-}
-
 // Only the authenticated peer listener accepts these forwarding headers.
 func (h *Hub) servePeerHTTP(w http.ResponseWriter, r *http.Request) {
-	for _, header := range [...]string{hdrPeerTTL, hdrPeerSource, hdrPeerNode, hdrPeerTunnel, hdrPeerClient, hdrPeerFrom, hdrPeerLocal, federation.PeerAuthHeader} {
-		if compat.HeaderConflict(r.Header, header) {
-			writeErr(w, http.StatusBadRequest, errors.New("conflicting peer headers"))
-			return
-		}
+	if !compat.CleanHeaders(r.Header, contractHeaders) {
+		writeErr(w, http.StatusBadRequest, errors.New("conflicting peer headers"))
+		return
 	}
 	incoming, _ := r.Context().Value(incomingPeerKey{}).(*federation.Link)
 	if incoming != nil && !h.peerComponent().ActivePeer(incoming) {
 		writeErr(w, http.StatusForbidden, federation.ErrLinkUnpaired)
 		return
 	}
-	ttl, err := strconv.Atoi(compat.Header(r.Header, hdrPeerTTL))
+	ttl, err := strconv.Atoi(r.Header.Get(hdrPeerTTL))
 	if err != nil || ttl <= 0 || ttl > federation.MeshTTL {
 		h.meshLoopError(w, r)
 		return
 	}
-	r = r.WithContext(context.WithValue(r.Context(), meshTTLKey{}, ttl))
-	if target := compat.Header(r.Header, hdrPeerNode); target != "" {
+	r = r.WithContext(federation.WithTTL(r.Context(), ttl))
+	if target := r.Header.Get(hdrPeerNode); target != "" {
 		// Reject a node stream that has returned to its opener, including requests from legacy members.
-		if compat.Header(r.Header, hdrPeerFrom) == h.hubID() {
+		if r.Header.Get(hdrPeerFrom) == h.hubID() {
 			h.meshLoopError(w, r)
 			return
 		}
@@ -269,11 +260,11 @@ func (h *Hub) servePeerHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		h.serveNodeOpen(w, r, compat.Header(r.Header, hdrPeerFrom), mid)
+		h.serveNodeOpen(w, r, r.Header.Get(hdrPeerFrom), mid)
 		return
 	}
-	if target := compat.Header(r.Header, hdrPeerTunnel); target != "" {
-		if compat.Header(r.Header, hdrPeerFrom) == h.hubID() {
+	if target := r.Header.Get(hdrPeerTunnel); target != "" {
+		if r.Header.Get(hdrPeerFrom) == h.hubID() {
 			h.meshLoopError(w, r)
 			return
 		}
@@ -283,17 +274,17 @@ func (h *Hub) servePeerHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		h.peerComponent().ServeTunnelOpen(w, r, compat.Header(r.Header, hdrPeerFrom))
+		h.peerComponent().ServeTunnelOpen(w, r, r.Header.Get(hdrPeerFrom))
 		return
 	}
-	fs, ok := parseForwardedSource(compat.Header(r.Header, hdrPeerSource))
+	fs, ok := parseForwardedSource(r.Header.Get(hdrPeerSource))
 	if !ok || !strings.HasPrefix(r.URL.Path, "/api/") {
 		writeErr(w, http.StatusBadRequest, errors.New("not a request another hub may pass on"))
 		return
 	}
 	if !h.peerComponent().IsCenter() {
-		compat.DelHeader(r.Header, hdrPeerLocal)
-		compat.DelHeader(r.Header, federation.PeerAuthHeader)
+		r.Header.Del(hdrPeerLocal)
+		r.Header.Del(federation.PeerAuthHeader)
 		h.forwardToCenter(w, r) // on the way to the center
 		return
 	}
@@ -302,11 +293,11 @@ func (h *Hub) servePeerHTTP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("not serving yet"))
 		return
 	}
-	localHub := compat.Header(r.Header, hdrPeerLocal)
-	compat.DelHeader(r.Header, hdrPeerSource)
-	compat.DelHeader(r.Header, hdrPeerTTL)
-	compat.DelHeader(r.Header, hdrPeerLocal)
-	compat.DelHeader(r.Header, federation.PeerAuthHeader)
+	localHub := r.Header.Get(hdrPeerLocal)
+	r.Header.Del(hdrPeerSource)
+	r.Header.Del(hdrPeerTTL)
+	r.Header.Del(hdrPeerLocal)
+	r.Header.Del(federation.PeerAuthHeader)
 	r.RemoteAddr = net.JoinHostPort(fs.ip.String(), "0")
 	if fs.tls {
 		r.TLS = &tls.ConnectionState{HandshakeComplete: true} // it reached the member over TLS
@@ -346,7 +337,7 @@ func (h *Hub) meshForwardTo(w http.ResponseWriter, r *http.Request, to string) b
 		return false
 	}
 	from, _ := r.Context().Value(incomingPeerKey{}).(*federation.Link)
-	if meshTTLOf(r.Context()) <= 1 || from != nil && from.HubID == l.HubID {
+	if federation.TTL(r.Context()) <= 1 || from != nil && from.HubID == l.HubID {
 		h.meshLoopError(w, r)
 		return true
 	}
@@ -412,17 +403,19 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 		// Replace whole header entries before any proxy sees them. The proxy clones their values before writing.
 		forward.Header = maps.Clone(r.Header)
 		keepCredentials(forward.Header)
+		forward.Header.Del(compat.HeaderName(hdrPeerSource))
+		forward.Header.Del(compat.HeaderName(hdrPeerTTL))
 		compat.DelHeader(forward.Header, hdrPeerNode)
 		compat.DelHeader(forward.Header, hdrPeerTunnel)
 		compat.DelHeader(forward.Header, hdrPeerClient)
 		compat.DelHeader(forward.Header, hdrPeerFrom)
 		compat.DelHeader(forward.Header, hdrPeerLocal)
 		compat.DelHeader(forward.Header, federation.PeerAuthHeader)
-		compat.SetHeader(forward.Header, hdrPeerSource, kind+" "+ip.Unmap().String()+" "+tlsWord)
+		forward.Header.Set(hdrPeerSource, kind+" "+ip.Unmap().String()+" "+tlsWord)
 		var to toClient
 		if h.fromThisMachine(r) {
 			// The primary can verify this member's mesh identity. The member keeps its own master token local.
-			compat.SetHeader(forward.Header, hdrPeerLocal, h.hubID())
+			forward.Header.Set(hdrPeerLocal, h.hubID())
 			forward.Header.Del("Authorization")
 		} else {
 			forward, to.protocol = httpauth.WSAuthForCenter(forward)
@@ -452,10 +445,10 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 				return h.chargeRefusal(w, r, ext)
 			}
 		}
-		if extID, leaf, ok := isVoiceExtensionPath(r.URL.Path); ok {
-			h.serveMemberVoiceRoute(cw, r, forward, next, extID, leaf)
-		} else if key, ok := isExtensionListRequest(r); ok {
-			h.serveMemberExtensionList(cw, r, forward, key)
+		if extID, leaf, ok := extwire.VoiceExtensionPath(r.URL.Path); ok {
+			h.peerComponent().ServeMemberVoiceRoute(cw, r, forward, next, extID, leaf)
+		} else if key, ok := voice.ListRequest(r); ok {
+			h.peerComponent().ServeMemberExtensionList(cw, r, forward, key)
 		} else {
 			h.forwardToCenter(cw, forward)
 		}

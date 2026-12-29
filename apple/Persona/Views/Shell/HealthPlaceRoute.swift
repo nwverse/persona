@@ -117,15 +117,14 @@ nonisolated enum HealthPlaceRouteResolver {
 
     struct Deps {
         var api: () -> APIClient?
-        var slotsScope: () -> ExtensionSlots.Scope?
-        var slotsPages: () -> [ExtensionUIPlace]
+        /// The successfully read catalog for the current source, or nil while loading / after a failed first read.
+        var loadedCatalog: () -> ExtensionSlots.LoadedCatalog?
         var fetchDefaultNavPages: (APIClient) async throws -> [ExtensionUIPlace]
 
         static func live(app: AppModel = .shared, slots: ExtensionSlots = .shared) -> Deps {
             Deps(
                 api: { app.api },
-                slotsScope: { slots.scope },
-                slotsPages: { slots.pages },
+                loadedCatalog: { slots.loadedCatalog },
                 fetchDefaultNavPages: { api in
                     let catalog = try await api.manager(nil).extensionCatalog(placement: HealthExtensionRoute.navPlacement)
                     return catalog.map(\.place)
@@ -166,7 +165,11 @@ nonisolated enum HealthPlaceRouteResolver {
     private(set) var extensionHomeUnsupported = false
     private(set) var probedScope: ScopeKey?
     @ObservationIgnored private var generation = 0
-    @ObservationIgnored private var bypassSharedSlots = false
+    /// One in-flight catalog fetch shared by the RootView and Health page callers: cancelling one caller's SwiftUI task
+    /// must not cancel the fetch the other caller is awaiting, otherwise `ready` stays false for the current scope.
+    @ObservationIgnored private var inFlightScope: ScopeKey?
+    @ObservationIgnored private var inFlightToken: UUID?
+    @ObservationIgnored private var inFlightTask: Task<Void, Never>?
     @ObservationIgnored private let deps: Deps
 
     init(deps: Deps = .live()) {
@@ -188,22 +191,28 @@ nonisolated enum HealthPlaceRouteResolver {
         extensionHomeUnsupported = true
     }
 
-    private func canReuseSharedSlots(for scope: ScopeKey) -> Bool {
-        guard !bypassSharedSlots,
-              !scope.isDemo,
+    /// The successfully read shared catalog for this scope, or nil while loading, failed, or owned by another
+    /// default Manager. Owner and pages come from one fact (`ExtensionSlots.LoadedCatalog`).
+    private func currentSharedCatalog(_ scope: ScopeKey) -> ExtensionSlots.LoadedCatalog? {
+        guard !scope.isDemo,
               scope.connected,
               scope.slotsSupported,
-              let loaded = deps.slotsScope(),
-              loaded.group == scope.hubGroup,
-              loaded.manager == nil else {
-            return false
-        }
-        return scope.hubURL.isEmpty || loaded.hub == scope.hubURL
+              let catalog = deps.loadedCatalog(),
+              catalog.scope.group == scope.hubGroup,
+              catalog.scope.manager == nil,
+              scope.hubURL.isEmpty || catalog.scope.hub == scope.hubURL else { return nil }
+        let loadedDefault = catalog.defaultManagerID?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let loadedOwner = (loadedDefault?.isEmpty == false) ? loadedDefault : nil
+        guard loadedOwner == scope.normalizedDefaultManagerID else { return nil }
+        return catalog
     }
 
     func syncFromSharedSlots(scope: ScopeKey) {
-        guard !hasPendingDefaultManagerSwitch(for: scope), canReuseSharedSlots(for: scope) else { return }
-        let hasHome = HealthPlaceRouteResolver.hasHealthExtensionHomeSlot(in: deps.slotsPages())
+        // A default-Manager replacement whose probe has not run yet must never adopt the previous Manager's catalog.
+        guard !hasPendingDefaultManagerSwitch(for: scope) else { return }
+        guard let catalog = currentSharedCatalog(scope) else { return }
+        let hasHome = HealthPlaceRouteResolver.hasHealthExtensionHomeSlot(in: catalog.pages)
         if !ready || hasExtensionHome != hasHome || probedScope != scope {
             probedScope = scope
             ready = true
@@ -213,6 +222,35 @@ nonisolated enum HealthPlaceRouteResolver {
     }
 
     func probe(scope: ScopeKey, force: Bool = false) async {
+        if !force, probedScope == scope, ready { return }
+        // RootView and HealthPlacePage can probe the same scope at once. Share one fetch so cancelling either
+        // SwiftUI task (the Health page disappearing) cannot leave the shared probe stuck at `ready == false`.
+        if !force, let task = inFlightTask, inFlightScope == scope {
+            await task.value
+            return
+        }
+        let token = UUID()
+        inFlightTask?.cancel()
+        let task = Task { @MainActor in
+            await performProbe(scope: scope, force: force, token: token)
+        }
+        inFlightToken = token
+        inFlightTask = task
+        inFlightScope = scope
+        await task.value
+    }
+
+    func performProbe(scope: ScopeKey, force: Bool, token: UUID) async {
+        defer {
+            if inFlightToken == token {
+                inFlightTask = nil
+                inFlightScope = nil
+                inFlightToken = nil
+            }
+        }
+        // A task created before a newer probe took over (and cancelled) may only start afterwards. Bail before
+        // touching generation/probedScope so it cannot clobber the current scope and leave the page not-ready.
+        guard !Task.isCancelled, inFlightToken == token else { return }
         if !force, probedScope == scope, ready { return }
         let previous = probedScope
         let connectionChanged = previous?.hubURL != scope.hubURL
@@ -227,12 +265,10 @@ nonisolated enum HealthPlaceRouteResolver {
             extensionHomeUnsupported = false
         }
         if connectionChanged {
-            bypassSharedSlots = false
             hasExtensionHome = false
         } else if defaultManagerChanged {
-            // `ExtensionSlots.shared` does not include raw default-manager ID in its Source key, so after a
-            // `managers` push replaces the default manager its cached pages may still belong to the previous default.
-            bypassSharedSlots = true
+            // The Source identity now includes the default Manager, so the previous catalog is not current and the
+            // shared reuse check below fails until the new default's source is loaded; fetch it directly.
             hasExtensionHome = false
         }
         probedScope = scope
@@ -243,9 +279,9 @@ nonisolated enum HealthPlaceRouteResolver {
             return
         }
 
-        if !force, !defaultManagerChanged, canReuseSharedSlots(for: scope) {
+        if !force, !defaultManagerChanged, let catalog = currentSharedCatalog(scope) {
             ready = true
-            hasExtensionHome = HealthPlaceRouteResolver.hasHealthExtensionHomeSlot(in: deps.slotsPages())
+            hasExtensionHome = HealthPlaceRouteResolver.hasHealthExtensionHomeSlot(in: catalog.pages)
             return
         }
 

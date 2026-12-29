@@ -161,17 +161,8 @@ func (n *Node) openCodexWait(ctx context.Context, pane, cwd, launcher, mode stri
 		excluded = p.id
 	}
 	w := panes.NewWait(id, pane, cwd, began, false, excluded)
-	st := sessionState{Pane: pane, Launcher: launcher, Cwd: cwd, StartedAt: began.UTC(), Model: execution.Model, ModelEffort: execution.Effort, CodexStartTier: execution.ServiceTier, DispatchReadonly: execution.EnforceReadonly}
-	st.OrcaBackendWorkspace = localws.LaunchFrom(ctx) != nil && host.ParsePane(pane).Kind == host.Orca
-	if mode == proto.ModeBypass { // as a start with a message keeps it (codex_start.go), for the thread to take
-		st.AppMode = mode
-	}
-	if codexModeIsReadOnly(mode) {
-		st.AppMode = proto.ModePlan
-		st.PlanThen = proto.PlanAfterMode(execution.PlanThen)
-	}
-	keepClearMetadata(ctx, &st)
-	n.state.put(id, st)
+	at := startPlace{pane: pane, backend: localws.LaunchFrom(ctx) != nil && host.ParsePane(pane).Kind == host.Orca, cleared: clearingSession(ctx)}
+	n.state.startCodexWait(id, at, launcher, cwd, mode, execution, began)
 	n.mu.Lock()
 	// The hub gives the binding back after a restart, which is how the row is known again (codexWaitOf).
 	previous := n.panes.AddWait(n.paneGrantsLocked(), w, reportToken)
@@ -631,7 +622,7 @@ func (n *Node) attachCodexWait(ctx context.Context, w *panes.Wait, thread, how s
 		state.persistMu.Lock()
 	}
 	n.mu.Lock()
-	if !n.panes.Promote(n.paneGrantsLocked(), w, thread, n.agents[thread].PaneID, time.Now()) {
+	if !n.panes.Promote(n.paneGrantsLocked(), w, thread, n.panes.Agent(thread).PaneID, time.Now()) {
 		n.mu.Unlock()
 		if state != nil {
 			state.persistMu.Unlock()
@@ -641,17 +632,6 @@ func (n *Node) attachCodexWait(ctx context.Context, w *panes.Wait, thread, how s
 	var persists []func()
 	if state != nil {
 		persists = state.stageCodexWaitPromotion(w.ID(), thread, w.Pane(), w.Manual())
-	}
-	if row, ok := n.agents[w.ID()]; ok && row.PaneID == w.Pane() {
-		delete(n.agents, w.ID())
-		if _, exists := n.agents[thread]; !exists {
-			n.agents[thread] = row
-		}
-		if n.onAgentsList[w.ID()] {
-			n.onAgentsList = maps.Clone(n.onAgentsList)
-			delete(n.onAgentsList, w.ID())
-			n.onAgentsList[thread] = true
-		}
 	}
 	n.mu.Unlock()
 	if state != nil {
@@ -665,7 +645,7 @@ func (n *Node) attachCodexWait(ctx context.Context, w *panes.Wait, thread, how s
 		n.namePersonaTab(ctx, w.Pane(), thread)
 		if w.Excluded() != "" {
 			n.mu.Lock()
-			mark := n.personaTabLocked(n.agents[thread])
+			mark := n.personaTabLocked(n.panes.Agent(thread))
 			n.mu.Unlock()
 			if mark == w.ID() {
 				if h, ref, err := n.paneHost(w.Pane()); err == nil {

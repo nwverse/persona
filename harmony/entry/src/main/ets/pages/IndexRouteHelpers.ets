@@ -58,7 +58,7 @@ export interface PairFailureResolution {
   readonly expandAccess: boolean;
 }
 
-export function classifyIndexPairFailure(error: Error): PairFailureResolution {
+export function classifyIndexPairFailure(error: Error, hasCloudflareAccess: boolean = false): PairFailureResolution {
   const cause = error as Object as Record<string, Object>;
   const raw = cause['code'];
   const name = typeof raw === 'string' && raw ? raw : error.message;
@@ -73,7 +73,10 @@ export function classifyIndexPairFailure(error: Error): PairFailureResolution {
   if (['hub_identity_mismatch', 'hub_pin_mismatch', 'tls_pin_mismatch'].includes(name)) {
     return { diagnosticCode, errorKey: 'hub_identity_error', expandAccess: false };
   }
-  if (['credentials_require_https', 'invalid_pairing', 'invalid_pin', 'hub_unavailable', 'pairing_already_used'].includes(name)) {
+  if (name === 'credentials_require_https') {
+    return { diagnosticCode, errorKey: name, expandAccess: hasCloudflareAccess };
+  }
+  if (['invalid_pairing', 'invalid_pin', 'hub_unavailable', 'pairing_already_used'].includes(name)) {
     return { diagnosticCode, errorKey: name, expandAccess: false };
   }
   return {
@@ -169,36 +172,43 @@ export async function runInterruptSessionFromWorkbench(
   if (row.kind !== 'session') return;
   const rowKey = row.key();
   if (!rowKey || getBusyKey() === rowKey) return;
+  const rootGeneration = model.connectionGeneration();
+  const rootScope = model.scope();
   setBusyKey(rowKey);
   let owner: ClientModel = model;
+  let generation = rootGeneration;
+  let scope = rootScope;
+  const stillCurrent = (): boolean => model.owns(rootGeneration, rootScope) && owner.owns(generation, scope);
   try {
     owner = row.manager || (row.group && row.group !== model.profile.id)
       ? await model.viewFor(row)
       : model;
-    const generation = owner.connectionGeneration();
-    const scope = owner.scope();
+    generation = owner.connectionGeneration();
+    scope = owner.scope();
     const sessionId = row.session || row.id;
-    if (!owner.owns(generation, scope) || !owner.canInterruptSession(row)) return;
+    if (!model.owns(rootGeneration, rootScope) || !owner.owns(generation, scope) || !owner.canInterruptSession(row)) return;
     if (owner.selected.key() === rowKey && owner.canStop()) {
-      const stopped = await owner.stop((): boolean => owner.owns(generation, scope));
-      if (stopped && owner.owns(generation, scope)) {
+      const stopped = await owner.stop(stillCurrent);
+      if (stopped && stillCurrent()) {
         toastCenter.show(tr('fold_interrupt_agent'), 'info');
-      } else if (!stopped && owner.owns(generation, scope) && owner.error) {
+      } else if (!stopped && stillCurrent() && owner.error) {
         toastCenter.error(trError(owner.error));
       }
       return;
     }
     const path = '/api/v1/sessions/' + encodeURIComponent(row.machine) + '/' + encodeURIComponent(sessionId) + '/interrupt';
     if (owner.operationBlocked(path)) return;
-    const admit = (): boolean => owner.owns(generation, scope) && owner.connected && owner.canInterruptSession(row);
+    const admit = (): boolean => stillCurrent() && owner.connected && owner.canInterruptSession(row);
     await owner.repo().call(path, 'POST', Wire.payload([], []), '', admit);
-    if (!owner.owns(generation, scope)) return;
+    if (!stillCurrent()) return;
     await owner.refresh();
-    if (!owner.owns(generation, scope)) return;
+    if (!stillCurrent()) return;
     toastCenter.show(tr('fold_interrupt_agent'), 'info');
   } catch (error) {
-    owner.reportError(error as Error);
-    toastCenter.error(trError(owner.error || (error as Error).message || 'failed'));
+    if (stillCurrent()) {
+      owner.reportError(error as Error);
+      toastCenter.error(trError(owner.error || (error as Error).message || 'failed'));
+    }
   } finally {
     if (getBusyKey() === rowKey) {
       setBusyKey('');
@@ -560,7 +570,7 @@ export function bindIndexDeviceAndUrgentCalls(
 export interface IndexPairingHost {
   uiContext: UIContext;
   model: ClientModel;
-  pairSsh: PairingSsh;
+  pairSsh?: PairingSsh;
   address: string;
   pairCode: string;
   accessID: string;
@@ -621,28 +631,32 @@ export function runIndexConfirmScannedPairing(host: IndexPairingHost, value: str
   if (host.getConfirmingScan() || host.model.busy) return;
   const pairing = Pairing.parse(value);
   const revision = host.nextScanRevision();
-  const active = (): boolean => host.isScanActive(revision);
-  const cancel = (): void => { if (active()) host.setConfirmingScan(false); };
+  // A fold may make the scan ineligible to connect. Its dialog still owns dismissal.
+  const settle = (connect: boolean): void => {
+    if (revision !== host.getScanRevision() || !host.getConfirmingScan()) return;
+    const admitted = connect && host.isScanActive(revision);
+    host.setConfirmingScan(false);
+    if (admitted) host.onScannedConfirmed(value);
+  };
+  const cancel = (): void => settle(false);
   host.setConfirmingScan(true);
+  if (!host.isScanActive(revision)) {
+    host.setConfirmingScan(false);
+    return;
+  }
   try {
     host.uiContext.showAlertDialog({
       title: tr('phone_pair_title'),
       message: pairing.initialAddress,
       cancel,
       primaryButton: { value: tr('cancel'), action: cancel },
-      secondaryButton: {
-        value: tr('connect'),
-        action: () => {
-          if (!active()) return;
-          host.setConfirmingScan(false);
-          host.onScannedConfirmed(value);
-        }
-      }
+      secondaryButton: { value: tr('connect'), action: () => settle(true) }
     });
-  } catch (err) {
-    host.setConfirmingScan(false);
-    if (revision === host.getScanRevision()) host.setScanning(false);
-    throw err as Error;
+  } catch (error) {
+    if (revision !== host.getScanRevision()) return;
+    if (host.getConfirmingScan()) cancel();
+    host.setScanning(false);
+    host.onPairFailure(error as Error);
   }
 }
 
@@ -693,7 +707,12 @@ export async function runIndexChoosePairingPhoto(host: IndexPairingHost, useSyst
     } catch (_) {
       throw new Error(classifyUnrecognizedPairQr(codes[0]));
     }
-    runIndexConfirmScannedPairing(host, codes[0]);
+    if (allowWide) host.setScanAllowWide?.(true);
+    try {
+      runIndexConfirmScannedPairing(host, codes[0]);
+    } finally {
+      if (allowWide && !host.getConfirmingScan()) host.setScanAllowWide?.(false);
+    }
     host.setScanning(false);
   } catch (err) {
     const code = (err as BusinessError).code;
@@ -730,7 +749,7 @@ export async function runIndexConnectPairing(host: IndexPairingHost): Promise<vo
     }
     const input = isPairingAddress(trimmedAddr) ? Pairing.parse(trimmedAddr) : Pairing.manual(trimmedAddr, code.trim());
     input.setCloudflareAccess(aid, asec);
-    const pairing = host.pairSsh.prepare(input, current);
+    const pairing = host.pairSsh ? host.pairSsh.prepare(input, current) : input;
     const target: PairingTarget = await pairing.inspect();
     if (!current()) return;
     host.setVerifyingTrust?.(true);
@@ -738,7 +757,7 @@ export async function runIndexConnectPairing(host: IndexPairingHost): Promise<vo
     const cancelTrust = (): void => {
       if (!host.stillSamePairingRevision()) return;
       host.setVerifyingTrust?.(false);
-      host.pairSsh.cancelAttempt();
+      host.pairSsh?.cancelAttempt();
     };
     host.uiContext.showAlertDialog({
       title: tr('verify'),
@@ -758,7 +777,7 @@ export async function runIndexConnectPairing(host: IndexPairingHost): Promise<vo
     if (!host.stillSamePairingRevision()) return;
     host.setVerifyingTrust?.(false);
     if (!current()) return;
-    host.pairSsh.cancelAttempt();
+    host.pairSsh?.cancelAttempt();
     host.onPairFailure(error as Error);
   } finally {
     if (host.model.owns(generation, scope)) host.model.busy = false;
@@ -789,16 +808,25 @@ export async function runIndexApplyShareHandoff(
 ): Promise<void> {
   const handoff = claim.envelope;
   let transferred = false;
+  const targetOwner = host.currentModel(), arrival = targetOwner.pendingShareHandoffRevision;
+  let placement = '', section = targetOwner.section;
+  const current = (): boolean => host.currentModel() === targetOwner && targetOwner.pendingShareHandoffRevision === arrival &&
+    (!placement || (placement === targetOwner.composerPlacementTarget() && section === targetOwner.section));
   try {
     if (handoff.autoSend !== false || handoff.mode !== 'draft' || claim.until <= Date.now()) return;
-    if (!handoff.targetProfileId) return;
-    const initialOwner = host.currentModel();
-    if (!await initialOwner.prepareShareHandoffTarget(
+    if (!handoff.token || !handoff.targetProfileId || !!handoff.targetMachineId !== !!handoff.targetSessionId) return;
+    // Preparing another profile intentionally changes the composer. Preparing
+    // the current one must not override a more recent user selection.
+    if (targetOwner.profile.id === handoff.targetProfileId && targetOwner.profile.manager === handoff.targetManagerId) {
+      placement = targetOwner.composerPlacementTarget();
+    }
+    if (!await targetOwner.prepareShareHandoffTarget(
       handoff.targetProfileId, handoff.targetManagerId).catch(() => false)) return;
-    const targetOwner = host.currentModel();
-    if (claim.until <= Date.now() || targetOwner !== initialOwner) return;
+    if (claim.until <= Date.now() || !current()) return;
     if (targetOwner.demo || targetOwner.profile.id !== handoff.targetProfileId) return;
     if (targetOwner.profile.manager !== handoff.targetManagerId) return;
+    placement = targetOwner.composerPlacementTarget();
+    section = targetOwner.section;
     const stagedText = handoff.draftText ||
       formatSharedDraftText(handoff.title, handoff.text, handoff.url) ||
       formatSharedMediaUrisSummary(handoff.mediaUris);
@@ -811,7 +839,7 @@ export async function runIndexApplyShareHandoff(
     }
     if (result !== 'staged') return;
     transferred = true;
-    if (host.currentModel() !== targetOwner || targetOwner.profile.id !== handoff.targetProfileId ||
+    if (!current() || claim.until <= Date.now() || targetOwner.profile.id !== handoff.targetProfileId ||
       targetOwner.profile.manager !== handoff.targetManagerId || targetOwner.demo) {
       targetOwner.clearPendingShareDraft();
       return;
@@ -819,7 +847,7 @@ export async function runIndexApplyShareHandoff(
     host.closeDrawerOverlays();
     await openShareDestination(host, targetOwner, handoff);
   } catch (_) {
-    host.currentModel().error = transferred ? 'request_updated' : 'cache_unavailable';
+    if (current()) targetOwner.error = transferred ? 'request_updated' : 'cache_unavailable';
   } finally {
     // Once staged, the model owns the claim until the matching chat saves the draft.
     if (!transferred) await claim.release();
@@ -827,21 +855,32 @@ export async function runIndexApplyShareHandoff(
 }
 
 async function openShareDestination(host: IndexShareHandoffHost, targetOwner: ClientModel, handoff: ShareHandoffEnvelope): Promise<void> {
-  const scope = targetOwner.scope();
-  const generation = targetOwner.connectionGeneration();
+  const selected = targetOwner.selected;
+  const belongs = (row: ResourceRow): boolean => (!row.group || row.group === handoff.targetProfileId) &&
+    (!row.manager || row.manager === handoff.targetManagerId);
+  const main = (row: ResourceRow): boolean => belongs(row) && !!targetOwner.mainId && row.kind === 'conversation' &&
+    row.id === targetOwner.mainId && (!targetOwner.mainMachineId || row.machine === targetOwner.mainMachineId);
+  const session = (row: ResourceRow): boolean => belongs(row) && row.kind === 'session' &&
+    row.machine === handoff.targetMachineId && (row.session || row.id) === handoff.targetSessionId;
+  const explicit = !!handoff.targetSessionId, section = explicit ? 1 : 0;
+  if (explicit ? session(selected) : main(selected)) {
+    // Selecting a section hides its editor even if the section did not change.
+    // Let the in-progress draft read consume the handoff if it is still loading.
+    if (targetOwner.section !== section || !targetOwner.isForegroundChat()) {
+      if (targetOwner.section !== section) host.changeSection(section);
+      if (explicit) host.openRow(selected, false);
+      else host.pushChat(selected);
+    }
+    targetOwner.consumePendingShareDraftNow();
+    return;
+  }
   if (handoff.targetMachineId && handoff.targetSessionId) {
     const targetProfile = handoff.targetProfileId || targetOwner.profile.id;
     const targetManager = handoff.targetManagerId || targetOwner.profile.manager;
-    if (targetOwner.consumePendingShareDraftNow()) {
-      host.changeSection(1);
-      return;
-    }
     if (!targetOwner.connected) {
-      const cached = targetOwner.sessions.find(
-        (s: ResourceRow) => s.machine === handoff.targetMachineId && (s.session || s.id) === handoff.targetSessionId
-      );
+      const cached = targetOwner.sessions.find(session);
       if (cached) {
-        host.changeSection(1);
+        if (targetOwner.section !== 1) host.changeSection(1);
         host.openRow(cached, false);
         return;
       }
@@ -853,28 +892,19 @@ async function openShareDestination(host: IndexShareHandoffHost, targetOwner: Cl
     }
     return;
   }
-  if (targetOwner.section !== 0) host.changeSection(0);
-  else host.clearStackAndSave();
-  if (targetOwner.consumePendingShareDraftNow()) return;
-  try {
-    if (targetOwner.connected) {
-      const mainRow = await targetOwner.openMain();
-      if (host.currentModel() === targetOwner && targetOwner.owns(generation, scope)) {
-        host.pushChat(mainRow);
-        targetOwner.consumePendingShareDraftNow();
-      }
-    } else {
-      const cachedMain = targetOwner.conversations.find(
-        (item: ResourceRow) => item.id === targetOwner.mainId && (!targetOwner.mainMachineId || item.machine === targetOwner.mainMachineId)
-      );
-      if (cachedMain) {
-        await targetOwner.select(cachedMain);
-        if (host.currentModel() === targetOwner && targetOwner.owns(generation, scope)) {
-          host.pushChat(cachedMain);
-        }
-      }
-    }
-  } catch (_) {}
+  // The shell owns async main lookup, route revisions and subsequent selection.
+  // An independent openMain() would be able to reselect over a later tap.
+  if (targetOwner.connected) {
+    host.openSpace('persona');
+    return;
+  }
+  const cachedMain = targetOwner.conversations.find(main);
+  if (cachedMain) {
+    if (targetOwner.section !== 0) host.changeSection(0);
+    await targetOwner.select(cachedMain, false);
+    if (host.currentModel() !== targetOwner) return;
+    if (targetOwner.target() === targetOwner.target(cachedMain)) host.pushChat(cachedMain);
+  }
 }
 
 

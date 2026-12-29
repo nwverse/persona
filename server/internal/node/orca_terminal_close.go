@@ -141,7 +141,7 @@ func (n *Node) stoppedOrcaShell(id, pane string, owner *orcaTerminalOwner) bool 
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for sid, a := range n.agents {
+	for sid, a := range n.panes.Agents() {
 		if sid == id || a.PaneID == pane {
 			return false
 		}
@@ -215,16 +215,16 @@ func (n *Node) orcaTaskAgent(ctx context.Context, h *orcaHost, target devicewire
 	}
 	procs, err := h.scan()
 	ps := procs[t.PaneKey()]
-	if err != nil || len(ps) != 1 || ps[0].pid <= 0 {
+	if err != nil || len(ps) != 1 || ps[0].Pid() <= 0 {
 		return orcaTaskProcess{}
 	}
 	p := ps[0]
 	a, live := n.agent(target.SessionID)
-	if !live || a.PaneID != target.PaneID || a.Agent != p.agent || a.Attention != "" ||
-		(a.Agent != "claude" && a.Agent != "codex") || a.Agent == "claude" && n.sessionOfPID(target.PaneID, p.pid) != target.SessionID {
+	if !live || a.PaneID != target.PaneID || a.Agent != p.Agent() || a.Attention != "" ||
+		(a.Agent != "claude" && a.Agent != "codex") || a.Agent == "claude" && n.sessionOfPID(target.PaneID, p.Pid()) != target.SessionID {
 		return orcaTaskProcess{}
 	}
-	return orcaTaskProcess{terminal: t, owner: *o, agent: a, pid: p.pid, start: procStartMark(p.pid)}
+	return orcaTaskProcess{terminal: t, owner: *o, agent: a, pid: p.Pid(), start: procStartMark(p.Pid())}
 }
 
 func (n *Node) closeOrcaTaskTerminal(ctx context.Context, h *orcaHost, target devicewire.TaskTerminal, authorize func() bool) string {
@@ -323,7 +323,7 @@ func (n *Node) closeOrcaTaskSpace(ctx context.Context, task, workspace string) (
 		return orca.TaskSpaceCloseResult{}, err
 	}
 	n.mu.Lock()
-	for _, a := range n.agents {
+	for _, a := range n.panes.Agents() {
 		if a.PaneID != "" && members[a.PaneID] {
 			n.mu.Unlock()
 			return orca.TaskSpaceCloseResult{}, refusal(taskSpaceBusyCode, "an Agent in this Orca task is still running", nil)
