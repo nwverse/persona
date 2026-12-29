@@ -1,6 +1,7 @@
 package extmgr
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -354,11 +355,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	if err == nil && strings.HasPrefix(outcome.Text, op.Denied) {
 		return proto.ErrorResult(proto.ToolErrorDeclined, outcome.Text, 0)
 	}
-	text := outcome.Text
-	if text == "" {
-		text = op.Unanswered
-	}
-	return proto.ErrorResult(proto.ToolErrorUnanswered, text, 0)
+	return proto.ErrorResult(proto.ToolErrorUnanswered, cmp.Or(outcome.Text, op.Unanswered), 0)
 }
 
 func connectorPrivacyText(args json.RawMessage) string {
