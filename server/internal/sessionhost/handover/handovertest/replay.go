@@ -266,6 +266,36 @@ func (r Resident) Codex(t *testing.T, dir string, entry sessionhost.Hosted, extr
 	return entry
 }
 
+// CodexRecord starts a node over a conversation it keeps, whose record is
+// filed under its session and not under its runner. The next switch loses the
+// generation, so that record is all that is left of the conversation.
+func (r Resident) CodexRecord(t *testing.T, dir, session string, entry sessionhost.Hosted, record func(session string)) sessionhost.Hosted {
+	t.Helper()
+	store := handover.NewStore(r.StoreDir(dir))
+	if _, err := store.Write(sessionhost.Snapshot{Generation: 1, Entries: []sessionhost.Hosted{entry}}); err != nil {
+		t.Fatal(err)
+	}
+	other := r.ID()
+	record(session)
+	record(other)
+	r.Scan(t.Context(), dir, "middle", t.Logf)
+	if _, err := os.Stat(r.RecordPath(dir, other)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the record of a session nothing keeps is still there: %v", err)
+	}
+	if _, err := os.Stat(r.RecordPath(dir, session)); err != nil {
+		t.Errorf("the kept conversation lost its record: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(r.StoreDir(dir), "gen-1.json"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.Scan(t.Context(), dir, "last", t.Logf)
+	snap, err := store.Current()
+	if err != nil || len(snap.Entries) != 1 || snap.Entries[0].Conv != entry.Conv {
+		t.Fatalf("the second switch lost the conversation, its answer is never replayed: %d entries, %v", len(snap.Entries), err)
+	}
+	return snap.Entries[0]
+}
+
 // BlockStorage keeps committed unreadable through both adoption attempts.
 // Restore storage only after the answer arrives on the first connection.
 func (r Resident) BlockStorage(t *testing.T, dir string, record func(context.Context)) func() {

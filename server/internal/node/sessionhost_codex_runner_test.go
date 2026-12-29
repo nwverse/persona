@@ -40,6 +40,12 @@ func TestCodexRunnerConsecutiveHandover(t *testing.T) {
 	codexRunnerAcrossNodes(t, 2)
 }
 
+// The second switch has only the periodic record to go by.
+func TestCodexKeptRunnerKeepsItsRecord(t *testing.T) {
+	resetRunnerHandover(t)
+	codexRunnerAcrossNodes(t, -1)
+}
+
 func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 	codexRunnerAcrossNodes(t, 0)
 }
@@ -146,6 +152,14 @@ func codexRunnerAcrossNodes(t *testing.T, extra int) {
 	entry.AdapterBlob, entry.OutSeq, entry.InSeq = blob, cursor, runnerInputs.Written(entry.Conv)
 	if extra > 0 {
 		entry = replayResident.Codex(t, dir, entry, extra)
+	} else if extra < 0 {
+		entry = replayResident.CodexRecord(t, dir, p.id, entry, func(session string) {
+			rec := h.Proc
+			rec.Conv, rec.AppServer = session, blob
+			if err := writeRunnerRecord(dir, rec, func() bool { return true }); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 	if got := runnerEntrySession(entry); got != codexHandoverTestThread {
 		t.Fatalf("runnerEntrySession = %q, want the session %q", got, codexHandoverTestThread)

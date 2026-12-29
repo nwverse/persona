@@ -614,17 +614,17 @@ func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf 
 	} else {
 		closeRunnerHandover(store, logf)
 	}
-	keep := map[string]bool{}
+	keep, sessions := map[string]bool{}, map[string]bool{} // by runner, and by the conversation it serves
 	if pending != nil {
 		for _, e := range append(slices.Clone(pending.snap.Entries), pending.snap.Companions...) {
-			keep[string(e.Conv)] = true
+			keep[string(e.Conv)], sessions[runnerEntrySession(e)] = true, true
 		}
 	}
 	if unclear { // an unknown list is not an empty one: nothing is reclaimed on its word
 		listed, err := runnerSessionHost{dataDir: dataDir}.List(ctx)
 		store.KeepUnlisted(listed, err, keep, logf)
 	} else {
-		reclaimUnkeptRunners(ctx, dataDir, keep, records, companions, logf)
+		reclaimUnkeptRunners(ctx, dataDir, keep, sessions, records, companions, logf)
 	}
 	runnerHandover.Lock()
 	runnerHandover.tx = tx
@@ -639,9 +639,10 @@ func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf 
 	}
 }
 
-func reclaimUnkeptRunners(ctx context.Context, dataDir string, keep map[string]bool, records map[string]legacyRunnerRecord, companions map[string]companionRecord, logf func(string, ...any)) {
+// reclaimUnkeptRunners: a conversation's record is filed under its session, everything else under its runner.
+func reclaimUnkeptRunners(ctx context.Context, dataDir string, keep, sessions map[string]bool, records map[string]legacyRunnerRecord, companions map[string]companionRecord, logf func(string, ...any)) {
 	for conv := range records {
-		if !keep[conv] && !keep[records[conv].rec.ProcKey] {
+		if !sessions[conv] {
 			_ = os.Remove(runnerRecordPath(dataDir, conv))
 		}
 	}
