@@ -106,8 +106,11 @@ func (s *Service) queueRuntimeBusy(planID string, i int, t PlanTask, err error, 
 	reason := s.runtimeBusyReason(ctx, t.Machine, code)
 	var q TaskQueue
 	if perr := s.patchPlanTask(ctx, planID, i, func(pt *PlanTask) {
-		if pt.TodoID != t.TodoID {
+		if pt.TodoID != t.TodoID || !sameAdmissionClaim(*pt, t) {
 			return
+		}
+		if pt.startAttempt == nil { // A definite refusal never started a session.
+			pt.StartOpID = ""
 		}
 		q = runtimeBusyQueueEntry(now, reason, retry, pt.Queue)
 		pt.run = t.run

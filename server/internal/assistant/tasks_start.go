@@ -1771,6 +1771,9 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		// A queued start got past the gate and failed otherwise: its wait is over, and its card reads what happened
 		// next rather than "waiting" until the queue's bounds run out (#8092).
 		s.clearSettlementQueue(ctx, planID, i, t)
+		if t.ordinaryAdmissionClaim() {
+			t.Queue = nil
+		}
 	}
 	args = startfailure.WithDefaultLauncher(args, s.models().StartLauncher(ctx, t.Launcher))
 	if !t.usesPreparedWorkspace() && t.RequestGate == "" && !stoploss.IsBlocked(err) && s.beginRemedy(ctx, planID, i, t, err, code, args, reason) {

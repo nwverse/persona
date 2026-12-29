@@ -321,7 +321,7 @@ func autoRetrySummary(r *startAutoRetries) string {
 	return startfailure.AutoRetrySummary(r.Count, r.Reasons)
 }
 func sameStartSettlement(pt, t PlanTask) bool {
-	return startfailure.SameStartSettlement(pt.TodoID, t.TodoID, pt.run, t.run, pt.startAttempt.KeyString(), t.startAttempt.KeyString())
+	return sameAdmissionClaim(pt, t) && startfailure.SameStartSettlement(pt.TodoID, t.TodoID, pt.run, t.run, pt.startAttempt.KeyString(), t.startAttempt.KeyString())
 }
 
 func (s *Service) startAttemptSuperseded(ctx context.Context, planID string, i int, t PlanTask) bool {
@@ -329,7 +329,7 @@ func (s *Service) startAttemptSuperseded(ctx context.Context, planID string, i i
 		return false
 	}
 	if p, err := s.loadPlan(ctx, planID); err != nil {
-		return errors.Is(err, errPlanNotFound) && t.startAttempt != nil
+		return t.ordinaryAdmissionClaim() || errors.Is(err, errPlanNotFound) && t.startAttempt != nil
 	} else {
 		return i < 0 || i >= len(p.Tasks) || !sameStartSettlement(p.Tasks[i], t)
 	}
