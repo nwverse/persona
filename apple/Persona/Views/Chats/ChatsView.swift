@@ -4700,11 +4700,11 @@ struct QuickFilterBar: View, Equatable {
         ViewThatFits(in: .horizontal) {
             if AppStyle.current.usesBeautifulUI {
                 MeasuredOnce { HStack(spacing: Theme.Space.xs) { chips } }
-                MeasuredOnce { LarkFlowLayout(spacing: Theme.Space.xs, lineSpacing: Theme.Space.sm) { chips } }
+                MeasuredOnce { FlowLayoutRow(spacing: Theme.Space.xs, lineSpacing: Theme.Space.sm) { chips } }
             } else {
                 MeasuredOnce { HStack(spacing: Theme.Space.s) { plainChips(padding: Theme.Space.m) } }
                 MeasuredOnce { HStack(spacing: Theme.Space.sm) { plainChips(padding: Theme.Space.s) } }
-                MeasuredOnce { LarkFlowLayout(spacing: Theme.Space.sm, lineSpacing: Theme.Space.s) { plainChips(padding: Theme.Space.s) } }
+                MeasuredOnce { FlowLayoutRow(spacing: Theme.Space.sm, lineSpacing: Theme.Space.s) { plainChips(padding: Theme.Space.s) } }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

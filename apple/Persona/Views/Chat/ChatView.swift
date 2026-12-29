@@ -7583,11 +7583,7 @@ struct ChatView: View {
             )
             #else
             // The page's fog from the very top, so messages scrolling up do not show through the title.
-            GeometryReader { g in
-                TopFog(solidHeight: g.safeAreaInsets.top + g.size.height, fadeHeight: 16, opaqueSolid: true)
-                    .frame(height: g.safeAreaInsets.top + g.size.height + 16)
-                    .offset(y: -g.safeAreaInsets.top)
-            }
+            DuoColumnTopFog(surfaceColor: Theme.pageBackground, solid: nil, fade: Theme.Space.l, opaqueSolid: true)
             #endif
         }
         .animation(Theme.Motion.layout, value: composerTyping)
