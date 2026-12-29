@@ -1,6 +1,7 @@
 package inboxlink
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"time"
@@ -20,6 +21,12 @@ type Linker struct {
 }
 
 func NewLinker(book *ledger.Book) *Linker { return &Linker{book: book} }
+
+// Save persists the writes and undoes each one whose row failed; what names the change in the log. It returns the failed
+// ids.
+func (l *Linker) Save(ctx context.Context, ws []*ledger.Write, what string) map[string]bool {
+	return l.book.SaveWrites(ctx, ws, what)
+}
 
 // Sight is which items the user's visibility settings leave in sight: providers says which sources may be read at all,
 // nil for every one.

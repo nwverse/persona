@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -82,7 +83,7 @@ func (s *Service) toolInboxPost(ctx context.Context, machine, self string, args 
 		return "", errors.New("reason is required: say which request of the user's (or which task setting) makes this post")
 	}
 	switch a.Tier {
-	case "", TierFYI, TierAction:
+	case "", record.TierFYI, record.TierAction:
 	default:
 		return "", fmt.Errorf("tier %q: use \"action\" (needs the user) or \"fyi\" (worth knowing)", a.Tier)
 	}
@@ -135,7 +136,7 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 	body, summary := inboxPostText(a.Summary)
 	tier := a.Tier
 	if tier == "" {
-		tier = TierFYI
+		tier = record.TierFYI
 	}
 	l := s.inbox.UserLang()
 	label := i18n.T(l, "assistant-inbox_post.label")
@@ -212,7 +213,7 @@ func (s *Service) inboxPostEvery(ctx context.Context, machine, session string) {
 		text = wire.AssistantCardText(answer) // a view block as the words it falls back to, as last_text has it
 	}
 	reason := i18n.T(s.inbox.UserLang(), "assistant-inbox_post.every_reason")
-	a := inboxPostArgs{Title: task.LabelIn(s.inbox.UserLang()), Summary: text, Tier: TierFYI, Reason: reason}
+	a := inboxPostArgs{Title: task.LabelIn(s.inbox.UserLang()), Summary: text, Tier: record.TierFYI, Reason: reason}
 	a.applyTaskDestination(task)
 	if _, err := s.postToInbox(ctx, machine, session, a, time.Now()); err != nil {
 		s.logf("task %s: Inbox row: %v", task.ID, err)

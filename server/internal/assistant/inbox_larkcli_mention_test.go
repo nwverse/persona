@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
@@ -28,7 +29,7 @@ func TestLarkCLIFYIItemIsAskedAgainWhenTheOwnerIsMentioned(t *testing.T) {
 	h.Service.inbox.Release()
 
 	h.in.model, _ = captureModel(t, `{"tier":"fyi","summary":"The release went out","reason":"An @all update"}`)
-	if !h.Service.triageOne(context.Background(), it) || it.Tier != TierFYI || it.TriagedAt != "om_1" {
+	if !h.Service.triageOne(context.Background(), it) || it.Tier != record.TierFYI || it.TriagedAt != "om_1" {
 		t.Fatalf("setup: tier %q, triaged at %q", it.Tier, it.TriagedAt)
 	}
 
@@ -59,7 +60,7 @@ func TestLarkCLIFYIItemIsAskedAgainWhenTheOwnerIsMentioned(t *testing.T) {
 	if !strings.Contains(got[0].System, "lark-cli") || !strings.Contains(got[0].System, "「（@了我）」") {
 		t.Fatalf("the criteria do not say lark-cli messages carry the marks:\n%s", got[0].System)
 	}
-	if it.Tier != TierAction || !it.Urgent || it.TriagedAt != "om_2" || it.Summary != "Approve the budget today" {
+	if it.Tier != record.TierAction || !it.Urgent || it.TriagedAt != "om_2" || it.Summary != "Approve the budget today" {
 		t.Fatalf("not lifted to Needs you: tier %q, urgent %v, triaged at %q, summary %q", it.Tier, it.Urgent, it.TriagedAt, it.Summary)
 	}
 }

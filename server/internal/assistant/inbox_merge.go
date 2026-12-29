@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -41,9 +42,9 @@ const (
 
 type inboxMergeReply struct {
 	// Item is the merged row as listed now; Members are the ids that went into it (gone from the list).
-	Item    InboxItem       `json:"item"`
-	Members []string        `json:"members"`
-	Skipped []inboxBulkSkip `json:"skipped"`
+	Item    record.InboxItem `json:"item"`
+	Members []string         `json:"members"`
+	Skipped []inboxBulkSkip  `json:"skipped"`
 	// Undo is the request body of POST /api/v1/inbox/merge/undo.
 	Undo struct {
 		ID string `json:"id"`
@@ -92,7 +93,7 @@ var (
 	errMergeFailed = i18n.ErrEnglish("inbox-errors.merge_failed")
 )
 
-func (s *Service) unmergeInbox(ctx context.Context, id string, now time.Time) ([]InboxItem, error) {
+func (s *Service) unmergeInbox(ctx context.Context, id string, now time.Time) ([]record.InboxItem, error) {
 	changed, err := s.inbox.UnmergeBatch(ctx, id, now)
 	if err != nil {
 		return nil, err
@@ -123,7 +124,7 @@ func (s *Service) inboxMergeRoutes() {
 			func(_ context.Context, id string, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
 				return s.inbox.ItemMembersAllowed(id, visCfg, allowed)
 			},
-			func(ctx context.Context, id string) ([]InboxItem, error) {
+			func(ctx context.Context, id string) ([]record.InboxItem, error) {
 				return s.unmergeInbox(ctx, id, time.Now())
 			})
 	})

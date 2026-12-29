@@ -2059,8 +2059,8 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   storage: the ledger (below) holds the items, and the record is called under its lock. The exported
   fields are the stored ones. What only this process knows of an item stays unexported and is used through operations
   named for their meaning (`runtime.go`), because undoing a failed write copies the exported fields by reflection and
-  must leave the rest alone. The root keeps same-name aliases in `aliases_inbox.go`, a file that only shrinks. What
-  stays in the root needs more than the row: `authorizeExternalReview` reads the caller and `keepToldOthers` uses the
+  must leave the rest alone. The root names it from there and
+  keeps no alias of it. What stays in the root needs more than the row: `authorizeExternalReview` reads the caller and `keepToldOthers` uses the
   task package. Archguard's `TestInboxRecordStaysWithItsOwner` keeps the moved names out of the root, and locks,
   storage and goroutines out of the record.
 - **The Inbox's ledger** is `assistant/inbox/ledger` (#43790): the items and their lock, the load, the order of the saves,

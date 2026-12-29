@@ -26,14 +26,14 @@ func TestApplyFindsThreads(t *testing.T) {
 
 	t.Run("connector", func(t *testing.T) {
 		b := newHeldInbox()
-		b.look().Items()["other"] = &InboxItem{ID: "other", Source: "other", UpdatedAt: now, Last: "m0",
+		b.look().Items()["other"] = &record.InboxItem{ID: "other", Source: "other", UpdatedAt: now, Last: "m0",
 			Connector: &InboxConnector{Thread: "t1"}}
 		changed := b.bare().ApplyConnector("github", "GitHub", []connector.InboxThing{
 			{Thread: "t1", Last: "m1", At: now},
 			{Thread: "t1", Last: "m2", At: now.Add(time.Second)},
 			{Thread: "t2", Last: "m1", At: now},
 		}, now)
-		var t1 []*InboxItem
+		var t1 []*record.InboxItem
 		for _, it := range b.look().Items() {
 			if it.Source == "github" && it.Connector.Thread == "t1" {
 				t1 = append(t1, it)
@@ -50,9 +50,9 @@ func TestApplyFindsThreads(t *testing.T) {
 	t.Run("feishu", func(t *testing.T) {
 		b := newHeldInbox()
 		done := now.Add(-time.Minute)
-		b.look().Items()["a1"] = &InboxItem{ID: "a1", Source: "lark", UpdatedAt: now, Last: "m1",
+		b.look().Items()["a1"] = &record.InboxItem{ID: "a1", Source: "lark", UpdatedAt: now, Last: "m1",
 			Lark: &InboxLark{AccountID: 1, FeedID: "f"}}
-		b.look().Items()["a2"] = &InboxItem{ID: "a2", Source: "lark", UpdatedAt: done, Last: "m1", DoneAt: &done,
+		b.look().Items()["a2"] = &record.InboxItem{ID: "a2", Source: "lark", UpdatedAt: done, Last: "m1", DoneAt: &done,
 			Lark: &InboxLark{AccountID: 2, FeedID: "f"}}
 		b.bare().ApplyMigrated("lark", []connector.InboxThing{
 			{Thread: "chat:f", Last: "m2", At: now, Extra: larkBlock(1, "f")},
@@ -80,15 +80,15 @@ func TestApplyFindsThreads(t *testing.T) {
 
 	t.Run("mail", func(t *testing.T) { // the applyMail side (the hub's test had none): one account's threads only
 		b := newInbox()
-		other := &InboxItem{ID: "mail:a2:x", Source: "mail", Kind: KindMail, UpdatedAt: now, Last: "1",
-			Mail: &InboxMail{AccountID: "a2", Mailbox: "INBOX", Thread: source.MailThread("周报"), UIDs: []uint32{1}}}
+		other := &record.InboxItem{ID: "mail:a2:x", Source: "mail", Kind: record.KindMail, UpdatedAt: now, Last: "1",
+			Mail: &record.InboxMail{AccountID: "a2", Mailbox: "INBOX", Thread: source.MailThread("周报"), UIDs: []uint32{1}}}
 		b.look().Items()[other.ID] = other
 		at := now.UTC().Format(time.RFC3339)
 		b.sources.Mail(assistantwire.InboxMailAccount{ID: "a1", Email: "me@example.com"}, []assistantwire.InboxMailSummary{
 			{Mailbox: "INBOX", UID: 3, Subject: "周报", Date: at},
 			{Mailbox: "INBOX", UID: 5, Subject: "Re: 周报", Date: at},
 		}, now)
-		var a1 []*InboxItem
+		var a1 []*record.InboxItem
 		for _, it := range b.look().Items() {
 			if it.Mail != nil && it.Mail.AccountID == "a1" {
 				a1 = append(a1, it)
@@ -110,7 +110,7 @@ func TestApplyFindsThreads(t *testing.T) {
 
 	t.Run("moved blocks", func(t *testing.T) {
 		b := newHeldInbox()
-		b.look().Items()["x"] = &InboxItem{ID: "x", Source: "lark", UpdatedAt: now, Last: "m1",
+		b.look().Items()["x"] = &record.InboxItem{ID: "x", Source: "lark", UpdatedAt: now, Last: "m1",
 			Lark: &InboxLark{AccountID: 1, FeedID: "old"}}
 		b.bare().ApplyMigrated("lark", []connector.InboxThing{
 			{Thread: "chat:old", Last: "m2", At: now, Extra: larkBlock(1, "new")}, // its block names chat:new now

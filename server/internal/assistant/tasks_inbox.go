@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
@@ -77,9 +78,9 @@ func (s *Service) linkPlannedInbox(ctx context.Context, conversation string, t P
 	}
 	writes, err := s.inboxLinks().Link(conversation, inboxPlanOf(t), todo.ID)
 	if err == nil {
-		for _, bad := range s.saveWrites(ctx, writes, "its planned task link") {
+		for _, bad := range s.inboxLinks().Save(ctx, writes, "its planned task link") {
 			if bad {
-				err = errInboxNotPersisted
+				err = ledger.ErrNotPersisted
 			}
 		}
 		if err != nil && s.inboxLinks().Holds(t.InboxItem, todo.ID) {

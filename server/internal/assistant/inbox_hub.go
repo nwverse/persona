@@ -261,13 +261,13 @@ func (b *BusHub) InboxChanged(_ context.Context, c assistantwire.InboxChanged) {
 
 // sendFromCard is "Send" on a message card (POST /api/v1/inbox/{id}/reply with card): the reply goes out once per
 // card however many taps, devices or retries ask — a card already sent answers with the item as it is (already).
-func (s *Service) sendFromCard(ctx context.Context, cardID, itemID string, send func() (InboxItem, error)) (it InboxItem, already bool, err error) {
+func (s *Service) sendFromCard(ctx context.Context, cardID, itemID string, send func() (record.InboxItem, error)) (it record.InboxItem, already bool, err error) {
 	b := &s.inbox
 	b.cardSends.acquire(cardID)
 	defer b.cardSends.release(cardID)
 	sent, err := s.cardSent(ctx, cardID, itemID)
 	if err != nil {
-		return InboxItem{}, false, err
+		return record.InboxItem{}, false, err
 	}
 	if sent {
 		it, _ = b.SnapshotItemListed(itemID)
@@ -276,7 +276,7 @@ func (s *Service) sendFromCard(ctx context.Context, cardID, itemID string, send 
 	// A card put in before its item was filed ("Done", "Ignore", read elsewhere, archived) is not a way to reply to it:
 	// the reply would go out unasked and the item's mark would become "Replied". Moved back to the inbox, it sends.
 	if b.Filed(itemID) {
-		return InboxItem{}, false, record.ErrItemDone
+		return record.InboxItem{}, false, record.ErrItemDone
 	}
 	it, err = send()
 	return it, false, err

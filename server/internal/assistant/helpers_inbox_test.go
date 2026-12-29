@@ -40,7 +40,7 @@ func waitNeedsYouIdle(t *testing.T, s *Service) {
 // speak has b write for people in lang, whatever the user's language is.
 func speak(b *inboxBook, lang i18n.Lang) { b.look().Speak(lang) }
 
-func inboxSignalOf(it *InboxItem, linked bool) (superviseSignal, bool) {
+func inboxSignalOf(it *record.InboxItem, linked bool) (superviseSignal, bool) {
 	n, ok := inboxlink.NewsOf(it, linked)
 	return inboxSignal(n), ok
 }
@@ -53,19 +53,19 @@ func newHeldInbox() *inboxBook {
 }
 
 // startInboxAgent starts the item's conversation with prompt, as the queue does once the item is being started.
-func (s *Service) startInboxAgent(ctx context.Context, cfg InboxAgentConfig, it *InboxItem, prompt string) (machineID, sessionID string, err error) {
+func (s *Service) startInboxAgent(ctx context.Context, cfg InboxAgentConfig, it *record.InboxItem, prompt string) (machineID, sessionID string, err error) {
 	settings := s.settings(ctx)
 	target := s.models().InboxMachine(ctx, cfg.Machine, settings.MachineID, machineFallbacksOf(settings), s.machineLink)
 	return s.startInboxAgentAuthorized(ctx, cfg, s.inbox.look().Reservation(it), prompt, target)
 }
 
 // itemOfAgent is the item the conversation processes, nil for none. Under b.mu.
-func itemOfAgent(h *inboxHub, session string) *InboxItem {
+func itemOfAgent(h *inboxHub, session string) *record.InboxItem {
 	return record.OfAgentSession(h.Service.inbox.look().Items(), session)
 }
 
 // noteHandoff keeps a hand-off to the main conversation on it, as a confirmed one does. Under b.mu.
-func (b *inboxBook) noteHandoff(it *InboxItem, to SessionRef, op string, now time.Time) {
+func (b *inboxBook) noteHandoff(it *record.InboxItem, to SessionRef, op string, now time.Time) {
 	b.NoteHandoffLocked(it, to, op, taskapp.HandoffTargetChainText(b.UserLang(), true, ""), it.ExternalReviewGen, now)
 }
 
@@ -80,7 +80,7 @@ func mailErrsOf(b *inboxBook) map[string]assistantwire.InboxMailFailed {
 	return mail
 }
 
-func mailBodyOf(it *InboxItem) source.BodyAsk {
+func mailBodyOf(it *record.InboxItem) source.BodyAsk {
 	ask, _ := source.BodyOf(it)
 	return ask
 }

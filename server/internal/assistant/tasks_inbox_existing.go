@@ -77,8 +77,8 @@ func (s *Service) linkExistingTaskInbox(ctx context.Context, conversation string
 	if w == nil || err != nil {
 		return err
 	}
-	if s.saveWrites(ctx, []*ledger.Write{w}, "its existing task and Agent links")[source.InboxItem] {
-		return errInboxNotPersisted
+	if s.inboxLinks().Save(ctx, []*ledger.Write{w}, "its existing task and Agent links")[source.InboxItem] {
+		return ledger.ErrNotPersisted
 	}
 	return nil
 }

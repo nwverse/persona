@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -39,7 +40,7 @@ func TestInboxTriageRulesPerSource(t *testing.T) {
 	items := h.Service.inbox.bare().ApplyConnector("example", "Example", things, now)
 	h.Service.inbox.Release()
 	for _, it := range items {
-		if !h.Service.triageOne(ctx, it) || it.Tier != TierFYI {
+		if !h.Service.triageOne(ctx, it) || it.Tier != record.TierFYI {
 			t.Fatalf("triage: %+v", it)
 		}
 	}
@@ -93,7 +94,7 @@ func TestInboxTriageRulesPerSource(t *testing.T) {
 func TestExtensionKindDescriptions(t *testing.T) {
 	h := newInboxHub(t)
 	h.Service.inbox.sources.Read(assistantwire.InboxRound{Replay: true, Sources: []assistantwire.InboxSource{{ID: "examplenotes", Extension: true, Kinds: map[string]string{"shared": "Example Notes 里有人共享了一篇笔记给用户"}}}})
-	it := &InboxItem{Source: "examplenotes", Kind: "shared", Context: "（正文）", Connector: &InboxConnector{}}
+	it := &record.InboxItem{Source: "examplenotes", Kind: "shared", Context: "（正文）", Connector: &InboxConnector{}}
 	if got := prompts.RenderInboxItem(h.Service.inbox.triagePromptItem(it, "")); !strings.HasPrefix(got, "类型：Example Notes 里有人共享了一篇笔记给用户\n") {
 		t.Fatalf("%q", got)
 	}

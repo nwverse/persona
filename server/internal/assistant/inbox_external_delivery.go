@@ -87,7 +87,7 @@ func (h externalDispatch) SendOwner(ctx context.Context, work w.ExternalInboxWor
 	}
 	if dest.Method == "feed" {
 		if review && work.ManualTask == "" && !work.SharedCursor {
-			if err := h.Classify(ctx, work, TierAction); err != nil {
+			if err := h.Classify(ctx, work, record.TierAction); err != nil {
 				return err
 			}
 		}
@@ -292,7 +292,7 @@ func (s *Service) expireExternalReviews(ctx context.Context, now time.Time) erro
 }
 
 // Recheck after any policy or task lookup that released the book lock.
-func authorizeExternalReview(ctx context.Context, it *InboxItem, session string, in suggestIn, now time.Time) error {
+func authorizeExternalReview(ctx context.Context, it *record.InboxItem, session string, in suggestIn, now time.Time) error {
 	if !it.Open() || it.ExternalRouteOf != it.Last || !it.ReviewPending() ||
 		!inboxreconcile.MatchesReview(it.ExternalReview, it.ExternalAsked, it.Last, it.ExternalReviewGen, now) {
 		return errStaleInboxTurn

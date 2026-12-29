@@ -10,6 +10,7 @@ import (
 	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxfollow/inboxfollowadapt"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
@@ -203,7 +204,7 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 		t.PRURL, t.PRs = "", slices.DeleteFunc(append(slices.Clone(t.PRs), t.PRURL), func(u string) bool { return excluded[normalizePRKey(u)] })
 		return t.ID, t.DoneAt, t.PRs, matchTaskOf(t) // without the PRs it references or removed: the delivering task's
 	}, repositories, triageNormalizePRURL)
-	pass := s.inboxLinks().URLs(sight, func(it *InboxItem, todo string) bool {
+	pass := s.inboxLinks().URLs(sight, func(it *record.InboxItem, todo string) bool {
 		prs, _ := inboxlink.PRs(it)
 		t, ok := indexed[todo]
 		if wait, _ := inboxForwardWait(t); !ok || t.InboxItem == it.ID || it.TodoForward != nil && it.TodoForward.TodoID == todo &&
@@ -220,8 +221,8 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 	for _, u := range pass.Unlinked() {
 		s.logf("inbox: unlinked %s: the item's repository link is outside the task's routing scope", u)
 	}
-	failed := s.saveWrites(ctx, pass.Writes(), "its task URL link")
-	kept := slices.DeleteFunc(pass.Linked(), func(it *InboxItem) bool { return failed[it.ID] })
+	failed := s.inboxLinks().Save(ctx, pass.Writes(), "its task URL link")
+	kept := slices.DeleteFunc(pass.Linked(), func(it *record.InboxItem) bool { return failed[it.ID] })
 	if len(admitted) > 0 && s.inboxTodoForwardOn(ctx) {
 		s.forwardInboxSoon(ctx)
 	}
@@ -374,7 +375,7 @@ func (s *Service) reconcileInboxTaskTerminal(ctx context.Context, ev taskapp.Ter
 }
 
 // fileTaskDone reconciles open Inbox items confirmed to terminal tasks on every handPass.
-func (s *Service) fileTaskDone(ctx context.Context, items []*InboxItem) {
+func (s *Service) fileTaskDone(ctx context.Context, items []*record.InboxItem) {
 	s.inbox.taskTerm.Wait()
 	openIDs, extraPairs := s.inboxLinks().Open(items)
 	terminal, events := map[string]Todo{}, map[string]taskapp.TerminalEvent{}
@@ -408,7 +409,7 @@ func (s *Service) applyInboxTaskEvent(ctx context.Context, ev taskapp.TerminalEv
 		inboxlink.NewEvent(ev, t.ID, san, otherOpen, func(openPR string) bool { return followAcceptedPRs && acceptedPRFeedback(t, openPR) }),
 		inboxlink.NewRules(sight, fullCfg.Agent, fullCfg.ReplyPolicy, readable, unknown), candidateIDs)
 	if len(writes) > 0 {
-		failed := s.saveWrites(ctx, writes, "its linked task update")
+		failed := s.inboxLinks().Save(ctx, writes, "its linked task update")
 		for _, it := range ready {
 			if deliverNow && !failed[it.ID] {
 				s.deliverNotes(ctx, it)
@@ -492,11 +493,11 @@ func healFollowUpAskTasks(ctx context.Context, s *Service, sight inboxlink.Sight
 	})
 }
 func applyInboxTaskRecovery(ctx context.Context, s *Service, r inboxlink.Recovery, sight inboxlink.Sight, ids []string) {
-	s.saveWrites(ctx, s.inboxLinks().Recovered(r, sight, ids), "its linked task recovery")
+	s.inboxLinks().Save(ctx, s.inboxLinks().Recovered(r, sight, ids), "its linked task recovery")
 }
 
 // matchInboxTaskURL finds a unique deterministic URL/repository task match for one open item.
-func (s *Service) matchInboxTaskURL(ctx context.Context, target *InboxItem) string {
+func (s *Service) matchInboxTaskURL(ctx context.Context, target *record.InboxItem) string {
 	s.todos.mu.RLock()
 	tasks := taskapp.CollectMapValues(s.todos.todos, func(_ string, t *Todo) (Todo, bool) {
 		if t.Cancelled() || t.DoneAt != nil || isAskTodo(t.ID) {

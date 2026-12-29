@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
@@ -118,15 +119,15 @@ func normalizeTaskLinkURL(raw string) (string, string, bool) {
 	return taskapp.NormalizeTaskLinkURL(raw)
 }
 
-func extractInboxTaskURLs(it *InboxItem) (prs, issues, fallbackRepoNums []string) {
+func extractInboxTaskURLs(it *record.InboxItem) (prs, issues, fallbackRepoNums []string) {
 	return extractInboxURLs(it, false)
 }
 
-func extractInboxGitHubURLs(it *InboxItem) (prs, issues, fallbackRepoNums []string) {
+func extractInboxGitHubURLs(it *record.InboxItem) (prs, issues, fallbackRepoNums []string) {
 	return extractInboxURLs(it, true)
 }
 
-func extractInboxURLs(it *InboxItem, githubOnly bool) (prs, issues, fallbackRepoNums []string) {
+func extractInboxURLs(it *record.InboxItem, githubOnly bool) (prs, issues, fallbackRepoNums []string) {
 	direct, ghThread := inboxlink.Links(it), ""
 	if githubOnly && direct != nil {
 		direct = direct[:2] // its address and open link
@@ -134,7 +135,7 @@ func extractInboxURLs(it *InboxItem, githubOnly bool) (prs, issues, fallbackRepo
 	if it.Source == "github" && it.Connector != nil {
 		ghThread = it.Connector.Thread
 	}
-	return taskapp.ExtractInboxTaskURLs(direct, cmp.Or(it.Mail, &InboxMail{}).MessageID, inboxlink.Texts(it), ghThread, githubOnly)
+	return taskapp.ExtractInboxTaskURLs(direct, cmp.Or(it.Mail, &record.InboxMail{}).MessageID, inboxlink.Texts(it), ghThread, githubOnly)
 }
 
 // inboxForwardTodoIndex holds canonical PR and Issue URL bindings for open task to-dos.
@@ -222,8 +223,8 @@ func addInboxForwardLink(table map[string][]string, raw, id string) {
 
 func inboxForwardLink(raw string) string { return taskapp.ForwardLink(raw) }
 
-func inboxForwardSourceLinks(it *InboxItem) []string {
-	return taskapp.ForwardSourceLinks(inboxlink.Links(it), cmp.Or(it.Mail, &InboxMail{}).MessageID)
+func inboxForwardSourceLinks(it *record.InboxItem) []string {
+	return taskapp.ForwardSourceLinks(inboxlink.Links(it), cmp.Or(it.Mail, &record.InboxMail{}).MessageID)
 }
 
 func inboxForwardWait(t Todo) (string, time.Time) {
@@ -280,7 +281,7 @@ func (idx *inboxForwardTodoIndex) addChatWriters(rows []db.SentAsUser, allowed f
 	}
 }
 
-func (idx *inboxForwardTodoIndex) matchChat(it *InboxItem) (todoForwardMatch, bool) {
+func (idx *inboxForwardTodoIndex) matchChat(it *record.InboxItem) (todoForwardMatch, bool) {
 	if it.Group == nil || it.Group.Connector != migratedConnectorID {
 		return todoForwardMatch{}, false
 	}
@@ -298,7 +299,7 @@ func (idx *inboxForwardTodoIndex) matchChat(it *InboxItem) (todoForwardMatch, bo
 	return m, m.todo.ID != ""
 }
 
-func (idx *inboxForwardTodoIndex) matchJudge(it *InboxItem) (todoForwardMatch, bool) {
+func (idx *inboxForwardTodoIndex) matchJudge(it *record.InboxItem) (todoForwardMatch, bool) {
 	a := it.Agent
 	// Unconfirmed judge suggestions live only in task_links and never populate a.TodoID;
 	// DB state is additionally re-verified in forwardInboxToTodos.
@@ -319,7 +320,7 @@ type todoForwardMatch struct {
 }
 
 // matchWait considers only explicitly registered waits, including current notification text; never a conflict notice.
-func (idx *inboxForwardTodoIndex) matchWait(it *InboxItem) (todoForwardMatch, bool, bool) {
+func (idx *inboxForwardTodoIndex) matchWait(it *record.InboxItem) (todoForwardMatch, bool, bool) {
 	if it.Kind == "review_conflict" {
 		return todoForwardMatch{}, false, false
 	} else if prs, _ := inboxlink.PRs(it); len(prs) > 0 {
@@ -368,7 +369,7 @@ func (idx *inboxForwardTodoIndex) matchWait(it *InboxItem) (todoForwardMatch, bo
 // hints: a task delivering a PR owns the item before one waiting on it, and an item about PRs (inboxlink.PRs; a PR's own
 // thread by that PR and number alone) matches by them alone. Ambiguous matches select no task, nor does a merge conflict
 // notice without a registered (delivery) link.
-func (idx *inboxForwardTodoIndex) match(it *InboxItem) (todoForwardMatch, bool) {
+func (idx *inboxForwardTodoIndex) match(it *record.InboxItem) (todoForwardMatch, bool) {
 	prs, own := inboxlink.PRs(it)
 	links := append(inboxForwardSourceLinks(it), prs...)
 	if own {
@@ -516,7 +517,7 @@ func (idx *inboxForwardTodoIndex) matchRepoNumCandidates(candidates []repoNumCan
 }
 
 // isSelfAuthoredInboxItem returns true when the Inbox item was authored by the owner themselves or by Persona.
-func isSelfAuthoredInboxItem(it *InboxItem, owner string, ownEmails []string) bool {
+func isSelfAuthoredInboxItem(it *record.InboxItem, owner string, ownEmails []string) bool {
 	if it == nil {
 		return true
 	}
@@ -758,7 +759,7 @@ func pruneTodoForwardLedgerLocked(m map[string]inboxTodoForwardRecord, keep int)
 	}
 }
 
-func formatInboxTodoForwardEnvelope(it *InboxItem, todo Todo, canonicalURL, matchKind string) string {
+func formatInboxTodoForwardEnvelope(it *record.InboxItem, todo Todo, canonicalURL, matchKind string) string {
 	author := strings.TrimSpace(it.Sender)
 	if author == "" && it.Mail != nil {
 		author = strings.TrimSpace(it.Mail.From.Email)
@@ -766,9 +767,9 @@ func formatInboxTodoForwardEnvelope(it *InboxItem, todo Todo, canonicalURL, matc
 	return inboxcontext.ForwardEnvelope(it.Source, it.ID, author, it.Title, source.EventBody(it), todo.ID, canonicalURL, matchKind)
 }
 
-func (s *Service) budgetInboxForward(ctx context.Context, machine, session, key string, it *InboxItem, canonicalURL, envelope string) (string, error) {
+func (s *Service) budgetInboxForward(ctx context.Context, machine, session, key string, it *record.InboxItem, canonicalURL, envelope string) (string, error) {
 	budget := eventExternalBytes
-	if it.Tier == TierFYI {
+	if it.Tier == record.TierFYI {
 		budget = eventFYIBytes
 	}
 	summary, err := s.budgetSystemEvent(ctx, machine, session, systemEvent{
@@ -833,7 +834,7 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 	owner := strings.TrimSpace(hello.Owner)
 
 	matches := map[string]todoForwardMatch{}
-	forwards := s.inboxLinks().Forwards(func(it *InboxItem, ownEmails []string) bool {
+	forwards := s.inboxLinks().Forwards(func(it *record.InboxItem, ownEmails []string) bool {
 		if isSelfAuthoredInboxItem(it, owner, ownEmails) {
 			return false
 		}
@@ -1002,7 +1003,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 	}
 
 	// Persist forwarding metadata on the Inbox item without dropping it.
-	w := s.inboxLinks().Forwarded(f, InboxTodoForward{
+	w := s.inboxLinks().Forwarded(f, record.InboxTodoForward{
 		TodoID:       curTodo.ID,
 		TodoTitle:    clip(oneLine(curTodo.Title), 120),
 		CanonicalURL: m.canonicalURL,
@@ -1015,7 +1016,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 		Last:         snap.Last,
 	}, res.commitLedger, m.matchKind != todoForwardMatchJudge, res.status == TodoForwardFailed)
 	if w != nil {
-		s.saveWrites(ctx, []*ledger.Write{w}, "its deterministic todo forward")
+		s.inbox.SaveWrites(ctx, []*ledger.Write{w}, "its deterministic todo forward")
 	}
 	if res.commitLedger {
 		src, title, rawURL, prov := inboxlink.RefOf(&snap).Parts()
@@ -1162,7 +1163,7 @@ func (s *Service) resolveLatestBoundAgent(ctx context.Context, t Todo, eligible 
 // deliverInboxForwardToTodo sends, queues, or resumes the bound Agent, falling back to the supervising conversation on definite unavailability.
 // When a previous attempt returned an ambiguous (sendUnknown) outcome, pending carries its target and client_msg_id so
 // retries go exclusively through the node's idempotent send/resume path without emitting a duplicate supervisor fallback.
-func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *InboxItem, t Todo, canonicalURL, envelope string, pending *inboxTodoForwardRecord) todoForwardDelivery {
+func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.InboxItem, t Todo, canonicalURL, envelope string, pending *inboxTodoForwardRecord) todoForwardDelivery {
 	clientMsgID := namedClientID("inbox-todo-forward\n" + it.ID + "\n" + t.ID + "\n" + it.Last)
 	if pending != nil && pending.ClientMsgID != "" {
 		clientMsgID = pending.ClientMsgID
@@ -1245,7 +1246,7 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *InboxItem, 
 
 // retryUncertainInboxForward resolves a previously ambiguous (sendUnknown) delivery exclusively through the original
 // node's idempotent send/resume path using the same client_msg_id, never emitting an independent supervisor fallback.
-func (s *Service) retryUncertainInboxForward(ctx context.Context, it *InboxItem, t Todo, canonicalURL, envelope string, pending inboxTodoForwardRecord, clientMsgID string) todoForwardDelivery {
+func (s *Service) retryUncertainInboxForward(ctx context.Context, it *record.InboxItem, t Todo, canonicalURL, envelope string, pending inboxTodoForwardRecord, clientMsgID string) todoForwardDelivery {
 	stayUncertain := func(reason string) todoForwardDelivery {
 		return todoForwardDelivery{
 			status:      todoForwardUncertain,
@@ -1403,7 +1404,7 @@ func (s *Service) resolveFallbackSupervisorConversation(ctx context.Context, t T
 	return "", ""
 }
 
-func formatInboxTodoForwardFallbackNotice(it *InboxItem, t Todo, canonicalURL, reason, envelope string) string {
+func formatInboxTodoForwardFallbackNotice(it *record.InboxItem, t Todo, canonicalURL, reason, envelope string) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Inbox auto-forward fallback for task %q (%s)\n", clip(oneLine(t.Title), 120), t.ID)
 	fmt.Fprintf(&sb, "Canonical URL: %s\n", canonicalURL)
@@ -1446,7 +1447,7 @@ func (s *Service) deliverFallbackRelay(ctx context.Context, machineID, convID st
 	return true, ""
 }
 
-func (s *Service) fallbackInboxForwardToSupervisor(ctx context.Context, it *InboxItem, t Todo, canonicalURL, envelope, reason string) todoForwardDelivery {
+func (s *Service) fallbackInboxForwardToSupervisor(ctx context.Context, it *record.InboxItem, t Todo, canonicalURL, envelope, reason string) todoForwardDelivery {
 	reason = clip(oneLine(reason), 240)
 	machineID, convID := s.resolveFallbackSupervisorConversation(ctx, t)
 	if machineID == "" || convID == "" {
@@ -1482,7 +1483,7 @@ func (s *Service) fallbackInboxForwardToSupervisor(ctx context.Context, it *Inbo
 	return todoForwardDelivery{status: TodoForwardFailed, reason: reason + " (" + failReason + ")"}
 }
 
-func (s *Service) recordTodoForwardAudit(ctx context.Context, it *InboxItem, t Todo, canonicalURL, status, machineID, sessionID, reason string) {
+func (s *Service) recordTodoForwardAudit(ctx context.Context, it *record.InboxItem, t Todo, canonicalURL, status, machineID, sessionID, reason string) {
 	conv := supervisorOf(t)
 	if conv == "" {
 		conv = t.Origin

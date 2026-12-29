@@ -151,9 +151,9 @@ const independentReplyPolicyReviewPrompt = "independent reply-policy review prom
 // classifyReplyPolicy invokes the small-task classifier model to obtain a category name and maps it to a route
 // strictly on the server. A model-supplied route field is rejected and never used. Errors, timeouts, unknown
 // categories, and invalid routes fail closed.
-func (s *Service) classifyReplyPolicy(ctx context.Context, policy record.ReplyPolicySpec, item record.ReplyPolicySubject, replyText string) (*InboxReplyPolicySnapshot, error) {
+func (s *Service) classifyReplyPolicy(ctx context.Context, policy record.ReplyPolicySpec, item record.ReplyPolicySubject, replyText string) (*record.InboxReplyPolicySnapshot, error) {
 	now := time.Now().UTC()
-	snap := &InboxReplyPolicySnapshot{
+	snap := &record.InboxReplyPolicySnapshot{
 		ContentVersion: item.ContentVersion(),
 		PolicyRevision: policy.Revision(),
 		At:             now,
@@ -185,7 +185,7 @@ func (s *Service) classifyReplyPolicy(ctx context.Context, policy record.ReplyPo
 	raw, err := s.inboxModelComplete(cctx, purposeTriage, prompts.RenderJSONOnly(system), input, 1024)
 	timedOut := errors.Is(cctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 	cancel()
-	fail := func(message string, cause error) (*InboxReplyPolicySnapshot, error) {
+	fail := func(message string, cause error) (*record.InboxReplyPolicySnapshot, error) {
 		// Persist a definitive non-draft route with the exact content/policy snapshot. Error remains non-empty so a
 		// later queue pass may retry, but no current or restarted gate can interpret the response as authorization.
 		snap.Category, snap.Route, snap.Error = "unknown", policy.FailedRoute(), message
@@ -252,7 +252,7 @@ func (s *Service) classifyReplyPolicy(ctx context.Context, policy record.ReplyPo
 // ---- Gate 1: Queue gate (before AI handling) ----
 
 // replyPolicyVisibilityFailSnapshot builds a durable fail-closed snapshot when visibility authorization cannot be read.
-func replyPolicyVisibilityFailSnapshot(policy record.ReplyPolicySpec, contentVersion string, err error) *InboxReplyPolicySnapshot {
+func replyPolicyVisibilityFailSnapshot(policy record.ReplyPolicySpec, contentVersion string, err error) *record.InboxReplyPolicySnapshot {
 	msg := ""
 	if err != nil {
 		msg = err.Error()
@@ -260,7 +260,7 @@ func replyPolicyVisibilityFailSnapshot(policy record.ReplyPolicySpec, contentVer
 	if msg == "" {
 		msg = "visibility configuration unavailable"
 	}
-	return &InboxReplyPolicySnapshot{
+	return &record.InboxReplyPolicySnapshot{
 		ContentVersion: contentVersion,
 		PolicyRevision: policy.Revision(),
 		At:             time.Now().UTC(),
@@ -287,7 +287,7 @@ func (s *Service) gateReplyPolicyQueue(ctx context.Context, policy record.ReplyP
 		if visibilityErr == nil && !allowed {
 			continue
 		}
-		var snap *InboxReplyPolicySnapshot
+		var snap *record.InboxReplyPolicySnapshot
 		if visibilityErr != nil {
 			snap = replyPolicyVisibilityFailSnapshot(policy, j.Subject().ContentVersion(), visibilityErr)
 		} else {
@@ -308,7 +308,7 @@ func (s *Service) gateReplyPolicyQueue(ctx context.Context, policy record.ReplyP
 // gateReplyPolicySuggestion enforces inbox.reply_policy before accepting a reply suggestion (inbox_suggest /
 // inbox_draft). Fails closed on any non-owner_draft category, unknown category, invalid route, classification
 // failure/timeout, or stale snapshot.
-func (s *Service) gateReplyPolicySuggestion(ctx context.Context, policy record.ReplyPolicySpec, item record.ReplyPolicySubject, existing *InboxReplyPolicySnapshot, replyText string) (*InboxReplyPolicySnapshot, error) {
+func (s *Service) gateReplyPolicySuggestion(ctx context.Context, policy record.ReplyPolicySpec, item record.ReplyPolicySubject, existing *record.InboxReplyPolicySnapshot, replyText string) (*record.InboxReplyPolicySnapshot, error) {
 	if !policy.Enabled() {
 		return nil, nil
 	}
@@ -336,7 +336,7 @@ func (s *Service) gateReplyPolicySuggestion(ctx context.Context, policy record.R
 	return snap, nil
 }
 
-func replyPolicySuggestionErr(snap *InboxReplyPolicySnapshot, err error) error {
+func replyPolicySuggestionErr(snap *record.InboxReplyPolicySnapshot, err error) error {
 	if snap != nil && snap.Route != "" && snap.Route != assistantwire.ReplyRouteOwnerDraft {
 		return errSuggestion{fmt.Sprintf("reply policy routed category %q to %q; an owner reply suggestion is not allowed", snap.Category, snap.Route)}
 	}
@@ -351,7 +351,7 @@ func replyPolicySuggestionErr(snap *InboxReplyPolicySnapshot, err error) error {
 // gateReplyPolicySend performs Gate 3's final-text veto immediately before confirmation proceeds to sending.
 // It classifies the actual final text (original or owner-edited) under the live policy and fails closed on any
 // non-owner_draft route, unknown category, invalid route, error, or timeout.
-func (s *Service) gateReplyPolicySend(ctx context.Context, policy record.ReplyPolicySpec, item record.ReplyPolicySubject, finalText string) (*InboxReplyPolicySnapshot, error) {
+func (s *Service) gateReplyPolicySend(ctx context.Context, policy record.ReplyPolicySpec, item record.ReplyPolicySubject, finalText string) (*record.InboxReplyPolicySnapshot, error) {
 	if !policy.Enabled() {
 		return nil, nil
 	}

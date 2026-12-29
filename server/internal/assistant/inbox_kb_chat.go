@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -19,7 +20,7 @@ import (
 
 // fromKBChat says whether it came from chat c. It reads only it and the sources' word (the directory takes its lock, after b.mu
 // when the caller holds that).
-func (b *inboxBook) fromKBChat(it *InboxItem, c *kb.Chat) bool {
+func (b *inboxBook) fromKBChat(it *record.InboxItem, c *kb.Chat) bool {
 	if x := it.Connector; x != nil && x.Thread != "" && x.Thread == c.SourceID && it.Source == knowledge.ChatConnector(c) {
 		return true
 	}
@@ -40,7 +41,7 @@ func (s *Service) inboxOfKBChat(ctx context.Context, c *kb.Chat) []knowledge.Cha
 	// takes there what that row received, which is what that chat's recent holds (a member keeps its own chain, and
 	// its source keeps collecting into it, followMerged). No visibility filter: that boundary keeps content from the
 	// AI, not from the owner, whose Inbox list has a quarantined item too (inboxListAt), and this asks no model.
-	for _, r := range s.inbox.ListedRows(func(it *InboxItem) bool { return s.inbox.fromKBChat(it, c) }) {
+	for _, r := range s.inbox.ListedRows(func(it *record.InboxItem) bool { return s.inbox.fromKBChat(it, c) }) {
 		shown := r.Shown()
 		x := byID[shown.ID]
 		if x == nil {
@@ -74,7 +75,7 @@ func (s *Service) inboxOfKBChat(ctx context.Context, c *kb.Chat) []knowledge.Cha
 }
 
 // doneAtOf is it's done time for a view of it (zero while it is open).
-func doneAtOf(it *InboxItem) time.Time {
+func doneAtOf(it *record.InboxItem) time.Time {
 	if it.DoneAt == nil {
 		return time.Time{}
 	}
@@ -82,11 +83,11 @@ func doneAtOf(it *InboxItem) time.Time {
 }
 
 // inboxSaidOf is what it received, by its chain's received entries.
-func inboxSaidOf(it *InboxItem) []knowledge.InboxSaid {
+func inboxSaidOf(it *record.InboxItem) []knowledge.InboxSaid {
 	var out []knowledge.InboxSaid
 	from := it.StartedAt
 	for _, e := range it.Chain {
-		if e.Kind != ChainReceived {
+		if e.Kind != record.ChainReceived {
 			continue
 		}
 		for _, m := range e.Messages {
@@ -118,7 +119,7 @@ type inboxKBChat struct {
 // whichever name it is filed under. So it is looked up under the connector's id first, then among the chats whose id
 // ends in "-<thread>", each held to fromKBChat (its Connector and SourceID). A chat whose id kb.SafeID cut short is not
 // found that way.
-func (s *Service) itemKBChat(ctx context.Context, it *InboxItem) *inboxKBChat {
+func (s *Service) itemKBChat(ctx context.Context, it *record.InboxItem) *inboxKBChat {
 	var ids []string
 	thread := ""
 	if x := it.Connector; x != nil && x.Thread != "" {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/triagepace"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -30,7 +31,7 @@ var (
 
 // admitInbox triages a round's new plugin items in the background, one admission at a time: a round that comes
 // while one runs drops its own (they come back next round) and leaves the held-back counts as they are.
-func (s *Service) admitInbox(ctx context.Context, batch *ledger.Round, todo []*InboxItem) {
+func (s *Service) admitInbox(ctx context.Context, batch *ledger.Round, todo []*record.InboxItem) {
 	b := &s.inbox
 	if !b.admitting.TryLock() {
 		return
@@ -51,7 +52,7 @@ func (s *Service) admitInbox(ctx context.Context, batch *ledger.Round, todo []*I
 }
 
 // admit asks the model about a round's new items and lets in the ones that got a tier (assist.Sorter.Admit).
-func (s *Service) admit(ctx context.Context, batch *ledger.Round, todo []*InboxItem) {
+func (s *Service) admit(ctx context.Context, batch *ledger.Round, todo []*record.InboxItem) {
 	b := &s.inbox
 	verdicts := make([]assist.Verdict, len(todo))
 	window, stop := context.WithTimeout(context.Background(), admitWindow)
@@ -89,7 +90,7 @@ func (s *Service) admit(ctx context.Context, batch *ledger.Round, todo []*InboxI
 		s.logf("%s", line)
 	}
 	in := a.Writes()
-	failed := s.saveWrites(ctx, in, "its admission")
+	failed := s.inbox.SaveWrites(ctx, in, "its admission")
 	saved := make([]*ledger.Write, 0, len(in))
 	for _, w := range in {
 		if !failed[w.Item().ID] {

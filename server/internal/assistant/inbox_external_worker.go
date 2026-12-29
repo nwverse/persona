@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -127,7 +128,7 @@ func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cf
 	if err != nil || len(raw) == 0 {
 		return TierNoise, err
 	}
-	var row InboxItem
+	var row record.InboxItem
 	if err := json.Unmarshal(raw, &row); err != nil {
 		return TierNoise, err
 	}

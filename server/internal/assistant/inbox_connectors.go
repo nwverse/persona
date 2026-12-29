@@ -27,7 +27,7 @@ type InboxConnector = assistantwire.InboxConnector
 
 // settleConnector files the connector's open items its rules now leave out (made under older rules, a muted
 // source…) as done, with why; nothing is deleted. The hub asks the connector (inbox.settle).
-func (s *Service) settleConnector(ctx context.Context, id string) []*InboxItem {
+func (s *Service) settleConnector(ctx context.Context, id string) []*record.InboxItem {
 	threads := s.inbox.sources.OpenThreads(id)
 	if len(threads) == 0 {
 		return nil
@@ -117,16 +117,16 @@ var errNoDocRow = i18n.ErrEnglish("inbox-errors.no_doc_row")
 
 // setDocStatus moves one row's status of a document item (the user's tap): the item's connector does it
 // (inbox.reply's changes, through the hub) and reads the document again.
-func (s *Service) setDocStatus(ctx context.Context, id string, ch DocChange) (InboxItem, error) {
+func (s *Service) setDocStatus(ctx context.Context, id string, ch DocChange) (record.InboxItem, error) {
 	it, ok := s.inbox.ItemCopy(id)
 	if !ok || it.Doc == nil || it.Doc.NoticeID == "" {
-		return InboxItem{}, ledger.ErrNoItem
+		return record.InboxItem{}, ledger.ErrNoItem
 	}
 	if it.Connector != nil || record.MigratedThread(&it) == "" {
-		return InboxItem{}, record.ErrCannotReply
+		return record.InboxItem{}, record.ErrCannotReply
 	}
 	if !docOffers(*it.Doc, ch) {
-		return InboxItem{}, errNoDocRow
+		return record.InboxItem{}, errNoDocRow
 	}
 	return s.migratedDocStatus(ctx, &it, ch)
 }

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -68,7 +69,7 @@ func TestConnectorThingChannelIsKept(t *testing.T) {
 		channelThing("t3", nil, now.Add(-time.Hour)),
 		channelThing("t4", &connectorwire.ThingChannel{Kind: "group"}, now.Add(-time.Hour)),
 	)
-	byThread := map[string]*InboxItem{}
+	byThread := map[string]*record.InboxItem{}
 	for _, it := range openItems(h) {
 		byThread[it.Connector.Thread] = it
 	}

@@ -178,7 +178,7 @@ func (b *inboxBook) sourceName(source string) string { return b.sources.Name(b.U
 func (s *Service) inboxBookLoaded() bool { return s.inbox.Loaded() }
 
 // followingInboxItems returns deep copies of open inbox matters waiting on follow-up without mutating state.
-func (s *Service) followingInboxItems(ctx context.Context) []InboxItem {
+func (s *Service) followingInboxItems(ctx context.Context) []record.InboxItem {
 	if s.inboxReady(ctx) != nil {
 		return nil
 	}
@@ -202,10 +202,12 @@ func (s *Service) inboxSessionLinked(ctx context.Context, machine, session strin
 func (s *Service) inboxChatTitle(feed string) string { return s.inbox.ChatTitle(feed) }
 
 // inboxOriginAgentCopies are copies of the loaded items bound to Agent sessions, by session.
-func (s *Service) inboxOriginAgentCopies() map[string]*InboxItem { return s.inbox.OriginAgentCopies() }
+func (s *Service) inboxOriginAgentCopies() map[string]*record.InboxItem {
+	return s.inbox.OriginAgentCopies()
+}
 
 // inboxItemCopy is a copy of the item id from memory.
-func (s *Service) inboxItemCopy(id string) (InboxItem, bool) { return s.inbox.ItemCopy(id) }
+func (s *Service) inboxItemCopy(id string) (record.InboxItem, bool) { return s.inbox.ItemCopy(id) }
 
 // inboxItemHandled says whether the item was dealt with, or is gone.
 func (s *Service) inboxItemHandled(id string) bool { return s.inbox.ItemHandled(id) }
@@ -221,7 +223,7 @@ func (s *Service) inboxSessionOwnership(machine, sid, ref string) (hasOpen, open
 }
 
 // addInboxMute mutes what m names and files what it covers.
-func (s *Service) addInboxMute(ctx context.Context, m InboxMute) (InboxMute, int, error) {
+func (s *Service) addInboxMute(ctx context.Context, m ledger.InboxMute) (ledger.InboxMute, int, error) {
 	return s.inbox.AddMute(ctx, m)
 }
 

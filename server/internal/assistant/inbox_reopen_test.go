@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -24,10 +25,10 @@ func TestReopenedItemDoesNotTakeTheThread(t *testing.T) {
 		for range 30 {
 			b := newInbox()
 			thread := source.MailThread("周报")
-			old := &InboxItem{ID: "mail:a1:old:3", Source: "mail", Kind: KindMail, UpdatedAt: now.Add(-2 * time.Hour), Last: "3",
-				Count: 1, Mail: &InboxMail{AccountID: "a1", Mailbox: "INBOX", Thread: thread, UIDs: []uint32{3}}}
-			cur := &InboxItem{ID: "mail:a1:new:5", Source: "mail", Kind: KindMail, UpdatedAt: now.Add(-time.Hour), Last: "5",
-				Count: 1, Mail: &InboxMail{AccountID: "a1", Mailbox: "INBOX", Thread: thread, UIDs: []uint32{5}}}
+			old := &record.InboxItem{ID: "mail:a1:old:3", Source: "mail", Kind: record.KindMail, UpdatedAt: now.Add(-2 * time.Hour), Last: "3",
+				Count: 1, Mail: &record.InboxMail{AccountID: "a1", Mailbox: "INBOX", Thread: thread, UIDs: []uint32{3}}}
+			cur := &record.InboxItem{ID: "mail:a1:new:5", Source: "mail", Kind: record.KindMail, UpdatedAt: now.Add(-time.Hour), Last: "5",
+				Count: 1, Mail: &record.InboxMail{AccountID: "a1", Mailbox: "INBOX", Thread: thread, UIDs: []uint32{5}}}
 			b.look().Items()[old.ID], b.look().Items()[cur.ID] = old, cur
 			// UID 3 is still unread on the server: it stays the older item's, not counted in the newer one too.
 			b.sources.Mail(a, []assistantwire.InboxMailSummary{
@@ -47,9 +48,9 @@ func TestReopenedItemDoesNotTakeTheThread(t *testing.T) {
 	t.Run("connector", func(t *testing.T) {
 		for range 30 {
 			b := newHeldInbox()
-			old := &InboxItem{ID: "gh:old", Source: "github", UpdatedAt: now.Add(-2 * time.Hour), Last: "m1", Count: 1,
+			old := &record.InboxItem{ID: "gh:old", Source: "github", UpdatedAt: now.Add(-2 * time.Hour), Last: "m1", Count: 1,
 				Connector: &InboxConnector{Thread: "t1"}}
-			cur := &InboxItem{ID: "gh:new", Source: "github", UpdatedAt: now.Add(-time.Hour), Last: "m2", Count: 1,
+			cur := &record.InboxItem{ID: "gh:new", Source: "github", UpdatedAt: now.Add(-time.Hour), Last: "m2", Count: 1,
 				Connector: &InboxConnector{Thread: "t1"}}
 			b.look().Items()[old.ID], b.look().Items()[cur.ID] = old, cur
 			b.bare().ApplyConnector("github", "GitHub", []connector.InboxThing{{Thread: "t1", Last: "m3", At: now}}, now)

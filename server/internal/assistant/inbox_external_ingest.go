@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -29,7 +30,7 @@ func (s *Service) externalInboxDB() externalInboxStore {
 	return store
 }
 
-func (s *Service) claimLegacyExternalInbox(ctx context.Context, snap InboxItem, todo string) (bool, error) {
+func (s *Service) claimLegacyExternalInbox(ctx context.Context, snap record.InboxItem, todo string) (bool, error) {
 	store := s.externalInboxDB()
 	if store == nil {
 		return true, nil
@@ -45,7 +46,7 @@ func (s *Service) claimLegacyExternalInbox(ctx context.Context, snap InboxItem, 
 
 // prepareExternalInbox checks opt-in in bulk before publishing the batch. The source
 // snapshot is held out of the old automatic paths while that decision is pending.
-func (s *Service) prepareExternalInbox(ctx context.Context, changed []*InboxItem) {
+func (s *Service) prepareExternalInbox(ctx context.Context, changed []*record.InboxItem) {
 	store := s.externalInboxDB()
 	if store == nil {
 		return
@@ -59,7 +60,7 @@ func (s *Service) prepareExternalInbox(ctx context.Context, changed []*InboxItem
 		s.logf("inbox: checking external source configuration: %v", err)
 	}
 	now, owner := time.Now().UTC(), s.hello(ctx).Owner
-	s.inbox.sources.Route(changed, routes, err != nil, func(it *InboxItem) bool { return isSelfAuthoredInboxItem(it, owner, nil) }, now)
+	s.inbox.sources.Route(changed, routes, err != nil, func(it *record.InboxItem) bool { return isSelfAuthoredInboxItem(it, owner, nil) }, now)
 }
 
 // A scoped route owns the only automatic interpretation of the source batch.

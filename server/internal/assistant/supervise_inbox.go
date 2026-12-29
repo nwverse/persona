@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -58,11 +59,11 @@ func (m inboxModule) eventUnhandled(ctx context.Context, key string) bool {
 // (followContinuations), whatever the switch says: the link and the signal belong to the task doing the work now. A
 // message is counted as told only once a signal took it, so one that came while its task could not hear it (closed,
 // unsupervised, waiting for the owner) is not lost to the task that can.
-func (s *Service) superviseInbox(ctx context.Context, items []*InboxItem, linked map[*InboxItem]bool) {
+func (s *Service) superviseInbox(ctx context.Context, items []*record.InboxItem, linked map[*record.InboxItem]bool) {
 	if len(items) == 0 {
 		return
 	}
-	visible := make([]*InboxItem, 0, len(items))
+	visible := make([]*record.InboxItem, 0, len(items))
 	for _, it := range items {
 		allowed, err := s.inboxVisibilityModelAllowed(ctx, it)
 		if err != nil || !allowed {
@@ -236,7 +237,7 @@ func (s *Service) acceptedFeedbackHolds(t Todo, in *prompts.SuperviseInbox) bool
 // continuesHops bounds how far a closed task's link follows the tasks that continue it.
 const continuesHops = 8
 
-func (s *Service) followContinuations(ctx context.Context, items []*InboxItem) {
+func (s *Service) followContinuations(ctx context.Context, items []*record.InboxItem) {
 	var moves []inboxlink.Carried
 	now := map[string]string{}
 	ts := time.Now().UTC()
@@ -270,7 +271,7 @@ func (s *Service) followContinuations(ctx context.Context, items []*InboxItem) {
 	for _, c := range moved {
 		s.logf("inbox: %s: its task %s was closed and %s carries it on: linked there", c.Item(), c.Task(), c.Now())
 	}
-	s.saveWrites(ctx, writes, "its link to the task that carries on its closed one")
+	s.inboxLinks().Save(ctx, writes, "its link to the task that carries on its closed one")
 }
 
 // currentTaskOf is the task todo id stands for now: itself while it is open; once it is closed (done or cancelled),

@@ -10,18 +10,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
 // addMergedGroupMember adds a hidden member whose survivor is the open event in groupHub. Like a row merged by hand,
 // the member has not been filed, so its DoneAt is nil even though open is false.
-func addMergedGroupMember(h *inboxHub) *InboxItem {
+func addMergedGroupMember(h *inboxHub) *record.InboxItem {
 	survivor := h.Service.inbox.look().Items()["lark:F1:1051"]
 	now := time.Now()
-	member := &InboxItem{
+	member := &record.InboxItem{
 		ID: "lark:F1:1040", Source: "lark", Kind: KindGroup, Title: "Merged member", Summary: "Hidden member summary",
-		Tier: TierAction, Reason: "Example", Last: "1040", TriagedAt: "1040", TriagedBy: "model", Count: 1,
+		Tier: record.TierAction, Reason: "Example", Last: "1040", TriagedAt: "1040", TriagedBy: "model", Count: 1,
 		StartedAt: now.Add(-2 * time.Hour), UpdatedAt: now, Context: "Merged member context",
 		Meta: json.RawMessage(`{"messages":["m1040"]}`), Group: &InboxGroup{Connector: "lark", Thread: "chat:F1"},
 		Lark: &InboxLark{AccountID: 1, FeedID: "F1", IsGroup: true, StartPosition: "1040"}, MergedInto: survivor.ID,
@@ -126,7 +127,7 @@ func TestInboxFiledAtSkipsMergedMember(t *testing.T) {
 	h.collectInbox(context.Background(), roundPoll)
 	doneAt := time.Now().Add(-time.Hour)
 	h.Service.inbox.Hold()
-	for _, item := range []*InboxItem{
+	for _, item := range []*record.InboxItem{
 		{ID: "survivor"},
 		{ID: "member", MergedInto: "survivor"},
 		{ID: "done", DoneAt: &doneAt},

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxrun"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
@@ -326,7 +327,7 @@ func TestExternalInboxDigestNewWorkAndChatter(t *testing.T) {
 		t.Fatalf("calls = %d, default new policy created a to-do", calls)
 	}
 	f.Service.inbox.Hold()
-	var ask *InboxItem
+	var ask *record.InboxItem
 	for _, it := range f.Service.inbox.look().Items() {
 		if it.Suggestion != nil {
 			if ask != nil {
@@ -475,10 +476,10 @@ func TestExternalSupervisorFirstScreening(t *testing.T) {
 			now := f.collect(t, w.InboxSource{ID: "push", Things: []connector.InboxThing{thing}})
 			id := source.ItemID("push", thing.Thread, thing.Last)
 			s := f.Service
-			read := func() InboxItem { s.inbox.Hold(); defer s.inbox.Release(); return *s.inbox.look().Items()[id] }
+			read := func() record.InboxItem { s.inbox.Hold(); defer s.inbox.Release(); return *s.inbox.look().Items()[id] }
 			s.releaseInboxAgents(t.Context()) // Disabling the Inbox twin must not release a supervisor's review.
 			it := read()
-			if it.Section() != want || it.ExternalReview == nil || it.ExternalReview.SessionID != "" || it.Tier == TierAction && it.Reason == "" {
+			if it.Section() != want || it.ExternalReview == nil || it.ExternalReview.SessionID != "" || it.Tier == record.TierAction && it.Reason == "" {
 				t.Fatalf("policy=%q before dispatch: status=%s review=%+v reason=%q", newItemPolicy, it.Section(), it.ExternalReview, it.Reason)
 			}
 			if _, _, err := s.recordHandoff(t.Context(), id, handoffReq{Session: &SessionRef{MachineID: "server", SessionID: "sidecar"}}); err == nil {
@@ -509,7 +510,7 @@ func TestExternalSupervisorFirstScreening(t *testing.T) {
 				t.Fatal(err)
 			}
 			raw, err := f.store.LoadExternalInboxItem(t.Context(), w.ExternalInboxItemID(id))
-			var persisted InboxItem
+			var persisted record.InboxItem
 			if err != nil || json.Unmarshal(raw, &persisted) != nil || persisted.DoneAt == nil || read().DoneAt == nil {
 				t.Fatalf("a stale timeout replaced the other manager's filing: %v", err)
 			}
@@ -525,7 +526,7 @@ func TestCommandFilterConcurrentCollectionWins(t *testing.T) {
 	for _, done := range []string{"", connector.DoneRead} {
 		thing.Done = done
 		b.bare().ApplyConnector("command", "Updates", []connector.InboxThing{thing}, now)
-		if !it.Open() || it.Tier != TierAction || it.Reason != "Already reviewed" {
+		if !it.Open() || it.Tier != record.TierAction || it.Reason != "Already reviewed" {
 			t.Fatalf("overwrote existing item: %+v", it)
 		}
 	}
@@ -535,7 +536,7 @@ func TestCommandFilterRetainedHistoryAfterRestart(t *testing.T) {
 	f := newExternalRoutingFixture(t)
 	then := time.Now().UTC().Add(-9 * 24 * time.Hour)
 	id := inboxrun.ItemID("probe", "same")
-	raw := rawJSON(InboxItem{ID: id, Source: "command", Last: "same", DoneAt: &then, DoneBy: "user", UpdatedAt: then, Reason: "Original decision"})
+	raw := rawJSON(record.InboxItem{ID: id, Source: "command", Last: "same", DoneAt: &then, DoneBy: "user", UpdatedAt: then, Reason: "Original decision"})
 	if err := f.store.PutInboxItem(t.Context(), id, raw, then, &then); err != nil {
 		t.Fatal(err)
 	}
@@ -574,7 +575,7 @@ func TestExternalReviewMirrorDoesNotTimeOut(t *testing.T) {
 	if err := restarted.sweepExternalInbox(t.Context(), original.DeadlineAt.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if got := restarted.inbox.look().Items()[id]; got.ExternalReview != nil || got.Handling != nil || got.Tier == TierAction {
+	if got := restarted.inbox.look().Items()[id]; got.ExternalReview != nil || got.Handling != nil || got.Tier == record.TierAction {
 		t.Fatalf("mirror escalated after restart: %+v", got)
 	}
 }

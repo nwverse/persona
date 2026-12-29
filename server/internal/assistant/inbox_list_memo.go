@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -31,7 +32,7 @@ func inboxListing(all bool) ledger.Listing {
 // store could not supply it; an older client ignores it either way.
 type inboxListResponse struct {
 	AsOf          time.Time                         `json:"as_of"`
-	Items         []InboxItem                       `json:"items"`
+	Items         []record.InboxItem                `json:"items"`
 	StoredSources *assistantwire.InboxStoredSources `json:"stored_sources,omitempty"`
 	Triage        InboxTriage                       `json:"triage"`
 	AIVisible     bool                              `json:"ai_visible,omitempty"`
@@ -82,6 +83,6 @@ func (s *Service) projectInboxBytes(w http.ResponseWriter, r *http.Request, ids 
 // Tests check memoized rows against fresh encodings even when the whole list hits.
 var inboxMemoStale inboxview.Verification
 
-func verifyListed(it *InboxItem, kept, keptLean []byte) {
-	inboxview.VerifyListed(&inboxMemoStale, it.ID, kept, keptLean, it.Listed(), (*InboxItem).Lean)
+func verifyListed(it *record.InboxItem, kept, keptLean []byte) {
+	inboxview.VerifyListed(&inboxMemoStale, it.ID, kept, keptLean, it.Listed(), (*record.InboxItem).Lean)
 }

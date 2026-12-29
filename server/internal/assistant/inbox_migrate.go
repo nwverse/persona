@@ -65,10 +65,10 @@ func (s *Service) replyMigrated(ctx context.Context, r inboxReplyReq) (bool, err
 
 // migratedDocStatus moves a document row's status through the plugin; the item's rows come back with its next things.
 // was is a copy of the item.
-func (s *Service) migratedDocStatus(ctx context.Context, was *InboxItem, ch DocChange) (InboxItem, error) {
+func (s *Service) migratedDocStatus(ctx context.Context, was *record.InboxItem, ch DocChange) (record.InboxItem, error) {
 	if _, err := s.connectorReply(ctx, migratedConnectorID, connector.InboxReply{Thread: record.MigratedThread(was), ItemID: was.ID, Last: was.Last,
 		Changes: []connector.StatusChange{{Ref: ch.Ref, Field: ch.Field, Value: ch.Value}}}, ""); err != nil {
-		return InboxItem{}, err
+		return record.InboxItem{}, err
 	}
 	return s.inbox.SnapshotListedOf(was), nil
 }

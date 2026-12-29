@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -35,8 +36,8 @@ func TestInboxRetriagesStaleNeedsYouOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	add := func(id string, change func(*InboxItem)) *InboxItem {
-		it := &InboxItem{ID: id, Source: "lark", Kind: KindGroup, Title: "示例 " + id, Summary: "示例旧总结", Tier: TierAction, Reason: "示例",
+	add := func(id string, change func(*record.InboxItem)) *record.InboxItem {
+		it := &record.InboxItem{ID: id, Source: "lark", Kind: KindGroup, Title: "示例 " + id, Summary: "示例旧总结", Tier: record.TierAction, Reason: "示例",
 			Context: "示例群：丙：@丁 帮忙看下", Last: "10", TriagedAt: "10", UpdatedAt: now, StartedAt: now,
 			Lark: &InboxLark{FeedID: "F" + id, IsGroup: true}}
 		if change != nil {
@@ -48,11 +49,13 @@ func TestInboxRetriagesStaleNeedsYouOnce(t *testing.T) {
 		return it
 	}
 	stale := add("a", nil)
-	current := add("b", func(it *InboxItem) { it.TriageRev = inboxTriageRev })
-	fyi := add("c", func(it *InboxItem) { it.Tier = TierFYI })
-	handled := add("d", func(it *InboxItem) { it.Handling = &InboxHandling{Owner: HandlingOwner, State: HandlingLooking} })
-	policied := add("e", func(it *InboxItem) { it.Lark.SenderID = "u9" })
-	setPolicyFor(t, h, InboxPolicy{Source: "lark", Tag: "sender", Value: "u9", Name: "示例同事", Tier: TierAction})
+	current := add("b", func(it *record.InboxItem) { it.TriageRev = inboxTriageRev })
+	fyi := add("c", func(it *record.InboxItem) { it.Tier = record.TierFYI })
+	handled := add("d", func(it *record.InboxItem) {
+		it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking}
+	})
+	policied := add("e", func(it *record.InboxItem) { it.Lark.SenderID = "u9" })
+	setPolicyFor(t, h, ledger.InboxPolicy{Source: "lark", Tag: "sender", Value: "u9", Name: "示例同事", Tier: record.TierAction})
 
 	h.Service.triageInbox(context.Background())
 	// A nonempty pass runs in its own goroutine: its lock can be released again before the model is called.
@@ -63,24 +66,24 @@ func TestInboxRetriagesStaleNeedsYouOnce(t *testing.T) {
 	if n := len(m.asked()); n != 1 {
 		t.Fatalf("%d triage calls, want 1 (the stale one)", n)
 	}
-	if stale.Tier != TierFYI || stale.Reason != "不是找你" || stale.TriageRev != inboxTriageRev || stale.Summary != "示例：群里在问别人" || !st.saved("a") {
+	if stale.Tier != record.TierFYI || stale.Reason != "不是找你" || stale.TriageRev != inboxTriageRev || stale.Summary != "示例：群里在问别人" || !st.saved("a") {
 		t.Fatalf("stale item: %+v", stale)
 	}
-	if last := stale.Chain[len(stale.Chain)-1]; last.Kind != ChainTriaged {
+	if last := stale.Chain[len(stale.Chain)-1]; last.Kind != record.ChainTriaged {
 		t.Fatalf("chain %+v, want a triaged entry last", stale.Chain)
 	}
-	for _, it := range []*InboxItem{current, handled, policied} {
-		if it.Tier != TierAction {
+	for _, it := range []*record.InboxItem{current, handled, policied} {
+		if it.Tier != record.TierAction {
 			t.Errorf("%s: tier %q", it.ID, it.Tier)
 		}
 	}
-	if fyi.Tier != TierFYI {
+	if fyi.Tier != record.TierFYI {
 		t.Errorf("fyi: tier %q", fyi.Tier)
 	}
 
 	// Sorted again, the stale item is not asked about again; a failed try is not retried in the same run.
 	h.Service.inbox.Hold()
-	stale.Tier, stale.TriageRev = TierAction, 0
+	stale.Tier, stale.TriageRev = record.TierAction, 0
 	h.Service.inbox.Release()
 	h.Service.triageInbox(context.Background())
 	h.Service.inbox.triaging.Lock()
@@ -94,13 +97,13 @@ func TestInboxRetriagesStaleNeedsYouOnce(t *testing.T) {
 func TestInboxRetriageFailureKeepsTheTier(t *testing.T) {
 	_, client := newTriageModel(t, "fail", "")
 	h, _ := admitHub(t, client)
-	it := &InboxItem{ID: "lark:F1:1", Source: "lark", Kind: KindDM, Title: "示例", Summary: "示例总结", Tier: TierAction, Reason: "示例理由",
+	it := &record.InboxItem{ID: "lark:F1:1", Source: "lark", Kind: KindDM, Title: "示例", Summary: "示例总结", Tier: record.TierAction, Reason: "示例理由",
 		Context: "示例：在吗", Last: "1", TriagedAt: "1", UpdatedAt: time.Now(), Lark: &InboxLark{FeedID: "F1"}}
 	h.Service.inbox.look().Items()[it.ID] = it
 	h.Service.triageInbox(context.Background())
 	h.Service.inbox.triaging.Lock()
 	h.Service.inbox.triaging.Unlock() //nolint:staticcheck // waiting for the pass
-	if it.Tier != TierAction || it.Reason != "示例理由" || it.Summary != "示例总结" || it.TriageRev != 0 {
+	if it.Tier != record.TierAction || it.Reason != "示例理由" || it.Summary != "示例总结" || it.TriageRev != 0 {
 		t.Fatalf("item %+v", it)
 	}
 }
@@ -111,10 +114,10 @@ func TestInboxGroupSettledFilesTheEvent(t *testing.T) {
 	for _, tc := range []struct {
 		name, settled, tier, doneBy, kind string
 	}{
-		{"over", source.SettledOver, TierFYI, doneByManager, ChainDone},
-		{"replied", source.SettledReplied, TierNoise, "replied", ChainSelfReplied},
-		{"still needs you", source.SettledOver, TierAction, "", ""},
-		{"unknown value", "maybe", TierFYI, "", ""},
+		{"over", source.SettledOver, record.TierFYI, doneByManager, record.ChainDone},
+		{"replied", source.SettledReplied, TierNoise, "replied", record.ChainSelfReplied},
+		{"still needs you", source.SettledOver, record.TierAction, "", ""},
+		{"unknown value", "maybe", record.TierFYI, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			answer := `{"assign":[{"message":"m1060","event":"lark:F1:1051"},{"message":"m1061","event":"lark:F1:1051"}],
@@ -138,7 +141,7 @@ func TestInboxGroupSettledFilesTheEvent(t *testing.T) {
 			if last.Kind != tc.kind || last.Detail != "对方说好了" {
 				t.Fatalf("last chain entry %+v", last)
 			}
-			if tc.kind == ChainDone && (last.By != doneByManager || last.Text != i18n.T(h.Service.inbox.UserLang(), "assistant-inbox_chain.done_over")) {
+			if tc.kind == record.ChainDone && (last.By != doneByManager || last.Text != i18n.T(h.Service.inbox.UserLang(), "assistant-inbox_chain.done_over")) {
 				t.Fatalf("done entry %+v", last)
 			}
 		})
@@ -202,7 +205,7 @@ func settleModel(t *testing.T, reply string) (*int, *sync.Mutex, *ai.Client) {
 
 // settleHub is a hub with the connector, the model and one open "Needs you" event of chat F1 (group or direct),
 // whose messages are m1051 (position 1051, its newest from someone else) and m1050.
-func settleHub(t *testing.T, c *settleLark, model *ai.Client, group bool) (*inboxHub, *InboxItem) {
+func settleHub(t *testing.T, c *settleLark, model *ai.Client, group bool) (*inboxHub, *record.InboxItem) {
 	t.Helper()
 	h, _ := admitHub(t, model, c)
 	if err := h.Service.inboxReady(context.Background()); err != nil {
@@ -212,7 +215,7 @@ func settleHub(t *testing.T, c *settleLark, model *ai.Client, group bool) (*inbo
 	if group {
 		kind = KindGroup
 	}
-	it := &InboxItem{ID: "lark:F1:1050", Source: "lark", Kind: kind, Title: "示例：问部署时间", Summary: "丙问什么时候部署", Tier: TierAction,
+	it := &record.InboxItem{ID: "lark:F1:1050", Source: "lark", Kind: kind, Title: "示例：问部署时间", Summary: "丙问什么时候部署", Tier: record.TierAction,
 		Reason: "示例", Context: "示例：丙：什么时候部署？", Last: "1051", TriagedAt: "1051", TriagedBy: "model", UpdatedAt: time.Now(),
 		Group: &InboxGroup{Connector: "lark", Thread: "chat:F1"},
 		Lark:  &InboxLark{AccountID: 1, FeedID: "F1", IsGroup: group, StartPosition: "1050", ReplyTo: "m1051"}}
@@ -246,7 +249,7 @@ func TestInboxSettleDirectReply(t *testing.T) {
 		t.Fatalf("item %+v", it)
 	}
 	last := it.Chain[len(it.Chain)-1]
-	if last.Kind != ChainSelfReplied || last.Link == nil || last.Link.Position != "1052" || last.Via != "lark" {
+	if last.Kind != record.ChainSelfReplied || last.Link == nil || last.Link.Position != "1052" || last.Via != "lark" {
 		t.Fatalf("chain entry %+v", last)
 	}
 	if !h.st.saved(it.ID) {
@@ -324,7 +327,7 @@ func TestInboxSettleGroup(t *testing.T) {
 		name, answer, reply string
 		calls               int
 		doneBy              string
-		change              func(*InboxItem)
+		change              func(*record.InboxItem)
 	}{
 		{"quoted", `{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
 			{"id":"m1060","pos":"1060","sender":"我","text":"示例：下午","reply_to":"m1051","mine":true}]}`, `{"state":"replied"}`, 1, "replied", nil},
@@ -343,13 +346,13 @@ func TestInboxSettleGroup(t *testing.T) {
 		// The event's context names its messages: a quote of another event's message between them is not a reply to it.
 		{"quotes another event", `{"messages":[{"id":"m1045","pos":"1045","sender":"丁","text":"示例：另一件事"},{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
 			{"id":"m1060","pos":"1060","sender":"我","text":"示例：好","reply_to":"m1045","mine":true}]}`, `{"state":"open"}`, 1, "",
-			func(it *InboxItem) {
+			func(it *record.InboxItem) {
 				it.Lark.StartPosition = "1040"
 				it.Context = "飞书群「示例」里的一件事：\n[11-10 09:00] 丙：示例：在吗 (id=m1040)\n[11-10 09:05] 丙：示例：什么时候部署？ (id=m1051)"
 			}},
 		{"quotes the event", `{"messages":[{"id":"m1040","pos":"1040","sender":"丙","text":"示例：在吗"},{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
 			{"id":"m1060","pos":"1060","sender":"我","text":"示例：好","reply_to":"m1040","mine":true}]}`, `{"state":"replied"}`, 1, "replied",
-			func(it *InboxItem) {
+			func(it *record.InboxItem) {
 				it.Lark.StartPosition = "1040"
 				it.Context = "飞书群「示例」里的一件事：\n[11-10 09:00] 丙：示例：在吗 (id=m1040)\n[11-10 09:05] 丙：示例：什么时候部署？ (id=m1051)"
 			}},
@@ -390,18 +393,20 @@ func TestInboxSettleSkips(t *testing.T) {
 	c.set(`{"messages":[{"id":"m1052","pos":"1052","sender":"我","text":"示例：好","mine":true}]}`)
 	_, _, model := settleModel(t, `{"state":"over"}`)
 	h, it := settleHub(t, c, model, false)
-	for _, change := range []func(*InboxItem){
-		func(it *InboxItem) { it.Tier = TierFYI },
-		func(it *InboxItem) { it.Handling = &InboxHandling{Owner: HandlingOwner, State: HandlingLooking} },
-		func(it *InboxItem) { it.Lark.ReplyTo = "" },
-		func(it *InboxItem) { it.Group = nil; it.Lark.IsGroup = true; it.Kind = KindGroup },
-		func(it *InboxItem) { it.Group = nil; it.Kind = KindBot },
-		func(it *InboxItem) { it.Group = nil; it.Lark.FeedID = "" },
-		func(it *InboxItem) { it.Group = nil; it.Source = "example" },
-		func(it *InboxItem) {
-			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: "示例：跟进"}
+	for _, change := range []func(*record.InboxItem){
+		func(it *record.InboxItem) { it.Tier = record.TierFYI },
+		func(it *record.InboxItem) {
+			it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking}
 		},
-		func(*InboxItem) { h.switchOff(t, assistantwire.PurposeInboxTriageRecheck) }, // Settings › Models: no pass at all
+		func(it *record.InboxItem) { it.Lark.ReplyTo = "" },
+		func(it *record.InboxItem) { it.Group = nil; it.Lark.IsGroup = true; it.Kind = KindGroup },
+		func(it *record.InboxItem) { it.Group = nil; it.Kind = KindBot },
+		func(it *record.InboxItem) { it.Group = nil; it.Lark.FeedID = "" },
+		func(it *record.InboxItem) { it.Group = nil; it.Source = "example" },
+		func(it *record.InboxItem) {
+			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: "示例：跟进"}
+		},
+		func(*record.InboxItem) { h.switchOff(t, assistantwire.PurposeInboxTriageRecheck) }, // Settings › Models: no pass at all
 	} {
 		h.Service.inbox.Hold()
 		saved := *it
@@ -514,8 +519,8 @@ func TestInboxRetriageSkipsAndRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	add := func(id string, change func(*InboxItem)) *InboxItem {
-		it := &InboxItem{ID: id, Source: "lark", Kind: KindGroup, Title: "示例 " + id, Tier: TierAction, Reason: "示例", Context: "示例群：丙：在吗",
+	add := func(id string, change func(*record.InboxItem)) *record.InboxItem {
+		it := &record.InboxItem{ID: id, Source: "lark", Kind: KindGroup, Title: "示例 " + id, Tier: record.TierAction, Reason: "示例", Context: "示例群：丙：在吗",
 			Last: "10", TriagedAt: "10", UpdatedAt: now, Lark: &InboxLark{FeedID: "F" + id, IsGroup: true}}
 		if change != nil {
 			change(it)
@@ -526,12 +531,14 @@ func TestInboxRetriageSkipsAndRetries(t *testing.T) {
 		return it
 	}
 	stale := add("a", nil)
-	add("failed", func(it *InboxItem) { it.Handling = &InboxHandling{Owner: HandlingOwner, State: HandlingFailed} })
-	add("due", func(it *InboxItem) { it.Follow = &InboxFollow{Due: true} })
-	add("agent", func(it *InboxItem) { it.Agent = &InboxAgent{State: AgentSkipped} })
-	add("github", func(it *InboxItem) {
+	add("failed", func(it *record.InboxItem) {
+		it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: HandlingFailed}
+	})
+	add("due", func(it *record.InboxItem) { it.Follow = &InboxFollow{Due: true} })
+	add("agent", func(it *record.InboxItem) { it.Agent = &record.InboxAgent{State: record.AgentSkipped} })
+	add("github", func(it *record.InboxItem) {
 		it.Source, it.Lark = "github", nil
-		it.Connector = &InboxConnector{Thread: "example-org/example-repo#1", RuleTier: TierAction}
+		it.Connector = &InboxConnector{Thread: "example-org/example-repo#1", RuleTier: record.TierAction}
 	})
 	pass := func() {
 		h.Service.triageInbox(context.Background())
@@ -542,7 +549,7 @@ func TestInboxRetriageSkipsAndRetries(t *testing.T) {
 	if n := len(m.asked()); n != 1 || !strings.Contains(m.asked()[0].User, "在吗") {
 		t.Fatalf("%d calls, want only the stale one", n)
 	}
-	if stale.Tier != TierAction { // tried again below, once the model is back
+	if stale.Tier != record.TierAction { // tried again below, once the model is back
 		t.Fatalf("a busy model: item %+v", stale)
 	}
 	back, client2 := newTriageModel(t, "ok", `{"tier":"fyi","summary":"示例","reason":"示例"}`)
@@ -550,7 +557,7 @@ func TestInboxRetriageSkipsAndRetries(t *testing.T) {
 	h.in.model = client2 // the model is back (a fresh connection: the busy one stays held a while)
 	h.in.mu.Unlock()
 	pass()
-	if stale.Tier != TierFYI || len(back.asked()) != 1 {
+	if stale.Tier != record.TierFYI || len(back.asked()) != 1 {
 		t.Fatalf("model back: tier %q after %d calls", stale.Tier, len(back.asked()))
 	}
 }
@@ -607,7 +614,7 @@ func TestInboxSettleReviewCases(t *testing.T) {
 		n, mu, model := settleModel(t, `{"state":"open"}`)
 		h, it := settleHub(t, c, model, false)
 		h.Service.inbox.Hold()
-		h.Service.inbox.look().Items()["lark:F1:1055"] = &InboxItem{ID: "lark:F1:1055", Source: "lark", Kind: KindDM, Tier: TierFYI, Last: "1055",
+		h.Service.inbox.look().Items()["lark:F1:1055"] = &record.InboxItem{ID: "lark:F1:1055", Source: "lark", Kind: KindDM, Tier: record.TierFYI, Last: "1055",
 			Group: &InboxGroup{Connector: "lark", Thread: "chat:F1"}, Lark: &InboxLark{FeedID: "F1", ReplyTo: "m1055"}}
 		h.Service.inbox.Release()
 		h.settleAndWait()
@@ -676,30 +683,30 @@ func TestInboxGroupSettledSurvivesNoiseFolding(t *testing.T) {
 	}
 }
 
-func attachReplyDraft(it *InboxItem, mode string) {
+func attachReplyDraft(it *record.InboxItem, mode string) {
 	now := time.Now().UTC()
 	switch mode {
 	case "twin":
 		it.SuggestSeq = 2
-		it.Suggestion = &InboxSuggestion{Version: 2, Kind: SuggestReply, Text: "示例：待确认回复草稿", At: now}
-		it.Handling = &InboxHandling{Owner: HandlingOwner, State: HandlingDone, MachineID: "server", SessionID: "s1"}
-		it.Agent = &InboxAgent{State: AgentDrafted, Draft: "示例：待确认回复草稿", MachineID: "server", SessionID: "s1", Of: it.Last}
-		it.ReplyInstruction = &InboxChainEntry{ID: "c1", Kind: ChainInstructed, Detail: "示例：更简短"}
+		it.Suggestion = &record.InboxSuggestion{Version: 2, Kind: record.SuggestReply, Text: "示例：待确认回复草稿", At: now}
+		it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingDone, MachineID: "server", SessionID: "s1"}
+		it.Agent = &record.InboxAgent{State: record.AgentDrafted, Draft: "示例：待确认回复草稿", MachineID: "server", SessionID: "s1", Of: it.Last}
+		it.ReplyInstruction = &record.InboxChainEntry{ID: "c1", Kind: ChainInstructed, Detail: "示例：更简短"}
 	case "legacy":
 		it.Suggestion = nil
 		it.Handling = nil
-		it.Agent = &InboxAgent{State: AgentDrafted, Draft: "示例：旧版回复草稿"}
+		it.Agent = &record.InboxAgent{State: record.AgentDrafted, Draft: "示例：旧版回复草稿"}
 	case "on_demand":
 		it.SuggestSeq = 1
-		it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "示例：按需生成草稿", OnDemand: true, At: now}
+		it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, Text: "示例：按需生成草稿", OnDemand: true, At: now}
 		it.Handling = nil
 		it.Agent = nil
 	case "failed_attempt":
 		it.SuggestSeq = 1
-		it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "示例：发送失败草稿", At: now}
-		it.Handling = &InboxHandling{Owner: HandlingOwner, State: HandlingFailed, MachineID: "server", SessionID: "s1", Error: "send failed"}
-		it.Agent = &InboxAgent{State: AgentFailed, MachineID: "server", SessionID: "s1", Of: it.Last}
-		it.SuggestionAttempts = []*InboxSuggestionAttempt{{Version: 1, Status: suggestionFailed, Retryable: true, Text: "示例：发送失败草稿", At: now}}
+		it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, Text: "示例：发送失败草稿", At: now}
+		it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: HandlingFailed, MachineID: "server", SessionID: "s1", Error: "send failed"}
+		it.Agent = &record.InboxAgent{State: AgentFailed, MachineID: "server", SessionID: "s1", Of: it.Last}
+		it.SuggestionAttempts = []*record.InboxSuggestionAttempt{{Version: 1, Status: suggestionFailed, Retryable: true, Text: "示例：发送失败草稿", At: now}}
 	}
 }
 
@@ -717,13 +724,13 @@ func TestInboxSettleReplyDraftSettledRepliedAndOver(t *testing.T) {
 		wantBy    string
 		wantKind  string
 	}{
-		{"grouped twin replied", false, false, "twin", `{"state":"replied","reason":"已回复"}`, "replied", ChainSelfReplied},
-		{"ungrouped dm twin replied", true, false, "twin", `{"state":"replied","reason":"已回复"}`, "replied", ChainSelfReplied},
-		{"ungrouped dm read twin replied", true, true, "twin", `{"state":"replied","reason":"已回复"}`, "replied", ChainSelfReplied},
-		{"ungrouped dm legacy draft replied", true, false, "legacy", `{"state":"replied","reason":"已回复"}`, "replied", ChainSelfReplied},
-		{"ungrouped dm on_demand draft replied", true, false, "on_demand", `{"state":"replied","reason":"已回复"}`, "replied", ChainSelfReplied},
-		{"grouped failed attempt draft replied", false, false, "failed_attempt", `{"state":"replied","reason":"已回复"}`, "replied", ChainSelfReplied},
-		{"ungrouped dm twin over", true, false, "twin", `{"state":"over","reason":"对方取消"}`, doneByManager, ChainDone},
+		{"grouped twin replied", false, false, "twin", `{"state":"replied","reason":"已回复"}`, "replied", record.ChainSelfReplied},
+		{"ungrouped dm twin replied", true, false, "twin", `{"state":"replied","reason":"已回复"}`, "replied", record.ChainSelfReplied},
+		{"ungrouped dm read twin replied", true, true, "twin", `{"state":"replied","reason":"已回复"}`, "replied", record.ChainSelfReplied},
+		{"ungrouped dm legacy draft replied", true, false, "legacy", `{"state":"replied","reason":"已回复"}`, "replied", record.ChainSelfReplied},
+		{"ungrouped dm on_demand draft replied", true, false, "on_demand", `{"state":"replied","reason":"已回复"}`, "replied", record.ChainSelfReplied},
+		{"grouped failed attempt draft replied", false, false, "failed_attempt", `{"state":"replied","reason":"已回复"}`, "replied", record.ChainSelfReplied},
+		{"ungrouped dm twin over", true, false, "twin", `{"state":"over","reason":"对方取消"}`, doneByManager, record.ChainDone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}}
@@ -781,7 +788,7 @@ func TestInboxSettleReplyDraftSettledRepliedAndOver(t *testing.T) {
 				if tc.wantBy == doneByManager {
 					wantClose = "read"
 				}
-				wantPrompt := "s1: " + inboxProcessingPrompt("", renderNote(inboxNote{Name: prompts.NoteClosed, Text: wantClose}, h.Service.owner(context.Background())))
+				wantPrompt := "s1: " + inboxProcessingPrompt("", renderNote(record.InboxNote{Name: prompts.NoteClosed, Text: wantClose}, h.Service.owner(context.Background())))
 				sent := h.f.sentToAgents()
 				if len(sent) != 1 || sent[0] != wantPrompt {
 					t.Fatalf("tellSoon NoteClosed deliveries=%q, want [%q]", sent, wantPrompt)
@@ -806,7 +813,7 @@ func TestInboxSettleReplyDraftSettledRepliedAndOver(t *testing.T) {
 			h.Service.inbox.Hold()
 			it.DoneAt, it.DoneBy = nil, ""
 			it.SuggestSeq++
-			it.Suggestion = &InboxSuggestion{Version: it.SuggestSeq, Kind: SuggestReply, Text: "示例：重开后新草稿"}
+			it.Suggestion = &record.InboxSuggestion{Version: it.SuggestSeq, Kind: record.SuggestReply, Text: "示例：重开后新草稿"}
 			judgeAllAgain(&h.Service.inbox)
 			h.Service.inbox.Release()
 			h.settleAndWait()
@@ -908,7 +915,7 @@ func TestInboxSettleReplyDraftOpenKeepsDraft(t *testing.T) {
 	h.Service.inbox.Hold()
 	open, g := it.Open(), record.CurrentSuggestion(it)
 	h.Service.inbox.Release()
-	if !open || g == nil || g.Kind != SuggestReply || g.Version != 2 || g.Text != "示例：待确认回复草稿" {
+	if !open || g == nil || g.Kind != record.SuggestReply || g.Version != 2 || g.Text != "示例：待确认回复草稿" {
 		t.Fatalf("open=%v sug=%+v, want untouched SuggestReply v2", open, g)
 	}
 	mu.Lock()
@@ -939,9 +946,9 @@ func TestInboxSettleUngroupedDirectChatQuotaAccountAndVisibility(t *testing.T) {
 			if i == 0 {
 				acc = 2
 			}
-			it := &InboxItem{
+			it := &record.InboxItem{
 				ID: id, Source: "lark", Kind: KindDM, Title: "示例私聊", Summary: "示例",
-				Tier: TierAction, Last: "1051", TriagedAt: "1051", UpdatedAt: now.Add(time.Duration(i) * time.Second),
+				Tier: record.TierAction, Last: "1051", TriagedAt: "1051", UpdatedAt: now.Add(time.Duration(i) * time.Second),
 				Lark: &InboxLark{AccountID: acc, FeedID: feed, IsGroup: false, StartPosition: "1050", ReplyTo: "m1051"},
 			}
 			attachReplyDraft(it, "twin")
@@ -1013,7 +1020,7 @@ func TestInboxSettleUngroupedDirectChatQuotaAccountAndVisibility(t *testing.T) {
 		h.Service.inbox.Hold()
 		open, excluded, g := it.Open(), it.VisibilityExcluded, record.CurrentSuggestion(it)
 		h.Service.inbox.Release()
-		if !open || !excluded || g == nil || g.Kind != SuggestReply {
+		if !open || !excluded || g == nil || g.Kind != record.SuggestReply {
 			t.Fatalf("excluded DM mutated: open=%v excluded=%v sug=%+v", open, excluded, g)
 		}
 	})
@@ -1029,7 +1036,7 @@ func TestInboxSettleUngroupedDirectChatQuotaAccountAndVisibility(t *testing.T) {
 		h.Service.inbox.Hold()
 		it.Group = nil
 		attachReplyDraft(it, "twin")
-		h.Service.inbox.look().Items()["lark:F1:1055"] = &InboxItem{ID: "lark:F1:1055", Source: "lark", Kind: KindDM, Tier: TierFYI, Last: "1055",
+		h.Service.inbox.look().Items()["lark:F1:1055"] = &record.InboxItem{ID: "lark:F1:1055", Source: "lark", Kind: KindDM, Tier: record.TierFYI, Last: "1055",
 			Lark: &InboxLark{AccountID: 1, FeedID: "F1", IsGroup: false, ReplyTo: "m1055"}}
 		snap, ok := h.Service.inbox.bare().Conversation(it)
 		h.Service.inbox.Release()
@@ -1052,7 +1059,7 @@ func TestInboxSettleUngroupedDirectChatQuotaAccountAndVisibility(t *testing.T) {
 		h.Service.inbox.Hold()
 		open, g := it.Open(), record.CurrentSuggestion(it)
 		h.Service.inbox.Release()
-		if !open || g == nil || g.Kind != SuggestReply || calls != 1 {
+		if !open || g == nil || g.Kind != record.SuggestReply || calls != 1 {
 			t.Fatalf("open=%v sug=%+v calls=%d", open, g, calls)
 		}
 	})
@@ -1075,17 +1082,17 @@ func TestInboxSettleNonGrouperSourceSkippedAndReenabled(t *testing.T) {
 		h.Service.inbox.Hold()
 		for i := range source.SettlePerPass {
 			id := "lark:NG" + string(rune('A'+i)) + ":1050"
-			it := &InboxItem{
+			it := &record.InboxItem{
 				ID: id, Source: "lark", Kind: KindDM, Title: "示例私聊", Summary: "示例",
-				Tier: TierAction, Last: "1051", TriagedAt: "1051", UpdatedAt: now.Add(time.Duration(i+10) * time.Second),
+				Tier: record.TierAction, Last: "1051", TriagedAt: "1051", UpdatedAt: now.Add(time.Duration(i+10) * time.Second),
 				Lark: &InboxLark{AccountID: 1, FeedID: "NG" + string(rune('A'+i)), IsGroup: false, StartPosition: "1050", ReplyTo: "m1051"},
 			}
 			attachReplyDraft(it, "twin")
 			h.Service.inbox.look().Items()[id] = it
 		}
-		evItem := &InboxItem{
+		evItem := &record.InboxItem{
 			ID: "example:ev", Source: "example", Kind: KindDM, Title: "示例证据条目", Summary: "示例",
-			Tier: TierAction, Last: "1", TriagedAt: "1", UpdatedAt: now,
+			Tier: record.TierAction, Last: "1", TriagedAt: "1", UpdatedAt: now,
 			Connector: &InboxConnector{Thread: "chat:ev"},
 			OwnerResponse: &connectorwire.OwnerResponse{
 				Kind: connectorwire.OwnerResponseReply, Position: "2", Text: "示例：已处理", At: now,
@@ -1143,9 +1150,9 @@ func TestInboxSettleNonGrouperSourceSkippedAndReenabled(t *testing.T) {
 			h.Service.inbox.Hold()
 			for i := range 3 {
 				id := "lark:ERR" + string(rune('A'+i)) + ":1050"
-				it := &InboxItem{
+				it := &record.InboxItem{
 					ID: id, Source: "lark", Kind: KindDM, Title: "示例私聊", Summary: "示例",
-					Tier: TierAction, Last: "1051", TriagedAt: "1051", UpdatedAt: now.Add(time.Duration(i) * time.Second),
+					Tier: record.TierAction, Last: "1051", TriagedAt: "1051", UpdatedAt: now.Add(time.Duration(i) * time.Second),
 					Lark: &InboxLark{AccountID: 1, FeedID: "ERR" + string(rune('A'+i)), IsGroup: false, StartPosition: "1050", ReplyTo: "m1051"},
 				}
 				attachReplyDraft(it, "twin")
@@ -1187,9 +1194,9 @@ func TestInboxSettleAnchorFallsBackToContextIDs(t *testing.T) {
 	it.Lark.ReplyTo = ""
 	it.Context = "[11-10 09:00] 丙：示例第一句 (id=m1050)\n[11-10 09:05] 丙：什么时候部署？ (id=m1051, 回复 m1050)"
 	attachReplyDraft(it, "twin")
-	noAnchor := &InboxItem{
+	noAnchor := &record.InboxItem{
 		ID: "lark:F2:1050", Source: "lark", Kind: KindDM, Title: "示例无锚点", Summary: "示例",
-		Tier: TierAction, Last: "1051", TriagedAt: "1051", UpdatedAt: time.Now(),
+		Tier: record.TierAction, Last: "1051", TriagedAt: "1051", UpdatedAt: time.Now(),
 		Context: "[11-10 09:05] 丙：无消息ID上下文",
 		Lark:    &InboxLark{AccountID: 1, FeedID: "F2", IsGroup: false, StartPosition: "1050"},
 	}
@@ -1227,7 +1234,7 @@ func TestInboxSettleConcurrentDraftRaceAndTellSoon(t *testing.T) {
 		m.during = func() {
 			h.Service.inbox.Hold()
 			it.SuggestSeq = 3
-			it.Suggestion = &InboxSuggestion{Version: 3, Kind: SuggestReply, Text: "示例：并发新草稿", At: time.Now().UTC()}
+			it.Suggestion = &record.InboxSuggestion{Version: 3, Kind: record.SuggestReply, Text: "示例：并发新草稿", At: time.Now().UTC()}
 			h.Service.inbox.Release()
 		}
 		m.mu.Unlock()
@@ -1276,7 +1283,7 @@ func TestInboxSettleConcurrentDraftRaceAndTellSoon(t *testing.T) {
 		inboxWriteFails(h.st, false)
 		h.settleAndWait()
 		h.Service.deliverNotes(context.Background(), it)
-		wantPrompt := "s1: " + inboxProcessingPrompt("", renderNote(inboxNote{Name: prompts.NoteClosed, Text: "self_replied"}, h.Service.owner(context.Background())))
+		wantPrompt := "s1: " + inboxProcessingPrompt("", renderNote(record.InboxNote{Name: prompts.NoteClosed, Text: "self_replied"}, h.Service.owner(context.Background())))
 		h.Service.inbox.Hold()
 		open2, sug2 := it.Open(), record.CurrentSuggestion(it)
 		h.Service.inbox.Release()
@@ -1354,87 +1361,87 @@ func TestInboxSettleNegativeGuardsWithDrafts(t *testing.T) {
 	now := time.Now().UTC()
 	cases := []struct {
 		name  string
-		setup func(*InboxItem)
+		setup func(*record.InboxItem)
 	}{
-		{"ownSend with follow-up reply draft", func(it *InboxItem) {
+		{"ownSend with follow-up reply draft", func(it *record.InboxItem) {
 			attachReplyDraft(it, "twin")
 			it.Agent.SentOf = it.Last
 		}},
-		{"VisibilityExcluded with reply draft", func(it *InboxItem) {
+		{"VisibilityExcluded with reply draft", func(it *record.InboxItem) {
 			attachReplyDraft(it, "twin")
 			it.VisibilityExcluded = true
 		}},
-		{"externallyRouted with reply draft", func(it *InboxItem) {
+		{"externallyRouted with reply draft", func(it *record.InboxItem) {
 			attachReplyDraft(it, "twin")
 			it.ExternalRouteOf = it.Last
 		}},
-		{"HandlingLooking with reply draft", func(it *InboxItem) {
+		{"HandlingLooking with reply draft", func(it *record.InboxItem) {
 			attachReplyDraft(it, "twin")
-			it.Handling.State = HandlingLooking
+			it.Handling.State = record.HandlingLooking
 		}},
-		{"HandlingAgent with reply draft", func(it *InboxItem) {
+		{"HandlingAgent with reply draft", func(it *record.InboxItem) {
 			attachReplyDraft(it, "twin")
-			it.Handling.State = HandlingAgent
+			it.Handling.State = record.HandlingAgent
 		}},
-		{"HandlingWaiting with reply draft", func(it *InboxItem) {
+		{"HandlingWaiting with reply draft", func(it *record.InboxItem) {
 			attachReplyDraft(it, "twin")
-			it.Handling.State = HandlingWaiting
+			it.Handling.State = record.HandlingWaiting
 		}},
-		{"Agent wake pending with reply draft", func(it *InboxItem) {
+		{"Agent wake pending with reply draft", func(it *record.InboxItem) {
 			attachReplyDraft(it, "twin")
 			it.Agent.Wake = true
 		}},
-		{"Agent deferred wake with reply draft", func(it *InboxItem) {
+		{"Agent deferred wake with reply draft", func(it *record.InboxItem) {
 			attachReplyDraft(it, "twin")
 			it.Agent.DeferredAt = &now
 		}},
-		{"Agent wake slot active with reply draft", func(it *InboxItem) {
+		{"Agent wake slot active with reply draft", func(it *record.InboxItem) {
 			attachReplyDraft(it, "twin")
 			it.Agent.WakeSlot = true
 		}},
-		{"Agent savingRetry with reply draft", func(it *InboxItem) {
+		{"Agent savingRetry with reply draft", func(it *record.InboxItem) {
 			attachReplyDraft(it, "twin")
 			it.Agent.HoldForRetry()
 		}},
-		{"AgentQueued without Handling", func(it *InboxItem) {
+		{"AgentQueued without Handling", func(it *record.InboxItem) {
 			it.Handling = nil
-			it.Agent = &InboxAgent{State: AgentQueued}
+			it.Agent = &record.InboxAgent{State: record.AgentQueued}
 		}},
-		{"AgentRunning without Handling", func(it *InboxItem) {
+		{"AgentRunning without Handling", func(it *record.InboxItem) {
 			it.Handling = nil
-			it.Agent = &InboxAgent{State: AgentRunning}
+			it.Agent = &record.InboxAgent{State: record.AgentRunning}
 		}},
-		{"SuggestReply publication pending tombstone", func(it *InboxItem) {
+		{"SuggestReply publication pending tombstone", func(it *record.InboxItem) {
 			it.SuggestSeq = 1
-			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestReply, OnDemand: true, ReplyPublicationPending: true, Text: "示例：待发布草稿"}
+			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, OnDemand: true, ReplyPublicationPending: true, Text: "示例：待发布草稿"}
 		}},
-		{"SuggestReply publication failed tombstone", func(it *InboxItem) {
+		{"SuggestReply publication failed tombstone", func(it *record.InboxItem) {
 			it.SuggestSeq = 1
-			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestReply, OnDemand: true, ReplyPublicationFailed: true, Text: "示例：发布失败草稿"}
+			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, OnDemand: true, ReplyPublicationFailed: true, Text: "示例：发布失败草稿"}
 		}},
-		{"SuggestTodo", func(it *InboxItem) {
-			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: "示例：待办"}
+		{"SuggestTodo", func(it *record.InboxItem) {
+			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: "示例：待办"}
 		}},
-		{"SuggestAgent", func(it *InboxItem) {
-			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "示例：查日志"}
+		{"SuggestAgent", func(it *record.InboxItem) {
+			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "示例：查日志"}
 		}},
-		{"SuggestHandoff", func(it *InboxItem) {
-			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestHandoff, Text: "示例：转交", MachineID: "m1", SessionID: "s2"}
+		{"SuggestHandoff", func(it *record.InboxItem) {
+			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestHandoff, Text: "示例：转交", MachineID: "m1", SessionID: "s2"}
 		}},
-		{"SuggestConclusion", func(it *InboxItem) {
-			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestConclusion, Text: "示例：结论"}
+		{"SuggestConclusion", func(it *record.InboxItem) {
+			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestConclusion, Text: "示例：结论"}
 		}},
-		{"SuggestReply handback", func(it *InboxItem) {
-			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestReply, Handback: true, Text: "示例：请确认方向"}
+		{"SuggestReply handback", func(it *record.InboxItem) {
+			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, Handback: true, Text: "示例：请确认方向"}
 		}},
-		{"SuggestReply attempt sending", func(it *InboxItem) {
+		{"SuggestReply attempt sending", func(it *record.InboxItem) {
 			attachReplyDraft(it, "twin")
-			it.SuggestionAttempts = []*InboxSuggestionAttempt{{Version: 2, Status: suggestionSending, Text: "示例：发送中"}}
+			it.SuggestionAttempts = []*record.InboxSuggestionAttempt{{Version: 2, Status: record.SuggestionSending, Text: "示例：发送中"}}
 			it.SuggestionAttempts[0].SenderStarted()
 		}},
-		{"SuggestReply attempt unknown", func(it *InboxItem) {
+		{"SuggestReply attempt unknown", func(it *record.InboxItem) {
 			attachReplyDraft(it, "twin")
-			it.SuggestionAttempts = []*InboxSuggestionAttempt{{Version: 2, Status: suggestionUnknown, Text: "示例：状态未知"}}
+			it.SuggestionAttempts = []*record.InboxSuggestionAttempt{{Version: 2, Status: record.SuggestionUnknown, Text: "示例：状态未知"}}
 		}},
 	}
 	for _, tc := range cases {

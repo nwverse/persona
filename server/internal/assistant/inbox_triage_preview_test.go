@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -58,11 +59,11 @@ func TestInboxTriagePreviewKeepsNothing(t *testing.T) {
 func TestInboxSourceMutes(t *testing.T) {
 	h := newInboxHub(t)
 	ctx := context.Background()
-	m, _, err := h.Service.inbox.AddMute(ctx, InboxMute{Source: "mail", Tag: connector.TagSender, Value: "shop@example.com", Name: "Shop"})
+	m, _, err := h.Service.inbox.AddMute(ctx, ledger.InboxMute{Source: "mail", Tag: connector.TagSender, Value: "shop@example.com", Name: "Shop"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := h.Service.inbox.AddMute(ctx, InboxMute{Source: "github", Tag: connector.TagRepo, Value: "example/site", Name: "example/site"}); err != nil {
+	if _, _, err := h.Service.inbox.AddMute(ctx, ledger.InboxMute{Source: "github", Tag: connector.TagRepo, Value: "example/site", Name: "example/site"}); err != nil {
 		t.Fatal(err)
 	}
 	mail, err := h.Service.InboxSourceMutes(ctx, "mail")

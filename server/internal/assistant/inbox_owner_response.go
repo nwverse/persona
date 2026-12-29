@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -37,7 +38,7 @@ import (
 
 // judgeOwnerResponse asks the triage model what the user's response means for one item: the write when it moved
 // the item (filed, or a to-do offered) and whether CloseHandling queued a stop notice, else nil.
-func (s *Service) judgeOwnerResponse(ctx context.Context, it *InboxItem) (*ledger.Write, bool) {
+func (s *Service) judgeOwnerResponse(ctx context.Context, it *record.InboxItem) (*ledger.Write, bool) {
 	ctx, cancel := context.WithTimeout(ctx, settleTimeout)
 	defer cancel()
 	allowed, visibilityErr := s.inboxVisibilityModelAllowed(ctx, it)
@@ -219,7 +220,7 @@ func (s *Service) ownerPromiseCovered(p *connectorwire.OwnerPromise, message, it
 		requestItems[source.ItemID("larkcli", thread, string(p.RequestID))] = true
 		// The open request can have accumulated multiple messages since the card
 		// was created. Find the exact current move as well as the first-move id.
-		for _, it := range s.inbox.sources.Copies(func(it *InboxItem) bool {
+		for _, it := range s.inbox.sources.Copies(func(it *record.InboxItem) bool {
 			return it.Source == "larkcli" && it.Connector != nil && it.Connector.Thread == thread && it.Last == string(p.RequestID)
 		}) {
 			requestItems[it.ID] = true

@@ -14,8 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-func chainMergeItem(at time.Time) *InboxItem {
-	return &InboxItem{ID: "merge", Source: "chat", Kind: KindGroup, Title: "Topic", Sender: "Alice", Count: 1, Last: "1",
+func chainMergeItem(at time.Time) *record.InboxItem {
+	return &record.InboxItem{ID: "merge", Source: "chat", Kind: KindGroup, Title: "Topic", Sender: "Alice", Count: 1, Last: "1",
 		StartedAt: at, UpdatedAt: at, Connector: &InboxConnector{Thread: "thread", URL: "https://example.com/first"}}
 }
 
@@ -83,24 +83,24 @@ func TestInboxChainReceivedDoesNotMergeAcrossTriaged(t *testing.T) {
 	b := newInbox()
 	at := time.Now().Add(-time.Hour)
 	it := chainMergeItem(at)
-	it.Tier = TierAction
+	it.Tier = record.TierAction
 	b.bare().NoteReceived(it, source.Seen{}, chainMergeMessages(1, 1))
 	b.NoteTierLocked(it)
 	prev := source.SeenOf(it)
 	it.Count, it.Last, it.UpdatedAt = 2, "2", at.Add(time.Minute)
 	b.bare().NoteReceived(it, prev, chainMergeMessages(2, 2))
 
-	if len(it.Chain) != 3 || it.Chain[0].Kind != ChainReceived || it.Chain[1].Kind != ChainTriaged || it.Chain[2].Kind != ChainReceived {
+	if len(it.Chain) != 3 || it.Chain[0].Kind != record.ChainReceived || it.Chain[1].Kind != record.ChainTriaged || it.Chain[2].Kind != record.ChainReceived {
 		t.Fatalf("separate batches: %+v", it.Chain)
 	}
-	if it.Chain[0].Via != "chat" || it.Chain[1].Via != ViaAssistant || it.Chain[2].Via != "chat" {
+	if it.Chain[0].Via != "chat" || it.Chain[1].Via != record.ViaAssistant || it.Chain[2].Via != "chat" {
 		t.Fatalf("via: %+v", it.Chain)
 	}
 
 	old := chainMergeItem(at)
-	old.Count, old.Last, old.Tier = 2, "2", TierFYI
+	old.Count, old.Last, old.Tier = 2, "2", record.TierFYI
 	synthesized := record.SynthesizedChain(i18n.En, old)
-	if len(synthesized) != 2 || synthesized[0].Via != "chat" || synthesized[1].Via != ViaAssistant {
+	if len(synthesized) != 2 || synthesized[0].Via != "chat" || synthesized[1].Via != record.ViaAssistant {
 		t.Fatalf("synthesized via: %+v", synthesized)
 	}
 }
@@ -110,8 +110,8 @@ func TestInboxChainMergedMailKeepsFirstUID(t *testing.T) {
 	b := newInbox()
 	speak(b, i18n.En)
 	at := time.Now().Add(-time.Hour)
-	it := &InboxItem{ID: "mail", Source: "mail", Kind: KindMail, Sender: "alice@example.com", Count: 1, Last: "3",
-		UpdatedAt: at, Mail: &InboxMail{AccountID: "account", UIDs: []uint32{3}}}
+	it := &record.InboxItem{ID: "mail", Source: "mail", Kind: record.KindMail, Sender: "alice@example.com", Count: 1, Last: "3",
+		UpdatedAt: at, Mail: &record.InboxMail{AccountID: "account", UIDs: []uint32{3}}}
 	b.bare().NoteReceived(it, source.Seen{}, []InboxChainMessage{{Sender: "alice@example.com", Text: "first"}})
 	prev := source.SeenOf(it)
 	it.Count, it.Last, it.UpdatedAt, it.Sender = 2, "5", at.Add(time.Minute), "bob@example.com"
@@ -141,20 +141,20 @@ func TestInboxChainMergedReceivedInvalidatesList(t *testing.T) {
 	h.Service.inbox.bare().NoteReceived(it, source.Seen{}, chainMergeMessages(1, 1))
 	h.Service.inbox.Release()
 
-	listed := func() InboxItem {
+	listed := func() record.InboxItem {
 		t.Helper()
 		raws, _, _, ok := h.Service.inbox.ListBytes(inboxListing(true), false, nil)
 		if !ok {
 			t.Fatal("list encoding failed")
 		}
 		for _, raw := range raws {
-			var got InboxItem
+			var got record.InboxItem
 			if json.Unmarshal(raw, &got) == nil && got.ID == it.ID {
 				return got
 			}
 		}
 		t.Fatal("item missing from list")
-		return InboxItem{}
+		return record.InboxItem{}
 	}
 	if got := listed(); len(got.Chain) != 1 || got.Chain[0].Count != 1 {
 		t.Fatalf("before merge: %+v", got.Chain)
@@ -176,13 +176,13 @@ func TestInboxChainMergeDoesNotGrowFullChain(t *testing.T) {
 	at := time.Now().Add(-time.Hour)
 	it := chainMergeItem(at)
 	it.Count, it.Last, it.ChainSeq = 2, "2", chainMax
-	it.Chain = make([]InboxChainEntry, chainMax)
+	it.Chain = make([]record.InboxChainEntry, chainMax)
 	for i := 0; i < chainMax-1; i++ {
-		it.Chain[i] = InboxChainEntry{ID: fmt.Sprintf("c%d", i+1), Kind: ChainSent, At: at.Add(-time.Hour)}
+		it.Chain[i] = record.InboxChainEntry{ID: fmt.Sprintf("c%d", i+1), Kind: ChainSent, At: at.Add(-time.Hour)}
 	}
-	it.Chain[chainMax-1] = InboxChainEntry{ID: "c50", Kind: ChainReceived, Count: 1, Sender: "Alice", At: at.Add(-time.Minute),
-		Link: &InboxChainLink{Type: LinkSource, URL: "https://example.com/first"}}
-	b.bare().NoteReceived(it, source.SeenOf(&InboxItem{Last: "1", Count: 1}), chainMergeMessages(2, 2))
+	it.Chain[chainMax-1] = record.InboxChainEntry{ID: "c50", Kind: record.ChainReceived, Count: 1, Sender: "Alice", At: at.Add(-time.Minute),
+		Link: &record.InboxChainLink{Type: record.LinkSource, URL: "https://example.com/first"}}
+	b.bare().NoteReceived(it, source.SeenOf(&record.InboxItem{Last: "1", Count: 1}), chainMergeMessages(2, 2))
 
 	if len(it.Chain) != chainMax || it.ChainSeq != chainMax {
 		t.Fatalf("full chain grew: len %d, seq %d", len(it.Chain), it.ChainSeq)
@@ -199,7 +199,7 @@ func TestInboxChainMergeSupervisorCounts(t *testing.T) {
 	at := time.Now().Add(-time.Hour)
 	it := chainMergeItem(at)
 	it.Kind = KindDM
-	it.Agent = &InboxAgent{TodoID: "todo"}
+	it.Agent = &record.InboxAgent{TodoID: "todo"}
 	b.bare().NoteReceived(it, source.Seen{}, chainMergeMessages(1, 1))
 	if got, ok := inboxSignalOf(it, true); !ok || got.Inbox == nil || got.Inbox.Count != 1 || signaledCount(it) != 1 {
 		t.Fatalf("first signal: %+v, ok %v, watermark %d", got.Inbox, ok, signaledCount(it))
@@ -228,7 +228,7 @@ func TestInboxChainMergeSupervisorCounts(t *testing.T) {
 func TestInboxChainMergedLarkKeepsFirstPosition(t *testing.T) {
 	b := newInbox()
 	at := time.Now().Add(-time.Hour)
-	it := &InboxItem{ID: "lark:1", Source: "lark", Kind: KindDM, Title: "Alice", Sender: "Alice", Count: 3, Last: "102",
+	it := &record.InboxItem{ID: "lark:1", Source: "lark", Kind: KindDM, Title: "Alice", Sender: "Alice", Count: 3, Last: "102",
 		StartedAt: at, UpdatedAt: at, Lark: &InboxLark{FeedID: "f", StartPosition: "100"}}
 	b.bare().NoteReceived(it, source.Seen{}, chainMergeMessages(1, 3))
 	if e := it.Chain[0]; e.Link == nil || e.Link.Position != "100" || e.Count != 3 {
@@ -271,10 +271,10 @@ func TestInboxChainMergedReceivedSenderStaysCleared(t *testing.T) {
 func TestInboxChainOldConsecutiveReceivedsStay(t *testing.T) {
 	b := newInbox()
 	at := time.Now().Add(-time.Hour)
-	it := &InboxItem{ID: "old", Source: "chat", Kind: KindGroup, Sender: "Alice", Count: 3, Last: "3", StartedAt: at, UpdatedAt: at,
-		ChainSeq: 2, Chain: []InboxChainEntry{
-			{ID: "c1", Kind: ChainReceived, Count: 1, Sender: "Alice", At: at},
-			{ID: "c2", Kind: ChainReceived, Count: 2, Sender: "Alice", At: at.Add(time.Minute)},
+	it := &record.InboxItem{ID: "old", Source: "chat", Kind: KindGroup, Sender: "Alice", Count: 3, Last: "3", StartedAt: at, UpdatedAt: at,
+		ChainSeq: 2, Chain: []record.InboxChainEntry{
+			{ID: "c1", Kind: record.ChainReceived, Count: 1, Sender: "Alice", At: at},
+			{ID: "c2", Kind: record.ChainReceived, Count: 2, Sender: "Alice", At: at.Add(time.Minute)},
 		}}
 	prev := source.SeenOf(it)
 	it.Count, it.Last, it.UpdatedAt = 5, "5", at.Add(2*time.Minute)
@@ -289,7 +289,7 @@ func TestInboxChainOldConsecutiveReceivedsStay(t *testing.T) {
 func TestInboxChainMergesIntoSynthesizedReceived(t *testing.T) {
 	b := newInbox()
 	at := time.Now().Add(-time.Hour)
-	old := &InboxItem{ID: "pre", Source: "chat", Kind: KindGroup, Title: "Topic", Sender: "Alice", Count: 2, Last: "2",
+	old := &record.InboxItem{ID: "pre", Source: "chat", Kind: KindGroup, Title: "Topic", Sender: "Alice", Count: 2, Last: "2",
 		StartedAt: at, UpdatedAt: at, Connector: &InboxConnector{Thread: "t"}}
 	b.Stored(old)
 	if len(old.Chain) != 1 || old.Chain[0].Via != "chat" {
@@ -306,7 +306,7 @@ func TestInboxChainMergesIntoSynthesizedReceived(t *testing.T) {
 	}
 }
 
-func signaledCount(it *InboxItem) int {
+func signaledCount(it *record.InboxItem) int {
 	count, _ := it.Agent.Signaled()
 	return count
 }
@@ -315,7 +315,7 @@ func signaledCount(it *InboxItem) int {
 // between two batches the count can fall below it, and the next batch is then counted as one (the known deviation, at
 // least one message, and the signal still goes out).
 func TestInboxChainMergeSupervisorMailCountFalls(t *testing.T) {
-	it := &InboxItem{ID: "mail:1", Source: "mail", Kind: KindMail, Count: 5, Last: "5"}
+	it := &record.InboxItem{ID: "mail:1", Source: "mail", Kind: record.KindMail, Count: 5, Last: "5"}
 	if _, seq := it.ReceivedSince(0, false); seq != 5 {
 		t.Fatalf("watermark %d", seq)
 	}

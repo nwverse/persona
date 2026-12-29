@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -520,9 +521,9 @@ func TestInboxConnectorEventCarriesTheNewestMessageFullTextOnce(t *testing.T) {
 // Kept full text never goes with another message's event or outlives a thing without last_text, for connector and
 // migrated things; it is folded to one line before it is cut, so blank lines do not push its words out.
 func TestInboxExternalUpdateSendsFullTextOnlyForItsOwnMessage(t *testing.T) {
-	fills := map[string]func(*InboxItem, connector.InboxThing){"connector": source.FillConnector, "migrated": source.FillMigrated}
+	fills := map[string]func(*record.InboxItem, connector.InboxThing){"connector": source.FillConnector, "migrated": source.FillMigrated}
 	for name, fill := range fills {
-		it, extra := &InboxItem{ID: "larkx:oc_example:om_1", Source: "larkx"}, &connector.ThingExtra{}
+		it, extra := &record.InboxItem{ID: "larkx:oc_example:om_1", Source: "larkx"}, &connector.ThingExtra{}
 		fill(it, connector.InboxThing{Thread: "oc_example", Kind: KindGroup, Last: "om_2", Extra: extra, Mentioned: true,
 			LastText: strings.Repeat("\n", source.LastTextMost) + "Please review it"})
 		if ev := source.Update(it); ev.Body != "Please review it" || ev.Kind != KindGroup || !slices.Equal(ev.Mentions, []string{w.ExternalMentionMe}) {

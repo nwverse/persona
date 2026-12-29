@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
 	"github.com/nwverse/persona/server/internal/assistant/task/links/linksadapt"
@@ -15,9 +16,9 @@ import (
 
 // inboxTaskLinkResult keeps operational outcomes distinct from a model that found no matching task.
 type inboxTaskLinkResult struct {
-	Status string    `json:"status"`
-	Method string    `json:"method,omitempty"`
-	Item   InboxItem `json:"item"`
+	Status string           `json:"status"`
+	Method string           `json:"method,omitempty"`
+	Item   record.InboxItem `json:"item"`
 }
 
 func (s *Service) inboxTaskLinkRoutes() {
@@ -58,9 +59,9 @@ func (s *Service) recheckInboxTask(ctx context.Context, id string) (inboxTaskLin
 		return out, http.StatusOK, nil
 	case inboxlink.RecheckCleared:
 		out.Method = "policy"
-		if s.saveWrites(ctx, []*ledger.Write{r.Write()}, "its excluded task link")[id] {
+		if s.inboxLinks().Save(ctx, []*ledger.Write{r.Write()}, "its excluded task link")[id] {
 			out.Status = inboxlink.RecheckExcluded
-			return out, http.StatusServiceUnavailable, errInboxNotPersisted
+			return out, http.StatusServiceUnavailable, ledger.ErrNotPersisted
 		}
 		return ended(s.inboxLinks().Relisted(r))
 	case inboxlink.RecheckExisting:
@@ -111,7 +112,7 @@ func (s *Service) recheckInboxTask(ctx context.Context, id string) (inboxTaskLin
 	_, blocked, preserved, persistErr := taskapp.PersistGovernedInboxLink(ctx, s.store(), chosen, snapshot.ID, src, title, rawURL, prov,
 		srcKind, links.AuthorityAutomatic(), linksadapt.ConfidenceFromRaw(conf), time.Now().UTC())
 	if persistErr != nil {
-		return out, http.StatusServiceUnavailable, errInboxNotPersisted
+		return out, http.StatusServiceUnavailable, ledger.ErrNotPersisted
 	}
 	if blocked {
 		out.Status = "rejected"
@@ -124,8 +125,8 @@ func (s *Service) recheckInboxTask(ctx context.Context, id string) (inboxTaskLin
 		}
 		return ended(r)
 	}
-	if s.saveWrites(ctx, []*ledger.Write{r.Write()}, "its task link recheck")[id] {
-		return out, http.StatusServiceUnavailable, errInboxNotPersisted
+	if s.inboxLinks().Save(ctx, []*ledger.Write{r.Write()}, "its task link recheck")[id] {
+		return out, http.StatusServiceUnavailable, ledger.ErrNotPersisted
 	}
 	it := r.Item()
 	now := s.inbox.CopyOf(it)
@@ -133,6 +134,6 @@ func (s *Service) recheckInboxTask(ctx context.Context, id string) (inboxTaskLin
 	if card := messageCardOf(&now); card != nil {
 		s.messageCard(ctx, id, *card)
 	}
-	s.superviseInbox(ctx, []*InboxItem{it}, map[*InboxItem]bool{it: true})
+	s.superviseInbox(ctx, []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
 	return out, http.StatusOK, nil
 }

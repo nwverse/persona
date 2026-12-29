@@ -29,7 +29,7 @@ import (
 )
 
 // larkRequestAccount sets a Feishu item's OLAccount for the lark.account the hub runs with now.
-func (b *inboxBook) larkRequestAccount(it *InboxItem) {
+func (b *inboxBook) larkRequestAccount(it *record.InboxItem) {
 	if it.Lark == nil {
 		return
 	}
@@ -44,7 +44,7 @@ func (b *inboxBook) larkDefault() int { return max(int(b.larkAccount.Load()), 1)
 
 // larkItemAccount is the gateway account a Feishu item came from; zero in rows from before accounts were recorded
 // is account 1.
-func larkItemAccount(it *InboxItem) int {
+func larkItemAccount(it *record.InboxItem) int {
 	if it.Lark == nil {
 		return 0
 	}
@@ -71,7 +71,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 	b.sources.Read(r)
 	b.larkAccount.Store(int64(cfg.LarkAccount))
 	b.sources.Begin(r.Replay, s.externalInboxDB() != nil, recon)
-	var changed []*InboxItem
+	var changed []*record.InboxItem
 	// Mail (the hub's own), then the connectors in the order the hub has them.
 	if r.Mail != nil {
 		changed = append(changed, s.collectMail(ctx, r.Mail)...)
@@ -193,7 +193,7 @@ func (s *Service) handleRecoveredInbox(ctx context.Context, moves []inboxMove) {
 		for _, move := range moves {
 			if it := b.sorter.Unsorted(move); it != nil {
 				if w := s.triage(ctx, it, move.Last()); w != nil {
-					s.saveWrites(ctx, []*ledger.Write{w}, "its recovered triage")
+					s.inbox.SaveWrites(ctx, []*ledger.Write{w}, "its recovered triage")
 				}
 			}
 			if b.sorter.Ready(move) {
@@ -213,7 +213,7 @@ func (s *Service) handleRecoveredInbox(ctx context.Context, moves []inboxMove) {
 		defer cancel()
 		policy := record.CompileReplyPolicy(inboxCfg.ReplyPolicy)
 		s.gateReplyPolicyQueue(ctx, policy, time.Time{}, ready...)
-		s.saveWrites(ctx, b.escalateWithPolicy(time.Time{}, time.Now(), policy, ready...), "the recovered items' escalation")
+		s.inbox.SaveWrites(ctx, b.escalateWithPolicy(time.Time{}, time.Now(), policy, ready...), "the recovered items' escalation")
 		if !b.handing.TryLock() {
 			return // an ordinary pass, or the next round, can start the selected queued work
 		}
@@ -230,7 +230,7 @@ func (s *Service) handleRecoveredInbox(ctx context.Context, moves []inboxMove) {
 // collectSource applies one connector's things: its batches go to be related to events (in the background), a
 // migrated connector's things with extra keep the items' own blocks, the others become generic items; then the open
 // items its rules now leave out are filed.
-func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSource) []*InboxItem {
+func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSource) []*record.InboxItem {
 	b := &s.inbox
 	b.ReadSource(src.ID, src.Name)
 	if len(src.Things) == 0 && !src.Settles {
@@ -366,10 +366,10 @@ func (s *Service) inboxReplayItems(chatID string, messageIDs []string) (string, 
 		wanted[id] = struct{}{}
 	}
 	type result struct {
-		Items []InboxItem `json:"items"`
+		Items []record.InboxItem `json:"items"`
 	}
-	out := result{Items: []InboxItem{}}
-	for _, it := range s.inbox.sources.Copies(func(it *InboxItem) bool {
+	out := result{Items: []record.InboxItem{}}
+	for _, it := range s.inbox.sources.Copies(func(it *record.InboxItem) bool {
 		if it.Source != "larkcli" || it.Connector == nil {
 			return false
 		}

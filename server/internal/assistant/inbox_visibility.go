@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
@@ -135,7 +136,7 @@ func inboxExtensionName(s *Service, id string, l i18n.Lang) string {
 // inboxVisibilityModelAllowed authorizes one item immediately before any model prompt is built from its content.
 // The display cache is not an authorization input. Existing items are quarantined in the same pass; callers handling
 // a not-yet-admitted item persist the excluded verdict themselves. A configuration error never permits a model read.
-func (s *Service) inboxVisibilityModelAllowed(ctx context.Context, it *InboxItem) (bool, error) {
+func (s *Service) inboxVisibilityModelAllowed(ctx context.Context, it *record.InboxItem) (bool, error) {
 	cfg, err := s.inboxConfigFresh(ctx)
 	if err != nil || it == nil {
 		return it == nil && err == nil, err
@@ -168,7 +169,7 @@ func (s *Service) modelMayRead(ctx context.Context, cfg *assistantwire.InboxVisi
 // redelivers the same stored item. A matched item's unfinished handling returns to the owner in the same pass.
 func (s *Service) quarantineInboxVisibility(ctx context.Context, cfg *assistantwire.InboxVisibilityConfig) {
 	writes := s.inbox.QuarantineVisibility(cfg, time.Now())
-	s.saveWrites(ctx, writes, "the chat visibility quarantine")
+	s.inbox.SaveWrites(ctx, writes, "the chat visibility quarantine")
 }
 
 // lookupInboxReplyPreview returns a bounded single-line preview for replyTo in
@@ -185,7 +186,7 @@ func unambiguousConnectorSender(tags []connector.Tag) string {
 
 // ownerStyleTargetLocked captures the conversation coordinates for an inbox item
 // while the caller holds b.mu (takes the directory's lock, never disk or DB).
-func (b *inboxBook) ownerStyleTargetLocked(it *InboxItem) ownerstyle.Target {
+func (b *inboxBook) ownerStyleTargetLocked(it *record.InboxItem) ownerstyle.Target {
 	if it == nil {
 		return ownerstyle.Target{}
 	}
@@ -248,7 +249,7 @@ func (s *Service) inboxConversationVisibilityExcluded(ctx context.Context, targe
 	if ownerstyle.IsLarkFamilySource(target.Source) {
 		wantFamily = "lark"
 	}
-	if s.inbox.AnyRelated(target.ItemID, func(it *InboxItem) bool {
+	if s.inbox.AnyRelated(target.ItemID, func(it *record.InboxItem) bool {
 		return ownerStyleItemMatchesConversation(it, wantFamily, chats, targetIDs, target.ContactID)
 	}, visCfg, ownerStyleStops(chats, visCfg, todoIDs, sessions)) {
 		return true
@@ -273,13 +274,13 @@ func (s *Service) ownerStyleComponentBlocked(ctx context.Context, todoIDs map[st
 
 // ownerStyleStops says of each item that stands for a conversation whether it alone excludes it, and else notes the to-dos
 // and the sessions it is linked to.
-func ownerStyleStops(chats []*kb.Chat, visCfg *assistantwire.InboxVisibilityConfig, todoIDs map[string]bool, sessions map[ownerStyleSessionRef]bool) func(*InboxItem) bool {
+func ownerStyleStops(chats []*kb.Chat, visCfg *assistantwire.InboxVisibilityConfig, todoIDs map[string]bool, sessions map[ownerStyleSessionRef]bool) func(*record.InboxItem) bool {
 	note := func(machine, session string) {
 		if sid := strings.TrimSpace(session); sid != "" {
 			sessions[ownerStyleSessionRef{machine: strings.TrimSpace(machine), session: sid}] = true
 		}
 	}
-	return func(cur *InboxItem) bool {
+	return func(cur *record.InboxItem) bool {
 		if ownerstyle.VisibilityApplies(visCfg, cur.Source, chats) && visCfg.DirectChats && ((cur.Lark != nil && !cur.Lark.IsGroup) || cur.Kind == KindDM || cur.Kind == KindBot) {
 			return true
 		}
@@ -372,7 +373,7 @@ func (s *Service) ownerStyleTodoBlocked(ctx context.Context, t Todo) bool {
 	return false
 }
 
-func ownerStyleItemMatchesConversation(it *InboxItem, wantFamily string, chats []*kb.Chat, targetIDs map[string]bool, contactID string) bool {
+func ownerStyleItemMatchesConversation(it *record.InboxItem, wantFamily string, chats []*kb.Chat, targetIDs map[string]bool, contactID string) bool {
 	itemFamily := inboxcontext.OutboundChannelFamily(it.Source)
 	if ownerstyle.IsLarkFamilySource(it.Source) {
 		itemFamily = "lark"
@@ -412,11 +413,11 @@ func (s *Service) ownerStyleHasBotInboxItem(ctx context.Context, target ownersty
 	if ownerstyle.IsLarkFamilySource(target.Source) {
 		wantFamily = "lark"
 	}
-	bots := map[string]*InboxItem{}
-	for _, it := range s.inbox.sources.Copies(func(it *InboxItem) bool { return it.Kind == KindBot }) {
+	bots := map[string]*record.InboxItem{}
+	for _, it := range s.inbox.sources.Copies(func(it *record.InboxItem) bool { return it.Kind == KindBot }) {
 		bots[it.ID] = &it
 	}
-	return inboxreconcile.HasMatchingBotItem(bots, wantFamily, target.ContactID, targetIDs, func(it *InboxItem) (bool, bool, bool, string, bool, string, string) {
+	return inboxreconcile.HasMatchingBotItem(bots, wantFamily, target.ContactID, targetIDs, func(it *record.InboxItem) (bool, bool, bool, string, bool, string, string) {
 		var larkDirect bool
 		var larkSender, connFamily, connSender string
 		if it.Lark != nil && !it.Lark.IsGroup {

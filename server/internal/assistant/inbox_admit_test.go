@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
@@ -103,7 +104,7 @@ func genericThing(thread, last, text string) connector.InboxThing {
 		Context: text, At: time.Now().Add(-time.Minute), Last: last}
 }
 
-func itemOf(h *inboxHub, source, thread string) *InboxItem {
+func itemOf(h *inboxHub, source, thread string) *record.InboxItem {
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
 	for _, it := range h.Service.inbox.look().Items() {
@@ -117,7 +118,7 @@ func itemOf(h *inboxHub, source, thread string) *InboxItem {
 // cameIn counts the things listed as FYI, the tier the triage model gave them.
 func cameIn(h *inboxHub, things []connector.InboxThing) (in int) {
 	for _, th := range things {
-		if it := itemOf(h, "example", th.Thread); it != nil && it.Tier == TierFYI {
+		if it := itemOf(h, "example", th.Thread); it != nil && it.Tier == record.TierFYI {
 			in++
 		}
 	}
@@ -174,7 +175,7 @@ func TestInboxHoldsNewItemsWithoutFallback(t *testing.T) {
 	before := len(model.asked())
 	collectAndAdmit(h)
 	it := itemOf(h, "example", th.Thread)
-	if it == nil || it.Tier != TierAction || it.Summary != "bob 请你看 PR" || it.TriagedAt != it.Last || !st.saved(it.ID) {
+	if it == nil || it.Tier != record.TierAction || it.Summary != "bob 请你看 PR" || it.TriagedAt != it.Last || !st.saved(it.ID) {
 		t.Fatalf("after the model is back: %+v", it)
 	}
 	if n := len(model.asked()) - before; n != 1 {
@@ -363,7 +364,7 @@ func TestInboxFallbackIsRetried(t *testing.T) {
 
 	collectAndAdmit(h)
 	dm := h.Service.inbox.look().Items()["lark:10:5"]
-	if dm == nil || dm.Tier != TierAction || dm.Reason != "按规则" || dm.TriagedAt == dm.Last || dm.RuleOf != dm.Last || !st.saved(dm.ID) {
+	if dm == nil || dm.Tier != record.TierAction || dm.Reason != "按规则" || dm.TriagedAt == dm.Last || dm.RuleOf != dm.Last || !st.saved(dm.ID) {
 		t.Fatalf("the DM with a fallback: %+v", dm)
 	}
 	if itemOf(h, "example", th.Thread) != nil {
@@ -404,14 +405,14 @@ func TestInboxFallbackIsRetried(t *testing.T) {
 func TestInboxRuleTierExtraIsNotForcedWhileTheModelAnswers(t *testing.T) {
 	model, client := newTriageModel(t, "ok", `{"tier":"fyi","summary":"示例","reason":"示例"}`)
 	th := connector.InboxThing{Thread: "example-org/example-repo#9", Kind: KindDM, Title: "示例", Sender: "bob", Preview: "在吗",
-		Context: "在吗", At: time.Now().Add(-time.Minute), Last: "a", Extra: &connector.ThingExtra{RuleTier: string(TierAction)}}
+		Context: "在吗", At: time.Now().Add(-time.Minute), Last: "a", Extra: &connector.ThingExtra{RuleTier: string(record.TierAction)}}
 	gen := &inboxConnector{things: []connector.InboxThing{th}}
 	h, _ := admitHub(t, client, gen)
 
 	collectAndAdmit(h)
 	waitTriage(h)
 	it := itemOf(h, "example", th.Thread)
-	if it == nil || it.Tier != TierFYI || it.Connector.RuleTier != string(TierAction) {
+	if it == nil || it.Tier != record.TierFYI || it.Connector.RuleTier != string(record.TierAction) {
 		t.Fatalf("the model's own tier should stand (the fallback is only kept for later use): %+v", it)
 	}
 
@@ -421,7 +422,7 @@ func TestInboxRuleTierExtraIsNotForcedWhileTheModelAnswers(t *testing.T) {
 	gen.things = []connector.InboxThing{th}
 	collectAndAdmit(h)
 	waitTriage(h)
-	if it = itemOf(h, "example", th.Thread); it == nil || it.Tier != TierAction || it.Reason != "按规则" {
+	if it = itemOf(h, "example", th.Thread); it == nil || it.Tier != record.TierAction || it.Reason != "按规则" {
 		t.Fatalf("the fallback should give action once the model fails: %+v", it)
 	}
 }
@@ -432,14 +433,14 @@ func TestInboxConnectorItemIsNotSilentlyNoise(t *testing.T) {
 	model, client := newTriageModel(t, "fail", `{"tier":"fyi","summary":"示例","reason":"示例"}`)
 	h, _ := admitHub(t, client)
 	h.asExtension("example", true)
-	it := &InboxItem{ID: "example:1", Source: "example", Kind: "review_requested", Tier: TierAction, Reason: "示例", Last: "b", TriagedAt: "a",
+	it := &record.InboxItem{ID: "example:1", Source: "example", Kind: "review_requested", Tier: record.TierAction, Reason: "示例", Last: "b", TriagedAt: "a",
 		Context: "示例：新评论", UpdatedAt: time.Now(), Connector: &InboxConnector{Thread: "example-org/example-repo#5"}}
 	h.Service.inbox.look().Items()[it.ID] = it
-	if h.Service.triageOne(context.Background(), it) || it.Tier != TierAction || it.TriagedAt != "a" {
+	if h.Service.triageOne(context.Background(), it) || it.Tier != record.TierAction || it.TriagedAt != "a" {
 		t.Fatalf("after a failure: %+v", it)
 	}
 	model.mode.Store("ok")
-	if !h.Service.triageOne(context.Background(), it) || it.Tier != TierFYI || it.TriagedAt != "b" {
+	if !h.Service.triageOne(context.Background(), it) || it.Tier != record.TierFYI || it.TriagedAt != "b" {
 		t.Fatalf("after the model is back: %+v", it)
 	}
 }
@@ -547,8 +548,8 @@ func TestInboxTriageKeepsWhatTheUserFiled(t *testing.T) {
 	model, client := newTriageModel(t, "slow", `{"tier":"fyi","summary":"示例","reason":"示例"}`)
 	model.delay = 300 * time.Millisecond
 	h, _ := admitHub(t, client)
-	it := &InboxItem{ID: "mail:1", Source: "mail", Kind: KindMail, Last: "a", Read: true, Context: "示例：周报",
-		UpdatedAt: time.Now(), Mail: &InboxMail{AccountID: "acc1"}}
+	it := &record.InboxItem{ID: "mail:1", Source: "mail", Kind: record.KindMail, Last: "a", Read: true, Context: "示例：周报",
+		UpdatedAt: time.Now(), Mail: &record.InboxMail{AccountID: "acc1"}}
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[it.ID] = it
 	h.Service.inbox.Release()

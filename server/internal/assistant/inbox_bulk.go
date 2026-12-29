@@ -48,7 +48,7 @@ type inboxBulkSkip struct {
 
 type inboxBulkResult struct {
 	// Changed are the items this request moved (done or back), as listed now: "Undo" sends these back.
-	Changed []InboxItem `json:"changed"`
+	Changed []record.InboxItem `json:"changed"`
 	// Unchanged were already in the state asked for (a retried request, another device): nothing written.
 	Unchanged []string        `json:"unchanged"`
 	Skipped   []inboxBulkSkip `json:"skipped"`
@@ -114,7 +114,7 @@ func (s *Service) setInboxBulkTodos(ctx context.Context, action string, targets 
 		params = params.WithArchive(undoArchive[0])
 	}
 	res := s.inbox.BulkApply(ctx, params)
-	out := inboxBulkResult{Changed: []InboxItem{}, Unchanged: []string{}, Skipped: []inboxBulkSkip{}, Failed: []string{}}
+	out := inboxBulkResult{Changed: []record.InboxItem{}, Unchanged: []string{}, Skipped: []inboxBulkSkip{}, Failed: []string{}}
 	for _, it := range res.Changed() {
 		out.Changed = append(out.Changed, it)
 	}
@@ -186,7 +186,7 @@ func (s *Service) inboxBulkRoutes() {
 			func(t inboxBulkTarget) string { return t.ID },
 			func(ctx context.Context, kept []inboxBulkTarget) (inboxBulkReply, error) {
 				res := s.setInboxBulk(ctx, action, kept, rf, asOf, now)
-				ids, undoAction, undoIDs := inboxcontext.BuildBulkReply(action, bulkReopen, res.Changed, func(it InboxItem) string { return it.ID })
+				ids, undoAction, undoIDs := inboxcontext.BuildBulkReply(action, bulkReopen, res.Changed, func(it record.InboxItem) string { return it.ID })
 				out := inboxBulkReply{Action: action, inboxBulkResult: res, IDs: ids}
 				if undoAction != "" {
 					out.Undo = &inboxBulkUndo{Action: undoAction, IDs: undoIDs}
@@ -277,7 +277,7 @@ func (s *Service) SyncInboxTaskLink(ctx context.Context, item assistantwire.Exte
 	}
 	w, notify := s.inboxLinks().Rebind(string(item), string(clearTask), string(setTask), time.Now())
 	if w != nil {
-		s.saveWrites(ctx, []*ledger.Write{w}, "its task link update")
+		s.inbox.SaveWrites(ctx, []*ledger.Write{w}, "its task link update")
 	} else if len(notify) > 0 {
 		s.inboxChanged(ctx, notify)
 	}
@@ -389,8 +389,8 @@ func (h inboxReconcileHost) Apply(ctx context.Context, req inboxreconcile.Parsed
 		return res, nil
 	}
 	w := stage.Write()
-	if h.s.saveWrites(ctx, []*ledger.Write{w}, "its inbox reconciliation")[id] {
-		return assistantwire.InboxReconcileResult{}, errInboxNotPersisted
+	if h.s.inbox.SaveWrites(ctx, []*ledger.Write{w}, "its inbox reconciliation")[id] {
+		return assistantwire.InboxReconcileResult{}, ledger.ErrNotPersisted
 	}
 	if stage.Tell() {
 		h.s.tellSoon(ctx, stage.Item())

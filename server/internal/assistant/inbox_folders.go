@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -150,25 +151,25 @@ func folderLinesOf(all []ledger.PathStat) []prompts.InboxFolderUse {
 }
 
 // folderItemOf is an item as a model reads it, with preview characters of its preview.
-func folderItemOf(b *inboxBook, it InboxItem, preview int) prompts.InboxFolderItem {
+func folderItemOf(b *inboxBook, it record.InboxItem, preview int) prompts.InboxFolderItem {
 	return prompts.InboxFolderItem{ID: it.ID, Kind: it.Kind, Source: b.sourceName(it.Source), Title: oneLine(it.Title),
 		Sender: oneLine(it.Sender), Summary: oneLine(it.Summary), Preview: clip(oneLine(it.Preview), preview)}
 }
 
 // setInboxFolder is the user's move: folder files the item there ("" in no folder), nil hands it back to the model.
 // A failed write puts the item back as it was.
-func (s *Service) setInboxFolder(ctx context.Context, id string, folder *string) (InboxItem, int, error) {
+func (s *Service) setInboxFolder(ctx context.Context, id string, folder *string) (record.InboxItem, int, error) {
 	it, err := s.inbox.MovePath(ctx, id, folder)
 	if err != nil {
 		switch {
 		case errors.Is(err, ledger.ErrBadPath):
-			return InboxItem{}, http.StatusBadRequest, errBadFolder
+			return record.InboxItem{}, http.StatusBadRequest, errBadFolder
 		case errors.Is(err, ledger.ErrNoItem):
-			return InboxItem{}, http.StatusNotFound, err
-		case errors.Is(err, errInboxNotPersisted):
-			return InboxItem{}, http.StatusInternalServerError, errInboxNotPersisted
+			return record.InboxItem{}, http.StatusNotFound, err
+		case errors.Is(err, ledger.ErrNotPersisted):
+			return record.InboxItem{}, http.StatusInternalServerError, ledger.ErrNotPersisted
 		default:
-			return InboxItem{}, http.StatusInternalServerError, err
+			return record.InboxItem{}, http.StatusInternalServerError, err
 		}
 	}
 	if folder == nil {

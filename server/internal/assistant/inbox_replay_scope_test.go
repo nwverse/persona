@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -31,7 +33,7 @@ func TestInboxReplayScopesMaintenanceToSelectedItem(t *testing.T) {
 	h.Service.inbox.look().Items()[orphan.ID] = orphan
 	h.Service.inbox.sources.RecordReads(assistantwire.InboxRound{Sources: []assistantwire.InboxSource{{ID: "unrelated", ReadError: assistantwire.ReadTimeout}},
 		Mail: &assistantwire.InboxMailRead{Failed: []assistantwire.InboxMailFailed{{ID: "acc-work", Email: "work@example.com", ReadError: assistantwire.ReadFailed, Notice: assistantwire.MailReadVisible}}}})
-	h.Service.inbox.look().SetMutes([]InboxMute{{ID: "mute-1", Source: "example", Tag: connector.TagRepo, Value: "org/private", Name: "org/private"}})
+	h.Service.inbox.look().SetMutes([]ledger.InboxMute{{ID: "mute-1", Source: "example", Tag: connector.TagRepo, Value: "org/private", Name: "org/private"}})
 	h.Service.inbox.Release()
 	heldBack(h, 3)
 
@@ -83,7 +85,7 @@ func TestInboxZeroTargetReplayPreservesInboxState(t *testing.T) {
 	h.Service.inbox.look().Items()[item.ID] = item
 	h.Service.inbox.sources.RecordReads(assistantwire.InboxRound{Sources: []assistantwire.InboxSource{{ID: "unrelated", ReadError: assistantwire.ReadTimeout}},
 		Mail: &assistantwire.InboxMailRead{Failed: []assistantwire.InboxMailFailed{{ID: "acc-work", Email: "work@example.com", ReadError: assistantwire.ReadFailed, Notice: assistantwire.MailReadVisible}}}})
-	h.Service.inbox.look().SetMutes([]InboxMute{{ID: "mute-1", Source: "example", Tag: connector.TagRepo, Value: "org/private", Name: "org/private"}})
+	h.Service.inbox.look().SetMutes([]ledger.InboxMute{{ID: "mute-1", Source: "example", Tag: connector.TagRepo, Value: "org/private", Name: "org/private"}})
 	h.Service.inbox.Release()
 	heldBack(h, 2)
 
@@ -117,7 +119,7 @@ func TestInboxExplicitGlobalMuteIgnoresConcurrentReplayScope(t *testing.T) {
 	two := replayScopeItem("global-mute-two", "example", "thread:two", "last:two", "Example", now)
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[one.ID], h.Service.inbox.look().Items()[two.ID] = one, two
-	h.Service.inbox.look().SetMutes([]InboxMute{{ID: "mute-1", Source: "example", Tag: connector.TagRepo, Value: "org/private", Name: "org/private"}})
+	h.Service.inbox.look().SetMutes([]ledger.InboxMute{{ID: "mute-1", Source: "example", Tag: connector.TagRepo, Value: "org/private", Name: "org/private"}})
 	h.Service.inbox.BeginRound(true).Select(one.ID)
 	writes := h.Service.inbox.ApplyMutesLocked(now, nil)
 	h.Service.inbox.Release()
@@ -130,9 +132,9 @@ func TestInboxReplayOnlyHandsSelectedLarkBotMentionToMain(t *testing.T) {
 	h, _, _ := handoffHub(t)
 	now := time.Now()
 	selected := replayScopeItem("selected-handoff", "larkcli", "thread:selected", "last:selected", "Lark", now)
-	selected.Kind, selected.Tier, selected.Context = "bot_handoff", TierFYI, "selected bot mention"
+	selected.Kind, selected.Tier, selected.Context = "bot_handoff", record.TierFYI, "selected bot mention"
 	unrelated := replayScopeItem("unrelated-handoff", "larkcli", "thread:unrelated", "last:unrelated", "Lark", now)
-	unrelated.Kind, unrelated.Tier, unrelated.Context = "bot_handoff", TierFYI, "unrelated pending bot mention"
+	unrelated.Kind, unrelated.Tier, unrelated.Context = "bot_handoff", record.TierFYI, "unrelated pending bot mention"
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[selected.ID], h.Service.inbox.look().Items()[unrelated.ID] = selected, unrelated
 	h.Service.inbox.Release()
@@ -169,7 +171,7 @@ func TestInboxReplayDoesNotRetierOrRewindNewerConnectorItem(t *testing.T) {
 	}
 	newestAt := time.Now()
 	item := replayScopeItem("newer", "example", "thread:build", "last:newer", "Example", newestAt)
-	item.Tier, item.Reason, item.Count = TierAction, "newest decision", 4
+	item.Tier, item.Reason, item.Count = record.TierAction, "newest decision", 4
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[item.ID] = item
 	h.Service.inbox.Release()
@@ -190,7 +192,7 @@ func TestInboxReplayDoesNotRetierOrRewindNewerConnectorItem(t *testing.T) {
 			}
 			h.Service.inbox.Hold()
 			defer h.Service.inbox.Release()
-			if item.Last != "last:newer" || !item.UpdatedAt.Equal(newestAt) || item.Tier != TierAction || item.Reason != "newest decision" || item.Count != 4 || item.AccountName != "Example" {
+			if item.Last != "last:newer" || !item.UpdatedAt.Equal(newestAt) || item.Tier != record.TierAction || item.Reason != "newest decision" || item.Count != 4 || item.AccountName != "Example" {
 				t.Fatalf("stale replay changed the newer item: %+v", item)
 			}
 		})
@@ -223,7 +225,7 @@ func TestRecoveredReplayQueuesOnlySelectedOldActionWithOriginalDate(t *testing.T
 	defer tick.Stop()
 	for time.Now().Before(deadline) {
 		h.Service.inbox.Hold()
-		queued := selected.Agent != nil && selected.Agent.State == AgentQueued && selected.Agent.Of == selected.Last
+		queued := selected.Agent != nil && selected.Agent.State == record.AgentQueued && selected.Agent.Of == selected.Last
 		h.Service.inbox.Release()
 		if queued {
 			break
@@ -232,7 +234,7 @@ func TestRecoveredReplayQueuesOnlySelectedOldActionWithOriginalDate(t *testing.T
 	}
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
-	if selected.Agent == nil || selected.Agent.State != AgentQueued || selected.Agent.Of != selected.Last {
+	if selected.Agent == nil || selected.Agent.State != record.AgentQueued || selected.Agent.Of != selected.Last {
 		t.Fatalf("old selected action was not queued: %+v", selected.Agent)
 	}
 	if recent.Agent != nil {
@@ -265,8 +267,8 @@ func TestRecoveredReplayDoesNothingWhenTwinIsDisabled(t *testing.T) {
 	}
 }
 
-func replayScopeItem(id, source, thread, last, name string, at time.Time) *InboxItem {
-	return &InboxItem{ID: id, Source: source, Account: source, AccountName: name, Kind: "build", Last: last,
-		StartedAt: at, UpdatedAt: at, Count: 1, Tier: TierAction,
+func replayScopeItem(id, source, thread, last, name string, at time.Time) *record.InboxItem {
+	return &record.InboxItem{ID: id, Source: source, Account: source, AccountName: name, Kind: "build", Last: last,
+		StartedAt: at, UpdatedAt: at, Count: 1, Tier: record.TierAction,
 		Connector: &InboxConnector{Thread: thread, Tags: []connector.Tag{{Key: connector.TagRepo, Value: "org/private", Name: "org/private"}}}}
 }

@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -66,7 +68,7 @@ type inboxTodoUndoItem struct {
 	Todo string `json:"todo_id"`
 }
 
-func todoFromItem(it *InboxItem, title string) (string, string) {
+func todoFromItem(it *record.InboxItem, title string) (string, string) {
 	openURL := ""
 	if it.Connector != nil && it.Connector.OwnerPromise != nil {
 		openURL = it.Connector.OpenURL
@@ -240,13 +242,13 @@ func (s *Service) inboxTodoRoutes() {
 
 // confirmTodo adds the confirmed to-do suggestion (title text, due as the user left it) and files the row as turned into
 // it, as the manual way does: one tap, nothing more to ask.
-func (s *Service) confirmTodo(ctx context.Context, it *InboxItem, text, due string, fields db.PersonalTodoFieldsEdit, sourceNote *string) (InboxItem, error) {
+func (s *Service) confirmTodo(ctx context.Context, it *record.InboxItem, text, due string, fields db.PersonalTodoFieldsEdit, sourceNote *string) (record.InboxItem, error) {
 	title := clipRunesTo(strings.TrimSpace(text), inboxTodoTitleMax)
 	if err := inboxreconcile.CheckSuggestedDue(due); err != nil || title == "" {
-		return InboxItem{}, errTodoSuggestion
+		return record.InboxItem{}, errTodoSuggestion
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return InboxItem{}, errTodosUnavailable
+		return record.InboxItem{}, errTodosUnavailable
 	}
 	now := s.inbox.CopyOf(it)
 	var notes string
@@ -262,14 +264,14 @@ func (s *Service) confirmTodo(ctx context.Context, it *InboxItem, text, due stri
 	}
 	td, newTodo, err := s.createTodoForInbox(ctx, it.ID, title, notes, inboxreconcile.PlanOfDue(due), fields, promise, message)
 	if err != nil {
-		return InboxItem{}, err
+		return record.InboxItem{}, err
 	}
 	res := s.setInboxBulkTodos(ctx, bulkTodo, []inboxBulkTarget{{ID: it.ID}}, nil, time.Time{}, time.Now(), map[string]string{it.ID: td.ID})
 	if len(res.Changed) == 0 {
 		if newTodo && promise == nil {
 			s.rollbackTodos(ctx, map[string]Todo{it.ID: td})
 		}
-		return InboxItem{}, errInboxNotPersisted
+		return record.InboxItem{}, ledger.ErrNotPersisted
 	}
 	return res.Changed[0], nil
 }

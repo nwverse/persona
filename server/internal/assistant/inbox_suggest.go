@@ -137,9 +137,9 @@ type suggesting struct {
 	cfg     assistantwire.InboxConfig
 	policy  record.ReplyPolicySpec
 	v       *ledger.Viewed
-	it      *InboxItem  // a copy, as v saw it
-	from    *SessionRef // the conversation the item was handed to; nil for the one processing it
-	written bool        // the composer was asked about the text
+	it      *record.InboxItem // a copy, as v saw it
+	from    *SessionRef       // the conversation the item was handed to; nil for the one processing it
+	written bool              // the composer was asked about the text
 }
 
 // suggestGrounds is what the judgements of a hand-in went by that are made once, before it is taken: a model, or a gate
@@ -148,12 +148,12 @@ type suggesting struct {
 type suggestGrounds struct {
 	applies     bool // under a reply policy
 	policy      *assistantwire.InboxReplyPolicyConfig
-	version     string           // of the item's text
-	instruction *InboxChainEntry // the user's, not answered yet
-	review      bool             // the text is still to be judged with it
+	version     string                  // of the item's text
+	instruction *record.InboxChainEntry // the user's, not answered yet
+	review      bool                    // the text is still to be judged with it
 	category    [4]string
 	reviewed    bool
-	decision    *InboxReplyPolicySnapshot
+	decision    *record.InboxReplyPolicySnapshot
 	options     []assistantwire.DocRow // what the changes of a document's status were chosen from
 	seq         int                    // of the suggestion the composer wrote after, with what it read
 	last, text  string
@@ -161,7 +161,7 @@ type suggestGrounds struct {
 
 func (x *suggesting) grounds() (g suggestGrounds) {
 	it, cfg := x.it, x.cfg.ReplyPolicy
-	if (x.in.Kind == SuggestReply || x.in.Kind == SuggestAgent) && (record.ReplyPolicyApplies(cfg, it) || x.policy.AppliesTo(it)) {
+	if (x.in.Kind == record.SuggestReply || x.in.Kind == SuggestAgent) && (record.ReplyPolicyApplies(cfg, it) || x.policy.AppliesTo(it)) {
 		g.applies, g.policy, g.version = true, cfg, record.ReplyPolicyContentVersion(it)
 		g.instruction, g.review = record.ReplyInstructionForSuggestion(it, x.in.Text, cfg)
 		g.category, g.reviewed = [4]string{it.ReplyCategory, it.ReplyMode, it.ReplyClassifiedOf, it.ReplyPolicyRev}, it.ReplyReviewed
@@ -180,7 +180,7 @@ func (x *suggesting) grounds() (g suggestGrounds) {
 // reply policy.
 func (x *suggesting) hold(cfg assistantwire.InboxConfig) {
 	x.cfg, x.policy = cfg, record.ReplyPolicySpec{}
-	if x.in.Kind == SuggestReply || x.in.Kind == SuggestAgent {
+	if x.in.Kind == record.SuggestReply || x.in.Kind == SuggestAgent {
 		x.policy = record.CompileReplyPolicy(cfg.ReplyPolicy)
 	}
 }
@@ -287,7 +287,7 @@ func (x *suggesting) superseded() bool {
 func (x *suggesting) overtaken() bool {
 	return x.superseded() || x.from == nil && inboxreconcile.ShouldRejectSuggestForPendingNewMessages(
 		x.in.Kind, x.in.Outcome, record.ReplyPolicyApplies(x.cfg.ReplyPolicy, x.it) || x.policy.AppliesTo(x.it),
-		slices.ContainsFunc(x.it.Agent.Pending, func(n inboxNote) bool { return n.Name == prompts.NoteNewMessages }))
+		slices.ContainsFunc(x.it.Agent.Pending, func(n record.InboxNote) bool { return n.Name == prompts.NoteNewMessages }))
 }
 
 func (x *suggesting) check() error {
@@ -409,7 +409,7 @@ func (x *suggesting) instructed(ctx context.Context) (string, error) {
 
 // judged is the policy's decision about the exact text. Every reply, Agent instruction and handback the policy covers
 // needs one; an active rewrite adds its instruction to what is judged and never replaces the decision.
-func (x *suggesting) judged(ctx context.Context) (snap *InboxReplyPolicySnapshot, instructionID string, err error) {
+func (x *suggesting) judged(ctx context.Context) (snap *record.InboxReplyPolicySnapshot, instructionID string, err error) {
 	instruction, review := record.ReplyInstructionForSuggestion(x.it, x.in.Text, x.policy)
 	if instruction != nil {
 		instructionID = instruction.ID
@@ -568,16 +568,16 @@ type composedSuggestion struct {
 
 // card makes the suggestion of what was handed in, with the marks of the checks of its text. It writes the downgrade of a
 // reply that says what the item does not into in.
-func (x *suggesting) card(ctx context.Context, in *suggestIn, to suggestTarget, c composedSuggestion) *InboxSuggestion {
+func (x *suggesting) card(ctx context.Context, in *suggestIn, to suggestTarget, c composedSuggestion) *record.InboxSuggestion {
 	s, it, lang := x.s, x.it, x.s.inbox.UserLang()
 	links := inboxcontext.ResolveSuggestionLinks(in.Links, in.Artifacts, in.Text, in.Note)
-	if in.Kind == SuggestReply && !in.Handback {
+	if in.Kind == record.SuggestReply && !in.Handback {
 		if dg, hText, hNote, hLinks, cov, reason, n := cardpolicy.EvaluateInboxReplyGrounding(lang, it.Connector, it.Title, it.Preview, it.Context, in.Text, inboxItemOwnerInstruction(it, x.from), nil); dg {
 			s.logf("inbox: grounding_downgrade item=%s coverage=%s reason=%s ungrounded=%d", it.ID, cov, reason, n)
 			in.Handback, in.Text, in.Note, in.Mentions, links = true, hText, hNote, nil, hLinks
 		}
 	}
-	g := &InboxSuggestion{Kind: in.Kind, Text: in.Text, Note: clip(strings.TrimSpace(in.Note), 600), Handback: in.Handback, Due: in.Due,
+	g := &record.InboxSuggestion{Kind: in.Kind, Text: in.Text, Note: clip(strings.TrimSpace(in.Note), 600), Handback: in.Handback, Due: in.Due,
 		Mentions: slices.Clone(in.Mentions), Changes: in.Changes, Links: links, Cwd: strings.TrimSpace(in.Cwd)}
 	if x.from != nil { // the card a reply is written with: the suggesting conversation's prompt's, the twin's first message's
 		g.ToneCard = s.tonecards().Spoken(x.from.SessionID)
@@ -585,7 +585,7 @@ func (x *suggesting) card(ctx context.Context, in *suggestIn, to suggestTarget, 
 		g.ToneCard = s.tonecards().SpokenOr(it.Agent.SessionID, it.Agent.ToneCard)
 	}
 	switch in.Kind {
-	case SuggestReply:
+	case record.SuggestReply:
 		if in.Handback {
 			break
 		}
@@ -641,7 +641,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 	owner, mode := s.hello(ctx).Owner, outboundComposeMode(s, ctx)
 	var draftSeq int64
 	var draftSeqKnown bool
-	if in.Kind == SuggestReply {
+	if in.Kind == record.SuggestReply {
 		var seqErr error
 		draftSeq, seqErr = s.approvalDurable().CurrentGlobalSeq(ctx)
 		draftSeqKnown = seqErr == nil
@@ -671,12 +671,12 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 	var composed outboundcomposeadapt.FrozenPublishResult
 	composeApplied := false
 	defer func() { s.outboundComposers().RecordFrozenRenderAborted(&composed) }()
-	if mode == outboundcompose.ModeEnforce && in.Kind == SuggestReply && !in.Handback && len(in.Changes) == 0 && x.it.Open() {
+	if mode == outboundcompose.ModeEnforce && in.Kind == record.SuggestReply && !in.Handback && len(in.Changes) == 0 && x.it.Open() {
 		if composed, composeApplied, err = x.compose(ctx, owner); err != nil {
 			return refuse("", nil, err)
 		}
 	}
-	instructionID, authorizes := "", in.Kind == SuggestReply || in.Kind == SuggestAgent
+	instructionID, authorizes := "", in.Kind == record.SuggestReply || in.Kind == SuggestAgent
 	if inboxsend.IsLegacyReplyPolicyConfig(x.cfg.ReplyPolicy) {
 		if authorizes && record.ReplyPolicyApplies(x.cfg.ReplyPolicy, x.it) {
 			if instructionID, err = x.instructed(ctx); err != nil {
@@ -693,7 +693,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		}
 	}
 	grounds := x.grounds()
-	var decision *InboxReplyPolicySnapshot
+	var decision *record.InboxReplyPolicySnapshot
 	if x.policy.AppliesTo(x.it) && authorizes && x.it.Open() {
 		var id string
 		if decision, id, err = x.judged(ctx); err != nil {
@@ -779,7 +779,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 // its card.
 func (s *Service) suggestionTaken(ctx context.Context, x *suggesting, done *ledger.Proposed, in suggestIn, owner string, mode outboundcompose.Mode, cards bool) error {
 	it, g, id := done.Item(), done.Offered(), x.it.ID
-	if g != nil && g.Kind == SuggestReply && !g.Handback && mode == outboundcompose.ModeShadow {
+	if g != nil && g.Kind == record.SuggestReply && !g.Handback && mode == outboundcompose.ModeShadow {
 		if snap := s.snapshotInboxShadow(it, owner, x.from, g.Version, g.Text, "").WithMentions(g.Mentions); snap.Valid() {
 			s.shadowComposeInboxReply(ctx, snap)
 		}
@@ -797,7 +797,7 @@ func (s *Service) suggestionTaken(ctx context.Context, x *suggesting, done *ledg
 			go checkInboxAutoAgents(context.WithoutCancel(ctx), s, now)
 		}
 	}
-	if g != nil && g.Kind == SuggestReply && x.from == nil {
+	if g != nil && g.Kind == record.SuggestReply && x.from == nil {
 		if card := messageCardOf(it); card != nil {
 			s.messageCard(ctx, id, *card)
 		}
@@ -826,9 +826,9 @@ func (s *Service) inboxOriginAllowsTaskLink(ctx context.Context, sessionID, item
 
 // inboxDraft keeps the reply drafted in conversation sessionID (inbox_draft, the older name): suggest with kind reply.
 func (s *Service) inboxDraft(ctx context.Context, sessionID, text, note string, proposed []DocChange, processingTurn string) (string, *DocChange, error) {
-	id, refused, err := s.suggest(ctx, sessionID, suggestIn{Kind: SuggestReply, Text: text, Note: note, Changes: proposed, ProcessingTurn: processingTurn})
+	id, refused, err := s.suggest(ctx, sessionID, suggestIn{Kind: record.SuggestReply, Text: text, Note: note, Changes: proposed, ProcessingTurn: processingTurn})
 	var se errSuggestion
-	if err != nil && !errors.Is(err, errInboxNotPersisted) && !errors.Is(err, errSuggestFiled) && !errors.Is(err, errStaleInboxTurn) && !errors.As(err, &se) {
+	if err != nil && !errors.Is(err, ledger.ErrNotPersisted) && !errors.Is(err, errSuggestFiled) && !errors.Is(err, errStaleInboxTurn) && !errors.As(err, &se) {
 		return "", nil, nil
 	}
 	return id, refused, err
@@ -885,7 +885,7 @@ func activeReplyMentions(text string, mentions []InboxMention) []InboxMention {
 	return outboundtext.ActiveReplyMentions(text, mentions)
 }
 
-func inboxItemOwnerInstruction(it *InboxItem, from *SessionRef) string {
+func inboxItemOwnerInstruction(it *record.InboxItem, from *SessionRef) string {
 	instr, fm, fs := "", "", ""
 	if it.ReplyInstruction != nil {
 		instr = it.ReplyInstruction.Detail
@@ -893,7 +893,7 @@ func inboxItemOwnerInstruction(it *InboxItem, from *SessionRef) string {
 	if from != nil {
 		fm, fs = from.MachineID, from.SessionID
 	}
-	return inboxreconcile.OwnerReplyInstruction(it.Chain, instr, fm, fs, func(e InboxChainEntry) (string, string, string, string, string, string) {
+	return inboxreconcile.OwnerReplyInstruction(it.Chain, instr, fm, fs, func(e record.InboxChainEntry) (string, string, string, string, string, string) {
 		if e.Link != nil {
 			return e.Kind, e.Via, e.Detail, e.Link.Type, e.Link.MachineID, e.Link.SessionID
 		}

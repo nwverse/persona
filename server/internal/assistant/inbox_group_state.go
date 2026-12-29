@@ -17,7 +17,7 @@ import (
 )
 
 // applyGroupStates applies the source's state reports. Normal batches are returned untouched for relateBatches.
-func (s *Service) applyGroupStates(ctx context.Context, src assistantwire.InboxSource, things []connector.InboxThing) ([]connector.InboxThing, []*InboxItem) {
+func (s *Service) applyGroupStates(ctx context.Context, src assistantwire.InboxSource, things []connector.InboxThing) ([]connector.InboxThing, []*record.InboxItem) {
 	rest, reports := source.Reports(things)
 	if len(reports) == 0 {
 		return rest, nil

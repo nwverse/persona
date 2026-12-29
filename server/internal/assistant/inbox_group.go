@@ -345,7 +345,7 @@ func checkGroupAnswer(out groupAnswer, fresh []string, seen map[string]groupEven
 				id = ""
 			}
 			pe := source.Plan(id, msgs...).Worded(d.Title, d.Summary, d.Reason).
-				Ranked(d.Tier, inboxautoagent.NormalizeResponseTier(d.ResponseTier), d.Urgent && d.Tier == TierAction)
+				Ranked(d.Tier, inboxautoagent.NormalizeResponseTier(d.ResponseTier), d.Urgent && d.Tier == record.TierAction)
 			if isNew && d.Continues != "" {
 				if cs, ok := seen[d.Continues]; !ok || !cs.Done {
 					return source.Planned{}, fmt.Errorf("事件 %q 接着的 %q 不是查到的已处理的事", ev, d.Continues)
@@ -355,7 +355,7 @@ func checkGroupAnswer(out groupAnswer, fresh []string, seen map[string]groupEven
 			if !isNew && s.Done {
 				pe = pe.Reopening(d.Reopen)
 			}
-			if how, _ := d.Settled.(string); (how == source.SettledReplied || how == source.SettledOver) && d.Tier != TierAction && !isNew && !s.Done {
+			if how, _ := d.Settled.(string); (how == source.SettledReplied || how == source.SettledOver) && d.Tier != record.TierAction && !isNew && !s.Done {
 				pe = pe.Settling(how)
 			}
 			return pe, nil
@@ -431,7 +431,7 @@ func (s *Service) writeGroup(ctx context.Context, c assistantwire.InboxSource, t
 	saved := g.End(s.entityReconContext(ctx))
 	s.prepareExternalInbox(ctx, saved)
 	g.Publish()
-	for id := range s.saveInbox(ctx, saved) {
+	for id := range s.inbox.Save(ctx, saved) {
 		s.logf("inbox: %s: event %s could not be saved; it stays in memory until its next save", c.ID, id)
 	}
 	if len(saved) > 0 {

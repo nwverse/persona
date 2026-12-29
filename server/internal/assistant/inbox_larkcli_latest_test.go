@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -23,11 +24,11 @@ func TestLarkCLIDMTriageSeparatesLatestMessageFromResolvedHistory(t *testing.T) 
 			name, latest, answer, tier string
 		}{
 			{"image", "[Image: img_example_new_screenshot]",
-				`{"tier":"action","summary":"Check the new screenshot","reason":"A new screenshot needs review"}`, TierAction},
+				`{"tier":"action","summary":"Check the new screenshot","reason":"A new screenshot needs review"}`, record.TierAction},
 			{"resolved", "The new problem is fixed now, thanks.",
-				`{"tier":"fyi","summary":"The new problem is resolved","reason":"Current resolution confirmed"}`, TierFYI},
+				`{"tier":"fyi","summary":"The new problem is resolved","reason":"Current resolution confirmed"}`, record.TierFYI},
 			{"informational", "For your records only; no response needed. [Image: img_example_reference]",
-				`{"tier":"fyi","summary":"A reference screenshot","reason":"For reference only"}`, TierFYI},
+				`{"tier":"fyi","summary":"A reference screenshot","reason":"For reference only"}`, record.TierFYI},
 		} {
 			t.Run(locale+"/"+tc.name, func(t *testing.T) {
 				h := newInboxHub(t)
@@ -44,7 +45,7 @@ func TestLarkCLIDMTriageSeparatesLatestMessageFromResolvedHistory(t *testing.T) 
 				it := openItems(h)[0]
 				h.Service.inbox.Release()
 				h.in.model, _ = captureModel(t, `{"tier":"fyi","summary":"The report was received","reason":"Earlier exchange resolved"}`)
-				if !h.Service.triageOne(context.Background(), it) || it.Tier != TierFYI {
+				if !h.Service.triageOne(context.Background(), it) || it.Tier != record.TierFYI {
 					t.Fatal("setup: the earlier exchange was not triaged as FYI")
 				}
 
@@ -124,7 +125,7 @@ func TestOnlyLarkDMTriageNamesLatestPreview(t *testing.T) {
 		{"gateway DM", "", KindDM, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			it := &InboxItem{Source: tc.source, Kind: tc.kind, Preview: "newest preview", Context: "conversation"}
+			it := &record.InboxItem{Source: tc.source, Kind: tc.kind, Preview: "newest preview", Context: "conversation"}
 			if tc.connector {
 				it.Connector = &InboxConnector{}
 			}
@@ -143,12 +144,12 @@ func TestLarkDMLatestPreviewDoesNotChangeNonTriageInputs(t *testing.T) {
 			h := newInboxHub(t)
 			h.f.hello.Locale = locale
 			ctx := context.Background()
-			it := &InboxItem{ID: "larkcli:example", Source: "larkcli", Kind: KindDM,
+			it := &record.InboxItem{ID: "larkcli:example", Source: "larkcli", Kind: KindDM,
 				Title: "Example peer", Preview: "[Image: img_example_new_screenshot]",
 				Context: "Example owner: Here is the report.\nExample peer: [Image: img_example_new_screenshot]",
 				Summary: "Check the new screenshot", Last: "om_new", UpdatedAt: time.Now(),
 				Connector: &InboxConnector{Thread: "larkcli:chat:oc_example", CanReply: true},
-				Agent:     &InboxAgent{State: AgentQueued, Task: "Check the screenshot"}}
+				Agent:     &record.InboxAgent{State: record.AgentQueued, Task: "Check the screenshot"}}
 			h.Service.inbox.look().Items()[it.ID] = it
 			plain := prompts.InboxItem{Language: answerLanguage(locale), Source: it.Source, Kind: it.Kind, Context: it.Context,
 				Described: h.Service.inbox.sources.KindWords(it.Source, it.Kind)}
@@ -194,7 +195,7 @@ func TestLarkDMTriagePreviewKeepsLatestMessageBoundary(t *testing.T) {
 		Context: "Example peer: Thanks, I can see it.\nExample peer: [Image: img_example_new_screenshot]"}
 	verdicts := h.Service.InboxTriagePreview(context.Background(), assistantwire.InboxTriagePreview{
 		Source: "larkcli", Things: []connector.InboxThing{thing}})
-	if len(verdicts) != 1 || verdicts[0].Tier != TierAction {
+	if len(verdicts) != 1 || verdicts[0].Tier != record.TierAction {
 		t.Fatalf("preview verdicts: %+v", verdicts)
 	}
 	got := onlyCall(t, calls()).User

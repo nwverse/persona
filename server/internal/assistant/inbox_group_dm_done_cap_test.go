@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -54,12 +55,12 @@ func TestInboxGroupModelReopensDoneDMAtOrAboveCountCap(t *testing.T) {
 				t.Fatalf("appends %+v", g.appends)
 			}
 			if !done.Open() || done.DoneBy != "" || done.Read || done.Title != "Release follow-up" ||
-				done.Summary != "New timing details" || done.Tier != TierAction || done.Reason != "Needs a reply" ||
+				done.Summary != "New timing details" || done.Tier != record.TierAction || done.Reason != "Needs a reply" ||
 				done.Count != tc.count+2 || done.Last != "1061" {
 				t.Fatalf("reopened event %+v", done)
 			}
 			kinds := chainKinds(done)
-			if len(kinds) < 2 || kinds[0] != ChainReceived || kinds[1] != ChainReopened {
+			if len(kinds) < 2 || kinds[0] != record.ChainReceived || kinds[1] != ChainReopened {
 				t.Fatalf("chain %v", kinds)
 			}
 			if len(h.Service.inbox.look().Items()) != 2 || h.Service.inbox.look().Items()["lark:F1:1060"] != nil {
@@ -84,7 +85,7 @@ func TestInboxGroupDMFallbackNewReopensDoneAtCountCap(t *testing.T) {
 	if !slices.Contains(candidates, done.ID) {
 		t.Fatalf("done direct-chat candidate %s is missing: %v", done.ID, candidates)
 	}
-	plan := source.RulePlan(candidates, source.Plan("", "m1060", "m1061").Worded("Structural title", "", "").Ranked(TierAction, "", false))
+	plan := source.RulePlan(candidates, source.Plan("", "m1060", "m1061").Worded("Structural title", "", "").Ranked(record.TierAction, "", false))
 	h.Service.writeGroup(context.Background(), sourceOf(g), *g.batch, plan)
 
 	if len(plan.Events()) != 1 || plan.Events()[0].Event() != done.ID {
@@ -95,11 +96,11 @@ func TestInboxGroupDMFallbackNewReopensDoneAtCountCap(t *testing.T) {
 		t.Fatalf("appends %+v", g.appends)
 	}
 	if !done.Open() || done.DoneBy != "" || done.Read || done.Title != title || done.Summary != "Original summary" ||
-		done.Tier != TierAction || done.TriagedBy != "model" || done.Count != source.GroupDoneCountMax+2 || done.Last != "1061" {
+		done.Tier != record.TierAction || done.TriagedBy != "model" || done.Count != source.GroupDoneCountMax+2 || done.Last != "1061" {
 		t.Fatalf("reopened event %+v", done)
 	}
 	kinds := chainKinds(done)
-	if len(kinds) < 2 || kinds[0] != ChainReceived || kinds[1] != ChainReopened {
+	if len(kinds) < 2 || kinds[0] != record.ChainReceived || kinds[1] != ChainReopened {
 		t.Fatalf("chain %v", kinds)
 	}
 	if open.Count != 1 || open.Last != "1051" || len(h.Service.inbox.look().Items()) != 2 || h.Service.inbox.look().Items()["lark:F1:1060"] != nil {
@@ -140,13 +141,13 @@ func TestInboxGroupDMFallbackReopensDoneAtAndAboveCountCap(t *testing.T) {
 				t.Fatalf("appends = %+v, want both messages appended to %s", g.appends, done.ID)
 			}
 			if !done.Open() || done.DoneBy != "" || done.Read || done.Count != count+2 || done.Last != "1061" ||
-				done.Tier != TierAction {
+				done.Tier != record.TierAction {
 				t.Fatalf("reopened done event = %+v", done)
 			}
 			if open.Count != 1 || open.Last != "1051" || len(h.Service.inbox.look().Items()) != 2 || h.Service.inbox.look().Items()["lark:F1:1060"] != nil {
 				t.Fatalf("fallback touched another event: open = %+v, items = %v", open, h.Service.inbox.look().Items())
 			}
-			if kinds := chainKinds(done); len(kinds) < 2 || kinds[0] != ChainReceived || kinds[1] != ChainReopened {
+			if kinds := chainKinds(done); len(kinds) < 2 || kinds[0] != record.ChainReceived || kinds[1] != ChainReopened {
 				t.Fatalf("done event chain = %v", kinds)
 			}
 		})

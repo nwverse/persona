@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -82,7 +83,7 @@ func TestInboxMailFoldersOffPageAndRenumber(t *testing.T) {
 	if len(h.in.mail.bodyAsks) != 2 || !slices.Contains(h.in.mail.bodyAsks, assistantwire.InboxMailRef{AccountID: a.ID, Mailbox: f.Name, UID: 7}) {
 		t.Fatalf("body targets = %+v", h.in.mail.bodyAsks)
 	}
-	byBox := map[string]*InboxItem{}
+	byBox := map[string]*record.InboxItem{}
 	for _, it := range h.Service.inbox.look().Items() {
 		byBox[it.Mail.Mailbox] = it
 	}
@@ -90,7 +91,7 @@ func TestInboxMailFoldersOffPageAndRenumber(t *testing.T) {
 	if old == nil || inbox == nil {
 		t.Fatal("missing mail items")
 	}
-	old.Tier = TierFYI
+	old.Tier = record.TierFYI
 	collect() // A failed folder has no page at all.
 	if len(h.in.mail.flagAsks) != 0 || old.Read {
 		t.Fatal("failed folder was settled")

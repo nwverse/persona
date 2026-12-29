@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -12,10 +13,10 @@ import (
 
 // collectMail applies a round's mail: each folder's latest page, then the full text of the new mail (the round's
 // new items too: they are triaged on it) and of items collected before their text was read.
-func (s *Service) collectMail(ctx context.Context, read *assistantwire.InboxMailRead) []*InboxItem {
+func (s *Service) collectMail(ctx context.Context, read *assistantwire.InboxMailRead) []*record.InboxItem {
 	b := &s.inbox
 	b.ReadSource("mail", "邮箱")
-	var changed []*InboxItem
+	var changed []*record.InboxItem
 	for _, a := range read.Accounts {
 		now := time.Now()
 		changed = append(changed, b.sources.Mail(a, a.Messages, now)...)
@@ -89,7 +90,7 @@ func (s *Service) saveMailBaselines(ctx context.Context) {
 // marked read, as on the page.
 
 // settleMailOffPage settles account a's open mail items off the page a round just applied (applyMail), at now.
-func (s *Service) settleMailOffPage(ctx context.Context, a assistantwire.InboxMailAccount, now time.Time) []*InboxItem {
+func (s *Service) settleMailOffPage(ctx context.Context, a assistantwire.InboxMailAccount, now time.Time) []*record.InboxItem {
 	b := &s.inbox
 	changed, asks := b.sources.OffPage(a, now)
 	if len(asks) == 0 {

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/triagepace"
@@ -101,7 +102,7 @@ func (s *Service) settleInbox(ctx context.Context) {
 			}
 		}
 		// Undone when its row can't be written: the next pass finds it again.
-		failed := s.saveWrites(ctx, filed, "its filing as handled elsewhere")
+		failed := s.inbox.SaveWrites(ctx, filed, "its filing as handled elsewhere")
 		b.sources.SettleUndone(filed)
 		for _, w := range tell {
 			if !w.Undone() && !failed[w.Item().ID] {
@@ -112,7 +113,7 @@ func (s *Service) settleInbox(ctx context.Context) {
 }
 
 // settleOne looks at one item: the filing when it filed it (and whether CloseHandling queued a stop notice), else nil.
-func (s *Service) settleOne(ctx context.Context, it *InboxItem) (*ledger.Write, bool) {
+func (s *Service) settleOne(ctx context.Context, it *record.InboxItem) (*ledger.Write, bool) {
 	ctx, cancel := context.WithTimeout(ctx, settleTimeout)
 	defer cancel()
 	allowed, visibilityErr := s.inboxVisibilityModelAllowed(ctx, it)
