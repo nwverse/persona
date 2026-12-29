@@ -63,31 +63,33 @@ func (r recordingInstances) StopInstance(id string, generation uint64) bool {
 
 func (r recordingInstances) InstanceChanged() { r.host().InstanceChanged() }
 
-// newRecordingRuntime builds the single module-owned runtime registration for
-// the extension manager. It contains no per-id branch: the service decides
-// whether it serves the extension id the manager calls.
-func NewRecordingRuntime(opts extmgr.Options, writer *meetingbook.RecordingRuntime, manager func() *extmgr.Manager) extmgr.RuntimeSeams {
+// AttachRecording gives the extension manager the recording module: its runtime and what a package that supplies it must
+// declare. It contains no per-id branch: the service decides whether it serves the extension id the manager calls.
+func AttachRecording(opts *extmgr.Options, writer *meetingbook.RecordingRuntime, manager func() *extmgr.Manager) {
+	id := recordingModuleID()
 	var owner recordinghost.OwnerActions
 	if store, ok := opts.Store.(recordinghost.OwnerActions); ok {
 		owner = store
 	}
 	settings, _ := opts.Store.(meetingbook.WriterSettingStore)
+	bridge, capture := opts.RecordingBridge, opts.RecordingCapture
 	provider := func() recordinghost.HostPorts {
 		var raw any
 		// Preserve the original rule: RecordingBridge is the only source when
 		// configured, including a nil result; RecordingCapture is used only
 		// when no bridge provider was configured at all.
-		if opts.RecordingBridge != nil {
-			raw = opts.RecordingBridge()
-		} else if opts.RecordingCapture != nil {
-			raw = opts.RecordingCapture()
+		if bridge != nil {
+			raw = bridge()
+		} else if capture != nil {
+			raw = capture()
 		}
 		if ports, ok := raw.(recordinghost.HostPorts); ok {
 			return ports
 		}
 		return nil
 	}
-	return recordinghost.New(recordingModuleID(), opts.Dir,
+	opts.PackageContracts = append(opts.PackageContracts, recordinghost.PackageContract(id))
+	opts.Runtime = recordinghost.New(id, opts.Dir,
 		recordinghost.WithLogf(opts.Logf),
 		recordinghost.WithRelay(recordingRelay{host: manager}),
 		recordinghost.WithInstances(recordingInstances{host: manager}),

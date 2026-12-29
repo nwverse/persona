@@ -291,7 +291,7 @@ func (m *marketRecording) restart() {
 		RecordingCapture: func() any { return svc.RecordingCapture() },
 	}
 	var manager *extmgr.Manager
-	opts.Runtime = managerhost.NewRecordingRuntime(opts, svc.RecordingRuntime(), func() *extmgr.Manager { return manager })
+	managerhost.AttachRecording(&opts, svc.RecordingRuntime(), func() *extmgr.Manager { return manager })
 	manager = extmgr.New(opts)
 	svc.SetExtensions(manager)
 	m.svc = svc

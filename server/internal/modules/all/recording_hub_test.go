@@ -104,7 +104,7 @@ func newRecordingHub(t *testing.T) *recordingHub {
 		RecordingCapture: func() any { return svc.RecordingCapture() },
 	}
 	var manager *extmgr.Manager
-	opts.Runtime = managerhost.NewRecordingRuntime(opts, svc.RecordingRuntime(), func() *extmgr.Manager { return manager })
+	managerhost.AttachRecording(&opts, svc.RecordingRuntime(), func() *extmgr.Manager { return manager })
 	manager = extmgr.New(opts)
 	svc.SetExtensions(manager)
 	h.ext = manager

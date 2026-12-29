@@ -41,6 +41,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/botlink"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
+	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
 	"github.com/nwverse/persona/server/internal/extmgr/xcall"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -142,6 +143,9 @@ type Options struct {
 	// Runtime is the module-owned private runtime (local bridges and run
 	// credentials). The composition root supplies one; nil disables its seams.
 	Runtime RuntimeSeams
+	// PackageContracts are what the packages that take a module's slot must declare. Such a package is installed only
+	// from the official market and only when it fulfills its contract.
+	PackageContracts []moduleslot.Contract
 	// RecordingCapture returns the assistant's server-internal meeting capture port (a recordingwire.Capture);
 	// nil when recording is absent or switched off (tests).
 	RecordingCapture func() any
