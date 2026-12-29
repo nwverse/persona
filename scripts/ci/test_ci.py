@@ -475,6 +475,36 @@ class ManualWorkflowTests(unittest.TestCase):
                 'scripts/extensions/**',
                 '.github/workflows/extensions-publish.yml',
             ]}},
+            # The full P0 Playwright suite stays manual; PRs touching the strict Core Tasks path run only the
+            # MOCK_CORE_TASKS=1 needs-you smoke spec (#38519 blind spot).
+            'web-ui-e2e.yml': {'pull_request': {'paths': [
+                '.github/workflows/web-ui-e2e.yml',
+                'scripts/ci/web-ui-e2e.sh',
+                'scripts/mock/**',
+                'web/e2e/ui/core-tasks-needs-you.spec.ts',
+                'web/src/i18n/locales/**',
+                'web/playwright.config.ts',
+                'web/e2e/ui/fonts-check.ts',
+                'web/src/main.tsx',
+                'web/src/styles.css',
+                'web/src/App.tsx',
+                'web/index.html',
+                'web/vite.config.ts',
+                'web/package.json',
+                'web/package-lock.json',
+                'web/src/lib/**',
+                'web/src/features/tasks/**',
+                'web/src/views/assistant/**',
+                'web/src/views/overview/**',
+                'web/src/views/shell/**',
+                'web/src/views/Home.tsx',
+                'web/src/views/OverviewNeedsYouDecisions.tsx',
+                'web/src/views/TodosSplitGate.tsx',
+                'web/src/views/DirectionMarks.tsx',
+                'web/src/views/Sidebar*.tsx',
+                # Computes the per-row subtask statuses (needs_you pill) both sidebar implementations render.
+                'web/src/views/use-conversation-subtask-status.ts',
+            ]}},
         }
         for workflow in workflows:
             with self.subTest(workflow=workflow.name):
