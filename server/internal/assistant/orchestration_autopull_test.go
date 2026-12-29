@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -253,8 +254,8 @@ func TestAutopullSettingsHTTPAndMCPConfirmation(t *testing.T) {
 			if reversibleSettingAutoApproved(tg.key) {
 				t.Fatalf("%s must NEVER be in reversibleSettingAutoApproved", tg.key)
 			}
-			if got := settingTitles[tg.key]; got != tg.title {
-				t.Fatalf("settingTitles[%q] = %q, want %s", tg.key, got, tg.title)
+			if got := settings.CardTitleKey(tg.key); got != tg.title {
+				t.Fatalf("settings.CardTitleKey(%q) = %q, want %s", tg.key, got, tg.title)
 			}
 
 			yes, no := true, false
@@ -1006,7 +1007,7 @@ func waitAutopullTurnSettled(t *testing.T, s *Service, machine, sessionID string
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
 	for {
-		if s.turnsBook().StartOf(key).IsZero() && !s.autopullQuietTurnActive(machine, sessionID) {
+		if s.fleet.done.StartOf(key).IsZero() && !s.autopullQuietTurnActive(machine, sessionID) {
 			return
 		}
 		select {
@@ -1045,7 +1046,7 @@ func simulateAutopullTurnEnd(t *testing.T, s *Service, f *fakeHub, machine strin
 		s.devs = d
 	}
 
-	s.turnsBook().Working(machine+"/"+ended.SessionID, now.Add(-2*time.Minute))
+	s.fleet.done.Working(machine+"/"+ended.SessionID, now.Add(-2*time.Minute))
 	s.turnEndSeen(machine, ended, now, s.inOrder)
 	waitAutopullTurnSettled(t, s, machine, ended.SessionID)
 }

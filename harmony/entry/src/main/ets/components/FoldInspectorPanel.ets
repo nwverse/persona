@@ -1,3 +1,4 @@
+import { compareIsoNano } from '../core/BackgroundActivity';
 import type { SessionModelFacts } from '../core/ModelDisplay';
 import { sessionModelFacts } from '../core/ModelDisplay';
 import { WorkspacePlacementTabs } from './WorkspacePlacementTabs';
@@ -220,7 +221,7 @@ export struct FoldInspectorPanel {
       if (match) row = match;
     }
     if (!row || !((row.id || '').trim() || (row.session || '').trim())) return null;
-    return { kind: row.kind, id: row.id, session: row.session, machine: row.machine, data: row.data() };
+    return { kind: row.kind, id: row.id, session: row.session, machine: row.machine, data: row.readData() };
   }
 
   private ensureSwarmController(): SwarmFoldPollController {
@@ -439,7 +440,7 @@ export struct FoldInspectorPanel {
       session: row.session,
       id: row.id,
       title: this.displaySessionTitle(row),
-      data: row.data()
+      data: row.readData()
     })));
     const summary = summarizeActiveFleetSwarms(entries);
     if (summary.activeCount === 0) return '';
@@ -455,7 +456,7 @@ export struct FoldInspectorPanel {
     if (!owner.profile.id || this.floatWindow.syncHub.currentEnvelope === null) return;
     const rows = this.activeFleetSessions();
     const entries = collectAllFleetSwarmEntries(rows.map((row: ResourceRow): SwarmFleetRowInput => ({
-      key: row.key(), machine: row.machine, session: row.session, id: row.id, title: this.displaySessionTitle(row), data: row.data()
+      key: row.key(), machine: row.machine, session: row.session, id: row.id, title: this.displaySessionTitle(row), data: row.readData()
     })));
     const summary = summarizeActiveFleetSwarms(entries);
     this.floatWindow.publishSwarmPulse(owner.scope(), owner.profile.id, summary.activeCount, summary.workingCount, summary.workerCount);
@@ -495,7 +496,7 @@ export struct FoldInspectorPanel {
     const owner = this.activeOwner();
     const row = owner.selected;
     if (!row || !row.id) return '';
-    const workerId = Wire.text(row.data(), 'active_worker_session_id');
+    const workerId = Wire.text(row.readData(), 'active_worker_session_id');
     return JSON.stringify([owner.scope(), row.key(), workerId]);
   }
 
@@ -531,7 +532,7 @@ export struct FoldInspectorPanel {
       ws.bind(owner);
       this.boundWorkspaceKey = targetKey;
     }
-    const hasActiveWorker = row.kind === 'session' || !!Wire.text(row.data(), 'active_worker_session_id');
+    const hasActiveWorker = row.kind === 'session' || !!Wire.text(row.readData(), 'active_worker_session_id');
     const currentTab = this.embeddedToolsTab === 2 ? 'terminal' : 'files';
     const resolved = resolveFoldWorkspaceTarget({
       isPersonaChat: row.kind === 'conversation',
@@ -585,15 +586,57 @@ export struct FoldInspectorPanel {
 
   private sessionData(): Record<string, Object> {
     const row = this.selectedSession();
-    return row ? row.data() : {};
+    return row ? row.readData() : {};
+  }
+
+  private rowAuthoritativeView(row: ResourceRow, data: Record<string, Object>): Record<string, Object> | undefined {
+    const fields = typeof row.badgeFields === 'function' ? row.badgeFields() : undefined;
+    if (fields && fields.view) return fields.view;
+    const rawView = Wire.object(data, 'view');
+    return Wire.text(rawView, 'phase') ? rawView : undefined;
   }
 
   private normalizedRowState(row: ResourceRow): string {
-    const data = row.data();
+    const data = row.readData();
+    const view = this.rowAuthoritativeView(row, data);
+    if (view) {
+      const phase = Wire.text(view, 'phase');
+      const reason = Wire.object(view, 'reason');
+      const kind = Wire.text(reason, 'kind');
+      if (phase === 'needs_you') {
+        if (kind === 'cards' && Wire.bool(reason, 'held') && !Wire.bool(view, 'counted')) {
+          return 'idle';
+        }
+        return 'needs_you';
+      }
+      if (phase === 'working') return 'working';
+      if (phase === 'error') return 'error';
+      if (phase === 'done') {
+        if (kind === 'unseen' || (kind === 'asks' && Wire.bool(reason, 'unseen'))) {
+          return 'unread';
+        }
+        return 'idle';
+      }
+      return 'idle';
+    }
     const raw = row.state || Wire.text(data, 'status');
     if (Wire.bool(data, 'needs_you') || raw === 'needs_you' || raw === 'blocked') return 'needs_you';
     if (Wire.bool(data, 'working') || raw === 'working' || raw === 'running') return 'working';
-    if (raw === 'done' || raw === 'unread' || Wire.bool(data, 'unread')) return 'unread';
+    if (raw === 'error' || raw === 'failed') return 'error';
+    if (Wire.has(data, 'unread')) return Wire.bool(data, 'unread') ? 'unread' : 'idle';
+    if (raw === 'unread') return 'unread';
+    if (raw === 'done') {
+      // Completed assistant conversations (e.g., main Persona chat) are not fleet-unread items;
+      // legacy sessions with status 'done' are unread only when not yet seen.
+      if (row.kind === 'conversation' || Wire.bool(data, 'assistant')) return 'idle';
+      const seenAt = Wire.text(data, 'seen_at');
+      const updatedAt = Wire.text(data, 'updated_at');
+      if (seenAt && Number.isFinite(Date.parse(seenAt)) && Date.parse(seenAt) > 0 &&
+        (!updatedAt || compareIsoNano(seenAt, updatedAt) >= 0)) {
+        return 'idle';
+      }
+      return 'unread';
+    }
     return 'idle';
   }
 
@@ -610,6 +653,7 @@ export struct FoldInspectorPanel {
 
   private stateLabelKey(state: string): string {
     if (state === 'needs_you') return 'needs_you';
+    if (state === 'error') return 'phone_session_error';
     if (state === 'working') return 'working';
     if (state === 'unread') return 'agent_group_unread';
     return 'idle';
@@ -617,6 +661,7 @@ export struct FoldInspectorPanel {
 
   private stateTint(state: string): ResourceColor {
     if (state === 'needs_you') return Colors.needs;
+    if (state === 'error') return Colors.danger;
     if (state === 'working') return Colors.working;
     if (state === 'unread') return Colors.unread;
     return Colors.secondary;
@@ -624,6 +669,7 @@ export struct FoldInspectorPanel {
 
   private stateTone(state: string): PersonaStatusTone {
     if (state === 'needs_you') return 'needs';
+    if (state === 'error') return 'danger';
     if (state === 'working') return 'working';
     if (state === 'unread') return 'unread';
     return 'neutral';
@@ -666,9 +712,10 @@ export struct FoldInspectorPanel {
     const rank = (row: ResourceRow): number => {
       const state = this.normalizedRowState(row);
       if (state === 'needs_you') return 0;
-      if (state === 'unread') return 1;
-      if (state === 'working') return 2;
-      return 3;
+      if (state === 'error') return 1;
+      if (state === 'unread') return 2;
+      if (state === 'working') return 3;
+      return 4;
     };
     return this.activeFleetSessions()
       .slice()
@@ -682,7 +729,7 @@ export struct FoldInspectorPanel {
 
   private displaySessionTitle(row: ResourceRow, fallback: string = tr('agent_untitled')): string {
     const preferTab = this.model.directoryOwnerFor(row)?.useHerdrTabName ?? this.activeOwner().useHerdrTabName;
-    return sessionDisplayTitle(row.title, row.data(), preferTab) || fallback;
+    return sessionDisplayTitle(row.title, row.readData(), preferTab) || fallback;
   }
 
   private machineRows(): ResourceRow[] {
@@ -769,7 +816,7 @@ export struct FoldInspectorPanel {
     const key = machineKey(machine.group, machine.manager, machine.id);
     const reading = this.machineReadings.get(key);
     if (!reading) return '';
-    const sys = Object.keys(reading.system).length ? reading.system : Wire.object(machine.data(), 'system');
+    const sys = Object.keys(reading.system).length ? reading.system : Wire.object(machine.readData(), 'system');
     const cores = Wire.number(sys, 'cores');
     const loadVal = Wire.number(reading.latest, 'load', -1);
     if (loadVal < 0) return '';
@@ -827,7 +874,7 @@ export struct FoldInspectorPanel {
     const key = machineKey(machine.group, machine.manager, machine.id);
     const reading = this.machineReadings.get(key);
     if (!reading) return -1;
-    const sys = Object.keys(reading.system).length ? reading.system : Wire.object(machine.data(), 'system');
+    const sys = Object.keys(reading.system).length ? reading.system : Wire.object(machine.readData(), 'system');
     const cores = Wire.number(sys, 'cores');
     const loadVal = Wire.number(reading.latest, 'load', -1);
     if (cores <= 0 || loadVal < 0 || !Number.isFinite(loadVal)) return -1;
@@ -850,7 +897,7 @@ export struct FoldInspectorPanel {
     if (!machineOnline(machine)) return [];
     const key = machineKey(machine.group, machine.manager, machine.id);
     const reading = this.machineReadings.get(key);
-    const sys = reading && Object.keys(reading.system).length ? reading.system : Wire.object(machine.data(), 'system');
+    const sys = reading && Object.keys(reading.system).length ? reading.system : Wire.object(machine.readData(), 'system');
     return machineAlerts(reading, sys);
   }
 
@@ -860,8 +907,8 @@ export struct FoldInspectorPanel {
       const bAlerts = this.machineAlertsFor(b);
       const aKey = machineKey(a.group, a.manager, a.id);
       const bKey = machineKey(b.group, b.manager, b.id);
-      const aPriority = machineConcern(a.data(), machineOnline(a), aAlerts, this.machineSummary(a).needsYou, this.machineReadings.get(aKey)?.latest);
-      const bPriority = machineConcern(b.data(), machineOnline(b), bAlerts, this.machineSummary(b).needsYou, this.machineReadings.get(bKey)?.latest);
+      const aPriority = machineConcern(a.readData(), machineOnline(a), aAlerts, this.machineSummary(a).needsYou, this.machineReadings.get(aKey)?.latest);
+      const bPriority = machineConcern(b.readData(), machineOnline(b), bAlerts, this.machineSummary(b).needsYou, this.machineReadings.get(bKey)?.latest);
       return aPriority - bPriority;
     });
   }
@@ -912,9 +959,10 @@ export struct FoldInspectorPanel {
   private machineHardwareCaption(machine: ResourceRow): string {
     const key = machineKey(machine.group, machine.manager, machine.id);
     const reading = this.machineReadings.get(key);
-    const rawSystem = Wire.object(machine.data(), 'system');
+    const machineData = machine.readData();
+    const rawSystem = Wire.object(machineData, 'system');
     const sys = reading && Object.keys(reading.system).length ? reading.system : rawSystem;
-    const osLabel = Wire.text(sys, 'name') || Wire.text(machine.data(), 'os') || osFamily(sys, Wire.text(machine.data(), 'os'));
+    const osLabel = Wire.text(sys, 'name') || Wire.text(machineData, 'os') || osFamily(sys, Wire.text(machineData, 'os'));
     const cores = Wire.number(sys, 'cores');
     const cpuVal = reading ? Wire.number(reading.latest, 'cpu', -1) : -1;
     return [osLabel, cores > 0 ? String(cores) + 'c' : '', cpuVal >= 0 ? 'CPU ' + machinePercent(cpuVal) : ''].filter((v: string) => !!v).join(' · ');
@@ -925,6 +973,8 @@ export struct FoldInspectorPanel {
       WorkingArcSpinner({ diameter: 14, tint: Colors.working, surface: Color.Transparent, showCoreDot: true })
     } else if (state === 'needs_you') {
       NeedsYouPulseDot({ dotSize: 8, tint: Colors.needs, surface: Colors.surface, bordered: false })
+    } else if (state === 'error') {
+      Circle().width(8).height(8).fill(Colors.danger)
     } else if (state === 'unread') {
       Circle().width(8).height(8).fill(Colors.unread)
     } else {
@@ -2105,8 +2155,24 @@ export struct FoldInspectorPanel {
 
   @Builder splitterHandle() {
     Stack({ alignContent: Alignment.Center }) {
+      Row() {
+        Row()
+          .layoutWeight(1)
+          .height('100%')
+          .backgroundColor(this.splitterDragging ? Colors.selection : Color.Transparent)
+        Row()
+          .layoutWeight(1)
+          .height('100%')
+          .backgroundColor(this.splitterDragging ? Colors.selection : Colors.grouped)
+      }
+      .width('100%')
+      .height('100%')
+      .hitTestBehavior(HitTestMode.None)
+      .accessibilityLevel('no')
+
       Divider()
         .vertical(true)
+        .width(this.splitterDragging ? 2 : Tokens.divider)
         .strokeWidth(this.splitterDragging ? 2 : Tokens.divider)
         .color(this.splitterDragging ? Colors.link : Colors.divider)
         .height('100%')
@@ -2122,7 +2188,7 @@ export struct FoldInspectorPanel {
     }
     .width(INSPECTOR_SPLITTER_HIT_VP)
     .height('100%')
-    .backgroundColor(this.splitterDragging ? Colors.selection : Color.Transparent)
+    .backgroundColor(Color.Transparent)
     .accessibilityText(tr('workstation_splitter_label'))
     .accessibilityDescription(tr(this.isMaximized ? 'workstation_restore_pane' : 'workstation_maximize_pane'))
     .gesture(
@@ -2295,6 +2361,7 @@ export struct FoldInspectorPanel {
               Haptics.tap();
               this.onOpenShortcutsHud();
             })
+            .visibility(!this.isCompactPane && this.env.fontScale < 1.3 ? Visibility.Visible : Visibility.None)
             .id('fold.inspector.shortcuts')
           }
           Button({ type: ButtonType.Circle }) {

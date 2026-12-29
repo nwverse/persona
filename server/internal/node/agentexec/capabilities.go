@@ -54,6 +54,8 @@ const (
 	InterruptCancelling
 	// InterruptSettled: the turn has ended.
 	InterruptSettled
+	// InterruptNotRunning: no turn was running, so the owner did nothing.
+	InterruptNotRunning
 )
 
 // InterruptRequest says who asked for an interrupt. The zero value is a program that gives no source or reason.
@@ -76,10 +78,6 @@ type Discoverer interface {
 
 type HistoryReader interface {
 	ReadHistory(context.Context, proto.ItemsWindowRequest) (proto.ItemsWindow, error)
-}
-
-type ModelCatalog interface {
-	Models(context.Context, LaunchPlan) (proto.LauncherModels, error)
 }
 
 type UsageReader interface {

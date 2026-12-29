@@ -22,10 +22,12 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -376,13 +378,14 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 		start.beforeFirstMessage(ctx, pane)
 		// Typed once, then checked in the background until the agent is seen taking it (workagent_first.go, #11345).
 		if err := n.workAgentFirst(ctx, pane, id, herdrName, prompt); err != nil {
-			if _, ok := engineHistoryOf(ctx); ok && !maybeDelivered(err) {
-				n.state.setEngineHistory(id, nil)
+			if _, ok := modelswitch.EngineHistoryOf(ctx); ok && !maybeDelivered(err) {
+				n.state.transferEngineHistory(id, nil)
 			}
 			return nil, fmt.Errorf("send first message: %w", err)
 		}
 	}
-	session := n.sessionFor(id, agent)
+	var session *proto.Session
+	panes.WriteCurrent(id, n.resolveAlias, func(id string) { session = n.sessionFor(id, agent) }) // the look may be the scan that names it
 	session.Agent = herdrName
 	if autoDegraded {
 		session.AutoDegraded = true
@@ -461,15 +464,12 @@ func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id
 	if len(startTitle) > 0 {
 		title = startTitle[0]
 	}
-	st := sessionState{ModelSource: sourceproxy.SafeIfSet(sourceproxy.SourceFrom(ctx)), Pane: pane, Launcher: launcher, Cwd: cwd, Model: model, ModelEffort: effort, AppMode: mode, StartTitle: title, StartedAt: time.Now().UTC()}
-	if legs, ok := engineHistoryOf(ctx); ok {
-		st.EngineHistory = legs
-	}
-	id = n.putAgentState(ctx, launch, id, st)
+	id = n.state.startWorkAgent(ctx, id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, model, effort, mode, title, sourceproxy.SafeIfSet(sourceproxy.SourceFrom(ctx)))
 	n.bindPane(pane, id)
 	n.namePersonaTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
-	n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, Effort: effort, Mode: mode, ID: id})
-	return id
+	return panes.WriteCurrent(id, n.resolveAlias, func(id string) {
+		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, Effort: effort, Mode: mode, ID: id})
+	})
 }
 
 // workAgentRegisterWait bounds how long a start waits for herdr to report the work agent in its pane. A slow Windows
@@ -721,7 +721,7 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 			},
 			OnceID:      opts.OnceID,
 			Steer:       opts.Steer,
-			EchoSession: msg.EchoSession,
+			EchoSession: wireids.SessionID(msg.EchoSession),
 			Source:      msg.Source,
 		})
 		if err != nil {
@@ -819,7 +819,7 @@ func (o agyPaneOwner) Send(ctx context.Context, b agentexec.Binding, req agentex
 				beforeQueued = len(nodekit.ParseAgyQueuedLines(screen))
 			}
 		}
-		if req.EchoSession != "" && req.EchoSession != agyAgent+"-"+n.agyConversation(id, a.PaneID) {
+		if req.EchoSession != "" && string(req.EchoSession) != agyAgent+"-"+n.agyConversation(id, a.PaneID) {
 			return refusal(proto.CodeStaleRoute, i18n.T(i18n.From(ctx), "rpc-errors.agent_stopped"), map[string]any{"delivered": "none"})
 		}
 		if err := n.promptWorkAgent(ctx, id, a.PaneID, text, beforeScreen); err != nil {
@@ -833,7 +833,7 @@ func (o agyPaneOwner) Send(ctx context.Context, b agentexec.Binding, req agentex
 	clientMsgID := string(req.ClientMsgID)
 	if clientMsgID != "" && !nodeassistant.IsSyntheticSegmentMsgID(clientMsgID) {
 		after := n.agyEchoBase(id, a.PaneID)
-		if err := n.sendWithEcho(cmp.Or(req.EchoSession, id), clientMsgID, rawText, len(req.Images), after, req.Source, nil, send); err != nil {
+		if err := n.sendWithEcho(cmp.Or(string(req.EchoSession), id), clientMsgID, rawText, len(req.Images), after, req.Source, nil, send); err != nil {
 			return agentexec.SendAnswer{}, err
 		}
 	} else if err := send(); err != nil {

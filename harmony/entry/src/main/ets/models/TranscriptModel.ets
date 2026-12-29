@@ -8,7 +8,7 @@ import type { Request } from '../core/rustcore/WireTypes';
 import { ConversationPlanReplay, samePlanSummary } from '../core/ConversationPlan';
 import type { ConversationPlan } from '../core/ConversationPlan';
 import type { TailBranchSummary } from '../core/RewindEdit';
-import { parseTailBranches } from '../core/RewindEdit';
+import { currentEditBranches, parseTailBranches } from '../core/RewindEdit';
 import { HubRepository, segment } from './HubRepository';
 import { ResourceRow, Wire } from './Wire';
 import { LocalStore } from '../platform/LocalStore';
@@ -1445,7 +1445,7 @@ export class TranscriptModel {
       this.persistTimer = -1;
     }
   }
-  private writeSnapshotPayload(payload: string, sequence: number): Promise<void> {
+  private writeSnapshotPayload(payload: string, sequence: number, live: () => boolean = (): boolean => true): Promise<void> {
     if (sequence !== this.persistSequence) return Promise.resolve();
     if (payload === this.lastPersistedPayload) return Promise.resolve();
     this.lastPersistedPayload = '';
@@ -1462,14 +1462,14 @@ export class TranscriptModel {
       ? this.local.put(fullKey, payload, epoch)
       : this.local.put(fullKey, payload);
     return writePromise.then(() => {
-      if (sequence === this.persistSequence) {
+      if (live() && sequence === this.persistSequence) {
         this.lastPersistedPayload = payload;
         if (cacheable && (!hasEpoch || this.local.accepts(fullKey, epoch))) {
           this.memoryCache().set(this.key, payload);
         }
       }
     }, (error: Error) => {
-      if (sequence === this.persistSequence) {
+      if (live() && sequence === this.persistSequence) {
         this.persistDirty = true;
         this.cachedStamp = '';
         if (this.active) this.failure(error);
@@ -1491,18 +1491,21 @@ export class TranscriptModel {
       foldMode: this.currentFoldModeKey()
     };
     const packer = TranscriptModel.snapshotPacker;
+    const cache = this.memoryCache(), writer = cache.beginWrite(this.key);
+    const publish = (payload: string): Promise<void> => writer.submit(
+      (): Promise<void> => this.writeSnapshotPayload(payload, sequence, (): boolean => writer.live));
     let operation: Promise<void>;
     if (packer) {
       operation = packer(snapshot).then(
-        (payload: string): Promise<void> => this.writeSnapshotPayload(payload, sequence),
-        (): Promise<void> => this.writeSnapshotPayload(boundedTranscriptCache(snapshot), sequence)
+        publish,
+        (): Promise<void> => writer.live ? publish(boundedTranscriptCache(snapshot)) : Promise.resolve()
       );
     } else {
       const payload = boundedTranscriptCache(snapshot);
-      operation = this.writeSnapshotPayload(payload, sequence);
+      operation = publish(payload);
     }
-    this.pendingPersist = operation;
-    return operation;
+    this.pendingPersist = operation.finally((): void => cache.endWrite(this.key, writer));
+    return this.pendingPersist;
   }
   private emit(immediate: boolean = true, allowUnanchoredPersist: boolean = false): void {
     if (!this.active) return;
@@ -1513,6 +1516,9 @@ export class TranscriptModel {
       this.publishedVersion = ver;
     }
     if ((this.liveText || this.pacer.pendingText(this.deltaPacerKey()) !== undefined) && this.previewLanded()) this.clearPreview();
+    // Use the merged transcript. A delta omits the anchor and may replay
+    // old rows, so the delta by itself cannot validate or retire an edit.
+    this.latestTailBranches = currentEditBranches(this.publishedItems, this.latestTailBranches);
     this.publish(this.publishedItems, this.currentHasMore() === true, this.historyReady);
     if (!this.liveSubscription) return; // The visible chat owns its cache and WebSocket subscription.
     if (this.deferringCatchupPersist || this.pendingAuthoritativeReplace || ((!this._anchored || this._partial) && !allowUnanchoredPersist)) return; // Never persist unanchored, fallback, mismatched-mode, or mid-catch-up views.

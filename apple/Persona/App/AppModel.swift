@@ -159,7 +159,8 @@ final class AppModel {
             return machineStore
         }
         set {
-            if Self.sameApartFromHeartbeat(newValue, machineStore) {
+            let heartbeatOnly = Self.sameApartFromHeartbeat(newValue, machineStore)
+            if heartbeatOnly {
                 if newValue != machineStore { machineHeartbeat &+= 1 }
                 machineStore = newValue
             } else {
@@ -171,7 +172,7 @@ final class AppModel {
             linkSwitches.reconcile(machineStore)
             let choices = machineStore.map(MachineChoice.init)
             if choices != machineChoices { machineChoices = choices }
-            saveSnapshot()
+            if !heartbeatOnly { saveSnapshot() }
         }
     }
     @ObservationIgnored private var machineStore: [Machine] = []
@@ -216,12 +217,19 @@ final class AppModel {
     /// Every machine's sessions as the hub sent them, side sessions too. The lists and every count read `allSessions`,
     /// where a side session is folded into its parent's chat (`sessionsChanged`); a session's own page looks it up by key.
     private(set) var sessionsByMachine: [MachineRef: [Session]] = [:] {
-        didSet { sessionsChanged() }
+        didSet { sessionsChanged(from: oldValue) }
     }
+
+    #if DEBUG
+    @ObservationIgnored var sessionsChangedFastPathCount = 0
+    #endif
 
     /// What follows a change of the lists, the one place they land: folded once (`SideFold`, #7944; never in a view's
     /// body, docs/apple/performance.md P4/P5), then the index, the cells the views watch, the counts and the snapshot.
-    private func sessionsChanged() {
+    private func sessionsChanged(from previous: [MachineRef: [Session]]? = nil) {
+        if let previous, trySessionsChangedFastPath(from: previous) {
+            return
+        }
         var raw = sessionsByMachine.values.flatMap { $0 }
         var groups = Set(links.lazy.filter(\.foldsSides).map(\.group))
         #if DEBUG
@@ -247,7 +255,7 @@ final class AppModel {
         let fold = SideFold.fold(raw, groups: groups)
         sideFoldGroups = groups
         sideFold = fold
-        allSessions = fold.listed
+        if fold.listed != allSessions { allSessions = fold.listed }
         sessionsNow = allSessions
         let going = DockAgent.going(scoped(allSessions))
         if going != goingAgents { goingAgents = going }
@@ -280,6 +288,9 @@ final class AppModel {
             if let row = sessionIndex[key], row.isArchivedAgent || row.unlisted { index[key] = row }
         }
         sessionIndex = index
+        if !interactions.isEmpty || !interactionsBySession.isEmpty {
+            refreshInteractionCells()
+        }
         #if os(iOS)
         if let replySpeech { replySpeech.sessionChanged(index[replySpeech.key]) }
         #endif
@@ -313,6 +324,63 @@ final class AppModel {
         resolveProvisionalChat()
     }
 
+    /// O(1) fast path when `sessionsByMachine` is unchanged or only a single non-assistant, non-side session changed
+    /// tick/preview fields (`rev`, `updatedAt`, `lastText`, `activityAt`) without affecting folds, dock pills, badges,
+    /// assistant lists, or watched spaces. Falls back to full `sessionsChanged()` for any structural or state edit.
+    private func trySessionsChangedFastPath(from previous: [MachineRef: [Session]]) -> Bool {
+        let currentGroups = Set(links.lazy.filter(\.foldsSides).map(\.group))
+        guard currentGroups == sideFoldGroups else { return false }
+        switch SessionIncrementalUpdate.classify(from: previous, to: sessionsByMachine, foldsSidesGroups: currentGroups) {
+        case .unchanged:
+            #if DEBUG
+            sessionsChangedFastPathCount += 1
+            #endif
+            return true
+        case .singleUpdate(let old, let new):
+            let key = new.key
+            guard sessionIndex[key] != nil else { return false }
+            // Folded parents carry rolled-up side state, pending count, children rollup, and newest-side timestamp
+            // in `allSessions`; never overwrite a folded row with a raw hub session on the O(1) fast path.
+            if sideFold.rollups[key] != nil || sideFold.sides[key] != nil || sideFold.unreadSummaries[key] != nil
+                || (old.children?.sides ?? 0) > 0 || (new.children?.sides ?? 0) > 0 {
+                return false
+            }
+            let oldParent = ChildSessions.parentKey(old)
+            let newParent = ChildSessions.parentKey(new)
+            guard oldParent == newParent else { return false }
+            sessionIndex[key] = new
+            chats[key]?.updateSendFeedback(new, previous: old)
+            if let listedIdx = allSessions.firstIndex(where: { $0.key == key }) {
+                if allSessions[listedIdx] != new {
+                    allSessions[listedIdx] = new
+                }
+                sessionsNow = allSessions
+            }
+            if let parent = newParent, childFoldCells[parent] != nil {
+                refreshChildFold(parent)
+            }
+            if childFoldCells[key] != nil {
+                refreshChildFold(key)
+            }
+            if ultracodeAsks[key] != nil {
+                dropSpentUltracodeAsks()
+            }
+            #if os(iOS)
+            if let replySpeech, replySpeech.key == key { replySpeech.sessionChanged(new) }
+            #endif
+            if let cell = sessionLineCells[key], !Session.sameApartFromTicks(cell.value, new) {
+                cell.value = new
+            }
+            saveSnapshot()
+            #if DEBUG
+            sessionsChangedFastPathCount += 1
+            #endif
+            return true
+        case .fullRebuild:
+            return false
+        }
+    }
+
     /// The lists are folded again when a hub's hello says it folds side sessions now, or no longer.
     func refoldSides() {
         if Set(links.lazy.filter(\.foldsSides).map(\.group)) != sideFoldGroups { sessionsChanged() }
@@ -331,9 +399,11 @@ final class AppModel {
 
     /// A parent's side sessions, for views about it (its chat's chip, ⋯ and sheet).
     func sides(of key: SessionKey) -> SideSessions {
+        touchCell(key, in: &sideCellUse)
         if let cell = sideCells[key] { return cell.value }
         let cell = SidesCell(SideSessions(sideFold, parent: key))
         sideCells[key] = cell
+        trimSessionKeyedCellsIfNeeded(&sideCells, uses: &sideCellUse, keeping: key)
         return cell.value
     }
 
@@ -383,6 +453,23 @@ final class AppModel {
     /// tabs changes as they show it. They read `allSessions` through `siblings(of:)`, so every push about any agent on
     /// any machine drew the open chat again, and each call went through all the agents and sorted them.
     @ObservationIgnored private var spaceCells: [String: SpaceCell] = [:]
+    /// One observable cell per session whose pending interactions a view reads (`interactions(for:)`): cards arriving or
+    /// settling for other sessions leave this cell untouched and avoid O(N log N) sorting in view `body` reads.
+    @ObservationIgnored private var interactionCells: [SessionKey: InteractionCell] = [:]
+    /// Pending interactions grouped per session (direct, folded request home, and folded side) and sorted once per change.
+    @ObservationIgnored private var interactionsBySession: [SessionKey: [Interaction]] = [:]
+    /// Maximum entries kept per observation cell dictionary for inactive keys before LRU eviction runs.
+    /// Active sessions (open, visible, subscribed, retained chats, or sessions with pending cards) are never evicted.
+    static let maxCachedCells = 256
+    @ObservationIgnored var cellCacheLimit = AppModel.maxCachedCells
+    @ObservationIgnored private var cellTouchTick: UInt64 = 0
+    @ObservationIgnored private var sessionCellUse: [SessionKey: UInt64] = [:]
+    @ObservationIgnored private var sessionLineCellUse: [SessionKey: UInt64] = [:]
+    @ObservationIgnored private var sideCellUse: [SessionKey: UInt64] = [:]
+    @ObservationIgnored private var workflowCellUse: [WorkflowCallKey: UInt64] = [:]
+    @ObservationIgnored private var spaceCellUse: [String: UInt64] = [:]
+    @ObservationIgnored private var childFoldCellUse: [SessionKey: UInt64] = [:]
+    @ObservationIgnored private var interactionCellUse: [SessionKey: UInt64] = [:]
     /// Pending interactions by `uid` (the hub's id, with the group for another group).
     private(set) var interactions: [String: Interaction] = [:] {
         didSet {
@@ -391,6 +478,7 @@ final class AppModel {
                 answerDeliveryChangedAt[uid] = nil
                 interactionSourceObservedAt[uid] = nil
             }
+            refreshInteractionCells()
             saveSnapshot(); countBadges(); withdrawSettled(settled)
             PermissionDiff.prewarm(interactions.lazy.filter { oldValue[$0.key] == nil }.map(\.value))
             lookUpCardSessions()
@@ -619,6 +707,7 @@ final class AppModel {
         machines = []
         sessionsByMachine = [:]
         interactions = [:]
+        clearAllCells()
     }
     #endif
     /// Cards being answered, and whether the hub ended them meanwhile: a failed answer puts back only the ones it did not.
@@ -758,7 +847,12 @@ final class AppModel {
     /// Remembered across launches together with the open dev chat (restoreChat), so a relaunch lands where you were.
     var selectedTab: AppTab = .assistant {
         didSet {
-            if !usesPhoneChats { placeDefaults.set(selectedTab.rawValue, forKey: "app.tab") }
+            if !usesPhoneChats {
+                let next = selectedTab.rawValue
+                if placeDefaults.string(forKey: "app.tab") != next {
+                    placeDefaults.set(next, forKey: "app.tab")
+                }
+            }
             DevMode.shared.tab(selectedTab) // the screen in front, while Developing Persona records (#9460)
             #if DEBUG
             ShellTrace.shared.note("tab \(oldValue)->\(selectedTab)")
@@ -795,10 +889,16 @@ final class AppModel {
     }
 
     /// The dev chat that was open; saved when a chat opens, cleared when going back to the list.
-    static func rememberChat(_ key: SessionKey?) {
-        rememberedChat = key?.path
-        if let key { UserDefaults.standard.set(key.path, forKey: "dev.openChat") }
-        else { UserDefaults.standard.removeObject(forKey: "dev.openChat") }
+    static func rememberChat(_ key: SessionKey?, defaults: UserDefaults = .standard) {
+        let next = key?.path
+        rememberedChat = next
+        if let next {
+            if defaults.string(forKey: "dev.openChat") != next {
+                defaults.set(next, forKey: "dev.openChat")
+            }
+        } else if defaults.object(forKey: "dev.openChat") != nil {
+            defaults.removeObject(forKey: "dev.openChat")
+        }
     }
     /// The chat a rebuilt list opens again (ChatsView): what the launch had (`dev.openChat`), then what rememberChat
     /// says. Kept here, not read back from UserDefaults: a launch argument of that name cannot be removed, and the
@@ -1008,7 +1108,12 @@ final class AppModel {
             #if os(iOS)
             if usesPhoneChats { phoneChats.selected(newValue, in: self) }
             #endif
-            if !usesPhoneChats { placeDefaults.set(newValue?.path ?? "", forKey: "assistant.current") }
+            if !usesPhoneChats {
+                let next = newValue?.path ?? ""
+                if placeDefaults.string(forKey: "assistant.current") != next {
+                    placeDefaults.set(next, forKey: "assistant.current")
+                }
+            }
             #if DEBUG
             if newValue != old {
                 let name = { (k: SessionKey?) in k == nil ? "none" : k == self.assistantMain ? "main" : "other" }
@@ -1110,6 +1215,10 @@ final class AppModel {
     #endif
     /// A background wake can connect a socket without starting foreground route rechecks.
     @ObservationIgnored var routesInForeground = false
+    /// When `suspendLinks()` ran and what network path generation was active, so short same-path foreground
+    /// switches preserve `routeBackoff` instead of re-probing unreachable LAN candidates immediately.
+    @ObservationIgnored var linksSuspendedAt: ContinuousClock.Instant?
+    @ObservationIgnored var linksSuspendedPathGeneration: Int?
     /// Active background wake leases (silent push, HealthKit workout wake); suspending links while
     /// another lease is held would cut short an in-flight background tool call.
     @ObservationIgnored var backgroundWakeLeases: Set<UUID> = []
@@ -1183,17 +1292,24 @@ final class AppModel {
     /// `personas`: a store of its own (tests: a folder and defaults of their own); the app's otherwise.
     init(stateFolder: URL? = nil, personas store: PersonaStore? = nil,
          readHubRegistry: @escaping () -> HubStore.Loaded = { HubStore.read() }, hubSelectionDefaults: UserDefaults = .standard,
-         homeDefaults: UserDefaults? = AppModel.savedPlace) {
+         homeDefaults: UserDefaults? = AppModel.savedPlace,
+         deferBootDraftsLoad: Bool = false) {
+        let launchInitStart = stateFolder == nil ? Date() : nil
+        defer {
+            if let launchInitStart { SDKTelemetry.noteAppModelInit(start: launchInitStart, end: Date()) }
+        }
         self.stateFolder = stateFolder
-        // The composer's saved state (drafts, quotes, comments) defaults to the app's own folder, read before this
-        // ran. A model with a folder of its own (tests, #24231) reads and writes only that one, so two models never
-        // meet in the app's file: a draft one test leaves behind is not another's starting composer.
-        if stateFolder != nil {
+        // Composer saved state (drafts, quotes, comments): read once per launch (never twice via stored property
+        // initializers). Tests with an isolated `stateFolder` (#24231) load synchronously once unless exercising
+        // `deferBootDraftsLoad`; production app boot loads once off the main thread via `CacheWrites` and merges
+        // without overwriting any draft typed early.
+        if stateFolder != nil, !deferBootDraftsLoad {
             let saved = (Self.savedDrafts(in: stateFolder), Self.savedContexts(in: stateFolder), Self.savedComments(in: stateFolder))
             draftStorage = saved.0
             composerContexts = saved.1
             composerComments = saved.2
             draftMarks = Self.marks(saved.0, saved.1, saved.2)
+            bootDraftsLoaded = true
         }
         navigationCounts = NavigationCounts(folder: stateFolder)
         self.readHubRegistry = readHubRegistry
@@ -1255,6 +1371,7 @@ final class AppModel {
             links = [makeLink("", .demo)]
         }
         if isPaired { restoreSaved() }
+        if stateFolder == nil { loadComposerDraftsAsync() }
         WatchSync.shared.configProvider = { [weak self] in self.flatMap { $0.watchConfigs().configs[""] ?? $0.watchConfigs().configs.values.first } }
         WatchSync.shared.configsProvider = { [weak self] in
             guard let self, !self.isDemo, !self.registry.hubs.isEmpty else { return nil }
@@ -1303,6 +1420,7 @@ final class AppModel {
                     self.flushSnapshot()
                     self.flushDraftCaches()
                     self.flushChatCaches()
+                    ChatTrace.shared.flush()
                     if self.stateFolder == nil { TodoStore.flushSharedCache() }
                     if name == UIApplication.didEnterBackgroundNotification {
                         AppDelegate.inBackground("disk-caches", done: {}) {
@@ -1321,6 +1439,10 @@ final class AppModel {
                     #endif
                 }
             }
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { @Sendable [weak self] _ in
+            ChatPrewarmCache.shared.clear()
+            MainActor.assumeIsolated { self?.pruneInactiveCells() }
         }
         #if os(iOS)
         HomeWidgetWriter.shared.source = { [weak self] in self?.homeSnapshotSource() }
@@ -2081,7 +2203,9 @@ final class AppModel {
 
     /// Out of Demo Mode (Sign Out or pairing): what it showed goes with it.
     private func leaveDemo() {
-        UserDefaults.standard.set(false, forKey: Self.demoKey)
+        if UserDefaults.standard.bool(forKey: Self.demoKey) {
+            UserDefaults.standard.set(false, forKey: Self.demoKey)
+        }
         for link in links { link.live.disconnect() }
         links = []
         applyPersonaPalette()
@@ -2102,6 +2226,7 @@ final class AppModel {
         sessionLists.forget()
         pendingSessions = [:]
         interactions = [:]
+        clearAllCells()
         // Pairing a real hub after Demo Mode must not reuse a same-scoped demo signature.
         lastAssistantLauncherSignature = nil
         lastAssistantLauncherInvalidation = nil
@@ -2211,6 +2336,7 @@ final class AppModel {
         echoed = [:]
         subscribers = [:]
         shown = []
+        clearAllCells()
         // What was picked for a next message goes with the hubs it was for (#2626), Health's reports too (#2836).
         heldAttachments = [:]
         starterDrafts = [:]
@@ -2267,9 +2393,11 @@ final class AppModel {
     /// One session, for views about it: its `rev`, `updatedAt` and last line may be older than the list's
     /// (`SessionCell`). An action that sends what the session is now reads `latest(_:)`.
     func session(_ key: SessionKey) -> Session? {
+        touchCell(key, in: &sessionCellUse)
         if let cell = sessionCells[key] { return cell.value }
         let cell = SessionCell(sessionIndex[key])
         sessionCells[key] = cell
+        trimSessionKeyedCellsIfNeeded(&sessionCells, uses: &sessionCellUse, keeping: key)
         return cell.value
     }
 
@@ -2304,9 +2432,11 @@ final class AppModel {
     /// when its last line or step changes; only `rev` and `updatedAt` may be older than the list's. `session(_:)` leaves
     /// those out on purpose, and a task card reading it kept an agent's line of minutes ago until its state changed.
     func sessionWithLine(_ key: SessionKey) -> Session? {
+        touchCell(key, in: &sessionLineCellUse)
         if let cell = sessionLineCells[key] { return cell.value }
         let cell = SessionCell(sessionIndex[key])
         sessionLineCells[key] = cell
+        trimSessionKeyedCellsIfNeeded(&sessionLineCells, uses: &sessionLineCellUse, keeping: key)
         return cell.value
     }
 
@@ -2319,9 +2449,11 @@ final class AppModel {
     /// with the rest of the session nor its other runs.
     func workflow(_ key: SessionKey, call: String) -> WorkflowRun? {
         let k = WorkflowCallKey(session: key, call: call)
+        touchCell(k, in: &workflowCellUse)
         if let cell = workflowCells[k] { return cell.value }
         let cell = WorkflowCell(sessionIndex[key]?.workflows?.first { $0.toolUseID == call })
         workflowCells[k] = cell
+        trimWorkflowCellsIfNeeded(keeping: k)
         return cell.value
     }
 
@@ -3570,22 +3702,59 @@ final class AppModel {
     }
 
     func interactions(for key: SessionKey) -> [Interaction] {
-        pendingInteractions.filter { showsInteraction($0, in: key) }
+        touchCell(key, in: &interactionCellUse)
+        if let cell = interactionCells[key] { return cell.value }
+        let cell = InteractionCell(interactionsBySession[key] ?? [])
+        interactionCells[key] = cell
+        trimSessionKeyedCellsIfNeeded(&interactionCells, uses: &interactionCellUse, keeping: key)
+        return cell.value
     }
 
-    private func showsInteraction(_ ix: Interaction, in key: SessionKey) -> Bool {
-        if ix.sessionKey == key { return true }
-        // Folded cards can also appear on their parent or in their side session.
-        let matchesSide = ix.group == key.group && ix.machineID == key.machineID && ix.foldedSide == key.sessionID
-        return (ix.requestHomeKey == key || matchesSide) && session(key) != nil
+    private func refreshInteractionCells() {
+        if interactions.isEmpty {
+            if !interactionsBySession.isEmpty { interactionsBySession = [:] }
+            for cell in interactionCells.values where !cell.value.isEmpty {
+                cell.value = []
+            }
+            return
+        }
+        let sorted = interactions.values.sorted {
+            let a = $0.createdAt ?? .distantPast
+            let b = $1.createdAt ?? .distantPast
+            if a != b { return a < b }
+            return $0.uid < $1.uid
+        }
+        var grouped: [SessionKey: [Interaction]] = [:]
+        grouped.reserveCapacity(sorted.count)
+        for ix in sorted {
+            grouped[ix.sessionKey, default: []].append(ix)
+            // Folded cards can also appear on their parent or in their side session when that session is present.
+            let home = ix.requestHomeKey
+            if home != ix.sessionKey, sessionIndex[home] != nil {
+                grouped[home, default: []].append(ix)
+            }
+            if let sideID = ix.foldedSide {
+                let sideKey = SessionKey(group: ix.group, machineID: ix.machineID, sessionID: sideID)
+                if sideKey != ix.sessionKey, sideKey != home, sessionIndex[sideKey] != nil {
+                    grouped[sideKey, default: []].append(ix)
+                }
+            }
+        }
+        interactionsBySession = grouped
+        for (key, cell) in interactionCells {
+            let next = grouped[key] ?? []
+            if cell.value != next { cell.value = next }
+        }
     }
 
     /// Folded children of an open session. One cell per parent, filled when the lists land: a view reads that cell,
     /// not every agent (`sessionsNow` and `childIndex.knownNow` are not watched).
     func childRows(_ parent: SessionKey) -> [Session] {
+        touchCell(parent, in: &childFoldCellUse)
         if let cell = childFoldCells[parent] { return cell.rows }
         let cell = ChildFoldCell(foldedChildren(parent))
         childFoldCells[parent] = cell
+        trimSessionKeyedCellsIfNeeded(&childFoldCells, uses: &childFoldCellUse, keeping: parent)
         return cell.rows
     }
 
@@ -3639,7 +3808,11 @@ final class AppModel {
     }
 
     private func publishSessionDetail(_ row: Session?, for key: SessionKey) {
+        let hadRow = sessionIndex[key] != nil
         sessionIndex[key] = row
+        if (row != nil) != hadRow, !interactions.isEmpty || !interactionsBySession.isEmpty {
+            refreshInteractionCells()
+        }
         if let cell = sessionCells[key], !Session.sameForItsPage(cell.value, row) { cell.value = row }
         if let cell = sessionLineCells[key], !Session.sameApartFromTicks(cell.value, row) { cell.value = row }
     }
@@ -5645,6 +5818,14 @@ final class AppModel {
         if openChat == key { openChat = nil }
         if Self.rememberedChat == key.path { Self.rememberChat(nil) }
         if composerFocus == key { composerFocus = nil }
+        if !bootDraftsLoaded {
+            bootDraftsTouched.insert(key)
+            bootContextsTouched.insert(key)
+            bootCommentsTouched.insert(key)
+            pendingBootDraftsSave = true
+            pendingBootContextsSave = true
+            pendingBootCommentsSave = true
+        }
         if drafts[key] != nil { drafts[key] = nil }
         if composerContexts[key] != nil { composerContexts[key] = nil }
         if composerComments[key] != nil { composerComments[key] = nil }
@@ -6133,6 +6314,8 @@ final class AppModel {
             larkChanged(conversations, settingsChanged: settingsChanged, account: account.flatMap { Int($0) }, source: source, isHub: isHub, group: group)
         case .agents(let ids):
             if isHub { PersonalAgentSync.shared.received(ids) }
+        case .agentsPrefs:
+            if isHub { PersonalAgentSync.shared.receivedPrefs() }
         case .inbox:
             if isHub { InboxStore.shared.pushed() }
         case .todos:
@@ -6511,6 +6694,7 @@ final class AppModel {
         case .lark: "lark"
         case .messaging: "messaging"
         case .agents: "agents"
+        case .agentsPrefs: "agents.prefs"
         case .inbox: "inbox"
         case .todos: "todos"
         case .savedPrompts: "assistant_saved_prompts"
@@ -6856,15 +7040,28 @@ final class AppModel {
     /// Unsent composer text per chat (also where an edited queued message lands); kept across launches.
     /// Backed by unobserved storage plus per-conversation `ComposerDraftState` cells so typing in one chat
     /// never triggers full-dictionary observation or full `draftMarks` scans (#32101).
-    @ObservationIgnored private var draftStorage: [SessionKey: String] = AppModel.savedDrafts()
+    @ObservationIgnored private var draftStorage: [SessionKey: String] = [:]
     @ObservationIgnored private var draftCells: [SessionKey: ComposerDraftState] = [:]
+    /// Keys written in memory before the async boot draft read lands, so disk state never overwrites early typing.
+    @ObservationIgnored var bootDraftsLoaded = false
+    @ObservationIgnored var pendingBootDraftsSave = false
+    @ObservationIgnored var pendingBootContextsSave = false
+    @ObservationIgnored var pendingBootCommentsSave = false
+    @ObservationIgnored private var mergingBootDrafts = false
+    @ObservationIgnored private var bootResetAllDrafts = false
+    @ObservationIgnored private var bootDraftsTouched: Set<SessionKey> = []
+    @ObservationIgnored private var bootContextsTouched: Set<SessionKey> = []
+    @ObservationIgnored private var bootCommentsTouched: Set<SessionKey> = []
+    @ObservationIgnored private var bootClearedGroups: Set<String> = []
     #if DEBUG
     @ObservationIgnored var fullDraftMarkScans = 0
+    @ObservationIgnored var onBootDraftsDiskReadForTests: (@Sendable (Bool) -> Void)?
     #endif
 
     var drafts: [SessionKey: String] {
         get { draftStorage }
         set {
+            if !bootDraftsLoaded { bootDraftsTouched.formUnion(newValue.keys); bootDraftsTouched.formUnion(draftStorage.keys) }
             draftStorage = newValue
             for (key, cell) in draftCells {
                 cell.sync(newValue[key] ?? "")
@@ -6885,6 +7082,12 @@ final class AppModel {
     #if os(iOS)
     /// Only on replacement of the account in a still-named group. The ordinary editing path stays per key.
     func takePhoneInputs(in group: String) -> PhoneChatResume.SavedInputs {
+        if !bootDraftsLoaded {
+            bootClearedGroups.insert(group)
+            pendingBootDraftsSave = true
+            pendingBootContextsSave = true
+            pendingBootCommentsSave = true
+        }
         let leaving = PhoneChatResume.SavedInputs(drafts: drafts.filter { $0.key.group == group },
                                                    contexts: composerContexts.filter { $0.key.group == group },
                                                    comments: composerComments.filter { $0.key.group == group })
@@ -6914,6 +7117,10 @@ final class AppModel {
     /// Hot-path single-key draft mutation: syncs only `key`'s cell, updates `draftMarks` in O(1),
     /// and coalesces disk persistence without scanning all drafts (#32101).
     func setDraft(_ text: String, for key: SessionKey) {
+        if !bootDraftsLoaded {
+            bootDraftsTouched.insert(key)
+            pendingBootDraftsSave = true
+        }
         #if os(iOS)
         phoneChats.noteTyping(in: key)
         #endif
@@ -6928,6 +7135,40 @@ final class AppModel {
         draftCells[key]?.sync(text)
         updateDraftMark(for: key)
         saveDrafts()
+    }
+
+    /// Updates composer contexts while recording explicit clears even before async boot draft load completes.
+    func setComposerContexts(_ refs: [ContextRef], for key: SessionKey) {
+        if !bootDraftsLoaded {
+            bootContextsTouched.insert(key)
+            pendingBootContextsSave = true
+        }
+        composerContexts[key] = refs.isEmpty ? nil : refs
+    }
+
+    /// Updates composer comments while recording explicit clears even before async boot draft load completes.
+    func setComposerComments(_ comments: [MessageComment], for key: SessionKey) {
+        if !bootDraftsLoaded {
+            bootCommentsTouched.insert(key)
+            pendingBootCommentsSave = true
+        }
+        composerComments[key] = comments.isEmpty ? nil : comments
+    }
+
+    /// Clears all persisted composer state immediately (e.g. `-openDraftsFresh`), superseding any pending async boot load.
+    func clearAllComposerDrafts() {
+        bootResetAllDrafts = true
+        bootDraftsLoaded = true
+        bootDraftsTouched.removeAll()
+        bootContextsTouched.removeAll()
+        bootCommentsTouched.removeAll()
+        bootClearedGroups.removeAll()
+        pendingBootDraftsSave = false
+        pendingBootContextsSave = false
+        pendingBootCommentsSave = false
+        drafts = [:]
+        composerContexts = [:]
+        composerComments = [:]
     }
 
     /// A child's unsent text belongs to the parent page. A parent that already has a draft keeps it.
@@ -7227,7 +7468,7 @@ final class AppModel {
             row.pendingSwitch != nil || row.switching == true || row.bypassPending ||
             row.compaction?.state == .running || compactionRequests[key] != nil || liveCompactionCells[key]?.value != nil ||
             row.undelivered?.contains(where: \.isBackgroundBlocked) == true ||
-            interactions.values.contains(where: { showsInteraction($0, in: key) }) {
+            !(interactionsBySession[key]?.isEmpty ?? true) {
             return false
         }
         guard row.state == .working, !row.backgroundWaiting, !row.backgroundWorking, row.ownQueuedCount == 0 else { return nil }
@@ -7663,12 +7904,14 @@ final class AppModel {
     /// pane order.
     func siblings(of key: SessionKey) -> [Session] {
         guard let s = session(key), let space = s.spaceKey else { return [] }
+        touchCell(space, in: &spaceCellUse)
         let cell: SpaceCell
         if let had = spaceCells[space] {
             cell = had
         } else {
             cell = SpaceCell(Self.liveBySpace(sessionsNow.filter { $0.spaceKey == space })[space] ?? [])
             spaceCells[space] = cell
+            trimSpaceCellsIfNeeded(keeping: space)
         }
         var tabs = cell.value
         // The open one wins its pane, over the latest the space keeps.
@@ -7845,6 +8088,11 @@ final class AppModel {
 
     /// What this device asked of a session's ultracode switch (`Ultracode.Ask`), until the session moved past it.
     private(set) var ultracodeAsks: [SessionKey: Ultracode.Ask] = [:]
+    #if DEBUG
+    func setUltracodeAskForTests(_ ask: Ultracode.Ask?, for key: SessionKey) {
+        ultracodeAsks[key] = ask
+    }
+    #endif
 
     /// The ask still in force for the session as its page draws it (`session(_:)`); nil once it moved past it.
     func ultracodeAsk(_ key: SessionKey) -> Ultracode.Ask? {
@@ -8615,6 +8863,7 @@ final class AppModel {
     /// At most one write a minute (#4684): about 390 KB on a hub with about 230 sessions, which change all the time. A
     /// cold start paints from it, and a minute-old copy paints as well; the app leaving writes what is waiting.
     @ObservationIgnored private let snapshotWriter = Throttle(gap: .seconds(60))
+    @ObservationIgnored private var isRestoringSnapshot = false
     /// Each group's default manager's Persona settings, kept for when its page shows again (`assistantConfig` is the page's
     /// of the moment).
     @ObservationIgnored var assistantByGroup: [String: APIClient.AssistantState] = [:]
@@ -8634,6 +8883,12 @@ final class AppModel {
     }
 
     private func restoreSnapshot() {
+        isRestoringSnapshot = true
+        defer { isRestoringSnapshot = false }
+        let launchSnapshotStart = stateFolder == nil ? Date() : nil
+        defer {
+            if let launchSnapshotStart { SDKTelemetry.noteSnapshotRestore(start: launchSnapshotStart, end: Date()) }
+        }
         var allMachines: [Machine] = [], allSessions: [Session] = [], allInteractions: [Interaction] = []
         // The immediate roster store is newer than the throttled snapshot and fills a group even when that group has no
         // snapshot yet (#42652). A legacy snapshot only supplies groups the dedicated store does not know.
@@ -8674,9 +8929,170 @@ final class AppModel {
         if usesPhoneChats { phoneChats.resume(phoneChatScope, in: self) }
         #endif
         followedScope = assistantScope // what was just restored was worked out for it
+        scheduleChatPrewarm()
         #if DEBUG || PERF_SIGNPOST
         if restoredAny { PerfTrace.event("Snapshot restored") }
         #endif
+    }
+
+    /// Prewarms disk caches + rows/blocks off the main actor for the most likely next-opened chats so switching
+    /// hits the LRU cache in O(1) without blocking the main thread or flashing an empty frame.
+    private func scheduleChatPrewarm() {
+        guard stateFolder == nil else { return }
+        var keys: [SessionKey] = []
+        var seen: Set<SessionKey> = Set(chats.keys)
+        func add(_ key: SessionKey?) {
+            guard let key, !seen.contains(key) else { return }
+            seen.insert(key)
+            keys.append(key)
+        }
+        add(openChat)
+        add(assistantCurrent)
+        let recent = allSessions
+            .filter { $0.deleted != true && $0.archived != true }
+            .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
+        for s in recent.prefix(12) { add(s.key) }
+        guard !keys.isEmpty else { return }
+        ChatPrewarmCache.shared.prewarm(Array(keys.prefix(12)), in: stateFolder)
+    }
+
+    /// Loads persisted drafts, contexts, and comments once off the main thread on production boot, merging into any
+    /// early edits/clears/group removals made before disk I/O finishes without overwriting untouched disk entries.
+    func loadComposerDraftsAsync() {
+        guard !bootDraftsLoaded else { return }
+        let folder = stateFolder
+        #if DEBUG
+        let onDiskRead = onBootDraftsDiskReadForTests
+        #endif
+        CacheWrites.enqueue { [weak self] in
+            #if DEBUG
+            onDiskRead?(Thread.isMainThread)
+            #endif
+            let drafts = AppModel.savedDrafts(in: folder)
+            let contexts = AppModel.savedContexts(in: folder)
+            let comments = AppModel.savedComments(in: folder)
+            Task { @MainActor [weak self] in
+                self?.applyLoadedComposerDrafts(drafts: drafts, contexts: contexts, comments: comments)
+            }
+        }
+    }
+
+    /// Snapshots early in-memory composer edits/tombstones on `@MainActor` and performs the disk read, merge,
+    /// and atomic write in-place on the serial `CacheWrites` queue (zero `@MainActor` disk I/O, FIFO-ordered with
+    /// both `loadComposerDraftsAsync()` and subsequent debounced saves).
+    func enqueueEarlyBootComposerFlush() {
+        guard !bootDraftsLoaded, !bootResetAllDrafts else { return }
+        let folder = stateFolder
+        let needDrafts = pendingBootDraftsSave
+        let needContexts = pendingBootContextsSave
+        let needComments = pendingBootCommentsSave
+        guard needDrafts || needContexts || needComments else { return }
+        let earlyDrafts = draftStorage
+        let earlyContexts = composerContexts
+        let earlyComments = composerComments
+        let touchedDrafts = bootDraftsTouched
+        let touchedContexts = bootContextsTouched
+        let touchedComments = bootCommentsTouched
+        let clearedGroups = bootClearedGroups
+        #if DEBUG
+        let onDiskRead = onBootDraftsDiskReadForTests
+        #endif
+        CacheWrites.enqueue { [weak self] in
+            #if DEBUG
+            onDiskRead?(Thread.isMainThread)
+            #endif
+            let diskDrafts = AppModel.savedDrafts(in: folder)
+            let diskContexts = AppModel.savedContexts(in: folder)
+            let diskComments = AppModel.savedComments(in: folder)
+
+            if needDrafts {
+                var merged = earlyDrafts
+                for (key, text) in diskDrafts
+                where !clearedGroups.contains(key.group) && !touchedDrafts.contains(key) && merged[key] == nil && !text.isEmpty {
+                    merged[key] = text
+                }
+                AppModel.saveDraftsNow(merged, in: folder)
+            }
+            if needContexts {
+                var merged = earlyContexts
+                for (key, refs) in diskContexts
+                where !clearedGroups.contains(key.group) && !touchedContexts.contains(key) && merged[key] == nil && !refs.isEmpty {
+                    merged[key] = refs
+                }
+                AppModel.saveContextsNow(merged, in: folder)
+            }
+            if needComments {
+                var merged = earlyComments
+                for (key, list) in diskComments
+                where !clearedGroups.contains(key.group) && !touchedComments.contains(key) && merged[key] == nil && !list.isEmpty {
+                    merged[key] = list
+                }
+                AppModel.saveCommentsNow(merged, in: folder)
+            }
+
+            Task { @MainActor [weak self] in
+                self?.applyLoadedComposerDrafts(drafts: diskDrafts, contexts: diskContexts, comments: diskComments)
+            }
+        }
+        CacheWrites.hurry()
+    }
+
+    func applyLoadedComposerDrafts(
+        drafts: [SessionKey: String],
+        contexts: [SessionKey: [ContextRef]],
+        comments: [SessionKey: [MessageComment]]
+    ) {
+        guard !bootDraftsLoaded, !bootResetAllDrafts else { return }
+        let touchedDrafts = bootDraftsTouched
+        let touchedContexts = bootContextsTouched
+        let touchedComments = bootCommentsTouched
+        let clearedGroups = bootClearedGroups
+        let needDraftSave = pendingBootDraftsSave
+        let needContextSave = pendingBootContextsSave
+        let needCommentSave = pendingBootCommentsSave
+
+        bootDraftsTouched.removeAll()
+        bootContextsTouched.removeAll()
+        bootCommentsTouched.removeAll()
+        bootClearedGroups.removeAll()
+        pendingBootDraftsSave = false
+        pendingBootContextsSave = false
+        pendingBootCommentsSave = false
+
+        mergingBootDrafts = true
+        var changed = false
+        for (key, text) in drafts
+        where !clearedGroups.contains(key.group) && !touchedDrafts.contains(key) && draftStorage[key] == nil && !text.isEmpty {
+            draftStorage[key] = text
+            draftCells[key]?.sync(text)
+            changed = true
+        }
+        for (key, refs) in contexts
+        where !clearedGroups.contains(key.group) && !touchedContexts.contains(key) && composerContexts[key] == nil && !refs.isEmpty {
+            composerContexts[key] = refs
+            changed = true
+        }
+        for (key, list) in comments
+        where !clearedGroups.contains(key.group) && !touchedComments.contains(key) && composerComments[key] == nil && !list.isEmpty {
+            composerComments[key] = list
+            changed = true
+        }
+        mergingBootDrafts = false
+        bootDraftsLoaded = true
+        if changed { markDrafts() }
+
+        if needDraftSave {
+            saveDrafts()
+            draftWriter.flush()
+        }
+        if needContextSave {
+            saveContexts()
+            contextWriter.flush()
+        }
+        if needCommentSave {
+            saveComments()
+            commentWriter.flush()
+        }
     }
 
     /// The snapshot waiting for its turn, written now: the app is going to the background or quitting.
@@ -8687,8 +9103,9 @@ final class AppModel {
     }
 
     func saveSnapshot() {
+        guard !isRestoringSnapshot else { return }
         snapshotWriter.run { [weak self] in
-            guard let self, self.isPaired else { return }
+            guard let self, self.isPaired, !self.isRestoringSnapshot else { return }
             let hubGroup = self.hub?.group
             for g in self.groupIDs {
                 let assistant = g == hubGroup && self.assistantManagerID == nil ? self.assistantConfig : self.assistantByGroup[g]
@@ -8702,7 +9119,8 @@ final class AppModel {
                     picked: pick.flatMap { self.assistantByManager[Self.managerKey(g, $0)] }, pickedManager: pick)
                 // In write order with the other disk caches (#28517): Disconnect's delete of these lists comes after
                 // any write queued before it, and leaving for the background drains the queue (`CacheWrites.drain`).
-                CacheWrites.enqueue { StateCache.saveNow(name, snapshot, in: folder) }
+                // `saveIfChanged` skips identical JSON so idle or unchanged snapshots never amplify disk writes.
+                StateCache.saveIfChanged(name, snapshot, in: folder)
             }
         }
     }
@@ -8733,6 +9151,7 @@ final class AppModel {
         for key in Array(chats.keys) where gone.contains(key.group) {
             dropChat(key, keepingTimeline: hasRetainedReference(to: key.sessionID, outside: gone))
         }
+        forgetCells(inGroups: gone)
         // Removing a group is cache invalidation, not user deletion: drop state without a permanent tombstone so a
         // reconnect, re-pair or session re-apply reopens these conversations. Shared sessions still held by another
         // group keep their feed and timeline.
@@ -8741,7 +9160,15 @@ final class AppModel {
         }
         TasksStore.shared.forgetGroupTombstones(gone)
         for group in gone { ChatCache.queueRemoval(group: group, in: stateFolder) }
+        if !bootDraftsLoaded {
+            bootClearedGroups.formUnion(gone)
+            pendingBootDraftsSave = true
+            pendingBootContextsSave = true
+            pendingBootCommentsSave = true
+        }
         drafts = drafts.filter { !gone.contains($0.key.group) }
+        composerContexts = composerContexts.filter { !gone.contains($0.key.group) }
+        composerComments = composerComments.filter { !gone.contains($0.key.group) }
         heldAttachments = heldAttachments.filter { !gone.contains($0.key.group) }
         healthReports = healthReports.filter { !gone.contains($0.key) }
         TodosV1.shared.forget(gone)
@@ -9177,16 +9604,30 @@ final class AppModel {
     var composerInbox: [SessionKey: [UIImage]] = [:]
     /// Page excerpts picked as context for a chat's next message (`<persona-context>`).
     /// Kept across launches with the text (#4578): a quote is the larger part of a reply.
-    var composerContexts: [SessionKey: [ContextRef]] = AppModel.savedContexts() { didSet { saveContexts(); markDrafts() } }
+    var composerContexts: [SessionKey: [ContextRef]] = [:] {
+        didSet {
+            guard !mergingBootDrafts else { return }
+            if !bootDraftsLoaded { bootContextsTouched.formUnion(composerContexts.keys); bootContextsTouched.formUnion(oldValue.keys) }
+            saveContexts()
+            markDrafts()
+        }
+    }
     @ObservationIgnored let contextWriter = Debouncer()
     /// Comments waiting to lead a chat's next message as `> ` blocks (code, a page's element, picked words;
     /// `MessageComments`, #151), kept across launches as the quotes are.
-    var composerComments: [SessionKey: [MessageComment]] = AppModel.savedComments() { didSet { saveComments(); markDrafts() } }
+    var composerComments: [SessionKey: [MessageComment]] = [:] {
+        didSet {
+            guard !mergingBootDrafts else { return }
+            if !bootDraftsLoaded { bootCommentsTouched.formUnion(composerComments.keys); bootCommentsTouched.formUnion(oldValue.keys) }
+            saveComments()
+            markDrafts()
+        }
+    }
     @ObservationIgnored let commentWriter = Debouncer()
     /// The chats with something unsent (text or quotes): the Agents rows' Draft (#4578). Apart from `drafts`, which
     /// changes on every key: this changes only when a chat gains or loses a draft, so the rows do not draw again as
     /// one is typed.
-    var draftMarks: Set<SessionKey> = AppModel.marks(AppModel.savedDrafts(), AppModel.savedContexts(), AppModel.savedComments())
+    var draftMarks: Set<SessionKey> = []
     /// A chat asked for its composer's keyboard (a message just quoted, #1058); the composer takes it and clears it.
     var composerFocus: SessionKey?
 
@@ -9674,6 +10115,163 @@ extension AppModel {
         RecordingDaySync.shared.helloReceived(offered: offered)
         RecordingDayAudioSync.shared.helloReceived()
     }
+    private func touchCell<Key: Hashable>(_ key: Key, in uses: inout [Key: UInt64]) {
+        cellTouchTick &+= 1
+        uses[key] = cellTouchTick
+    }
+
+    private func protectedSessionKeys() -> Set<SessionKey> {
+        var keys = Set<SessionKey>()
+        if let openChat { keys.insert(openChat) }
+        if let visibleSession { keys.insert(visibleSession) }
+        if let currentStore { keys.insert(currentStore) }
+        if let main = assistantMain { keys.insert(main) }
+        keys.formUnion(subscribers.keys)
+        for entry in shown { keys.insert(entry.key) }
+        keys.formUnion(chats.keys)
+        keys.formUnion(interactionsBySession.keys)
+        return keys
+    }
+
+    private func trimCellDictionary<Key: Hashable, Cell>(
+        _ cells: inout [Key: Cell],
+        uses: inout [Key: UInt64],
+        limit: Int,
+        protected: (Key) -> Bool,
+        isLive: (Key) -> Bool
+    ) {
+        guard cells.count > limit else { return }
+        let removable = cells.keys.filter { !protected($0) }
+        let excess = cells.count - limit
+        guard excess > 0, !removable.isEmpty else { return }
+        let dropCount = min(excess, removable.count)
+        let ordered = removable.sorted { a, b in
+            let aLive = isLive(a)
+            let bLive = isLive(b)
+            if aLive != bLive { return !aLive }
+            return uses[a, default: 0] < uses[b, default: 0]
+        }
+        for key in ordered.prefix(dropCount) {
+            cells[key] = nil
+            uses[key] = nil
+        }
+    }
+
+    private func trimSessionKeyedCellsIfNeeded<Cell>(_ cells: inout [SessionKey: Cell], uses: inout [SessionKey: UInt64], keeping newest: SessionKey) {
+        guard cells.count > cellCacheLimit else { return }
+        let active = protectedSessionKeys()
+        trimCellDictionary(
+            &cells,
+            uses: &uses,
+            limit: cellCacheLimit,
+            protected: { $0 == newest || active.contains($0) },
+            isLive: { sessionIndex[$0] != nil }
+        )
+    }
+
+    private func trimWorkflowCellsIfNeeded(keeping newest: WorkflowCallKey) {
+        guard workflowCells.count > cellCacheLimit else { return }
+        let active = protectedSessionKeys()
+        trimCellDictionary(
+            &workflowCells,
+            uses: &workflowCellUse,
+            limit: cellCacheLimit,
+            protected: { $0 == newest || active.contains($0.session) },
+            isLive: { sessionIndex[$0.session] != nil }
+        )
+    }
+
+    private func trimSpaceCellsIfNeeded(keeping newest: String) {
+        guard spaceCells.count > cellCacheLimit else { return }
+        let activeSpaces = Set(protectedSessionKeys().compactMap { sessionIndex[$0]?.spaceKey })
+        let liveSpaces = Set(sessionIndex.values.compactMap(\.spaceKey))
+        trimCellDictionary(
+            &spaceCells,
+            uses: &spaceCellUse,
+            limit: cellCacheLimit,
+            protected: { $0 == newest || activeSpaces.contains($0) },
+            isLive: { liveSpaces.contains($0) }
+        )
+    }
+
+    /// Releases observation cells for inactive sessions under memory pressure while keeping active sessions intact.
+    func pruneInactiveCells() {
+        let active = protectedSessionKeys()
+        let activeSpaces = Set(active.compactMap { sessionIndex[$0]?.spaceKey })
+        trimCellDictionary(&sessionCells, uses: &sessionCellUse, limit: 0, protected: { active.contains($0) }, isLive: { sessionIndex[$0] != nil })
+        trimCellDictionary(&sessionLineCells, uses: &sessionLineCellUse, limit: 0, protected: { active.contains($0) }, isLive: { sessionIndex[$0] != nil })
+        trimCellDictionary(&sideCells, uses: &sideCellUse, limit: 0, protected: { active.contains($0) }, isLive: { sessionIndex[$0] != nil })
+        trimCellDictionary(&workflowCells, uses: &workflowCellUse, limit: 0, protected: { active.contains($0.session) }, isLive: { sessionIndex[$0.session] != nil })
+        trimCellDictionary(&spaceCells, uses: &spaceCellUse, limit: 0, protected: { activeSpaces.contains($0) }, isLive: { _ in false })
+        trimCellDictionary(&childFoldCells, uses: &childFoldCellUse, limit: 0, protected: { active.contains($0) }, isLive: { sessionIndex[$0] != nil })
+        trimCellDictionary(&interactionCells, uses: &interactionCellUse, limit: 0, protected: { active.contains($0) }, isLive: { sessionIndex[$0] != nil })
+        liveRetryCells = liveRetryCells.filter { active.contains($0.key) }
+        liveCompactionCells = liveCompactionCells.filter { active.contains($0.key) }
+    }
+
+    private func forgetCells(inGroups gone: Set<String>) {
+        sessionCells = sessionCells.filter { !gone.contains($0.key.group) }
+        sessionCellUse = sessionCellUse.filter { !gone.contains($0.key.group) }
+        sessionLineCells = sessionLineCells.filter { !gone.contains($0.key.group) }
+        sessionLineCellUse = sessionLineCellUse.filter { !gone.contains($0.key.group) }
+        sideCells = sideCells.filter { !gone.contains($0.key.group) }
+        sideCellUse = sideCellUse.filter { !gone.contains($0.key.group) }
+        workflowCells = workflowCells.filter { !gone.contains($0.key.session.group) }
+        workflowCellUse = workflowCellUse.filter { !gone.contains($0.key.session.group) }
+        childFoldCells = childFoldCells.filter { !gone.contains($0.key.group) }
+        childFoldCellUse = childFoldCellUse.filter { !gone.contains($0.key.group) }
+        interactionCells = interactionCells.filter { !gone.contains($0.key.group) }
+        interactionCellUse = interactionCellUse.filter { !gone.contains($0.key.group) }
+        liveRetryCells = liveRetryCells.filter { !gone.contains($0.key.group) }
+        liveCompactionCells = liveCompactionCells.filter { !gone.contains($0.key.group) }
+        let liveSpaces = Set(sessionIndex.values.compactMap(\.spaceKey))
+        spaceCells = spaceCells.filter { liveSpaces.contains($0.key) }
+        spaceCellUse = spaceCellUse.filter { liveSpaces.contains($0.key) }
+    }
+
+    private func clearAllCells() {
+        sessionCells.removeAll()
+        sessionCellUse.removeAll()
+        sessionLineCells.removeAll()
+        sessionLineCellUse.removeAll()
+        sideCells.removeAll()
+        sideCellUse.removeAll()
+        workflowCells.removeAll()
+        workflowCellUse.removeAll()
+        spaceCells.removeAll()
+        spaceCellUse.removeAll()
+        childFoldCells.removeAll()
+        childFoldCellUse.removeAll()
+        interactionCells.removeAll()
+        interactionCellUse.removeAll()
+        interactionsBySession.removeAll()
+        liveRetryCells.removeAll()
+        liveCompactionCells.removeAll()
+    }
+
+    #if DEBUG
+    struct CellCacheCounts: Equatable {
+        let session: Int
+        let sessionLine: Int
+        let side: Int
+        let workflow: Int
+        let space: Int
+        let childFold: Int
+        let interaction: Int
+    }
+
+    var cellCacheCountsForTests: CellCacheCounts {
+        CellCacheCounts(
+            session: sessionCells.count,
+            sessionLine: sessionLineCells.count,
+            side: sideCells.count,
+            workflow: workflowCells.count,
+            space: spaceCells.count,
+            childFold: childFoldCells.count,
+            interaction: interactionCells.count
+        )
+    }
+    #endif
 }
 
 /// One session's latest state, observed on its own (`AppModel.session(_:)`). Its `rev`, `updatedAt` and last line are
@@ -9754,6 +10352,13 @@ nonisolated struct WorkflowCallKey: Hashable, Sendable {
     init(_ rows: [Session]) { self.rows = rows }
 }
 
+/// One session's pending interactions, observed on its own (`AppModel.interactions(for:)`).
+/// Cards arriving or settling for other sessions leave this cell untouched and avoid sorting in view `body`.
+@Observable final class InteractionCell {
+    var value: [Interaction]
+    init(_ value: [Interaction]) { self.value = value }
+}
+
 /// A link to a folded child, once per open. `token` changes when the same child is opened again, so the card opens
 /// again; an ordinary open has none. Carries the full `SessionKey` when known so cross-machine children sharing a
 /// `sessionID` never collide.
@@ -9815,6 +10420,50 @@ extension TabRouter {
 /// The Persona conversations of one group, newest first: open and archived (`AppModel.assistantConversations`), and
 /// apart from them the health space's open ones (Health, docs/assistant/health.md) and the other spaces' (#13500), which
 /// the sidebar never lists.
+/// Pure classification for `AppModel.sessionsChanged(from:)` O(1) incremental fast path.
+nonisolated enum SessionIncrementalUpdate {
+    case unchanged
+    case singleUpdate(old: Session, new: Session)
+    case fullRebuild
+
+    static func classify(from previous: [MachineRef: [Session]],
+                         to current: [MachineRef: [Session]],
+                         foldsSidesGroups: Set<String>) -> Self {
+        guard previous.count == current.count else { return .fullRebuild }
+        var changed: (old: Session, new: Session)?
+        for (machine, newList) in current {
+            guard let oldList = previous[machine] else { return .fullRebuild }
+            if oldList == newList { continue }
+            guard oldList.count == newList.count else { return .fullRebuild }
+            for i in newList.indices where oldList[i] != newList[i] {
+                guard changed == nil else { return .fullRebuild }
+                changed = (oldList[i], newList[i])
+            }
+        }
+        guard let (old, new) = changed else { return .unchanged }
+        let folds = foldsSidesGroups.contains(new.group)
+        return canFastPath(old: old, new: new, foldsSides: folds) ? .singleUpdate(old: old, new: new) : .fullRebuild
+    }
+
+    static func canFastPath(old: Session, new: Session, foldsSides: Bool) -> Bool {
+        guard old.key == new.key, !old.assistant, !new.assistant else { return false }
+        if foldsSides,
+           SideFold.isSideRow(old) || SideFold.isSideRow(new)
+            || (old.children?.sides ?? 0) > 0 || (new.children?.sides ?? 0) > 0 {
+            return false
+        }
+        // Tick-only (`rev`, `updatedAt`) is always safe; preview/activityAt-only changes are safe when fields read
+        // by `SideFold`, `DockAgent.going`, `countBadges`, `sessionCells`, `workflowCells`, and `spaceCells` are equal.
+        if Session.sameApartFromTicks(old, new) { return true }
+        guard Session.sameForItsPage(old, new) else { return false }
+        return old.activity == new.activity
+            && old.activitySummary == new.activitySummary
+            && old.activityOriginal == new.activityOriginal
+            && old.checklist == new.checklist
+            && old.subagents == new.subagents
+    }
+}
+
 nonisolated struct AssistantLists: Equatable {
     let group: String
     let shown: Shown?

@@ -538,7 +538,7 @@ func (s *Service) readRolePipelineTask(ctx context.Context, id string, doc *assi
 	ids, _ := s.todoDetailNeighborhood(id, false)
 	unavailable := rolepipeline.TaskFacts{ReadFailed: true}
 	// The list tolerates an unavailable decision ledger by omitting asks. An action cannot.
-	if _, readable, _ := s.askCopyReadable(id); !ok || ids == nil || !readable {
+	if _, readable, _ := s.accept.Read(id); !ok || ids == nil || !readable {
 		return unavailable, nil
 	}
 	legacy := !rolepipeline.TaskRoute(ctx)
@@ -927,7 +927,7 @@ func (h personalHost) CheckRecovered(ctx context.Context, ss assistantwire.RoleP
 	if err != nil || confirmed == nil {
 		return err
 	}
-	if ss.Cwd != taskRunDir(*confirmed) || string(ss.MachineID) != confirmed.Machine {
+	if !rolepipeline.SameStagePath(ss.Cwd, taskRunDir(*confirmed)) || string(ss.MachineID) != confirmed.Machine {
 		return permconfirm.ErrExecutionPermissionChanged
 	}
 	sess, _ := h.s.nodeSession(string(ss.MachineID), string(ss.SessionID))

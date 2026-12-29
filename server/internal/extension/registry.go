@@ -265,13 +265,16 @@ type Registry struct {
 	// shape alone never prove its source. The composition root owns the product-specific shape; nil keeps the
 	// generic gate for every package.
 	TriageRulesExempt func(m *Manifest, source Source, verifiedOfficial bool) bool
-	// HostManagedTool reports that the host composition owns a reserved mcp_tools
-	// name for extensionID (its definition and execution are offered through the
-	// host-managed seam). Such an extension may still declare the same name in its
-	// manifest for older managers that lack the host offer; the manager deduplicates
-	// the two declarations at listing. Any other extension remains refused by the
-	// exact-name and family reservations. Nil keeps the strict hub-ownership rule.
-	HostManagedTool func(extensionID, toolID string) bool
+	// HostClaim reports whether package m (with its install source and the market's
+	// verifiedOfficial signature) may declare contribution id under point even though
+	// the hub reserves that id, because the composition has a host-managed offer or a
+	// verified successor for the slot. The composition owns the product-specific rule;
+	// the manifest id alone never proves the source. Nil keeps the strict hub-ownership
+	// rule for every point.
+	HostClaim func(m *Manifest, source Source, verifiedOfficial bool, point, id string) bool
+	// MayRemove says why the installed extension of rec may not leave now, nil when it may: asked before it is uninstalled,
+	// whether its data stays or not, and before an upgrade or a rollback gives its slot another id. Nil: any may.
+	MayRemove func(ctx context.Context, rec Record) error
 
 	operationMu sync.Mutex // serializes package/record changes, including plan recovery and cleanup
 	planProblem error      // while a commit confirmation or package recovery is unresolved, no new writes; wait for a reload
@@ -419,7 +422,7 @@ func (r *Registry) addBuiltin(m *Manifest, dir string, enabled bool, translation
 	}
 	var disabled []string
 	if standard {
-		if err := r.conflicts(m); err != nil {
+		if err := r.conflictsBuiltin(m); err != nil {
 			return err
 		}
 		disabled = m.StartsOff(nil, nil)
@@ -466,6 +469,7 @@ func (r *Registry) Load(ctx context.Context) error {
 	}
 	defer unlock()
 	r.bootstrapBuiltins(ctx)
+	defer r.isolateConflicts()
 	if r.store == nil {
 		return nil
 	}
@@ -531,6 +535,30 @@ func (r *Registry) Load(ctx context.Context) error {
 	err = r.prepareStandardBuiltins(ctx, rows)
 	r.refreshAllReferences(ctx)
 	return err
+}
+
+// Older hubs preferred a slot registered on this boot, then the lowest ID.
+// A past handoff alone does not give an installed package that priority.
+// Turning off the incumbent and restarting releases the other enabled row.
+func (r *Registry) isolateConflicts() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ids := sortedKeys(r.extensions)
+	admitted := make(map[string]*Extension)
+	for _, compiled := range []bool{true, false} {
+		for _, id := range ids {
+			p := r.extensions[id]
+			inSlot := p.Record.Source == SourceBuiltin || r.yielded[id] != nil
+			if !p.Record.Enabled || p.Problem != "" || inSlot != compiled {
+				continue
+			}
+			if err := exclusiveConflict(admitted, p.Manifest); err != nil {
+				p.Problem, p.problemErr = err.Error(), err
+			} else {
+				admitted[id] = p
+			}
+		}
+	}
 }
 
 // markMemoryOnlyLocked gives a rowless compiled standard built-in its stable runtime generation. Called with

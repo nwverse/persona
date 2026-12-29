@@ -137,6 +137,34 @@ class SidebarPagesSettingsPageTest {
 
     private val allSampleBuiltIns = listOf("inbox", "todos", "routines", "settings")
 
+    @Test fun personalChecklistEditsKeepOtherTasksAndTheWebKey() {
+        val key = "todos"
+        val other = listOf("tasks", "routines", "personal-todos")
+        val prefs = SidebarPrefs(order = other + key, shown = other, hidden = listOf(key))
+        val store = FakeStore(SidebarNavigationState(
+            prefs = prefs, sidebarEnabled = other + key, syncStatus = NavigationSyncStatus.Synced,
+            sidebarVisibilityAvailable = true, sidebarVisibilityV2Available = true,
+        ))
+        val pages = listOf(
+            SidebarOrganizerPage("tasks", "Tasks", PersonaIcons.goal),
+            SidebarOrganizerPage(key, "Personal To-dos", PersonaIcons.todo),
+            SidebarOrganizerPage("routines", "Scheduled tasks", PersonaIcons.schedule),
+        )
+        rule.setContent { PersonaTheme(reduceMotion = true) { SidebarPagesSettingsPage(store, pages, {}) } }
+        val list = rule.onNode(hasScrollToNodeAction())
+        list.performScrollToNode(hasTestTag("sidebar-organizer-row-$key"))
+        rule.onNodeWithTag("sidebar-organizer-toggle-$key").assertIsOff().performClick()
+        rule.waitForIdle()
+        assertEquals(prefs.copy(shown = other + key, hidden = emptyList()), store.state.value.prefs)
+        rule.onNodeWithContentDescription("Hide Personal To-dos from the sidebar and More").performScrollTo().performClick()
+        list.performScrollToNode(hasContentDescription("Restore Personal To-dos to its previous location"))
+        rule.onNodeWithContentDescription("Restore Personal To-dos to its previous location").performClick()
+        rule.waitForIdle()
+        assertEquals(listOf(key to false, key to true), store.enabledEdits)
+        assertEquals(other + key, store.state.value.prefs.order)
+        assertEquals(other + key, store.state.value.sidebarEnabled)
+    }
+
     @Test fun hiddenEntriesCanBeRestoredWithoutChangingMoreOrTheGroupOrder() {
         val prefs = SidebarPrefs(order = listOf("todos", "inbox"), hidden = listOf("inbox"))
         val store = FakeStore(
@@ -224,6 +252,39 @@ class SidebarPagesSettingsPageTest {
         rule.onNodeWithText("Hide").assertDoesNotExist()
         assertTrue(store.visibilityEdits.isEmpty())
         assertTrue(store.enabledEdits.isEmpty())
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(sdk = [35], qualifiers = "en-w400dp-h940dp-xhdpi")
+    fun legacyOrganizerDisplaysTheSameMainAndMoreChoicesWithoutSavingDefaults() {
+        val store = FakeStore(SidebarNavigationState(
+            syncStatus = NavigationSyncStatus.Synced, sidebarVisibilityAvailable = true,
+            legacySidebar = true, locallyHidden = listOf("settings"), sidebarOmitted = listOf("todos"),
+        ))
+        val pages = listOf(SidebarOrganizerPage("home", "Overview", PersonaIcons.home)) + samplePages()
+        val night = mutableStateOf(false)
+        rule.setContent {
+            PersonaTheme(reduceMotion = true, darkTheme = night.value) { SidebarPagesSettingsPage(store, pages, {}) }
+        }
+        for (dark in listOf(false, true)) {
+            rule.runOnIdle { night.value = dark }
+            rule.onNodeWithTag("sidebar-organizer-toggle-home").assertIsOn()
+            rule.onNodeWithTag("sidebar-organizer-toggle-inbox").assertIsOn()
+            rule.onNodeWithTag("sidebar-organizer-toggle-routines").assertIsOff()
+            rule.onNodeWithContentDescription("Restore To-dos to its previous location").assertExists()
+            rule.onNodeWithContentDescription("Restore Settings to its previous location").assertExists()
+            val folder = File("build/sidebar-upgrade").apply { mkdirs() }
+            File(folder, "organizer-$dark.png").outputStream().use {
+                rule.onRoot().captureToImage().asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, it)
+            }
+        }
+        assertTrue(store.updates.isEmpty())
+        rule.onNodeWithTag("sidebar-organizer-toggle-home").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("sidebar-organizer-toggle-home").assertIsOff()
+        assertEquals(listOf("home"), store.state.value.prefs.hidden)
+        assertTrue(store.state.value.prefs.shown.isEmpty())
     }
 
     @Test fun v1OnlyHubAllowsLocalBuiltInOptInAndClearsRemoteOmission() {
