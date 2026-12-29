@@ -211,6 +211,13 @@ function briefOwned(row: Record<string,Object>, group: string, manager: string):
   return (!Wire.has(row,'group') || row['group']===group) && (!Wire.has(row,'manager') || row['manager']===manager);
 }
 
+function responseHeaderValue(headers: Record<string, string> | undefined, name: string): string {
+  if (!headers) return '';
+  const wanted = name.toLowerCase();
+  const key = Object.keys(headers).find((candidate: string): boolean => candidate.toLowerCase() === wanted);
+  return key ? headers[key] || '' : '';
+}
+
 /** Editable values kept separately from the server's immutable plan until the owner presses Start. */
 @ObservedV2
 export class PlanEditTask {
@@ -1288,6 +1295,7 @@ export class AssistantFeedModel {
       const caps = this.todoDomainCapabilities();
       const domains = directoryDomains(caps);
       let rows: Record<string, Object>[];
+      let originDeclared = false;
       if (domains.length === 1 && domains[0] === 'legacy') {
         // N-1 Hub or no Core contract: the wide merged ledger is already the rich row set
         // (origin/ask/agents/plan_id/start_error), so no attribution recovery read is needed.
@@ -1302,8 +1310,14 @@ export class AssistantFeedModel {
         // fetched Core pages (#38498 MA P2): degrade rather than throw and discard the Core directory.
         const pages: TodoDomainDirectoryPage[] = [];
         const tasksPath = '/api/v1/tasks' + managerQuery;
-        const tasksRead = await readCompleteCursorPages(tasksPath, (path: string): Promise<Record<string, Object>> =>
-          repository.call(path));
+        // X-Persona-Tasks-Close-Guard is emitted only by v0.28+ list pages (the same release
+        // that adds TaskSummary.origin); its absence on an older hub means the sparse rows lack
+        // conversation attribution, so the legacy ledger recovery below still runs.
+        const tasksRead = await readCompleteCursorPages(tasksPath, async (path: string): Promise<Record<string, Object>> => {
+          const page = await repository.callWithHeaders(path, 'GET');
+          if (responseHeaderValue(page.headers, 'x-persona-tasks-close-guard') === '1') originDeclared = true;
+          return page.data;
+        });
         if (!current()) return false;
         for (const raw of tasksRead.pages) pages.push({ domain: 'tasks', raw });
         if (domains.includes('personal')) {
@@ -1333,14 +1347,36 @@ export class AssistantFeedModel {
       const directory = rows.filter((todo:Record<string,Object>): boolean =>
         !!Wire.text(todo,'id') && briefOwned(todo,group,this.owner));
       this.directoryTodos = directory;
-      // The Core TaskSummary carries origin/effective_direction_id when the task belongs to a
-      // conversation; the server intentionally omits origin for tasks started outside one
-      // (task_core_gen.go). Keep every returned row in the directory and let the origin filter
-      // below own conversation attribution: an unattributed row is simply not conversation-owned.
-      // Do not recover fields from the retiring wide /todos ledger: the new server triggers that
-      // read for legitimate origin-less tasks, and on-demand task detail reads reconcile cards.
+      // v0.28+ TaskSummary carries origin and declares the list contract via the
+      // X-Persona-Tasks-Close-Guard header, so the Core rows are sufficient. Older hubs
+      // (v0.24-v0.27 advertise tasks_contracts_v1 but omit origin) still need the rich wide
+      // ledger for conversation attribution; keep that single bounded recovery read for them.
+      const needsRichAttribution = !originDeclared && directory.some((todo:Record<string,Object>): boolean =>
+        Wire.text(todo,'item_type') !== 'personal' && !Wire.text(todo,'origin'));
+      let attributed = directory;
+      if (needsRichAttribution) {
+        const richRows = await this.readRichConversationLedger(repository);
+        if (!current()) return false;
+        if (richRows.length > 0) {
+          const richById = new Map<string, Record<string, Object>>();
+          for (const richRow of richRows) {
+            const id = Wire.text(richRow, 'id').trim();
+            if (id && briefOwned(richRow, group, this.owner)) richById.set(id, richRow);
+          }
+          attributed = directory.map((row: Record<string, Object>): Record<string, Object> => {
+            const richRow = richById.get(Wire.text(row, 'id').trim());
+            return richRow ? this.mergeRichDirectoryRow(row, richRow) : row;
+          });
+          const knownIds = new Set(attributed.map((row: Record<string, Object>): string => Wire.text(row, 'id')));
+          for (const richRow of richById.values()) {
+            const id = Wire.text(richRow, 'id').trim();
+            if (id && !knownIds.has(id)) attributed.push(richRow);
+          }
+        }
+      }
+      this.directoryTodos = attributed;
       // Workflow writes stay with the supervising conversation, even when its main tray lists the whole directory.
-      this.todos = directory.filter((todo:Record<string,Object>): boolean => Wire.text(todo,'origin') === this.conversationId);
+      this.todos = attributed.filter((todo:Record<string,Object>): boolean => Wire.text(todo,'origin') === this.conversationId);
       this.todoError = '';
       this.lastTodosReadAt = Date.now();
       this.todosReady = true;
@@ -1348,6 +1384,52 @@ export class AssistantFeedModel {
       return current() && this.routeIsCurrent(route);
     } catch (error) { if (current()) { this.todoError = this.errorKey(error as Error); this.todosReady = false; } }
     return false;
+  }
+
+  /**
+   * Rich wide-ledger fallback for conversation attribution on hubs older than v0.28, whose
+   * Core TaskSummary omits origin. Use related_conversation_id (matches origin/supervisor) and
+   * fall back to the paged whole ledger if the parameter is rejected or ignored. The caller
+   * re-filters strictly by origin. v0.28+ list pages carry the CloseGuard header and never call this.
+   */
+  private async readRichConversationLedger(repository: HubRepository): Promise<Record<string, Object>[]> {
+    const managerQuery = this.owner ? '&manager=' + segment(this.owner) : '';
+    const relatedPath = '/api/v1/todos?related_conversation_id=' + segment(this.conversationId) + managerQuery;
+    let received = false;
+    try {
+      const related = await readLegacyTodoPages(relatedPath, (path: string): Promise<Record<string, Object>> =>
+        repository.call(path).then((page: Record<string, Object>) => { received = true; return page; }));
+      if (related.rows.length > 0 || related.pages.some((page: Record<string, Object>): boolean =>
+        Array.isArray(page['todos']) || Array.isArray(page['items']))) {
+        return related.rows;
+      }
+    } catch (error) {
+      if (received || routeAbsenceEvidenceFromError(error as Object)?.status !== 400) {
+        throw error instanceof Error ? error : new Error(String(error));
+      }
+      // Older hubs may reject the unknown filter parameter; fall through to the unfiltered ledger.
+    }
+    const wide = await readLegacyTodoPages(
+      '/api/v1/todos' + (this.owner ? '?manager=' + segment(this.owner) : ''),
+      (path: string): Promise<Record<string, Object>> => repository.call(path));
+    return wide.rows;
+  }
+
+  private mergeRichDirectoryRow(base: Record<string, Object>, rich: Record<string, Object>): Record<string, Object> {
+    const out: Record<string, Object> = {};
+    for (const key of Object.keys(base)) {
+      if (key !== '__proto__') out[key] = base[key];
+    }
+    for (const key of Object.keys(rich)) {
+      if (key === '__proto__') continue;
+      const value = rich[key];
+      if (value === undefined || value === null || value === '') continue;
+      const current = out[key];
+      if (current === undefined || current === null || current === '' || (Array.isArray(current) && current.length === 0)) {
+        out[key] = value;
+      }
+    }
+    return out;
   }
 
   private errorKey(error: Error): string {

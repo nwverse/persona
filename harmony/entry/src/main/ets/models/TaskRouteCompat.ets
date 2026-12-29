@@ -247,8 +247,10 @@ export function legacyPathForTaskPath(taskPath: string, method: string = 'GET'):
   if (tail === '') {
     // H1 (#34745): the directory/list primary moved to the sparse /tasks collection. An N-1 Hub
     // without the Core list route answers pre-handler absence, so the identical GET may retry the
-    // wide /todos ledger once. Only the read maps here; collection POST create keeps its own rules.
-    return verb === 'GET' || verb === 'HEAD' ? TODO_PREFIX + query : undefined;
+    // wide /todos ledger once. A collection POST may take the same single absence retry for an
+    // unknown-capability create: the predicate proves no handler ran and the op id keeps the
+    // replay idempotent; business refusals never map.
+    return verb === 'GET' || verb === 'HEAD' || verb === 'POST' ? TODO_PREFIX + query : undefined;
   }
   const segments = tail.split('/').filter((segment: string): boolean => segment.length > 0);
   if (segments.length === 0) return undefined;
