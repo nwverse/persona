@@ -4,7 +4,6 @@ import (
 	"context"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extmgr"
@@ -87,10 +86,11 @@ func TestMainFactsFocusesLongMessage(t *testing.T) {
 	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard irrigation schedule starts Thursday."}}); err != nil {
 		t.Fatal(err)
 	}
-	queries := make(chan string, 1)
+	queries, release := make(chan string, 1), make(chan struct{})
+	defer close(release)
 	slow := semanticReadFunc(func(p wire.MemoryEntriesParams, _ bool) []wire.MemoryEntriesResult {
 		queries <- p.Query
-		time.Sleep(1100 * time.Millisecond)
+		<-release // never answers within the round, and ignores its deadline
 		return nil
 	})
 	var screened string
