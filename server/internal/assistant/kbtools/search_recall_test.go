@@ -971,12 +971,10 @@ func TestMainFactsUnresolvedReferenceSkipsRead(t *testing.T) {
 
 func TestMainFactsFollowupUsesOnlyBoundRecentTurns(t *testing.T) {
 	h := newHost(t)
-	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard overview"}}); err != nil {
+	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard irrigation schedule starts Thursday."}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.e.AppendProjectMemory("orchard", kb.ProjectMemoryRecord{Type: kb.ProjectMemoryDecision, ID: "choice", Question: "Orchard irrigation schedule?", Decision: "Did settle on Thursday", Verification: kb.ProjectMemoryAccepted}); err != nil {
-		t.Fatal(err)
-	}
+	// The resolved subject only reaches local lookup, which stands in for a failed engine.
 	const followup = "Did we settle on that one?"
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	var calls, reads int
@@ -985,7 +983,7 @@ func TestMainFactsFollowupUsesOnlyBoundRecentTurns(t *testing.T) {
 		if p.Query != followup {
 			t.Error("earlier user turn escaped to the provider")
 		}
-		return nil // Exercise the local fallback with the bound subject.
+		return nil // unavailable
 	}))
 	var history []string
 	recent := RecentMainTurns(func(_ context.Context, machine, session string, limit int) ([]string, string) {
@@ -997,12 +995,17 @@ func TestMainFactsFollowupUsesOnlyBoundRecentTurns(t *testing.T) {
 	}, "device", "current")
 	for _, history = range [][]string{{"Orchard irrigation schedule", followup}, {"Orchard irrigation schedule", "thanks", followup}} {
 		got := c.MainFacts(ctx, followup, nil, recent)
-		if len(got) != 2 || !strings.Contains(got[0].Assistant("").Text, "Thursday") || got[1].Assistant("").Text != "Orchard overview" {
+		if len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, "Thursday") {
 			t.Errorf("lost subject with %d previous turns", len(history)-1)
 		}
 	}
 	for _, history = range [][]string{{"Orchard irrigation schedule", "thanks", "hello", followup}, {"my private key", followup}, {followup}} {
-		if got := c.MainFacts(ctx, followup, nil, recent); len(got) != 0 {
+		if got := c.mainFacts(ctx, followup, nil, func(_ context.Context, _ *kb.Engine, q string) []memoryapp.Entry {
+			if q != followup || history[0] == "my private key" {
+				t.Error("stale or private subject reached local search")
+			}
+			return nil
+		}, recent); len(got) != 0 {
 			t.Error("reused stale or private context")
 		}
 	}

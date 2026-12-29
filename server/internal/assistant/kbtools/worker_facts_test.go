@@ -344,7 +344,7 @@ func TestPrimaryQueryGateAndCandidateBudget(t *testing.T) {
 	if calls != 0 {
 		t.Fatal(calls)
 	}
-	if facts := c.MainFacts(ctx, "delivery", nil); len(facts) != 6 || calls != 1 {
+	if facts := c.MainFacts(ctx, "delivery", nil); len(facts) != 8 || calls != 1 {
 		t.Fatal(len(facts), calls)
 	}
 }

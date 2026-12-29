@@ -56,34 +56,19 @@ func matchesRecallNumber(ids []string, text string) bool {
 	return slices.ContainsFunc(ids, func(id string) bool { return slices.Contains(found, id) })
 }
 
-// OrderMainFacts puts the engine's accepted results in its own order. Shared words
-// neither drop nor reorder them. One visible place stays open for a selected
-// local record: an exact number or a fallback when the engine fails.
+// OrderMainFacts keeps every engine result in the engine's order, then the
+// local records. Only repeated text is dropped: how much comes back is the
+// memory extension's decision.
 func OrderMainFacts(engine, local []Entry) []Entry {
 	seen := map[string]bool{}
-	fresh := func(e Entry) bool {
-		key := factKey(e)
-		repeated := seen[key]
-		seen[key] = true
-		return !repeated
-	}
-	var out, records []Entry
-	for _, e := range engine {
-		if fresh(e) {
+	var out []Entry
+	for _, e := range slices.Concat(engine, local) {
+		if key := factKey(e); !seen[key] {
+			seen[key] = true
 			out = append(out, e)
 		}
 	}
-	for _, e := range local {
-		if fresh(e) {
-			records = append(records, e)
-		}
-	}
-	if len(out) >= FactCount && len(records) > 0 {
-		out = slices.Insert(out, FactCount-1, records[0])
-		records = records[1:]
-	}
-	out = append(out, records...)
-	return out[:min(len(out), FactCandidates)]
+	return out
 }
 
 func factKey(e Entry) string {

@@ -208,7 +208,7 @@ sharing a deduplication set across the conversation. A failed optional read leav
 | Direction and space supervisors, rulebooks | 12,288 bytes per book, hard rules may exceed it | Unchanged |
 | Standard owner conversations, standing entries | Configured cache budget up to 4,096 bytes | Legacy cache |
 | Related entries and contact styles | Main 1,536 bytes, space 2,560 bytes, two contact styles | Legacy matching |
-| Owner main and eligible direction conversations, automatic facts | Six candidates, three whole lines within 1,536 rendered bytes, 2 seconds total including up to 525 ms for local search. The engine decides relevance and order; the host only applies safety, visibility and project checks. Local text adds accepted decisions, working rules and exact numbers, and one visible place is kept for them. Ordinary summaries and logs are used only when the engine fails or times out | No primary call |
+| Owner main and eligible direction conversations, automatic facts | No count or byte limit on engine results: the extension sets its token limit and minimum score, and the host only bounds the complete reply (128 KiB per answer, 256 KiB in all). 2 seconds total including up to 525 ms for local search. The engine decides relevance and order; the host only applies safety, visibility and project checks. Working rules and exact numbers follow the engine's results. Other local text, at most three entries, is used only when the engine fails or times out | No primary call |
 | Direction, project cache and knowledge | 1,536 bytes, five decisions and three pitfalls | Legacy cache and knowledge |
 | Direction, owner decisions | 12 decisions within 1,536 bytes | Unchanged |
 | Topic and space anchors | 1,024 and 600 bytes respectively | Unchanged |

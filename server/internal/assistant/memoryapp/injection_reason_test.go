@@ -21,7 +21,7 @@ func TestMainFactsWithInjectionsZeroReasonsDoNotLeakText(t *testing.T) {
 	var logs []string
 	note := func(reason string) { logs = append(logs, reason) }
 	_, sent, injected := MainFactsWithInjections([]Entry{e}, "en", memrecall.NewTurnDedup(), strings.ToLower, note)
-	if len(sent) != 1 || len(injected) != 0 {
+	if len(sent) != 0 || len(injected) != 0 {
 		t.Fatalf("sent=%d injected=%d", len(sent), len(injected))
 	}
 	if len(logs) != 1 || !strings.Contains(logs[0], "content_rejected") {

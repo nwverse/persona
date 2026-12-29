@@ -292,7 +292,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	out := result.entries
 	if personal {
 		rows = memoryapp.LocalFacts(lookup, rows, result.completed)
-		out = memoryapp.OrderMainFacts(out, rows)
+		out = memoryapp.OrderMainFacts(out, rows[:min(len(rows), memoryapp.FactCount)])
 	}
 	if ctx.Err() != nil {
 		noteInjectReason(ctx, injectTimeout)
@@ -387,9 +387,6 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 				entry = entry.WithVerifiedWorkerShare()
 			}
 			out = append(out, entry)
-			if len(out) == memoryapp.FactCandidates {
-				break
-			}
 		}
 	}
 	if ctx.Err() != nil {
