@@ -107,9 +107,12 @@ func TestNarrowLocalSources(t *testing.T) {
 	}
 	c := NewWithSync(h, factRead{{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true}}}})
 	ctx := WithMainWorkingRules(WithMemoryPersonal(t.Context(), true), func(context.Context) string { return "Write report summaries in the requested language." })
-	for q, want := range map[string]string{"orchard irrigation schedule": "Thursday " + kb.ProjectMemoryAccepted, "orchard testing report language": "requested", "orchard irrigation schedule 12345": "Monday"} {
+	for q, want := range map[string]string{"orchard irrigation schedule": "", "orchard testing report language": "", "orchard irrigation schedule 12345": "Monday"} {
 		got := c.MainFacts(ctx, q, nil)
-		if len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, want) {
+		if want == "" && len(got) == 0 {
+			continue
+		}
+		if want == "" || len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, want) {
 			t.Errorf("%s: expected only %q, got %v", q, want, got)
 		}
 	}

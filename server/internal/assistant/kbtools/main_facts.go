@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"html"
 	"os"
-	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -297,11 +296,8 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	}
 	out := result.entries
 	if personal {
-		if result.completed {
-			// Ordinary summaries and logs only stand in for an engine that failed.
-			rows = memoryapp.HighConfidenceLocalFacts(lookup, rows)
-		}
-		out = memoryapp.OrderMainFacts(out, memoryapp.SelectLocalFacts(lookup, rows, project))
+		rows = memoryapp.LocalFacts(lookup, rows, result.completed)
+		out = memoryapp.OrderMainFacts(out, rows)
 	}
 	if ctx.Err() != nil {
 		noteInjectReason(ctx, injectTimeout)
@@ -602,38 +598,6 @@ func localMainFacts(ctx context.Context, e *kb.Engine, query string) []memoryapp
 	return collectMainFacts(ctx, e, query, e.SearchTieredHits)
 }
 
-// Search incident logs by component when the product is stated separately.
-// Keep the full question for summary lookup and final evidence ranking.
-// i18n-ignore: temporal clauses in incident queries.
-var incidentComponent = lazyre.New(`^([A-Za-z][A-Za-z0-9_-]{2,}) +([\p{Han}]{4,16}?)(?:之前|上次|此前|当时|最近|以前).*(?:原因|故障|卡住|失败|出错|阻塞|超时|异常)`)
-
-func mentionsSubject(text, subject string) bool {
-	for _, name := range strings.FieldsFunc(text, func(r rune) bool {
-		return !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-')
-	}) {
-		if strings.EqualFold(name, subject) {
-			return true
-		}
-	}
-	return false
-}
-
-func logMatchesSubject(ctx context.Context, e *kb.Engine, id, subject, text string) bool {
-	if mentionsSubject(text, subject) {
-		return true
-	}
-	for line := range strings.SplitSeq(e.Store.Summary(kb.KindProject, id), "\n") {
-		if ctx.Err() != nil {
-			return false
-		}
-		if len(line) <= memoryapp.HandoffFactMax && mentionsSubject(line, subject) &&
-			memoryQueryAllowed(line) && !kb.AutomatedStatus(line) {
-			return true
-		}
-	}
-	return false
-}
-
 func collectMainFacts(ctx context.Context, e *kb.Engine, query string, search func(context.Context, string, int, func(string) bool) []kb.Hit) []memoryapp.Entry {
 	if !memoryapp.HasFactSubject(query) {
 		return nil
@@ -642,9 +606,7 @@ func collectMainFacts(ctx context.Context, e *kb.Engine, query string, search fu
 		parts := strings.Split(path, "/")
 		return len(parts) != 3 || !(parts[0] == kb.KindProject && (parts[2] == "summary.md" || parts[2] == "log.md") || parts[0] == kb.KindChat && parts[2] == "summary.md")
 	}
-	// Keep current decisions in contention when process logs fill a mixed
-	// search page. Unused summary slots go back to logs and chat summaries.
-	const candidates, summaries = 36, 16
+	const candidates = 36
 	// Finish authorized work before the outer archive timer closes delivery.
 	if deadline, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
@@ -653,37 +615,10 @@ func collectMainFacts(ctx context.Context, e *kb.Engine, query string, search fu
 	}
 	decisions := localDecisions(ctx, e, query)
 	rules := mainWorkingFacts(ctx, query)
-	projectSummary := func(path string) bool {
-		return strings.HasPrefix(path, kb.KindProject+"/") && strings.HasSuffix(path, "/summary.md")
-	}
 	out := append(rules, decisions...)
 	hits := <-readMainBranch(ctx, func() []kb.Hit {
-		return search(ctx, query, summaries, func(path string) bool {
-			return skip(path) || !projectSummary(path)
-		})
+		return search(ctx, query, candidates-len(out), skip)
 	})
-	if ctx.Err() != nil {
-		return out
-	}
-	// The optional log scan must leave time to authorize earlier hits.
-	// Keep the parent deadline for visibility checks and cancellation.
-	used := len(hits) + len(decisions) + len(rules)
-	logCtx := ctx
-	if deadline, ok := ctx.Deadline(); ok && used > 0 {
-		var cancel context.CancelFunc
-		logCtx, cancel = context.WithDeadline(ctx, deadline.Add(-75*time.Millisecond))
-		defer cancel()
-	}
-	logQuery, subject := query, ""
-	if parts := incidentComponent.FindStringSubmatch(query); len(parts) == 3 && memoryapp.HasFactAnchor(parts[2]) {
-		logQuery, subject = parts[2], strings.ToLower(parts[1])
-	}
-	logs := readMainBranch(logCtx, func() []kb.Hit {
-		return search(logCtx, logQuery, candidates-used, func(path string) bool {
-			return skip(path) || projectSummary(path) || subject != "" && !strings.HasPrefix(path, kb.KindProject+"/")
-		})
-	})
-	hits = append(hits, (<-logs)...)
 	for _, hit := range hits {
 		if ctx.Err() != nil {
 			break
@@ -707,10 +642,6 @@ func collectMainFacts(ctx context.Context, e *kb.Engine, query string, search fu
 		if text == "" || len(text) > memoryapp.HandoffFactMax || !memoryQueryAllowed(text) || kb.AutomatedStatus(text) {
 			continue
 		}
-		if subject != "" && !projectSummary(hit.Path) && (kind != kb.KindProject ||
-			!strings.Contains(text, logQuery) || !logMatchesSubject(ctx, e, id, subject, text)) {
-			continue
-		}
 		key := fmt.Sprintf("archive-%x", sha256.Sum256([]byte(hit.Path+"\x00"+text)))
 		entry, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: key, Text: text, SourceRef: hit.Path, Layer: "fact", Status: "active"})
 		if ok {
@@ -724,45 +655,13 @@ func collectMainFacts(ctx context.Context, e *kb.Engine, query string, search fu
 // i18n-ignore: standalone decision intent after an exact project name.
 var decisionOverview = lazyre.New(`(?i)^(?:(?:的|目前|最近|最新|当前|最终|现在|主要|关键)*(?:决定|决策|结论|怎么定的?|如何定的?|定了什么)|(?:(?:latest|recent|current|key) )?(?:decisions|conclusions))[?？。!！]*$`)
 
-// Consult a bounded set of current projects, preferring explicitly named
-// projects. Dispatch resolves retirements and superseded rows before selection.
+// Dispatch resolves retirements and superseded rows before selection.
 func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp.Entry {
 	projects, err := e.Store.ProjectsContext(ctx)
 	if err != nil {
 		return nil
 	}
 	lower := strings.ToLower(query)
-	named := make(map[string]bool, len(projects))
-	for _, p := range projects {
-		if len(p.Name) >= 3 && strings.Contains(lower, strings.ToLower(p.Name)) {
-			named[p.Slug] = true
-			continue
-		}
-		for _, part := range strings.FieldsFunc(p.Slug, func(r rune) bool { return r == '-' || r == '_' }) {
-			if len(part) >= 3 && mentionsSubject(lower, part) {
-				named[p.Slug] = true
-				break
-			}
-		}
-	}
-	bound, _ := ctx.Value(memoryProjectKey{}).(string)
-	slices.SortStableFunc(projects, func(a, b *kb.Project) int {
-		if bound != "" && a.Slug != b.Slug {
-			if a.Slug == bound {
-				return -1
-			}
-			if b.Slug == bound {
-				return 1
-			}
-		}
-		if named[a.Slug] != named[b.Slug] {
-			if named[a.Slug] {
-				return -1
-			}
-			return 1
-		}
-		return b.Updated.Compare(a.Updated)
-	})
 	anchor := namedSubject.FindString(query)
 	var rows []memoryapp.Entry
 	for _, p := range projects[:min(len(projects), 32)] {
@@ -803,7 +702,7 @@ func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp
 			}
 		}
 	}
-	return memoryapp.SelectLocalFacts(query, rows, bound)
+	return rows[:min(len(rows), memoryapp.FactCandidates)]
 }
 
 type mainRulesKey struct{}
@@ -828,10 +727,9 @@ func mainWorkingFacts(ctx context.Context, query string) []memoryapp.Entry {
 			continue
 		}
 		row, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: fmt.Sprintf("rule-%x", sha256.Sum256([]byte(text))), Text: text, SourceRef: "owner:working-rules", Layer: "fact", Status: "active"})
-		if ok {
+		if ok && memoryapp.EntryRelevant(row.Assistant(""), query) {
 			rules = append(rules, row.AtSource("archive", true, true))
 		}
 	}
-	out := memoryapp.SelectLocalFacts(query, rules)
-	return out[:min(2, len(out))]
+	return rules[:min(2, len(rules))]
 }

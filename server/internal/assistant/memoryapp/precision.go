@@ -161,20 +161,14 @@ func HasFactAnchor(query string) bool { return len(sceneTerms(query)) > 0 }
 // HasFactSubject rules out filler and one incidental keyword.
 func HasFactSubject(query string) bool { return len(sceneTerms(query)) >= relevantTerms }
 
-// Strip interrogatives before bigram extraction so fragments spanning
-// the question word and the object cannot count as independent evidence.
-var mainQuestions = strings.NewReplacer("哪个", " ", "哪种", " ", "哪款", " ", "哪些", " ") // i18n-ignore: query vocabulary
-
-// HighConfidenceLocalFacts narrows an authorized local batch in place before
-// fusion. Only the accepted decision and owner rule readers emit these refs.
-func HighConfidenceLocalFacts(query string, local []Entry) []Entry {
+// LocalFacts preserves search order. Only complete identifiers can
+// supplement a completed engine read, including an empty result.
+func LocalFacts(query string, local []Entry, completed bool) []Entry {
 	ids := recallNumber.FindAllString(query, -1)
-	return slices.DeleteFunc(local, func(e Entry) bool {
-		if e.SourceRef() == "owner:working-rules" || strings.HasSuffix(e.SourceRef(), "/memory.jsonl") {
-			return false
-		}
-		return !matchesRecallNumber(ids, e.evidenceText())
-	})
+	if !completed && len(ids) == 0 {
+		return local
+	}
+	return slices.DeleteFunc(local, func(e Entry) bool { return !matchesRecallNumber(ids, e.evidenceText()) })
 }
 
 func matchesRecallNumber(ids []string, text string) bool {
@@ -187,7 +181,7 @@ func matchesRecallNumber(ids []string, text string) bool {
 
 // OrderMainFacts puts the engine's accepted results in its own order. Shared words
 // neither drop nor reorder them. One visible place stays open for a selected
-// local record: a decision, a working rule or an exact number.
+// local record: an exact number or a fallback when the engine fails.
 func OrderMainFacts(engine, local []Entry) []Entry {
 	seen := map[string]bool{}
 	fresh := func(e Entry) bool {
@@ -217,151 +211,4 @@ func OrderMainFacts(engine, local []Entry) []Entry {
 
 func factKey(e Entry) string {
 	return strings.TrimRight(strings.ToLower(strings.Join(strings.Fields(e.evidenceText()), " ")), ".!?。！？") // i18n-ignore: sentence punctuation cutset, not copy
-}
-
-// SelectLocalFacts picks and ranks authorized local evidence by shared words.
-// It never sees the engine's results.
-func SelectLocalFacts(query string, local []Entry, binding ...string) []Entry {
-	requested := evidenceFor(query)
-	diagnosis := incidentQuestion.MatchString(query)
-	answers := map[string]bool{}
-	coverage := map[string]factCoverage{}
-	subject := mainQuestions.Replace(foldDecisionList(query))
-	terms := sceneTerms(subject)
-	allTerms := splitTerms(subject, true)
-	ids := recallNumber.FindAllString(query, -1)
-	scores := map[string]int{}
-	topics := map[string]string{}
-	var out []Entry
-	for _, e := range local {
-		text := e.evidenceText()
-		facets := evidenceFor(text)
-		if !requested.applicable(facets) {
-			continue
-		}
-		overlap := requested.overlap(facets)
-		rule := e.SourceRef() == "owner:working-rules"
-		decision := strings.HasSuffix(e.SourceRef(), "/memory.jsonl")
-		seen := map[string]bool{}
-		matched := map[string]bool{}
-		if decision {
-			text = foldDecisionList(text)
-		}
-		scanTerms(text, true, func(t string) bool {
-			if decision {
-				if _, ok := slices.BinarySearch(allTerms, t); ok {
-					matched[t] = true
-				}
-			}
-			if _, ok := slices.BinarySearch(terms, t); ok && !memrecall.EntityStopwords[t] {
-				seen[t] = true
-			}
-			return false
-		})
-		if e.SourceRef() != "" {
-			var matchedTerms []string
-			for _, term := range terms {
-				if seen[term] {
-					matchedTerms = append(matchedTerms, term)
-				}
-			}
-			topics[e.ID()] = e.SourceRef() + "\x00" + strings.Join(matchedTerms, " ")
-		}
-		// An accepted choice can name defaults and constraints that are
-		// common filler in ordinary prose. Require a specific anchor as well.
-		corroborated := decision && len(seen) > 0 && len(matched) >= max(4, (len(allTerms)+4)/5)
-		supported := overlap.has(delivery|readReceipt) || overlap.has(deployment|runtimeState) ||
-			overlap.has(theme|screenshot) || overlap.has(role|shared) || overlap.has(role|private) || overlap.has(unbound|role) || overlap.has(waiting|polling) || overlap.has(language|reporting)
-		if rule && !requested.allowsRule(overlap) && !(draftTransition(query) && draftTransition(text)) {
-			continue
-		}
-		if len(seen) < max(2, (len(terms)+4)/5) && !corroborated && !supported && !rule {
-			continue
-		}
-		if len(ids) > 0 && !matchesRecallNumber(ids, text) {
-			continue
-		}
-		score := len(seen)
-		if decision {
-			score = len(matched) + 3
-		}
-		if len(binding) == 1 && binding[0] != "" && (e.SourceRef() == "project:"+binding[0] || strings.HasPrefix(e.SourceRef(), "projects/"+binding[0]+"/") || e.where != nil && e.WorkerFact(binding[0])) {
-			score += 5
-		}
-		for term := range seen {
-			if len(term) >= 3 && term[0] >= 'a' && term[0] <= 'z' && strings.Contains(query, strings.ToUpper(term[:1])+term[1:]) {
-				score += 3
-				break
-			}
-		}
-		// A complete visual comparison adds verification detail only after
-		// the record qualifies on its own merits.
-		if requested.has(verification) && facets.has(screenshot|pairedThemes) {
-			overlap.mask |= screenshot | pairedThemes
-		}
-		score += 2 * overlap.count()
-		if rule {
-			score += 7
-		}
-		if requested.has(unbound) && facets.has(global|shared) {
-			score += 6
-		}
-		if requested.has(role|private) && facets.has(role|shared|private) {
-			score += 6
-		}
-		if overlap.has(unbound) || overlap.has(bound) {
-			score += 5
-		}
-		// A verified operating rule or a recorded cause answers the request
-		// more directly than a progress note repeating every query term.
-		answers[e.ID()] = rule && overlap.has(browser|webPage) ||
-			diagnosis && strings.HasSuffix(e.SourceRef(), "/log.md") &&
-				len(seen) >= 2 && incidentExplanation.MatchString(text)
-		coverage[e.ID()] = factCoverage{terms: seen, facets: overlap}
-		scores[e.ID()] = score
-		out = append(out, e)
-	}
-	slices.SortStableFunc(out, func(a, b Entry) int {
-		if answers[a.ID()] != answers[b.ID()] {
-			if answers[a.ID()] {
-				return -1
-			}
-			return 1
-		}
-		return compareFactScore(scores, a, b)
-	})
-	unique := map[string]bool{}
-	covered := map[string]bool{}
-	var primary, additional []Entry
-	for _, e := range out {
-		key := factKey(e)
-		// For narrative summaries, collapse repeated word sets under the same
-		// scope. Keep the order of accepted decisions intact:
-		// exchanging two arguments can reverse a constraint.
-		if topic := topics[e.ID()]; topic != "" && strings.HasSuffix(e.SourceRef(), "/summary.md") {
-			if repeated := summaryKey(key); repeated != "" {
-				if unique[repeated] {
-					continue
-				}
-				unique[repeated] = true
-			}
-		}
-		if unique[key] {
-			continue
-		}
-		unique[key] = true
-		topic := topics[e.ID()]
-		if topic != "" && covered[topic] {
-			// Keep contradictory or additional evidence available after novel topics.
-			additional = append(additional, e)
-			continue
-		}
-		if topic != "" {
-			covered[topic] = true
-		}
-		primary = append(primary, e)
-	}
-	preferCoverage(primary, coverage)
-	ranked := append(primary, additional...)
-	return ranked[:min(len(ranked), FactCandidates)]
 }
