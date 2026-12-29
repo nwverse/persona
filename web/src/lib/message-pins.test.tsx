@@ -43,6 +43,17 @@ afterEach(() => {
 });
 
 describe("message-pins store", () => {
+  it("keeps an earlier generation after reload, a late text read and a reused address", () => {
+    const pin = { mid: "desk", sid: "trip", id: "8#0", role: "user" as const, generation: "a".repeat(32) };
+    const replacement = { ...pin, generation: "b".repeat(32) };
+    pinMessage(pin, "Train");
+    window.dispatchEvent(new StorageEvent("storage", { key: MESSAGE_PINS_STORAGE_KEY }));
+    updatePinnedMessageText(pin.mid, pin.sid, pin.id, "Bus", replacement);
+    toggleMessagePin(replacement, "Train");
+    expect(getMessagePins(pin.mid, pin.sid)).toMatchObject([{ generation: pin.generation, text: "Train" }]);
+    expect(toggleMessagePin(pin, "Train").action).toBe("unpinned");
+  });
+
   it("keeps the saved snapshot through an address change, replay, a move and unpin", () => {
     const old = { mid: "desk", sid: "trip", id: "8#0", role: "user" as const, ts: "2026-12-10T01:00:00Z" };
     const id = "orca-msg-YW5zd2Vy#0";

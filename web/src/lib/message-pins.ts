@@ -50,6 +50,7 @@ export interface MessagePinSource {
   lineId?: string;
   role: MessagePinRole;
   ts?: string;
+  generation?: string;
 }
 
 export type PinMessageResult =
@@ -117,6 +118,21 @@ function persist(map: PinMap, keepKey?: string): void {
   }
 }
 
+// Pin storage has one slot per address. A replacement must not unpin or
+// overwrite the snapshot that the reading panel still owns.
+function differentInput(pin: MessagePin, source: MessagePinSource) {
+  if (pin.role !== "user" || !/^\d+#\d+$/.test(pin.id)) return false;
+  if (pin.generation || source.generation) return pin.generation !== source.generation;
+  return pin.ts !== source.ts && Date.parse(pin.ts ?? "") !== Date.parse(source.ts ?? "");
+}
+
+export function usePinState(source?: MessagePinSource) {
+  return useSyncExternalStore(subscribe, () => {
+    const pin = source && getMessagePins(source.mid, source.sid).find((p) => p.id === source.id);
+    return pin && source ? differentInput(pin, source) ? "other" : "pinned" : "absent";
+  }, () => "absent");
+}
+
 export function isMessagePinned(mid: string | undefined, sid: string | undefined, id: string | undefined): boolean {
   if (!mid || !sid || !id) return false;
   return getMessagePins(mid, sid).some((pin) => pin.id === id);
@@ -127,7 +143,7 @@ export function relinkMessagePins(mid: string, sid: string, items: readonly Item
   const current = getMessagePins(mid, sid);
   if (!current.length) return;
   const next = current.map((pin) => {
-    if (pin.role !== "user" || !pin.ts) return pin;
+    if (pin.role !== "user" || !pin.ts || pin.generation) return pin;
     const time = Date.parse(pin.ts);
     const original = items.find((it) => it.id && it.previous_item_id === pin.id && it.role === pin.role && it.ts &&
       Date.parse(it.ts) === time);
@@ -164,6 +180,7 @@ export function pinMessage(source: MessagePinSource, text: string, now = Date.no
   const nextPin: MessagePin = Object.freeze({
     id,
     role: source.role,
+    generation: source.generation,
     excerpt,
     text: bounded,
     pinnedAt: existingIndex >= 0 ? current[existingIndex]!.pinnedAt : now,
@@ -182,7 +199,7 @@ export function pinMessage(source: MessagePinSource, text: string, now = Date.no
 }
 
 /** Refresh a pinned message's stored text once full paged text loads (no-op if no longer pinned). */
-export function updatePinnedMessageText(mid: string, sid: string, id: string, fullText: string): void {
+export function updatePinnedMessageText(mid: string, sid: string, id: string, fullText: string, source?: MessagePinSource): void {
   if (!mid || !sid || !id) return;
   const map = ensureCache();
   const key = pinChatKey(mid, sid);
@@ -194,6 +211,7 @@ export function updatePinnedMessageText(mid: string, sid: string, id: string, fu
   const excerpt = makePinExcerpt(bounded);
   if (!excerpt) return;
   const prev = current[index]!;
+  if (source && differentInput(prev, source)) return;
   if (prev.text === bounded && prev.excerpt === excerpt) return;
   const updated: MessagePin = Object.freeze({ ...prev, text: bounded, excerpt });
   map.set(key, Object.freeze(current.map((pin, i) => (i === index ? updated : pin))));
@@ -218,6 +236,8 @@ export function unpinMessage(mid: string, sid: string, id: string): MessagePin |
 }
 
 export function toggleMessagePin(source: MessagePinSource, text: string, now = Date.now()): TogglePinResult {
+  const saved = getMessagePins(source.mid, source.sid).find((p) => p.id === source.id);
+  if (saved && differentInput(saved, source)) return { action: "empty" };
   const existing = unpinMessage(source.mid, source.sid, source.id);
   if (existing) return { action: "unpinned", pin: existing };
   const result = pinMessage(source, text, now);

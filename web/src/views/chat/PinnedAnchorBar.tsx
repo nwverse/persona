@@ -41,6 +41,7 @@ export function locatePinnedElement(scroller: HTMLElement | null, pin: MessagePi
   if (!scroller || !pin) return null;
   const escapedId = escapeSelector(pin.id);
   const matches = scroller.querySelectorAll<HTMLElement>(`[data-items~="${escapedId}"]`);
+  if (pin.generation) return [...matches].find((el) => el.dataset.inputGeneration === pin.generation) ?? null;
   for (const el of matches) {
     if (el.matches("[data-answer], [data-user-bubble]")) return el;
   }
@@ -103,6 +104,7 @@ export function PinnedSidePanelAction({
           mid,
           sid,
           id: pin.id,
+          generation: pin.generation,
           lineId: pin.lineId,
           role: pin.role,
           text: pin.text,
