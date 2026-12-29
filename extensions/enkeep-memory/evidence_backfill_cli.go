@@ -540,7 +540,7 @@ func checkPreservationSegment(seg preservationSegment) error {
 		}
 		for token, n := range want.tokens {
 			if got.tokens[token] != n {
-				return fmt.Errorf("%s row %q for %q missing or duplicated; refusing swap", seg.name, token, key)
+				return fmt.Errorf("%s evidence rows for entry %q differ from the pre-apply snapshot; refusing swap", seg.name, key)
 			}
 		}
 		if seg.exactContent && !reflect.DeepEqual(want.canonical, got.canonical) {
