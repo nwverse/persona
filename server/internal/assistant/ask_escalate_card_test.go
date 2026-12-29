@@ -31,7 +31,7 @@ func TestAskEscalateUnattendedCard(t *testing.T) {
 			t.Cleanup(func() {
 				_ = e.s.resolve(ix.ID, proto.Resolution{Dismiss: true})
 			})
-			first := e.noticeWith("conv1", "interaction_id="+ix.ID)
+			first := e.noticeIn("conv1", "interaction_id="+ix.ID)
 			wakeID := prompts.RelayMessageID(first)
 			if wakeID == "" || !e.lastShown(ix.ID).Delegating || e.pushesOf(ix.ID) != 0 {
 				t.Fatal("unattended approval did not stay with its reviewer")

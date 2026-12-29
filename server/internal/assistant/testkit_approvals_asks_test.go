@@ -548,6 +548,15 @@ func (e *routeEnv) noticeWith(to, want string) string {
 	return told[slices.IndexFunc(told, has)]
 }
 
+// noticeIn is noticeWith once the message has left the relay queue too. The fake records a send before that, and a turn
+// that ends with input still queued looks at no card wake.
+func (e *routeEnv) noticeIn(to, want string) string {
+	e.t.Helper()
+	n := e.noticeWith(to, want)
+	waitFor(e.t, to+"'s relay queue to empty", func() bool { return e.s.queuedFor(to) == 0 })
+	return n
+}
+
 // settleService waits until s's supervision messages due have gone out. Taking the digest lock for each observation
 // covers restoration as well as delivery and closes the window where a finishing delivery arms its retry.
 func settleService(t *testing.T, s *Service) {

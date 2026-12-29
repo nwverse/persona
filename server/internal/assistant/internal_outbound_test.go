@@ -114,7 +114,7 @@ func TestInternalOutboundCardReturnsToApp(t *testing.T) {
 			})
 
 			if tc.status == proto.StatusIdle {
-				first := e.noticeWith("bg1", "interaction_id="+ix.ID)
+				first := e.noticeIn("bg1", "interaction_id="+ix.ID)
 				for _, want := range []string{
 					"interaction_answer", `"interaction_id":"ix_internal_outbound"`, `"machine":"server"`, `"session_id":"conv1"`,
 					`"allow":true`, `"reason":`, `machine="mac" session_id="worker-1"`, `todo_id="` + e.todo.ID + `"`,
@@ -130,7 +130,7 @@ func TestInternalOutboundCardReturnsToApp(t *testing.T) {
 				placeholder := proto.Item{Role: "assistant", Kind: proto.KindText, Text: "I cannot decide."}
 				e.f.setItems(cardWakeInput(first), placeholder)
 				e.s.assistantTurnSettled(ctx, "server", "bg1")
-				retry := e.noticeWith("bg1", "previous turn left this card unhandled")
+				retry := e.noticeIn("bg1", "previous turn left this card unhandled")
 				if id := prompts.RelayMessageID(first); id == "" || prompts.RelayMessageID(retry) != id+"-retry" {
 					t.Fatal("retry must have a distinct delivery ID tied to the original card")
 				}
