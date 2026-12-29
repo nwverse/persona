@@ -92,6 +92,8 @@ type app struct {
 	portraitRefOK  bool                  // true when portraitRefKey already ran on an immutable projection
 	portraitRefKey portraitLightRefreshKey
 	memCacheMu     sync.RWMutex          // protects snapshot-keyed PersonPortraits, extras, and ExitTrace caches
+	viewMu         sync.Mutex            // protects recentServedViews
+	recentViews    []servedView          // recently read room/verification views to prebuild before a swap
 	memCache       memorySourceCache     // immutable snapshot-keyed cache (memory_source.go)
 	memoryNotify   memoryChangedNotifier // coalesced, non-blocking memory.changed delivery (memory_changed_notify.go)
 	ppSF           personPortraitsSF     // singleflight guard for cold PersonPortraits rebuilds
@@ -150,6 +152,7 @@ type app struct {
 	pubStartupCfgGen       uint64                // pubCfgGen captured when pubStartupState was enqueued
 	pubCfgGen              uint64                // monotonic counter bumped when UpdateConfig changes refresh-relevant settings
 	pubDirty               bool                  // true when pubLatest has not yet been picked up by runPublishWorker
+	pubImmediate           bool                  // a queued refresh must invalidate derived projections immediately
 	pubRunning             bool                  // true while the single runPublishWorker goroutine is active
 	pubClosed              bool                  // set by Close()/Stop() to prevent new timers/workers during shutdown
 	pubDebounce            time.Duration         // defaults to publishRefreshDebounceDefault; <0 skips debounce in tests
@@ -158,13 +161,14 @@ type app struct {
 	pubGenQueued           uint64                // monotonic counter incremented on each onPublish enqueue
 	pubGenDone             uint64                // highest queued generation completed by runPublishWorker
 	pubWG                  sync.WaitGroup        // tracks active runPublishWorker goroutine
-	warmPending            *store.State          // latest snapshot queued for standalone warmMemoryPoolAsync
-	warmRunning            bool                  // singleflight guard for standalone warmMemoryPoolAsync
-	warmWG                 sync.WaitGroup        // tracks standalone warmMemoryPoolAsync worker
+	servedPub              servedPublisher       // guarded by pubMu: versioned served-set publication and warm builds
 	onPublishRefreshHook   func(st *store.State) // optional test observer invoked inside runPublishWorker
 	onPublishWorkerStart   func()                // optional test hook invoked when runPublishWorker starts
 	onCfgPublishSnap       func()                // optional test observer invoked under pubMu before config refresh reads Live.Snapshot
 	onWarmMemoryPoolDone   func()                // optional test hook invoked when warmMemoryPoolForSnapshot returns
+	onWarmBuildError       func() error          // optional test hook simulating a background build failure
+	onServedCheckpoint     func(stage string)    // optional test hook before the served snapshot read
+	onPublisherExit        func()                // optional test hook while the publisher holds its exit decision lock
 	idleReclaimMu          sync.Mutex            // protects one-shot idle memguard.Reclaim timer & shutdown flag
 	idleReclaimTimer       *time.Timer           // single-shot timer fired once after idleReclaimDelay of inactivity
 	idleReclaimClosed      bool                  // set by Close() under idleReclaimMu before waiting on idleReclaimWG
@@ -244,9 +248,11 @@ type app struct {
 	// in the single-flight background worker (never inside recallDerivedFor).
 	// Swapped via a single atomic store; nil before the first build.
 	recallIndex           atomic.Pointer[recallIndexBundle]
-	recallIndexSnapSeq    uint64 // guarded by memCacheMu; monotonic snapshot seq of stored recallIndex
-	recallIndexDeltaGen   uint64 // guarded by memCacheMu; monotonic LiveDelta gen of stored recallIndex
-	recallIndexBuildGen   uint64 // guarded by memCacheMu; monotonic memCache.gen captured before build
+	recallIndexSnapSeq    uint64            // guarded by memCacheMu; monotonic snapshot seq of stored recallIndex
+	recallIndexDeltaGen   uint64            // guarded by memCacheMu; monotonic LiveDelta gen of stored recallIndex
+	recallIndexBuildGen   uint64            // guarded by memCacheMu; revision of the recall projection inputs
+	recallInputKey        recallSnapshotKey // guarded by memCacheMu; last observed recall-only inputs
+	recallInputSeq        uint64            // guarded by memCacheMu; monotonic revision of recallInputKey
 	recallBuildMu         sync.Mutex
 	recallBuildClosed     bool
 	recallBuildRunning    bool
@@ -258,7 +264,6 @@ type app struct {
 	recallBuildCancel     context.CancelFunc // cancels active background builder on Close
 	recallBuildDone       chan struct{}      // closed when the active background builder exits
 	recallBuildFallback   *store.State       // optional state for publish callers when Live snapshot is absent
-	recallBuildWarmPool   *store.State       // snapshot to warm after recall index/catalog update completes
 	recallBuildReclaimFn  func(phase string) bool
 	recallDerived         atomic.Pointer[recallSnapshotDerived]
 	recallRestoredToolMu  sync.Mutex
@@ -514,10 +519,7 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	if !deferSplitMigration {
 		memguard.Reclaim("startup")
 	}
-	// Immediately kick the startup publish worker on the same path as regular
-	// publishes so warmMemoryPoolForSnapshot finishes before the background
-	// recall index build starts. If nothing is pending to publish, startup
-	// directly triggers one recall index build.
+	// Start the normal publish path before the first background recall build.
 	a.kickStartupPublishWorker()
 	if !a.readOnly {
 		bootCtx, bootCancel := context.WithCancel(ctx)
@@ -711,13 +713,15 @@ func (a *app) Close() {
 
 		a.pubMu.Lock()
 		a.pubClosed = true
+		if a.servedPub.retryTimer != nil {
+			a.servedPub.retryTimer.Stop()
+		}
 		if a.pubTimer != nil {
 			a.pubTimer.Stop()
 			a.pubTimer = nil
 		}
 		a.pubLatest = nil
 		a.pubDirty = false
-		a.warmPending = nil
 		a.notifyPubWaitersLocked()
 		a.pubMu.Unlock()
 
@@ -791,7 +795,7 @@ func (a *app) Close() {
 			a.histWG.Wait()
 			a.pubWG.Wait()
 			a.waitRecallIndexBuild()
-			a.warmWG.Wait()
+			a.waitWarmPool()
 			a.fastWG.Wait()
 			a.forgetWG.Wait()
 			a.shownWG.Wait()
@@ -1479,9 +1483,8 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	if readChanged {
 		a.invalidateMemoryCaches("config")
 	}
-	publishRefresh := false
 	if refreshCfgChanged {
-		publishRefresh = a.scheduleConfigPublishRefresh()
+		a.scheduleConfigPublishRefresh()
 	}
 	if modelRouteChanged {
 		log.Printf("enkeep-memory: model route updated (mode=%s, primary=%d, fallback=%d)",
@@ -1538,9 +1541,6 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		}
 		log.Printf("enkeep-memory: wire_applicability is now %t (active=%t, reincluded=%t)",
 			enabled, active, reincluded)
-	}
-	if !publishRefresh && (claimsReadChanged || standingProfileChanged || wireApplicabilityChanged) && a.c != nil && a.c.OnPublish != nil {
-		a.warmMemoryPoolAsync()
 	}
 	if cfg.PauseBackground {
 		log.Printf("enkeep-memory: pause_background enabled; automatic background tasks paused")
@@ -1876,13 +1876,13 @@ func (a *app) tick(ctx context.Context) {
 	// The periodic overview (overview_app.go): the week's cross-event synthesis once the week's pass has run, and on
 	// the first Monday of a month the month's consolidation; before the report, which carries them, and the reruns.
 	if weeklyDue && weeklyDone && a.overviewDue(lastWeek) && !pressureBlocked {
-		a.startPass(ctx, kindOverview, lastWeek)
+		a.startPass(withBackgroundCuration(ctx), kindOverview, lastWeek)
 		return
 	}
 	if weeklyDue {
 		if month := a.monthDue(monday, lastWeek); month != "" {
 			if !pressureBlocked {
-				a.startPass(ctx, kindOverviewMonth, month)
+				a.startPass(withBackgroundCuration(ctx), kindOverviewMonth, month)
 			}
 			return
 		}
@@ -3435,7 +3435,7 @@ func (a *app) seedPortraitAtStart(st *store.State, dir string) {
 // saveAndSetPortrait serializes saving portrait.json via SaveBytes with building its verified
 // post-rename FileFingerprint and swapping portraitSnap under portraitIOMu so concurrent reloads
 // cannot clobber a newer write or bind a mismatched fingerprint.
-func (a *app) saveAndSetPortrait(dir string, pt *portrait.Portrait, notify bool) error {
+func (a *app) saveAndSetPortrait(dir string, pt *portrait.Portrait, notify bool, background ...bool) error {
 	if a == nil || pt == nil {
 		return nil
 	}
@@ -3456,18 +3456,24 @@ func (a *app) saveAndSetPortrait(dir string, pt *portrait.Portrait, notify bool)
 	}
 	a.swapPortraitLocked(pt, dir, fp, hasFP)
 	a.portraitIOMu.Unlock()
-	if notify {
-		a.invalidateMemoryCaches("portrait")
-		return nil
-	}
-	a.invalidateLocalMemoryCaches()
+	a.notePortraitMemoryChange(notify, len(background) > 0 && background[0])
 	return nil
+}
+
+func (a *app) notePortraitMemoryChange(notify, background bool) {
+	if background {
+		a.servedChanged(false, "portrait")
+	} else if notify {
+		a.invalidateMemoryCaches("portrait")
+	} else {
+		a.servedChanged(true, "local")
+	}
 }
 
 // commitRefreshedPortrait commits the result of an out-of-lock portrait.RefreshWithFingerprint
 // (such as a model-assisted refresh) under portraitIOMu, verifying that a saved file was not
 // already superseded on disk by a newer concurrent edit before swapping portraitSnap.
-func (a *app) commitRefreshedPortrait(dir string, pt *portrait.Portrait, fp store.FileFingerprint, saved bool, notify bool) {
+func (a *app) commitRefreshedPortrait(dir string, pt *portrait.Portrait, fp store.FileFingerprint, saved bool, notify bool, background ...bool) {
 	if a == nil || pt == nil {
 		return
 	}
@@ -3508,11 +3514,7 @@ func (a *app) commitRefreshedPortrait(dir string, pt *portrait.Portrait, fp stor
 	if !swapped {
 		return
 	}
-	if notify {
-		a.invalidateMemoryCaches("portrait")
-		return
-	}
-	a.invalidateLocalMemoryCaches()
+	a.notePortraitMemoryChange(notify, len(background) > 0 && background[0])
 }
 
 // openPortrait loads portrait.json beside state.json if it exists and records its disk fingerprint.
@@ -3697,7 +3699,7 @@ func (a *app) setPortraitLocal(pt *portrait.Portrait) {
 	a.portraitIOMu.Lock()
 	a.swapPortraitLocked(pt, "", store.FileFingerprint{}, false)
 	a.portraitIOMu.Unlock()
-	a.invalidateLocalMemoryCaches()
+	a.servedChanged(true, "local")
 }
 
 func (a *app) swapPortraitLocked(pt *portrait.Portrait, dir string, fp store.FileFingerprint, hasFP bool) {
@@ -3842,7 +3844,7 @@ func (a *app) portraitRefreshLight(st *store.State) {
 	a.portraitRefreshLightCore(st, true)
 }
 
-func (a *app) portraitRefreshLightCore(st *store.State, checkDisk bool) {
+func (a *app) portraitRefreshLightCore(st *store.State, checkDisk bool, background ...bool) {
 	if a.readOnly || st == nil || a.c == nil || a.c.St == nil || a.c.St.Dir == "" {
 		return
 	}
@@ -3914,6 +3916,13 @@ func (a *app) portraitRefreshLightCore(st *store.State, checkDisk bool) {
 	}
 
 	notify := reloaded
+	notifyMemory := func() {
+		if len(background) > 0 && background[0] && !reloaded && !checkDisk {
+			a.servedChanged(false, "portrait")
+		} else {
+			a.invalidateMemoryCaches("portrait")
+		}
+	}
 	if pt != nil {
 		if saved {
 			if a.commitPortraitIfSeqLocked(startSeq, pt, dir, nextFP, nextFP.Exists) {
@@ -3921,7 +3930,7 @@ func (a *app) portraitRefreshLightCore(st *store.State, checkDisk bool) {
 			}
 			a.portraitIOMu.Unlock()
 			if notify {
-				a.invalidateMemoryCaches("portrait")
+				notifyMemory()
 			}
 			return
 		}
@@ -3931,7 +3940,7 @@ func (a *app) portraitRefreshLightCore(st *store.State, checkDisk bool) {
 			}
 			a.portraitIOMu.Unlock()
 			if notify {
-				a.invalidateMemoryCaches("portrait")
+				notifyMemory()
 			}
 			return
 		}
@@ -3955,7 +3964,7 @@ func (a *app) portraitRefreshLightCore(st *store.State, checkDisk bool) {
 	}
 	a.portraitIOMu.Unlock()
 	if notify {
-		a.invalidateMemoryCaches("portrait")
+		notifyMemory()
 	}
 }
 
@@ -4112,7 +4121,6 @@ func (a *app) runPostWeeklyPortraitRefresh(ctx context.Context, asOfDay string) 
 	}
 	if pt != nil {
 		a.commitRefreshedPortrait(a.c.St.Dir, pt, fp, saved, true)
-		a.warmMemoryPoolAsync()
 	}
 	return nil
 }
@@ -4230,7 +4238,7 @@ func (a *app) syncLedgerRejection(ledgerRef string, evidenceIDs []string, text, 
 	}); err != nil {
 		a.logf("enkeep-memory: sync ledger rejection: %v", err)
 	}
-	a.invalidateLocalMemoryCaches()
+	a.servedChanged(true, "local")
 	return retired
 }
 
@@ -4432,7 +4440,7 @@ func (a *app) markWrongAndSyncLineageLocked(ids []string, markedBy, reason strin
 	// is off still protect replays once shadow/on is enabled.
 	a.syncCorrectionTombstonesForEntries(tombEntries)
 	if len(specs) > 0 || l0Changed {
-		a.invalidateLocalMemoryCaches()
+		a.servedChanged(true, "local")
 	}
 	return markedLabels, missing, l0Changed
 }
@@ -4552,7 +4560,6 @@ func (a *app) handleHubMarkWrong(ctx context.Context, eventID, recordID, text, r
 	}
 	if notifyPrimaryCommit {
 		a.invalidateMemoryCaches("mark_wrong")
-		a.warmMemoryPoolAsync()
 	}
 }
 

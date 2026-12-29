@@ -295,7 +295,7 @@ func NewBusHub(o BusOptions) *BusHub {
 		OnWake: o.OnWake,
 	}
 	capabilities := []string{assistantwire.CapabilityConfigOwn, assistantwire.CapabilitySettingsCopy, assistantwire.CapabilityAgentSessionArchives,
-		assistantwire.CapabilityAgentSessionArchiveClose, assistantwire.CapabilityAgentSessionIdleArchive, assistantwire.CapabilityAgentNaming, assistantwire.CapabilityAgentAutoname, assistantwire.CapabilityMachinesOwn,
+		assistantwire.CapabilityAgentSessionArchiveClose, assistantwire.CapabilityAgentSessionIdleArchive, assistantwire.CapabilityAgentSessionVisibility, assistantwire.CapabilityAgentNaming, assistantwire.CapabilityAgentAutoname, assistantwire.CapabilityMachinesOwn,
 		assistantwire.CapabilityMeetingAttendance, assistantwire.CapabilityMeetingConversation, assistantwire.CapabilityMeetingPhotos, assistantwire.CapabilityMeetingLiveView,
 		assistantwire.CapabilityMeetingHighlights, assistantwire.CapabilityMeetingNotes, assistantwire.CapabilityMeetingEcho, assistantwire.CapabilityMeetingTranscription, assistantwire.CapabilityMeetingSpeakers,
 		assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityExecutionPoolReserve, assistantwire.CapabilityAgentStartPlan,
@@ -784,6 +784,10 @@ func (b *BusHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage,
 	method := assistantwire.DeviceMethod
 	if nodeproto.SupportsRetireCancel(p.Method) {
 		method = assistantwire.DeviceRetireMethod
+	}
+	var err error
+	if p.Params, err = devicewire.ResolveNodeParams(ctx, p.Method, p.Params); err != nil {
+		return nil, beforeNodeWrite(devicewire.SessionPolicyMethod(p.Method), err)
 	}
 	out, err := buswire.Call(ctx, b.client, method, p)
 	var re *rpc.Error

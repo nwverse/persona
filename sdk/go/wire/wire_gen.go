@@ -1081,6 +1081,23 @@ type OutboundItem struct {
 	// The outbound surfaces this hook handles: message and/or document. The authoritative wire enum is OutboundSurface
 	// in outbound.schema.json.
 	Surfaces []string `json:"surfaces"`
+	// Optional binding of this provider's stable annotation codes (the codes it returns in outbound.prepare) to the
+	// neutral card hint categories Core renders. The hint is only attached when a prepare result for a declared surface
+	// returns that code; Core never derives it from the provider response. A code omitted here carries no card
+	// suggestion. The message categories require the message surface and the document category requires the document
+	// surface.
+	AnnotationHints []OutboundAnnotationHint `json:"annotation_hints,omitempty"`
+}
+
+// OutboundAnnotationHint: one provider annotation code bound to a neutral card hint category for one outbound
+// surface. Codes are provider-owned machine identifiers; the category is Core's fixed presentation vocabulary. The
+// hub rejects a hint whose surface mismatch with the declaring item and duplicate codes for the same surface.
+type OutboundAnnotationHint struct {
+	// The annotation code this extension returns in outbound.prepare results.
+	Code string `json:"code"`
+	// Neutral card category: missing_decision_ask and dialect_residual bind to the message surface, referenced_doc_stale
+	// to the document surface.
+	Hint string `json:"hint"`
 }
 
 // MemorySourceItem: the extension's memory, read by the manager one entry at a time (memory.entries;
@@ -8875,6 +8892,8 @@ type ChannelSendParams struct {
 	Kind         string `json:"kind"`
 	// The owner's message it answers (ChannelMessage.id).
 	ReplyTo string `json:"reply_to,omitempty"`
+	// Experimental. This answer reports progress while the conversation still supervises open work.
+	WorkPending bool `json:"work_pending,omitempty"`
 	// Pictures to send after text, in order, to a channel with capabilities.images_out only: JPEG or PNG of at most 3 MB
 	// each. text may then be empty. They belong to this ref: sent once with it, like the text.
 	Images []ChannelBlob `json:"images,omitempty"`
@@ -8895,6 +8914,9 @@ type ChannelAsk struct {
 // ChannelSendResult: channel.send's answer: the chat app's id of what was sent, for channel.edit.
 type ChannelSendResult struct {
 	MessageID string `json:"message_id,omitempty"`
+	// Experimental. Return this opaque, account-scoped receipt for a pending answer to opt into a receipt-only
+	// channel.edit. Reuse it for retries and split pieces of the same reply.
+	WorkReceipt string `json:"work_receipt,omitempty"`
 }
 
 // ChannelPressStatus: what became of a press. answered: it counted. processing: it was taken and its result is not
@@ -8960,13 +8982,15 @@ type ChannelTypingParams struct {
 	On           bool   `json:"on"`
 }
 
-// ChannelEditParams: channel.edit (capabilities.progress, or capabilities.asks buttons): replace the text of a
-// message sent before. On a message sent with ask it also removes the buttons: the question is over and text says how
-// it ended.
+// ChannelEditParams: channel.edit replaces the text of a previous message (progress or asks buttons) and removes any
+// question buttons. A program that issued a work receipt also accepts a receipt-only edit to finish the original
+// indicator without changing message content.
 type ChannelEditParams struct {
 	Contribution string `json:"contribution"`
-	MessageID    string `json:"message_id"`
-	Text         string `json:"text"`
+	MessageID    string `json:"message_id,omitempty"`
+	Text         string `json:"text,omitempty"`
+	// Only the opaque receipt issued by this channel. Retrying the same receipt has no further effect.
+	WorkReceipt string `json:"work_receipt,omitempty"`
 }
 
 // KBImportCheckpointParams: the host selects the provider, source, account and chat for this import.
@@ -17384,6 +17408,7 @@ var newDef = map[string]func() any{
 	"CloudCustomAction":                   func() any { return new(CloudCustomAction) },
 	"TerminalSessionItem":                 func() any { return new(TerminalSessionItem) },
 	"OutboundItem":                        func() any { return new(OutboundItem) },
+	"OutboundAnnotationHint":              func() any { return new(OutboundAnnotationHint) },
 	"MemorySourceItem":                    func() any { return new(MemorySourceItem) },
 	"RepositoryLinkLabel":                 func() any { return new(RepositoryLinkLabel) },
 	"RoutineFactsItem":                    func() any { return new(RoutineFactsItem) },

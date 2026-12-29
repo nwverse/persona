@@ -443,6 +443,14 @@ struct ChatsView: View {
     /// Programmatic list opens close the custom field just like a NavigationLink. System search keeps its own closing.
     private var listPushPath: Binding<NavigationPath> { ownsTop ? pushing : $path }
 
+    private var agentsSplitPlaceholder: some View {
+        SplitPlaceholder(
+            symbol: Theme.Icon.agents,
+            title: String(localized: "Choose an Agent"),
+            message: String(localized: "Click an agent in the list on the left to open its chat here.")
+        )
+    }
+
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("ChatsView")
@@ -465,8 +473,7 @@ struct ChatsView: View {
                             .id(value)
                             .sidebarRootPage(ownsBack: value.base is SessionKey)
                     } else {
-                        SplitPlaceholder(symbol: Theme.Icon.agents, title: String(localized: "Choose an Agent"),
-                                         message: String(localized: "Click an agent in the list on the left to open its chat here."))
+                        agentsSplitPlaceholder
                     }
                 }
                 #if DEBUG && os(iOS)
@@ -478,8 +485,7 @@ struct ChatsView: View {
                 // (embedded) draws the root the sidebar picked, the conversation or another page (#8359).
                 AssistantView()
             } else {
-                SplitPlaceholder(symbol: Theme.Icon.agents, title: String(localized: "Choose an Agent"),
-                                 message: String(localized: "Click an agent in the list on the left to open its chat here."))
+                agentsSplitPlaceholder
             }
         }
         .environment(\.unifiedPath, unified == nil ? nil : pushing)
@@ -1700,6 +1706,7 @@ struct AgentsList: View {
         // the last row scroll clear of it. Elsewhere the list's own margin, as before.
         .overlay(alignment: .bottom) { if unified != nil { ListEdgeFog(edge: .bottom, color: UnifiedSidebar.columnColor) } }
         .contentMargins(.bottom, unified != nil ? ListEdgeFog.height : nil, for: .scrollContent)
+        .contentMargins(.horizontal, sidebarRows?.alignedColumn == true ? Theme.Space.flush : nil, for: .scrollContent)
         // The changed default said once (#12514, PRINCIPLES 1), when a read row first stays, with the way to change it
         // back: floating at the list's foot, not in the list, so no row moves when it comes or goes. A section at the
         // list's top, put in while the chat was open over it, moved the rows ~570 pt on the way back.
@@ -1713,7 +1720,7 @@ struct AgentsList: View {
 
     func styledAgentList<Content: View>(_ list: Content, base: [Session], interactions: [Interaction]) -> some View {
         list
-        .modifier(AgentsListStyle(capsules: floating, room: ownsTop && shell != nil && railEdge == nil && !compactTop, ownsTop: ownsTop))
+        .modifier(AgentsListStyle(capsules: floating || sidebarRows?.alignedColumn == true, room: ownsTop && shell != nil && railEdge == nil && !compactTop, ownsTop: ownsTop))
         // Between the two layouts, slid with the field (`AgentsHeader.compact`); the page's color behind it.
         .modifier(ListShift(progress: ownsTop && header.up ? 1 : 0, compact: ownsTop && header.compact,
                             shift: AgentsHeader.shift(shell: shell != nil)) { [header] in
@@ -1873,9 +1880,14 @@ struct AgentsList: View {
 
     @ViewBuilder func filterBar(_ base: [Session]) -> some View {
         if unified != nil, !ownsTop, directoryLayout.choice(.search) != nil, showsDirectorySearch {
-            TextField("Search Agents", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .padding(.horizontal, Theme.Space.page)
+            SearchCapsuleField(
+                prompt: String(localized: "Search Agents"),
+                text: $query,
+                surface: .chip(height: Theme.Size.wellL),
+                font: Theme.Font.secondary,
+                iconFont: Theme.Font.secondaryMedium
+            )
+            .padding(.horizontal, Theme.Space.page)
         }
         if directoryLayout.shows(.filters) {
             QuickFilterBar(selection: quick, counts: model.sessionLists.paged ? [:] : filterCounts,
@@ -2301,7 +2313,7 @@ struct AgentsList: View {
             }
         }
         // Where the Persona rows' headings start (their row's inset and their own), so the three headings line up.
-        .padding(.leading, Theme.Space.s + Theme.Space.m)
+        .padding(.leading, sidebarRows?.alignedColumn == true ? Theme.Space.l : Theme.Space.s + Theme.Space.m)
         .padding(.trailing, Theme.Space.s)
         .padding(.top, SidebarHeadingBox.above)
         // The Separate layout's Agents tab has no Pages heading for the head to place its face by (`rowsLeading`): it
