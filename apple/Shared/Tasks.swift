@@ -2319,7 +2319,7 @@ nonisolated extension APIClient {
     /// A conversation's feed after `since` (nil: all of it), with the plans its `plan` items name.
     func feed(conversation: String, since: Date? = nil, cursor: String? = nil,
               beforeClear: Bool = false, timelineMeta: Bool = false) async throws -> FeedResponse {
-        let id = conversation.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))) ?? conversation
+        let id = HubPath.segment(conversation)
         var query: [String: String]
         if let cursor {
             query = ["cursor": cursor]
@@ -2812,12 +2812,12 @@ nonisolated extension APIClient {
     }
 
     private static func pathPart(_ id: String) -> String {
-        id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))) ?? id
+        HubPath.segment(id)
     }
 
     /// The conversation's Today card for the user's day (made on the first call of the day).
     func today(conversation: String) async throws -> FeedItem {
-        let id = conversation.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? conversation
+        let id = HubPath.segment(conversation)
         return try await post("/api/v1/assistant/conversations/\(id)/today", as: ItemResponse.self).item
     }
 
@@ -2843,7 +2843,7 @@ nonisolated extension APIClient {
             var text: String
             enum CodingKeys: String, CodingKey { case text, todoID = "todo_id" }
         }
-        let id = conversation.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? conversation
+        let id = HubPath.segment(conversation)
         return try await post("/api/v1/assistant/conversations/\(id)/route", body: Body(todoID: todoID, text: text), as: ItemResponse.self).item
     }
 }

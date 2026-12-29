@@ -71,7 +71,7 @@ nonisolated extension APIClient {
 
     /// `id` escaped for one segment of a path.
     static func todoPath(_ id: String) -> String {
-        id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))) ?? id
+        HubPath.segment(id)
     }
 
     private struct TodoAnswer: Decodable, Sendable {

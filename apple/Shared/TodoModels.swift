@@ -236,10 +236,9 @@ nonisolated enum TodosLogic {
         "\(prefix)/\(pathComponent(todoID))/spaces/\(pathComponent(machineID))/\(pathComponent(space))"
     }
 
-    /// One segment of a todo route, as `encodeURIComponent` encodes it.
+    /// One segment of a todo route, RFC 3986 percent-encoded via `HubPath.segment`.
     static func pathComponent(_ value: String) -> String {
-        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
-        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+        HubPath.segment(value)
     }
 
     static func agentSource(_ agent: TodoItem.Agent, lookup: SessionLookup? = nil) -> String? {
@@ -820,7 +819,7 @@ extension APIClient {
     /// Core receipt (`{task, still_running?}`); personal rows use the module item (`{item}`).
     func updateTodoReply(id: String, title: String? = nil, notes: String? = nil, done: Bool? = nil,
                          domain: TodoDomain? = nil, opID: UUID? = nil) async throws -> TodoWriteReply {
-        let encId = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let encId = HubPath.segment(id)
         let body = UpdateTodoRequest(title: title, notes: notes, done: done)
         let timeout: TimeInterval = done == true ? Self.todoCloseConfirmWait : 30
         let target = domain ?? defaultTodoWriteDomain
@@ -903,7 +902,7 @@ extension APIClient {
     }
 
     public func updateTodoPlan(id: String, _ change: TodoPlanChange, domain: TodoDomain? = nil) async throws -> TodoItem {
-        let encId = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let encId = HubPath.segment(id)
         let target = domain ?? defaultTodoWriteDomain
         switch target {
         case .task:
@@ -955,7 +954,7 @@ extension APIClient {
     /// seen (`PUT …/seen`) or, with `seen` false, takes the mark off (`DELETE`, Undo), and answers the to-do. Only for a
     /// hub that lists `todo_seen` (`TodoSeen.feature`).
     public func setTodoSeen(id: String, seen: Bool) async throws -> TodoItem {
-        let encId = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let encId = HubPath.segment(id)
         let method = seen ? "PUT" : "DELETE"
         let legacy = "/api/v1/todos/\(encId)/seen"
         let task = "/api/v1/tasks/\(encId)/seen"
@@ -986,7 +985,7 @@ extension APIClient {
     }
 
     public func deleteTodo(id: String, domain: TodoDomain? = nil) async throws {
-        let encId = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let encId = HubPath.segment(id)
         let target = domain ?? defaultTodoWriteDomain
         switch target {
         case .task:
@@ -1005,9 +1004,9 @@ extension APIClient {
     }
 
     public func linkTodoAgent(todoID: String, machineID: String, sessionID: String) async throws {
-        let encTodo = todoID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? todoID
-        let encMid = machineID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? machineID
-        let encSid = sessionID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionID
+        let encTodo = HubPath.segment(todoID)
+        let encMid = HubPath.segment(machineID)
+        let encSid = HubPath.segment(sessionID)
         _ = try await TaskRouteFallback.write(canonical: taskWriteRoutes) {
             try await request("PUT", "/api/v1/tasks/\(encTodo)/agents/\(encMid)/\(encSid)")
         } legacy: {
@@ -1016,9 +1015,9 @@ extension APIClient {
     }
 
     public func unlinkTodoAgent(todoID: String, machineID: String, sessionID: String) async throws {
-        let encTodo = todoID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? todoID
-        let encMid = machineID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? machineID
-        let encSid = sessionID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionID
+        let encTodo = HubPath.segment(todoID)
+        let encMid = HubPath.segment(machineID)
+        let encSid = HubPath.segment(sessionID)
         _ = try await TaskRouteFallback.write(canonical: taskWriteRoutes) {
             try await request("DELETE", "/api/v1/tasks/\(encTodo)/agents/\(encMid)/\(encSid)")
         } legacy: {
