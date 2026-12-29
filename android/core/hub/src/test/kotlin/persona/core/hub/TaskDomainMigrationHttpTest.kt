@@ -495,6 +495,40 @@ class TaskDomainMigrationHttpTest {
         }
     }
 
+    @Test fun staleLegacyCursorAfterCoreListRestartsHistory() = runBlocking {
+        // The cache already holds a Core list, but the caller still passes a position issued by the legacy ledger
+        // (e.g. the history screen had not reloaded). Provenance, not cache state, decides: restart from page one
+        // instead of sending the old cursor to /tasks.
+        val features = MutableStateFlow(setOf("todo_revision", "tasks_contracts_v1"))
+        var closedCalls = 0
+        val (server, seen) = RecordingServer { request ->
+            when (path(request)) {
+                "/api/v1/tasks" -> if (request.requestUrl?.queryParameter("filter") == "closed") {
+                    closedCalls++
+                    json(
+                        """{"tasks":[{"id":"closed1","done_at":"2026-12-01T00:00:00Z"}]}""",
+                        ownerRows = true,
+                    )
+                } else {
+                    json("""{"tasks":[{"id":"open1"}]}""", ownerRows = true)
+                }
+                "/api/v1/modules/personal-todos/items" -> json("""{"items":[]}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it, features)
+            val snapshot = api.todoList()
+            assertTrue(snapshot.todos.any { row -> row.id == "open1" })
+
+            val page = api.todoHistory(TodoHistoryCursor(null, "legacy-cursor"))
+            assertEquals(listOf("closed1"), page.todos.map { row -> row.id })
+            val historyRequest = seen.last { it.path.startsWith("/api/v1/tasks") }
+            assertFalse(historyRequest.path.contains("cursor="))
+            assertEquals("closed", historyRequest.path.substringAfter("filter=", "").substringBefore("&"))
+        }
+    }
+
     @Test fun declaredContractsWithoutOwnerRowsKeepsLegacyRevisionValidation() = runBlocking {
         // v0.18-v0.22 advertise tasks_contracts_v1 but never honor include=owner_rows, so the list falls back to
         // the legacy ledger. That post-declaration fallback is authoritative and must keep revision/304 behavior.

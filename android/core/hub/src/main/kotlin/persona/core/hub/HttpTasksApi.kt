@@ -1466,7 +1466,7 @@ class HttpTasksApi internal constructor(
             // Judge the position by where it came from, not the current cache: a legacy cursor is discarded once
             // Core is advertised and the first page is re-read; a Core-issued cursor (even while the legacy list is
             // still cached) is reused so the second page is not re-fetched from the start.
-            val restartFirstPage = !core && coreDeclared && !cursorFromCore
+            val restartFirstPage = coreDeclared && !cursorFromCore
             val pageCursor = if (restartFirstPage) null else cursor.cursor
             val result = streamGetConditional(
                 path("tasks", query = coreListQuery(pageCursor, filter = "closed", limit = TODO_CLOSED_LIMIT)),
@@ -1958,6 +1958,7 @@ class HttpTasksApi internal constructor(
             }
             knownTodos[id] to (todoCacheVersions[id] ?: 0L)
         }
+        var scheduleLegacyRoute = false
         val response = withContext(RequestManager(owner ?: "")) {
             when (domain) {
                 TaskDomain.PERSONAL -> call(
@@ -1979,6 +1980,7 @@ class HttpTasksApi internal constructor(
                     val scheduleFields = id in legacyTransitionWriteIds &&
                         (body as? JsonObject)?.hasTaskRejectedScheduleFields() == true
                     if (scheduleFields) {
+                        scheduleLegacyRoute = true
                         call(
                             path(*legacySegments.toTypedArray()),
                             method,
@@ -2009,7 +2011,10 @@ class HttpTasksApi internal constructor(
         }
         val coreReceipt = domain == TaskDomain.TASK && response["task"] is JsonObject
         val legacyFallbackReceipt = domain == TaskDomain.TASK && !coreReceipt && response["todo"] is JsonObject
-        val effectiveDomain = if (legacyFallbackReceipt) TaskDomain.LEGACY else domain
+        // An explicit schedule-field legacy route keeps the confirmed Core domain: the legacy receipt format is
+        // expected here, not a twin fallback, so it must not make the next write re-probe.
+        val effectiveDomain = if (scheduleLegacyRoute) domain
+            else if (legacyFallbackReceipt) TaskDomain.LEGACY else domain
         val raw = when (domain) {
             TaskDomain.PERSONAL -> response["item"] ?: response["todo"]
             TaskDomain.TASK -> response["task"] ?: response["todo"]
