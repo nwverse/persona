@@ -53,8 +53,7 @@ let root: Root | undefined;
 try {
   // The shell uses only inline styles and the product name. Even a missing catalog leaves it visible.
   const shellCommit = new Promise<ShowPage>((ready) => {
-    root = createRoot(mount, { onCaughtError: logCaughtError });
-    root.render(<BootShell ready={ready} />);
+    (root = createRoot(mount, { onCaughtError: logCaughtError })).render(<BootShell ready={ready} />);
   });
   startEarlyReads();
   // app-first includes modules that call t() at evaluation time, including via back-close.
