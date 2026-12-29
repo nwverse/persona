@@ -52,6 +52,7 @@ func CodexSendNow(ctx context.Context, call CodexQueueCallFunc, d CodexSendNowDe
 		if !codexQueueHasID(entries, doubtID) {
 			d.SetSendNowDoubt(thread, "", "", false)
 			rememberCodexQueueTexts(d, thread, entries)
+			return pendingQueueRefusal("The previous message has left the queue. Check the conversation before sending again.", "codex_queue_departed")
 		}
 		return inDoubtRefusal("Codex did not confirm delivery. Check the conversation before sending again.")
 	}
@@ -225,7 +226,11 @@ func rememberCodexQueueTexts(d CodexSendNowDeps, thread string, entries []CodexQ
 
 // inDoubtRefusal keeps delivered="unknown": the steer may have arrived.
 func inDoubtRefusal(message string) error {
-	return queueRefusal("send_now_in_doubt", message, map[string]any{"delivered": "unknown", "reason": "codex_queue_pending"})
+	return pendingQueueRefusal(message, "codex_queue_pending")
+}
+
+func pendingQueueRefusal(message, reason string) error {
+	return queueRefusal("send_now_in_doubt", message, map[string]any{"delivered": "unknown", "reason": reason})
 }
 
 // queueRefusal matches the node refusal envelope: delivery is never "none"

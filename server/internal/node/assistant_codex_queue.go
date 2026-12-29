@@ -76,6 +76,11 @@ func (d w123SendNowDeps) RememberQueue(ctx context.Context, thread string) {
 	d.n.rememberAssistantCodexQueue(ctx, d.c, thread)
 }
 
+func (d w123SendNowDeps) EditState(thread string) (string, *nodeassistant.QueueRecovery) {
+	pending, _, _ := d.SendNowDoubt(thread)
+	return pending, &d.c.queueRecovery
+}
+
 func (d w123SendNowDeps) FinishEdit(ctx context.Context, thread string, failed bool, move *nodeassistant.QueueMove) {
 	if failed {
 		d.c.queueRecovery.Track(move)

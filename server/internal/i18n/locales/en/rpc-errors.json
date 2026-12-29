@@ -53,6 +53,8 @@
   "send_now_unsupported": "This agent can’t send queued messages now. They go to it in order.",
   "send_now_input_unsupported": "This queued message contains input that Send now cannot forward intact. It stays in the queue and will be delivered in order.",
   "codex_head_changed": "The first queued message could not be identified. Nothing was sent. Check the queue before trying again.",
+  "codex_queue_departed": "The previous message is no longer queued. Check the conversation before sending it again. No new message was sent.",
+  "codex_queue_web": "Check the conversation on the web. If the message arrived, delete it from the web queue. Otherwise, pull it back there to edit and send again.",
   "codex_queue_pending": "Check the conversation first. If the message is there, delete it from the queue. Otherwise, pull it back to edit and send it again.",
   "queue_reconciled": "Only the previous delivery was checked. No new message was sent.",
   "queue_text_ambiguous": "Several messages look the same. Check the queue on the web before removing one.",

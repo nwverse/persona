@@ -1276,8 +1276,15 @@ func localizeFailure(body map[string]any, status int, err error, l i18n.Lang) {
 	if code == "send_now_unrecognized" && body["reason"] == "codex_head_changed" {
 		key = "rpc-errors.codex_head_changed"
 	}
-	if code == "send_now_in_doubt" && body["reason"] == "codex_queue_pending" {
-		key = "rpc-errors.codex_queue_pending"
+	if code == "send_now_in_doubt" {
+		switch body["reason"] {
+		case "codex_queue_pending":
+			key = "rpc-errors.codex_queue_pending"
+		case "codex_queue_departed":
+			key = "rpc-errors.codex_queue_departed"
+		case "codex_queue_web":
+			key = "rpc-errors.codex_queue_web"
+		}
 	}
 	if code == "queue_edit_in_doubt" {
 		if pos, ok := body["position"].(string); ok && pos != "" {

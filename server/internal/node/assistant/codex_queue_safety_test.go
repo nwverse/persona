@@ -26,6 +26,7 @@ func (w *pendingQueue) ThreadSnapshot() (string, string, string)   { return "thr
 func (w *pendingQueue) TurnStarted(string)                         { panic("unexpected start") }
 func (w *pendingQueue) CachedWant(string) ([]string, string, bool) { return nil, "", false }
 func (w *pendingQueue) RememberTexts(string, []string, string)     {}
+func (w *pendingQueue) EditState(string) (string, *QueueRecovery)  { return w.pending, &w.recovery }
 func (w *pendingQueue) SendNowDoubt(string) (string, string, bool) {
 	return w.pending, w.client, w.unknown
 }
@@ -218,7 +219,15 @@ func TestCodexQueueMoveFailureWindows(t *testing.T) {
 func TestCodexQueueExtraPictureCanBeRemoved(t *testing.T) {
 	w := &codexWire{entries: []CodexQueueEntry{wireEntry("a", "A"), wireEntry("p", ""), wireEntry("b", "B")}}
 	call := func(ctx context.Context, m string, p json.RawMessage, out any) error {
-		if m == "thread/queue/delete" && strings.Contains(string(p), "id-p") {
+		// Lose the second append reply and time out withdrawing its copy.
+		// The original ID is the only safe survivor in this direction.
+		if m == "thread/queue/add" && w.added == 1 {
+			if err := w.call(ctx, m, p, out); err != nil {
+				t.Fatal(err)
+			}
+			return context.DeadlineExceeded
+		}
+		if m == "thread/queue/delete" && strings.Contains(string(p), "again-2") {
 			return context.DeadlineExceeded
 		}
 		return w.call(ctx, m, p, out)

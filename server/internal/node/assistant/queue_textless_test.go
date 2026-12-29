@@ -86,7 +86,7 @@ func (w *codexWire) call(_ context.Context, method string, params json.RawMessag
 	return errors.New("unknown method " + method)
 }
 
-func (w *codexWire) SendNowDoubt(string) (string, string, bool)   { return "", "", false }
+func (w *codexWire) EditState(string) (string, *QueueRecovery)    { return "", &w.recovery }
 func (w *codexWire) SetSendNowDoubt(string, string, string, bool) {}
 func (w *codexWire) FinishEdit(_ context.Context, _ string, _ bool, m *QueueMove) {
 	w.recovery.Track(m)

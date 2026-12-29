@@ -16,7 +16,7 @@ import (
 
 // CodexEditQueueDeps are the node-side operations the edit execution needs.
 type CodexEditQueueDeps interface {
-	SendNowDoubt(thread string) (submissionID, clientMsgID string, steerUnknown bool)
+	EditState(thread string) (pending string, recovery *QueueRecovery)
 	SetSendNowDoubt(thread, submissionID, clientMsgID string, unknown bool)
 	FinishEdit(ctx context.Context, thread string, failed bool, move *QueueMove)
 }
@@ -41,9 +41,12 @@ func CodexEditQueue(ctx context.Context, call CodexQueueCallFunc, d CodexEditQue
 		d.FinishEdit(ctx, thread, true, nil)
 		return answer, QueueChangedRefusal()
 	}
-	pending, _, _ := d.SendNowDoubt(thread)
+	pending, recovery := d.EditState(thread)
 	for _, i := range again {
 		if entries[i].ID() == pending {
+			if revision == "" {
+				return answer, pendingQueueRefusal("Check this delivery in the web queue.", "codex_queue_web")
+			}
 			return answer, inDoubtRefusal("Check this delivery before moving it.")
 		}
 	}
@@ -52,7 +55,7 @@ func CodexEditQueue(ctx context.Context, call CodexQueueCallFunc, d CodexEditQue
 			continue
 		}
 		if entries[i].ID() == pending {
-			return answer, inDoubtRefusal("Check this delivery in the web queue.")
+			return answer, pendingQueueRefusal("Check this delivery in the web queue.", "codex_queue_web")
 		}
 		if !entries[i].TextOnly() {
 			return answer, queueRefusal("queue_attachment_identity_required", "Check the attachment in the web queue before removing it.", nil)
@@ -81,6 +84,10 @@ func CodexEditQueue(ctx context.Context, call CodexQueueCallFunc, d CodexEditQue
 		}
 		return answer, queueRefusal("queue_edit_in_doubt", "Check the conversation and queue before retrying the edit.", data)
 	}
+	pairs, conflict := recovery.editPairs(thread, entries, drop, again)
+	if conflict >= 0 {
+		return answer, queueRefusal("queue_edit_in_doubt", "Resolve the duplicate before reordering it.", map[string]any{"position": strconv.Itoa(len(ListedCodexQueueTexts(entries[:conflict])) + 1)})
+	}
 	ids := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		ids[e.ID()] = true
@@ -91,7 +98,22 @@ func CodexEditQueue(ctx context.Context, call CodexQueueCallFunc, d CodexEditQue
 		}
 	}
 	for _, i := range drop {
-		deleted, err := deleteQueueEntry(ctx, call, thread, entries[i].ID())
+		id := entries[i].ID()
+		pair := pairs[i]
+		if pair != nil {
+			id = pair.manualTarget()
+		}
+		deleted, err := deleteQueueEntry(ctx, call, thread, id)
+		if deleted {
+			recovery.retire(thread, id)
+		} else if pair != nil && pair.target == rollbackMove {
+			// Only an ambiguous result can leave a late original delete.
+			// A definite refusal still permits withdrawing the extra copy.
+			var denied *nodekit.CodexError
+			if err != nil && !errors.As(err, &denied) {
+				pair.target = removeOriginal
+			}
+		}
 		if err != nil || !deleted {
 			if entries[i].ID() == pending {
 				verify, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -128,7 +150,7 @@ func deleteQueueEntry(ctx context.Context, call CodexQueueCallFunc, thread, id s
 // identities needed to recognize it on later queue refreshes.
 type QueueMove struct {
 	thread, original, client, copyID string
-	finishOriginal, withdrawCopy     bool
+	target                           moveTarget
 }
 
 func moveQueueEntry(ctx context.Context, call CodexQueueCallFunc, thread string, e CodexQueueEntry, ids map[string]bool) *QueueMove {
@@ -150,13 +172,13 @@ func moveQueueEntry(ctx context.Context, call CodexQueueCallFunc, thread string,
 		var denied *nodekit.CodexError
 		if deleteErr != nil && !errors.As(deleteErr, &denied) {
 			// The delete might still commit. Never undo the replacement in this state.
-			m.finishOriginal = true
+			m.target = removeOriginal
 			return m
 		}
 		if deleteErr == nil {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			defer cancel()
-			m.withdrawCopy = true
+			m.target = removeCopy
 			// Explicitly taken. Never leave a second copy behind if we can withdraw it.
 			_, _ = deleteQueueEntry(cleanup, call, thread, id)
 			return m
