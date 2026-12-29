@@ -54,7 +54,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "hub-recovery", "hub-version", "hub-channel", "hub-check-interval", "hub-update", "hub-auto-update", "hub-computer-auto-update", "hub-hide-update-notice", "hub-dev-backup", "hub-sharing-site",
   ]],
   ["models", { category: "models" }, [
-    "settings-providers", "settings-model-config", "settings-voice-model", "settings-runtimes", "settings-execution-channels", "settings-model-groups", "model-profiles",
+    "settings-providers", "settings-model-config", "settings-voice-model", "settings-runtimes", "settings-model-groups", "model-profiles",
   ]],
   ["agents", { category: "agents" }, [
     "workflow-board",
@@ -64,7 +64,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "quiet-unread-origins", "quiet-unread-prefixes", "quiet-unread-settle-hours", "settings-herdr-sessions", "hide-dispatched-agents",
   ]],
   ["knowledge", { category: "knowledge" }, [
-    "knowledge-topics", "knowledge-topics-switch", "knowledge-items", "knowledge-messages", "knowledge-docs", "knowledge-source-overrides",
+    "knowledge-topics", "knowledge-items", "knowledge-messages", "knowledge-docs", "knowledge-source-overrides",
   ]],
   ["messaging", { category: "notifications" }, ["messages-entry", "messages-sources", "messages-collab", "messages-agents"]],
   ["notifications", { category: "notifications" }, [

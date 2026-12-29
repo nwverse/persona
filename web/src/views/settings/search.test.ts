@@ -165,7 +165,7 @@ describe("the settings search's index", () => {
   it("reads the pages' row labels (the scan finds what it should)", () => {
     expect(labels).toEqual(expect.arrayContaining([
       "settings-assistantsettings.timezone", "settings-triagesettings.auto_continue", "settings-notifications.quiet",
-      "settings-hubsettings.auto_update", "settings-knowledge.topics_switch", "settings-knowledge.include_all",
+      "settings-hubsettings.auto_update", "settings-knowledge.include_all",
       "settings-assistantsettings.trust_title", "settings-translationsettings.auto", "settings-hubsettings.registry_mirror",
     ]));
     expect(labels.length).toBeGreaterThan(60);
@@ -209,12 +209,14 @@ describe("the settings search's index", () => {
       expect(result).toContainEqual(expect.objectContaining({ tab: "integrations", sub: "-markets", anchor: "mirrors" }));
       expect(result.some((group) => group.tab === "hub" && group.anchor === "mirrors")).toBe(false);
     }
-    finds(t("settings-knowledge.topics_switch"), "knowledge", "knowledge-topics-switch");
+    finds(t("settings-knowledge.topics_title"), "knowledge", "knowledge-topics");
     finds(t("settings-extensions.secrets_title"), "integrations", "integrations");
     finds(t("settings.revoke"), "devices", "devices");
     finds(t("lib-shortcuts.cmd_jump"), "shortcuts", "shortcut-jump");
     finds(t("settings.device_tokens"), "devices", "devices");
     finds("API Key", "models", "settings-providers");
+    finds(t("execution.channels_title"), "models", "settings-providers");
+    finds(t("execution.rollback"), "models", "settings-providers");
     if (lang !== "ja") finds("token", "devices", "devices");
   });
 

@@ -861,6 +861,7 @@ go server/internal/hub/files/archivehttp core
 go server/internal/hub/files/archivehttp/archivetest core
 go server/internal/hub/files/downloadtest core
 go server/internal/hub/files/servemime core
+go server/internal/hub/files/uploadstream core
 go server/internal/hub/httpauth core
 go server/internal/hub/httpauth/healthstatus core
 go server/internal/hub/hubttft core
@@ -1330,6 +1331,7 @@ apple apple/Persona/Views/Knowledge knowledge-ui
 apple apple/Persona/Views/Mail mail
 apple apple/Packages/BeautifulUI appearance-styles
 apple apple/Packages/PersonaAgentSwitch core
+apple apple/Packages/PersonaClientInfo core
 apple apple/Packages/PersonaCore core
 apple apple/Packages/PersonaInputKit core
 apple apple/Packages/PersonaIntegrations core
