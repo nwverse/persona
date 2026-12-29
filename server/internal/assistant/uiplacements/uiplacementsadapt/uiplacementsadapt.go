@@ -42,7 +42,8 @@ type Record struct {
 	// FoldChanged reports whether the committed batch or undo changed the effective fold boolean relative to the
 	// pre-batch row, so non-checked store bridges only write the profile when the derived fold actually moved.
 	FoldChanged bool
-	// Templates supplies the built-in Web templates. A row that has one on cannot be read or edited without it.
+	// Templates supplies the built-in Web templates and what every client released. A row that has a template on cannot
+	// be read or edited without it. Without it, accepting a binding always stores the recommended visibility.
 	Templates TemplateSource
 	// BotsListed reports whether any computer currently lists a bot's chat, activating Android's
 	// non-stored default visibility for core/agents.directory-bots when the user has not chosen Show or Hide.
@@ -69,8 +70,8 @@ func Initialize(current Record, owner assistantwire.UIPlacementOwnerRef, revisio
 // Patch evaluates a batch on the row read inside a transaction, returning a replacement only on success.
 // Unknown members in the row stay attached to their original region and entry IDs.
 //
-// While a Web template is on, the first write to a Web scope is decided on the arrangement the template shows and takes
-// the place of the stored Web choices. The whole prior row stays behind the protected undo.
+// While a Web template is on, the first write that changes what a Web scope shows is decided on the arrangement the
+// template shows and takes the place of the stored Web choices. The whole prior row stays behind the protected undo.
 func Patch(current Record, recommendation assistantwire.UIPlacementRecommendation, request assistantwire.UIPlacementPatch, next assistantwire.UIPlacementRevision) (Record, error) {
 	image := current.Stored
 	if editsWeb(request.Operations) {
@@ -104,7 +105,7 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	if err != nil {
 		return Record{}, err
 	}
-	rec, err := readRecommendation(recommendation)
+	rec, err := current.recommendation(recommendation)
 	if err != nil {
 		return Record{}, err
 	}
@@ -131,7 +132,7 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	if op, ok := singletonUndo(request); ok {
 		return patchProtectedUndo(current, row, recommendation, rec, request, op, next)
 	}
-	if op, ok := switchTemplate(request); ok {
+	if op, ok := templateOperation(request); ok {
 		return patchTemplate(current, row, recommendation, request, op, next)
 	}
 	d := decoder{timelineSeed: timelineFoldSeed(folded), presentation: current.EntryPresentation, timelineAdopted: beforeAdopted}
@@ -209,6 +210,17 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 		targetFold = &derived
 	}
 	layoutChanged := !sameLayoutSheets(before.value, wire.value) || timelineChanged || leftTemplate
+	if leftTemplate {
+		settled, stays, err := staysOnTemplate(current, image, recommendation, row, stored)
+		if err != nil {
+			return Record{}, err
+		}
+		stored = settled
+		if stays {
+			leftTemplate = false
+			layoutChanged = timelineChanged || !sameOutsideWeb(before.value, wire.value)
+		}
+	}
 	undoable := hasGroupedAdoption(request.Operations) || request.PresetID != "" || leftTemplate
 	var previousFold *bool
 	if !beforeAdopted && timelineAdopted {
@@ -306,6 +318,17 @@ func sameLayoutSheets(before, after assistantwire.UIPlacementLayout) bool {
 	return reflect.DeepEqual(before.Baseline, after.Baseline) && reflect.DeepEqual(before.Overrides, after.Overrides)
 }
 
+// sameOutsideWeb is sameLayoutSheets for the scopes no Web template covers.
+func sameOutsideWeb(before, after assistantwire.UIPlacementLayout) bool {
+	outside := func(layout assistantwire.UIPlacementLayout) assistantwire.UIPlacementLayout {
+		web := func(bucket assistantwire.UIPlacementBucket) bool { return isWebScope(bucket.Scope) }
+		layout.Baseline = slices.DeleteFunc(slices.Clone(layout.Baseline), web)
+		layout.Overrides = slices.DeleteFunc(slices.Clone(layout.Overrides), web)
+		return layout
+	}
+	return sameLayoutSheets(outside(before), outside(after))
+}
+
 // Project returns the effective view for the requested scope using the current recommendation.
 func Project(current Record, recommendation assistantwire.UIPlacementRecommendation, scope assistantwire.UIPlacementScope) ([]assistantwire.UIPlacementBucket, error) {
 	current, err := shown(current, recommendation)
@@ -316,7 +339,7 @@ func Project(current Record, recommendation assistantwire.UIPlacementRecommendat
 	if err != nil {
 		return nil, err
 	}
-	rec, err := readRecommendation(recommendation)
+	rec, err := current.recommendation(recommendation)
 	if err != nil {
 		return nil, err
 	}

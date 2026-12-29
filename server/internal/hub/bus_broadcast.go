@@ -26,6 +26,8 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/clientop"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hubhealth"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -418,9 +420,6 @@ func (h *Hub) forwardSend(w http.ResponseWriter, r *http.Request, id string) {
 	h.relayHTTP(w, r, id, true, false)
 }
 
-// errSendInDoubt is what forwardSend answers when it can't tell whether the request was done.
-var errSendInDoubt = i18n.Err("hub-bus_forward.send_in_doubt")
-
 // readRelayed enforces the route limit on actual bytes and treats Content-Length as a hint.
 func readRelayed(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	if r.Body == nil || r.Body == http.NoBody {
@@ -517,7 +516,7 @@ var smallRelayBodies = sync.Pool{New: func() any { return new([4096]byte) }}
 
 func relayHTTPTimeout(pattern string) time.Duration {
 	switch pattern {
-	case assistantwire.RouteBackendWorkspacePrepare, assistantwire.RouteTaskBackendWorkspacePrepare:
+	case assistantwire.RouteTaskBackendWorkspacePrepare:
 		return assistantwire.BackendWorkspacePrepareTimeout(nodeproto.TaskWorkspaceMaxRepositories)
 	case assistantwire.RouteRepoMirrorSync:
 		return nodeproto.RepoMirrorEnsureSeconds*time.Second + time.Minute
@@ -528,7 +527,7 @@ func relayHTTPTimeout(pattern string) time.Duration {
 
 // readsBusReply covers in-place body handling and the writers that capture replies for a merge or a receipt.
 func readsBusReply(w http.ResponseWriter, r *http.Request) bool {
-	if bus.ReadsReplyBody(r.Method, r.URL.Path) {
+	if r.Pattern == assistantwire.CardMetadataRoute || bus.ReadsReplyBody(r.Method, r.URL.Path) {
 		return true
 	}
 	for {
@@ -558,6 +557,10 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 			return
 		}
 		defer turnDone()
+		if !send && !h.slot.AwaitManagerRead(r, id, func() bool { return h.busConnOf(id) != nil }) {
+			writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
+			return
+		}
 		r = r.WithContext(rpc.WithAfterDispatched(r.Context(), turnDone))
 	}
 	large := r.Body != nil && r.Body != http.NoBody && r.ContentLength >= bodyStreamMin && r.ContentLength <= relayLimit(r) && r.Method != http.MethodDelete
@@ -642,6 +645,7 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	req.AcceptBodyGzip = !admin && !large && len(body) < bodyStreamMin && encodable(r) &&
 		(readReply || acceptsClientGzip)
 	req.ModeActor = modesActor(ctx)
+	req.WaitForStartReceipt = assistantwire.WaitsForStartReceipt(ctx)
 	req.OwnerAnswer = devicewire.IsOwnerAnswer(ctx)
 	req.ClarificationProof = clarificationRequestProof(ctx)
 	req.HandoffApprover = handoffApproverOf(ctx) // only the resolve route's gate sets it (secret_handoff.go)
@@ -694,10 +698,7 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 		case send && (errors.Is(err, rpc.ErrNotWritten) || errors.Is(err, rpc.ErrNotSent)):
 			writeOffline()
 		case send && (errors.Is(err, errBusDropped) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)):
-			body := errorBody(http.StatusBadGateway, assistantwire.CodeAssistantInDoubt, errSendInDoubt)
-			body["error"] = i18n.Localize(errSendInDoubt, h.requestLang(r))
-			body["delivered"], body["retryable"] = "unknown", false
-			writeErrorBody(w, http.StatusBadGateway, body)
+			clientop.WriteSendInDoubt(w, h.requestLang(r))
 		case errors.Is(err, bus.ErrHandoverHoldOverflow):
 			w.Header().Set("Retry-After", bus.RetryAfterHandoverOverflow)
 			writeOffline()
@@ -730,6 +731,11 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 			writeErr(w, http.StatusBadGateway, fmt.Errorf("decode manager gzip response: %w", err))
 			return
 		}
+	}
+	if r.Pattern == assistantwire.CardMetadataRoute {
+		store, _ := h.store.(pushapp.CardStore)
+		pushapp.WriteCardMetadata(ctx, w, store, id, res)
+		return
 	}
 	if err := h.acceptConversationDeletionReply(id, r, body, res); err != nil {
 		bus.LogInvalidReply(ctx, h.logf, started)

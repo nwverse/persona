@@ -88,6 +88,10 @@ archives), and give each value the App cannot work without a release check that 
   the hash, so `native/app-core/scripts/build-apple.sh`'s input hash held each worktree's root and no worktree could use
   another's build. Hash `< <file>`, name each file by its path in the checkout, and add what the environment changes
   about the output (SDKs, `RUSTFLAGS`, deployment targets) before sharing the result.
+- **Sharing a compiler cache does not make absolute paths interchangeable.** Xcode can show the checkout under
+  `/tmp` while a local Swift package reaches the scanner under `/private/tmp`. Map the real worktree path for both
+  Swift and Clang, and map external build and package directories too. Check hits from a second clean worktree, not
+  from reusing DerivedData (`docs/operations/testing.md`, "Shared Xcode compilation cache", #48777).
 - **A slice-only framework in the worktree breaks the next build for another platform.** After `sim.sh` asked for the
   Rust core's simulator slice only, Xcode building for a phone or "My Mac (Designed for iPad)" stopped with "no library
   for this platform was found in PersonaCoreC.xcframework", which reads like a broken build. Every way the builder leaves
@@ -485,6 +489,12 @@ steady typing.
   with ⌘← / ⌘→ (osascript to System Events, to Device Hub's window for that simulator), each a quarter turn from where it
   is. XCUITest's synthetic drags do not reach it either; a mouse drag in its window does (`CGEvent` left-button events at
   the screen's place in the window, found from `screencapture -l <window id>` and the device's bezel).
+- **With Xcode 27.3 a UI test folds and turns the Duo itself** (#7682): `XCUIDevice.shared.hinge?.angle` (radians: `.pi` open,
+  0 closed), then `orientation`, on the simulator. `.portrait` is the open Duo on its side (951 × 669 pt), `.landscapeLeft` upright.
+  A sidebar column folded by one run stays folded in the next: uninstall the app between runs that look for the column.
+- **A view SwiftUI hosts has no safe area, and `UIView.LayoutRegion` read on it is wrong** (#7682): in a `UIViewRepresentable`
+  behind a page, `safeAreaInsets.top` was 0 where the page's was 82, and the top bar's region ran on under the clock. Ask the
+  enclosing view controller's view for the layout guide and the insets (`StatusBarRow`).
 
 ## Tab selection and targeted opens are different navigation intents (#5641)
 
@@ -1760,6 +1770,12 @@ Use an invalidation revision as the task key and handle the flag after completio
   callbacks ran in background, and reading `AppModel` triggered isolation checks, crashing every launch (`dispatch_assert_queue_fail`,
   2026-11-06, introduced #4725, fixed #4777). Unit callbacks only modified locals and all passed. Test such helpers from
   `Task.detached`, asserting `Thread.isMainThread` or `MainActor.assertIsolated()` in callback (`HubFanOutTests`), then really launch on simulator.
+- Never return a tuple from both arms of a `do`/`catch` in a task-group child, as in `group.addTask { do { return (id, try await load(id)) }
+  catch { return (id, nil) } }`. Swift 6.4 (Xcode 27.1) at `-O` / `-Osize` drops the child's last stores when the `do` throws and suspends
+  (swiftlang/swift#94708, fixed only in 6.5). Debug builds are correct. Release lost tuple elements, or corrupted the group so the app crashed in
+  `swift::TaskGroup::offer` after Test Availability (#44905). Move the `do`/`catch` into a function that returns the value, a `Result` or a
+  load enum, and build the tuple outside it: `group.addTask { (id, await checked(id)) }`. Check such code in a release build:
+  PersonaIntegrations' `swift test -c release` failed on the old shape.
 - In `[String: Any]` literals, `arr.last ?? 0` on Swift 6.2 / Xcode 26.0 can resolve `arr.last` as `last(where:)`, storing a closure;
   `JSONSerialization` throws `Invalid type in JSON write (__SwiftValue)` and crashes. `FrameStats.stop` crashed every 26.0 build,
   preventing any `-showPagePerf` round (2026-11-03, #674), unlike #343's 27.x measurements. First assign `Any`-bound values to typed constants
@@ -3997,3 +4013,21 @@ When the assistant that keeps the public layout goes away, `features_changed` (o
 lists none of its `ui_placements_*` features. `UIPlacementReader` must not take that as a different view: it keeps the last
 layout on screen, read-only, and compares the view again when the owner is back. Test it with every placement feature, not
 only `ui_placements_v1`: with that one alone nothing about the view changes, and the reset does not show.
+
+## Medications are read per object (#70)
+
+`HKUserAnnotatedMedicationType` and `HKMedicationDoseEventType` never go into `requestAuthorization(toShare:read:)`, however
+convenient `HealthTool.readTypes` looks. HealthKit raises an Objective-C exception ("Authorization to read the following types is
+disallowed") that Swift cannot catch, and the app exits. `PhoneToolsTests.medicationTypesNeverGoInTheBatchAuthorization` pins this.
+
+- The async form of `requestPerObjectReadAuthorization` throws when the user closes the list without choosing, because the completion
+  reports `success: false` with no error. Use the handler form and throw only when an error comes back.
+- Its header and Apple's page say the user is always prompted again. In the iOS 27.2 simulator they are not once they have
+  answered the list, Allow or Don't Allow alike: the handler gets `success: true`, no error, 3 to 5 ms after the call, and no list
+  appears. An iPhone with iOS 27.2.1 also showed no list, and success came within a second. A button that only calls it looks dead from
+  then on. Tell the two apart by the time taken, and name the way in iOS Settings. An empty simulator hides this, because with no
+  medications in Health the (empty) list does come up every time: add one in the simulator's Health app first.
+- An app cannot create `HKUserAnnotatedMedication` or `HKMedicationDoseEvent` objects. The tool reads them through a small store protocol
+  and its tests use a fake, so check the real queries on a device.
+- `HKHealthConceptIdentifier` has no text form. A dose finds its medication by the identifier object, and the tool's `id` is a hash
+  of its secure-coded archive.

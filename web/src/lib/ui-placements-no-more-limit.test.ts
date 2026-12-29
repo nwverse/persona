@@ -47,6 +47,7 @@ import {
 import {
   projectTasksBoardToolbar,
   TASKS_BOARD_FIND,
+  TASKS_BOARD_MODE,
   TASKS_BOARD_TOOLBAR_REGION,
   TASKS_OPEN_DETAIL,
 } from "../views/tasks/tasks-board-toolbar-placements";
@@ -168,13 +169,15 @@ describe("No-More Web regions ignore limit even under truncate", () => {
   ].map((id) => ({ id, visibility: "pinned" as UIPlacementVisibility }));
 
   const allCapsules = ["needs", "running", "verify", "parked", "review", "finished", "wrapup", "summary"];
+  const defaultCapsules = ["needs", "running", "verify", "review"];
 
   it.each([0, 1])("core/conversation.task-tray keeps all capsules at limit=%i across limit-only, adopted+limit, and server resolved truncate", (limit) => {
     const limitOnly = projectConversationTaskTray(makeLimitOnly(CONVERSATION_TASK_TRAY_REGION, "web:regular", limit), "regular");
     const adopted = projectConversationTaskTray(makeAdoptedWithLimit(CONVERSATION_TASK_TRAY_REGION, "web:regular", allTrayEntries, limit), "regular");
     const server = projectConversationTaskTray(makeServerResolved(CONVERSATION_TASK_TRAY_REGION, "web:regular", "truncate", allTrayEntries, limit), "regular");
 
-    for (const projected of [limitOnly, adopted, server]) {
+    expect(limitOnly).toEqual({ showBar: true, capsuleOrder: defaultCapsules });
+    for (const projected of [adopted, server]) {
       expect(projected).toEqual({ showBar: true, capsuleOrder: allCapsules });
     }
   });
@@ -198,7 +201,7 @@ describe("No-More Web regions ignore limit even under truncate", () => {
     expect(server.showBar).toBe(true);
     expect(server.capsuleOrder[0]).toBe("summary");
     expect(server.capsuleOrder).not.toContain("parked");
-    expect(server.capsuleOrder).toHaveLength(7);
+    expect([...server.capsuleOrder].sort()).toEqual(["needs", "review", "running", "summary", "verify"]);
   });
 
   const allInboxEntries = [
@@ -256,6 +259,7 @@ describe("No-More Web regions ignore limit even under truncate", () => {
   const allTaskBoardEntries = [
     TASKS_BOARD_FIND,
     TASKS_OPEN_DETAIL,
+    TASKS_BOARD_MODE,
   ].map((id) => ({ id, visibility: "pinned" as UIPlacementVisibility }));
 
   it.each([0, 1])("core/tasks.board-toolbar keeps all controls at limit=%i across limit-only, adopted+limit, and server resolved truncate", (limit) => {
@@ -264,7 +268,7 @@ describe("No-More Web regions ignore limit even under truncate", () => {
     const server = projectTasksBoardToolbar(makeServerResolved(TASKS_BOARD_TOOLBAR_REGION, "web:regular", "truncate", allTaskBoardEntries, limit), "regular");
 
     for (const projected of [limitOnly, adopted, server]) {
-      expect(projected.visible).toEqual([TASKS_BOARD_FIND, TASKS_OPEN_DETAIL]);
+      expect(projected.visible).toEqual([TASKS_BOARD_FIND, TASKS_OPEN_DETAIL, TASKS_BOARD_MODE]);
       expect(projected.showBoardFind).toBe(true);
       expect(projected.showOpenDetail).toBe(true);
     }
@@ -284,7 +288,7 @@ describe("No-More Web regions ignore limit even under truncate", () => {
       ),
       "regular",
     );
-    expect(server.visible).toEqual([TASKS_OPEN_DETAIL]);
+    expect(server.visible).toEqual([TASKS_OPEN_DETAIL, TASKS_BOARD_MODE]);
     expect(server.showBoardFind).toBe(false);
     expect(server.showOpenDetail).toBe(true);
   });
@@ -315,11 +319,11 @@ describe("core/agents.directory-actions overflow with Terminal History preserved
   });
 
   it("matches limit-only and adopted+limit at positive limits and honors explicit hide on Terminal History", () => {
-    const limitOnly4 = projectAgentsDirectory(makeLimitOnly(AGENTS_DIRECTORY_REGION, "web:regular", 4), "regular");
-    const adopted4 = projectAgentsDirectory(makeAdoptedWithLimit(AGENTS_DIRECTORY_REGION, "web:regular", adoptedRegularEntries, 4), "regular");
-    expect(limitOnly4).toEqual(adopted4);
-    expect(limitOnly4.toolbarOrder).toEqual([AGENTS_DIR_TERMINAL_HISTORY]);
-    expect(limitOnly4.showNewAgentInline).toBe(false);
+    const limitOnly3 = projectAgentsDirectory(makeLimitOnly(AGENTS_DIRECTORY_REGION, "web:regular", 3), "regular");
+    const adopted3 = projectAgentsDirectory(makeAdoptedWithLimit(AGENTS_DIRECTORY_REGION, "web:regular", adoptedRegularEntries, 3), "regular");
+    expect(limitOnly3).toEqual(adopted3);
+    expect(limitOnly3.toolbarOrder).toEqual([AGENTS_DIR_TERMINAL_HISTORY]);
+    expect(limitOnly3.showNewAgentInline).toBe(false);
 
     const hiddenHistory = projectAgentsDirectory(
       makeServerResolved(

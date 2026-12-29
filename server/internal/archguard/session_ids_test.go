@@ -255,7 +255,7 @@ func nonTestGoFilesIn(dir string) ([]string, error) {
 // made anywhere else fails until it is listed; one listed that makes none any more fails too.
 var nodeIDMints = map[string]string{
 	// A session's id.
-	"Node.startOnce": "a terminal agent's session started under the node's id when none is given: session.start and session.start.work " +
+	"claudeStart.Start": "a terminal agent's session started under the node's id when none is given: session.start and session.start.work " +
 		"(the hub asks agents.start_params; the manager's own: KeepStart), panes.agent (the hub: carry), a side chat's start (session.fork: " +
 		"carry); start.continue starts again under the id its failed start listed",
 	"Node.startAsyncIn":   "a background start's session when none is given: session.start with async (agents.start_params; KeepStart)",
@@ -289,13 +289,13 @@ var nodeIDMints = map[string]string{
 	"Node.ensureCodexRemote":       "a remote Codex connection's generation",
 	"Node.prepareClaudeTakeover":   "a takeover's token (the takeover resumes the session's own id)",
 	"Node.runtimeAsk":              "a runtime's question's key",
-	"Node.saveImages":              "an image file's name",
 	"Node.sendCodexDesktop":        "a message's client id",
 	"Node.sourceClaudeSettingsFor": "a settings file's name",
 	"RuntimeHost.runOrcaBridge":    "an Orca bridge connection's instance",
 	"assistantProc.writeInput":     "a written message's id",
 	"channelStartBook.call":        "a channel start's lease",
 	"codexConn.queueInput":         "a queued message's client id",
+	"Node.sendCodexInput":          "a queued message's client id",
 	"scriptInteractionID":          "an interaction's id",
 	"standby.keep":                 "a spooled hook entry's id",
 	"var processIdentity":          "this node process's instance",

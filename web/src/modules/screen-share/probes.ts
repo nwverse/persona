@@ -68,17 +68,37 @@ export function probeHub(on: (ms: number) => void, origin: string = window.locat
   type Pending = { at: number; ok?: boolean; ms?: number | null };
   const pending = new Map<string, Pending>();
   let seq = 0;
+  let generation = 0;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let inFlight = false;
+  let activeAbort: AbortController | null = null;
+  let activeTimeout: ReturnType<typeof setTimeout> | undefined;
+
+  const cancelInFlight = () => {
+    generation += 1;
+    clearTimeout(activeTimeout);
+    activeTimeout = undefined;
+    activeAbort?.abort();
+    activeAbort = null;
+    inFlight = false;
+    pending.clear();
+  };
 
   const settle = (url: string) => {
+    if (stopped || document.visibilityState !== "visible") return;
     const p = pending.get(url);
-    if (!p || p.ok === undefined || p.ms === undefined) return; // both halves are needed
+    if (!p || p.ok === undefined) return;
+    if (!p.ok) {
+      pending.delete(url);
+      return;
+    }
+    if (p.ms === undefined) return; // both halves are needed
     pending.delete(url);
-    if (p.ok && p.ms !== null) on(p.ms);
+    if (p.ms !== null) on(p.ms);
   };
   const seen = new PerformanceObserver((list) => {
+    if (stopped || document.visibilityState !== "visible") return;
     for (const e of list.getEntries()) {
       const p = pending.get(e.name);
       if (!p) continue;
@@ -90,14 +110,17 @@ export function probeHub(on: (ms: number) => void, origin: string = window.locat
   seen.observe({ type: "resource" });
 
   const probe = async () => {
-    if (stopped || inFlight) return; // one at a time
+    if (stopped || inFlight || document.visibilityState !== "visible") return; // one at a time
 
+    const gen = generation;
     inFlight = true;
     const url = `${origin}${BASE}/api/v1/health?probe=${++seq}`;
     const p: Pending = { at: performance.now() };
     pending.set(url, p);
     const ask = new AbortController();
+    activeAbort = ask;
     const late = setTimeout(() => ask.abort(), PROBE_TIMEOUT_MS);
+    activeTimeout = late;
     try {
       // no-store: an answer from a cache would time nothing; manual: a sign-in layer's redirect is not the hub.
       const res = await fetch(url, { cache: "no-store", redirect: "manual", signal: ask.signal });
@@ -107,8 +130,11 @@ export function probeHub(on: (ms: number) => void, origin: string = window.locat
       p.ok = false;
     } finally {
       clearTimeout(late);
-      inFlight = false;
+      if (activeTimeout === late) activeTimeout = undefined;
+      if (activeAbort === ask) activeAbort = null;
+      if (gen === generation) inFlight = false;
     }
+    if (stopped || gen !== generation || document.visibilityState !== "visible") return;
     settle(url);
     // An entry that never came (a full buffer does not stop observers, but a browser may skip it): given up later.
     const now = performance.now();
@@ -119,21 +145,27 @@ export function probeHub(on: (ms: number) => void, origin: string = window.locat
     timer = undefined;
     if (stopped || document.visibilityState !== "visible") return;
     void probe();
-    timer = setTimeout(tick, PROBE_EVERY_MS);
+    if (!stopped && document.visibilityState === "visible" && timer === undefined) {
+      timer = setTimeout(tick, PROBE_EVERY_MS);
+    }
   };
   const shown = () => {
     if (document.visibilityState !== "visible") {
       clearTimeout(timer);
       timer = undefined;
-    } else if (timer === undefined) tick();
+      cancelInFlight();
+    } else if (!stopped && timer === undefined) {
+      tick();
+    }
   };
   document.addEventListener("visibilitychange", shown);
   tick();
   return () => {
     stopped = true;
     clearTimeout(timer);
+    timer = undefined;
+    cancelInFlight();
     seen.disconnect();
     document.removeEventListener("visibilitychange", shown);
-    pending.clear();
   };
 }

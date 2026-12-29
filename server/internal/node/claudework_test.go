@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -71,7 +72,7 @@ func TestClaudeStatusOverTheHost(t *testing.T) {
 			n.paths[id] = p
 		}
 		a := host.Agent{Agent: tc.agent, AgentStatus: tc.status, RawTitle: tc.title}
-		if got := n.claudeStatus(id, a, now); got != tc.want {
+		if got := n.liveStatus(id, a, now); got != tc.want {
 			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
 		}
 	}
@@ -86,7 +87,7 @@ func TestClaudeStatusOverTheHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.paths[id] = p
-	if got := n.claudeStatus(id, host.Agent{Agent: "claude", AgentStatus: proto.StatusDone, RawTitle: "✳ fix"}, now); got != proto.StatusDone {
+	if got := n.liveStatus(id, host.Agent{Agent: "claude", AgentStatus: proto.StatusDone, RawTitle: "✳ fix"}, now); got != proto.StatusDone {
 		t.Errorf("an open turn whose metadata alone was just rewritten: %s, want done", got)
 	}
 }
@@ -96,7 +97,7 @@ func TestClaudeStatusOverTheHost(t *testing.T) {
 func TestAgentCarriesClaudeStatus(t *testing.T) {
 	id := "00000099-0000-4000-8000-000000000000"
 	n := &Node{paths: map[string]string{}, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{},
-		agents: map[string]host.Agent{id: {Agent: "claude", AgentStatus: proto.StatusDone, RawTitle: "◓ fix"}}}
+		panes: panes.SeededForTest(nil, map[string]host.Agent{id: {Agent: "claude", AgentStatus: proto.StatusDone, RawTitle: "◓ fix"}}, nil)}
 	if a, ok := n.agent(id); !ok || a.AgentStatus != proto.StatusWorking {
 		t.Fatalf("agent: %+v %v, want working", a, ok)
 	}
@@ -161,7 +162,7 @@ func TestIdleCompactionIsNoTurn(t *testing.T) {
 		t.Fatalf("last prompt %v, want the user's %v, not the compaction", m.lastPromptAt, want)
 	}
 	for _, host := range []string{proto.StatusIdle, proto.StatusDone} {
-		if got := n.claudeStatus(id, host2(host), now); got != host {
+		if got := n.liveStatus(id, host2(host), now); got != host {
 			t.Fatalf("host %s: %s; the host's word stands", host, got)
 		}
 	}
@@ -173,7 +174,7 @@ func TestIdleCompactionIsNoTurn(t *testing.T) {
 	if m := n.meta(n.paths[id], st); !m.claudeTurn {
 		t.Fatal("a long prompt starts a turn")
 	}
-	if got := n.claudeStatus(id, host2(proto.StatusIdle), now); got != proto.StatusWorking {
+	if got := n.liveStatus(id, host2(proto.StatusIdle), now); got != proto.StatusWorking {
 		t.Fatalf("a long prompt just sent, host idle: %s, want working", got)
 	}
 }
@@ -215,7 +216,7 @@ func TestPeerMessageStartsATurn(t *testing.T) {
 		if m := n.meta(p, st); !m.claudeTurn || m.turnClosed {
 			t.Fatalf("%s: turn open %v, closed %v", name, m.claudeTurn, m.turnClosed)
 		}
-		if got := n.claudeStatus(id, host2(proto.StatusIdle), now); got != proto.StatusWorking {
+		if got := n.liveStatus(id, host2(proto.StatusIdle), now); got != proto.StatusWorking {
 			t.Fatalf("%s: a peer's message just came, host idle: %s, want working", name, got)
 		}
 		// A session Persona started runs its hooks: they saw the last turn's Stop an hour ago and no prompt since (the
@@ -223,7 +224,7 @@ func TestPeerMessageStartsATurn(t *testing.T) {
 		n.hooks = newHookTurns()
 		n.hooks.Prompt(id, now.Add(-time.Hour))
 		n.hooks.Stop(id, now.Add(-time.Hour+time.Second))
-		if got := n.claudeStatus(id, host2(proto.StatusIdle), now); got != proto.StatusWorking {
+		if got := n.liveStatus(id, host2(proto.StatusIdle), now); got != proto.StatusWorking {
 			t.Fatalf("%s, with hooks: %s, want working", name, got)
 		}
 		n.hooks = nil

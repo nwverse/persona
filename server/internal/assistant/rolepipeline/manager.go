@@ -233,6 +233,17 @@ func PlanStageDispatch(ctx context.Context, h ManagerHost, todoID string, p *ass
 			return nil, nil
 		}
 	}
+	if p.State == assistantwire.RolePipelineStateRework && !p.Stages[stageIndex].ReadOnly && prev.ReadOnly {
+		// The reviewer may have changed directories or already been released.
+		// Keep its identity for release, but pin the launch to the last writer's
+		// checkout before resolving permissions and saving the restart claim.
+		if writer, found := latestWriter(p); found {
+			if writer.MachineID != prev.MachineID || writer.Cwd == "" {
+				return nil, ErrConflict
+			}
+			prev.Cwd, prev.Worktree = writer.Cwd, writer.Worktree
+		}
+	}
 	return planStageFrom(ctx, h, todoID, p, stageIndex, prev, active)
 }
 
@@ -413,7 +424,7 @@ func replayStageStart(ctx context.Context, h ManagerHost, p *assistantwire.RoleP
 		return err
 	}
 	plan.Target.At = op.Target.At
-	if op.Target.Worktree && (!op.WorkspaceReadyAt.IsZero() || op.Target.Cwd != from.Cwd) {
+	if op.Target.Worktree && (!op.WorkspaceReadyAt.IsZero() || !SameStagePath(op.Target.Cwd, from.Cwd)) {
 		// Preparation already saved the isolated checkout.
 		plan.Target.Cwd, plan.Launch.Worktree = op.Target.Cwd, false
 	}

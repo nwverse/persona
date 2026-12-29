@@ -22,6 +22,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/builtinext"
@@ -96,12 +97,15 @@ func newRecordingHub(t *testing.T) *recordingHub {
 			off = append(off, program.Module)
 		}
 	}
-	manager := extmgr.New(extmgr.Options{
+	opts := extmgr.Options{
 		Dir: filepath.Join(dir, "m"), Config: &extmgr.Config{Listen: ":18660", Token: "test"}, Modules: moduleswitch.Off(off...),
 		Lang: func() i18n.Lang { return i18n.En }, Logf: logf,
-		RecordingBridge: svc.RecordingBridge, RecordingRuntime: svc.RecordingRuntime(),
+		RecordingBridge:  svc.RecordingBridge,
 		RecordingCapture: func() any { return svc.RecordingCapture() },
-	})
+	}
+	var manager *extmgr.Manager
+	managerhost.AttachRecording(&opts, svc.RecordingRuntime(), func() *extmgr.Manager { return manager })
+	manager = extmgr.New(opts)
 	svc.SetExtensions(manager)
 	h.ext = manager
 	ctx, cancel := context.WithCancel(context.Background())
@@ -130,13 +134,9 @@ func newRecordingHub(t *testing.T) *recordingHub {
 	h.ok("PUT", "/api/v1/extensions/openai-speech/-/enabled", `{"enabled":true}`)
 	h.ok("PUT", "/api/v1/extensions/openai-speech/-/config", fmt.Sprintf(`{"config":{"stt_url":%q,"stt_model":"whisper-1","read_answers":false}}`, stt.URL+"/v1"))
 	var named time.Time
-	names := 0
 	h.eventually("the speech extension, chosen and ready", func() bool { // a meeting's first upload settles who transcribes it
 		if time.Since(named) > time.Second { // asked again, as the assistant's loop does, which does not run here
 			named = time.Now()
-			if names++; names%5 == 0 { // its activation met a socket that did not listen yet, and is not tried again
-				h.ok("POST", "/api/v1/extensions/recording/-/restart", `{}`)
-			}
 			h.ok("PUT", "/api/v1/assistant", `{"meeting_transcription_extension":"openai-speech/openai"}`)
 		}
 		_, now := h.call("GET", "/api/v1/assistant", "")
@@ -182,6 +182,12 @@ func (h *recordingHub) eventually(what string, ok func() bool) {
 			h.t.Fatalf("timed out waiting for %s", what)
 		}
 	}
+}
+
+// recordingReady says whether the current run of the extension is activated: it is asked for a recording it lacks.
+func (h *recordingHub) recordingReady() bool {
+	status, _ := h.call("GET", "/api/v1/recordings/"+hubMeeting+"/live?parts=lines&from=0", "")
+	return status == http.StatusNotFound
 }
 
 // speaking is a meeting whose recorder has sent two seconds of speech without a pause: the speech extension holds them

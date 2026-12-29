@@ -7,9 +7,10 @@ import (
 	"strings"
 	"time"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
-	"github.com/nwverse/persona/server/internal/assistant/inboxrun"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -43,16 +44,10 @@ func (h externalDispatch) Active(ctx context.Context, prior externalDelivery) bo
 	return ok && (prior.Method == "" || prior.Method == "relay" || d.Outside != nil)
 }
 
-func (s *Service) externalDirection(ctx context.Context, target externalTarget) (direction, bool) {
-	b := &s.directions
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if s.directionsLocked(ctx) {
-		if d := b.m[string(target.ID)]; d != nil && d.EndedAt == nil {
-			return *d, true
-		}
-	}
-	return direction{}, false
+// externalDirection is target's record while it is a current direction.
+func (s *Service) externalDirection(ctx context.Context, target externalTarget) (directionowner.Direction, bool) {
+	d, known, _ := s.directions().Snapshot(ctx, string(target.ID))
+	return d, known && d.EndedAt == nil
 }
 
 func (h externalDispatch) SendOwner(ctx context.Context, work w.ExternalInboxWork, dest *externalDelivery, route w.ExternalDeliveryRoute, save func() error) error {
@@ -261,21 +256,21 @@ func (s *Service) makeExternalTodo(ctx context.Context, work w.ExternalInboxWork
 func (h externalDispatch) OfferTodo(ctx context.Context, work w.ExternalInboxWork) error {
 	s := h.Service
 	b := &s.inbox
-	b.mu.Lock()
-	it := b.items[string(work.InboxID)]
+	b.Hold()
+	it := b.Held().Items()[string(work.InboxID)]
 	if it == nil || !it.Open() || it.Last != work.Cursor || it.ExternalAsked == work.Key && it.ExternalReview == nil || externalTodoTitle(work) == "" {
-		b.mu.Unlock()
+		b.Release()
 		return nil
 	}
 	if it.ExternalReview != nil && !it.CanClassifyReview(work) {
-		b.mu.Unlock()
+		b.Release()
 		return nil
 	}
 	if record.CurrentSuggestion(it) != nil {
-		b.mu.Unlock()
+		b.Release()
 		return errors.New("external to-do confirmation is waiting for the current Inbox suggestion")
 	}
-	w := beginWrite(it)
+	w := ledger.BeginWrite(it)
 	it.SuggestSeq++
 	if it.ExternalReview != nil {
 		it.InvalidateExternalReview()
@@ -285,11 +280,11 @@ func (h externalDispatch) OfferTodo(ctx context.Context, work w.ExternalInboxWor
 	now := time.Now().UTC()
 	it.Suggestion = &InboxSuggestion{Version: it.SuggestSeq, Kind: SuggestTodo, Text: externalTodoTitle(work),
 		At: now, Note: work.Summary, SourceOf: work.Key}
-	b.chainAdd(it, InboxChainEntry{Kind: ChainHandling, At: now,
-		Text: i18n.T(b.userLang(), "assistant-inbox_chain.suggested_todo"), Detail: it.Suggestion.Text})
-	b.settle(w)
-	b.mu.Unlock()
-	if s.saveWrites(ctx, []*inboxWrite{w}, "the external to-do confirmation")[it.ID] {
+	b.ChainAdd(it, InboxChainEntry{Kind: ChainHandling, At: now,
+		Text: i18n.T(b.UserLang(), "assistant-inbox_chain.suggested_todo"), Detail: it.Suggestion.Text})
+	b.Settle(w)
+	b.Release()
+	if s.saveWrites(ctx, []*ledger.Write{w}, "the external to-do confirmation")[it.ID] {
 		return errInboxNotPersisted
 	}
 	return nil
@@ -298,17 +293,17 @@ func (h externalDispatch) OfferTodo(ctx context.Context, work w.ExternalInboxWor
 func (h externalDispatch) Classify(ctx context.Context, work w.ExternalInboxWork, tier string) error {
 	s := h.Service
 	b := &s.inbox
-	b.mu.Lock()
-	it := b.items[string(work.InboxID)]
+	b.Hold()
+	it := b.Held().Items()[string(work.InboxID)]
 	if work.SharedCursor || it == nil || !it.Open() || it.ExternalRouteOf != work.Cursor || it.Last != work.Cursor ||
 		it.ExternalReview == nil && (it.Handled() || it.ExternalAsked == work.Key) || record.CurrentSuggestion(it) != nil {
-		b.mu.Unlock()
+		b.Release()
 		return nil
 	}
-	w := beginWrite(it)
+	w := ledger.BeginWrite(it)
 	if it.ExternalReview != nil {
 		if !it.CanClassifyReview(work) {
-			b.mu.Unlock()
+			b.Release()
 			return nil
 		}
 		it.InvalidateExternalReview()
@@ -321,10 +316,10 @@ func (h externalDispatch) Classify(ctx context.Context, work w.ExternalInboxWork
 	if tier == TierAction {
 		b.explainExternalAction(it)
 	}
-	b.noteTriaged(it)
-	b.settle(w)
-	b.mu.Unlock()
-	if s.saveWrites(ctx, []*inboxWrite{w}, "the external Inbox classification")[it.ID] {
+	b.NoteTierLocked(it)
+	b.Settle(w)
+	b.Release()
+	if s.saveWrites(ctx, []*ledger.Write{w}, "the external Inbox classification")[it.ID] {
 		return errInboxNotPersisted
 	}
 	return nil
@@ -354,19 +349,13 @@ const externalReviewTimeout = 5 * time.Minute
 
 type InboxExternalReview = w.InboxExternalReview
 
-func (b *inboxBook) sanitizeExternalCommandTitle(it *InboxItem, fallback string) {
-	if it.Source == inboxrun.SourceID {
-		it.Title = inboxrun.DisplayTitle(it.Title, it.Connector, it.AccountName, b.sourceName(it.Source), fallback)
-	}
-}
-
 // Reserve the review before the first list update. The worker checks live
 // recipients again after triage, before it grants any write access.
 func (b *inboxBook) prepareExternalReview(it *InboxItem, routes taskapp.ExternalRoutes, now time.Time) {
 	if it.Handled() || record.CurrentSuggestion(it) != nil || it.TriagedAt == it.Last && it.Tier != TierAction && it.Group == nil {
 		return
 	}
-	if p := b.policyOf(it); p != nil && (p.Tier == TierNoise || p.Tier == TierFYI) {
+	if p := b.PolicyOfLocked(it); p != nil && (p.Tier == TierNoise || p.Tier == TierFYI) {
 		return
 	}
 	key, at := routes.SupervisorReview(it.CapturedMoves(), it.Last, it.ExternalAsked, now)
@@ -395,36 +384,36 @@ func (b *inboxBook) beginExternalReview(it *InboxItem, key string, dest external
 // Persist the grant before queuing the relay. A retry cannot extend its deadline.
 func (s *Service) registerExternalReview(ctx context.Context, work w.ExternalInboxWork, dest externalDelivery) (string, error) {
 	b := &s.inbox
-	b.mu.Lock()
-	it := b.items[string(work.InboxID)]
+	b.Hold()
+	it := b.Held().Items()[string(work.InboxID)]
 	if it == nil || !it.Open() || it.Last != work.Cursor || it.ExternalRouteOf != work.Cursor || record.CurrentSuggestion(it) != nil ||
-		it.ExternalReview == nil && (it.Handled() || it.ExternalAsked == work.Key) || b.filing[it.ID] != nil {
-		b.mu.Unlock()
+		it.ExternalReview == nil && (it.Handled() || it.ExternalAsked == work.Key) || b.Held().Filing(it.ID) {
+		b.Release()
 		return "", nil
 	}
 	now := time.Now().UTC()
 	prior := it.ExternalReview
 	if r := prior; r != nil {
 		if !inboxreconcile.MatchesReview(r, work.Key, it.Last, it.ExternalReviewGen, now) || !it.ReviewPending() {
-			b.mu.Unlock()
+			b.Release()
 			return "", nil
 		}
 		if r.SessionID != "" {
-			b.mu.Unlock()
+			b.Release()
 			if r.SessionID == dest.Session && r.MachineID == dest.Machine {
 				return inboxreconcile.ReviewTurn(r), nil
 			}
 			return "", nil
 		}
 	}
-	write := beginWrite(it)
+	write := ledger.BeginWrite(it)
 	r := b.beginExternalReview(it, work.Key, dest, now)
 	if prior != nil {
 		r.DeadlineAt = prior.DeadlineAt
 	}
-	b.settle(write)
-	b.mu.Unlock()
-	if s.saveWrites(ctx, []*inboxWrite{write}, "the Inbox supervisor review")[it.ID] {
+	b.Settle(write)
+	b.Release()
+	if s.saveWrites(ctx, []*ledger.Write{write}, "the Inbox supervisor review")[it.ID] {
 		return "", errInboxNotPersisted
 	}
 	return inboxreconcile.ReviewTurn(r), nil
@@ -432,27 +421,27 @@ func (s *Service) registerExternalReview(ctx context.Context, work w.ExternalInb
 
 func (s *Service) expireExternalReviews(ctx context.Context, now time.Time) error {
 	b := &s.inbox
-	b.mu.Lock()
-	var writes []*inboxWrite
-	for _, it := range b.items {
-		if !it.Open() || it.ExternalReview == nil || now.Before(it.ExternalReview.DeadlineAt) || b.filing[it.ID] != nil {
+	b.Hold()
+	var writes []*ledger.Write
+	for _, it := range b.Held().Items() {
+		if !it.Open() || it.ExternalReview == nil || now.Before(it.ExternalReview.DeadlineAt) || b.Held().Filing(it.ID) {
 			continue
 		}
-		write := beginWrite(it)
+		write := ledger.BeginWrite(it)
 		pending := it.ReviewPending() && it.ExternalReview.SourceCursor == it.Last
 		it.InvalidateExternalReview()
 		if pending {
-			it.Tier, it.Reason = TierAction, i18n.T(b.userLang(), "assistant-inbox_agent.timeout")
-			b.sanitizeExternalCommandTitle(it, it.Reason)
-			b.noteTriaged(it)
+			it.Tier, it.Reason = TierAction, i18n.T(b.UserLang(), "assistant-inbox_agent.timeout")
+			it.NameCommand(b.sourceName(it.Source), it.Reason)
+			b.NoteTierLocked(it)
 		}
-		b.settle(write)
+		b.Settle(write)
 		writes = append(writes, write)
 	}
-	b.mu.Unlock()
+	b.Release()
 	var err error
 	for _, w := range writes {
-		if s.saveWrites(ctx, []*inboxWrite{w}, "an expired Inbox review")[w.it.ID] && !w.superseded {
+		if s.saveWrites(ctx, []*ledger.Write{w}, "an expired Inbox review")[w.Item().ID] && !w.Superseded() {
 			err = errInboxNotPersisted
 		}
 	}
@@ -470,26 +459,4 @@ func authorizeExternalReview(ctx context.Context, it *InboxItem, session string,
 		return errSuggestion{err.Error()}
 	}
 	return nil
-}
-
-func (b *inboxBook) finishExternalReview(it *InboxItem, in suggestIn) {
-	explanation := firstNonEmpty(strings.TrimSpace(in.Summary), strings.TrimSpace(in.Recap), strings.TrimSpace(in.Note))
-	it.Summary = clip(oneLine(explanation), 80)
-	it.Reason = clip(oneLine(firstNonEmpty(strings.TrimSpace(in.Note), explanation)), 300)
-	it.Recap = clip(firstNonEmpty(strings.TrimSpace(in.Recap), explanation), recapMax)
-	it.TriagedAt, it.TriagedBy, it.TriageRev = it.Last, "model", inboxTriageRev
-	if in.Kind == SuggestConclusion && !in.Handback {
-		it.Tier = TierFYI
-		it.Suggestion = nil
-	} else {
-		it.Tier = TierAction
-		b.sanitizeExternalCommandTitle(it, firstNonEmpty(it.Summary, it.Reason))
-	}
-	if it.Handling != nil && it.Handling.State == HandlingLooking && it.Handling.SessionID == "" {
-		it.Handling = nil
-	}
-	// Filing a done conclusion already revoked the grant.
-	if it.ExternalReview != nil {
-		it.InvalidateExternalReview()
-	}
 }

@@ -1,4 +1,4 @@
-/* Settings v2 › Interface Layout Workbench: Single-Row Minimalist Topbar, Unified Pickers, Tools, History & Restore All Overlays. */
+/* Settings v2 › Interface Layout Workbench: Single-Row Minimalist Topbar, Unified Pickers, Tools & History Overlays. */
 
 .uil-workbench-topbar {
   display: flex;
@@ -45,6 +45,7 @@
 
 @media (max-width: 48rem) {
   .uil-topbar-row-single {
+    position: relative;
     flex-wrap: wrap;
     row-gap: 6px;
     column-gap: 6px;
@@ -57,6 +58,14 @@
 
   .uil-topbar-primary-right {
     margin-left: auto;
+  }
+
+  .uil-topbar-primary-right .uil-locate-wrap {
+    position: static;
+  }
+
+  .uil-topbar-primary-right .uil-locate-menu {
+    max-width: 100%;
   }
 
   .uil-bar-trigger {
@@ -447,14 +456,6 @@
   color: var(--ink);
 }
 
-.uil-tools-menu .uil-locate-item.uil-tools-item-danger:hover:not(:disabled) {
-  color: var(--red);
-}
-
-.uil-tools-menu .uil-locate-item.uil-tools-item-danger:hover:not(:disabled) .uil-menu-item-icon {
-  color: var(--red);
-}
-
 /* Compact segmented switches (shared with RegionEditorBody / Popovers / Preview-Only panel) */
 .uil-seg {
   display: inline-flex;
@@ -498,6 +499,10 @@
   background: var(--surface);
   color: var(--ink);
   box-shadow: var(--shadow-btn);
+}
+
+.uil-template-switch {
+  flex-shrink: 0;
 }
 
 .uil-seg-compact .uil-seg-btn {
@@ -575,8 +580,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-.uil-history-popover,
-.uil-restore-popover {
+.uil-history-popover {
   width: 348px;
   max-width: calc(100vw - 24px);
   max-height: min(460px, calc(100dvh - 100px));
@@ -586,8 +590,7 @@
   overflow: hidden;
 }
 
-.uil-history-popover[data-align="right"],
-.uil-restore-popover[data-align="right"] {
+.uil-history-popover[data-align="right"] {
   left: auto;
   right: 0;
 }
@@ -825,47 +828,6 @@
   cursor: not-allowed;
 }
 
-.uil-restore-body {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px;
-}
-
-.uil-restore-summary {
-  margin: 0;
-  color: var(--ink);
-  font-size: var(--text-label);
-  line-height: 1.45;
-}
-
-.uil-restore-options {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--line);
-  background: var(--inset);
-}
-
-.uil-restore-check {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  color: var(--ink-2);
-  font-size: var(--text-submeta);
-  line-height: 1.4;
-  cursor: pointer;
-}
-
-.uil-restore-check input[type="checkbox"] {
-  margin-top: 2px;
-  flex-shrink: 0;
-  accent-color: var(--accent);
-  cursor: pointer;
-}
-
 .uil-restore-reassurance {
   display: flex;
   align-items: flex-start;
@@ -881,42 +843,6 @@
 .uil-restore-reassurance svg {
   margin-top: 2px;
   color: var(--accent-ink);
-}
-
-.uil-restore-footer {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-  padding: 10px 12px;
-  border-top: 1px solid var(--line);
-  background: var(--surface);
-}
-
-.uil-restore-confirm-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 28px;
-  padding: 0 11px;
-  border: none;
-  border-radius: var(--radius-control);
-  background: var(--danger-fill);
-  color: var(--mark-white);
-  font-size: var(--text-submeta);
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: opacity 120ms ease;
-}
-
-.uil-restore-confirm-btn:hover:not(:disabled) {
-  opacity: 0.9;
-}
-
-.uil-restore-confirm-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
 }
 
 /* Global Control & Page Search + Integrated Region Directory (#28869 Phase 12-1) */

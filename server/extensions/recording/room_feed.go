@@ -195,15 +195,15 @@ func (a *runtimeApp) sendRole(ctx context.Context, m roomMeeting, told string) (
 	return m.now.Add(roomRetryEvery), a.rooms == nil || a.rooms.SendFailed(msgID) < roomSendTries
 }
 
-// withdrawPhotos tells a free room, whose place the caller has, of a photo deleted after it went in: whether a turn of
-// it began.
-func (a *runtimeApp) withdrawPhotos(ctx context.Context, m roomMeeting) bool {
+// withdrawPhotos tells a free room, whose place the caller has, of a photo deleted after it went in. began: a turn of it
+// began. unsure: the room may still go by a deleted photo, as the list cannot be read or a withdrawal did not surely get
+// there. Neither: it knows of none.
+func (a *runtimeApp) withdrawPhotos(ctx context.Context, m roomMeeting) (began, unsure bool) {
 	_, withdraw, err := a.photosForRoom(ctx, m.id)
 	if err != nil {
-		return false
+		return false, true
 	}
-	sent, _ := a.sendRoomPhoto(ctx, m, nil, withdraw)
-	return sent
+	return a.sendRoomPhoto(ctx, m, nil, withdraw)
 }
 
 // sendRoomPhoto sends one withdrawal or one photo: sent, or failed when one is left that did not go.
@@ -256,8 +256,14 @@ func (a *runtimeApp) sendArtifact(ctx context.Context, m roomMeeting, shared []m
 	slices.SortStableFunc(shared, func(x, y materialalgo.RoomArtifact) int { return cmp.Compare(tries(x), tries(y)) })
 	s := shared[0]
 	var images []sessionport.Image
-	if mime, data, err := a.artifactImage(ctx, m.id, s.Artifact); err == nil && len(data) > 0 {
-		images = []sessionport.Image{{Mime: mime, Data: base64.StdEncoding.EncodeToString(data)}}
+	if s.Artifact.HasImage {
+		mime, data, err := a.artifactImage(ctx, m.id, s.Artifact)
+		if err != nil {
+			return m.now.Add(roomRetryEvery), a.rooms == nil || a.rooms.SendFailed(msgID(s)) < roomSendTries
+		}
+		if len(data) > 0 {
+			images = []sessionport.Image{{Mime: mime, Data: base64.StdEncoding.EncodeToString(data)}}
+		}
 	}
 	text := meetingprompts.RenderArtifact(meetingprompts.Artifact{Lang: a.owner.get().Language, N: s.N, Kind: string(s.Kind), Source: string(s.Source),
 		At: livealgo.MeetingClock(s.At), Sharer: oneLineText(s.Sharer), Title: oneLineText(s.Title), URL: strings.TrimSpace(s.URL),

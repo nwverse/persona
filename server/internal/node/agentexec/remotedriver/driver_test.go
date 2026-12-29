@@ -2,6 +2,7 @@ package remotedriver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -29,8 +30,6 @@ type fakeConn struct {
 }
 
 func newFakeConn() *fakeConn { return &fakeConn{done: make(chan struct{})} }
-
-func boolPtr(v bool) *bool { return &v }
 
 func (f *fakeConn) Call(ctx context.Context, method string, params, out any) error {
 	f.mu.Lock()
@@ -75,8 +74,8 @@ func echoHandler(_ context.Context, method string, _ any, out any) error {
 	switch o := out.(type) {
 	case *sessionStartResultWire:
 		o.Session = proto.Session{SessionID: "sess-1", Launcher: "traex"}
-	case *sendResultWire:
-		o.OK = boolPtr(true)
+	case *json.RawMessage:
+		*o = json.RawMessage(`{"ok":true}`)
 	case *invokeResultWire:
 		o.OK = true
 		o.Text = "ok"
@@ -101,14 +100,14 @@ func TestDriverForwardsTypedCalls(t *testing.T) {
 	if got, err := d.Start(ctx, agentexec.LaunchPlan{}, agentexec.StartParams{Initial: agentexec.Delivery{Text: "hi"}}); err != nil || got.SessionID != "sess-1" {
 		t.Fatalf("Start = %+v, %v", got, err)
 	}
-	if status, err := d.Send(ctx, testBinding(), agentexec.Delivery{Text: "go"}); err != nil || status != proto.MessageSendDelivered {
-		t.Fatalf("Send = %q, %v", status, err)
+	if status, err := d.Send(ctx, testBinding(), agentexec.SendRequest{Delivery: agentexec.Delivery{Text: "go"}}); err != nil || status.Outcome != agentexec.SendDelivered {
+		t.Fatalf("Send = %+v, %v", status, err)
 	}
 	if got, err := d.Interrupt(ctx, testBinding(), agentexec.InterruptRequest{}); err != nil || got != agentexec.InterruptCancelling {
 		t.Fatalf("Interrupt = %v, %v", got, err)
 	}
-	if err := d.Stop(ctx, testBinding()); err != nil {
-		t.Fatalf("Stop: %v", err)
+	if answer, err := d.Close(ctx, testBinding(), agentexec.CloseRequest{}); err != nil || answer.RetirementToken != "" {
+		t.Fatalf("Close = %+v, %v", answer, err)
 	}
 	if sessions, err := d.Discover(ctx); err != nil || len(sessions) != 1 || sessions[0].SessionID != "sess-1" {
 		t.Fatalf("Discover = %+v, %v", sessions, err)
@@ -176,8 +175,8 @@ func TestDriverDiscoverServesEventCacheWithoutRPC(t *testing.T) {
 }
 
 // TestDriverMissingCapabilityUnsupported proves the local gate fails closed
-// before touching the Conn and yields the typed unsupported code. Interrupt has
-// no gate of its own (TestDriverInterrupt).
+// before touching the Conn and yields the typed unsupported code. Interrupt
+// and Send have no gate of their own (TestDriverInterrupt, TestSendKeepsTheError).
 func TestDriverMissingCapabilityUnsupported(t *testing.T) {
 	conn := newFakeConn()
 	d := New(conn, Capabilities{}) // every bit false
@@ -188,8 +187,6 @@ func TestDriverMissingCapabilityUnsupported(t *testing.T) {
 		run  func() error
 	}{
 		{"start", func() error { _, e := d.Start(ctx, agentexec.LaunchPlan{}, agentexec.StartParams{}); return e }},
-		{"send", func() error { _, e := d.Send(ctx, testBinding(), agentexec.Delivery{}); return e }},
-		{"stop", func() error { return d.Stop(ctx, testBinding()) }},
 		{"discover", func() error { _, e := d.Discover(ctx); return e }},
 		{"invoke", func() error { _, e := d.Invoke(ctx, agentexec.ModelInvokeRequest{}); return e }},
 		{"usage", func() error { _, e := d.ReadUsage(ctx, proto.Launcher{}); return e }},
@@ -230,12 +227,13 @@ func TestDriverRemoteUnsupported(t *testing.T) {
 	}
 }
 
-// TestDriverClosedTransportIsAway maps a closed rpc transport to runtime_away.
+// TestDriverClosedTransportIsAway maps a closed rpc transport to runtime_away for a call that goes through the
+// gated, classified path (Checkpoint here; Close asks the connection directly and keeps its own error).
 func TestDriverClosedTransportIsAway(t *testing.T) {
 	conn := newFakeConn()
 	conn.handler = func(context.Context, string, any, any) error { return rpc.ErrClosed }
 	d := New(conn, allCaps())
-	err := d.Stop(context.Background(), testBinding())
+	_, err := d.Checkpoint(context.Background(), testBinding())
 	var away *AwayError
 	if !errors.As(err, &away) {
 		t.Fatalf("want *AwayError, got %T: %v", err, err)
@@ -247,7 +245,7 @@ func TestDriverClosedTransportIsAway(t *testing.T) {
 
 // TestDriverDoneUnblocks proves a connection that vanishes while a Call is in
 // flight returns runtime_away instead of hanging. Discover is cache-only, so a
-// blocking session.close call exercises the Done race.
+// blocking checkpoint call exercises the Done race.
 func TestDriverDoneUnblocks(t *testing.T) {
 	conn := newFakeConn()
 	release := make(chan struct{})
@@ -255,7 +253,7 @@ func TestDriverDoneUnblocks(t *testing.T) {
 	d := New(conn, allCaps())
 
 	done := make(chan error, 1)
-	go func() { done <- d.Stop(context.Background(), testBinding()) }()
+	go func() { _, err := d.Checkpoint(context.Background(), testBinding()); done <- err }()
 	conn.closeDone() // peer vanished
 	select {
 	case err := <-done:

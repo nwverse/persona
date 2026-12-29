@@ -24,8 +24,12 @@ import (
 
 const patience = 20 * time.Second
 
-// TestMain is also the runner of the conversations the node hosts, which it starts as its own program.
+// TestMain is also the runner of the conversations the node hosts, which it starts as its own program, and the process
+// of a plugin the node starts itself (fakecompanion_test.go).
 func TestMain(m *testing.M) {
+	if to := os.Getenv(relayTo); to != "" {
+		os.Exit(relay(to, os.Args[1:]))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "runner" {
 		if noderunner.Command(context.Background(), os.Args[2:], "test") != nil {
 			os.Exit(1)
@@ -44,6 +48,7 @@ type testNode struct {
 	socket    string              // where a runtime connects
 	drivers   *agentexec.Registry // a resident node's capability registry; nil on a standalone node
 	saved     map[string]any      // the state of each session the manager gives the node when it connects
+	engine    string              // the terminal engine the manager chose; "" is none
 	hangUp    func()              // ends the manager's connection, and with it the node
 	ended     chan struct{}       // closed once the node returned
 
@@ -104,6 +109,30 @@ func startNodeWith(t *testing.T, drivers *agentexec.Registry, saved map[string]a
 		t.Setenv(name, value)
 	}
 
+	n.run()
+	return n
+}
+
+// restart ends the node and starts it again in the same home, with the states it had the manager save, changed by edit.
+func (n *testNode) restart(edit func(saved map[string]any)) {
+	n.t.Helper()
+	n.hangUp()
+	<-n.ended
+	n.saved, n.ended = map[string]any{}, make(chan struct{})
+	for _, put := range n.events("state.put") {
+		var one map[string]any
+		if err := json.Unmarshal([]byte(put), &one); err != nil {
+			n.t.Fatal(err)
+		}
+		n.saved[one["session_id"].(string)] = one["state"]
+	}
+	edit(n.saved)
+	n.run()
+}
+
+// run starts the node and connects the manager to it.
+func (n *testNode) run() {
+	n.t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	n.ctx = ctx
 	nodeEnd, hubEnd := net.Pipe()
@@ -127,13 +156,13 @@ func startNodeWith(t *testing.T, drivers *agentexec.Registry, saved map[string]a
 		_ = hubEnd.Close()
 		_ = nodeEnd.Close()
 	}
-	t.Cleanup(func() {
-		n.hangUp()
+	hub, hangUp := n.hub, n.hangUp
+	n.t.Cleanup(func() {
+		hangUp()
 		done.Wait()
 	})
-	n.serve(&done, data, nodeEnd)
-	done.Go(func() { _ = n.hub.Serve(ctx, hubEnd) })
-	return n
+	n.serve(&done, filepath.Dir(n.socket), nodeEnd)
+	done.Go(func() { _ = hub.Serve(ctx, hubEnd) })
 }
 
 func (n *testNode) serve(done *sync.WaitGroup, data string, conn net.Conn) {
@@ -177,6 +206,9 @@ func (n *testNode) configure(servers ...proto.CodexServer) {
 	n.t.Helper()
 	n.must("node.configure", map[string]any{"engine": "none", "machine_id": "box", "codex": map[string]any{
 		"homes": []string{n.codexHome}, "legacy_home": n.codexHome, "discovery": false, "servers": servers}})
+	if n.engine != "" {
+		n.must("engine.use", map[string]any{"engine": n.engine})
+	}
 	n.must("sessions.list", map[string]any{})
 }
 

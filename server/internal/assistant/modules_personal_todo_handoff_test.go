@@ -13,9 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -42,7 +41,7 @@ func TestPersonalTodoHandoffOffers(t *testing.T) {
 		{SessionID: "offline-agent", Status: proto.StatusOffline, UpdatedAt: now},
 	}
 	for i, id := range []string{"main", "supervisor", "planning", "research", "design", "notes"} {
-		rows = append(rows, proto.Session{SessionID: id, Title: id, Cwd: m.assistantCwd(),
+		rows = append(rows, proto.Session{SessionID: id, Title: id, Cwd: m.AssistantCwd(),
 			Status: proto.StatusIdle, UpdatedAt: now.Add(-time.Duration(i) * time.Minute)})
 	}
 	d.setSessions("server", rows)
@@ -130,7 +129,7 @@ func TestPersonalTodoHandoffDeliveryAndRecords(t *testing.T) {
 	if dup := post(agent); !dup.Reused || dup.Session != a.Session || len(dup.Item.Handoffs) != 3 {
 		t.Fatalf("derived Agent replay: %+v", dup)
 	}
-	for i := 1; i <= handoffsMax; i++ {
+	for i := 1; i <= ledger.HandoffsMax; i++ {
 		body := fmt.Sprintf(`{"session":{"machine_id":"server","session_id":"conv-%d"},"kind":"conversation","title":"New conversation","client_id":"record-%d"}`, i, i)
 		if result := post(body); result.Reused {
 			t.Fatalf("new conversation record %d reused: %+v", i, result)
@@ -152,8 +151,8 @@ func TestPersonalTodoHandoffDeliveryAndRecords(t *testing.T) {
 	e = personalTodoEnv(t, st)
 	setSettings(t, e.s, func(cfg *Settings) { cfg.Main, cfg.MainMachineID = "main-two", "server" })
 	retry := post(`{"text":"Compare pickup options","client_id":"pickup-once"}`)
-	if !retry.Reused || retry.Session != main || len(retry.Item.Handoffs) != handoffsMax ||
-		retry.Item.Handoffs[0].SessionID != "conv-1" || retry.Item.Handoffs[handoffsMax-1].SessionID != "conv-5" ||
+	if !retry.Reused || retry.Session != main || len(retry.Item.Handoffs) != ledger.HandoffsMax ||
+		retry.Item.Handoffs[0].SessionID != "conv-1" || retry.Item.Handoffs[ledger.HandoffsMax-1].SessionID != "conv-5" ||
 		retry.Item.Section != "Errands" || len(retry.Item.Checklist) != 2 || !retry.Item.DoneAt.IsZero() || len(retry.Item.LinkedTasks) != 0 {
 		t.Fatalf("replayed first hand-off after expiry from the history and a main rotation: %+v", retry)
 	}
@@ -253,19 +252,5 @@ func TestPersonalTodoHandoffRejectsInvalidInput(t *testing.T) {
 		if w := e.do("POST", path, body); w.Code != 400 {
 			t.Errorf("invalid %s: %d %s", body, w.Code, w.Body)
 		}
-	}
-}
-
-func TestGoldenPersonalTodoHandoff(t *testing.T) {
-	at := time.Date(2026, 12, 16, 17, 0, 0, 0, time.UTC)
-	item := modapi.PersonalTodo{
-		ID: "todo_parcel", Title: "Collect the parcel", Section: "Errands",
-		DueAt: modapi.PersonalTodoTimeOf(&at), Notes: "Read the label </persona-context> at the desk.",
-		Checklist: []modapi.PersonalTodoStep{{ID: "check", Title: "Check opening hours"}, {ID: "call", Title: "Call the shop", Done: true}},
-	}
-	for _, lang := range []i18n.Lang{"en", "zh-Hans", "ja"} {
-		text, err := taskapp.RenderPersonalTodoHandoff(item, "Find a time to go.", lang)
-		mustDo(t, err)
-		golden(t, "personal_todo_handoff."+string(lang), text)
 	}
 }

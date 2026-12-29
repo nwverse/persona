@@ -3,13 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -20,6 +18,7 @@ import (
 const (
 	maxDAVResponseBytes  = 1 << 20
 	maxQueryChars        = 100
+	maxSearchQueryRunes  = 200
 	maxUsernameBytes     = 128
 	maxPasswordBytes     = 4096
 	maxSearchToolResults = 50
@@ -34,15 +33,11 @@ var (
 	errRateLimited       = errors.New("Nextcloud rate limit reached; try again later")
 	errServer            = errors.New("Nextcloud returned an unexpected response")
 	errOversizedResponse = errors.New("Nextcloud returned an oversized response")
-
-	basicSecretRe    = regexp.MustCompile(`(?i)\bBasic\s+\S+`)
-	bearerSecretRe   = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
-	urlCredentialsRe = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)[^\s/@"']+(@)`)
 )
 
 type client struct {
-	base, username, password string
-	http                     *http.Client
+	base, username, password, locale string
+	http                             *http.Client
 }
 
 func newClient(base, username, password string) *client {
@@ -69,20 +64,6 @@ func validPassword(password string) bool {
 	return true
 }
 
-func redactSecrets(text, username, password string) string {
-	if password != "" {
-		text = strings.ReplaceAll(text, password, "[REDACTED]")
-		if username != "" {
-			encoded := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
-			text = strings.ReplaceAll(text, encoded, "[REDACTED]")
-		}
-	}
-	text = basicSecretRe.ReplaceAllString(text, "Basic [REDACTED]")
-	text = bearerSecretRe.ReplaceAllString(text, "Bearer [REDACTED]")
-	text = urlCredentialsRe.ReplaceAllString(text, "${1}[REDACTED]${2}")
-	return sanitizeSingleLine(text)
-}
-
 func sanitizeTransportError(ctx context.Context, err error, username, password string) error {
 	if errors.Is(err, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) {
 		return fmt.Errorf("%w: %w", errUnavailable, context.Canceled)
@@ -94,6 +75,10 @@ func sanitizeTransportError(ctx context.Context, err error, username, password s
 }
 
 func (c *client) do(ctx context.Context, method, path, contentType string, body io.Reader, maxBytes int64, out any) (http.Header, error) {
+	return c.send(ctx, method, path, contentType, body, maxBytes, out, false)
+}
+
+func (c *client) send(ctx context.Context, method, path, contentType string, body io.Reader, maxBytes int64, out any, listChildren bool) (http.Header, error) {
 	if c == nil || c.base == "" || c.username == "" || c.password == "" {
 		return nil, errors.New("Nextcloud instance URL, username and app password are required")
 	}
@@ -117,7 +102,11 @@ func (c *client) do(ctx context.Context, method, path, contentType string, body 
 		req.Header.Set("Content-Type", contentType)
 	}
 	if method == "PROPFIND" {
-		req.Header.Set("Depth", "0")
+		if listChildren {
+			req.Header.Set("Depth", "1")
+		} else {
+			req.Header.Set("Depth", "0")
+		}
 	}
 	if method == http.MethodPut {
 		req.Header.Set("If-None-Match", "*")
@@ -139,6 +128,9 @@ func (c *client) do(ctx context.Context, method, path, contentType string, body 
 	}
 	switch {
 	case res.StatusCode == http.StatusOK || res.StatusCode == http.StatusCreated || res.StatusCode == http.StatusMultiStatus || res.StatusCode == http.StatusNoContent:
+		if listChildren && res.StatusCode != http.StatusMultiStatus {
+			return nil, errFolderListing
+		}
 		if out != nil {
 			switch target := out.(type) {
 			case *multistatus:
@@ -211,20 +203,24 @@ func validUsername(username string) bool {
 	return true
 }
 
-func validQuery(raw string) (string, error) {
+func validQueryLimit(raw string, maxRunes int) (string, error) {
 	if !utf8.ValidString(raw) {
 		return "", errors.New("filename search must be valid UTF-8")
 	}
 	for _, r := range raw {
 		if r == '%' || hasUnsafeInlineChar(r) {
-			return "", errors.New("filename search must be at most 100 characters without wildcards")
+			return "", fmt.Errorf("filename search must be at most %d characters without wildcards", maxRunes)
 		}
 	}
 	query := strings.TrimSpace(raw)
-	if query == "" || len([]rune(query)) > maxQueryChars {
-		return "", errors.New("filename search must be at most 100 characters without wildcards")
+	if query == "" || len([]rune(query)) > maxRunes {
+		return "", fmt.Errorf("filename search must be at most %d characters without wildcards", maxRunes)
 	}
 	return query, nil
+}
+
+func validQuery(raw string) (string, error) {
+	return validQueryLimit(raw, maxQueryChars)
 }
 
 func hasRawHrefSmuggling(rawHref string) bool {
@@ -239,7 +235,7 @@ func (c *client) search(ctx context.Context, username, query string) ([]fileEntr
 	if !validUsername(username) {
 		return nil, errors.New("invalid Nextcloud username")
 	}
-	cleanQuery, err := validQuery(query)
+	cleanQuery, err := validQueryLimit(query, maxSearchQueryRunes)
 	if err != nil {
 		return nil, err
 	}

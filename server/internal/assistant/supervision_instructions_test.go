@@ -32,6 +32,7 @@ func TestSupervisionPolicyUsesTaskKernelWithSavedOptOut(t *testing.T) {
 
 func TestSupervisionInstructionsDispatchIsolation(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
+	newClaimedHealthExt(s)
 	ctx := context.Background()
 	yes, no := true, false
 	setSettings(t, s, func(v *Settings) {
@@ -107,13 +108,6 @@ func TestSupervisionInstructionsDispatchIsolation(t *testing.T) {
 	s.todos.todos[todo.ID].DoneAt = &now
 	s.todos.mu.Unlock()
 	failSupervisionIf(t, mustSupervisionInstructions(t, s, ctx, "server", "side") != prompts.RenderSupervisionSafety(), "side chat policy changed when its last task closed")
-}
-
-func TestSupervisionRoleKeyIsJSONSafeAndUnambiguous(t *testing.T) {
-	if key := supervisionRoleKey("server", "conv1"); strings.ContainsRune(key, '\x00') {
-		t.Fatalf("PostgreSQL jsonb rejects this object key: %q", key)
-	}
-	failSupervisionIf(t, supervisionRoleKey("a", "bc") == supervisionRoleKey("ab", "c"), "machine and conversation ids have an ambiguous concatenation")
 }
 
 func TestSupervisionRoleRefusedIdleSendRestoresLegacyBaseline(t *testing.T) {
@@ -315,7 +309,7 @@ func TestSupervisionInstructionsRegisteredSideWithoutTasksCarriesSafety(t *testi
 	f := newFakeHub().withMachine()
 	s := newServiceOn(t, f, &memStore{})
 	f.setSessions("server", proto.Session{SessionID: "side", Assistant: true, Status: proto.StatusIdle})
-	if err := s.recordAcceptedSupervisionRole(ctx, "server", "side", supervisionrole.RoleSide()); err != nil {
+	if err := s.directions().RecordAcceptedRole(ctx, "server", "side", supervisionrole.RoleSide()); err != nil {
 		t.Fatalf("register side role: %v", err)
 	}
 	s.todos.mu.Lock()
@@ -426,7 +420,7 @@ func TestStyleInstructionsNeverInjected(t *testing.T) {
 	m, _ := s.fleetMachine("server")
 	var list []proto.Session
 	for id := range rows {
-		if o, cwd := origins[id], m.assistantCwd(); id != "gone" {
+		if o, cwd := origins[id], m.AssistantCwd(); id != "gone" {
 			if id == "worker" {
 				cwd = "/code/app"
 			}

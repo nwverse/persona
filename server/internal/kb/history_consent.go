@@ -62,6 +62,13 @@ func (p HistoryPlan) Chats() iter.Seq[connectorwire.HistoryChat] {
 }
 
 func (e *Engine) HistorySelection() (*Selection, Retention) {
+	if e.ConsentSelection != nil {
+		sel := e.ConsentSelection()
+		if sel == nil {
+			sel = &Selection{stopgap: true}
+		}
+		return sel, e.Retention()
+	}
 	s := e.selection()
 	if s == nil {
 		d := Defaults()
@@ -110,6 +117,10 @@ func (p HistoryPlan) currentReads(sel *Selection, ret Retention) historyconsent.
 func (p *HistoryPlan) apply(cmd historyconsent.Command) error {
 	rec, err := historyconsentadapt.Apply(p.record, cmd)
 	if err == nil {
+		rec.OwnerDigest = p.record.OwnerDigest
+		if rec.ApprovedAt != nil && p.record.ApprovedAt != nil {
+			rec.HandoffDigest = p.record.HandoffDigest
+		}
 		p.record = rec
 	}
 	return err

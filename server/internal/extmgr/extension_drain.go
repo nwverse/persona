@@ -29,9 +29,6 @@ func (h *Manager) DrainExtensions(ctx context.Context, req ExtensionDrainRequest
 	if req.Action == "" {
 		req.Action = extension.DrainActionDrain
 	}
-	if req.RecordingWriter != "" {
-		return h.switchRecordingWriter(ctx, req)
-	}
 	budget := defaultDrainTimeout
 	if req.TimeoutMS > 0 {
 		budget = time.Duration(min(req.TimeoutMS, int(maxDrainTimeout.Milliseconds()))) * time.Millisecond
@@ -73,15 +70,15 @@ func (h *Manager) DrainExtensions(ctx context.Context, req ExtensionDrainRequest
 	return report
 }
 
-// finishBeforeRestart lets extension id's program finish before apply replaces it (procdrain.BeforeRestart). It runs
-// before the runtime lock is taken and anything is revoked, so switching the extension off meanwhile stops it at once.
-// A program a package replacement or a restore holds is left to that one.
-func (ps *extensions) finishBeforeRestart(ctx context.Context, id string) {
+// finishBeforeRestart lets extension id's program finish before apply replaces it (procdrain.BeforeRestart), with no lock
+// held and nothing revoked. It asks only a program that is sure to be stopped then: an apply over old stops old alone,
+// and a package replacement or a restore stops the one it holds.
+func (ps *extensions) finishBeforeRestart(ctx context.Context, id string, old *hubExtension) {
 	ps.mu.Lock()
-	hp := ps.byID[id]
-	_, held := ps.packageSwaps[id]
+	hp, held := ps.byID[id], ps.packageSwaps[id] != nil // a hold always names the revision it is for
 	ps.mu.Unlock()
-	if hp == nil || hp.proc == nil || held || ps.reg == nil || ps.upgradeBackups.restoring(ps.reg.StorageKeyOf(id)) {
+	if hp == nil || hp.proc == nil || held || ps.reg == nil || old != nil && (hp != old || ctx.Err() != nil) ||
+		ps.upgradeBackups.restoring(ps.reg.StorageKeyOf(id)) {
 		return
 	}
 	if why := procdrain.BeforeRestart(ps.runtimeContext(ctx), hp.proc, hp.started, ps.reg.SnapshotExact(id)); why != "" {

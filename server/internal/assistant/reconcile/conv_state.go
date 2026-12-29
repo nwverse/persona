@@ -2,6 +2,7 @@ package reconcile
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
@@ -74,6 +75,13 @@ func (v ExecutionView) SwitchBlocked() bool      { return v.switchBlocked }
 func (v ExecutionView) BusyForSwitch() bool      { return v.busyForSwitch }
 func (v ExecutionView) AcceptsDrain() bool       { return v.acceptsDrn }
 func (v ExecutionView) SuppressDirectSend() bool { return v.suppressDirect }
+
+// SuppressDirectOrYield reports whether direct relay delivery must defer: either SuppressDirectSend
+// holds, or the conversation has no non-queue switch blocker and yieldPending reports an active
+// switch waiting to take the idle boundary (skipped for in-turn interjects or working turns).
+func (v ExecutionView) SuppressDirectOrYield(skipYield bool, yieldPending func() bool) bool {
+	return v.suppressDirect || !skipYield && !v.switchBlocked && yieldPending != nil && yieldPending()
+}
 func (v ExecutionView) ListMark() string {
 	if v.exec == StatePaused || v.exec == StateRecovering || v.exec == StateBlocked {
 		return v.exec.String()
@@ -132,6 +140,12 @@ func DeriveConversationState(in ConversationSignals) ExecutionView {
 		out.exec, out.reason = StateRecovering, "patrol_recovering"
 	case in.draining:
 		out.exec, out.reason = StateRecovering, "relay_draining"
+	// A failed kept message still holds the queue for the owner's Retry or Delete.
+	// Only report recovery while at least one input could still be in flight.
+	case pendingInput && !slices.ContainsFunc(*row.Undelivered, func(m proto.UndeliveredMessage) bool {
+		return m.State != proto.UndeliveredFailed
+	}):
+		out.exec, out.reason = StateBlocked, "input_delivery_failed"
 	case pendingInput:
 		out.exec, out.reason = StateRecovering, "input_delivery_pending"
 	case runtimeWaiting > 0:

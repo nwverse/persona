@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -37,13 +39,13 @@ func cxWinTall() string {
 	return strings.Join(all, "\n")
 }
 
-// withCodexWindowsPaste makes the node send to Codex as it does on Windows (on) or elsewhere (off), with short waits.
-func withCodexWindowsPaste(t *testing.T, on bool) {
+// withCodexWindowsPaste makes n send to Codex as it does on Windows (on) or elsewhere (off), with short waits.
+func withCodexWindowsPaste(t *testing.T, n *Node, on bool) {
 	t.Helper()
-	oldOn, oldShow, oldGap := codexWaitsForPaste, codexPasteShowBase, orcaSubmitGap
-	codexWaitsForPaste = func() bool { return on }
-	codexPasteShowBase, orcaSubmitGap = 300*time.Millisecond, time.Millisecond
-	t.Cleanup(func() { codexWaitsForPaste, codexPasteShowBase, orcaSubmitGap = oldOn, oldShow, oldGap })
+	oldGap := orcaSubmitGap
+	orcaSubmitGap = time.Millisecond
+	n.codexPaste = codexstart.PasteTiming{Waits: on, ShowBase: 300 * time.Millisecond, PerRune: 2 * time.Millisecond}
+	t.Cleanup(func() { orcaSubmitGap = oldGap })
 }
 
 func TestCodexWindowsSendEntersOnceTheBoxShowsThePaste(t *testing.T) {
@@ -86,7 +88,6 @@ func TestCodexWindowsSendEntersOnceTheBoxShowsThePaste(t *testing.T) {
 			if tc.enter {
 				want = append(want, "\r")
 			}
-			withCodexWindowsPaste(t, tc.windows)
 			oldStep, oldPoll, oldConfirm := codexStep, codexPoll, codexConfirm
 			codexStep, codexPoll, codexConfirm = 5*time.Millisecond, 10*time.Millisecond, 300*time.Millisecond
 			if tc.submitted {
@@ -95,13 +96,14 @@ func TestCodexWindowsSendEntersOnceTheBoxShowsThePaste(t *testing.T) {
 			t.Cleanup(func() { codexStep, codexPoll, codexConfirm = oldStep, oldPoll, oldConfirm })
 
 			n, _, o, procs, home := orcaNode(t)
+			withCodexWindowsPaste(t, n, tc.windows)
 			writeOrcaCodexRollout(t, home, orcaCwd)
 			o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "codex"))
 			o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 				orcarttest.Agent("tab1:leaf1", "codex", "done")))
-			procs.set("tab1:leaf1", orcaProc{pid: 5154, agent: "codex"})
+			procs.set("tab1:leaf1", orca.NewProc(5154, "codex", "", time.Time{}, ""))
 			n.mu.Lock()
-			n.panes.Bind(n.paneGrantsLocked(), "orca:tab1:leaf1", cxID)
+			n.panes.Bind(n.paneGrants(), "orca:tab1:leaf1", cxID)
 			n.mu.Unlock()
 			if err := n.refreshHosts(context.Background()); err != nil {
 				t.Fatalf("refreshHosts: %v", err)
@@ -173,8 +175,8 @@ func TestCodexWindowsSendEntersOnceTheBoxShowsThePaste(t *testing.T) {
 // The same on herdr on Windows: the paste goes in as text and enter is pressed once the box shows it, not through
 // agent.prompt or a timed enter.
 func TestCodexWindowsSendOnHerdr(t *testing.T) {
-	withCodexWindowsPaste(t, true)
 	n, f, _ := codexNode(t, proto.StatusIdle)
+	withCodexWindowsPaste(t, n, true)
 	f.setScreen(cxPane, cxEmpty)
 	var mu sync.Mutex
 	pasted, submitted, swallowed, looks := false, false, false, 0

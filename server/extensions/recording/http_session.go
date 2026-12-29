@@ -330,6 +330,9 @@ func (a *recordingAPI) askStart(ctx context.Context, id string, state *docwriter
 		return docwriter.LiveAsk{}, nil, meetingroom.ErrAskBusy
 	}
 	now := time.Now().UTC().Truncate(time.Second)
+	if retry && !now.After(existing.AskedAt) {
+		now = existing.AskedAt.Add(time.Second)
+	}
 	ask := docwriter.LiveAsk{
 		ID: req.ID, QuestionSent: req.Question, At: req.At, LiveNext: req.LiveNext,
 		State: "pending", Sources: []docwriter.AskSource{}, AskedAt: now, Spoken: req.Spoken,
@@ -466,7 +469,7 @@ func (a *recordingAPI) answerAsk(id string, ask docwriter.LiveAsk, state *docwri
 		return nil
 	})
 	if err == nil {
-		if out.State == "answered" {
+		if !ask.Captions || out.State == "answered" {
 			a.app.publishLiveEvent(id, []string{"asks"}, map[string]int64{"asks": live.AsksRev})
 		}
 	}
@@ -592,11 +595,15 @@ func (a *runtimeApp) roomForAsk(ctx context.Context, id string) (state *docwrite
 				return nil, nil, ""
 			}
 			if _, compacting := compactionSeen(state.Room.Lean, st, 0, a.roomClock()); st.State == sessionport.RoomIdle && !compacting {
-				if a.withdrawPhotos(ctx, at) {
-					free()
-					break // its turn first: the answer must not use what was deleted
+				began, unsure := a.withdrawPhotos(ctx, at)
+				if !began && !unsure {
+					return state, free, ""
 				}
-				return state, free, ""
+				free()
+				if !began {
+					return nil, nil, "" // the material has no deleted photo
+				}
+				break // its turn first: the answer must not use what was deleted
 			}
 			free()
 		case livealgo.RoomStarting:

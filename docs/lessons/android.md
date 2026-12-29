@@ -1,5 +1,32 @@
 # Lessons: Android
 
+## A kept link does not say how a task ended (#11854)
+
+A hand-off card took "it still has a to-do id" to mean "the to-do is there". Once a to-do outside the list window kept its
+id for an exact read, its card said "Closed before an Agent started" about a task that had run. Ask
+`AgentHandoff.closedUnstarted`, not the id. The tests missed it because they left `hasOlderTodos` at its default and
+checked for a missing to-do before the card would. Pass what the screen passes, and read the state the way it does.
+
+## Check the drawer key and the organizer key together (#48633)
+
+A route can open the right checklist while its shortcut edits a different page on another device. Test with
+the key the other client sends, then with both spellings, an omission and an older server. Include a hide,
+reload and restore. A fixture that enables every built-in page hides this failure.
+
+## Exercise the drawer with the older server’s own response (#48458)
+
+A test that sets both `pages.shown` and `sidebar_enabled` can pass even when no real phone on a v1 server can
+reach Overview. Replay the advertised features and navigation response through the repository into the drawer.
+Check the first row, expand More and open the destination. An empty v2 opt-in list has a different meaning
+from a v1 server that has never supported the field. Write permission cannot distinguish the two.
+
+## Check both ends of a scoped read (#47544)
+
+The Labs switch could round-trip a value without a corresponding grouping in the list. The raw HTTP client also
+implemented token history while the routed client lost that capability before it reached the page. Exercise the menu
+with the flag both ways, follow a tap into detail and test the selected manager after a switch. A passing decoder
+test alone cannot cover the wiring.
+
 ## Keep the distinguishing text in the action label (#43704)
 
 The worktree parent picker uses `JActionSheet`, which draws only the action label. A folder path in the
@@ -1360,3 +1387,11 @@ Latin, Chinese and Japanese, and none.
 The app's codec is lenient, so `parseToJsonElement("<html>…")` is a string, not an error, and `as? JsonObject` makes it look
 like an answer without the list: a proxy's sign-in page answered with 200 would empty a page. Where an empty list
 replaces rows, throw unless the body is a JSON object (`AgentBot.decodeList`), so the caller keeps what it had.
+
+## The socket's identity is not its feature list (#28869)
+
+Send receipts, the Health relay, phone control and extension conversations compare `currentHello` by reference or restart
+on each new value, so `features_changed` must not replace it: every assistant restart would end their work. It updates
+`serverFeatures` and `offeredHello`, the hello as the hub would say it now. Read `offeredHello` for a capability that comes
+and goes with a manager, and `currentHello` for which socket this is. `UIPlacementsReader` compares only the placement
+features, so another feature neither reads the layout again nor ends an edit.

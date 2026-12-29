@@ -16,6 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -24,16 +26,16 @@ import (
 )
 
 func (s *Service) managedWorkspace() managedworkspace.Component {
-	return managedworkspace.New(managedWorkspaceHost{Base: s, s: s})
+	return managedworkspace.New(managedWorkspaceHost{Base: s, StartClaims: &s.tasks.starts, s: s})
 }
 
 type managedWorkspaceHost struct {
 	platform.Base
+	*taskapp.StartClaims
 	s *Service
 }
 
-func (h managedWorkspaceHost) ManagerIdentity() string       { return h.s.managerIdentity() }
-func (h managedWorkspaceHost) TaskStartOnWay(id string) bool { return h.s.taskStartOnWay(id) }
+func (h managedWorkspaceHost) ManagerIdentity() string { return h.s.managerIdentity() }
 
 func (h managedWorkspaceHost) CompleteSessions(ctx context.Context, machine string) ([]proto.Session, bool, error) {
 	list, _, complete, err := h.s.sessionsMutedWithCompleteness(ctx, machine)
@@ -142,12 +144,8 @@ func backendWorkspaceError(w http.ResponseWriter, err error) {
 	namingError(w, err)
 }
 func (s *Service) taskWorkspaceRoutes() {
-	taskRoutesOf(s).HandleWave0S2("POST /api/v1/todos/{id}/backend-workspace/start", s.startOwnerBackendPlan)
-	s.managedWorkspace().RegisterRoutes(taskRoutesOf(s).HandleWave0S2, namingBody, func(w http.ResponseWriter, r *http.Request) (managedworkspace.NamingRequest, bool) {
-		var in namingRequest
-		ok := namingBody(w, r, &in)
-		return in.intent(), ok
-	}, backendWorkspaceError, s.repoMirrors())
+	taskRoutesOf(s).HandleTask(assistantwire.RouteTaskBackendWorkspaceStart, s.startOwnerBackendPlan)
+	s.managedWorkspace().RegisterRoutes(s.handle, taskRoutesOf(s).HandleTask, namingBody, readNamingIntent, backendWorkspaceError, s.repoMirrors())
 }
 
 func (s *Service) toolTodoWorkspace(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
@@ -238,13 +236,9 @@ func namingBody(w http.ResponseWriter, r *http.Request, out any) bool {
 		return false
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256<<10))
-	if err != nil {
-		namingError(w, repository.Problem("invalid"))
-		return false
-	}
 	// Rule patches allow null resets. The enclosing request still rejects unknown fields.
 	var obj map[string]json.RawMessage
-	if json.Unmarshal(raw, &obj) != nil || obj == nil {
+	if err != nil || json.Unmarshal(raw, &obj) != nil || obj == nil {
 		namingError(w, repository.Problem("invalid"))
 		return false
 	}
@@ -257,10 +251,17 @@ func namingBody(w http.ResponseWriter, r *http.Request, out any) bool {
 	return true
 }
 
+func readNamingIntent(w http.ResponseWriter, r *http.Request) (managedworkspace.NamingRequest, bool) {
+	var in namingRequest
+	ok := namingBody(w, r, &in)
+	return in.intent(), ok
+}
+
 func (s *Service) workspaceNamingRoutes() {
-	s.managedWorkspace().RegisterNamingRoutes(taskRoutesOf(s).HandleWorkspaceWave0, namingBody, func(w http.ResponseWriter, r *http.Request) (managedworkspace.NamingRequest, bool) {
-		var in namingRequest
-		ok := namingBody(w, r, &in)
-		return in.intent(), ok
-	}, namingError)
+	taskRoutesOf(s).HandleWorkspaceWave0("GET /api/v1/todos/{id}/workspace-rules", s.managedWorkspace().WorkspaceRulesHandler(namingError))
+	taskRoutesOf(s).HandleWorkspaceWave0("PUT /api/v1/todos/{id}/workspace-rules", s.managedWorkspace().SetWorkspaceRulesHandler(namingBody, namingError))
+	taskRoutesOf(s).HandleWorkspaceWave0("POST /api/v1/todos/{id}/workspace-naming/preview", s.managedWorkspace().NamingPreviewHandler(readNamingIntent, namingError, false))
+	taskRoutesOf(s).HandleWorkspaceWave0("POST /api/v1/assistant/workspace-naming/preview", s.managedWorkspace().NamingPreviewHandler(readNamingIntent, namingError, true))
+	taskRoutesOf(s).HandleWorkspaceWave0("GET /api/v1/todos/{id}/workspace-naming/plans/{operation_id}", s.managedWorkspace().NamingPlanHandler(namingError))
+	taskRoutesOf(s).HandleWorkspaceWave0("POST /api/v1/todos/{id}/workspace-naming/plans", s.managedWorkspace().SaveNamingPlanHandler(readNamingIntent, namingError))
 }

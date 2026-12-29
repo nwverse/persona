@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/clitext"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/autohandoff"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/managerconf"
@@ -717,18 +718,11 @@ func checkExtensionArgs(args []string) (extensionInvocation, error) {
 		if id, ok := inv.value("--id"); ok && strings.TrimSpace(id) == "" {
 			return inv, mistake("--id needs a value")
 		}
-		if writer, ok := inv.value("--recording-writer"); ok {
-			if writer != "legacy" && writer != "candidate" {
-				return inv, mistake("--recording-writer must be legacy or candidate")
-			}
-			if inv.hasOption("--resume") || inv.hasOption("--status") {
-				return inv, mistake("--recording-writer is mutually exclusive with --resume and --status")
-			}
-			if id, _ := inv.value("--id"); id != recordingExtensionID {
-				return inv, mistake("--recording-writer requires --id recording")
-			}
-			if manager, _ := inv.value("--manager"); strings.TrimSpace(manager) == "" {
-				return inv, mistake("--recording-writer requires an explicit --manager")
+		if _, ok := inv.value("--recording-writer"); ok {
+			req := inv.drainRequest()
+			manager, _ := inv.value("--manager")
+			if err := req.CheckRecordingWriter(manager); err != nil {
+				return inv, mistake("%v", err)
 			}
 		}
 	}
@@ -1120,10 +1114,10 @@ func printUpgrades(l i18n.Lang, w io.Writer, v upgradesView) {
 // printHandoffs lists the built-in extensions with no newer version above and why each stays built in.
 func printHandoffs(l i18n.Lang, w io.Writer, v upgradesView) {
 	why := map[string]string{upgradeNeedsConsent: "extmgr-cli.handoff_needs_permission", upgradeIncompatible: "extmgr-cli.handoff_incompatible",
-		handoffDisabled: "extmgr-cli.handoff_disabled", handoffNotSaved: "extmgr-cli.handoff_not_saved",
-		handoffModuleOff: "extmgr-cli.handoff_module_off", handoffHubJSON: "extmgr-cli.handoff_hub_json",
-		handoffManual: "extmgr-cli.handoff_manual", handoffBuiltinOnly: "extmgr-cli.handoff_builtin_only",
-		handoffNotOffered: "extmgr-cli.handoff_not_offered", handoffBlocked: "extmgr-cli.handoff_blocked"}
+		autohandoff.Disabled: "extmgr-cli.handoff_disabled", autohandoff.NotSaved: "extmgr-cli.handoff_not_saved",
+		autohandoff.ModuleOff: "extmgr-cli.handoff_module_off", autohandoff.HubJSON: "extmgr-cli.handoff_hub_json",
+		autohandoff.Manual: "extmgr-cli.handoff_manual", autohandoff.BuiltinOnly: "extmgr-cli.handoff_builtin_only",
+		autohandoff.NotOffered: "extmgr-cli.handoff_not_offered", autohandoff.Blocked: "extmgr-cli.handoff_blocked"}
 	titled := false
 	for _, id := range slices.Sorted(maps.Keys(v.MarketHandoffs)) {
 		key := why[v.MarketHandoffs[id]]
@@ -1151,6 +1145,22 @@ func signatureLabel(l i18n.Lang, s MarketSignatureView) string {
 	return i18n.T(l, "extmgr-cli.signature_unsigned")
 }
 
+// drainRequest is what drain's options ask for.
+func (inv extensionInvocation) drainRequest() ExtensionDrainRequest {
+	req := ExtensionDrainRequest{Action: extension.DrainActionDrain}
+	switch {
+	case inv.hasOption("--resume"):
+		req.Action = extension.DrainActionResume
+	case inv.hasOption("--status"):
+		req.Action = extension.DrainActionStatus
+	}
+	if id, ok := inv.value("--id"); ok {
+		req.ExtensionIDs = drainIDs([]string{id})
+	}
+	req.RecordingWriter, _ = inv.value("--recording-writer")
+	return req
+}
+
 func (c *extensionClient) drain(ctx context.Context, inv extensionInvocation, out io.Writer) error {
 	timeout := defaultDrainTimeout
 	if raw, ok := inv.value("--timeout"); ok {
@@ -1160,17 +1170,9 @@ func (c *extensionClient) drain(ctx context.Context, inv extensionInvocation, ou
 		}
 		timeout = d
 	}
-	req := ExtensionDrainRequest{Action: extension.DrainActionDrain, TimeoutMS: int(timeout.Milliseconds())}
-	if inv.hasOption("--resume") {
-		req.Action = extension.DrainActionResume
-	}
+	req := inv.drainRequest()
+	req.TimeoutMS = int(timeout.Milliseconds())
 	id, ok := inv.value("--id")
-	if ok {
-		req.ExtensionIDs = drainIDs([]string{id})
-	}
-	if writer, writerSet := inv.value("--recording-writer"); writerSet {
-		req.RecordingWriter = writer
-	}
 	var report ExtensionDrainReport
 	ctx, cancel := context.WithTimeout(ctx, timeout+2*time.Second)
 	defer cancel()

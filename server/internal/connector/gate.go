@@ -158,7 +158,9 @@ func decide(rules []Rule, m Manifest, id, name string, args json.RawMessage, con
 		if r.Decision == Allow && !r.use.available(now) {
 			continue
 		}
-		explicitActionAllow := r.scope == "" && r.Action != "" && !strings.ContainsAny(r.Action, "*?")
+		explicitActionAllow := r.scope == "" &&
+			r.Connector != "" && r.Connector == id && !strings.ContainsAny(r.Connector, "*?[\\]") &&
+			r.Action != "" && r.Action == name && !strings.ContainsAny(r.Action, "*?[\\]")
 		if r.Decision == Allow && m.AlwaysConfirms(name) && !explicitActionAllow {
 			return Confirm, nil, 0
 		}
@@ -419,6 +421,8 @@ type gatePlan struct {
 	autoConfirm *AutoConfirmApproval
 	needsCard   bool
 	summary     string
+	// preview is the optional canonical outbound message preview described by the connector.
+	preview *proto.ApprovalMessagePreview
 	// format is how the card draws summary: connectorwire.FormatMarkdown, or "" for literal text.
 	format string
 	batch  *batchOwner
@@ -606,7 +610,7 @@ confirmCard:
 	if notice != "" {
 		summary += "\n\n" + notice
 	}
-	return gatePlan{through: through, needsCard: true, summary: summary, format: cardFormat(act.Format)}
+	return gatePlan{through: through, needsCard: true, summary: summary, preview: act.Preview, format: cardFormat(act.Format)}
 }
 
 // cardFormat is a connector's Action.Format as the card takes it: Markdown when it says so, literal text otherwise

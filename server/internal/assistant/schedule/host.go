@@ -110,9 +110,9 @@ type Host interface {
 	NodeCall(ctx context.Context, machine string, method string, params any, out any) error
 	// NodeLayer is Service.nodeLayer (1 uses).
 	NodeLayer() bool
-	// NoteAsked is Service.noteAsked (1 uses).
+	// NoteAsked records that the conversation pushed what matters itself (donealert.Book).
 	NoteAsked(session string)
-	// NoteReportTurn is Service.noteReportTurn (1 uses).
+	// NoteReportTurn marks the turn a scheduled run starts to be pushed whatever its length (donealert.Book).
 	NoteReportTurn(session string)
 	// ObserveStoreWriteErr is Service.observeStoreWriteErr (12 uses).
 	ObserveStoreWriteErr(err error)
@@ -233,13 +233,14 @@ type RoutinePush func(ctx context.Context, source string, notice assistantwire.N
 
 // Component is the assistant's scheduler, with the state that was the Service's.
 type Component struct {
-	host        Host
-	briefing    Briefing
-	pages       PageRoutines
-	pushRoutine RoutinePush
-	cards       CardWaits
-	questions   OwnQuestions
-	fleetLocal  func() bool // this manager publishes the session states itself, so it can read one before that
+	host         Host
+	briefing     Briefing
+	pages        PageRoutines
+	pushRoutine  RoutinePush
+	cards        CardWaits
+	questions    OwnQuestions
+	sourceChecks questionChecks
+	fleetLocal   func() bool // this manager publishes the session states itself, so it can read one before that
 
 	sched                    Schedule   // schedule.go
 	delayedMu                sync.Mutex // delayed_waits.go: one local writer to the durable wait backlog

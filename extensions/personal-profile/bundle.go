@@ -219,6 +219,14 @@ func (app *vaultApp) bundleOverview(open openResult, l uiLang, rawLocale string)
 		return o, err
 	}
 	o.Version, o.Subjects, o.ExpiryAlerts = data.Version, data.Subjects, data.Alerts
+	for i := range o.ExpiryAlerts {
+		alert := &o.ExpiryAlerts[i]
+		if alert.TemplateID == "document" {
+			alert.Title = l.t("证件到期", "Document expiry")
+		} else {
+			alert.Title = l.fieldLabelFor(alert.TemplateID, alert.FieldKey, alert.Title)
+		}
+	}
 	o.CopyPreferences = data.CopyPreferences
 	o.CustomTypes = data.CustomTypes
 	for _, t := range vault.BuiltinTemplates() {
@@ -243,7 +251,16 @@ func (app *vaultApp) bundleOverview(open openResult, l uiLang, rawLocale string)
 	}
 	for _, key := range []string{"name", "gender", "display_name", "phone", "email"} {
 		if f, ok := cardField(data.OwnerState, card, key); ok {
-			o.MyCard.Fields = append(o.MyCard.Fields, projectField(f, l, ""))
+			field := projectField(f, l, "")
+			if f.EffectiveSensitivity == vault.L3 {
+				field.Display = "****"
+			}
+			// A masked name or display name still has a public greeting
+			// (display name, alias or salutation) shown as the card title.
+			if (key == "name" || key == "display_name") && field.Display == "****" && card.PublicName != "" {
+				field.Display = card.PublicName
+			}
+			o.MyCard.Fields = append(o.MyCard.Fields, field)
 		}
 	}
 	return o, nil

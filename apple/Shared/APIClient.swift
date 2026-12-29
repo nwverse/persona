@@ -283,11 +283,9 @@ nonisolated struct APIClient: Sendable {
     /// The manager the Persona page shows (its switcher, docs/assistant/managers.md "Clients"), named on the assistant's
     /// own routes only (`assistantRoute`). nil: the default's, and nothing is named, as before.
     var shownManager: String?
-    /// The hub has the extension routes (`features` has `extensions`, #1844): extension requests go to
-    /// /api/v1/extensions and answer with the new keys; an older hub only has /api/v1/plugins (docs/extensions/extensions.md「Naming and compatibility」).
+    /// The hub has the extension routes (`features` has `extensions`): extension requests use
+    /// `/api/v1/extensions` and answer with the new keys.
     var extensionsAPI = false
-    /// Explicitly advertised by this hub's hello; absent/unknown stays compatible with pre-rename hubs.
-    var personaNaming = false
     /// Task and module route features the hub's authenticated hello aggregates (its default target before a manager
     /// roster is read, or an older hub's only answer).
     var helloTaskRouteFeatures = TaskRouteFeatures()
@@ -407,9 +405,9 @@ nonisolated struct APIClient: Sendable {
         comps.percentEncodedPath = base + Self.encodedPath(path)
         let items = query.filter { !$0.value.isEmpty }.map { URLQueryItem(name: $0.key, value: $0.value) }.sorted { $0.name < $1.name } + repeated
         if !items.isEmpty { comps.queryItems = items }
-        // URLQueryItem leaves literal plus signs intact, but the hub decodes them as spaces.
-        if query["machine_id"]?.contains("+") == true {
-            comps.percentEncodedQuery = comps.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        // URLQueryItem leaves literal plus signs intact, but Go's form query parser decodes them as spaces.
+        if let encodedQuery = comps.percentEncodedQuery, encodedQuery.contains("+") {
+            comps.percentEncodedQuery = encodedQuery.replacingOccurrences(of: "+", with: "%2B")
         }
         return direct ? comps.url! : HubTransport.resolve(comps.url!, hub: config.url)
     }
@@ -423,9 +421,8 @@ nonisolated struct APIClient: Sendable {
         return p.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? p
     }
 
-    /// An extension route: `rest` ("", "/-/markets", "/<id>/-/…") under /api/v1/extensions, or under /api/v1/plugins on a
-    /// hub from before the rename.
-    func extensionPath(_ rest: String) -> String { (extensionsAPI ? "/api/v1/extensions" : "/api/v1/plugins") + rest }
+    /// An extension route: `rest` ("", "/-/markets", "/<id>/-/…") under `/api/v1/extensions`.
+    func extensionPath(_ rest: String) -> String { "/api/v1/extensions" + rest }
 
     /// GET /api/v1/extensions/-/notification-categories (#13402): every alert category of every enabled extension,
     /// with localized titles and the owner's switch state (`ExtensionAlertCategories`, generated PersonaWire). The
@@ -486,7 +483,8 @@ nonisolated struct APIClient: Sendable {
     }
 
     /// Whether a request goes by the manager the Persona page shows: the assistant's routes (`/api/v1/assistant…`),
-    /// including per-manager ordinary conversation pins (`/api/v1/assistant/conversations/{id}/pin`), but not other
+    /// including per-manager ordinary conversation pins, groups, and projects
+    /// (`/api/v1/assistant/conversations/{id}/{pin,group,project}`), but not other
     /// single-conversation routes (`/api/v1/assistant/conversations/{id}…`), which the hub sends to the conversation's
     /// own manager and a named one would override, nor the health space's (`space`), which stays the default's.
     nonisolated static func assistantRoute(_ path: String, query: [String: String]) -> Bool {
@@ -494,7 +492,8 @@ nonisolated struct APIClient: Sendable {
         guard path == base || path.hasPrefix(base + "/") || path.hasPrefix(base + "?"),
               query["space"]?.isEmpty != false, !path.contains("space=") else { return false }
         let parts = path.dropFirst(base.count).split(separator: "?", maxSplits: 1).first?.split(separator: "/") ?? []
-        if parts.count == 3 && parts[0] == "conversations" && (parts[2] == "pin" || parts[2] == "project") { return true }
+        if parts.count == 3 && parts[0] == "conversations"
+            && (parts[2] == "pin" || parts[2] == "group" || parts[2] == "project") { return true }
         return !(parts.count > 1 && parts[0] == "conversations")
     }
 
@@ -558,19 +557,100 @@ nonisolated struct APIClient: Sendable {
         }
     }
 
+    /// Uses `Self.uncachedSession` when talking over the default shared session, while preserving custom test sessions.
+    private var uncachedClientSession: URLSession { session === URLSession.shared ? Self.uncachedSession : session }
+
+    private func mergedLocalHeaders(
+        _ path: String,
+        query: [String: String],
+        opID: UUID? = nil,
+        includeRouting: Bool = true,
+        extraHeaders: [String: String] = [:]
+    ) -> [String: String] {
+        var headers = clientMetadata.headers
+        if let opID { headers[OpRetry.header] = opID.uuidString.lowercased() }
+        if includeRouting {
+            for (name, value) in routing(path, query) { headers[name] = value }
+        }
+        for (name, value) in extraHeaders { headers[name] = value }
+        return headers
+    }
+
+    private func prepareURLRequest(
+        _ method: String,
+        _ path: String,
+        query: [String: String] = [:],
+        repeated: [URLQueryItem] = [],
+        timeout: TimeInterval,
+        opID: UUID? = nil,
+        extraHeaders: [String: String] = [:],
+        body: Data? = nil,
+        contentType: String? = nil,
+        includeAcceptLanguage: Bool = true,
+        includeRouting: Bool = true,
+        includeTraceparent: Bool = true
+    ) -> (request: URLRequest, requestID: String) {
+        var req = URLRequest(url: url(path, query: query, repeated: repeated), timeoutInterval: timeout)
+        req.httpMethod = method
+        authorize(&req)
+        if !includeTraceparent {
+            req.setValue(nil, forHTTPHeaderField: RequestClientMetadata.traceparentHeader)
+        }
+        if includeAcceptLanguage {
+            req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
+        }
+        // The caller's own id when it names one (a page that shows it, to match the hub's log), else a new one.
+        let requestID = extraHeaders["X-Client-Request-Id"] ?? String(UUID().uuidString.prefix(8)).lowercased()
+        req.setValue(requestID, forHTTPHeaderField: "X-Client-Request-Id")
+        if let opID {
+            req.setValue(opID.uuidString.lowercased(), forHTTPHeaderField: OpRetry.header)
+        }
+        if includeRouting {
+            for (name, value) in routing(path, query) { req.setValue(value, forHTTPHeaderField: name) }
+        }
+        for (name, value) in extraHeaders { req.setValue(value, forHTTPHeaderField: name) }
+        if let contentType {
+            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        }
+        if let body {
+            req.httpBody = body
+        }
+        return (req, requestID)
+    }
+
+    private func responseHeaders(_ http: HTTPURLResponse?, names: [String]) -> [String: String] {
+        var out: [String: String] = [:]
+        for name in names {
+            if let value = http?.value(forHTTPHeaderField: name) { out[name] = value }
+        }
+        return out
+    }
+
+    private func checkStreamingStatus(_ bytes: URLSession.AsyncBytes, _ resp: URLResponse, requestID: String, path: String) async throws -> HTTPURLResponse {
+        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        if !(200..<300).contains(http.statusCode) {
+            var errorBody = Data()
+            for try await byte in bytes {
+                errorBody.append(byte)
+                if errorBody.count >= 16 << 10 { break }
+            }
+            _ = try checked(errorBody, resp, requestID: requestID, path: path)
+        }
+        return http
+    }
+
     private func sendRequest(_ method: String, _ path: String, query: [String: String], repeated: [URLQueryItem], body: (any Encodable)?,
                              timeout: TimeInterval, opID: UUID?, extraHeaders: [String: String], followRedirects: Bool,
                              maxResponseBytes: Int?) async throws -> Data {
         let query = larkScoped(path, query)
         try Self.refuseReplayed(path, query)
-        let headers = clientMetadata.headers.merging(opID.map(HubNaming.operationHeaders) ?? [:]) { _, operation in operation }
-            .merging(routing(path, query)) { _, manager in manager }
-            .merging(extraHeaders) { _, extra in extra }
+        let encodedBody = try body.map { try JSON.encoder.encode(AnyEncodable($0)) }
         if let answer = transport ?? (config.isDemo ? Self.local : nil) {
+            let headers = mergedLocalHeaders(path, query: query, opID: opID, extraHeaders: extraHeaders)
             let data: Data
             do {
                 data = try await answer(LocalRequest(method: method, path: path, query: query.filter { !$0.value.isEmpty }, repeated: repeated,
-                                                     body: try body.map { try JSON.encoder.encode(AnyEncodable($0)) }, headers: headers, timeout: timeout))
+                                                     body: encodedBody, headers: headers, timeout: timeout))
             } catch var error as APIError {
                 if let body = error.rawBody {
                     error.fields.merge(APIError.fields(in: body)) { _, wire in wire }
@@ -585,20 +665,12 @@ nonisolated struct APIClient: Sendable {
             return data
         }
         if config.isDemo { throw APIError(status: 503, message: String(localized: "Demo mode isn't available")) }
-        var req = URLRequest(url: url(path, query: query, repeated: repeated), timeoutInterval: timeout)
-        req.httpMethod = method
-        config.authorize(&req)
-        req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
-        clientMetadata.apply(to: &req)
-        // The caller's own id when it names one (a page that shows it, to match the hub's log), else a new one.
-        let requestID = headers["X-Client-Request-Id"] ?? String(UUID().uuidString.prefix(8)).lowercased()
-        req.setValue(requestID, forHTTPHeaderField: "X-Client-Request-Id")
-        for (name, value) in headers { req.setValue(value, forHTTPHeaderField: name) }
-        if let body {
-            req.httpBody = try JSON.encoder.encode(AnyEncodable(body))
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-        let delegate: URLSessionTaskDelegate = followRedirects ? redirects : HubNoRedirects.instance
+        let (req, requestID) = prepareURLRequest(
+            method, path, query: query, repeated: repeated, timeout: timeout,
+            opID: opID, extraHeaders: extraHeaders,
+            body: encodedBody, contentType: encodedBody != nil ? "application/json" : nil
+        )
+        let delegate: URLSessionTaskDelegate = followRedirects ? redirects : HubRedirectPolicyDelegate.blockAll
         let connection = config.session(for: req, otherwise: session)
         let (data, resp): (Data, URLResponse)
         if let maxResponseBytes {
@@ -643,7 +715,7 @@ nonisolated struct APIClient: Sendable {
         onIncompatibility?(compat, trimmed.isEmpty ? nil : trimmed)
     }
 
-    private func checked(_ data: Data, _ resp: URLResponse, requestID: String, path: String? = nil) throws -> Data {
+    private func checked(_ data: Data, _ resp: URLResponse, requestID: String, path: String) throws -> Data {
         try CloudflareAccessError.check(resp, body: data, access: config.access)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
@@ -670,10 +742,8 @@ nonisolated struct APIClient: Sendable {
                                    extraHeaders: [String: String]) async throws -> (status: Int, data: Data) {
         let query = larkScoped(path, [:])
         try Self.refuseReplayed(path, query)
-        let headers = clientMetadata.headers.merging(opID.map(HubNaming.operationHeaders) ?? [:]) { _, operation in operation }
-            .merging(routing(path, query)) { _, manager in manager }
-            .merging(extraHeaders) { _, extra in extra }
         if let answer = transport ?? (config.isDemo ? Self.local : nil) {
+            let headers = mergedLocalHeaders(path, query: query, opID: opID, extraHeaders: extraHeaders)
             do {
                 let data = try await answer(LocalRequest(method: "POST", path: path, query: query.filter { !$0.value.isEmpty },
                                                          repeated: [], body: payload,
@@ -691,16 +761,10 @@ nonisolated struct APIClient: Sendable {
             }
         }
         if config.isDemo { throw APIError(status: 503, message: String(localized: "Demo mode isn't available")) }
-        var req = URLRequest(url: url(path, query: query, repeated: []), timeoutInterval: timeout)
-        req.httpMethod = "POST"
-        config.authorize(&req)
-        req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
-        clientMetadata.apply(to: &req)
-        let requestID = headers["X-Client-Request-Id"] ?? String(UUID().uuidString.prefix(8)).lowercased()
-        req.setValue(requestID, forHTTPHeaderField: "X-Client-Request-Id")
-        for (name, value) in headers { req.setValue(value, forHTTPHeaderField: name) }
-        req.httpBody = payload
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (req, _) = prepareURLRequest(
+            "POST", path, query: query, timeout: timeout, opID: opID, extraHeaders: extraHeaders,
+            body: payload, contentType: "application/json"
+        )
         let (data, resp) = try await config.session(for: req, otherwise: session).data(for: req, delegate: redirects)
         try CloudflareAccessError.check(resp, body: data, access: config.access)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -726,9 +790,9 @@ nonisolated struct APIClient: Sendable {
 
     private func sendEnvelope(_ path: String, body: Data, gzipped: Bool, timeout: TimeInterval) async throws
         -> (status: Int, headers: [String: String]) {
-        var headers = clientMetadata.headers.merging(routing(path, [:])) { _, manager in manager }
-        if gzipped { headers["Content-Encoding"] = "gzip" }
+        let extraHeaders = gzipped ? ["Content-Encoding": "gzip"] : [:]
         if let answer = transport ?? (config.isDemo ? Self.local : nil) {
+            let headers = mergedLocalHeaders(path, query: [:], extraHeaders: extraHeaders)
             do {
                 _ = try await answer(LocalRequest(method: "POST", path: path, query: [:], body: body, headers: headers, timeout: timeout))
                 return (200, [:])
@@ -737,23 +801,15 @@ nonisolated struct APIClient: Sendable {
             }
         }
         if config.isDemo { throw APIError(status: 503, message: String(localized: "Demo mode isn't available")) }
-        var req = URLRequest(url: url(path), timeoutInterval: timeout)
-        req.httpMethod = "POST"
-        config.authorize(&req)
-        clientMetadata.apply(to: &req)
-        req.setValue(nil, forHTTPHeaderField: RequestClientMetadata.traceparentHeader)
-        req.setValue(String(UUID().uuidString.prefix(8)).lowercased(), forHTTPHeaderField: "X-Client-Request-Id")
-        for (name, value) in headers { req.setValue(value, forHTTPHeaderField: name) }
-        req.setValue("application/x-sentry-envelope", forHTTPHeaderField: "Content-Type")
-        req.httpBody = body
+        let (req, _) = prepareURLRequest(
+            "POST", path, timeout: timeout, extraHeaders: extraHeaders,
+            body: body, contentType: "application/x-sentry-envelope",
+            includeAcceptLanguage: false, includeTraceparent: false
+        )
         let (data, resp) = try await config.session(for: req, otherwise: session).data(for: req, delegate: redirects)
         try CloudflareAccessError.check(resp, body: data, access: config.access)
         let http = resp as? HTTPURLResponse
-        var out: [String: String] = [:]
-        for name in ["Retry-After", "X-Sentry-Rate-Limits"] {
-            if let value = http?.value(forHTTPHeaderField: name) { out[name] = value }
-        }
-        return (http?.statusCode ?? 0, out)
+        return (http?.statusCode ?? 0, responseHeaders(http, names: ["Retry-After", "X-Sentry-Rate-Limits"]))
     }
 
     private nonisolated static func encodedErrorBody(_ error: APIError) -> Data {
@@ -791,6 +847,7 @@ nonisolated struct APIClient: Sendable {
             let routed = try await preparedForRequest()
             return try await routed.conditionalGet(path, query: query, etag: etag, headers: headers, timeout: timeout)
         }
+        let query = larkScoped(path, query)
         try Self.refuseReplayed(path, query)
         if transport != nil || config.isDemo {
             var q = query
@@ -798,20 +855,11 @@ nonisolated struct APIClient: Sendable {
             let extra = transportResponseHeaders?(path, q) ?? [:]
             do { return (try await request("GET", path, query: q, timeout: timeout), nil, extra) } catch let e as APIError where e.status == 304 { return (nil, etag, extra) }
         }
-        var req = URLRequest(url: url(path, query: query), timeoutInterval: timeout)
-        config.authorize(&req)
-        req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
-        clientMetadata.apply(to: &req)
-        let requestID = String(UUID().uuidString.prefix(8)).lowercased()
-        req.setValue(requestID, forHTTPHeaderField: "X-Client-Request-Id")
-        if let etag { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
-        for (name, value) in routing(path, query) { req.setValue(value, forHTTPHeaderField: name) }
-        let (data, resp) = try await config.session(for: req, otherwise: Self.uncachedSession).data(for: req, delegate: redirects) // our own cache: URLSession's would hide the 304
+        let extraHeaders = etag.map { ["If-None-Match": $0] } ?? [:]
+        let (req, requestID) = prepareURLRequest("GET", path, query: query, timeout: timeout, extraHeaders: extraHeaders)
+        let (data, resp) = try await config.session(for: req, otherwise: uncachedClientSession).data(for: req, delegate: redirects) // our own cache: URLSession's would hide the 304
         let http = resp as? HTTPURLResponse
-        var extra: [String: String] = [:]
-        for name in headers {
-            if let value = http?.value(forHTTPHeaderField: name) { extra[name] = value }
-        }
+        let extra = responseHeaders(http, names: headers)
         if http?.statusCode == 304 { return (nil, etag, extra) }
         return (try checked(data, resp, requestID: requestID, path: path), http?.value(forHTTPHeaderField: "ETag"), extra)
     }
@@ -825,30 +873,16 @@ nonisolated struct APIClient: Sendable {
             let routed = try await preparedForRequest()
             return try await routed.streamed(method, path, body: body, timeout: timeout)
         }
-        try Self.refuseReplayed(path, [:])
+        let query = larkScoped(path, [:])
+        try Self.refuseReplayed(path, query)
         if transport != nil || config.isDemo { throw APIError(status: 501, message: "Streaming isn't available here") }
-        var req = URLRequest(url: url(path, query: [:]), timeoutInterval: timeout)
-        req.httpMethod = method
-        config.authorize(&req)
-        req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
-        clientMetadata.apply(to: &req)
-        let requestID = String(UUID().uuidString.prefix(8)).lowercased()
-        req.setValue(requestID, forHTTPHeaderField: "X-Client-Request-Id")
-        for (name, value) in routing(path, [:]) { req.setValue(value, forHTTPHeaderField: name) }
-        if let body {
-            req.httpBody = try JSON.encoder.encode(AnyEncodable(body))
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
+        let encodedBody = try body.map { try JSON.encoder.encode(AnyEncodable($0)) }
+        let (req, requestID) = prepareURLRequest(
+            method, path, query: query, timeout: timeout,
+            body: encodedBody, contentType: encodedBody != nil ? "application/json" : nil
+        )
         let (bytes, resp) = try await config.session(for: req, otherwise: session).bytes(for: req, delegate: redirects)
-        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        if !(200..<300).contains(http.statusCode) {
-            var data = Data()
-            for try await byte in bytes {
-                data.append(byte)
-                if data.count >= 16 << 10 { break }
-            }
-            _ = try checked(data, resp, requestID: requestID, path: path)
-        }
+        let http = try await checkStreamingStatus(bytes, resp, requestID: requestID, path: path)
         return (http, bytes)
     }
 
@@ -874,6 +908,7 @@ nonisolated struct APIClient: Sendable {
                 countNDJSONLines: countNDJSONLines
             )
         }
+        let query = larkScoped(path, query)
         try Self.refuseReplayed(path, query)
         if transport != nil || config.isDemo {
             let extra = transportResponseHeaders?(path, query) ?? [:]
@@ -883,28 +918,10 @@ nonisolated struct APIClient: Sendable {
             let lineCount = countNDJSONLines ? HealthHistory.countNDJSONLines(data) : 0
             return (extra, Int64(data.count), lineCount)
         }
-        var req = URLRequest(url: url(path, query: query), timeoutInterval: timeout)
-        req.httpMethod = "GET"
-        config.authorize(&req)
-        req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
-        clientMetadata.apply(to: &req)
-        let requestID = String(UUID().uuidString.prefix(8)).lowercased()
-        req.setValue(requestID, forHTTPHeaderField: "X-Client-Request-Id")
-        for (name, value) in routing(path, query) { req.setValue(value, forHTTPHeaderField: name) }
-        let (bytes, resp) = try await config.session(for: req, otherwise: Self.uncachedSession).bytes(for: req, delegate: redirects)
-        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        if !(200..<300).contains(http.statusCode) {
-            var errorBody = Data()
-            for try await byte in bytes {
-                errorBody.append(byte)
-                if errorBody.count >= 16 << 10 { break }
-            }
-            _ = try checked(errorBody, resp, requestID: requestID, path: path)
-        }
-        var extra: [String: String] = [:]
-        for name in wantedHeaders {
-            if let value = http.value(forHTTPHeaderField: name) { extra[name] = value }
-        }
+        let (req, requestID) = prepareURLRequest("GET", path, query: query, timeout: timeout)
+        let (bytes, resp) = try await config.session(for: req, otherwise: uncachedClientSession).bytes(for: req, delegate: redirects)
+        let http = try await checkStreamingStatus(bytes, resp, requestID: requestID, path: path)
+        let extra = responseHeaders(http, names: wantedHeaders)
         guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
             throw CocoaError(.fileWriteUnknown)
         }
@@ -948,8 +965,8 @@ nonisolated struct APIClient: Sendable {
         let query = larkScoped(path, query)
         try Self.refuseReplayed(path, query)
         if config.isDemo { throw APIError(status: 403, message: DemoText.notSent) }
-        let headers = clientMetadata.headers.merging(routing(path, query)) { _, manager in manager }
         if let transport {
+            let headers = mergedLocalHeaders(path, query: query)
             do {
                 return try await transport(LocalRequest(method: "PUT", path: path, query: query, body: data, headers: headers, timeout: timeout,
                                                         wifiOnly: wifiOnly, allowConstrained: allowConstrained))
@@ -959,16 +976,8 @@ nonisolated struct APIClient: Sendable {
                 throw error
             }
         }
-        var req = URLRequest(url: url(path, query: query), timeoutInterval: timeout)
-        req.httpMethod = "PUT"
+        var (req, requestID) = prepareURLRequest("PUT", path, query: query, timeout: timeout, contentType: "application/octet-stream")
         req.keepOnWiFi(wifiOnly, allowConstrained: allowConstrained)
-        config.authorize(&req)
-        req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
-        clientMetadata.apply(to: &req)
-        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        let requestID = String(UUID().uuidString.prefix(8)).lowercased()
-        req.setValue(requestID, forHTTPHeaderField: "X-Client-Request-Id")
-        for (name, value) in headers { req.setValue(value, forHTTPHeaderField: name) }
         let (body, response) = try await config.session(for: req, otherwise: session).upload(for: req, from: data, delegate: redirects)
         return try checked(body, response, requestID: requestID, path: path)
     }
@@ -984,23 +993,11 @@ nonisolated struct APIClient: Sendable {
         try Self.refuseReplayed(path, query)
         if config.isDemo { throw APIError(status: 403, message: DemoText.notSent) }
         if let transport {
-            var headers = clientMetadata.headers.merging(routing(path, query)) { _, manager in manager }
-            headers["Content-Type"] = contentType
+            let headers = mergedLocalHeaders(path, query: query, extraHeaders: ["Content-Type": contentType])
             return try await transport(LocalRequest(method: "POST", path: path, query: query, body: Data(contentsOf: file),
                                                     headers: headers, timeout: timeout))
         }
-        // Go's form query parser turns a bare plus into a space, including in titles and file names.
-        var uploadURL = URLComponents(url: url(path, query: query), resolvingAgainstBaseURL: false)!
-        uploadURL.percentEncodedQuery = uploadURL.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
-        var req = URLRequest(url: uploadURL.url!, timeoutInterval: timeout)
-        req.httpMethod = "POST"
-        config.authorize(&req)
-        req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
-        clientMetadata.apply(to: &req)
-        req.setValue(contentType, forHTTPHeaderField: "Content-Type")
-        let requestID = String(UUID().uuidString.prefix(8)).lowercased()
-        req.setValue(requestID, forHTTPHeaderField: "X-Client-Request-Id")
-        for (name, value) in routing(path, query) { req.setValue(value, forHTTPHeaderField: name) }
+        let (req, requestID) = prepareURLRequest("POST", path, query: query, timeout: timeout, contentType: contentType)
         let (data, response) = try await config.session(for: req, otherwise: session).upload(for: req, fromFile: file, delegate: redirects)
         return try checked(data, response, requestID: requestID, path: path)
     }
@@ -1022,25 +1019,28 @@ nonisolated struct APIClient: Sendable {
             return try await routed.upload(file: file, name: name, machine: machine, dest: dest, query: extra, progress: progress)
         }
         if config.isDemo { throw APIError(status: 403, message: DemoText.notSent) }
+        let path = "/api/v1/machines/\(machine)/files"
         var query = extra.merging(["name": name]) { _, new in new }
         if let dest { query["dest"] = dest }
         if let transport { // unit tests (FakeHub): the whole file in one request
             let body = try Data(contentsOf: file)
-            let out = try await transport(LocalRequest(method: "POST", path: "/api/v1/machines/\(machine)/files", query: query, body: body, headers: clientMetadata.headers))
-            progress(Int64(body.count))
-            return try JSON.decoder.decode(UploadedFile.self, from: out)
+            do {
+                let out = try await transport(LocalRequest(method: "POST", path: path, query: query, body: body, headers: clientMetadata.headers))
+                progress(Int64(body.count))
+                return try JSON.decoder.decode(UploadedFile.self, from: out)
+            } catch var error as APIError {
+                error.requestPath = path
+                notifyIfIncompatible(error)
+                throw error
+            }
         }
-        var req = URLRequest(url: url("/api/v1/machines/\(machine)/files", query: query), timeoutInterval: 120)
-        req.httpMethod = "POST"
-        config.authorize(&req)
-        req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
-        clientMetadata.apply(to: &req)
-        let requestID = String(UUID().uuidString.prefix(8)).lowercased()
-        req.setValue(requestID, forHTTPHeaderField: "X-Client-Request-Id")
-        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        let (data, resp) = try await config.session(for: req, otherwise: Self.uncachedSession)
+        let (req, requestID) = prepareURLRequest(
+            "POST", path, query: query, timeout: 120,
+            contentType: "application/octet-stream", includeRouting: false
+        )
+        let (data, resp) = try await config.session(for: req, otherwise: uncachedClientSession)
             .upload(for: req, fromFile: file, delegate: UploadProgress(progress, sameOriginOnly: sameOriginOnly))
-        return try JSON.decoder.decode(UploadedFile.self, from: try checked(data, resp, requestID: requestID))
+        return try JSON.decoder.decode(UploadedFile.self, from: try checked(data, resp, requestID: requestID, path: path))
     }
 
     /// The file at `path` saved to `destination` (which must not exist), with the bytes so far and the total (-1: not
@@ -1087,23 +1087,17 @@ nonisolated struct APIClient: Sendable {
     /// One request of `download`: the rest of the file after what the lease keeps.
     private func downloadOnce(_ path: String, query: [String: String], lease: DownloadParts.Lease, to destination: URL,
                               progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
-        var req = URLRequest(url: url(path, query: query), timeoutInterval: 120)
-        config.authorize(&req)
-        req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
-        clientMetadata.apply(to: &req)
-        let requestID = String(UUID().uuidString.prefix(8)).lowercased()
-        req.setValue(requestID, forHTTPHeaderField: "X-Client-Request-Id")
-        for (name, value) in routing(path, query) { req.setValue(value, forHTTPHeaderField: name) }
         // The bytes as they are on the computer: a compressed answer has no length to show and no strong ETag to go
         // on from (the hub gzips text types).
-        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        var extraHeaders = ["Accept-Encoding": "identity"]
         let kept = lease.resumePoint()
         if let kept {
-            req.setValue("bytes=\(kept.received)-", forHTTPHeaderField: "Range")
-            req.setValue(kept.etag, forHTTPHeaderField: "If-Range")
+            extraHeaders["Range"] = "bytes=\(kept.received)-"
+            extraHeaders["If-Range"] = kept.etag
         }
+        let (req, requestID) = prepareURLRequest("GET", path, query: query, timeout: 120, extraHeaders: extraHeaders)
         let attempt = DownloadAttempt(lease: lease, kept: kept, sameOriginOnly: sameOriginOnly, report: progress)
-        switch await attempt.run(req, on: config.session(for: req, otherwise: downloadSession)) {
+        switch await attempt.run(req, on: config.session(for: req, otherwise: uncachedClientSession)) {
         case .restart:
             lease.discard()
             throw DownloadRetry.Restart()
@@ -1119,10 +1113,6 @@ nonisolated struct APIClient: Sendable {
             progress(received, received)
         }
     }
-
-    /// Downloads go through the hub's pinned session when it has one (`ServerConfig.session`), else this: a client
-    /// made with a session of its own (tests) uses that one.
-    private var downloadSession: URLSession { session === URLSession.shared ? Self.uncachedSession : session }
 
     /// How far an unfinished `download` of `path` got, nil when it kept nothing (or is running now).
     @concurrent func keptDownload(_ path: String, query: [String: String]) async -> DownloadParts.Kept? {
@@ -1153,6 +1143,21 @@ nonisolated struct APIClient: Sendable {
     func post(_ path: String, body: (any Encodable)? = nil, timeout: TimeInterval = 30, opID: UUID? = nil,
               extraHeaders: [String: String] = [:]) async throws -> Data {
         try await request("POST", path, body: body ?? [String: String](), timeout: timeout, opID: opID, extraHeaders: extraHeaders)
+    }
+
+    func put<T: Decodable>(_ path: String, query: [String: String] = [:], body: (any Encodable)? = nil,
+                           timeout: TimeInterval = 30, as: T.Type = T.self) async throws -> T {
+        try JSON.decoder.decode(T.self, from: try await request("PUT", path, query: query, body: body, timeout: timeout))
+    }
+
+    func patch<T: Decodable>(_ path: String, query: [String: String] = [:], body: (any Encodable)? = nil,
+                             timeout: TimeInterval = 30, as: T.Type = T.self) async throws -> T {
+        try JSON.decoder.decode(T.self, from: try await request("PATCH", path, query: query, body: body, timeout: timeout))
+    }
+
+    func delete<T: Decodable>(_ path: String, query: [String: String] = [:], body: (any Encodable)? = nil,
+                              timeout: TimeInterval = 30, as: T.Type = T.self) async throws -> T {
+        try JSON.decoder.decode(T.self, from: try await request("DELETE", path, query: query, body: body, timeout: timeout))
     }
 
     func delete(_ path: String) async throws {
@@ -1427,7 +1432,7 @@ nonisolated struct APIClient: Sendable {
     }
     func removeComputerApp(machine: String, bundleID: String) async throws -> [ComputerApp] {
         struct Out: Decodable { var apps: [ComputerApp] }
-        let id = bundleID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? bundleID
+        let id = HubPath.segment(bundleID)
         return try JSON.decoder.decode(Out.self, from: await request("DELETE", "/api/v1/machines/\(machine)/computer/apps/\(id)")).apps
     }
 
@@ -1546,13 +1551,13 @@ nonisolated struct APIClient: Sendable {
     /// messages run on it, on every device, until it is changed or follows the default again (`deleteConversationModel`).
     func putConversationModel(machine: String, conversation: String, body: ConversationModelBody) async throws {
         _ = try await request("PUT",
-                              "/api/v1/assistant/conversations/\(conversation.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? conversation)/model",
+                              "/api/v1/assistant/conversations/\(HubPath.segment(conversation))/model",
                               body: body)
     }
     /// Pins or unpins a conversation's own model pick (`assistant_model_pick_pin`) without re-sending the model.
     func putConversationModelPin(machine: String, conversation: String, pinned: Bool) async throws {
         _ = try await request("PUT",
-                              "/api/v1/assistant/conversations/\(conversation.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? conversation)/model",
+                              "/api/v1/assistant/conversations/\(HubPath.segment(conversation))/model",
                               body: ConversationModelPinBody(pinned: pinned, machineID: machine))
     }
     /// The conversation follows Model configuration › Main chat again (DELETE …/conversations/{id}/model, #5033).
@@ -1561,8 +1566,7 @@ nonisolated struct APIClient: Sendable {
                               query: ["machine_id": machine])
     }
     private func conversationSwitchPath(_ conversation: String, suffix: String) -> String {
-        let id = conversation.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? conversation
-        return "/api/v1/assistant/conversations/\(id)/\(suffix)"
+        "/api/v1/assistant/conversations/\(HubPath.segment(conversation))/\(suffix)"
     }
     /// Reads the current epoch without writing or sending a message to either engine.
     func conversationSwitchState(machine: String, conversation: String) async throws -> ConversationSwitchState {
@@ -1599,7 +1603,7 @@ nonisolated struct APIClient: Sendable {
     /// ask (a few seconds, kept 10 minutes); refresh asks it again. Assistant purpose asks the shell launcher's list,
     /// even when the computer's Agent engine has a provider of the same name.
     func launcherModels(machine: String, launcher: String, refresh: Bool = false, purpose: String? = nil, host: String? = nil) async throws -> LauncherModels {
-        let path = "/api/v1/machines/\(machine)/launchers/\(launcher.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? launcher)/models"
+        let path = "/api/v1/machines/\(machine)/launchers/\(HubPath.segment(launcher))/models"
         var query = refresh ? ["refresh": "1"] : [:]
         if let purpose { query["purpose"] = purpose }
         if let host, !host.isEmpty { query["host"] = host }
@@ -1609,14 +1613,14 @@ nonisolated struct APIClient: Sendable {
     /// Forgets one model ID typed for this launcher on this computer (#1644, the list's Forget): the hub stops listing
     /// it (`custom: true`). Forgetting one it doesn't remember is fine too.
     func forgetCustomModel(machine: String, launcher: String, model: String) async throws {
-        let path = "/api/v1/machines/\(machine)/launchers/\(launcher.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? launcher)/models/custom"
+        let path = "/api/v1/machines/\(machine)/launchers/\(HubPath.segment(launcher))/models/custom"
         _ = try await request("DELETE", path, query: ["model": model])
     }
     /// Model Settings' list for a launcher provider (`launcher.<name>`, #943), asked on a machine that has the launcher (its
     /// `machine`); nil: an older hub, or a provider without a list (a plugin brings its own, an API has none).
     /// `machine`: the purpose's own (a task, Lark /agent run there), so the list is that machine's launcher.
     func providerModels(_ provider: String, refresh: Bool = false, machine: String? = nil) async throws -> LauncherModels? {
-        let path = "/api/v1/model-config/providers/\(provider.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? provider)/models"
+        let path = "/api/v1/model-config/providers/\(HubPath.segment(provider))/models"
         var query: [String: String] = [:]
         if refresh { query["refresh"] = "1" }
         if let machine, !machine.isEmpty { query["machine"] = machine }
@@ -1646,7 +1650,7 @@ nonisolated struct APIClient: Sendable {
             var linkSwitch: MachineLinkSwitch
             enum CodingKeys: String, CodingKey { case linkSwitch = "link_switch" }
         }
-        let id = machine.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? machine
+        let id = HubPath.segment(machine)
         return try await post("/api/v1/machines/\(id)/link-switch", as: R.self).linkSwitch
     }
 
@@ -1723,7 +1727,7 @@ nonisolated struct APIClient: Sendable {
 
     func start(_ req: StartRequest) async throws -> Session {
         var body = req
-        body.prompt = req.prompt.map { HubNaming.outbound($0, canonical: personaNaming) }
+        body.prompt = req.prompt
         return stamp(try await post("/api/v1/sessions", body: body, timeout: req.async == true ? 20 : 110, as: SessionResponse.self).session)
     }
 
@@ -1924,7 +1928,7 @@ nonisolated struct APIClient: Sendable {
     func replyPage(ref: String) async throws -> String {
         let parts = ref.split(separator: "/", maxSplits: 2).map(String.init)
         guard parts.count == 3 else { throw APIError(status: 0, message: "bad page ref") }
-        let item = parts[2].addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? parts[2]
+        let item = HubPath.segment(parts[2])
         let data = try await request("GET", "/api/v1/sessions/\(parts[0])/\(parts[1])/items/\(item)/visualization", timeout: 60)
         return await Task.detached(priority: .userInitiated) { String(decoding: data, as: UTF8.self) }.value
     }
@@ -1936,7 +1940,7 @@ nonisolated struct APIClient: Sendable {
             return try await routed.fullItem(k, id: id)
         }
         if config.isDemo || transport != nil {
-            let segment = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? id
+            let segment = HubPath.segment(id)
             return try JSON.decoder.decode(Item.self, from: try await request("GET", sp(k) + "/items/\(segment)/full", extraHeaders: itemHeaders))
         }
         var req = URLRequest(url: itemURL(machine: k.machineID, session: k.sessionID, item: id, "full"), timeoutInterval: 60)
@@ -1956,7 +1960,7 @@ nonisolated struct APIClient: Sendable {
 
     /// …/items/<item id>/<what>. Item ids carry '#' and ':'; appending(path:) would leave '#' to start a fragment.
     private func itemURL(machine: String, session: String, item: String, _ what: String) -> URL {
-        let id = item.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? item
+        let id = HubPath.segment(item)
         var comps = URLComponents(url: config.url, resolvingAgainstBaseURL: false)!
         var base = comps.percentEncodedPath
         if base.hasSuffix("/") { base.removeLast() }
@@ -2063,7 +2067,7 @@ nonisolated struct APIClient: Sendable {
         guard !normalizedClientMsgID.isEmpty else {
             throw APIError(status: 400, message: "client_msg_id is required", fields: ["code": "codex_send_guard", "delivered": "none"])
         }
-        let data = try await post(sp(k) + "/messages", body: SendBody(text: HubNaming.outbound(text, canonical: personaNaming), images: images.isEmpty ? nil : images, launcher: launcher,
+        let data = try await post(sp(k) + "/messages", body: SendBody(text: text, images: images.isEmpty ? nil : images, launcher: launcher,
                                                                       model: model, clientMsgID: normalizedClientMsgID, clearDraft: clearDraft, todoID: todoID, via: via,
                                                                       waitForEffort: waitForEffort ? true : nil, steer: steer,
                                                                       editGroupID: editGroupID, reuseImagesFromItemID: reuseImagesFromItemID),
@@ -2110,7 +2114,7 @@ nonisolated struct APIClient: Sendable {
     }
 
     private nonisolated static func pathPart(_ s: String) -> String {
-        s.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? s
+        HubPath.segment(s)
     }
     func interrupt(_ k: SessionKey) async throws { try await post(sp(k) + "/interrupt") }
     func attach(_ k: SessionKey) async throws { try await post(sp(k) + "/attach") }
@@ -2342,10 +2346,9 @@ nonisolated struct APIClient: Sendable {
 
     /// Read-only historical branch payload (#18238): `GET /api/v1/assistant/conversations/{mid}/{sid}/branches/{bid}`.
     func conversationBranch(_ k: SessionKey, branchID: String) async throws -> ConversationBranch {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
-        let mid = k.machineID.addingPercentEncoding(withAllowedCharacters: allowed) ?? k.machineID
-        let sid = k.sessionID.addingPercentEncoding(withAllowedCharacters: allowed) ?? k.sessionID
-        let bid = branchID.addingPercentEncoding(withAllowedCharacters: allowed) ?? branchID
+        let mid = HubPath.segment(k.machineID)
+        let sid = HubPath.segment(k.sessionID)
+        let bid = HubPath.segment(branchID)
         let data = try await request("GET", "/api/v1/assistant/conversations/\(mid)/\(sid)/branches/\(bid)",
                                      query: ["fold_work": "1", "lazy_images": "1"])
         return try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(ConversationBranch.self, from: data) }.value
@@ -2624,8 +2627,13 @@ nonisolated struct APIClient: Sendable {
     /// background, a reply it writes starts again with the messages). 409 `nothing_queued`, `send_now_unsupported`,
     /// `send_now_unrecognized` (#2467), `send_now_in_doubt`; an older node `node_outdated`. The hub's words for them are
     /// in the reader's language.
-    func sendQueuedNow(_ k: SessionKey) async throws {
-        try await post(sp(k) + "/queue/send-now", timeout: 30)
+    func sendQueuedNow(_ k: SessionKey, stopBackground: Bool = false) async throws {
+        if stopBackground {
+            struct Body: Encodable, Sendable { let stop_background = true }
+            try await post(sp(k) + "/queue/send-now", body: Body(), timeout: 30)
+        } else {
+            try await post(sp(k) + "/queue/send-now", timeout: 30)
+        }
     }
 
     /// Response from `POST /api/v1/assistant/conversations/{id}/relays/deliver` (`assistantwire.RelaysDeliverReply`).
@@ -3049,6 +3057,63 @@ nonisolated struct APIClient: Sendable {
         }
     }
 
+    /// Receipt returned by `PUT /api/v1/assistant/conversations/{id}/group` and `PUT /api/v1/assistant/conversation-groups` (#25940, #45539).
+    struct ConversationGroupAnswer: Decodable, Equatable, Sendable {
+        var ok: Bool
+        var changed: Bool
+    }
+
+    private struct ConversationGroupMoveBody: Encodable {
+        var group: String
+        var color: String?
+        var expectedConversationGroups: [ConversationGroup]
+
+        enum CodingKeys: String, CodingKey {
+            case group, color
+            case expectedConversationGroups = "expected_conversation_groups"
+        }
+    }
+
+    private struct ConversationGroupsUpdateBody: Encodable {
+        var conversationGroups: [ConversationGroup]
+        var expectedConversationGroups: [ConversationGroup]
+
+        enum CodingKeys: String, CodingKey {
+            case conversationGroups = "conversation_groups"
+            case expectedConversationGroups = "expected_conversation_groups"
+        }
+    }
+
+    /// Moves a conversation into `group` (empty string removes it from its current sidebar group) with CAS
+    /// `expected_conversation_groups` (`PUT /api/v1/assistant/conversations/{id}/group`, #25940, #45539).
+    /// Moving a pinned chat atomically unpins and groups it on the hub while preserving resident leader status.
+    @discardableResult
+    func moveConversationToGroup(
+        _ id: String,
+        group: String,
+        color: String? = nil,
+        expected: [ConversationGroup],
+        opID: UUID? = nil
+    ) async throws -> ConversationGroupAnswer {
+        let body = ConversationGroupMoveBody(group: group, color: color, expectedConversationGroups: expected)
+        let data = try await request("PUT", "/api/v1/assistant/conversations/\(TodosLogic.pathComponent(id))/group",
+                                     body: body, opID: opID)
+        return try JSON.decoder.decode(ConversationGroupAnswer.self, from: data)
+    }
+
+    /// Replaces the ordered sidebar conversation group list with CAS `expected_conversation_groups`
+    /// (`PUT /api/v1/assistant/conversation-groups`, #25940).
+    @discardableResult
+    func replaceConversationGroups(
+        _ groups: [ConversationGroup],
+        expected: [ConversationGroup],
+        opID: UUID? = nil
+    ) async throws -> ConversationGroupAnswer {
+        let body = ConversationGroupsUpdateBody(conversationGroups: groups, expectedConversationGroups: expected)
+        let data = try await request("PUT", "/api/v1/assistant/conversation-groups", body: body, opID: opID)
+        return try JSON.decoder.decode(ConversationGroupAnswer.self, from: data)
+    }
+
     /// Pins an ordinary conversation for navigation (`POST /api/v1/assistant/conversations/{id}/pin`, #31269).
     @discardableResult
     func pinConversation(_ id: String) async throws -> ConversationPinReceipt {
@@ -3366,6 +3431,17 @@ nonisolated struct APIClient: Sendable {
         var lastPhaseAt: Date?    // read-only timestamp of lastPhase while a run is unresolved
         var lastError: String?
         var nextRun: Date?
+        /// Raw RFC3339 timestamp string for `next_run` preserving fractional seconds verbatim for `POST .../skip-next`
+        /// compare-and-write (`server/internal/assistant/schedule/schedule_skip_next.go:129-131`, P0-6 #1).
+        var nextRunRaw: String? = nil
+        /// Whether the next scheduled run can be skipped (`can_skip_next`, matching Web `lib/routines.ts`).
+        var canSkipNext: Bool? = nil
+        /// ISO timestamp of the currently skipped next run (`skip_next_at`), if scheduled to skip.
+        var skipNextAt: String? = nil
+        /// Cancellation token for an active skip-next (`skip_next_token`).
+        var skipNextToken: String? = nil
+        /// Optional user tags on a scheduled task (`tags`), backward-compatible with older hubs.
+        var tags: [String]? = nil
         /// Read-only (#8045): the kinds of task this task's own runs start without the plan card. Only the owner adds to it,
         /// on one of its runs' cards; the editor shows it and removes kinds (`revokeStartGrant`), and never sends it.
         var startGrant: StartGrant?
@@ -3377,6 +3453,7 @@ nonisolated struct APIClient: Sendable {
             case lastStatus = "last_status", lastPhase = "last_phase", lastPhaseAt = "last_phase_at", lastError = "last_error"
             case runMachineID = "run_machine_id", runSessionID = "run_session_id"
             case cron, cronText = "cron_text", nextRuns = "next_runs"
+            case canSkipNext = "can_skip_next", skipNextAt = "skip_next_at", skipNextToken = "skip_next_token", tags
         }
         /// Push When Done is Only Its Alerts: a run's answer is not pushed, only what it sends with notify_user.
         var pushesOnlyAsked: Bool { push == Self.pushAsked }
@@ -3439,6 +3516,11 @@ nonisolated struct APIClient: Sendable {
             lastRun = date(.lastRun); lastSessionID = text(.lastSessionID); lastStatus = text(.lastStatus)
             lastPhase = text(.lastPhase); lastPhaseAt = date(.lastPhaseAt); lastError = text(.lastError)
             nextRun = date(.nextRun)
+            nextRunRaw = text(.nextRun)
+            canSkipNext = try? c.decodeIfPresent(Bool.self, forKey: .canSkipNext)
+            skipNextAt = text(.skipNextAt)
+            skipNextToken = text(.skipNextToken)
+            tags = try? c.decodeIfPresent([String].self, forKey: .tags)
             runMachineID = text(.runMachineID); runSessionID = text(.runSessionID)
             startGrant = (try? c.decodeIfPresent(StartGrant.self, forKey: .startGrant)) ?? nil
         }
@@ -3464,6 +3546,9 @@ nonisolated struct APIClient: Sendable {
                 }
             }
             try c.encodeIfPresent(inbox, forKey: .inbox)
+            if let tags {
+                try c.encode(tags, forKey: .tags)
+            }
             if includesModelSettings {
                 try c.encode(launcher ?? "", forKey: .launcher)
                 try c.encode(effort ?? "", forKey: .effort)
@@ -3521,6 +3606,20 @@ nonisolated struct APIClient: Sendable {
     }
     func deleteTask(_ id: String) async throws { try await delete("/api/v1/assistant/tasks/\(id)") }
 
+    /// Skips the next scheduled run of a routine (`POST /api/v1/assistant/tasks/{id}/skip-next`, matching Web `Routines.tsx`).
+    func skipNextTask(_ id: String, at: String) async throws -> ScheduledTask {
+        struct Body: Encodable { var at: String }
+        let data = try await request("POST", "/api/v1/assistant/tasks/\(Self.kbID(id))/skip-next", body: Body(at: at))
+        return try JSON.decoder.decode(TaskBody.self, from: data).task
+    }
+
+    /// Cancels a pending skip-next on a routine (`DELETE /api/v1/assistant/tasks/{id}/skip-next?at=...&token=...`).
+    func cancelSkipNextTask(_ id: String, at: String, token: String) async throws -> ScheduledTask {
+        let data = try await request("DELETE", "/api/v1/assistant/tasks/\(Self.kbID(id))/skip-next",
+                                     query: ["at": at, "token": token])
+        return try JSON.decoder.decode(TaskBody.self, from: data).task
+    }
+
     /// Hot-swaps the active role of a running role-orchestration pipeline (`POST /api/v1/tasks/{id}/pipeline/hot-swap`,
     /// falling back to the legacy `/todos/{id}/pipeline/hot-swap` twin only via `TaskRouteFallback.twinWrite`).
     func hotSwapRolePipeline(todoID: String, manager: String?, role: String, reason: String? = nil,
@@ -3566,7 +3665,7 @@ nonisolated struct APIClient: Sendable {
     }
 
     private func pipelineWrite<Body: Encodable>(todoID: String, manager: String?, tail: String, payload: Body) async throws {
-        let encoded = todoID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? todoID
+        let encoded = HubPath.segment(todoID)
         let extra = manager.flatMap { $0.isEmpty ? nil : [Self.managerHeader: $0] } ?? [:]
         _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteRoutes) {
             try await self.request("POST", "/api/v1/tasks/\(encoded)/pipeline/\(tail)", body: payload, extraHeaders: extra)
@@ -3793,7 +3892,7 @@ nonisolated struct APIClient: Sendable {
     }
     /// `name` is a file name: anything may be in it, so it is escaped here (`encodedPath` leaves a path with escapes alone).
     func deleteHealthReport(name: String, machine: String) async throws {
-        let escaped = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? name
+        let escaped = HubPath.segment(name)
         try await delete("/api/v1/machines/\(machine)/health/reports/\(escaped)")
     }
     /// One "always allow" remembered for an assistant conversation (docs/assistant/assistant.md「Always allow in this session」). The
@@ -3808,7 +3907,7 @@ nonisolated struct APIClient: Sendable {
     struct AlwaysGrantsBody: Decodable { var grants: [AlwaysGrant] }
     struct AlwaysRevoked: Decodable { var restartRequired: Bool?; enum CodingKeys: String, CodingKey { case restartRequired = "restart_required" } }
     private func alwaysPath(_ conversation: String) -> String {
-        let escaped = conversation.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? conversation
+        let escaped = HubPath.segment(conversation)
         return "/api/v1/assistant/conversations/\(escaped)/always"
     }
     func alwaysGrants(conversation: String) async throws -> [AlwaysGrant] {
@@ -3852,7 +3951,7 @@ nonisolated struct APIClient: Sendable {
     /// `opID`: the first message's op id (`AssistantStart`, hub feature `assistant_start_ops`): the hub starts it once.
     func startConversation(prompt: String, images: [ImagePayload] = [], launcher: String? = nil, model: String? = nil, permissionMode: String? = nil,
                            effort: String? = nil, main: Bool = false, space: String? = nil, via: MessageVia? = nil, opID: UUID? = nil) async throws -> Session {
-        let body = NewConversation(prompt: HubNaming.outbound(prompt, canonical: personaNaming), images: images.isEmpty ? nil : images,
+        let body = NewConversation(prompt: prompt, images: images.isEmpty ? nil : images,
                                    launcher: launcher, model: launcher == nil ? nil : model, permissionMode: permissionMode, effort: effort,
                                    main: main ? true : nil, space: space, via: via)
         // The health space is the default manager's (docs/assistant/health.md), whichever the Persona page shows.
@@ -3955,15 +4054,28 @@ nonisolated struct APIClient: Sendable {
 
     /// Settings › Claude Code › Live Replies (#1309, docs/integrations/claude-integration.md "Live replies (MessageDisplay)"):
     /// whether the Claude sessions Persona starts on the machine send their replies as Claude writes them. On unless
-    /// turned off; an older hub has no such route (404).
+    /// turned off. The general `live-replies` route also names the other engines; only `on` (Claude's choice) is read
+    /// here. A hub before v0.18.0 has only the old `claude-live-replies` route: when the new one is provably absent
+    /// (the router's pre-handler 404/405 signature, not a business refusal such as an unknown machine), the old route
+    /// is tried once.
     struct LiveReplies: Codable, Sendable, Equatable { var on: Bool }
-    func claudeLiveReplies(machine: String) async throws -> Bool {
-        try await get("/api/v1/machines/\(machine)/claude-live-replies", as: LiveReplies.self).on
+    func liveReplies(machine: String) async throws -> Bool {
+        do {
+            return try await get("/api/v1/machines/\(machine)/live-replies", as: LiveReplies.self).on
+        } catch let error as APIError where TaskRouteFallback.isPreHandlerRouteMissing(error) {
+            return try await get("/api/v1/machines/\(machine)/claude-live-replies", as: LiveReplies.self).on
+        }
     }
-    /// What the hub keeps after the change.
-    func setClaudeLiveReplies(machine: String, on: Bool) async throws -> Bool {
-        try JSON.decoder.decode(LiveReplies.self, from: try await request("PUT", "/api/v1/machines/\(machine)/claude-live-replies",
-            body: LiveReplies(on: on))).on
+    /// What the hub keeps after the change. PUT sends only `on`, which sets Claude's engine as the old route did.
+    func setLiveReplies(machine: String, on: Bool) async throws -> Bool {
+        let body = LiveReplies(on: on)
+        do {
+            return try JSON.decoder.decode(LiveReplies.self, from: try await request("PUT", "/api/v1/machines/\(machine)/live-replies",
+                body: body)).on
+        } catch let error as APIError where TaskRouteFallback.isPreHandlerRouteMissing(error) {
+            return try JSON.decoder.decode(LiveReplies.self, from: try await request("PUT", "/api/v1/machines/\(machine)/claude-live-replies",
+                body: body)).on
+        }
     }
 
     func interactions() async throws -> [Interaction] {
@@ -4144,26 +4256,34 @@ nonisolated struct APIClient: Sendable {
     }
     /// Every computer's tokens on each of the last `days` days (1–371) in the user's zone, oldest first, the last today
     /// (`GET /api/v1/usage/days`, docs/server/machines.md "Token usage history"): the assistant's on the Persona page.
-    /// 404 from a hub before it.
+    /// 404 from a hub before it. Decoded off the main actor so large histories do not stall tab switches.
     func usageDays(_ days: Int) async throws -> UsageDays {
-        struct Body: Decodable { var usage: UsageDays }
-        return try await currentAssistantSettings().get("/api/v1/usage/days", query: ["days": String(days)], as: Body.self).usage
+        nonisolated struct Body: Decodable, Sendable { var usage: UsageDays }
+        let response = try await currentAssistantSettings().getDecodedOffMain("/api/v1/usage/days", query: ["days": String(days)], as: Body.self)
+        try Task.checkCancellation()
+        return response.usage
     }
     /// The last `days` days (1–7) by the hour, each computer's share and the total (`GET /api/v1/usage/hours`).
     func usageHours(_ days: Int = 7) async throws -> UsageHours {
-        struct Body: Decodable { var usage: UsageHours }
-        return try await currentAssistantSettings().get("/api/v1/usage/hours", query: ["days": String(days)], as: Body.self).usage
+        nonisolated struct Body: Decodable, Sendable { var usage: UsageHours }
+        let response = try await currentAssistantSettings().getDecodedOffMain("/api/v1/usage/hours", query: ["days": String(days)], as: Body.self)
+        try Task.checkCancellation()
+        return response.usage
     }
     /// Today's, the last 3 and the last 7 days' tokens by project across computers (`GET /api/v1/usage/projects`, #16530,
     /// docs/server/machines.md "Token usage by project"). 404 from a hub before it.
     func usageProjects() async throws -> UsageProjects {
-        struct Body: Decodable { var usage: UsageProjects }
-        return try await currentAssistantSettings().get("/api/v1/usage/projects", as: Body.self).usage
+        nonisolated struct Body: Decodable, Sendable { var usage: UsageProjects }
+        let response = try await currentAssistantSettings().getDecodedOffMain("/api/v1/usage/projects", as: Body.self)
+        try Task.checkCancellation()
+        return response.usage
     }
     /// One project's breakdown for the same ranges (`GET /api/v1/usage/projects/detail`).
     func usageProjectDetail(_ key: String) async throws -> UsageProjectDetail {
-        struct Body: Decodable { var usage: UsageProjectDetail }
-        return try await currentAssistantSettings().get("/api/v1/usage/projects/detail", query: ["key": key], as: Body.self).usage
+        nonisolated struct Body: Decodable, Sendable { var usage: UsageProjectDetail }
+        let response = try await currentAssistantSettings().getDecodedOffMain("/api/v1/usage/projects/detail", query: ["key": key], as: Body.self)
+        try Task.checkCancellation()
+        return response.usage
     }
     /// Whether this device has the Home Screen widgets, alone: while its app is not open, the hub wakes it to write them
     /// again when the agents' counts change (#5721). An older hub keeps the field and does nothing with it.
@@ -4239,6 +4359,18 @@ extension Error {
 
     /// The message to show, or nil for a cancellation, a timeout or no network.
     nonisolated var shown: String? { isQuiet ? nil : localizedDescription }
+
+    /// Plain-language text for a Settings read or write failure. The hub's own `APIError` wording is kept when it
+    /// has one; any other error (a lost connection, a decode failure) gets one short generic sentence, because its
+    /// `localizedDescription` names technical domains such as `NSURLErrorDomain`. Callers that must stay silent on
+    /// cancellation check `isCancellation` first.
+    nonisolated var settingsFailureText: String {
+        if let api = self as? APIError,
+           let text = api.shown?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            return text
+        }
+        return String(localized: "Can't reach the hub")
+    }
 }
 
 /// Spaces ("machine/space name") and agents ("machine/session") kept at the top of Develop.
@@ -4389,7 +4521,7 @@ extension APIClient {
 // MARK: Disk usage map (#14576, docs/server/machine-usage-map.md)
 
 nonisolated extension APIClient {
-    private static func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/"])) ?? s }
+    private static func enc(_ s: String) -> String { HubPath.segment(s) }
 
     /// One folder's sizes, or the overview (`path` ""): answers within `waitMS`, `state: "scanning"` while the node goes on.
     func storageUsage(machine: String, path: String, rescan: Bool = false, waitMS: Int = 1500) async throws -> StorageUsageReport {
@@ -4490,15 +4622,6 @@ extension Date {
     nonisolated var realDate: Date? { timeIntervalSince1970 > 946_684_800 ? self : nil }
 }
 
-private nonisolated final class HubNoRedirects: HubRedirects, @unchecked Sendable {
-    static let instance = HubNoRedirects()
-
-    override func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                             newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-}
-
 private nonisolated final class UploadProgress: HubOriginRedirects, @unchecked Sendable {
     let report: @Sendable (Int64) -> Void
     init(_ report: @escaping @Sendable (Int64) -> Void, sameOriginOnly: Bool) {
@@ -4582,31 +4705,6 @@ nonisolated struct OddIsNil<Value: Codable & Equatable & Sendable>: Codable, Equ
     }
 }
 
-/// Decodes an optional/omitted/null `Bool` capability flag as `false` so legacy hubs and cached Codable snapshots
-/// decode without migration (#31269).
-@propertyWrapper
-nonisolated struct DefaultFalse: Codable, Equatable, Sendable {
-    var wrappedValue: Bool
-
-    init(wrappedValue: Bool = false) {
-        self.wrappedValue = wrappedValue
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.singleValueContainer()
-        if c.decodeNil() {
-            wrappedValue = false
-        } else {
-            wrappedValue = try c.decode(Bool.self)
-        }
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.singleValueContainer()
-        try c.encode(wrappedValue)
-    }
-}
-
 nonisolated extension KeyedDecodingContainer {
     func decode(_ type: DefaultEmptyPins.Type, forKey key: Key) throws -> DefaultEmptyPins {
         try decodeIfPresent(type, forKey: key) ?? DefaultEmptyPins()
@@ -4614,10 +4712,6 @@ nonisolated extension KeyedDecodingContainer {
 
     func decode<Value>(_ type: OddIsNil<Value>.Type, forKey key: Key) throws -> OddIsNil<Value> {
         try decodeIfPresent(type, forKey: key) ?? OddIsNil()
-    }
-
-    func decode(_ type: DefaultFalse.Type, forKey key: Key) throws -> DefaultFalse {
-        try decodeIfPresent(type, forKey: key) ?? DefaultFalse()
     }
 }
 

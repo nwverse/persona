@@ -664,7 +664,7 @@ function HubUpdates() {
         {view.kind === "unchecked" && source !== "web-dev" && !status.error && (
           <div role="status"><SettingsHint>{t(checking || status.state === "checking" ? "settings-hubsettings.checking" : "settings-hubsettings.unchecked")}</SettingsHint></div>
         )}
-        {!selectedBackup && view.kind === "current" && (source !== "web-dev" || status.last_check) && !status.error && !recoveryBlocked && (
+        {!selectedBackup && !guidance && view.kind === "current" && (source !== "web-dev" || status.last_check) && !status.error && !recoveryBlocked && (
           <div role="status" className="flex items-center gap-2 px-4 py-3 text-meta text-green">
             <Icon name="check" size={14} stroke={2.4} />
             {t("settings-hubsettings.up_to_date")}
@@ -680,7 +680,9 @@ function HubUpdates() {
           </Row>
         </Group>
       )}
-      {status.source === "web-dev" && status.auto_update_nodes !== undefined && <Group footer={t("settings-hubsettings.computer_auto_footer")}>
+      {status.auto_update_nodes !== undefined && <Group anchor="hub-computer-auto-update" footer={t(status.source === "web-dev"
+        ? "settings-hubsettings.computer_auto_footer"
+        : "settings-hubsettings.computer_auto_release_footer")}>
         <Row label={t("settings-hubsettings.computer_auto")} wrapHint>
           <Switch on={status.auto_update_nodes} disabled={working || savingSource || savingAuto} label={t("settings-hubsettings.computer_auto")}
             onChange={(on) => void setAuto(on, true)} />

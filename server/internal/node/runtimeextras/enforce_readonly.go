@@ -5,9 +5,9 @@ import (
 	"context"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/taskboundary"
@@ -121,11 +121,6 @@ func EnforceReadonlyRequested(explicit, resumeBound, resumeDispatch bool) bool {
 	return explicit || resumeBound || resumeDispatch
 }
 
-// ReadonlyStartDispatch reports whether a start records dispatch-readonly state.
-func ReadonlyStartDispatch(enforce, dispatch, requested bool) bool {
-	return enforce || dispatch || requested
-}
-
 // ReadonlyRuntimeBinding returns the runtime ID that owns an enforced-readonly start.
 func ReadonlyRuntimeBinding(enforce bool, runtimeID string) string {
 	if enforce {
@@ -167,24 +162,6 @@ func EnforceRuntimeDispatchReadonly(enforcedRuntime string, dispatchReadonly, fa
 func MergeBinding(dst *string, incoming string) {
 	if dst != nil && *dst == "" {
 		*dst = incoming
-	}
-}
-
-// MergeReadonlyBinding merges a sticky runtime ID and its durable OS-sandbox evidence. The first binding owns the
-// identity; sandbox evidence is an intersection so any copy reporting false can only keep the boundary closed.
-func MergeReadonlyBinding(runtimeID *string, sandbox *bool, incomingID string, incomingSandbox bool) {
-	if runtimeID == nil || incomingID == "" {
-		return
-	}
-	if *runtimeID == "" {
-		*runtimeID = incomingID
-		if sandbox != nil {
-			*sandbox = incomingSandbox
-		}
-		return
-	}
-	if *runtimeID == incomingID && sandbox != nil && !incomingSandbox {
-		*sandbox = false
 	}
 }
 
@@ -400,27 +377,6 @@ func BoundaryDecision(ctx context.Context, constraints *proto.BoundaryConstraint
 	return nodekit.RuntimeBoundaryResolution(decision.Denied(), decision.Reason())
 }
 
-func PreserveReadonlyBinding(dstDispatch *bool, dstRuntime *string, dstSandbox *bool,
-	oldDispatch bool, oldRuntime string, oldSandbox bool,
-) {
-	if dstDispatch != nil && oldDispatch {
-		*dstDispatch = true
-	}
-	if oldRuntime == "" || dstRuntime == nil {
-		return
-	}
-	if *dstRuntime != oldRuntime {
-		*dstRuntime = oldRuntime
-		if dstSandbox != nil {
-			*dstSandbox = oldSandbox
-		}
-		return
-	}
-	if dstSandbox != nil {
-		*dstSandbox = oldSandbox && *dstSandbox
-	}
-}
-
 func ReadonlyLauncherRejected(wantEnforce, stickyBound, isEngine, daemon, launcherNonEmpty, launcherKnown, launcherSupported bool,
 	permissionMode string, capsReadonly bool,
 	connAgent, launcherAgent, requestedLauncher, boundLauncher string,
@@ -473,38 +429,6 @@ func AssistantROLauncherDecision(isAgy bool, helloMain, requested string, suppor
 		return "", supportsAny()
 	}
 	return effective, supportsLauncher(effective)
-}
-
-// ApplyROAssistantAccept merges the assistant-start metadata persisted atomically when the registry accepts a
-// read-only start, preserving any pre-existing binding and metadata.
-func ApplyROAssistantAccept(dispatch *bool, runtimeID *string, sandbox *bool,
-	runtimeAssistant, isMain *bool, launcher, cwd *string,
-	origin *string, originKnown *bool, startedAt *time.Time,
-	incomingRuntimeID string, incomingSandbox bool,
-	main bool, launcherValue, cwdValue, originValue string, originKnownValue bool, now time.Time,
-) bool {
-	changed := ApplyReadonlyStartState(dispatch, runtimeID, sandbox, launcher, cwd,
-		incomingRuntimeID, incomingSandbox, launcherValue, cwdValue, true, true)
-	if runtimeAssistant != nil && !*runtimeAssistant {
-		*runtimeAssistant = true
-		changed = true
-	}
-	if isMain != nil && *isMain != main {
-		*isMain = main
-		changed = true
-	}
-	if originKnown != nil && originKnownValue && !*originKnown {
-		if origin != nil {
-			*origin = originValue
-		}
-		*originKnown = true
-		changed = true
-	}
-	if startedAt != nil && startedAt.IsZero() {
-		*startedAt = now
-		changed = true
-	}
-	return changed
 }
 
 // ReadonlyWriteMode filters the mode a read-only-bound session may persist: default/plan are allowed (plan then
@@ -616,18 +540,13 @@ func AgyPlanModeTransition(dispatchReadonly, enforcedRuntime bool, currentMode s
 	return mode, degraded, true, false
 }
 
-// DirectModesReadonlyReplyAction decides post-RPC handling for a non-guest direct session.modes reply when the
-// session is read-only (either enforced at entry or protected on return): any non-empty non-default reply mode
-// must be refused, while a default/empty reply on an effort/model-only call clears any stale mode/ack without
-// echoing a writable mode.
-func DirectModesReadonlyReplyAction(enforceRO, protectedNow bool, requestedMode, replyMode string) (refuse, clearMode bool) {
+// DirectModesReadonlyReplyAction clears stale acknowledgements for protected
+// sessions, including sessions that became protected during the RPC.
+func DirectModesReadonlyReplyAction(enforceRO, protectedNow bool, requestedMode, replyMode, enforcedMode string) (refuse, clearMode bool) {
 	if !enforceRO && !protectedNow {
 		return false, false
 	}
-	if requestedMode != "" || (replyMode != "" && replyMode != proto.ModeDefault) {
-		return true, true
-	}
-	return false, true
+	return !modelpool.ReadonlyModesReplyAllowed(requestedMode, replyMode, enforcedMode), true
 }
 
 // DirectModesReadonlyPrecheckBlocked reports whether a non-guest session.modes call or retry must be refused

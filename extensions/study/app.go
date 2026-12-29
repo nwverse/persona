@@ -83,6 +83,8 @@ type hubAPI interface {
 }
 
 type app struct {
+	deckPreviews  []deckPreview            // in-memory approvals guarded by mu
+	sheets        []pendingSheet           // bounded, short-lived table previews guarded by mu
 	done          map[string]string        // actions.do results by action name, request id, and canonical args
 	doneOrder     []string                 // insertion order for bounded FIFO eviction of done
 	busy          map[string]*actionFlight // actions.do requests running now, by the same key
@@ -133,6 +135,7 @@ func (a *app) update(fn func(*state) error) error {
 	if err := saveState(a.path, s); err != nil {
 		return fmt.Errorf("没能保存复习记录：%w", err)
 	}
+	a.retireDeckPreviews(s)
 	a.st = s
 	a.changed()
 	return nil

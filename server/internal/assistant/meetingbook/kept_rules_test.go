@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/kbdoc"
+	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -54,6 +56,8 @@ func TestWhereADayRecapGoes(t *testing.T) {
 		"held, asked again":   {phone: assistantwire.NotifyResult{OK: true}, state: "held"},
 		"refused by the hub":  {err: &rpc.Error{Code: "invalid_params", Message: "no"}, state: "refused"},
 		"the hub is away":     {err: errors.New("connection reset"), state: "unknown", unknown: true},
+		"the hub's store is":  {err: &rpc.Error{Code: "store_unavailable", Message: "no"}, state: "unknown", unknown: true},
+		"asked to try again":  {err: &rpc.Error{Code: "try_again", Message: "no"}, state: "unknown", unknown: true},
 		"a channel is away":   {phone: released, channel: errors.New("connection reset"), state: "sent", channels: "unknown", unknown: true},
 		"a channel's refusal": {phone: released, channel: &rpc.Error{Code: "push_refused", Message: "no"}, state: "sent", channels: "sent"},
 	} {
@@ -102,6 +106,25 @@ func TestTheToDoOfAnAction(t *testing.T) {
 	}
 	if notes != "From the minutes.\nhttps://persona.example.com/kb/recordings/"+returnRecID {
 		t.Errorf("notes %q", notes)
+	}
+	// Notes as long as the host takes give way to the link, at a whole character.
+	link := "\nhttps://persona.example.com/kb/recordings/" + returnRecID
+	for _, more := range []int{-1, 0, 1} {
+		long := strings.Repeat("é", 100) + strings.Repeat("a", sourceTodoNotesMost-len(link)-200+more)
+		wide := req
+		if wide.Notes = long; more > 0 {
+			wide.Notes = strings.Repeat("é", sourceTodoNotesMost/2)
+		}
+		if _, err := backend.EnsureSourceTodo(t.Context(), wide); err != nil {
+			t.Fatal(err)
+		}
+		kept, linked := strings.CutSuffix(notes, link)
+		if !linked || !strings.HasPrefix(wide.Notes, kept) || more <= 0 && kept != wide.Notes || len(wide.Notes)-len(kept) > len(link)+1 {
+			t.Errorf("%d bytes of notes: %d kept, linked %v", len(wide.Notes), len(kept), linked)
+		}
+		if err := lifecycle.ValidateSourceTodo(&assistantwire.SourceTodoRequest{Source: "recording", SourceKey: "k", Title: "T", Notes: notes}); err != nil {
+			t.Errorf("%d bytes of notes: %v", len(wide.Notes), err)
+		}
 	}
 	req.PriorTodoID = made
 	if _, err := backend.EnsureSourceTodo(t.Context(), req); err != nil || prior != made {
@@ -152,6 +175,44 @@ func TestTheBridgeSaysWhatTheOwnerSet(t *testing.T) {
 			}
 			if name == "not open yet" && strings.Contains(out.Message, "read-only") {
 				t.Errorf("a failure is called read-only: %s", out.Message)
+			}
+		})
+	}
+}
+
+// failingDayAudio is a knowledge base whose day audio cannot be sealed now, for err.
+type failingDayAudio struct {
+	recordingDayAudioCore
+	err error
+}
+
+func (failingDayAudio) Now() time.Time { return time.Time{} }
+
+func (c failingDayAudio) SealDayAudioState(recordingwire.ID, time.Time) ([][2]float64, recordingwire.AudioStagingMeta, bool, error) {
+	return nil, recordingwire.AudioStagingMeta{}, false, c.err
+}
+
+// Sealing day audio tells the owner's settings apart from a failure too, whether the knowledge base was closed before the
+// request or while it ran.
+func TestSealingDayAudioSaysWhatTheOwnerSet(t *testing.T) {
+	for name, tc := range map[string]struct {
+		core   any
+		err    error
+		status int
+		code   string
+	}{
+		"read-only":             {core: failingDayAudio{err: kb.ErrReadOnly}, status: http.StatusForbidden, code: "kb_read_only"},
+		"off":                   {err: kbwire.ErrKBOff, status: http.StatusServiceUnavailable, code: "kb_disabled"},
+		"switched off since":    {core: failingDayAudio{err: fmt.Errorf("seal: %w", kbwire.ErrKBOff)}, status: http.StatusServiceUnavailable, code: "kb_disabled"},
+		"a failure that passes": {core: failingDayAudio{err: errors.New("disk I/O error")}, status: http.StatusServiceUnavailable, code: "kb_unavailable"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			NewSessionHandler(nil, func(context.Context) (any, error) { return tc.core, tc.err }).
+				ServeHTTP(rec, httptest.NewRequest(http.MethodPost, RecordingSessionPrefix+"day-audio/seal", strings.NewReader(`{"domain_id":"`+returnRecID+`"}`)))
+			var out struct{ Error string }
+			if _ = json.Unmarshal(rec.Body.Bytes(), &out); rec.Code != tc.status || out.Error != tc.code {
+				t.Errorf("%d %s, want %d %s", rec.Code, rec.Body, tc.status, tc.code)
 			}
 		})
 	}

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
@@ -24,7 +25,6 @@ type externalVerdict = w.ExternalVerdict
 type externalInboxTriager func(context.Context, externalTriageInput) ([]externalVerdict, error)
 
 func (s *Service) externalInboxLoop(ctx context.Context) {
-	s.inbox.init()
 	taskapp.RunExternalInbox(ctx, s.inbox.externalWake, s.sweepExternalInbox, s.pruneSystemEventPayloads, s.logf)
 }
 
@@ -93,10 +93,8 @@ func (s *Service) externalTargetBriefs(ctx context.Context, config w.ExternalRou
 	if !needDirections {
 		return out, nil
 	}
-	b := &s.directions
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.directionsLocked(ctx) {
+	records, loaded := s.directions().All(ctx)
+	if !loaded {
 		return nil, errors.New("could not read external routing directions")
 	}
 	for _, m := range config.Lookup.Matches {
@@ -104,8 +102,8 @@ func (s *Service) externalTargetBriefs(ctx context.Context, config w.ExternalRou
 			continue
 		}
 		key := externalTarget{ID: m.TargetID, Kind: m.TargetKind}
-		if d := b.m[string(m.TargetID)]; d != nil && d.EndedAt == nil {
-			title := directionName(d, "", d.Project)
+		if d, known := records[string(m.TargetID)]; known && d.EndedAt == nil {
+			title := convpins.DirectionName(d.Name, "", d.Project)
 			if title == "" && d.Told != nil {
 				title = d.Told.Title
 			}
@@ -120,11 +118,11 @@ func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cf
 	s, store := h.Service, h.store
 	b := &s.inbox
 	id := string(work.InboxID)
-	syncExtRuleVis(inboxcontext.WithBulkVisibility(ctx, cfg, s.inboxVisibilityProviders(cfg)), s) // cfg is fresh: no second read
-	b.mu.Lock()
-	it := b.items[id]
+	s.inbox.SyncRuleVisibility(inboxcontext.WithBulkVisibility(ctx, cfg, s.inboxVisibilityProviders(cfg))) // cfg is fresh: no second read
+	b.Hold()
+	it := b.Held().Items()[id]
 	if it == nil {
-		b.mu.Unlock()
+		b.Release()
 		raw, err := store.LoadExternalInboxItem(ctx, work.InboxID)
 		if err != nil || len(raw) == 0 {
 			return TierNoise, err
@@ -133,23 +131,23 @@ func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cf
 		if err := json.Unmarshal(raw, &row); err != nil {
 			return TierNoise, err
 		}
-		b.mu.Lock()
-		it = b.items[id]
+		b.Hold()
+		it = b.Held().Items()[id]
 		if it == nil {
-			b.stored(&row)
-			b.publishItem(id, &row)
+			b.Stored(&row)
+			b.Publish(id, &row)
 			it = &row
 		}
 	}
-	defer b.mu.Unlock()
+	defer b.Release()
 	if it.VisibilityExcluded ||
-		!s.inboxVisibilityProviderAllowed(cfg, it.Source) || inboxVisibilityWithMembersExcludedLocked(b, it, cfg) {
+		!s.inboxVisibilityProviderAllowed(cfg, it.Source) || b.VisibilityWithMembersExcludedLocked(it, cfg) {
 		return TierNoise, nil
 	}
 	if work.ManualTask != "" { // The owner explicitly asked to forward the selected snapshot.
 		return TierAction, nil
 	}
-	if !slices.Equal(it.ExternalPath, work.Path) || b.mutedBy(it) != nil {
+	if !slices.Equal(it.ExternalPath, work.Path) || b.MutedByLocked(it) != nil {
 		return TierNoise, nil
 	}
 	if !it.Open() {
@@ -171,7 +169,7 @@ func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cf
 		return TierAction, nil
 	}
 	// A configured noise/FYI policy holds even before the worker's model pass.
-	if p := b.policyOf(it); p != nil && (p.Tier == TierNoise || p.Tier == TierFYI) {
+	if p := b.PolicyOfLocked(it); p != nil && (p.Tier == TierNoise || p.Tier == TierFYI) {
 		if p.Tier == TierNoise && work.EntityState.IsTerminal() {
 			return taskapp.TerminalWatchOnly, nil
 		}

@@ -606,6 +606,25 @@ test('abandoned quiet RUNNING without markers unlocks modes, send_now, and cold-
     fx.runtime.idle() && fx.row()?.last_text === 'Sent from recovered queue.', SLOW)
 })
 
+// SQLite makes an empty -wal beside a database that is only read, and Persona reads all the time (a page, a checkpoint).
+for (const [name, text, status] of [['an empty one, which a reader leaves', '', false], ['one with a write in it', 'frames', true]]) {
+  test(`an abandoned conversation that waits for a timer ${status ? 'stays at work' : 'stops working'} beside a fresh -wal: ${name}`, async (t) => {
+    const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+    await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Wake me in 14 minutes' })
+    await until('the prompt reached agy', () => fx.calls().some((c) => c.method === 'session/prompt'), SLOW)
+    await fx.runtime.stop()
+    writeFileSync(join(fx.brainDir, STALE_WORKING), '\n') // its turn had ended, so no owner is on record
+    const conversations = join(fx.config, 'conversations'), before = new Date(Date.now() - 25 * 60_000)
+    mkdirSync(conversations, { recursive: true })
+    writeFileSync(join(conversations, `${RAW}.db`), 'data')
+    utimesSync(join(conversations, `${RAW}.db`), before, before)
+    writeFileSync(join(conversations, `${RAW}.db-wal`), text)
+    nativeState(fx, 'IDLE', 6, { ago: 25 * 60_000 })
+    await fx.restart()
+    assert.equal(fx.row()?.status === 'working', status)
+  })
+}
+
 test('mid-turn prompt failure persists stale-working mark so restart does not deadlock on stuck RUNNING', async (t) => {
   const fx = await setupSession(t, {
     triggerStale: 'none',
@@ -1258,6 +1277,48 @@ for (const status of ['RUNNING', 'IDLE']) {
   }
 }
 
+// raw_summary with the parent (5) and the root (6) in its trajectory metadata (17).
+const lineageBlob = (parentId, rootId) => {
+  const field = (n, bytes) => [...(n < 16 ? [n * 8 + 2] : [(n * 8 + 2) % 128 | 128, n >> 4]), bytes.length, ...bytes]
+  return Uint8Array.from(field(17, [...(parentId ? field(5, Buffer.from(parentId)) : []), ...(rootId ? field(6, Buffer.from(rootId)) : [])]))
+}
+// An agy left open in a terminal says which conversation it has by the lock it holds, and leaves the lock's file behind.
+for (const [name, { column = '', raw = ['', RAW], opened = [], task }, dead] of [
+  ['nobody is above it and no terminal had it', {}, true],
+  ['a terminal had it', { opened: [RAW] }, false],
+  ['no terminal had it or its parent', { column: FORK_ID, raw: [FORK_ID, FORK_ID] }, true],
+  ['a terminal had the parent in its row', { column: FORK_ID, raw: ['', FORK_ID], opened: [FORK_ID] }, false],
+  ['a terminal had the parent that only raw_summary names', { raw: [FORK_ID, FORK_ID], opened: [FORK_ID] }, false],
+  ['a terminal had the parent, which only its own transcript tells', { opened: [FORK_ID], task: true }, false],
+  ['only its root is known', { raw: ['', FORK_ID] }, false],
+  ['its lineage is not known', { raw: ['', ''] }, false],
+]) {
+  test(`beside an older agy in a terminal, a conversation without an owner ${dead ? 'stops working' : 'stays at work'}: ${name}`, async (t) => {
+    const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+    fx.db.exec("ALTER TABLE conversation_summaries ADD COLUMN parent_conversation_id TEXT NOT NULL DEFAULT ''; ALTER TABLE conversation_summaries ADD COLUMN raw_summary BLOB")
+    fx.db.prepare("INSERT INTO conversation_summaries (conversation_id, status, not_fully_idle, killed, step_count, title, workspace_uris, last_modified_time, raw_summary) VALUES (?, 'CASCADE_RUN_STATUS_IDLE', 0, 0, 1, '', '[]', ?, ?)").run(FORK_ID, at, lineageBlob('', FORK_ID))
+    fx.db.prepare('UPDATE conversation_summaries SET parent_conversation_id = ?, raw_summary = ? WHERE conversation_id = ?').run(column, lineageBlob(...raw), RAW)
+    mkdirSync(join(fx.config, 'presence'))
+    for (const id of opened) writeFileSync(join(fx.config, 'presence', `${id}.lock`), '')
+    if (task) {
+      const logs = join(fx.config, 'brain', FORK_ID, '.system_generated/logs')
+      mkdirSync(logs, { recursive: true })
+      writeFileSync(join(logs, 'transcript_full.jsonl'), [
+        { step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, tool_calls: [{ name: 'invoke_subagent' }] },
+        { step_index: 1, type: 'GENERIC', status: 'DONE', created_at: at, content: `Created At: ${at}\nCompleted At: ${at}\nCreated the following subagent:\n${JSON.stringify({ conversationId: RAW })}` },
+      ].map((step) => JSON.stringify(step)).join('\n') + '\n')
+    }
+    nativeState(fx, 'IDLE', 6, { ago: 3600_000 })
+    let looks = 0
+    await fx.restart({ deadLook, staleNativeWorkingMs: 24 * 3600_000,
+      processes: async () => { looks++; return { oldest_agy: { pid: process.pid, at: Date.now() - 7200_000 }, oldest_unplaced: null, commands: {} } } })
+    if (dead) return until('no longer at work', () => ownerMark(fx) === '6', SLOW)
+    await until('it was looked at', () => looks >= 1, SLOW)
+    await new Promise((ok) => setTimeout(ok, 5 * deadLook.betweenMs))
+    assert.equal(ownerMark(fx), '')
+  })
+}
+
 // Whoever works on it may be on another computer then. A turn of this companion's own is known all the same.
 test('with its data on a shared disk, a conversation without an owner stays at work, and a cut turn does not', async (t) => {
   const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
@@ -1592,4 +1653,67 @@ test('a refusal follow-up that only queues behind a recovered head releases the 
   fx.setSummary('CASCADE_RUN_STATUS_IDLE', 20)
   await until('queued-only follow-up releases the owner marker and row settles',
     () => ownerMark(fx) === '' && fx.row()?.status !== 'working', SLOW)
+})
+
+test('continuation receipt requires an active local prompt at shutdown', async (t) => {
+  const { createSessionStateStore } = await import('../lib/session-state.js')
+  const { createHash } = await import('node:crypto')
+  const id = 'turn-resume:current'
+  for (const status of ['RUNNING', 'CANCELING', 'IDLE']) {
+    const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+    const store = createSessionStateStore(fx.config, { runtime: 'agy', launcher: 'agy', prefix: 'agy-' })
+    store.write(RAW, { created_at: Date.now(), cwd: fx.home, assistant: false, deferred: false, awaiting_first_message: false })
+    await fx.restart()
+    assert.ok(fx.row().started_by_persona)
+    await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Continue', client_msg_id: id })
+    await until('continuation in flight', () => fx.calls().some(c => c.method === 'session/prompt'), SLOW)
+    fx.setSummary('CASCADE_RUN_STATUS_' + status, 5)
+    assert.equal(store.read(RAW).restart_input_hash, undefined)
+    await fx.runtime.stop()
+    const expected = status === 'RUNNING' ? createHash('sha256').update(id).digest('hex') : undefined
+    assert.equal(store.read(RAW).restart_input_hash, expected, status)
+    fx.setSummary('CASCADE_RUN_STATUS_IDLE', 5)
+    await fx.restart()
+    assert.equal(fx.row().capabilities?.restart_input_hash, expected, status)
+  }
+})
+
+test('completed prompt cannot leave a restart receipt during shutdown', async t => {
+  const { createSessionStateStore } = await import('../lib/session-state.js')
+  const { PromptSession } = await import('../lib/prompt-session.js')
+  const fx = await setupSession(t, {
+    triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [{ holdUntil: 'release', export: true, thinking: 'checked', stopReason: 'end_turn' }],
+  })
+  const store = createSessionStateStore(fx.config, { runtime: 'agy', launcher: 'agy', prefix: 'agy-' })
+  store.write(RAW, { created_at: Date.now(), cwd: fx.home, assistant: false, deferred: false, awaiting_first_message: false })
+  await fx.restart()
+  const run = PromptSession.prototype.run
+  let ended = false
+  t.mock.method(PromptSession.prototype, 'run', async function (...args) {
+    const response = await run.apply(this, args)
+    if (response.result?.stopReason === 'end_turn') {
+      ended = true
+      // Shutdown wins the race with the caller observing the completed prompt.
+      void fx.runtime.stop()
+    }
+    return response
+  })
+  await fx.node.peer.call('session.send', {
+    session_id: SESSION, text: '<persona-answer-again />\nContinue', client_msg_id: 'turn-resume:current',
+  })
+  await until('continuation in flight', () => fx.calls().some(c => c.method === 'session/prompt'), SLOW)
+  fx.setSummary('CASCADE_RUN_STATUS_RUNNING', 6)
+  writeFileSync(join(fx.home, 'release'), 'go')
+  await until('prompt completed', () => ended, SLOW)
+  await fx.runtime.stop()
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 6)
+  await fx.restart()
+  const page = await fx.node.peer.call('session.items', { session_id: SESSION, turns: 3, fold_work: false })
+  if (process.env.PERSONA_TEST_AGY_REPLAY) {
+    writeFileSync(process.env.PERSONA_TEST_AGY_REPLAY, JSON.stringify({ row: fx.row(), items: page.items }))
+  }
+  assert.equal(page.items.at(-1).kind, 'thinking')
+  assert.equal(store.read(RAW).restart_input_hash, undefined)
+  assert.equal(fx.row().capabilities?.restart_input_hash, undefined)
 })

@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -33,17 +35,13 @@ type handoffCandidate struct {
 	main                          bool
 }
 
-func buildHandoffTarget(machineID string, cand handoffCandidate, sess proto.Session, titles map[string]shownTitle, lang i18n.Lang) inboxHandoffTarget {
+func buildHandoffTarget(machineID string, cand handoffCandidate, sess proto.Session, titles map[string]titlebook.View, lang i18n.Lang) inboxHandoffTarget {
 	return inboxHandoffTarget{MachineID: machineID, SessionID: cand.session, Role: cand.role,
-		Title: taskapp.HandoffTargetTitle(cand.main, cand.role == handoffRoleTask, taskapp.MainChatTitle(lang), cand.title, ownTitle(sess), titles[cand.session].title), Main: cand.main}
-}
-
-func (b *inboxBook) normalizeMainHandoffLocked(it *InboxItem) bool {
-	return it != nil && it.Suggestion != nil && b.mainHandoff.NormalizeTitle(it.Suggestion.Kind, it.Suggestion.MachineID, it.Suggestion.SessionID, &it.Suggestion.TargetTitle)
+		Title: taskapp.HandoffTargetTitle(cand.main, cand.role == handoffRoleTask, taskapp.MainChatTitle(lang), cand.title, ownTitle(sess), titles[cand.session].Title()), Main: cand.main}
 }
 
 func (s *Service) syncInboxMainHandoff(ctx context.Context) {
-	if s.inbox.loaded.Load() {
+	if s.inbox.Loaded() {
 		s.refreshInboxMainHandoff(ctx)
 	}
 }
@@ -58,16 +56,7 @@ func (s *Service) refreshInboxMainHandoff(ctx context.Context) {
 	roots := taskapp.MainHandoffRootRefs(cfg.MachineID, cfg.mainRouteMachine(), cfg.Main, rotM, rotS, former, func(id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() })
 	lh := s.logicalHistory()
 	logical, logicalOK := taskapp.ReadMainHandoffLogical(len(roots) > 0, lh.ReadLogicalIndex, lh.LogicalIndexCached)
-	lang, b := s.inbox.userLang(), &s.inbox
-	b.mu.Lock()
-	if b.mainHandoff.Update(roots, logical, logicalOK, lang, s.sameMachine) {
-		for _, it := range b.items {
-			if b.normalizeMainHandoffLocked(it) {
-				b.listMemo.forget(it.ID)
-			}
-		}
-	}
-	b.mu.Unlock()
+	s.inbox.RetitleHandoffs(roots, logical, logicalOK, s.sameMachine)
 }
 
 // handoffCandidates returns unfiltered eligible conversation candidates in priority order: main, leaders, linked task.
@@ -87,7 +76,7 @@ func (s *Service) handoffCandidates(ctx context.Context, cfg Settings, todoID st
 		if id == "" || id == cfg.Main || id == cfg.BackgroundSupervisor {
 			continue
 		}
-		d := s.directionOf(id)
+		d := s.directions().Of(id)
 		if d != nil && d.Outside != nil {
 			continue
 		}
@@ -108,7 +97,7 @@ func (s *Service) handoffCandidates(ctx context.Context, cfg Settings, todoID st
 				machine, isMain := cfg.MachineID, sid == cfg.Main
 				if isMain {
 					machine = cfg.mainRouteMachine()
-				} else if d := s.directionOf(sid); d != nil && d.MachineID != "" {
+				} else if d := s.directions().Of(sid); d != nil && d.MachineID != "" {
 					machine = d.MachineID
 				}
 				add(handoffCandidate{machine: machine, session: sid, role: handoffRoleTask, title: t.Title, main: isMain})
@@ -129,8 +118,8 @@ func (s *Service) inboxHandoffTargets(ctx context.Context, todoID, selfSid strin
 	if len(candidates) == 0 || !archOK {
 		return nil
 	}
-	devices, lang := s.devices(ctx), s.inbox.userLang()
-	titles, _ := s.conversationTitles()
+	devices, lang := s.devices(ctx), s.inbox.UserLang()
+	titles, _ := s.titles.Snapshot()
 	return taskapp.SelectHandoffTargets(candidates, selfSid, archived, archOK,
 		func(c handoffCandidate) (string, string) { return c.machine, c.session },
 		func(raw string) (string, bool) { m, ok := s.deviceByMachine(devices, raw); return m.ID, ok },
@@ -173,8 +162,8 @@ func (s *Service) validateHandoffTarget(ctx context.Context, todoID, selfSid, ra
 	if reason != "" {
 		return handoffTargetErr("%s", reason)
 	}
-	titles, _ := s.conversationTitles()
-	lang, rawSession := s.inbox.userLang(), strings.TrimSpace(rawSession)
+	titles, _ := s.titles.Snapshot()
+	lang, rawSession := s.inbox.UserLang(), strings.TrimSpace(rawSession)
 	for _, cand := range s.handoffCandidates(ctx, s.settings(ctx), todoID) {
 		if cand.session == rawSession {
 			if cm, ok := s.deviceByMachine(devices, cand.machine); ok && s.sameMachine(cm.ID, machineID) {
@@ -207,75 +196,40 @@ func (s *Service) confirmHandoff(ctx context.Context, it *InboxItem, g *InboxSug
 	mu := v.(*sync.Mutex)
 	mu.Lock()
 	defer mu.Unlock()
-	b.mu.Lock()
-	if cur := b.items[it.ID]; cur != it {
-		b.mu.Unlock()
-		return InboxItem{}, errNoInboxItem
+	h, err := b.BeginHandoff(it, op, ledger.HandoffTerms{})
+	if err != nil {
+		return InboxItem{}, err
 	}
-	if handoffOp(it, op) != nil {
-		out := it.Listed()
-		b.mu.Unlock()
+	if _, out, known := h.Known(); known {
 		return out, nil
 	}
-	generation := it.ExternalReviewGen
-	title, todoID, selfSid := clip(oneLine(it.Title), 80), "", ""
-	if it.Agent != nil {
-		todoID, selfSid = it.Agent.TodoID, it.Agent.SessionID
-	}
-	linkEligible := !it.VisibilityExcluded && !it.ExternallyRouted() && inboxTaskLinkEligible(it)
-	src, itemTitle, rawURL, prov := inboxItemLinkMeta(it)
-	b.mu.Unlock()
-	failHandoff := func(recordConfirmed bool) InboxItem {
-		now := time.Now()
-		b.mu.Lock()
-		if recordConfirmed {
-			b.chainAdd(it, confirmedEntry(b.userLang(), text, edited, now))
-		}
-		b.failHandling(it, i18n.T(b.userLang(), "assistant-inbox_chain.failed_handoff"), now)
-		out := it.Listed()
-		b.mu.Unlock()
+	link := h.Link()
+	fail := func(confirmed bool) InboxItem {
+		out := h.Failed(text, edited, confirmed, time.Now())
 		s.saveInbox(ctx, []*InboxItem{it})
 		return out
 	}
-	target, err := s.validateHandoffTarget(ctx, todoID, selfSid, g.MachineID, g.SessionID)
+	target, err := s.validateHandoffTarget(ctx, link.Todo(), link.Session(), g.MachineID, g.SessionID)
 	if err != nil {
-		return failHandoff(false), err
+		return fail(false), err
 	}
-	rendered := prompts.RenderInboxHandoff(prompts.InboxHandoff{Language: answerLanguage(s.hello(ctx).Locale), ID: it.ID, Title: title, Text: text})
+	rendered := prompts.RenderInboxHandoff(prompts.InboxHandoff{Language: answerLanguage(s.hello(ctx).Locale), ID: it.ID, Title: h.Title(), Text: text})
 	to := SessionRef{MachineID: target.MachineID, SessionID: target.SessionID}
 	if err := s.sendHandoffTo(ctx, to, rendered, op); err != nil {
 		if handoffRecoverableNotTaken(err) {
-			b.mu.Lock()
-			if b.items[it.ID] == it && it.Open() && it.Suggestion == nil && it.SuggestSeq == g.Version &&
-				it.ReplyInstruction == nil && (it.Handling == nil || it.Handling.State != HandlingLooking) {
-				it.Suggestion = g
-				b.normalizeMainHandoffLocked(it)
-				b.listMemo.forget(it.ID)
-			}
-			out := it.Listed()
-			b.mu.Unlock()
-			return out, err
+			return h.NotTaken(g), err
 		}
-		return failHandoff(!handoffTargetGone(err)), err
+		return fail(!handoffTargetGone(err)), err
 	}
 	now := time.Now().UTC()
-	var linkedTodoID, linkedTitle string
-	if target.Role == handoffRoleTask && linkEligible {
-		if allowed, vErr := s.inboxVisibilityModelAllowed(ctx, it); vErr != nil || !allowed {
-			linkEligible = false
+	var linked ledger.HandoffTask
+	if target.Role == handoffRoleTask && link.Allowed() {
+		if allowed, err := s.inboxVisibilityModelAllowed(ctx, it); err == nil && allowed {
+			todo, title := s.resolveAndPersistHandoffTask(ctx, it.ID, link.Todo(), false, to, nil, link.Source(), link.Title(), link.URL(), link.Provider(), now)
+			linked = ledger.NewHandoffTask(todo, title, false)
 		}
 	}
-	if target.Role == handoffRoleTask && linkEligible {
-		linkedTodoID, linkedTitle = s.resolveAndPersistHandoffTask(ctx, it.ID, todoID, false, to, nil, src, itemTitle, rawURL, prov, now)
-	}
-	b.mu.Lock()
-	b.chainAdd(it, confirmedEntry(b.userLang(), text, edited, now))
-	b.noteHandoffTarget(it, target, op, now, generation)
-	if linkedTodoID != "" && b.items[it.ID] == it && !it.VisibilityExcluded && !it.ExternallyRouted() && inboxTaskLinkEligible(it) {
-		b.applyHandoffTaskFollowLocked(it, linkedTodoID, linkedTitle, now, false)
-	}
-	out := it.Listed()
-	b.mu.Unlock()
+	out := h.Confirmed(to, text, edited, taskapp.HandoffTargetChainText(b.UserLang(), target.Main, target.Title), linked, now)
 	if failed := s.saveInbox(ctx, []*InboxItem{it}); failed[it.ID] {
 		s.logf("inbox: %s was handed to %s but could not be saved; the live state stays until the next save", it.ID, short(to.SessionID))
 	}

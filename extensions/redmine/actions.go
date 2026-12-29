@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -66,6 +67,10 @@ func (in createArgs) validate() error {
 }
 
 func describeAction(name string, raw json.RawMessage) (actionDescribeResult, error) {
+	return describeActionWithToken(name, raw, "")
+}
+
+func describeActionWithToken(name string, raw json.RawMessage, token string) (actionDescribeResult, error) {
 	if name != "redmine_create_issue" {
 		return actionDescribeResult{}, fmt.Errorf("unknown action %q", name)
 	}
@@ -76,8 +81,8 @@ func describeAction(name string, raw json.RawMessage) (actionDescribeResult, err
 	if err := in.validate(); err != nil {
 		return actionDescribeResult{}, err
 	}
-	summary := fmt.Sprintf("Create Redmine issue in project %d\nSubject: %s", in.ProjectID, sanitizeInline(in.Subject))
-	if desc := clipText(sanitizeInline(in.Description), maxSummaryDescChars); desc != "" {
+	summary := fmt.Sprintf("Create Redmine issue in project %d\nSubject: %s", in.ProjectID, redactedInline(in.Subject, token))
+	if desc := clipText(redactedInline(in.Description, token), maxSummaryDescChars); desc != "" {
 		summary += "\nDescription: " + desc
 	}
 	return actionDescribeResult{
@@ -106,7 +111,7 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 	c, hub, receipts, gen := a.snapshot()
 	keyData, _ := json.Marshal(in)
 	legacyKey := name + ":" + string(keyData)
-	text, replayed, err := receipts.commitCtx(ctx, requestID, legacyKey, legacyKey, func() (string, error) {
+	text, _, err := receipts.commitCtx(ctx, requestID, legacyKey, legacyKey, func() (string, error) {
 		if c == nil {
 			return "", asPreWriteErr(errNotConfigured)
 		}
@@ -116,23 +121,23 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 		if !c.configured() {
 			return "", asPreWriteErr(errNotConfigured)
 		}
-		if _, err := c.project(ctx, in.ProjectID); err != nil {
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if _, err := c.project(writeCtx, in.ProjectID); err != nil {
 			return "", asPreWriteErr(err)
 		}
-		item, err := c.createIssue(ctx, in.ProjectID, in.Subject, in.Description)
+		item, err := c.createIssue(writeCtx, in.ProjectID, in.Subject, in.Description)
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Created Redmine issue #%d: %s", item.ID, sanitizeInline(item.Subject)), nil
-	})
-	if err != nil {
-		return toolCallResult{}, err
-	}
-	if !replayed {
 		a.record(gen, nil)
 		if hub != nil {
 			_ = hub.Invalidate(pageUI)
 		}
+		return fmt.Sprintf("Created Redmine issue #%d: %s", item.ID, redactedInline(item.Subject, c.token)), nil
+	})
+	if err != nil {
+		return toolCallResult{}, err
 	}
 	return toolCallResult{Text: text}, nil
 }

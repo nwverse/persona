@@ -4,6 +4,7 @@
 // and completes the recording with full segments + ended_at so the hub's existing minutes pipeline runs without audio upload.
 import type { DesktopBridge, DesktopMeetingTranscriptionErrorCode, DesktopMeetingTranscriptionEvent } from "../../../lib/desktop-types";
 import { api } from "../../../lib/api";
+import { uuid } from "../../../lib/format";
 import type { MeetingExplainerStart } from "./kept-sound";
 import type { Caption, Recording } from "./recorder";
 
@@ -131,7 +132,7 @@ function defaultDeps(): DeviceRecorderDeps {
     upload: (id, body, opts) => api(`/recordings/${id}`, { method: "PUT", json: body, keepalive: opts?.keepalive }),
     postLive: (id, body) => api(`/recordings/${id}/live`, { method: "POST", json: body }),
     now: () => Date.now(),
-    uuid: () => crypto.randomUUID(),
+    uuid,
     language: () => normalizeMeetingLanguage(typeof navigator !== "undefined" ? navigator.language : "zh-CN"),
     setTimer: (f, ms) => setTimeout(f, ms),
     clearTimer: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
@@ -420,9 +421,9 @@ export class DeviceMeetingController {
   }
 
   private onHelperEvent(event: DesktopMeetingTranscriptionEvent): void {
-    if (this.disposed) return;
+    if (this.disposed || !this.ownsBridge()) return;
     const rec = this.cb.state();
-    if (!rec) return;
+    if (!rec || rec.id !== this.id) return;
 
     switch (event.type) {
       case "ready": {
@@ -517,7 +518,13 @@ export class DeviceMeetingController {
   private scheduleUpload(): void {
     this.uploadTimer = this.deps.setTimer(() => {
       if (this.ending || this.disposed) return;
-      void this.uploadState(false).then((r) => r?.stop && this.cb.endedElsewhere?.(), () => {});
+      void this.uploadState(false).then(
+        (r) => {
+          if (this.disposed || this.ending) return;
+          if (r?.stop) this.cb.endedElsewhere?.();
+        },
+        () => {},
+      );
       this.scheduleUpload();
     }, UPLOAD_MS);
   }
@@ -680,7 +687,7 @@ export class DeviceMeetingController {
           }
           try {
             const up = await this.uploadState(false);
-            if (this.disposed || this.liveStopped) return;
+            if (this.disposed || this.ending || this.liveStopped) return;
             if (up?.stop) {
               this.liveStopped = true;
               this.cb.endedElsewhere?.();

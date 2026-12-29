@@ -18,10 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/lazyre"
 )
-
-var clientOpUUID = lazyre.New(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // Body is encoded as bytes so JSONB cannot change whitespace or the original response bytes.
 type clientOpResult struct {
@@ -49,7 +46,7 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 			writeBodyErr(w, err, err)
 			return
 		}
-		if !clientOpUUID.MatchString(id) {
+		if !clientop.IsUUID(id) {
 			writeErr(w, http.StatusBadRequest, errors.New("operation id must be a UUID"))
 			return
 		}
@@ -84,9 +81,10 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 		var timing *hubttft.Timing
 		timing, r = hubttft.Admitted(r, h.logger, kind == "message", id, started)
 		caller := principalOf(r.Context()).ID
+		keyedStart := kind == "assistant_start" && r.Context().Value(assistantStartOpIDKey{}) == true
 		op, claimed, err := h.store.BeginClientOp(clientop.DBContext(r.Context(), kind), db.ClientOp{
 			ID: id, DeviceID: caller, Kind: kind, Digest: digest,
-			Target: clientop.ClaimTarget(kind, target, r.Context().Value(assistantStartOpIDKey{}) == true),
+			Target: clientop.ClaimTarget(kind, target, keyedStart),
 		})
 		timing.Mark("admission_done", err == nil && op != nil)
 		if err != nil || op == nil {
@@ -112,7 +110,7 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 		var fence time.Time
 		if claimed {
 			fence = op.UpdatedAt
-		} else if !h.rerunClientOp(op) {
+		} else if !clientop.Reclaim(h.store, op, meetingMayRerun(op.Kind)) {
 			if nextFence, ok := h.reopenMessageOp(op); ok {
 				fence = nextFence
 			} else if nextFence, rel := h.clientOps.active.RecoverOrphan(h.store, op); rel != nil {
@@ -124,7 +122,25 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 				return
 			}
 		}
+		if claimed && keyedStart {
+			clientop.ServeStart(w, r, h.requestLang(r), recoverPanics(h, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				h.executeClientOp(w, r, kind, id, next, nil, nil, fence)
+			})))
+			return
+		}
 		h.executeClientOp(w, r, kind, id, next, original, release, fence)
+	}
+}
+
+// withBodyIDReceipt receipts a call by the UUID its body names (clientop.BodyIDReceipt); without a store it runs as is.
+func (h *Hub) withBodyIDReceipt(kind string, next http.HandlerFunc) http.HandlerFunc {
+	receipted := clientop.BodyIDReceipt(kind, h.withClientOp, func(w http.ResponseWriter, err error) { writeBodyErr(w, err, err) }, next)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if h.store == nil {
+			next(w, r)
+			return
+		}
+		receipted(w, r)
 	}
 }
 
@@ -169,13 +185,6 @@ func (w *clientOpWriter) Write(b []byte) (int, error) {
 	w.WriteHeader(http.StatusOK)
 	return w.body.Write(b)
 }
-
-// clientOpForgetter drops a receipt claimed for nothing (db.DB): the operation's retry runs it again.
-type clientOpForgetter interface {
-	ForgetClientOp(ctx context.Context, id string) error
-}
-
-var _ clientOpForgetter = (*db.DB)(nil)
 
 // Forget only safe retries. Keep uncertain starts bound and message refusals available until the next POST.
 func clientOpRetry(kind string, body []byte) bool { return clientop.Retry(kind, body) }
@@ -373,7 +382,7 @@ func (h *Hub) waitClientOp(w http.ResponseWriter, r *http.Request, op *db.Client
 
 func (h *Hub) getClientOp(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if !clientOpUUID.MatchString(id) {
+	if !clientop.IsUUID(id) {
 		writeErr(w, http.StatusBadRequest, errors.New("operation id must be a UUID"))
 		return
 	}

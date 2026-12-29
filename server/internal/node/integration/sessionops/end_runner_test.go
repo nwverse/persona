@@ -14,9 +14,17 @@ import (
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
-// fakeClaude signs in, starts, and answers no message, so its turn runs until it is stopped.
-const fakeClaude = `#!/bin/sh
-case " $* " in *" auth status "*) echo '{"loggedIn":true}'; exit 0 ;; *" --version "*) echo '2.1.353 (Claude Code)'; exit 0 ;; esac
+// fakeClaudeStart is how every fake Claude begins: it signs in and notes each start in ~/starts: its profile, its
+// directory, its arguments and its settings. The node also runs Claude to read the account's usage, soon after it
+// connects. That is no conversation's start, so it is not noted. A note is one write: two starts at once stay apart.
+const fakeClaudeStart = `#!/bin/sh
+case " $* " in *" auth status "*) echo '{"loggedIn":true}'; exit 0 ;; *" --version "*) echo '2.1.353 (Claude Code)'; exit 0 ;; *" --no-session-persistence "*) exit 1 ;; esac
+note=$(printf '%s %s' "$CLAUDE_CONFIG_DIR" "$PWD"; printf ' [%s]' "$@"; for a; do [ ! -f "$a" ] || cat "$a"; done)
+printf '%s\n==\n' "$note" >> "$HOME/starts"
+`
+
+// fakeClaude answers no message, so its turn runs until it is stopped.
+const fakeClaude = fakeClaudeStart + `
 echo '{"type":"system","subtype":"init"}'
 while read -r line; do :; done
 `
@@ -31,7 +39,7 @@ func (n *testNode) startClaude() (string, runnerproto.Metadata) {
 	if err := os.MkdirAll(bin, 0o700); err != nil {
 		n.t.Fatal(err)
 	}
-	fakeexe.WriteMode(n.t, filepath.Join(bin, "claude"), fakeClaude, 0o700)
+	fakeexe.WriteMode(n.t, filepath.Join(bin, "claude"), fakeexe.ClaudeToolsReady(fakeClaude), 0o700)
 	got := n.call("assistant.send", map[string]any{"launcher": "claude", "cwd": filepath.Join(home, ".persona", "assistant"), "text": "hello"})
 	var started struct {
 		ID string `json:"session_id"`

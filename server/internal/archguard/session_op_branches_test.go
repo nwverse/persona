@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -50,8 +51,8 @@ var sessionOpDrivers = map[string]string{
 	"session.start":     "agentexec.Starter",
 	"session.send":      "agentexec.Sender",
 	"session.interrupt": "agentexec.Interrupter",
-	"session.close":     "agentexec.Stopper",
-	anyMethod:           "agentexec's interface for the operation (Starter, Sender, Interrupter, Stopper)",
+	"session.close":     "agentexec.Closer",
+	anyMethod:           "agentexec's interface for the operation (Starter, Sender, Interrupter, Closer)",
 	generalPart:         "agentexec's interface for the operation, and give sessionexec its outcome, as InterruptReply takes one,",
 }
 
@@ -73,13 +74,13 @@ var dispatchParts = map[string]string{
 
 // cliDirs are the directories of agentexec that hold one CLI, and sharedDirs those that hold none.
 var (
-	cliDirs    = []string{"agy", "cindy", "claude", "codex", "cursor", "t3code"}
-	sharedDirs = []string{"agentutil", "bridgehub", "light", "modelpool", "modelswitch", "remotedriver", "runtimereg",
+	cliDirs    = []string{"agy", "cindy", "claude", "codex", "cursor", "omp", "t3code"}
+	sharedDirs = []string{"agentutil", "bridgehub", "catalogsupport", "light", "modelpool", "modelswitch", "remotedriver", "runtimereg",
 		"termhost", "terminaldetectors", "usageledger", "usagequota"}
 )
 
 // branchNames are the CLIs and launchers a comparison may name; the terminal hosts are proto.PaneHostKind's.
-var branchNames = append([]string{"antigravity", "codex-app", "codex_app", "cursor-agent", "grok", "omp", "opencode", "pi", "pi-web", "traex"}, cliDirs...)
+var branchNames = append([]string{"antigravity", "codex-app", "codex_app", "cursor-agent", "grok", "opencode", "pi", "pi-web", "traex"}, cliDirs...)
 
 // agentWord is a variable, field or function that holds a CLI or launcher: what it is compared with is a name, also one
 // that branchNames does not have yet.
@@ -438,25 +439,24 @@ func (c *typedFiles) generalSites() []sessionOpSite {
 	return sites
 }
 
-func TestSessionOperationBranchesOnlyShrink(t *testing.T) {
+// sessionPackages are the node root and what sessionexec holds for every CLI, by import path, with their types. They are
+// loaded once, for each check that reads the root.
+var sessionPackages = sync.OnceValues(func() (map[string]*typedFiles, error) {
 	const general = nodePackage + "/sessionexec"
-	list, err := os.ReadFile(sessionOpList)
-	if err != nil {
-		t.Fatal(err)
-	}
 	listed, err := listPackages(serverDir, []string{nodePackage, general + "/..."})
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	// Nothing loaded here imports the root, and it takes the longest: it is checked once, below.
 	root := listed[nodePackage]
 	delete(listed, nodePackage)
+	// checkFiles parses the syntax itself; the shared cache only supplies types here.
 	imp, err := sourceTypes.load(listed, map[string]bool{})
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	listed[nodePackage] = root
-	var sites []sessionOpSite
+	out := map[string]*typedFiles{}
 	for _, path := range slices.Sorted(maps.Keys(listed)) {
 		if path != nodePackage && path != general && !strings.HasPrefix(path, general+"/") || path == general+"/assistant" {
 			continue
@@ -465,10 +465,25 @@ func TestSessionOperationBranchesOnlyShrink(t *testing.T) {
 		for _, name := range listed[path].GoFiles {
 			files[filepath.Join(listed[path].Dir, name)] = nil
 		}
-		c, err := checkFiles(path, files, imp)
-		if err != nil {
-			t.Fatal(err)
+		if out[path], err = checkFiles(path, files, imp); err != nil {
+			return nil, err
 		}
+	}
+	return out, nil
+})
+
+func TestSessionOperationBranchesOnlyShrink(t *testing.T) {
+	list, err := os.ReadFile(sessionOpList)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packages, err := sessionPackages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sites []sessionOpSite
+	for _, path := range slices.Sorted(maps.Keys(packages)) {
+		c := packages[path]
 		if path != nodePackage {
 			sites = append(sites, c.generalSites()...)
 			continue
@@ -626,7 +641,7 @@ func (n *Node) closeSession(id string) {
 			[]string{"session.send judges cursor: 1 of them", "agentexec.Sender", "handleMethod (node.go:"}},
 		{"one more of a name that is listed", "n.deliver(id)\n", "_ = n.agent(id).Agent != \"codex\"\n",
 			[]string{"session.send judges codex: 2 of them", "allows 1", "send (node.go:"}},
-		{"a case in a function the branch calls", "\tcase \"codex\":\n", "\tcase \"codex\", \"pi\":\n", []string{"session.close judges pi: 1", "agentexec.Stopper"}},
+		{"a case in a function the branch calls", "\tcase \"codex\":\n", "\tcase \"codex\", \"pi\":\n", []string{"session.close judges pi: 1", "agentexec.Closer"}},
 		{"a CLI nobody knows yet", "func (n *Node) stop(id string) {}", "func (n *Node) stop(id string) { _ = n.agent(id).Agent == \"newcomer\" }",
 			[]string{"session.interrupt judges newcomer: 1", "agentexec.Interrupter"}},
 		{"a call into a CLI's package from the branch", "\tn.start(\"orca\")\n", "\tn.start(\"orca\")\n\tcodexask.Answer()\n",
@@ -639,7 +654,7 @@ func (n *Node) closeSession(id string) {
 			[]string{"session.start judges cursor: 1", ": handleMethod (node.go:"}},
 		{"a comparison in a step before the start", "\t\tn.settle(id)\n", "\t\t_ = n.agent(id).Agent == \"cursor\"\n",
 			[]string{"any judges cursor: 1", ": prepareSessionStart (node.go:"}},
-		{"a terminal host", "\t\tn.closeSession(id)\n", "\t\tn.closeSession(id)\n\t\t_ = id == \"orca\"\n", []string{"session.close judges orca: 1", "agentexec.Stopper"}},
+		{"a terminal host", "\t\tn.closeSession(id)\n", "\t\tn.closeSession(id)\n\t\t_ = id == \"orca\"\n", []string{"session.close judges orca: 1", "agentexec.Closer"}},
 		{"a branch every method passes", "\tswitch method {\n", "\tif n.agent(id).Agent == \"cursor\" {\n\t\treturn\n\t}\n\tswitch method {\n",
 			[]string{"any judges cursor: 1", "agentexec's interface"}},
 		{"a comparison gone", "return host == \"orca\"", "return host != \"\"", []string{"session.start judges orca: none any more", "delete its line"}},

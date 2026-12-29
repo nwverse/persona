@@ -31,6 +31,8 @@ type app struct {
 	receipts *writeStore
 	lastOK   time.Time
 	lastErr  error
+	// now is the injectable UTC clock used by focus filters and the list page.
+	now func() time.Time
 }
 
 type hubNotifier interface{ Invalidate(string) error }
@@ -151,11 +153,18 @@ func instanceURL(raw string) (string, error) {
 }
 
 func (a *app) record(err error) {
-	if err != nil && errors.Is(err, context.Canceled) {
+	a.recordFor(nil, err)
+}
+
+func (a *app) recordFor(cli *client, err error) {
+	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, errNotFound)) {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if cli != nil && a.client != cli {
+		return
+	}
 	if err == nil {
 		a.lastOK, a.lastErr = time.Now(), nil
 	} else {
@@ -181,7 +190,11 @@ func (a *app) status() map[string]any {
 		return out
 	}
 	if a.lastErr != nil {
-		out["error"] = clipText(oneLine(cli.redact(a.lastErr.Error())), 200)
+		token := ""
+		if cli != nil {
+			token = cli.token
+		}
+		out["error"] = clipText(redactedInline(a.lastErr.Error(), token), 200)
 		switch {
 		case errors.Is(a.lastErr, errToken):
 			out["state"] = "not_signed_in"
@@ -231,7 +244,8 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 	case "actions.list":
 		return map[string]any{"tools": actionTools}, nil
 	case "actions.describe":
-		return describeAction(in.Name, in.Args)
+		cli, _, _ := a.snapshot()
+		return describeActionWithToken(in.Name, in.Args, clientToken(cli))
 	case "actions.do":
 		if err := validRequestID(in.RequestID); err != nil {
 			return nil, err

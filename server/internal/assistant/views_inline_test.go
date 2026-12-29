@@ -257,11 +257,6 @@ func TestInlineTurnRegistersFinalIDAfterSettleAndIsIdempotent(t *testing.T) {
 		f.settings = &Settings{Timezone: "Asia/Shanghai"}
 		st := newMemInlineViewStore()
 		s := newServiceOn(t, f, st)
-		t.Cleanup(func() {
-			if q := s.fleet.q.ch; q != nil {
-				close(q)
-			}
-		})
 		const delay = time.Minute
 		f.mu.Lock()
 		f.hello.DoneDelayMS = delay.Milliseconds()
@@ -323,11 +318,6 @@ func TestInlineTurnRegistersPreviousTurnFinalIDAfterImmediateBackgroundWake(t *t
 		f.settings = &Settings{Timezone: "Asia/Shanghai"}
 		st := newMemInlineViewStore()
 		s := newServiceOn(t, f, st)
-		t.Cleanup(func() {
-			if q := s.fleet.q.ch; q != nil {
-				close(q)
-			}
-		})
 		const delay = time.Minute
 		f.mu.Lock()
 		f.hello.DoneDelayMS = delay.Milliseconds()
@@ -730,11 +720,6 @@ func TestInlineViewQueuedWorkingUnlocksSettledTurnViaReconcileAndPageRepair(t *t
 		h := &recordingInlineHub{Hub: f}
 		st := newMemInlineViewStore()
 		s := withSettings(t, f, New(Options{Hub: &hubOver{Hub: h.Hub, deviceCall: h.deviceCall, broadcast: h.broadcast}, Store: func() Store { return st }, Logf: testLogf(t)}))
-		t.Cleanup(func() {
-			if q := s.fleet.q.ch; q != nil {
-				close(q)
-			}
-		})
 
 		const sid = "agy-queued-working"
 		ref := SessionRef{MachineID: "server", SessionID: sid}
@@ -843,11 +828,6 @@ func TestFleetWorkingToWorkingQueuedTurnsReconcilePriorInlineViewAndCoalesce(t *
 		st := newMemInlineViewStore()
 		s := New(Options{Hub: &hubOver{Hub: h.Hub, deviceCall: h.deviceCall, broadcast: h.broadcast}, Store: func() Store { return st }, Logf: testLogf(t), Devices: d})
 		ft := &fleetTest{t: t, s: s, d: d, f: f}
-		t.Cleanup(func() {
-			if q := s.fleet.q.ch; q != nil {
-				close(q)
-			}
-		})
 
 		machine, ok := s.fleetMachine("mac")
 		if !ok {
@@ -899,7 +879,7 @@ func TestFleetWorkingToWorkingQueuedTurnsReconcilePriorInlineViewAndCoalesce(t *
 
 		// Poll 1: Turn 1 starts working.
 		ft.sessions("mac", proto.Session{
-			SessionID: sid, Agent: "agy", Cwd: machine.assistantCwd(),
+			SessionID: sid, Agent: "agy", Cwd: machine.AssistantCwd(),
 			Status: proto.StatusWorking, Rev: 100, UpdatedAt: t0,
 		})
 		synctest.Wait()
@@ -909,7 +889,7 @@ func TestFleetWorkingToWorkingQueuedTurnsReconcilePriorInlineViewAndCoalesce(t *
 		transcript = []proto.Item{u1, a1Temp, u2, a2Streaming}
 		mu.Unlock()
 		ft.sessions("mac", proto.Session{
-			SessionID: sid, Agent: "agy", Cwd: machine.assistantCwd(),
+			SessionID: sid, Agent: "agy", Cwd: machine.AssistantCwd(),
 			Status: proto.StatusWorking, Rev: 102, LastText: "Options", UpdatedAt: t0.Add(2 * time.Second),
 		})
 		synctest.Wait()
@@ -948,13 +928,13 @@ func TestFleetWorkingToWorkingQueuedTurnsReconcilePriorInlineViewAndCoalesce(t *
 		mu.Unlock()
 
 		ft.sessions("mac", proto.Session{
-			SessionID: sid, Agent: "agy", Cwd: machine.assistantCwd(),
+			SessionID: sid, Agent: "agy", Cwd: machine.AssistantCwd(),
 			Status: proto.StatusWorking, Rev: 200, LastText: "Options", UpdatedAt: t0.Add(5 * time.Second),
 		})
 		<-entered
 		for i := 1; i <= 20; i++ {
 			ft.sessions("mac", proto.Session{
-				SessionID: sid, Agent: "agy", Cwd: machine.assistantCwd(),
+				SessionID: sid, Agent: "agy", Cwd: machine.AssistantCwd(),
 				Status: proto.StatusWorking, Rev: int64(200 + i), LastText: "Options", UpdatedAt: t0.Add(time.Duration(5+i) * time.Second),
 			})
 		}
@@ -966,7 +946,7 @@ func TestFleetWorkingToWorkingQueuedTurnsReconcilePriorInlineViewAndCoalesce(t *
 		}
 		elapse(10 * time.Second)
 		ft.sessions("mac", proto.Session{
-			SessionID: sid, Agent: "agy", Cwd: machine.assistantCwd(),
+			SessionID: sid, Agent: "agy", Cwd: machine.AssistantCwd(),
 			Status: proto.StatusWorking, Rev: 221, LastText: "Options", UpdatedAt: t0.Add(30 * time.Second),
 		})
 		synctest.Wait()
@@ -1037,11 +1017,6 @@ func TestInlineViewDelayedRetryCoalescesWithInFlightWorkingScan(t *testing.T) {
 		st := newMemInlineViewStore()
 		s := New(Options{Hub: &hubOver{Hub: h.Hub, deviceCall: h.deviceCall, broadcast: h.broadcast}, Store: func() Store { return st }, Logf: testLogf(t), Devices: d})
 		ft := &fleetTest{t: t, s: s, d: d, f: f}
-		t.Cleanup(func() {
-			if q := s.fleet.q.ch; q != nil {
-				close(q)
-			}
-		})
 
 		machine, ok := s.fleetMachine("mac")
 		if !ok {
@@ -1074,7 +1049,7 @@ func TestInlineViewDelayedRetryCoalescesWithInFlightWorkingScan(t *testing.T) {
 
 		// Poll 1: Turn 1 starts working.
 		ft.sessions("mac", proto.Session{
-			SessionID: sid, Agent: "agy", Cwd: machine.assistantCwd(), Title: "turn 1", // titled, as a real row: the origins backfill reads no transcript of it (#25360)
+			SessionID: sid, Agent: "agy", Cwd: machine.AssistantCwd(), Title: "turn 1", // titled, as a real row: the origins backfill reads no transcript of it (#25360)
 			Status: proto.StatusWorking, Rev: 100, UpdatedAt: t0,
 		})
 		synctest.Wait()
@@ -1088,7 +1063,7 @@ func TestInlineViewDelayedRetryCoalescesWithInFlightWorkingScan(t *testing.T) {
 		h.gateRelease = release
 		h.gmu.Unlock()
 		ft.sessions("mac", proto.Session{
-			SessionID: sid, Agent: "agy", Cwd: machine.assistantCwd(), Title: "turn 1",
+			SessionID: sid, Agent: "agy", Cwd: machine.AssistantCwd(), Title: "turn 1",
 			Status: proto.StatusWorking, Rev: 102, LastText: "Options", UpdatedAt: t0.Add(2 * time.Second),
 		})
 		<-entered

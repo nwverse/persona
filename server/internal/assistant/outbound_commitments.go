@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -136,7 +137,7 @@ func outboundDefinitelyRejected(err error) bool {
 			return rejected
 		}
 	}
-	return botcard.Refused(err) || botcard.ChatRefused(err) || botcard.MessageGone(err) || botcard.RateLimited(err)
+	return botcard.Refused(err) || botcard.ChatRefused(err) || botcard.MessageGone(err) || botcard.RateLimited(err) || botcard.ErrorCode(err) == 230050
 }
 
 // Remove only the fresh intent belonging to this rejected attempt. If the
@@ -533,8 +534,8 @@ func (s *Service) watchOutboundCommitments(ctx context.Context, now time.Time) {
 		}
 		t, _ = s.todoNow(t.ID)
 		review := v.Reviews[len(v.Reviews)-1]
-		if _, present := s.askCopy(t.ID); !present {
-			s.askConclusion(ctx, t, conclusionInput{Outcome: outcomeDecide, Reason: detail, Link: e.Reply.URL,
+		if _, present := s.accept.Ask(t.ID); !present {
+			s.askConclusion(ctx, t, conclusionInput{Outcome: acceptance.OutcomeDecide, Reason: detail, Link: e.Reply.URL,
 				Recommend: review.Recommend, Decision: reviewDecision{WhyOwner: whyVisible, Reason: detail,
 					Recommend: review.Recommend, Options: review.Options, CostOfWaiting: review.CostOfWaiting}})
 		}
@@ -593,7 +594,7 @@ func (s *Service) clearOutboundDecision(ctx context.Context, e outboundCommitmen
 		return true
 	})
 	if changed {
-		s.dropDecision(ctx, e.Reply.TodoID)
+		s.supersedeDecision(ctx, e.Reply.TodoID, "")
 	}
 	if errors.Is(err, db.ErrTodoNotFound) {
 		return nil

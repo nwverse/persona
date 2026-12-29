@@ -73,7 +73,7 @@ func MessageGone(err error) bool {
 // renewed. Any other answer is Feishu's word on that message or chat (deleted, past its edit period, not a card, not
 // allowed) and will not change.
 func Transient(err error) bool {
-	if err == nil || RecipientInvalid(err) {
+	if err == nil || RecipientInvalid(err) || SensitiveContentRejected(err) {
 		return false
 	}
 	c := ErrorCode(err)
@@ -260,19 +260,68 @@ func isSensitiveAuditCode(code int) bool {
 	return false
 }
 
-// sensitiveCodeBoundary matches Feishu content-audit / sensitive-content codes as standalone tokens
-// in non-canonical wrapped text ("code: 11312", "code=230028", "upstream (230022)"). Keeping letters,
-// digits, underscores, and hyphens outside the boundary prevents opaque identifiers such as
-// "om_xxx230028xxx", "om_11312_abc", or "req-11312" from triggering the sensitive fallback.
-var sensitiveCodeBoundary = lazyre.New(`(?:^|[^A-Za-z0-9_-])(?:230028|230022|11312|11248|18054)(?:$|[^A-Za-z0-9_-])`)
+const sensitiveAuditCodePattern = `(?:230028|230022|11312|11248|18054)`
+
+// sensitiveNetworkPortContext matches URLs (including IPv6 [addr] authorities with ports, paths,
+// and query parameters), host:port / [ipv6]:port endpoints, and explicit "port N" phrases in
+// lower-cased error text so transport failures on non-standard proxy or self-hosted ports
+// (such as ":11312/", ":11248", ":18054", "[::1]:11312", "http://[::1]:11312/cb?code=11312", or
+// "port 11312") are never misclassified as permanent Feishu content-audit rejections when
+// ErrorCode(err) == 0.
+var sensitiveNetworkPortContext = lazyre.New(
+	`[a-z][a-z0-9+.-]*://(?:[^\s"'<>)\]\[]*\[[0-9a-f]*:[0-9a-f:.]+(?:%[a-z0-9._%-]+)?\][^\s"'<>)\]]*|[^\s"'<>)\]]+)` +
+		`|\[[0-9a-f]*:[0-9a-f:.]+(?:%[a-z0-9._%-]+)?\]:\d+(?:/[^\s"'<>)\]]*)?` +
+		`|(?:\d{1,3}\.){3}\d{1,3}:\d+(?:/[^\s"'<>)\]]*)?` +
+		`|(?:^|[^a-z0-9_-])(?:tcp[46]?|udp[46]?)\s+(?:[^\s:]+)?:\d+` +
+		`|(?:^|[^a-z0-9_.-])[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?:\d+/[^\s"'<>)\]]*` +
+		`|(?:^|[^a-z0-9_.-])(?:[a-z0-9-]+\.)+[a-z0-9-]+:\d+(?:$|[^a-z0-9_-])` +
+		`|(?:^|[^a-z0-9_-])port(?:\s*[:=]\s*|\s+\(?)\d+\)?(?:$|[^a-z0-9_-])`,
+)
+
+// sensitiveCodeBoundary matches Feishu content-audit / sensitive-content codes in lower-cased
+// non-canonical wrapped text only when paired with an explicit error-code context:
+//   - labeled codes: "code=11312", "code: 11248", "code 230028", "errcode 18054", "error_code=230022", `"code":11312`
+//   - explicit error/err/audit wrappers: "upstream error: 11312 rejected", "content audit: 18054", "audit failed (11312)", "err=18054"
+//   - parenthesized wrappers: "upstream (230022)", "status (11312)", "code (11248)", "feishu send (230022): ..."
+//   - canonical-like Feishu/Lark wrappers not parsed by ErrorCode: "feishu send: 11312: ...", "lark reply: 18054: ..."
+//
+// Bare numeric tokens, opaque identifiers ("om_xxx230028xxx", "om_11312_abc", "req-11312"), and
+// network ports / URL paths and queries are intentionally excluded.
+var sensitiveCodeBoundary = lazyre.New(
+	`(?:^|[^a-z0-9_.-])` +
+		`(?:` +
+		`["']?(?:(?:err(?:or)?|status)[ _-]?code|errcode|code|status)["']?(?:\s*[:=]\s*["']?|\s+)` + sensitiveAuditCodePattern + `["']?(?:$|[^a-z0-9_-])` +
+		`|["']?(?:error|err|audit)["']?\s*=\s*["']?` + sensitiveAuditCodePattern + `["']?(?:$|[^a-z0-9_-])` +
+		`|["'](?:error|err|audit)["']\s*:\s*["']?` + sensitiveAuditCodePattern + `["']?(?:$|[^a-z0-9_-])` +
+		`|(?:error|err|audit)\s+` + sensitiveAuditCodePattern + `(?:$|[^a-z0-9_-])` +
+		`|(?:upstream|(?:err(?:or)?|status)[ _-]?code|errcode|code|status|(?:error|err|audit)(?:\s+[a-z][a-z0-9_-]*){0,2}|(?:feishu|lark)(?:\s+[a-z][a-z0-9_-]*){0,3})\s*\(\s*` + sensitiveAuditCodePattern + `\s*\)` +
+		`|(?:(?:error|err|audit)(?:\s+[a-z][a-z0-9_-]*){0,2}|(?:feishu|lark)(?:\s+[a-z][a-z0-9_-]*){0,3}):\s+(?:` + sensitiveAuditCodePattern + `(?:$|[^a-z0-9_-])|\(\s*` + sensitiveAuditCodePattern + `\s*\))` +
+		`)`,
+)
+
+func containsAnySensitiveAuditDigits(s string) bool {
+	return strings.Contains(s, "230028") ||
+		strings.Contains(s, "230022") ||
+		strings.Contains(s, "11312") ||
+		strings.Contains(s, "11248") ||
+		strings.Contains(s, "18054")
+}
+
+func hasUnstructuredSensitiveAuditCode(lowerMsg string) bool {
+	if !containsAnySensitiveAuditDigits(lowerMsg) {
+		return false
+	}
+	cleaned := sensitiveNetworkPortContext.ReplaceAllLiteralString(lowerMsg, " ")
+	return sensitiveCodeBoundary.MatchString(cleaned)
+}
 
 // SensitiveContentRejected reports whether err is a Feishu content-audit / PII rejection class
 // (230028, 230022, 11312, 11248, 18054), recognized from a structured APIError code or the
-// canonical "feishu <op>: <code> ..." text (ErrorCode parses both), plus a boundary-guarded code
-// match when no structured code is present. The detector markers EMAIL_ADDRESS / "sensitive data" /
-// "do not pass the audit" are matched case-insensitively so a future audit subtype with the same
-// shape is still caught. Bare digit substrings are intentionally NOT matched: message_id/request_id
-// values can contain them.
+// canonical "feishu <op>: <code> ..." text (ErrorCode parses both), plus an explicit error-code
+// context match when no structured code is present. The detector markers EMAIL_ADDRESS /
+// "sensitive data" / "do not pass the audit" are matched case-insensitively so a future audit
+// subtype with the same shape is still caught. Bare digit substrings, opaque IDs, and URL/network
+// port numbers are intentionally NOT matched.
 func SensitiveContentRejected(err error) bool {
 	if err == nil {
 		return false
@@ -282,7 +331,7 @@ func SensitiveContentRejected(err error) bool {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
-	if code == 0 && sensitiveCodeBoundary.MatchString(msg) {
+	if code == 0 && hasUnstructuredSensitiveAuditCode(msg) {
 		return true
 	}
 	return strings.Contains(msg, "email_address") ||
@@ -317,8 +366,8 @@ func GatewayEmpty403(err error) bool {
 }
 
 const (
-	fullWidthLT = "\uFF1C"
-	fullWidthGT = "\uFF1E"
+	fullWidthLT = "\uFF1C" // i18n-ignore: literal delimiter for escaping mention markup
+	fullWidthGT = "\uFF1E" // i18n-ignore: literal delimiter for escaping mention markup
 	leftQuote   = "\u201C"
 	rightQuote  = "\u201D"
 )

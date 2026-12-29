@@ -22,6 +22,8 @@ struct PersonalTodosView: View {
     let openDetail: (PersonalTodoID) -> Void
     let showCoreTask: (TaskAddress) -> Void
     @Binding var showCreate: Bool
+    @Environment(\.inDuoSplitMaster) private var inSplitMaster
+    @Environment(\.duoSplitChromeActive) private var splitChromeActive
 
     /// List or Calendar, and the calendar's level: the To-dos page's own choices (#24892), so the calendar picked there
     /// is the one here.
@@ -39,30 +41,40 @@ struct PersonalTodosView: View {
     @State private var deletingItem: PersonalTodoItem? = nil
 
     var body: some View {
-        VStack(spacing: Theme.Space.flush) {
-            TodosModeBar(view: $viewMode, mode: $calendarMode)
-
-            if viewMode == .calendar {
-                PersonalTodosCalendar(
-                    session: session,
-                    store: store,
-                    writable: writable,
-                    mode: $calendarMode,
-                    anchor: calendarAnchor,
-                    newToDo: calendarAdds,
-                    openDetail: openDetail,
-                    showList: { viewMode = .list }
-                )
+        Group {
+            if splitChromeActive {
+                DuoSearchableMasterColumn(
+                    title: String(localized: "Personal To-dos [Tasks Kernel]"),
+                    surfaceColor: Theme.groupedPage,
+                    searchPrompt: String(localized: "Search Personal To-dos [Tasks Kernel]"),
+                    showsSearch: viewMode == .list,
+                    query: $query
+                ) { search in
+                    if viewMode == .list {
+                        DuoGlassCircleButton(
+                            symbol: Theme.Icon.search,
+                            label: String(localized: "Search Personal To-dos [Tasks Kernel]"),
+                            id: "tasksKernel.personal.split.search",
+                            tint: search.tint
+                        ) {
+                            search.toggle()
+                        }
+                    }
+                    DuoGlassCircleButton(
+                        symbol: Theme.Icon.add,
+                        label: String(localized: "New Personal To-Do [Tasks Kernel]"),
+                        id: "tasksKernel.personal.toolbar.add"
+                    ) {
+                        showCreate = true
+                    }
+                } content: {
+                    modeAndListContent
+                }
             } else {
-                PersonalTodosFilterStrip(store: store, filter: $filter)
-                    .padding(.horizontal, Theme.Space.page)
-                    .padding(.bottom, Theme.Space.s)
-                // The list's alone, as on the web: the calendar has no search, as To-dos' calendar has none.
-                listContent
-                    .pageSearchable(text: $query, placement: TodoListView.searchPlacement,
-                                    prompt: String(localized: "Search Personal To-dos [Tasks Kernel]"))
+                modeAndListContent
             }
         }
+        .devScreen("todos")
         // the calendar's "+" makes one due on the day shown, over a day's card when one is up (the calendar's sheet)
         .sheet(isPresented: Binding(get: { showCreate && viewMode == .list }, set: { showCreate = $0 })) {
             PersonalTodoEditorSheet(mode: .create, session: session)
@@ -93,6 +105,37 @@ struct PersonalTodosView: View {
             Button(String(localized: "Cancel [Tasks Kernel]"), role: .cancel) {}
         } message: { _ in
             Text("Delete this personal to-do? Any delegated tasks remain intact. [Tasks Kernel]")
+        }
+    }
+
+    private var modeAndListContent: some View {
+        VStack(spacing: Theme.Space.flush) {
+            TodosModeBar(view: $viewMode, mode: $calendarMode)
+
+            if viewMode == .calendar {
+                PersonalTodosCalendar(
+                    session: session,
+                    store: store,
+                    writable: writable,
+                    mode: $calendarMode,
+                    anchor: calendarAnchor,
+                    newToDo: calendarAdds,
+                    openDetail: openDetail,
+                    showList: { viewMode = .list }
+                )
+            } else {
+                PersonalTodosFilterStrip(store: store, filter: $filter)
+                    .padding(.horizontal, inSplitMaster ? Theme.Space.s : Theme.Space.page)
+                    .padding(.bottom, Theme.Space.s)
+                // The list's alone, as on the web: the calendar has no search, as To-dos' calendar has none.
+                if splitChromeActive {
+                    listContent
+                } else {
+                    listContent
+                        .pageSearchable(text: $query, placement: TodoSearch.searchPlacement,
+                                        prompt: String(localized: "Search Personal To-dos [Tasks Kernel]"))
+                }
+            }
         }
     }
 
@@ -248,6 +291,7 @@ struct PersonalTodosView: View {
             item: item,
             overdue: overdue,
             writable: writable,
+            showsDisclosure: !inSplitMaster,
             onToggleDone: {
                 Task { await toggleDone(item) }
             },
@@ -463,6 +507,7 @@ private struct PersonalTodoRow: View, Equatable {
     let overdue: Bool
     /// Ticking it off is possible now.
     let writable: Bool
+    var showsDisclosure = true
     let onToggleDone: () -> Void
     let onOpen: () -> Void
 
@@ -470,6 +515,7 @@ private struct PersonalTodoRow: View, Equatable {
         lhs.item.id == rhs.item.id
             && lhs.overdue == rhs.overdue
             && lhs.writable == rhs.writable
+            && lhs.showsDisclosure == rhs.showsDisclosure
             && lhs.item.title == rhs.item.title
             && lhs.item.updatedAt == rhs.item.updatedAt
             && lhs.item.doneAt == rhs.item.doneAt
@@ -553,11 +599,13 @@ private struct PersonalTodoRow: View, Equatable {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    ThemedIcon(Theme.Icon.disclosure)
-                        .font(Theme.Font.label)
-                        .foregroundStyle(.tertiary)
-                        .padding(.top, Theme.Space.xs)
-                        .accessibilityHidden(true)
+                    if showsDisclosure {
+                        ThemedIcon(Theme.Icon.disclosure)
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.tertiary)
+                            .padding(.top, Theme.Space.xs)
+                            .accessibilityHidden(true)
+                    }
                 }
                 .contentShape(.rect)
             }
@@ -580,6 +628,8 @@ struct PersonalTodoDetailView: View {
     private var writable: Bool { mayWrite() }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.inDuoSplitDetail) private var inSplitDetail
+    @Environment(\.dismissDuoSplitDetail) private var dismissSplitDetail
     @State private var showEdit = false
     @State private var showDeleteConfirm = false
     @State private var showHandoffSheet = false
@@ -593,11 +643,25 @@ struct PersonalTodoDetailView: View {
     }
 
     var body: some View {
+        let titleText = detailState.value?.title ?? String(localized: "Personal To-Do [Tasks Kernel]")
         content
             .themedGroupedPage()
-            .detailTitle(detailState.value?.title ?? String(localized: "Personal To-Do [Tasks Kernel]"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { toolbarContent }
+            .duoSplitDetailChrome(active: inSplitDetail, title: titleText, surfaceColor: Theme.groupedPage) {
+                if let item = detailState.value {
+                    if session.personalWriteBusy || delegating {
+                        RowProgress()
+                            .scaledFrame(width: Theme.Size.wellXL, height: Theme.Size.wellXL)
+                            .surface(in: .circle)
+                    } else {
+                        detailActionsMenu(item, glass: true)
+                    }
+                }
+            }
+            .toolbar {
+                if !inSplitDetail {
+                    toolbarContent
+                }
+            }
             .task(id: itemID) {
                 await store.send(.openDetail(itemID))
             }
@@ -631,6 +695,65 @@ struct PersonalTodoDetailView: View {
             .accessibilityIdentifier("tasksKernel.personal.detail")
     }
 
+    private func detailActionsMenu(_ item: PersonalTodoItem, glass: Bool = false) -> some View {
+        Menu {
+            if item.scheduleOnly != true {
+                Button {
+                    showEdit = true
+                } label: {
+                    Label(String(localized: "Edit [Tasks Kernel]"), systemImage: Theme.Icon.edit)
+                }
+                .accessibilityIdentifier("tasksKernel.personal.detail.menu.edit")
+            }
+
+            if item.doneAt == nil {
+                let isSomeday = TasksKernelFormat.isPersonalSomeday(item)
+                Button {
+                    Task { await toggleSomeday(someday: !isSomeday) }
+                } label: {
+                    Label(
+                        isSomeday
+                            ? String(localized: "Move to Active [Tasks Kernel]")
+                            : String(localized: "Move to Someday [Tasks Kernel]"),
+                        systemImage: isSomeday ? Theme.Icon.restoreShelved : Theme.Icon.someday
+                    )
+                }
+            }
+
+            if item.doneAt != nil || TasksKernelFormat.isPersonalSomeday(item) {
+                Button {
+                    Task { await restoreItem() }
+                } label: {
+                    Label(String(localized: "Restore [Tasks Kernel]"), systemImage: Theme.Icon.restoreShelved)
+                }
+            }
+
+            if item.scheduleOnly != true {
+                Button {
+                    showHandoffSheet = true
+                } label: {
+                    Label(String(localized: "Send to Main Chat [Tasks Kernel]"), systemImage: Theme.Icon.handoff)
+                }
+
+                Divider()
+
+                Button(role: .destructive) {
+                    showDeleteConfirm = true
+                } label: {
+                    Label(String(localized: "Delete [Tasks Kernel]"), systemImage: Theme.Icon.delete)
+                }
+            }
+        } label: {
+            if glass {
+                DuoGlassCircleLabel(symbol: Theme.Icon.more)
+            } else {
+                ThemedIcon(Theme.Icon.moreMenu)
+            }
+        }
+        .accessibilityLabel(String(localized: "To-Do Actions [Tasks Kernel]"))
+        .accessibilityIdentifier("tasksKernel.personal.detail.menu")
+    }
+
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         if writable, let item = detailState.value {
@@ -638,58 +761,7 @@ struct PersonalTodoDetailView: View {
                 if session.personalWriteBusy || delegating {
                     RowProgress()
                 } else {
-                    Menu {
-                        if item.scheduleOnly != true {
-                            Button {
-                                showEdit = true
-                            } label: {
-                                Label(String(localized: "Edit [Tasks Kernel]"), systemImage: Theme.Icon.edit)
-                            }
-                            .accessibilityIdentifier("tasksKernel.personal.detail.menu.edit")
-                        }
-
-                        if item.doneAt == nil {
-                            let isSomeday = TasksKernelFormat.isPersonalSomeday(item)
-                            Button {
-                                Task { await toggleSomeday(someday: !isSomeday) }
-                            } label: {
-                                Label(
-                                    isSomeday
-                                        ? String(localized: "Move to Active [Tasks Kernel]")
-                                        : String(localized: "Move to Someday [Tasks Kernel]"),
-                                    systemImage: isSomeday ? Theme.Icon.restoreShelved : Theme.Icon.someday
-                                )
-                            }
-                        }
-
-                        if item.doneAt != nil || TasksKernelFormat.isPersonalSomeday(item) {
-                            Button {
-                                Task { await restoreItem() }
-                            } label: {
-                                Label(String(localized: "Restore [Tasks Kernel]"), systemImage: Theme.Icon.restoreShelved)
-                            }
-                        }
-
-                        if item.scheduleOnly != true {
-                            Button {
-                                showHandoffSheet = true
-                            } label: {
-                                Label(String(localized: "Send to Main Chat [Tasks Kernel]"), systemImage: Theme.Icon.handoff)
-                            }
-
-                            Divider()
-
-                            Button(role: .destructive) {
-                                showDeleteConfirm = true
-                            } label: {
-                                Label(String(localized: "Delete [Tasks Kernel]"), systemImage: Theme.Icon.delete)
-                            }
-                        }
-                    } label: {
-                        ThemedIcon(Theme.Icon.moreMenu)
-                    }
-                    .accessibilityLabel(String(localized: "To-Do Actions [Tasks Kernel]"))
-                    .accessibilityIdentifier("tasksKernel.personal.detail.menu")
+                    detailActionsMenu(item)
                 }
             }
         }
@@ -760,6 +832,7 @@ struct PersonalTodoDetailView: View {
                         .font(Theme.Font.title)
                         .strikethrough(isDone)
                         .foregroundStyle(isDone ? .secondary : .primary)
+                        .padding(.trailing, inSplitDetail ? Theme.Size.tapTarget : 0)
 
                     HStack(spacing: Theme.Space.sm) {
                         if isDone {
@@ -989,7 +1062,11 @@ struct PersonalTodoDetailView: View {
             try await session.deletePersonalTodo(itemID)
             Haptics.tap()
             session.showToast(Toast(String(localized: "Personal to-do deleted [Tasks Kernel]"), style: .info))
-            dismiss()
+            if inSplitDetail {
+                dismissSplitDetail?()
+            } else {
+                dismiss()
+            }
         } catch {
             actionError = TasksKernelFormat.errorMessage(error)
         }

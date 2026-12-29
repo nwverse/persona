@@ -8,25 +8,81 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// SceneProvider reports whether the configured memory source supports targeted scene reads.
+type SceneProvider interface {
+	MemorySceneConfigured() bool
+}
+
+func SceneConfigured(v any) bool {
+	provider, ok := v.(SceneProvider)
+	return ok && provider.MemorySceneConfigured()
+}
+
 // Entry is a validated source record, before applying receiver-specific policy.
 type Entry struct {
 	record       wire.MemoryEntry
+	id           string
 	source       string
+	workerShared bool
 	sceneMatched bool
 	where        *proto.AssistantEntryWhere
 	who          *proto.AssistantEntryWho
 	when         *proto.AssistantEntryWhen
 }
 
-func (e Entry) ID() string       { return e.record.ID }
-func (e Entry) IsStanding() bool { return e.record.Standing }
+func (e Entry) ID() string {
+	if e.id != "" {
+		return e.id
+	}
+	return e.record.ID
+}
+
+// SourceRef is the provider's canonical archive reference used by filtered
+// knowledge searches. It is read-only attribution, never an authorization
+// grant by itself.
+func (e Entry) AllSources(allowed func(string) bool) bool {
+	r := e.record
+	if r.SourceRef == "" || !allowed(r.SourceRef) || len(r.SourceRefs) > 32 {
+		return false
+	}
+	if r.Observation && !slices.Contains(r.SourceRefs, r.SourceRef) {
+		return false
+	}
+	for _, ref := range r.SourceRefs {
+		if ref == "" || !allowed(ref) {
+			return false
+		}
+	}
+	return true
+}
+
+// WithVerifiedWorkerShare records a verified grant for display only.
+func (e Entry) WithVerifiedWorkerShare() Entry {
+	e.workerShared = true
+	return e
+}
+
+// AtObservation uses the time of a verified local source revision.
+func (e Entry) AtObservation(stamp time.Time) Entry {
+	if !stamp.IsZero() {
+		e.record.UpdatedAt = stamp.UTC().Format(time.RFC3339Nano)
+	}
+	return e
+}
+
+func (e Entry) SourceRef() string { return e.record.SourceRef }
+func (e Entry) Inferred() bool    { return e.record.Observation }
+func (e Entry) IsStanding() bool  { return e.record.Standing }
 
 // AtSource attaches the authenticated source and the page-level trust decision.
+// Internal source coordinates stay in SourceRef/SourceRefs: they are provenance
+// for the UI and authorization, never text shown to the model or the user.
 func (e Entry) AtSource(source string, tagged, sceneMatched bool) Entry {
 	e.source, e.sceneMatched = source, sceneMatched && tagged
 	if !tagged {
@@ -124,7 +180,7 @@ func (e Entry) Assistant(lang string) proto.AssistantEntry {
 	d := e.domain()
 	personal := (d == "" || d == "general") && (e.where == nil || e.where.Mode != proto.AssistantEntryApplicabilityLimited)
 	out := proto.AssistantEntry{
-		ID: proto.AssistantEntryID(ExtensionEntryIDPrefix + e.record.ID), Text: e.Guarded(lang),
+		ID: proto.AssistantEntryID(ExtensionEntryIDPrefix + e.ID()), Text: e.Guarded(lang),
 		OriginSpace: e.record.OriginSpace, Category: slices.Clone(e.record.Categories), Tag: slices.Clone(e.record.Subjects),
 		Scope: proto.AssistantEntryScope{Executor: "any", Personal: personal}, Status: "active", MemoryExtension: e.source,
 		MemoryDomain: d,
@@ -445,10 +501,61 @@ type turnKey struct{}
 
 // WithTurn retains the resolved space on a first turn before the conversation
 // index knows the new session. An empty index result must never widen the scope.
-func WithTurn(ctx context.Context, space, query string) context.Context {
-	return context.WithValue(ctx, turnKey{}, [2]string{space, query})
+type turnFacts struct {
+	space string
+	query string
+	known bool
 }
+
+func WithTurn(ctx context.Context, space, query string) context.Context {
+	return context.WithValue(ctx, turnKey{}, turnFacts{space: space, query: query, known: space != ""})
+}
+
+func WithTurnKnown(ctx context.Context, space string, spaceKnown bool, query string) context.Context {
+	return context.WithValue(ctx, turnKey{}, turnFacts{space: space, query: query, known: space != "" || spaceKnown})
+}
+
 func Turn(ctx context.Context) (string, string) {
-	facts, _ := ctx.Value(turnKey{}).([2]string)
-	return facts[0], facts[1]
+	facts, _ := ctx.Value(turnKey{}).(turnFacts)
+	return facts.space, facts.query
+}
+
+func TurnKnown(ctx context.Context) (string, bool, string) {
+	facts, _ := ctx.Value(turnKey{}).(turnFacts)
+	return facts.space, facts.known, facts.query
+}
+
+// WithTrustedStartContext marks ctx as a personal-memory assembly read so trusted
+// non-outward starts are allowed while Start() is still in flight.
+func WithTrustedStartContext(ctx context.Context) context.Context {
+	return requestrole.WithTrustedStartContext(ctx)
+}
+
+// Searchable requires live, tagged query results. A provider fallback pool
+// carries no evidence that it was selected for this audience.
+func (e Entry) Searchable() bool {
+	r := e.record
+	return e.sceneMatched && r.Status == "active" && e.domain() != "health" && !slices.Contains(r.Subjects, "track:health") && len(r.Categories) == 0
+}
+
+// AutoFact is for authenticated main-conversation owner reads only.
+func (e Entry) AutoFact() bool { return e.automaticFact("", true) }
+
+// WorkerFact requires the authenticated project to match any location grant.
+func (e Entry) WorkerFact(project string) bool { return e.automaticFact(project, false) }
+
+func (e Entry) automaticFact(project string, owner bool) bool {
+	r := e.record
+	if !e.Searchable() || r.Layer != "fact" || r.OriginSpace != "" || r.Standing || e.who != nil || e.when != nil {
+		return false
+	}
+	w := e.where
+	if w == nil {
+		return true
+	}
+	if w.Mode != proto.AssistantEntryApplicabilityLimited || len(w.Places) != 1 || len(w.Excluded) != 0 || len(w.Reincluded) != 0 {
+		return false
+	}
+	place := w.Places[0]
+	return place.Kind == proto.AssistantEntryPlaceProject && place.ID != "" && (owner || string(place.ID) == project)
 }

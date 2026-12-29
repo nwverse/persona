@@ -308,6 +308,7 @@ func (req LaunchResolveReq) WithPlacementHealth() LaunchResolveReq {
 
 type LaunchResolveReq struct {
 	placementHealth bool
+	successor       bool
 	// compatibilityCheck limits target-specific health annotation to automatic placement's read-only check.
 	compatibilityCheck bool
 	Draft              assistantwire.LaunchDraftInput
@@ -344,6 +345,10 @@ type LaunchResolveReq struct {
 	// Codex sandbox) are unaffected.
 	FailClosedReadonly bool
 	requirePlanPhase   bool // A writable successor must preserve a pending approval.
+	// InheritFullAccessOverBareWorkspace permits clearing a bare capability="workspace" (with no explicit
+	// permission mode) after read-only role checks pass so unrestricted global Full access dispatches do not
+	// silently downgrade to acceptEdits.
+	InheritFullAccessOverBareWorkspace bool
 }
 
 func (c *Component) modelStartDefaults(ctx context.Context, skipModel bool) assistantwire.LaunchDefaultsInput {
@@ -422,7 +427,7 @@ func (c *Component) synthesizeUnknown(ctx context.Context, d *ExecDecl, machine 
 
 func (c *Component) hydrateExecDeclTarget(
 	ctx context.Context, d *ExecDecl, dev assistantwire.Device, hasDev bool, machine, host, wantModel string,
-	wantRO, allowUnlisted, hasPreset bool, aliases []string, explicitLauncher string,
+	wantRO, allowUnlisted, hasPreset bool, aliases []string, explicitLauncher, explicitRuntime string,
 ) (list []proto.Launcher, nodeLaunchers []proto.LauncherEnvelope, effHost string, hostRuntime, liveKnown bool) {
 	if machine == "" {
 		anyUnknown := false
@@ -541,13 +546,23 @@ func (c *Component) hydrateExecDeclTarget(
 		if d.machineChannels[machine] == nil {
 			d.machineChannels[machine] = map[string]proto.ChannelSupply{}
 		}
-		// A concrete launcher limits model discovery to its runtime. Do not
-		// wait for unrelated providers (and their sign-in checks) on this path.
-		// Keep the full catalog for implicit routing and missing launchers.
-		selected, pinned := d.Alias(strings.TrimSpace(explicitLauncher))
-		pinned = pinned && selected.Spec.Runtime != "" && slices.ContainsFunc(list, func(l proto.Launcher) bool {
+		// A concrete launcher or explicit runtime limits model discovery to its runtime.
+		// Do not wait for unrelated providers (or channels already known signed out) on this path.
+		// Keep the full catalog for implicit routing and missing launchers or runtimes.
+		pinnedRuntime, pinnedChannel := "", ""
+		if selected, ok := d.Alias(strings.TrimSpace(explicitLauncher)); ok && selected.Spec.Runtime != "" && slices.ContainsFunc(list, func(l proto.Launcher) bool {
 			return l.Name == selected.Name
-		})
+		}) {
+			pinnedRuntime, pinnedChannel = selected.Spec.Runtime, selected.Spec.Channel
+		} else if rt := strings.TrimSpace(explicitRuntime); strings.TrimSpace(explicitLauncher) == "" && rt != "" && (slices.Contains(mr.Runtimes, rt) || slices.ContainsFunc(list, func(l proto.Launcher) bool {
+			if snapshotRuntime(l) == rt {
+				return true
+			}
+			al, ok := d.Alias(l.Name)
+			return ok && al.Spec.Runtime == rt
+		})) {
+			pinnedRuntime = rt
+		}
 		names := slices.Clone(aliases)
 		for _, l := range list {
 			names = execAdd(names, l.Name)
@@ -558,7 +573,10 @@ func (c *Component) hydrateExecDeclTarget(
 			if name == "" || proto.IsExternalLauncher(name) || !ok || len(d.machineChannels[machine][a.Spec.Channel].Models) > 0 || len(d.Channels[a.Spec.Channel].Models) > 0 {
 				continue
 			}
-			if pinned && a.Spec.Runtime != selected.Spec.Runtime && a.Spec.Channel != selected.Spec.Channel {
+			if pinnedRuntime != "" && a.Spec.Runtime != pinnedRuntime && (pinnedChannel == "" || a.Spec.Channel != pinnedChannel) {
+				continue
+			}
+			if d.channelNotLoggedIn[machine][a.Spec.Channel] {
 				continue
 			}
 			c.loadChannelModels(ctx, d, machine, name, a.Spec.Channel, effHost)
@@ -592,13 +610,19 @@ func (c *Component) loadChannelModels(ctx context.Context, d *ExecDecl, machine,
 		d.failedModelProbes[scope] = true
 		return false
 	}
-	if a, ok := d.Alias(launcher); ok && a.Spec.Runtime == "agy" && rows.Locked == "" {
-		if d.agyCatalogs == nil {
-			d.agyCatalogs = make(map[execModelScope][]proto.AgentModel)
+	modelRows := rows.Models
+	if a, ok := d.Alias(launcher); ok {
+		if a.Spec.Runtime == "agy" && rows.Locked == "" {
+			if d.agyCatalogs == nil {
+				d.agyCatalogs = make(map[execModelScope][]proto.AgentModel)
+			}
+			d.agyCatalogs[execModelScope{machine: machine, launcher: launcher}] = modelRows
 		}
-		d.agyCatalogs[execModelScope{machine: machine, launcher: launcher}] = rows.Models
+		if a.Spec.Runtime == "claude" {
+			modelRows = d.applyClaudeModelRows(machine, launcher, modelRows)
+		}
 	}
-	supply := hydrateChannelModels(d.Channels[channel], rows.Models)
+	supply := hydrateChannelModels(d.Channels[channel], modelRows)
 	if rows.Locked != "" {
 		supply.ModelPolicy = &proto.ModelPolicy{Mode: proto.ModelPolicyFixed}
 	}
@@ -974,6 +998,8 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 		if presetInput != nil {
 			presetInput.Capability = "readonly"
 		}
+	} else if req.InheritFullAccessOverBareWorkspace {
+		draftIn.Capability = dispatchcap.InheritFullAccessOverBareWorkspace(draftIn.Capability, draftIn.LegacyPermissionMode, draftIn.ReadonlyWork, c.host.Settings(ctx).permissionTier, req.Caller.Ceiling, false, false)
 	}
 	selLauncher, selModel, presetLauncher, presetPerm := strings.TrimSpace(draftIn.Launcher), strings.TrimSpace(draftIn.Model), "", ""
 	if presetInput != nil {
@@ -1094,7 +1120,7 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 	}
 	list, nodeLaunchers, effHost, hostRuntime, liveKnown := c.hydrateExecDeclTarget(
 		ctx, &d, targetDev, hasTargetDev, targetMachine, strings.TrimSpace(draftIn.Host), wantModel,
-		wantRO, req.AllowUnlistedMachine, presetInput != nil, aliases, draftIn.Launcher,
+		wantRO, req.AllowUnlistedMachine, presetInput != nil, aliases, draftIn.Launcher, draftIn.Runtime,
 	)
 
 	targetName := textfmt.FirstNonEmpty(targetDev.Name, targetMachine)
@@ -1376,6 +1402,12 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 				if alias, found := d.Alias(name); found && alias.Spec.Channel == detail.Channel {
 					refusal.Launcher = name
 				}
+			}
+		}
+		if req.successor {
+			if refusal, ok := errors.AsType[*assistantwire.LaunchRefusalError](err); ok && refusal.Code == assistantwire.LaunchFailChannelUnavailable {
+				selected := cmp.Or(draftIn.Launcher, presetLauncher, spaceDefs.Launcher, modelDefs.Launcher)
+				refusal.RecheckLaunchers = successorRechecks(d, launchadapt.InspectFailure(rf), selected, draftIn.Runtime, pick)
 			}
 		}
 		if req.compatibilityCheck && hasTargetDev {
@@ -1796,6 +1828,32 @@ func (c *Component) TaskStartCompatibilityModel(ctx context.Context, req LaunchR
 	return c.StartLauncher(ctx, cmp.Or(resolved.LegacyLauncher, resolved.Runtime)), resolved.EffectiveModel(), nil
 }
 
+// PlacementLauncherTarget is the launcher and model automatic placement judges on machine once req resolved there to
+// resolved. The candidate filter and the assignment gate share it, so they never disagree about a computer (#45309).
+//
+// A task that names a launcher, preset, runtime or channel is judged by what it resolved to, and so is one that names a
+// host with launchers of its own (the Antigravity companion, a runtime engine): a default it replaced there never starts.
+// A terminal host runs the computer's launchers, so it chooses none. For a task that chose none,
+// resolution may have switched away from the launcher its selection gives (a direction lead's pin, the space's default,
+// the balanced pool, else agent.new) because that one is missing or failing here; that launcher is then the target.
+//
+// With checkPresence, a target this computer lacks comes back as missing. The filter's second pass and the assignment
+// leave it false, so fitLauncher may still swap a missing launcher; a failing one is the target either way.
+func (c *Component) PlacementLauncherTarget(ctx context.Context, req LaunchResolveReq, machine, resolved, resolvedModel string, checkPresence bool) (target, targetModel string, missing bool) {
+	if !hasLaunchSelection(req.Draft.Launcher, req.Draft.Runtime, req.Draft.Channel) &&
+		strings.TrimSpace(req.Draft.Preset) == "" && !companionHost(req.Draft.Host) && !proto.RuntimeEngine(strings.TrimSpace(req.Draft.Host)) {
+		if own, ownModel, err := c.taskStartSelection(ctx, req, machine); err == nil && own != resolved {
+			if checkPresence && !c.LauncherOn(ctx, machine, own) {
+				return own, ownModel, true
+			}
+			if _, bad := c.LauncherUnusable(ctx, machine, own); bad {
+				return own, ownModel, false
+			}
+		}
+	}
+	return resolved, resolvedModel, checkPresence && !c.LauncherOn(ctx, machine, resolved)
+}
+
 // FitTaskLaunch rechecks launch compatibility on the destination after placement reroutes a task.
 func (c *Component) FitTaskLaunch(ctx context.Context, req LaunchResolveReq, priorDefault string, explicitLauncher bool, params map[string]any) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
 	str := func(k string) string { v, _ := params[k].(string); return strings.TrimSpace(v) }
@@ -1909,6 +1967,7 @@ func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.D
 			Machine: m.ID, Workdir: last.Cwd, Launcher: last.Launcher,
 			LegacyPermissionMode: last.PermissionMode, Todo: todoID,
 		},
+		successor:          true,
 		DraftFn:            launchadapt.DraftFromTaskSuccessor,
 		KeepLegacyDefaults: true,
 		Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
@@ -1955,7 +2014,7 @@ func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.D
 	}
 	resolved, pick, err := c.ResolveLaunch(sctx, req)
 	if err != nil {
-		resolved, pick, err = c.successorAfterRefusal(sctx, m, req.Draft.Launcher, err,
+		resolved, pick, err = c.successorAfterRefusal(sctx, m, err,
 			func() (assistantwire.ResolvedLaunchWire, *TierPick, error) { return c.ResolveLaunch(sctx, req) })
 	}
 	if err != nil {

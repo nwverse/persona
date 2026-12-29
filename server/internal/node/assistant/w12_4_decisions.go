@@ -75,13 +75,16 @@ func AnswerText(answer, lastText string) string {
 	return answer
 }
 
-// AwaitList waits for a coalesced session-list build for at most wait.
-func AwaitList(done <-chan struct{}, wait time.Duration) {
+// AwaitList reports whether the list waiter was released before the timeout.
+// Release can also mean the node stopped. It does not attest remote receipt.
+func AwaitList(done <-chan struct{}, wait time.Duration) bool {
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
 	case <-done:
+		return true
 	case <-t.C:
+		return false
 	}
 }
 
@@ -92,8 +95,11 @@ type UnreadAssistant interface {
 }
 
 // StopUnreadAssistant records the first stdout-read error under the process
-// lock and stops a process whose output the node can no longer read. A closed
-// pipe or already-closed process needs no cleanup.
+// lock and stops a process whose output the node can no longer read (a line
+// longer than the scanner's buffer: a big image or tool result). Nobody drains
+// its stdout any more, so it would block on its next write and never exit,
+// leaving its conversation busy for good; stopped, its exit watcher cleans up.
+// os.ErrClosed is the pipe closed by cmd.Wait: the process has already exited.
 func StopUnreadAssistant(logger *log.Logger, name string, err error, p UnreadAssistant) {
 	if err == nil || errors.Is(err, os.ErrClosed) {
 		return

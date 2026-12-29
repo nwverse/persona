@@ -30,6 +30,7 @@ import { credentialChangeTracker } from "./credential-change";
 export interface OutboxImage {
   mime: string;
   data: string;
+  original_path?: string;
 }
 
 export interface OutboxEntry {
@@ -697,7 +698,7 @@ export function releaseQueuedOutbox(mid: string, sid: string, id: string, opts?:
 // conversation switches in the same tab, keyed by keptKey(key, id). Never written to localStorage.
 const keptImages = new Map<string, OutboxImage[]>();
 const keptImageOnly = new Map<string, Outgoing>();
-const cloneImages = (images: OutboxImage[]): OutboxImage[] => images.map(({ mime, data }) => ({ mime, data }));
+const cloneImages = (images: OutboxImage[]): OutboxImage[] => images.map((i) => ({ ...i }));
 // Moves on every change to the kept copies: this page's own, and another tab's (a storage event). restoreOutbox
 // reads every key in localStorage, and a transcript update calls it again: with these copies, the store's list and the
 // sends in flight all as they were last time, it would bring nothing back, so it does not read them again.
@@ -834,8 +835,15 @@ function keptEntries(key: string): (Outgoing & { lostImages: boolean })[] {
     for (let i = 0; i < localStorage.length; i++) {
       const name = localStorage.key(i);
       if (!name?.startsWith(prefix)) continue;
-      const { images, ...k } = JSON.parse(storedValue(name) ?? "null") as Omit<Outgoing, "images"> & { images?: number };
-      if (k.id && typeof k.text === "string") {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(storedValue(name) ?? "null");
+      } catch {
+        continue;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      const { images, ...k } = parsed as Omit<Outgoing, "images"> & { images?: number };
+      if (typeof k.id === "string" && k.id && typeof k.text === "string") {
         const kept = keptImages.get(name);
         const imageCount = typeof images === "number" && Number.isFinite(images) && images > 0 ? images : undefined;
         out.push({ ...k, images: kept ? cloneImages(kept) : [], imageCount: kept?.length ? undefined : imageCount, lostImages: Boolean(images) && !kept?.length });
@@ -843,7 +851,7 @@ function keptEntries(key: string): (Outgoing & { lostImages: boolean })[] {
       }
     }
   } catch {
-    // storage unavailable or an unreadable entry: nothing to bring back from localStorage
+    // storage unavailable: nothing to bring back from localStorage
   }
   for (const [name, k] of keptImageOnly) {
     if (!name.startsWith(prefix) || seen.has(k.id)) continue;

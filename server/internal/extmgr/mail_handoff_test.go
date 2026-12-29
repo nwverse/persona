@@ -181,12 +181,20 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 	must(err)
 	must(store.ReplaceMailAccounts(ctx, []mailwire.AccountRow{{ID: "acc1", Email: "me@example.com", Data: data, PasswordEnc: pw}}))
 	must(store.PutSetting(ctx, connectorSettingsKey, connectorSettings{Archive: map[string]bool{id: true}, Inbox: map[string]bool{id: false}}))
+	lease, err := store.AcquireManagerWriterLease(ctx, "retired-backfill-test", 15*time.Minute)
+	must(err)
+	store.SetWriterLease(lease)
+	written, err := store.BackfillRetiredBuiltin(ctx, id, portable.Manifest, []extension.RetiredEvidence{extension.NewRetiredEvidence(extension.RetiredEvidenceAccountTable, "mail_accounts")}, false)
+	must(err)
+	if !written {
+		t.Fatal("mail accounts must restore the predecessor row")
+	}
 	clock := &stepClock{t: time.Now()}
 	start := func(m *Manager) {
 		startHostedMail(m)
 		opts := m.subscriptionOptions(subscriptions.NewDBStore(store))
 		opts.Clock = clock
-		m.subs = subscriptions.New(opts)
+		m.subs.Use(subscriptions.New(opts))
 	}
 	start(h)
 	t.Cleanup(func() { stopHostedMail(h) })
@@ -194,14 +202,6 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 	builtin := reg.SnapshotExact(id)
 	if builtin == nil || !reg.CanHandoffBuiltin(id) || !builtin.Record.Enabled || builtin.Problem != "" {
 		t.Fatal("missing enabled builtin")
-	}
-	// The legacy mail account belongs to a real predecessor installation. Create that row before the
-	// verified handoff; a pure fresh memory-only slot has no persisted owner and cannot inherit it.
-	if err := reg.SetEnabled(ctx, id, false, "test"); err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.SetEnabled(ctx, id, true, "test"); err != nil {
-		t.Fatal(err)
 	}
 	var subID, attachment string
 	cursor := `{"acc1":3,"previous":19,"previous#v":7}`
@@ -263,16 +263,16 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 		cursor = next
 		if subID == "" {
 			recipe := subscriptions.Recipe{Mode: "items", Tool: "search", Args: json.RawMessage(`{"account_id":"acc1","mailbox":"Rules #v","query":"invoice"}`), ItemsPath: "$.messages", Fields: &connector.SubscriptionFields{ID: "$.id", Title: "$.title", Sender: "$.sender", Time: "$.time", Body: "$.body"}, Kind: "sub_mail", GroupBy: "source"}
-			sub, err := h.subs.Create(ctx, subscriptions.CreateRequest{Connector: id, Source: id, Recipe: &recipe}, subscriptions.Actor{})
+			sub, err := h.Subscriptions().Create(ctx, subscriptions.CreateRequest{Connector: id, Source: id, Recipe: &recipe}, subscriptions.Actor{})
 			must(err)
 			subID = sub.ID
 			on := true
-			_, err = h.subs.Update(ctx, subID, subscriptions.Patch{Revision: sub.Revision, ToInbox: &on}, subscriptions.Actor{})
+			_, err = h.Subscriptions().Update(ctx, subID, subscriptions.Patch{Revision: sub.Revision, ToInbox: &on}, subscriptions.Actor{})
 			must(err)
 		}
 		clock.advance(time.Hour)
-		h.subs.RunDue(ctx)
-		_, runs, err := h.subs.Get(ctx, subID)
+		h.Subscriptions().RunDue(ctx)
+		_, runs, err := h.Subscriptions().Get(ctx, subID)
 		must(err)
 		if len(runs) == 0 || runs[0].New != want || runs[0].Count != 1 || runs[0].Error != nil {
 			t.Fatalf("subscription: %+v", runs)

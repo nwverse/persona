@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -38,7 +41,7 @@ func TestProjectionLateReadCannotRestoreUnlinkedRun(t *testing.T) {
 	if v := todoViewsNow(e)[id]; v.Section != assistantwire.TodoListSectionWorking {
 		t.Fatalf("linked run: %+v", v)
 	}
-	gen := e.s.todoViewGen()
+	gen := e.s.viewBook.Gen()
 	var unlinked projection.Class
 	e.f.mu.Lock()
 	e.f.afterList = map[string]func(){"box": func() {
@@ -53,8 +56,10 @@ func TestProjectionLateReadCannotRestoreUnlinkedRun(t *testing.T) {
 	if _, err := e.s.readTodoList(listHooked(t.Context()), false); err != nil {
 		t.Fatal(err)
 	}
-	if v := e.s.tview.listed[id].view; gen != e.s.todoViewGen() || v != unlinked {
-		t.Fatalf("an older projection restored the unlinked run: %+v", v)
+	var want projection.RevisionViews
+	want.Add(id, unlinked)
+	if got, _ := e.s.viewBook.Views(); gen != e.s.viewBook.Gen() || !reflect.DeepEqual(got, want) {
+		t.Fatalf("an older projection restored the unlinked run: %+v, want %+v", got, want)
 	}
 }
 
@@ -194,10 +199,10 @@ func TestProjectionReadsTheManagersWords(t *testing.T) {
 		{listedTodo{Todo: formatTodo(auto)}, assistantwire.TodoReasonClosedUnseen, "completed"},
 		{listedTodo{Todo: formatTodo(concern)}, assistantwire.TodoReasonRest, ""},
 		{listedTodo{Todo: formatTodo(deployed)}, assistantwire.TodoReasonFinishedUnseen, "deployed"},
-		{asked("decide", outcomeDecide, false), assistantwire.TodoReasonOwnerDecides, "decision"},
-		{asked("cannot", outcomeCannot, false), assistantwire.TodoReasonOwnerDecides, "cannot"},
-		{asked("done", outcomeDone, false), assistantwire.TodoReasonFinishedUnseen, "finished"},
-		{asked("briefing", outcomeDecide, true), assistantwire.TodoReasonCanWait, "decision_default"},
+		{asked("decide", acceptance.OutcomeDecide, false), assistantwire.TodoReasonOwnerDecides, "decision"},
+		{asked("cannot", acceptance.OutcomeCannot, false), assistantwire.TodoReasonOwnerDecides, "cannot"},
+		{asked("done", acceptance.OutcomeDone, false), assistantwire.TodoReasonFinishedUnseen, "finished"},
+		{asked("briefing", acceptance.OutcomeDecide, true), assistantwire.TodoReasonCanWait, "decision_default"},
 	}
 	for _, r := range rows {
 		v := projection.View(projectionFacts(r.row, nil, nil), now)
@@ -442,14 +447,9 @@ func TestProjectionAsksByTheRunsCard(t *testing.T) {
 			ExpiresAt: began.Add(time.Hour), Cwd: "/home/user/.persona/health", Questions: []proto.Question{{
 				Question: "Which clinic?", Options: []proto.QuestionOption{{Label: "The one by the station"}}}}},
 	}
-	e.s.fleet.mu.Lock()
-	if e.s.fleet.interactions == nil {
-		e.s.fleet.interactions = map[string]*pending{}
-	}
 	for _, c := range cards {
-		e.s.fleet.interactions[c.ID] = &pending{ix: c}
+		pendCard(e.s, cardbooktest.Card{Ix: c})
 	}
-	e.s.fleet.mu.Unlock()
 
 	runAsk := func(body []byte) assistantwire.OwnerAsk {
 		t.Helper()
@@ -477,17 +477,13 @@ func TestProjectionAsksByTheRunsCard(t *testing.T) {
 		}
 	}
 
-	e.s.fleet.mu.Lock()
-	delete(e.s.fleet.interactions, "ix_visa")
-	e.s.fleet.mu.Unlock()
+	e.s.fleet.cards.TakeID("ix_visa")
 	if a := runAsk(e.must("GET", "/api/v1/todos", "").Body.Bytes()); a.Kind != assistantwire.OwnerAskKindQuestion ||
 		a.Interaction != "ix_visa_q" || a.Risk != assistantwire.OwnerAskRiskOpen ||
 		a.Lockscreen != assistantwire.OwnerAskLockscreenOpenOnly {
 		t.Fatalf("the run's ask by a health conversation's question %+v", a)
 	}
-	e.s.fleet.mu.Lock()
-	delete(e.s.fleet.interactions, "ix_visa_q")
-	e.s.fleet.mu.Unlock()
+	e.s.fleet.cards.TakeID("ix_visa_q")
 	if a := runAsk(e.must("GET", "/api/v1/todos", "").Body.Bytes()); a.Kind != assistantwire.OwnerAskKindQuestion ||
 		a.Interaction != "" || a.Risk != assistantwire.OwnerAskRiskOpen {
 		t.Fatalf("the run's ask with its cards answered %+v", a)
@@ -574,15 +570,10 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 	)
 
 	// Mark s-held's pending card as delegating (held by supervisor).
-	e.s.fleet.mu.Lock()
-	if e.s.fleet.interactions == nil {
-		e.s.fleet.interactions = map[string]*pending{}
-	}
-	e.s.fleet.interactions["ix_compat_held"] = &pending{ix: proto.Interaction{
+	pendCard(e.s, cardbooktest.Card{Ix: proto.Interaction{
 		ID: "ix_compat_held", MachineID: "mac", SessionID: "s-held", Kind: proto.IxQuestion, ToolName: "AskUserQuestion", Delegating: true,
 		CreatedAt: recent, ExpiresAt: now.Add(time.Hour),
-	}}
-	e.s.fleet.mu.Unlock()
+	}})
 
 	lead := func(fns ...func(*Todo)) func(*Todo) {
 		return func(td *Todo) {
@@ -608,7 +599,7 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 	deadline := now.Add(24 * time.Hour)
 	reversible := true
 	options := []DecisionOption{{Label: "Option A", LeadsTo: "Fast"}, {Label: "Option B", LeadsTo: "Slow"}}
-	decisions := map[string]*acceptAsk{}
+	decisions := map[string]*acceptance.Ask{}
 	decision := func(title string, at time.Time, forBriefing bool) string {
 		id := e.task(title, lead(withAgent("mac", "s-idle-recent"), func(td *Todo) {
 			td.Supervision.State = reviewNeedsUser
@@ -617,8 +608,8 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 				Options: options, Deadline: &deadline, Reversible: &reversible,
 			}}
 		}))
-		decisions[id] = &acceptAsk{
-			Conclusion: true, Outcome: outcomeDecide, Reason: "Pick later", Recommend: "Option A", Options: options,
+		decisions[id] = &acceptance.Ask{
+			Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "Pick later", Recommend: "Option A", Options: options,
 			AskedAt: at, Deadline: deadline, Reversible: true, ForBriefing: forBriefing,
 		}
 		return id
@@ -680,9 +671,7 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 		td.PRURL = "https://github.com/example/app/pull/100"
 	}))
 
-	e.s.accept.mu.Lock()
-	e.s.accept.loaded, e.s.accept.asks = true, decisions
-	e.s.accept.mu.Unlock()
+	acceptancetest.PutAll(e.s.accept, decisions)
 
 	listed, err := e.s.listedTodos(ctx, false)
 	if err != nil {
@@ -772,15 +761,9 @@ func TestTodosWireBackwardCompatibilityContract(t *testing.T) {
 		UpdatedAt: asked,
 	}
 	e.s.todos.mu.Unlock()
-	e.s.accept.mu.Lock()
-	e.s.accept.loaded = true
-	if e.s.accept.asks == nil {
-		e.s.accept.asks = map[string]*acceptAsk{}
-	}
-	e.s.accept.asks[openRow.ID] = &acceptAsk{
-		Conclusion: true, Outcome: outcomeDecide, Reason: "Ship now?", Recommend: "Yes", AskedAt: asked,
-	}
-	e.s.accept.mu.Unlock()
+	acceptancetest.Put(e.s.accept, openRow.ID, acceptance.Ask{
+		Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "Ship now?", Recommend: "Yes", AskedAt: asked,
+	})
 
 	doneRow := e.create("Completed task")
 	e.s.todos.mu.Lock()

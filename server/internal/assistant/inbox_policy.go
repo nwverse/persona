@@ -29,7 +29,7 @@ var inboxReadOnlyPhoneTools = map[string]bool{
 	"phone_contacts_search": true, "phone_calendar_events": true, "phone_reminders_list": true,
 	"phone_location_current": true, "phone_location_search": true, "phone_maps_search_nearby": true, "phone_maps_route": true,
 	"phone_health_summary": true, "phone_workouts_recent": true, "phone_workout_detail": true,
-	"phone_health_types": true, "phone_health_samples": true, "phone_health_sources": true,
+	"phone_health_types": true, "phone_health_samples": true, "phone_health_sources": true, "phone_medications": true,
 	"phone_photos_recent": true, "phone_photo_get": true, "phone_photos_albums": true,
 	"phone_photos_contact_sheet": true, "phone_photos_review_status": true,
 	"phone_device_info": true, "phone_clipboard_get": true,
@@ -47,15 +47,7 @@ func (s *Service) inboxHasAgentSession(ctx context.Context, session string) (boo
 	if err := s.inboxReady(ctx); err != nil {
 		return false, err
 	}
-	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, it := range b.items {
-		if it != nil && it.Agent != nil && it.Agent.SessionID == session {
-			return true, nil
-		}
-	}
-	return false, nil
+	return s.inbox.HasAgentSession(session), nil
 }
 
 // isInboxModelCall uses the node's attested origin first, covering the window before assistant.send returns and the

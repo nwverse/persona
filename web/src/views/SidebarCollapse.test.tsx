@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // The sidebar folds (#2524): to a rail of icons with its button or ⌘⌥B / Ctrl+Alt+B (kept across reloads), and each of
 // its blocks under its title: Pages, Agents, and the groups inside Agents, each fold kept in this browser.
+import { showFullSidebar } from "../test/placed-entries";
 import { act } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
@@ -635,6 +636,7 @@ describe("the main conversation: Persona chats' first row, pinned (the owner, 20
   });
 
   it("stays on show however「Persona 对话」and Agents are folded", async () => {
+    await withAgent();
     await load();
     act(() => button("Persona 对话")!.click());
     act(() => button("Agents")!.click());
@@ -643,6 +645,7 @@ describe("the main conversation: Persona chats' first row, pinned (the owner, 20
   });
 
   it("is drawn while the first load is out, before the hub answers", async () => {
+    showFullSidebar(); // the rows below it: History, which starts hidden
     vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => {})));
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -28,10 +29,10 @@ type queuedMsg struct {
 	to string
 }
 
-// queuedSupervision yields the queued supervision messages with their signals, also ones on their way. b.mu is held.
-func (b *relayBook) queuedSupervision() iter.Seq2[queuedMsg, []superviseSignal] {
+// queuedSupervision yields the supervision messages in queues with their signals, also ones on their way.
+func queuedSupervision(queues map[string][]relayMsg) iter.Seq2[queuedMsg, []superviseSignal] {
 	return func(yield func(queuedMsg, []superviseSignal) bool) {
-		for to, queue := range b.st.Queue {
+		for to, queue := range queues {
 			for _, msg := range queue {
 				if signals, _ := decodeDigestSignals(msg.Signals); msg.Tool == superviseTool && !yield(queuedMsg{msg, to}, signals) {
 					return
@@ -41,22 +42,23 @@ func (b *relayBook) queuedSupervision() iter.Seq2[queuedMsg, []superviseSignal] 
 	}
 }
 
+// queuedConversations is the conversations a message waits for.
+func (s *Service) queuedConversations(ctx context.Context) (to []string) {
+	s.superviseOutbox().Read(ctx, func(queues map[string][]relayMsg, _ map[string]superviseSignal) {
+		to = slices.Collect(maps.Keys(queues))
+	})
+	return to
+}
+
 // Outside directions never appear in a session listing to drain a digest queued by an older manager.
 func (s *Service) recoverOutsideDirectionDigests(ctx context.Context) {
 	here := s.settings(ctx)
 	if here.Main == "" {
 		return
 	}
-	r := &s.relays
-	r.mu.Lock()
-	var queues []string
-	if s.relayLocked(ctx) {
-		queues = slices.Collect(maps.Keys(r.st.Queue))
-	}
-	r.mu.Unlock()
 	moved := false
-	for _, from := range queues {
-		d, _, _ := s.directionSnapshot(ctx, from)
+	for _, from := range s.queuedConversations(ctx) {
+		d, _, _ := s.directions().Snapshot(ctx, from)
 		if d.Outside != nil && from != here.Main && s.moveOutsideDirectionDigests(ctx, from, here.Main) {
 			moved = true
 		}
@@ -68,38 +70,14 @@ func (s *Service) recoverOutsideDirectionDigests(ctx context.Context) {
 
 // Move the queued messages in one checkpoint. Queue admission already acknowledged their fingerprints.
 func (s *Service) moveOutsideDirectionDigests(ctx context.Context, from, main string) bool {
-	r := &s.relays
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !s.relayLocked(ctx) || r.draining[from] {
-		return false
-	}
-	var moved, kept []relayMsg
-	for _, msg := range r.st.Queue[from] {
-		signals, structured := decodeDigestSignals(msg.Signals)
-		if msg.Tool != superviseTool || !structured || len(signals) == 0 || msg.Withdrawn || !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero() {
-			kept = append(kept, msg)
-			continue
-		}
+	moved, err := s.superviseOutbox().Move(ctx, from, main, func(msg relayMsg) (relayMsg, bool) {
 		msg.OnceID = "" // the delivery id includes its destination
-		moved = append(moved, msg)
-	}
-	if len(moved) == 0 {
-		return false
-	}
-	next := r.st
-	next.Queue = maps.Clone(r.st.Queue)
-	if len(kept) == 0 {
-		delete(next.Queue, from)
-	} else {
-		next.Queue[from] = kept
-	}
-	next.Queue[main] = append(slices.Clone(next.Queue[main]), moved...)
-	if _, err := s.commitRelayLocked(ctx, next); err != nil {
+		return msg, supervisequeue.Tells(superviseMail{}, msg)
+	})
+	if err != nil {
 		s.logf("supervise: could not move the outside direction's queue to main: %v", err)
-		return false
 	}
-	return true
+	return moved
 }
 
 // Keep the same rendering for initial dispatch and a queue that has waited while tasks changed.
@@ -129,8 +107,8 @@ func superviseSignalMeta(g superviseSignal) supervisequeue.SignalMeta {
 func relayMsgQueueMeta(m relayMsg) supervisequeue.QueueItemMeta {
 	return supervisequeue.DescribeQueueItem(m.QueuedAt, m.At, m.Depth, m.Urgent, m.DecisionAt)
 }
-func eligibleBacklogSupervision(to string, m relayMsg, doubted map[string]time.Time) ([]superviseSignal, bool) {
-	if m.Tool != superviseTool || m.Withdrawn || !m.TriedAt.IsZero() || !m.DoubtedAt.IsZero() || m.Looks != 0 || !m.LookAfter.IsZero() || m.DeliveryQueued || m.TodoDeliveryID != "" || !m.Due.IsZero() || !doubted[relayMsgID(to, m)].IsZero() {
+func eligibleBacklogSupervision(m relayMsg, inDoubt bool) ([]superviseSignal, bool) {
+	if m.Tool != superviseTool || m.Withdrawn || m.DecisionImageRefs != "" || !m.TriedAt.IsZero() || !m.DoubtedAt.IsZero() || m.Looks != 0 || !m.LookAfter.IsZero() || m.DeliveryQueued || m.TodoDeliveryID != "" || !m.Due.IsZero() || inDoubt {
 		return nil, false
 	}
 	signals, structured := decodeDigestSignals(m.Signals)
@@ -142,31 +120,21 @@ func eligibleBacklogSupervision(to string, m relayMsg, doubted map[string]time.T
 
 // recheckDigestTo honors explicit moves through the same policy as immediate dispatch. Otherwise it preserves
 func (s *Service) recheckDigestTo(ctx context.Context, cfg Settings, g superviseSignal) string {
+	t, ok := s.todoNow(g.Todo)
 	if g.TaskResultID != "" {
 		return g.To
 	}
-	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.assigned() {
+	if g.To != "" || t.Supervision.assigned() || s.independentFollowup(cfg, g) {
 		return s.digestTo(ctx, cfg, g)
 	}
-	if g.To != "" {
-		return s.digestTo(ctx, cfg, g)
+	if !ok || t.Supervision == nil || t.Supervision.Supervisor == "" || t.Supervision.Supervisor == cfg.Main || t.Supervision.state(t) == reviewNeedsUser && g.Kind != sigAllStopped {
+		return cfg.Main
 	}
 	switch g.Kind {
 	case sigEscalated, sigFailed, sigStarted, sigLeaderStuck, sigLeaderDown, sigStuckEscalated, sigDirectionIdle:
 		return cfg.Main
 	}
-	t, ok := s.todoNow(g.Todo)
-	if !ok || t.Supervision == nil {
-		return cfg.Main
-	}
-	lead := t.Supervision.Supervisor
-	if lead == "" || lead == cfg.Main {
-		return cfg.Main
-	}
-	if t.Supervision.state(t) == reviewNeedsUser && g.Kind != sigAllStopped {
-		return cfg.Main
-	}
-	return lead
+	return t.Supervision.Supervisor
 }
 
 // recheckDigestTarget resolves the delivery conversation for the supervisor preserved by recheckDigestTo.
@@ -220,27 +188,57 @@ func (s *Service) legacySupervisionAllStaleFor(ctx context.Context, cfg Settings
 	return true
 }
 func (s *Service) dropAnywhereSupervision(ctx context.Context, to string, msg relayMsg) bool {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	q := b.st.Queue[to]
-	index := slices.IndexFunc(q, func(m relayMsg) bool { return sameRelayValue(m, msg) })
-	if index < 0 || b.draining[to] || b.replacingLocked(to) {
-		return false
+	return s.superviseOutbox().Revise(ctx, to, false, &digestRevision{s: s, to: to, msg: msg, anywhere: true})
+}
+
+// digestRevision is queued supervision message msg as its signals stand now (relay.Revision): next stays for to, moved
+// goes to the supervisors its other signals have now, and deferred waits in the outbox.
+type digestRevision struct {
+	s                   *Service
+	to                  string
+	msg                 relayMsg
+	next                *relayMsg // nil: nothing of it stays
+	absorbed            []relayMsg
+	anywhere, untouched bool // msg need not be the first; it may only be split while nobody tried it
+	rewords             bool // it was tried, and next is not what was sent
+	moved               map[string]relayMsg
+	signals             map[string][]superviseSignal
+	deferred            []superviseSignal
+	frozen              bool // that is why nothing was changed
+}
+
+func (r *digestRevision) Find(queue []relayMsg) (rest []relayMsg, at int, ok bool) {
+	rest, at, ok = supervisequeue.Locate(queue, r.msg, r.absorbed, r.anywhere, sameRelayValue)
+	if ok && len(r.deferred) > 0 && r.s.relays.tries.InDoubt(relayMsgID(r.to, r.msg)) {
+		return rest, at, false
 	}
-	state := b.st
-	state.Queue = maps.Clone(b.st.Queue)
-	if state.Queue[to] = slices.Delete(slices.Clone(q), index, index+1); len(state.Queue[to]) == 0 {
-		delete(state.Queue, to)
+	if ok && r.untouched {
+		_, ok = eligibleBacklogSupervision(r.msg, r.s.relays.tries.InDoubt(relayMsgID(r.to, r.msg)))
 	}
-	if _, err := s.commitRelayLocked(ctx, state); err != nil {
-		return false
+	r.frozen = ok && r.rewords // a tried send keeps its identity while signals still belong to to
+	return rest, at, ok && !r.frozen
+}
+
+func (r *digestRevision) Left() (relayMsg, bool) {
+	if r.next == nil {
+		return relayMsg{}, false
 	}
-	delete(b.doubted, relayMsgID(to, msg))
-	if len(b.st.Queue[to]) == 0 {
-		b.clearRetryLocked(to)
-	}
-	return true
+	return *r.next, true
+}
+
+func (r *digestRevision) Moved(queues map[string][]relayMsg, pending map[string]superviseSignal) (_ map[string]relayMsg, ok bool) {
+	r.moved, ok = supervisequeue.Undelivered(r.moved, r.signals, func(to string, g superviseSignal) bool {
+		return r.s.relays.deliveredSupervise.Has(to, supervisequeue.SignalKey(g.id(), g.Key)) || supervisionQueueHasSignal(queues[to], pending, nil, to, g)
+	})
+	return r.moved, ok
+}
+
+// Enter leaves every deferred signal in the durable outbox: a crash after the rewrite must not lose it.
+func (r *digestRevision) Enter(pending map[string]superviseSignal) bool {
+	next, deferred := supervisequeue.WithDeferred(pending, r.deferred, superviseSignal.id, superviseSignal.over)
+	maps.Copy(pending, next)
+	r.deferred = deferred
+	return len(deferred) > 0
 }
 
 func digestSignalKeys(raw string) []string {
@@ -332,15 +330,16 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 	var backlogMeta supervisequeue.BacklogMeta
 	var compactStats supervisequeue.Stats
 	if merged != nil && !tried {
-		b := &s.relays
-		b.mu.Lock()
-		if q := b.st.Queue[to]; len(q) > 0 && sameRelayValue(q[0], msg) {
-			if compacted, abs, meta, stats := supervisequeue.CollectBacklog(q, func(m relayMsg) ([]superviseSignal, bool) { return eligibleBacklogSupervision(to, m, b.doubted) }, relayMsgQueueMeta, superviseSignalMeta, mergeTwoSignals); len(compacted) > 0 {
-				signals, absorbed, backlogMeta, compactStats = compacted, abs, meta, stats
-				*merged = len(absorbed) > 0
+		s.superviseOutbox().Read(ctx, func(queues map[string][]relayMsg, _ map[string]superviseSignal) {
+			if q := queues[to]; len(q) > 0 && sameRelayValue(q[0], msg) {
+				if compacted, abs, meta, stats := supervisequeue.CollectBacklog(q, func(m relayMsg) ([]superviseSignal, bool) {
+					return eligibleBacklogSupervision(m, s.relays.tries.InDoubt(relayMsgID(to, m)))
+				}, relayMsgQueueMeta, superviseSignalMeta, mergeTwoSignals); len(compacted) > 0 {
+					signals, absorbed, backlogMeta, compactStats = compacted, abs, meta, stats
+					*merged = len(absorbed) > 0
+				}
 			}
-		}
-		b.mu.Unlock()
+		})
 	}
 	var deferred []superviseSignal
 	if !tried {
@@ -431,7 +430,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 				}
 			}
 			e, ok, retry = s.digestEntryRecheck(ctx, g, web, tried) // retry: an Inbox item or wake whose task's PR roles are unread now
-			retry = retry || !ok && g.Kind == sigAsk && s.hasInFlightWakeAsk(g.Todo, g.To)
+			retry = retry || !ok && g.Kind == sigAsk && s.fleet.cards.WakeInFlight(g.Todo, g.To)
 		}
 		if retry {
 			return msg, false, true, false
@@ -452,6 +451,11 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 						continue
 					}
 				}
+			}
+			// Unsent legacy Main notices need the same cold start and grant as a fresh digest.
+			if !tried && !msg.DeliveryQueued && to == here.Main && s.independentFollowup(here, g) {
+				deferred = append(deferred, g)
+				continue
 			}
 			target := s.queuedDigestTarget(ctx, here, to, msg, g)
 			if target == "" {
@@ -485,26 +489,9 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 			return msg, true, false, false
 		}
 		if len(absorbed) > 0 {
-			b := &s.relays
-			b.mu.Lock()
-			q := b.st.Queue[to]
-			if len(q) == 0 || !sameRelayValue(q[0], msg) {
-				b.mu.Unlock()
+			if !s.superviseOutbox().Revise(ctx, to, true, &digestRevision{s: s, to: to, msg: msg, next: &msg, absorbed: absorbed}) {
 				return msg, false, true, false
 			}
-			remaining, ok := supervisequeue.RemoveAbsorbed(q, absorbed, sameRelayValue)
-			if !ok {
-				b.mu.Unlock()
-				return msg, false, true, false
-			}
-			state := b.st
-			state.Queue = maps.Clone(b.st.Queue)
-			state.Queue[to] = remaining
-			if _, err := s.commitRelayLocked(ctx, state); err != nil {
-				b.mu.Unlock()
-				return msg, false, true, false
-			}
-			b.mu.Unlock()
 			s.logf("supervise: pruned %d stale queued digest(s) for %s (%d duplicate, %d superseded)", len(absorbed)+1, short(to), compactStats.FoldedDuplicates(), compactStats.PrunedSuperseded())
 		}
 		return msg, true, false, false
@@ -512,6 +499,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 	next := msg
 	next.OnceID = relayMsgID(to, msg)
 	next.Signals = encodeDigestSignals(groups[to])
+	next.DecisionImageRefs = taskapp.EncodeSignalImageRefs(groups[to], func(g superviseSignal) (string, string) { return g.Todo, g.DecisionImageAskKey })
 	if len(groups[to]) > 0 {
 		next.Text = s.renderQueuedDigest(ctx, to, entries[to], prompts.IsSuperviseRound(msg.Text))
 		next.Urgent = anyDecision(groups[to])
@@ -534,17 +522,18 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		}
 	}
 	// Render before taking the queue lock: rendering may read other service state.
-	b := &s.relays
 	moved := map[string]relayMsg{}
 	movedSignals := map[string][]superviseSignal{}
 	for target, list := range groups {
 		if target == to {
 			continue
 		}
-		b.mu.Lock()
-		targetQueue, pendingSnap := slices.Clone(b.st.Queue[target]), maps.Clone(b.st.SupervisePending)
-		deliveredSnap := b.deliveredSupervise.Snapshot(target)
-		b.mu.Unlock()
+		var targetQueue []relayMsg
+		var pendingSnap map[string]superviseSignal
+		var deliveredSnap map[string]time.Time
+		s.superviseOutbox().Read(ctx, func(queues map[string][]relayMsg, pending map[string]superviseSignal) {
+			targetQueue, pendingSnap, deliveredSnap = slices.Clone(queues[target]), maps.Clone(pending), s.relays.deliveredSupervise.Snapshot(target)
+		})
 		s.supervise.mu.Lock()
 		livePending := maps.Clone(s.supervise.pending)
 		s.supervise.mu.Unlock()
@@ -553,7 +542,8 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		for i, g := range list {
 			gm := g
 			gm.To = target
-			if gm.Kind == sigReview && gm.Recipient != "" && gm.Recipient != target {
+			if gm.Recipient != "" && gm.Recipient != target && (gm.Kind == sigReview ||
+				gm.Kind == sigFailed && target == here.BackgroundSupervisor && s.independentFollowup(here, g)) {
 				gm.Recipient = target
 			}
 			if _, already := deliveredSnap[supervisequeue.SignalKey(gm.id(), gm.Key)]; already ||
@@ -572,120 +562,40 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		m.clearAttemptState()
 		m.Text = s.renderQueuedDigest(ctx, target, filteredEntries)
 		m.Signals, m.Urgent = encodeDigestSignals(filtered), anyDecision(filtered)
+		m.DecisionImageRefs = taskapp.EncodeSignalImageRefs(filtered, func(g superviseSignal) (string, string) { return g.Todo, g.DecisionImageAskKey })
 		moved[target], movedSignals[target] = m, filtered
 	}
-	b.mu.Lock()
-	q := b.st.Queue[to]
-	index := 0
-	if anywhere {
-		index = slices.IndexFunc(q, func(m relayMsg) bool { return sameRelayValue(m, msg) })
-		if index < 0 || b.draining[to] || b.replacingLocked(to) {
-			b.mu.Unlock()
-			return msg, false, true, false
-		}
-	} else if len(q) == 0 || !sameRelayValue(q[0], msg) {
-		b.mu.Unlock()
-		return msg, false, true, false
-	}
-	if len(unresolved) > 0 {
-		if _, eligible := eligibleBacklogSupervision(to, msg, b.doubted); !eligible {
-			b.mu.Unlock()
-			return msg, false, true, false
-		}
-	}
-	if len(absorbed) > 0 {
-		remaining, ok := supervisequeue.RemoveAbsorbed(q, absorbed, sameRelayValue)
-		if !ok {
-			b.mu.Unlock()
-			return msg, false, true, false
-		}
-		q = remaining
-	}
-	// Do not change the identity of a tried send while signals still belong to to. When zero signals remain
-	if tried && len(groups[to]) > 0 && (next.Text != msg.Text || len(groups) > 1) {
-		b.mu.Unlock()
-		return msg, false, true, true
-	}
-	state := b.st
-	state.Queue = maps.Clone(b.st.Queue)
-	var appendedTargets []string
-	for target, m := range moved {
-		dupCount := 0
-		for _, g := range movedSignals[target] {
-			if b.deliveredSupervise.Has(target, supervisequeue.SignalKey(g.id(), g.Key)) || supervisionQueueHasSignal(state.Queue[target], state.SupervisePending, nil, target, g) {
-				dupCount++
-			}
-		}
-		if dupCount == len(movedSignals[target]) {
-			continue
-		}
-		if dupCount > 0 {
-			b.mu.Unlock()
-			return msg, false, true, false
-		}
-		state.Queue[target] = append(slices.Clone(state.Queue[target]), m)
-		appendedTargets = append(appendedTargets, target)
-	}
+	rev := &digestRevision{s: s, to: to, msg: msg, absorbed: absorbed, anywhere: anywhere, untouched: len(unresolved) > 0, moved: moved, signals: movedSignals, deferred: deferred}
 	if len(groups[to]) > 0 {
-		state.Queue[to] = slices.Clone(q)
-		state.Queue[to][index] = next
-	} else {
-		state.Queue[to] = slices.Delete(slices.Clone(q), index, index+1)
-		if len(state.Queue[to]) == 0 {
-			delete(state.Queue, to)
-		}
+		rev.next, rev.rewords = &next, tried && (next.Text != msg.Text || len(groups) > 1)
 	}
-	// A crash after the rewrite must leave every deferred signal in the durable outbox.
-	state.SupervisePending, deferred = supervisequeue.WithDeferred(state.SupervisePending, deferred, superviseSignal.id, superviseSignal.over)
-	// Save moves and the corresponding source removal together, before anything can send the new payload.
-	if _, err := s.commitRelayLocked(ctx, state); err != nil {
-		b.mu.Unlock()
-		return msg, false, true, false
+	// Moves, the rewritten source and the deferred signals are saved together, before anything can send the new payload.
+	if !s.superviseOutbox().Revise(ctx, to, !anywhere, rev) {
+		return msg, false, true, rev.frozen
 	}
-	if len(groups[to]) == 0 {
-		delete(b.doubted, relayMsgID(to, msg))
-		if len(b.st.Queue[to]) == 0 {
-			b.clearRetryLocked(to)
-		}
-	}
-	b.mu.Unlock()
 	if compactStats.Changed() {
 		s.logf("supervise: compacted %d queued digest(s) for %s (%d duplicate, %d superseded)", compactStats.AbsorbedMessages()+1, short(to), compactStats.FoldedDuplicates(), compactStats.PrunedSuperseded())
 	}
-	if len(appendedTargets) > 0 || (len(groups[to]) == 0 && anywhere) {
+	if len(rev.moved) > 0 || (len(groups[to]) == 0 && anywhere) {
 		s.publish(ctx)
 	}
-	s.restoreDrainedWakeSignals(ctx, deferred, web, now)
+	s.restoreDrainedWakeSignals(ctx, rev.deferred, web, now)
 	return next, len(groups[to]) == 0, false, false
 }
 func (s *Service) recheckSupervisionWhere(ctx context.Context, convs []string, match func(relayMsg) bool) {
-	b := &s.relays
-	b.mu.Lock()
-	if !s.relayLocked(ctx) {
-		b.mu.Unlock()
-		return
-	}
 	var candidates []staleSupervisorRelay
-	scan := func(to string) {
-		if b.draining[to] || b.replacingLocked(to) {
-			return
-		}
-		for _, m := range b.st.Queue[to] {
-			if m.Tool == superviseTool && !m.Withdrawn && match(m) {
-				candidates = append(candidates, staleSupervisorRelay{to: to, msg: m})
+	s.superviseOutbox().Read(ctx, func(queues map[string][]relayMsg, _ map[string]superviseSignal) {
+		for to, queue := range queues {
+			if convs != nil && !slices.Contains(convs, to) || (relayQueues{s}).Held(to) {
+				continue
+			}
+			for _, m := range queue {
+				if m.Tool == superviseTool && !m.Withdrawn && match(m) {
+					candidates = append(candidates, staleSupervisorRelay{to: to, msg: m})
+				}
 			}
 		}
-	}
-	if convs == nil {
-		for to := range b.st.Queue {
-			scan(to)
-		}
-	} else {
-		for _, to := range convs {
-			scan(to)
-		}
-	}
-	b.mu.Unlock()
+	})
 	for _, c := range candidates {
 		s.recheckQueuedDigestAt(ctx, c.to, c.msg, true, nil)
 	}
@@ -735,29 +645,36 @@ func (s *Service) queuedDigestSignals(to string) []superviseSignal {
 	s.supervise.mu.Lock()
 	legacy := slices.Clone(s.supervise.queued[to])
 	s.supervise.mu.Unlock()
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
-		return nil
-	}
-	for i, msg := range b.st.Queue[to] {
-		if msg.Tool != superviseTool || i == 0 && b.draining[to] { // on its way: replaceQueuedSupervise leaves it too
-			continue
+	var waiting []superviseSignal
+	s.superviseOutbox().Read(context.Background(), func(queues map[string][]relayMsg, _ map[string]superviseSignal) {
+		for i, msg := range queues[to] {
+			if msg.Tool != superviseTool || i == 0 && (relayQueues{s}).Sending(to) { // on its way: replaceQueuedSupervise leaves it too
+				continue
+			}
+			if waiting = legacy; msg.Signals != "" {
+				waiting, _ = decodeDigestSignals(msg.Signals)
+			}
+			return
 		}
-		if msg.Signals != "" {
-			list, _ := decodeDigestSignals(msg.Signals)
-			return list
-		}
-		return legacy
-	}
-	return nil
+	})
+	return waiting
 }
 
 // noteToldSignals keeps what supervision message msg told, for raiseRewound: without the words, which may be what the model refused.
 func (s *Service) noteToldSignals(ctx context.Context, to string, msg relayMsg, signals []superviseSignal) {
 	told := map[string]json.RawMessage{}
+	relayID := relayMsgID(to, msg)
 	for _, g := range signals {
+		if g.Kind == sigFailed && !g.Remedying && s.isBackground(ctx, to) && s.independentFollowup(s.settings(ctx), g) {
+			if t, ok := s.todoNow(g.Todo); ok && t.failedStart() && !t.DoneAt.After(g.failedGeneration()) {
+				if g.To == to {
+					s.rememberLegacyBackground(to, []superviseSignal{g})
+				}
+				s.supervise.mu.Lock()
+				s.supervise.retryReceipts.Record(to, relayID, g.Todo, *t.DoneAt)
+				s.supervise.mu.Unlock()
+			}
+		}
 		g.Detail, g.Ask, g.DriftCheck, g.ExternalSource, g.BreakerNote, g.TaskResultID = "", "", "", "", "", ""
 		g.Evidence, g.Cards, g.Decision, g.Breaker, g.Deliveries, g.Rewound, g.Untold = nil, nil, nil, nil, nil, time.Time{}, false
 		if in := g.Inbox; in != nil {
@@ -765,7 +682,7 @@ func (s *Service) noteToldSignals(ctx context.Context, to string, msg relayMsg, 
 		}
 		told[g.own()], _ = json.Marshal(g) // one Agent's does not take the place of another's
 	}
-	s.logicalHistory().NoteTold(ctx, to, relayMsgID(to, msg), cmp.Or(msg.TriedAt, msg.At), told)
+	s.logicalHistory().NoteTold(ctx, to, relayID, cmp.Or(msg.TriedAt, msg.At), told)
 }
 
 // raiseRewound raises signal raw again: a rewind took out the message that told it. While one of its task and kind waits anywhere, it
@@ -782,14 +699,13 @@ func (s *Service) raiseRewound(ctx context.Context, _ string, raw json.RawMessag
 		return false
 	}
 	s.restoreSupervisePending(ctx)
-	r := &s.relays
-	r.mu.Lock()
-	loaded := s.relayLocked(ctx)
-	_, waits := r.st.SupervisePending[g.id()]
-	for _, signals := range r.queuedSupervision() {
-		waits = waits || slices.ContainsFunc(signals, func(q superviseSignal) bool { return q.id() == g.id() })
-	}
-	r.mu.Unlock()
+	waits := false
+	loaded := s.superviseOutbox().Read(ctx, func(queues map[string][]relayMsg, pending map[string]superviseSignal) {
+		_, waits = pending[g.id()]
+		for _, signals := range queuedSupervision(queues) {
+			waits = waits || slices.ContainsFunc(signals, func(q superviseSignal) bool { return q.id() == g.id() })
+		}
+	})
 	return loaded && !waits && s.signalReplacing(nil, g)
 }
 

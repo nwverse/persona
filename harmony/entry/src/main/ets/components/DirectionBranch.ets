@@ -40,11 +40,7 @@ export struct DirectionBranchControl {
   @Local private env: NativeEnvironment = nativeEnvironment;
 
   private hasVisibleChildren(): boolean {
-    if (!directionHasChildren(this.node)) return false;
-    if ((this.node?.tasks || []).length > 0) return true;
-    if (!this.excludePinned.length) return true;
-    return (this.node?.sessions || []).some((session: DirectionFiledSession) =>
-      !matchesConversationPin(this.excludePinned, session.session_id, session.machine_id));
+    return directionHasChildren(this.node);
   }
 
   build() {
@@ -56,8 +52,9 @@ export struct DirectionBranchControl {
           chevronSize: Tokens.cappedFontVp('label', this.env.fontScale, this.env.isCompactSlab)
         })
       }
-      .width(Tokens.controlTouch)
+      .width(32)
       .height(Tokens.controlTouch)
+      .responseRegion({ x: -6, y: 0, width: 44, height: Tokens.controlTouch })
       .padding(0)
       .backgroundColor(Color.Transparent)
       .accessibilityText([this.node?.name || tr(this.node?.secretary ? 'main_chat' : 'phone_new_chat_title'),

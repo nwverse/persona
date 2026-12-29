@@ -296,6 +296,31 @@ func (c *Component) StartRefused(ctx context.Context, machine, launcher string, 
 	}
 }
 
+// InvalidateMachine drops cached Claude Code version, sign-in status and launcher inventory
+// for machine (all machines when empty), and clears any remembered claude_missing start refusal
+// on that machine so the next Assess re-probes immediately (for example, right after an
+// allowlisted agent CLI finishes installing).
+func (c *Component) InvalidateMachine(ctx context.Context, machine string) {
+	b := &c.ready
+	b.mu.Lock()
+	if machine == "" {
+		b.claude = nil
+		b.auth = nil
+	} else {
+		delete(b.claude, machine)
+		for target := range b.auth {
+			if target.machine == machine {
+				delete(b.auth, target)
+			}
+		}
+	}
+	b.mu.Unlock()
+	c.host.Models().InvalidateLauncherListCache(machine)
+	if cur := c.RecordNow(ctx).Start; cur != nil && (machine == "" || cur.Machine == machine) && cur.Code == proto.CodeClaudeMissing {
+		c.clearStart(ctx, *cur)
+	}
+}
+
 // clearStart forgets the remembered refusal st (when it is still the one kept).
 func (c *Component) clearStart(ctx context.Context, st readinessStart) {
 	if err := c.Update(ctx, func(r *Record) {
@@ -378,7 +403,7 @@ func (c *Component) Assess(ctx context.Context, probe bool, wait time.Duration) 
 		computer = c.readinessStep(lang, StepComputer, StepTodo, proto.CodeMachinePending, d.Name, launcher, "confirm_computer")
 	case !has:
 		computer = c.readinessStep(lang, StepComputer, StepTodo, proto.CodeNoMachine, "", launcher, "add_computer")
-	case !d.Online && !d.Reachable:
+	case !d.Online && !d.Reachable && !d.StatusTimedOut:
 		computer = c.readinessStep(lang, StepComputer, StepProblem, CodeNodeUnreachable, d.Name, launcher, "wake_computer")
 	case !d.Online: // reachable but not online (e.g. reconnecting or handing over): never misreport launcher_missing
 		computer = c.readinessStep(lang, StepComputer, StepChecking, CodeNodeReconnecting, d.Name, launcher, "")
@@ -1031,7 +1056,7 @@ func (c *Component) readinessLauncher(ctx context.Context, machine, launcher str
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	list, _, known, err := c.host.Models().MachineLaunchersOn(cctx, machine, "")
+	list, _, known, err := c.host.Models().MachineLaunchersOn(models.WithUnhidden(cctx, launcher), machine, "")
 	if err != nil {
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			// The caller's short readiness wait budget (e.g. Quick's WaitWarm) expired

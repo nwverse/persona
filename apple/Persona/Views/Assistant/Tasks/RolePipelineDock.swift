@@ -262,9 +262,13 @@ nonisolated enum RolePipelineDockLogic {
         conversation: String,
         isMain: Bool,
         manager: String?,
-        handedOut: Set<String> = []
+        handedOut: Set<String> = [],
+        shown: AssistantLists.Shown? = nil
     ) -> Bool {
         guard todo.rolePipeline != nil else { return false }
+        if let shown, !shown.owns(todo.manager) {
+            return false
+        }
         if let manager, !manager.isEmpty, let owner = todo.manager, !owner.isEmpty, owner != manager {
             return false
         }
@@ -304,12 +308,13 @@ nonisolated enum RolePipelineDockLogic {
         deferredDecisions: Set<String> = [],
         canWaitIDs: Set<String> = [],
         handedOut: Set<String> = [],
+        shown: AssistantLists.Shown? = nil,
         statusOf: (TodoItem) -> AssistantEntries.Status? = { _ in nil }
     ) -> [RolePipelineDockItem] {
         todos.compactMap { todo -> RolePipelineDockItem? in
             guard let summary = todo.rolePipeline else { return nil }
             guard belongsToConversation(todo, conversation: conversation, isMain: isMain, manager: manager,
-                                       handedOut: handedOut) else {
+                                       handedOut: handedOut, shown: shown) else {
                 return nil
             }
             let state = effectiveState(summary)
@@ -342,12 +347,13 @@ nonisolated enum RolePipelineDockLogic {
         conversation: String,
         isMain: Bool,
         manager: String?,
-        handedOut: Set<String> = []
+        handedOut: Set<String> = [],
+        shown: AssistantLists.Shown? = nil
     ) -> Int {
         todos.reduce(into: 0) { count, todo in
             guard todo.rolePipeline != nil, visibleInDock(todo) else { return }
             if belongsToConversation(todo, conversation: conversation, isMain: isMain, manager: manager,
-                                     handedOut: handedOut) {
+                                     handedOut: handedOut, shown: shown) {
                 count += 1
             }
         }
@@ -362,10 +368,11 @@ nonisolated enum RolePipelineDockLogic {
         deferredDecisions: Set<String> = [],
         canWaitIDs: Set<String> = [],
         handedOut: Set<String> = [],
+        shown: AssistantLists.Shown? = nil,
         statusOf: (TodoItem) -> AssistantEntries.Status? = { _ in nil }
     ) -> Int {
         visiblePipelines(todos: todos, conversation: conversation, isMain: isMain, manager: manager,
-                         deferredDecisions: deferredDecisions, canWaitIDs: canWaitIDs, handedOut: handedOut, statusOf: statusOf)
+                         deferredDecisions: deferredDecisions, canWaitIDs: canWaitIDs, handedOut: handedOut, shown: shown, statusOf: statusOf)
             .filter { needsOwner($0) }.count
     }
 
@@ -773,48 +780,6 @@ struct RolePipelineTechnicalDetails: View {
     }
 }
 
-/// Wraps recovery and action buttons onto as many rows as the card needs, so no action is clipped off the card edge.
-struct RolePipelineFlowLayout: Layout {
-    var spacing: CGFloat = Theme.Space.xs
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var usedWidth: CGFloat = 0
-        for view in subviews {
-            let size = view.sizeThatFits(.unspecified)
-            if x > 0 && x + size.width > maxWidth {
-                x = 0
-                y += rowHeight + spacing
-                rowHeight = 0
-            }
-            x += size.width + spacing
-            usedWidth = max(usedWidth, x - spacing)
-            rowHeight = max(rowHeight, size.height)
-        }
-        return CGSize(width: min(usedWidth, maxWidth), height: y + rowHeight)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX
-        var y = bounds.minY
-        var rowHeight: CGFloat = 0
-        for view in subviews {
-            let size = view.sizeThatFits(.unspecified)
-            if x > bounds.minX && x + size.width > bounds.maxX {
-                x = bounds.minX
-                y += rowHeight + spacing
-                rowHeight = 0
-            }
-            view.place(at: CGPoint(x: x, y: y), anchor: .topLeading, proposal: ProposedViewSize(width: size.width, height: size.height))
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
-        }
-    }
-}
-
 /// Buttons for the server's suggested_actions only. `skip_review` asks for a second confirmation at the card level.
 struct RolePipelineRecoveryButtons: View {
     var summary: RolePipelineSummary
@@ -825,7 +790,7 @@ struct RolePipelineRecoveryButtons: View {
     var body: some View {
         let actions = RolePipelineDockLogic.suggestedActions(summary)
         if !actions.isEmpty {
-            RolePipelineFlowLayout(spacing: Theme.Space.xs) {
+            FlowLayoutRow(spacing: Theme.Space.xs) {
                 if !compact {
                     Text(String(localized: "Recovery actions"))
                         .font(Theme.Font.label)
@@ -1062,7 +1027,7 @@ struct MainPipelineDockCard: View {
                     requestRecover(item.todo, action)
                 }
             }
-            RolePipelineFlowLayout(spacing: Theme.Space.s) {
+            FlowLayoutRow(spacing: Theme.Space.s) {
                 Button {
                     Haptics.tap()
                     onOpenTask(item.id)

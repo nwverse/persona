@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -123,7 +124,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 
 	t.Run("stale_p0_deadlock_done_when_refresh_estimate_refused_and_done_evidence_closure", func(t *testing.T) {
 		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []investigationFinding{p0Finding})
-		briefBefore, ok := s.briefOfTodo(todo.ID)
+		briefBefore, ok := s.tbriefs.OfTodo(s, todo.ID)
 		if !ok || briefBefore.EstimateDueAt.IsZero() {
 			t.Fatalf("expected automatic estimate on planned investigation task, got ok=%v brief=%+v", ok, briefBefore)
 		}
@@ -280,7 +281,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 				if got := briefLogLen(s, todo.ID); got != logBefore {
 					t.Fatalf("brief was mutated despite refusal: %d -> %d", logBefore, got)
 				}
-				briefNow, _ := s.briefOfTodo(todo.ID)
+				briefNow, _ := s.tbriefs.OfTodo(s, todo.ID)
 				if briefNow.ExpectNow != briefBefore.ExpectNow || !briefNow.EstimateDueAt.Equal(briefBefore.EstimateDueAt) {
 					t.Fatalf("estimate mutated despite refusal: before=(%d,%v) after=(%d,%v)",
 						briefBefore.ExpectNow, briefBefore.EstimateDueAt, briefNow.ExpectNow, briefNow.EstimateDueAt)
@@ -301,7 +302,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 		if !strings.Contains(res, "estimate_due preserved") {
 			t.Fatalf("expected reply to confirm estimate_due preserved, got: %s", res)
 		}
-		briefAfter, _ := s.briefOfTodo(todo.ID)
+		briefAfter, _ := s.tbriefs.OfTodo(s, todo.ID)
 		if briefAfter.ExpectNow != briefBefore.ExpectNow ||
 			!briefAfter.EstimateClockAt.Equal(briefBefore.EstimateClockAt) ||
 			!briefAfter.EstimateDueAt.Equal(briefBefore.EstimateDueAt) {
@@ -561,7 +562,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 
 	t.Run("legacy_nil_pending_since_cannot_bypass_12648_in_two_steps", func(t *testing.T) {
 		s, _, todo, _ := syntheticInvestigationDeadlockTask(t, nil, true, []investigationFinding{p0Finding})
-		briefBefore, ok := s.briefOfTodo(todo.ID)
+		briefBefore, ok := s.tbriefs.OfTodo(s, todo.ID)
 		if !ok || briefBefore.EstimateDueAt.IsZero() {
 			t.Fatalf("expected automatic estimate on planned investigation task, got ok=%v brief=%+v", ok, briefBefore)
 		}
@@ -586,7 +587,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 		if afterStep1.PendingSince == nil || !afterStep1.PendingSince.Equal(aged) {
 			t.Fatalf("PendingSince was not anchored to prior aged UpdatedAt: got=%v want=%v", afterStep1.PendingSince, aged)
 		}
-		briefAfterStep1, _ := s.briefOfTodo(todo.ID)
+		briefAfterStep1, _ := s.tbriefs.OfTodo(s, todo.ID)
 		if briefAfterStep1.ExpectNow != briefBefore.ExpectNow || !briefAfterStep1.EstimateDueAt.Equal(briefBefore.EstimateDueAt) {
 			t.Fatalf("step 1 mutated estimate: before=(%d,%v) after=(%d,%v)",
 				briefBefore.ExpectNow, briefBefore.EstimateDueAt, briefAfterStep1.ExpectNow, briefAfterStep1.EstimateDueAt)
@@ -625,7 +626,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 				if got := briefLogLen(s, todo.ID); got != logAfterStep1 {
 					t.Fatalf("step 2 mutated brief despite refusal: %d -> %d", logAfterStep1, got)
 				}
-				briefNow, _ := s.briefOfTodo(todo.ID)
+				briefNow, _ := s.tbriefs.OfTodo(s, todo.ID)
 				if briefNow.ExpectNow != briefBefore.ExpectNow || !briefNow.EstimateDueAt.Equal(briefBefore.EstimateDueAt) {
 					t.Fatalf("step 2 mutated estimate despite refusal: before=(%d,%v) after=(%d,%v)",
 						briefBefore.ExpectNow, briefBefore.EstimateDueAt, briefNow.ExpectNow, briefNow.EstimateDueAt)
@@ -1237,8 +1238,8 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		if reversibleSettingAutoApproved(maxReworkRoundsKey) {
 			t.Fatal("assistant.max_rework_rounds must not be auto-approved")
 		}
-		if got := settingTitles[maxReworkRoundsKey]; got != "title_max_rework_rounds" {
-			t.Fatalf("settingTitles[%q] = %q, want title_max_rework_rounds", maxReworkRoundsKey, got)
+		if got := settings.CardTitleKey(maxReworkRoundsKey); got != "title_max_rework_rounds" {
+			t.Fatalf("settings.CardTitleKey(%q) = %q, want title_max_rework_rounds", maxReworkRoundsKey, got)
 		}
 		yes := true
 		f := newFakeHub().withMachine()

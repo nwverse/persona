@@ -132,6 +132,33 @@ struct RolePipelineDockTests {
         #expect(lingerVisible.contains { $0.id == "t8" })
     }
 
+    @Test func shownManagerExcludesUnstampedDefaultPipelinesFromSecondaryManager() throws {
+        let rosterJSON = #"""
+        {"default":"assistant","managers":[
+          {"id":"assistant","name":"Primary","online":true,"default":true,"builtin":true},
+          {"id":"m-second","name":"Secondary","online":true}]}
+        """#
+        let roster = ManagerRoster(try JSON.decoder.decode(APIClient.ManagerList.self, from: Data(rosterJSON.utf8)))
+        let primaryStamped = TodoItem(id: "t-def", title: "Default", origin: "main", manager: "assistant", rolePipeline: Self.makeSummary())
+        let primaryUnstamped = TodoItem(id: "t-unstamped", title: "Legacy default", origin: "main", manager: nil, rolePipeline: Self.makeSummary())
+        let secondary = TodoItem(id: "t-sec", title: "Secondary", origin: "main", manager: "m-second", rolePipeline: Self.makeSummary())
+        let all = [primaryStamped, primaryUnstamped, secondary]
+
+        let secondShown = AssistantLists.Shown(roster: roster, manager: "m-second")
+        #expect(!RolePipelineDockLogic.belongsToConversation(primaryUnstamped, conversation: "main", isMain: true,
+                                                              manager: "m-second", shown: secondShown))
+        #expect(RolePipelineDockLogic.visiblePipelines(todos: all, conversation: "main", isMain: true,
+                                                       manager: "m-second", shown: secondShown).map(\.id) == ["t-sec"])
+        #expect(RolePipelineDockLogic.activeCount(todos: all, conversation: "main", isMain: true,
+                                                  manager: "m-second", shown: secondShown) == 1)
+
+        let primaryShown = AssistantLists.Shown(roster: roster, manager: "assistant")
+        #expect(Set(RolePipelineDockLogic.visiblePipelines(todos: all, conversation: "main", isMain: true,
+                                                           manager: "assistant", shown: primaryShown).map(\.id)) == ["t-def", "t-unstamped"])
+        #expect(RolePipelineDockLogic.activeCount(todos: all, conversation: "main", isMain: true,
+                                                  manager: "assistant", shown: primaryShown) == 2)
+    }
+
     @Test func urgencySortingAndStoppedOverrideMatchContract() {
         let ready = TodoItem(id: "ready", title: "Queued", manager: "m", rolePipeline: Self.makeSummary(state: .ready, current: 0, updatedAt: "2026-12-21T10:04:00Z"))
         let running = TodoItem(id: "run", title: "Running", manager: "m", rolePipeline: Self.makeSummary(state: .running, current: 1, updatedAt: "2026-12-21T10:03:00Z"))
@@ -367,7 +394,7 @@ struct RolePipelineDockTests {
           }
         }
         """#.utf8)
-        let wire = try JSON.decoder.decode(CoreTaskSummaryWire.self, from: payload)
+        let wire = try JSON.decoder.decode(TaskSummary.self, from: payload)
         let item = wire.todo()
         #expect(item.origin == "conv-explore")
         #expect(item.effectiveDirectionID == "dir-eff")
@@ -391,7 +418,7 @@ struct RolePipelineDockTests {
          "role_pipeline":{"state":"running","current":0,"total":1,"rework_rounds":0,"max_rework_rounds":1,
           "stages":[{"id":"s1","kind":"implement","role":"dev","current":true}],"updated_at":"2026-12-23T08:00:00Z"}}
         """#.utf8)
-        let ordinaryItem = try JSON.decoder.decode(CoreTaskSummaryWire.self, from: ordinary).todo()
+        let ordinaryItem = try JSON.decoder.decode(TaskSummary.self, from: ordinary).todo()
         #expect(ordinaryItem.effectiveDirectionID == nil)
         #expect(ordinaryItem.origin == "conv-explore")
         #expect(RolePipelineDockLogic.belongsToConversation(ordinaryItem, conversation: "conv-explore", isMain: false, manager: "assistant"))
@@ -401,7 +428,7 @@ struct RolePipelineDockTests {
         {"id":"t_old","manager":"assistant","title":"Old","phase":"working","updated_at":"2026-12-23T08:00:00Z",
          "effective_direction_id":"dir-legacy"}
         """#.utf8)
-        let oldItem = try JSON.decoder.decode(CoreTaskSummaryWire.self, from: old).todo()
+        let oldItem = try JSON.decoder.decode(TaskSummary.self, from: old).todo()
         #expect(oldItem.origin == "dir-legacy")
         #expect(oldItem.effectiveDirectionID == "dir-legacy")
         #expect(oldItem.supervision == nil)
@@ -410,7 +437,7 @@ struct RolePipelineDockTests {
         {"id":"t_review","manager":"assistant","title":"Review","phase":"pending_review","updated_at":"2026-12-23T08:00:00Z",
          "supervisor":"conv-sup"}
         """#.utf8)
-        let reviewItem = try JSON.decoder.decode(CoreTaskSummaryWire.self, from: review).todo()
+        let reviewItem = try JSON.decoder.decode(TaskSummary.self, from: review).todo()
         #expect(reviewItem.supervision?.supervisor == "conv-sup")
         #expect(reviewItem.supervision?.state == "user_check")
 
@@ -418,7 +445,7 @@ struct RolePipelineDockTests {
         {"id":"t_reviewing","manager":"assistant","title":"Reviewing","phase":"working","updated_at":"2026-12-23T08:00:00Z",
          "supervisor":"conv-sup","working":{"reason":"reviewing"}}
         """#.utf8)
-        let reviewingItem = try JSON.decoder.decode(CoreTaskSummaryWire.self, from: reviewing).todo()
+        let reviewingItem = try JSON.decoder.decode(TaskSummary.self, from: reviewing).todo()
         #expect(reviewingItem.supervision?.supervisor == "conv-sup")
         #expect(reviewingItem.supervision?.state == "pending_review")
     }

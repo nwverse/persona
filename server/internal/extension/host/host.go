@@ -392,6 +392,17 @@ func (p *Proc) BindRun(ctx context.Context) (context.Context, context.CancelFunc
 	return work, func() { stop(); cancel() }, true
 }
 
+// WithGeneration orders local publication with the end of this exact run.
+// The callback must not call back into the process or perform network I/O.
+func (p *Proc) WithGeneration(ctx context.Context, generation uint64, publish func() error) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if ctx.Err() != nil || !p.ready || p.sess == nil || p.sess.lifetime.Err() != nil || generation == 0 || p.generation != generation {
+		return ErrNotRunning
+	}
+	return publish()
+}
+
 // Generation identifies the active initialized process run, never a source claim.
 func (p *Proc) Generation() uint64 {
 	p.mu.Lock()
@@ -400,6 +411,16 @@ func (p *Proc) Generation() uint64 {
 		return 0
 	}
 	return p.generation
+}
+
+// Run is the identity InvocationRun has in the active initialized run's callbacks, "" while none is ready.
+func (p *Proc) Run() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sess == nil || !p.ready {
+		return ""
+	}
+	return p.sess.run
 }
 
 // Spec is what the plugin runs as.
@@ -620,11 +641,23 @@ func (p *Proc) Ready() bool {
 // any other is ErrNotRunning. A call that times out is answered with the timeout code, and the program is
 // restarted after StrikesToKill of them in a row.
 func (p *Proc) Call(ctx context.Context, method string, params, out any) error {
+	return p.callObserved(ctx, 0, method, params, out)
+}
+
+// CallInRun sends a request only to the initialized run whose capabilities the caller read.
+func (p *Proc) CallInRun(ctx context.Context, generation uint64, method string, params, out any) error {
+	if generation == 0 {
+		return p.notRunningErr()
+	}
+	return p.callObserved(ctx, generation, method, params, out)
+}
+
+func (p *Proc) callObserved(ctx context.Context, generation uint64, method string, params, out any) error {
 	if p.spec.Observe == nil {
-		return p.call(ctx, method, params, out)
+		return p.call(ctx, generation, method, params, out)
 	}
 	start := time.Now()
-	err := p.call(ctx, method, params, out)
+	err := p.call(ctx, generation, method, params, out)
 	p.spec.Observe.Call(method, time.Since(start), callCode(ctx, err))
 	return err
 }
@@ -678,12 +711,16 @@ func (p *Proc) Drain(ctx context.Context, params extension.DrainParams) (res ext
 	return res, true, err
 }
 
-func (p *Proc) call(ctx context.Context, method string, params, out any) error {
+func (p *Proc) call(ctx context.Context, generation uint64, method string, params, out any) error {
 	if !p.spec.RPC {
 		return i18n.ErrEnglish("extension-status.no_protocol", i18n.Args{"name": p.spec.Name})
 	}
 	p.mu.Lock()
 	s := p.sess
+	if generation != 0 && (s == nil || !p.ready || p.generation != generation || s.lifetime.Err() != nil) {
+		p.mu.Unlock()
+		return p.notRunningErr()
+	}
 	lazy := p.spec.OnCall
 	starting := p.state == StateStarting
 	p.calls++
@@ -720,13 +757,11 @@ func (p *Proc) call(ctx context.Context, method string, params, out any) error {
 	defer cancel()
 	err := s.peer.Call(cctx, method, params, out)
 	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-		p.strike(method + " timed out")
+		p.strike(s, method+" timed out")
 		return newCallTimeout(p.spec.Name, method, timeout)
 	}
 	if err == nil {
-		p.mu.Lock()
-		p.strikes.Reset()
-		p.mu.Unlock()
+		p.clearStrikes(s)
 	}
 	return err
 }
@@ -742,11 +777,12 @@ func (p *Proc) Notify(event string, params any) error {
 	return s.peer.Notify(event, params)
 }
 
-// strike counts a timeout or a missed ping; enough in a row restart the program.
-func (p *Proc) strike(why string) {
+// strike counts a timeout on session s; enough in a row restart the program. Strikes from a superseded session are
+// ignored so timeouts from a dying run cannot penalize or kill its replacement.
+func (p *Proc) strike(s *session, why string) {
 	p.mu.Lock()
 	kill := p.kill
-	if kill == nil || p.sess == nil {
+	if kill == nil || p.sess == nil || p.sess != s {
 		p.mu.Unlock()
 		return
 	}
@@ -759,6 +795,15 @@ func (p *Proc) strike(why string) {
 		p.note("%s, %d times in a row: restarting it", why, n)
 		kill()
 	}
+}
+
+// clearStrikes resets consecutive timeout strikes only if s is still the active session.
+func (p *Proc) clearStrikes(s *session) {
+	p.mu.Lock()
+	if p.sess == s {
+		p.strikes.Reset()
+	}
+	p.mu.Unlock()
 }
 
 // BeginHTTP is a request about to be relayed to the plugin's HTTP side: a plugin started by requests is started and

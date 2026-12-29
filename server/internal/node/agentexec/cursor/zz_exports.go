@@ -27,7 +27,5 @@ var EAcquireCursorACPSessionLock = acquireCursorACPSessionLock
 var EStartCursorACPProc = startCursorACPProc
 var ECursorHookCommand = cursorHookCommand
 var EIsCursorPersonaEntry = isCursorPersonaEntry
-var ECursorHookBin = cursorHookBin
 var ECursorHooksWanted = cursorHooksWanted
-var EEditCursorHooks = editCursorHooks
 var ECursorHooksState = cursorHooksState

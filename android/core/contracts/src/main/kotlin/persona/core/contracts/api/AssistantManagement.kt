@@ -16,6 +16,11 @@ interface AssistantManagement {
     /** Actions bound to one assistant, even if the page's selection changes; null names the default assistant. */
     fun forManager(manager: String?): AssistantManagement = this
 
+    /** Preserve history reads when a manager is resolved through a routed or grouped client. */
+    val usageHistory: UsageHistoryApi? get() = this as? UsageHistoryApi
+    suspend fun agentHighlights(): List<HighlightSection> = throw UnsupportedOperationException()
+    suspend fun knowledgeOverview(): KnowledgeOverview = throw UnsupportedOperationException()
+
     suspend fun warm()
     /**
      * What the main conversation still needs (GET /api/v1/assistant/readiness, hub feature `assistant_readiness`);
@@ -268,6 +273,20 @@ interface AssistantManagement {
     /** The owner's memory organization history. Older hubs and restricted pairings return null. */
     suspend fun memoryDreams(): MemoryDreamStatus? = null
     suspend fun undoMemoryDream(id: String): MemoryDreamStatus = throw UnsupportedOperationException("Memory organization history unavailable")
+    /**
+     * Pending memory organization suggestions (`GET /api/v1/assistant/memory/dreams/proposals`). Null when the hub or
+     * pairing does not offer suggestions (404, 403, 405 or an older transport): the settings page hides the section.
+     */
+    suspend fun memoryDreamProposals(): MemoryDreamProposalsResponse? = null
+    /**
+     * Approves one pending suggestion (`POST /api/v1/assistant/memory/dreams/proposals/{id}/approve`). Null when the
+     * route is unavailable (404 or 405). Throws [MemoryDreamProposalConflictException] on 409 so the caller rereads
+     * the authoritative list without replaying the decision, [MemoryDreamProposalDeniedException] on 422, and
+     * [MemoryDreamProposalForbiddenException] on 403.
+     */
+    suspend fun approveMemoryDreamProposal(id: String): MemoryDreamProposalDecisionResponse? = null
+    /** Rejects one pending suggestion (`POST /api/v1/assistant/memory/dreams/proposals/{id}/reject`). */
+    suspend fun rejectMemoryDreamProposal(id: String): MemoryDreamProposalDecisionResponse? = null
     suspend fun editMemory(name: String, edit: MemoryEdit): MemoryFile = throw UnsupportedOperationException("Memory editing unavailable")
     suspend fun deleteMemory(name: String)
     /**
@@ -708,6 +727,8 @@ data class ScheduledTask(
     @SerialName("last_phase") val lastPhase: String? = null,
     /** Read-only timestamp of [lastPhase] during an unresolved run; preferred over [lastRun] when present. */
     @SerialName("last_phase_at") val lastPhaseAt: String? = null,
+    /** Read-only upcoming instants from the scheduler. A single nextRun is used on older peers. */
+    @SerialName("next_runs") val nextRuns: List<String> = emptyList(),
 ) {
     val pushesOnlyAsked: Boolean get() = push == PUSH_ASKED
 

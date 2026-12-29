@@ -63,6 +63,49 @@ import Testing
     #expect(q2 == ["tenure_id": "ten+1", "presentation": "view", "page": "2", "observation_id": "obs-1"])
 }
 
+@Test func directionOKRBoardIgnoresUnknownKeyResultsAndEmptyMetrics() throws {
+    // PR 甲 adds optional key_results to the cycle snapshot and allows cycles with no metrics.
+    // Older clients decode both without knowing the new field; unknown keys are ignored and an
+    // absent/empty metrics array defaults to empty.
+    let rawJSON = #"""
+    {
+      "direction_id": "dir-1",
+      "tenure_id": "ten-1",
+      "controls": { "ui_visible": true },
+      "controls_revision": 1,
+      "metrics": [],
+      "cycle": {
+        "cycle": {
+          "id": "cycle-1",
+          "direction_id": "dir-1",
+          "tenure_id": "ten-1",
+          "title": "Objective",
+          "phase": "tracking",
+          "period_start": "2026-12-20T00:00:00Z",
+          "period_end": "2027-01-05T00:00:00Z",
+          "status": "active",
+          "revision": 1
+        },
+        "key_results": [
+          {
+            "id": "kr-1",
+            "title": "Result",
+            "status": "partial",
+            "acceptance": "Accepted by a second agent",
+            "reason": "Measured on the isolated hub"
+          }
+        ],
+        "metrics": [],
+        "revision": 1,
+        "updated_at": "2026-12-28T10:00:00Z"
+      }
+    }
+    """#
+    let board = try JSONDecoder().decode(DirectionOKRBoard.self, from: Data(rawJSON.utf8))
+    #expect(board.cycle?.cycle.id == "cycle-1")
+    #expect(board.metrics.isEmpty)
+}
+
 @Test func directionOKRBoardNormalizesGoZeroTimestampAndDecodesStringifiedPresentationView() throws {
     let rawJSON = #"""
     {
@@ -619,4 +662,76 @@ private func okrBoardJSON(
       ]\#(presentationJSON)
     }
     """#
+}
+
+@Test func directionOKRWireToleratesUnknownEnumsAndMalformedOptionalFields() throws {
+    let json = #"""
+    {
+      "direction_id": 123,
+      "controls": { "ui_visible": "invalid", "target_accepted": 1 },
+      "controls_revision": "bad",
+      "collection_binding": { "state": "future_binding_state", "next_run_at": "not-a-date" },
+      "cycle": {
+        "cycle": {
+          "id": "c-1",
+          "title": "Future Cycle",
+          "phase": "future_phase",
+          "status": "future_status"
+        }
+      },
+      "metrics": [
+        {
+          "metric": {
+            "id": "m-1",
+            "title": "Latency",
+            "direction": "future_dir",
+            "baseline": "bad"
+          },
+          "primary_series_id": "   ",
+          "series": [
+            {
+              "series": { "id": "s-1", "role": "future_role" },
+              "measurement_trust": "future_trust",
+              "target_status": "future_target",
+              "budget_status": "future_budget",
+              "budget_anomaly": "future_anomaly",
+              "change_significance": "future_sig",
+              "attribution_status": "future_attr",
+              "freshness_state": "future_fresh",
+              "collection_state": "future_collect",
+              "baseline_observation_id": "   ",
+              "current_observation_id": "  obs-7  "
+            }
+          ]
+        }
+      ]
+    }
+    """#
+    let board = try JSONDecoder().decode(DirectionOKRBoard.self, from: Data(json.utf8))
+    #expect(board.directionID == "")
+    #expect(board.tenureID == "")
+    #expect(board.controls == DirectionOKRControls(uiVisible: true, targetAccepted: false, collectionAuthorized: false, alertsSubscribed: false))
+    #expect(board.controlsRevision == 0)
+    #expect(board.collectionBinding?.state == .unknown("future_binding_state"))
+    #expect(board.collectionBinding?.nextRunAt == nil)
+    #expect(board.cycle?.cycle.phase == .unknown("future_phase"))
+    #expect(board.cycle?.cycle.status == .unknown("future_status"))
+
+    let metricBoard = try #require(board.metrics.first)
+    #expect(metricBoard.primarySeriesID == nil)
+    #expect(metricBoard.metric.direction == .unknown("future_dir"))
+    #expect(metricBoard.metric.baseline == nil)
+
+    let state = try #require(metricBoard.series.first)
+    #expect(state.series.role == .unknown("future_role"))
+    #expect(state.measurementTrust == .unknown("future_trust"))
+    #expect(state.targetStatus == .unknown("future_target"))
+    #expect(state.budgetStatus == .other("future_budget"))
+    #expect(state.budgetAnomaly == .other("future_anomaly"))
+    #expect(state.changeSignificance == .unknown("future_sig"))
+    #expect(state.attributionStatus == .unknown("future_attr"))
+    #expect(state.freshnessState == .unknown("future_fresh"))
+    #expect(state.collectionState == .unknown("future_collect"))
+    #expect(state.baselineObservationID == nil)
+    #expect(state.currentObservationID == "obs-7")
 }

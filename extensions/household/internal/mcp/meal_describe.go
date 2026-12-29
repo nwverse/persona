@@ -7,11 +7,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona-extensions/extensions/household/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/household/internal/ops"
 	"github.com/nwverse/persona-extensions/extensions/household/internal/rules"
+	"github.com/nwverse/persona-extensions/extensions/household/internal/safefile"
 	"github.com/nwverse/persona-extensions/pluginkit/spaces/kernel"
 	"github.com/nwverse/persona/sdk/go/ext"
 )
@@ -28,6 +28,8 @@ func (h *ExtHandler) toolError(err error) *ext.Error {
 	var problem model.MealProblem
 	if errors.As(err, &problem) {
 		result.Message = model.MealText(h.locale, string(problem))
+	} else {
+		result.Message = safefile.Sanitize(err, h.dir).Error()
 	}
 	return result
 }
@@ -47,7 +49,11 @@ func (h *ExtHandler) describeMealWrite(b *kernel.Base, tool Tool, raw json.RawMe
 	if err != nil {
 		return "", err
 	}
-	return mealSummary(h.locale, value)
+	summary, err := batchSummary(h.locale, value)
+	if err == nil && summary == "" {
+		return "", model.MealProblem("unavailable")
+	}
+	return summary, err
 }
 
 func mealSummary(locale string, value any) (string, error) {
@@ -66,6 +72,21 @@ func mealSummary(locale string, value any) (string, error) {
 			lines = append(lines, fmt.Sprintf("• %q · %s · %s", row.Name, amount(row.Amount, row.Unit), tr("deadline", "{date}", string(row.FirstNeeded))))
 		}
 		lines = append(lines, tr("shop_note"))
+	case ops.MenuResult:
+		lines = append(lines, tr("approve_menu", "{count}", strconv.Itoa(len(result.Added))))
+		for _, meal := range result.Added {
+			lines = append(lines, fmt.Sprintf("• %s · %s · %q", meal.Date, tr("slot_"+meal.Slot), meal.Recipe))
+		}
+		if result.Skipped > 0 {
+			lines = append(lines, tr("menu_gaps", "{count}", strconv.Itoa(result.Skipped)))
+		}
+		if result.Unscheduled > 0 {
+			lines = append(lines, tr("menu_undated", "{count}", strconv.Itoa(result.Unscheduled)))
+		}
+		if result.SearchLimited {
+			lines = append(lines, tr("menu_limit"))
+		}
+		lines = append(lines, tr("menu_note"))
 	case ops.CookResult:
 		lines = append(lines, tr("approve_cook", "{meal}", strconv.Quote(result.Name), "{recipe}", strconv.Quote(result.RecipeName), "{date}", string(result.Date)))
 		for _, row := range result.Ingredients {
@@ -75,9 +96,5 @@ func mealSummary(locale string, value any) (string, error) {
 	default:
 		return "", model.MealProblem("unavailable")
 	}
-	text := strings.Join(lines, "\n")
-	if utf8.RuneCountInString(text) > maxDescribeRunes {
-		return "", model.Conflict(model.MealProblem("approval_long"))
-	}
-	return text, nil
+	return visibleApproval(strings.Join(lines, "\n"), "approval_long")
 }

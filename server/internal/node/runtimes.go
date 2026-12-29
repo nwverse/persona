@@ -24,6 +24,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/remotedriver"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -73,7 +74,6 @@ type runtimeHello struct {
 	// Instance identifies the process behind the connection (the SDK makes one per runtime); a reconnect says the same
 	// while another process with the same runtime id is refused (runtime_conflict). Empty from older runtimes.
 	Instance         string `json:"instance,omitempty"`
-	RelayTicket      string `json:"relay_ticket,omitempty"` // W7-2b run ticket from node/runtimerelay; empty for direct built-in/daemon connections.
 	CompanionSource  string `json:"companion_source,omitempty"`
 	CompanionHash    string `json:"companion_hash,omitempty"`
 	CompanionVersion string `json:"companion_version,omitempty"`
@@ -121,7 +121,7 @@ type runtimeHello struct {
 		// SupervisionPolicyRotates: a changed policy moves to a new native session with no model-side context (OpenCode
 		// 2.x keeps only creation-time instructions); node resends full context plus compaction recovery.
 		SupervisionPolicyRotates bool `json:"supervision_policy_rotates,omitempty"`
-		// OpeningRecord: takes the opening parameter beside supervision_instructions (nodeassistant.ApplyRuntimeOpening).
+		// OpeningRecord: takes the opening parameter beside supervision_instructions (nodeassistant.RuntimeOpening).
 		OpeningRecord bool `json:"opening_record,omitempty"`
 		// InboxPolicy: the built-in companion enforces Persona Inbox origin attestation/isolation before tools/turns on origin:inbox.
 		InboxPolicy bool `json:"inbox_policy,omitempty"`
@@ -258,8 +258,6 @@ type runtimeConn struct {
 	pools []runtimereg.PoolReport
 	// daemon is its id in daemons.json when the node dialed it (daemons.go), "" for a socket runtime.
 	daemon string
-	// relayExt is the trusted extension id when this conn entered via a per-plugin runtimerelay upstream; "" for direct/daemon/bridge conns. It is node-set from the relay's grant, never from hello.
-	relayExt string
 	// builtinAgy is true only when registerRuntime verified this conn matches the built-in Antigravity companion it spawned (agybridge.go).
 	builtinAgy bool
 	// localAgy is true only when registerRuntime verified this external agy companion is, for model.run, the node's own
@@ -738,9 +736,19 @@ func (h *runtimeConn) supportsChannelScope() bool {
 	return h.hello.Caps.ChannelScope
 }
 
+// applyAgySessionParams is applyAgySession for a request that is not a message.
 func (n *Node) applyAgySessionParams(ctx context.Context, h *runtimeConn, sid, launcher string, params map[string]any, forceRO, setChannel bool) error {
+	req := runtimeextras.TurnLimits(params)
+	err := n.applyAgySession(ctx, h, sid, launcher, &req, forceRO, setChannel)
+	runtimeextras.PutTurnLimits(params, req)
+	return err
+}
+
+// applyAgySession adds to req the account an Antigravity session runs on and what keeps it from writing.
+func (n *Node) applyAgySession(ctx context.Context, h *runtimeConn, sid, launcher string, req *agentexec.SendRequest, forceRO, setChannel bool) (err error) {
 	if h == nil || h.agent() != agyAgent {
-		return runtimeextras.ApplyAgyNativeMigrateFromContext(ctx, false, false, params)
+		_, err = runtimeextras.AgyNativeMigrateChannel(ctx, false, false, nil)
+		return err
 	}
 	enforceRO := forceRO || (sid != "" && n.isDispatchReadonly(sid))
 	if enforceRO && !n.runtimeSupportsEnforcedReadonlyForLauncher(h, launcher) {
@@ -749,23 +757,21 @@ func (n *Node) applyAgySessionParams(ctx context.Context, h *runtimeConn, sid, l
 	ctx = n.withSessionAgySource(ctx, sid)
 	var ch *agyChannelSpec
 	if launcher != "" && (setChannel || enforceRO) {
-		var err error
 		if ch, err = n.agyChannelForRuntime(ctx, h, launcher); err != nil {
 			return err
 		}
 		if ch != nil && setChannel {
-			params["channel"] = ch
+			req.Channel = ch
 		}
 	}
 	if enforceRO {
-		sb, err := n.agyReadonlySandbox(ch)
-		if err != nil {
+		if req.ReadonlySandbox, err = n.agyReadonlySandbox(ch); err != nil {
 			return readonlyStartUnsupported()
 		}
-		params["enforce_readonly"] = true
-		params["readonly_sandbox"] = sb
+		req.EnforceReadonly = true
 	}
-	return runtimeextras.ApplyAgyNativeMigrateFromContext(ctx, true, !setChannel || (sid != "" && n.isVisitorSession(sid)), params)
+	req.Channel, err = runtimeextras.AgyNativeMigrateChannel(ctx, true, !setChannel || (sid != "" && n.isVisitorSession(sid)), req.Channel)
+	return err
 }
 
 func (b *runtimeRegistry) supportsEnforcedReadonly(agent string) bool {

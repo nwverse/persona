@@ -23,7 +23,7 @@ APPLE_HEADER = APPLE + "ConversationHeaderPlacement.swift"
 APPLE_ACTIONS = APPLE + "ConversationActionPlacements.swift"
 APPLE_PROCESS = APPLE + "MessageProcessPlacement.swift"
 APPLE_SECONDARY = APPLE + "SecondaryPagePlacements.swift"
-APPLE_READERS = {"ios": "apple/Persona/App/HubLinks.swift", "macos": "apple/Mac/Sources/PersonaMac/AppController.swift"}
+APPLE_READERS = {"ios": "apple/Persona/App/HubLinks.swift", "macos": "apple/Persona/App/HubLinks.swift"}
 ANDROID_CHAT = "android/feature/chat/src/main/kotlin/persona/feature/chat/"
 ANDROID_HEADER = ANDROID_CHAT + "ConversationHeaderPlacement.kt"
 ANDROID_ACTIONS = ANDROID_CHAT + "ChatActionPlacement.kt"
@@ -452,6 +452,12 @@ def apple_registry(sources, host, size):
             only = re.search(r"placementScope\s*==\s*\.(\w+)\s*\?\s*\[\s*" + registration, reader)
             if only and only[1] != device:
                 continue
+            excluded = re.search(
+                r"placementScope\s*==\s*\.(\w+)\s*\?\s*\[\s*\]\s*:\s*\[[^\]]*\b" + registration,
+                reader,
+            )
+            if excluded and excluded[1] == device:
+                continue
             region = required(r"UIPlacementRegionID\(\s*" + STRING, enum)
             cases = swift_cases(enum)
             names = cases.keys()
@@ -642,6 +648,7 @@ def check_behavior(fixture, scopes):
           ("search-chats", "open-split", "theme", "fullscreen")),
         ("core/navigation.sidebar-footer", "core/navigation.sidebar-spaces"),
         ("core/navigation.sidebar-footer", "core/navigation.sidebar-usage"),
+        ("core/composer.trailing-actions", "core/composer.quota-ring"),
     }
     entries = web["entry_choices"]
     require(len(entries) == len(targets) and {(item["region_id"], item["id"]) for item in entries} == targets <= bindings,
@@ -653,9 +660,14 @@ def check_behavior(fixture, scopes):
     }
     for item in entries:
         key = item["id"]
-        toggle = item["region_id"] == "core/navigation.sidebar-footer" or key in {"core/navigation.search-chats", "core/navigation.open-split"}
+        toggle = item["region_id"] == "core/navigation.sidebar-footer" or key in {
+            "core/navigation.search-chats", "core/navigation.open-split", "core/composer.quota-ring",
+        }
         require(set(item) == {"region_id", "id", "variants", "visibilities"}, f"unexpected Web entry fields for {key}")
-        require(item["variants"] == variants_by_id.get(key, ["icon", "icon-label"]), f"wrong Web variants or default for {key}")
+        expected_variants = variants_by_id.get(key, ["icon", "icon-label"])
+        if key == "core/composer.quota-ring":
+            expected_variants = []
+        require(item["variants"] == expected_variants, f"wrong Web variants or default for {key}")
         require(item["visibilities"] == (["pinned", "hidden"] if toggle else fixture["visibilities"]),
                 f"unsupported Web visibility for {key}")
     require(fixture["edit"] == {"id": meter, "variant": "ring"} and "ring" in choices[meter]["variants"],

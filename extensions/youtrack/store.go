@@ -132,28 +132,39 @@ func receiptKeyMatches(stored, storedKey, legacyKey string) bool {
 	return stored == storedKey || (legacyKey != "" && stored == legacyKey)
 }
 
-func openWriteStore(dir string) (*writeStore, error) {
+func resolveWriteStorePath(dir string) (string, error) {
 	if dir == "" {
-		return newWriteStore(""), nil
+		return "", nil
 	}
 	if info, err := os.Lstat(dir); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return nil, errors.New("YouTrack data directory must be a real directory")
+			return "", errors.New("YouTrack data directory must be a real directory")
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		return "", err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
+		return "", err
 	}
 	if info, err := os.Lstat(dir); err != nil {
-		return nil, err
+		return "", err
 	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return nil, errors.New("YouTrack data directory must be a real directory")
+		return "", errors.New("YouTrack data directory must be a real directory")
 	}
 	path, err := pluginkit.JoinUnder(dir, "write-receipts.json")
 	if err != nil {
-		return nil, errors.New("YouTrack write receipts path is invalid")
+		return "", errors.New("YouTrack write receipts path is invalid")
+	}
+	return path, nil
+}
+
+func openWriteStore(dir string) (*writeStore, error) {
+	path, err := resolveWriteStorePath(dir)
+	if err != nil {
+		return nil, err
+	}
+	if path == "" {
+		return newWriteStore(""), nil
 	}
 	s := newWriteStore(path)
 	linfo, err := os.Lstat(s.path)
@@ -246,7 +257,8 @@ func (s *writeStore) commitCtx(ctx context.Context, id, key, legacyKey string, f
 		if flight.digest != digest {
 			return "", false, errReceiptMismatch
 		}
-		return waitInFlight(ctx, flight, onWait)
+		text, err := waitFlight(ctx, flight, onWait)
+		return text, true, err
 	}
 	if old, ok := s.entries[id]; ok {
 		s.mu.Unlock()
@@ -289,7 +301,10 @@ func (s *writeStore) commitCtx(ctx context.Context, id, key, legacyKey string, f
 	}()
 	go s.finish(id, flight, pending, resultCh)
 
-	return waitInFlight(ctx, flight, s.onWait)
+	text, err := waitFlight(ctx, flight, nil)
+	// The leader performed the first write, so it must report replayed=false;
+	// only overlapping waiters and done-receipt cache hits report true.
+	return text, false, err
 }
 
 func (s *writeStore) finish(id string, flight *inFlightWrite, pending writeReceipt, resultCh <-chan callResult) {
@@ -299,6 +314,9 @@ func (s *writeStore) finish(id string, flight *inFlightWrite, pending writeRecei
 	defer close(flight.done)
 
 	if res.panicked || res.err != nil {
+		if res.panicked {
+			flight.panicked = true
+		}
 		var pre preWriteErr
 		if res.err != nil && errors.As(res.err, &pre) {
 			delete(s.entries, id)
@@ -326,13 +344,13 @@ func (s *writeStore) finish(id string, flight *inFlightWrite, pending writeRecei
 	}
 }
 
-func waitInFlight(ctx context.Context, flight *inFlightWrite, onWait func()) (string, bool, error) {
+func waitFlight(ctx context.Context, flight *inFlightWrite, onWait func()) (string, error) {
 	select {
 	case <-flight.done:
 		if flight.panicked || flight.err != nil {
-			return "", false, flight.err
+			return "", flight.err
 		}
-		return flight.text, true, nil
+		return flight.text, nil
 	default:
 	}
 	if onWait != nil {
@@ -341,11 +359,11 @@ func waitInFlight(ctx context.Context, flight *inFlightWrite, onWait func()) (st
 	select {
 	case <-flight.done:
 		if flight.panicked || flight.err != nil {
-			return "", false, flight.err
+			return "", flight.err
 		}
-		return flight.text, true, nil
+		return flight.text, nil
 	case <-ctx.Done():
-		return "", false, ctx.Err()
+		return "", ctx.Err()
 	}
 }
 

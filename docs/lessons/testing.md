@@ -1,5 +1,12 @@
 # Lessons: testing and validation
 
+- One package-level map keyed by the assistant's Service kept every service the root package's tests made, and a full run
+  grew to 30.9 GB (#44525). A constructor that needs one component per service stores it on the service. The rest were
+  timers hours away and channel run watchers, which `endLoops` (`fake_test.go`) ends with each test.
+  `TestServicesGoWithTheirTests` fails when services stay again. To find what holds an object, write a heap dump
+  (`debug.WriteHeapDump`) after the tests and walk back from it to a root: a heap profile names only who allocated it, and a
+  goroutine count says nothing about a global or a timer.
+
 - A local check's time limit must cover a cold start on a busy machine, or its timeouts say nothing about the change
   (#42752). With three changed files, check-fast timed out in the privacy scan, `go vet ./...` and the hub's tests, so
   Agents stopped using it. The scan read 66,000 files one at a time from a disk: a new worktree is never in the page
@@ -655,6 +662,20 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
 - `scripts/ci/scripts.sh` expects Python 3.11 or later with `scripts/ci/requirements.txt` (PyYAML, Pillow, jsonschema, tzdata) and `actionlint` (CI: `go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12`). Xcode's `/usr/bin/python3` (3.9, no PyYAML) fails about twenty suites for reasons unrelated to the change; use a venv first on PATH.
 - `scripts/ci/apple.sh` refuses anything but Xcode 26.0.x (`DEVELOPER_DIR` defaults to `/Applications/Xcode_26.0.1.app`) and creates its own stock 26.0 simulator. On a Mac with only a newer Xcode, run a copy kept outside the repository that changes only those two things (drops the version check, picks the simulator runtime matching the selected Xcode's SDK) and sources the worktree's `common.sh`; every other step runs as written. Say in the PR which Xcode ran it.
 - The wire-types ratchet (`scripts/ci/wire_types_ratchet.py`) used to spawn `go test -count=1 -run ^TestEmit$ ./internal/archguard/wirecount/` from inside the Python comparison. Every local `merge-pr.sh` run (`merge_wire_types.py` counts the merge result and the base), every direct ratchet or `--update` run and every Python suite run on a Mac with Go on `PATH` therefore compiled the counter and rewrote the shared `go-build` cache (a cold rebuild is about 100 MiB for this package; after a cache cleanup the regeneration was visible several times a day). The Go counter already emitted its JSON document to `WIRE_COUNTS_OUT`; #23480 added the matching Python backend: `--counts-file` or `WIRE_COUNTS_FILE` reads that document and runs the identical comparison with no Go process. The Go backend stays the default for `guards.sh`, the scripts lane and the merge gate, so CI strictness is unchanged; a machine that must not compile Go produces the artifact on a Go-capable gate runner and points the ratchet at it. The Go-backed `CounterTests`/`MergeGateTests` still enable themselves when `go` is on `PATH`; on a Mac, check the no-Go path with `scripts/test/test_wire_ratchet_backend.py` and the `RatchetTests` under a `PATH` that has no Go.
+
+## "The module never becomes ready" in a switch test: read the extension host's log first (2026-12-28, #45504)
+
+A module view with an empty `loaded` and `restart_required: true` looks like one product bug. Here it was three fixture
+faults, and the host's log named two of them at once, but the fixtures passed no `Logf`.
+
+- `restart_required` compares the saved choices with those the service started with. Give the service (`ModulesOff`) and
+  the extension host (`Modules`) the same startup choices, as `assistant/main.go` does.
+- A test market signs with a throwaway key, so its packages are not trusted and get a sandbox. Without bubblewrap they
+  never start. Save `on: {<id>: false}` in `extension_sandbox`, but not `seeded`: that reads as an older installation
+  and keeps upgrade-only modules on.
+- Do not stand a market binary in for a compiled built-in with `BuiltinExecutable`. The version check refuses it when
+  the two versions differ, and every other built-in gets the wrong program too. Install the package instead.
+- An opt-in module is turned on by naming it in `enabled`. Leaving it out of `disabled` keeps it off.
 
 ## Test database setup (2026-11-10, #2786)
 
@@ -1454,12 +1475,12 @@ Debian container, not only on the Mac.
 
 `go list -deps` resolves imports for the host's GOOS / GOARCH and no build tags, so a `server/internal` import in a `_darwin.go` file, a `//go:build public` file (release builds use the tags of `server/build-tags.txt`, `public` among them) or a `//go:build ignore` generator passed the plugin guard on Linux. A guard that must hold for every build parses each `.go` file's imports with `go/parser` (`parser.ImportsOnly`), whatever its constraints, and keeps `go list` as a second view of indirect dependencies, run for every GOOS / GOARCH pair the server ships and every set of build tags it is built with (with `CGO_ENABLED=0`, as the builds are made): an `_arm64.go` file is as invisible to an amd64 host as a `_darwin.go` file is to Linux, and a `// +build !public` line still counts.
 
-Walking files has pitfalls of its own. Reviews of `server/plugins/guard_test.go` found each of these: the first six let plugin or internal code into a binary unseen, the last two failed on code that is fine.
+Walking files has pitfalls of its own. Reviews of the former server/plugins/guard_test.go (now migrated to `server/internal/archguard/sdk_extension_guard_test.go`) found each of these: the first six let plugin or internal code into a binary unseen, the last two failed on code that is fine.
 
 - The go tool leaves `testdata`, `_x` and `.x` directories out of `./...` patterns, but a package there can still be imported by its explicit path: scan them too.
 - `filepath.WalkDir` does not follow a linked directory: a link to a plugin from `internal/` builds the plugin into the hub unseen. Check where every link to code leads, including into a nested module the walk skips (the go tool builds it as the server's through the link).
 - A module prefix written with a trailing slash (`…/server/`) never matches the module's root package.
-- A package in the directory that holds the plugins (`server/plugins` itself) is a way around "only programs import a plugin".
+- A package in the directory that held the plugins (the former server/plugins directory itself) was a way around "only programs import a plugin".
 - Go's `internal` rule limits only who imports the internal package itself: a package next to it can re-export it to anyone. Hold a program's whole tree to itself instead: no package outside `cmd/<x>` imports one of `cmd/<x>`'s, and no link from outside leads into it.
 - A package the guard lets through by its path (the SDK) must be read the same way: a link or a tagged file in it reaches past the guard. Likewise a local `replace` or a `go.work` module is this repository's code under another path: judge `go list` results by `.Dir` as well as by import path, for local code only (the main module and directory replacements: a module cache may sit inside a checkout). A `replace` by a published version of this repository's own module has no local directory to judge: refuse it in go.mod and go.work. And since a published module could import a plugin by its path, the programs that run no plugin are held to `go list -deps` too.
 - Decide what a directory is (a plugin's program or not) from its non-test files: a test importing a plugin is not linked into a program.
@@ -1867,3 +1888,18 @@ waits for two signals, `exited` and then `cleaned` (`ReportExit`, `W123StopAndWa
 `liveAssistants` until the second. To hold a real runner between the two in a test, connect to its control socket and
 say nothing: it waits for that controller before it cleans up (`end_runner_test.go` in
 `server/internal/node/integration/sessionops`). A longer run on a fast disk proves nothing.
+
+## A cache saved only after a pass can never start (2026-12-28)
+
+The hosted server jobs saved their Go build cache under `if: success()`. From nothing, `go vet` alone outlasted its 600 s
+and the test shards their limits, so no job passed, none saved, and the next run started from nothing again: all 28 server
+jobs of four daily runs restored no cache. Raising limits (#28111, #28119) did not end it, since the tree kept growing.
+
+- Go's build cache is addressed by content, so a failed or stopped run's entries are safe to keep: save under `always()`.
+  A `go vet` stopped after 60 s left 657 of about 1,140 compiled packages, and the next run compiled only the other 484.
+- A cache nobody hits is silent. Look for `Cache not found` in the restore step before tuning anything after it.
+- Go caches compiled packages, never a linked test binary. A `go test -list '^$'` to warm up links every binary and the test
+  run links it again; `go list -export -test` compiles the same and links nothing.
+- Checks and tests in one job hide each other: `node` and `other` ran no shard at all in those four runs, because a check
+  before it failed or timed out each time. In the same way one unformatted file ended the build lane before it compiled
+  anything, so the lane checks formatting last.

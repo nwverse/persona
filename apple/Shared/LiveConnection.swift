@@ -62,6 +62,8 @@ nonisolated enum ServerEvent: Sendable {
     /// Personal agent sessions (the gateway's agent-bridge, hub/agents.go) that changed: `<source>:<sessionKey>` ids, empty
     /// for "something changed, re-pull the list".
     case agents(sessionIDs: [String])
+    /// Personal agent list preferences changed (`PUT /api/v1/agents/prefs`, hide/unhide): clients re-read `GET /api/v1/agents/prefs`.
+    case agentsPrefs
     /// The unified inbox changed (hub/inbox.go): pull it.
     case inbox
     /// The Fleet Live Activity's content changed (hub/liveactivity.go).
@@ -124,12 +126,12 @@ nonisolated enum ServerEvent: Sendable {
     /// turned. No payload: the places (`GET /api/v1/extensions/-/ui`) are read again. A page's content comes as
     /// `extension_ui` with extension `-pages`.
     case assistantPages
-    case assistantFeed(FeedItem)
+    case assistantFeed(FeedItem, manager: String?)
     case assistantView(ExtensionAssistantView)
     case assistantViewAction(conversation: String, action: ExtensionViewAction)
     case assistantViewBlock(conversation: String, key: String)
     case assistantSurfaceStream(ExtensionSurfaceStreamEnvelope, rawFrame: Data?)
-    case taskPlan(TaskPlan)
+    case taskPlan(TaskPlan, manager: String?)
     case terminal(SessionKey, TerminalEvent)
     /// Folders a Files / Git pane watches (`fs_watch`) changed on the computer, or the Git status of `cwd` did (#2439,
     /// docs/protocol/protocol.md「File auto-refresh」).
@@ -417,8 +419,7 @@ nonisolated enum ServerEvent: Sendable {
             return .messaging(source: source, conversations: e.conversations ?? [], settingsChanged: e.settingsChanged ?? false,
                               account: e.account?.string ?? e.account?.int.map(String.init))
         case "agents": return .agents(sessionIDs: e.sessionIDs ?? [])
-        // the list prefs changed on another device: a non-session id wakes only the lists, which re-pull the prefs
-        case "agents.prefs": return .agents(sessionIDs: ["agents.prefs"])
+        case "agents.prefs": return .agentsPrefs
         case "inbox": return .inbox
         case "todos": return .todos
         case "assistant_saved_prompts": return .savedPrompts(manager: e.manager?.string)
@@ -454,7 +455,7 @@ nonisolated enum ServerEvent: Sendable {
         case "health_intake": return .healthIntake
         case "navigation": return .navigation(data)
         case "assistant_pages": return .assistantPages
-        case "assistant_feed": return e.item.map { .assistantFeed($0) }
+        case "assistant_feed": return e.item.map { .assistantFeed($0, manager: e.manager?.string) }
         case "assistant_view":
             guard let view = (try? JSON.decoder.decode(AssistantViewFrame.self, from: data))?.view, !view.id.isEmpty, view.version > 0,
                   !view.conversation.isEmpty, view.conversation == e.conversation else { return nil }
@@ -478,7 +479,7 @@ nonisolated enum ServerEvent: Sendable {
                 rawFrame = try? JSON.encoder.encode(frameVal)
             }
             return .assistantSurfaceStream(envelope, rawFrame: rawFrame)
-        case "task_plan": return e.plan.map { .taskPlan($0) }
+        case "task_plan": return e.plan.map { .taskPlan($0, manager: e.manager?.string) }
         case "fleet": return e.fleet.map { .fleet($0) }
         case "desktops": return .desktops(e.desktops ?? [])
         case "terminal":
@@ -541,7 +542,7 @@ nonisolated extension ServerEvent {
         case .sessionsDelta(let machine, let upsert, let remove):
             return .sessionsDelta(machineID: machine, upsert: upsert.map { var s = $0; s.group = group; return s }, remove: remove)
         case .sendReceipt(let receipt): var receipt = receipt; receipt.key.group = group; return .sendReceipt(receipt)
-        case .sessionsList, .hello, .featuresChanged, .counts, .interactionResolved, .interactionResolvedOccurrence, .interactionReanswered, .toolCall, .revs, .lark, .messaging, .agents, .inbox, .fleet, .hubUpdate, .desktops, .todos,
+        case .sessionsList, .hello, .featuresChanged, .counts, .interactionResolved, .interactionResolvedOccurrence, .interactionReanswered, .toolCall, .revs, .lark, .messaging, .agents, .agentsPrefs, .inbox, .fleet, .hubUpdate, .desktops, .todos,
              .personas, .look, .managers, .directions, .healthIntake, .healthItems, .healthStrength, .assistantPages, .assistantFeed, .assistantView, .assistantViewAction, .assistantViewBlock, .assistantSurfaceStream, .taskPlan, .pluginBadge,
              .webBundleRevoked, .extensionInvalidate, .fsChanged, .extensionOperation, .extensionAuth, .meetingLive, .urgentCall, .savedPrompts, .starredMessages, .assistantNotifications, .assistantWatches, .pushGrading, .assistantSettings, .assistantSidebar, .modelProfile,
              .conversationTopics, .textLookupChanged, .navigation, .uiPlacementsChanged, .readSettings: return self
@@ -678,8 +679,6 @@ final class LiveConnection {
     /// This connection's hello resumed the hub's broadcast stream (`resumed: true`): it replays what this app missed,
     /// so nothing needs fetching again (AppModel.didConnect). Set before `onConnected`.
     @ObservationIgnored private(set) var resumed = false
-    /// Only this connection's authenticated hello may enable canonical outbound contracts.
-    private(set) var personaContracts = false
     /// The send receipts this connection's authenticated hello vouches for (docs/protocol/protocol.md "Message feedback
     /// (#5258)"): none until it comes, and none again as soon as the socket drops, another opens or the credential
     /// changes. A receipt of a kind it does not vouch for is dropped here, before `onEvent`. Observed, so what offers
@@ -727,7 +726,7 @@ final class LiveConnection {
     /// for the WebSocket hello: once the route is installed, HTTP can use it independently.
     @ObservationIgnored private var routeTask: Task<Void, Never>?
     @ObservationIgnored private var routeWaiters: [UUID: CheckedContinuation<ServerConfig?, Error>] = [:]
-    @ObservationIgnored private var backoff: TimeInterval = 1
+    @ObservationIgnored private var backoff = ExponentialBackoff(base: 1, cap: 20, factor: 2, jitter: 0.2)
     /// The hub said `hub_restarting` on this socket: its close is a restart whatever the close code.
     @ObservationIgnored private var restartNotice = false
     /// Attempts since the drop: in the quick phase after a restart, and after it (LinkDrop.retryDelay).
@@ -756,7 +755,7 @@ final class LiveConnection {
             clearIncompatibility()
         }
         self.config = config
-        backoff = 1
+        backoff.reset()
         rejected = false
         accessBlocked = nil
         open()
@@ -772,13 +771,12 @@ final class LiveConnection {
         config = c
         rejected = false
         if state == .idle { return true } // closed on purpose (the background): it opens with the new one later
-        backoff = 1
+        backoff.reset()
         open()
         return true
     }
 
     func disconnect() {
-        personaContracts = false
         trust(.untrusted)
         generation += 1
         cancelRoute()
@@ -802,7 +800,7 @@ final class LiveConnection {
     /// Halts automatic reconnect while the hub has rejected this client as incompatible.
     func ensureConnected() {
         guard config != nil, incompatible == .ok else { return }
-        if state != .connected && state != .connecting { backoff = 1; open() }
+        if state != .connected && state != .connecting { backoff.reset(); open() }
     }
 
     /// The network came back or the user asked: try right away instead of after the backoff (up to 20 s), and also
@@ -815,7 +813,7 @@ final class LiveConnection {
             guard force else { return }
             clearIncompatibility()
         }
-        backoff = 1
+        backoff.reset()
         if state != .connected || stalled { open(replacing: .stalled) }
     }
 
@@ -823,7 +821,7 @@ final class LiveConnection {
     /// which asks `route` first and so goes to the center. Nothing while suspended, incompatible or with no route to ask.
     func reroute() {
         guard config != nil, route != nil, !suspended, incompatible == .ok else { return }
-        backoff = 1
+        backoff.reset()
         open(replacing: .route)
     }
 
@@ -838,7 +836,6 @@ final class LiveConnection {
         task = nil
         local?.close()
         local = nil
-        personaContracts = false
         trust(.untrusted)
         endDrop()
         stalled = false
@@ -923,7 +920,6 @@ final class LiveConnection {
     private func open(replacing reason: LinkSwitch.Reason = .config) {
         guard let config, !suspended else { return }
         if state == .connected, drop == nil, switching == nil { switching = LinkSwitch(at: .now, reason: reason) }
-        personaContracts = false
         trust(.untrusted)
         generation += 1
         cancelRoute()
@@ -991,12 +987,11 @@ final class LiveConnection {
     private func openSocket(_ given: ServerConfig, _ gen: Int) {
         let config = credential?(given) ?? given
         if config != given { self.config = config }
-        var comps = URLComponents(url: config.url.appending(path: "/api/v1/ws"), resolvingAgainstBaseURL: false)!
-        comps.scheme = config.url.scheme?.lowercased() == "https" ? "wss" : "ws"
-        comps.queryItems = Self.queryItems(cursor, sessionList: usesSessionList, extensionStream: usesExtensionUIStream, sessionLive: true,
-                                           todoReceipts: Self.asksTodoReceipts(RequestClientMetadata.current), countsView: usesCountsView,
-                                           uiPlacements: usesUIPlacements)
-        var req = URLRequest(url: HubTransport.resolve(comps.url!, hub: config.url))
+        let wsQuery = Self.queryItems(cursor, sessionList: usesSessionList, extensionStream: usesExtensionUIStream, sessionLive: true,
+                                      todoReceipts: Self.asksTodoReceipts(RequestClientMetadata.current), countsView: usesCountsView,
+                                      uiPlacements: usesUIPlacements)
+        let wsURL = WebSocketKeepAlive.webSocketURL(from: config.url, percentEncodedPathSuffix: "/api/v1/ws", queryItems: wsQuery)!
+        var req = URLRequest(url: HubTransport.resolve(wsURL, hub: config.url))
         config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
         RequestClientMetadata.current.apply(to: &req)
@@ -1017,13 +1012,9 @@ final class LiveConnection {
     /// Opens a short-lived authenticated WebSocket to read the first `hello` frame and closes it right away.
     /// Used during pairing to verify the target's `hub_id` before saving the pairing.
     nonisolated static func fetchHello(_ config: ServerConfig, timeout: Duration = .seconds(15)) async throws -> HubHello {
-        var comps = URLComponents(url: config.url, resolvingAgainstBaseURL: false)!
-        var base = comps.percentEncodedPath
-        if base.hasSuffix("/") { base.removeLast() }
-        comps.percentEncodedPath = base + "/api/v1/ws"
-        comps.scheme = config.url.scheme?.lowercased() == "https" ? "wss" : "ws"
-        comps.queryItems = Self.queryItems(EventCursor())
-        var req = URLRequest(url: HubTransport.resolve(comps.url!, hub: config.url))
+        let wsURL = WebSocketKeepAlive.webSocketURL(from: config.url, percentEncodedPathSuffix: "/api/v1/ws",
+                                                    queryItems: Self.queryItems(EventCursor()))!
+        var req = URLRequest(url: HubTransport.resolve(wsURL, hub: config.url))
         config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
         RequestClientMetadata.current.apply(to: &req)
@@ -1216,7 +1207,7 @@ final class LiveConnection {
             }
             state = .connected
             sayHello()
-            backoff = 1
+            backoff.reset()
             rejected = false
             accessBlocked = nil
             onConnected?()
@@ -1237,7 +1228,6 @@ final class LiveConnection {
         guard gen == generation else { return }
         if config?.isDemo != true { DevProbe.socket(.dropped) }
         let attempt = state != .connected // not a drop: this attempt never connected
-        personaContracts = false
         trust(.untrusted)
         if closeCode == .policyViolation, let compat = HubCompat(errorCode: closeReason?.trimmingCharacters(in: .whitespacesAndNewlines)) {
             recordIncompatibility(compat, message: incompatibleMessage)
@@ -1305,9 +1295,8 @@ final class LiveConnection {
         })
     }
 
-    /// This socket's authenticated hello: what it may send under the canonical contracts, and which receipts to trust.
+    /// This socket's authenticated hello: which receipts to trust.
     private func heard(_ hello: HubHello) {
-        personaContracts = hello.features.contains(HubNaming.feature)
         trust(hello.sendReceipts)
     }
 
@@ -1383,8 +1372,7 @@ final class LiveConnection {
                                         rand: Double.random(in: 0..<1))
             if fast { fastTries += 1 } else { tries += 1 }
         } else {
-            delay = backoff
-            backoff = min(backoff * 2, 20)
+            delay = backoff.next()
         }
         // A refused credential: slowly (a public address counts failed logins and blocks the address, docs/protocol/protocol.md).
         if rejected { delay = max(delay, Self.rejectedRetry) }
