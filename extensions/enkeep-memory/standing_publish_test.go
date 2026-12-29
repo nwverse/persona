@@ -235,7 +235,7 @@ func TestOverviewRefreshHonorsImmediateMode(t *testing.T) {
 			a.reloadLedgerChanged()
 			a.reloadOverviewChanged()
 			a.reloadPortraitFromDisk(a.stateDir())
-			a.waitWarmPool()
+			waitForTestBackground(a)
 			before, _ := servedPublishFloorAndReason(a)
 
 			// This case isolates overview from the portrait half of the same refresh.
