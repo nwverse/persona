@@ -43,8 +43,8 @@ func usageDimensions() []string {
 }
 
 func usageRangeProp() map[string]any {
-	return enumProp("Use yesterday for the previous calendar day, month_to_date for this month through today and last_month for the previous month in the reporting time zone. 30d is a rolling window.",
-		[]string{"today", yesterday, "7d", "30d", monthToDate, lastMonth})
+	return enumProp("Use yesterday for the previous calendar day, week_to_date for Monday through today (matching weekly budgets), last_week for the previous Monday through Sunday, month_to_date for this month through today and last_month for the previous month in the reporting time zone. 7d and 30d are rolling windows.",
+		[]string{"today", yesterday, "7d", weekToDate, lastWeek, "30d", monthToDate, lastMonth})
 }
 
 func usageFilterProp() map[string]any {

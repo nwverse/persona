@@ -19,6 +19,26 @@ If `recorded_days` is zero, say there are no matching records. Records can be
 incomplete. If the command lacks this range, say so. Never use today's ranking
 or a ranking of changes to identify yesterday's leaders.
 
+## This week or last week
+
+For “Which computer or model used the most tokens this week?” or “What is driving my
+weekly budget?”, call `usage_summary` once with `{"range":"week_to_date","group_by":"model"}`
+(or `group_by` set to `machine` or `launcher`). For the previous Monday through Sunday,
+use `last_week` instead.
+
+- Weeks start on Monday in `time_zone`, matching weekly budgets. Never substitute
+  rolling `7d`, which crosses the Monday boundary on most days of the week.
+- Check that the tool offers the requested range. If it is missing or rejected,
+  explain that this installation cannot report that calendar week.
+- Give the inclusive dates from `start_date` through `end_date` in `time_zone` and
+  how many dates had records (`recorded_days`). Even a recorded day may be incomplete,
+  and today can still change. An empty ranking means there are no matching records;
+  do not name a winner or claim zero use.
+- Use the top-level `token_count` for the scoped total and each ranked entry's
+  `token_count`. Report all leaders tied for first. Neither range includes a comparison.
+- For a short list such as the top three computers burning a model's weekly budget,
+  use `usage_top` with `{"range":"week_to_date","dim":"machine","filter":{"model":"alpha"},"n":3}`.
+
 ## This month or last month
 
 For “Which model used the most tokens last month, and how many did I use in total?”,
@@ -130,6 +150,10 @@ can overlap. An empty list means no budgets are set.
 - Report `period_elapsed_ratio` and `tokens_per_hour` when present. Say the projection
   is an estimate from recorded usage, not a guarantee. Omit fields that are absent
   instead of guessing.
+- To explain which computers, models or launchers drove a budget's usage, call
+  `usage_summary` or `usage_top` with `range` set to `today` for a daily budget or
+  `week_to_date` for a weekly budget, adding `filter: {"model": "..."}` for a
+  model-specific budget.
 - These are personal budgets based on recorded usage. Records may be incomplete.
   Do not present the balance as a provider quota or a guarantee of future access.
 

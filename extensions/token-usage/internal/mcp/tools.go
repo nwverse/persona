@@ -14,6 +14,8 @@ import (
 
 const (
 	yesterday   = "yesterday"
+	weekToDate  = "week_to_date"
+	lastWeek    = "last_week"
 	monthToDate = "month_to_date"
 	lastMonth   = "last_month"
 )
@@ -25,7 +27,7 @@ var (
 )
 
 func calendarReport(name string) bool {
-	return name == yesterday || name == monthToDate || name == lastMonth
+	return name == yesterday || name == weekToDate || name == lastWeek || name == monthToDate || name == lastMonth
 }
 
 // readUsage takes one clock reading so a rollover cannot change the end date
@@ -50,27 +52,39 @@ func (s *server) readUsage(name string, fields map[string]*string) (usage.Range,
 	}
 
 	end := s.now().In(s.loc)
+	y, m, d := end.Date()
+	todayDate := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 	var days int
 	switch name {
 	case "today":
 		days = 1
 	case yesterday:
 		// Yesterday can be 23 or 25 hours long. Anchor the local date at noon.
-		end = time.Date(end.Year(), end.Month(), end.Day()-1, 12, 0, 0, 0, s.loc)
+		end = time.Date(y, m, d-1, 12, 0, 0, 0, s.loc)
 		days = 1
 	case "7d":
+		days = 7
+	case weekToDate:
+		// Weeks start on Monday, matching weekly budgets in internal/budget.
+		sinceMonday := (int(todayDate.Weekday()) + 6) % 7
+		days = sinceMonday + 1
+	case lastWeek:
+		// Previous Monday through Sunday (7 calendar dates). Anchor at local noon to avoid midnight DST gaps.
+		sinceMonday := (int(todayDate.Weekday()) + 6) % 7
+		prevSunday := todayDate.AddDate(0, 0, -sinceMonday-1)
+		end = time.Date(prevSunday.Year(), prevSunday.Month(), prevSunday.Day(), 12, 0, 0, 0, s.loc)
 		days = 7
 	case "30d":
 		days = 30
 	case monthToDate:
-		days = end.Day()
+		days = d
 	case lastMonth:
 		// Day zero is the previous month's last date. Subtracting a month
 		// from March 31 can land back in March. Use noon to avoid midnight gaps.
-		end = time.Date(end.Year(), end.Month(), 0, 12, 0, 0, 0, s.loc)
+		end = time.Date(y, m, 0, 12, 0, 0, 0, s.loc)
 		days = end.Day()
 	default:
-		return usage.Range{}, fmt.Errorf("range must be today, yesterday, 7d, 30d, month_to_date or last_month")
+		return usage.Range{}, fmt.Errorf("range must be today, yesterday, 7d, week_to_date, last_week, 30d, month_to_date or last_month")
 	}
 	var r usage.Range
 	err := s.st.View(func(st *store.State) error {
@@ -96,7 +110,7 @@ func (s *server) period(name string, r usage.Range, fields map[string]*string, r
 	if fields != nil {
 		out["filter"] = fields
 	}
-	if name == yesterday || name == lastMonth || fields != nil || rankBy == "day" {
+	if name == yesterday || name == weekToDate || name == lastWeek || name == lastMonth || fields != nil || rankBy == "day" {
 		out["recorded_days"] = r.RecordedDays
 	}
 	return out

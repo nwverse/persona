@@ -52,6 +52,16 @@ A stable leader may be absent from a change ranking. Today's `before` field has
 the previous total but no breakdown. Use `recorded_days` to distinguish a date
 with records from an empty history.
 
+For “Which model or computer used the most tokens this week?” or to attribute a
+weekly budget across computers, models or launchers, call `usage_summary` with
+`{"range":"week_to_date","group_by":"machine"}` or `usage_top` with
+`{"range":"week_to_date","dim":"model","n":3}`. Use `last_week` for the previous
+Monday through Sunday. Both use Monday-based calendar weeks in the stored time zone,
+matching weekly budgets (`week_to_date` runs Monday through today; `last_week` runs
+the preceding Monday through Sunday). Neither includes `before`, and both report
+`start_date`, `end_date`, `time_zone` and `recorded_days`. The rolling `7d` window
+crosses the Monday boundary and can rank a different leader first.
+
 Ask the Claude assistant “Which model used the most tokens this month, and how many did I use in total?”
 One `usage_summary` call with `{"range":"month_to_date","group_by":"model"}` returns the total
 `token_count` and the ranked models with their own counts, including cache reads and writes.
