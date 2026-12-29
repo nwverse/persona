@@ -18,12 +18,14 @@ func (s *Service) connectorCallerRoles(ctx context.Context, machine, session, or
 	if !known || o == nil || o.By != originByStart || o.Origin != OriginUser || o.Ext != "" || o.Visitor || o.DM != "" {
 		return nil
 	}
-	if !s.schedule().InteractiveConnectorTurn(ctx, machine, session) {
+	canon := s.canonical(machine)
+	if canon == "" || (o.MachineID != "" && !s.sameMachine(canon, o.MachineID)) ||
+		!s.schedule().InteractiveConnectorTurn(ctx, machine, session) {
 		return nil
 	}
 	cfg, ok := s.savedSettings(ctx)
-	cfg, canon := s.effective(ctx, cfg), s.canonical(machine)
-	if !ok || canon == "" || s.isInboxSession(ctx, session) || s.isBackgroundRound(session) ||
+	cfg = s.effective(ctx, cfg)
+	if !ok || s.isInboxSession(ctx, session) || s.isBackgroundRound(session) ||
 		s.outwardReader(ctx, machine, session) || s.autopullReplenishTurnActive(machine, session) {
 		return nil
 	}
@@ -31,7 +33,8 @@ func (s *Service) connectorCallerRoles(ctx context.Context, machine, session, or
 		if !s.sameMachine(canon, cfg.mainRouteMachine()) {
 			return nil
 		}
-	} else if lead := s.directionMachine(ctx, cfg, session); lead != "" && !s.sameMachine(canon, lead) {
+	} else if d, found, loaded := s.directions().Snapshot(ctx, session); !loaded || !found || d.EndedAt != nil ||
+		d.Outside != nil || d.MachineID == "" || !s.sameMachine(canon, d.MachineID) {
 		return nil
 	}
 	return s.rulebooks().CallerRoles(context.WithValue(ctx, &s.prefs.profile, &cfg), session)
@@ -57,10 +60,7 @@ func (s *Service) connectorCallContext(ctx context.Context, sid string) connecto
 	if !known {
 		return connector.CallContext{}
 	}
-	out := connector.CallContext{
-		Track:          connectorMainTrack,
-		OriginDeviceID: s.conversationOriginDevice(sid),
-	}
+	out := connector.CallContext{Track: connectorMainTrack, OriginDeviceID: s.conversationOriginDevice(sid)}
 	if space != "" {
 		out.Track = space
 		if e, ok := s.trackEntryOf(ctx, space); ok {

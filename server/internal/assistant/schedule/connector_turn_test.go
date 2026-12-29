@@ -22,21 +22,27 @@ func TestCallerRolesUnreadableSchedule(t *testing.T) {
 }
 
 func TestCallerRolesChannelInOwnerConversation(t *testing.T) {
-	user := proto.Item{Role: "user", Kind: proto.KindText, Text: "Update the list"}
+	user := ownerItem("u1", proto.KindText, "c-words")
 	remote := user
 	remote.ClientMsgID = channel.ClientMsgID(channel.Feishu, "topic")
+	masquerading := remote
+	masquerading.ToolUseID = "tool-call"
 	page := proto.TurnOriginPage{Items: []proto.Item{user}}
-	if !localConnectorTurn(page) {
+	host := &turnOriginTestHost{page: page, sent: map[string]string{user.ClientMsgID: user.Text}}
+	c := New(host)
+	c.sched.Loaded = true
+	if !c.InteractiveConnectorTurn(t.Context(), "box", "main") {
 		t.Fatal("ordinary user turn refused")
 	}
 	for _, bad := range []proto.TurnOriginPage{
 		{}, {Items: page.Items, Partial: true}, {Items: page.Items, Fallback: true},
-		{Items: []proto.Item{remote}},
+		{Items: []proto.Item{remote}}, {Items: []proto.Item{user, masquerading}},
 		{Items: page.Items, TurnOrigin: &proto.TurnOrigin{Complete: true, Opening: &remote, UserItems: []proto.Item{user}}},
 		{Items: page.Items, TurnOrigin: &proto.TurnOrigin{Complete: true, UserItems: []proto.Item{user}}},
 		{Items: page.Items, TurnOrigin: &proto.TurnOrigin{Complete: true, Opening: &user, UserItems: []proto.Item{user, remote}}},
 	} {
-		if localConnectorTurn(bad) {
+		host.page = bad
+		if c.InteractiveConnectorTurn(t.Context(), "box", "main") {
 			t.Fatalf("accepted untrusted turn %+v", bad)
 		}
 	}
@@ -47,7 +53,8 @@ func TestCallerRolesRecheckCachedTurn(t *testing.T) {
 	c := New(host)
 	c.sched.Loaded = true
 	ctx := t.Context()
-	owner := proto.Item{Role: "user", Kind: proto.KindText, Text: "Update the list"}
+	owner := ownerItem("u1", proto.KindText, "c-words")
+	host.sent = map[string]string{owner.ClientMsgID: owner.Text}
 	unknown, _ := c.WithTurn(ctx, "box", "main")
 	host.page.Items = []proto.Item{owner}
 	if c.InteractiveConnectorTurn(unknown, "box", "main") || host.reads != 1 {
@@ -70,5 +77,29 @@ func TestCallerRolesRecheckCachedTurn(t *testing.T) {
 	c.EndRound("box", "main", "task")
 	if c.InteractiveConnectorTurn(scheduled, "box", "main") {
 		t.Fatal("ending a scheduled round must not upgrade its cached provenance")
+	}
+}
+
+func TestCallerRolesRejectHubDispatchAndUnverifiedInputs(t *testing.T) {
+	for _, id := range []string{"ci-example", "wait_example", "task-start:sample", "leader-note:sample", "model-retry:sample", proto.A2ADeliveryPrefix + "sample"} {
+		host := newOwnerTurnHost(ownerItem("u1", proto.KindText, id))
+		host.sent[id] = ownerTurnWords
+		c := New(host)
+		c.sched.Loaded = true
+		if c.InteractiveConnectorTurn(t.Context(), "box", "main") {
+			t.Errorf("accepted reserved dispatch ID %q", id)
+		}
+	}
+	owner := ownerItem("u1", proto.KindText, "c-words")
+	host := newOwnerTurnHost(owner)
+	c := New(host)
+	c.sched.Loaded = true
+	host.afterRead = func(h *ownerTurnHost) { h.handedOver = true }
+	if c.InteractiveConnectorTurn(t.Context(), "box", "main") {
+		t.Error("accepted handover during the transcript read")
+	}
+	host.handedOver, host.afterRead, host.sent = false, nil, nil
+	if c.InteractiveConnectorTurn(t.Context(), "box", "main") {
+		t.Error("accepted an old transcript without a live send record after restart")
 	}
 }

@@ -137,8 +137,11 @@ outcome uncertain. Reapplying that approval cannot send another POST.
   Use `leader` only to grant access to every active direction leader. Rules are evaluated in order. Missing or empty
   `caller_roles` makes a rule unconditional with respect to roles. A role mismatch skips that rule. Place a matching
   unconditional `confirm` immediately after the grant if another policy could otherwise allow that action.
-  Only interactive owner Assistant turns on the known main track and the assigned computer can qualify.
-  Scheduled work, background or Inbox turns, coding Agents, spaces, channel topics, side chats, guests, closed directions
+  The hub must vouch for every user input in the current turn from a paired owner app. A restart clears this proof
+  until the owner sends a new message. Channel and voice inputs, shared content, shortcuts and automated messages
+  cannot authorize a write, even in an existing owner conversation. Main must match its configured route. An active
+  direction must have an explicit computer assignment. A recorded origin computer must also match the caller.
+  Scheduled work, background or Inbox turns, coding Agents, spaces, side chats, guests, closed directions
   and unresolved identities get no roles. Command gates receive no roles. They omit conditional allows and enforce
   conditional refusals and confirmations without the role condition. The Lark command gate rejects role configuration.
   Each bypass requires a successful append to `plugin_audit` before dispatch. Failure or timeout requires confirmation.

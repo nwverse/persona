@@ -10,6 +10,7 @@ import (
 	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/schedule/scheduletest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -21,7 +22,13 @@ func TestConnectorCallContextOriginDeviceLifecycle(t *testing.T) {
 	s, _, _ := infoUseService(t)
 
 	// Initially empty
-	send := func(text string, device wireids.DeviceID) {
+	check := func(want string) {
+		t.Helper()
+		if got := s.connectorCallContext(ctx, "qa-main"); got.OriginDeviceID != want || got.Track != "main" {
+			t.Fatalf("call context = %+v, want main with device %q", got, want)
+		}
+	}
+	send := func(text string, device wireids.DeviceID, want string) {
 		t.Helper()
 		params := map[string]any{}
 		if text != "" {
@@ -29,34 +36,24 @@ func TestConnectorCallContextOriginDeviceLifecycle(t *testing.T) {
 		}
 		_, err := s.SendParams(ctx, SendParams{MachineID: "m1", SessionID: "qa-main", Params: params, Human: device != "", OriginDeviceID: device})
 		mustDo(t, err)
-	}
-	check := func(want string) {
-		t.Helper()
-		if got := s.connectorCallContext(ctx, "qa-main"); got.OriginDeviceID != want || got.Track != "main" {
-			t.Fatalf("call context = %+v, want main with device %q", got, want)
-		}
+		check(want)
 	}
 	check("")
 
 	// Turn 1 from Android phone A via SendParams
-	send("check battery", "dev_android_a")
-	check("dev_android_a")
+	send("check battery", "dev_android_a", "dev_android_a")
 
 	// Node empty-params probe (!said) must NOT clobber the current turn's origin device
-	send("", "")
-	check("dev_android_a")
+	send("", "", "dev_android_a")
 
 	// Turn 2 from Android phone B replaces phone A immediately
-	send("take screenshot", "dev_android_b")
-	check("dev_android_b")
+	send("take screenshot", "dev_android_b", "dev_android_b")
 
 	// Turn 3 from Web (paired non-Android device) replaces phone B so Android-only connectors fall back to default_device
-	send("run task on default phone", "dev_web_browser1")
-	check("dev_web_browser1")
+	send("run task on default phone", "dev_web_browser1", "dev_web_browser1")
 
 	// Turn 4 from channel / non-device trigger (OriginDeviceID == "") clears previous device (zero staleness)
-	send("message from channel", "")
-	check("")
+	send("message from channel", "", "")
 
 	// Re-set to phone A, then simulate background/scheduled/supervision relay clearing it
 	s.setConversationOriginDevice("qa-main", "dev_android_a")
@@ -73,11 +70,11 @@ func TestConnectorCallContextOriginDeviceLifecycle(t *testing.T) {
 
 func TestConnectorCallerRoles(t *testing.T) {
 	e := directionEnv(t, &memStore{})
-	s, f := e.s, e.f
-	ctx, now := t.Context(), time.Now()
+	s, f, ctx, now := e.s, e.f, t.Context(), time.Now()
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
-	e.leaders("lead", "closed")
+	e.leaders("lead", "closed", "unbound", "misrouted")
 	setDirections(t, s, map[string]*directionowner.Direction{
+		"unbound": {}, "misrouted": {MachineID: "other"},
 		"lead": {MachineID: "server", Project: "alpha"}, "closed": {MachineID: "server", Project: "beta", EndedAt: &now},
 	})
 	check := func(machine, id, origin string, mainTrack bool, want ...string) {
@@ -86,7 +83,9 @@ func TestConnectorCallerRoles(t *testing.T) {
 			t.Fatalf("roles for %q on %q from %q = %v, want %v", id, machine, origin, got, want)
 		}
 	}
-	attestScheduleOwnerTurn(t, s, f, "server", "conv1", "Update the list")
+	s.originSet(ctx, "server", "conv1", OriginUser, "", "")
+	channels := []string{"larkx", "wechat", "voice"}
+	scheduletest.CheckConnectorSources(t, "conv1", channels, s.SendParams, f.setItems, s.connectorCallerRoles, "main")
 	check("server", "conv1", OriginUser, true, "main")
 	check("server", "conv1", OriginTask, true)
 	check("server", "conv1", "", false)
@@ -99,16 +98,23 @@ func TestConnectorCallerRoles(t *testing.T) {
 		s.originSet(ctx, "server", "conv1", source, "", "")
 		check("server", "conv1", "", true)
 	}
-	for _, id := range []string{"lead", "closed", "server/lead", " lead", "ordinary"} {
-		s.originSet(ctx, "server", id, OriginUser, "", "")
-	}
-	check("server", "lead", "", true, "leader", "leader:lead", "leader:alpha")
+	s.originSet(ctx, "server", "lead", OriginUser, "", "")
+	scheduletest.CheckConnectorSources(t, "lead", channels, s.SendParams, f.setItems, s.connectorCallerRoles, "leader", "leader:lead", "leader:alpha")
 	check("other", "lead", "", true)
-	for _, id := range []string{"closed", "server/lead", " lead", "ordinary", "missing"} {
+	for _, id := range []string{"unbound", "misrouted", "closed", "server/lead", " lead", "ordinary"} {
+		attestScheduleOwnerTurn(t, s, f, "server", id, "Update the list")
 		check("server", id, "", true)
 	}
+	check("server", "missing", "", true)
 	f.setItems()
 	check("server", "lead", "", true)
+	attestScheduleOwnerTurn(t, s, f, "server", "conv1", "Check the list")
+	s.originSet(ctx, "other", "conv1", OriginUser, "foreign", "")
+	check("server", "conv1", "", true)
+	s.originSet(ctx, "server", "conv1", OriginUser, "", "")
+	f.setHello(func(h *Hello) { h.Assistant.MachineID = "" })
+	setSettings(t, s, func(v *Settings) { v.MachineID, v.MainMachineID = "", "" })
+	check("server", "conv1", "", true)
 	for _, o := range []convOrigin{{Ext: "sample"}, {Visitor: true}, {DM: "visitor"}} {
 		s, f = directionRouteEnv(t)
 		f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Update the list"})
@@ -120,10 +126,8 @@ func TestConnectorCallerRoles(t *testing.T) {
 func TestConversationOriginDeviceConcurrent(t *testing.T) {
 	s := withKnowledge(&Service{})
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func(worker int) {
-			defer wg.Done()
+	for worker := range 8 {
+		wg.Go(func() {
 			for j := 0; j < 100; j++ {
 				sid := fmt.Sprintf("conv-%d", j%4)
 				dev := fmt.Sprintf("dev_%d_%d", worker, j)
@@ -133,7 +137,7 @@ func TestConversationOriginDeviceConcurrent(t *testing.T) {
 					s.clearConversationOriginDevice(sid)
 				}
 			}
-		}(i)
+		})
 	}
 	wg.Wait()
 }
@@ -196,18 +200,14 @@ func TestScheduledTurnClearsOriginDeviceOnReusedConversation(t *testing.T) {
 	if got := s.connectorCallContext(ctx, "conv1"); got.OriginDeviceID != "dev_phone_a" {
 		t.Fatalf("setup OriginDeviceID = %q, want dev_phone_a", got.OriginDeviceID)
 	}
-	if err := s.schedule().ResumeOwn(ctx, "server", "conv1", map[string]any{"session_id": "conv1", "text": "scheduled follow-up"}, false); err != nil {
-		t.Fatalf("resumeOwn: %v", err)
-	}
+	mustDo(t, s.schedule().ResumeOwn(ctx, "server", "conv1", map[string]any{"session_id": "conv1", "text": "scheduled follow-up"}, false))
 	if got := s.connectorCallContext(ctx, "conv1"); got.OriginDeviceID != "" {
 		t.Fatalf("after resumeOwn: OriginDeviceID = %q, want empty", got.OriginDeviceID)
 	}
 
 	// 2. Direct DeviceAssistantSend into an existing session_id (e.g. runTask) also clears origin_device_id.
 	s.setConversationOriginDevice("conv1", "dev_phone_b")
-	if err := s.call(ctx, "server", DeviceAssistantSend, map[string]any{"session_id": "conv1", "text": "scheduled task run"}, nil); err != nil {
-		t.Fatalf("DeviceAssistantSend: %v", err)
-	}
+	mustDo(t, s.call(ctx, "server", DeviceAssistantSend, map[string]any{"session_id": "conv1", "text": "scheduled task run"}, nil))
 	if got := s.connectorCallContext(ctx, "conv1"); got.OriginDeviceID != "" {
 		t.Fatalf("after DeviceAssistantSend to existing session: OriginDeviceID = %q, want empty", got.OriginDeviceID)
 	}

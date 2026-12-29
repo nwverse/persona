@@ -99,16 +99,7 @@ func (e *autoEnv) lastCard(t *testing.T) proto.Interaction {
 }
 
 func (e *autoEnv) autoRules(t *testing.T) []map[string]any {
-	t.Helper()
-	code, out := call(t, e.mux, "GET", "/api/v1/connectors/sent/auto-allow-rules", e.master(), "")
-	if code != 200 {
-		t.Fatalf("list: %d %v", code, out)
-	}
-	var list []map[string]any
-	for _, r := range out["rules"].([]any) {
-		list = append(list, r.(map[string]any))
-	}
-	return list
+	return e.rulesAt(t, "/api/v1/connectors/sent/auto-allow-rules")
 }
 
 func auditOf(rows []auditRow, action string) []auditRow {
@@ -348,6 +339,10 @@ func (c *namedAutoConn) Actions() []proto.Tool {
 }
 
 func TestSentLedgerCallerRolesAndAutoAllow(t *testing.T) {
+	CheckCallerRoleWrites(t, nil)
+}
+
+func CheckCallerRoleWrites(t *testing.T, write func(*testing.T, *Manager)) {
 	h, st, c := newTestManager(t), newAuditingStore(), &autoExt{}
 	h.store = st
 	h.cfg.ConnectorGate = []connector.Rule{{Connector: c.ID(), Action: "ext_update", Decision: connector.Allow, CallerRoles: []string{"main"}}}
@@ -357,10 +352,15 @@ func TestSentLedgerCallerRolesAndAutoAllow(t *testing.T) {
 	}
 	ctx := connector.WithCallContext(connector.WithOwnerCaller(t.Context()), connector.CallContext{ConversationID: "conv1", CallerRoles: []string{"main"}})
 	args := json.RawMessage(`{"text":"private sample"}`)
-	if !h.NeedsCallerRoles() || h.connectors.Call(ctx, "ext_update", args, nil).IsError || len(c.did) != 1 {
-		t.Fatal("role write did not run")
+	if write == nil {
+		write = func(t *testing.T, h *Manager) {
+			if !h.NeedsCallerRoles() || h.connectors.Call(ctx, "ext_update", args, nil).IsError {
+				t.Fatal("role write did not run")
+			}
+		}
 	}
-	if rows := st.take(); len(rows) != 1 || rows[0].Action != connector.CallerRoleAuditAction || rows[0].ID != c.ID() || rows[0].Actor != "conversation:conv1" || rows[0].Detail["matched_role"] != "main" || strings.Contains(string(mustJSON(rows)), "private sample") {
+	write(t, h)
+	if rows := st.take(); len(c.did) != 1 || len(rows) != 1 || rows[0].Action != connector.CallerRoleAuditAction || rows[0].ID != c.ID() || rows[0].Actor != "conversation:conv1" || rows[0].Detail["matched_role"] != "main" || strings.Contains(string(mustJSON(rows)), "private sample") {
 		t.Fatalf("unexpected role audit: %+v", rows)
 	}
 	st.fail = true
@@ -370,9 +370,7 @@ func TestSentLedgerCallerRolesAndAutoAllow(t *testing.T) {
 	t.Run("Postgres", func(t *testing.T) {
 		database := storagePostgres(t)
 		h.store = database
-		if h.connectors.Call(ctx, "ext_update", args, nil).IsError {
-			t.Fatal("write with persistent audit failed")
-		}
+		write(t, h)
 		if rows, err := database.ExtensionAudits(ctx, c.ID(), 1); err != nil || len(rows) != 1 || rows[0].Action != connector.CallerRoleAuditAction || objectOf(t, rows[0].Detail)["matched_role"] != "main" {
 			t.Fatalf("missing role audit: %v", err)
 		}

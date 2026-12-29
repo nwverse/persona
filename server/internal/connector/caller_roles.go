@@ -46,7 +46,12 @@ func matchCallerRoles(want, have []string) (string, bool) {
 
 // NeedsCallerRoles avoids a transcript read when no configured gate needs one.
 func (r *Registry) NeedsCallerRoles() bool {
-	return r != nil && slices.ContainsFunc(r.rules, func(rule Rule) bool { return len(rule.CallerRoles) > 0 })
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return slices.ContainsFunc(r.rules, func(rule Rule) bool { return len(rule.CallerRoles) > 0 })
 }
 
 // CallerRoleAudit is the safe attribution of one role-based let-through, defined with the connector wire contracts so

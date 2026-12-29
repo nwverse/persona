@@ -74,18 +74,12 @@ type originCase struct {
 
 func originCases() []originCase {
 	cats := func(c ...string) *[]string { s := append([]string{}, c...); return &s }
-	full := func(categories []string) func() context.Context {
-		return func() context.Context {
-			ctx := connector.WithCallContext(context.Background(), connector.CallContext{
-				Track: "main", TrackKind: "main", Categories: categories,
-				ConversationID: "conv1", OriginDeviceID: "dev_phone",
-			})
-			return connector.WithOwnerCaller(ctx)
-		}
-	}
 	owner := func(name string, categories []string, want *[]string) originCase {
 		from := serve.CallFrom{Track: "main", TrackKind: "main", Categories: want, ConversationID: "conv1", OriginDeviceID: "dev_phone"}
-		return originCase{name: name, ctx: full(categories), wantFrom: from, wantOwner: true}
+		return originCase{name: name, wantFrom: from, wantOwner: true, ctx: func() context.Context {
+			cc := connector.CallContext{Track: "main", TrackKind: "main", Categories: categories, ConversationID: "conv1", OriginDeviceID: "dev_phone"}
+			return connector.WithCallContext(connector.WithOwnerCaller(context.Background()), cc)
+		}}
 	}
 	return []originCase{
 		owner("categories known", []string{"work", "family"}, cats("work", "family")),
@@ -103,10 +97,7 @@ func originCases() []originCase {
 		},
 		{
 			// No CallContext and no owner mark at all (a node's agent call): nothing may be invented on replay.
-			name:      "no call context",
-			ctx:       func() context.Context { return connector.WithoutOwnerCaller(context.Background()) },
-			wantFrom:  serve.CallFrom{},
-			wantOwner: false,
+			name: "no call context", ctx: func() context.Context { return connector.WithoutOwnerCaller(context.Background()) },
 		},
 	}
 }
@@ -156,8 +147,7 @@ func TestConnectorApprovalKeepsCallContextSynchronous(t *testing.T) {
 				text, err := op.Apply(foreignResolutionCtx(), proto.Resolution{Allow: &allow})
 				return approval.Outcome{Text: text}, err
 			}
-			res := h.callConnector(tc.ctx(), asker{machine: "box", session: "conv1"}, "sample_post", json.RawMessage(originArgs))
-			if res.IsError {
+			if res := h.callConnector(tc.ctx(), asker{machine: "box", session: "conv1"}, "sample_post", json.RawMessage(originArgs)); res.IsError {
 				t.Fatalf("callConnector = %+v", res)
 			}
 			checkOrigin(t, c, tc)
@@ -174,8 +164,7 @@ func TestConnectorApprovalKeepsCallContextLegacyAsk(t *testing.T) {
 			h.opts.Ask = func(context.Context, proto.Interaction) (proto.Resolution, error) {
 				return proto.Resolution{Allow: &allow}, nil
 			}
-			res := h.callConnector(tc.ctx(), asker{machine: "box", session: "conv1"}, "sample_post", json.RawMessage(originArgs))
-			if res.IsError {
+			if res := h.callConnector(tc.ctx(), asker{machine: "box", session: "conv1"}, "sample_post", json.RawMessage(originArgs)); res.IsError {
 				t.Fatalf("callConnector = %+v", res)
 			}
 			checkOrigin(t, c, tc)
@@ -224,10 +213,7 @@ func TestConnectorApprovalKeepsCallContextAcrossRestart(t *testing.T) {
 				if op.Durable == nil {
 					t.Fatal("no durable descriptor")
 				}
-				var err error
-				if raw, err = json.Marshal(*op.Durable); err != nil {
-					t.Fatalf("marshal durable: %v", err)
-				}
+				raw = []byte(originJSON(t, *op.Durable))
 				return approval.Outcome{Clarifying: true, Text: approval.WaitingText}, nil
 			}
 			h1.callConnector(tc.ctx(), asker{machine: "box", session: "conv1"}, "sample_post", json.RawMessage(originArgs))
@@ -260,10 +246,7 @@ func TestConnectorDurableWithoutCallContextFieldsStaysEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	d = d.WithOrigin("box", "conv1").WithPolicy(proto.DecisionOutward, false, false).WithOccurrence("ix_legacy", time.Now().UTC(), time.Now().UTC().Add(15*time.Minute))
-	raw, err := json.Marshal(d)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := []byte(originJSON(t, d))
 	var restored approval.Durable
 	if err := json.Unmarshal(raw, &restored); err != nil {
 		t.Fatal(err)
