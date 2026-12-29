@@ -117,7 +117,7 @@ func insertUrgent(d W122QueueDeps, ctx context.Context, q W122QueueProc, in any,
 	for _, w := range slices.Backward(displaced) {
 		if err := d.W122WriteAgain(ctx, q.Raw(), w); err != nil {
 			cause = errors.Join(cause, err)
-			break
+			continue
 		}
 		delete(c.pending, w.id)
 	}
