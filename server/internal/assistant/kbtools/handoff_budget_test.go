@@ -11,9 +11,11 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
-func TestHandoffReadTimeoutIsSecondsScale(t *testing.T) {
-	if memoryapp.HandoffReadTimeout < 700*time.Millisecond || memoryapp.HandoffReadTimeout > 900*time.Millisecond {
-		t.Fatalf("handoff budget = %s, want ~800ms", memoryapp.HandoffReadTimeout)
+// The engine's slow tail on a loaded machine must fit both budgets.
+func TestRecallBudgetsCoverSlowEngine(t *testing.T) {
+	const slowest = 1400 * time.Millisecond
+	if memoryapp.HandoffReadTimeout <= slowest || memoryapp.MainReadTimeout-mainFactFinish <= slowest {
+		t.Fatalf("handoff %s, main %s less %s", memoryapp.HandoffReadTimeout, memoryapp.MainReadTimeout, mainFactFinish)
 	}
 }
 
@@ -70,7 +72,7 @@ func TestPrepareHandoffDeadlineReturnsEmpty(t *testing.T) {
 	if len(rows) != 0 {
 		t.Fatalf("expected no rows past the budget, got %v", rows)
 	}
-	if elapsed := time.Since(start); elapsed > 1200*time.Millisecond {
+	if elapsed := time.Since(start); elapsed > memoryapp.HandoffReadTimeout+400*time.Millisecond {
 		t.Fatalf("handoff ignored its budget: %s", elapsed)
 	}
 }

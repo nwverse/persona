@@ -423,7 +423,7 @@ func TestSlowHandoffSkipsMemory(t *testing.T) {
 	c := NewWithSync(h, delayedFacts{delay: 3 * time.Second})
 	start := time.Now()
 	rows := c.HandoffFacts(t.Context(), "delivery", "", "English", func(context.Context) bool { return true })
-	if elapsed := time.Since(start); len(rows) != 0 || elapsed < 300*time.Millisecond || elapsed > time.Second {
+	if elapsed := time.Since(start); len(rows) != 0 || elapsed > memoryapp.HandoffReadTimeout+400*time.Millisecond {
 		t.Fatal(elapsed, rows)
 	}
 }

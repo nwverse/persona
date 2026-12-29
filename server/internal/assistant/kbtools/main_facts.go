@@ -72,6 +72,10 @@ func (r semanticFacts) narrowsLocal() bool {
 
 const mainFactTimeout = memoryapp.MainReadTimeout
 
+// mainFactFinish is kept back for fusion and the final checks, even if a reader
+// ignores cancellation. They took up to 86 ms on a loaded machine.
+const mainFactFinish = 150 * time.Millisecond
+
 // Match whole conversational turns only. A short name or a ticket number
 // remains useful even when it has no surrounding words.
 // i18n-ignore: matches conversational filler in the original user query.
@@ -259,8 +263,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 		return nil
 	}
 	deadline, _ := ctx.Deadline()
-	// Leave room for final authorization and fusion even if a reader ignores cancellation.
-	deadline = deadline.Add(-200 * time.Millisecond)
+	deadline = deadline.Add(-mainFactFinish)
 	semanticCtx, stop := context.WithDeadline(ctx, deadline)
 	defer stop()
 	// The provider branch keeps its own reason. After a timeout it may still be

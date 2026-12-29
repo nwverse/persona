@@ -330,7 +330,7 @@ func AssertTurnDeadline(t *testing.T, r *TurnReader, run func() string) {
 	r.Configured, r.Block = true, true
 	start := time.Now()
 	got := run()
-	if elapsed := time.Since(start); got != "fixed snapshot" || elapsed < time.Second || elapsed > 1800*time.Millisecond || len(r.Asked) != 1 || r.Primary != 0 {
+	if elapsed := time.Since(start); got != "fixed snapshot" || elapsed < memoryapp.MainReadTimeout-200*time.Millisecond || elapsed > memoryapp.MainReadTimeout+600*time.Millisecond || len(r.Asked) != 1 || r.Primary != 0 {
 		t.Fatalf("snapshot=%q elapsed=%s scene=%d primary=%d", got, elapsed, len(r.Asked), r.Primary)
 	}
 }

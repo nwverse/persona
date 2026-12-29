@@ -554,15 +554,15 @@ func (r delayedFacts) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.Memo
 }
 
 func TestMainFactsAcceptsSlowProvider(t *testing.T) {
-	c := NewWithSync(newHost(t), delayedFacts{delay: 900 * time.Millisecond})
+	c := NewWithSync(newHost(t), delayedFacts{delay: 1500 * time.Millisecond})
 	if got := c.MainFacts(t.Context(), "warehouse delivery", nil); len(got) != 1 {
 		t.Fatalf("expected one fact within the read budget, got %d", len(got))
 	}
 }
 
 func TestMainFactsTimeout(t *testing.T) {
-	c := NewWithSync(newHost(t), delayedFacts{delay: 3 * time.Second})
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	c := NewWithSync(newHost(t), delayedFacts{delay: 4 * time.Second})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	if len(c.MainFacts(ctx, "warehouse delivery", nil)) != 0 || ctx.Err() != nil {
 		t.Fatal("late result delivered or caller deadline exhausted")
@@ -1708,7 +1708,7 @@ func TestSemanticFusionReserve(t *testing.T) {
 	NewWithSync(newHost(t), r).MainFacts(WithMemoryPersonal(t.Context(), true), "orchard irrigation", nil)
 	select {
 	case d := <-r.budget:
-		if d > time.Second || d <= 0 {
+		if d > mainFactTimeout-mainFactFinish || d <= mainFactTimeout-2*mainFactFinish {
 			t.Fatal(d)
 		}
 	default:
