@@ -73,9 +73,18 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := routes.ListContext(ownerReadCloseCtx(r.Context(), r), page)
-	ext, wantCards := r.Header.Get(RoleHeader) == roleExtension, fullRole(r) && page.Cards()
+	ext, full := r.Header.Get(RoleHeader) == roleExtension, fullRole(r)
 	var partial bool
 	moves := s.viewBook.Moves() // before the kept list is checked: a build is given the runs that the check has read
+	source := s.todoListSource(ctx).WithTaskChanges(s.revision.Writes(), moves)
+	eligibleEarly304 := full && !page.HasCursor()
+	revFn := func() (string, string, string) {
+		return routes.TaskValidatorRevision(ctx, source, func() string { return s.currentTaskRevision(ctx, s.todoListSettings(ctx), moves) })
+	}
+	earlyQueryKey, beforeStoreVer, early304 := s.todoListResponses.taskValidators.TryEarlyNotModified(w, r, page, eligibleEarly304, i18n.From(ctx), full, revFn)
+	if early304 {
+		return
+	}
 	build := func(ctx context.Context) (routes.ListSnapshot, error) {
 		cfg := s.todoListSettings(ctx)
 		gen, writes := s.viewBook.Gen(), s.revision.Writes()
@@ -111,7 +120,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 		if conversation := page.RelatedConversationID(); conversation != "" {
 			related = todolist.RelatedConversationIDs(rows, conversation, taskConversationFields)
 		}
-		return routes.BuildSnapshot(rows, revision, page.NeedsColdDetails() || !hasCold, fullRole(r), wantCards,
+		return routes.BuildSnapshot(rows, revision, page.NeedsColdDetails() || !hasCold, full, full && page.Cards(),
 			func(row listedTodo) bool { return related == nil || related[row.ID] },
 			func(row listedTodo) (assistantwire.TaskSummary, string, string) {
 				task := *row.taskSummary
@@ -135,14 +144,12 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 			func(row listedTodo) (any, any) { return s.waitingCard(cardCtx, row) },
 		), nil
 	}
-	if fullRole(r) {
-		routes.ServeCachedList(w, r.WithContext(ctx), page, &s.todoListResponses.tasks, s.todoListSource(ctx).WithTaskChanges(s.revision.Writes(), moves), build, errTodosUnavailable)
+	snapshot, pinnedToken, pin, err := routes.ReadListSnapshot(ctx, page, full, &s.todoListResponses.tasks, source, build)
+	if taskRefusal().Refuse(w, false, partial || err != nil, err) {
 		return
 	}
-	snapshot, err := build(ctx)
-	if !taskRefusal().Refuse(w, false, partial || err != nil, err) {
-		routes.ServeListPage(w, r, page, snapshot)
-	}
+	s.todoListResponses.taskValidators.ServeListPageAndRecord(w, r, page, snapshot, pinnedToken, pin,
+		eligibleEarly304, earlyQueryKey, beforeStoreVer, revFn)
 }
 
 // currentTaskRevision is the revision of the task list as last worked out. A change of the runs that waits to be looked at

@@ -23,7 +23,15 @@ func servePage(t *testing.T, snap routes.ListSnapshot, q url.Values) *httptest.R
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
-	routes.ServeListPage(rec, httptest.NewRequest(http.MethodGet, "/api/v1/tasks?"+q.Encode(), nil), page, snap)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/tasks?"+q.Encode(), nil)
+	var cache routes.PageValidatorCache
+	cache.ServeListPageAndRecord(rec, req, page, snap, "", nil, !page.HasCursor(), q.Encode(), "1",
+		func() (string, string, string) { return "key", snap.Revision(), "1" })
+	if rec.Code == http.StatusRequestEntityTooLarge {
+		if _, _, recorded := cache.Match(q.Encode(), "key", []string{"*"}); recorded || rec.Header().Get("ETag") != "" {
+			t.Fatal("oversize planning row emitted or recorded a validator")
+		}
+	}
 	return rec
 }
 
@@ -62,7 +70,7 @@ func TestPlanningPageBounds(t *testing.T) {
 		{"single row too large", 1, strings.Repeat("<", 1<<19), 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			snap := routes.NewListSnapshot(tc.count, "")
+			snap := routes.NewListSnapshot(tc.count, "revision")
 			for i := range tc.count {
 				snap.Add(w.TaskSummary{ID: w.TaskID(fmt.Sprint(i)), Manager: "assistant", Title: "Task", Phase: w.CoreTaskPhaseDone,
 					UpdatedAt: time.Unix(int64(tc.count-i), 0).UTC(), Planning: taskview.Planning(tc.notes, nil, nil, false)}, "Task", tc.notes, taskview.Count)

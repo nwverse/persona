@@ -1,5 +1,30 @@
 # larkx changelog
 
+## 0.26.0 - 2026-12-29
+
+- Render Feishu rich-text `POST` messages in Persona Messages with structured parts: headings, paragraphs, lists, quotes, code blocks with language, dividers, inline marks, links, @mentions, emojis and inline images in their original order. The plain `text` field for copy and notifications is unchanged.
+- Persist parsed parts in a new additive `messages.parts` column (`'[]'` for existing rows) and fall back to the previous plain-text parts for unknown, malformed, too-deep or over-limit rich text.
+
+## 0.25.0 - 2026-12-29
+
+- Add the read-only `larkx_calendar_events` tool to list the account's busy calendar events overlapping a window (`start` / `end` as `YYYY-MM-DD` or RFC3339, `days` 1–90 default 7, `limit` 1–500 default 100), oldest first, with id, title, start/end, calendar and link.
+- Feed calendar items into `connector.items.list` under the stable kind `events`: busy occurrences from yesterday through 8 days ahead and the latest 30 occurrences from the 90 days behind that. Every occurrence keeps the same `(kind, id)` as it ages. Existing docs items are unchanged, and calendar failures leave the docs items intact while logging only the error type.
+- Date-only `start`/`end` values and displayed times follow the hub's current time zone (`hub.timezone`, refreshed via `hub.context` at each calendar operation, falling back to local time); knowledge-base calendar items now also persist changed end times, calendars and links.
+
+## 0.24.1 - 2026-12-29
+
+- Restrict thread-page media refs to pictures and static stickers: file and voice entries are description-only (name, size, mime, duration) and a video keeps only its cover `thumb`, matching the connector thread-media contract (archive media refs are unchanged).
+
+## 0.24.0 - 2026-12-29
+
+- Keep the resource key and Feishu metadata (name, size, MIME, duration and video cover) for inbound `FILE`, `AUDIO` and `MEDIA` messages in `normalize()`; pictures, stickers and rich-text post images are unchanged.
+- Serve file, voice and video media through `connector.thread.media` and `connector.archive.media` with the existing `m:<message>:<key>` refs and 4 MB / 20 MB caps, sniffing MIME from the bytes when needed. Resource keys stay out of logs and message parts.
+- Emit `file`, `audio` and `video` parts in Persona Messages (with name/size/ext, duration and a video poster where known), and let the message media route serve non-image bytes with a sensible MIME instead of 415; video posters are served with `?cover=1`.
+
+## 0.23.1 - 2026-12-29
+
+- Replace hardcoded light-mode inline-code RGB colors (`#eff0f1` / `#1f2329`) in `@mention` and rich-text `POST` rendering with native `CODE` (`tag=30`, `CodeProperty`) elements wrapping `TEXT(1)` children, keep code-formatted links on theme-safe `A(6)` elements, emit native `QUOTE` (`tag=29`, `QuoteProperty`) blocks for `@mention` quote lines, and decode `CODE(30)` child text on Markdown read-back.
+
 ## 0.23.0 - 2026-12-29
 
 - Add explicit `at_all: true` to group and topic-group `larkx_send` and `larkx_edit` actions. It emits one native everyone AT node alongside named mentions, is refused for direct or unverified destinations, and leaves literal `@所有人` / `@All` text inert unless explicitly enabled.

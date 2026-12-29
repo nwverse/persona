@@ -164,12 +164,8 @@ type AssistantHealthClaudeMD struct {
 	StateDir    string
 	// HealthDir is the health space's directory name in StateDir: "" is the built-in manager's "health", another's
 	// "health-<id>" (identity.HealthDirName).
-	HealthDir      string
-	Language       string
-	Water          bool // The owner's added intake items; false when the Health module is absent or unavailable.
-	Strength       bool
-	Protein        bool
-	ItemsAvailable bool // The module can add items, including when neither intake item is added yet.
+	HealthDir string
+	Language  string
 	// ViewsSkill renders the compact form for a node whose managed persona-views skill is ready: it points there
 	// instead of carrying the inline example (the main assistant's own pair is AssistantClaudeMD.FullViewGuide).
 	ViewsSkill bool
@@ -1483,7 +1479,8 @@ func RenderRouteAgent() string { return render("assistant/route_agent", nil) }
 // and the goal of the knowledge-base project it is filed under. Lang is the owner's language (i18n code; "" or
 // zh-Hans: Chinese).
 type DirectionNotes struct {
-	Lang, Name, Notes, ProjectName, ProjectGoal string
+	Lang, Name, Notes, ProjectName, ProjectGoal, ProjectSlug string
+	Lookup                                                   WorkerLookup
 }
 
 // Empty: nothing the owner wrote and no project goal, so nothing is added to the leader's policy.
