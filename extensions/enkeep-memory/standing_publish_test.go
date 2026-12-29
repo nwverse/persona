@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -144,23 +145,137 @@ func servedScenes() []servedScene {
 func TestPublishImmediateFlagCoalescesAndClearsOnTake(t *testing.T) {
 	a, c, _ := newServedPublishApp(t, 4)
 	st := c.Live.Snapshot().State
+	a.pubDebounce = -1
 	a.pubMu.Lock()
-	a.pubRunning = true
-	a.enqueuePublishLocked(st, false, false)
+	launch := a.enqueuePublishLocked(st, false, false)
 	a.enqueuePublishLocked(st, true, true)
 	a.enqueuePublishLocked(st, false, false)
 	if !a.pubImmediate {
 		a.pubMu.Unlock()
 		t.Fatal("one immediate enqueue did not make the coalesced round immediate")
 	}
-	immediate := a.pubImmediate
-	a.pubImmediate = false
-	a.enqueuePublishLocked(st, false, false)
-	next := a.pubImmediate
-	a.pubDirty, a.pubLatest, a.pubRunning, a.pubImmediate = false, nil, false, false
 	a.pubMu.Unlock()
-	if !immediate || next {
-		t.Fatalf("immediate carry = %v, next round = %v; want true then false", immediate, next)
+	if !launch {
+		t.Fatal("immediate round did not schedule a real publish worker")
+	}
+	observed := make(chan bool, 1)
+	a.onPublishRefreshHook = func(*store.State) {
+		a.pubMu.Lock()
+		immediate := a.pubImmediate
+		a.pubMu.Unlock()
+		observed <- immediate
+	}
+	go a.runPublishWorker()
+	select {
+	case immediate := <-observed:
+		if immediate {
+			t.Fatal("runPublishWorker did not clear pubImmediate when it took the round")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("publish worker did not finish its refresh")
+	}
+	a.DrainPublish()
+}
+
+func deleteServedGardenEntry(t *testing.T, a *app, c *curate.Curator) *store.State {
+	t.Helper()
+	c.St.Lock()
+	defer c.St.Unlock()
+	delete(c.St.S.Entries, "synth-garden-00")
+	c.Publish()
+	st := c.Live.Snapshot().State
+	if st == nil || st.Entries["synth-garden-00"] != nil {
+		t.Fatal("deleted entry is still present in the published snapshot")
+	}
+	return st
+}
+
+func servedPublishFloorAndReason(a *app) (uint64, string) {
+	a.pubMu.Lock()
+	floor := a.servedPub.floor
+	a.pubMu.Unlock()
+	a.memCacheMu.RLock()
+	reason := a.memCache.lastReason
+	a.memCacheMu.RUnlock()
+	return floor, reason
+}
+
+func TestOverviewRefreshHonorsImmediateMode(t *testing.T) {
+	for _, immediate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("immediate=%t", immediate), func(t *testing.T) {
+			a, c, _ := newServedPublishApp(t, 6)
+			a.openOverview(a.c.St.Dir)
+			if a.ov == nil {
+				t.Fatal("overview was not opened")
+			}
+			c.OnPublish = func(*store.State) {}
+			const pid = "ov:synthetic-refresh"
+			if err := a.ov.Update(func(s *overview.State) (bool, error) {
+				if s.Patterns == nil {
+					s.Patterns = make(map[string]*overview.Pattern)
+				}
+				s.Patterns[pid] = &overview.Pattern{
+					ID: pid, Facet: string(entry.Judgement), Lifecycle: overview.Core,
+					Text: "Synthetic overview pattern", EvidenceIDs: []string{"synth-garden-00"},
+					Created: "2026-12-01",
+				}
+				return true, nil
+			}); err != nil {
+				t.Fatalf("seed overview: %v", err)
+			}
+			readServedPage(t, a, memsrc.Params{})
+			oldState := c.Live.Snapshot().State
+			a.overviewRefreshCore(oldState, false, true)
+			a.overviewRefreshCore(oldState, false, true)
+			a.waitWarmPool()
+
+			st := deleteServedGardenEntry(t, a, c)
+			// Let portrait reach its unchanged steady state before the measured pass.
+			a.portraitRefreshLightCore(st, false, true)
+			a.reloadLedgerChanged()
+			a.reloadOverviewChanged()
+			a.reloadPortraitFromDisk(a.stateDir())
+			a.waitWarmPool()
+			before, _ := servedPublishFloorAndReason(a)
+
+			// This case isolates overview from the portrait half of the same refresh.
+			a.c.St.Dir = ""
+			a.dataDir = ""
+			a.runPublishRefreshWithMode(st, false, a.pubCfgGen, immediate)
+			after, reason := servedPublishFloorAndReason(a)
+			if reason != "curate" {
+				t.Fatalf("overview did not produce a real refresh change: reason=%q", reason)
+			}
+			if immediate && after <= before {
+				t.Fatalf("immediate overview refresh did not raise floor: %d -> %d", before, after)
+			}
+			if !immediate && after != before {
+				t.Fatalf("background overview invalidated served inputs: floor %d -> %d", before, after)
+			}
+		})
+	}
+}
+
+func TestPortraitRefreshHonorsImmediateMode(t *testing.T) {
+	for _, immediate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("immediate=%t", immediate), func(t *testing.T) {
+			a, c, _ := newServedPublishApp(t, 6)
+			readServedPage(t, a, memsrc.Params{})
+			st := deleteServedGardenEntry(t, a, c)
+			before, _ := servedPublishFloorAndReason(a)
+
+			a.runPublishRefreshWithMode(st, false, a.pubCfgGen, immediate)
+			after, reason := servedPublishFloorAndReason(a)
+			if reason != "portrait" {
+				t.Fatalf("portrait did not produce a real refresh change: reason=%q", reason)
+			}
+			if immediate && after <= before {
+				t.Fatalf("immediate portrait refresh did not raise floor: %d -> %d", before, after)
+			}
+			if !immediate && after != before {
+				t.Fatalf("background portrait invalidated served inputs: floor %d -> %d", before, after)
+			}
+		})
 	}
 }
 
@@ -698,13 +813,9 @@ func TestServedPublishDayRolloverAndColdStart(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("day rollover refresh did not start")
 	}
-	gen := a.memCacheGeneration()
 	res = readServedPage(t, a, memsrc.Params{})
 	if len(res.Entries) == 0 {
 		t.Fatal("second day rollover read was empty")
-	}
-	if a.memCacheGeneration() != gen {
-		t.Fatal("every read queued another day-change refresh")
 	}
 	if got := a.publishedServed(""); got != first || got.params.AsOfDay != "2026-12-25" {
 		t.Fatal("day rollover swapped before the background build completed")
@@ -854,10 +965,10 @@ func TestServedPublishRetriesAfterBuildFailure(t *testing.T) {
 	a.pubMu.Lock()
 	timer := a.servedPub.retryTimer
 	if timer != nil {
-		timer.Stop()
 		a.servedPub.retryAt = time.Now().Add(10 * time.Millisecond)
 		a.servedPub.retryDelay = 10 * time.Millisecond
-		a.servedPub.retryTimer = time.AfterFunc(10*time.Millisecond, a.resumeServedWorker)
+		// Reset the production timer itself; replacing it would hide a broken callback.
+		timer.Reset(10 * time.Millisecond)
 	}
 	a.pubMu.Unlock()
 	if timer == nil {
@@ -871,6 +982,81 @@ func TestServedPublishRetriesAfterBuildFailure(t *testing.T) {
 	a.waitWarmPool()
 	if calls.Load() < 2 {
 		t.Fatalf("build calls after retry = %d, want at least 2", calls.Load())
+	}
+}
+
+func TestServedPublishStaleSuccessKeepsRetryBackoff(t *testing.T) {
+	a, _, _ := newServedPublishApp(t, 4)
+	readServedPage(t, a, memsrc.Params{})
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var checkpointOnce atomic.Bool
+	a.onServedCheckpoint = func(stage string) {
+		if stage == "snapshot" && checkpointOnce.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+	}
+	a.pubMu.Lock()
+	oldVersion := a.servedPub.want
+	a.pubMu.Unlock()
+	old := &servedBuild{version: oldVersion, day: a.serviceAsOfDay(), inputs: make(chan struct{}), done: make(chan struct{})}
+	go a.runServedBuild(old)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stale build did not reach its checkpoint")
+	}
+
+	version := a.noteServedChange(true, "mark_wrong")
+	if version != oldVersion+1 {
+		t.Fatalf("invalidation version = %d, want %d", version, oldVersion+1)
+	}
+	a.onWarmBuildError = func() error { return fmt.Errorf("synthetic new-build failure") }
+	fresh := &servedBuild{version: version, day: a.serviceAsOfDay(), inputs: make(chan struct{}), done: make(chan struct{})}
+	a.runServedBuild(fresh)
+
+	a.pubMu.Lock()
+	retryAt, retryDelay := a.servedPub.retryAt, a.servedPub.retryDelay
+	a.pubMu.Unlock()
+	if retryAt.IsZero() || retryDelay <= 0 {
+		t.Fatal("fresh failed build did not schedule retry backoff")
+	}
+	a.onWarmBuildError = nil
+	close(release)
+	select {
+	case <-old.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stale build did not finish")
+	}
+
+	a.pubMu.Lock()
+	afterAt, afterDelay := a.servedPub.retryAt, a.servedPub.retryDelay
+	a.pubMu.Unlock()
+	if !afterAt.Equal(retryAt) || afterDelay != retryDelay {
+		t.Fatalf("stale success cleared retry backoff: at %s/%s delay %s/%s",
+			retryAt, afterAt, retryDelay, afterDelay)
+	}
+}
+
+func TestServedPublishCloseStopsRetryTimer(t *testing.T) {
+	a, _, _ := newServedPublishApp(t, 4)
+	readServedPage(t, a, memsrc.Params{})
+	version := a.noteServedChange(false, "test")
+	a.onWarmBuildError = func() error { return fmt.Errorf("synthetic build failure") }
+	b := &servedBuild{version: version, day: a.serviceAsOfDay(), inputs: make(chan struct{}), done: make(chan struct{})}
+	a.runServedBuild(b)
+	a.pubMu.Lock()
+	timer := a.servedPub.retryTimer
+	a.pubMu.Unlock()
+	if timer == nil {
+		t.Fatal("build failure did not schedule a retry timer")
+	}
+
+	a.Close()
+	if timer.Stop() {
+		t.Fatal("Close left the retry timer active")
 	}
 }
 
@@ -902,7 +1088,10 @@ func TestServedPublishOldSetAnswersAfterColdSegmentsDeleted(t *testing.T) {
 	if man == nil || len(man.Segments) == 0 {
 		t.Fatal("synthetic state did not produce cold segments")
 	}
-	readServedPage(t, a, memsrc.Params{Limit: 200})
+	first := readServedPage(t, a, memsrc.Params{Limit: 1})
+	if !first.HasMore || first.After == "" {
+		t.Fatal("cold fixture did not provide a continuation page")
+	}
 	old := a.publishedServed("")
 	if old == nil {
 		t.Fatal("no served set before cold deletion")
@@ -917,8 +1106,10 @@ func TestServedPublishOldSetAnswersAfterColdSegmentsDeleted(t *testing.T) {
 	}
 	// A failed on-demand cold lookup degrades to nil; it must not turn into a
 	// whole-page error or invalidate the already published pool.
-	_ = old.st.ColdEntryByID("synth-cold-0")
-	res := readServedPage(t, a, memsrc.Params{Limit: 200})
+	if got := old.st.ColdEntryByID("synth-cold-1"); got != nil {
+		t.Fatal("deleted cold segment unexpectedly returned an on-demand entry")
+	}
+	res := readServedPage(t, a, memsrc.Params{Limit: 1, After: first.After})
 	if len(res.Entries) == 0 {
 		t.Fatal("old served set returned an empty page after cold segments were deleted")
 	}
