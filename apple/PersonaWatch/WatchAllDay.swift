@@ -147,15 +147,16 @@ final class WatchAllDay {
     /// The phone's word on its hub's recording module as last stored (#15214); off until explicitly allowed.
     private static var storedRecording: PhoneRecordingAllowance { .stored() }
 
-    /// `StateCache` entry (migrated once from legacy `UserDefaults` Data): the last gap said (`AllDayAlertPolicy.Gap`),
-    /// so a later launch that finds the same day still open doesn't say it again. Written once per halt.
+    /// `LocalStateStore` entry (migrated once from legacy `Caches/state` and `UserDefaults` Data): the last gap said
+    /// (`AllDayAlertPolicy.Gap`), so a later launch that finds the same day still open doesn't say it again. Written
+    /// once per halt.
     private static let reportedGapKey = "recording.allDay.reportedGap"
     private static let reportedGapCacheName = "recording-allday-reported-gap"
 
     private static var reportedGap: AllDayAlertPolicy.Gap? {
         get {
-            StateCacheMigration.loadOrMigrate(
-                cacheName: reportedGapCacheName,
+            LocalStateStore.loadOrMigrate(
+                name: reportedGapCacheName,
                 as: AllDayAlertPolicy.Gap.self,
                 legacyKeys: [reportedGapKey],
                 legacyDecoder: JSON.plainDecoder
@@ -164,14 +165,14 @@ final class WatchAllDay {
         set {
             guard newValue != reportedGap else { return }
             if let newValue {
-                StateCacheMigration.save(
+                LocalStateStore.save(
                     newValue,
-                    cacheName: reportedGapCacheName,
+                    name: reportedGapCacheName,
                     legacyKeys: [reportedGapKey]
                 )
             } else {
-                StateCacheMigration.remove(
-                    cacheName: reportedGapCacheName,
+                LocalStateStore.remove(
+                    name: reportedGapCacheName,
                     legacyKeys: [reportedGapKey]
                 )
             }
@@ -226,7 +227,10 @@ final class WatchAllDay {
         #endif
         // The face says what a tap may do now, whatever an earlier build or the phone's last word left there.
         refreshOffer(force: true)
-        if let halt = capture.takeHaltedOnLaunch() { reportLaunchHalt(halt) }
+        RecordingLibrary.shared.whenLoaded { [weak self] in
+            guard let self else { return }
+            if let halt = self.capture.takeHaltedOnLaunch() { self.reportLaunchHalt(halt) }
+        }
         // Next turn: this runs while the app is still being set up (`WatchModel.init`).
         Task { scheduleMidnightClose() }
     }
@@ -331,7 +335,7 @@ final class WatchAllDay {
         case .recording, .paused, .interrupted:
             stopping = true
             defer { stopping = false }
-            capture.stop(reason: .system)
+            capture.stop(reason: .system, halt: .moduleOff)
             refreshWish()
             handle(.halted(.moduleOff, now: state))
             let library = RecordingLibrary.shared

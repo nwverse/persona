@@ -435,7 +435,7 @@ would make the extension uninstallable on older hubs, while files they do not re
   permission digest and the official-provenance check do not change with the language. `ui.<contribution id>` (#8712) translates a page's
   title (and the extension's name beside it) in `GET /api/v1/extensions/-/ui` and the details' `ui`, and `groups.<group id>` a `nav_page`'s sidebar group's title (#9071); `schedules.<job id>` (#13402) translates a scheduled job's title in the install/upgrade preview's "Runs on a schedule" line and in the extension's Automatic runs section (at most 80 characters); `notification_categories.<category id>` (#13402) translates an alert category's title in the install preview's "Sends these kinds of alerts" line and in the later Extension alerts list (at most 40 characters). Other contribution titles (navigation
   entries' badges, shortcuts, themes) have one language for now. A built-in extension written in English carries its translations itself
-  (`Registry.AddBuiltinTranslated`: the iPhone and Volcengine speech extensions).
+  (`Registry.AddBuiltinTranslated`: computer, browser and iPhone control).
 - **Checks**: a file is at most 64 KB, `name` 1–40 characters, `tags` at most 16 entries of 1–24 non-blank characters each, any other string at most 2000. A file that does not check out (not JSON, a
   wrong type, too long, a link) is left out with a warning on the preview and on the installed extension; it never blocks an install. Files
   of languages the hub does not have are not read.
@@ -1942,9 +1942,9 @@ Each entry (`MemoryEntry`):
 | `subjects` | Up to 16 names (1 to 80 characters each) whose mention brings the entry in (its own "included when named" entries): a task's or a message's words are matched with them as well as with the text. |
 | `where` | Optional applicability location block `{mode, places?, excluded?}`. `mode` is `limited`, `any` or `unstated` (the three-way value: named places, unrestricted, or never stated). `places`/`excluded` are up to 32 `{kind, id, name?}` refs on the wide-to-narrow line `system` › `space` › `project` › `task`; `excluded` lists places the owner corrected as not applicable; optional `reincluded` names places where a later correction restores applicability: the deepest covering `excluded`/`reincluded` node wins, equal depth keeps the exclusion, and a strictly deeper `reincluded` lifts the shallower exclusion (the `limited` `places` positive check still runs). The hub decodes and validates the block; when `assistant.memory_applicability` is on, assembly matches the receiving conversation on that line. Place ids are opaque 1–128-rune strings, not entry ids: spaces, `/`, `@`, `+`, `#`, Unicode and leading `.`/`_` are allowed, while empty, whitespace-only and control-character values are not. The hub trims, collapses internal whitespace and lowercases every id with the same `placeCoord` used for comparison. The authoritative coordinates are `system="persona"`, `space` = space slug, `project` = knowledge-base project slug and `task` = public logical-root conversation id (the `assistant.conversations` id or `assistant.session_places` `logical_id`, including a direction leader) or bare to-do id for a task hand-off; never send a source ref such as `chats/<id>` or `agents/<machine>/<session>`. For the main conversation's positive provenance use `{kind:"system", id:"persona"}`: it is equal at the main conversation and an ancestor in every lower space/project/task, so no extra source tail appears. `{kind:"space", id:"main"}` is reserved for an explicit main-space exclusion or reinstatement; it covers the main conversation and a conversation actually in the main space, but not a direction leader whose `space` is empty and whose `project`/`task` identify its direction. For `mode: "unstated"` with places, a dynamic recall or dispatch line also gets a localized `(from: …)` provenance tail unless one listed place is the current place or its ancestor; standing requirement rows do not get the tail, and `any` never gets one. The current hub's system coordinate is `persona`; a `space` / `project` / `task` ref has no system field and is compared inside the current system, while an explicit `system` ref naming another system does not match here. Omitting the block, or leaving the switch off, keeps today's behavior. |
 | `who` | Optional applicability actor block `{mode, executors?}`; `executors` is up to 4 of `main` (main conversation), `leader` (direction supervisor or space leader), `worker` (dispatched agent), `background`. Same three-way `mode`. With applicability filtering on, `limited` filters by the current role: a non-empty list hides an empty or unknown role as well as a role not in the list; an empty list, `any` and `unstated` fail open. |
-| `when` | Optional validity window block `{mode, start?, end?}`; `start` and `end.date` are `YYYY`, `YYYY-MM` or `YYYY-MM-DD`; `end` is `{date?}` or `{event: "todo_closed", ref?, label?}` (an event that closes the window). Same three-way `mode`; with applicability filtering on, a future start, elapsed end date or closed referenced to-do hides the entry, while an unresolved to-do ref stays eligible. |
+| `when` | Optional validity window block `{mode, start?, end?}`; `start` and `end.date` are `YYYY`, `YYYY-MM` or `YYYY-MM-DD`; `end` is `{date?}` or `{event: "todo_closed", ref?, label?}` (an event that closes the window). Same three-way `mode`; with applicability filtering on, a future start, elapsed end date or a referenced to-do that is not confirmed open hides the entry. `ref` is optional, but with the condition on an omitted, unresolved, unknown or closed reference hides the entry. |
 
-A malformed `where`/`who`/`when` block, an unknown `mode`/place kind/executor/event, a bad date or a value over the stated bounds is ignored as that one dimension only: the entry and its other valid dimensions are kept, and the dimension behaves as if the extension had not stated it. A JSON type error inside one dimension is handled the same way at decoding, before the entry's other fields are read. This tolerance is independent of `assistant.memory_applicability`: it applies while the assembly checks are off as well. Entry-base violations (bad status, id, text, origin space, categories or rank) still drop that entry alone, and the page and every sibling survive. The manager logs one aggregate line per source read with counts by source, dimension and reason; it never logs entry text or one line per entry. Extensions that do not fill the blocks need no change: the entries decode and render exactly as before. The shared synthetic geometry vectors are `schema/extension/testdata/memory_applicability_vectors.json`; the Go boundary tests load the same file.
+A malformed `where`/`who`/`when` block, an unknown `mode`/place kind/executor/event, a bad date or a value over the stated bounds is ignored as that one dimension only: the entry and its other valid dimensions are kept, and the dimension behaves as if the extension had not stated it. An explicit `todo_closed` end whose block fails validation keeps an unresolvable close constraint instead, so with applicability filtering on the entry stays hidden rather than becoming unconditional; with the switch off it still never filters. A JSON type error inside one dimension is handled the same way at decoding, before the entry's other fields are read; when the block is `when` and its raw end still names the `todo_closed` event, that event survives with any invalid `ref` cleared so the fail-closed close constraint is kept. This tolerance is independent of `assistant.memory_applicability`: it applies while the assembly checks are off as well. Entry-base violations (bad status, id, text, origin space, categories or rank) still drop that entry alone, and the page and every sibling survive. The manager logs one aggregate line per source read with counts by source, dimension and reason; it never logs entry text or one line per entry. Extensions that do not fill the blocks need no change: the entries decode and render exactly as before. The shared synthetic geometry vectors are `schema/extension/testdata/memory_applicability_vectors.json`; the Go boundary tests load the same file.
 
 - **`tagged`** is a promise for the whole page: the extension writes `origin_space` and `categories` on every entry and
   leaves them out only when empty. The manager reads a batch as tagged only when every page says so. Untagged, a missing
@@ -6240,12 +6240,55 @@ Extensions contribute `events` to subscribe to things happening on the hub. Thes
 | `todo.decision` | `id`, `title`, `thread?`, `decision`: a decision was written on a to-do (needs `todos.read`, see below; never of a to-do it is not shown) |
 | `leader.changed` | `id`, `title`, `project?`, `ended?`: a direction was made, retitled, filed under another project, ended or made current again (needs `leaders.read`, see "Leader events") |
 | `leader.report` | `id`, `leader`, `kind`, `todo`, `text`, `link?`, `at`: a direction's task reached its goal, needs the owner's decision or is stuck, or the direction reported progress (needs `leaders.read`) |
+| `phone.tools.ready` | `device_id`, `device_type`, `ready_at`, `event_id` when a physical device starts offering phone tools. Requires an explicit `device.relay:phone_tools_ready` grant. See [Phone tool readiness](#phone-tool-readiness). |
 | `placement.pending` | `plan_id`, `todo_id`, `batch_size`: one-way wake notification that a planned task is awaiting machine placement (needs `tasks.schedule`, granted by name only; carries no prompts or private fields and is never emitted for hidden privacy-space tasks) |
 | `lark.messages` | `binding`, `page`, `pages`, `total`, `messages`: batched metadata for new Lark messages committed to the sync outbox in a round (`messages[]` carries `chat_id`, `message_id`, `sender_open_id?`, `at`, `type?`, never message bodies; needs `lark.messages.read`, granted by name only; see "Lark message events") |
 
 SDK programs receive them in `Namespaces["event"]` (method name is the event name).
 
 An event listed with a scope (`extension.EventScopes`) needs one of its scopes besides the subscription: an extension subscribed without one is told nothing, and the hub's manifest check warns of it (`contributes.events: <topic> needs … under permissions.hub; a new install or an update without one is not told it`) without refusing the package. The grant is what counts, not the declaration; the legacy `hub_api` grant covers every scope in every scope, as on the routes, while hidden-space and private-card filtering still applies to every extension regardless of token or grant (legacy `hub_api`, `manager.json`-configured extensions, and `trust: owner` included; see "Never shown to extensions", #12216).
+
+### Phone tool readiness
+
+Extension authors can wait for a paired device to offer tools even when another app is already online. Include this
+fragment in the manifest and handle `event.phone.tools.ready` in the running program.
+
+```json
+{
+  "activation_events": ["on_startup"],
+  "permissions": {"hub": ["device.relay:phone_tools_ready"]},
+  "contributes": {"events": [{"id": "phones", "subscribe": ["phone.tools.ready"]}]}
+}
+```
+
+The owner must approve both the subscription and the exact named channel. Neither legacy full access nor another
+channel qualifies. The grant retains the usual relay rights on that channel alone. This event registers no relay
+endpoint and gives no permission to invoke phone tools or read their results. The manager applies the same grant
+check to [durable subscriptions](hostmodule/eventbus.md).
+
+| Field | Meaning |
+| --- | --- |
+| `device_id` | Opaque authenticated device credential ID, matching `device_sessions.device_id` and `phone_tools.credential_id`. Re-pairing can change it. The app's push ID is excluded. |
+| `device_type` | `iphone`, `ipad` or `android`. Filter by both ID and type to follow one device. |
+| `ready_at` | UTC timestamp in RFC 3339 format with optional fractional seconds, taken by the hub when it recognizes readiness. |
+| `event_id` | Opaque ID shared across deliveries of this transition. Deduplicate retries by this ID. |
+| `unlocked` | Reserved optional boolean, currently absent. Absence means unknown. Neither `client_hello` nor `register_phone` reports lock state. |
+
+A full-access device socket must explicitly report `simulator: false` and register at least one device-eligible
+`phone_*` tool beyond the runtime CLI. The hub uses this socket's `client_hello.os.name` for iOS and iPadOS.
+Both can use platform `ios` and push kind `iphone`. An ambiguous Apple registration waits for its OS declaration.
+Android can also identify itself with the registration platform. These are client declarations, without hardware
+attestation. Names, tool lists and tool data stay out of the event.
+
+The first eligible socket triggers delivery immediately, independently of session logging and asynchronous tool
+persistence. Replacements and parallel sockets share one episode. Withdrawing the last tool or losing the last
+eligible socket starts a ten-second grace period. A return within it continues the episode. A later return gets a
+new ID. This state is local to one hub process and resets on restart. Readiness does not guarantee foreground use,
+an unlocked screen, access to a particular tool, or success of a later call.
+
+Only connected managers advertising `phone_tools_ready` in their extension report receive the live signal.
+There is no hub replay for a disconnected manager. Upgrade the hub and manager before adding the subscription.
+An older manager may reject the unknown topic. A durable subscription can replay only events its manager received.
 
 ### Events that gained a scope (#19435)
 
@@ -6958,6 +7001,9 @@ and the node follows (`node/plugins.go`). Reconciliation runs on computer connec
   Computer, browser and iPhone control read and change their stored settings through `deviceSettings`
   (`extmgr/device_settings.go`) only. It keeps them in the program's extension row, the one the extension routes and
   `extension.<id>` show.
+  The three are defined by their modules (`internal/modules/computer-use/programs`, `internal/modules/phone-extra/programs`:
+  `manifest.json` and `l10n/`), which register them through `builtinext.RegisterBuiltinProgramModulePresent`. The manager
+  lists each under its old id with source `builtin`, so older clients and an earlier release keep reading the same rows.
   **imessage** (step 6) is built-in too: method names remain connector protocol `connector.list/chats/older/changes/search`, through `plugin.node.call {id: "imessage", method: "connector.chats", …}`;
   old nodes still receive direct `connector.*`.
   **imessage hand-off (#16271)**: a node may let an installed package with the same id `imessage` take over the built-in program. The node announces this in `node.info`'s additive `builtin_handoffs: ["imessage"]` on every build, including `persona_without_imessage` and `persona_core_only` (a node built without the reader can therefore read Messages through the package under the grant the node already has); a node that omits the field is older and the hub never starts the package there. `plugin.node.start` accepts id `imessage` with the unchanged identity, digest, lease and rollback rules, while `cua`, `ego` and `iphone` stay refused with "built into personad". One resolver answers the id, in order: a running package with an unexpired lease receives both `plugin.node.call {id: "imessage"}` and the legacy direct `connector.*` calls through the ordinary package call path, so package RPC error codes (for example `no_permission`, `no_chat`) reach the hub unchanged; with no live package the built-in reader answers as before (the iMessage module when this build includes it and the hub has it on), and a build without the reader gives the old empty `connector.list` / no-connector answer. `plugin.node.stop`, a `plugin.node.sync` that does not list the id and lease expiry hand back to the built-in immediately, so at any instant one reader answers on the Mac. The package is a child of the node process; macOS TCC's responsible-process attribution is inherited across fork/exec, so the node's existing Full Disk Access covers it with no new grant or prompt (real-Mac verification is tracked separately). On darwin the node sets two variables on every node program: `PERSONA_NODE_VIA` (`launchd` or `ssh`, omitted when the start way is unknown) and `PERSONA_NODE_PRIVACY_PROGRAM` (the program TCC holds the node's grant to, the same `fullDiskAccessProgram` the built-in's denial guide names), so the package's access guide names the same program; both names carry the reserved `PERSONA_` prefix and no manifest env can set them, and neither is set on Linux or Windows.

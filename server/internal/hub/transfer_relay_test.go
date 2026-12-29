@@ -34,7 +34,7 @@ func transferRelayHub(t *testing.T) (*Hub, *http.ServeMux) {
 func TestTransferRelayPicksTheComputersManager(t *testing.T) {
 	h, mux := transferRelayHub(t)
 	h.cfg.Machines = []MachineConfig{{ID: "a"}, {ID: "b"}, {ID: "c"}}
-	h.devices.assign = map[string]string{"c": "mgr-2"}
+	_ = h.devices.owners.Transfer(context.Background(), nil, "c", "mgr-2", "")
 	post := func(body string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/v1/files/transfer", strings.NewReader(body)))
@@ -107,10 +107,11 @@ func TestTransferEventsRelay(t *testing.T) {
 		t.Fatalf("%d %d %d", len(knows.out), len(watch.out), len(other.out))
 	}
 	h.mu.Lock()
-	logged := h.events != nil && len(h.events.events) > 0
+	stream, seq, _, _ := h.replay.Resume("", 0, false, randomHex)
+	_, _, _, missed := h.replay.Resume(stream, 0, true, randomHex)
 	h.mu.Unlock()
-	if logged {
-		t.Fatal("in the event log")
+	if seq != 0 || len(missed) != 0 {
+		t.Fatalf("file_transfer entered the event log: seq=%d events=%d", seq, len(missed))
 	}
 }
 

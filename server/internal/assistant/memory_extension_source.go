@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
@@ -142,9 +141,6 @@ func (s *Service) assembleExtension(ctx context.Context, f assembleFor, b memory
 
 // extensionMemoryBatch is the memory extension's entries for one of the owner's own assemblies; none without a source. The callers check the receiver may see personal entries before any of them goes anywhere.
 func (s *Service) extensionMemoryBatch(ctx context.Context) memoryExtensionBatch {
-	if s.memoryExtension == nil {
-		return memoryExtensionBatch{}
-	}
 	return s.memoryExtensionEntries(ctx, true)
 }
 
@@ -172,16 +168,24 @@ func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bo
 	return extensionBatch(kbtools.ReadScene(ctx, c.r, scene, auto, cached))
 }
 
-func (s *Service) memoryRecallCaller() memrecall.RecallCaller {
-	if c, ok := s.memoryExtension.(memrecall.RecallCaller); ok {
-		return c
-	}
+func (s *Service) memoryProvider() any {
 	if cache, ok := s.memoryExtension.(*memoryExtensionCache); ok {
-		if c, ok := cache.r.(memrecall.RecallCaller); ok {
-			return c
-		}
+		return cache.r
 	}
-	return nil
+	return s.memoryExtension
+}
+
+func (s *Service) memoryRecallCaller() memrecall.RecallCaller {
+	c, _ := s.memoryProvider().(memrecall.RecallCaller)
+	return c
+}
+
+func (s *Service) recallTrustedEntries(ctx context.Context, scene memoryapp.Scene) ([]memoryapp.Entry, bool) {
+	return kbtools.ReadTrustedEntries(ctx, s.memoryProvider(), scene, func(rctx context.Context) ([]memoryapp.Entry, bool) {
+		b, err := s.memoryExtension.MemoryExtensionEntries(rctx, true)
+		c, isCache := s.memoryExtension.(*memoryExtensionCache)
+		return b.Entries, err == nil && (!isCache || c.cache().Healthy())
+	})
 }
 
 func (s *Service) recallOwnership(ctx context.Context, machine, session string, f assembleFor) memrecall.SpaceOwnership {
@@ -196,13 +200,7 @@ func (s *Service) recallOwnership(ctx context.Context, machine, session string, 
 }
 
 func (s *Service) unifiedRecallForTurn(ctx context.Context, machine, session, query string, f assembleFor, dedup *memrecall.TurnDedup) memrecall.UnifiedRecallOutcome {
-	own, turnQuery := memoryapp.ApplyTurnProvenance(s.recallOwnership(ctx, machine, session, f), query)
-	if !kbtools.SceneQueryAllowed(turnQuery, f.Space) {
-		return memrecall.UnifiedRecallOutcome{}
-	}
-	in := memrecall.NewUnifiedRecallInput(memrecall.MemoryRecallEnabled(os.Getenv), wire.MemoryBriefSessionID(session), turnQuery, own).
-		WithProjects(f.Scene.Projects())
-	return memrecall.ExecuteUnifiedRecall(ctx, s.memoryRecallCaller(), &s.live.turnRecall, dedup, in, func(err error) bool {
+	return memoryapp.UnifiedRecall(ctx, memrecall.MemoryRecallEnabled(os.Getenv), s.memoryRecallCaller(), &s.live.turnRecall, dedup, f.Scene, session, query, f.Space, s.recallOwnership(ctx, machine, session, f), kbtools.SceneQueryAllowed, s.recallTrustedEntries, memoryapp.TodoStateLookup(s.store(), s.location), func(err error) bool {
 		return errors.Is(err, extmgr.ErrMemoryMethodUndeclared) || errors.Is(err, extmgr.ErrMemoryMethodUnknown)
 	}, normalizeMemoryLine)
 }
@@ -212,9 +210,7 @@ func (s *Service) handleToolErrorRecall(ctx context.Context, machine string, q a
 		return assistantwire.ToolErrorRecallReply{}
 	}
 	f := s.assembleForConversation(ctx, string(q.SessionID), memoryapp.RoleRecall)
-	in := memrecall.NewToolErrorInput(true, wire.MemoryBriefSessionID(q.SessionID), q.ToolScope, q.ErrorSig, s.recallOwnership(ctx, machine, string(q.SessionID), f)).
-		WithProjects(f.Scene.Projects())
-	return memrecall.ExecuteToolErrorRecall(ctx, s.memoryRecallCaller(), &s.live.turnRecall, in)
+	return memoryapp.ToolErrorRecall(ctx, s.memoryRecallCaller(), &s.live.turnRecall, f.Scene, string(q.SessionID), q.ToolScope, q.ErrorSig, s.recallOwnership(ctx, machine, string(q.SessionID), f), s.recallTrustedEntries, memoryapp.TodoStateLookup(s.store(), s.location))
 }
 
 // ownersPersonal says whether session on machine is the owner's own non-guest conversation.
@@ -240,22 +236,22 @@ func (s *Service) standingMemorySectionWith(ctx context.Context, machine, sessio
 	if !personal {
 		return memrecall.ReportStanding(ctx, "", true)
 	}
-	b := s.cachedExtensionMemoryBatch(ctx)
-	version := s.live.standing.Open(machine, session, "")
-	b.Entries = version.Select(b.Entries)
+	turn, ctx := s.live.standing.Open(machine, session, "").Begin(), memrecall.EnsureStandingTracker(ctx)
+	b := s.cachedExtensionMemoryBatch(ctx).standingOnly()
+	selected, snap := turn.Select(b.Entries)
 	f := s.assembleForConversation(ctx, session, memoryapp.RoleStanding)
-	if len(b.Entries) == 0 {
-		return memrecall.ReportStandingFromCache(ctx, "", f.Scene.StandingScopeKey(f.MemoryRole, f.MemoryLang, f.SpaceKnown, f.MemoryCheck), s.memoryExtension == nil)
+	section, entries := "", []proto.AssistantEntry(nil)
+	if b.Entries = selected; len(b.Entries) > 0 {
+		f.renderStanding = true
+		section, entries = memoryapp.StandingAll(s.assembleExtension(ctx, f, b).Entries, f.MemoryLang)
+		kbtools.ObserveStanding(s.logf, f.MemoryRole, string(f.Scene.CallerScene()), entries, section)
+		s.journalMemory(ctx, session, "", "standing", entries)
+		for _, e := range entries {
+			dedup.Add(string(e.ID), normalizeMemoryLine(e.Text))
+		}
 	}
-	f.renderStanding = true
-	a := s.assembleExtension(ctx, f, b)
-	section, entries := memoryapp.StandingAll(a.Entries, f.MemoryLang)
-	kbtools.ObserveStanding(s.logf, f.MemoryRole, string(f.Scene.CallerScene()), entries, section)
-	version.Remember(b.Entries, entries)
-	s.journalMemory(ctx, session, "", "standing", entries)
-	for _, e := range entries {
-		dedup.Add(string(e.ID), normalizeMemoryLine(e.Text))
-	}
+	confirmed := memrecall.StandingEmptyConfirmed(ctx, s.memoryExtension == nil)
+	memrecall.CommitStanding(ctx, func() { turn.RememberResult(snap, entries, confirmed) })
 	return memrecall.ReportStandingFromCache(ctx, section, f.Scene.StandingScopeKey(f.MemoryRole, f.MemoryLang, f.SpaceKnown, f.MemoryCheck), s.memoryExtension == nil)
 }
 
@@ -417,7 +413,7 @@ func (s *Service) recallExtensionMemoryByQuery(ctx context.Context, machine, ses
 		return nil, ""
 	}
 	f := s.assembleForConversation(ctx, session, memoryapp.RoleRecall)
-	return memoryapp.RecallByQuery(ctx, memrecall.ActiveRecallEnabled(os.Getenv), s.memoryRecallCaller(), &s.live.turnRecall, f.Scene, session, project, q, s.recallOwnership(ctx, machine, session, f), func(err error) bool {
+	return memoryapp.RecallByQueryWithTodo(ctx, memrecall.ActiveRecallEnabled(os.Getenv), s.memoryRecallCaller(), &s.live.turnRecall, f.Scene, session, project, q, s.recallOwnership(ctx, machine, session, f), s.recallTrustedEntries, memoryapp.TodoStateLookup(s.store(), s.location), func(err error) bool {
 		return errors.Is(err, extmgr.ErrMemoryMethodUndeclared) || errors.Is(err, extmgr.ErrMemoryMethodUnknown) || errors.Is(err, extmgr.ErrMemoryProviderMissing)
 	}, normalizeMemoryLine)
 }

@@ -280,7 +280,9 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 		label, gate = deliveryLabels[c.Delivery.State], c.Delivery.Gate
 	}
 	detail := taskapp.FormatJudgeStopDetail(verdictWords[c.Verdict], c.Reason, false, held, label, gate)
-	s.signal(superviseSignal{Todo: t.ID, Kind: sigIdle, Key: key, Detail: detail, Unfinished: c.Verdict == verdictNotDone && c.reasonKey == ""})
+	g := superviseSignal{Todo: t.ID, Kind: sigIdle, Key: key, Detail: detail, Unfinished: c.Verdict == verdictNotDone && c.reasonKey == ""}
+	g.Machine, g.Session, _ = s.noticeTurnSource(ctx, g)
+	s.signal(g)
 	return
 }
 
@@ -340,6 +342,7 @@ func (s *Service) noteOwnerWait(ctx context.Context, t Todo, work time.Time, rea
 		run = runs[0]
 	}
 	g := superviseSignal{Todo: t.ID, Kind: sigIdle, Key: work.UTC().Format(time.RFC3339Nano), Detail: ownerWaitDetail(reason)}
+	g.Machine, g.Session, _ = s.noticeTurnSource(ctx, g)
 	if scoped, _ := s.turnSignalScoped(ctx, g); !scoped.Cutoff().IsZero() && !work.After(scoped.Cutoff()) {
 		return true
 	}

@@ -32,13 +32,32 @@ final class TodoStore {
     /// The app's own store once made, told when the tab in front changes (`frontChanged`) without being made for it.
     private static weak var sceneStore: TodoStore?
 
+    /// Lightweight observable carrier for the shared store's `quiet` set so `AppModel.countBadges()`, `watchMutes()`,
+    /// and `isQuiet(_:)` can read and observe quiet tasks without forcing synchronous `TodoStore.shared`
+    /// initialization during cold launch (P1 / P10).
+    @MainActor @Observable
+    final class QuietObserver {
+        fileprivate(set) var quiet = QuietTasks()
+    }
+
+    static let quietObserver = QuietObserver()
+
+    /// Whether `TodoStore.shared` has been instantiated yet (used by cold-start decoupling tests).
+    static var hasSharedInstance: Bool { sceneStore != nil }
+
     private(set) var todos: [TodoItem] = [] {
         didSet {
             todosRevision &+= 1
+            guard !applyingPreparedDiskCache else { return }
             byID = Self.index(todos)
             listsEachTodoOnce = byID.count == todos.count
             let q = QuietTasks(todos)
-            if q != quiet { quiet = q } // read by the badges and the Mac's menu bar: told only when it changes
+            if q != quiet {
+                quiet = q // read by the badges and the Mac's menu bar: told only when it changes
+                if Self.sceneStore === self, Self.quietObserver.quiet != q {
+                    Self.quietObserver.quiet = q
+                }
+            }
             let f = Self.taskFollowers(todos)
             if f != taskFollowers { taskFollowers = f } // read by Move To…: told only when it changes (P5)
         }
@@ -195,8 +214,12 @@ final class TodoStore {
     /// The scene is in front: the timer runs only then (P9).
     @ObservationIgnored private var active = true
     @ObservationIgnored private var sceneObservers: [NSObjectProtocol] = []
-    private static let stateName = "todo-items"
-    static let viewStateName = "todo-view"
+    /// True once initial disk cache hydration has completed (immediately true when `cachedTodos` was supplied in memory).
+    private(set) var isDiskCacheLoaded = false
+    @ObservationIgnored private var diskLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var applyingPreparedDiskCache = false
+    private nonisolated static let stateName = "todo-items"
+    nonisolated static let viewStateName = "todo-view"
 
     /// What the V1 list needs besides the rows (#10465): whether V1 is on, the hub's to-do features, the sessions to
     /// file a row without a view, the views' own cache entry (written only while V1 is on), the client the
@@ -208,6 +231,8 @@ final class TodoStore {
         /// counts watch only theirs.
         var lookup: @MainActor ([TodoItem]) -> TodosLogic.SessionLookup?
         var loadCache: @MainActor () -> TodoViewCache?
+        /// Off-main-actor view cache reader used during async cold-start disk hydration when `cachedTodos == nil`.
+        var loadCacheAsync: (@Sendable (URL?) -> TodoViewCache?)? = nil
         /// nil: take the entry away.
         var saveCache: (@MainActor (TodoViewCache?) -> Void)?
         /// The client the store's own reads go through (the timer's, V1 coming on); nil: the app's hub.
@@ -250,7 +275,8 @@ final class TodoStore {
                       return TodosLogic.makeSessionLookup(TodosLogic.linkedSessions(of: rows, hubGroup: app.hub?.group ?? "",
                                                                                     session: { app.session($0) }))
                   },
-                  loadCache: { StateCache.load(TodoStore.viewStateName, as: TodoViewCache.self) },
+                  loadCache: { nil },
+                  loadCacheAsync: { folder in StateCache.load(TodoStore.viewStateName, as: TodoViewCache.self, in: folder) },
                   saveCache: { cache in
                       if let cache { StateCache.save(TodoStore.viewStateName, cache) } else { StateCache.remove(TodoStore.viewStateName) }
                   },
@@ -359,8 +385,18 @@ final class TodoStore {
     /// applied again, as a full read of them would have been, without reading them (#9590).
     private var lastRead: (etag: String, page: TodosPage)?
 
+    private nonisolated struct PreparedDiskCache: Sendable {
+        let todos: [TodoItem]
+        let index: [String: TodoItem]
+        let quiet: QuietTasks
+        let taskFollowers: Set<String>
+        let viewCache: TodoViewCache?
+        let changes: [Date]
+    }
+
     /// `followsScene`: the app's own store, whose `next_change_at` timer stops while the scene is not in front.
     init(cachedTodos: [TodoItem]? = nil,
+         cacheFolder: URL? = nil,
          cacheWriter: (@MainActor ([TodoItem]) -> Void)? = { StateCache.saveIfChanged(TodoStore.stateName, $0) },
          hubListChanged: @escaping @MainActor () -> Void = {
         AppModel.shared.summariesChanged() // its questions name their tasks
@@ -374,7 +410,7 @@ final class TodoStore {
         viewSaver = Throttle(first: v1.timing.saveFirst, gap: v1.timing.saveGap)
         countsSource = TodoCountsSource(scope: managers.scope, lookup: v1.lookup, now: v1.now, pending: v1.pending,
                                         answering: v1.answering)
-        let initial = cachedTodos ?? StateCache.load(Self.stateName, as: [TodoItem].self) ?? []
+        let initial = cachedTodos ?? []
         let initialIndex = Self.index(initial)
         todos = initial
         byID = initialIndex
@@ -384,24 +420,13 @@ final class TodoStore {
         lastPushed = initialIndex
         self.cacheWriter = cacheWriter
         self.hubListChanged = hubListChanged
-        // The views kept with the rows they were read with. When none of them is for these rows (another hub's, or the
-        // rows were forgotten and the views not yet), nothing of the entry is used.
-        if v1.isOn(), let kept = v1.loadCache() {
-            let mine = kept.views.filter { initialIndex[$0.key] != nil }
-            if !mine.isEmpty || (kept.views.isEmpty && initial.isEmpty) {
-                views = mine
-                counts = kept.counts
-                places = kept.places
-                readAt = kept.readAt
-                readAtKept = kept.readAt
-                changes = Self.changeMoments(views)
-                viewsRead = true
-                // The numbers the last run showed, until this one counts (the current assistant is the app model's).
-                countsSource.seed(kept.shownCounts, places: kept.shownPlaces)
-            }
+        isDiskCacheLoaded = cachedTodos != nil
+        if cachedTodos != nil, v1.isOn(), let kept = v1.loadCache() {
+            applyKeptViewCache(kept, matching: initialIndex, isEmptyList: initial.isEmpty)
         }
         if followsScene {
             Self.sceneStore = self
+            if Self.quietObserver.quiet != quiet { Self.quietObserver.quiet = quiet }
             active = UIApplication.shared.applicationState == .active
             let center = NotificationCenter.default
             sceneObservers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) {
@@ -411,6 +436,9 @@ final class TodoStore {
                 @Sendable [weak self] _ in MainActor.assumeIsolated { self?.sceneActive(false) }
             })
         }
+        if cachedTodos == nil {
+            startAsyncDiskLoad(folder: cacheFolder)
+        }
         boundHold()
         // Switching assistants counts again inside the source: the clock follows whatever moved `byRules`.
         countsSource.byRulesChanged = { [weak self] in self?.armRulesClock() }
@@ -418,7 +446,86 @@ final class TodoStore {
         Task { @MainActor [weak self] in self?.recount() }
     }
 
-    private static func index(_ list: [TodoItem]) -> [String: TodoItem] {
+    /// Awaits completion of the off-main-actor cold-start `todo-items.json` and `todo-view.json` hydration.
+    func waitForDiskCacheLoad() async {
+        await diskLoadTask?.value
+    }
+
+    private func startAsyncDiskLoad(folder: URL?) {
+        let expectedGeneration = generation
+        let expectedMutationRevision = mutationRevision
+        let shouldLoadViews = v1.isOn()
+        let loadViewCache = v1.loadCacheAsync
+        diskLoadTask = Task { [weak self] in
+            let prepared = await Task.detached(priority: .userInitiated) {
+                let items = StateCache.load(TodoStore.stateName, as: [TodoItem].self, in: folder) ?? []
+                let index = TodoStore.index(items)
+                let viewCache = shouldLoadViews
+                    ? (loadViewCache?(folder) ?? StateCache.load(TodoStore.viewStateName, as: TodoViewCache.self, in: folder))
+                    : nil
+                let changes = viewCache.map { TodoStore.changeMoments($0.views) } ?? []
+                return PreparedDiskCache(
+                    todos: items,
+                    index: index,
+                    quiet: QuietTasks(items),
+                    taskFollowers: TodoStore.taskFollowers(items),
+                    viewCache: viewCache,
+                    changes: changes
+                )
+            }.value
+            self?.applyDiskCache(prepared, expectedGeneration: expectedGeneration, expectedMutationRevision: expectedMutationRevision)
+        }
+    }
+
+    private func applyDiskCache(_ prepared: PreparedDiskCache, expectedGeneration: Int, expectedMutationRevision: Int) {
+        isDiskCacheLoaded = true
+        guard generation == expectedGeneration, mutationRevision == expectedMutationRevision, lastLanded == 0 else { return }
+        if !prepared.todos.isEmpty {
+            applyingPreparedDiskCache = true
+            todos = prepared.todos
+            applyingPreparedDiskCache = false
+            byID = prepared.index
+            listsEachTodoOnce = prepared.index.count == prepared.todos.count
+            if prepared.quiet != quiet {
+                quiet = prepared.quiet
+                if Self.sceneStore === self, Self.quietObserver.quiet != prepared.quiet {
+                    Self.quietObserver.quiet = prepared.quiet
+                }
+            }
+            if prepared.taskFollowers != taskFollowers {
+                taskFollowers = prepared.taskFollowers
+            }
+            lastPushed = prepared.index
+        }
+        if v1.isOn(), let kept = prepared.viewCache {
+            applyKeptViewCache(kept, matching: prepared.index, isEmptyList: prepared.todos.isEmpty, precomputedChanges: prepared.changes)
+        }
+        if viewsRead {
+            holdTimer?.cancel()
+            holdTimer = nil
+        }
+        armTimer()
+        recount()
+    }
+
+    private func applyKeptViewCache(_ kept: TodoViewCache, matching index: [String: TodoItem], isEmptyList: Bool,
+                                    precomputedChanges: [Date]? = nil) {
+        // The views kept with the rows they were read with. When none of them is for these rows (another hub's, or the
+        // rows were forgotten and the views not yet), nothing of the entry is used.
+        let mine = kept.views.filter { index[$0.key] != nil }
+        guard !mine.isEmpty || (kept.views.isEmpty && isEmptyList) else { return }
+        views = mine
+        counts = kept.counts
+        places = kept.places
+        readAt = kept.readAt
+        readAtKept = kept.readAt
+        changes = mine.count == kept.views.count ? (precomputedChanges ?? Self.changeMoments(mine)) : Self.changeMoments(mine)
+        viewsRead = true
+        // The numbers the last run showed, until this one counts (the current assistant is the app model's).
+        countsSource.seed(kept.shownCounts, places: kept.shownPlaces)
+    }
+
+    private nonisolated static func index(_ list: [TodoItem]) -> [String: TodoItem] {
         var result: [String: TodoItem] = [:]
         for todo in list { result[todo.id] = todo }
         return result
@@ -431,6 +538,8 @@ final class TodoStore {
             var left = left, rightValue = right
             left.usesLegacyTodoRoutes = false
             rightValue.usesLegacyTodoRoutes = false
+            left.usesStrictTaskPlan = false
+            rightValue.usesStrictTaskPlan = false
             if left != rightValue { return false }
         }
         return true
@@ -541,10 +650,6 @@ final class TodoStore {
     }
 
     /// The client a change to to-do `id` goes through: the one given (tests) or the hub's, naming the to-do's manager.
-    private func taskRouteFallbackDomain(_ api: APIClient) -> TodoDomain {
-        api.taskWriteRoutes ? .task : .personal
-    }
-
     func client(for id: String, api injected: APIClient? = nil) -> APIClient? {
         (injected ?? AppModel.shared.api)?.manager(named(id))
     }
@@ -1312,9 +1417,6 @@ final class TodoStore {
         }
     }
 
-    /// Whether the minute clock for rows filed by the app's own rules runs (tests read it).
-    var rulesClockRuns: Bool { rulesClock != nil }
-
     /// Counts again while V1 is on (nothing reads the numbers before).
     private func recount() {
         guard v1.isOn() else { return }
@@ -1343,7 +1445,7 @@ final class TodoStore {
     // MARK: Rows that change by time alone (docs/apple/ios.md "The data")
 
     /// The `next_change_at` moments of `views`, soonest first.
-    private static func changeMoments(_ views: [String: TodoSummary]) -> [Date] {
+    private nonisolated static func changeMoments(_ views: [String: TodoSummary]) -> [Date] {
         views.values.compactMap { $0.nextChangeAt.flatMap(JSON.parseDate) }.sorted()
     }
 
@@ -1434,7 +1536,12 @@ final class TodoStore {
         let api = try requireClient(for: id, api: injected)
         let targetGeneration = generation
         let owner = byID[id]?.manager
-        let domain = byID[id]?.domain ?? taskRouteFallbackDomain(api)
+        let domain: TodoDomain
+        if let knownDomain = byID[id]?.domain {
+            domain = knownDomain
+        } else {
+            domain = try await api.resolveTodoWriteDomain(id: id)
+        }
         let reply = try await api.updateTodoReply(id: id, title: title, notes: notes, done: done, domain: domain)
         let res = stamped(reply.todo, as: owner, routes: api.taskRouteFeatures)
         if notice, done == true, let work = reply.stillRunning {
@@ -1451,12 +1558,33 @@ final class TodoStore {
         let api = try requireClient(for: id, api: injected)
         let targetGeneration = generation
         let owner = byID[id]?.manager
-        let domain = byID[id]?.domain ?? taskRouteFallbackDomain(api)
+        let domain: TodoDomain
+        if let knownDomain = byID[id]?.domain {
+            domain = knownDomain
+        } else {
+            domain = try await api.resolveTodoWriteDomain(id: id)
+        }
         let res = try await stamped(api.updateTodoPlan(id: id, change, domain: domain), as: owner,
                                     routes: api.taskRouteFeatures)
-        guard generation == targetGeneration else { return res }
-        replace(res)
-        return res
+        var resolved = res
+        // The Core boundary rejects `due_date`, but a `due_at` edit rewrites both stored fields: a new moment replaces
+        // the legacy day and `due_at: null` clears both. The narrow write receipt may omit the day, so fold that local
+        // effect here; a priority-only patch (no `due` field) leaves both untouched. `remind_at` is independent.
+        if domain == .task {
+            switch change.due {
+            case .some(.at(let at)):
+                resolved.dueAt = at
+                resolved.dueDate = nil
+            case .some(.none):
+                resolved.dueAt = nil
+                resolved.dueDate = nil
+            default:
+                break
+            }
+        }
+        guard generation == targetGeneration else { return resolved }
+        replace(resolved)
+        return resolved
     }
 
     private func optimisticPlanEdit(
@@ -1489,10 +1617,29 @@ final class TodoStore {
 
     /// Moves a to-do to another due date (#2045: dragged on the calendar, or its "Change Due Date…"): drawn there at
     /// once, before the hub answers; a failed save puts it back and says why. The task ends with whether it was saved.
+    /// A strict Core Task has no all-day `due_date`: a day drop becomes that day's last second (`due_at`, the same
+    /// convention as Android, PR #49511), the only due field `/api/v1/tasks` accepts. A timed drop already carries
+    /// `.at` and keeps its time. Personal rows and legacy hubs keep the day field.
     @discardableResult
     func reschedule(_ id: String, to due: APIClient.TodoPlanChange.Due, api: APIClient? = nil) -> Task<Bool, Never> {
-        optimisticPlanEdit(id, applyLocal: { $0 = TodoCalendar.moved($0, to: due) },
-                           change: APIClient.TodoPlanChange(due: due), api: api)
+        let effective = Self.taskSafeDue(due, todo: todo(id: id))
+        return optimisticPlanEdit(id, applyLocal: { $0 = TodoCalendar.moved($0, to: effective) },
+                           change: APIClient.TodoPlanChange(due: effective), api: api)
+    }
+
+    /// Map an all-day day key onto the last second of that day, the moment a strict Core Task can store. Take the next
+    /// day's real start with `startOfDay` and subtract one second: on a zone where local midnight does not exist
+    /// (`Asia/Beirut`, `America/Havana` on their spring-forward days), a key parsed at the skipped midnight and day
+    /// arithmetic can land at 01:00, making the old result the next day's 00:59:59. Other domains and moment edits
+    /// pass through unchanged.
+    nonisolated static func taskSafeDue(_ due: APIClient.TodoPlanChange.Due, todo: TodoItem?,
+                                        calendar: Calendar = .current) -> APIClient.TodoPlanChange.Due {
+        guard let todo, todo.isStrictCoreTask,
+              case .day(let key) = due, let day = TodosLogic.dayKeyDate(key, calendar: calendar),
+              let nextDay = calendar.date(byAdding: .day, value: 1, to: day) else {
+            return due
+        }
+        return .at(calendar.startOfDay(for: nextDay).addingTimeInterval(-1))
     }
 
     /// Files to-do `id` under a knowledge-base project (its slug, "" for none; the To-dos list's menu, #10465): drawn there
@@ -1608,7 +1755,12 @@ final class TodoStore {
     func delete(id: String, api injected: APIClient? = nil) async throws {
         let api = try requireClient(for: id, api: injected)
         let targetGeneration = generation
-        let domain = byID[id]?.domain ?? taskRouteFallbackDomain(api)
+        let domain: TodoDomain
+        if let knownDomain = byID[id]?.domain {
+            domain = knownDomain
+        } else {
+            domain = try await api.resolveTodoWriteDomain(id: id)
+        }
         try await api.deleteTodo(id: id, domain: domain)
         guard generation == targetGeneration else { return }
         mutationRevision += 1
@@ -1619,6 +1771,7 @@ final class TodoStore {
 
     private func validateSomedayDomain(id: String, on: Bool, domain: TodoDomain, api: APIClient) throws {
         let legacyRoutes = api.taskRouteFeatures.personalTodosRoute == .legacy
+            || api.taskRouteFeatures.personalTodosRoute == .unknown
         if on {
             guard domain == .personal || legacyRoutes else { throw TodoDomainUnsupportedError(operation: "someday") }
         } else {
@@ -1681,14 +1834,20 @@ final class TodoStore {
         let targetGeneration = generation
         var created: String?
         var delivered: String?
-        let rowDomain: TodoDomain = byID[id]?.domain ?? {
-            switch write {
-            case .create(_, _, _, _, let project):
-                return project?.isEmpty == false ? .task : .personal
-            default:
-                return taskRouteFallbackDomain(api)
-            }
-        }()
+        let rowDomain: TodoDomain
+        if let knownDomain = byID[id]?.domain {
+            rowDomain = knownDomain
+        } else if case .create(_, _, _, _, let project) = write {
+            rowDomain = project?.isEmpty == false ? .task : .personal
+        } else if case .answer = write {
+            // The answer branch chooses the ask/accept route itself and never reads rowDomain; skip the detail
+            // probe so a transient detail failure cannot block an answer whose POST was never sent yet.
+            rowDomain = .personal
+        } else {
+            // An offline/outbox row missing from the list has no classification: read detail on an unknown
+            // target first (as Android does); a failed read throws so the write stays not-sent.
+            rowDomain = try await api.resolveTodoWriteDomain(id: id)
+        }
         switch write {
         case .done(let done):
             let reply = try await api.setTodoDoneReply(id: id, done: done, opID: opID, domain: rowDomain)

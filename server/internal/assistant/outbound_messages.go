@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext/history"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -143,7 +144,7 @@ func (s *Service) recordNodeDocWrite(ctx context.Context, machine string, params
 }
 
 func (s *Service) snapshotInboxShadow(it *record.InboxItem, owner string, from *SessionRef, version int, draft, ask string) outboundcomposeadapt.InboxShadowSnapshot {
-	if it == nil || strings.TrimSpace(draft) == "" || it.Kind == KindBot || it.Source == inboxPostSource || it.VisibilityExcluded || isSelfAuthoredInboxItem(it, owner, nil) {
+	if it == nil || strings.TrimSpace(draft) == "" || it.Kind == KindBot || it.Source == inboxPostSource || it.VisibilityExcluded || source.OwnWriting(it, owner, nil) {
 		return outboundcomposeadapt.InboxShadowSnapshot{}
 	}
 	var machine, session, todoID, feedID, connThread, mailThread, mailFrom, fromMachine, fromSession string
@@ -710,7 +711,7 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 					// in.Target. Positively verify outside standingMu that reply_to
 					// belongs to in.Target; any mismatch or lookup failure fails closed
 					// into manual approval (never auto-send, never drop reply_to).
-					if !outboundvoice.OptionSupportsNativeReply(*chosenBot, in.Target, in.ReplyTo) ||
+					if !outboundvoice.OptionSupportsNativeReply(*chosenBot, in.Channel, in.Target, in.ReplyTo) ||
 						!s.verifyOutboundReplyTarget(ctx, in.Channel, "bot", in.Target, in.ReplyTo) {
 						break
 					}

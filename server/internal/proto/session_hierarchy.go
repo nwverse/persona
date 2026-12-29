@@ -41,6 +41,8 @@ type SessionHierarchy struct {
 	QuotaScope string `json:"quota_scope,omitempty"` // opaque account instance of a usage-limited turn
 	// HiddenByDirectory is manager-owned visibility, not collection or archive state.
 	HiddenByDirectory bool `json:"hidden_by_directory,omitempty"`
+	// SessionHidden is manager-owned per-session visibility (hidden without archiving or closing).
+	SessionHidden bool `json:"session_hidden,omitempty"`
 	// RuntimeReadTurn is an opaque receipt target for the finished turn. The manager echoes it only to the
 	// runtime that supplied it. RuntimeMarkedUnread is an explicit user choice for that same turn.
 	RuntimeReadTurn     string `json:"runtime_read_turn,omitempty"`
@@ -244,6 +246,12 @@ type SessionHierarchy struct {
 	// rows stay inside their 1,536-byte allocation size class; encoded as top-level "restart_gone" only when true.
 	// Use Session.RestartGone / SetRestartGone.
 	RestartGone bool `json:"restart_gone,omitempty"`
+	// NativeSuggestionPending reports that the node is currently awaiting an asynchronous native next-message
+	// prediction for this completed turn (Claude headless `--prompt-suggestions` or Codex app-server `thread/sample`).
+	// While true, the Hub holds off its `suggest.next` fallback model call until either the native suggestion arrives
+	// or the node clears this flag (failed/unsupported/empty/timed out), preventing duplicate model calls and UI flicker.
+	// Stored here to preserve Session's allocation size class; encoded as top-level "native_suggestion_pending" when true.
+	NativeSuggestionPending bool `json:"native_suggestion_pending,omitempty"`
 }
 
 // BotID is the opaque identifier a host runtime gives one of its bots (SessionHierarchy.Bot).
@@ -426,7 +434,7 @@ type SessionChildren struct {
 }
 
 func (h *SessionHierarchy) empty() bool {
-	return h.QuotaScope == "" && !h.HiddenByDirectory && h.RuntimeReadTurn == "" && !h.RuntimeMarkedUnread && h.RuntimeReadAt.IsZero() &&
+	return h.QuotaScope == "" && !h.HiddenByDirectory && !h.SessionHidden && h.RuntimeReadTurn == "" && !h.RuntimeMarkedUnread && h.RuntimeReadAt.IsZero() &&
 		h.ParentAgentID == "" && h.StartedAt.IsZero() && h.CreationID == "" && h.AskingParentSessionID == "" &&
 		h.FoldedUnder == "" && h.FoldedUnderMachineID == "" && h.FoldedAs == "" && h.FoldedSide == "" &&
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
@@ -435,7 +443,7 @@ func (h *SessionHierarchy) empty() bool {
 		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && !h.GoalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && !h.ListedInAgents && !h.HiddenInAgents && !h.ScheduledRun && !h.RuntimeDispatch && !h.RuntimeFollowup && !h.QuietEnd && h.SaidAt.IsZero() && h.BackgroundUnread == BoolUnset && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
 		h.ActivitySummary == "" && h.ActivityOriginal == "" &&
 		h.CurrentCwd == "" && h.CurrentWorktree == "" && h.CurrentBranch == "" &&
-		h.Bot == nil && len(h.ReportedModels) == 0 && h.SnoozedUntil.IsZero() && !h.RestartGone
+		h.Bot == nil && len(h.ReportedModels) == 0 && h.SnoozedUntil.IsZero() && !h.RestartGone && !h.NativeSuggestionPending
 }
 
 // OutputTokensValue is the cumulative generated output recorded for the row.
@@ -539,6 +547,26 @@ func (s *Session) SetHiddenByDirectory(hidden bool) {
 	h := s.hierarchy()
 	h.HiddenByDirectory = hidden
 	s.setHierarchy(h)
+}
+
+// SessionHidden reports whether this session is individually hidden (without being archived).
+func (s *Session) SessionHidden() bool {
+	return s.Hierarchy != nil && s.Hierarchy.SessionHidden
+}
+
+// SetSessionHidden preserves sparse metadata shared by session copies.
+func (s *Session) SetSessionHidden(hidden bool) {
+	if s.SessionHidden() == hidden {
+		return
+	}
+	h := s.hierarchy()
+	h.SessionHidden = hidden
+	s.setHierarchy(h)
+}
+
+// IsHidden reports whether the session is hidden from default views (by folder rule or per-session visibility).
+func (s *Session) IsHidden() bool {
+	return s.HiddenByDirectory() || s.SessionHidden()
 }
 
 // TodoIDs are the to-dos the row names, each once: the one it is on, open or completed, and those it was started for (CreationID)
@@ -661,6 +689,21 @@ func (s *Session) SetRestartGone(gone bool) {
 	}
 	h := s.hierarchy()
 	h.RestartGone = gone
+	s.setHierarchy(h)
+}
+
+// NativeSuggestionPending reports whether the node is awaiting an asynchronous native engine prediction for this turn.
+func (s Session) NativeSuggestionPending() bool {
+	return s.Hierarchy != nil && s.Hierarchy.NativeSuggestionPending
+}
+
+// SetNativeSuggestionPending records whether a native engine prediction is currently pending for this turn.
+func (s *Session) SetNativeSuggestionPending(pending bool) {
+	if s.NativeSuggestionPending() == pending {
+		return
+	}
+	h := s.hierarchy()
+	h.NativeSuggestionPending = pending
 	s.setHierarchy(h)
 }
 

@@ -225,6 +225,7 @@ final class HubLink: Identifiable {
     }
 
     var loadsHealth: Bool { currentFeatures.loadsHealth }
+    var allowsPhoneHealth: Bool { currentFeatures.allowsPhoneHealth }
     var api: APIClient {
         var c = APIClient(config: config, group: group)
         c.requestRoute = { [weak live] in try await live?.waitForRoute() }
@@ -345,7 +346,7 @@ final class HubLink: Identifiable {
         // while none is known; not on every reconnect.
         if changed || messagingSources.isEmpty { Task { await refreshMessagingSources() } }
         let ext = f.contains("extensions")
-        if !f.isEmpty, ext != Self.remembersExtensions(group) { UserDefaults.standard.set(ext, forKey: "hubExtensionsAPI." + group) }
+        if !f.isEmpty { UserDefaults.standard.setPref(ext, for: .hubExtensionsAPI(group: group)) }
         if !f.isEmpty { SideFold.remember(f.contains(SideFold.feature), group: group) }
         if !f.isEmpty { TaskRouteCapabilities.remember(hello: f, group: group) }
         if !f.isEmpty { TodosV1.shared.heard(TodoFeatures(f), from: group) }
@@ -1039,7 +1040,7 @@ extension AppModel {
             // Keep HealthKit background observers registered across background link suspension;
             // they are revoked only on an explicit hello without Health, unpair, or local toggle off.
         }
-        if expired, !link.features.isDisjoint(with: ["module.health", "module.recording"]) {
+        if expired, !link.features.isDisjoint(with: ["module.health", "module.recording", "phone_health"]) {
             syncExtensionSurfaces()
             pushWatchConfigs()
         }
@@ -1220,7 +1221,7 @@ extension AppModel {
             guard let primary = registry.primary(group), let link = link(group),
                   link.surfaceCapabilitiesConfig == primary.config else { return nil }
             // Other capabilities keep their offline behavior. Opt-in grants expire with the socket.
-            let grants: Set<String> = ["module.health", "module.recording"]
+            let grants: Set<String> = ["module.health", "module.recording", "phone_health"]
             return (group, link.features.subtracting(grants.subtracting(link.currentFeatures)).sorted())
         })
     }

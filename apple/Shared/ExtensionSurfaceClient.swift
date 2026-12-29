@@ -65,6 +65,10 @@ nonisolated enum ExtensionSurfaceSession {
 extension Set where Element == String {
     /// The running hub, not the user's saved preference or local HealthKit authorization.
     nonisolated var loadsHealth: Bool { contains("modules") && contains("module.health") }
+    /// Whether the running hub allows phone health tools (`phone_health_*`, `phone_workout*`, `phone_medications`):
+    /// follows the hub's Health switch (`phone_health`) even when no standalone Health extension has claimed `module.health`,
+    /// while keeping `module.health` accepted for older hubs (#44520, #49498).
+    nonisolated var allowsPhoneHealth: Bool { contains("modules") && (contains("phone_health") || contains("module.health")) }
 }
 
 nonisolated struct ExtensionSurfaceClient: Sendable {
@@ -97,6 +101,9 @@ nonisolated struct ExtensionSurfaceClient: Sendable {
             contentTypeOnEmptyBody: true
         )
         clientMetadata.apply(to: &request)
+        if request.value(forHTTPHeaderField: "Accept-Encoding") == nil {
+            request.setValue("gzip", forHTTPHeaderField: "Accept-Encoding")
+        }
         let data: Data
         let response: URLResponse
         if let transport {

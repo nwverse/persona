@@ -263,20 +263,44 @@ extension AppModel {
         return d.title(fallback: t.isEmpty || t == "Claude Code" ? String(localized: "New Chat [Quick Actions ea4b29]") : t)
     }
 
+    /// Keeps narrow stored assistant properties (`assistantLeaderIDs`, `foldRoutineRelayReplies`,
+    /// `mainBackgroundToNotifications`, `savedAssistantLeadersCache`, `assistantMainID`) in sync with `assistantConfig`
+    /// without invalidating observers when unrelated config fields change (P5).
+    func syncNarrowAssistantConfigProperties() {
+        let nextMainID = assistantConfig?.main
+        if assistantMainID != nextMainID { assistantMainID = nextMainID }
+        let nextSavedLeaders = (assistantConfig?.leaders ?? []).filter { !$0.isEmpty && $0 != nextMainID }
+        if savedAssistantLeadersCache != nextSavedLeaders { savedAssistantLeadersCache = nextSavedLeaders }
+        syncAssistantLeaderIDs()
+        let nextFoldRelay = assistantConfig?.foldRoutineRelayReplies == true
+        if foldRoutineRelayReplies != nextFoldRelay { foldRoutineRelayReplies = nextFoldRelay }
+        let nextMainBgToNotifications = assistantConfig?.mainBackgroundToNotifications == true
+        if mainBackgroundToNotifications != nextMainBgToNotifications {
+            mainBackgroundToNotifications = nextMainBgToNotifications
+        }
+    }
+
+    func syncAssistantLeaderIDs() {
+        let nextIDs = Set(conversationPinsPending.effectiveLeaders(savedAssistantLeadersCache, in: conversationOrderScope))
+        if assistantLeaderIDs != nextIDs { assistantLeaderIDs = nextIDs }
+    }
+
     /// The hub's last acknowledged leader conversations, never the main one.
     var savedAssistantLeaders: [String] {
-        let main = assistantConfig?.main
-        return (assistantConfig?.leaders ?? []).filter { !$0.isEmpty && $0 != main }
+        savedAssistantLeadersCache
     }
 
     /// The assistant's leader conversations (the sidebar's Directions), never the main one, in the hub's order
     /// or with a pending optimistic reorder or direction-to-pin conversion applied (#26887, #31269).
     var assistantLeaders: [String] {
-        let main = assistantConfig?.main
         let scope = conversationOrderScope
-        let ordered = LeaderOrderArrange.shared.shown(in: scope, saved: savedAssistantLeaders)
-        return conversationPinsPending.effectiveLeaders(ordered, in: scope)
-            .filter { !$0.isEmpty && $0 != main }
+        let saved = savedAssistantLeadersCache
+        let pendingReorder = LeaderOrderArrange.shared.pending?.scope == scope
+        let ordered = pendingReorder ? LeaderOrderArrange.shared.shown(in: scope, saved: saved) : saved
+        let effective = conversationPinsPending.effectiveLeaders(ordered, in: scope)
+        guard pendingReorder else { return effective }
+        let main = assistantMainID
+        return effective.filter { !$0.isEmpty && $0 != main }
     }
 
     /// Whether the currently shown hub and manager support ordinary conversation pins (#31269).
@@ -308,7 +332,7 @@ extension AppModel {
     /// `conversationPinsOrthogonal == true` and excluded on legacy hubs (#31269, #32533).
     var pinnedConversations: [APIClient.AssistantState.ConversationPin] {
         guard conversationPinsSupported else { return [] }
-        var excluded = conversationPinsOrthogonal ? Set<String>() : Set(assistantLeaders)
+        var excluded = conversationPinsOrthogonal ? Set<String>() : assistantLeaderIDs
         if let main = assistantConfig?.main, !main.isEmpty { excluded.insert(main) }
         if let background = assistantConfig?.backgroundSupervisor, !background.isEmpty { excluded.insert(background) }
         return conversationPinsPending.effectivePins(savedPinnedConversations, in: conversationOrderScope, excluding: excluded)
@@ -1113,26 +1137,6 @@ extension AppModel {
     /// "Background supervisor"): its row has no Archive, End or Pin (the hub refuses the first and the last).
     func isBackgroundSupervisor(_ id: String) -> Bool { assistantConfig?.isBackgroundSupervisor(id) ?? false }
 
-    /// Settings › Assistant › Main Chat Supervises Its Own Tasks (#5083): on, the main conversation follows up the
-    /// tasks no leader supervises instead of the background supervisor. Shown at once, put back if the hub says no;
-    /// supervision messages already sent stay where they went.
-    func setMainSupervisesOwnTasks(_ on: Bool) async {
-        guard let api, var shown = assistantConfig else { return }
-        let was = shown.mainSupervisesOwnTasks
-        shown.mainSupervisesOwnTasks = on
-        assistantConfig = shown
-        do {
-            let st = try await api.setAssistant(mainSupervisesOwnTasks: on)
-            guard showsPage(of: api) else { return }
-            assistantConfig = st
-        } catch {
-            if showsPage(of: api) { assistantConfig?.mainSupervisesOwnTasks = was }
-            show(error)
-        }
-    }
-
-
-
     /// Another group was picked for the hub-level pages: their data starts over from that group's.
     func hubChanged() {
         assistantPageGeneration += 1
@@ -1295,17 +1299,6 @@ extension AppModel {
         assistantManagerID == nil ? assistantConfig : assistantByGroup[hub?.group ?? ""]
     }
 
-    /// The default manager's main conversation and open conversations, whichever manager the Persona page shows: what
-    /// the hub's own settings the default answers for pick from (a channel's target).
-    var defaultAssistantMain: SessionKey? {
-        guard let st = defaultAssistant, let id = st.main, !id.isEmpty else { return nil }
-        return SessionKey(group: hub?.group ?? "", machineID: st.machineID, sessionID: id)
-    }
-    var defaultAssistantConversations: [Session] {
-        guard assistantManagerID != nil, let roster = managerRoster else { return assistantConversations }
-        return AssistantLists(allSessions, group: hub?.group ?? "", shown: .init(roster: roster, manager: roster.defaultID)).open
-    }
-
     // MARK: Badges
 
 
@@ -1376,14 +1369,16 @@ extension AppModel {
 
     /// Muting an agent or a space takes its questions off the Agents badge (each group's hub keeps its own mutes); a task
     /// found quiet once the todo list comes takes them off too, and its agents off the Live Activity (#1731).
+    /// Observes `TodoStore.quietObserver.quiet` rather than `TodoStore.shared.quiet` so cold launch `countBadges()`
+    /// never forces synchronous `TodoStore.shared` initialization (P1 / P10).
     func watchMutes() {
         withObservationTracking {
             for l in links { _ = l.pins.mutes }
-            _ = TodoStore.shared.quiet
+            _ = TodoStore.quietObserver.quiet
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                let quiet = TodoStore.shared.quiet
+                let quiet = TodoStore.quietObserver.quiet
                 self.countBadges()
                 if quiet != self.appliedQuiet, self.links.contains(where: { $0.fleet != nil }) {
                     LiveActivityController.shared.apply(self.mergedFleet())
