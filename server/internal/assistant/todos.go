@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
@@ -91,7 +92,7 @@ type TodoResponsible = db.TodoResponsible
 
 type historicalTodo struct {
 	agents []TodoAgent
-	brief  *taskBrief
+	brief  *briefs.Entry
 	head   db.TaskBriefHeader
 	link   db.TaskBriefTodoRow
 	stage  *todoStage
@@ -241,8 +242,8 @@ type Todo struct {
 	RequireAcceptedAfter bool     `json:"require_accepted_after,omitempty"`
 	// Brief: what was asked when the work was handed out, with its log, and Lineage: the to-dos that carried the work
 	// (#3822, task_brief.go). Filled in where the apps read the to-dos (withBrief); absent for a to-do with no brief.
-	Brief   *TaskBrief    `json:"brief,omitempty"`
-	Lineage []LineageStep `json:"lineage,omitempty"`
+	Brief   *briefs.TaskBrief `json:"brief,omitempty"`
+	Lineage []LineageStep     `json:"lineage,omitempty"`
 	// Images are metadata and private media URLs only. The storeless service keeps their bytes separately; a database
 	// reload reconstructs the same metadata without reading those bytes in the to-do list.
 	Images []TodoImage `json:"images,omitempty"`
@@ -503,7 +504,7 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 		}
 	}
 
-	if err := s.loadTaskBriefs(ctx); err != nil {
+	if err := s.tbriefs.Load(ctx, s); err != nil {
 		return err
 	}
 
@@ -590,7 +591,7 @@ func (s *Service) historyRows(ctx context.Context, ids []string, transient bool)
 	if err = s.attachObservations(ctx, rows); err != nil {
 		return nil, err
 	}
-	err = records.HistoryRows(ctx, store, transient, ids, rows, decodeTaskBrief, func(t *Todo, b *taskBrief, h db.TaskBriefHeader, l db.TaskBriefTodoRow, stage *todoStage) {
+	err = records.HistoryRows(ctx, store, transient, ids, rows, briefs.DecodeRow, func(t *Todo, b *briefs.Entry, h db.TaskBriefHeader, l db.TaskBriefTodoRow, stage *todoStage) {
 		t.historical = &historicalTodo{agents: slices.Clone(t.Agents), brief: b, head: h, link: l, stage: stage}
 		if stage != nil {
 			stage.restore(t)
@@ -600,32 +601,41 @@ func (s *Service) historyRows(ctx context.Context, ids []string, transient bool)
 }
 
 func (s *Service) publishHistory(rows map[string]*Todo) bool {
-	b, briefs := &s.todos, &s.tbriefs
-	return records.TryAll(func() {
-		for id, t := range rows {
-			if b.todos[id] != nil {
-				continue
-			}
-			h := t.historical
-			if h.stage != nil && s.reports.stages != nil {
-				s.reports.stages[id] = *h.stage
-			}
-			if l := h.link; h.brief != nil {
-				if briefs.briefs[l.BriefID] == nil {
-					briefs.briefs[l.BriefID] = h.brief
-				}
-				briefs.links[id] = briefLinkOf(l)
-			}
-			t.historical = nil
-			b.todos[id] = t
-			b.history.Promote(id)
-			b.indexTodoLocked(t, true)
+	b := &s.todos
+	promotions := make([]briefs.ColdPromotion, 0, len(rows))
+	for id, t := range rows {
+		if b.todos[id] != nil {
+			continue
 		}
-	}, &s.reports.mu, &briefs.mu)
+		h := t.historical
+		var entry *briefs.Entry
+		var link briefs.TaskBriefLink
+		if h != nil && h.brief != nil {
+			entry, link = h.brief, briefs.LinkFromRow(h.link)
+		}
+		promotions = append(promotions, briefs.NewColdPromotion(id, entry, link))
+	}
+	// The reports lock is taken first, as in the previous ordered TryAll; the book then acquires its own state lock
+	// non-blockingly inside TryPromoteCold.
+	if !s.reports.mu.TryLock() {
+		return false
+	}
+	defer s.reports.mu.Unlock()
+	return s.tbriefs.TryPromoteCold(promotions, func(id string) {
+		t := rows[id]
+		if h := t.historical; h != nil && h.stage != nil && s.reports.stages != nil {
+			s.reports.stages[id] = *h.stage
+		}
+		t.historical = nil
+		b.todos[id] = t
+		b.history.Promote(id)
+		b.indexTodoLocked(t, true)
+	})
 }
 
 func (s *Service) sweepTodoHistory(ctx context.Context, now time.Time) error {
-	b, briefs := &s.todos, &s.tbriefs
+	b := &s.todos
+	section := s.tbriefs.SweepSection()
 	archived := 0
 	err := b.window.Sweep(ctx, now, func(t *Todo) *time.Time { return t.DoneAt }, func(t *Todo, rev int64, updated, supervised time.Time) bool {
 		return t.closedForGood() && t.StateRevision == rev && records.SameStoredTime(t.UpdatedAt, updated) &&
@@ -638,8 +648,8 @@ func (s *Service) sweepTodoHistory(ctx context.Context, now time.Time) error {
 		b.history.Promote(id)
 		delete(b.todos, id)
 		delete(s.reports.stages, id)
-		records.ForgetLink(briefs.links, briefs.briefs, id, func(l taskBriefLink) string { return l.Brief })
-	}, &b.writing, &s.supervise.writeMu, &briefs.writeMu, &briefs.mu, &s.reports.mu)
+		section.Forget(id)
+	}, &b.writing, &s.supervise.writeMu, section, &s.reports.mu)
 	if archived > 0 {
 		s.logf("task history: archived %d leader tasks", archived)
 	}
@@ -711,8 +721,8 @@ func (s *Service) todosPushSoon() { s.tpush.Schedule(todosSettle, false, s.sendT
 func (s *Service) todosPushNow() { s.tpush.Schedule(0, true, s.sendTodos) }
 
 func (s *Service) sendTodos() {
-	s.todoViewPushed() // every app reads the list again from here (todo_view_push.go)
-	s.todosCountSoon() // and the counts view's to-dos follow, read by the manager if no app does (counts_view.go)
+	s.viewBook.Pushed(s) // every app reads the list again from here (todo_view_push.go)
+	s.todosCountSoon()   // and the counts view's to-dos follow, read by the manager if no app does (counts_view.go)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	s.broadcastEvent(ctx, assistantwire.ChangedEvent{Type: assistantwire.TodosChanged})
@@ -1551,11 +1561,11 @@ func (s *Service) todoRoutes() {
 			key.after = *after
 		}
 		if hot {
-			key.closedWindow = todolist.Cutoff(s.todoViewNow()).Unix()
+			key.closedWindow = todolist.Cutoff(s.viewBook.Now()).Unix()
 		}
 		s.serveCachedTodoList(w, r, key, func(w http.ResponseWriter, ctx context.Context) {
-			revision := s.trevision.listRevision()
-			w.Header().Set(assistantwire.TodoWriteSeqHeader, strconv.FormatUint(revision.rows, 10))
+			revision := s.revision.ListRevision()
+			w.Header().Set(assistantwire.TodoWriteSeqHeader, strconv.FormatUint(revision.Rows(), 10))
 			isExtension := r.Header.Get(RoleHeader) == roleExtension
 			readCtx := ownerReadCloseCtx(ctx, r)
 			_, window := s.todoDB().(records.WindowStore)
@@ -1602,9 +1612,9 @@ func (s *Service) todoRoutes() {
 						// The board is the same complete projection as Counts. The closed_limit option bounds the rows a list
 						// client has to parse; it does not silently create a second, smaller set of board totals.
 						board = s.todoBoardOf(ctx, list, p, directions, todoBoardOptions{foldChildren: prefs.FoldChildren, listCounts: &counts})
-						board.Due = duegroups.Board(p.facts, func(i int) bool { section, _ := classifyBoardSection(list[i]); return isBoardOpenSection(section) }, s.todoViewNow(), zoneOf(cfg.Timezone))
-						if p.taskListErr == nil && revision.rows == s.trevision.writes.Load() {
-							countRevision = s.todoCountRevision(revision.rows, cfg, board.Counts)
+						board.Due = duegroups.Board(p.facts, func(i int) bool { section, _ := classifyBoardSection(list[i]); return isBoardOpenSection(section) }, s.viewBook.Now(), zoneOf(cfg.Timezone))
+						if p.taskListErr == nil && revision.Rows() == s.revision.Writes() {
+							countRevision = s.todoCountRevision(revision.Rows(), cfg, board.Counts)
 						}
 					}
 				}
@@ -1656,7 +1666,7 @@ func (s *Service) todoRoutes() {
 				TodoClosedWindow: assistantwire.TodoClosedWindow{ClosedNextCursor: closedNext, ClosedHasMore: closedHasMore},
 				Todos:            list,
 				Counts:           counts,
-				TodoWriteSeq:     revision.rows,
+				TodoWriteSeq:     revision.Rows(),
 				Partial:          partial,
 			}
 			switch fields {

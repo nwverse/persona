@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -82,9 +83,10 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 		b.mu.Unlock()
 		return
 	}
+	s.restoreSupervisePending(ctx)
+	reviewer := s.prepareIndependentReviewer(ctx)
 	b.routingMu.RLock()
 	defer b.routingMu.RUnlock()
-	s.restoreSupervisePending(ctx)
 	digestPolicy := s.supervisionDigestPolicy(ctx)
 	batch := digestPolicy.Batch
 	cooldown := s.superviseTimings().routineCooldown()
@@ -281,9 +283,11 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	var wait []superviseSignal     // with no main conversation, what nobody else can be told either (routeTo)
 	s.rehomeLeaderlessWorkers(ctx) // a worker whose leader's task closed gets a supervisor that can act, before routing
 	if s.backgroundNeeded(ctx, here, list) {
-		// Only an explicitly addressed legacy notice selects the existing background conversation. One that is gone or
-		// cannot start another clean round leaves here as it was: the gone check below moves its unread work to main.
+		// A missing or outgrown reviewer cannot take new work. Recover its queue before retrying.
 		id, was := s.ensureBackground(ctx)
+		if id != reviewer {
+			reviewer = ""
+		}
 		if id != "" {
 			here = s.settings(ctx)
 		}
@@ -355,6 +359,12 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 			}
 			g.Deliveries = worker.Deliveries
 			s.replaceSupervisePending(original, g)
+		}
+		if s.independentFollowup(here, g) && (reviewer == "" || reviewer != here.BackgroundSupervisor || !there(reviewer)) {
+			// Leave this exact signal in the durable outbox. Never run a routine review on Main's
+			// model just because the independent launch is slow, unavailable, or being replaced.
+			wait = append(wait, g)
+			continue
 		}
 		to := s.routeTo(ctx, here, g, there)
 		if to == "" { // no main conversation, and the one that dispatched it cannot be told either: it waits (#10126)
@@ -641,7 +651,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		b.mu.Unlock()
 		return false
 	}
-	background := to != here.Main && to == here.BackgroundSupervisor // old work only; also scopes its closeout grant
+	background := to != here.Main && to == here.BackgroundSupervisor // also scopes the per-task closeout grant
 	delivered := kept
 	ackKeys := map[[2]string]string{}
 	for i, g := range kept {
@@ -1030,7 +1040,7 @@ type supersedingDigest struct {
 // Blocked: a withdrawn, tried, or doubtful supervision relay still owns the outcome of its original send. drainRelays
 // reconciles and removes it before a replacement can replay any of the same signals under a new message id (#5732).
 func (r supersedingDigest) Blocked(m relayMsg) bool {
-	return m.unresolvedSupervision() || m.Tool == superviseTool && !r.s.relays.doubted[relayMsgID(r.to, m)].IsZero()
+	return m.unresolvedSupervision() || m.Tool == superviseTool && r.s.relays.tries.InDoubt(relayMsgID(r.to, m))
 }
 
 func (r supersedingDigest) Over(m relayMsg) (relayMsg, bool) {
@@ -1299,8 +1309,8 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	if g.Kind == sigReport && strings.HasPrefix(g.Key, "promise:") && !s.outboundSignalHolds(ctx, g) {
 		return prompts.SuperviseEntry{}, false, false
 	}
-	var estimateBrief *TaskBrief
-	var outageRecoveryText string
+	var estimateBrief *briefs.TaskBrief
+	var outageRecoveryText, needs string
 	switch g.Kind {
 	case sigParkedSummary:
 		r := v.parking()
@@ -1410,8 +1420,19 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false, false
 		}
 	case sigNeedsYou:
-		if !s.taskWaits(ctx, t) {
-			return prompts.SuperviseEntry{}, false, false // answered meanwhile
+		if t.Quiet {
+			needs = supervisequeue.WaitingCards(s.fleet.activeCardViews(), time.Now(), func(machine, session string) bool {
+				_, linked := findActiveLinkedAgent(t, machine, session)
+				return linked
+			}, noticeAsk)
+		}
+		if needs == "" && (strings.HasPrefix(g.Key, "ask@") || !s.taskWaits(ctx, t)) {
+			return prompts.SuperviseEntry{}, false, false
+		}
+		if !t.Quiet {
+			s.supervise.mu.Lock()
+			needs = cmp.Or(g.Ask, s.supervise.asks[t.ID])
+			s.supervise.mu.Unlock()
 		}
 	case sigDecide:
 		if g.Unreachable {
@@ -1431,11 +1452,11 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false, !readable
 		}
 	case sigOverdue:
-		if b, ok := s.briefOfTodo(t.ID); !ok || b.Overdue == nil || st == reviewNeedsUser || st == reviewParked {
+		if b, ok := s.tbriefs.OfTodo(s, t.ID); !ok || b.Overdue == nil || st == reviewNeedsUser || st == reviewParked {
 			return prompts.SuperviseEntry{}, false, false // re-scoped, with the owner, or parked meanwhile
 		}
 	case sigEstimateDue:
-		b, ok := s.briefOfTodo(t.ID)
+		b, ok := s.tbriefs.OfTodo(s, t.ID)
 		if !ok || !s.estimateDueCurrent(t, b, g.Key, g.queuedCopy) {
 			return prompts.SuperviseEntry{}, false, false // completed, reviewed, re-scoped or already told meanwhile
 		}
@@ -1637,7 +1658,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{ID: t.ID, Kind: g.Kind, Title: s.privateSpaceName(ctx), Detail: g.Kind, SupervisorGone: g.Unreachable}, true, false
 		}
 	}
-	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: g.Kind, Detail: g.Detail, Minutes: g.Minutes, DoneWhen: v.DoneWhen,
+	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: g.Kind, Detail: g.Detail, Minutes: g.Minutes, DoneWhen: v.DoneWhen, Ask: needs,
 		Round: v.Round, Link: todoLink(web, t.ID), Quiet: t.Quiet, DriftCheck: driftCheck, UserStopped: g.UserStopped}
 	if g.Kind == sigOutageRecovery {
 		e.Detail = ""
@@ -1771,13 +1792,6 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	if g.Kind == sigInbox {
 		in := *g.Inbox
 		e.Inbox = &in
-	}
-	b := &s.supervise
-	b.mu.Lock()
-	e.Ask = cmp.Or(g.Ask, b.asks[t.ID])
-	b.mu.Unlock()
-	if g.Kind != sigNeedsYou {
-		e.Ask = ""
 	}
 	if g.Kind == sigAllStopped || len(g.Unlinked) > 0 {
 		// An unlinked terminal has no verified reply: its listed preview can be from an earlier binding.

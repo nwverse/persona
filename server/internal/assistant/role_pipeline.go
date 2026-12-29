@@ -73,7 +73,7 @@ func (s *Service) hydrateTodoRolePipelines(ctx context.Context, list []listedTod
 	if !s.rolePipelineOn(ctx) {
 		return nil
 	}
-	_, err := s.todoFactsOf(ctx, list, s.location(ctx), s.todoViewNow())
+	_, err := s.todoFactsOf(ctx, list, s.location(ctx), s.viewBook.Now())
 	return err
 }
 
@@ -927,7 +927,7 @@ func (h personalHost) CheckRecovered(ctx context.Context, ss assistantwire.RoleP
 	if err != nil || confirmed == nil {
 		return err
 	}
-	if ss.Cwd != taskRunDir(*confirmed) || string(ss.MachineID) != confirmed.Machine {
+	if !rolepipeline.SameStagePath(ss.Cwd, taskRunDir(*confirmed)) || string(ss.MachineID) != confirmed.Machine {
 		return permconfirm.ErrExecutionPermissionChanged
 	}
 	sess, _ := h.s.nodeSession(string(ss.MachineID), string(ss.SessionID))

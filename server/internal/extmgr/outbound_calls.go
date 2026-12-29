@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -72,10 +73,18 @@ type preparedOutboundConnector struct {
 	options         []assistantwire.InboxOutboundOption
 }
 
+// OutboundPreparer binds the local read-only operation at manager startup.
+// The assistant invokes the method value directly, without an app or bus request.
+func OutboundPreparer(h *Manager) func(context.Context, assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
+	if h == nil {
+		return nil
+	}
+	return h.outboundPrepare
+}
+
 // outboundPrepare fans out read-only PrepareOutbound calls concurrently across
-// every enabled connector declaring CapOutboundSend. A single connector failing
-// or timing out degrades only that connector's option to disabled and never
-// blocks other connectors.
+// every enabled connector declaring CapOutboundSend. A failed probe supplies
+// no sender identity. Other connectors keep their own choices.
 //
 // When phase 1 yields a single unambiguous canonical_target differing from the
 // requested target, a second phase runs within the same shared 8-second budget
@@ -168,8 +177,7 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 	}
 	wg.Wait()
 
-	canonicalTargets := collectCanonicalTargets(results)
-	canonicalTarget, conflict := resolveCanonicalTarget(results)
+	canonicalTargets, canonicalTarget, conflict := collectCanonicalTargets(results)
 	if conflict && h != nil && h.opts.Logf != nil {
 		h.logf("extmgr: outbound prepare received conflicting canonical targets; skipping phase 2")
 	}
@@ -242,41 +250,45 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 	}, nil
 }
 
-func collectCanonicalTargets(results []preparedOutboundConnector) []string {
-	seen := map[string]bool{}
-	var out []string
+func collectCanonicalTargets(results []preparedOutboundConnector) (all []string, canonical string, conflict bool) {
 	for _, r := range results {
-		if !r.supported || r.canonicalTarget == "" || seen[r.canonicalTarget] {
+		t := r.canonicalTarget
+		if !r.supported || t == "" {
 			continue
 		}
-		seen[r.canonicalTarget] = true
-		out = append(out, r.canonicalTarget)
+		all = append(all, t)
+		if hasEnabledOrResolvedOption(r.options) {
+			conflict = conflict || canonical != "" && canonical != t
+			canonical = t
+		}
 	}
-	sort.Strings(out)
-	return out
+	slices.Sort(all)
+	if conflict {
+		canonical = ""
+	}
+	return slices.Compact(all), canonical, conflict
 }
 
 func invokeOutboundPrepare(ctx context.Context, cand outboundCandidate, req connectorwire.OutboundPrepare, dispatchTarget string, allowPreview bool) preparedOutboundConnector {
 	out, err := cand.sender.PrepareOutbound(ctx, req)
-	if err != nil {
-		return preparedOutboundConnector{
-			connectorID: cand.conn.ID(),
-			options:     []assistantwire.InboxOutboundOption{degradedOutboundOption(cand.conn, err, dispatchTarget)},
-		}
-	}
-	if !out.Supported {
+	if err != nil || !out.Supported {
 		return preparedOutboundConnector{connectorID: cand.conn.ID()}
 	}
 	preview := ""
 	if allowPreview {
 		preview = sanitizeOutboundDisplay(out.ReplyPreview, maxOutboundReplyPreviewRunes)
 	}
+	options := sanitizePreparedOptions(cand.conn, out.Options, dispatchTarget)
+	for i := range options {
+		options[i].InlineTags = out.InlineTags
+		options[i].PlainMentions = out.PlainMentions[options[i].OptionKey]
+	}
 	return preparedOutboundConnector{
 		connectorID:     cand.conn.ID(),
 		supported:       true,
 		canonicalTarget: sanitizeOutboundCanonicalTarget(out.CanonicalTarget),
 		replyPreview:    preview,
-		options:         sanitizePreparedOptions(cand.conn, out.Options, dispatchTarget),
+		options:         options,
 	}
 }
 
@@ -287,21 +299,6 @@ func hasEnabledOrResolvedOption(opts []assistantwire.InboxOutboundOption) bool {
 		}
 	}
 	return false
-}
-
-func resolveCanonicalTarget(results []preparedOutboundConnector) (string, bool) {
-	canonical := ""
-	for _, r := range results {
-		if !r.supported || r.canonicalTarget == "" || !hasEnabledOrResolvedOption(r.options) {
-			continue
-		}
-		if canonical == "" {
-			canonical = r.canonicalTarget
-		} else if canonical != r.canonicalTarget {
-			return "", true
-		}
-	}
-	return canonical, false
 }
 
 // outboundMessageChat performs a bounded, strictly fail-closed read-only lookup
@@ -407,6 +404,10 @@ func (h *Manager) outboundSend(ctx context.Context, p assistantwire.InboxOutboun
 		}, nil
 	}
 
+	if !outboundvoice.AllowsDispatch(ctx, connID, optKey, c.Manifest().Proxy) {
+		return assistantwire.InboxOutboundSendResult{Outcome: connectorwire.OutboundOutcomeUnavailable}, nil
+	}
+
 	sendCtx, cancel := context.WithTimeout(ctx, outboundSendTimeout)
 	defer cancel()
 
@@ -460,10 +461,7 @@ func connectorExplicitAccounts(opts []assistantwire.InboxOutboundOption) []strin
 func hasMultipleUserIdentityOptions(opts []assistantwire.InboxOutboundOption) bool {
 	seen := map[string]bool{}
 	for _, opt := range opts {
-		if opt.Disabled && opt.ResolvedTarget == "" {
-			continue
-		}
-		if opt.Identity != connectorwire.OutboundIdentityUser {
+		if opt.Identity != connectorwire.OutboundIdentityUser || opt.Disabled && opt.ResolvedTarget == "" {
 			continue
 		}
 		key := strings.TrimSpace(opt.OptionKey)
@@ -779,32 +777,6 @@ func (h *Manager) recordOutboundTargetAlias(ctx context.Context, edge db.Outboun
 	defer cancel()
 	if _, _, err := st.UpsertOutboundTargetAlias(writeCtx, edge); err != nil && !errors.Is(err, db.ErrInvalidTargetAlias) {
 		h.logf("extmgr: record outbound target alias (%s/%s): %v", edge.AccountScope, edge.Kind, err)
-	}
-}
-
-func degradedOutboundOption(c connector.Connector, err error, dispatchTarget string) assistantwire.InboxOutboundOption {
-	connID := c.ID()
-	label := sanitizeOutboundDisplay(c.Name(), maxOutboundLabelRunes)
-	if label == "" {
-		label = connID
-	}
-	// A failed probe identifies the source, never a selectable sender.
-	const optKey = "unavailable"
-	reason := "sender is unavailable right now"
-	if errors.Is(err, context.DeadlineExceeded) {
-		reason = "timed out checking sender availability"
-	} else if msg := sanitizeOutboundDisplay(err.Error(), maxOutboundReasonRunes); msg != "" {
-		reason = msg
-	}
-	return assistantwire.InboxOutboundOption{
-		Key:               proto.SenderKey(connID + ":" + optKey),
-		Connector:         connID,
-		OptionKey:         optKey,
-		Label:             label,
-		ChatScope:         connectorwire.OutboundChatScopeUnknown,
-		DispatchTarget:    sanitizeOutboundCanonicalTarget(dispatchTarget),
-		Disabled:          true,
-		UnavailableReason: reason,
 	}
 }
 

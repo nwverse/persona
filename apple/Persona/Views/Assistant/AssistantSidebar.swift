@@ -924,6 +924,10 @@ struct AssistantSidebar: View {
     /// rows inside the Agents list and puts the head, the main conversation and the foot around it
     /// (`UnifiedSidebarColumn`).
     var part: AssistantSidebarPart = .whole
+    /// Axis for `shellFooter` (`.horizontal` at the bottom of the sidebar; `.vertical` when hosted in
+    /// `DuoTrailingActionRail` on unfolded iPhone Duo landscape, #48627).
+    var footerAxis: Axis = .horizontal
+    private var isVerticalRailFooter: Bool { part == .footer && footerAxis == .vertical }
     /// What the parts share (the search, the open dialogs); nil: this sidebar's own.
     var shared: AssistantSidebarUI? = nil
     /// The Sidebar layout: the place shown beside the sidebar, its row shaded as the open conversation's is.
@@ -936,8 +940,6 @@ struct AssistantSidebar: View {
     @StoredValue("sidebar.fold.chats") private var chatsFolded = false
     @StoredValue("sidebar.fold.spaces") private var spacesFolded = false
     @StoredValue("sidebar.fold.directions") private var directionsFolded = false
-    /// The To-dos places under the To-dos row (#10465), folded by the owner only: open at first, never by itself.
-    @StoredValue("sidebar.fold.todos") private var todosFolded = false
     @State private var own = AssistantSidebarUI()
     private var ui: AssistantSidebarUI { shared ?? own }
     /// Whether Recent is folded, kept on this device (#6228): default open, the choice survives relaunches.
@@ -1630,14 +1632,7 @@ struct AssistantSidebar: View {
             HStack(spacing: Theme.Space.xs) {
                 if inbox > 0 { CountBadge(count: inbox, look: .needs, label: String(localized: "Inbox")) }
                 if let todos, todos > 0 {
-                    if TodosV1.shared.isOn {
-                        // The V1 list's N, readable by its tests (#10465); today's tally stays as it was.
-                        CountBadge(count: todos, look: .needs, label: String(localized: "To-dos"))
-                            .accessibilityValue(String(todos))
-                            .accessibilityIdentifier("sidebar-fold-places.todos")
-                    } else {
-                        CountBadge(count: todos, look: .needs, label: String(localized: "To-dos"))
-                    }
+                    CountBadge(count: todos, look: .needs, label: String(localized: "To-dos"))
                 }
             }
         }
@@ -2087,11 +2082,7 @@ extension AssistantSidebar {
                     AssistantTopBar.circle(Theme.Icon.search, label: String(localized: "Search Chats [Assistant Sidebar 55c9e4]"), id: "assistant-sidebar-search", action: openSearch)
                 } else if !usesDrawerFooter {
                     Button(action: openSearch) {
-                        ThemedIcon(Theme.Icon.search)
-                            .font(Theme.Font.heading)
-                            .foregroundStyle(Color.primary)
-                            .scaledFrame(width: Theme.Size.avatarL, height: Theme.Size.avatarL)
-                            .surface(interactive: true, in: .circle)
+                        ChromeCircleLabel(symbol: Theme.Icon.search, style: .glass, metrics: .sidebarAvatar)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Search Chats [Assistant Sidebar 55c9e4]")
@@ -2125,32 +2116,15 @@ extension AssistantSidebar {
         drawer == nil
     }
 
-    /// The open search field; in the BeautifulUI style SidebarNav's.
-    @ViewBuilder private var searchField: some View {
-        if AppStyle.current.usesBeautifulUI {
-            BUISearchField(String(localized: "Search Chats [Assistant Sidebar 55c9e4]"), text: Bindable(ui).query, focused: $searching, clearLabel: String(localized: "Clear Search"))
-                .autocorrectionDisabled()
-        } else {
-            HStack(spacing: Theme.Space.s) {
-                ThemedIcon(Theme.Icon.search).font(Theme.Font.secondaryMedium).foregroundStyle(.secondary)
-                searchInput
-                if !ui.query.isEmpty {
-                    Button { ui.query = "" } label: { ThemedIcon(Theme.Icon.clear).foregroundStyle(.tertiary) }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Clear Search")
-                }
-            }
-            .padding(.horizontal, Theme.Space.m)
-            .scaledFrame(height: Theme.Size.avatar)
-            .background(Theme.Fill.chip, in: .capsule)
-        }
-    }
-
-    private var searchInput: some View {
-        TextField(String(localized: "Search Chats [Assistant Sidebar 55c9e4]"), text: Bindable(ui).query)
-            .focused($searching)
-            .submitLabel(.search)
-            .autocorrectionDisabled()
+    /// The open search field; delegates to `SearchCapsuleField` (which adapts to `BUISearchField` under BeautifulUI).
+    private var searchField: some View {
+        SearchCapsuleField(
+            prompt: String(localized: "Search Chats [Assistant Sidebar 55c9e4]"),
+            text: Bindable(ui).query,
+            focused: $searching,
+            surface: .chip(height: Theme.Size.avatar),
+            iconFont: Theme.Font.secondaryMedium
+        )
     }
 
     // MARK: Spaces (#13500)
@@ -2750,79 +2724,11 @@ extension AssistantSidebar {
         }
     }
 
-    /// To-dos: on the V1 path (#10465) with its places folded under it (`TodoPlaceRows`), else the one row it always was.
+    /// To-dos entry in the sidebar.
     @ViewBuilder private func todosRow(run: @escaping () -> Void) -> some View {
-        #if os(iOS)
-        if TodosV1.shared.isOn && !TodoWorkspace.shared.holdsToday {
-            TodoPlaceRows(shown: shownPlace == .todos, open: run, folded: $todosFolded) { selected, run, fold in
-                todosHead(selected: selected, run: run, fold: fold)
-            } row: { item in
-                todoPlaceRow(item)
-            }
-        } else {
-            action(String(localized: "To-dos"), Theme.Icon.todo, id: "sidebar-todos", count: model.todoNavigationCount,
-                   badgeLook: .needs, place: .todos, iconTint: Theme.Hue.amber, run: run)
-        }
-        #else
         action(String(localized: "To-dos"), Theme.Icon.todo, id: "sidebar-todos", count: model.todoNavigationCount,
                badgeLook: .needs, place: .todos, iconTint: Theme.Hue.amber, run: run)
-        #endif
     }
-
-    #if os(iOS)
-    /// The To-dos row over its places: its chevron beside it, not in it (the row keeps its own tap), and one shade
-    /// across both, as a Pinned direction's row (`AssistantSidebarDirection`). In BeautifulUI the chevron lies over the
-    /// row's end, where the row keeps room for it, so the row keeps its siblings' height.
-    @ViewBuilder private func todosHead(selected: Bool, run: @escaping () -> Void, fold: TodoPlacesFold?) -> some View {
-        let title = String(localized: "To-dos")
-        let count = model.todoNavigationCount
-        if let fold {
-            if AppStyle.current.usesBeautifulUI {
-                BUISidebarRow(title, symbol: Theme.Icon.styled(Theme.Icon.todo), isActive: selected, action: run) {
-                    if let count, count > 0 { CountBadge(count: count, look: .needs) }
-                    Color.clear.scaledFrame(width: Theme.Size.tapTarget)
-                }
-                .accessibilityIdentifier("sidebar-todos")
-                .overlay(alignment: .trailing) { fold.overRow() }
-            } else {
-                plainAction(title, Theme.Icon.todo, id: "sidebar-todos", count: count, badgeLook: .needs, run: run)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                    .safeAreaInset(edge: .trailing, spacing: Theme.Space.flush) { fold }
-                    .background {
-                        if selected { SidebarSelectedShade() }
-                    }
-            }
-        } else {
-            action(title, Theme.Icon.todo, id: "sidebar-todos", count: count, badgeLook: .needs, place: .todos, run: run)
-        }
-    }
-
-    /// A To-dos place under To-dos: the sidebar's row, set in so its symbol is where To-dos' words start (BeautifulUI's
-    /// row by its own measures), its part of N said in words. Its own function, so the rows every sidebar draws keep
-    /// their stack frames (`MainPagesStackTests`).
-    @ViewBuilder private func todoPlaceRow(_ item: TodoPlaceRowItem) -> some View {
-        let count = item.count > 0 ? StateName.count(.needsYou, item.count) : ""
-        Group {
-            if AppStyle.current.usesBeautifulUI {
-                BUISidebarRow(item.title, symbol: Theme.Icon.styled(item.symbol), isActive: item.selected, indent: 1, action: item.run) {
-                    if item.count > 0 { CountBadge(count: item.count, look: .needs) }
-                }
-                .accessibilityLabel(item.title)
-                .accessibilityValue(count)
-                .accessibilityIdentifier(item.identifier)
-            } else {
-                HStack(spacing: Theme.Sidebar.gap) {
-                    Color.clear.scaledFrame(width: Theme.Sidebar.glyphColumn)
-                    plainAction(item.title, item.symbol, id: item.identifier, count: item.count,
-                                badgeLook: .needs, selected: item.selected, run: item.run)
-                        .accessibilityLabel(item.title)
-                        .accessibilityValue(count)
-                }
-            }
-        }
-        .padding(.top, item.gapBefore ? Theme.Space.m : Theme.Space.flush)
-    }
-    #endif
 
     /// A place to go; `place`: what it shows beside the Sidebar layout's sidebar, its row shaded while it does.
     @ViewBuilder private func action(_ title: String, _ symbol: String, id: String? = nil, count: Int? = nil,
@@ -3660,25 +3566,19 @@ extension AssistantSidebar {
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("sidebar-search")
             } else {
-                HStack(spacing: Theme.Space.xs) {
-                    ThemedIcon(Theme.Icon.search)
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                    searchInput
-                        .tapTargetHeight()
-                        .onSubmit { searching = false }
-                        .accessibilityIdentifier("assistant-sidebar-search")
-                    if !ui.query.isEmpty {
-                        Button { ui.query = "" } label: {
-                            ThemedIcon(Theme.Icon.clear)
-                                .foregroundStyle(.secondary)
-                                .tapTargetFrame()
-                                .contentShape(.rect)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Clear Search")
-                    }
-                }
+                SearchCapsuleField(
+                    prompt: String(localized: "Search Chats [Assistant Sidebar 55c9e4]"),
+                    text: Bindable(ui).query,
+                    focused: $searching,
+                    surface: .plain(adaptBeautifulUI: false),
+                    spacing: Theme.Space.xs,
+                    iconHiddenFromAccessibility: true,
+                    clearTint: .secondary,
+                    clearTarget: .tapTarget,
+                    fieldID: "assistant-sidebar-search",
+                    tapTargetInputHeight: true,
+                    onSubmit: { searching = false }
+                )
             }
         }
         .font(Theme.Font.secondary)
@@ -3701,17 +3601,27 @@ extension AssistantSidebar {
         }
     }
 
-    /// The foot's New Chat pill, in the Theme Color (#1312).
-    private var newChatLabel: some View {
-        Label("New Chat [Quick Actions ea4b29]", systemImage: Theme.Icon.compose)
-            .font(Theme.Font.bodyStrong)
-            .foregroundStyle(.white)
-            .lineLimit(1)
-            .fixedSize()
-            .padding(.horizontal, isDuoRegularSidebar ? Theme.Space.l : Theme.Space.xl)
-            .scaledFrame(height: isDuoRegularSidebar ? Theme.Size.tapTarget : Theme.Size.avatarL)
-            .background(Theme.accent, in: .capsule)
-            .contentShape(.capsule)
+    /// The foot's New Chat pill, in the Theme Color (#1312), or a circular accent button in `DuoTrailingActionRail` (#48627).
+    @ViewBuilder private var newChatLabel: some View {
+        if isVerticalRailFooter {
+            ThemedIcon(Theme.Icon.compose)
+                .font(Theme.Font.heading)
+                .foregroundStyle(.white)
+                .scaledFrame(width: Theme.Shell.systemBarItem, height: Theme.Shell.systemBarItem)
+                .background(Theme.accent, in: .circle)
+                .shadow(color: StyleSpec.current.softShadow, radius: Theme.Space.s, y: Theme.Space.xxs)
+                .contentShape(.circle)
+        } else {
+            Label("New Chat [Quick Actions ea4b29]", systemImage: Theme.Icon.compose)
+                .font(Theme.Font.bodyStrong)
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, isDuoRegularSidebar ? Theme.Space.l : Theme.Space.xl)
+                .scaledFrame(height: isDuoRegularSidebar ? Theme.Size.tapTarget : Theme.Size.avatarL)
+                .background(Theme.accent, in: .capsule)
+                .contentShape(.capsule)
+        }
     }
 
     /// A round button of the Sidebar layout's foot, in the capsule they share.
@@ -3720,39 +3630,73 @@ extension AssistantSidebar {
             ThemedIcon(symbol)
                 .font(Theme.Font.heading)
                 .foregroundStyle(ink)
-                .tapTargetFrame(drawn: isDuoRegularSidebar ? Theme.Size.tapTarget : Theme.Size.avatarL)
+                .scaledFrame(
+                    width: isVerticalRailFooter ? Theme.Shell.systemBarItem : nil,
+                    height: isVerticalRailFooter ? Theme.Size.tapTarget : nil
+                )
+                .modifier(FootButtonTarget(verticalRail: isVerticalRailFooter, regular: isDuoRegularSidebar))
                 .contentShape(.circle)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+        .accessibilityShowsLargeContentViewer { Label(label, systemImage: symbol) }
         .accessibilityIdentifier(id)
+    }
+
+    private struct FootButtonTarget: ViewModifier {
+        let verticalRail: Bool
+        let regular: Bool
+
+        func body(content: Content) -> some View {
+            if verticalRail {
+                content
+            } else {
+                content.tapTargetFrame(drawn: regular ? Theme.Size.tapTarget : Theme.Size.avatarL)
+            }
+        }
     }
 
     /// The Sidebar layout's search, over the whole window: on the Agents while an Agent's chat is in front (the tab
     /// follows what is in front there), else on Persona's chats (#4206).
     private func openFullSearch() {
         #if os(iOS)
+        if isVerticalRailFooter { Haptics.tap() }
         ui.searchScope = (shownAgentKey != nil || model.selectedTabNow == .chats) ? .agents : .chats
         ui.fullSearch = true
         #endif
     }
 
     /// The shell's foot, ChatGPT's: a New Chat pill in the Theme Color on the left (#1312), Settings in a glass circle on the right.
+    /// In `DuoTrailingActionRail` (`footerAxis == .vertical`), lays out the same governed controls vertically inside the
+    /// trailing system edge column on unfolded iPhone Duo landscape (#48627).
     private var shellFooter: some View {
-        HStack(spacing: Theme.Space.m) {
+        let outerLayout = isVerticalRailFooter
+            ? AnyLayout(VStackLayout(spacing: Theme.Space.m))
+            : AnyLayout(HStackLayout(spacing: Theme.Space.m))
+        let capsuleLayout = isVerticalRailFooter
+            ? AnyLayout(VStackLayout(spacing: Theme.Space.xxs))
+            : AnyLayout(HStackLayout(spacing: Theme.Space.flush))
+        return outerLayout {
             Button(action: newConversation) {
-                // Its name while it fits, else its icon alone: beside Search and Settings in the open Duo's 320 pt
-                // column the name was cut to "…" (#4206; a button's words never wrap or cut).
-                ViewThatFits(in: .horizontal) {
-                    newChatLabel.labelStyle(.titleAndIcon)
-                    newChatLabel.labelStyle(.iconOnly)
+                if isVerticalRailFooter {
+                    newChatLabel
+                } else {
+                    // Its name while it fits, else its icon alone: beside Search and Settings in the open Duo's 320 pt
+                    // column the name was cut to "…" (#4206; a button's words never wrap or cut).
+                    ViewThatFits(in: .horizontal) {
+                        newChatLabel.labelStyle(.titleAndIcon)
+                        newChatLabel.labelStyle(.iconOnly)
+                    }
                 }
             }
             .buttonStyle(.plain)
             .accessibilityLabel("New Chat [Quick Actions ea4b29]")
+            .accessibilityShowsLargeContentViewer { Label("New Chat [Quick Actions ea4b29]", systemImage: Theme.Icon.compose) }
             .accessibilityIdentifier("sidebar-new")
             .layoutPriority(1) // offered the row's room before the spacer, so the name shows wherever it fits
-            Spacer(minLength: Theme.Space.s)
+            if !isVerticalRailFooter {
+                Spacer(minLength: Theme.Space.s)
+            }
             if shell?.phoneChats == true {
                 drawerSearch
                     .frame(minWidth: Theme.Size.box120)
@@ -3761,22 +3705,27 @@ extension AssistantSidebar {
             } else if part == .footer, let openSettings {
                 // The Sidebar layout's foot (#4206, the owner): Search and Settings in one Liquid Glass capsule.
                 // Search is the column's one entry in the bottom thumb zone, over Persona's chats and Agents.
-                HStack(spacing: Theme.Space.flush) {
+                capsuleLayout {
                     footButton(Theme.Icon.search, label: String(localized: "Search"), id: "sidebar-search", action: openFullSearch)
                     footButton(Theme.Icon.settings, label: String(localized: "Settings"), id: "sidebar-settings", action: openSettings)
                         .overlay(alignment: .topTrailing) { if onOpenExtension == nil { ExtensionSettingsBadge() } }
                 }
+                .padding(.vertical, isVerticalRailFooter ? Theme.Space.xxs : Theme.Space.flush)
                 .surface(interactive: true, in: .capsule)
+                .overlay {
+                    if isVerticalRailFooter {
+                        Capsule().strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline)
+                    }
+                }
+                .compositingGroup()
+                .shadow(color: isVerticalRailFooter ? StyleSpec.current.softShadow : .clear,
+                        radius: isVerticalRailFooter ? Theme.Space.s : Theme.Space.flush,
+                        y: isVerticalRailFooter ? Theme.Space.xxs : Theme.Space.flush)
             } else if let openSettings {
                 Button(action: openSettings) {
-                    ThemedIcon(Theme.Icon.settings)
-                        .font(Theme.Font.heading)
-                        .foregroundStyle(Color.primary)
-                        .scaledFrame(width: Theme.Size.avatarL, height: Theme.Size.avatarL)
-                        .contentShape(.circle)
+                    ChromeCircleLabel(symbol: Theme.Icon.settings, style: .glass, metrics: .sidebarAvatar)
                 }
                 .buttonStyle(.plain)
-                .surface(interactive: true, in: .circle)
                 // The plugins' entries are in Settings (docs/extensions/extensions.md「UI slots」, badges): their badges add up here, unless the
                 // sidebar lists the entries itself.
                 .overlay(alignment: .topTrailing) { if onOpenExtension == nil { ExtensionSettingsBadge() } }
@@ -3784,9 +3733,9 @@ extension AssistantSidebar {
                 .accessibilityIdentifier("sidebar-settings")
             }
         }
-        .padding(.horizontal, isDuoRegularSidebar ? Theme.Space.m : Theme.Space.xl)
-        .padding(.top, isDuoRegularSidebar ? Theme.Space.s : Theme.Space.m)
-        .padding(.bottom, DuoExpandedBottomLayout.sidebarFooterBottomPadding(
+        .padding(.horizontal, isVerticalRailFooter ? Theme.Space.flush : (isDuoRegularSidebar ? Theme.Space.m : Theme.Space.xl))
+        .padding(.top, isVerticalRailFooter ? Theme.Space.flush : (isDuoRegularSidebar ? Theme.Space.s : Theme.Space.m))
+        .padding(.bottom, isVerticalRailFooter ? Theme.Space.flush : DuoExpandedBottomLayout.sidebarFooterBottomPadding(
             duoLandscapeSafeBottom: duoLandscapeSafeBottom,
             isDuoRegularSidebar: isDuoRegularSidebar
         ))

@@ -31,6 +31,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
@@ -1810,7 +1812,7 @@ func todoHandoffHTTPReq(t *testing.T, s *Service, method, path, body, role strin
 	return w
 }
 
-func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPerm string, srcSess proto.Session) (*threadEnv, Todo, TaskBrief) {
+func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPerm string, srcSess proto.Session) (*threadEnv, Todo, briefs.TaskBrief) {
 	t.Helper()
 	e := newThreadEnv(t, store)
 	ctx := context.Background()
@@ -1825,9 +1827,9 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 
 	todo, err := e.s.createTaskTodo(ctx, "Fix auth token refresh race", "Investigate and fix the refresh race.", "m1", "", "")
 	mustDo(t, err)
-	brief, err := e.s.putTaskBrief(ctx, briefRecord{
-		StartedBy: briefByOwner, Conversation: "m1", Goal: "Eliminate duplicate refresh calls under concurrent 401s",
-		Request:  &BriefRequest{Text: "Fix the refresh race and add regression tests", At: time.Now().UTC()},
+	brief, err := e.s.tbriefs.Create(ctx, e.s, briefs.BriefRecord{
+		StartedBy: briefs.ByOwner, Conversation: "m1", Goal: "Eliminate duplicate refresh calls under concurrent 401s",
+		Request:  &briefs.BriefRequest{Text: "Fix the refresh race and add regression tests", At: time.Now().UTC()},
 		DoneWhen: []string{"go test -race passes", "no duplicate refresh requests"}, OutOfBounds: []string{"Do not change wire schema"},
 	}, todo.ID)
 	mustDo(t, err)
@@ -2224,7 +2226,7 @@ func handoffTestTodos(t *testing.T, store Store) (*Service, *fakeHub, Todo, Todo
 				return nil, err
 			}
 			f.agentSent = append(f.agentSent, params)
-			return map[string]bool{"ok": true, "queued": true}, nil
+			return map[string]bool{"ok": true}, nil
 		},
 	}
 	f.mu.Unlock()
@@ -2802,7 +2804,7 @@ func lookupOf(list []proto.Session) triageLookup {
 // todoViewClock puts the views' clock, the pushes' settle and the direction tree on one fake clock, now.
 func todoViewClock(e *todoEnv) *fakeClock {
 	c := &fakeClock{now: time.Now()}
-	e.s.tview.now, e.s.tview.after = c.Now, c.After
+	e.s.viewBook.SetClockForTest(c.Now, c.After)
 	e.s.tpush.SetAfter(c.After)
 	e.s.dtree.after = c.After
 	return c
@@ -2823,10 +2825,6 @@ func manyTodosOn(n int, o Options) *Service {
 	b.todos = make(map[string]*Todo, n)
 	b.activeBySession, b.spacesByKey = map[[2]string]string{}, map[string]string{}
 	b.loaded = true
-	tb := &s.tbriefs
-	tb.mu.Lock()
-	tb.init()
-	brief := ""
 	for i := range n {
 		id := fmt.Sprintf("todo_bench%06d", i)
 		at := base.Add(time.Duration(i) * time.Minute)
@@ -2841,21 +2839,9 @@ func manyTodosOn(n int, o Options) *Service {
 				ExpectMinutes: 30, State: reviewAccepted, UpdatedAt: done, Reviews: []TaskReview{{At: done, Verdict: reviewAccepted,
 					Note: "merged and covered by a UI test", Checks: []ReviewCheck{{Criterion: "PR merged to main", Met: true,
 						Evidence: "merged at 3f2c1ab"}, {Criterion: "a test covers landscape", Met: true, Evidence: "LoginLandscapeUITests"}}}}}}
-		link := taskBriefLink{At: at}
-		if i%4 == 3 {
-			link.Brief, link.Continues, link.Reason = brief, fmt.Sprintf("todo_bench%06d", i-1), "the first agent stopped"
-		} else {
-			brief = fmt.Sprintf("brief_bench%06d", i)
-			link.Brief = brief
-			req := &BriefRequest{Text: "the login page crashes in landscape on the iPad, please fix it and add a test", At: at}
-			tb.briefs[brief] = &taskBrief{rec: briefRecord{ID: brief, CreatedAt: at, StartedBy: briefByOwner, Conversation: "conv1",
-				Request: req, Goal: "the login page no longer crashes in landscape",
-				DoneWhen: []string{"PR merged to main", "a test covers landscape"}, ExpectMinutes: 30}}
-		}
-		tb.links[id] = link
 	}
-	tb.mu.Unlock()
 	b.mu.Unlock()
+	briefstest.SeedMany(&s.tbriefs, s, n, base)
 	return s
 }
 
@@ -3298,7 +3284,7 @@ func waitForTodoRelayDrain(t testing.TB, s *Service) {
 		r := &s.relays
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		for to := range r.draining {
+		for to := range r.sending.All() {
 			if q := r.st.Queue[to]; len(q) > 0 && q[0].TodoDeliveryID != "" {
 				return false
 			}

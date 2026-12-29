@@ -1131,7 +1131,7 @@ func TestInvestigationFindingsClosedFollowUpAllowsOwnerPassAndSupervisorAccept(t
 		}
 		now := time.Now().UTC()
 		if _, _, err := s.updateSupervision(ctx, agentOnlyFollow.ID, func(v *Supervision) bool {
-			v.Criteria = []db.TodoCriterion{{Criterion: investigateLogs.Next, State: criterionMet, Evidence: "Agent self-report", At: &now, By: "agent:box/s1"}}
+			v.Criteria = []db.TodoCriterion{{Criterion: investigateLogs.Next, State: "met", Evidence: "Agent self-report", At: &now, By: "agent:box/s1"}}
 			return true
 		}); err != nil {
 			t.Fatal(err)
@@ -1426,7 +1426,7 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 			var writingHeld, writeMuHeld atomic.Bool
 			fx.f.mu.Lock()
 			fx.f.onList = func(_ *fakeHub, _ string) {
-				var buf [4096]byte
+				var buf [1 << 16]byte
 				if !strings.Contains(string(buf[:runtime.Stack(buf[:], false)]), "investigationWorkerGone") {
 					return
 				}
@@ -1475,7 +1475,7 @@ func TestInvestigationConfirmedStaleDeadWorkerUnblocksPassCloseDeleteAndFailsClo
 		var linked atomic.Bool
 		fx.f.mu.Lock()
 		fx.f.onList = func(_ *fakeHub, _ string) {
-			var buf [4096]byte
+			var buf [1 << 16]byte
 			if !strings.Contains(string(buf[:runtime.Stack(buf[:], false)]), "investigationWorkerGone") {
 				return
 			}

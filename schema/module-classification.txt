@@ -551,11 +551,15 @@ go server/internal/assistant/sessionreview core
 go server/internal/assistant/sessionspatch core
 go server/internal/assistant/settingcard core
 go server/internal/assistant/settings core
+go server/internal/assistant/settings/describe core
 go server/internal/assistant/settings/dispatchcatalog core
+go server/internal/assistant/settings/cachekeepalive core
 go server/internal/assistant/settings/doneclose core
 go server/internal/assistant/settings/idlecompact core
 go server/internal/assistant/settings/integration core
 go server/internal/assistant/settings/modelprose core
+go server/internal/assistant/settings/processpolicy core
+go server/internal/assistant/settings/prvalidation core
 go server/internal/assistant/settings/rolefield core
 go server/internal/assistant/settingsmeta core
 go server/internal/assistant/setuproutes core
@@ -596,6 +600,8 @@ go server/internal/assistant/task core
 go server/internal/assistant/task/acceptance core
 go server/internal/assistant/task/acceptance/acceptancetest core
 go server/internal/assistant/task/afterwake core
+go server/internal/assistant/task/briefs core
+go server/internal/assistant/task/briefs/briefstest core
 go server/internal/assistant/task/events core
 go server/internal/assistant/task/events/eventsadapt core
 go server/internal/assistant/task/gates core
@@ -610,6 +616,7 @@ go server/internal/assistant/task/projection core
 go server/internal/assistant/task/projection/integration core
 go server/internal/assistant/task/records core
 go server/internal/assistant/task/recovery core
+go server/internal/assistant/task/revision core
 go server/internal/assistant/task/rounds core
 go server/internal/assistant/task/rounds/integration core
 # The Task Kernel HTTP catalog includes reads and commands on the shared ledger.
@@ -950,6 +957,7 @@ go server/internal/node/agentexec/agy core
 go server/internal/node/agentexec/agy/agyfulltext core
 go server/internal/node/agentexec/agy/agygeminidir core
 go server/internal/node/agentexec/agy/agyinput core
+go server/internal/node/agentexec/agy/agymodels core
 go server/internal/node/agentexec/agy/agyplan core
 go server/internal/node/agentexec/agy/agyprocs core
 go server/internal/node/agentexec/agy/filelinks core
@@ -960,8 +968,10 @@ go server/internal/node/agentexec/agy/quota core
 go server/internal/node/agentexec/agy/transcript core
 go server/internal/node/agentexec/agy/turnfsm core
 go server/internal/node/agentexec/agy/usagedir core
+go server/internal/node/agentexec/catalogsupport core
 go server/internal/node/agentexec/cindy core
 go server/internal/node/agentexec/claude core
+go server/internal/node/agentexec/claude/claudemodels core
 go server/internal/node/agentexec/claude/desktop core
 go server/internal/node/agentexec/claude/inputbox core
 go server/internal/node/agentexec/claude/peer core
@@ -978,6 +988,7 @@ go server/internal/node/agentexec/codex/codexhome core
 go server/internal/node/agentexec/codex/codexhooks core
 go server/internal/node/agentexec/codex/codexlivetools core
 go server/internal/node/agentexec/codex/codexmodel core
+go server/internal/node/agentexec/codex/codexmodels core
 go server/internal/node/agentexec/codex/codexresume core
 go server/internal/node/agentexec/codex/codexrewrite core
 go server/internal/node/agentexec/codex/codexspare core
@@ -991,6 +1002,7 @@ go server/internal/node/agentexec/light core
 go server/internal/node/agentexec/modelpool core
 go server/internal/node/agentexec/modelswitch core
 go server/internal/node/agentexec/modelswitch/claudemodelpick core
+go server/internal/node/agentexec/omp core
 go server/internal/node/agentexec/remotedriver core
 go server/internal/node/agentexec/runtimereg core
 go server/internal/node/agentexec/t3code core
@@ -1064,7 +1076,6 @@ go server/internal/node/machineops/local/portscan core
 go server/internal/node/machineops/machinesexec core
 go server/internal/node/machineops/probe core
 go server/internal/node/mcpcatalog core
-go server/internal/node/modelrunreg core
 go server/internal/node/netdiag core
 go server/internal/node/nodekit core
 go server/internal/node/nodekit/systemprompttest core

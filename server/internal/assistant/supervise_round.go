@@ -382,7 +382,7 @@ func (s *Service) backgroundOutgrown(ctx context.Context, cfg Settings, id strin
 	}
 	rl := &s.relays
 	rl.mu.Lock()
-	reserved := s.relayLocked(ctx) && !rl.draining[id]
+	reserved := s.relayLocked(ctx) && !rl.sending.Sending(id)
 	if reserved {
 		rl.replacingRefs().SetLocked(id, 1) // idempotent retirement hold; backgroundLost/releaseBackground clear it
 	}
@@ -395,7 +395,7 @@ func (s *Service) backgroundOutgrown(ctx context.Context, cfg Settings, id strin
 		return ""
 	}
 	// Confirmed outgrown retirement: record concrete evidence so the evidence-only backstop may migrate this id.
-	s.background.markBackgroundRetired(id)
+	s.background.reviewer.Retire(id)
 	return why
 }
 

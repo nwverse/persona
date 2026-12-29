@@ -450,10 +450,12 @@ The same endpoint exposes `readonly_mode`, also available in Web Settings and `p
 Both modes refuse launchers that cannot enforce read-only access. To change the setting, the request must name a matching
 manager and have the full role. Agent-initiated changes require owner confirmation. See `docs/assistant/todos.md` for rollback.
 
-Operators can register verified read-only CLI queries in `manager.json` under `assistant.command_gate.readonly_cli_prefixes`.
-The list starts empty. A matching query can pass both the execution hook and the permission check in a read-only dispatch,
-subject to the shell, credential-path and write-flag checks. See [manager configuration](../operations/config.md#managerjson)
-for limits and how to clear the list.
+With no operator configuration, read-only dispatch includes two built-in CLI rules. They allow `yct-developer review`
+and `post --skip-exec --no-state`. Both flags on `post` are required. Operators can add verified queries under
+`assistant.command_gate.readonly_cli_prefixes` or `assistant.command_gate.readonly_cli_rules` in `manager.json`.
+The execution hook and permission check accept a bare name or the exact path the node finds on `PATH`.
+An `env` prefix may set only `LANG`, `LC_*` locale variables, `TZ`, `NO_COLOR` and `TERM`. Shell, credential-path
+and write-flag checks still apply. See [manager configuration](../operations/config.md#managerjson) for details.
 
 It also exposes a two-tier `orchestration_policy`: `guided` (Default) and opt-in `autonomous` (full autonomy), available in Web Settings › Automation, Android Settings (Glass, Brief, and Board styles) and the iOS Agent Follow-Up page, and readable/writable via `persona_settings` as `assistant.orchestration_policy`. `guided` keeps the step-by-step workflow instructions and strict ceremony checks; a trusted caller still makes strictly internal, reversible changes there without a card, each recorded first: the settings, model presets, and plan starts listed under `assistant.internal_fleet_autonomy` in `docs/operations/config.md`, a plain `todo_reopen` (`docs/assistant/todos.md`), and an extension's declared scalar settings (`docs/extensions/extensions.md`). `autonomous` keeps every safety, approval, ownership, delivery-gate, and anti-runaway guardrail intact while replacing tactical supervision scripts with concise principles, turning non-safety plan/review ceremony refusals into structured advisories, surfacing open unstarted backlog and direction capacity on task closeout, and attaching a bounded read-only `<persona-work-queue>` block to scheduled rounds. Enabling `autonomous` always requires explicit owner confirmation: either `confirm_autonomous: true` on authenticated full-role `PUT`/`PATCH /api/v1/assistant` with an explicit matching manager (returning HTTP `400` with code `autonomous_confirmation_required` when omitted or false), or an explicit owner-only confirmation card (`DecisionInPerson`, `Tier3HardRedLine`) via `persona_settings` (single `set` or `batch`). No AI or MCP tool — including `persona_settings` (single or batch), an assistant already in `autonomous` mode, or audit rollback — can cardlessly self-escalate `orchestration_policy` to `autonomous`. Stepping down to `guided` via REST succeeds immediately without confirmation. `assistant.autopull_idle_directions` and `assistant.autopull_replenish_idle_directions` stay opt-in switches that take effect only under `autonomous`; their stored values are never rewritten. Details: `docs/assistant/todos.md`.
 
@@ -3522,6 +3524,11 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
     - Any other result keeps its text, with a note that it may be a second copy.
     - When the second send is in doubt too, the result leaves the queue. The log names the message and the reason, and
       the owner is notified to look at the conversation.
+    - While the transcript can't be read, nothing is known, so the result waits and is not sent again. Once three reads in
+      a row failed and ten minutes are over since the first send, the owner is told once that it is not confirmed and still
+      looked for (`approval_unreadable_…`, noted on the queued message as `unreadable_told`). A computer that is offline, a
+      conversation that is not started and a scan that is not finished do not count. When it can be read again, the rules
+      above apply, and the notice of a result that leaves unconfirmed has its own id and key, so it still shows.
     - The owner's own words are only looked for, never sent again ("A try in doubt is never sent again by itself"
       above). A result can't do the same: it has no Retry and Delete, and one that the computer never got would be lost.
 - **The user's own queue** (#4342): a message the user sends while a chat works goes to its headless Claude at once and waits in Claude Code's

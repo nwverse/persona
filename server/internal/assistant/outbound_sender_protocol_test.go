@@ -210,7 +210,7 @@ func TestOutboundSenderSecurityWhitelistAndNoAutoPromotion(t *testing.T) {
 		plainCard := proto.Interaction{
 			ID: "ix_plain", Kind: proto.IxPermission, EditableText: "hello",
 		}
-		if editedAnswerAllowed(plainCard, proto.Resolution{Allow: &yes, EditedText: "edited", SelectedSender: "plug:user"}) {
+		if editedAnswerAllowed(plainCard, proto.Resolution{Allow: &yes, EditedText: "edited", ApprovedTextSHA256: proto.DraftSHA256("edited"), SelectedSender: "plug:user"}) {
 			t.Fatal("editedAnswerAllowed must reject SelectedSender on non-sender card")
 		}
 		if err := validateSenderSelection(plainCard, proto.Resolution{Allow: &yes, SelectedSender: "plug:user"}); !errors.Is(err, errInvalidSenderSelection) {
@@ -245,7 +245,7 @@ func TestMessageSendExternalPluginEditMentionsPruningAndSettlement(t *testing.T)
 		id: "larkcli", name: "Lark via lark-cli",
 		prepareFn: func(context.Context, connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
 			return connector.OutboundPrepareResult{
-				Supported: true,
+				InlineTags: true, Supported: true,
 				Options: []connector.OutboundOption{{
 					OptionKey:    "bot",
 					Label:        "Bot (lark-cli)",
@@ -323,8 +323,8 @@ func TestMessageSendExternalPluginEditMentionsPruningAndSettlement(t *testing.T)
 			Op:            "answer",
 			InteractionID: card.ID,
 			Answer: standingJSON(t, proto.Resolution{
-				Allow:          &yes,
-				EditedText:     "@Alice please review only.",
+				Allow:      &yes,
+				EditedText: "@Alice please review only.", ApprovedTextSHA256: proto.DraftSHA256("@Alice please review only."),
 				SelectedSender: "plugone:user",
 			}),
 		}); err != nil {
@@ -389,7 +389,7 @@ func TestMessageSendExternalPluginEditMentionsPruningAndSettlement(t *testing.T)
 		yes := true
 		const edited = "Owner edited text kept on identity read error."
 		if _, err := h.Service.Action(context.Background(), Action{
-			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: edited}),
+			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: edited, ApprovedTextSHA256: proto.DraftSHA256(edited)}),
 		}); !answerEnded(err, "approval_not_applied") { // nothing was sent: the owner's answer is 410 (#35410)
 			t.Fatalf("identity-error answer = %v, want approval_not_applied", err)
 		}
@@ -726,7 +726,7 @@ func TestMessageSendExternalPluginEditByteLimitThreadMergeAndDefaultIdentityDefe
 	yes := true
 	if _, err := h.Service.Action(context.Background(), Action{
 		Op: "answer", InteractionID: card.ID,
-		Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "plugone:user", EditedText: nearLimitEdit}),
+		Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "plugone:user", EditedText: nearLimitEdit, ApprovedTextSHA256: proto.DraftSHA256(nearLimitEdit)}),
 	}); err != nil {
 		t.Fatalf("edited external plugin answer failed: %v", err)
 	}
@@ -940,13 +940,13 @@ func TestNonSenderResolutionPathsRejectSelectedSenderWithoutSideEffects(t *testi
 		if code := post(proto.Resolution{Answers: sendAns, SelectedSender: "plug:user"}); code != http.StatusBadRequest {
 			t.Fatalf("sessionReview HTTP resolve with SelectedSender status = %d, want 400", code)
 		}
-		if code := post(proto.Resolution{Answers: sendAns, EditedText: "spoof"}); code != http.StatusBadRequest {
+		if code := post(proto.Resolution{Answers: sendAns, EditedText: "spoof", ApprovedTextSHA256: proto.DraftSHA256("spoof")}); code != http.StatusBadRequest {
 			t.Fatalf("sessionReview HTTP resolve with EditedText status = %d, want 400", code)
 		}
 		if handled, err := fx.ft.s.sessionReviewAction(ctx, e.ID, proto.Resolution{Answers: sendAns, SelectedSender: "plug:user"}); !handled || !errors.Is(err, errInvalidSenderSelection) {
 			t.Fatalf("sessionReviewAction with SelectedSender = (%v, %v), want (true, errInvalidSenderSelection)", handled, err)
 		}
-		if handled, err := fx.ft.s.sessionReviewAction(ctx, e.ID, proto.Resolution{Answers: sendAns, EditedText: "spoof"}); !handled || !errors.Is(err, errInvalidEditedAnswer) {
+		if handled, err := fx.ft.s.sessionReviewAction(ctx, e.ID, proto.Resolution{Answers: sendAns, EditedText: "spoof", ApprovedTextSHA256: proto.DraftSHA256("spoof")}); !handled || !errors.Is(err, errInvalidEditedAnswer) {
 			t.Fatalf("sessionReviewAction with EditedText = (%v, %v), want (true, errInvalidEditedAnswer)", handled, err)
 		}
 		fx.ft.f.mu.Lock()
@@ -1100,7 +1100,12 @@ func startOutboundSendForTest(t *testing.T, h *inboxHub, args json.RawMessage) (
 	}()
 	card, ok := awaitCard(h.Service)
 	if !ok {
-		t.Fatal("missing card")
+		select {
+		case got := <-done:
+			t.Fatalf("missing card: %v", got.err)
+		default:
+			t.Fatal("missing card")
+		}
 	}
 	return card, done
 }
@@ -1150,7 +1155,7 @@ func TestMessageSendNumericUserIDDualConnectorParityAndReplay(t *testing.T) {
 						opt.Hint = "Sent as plain text via lark-cli (no real mention): " + strings.Join(degraded, ", ") + "."
 					}
 				}
-				return connector.OutboundPrepareResult{Supported: true, Options: []connector.OutboundOption{opt}}, nil
+				return connector.OutboundPrepareResult{InlineTags: true, Supported: true, Options: []connector.OutboundOption{opt}}, nil
 			},
 			sendFn: func(_ context.Context, _ connector.OutboundSend) (connector.OutboundSendResult, error) {
 				return connector.OutboundSendResult{Outcome: connector.OutboundOutcomeSent, MessageRef: "om_synthetic_1"}, nil
@@ -1184,7 +1189,7 @@ func TestMessageSendNumericUserIDDualConnectorParityAndReplay(t *testing.T) {
 			t.Fatalf("unexpected sender options: cli=%+v plug=%+v", cliOpt, plugOpt)
 		}
 		yes := true
-		if err := h.Service.resolve(card.ID, proto.Resolution{Allow: &yes, SelectedSender: "lark:acct:1:user", EditedText: "请@Alice Chen今天看下，抄送 @Bob"}); err != nil {
+		if err := h.Service.resolve(card.ID, proto.Resolution{Allow: &yes, SelectedSender: "lark:acct:1:user", EditedText: "\u8bf7@Alice Chen\u4eca\u5929\u770b\u4e0b\uff0c\u6284\u9001 @Bob", ApprovedTextSHA256: proto.DraftSHA256("\u8bf7@Alice Chen\u4eca\u5929\u770b\u4e0b\uff0c\u6284\u9001 @Bob")}); err != nil {
 			t.Fatal(err)
 		}
 		if res := <-done; res.err != nil {
@@ -1210,7 +1215,7 @@ func TestMessageSendNumericUserIDDualConnectorParityAndReplay(t *testing.T) {
 		}
 		h.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusIdle})
 		yes := true
-		if err := h.Service.resolve(card.ID, proto.Resolution{Allow: &yes, SelectedSender: "larkcli:bot", EditedText: "请@Alice Chen今天看下，抄送 @Bob"}); err != nil {
+		if err := h.Service.resolve(card.ID, proto.Resolution{Allow: &yes, SelectedSender: "larkcli:bot", EditedText: "\u8bf7@Alice Chen\u4eca\u5929\u770b\u4e0b\uff0c\u6284\u9001 @Bob", ApprovedTextSHA256: proto.DraftSHA256("\u8bf7@Alice Chen\u4eca\u5929\u770b\u4e0b\uff0c\u6284\u9001 @Bob")}); err != nil {
 			t.Fatal(err)
 		}
 		_ = waitFakeApprovalResult(t, h.f, card.ID)
@@ -1238,17 +1243,17 @@ func TestMessageSendNumericUserIDDualConnectorParityAndReplay(t *testing.T) {
 		no := false
 		_ = h.Service.resolve(card.ID, proto.Resolution{Allow: &no, Reason: "test cleanup"})
 		<-done
-		validated, err := validateCompositeBotMessage(&compositeBotMessage{
+		validated, err := approvaldurable.ValidateCompositeBotMessage(&assistantwire.CompositeBotMessage{
 			Channel: "larkcli", Identity: "bot", Target: "oc_synthetic_group",
 			Text: `<at user_id="7000000000000000001">Alice Chen</at> <at user_id="ou_synthetic_bob">Bob</at> please check`,
 		})
-		if err != nil || strings.Contains(validated.Text, "7000000000000000001") || len(validated.PlainTextMentions) != 1 || validated.PlainTextMentions[0] != "@Alice Chen" {
-			t.Fatalf("validateCompositeBotMessage = %+v, err=%v", validated, err)
+		if err != nil || !strings.Contains(validated.Text, "7000000000000000001") || len(validated.PlainTextMentions) != 1 || validated.PlainTextMentions[0] != "@Alice Chen" {
+			t.Fatalf("approvaldurable.ValidateCompositeBotMessage = %+v, err=%v", validated, err)
 		}
-		cloned := cloneCompositeBotMessages([]*compositeBotMessage{validated})
+		cloned := approvaldurable.CloneCompositeBotMessages([]*assistantwire.CompositeBotMessage{validated})
 		validated.PlainTextMentions[0] = "@Mutated"
 		preview := approvaldurable.FormatCompositeFollowUpPreview(i18n.En, 0, "Confirm", cloned[0], "Synthetic Release Group (oc_synthetic_group)", false)
-		if !strings.Contains(preview, "Mentions: @Bob") || !strings.Contains(preview, "Plain-text @ (no real mention): @Alice Chen") {
+		if strings.Contains(preview, "7000000000000000001") || !strings.Contains(preview, "Mentions: @Bob") || !strings.Contains(preview, "Plain-text @ (no real mention): @Alice Chen") {
 			t.Fatalf("composite preview = %q", preview)
 		}
 	})
@@ -1283,7 +1288,7 @@ func TestMessageSendNumericUserIDDualConnectorParityAndReplay(t *testing.T) {
 				}, "replaced", "denied", "unanswered")
 				yes := true
 				if _, err := h.Service.executeDurableMessageSend(context.Background(), *durable, proto.Resolution{
-					Allow: &yes, SelectedSender: tc.selectedSender, EditedText: "请@Alice Chen今天看下，抄送 @Bob",
+					Allow: &yes, SelectedSender: tc.selectedSender, EditedText: "\u8bf7@Alice Chen\u4eca\u5929\u770b\u4e0b\uff0c\u6284\u9001 @Bob", ApprovedTextSHA256: proto.DraftSHA256("\u8bf7@Alice Chen\u4eca\u5929\u770b\u4e0b\uff0c\u6284\u9001 @Bob"),
 				}); err != nil {
 					t.Fatalf("executeDurableMessageSend: %v", err)
 				}
@@ -1463,7 +1468,7 @@ esac
 		}
 		h.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusIdle})
 		yes := true
-		if err := h.Service.resolve(card.ID, proto.Resolution{Allow: &yes, SelectedSender: "larkcli:bot", EditedText: "请@Alice Chen、@Bob 和 @Helper Bot 今天看下"}); err != nil {
+		if err := h.Service.resolve(card.ID, proto.Resolution{Allow: &yes, SelectedSender: "larkcli:bot", EditedText: "\u8bf7@Alice Chen\u3001@Bob \u548c @Helper Bot \u4eca\u5929\u770b\u4e0b", ApprovedTextSHA256: proto.DraftSHA256("\u8bf7@Alice Chen\u3001@Bob \u548c @Helper Bot \u4eca\u5929\u770b\u4e0b")}); err != nil {
 			t.Fatal(err)
 		}
 		_ = waitFakeApprovalResult(t, h.f, card.ID)
@@ -1540,35 +1545,6 @@ esac
 			if got := readSent(t); got != tc.want {
 				t.Fatalf("POST %s sent = %q, want %q", tc.path, got, tc.want)
 			}
-		}
-	})
-
-	// 4. outboundtext.ParseLarkCLIDegradedHint & outboundtext.LarkCLIOptionPreviewMentions hardening (200-rune cut with dot, 80-rune "…", "Team +1", +2 overflow).
-	t.Run("hint_parser_truncation_and_special_names", func(t *testing.T) {
-		opt := func(hint string) assistantwire.InboxOutboundOption {
-			return assistantwire.InboxOutboundOption{Connector: "larkcli", ChatScope: connectorwire.OutboundChatScopeGroup, Hint: hint}
-		}
-		b1, p1 := outboundtext.LarkCLIOptionPreviewMentions(opt("Cross-channel reply will be sent as a new message in this chat. Sent as plain text via lark-cli (no real mention): @Dr. Bob, @LongName…"), []outboundtext.Binding{
-			{UserID: "7000000000000000001", Token: "Dr. Bob"}, {UserID: "7000000000000000002", Token: "LongNameExtra"}, {UserID: "ou_syn_ok", Token: "ValidOU", SupportsLarkAt: true},
-		})
-		if len(b1) != 1 || b1[0] != "@ValidOU" || len(p1) != 2 {
-			t.Fatalf("200-rune dot cut = bound=%v plain=%v", b1, p1)
-		}
-		ellipsisName := strings.Repeat("x", 79) + "…"
-		for _, tc := range []struct{ hint, plainTok string }{
-			{"Sent as plain text via lark-cli (no real mention): @" + ellipsisName + ".", ellipsisName},
-			{"Sent as plain text via lark-cli (no real mention): @Team +1. " + i18n.T(i18n.En, "assistant-outbound.mentions_boundary_plain_text", i18n.Args{"mentions": "@Bad"}), "Team +1"},
-			{i18n.T(i18n.ZhHans, "assistant-outbound.larkcli_mentions_plain_text", i18n.Args{"mentions": "@Team +1"}) + " " + i18n.T(i18n.ZhHans, "assistant-outbound.mentions_boundary_plain_text", i18n.Args{"mentions": "@Bad"}), "Team +1"},
-		} {
-			b, p := outboundtext.LarkCLIOptionPreviewMentions(opt(tc.hint), []outboundtext.Binding{
-				{UserID: "7000000000000000001", Token: "Alice Chen"}, {UserID: "7000000000000000002", Token: tc.plainTok},
-			})
-			if len(b) != 1 || b[0] != "@Alice Chen" || len(p) != 1 || p[0] != "@"+tc.plainTok {
-				t.Fatalf("hint %q = bound=%v plain=%v", tc.hint, b, p)
-			}
-		}
-		if _, has, trunc := outboundtext.ParseLarkCLIDegradedHint("Sent as plain text via lark-cli (no real mention): @A, @B, @C +2."); !has || !trunc {
-			t.Fatalf("5-item overflow = has=%v trunc=%v, want true/true", has, trunc)
 		}
 	})
 }

@@ -11,6 +11,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -126,11 +128,9 @@ func TestBriefDirectionsListStoppedWork(t *testing.T) {
 
 	overdue := task("Past its expected finish")
 	released(overdue, now.Add(-3*time.Hour))
-	e.s.tbriefs.mu.Lock()
-	e.s.tbriefs.init()
-	e.s.tbriefs.briefs["brief-overdue"] = &taskBrief{rec: briefRecord{ID: "brief-overdue", CreatedAt: now.Add(-25 * time.Hour), ExpectMinutes: 30}}
-	e.s.tbriefs.links[overdue] = taskBriefLink{Brief: "brief-overdue", At: now.Add(-25 * time.Hour)}
-	e.s.tbriefs.mu.Unlock()
+	if _, err := e.s.tbriefs.Create(ctx, e.s, briefs.BriefRecord{ID: "brief-overdue", CreatedAt: now.Add(-25 * time.Hour), ExpectMinutes: 30}, overdue); err != nil {
+		t.Fatal(err)
+	}
 
 	liveStalled := task("Working session has not moved")
 	link(liveStalled, "s-stalled", proto.Session{Status: proto.StatusWorking, State: proto.StateWorking,
@@ -383,7 +383,7 @@ func TestBriefingWaitsSettingUsesSupervisionDefaultsAndApprovalChange(t *testing
 			break
 		}
 	}
-	if registered == nil || settingTitles["assistant.briefing_waits"] != "title_briefing_waits" {
+	if registered == nil || settings.CardTitleKey("assistant.briefing_waits") != "title_briefing_waits" {
 		t.Fatal("assistant.briefing_waits is not registered in persona_settings")
 	}
 	inForce := func() briefingWaitsJSON {

@@ -14,11 +14,13 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 func (n *Node) codexAssistantArgs(key string, boundary bool) []string {
@@ -113,7 +115,6 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	}
 	startup := codexThreadOptions{mode: mode}
 	var writePolicy proto.AssistantWriteBoundary
-	var cmd *exec.Cmd
 	startup.compactLimit = n.assistantCompactionPolicy(launcher, cwd, "", execution).codexLimit()
 	startup.compactPrompt = n.assistantCompactInstructions(id)
 	if procOrigin != originInbox && !visitor {
@@ -123,7 +124,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if visitor {
 		args = agentexec.VisitorCodexArgs(n.bin, n.dir, firstNonEmpty(visitorID, id, key), true)
 	}
-	cmd = n.codexAssistantCommand(shell, launcher, args, resume)
+	cmd := n.codexAssistantCommand(shell, launcher, args, resume)
 	if source.home != "" {
 		cmd.Env = identity.Environment(cmd.Env, "CODEX_HOME="+source.home)
 	}
@@ -138,16 +139,18 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	}()
 	// The app-server runs in a runner named by its process key (sessionhost_codex.go): it outlives this node
 	// process, and a hot update hands it to the next one instead of stopping it.
-	var runner *runnerProcess
-	var proc atomic.Pointer[assistantProc]
-	if runner, err = n.prepareCodexRunner(key, id, agent); err != nil {
+	timing := telemetry.NodeSendOf(nodekit.StartContext(execution.StartupContext))
+	timing.Mark("codex_runner_requested", true)
+	runner, err := n.prepareCodexRunner(key, id, agent)
+	if err != nil {
 		return nil, err
 	}
 	defer runner.abort()
+	var proc atomic.Pointer[assistantProc]
 	runner.retire = codexRunnerRetire(n.dir, &proc)
 	gateEnv = runnerGateEnv(gateEnv, runner.endpoints().GateBase, n.gateProxyAddr())
 	cmd.Env = identity.Environment(cmd.Env, gateEnv...)
-	cmd.Env = identity.Environment(cmd.Env, modelSourceEnvironment(sourceSession(assistantModelSource(execution), id), n.bin)...)
+	cmd.Env = identity.Environment(cmd.Env, modelswitch.ModelSourceEnvironment(sourceSession(assistantModelSource(execution), id), n.bin)...)
 	if agent == "codex" {
 		cmd, err = n.confineCodexStart(writePolicy, cwd, cmd)
 		if err != nil {
@@ -156,16 +159,13 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	}
 	cmd.SysProcAttr = osproc.SessionGroupAttr()
 	msysCmdLine(cmd)
-	var stdin io.WriteCloser
-	var stdout, stderr io.ReadCloser
-	wait := runner.wait
 	launchCtx, launchCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	if err = runner.start(launchCtx, noderunner.CommandSpec(cmd)); err != nil {
-		launchCancel()
+	err = runner.start(launchCtx, noderunner.CommandSpec(cmd))
+	launchCancel()
+	if err != nil {
 		return nil, fmt.Errorf("start %s: %w", launcher, err)
 	}
-	launchCancel()
-	stdin, stdout, stderr = runner, runner.stdout, runner.stderr
+	timing.Mark("codex_runner_started", true)
 	cmd.Process, _ = os.FindProcess(runner.childPID)
 	started = true
 	processExecution := execution
@@ -173,7 +173,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if processExecution.IsRouter() || n.isRouterSession(id) {
 		processExecution.SessionProfile = assistantwire.SessionProfileRouter
 	}
-	p := &assistantProc{runner: runner, id: id, agent: agent, launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), cleaned: make(chan struct{}), exitDone: make(chan struct{}),
+	p := &assistantProc{runner: runner, id: id, agent: agent, launcher: launcher, cwd: cwd, cmd: cmd, stdin: runner, exited: make(chan struct{}), cleaned: make(chan struct{}), exitDone: make(chan struct{}),
 		codexRoutine: processExecution.codexRoutineScope(firstNonEmpty(mode, n.codexPermissionMode(id))),
 		stderrDone:   make(chan struct{}),
 		born:         time.Now(), lastActive: time.Now(), model: processExecution, fingerprint: n.executionFingerprint(launcher, processExecution), procKey: n.processKey(launcher, processExecution),
@@ -187,15 +187,17 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	n.mu.Lock()
 	n.processes.Register("", key, p)
 	n.mu.Unlock()
-	go n.watchCodexStderr(p, agent, key, stderr)
+	go n.watchCodexStderr(p, agent, key, runner.stderr)
 	n.bindOwner(p)
 	liveAssistants.Store(p, struct{}{})
-	go c.read(stdout)
-	go n.watchCodexExit(p, c, key, wait, releaseGates)
+	go c.read(runner.stdout)
+	go n.watchCodexExit(p, c, key, runner.wait, releaseGates)
 
-	ctx, cancel := context.WithTimeout(context.Background(), codexStartTimeout)
+	ctx, cancel := context.WithTimeout(telemetry.WithNodeSend(context.Background(), timing), codexStartTimeout)
 	defer cancel()
-	if err := c.start(ctx, id, root, resume, startup); err != nil {
+	err = c.start(ctx, id, root, resume, startup)
+	timing.Mark("codex_handshake", err == nil)
+	if err != nil {
 		p.stop()
 		return nil, fmt.Errorf("%s（%s app-server）没有启动起来: %w", launcher, agent, err)
 	}
@@ -209,6 +211,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if !spare && n.publishSession(p) && agent == "codex" { // with its thread id, a new thread's too (write_boundary_starts.go)
 		n.recordWriteBoundaryStart(p.id, execution.IsMain, procOrigin == originInbox, writePolicy)
 	}
+	timing.Mark("codex_spawn_ready", true)
 	return p, nil
 }
 
