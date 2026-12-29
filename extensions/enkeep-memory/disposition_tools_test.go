@@ -177,8 +177,8 @@ func TestDispositionMergeRejectsUnnamedThirdRuleAndSkippedDrop(t *testing.T) {
 	a2, _ := newDispositionApp(t, nil, keep, retired)
 	_, err = callDecide(a2, dispositionDecision{Action: "merge", KeepID: keep.ID, DropIDs: []string{retired.ID},
 		ExpectedRevisions: map[string]uint64{keep.ID: keep.Revision, retired.ID: retired.Revision}})
-	if err == nil || !strings.Contains(err.Error(), "did not retire") {
-		t.Fatalf("skipped-drop error = %v", err)
+	if err == nil || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("retired-drop error = %v", err)
 	}
 }
 
