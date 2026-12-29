@@ -991,13 +991,14 @@ func TestServedPublishStaleSuccessKeepsRetryBackoff(t *testing.T) {
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var checkpointOnce atomic.Bool
-	a.onServedCheckpoint = func(stage string) {
-		if stage == "snapshot" && checkpointOnce.CompareAndSwap(false, true) {
+	var buildOnce sync.Once
+	restore := memsrc.SetStandingBuildHooksForTest(nil, func() {
+		buildOnce.Do(func() {
 			close(entered)
 			<-release
-		}
-	}
+		})
+	})
+	defer restore()
 	a.pubMu.Lock()
 	oldVersion := a.servedPub.want
 	a.pubMu.Unlock()
