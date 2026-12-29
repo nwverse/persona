@@ -43,7 +43,7 @@ func runTarget(chat, machine, session string, ext map[string]string, replyTo str
 	if ext == nil {
 		ext = map[string]string{}
 	}
-	return channelRun{Channel: ChannelLarkx, ReplyTo: replyTo, MachineID: machine, SessionID: session,
+	return channelRun{Channel: sourceChannel, ReplyTo: replyTo, MachineID: machine, SessionID: session,
 		Ext: ext, Folded: folded}
 }
 
@@ -180,8 +180,8 @@ func TestGroupTopicReplyToSemantics(t *testing.T) {
 
 func TestHistoricalAnchorsAndInactiveRunsDoNotBlock(t *testing.T) {
 	st := newMemStore()
-	anchor := channelAnchor{Contribution: ChannelLarkx, ChatID: "chat-old", ReplyTo: "msg-old", Sequence: 3,
-		Previous: []channelAnchor{{Contribution: ChannelLarkx, ChatID: "chat-older", ReplyTo: "msg-older", Sequence: 1}},
+	anchor := channelAnchor{Contribution: sourceChannel, ChatID: "chat-old", ReplyTo: "msg-old", Sequence: 3,
+		Previous: []channelAnchor{{Contribution: sourceChannel, ChatID: "chat-older", ReplyTo: "msg-older", Sequence: 1}},
 		Shared:   true,
 	}
 	st.put(t, channelsState{
@@ -238,10 +238,10 @@ func TestLegacyRunChatIDFallsBackOnlyForItsReplyTo(t *testing.T) {
 	st := newMemStore()
 	st.put(t, channelsState{
 		ChannelAnchor: map[string]channelAnchor{"box/sess-legacy": {
-			Contribution: ChannelLarkx, ChatID: "chat-new", ReplyTo: "msg-2", Sequence: 2,
-			Previous: []channelAnchor{{Contribution: ChannelLarkx, ChatID: "chat-dead", ReplyTo: "msg-1", Sequence: 1}},
+			Contribution: sourceChannel, ChatID: "chat-new", ReplyTo: "msg-2", Sequence: 2,
+			Previous: []channelAnchor{{Contribution: sourceChannel, ChatID: "chat-dead", ReplyTo: "msg-1", Sequence: 1}},
 		}},
-		Runs: []channelRun{{Channel: ChannelLarkx, ReplyTo: "msg-2", MachineID: "box", SessionID: "sess-legacy"}},
+		Runs: []channelRun{{Channel: sourceChannel, ReplyTo: "msg-2", MachineID: "box", SessionID: "sess-legacy"}},
 	})
 	g := NewGuard(st, nil)
 	ctx := context.Background()
@@ -251,9 +251,9 @@ func TestLegacyRunChatIDFallsBackOnlyForItsReplyTo(t *testing.T) {
 	// A historical anchor for another reply_to must never resolve the legacy run.
 	st.put(t, channelsState{
 		ChannelAnchor: map[string]channelAnchor{"box/sess-legacy": {
-			Contribution: ChannelLarkx, ChatID: "chat-dead", ReplyTo: "msg-1", Sequence: 1,
+			Contribution: sourceChannel, ChatID: "chat-dead", ReplyTo: "msg-1", Sequence: 1,
 		}},
-		Runs: []channelRun{{Channel: ChannelLarkx, ReplyTo: "msg-2", MachineID: "box", SessionID: "sess-legacy"}},
+		Runs: []channelRun{{Channel: sourceChannel, ReplyTo: "msg-2", MachineID: "box", SessionID: "sess-legacy"}},
 	})
 	mustAllow(t, g, ctx, "box", "sess-legacy", ToolSend, `{"chat":"chat-dead","text":"hello"}`)
 }
@@ -266,8 +266,8 @@ func TestGuestFailClosedAllStatesAndHistoricalAnchors(t *testing.T) {
 	st := newMemStore()
 	st.put(t, channelsState{
 		ChannelAnchor: map[string]channelAnchor{"box/sess-guest": {
-			Contribution: ChannelLarkx, ChatID: "chat-hist", ReplyTo: "msg-hist", Sequence: 3,
-			Previous: []channelAnchor{{Contribution: ChannelLarkx, ChatID: "chat-prev", ReplyTo: "msg-prev", Sequence: 1}},
+			Contribution: sourceChannel, ChatID: "chat-hist", ReplyTo: "msg-hist", Sequence: 3,
+			Previous: []channelAnchor{{Contribution: sourceChannel, ChatID: "chat-prev", ReplyTo: "msg-prev", Sequence: 1}},
 		}},
 		Runs: []channelRun{
 			runTarget("chat-active", "box", "sess-guest", map[string]string{"chat_id": "chat-active", "chat_kind": "group", "topic_id": "root-1"}, "msg-active"),
@@ -321,7 +321,7 @@ func TestGuestFailClosedAllStatesAndHistoricalAnchors(t *testing.T) {
 	// Unknown destination (legacy anchor without chat_id) fails closed.
 	unknown := newMemStore()
 	unknown.put(t, channelsState{ChannelAnchor: map[string]channelAnchor{"box/sess-guest": {
-		Contribution: ChannelLarkx, ReplyTo: "msg-only", Sequence: 1,
+		Contribution: sourceChannel, ReplyTo: "msg-only", Sequence: 1,
 	}}})
 	gu := NewGuard(unknown, peer)
 	mustBlock(t, gu, ctx, "box", "sess-guest", ToolSend, `{"chat":"chat-other","text":"hello"}`)
@@ -349,9 +349,9 @@ func TestAnchorKeyEscapingAndRestartReload(t *testing.T) {
 	}
 	st := newMemStore()
 	st.put(t, channelsState{
-		ChannelAnchor: map[string]channelAnchor{key: {Contribution: ChannelLarkx, ChatID: "chat-esc", ReplyTo: "msg-1", Sequence: 1}},
+		ChannelAnchor: map[string]channelAnchor{key: {Contribution: sourceChannel, ChatID: "chat-esc", ReplyTo: "msg-1", Sequence: 1}},
 		Runs: []channelRun{
-			{Channel: ChannelLarkx, ReplyTo: "msg-1", MachineID: machine, SessionID: session},
+			{Channel: sourceChannel, ReplyTo: "msg-1", MachineID: machine, SessionID: session},
 			runTarget("chat-active", machine, session, map[string]string{"chat_id": "chat-active", "chat_kind": "direct"}, "msg-2"),
 		},
 	})
@@ -378,8 +378,8 @@ func TestAnchorKeyEscapingAndRestartReload(t *testing.T) {
 func TestRawLegacyAnchorKeyFallback(t *testing.T) {
 	st := newMemStore()
 	st.put(t, channelsState{
-		ChannelAnchor: map[string]channelAnchor{"box/sess-raw": {Contribution: ChannelLarkx, ChatID: "chat-raw", ReplyTo: "msg-raw", Sequence: 1}},
-		Runs:          []channelRun{{Channel: ChannelLarkx, ReplyTo: "msg-raw", MachineID: "box", SessionID: "sess-raw"}},
+		ChannelAnchor: map[string]channelAnchor{"box/sess-raw": {Contribution: sourceChannel, ChatID: "chat-raw", ReplyTo: "msg-raw", Sequence: 1}},
+		Runs:          []channelRun{{Channel: sourceChannel, ReplyTo: "msg-raw", MachineID: "box", SessionID: "sess-raw"}},
 	})
 	g := NewGuard(st, nil)
 	mustBlock(t, g, context.Background(), "box", "sess-raw", ToolSend, `{"chat":"chat-raw","text":"hello"}`)

@@ -23,9 +23,9 @@ const (
 	ToolSend   = "larkx_send"
 	ToolSendDM = "larkx_send_dm"
 
-	// ChannelLarkx is the larkx channel contribution whose active runs
-	// auto-post the turn's final answer back to the source chat.
-	ChannelLarkx = "larkx"
+	// sourceChannel is the channel contribution whose active runs auto-post
+	// the turn's final answer back to the source chat.
+	sourceChannel = "larkx"
 
 	// RefusalKey is the trilingual model-facing instruction
 	// (connector-gate.same_source_reply).
@@ -391,7 +391,7 @@ func guestBlocks(tool, chatID, userID string, targets []target) bool {
 func (g Guard) activeTargets(ctx context.Context, state channelsState, machine, session string) []target {
 	var out []target
 	for _, r := range state.Runs {
-		if r.Channel != ChannelLarkx || r.Recalled || r.ReceiptPending {
+		if r.Channel != sourceChannel || r.Recalled || r.ReceiptPending {
 			continue
 		}
 		if r.SessionID != session || machine != "" && r.MachineID != machine {
@@ -429,7 +429,7 @@ func (g Guard) guestTargets(ctx context.Context, state channelsState, machine, s
 	var out []target
 	failClosed := false
 	for _, r := range state.Runs {
-		if r.Channel != ChannelLarkx {
+		if r.Channel != sourceChannel {
 			continue
 		}
 		if r.SessionID != session || machine != "" && r.MachineID != machine {
@@ -459,7 +459,7 @@ func (g Guard) guestTargets(ctx context.Context, state channelsState, machine, s
 		out = append(out, t)
 	}
 	for _, anchor := range anchorsFor(state.ChannelAnchor, machine, session) {
-		if anchor.Contribution != ChannelLarkx {
+		if anchor.Contribution != sourceChannel {
 			continue
 		}
 		t := target{
@@ -501,7 +501,7 @@ func legacyAnchorForRun(anchors map[string]channelAnchor, r channelRun) (channel
 		return channelAnchor{}, false
 	}
 	for _, a := range anchorsFor(anchors, r.MachineID, r.SessionID) {
-		if a.Contribution != ChannelLarkx || strings.TrimSpace(a.ReplyTo) != replyTo || strings.TrimSpace(a.ChatID) == "" {
+		if a.Contribution != sourceChannel || strings.TrimSpace(a.ReplyTo) != replyTo || strings.TrimSpace(a.ChatID) == "" {
 			continue
 		}
 		return a, true

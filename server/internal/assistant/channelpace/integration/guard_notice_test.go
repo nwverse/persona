@@ -145,19 +145,25 @@ func (h *guardHub) sendsSnapshot() []map[string]any {
 
 func waitChannelState(t *testing.T, store *platformtest.ChannelStore, cond func(channelsJSON) bool) (channelsJSON, json.RawMessage) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
+	deadline, tick := time.NewTimer(10*time.Second), time.NewTicker(10*time.Millisecond)
+	defer deadline.Stop()
+	defer tick.Stop()
+	for {
 		var st channelsJSON
 		found, err := store.Setting(t.Context(), "channels.state", &st)
 		raw, _ := store.Raw("channels.state")
 		if err == nil && found && cond(st) {
 			return st, raw
 		}
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-t.Context().Done():
+			t.Fatal(t.Context().Err())
+		case <-deadline.C:
+			raw, _ := store.Raw("channels.state")
+			t.Fatalf("timed out waiting for channels.state: %s", raw)
+		case <-tick.C:
+		}
 	}
-	raw, _ := store.Raw("channels.state")
-	t.Fatalf("timed out waiting for channels.state: %s", raw)
-	return channelsJSON{}, nil
 }
 
 type channelsJSON struct {
