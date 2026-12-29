@@ -39,10 +39,11 @@ func (b *Book) BeginRound(scoped bool) *Round {
 // EndRound ends it: what the round did not let in stays the caller's.
 func (b *Book) EndRound() { b.batch = nil }
 
-// HoldRounds keeps a collection from being applied until ReleaseRounds.
-func (b *Book) HoldRounds() { b.running.Lock() }
-
-func (b *Book) ReleaseRounds() { b.running.Unlock() }
+// OneRound keeps any other collection from being applied until done is called.
+func (b *Book) OneRound() (done func()) {
+	b.running.Lock()
+	return b.running.Unlock
+}
 
 // TakeRound says whether round seq of the hub's run epoch is newer than the last one applied, and which that was. A
 // round without a number is always taken. The caller holds the rounds.
@@ -178,7 +179,7 @@ func (b *Book) SettleRound() {
 // roundHolds is holds for a write of the running round, whose new plugin items wait in its batch. Under b.mu.
 func (b *Book) roundHolds(w *Write) bool {
 	if r := b.batch; r != nil && r.items[w.it.ID] == w.it {
-		return b.MarkOf(w.it.ID) == w.gen && bytes.Equal(record.StateOf(w.it), w.applied)
+		return b.markOf(w.it.ID) == w.gen && bytes.Equal(record.StateOf(w.it), w.applied)
 	}
 	return b.Holds(w)
 }

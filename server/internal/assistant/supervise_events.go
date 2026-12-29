@@ -24,31 +24,25 @@ import (
 // taskNotice is what happened to task t (state: done, needs, interrupted): a supervised task's supervisor gets a
 // signal, any other quiet task's conversation its notice.
 func (s *Service) taskNotice(ctx context.Context, t Todo, machine, state, ask, text string) {
-	s.taskNoticeOf(ctx, t, machine, state, ask, text, 0, nil)
+	s.taskNoticeOfStart(ctx, t, machine, state, ask, text, taskNoticeOptions{})
 }
 
 // A stop with launcher recovery guidance goes straight to supervision.
-func (s *Service) taskInterruptedNotice(ctx context.Context, t Todo, machine string, body receiptBody, launcherRecovery bool) {
-	if !launcherRecovery {
-		state, text := "interrupted", body.Error
-		if body.Cause == causeUserStopped {
-			state, text = "user_stopped", ""
-		}
-		s.taskNotice(ctx, t, machine, state, "", text)
-		return
+func (s *Service) taskInterruptedNotice(ctx context.Context, t Todo, where [2]string, body receiptBody, launcherRecovery bool) {
+	state, text := "interrupted", body.Error
+	if launcherRecovery {
+		text = strings.TrimSpace(body.Summary + " " + body.Error)
+	} else if body.Cause == causeUserStopped {
+		state, text = "user_stopped", ""
 	}
-	s.taskNoticeOfStart(ctx, t, machine, "interrupted", "", strings.TrimSpace(body.Summary+" "+body.Error), 0, nil, nil, true)
+	s.taskNoticeOfStart(ctx, t, body.Machine, state, "", text, taskNoticeOptions{where: where, launcherRecovery: launcherRecovery})
 }
 
 // taskStartFailed is taskNotice for task t's start that failed (reason) after start's retries (nil: none). Each
 // attempt's failure is news of its own, even with the error the one before had: task_retry promised the supervisor
 // how it ends (#6027).
 func (s *Service) taskStartFailed(ctx context.Context, t Todo, machine string, start *StartRemedy, reason string) {
-	attempt := 0
-	if start != nil {
-		attempt = start.Attempt
-	}
-	s.taskNoticeOfStart(ctx, t, machine, "failed", "", reason, attempt, nil, start, false)
+	s.taskNoticeOfStart(ctx, t, machine, "failed", "", reason, taskNoticeOptions{start: start})
 }
 
 // failedStartLauncher snapshots what actually failed, including a launcher selected by a tier or policy and recorded
@@ -67,14 +61,19 @@ func (s *Service) failedStartLauncher(ctx context.Context, t Todo) string {
 	return ""
 }
 
-// taskNoticeOf is taskNotice; attempt is a failed start's retries so far, and files what a done turn handed over to
-// its conversation's computer (task_files.go, #10511), which a notice lists outside its text's clip.
-func (s *Service) taskNoticeOf(ctx context.Context, t Todo, machine, state, ask, text string, attempt int, files []taskFile) {
-	s.taskNoticeOfStart(ctx, t, machine, state, ask, text, attempt, files, nil, false)
+type taskNoticeOptions struct {
+	start            *StartRemedy
+	files            []taskFile
+	cardID           string
+	where            [2]string // machine and session IDs of the interrupted run, independent of the display name
+	launcherRecovery bool
 }
 
-// taskNoticeOfStart also carries the failed start's remedy state; every other task notice passes nil.
-func (s *Service) taskNoticeOfStart(ctx context.Context, t Todo, machine, state, ask, text string, attempt int, files []taskFile, start *StartRemedy, launcherRecovery bool) {
+func (s *Service) taskNoticeOfStart(ctx context.Context, t Todo, machine, state, ask, text string, opt taskNoticeOptions) {
+	key := text
+	if opt.start != nil && opt.start.Attempt > 0 {
+		key = fmt.Sprintf("retry %d: %s", opt.start.Attempt, text)
+	}
 	// A reporting conversation keeps its own quiet notice even though main now supervises the task (#5732). Main's own
 	// quiet tasks use only the supervision digest, so they are not told twice.
 	if t.Quiet && t.Origin != "" {
@@ -82,65 +81,49 @@ func (s *Service) taskNoticeOfStart(ctx context.Context, t Todo, machine, state,
 			if s.reporterStopped(ctx, t.Origin) {
 				return
 			}
-			s.quietNotify(ctx, t, machine, state, ask, text, files)
+			s.quietNotify(ctx, t, machine, state, ask, text, opt.files)
 		}
 	}
 	if t.Supervision == nil {
-		if !t.Quiet {
-			if state == "failed" && t.Origin != "" {
-				s.notifyTaskFailed(ctx, t, machine, text)
-				if s.settings(ctx).Main == "" {
-					// Without main there is no new acceptance authority (#5732), but the dispatching conversation still
-					// hears the failed start through the ordinary no-main digest fallback (#10126).
-					key := text
-					if attempt > 0 {
-						key = fmt.Sprintf("retry %d: %s", attempt, text)
-					}
-					s.signal(superviseSignal{Todo: t.ID, Kind: sigFailed, Key: key, Detail: text, At: time.Now()})
-				}
+		if t.Quiet {
+			s.quietNotify(ctx, t, machine, state, ask, text, opt.files)
+		} else if state == "failed" && t.Origin != "" {
+			s.notifyTaskFailed(ctx, t, machine, text)
+			if s.settings(ctx).Main == "" {
+				// Without main, the dispatching conversation hears the failed start via the digest (#5732, #10126).
+				s.signal(superviseSignal{Todo: t.ID, Kind: sigFailed, Key: key, Detail: text, At: time.Now()})
 			}
-			return
 		}
-		s.quietNotify(ctx, t, machine, state, ask, text, files)
 		return
 	}
 	// A supervised task's failed start is its supervisor's business: the failed signal below carries it there, with
 	// its start remedies, and only the supervisor's needs_user brings it to the owner. No push to the phone.
-	g := superviseSignal{Todo: t.ID, Machine: machine, Detail: text, At: time.Now()}
+	g := superviseSignal{Todo: t.ID, Machine: cmp.Or(opt.where[0], machine), Session: opt.where[1], Detail: text, At: time.Now()}
 	switch state {
 	case "failed":
 		if t.failedStart() && !s.noteFailedStartWake(ctx, t, g.At) {
 			return // the watch already told this failure
 		}
-		g.Kind, g.Key = sigFailed, text
+		g.Kind, g.Key = sigFailed, key
 		g.Generation = g.At.UTC()
 		g.Launcher = s.failedStartLauncher(ctx, t)
-		g.Remedying = start != nil && start.State == remedying && t.StartError == ""
-		if attempt > 0 {
-			g.Key = fmt.Sprintf("retry %d: %s", attempt, text) // as the started signal names it (start_remedy.go)
-		}
-	case "user_stopped":
-		g.Kind, g.Key, g.UserStopped = sigInterrupted, time.Now().UTC().Format(time.RFC3339), true
-		s.signal(g)
-		return
-	case "interrupted":
-		g.Kind, g.Key = sigInterrupted, time.Now().UTC().Format(time.RFC3339)
-		if launcherRecovery {
-			s.signal(g)
-		} else {
+		g.Remedying = opt.start != nil && opt.start.State == remedying && t.StartError == ""
+	case "user_stopped", "interrupted":
+		g.Kind, g.Key, g.UserStopped = sigInterrupted, g.At.UTC().Format(time.RFC3339), state == "user_stopped"
+		if !g.UserStopped && !opt.launcherRecovery {
 			s.signalOutageAware(ctx, t, g, nil, s.isOutageCausedInterrupted(ctx, t, g))
+			return
 		}
-		return
 	case "needs":
-		b := &s.supervise
-		b.mu.Lock()
-		b.init()
-		b.asks[t.ID] = ask
-		b.mu.Unlock()
 		if !t.Quiet {
+			b := &s.supervise
+			b.mu.Lock()
+			b.init()
+			b.asks[t.ID] = ask
+			b.mu.Unlock()
 			return // the user was pushed: the supervisor hears of it if it waits (watchSignals)
 		}
-		g.Kind, g.Key, g.Ask, g.Detail = sigNeedsYou, "ask@"+time.Now().UTC().Format(time.RFC3339), ask, ""
+		g.Kind, g.Key = sigNeedsYou, "ask@"+opt.cardID
 	default:
 		return // done: the judge's verdict says what follows (superviseJudged)
 	}
@@ -356,12 +339,12 @@ func (s *Service) noteOwnerWait(ctx context.Context, t Todo, work time.Time, rea
 	if len(runs) > 0 {
 		run = runs[0]
 	}
-	if directiveAt := s.turnDirectiveAt(ctx, t.ID); !directiveAt.IsZero() && !work.After(directiveAt) {
+	g := superviseSignal{Todo: t.ID, Kind: sigIdle, Key: work.UTC().Format(time.RFC3339Nano), Detail: ownerWaitDetail(reason)}
+	if scoped, _ := s.turnSignalScoped(ctx, g); !scoped.Cutoff().IsZero() && !work.After(scoped.Cutoff()) {
 		return true
 	}
 	e, ok := s.turnOf(ctx, t.ID)
 	closed, keepAutoHold, untold := false, false, false
-	g := superviseSignal{Todo: t.ID, Kind: sigIdle, Key: work.UTC().Format(time.RFC3339Nano), Detail: ownerWaitDetail(reason)}
 	_, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(current Todo) bool {
 		// task_review writes its terminal ledger before closing the todo. Check both at this single write boundary:
 		// otherwise a late judgment can recreate Waits after acceptance and then be closed with that wait still live.
@@ -482,7 +465,7 @@ func (s *Service) supervisedWorking(ctx context.Context, t Todo) {
 	s.autoReviewWorking(ctx, t)
 	// Retire the previous stop before any early return or outbox deletion. Exact-key retraction owns every idle form;
 	// a later signal-id sweep could erase a newer idle admitted while the old one's final write was in flight.
-	if !s.retractSupervisedIdle(ctx, t.ID) {
+	if !s.retractSupervisedIdle(ctx, t) {
 		s.logf("task %s: could not retire the previous stretch's idle; its durable forms stay for retry", t.ID)
 	}
 	b := &s.supervise

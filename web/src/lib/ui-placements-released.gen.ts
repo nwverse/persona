@@ -251,6 +251,26 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
       ],
     },
   },
+  "core/conversation.nav-rail-bucket": {
+    "web:compact": {
+      region_id: "core/conversation.nav-rail-bucket",
+      scope: "web:compact",
+      count_rule: "none",
+      entries: [
+        { id: "core/conversation.nav-rail-bucket-jump", visibility: "pinned" },
+        { id: "core/conversation.nav-rail-bucket-retry", visibility: "pinned" },
+      ],
+    },
+    "web:regular": {
+      region_id: "core/conversation.nav-rail-bucket",
+      scope: "web:regular",
+      count_rule: "none",
+      entries: [
+        { id: "core/conversation.nav-rail-bucket-jump", visibility: "pinned" },
+        { id: "core/conversation.nav-rail-bucket-retry", visibility: "pinned" },
+      ],
+    },
+  },
   "core/conversation.checkpoint-fork": {
     "web:compact": {
       region_id: "core/conversation.checkpoint-fork",
@@ -1690,6 +1710,24 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
       count_rule: "none",
       entries: [
         { id: "module/lark/meeting-auto-join", visibility: "hidden" },
+      ],
+    },
+  },
+  "core/settings.assistant-migration": {
+    "web:compact": {
+      region_id: "core/settings.assistant-migration",
+      scope: "web:compact",
+      count_rule: "none",
+      entries: [
+        { id: "core/assistant-migration", visibility: "hidden" },
+      ],
+    },
+    "web:regular": {
+      region_id: "core/settings.assistant-migration",
+      scope: "web:regular",
+      count_rule: "none",
+      entries: [
+        { id: "core/assistant-migration", visibility: "hidden" },
       ],
     },
   },

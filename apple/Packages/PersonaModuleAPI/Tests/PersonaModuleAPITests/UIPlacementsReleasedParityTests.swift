@@ -32,6 +32,7 @@ struct UIPlacementsReleasedParityTests {
         "core/tasks.list-toolbar": .overflow,
         "core/tasks.detail-toolbar": .overflow,
         "core/web-and-document-preview.toolbar": .overflow,
+        "core/settings.assistant-migration": .none,
     ]
 
     /// Real SwiftUI view-layer native visibility where the view differs from the registry's `defaultVisibility`
@@ -266,6 +267,10 @@ struct UIPlacementsReleasedParityTests {
                     expectedVis = Dictionary(uniqueKeysWithValues: ConversationMenuPlacement.allCases.map {
                         ($0.id.rawValue, $0.nativeVisibility)
                     })
+                case TaskBoardPlacement.region.id.rawValue:
+                    expectedVis = Dictionary(uniqueKeysWithValues: TaskBoardPlacement.allCases.map {
+                        ($0.id.rawValue, $0.nativeVisibility)
+                    })
                 case TaskListPlacement.region.id.rawValue:
                     expectedVis = Dictionary(uniqueKeysWithValues: TaskListPlacement.allCases.map {
                         ($0.id.rawValue, $0.nativeVisibility)
@@ -308,6 +313,6 @@ struct UIPlacementsReleasedParityTests {
         }
 
         #expect(checkedRegions.union(Self.skippedRegions.keys) == Set(UIPlacementsReleasedGen.regions.keys))
-        #expect(checkedRegions.count == 22)
+        #expect(checkedRegions.count == 23)
     }
 }

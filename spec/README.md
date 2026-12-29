@@ -19,6 +19,7 @@ spec/
     wire/             协议解码
     wire-envelope/    WebSocket 共享 Envelope 的宽容解码，iOS 源码推导并由 Rust / Kotlin host JNI 回放
     injected/         hub 注入给模型的消息怎么认
+    plan-continuation/ a to-do several plans ran: the cards each plan's line keeps, checked by the web, iOS and Android
     comments/         comment blocks a message leads with (web and iOS)
     sync/             chat sync scenarios: hub state, frames with faults, what each device shows
     sync-driver/      one hub group's reconnect, event cursor and lifecycle decisions
@@ -97,6 +98,7 @@ spec/
 | chat-export | [README](fixtures/chat-export/README.md): a conversation exported as Markdown (#7375): who wrote each part, merged replies, work steps on and off, cut text and fences, written by the web app |
 | entries | [README](fixtures/entries/README.md): which of the Assistant's two composer entries (Needs you, In progress) each task, Agent, plan and message card goes to, checked by the web app and Android (#3387); and the tray the web draws, with In progress's groups and each entry's number, in the shape the hub is to send it (`tray/cases.json`, #25810) |
 | needs-you | [README](fixtures/needs-you/README.md): the Agents tab's Needs you section, one row per session that waits for the user, and what its header, filter and badge count, checked by iOS and Android (#3580) |
+| passed-up-cards | [README](fixtures/passed-up-cards/README.md): which conversations' Needs you list a card its reviewer passed up to the user with `ask_escalate`, checked by the web app and Android |
 | triage | [README](fixtures/triage/README.md): the To-dos page's sections (the status SOP), related rows and counts, checked by the web app and the hub (#3483) |
 | todo-view | [README](fixtures/todo-view/README.md): the view the manager works out for each to-do (phase, section, reason, line 2, times, marks, asks, steps) by the redesign's decision table, held to `schema/wire/todo-view.schema.json`, answered by the manager's projection (`server/internal/assistant/todo/projection`, `fixtures_test.go`) and read back by the generated Go, Kotlin and Swift types (#10226) |
 | todo-counts | [README](fixtures/todo-counts/README.md): a To-dos list's counts (N, open, in progress, rows per section), its places (All, Today, Upcoming, projects) and the order within each section, with the same schema and readers (#10226); its counting rules are replayed by the iOS app's `TodoCountsFallback` (#10465) |
@@ -137,7 +139,7 @@ spec/
 | session-info | [README](fixtures/session-info/README.md): exact `/info` read-only detail decoding, identity-before-tombstone rejection, conflicting capability rejection, recoverable `session_hidden` vs permanent `conversation_deleted`, and confirmed-miss error gating for short-prefix archive lookup across hub (Go) and web |
 | agent-bots | [README](fixtures/agent-bots/README.md): the `bot` object of an Orca bot's row (#41188), a case for every status and for what is left out, checked by the server (Go) and iOS (Swift) |
 | bot-sessions | [README](fixtures/bot-sessions/README.md): an Orca bot's session row (`bot` on `Session`, `state`, `awaits_reply`, `unseen_result`, `asks`) for Home Chats and other bot chats vs the same row without `bot` (#42034), checked by the server (Go `fleetstate` and `proto`), Android (`WireFixturesTest`) and Web (`agent-bot.test.ts`) |
-| navigation | [README](fixtures/navigation/README.md): `/api/v1/navigation` `navigation_sidebar_visibility_v2` 跨端默认隐藏全部内置页（含 `settings`）与 `sidebar_enabled` 显式开启/恢复默认契约（#44362、#44501），由服务端（Go `navprefs`）与 Web（`ui-placements-behavior-fixtures.test.ts`）重放验证 |
+| navigation | [README](fixtures/navigation/README.md): `/api/v1/navigation` `navigation_sidebar_visibility_v2` 跨端默认隐藏全部侧边栏页面（含内置页、`settings` 与扩展页）与 `sidebar_enabled` 显式开启/恢复默认契约（#44362、#44501），由服务端（Go `navprefs`）与 Web（`ui-placements-behavior-fixtures.test.ts`）重放验证 |
 | tokens | 见各自 [README](tokens/README.md)；校验夹具如放在 `fixtures/tokens/`，结构由该领域 README 说明 |
 
 ## 夹具约定

@@ -26,7 +26,7 @@ func TestInboxReplyPolicyCheckedMirrorHonorsExpectedMailTargetLegacySchema(t *te
 			h.in.mail = mail
 			h.Service.inbox.Hold()
 			it.Source, it.Account, it.Lark = "mail", "synthetic-account", nil
-			it.Mail = &InboxMail{AccountID: "synthetic-account", Mailbox: "INBOX", UIDs: []uint32{1}, Thread: "synthetic-thread"}
+			it.Mail = &record.InboxMail{AccountID: "synthetic-account", Mailbox: "INBOX", UIDs: []uint32{1}, Thread: "synthetic-thread"}
 			it.Agent.ToneCard.ID, it.Agent.ToneCard.Version = "tc_00000000000000f6", 2 // the card the twin's first message carried
 			h.Service.inbox.Release()
 			h.setConfig(func(c *assistantwire.InboxConfig) {
@@ -47,7 +47,7 @@ func TestInboxReplyPolicyCheckedMirrorHonorsExpectedMailTargetLegacySchema(t *te
 			if _, err := suggestTool(t, h, `{"kind":"reply","text":"`+text+`"}`); err != nil {
 				t.Fatal(err)
 			}
-			g := mirroredLegacyReply(it)
+			g := record.MirroredLegacyReply(it)
 			if g == nil || g.Version != 2 || g.MailTarget == nil || g.MailTarget.UID != 2 {
 				t.Fatalf("test did not create a same-text replacement for the new mail target: %+v", g)
 			}
@@ -71,7 +71,7 @@ func TestInboxReplyPolicyCheckedMirrorHonorsExpectedMailTargetLegacySchema(t *te
 				}
 				return
 			}
-			if !errors.Is(err, errMailReplyTargetChanged) {
+			if !errors.Is(err, record.ErrMailReplyTargetChanged) {
 				t.Errorf("old card's expected %s was ignored by the mirror reroute: err=%v", mode, err)
 			}
 			if len(mail.sent) != 0 {
@@ -109,7 +109,7 @@ func TestInboxReplyPolicyLegacyDirectCannotRepeatUncertainAttemptLegacySchema(t 
 			case "mirror removed":
 				h.Service.inbox.Hold()
 				it.Suggestion = nil
-				it.Agent.State, it.Agent.Draft, it.Agent.Note = AgentSkipped, "", ""
+				it.Agent.State, it.Agent.Draft, it.Agent.Note = record.AgentSkipped, "", ""
 				h.Service.inbox.Release()
 			}
 			_, secondErr := h.Service.replyInboxChecked(t.Context(), it.ID, text, recoveryFreshID, false, nil, nil)
@@ -145,7 +145,7 @@ func TestInboxReplyPolicyInstructionSurvivesReportedStepLegacySchema(t *testing.
 	}
 	generated := "Synthetic approval generated after the reported step"
 	calls := replyPolicyDraftSequenceModel(t, h, nil, `{"category":"approval_permission"}`)
-	if _, err := suggestTool(t, h, `{"kind":"reply","text":"`+generated+`"}`); !errors.Is(err, errReplyPolicyDenied) {
+	if _, err := suggestTool(t, h, `{"kind":"reply","text":"`+generated+`"}`); !errors.Is(err, record.ErrReplyPolicyDenied) {
 		t.Errorf("intervening reported step skipped generated-text classification: %v", err)
 	}
 	got := calls()
@@ -184,7 +184,7 @@ func TestInboxReplyPolicyDisabledDraftIgnoresUnrelatedItemUpdate(t *testing.T) {
 	if !changed.Load() {
 		t.Fatal("test model did not apply the unrelated item update")
 	}
-	if record.CurrentSuggestion(it) != nil || mirroredLegacyReply(it) != nil {
+	if record.CurrentSuggestion(it) != nil || record.MirroredLegacyReply(it) != nil {
 		t.Fatalf("policy-disabled transient draft became a persisted suggestion: %+v", record.CurrentSuggestion(it))
 	}
 }
@@ -213,7 +213,7 @@ func TestInboxReplyPolicyWorkbenchVersionedMirrorSendLegacySchema(t *testing.T) 
 				}
 				return
 			}
-			if !errors.Is(err, errSuggestionStale) {
+			if !errors.Is(err, record.ErrSuggestionStale) {
 				t.Errorf("stale Workbench version error = %v, want suggestion stale", err)
 			}
 			if len(lark.got) != 0 {
@@ -231,12 +231,12 @@ func TestInboxReplyPolicyFollowMergedTruncationInvalidatesDraftLegacySchema(t *t
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"Draft before a truncated merged-member update"}`); err != nil {
 		t.Fatal(err)
 	}
-	member := &InboxItem{ID: "lark:synthetic-truncated-member", Source: "lark", MergedInto: it.ID,
-		UpdatedAt: it.UpdatedAt.Add(time.Second), Context: strings.Repeat("R", mergeCtxMax)}
+	member := &record.InboxItem{ID: "lark:synthetic-truncated-member", Source: "lark", MergedInto: it.ID,
+		UpdatedAt: it.UpdatedAt.Add(time.Second), Context: strings.Repeat("R", record.MergeCtxMax)}
 	h.Service.inbox.Hold()
 	it.MergedFrom = append(it.MergedFrom, InboxMergeRef{ID: member.ID, Source: member.Source})
 	h.Service.inbox.look().Items()[member.ID] = member
-	h.Service.inbox.FollowMerged([]*InboxItem{member}, time.Now())
+	h.Service.inbox.FollowMerged([]*record.InboxItem{member}, time.Now())
 	h.Service.inbox.Release()
 	if !it.ReplyContextTruncated {
 		t.Fatal("followMerged discarded the member update's truncation boundary")
@@ -250,7 +250,7 @@ func TestInboxReplyPolicyFollowMergedTruncationInvalidatesDraftLegacySchema(t *t
 	if got := len(calls()); got != 0 {
 		t.Fatalf("truncated followMerged context made %d model calls, want fail-closed classification without one", got)
 	}
-	if it.ReplyCategory != "unknown" || it.ReplyMode != "owner_only" || !replyPolicyClassificationCurrent(it, legacyReplyPolicyTestConfig()) {
+	if it.ReplyCategory != "unknown" || it.ReplyMode != "owner_only" || !record.ReplyPolicyClassificationCurrent(it, legacyReplyPolicyTestConfig()) {
 		t.Fatalf("truncated followMerged context was not classified owner-only: %+v", it)
 	}
 	restarted := New(Options{Hub: h.f, Store: func() Store { return h.st }, Logf: testLogf(t)})
@@ -279,7 +279,7 @@ func TestInboxReplyPolicyCheckedMirrorHonorsExpectedMailTarget(t *testing.T) {
 			h.in.mail = mail
 			h.Service.inbox.Hold()
 			it.Source, it.Account, it.Lark = "mail", "synthetic-account", nil
-			it.Mail = &InboxMail{AccountID: "synthetic-account", Mailbox: "INBOX", UIDs: []uint32{1}, Thread: "synthetic-thread"}
+			it.Mail = &record.InboxMail{AccountID: "synthetic-account", Mailbox: "INBOX", UIDs: []uint32{1}, Thread: "synthetic-thread"}
 			it.BodyOf = it.Last
 			h.Service.inbox.Release()
 			h.setConfig(func(c *assistantwire.InboxConfig) {
@@ -301,7 +301,7 @@ func TestInboxReplyPolicyCheckedMirrorHonorsExpectedMailTarget(t *testing.T) {
 			if _, err := suggestOrdinaryReplyForFixture(t, h, `{"kind":"reply","text":"`+text+`"}`); err != nil {
 				t.Fatal(err)
 			}
-			g := mirroredLegacyReply(it)
+			g := record.MirroredLegacyReply(it)
 			if g == nil || g.Version != 2 || g.MailTarget == nil || g.MailTarget.UID != 2 {
 				t.Fatalf("test did not create a same-text replacement for the new mail target: %+v", g)
 			}
@@ -323,7 +323,7 @@ func TestInboxReplyPolicyCheckedMirrorHonorsExpectedMailTarget(t *testing.T) {
 				}
 				return
 			}
-			if !errors.Is(err, errMailReplyTargetChanged) {
+			if !errors.Is(err, record.ErrMailReplyTargetChanged) {
 				t.Errorf("old card's expected %s was ignored by the mirror reroute: err=%v", mode, err)
 			}
 			if len(mail.sent) != 0 {
@@ -361,7 +361,7 @@ func TestInboxReplyPolicyLegacyDirectCannotRepeatUncertainAttempt(t *testing.T) 
 			case "mirror removed":
 				h.Service.inbox.Hold()
 				it.Suggestion = nil
-				it.Agent.State, it.Agent.Draft, it.Agent.Note = AgentSkipped, "", ""
+				it.Agent.State, it.Agent.Draft, it.Agent.Note = record.AgentSkipped, "", ""
 				h.Service.inbox.Release()
 			}
 			_, secondErr := h.Service.replyInboxChecked(t.Context(), it.ID, text, recoveryFreshID, false, nil, nil)
@@ -438,7 +438,7 @@ func TestInboxReplyPolicyWorkbenchVersionedMirrorSend(t *testing.T) {
 				}
 				return
 			}
-			if !errors.Is(err, errSuggestionStale) {
+			if !errors.Is(err, record.ErrSuggestionStale) {
 				t.Errorf("stale Workbench version error = %v, want suggestion stale", err)
 			}
 			if len(lark.got) != 0 {
@@ -455,12 +455,12 @@ func TestInboxReplyPolicyFollowMergedTruncationInvalidatesDraft(t *testing.T) {
 	if _, err := suggestOrdinaryReplyForFixture(t, h, `{"kind":"reply","text":"Draft before a truncated merged-member update"}`); err != nil {
 		t.Fatal(err)
 	}
-	member := &InboxItem{ID: "lark:synthetic-truncated-member", Source: "lark", MergedInto: it.ID,
-		UpdatedAt: it.UpdatedAt.Add(time.Second), Context: strings.Repeat("R", mergeCtxMax)}
+	member := &record.InboxItem{ID: "lark:synthetic-truncated-member", Source: "lark", MergedInto: it.ID,
+		UpdatedAt: it.UpdatedAt.Add(time.Second), Context: strings.Repeat("R", record.MergeCtxMax)}
 	h.Service.inbox.Hold()
 	it.MergedFrom = append(it.MergedFrom, InboxMergeRef{ID: member.ID, Source: member.Source})
 	h.Service.inbox.look().Items()[member.ID] = member
-	h.Service.inbox.FollowMerged([]*InboxItem{member}, time.Now())
+	h.Service.inbox.FollowMerged([]*record.InboxItem{member}, time.Now())
 	h.Service.inbox.Release()
 	if !it.ReplyContextTruncated {
 		t.Fatal("followMerged discarded the member update's truncation boundary")
@@ -470,7 +470,7 @@ func TestInboxReplyPolicyFollowMergedTruncationInvalidatesDraft(t *testing.T) {
 	}
 	model, calls := captureModel(t, `{"category":"ordinary_coordination"}`)
 	h.in.model = model
-	h.Service.gateReplyPolicyQueue(t.Context(), compileReplyPolicy(replyPolicyTestConfig()), time.Time{})
+	h.Service.gateReplyPolicyQueue(t.Context(), record.CompileReplyPolicy(replyPolicyTestConfig()), time.Time{})
 	if got := len(calls()); got != 0 {
 		t.Fatalf("truncated followMerged context made %d model calls, want fail-closed classification without one", got)
 	}

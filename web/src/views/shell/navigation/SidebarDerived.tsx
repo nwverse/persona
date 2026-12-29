@@ -57,6 +57,7 @@ import { ListLoading } from "../../../ui/ListError";
 import { StateTally } from "../../../ui/StatusMark";
 import { HubNoticeLine as HubNoticeLineContent } from "../../agents/HubNoticeRow";
 import { useShellEntry } from "../../../lib/shell-entry";
+import { useEffectiveSidebarAgentsPlacement } from "../../../lib/sidebar-agents-visibility";
 import { lazyDialog } from "../../LazyOverlay";
 import { lazyPage, type LazyPageComponent } from "../../../lib/lazy-page";
 import { LocateGeneration, useFolded } from "../../../lib/use-folded";
@@ -220,9 +221,8 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     () => projectSidebarConversations(publicPlacements, placementFormFactor, localRecentCount, readOnly),
     [publicPlacements, placementFormFactor, localRecentCount, readOnly],
   );
-  const agentsPlacement = useMemo(
-    () => projectSidebarAgents(publicPlacements, placementFormFactor),
-    [publicPlacements, placementFormFactor],
+  const agentsPlacement = useEffectiveSidebarAgentsPlacement(
+    useMemo(() => projectSidebarAgents(publicPlacements, placementFormFactor), [publicPlacements, placementFormFactor]),
   );
   const footerPlacement = useMemo(() => {
     const projected = projectSidebarFooter(publicPlacements, placementFormFactor);
@@ -262,24 +262,53 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     [displayedPinnedChats, assistantMachine],
   );
   const taskChats = useTaskChatFallback(allConversations, assistant?.main, background);
-  const { mainline, continuations, tasks } = useMemo(() => {
+  const sidebarRoot = useRef<HTMLElement>(null);
+  const chatsHeld = useSidebarEngaged(sidebarRoot);
+  const savedGroups = useMemo(() => conversationGroups(assistant), [assistant]);
+  const groupList = preview.groups ?? savedGroups;
+  const heldMoves = useRef<{ preview: typeof preview; ids: ReadonlySet<string> } | null>(null);
+  const visibleGroups = convPlacement.showTagGroups ? groupList : undefined;
+  const { mainline, continuations, tasks, movedIds } = useMemo(() => {
     const live = new Map(liveChats.filter((c) => c.assistant && sameManager(c.manager, manager)).map((c) => [c.session_id, c]));
     const current = (c: Session) => ({ ...c, ...live.get(c.session_id) });
     const leaderIds = new Set(leaders);
+    const movedIds = new Set<string>();
+    const previous = heldMoves.current;
+    const editedGroups = preview.groups && previous?.preview !== preview;
     const mainline: Session[] = [];
     const continuations: Session[] = [];
     const tasks: Session[] = [];
     for (const c of allConversations) {
       const leader = leaderIds.has(c.session_id);
-      if (c.session_id === assistant?.main || displayedPinIds.has(c.session_id) || (leader && !orthogonal)) continue;
+      if (c.session_id === assistant?.main || (leader && !orthogonal)) continue;
       // A direction belongs in Mine regardless of how its conversation was created.
-      const tab = derivedChatTab(c, leader, background, taskChats);
+      const tab = derivedChatTab(c, leader, background, taskChats, visibleGroups, preview.tags);
+      if (displayedPinIds.has(c.session_id)) {
+        // Keep displayed pins in `mainline` so `useHeldPersonaChats` retains them in its hover-hold snapshot:
+        // dragging a pinned chat into a tag group or Recent while the pointer stays inside the sidebar must
+        // render it immediately in its new slot (`recentConversations` below still filters `displayedPinIds`).
+        if (tab !== "continuations" && tab !== "tasks") mainline.push(c);
+        continue;
+      }
       if (tab === "continuations") continuations.push(current(c));
       else if (tab === "tasks") tasks.push(current(c));
-      else mainline.push(c);
+      else {
+        mainline.push(c);
+        // Only a local move from Tasks may bypass the hold. A pending group creation can outlive unrelated arrivals.
+        if (chatsHeld && !leader && c.origin?.trim() === "spawned" &&
+          (previous?.ids.has(c.session_id) || preview.tags.has(c.session_id) ||
+            (editedGroups && derivedChatTab(c, false, background, taskChats, savedGroups) === "tasks"))) {
+          movedIds.add(c.session_id);
+        }
+      }
     }
-    return { mainline, continuations: newestFirst(continuations), tasks: newestFirst(tasks) };
-  }, [allConversations, liveChats, manager, assistant?.main, background, taskChats, leaders, displayedPinIds, orthogonal]);
+    return { mainline, movedIds, continuations: newestFirst(continuations), tasks: newestFirst(tasks) };
+  }, [allConversations, liveChats, manager, assistant?.main, background, taskChats, leaders, displayedPinIds, orthogonal, visibleGroups, savedGroups, preview, chatsHeld]);
+  // Keep a moved row through preview cleanup, dropping it when it leaves Mine or the hold ends.
+  useLayoutEffect(() => {
+    heldMoves.current = chatsHeld ? { preview, ids: movedIds } : null;
+  }, [chatsHeld, preview, movedIds]);
+  const immediateIds = useMemo(() => movedIds.size ? new Set([...displayedPinIds, ...movedIds]) : displayedPinIds, [displayedPinIds, movedIds]);
   const conversationById = useMemo(
     () => new Map(allConversations.map((c) => [c.session_id, c])),
     [allConversations],
@@ -287,8 +316,6 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
   const conversationOf = useCallback((id: string) => conversationById.get(id), [conversationById]);
   const directionNames = useDirectionNames(leaders.map((id) => `${id}\u0000${conversationOf(id)?.title ?? ""}`).join("\u0001"));
   const baseCounts = useLeaderCounts();
-  const sidebarRoot = useRef<HTMLElement>(null);
-  const chatsHeld = useSidebarEngaged(sidebarRoot);
   const mutes = useStore((s) => s.mutes);
   const directionsOrder = useDirectionsOrder();
   const directionSessionsByMachine = useStore((s) => (directionsOrder === "recent" ? s.sessions : null));
@@ -308,11 +335,13 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     [leaders, assistant?.main, background, allConversations, directionNames, baseCounts],
   );
   const directions = useOrderedSidebarDirections(rawDirections, directionTree, directionAgentSessions, chatsHeld);
-  const externalDirections = useMemo(() => (orthogonal ? directions.filter((d) => !d.conversation) : []), [orthogonal, directions]);
-  const orthogonalPinnedEntries = useMemo<SidebarDirectionEntry[]>(
+  const externalDirections = useMemo(() => (orthogonal ? rawDirections.filter((d) => !d.conversation) : []), [orthogonal, rawDirections]);
+  const rawOrthogonalPinnedEntries = useMemo<SidebarDirectionEntry[]>(
     () => (orthogonal ? [...displayedPinnedChats.map((c) => ({ id: c.session_id, conversation: c })), ...externalDirections] : []),
     [orthogonal, displayedPinnedChats, externalDirections],
   );
+  const orthogonalPinnedEntries = useOrderedSidebarDirections(rawOrthogonalPinnedEntries, directionTree, directionAgentSessions, chatsHeld);
+  const canReorderOrthogonalPins = orthogonal && directionsOrder === "manual" && orthogonalPinnedEntries.length > 1;
   const lastPointerType = useRef("");
   const lastClickDetail = useRef(1);
   const consumeNonMouseActivation = useCallback(() => {
@@ -418,8 +447,9 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     mutes,
     activeKey.startsWith("j:") ? activeKey.slice(2) : undefined,
     treeRunningIds,
-    displayedPinIds,
+    immediateIds,
     treeNeedsYouIds,
+    allConversations.length > 0,
   );
   const canArrangeRecent = !heldMainline.compare;
   const ownChats = recentConversations(
@@ -435,7 +465,6 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     taskChats,
   );
   // the conversation groups (#25940), as in Sidebar.tsx
-  const groupList = useMemo(() => preview.groups ?? conversationGroups(assistant), [assistant, preview]);
   const shownChats = withPendingTags(ownChats, preview.tags);
   const menuGroupChats = useMemo(
     () => (displayedPinnedChats.length > 0 ? [...displayedPinnedChats, ...shownChats] : shownChats),
@@ -445,6 +474,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     taskChats,
     showPinnedSection: convPlacement.showPinnedSection,
     derived: true,
+    showTagGroups: convPlacement.showTagGroups,
     displayedPins: displayedPinnedChats,
   });
   const { groups: pinnedTagGroups, ungrouped: ungroupedChats } = useMemo(
@@ -458,10 +488,11 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     || (canPinDrag && convPlacement.showPinnedSection && displayedPinnedChats.length > 0);
   const canDrag = canArrangeRecent || dropsInGroups;
   const onReorderOrthogonalPins = useCallback((visibleOrder: string[]) => {
+    if (directionsOrder !== "manual") return;
     void import("../../../lib/leader-order-save").then((m) => {
       m.savePinnedOrder(manager, visibleOrder);
       const dirOnly = visibleOrder.filter((id) => leaders.includes(id));
-      if (directionsOrder === "manual" && dirOnly.length > 1) {
+      if (dirOnly.length > 1) {
         return m.saveLeaderOrder(dirOnly, manager);
       }
     }).catch(() => {});
@@ -471,7 +502,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
       e,
       () => ownChats,
       dropsInGroups ? groups.prepareDrop : undefined,
-      orthogonal && orthogonalPinnedEntries.length > 1 ? onReorderOrthogonalPins : undefined,
+      canReorderOrthogonalPins ? onReorderOrthogonalPins : undefined,
     );
   const botmuxHidden = useBotmuxHidden();
   const plans = useFeed((s) => s.plans);
@@ -759,8 +790,9 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
   const directionName = (d: SidebarDirectionEntry) =>
     directionLabel(directionNames, d.id, d.conversation ? conversationTitle(d.conversation) : t("lib-format.untitled_session"));
   const directionRow = (d: SidebarDirectionEntry) => (leading: React.ReactNode) => {
+    const noDrag = orthogonal ? canReorderOrthogonalPins : canReorderDirections;
     if (d.conversation) {
-      return chatRow(d.conversation, false, { label: directionName(d), leading, noNativeDrag: canReorderDirections });
+      return chatRow(d.conversation, false, { label: directionName(d), leading, noNativeDrag: noDrag });
     }
     const { machine_id: mid, session_id: sid } = d.external ?? {};
     const key = mid && sid ? sessionRowKey(mid, sid) : `j:${d.id}`;
@@ -774,7 +806,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
       state: "idle",
       assistant: !mid || !sid,
     };
-    return <SessionRow key={d.id} s={s} k={key} reg={reg} hover={hover} active={activeKey === key} to={mid && sid ? { name: "session", mid, sid } : null} go={go} label={label} directionId={d.id} hint={directionHint(counts.get(d.id), t) || undefined} hintFull showState={false} workingMark={counts.get(d.id)?.running ?? false} subtask={subtaskStatuses.get(d.id)} keepTrailing leading={leading} noNativeDrag={canReorderDirections} />;
+    return <SessionRow key={d.id} s={s} k={key} reg={reg} hover={hover} active={activeKey === key} to={mid && sid ? { name: "session", mid, sid } : null} go={go} label={label} directionId={d.id} hint={directionHint(counts.get(d.id), t) || undefined} hintFull showState={false} workingMark={counts.get(d.id)?.running ?? false} subtask={subtaskStatuses.get(d.id)} keepTrailing leading={leading} noNativeDrag={noDrag} />;
   };
 
   const visible = primaryTab !== "chats" ? new Set<string>()
@@ -983,19 +1015,18 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
                                       renderRow={directionRow}
                                       renderItem={(entry, dragHeaderProps) =>
                                         entry.conversation
-                                          ? conversationRow(entry.conversation, pinnedSlots, true, orthogonalPinnedEntries.length > 1, dragHeaderProps)
+                                          ? conversationRow(entry.conversation, pinnedSlots, true, canReorderOrthogonalPins, dragHeaderProps)
                                           : <SidebarDirectionRow id={entry.id} name={directionName(entry)} row={directionRow(entry)} reg={reg} hover={hover} go={go} onNavigate={onNavigate} directionTree={directionTree ?? null} isHiddenFiledSession={isHiddenFiledSession} dragHeaderProps={dragHeaderProps} reserveSlot={pinnedSlots} />
                                       }
                                       reg={reg}
                                       hover={hover}
                                       go={go}
                                       onNavigate={onNavigate}
-                                      onReorder={orthogonalPinnedEntries.length > 1 ? onReorderOrthogonalPins : undefined}
+                                      onReorder={canReorderOrthogonalPins ? onReorderOrthogonalPins : undefined}
                                       directionTree={directionTree ?? null}
                                       isHiddenFiledSession={isHiddenFiledSession}
                                       activeId={activeDirectionId(orthogonalPinnedEntries, revealKey)}
                                       counts={counts}
-                                      maxVisible={0}
                                       onCreateDirection={canCreateDirection ? openCreateDirection : undefined}
                                       createPlacementId={NAV_CONVERSATION_CREATE_DIRECTION}
                                       arrangeGroup={canPinDrag ? PINNED_DROP_TARGET : undefined}
@@ -1253,7 +1284,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
       })()}
       {groups.editor && (
         <Suspense fallback={null}>
-          <ConversationGroupEditor key={groups.editor.action.opId} source={groups.editor} conversations={shownChats} onClose={groups.closeEditor} />
+          <ConversationGroupEditor key={groups.editor.action.opId} source={groups.editor} conversations={menuGroupChats} onClose={groups.closeEditor} />
         </Suspense>
       )}
       <CreateDirectionDialog open={createDirectionOpen} onClose={closeCreateDirection} onNavigate={onNavigate} />

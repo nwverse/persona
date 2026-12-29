@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
@@ -46,7 +48,7 @@ func TestReviewConflictRestartBeforeForwardResumesStoredItem(t *testing.T) {
 	}
 	stored := 0
 	if err := f.store.InboxItems(ctx, time.Time{}, func(raw []byte) error {
-		var it InboxItem
+		var it record.InboxItem
 		if err := json.Unmarshal(raw, &it); err != nil {
 			return err
 		}
@@ -85,7 +87,7 @@ func TestReviewConflictRestartBeforeForwardResumesStoredItem(t *testing.T) {
 	}
 	queued := false
 	if err := f.store.InboxItems(ctx, time.Time{}, func(raw []byte) error {
-		var it InboxItem
+		var it record.InboxItem
 		if err := json.Unmarshal(raw, &it); err != nil {
 			return err
 		}
@@ -136,7 +138,7 @@ func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
 				f.collect(t, w.InboxSource{ID: "github", Extension: tc.extension})
 			}
 			if tc.scoped {
-				path, err := externalbindingadapt.Path(githubExternalRef(connector.InboxThing{URL: url}))
+				path, err := externalbindingadapt.Path(source.GitHubRef(connector.InboxThing{URL: url}))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -177,7 +179,7 @@ func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
 			}
 			persisted := 0
 			if err := f.store.InboxItems(ctx, time.Time{}, func(raw []byte) error {
-				var it InboxItem
+				var it record.InboxItem
 				if err := json.Unmarshal(raw, &it); err != nil {
 					return err
 				}

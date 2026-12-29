@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/larkagentmodel"
@@ -213,8 +214,9 @@ func (s *Service) convswitch() *convswitch.Component {
 		MachineID: func(ctx context.Context) string {
 			return s.settings(ctx).MachineID
 		},
-		Models:  func() convswitch.SwitchModels { return s.models() },
-		Refusal: logicalRefusal,
+		Models:              func() convswitch.SwitchModels { return s.models() },
+		PendingBatchCleared: func(ctx context.Context, id string) { s.resumeSetupRelays(ctx, "", id) },
+		Refusal:             logicalRefusal,
 	}, s.settleLimitFallbacks, s.settleMachineFallbacks, s.autoFresh().Settle))
 	return s.convswitchComponent.Load()
 }
@@ -314,7 +316,7 @@ func (s *Service) conversationExecutionViewWith(ctx context.Context, machine, id
 	if !loaded && (s.store() != nil || b.st.Queue == nil) {
 		loaded = s.relayLocked(ctx)
 	}
-	mq, known, draining, held := len(b.st.Queue[id]), loaded || b.st.Queue != nil, b.sending.Sending(id), supervisequeue.OnlyChangeHelps(b.holdsLocked(&b.st), id, b.st.Queue[id], b.sentByLocked(id), b.clock())
+	mq, known, draining, held := len(b.st.Queue[id]), loaded || b.st.Queue != nil, b.sending.Sending(id), supervisequeue.QueueYieldsToSwitch(b.holdsLocked(&b.st), id, b.st.Queue[id], b.sentByLocked(id), b.clock(), !fresh && s.convswitch().HasPendingBatch(id))
 	b.mu.Unlock()
 	rec, blocker := s.relays.patrol.Load().Status(id)
 	return reconcile.DeriveConversationState(reconcile.NewConversationSignals(row, hasPending, mq, known, draining, logicalSwitchPending, false, rec, blocker).Held(held && !draining))
@@ -633,7 +635,7 @@ func (l logicalSwitches) beginWithBinding(ctx context.Context, machine, id strin
 			return convswitch.Receipt{}, logicalRefusal(ctx, "unavailable")
 		}
 	}
-	if !p.AllowOfflineSource && s.conversationSwitchBusy(machine, id, row) {
+	if !p.AllowOfflineSource && s.conversationExecutionView(machine, id, row, fresh || p.FreshSegment || p.AutoFreshSegment).BusyForSwitch() {
 		return convswitch.Receipt{}, logicalRefusal(ctx, "busy")
 	}
 	target, err := s.logicalTarget(ctx, p.MachineID, p.Launcher)
@@ -1179,14 +1181,14 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalhistory.Lo
 		// process, so its policy takes the direction's notes as a send that finds the leader idle would, not the block
 		// the source was last given; the first input keeps that policy (applyPreparedLeadPolicy). The move counts once
 		// the node has the prepared policy or may have it, and is put back when the preparation never went.
-		var notes *notesCarry
-		defer func() { s.notesSendOutcome(ctx, notes, false) }()
+		var notes *directionowner.NotesCarry
+		defer func() { s.directions().SettleNotes(ctx, notes, false) }()
 		if !claimed {
 			pctx := ctx
-			var carry *notesCarry
+			var carry *directionowner.NotesCarry
 			leader := s.supervisionRoleOf(ctx, c.SessionID).IsLeader()
 			if leader {
-				pctx, carry = withNotesCarry(ctx)
+				pctx, carry = directionowner.WithNotesCarry(ctx, "")
 			}
 			policyErr := s.putSupervisionInstructions(pctx, c.MachineID, c.SessionID, instructions)
 			var preparedPolicy string
@@ -1198,7 +1200,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalhistory.Lo
 			if err == nil && won && policyErr == nil {
 				notes = carry
 			} else {
-				s.notesSendOutcome(ctx, carry, false)
+				s.directions().SettleNotes(ctx, carry, false)
 			}
 			if err != nil {
 				return err
@@ -1272,7 +1274,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalhistory.Lo
 				}
 				return s.rejectLogicalSwitchPreparation(ctx, st, c, op, clear, reason, err)
 			}
-			s.notesSendOutcome(ctx, notes, true) // the node runs the prepared policy, or may (in doubt)
+			s.directions().SettleNotes(ctx, notes, true) // the node runs the prepared policy, or may (in doubt)
 			notes = nil
 			if err != nil {
 				_ = st.ResolveConversationPreparation(ctx, c.MachineID, c.SessionID, op.OperationID, "in_doubt", "preparation receipt pending")
@@ -1587,9 +1589,9 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalhistory.Logic
 	notesTaken := false
 	pctx := ctx
 	if h.PreparedSupervision == "" || !s.supervisionRoleOf(ctx, c.SessionID).IsLeader() {
-		var carry *notesCarry
-		pctx, carry = withNotesCarry(ctx)
-		defer func() { s.notesSendOutcome(ctx, carry, notesTaken) }()
+		var carry *directionowner.NotesCarry
+		pctx, carry = directionowner.WithNotesCarry(ctx, "")
+		defer func() { s.directions().SettleNotes(ctx, carry, notesTaken) }()
 	}
 	if err = s.putSupervisionInstructions(pctx, c.MachineID, c.SessionID, queued.Params); err != nil {
 		return err

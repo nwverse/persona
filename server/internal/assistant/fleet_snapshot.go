@@ -135,7 +135,7 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 		add(mid)
 	}
 	if oldOn != r.workOn || fleetinventory.UnreadInputsChanged(s.agentPrefs().UnreadQuietPolicy().Any(), oldReady, r.got && !r.stalePartial, oldProfile, r.profile, oldInbox, r.inbox) {
-		for _, m := range s.fleetMachines() {
+		for _, m := range s.listFleetMachines(true) {
 			add(m.ID)
 		}
 	}
@@ -173,7 +173,7 @@ func (s *Service) quietSession(mid, sid string) bool {
 
 func (s *Service) pendingInteractionsForSession(machine, session string) []proto.Interaction {
 	var raw []proto.Interaction
-	for _, v := range s.fleet.sessionCardViews(session) {
+	for _, v := range s.fleet.cards.ViewsOf(session) {
 		if v.Claimed() || v.GraceEnded() || v.Expired() || v.Routed() || v.MachineID() != machine {
 			continue
 		}

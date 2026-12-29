@@ -899,11 +899,10 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.main_supervises_own_tasks": {
 			Title: "The main chat supervises its own tasks",
-			About: "compatibility only, whether off (the default) or on: the main conversation supervises every new task no leader " +
-				"supervises and receives its supervision messages. The main conversation still hears of failed starts with no current " +
-				"leader and of what an already configured background conversation hands to the user; that background only finishes its " +
-				"previously assigned supervision notices, and no background conversation is created or selected for new work. Changing " +
-				"the setting does not move existing notices or stop tasks",
+			About: "On by default. Turn off to have an independent background conversation follow up and review new tasks " +
+				"dispatched by Main. It starts on demand and uses the Background supervisor model. Main keeps the task record " +
+				"and hears of failed starts with no current leader and of what needs the owner. Existing assignments and tasks " +
+				"created before opting in stay with their supervisors. Turn on to return ordinary follow-up to Main.",
 			Value: "true or false",
 		},
 		"assistant.supervision_batch_minutes": {
@@ -1201,6 +1200,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_timezone"),
 			About: "IANA time zone name used for routines and time display (for example Asia/Shanghai or UTC). Empty string restores automatic device sync.",
 			Value: "IANA time zone string or empty string",
+		},
+		OwnerAliasesKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_owner_aliases"),
+			About: "Names people call the user besides their name in manager.json (assistant.owner). Inbox triage takes a group " +
+				"message that names one of them as addressed to the user, and one that names anybody else as not; kb.owner " +
+				"returns them to extensions allowed to read knowledge. Replaces the whole list. Every change requires the " +
+				"user's own approval. Applies from the next Inbox round",
+			Value: `a list of names, for example ["Alex"]; [] clears it. No addresses, @handles or phone numbers`,
 		},
 		NextSuggestionsKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_next_suggestions"),

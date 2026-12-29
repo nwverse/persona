@@ -9,6 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -260,7 +262,7 @@ func TestSystemEventDeliveryBudgets(t *testing.T) {
 		}
 	}
 
-	inbox := &InboxItem{ID: "inbox-1", Title: "Pull request", Source: "github", Context: long}
+	inbox := &record.InboxItem{ID: "inbox-1", Title: "Pull request", Source: "github", Context: long}
 	const link = "https://example.com/pull/42"
 	envelope := formatInboxTodoForwardEnvelope(inbox, Todo{ID: "todo_example"}, link, todoForwardMatchLink)
 	forward, err := s.budgetInboxForward(ctx, machine, session, "forward", inbox, link, envelope)
@@ -287,7 +289,7 @@ func TestSystemEventDeliveryBudgets(t *testing.T) {
 		t.Fatalf("relay receipt = %q", got)
 	}
 
-	quote := &relayRequest{BriefRequest: BriefRequest{Text: long, At: time.Now()}}
+	quote := &relayRequest{BriefRequest: briefs.BriefRequest{Text: long, At: time.Now()}}
 	msg.Quote = quote
 	msg.Text = strings.Repeat("x", eventActionBytes)
 	if got, spilled, err := s.budgetRelayEvent(ctx, machine, session, "owner quote", msg); err != nil || spilled || !strings.Contains(got, long) {

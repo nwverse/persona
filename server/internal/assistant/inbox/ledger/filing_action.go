@@ -73,8 +73,7 @@ func (b *Book) settleMatching(ctx context.Context, at time.Time, matches func(*r
 	if err := b.Ready(ctx); err != nil {
 		return err
 	}
-	b.HoldRounds()
-	defer b.ReleaseRounds()
+	defer b.OneRound()()
 	b.mu.Lock()
 	var writes []*Write
 	for _, it := range b.items {

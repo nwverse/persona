@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -112,14 +113,9 @@ func ruleStandingScope(machineID, directory, action string) string {
 	return machineID + "\x00" + directory + "\x00" + action
 }
 
-// ruleMessageSendEligible strictly limits automatic send-rule learning to verified larkcli bot sends
-// targeting one exact internal group (oc_...). Personal identity ("user" / send-as-user), wildcards,
-// and non-larkcli channels are always rejected.
+// Learn only from confirmed assistant sends to the authorized group route.
 func ruleMessageSendEligible(channel, target, scenario, identity string) bool {
-	return channel == "larkcli" &&
-		identity == "bot" &&
-		scenario == "assistant_message" &&
-		validMessageChat(target)
+	return scenario == "assistant_message" && outboundvoice.AuthorizedBotGroup(channel, target, identity)
 }
 
 func ruleMessageStandingScope(channel, target, scenario, identity string) string {
@@ -745,11 +741,7 @@ func (s *Service) suggestOnCard(ix proto.Interaction) proto.Interaction {
 	if sg == nil {
 		return ix
 	}
-	s.fleet.mu.Lock()
-	if p := s.fleet.interactions[ix.ID]; p != nil {
-		p.ix.Suggestion = sg
-	}
-	s.fleet.mu.Unlock()
+	s.fleet.cards.Suggest(ix, sg)
 	ix.Suggestion = sg
 	return ix
 }
@@ -759,7 +751,7 @@ func (s *Service) suggestOnCard(ix proto.Interaction) proto.Interaction {
 // a plan or a to-do's decision, which are worded each time they are read.
 func (s *Service) ruleCardsChanged(ctx context.Context) {
 	var cards []proto.Interaction
-	for _, v := range s.fleet.activeCardViews() {
+	for _, v := range s.fleet.cards.Views() {
 		if ix := v.Ix(); ix.Suggestion != nil {
 			cards = append(cards, ix)
 		}
@@ -770,15 +762,11 @@ func (s *Service) ruleCardsChanged(ctx context.Context) {
 		if sg != nil && sg.ID == ix.Suggestion.ID {
 			continue
 		}
-		s.fleet.mu.Lock()
-		p := s.fleet.interactions[ix.ID]
-		if p == nil || !p.ix.CreatedAt.Equal(ix.CreatedAt) {
-			s.fleet.mu.Unlock()
+		shown, ok := s.fleet.cards.ChangeSuggestion(ix, sg)
+		if !ok {
 			continue // answered meanwhile
 		}
-		p.ix.Suggestion = sg
-		ix = p.ix
-		s.fleet.mu.Unlock()
+		ix = shown
 		s.show(ix)
 	}
 }

@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/telemetry"
 )
@@ -55,6 +56,53 @@ func ObserveStanding(logf func(string, ...any), role, scene string, entries []pr
 	if logf != nil {
 		logf("memory: [standing] over threshold role=%s scene=%s entries=%d text_bytes=%d section_bytes=%d warn_bytes=%d sent=all",
 			receiver, scene, len(entries), textBytes, sectionBytes, warnBytes)
+	}
+}
+
+// ObserveHandoffRules reports the selected dispatch rule bytes. Delivery is already complete: a result above the
+// worker warning threshold produces a bounded log with the real scene and counts, never a dropped entry. ruleIDs are
+// the extension's standing-rule assembler ids; facts in the same selected slice are excluded from this measurement.
+func ObserveHandoffRules(logf func(string, ...any), role, scene string, selected []proto.AssistantEntry, ruleIDs []string) {
+	if logf == nil || len(ruleIDs) == 0 {
+		return
+	}
+	wanted := make(map[string]bool, len(ruleIDs))
+	for _, id := range ruleIDs {
+		wanted[id] = true
+	}
+	var rules []proto.AssistantEntry
+	for _, e := range selected {
+		if wanted[string(e.ID)] {
+			rules = append(rules, e)
+		}
+	}
+	if len(rules) == 0 {
+		return
+	}
+	role = handoffRoleLabel(role)
+	textBytes := memoryapp.HandoffTextBytes(rules)
+	warnBytes := memoryapp.StandingWarnBytes(role, os.Getenv)
+	if textBytes <= warnBytes {
+		return
+	}
+	logf("memory: [handoff_rules] over threshold role=%s scene=%s entries=%d text_bytes=%d warn_bytes=%d sent=all",
+		role, SceneLabel(scene), len(rules), textBytes, warnBytes)
+}
+
+// SelectHandoff picks what a dispatched Agent receives and reports an oversized rule set.
+func SelectHandoff(logf func(string, ...any), role, scene string, all []proto.AssistantEntry, f memoryapp.Assembly, info func(proto.AssistantEntry) sceneuse.InfoUse, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule, ext []memoryapp.Entry) ([]proto.AssistantEntry, []string) {
+	entries, sensitive := memoryapp.SelectHandoff(all, f, info, rule, ext)
+	ObserveHandoffRules(logf, role, scene, entries, memoryapp.HandoffRuleIDs(ext))
+	return entries, sensitive
+}
+
+func handoffRoleLabel(role string) string {
+	role = strings.ToLower(strings.TrimSpace(role))
+	switch role {
+	case "main", "leader", "worker", "background":
+		return role
+	default:
+		return "other"
 	}
 }
 

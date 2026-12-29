@@ -19,6 +19,8 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -128,8 +130,8 @@ func TestOutboundSenderSecurityWhitelistAndNoAutoPromotion(t *testing.T) {
 			t.Fatalf("deny with selected_sender status = %d, want 400", code)
 		}
 		// 6) Channel resolve omitting selected_sender -> rejected BEFORE consuming owner action; card stays pending.
-		if _, err := h.Service.channelResolveAt(context.Background(), "lark", card.ID, proto.Resolution{Allow: &yes}, "act_1", nil); !errors.Is(err, errInvalidSenderSelection) {
-			t.Fatalf("channelResolveAt disabled default = %v, want errInvalidSenderSelection", err)
+		if _, err := h.Service.channelResolveAt(context.Background(), "lark", card.ID, proto.Resolution{Allow: &yes}, "act_1", nil); !errors.Is(err, cardanswer.ErrInvalidSenderSelection) {
+			t.Fatalf("channelResolveAt disabled default = %v, want cardanswer.ErrInvalidSenderSelection", err)
 		}
 		if _, pending := h.Service.pendingIx(card.ID); !pending {
 			t.Fatal("card was consumed after invalid sender resolutions")
@@ -189,8 +191,8 @@ func TestOutboundSenderSecurityWhitelistAndNoAutoPromotion(t *testing.T) {
 		yes, no := true, false
 		if _, err := h.Service.Action(context.Background(), Action{
 			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes}),
-		}); !errors.Is(err, errInvalidSenderSelection) {
-			t.Fatalf("omitted selected_sender with empty default = %v, want errInvalidSenderSelection", err)
+		}); !errors.Is(err, cardanswer.ErrInvalidSenderSelection) {
+			t.Fatalf("omitted selected_sender with empty default = %v, want cardanswer.ErrInvalidSenderSelection", err)
 		}
 		// Cleanly deny to finish goroutine.
 		if _, err := h.Service.Action(context.Background(), Action{
@@ -210,11 +212,11 @@ func TestOutboundSenderSecurityWhitelistAndNoAutoPromotion(t *testing.T) {
 		plainCard := proto.Interaction{
 			ID: "ix_plain", Kind: proto.IxPermission, EditableText: "hello",
 		}
-		if editedAnswerAllowed(plainCard, proto.Resolution{Allow: &yes, EditedText: "edited", ApprovedTextSHA256: proto.DraftSHA256("edited"), SelectedSender: "plug:user"}) {
+		if cardanswer.EditedAnswerAllowed(plainCard, proto.Resolution{Allow: &yes, EditedText: "edited", ApprovedTextSHA256: proto.DraftSHA256("edited"), SelectedSender: "plug:user"}, outboundtext.MaxMessageBytes) {
 			t.Fatal("editedAnswerAllowed must reject SelectedSender on non-sender card")
 		}
-		if err := validateSenderSelection(plainCard, proto.Resolution{Allow: &yes, SelectedSender: "plug:user"}); !errors.Is(err, errInvalidSenderSelection) {
-			t.Fatalf("validateSenderSelection on non-sender card = %v, want errInvalidSenderSelection", err)
+		if err := cardanswer.ValidateSenderSelection(plainCard, proto.Resolution{Allow: &yes, SelectedSender: "plug:user"}); !errors.Is(err, cardanswer.ErrInvalidSenderSelection) {
+			t.Fatalf("validateSenderSelection on non-sender card = %v, want cardanswer.ErrInvalidSenderSelection", err)
 		}
 
 		// nodeInteraction scrubs forged SenderOptions and DefaultSender.
@@ -770,8 +772,8 @@ func TestMessageSendExternalPluginEditByteLimitThreadMergeAndDefaultIdentityDefe
 	if _, err := h.Service.Action(context.Background(), Action{
 		Op: "answer", InteractionID: card2.ID,
 		Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "plugone:user"}),
-	}); !errors.Is(err, errNotPending) {
-		t.Fatalf("already_delivered answer err = %v, want errNotPending", err)
+	}); !errors.Is(err, cardanswer.ErrNotPending) {
+		t.Fatalf("already_delivered answer err = %v, want cardanswer.ErrNotPending", err)
 	}
 	if err := <-done2; err == nil {
 		t.Fatal("expected already_delivered error")
@@ -893,7 +895,7 @@ func TestOutboundSenderIngressScrubbingAllEntryPoints(t *testing.T) {
 }
 
 func TestNonSenderResolutionPathsRejectSelectedSenderWithoutSideEffects(t *testing.T) {
-	t.Run("resolveOwnerProposalAt rejects SelectedSender with errInvalidSenderSelection before errOwnerActionProof", func(t *testing.T) {
+	t.Run("resolveOwnerProposalAt rejects SelectedSender with cardanswer.ErrInvalidSenderSelection before errOwnerActionProof", func(t *testing.T) {
 		ft := newFleetTest(t)
 		yes := true
 		ix := proto.Interaction{
@@ -906,8 +908,8 @@ func TestNonSenderResolutionPathsRejectSelectedSenderWithoutSideEffects(t *testi
 			Allow:          &yes,
 			SelectedSender: "evil:user",
 		}, ownerReplyProof{}, nil)
-		if !errors.Is(err, errInvalidSenderSelection) {
-			t.Fatalf("resolveOwnerProposalAt err = %v, want errInvalidSenderSelection", err)
+		if !errors.Is(err, cardanswer.ErrInvalidSenderSelection) {
+			t.Fatalf("resolveOwnerProposalAt err = %v, want cardanswer.ErrInvalidSenderSelection", err)
 		}
 	})
 
@@ -943,11 +945,11 @@ func TestNonSenderResolutionPathsRejectSelectedSenderWithoutSideEffects(t *testi
 		if code := post(proto.Resolution{Answers: sendAns, EditedText: "spoof", ApprovedTextSHA256: proto.DraftSHA256("spoof")}); code != http.StatusBadRequest {
 			t.Fatalf("sessionReview HTTP resolve with EditedText status = %d, want 400", code)
 		}
-		if handled, err := fx.ft.s.sessionReviewAction(ctx, e.ID, proto.Resolution{Answers: sendAns, SelectedSender: "plug:user"}); !handled || !errors.Is(err, errInvalidSenderSelection) {
-			t.Fatalf("sessionReviewAction with SelectedSender = (%v, %v), want (true, errInvalidSenderSelection)", handled, err)
+		if handled, err := fx.ft.s.sessionReviewAction(ctx, e.ID, proto.Resolution{Answers: sendAns, SelectedSender: "plug:user"}); !handled || !errors.Is(err, cardanswer.ErrInvalidSenderSelection) {
+			t.Fatalf("sessionReviewAction with SelectedSender = (%v, %v), want (true, cardanswer.ErrInvalidSenderSelection)", handled, err)
 		}
-		if handled, err := fx.ft.s.sessionReviewAction(ctx, e.ID, proto.Resolution{Answers: sendAns, EditedText: "spoof", ApprovedTextSHA256: proto.DraftSHA256("spoof")}); !handled || !errors.Is(err, errInvalidEditedAnswer) {
-			t.Fatalf("sessionReviewAction with EditedText = (%v, %v), want (true, errInvalidEditedAnswer)", handled, err)
+		if handled, err := fx.ft.s.sessionReviewAction(ctx, e.ID, proto.Resolution{Answers: sendAns, EditedText: "spoof", ApprovedTextSHA256: proto.DraftSHA256("spoof")}); !handled || !errors.Is(err, cardanswer.ErrInvalidEditedAnswer) {
+			t.Fatalf("sessionReviewAction with EditedText = (%v, %v), want (true, cardanswer.ErrInvalidEditedAnswer)", handled, err)
 		}
 		fx.ft.f.mu.Lock()
 		sentCount := len(fx.ft.f.agentSent)
@@ -961,8 +963,8 @@ func TestNonSenderResolutionPathsRejectSelectedSenderWithoutSideEffects(t *testi
 		ft := newFleetTest(t)
 		if handled, err := ft.s.toolLoopAnswer(context.Background(), toolLoopCardPrefix+"1", proto.Resolution{
 			SelectedSender: "plug:user",
-		}); !handled || !errors.Is(err, errInvalidSenderSelection) {
-			t.Fatalf("toolLoopAnswer with SelectedSender = (%v, %v), want (true, errInvalidSenderSelection)", handled, err)
+		}); !handled || !errors.Is(err, cardanswer.ErrInvalidSenderSelection) {
+			t.Fatalf("toolLoopAnswer with SelectedSender = (%v, %v), want (true, cardanswer.ErrInvalidSenderSelection)", handled, err)
 		}
 		commitCalled := false
 		if handled, err := ft.s.workAnswerCommit(context.Background(), workCardPrefix+"1", proto.Resolution{
@@ -970,8 +972,8 @@ func TestNonSenderResolutionPathsRejectSelectedSenderWithoutSideEffects(t *testi
 		}, func() error {
 			commitCalled = true
 			return nil
-		}); !handled || !errors.Is(err, errInvalidSenderSelection) {
-			t.Fatalf("workAnswerCommit with SelectedSender = (%v, %v), want (true, errInvalidSenderSelection)", handled, err)
+		}); !handled || !errors.Is(err, cardanswer.ErrInvalidSenderSelection) {
+			t.Fatalf("workAnswerCommit with SelectedSender = (%v, %v), want (true, cardanswer.ErrInvalidSenderSelection)", handled, err)
 		}
 		if commitCalled {
 			t.Fatal("workAnswerCommit invoked commit callback on invalid SelectedSender")
@@ -1243,17 +1245,17 @@ func TestMessageSendNumericUserIDDualConnectorParityAndReplay(t *testing.T) {
 		no := false
 		_ = h.Service.resolve(card.ID, proto.Resolution{Allow: &no, Reason: "test cleanup"})
 		<-done
-		validated, err := validateCompositeBotMessage(&compositeBotMessage{
+		validated, err := approvaldurable.ValidateCompositeBotMessage(&assistantwire.CompositeBotMessage{
 			Channel: "larkcli", Identity: "bot", Target: "oc_synthetic_group",
 			Text: `<at user_id="7000000000000000001">Alice Chen</at> <at user_id="ou_synthetic_bob">Bob</at> please check`,
 		})
-		if err != nil || strings.Contains(validated.Text, "7000000000000000001") || len(validated.PlainTextMentions) != 1 || validated.PlainTextMentions[0] != "@Alice Chen" {
-			t.Fatalf("validateCompositeBotMessage = %+v, err=%v", validated, err)
+		if err != nil || !strings.Contains(validated.Text, "7000000000000000001") || len(validated.PlainTextMentions) != 1 || validated.PlainTextMentions[0] != "@Alice Chen" {
+			t.Fatalf("approvaldurable.ValidateCompositeBotMessage = %+v, err=%v", validated, err)
 		}
-		cloned := cloneCompositeBotMessages([]*compositeBotMessage{validated})
+		cloned := approvaldurable.CloneCompositeBotMessages([]*assistantwire.CompositeBotMessage{validated})
 		validated.PlainTextMentions[0] = "@Mutated"
 		preview := approvaldurable.FormatCompositeFollowUpPreview(i18n.En, 0, "Confirm", cloned[0], "Synthetic Release Group (oc_synthetic_group)", false)
-		if !strings.Contains(preview, "Mentions: @Bob") || !strings.Contains(preview, "Plain-text @ (no real mention): @Alice Chen") {
+		if strings.Contains(preview, "7000000000000000001") || !strings.Contains(preview, "Mentions: @Bob") || !strings.Contains(preview, "Plain-text @ (no real mention): @Alice Chen") {
 			t.Fatalf("composite preview = %q", preview)
 		}
 	})
@@ -1416,11 +1418,11 @@ esac
 			// /senders endpoint: resolved @Alice Chen excluded from hint; unresolved @Carol present, localized to Accept-Language.
 			h.f.setHello(func(hello *Hello) { hello.Locale = string(i18n.ZhHans) })
 			h.Service.inbox.Hold()
-			h.Service.inbox.look().Items()["lark:real_hint"] = &InboxItem{
+			h.Service.inbox.look().Items()["lark:real_hint"] = &record.InboxItem{
 				ID: "lark:real_hint", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: time.Now().UTC(),
 				Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
-				Suggestion: &InboxSuggestion{
-					Version: 1, Kind: SuggestReply, Text: "@Alice Chen @Carol please check",
+				Suggestion: &record.InboxSuggestion{
+					Version: 1, Kind: record.SuggestReply, Text: "@Alice Chen @Carol please check",
 					Mentions: []InboxMention{{ID: "7000000000000000001", Name: "Alice Chen"}, {ID: "7000000000000000002", Name: "Carol"}},
 				},
 			}
@@ -1502,19 +1504,19 @@ esac
 		mux := h.routes()
 		now := time.Now().UTC()
 		h.Service.inbox.Hold()
-		h.Service.inbox.look().Items()["lark:resolved_confirm"] = &InboxItem{
+		h.Service.inbox.look().Items()["lark:resolved_confirm"] = &record.InboxItem{
 			ID: "lark:resolved_confirm", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now,
 			Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
-			Suggestion: &InboxSuggestion{
-				Version: 1, Kind: SuggestReply, Text: "请@Alice Chen看下",
+			Suggestion: &record.InboxSuggestion{
+				Version: 1, Kind: record.SuggestReply, Text: "请@Alice Chen看下",
 				Mentions: []InboxMention{{ID: "7000000000000000001", Name: "Alice Chen"}},
 			},
 		}
-		h.Service.inbox.look().Items()["larkcli:native_reply"] = &InboxItem{
+		h.Service.inbox.look().Items()["larkcli:native_reply"] = &record.InboxItem{
 			ID: "larkcli:native_reply", Source: "larkcli", Kind: KindGroup, Last: "om_syn_1", UpdatedAt: now,
 			Connector: &InboxConnector{Thread: "larkcli:chat:oc_synthetic_group", CanReply: true},
-			Suggestion: &InboxSuggestion{
-				Version: 1, Kind: SuggestReply, Text: "请@Alice Chen、@Bob 和 @Helper Bot确认",
+			Suggestion: &record.InboxSuggestion{
+				Version: 1, Kind: record.SuggestReply, Text: "请@Alice Chen、@Bob 和 @Helper Bot确认",
 				Mentions: []InboxMention{{ID: "7000000000000000001", Name: "Alice Chen"}, {ID: "ou_synthetic_bob_direct", Name: "Bob"}},
 			},
 		}

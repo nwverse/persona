@@ -187,6 +187,7 @@ type turnSignal struct {
 	Kind      string     `json:"kind"`
 	Key       string     `json:"key"`
 	Machine   string     `json:"machine,omitempty"`
+	Session   string     `json:"session,omitempty"`
 	Recipient string     `json:"recipient,omitempty"`
 	Detail    string     `json:"detail,omitempty"`
 	Handoff   bool       `json:"handoff,omitempty"`
@@ -227,7 +228,7 @@ func (s *Service) replayTurnSignal(todo string, expected taskTurn) {
 	}
 	// Keep the ledger lock until queued, so an obsolete replay cannot replace a newer pending signal.
 	// The digest releases its mutex before consulting or marking the turn ledger.
-	g := superviseSignal{Todo: todo, Kind: sig.Kind, Key: sig.Key, Machine: sig.Machine, Recipient: sig.Recipient, Detail: sig.Detail, Handoff: sig.Handoff,
+	g := superviseSignal{Todo: todo, Kind: sig.Kind, Key: sig.Key, Machine: sig.Machine, Session: sig.Session, Recipient: sig.Recipient, Detail: sig.Detail, Handoff: sig.Handoff,
 		JudgeDown: sig.JudgeDown, Unfinished: sig.Unfinished}
 	if d := current.deferredAction(); d != nil && d.ResultID != "" && sig.Kind == sigReview && sig.Key == taskapp.ResultSignalKey(d) {
 		if d.Outcome != "" {
@@ -285,9 +286,10 @@ type taskTurnsDoc struct {
 	RoundsClosed map[string]time.Time `json:"rounds_closed,omitempty"`
 	// Started is, by open task, when its first round was heard to start, for the resumed mark it gets none of (roundStarted).
 	Started map[string]time.Time `json:"started,omitempty"`
-	// Directives tracks the latest supervisor directive/verdict timestamp per todo so stale
-	// sigIdle/sigReport signals from prior turns or before the directive are retracted/suppressed.
-	Directives map[string]time.Time `json:"directives,omitempty"`
+	// Directives is, by todo, the latest verdict or whole-task directive, and AgentDirectives the latest directive
+	// sent to each of its agents: signals from before are retracted/suppressed (supervisequeue.TurnDirectiveCutoff).
+	Directives      map[string]time.Time                     `json:"directives,omitempty"`
+	AgentDirectives map[string]supervisequeue.TurnDirectives `json:"agent_directives,omitempty"`
 	// TurnHandled records the latest handled (delivered or retracted) turn-report/idle timestamps
 	// per todo so a late sibling signal for the same turn does not re-wake the supervisor unless a new
 	// turn or failure occurs.
@@ -540,7 +542,7 @@ func (s *Service) pruneTurns(ctx context.Context) {
 	}
 	b := &s.tasks.turns
 	b.mu.Lock()
-	if !s.turnsLocked(ctx) || len(b.doc.Turns)+len(b.doc.InboxEvents)+len(b.doc.CloseDeclines)+len(b.doc.ResumedRecovered)+len(b.doc.UnconfirmedStart)+len(b.doc.RoundsClosed)+len(b.doc.Started)+len(b.doc.Directives)+len(b.doc.TurnHandled) == 0 && !b.proofs.HasRows() {
+	if !s.turnsLocked(ctx) || len(b.doc.Turns)+len(b.doc.InboxEvents)+len(b.doc.CloseDeclines)+len(b.doc.ResumedRecovered)+len(b.doc.UnconfirmedStart)+len(b.doc.RoundsClosed)+len(b.doc.Started)+len(b.doc.Directives)+len(b.doc.AgentDirectives)+len(b.doc.TurnHandled) == 0 && !b.proofs.HasRows() {
 		b.mu.Unlock()
 		return
 	}
@@ -548,7 +550,7 @@ func (s *Service) pruneTurns(ctx context.Context) {
 	for _, e := range b.doc.InboxEvents {
 		ids = append(ids, e.Todo)
 	}
-	ids = taskapp.AppendMapKeys(taskapp.AppendMapKeys(taskapp.AppendMapKeys(taskapp.AppendMapKeys(taskapp.AppendMapKeys(taskapp.AppendMapKeys(taskapp.AppendMapKeys(ids, b.doc.CloseDeclines), b.doc.ResumedRecovered), b.doc.UnconfirmedStart), b.doc.RoundsClosed), b.doc.Started), b.doc.Directives), b.doc.TurnHandled)
+	ids = taskapp.AppendMapKeys(taskapp.AppendMapKeys(taskapp.AppendMapKeys(taskapp.AppendMapKeys(taskapp.AppendMapKeys(taskapp.AppendMapKeys(taskapp.AppendMapKeys(taskapp.AppendMapKeys(ids, b.doc.CloseDeclines), b.doc.ResumedRecovered), b.doc.UnconfirmedStart), b.doc.RoundsClosed), b.doc.Started), b.doc.Directives), b.doc.TurnHandled), b.doc.AgentDirectives)
 	hasRowCache := b.proofs.HasRows()
 	b.mu.Unlock()
 	var gone []string
@@ -595,6 +597,7 @@ func (s *Service) pruneTurns(ctx context.Context) {
 		delete(b.doc.UnconfirmedStart, id)
 		delete(b.doc.Started, id)
 		delete(b.doc.Directives, id)
+		delete(b.doc.AgentDirectives, id)
 		delete(b.doc.TurnHandled, id)
 		taskapp.DeleteMatching(b.doc.RoundsClosed, func(k string, at time.Time) bool { return k == id && !at.After(asked) })
 		b.proofs.DeleteTodo(id)
@@ -919,7 +922,7 @@ func (s *Service) turnSignalled(g superviseSignal) (told, held bool) {
 		return true, false
 	}
 	if !sameHandover && (!match || sig.Handoff != g.Handoff || sig.Unlinked != (len(g.Unlinked) > 0)) {
-		e.Signal = &turnSignal{Kind: g.Kind, Key: g.Key, Machine: g.Machine, Recipient: g.Recipient, Detail: g.Detail, Handoff: g.Handoff,
+		e.Signal = &turnSignal{Kind: g.Kind, Key: g.Key, Machine: g.Machine, Session: g.Session, Recipient: g.Recipient, Detail: g.Detail, Handoff: g.Handoff,
 			JudgeDown: g.JudgeDown, Unfinished: g.Unfinished, Unlinked: len(g.Unlinked) > 0, Judged: owing}
 		again := e.owed() && g.Kind == sigReview && g.Recipient == "" // raised from the task's state, and again by what the judgment calls for
 		if owing {
@@ -1052,7 +1055,7 @@ func (s *Service) turnsToldLocked(ctx context.Context, list, back, withdrawn []s
 	visitTurnSignals(list, mark(false, false))
 	visitTurnSignals(back, mark(true, false))
 	visitTurnSignals(withdrawn, mark(true, true))
-	prevHandled, hadHandled, handledChanged := supervisequeue.RecordTurnHandled(&b.doc.TurnHandled, slices.Concat(list, back, withdrawn), turnScoped, now)
+	prevHandled, hadHandled, handledChanged := supervisequeue.RecordTurnHandled(&b.doc.TurnHandled, slices.Concat(list, back, withdrawn), s.turnScopedLocked, now)
 	changed = changed || handledChanged
 	if !changed || s.saveTurnsLocked(ctx) == nil {
 		return true
@@ -1066,68 +1069,58 @@ func (s *Service) turnsToldLocked(ctx context.Context, list, back, withdrawn []s
 	return false
 }
 
-// recordTurnDirective records the latest supervisor directive/verdict timestamp for todoID.
-func (s *Service) recordTurnDirective(ctx context.Context, todoID string, at time.Time) {
-	if todoID == "" || at.IsZero() {
-		return
-	}
+// recordTurnDirective records the latest supervisor directive/verdict timestamp for todoID: a directive sent to
+// agent, or one for the whole task when agent names nobody (a verdict, the task's only agent).
+func (s *Service) recordTurnDirective(ctx context.Context, todoID string, agent supervisequeue.TurnAgent, at time.Time) {
 	b := &s.tasks.turns
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !s.turnsLocked(ctx) {
-		return
+	if todoID != "" && !at.IsZero() && s.turnsLocked(ctx) && supervisequeue.NoteTurnDirective(&b.doc.Directives, &b.doc.AgentDirectives, todoID, agent, at) {
+		s.saveTurnsLocked(ctx)
 	}
-	if b.doc.Directives == nil {
-		b.doc.Directives = map[string]time.Time{}
-	}
-	at = at.UTC()
-	if !at.After(b.doc.Directives[todoID]) {
-		return
-	}
-	b.doc.Directives[todoID] = at
-	s.saveTurnsLocked(ctx)
 }
 
-func (s *Service) turnDirectiveAt(ctx context.Context, todoID string) time.Time {
-	if todoID == "" {
-		return time.Time{}
+// signalAgent is the agent g is of (supervisequeue.ScopedTurnAgent): the one it names, or, for a signal that carries
+// no session (a task's stop), the one whose turn e, the ledger's turn of g's task, keeps g or began the stretch of
+// work g is keyed by; else nobody.
+func (s *Service) signalAgent(g superviseSignal, e taskTurn) supervisequeue.TurnAgent {
+	machine, session := g.Machine, g.Session
+	if session == "" && (e.Signal.matches(g) || g.Kind == sigIdle && !e.Work.IsZero() && g.Key == e.Work.UTC().Format(time.RFC3339Nano)) {
+		machine, session = e.Machine, e.Session
 	}
-	b := &s.tasks.turns
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.turnsReadLocked(ctx) {
-		return time.Time{}
-	}
-	return b.doc.Directives[todoID]
+	t, _ := s.todos.resident(g.Todo)
+	return supervisequeue.ScopedTurnAgent(len(t.Agents), s.canonical(machine), session)
 }
 
-// turnEndedSinceLocked reports whether a turn for todoID ended at or after since; b.mu is held.
-func (s *Service) turnEndedSinceLocked(todoID string, since time.Time) bool {
-	if since.IsZero() {
-		return false
-	}
-	e, ok := s.tasks.turns.doc.Turns[todoID]
-	return ok && e.State != turnBefore && !e.At.Before(since)
+// turnScopedLocked is g as the ledger's handled marks and directives read it: of its agent (signalAgent), under the
+// cutoff kept for that agent. b.mu is held.
+func (s *Service) turnScopedLocked(g superviseSignal) supervisequeue.TurnScoped {
+	d := &s.tasks.turns.doc
+	return turnScoped(g).Of(s.signalAgent(g, d.Turns[g.Todo])).Under(d.Directives[g.Todo], d.AgentDirectives[g.Todo])
 }
 
 // turnSignalSuppressed reports whether a turn-scoped sigReport or sigIdle is already superseded
 // by a supervisor directive or by its sibling signal having already been handled for the same turn.
 func (s *Service) turnSignalSuppressed(ctx context.Context, g superviseSignal) bool {
-	if g.Todo == "" || (!isTurnScopedReport(g) && !isTurnScopedIdle(g)) {
-		return false
+	_, suppressed := s.turnSignalScoped(ctx, g)
+	return suppressed
+}
+
+// turnSignalScoped is g as the ledger reads it (turnScopedLocked: of its agent, under that agent's cutoff), and
+// whether it is superseded (turnSignalSuppressed). While the ledger cannot be read, no turn places g and no cutoff is known.
+func (s *Service) turnSignalScoped(ctx context.Context, g superviseSignal) (supervisequeue.TurnScoped, bool) {
+	scoped := turnScoped(g)
+	if !scoped.Scoped() {
+		return scoped, false
 	}
 	b := &s.tasks.turns
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.turnsReadLocked(ctx) {
-		return false
+		return scoped.Of(s.signalAgent(g, taskTurn{})), false
 	}
-	sigTime := signalTurnTime(g)
-	if directiveAt := b.doc.Directives[g.Todo]; !directiveAt.IsZero() && !sigTime.IsZero() && !sigTime.After(directiveAt) {
-		return true
-	}
-	mark, ok := b.doc.TurnHandled[g.Todo]
-	return ok && mark.Suppresses(turnScoped(g))
+	scoped = s.turnScopedLocked(g)
+	return scoped, scoped.Suppressed(b.doc.TurnHandled[g.Todo])
 }
 
 // turnsUntold releases the ledger reservation for a signal whose durable queued copy was removed before delivery.
@@ -1550,7 +1543,7 @@ func flushWatchTurnSignals(ctx context.Context, s *Service, t Todo, startUnknown
 		return s.retractStartUnknown(ctx, t.ID)
 	}
 	if tell != nil && t.Supervision.state(t) == reviewParked {
-		s.turnsOutdated(ctx, []superviseSignal{{Todo: t.ID, Kind: tell.Signal.Kind, Key: tell.Signal.Key, Machine: tell.Signal.Machine}})
+		s.turnsOutdated(ctx, []superviseSignal{{Todo: t.ID, Kind: tell.Signal.Kind, Key: tell.Signal.Key, Machine: tell.Signal.Machine, Session: tell.Signal.Session}})
 	} else if tell != nil {
 		s.replayTurnSignal(t.ID, *tell)
 	}

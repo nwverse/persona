@@ -54,6 +54,26 @@ If you have an always-on computer, put the hub on it. A laptop works as the hub 
 | Android | No public package yet; build it yourself ([android.md](../android/android.md)) |
 | Desktop app | Electron around the hub-hosted web UI ([desktop.md](../desktop/desktop.md)); no local node is required just to chat or use Agents on another computer. A computer whose Agents Persona should reach also needs the separately installed Persona Link ("Connect a computer" below) |
 
+### Homebrew on macOS
+
+If you already use Homebrew, check that `brew info --cask nwverse/tap/persona` or
+`brew info nwverse/tap/personad` lists the package you need. If it is unavailable,
+use the [desktop downloads](https://github.com/nwverse/persona/releases/latest) or the hub installer below.
+
+- **To connect to a hub**, on macOS 15 or later run `brew install --cask nwverse/tap/persona`,
+  open Persona and pair it. The desktop app has its own updater.
+- **To host a new hub**, start Docker Desktop or OrbStack for PostgreSQL and run
+  `brew install nwverse/tap/personad`. If you want to run Agents in a terminal on this Mac,
+  install the Agent's command-line tool, such as Claude Code or Codex CLI. For the default setup,
+  also run `brew install herdr` to install the [terminal host](../integrations/engines.md#two-concepts).
+  Run `personad hub setup`. When the QR code appears, [pair your phone](#connect-your-phone-by-scanning).
+  You can skip the shell installer.
+
+Installing the CLI alone starts no services. On a new Mac, setup copies the program to
+`~/.persona/bin` and registers login services. Use the hub's update controls for that copy.
+`brew upgrade nwverse/tap/personad` and `brew uninstall nwverse/tap/personad` only affect
+Homebrew's CLI. Removing either package leaves the hub and its data in place.
+
 ## Install the hub: paste one command
 
 This step uses the terminal, and you do it once, only on the hub machine. If you want the hub machine to do work too, install Claude Code on it before installing the hub: the hub installer checks whether this machine has Claude Code, counts it as a computer only if it does, and never checks again.
@@ -183,7 +203,8 @@ The same cards appear in the iPhone and Android apps' main chat, with the same a
 - Installing the hub means pasting one command in that computer's terminal, once.
 - A new pairing code for a phone, when no other phone or tablet is still connected, takes one command in the hub machine's terminal ("Pair again").
 - A Mac as the hub needs Docker Desktop or OrbStack first.
-- Persona Link on the Mac, the Mac App, the Android App and the Windows programs have no packages yet; you build them yourself.
+- The Mac desktop app and Persona Link are separate. See [Persona Link installation](persona-link-install.md),
+  [Android](../android/android.md) and [Windows](windows.md) for their installation options.
 - Installing Claude Code on a computer and signing in to Claude Code each have to be done once in that computer's terminal.
 - With only an API key and no computer, the main chat doesn't work; you must connect a computer that has Claude Code.
 - The NAS install package needs a GitHub login to download.
@@ -205,6 +226,6 @@ For people comfortable with the command line. The commands and files behind each
 
 ### Sign in to a browser with your phone
 
-On the browser's sign-in page, open **Scan a code with Persona on your phone**. In Persona on your phone, open the scanner: on iPhone or iPad, open **Settings › Scan to sign in on the web**; on Android, open **Settings › Advanced › Devices** and choose **Scan browser sign-in code**, then scan the code. The phone shows the browser's name, which network the request came from, and that the browser gets full access. Tap **Allow sign-in** only if you are signing in to that browser yourself, right now. The phone then shows a two-digit number: type it in the browser, and the browser signs in with its own credential, which you can revoke any time on Web in **Settings › Devices**.
+On the browser's sign-in page, open **Scan a code with Persona on your phone**. In Persona on your phone (iPhone or iPad, Android, or HarmonyOS), open **Settings › Scan to sign in on the web** and scan the code. The phone shows the browser's name, which network the request came from, and that the browser gets full access. Tap **Allow sign-in** only if you are signing in to that browser yourself, right now. The phone then shows a two-digit number: type it in the browser, and the browser signs in with its own credential, which you can revoke any time on Web in **Settings › Devices**.
 
 Never tell anyone that number. A wrong number cancels the sign-in; refresh the code to start again. A code lasts five minutes. The browser's name is whatever the browser called itself, so a request from the internet gets a warning on the phone. It needs a recent Persona app: an older iPhone app has no such item, and an older Android app asks you to update it. Pairing links and password sign-in still work as before. The protocol is in [protocol.md](../protocol/protocol.md) ("Browser QR sign-in").

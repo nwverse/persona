@@ -97,6 +97,7 @@ import {
   projectMessageProcessBlocks,
 } from "../views/chat/message-process-blocks-placements";
 import { projectRewind } from "../views/chat/rewind-placements";
+import { projectNavRailBucket } from "../views/chat/nav-rail-bucket-placements";
 import {
   releasedSelectionToolbarSpec,
   resolveSelectionToolbarPlacements,
@@ -114,6 +115,7 @@ import { projectFileBrowserToolbar, projectTouchedOnlyPlacement } from "../views
 import { projectFilePreviewToolbar } from "../views/session/files/file-preview-toolbar-placements";
 import { projectWorkspaceTabs } from "../views/session/files/workspace-tabs-placements";
 import { projectMeetingAutoJoin } from "../views/settings/integrations/meeting-auto-join-placements";
+import { projectAssistantMigration } from "../views/settings-v2/assistant-migration-placements";
 import {
   releasedSidebarConversationMenuSpec,
   resolveSidebarConversationMenuPlacements,
@@ -821,6 +823,14 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     assertObservedCountRule(gen.count_rule, lim.shown ? "none" : "truncate");
   });
 
+  // 30b. core/settings.assistant-migration
+  checkSecondary("core/settings.assistant-migration", ({ formFactor, gen, limitProbe }) => {
+    const res = projectAssistantMigration(undefined, formFactor);
+    assertBooleanVisibility(gen, { "core/assistant-migration": res.shown });
+    const lim = projectAssistantMigration(limitProbe, formFactor);
+    assertObservedCountRule(gen.count_rule, lim.shown ? "none" : "truncate");
+  });
+
   // 31. core/media.online-meetings
   checkSecondary("core/media.online-meetings", ({ formFactor, gen, limitProbe }) => {
     const res = projectOnlineMeetings(undefined, formFactor);
@@ -838,6 +848,17 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     });
     const lim = projectHealthStarter(limitProbe, formFactor);
     assertObservedCountRule(gen.count_rule, lim.prompts && lim.retry ? "none" : "truncate");
+  });
+
+  // 32b. core/conversation.nav-rail-bucket
+  checkSecondary("core/conversation.nav-rail-bucket", ({ formFactor, gen, limitProbe }) => {
+    const res = projectNavRailBucket(undefined, formFactor);
+    assertBooleanVisibility(gen, {
+      "core/conversation.nav-rail-bucket-jump": res.jump,
+      "core/conversation.nav-rail-bucket-retry": res.retry,
+    });
+    const lim = projectNavRailBucket(limitProbe, formFactor);
+    assertObservedCountRule(gen.count_rule, lim.jump && lim.retry ? "none" : "truncate");
   });
 
   // 33. core/web-and-document-preview.toolbar
@@ -914,6 +935,7 @@ const SECONDARY_PROJECTORS: ReadonlyArray<
   [string, (p: PublicPlacements | undefined, f: UIPlacementFormFactor) => unknown]
 > = [
   ["core/conversation.checkpoint-fork", projectCheckpointFork],
+  ["core/conversation.nav-rail-bucket", projectNavRailBucket],
   ["core/conversation.rewind", projectRewind],
   ["core/conversation.compact-window", projectCompactWindow],
   ["core/conversation.background-drawer", projectBackgroundActivity],
@@ -943,6 +965,7 @@ const SECONDARY_PROJECTORS: ReadonlyArray<
   ["core/projects.spaces-actions", projectSpacesActions],
   ["core/messages.workspace-toolbar", projectMessagesWorkspaceToolbar],
   ["core/settings.meeting-auto-join", projectMeetingAutoJoin],
+  ["core/settings.assistant-migration", projectAssistantMigration],
   ["core/media.online-meetings", projectOnlineMeetings],
   ["core/media.health-starter", projectHealthStarter],
   ["core/web-and-document-preview.toolbar", projectWebPreviewToolbar],

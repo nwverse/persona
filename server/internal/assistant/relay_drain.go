@@ -480,12 +480,12 @@ func (l relayLine) candidate(m relayMsg, now time.Time) relay.Candidate {
 // is read before the relay lock is taken.
 type relayRow struct {
 	relayLine
-	s           *Service
-	c           proto.Session
-	placeholder bool // the active physical segment is not in the node's session list yet
-	shut        bool // its state suppresses a direct send
-	background  bool // the list used for this try showed background work
-	parkedQueue bool // it is idle and still holds a parked non-relayed runtime queue
+	s                 *Service
+	c                 proto.Session
+	placeholder       bool // the active physical segment is not in the node's session list yet
+	shut, yieldSwitch bool // shut suppresses a direct send; yieldSwitch marks no non-queue switch blocker
+	background        bool // the list used for this try showed background work
+	parkedQueue       bool // it is idle and still holds a parked non-relayed runtime queue
 }
 
 // relayRows leaves out where something else has to go in first, or that is not the assistant's to write to.
@@ -501,7 +501,8 @@ func (s *Service) relayRows(ctx context.Context, machine string, list []proto.Se
 		if s.keptMessages().HasWaiting(id) || s.logicalHistory().DirectionClearInProgress(ctx, machine, id) || s.isShadowedAssistant(cfg, machine, id) {
 			continue
 		}
-		row.shut = s.conversationExecutionViewWith(ctx, machine, id, c, false, pendingIx, false).SuppressDirectSend()
+		ev := s.conversationExecutionViewWith(ctx, machine, id, c, false, pendingIx, false)
+		row.shut, row.yieldSwitch = ev.SuppressDirectSend(), !ev.SwitchBlocked()
 		row.closed = s.refusalClosesRow(machine, c)
 		rows = append(rows, row)
 	}
@@ -526,14 +527,11 @@ func (r relayRow) InTurn(queue []relayMsg, now time.Time) (ready bool, due time.
 	}
 	return ready && !r.s.a2aInTurn.Busy(r.to), due
 }
-func (r relayRow) Open() (time.Duration, bool) {
+func (r relayRow) Open(queue []relayMsg) (time.Duration, bool) {
 	if r.shut {
 		return 0, false
 	}
-	if r.s.a2aInTurn.Busy(r.to) {
-		return time.Second, false
-	}
-	return 0, true
+	return supervisequeue.SwitchYieldWait(r.s.a2aInTurn.Busy(r.to), r.yieldSwitch && r.s.convswitch().HasPendingBatch(r.to), queue, r.book.sentByLocked(r.to), relayRetryGap, r.s.convswitch().Wake)
 }
 func (r relayRow) Renew(queue []relayMsg, now time.Time) {
 	for i := range queue {
@@ -702,7 +700,7 @@ func (s *Service) deliverPicked(d *relaySend) (lost bool) {
 	}
 	if !d.stale && d.msg.standalonePermission() {
 		// A restored card gets a fresh route. An old wake must leave before its
-		_, pending := s.pendingStandalonePermission(id, d.msg, time.Now())
+		_, pending := s.fleet.cards.Woken(d.msg.wake(id), time.Now())
 		d.stale = !pending
 	}
 	if !d.stale && d.msg.Tool == noticeTool && d.msg.State == "needs" {
@@ -733,6 +731,9 @@ func (s *Service) deliverPicked(d *relaySend) (lost bool) {
 			d.confirmExhausted, d.stale = true, true
 		} else if !d.landed && (d.msg.DeliveryQueued || d.msg.Looks < relayLookLimit || d.msg.ScanFrom > 0 || d.msg.ReadFailures > 0) {
 			d.keep, d.retry = true, lookWait
+			if !d.placeholder && !d.parkedQueue && supervisequeue.NoteUnreadable((*relayMessage)(&d.msg), approvalResultFrom, d.c, relayLookLimit, now, relayDeliveryQueuedMaxWait) {
+				d.then = func(ctx context.Context) { s.approvalUnconfirmed(ctx, machine, id, d.msg, true) }
+			}
 		}
 	}
 	// Once a queued delivery ages past relayDeliveryQueuedMaxWait, recheck supervision staleness immediately
@@ -821,7 +822,7 @@ func (s *Service) judgePicked(d *relaySend) {
 		}
 	} else if d.confirmExhausted && strings.HasPrefix(d.msg.From, approvalResultFrom) {
 		s.logf("relay to %s: message %s: %v; it leaves the queue and the owner is told", short(id), relayMsgID(id, d.msg), approvaldurable.ErrResultUnconfirmed)
-		d.then = func(ctx context.Context) { s.approvalUnconfirmed(ctx, machine, id, d.msg) }
+		d.then = func(ctx context.Context) { s.approvalUnconfirmed(ctx, machine, id, d.msg, false) }
 	} else if d.confirmExhausted {
 		s.logf("relay to %s: supervision send unconfirmed after %d confirmation cycle(s); retiring stuck queue head", short(id), d.msg.ConfirmFails)
 		d.then = func(ctx context.Context) {
@@ -934,7 +935,7 @@ func (s *Service) tellPicked(d *relaySend, settled relay.Settled) {
 	if d.suppressed {
 		s.logf("relay to %s: supervision message suppressed, automatic supervision messages are off", short(id))
 	}
-	if d.then != nil {
+	if d.then != nil && (!d.keep || !settled.Absent()) { // what was kept may have been taken out meanwhile: then it is no longer waiting
 		d.then(context.Background())
 	}
 	if d.stale || d.refused && !d.stays || (taken && d.err == nil && settled.More() && settled.TurnEnded()) {
@@ -1018,12 +1019,12 @@ func (s *Service) scheduleQueuedRetry(machine, id string, err error, answered ..
 func (s *Service) resumeSetupRelays(ctx context.Context, machine, sid string) {
 	b := &s.relays
 	b.mu.Lock()
-	if sid == "" && b.setup.Len() == 0 {
+	if sid == "" && b.setup.Len() == 0 && (!b.loaded || !supervisequeue.HasUntriedLookAfter(b.st.Queue, func(c string, m relayMsg) supervisequeue.Sender { return b.sentByLocked(c)(m) })) {
 		b.mu.Unlock()
 		return
 	}
-	loaded := sid != "" && s.relayLocked(ctx)
-	convs, machines, changed := b.holdsLocked(&b.st).Resume(sid, machine, s.sameMachine)
+	loaded := (sid != "" || b.loaded) && s.relayLocked(ctx)
+	convs, machines, changed := supervisequeue.ResumeWithLookAfter(b.holdsLocked(&b.st), b.st.Queue, b.loaded, sid, machine, s.sameMachine, func(c string, m relayMsg) supervisequeue.Sender { return b.sentByLocked(c)(m) }, func(m *relayMsg) { m.LookAfter = time.Time{} })
 	if changed && loaded {
 		s.saveRelayBestEffortLocked()
 	}
@@ -1113,11 +1114,11 @@ func (w relaySweep) Stays(to string, m relayMsg) (string, bool) {
 	if !m.standalonePermission() {
 		return "", true
 	}
-	if _, pending := w.s.pendingStandalonePermission(to, m, w.now); pending {
+	if _, pending := w.s.fleet.cards.Woken(m.wake(to), w.now); pending {
 		return "", true
 	}
 	// Not bound to this queue: if the SAME occurrence is live on another rung, migrate the unique wake there
-	if cur, _, live := w.s.standaloneWakeLiveRung(m, w.now); live && cur != to {
+	if cur, _, live := w.s.fleet.cards.LiveRung(m.wake(to), w.now); live && cur != to {
 		return cur, false
 	}
 	return "", false
