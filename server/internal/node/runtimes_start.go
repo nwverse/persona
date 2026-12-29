@@ -15,6 +15,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -312,7 +313,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	}
 	if enforceRO {
 		l, _ := h.launcherNamed(cmp.Or(p.Launcher, h.helloLauncher()))
-		p.EnforceReadonly, p.PermissionMode = true, runtimeextras.EnforcedReadonlyMode(h.agent(), l.PermissionModes)
+		p.EnforceReadonly, p.PermissionMode = true, secgate.EnforcedReadonlyMode(h.agent(), l.PermissionModes)
 	} else if wantEnforceRO && isEngineRuntime && !h.isDaemon() {
 		p.PermissionMode, p.EnforceReadonly = proto.ModePlan, true
 	}

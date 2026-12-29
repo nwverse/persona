@@ -397,6 +397,11 @@ function resolveModel(catalog, raw, envModule = null, providerConfig = null) {
   }
 }
 
+function compatibleEffort(previous, spec) {
+  if (previous && (!spec?.efforts?.length || spec.efforts.includes(previous))) return previous
+  return spec?.defaultEffort || ''
+}
+
 function splitModel(fullId) {
   const sep = String(fullId).indexOf('/')
   if (sep <= 0) return { provider: '', modelId: fullId }
@@ -1607,10 +1612,6 @@ export function createPiCompanion(config = {}, deps = {}) {
       throwIfAborted()
       const myGen = generationOf(id)
 
-      const cwd = typeof params.cwd === 'string' && params.cwd.trim()
-        ? resolve(params.cwd)
-        : (config.cwd ? resolve(config.cwd) : process.cwd())
-
       const explicitMode = normalizeMode(params)
       const planRequested = explicitMode === 'plan' || params.mode === 'plan'
         || params.permission_mode === 'plan'
@@ -1631,13 +1632,22 @@ export function createPiCompanion(config = {}, deps = {}) {
       throwIfAborted()
 
       const cat = catalog()
-      const requestedModel = params.model || config.defaultModel
-        || cat.find((m) => m?.default)?.id || cat[0]?.id || ''
       const env = await safeEnv()
       // Always normalize, including an explicit embedded config.providerConfig;
       // never short-circuit the validation with `config.providerConfig || ...`.
       const providerConfig = await resolveProviderConfig()
       throwIfAborted()
+      const existing = store.get(id)
+      if (resuming && !existing) throw new RpcError('session not found', 'not_found')
+      if (existing?.closed) {
+        throw new RpcError('conversation retired; start a new session', 'conversation_retired')
+      }
+      const saved = resuming ? existing : undefined
+      const cwd = typeof params.cwd === 'string' && params.cwd.trim()
+        ? resolve(params.cwd)
+        : resolve(saved?.cwd || config.cwd || process.cwd())
+      const requestedModel = params.model || saved?.model || config.defaultModel
+        || cat.find((m) => m?.default)?.id || cat[0]?.id || ''
       let modelSpec = requestedModel ? resolveModel(cat, requestedModel, env, providerConfig) : null
       if (params.model && !modelSpec) {
         throw new RpcError(`unknown model: ${params.model}`, 'bad_request')
@@ -1659,14 +1669,9 @@ export function createPiCompanion(config = {}, deps = {}) {
         }
         effort = params.effort
       } else {
-        effort = modelSpec?.defaultEffort || ''
+        effort = compatibleEffort(saved?.effort, modelSpec)
       }
 
-      const existing = store.get(id)
-      if (resuming && !existing) throw new RpcError('session not found', 'not_found')
-      if (existing?.closed) {
-        throw new RpcError('conversation retired; start a new session', 'conversation_retired')
-      }
       onEarlyId?.(id)
 
       // Single identity/normalization path shared with idle send.
@@ -2627,14 +2632,7 @@ export function createPiCompanion(config = {}, deps = {}) {
     } else if (nextModelRaw) {
       // Model switched without an explicit effort: keep the old effort only if
       // the new model supports it; otherwise reset to the model default/empty.
-      const oldEffort = row.effort || ''
-      if (oldEffort && effectiveSpec?.efforts?.length && !effectiveSpec.efforts.includes(oldEffort)) {
-        resolvedEffort = effectiveSpec.defaultEffort || ''
-      } else if (oldEffort) {
-        resolvedEffort = oldEffort
-      } else {
-        resolvedEffort = effectiveSpec?.defaultEffort || ''
-      }
+      resolvedEffort = compatibleEffort(row.effort, effectiveSpec)
     }
 
     const patch = {}

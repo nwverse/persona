@@ -216,7 +216,10 @@ The child receives only the proxy base URL and the placeholder `$PERSONA_PI_PROX
 The RPC companion advertises `plan` in its launcher permission modes. For an enforced read-only task the node sends
 `permission_mode: "plan"` and `enforce_readonly: true` together on `session.start`, checks the returned mode and
 uses `mode: "plan"` on follow-up sends. Pi treats an explicit `default` as writable. A resume uses the existing
-session named by `resume` and its stored sandbox binding. A missing session or conflicting `session_id` fails
+session named by `resume` and its stored sandbox binding. An ID-only resume keeps the directory, model and
+thinking level. Explicit choices take priority. A model switch keeps a compatible thinking level and falls
+back to the selected model's default when necessary. Older rows without saved choices use the usual launch
+defaults. A missing session or conflicting `session_id` fails
 before worker acquisition. Updating the node fixes new starts and retries with existing companions. Update the
 companion too for resumes, as earlier versions could allocate a fresh ID when the node sent only `resume`.
 

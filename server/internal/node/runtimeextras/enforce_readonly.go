@@ -409,15 +409,6 @@ func ReadonlyLauncherRejected(wantEnforce, stickyBound, isEngine, daemon, launch
 	return !launcherSupported
 }
 
-// EnforcedReadonlyMode selects the wire mode for both starts and follow-up sends.
-// Antigravity and launchers without plan use a separate gate in default mode.
-func EnforcedReadonlyMode(agent string, modes proto.PermissionModeSet) string {
-	if agent != agyAgentID && modes.Has(proto.ModePlan) {
-		return proto.ModePlan
-	}
-	return proto.ModeDefault
-}
-
 func PlanStartReadonlyAllowed(mode string, capsReadonly bool) bool {
 	return mode != "plan" || capsReadonly
 }

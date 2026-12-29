@@ -257,25 +257,6 @@ func TestBindReadonlyStart(t *testing.T) {
 	}
 }
 
-func TestEnforcedReadonlyMode(t *testing.T) {
-	withPlan := proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan, proto.ModeBypass)
-	for _, tc := range []struct {
-		agent string
-		modes proto.PermissionModeSet
-		want  string
-	}{
-		{"pi", withPlan, proto.ModePlan},
-		{"reviewbot", withPlan, proto.ModePlan},
-		{"reviewbot", proto.PermissionModeSetOf(proto.ModeDefault, proto.ModeBypass), proto.ModeDefault},
-		{"reviewbot", 0, proto.ModeDefault},
-		{"agy", withPlan, proto.ModeDefault},
-	} {
-		if got := EnforcedReadonlyMode(tc.agent, tc.modes); got != tc.want {
-			t.Errorf("enforced %s with %v: got %q, want %q", tc.agent, tc.modes.List(), got, tc.want)
-		}
-	}
-}
-
 func TestReadonlyStartDecision(t *testing.T) {
 	tests := []struct {
 		name              string

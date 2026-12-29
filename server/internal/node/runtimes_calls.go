@@ -21,6 +21,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
@@ -926,7 +927,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				}
 				if enforceRO && h.agent() != agyAgent {
 					l, _ := h.launcherNamed(cmp.Or(launcher, h.helloLauncher()))
-					input.EnforceReadonly, input.Mode = true, runtimeextras.EnforcedReadonlyMode(h.agent(), l.PermissionModes)
+					input.EnforceReadonly, input.Mode = true, secgate.EnforcedReadonlyMode(h.agent(), l.PermissionModes)
 				}
 				if h.agent() == cursorAgent && n.state != nil {
 					row, hasRow := h.row(p.SessionID)

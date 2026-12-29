@@ -3600,6 +3600,51 @@ test('enforced plan start and resume use one session and never permit a writable
   assert.equal(h.companion.store.get(id).permissionMode, 'plan')
 })
 
+for (const cold of [false, true]) {
+  test(`bare ${cold ? 'cold' : 'warm'} resume preserves model, effort, directory and enforced plan`, async (t) => {
+    const h = await harness(t)
+    const id = 'custom-plan'
+    await startSession(h, {
+      session_id: id, model: 'acme/beta', effort: 'low', permission_mode: 'plan', enforce_readonly: true,
+    })
+    const first = clientFor(h, id)
+    if (cold) {
+      first.exit({ code: 1, crashed: true })
+      await until('worker removed', () => h.companion.getLive(id) === null)
+    }
+    const { session } = await h.n.peer.call('session.start', { resume: id })
+    assert.equal(session.model, 'acme/beta')
+    assert.equal(session.effort, 'low')
+    assert.equal(session.cwd, h.dir)
+    assert.equal(session.enforce_readonly, true)
+    assert.equal(session.permission_mode, 'plan')
+    assert.equal(h.clients.length, cold ? 2 : 1)
+    assert.equal(h.spawnInputs.at(-1).modelId, 'beta')
+    assert.equal(h.spawnInputs.at(-1).thinking, 'low')
+    assert.equal(h.spawnInputs.at(-1).enforceReadonly, true)
+    assert.deepEqual(clientFor(h, id).calls.setModel, [])
+    assert.deepEqual(clientFor(h, id).calls.setThinkingLevel, [])
+  })
+}
+
+test('resume honors explicit settings, validates effort and supplies defaults for older rows', async (t) => {
+  const h = await harness(t)
+  const id = 'legacy-model'
+  h.companion.store.create({ id, cwd: h.dir })
+  const resume = async (params = {}) => (await h.n.peer.call('session.start', { resume: id, ...params })).session
+  const legacy = await resume()
+  assert.equal(legacy.model, 'acme/alpha')
+  assert.equal(legacy.effort, 'medium')
+  assert.equal((await resume({ effort: 'high' })).effort, 'high')
+  const changed = await resume({ model: 'acme/beta', effort: 'low' })
+  assert.equal(changed.model, 'acme/beta')
+  assert.equal(changed.effort, 'low')
+  await assert.rejects(resume({ effort: 'high' }), { code: 'bad_request' })
+  assert.equal((await resume({ model: 'acme/alpha' })).effort, 'low')
+  await resume({ effort: 'high' })
+  assert.equal((await resume({ model: 'acme/beta' })).effort, undefined)
+})
+
 test('readonly start is forced to plan and a mode-less restart keeps plan', async (t) => {
   const h = await harness(t, { buildPiSpawnSpec: readonlyAwareSpawnSpec })
   const id = 'readonly-plan-restart'
