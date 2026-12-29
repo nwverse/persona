@@ -116,18 +116,30 @@ func (b *bank) candidate(a access, m providerMemory, facts map[string]providerMe
 		if len(parents) == 0 {
 			return c, false
 		}
+		var first documentRecord
+		documentOnly := b.client != nil && b.client.documentOnly
 		for i, id := range parents {
 			fact, ok := facts[id]
 			if !ok || fact.ID != id || !providerIDPattern.MatchString(id) {
 				return c, false
 			}
 			d, ok := b.factDocument(a, fact)
-			if !ok || !hasTags(m.Tags, d.tags()) {
+			if !ok || !hasTags(m.Tags, d.observationTags()) {
+				return c, false
+			}
+			if !d.SourceScoped && !hasTags(m.Tags, d.tags()) {
 				return c, false
 			}
 			if i == 0 {
+				first = d
 				c.Project = d.projectID()
 				c.Topic, c.Scope, c.Visibility = d.knowledgeTopic(), d.Scope, d.Visibility
+			}
+			if (documentOnly || first.DocumentOnly || d.DocumentOnly) && first.Source.documentID() != fact.DocumentID {
+				return c, false
+			}
+			if first.SourceScoped != d.SourceScoped || d.SourceScoped && (first.Source.ID != d.Source.ID || first.Epoch != d.Epoch) {
+				return c, false
 			}
 			if c.Topic != d.knowledgeTopic() {
 				c.Topic = ""
@@ -237,6 +249,30 @@ func (b *bank) recallCandidates(a access, res recallResponse, query string) []ca
 	return candidates
 }
 
+// A project or topic filter may admit records via document tags. New
+// observations have neither document nor topic tags. Include only exact
+// observation tag sets of eligible documents, then verify every parent.
+func (s bankState) observationFilter(a access, tags []string) any {
+	leaf := map[string]any{"tags": tags, "match": "any_strict"}
+	choices := []any{leaf}
+	seen := map[string]bool{}
+	for _, d := range s.Documents {
+		if d.DocumentOnly || !d.SourceScoped || !a.allowsDocument(d) || d.Project != "" && slices.Contains(tags, projectTag(d.Project)) {
+			continue
+		}
+		scopeTags := d.observationTags()
+		key := strings.Join(scopeTags, "\x00")
+		if !seen[key] {
+			choices = append(choices, map[string]any{"tags": scopeTags, "match": "exact"})
+			seen[key] = true
+		}
+	}
+	if len(choices) == 1 {
+		return leaf
+	}
+	return map[string]any{"or": choices}
+}
+
 func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, error) {
 	result := recallResult{Candidates: []candidate{}}
 	if err := p.access.validate(); err != nil {
@@ -279,6 +315,21 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 		p.MaxTokens = 4096
 	}
 	groups := []any{map[string]any{"tags": []string{managedTag}, "match": "all_strict"}}
+	var excluded []string
+	for id, d := range b.state.Documents {
+		if d.Superseded {
+			excluded = append(excluded, documentTag(id))
+			// Private and shared summaries can have the same source.
+			// Only a retired chat generation has an exclusive source tag.
+			if d.SourceScoped && d.Epoch != "" {
+				excluded = append(excluded, sourceTag(d.Source.ID, d.Epoch))
+			}
+		}
+	}
+	if len(excluded) > 0 {
+		slices.Sort(excluded)
+		groups = append(groups, map[string]any{"not": map[string]any{"tags": slices.Compact(excluded), "match": "any_strict"}})
+	}
 	if !p.allTopics {
 		groups = append(groups, map[string]any{"tags": scopeTags, "match": "any_strict"})
 	}
@@ -297,7 +348,7 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 		if len(tags) == 0 {
 			return result, nil
 		}
-		groups = append(groups, map[string]any{"tags": tags, "match": "any_strict"})
+		groups = append(groups, b.state.observationFilter(p.access, tags))
 	}
 	if p.topic != "" {
 		tags := []string{topicTag(p.topic)}
@@ -306,7 +357,7 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 				tags = append(tags, documentTag(id))
 			}
 		}
-		groups = append(groups, map[string]any{"tags": tags, "match": "any_strict"})
+		groups = append(groups, b.state.observationFilter(p.access, tags))
 	}
 	cfg := e.currentConfig()
 	prune := true
@@ -677,6 +728,9 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 			origin = ""
 		}
 		entry := wire.MemoryEntry{Topic: c.Topic, ID: "hs-" + digest([]any{a.partition, c.ID}), Text: c.Text, Status: "active", OriginSpace: origin, Categories: c.Categories, Layer: "fact", Domain: "work", Rank: 1000 - i, SourceRef: c.Sources[0].ID}
+		if _, err := time.Parse(time.RFC3339Nano, c.Mentioned); err == nil {
+			entry.UpdatedAt = c.Mentioned
+		}
 		if observation {
 			entry.Observation = true
 			for _, source := range c.Sources {
