@@ -6,6 +6,7 @@
     <string name="spacepro_voice_error_window_hidden">只有看得到 Persona 窗口时才能用语音。</string>
     <string name="spacepro_voice_error_streaming">串流时语音已停用，因为之前打断过电脑的声音。</string>
     <string name="spacepro_voice_error_occupied">麦克风正被其他应用占用，刚才没有听到声音。请重新按住再试。</string>
+    <string name="spacepro_voice_error_device_recognizer_unavailable">头显本地语音识别不可用，请在 Persona 设置中开启云端语音转写（如火山引擎语音）。</string>
     <string name="spacepro_resident_service_channel">头显助手</string>
     <string name="spacepro_resident_service_channel_description">戴着头显时保持 Persona 连接</string>
     <string name="spacepro_resident_service_starting">正在启动</string>
@@ -32,7 +33,7 @@
     <string name="spacepro_resident_expand">打开</string>
     <string name="spacepro_resident_waiting_for_mic">正在等待麦克风</string>
     <string name="spacepro_resident_listening">正在听</string>
-    <string name="spacepro_resident_listening_shared">正在听，其他应用也在使用麦克风。</string>
+    <string name="spacepro_resident_listening_shared">正在听（共享收音）</string>
     <string name="spacepro_resident_recognizing">正在识别</string>
     <string name="spacepro_resident_checking">正在确认是否仍待处理</string>
     <string name="spacepro_resident_pinch_only">语音可以拒绝，批准只能捏合。</string>

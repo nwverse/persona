@@ -28,6 +28,12 @@ internal object MicSituationProbe {
 /** Every code for a capture that was refused or cut off by [MicPlanScheduler] starts with this. */
 internal const val MIC_BLOCKED_PREFIX = "mic_blocked_"
 
+/**
+ * Error code when cloud dictation is not configured and the headset's on-device speech recognizer failed to start or
+ * returned an error without results (for example the PICO Qualcomm recognition service crashing on start).
+ */
+internal const val DEVICE_RECOGNIZER_UNAVAILABLE = "device_recognizer_unavailable"
+
 /** Error code for a refused capture; [voiceErrorTextRes] maps each one to its own sentence. */
 internal fun micBlockErrorCode(reason: MicBlockReason?): String = when (reason) {
     MicBlockReason.USER_MUTED -> "mic_blocked_user_muted"
@@ -51,5 +57,6 @@ internal fun voiceErrorTextRes(code: String?): Int = when (code) {
     "mic_blocked_window_hidden" -> R.string.spacepro_voice_error_window_hidden
     "mic_blocked_streaming" -> R.string.spacepro_voice_error_streaming
     "mic_blocked_occupied" -> R.string.spacepro_voice_error_occupied
+    DEVICE_RECOGNIZER_UNAVAILABLE -> R.string.spacepro_voice_error_device_recognizer_unavailable
     else -> R.string.spacepro_voice_error_generic
 }
